@@ -30,6 +30,7 @@ from sglang_tpu.tpu_dma_hicache import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.compilation.helper_compile import HelperCompilePolicy
     from sglang.srt.distributed.parallel_state import GroupCoordinator
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
     from sglang.srt.server_args import ServerArgs
@@ -1784,6 +1785,11 @@ class TpuSRTPlatform(SRTPlatform):
 
     def supports_torch_compile(self) -> bool:
         return True
+
+    def get_helper_compile_policy(self) -> HelperCompilePolicy:
+        from sglang_tpu.compilation.helper_compile import TPU_HELPER_COMPILE_POLICY
+
+        return TPU_HELPER_COMPILE_POLICY
 
     def narrows_padded_extend_attention(self) -> bool:
         # The compiled forward runs the bucket-padded batch whole; narrowing
