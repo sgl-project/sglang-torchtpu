@@ -311,6 +311,50 @@ class TestTpuPlatformInitialization(CustomTestCase):
         enter_slice.assert_not_called()
         prepare.assert_not_called()
 
+    def test_registers_every_pallas_attention_backend_choice(self):
+        """Core does not register the pallas_tpu_* backends; a CLI choice the
+        plugin forgets to register, or maps to the wrong class, fails only when
+        a worker builds it."""
+        from sglang.srt.arg_groups.choices import ATTENTION_BACKEND_CHOICES
+        from sglang.srt.layers.attention.attention_registry import (
+            ATTENTION_BACKENDS,
+        )
+        from sglang_tpu.tpu_platform import _register_attention_backends
+
+        # Stand-in modules: the real backends import jax, which the CPU gate lacks.
+        backend_classes = {
+            "pallas_tpu_flash": ("attention_pallas", "TpuPallasAttnBackend"),
+            "pallas_tpu_rpa_v3": (
+                "attention_pallas_rpa_v3",
+                "TpuPallasRpaV3AttnBackend",
+            ),
+            "pallas_tpu_rpa_batched": (
+                "attention_pallas_rpa_batched",
+                "TpuPallasRpaBatchedAttnBackend",
+            ),
+            "pallas_tpu_mla": ("attention_pallas_mla", "TpuPallasMlaAttnBackend"),
+            "pallas_tpu_mla_sparse": (
+                "attention_pallas_mla_sparse",
+                "TpuPallasSparseMlaAttnBackend",
+            ),
+        }
+        modules, expected = {}, {}
+        for name, (module_name, class_name) in backend_classes.items():
+            module = ModuleType(f"sglang_tpu.{module_name}")
+            backend_cls = type(class_name, (), {"__init__": lambda self, runner: None})
+            setattr(module, class_name, backend_cls)
+            modules[module.__name__] = module
+            expected[name] = backend_cls
+        pallas_choices = {
+            name for name in ATTENTION_BACKEND_CHOICES if name.startswith("pallas_tpu_")
+        }
+        self.assertEqual(pallas_choices, expected.keys())
+        with patch.dict(ATTENTION_BACKENDS), patch.dict(sys.modules, modules):
+            _register_attention_backends()
+            for name, backend_cls in expected.items():
+                with self.subTest(backend=name):
+                    self.assertIs(type(ATTENTION_BACKENDS[name]("runner")), backend_cls)
+
 
 class TestTpuReplicaGroupSelection(CustomTestCase):
     def test_replica_coordinator_requires_active_session(self):
