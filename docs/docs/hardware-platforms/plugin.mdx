@@ -674,6 +674,11 @@ In-tree platforms and unregistered classes keep their existing backend.
 Subclass `GDNAttnBackend` or `KDAAttnBackend` and override
 `_create_kernel_dispatcher()` to customize kernels while reusing cache and
 forward-metadata handling. Your backend owns validation of its supported options.
+Before the call, `RadixLinearAttention` trims the DP-padding rows of an extend (past
+`global_num_token_non_padded_cpu`; target verify excepted) and zero-fills them after. A backend that runs
+every extend at a padded, compiled shape and sends padded rows to a null state slot
+sets the class attribute `linear_extend_trims_padding = False` to receive the
+padded shape as is.
 
 Register a multimodal (ViT) attention backend with
 `register_vision_attention_backend(name, impl)` from
