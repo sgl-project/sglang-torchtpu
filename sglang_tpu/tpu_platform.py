@@ -1000,14 +1000,18 @@ def _register_attention_backends() -> None:
 
         return TpuFlywheelAttnBackend(runner)
 
-    # Vision: opt in to block-skipping splash for the "tpu" backend.
+    # Vision: the "tpu" backend is the segment-id flash op, or block-skipping
+    # splash when opted in.
+    from sglang.srt.layers.attention.vision import register_vision_attention_backend
+    from sglang_tpu.attention.vision import VisionTpuAttention
     from sglang_tpu.envs import envs as tpu_envs
 
+    vision_attention_cls = VisionTpuAttention
     if tpu_envs.SGLANG_TPU_ENABLE_VISION_SPLASH_ATTENTION.get():
-        from sglang.srt.layers.attention.vision import QKV_BACKEND_IMPL
         from sglang_tpu.attention.vision_splash import VisionTpuSplashAttention
 
-        QKV_BACKEND_IMPL["tpu"] = VisionTpuSplashAttention
+        vision_attention_cls = VisionTpuSplashAttention
+    register_vision_attention_backend("tpu", vision_attention_cls)
 
 
 def _register_models() -> None:
@@ -1540,6 +1544,10 @@ class TpuSRTPlatform(SRTPlatform):
         # registered by `_register_attention_backends()` from `init_backend()`.
         # Override to the reference path with `--attention-backend torch_native`.
         return "pallas_tpu_rpa_v3"
+
+    def get_default_vision_attention_backend(self) -> str:
+        # Registered by _register_attention_backends().
+        return "tpu"
 
     def get_graph_runner_cls(self) -> type:
         from sglang_tpu.graph_runner.tpu_graph_runner import TpuGraphRunner

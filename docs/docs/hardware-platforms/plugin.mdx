@@ -606,6 +606,11 @@ field defaults to the conservative answer.
       <td>Default attention backend name</td>
     </tr>
     <tr>
+      <td><code>get_default_vision_attention_backend()</code></td>
+      <td><code>return None</code></td>
+      <td>Default multimodal (ViT) attention backend name. It ranks below <code>--mm-attention-backend</code> and a backend the model passes, and above the built-in per-device choice, which <code>None</code> keeps. Register the name with <code>register_vision_attention_backend</code> (see below).</td>
+    </tr>
+    <tr>
       <td><code>get_graph_runner_cls()</code></td>
       <td><code>return None</code></td>
       <td>Graph Runner class. Adaptive speculative decoding also builds one target verify runner per step count from it, passing <code>attn_backend</code>, <code>speculative_num_steps</code> and <code>speculative_num_draft_tokens</code> as keyword arguments.</td>
@@ -669,6 +674,16 @@ In-tree platforms and unregistered classes keep their existing backend.
 Subclass `GDNAttnBackend` or `KDAAttnBackend` and override
 `_create_kernel_dispatcher()` to customize kernels while reusing cache and
 forward-metadata handling. Your backend owns validation of its supported options.
+
+Register a multimodal (ViT) attention backend with
+`register_vision_attention_backend(name, impl)` from
+`sglang.srt.layers.attention.vision`, from `init_backend()`. Core constructs `impl`
+like the built-in vision backends (`head_dim`, `num_heads`, `num_kv_heads`,
+`dropout`, `flatten_batch`, `softmax_in_single_precision`, `softmax_scale`) and
+calls its `forward` with keyword arguments (`q`, `k`, `v`, `bsz`, `cu_seqlens`,
+`attention_mask`, `segment_ids`, ...); accept `**kwargs` for the rest. Return the
+name from `get_default_vision_attention_backend()` to make it the platform default.
+A model built before the registration fails with an error naming the missing backend.
 
 #### Platform-registered KV cache dtypes
 

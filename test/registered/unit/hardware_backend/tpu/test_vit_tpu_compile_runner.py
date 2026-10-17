@@ -7,12 +7,9 @@ import torch
 from torch import nn
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.vision import (
-    VisionTpuAttention,
-    _build_tpu_segment_ids,
-)
 from sglang.srt.observability.compile_timing import CompileTimingRecorder
 from sglang.test.ci.ci_register import register_tpu_ci
+from sglang_tpu.attention.vision import VisionTpuAttention, _build_tpu_segment_ids
 from sglang_tpu.compilation import direct_compile
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.graph_runner import vit_tpu_compile_runner as vit_runner
@@ -721,9 +718,8 @@ class TestViTTpuCompileRunner(unittest.TestCase):
     def test_shared_tpu_attention_supports_batched_flattened_callers(self):
         flash_op = MagicMock(side_effect=lambda q, k, v, ids: torch.zeros_like(q))
         with (
-            patch("sglang.srt.layers.attention.vision._is_tpu", True),
             patch(
-                "sglang.srt.layers.attention.vision._get_vision_flash_op",
+                "sglang_tpu.attention.vision._get_vision_flash_op",
                 return_value=flash_op,
             ),
         ):
@@ -745,9 +741,8 @@ class TestViTTpuCompileRunner(unittest.TestCase):
 
     def test_shared_tpu_attention_delegates_explicit_masks_to_sdpa(self):
         with (
-            patch("sglang.srt.layers.attention.vision._is_tpu", True),
             patch(
-                "sglang.srt.layers.attention.vision._get_vision_flash_op",
+                "sglang_tpu.attention.vision._get_vision_flash_op",
                 return_value=MagicMock(),
             ),
         ):
@@ -784,9 +779,8 @@ class TestViTTpuCompileRunner(unittest.TestCase):
     def test_shared_tpu_attention_uses_pallas_for_fp32_softmax(self):
         flash_op = MagicMock(side_effect=lambda q, k, v, ids: torch.zeros_like(q))
         with (
-            patch("sglang.srt.layers.attention.vision._is_tpu", True),
             patch(
-                "sglang.srt.layers.attention.vision._get_vision_flash_op",
+                "sglang_tpu.attention.vision._get_vision_flash_op",
                 return_value=flash_op,
             ),
         ):
@@ -809,9 +803,8 @@ class TestViTTpuCompileRunner(unittest.TestCase):
     def test_shared_tpu_attention_expands_kv_heads(self):
         flash_op = MagicMock(side_effect=lambda q, k, v, ids: torch.zeros_like(q))
         with (
-            patch("sglang.srt.layers.attention.vision._is_tpu", True),
             patch(
-                "sglang.srt.layers.attention.vision._get_vision_flash_op",
+                "sglang_tpu.attention.vision._get_vision_flash_op",
                 return_value=flash_op,
             ),
         ):

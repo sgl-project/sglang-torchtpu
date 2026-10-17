@@ -355,6 +355,18 @@ class TestTpuPlatformInitialization(CustomTestCase):
                 with self.subTest(backend=name):
                     self.assertIs(type(ATTENTION_BACKENDS[name]("runner")), backend_cls)
 
+    def test_default_vision_attention_backend_is_registered(self):
+        from sglang.srt.layers.attention.vision import QKV_BACKEND_IMPL
+        from sglang_tpu.attention.vision import VisionTpuAttention
+        from sglang_tpu.tpu_platform import _register_attention_backends
+
+        with patch.dict(QKV_BACKEND_IMPL):
+            _register_attention_backends()
+            self.assertIs(
+                QKV_BACKEND_IMPL[self.platform.get_default_vision_attention_backend()],
+                VisionTpuAttention,
+            )
+
 
 class TestTpuReplicaGroupSelection(CustomTestCase):
     def test_replica_coordinator_requires_active_session(self):
