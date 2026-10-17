@@ -18,7 +18,7 @@ from sglang._lazy_import import LazyImport
 from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
 from sglang.srt.environ import envs
 from sglang.srt.platforms.device_mixin import PlatformEnum
-from sglang.srt.platforms.interface import SRTPlatform
+from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 
 # By module: importing dp_replicas first runs platform discovery from its own
 # sglang import, which loads this module before dp_replicas defines its names.
@@ -1183,6 +1183,17 @@ class TpuSRTPlatform(SRTPlatform):
     device_type: str = "tpu"
 
     supported_quantization: list[str] = []
+    # The upstream fields (Triton, graph capture, HiCache kernels, PyNccl) stay False.
+    capabilities = PlatformCapabilities(
+        kv_index_tables_on_host=True,
+        static_shapes=True,
+        uniform_dp_padding=True,
+        rank_uniform_graphs=True,
+        device_p2p=False,
+        traces_raw_collectives=False,
+        boolean_mask_assignment=False,
+        fp8_bmm=False,
+    )
 
     def get_traced_rank(
         self, rank: int, *, group_size: int | None = None
