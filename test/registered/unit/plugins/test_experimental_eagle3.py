@@ -76,7 +76,7 @@ from sglang_tpu.experimental.speculative.spec_utils import pad_rows
 from sglang_tpu.hooks.experimental_spec import (
     keep_host_padded_extend_outputs,
 )
-from sglang_tpu.hooks.spec_worker import select_experimental_spec_worker
+from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -246,33 +246,26 @@ class TestExperimentalEagle3(CustomTestCase):
         self.assertIsNone(commit["mamba_steps_to_track"])
 
     def test_flag_routes_eagle3_and_leaves_other_algorithms_alone(self):
+        selection = "sglang_tpu.experimental.speculative.worker_selection"
+        last_stage = SimpleNamespace(pp_group=SimpleNamespace(is_last_rank=True))
+        platform = TpuSRTPlatform()
         with (
-            envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True),
-            patch(
-                "sglang_tpu.hooks.spec_worker.get_parallel",
-                return_value=SimpleNamespace(
-                    pp_group=SimpleNamespace(is_last_rank=True)
-                ),
-            ),
+            patch(f"{selection}.model_parallel_is_initialized", return_value=True),
+            patch(f"{selection}.get_parallel", return_value=last_stage),
         ):
-            self.assertIs(
-                select_experimental_spec_worker(
-                    None, SpeculativeAlgorithm.EAGLE3, None
-                ),
-                TpuChainSpecWorker,
-            )
-            # EAGLE is MTP (core resolves NEXTN to it), served by the chain worker.
-            self.assertIs(
-                select_experimental_spec_worker(None, SpeculativeAlgorithm.EAGLE, None),
-                TpuChainSpecWorker,
-            )
-        with (
-            envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-        ):
-            self.assertIsNone(
-                select_experimental_spec_worker(None, SpeculativeAlgorithm.EAGLE3, None)
-            )
+            with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
+                self.assertIs(
+                    platform.get_speculative_worker_cls("EAGLE3"), TpuChainSpecWorker
+                )
+                # EAGLE is MTP (core resolves NEXTN to it), served by the chain worker.
+                self.assertIs(
+                    platform.get_speculative_worker_cls("EAGLE"), TpuChainSpecWorker
+                )
+            with (
+                envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
+                envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
+            ):
+                self.assertIsNone(platform.get_speculative_worker_cls("EAGLE3"))
 
     def test_dp_ranks_agree_on_a_bucket_the_draft_padding_keeps(self):
         """Every DP rank derives the same decode bucket from the synced sizes, equal

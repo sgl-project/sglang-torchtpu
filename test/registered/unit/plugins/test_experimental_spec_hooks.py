@@ -45,6 +45,8 @@ from sglang_tpu.hooks.host_padding import hook_specs as host_padding_hooks
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+_WORKER_SELECTION = "sglang_tpu.experimental.speculative.worker_selection"
+
 
 class _LogprobBlockSpecWorker(TpuBlockSpecWorker):
     supports_logprobs = True
@@ -98,6 +100,18 @@ def _state(rows):
         tpu_committed_lens=torch.zeros(_pad(bs), dtype=torch.int64),
         tpu_req_pool_indices=torch.zeros(_pad(bs), dtype=torch.int64),
     )
+
+
+def _select_worker(algorithm, *, last_pp_stage=True):
+    """The TPU platform's worker for algorithm on a PP stage, or None for core's own."""
+    from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+    stage = SimpleNamespace(pp_group=SimpleNamespace(is_last_rank=last_pp_stage))
+    with (
+        patch(f"{_WORKER_SELECTION}.model_parallel_is_initialized", return_value=True),
+        patch(f"{_WORKER_SELECTION}.get_parallel", return_value=stage),
+    ):
+        return TpuSRTPlatform().get_speculative_worker_cls(algorithm.name)
 
 
 class TestExperimentalSpecHooks(CustomTestCase):
@@ -763,7 +777,6 @@ class TestExperimentalSpecHooks(CustomTestCase):
             supports_kv_free_fence,
             supports_tpu_direct_compile,
         )
-        from sglang_tpu.hooks.spec_worker import select_experimental_spec_worker
 
         mtp = SpeculativeAlgorithm.from_string("NEXTN")
         spec_args = SimpleNamespace(speculative_algorithm="NEXTN")
@@ -776,20 +789,11 @@ class TestExperimentalSpecHooks(CustomTestCase):
         core_batch = SimpleNamespace(spec_algorithm=mtp, spec_info=draft_input)
         core_prepare = lambda batch: prepared.append("core")  # noqa: E731
         core_fence = lambda algo, *, copies_draft_tail: True  # noqa: E731
-        last_stage = SimpleNamespace(pp_group=SimpleNamespace(is_last_rank=True))
-        with (
-            envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True),
-            patch("sglang_tpu.hooks.spec_worker.get_parallel", return_value=last_stage),
-        ):
+        with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
             self.assertFalse(is_experimental_spec_worker(SpeculativeAlgorithm.EAGLE3))
+            self.assertIs(_select_worker(mtp), TpuChainSpecWorker)
             self.assertIs(
-                select_experimental_spec_worker(None, mtp, None), TpuChainSpecWorker
-            )
-            self.assertIs(
-                select_experimental_spec_worker(
-                    None, SpeculativeAlgorithm.DFLASH, None
-                ),
-                TpuBlockSpecWorker,
+                _select_worker(SpeculativeAlgorithm.DFLASH), TpuBlockSpecWorker
             )
             prepare_spec_decode(core_prepare, batch)
             # commit writes KV after the accept outputs; only the copied
@@ -814,7 +818,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
             envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
             envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
         ):
-            self.assertIsNone(select_experimental_spec_worker(None, mtp, None))
+            self.assertIsNone(_select_worker(mtp))
             # Off the flag, init_new never sets host_pad_bs, so core prepares.
             prepare_spec_decode(core_prepare, core_batch)
             self.assertTrue(
@@ -908,31 +912,24 @@ class TestExperimentalSpecHooks(CustomTestCase):
         from sglang_tpu.experimental.speculative.pipeline_stage_worker import (
             TpuPipelineStageWorker,
         )
-        from sglang_tpu.hooks.spec_worker import select_experimental_spec_worker
 
-        earlier_stage = SimpleNamespace(pp_group=SimpleNamespace(is_last_rank=False))
         algorithms = (
             SpeculativeAlgorithm.EAGLE3,
             SpeculativeAlgorithm.DFLASH,
             SpeculativeAlgorithm.DSPARK,
         )
-        with patch(
-            "sglang_tpu.hooks.spec_worker.get_parallel", return_value=earlier_stage
+        with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
+            for algorithm in algorithms:
+                self.assertIs(
+                    _select_worker(algorithm, last_pp_stage=False),
+                    TpuPipelineStageWorker,
+                )
+        with (
+            envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
+            envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
         ):
-            with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
-                for algorithm in algorithms:
-                    self.assertIs(
-                        select_experimental_spec_worker(None, algorithm, None),
-                        TpuPipelineStageWorker,
-                    )
-            with (
-                envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-                envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-            ):
-                for algorithm in algorithms:
-                    self.assertIsNone(
-                        select_experimental_spec_worker(None, algorithm, None)
-                    )
+            for algorithm in algorithms:
+                self.assertIsNone(_select_worker(algorithm, last_pp_stage=False))
 
     def test_only_a_pd_prefill_host_pads_without_overlap(self):
         """PP runs a PD prefill without overlap; decode relays through FutureMap,

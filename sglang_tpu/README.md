@@ -42,6 +42,9 @@ builder does not say which layers run their own indexer.
 
 Different arm, same outcome for every configuration that runs:
 
+- Speculative worker selection: core's `get_platform_worker_cls` asks
+  `get_speculative_worker_cls` itself in mode B; in mode A the AFTER hook in
+  `hooks/spec_worker.py` asks it. Same worker, same adaptive answer.
 - `--prefill-only-disable-kv-cache`: the pool-family check refuses OOT pools,
   but argument resolution already rejects the flag on TPU in both modes (it
   needs the fa3/fa4 prefill backend).
