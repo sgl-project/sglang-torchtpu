@@ -63,7 +63,6 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     NPUCompressedTensorsW4A16Int4DynamicMoE,
     NPUCompressedTensorsW8A8Int8,
     NPUCompressedTensorsW8A8Int8DynamicMoE,
-    TpuCompressedTensorsWNA16MoE,
     XPUCompressedTensorsWNA16,
 )
 from sglang.srt.layers.quantization.compressed_tensors.utils import (
@@ -80,12 +79,11 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
 )
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils import is_cuda, is_hip, is_npu, is_tpu, is_xpu
+from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
 _is_hip = is_hip()
-_is_tpu = is_tpu()
 _is_xpu = is_xpu()
 
 if TYPE_CHECKING:
@@ -762,20 +760,6 @@ class CompressedTensorsConfig(QuantizationConfig):
         # checkpoints carry a weight zero-point.
         return is_channel_group and input_quant_none and is_static and is_int_type
 
-    def _is_tpu_w4a16_moe(self, weight_quant: BaseModel) -> bool:
-        """Symmetric 4-bit int group-quantized: the only WNA16 shape the TPU
-        Pallas gmm_v2 path implements. It decodes signed-int4 nibbles, reads no
-        zero points and drops g_idx, so float4, asymmetric or act-order
-        checkpoints would silently decode wrong.
-        """
-        return (
-            weight_quant.num_bits == 4
-            and weight_quant.type == QuantizationType.INT
-            and weight_quant.symmetric
-            and weight_quant.strategy == QuantizationStrategy.GROUP.value
-            and not weight_quant.actorder
-        )
-
     def _is_wna16_triton_moe_supported(self, weight_quant: BaseModel) -> bool:
         return (
             weight_quant.num_bits == 4
@@ -1112,20 +1096,6 @@ class CompressedTensorsConfig(QuantizationConfig):
             return NPUCompressedTensorsW4A8mxfp4MoE()
 
         if self._is_wNa16_group_channel(weight_quant, input_quant):
-            if _is_tpu:
-                if not self._is_tpu_w4a16_moe(weight_quant):
-                    raise ValueError(
-                        "TPU W4A16 MoE supports only symmetric 4-bit "
-                        "group-quantized checkpoints without act-order; got "
-                        f"num_bits={weight_quant.num_bits} "
-                        f"symmetric={weight_quant.symmetric} "
-                        f"strategy={weight_quant.strategy} "
-                        f"actorder={weight_quant.actorder}"
-                    )
-                logger.info_once(
-                    "Using TpuCompressedTensorsWNA16MoE (Pallas gmm_v2 W4A16)"
-                )
-                return TpuCompressedTensorsWNA16MoE(self, weight_quant=weight_quant)
             scheme = self._get_wna16_moe_scheme(weight_quant, input_quant)
             if scheme is not None:
                 return scheme

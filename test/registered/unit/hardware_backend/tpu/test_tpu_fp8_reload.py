@@ -20,6 +20,7 @@ from sglang.srt.plugins.hook_registry import HookRegistry
 from sglang_tpu.fp8_linear import (
     prepare_tpu_online_fp8_linear_weights,
 )
+from sglang_tpu.quantization.moe import TpuFp8MoEMethod
 from sglang_tpu.rl.fp8_reload import (
     check_reload_complete_around_postprocess,
     hook_specs,
@@ -313,7 +314,6 @@ class TestTpuFp8Reload(unittest.TestCase):
                 param.weight_loader(param, tensor)
 
         with (
-            patch.object(fp8_mod, "_is_tpu", True),
             patch.object(fp8_mod, "_is_cpu", False),
             patch.object(fp8_mod, "_is_hip", False),
             patch.object(fp8_mod, "_use_aiter", False),
@@ -322,6 +322,10 @@ class TestTpuFp8Reload(unittest.TestCase):
             patch.object(Fp8MoEMethod, "process_weights_after_loading_block_quant"),
             patch.object(
                 fp8_mod, "get_moe_runner_backend", return_value=fake_runner_backend
+            ),
+            patch(
+                "sglang_tpu.quantization.moe.get_moe_runner_backend",
+                return_value=fake_runner_backend,
             ),
             patch(
                 "sglang_tpu.fp8_moe.get_parallel",
@@ -339,7 +343,7 @@ class TestTpuFp8Reload(unittest.TestCase):
                 "sglang_tpu.fp8_moe_fused_rs.prepare_fp8_fused_rs", return_value=False
             ),
         ):
-            method = Fp8MoEMethod(cfg)
+            method = TpuFp8MoEMethod(cfg)
             layer = nn.Module()
             layer.quant_method = method
             layer.num_local_experts = num_experts

@@ -668,7 +668,9 @@ class TestMuseSparkHostFp8ExpertLoad(CustomTestCase):
 
         import sglang_tpu.models.muse_spark as muse_mod
         from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
-        from sglang.srt.layers.quantization.fp8 import _scaled_fp8_quant_tpu_weight
+        from sglang_tpu.quantization.moe import (
+            _quantize_fp8_weight as _scaled_fp8_quant_tpu_weight,
+        )
 
         torch.manual_seed(17)
         num_experts, two_inter, hidden = 8, 32, 16

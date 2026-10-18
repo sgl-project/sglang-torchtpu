@@ -64,8 +64,9 @@ def prepare_tpu_online_fp8_moe_weights(
 def finalize_tpu_fp8_moe_after_loading(method: Any, layer: torch.nn.Module) -> None:
     """Run fused-RS selection and dispatcher quant config setup after online TPU FP8 MoE.
 
-    Mirrors the TPU tail of core Fp8MoEMethod.process_weights_after_loading, which
-    this path replaces; keep the two in sync.
+    Mirrors the fused-RS selection of TpuFp8MoEMethod._prepare_weights_for_backend
+    and the dispatcher setup of Fp8MoEMethod.process_weights_after_loading, which
+    this path replaces; keep them in sync.
     """
     from sglang.srt.layers.moe import get_moe_runner_backend
 

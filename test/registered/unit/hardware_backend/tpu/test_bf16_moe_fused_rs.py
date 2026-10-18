@@ -48,9 +48,6 @@ def _runtime(backend="pallas_tpu_fused_rs", pp_size=1, ep_size=1):
         ):
             stack.enter_context(patch(target, return_value=value))
         stack.enter_context(patch.dict(os.environ, WORLD_SIZE=str(2 * pp_size)))
-        stack.enter_context(
-            patch("sglang.srt.layers.quantization.unquant._is_tpu", True)
-        )
         # Only TPU compilation is replaced. Layout and ownership preparation run.
         stack.enter_context(
             patch.dict(
