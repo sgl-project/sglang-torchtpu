@@ -1,0 +1,282 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU checks for collective policies selected by platform capabilities."""
+
+import unittest
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import torch
+
+from sglang.srt import platforms
+from sglang.srt.distributed import parallel_state
+from sglang.srt.layers import dp_attention
+from sglang.srt.layers.logits_processor import LogitsMetadata
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+DP_SIZE = 2
+HIDDEN = 4
+CPU = torch.device("cpu")
+
+
+def _platform(**fields) -> SRTPlatform:
+    """A platform whose class declares the given capability record, as the
+    in-tree and plugin platforms do."""
+    cls = type(
+        "_CapabilityPlatform",
+        (SRTPlatform,),
+        {"capabilities": PlatformCapabilities(**fields)},
+    )
+    return cls()
+
+
+def _rank_uniform_platform() -> SRTPlatform:
+    return _platform(uniform_dp_padding=True, rank_uniform_graphs=True)
+
+
+class TestRankUniformDpGatherScatter(CustomTestCase):
+    """The rank-uniform DP gather and scatter, rank by rank on CPU. The TP-group
+    all-reduce is replaced by the sum of the buffers every rank hands to it."""
+
+    def setUp(self):
+        saved = dict(dp_attention._RANK_TENSORS)
+
+        def restore():
+            dp_attention._RANK_TENSORS.clear()
+            dp_attention._RANK_TENSORS.update(saved)
+
+        self.addCleanup(restore)
+
+    @staticmethod
+    def _set_ranks(attn_dp_rank, attn_tp_rank):
+        for axis, rank in (("attn_dp", attn_dp_rank), ("attn_tp", attn_tp_rank)):
+            dp_attention._RANK_TENSORS[(axis, CPU)] = torch.tensor(rank)
+
+    @staticmethod
+    def _parallel(attn_tp_size, tp_group, attn_tp_group=None):
+        return SimpleNamespace(
+            attn_cp_size=1,
+            attn_dp_size=DP_SIZE,
+            attn_tp_size=attn_tp_size,
+            tp_group=tp_group,
+            attn_tp_group=attn_tp_group,
+        )
+
+    @staticmethod
+    @contextmanager
+    def _on(platform, parallel):
+        with (
+            patch.object(platforms, "_current_platform", platform),
+            patch.object(dp_attention, "get_parallel", return_value=parallel),
+            patch.object(dp_attention, "_note_dp_gather_in_prefill_graph"),
+            patch.object(dp_attention, "is_dp_gatherv_active", return_value=False),
+            patch.object(dp_attention, "world_dp_gather_enabled", return_value=False),
+        ):
+            yield
+
+    def test_gather_places_each_group_once_and_scatter_returns_it(self):
+        rows, attn_tp_size = 3, 2
+        groups = [
+            torch.arange(rows * HIDDEN, dtype=torch.float32).reshape(rows, HIDDEN)
+            + 100 * dp
+            for dp in range(DP_SIZE)
+        ]
+        batch = SimpleNamespace(dp_padding_mode=dp_attention.DpPaddingMode.MAX_LEN)
+        contributions = []
+        tp_group = SimpleNamespace(
+            all_reduce=lambda value: contributions.append(value.clone()) or value
+        )
+        parallel = self._parallel(attn_tp_size, tp_group)
+        for dp in range(DP_SIZE):
+            for tp in range(attn_tp_size):
+                self._set_ranks(dp, tp)
+                with self._on(_rank_uniform_platform(), parallel):
+                    dp_attention.dp_gather_replicate(
+                        torch.empty(DP_SIZE * rows, HIDDEN), groups[dp].clone(), batch
+                    )
+        # Only attention-TP rank 0 of each group contributes its rows.
+        torch.testing.assert_close(sum(contributions), torch.cat(groups))
+
+        gathered = torch.cat(groups)
+        for tp_size in (1, attn_tp_size):
+            parallel = self._parallel(tp_size, tp_group)
+            for dp in range(DP_SIZE):
+                with self.subTest(attn_tp_size=tp_size, dp=dp):
+                    self._set_ranks(dp, 0)
+                    local = torch.full((rows, HIDDEN), -1.0)
+                    with self._on(_rank_uniform_platform(), parallel):
+                        dp_attention.dp_scatter(local, gathered, batch)
+                    torch.testing.assert_close(local, groups[dp])
+
+    def test_default_platform_gathers_through_reduce_scatter(self):
+        attn_tp_group = SimpleNamespace(reduce_scatter_tensor=Mock())
+        tp_group = SimpleNamespace(all_gather_into_tensor=Mock())
+        parallel = self._parallel(2, tp_group, attn_tp_group)
+        parallel.attn_tp_rank = 0
+        batch = SimpleNamespace(dp_padding_mode=dp_attention.DpPaddingMode.MAX_LEN)
+        with (
+            self._on(_platform(), parallel),
+            patch.object(
+                dp_attention,
+                "_dp_gather_rank_uniform_all_reduce",
+                side_effect=AssertionError("rank-uniform gather"),
+            ),
+        ):
+            dp_attention.dp_gather_replicate(
+                torch.empty(DP_SIZE * 2, HIDDEN), torch.ones(2, HIDDEN), batch
+            )
+        attn_tp_group.reduce_scatter_tensor.assert_called_once()
+        tp_group.all_gather_into_tensor.assert_called_once()
+
+    def test_rank_uniform_scatter_requires_max_len(self):
+        batch = SimpleNamespace(dp_padding_mode=dp_attention.DpPaddingMode.SUM_LEN)
+        with (
+            self._on(_rank_uniform_platform(), self._parallel(2, None)),
+            self.assertRaisesRegex(AssertionError, "requires DpPaddingMode"),
+        ):
+            dp_attention.dp_scatter(
+                torch.empty(2, HIDDEN), torch.empty(4, HIDDEN), batch
+            )
+
+
+class _Batch(SimpleNamespace):
+    """A forward batch whose fields the test does not set read as None."""
+
+    def __getattr__(self, name):
+        return None
+
+
+class TestLogitsMetadataCapabilities(CustomTestCase):
+    def test_padding_and_idle_mode_follow_the_platform(self):
+        for platform, padding, mode in (
+            (_rank_uniform_platform(), "MAX_LEN", ForwardMode.EXTEND),
+            (_platform(uniform_dp_padding=True), "MAX_LEN", ForwardMode.IDLE),
+            (_platform(), "SUM_LEN", ForwardMode.IDLE),
+        ):
+            batch = _Batch(
+                forward_mode=ForwardMode.EXTEND,
+                _original_forward_mode=ForwardMode.IDLE,
+            )
+            with (
+                self.subTest(capabilities=platform.capabilities),
+                patch.object(platforms, "_current_platform", platform),
+            ):
+                metadata = LogitsMetadata.from_forward_batch(
+                    batch, compute_input_logprobs=False
+                )
+                self.assertEqual(
+                    metadata.dp_padding_mode,
+                    getattr(dp_attention.DpPaddingMode, padding),
+                )
+                # A rank-uniform platform keeps the synchronized physical mode.
+                self.assertEqual(metadata.forward_mode, mode)
+
+
+class TestCollectiveCapabilities(CustomTestCase):
+    def test_uniform_padding_does_not_consult_variable_length_policy(self):
+        platform = _platform(uniform_dp_padding=True)
+        with (
+            patch.object(platforms, "_current_platform", platform),
+            patch.object(
+                dp_attention,
+                "dp_gather_width",
+                side_effect=AssertionError("variable padding"),
+            ),
+        ):
+            self.assertEqual(
+                dp_attention.DpPaddingMode.get_dp_padding_mode(True, [0, 7]),
+                dp_attention.DpPaddingMode.MAX_LEN,
+            )
+
+    def test_opaque_collective_uses_registered_op(self):
+        coordinator = parallel_state.GroupCoordinator.__new__(
+            parallel_state.GroupCoordinator
+        )
+        coordinator.world_size = 2
+        coordinator.unique_name = "test-group"
+        value = SimpleNamespace(is_cpu=False)
+        platform = _platform(traces_raw_collectives=False)
+        with (
+            patch.object(platforms, "_current_platform", platform),
+            patch.object(parallel_state, "inplace_all_reduce") as reduce,
+        ):
+            self.assertIs(coordinator.all_reduce(value), value)
+        reduce.assert_called_once_with(value, group_name="test-group")
+
+    def test_default_collective_keeps_the_device_communicators(self):
+        coordinator = parallel_state.GroupCoordinator.__new__(
+            parallel_state.GroupCoordinator
+        )
+        coordinator.world_size = 2
+        coordinator.unique_name = "test-group"
+        coordinator.hpu_communicator = Mock(disabled=False)
+        value = SimpleNamespace(is_cpu=False)
+        with (
+            patch.object(platforms, "_current_platform", _platform()),
+            patch.object(parallel_state, "inplace_all_reduce") as reduce,
+        ):
+            result = coordinator.all_reduce(value)
+        reduce.assert_not_called()
+        coordinator.hpu_communicator.all_reduce.assert_called_once_with(value)
+        self.assertIs(result, coordinator.hpu_communicator.all_reduce.return_value)
+
+    def test_host_staged_receive_preserves_requested_device_and_keep_on_host(self):
+        coordinator = parallel_state.GroupCoordinator.__new__(
+            parallel_state.GroupCoordinator
+        )
+        coordinator.world_size = 2
+        coordinator.rank_in_group = 0
+        coordinator.ranks = [0, 1]
+        coordinator.device_group = object()
+        coordinator.cpu_group = object()
+        metadata = parallel_state.TensorMetadata("meta", torch.float32, (2, 3))
+        coordinator.recv_object = Mock(return_value=[("value", metadata)])
+        platform = _platform(device_p2p=False)
+        for keep_on_host in (False, True):
+            with (
+                self.subTest(keep_on_host=keep_on_host),
+                patch.object(platforms, "_current_platform", platform),
+                patch.object(torch.distributed, "is_initialized", return_value=True),
+                patch.object(torch.distributed, "irecv") as receive,
+            ):
+                result = coordinator.recv_tensor_dict(keep_on_host=keep_on_host)
+            received = receive.call_args.args[0]
+            self.assertEqual(received.device.type, "cpu")
+            self.assertIs(receive.call_args.kwargs["group"], coordinator.cpu_group)
+            self.assertEqual(
+                result["value"].device.type, "cpu" if keep_on_host else "meta"
+            )
+            self.assertEqual(result["value"].shape, (2, 3))
+
+    def test_device_p2p_default_receives_on_original_device(self):
+        coordinator = parallel_state.GroupCoordinator.__new__(
+            parallel_state.GroupCoordinator
+        )
+        coordinator.world_size = 2
+        coordinator.rank_in_group = 0
+        coordinator.ranks = [0, 1]
+        coordinator.device_group = object()
+        coordinator.cpu_group = object()
+        coordinator.recv_object = Mock(
+            return_value=[
+                ("value", parallel_state.TensorMetadata("meta", torch.float32, (2, 3)))
+            ]
+        )
+        platform = _platform()
+        with (
+            patch.object(platforms, "_current_platform", platform),
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(torch.distributed, "irecv") as receive,
+        ):
+            result = coordinator.recv_tensor_dict()
+        self.assertEqual(result["value"].device.type, "meta")
+        self.assertIs(receive.call_args.kwargs["group"], coordinator.device_group)
+
+
+if __name__ == "__main__":
+    unittest.main()
