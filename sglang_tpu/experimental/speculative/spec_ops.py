@@ -8,7 +8,7 @@ the warmup needs model config.
 from __future__ import annotations
 
 import math
-from typing import Any, NamedTuple
+from typing import Any
 
 import torch
 
@@ -21,15 +21,10 @@ from sglang_tpu.experimental.speculative.spec_types import (
     VerifyRows,
     map_carry,
 )
+from sglang_tpu.experimental.speculative.verify_logits import VerifyLogitModifiers
 from sglang_tpu.sampling_mask import tpu_filter_probs
 from sglang_tpu.spec_op_warmup import SpecOpWarmupContext
 from sglang_tpu.top_k import tpu_top_k
-
-
-class VerifyLogitModifiers(NamedTuple):
-    acc_additive_penalties: torch.Tensor | None = None
-    acc_scaling_penalties: torch.Tensor | None = None
-    logit_bias: torch.Tensor | None = None
 
 
 @compiled_op()
