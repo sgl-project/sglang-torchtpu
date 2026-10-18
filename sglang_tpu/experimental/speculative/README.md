@@ -125,7 +125,11 @@ idle inputs and selector warmups must retain twice that many candidate columns
 even when the active width shrinks. The worker owns selector warmup because the
 generic spec-op context only knows the active width. Width-dependent worker
 warmups iterate the hook without changing runtime width state; the plugin still
-owns its adaptive policy and model compilation for those widths.
+owns its adaptive policy and model compilation for those widths. A batch with a
+logit bias verifies on full-vocabulary logits: a plugin that verifies on the
+target's distributed top-k must also warm the FULL_VOCAB verify forward and the
+full-vocabulary greedy and candidate accepts at each width (the worker warms the
+bias upload and add per width).
 
 ## DP attention
 

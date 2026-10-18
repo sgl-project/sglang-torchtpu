@@ -112,6 +112,7 @@ from sglang_tpu.experimental.speculative.pd_hidden_pool import (
 )
 from sglang_tpu.experimental.speculative.spec_ops import (
     TARGET_CANDIDATES,
+    apply_verify_logit_bias,
     build_verify_tokens,
     gather_future_bucket_state,
     live_result_rows,
@@ -194,6 +195,10 @@ class TpuSpecWorker(BaseSpecWorker):
     # Opt in only when verification applies the scheduler's additive snapshot
     # at the padded batch size. Live penalizer state is still unsupported.
     supports_additive_penalties = False
+    # The shared verify (_forward_target_verify) adds logit_bias and no other
+    # modifier: adapter-side verify adjustments must leave the bias out, and an
+    # adapter whose verify skips _forward_target_verify must set this False.
+    supports_logit_bias = True
     verifier = ChainVerifier()
 
     def __init__(
@@ -427,6 +432,8 @@ class TpuSpecWorker(BaseSpecWorker):
             self._warmup_swapped_registry_ops()
         if not self._sampled_drafts and get_disagg().disaggregation_mode != "prefill":
             self._warmup_target_only_accept()
+        if get_disagg().disaggregation_mode != "prefill":
+            self._warmup_verify_logit_bias()
         # A PD prefill server never verifies, so its mamba pool has no checkpoints.
         if (
             self._target_has_linear_attn
@@ -1228,6 +1235,28 @@ class TpuSpecWorker(BaseSpecWorker):
                 for op, make_warmup_args in swapped:
                     warmup_compiled_op(op, *make_warmup_args(context))
 
+    def _warmup_verify_logit_bias(self) -> None:
+        """A biased verify's bias upload per batch bucket and its add per verify width."""
+        vocab_size = self.target_worker.model_runner.model_config.vocab_size
+        host_bias = torch.zeros((1, vocab_size))
+        with torch.no_grad(), eager_warmup() as materialize:
+            for pbs in self._b_bucketer().buckets:
+                sampling_info = self._warmup_sampling_info(pbs, vocab_size, greedy=True)
+                sampling_info.logit_bias = host_bias
+                logit_bias = sampling_info.device_logit_bias(pbs)
+                materialize(logit_bias)
+                for width in self.verify_widths():
+                    warmup_compiled_op(
+                        apply_verify_logit_bias,
+                        torch.zeros(
+                            (pbs * width, vocab_size),
+                            dtype=torch.float32,
+                            device=self.device,
+                        ),
+                        logit_bias,
+                        width,
+                    )
+
     def sync_target_tokens(self, next_token_ids: torch.Tensor) -> torch.Tensor:
         """extend()'s sync of the target's sampled tokens."""
         if not self._dp_attention:
@@ -1674,6 +1703,11 @@ class TpuSpecWorker(BaseSpecWorker):
         spec_info: SpecInput,
         logits_output_mode: LogitsOutputMode,
     ) -> LogitsProcessorOutput:
+        padded_bs = bucket_state.seq_lens.shape[0]
+        logit_bias = self._verify_logit_bias(batch, padded_bs)
+        if logit_bias is not None:
+            # The bias moves the target's top-k; accept must read every logit.
+            logits_output_mode = LogitsOutputMode.FULL_VOCAB
         verify_forward_batch = self._build_verify_batch(
             batch=batch,
             bucket_state=bucket_state,
@@ -1693,8 +1727,23 @@ class TpuSpecWorker(BaseSpecWorker):
             # prepare_for_verify leaves TPU attention metadata to the runner.
             skip_attn_backend_init=False,
         )
-        # Algorithm-specific verifiers own any supported logits adjustments.
-        return target_out.logits_output
+        logits_output = target_out.logits_output
+        if logit_bias is not None:
+            logits_output.next_token_logits = apply_verify_logit_bias(
+                logits_output.next_token_logits,
+                logit_bias,
+                verify_tokens.shape[0] // padded_bs,
+            )
+        # Algorithm-specific verifiers own any other supported logits adjustments.
+        return logits_output
+
+    @staticmethod
+    def _verify_logit_bias(batch: ScheduleBatch, padded_bs: int) -> torch.Tensor | None:
+        """The requests' logit bias on device at the batch bucket, or None."""
+        sampling_info = batch.sampling_info
+        if sampling_info is None or sampling_info.logit_bias is None:
+            return None
+        return sampling_info.device_logit_bias(padded_bs)
 
     @staticmethod
     def _live_result_rows(
@@ -1779,11 +1828,14 @@ class TpuSpecWorker(BaseSpecWorker):
         sampling_info = batch.sampling_info
         if sampling_info is None:
             return
+        if sampling_info.logit_bias is not None and not self.supports_logit_bias:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support logit_bias."
+            )
         # Their per-request device state is not bucket-padded, so filter/merge
         # would compile per batch-size pair.
         if (
-            sampling_info.logit_bias is not None
-            or (
+            (
                 sampling_info.acc_additive_penalties is not None
                 and not self.supports_additive_penalties
             )
@@ -1793,9 +1845,7 @@ class TpuSpecWorker(BaseSpecWorker):
                 and sampling_info.penalizer_orchestrator.is_required
             )
         ):
-            raise NotImplementedError(
-                "TpuSpecWorker does not support penalties or logit_bias."
-            )
+            raise NotImplementedError("TpuSpecWorker does not support penalties.")
         # The sort-based target filter keeps different boundary ties than the
         # verify filter, so filtered sampling needs the sort-free path on both.
         filters = _sampled_row_filters(sampling_info)

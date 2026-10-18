@@ -44,9 +44,20 @@ class HostPaddedSamplingInfo(SamplingBatchInfo):
         self.host_pad_bs = batch.host_pad_bs
         self.real_batch_size = len(batch.reqs)
         self._store_host_params(self._live_host_params(), self.real_batch_size)
+        self._drop_unused_bias()
 
     def __len__(self):
         return self.real_batch_size
+
+    def adjusted_filter_batch(self, keep_indices, keep_indices_device):
+        self._drop_unused_bias()
+
+    def _drop_unused_bias(self) -> None:
+        # Core builds a bias for logit_bias {} or zero values, and finished
+        # biased requests leave zero rows; an all-zero bias would keep verify
+        # off the target's distributed top-k.
+        if self.logit_bias is not None and not self.logit_bias.any():
+            self.logit_bias = None
 
     def _filter_params(self, keep_indices, keep_indices_device):
         keep = torch.tensor(keep_indices, dtype=torch.long)
@@ -100,6 +111,14 @@ class HostPaddedSamplingInfo(SamplingBatchInfo):
             for name, fill in _PARAM_FILLS.items()
             if (value := getattr(self, name)) is not None
         }
+
+    def device_logit_bias(self, rows: int) -> torch.Tensor | None:
+        """Upload live bias rows at the forward's physical bucket, with neutral padding."""
+        if self.logit_bias is None:
+            return None
+        return _pad_host_rows(
+            self.logit_bias, rows, 0.0, is_pin_memory_available(self.device)
+        ).to(self.device, non_blocking=True)
 
     def on_device(self) -> SamplingBatchInfo:
         """This info with the sampling param tensors on self.device; HOST_PADDED keeps its bucket rows."""
