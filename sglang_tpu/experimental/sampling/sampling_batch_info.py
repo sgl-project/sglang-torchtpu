@@ -48,6 +48,16 @@ class HostPaddedSamplingInfo(SamplingBatchInfo):
     def __len__(self):
         return self.real_batch_size
 
+    def update_penalties(self):
+        super().update_penalties()
+        # Core builds a zero additive snapshot whenever any penalizer is required,
+        # so a repetition-only batch would run a no-op add every verify step.
+        if self.acc_additive_penalties is not None and not any(
+            not penalizer.is_multiplicative and penalizer.is_required()
+            for penalizer in self.penalizer_orchestrator.penalizers.values()
+        ):
+            self.acc_additive_penalties = None
+
     def _filter_params(self, keep_indices, keep_indices_device):
         keep = torch.tensor(keep_indices, dtype=torch.long)
         self._store_host_params(

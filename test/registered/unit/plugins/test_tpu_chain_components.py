@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU contracts for shared chain acceptance and verify request features."""
 
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -8,15 +9,20 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.model_executor.forward_batch_info import LogitsOutputMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.experimental.speculative import base_spec_worker
+from sglang_tpu.experimental.speculative import base_spec_worker, request_features
 from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
 from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
 from sglang_tpu.experimental.speculative.chain_verifier import ChainVerifier, SpecOps
 from sglang_tpu.experimental.speculative.request_features import (
     REQUEST_CAPABILITIES,
     VerifyRequestFeatures,
+)
+from sglang_tpu.experimental.speculative.spec_ops import (
+    TARGET_CANDIDATES,
+    apply_verify_logit_modifiers,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
     BucketState,
@@ -41,6 +47,32 @@ def _worker() -> TpuBlockSpecWorker:
     return worker
 
 
+class _LiveInfo(SimpleNamespace):
+    """A sampling info with live requests and no request feature unless given."""
+
+    def __init__(self, live=2, **fields):
+        defaults = dict(
+            acc_additive_penalties=None,
+            acc_scaling_penalties=None,
+            has_custom_logit_processor=False,
+        )
+        super().__init__(live=live, **{**defaults, **fields})
+
+    def __len__(self):
+        return self.live
+
+
+def _target_returning(worker, logits):
+    """worker.verify's target forward returns logits; returns the target mock."""
+    target = Mock(
+        return_value=SimpleNamespace(
+            logits_output=LogitsProcessorOutput(next_token_logits=logits)
+        )
+    )
+    worker._target_worker = SimpleNamespace(forward_batch_generation=target)
+    return target
+
+
 def _greedy_step():
     state = SpecState(torch.tensor([0, 0]), torch.tensor([10, 0]), torch.tensor([2, 0]))
     bucket = BucketState(
@@ -50,6 +82,14 @@ def _greedy_step():
         torch.tensor([[1, 2], [3, 2]]), None, torch.tensor([2, 2], dtype=torch.int32)
     )
     return bucket, draft
+
+
+def _verify_patches(worker):
+    return patch.object(
+        worker,
+        "_build_verify_batch",
+        return_value=SimpleNamespace(spec_info=SimpleNamespace()),
+    )
 
 
 class TestChainComponents(CustomTestCase):
@@ -145,6 +185,77 @@ class TestChainComponents(CustomTestCase):
             {(greedy, (pbs * width, 8)) for pbs in (1, 4) for width in (2, 3)},
         )
 
+    def test_unadjusted_verify_keeps_the_top_k_mode_and_ops(self):
+        """Without a logit adjustment, a worker that verifies greedy steps on the
+        target's distributed top-k must keep doing so; full-vocabulary verify
+        gathers every logit on the hot path."""
+        worker = _worker()
+        worker._verify_top_k_width = 4
+        top_ids = torch.zeros((6, TARGET_CANDIDATES), dtype=torch.int32)
+        logits_output = LogitsProcessorOutput(
+            next_token_logits=None,
+            next_token_global_top_k_logits=torch.zeros((6, TARGET_CANDIDATES)),
+            next_token_global_top_k_token_ids=top_ids,
+        )
+        target = Mock(return_value=SimpleNamespace(logits_output=logits_output))
+        worker._target_worker = SimpleNamespace(forward_batch_generation=target)
+        accepted = object()
+        greedy_top_k = Mock(return_value=accepted)
+        worker.verifier = ChainVerifier(
+            ops=SpecOps(accept_greedy_top_k_step=greedy_top_k)
+        )
+        bucket, draft = _greedy_step()
+        with (
+            _verify_patches(worker),
+            patch.object(
+                request_features, "apply_verify_logit_modifiers"
+            ) as add_penalties,
+        ):
+            out, accept = worker.verify(
+                SimpleNamespace(sampling_info=_LiveInfo()), bucket, None, draft, None
+            )
+        forward_batch = target.call_args.kwargs["forward_batch"]
+        self.assertEqual(
+            forward_batch.logits_output_mode, LogitsOutputMode.DISTRIBUTED_TOP_K
+        )
+        add_penalties.assert_not_called()
+        self.assertIs(out, logits_output)
+        self.assertIs(accept, accepted)
+        self.assertIs(greedy_top_k.call_args.args[0], top_ids)
+
+    def test_feature_warmup_covers_every_bucket_and_width(self):
+        worker = _worker()
+        worker.device = torch.device("cpu")
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(model_config=SimpleNamespace(vocab_size=8))
+        )
+        calls = []
+        with (
+            patch.object(torch.accelerator, "current_stream"),
+            patch.object(
+                worker, "_b_bucketer", return_value=SimpleNamespace(buckets=[1, 4])
+            ),
+            patch.object(worker, "verify_widths", return_value=(2, 3)),
+            patch.object(
+                request_features,
+                "warmup_compiled_op",
+                lambda op, *args: calls.append((op, *args)),
+            ),
+        ):
+            worker._warmup_request_features()
+
+        def key(op, logits, modifiers, width):
+            # A penalty kind is warmed alone, as serving applies it.
+            (name,) = [n for n, v in zip(modifiers._fields, modifiers) if v is not None]
+            return op, logits.shape, getattr(modifiers, name).shape, name, width
+
+        expected = {
+            (apply_verify_logit_modifiers, (pbs * width, 8), (pbs, 8), name, width)
+            for pbs, width in itertools.product((1, 4), (2, 3))
+            for name in ("acc_additive_penalties", "acc_scaling_penalties")
+        }
+        self.assertEqual({key(*call) for call in calls}, expected)
+
     def test_request_features_are_opt_in_per_worker_class(self):
         """A subclass of a worker whose shared verify applies features is an adapter
         verifying on its own unless it opts in: inheriting the stage would apply its
@@ -177,6 +288,80 @@ class TestChainComponents(CustomTestCase):
             - {"supports_draft_step_schedule"},
             set(REQUEST_CAPABILITIES),
         )
+
+    def test_featured_verify_applies_penalties_then_processors_on_live_rows(self):
+        """The shared verify applies a request's penalty snapshots to its verify rows
+        in the sampler's order (additive, scaling, then custom processors), leaves
+        bucket padding alone, and reads every logit."""
+        from sglang.srt.sampling.sampling_batch_info import ProcessorEntry
+
+        worker = _worker()
+        worker._verify_top_k_width = 4
+        vocab = 5
+        logits = torch.arange(30, dtype=torch.float32).reshape(6, 5) % 7 - 2
+        target = _target_returning(worker, logits.clone())
+        additive = torch.full((1, vocab), -1.0)
+        scaling = torch.ones((1, vocab))
+        scaling[0, 3] = 2.0
+        seen = []
+
+        def processor(rows, params):
+            # Sees the penalized rows; bans token 4 for its request.
+            seen.append(rows.clone())
+            rows[:, 4] = float("-inf")
+            return rows
+
+        info = _LiveInfo(
+            live=1,
+            acc_additive_penalties=additive,
+            acc_scaling_penalties=scaling,
+            has_custom_logit_processor=True,
+            custom_logit_processor={
+                "ban": ProcessorEntry(
+                    processor=processor, rows=[0], indices=torch.tensor([0])
+                )
+            },
+            custom_params=[None],
+            device="cpu",
+        )
+        bucket, draft = _greedy_step()
+        with _verify_patches(worker):
+            out, _ = worker.verify(
+                SimpleNamespace(sampling_info=info), bucket, None, draft, None
+            )
+        forward_batch = target.call_args.kwargs["forward_batch"]
+        self.assertEqual(forward_batch.logits_output_mode, LogitsOutputMode.FULL_VOCAB)
+        live = logits[:3] - 1.0
+        live = torch.where(live > 0, live / scaling, live * scaling)
+        torch.testing.assert_close(seen[0], live)
+        live[:, 4] = float("-inf")
+        torch.testing.assert_close(out.next_token_logits[:3], live)
+        torch.testing.assert_close(out.next_token_logits[3:], logits[3:])
+
+    def test_built_in_workers_admit_exactly_what_their_shared_verify_applies(self):
+        """A supports_* capability without the stage feature would admit requests
+        whose feature nothing applies; the stage without it would double an
+        adapter's own application."""
+        from sglang_tpu.experimental.speculative.chain_spec_worker import (
+            TpuChainSpecWorker,
+        )
+
+        capabilities = {
+            "penalties": (
+                "supports_additive_penalties",
+                "supports_scaling_penalties",
+            ),
+            "custom_logit_processor": ("supports_custom_logit_processor",),
+        }
+        for cls in (TpuSpecWorker, TpuChainSpecWorker, TpuBlockSpecWorker):
+            for feature, flags in capabilities.items():
+                with self.subTest(worker=cls.__name__, feature=feature):
+                    applied = getattr(cls.request_features, feature)
+                    self.assertEqual(
+                        [getattr(cls, flag) for flag in flags], [applied] * len(flags)
+                    )
+        # An adapter on the base keeps owning every feature.
+        self.assertEqual(TpuSpecWorker.request_features, VerifyRequestFeatures())
 
 
 if __name__ == "__main__":
