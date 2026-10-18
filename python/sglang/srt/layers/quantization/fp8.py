@@ -685,7 +685,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 output_size,
                 output_size_per_partition,
                 output_partition_sizes,
-                skip_block_quant_check or (_is_tpu and not use_mxfp8),
+                skip_block_quant_check,
             )
         else:
             block_n, block_k = None, None
@@ -713,33 +713,17 @@ class Fp8LinearMethod(LinearMethodBase):
 
                 scale_dtype = torch.uint8 if use_mxfp8 else torch.float32
                 scale_init = torch.zeros if scale_dtype == torch.uint8 else torch.empty
-                if _is_tpu and not use_mxfp8:
-                    from sglang_tpu.fp8_linear import (
-                        compute_tpu_fp8_linear_scale_shape,
-                    )
-
-                    scale_rows, scale_cols = compute_tpu_fp8_linear_scale_shape(
-                        layer,
-                        input_size=input_size,
-                        input_size_per_partition=input_size_per_partition,
-                        output_size=output_size,
-                        output_size_per_partition=output_size_per_partition,
-                        output_partition_sizes=output_partition_sizes,
-                        block_n=block_n,
-                        block_k=block_k,
-                    )
-                else:
-                    scale_rows, scale_cols = cls._block_scale_shape(
-                        layer,
-                        input_size=input_size,
-                        input_size_per_partition=input_size_per_partition,
-                        output_size=output_size,
-                        output_size_per_partition=output_size_per_partition,
-                        output_partition_sizes=output_partition_sizes,
-                        block_n=block_n,
-                        block_k=block_k,
-                        use_mxfp8=use_mxfp8,
-                    )
+                scale_rows, scale_cols = cls._block_scale_shape(
+                    layer,
+                    input_size=input_size,
+                    input_size_per_partition=input_size_per_partition,
+                    output_size=output_size,
+                    output_size_per_partition=output_size_per_partition,
+                    output_partition_sizes=output_partition_sizes,
+                    block_n=block_n,
+                    block_k=block_k,
+                    use_mxfp8=use_mxfp8,
+                )
                 scale = BlockQuantScaleParameter(
                     data=scale_init(
                         scale_rows,
@@ -1274,23 +1258,6 @@ class Fp8LinearMethod(LinearMethodBase):
         layer.input_scale = None
 
     def process_weights_after_loading(self, layer: Module) -> None:
-        if _is_tpu and not self.use_mxfp8:
-            from sglang_tpu.fp8_linear import (
-                prepare_tpu_fp8_linear_weights,
-                prepare_tpu_online_fp8_linear_weights,
-            )
-
-            if self.block_quant:
-                self.process_weights_after_loading_block_quant(layer)
-                prepare_tpu_fp8_linear_weights(
-                    layer,
-                    weight_block_size=self.quant_config.weight_block_size,
-                )
-                return
-            if not self.is_checkpoint_fp8_serialized:
-                prepare_tpu_online_fp8_linear_weights(layer)
-                return
-
         if self.block_quant:
             self.process_weights_after_loading_block_quant(layer)
             # Only LinearBase defines this; an MXFP8 ParallelLMHead does not.
@@ -1546,20 +1513,6 @@ class Fp8LinearMethod(LinearMethodBase):
                 **extra_kwargs,
             )
             return out
-
-        if (
-            _is_tpu
-            and not self.use_mxfp8
-            and (not self.block_quant or layer.weight_block_size is None)
-        ):
-            from sglang_tpu.fp8_linear import apply_tpu_fp8_linear
-
-            return apply_tpu_fp8_linear(
-                x=x,
-                weight=layer.weight,
-                weight_scale=layer.weight_scale,
-                bias=bias,
-            )
 
         if self.block_quant:
             if self.use_npu_block_fp8:

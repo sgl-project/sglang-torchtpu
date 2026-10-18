@@ -149,12 +149,26 @@ def _classes_deriving_from(names, root, package):
 
 # The registrations TpuSRTPlatform.init_backend() runs.
 _TPU_REPLACEMENT_REGISTRATIONS = (
+    "sglang_tpu.quantization.dense_fp8:register_dense_fp8_methods",
     "sglang_tpu.quantization.moe:register_moe_quantization_methods",
 )
 
-# Core subclasses of a TPU-replaced base that TPU never builds, so they need no
-# replacement of their own.
+# Core classes the scan finds that need no replacement of their own: TPU never
+# builds them, no TPU branch of the base applied to them, or their base only
+# shares a replaced base's name (the scan matches names).
 _CORE_SUBCLASSES_NOT_BUILT_ON_TPU = {
+    "sglang.multimodal_gen.runtime.layers.quantization.flux3_prims_ts.Flux3Fp8LinearMethod": (
+        "derives from the diffusion runtime's own Fp8LinearMethod, not the replaced one"
+    ),
+    "sglang.multimodal_gen.runtime.layers.quantization.fp8.BlockActivationFp8LinearMethod": (
+        "derives from the diffusion runtime's own Fp8LinearMethod, not the replaced one"
+    ),
+    "sglang.multimodal_gen.runtime.layers.quantization.mxfp8.ComfyMXFP8LinearMethod": (
+        "MXFP8 only; every TPU branch Fp8LinearMethod had skipped MXFP8"
+    ),
+    "sglang.multimodal_gen.runtime.layers.quantization.mxfp8_online.MXFP8OnlineLinearMethod": (
+        "derives from the diffusion runtime's own Fp8LinearMethod, not the replaced one"
+    ),
     "sglang.srt.hardware_backend.npu.quantization.block_fp8_moe.NPUBlockFp8MoEMethod": (
         "built only by the NPU quantization configs"
     ),
