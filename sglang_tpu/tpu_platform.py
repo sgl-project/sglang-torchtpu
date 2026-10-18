@@ -1557,6 +1557,10 @@ class TpuSRTPlatform(SRTPlatform):
     def get_quantization_config(
         self, quantization: str
     ) -> Optional[Type[QuantizationConfig]]:
+        if quantization == "compressed-tensors":
+            from sglang_tpu.quantization.moe import TpuCompressedTensorsConfig
+
+            return TpuCompressedTensorsConfig
         if quantization == "modelopt_fp4":
             from sglang_tpu.quantization.modelopt_fp4 import (
                 TpuModelOptCompatibleFp4Config,
@@ -2083,6 +2087,9 @@ class TpuSRTPlatform(SRTPlatform):
             rank_slice._load()
             traced_rank._load()
             _register_attention_backends()
+            from sglang_tpu.quantization.moe import register_moe_quantization_methods
+
+            register_moe_quantization_methods()
             from sglang_tpu.envs import envs as tpu_envs
 
             if tpu_envs.SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL.get():

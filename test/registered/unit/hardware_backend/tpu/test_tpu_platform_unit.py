@@ -239,6 +239,7 @@ class TestTpuPlatformInitialization(CustomTestCase):
                 side_effect=lambda: calls.append(("traced_rank", None)),
             ),
             patch("sglang_tpu.tpu_platform._register_models"),
+            patch("sglang_tpu.quantization.moe.register_moe_quantization_methods"),
         ):
             self.platform.init_backend()
 
@@ -281,6 +282,7 @@ class TestTpuPlatformInitialization(CustomTestCase):
                 "sglang_tpu.tpu_platform._register_models",
                 side_effect=register,
             ) as register_models,
+            patch("sglang_tpu.quantization.moe.register_moe_quantization_methods"),
         ):
             self.platform.init_backend()
 

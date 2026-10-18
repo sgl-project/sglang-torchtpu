@@ -104,7 +104,10 @@ class TestMuseSparkExpertQuantConfig(CustomTestCase):
         )
         method = modelopt_fp4.TpuModelOptNvFp4FusedMoEMethod(nvfp4)
         backend = MoeRunnerBackend.PALLAS_TPU_FUSED_RS
-        with patch.object(modelopt_fp4, "get_moe_runner_backend", return_value=backend):
+        with (
+            patch.object(modelopt_fp4, "get_moe_runner_backend", return_value=backend),
+            patch("sglang_tpu.moe.pallas.fused_moe_op._build_fused_moe_op"),
+        ):
             method.create_moe_runner(torch.nn.Module(), MoeRunnerConfig())
         self.assertIs(method.get_moe_runner_backend(torch.nn.Module()), backend)
 
