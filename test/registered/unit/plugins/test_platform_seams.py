@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import msgspec
+import torch
 
 import sglang.srt.platforms as platforms_module
 from sglang.srt.compilation import helper_compile
@@ -706,6 +707,26 @@ class TestExactClassChecks(CustomTestCase):
             if not names <= _EXACT_CLASS_CHECK_ALLOWLIST.get(path, set())
         ]
         self.assertEqual(unexpected, [])
+
+
+class TestFp8BlockScaleShapeHook(CustomTestCase):
+    def test_a_subclass_sets_the_block_scale_shape(self):
+        class _FixedScaleShape(Fp8LinearMethod):
+            @staticmethod
+            def _block_scale_shape(layer, **shape):
+                return (5, 3)
+
+        def scale_shape(method_cls):
+            layer = torch.nn.Module()
+            layer.tp_group = None
+            method_cls(_fp8_block_config()).create_weights(
+                layer, 256, [256], 256, 256, torch.bfloat16, weight_loader=None
+            )
+            return tuple(layer.weight_scale_inv.shape)
+
+        # The default keeps the ceil-division geometry: one scale per 128x128 block.
+        self.assertEqual(scale_shape(Fp8LinearMethod), (2, 2))
+        self.assertEqual(scale_shape(_FixedScaleShape), (5, 3))
 
 
 class TestPluginSubclassesFollowReplacements(CustomTestCase):
