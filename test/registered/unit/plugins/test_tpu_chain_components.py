@@ -21,6 +21,7 @@ from sglang_tpu.experimental.speculative.request_features import (
 from sglang_tpu.experimental.speculative.spec_ops import (
     TARGET_CANDIDATES,
     apply_verify_logit_bias,
+    apply_verify_logit_modifiers,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
     BucketState,
@@ -42,6 +43,33 @@ def _worker() -> TpuBlockSpecWorker:
     worker._rng_step = torch.zeros((1,), dtype=torch.int64)
     worker.make_verify_input = Mock()
     return worker
+
+
+class _LiveInfo(SimpleNamespace):
+    """A sampling info with live requests and no request feature unless given."""
+
+    def __init__(self, live=2, **fields):
+        defaults = dict(
+            logit_bias=None,
+            acc_additive_penalties=None,
+            acc_scaling_penalties=None,
+            has_custom_logit_processor=False,
+        )
+        super().__init__(live=live, **{**defaults, **fields})
+
+    def __len__(self):
+        return self.live
+
+
+def _target_returning(worker, logits):
+    """worker.verify's target forward returns logits; returns the target mock."""
+    target = Mock(
+        return_value=SimpleNamespace(
+            logits_output=LogitsProcessorOutput(next_token_logits=logits)
+        )
+    )
+    worker._target_worker = SimpleNamespace(forward_batch_generation=target)
+    return target
 
 
 def _greedy_step():
@@ -139,7 +167,7 @@ class TestChainComponents(CustomTestCase):
         worker._target_worker = SimpleNamespace(forward_batch_generation=target)
         bias = torch.zeros((2, 5))
         bias[0, 4] = 5.0
-        sampling_info = SimpleNamespace(
+        sampling_info = _LiveInfo(
             logit_bias=torch.zeros((1, 5)), device_logit_bias=Mock(return_value=bias)
         )
         bucket, draft = _greedy_step()
@@ -176,7 +204,7 @@ class TestChainComponents(CustomTestCase):
         worker.verifier = ChainVerifier(
             ops=SpecOps(accept_greedy_top_k_step=greedy_top_k)
         )
-        sampling_info = SimpleNamespace(logit_bias=None, device_logit_bias=Mock())
+        sampling_info = _LiveInfo(device_logit_bias=Mock())
         bucket, draft = _greedy_step()
         with (
             patch.object(
@@ -185,6 +213,9 @@ class TestChainComponents(CustomTestCase):
                 return_value=SimpleNamespace(spec_info=SimpleNamespace()),
             ),
             patch.object(request_features, "apply_verify_logit_bias") as add_bias,
+            patch.object(
+                request_features, "apply_verify_logit_modifiers"
+            ) as add_penalties,
         ):
             out, accept = worker.verify(
                 SimpleNamespace(sampling_info=sampling_info), bucket, None, draft, None
@@ -195,6 +226,7 @@ class TestChainComponents(CustomTestCase):
         )
         sampling_info.device_logit_bias.assert_not_called()
         add_bias.assert_not_called()
+        add_penalties.assert_not_called()
         self.assertIs(out, logits_output)
         self.assertIs(accept, accepted)
         self.assertIs(greedy_top_k.call_args.args[0], top_ids)
@@ -220,15 +252,28 @@ class TestChainComponents(CustomTestCase):
             ),
         ):
             worker._warmup_request_features()
+
+        def rows(modifier):
+            if isinstance(modifier, torch.Tensor):
+                return modifier.shape, None
+            # A penalty kind is warmed alone, as serving applies it.
+            (name,) = [n for n, v in zip(modifier._fields, modifier) if v is not None]
+            return getattr(modifier, name).shape, name
+
         self.assertEqual(
             {
-                (op, logits.shape, bias.shape, width)
-                for op, logits, bias, width in calls
+                (op, logits.shape, *rows(modifier), width)
+                for op, logits, modifier, width in calls
             },
             {
-                (apply_verify_logit_bias, (pbs * width, 8), (pbs, 8), width)
+                (op, (pbs * width, 8), (pbs, 8), name, width)
                 for pbs in (1, 4)
                 for width in (2, 3)
+                for op, name in (
+                    (apply_verify_logit_bias, None),
+                    (apply_verify_logit_modifiers, "acc_additive_penalties"),
+                    (apply_verify_logit_modifiers, "acc_scaling_penalties"),
+                )
             },
         )
 
@@ -301,6 +346,92 @@ class TestChainComponents(CustomTestCase):
             {name for name in vars(TpuSpecWorker) if name.startswith("supports_")},
             set(REQUEST_CAPABILITIES),
         )
+
+    def test_featured_verify_applies_penalties_bias_then_processors_on_live_rows(self):
+        """The shared verify applies a request's penalty snapshots and bias to its
+        verify rows in the sampler's order (additive, scaling, bias, then custom
+        processors), leaves bucket padding alone, and reads every logit."""
+        from sglang.srt.sampling.sampling_batch_info import ProcessorEntry
+
+        worker = _worker()
+        worker._verify_top_k_width = 4
+        vocab = 5
+        logits = torch.arange(30, dtype=torch.float32).reshape(6, 5) % 7 - 2
+        target = _target_returning(worker, logits.clone())
+        additive = torch.full((1, vocab), -1.0)
+        scaling = torch.ones((1, vocab))
+        scaling[0, 3] = 2.0
+        bias = torch.zeros((2, vocab))
+        bias[0, 1] = 0.5
+        seen = []
+
+        def processor(rows, params):
+            # Sees the penalized, biased rows; bans token 4 for its request.
+            seen.append(rows.clone())
+            rows[:, 4] = float("-inf")
+            return rows
+
+        info = _LiveInfo(
+            live=1,
+            acc_additive_penalties=additive,
+            acc_scaling_penalties=scaling,
+            logit_bias=torch.zeros((1, vocab)),
+            device_logit_bias=Mock(return_value=bias),
+            has_custom_logit_processor=True,
+            custom_logit_processor={
+                "ban": ProcessorEntry(
+                    processor=processor, rows=[0], indices=torch.tensor([0])
+                )
+            },
+            custom_params=[None],
+            device="cpu",
+        )
+        bucket, draft = _greedy_step()
+        with patch.object(
+            worker,
+            "_build_verify_batch",
+            return_value=SimpleNamespace(spec_info=SimpleNamespace()),
+        ):
+            out, _ = worker.verify(
+                SimpleNamespace(sampling_info=info), bucket, None, draft, None
+            )
+        forward_batch = target.call_args.kwargs["forward_batch"]
+        self.assertEqual(forward_batch.logits_output_mode, LogitsOutputMode.FULL_VOCAB)
+        live = logits[:3] - 1.0
+        live = torch.where(live > 0, live / scaling, live * scaling) + bias[0]
+        torch.testing.assert_close(seen[0], live)
+        live[:, 4] = float("-inf")
+        torch.testing.assert_close(out.next_token_logits[:3], live)
+        torch.testing.assert_close(out.next_token_logits[3:], logits[3:])
+
+    def test_built_in_workers_admit_exactly_what_their_shared_verify_applies(self):
+        """A supports_* capability without the stage feature would admit requests
+        whose feature nothing applies; the stage without it would double an
+        adapter's own application."""
+        from sglang_tpu.experimental.speculative.base_spec_worker import (
+            TpuSpecWorker,
+        )
+        from sglang_tpu.experimental.speculative.chain_spec_worker import (
+            TpuChainSpecWorker,
+        )
+
+        capabilities = {
+            "logit_bias": ("supports_logit_bias",),
+            "penalties": (
+                "supports_additive_penalties",
+                "supports_scaling_penalties",
+            ),
+            "custom_logit_processor": ("supports_custom_logit_processor",),
+        }
+        for cls in (TpuSpecWorker, TpuChainSpecWorker, TpuBlockSpecWorker):
+            for feature, flags in capabilities.items():
+                with self.subTest(worker=cls.__name__, feature=feature):
+                    applied = getattr(cls.request_features, feature)
+                    self.assertEqual(
+                        [getattr(cls, flag) for flag in flags], [applied] * len(flags)
+                    )
+        # An adapter on the base keeps owning every feature but the bias.
+        self.assertEqual(TpuSpecWorker.request_features, VerifyRequestFeatures())
 
 
 if __name__ == "__main__":

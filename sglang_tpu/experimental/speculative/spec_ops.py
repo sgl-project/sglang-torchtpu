@@ -40,6 +40,23 @@ def apply_verify_logit_bias(
     return result
 
 
+@compiled_op()
+def apply_verify_logit_modifiers(
+    logits: torch.Tensor, modifiers: VerifyLogitModifiers, num_verify_rows: int
+) -> torch.Tensor:
+    """logits with each request's modifier rows applied to its num_verify_rows rows.
+
+    Rows past the modifiers' requests (bucket padding) keep their logits.
+    """
+    result = logits.clone()
+    adjust_verify_logits(
+        next_token_logits=result,
+        sampling_info=modifiers,
+        draft_token_num=num_verify_rows,
+    )
+    return result
+
+
 def sample_tokens(
     logits: torch.Tensor,
     temperatures: torch.Tensor,

@@ -1640,7 +1640,10 @@ class TestExperimentalSpecHooks(CustomTestCase):
             TpuBlockSpecWorker,
         )
 
-        worker = object.__new__(TpuBlockSpecWorker)
+        class AdapterBlockSpecWorker(TpuBlockSpecWorker):
+            """An adapter verifying on its own: main's default-off capabilities."""
+
+        worker = object.__new__(AdapterBlockSpecWorker)
         worker._bsearch_filtering = False
 
         def batch(top_k=1, top_p=1.0, custom=False):
@@ -1720,8 +1723,39 @@ class TestExperimentalSpecHooks(CustomTestCase):
         self.assertIsNone(payload.topk_p)
         self.assertIsNone(payload.hidden_states)
 
+    def test_repetition_only_batch_snapshots_no_additive_penalty(self):
+        """Core builds a zero additive snapshot whenever any penalizer runs; the
+        verify would add it every step for a repetition-only batch."""
+        batch = self.batch([2, 5], spec_algorithm=SpeculativeAlgorithm.EAGLE)
+        for req in batch.reqs:
+            req.origin_input_ids = [1]
+            req.output_ids = [3]
+        batch.reqs[0].sampling_params.repetition_penalty = 1.3
+        batch.sampling_info = SamplingBatchInfo.from_schedule_batch(batch, 32)
+        snapshot = batch.sampling_info.copy_for_forward()
+        self.assertIsNone(snapshot.acc_additive_penalties)
+        self.assertIsNotNone(snapshot.acc_scaling_penalties)
+        batch.reqs[1].sampling_params.frequency_penalty = 0.5
+        batch.sampling_info = SamplingBatchInfo.from_schedule_batch(batch, 32)
+        snapshot = batch.sampling_info.copy_for_forward()
+        self.assertEqual(snapshot.acc_additive_penalties.shape, (2, 32))
+        self.assertIsNotNone(snapshot.acc_scaling_penalties)
+
     def test_decode_prep_accumulates_penalties_before_forward_snapshot(self):
-        batch = self.batch([0, 1], spec_algorithm=SpeculativeAlgorithm.EAGLE)
+        """Each decode prep adds the last emitted token to the penalties once, for
+        the chain and block algorithms alike. Upstream #47020 also cumulates in core
+        spec_prepare_for_decode for DFLASH/DSPARK, which the TPU hook delegates to:
+        a sync that brings it counts every token twice and fails this test."""
+        for algorithm in (
+            SpeculativeAlgorithm.EAGLE,
+            SpeculativeAlgorithm.DFLASH,
+            SpeculativeAlgorithm.DSPARK,
+        ):
+            with self.subTest(algorithm=algorithm.name):
+                self._check_decode_prep_penalty_accumulation(algorithm)
+
+    def _check_decode_prep_penalty_accumulation(self, algorithm):
+        batch = self.batch([0, 1], spec_algorithm=algorithm)
         for req in batch.reqs:
             req.origin_input_ids = [1]
             req.output_ids = []
@@ -1740,6 +1774,13 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 draft_info, "max_speculative_num_draft_tokens", return_value=4
             ),
             patch.object(draft_info.HostPaddedDraftInput, "_plan_verify_window"),
+            # Core's prep (the block algorithms' route) reads the mamba config.
+            patch(
+                "sglang.srt.speculative.spec_utils.get_exec",
+                return_value=SimpleNamespace(
+                    mamba=SimpleNamespace(enable_mamba_extra_buffer_lazy=False)
+                ),
+            ),
         ):
             for tokens, repeated_penalty in (([2], -0.75), ([2], -1.0), ([4, 5], -1.0)):
                 batch.reqs[0].output_ids.extend(tokens)

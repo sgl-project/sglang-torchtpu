@@ -65,6 +65,9 @@ from sglang_tpu.experimental.speculative.eagle3.eagle3_draft_worker import (
 from sglang_tpu.experimental.speculative.mtp.mtp_draft_worker import (
     TpuMtpDraftWorker,
 )
+from sglang_tpu.experimental.speculative.request_features import (
+    BUILT_IN_REQUEST_FEATURES,
+)
 from sglang_tpu.experimental.speculative.spec_ops import (
     build_chain_block_inputs,
     commit_carry,
@@ -104,6 +107,10 @@ def _rebind_tensor(tensor: torch.Tensor, update: torch.Tensor) -> None:
 
 
 class TpuChainSpecWorker(TpuSpecWorker):
+    request_features = BUILT_IN_REQUEST_FEATURES
+    supports_additive_penalties = supports_scaling_penalties = True
+    supports_custom_logit_processor = True
+
     def __init__(
         self,
         server_args: ServerArgs,
