@@ -121,6 +121,10 @@ class HostPaddedSamplingInfo(SamplingBatchInfo):
         ).to(self.device, non_blocking=True)
 
     def _apply_post_grammar_logits_transforms(self, logits):
+        # Prefill only, eager and not warmed: logit bias is rare. Pending eager
+        # ops fuse into the sampler's next program, so the first biased prefills
+        # compile once per (logits row count x sampler variant), plus the
+        # [rows, V] upload where no verify warmup ran (a PD prefill server).
         bias = self.device_logit_bias(logits.shape[0])
         if bias is not None:
             logits.add_(bias)
