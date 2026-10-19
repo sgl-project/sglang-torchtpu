@@ -16,7 +16,6 @@
     "python/sglang/srt/layers/layer_boundary/prepare.py": 3,
     "python/sglang/srt/layers/linear.py": 8,
     "python/sglang/srt/layers/logits_processor.py": 11,
-    "python/sglang/srt/layers/moe/fused_moe_triton/layer.py": 2,
     "python/sglang/srt/layers/moe/token_dispatcher/standard.py": 3,
     "python/sglang/srt/layers/moe/topk.py": 10,
     "python/sglang/srt/layers/moe/utils.py": 4,
