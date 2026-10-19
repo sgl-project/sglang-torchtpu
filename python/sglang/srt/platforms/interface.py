@@ -77,7 +77,9 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     hicache_device_kernels: bool = False
     supports_pynccl: bool = False
     # Fork-local fields below; each default is today's non-TPU behaviour, so
-    # unlike the upstream fields some default to True.
+    # unlike the upstream fields some default to True. A field no core code reads
+    # yet is a seam awaiting its consumer: the PR adopting it checks each
+    # platform's value.
     # req_to_token, the SWA index mapping and decode out_cache_loc live on the host.
     kv_index_tables_on_host: bool = False
     # Every new tensor shape compiles a program; core keeps shapes bucketed and static.
