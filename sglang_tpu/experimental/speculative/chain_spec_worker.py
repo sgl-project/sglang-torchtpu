@@ -110,7 +110,7 @@ class TpuChainSpecWorker(TpuSpecWorker):
     supports_draft_step_schedule = True
     request_features = BUILT_IN_REQUEST_FEATURES
     supports_additive_penalties = supports_scaling_penalties = True
-    supports_custom_logit_processor = True
+    supports_custom_logit_processor = supports_grammar = True
 
     def __init__(
         self,

@@ -880,6 +880,7 @@ class TpuSpecWorker(BaseSpecWorker):
             verify_input=verify_input,
             spec_info=spec_info,
             logits_output_mode=self._verify_logits_output_mode(bucket, draft_result),
+            grammar_barrier=grammar_barrier,
         )
         accept = self._accept(bucket, draft_result, logits_output)
         self._check_rank_agreement(accept)
@@ -1394,9 +1395,6 @@ class TpuSpecWorker(BaseSpecWorker):
             vocab_size=vocab_size,
             buckets=self._b_bucketer().buckets,
             widths=self.verify_widths(),
-            sampling_info_at=lambda pbs: self._warmup_sampling_info(
-                pbs, vocab_size, greedy=True
-            ),
         )
 
     def sync_target_tokens(self, next_token_ids: torch.Tensor) -> torch.Tensor:
@@ -1839,10 +1837,11 @@ class TpuSpecWorker(BaseSpecWorker):
         verify_input: TpuSpecVerifyInput,
         spec_info: SpecInput,
         logits_output_mode: LogitsOutputMode,
+        grammar_barrier: Callable[[], None] | None = None,
     ) -> LogitsProcessorOutput:
         padded_bs = bucket_state.seq_lens.shape[0]
         adjustments = self.request_features.verify_adjustments(
-            batch=batch, padded_bs=padded_bs
+            batch=batch, padded_bs=padded_bs, verify_tokens=verify_tokens
         )
         if adjustments is not None:
             # An adjustment moves the target's top-k; accept must read every logit.
@@ -1871,6 +1870,7 @@ class TpuSpecWorker(BaseSpecWorker):
             logits_output.next_token_logits = adjustments.apply(
                 logits_output.next_token_logits,
                 num_verify_rows=verify_tokens.shape[0] // padded_bs,
+                grammar_barrier=grammar_barrier,
             )
         # Algorithm-specific verifiers own any other supported logits adjustments.
         return logits_output
