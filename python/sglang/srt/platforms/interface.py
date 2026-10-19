@@ -80,6 +80,7 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     # DP gather/scatter supports only equal per-rank blocks (DpPaddingMode.MAX_LEN).
     uniform_dp_padding: bool = False
     # Compiled programs must be identical on every rank; no rank-dependent branches.
+    # Requires uniform_dp_padding: rank-uniform gather/scatter use equal slots.
     rank_uniform_graphs: bool = False
     # Device tensors can be sent point-to-point without a host copy.
     device_p2p: bool = True
@@ -88,6 +89,10 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     # maybe_compile leaves free-standing tensor helpers eager instead of
     # torch.compile-ing them.
     eager_helpers: bool = False
+
+    def __post_init__(self):
+        if self.rank_uniform_graphs and not self.uniform_dp_padding:
+            raise ValueError("rank_uniform_graphs requires uniform_dp_padding")
 
 
 class WeightUpdateReceiver:
