@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU contracts for shared chain acceptance."""
 
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -20,6 +21,7 @@ from sglang_tpu.experimental.speculative.request_features import (
 )
 from sglang_tpu.experimental.speculative.spec_ops import (
     TARGET_CANDIDATES,
+    apply_token_bitmask,
     apply_verify_logit_bias,
     apply_verify_logit_modifiers,
 )
@@ -70,6 +72,48 @@ def _target_returning(worker, logits):
     )
     worker._target_worker = SimpleNamespace(forward_batch_generation=target)
     return target
+
+
+class _PackedChainGrammar:
+    """A packed-bitmask FSM allowing only the token after its accepted count.
+
+    Its own apply raises: the backends' TPU apply is a torch.compile kernel that
+    nothing warms, so verify must mask through the plugin's warmed op.
+    """
+
+    def __init__(self):
+        self.tokens = []
+        self.finished = False
+
+    def allocate_vocab_mask(self, vocab_size, batch_size, device):
+        return torch.full((batch_size, 1), -1, dtype=torch.int32)
+
+    def fill_vocab_mask(self, mask, idx):
+        mask[idx, 0] = 1 << (len(self.tokens) + 1)
+
+    def accept_token(self, token):
+        if token != len(self.tokens) + 1:
+            raise ValueError(token)
+        self.tokens.append(token)
+
+    def rollback(self, n):
+        del self.tokens[-n:]
+
+    def is_terminated(self):
+        return len(self.tokens) >= 3
+
+    def apply_vocab_mask(self, logits, vocab_mask):
+        raise AssertionError("verify must mask through the warmed plugin op")
+
+
+def _reference_bitmask(logits, bitmask):
+    expected = logits.clone()
+    for row in range(logits.shape[0]):
+        for token in range(min(logits.shape[1], 32 * bitmask.shape[1])):
+            word = int(bitmask[row, token // 32]) & 0xFFFFFFFF
+            if not (word >> (token % 32)) & 1:
+                expected[row, token] = -float("inf")
+    return expected
 
 
 def _greedy_step():
@@ -177,7 +221,11 @@ class TestChainComponents(CustomTestCase):
             return_value=SimpleNamespace(spec_info=SimpleNamespace()),
         ):
             _, accept = worker.verify(
-                SimpleNamespace(sampling_info=sampling_info), bucket, None, draft, None
+                SimpleNamespace(has_grammar=False, sampling_info=sampling_info),
+                bucket,
+                None,
+                draft,
+                None,
             )
         sampling_info.device_logit_bias.assert_called_once_with(2)
         forward_batch = target.call_args.kwargs["forward_batch"]
@@ -218,7 +266,11 @@ class TestChainComponents(CustomTestCase):
             ) as add_penalties,
         ):
             out, accept = worker.verify(
-                SimpleNamespace(sampling_info=sampling_info), bucket, None, draft, None
+                SimpleNamespace(has_grammar=False, sampling_info=sampling_info),
+                bucket,
+                None,
+                draft,
+                None,
             )
         forward_batch = target.call_args.kwargs["forward_batch"]
         self.assertEqual(
@@ -253,29 +305,36 @@ class TestChainComponents(CustomTestCase):
         ):
             worker._warmup_request_features()
 
-        def rows(modifier):
-            if isinstance(modifier, torch.Tensor):
-                return modifier.shape, None
+        def key(op, logits, arg, *width):
+            if isinstance(arg, torch.Tensor):
+                return op, logits.shape, arg.shape, *width
             # A penalty kind is warmed alone, as serving applies it.
-            (name,) = [n for n, v in zip(modifier._fields, modifier) if v is not None]
-            return getattr(modifier, name).shape, name
+            (name,) = [n for n, v in zip(arg._fields, arg) if v is not None]
+            return op, logits.shape, getattr(arg, name).shape, name, *width
 
-        self.assertEqual(
-            {
-                (op, logits.shape, *rows(modifier), width)
-                for op, logits, modifier, width in calls
-            },
-            {
-                (op, (pbs * width, 8), (pbs, 8), name, width)
-                for pbs in (1, 4)
-                for width in (2, 3)
-                for op, name in (
-                    (apply_verify_logit_bias, None),
-                    (apply_verify_logit_modifiers, "acc_additive_penalties"),
-                    (apply_verify_logit_modifiers, "acc_scaling_penalties"),
-                )
-            },
-        )
+        expected = set()
+        for pbs, width in itertools.product((1, 4), (2, 3)):
+            rows = (pbs * width, 8)
+            expected |= {
+                (apply_verify_logit_bias, rows, (pbs, 8), width),
+                (
+                    apply_verify_logit_modifiers,
+                    rows,
+                    (pbs, 8),
+                    "acc_additive_penalties",
+                    width,
+                ),
+                (
+                    apply_verify_logit_modifiers,
+                    rows,
+                    (pbs, 8),
+                    "acc_scaling_penalties",
+                    width,
+                ),
+                # One packed int32 word covers the 8-token vocabulary.
+                (apply_token_bitmask, rows, (pbs * width, 1)),
+            }
+        self.assertEqual({key(*call) for call in calls}, expected)
 
     def test_verifier_ops_replacing_registry_defaults_are_warmed(self):
         """precompile_spec_v2_ops warms only the default op objects; a verifier
@@ -393,7 +452,11 @@ class TestChainComponents(CustomTestCase):
             return_value=SimpleNamespace(spec_info=SimpleNamespace()),
         ):
             out, _ = worker.verify(
-                SimpleNamespace(sampling_info=info), bucket, None, draft, None
+                SimpleNamespace(has_grammar=False, sampling_info=info),
+                bucket,
+                None,
+                draft,
+                None,
             )
         forward_batch = target.call_args.kwargs["forward_batch"]
         self.assertEqual(forward_batch.logits_output_mode, LogitsOutputMode.FULL_VOCAB)
@@ -402,6 +465,73 @@ class TestChainComponents(CustomTestCase):
         torch.testing.assert_close(seen[0], live)
         live[:, 4] = float("-inf")
         torch.testing.assert_close(out.next_token_logits[:3], live)
+        torch.testing.assert_close(out.next_token_logits[3:], logits[3:])
+
+    def test_packed_bitmask_follows_the_xgrammar_bit_rule(self):
+        generator = torch.Generator().manual_seed(5)
+        # Two words with the sign bit set; logits wider and narrower than 64 columns.
+        bitmask = torch.randint(
+            -(2**31), 2**31 - 1, (4, 2), dtype=torch.int32, generator=generator
+        )
+        bitmask[0] = -1
+        bitmask[1, 1] = -(2**31)
+        for vocab in (70, 64, 50):
+            logits = torch.randn(4, vocab, generator=generator)
+            actual = apply_token_bitmask(logits, bitmask)
+            self.assertEqual(actual.shape, logits.shape)
+            torch.testing.assert_close(actual, _reference_bitmask(logits, bitmask))
+
+    def test_constrained_verify_masks_after_the_barrier_through_the_warmed_op(self):
+        """The grammar reads the previous step's tokens, so the barrier runs before
+        traversal (and after the target launch, which it overlaps); the mask goes
+        through the warmed op, and padded rows stay unconstrained."""
+        worker = _worker()
+        worker._verify_top_k_width = 4
+        grammar = _PackedChainGrammar()
+        logits = torch.zeros(6, 5)
+        logits[:, 4] = 100.0
+        order = []
+        target = _target_returning(worker, logits)
+        target.side_effect = lambda **kw: (
+            order.append("target")
+            or SimpleNamespace(
+                logits_output=LogitsProcessorOutput(next_token_logits=logits.clone())
+            )
+        )
+
+        def barrier():
+            order.append("barrier")
+
+        bucket, _ = _greedy_step()
+        draft = DraftResult(
+            torch.tensor([[1, 2], [0, 0]]),
+            None,
+            torch.tensor([2, 2], dtype=torch.int32),
+        )
+        with patch.object(
+            worker,
+            "_build_verify_batch",
+            return_value=SimpleNamespace(spec_info=SimpleNamespace()),
+        ):
+            out, accept = worker.verify(
+                SimpleNamespace(
+                    has_grammar=True,
+                    reqs=[SimpleNamespace(grammar=grammar)],
+                    sampling_info=_LiveInfo(live=1, vocab_size=5),
+                ),
+                bucket,
+                None,
+                draft,
+                None,
+                grammar_barrier=barrier,
+            )
+        self.assertEqual(order, ["target", "barrier"])
+        forward_batch = target.call_args.kwargs["forward_batch"]
+        self.assertEqual(forward_batch.logits_output_mode, LogitsOutputMode.FULL_VOCAB)
+        # Traversal rolls back; result processing commits the accepted tokens.
+        self.assertEqual(grammar.tokens, [])
+        self.assertEqual(accept.accept_tokens[0].tolist(), [1, 2, 3])
+        self.assertTrue(torch.isneginf(out.next_token_logits[:3, 4]).all())
         torch.testing.assert_close(out.next_token_logits[3:], logits[3:])
 
     def test_built_in_workers_admit_exactly_what_their_shared_verify_applies(self):
@@ -422,6 +552,7 @@ class TestChainComponents(CustomTestCase):
                 "supports_scaling_penalties",
             ),
             "custom_logit_processor": ("supports_custom_logit_processor",),
+            "grammar": ("supports_grammar",),
         }
         for cls in (TpuSpecWorker, TpuChainSpecWorker, TpuBlockSpecWorker):
             for feature, flags in capabilities.items():

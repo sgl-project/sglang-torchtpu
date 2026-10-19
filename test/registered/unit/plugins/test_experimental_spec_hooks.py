@@ -49,11 +49,15 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 _WORKER_SELECTION = "sglang_tpu.experimental.speculative.worker_selection"
 
 
-class _LogprobBlockSpecWorker(TpuBlockSpecWorker):
+class _AdapterBlockSpecWorker(TpuBlockSpecWorker):
+    """An adapter verifying on its own: main's default-off capabilities apply."""
+
+
+class _LogprobBlockSpecWorker(_AdapterBlockSpecWorker):
     supports_logprobs = True
 
 
-class _GrammarBlockSpecWorker(TpuBlockSpecWorker):
+class _GrammarBlockSpecWorker(_AdapterBlockSpecWorker):
     supports_grammar = True
 
 
@@ -1636,14 +1640,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
         """Filtered sampling needs the sort-free filter (the sort-based target
         keeps different boundary ties), but greedy rows (top_k = 1) do not; custom
         logit processors are refused per batch, not at startup."""
-        from sglang_tpu.experimental.speculative.block_spec_worker import (
-            TpuBlockSpecWorker,
-        )
-
-        class AdapterBlockSpecWorker(TpuBlockSpecWorker):
-            """An adapter verifying on its own: main's default-off capabilities."""
-
-        worker = object.__new__(AdapterBlockSpecWorker)
+        worker = object.__new__(_AdapterBlockSpecWorker)
         worker._bsearch_filtering = False
 
         def batch(top_k=1, top_p=1.0, custom=False):
@@ -1933,7 +1930,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
             # Request validation and KV planning use the selected worker's
             # capability, including an input constructed outside the worker.
             batch.return_logprob = True
-            worker = object.__new__(TpuBlockSpecWorker)
+            worker = object.__new__(_AdapterBlockSpecWorker)
             with self.assertRaisesRegex(NotImplementedError, "logprobs"):
                 worker._check_supported(batch=batch, pp_proxy_tensors=None)
             draft.prepare_for_decode(batch)

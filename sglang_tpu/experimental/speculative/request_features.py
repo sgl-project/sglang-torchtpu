@@ -17,8 +17,11 @@ import torch
 from sglang.srt.compilation.compiled_op import warmup_compiled_op
 from sglang.srt.layers.sampler import apply_custom_logit_processor
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.speculative.spec_utils import GrammarTree, generate_token_bitmask
+from sglang.srt.utils.device import is_pin_memory_available
 from sglang_tpu.compilation.warmup_queue import eager_warmup
 from sglang_tpu.experimental.speculative.spec_ops import (
+    apply_token_bitmask,
     apply_verify_logit_bias,
     apply_verify_logit_modifiers,
 )
@@ -40,15 +43,72 @@ REQUEST_CAPABILITIES = (
 )
 
 
+class VerifyGrammar(msgspec.Struct, frozen=True):
+    """A constrained verify's live requests and its chain, copying to the host."""
+
+    reqs: list
+    tree: GrammarTree
+    vocab_size: int
+
+    @classmethod
+    def start(
+        cls,
+        *,
+        reqs: list,
+        verify_tokens: torch.Tensor,
+        padded_bs: int,
+        vocab_size: int,
+    ) -> VerifyGrammar:
+        # The whole bucket copies, one program per bucket and width; the host
+        # takes the live rows.
+        tree = GrammarTree.from_linear_chain(verify_tokens.reshape(padded_bs, -1))
+        return cls(reqs=reqs, tree=tree, vocab_size=vocab_size)
+
+    def mask(
+        self, logits: torch.Tensor, *, barrier: Callable[[], None] | None
+    ) -> torch.Tensor:
+        """logits with each request's grammar mask on its verify rows."""
+        # The previous step's tokens must reach the grammars before traversal.
+        if barrier is not None:
+            barrier()
+        live = len(self.reqs)
+        next_token, next_sibling, tokens = self.tree.resolve()
+        bitmask, grammar = generate_token_bitmask(
+            self.reqs,
+            next_token[:live],
+            next_sibling[:live],
+            tokens[:live],
+            self.vocab_size,
+        )
+        if bitmask is None:
+            return logits
+        if bitmask.dtype != torch.int32:
+            # Not a packed bitmask: the backend's own (eager) apply on the live rows.
+            grammar.apply_vocab_mask(
+                logits=logits[: bitmask.shape[0]],
+                vocab_mask=bitmask.to(logits.device),
+            )
+            return logits
+        padded = _allow_padded_rows(bitmask, rows=logits.shape[0], device=logits.device)
+        return apply_token_bitmask(logits, padded.to(logits.device, non_blocking=True))
+
+
 class VerifyAdjustments(msgspec.Struct, frozen=True):
     """One verify's logit adjustments, staged on device at the batch bucket."""
 
     modifiers: VerifyLogitModifiers
     # Live-row processors' sampling info; None when the stage applies none.
     custom_logit_processor: SamplingBatchInfo | None = None
+    grammar: VerifyGrammar | None = None
 
-    def apply(self, logits: torch.Tensor, *, num_verify_rows: int) -> torch.Tensor:
-        """The sampler's order: penalties, bias, then custom logit processors."""
+    def apply(
+        self,
+        logits: torch.Tensor,
+        *,
+        num_verify_rows: int,
+        grammar_barrier: Callable[[], None] | None = None,
+    ) -> torch.Tensor:
+        """The sampler's order: penalties, grammar, bias, then custom processors."""
         for name in _PENALTY_FILLS:
             value = getattr(self.modifiers, name)
             if value is not None:
@@ -56,6 +116,8 @@ class VerifyAdjustments(msgspec.Struct, frozen=True):
                 logits = apply_verify_logit_modifiers(
                     logits, VerifyLogitModifiers(**{name: value}), num_verify_rows
                 )
+        if self.grammar is not None:
+            logits = self.grammar.mask(logits, barrier=grammar_barrier)
         bias = self.modifiers.logit_bias
         if bias is not None:
             logits = apply_verify_logit_bias(logits, bias, num_verify_rows)
@@ -76,9 +138,16 @@ class VerifyRequestFeatures(msgspec.Struct, frozen=True):
     # The scheduler's additive and scaling penalty snapshots.
     penalties: bool = False
     custom_logit_processor: bool = False
+    grammar: bool = False
 
-    def verify_adjustments(self, *, batch, padded_bs: int) -> VerifyAdjustments | None:
-        """The batch's adjustments at padded_bs rows; None when verify edits no logit."""
+    def verify_adjustments(
+        self, *, batch, padded_bs: int, verify_tokens: torch.Tensor
+    ) -> VerifyAdjustments | None:
+        """The batch's adjustments at padded_bs rows; None when verify edits no logit.
+
+        Call it before the target verify launch: a grammar's chain copies to the
+        host behind it, so the mask builds while the forward runs.
+        """
         sampling_info = batch.sampling_info
         if sampling_info is None:
             return None
@@ -102,9 +171,25 @@ class VerifyRequestFeatures(msgspec.Struct, frozen=True):
             if self.custom_logit_processor and sampling_info.has_custom_logit_processor
             else None
         )
-        if processors is None and all(value is None for value in modifiers):
+        grammar = (
+            VerifyGrammar.start(
+                reqs=batch.reqs,
+                verify_tokens=verify_tokens,
+                padded_bs=padded_bs,
+                vocab_size=sampling_info.vocab_size,
+            )
+            if self.grammar and batch.has_grammar
+            else None
+        )
+        if (
+            processors is None
+            and grammar is None
+            and all(value is None for value in modifiers)
+        ):
             return None
-        return VerifyAdjustments(modifiers=modifiers, custom_logit_processor=processors)
+        return VerifyAdjustments(
+            modifiers=modifiers, custom_logit_processor=processors, grammar=grammar
+        )
 
     def warmup(
         self,
@@ -136,16 +221,47 @@ class VerifyRequestFeatures(msgspec.Struct, frozen=True):
                         warmup_compiled_op(
                             apply_verify_logit_bias, logits, logit_bias, width
                         )
-                    if not self.penalties:
-                        continue
-                    for name, fill in _PENALTY_FILLS.items():
-                        rows = torch.full((pbs, vocab_size), fill, device=device)
-                        warmup_compiled_op(
-                            apply_verify_logit_modifiers,
-                            logits,
-                            VerifyLogitModifiers(**{name: rows}),
-                            width,
-                        )
+                    if self.penalties:
+                        for name, fill in _PENALTY_FILLS.items():
+                            rows = torch.full((pbs, vocab_size), fill, device=device)
+                            warmup_compiled_op(
+                                apply_verify_logit_modifiers,
+                                logits,
+                                VerifyLogitModifiers(**{name: rows}),
+                                width,
+                            )
+                    if self.grammar:
+                        _warmup_grammar(logits, materialize=materialize, width=width)
+
+
+def _warmup_grammar(
+    logits: torch.Tensor, *, materialize: Callable[[torch.Tensor], None], width: int
+) -> None:
+    """A constrained verify's chain copy, bitmask upload and mask at one bucket."""
+    rows = logits.shape[0]
+    tokens = torch.zeros((rows,), dtype=torch.int64, device=logits.device)
+    GrammarTree.from_linear_chain(tokens.reshape(rows // width, width)).resolve()
+    # The upload serving makes: a pinned host buffer padded with allow-all rows.
+    no_live_rows = torch.zeros((0, (logits.shape[-1] + 31) // 32), dtype=torch.int32)
+    bitmask = _allow_padded_rows(no_live_rows, rows=rows, device=logits.device).to(
+        logits.device, non_blocking=True
+    )
+    materialize(bitmask)
+    warmup_compiled_op(apply_token_bitmask, logits, bitmask)
+
+
+def _allow_padded_rows(
+    bitmask: torch.Tensor, *, rows: int, device: torch.device
+) -> torch.Tensor:
+    """The live rows' host bitmask at rows rows; padded rows allow every token."""
+    padded = torch.full(
+        (rows, bitmask.shape[1]),
+        -1,
+        dtype=torch.int32,
+        pin_memory=is_pin_memory_available(device),
+    )
+    padded[: bitmask.shape[0]] = bitmask
+    return padded
 
 
 def _pad_rows(value: torch.Tensor, rows: int, fill: float) -> torch.Tensor:
@@ -157,5 +273,5 @@ def _pad_rows(value: torch.Tensor, rows: int, fill: float) -> torch.Tensor:
 
 # The built-in chain and block workers verify through the shared step only.
 BUILT_IN_REQUEST_FEATURES = VerifyRequestFeatures(
-    penalties=True, custom_logit_processor=True
+    penalties=True, custom_logit_processor=True, grammar=True
 )

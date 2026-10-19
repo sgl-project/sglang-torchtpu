@@ -109,7 +109,7 @@ def _rebind_tensor(tensor: torch.Tensor, update: torch.Tensor) -> None:
 class TpuChainSpecWorker(TpuSpecWorker):
     request_features = BUILT_IN_REQUEST_FEATURES
     supports_additive_penalties = supports_scaling_penalties = True
-    supports_custom_logit_processor = True
+    supports_custom_logit_processor = supports_grammar = True
 
     def __init__(
         self,
