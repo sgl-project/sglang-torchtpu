@@ -7,6 +7,7 @@ import builtins
 import os
 import sys
 import unittest
+from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -44,6 +45,26 @@ from sglang_tpu.tpu_platform import (
 
 # CPU suite: mocks torch_tpu, so it runs on the CPU runners -- never a TPU node.
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+
+@contextmanager
+def _module_entry(name, module):
+    """Bind one sys.modules entry for the block.
+
+    Unlike patch.dict(sys.modules, ...), modules first imported inside the block
+    stay loaded: re-importing a native extension aborts the process, and a fresh
+    plugin import would redefine registered classes.
+    """
+    missing = object()
+    previous = sys.modules.get(name, missing)
+    sys.modules[name] = module
+    try:
+        yield
+    finally:
+        if previous is missing:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
 
 
 class TestTpuStartupCleanupValidation(CustomTestCase):
@@ -214,7 +235,7 @@ class TestTpuPlatformInitialization(CustomTestCase):
                 {"WORLD_SIZE": "16", "LIBTPU_INIT_ARGS": "--xla_user=1"},
                 clear=False,
             ),
-            patch.dict(sys.modules, {"torch_tpu": fake_torch_tpu}),
+            _module_entry("torch_tpu", fake_torch_tpu),
             compiler_config.patch(cache_key_tag=""),
             patch(
                 "sglang_tpu.patches._prepare_tpu_env",
@@ -309,7 +330,7 @@ class TestTpuPlatformInitialization(CustomTestCase):
 
         with (
             patch.dict(os.environ, {"WORLD_SIZE": "1"}, clear=False),
-            patch.dict(sys.modules, {"torch_tpu": ModuleType("torch_tpu")}),
+            _module_entry("torch_tpu", ModuleType("torch_tpu")),
             patch("sglang_tpu.patches._prepare_tpu_env"),
             patch(
                 "sglang_tpu.compile_cache.add_tpu_kernel_inputs_to_compile_cache_key"
