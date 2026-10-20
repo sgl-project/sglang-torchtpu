@@ -31,6 +31,7 @@ from sglang_tpu.experimental.speculative.block_info import (
 )
 from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
 from sglang_tpu.experimental.speculative.chain_info import HostPaddedChainDraftInput
+from sglang_tpu.experimental.speculative.chain_verifier import ChainVerifier, SpecOps
 from sglang_tpu.experimental.speculative.spec_types import (
     DraftResult,
     TpuSpecVerifyInput,
@@ -248,6 +249,9 @@ class TestExperimentalSpecHooks(CustomTestCase):
         worker._tp_sync = MagicMock()
         worker._verify_top_k_width = None
         worker._rank_check_interval = 0
+        worker._rng_step = torch.zeros(1, dtype=torch.int64)
+        worker._accept_threshold_single = worker._accept_threshold_acc = 1.0
+        worker._block_verification = False
         logits = SimpleNamespace(
             next_token_logits=torch.zeros(2, 4), has_next_token_global_top_k=False
         )
@@ -275,7 +279,13 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 "_build_verify_batch",
                 return_value=SimpleNamespace(spec_info=metadata),
             ) as build,
-            patch.object(base_spec_worker, "accept_greedy_step", return_value=accepted),
+            patch.object(
+                worker,
+                "verifier",
+                ChainVerifier(
+                    ops=SpecOps(accept_greedy_step=MagicMock(return_value=accepted))
+                ),
+            ),
         ):
             result = worker.verify(batch, bucket, rows, draft, addressing)
         make.assert_called_once_with(
