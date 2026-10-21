@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 from typing import Callable
 
+import msgspec
 import torch
 
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
@@ -31,10 +32,23 @@ def _pad_host_rows(
     return out
 
 
+class _DeviceBiasCache(msgspec.Struct):
+    """Device copies of one host logit_bias tensor, by physical row count."""
+
+    source: torch.Tensor | None = None
+    by_rows: dict[int, torch.Tensor] = {}
+
+
 @dataclasses.dataclass
 class HostPaddedSamplingInfo(SamplingBatchInfo):
     host_pad_bs: Callable[[int], int] | None = None
     real_batch_size: int = 0
+    # Shared with the per-forward copies (dataclasses.replace), so a static bias
+    # uploads once per bucket. Filtering or merging replaces logit_bias, and
+    # nothing writes a bias tensor after it is built, so identity marks a change.
+    device_bias: _DeviceBiasCache = dataclasses.field(
+        default_factory=_DeviceBiasCache, repr=False
+    )
 
     @classmethod
     def parameter_device(cls, batch):
@@ -58,6 +72,8 @@ class HostPaddedSamplingInfo(SamplingBatchInfo):
         # off the target's distributed top-k.
         if self.logit_bias is not None and not self.logit_bias.any():
             self.logit_bias = None
+            # Release the dropped bias's device copies.
+            self.device_bias.source, self.device_bias.by_rows = None, {}
 
     def _filter_params(self, keep_indices, keep_indices_device):
         keep = torch.tensor(keep_indices, dtype=torch.long)
@@ -116,9 +132,16 @@ class HostPaddedSamplingInfo(SamplingBatchInfo):
         """Upload live bias rows at the forward's physical bucket, with neutral padding."""
         if self.logit_bias is None:
             return None
-        return _pad_host_rows(
-            self.logit_bias, rows, 0.0, is_pin_memory_available(self.device)
-        ).to(self.device, non_blocking=True)
+        cache = self.device_bias
+        if cache.source is not self.logit_bias:
+            cache.source, cache.by_rows = self.logit_bias, {}
+        bias = cache.by_rows.get(rows)
+        if bias is None:
+            bias = _pad_host_rows(
+                self.logit_bias, rows, 0.0, is_pin_memory_available(self.device)
+            ).to(self.device, non_blocking=True)
+            cache.by_rows[rows] = bias
+        return bias
 
     def _apply_post_grammar_logits_transforms(self, logits):
         # Prefill only, eager and not warmed: logit bias is rare. Pending eager
