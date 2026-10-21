@@ -17,6 +17,7 @@ from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
 from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
 from sglang_tpu.experimental.speculative.chain_verifier import ChainVerifier, SpecOps
 from sglang_tpu.experimental.speculative.request_features import (
+    BUILT_IN_REQUEST_FEATURES,
     REQUEST_CAPABILITIES,
     VerifyRequestFeatures,
 )
@@ -24,6 +25,7 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     TARGET_CANDIDATES,
     apply_token_bitmask,
     apply_verify_logit_modifiers,
+    verify_token_logprobs,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
     BucketState,
@@ -296,12 +298,15 @@ class TestChainComponents(CustomTestCase):
         ):
             worker._warmup_request_features()
 
-        def key(op, logits, arg, *width):
+        def key(op, logits, arg, *rest):
             if isinstance(arg, torch.Tensor):
-                return op, logits.shape, arg.shape, *width
+                rest = tuple(
+                    r.shape if isinstance(r, torch.Tensor) else r for r in rest
+                )
+                return op, logits.shape, arg.shape, *rest
             # A penalty kind is warmed alone, as serving applies it.
             (name,) = [n for n, v in zip(arg._fields, arg) if v is not None]
-            return op, logits.shape, getattr(arg, name).shape, name, *width
+            return op, logits.shape, getattr(arg, name).shape, name, *rest
 
         expected = set()
         for pbs, width in itertools.product((1, 4), (2, 3)):
@@ -312,6 +317,7 @@ class TestChainComponents(CustomTestCase):
             }
             # One packed int32 word covers the 8-token vocabulary.
             expected.add((apply_token_bitmask, rows, (pbs * width, 1)))
+            expected.add((verify_token_logprobs, rows, (pbs,), (pbs, width), width))
         self.assertEqual({key(*call) for call in calls}, expected)
 
     def test_request_features_are_opt_in_per_worker_class(self):
@@ -457,6 +463,68 @@ class TestChainComponents(CustomTestCase):
         self.assertTrue(torch.isneginf(out.next_token_logits[:3, 4]).all())
         torch.testing.assert_close(out.next_token_logits[3:], logits[3:])
 
+    def test_logprobs_include_the_bonus_at_live_temperatures(self):
+        """Committed-token logprobs match compute_spec_logprobs on the live rows,
+        bonus included; the -1 after a request's accepted tokens stays in the
+        tokens the scheduler sees, and its slot gathers in vocabulary."""
+        from sglang.srt.layers.logprob_processor import compute_spec_logprobs
+
+        width, vocab = 3, 5
+        logits = torch.randn(9, vocab, generator=torch.Generator().manual_seed(3))
+        # Row 0 accepted no draft (bonus 1); row 1 both drafts and its bonus.
+        tokens = torch.tensor([[1, -1, -1], [4, 0, 1], [-1, -1, -1]])
+        temperatures = torch.tensor([0.5, 2.0, 1.0])
+        batch = SimpleNamespace(
+            reqs=[object(), object()],
+            top_logprobs_nums=[2, 0],
+            token_ids_logprobs=None,
+        )
+        out = LogitsProcessorOutput(next_token_logits=logits)
+        BUILT_IN_REQUEST_FEATURES.attach_logprobs(
+            batch=batch,
+            logits_output=out,
+            accept_tokens=tokens,
+            temperatures=temperatures,
+            unit_temperatures=torch.ones(3),
+        )
+        self.assertEqual(tokens[0].tolist(), [1, -1, -1])
+        expected = LogitsProcessorOutput(next_token_logits=logits[:6])
+        compute_spec_logprobs(
+            SimpleNamespace(
+                seq_lens=torch.zeros(2),
+                sampling_info=SimpleNamespace(
+                    temperatures=temperatures[:2, None], is_all_greedy=False
+                ),
+                top_logprobs_nums=[2, 0],
+                token_ids_logprobs=None,
+            ),
+            expected,
+            tokens[:2].clamp_min(0).reshape(-1),
+            chain_stride=width,
+        )
+        live = tokens[:2] >= 0
+        torch.testing.assert_close(
+            out.next_token_logprobs[:2][live], expected.next_token_logprobs[live]
+        )
+        for actual, reference in zip(
+            out.next_token_top_logprobs_idx, expected.next_token_top_logprobs_idx
+        ):
+            self.assertEqual(actual.tolist(), reference.tolist())
+
+    def test_logprob_verify_reads_full_vocab_logits(self):
+        """A worker verifying on the target's distributed top-k still needs every
+        logit to return logprobs, with no logit adjustment in the batch."""
+        worker = _worker()
+        worker._verify_top_k_width = 4
+        target = _target_returning(worker, torch.zeros(6, 5))
+        bucket, draft = _greedy_step()
+        with _verify_patches(worker):
+            worker.verify(
+                _batch(_LiveInfo(), return_logprob=True), bucket, None, draft, None
+            )
+        forward_batch = target.call_args.kwargs["forward_batch"]
+        self.assertEqual(forward_batch.logits_output_mode, LogitsOutputMode.FULL_VOCAB)
+
     def test_built_in_workers_admit_exactly_what_their_shared_verify_applies(self):
         """A supports_* capability without the stage feature would admit requests
         whose feature nothing applies; the stage without it would double an
@@ -472,6 +540,7 @@ class TestChainComponents(CustomTestCase):
             ),
             "custom_logit_processor": ("supports_custom_logit_processor",),
             "grammar": ("supports_grammar",),
+            "logprobs": ("supports_logprobs",),
         }
         for cls in (TpuSpecWorker, TpuChainSpecWorker, TpuBlockSpecWorker):
             for feature, flags in capabilities.items():
