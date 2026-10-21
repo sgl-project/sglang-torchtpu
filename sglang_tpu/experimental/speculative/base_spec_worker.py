@@ -284,6 +284,7 @@ class TpuSpecWorker(BaseSpecWorker):
         self._accept_threshold_acc = get_spec().speculative_accept_threshold_acc
         # Filled per batch bucket once the target compile policy exists.
         self._all_drafts: dict[int, torch.Tensor] = {}
+        self._unit_temperatures: dict[int, torch.Tensor] = {}
         # Benchmark knob: force the accept length (SGLANG_SIMULATE_ACC_LEN), as core DFlash does.
         self._simulate_acc_len = SIMULATE_ACC_LEN
         if self._simulate_acc_len > 0 and SIMULATE_ACC_TOKEN_MODE not in (
@@ -442,6 +443,11 @@ class TpuSpecWorker(BaseSpecWorker):
             padded_bs: torch.full(
                 (padded_bs,), self.num_drafts, dtype=torch.int32, device=self.device
             )
+            for padded_bs in self._b_bucketer().buckets
+        }
+        # Unscaled (all-greedy) logprobs divide by these instead of an upload per step.
+        self._unit_temperatures = {
+            padded_bs: torch.ones((padded_bs,), dtype=torch.float32, device=self.device)
             for padded_bs in self._b_bucketer().buckets
         }
         self._warmup_logical_bs_ops()
@@ -970,6 +976,14 @@ class TpuSpecWorker(BaseSpecWorker):
             batch, bucket, verify_input, grammar_barrier=grammar_barrier
         )
         next_state = committed.state
+        if batch.return_logprob and self.request_features.logprobs:
+            self.request_features.attach_logprobs(
+                batch=batch,
+                logits_output=logits_output,
+                accept_tokens=accept.accept_tokens,
+                temperatures=bucket.temperatures,
+                unit_temperatures=self._unit_temperatures[padded_bs],
+            )
         # The scheduler stores this key as the next spec_info.future_indices.
         self._bucket = bucket._replace(key=batch.req_pool_indices, state=next_state)
         # Hidden rows stay on device; the overlap result copy would ship them to CPU.
@@ -1720,7 +1734,7 @@ class TpuSpecWorker(BaseSpecWorker):
         adjustments = self.request_features.verify_adjustments(
             batch=batch, padded_bs=padded_bs, verify_tokens=verify_tokens
         )
-        if adjustments is not None:
+        if adjustments is not None or self.request_features.reads_full_vocab(batch):
             # An adjustment moves the target's top-k; accept must read every logit.
             logits_output_mode = LogitsOutputMode.FULL_VOCAB
         verify_forward_batch = self._build_verify_batch(

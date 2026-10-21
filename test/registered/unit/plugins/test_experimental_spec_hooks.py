@@ -275,7 +275,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
         )
         metadata = SimpleNamespace()
         accepted = object()
-        batch = SimpleNamespace(sampling_info=None)
+        batch = SimpleNamespace(sampling_info=None, return_logprob=False)
         rows, addressing = object(), object()
         with (
             patch.object(worker, "make_verify_input", return_value=metadata) as make,
@@ -1806,7 +1806,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
         plans the verify window on host from the committed lengths, and refuses
         a device-resident pool."""
         page_size, num_draft_tokens = 4, 3
-        worker_factory = MagicMock(return_value=TpuBlockSpecWorker)
+        worker_factory = MagicMock(return_value=_AdapterBlockSpecWorker)
         reqs = [
             SimpleNamespace(
                 kv=SimpleNamespace(kv_committed_len=c, kv_allocated_len=a),

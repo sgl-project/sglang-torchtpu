@@ -76,6 +76,36 @@ def apply_token_bitmask(logits: torch.Tensor, bitmask: torch.Tensor) -> torch.Te
     return torch.cat([masked, logits[:, width:]], dim=-1)
 
 
+def verify_logprobs(
+    logits: torch.Tensor, temperatures: torch.Tensor, num_verify_rows: int
+) -> torch.Tensor:
+    """[pbs * (N + 1), V] verify-row logprobs at each request's temperature.
+
+    The sampler's (and compute_spec_logprobs') rule: temperature-scaled, with
+    -inf clamped to the dtype's minimum.
+    """
+    temps = temperatures.view(-1).float().repeat_interleave(num_verify_rows)[:, None]
+    logprobs = torch.log_softmax(logits.float() / temps, dim=-1)
+    return logprobs.clamp_min(torch.finfo(logprobs.dtype).min)
+
+
+@compiled_op()
+def verify_token_logprobs(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    tokens: torch.Tensor,
+    num_verify_rows: int,
+) -> torch.Tensor:
+    """[pbs, N + 1] logprob of each committed token, the bonus included.
+
+    tokens are the accepted [pbs, N + 1] rows; the -1 after a request's last
+    accepted token is gathered at token 0, a value the scheduler drops.
+    """
+    logprobs = verify_logprobs(logits, temperatures, num_verify_rows)
+    index = tokens.reshape(-1, 1).clamp_min(0).to(torch.int64)
+    return logprobs.gather(1, index).view(-1, num_verify_rows)
+
+
 def sample_tokens(
     logits: torch.Tensor,
     temperatures: torch.Tensor,

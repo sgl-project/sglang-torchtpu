@@ -15,6 +15,12 @@ import msgspec
 import torch
 
 from sglang.srt.compilation.compiled_op import warmup_compiled_op
+from sglang.srt.environ import envs
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.logprob_processor import (
+    get_token_ids_logprobs,
+    get_top_logprobs,
+)
 from sglang.srt.layers.sampler import apply_custom_logit_processor
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative.spec_utils import GrammarTree, generate_token_bitmask
@@ -24,6 +30,8 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     apply_token_bitmask,
     apply_verify_logit_bias,
     apply_verify_logit_modifiers,
+    verify_logprobs,
+    verify_token_logprobs,
 )
 from sglang_tpu.experimental.speculative.verify_logits import VerifyLogitModifiers
 
@@ -139,6 +147,63 @@ class VerifyRequestFeatures(msgspec.Struct, frozen=True):
     penalties: bool = False
     custom_logit_processor: bool = False
     grammar: bool = False
+    # Bonus-inclusive logprobs of the committed tokens.
+    logprobs: bool = False
+
+    def reads_full_vocab(self, batch) -> bool:
+        """Whether the verify must gather every logit even without adjustments."""
+        return self.logprobs and batch.return_logprob
+
+    def attach_logprobs(
+        self,
+        *,
+        batch,
+        logits_output: LogitsProcessorOutput,
+        accept_tokens: torch.Tensor,
+        temperatures: torch.Tensor | None,
+        unit_temperatures: torch.Tensor,
+    ) -> None:
+        """Committed-token logprobs (and any requested top or token-id ones) on logits_output.
+
+        accept_tokens [pbs, N + 1] and the verify logits keep the batch bucket;
+        the scheduler reads its live rows. temperatures is None for an all-greedy
+        bucket, whose logprobs are unscaled: unit_temperatures, ones on device at
+        the bucket, stand in without a per-step upload.
+        """
+        width = accept_tokens.shape[1]
+        if temperatures is None or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get():
+            temperatures = unit_temperatures
+        logits = logits_output.next_token_logits
+        logits_output.next_token_logprobs = verify_token_logprobs(
+            logits, temperatures, accept_tokens, width
+        )
+        top_nums = batch.top_logprobs_nums
+        token_ids = batch.token_ids_logprobs
+        wants_top = bool(top_nums) and any(num > 0 for num in top_nums)
+        wants_ids = bool(token_ids) and any(ids is not None for ids in token_ids)
+        if not (wants_top or wants_ids):
+            return
+        # Requested per request and row, so eager at the live rows, as in core.
+        live = len(batch.reqs)
+        logprobs = verify_logprobs(logits[: live * width], temperatures[:live], width)
+        if wants_top:
+            (
+                logits_output.next_token_top_logprobs_val,
+                logits_output.next_token_top_logprobs_idx,
+            ) = get_top_logprobs(
+                logprobs,
+                [num for num in top_nums for _ in range(width)],
+                no_copy_to_cpu=True,
+            )
+        if wants_ids:
+            (
+                logits_output.next_token_token_ids_logprobs_val,
+                logits_output.next_token_token_ids_logprobs_idx,
+            ) = get_token_ids_logprobs(
+                logprobs,
+                [ids for ids in token_ids for _ in range(width)],
+                no_copy_to_cpu=True,
+            )
 
     def verify_adjustments(
         self, *, batch, padded_bs: int, verify_tokens: torch.Tensor
@@ -232,6 +297,8 @@ class VerifyRequestFeatures(msgspec.Struct, frozen=True):
                             )
                     if self.grammar:
                         _warmup_grammar(logits, materialize=materialize, width=width)
+                    if self.logprobs:
+                        _warmup_logprobs(logits, width=width)
 
 
 def _warmup_grammar(
@@ -248,6 +315,14 @@ def _warmup_grammar(
     )
     materialize(bitmask)
     warmup_compiled_op(apply_token_bitmask, logits, bitmask)
+
+
+def _warmup_logprobs(logits: torch.Tensor, *, width: int) -> None:
+    """Committed-token logprobs at one bucket and width."""
+    padded_bs = logits.shape[0] // width
+    tokens = torch.zeros((padded_bs, width), dtype=torch.int64, device=logits.device)
+    temperatures = torch.ones((padded_bs,), dtype=torch.float32, device=logits.device)
+    warmup_compiled_op(verify_token_logprobs, logits, temperatures, tokens, width)
 
 
 def _allow_padded_rows(
@@ -273,5 +348,5 @@ def _pad_rows(value: torch.Tensor, rows: int, fill: float) -> torch.Tensor:
 
 # The built-in chain and block workers verify through the shared step only.
 BUILT_IN_REQUEST_FEATURES = VerifyRequestFeatures(
-    penalties=True, custom_logit_processor=True, grammar=True
+    penalties=True, custom_logit_processor=True, grammar=True, logprobs=True
 )
