@@ -37,10 +37,8 @@ class TestMuseVision(unittest.TestCase):
 
     def test_rejects_attention_backends_that_ignore_segment_ids(self):
         """A backend that drops segment_ids lets padding and other windows leak in."""
-        from sglang.srt.layers.attention.vision import (
-            VisionSdpaAttention,
-            VisionTpuAttention,
-        )
+        from sglang.srt.layers.attention.vision import VisionSdpaAttention
+        from sglang_tpu.attention.vision import VisionTpuAttention
         from sglang_tpu.models import muse_spark_vision
 
         def attention(backend_cls, name):
