@@ -458,8 +458,9 @@ def _accept_drafts_rejection_sampling(
     p_draft = torch.where(vocab_onehot, p[:, :n], 0).sum(-1)
     q_draft = torch.where(vocab_onehot, q, 0).sum(-1)
     u = hash_uniforms(rng_step, _STREAM_ACCEPT, tuple(p_draft.shape))
-    # u <= p / q without dividing by q.
-    sample_ok = (u * q_draft <= p_draft) & verify_mask
+    # u < p / q without dividing by q. The uniforms are half-open, [0, 1), so the
+    # strict test accepts with probability p / q and never at p = 0.
+    sample_ok = (u * q_draft < p_draft) & verify_mask
     sample_num_correct = _leading_true(sample_ok)
 
     p_at = pick(p, sample_num_correct)
@@ -530,7 +531,8 @@ def accept_drafts_candidates(
             p, q, top_ids, draft_ids, p_draft, q_draft, u, num_verify_drafts
         )
     else:
-        sample_ok = (u * q_draft <= p_draft) & verify_mask
+        # Strict on the half-open uniforms, as in the full-vocabulary rule.
+        sample_ok = (u * q_draft < p_draft) & verify_mask
         sample_num_correct = _leading_true(sample_ok).to(torch.int32)
         residual_scale = torch.ones((bs,), dtype=torch.float32, device=p.device)
 
@@ -676,9 +678,14 @@ def accept_drafts_target_only(
     vocab = torch.arange(p.shape[-1], device=draft_tokens.device)
     p_draft = torch.where(draft_tokens[..., None] == vocab, p[:, :n], 0).sum(-1)
     u = hash_uniforms(rng_step, _STREAM_ACCEPT, tuple(p_draft.shape))
+    # The CUDA tree kernel's rule (upstream SGLang #35798): a draft the target gives no
+    # mass is never accepted, and the strict test on half-open uniforms accepts
+    # with probability p / threshold_acc.
     sample_ok = (
-        (u * threshold_acc <= p_draft) | (p_draft >= threshold_single)
-    ) & verify_mask
+        (p_draft > 0)
+        & ((u * threshold_acc < p_draft) | (p_draft >= threshold_single))
+        & verify_mask
+    )
     sample_num_correct = _leading_true(sample_ok)
 
     p_at = pick(p, sample_num_correct)
