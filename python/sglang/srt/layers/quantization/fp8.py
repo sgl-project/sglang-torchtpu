@@ -2563,7 +2563,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 logger.warning_once("Dequantized FP4 expert weights to FP8.")
 
             if self.is_fp4_expert:
-                if _is_tpu:
+                if _is_tpu or self.keep_fp4_weights_packed:
                     return
                 if _is_npu:
                     from sglang.srt.hardware_backend.npu.quantization.moe_utils import (
@@ -2951,8 +2951,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             layer.w13_weight.is_shuffled = True
             layer.w2_weight.is_shuffled = True
 
+    keep_fp4_weights_packed = False
+
+    def _quantize_weight(self, weight, scale=None):
+        return scaled_fp8_quant(weight, scale)
+
+    def _prepare_weights_for_backend(self, layer: Module) -> None:
+        pass
+
     def process_weights_after_loading(self, layer: Module) -> None:
-        quant_fn = _scaled_fp8_quant_tpu_weight if _is_tpu else scaled_fp8_quant
+        quant_fn = _scaled_fp8_quant_tpu_weight if _is_tpu else self._quantize_weight
         if _is_hip and _use_hip_int4:
             self.process_weights_hip_int4(layer)
 
@@ -3122,6 +3130,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         "--moe-runner-backend pallas_tpu_fused_rs is not supported by "
                         f"this model or parallel layout: {reason}"
                     )
+        else:
+            self._prepare_weights_for_backend(layer)
 
         # The runner backend is global, so it is also true for a borrowed delegate,
         # which has no moe_runner_config and whose kernel ignores these params.
