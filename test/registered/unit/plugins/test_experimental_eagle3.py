@@ -570,6 +570,23 @@ class TestExperimentalEagle3(CustomTestCase):
             )
         self.assertEqual(relaxed.tolist(), [0])
 
+    def test_chain_draft_never_proposes_a_zero_probability_token(self):
+        """At a uniform of exactly 0 (or just below 1) the chain drafter's inverse
+        CDF must not land on a token without draft mass, such as a target token
+        outside the draft vocabulary."""
+        drafter = SimpleNamespace(target_logits=lambda logits: logits)
+        logits = torch.tensor([[float("-inf"), 4.0, float("-inf")]])
+        for uniform in (0.0, 0.5, 1.0 - 2**-24):
+            with self.subTest(uniform=uniform):
+                token, _ = TpuChainDraftWorker._choose_token(
+                    drafter,
+                    logits,
+                    temperatures=torch.ones(1),
+                    top_ks=torch.full((1,), 3, dtype=torch.int32),
+                    uniforms=torch.tensor([uniform]),
+                )
+                self.assertEqual(token.tolist(), [1])
+
     def test_block_verification_is_lossless_and_accepts_more(self):
         """With a context-free target p and draft q, block verification's output
         stream has its first two tokens distributed p x p, and it accepts at least

@@ -315,7 +315,10 @@ class TpuChainDraftWorker(TpuDraftWorker):
             dense.float() / temperatures.clamp_min(1e-5)[:, None], dim=-1
         )
         # Inverse CDF with one uniform per row; ranks share the uniforms, so no sync.
-        drawn = (probs.cumsum(dim=-1) < uniforms[:, None]).sum(dim=-1)
+        # Counting the bins at or below u * total skips zero-probability tokens (a
+        # target token outside the draft vocabulary) at u = 0 and at the top edge.
+        cumulative = probs.cumsum(dim=-1)
+        drawn = (cumulative <= uniforms[:, None] * cumulative[:, -1:]).sum(dim=-1)
         drawn = drawn.clamp_max(dense.shape[-1] - 1)
         token = torch.where(top_ks <= 1, torch.argmax(dense, dim=-1), drawn)
         return token, dense
