@@ -649,7 +649,7 @@ tokenizers==0.22.2
     # via
     #   sentence-transformers
     #   transformers
-torch==2.11.0+cpu
+torch==2.13.0+cpu
     # via
     #   sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
     #   torch-tpu (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/1/pyproject.toml)
@@ -666,7 +666,7 @@ torchao==0.9.0+cpu
     # via sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
 torchaudio==2.11.0+cpu
     # via sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
-torchvision==0.26.0+cpu
+torchvision==0.28.0+cpu
     # via
     #   sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
     #   torch-tpu (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/1/pyproject.toml)
