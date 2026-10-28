@@ -97,8 +97,8 @@ dependencies = [
   # regression from #1391; dev20261031081414 breaks PP->TP P/D).
   "tpu-sync-torch==0.0.1.dev20261112081648",
   "libtpu==0.0.50",
-  "torch==2.11.0",
-  "torchvision==0.26.0",
+  "torch==2.13.0",
+  "torchvision==0.28.0",
   "torchaudio==2.11.0",
   "jax==0.11.2",
   "jaxlib==0.11.2",
