@@ -273,6 +273,10 @@ class TpuEnvs:
     # of MB.
     SGLANG_TPU_ENABLE_PROFILE_AUTO = EnvBool(False)
     SGLANG_TPU_PROFILE_AUTO_STEPS = EnvInt(5)
+    # Custom and advanced TPU profiler options as "key:value;key:value": tracer
+    # levels (e.g. "host_tracer_level:3") and libtpu experimental options (e.g.
+    # "tpu_trace_mode:TRACE_COMPUTE;tpu_perf_counters:true").
+    SGLANG_TPU_PROFILE_OPTIONS = EnvStr("")
     # MiniMax-H3 video VAE decode on TPU (multimodal_gen/minimax_h3/vae_opt.py),
     # off by default; taken by requests whose quality tier allows the VAE fast
     # path ("lossless", the default, and "high"; "exact" keeps the module
