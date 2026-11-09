@@ -2550,6 +2550,19 @@ class TestRunOneCallsCompiledForward(_SpecPolicyTestCase):
                 expected = [kv0] if isinstance(result, torch.Tensor) else [kv0, kv1]
                 sync.assert_called_once_with(expected, wait=True)
 
+        # DLLM_EXTEND returns only full_logits.
+        full_logits = torch.zeros(32, 16)
+        with (
+            patch.dict(sys.modules, stubs),
+            patch("torch_tpu._internal.sync.sync.synchronize") as sync,
+        ):
+            _materialize_out(
+                LogitsProcessorOutput(next_token_logits=None, full_logits=full_logits),
+                SimpleNamespace(),
+                None,
+            )
+        sync.assert_called_once_with([full_logits], wait=True)
+
 
 def _spec_model_runner(device="cpu", is_draft_worker=False):
     """ModelRunner stand-in; the spec config comes from get_spec(), not from here.
@@ -5127,6 +5140,200 @@ class TestDraftRankInputVocabBounds(CustomTestCase):
         unsharded.tp_size = 1
         unsharded.lift_rank_to_input()
         self.assertEqual(list(unsharded.buffers()), [])
+
+
+class TestDllmDecoderCompilePolicy(_PolicyTestCase):
+    """DLLM_EXTEND warmup, output unpadding, and TopK/host-padding exclusions."""
+
+    def _serve_dllm(self, model_runner, block_size=32):
+        """Serve a dLLM whose resolved DllmConfig has this block size."""
+        self.publish_config(dllm_algorithm="CloverLowConfidence")
+        model_runner.server_args = SimpleNamespace()
+        dllm_config = patch(
+            "sglang.srt.dllm.config.DllmConfig.from_server_args",
+            return_value=SimpleNamespace(block_size=block_size),
+        )
+        resolve = dllm_config.start()
+        self.addCleanup(dllm_config.stop)
+        return resolve
+
+    def test_unpad_decoder_outputs_keeps_full_logits_padded(self):
+        # Copying a row slice to the host compiles per batch size, so the dLLM
+        # algorithm slices full_logits after the copy.
+        padded_full = torch.arange(128 * 8, dtype=torch.float32).reshape(128, 8)
+        fb = SimpleNamespace(
+            input_ids=torch.arange(128, dtype=torch.int64),
+            positions=torch.arange(128, dtype=torch.int32),
+            out_cache_loc=torch.arange(128, dtype=torch.int32),
+            seq_lens=torch.full((4,), 32, dtype=torch.int64),
+            orig_seq_lens=torch.full((4,), 32, dtype=torch.int32),
+            req_pool_indices=torch.zeros(4, dtype=torch.int64),
+            _tpu_real_q=96,
+            _tpu_real_b=3,
+        )
+        out = _unpad_decoder_outputs(
+            LogitsProcessorOutput(
+                next_token_logits=torch.zeros(4, 8), full_logits=padded_full
+            ),
+            fb,
+        )
+        self.assertEqual(out.next_token_logits.shape, (3, 8))
+        self.assertIs(out.full_logits, padded_full)
+
+    def test_distributed_top_k_and_keep_outputs_padded_exclude_dllm_extend(self):
+        policy = _make_distributed_top_k_policy()
+        self._serve_dllm(policy.model_runner)
+        lp = policy.model_runner.model.logits_processor
+        self.addCleanup(tpu_sampler_module._DISTRIBUTED_TOP_K_STATES.pop, id(lp), None)
+
+        dllm_batch = policy._make_dummy_forward_batch(
+            num_tokens=64, bs=2, mode=ForwardMode.DLLM_EXTEND
+        )
+        self.assertEqual(
+            select_logits_output_mode(dllm_batch, policy.model_runner.model),
+            LogitsOutputMode.FULL_VOCAB,
+        )
+
+        policy.model_runner.model_config = SimpleNamespace(
+            model_is_mrope=False,
+            is_generation=True,
+            use_ngram_embedding=False,
+            use_engram=False,
+            is_encoder_decoder=False,
+            hf_config=SimpleNamespace(architectures=["CloverMoeModelLM"]),
+        )
+        padded_sampling = HostPaddedSamplingInfo(
+            temperatures=torch.ones((4, 1), dtype=torch.float32),
+            top_ps=torch.ones(4, dtype=torch.float32),
+            top_ks=torch.ones(4, dtype=torch.int32),
+            min_ps=torch.zeros(4, dtype=torch.float32),
+            is_all_greedy=True,
+            is_any_greedy=True,
+            need_top_p_sampling=False,
+            need_top_k_sampling=False,
+            need_min_p_sampling=False,
+            vocab_size=2048,
+            device="cpu",
+            sampling_params_on_cpu=True,
+            host_pad_bs=lambda bs: bs,
+            real_batch_size=2,
+        )
+        extend_batch = policy._make_dummy_forward_batch(
+            num_tokens=64, bs=4, mode=ForwardMode.EXTEND
+        )
+        extend_batch.sampling_info = padded_sampling
+        extend_batch._tpu_real_b = 2
+        self.assertTrue(policy.keep_outputs_padded(extend_batch))
+
+        dllm_batch.sampling_info = padded_sampling
+        dllm_batch._tpu_real_b = 2
+        self.assertFalse(policy.keep_outputs_padded(dllm_batch))
+
+    def test_dllm_extend_dummy_batch_and_precompile(self):
+        mr = _model_runner()
+        resolve = self._serve_dllm(mr)
+        seen_calls = []
+
+        def _record_forward(input_ids, positions, forward_batch, **kwargs):
+            seen_calls.append(
+                (
+                    forward_batch.forward_mode,
+                    int(forward_batch.input_ids.shape[0]),
+                    int(forward_batch.seq_lens.shape[0]),
+                    forward_batch.positions.dtype,
+                    forward_batch.logits_output_mode,
+                )
+            )
+            return MagicMock()
+
+        mr.model.forward = MagicMock(side_effect=_record_forward)
+        policy = _make_policy(mr, token_buckets=(64,), bs_buckets=(1, 4))
+        self.assertEqual(policy.max_padded_tokens(), 128)
+        self.assertEqual(policy._dllm_block_size, 32)
+        resolve.assert_called_once_with(mr.server_args)
+
+        dummy = policy._make_dummy_forward_batch(
+            num_tokens=64, bs=2, mode=ForwardMode.DLLM_EXTEND
+        )
+        self.assertEqual(dummy.positions.dtype, torch.int32)
+        self.assertEqual(dummy.positions.tolist(), list(range(32)) * 2)
+        self.assertEqual(dummy.seq_lens.tolist(), [32, 32])
+        self.assertEqual(dummy.extend_seq_lens.tolist(), [32, 32])
+        self.assertEqual(dummy.extend_prefix_lens.tolist(), [0, 0])
+
+        with get_parallel().override(
+            tp_size=2,
+            tp_rank=1,
+            attn_tp_size=2,
+            attn_tp_rank=1,
+            moe_tp_size=2,
+            moe_tp_rank=1,
+        ):
+            policy.precompile()
+
+        self.assertEqual(
+            seen_calls,
+            [
+                (
+                    ForwardMode.EXTEND,
+                    64,
+                    4,
+                    torch.int64,
+                    LogitsOutputMode.FULL_VOCAB,
+                ),
+                (
+                    ForwardMode.DLLM_EXTEND,
+                    32,
+                    1,
+                    torch.int32,
+                    LogitsOutputMode.FULL_VOCAB,
+                ),
+                (
+                    ForwardMode.DLLM_EXTEND,
+                    128,
+                    4,
+                    torch.int32,
+                    LogitsOutputMode.FULL_VOCAB,
+                ),
+            ],
+        )
+
+    def test_dllm_warmup_host_padding_warms_future_map_without_sampler(self):
+        mr = _model_runner()
+        self._serve_dllm(mr)
+        mr.server_args.dllm_algorithm = "CloverLowConfidence"
+        mr.max_running_requests = 4
+        mr.req_to_token_pool.req_to_token = torch.zeros(16, 64, dtype=torch.int64)
+        mr.decode_attn_backend = None
+        mr.decode_attn_backend_group = None
+        mr.attn_backend.warmup_distributions = MagicMock()
+        mr.model_config = SimpleNamespace(
+            model_is_mrope=False,
+            is_generation=True,
+            use_ngram_embedding=False,
+            use_engram=False,
+            is_encoder_decoder=False,
+        )
+        policy = _make_policy(mr, token_buckets=(64,), bs_buckets=(1, 4))
+
+        with (
+            patch(
+                "sglang_tpu.compilation.host_padding_warmup.warmup_sequence_lengths"
+            ) as warm_seq,
+            patch(
+                "sglang_tpu.compilation.host_padding_warmup.warmup_host_relay"
+            ) as warm_relay,
+            patch("sglang_tpu.sampling.warmup.warmup_host_sampling") as warm_sampling,
+            patch(_DECODER_POLICY + "_materialize_out") as mat_out,
+        ):
+            policy._warmup_host_padding()
+
+        warm_seq.assert_called_once_with("cpu", [1, 4])
+        mr.attn_backend.warmup_distributions.assert_called_once_with(4, "cpu")
+        mat_out.assert_called_once()
+        warm_sampling.assert_not_called()
+        warm_relay.assert_not_called()
+        self.assertFalse(hasattr(mr.req_to_token_pool, "_tpu_relay_bucketer"))
 
 
 if __name__ == "__main__":

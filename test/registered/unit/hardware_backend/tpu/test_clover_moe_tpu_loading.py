@@ -12,6 +12,7 @@ import torch
 
 from sglang.srt.configs.clover_moe import CloverMoeConfig
 from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.models import qwen3_5
 from sglang.srt.models.clover_moe import (
     CloverAttentionDecoderLayer,
     CloverGatedDeltaNet,
@@ -292,6 +293,22 @@ class TestCloverMoeTpuArmLoading(CustomTestCase):
         self.assertIsInstance(attn_layer.mlp, CloverSparseMoeBlock)
         self.assertIsInstance(model.model.layers[0].mlp, CloverSparseMoeBlock)
         self.assertTrue(model.logits_processor.return_full_logits)
+
+    def test_gdn_cpu_fusion_flag_settled_off_cpu(self):
+        cfg = _tiny_clover_config()
+        default_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(torch.bfloat16)
+        try:
+            with patch.object(qwen3_5, "_is_cpu", False):
+                gdn_tpu = CloverGatedDeltaNet(config=cfg, layer_id=0)
+            with patch.object(qwen3_5, "_is_cpu", True):
+                gdn_cpu = CloverGatedDeltaNet(config=cfg, layer_id=0)
+        finally:
+            torch.set_default_dtype(default_dtype)
+
+        self.assertIsNone(gdn_tpu._fused_input_proj_cpu_enabled._creator)
+        self.assertFalse(gdn_tpu._fused_input_proj_cpu_enabled.value)
+        self.assertIsNotNone(gdn_cpu._fused_input_proj_cpu_enabled._creator)
 
 
 if __name__ == "__main__":

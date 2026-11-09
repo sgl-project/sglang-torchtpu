@@ -763,6 +763,15 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, "context parallelism"):
                     self._apply(bad_cp)
 
+        dp_attention = self._args(
+            dllm_algorithm="CloverLowConfidence",
+            attention_backend="pallas_tpu_rpa_v3",
+            tp_size=2,
+            attn_dp_size=2,
+        )
+        with self.assertRaisesRegex(ValueError, "DP attention"):
+            self._apply(dp_attention)
+
     def test_dllm_defaults_kv_cache_to_bf16_unless_set(self):
         args = self._args(
             dllm_algorithm="CloverLowConfidence", attention_backend="pallas_tpu_rpa_v3"

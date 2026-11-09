@@ -1318,6 +1318,10 @@ class TpuSRTPlatform(SRTPlatform):
                     "TPU context parallelism (dcp_size / attn_cp_size > 1) assumes "
                     "causal attention and is not supported for diffusion LLM inference."
                 )
+            if cfg.attn_dp_size > 1:
+                raise ValueError(
+                    "TPU diffusion LLM inference does not support DP attention"
+                )
             if cfg.attention_backend is None:
                 declare_resolution(
                     server_args,

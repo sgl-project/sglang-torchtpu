@@ -454,6 +454,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 )
             )
         )
+        if not _is_cpu:
+            # Resolve before the first Dynamo trace so LazyValue._creator does
+            # not clear mid-trace and invalidate the first compiled bucket.
+            _ = self._fused_input_proj_cpu_enabled.value
 
         # Conv1d weight loader setup
         query_key_settings = (self.key_dim, 0, False)

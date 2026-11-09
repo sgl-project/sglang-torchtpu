@@ -440,6 +440,13 @@ class CloverLowConfidence(DllmAlgorithm):
     def max_steps(self, block_size: int) -> int:
         return block_size
 
+    def _block_logits(
+        self, forward_batch: ForwardBatch, full_logits: torch.Tensor
+    ) -> torch.Tensor:
+        # step() copies the padded rows and slices on the host. Slicing on the
+        # device compiles a TPU program per batch size.
+        return full_logits
+
     def _batch_reqs(self, forward_batch: ForwardBatch) -> List[Req]:
         # dLLM batches run without forward isolation, so the orchestrator still
         # points at the ScheduleBatch.
@@ -557,7 +564,8 @@ class CloverLowConfidence(DllmAlgorithm):
     ) -> List[bool]:
         # Copy in the device dtype and upcast on the host. copy=True keeps CPU
         # logits unaliased.
-        logits = full_logits.detach().to("cpu", copy=True).float()
+        rows = forward_batch.batch_size * self.block_size
+        logits = full_logits.detach().to("cpu", copy=True)[:rows].float()
         logits = logits.reshape(forward_batch.batch_size, self.block_size, -1)
         done = [
             self._step_block(row_logits, state)

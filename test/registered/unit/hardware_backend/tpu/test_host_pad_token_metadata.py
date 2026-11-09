@@ -813,6 +813,25 @@ class TestHostPadFieldSelection(CustomTestCase):
                     self.assertEqual(batch.orig_seq_lens.dtype, torch.int32)
                     self.assertIsNone(batch.input_ids)
 
+    def test_dllm_batches_stage_inputs_like_autoregressive_batches(self):
+        # Context encoding and DLLM_EXTEND inputs pad on the host, so a new
+        # prompt length or batch size compiles nothing at serving time.
+        batch = SimpleNamespace(
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            mix_running_indices=None,
+            dllm_config=SimpleNamespace(block_size=32),
+            model_config=SimpleNamespace(
+                is_generation=True,
+                use_ngram_embedding=False,
+                use_engram=False,
+                is_encoder_decoder=False,
+            ),
+        )
+        with get_context().override_server_args(
+            enable_torch_compile=True, enable_mixed_chunk=False
+        ):
+            self.assertTrue(_can_stage_forward_metadata(batch))
+
     def test_vl_kv_locations_upload_only_after_padding(self):
         """VL KV slots stay on CPU until forward-input padding and upload."""
         from sglang.srt.mem_cache.allocation import alloc_paged_token_slots_extend

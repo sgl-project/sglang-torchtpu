@@ -440,6 +440,19 @@ class TestCloverLowConfidenceRun(CustomTestCase):
         self.assertEqual(toks[0], [2, 4, 6])
         self.assertEqual(carried, [None])
 
+    def test_padded_full_logits_are_sliced_after_the_host_copy(self):
+        # The TPU runner pads the batch to a bucket. Padded rows hold junk.
+        junk = torch.full((self.BLOCK, self.VOCAB), -10.0)
+        junk[:, 5] = 50.0
+        logits = [torch.cat([step, junk]) for step in self._scripted_logits()]
+        algo = CloverLowConfidence(
+            _make_config(block_size=self.BLOCK, mask_id=self.MASK)
+        )
+        _, next_tokens, _, _, _ = algo.run(
+            self._runner(logits), _make_batch([self._req()], self.BLOCK)
+        )
+        self.assertEqual(next_tokens[0].tolist(), [2, 4, 6])
+
     def test_finished_blocks_wait_unchanged_for_the_batch(self):
         # Row 0 resolves in one step. Row 1 follows the three-step script.
         v, b = self.VOCAB, self.BLOCK

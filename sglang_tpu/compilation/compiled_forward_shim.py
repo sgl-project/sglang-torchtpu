@@ -629,6 +629,16 @@ def forward_pad_shape(
             f"DRAFT_EXTEND_V2 requires num_tokens_per_req > 0, got {num_tokens_per_req}"
         )
         return pad_b * num_tokens_per_req, pad_b
+    if forward_mode.is_dllm_extend():
+        # Every request denoises one block, so bucket requests like decode.
+        if real_b <= 0 or real_q <= 0 or real_q % real_b != 0:
+            raise ValueError(
+                "DLLM_EXTEND requires a positive uniform block width per request, "
+                f"got real_q={real_q}, real_b={real_b}."
+            )
+        block_size = real_q // real_b
+        pad_b = b_bucketer.next_bucket(real_b)
+        return pad_b * block_size, pad_b
     # Prefill/extend is precompiled at a fixed batch cap to avoid compiling
     # the full token_bucket x batch_bucket cross product.
     pad_b = _extend_batch_cap(t_bucketer, b_bucketer, extend_bs)

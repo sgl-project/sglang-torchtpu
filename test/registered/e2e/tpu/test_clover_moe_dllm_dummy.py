@@ -15,7 +15,7 @@ from pathlib import Path
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_tpu_ci(est_time=120, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=180, suite="stage-a-test-tpu-unit", chips=1)
 
 
 TINY_CLOVER_CONFIG = {
@@ -67,8 +67,13 @@ TINY_GENERATION_CONFIG = {
 
 _WORKER_SCRIPT = textwrap.dedent(
     """
+    import os
     import sys
+
+    os.environ["SGLANG_TPU_CHECK_RECOMPILATION"] = "1"
+
     import sglang as sgl
+    from sglang.test.recompilation_gate import extract_recompilation_states
 
     model_dir = sys.argv[1]
     vocab_size = 2048
@@ -81,7 +86,8 @@ _WORKER_SCRIPT = textwrap.dedent(
         dtype="bfloat16",
         load_format="dummy",
         dllm_algorithm="CloverLowConfidence",
-        enable_torch_compile=False,
+        enable_torch_compile=True,
+        torch_compile_max_bs=4,
         tp_size=1,
         ep_size=1,
         skip_tokenizer_init=True,
@@ -92,7 +98,7 @@ _WORKER_SCRIPT = textwrap.dedent(
     try:
         prompt_ids = [11, 23, 37, 41, 53, 67, 79, 83, 97]
 
-        # 1. Multi-block greedy generation (2 full 32-token blocks)
+        # 1. Multi-block greedy generation (bs=1, 2 full 32-token blocks)
         out_full = engine.generate(
             input_ids=[prompt_ids],
             sampling_params={
@@ -167,6 +173,39 @@ _WORKER_SCRIPT = textwrap.dedent(
         assert finish["matched"] in eos_token_ids, f"Expected an EOS stop, got {finish}"
         assert len(ids_eos) <= 6, f"Expected EOS by position 6, got {ids_eos}"
         assert mask_token_id not in ids_eos, "Unresolved mask token in output!"
+
+        # 4. bs=3 pads to bucket bs=4 (pad_t=128, real_q=96) and matches bs=1.
+        out_bs3 = engine.generate(
+            input_ids=[prompt_ids, prompt_ids[:6], prompt_ids[2:]],
+            sampling_params={
+                "temperature": 0.0,
+                "max_new_tokens": 64,
+                "ignore_eos": True,
+            },
+        )
+        assert isinstance(out_bs3, list) and len(out_bs3) == 3
+        for idx, res in enumerate(out_bs3):
+            ids = res.get("output_ids") or res["token_ids"]
+            assert len(ids) == 64, f"Req {idx}: expected 64 tokens, got {len(ids)}"
+            assert mask_token_id not in ids, f"Req {idx}: unresolved mask token!"
+            assert all(0 <= t < vocab_size for t in ids), f"Req {idx}: invalid token!"
+        ids_bs3_0 = out_bs3[0].get("output_ids") or out_bs3[0]["token_ids"]
+        assert ids_bs3_0 == ids_full, (
+            f"Batched bs=3 diverged from solo bs=1:\\nbs=3: {ids_bs3_0}\\nbs=1: {ids_full}"
+        )
+
+        # 5. New prompt lengths and batch sizes neither compile nor load a
+        # program at serving time.
+        recomp_states = extract_recompilation_states(
+            engine.get_server_info()["internal_states"]
+        )
+        for rank_idx, state in enumerate(recomp_states):
+            assert state["tpu_serving_compiles"] == 0, (
+                f"Rank {rank_idx} compiled at serving time: {state}"
+            )
+            assert state["tpu_serving_cache_loads"] == 0, (
+                f"Rank {rank_idx} loaded a program at serving time: {state}"
+            )
         print("CLOVER DUMMY TPU SMOKE PASS", flush=True)
     finally:
         engine.shutdown()
@@ -184,6 +223,7 @@ class TestCloverMoeDllmDummyTpu(CustomTestCase):
             )
             env = dict(os.environ)
             env.setdefault("SGLANG_PLATFORM", "tpu")
+            env["SGLANG_TPU_CHECK_RECOMPILATION"] = "1"
             for k in (
                 "TORCH_TPU_TOPOLOGY",
                 "TORCH_TPU_SLICEBUILDER_ADDRESSES",
@@ -195,7 +235,7 @@ class TestCloverMoeDllmDummyTpu(CustomTestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=300,
+                timeout=480,
             )
             if proc.returncode != 0:
                 self.fail(
