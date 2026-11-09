@@ -1813,10 +1813,13 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         )
 
         soft_cap = layer.logit_cap if getattr(layer, "logit_cap", 0) else None
-        # Same rule as the other attention backends; DFlash draft layers are
-        # ENCODER_ONLY and attend bidirectionally within the block.
+        # Same rule as the other backends. DFlash drafts (ENCODER_ONLY) and dLLM
+        # preview layers (DECODER_BIDIRECTIONAL) attend bidirectionally within
+        # the block.
         use_causal_mask = not (
-            layer.is_cross_attention or layer.attn_type == AttentionType.ENCODER_ONLY
+            layer.is_cross_attention
+            or layer.attn_type
+            in (AttentionType.ENCODER_ONLY, AttentionType.DECODER_BIDIRECTIONAL)
         )
 
         # fp8 KV cache: quantize new K/V to fp8 here (the kernel writes them to

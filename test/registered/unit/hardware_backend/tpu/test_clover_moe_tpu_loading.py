@@ -11,11 +11,13 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.configs.clover_moe import CloverMoeConfig
+from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.models.clover_moe import (
     CloverAttentionDecoderLayer,
     CloverGatedDeltaNet,
     CloverLinearDecoderLayer,
     CloverMoeModelLM,
+    CloverSparseMoeBlock,
 )
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -274,6 +276,22 @@ class TestCloverMoeTpuArmLoading(CustomTestCase):
                 gdn.bd_softmax_logit_scale,
                 full_scale.chunk(tp_size, dim=0)[tp_rank],
             )
+
+    def test_preview_wiring(self):
+        default_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(torch.bfloat16)
+        try:
+            model = CloverMoeModelLM(config=_tiny_clover_config(), quant_config=None)
+        finally:
+            torch.set_default_dtype(default_dtype)
+
+        attn_layer = model.model.layers[3]
+        self.assertIs(
+            attn_layer.attn_preview.attn_type, AttentionType.DECODER_BIDIRECTIONAL
+        )
+        self.assertIsInstance(attn_layer.mlp, CloverSparseMoeBlock)
+        self.assertIsInstance(model.model.layers[0].mlp, CloverSparseMoeBlock)
+        self.assertTrue(model.logits_processor.return_full_logits)
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ import torch
 
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     MambaAttnBackendBase,
+    MambaPreviewState,
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.runtime_context import (
@@ -735,6 +736,20 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
             self._read_offsets_pool.index_fill_(
                 0, self._state_indices.clamp(min=0).long(), AT_SLOT
             )
+
+    def read_preview_state(
+        self, layer_id: int, forward_batch: "ForwardBatch"
+    ) -> MambaPreviewState:
+        # Padded rows carry the reserved slot 0 or -1. The pool stores conv as
+        # [slots, K - 1, 1, C] and the SSM state as [slots, H, d_k, d_v].
+        cache = self._layer_state(layer_id)
+        slots = self._state_indices.clamp(min=0).long()
+        return MambaPreviewState(
+            conv=cache.conv[0].index_select(0, slots).squeeze(2).transpose(1, 2),
+            ssm=cache.temporal.index_select(0, slots).transpose(-1, -2),
+            slot_valid=self._state_indices > 0,
+            seq_lens=self._seq_lens,
+        )
 
     def _layer_state(self, layer_id: int):
         """``layer_id``'s state tensors, read inside the compiled forward.

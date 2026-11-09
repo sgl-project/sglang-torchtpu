@@ -422,6 +422,7 @@ class TestBlockMajorStartupCheck(CustomTestCase):
             tpu_compile_tracer="dynamo",
             json_model_override_args=None,
             enable_page_major_kv_layout=False,
+            dllm_algorithm=None,
             **{k: v for k, v in self._SUPPORTED.items() if k != "attention_backend"},
             attention_backend=None,
         )

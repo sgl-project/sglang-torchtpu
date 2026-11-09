@@ -1707,6 +1707,10 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         start = get_parallel().attn_dcp_rank * self.num_heads
         return gate[:, start : start + self.num_heads]
 
+    def _attention_module(self, forward_batch: ForwardBatch) -> nn.Module:
+        """The attention self_attention runs. Subclasses may switch it per mode."""
+        return self.attn
+
     def self_attention(
         self,
         positions: torch.Tensor,
@@ -1720,7 +1724,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             forward_batch=forward_batch,
         )
 
-        attn_output = self.attn(q, k, v, forward_batch)
+        attn_output = self._attention_module(forward_batch)(q, k, v, forward_batch)
 
         if self.attn_output_gate:
             if hasattr(self, "_own_heads_gate"):
