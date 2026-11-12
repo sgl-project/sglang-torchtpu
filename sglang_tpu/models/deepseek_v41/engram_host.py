@@ -492,7 +492,7 @@ def unpack_rows(
 
 def _physical_words(tensor: torch.Tensor, layout_api: Any = None) -> int:
     if layout_api is None:
-        from torch_tpu._internal.compile import tpu_torch_compile as layout_api
+        layout_api = torch.tpu
 
     layout = layout_api.get_device_layout_if_materialized(tensor)
     if layout is None:
