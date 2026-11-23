@@ -1691,6 +1691,22 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 with patch.object(penalized.sampling_info, name, value):
                     with self.assertRaisesRegex(NotImplementedError, "penalties"):
                         check(batch=penalized, pp_proxy_tensors=None)
+        # Scaling snapshots and processors are admitted only on their own opt-in.
+        worker.supports_scaling_penalties = True
+        with patch.object(
+            penalized.sampling_info, "acc_scaling_penalties", torch.ones(2, 32)
+        ):
+            check(batch=penalized, pp_proxy_tensors=None)
+        worker.supports_custom_logit_processor = True
+        check(batch=batch(custom=True), pp_proxy_tensors=None)
+        # Live penalizer state stays refused whatever the worker opts into.
+        with patch.object(
+            penalized.sampling_info,
+            "penalizer_orchestrator",
+            SimpleNamespace(is_required=True),
+        ):
+            with self.assertRaisesRegex(NotImplementedError, "penalties"):
+                check(batch=penalized, pp_proxy_tensors=None)
 
     def test_block_draft_input_relays_through_the_future_map(self):
         """RelayPayload.from_draft_input reads the EAGLE seed slots of every draft

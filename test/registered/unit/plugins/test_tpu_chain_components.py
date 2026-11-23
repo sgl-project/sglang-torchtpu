@@ -11,7 +11,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_batch_info import LogitsOutputMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.experimental.speculative import base_spec_worker
+from sglang_tpu.experimental.speculative import base_spec_worker, request_features
 from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
 from sglang_tpu.experimental.speculative.chain_verifier import ChainVerifier, SpecOps
 from sglang_tpu.experimental.speculative.spec_ops import (
@@ -180,7 +180,7 @@ class TestChainComponents(CustomTestCase):
                 "_build_verify_batch",
                 return_value=SimpleNamespace(spec_info=SimpleNamespace()),
             ),
-            patch.object(base_spec_worker, "apply_verify_logit_bias") as add_bias,
+            patch.object(request_features, "apply_verify_logit_bias") as add_bias,
         ):
             out, accept = worker.verify(
                 SimpleNamespace(sampling_info=sampling_info), bucket, None, draft, None
@@ -210,12 +210,12 @@ class TestChainComponents(CustomTestCase):
             ),
             patch.object(worker, "verify_widths", return_value=(2, 3)),
             patch.object(
-                base_spec_worker,
+                request_features,
                 "warmup_compiled_op",
                 lambda op, *args: calls.append((op, *args)),
             ),
         ):
-            worker._warmup_verify_logit_bias()
+            worker._warmup_request_features()
         self.assertEqual(
             {
                 (op, logits.shape, bias.shape, width)
