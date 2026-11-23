@@ -23,7 +23,9 @@ from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWo
 from sglang_tpu.experimental.speculative.chain_spec_worker import TpuChainSpecWorker
 from sglang_tpu.experimental.speculative.pipeline_stage_worker import (
     TpuPipelineStageWorker,
+    pipeline_stage_worker_cls,
 )
+from sglang_tpu.experimental.speculative.request_features import REQUEST_CAPABILITIES
 from sglang_tpu.hooks.spec_worker import consult_in_tree_platform_worker
 from sglang_tpu.platform import TpuOOTPlatform
 from sglang_tpu.tpu_platform import TpuSRTPlatform
@@ -169,8 +171,18 @@ class TestTpuSpecWorkerSelection(CustomTestCase):
             (SpeculativeAlgorithm.EAGLE3, multi_layer, True, TpuChainSpecWorker),
             (SpeculativeAlgorithm.DFLASH, plain, True, TpuBlockSpecWorker),
             (SpeculativeAlgorithm.DSPARK, plain, True, TpuBlockSpecWorker),
-            (SpeculativeAlgorithm.EAGLE3, plain, False, TpuPipelineStageWorker),
-            (SpeculativeAlgorithm.DFLASH, plain, False, TpuPipelineStageWorker),
+            (
+                SpeculativeAlgorithm.EAGLE3,
+                plain,
+                False,
+                pipeline_stage_worker_cls(TpuChainSpecWorker),
+            ),
+            (
+                SpeculativeAlgorithm.DFLASH,
+                plain,
+                False,
+                pipeline_stage_worker_cls(TpuBlockSpecWorker),
+            ),
         )
         off = (
             (SpeculativeAlgorithm.EAGLE3, plain, EAGLEWorkerV2),
@@ -189,6 +201,32 @@ class TestTpuSpecWorkerSelection(CustomTestCase):
                 ):
                     for algorithm, args, worker_cls in off:
                         self.assertIs(algorithm.create_worker(args), worker_cls)
+
+    def test_pp_stages_answer_every_request_capability_as_the_last_stage(self):
+        """Each PP rank's scheduler admits a request by asking its own worker class;
+        a stage answering otherwise queues a request the other stages abort, and
+        their micro-batches diverge (a logprob request on a PP prefill server)."""
+        args = ServerArgs(model_path="dummy", device="cpu")
+        for name, platform in _identities():
+            with (
+                _identity(platform),
+                envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True),
+            ):
+                for algorithm in ("NEXTN", "EAGLE3", "DFLASH", "DSPARK"):
+                    spec_algorithm = SpeculativeAlgorithm.from_string(algorithm)
+                    with _pp_stage(last=True):
+                        last = spec_algorithm.create_worker(args)
+                    with _pp_stage(last=False):
+                        stage = spec_algorithm.create_worker(args)
+                    self.assertTrue(issubclass(stage, TpuPipelineStageWorker))
+                    for capability in REQUEST_CAPABILITIES:
+                        with self.subTest(
+                            identity=name, algorithm=algorithm, capability=capability
+                        ):
+                            self.assertEqual(
+                                getattr(stage, capability, None),
+                                getattr(last, capability),
+                            )
 
     def test_plugin_chain_worker_turns_adaptive_off_at_launch(self):
         """--speculative-adaptive with a plugin chain worker falls back to static
