@@ -252,6 +252,8 @@ def make(w, mode, rank, name):
     t.dst_units = [t.unit]
     t.max_blocks = PAGES
     t.admission = StagingAdmission(4 * PAGES, 4)
+    t.page_admission = True
+    t.producer_arenas = set()
     t.engine = harness.Engine()
     state_fields = t.unit_fields | {"job_replica_id": f"{role}state"}
     link = ps.SideLink(
@@ -442,6 +444,7 @@ def test_a_prefill_rank_builds_a_state_engine_beside_the_page_engine():
         _num_slots=lambda tensors, max_blocks, **budget: (
             budgeted.append(len(tensors)) or 6
         ),
+        _rank_budget_bytes=lambda: 1 << 40,
     )
 
     class Engine:

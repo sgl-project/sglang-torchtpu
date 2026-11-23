@@ -251,6 +251,8 @@ def make(w, mode, rank, name, *, split=False, ring=False):
     t.dst_units = [SimpleNamespace(**fields(r, t.controller)) for r in ranks]
     t.max_blocks = PAGES
     t.admission = StagingAdmission(4 * PAGES, 4)
+    t.page_admission = True
+    t.producer_arenas = set()
     t.engine = harness.Engine()
     link = ps.SideLink(
         family=ps.STATE,
