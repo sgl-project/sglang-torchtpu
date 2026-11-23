@@ -117,6 +117,9 @@ from sglang_tpu.experimental.speculative.pd_hidden_pool import (
     PdHiddenPool,
     register_pd_hidden_pool,
 )
+from sglang_tpu.experimental.speculative.request_features import (
+    VerifyRequestFeatures,
+)
 from sglang_tpu.experimental.speculative.spec_ops import (
     TARGET_CANDIDATES,
     accept_real_draft_step,
@@ -208,11 +211,16 @@ class TpuSpecWorker(BaseSpecWorker):
     # Opt in only when verification applies the scheduler's additive snapshot
     # at the padded batch size. Live penalizer state is still unsupported.
     supports_additive_penalties = False
+    # Likewise for the scaling (repetition) snapshot and custom logit processors.
+    supports_scaling_penalties = False
+    supports_custom_logit_processor = False
     # Whether the family serves SGLANG_TPU_SPEC_STEPS_BY_RUNNING.
     supports_draft_step_schedule = False
     # Draft steps by running requests (adaptive_steps); None drafts num_drafts every step.
     _step_schedule: DraftStepSchedule | None = None
     verifier = ChainVerifier()
+    # The features the shared verify applies itself, matching supports_*.
+    request_features = VerifyRequestFeatures()
 
     def __init__(
         self,
@@ -482,6 +490,8 @@ class TpuSpecWorker(BaseSpecWorker):
             self._warmup_swapped_registry_ops()
         if not self._sampled_drafts and get_disagg().disaggregation_mode != "prefill":
             self._warmup_target_only_accept()
+        if get_disagg().disaggregation_mode != "prefill":
+            self._warmup_request_features()
         # A PD prefill server never verifies, so its mamba pool has no checkpoints.
         if (
             self._target_has_linear_attn
@@ -1363,6 +1373,19 @@ class TpuSpecWorker(BaseSpecWorker):
                 for op, make_warmup_args in swapped:
                     warmup_compiled_op(op, *make_warmup_args(context))
 
+    def _warmup_request_features(self) -> None:
+        """The shared verify's request-feature programs, per batch bucket and width."""
+        vocab_size = self.target_worker.model_runner.model_config.vocab_size
+        self.request_features.warmup(
+            device=self.device,
+            vocab_size=vocab_size,
+            buckets=self._b_bucketer().buckets,
+            widths=self.verify_widths(),
+            sampling_info_at=lambda pbs: self._warmup_sampling_info(
+                pbs, vocab_size, greedy=True
+            ),
+        )
+
     def sync_target_tokens(self, next_token_ids: torch.Tensor) -> torch.Tensor:
         """extend()'s sync of the target's sampled tokens."""
         if not self._dp_attention:
@@ -1804,6 +1827,13 @@ class TpuSpecWorker(BaseSpecWorker):
         spec_info: SpecInput,
         logits_output_mode: LogitsOutputMode,
     ) -> LogitsProcessorOutput:
+        padded_bs = bucket_state.seq_lens.shape[0]
+        adjustments = self.request_features.verify_adjustments(
+            batch=batch, padded_bs=padded_bs
+        )
+        if adjustments is not None:
+            # An adjustment moves the target's top-k; accept must read every logit.
+            logits_output_mode = LogitsOutputMode.FULL_VOCAB
         verify_forward_batch = self._build_verify_batch(
             batch=batch,
             bucket_state=bucket_state,
@@ -1823,8 +1853,14 @@ class TpuSpecWorker(BaseSpecWorker):
             # prepare_for_verify leaves TPU attention metadata to the runner.
             skip_attn_backend_init=False,
         )
-        # Algorithm-specific verifiers own any supported logits adjustments.
-        return target_out.logits_output
+        logits_output = target_out.logits_output
+        if adjustments is not None:
+            logits_output.next_token_logits = adjustments.apply(
+                logits_output.next_token_logits,
+                num_verify_rows=verify_tokens.shape[0] // padded_bs,
+            )
+        # Algorithm-specific verifiers own any other supported logits adjustments.
+        return logits_output
 
     @staticmethod
     def _live_result_rows(
@@ -1917,7 +1953,10 @@ class TpuSpecWorker(BaseSpecWorker):
                 sampling_info.acc_additive_penalties is not None
                 and not self.supports_additive_penalties
             )
-            or sampling_info.acc_scaling_penalties is not None
+            or (
+                sampling_info.acc_scaling_penalties is not None
+                and not self.supports_scaling_penalties
+            )
             or (
                 sampling_info.penalizer_orchestrator is not None
                 and sampling_info.penalizer_orchestrator.is_required
@@ -1937,7 +1976,10 @@ class TpuSpecWorker(BaseSpecWorker):
                 "top-k/top-p/min-p sampling."
             )
         # Processors expect len(sampling_info) live rows, not bucket rows.
-        if sampling_info.has_custom_logit_processor:
+        if (
+            sampling_info.has_custom_logit_processor
+            and not self.supports_custom_logit_processor
+        ):
             raise NotImplementedError(
                 "TpuSpecWorker does not support custom logit processors."
             )
