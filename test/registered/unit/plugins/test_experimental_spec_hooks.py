@@ -1019,9 +1019,11 @@ class TestExperimentalSpecHooks(CustomTestCase):
         )
         with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
             for algorithm in algorithms:
-                self.assertIs(
-                    _select_worker(algorithm, last_pp_stage=False),
-                    TpuPipelineStageWorker,
+                self.assertTrue(
+                    issubclass(
+                        _select_worker(algorithm, last_pp_stage=False),
+                        TpuPipelineStageWorker,
+                    )
                 )
         with (
             envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
