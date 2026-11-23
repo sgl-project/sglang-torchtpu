@@ -908,6 +908,9 @@ class TpuEnvs:
     # a2a arm: up to this many rows, pool / unpool read a 1/tp column slice of the weights for
     # every row (8 instead of 64 MiB per layer); above it, gathering every row costs more. 0: off.
     SGLANG_TPU_MUSE_MK_EP_COL_POOL_MAX_ROWS = EnvInt(16)
+    # EP static expert placement, JSON inline or a path (muse_megakernel/common/
+    # ep_placement.py): per layer, slot -> checkpoint expert. Empty: checkpoint order.
+    SGLANG_TPU_MUSE_EXPERT_PLACEMENT = EnvStr("")
     # Decode megakernels (TP and EP): rows up to which global-layer chunk loops are hoisted
     # per global layer. 0 (default): one shared loop with tree-walk KV refill, which keeps
     # the loops in IMEM overlays (q8 32k: TP -3 to -6.5%); 64 restores the previous hoisting.
