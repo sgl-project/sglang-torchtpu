@@ -11,22 +11,29 @@ locations, and the fused draft-extend row selection with top-1.
 
 from __future__ import annotations
 
+import logging
+
 import torch
 
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.runtime_context import get_flags
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
 from sglang.srt.speculative.spec_utils import select_top_k_tokens
 from sglang.srt.utils.async_probe import maybe_detect_nan
 from sglang.srt.utils.common import fast_topk
+from sglang.srt.utils.log_utils import log_info_on_rank0
 from sglang_tpu.eagle_utils_tpu import (
     build_topk1_verify_chain_torch,
     fused_draft_extend_select_argmax_func,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class TpuEagleDraftWorker(EagleDraftWorker):
@@ -198,3 +205,23 @@ class TpuEagleDraftWorker(EagleDraftWorker):
 
 class TpuEagleWorker(EAGLEWorkerV2):
     draft_worker_cls = TpuEagleDraftWorker
+
+    def __init__(
+        self,
+        server_args: ServerArgs,
+        gpu_id: int,
+        nccl_port: int,
+        target_worker: TpModelWorker,
+    ):
+        super().__init__(
+            server_args=server_args,
+            gpu_id=gpu_id,
+            nccl_port=nccl_port,
+            target_worker=target_worker,
+        )
+        # test_tpu_qwen3_0_6b_singlehost_compile_tracer asserts the route by this line.
+        log_info_on_rank0(
+            logger,
+            "Speculative decoding runs TpuEagleWorker: core's EAGLE driver with "
+            "TPU draft execution.",
+        )
