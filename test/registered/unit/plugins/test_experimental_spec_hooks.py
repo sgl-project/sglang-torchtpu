@@ -1720,6 +1720,47 @@ class TestExperimentalSpecHooks(CustomTestCase):
         self.assertIsNone(payload.topk_p)
         self.assertIsNone(payload.hidden_states)
 
+    def test_neutral_request_features_keep_the_unadjusted_verify(self):
+        """A request that sets a feature to its no-op value (zero frequency, presence
+        and min-new-tokens, repetition 1.0, an empty or zero logit_bias, no top
+        logprobs) builds no modifier, so its batch keeps the target's top-k verify;
+        one real penalty switches it to the adjusted full-vocabulary verify."""
+        from sglang_tpu.experimental.speculative.request_features import (
+            BUILT_IN_REQUEST_FEATURES,
+        )
+
+        batch = self.batch([2, 5], spec_algorithm=SpeculativeAlgorithm.EAGLE)
+        for req in batch.reqs:
+            req.origin_input_ids = [1]
+            req.output_ids = [3]
+            params = req.sampling_params
+            params.frequency_penalty = params.presence_penalty = 0.0
+            params.repetition_penalty = 1.0
+            params.min_new_tokens = 0
+        batch.reqs[0].sampling_params.logit_bias = {}
+        batch.reqs[1].sampling_params.logit_bias = {"4": 0.0}
+        verify_tokens = torch.zeros((4 * 3,), dtype=torch.int64)
+
+        def adjustments():
+            batch.sampling_info = SamplingBatchInfo.from_schedule_batch(batch, 32)
+            served = SimpleNamespace(
+                sampling_info=batch.sampling_info.copy_for_forward(),
+                has_grammar=False,
+                return_logprob=False,
+                reqs=batch.reqs,
+            )
+            self.assertFalse(BUILT_IN_REQUEST_FEATURES.reads_full_vocab(served))
+            return BUILT_IN_REQUEST_FEATURES.verify_adjustments(
+                batch=served, padded_bs=4, verify_tokens=verify_tokens
+            )
+
+        self.assertIsNone(adjustments())
+        batch.reqs[1].sampling_params.frequency_penalty = 0.5
+        adjusted = adjustments()
+        self.assertIsNotNone(adjusted)
+        self.assertEqual(adjusted.modifiers.acc_additive_penalties.shape, (4, 32))
+        self.assertIsNone(adjusted.modifiers.logit_bias)
+
     def test_repetition_only_batch_snapshots_no_additive_penalty(self):
         """Core builds a zero additive snapshot whenever any penalizer runs; the
         verify would add it every step for a repetition-only batch."""
