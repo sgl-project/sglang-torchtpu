@@ -22,6 +22,9 @@ from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import NextBatchPlan, Req, ScheduleBatch
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.backend_extension import (
+    SchedulerExtension,
+)
 from sglang.srt.managers.scheduler_components.invariant_checker import (
     SchedulerInvariantChecker,
 )
@@ -284,6 +287,7 @@ class TestRunningReqsHooks(CustomTestCase):
         running.spec_algorithm = SpeculativeAlgorithm.NGRAM
         running.has_grammar = True
         s = Scheduler.__new__(Scheduler)
+        s.scheduler_extension = SchedulerExtension()
         empty_request_lists(s)
         s.running_batch = running
         s.last_batch = None
