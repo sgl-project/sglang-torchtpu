@@ -33,6 +33,9 @@ from sglang.srt.lora.mem_pool import EMPTY_SLOT, LoRAMemoryPool
 from sglang.srt.lora.utils import LoRAType
 from sglang.srt.managers.schedule_policy import AddReqResult, SchedulePolicy
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.backend_extension import (
+    SchedulerExtension,
+)
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
 )
@@ -145,6 +148,7 @@ class TestAllPPLoras(CustomTestCase):
         scheduler.__dict__.update(
             running_mbs=[first, second],
             mbs=[first, second],
+            last_mbs=[None, None],
             running_reqs=KeyedReqList(ListKind.DECODING),
             waiting_queue=waiting_queue,
             lora_drainer=LoRADrainer(max_loras_per_batch=2, max_wait_time_secs=3),
@@ -153,7 +157,7 @@ class TestAllPPLoras(CustomTestCase):
             enable_priority_preemption=False,
             is_hybrid_swa=False,
             chunked_reqs=IndexedReqList(ListKind.CHUNKED),
-            _tpu_pp_chunk_cost=None,
+            scheduler_extension=SchedulerExtension(),
             min_free_slots_delayer=None,
             is_mixed_chunk=False,
             dllm_config=None,

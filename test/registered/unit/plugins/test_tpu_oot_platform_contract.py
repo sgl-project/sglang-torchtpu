@@ -375,10 +375,7 @@ class TestTpuOOTPlatformContract(CustomTestCase):
             biased_topk,
             register_router_topk,
         )
-        from sglang_tpu.hooks.pipeline_parallel import (
-            check_pipeline_parallel_compat,
-            skip_spec_op_precompile_without_draft,
-        )
+        from sglang_tpu.hooks.pipeline_parallel import check_pipeline_parallel_compat
         from sglang_tpu.hooks.twolevel_allreduce import (
             all_reduce as twolevel_all_reduce,
         )
@@ -400,14 +397,6 @@ class TestTpuOOTPlatformContract(CustomTestCase):
             (
                 "sglang.srt.arg_groups.validation_hook.check_pipeline_parallel_compat",
                 check_pipeline_parallel_compat,
-                HookType.AROUND,
-            ),
-            HOOKS,
-        )
-        self.assertIn(
-            (
-                "sglang.srt.managers.scheduler.Scheduler.precompile_tpu_spec_ops",
-                skip_spec_op_precompile_without_draft,
                 HookType.AROUND,
             ),
             HOOKS,
