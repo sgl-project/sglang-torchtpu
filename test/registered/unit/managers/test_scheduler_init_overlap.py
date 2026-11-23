@@ -24,6 +24,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.backend_extension import (
@@ -39,6 +40,10 @@ def _make_scheduler(*, enable_overlap: bool) -> Scheduler:
     """A bare Scheduler with only the attributes init_overlap touches."""
     s = Scheduler.__new__(Scheduler)
     s.scheduler_extension = SchedulerExtension()
+    # Passed to init_result_copier, which may size the copier by the KV free fence.
+    s.enable_hierarchical_cache = False
+    s.disaggregation_mode = DisaggregationMode.NULL
+    s._forward_may_outlive_scheduling = lambda: enable_overlap
     s.device = "cpu"
     s.forward_stream = object()  # sentinel; only used on the stream path
     s.enable_overlap = enable_overlap
@@ -240,7 +245,116 @@ class TestLaunchBatchSampleStreamGating(CustomTestCase):
         s._relay_forward_payload.assert_not_called()
 
 
+class _Stop(Exception):
+    pass
+
+
+class TestSchedulerExtensionCallSites(CustomTestCase):
+    """The scheduler's calls into its extension: result readback routing, the
+    pending-result check and shutdown."""
+
+    @staticmethod
+    def _readback(*, extension_copies: bool, is_hip: bool = False):
+        s = Scheduler.__new__(Scheduler)
+        s.scheduler_extension = MagicMock()
+        s.scheduler_extension.copy_result_to_cpu.return_value = extension_copies
+        s._copy_result_to_cpu = MagicMock()
+        result = MagicMock()
+        batch = SimpleNamespace(return_logprob=True, return_hidden_states=False)
+        with patch(f"{_SCHED_MOD}._is_hip", is_hip):
+            Scheduler._read_back_result(s, result, batch)
+        return s, result, batch
+
+    def test_readback_goes_to_the_extension_or_the_copy_stream_once(self):
+        s, result, batch = self._readback(extension_copies=True)
+        s.scheduler_extension.copy_result_to_cpu.assert_called_once_with(
+            result, return_logprob=True, return_hidden_states=False
+        )
+        s._copy_result_to_cpu.assert_not_called()
+
+        s, result, batch = self._readback(extension_copies=False)
+        s._copy_result_to_cpu.assert_called_once_with(result, batch)
+        result.copy_to_cpu.assert_not_called()
+
+    def test_hip_reads_back_on_the_forward_stream(self):
+        s, result, _ = self._readback(extension_copies=True, is_hip=True)
+        result.copy_to_cpu.assert_called_once_with(
+            return_logprob=True, return_hidden_states=False
+        )
+        s.scheduler_extension.copy_result_to_cpu.assert_not_called()
+        s._copy_result_to_cpu.assert_not_called()
+
+    def test_overlap_loop_checks_pending_results_every_iteration(self):
+        from sglang.srt.managers.scheduler_components.pause_state import PauseState
+
+        s = Scheduler.__new__(Scheduler)
+        s.gracefully_exit = False
+        s.increment_scheduler_iterations = MagicMock()
+        s.ingest_requests = MagicMock()
+        s.pause_state = PauseState()
+        s.spec_algorithm = object()
+        s.scheduler_extension = MagicMock()
+        s.scheduler_extension.validate_pending_results.side_effect = _Stop
+        with self.assertRaises(_Stop):
+            Scheduler.event_loop_overlap(s)
+        s.scheduler_extension.validate_pending_results.assert_called_once_with(
+            s.spec_algorithm, 0
+        )
+
+    def test_shutdown_closes_the_extension(self):
+        s = Scheduler.__new__(Scheduler)
+        s.request_receiver = MagicMock()
+        s.uocr_runtime = None
+        s.scheduler_extension = MagicMock()
+        s.hisparse_coordinator = None
+        s.tree_cache = MagicMock()
+        s.decode_offload_manager = None
+        with (
+            patch(f"{_SCHED_MOD}.destroy_global_experts_capturer"),
+            patch(f"{_SCHED_MOD}.destroy_global_indexer_capturer"),
+            patch(f"{_SCHED_MOD}.rank_consensus_checker"),
+        ):
+            Scheduler.release_host_resources(s)
+        s.scheduler_extension.close.assert_called_once_with()
+
+
 class TestTpuSchedulerExtension(CustomTestCase):
+    def test_result_copier_takes_the_readback_and_closes(self):
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        extension = TpuSchedulerExtension()
+        result = object()
+        # No copier (overlap off or SGLANG_TPU_ASYNC_COPY_WORKER=0): core copies.
+        self.assertFalse(
+            extension.copy_result_to_cpu(
+                result, return_logprob=False, return_hidden_states=True
+            )
+        )
+        extension.close()
+        extension.result_copier = copier = MagicMock()
+        self.assertTrue(
+            extension.copy_result_to_cpu(
+                result, return_logprob=False, return_hidden_states=True
+            )
+        )
+        copier.submit.assert_called_once_with(
+            result, return_logprob=False, return_hidden_states=True
+        )
+        extension.close()
+        copier.close.assert_called_once_with()
+
+    def test_dflash_allows_one_pending_result(self):
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        extension = TpuSchedulerExtension()
+        extension.validate_pending_results(SpeculativeAlgorithm.DFLASH, 1)
+        extension.validate_pending_results(SpeculativeAlgorithm.EAGLE3, 2)
+        with self.assertRaises(AssertionError):
+            extension.validate_pending_results(SpeculativeAlgorithm.DFLASH, 2)
+        # The shared extension never limits pending results.
+        SchedulerExtension().validate_pending_results(SpeculativeAlgorithm.DFLASH, 2)
+
     def test_tpu_platforms_select_the_tpu_extension(self):
         from sglang_tpu.platform import TpuOOTPlatform
         from sglang_tpu.scheduler_extension import TpuSchedulerExtension

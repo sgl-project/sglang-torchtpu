@@ -415,6 +415,7 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         self.assertEqual(pending.lazy_tokens.tolist(), [8])
 
     def test_mlx_scheduler_init_overlap_keeps_future_map_relay(self):
+        from sglang.srt.disaggregation.mode import DisaggregationMode
         from sglang.srt.managers import scheduler as scheduler_module
         from sglang.srt.managers.overlap_utils import RelayPayload
         from sglang.srt.managers.scheduler import Scheduler
@@ -427,6 +428,9 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         scheduler = object.__new__(Scheduler)
         scheduler.device = "cpu"
         scheduler.scheduler_extension = SchedulerExtension()
+        scheduler.enable_hierarchical_cache = False
+        scheduler.disaggregation_mode = DisaggregationMode.NULL
+        scheduler._forward_may_outlive_scheduling = lambda: False
         scheduler.draft_worker = None
         scheduler.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=None)
