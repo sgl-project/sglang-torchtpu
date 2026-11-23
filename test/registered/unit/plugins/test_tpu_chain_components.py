@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU contracts for shared chain acceptance."""
+"""CPU contracts for shared chain acceptance and verify request features."""
 
 import unittest
 from types import SimpleNamespace
@@ -11,8 +11,13 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.experimental.speculative import base_spec_worker
+from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
 from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
 from sglang_tpu.experimental.speculative.chain_verifier import ChainVerifier, SpecOps
+from sglang_tpu.experimental.speculative.request_features import (
+    REQUEST_CAPABILITIES,
+    VerifyRequestFeatures,
+)
 from sglang_tpu.experimental.speculative.spec_types import (
     BucketState,
     DraftResult,
@@ -138,6 +143,39 @@ class TestChainComponents(CustomTestCase):
         self.assertEqual(
             set(calls),
             {(greedy, (pbs * width, 8)) for pbs in (1, 4) for width in (2, 3)},
+        )
+
+    def test_request_features_are_opt_in_per_worker_class(self):
+        """A subclass of a worker whose shared verify applies features is an adapter
+        verifying on its own unless it opts in: inheriting the stage would apply its
+        own penalties a second time and overwrite its logprobs."""
+
+        class Featured(TpuBlockSpecWorker):
+            request_features = VerifyRequestFeatures()
+            supports_grammar = True
+
+        class Adapter(Featured):
+            supports_logprobs = True
+
+        class OptedIn(Featured):
+            request_features = Featured.request_features
+
+        self.assertIs(Adapter.request_features, TpuSpecWorker.request_features)
+        self.assertEqual(
+            {name: getattr(Adapter, name) for name in REQUEST_CAPABILITIES},
+            {
+                **{name: getattr(TpuSpecWorker, name) for name in REQUEST_CAPABILITIES},
+                "supports_logprobs": True,
+            },
+        )
+        self.assertIs(OptedIn.request_features, Featured.request_features)
+        self.assertTrue(OptedIn.supports_grammar)
+        # Every request capability the base declares is one the opt-in rule resets;
+        # supports_draft_step_schedule is about drafting, not request admission.
+        self.assertEqual(
+            {name for name in vars(TpuSpecWorker) if name.startswith("supports_")}
+            - {"supports_draft_step_schedule"},
+            set(REQUEST_CAPABILITIES),
         )
 
 

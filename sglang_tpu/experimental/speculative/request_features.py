@@ -14,6 +14,16 @@ from collections.abc import Callable, Sequence
 import msgspec
 import torch
 
+# The supports_* a worker class answers for request admission: the scheduler
+# intake gate, verify-window planning and TpuSpecWorker._check_supported.
+REQUEST_CAPABILITIES = (
+    "supports_logprobs",
+    "supports_grammar",
+    "supports_additive_penalties",
+    "supports_scaling_penalties",
+    "supports_custom_logit_processor",
+)
+
 
 class VerifyAdjustments(msgspec.Struct, frozen=True):
     """One verify's logit adjustments, staged on device at the batch bucket."""
