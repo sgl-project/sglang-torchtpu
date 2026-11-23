@@ -249,9 +249,11 @@ class TpuEnvs:
     # row slice). Ties at the k-th score go to the lower rank.
     SGLANG_TPU_DSA_INDEX_KV_SHARD = EnvBool(False)
     # Sharded latent cache: gather the group's queries and the merge's lse through
-    # the all-reduce instead of the compiled all-gather. The split
-    # indexer's scores and the LM head's top-1 pairs always go through it.
-    SGLANG_TPU_DSA_MLA_KV_SHARD_AR_GATHER = EnvBool(False)
+    # the all-reduce instead of the compiled all-gather, which returns wrong blocks
+    # at decode batch sizes 8, 16, 24 and 32 once the index-key cache is split.
+    # 0 restores the all-gather for experiments. The split indexer's scores and
+    # the LM head's top-1 pairs always go through the all-reduce.
+    SGLANG_TPU_DSA_MLA_KV_SHARD_AR_GATHER = EnvBool(True)
     # Pin each scheduler's main thread to one CPU of its rank's set and keep its
     # other threads off that physical core (hooks/cpu_pinning.py).
     SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING = EnvBool(False)
