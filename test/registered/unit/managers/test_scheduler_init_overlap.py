@@ -17,6 +17,8 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import torch
+
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
@@ -24,6 +26,9 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.backend_extension import (
+    SchedulerExtension,
+)
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
@@ -33,6 +38,7 @@ _SCHED_MOD = "sglang.srt.managers.scheduler"
 def _make_scheduler(*, enable_overlap: bool) -> Scheduler:
     """A bare Scheduler with only the attributes init_overlap touches."""
     s = Scheduler.__new__(Scheduler)
+    s.scheduler_extension = SchedulerExtension()
     s.device = "cpu"
     s.forward_stream = object()  # sentinel; only used on the stream path
     s.enable_overlap = enable_overlap
@@ -232,6 +238,122 @@ class TestLaunchBatchSampleStreamGating(CustomTestCase):
         )
         self.assertIsNone(out)
         s._relay_forward_payload.assert_not_called()
+
+
+class TestTpuSchedulerExtension(CustomTestCase):
+    def test_tpu_platforms_select_the_tpu_extension(self):
+        from sglang_tpu.platform import TpuOOTPlatform
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+        for platform in (TpuSRTPlatform(), TpuOOTPlatform()):
+            with self.subTest(platform=type(platform).__name__):
+                self.assertIs(
+                    platform.get_scheduler_extension_cls(), TpuSchedulerExtension
+                )
+
+    def test_direct_handoff_does_not_patch_shared_future_map(self):
+        """The TPU handoff state lives on each TPU relay; the shared FutureMap
+        class and other relays never see it."""
+        from sglang.srt.managers.overlap_utils import FutureMap
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+        from sglang_tpu.future_map import TpuFutureMap
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        stash = FutureMap.stash
+        pool = SimpleNamespace(req_to_token=torch.zeros(8, 16))
+        extension = TpuSchedulerExtension()
+        relay = extension.create_future_map(SpeculativeAlgorithm.NONE, "cpu", pool)
+        self.assertIs(type(relay), TpuFutureMap)
+        self.assertIs(FutureMap.stash, stash)
+        self.assertNotIn("tpu_direct_handoff", FutureMap.__dict__)
+        other = extension.create_future_map(SpeculativeAlgorithm.NONE, "cpu", pool)
+        relay.tpu_direct_handoff = object()
+        self.assertIsNone(other.tpu_direct_handoff)
+
+    def test_tpu_relay_mirrors_the_core_factory(self):
+        """The TPU extension builds its relay instead of calling
+        SpeculativeAlgorithm.create_future_map; if that factory stops returning a
+        plain FutureMap with the same state, the TPU factory must follow it."""
+        from sglang.srt.managers.overlap_utils import FutureMap
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        pool = SimpleNamespace(req_to_token=torch.zeros(8, 16))
+        kwargs = dict(needs_cpu_seq_lens=False, needs_confidence_relay=False)
+        with (
+            tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
+            tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
+        ):
+            for algorithm in SpeculativeAlgorithm:
+                with self.subTest(algorithm=algorithm):
+                    core = algorithm.create_future_map("cpu", pool, **kwargs)
+                    tpu = TpuSchedulerExtension().create_future_map(
+                        algorithm, "cpu", pool, **kwargs
+                    )
+                    self.assertIs(type(core), FutureMap)
+                    self.assertEqual(
+                        set(vars(tpu)) ^ set(vars(core)),
+                        {"tpu_direct_handoff", "tpu_published_seq_lens"},
+                    )
+
+    def test_plugin_spec_relay_is_materialized_by_the_extension(self):
+        """The extension builds the TPU relay itself, so it also starts the plugin
+        spec workers' relay buffers concrete, as their workers expect."""
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.hooks import experimental_spec
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        pool = SimpleNamespace(req_to_token=torch.zeros(8, 16))
+        for enabled in (False, True):
+            with (
+                self.subTest(enabled=enabled),
+                tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(enabled),
+                tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
+                patch.object(
+                    experimental_spec,
+                    "materialize_future_map",
+                    side_effect=lambda relay, algorithm: relay,
+                ) as materialize,
+            ):
+                relay = TpuSchedulerExtension().create_future_map(
+                    SpeculativeAlgorithm.EAGLE3, "cpu", pool
+                )
+            if enabled:
+                materialize.assert_called_once_with(relay, SpeculativeAlgorithm.EAGLE3)
+            else:
+                materialize.assert_not_called()
+
+    def test_host_padded_relay_needs_the_pool_bucketer(self):
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+        from sglang_tpu.hooks import experimental_spec
+        from sglang_tpu.host_padding_relay import HostPaddingFutureMap
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        pool = SimpleNamespace(
+            req_to_token=torch.zeros(8, 16),
+            _tpu_relay_bucketer=SimpleNamespace(max_val=4),
+        )
+        extension = TpuSchedulerExtension()
+        # Materializing the relay syncs a device, which the CPU runner lacks.
+        with patch.object(
+            experimental_spec,
+            "materialize_future_map",
+            side_effect=lambda relay, algorithm: relay,
+        ):
+            self.assertIs(
+                type(
+                    extension.create_future_map(SpeculativeAlgorithm.NONE, "cpu", pool)
+                ),
+                HostPaddingFutureMap,
+            )
+            # A speculative relay never pads; it keeps the plain TPU relay.
+            self.assertNotIsInstance(
+                extension.create_future_map(SpeculativeAlgorithm.EAGLE3, "cpu", pool),
+                HostPaddingFutureMap,
+            )
 
 
 if __name__ == "__main__":

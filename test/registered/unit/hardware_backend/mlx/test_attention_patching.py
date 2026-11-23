@@ -418,11 +418,15 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
         from sglang.srt.managers import scheduler as scheduler_module
         from sglang.srt.managers.overlap_utils import RelayPayload
         from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.scheduler_components.backend_extension import (
+            SchedulerExtension,
+        )
         from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         scheduler = object.__new__(Scheduler)
         scheduler.device = "cpu"
+        scheduler.scheduler_extension = SchedulerExtension()
         scheduler.draft_worker = None
         scheduler.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=None)
