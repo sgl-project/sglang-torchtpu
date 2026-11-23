@@ -46,11 +46,11 @@ class SchedulerActor:
         dist_init_addr: Optional[str] = None,
     ):
         from sglang.srt.environ import envs
+        from sglang.srt.platforms import current_platform
         from sglang.srt.utils.numa_utils import (
             get_numa_node_if_available,
             numa_bind_to_node,
         )
-        from sglang.srt.utils.patch_torch import initialize_torch_tpu_worker
 
         # Declared, not copied: Ray deserializes the argument per call, so this
         # record is the actor's own and nothing else in the process holds it.
@@ -66,11 +66,11 @@ class SchedulerActor:
         # launch (see ray_utils.tpu_actor_runtime_env), so worker bootstrap reads
         # it straight from os.environ.
 
-        # TPU: replay run_scheduler_process's per-process env bootstrap (RANK/
-        # WORLD_SIZE/MASTER_* for torch_tpu's PJRT slicebuilder), then initialize
-        # the backend before importing Scheduler. Ray actors skip the mp entry
-        # point that normally performs this work. No-op for non-TPU.
-        initialize_torch_tpu_worker(server_args, tp_rank, pp_rank)
+        # Replay run_scheduler_process's per-process backend bootstrap (on TPU,
+        # RANK/WORLD_SIZE/MASTER_* for torch_tpu's PJRT slicebuilder and the
+        # backend) before importing Scheduler. Ray actors skip the mp entry
+        # point that normally performs this work.
+        current_platform.prepare_worker(server_args, tp_rank, pp_rank, None)
 
         from sglang.srt.managers.scheduler import (
             Scheduler,
