@@ -426,6 +426,93 @@ class TestTpuEagleDraftExtendSelection(CustomTestCase):
             tpu._draft_extend_select_index(batch, accept), expected_rows
         )
 
+    def test_tpu_draft_extend_drafts_through_the_fused_selection(self):
+        """_draft_extend_for_decode on the TPU worker reaches its overrides: no eager
+        index (unless the DSA seed reads it), one fused select through the compile
+        policy, and no eager draft-runtime sampling. A core call site that reverts to
+        the generic selection serves the same tokens, so only this case catches it."""
+        accept = torch.tensor([1, 4, 2])
+        expected_rows = torch.tensor([0, 7, 9])
+        logits = torch.arange(84, dtype=torch.float32).reshape(12, 7).remainder(11)
+        hidden = torch.arange(36, dtype=torch.float32).reshape(12, 3)
+        seeds = torch.arange(24, dtype=torch.int32).reshape(12, 2)
+        for seed_dsa in (False, True):
+            with self.subTest(seed_dsa=seed_dsa):
+                worker = self._worker(TpuEagleDraftWorker, seed_dsa=seed_dsa)
+                worker.dsa_extend_topk_buf = None
+                worker.dsa_seed_topk_width = 2
+                worker.plan_stream = None
+                worker.plan_stream_ctx = contextlib.nullcontext()
+                worker.draft_runtime = MagicMock()
+                finalize = MagicMock(
+                    side_effect=lambda *, outputs, forward_batch: outputs
+                )
+
+                def runner_forward(forward_batch):
+                    if seed_dsa:
+                        forward_batch.spec_info.dsa_seed_topk_capture.copy_(seeds)
+                    return SimpleNamespace(
+                        logits_output=LogitsProcessorOutput(
+                            next_token_logits=logits.clone(),
+                            hidden_states=hidden.clone(),
+                        )
+                    )
+
+                worker.draft_runner = SimpleNamespace(
+                    canary_manager=None,
+                    forward=runner_forward,
+                    compile_policy=SimpleNamespace(
+                        finalize_spec_forward_batch=finalize
+                    ),
+                )
+                forward_batch = SimpleNamespace(
+                    input_ids=torch.zeros(12, dtype=torch.long),
+                    spec_info=SimpleNamespace(num_accept_tokens=accept),
+                )
+                next_draft_input = SimpleNamespace()
+                batch_result = SimpleNamespace(
+                    prepared_draft_extend_inputs=None,
+                    accept_lens=accept,
+                    next_token_ids=torch.arange(12),
+                    logits_output=SimpleNamespace(hidden_states=hidden),
+                    next_draft_input=next_draft_input,
+                    new_seq_lens=torch.tensor([3, 4, 5]),
+                )
+                batch = SimpleNamespace(seq_lens=torch.ones(3, dtype=torch.int64))
+                indices = []
+                select_index = worker._draft_extend_select_index
+
+                def record_select_index(*args, **kwargs):
+                    indices.append(select_index(*args, **kwargs))
+                    return indices[-1]
+
+                worker._draft_extend_select_index = record_select_index
+                with (
+                    patch(
+                        f"{_CORE}.prepare_for_draft_extend", return_value=forward_batch
+                    ),
+                    get_context().override_server_args(
+                        speculative_use_rejection_sampling=False
+                    ),
+                ):
+                    worker._draft_extend_for_decode(batch, batch_result)
+
+                self.assertEqual(len(indices), 1)
+                self.assertEqual(indices[0] is None, not seed_dsa)
+                finalize.assert_called_once()
+                worker.draft_runtime.extend_tokens.assert_not_called()
+                torch.testing.assert_close(
+                    next_draft_input.topk_index[:, 0],
+                    logits[expected_rows].argmax(-1),
+                )
+                torch.testing.assert_close(
+                    next_draft_input.hidden_states, hidden[expected_rows]
+                )
+                if seed_dsa:
+                    torch.testing.assert_close(
+                        next_draft_input.dsa_topk_indices, seeds[expected_rows]
+                    )
+
 
 class TestTpuEagleWorker(CustomTestCase):
     def test_builds_the_tpu_draft_worker_on_the_draft_stage(self):

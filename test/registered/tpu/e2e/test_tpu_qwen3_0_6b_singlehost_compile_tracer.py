@@ -4,6 +4,7 @@ The smoke test checks that dynamo is the default.
 """
 
 import sys
+import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
@@ -56,6 +57,8 @@ EAGLE3_SERVER_ARGS = {
     "chunked_prefill_size": 64,
     "tpu_compile_tokens": [64],
 }
+# Logged by TpuEagleWorker (sglang_tpu/eagle_worker_tpu.py) when it serves.
+TPU_EAGLE_WORKER_LOG = "Speculative decoding runs TpuEagleWorker"
 # Off the plugin spec workers: core's EAGLE driver with TPU draft execution.
 CORE_EAGLE_DRIVER_ENV = {
     "SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER": "0",
@@ -81,12 +84,15 @@ class TestTpuQwen306bSinglehostCompileTracer(CustomTestCase):
         for name in ("model_path", "host", "port"):
             config["server_args"].pop(name, None)
 
+        log = tempfile.NamedTemporaryFile(mode="w+", suffix=".log")
+        self.addCleanup(log.close)
         process = popen_launch_server(
             model,
             DEFAULT_URL_FOR_TEST,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=server_args_to_cli(config["server_args"]),
             env=config["runtime_env"],
+            return_stdout_stderr=(log, log),
             device="tpu",
         )
         try:
@@ -120,12 +126,13 @@ class TestTpuQwen306bSinglehostCompileTracer(CustomTestCase):
             ).json()
             state = server_info["internal_states"][0]
             self.assertEqual(state["tpu_compile_tracer"], "direct")
-            return state
+            with open(log.name, errors="replace") as f:
+                return state, f.read()
         finally:
             kill_process_tree(process.pid, wait_timeout=30)
 
     def test_direct_bypasses_dynamo_and_aot_autograd(self):
-        state = self._run_server()
+        state, _ = self._run_server()
         self.assertEqual(state["torch_compile_dynamo_frames"], 0)
         self.assertEqual(state["torch_compile_aot_autograd_graphs"], 0)
 
@@ -172,16 +179,19 @@ class TestTpuQwen306bSinglehostCompileTracer(CustomTestCase):
         )
 
     def test_direct_with_eagle3(self):
-        state = self._run_eagle3(overrides=EAGLE3_SERVER_ARGS)
+        state, log = self._run_eagle3(overrides=EAGLE3_SERVER_ARGS)
         self.assertEqual(state["torch_compile_dynamo_frames"], 0)
+        # The default route is the plugin chain worker.
+        self.assertNotIn(TPU_EAGLE_WORKER_LOG, log)
 
     def test_direct_with_eagle3_on_core_eagle_driver(self):
         """The rollback route: TpuEagleWorker, without overlap scheduling."""
-        state = self._run_eagle3(
+        state, log = self._run_eagle3(
             overrides={**EAGLE3_SERVER_ARGS, "disable_overlap_schedule": True},
             env=CORE_EAGLE_DRIVER_ENV,
         )
         self.assertEqual(state["torch_compile_dynamo_frames"], 0)
+        self.assertIn(TPU_EAGLE_WORKER_LOG, log)
 
 
 if __name__ == "__main__":
