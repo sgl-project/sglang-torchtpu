@@ -80,6 +80,41 @@ def gather_blocks_via_all_reduce_at(
     return blocks.reshape(world_size * block.shape[0], *block.shape[1:])
 
 
+def gather_dim_via_all_reduce(group: Any, x: torch.Tensor, dim: int = 0) -> torch.Tensor:
+    """``group.all_gather(x, dim=dim)`` through one all-reduce, for any tracer.
+
+    The compiled all-gather returned wrong blocks in the direct-traced decode
+    forward too once the DSA index-key cache is split: at decode
+    batch sizes 8, 16, 24 and 32 on TP8 the LM head's top-1 pairs and the split
+    indexer's local scores came back different on every rank. Exact for integer
+    blocks; a float -0.0 comes back as +0.0.
+
+    Under a rank-lifted direct trace the rank is a graph input, so one
+    executable serves every rank; otherwise the rank is a Python int, as in
+    ``gather_blocks_via_all_reduce``.
+    """
+    from sglang_tpu.rank_local import traced_rank
+
+    world = group.world_size
+    if world == 1:
+        return x
+    rank = traced_rank(group.rank_in_group, group_size=world)
+    if rank is None:
+        gathered = gather_blocks_via_all_reduce(group, x)
+    else:
+        mine = (torch.arange(world, device=x.device) == rank).view(
+            world, *([1] * x.dim())
+        )
+        blocks = torch.where(mine, x.unsqueeze(0), torch.zeros_like(x).unsqueeze(0))
+        gathered = group.all_reduce(blocks.contiguous()).reshape(
+            world * x.shape[0], *x.shape[1:]
+        )
+    if dim == 0:
+        return gathered
+    gathered = gathered.reshape((world, *x.shape)).movedim(0, dim)
+    return gathered.reshape((*x.shape[:dim], world * x.shape[dim], *x.shape[dim + 1 :]))
+
+
 def gather_last_dim_via_all_reduce(group: Any, x: torch.Tensor) -> torch.Tensor:
     """Concatenates every rank's ``x`` along its last dim, using one all-reduce."""
     world_size = group.world_size
