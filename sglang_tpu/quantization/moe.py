@@ -396,8 +396,27 @@ class TpuCompressedTensorsConfig(CompressedTensorsConfig):
         return CompressedTensorsWNA16MoE(self, weight_quant=weight_quant)
 
 
+def _register_core_model_moe_methods() -> None:
+    """Give core models' own subclasses of a replaced method the TPU path.
+
+    Such a subclass is built by exact type, so it needs a replacement of its own.
+    Like the model registry, skip a model module that does not import here: this
+    host cannot serve that model.
+    """
+    try:
+        from sglang_tpu.quantization.core_model_moe import (
+            CORE_MODEL_MOE_REPLACEMENTS,
+        )
+    except Exception:
+        logger.debug("Core model MoE methods are not importable", exc_info=True)
+        return
+    for base, replacement in CORE_MODEL_MOE_REPLACEMENTS:
+        register_oot_replacement(base, replacement)
+
+
 def register_moe_quantization_methods():
     register_oot_replacement(UnquantizedFusedMoEMethod, TpuUnquantizedFusedMoEMethod)
     register_oot_replacement(Fp8MoEMethod, TpuFp8MoEMethod)
     register_oot_replacement(Mxfp4MoEMethod, TpuMxfp4MoEMethod)
     register_oot_replacement(CompressedTensorsWNA16MoE, TpuCompressedTensorsWNA16MoE)
+    _register_core_model_moe_methods()

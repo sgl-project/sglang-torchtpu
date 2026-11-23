@@ -2087,9 +2087,6 @@ class TpuSRTPlatform(SRTPlatform):
             rank_slice._load()
             traced_rank._load()
             _register_attention_backends()
-            from sglang_tpu.quantization.moe import register_moe_quantization_methods
-
-            register_moe_quantization_methods()
             from sglang_tpu.envs import envs as tpu_envs
 
             if tpu_envs.SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL.get():
@@ -2102,6 +2099,11 @@ class TpuSRTPlatform(SRTPlatform):
             # which calls init_backend again on the OOT path.
             self._backend_initialized = True
             _register_models()
+            # After the model registry has imported the core models: their own
+            # subclasses of the replaced MoE methods get replacements too.
+            from sglang_tpu.quantization.moe import register_moe_quantization_methods
+
+            register_moe_quantization_methods()
         self._dp_replica_session = None
 
     def on_warmup_complete(self) -> None:

@@ -288,12 +288,11 @@ class TestTpuPlatformInitialization(CustomTestCase):
         """Without the registration TPU builds the core MoE methods, which lost their TPU path."""
         from sglang_tpu.platform import _WORKER_BOOTSTRAP_MARKER, TpuOOTPlatform
 
-        self.assertEqual(
-            self._init_backend_steps(TpuSRTPlatform()).count("moe_methods"), 1
-        )
+        # After the model registry has imported the core models (their subclasses).
+        expected = ["models", "moe_methods"]
+        self.assertEqual(self._init_backend_steps(TpuSRTPlatform()), expected)
         with patch.dict(os.environ, {_WORKER_BOOTSTRAP_MARKER: "dp1_dprank0_tp1"}):
-            steps = self._init_backend_steps(TpuOOTPlatform())
-        self.assertEqual(steps.count("moe_methods"), 1)
+            self.assertEqual(self._init_backend_steps(TpuOOTPlatform()), expected)
         # Outside the worker bootstrap the OOT identity defers the whole init.
         with patch.dict(os.environ):
             os.environ.pop(_WORKER_BOOTSTRAP_MARKER, None)

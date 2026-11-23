@@ -156,6 +156,16 @@ class TestTpuMoeMethods(CustomTestCase):
                 register_op.assert_called_once_with()
                 self.assertIs(method.moe_runner_config, config)
 
+    def test_beam_bf16_experts_build_the_tpu_method(self):
+        """Core builds Beam's own subclass by exact type; it has its own replacement."""
+        from sglang.srt.models.beam import BeamUnquantizedFusedMoEMethod
+
+        register_moe_quantization_methods()
+        method = BeamUnquantizedFusedMoEMethod()
+        self.assertIsInstance(method, TpuUnquantizedFusedMoEMethod)
+        self.assertIs(oot_base_class(type(method)), BeamUnquantizedFusedMoEMethod)
+        self.assertIsNone(method._torch_compile_forward(1))
+
     def test_nvfp4_registers_its_op_before_model_tracing(self):
         from sglang_tpu.quantization.modelopt_fp4 import (
             TpuModelOptCompatibleFp4Config,
