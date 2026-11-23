@@ -112,18 +112,6 @@
   "modules": [
     "python/sglang/multimodal_gen/runtime/platforms/tpu.py",
     "python/sglang/multimodal_gen/test/unit/test_tpu_enablement.py",
-    "python/sglang/multimodal_gen/test/unit/test_tpu_platform.py",
-    "python/sglang/test/tpu/__init__.py",
-    "python/sglang/test/tpu/evals/__init__.py",
-    "python/sglang/test/tpu/evals/eval_support.py",
-    "python/sglang/test/tpu/evals/full_eval_artifacts.py",
-    "python/sglang/test/tpu/evals/mmmu_full.py",
-    "python/sglang/test/tpu/evals/model_config.py",
-    "python/sglang/test/tpu/utils/__init__.py",
-    "python/sglang/test/tpu/utils/accuracy_base.py",
-    "python/sglang/test/tpu/utils/kv_offload_probe.py",
-    "python/sglang/test/tpu/utils/launcher_test_case.py",
-    "python/sglang/test/tpu/utils/pd_singlehost_base.py",
-    "python/sglang/test/tpu/utils/server_test_suite.py"
+    "python/sglang/multimodal_gen/test/unit/test_tpu_platform.py"
   ]
 }
