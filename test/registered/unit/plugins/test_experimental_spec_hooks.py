@@ -22,6 +22,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import spec_prepare_for_decode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope
+from sglang_tpu.eagle_worker_tpu import TpuEagleWorker
 from sglang_tpu.envs import envs
 from sglang_tpu.experimental import register_host_batch_padder, uses_host_batch
 from sglang_tpu.experimental.sampling.sampling_batch_info import HostPaddedSamplingInfo
@@ -818,7 +819,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
             envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
             envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
         ):
-            self.assertIsNone(_select_worker(mtp))
+            self.assertIs(_select_worker(mtp), TpuEagleWorker)
             # Off the flag, init_new never sets host_pad_bs, so core prepares.
             prepare_spec_decode(core_prepare, core_batch)
             self.assertTrue(
@@ -928,7 +929,12 @@ class TestExperimentalSpecHooks(CustomTestCase):
             envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
             envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
         ):
-            for algorithm in algorithms:
+            # Core's PP-aware driver builds no draft on an earlier stage.
+            self.assertIs(
+                _select_worker(SpeculativeAlgorithm.EAGLE3, last_pp_stage=False),
+                TpuEagleWorker,
+            )
+            for algorithm in algorithms[1:]:
                 self.assertIsNone(_select_worker(algorithm, last_pp_stage=False))
 
     def test_only_a_pd_prefill_host_pads_without_overlap(self):
