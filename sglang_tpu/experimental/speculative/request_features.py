@@ -252,8 +252,9 @@ class VerifyRequestFeatures(msgspec.Struct, frozen=True):
     ) -> None:
         """Every compiled program a featured verify runs, per batch bucket and width.
 
-        Not warmed: custom logit processors (user code) and the eager pad of the
-        live penalty snapshots, which the core penalizer builds at the live extent.
+        Not warmed: custom logit processors (user code), the eager pad of the
+        live penalty snapshots, which the core penalizer builds at the live
+        extent, and top or token-id logprobs (request-chosen sizes, live rows).
         """
         if not (self.penalties or self.grammar or self.logprobs):
             return
