@@ -173,6 +173,8 @@ class TestLaunchBatchSampleStreamGating(CustomTestCase):
         # The relay itself (FutureMap stash vs ngram skip) is covered elsewhere;
         # here we only assert it is invoked with this iter's payload.
         s._relay_forward_payload = MagicMock()
+        # launch_batch_sample_if_needed is a scheduler stage; no recorder here.
+        s.scheduler_stage_metrics = None
         return s
 
     @staticmethod

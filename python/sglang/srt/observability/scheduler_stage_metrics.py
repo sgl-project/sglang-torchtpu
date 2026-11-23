@@ -35,6 +35,11 @@ SCHEDULER_STAGE_GET_NEXT_BATCH = "get_next_batch_to_run"
 SCHEDULER_STAGE_PROCESS_QUEUE = "process_queue"
 SCHEDULER_STAGE_RUN_BATCH = "run_batch"
 SCHEDULER_STAGE_PROCESS_BATCH_RESULT = "process_batch_result"
+# Nested in process_batch_result: the wait for the step's device-to-host copy.
+# It separates "the device was still busy" from host-side result processing.
+SCHEDULER_STAGE_RESULT_WAIT = "result_wait"
+# The delayed sampler launch of the overlap loop (launch_batch_sample_if_needed).
+SCHEDULER_STAGE_LAUNCH_SAMPLE = "launch_batch_sample"
 SCHEDULER_STAGE_SANITY_CHECK_CACHE = "sanity_check_cache"
 SCHEDULER_STAGE_IDLE = "idle"
 
@@ -46,6 +51,8 @@ SCHEDULER_STAGE_CATEGORIES = (
     SCHEDULER_STAGE_PROCESS_QUEUE,
     SCHEDULER_STAGE_RUN_BATCH,
     SCHEDULER_STAGE_PROCESS_BATCH_RESULT,
+    SCHEDULER_STAGE_RESULT_WAIT,
+    SCHEDULER_STAGE_LAUNCH_SAMPLE,
     SCHEDULER_STAGE_SANITY_CHECK_CACHE,
     SCHEDULER_STAGE_IDLE,
 )
@@ -85,6 +92,8 @@ class SchedulerStageMetricsRecorder:
     _wall_ns: dict[tuple[str, str], int] = field(
         default_factory=lambda: defaultdict(int)
     )
+    # Entries into the idle stage (one per on_idle call) since the last take.
+    _idle_entries: int = 0
 
     def start(self, wall_ns: int) -> None:
         if not self.enabled:
@@ -104,9 +113,17 @@ class SchedulerStageMetricsRecorder:
         ):
             return None
         self._sample(time.monotonic_ns())
+        if stage == SCHEDULER_STAGE_IDLE:
+            self._idle_entries += 1
         previous_stage = self._current_stage
         self._current_stage = stage
         return previous_stage
+
+    def take_idle_entries(self) -> int:
+        """Idle-stage entries since the previous call, i.e. scheduler iterations
+        that reached on_idle; resets the count."""
+        entries, self._idle_entries = self._idle_entries, 0
+        return entries
 
     def exit(self, previous_stage: str | None) -> None:
         if previous_stage is None:
@@ -161,6 +178,43 @@ class SchedulerStageMetricsRecorder:
             self._wall_ns[self._current_stage, overlap] += wall_ns - self._last_wall_ns
         self._last_wall_ns = wall_ns
         self._last_forward_active = forward_active
+
+
+def format_stage_wall_ns_per_iteration(
+    wall_ns_by_stage: dict[str, int], iterations: int, idle_iterations: int = 0
+) -> str:
+    """One log fragment for a window of scheduler iterations.
+
+    ``busy`` is the summed wall time of every stage except ``idle``, divided by
+    the iterations that did not reach ``on_idle``; each stage that saw time
+    follows as its mean per busy iteration, in the fixed category order. The
+    ``idle`` stage is reported apart, as total ms and the number of idle
+    iterations, so an idle gap inside the window does not inflate the means.
+    """
+    busy_iterations = iterations - idle_iterations
+    idle_ns = wall_ns_by_stage.get(SCHEDULER_STAGE_IDLE, 0)
+    idle_part = (
+        f" | idle {idle_ns / 1e6:.1f} ms ({idle_iterations} iters)"
+        if idle_ns > 0 or idle_iterations > 0
+        else ""
+    )
+    if busy_iterations <= 0:
+        return f"scheduler ms/iter: n/a (0 busy iters){idle_part}"
+    ms_per_iter = 1e-6 / busy_iterations
+    busy_stages = [
+        stage
+        for stage in SCHEDULER_STAGE_CATEGORIES
+        if stage != SCHEDULER_STAGE_IDLE and wall_ns_by_stage.get(stage, 0) > 0
+    ]
+    busy_ms = sum(wall_ns_by_stage[stage] for stage in busy_stages) * ms_per_iter
+    parts = [
+        f"{stage} {wall_ns_by_stage[stage] * ms_per_iter:.3f}" for stage in busy_stages
+    ]
+    return (
+        f"scheduler ms/iter: busy {busy_ms:.3f} ({busy_iterations} iters) | "
+        + " ".join(parts)
+        + idle_part
+    )
 
 
 _F = TypeVar("_F", bound=Callable)
