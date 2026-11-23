@@ -468,6 +468,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 _resolve_spec_extras=lambda batch: None,
                 takes_deferred_relay=lambda batch: False,
                 flush_deferred_relay=lambda: None,
+                prepare_prefill_inputs=lambda batch: None,
             ),
         )
         self.assertIs(batch.input_ids, prompt)
@@ -499,6 +500,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
                     _resolve_spec_extras=lambda batch: None,
                     takes_deferred_relay=lambda batch: False,
                     flush_deferred_relay=lambda: None,
+                    prepare_prefill_inputs=lambda batch: None,
                 ),
             )
 

@@ -157,6 +157,8 @@ def resolve_forward_inputs(
     if batch.prefill_input_ids_cpu is not None:
         if _is_tpu and any(batch.multimodal_inputs or ()):
             batch.mm_input_ids_cpu = batch.prefill_input_ids_cpu
+        if future_map is not None:
+            future_map.prepare_prefill_inputs(batch)
         prefill_gpu = _stage_prefill_tokens(batch)
         if batch.mix_running_indices is not None:
             # Keep mix_running_indices (= the mixed-in running batch's req_pool_indices, freed
@@ -638,10 +640,8 @@ class FutureMap:
         self.flush_deferred_relay()
         # FIXME: indices = batch.req_pool_indices, pinned 2 iters via
         # record_batch_in_overlap; record_stream here is redundant.
-        # record_stream only guards the device caching allocator across streams;
-        # CPU has no streams, and torch.accelerator rejects a CPU device.
-        if not _is_tpu and indices.device.type != "cpu":
-            indices.record_stream(torch.accelerator.current_stream(self.device))
+        if not _is_tpu:
+            self._record_indices_stream(indices)
         if self.need_topk:
             # Function-local: spec_utils imports schedule_batch, which imports
             # this module.
@@ -706,6 +706,26 @@ class FutureMap:
             buf.index_copy_(0, indices, values)
         else:
             buf[indices] = values
+
+    # Backend overrides (a platform's FutureMap subclass replaces these).
+
+    def prepare_prefill_inputs(self, batch: ScheduleBatch) -> None:
+        """Prepare a prefill batch's host-staged inputs before the upload."""
+        pass
+
+    def _record_indices_stream(self, indices: torch.Tensor) -> None:
+        # record_stream only guards the device caching allocator across streams;
+        # CPU has no streams, and torch.accelerator rejects a CPU device.
+        if indices.device.type != "cpu":
+            indices.record_stream(torch.accelerator.current_stream(self.device))
+
+    def _resolve_device_seq_lens(self, batch: ScheduleBatch) -> bool:
+        """Resolve the batch's lengths (and spec extras) on device; True if done."""
+        return False
+
+    def _keep_committed_seq_lens(self, batch: ScheduleBatch) -> bool:
+        """Whether the batch keeps the host lengths prepare_for_decode seeded."""
+        return False
 
     def stash_bonus_tokens(
         self, indices: torch.Tensor, bonus_tokens: torch.Tensor
@@ -788,6 +808,8 @@ class FutureMap:
                 self.publish_ready.wait()
         if _is_tpu and resolve_device_accept_seq_lens_tpu(self, batch):
             return
+        if self._resolve_device_seq_lens(batch):
+            return
         batch.seq_lens = self.new_seq_lens_buf[fi]
 
         if (
@@ -798,6 +820,8 @@ class FutureMap:
             # DFLASH pre-gathered its verify window from the committed base, so
             # the host mirror prepare_for_decode seeded must survive: reading the
             # published length back would reintroduce the sync this avoids.
+            return
+        if self._keep_committed_seq_lens(batch):
             return
 
         if not self.needs_cpu_seq_lens:
