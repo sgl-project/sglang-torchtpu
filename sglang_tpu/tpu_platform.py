@@ -1984,7 +1984,26 @@ class TpuSRTPlatform(SRTPlatform):
     def prepare_worker(
         self, server_args, tp_rank: int, pp_rank: int, dp_rank: Optional[int]
     ) -> None:
+        """Bootstrap TorchTPU in this worker: its engine DP replica session, then
+        the per-rank environment PJRT reads, then the backend."""
         cfg = _resolving_view(server_args)
+        if cfg.device != "tpu":
+            return
+        from sglang_tpu.worker_env import (
+            monkey_patch_torch_tpu_env,
+            scope_aot_cache_by_dp_rank,
+        )
+
+        # The replica session drops the engine-local device binding the
+        # environment would otherwise set.
+        self._prepare_dp_replica_session(cfg, tp_rank, pp_rank, dp_rank)
+        monkey_patch_torch_tpu_env(server_args, tp_rank, pp_rank, dp_rank=dp_rank)
+        self.init_backend()
+        scope_aot_cache_by_dp_rank()
+
+    def _prepare_dp_replica_session(
+        self, cfg, tp_rank: int, pp_rank: int, dp_rank: Optional[int]
+    ) -> None:
         if cfg.dp_size <= 1:
             return
         dp_replicas.validate_dp_replicas(cfg)

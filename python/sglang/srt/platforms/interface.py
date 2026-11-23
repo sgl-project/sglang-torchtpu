@@ -593,7 +593,9 @@ class SRTPlatform(DeviceMixin):
     def prepare_worker(
         self, server_args, tp_rank: int, pp_rank: int, dp_rank: Optional[int]
     ) -> None:
-        """Configure this worker's backend coordinates before device initialization."""
+        """Bootstrap the backend in a scheduler worker process (its coordinates,
+        per-rank environment and runtime), before distributed initialization and
+        plugin loading. Every platform's worker calls it."""
         pass
 
     def on_warmup_complete(self) -> None:

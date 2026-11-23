@@ -445,7 +445,6 @@ from sglang.srt.utils import (
 from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.device import is_confidential_compute, is_npu
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
-from sglang.srt.utils.patch_torch import initialize_torch_tpu_worker
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.weight_versions import record_weight_version_events
 
@@ -7424,7 +7423,7 @@ def run_scheduler_process(
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
 ):
-    initialize_torch_tpu_worker(server_args, tp_rank, pp_rank, dp_rank=dp_rank)
+    current_platform.prepare_worker(server_args, tp_rank, pp_rank, dp_rank)
 
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()

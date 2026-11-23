@@ -14,11 +14,9 @@ from unittest.mock import Mock, patch
 
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.distributed import bootstrap, parallel_state
-from sglang.srt.utils.patch_torch import (
-    initialize_torch_tpu_worker,
-    monkey_patch_torch_tpu_env,
-)
 from sglang.test.test_utils import CustomTestCase, published_topology
+from sglang_tpu.tpu_platform import TpuSRTPlatform
+from sglang_tpu.worker_env import monkey_patch_torch_tpu_env
 
 _ENV_VARS = (
     "RANK",
@@ -76,8 +74,8 @@ class TestWorkerEnvUnderPipelineParallelism(CustomTestCase):
         declare_resolution(
             args, "test.worker_defaults", device="tpu", pp_size=8, nnodes=2
         )
-        with patch("sglang.srt.platforms.current_platform.init_backend") as initialize:
-            initialize_torch_tpu_worker(args, tp_rank=0, pp_rank=5)
+        with patch.object(TpuSRTPlatform, "init_backend") as initialize:
+            TpuSRTPlatform().prepare_worker(args, tp_rank=0, pp_rank=5, dp_rank=None)
         initialize.assert_called_once_with()
         self.assertIsNone(args.device)
         self.assertEqual(args.pp_size, 1)
@@ -85,6 +83,15 @@ class TestWorkerEnvUnderPipelineParallelism(CustomTestCase):
         self.assertEqual(os.environ["LOCAL_RANK"], "1")
         self.assertEqual(os.environ["WORLD_SIZE"], "8")
         self.assertEqual(os.environ["LOCAL_WORLD_SIZE"], "4")
+
+    def test_bootstrap_leaves_a_non_tpu_worker_alone(self):
+        # Every platform's worker reaches prepare_worker; only a TPU one bootstraps.
+        with patch.object(TpuSRTPlatform, "init_backend") as initialize:
+            TpuSRTPlatform().prepare_worker(
+                _args(device="cpu"), tp_rank=0, pp_rank=0, dp_rank=None
+            )
+        initialize.assert_not_called()
+        self.assertNotIn("RANK", os.environ)
 
     def test_rank_is_pp_major_then_tp(self):
         monkey_patch_torch_tpu_env(_args(tp_size=2, pp_size=2), tp_rank=1, pp_rank=1)
