@@ -15,7 +15,12 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensor
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
-from sglang.srt.plugins.oot_classes import clear_oot_replacements, oot_base_class
+from sglang.srt.plugins import oot_classes
+from sglang.srt.plugins.oot_classes import (
+    clear_oot_replacements,
+    oot_base_class,
+    register_oot_replacement,
+)
 from sglang.srt.runtime_context import get_flags
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -32,9 +37,22 @@ from sglang_tpu.quantization.moe import (
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
+def _isolate_oot_registry(test):
+    """Run ``test`` on an empty registry and put back what was registered before."""
+    saved = dict(oot_classes._OOT_REPLACEMENTS)
+
+    def restore():
+        clear_oot_replacements()
+        for base, replacement in saved.items():
+            register_oot_replacement(base, replacement)
+
+    clear_oot_replacements()
+    test.addCleanup(restore)
+
+
 class TestTpuMoeMethods(CustomTestCase):
     def setUp(self):
-        clear_oot_replacements()
+        _isolate_oot_registry(self)
         runtime = SimpleNamespace(
             moe=SimpleNamespace(flashinfer_mxfp4_moe_precision="bf16")
         )
@@ -45,7 +63,6 @@ class TestTpuMoeMethods(CustomTestCase):
             patcher = patch(target, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.addCleanup(clear_oot_replacements)
         flags = get_flags().moe
         backend = flags.runner_backend
         flags.runner_backend = MoeRunnerBackend.PALLAS_TPU
@@ -83,6 +100,42 @@ class TestTpuMoeMethods(CustomTestCase):
         self.assertIs(type(UnquantizedFusedMoEMethod()), UnquantizedFusedMoEMethod)
         self.assertIs(type(Fp8MoEMethod(config)), Fp8MoEMethod)
 
+    def test_fp8_keeps_the_pallas_backend_and_the_core_runner_choice(self):
+        flags = get_flags().moe
+        config = Fp8Config(is_checkpoint_fp8_serialized=True)
+        for backend in (
+            MoeRunnerBackend.PALLAS_TPU,
+            MoeRunnerBackend.PALLAS_TPU_FUSED_RS,
+            MoeRunnerBackend.PALLAS_TPU_FUSED_DECODE,
+        ):
+            with self.subTest(backend=backend.value):
+                flags.runner_backend = backend
+                self.assertIs(
+                    TpuFp8MoEMethod(config)._resolve_moe_runner_backend(), backend
+                )
+                with self.assertRaisesRegex(ValueError, "only available on TPU"):
+                    Fp8MoEMethod(config)._resolve_moe_runner_backend()
+        # Auto still resolves in core, as on TPU before the move.
+        flags.runner_backend = MoeRunnerBackend.AUTO
+        self.assertIs(
+            TpuFp8MoEMethod(config)._resolve_moe_runner_backend(),
+            Fp8MoEMethod(config)._resolve_moe_runner_backend(),
+        )
+
+    def test_mxfp4_skips_the_runner_only_for_pallas_tpu(self):
+        method = TpuMxfp4MoEMethod("experts")
+        config = MoeRunnerConfig()
+        with patch("sglang_tpu.moe.pallas.fused_moe_op._build_fused_moe_op"):
+            method.create_moe_runner(torch.nn.Module(), config)
+            self.assertIs(method.moe_runner_config, config)
+            self.assertIsNone(method.runner)
+            # Core rejects a backend MXFP4 has no runner for, as before.
+            get_flags().moe.runner_backend = MoeRunnerBackend.PALLAS_TPU_FUSED_RS
+            with self.assertRaises(NotImplementedError):
+                TpuMxfp4MoEMethod("experts").create_moe_runner(
+                    torch.nn.Module(), MoeRunnerConfig()
+                )
+
     def test_each_moe_method_registers_its_op_before_model_tracing(self):
         register_moe_quantization_methods()
         methods = (
@@ -102,6 +155,40 @@ class TestTpuMoeMethods(CustomTestCase):
                 method.create_moe_runner(torch.nn.Module(), config)
                 register_op.assert_called_once_with()
                 self.assertIs(method.moe_runner_config, config)
+
+    def test_nvfp4_registers_its_op_before_model_tracing(self):
+        from sglang_tpu.quantization.modelopt_fp4 import (
+            TpuModelOptCompatibleFp4Config,
+            TpuModelOptNvFp4FusedMoEMethod,
+        )
+
+        config = TpuModelOptCompatibleFp4Config(
+            is_checkpoint_nvfp4_serialized=True,
+            group_size=TpuModelOptNvFp4FusedMoEMethod.SUPPORTED_GROUP_SIZES[0],
+            exclude_modules=[],
+        )
+        method = TpuModelOptNvFp4FusedMoEMethod(config)
+        with patch(
+            "sglang_tpu.moe.pallas.fused_moe_op._build_fused_moe_op"
+        ) as register_op:
+            method.create_moe_runner(torch.nn.Module(), MoeRunnerConfig())
+        register_op.assert_called_once_with()
+
+    def test_tpu_resolves_compressed_tensors_to_the_tpu_config(self):
+        """The W4A16 checkpoint validation lives in the TPU config, in both identities."""
+        from sglang.srt.layers import quantization
+        from sglang_tpu.platform import TpuOOTPlatform
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+        for platform in (TpuSRTPlatform(), TpuOOTPlatform()):
+            with (
+                self.subTest(platform=type(platform).__name__),
+                patch.object(quantization, "current_platform", platform),
+            ):
+                self.assertIs(
+                    quantization.get_quantization_config("compressed-tensors"),
+                    TpuCompressedTensorsConfig,
+                )
 
     def test_square_transpose_retains_live_parameter_storage(self):
         method = TpuUnquantizedFusedMoEMethod()

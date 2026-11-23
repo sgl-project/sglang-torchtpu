@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TPU MoE methods selected before shared checkpoint loading and model tracing."""
+"""TPU MoE methods selected before shared checkpoint loading and model tracing.
+
+``register_moe_quantization_methods`` (called from ``init_backend``) makes core
+build these subclasses wherever it builds the in-tree method. Lookup is by exact
+type, so a subclass of an in-tree method must derive from the TPU method here
+to keep the TPU weight layout and apply path.
+"""
 
 from __future__ import annotations
 
@@ -37,6 +43,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _register_fused_moe_op() -> None:
+    # Registration cannot run inside a Dynamo trace, so every TPU MoE method
+    # registers the Pallas op while its layer is built.
+    from sglang_tpu.moe.pallas.fused_moe_op import _build_fused_moe_op as build
+
+    build()
+
+
 def _quantize_fp8_weight(
     weight: torch.Tensor, scale: Optional[torch.Tensor] = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -52,15 +66,36 @@ def _quantize_fp8_weight(
     return qweight.to(device), scale.to(device)
 
 
-class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
-    def create_moe_runner(self, layer, moe_runner_config):
-        from sglang_tpu.moe.pallas.fused_moe_op import _build_fused_moe_op
+# SGLang's (num_experts, n, k) <-> gmm_v2's (num_experts, k, n), for w13 and w2
+def _swap_expert_weight_layout(layer: torch.nn.Module) -> None:
+    for name in ("w13_weight", "w2_weight"):
+        old = getattr(layer, name).data
+        copy_or_rebind_param(layer, name, old.transpose(1, 2).contiguous())
+        # copy_or_rebind_param copies in place when the shape is unchanged, so a
+        # shape-preserving (square) transpose leaves the param on `old`'s storage;
+        # freeing it then would zero the live weight (e.g. w2 when intermediate == hidden).
+        if (
+            getattr(layer, name).data.untyped_storage().data_ptr()
+            != old.untyped_storage().data_ptr()
+        ):
+            old.untyped_storage().resize_(0)
 
-        _build_fused_moe_op()
-        self.moe_runner_config = moe_runner_config
+
+class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
+    """BF16 experts on the Pallas gmm_v2 kernel, in its (num_experts, k, n) layout."""
+
+    def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
+        # The intermediate-dim padding while the experts are in gmm_v2's layout, None otherwise.
+        layer.tpu_gmm_pad = None
+        super().create_weights(layer, *args, **kwargs)
+
+    def create_moe_runner(self, layer, moe_runner_config):
+        _register_fused_moe_op()
+        super().create_moe_runner(layer, moe_runner_config)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        # Pad gate/up separately before transposing (experts, n, k) to (experts, k, n).
+        # gmm_v2 tiles the intermediate dim in 128 lanes: zero-pad gate, up and w2
+        # (e.g. 704 -> 768). Exact without bias: act(0) * 0 = 0 and the w2 pad is 0.
         inter = layer.w2_weight.shape[-1]
         pad = (-inter) % 128
         if pad and getattr(layer, "w13_weight_bias", None) is None:
@@ -73,22 +108,37 @@ class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             copy_or_rebind_param(layer, "w13_weight", w13)
             w2 = _pad_last_axis(layer.w2_weight.data, pad)
             copy_or_rebind_param(layer, "w2_weight", w2)
-        for name in ("w13_weight", "w2_weight"):
-            old = getattr(layer, name).data
-            new = old.transpose(1, 2).contiguous()
-            copy_or_rebind_param(layer, name, new)
-            # copy_or_rebind_param copies in place when the shape is
-            # unchanged, so a shape-preserving (square) transpose leaves the
-            # param pointing at `old`'s storage. Only free `old` when the
-            # param was actually rebound to a new storage; otherwise we would
-            # zero out the live weight (e.g. w2 when intermediate == hidden).
-            if (
-                getattr(layer, name).data.untyped_storage().data_ptr()
-                != old.untyped_storage().data_ptr()
-            ):
-                old.untyped_storage().resize_(0)
+        else:
+            pad = 0
+        # Swap once at load time so forward_tpu hands the weights to the kernel
+        # with no per-step transpose.
+        _swap_expert_weight_layout(layer)
+        # The padding while the experts are in gmm_v2's layout, for a reload.
+        layer.tpu_gmm_pad = pad
+
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        # The FusedMoE weight loader writes SGLang's (num_experts, n, k) layout, so a
+        # reload first undoes process_weights_after_loading's gmm_v2 layout and padding.
+        pad = layer.tpu_gmm_pad
+        if pad is None:
+            super().restore_weights_before_loading(layer)
+            return
+        _swap_expert_weight_layout(layer)
+        if pad:
+            inter = layer.w2_weight.shape[-1] - pad
+            gate, up = layer.w13_weight.data.split(inter + pad, dim=1)
+            copy_or_rebind_param(
+                layer,
+                "w13_weight",
+                torch.cat([gate[:, :inter], up[:, :inter]], dim=1),
+            )
+            copy_or_rebind_param(
+                layer, "w2_weight", layer.w2_weight.data[..., :inter].contiguous()
+            )
+        layer.tpu_gmm_pad = None
 
     def _torch_compile_forward(self, num_tokens):
+        # forward_tpu must stay under torch.compile.
         return None
 
     def forward_tpu(
@@ -160,13 +210,24 @@ class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
 
 
 class TpuFp8MoEMethod(Fp8MoEMethod):
+    """FP8 (and packed-FP4) experts on the Pallas MoE kernels."""
+
     keep_fp4_weights_packed = True
 
-    def create_moe_runner(self, layer, moe_runner_config):
-        from sglang_tpu.moe.pallas.fused_moe_op import _build_fused_moe_op
+    def _resolve_moe_runner_backend(self):
+        # The Pallas backends are TPU's own; every other choice resolves in core.
+        backend = get_moe_runner_backend()
+        if (
+            backend.is_pallas_tpu()
+            or backend.is_pallas_tpu_fused_rs()
+            or backend.is_pallas_tpu_fused_decode()
+        ):
+            return backend
+        return super()._resolve_moe_runner_backend()
 
-        _build_fused_moe_op()
-        self.moe_runner_config = moe_runner_config
+    def create_moe_runner(self, layer, moe_runner_config):
+        _register_fused_moe_op()
+        super().create_moe_runner(layer, moe_runner_config)
 
     def _quantize_weight(self, weight, scale=None):
         return _quantize_fp8_weight(weight, scale)
@@ -233,11 +294,15 @@ class TpuFp8MoEMethod(Fp8MoEMethod):
 
 
 class TpuMxfp4MoEMethod(Mxfp4MoEMethod):
-    def create_moe_runner(self, layer, moe_runner_config):
-        from sglang_tpu.moe.pallas.fused_moe_op import _build_fused_moe_op
+    """GPT-OSS MXFP4 experts, run through the unquantized TPU forward."""
 
-        _build_fused_moe_op()
-        self.moe_runner_config = moe_runner_config
+    def create_moe_runner(self, layer, moe_runner_config):
+        _register_fused_moe_op()
+        if get_moe_runner_backend().is_pallas_tpu():
+            # apply() calls the kernel directly, so there is no MoeRunner to build.
+            self.moe_runner_config = moe_runner_config
+            return
+        super().create_moe_runner(layer, moe_runner_config)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from sglang_tpu.moe.mxfp4_tpu_util import (
@@ -247,6 +312,8 @@ class TpuMxfp4MoEMethod(Mxfp4MoEMethod):
         prepare_tpu_mxfp4_moe_weights(layer, with_bias=self.with_bias)
 
     def apply(self, layer, dispatch_output):
+        # TODO(qinghan): once the packed-FP4 fast path lands, gate this on a
+        # config flag instead of unconditionally taking the BF16 triage path.
         # Scales are None on the BF16 path, packed-FP4 block scales otherwise.
         return TpuUnquantizedFusedMoEMethod.forward_tpu(
             self,
@@ -278,9 +345,7 @@ class TpuCompressedTensorsWNA16MoE(CompressedTensorsWNA16MoE):
     ):
         # No MoeRunner backend: apply_weights dispatches directly to the
         # Pallas fused grouped-GEMM bridge.
-        from sglang_tpu.moe.pallas.fused_moe_op import _build_fused_moe_op
-
-        _build_fused_moe_op()
+        _register_fused_moe_op()
         self.moe_runner_config = moe_runner_config
         self.runner = None
 
@@ -327,6 +392,7 @@ class TpuCompressedTensorsConfig(CompressedTensorsConfig):
                 f"actorder={weight_quant.actorder}"
             )
         logger.info_once("Using TpuCompressedTensorsWNA16MoE (Pallas gmm_v2 W4A16)")
+        # Built as TpuCompressedTensorsWNA16MoE through the registration below.
         return CompressedTensorsWNA16MoE(self, weight_quant=weight_quant)
 
 
