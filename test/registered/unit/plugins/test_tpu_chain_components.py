@@ -290,6 +290,11 @@ class TestChainComponents(CustomTestCase):
         self.assertIs(greedy_top_k.call_args.args[0], top_ids)
 
     def test_verify_bias_warmup_covers_every_bucket_and_width(self):
+        for grammar_backend in ("xgrammar", "none"):
+            with self.subTest(grammar_backend=grammar_backend):
+                self._check_feature_warmup(grammar_backend)
+
+    def _check_feature_warmup(self, grammar_backend):
         worker = _worker()
         worker.device = torch.device("cpu")
         worker._target_worker = SimpleNamespace(
@@ -303,6 +308,13 @@ class TestChainComponents(CustomTestCase):
                 worker, "_b_bucketer", return_value=SimpleNamespace(buckets=[1, 4])
             ),
             patch.object(worker, "verify_widths", return_value=(2, 3)),
+            patch.object(
+                base_spec_worker,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    kernel=SimpleNamespace(grammar_backend=grammar_backend)
+                ),
+            ),
             patch.object(
                 request_features,
                 "warmup_compiled_op",
@@ -340,10 +352,11 @@ class TestChainComponents(CustomTestCase):
                     "acc_scaling_penalties",
                     width,
                 ),
-                # One packed int32 word covers the 8-token vocabulary.
-                (apply_token_bitmask, rows, (pbs * width, 1)),
                 (verify_token_logprobs, rows, (pbs,), (pbs, width), width),
             }
+            if grammar_backend != "none":
+                # One packed int32 word covers the 8-token vocabulary.
+                expected.add((apply_token_bitmask, rows, (pbs * width, 1)))
         self.assertEqual({key(*call) for call in calls}, expected)
 
     def test_verifier_ops_replacing_registry_defaults_are_warmed(self):

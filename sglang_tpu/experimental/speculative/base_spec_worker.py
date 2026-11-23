@@ -31,6 +31,7 @@ from abc import abstractmethod
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
+import msgspec
 import torch
 from torch import nn
 
@@ -1273,7 +1274,11 @@ class TpuSpecWorker(BaseSpecWorker):
     def _warmup_request_features(self) -> None:
         """The shared verify's request-feature programs, per batch bucket and width."""
         vocab_size = self.target_worker.model_runner.model_config.vocab_size
-        self.request_features.warmup(
+        features = self.request_features
+        if features.grammar and get_exec().kernel.grammar_backend == "none":
+            # No request carries a grammar then; the TPU recipes default to none.
+            features = msgspec.structs.replace(features, grammar=False)
+        features.warmup(
             device=self.device,
             vocab_size=vocab_size,
             buckets=self._b_bucketer().buckets,
