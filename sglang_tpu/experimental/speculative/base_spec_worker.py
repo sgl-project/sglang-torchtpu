@@ -111,6 +111,7 @@ from sglang_tpu.experimental.speculative.pd_hidden_pool import (
     register_pd_hidden_pool,
 )
 from sglang_tpu.experimental.speculative.request_features import (
+    REQUEST_CAPABILITIES,
     VerifyRequestFeatures,
 )
 from sglang_tpu.experimental.speculative.spec_ops import (
@@ -207,6 +208,18 @@ class TpuSpecWorker(BaseSpecWorker):
     verifier = ChainVerifier()
     # The features the shared verify applies itself, matching supports_*.
     request_features = VerifyRequestFeatures()
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        # Opt-in per class: a subclass that does not declare request_features (an
+        # adapter verifying on its own) keeps main's default-off contract instead
+        # of its parent's shared features, which it would otherwise apply twice.
+        if "request_features" in vars(cls):
+            return
+        cls.request_features = TpuSpecWorker.request_features
+        for name in REQUEST_CAPABILITIES:
+            if name not in vars(cls):
+                setattr(cls, name, getattr(TpuSpecWorker, name))
 
     def __init__(
         self,

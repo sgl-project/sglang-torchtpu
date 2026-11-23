@@ -14,6 +14,10 @@ from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.experimental.speculative import base_spec_worker, request_features
 from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
 from sglang_tpu.experimental.speculative.chain_verifier import ChainVerifier, SpecOps
+from sglang_tpu.experimental.speculative.request_features import (
+    REQUEST_CAPABILITIES,
+    VerifyRequestFeatures,
+)
 from sglang_tpu.experimental.speculative.spec_ops import (
     TARGET_CANDIDATES,
     apply_verify_logit_bias,
@@ -260,6 +264,42 @@ class TestChainComponents(CustomTestCase):
         self.assertEqual(
             set(calls),
             {(greedy, (pbs * width, 8)) for pbs in (1, 4) for width in (2, 3)},
+        )
+
+    def test_request_features_are_opt_in_per_worker_class(self):
+        """A subclass of a worker whose shared verify applies features is an adapter
+        verifying on its own unless it opts in: inheriting the stage would apply its
+        own penalties or bias a second time and overwrite its logprobs."""
+        from sglang_tpu.experimental.speculative.base_spec_worker import (
+            TpuSpecWorker,
+        )
+
+        class Featured(TpuBlockSpecWorker):
+            request_features = VerifyRequestFeatures(logit_bias=False)
+            supports_logit_bias = False
+            supports_grammar = True
+
+        class Adapter(Featured):
+            supports_logprobs = True
+
+        class OptedIn(Featured):
+            request_features = Featured.request_features
+
+        self.assertEqual(Adapter.request_features, VerifyRequestFeatures())
+        self.assertEqual(
+            {name: getattr(Adapter, name) for name in REQUEST_CAPABILITIES},
+            {
+                **{name: getattr(TpuSpecWorker, name) for name in REQUEST_CAPABILITIES},
+                "supports_logprobs": True,
+            },
+        )
+        self.assertIs(OptedIn.request_features, Featured.request_features)
+        self.assertFalse(OptedIn.supports_logit_bias)
+        self.assertTrue(OptedIn.supports_grammar)
+        # Every capability the base declares is one the opt-in rule resets.
+        self.assertEqual(
+            {name for name in vars(TpuSpecWorker) if name.startswith("supports_")},
+            set(REQUEST_CAPABILITIES),
         )
 
 

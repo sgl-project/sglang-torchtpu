@@ -19,6 +19,17 @@ from sglang_tpu.compilation.warmup_queue import eager_warmup
 from sglang_tpu.experimental.speculative.spec_ops import apply_verify_logit_bias
 from sglang_tpu.experimental.speculative.verify_logits import VerifyLogitModifiers
 
+# The supports_* a worker class answers for request admission: the scheduler
+# intake gate, verify-window planning and TpuSpecWorker._check_supported.
+REQUEST_CAPABILITIES = (
+    "supports_logprobs",
+    "supports_grammar",
+    "supports_additive_penalties",
+    "supports_scaling_penalties",
+    "supports_custom_logit_processor",
+    "supports_logit_bias",
+)
+
 
 class VerifyAdjustments(msgspec.Struct, frozen=True):
     """One verify's logit adjustments, staged on device at the batch bucket."""
