@@ -30,7 +30,7 @@ from benchmark.tpu.recipe.configs.config_eval import server_args_to_cli
 from benchmark.tpu.recipe.configs.qwen3_0_6b import CONFIG
 
 register_tpu_ci(
-    est_time=250,
+    est_time=310,
     suite="stage-b-test-tpu-4-v7",
     labels=["singlehost", "qwen3-0.6b", "compile-tracer"],
 )
@@ -42,6 +42,25 @@ MOE_MODEL = resolve_tpu_model_path("Qwen/Qwen3-30B-A3B-FP8")
 # Two of the 48 layers keep load and compile short.
 MOE_NUM_LAYERS = 2
 MOE_TOP_K = 8
+EAGLE3_SERVER_ARGS = {
+    "attention_backend": "pallas_tpu_rpa_v3",
+    "speculative_algorithm": "EAGLE3",
+    "speculative_draft_model_path": EAGLE3_DRAFT_MODEL,
+    "speculative_num_steps": 3,
+    "speculative_eagle_topk": 1,
+    "speculative_num_draft_tokens": 4,
+    "disable_radix_cache": True,
+    "context_length": 512,
+    "max_total_tokens": 512,
+    "max_prefill_tokens": 64,
+    "chunked_prefill_size": 64,
+    "tpu_compile_tokens": [64],
+}
+# Off the plugin spec workers: core's EAGLE driver with TPU draft execution.
+CORE_EAGLE_DRIVER_ENV = {
+    "SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER": "0",
+    "SGLANG_TPU_HOST_PADDING_NO_D2H": "0",
+}
 
 
 class TestTpuQwen306bSinglehostCompileTracer(CustomTestCase):
@@ -50,10 +69,12 @@ class TestTpuQwen306bSinglehostCompileTracer(CustomTestCase):
         *,
         model=MODEL,
         overrides=None,
+        env=None,
         expect_speculative_decoding=False,
         check_server=None,
     ):
         config = deepcopy(CONFIG)
+        config["runtime_env"].update(env or {})
         config["server_args"]["tpu_compile_tracer"] = "direct"
         config["server_args"].update(overrides or {})
         # The helper supplies the model and URL-derived connection flags.
@@ -145,24 +166,20 @@ class TestTpuQwen306bSinglehostCompileTracer(CustomTestCase):
             check_server=check_routed_experts,
         )
 
+    def _run_eagle3(self, **kwargs):
+        return self._run_server(
+            model=EAGLE3_MODEL, expect_speculative_decoding=True, **kwargs
+        )
+
     def test_direct_with_eagle3(self):
-        state = self._run_server(
-            model=EAGLE3_MODEL,
-            overrides={
-                "attention_backend": "pallas_tpu_rpa_v3",
-                "speculative_algorithm": "EAGLE3",
-                "speculative_draft_model_path": EAGLE3_DRAFT_MODEL,
-                "speculative_num_steps": 3,
-                "speculative_eagle_topk": 1,
-                "speculative_num_draft_tokens": 4,
-                "disable_radix_cache": True,
-                "context_length": 512,
-                "max_total_tokens": 512,
-                "max_prefill_tokens": 64,
-                "chunked_prefill_size": 64,
-                "tpu_compile_tokens": [64],
-            },
-            expect_speculative_decoding=True,
+        state = self._run_eagle3(overrides=EAGLE3_SERVER_ARGS)
+        self.assertEqual(state["torch_compile_dynamo_frames"], 0)
+
+    def test_direct_with_eagle3_on_core_eagle_driver(self):
+        """The rollback route: TpuEagleWorker, without overlap scheduling."""
+        state = self._run_eagle3(
+            overrides={**EAGLE3_SERVER_ARGS, "disable_overlap_schedule": True},
+            env=CORE_EAGLE_DRIVER_ENV,
         )
         self.assertEqual(state["torch_compile_dynamo_frames"], 0)
 

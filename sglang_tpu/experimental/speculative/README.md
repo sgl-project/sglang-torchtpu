@@ -3,9 +3,9 @@
 Every algorithm is written as draft -> verify -> commit over static, bucketed
 shapes. It is enabled by default. Set `SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=0`
 and `SGLANG_TPU_HOST_PADDING_NO_D2H=0` to fall back to core's spec workers; EAGLE,
-MTP and EAGLE3 then run core's EAGLE driver as `../../eagle_worker_tpu.py` serves
-it. Neither route serves `--speculative-adaptive`: core warns and keeps static
-parameters. It requires
+MTP and EAGLE3 then run core's EAGLE driver with the TPU draft execution in
+`../../eagle_worker_tpu.py`. Neither route serves `--speculative-adaptive`: core
+warns and keeps static parameters. It requires
 overlap scheduling (except on a P/D prefill). For an example launch config, see
 `benchmark/tpu/recipe/configs/qwen3_8_27b/mtp_gate.py`.
 
