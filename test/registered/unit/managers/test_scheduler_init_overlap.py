@@ -525,6 +525,26 @@ class TestTpuSchedulerExtension(CustomTestCase):
                 self.assertIsNone(load_page_ids(DisaggregationMode.PREFILL))
         convert.assert_called_once_with(page_size=16, load_indices=loads)
 
+    def test_pipeline_control_sends_survive_until_slot_reuse(self):
+        from sglang_tpu.pp_scheduler import TpuPipelineTransport
+
+        transport = TpuPipelineTransport(None, 2)
+        retired = []
+
+        def commit(work):
+            retired.extend(work)
+            work.clear()
+
+        first, second = object(), object()
+        transport.begin_control_step(0, commit)
+        self.assertEqual(transport.retain_control_work([first]), [])
+        transport.begin_control_step(1, commit)
+        transport.retain_control_work([second])
+        self.assertEqual(retired, [])
+        transport.begin_control_step(0, commit)
+        self.assertEqual(retired, [first])
+        self.assertEqual(transport.control_work[1], [second])
+
 
 if __name__ == "__main__":
     unittest.main()

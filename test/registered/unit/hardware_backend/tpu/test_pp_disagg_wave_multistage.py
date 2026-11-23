@@ -22,6 +22,7 @@ from sglang.srt.managers.utils import GenerationBatchResult  # noqa: E402
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
+from sglang_tpu.pp_scheduler import TpuPipelineTransport  # noqa: E402
 from sglang_tpu.pp_wave import PPWave  # noqa: E402
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -186,7 +187,7 @@ def stage(fabric, rank, mode, schedule):
         device=torch.device("cpu"),
         launcher=lambda x: fabric.launch(rank, x),
     )
-    scheduler._pp_init_wave = lambda: wave
+    scheduler._pp_init_wave = lambda: TpuPipelineTransport(wave, fabric.size + 1)
     scheduler._pp_send_pyobj_to_next_stage = lambda data, async_send=False: fabric.send(
         rank, "raw", data
     )
@@ -357,7 +358,6 @@ class TestMultiStageDisaggregatedWave(unittest.TestCase):
                     # The PP loop fences on torch.accelerator.current_stream();
                     # CPU CI has no accelerator, so stub it like device_module.
                     patch.object(torch.accelerator, "current_stream"),
-                    patch.object(scheduler_pp_mixin, "_is_tpu", True),
                     patch.object(
                         scheduler_pp_mixin,
                         "get_parallel",

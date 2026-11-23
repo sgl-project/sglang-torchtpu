@@ -306,6 +306,26 @@ class TpuSchedulerExtension(SchedulerExtension):
         yield from self.group_drained(senders, groups)
 
     # ------------------------------------------------------------------
+    # Pipeline parallelism
+    # ------------------------------------------------------------------
+
+    def create_pipeline_transport(
+        self, *, model_runner, pp_group, stage_group, world_group, depth
+    ):
+        from sglang_tpu.pp_scheduler import (
+            TpuPipelineTransport,
+            build_scheduler_pp_wave,
+        )
+
+        wave, comm_stream = build_scheduler_pp_wave(
+            model_runner=model_runner,
+            pp_group=pp_group,
+            stage_group=stage_group,
+            world_group=world_group,
+        )
+        return TpuPipelineTransport(wave, depth, comm_stream)
+
+    # ------------------------------------------------------------------
     # Lifetime
     # ------------------------------------------------------------------
 

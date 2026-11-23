@@ -658,6 +658,10 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
     def prepare_pp_scheduler(self, scheduler):
         enter_scope(self, get_parallel().override(pp_size=2, pp_rank=0))
         scheduler.pp_group = SimpleNamespace(is_last_rank=True)
+        # The loop asks the extension for a pipeline transport from these; the
+        # shared extension builds none.
+        scheduler.tp_worker = SimpleNamespace(model_runner=None)
+        scheduler.tp_group = scheduler.world_group = None
         scheduler.token_to_kv_pool_allocator = None
         scheduler.forward_stream_ctx = nullcontext()
         scheduler.forward_stream = Mock()
