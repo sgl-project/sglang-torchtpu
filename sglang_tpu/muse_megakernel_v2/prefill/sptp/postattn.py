@@ -42,6 +42,9 @@ _KC = 512
 # the o gate stage (oproj_a2a_call(ogate=True)): rows gated per send, staging slots in flight
 _OG_ROWS = 128
 _OG_SLOTS = 4
+# input (raw o, gate) row blocks in flight: one block's gate math (~0.8 us) is shorter than a
+# DMA's latency
+_OG_IN = 4
 
 
 def _dims(c: PFConfig):
@@ -575,9 +578,9 @@ def oproj_a2a_call(
     if ogate:
         gqh = c.q_heads // c.kv_heads
         scratch += [
-            vmem((2, 1 if ogate_tok else c.kv_heads, _OG_ROWS * gqh, 128), _BF16),
-            vmem((2, _OG_ROWS, qd), _BF16),
-            dma((4,)),
+            vmem((_OG_IN, 1 if ogate_tok else c.kv_heads, _OG_ROWS * gqh, 128), _BF16),
+            vmem((_OG_IN, _OG_ROWS, qd), _BF16),
+            dma((2 * _OG_IN,)),
             vmem((_OG_SLOTS, _OG_ROWS, qd), _FP8),
             dma((_OG_SLOTS,)),
             vmem((tp, 1, Ts), _F32),
@@ -1223,17 +1226,19 @@ def _ogate_stage(
                 device_id=(d,), device_id_type=pl.DeviceIdType.MESH,
             ).start()  # fmt: skip
 
-    for cp in in_cps(0, 0):
-        cp.start()
+    NI = _OG_IN
+    for i in range(min(NI - 1, n_it)):
+        for cp in in_cps(i, i):
+            cp.start()
 
     def body(it, carry):
-        slot = it % 2
+        slot = it % NI
         k, sub, d, t0 = rows_of(it)
         j = it % NS
 
-        @pl.when(it + 1 < n_it)
+        @pl.when(it + NI - 1 < n_it)
         def _():
-            for cp in in_cps(it + 1, 1 - slot):
+            for cp in in_cps(it + NI - 1, (it + NI - 1) % NI):
                 cp.start()
 
         @pl.when(it == nsub)
