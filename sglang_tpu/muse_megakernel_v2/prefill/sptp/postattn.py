@@ -1248,16 +1248,20 @@ def _ogate_stage(
         # the previous iteration's peer rows: its staging copy is done by now
         @pl.when(it > nsub)
         def _():
-            send(it - 1)
+            with _scope("og_send"):
+                send(it - 1)
 
         # slot j last held own rows (NS iterations ago): their local copy into gq
         @pl.when(jnp.logical_and(it >= NS, it - NS < nsub))
         def _():
-            slot_wait(j)
+            with _scope("og_slot"):
+                slot_wait(j)
 
-        for cp in in_cps(it, slot):
-            cp.wait()
-        _ogate_rows(c, ob.at[slot], gb.at[slot], xst.at[j], scol, tok)
+        with _scope("og_in"):
+            for cp in in_cps(it, slot):
+                cp.wait()
+        with _scope("og_rows"):
+            _ogate_rows(c, ob.at[slot], gb.at[slot], xst.at[j], scol, tok)
         lanes = pl.ds(pl.multiple_of(sub * SC, SC), SC)
         srow[k, :, lanes] = jnp.transpose(jnp.broadcast_to(scol[...], (SC, 128)))[0:1]
 
