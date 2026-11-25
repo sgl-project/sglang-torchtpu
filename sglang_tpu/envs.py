@@ -749,6 +749,8 @@ class TpuEnvs:
     # int32 (needs < 65536 tokens per call); halves the remaining index array, which keeps
     # the fp8-expert call within SMEM at 16384 tokens.
     SGLANG_TPU_FUSED_RS_PAIR_IDX16 = EnvBool(False)
+    # Fused-RS expert TP: smallest call (tokens) that uses the sibling pair exchange.
+    SGLANG_TPU_FUSED_RS_PAIR_MIN_TOKENS = EnvInt(4096)
     # With Q8_IN_GMM1: each (tile, owner) run's first row in the tile comes from a table built
     # with the routing metadata instead of an in-kernel sum over the lower owners' runs.
     SGLANG_TPU_FUSED_RS_PAIR_SRC_TABLE = EnvBool(False)
