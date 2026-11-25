@@ -563,6 +563,7 @@ def kernel_main_fused_rs(
     pair_send_bucket: bool = False,  # sibling send: one bucket-sized DMA from GMM2
     pair_src_table: bool = False,  # run start rows from a metadata table
     gather_in_gmm1: int = 0,  # first rows of tile g + 1's gather issued inside GMM1(g)
+    idx16: bool = False,  # lhs_indices_ref: two 16-bit token ids per int32
 ):
     """Fused gather + GMM1 + act + GMM2 + ICI direct-write kernel.
 
@@ -1212,6 +1213,15 @@ def kernel_main_fused_rs(
     q8_rows = 8 if q8_tree else _Q8_ROWS
 
     _gather_div = top_k if pack_indices else 1
+
+    def _lhs_idx(row):
+        if not idx16:
+            return lhs_indices_ref[row]
+        w = lhs_indices_ref[row >> 1]
+        return lax.shift_right_logical(w, (row & 1) << 4) & 0xFFFF
+
+    _idx_fn = _lhs_idx if idx16 else None
+    _num_idx_rows = lhs_indices_ref.shape[0] * (2 if idx16 else 1)
     _sls_g = pltpu.get_tpu_info().get_sublane_tiling(hidden_states_ref.dtype)
 
     def _gather_prefix(g):
@@ -1222,9 +1232,9 @@ def kernel_main_fused_rs(
         """
         m_s = metadata_ref.gm_id_to_m_offset[g]
         dst0 = m_s % _sls_g
-        last = lhs_indices_ref.shape[0] - 1
+        last = _num_idx_rows - 1
         for i in range(gather_in_gmm1):
-            src_row = lhs_indices_ref[jnp.minimum(m_s + i, last)] // _gather_div
+            src_row = _lhs_idx(jnp.minimum(m_s + i, last)) // _gather_div
             pltpu.make_async_copy(
                 src_ref=hidden_states_ref.at[pl.ds(src_row, 1), :, :],
                 dst_ref=gathered_lhs_2x_ref.at[g % 2, pl.ds(dst0 + i, 1), :, :],
@@ -1238,7 +1248,7 @@ def kernel_main_fused_rs(
         u = row_loop_unroll
 
         def _row(i, c):
-            src_row = lhs_indices_ref[m_s + i] // _gather_div
+            src_row = _lhs_idx(m_s + i) // _gather_div
             pltpu.make_async_copy(
                 src_ref=hidden_states_ref.at[pl.ds(src_row, 1), :, :],
                 dst_ref=gathered_lhs_2x_ref.at[g % 2, pl.ds(dst0 + i, 1), :, :],
@@ -1943,6 +1953,7 @@ def kernel_main_fused_rs(
                     metadata_ref,
                     divisor=_gather_divisor,
                     unroll=row_loop_unroll,
+                    **({"index_fn": _idx_fn} if idx16 else {}),
                 )
 
             if gather_in_gmm1:
@@ -1966,6 +1977,7 @@ def kernel_main_fused_rs(
                         metadata_ref,
                         divisor=_gather_divisor,
                         unroll=row_loop_unroll,
+                        **({"index_fn": _idx_fn} if idx16 else {}),
                     )
 
             # --- Weight DMA (overlapped with gather) ---
@@ -3345,6 +3357,17 @@ def gmm_v2_fused_rs(
     # 1 MB SMEM. Pack when 2 separate refs would exceed ~960 KB (2 * size_m * 4).
     # That's size_m > 120K (e.g., prefill_16384 with top_k=8 has size_m=131K).
     pack_indices = kernel_size_m > 120_000
+    # 16-bit token ids: the kernel reads them only to gather (no top-k slots)
+    idx16 = (
+        pair_exchange
+        and expert_tp
+        and local_rows
+        and chunk_size * ep_size <= 1 << 16
+        and tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_NO_TOPK_SMEM.get()
+        and tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_IDX16.get()
+    )
+    if idx16:
+        pack_indices = False
     # pair exchange never reads the top-k slots in the kernel
     drop_topk = (
         pair_exchange
@@ -3429,6 +3452,10 @@ def gmm_v2_fused_rs(
             (num_pair_blocks * chunk_size * (top_k // ep_size), n2_cols, num_lanes),
             payload_dtype,
         )
+    if idx16:
+        p = primary_idx_ref.astype(jnp.int32)
+        p = jnp.pad(p, (0, p.shape[0] % 2))
+        primary_idx_ref = p[0::2] | (p[1::2] << 16)
 
     pallas_inputs = (
         group_sizes,
@@ -3506,6 +3533,8 @@ def gmm_v2_fused_rs(
         # rows past a tile land in the buffer's slack: at most tile_m - 16 (fp8 layers' tiles
         # are smaller than the fp4 ones)
         kernel_kwargs["gather_in_gmm1"] = max(0, min(gather_in_gmm1, tile_m - 16))
+    if idx16:
+        kernel_kwargs["idx16"] = True
     in_specs = [
         pl.BlockSpec(memory_space=pltpu.HBM),  # hidden_states_3d
         pl.BlockSpec(memory_space=pltpu.HBM),  # w1

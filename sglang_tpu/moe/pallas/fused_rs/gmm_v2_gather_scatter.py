@@ -1173,6 +1173,7 @@ def dma_gather_gm_start(
     metadata_ref,
     divisor: int = 1,
     unroll: int = 1,
+    index_fn=None,
 ):
     """Start gathering rows for a specific gm tile via DMA.
 
@@ -1193,7 +1194,7 @@ def dma_gather_gm_start(
 
     def _gather_body(i, _):
         row = m_start + i
-        src_row = indices_ref[row]
+        src_row = indices_ref[row] if index_fn is None else index_fn(row)
         if divisor != 1:
             src_row = src_row // divisor
         pltpu.make_async_copy(
