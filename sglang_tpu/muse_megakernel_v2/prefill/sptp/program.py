@@ -331,14 +331,6 @@ def build_forward(c: PFConfig, axis: str = "model"):
         if pa_gtok and os.environ.get("SPTP_OGATE_PK", "0") != "0"
         else None
     )
-    # SPTP_RPA_OUT_TOK=1: the RPA leaves o token major in slot 0; only the XLA token-major o
-    # gate reads that layout so far (the padded-layout readers would take garbage)
-    rpa_out_tok = RpaOpts.from_env().out_tok
-    if rpa_out_tok and not (q_rpa and pa_gtok and ogate_pk is None):
-        raise ValueError(
-            "SPTP_RPA_OUT_TOK needs SPTP_PA_OGATE_TOK=1 without SPTP_OGATE_PK (the only o"
-            " consumer of the token-major layout)"
-        )
     # SPTP_OGATE_PK=13 (with SPTP_PA_TMAJ): the same Pallas o gate writing the [qd, T] layout
     ogate_tm = (
         o_gate_pk_call(c, int(os.environ.get("SPTP_OGATE_PK_TM", "512")), 13)
@@ -350,7 +342,7 @@ def build_forward(c: PFConfig, axis: str = "model"):
     # stage of the in-kernel a2a kernel (same ops; no e4m3 HBM round trip or copies around it)
     pa_ogf = pa_gtok and os.environ.get("SPTP_PA_OGATE_FUSE", "0") == "1"
     # with SPTP_RPA_OUT_TOK=1 it reads the RPA's token-major slot 0 (no relayout before it)
-    rpa_out_tok = os.environ.get("SPTP_RPA_OUT_TOK", "0") == "1"
+    rpa_out_tok = RpaOpts.from_env().out_tok
     pa_ogf_tok = pa_ogf and rpa_out_tok
     # OUT_TOK leaves o's slot 1 unwritten: only the XLA token-major o gate and the fused stage
     # read slot 0 alone
