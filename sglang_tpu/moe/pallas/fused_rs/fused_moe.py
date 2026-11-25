@@ -25,6 +25,7 @@ import os
 
 import jax
 from jax import numpy as jnp
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
@@ -40,6 +41,7 @@ from sglang_tpu.moe.pallas.fused_rs.post_combine import (
     fused_post_combine,
     pair_post_combine,
     pair_post_combine_scatter,
+    pair_scatter_add_tiled,
     supports_fused_post_combine,
 )
 from sglang_tpu.moe.pallas.fused_rs.utils import (
@@ -203,6 +205,33 @@ def _pair_post_combine(
     q8 = isinstance(recv, PairFp8Out)
     recv_bf16 = recv.bf16_blocks if q8 else recv
     out_dtype = jnp.result_type(recv_bf16.dtype, topk_weights.dtype)
+    tiled = tpu_envs.SGLANG_TPU_FUSED_RS_COMBINE_TILED.get()
+    # the one-pass scatter keeps a [chunk, hidden] f32 accumulator in VMEM: take it while that
+    # is at most half of VMEM (chunk 2048 at hidden 4096), the hidden-tiled path beyond
+    scatter_cap = 1024
+    if tiled == 1:
+        vmem = pltpu.get_tpu_info().vmem_capacity_bytes
+        scatter_cap = max(1024, vmem // 2 // (hidden_size * 4) // 8 * 8)
+    if tiled == 2 or (tiled and chunk_size > scatter_cap):
+        if not (
+            fused_scatter
+            and post_expert_norm_weight is not None
+            and recv_bf16.ndim == 3
+            and rows % 8 == 0
+        ):
+            raise ValueError("the tiled combine takes the scatter combine's inputs")
+        weighted = pair_post_combine(
+            recv_bf16,
+            post_expert_norm_weight,
+            weight,
+            rows=rows,
+            eps=1e-8,
+            recv_q8=recv.q8_blocks if q8 else None,
+            recv_q8_scale=recv.q8_scales if q8 else None,
+        )
+        return pair_scatter_add_tiled(
+            weighted, token, chunk_size=chunk_size, out_dtype=out_dtype
+        )
     if (
         fused_scatter
         and post_expert_norm_weight is not None
@@ -210,7 +239,7 @@ def _pair_post_combine(
         and rows % 8 == 0
         and chunk_size >= 8
         and chunk_size % 8 == 0
-        and chunk_size <= 1024
+        and chunk_size <= scatter_cap
     ):
         return pair_post_combine_scatter(
             recv_bf16,

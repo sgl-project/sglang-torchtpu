@@ -748,6 +748,22 @@ class TpuEnvs:
     # With Q8_IN_GMM1: each (tile, owner) run's first row in the tile comes from a table built
     # with the routing metadata instead of an in-kernel sum over the lower owners' runs.
     SGLANG_TPU_FUSED_RS_PAIR_SRC_TABLE = EnvBool(False)
+    # Expert-TP fused-RS with GATHER_IN_GMM1: take the routed rows as e4m3 [T, He] with one f32
+    # scale per row and widen them after the in-kernel row gather (exact: f32 product, then
+    # bf16, as the XLA dequant did) instead of a bf16 [T, He] input.
+    SGLANG_TPU_FUSED_RS_FP8_XE = EnvBool(False)
+    # With FP8_XE: 2 widens tile g + 1's rows into a bf16 buffer during tile g's pair_finish
+    # (scalar-bound, VALU idle) instead of inside GMM1; 3 feeds the e4m3 rows to GMM1 as is
+    # (exact in bf16) and multiplies GMM1's f32 output rows by their scale (numerics change:
+    # no bf16 rounding of the scaled rows); 4 is 3 with the row scales read as vectors (an
+    # XLA-built window per 16 routed rows, transposed in the kernel) instead of SMEM scalars.
+    SGLANG_TPU_FUSED_RS_FP8_XE_STAGE = EnvInt(1)
+    # Expert-TP fused-RS combine above 1024 tokens per rank (where the one-pass VMEM scatter
+    # combine's f32 accumulator no longer fits): 1 = rows kernel, then a scatter-add whose
+    # accumulator is tiled over hidden (same adds, same order, same bytes; any chunk) instead
+    # of the [chunk, rows] 0/1 matmul (quadratic in the chunk); raises rather than fall back.
+    # 2 = take that path at every chunk (checks).
+    SGLANG_TPU_FUSED_RS_COMBINE_TILED = EnvInt(0)
     # Batched RPA: run target-verify rows (speculative_num_draft_tokens per request) as MIXED
     # with a q block of that width; the prefill block search otherwise pads each request's
     # rows to a ~2048-row block (16 x 8 rows at 150K context: 42 -> 2.2 ms per layer).
@@ -810,30 +826,12 @@ class TpuEnvs:
     # (e.g. bq=1024, bkv=1536 on Muse Spark global layers and 512:512 on window=2048).
     SGLANG_TPU_FORCE_RPA_PREFILL_BQ = EnvInt(None)
     SGLANG_TPU_FORCE_RPA_PREFILL_BQ_C = EnvInt(None)
-    # Muse EP serving stack (sglang_tpu/muse_megakernel_v2/, ported from PR #2231); the TP
-    # megakernel (sglang_tpu/muse_megakernel/) reads none of these.
-    # Muse expert layout: tp | ep | auto (auto: ep when the server's EP size > 1).
-    SGLANG_TPU_MUSE_MOE_MODE = EnvStr("auto")
-    # fp4 experts requantized at load to one bf16 scale per this many K rows (0 off, 256).
-    SGLANG_TPU_MUSE_MK_QBLOCK = EnvInt(0)
     # Prefill program in the sequence-parallel layout (prefill/spep).
     SGLANG_TPU_MUSE_MK_PREFILL_SP = EnvBool(False)
     # prefill/spep reads decode EP's weight layout (one shared copy).
     SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT = EnvBool(False)
-    # Kernel-sweep knobs; unset = the tuned default (dev_int).
-    SGLANG_TPU_MUSE_MK_DEV_ROW_TILE = EnvInt(None)
-    SGLANG_TPU_MUSE_MK_DEV_TILED_PAIR_Y = EnvInt(None)
-    SGLANG_TPU_MUSE_MK_DEV_EXPERT_CHUNK = EnvInt(None)
-    SGLANG_TPU_MUSE_MK_DEV_TILE_LOOPS_BUDGET_MIB = EnvInt(None)
-    SGLANG_TPU_MUSE_MK_DEV_YSEND_PLAN = EnvInt(None)
-    SGLANG_TPU_MUSE_MK_DEV_TILED_VY_MIN_SLOTS = EnvInt(None)
-    SGLANG_TPU_MUSE_MK_DEV_TILED_VY_MIN_DEPTH = EnvInt(None)
-    # EP decode paradigm: gather | a2a | mixed (gather up to 128 rows, a2a above).
-    SGLANG_TPU_MUSE_MK_EP_ARM = EnvStr("gather")
     # a2a arm: up to this many rows pool / unpool read a 1/tp column slice. 0: off.
     SGLANG_TPU_MUSE_MK_EP_COL_POOL_MAX_ROWS = EnvInt(16)
-    # EP megakernel without Pallas bounds checks.
-    SGLANG_TPU_EP_NO_BOUNDS = EnvBool(False)
     # Rows up to which global-layer chunk loops are hoisted per global layer (0: shared loop).
     SGLANG_TPU_MUSE_MK_ATTN_HOIST_MAX_ROWS = EnvInt(0)
 

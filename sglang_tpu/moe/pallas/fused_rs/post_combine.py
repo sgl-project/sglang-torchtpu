@@ -362,3 +362,65 @@ def pair_post_combine_scatter(
         + (f"-q8_{q8_blocks}" if q8_blocks else ""),
     )(*args)
     return out.reshape(chunk_size, h1 * h2)
+
+
+def _scatter_add_tiled_kernel(tok_ref, x_ref, o_ref, acc_ref, *, rb: int):
+    """Grid (hidden tiles, row blocks): acc[token] += row over the row blocks of one tile."""
+    i = pl.program_id(1)
+
+    @pl.when(i == 0)
+    def _():
+        acc_ref[...] = jnp.zeros(acc_ref.shape, jnp.float32)
+
+    base = i * rb
+
+    def _add8(k, c):
+        for u in range(8):
+            r = k * 8 + u
+            t = tok_ref[base + r]
+            acc_ref[t] = acc_ref[t] + x_ref[r].astype(jnp.float32)
+        return c
+
+    jax.lax.fori_loop(0, rb // 8, _add8, 0)
+
+    @pl.when(i == pl.num_programs(1) - 1)
+    def _():
+        o_ref[...] = acc_ref[...].astype(o_ref.dtype)
+
+
+def pair_scatter_add_tiled(
+    weighted: jax.Array,  # [rows, H1, H2]: normed, top-k weighted rows in rank order
+    rank_token: jax.Array,  # [rows] i32: local token of each rank
+    *,
+    chunk_size: int,
+    out_dtype: jnp.dtype,
+    tile_h1: int = 16,
+    rows_per_block: int = 128,
+) -> jax.Array:
+    """[chunk, H1 * H2]: per-token sum of its rows, the f32 accumulator tiled over hidden so
+    VMEM stays chunk x tile_h1 x H2 x 4 B at any chunk. Same adds in the same (rank) order as
+    pair_post_combine_scatter, so the same bytes."""
+    rows, h1, h2 = weighted.shape
+    rb = min(rows_per_block, rows)
+    while rows % rb or rb % 8:
+        rb //= 2
+    th = min(tile_h1, h1)
+    while h1 % th:
+        th //= 2
+    out = pl.pallas_call(
+        functools.partial(_scatter_add_tiled_kernel, rb=rb),
+        out_shape=jax.ShapeDtypeStruct((chunk_size, h1, h2), out_dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(h1 // th, rows // rb),
+            in_specs=[pl.BlockSpec((rb, th, h2), lambda j, i, tok: (i, j, 0))],
+            out_specs=pl.BlockSpec((chunk_size, th, h2), lambda j, i, tok: (0, j, 0)),
+            scratch_shapes=[pltpu.VMEM((chunk_size, th, h2), jnp.float32)],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel", "arbitrary"),
+            vmem_limit_bytes=int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.95),
+        ),
+        name=f"pair_scatter_add_tiled-C_{chunk_size}-R_{rows}",
+    )(rank_token.astype(jnp.int32), weighted)
+    return out.reshape(chunk_size, h1 * h2)
