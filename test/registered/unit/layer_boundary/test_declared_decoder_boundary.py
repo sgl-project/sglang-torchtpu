@@ -1129,6 +1129,35 @@ class TestPrefillCP(CustomTestCase):
             keep_output,
         )
 
+    def test_an_expert_parallel_moe_over_every_rank_gathers_over_cp(self):
+        # PCP4 x attention TP 2 with EP 8 over all ranks (MoE DP 1): a CP
+        # extend gathers the attention-CP group's rows, the MoE's sum completes
+        # over the TP group and each rank takes its own chunk back; any other
+        # batch already holds the same rows on every rank.
+        parallel = parallel_of(
+            attn_dp=1,
+            attn_tp=2,
+            attn_cp=4,
+            enable_prefill_cp=True,
+            moe_ep_size=8,
+            moe_tp_size=1,
+        )
+        communicator = build(
+            layer_case(1, 3, sparse=True, previous_sparse=True), parallel
+        )
+        cp = communicator.ffn.plan.paths.get(BatchVariant.CONTEXT_PARALLEL)
+        self.assertIs(
+            cp.entry.prepare.keywords["step"].func, comm_ops._then_moe_cp_gather
+        )
+        self.assertIs(cp.output_move, moe_cp_take_back_output)
+        self.assertFalse(cp.output.may_defer_to_next)
+        ordinary = communicator.ffn.plan.paths.get(BatchVariant.ORDINARY)
+        self.assertIs(
+            ordinary.entry.prepare.keywords["step"].func,
+            comm_ops._reduce_update_read,
+        )
+        self.assertIs(ordinary.output_move, keep_output)
+
     def test_a_moe_on_its_own_cp_shard_hands_on_its_sum(self):
         # MoE DP equal to CP: each CP rank's MoE runs on its own TP ranks.
         parallel = self.cp_parallel(moe_dp_size=2, moe_tp_size=2)
