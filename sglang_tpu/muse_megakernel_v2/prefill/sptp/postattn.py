@@ -1182,6 +1182,7 @@ def _ogate_stage(
     n_it = tp * nsub
     gqh = c.q_heads // c.kv_heads
     NS = _OG_SLOTS
+    LAG = NS - 1
 
     def rows_of(it):
         k = it // nsub
@@ -1245,11 +1246,12 @@ def _ogate_stage(
         def _():
             barrier()
 
-        # the previous iteration's peer rows: its staging copy is done by now
-        @pl.when(it > nsub)
+        # peer rows of LAG iterations ago: their staging copy is done by now (one iteration
+        # later still waited ~0.7 us on it)
+        @pl.when(it - LAG >= nsub)
         def _():
             with _scope("og_send"):
-                send(it - 1)
+                send(it - LAG)
 
         # slot j last held own rows (NS iterations ago): their local copy into gq
         @pl.when(jnp.logical_and(it >= NS, it - NS < nsub))
@@ -1282,7 +1284,8 @@ def _ogate_stage(
         return carry
 
     jax.lax.fori_loop(0, n_it, body, 0)
-    send(n_it - 1)
+    for it in range(max(n_it - LAG, nsub), n_it):
+        send(it)
     # own rows' local copies not waited for by a later slot reuse
     for it in range(nsub):
         if it + NS >= n_it:
