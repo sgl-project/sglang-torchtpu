@@ -197,6 +197,7 @@ def oproj_a2a_call(
     tmaj: bool = False,
     group: tuple = (),
     ogate: bool = False,
+    ogate_tok: bool = False,
 ):
     """oproj_call with the gated-output a2a inside: (lyr_me [2] i32 (layer, rank), g8 [T, qd]
     e4m3 (this rank's heads of every row, token major), gs [1, T] f32 (their row scales),
@@ -224,7 +225,8 @@ def oproj_a2a_call(
     ogate: the o gate (sptp/ogate.py o_gate_pk_call v12, same ops) as this kernel's input stage:
     g8 / gs are the raw batched-RPA output o [Hkv, T * G, 128] bf16 and gate [T, qd] bf16; each
     destination's rows are gated 128 at a time and sent as they are done (own rows first, then
-    the send order), with no HBM round trip of the e4m3 rows."""
+    the send order), with no HBM round trip of the e4m3 rows. ogate_tok: o from
+    SPTP_RPA_OUT_TOK (slot 0 = the token-major [T, Hkv * G * d] rows; only slot 0 is read)."""
     Tf, tp, qd = _dims(c)
     gj, ng = group or (0, 1)
     if Tf % ng or (ng > 1 and (Tf // ng) % 128):
@@ -361,7 +363,7 @@ def oproj_a2a_call(
                 with _scope("pa_ogate"):
                     _ogate_stage(
                         c, me, Ts, tp, qd, order, peer_xor, src_row, barrier, g8_hbm,
-                        gs_hbm, gq, gsr, rg, rs, ss_, *og,
+                        gs_hbm, gq, gsr, rg, rs, ss_, *og, tok=ogate_tok,
                     )  # fmt: skip
                 wo_cp(1, 1).start()
 
@@ -562,7 +564,7 @@ def oproj_a2a_call(
     if ogate:
         gqh = c.q_heads // c.kv_heads
         scratch += [
-            vmem((2, c.kv_heads, _OG_ROWS * gqh, 128), _BF16),
+            vmem((2, 1 if ogate_tok else c.kv_heads, _OG_ROWS * gqh, 128), _BF16),
             vmem((2, _OG_ROWS, qd), _BF16),
             dma((4,)),
             vmem((_OG_SLOTS, _OG_ROWS, qd), _FP8),
@@ -607,7 +609,7 @@ def oproj_a2a_call(
             out_shape=tuple(out_shape),
             compiler_params=params,
             input_output_aliases=aliases,
-            name=f"muse_sptp_pa_oproj_a2a_t{c.rows}_n{tn}_r{rc}_la{la}_p{pool_tn}_s{ns}_o{''.join(map(str, order))}{'_h' if head else ''}{'_t' if tmaj else ''}{tag}",
+            name=f"muse_sptp_pa_oproj_a2a{'_og' if ogate else ''}{'t' if ogate_tok else ''}_t{c.rows}_n{tn}_r{rc}_la{la}_p{pool_tn}_s{ns}_o{''.join(map(str, order))}{'_h' if head else ''}{'_t' if tmaj else ''}{tag}",
         )(lm, g8, gs, stream, smalls, wo, wrouter, *wpool, *prev)
 
     return call
@@ -1093,10 +1095,12 @@ def xe_wait_call(c: PFConfig, ng: int = 1):
     return call
 
 
-def _ogate_rows(c, o_ref, g_ref, x_ref, s_ref):
+def _ogate_rows(c, o_ref, g_ref, x_ref, s_ref, tok: bool = False):
     """sptp/ogate.py o_gate_pk_call v12 on one block of rows (the same ops per 32-row chunk, so
     the same bits): o_ref [Hkv, n * G, 128] bf16 raw RPA rows, g_ref [n, qd] bf16 ->
-    x_ref [n, qd] e4m3, s_ref [n, 1] f32 row scales."""
+    x_ref [n, qd] e4m3, s_ref [n, 1] f32 row scales. tok: o_ref [1, n * G, 128] is RPA_OUT_TOK's
+    slot 0, token row t's 128-lane chunks j at rows t * G + j: chunk j is exactly v12's x2 for
+    (kv head, pair) = divmod(j, G / 2), read as the low / high bf16 of a stride-G/2 u32 row."""
     hd = c.head_dim
     hkv, gq = c.kv_heads, c.q_heads // c.kv_heads
     npair = gq // 2
@@ -1115,10 +1119,18 @@ def _ogate_rows(c, o_ref, g_ref, x_ref, s_ref):
         acts = []
         for k in range(hkv):
             for p in range(npair):
-                w = ou[k, pl.ds(r0 * npair + p, R, stride=npair), :]
-                ev = pltpu.bitcast(w << 16, jnp.float32)
-                od = pltpu.bitcast(w & jnp.uint32(0xFFFF0000), jnp.float32)
-                x2 = jnp.where(lo_half, ev, pltpu.roll(od, hd, 1))
+                if tok:
+                    j = k * npair + p
+                    w = ou[0, pl.ds(r0 * npair + j // 2, R, stride=npair), :]
+                    if j % 2:
+                        x2 = pltpu.bitcast(w & jnp.uint32(0xFFFF0000), jnp.float32)
+                    else:
+                        x2 = pltpu.bitcast(w << 16, jnp.float32)
+                else:
+                    w = ou[k, pl.ds(r0 * npair + p, R, stride=npair), :]
+                    ev = pltpu.bitcast(w << 16, jnp.float32)
+                    od = pltpu.bitcast(w & jnp.uint32(0xFFFF0000), jnp.float32)
+                    x2 = jnp.where(lo_half, ev, pltpu.roll(od, hd, 1))
                 q = x2 * x2
                 qh = q.astype(jnp.bfloat16)
                 ql = (q - qh.astype(jnp.float32)).astype(jnp.bfloat16)
@@ -1141,7 +1153,7 @@ def _ogate_rows(c, o_ref, g_ref, x_ref, s_ref):
 
 def _ogate_stage(
     c, me, Ts, tp, qd, order, peer_xor, src_row, barrier, o_hbm, g_hbm, gq, gsr, rg, rs, ss_,
-    ob, gb, isem, xst, ssl, srow, scol,
+    ob, gb, isem, xst, ssl, srow, scol, tok=False,
 ):  # fmt: skip
     """oproj_a2a_call's o gate stage: destination k = 0, 1, ... (rank me ^ order[k]; 0 = own
     rows) in blocks of _OG_ROWS rows: load raw o / gate rows, gate them into a staging slot,
@@ -1164,7 +1176,11 @@ def _ogate_stage(
         t0 = pl.multiple_of(t0, SC)
         return (
             pltpu.make_async_copy(
-                o_hbm.at[:, pl.ds(t0 * gqh, SC * gqh)], ob.at[slot], isem.at[2 * slot]
+                o_hbm.at[
+                    pl.ds(0, 1) if tok else slice(None), pl.ds(t0 * gqh, SC * gqh)
+                ],
+                ob.at[slot],
+                isem.at[2 * slot],
             ),
             pltpu.make_async_copy(
                 g_hbm.at[pl.ds(t0, SC)], gb.at[slot], isem.at[2 * slot + 1]
@@ -1198,7 +1214,7 @@ def _ogate_stage(
         def _():
             slot_wait(j)
 
-        _ogate_rows(c, ob.at[slot], gb.at[slot], xst.at[j], scol)
+        _ogate_rows(c, ob.at[slot], gb.at[slot], xst.at[j], scol, tok)
         lanes = pl.ds(pl.multiple_of(sub * SC, SC), SC)
         srow[k, :, lanes] = jnp.transpose(jnp.broadcast_to(scol[...], (SC, 128)))[0:1]
         dst = gq.at[me, pl.ds(pl.multiple_of(sub * SC, SC), SC)]

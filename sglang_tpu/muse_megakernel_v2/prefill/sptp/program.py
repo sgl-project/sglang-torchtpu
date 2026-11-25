@@ -349,6 +349,8 @@ def build_forward(c: PFConfig, axis: str = "model"):
     # SPTP_PA_OGATE_FUSE=1 (with SPTP_PA_OGATE_TOK=1 SPTP_OGATE_PK=12): that o gate as the input
     # stage of the in-kernel a2a kernel (same ops; no e4m3 HBM round trip or copies around it)
     pa_ogf = pa_gtok and os.environ.get("SPTP_PA_OGATE_FUSE", "0") == "1"
+    # with SPTP_RPA_OUT_TOK=1 it reads the RPA's token-major slot 0 (no relayout before it)
+    pa_ogf_tok = pa_ogf and os.environ.get("SPTP_RPA_OUT_TOK", "0") == "1"
     if pa_ogf and os.environ.get("SPTP_OGATE_PK", "0") != "12":
         raise ValueError("SPTP_PA_OGATE_FUSE reproduces SPTP_OGATE_PK=12: set it")
     pa_pool = pool_call(c, pa_tp, pa_rc, pa_head, pa_tmaj) if pa else None
@@ -644,6 +646,7 @@ def build_forward(c: PFConfig, axis: str = "model"):
                             pa_order,
                             False,
                             ogate=pa_ogf,
+                            ogate_tok=pa_ogf_tok,
                         )
                         if pa_ogf:
                             # the raw RPA output and gate: the kernel gates them itself
