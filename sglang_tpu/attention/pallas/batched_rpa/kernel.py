@@ -776,6 +776,8 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
             name += "-qtb"
         if cfgs.serve.transposed_out_tok:
             name += "-otok"
+        if cfgs.serve.transposed_kv_loop:
+            name += "-kvl"
     return name
 
 
@@ -784,6 +786,7 @@ SPTP_ONLY_OPTIONS = (
     "serve.transposed_tri",
     "serve.transposed_qt_bf16",
     "serve.transposed_out_tok",
+    "serve.transposed_kv_loop",
 )
 
 

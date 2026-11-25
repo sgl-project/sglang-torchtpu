@@ -134,6 +134,9 @@ class ServingConfigs:
     # token major, o[0] = [T, Hkv * G * head_dim] (head h = kv * G + g, no pad lanes)
     # reshaped to [T, G / pack, pack, lanes]; slot 1 is left unwritten. Same values.
     transposed_out_tok: bool = False
+    # Unshifted transposed tile (sptp prefill only): full and tri tiles loop over the KV
+    # heads instead of unrolling them, for kernel code under the IMEM cliff. Bit-identical.
+    transposed_kv_loop: bool = False
 
     @property
     def pages_per_seq(self) -> int:
