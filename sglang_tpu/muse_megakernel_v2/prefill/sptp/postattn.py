@@ -39,6 +39,9 @@ def _row(sm_ref, name: str, lo, n: int):
 
 # fp8 contraction depth per MXU pass (common/dots._fp8_dot)
 _KC = 512
+# the o gate stage (oproj_a2a_call(ogate=True)): rows gated per send, staging slots in flight
+_OG_ROWS = 128
+_OG_SLOTS = 4
 
 
 def _dims(c: PFConfig):
@@ -193,6 +196,7 @@ def oproj_a2a_call(
     head: bool = False,
     tmaj: bool = False,
     group: tuple = (),
+    ogate: bool = False,
 ):
     """oproj_call with the gated-output a2a inside: (lyr_me [2] i32 (layer, rank), g8 [T, qd]
     e4m3 (this rank's heads of every row, token major), gs [1, T] f32 (their row scales),
@@ -216,7 +220,11 @@ def oproj_a2a_call(
     goes to wo's free first buffer as [Ts, H].
     group (j, n): own rows [j * G, (j + 1) * G) of n groups (G = Ts / n; VMEM holds 512 rows):
     stream is updated in place (aliased), ids / tw write their column block over the previous
-    group's outputs (call(..., prev=(ids, tw))), f8 / fs are the group's rows."""
+    group's outputs (call(..., prev=(ids, tw))), f8 / fs are the group's rows.
+    ogate: the o gate (sptp/ogate.py o_gate_pk_call v12, same ops) as this kernel's input stage:
+    g8 / gs are the raw batched-RPA output o [Hkv, T * G, 128] bf16 and gate [T, qd] bf16; each
+    destination's rows are gated 128 at a time and sent as they are done (own rows first, then
+    the send order), with no HBM round trip of the e4m3 rows."""
     Tf, tp, qd = _dims(c)
     gj, ng = group or (0, 1)
     if Tf % ng or (ng > 1 and (Tf // ng) % 128):
@@ -240,6 +248,10 @@ def oproj_a2a_call(
 
     if head and tmaj:
         raise ValueError("head and tmaj layouts are exclusive")
+    if ogate and (head or tmaj or la < tp - 1 or pool_tn):
+        raise ValueError(
+            "the o gate stage goes with the token-major layout, LA 7, own pool"
+        )
     act = (tp, c.kv_heads, Ts, qd // c.kv_heads) if head else (tp, Ts, qd)
     if head and act[-1] % _KC:
         raise ValueError(f"head group width {act[-1]} is not a multiple of {_KC}")
@@ -271,7 +283,7 @@ def oproj_a2a_call(
                 g8_hbm, gs_hbm, st_hbm, sm_ref, wo_hbm, wr_hbm, wp_ref,
                 so_hbm, ids_ref, tw_ref, xe_ref, xs_ref,
                 gq, gsr, big, wr, sbuf, obuf, sso, sem, rg, rs, sg, ss_, sin, sout,
-                wbuf, wsem, fs_ref, ssq, amx, xsc,
+                wbuf, wsem, fs_ref, ssq, amx, xsc, *og,
             ) = refs  # fmt: skip
             f8_hbm = None
         else:
@@ -282,7 +294,7 @@ def oproj_a2a_call(
                 g8_hbm, gs_hbm, st_hbm, sm_ref, wo_hbm, wr_hbm,
                 so_hbm, ids_ref, tw_ref, f8_hbm, fs_ref,
                 gq, gsr, big, wr, sbuf, obuf, sso, sem, rg, rs, sg, ss_, sin, sout,
-                wbuf, wsem,
+                wbuf, wsem, *og,
             ) = refs  # fmt: skip
         # the pool input's buffer once the o proj is done: gq, or with tmaj ([qd, Ts] blocks)
         # wo's first buffer as [Ts, H]
@@ -330,11 +342,7 @@ def oproj_a2a_call(
                 wo_hbm.at[lm[0], pl.ds(k0, qd)], wbuf.at[slot], wsem.at[slot]
             )
 
-        @pl.when(r == 0)
-        def _():
-            wo_cp(0, 0).start()
-            for cp in locals_(me):
-                cp.start()
+        def barrier():
             # every peer is in this kernel (its gq free) before anyone writes into it
             with _scope("pa_barrier"):
                 bar = pltpu.get_barrier_semaphore()
@@ -343,11 +351,40 @@ def oproj_a2a_call(
                         bar, device_id=(p,), device_id_type=pl.DeviceIdType.MESH
                     )
                 pl.semaphore_wait(bar, tp)
-            for k in range(1, min(la, tp - 1) + 1):
-                for cp in sends(jnp.bitwise_xor(me, order[k])):
+
+        if ogate:
+
+            @pl.when(r == 0)
+            def _():
+                wo_cp(0, 0).start()
+                wr_cp.start()
+                with _scope("pa_ogate"):
+                    _ogate_stage(
+                        c, me, Ts, tp, qd, order, peer_xor, src_row, barrier, g8_hbm,
+                        gs_hbm, gq, gsr, rg, rs, ss_, *og,
+                    )  # fmt: skip
+                wo_cp(1, 1).start()
+
+        if not ogate:
+
+            @pl.when(r == 0)
+            def _():
+                wo_cp(0, 0).start()
+                for cp in locals_(me):
                     cp.start()
-            wo_cp(1, 1).start()
-            wr_cp.start()
+                # every peer is in this kernel (its gq free) before anyone writes into it
+                with _scope("pa_barrier"):
+                    bar = pltpu.get_barrier_semaphore()
+                    for p in range(tp):
+                        pl.semaphore_signal(
+                            bar, device_id=(p,), device_id_type=pl.DeviceIdType.MESH
+                        )
+                    pl.semaphore_wait(bar, tp)
+                for k in range(1, min(la, tp - 1) + 1):
+                    for cp in sends(jnp.bitwise_xor(me, order[k])):
+                        cp.start()
+                wo_cp(1, 1).start()
+                wr_cp.start()
 
         @pl.when(jnp.logical_and(r >= 1, r + 1 < tp))
         def _():
@@ -364,8 +401,17 @@ def oproj_a2a_call(
         @pl.when(r < tp)
         def _():
             with _scope("pa_a2a_wait"):
-                for cp in locals_(src):
-                    cp.wait()
+                if ogate:
+                    # own rows were written in place by the o gate stage
+
+                    @pl.when(r > 0)
+                    def _():
+                        for cp in locals_(src):
+                            cp.wait()
+
+                else:
+                    for cp in locals_(src):
+                        cp.wait()
                 wo_cp(r, r % 2).wait()
             wo_ref = wbuf.at[r % 2]
             with _scope("pa_oproj"):
@@ -429,6 +475,13 @@ def oproj_a2a_call(
             ep.route(f8b, f8_hbm, sem.at[0], wr, wr_cp, E, ids_ref, tw_ref)
             for k in range(1, tp):
                 d = jnp.bitwise_xor(me, order[k])
+                if ogate:
+                    # the stage's row-scale sends (its e4m3 sends were waited for in the stage)
+                    pltpu.make_async_remote_copy(
+                        og[5].at[k], gsr.at[me], ss_.at[d], rs.at[me],
+                        device_id=(d,), device_id_type=pl.DeviceIdType.MESH,
+                    ).wait_send()  # fmt: skip
+                    continue
                 for cp in sends(d):
                     cp.wait_send()
 
@@ -503,6 +556,17 @@ def oproj_a2a_call(
     scratch += [vmem((2, qd, H), _FP8), dma((2,))]
     if fuse:
         scratch += [vmem((Ts, 1), _F32) for _ in range(4)]
+    if ogate:
+        gqh = c.q_heads // c.kv_heads
+        scratch += [
+            vmem((2, c.kv_heads, _OG_ROWS * gqh, 128), _BF16),
+            vmem((2, _OG_ROWS, qd), _BF16),
+            dma((4,)),
+            vmem((_OG_SLOTS, _OG_ROWS, qd), _FP8),
+            dma((_OG_SLOTS,)),
+            vmem((tp, 1, Ts), _F32),
+            vmem((_OG_ROWS, 1), _F32),
+        ]
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=1,
         grid=(tp + nP,),
@@ -1024,3 +1088,142 @@ def xe_wait_call(c: PFConfig, ng: int = 1):
             )(xa, sa, *sems)
 
     return call
+
+
+def _ogate_rows(c, o_ref, g_ref, x_ref, s_ref):
+    """sptp/ogate.py o_gate_pk_call v12 on one block of rows (the same ops per 32-row chunk, so
+    the same bits): o_ref [Hkv, n * G, 128] bf16 raw RPA rows, g_ref [n, qd] bf16 ->
+    x_ref [n, qd] e4m3, s_ref [n, 1] f32 row scales."""
+    hd = c.head_dim
+    hkv, gq = c.kv_heads, c.q_heads // c.kv_heads
+    npair = gq // 2
+    n = g_ref.shape[0]
+    R = 32
+    ou = o_ref.bitcast(jnp.uint32)
+    lane = jax.lax.broadcasted_iota(jnp.int32, (R, 128), 1)
+    lo_half = lane < hd
+    blk = (
+        jax.lax.broadcasted_iota(jnp.int32, (128, 128), 0) // hd
+        == jax.lax.broadcasted_iota(jnp.int32, (128, 128), 1) // hd
+    ).astype(jnp.bfloat16)
+    for ci in range(n // R):
+        r0 = ci * R
+        m = jnp.zeros((R, 128), jnp.float32)
+        acts = []
+        for k in range(hkv):
+            for p in range(npair):
+                w = ou[k, pl.ds(r0 * npair + p, R, stride=npair), :]
+                ev = pltpu.bitcast(w << 16, jnp.float32)
+                od = pltpu.bitcast(w & jnp.uint32(0xFFFF0000), jnp.float32)
+                x2 = jnp.where(lo_half, ev, pltpu.roll(od, hd, 1))
+                q = x2 * x2
+                qh = q.astype(jnp.bfloat16)
+                ql = (q - qh.astype(jnp.float32)).astype(jnp.bfloat16)
+                ss = jnp.dot(qh, blk, preferred_element_type=jnp.float32) + jnp.dot(
+                    ql, blk, preferred_element_type=jnp.float32
+                )
+                col = k * npair * 128 + p * 128
+                gf = g_ref[pl.ds(r0, R), col : col + 128].astype(jnp.float32)
+                a = jax.nn.sigmoid(gf) * x2 * jax.lax.rsqrt(ss / hd + c.rms_eps)
+                acts.append(a)
+                m = jnp.maximum(m, jnp.abs(a))
+        sc = jnp.maximum(jnp.max(m, axis=1, keepdims=True), 1e-30) / 448.0
+        s_ref[pl.ds(r0, R), :] = sc
+        inv = 1.0 / sc
+        for j, a in enumerate(acts):
+            x_ref[pl.ds(r0, R), j * 128 : (j + 1) * 128] = jnp.clip(
+                a * inv, -448.0, 448.0
+            ).astype(jnp.float8_e4m3fn)
+
+
+def _ogate_stage(
+    c, me, Ts, tp, qd, order, peer_xor, src_row, barrier, o_hbm, g_hbm, gq, gsr, rg, rs, ss_,
+    ob, gb, isem, xst, ssl, srow, scol,
+):  # fmt: skip
+    """oproj_a2a_call's o gate stage: destination k = 0, 1, ... (rank me ^ order[k]; 0 = own
+    rows) in blocks of _OG_ROWS rows: load raw o / gate rows, gate them into a staging slot,
+    copy the slot into the destination's gq[me] rows (local or remote), and after a
+    destination's last block its row scales into gsr[me]. The barrier comes before the first
+    remote write."""
+    SC = _OG_ROWS
+    nsub = Ts // SC
+    n_it = tp * nsub
+    gqh = c.q_heads // c.kv_heads
+
+    def rows_of(it):
+        k = it // nsub
+        sub = it % nsub
+        d = jnp.bitwise_xor(me, peer_xor(k))
+        return k, sub, d, src_row(d) + sub * SC
+
+    def in_cps(it, slot):
+        _, _, _, t0 = rows_of(it)
+        t0 = pl.multiple_of(t0, SC)
+        return (
+            pltpu.make_async_copy(
+                o_hbm.at[:, pl.ds(t0 * gqh, SC * gqh)], ob.at[slot], isem.at[2 * slot]
+            ),
+            pltpu.make_async_copy(
+                g_hbm.at[pl.ds(t0, SC)], gb.at[slot], isem.at[2 * slot + 1]
+            ),
+        )
+
+    def slot_wait(j):
+        pltpu.make_async_copy(xst.at[j], xst.at[j], ssl.at[j]).wait()
+
+    for cp in in_cps(0, 0):
+        cp.start()
+
+    def body(it, carry):
+        slot = it % 2
+        k, sub, d, _ = rows_of(it)
+        j = it % _OG_SLOTS
+
+        @pl.when(it + 1 < n_it)
+        def _():
+            for cp in in_cps(it + 1, 1 - slot):
+                cp.start()
+
+        for cp in in_cps(it, slot):
+            cp.wait()
+
+        @pl.when(it == nsub)
+        def _():
+            barrier()
+
+        @pl.when(it >= _OG_SLOTS)
+        def _():
+            slot_wait(j)
+
+        _ogate_rows(c, ob.at[slot], gb.at[slot], xst.at[j], scol)
+        lanes = pl.ds(pl.multiple_of(sub * SC, SC), SC)
+        srow[k, :, lanes] = jnp.transpose(jnp.broadcast_to(scol[...], (SC, 128)))[0:1]
+        dst = gq.at[me, pl.ds(pl.multiple_of(sub * SC, SC), SC)]
+
+        @pl.when(k == 0)
+        def _():
+            pltpu.make_async_copy(xst.at[j], dst, ssl.at[j]).start()
+
+            @pl.when(sub == nsub - 1)
+            def _():
+                gsr[me] = srow[0]
+
+        @pl.when(k > 0)
+        def _():
+            pltpu.make_async_remote_copy(
+                xst.at[j], dst, ssl.at[j], rg.at[me],
+                device_id=(d,), device_id_type=pl.DeviceIdType.MESH,
+            ).start()  # fmt: skip
+
+            @pl.when(sub == nsub - 1)
+            def _():
+                pltpu.make_async_remote_copy(
+                    srow.at[k], gsr.at[me], ss_.at[d], rs.at[me],
+                    device_id=(d,), device_id_type=pl.DeviceIdType.MESH,
+                ).start()  # fmt: skip
+
+        return carry
+
+    jax.lax.fori_loop(0, n_it, body, 0)
+    for j in range(min(_OG_SLOTS, n_it)):
+        slot_wait(j)

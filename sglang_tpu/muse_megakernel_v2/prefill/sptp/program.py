@@ -346,6 +346,11 @@ def build_forward(c: PFConfig, axis: str = "model"):
         else None
     )
     pa_head = pa_head and not pa_gtok and not pa_tmaj
+    # SPTP_PA_OGATE_FUSE=1 (with SPTP_PA_OGATE_TOK=1 SPTP_OGATE_PK=12): that o gate as the input
+    # stage of the in-kernel a2a kernel (same ops; no e4m3 HBM round trip or copies around it)
+    pa_ogf = pa_gtok and os.environ.get("SPTP_PA_OGATE_FUSE", "0") == "1"
+    if pa_ogf and os.environ.get("SPTP_OGATE_PK", "0") != "12":
+        raise ValueError("SPTP_PA_OGATE_FUSE reproduces SPTP_OGATE_PK=12: set it")
     pa_pool = pool_call(c, pa_tp, pa_rc, pa_head, pa_tmaj) if pa else None
     # SPTP_PA_XE_AG=1: the pool kernel all-gathers the expert input by remote DMA (sends started
     # in its last step, waited for by a small kernel before the MoE); xe_all / xs_all replace
@@ -595,7 +600,9 @@ def build_forward(c: PFConfig, axis: str = "model"):
                     sliding_window=None if is_global else c.window,
                 )
                 if pa_gtok:
-                    if ogate_pk is not None:
+                    if pa_ogf:
+                        pass
+                    elif ogate_pk is not None:
                         with _scope("sp_o_gate"):
                             g8, g_s = ogate_pk(o, gate)
                     else:
@@ -636,11 +643,17 @@ def build_forward(c: PFConfig, axis: str = "model"):
                             pa_ns,
                             pa_order,
                             False,
+                            ogate=pa_ogf,
                         )
-                        args = (
-                            l, me, g8.reshape(T, qd), g_s.reshape(1, T), stream, smalls, wo,
-                            wrouter,
-                        )  # fmt: skip
+                        if pa_ogf:
+                            # the raw RPA output and gate: the kernel gates them itself
+                            gin = (
+                                o.reshape(c.kv_heads, T * gq, 128),
+                                gate.reshape(T, qd),
+                            )
+                        else:
+                            gin = (g8.reshape(T, qd), g_s.reshape(1, T))
+                        args = (l, me, *gin, stream, smalls, wo, wrouter)
                         if pa_fp:
                             stream, ids, tw, xe8, xs = pa_o(*args, wpool)
                         else:
