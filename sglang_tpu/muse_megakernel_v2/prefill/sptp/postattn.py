@@ -406,8 +406,11 @@ def oproj_a2a_call(
 
                     @pl.when(r > 0)
                     def _():
-                        for cp in locals_(src):
-                            cp.wait()
+                        # byte-count templates: src's e4m3 rows and row scales landed
+                        pltpu.make_async_copy(gq.at[src], gq.at[src], rg.at[src]).wait()
+                        pltpu.make_async_copy(
+                            gsr.at[src], gsr.at[src], rs.at[src]
+                        ).wait()
 
                 else:
                     for cp in locals_(src):
