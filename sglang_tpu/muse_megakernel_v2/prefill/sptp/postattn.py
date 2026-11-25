@@ -292,6 +292,9 @@ def oproj_a2a_call(
             if ng > 1 and gj:
                 # the previous group's ids / tw: aliased to this call's outputs, never read
                 refs = refs[:6] + refs[8:]
+            if ogate:
+                # the stage's HBM staging output, after fs
+                gst, refs = refs[11], refs[:11] + refs[12:]
             (
                 g8_hbm, gs_hbm, st_hbm, sm_ref, wo_hbm, wr_hbm,
                 so_hbm, ids_ref, tw_ref, f8_hbm, fs_ref,
@@ -363,7 +366,7 @@ def oproj_a2a_call(
                 with _scope("pa_ogate"):
                     _ogate_stage(
                         c, me, Ts, tp, qd, order, peer_xor, src_row, barrier, g8_hbm,
-                        gs_hbm, gq, gsr, rg, rs, ss_, *og, tok=ogate_tok,
+                        gs_hbm, gq, gsr, rg, rs, ss_, sg, gst, *og, tok=ogate_tok,
                     )  # fmt: skip
                 wo_cp(1, 1).start()
 
@@ -481,7 +484,11 @@ def oproj_a2a_call(
             for k in range(1, tp):
                 d = jnp.bitwise_xor(me, order[k])
                 if ogate:
-                    # the stage's row-scale sends (its e4m3 sends were waited for in the stage)
+                    # the stage's sends to d: its rows out of gst (one byte count) and scales
+                    pltpu.make_async_remote_copy(
+                        gst.at[pl.ds(0, Ts)], gq.at[me], sg.at[d], rg.at[me],
+                        device_id=(d,), device_id_type=pl.DeviceIdType.MESH,
+                    ).wait_send()  # fmt: skip
                     pltpu.make_async_remote_copy(
                         og[5].at[k], gsr.at[me], ss_.at[d], rs.at[me],
                         device_id=(d,), device_id_type=pl.DeviceIdType.MESH,
@@ -541,6 +548,10 @@ def oproj_a2a_call(
             jax.ShapeDtypeStruct(f8_shape, _FP8),
             jax.ShapeDtypeStruct((Ts, 1), _F32),
         ]
+    if ogate:
+        # HBM staging of the gated rows the stage sends to peers
+        out_specs.append(anyspec)
+        out_shape.append(jax.ShapeDtypeStruct((c.rows, qd), _FP8))
     vmem, dma = pltpu.VMEM, pltpu.SemaphoreType.DMA
     scratch = [
         vmem(act, _FP8),
@@ -603,7 +614,7 @@ def oproj_a2a_call(
     def call(layer: int, me, g8, gs, stream, smalls, wo, wrouter, *wpool, prev=()):
         lm = jnp.stack([jnp.asarray(layer, jnp.int32), me.astype(jnp.int32)])
         tag = f"_g{gj}of{ng}" if ng > 1 else ""
-        return pl.pallas_call(
+        outs = pl.pallas_call(
             kernel,
             grid_spec=grid_spec,
             out_shape=tuple(out_shape),
@@ -611,6 +622,7 @@ def oproj_a2a_call(
             input_output_aliases=aliases,
             name=f"muse_sptp_pa_oproj_a2a{'_og' if ogate else ''}{'t' if ogate_tok else ''}_t{c.rows}_n{tn}_r{rc}_la{la}_p{pool_tn}_s{ns}_o{''.join(map(str, order))}{'_h' if head else ''}{'_t' if tmaj else ''}{tag}",
         )(lm, g8, gs, stream, smalls, wo, wrouter, *wpool, *prev)
+        return outs[:5] if ogate else outs
 
     return call
 
@@ -1153,17 +1165,20 @@ def _ogate_rows(c, o_ref, g_ref, x_ref, s_ref, tok: bool = False):
 
 def _ogate_stage(
     c, me, Ts, tp, qd, order, peer_xor, src_row, barrier, o_hbm, g_hbm, gq, gsr, rg, rs, ss_,
-    ob, gb, isem, xst, ssl, srow, scol, tok=False,
+    sg, gst, ob, gb, isem, xst, ssl, srow, scol, tok=False,
 ):  # fmt: skip
     """oproj_a2a_call's o gate stage: destination k = 0, 1, ... (rank me ^ order[k]; 0 = own
-    rows) in blocks of _OG_ROWS rows: load raw o / gate rows, gate them into a staging slot,
-    copy the slot into the destination's gq[me] rows (local or remote), and after a
-    destination's last block its row scales into gsr[me]. The barrier comes before the first
-    remote write."""
+    rows) in blocks of _OG_ROWS rows: load raw o / gate rows, gate them into a staging slot;
+    own rows go straight into gq[me], a peer's rows to their place in gst (HBM) and from there,
+    one iteration later, to the peer's gq[me] without waiting (the sends drain under the o
+    proj as the separate gate kernel's did; waiting on them per slot ran the stage at ICI
+    speed). After a destination's last block its row scales go to gsr[me]. The barrier comes
+    before the first remote write."""
     SC = _OG_ROWS
     nsub = Ts // SC
     n_it = tp * nsub
     gqh = c.q_heads // c.kv_heads
+    NS = _OG_SLOTS
 
     def rows_of(it):
         k = it // nsub
@@ -1190,37 +1205,60 @@ def _ogate_stage(
     def slot_wait(j):
         pltpu.make_async_copy(xst.at[j], xst.at[j], ssl.at[j]).wait()
 
+    def send(it):
+        """iteration it's peer rows: staged in gst (its local DMA done) -> the peer's gq[me]."""
+        k, sub, d, t0 = rows_of(it)
+        rows = gst.at[pl.ds(pl.multiple_of(t0, SC), SC)]
+        dst = gq.at[me, pl.ds(pl.multiple_of(sub * SC, SC), SC)]
+        slot_wait(it % NS)
+        pltpu.make_async_remote_copy(
+            rows, dst, sg.at[d], rg.at[me],
+            device_id=(d,), device_id_type=pl.DeviceIdType.MESH,
+        ).start()  # fmt: skip
+
+        @pl.when(sub == nsub - 1)
+        def _():
+            pltpu.make_async_remote_copy(
+                srow.at[k], gsr.at[me], ss_.at[d], rs.at[me],
+                device_id=(d,), device_id_type=pl.DeviceIdType.MESH,
+            ).start()  # fmt: skip
+
     for cp in in_cps(0, 0):
         cp.start()
 
     def body(it, carry):
         slot = it % 2
-        k, sub, d, _ = rows_of(it)
-        j = it % _OG_SLOTS
+        k, sub, d, t0 = rows_of(it)
+        j = it % NS
 
         @pl.when(it + 1 < n_it)
         def _():
             for cp in in_cps(it + 1, 1 - slot):
                 cp.start()
 
-        for cp in in_cps(it, slot):
-            cp.wait()
-
         @pl.when(it == nsub)
         def _():
             barrier()
 
-        @pl.when(it >= _OG_SLOTS)
+        # the previous iteration's peer rows: its staging copy is done by now
+        @pl.when(it > nsub)
+        def _():
+            send(it - 1)
+
+        # slot j last held own rows (NS iterations ago): their local copy into gq
+        @pl.when(jnp.logical_and(it >= NS, it - NS < nsub))
         def _():
             slot_wait(j)
 
+        for cp in in_cps(it, slot):
+            cp.wait()
         _ogate_rows(c, ob.at[slot], gb.at[slot], xst.at[j], scol, tok)
         lanes = pl.ds(pl.multiple_of(sub * SC, SC), SC)
         srow[k, :, lanes] = jnp.transpose(jnp.broadcast_to(scol[...], (SC, 128)))[0:1]
-        dst = gq.at[me, pl.ds(pl.multiple_of(sub * SC, SC), SC)]
 
         @pl.when(k == 0)
         def _():
+            dst = gq.at[me, pl.ds(pl.multiple_of(sub * SC, SC), SC)]
             pltpu.make_async_copy(xst.at[j], dst, ssl.at[j]).start()
 
             @pl.when(sub == nsub - 1)
@@ -1229,20 +1267,14 @@ def _ogate_stage(
 
         @pl.when(k > 0)
         def _():
-            pltpu.make_async_remote_copy(
-                xst.at[j], dst, ssl.at[j], rg.at[me],
-                device_id=(d,), device_id_type=pl.DeviceIdType.MESH,
-            ).start()  # fmt: skip
-
-            @pl.when(sub == nsub - 1)
-            def _():
-                pltpu.make_async_remote_copy(
-                    srow.at[k], gsr.at[me], ss_.at[d], rs.at[me],
-                    device_id=(d,), device_id_type=pl.DeviceIdType.MESH,
-                ).start()  # fmt: skip
+            rows = gst.at[pl.ds(pl.multiple_of(t0, SC), SC)]
+            pltpu.make_async_copy(xst.at[j], rows, ssl.at[j]).start()
 
         return carry
 
     jax.lax.fori_loop(0, n_it, body, 0)
-    for j in range(min(_OG_SLOTS, n_it)):
-        slot_wait(j)
+    send(n_it - 1)
+    # own rows' local copies not waited for by a later slot reuse
+    for it in range(nsub):
+        if it + NS >= n_it:
+            slot_wait(it % NS)
