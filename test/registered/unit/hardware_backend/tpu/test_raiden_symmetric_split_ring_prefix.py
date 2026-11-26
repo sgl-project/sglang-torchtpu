@@ -409,8 +409,10 @@ def test_raw_ring_hooks_set_prefill_and_decode_ring_page():
     )
     assert decode_req.kv_receiver.raw_ring_page == split.raw_ring_page(2, 139)
 
-    # Prefill hook
-    sched = SimpleNamespace(token_to_kv_pool=split)
+    # Prefill hook (Scheduler exposes token_to_kv_pool_allocator.get_kvcache(), not token_to_kv_pool)
+    sched = SimpleNamespace(
+        token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: split)
+    )
     req = SimpleNamespace(
         disagg_kv_sender=SimpleNamespace(raw_ring_page=None),
         kv=SimpleNamespace(req_pool_idx=3),

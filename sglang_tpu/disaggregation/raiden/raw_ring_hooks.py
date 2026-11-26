@@ -19,12 +19,21 @@ from sglang.srt.disaggregation.utils import pre_alloc_fill_len
 _is_installed = False
 
 
+def _kv_pool_of(owner: Any) -> Any:
+    pool = getattr(owner, "token_to_kv_pool", None)
+    if pool is None:
+        alloc = getattr(owner, "token_to_kv_pool_allocator", None)
+        if alloc is not None:
+            pool = alloc.get_kvcache()
+    return pool
+
+
 def _send_kv_metadata(
     upstream: Callable, queue: DecodePreallocQueue, decode_req: Any, *args, **kwargs
 ) -> Any:
     from sglang_tpu.attention_pallas_mla_sparse import _split_pool
 
-    pool = _split_pool(queue.token_to_kv_pool)
+    pool = _split_pool(_kv_pool_of(queue))
     if getattr(pool, "raw_ring_pages_cnt", 0):
         rows = kwargs.get("receive_rows")
         fill_len = rows[1] if rows is not None else pre_alloc_fill_len(decode_req.req)
@@ -45,7 +54,7 @@ def _send_kv_chunk(
     if last_chunk and getattr(req, "disagg_kv_sender", None) is not None:
         from sglang_tpu.attention_pallas_mla_sparse import _split_pool
 
-        pool = _split_pool(scheduler.token_to_kv_pool)
+        pool = _split_pool(_kv_pool_of(scheduler))
         if getattr(pool, "raw_ring_pages_cnt", 0):
             seq_len = min(int(req.extend_end), len(req.origin_input_ids))
             if seq_len > 0:
