@@ -38,6 +38,7 @@ class StagingAdmission:
         swa_capacity: Optional[int] = None,
         state_capacity: Optional[int] = None,
         draft_capacity: Optional[int] = None,
+        ring_capacity: Optional[int] = None,
     ):
         self.capacity = max(1, int(capacity))
         self.swa_capacity = None if swa_capacity is None else max(1, int(swa_capacity))
@@ -47,7 +48,10 @@ class StagingAdmission:
         self.draft_capacity = (
             None if draft_capacity is None else max(1, int(draft_capacity))
         )
-        self._in_flight: Dict[Any, Tuple[int, int, int, int]] = {}
+        self.ring_capacity = (
+            None if ring_capacity is None else max(1, int(ring_capacity))
+        )
+        self._in_flight: Dict[Any, Tuple[int, int, int, int, int]] = {}
         self._waiting: Optional[Any] = None
 
     def __len__(self) -> int:
@@ -62,16 +66,19 @@ class StagingAdmission:
         return self._waiting
 
     def pages(self) -> int:
-        return sum(pages for pages, _, _, _ in self._in_flight.values())
+        return sum(pages for pages, _, _, _, _ in self._in_flight.values())
 
     def swa_pages(self) -> int:
-        return sum(swa_pages for _, swa_pages, _, _ in self._in_flight.values())
+        return sum(swa_pages for _, swa_pages, _, _, _ in self._in_flight.values())
 
     def state_pages(self) -> int:
-        return sum(state_pages for _, _, state_pages, _ in self._in_flight.values())
+        return sum(state_pages for _, _, state_pages, _, _ in self._in_flight.values())
 
     def draft_pages(self) -> int:
-        return sum(draft_pages for _, _, _, draft_pages in self._in_flight.values())
+        return sum(draft_pages for _, _, _, draft_pages, _ in self._in_flight.values())
+
+    def ring_pages(self) -> int:
+        return sum(ring_pages for _, _, _, _, ring_pages in self._in_flight.values())
 
     def admit(
         self,
@@ -80,6 +87,7 @@ class StagingAdmission:
         swa_pages: int = 0,
         state_pages: int = 0,
         draft_pages: int = 0,
+        ring_pages: int = 0,
     ) -> bool:
         """Reserves ``pages`` of the pool (``swa_pages`` of the sliding-window
         pool, ``state_pages`` of the GDN state pool, plus any draft pool) for
@@ -90,17 +98,20 @@ class StagingAdmission:
         swa_pages = int(swa_pages)
         state_pages = int(state_pages)
         draft_pages = int(draft_pages)
+        ring_pages = int(ring_pages)
         if (
             pages > self.capacity
             or _exceeds(swa_pages, self.swa_capacity)
             or _exceeds(state_pages, self.state_capacity)
             or _exceeds(draft_pages, self.draft_capacity)
+            or _exceeds(ring_pages, self.ring_capacity)
         ):
             raise ValueError(
                 f"read {key!r} needs {pages} pages, {swa_pages} sliding-window "
-                f"pages, {state_pages} state rows and {draft_pages} draft pages, "
-                f"more than the pool holds ({self.capacity}, {self.swa_capacity}, "
-                f"{self.state_capacity} and {self.draft_capacity})"
+                f"pages, {state_pages} state rows, {draft_pages} draft pages and "
+                f"{ring_pages} ring pages, more than the pool holds ({self.capacity}, "
+                f"{self.swa_capacity}, {self.state_capacity}, {self.draft_capacity} "
+                f"and {self.ring_capacity})"
             )
         if self._waiting is not None and self._waiting != key:
             return False
@@ -115,11 +126,15 @@ class StagingAdmission:
                 draft_pages > 0
                 and self.draft_pages() + draft_pages > self.draft_capacity
             )
+            or (
+                ring_pages > 0
+                and self.ring_pages() + ring_pages > self.ring_capacity
+            )
         ):
             self._waiting = key
             return False
         self._waiting = None
-        self._in_flight[key] = (pages, swa_pages, state_pages, draft_pages)
+        self._in_flight[key] = (pages, swa_pages, state_pages, draft_pages, ring_pages)
         return True
 
     def release(self, key: Any) -> None:

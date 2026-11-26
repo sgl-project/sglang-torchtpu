@@ -60,6 +60,7 @@ from sglang_tpu.disaggregation.raiden.common import (
     DEFAULT_KV_PORT,
     DRAFT_PORT_OFFSET,
     PORTS_PER_RANK,
+    RING_PORT_OFFSET,
     STATE_PORT_OFFSET,
     SWA_PORT_OFFSET,
     RaidenKVCacheGroups,
@@ -211,6 +212,11 @@ class RaidenKVManager(
     _read_state_meta: Optional[Callable[[Sequence[int]], bytes]] = None
     _write_state_meta: Optional[Callable[[Sequence[int]], bytes]] = None
     state_raiden_endpoint: Optional[str] = None
+    # DSA raw-ring engine on the symmetric pull path: one open-pool ring page per request.
+    _ring_engine: Optional[Any] = None
+    _ring_kv_caches: Tuple[Any, ...] = ()
+    _ring_engine_max_blocks = 0
+    ring_raiden_endpoint: Optional[str] = None
 
     def __init__(
         self,
@@ -464,18 +470,36 @@ class RaidenKVManager(
         block/page, which matches the TPU fused KV pool layout
         ([num_blocks, page_size, ...]).
         """
-        self._kv_caches = list(kv_caches.full)
+        if not self._pipeline_enabled and any(kv_caches.full_ring):
+            self._kv_caches = [
+                buf for buf, r in zip(kv_caches.full, kv_caches.full_ring) if not r
+            ]
+            self._ring_kv_caches = tuple(
+                buf for buf, r in zip(kv_caches.full, kv_caches.full_ring) if r
+            )
+            non_ring_shards = [
+                s for s, r in zip(kv_caches.full_shards, kv_caches.full_ring) if not r
+            ]
+        else:
+            self._kv_caches = list(kv_caches.full)
+            self._ring_kv_caches = ()
+            non_ring_shards = list(kv_caches.full_shards)
         self._swa_kv_caches = list(kv_caches.swa)
         self._unified_swa_pool = kv_caches.unified_swa_pool
         self._draft_kv_caches = list(kv_caches.draft)
         self._draft_is_swa = kv_caches.draft_is_swa
         self._draft_swa_sidecar = kv_caches.draft_swa_sidecar
         self._seq_along_lane = kv_caches.seq_along_lane
-        self.kv_layout = (
+        base_layout = (
             UNIFIED_SWA_KV_LAYOUT
             if self._unified_swa_pool is not None
             else kv_layout_of(self._kv_caches)
         )
+        if not self._pipeline_enabled and any(s > 1 for s in non_ring_shards):
+            base_layout += f":shards={','.join(map(str, non_ring_shards))}"
+        if not self._pipeline_enabled and self._ring_kv_caches:
+            base_layout += ":ring=1"
+        self.kv_layout = base_layout
         if self._unified_swa_pool is not None:
             page_bytes = sum(int(buf[0].nbytes) for buf in self._kv_caches) or getattr(
                 self, "kv_item_lens_sum", 0
@@ -582,6 +606,10 @@ class RaidenKVManager(
             state_max_blocks = self._state_max_blocks
             engines.append((list(self._state_kv_caches), state_max_blocks))
             layers.append(len(self._state_kv_caches))
+        if self._ring_kv_caches:
+            ring_max_blocks = 1
+            engines.append((list(self._ring_kv_caches), ring_max_blocks))
+            layers.append(len(self._ring_kv_caches))
         self._bounded_staging = any(
             n < len(tensors) for (tensors, _), n in zip(engines, layers)
         )
@@ -601,6 +629,7 @@ class RaidenKVManager(
         swa_pool_pages = None
         state_pool_pages = None
         draft_pool_pages = None
+        ring_pool_pages = None
         logger.info(
             "RaidenKVManager rank%d engine up | endpoint=%s kv_tensors=%d "
             "max_blocks=%d num_slots=%d pool_pages=%d chunked=%d parallelism=%d",
@@ -649,6 +678,7 @@ class RaidenKVManager(
             draft_pool_pages = draft_num_slots * draft_max_blocks
         if self._state_kv_caches:
             state_num_slots, _ = sizes[size_idx]
+            size_idx += 1
             self.state_raiden_endpoint, self._state_engine = self._start_engine(
                 kv_caches=list(self._state_kv_caches),
                 port=self._control_port + STATE_PORT_OFFSET,
@@ -667,6 +697,27 @@ class RaidenKVManager(
                 state_num_slots,
                 state_pool_pages,
             )
+        if self._ring_kv_caches:
+            ring_num_slots, _ = sizes[size_idx]
+            size_idx += 1
+            self.ring_raiden_endpoint, self._ring_engine = self._start_engine(
+                kv_caches=list(self._ring_kv_caches),
+                port=self._control_port + RING_PORT_OFFSET,
+                max_blocks=ring_max_blocks,
+                num_slots=ring_num_slots,
+            )
+            self._ring_engine_max_blocks = ring_max_blocks
+            ring_pool_pages = ring_num_slots * ring_max_blocks
+            logger.info(
+                "RaidenKVManager rank%d ring engine up | endpoint=%s "
+                "layers=%d max_blocks=%d num_slots=%d pool_pages=%d",
+                self.attn_tp_rank,
+                self.ring_raiden_endpoint,
+                len(self._ring_kv_caches),
+                ring_max_blocks,
+                ring_num_slots,
+                ring_pool_pages,
+            )
         # Each engine's pool is handed out read by read, so the pages the
         # decode may hold in flight are the pages raiden reserved.
         self._pulling = StagingAdmission(
@@ -674,6 +725,7 @@ class RaidenKVManager(
             swa_pool_pages,
             state_pool_pages,
             draft_pool_pages,
+            ring_pool_pages,
         )
 
     def _start_engine(
@@ -897,36 +949,43 @@ class RaidenKVManager(
     def _draft_req_id(room: int) -> str:
         return f"draft:{room}"
 
+    @staticmethod
+    def _ring_req_id(room: int) -> str:
+        return f"ring:{room}"
+
     @classmethod
     def _room_of(cls, rid: str) -> Optional[int]:
         """The room of a whole ("<room>"), sliding-window ("swa:<room>"), GDN
-        state ("state:<room>"), draft ("draft:<room>") or chunk ("<room>#<k>")
-        transfer id, resharded or not; None for any other id."""
+        state ("state:<room>"), draft ("draft:<room>"), ring ("ring:<room>") or
+        chunk ("<room>#<k>") transfer id, resharded or not; None for any other id."""
         room = (
             cls._norm_req_id(rid)
             .removeprefix("swa:")
             .removeprefix("state:")
             .removeprefix("draft:")
+            .removeprefix("ring:")
         )
         room = room.partition("#")[0]
         return int(room) if room.isdecimal() else None
 
     def _is_room_transfer(self, key: str, room: int) -> bool:
-        """Whether key is a whole, sliding-window, state, draft or chunk id of room."""
+        """Whether key is a whole, sliding-window, state, draft, ring or chunk id of room."""
         return key in (
             str(room),
             self._swa_req_id(room),
             self._state_req_id(room),
             self._draft_req_id(room),
+            self._ring_req_id(room),
         ) or key.startswith(f"{room}#")
 
     def _side_reads_done(self, room: int, done: Set[str]) -> bool:
-        """Whether the room's sliding-window, state and draft reads, where their
-        engines exist, are in done."""
+        """Whether the room's sliding-window, state, draft and ring reads, where
+        their engines exist, are in done."""
         return (
             (self._swa_engine is None or self._swa_req_id(room) in done)
             and (self._state_engine is None or self._state_req_id(room) in done)
             and (self._draft_engine is None or self._draft_req_id(room) in done)
+            and (self._ring_engine is None or self._ring_req_id(room) in done)
         )
 
     @staticmethod
@@ -988,6 +1047,7 @@ class RaidenKVManager(
             ("swa", self._swa_engine),
             ("state", self._state_engine),
             ("draft", self._draft_engine),
+            ("ring", self._ring_engine),
         )
         if all(engine is None for _, engine in engines):
             return
@@ -1141,6 +1201,8 @@ class RaidenKVManager(
             rids.append(self._state_req_id(room))
         if self._draft_engine is not None:
             rids.append(self._draft_req_id(room))
+        if self._ring_engine is not None:
+            rids.append(self._ring_req_id(room))
         times = [self._send_done_at.get(rid) for rid in rids]
         return None if None in times else max(times)
 
@@ -1667,7 +1729,9 @@ class RaidenKVManager(
                     self._prefill.send_swa_blocks,
                     self._prefill.send_draft_swa_blocks,
                     self._prefill.send_state_rows,
+                    self._prefill.send_ring_blocks,
                     self._prefill.send_state_meta,
+                    self.req_to_decode_prefix_len,
                     self._prefill.send_aux,
                     self._prefill.decode_addr,
                     self._prefill.reshard_req,
@@ -1696,6 +1760,7 @@ class RaidenKVManager(
                     self._decode.local_swa_blocks,
                     self._decode.local_draft_swa_blocks,
                     self._decode.local_state_rows,
+                    self._decode.local_ring_blocks,
                     self._decode.decode_aux_index,
                     self._decode.remote_blocks,
                     self._decode.remote_swa_blocks,
@@ -1705,6 +1770,8 @@ class RaidenKVManager(
                     self._decode.remote_swa_endpoint,
                     self._decode.remote_draft_endpoint,
                     self._decode.remote_state_endpoint,
+                    self._decode.remote_ring_blocks,
+                    self._decode.remote_ring_endpoint,
                     self._decode.page_tags,
                     self._decode.reshard_meta,
                     self._decode.reshard_sources,

@@ -150,6 +150,8 @@ class RaidenReceiverMixin:
             self._decode.remote_draft_swa_blocks[room] = list(req.draft_swa_blocks)
             self._decode.remote_state_rows[room] = list(req.state_blocks)
             self._decode.remote_state_endpoint[room] = req.state_endpoint
+            self._decode.remote_ring_blocks[room] = list(req.ring_blocks)
+            self._decode.remote_ring_endpoint[room] = req.ring_endpoint
             if req.page_tags or req.swa_page_tags:
                 self._decode.page_tags[room] = (
                     req.page_tags,
@@ -271,12 +273,12 @@ class RaidenReceiverMixin:
                 prefix_len=decode_prefix_len,
             )
             return
-        if decode_prefix_len:
-            raise ValueError(
-                "A decode prefix (decode radix cache) needs the Raiden pool "
-                "transfer (SGLANG_RAIDEN_PIPELINE_TRANSFER)"
-            )
         if len(bootstrap_infos) != 1:
+            if decode_prefix_len:
+                raise ValueError(
+                    "A decode prefix (decode radix cache) with asymmetric TP needs "
+                    "the Raiden pool transfer (SGLANG_RAIDEN_PIPELINE_TRANSFER)"
+                )
             if self._state_engine is not None:
                 raise NotImplementedError(
                     "Raiden push resharding does not move GDN (linear-attention) "
@@ -326,11 +328,18 @@ class RaidenReceiverMixin:
             )
             self.update_status(room, KVPoll.WaitingForInput)
             return
+        if self._ring_engine is not None and raw_ring_page is None:
+            raise ValueError(
+                f"Raiden pull room {room} has a raw-ring engine but names no raw_ring_page"
+            )
         with self._state_lock:
             self._decode.local_blocks[room] = local_blocks
             self._decode.local_swa_blocks[room] = local_swa_blocks
             self._decode.local_draft_swa_blocks[room] = list(local_draft_swa_blocks)
             self._decode.local_state_rows[room] = list(local_state_rows)
+            self._decode.local_ring_blocks[room] = (
+                [raw_ring_page] if raw_ring_page is not None else []
+            )
             if aux_index is not None:
                 self._decode.decode_aux_index[room] = aux_index
             prefix_blocks: List[int] = []
@@ -350,6 +359,7 @@ class RaidenReceiverMixin:
             prefix_blocks=prefix_blocks,
             prefix_swa_blocks=prefix_swa_blocks,
             kv_offload=self.dram_offload_channel is not None,
+            decode_prefix_len=int(decode_prefix_len or 0),
         ).to_frames()
         for info in bootstrap_infos:
             endpoint = _tcp_endpoint(ip=info["rank_ip"], port=info["rank_port"])
@@ -391,6 +401,11 @@ class RaidenReceiverMixin:
             return None
         return self._draft_req_id(int(key))
 
+    def _paired_ring_read(self, key: str) -> Optional[str]:
+        if self._ring_engine is None or "#" in key:
+            return None
+        return self._ring_req_id(int(key))
+
     def _paired_reads(self, key: str) -> List[str]:
         return [
             rid
@@ -398,6 +413,7 @@ class RaidenReceiverMixin:
                 self._paired_swa_read(key),
                 self._paired_state_read(key),
                 self._paired_draft_read(key),
+                self._paired_ring_read(key),
             )
             if rid is not None
         ]
@@ -583,7 +599,7 @@ class RaidenReceiverMixin:
         previous read has settled. Chunks are taken in prefill order.
         """
         engine = self._ensure_engine()
-        if self._state_engine is not None:
+        if self._state_engine is not None or self._ring_engine is not None:
             with self._state_lock:
                 holds_nothing = (
                     room in self._decode.final_seen
@@ -615,11 +631,12 @@ class RaidenReceiverMixin:
                 # The decode holds the last len(local) pages; pages below that
                 # base were already here, or reserved for the first decode
                 # token, and are not pulled.
-                base = total - len(local)
+                base = max(0, total - len(local))
+                limit = base + len(local)
                 pairs = [
                     (blk, local[pg - base])
                     for pg, blk in zip(pages, blocks)
-                    if pg >= base
+                    if base <= pg < limit
                 ]
                 if closing and self._unified_swa_pool is not None:
                     remote_swa, local_swa = self._pair_blocks(
@@ -652,6 +669,7 @@ class RaidenReceiverMixin:
                 swa_cost = 0
                 state_cost = 0
                 draft_cost = 0
+                ring_cost = 0
                 remote_draft: List[int] = []
                 local_draft: List[int] = []
                 draft_endpoint = ""
@@ -713,6 +731,11 @@ class RaidenReceiverMixin:
                         room
                     )
                     state_cost = self._state_engine_max_blocks
+                if closing and self._ring_engine is not None:
+                    remote_ring, local_ring, ring_endpoint = self._ring_read_locked(
+                        room
+                    )
+                    ring_cost = self._ring_engine_max_blocks
                 if self._announcement_expired_locked(room, req_id):
                     return started
                 if not self._pulling.admit(
@@ -721,6 +744,7 @@ class RaidenReceiverMixin:
                     swa_cost,
                     state_pages=state_cost,
                     draft_pages=draft_cost,
+                    ring_pages=ring_cost,
                 ):
                     return started
                 if closing and self._draft_engine is not None and not local_draft:
@@ -748,6 +772,11 @@ class RaidenReceiverMixin:
                 if closing and self._state_engine is not None
                 else None
             )
+            ring_rid = (
+                self._ring_req_id(room)
+                if closing and self._ring_engine is not None
+                else None
+            )
             if not self._start_read_or_fail(
                 room=room,
                 engine=engine,
@@ -756,7 +785,7 @@ class RaidenReceiverMixin:
                 endpoint=endpoint,
                 remote=remote_slice,
                 local=local_slice,
-                unissued=_present_ids(swa_rid, draft_rid, state_rid),
+                unissued=_present_ids(swa_rid, draft_rid, state_rid, ring_rid),
             ):
                 return False
             if swa_rid is not None and not self._start_read_or_fail(
@@ -767,7 +796,7 @@ class RaidenReceiverMixin:
                 endpoint=swa_endpoint,
                 remote=remote_swa,
                 local=local_swa,
-                unissued=_present_ids(draft_rid, state_rid),
+                unissued=_present_ids(draft_rid, state_rid, ring_rid),
             ):
                 return False
             if draft_rid is not None and not self._start_read_or_fail(
@@ -778,7 +807,7 @@ class RaidenReceiverMixin:
                 endpoint=draft_endpoint,
                 remote=remote_draft,
                 local=local_draft,
-                unissued=_present_ids(state_rid),
+                unissued=_present_ids(state_rid, ring_rid),
             ):
                 return False
             if state_rid is not None and not self._start_read_or_fail(
@@ -789,6 +818,17 @@ class RaidenReceiverMixin:
                 endpoint=state_endpoint,
                 remote=remote_state,
                 local=local_state,
+                unissued=_present_ids(ring_rid),
+            ):
+                return False
+            if ring_rid is not None and not self._start_read_or_fail(
+                room=room,
+                engine=self._ring_engine,
+                req_id=ring_rid,
+                uuid=room,
+                endpoint=ring_endpoint,
+                remote=remote_ring,
+                local=local_ring,
             ):
                 return False
         self._reject_oversized_pull(room, *oversized)
@@ -811,6 +851,10 @@ class RaidenReceiverMixin:
                 or (
                     self._state_engine is not None
                     and room not in self._decode.remote_state_endpoint
+                )
+                or (
+                    self._ring_engine is not None
+                    and room not in self._decode.remote_ring_endpoint
                 )
             ):
                 return False
@@ -858,8 +902,8 @@ class RaidenReceiverMixin:
                     self._completed_recv.add(self._swa_req_id(room))
                 if self._draft_engine is not None:
                     self._completed_recv.add(self._draft_req_id(room))
-            if self._state_engine is not None:
-                # GDN state cannot be rebuilt from cached KV.
+            if self._state_engine is not None or self._ring_engine is not None:
+                # GDN state and open-pool raw ring rows cannot be rebuilt from cached KV.
                 return self._start_state_only_pull(room)
             return True
         engine = self._ensure_engine()
@@ -907,6 +951,7 @@ class RaidenReceiverMixin:
                     draft_pages, self._draft_engine_max_blocks
                 )
         state_cost = 0
+        ring_cost = 0
         with self._state_lock:
             if str(room) in self._pulling:
                 return True
@@ -919,12 +964,18 @@ class RaidenReceiverMixin:
                     room
                 )
                 state_cost = self._state_engine_max_blocks
+            if self._ring_engine is not None:
+                remote_ring, local_ring, ring_endpoint = self._ring_read_locked(
+                    room
+                )
+                ring_cost = self._ring_engine_max_blocks
             if not self._pulling.admit(
                 str(room),
                 cost,
                 swa_cost,
                 state_pages=state_cost,
                 draft_pages=draft_cost,
+                ring_pages=ring_cost,
             ):
                 return False
             if self._draft_engine is not None and not local_draft:
@@ -939,6 +990,7 @@ class RaidenReceiverMixin:
             else None
         )
         state_rid = self._state_req_id(room) if self._state_engine is not None else None
+        ring_rid = self._ring_req_id(room) if self._ring_engine is not None else None
         if not self._start_read_or_fail(
             room=room,
             engine=engine,
@@ -947,7 +999,7 @@ class RaidenReceiverMixin:
             endpoint=endpoint,
             remote=remote,
             local=local,
-            unissued=_present_ids(swa_rid, draft_rid, state_rid),
+            unissued=_present_ids(swa_rid, draft_rid, state_rid, ring_rid),
         ):
             return False
         if swa_rid is not None and not self._start_read_or_fail(
@@ -958,7 +1010,7 @@ class RaidenReceiverMixin:
             endpoint=swa_endpoint,
             remote=remote_swa,
             local=local_swa,
-            unissued=_present_ids(draft_rid, state_rid),
+            unissued=_present_ids(draft_rid, state_rid, ring_rid),
         ):
             return False
         if draft_rid is not None and not self._start_read_or_fail(
@@ -969,7 +1021,7 @@ class RaidenReceiverMixin:
             endpoint=draft_endpoint,
             remote=remote_draft,
             local=local_draft,
-            unissued=_present_ids(state_rid),
+            unissued=_present_ids(state_rid, ring_rid),
         ):
             return False
         if state_rid is not None and not self._start_read_or_fail(
@@ -980,6 +1032,17 @@ class RaidenReceiverMixin:
             endpoint=state_endpoint,
             remote=remote_state,
             local=local_state,
+            unissued=_present_ids(ring_rid),
+        ):
+            return False
+        if ring_rid is not None and not self._start_read_or_fail(
+            room=room,
+            engine=self._ring_engine,
+            req_id=ring_rid,
+            uuid=room,
+            endpoint=ring_endpoint,
+            remote=remote_ring,
+            local=local_ring,
         ):
             return False
         return True
@@ -996,39 +1059,83 @@ class RaidenReceiverMixin:
             )
         return remote, local, self._decode.remote_state_endpoint.get(room, "")
 
+    def _ring_read_locked(self, room: int) -> Tuple[List[int], List[int], str]:
+        """Remote pages, local pages and endpoint of the room's raw-ring read."""
+        remote = list(self._decode.remote_ring_blocks.get(room, []))
+        local = list(self._decode.local_ring_blocks.get(room, []))
+        expected = self._ring_engine_max_blocks
+        if len(remote) != expected or len(local) != expected:
+            raise RuntimeError(
+                f"Raiden ring read of room {room} needs {expected} page(s) per side, "
+                f"got remote={remote} local={local}"
+            )
+        return remote, local, self._decode.remote_ring_endpoint.get(room, "")
+
     def _start_state_only_pull(self, room: int) -> bool:
-        """Pull only the GDN state row of a room whose KV the decode already
-        holds; the read is admitted under the room's id like a whole read."""
-        state_rid = self._state_req_id(room)
+        """Pull only the side engines (GDN state and/or DSA raw ring) of a room
+        whose paged KV the decode already holds."""
+        state_rid = self._state_req_id(room) if self._state_engine is not None else None
+        ring_rid = self._ring_req_id(room) if self._ring_engine is not None else None
+        side_rids = _present_ids(state_rid, ring_rid)
+        if not side_rids:
+            return True
         with self._state_lock:
-            if (
-                str(room) in self._pulling
-                or state_rid in self._completed_recv
-                or state_rid in self._native_failed
+            if str(room) in self._pulling or all(
+                rid in self._completed_recv or rid in self._native_failed
+                for rid in side_rids
             ):
                 return True
             if (
                 room in self._aborted
                 or self._is_failed_locked(room)
-                or room not in self._decode.remote_state_endpoint
+                or (
+                    self._state_engine is not None
+                    and room not in self._decode.remote_state_endpoint
+                )
+                or (
+                    self._ring_engine is not None
+                    and room not in self._decode.remote_ring_endpoint
+                )
                 or self._announcement_expired_locked(room, str(room))
             ):
                 return False
-            remote, local, endpoint = self._state_read_locked(room)
+            state_cost = 0
+            ring_cost = 0
+            if self._state_engine is not None:
+                remote_state, local_state, state_endpoint = self._state_read_locked(
+                    room
+                )
+                state_cost = self._state_engine_max_blocks
+            if self._ring_engine is not None:
+                remote_ring, local_ring, ring_endpoint = self._ring_read_locked(room)
+                ring_cost = self._ring_engine_max_blocks
             if not self._pulling.admit(
-                str(room), 0, state_pages=self._state_engine_max_blocks
+                str(room), 0, state_pages=state_cost, ring_pages=ring_cost
             ):
                 return False
             self.update_status(room, KVPoll.Transferring)
-        return self._start_read_or_fail(
+        if state_rid is not None and not self._start_read_or_fail(
             room=room,
             engine=self._state_engine,
             req_id=state_rid,
             uuid=room,
-            endpoint=endpoint,
-            remote=remote,
-            local=local,
-        )
+            endpoint=state_endpoint,
+            remote=remote_state,
+            local=local_state,
+            unissued=_present_ids(ring_rid),
+        ):
+            return False
+        if ring_rid is not None and not self._start_read_or_fail(
+            room=room,
+            engine=self._ring_engine,
+            req_id=ring_rid,
+            uuid=room,
+            endpoint=ring_endpoint,
+            remote=remote_ring,
+            local=local_ring,
+        ):
+            return False
+        return True
 
     # ----- asymmetric-TP resharding (producer-push) -------------------------
     #

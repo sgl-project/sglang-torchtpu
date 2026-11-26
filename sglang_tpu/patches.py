@@ -989,10 +989,7 @@ def _patch_raiden_raw_ring_page() -> None:
     Upstream PR or issue: none.
     Remove when: the receiver gets the request slot from core.
     """
-    if not (
-        envs.SGLANG_TPU_DSA_KPOOL_RAW_RING.get()
-        and envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
-    ):
+    if not envs.SGLANG_TPU_DSA_KPOOL_RAW_RING.get():
         return
     from sglang_tpu.disaggregation.raiden import raw_ring_hooks
 

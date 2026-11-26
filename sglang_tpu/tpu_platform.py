@@ -767,14 +767,17 @@ def _validate_mla_kv_shards(cfg, hf_config) -> None:
         )
     # A decode over the Raiden pipeline transfer takes its share of each page
     # (pool_spans.fanout_spans); a split prefill would hand on part pages.
-    pipeline_decode = (
-        cfg.disaggregation_mode == "decode"
+    raiden_pd = (
+        cfg.disaggregation_mode in ("prefill", "decode")
         and cfg.disaggregation_transfer_backend == "raiden"
-        and tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+        and (
+            not tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+            or cfg.disaggregation_mode == "decode"
+        )
     )
     refused = {
-        "--disaggregation-mode (other than a decode with SGLANG_RAIDEN_PIPELINE_TRANSFER)": (
-            cfg.disaggregation_mode != "null" and not pipeline_decode
+        "--disaggregation-mode (other than Raiden symmetric P/D or pipeline decode)": (
+            cfg.disaggregation_mode != "null" and not raiden_pd
         ),
         "--enable-prefill-cp": cfg.enable_prefill_cp,
         # Its context-parallel DSA spans every rank, and it gathers 16-token blocks.
@@ -805,15 +808,17 @@ def _validate_kpool_raw_ring(cfg) -> None:
     # The Raiden pool transfer lands a decode request's open pool in its ring
     # (pool_spans.last_page_spans); other transfers move pages only.
     if cfg.disaggregation_mode != "null" and not (
-        cfg.disaggregation_mode == "decode"
+        cfg.disaggregation_mode in ("prefill", "decode")
         and cfg.disaggregation_transfer_backend == "raiden"
-        and tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+        and (
+            not tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+            or cfg.disaggregation_mode == "decode"
+        )
     ):
         raise ValueError(
             "SGLANG_TPU_DSA_KPOOL_RAW_RING does not support --disaggregation-mode "
-            f"{cfg.disaggregation_mode!r} except a decode with "
-            "SGLANG_RAIDEN_PIPELINE_TRANSFER: a P/D transfer moves pages, and "
-            "the ring's raw rows are not paged."
+            f"{cfg.disaggregation_mode!r} with transfer backend "
+            f"{cfg.disaggregation_transfer_backend!r} (pipeline transfer={tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()})."
         )
     if cfg.enable_prefill_cp:
         raise ValueError(
