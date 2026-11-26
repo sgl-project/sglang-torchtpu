@@ -774,6 +774,10 @@ class TpuEnvs:
     # of the [chunk, rows] 0/1 matmul (quadratic in the chunk); raises rather than fall back.
     # 2 = take that path at every chunk (checks).
     SGLANG_TPU_FUSED_RS_COMBINE_TILED = EnvInt(0)
+    # Expert-TP fused-RS scatter combine: top-k weights as SMEM scalars applied in the
+    # scatter-add loop (load-bound, VALU slack) instead of a [rows, 128] f32 broadcast
+    # multiplied in the VALU-bound norm pass; same ops in the same order (bit-identical).
+    SGLANG_TPU_FUSED_RS_COMBINE_W_SCATTER = EnvBool(False)
     # Batched RPA: run target-verify rows (speculative_num_draft_tokens per request) as MIXED
     # with a q block of that width; the prefill block search otherwise pads each request's
     # rows to a ~2048-row block (16 x 8 rows at 150K context: 42 -> 2.2 ms per layer).
