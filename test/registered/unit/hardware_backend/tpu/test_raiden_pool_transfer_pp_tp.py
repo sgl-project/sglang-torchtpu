@@ -606,7 +606,8 @@ def test_only_a_pipeline_transfer_decode_keeps_a_raw_ring():
             _validate_kpool_raw_ring(cfg("decode"))
             with pytest.raises(ValueError, match="--disaggregation-mode 'prefill'"):
                 _validate_kpool_raw_ring(cfg("prefill"))
-        with pytest.raises(ValueError, match="--disaggregation-mode 'decode'"):
+        with tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.override(False):
+            _validate_kpool_raw_ring(cfg("prefill"))
             _validate_kpool_raw_ring(cfg("decode"))
 
 

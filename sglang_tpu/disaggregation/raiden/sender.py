@@ -129,6 +129,7 @@ class RaidenSenderMixin:
                 self._prefill.decode_addr[room] = (decode_ip, decode_port)
                 self._prefill.decode_pages[room] = decode_pages
                 self._prefill.decode_swa_pages[room] = decode_swa_pages
+                self.req_to_decode_prefix_len[room] = req.decode_prefix_len
                 if self.dram_offload_channel is not None:
                     self.dram_offload_channel.accept_prefix_offer_locked(
                         room, req.prefix_blocks, req.prefix_swa_blocks
@@ -257,6 +258,7 @@ class RaidenSenderMixin:
         swa_block_ids: Optional[List[int]] = None,
         state_block_ids: Optional[List[int]] = None,
         draft_swa_block_ids: Optional[List[int]] = None,
+        ring_block_ids: Optional[List[int]] = None,
     ) -> Optional[int]:
         """Records a chunk's pages and returns its start index in the request.
 
@@ -282,6 +284,8 @@ class RaidenSenderMixin:
                     )
                 if state_block_ids is not None:
                     self._prefill.send_state_rows[room] = list(state_block_ids)
+                if ring_block_ids is not None:
+                    self._prefill.send_ring_blocks[room] = list(ring_block_ids)
                 return start
             block, first, second = repeated
             reason = (
@@ -681,6 +685,10 @@ class RaidenSenderMixin:
                     and room not in self._prefill.send_state_rows
                 )
                 or (
+                    self._ring_engine is not None
+                    and room not in self._prefill.send_ring_blocks
+                )
+                or (
                     self._draft_engine is not None
                     and self._draft_is_swa
                     and room not in self._prefill.send_draft_swa_blocks
@@ -691,6 +699,7 @@ class RaidenSenderMixin:
             swa_blocks = list(self._prefill.send_swa_blocks.get(room, []))
             draft_swa_blocks = list(self._prefill.send_draft_swa_blocks.get(room, []))
             state_rows = list(self._prefill.send_state_rows.get(room, []))
+            ring_blocks = list(self._prefill.send_ring_blocks.get(room, []))
             blocks = list(self._prefill.send_blocks[room])
             addr = self._prefill.decode_addr[room]
             aux_blob = self._prefill.send_aux.get(room, b"")
@@ -733,6 +742,14 @@ class RaidenSenderMixin:
                     room,
                     state_rows,
                 )
+            if self._ring_engine is not None:
+                self._register_sender_read(
+                    room,
+                    self._ring_engine,
+                    self._ring_req_id(room),
+                    room,
+                    ring_blocks,
+                )
             if self._swa_engine is not None and swa_read_blocks:
                 self._register_sender_read(
                     room,
@@ -772,6 +789,8 @@ class RaidenSenderMixin:
                 kv_layout=self.kv_layout,
                 draft_endpoint=self.draft_raiden_endpoint or "",
                 draft_swa_blocks=draft_swa_blocks,
+                ring_blocks=ring_blocks,
+                ring_endpoint=self.ring_raiden_endpoint or "",
                 **page_tag_fields(blocks, swa_blocks),
             ).to_frames()
             try:
@@ -1423,6 +1442,7 @@ class RaidenKVSender(CommonKVSender):
         )
         self._last_chunk = False
         self._started = False
+        self.raw_ring_page: Optional[int] = None
         self._transfer_start_time: Optional[float] = None
         # Raiden's finish time for this room (perf_counter seconds), set on Success.
         self.transfer_finish_time: Optional[float] = None
@@ -1487,12 +1507,18 @@ class RaidenKVSender(CommonKVSender):
             else None
         )
         blocks = [int(x) for x in kv_indices]
+        ring_blocks = (
+            [self.raw_ring_page]
+            if self._last_chunk and self.raw_ring_page is not None
+            else None
+        )
         start = self.kv_mgr.append_send_blocks(
             self.bootstrap_room,
             blocks,
             swa_block_ids=swa_blocks,
             state_block_ids=state_rows,
             draft_swa_block_ids=draft_swa_blocks,
+            ring_block_ids=ring_blocks,
         )
         if start is None:
             return  # aborted while this chunk was being computed

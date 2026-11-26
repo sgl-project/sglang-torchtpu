@@ -1,42 +1,45 @@
-"""GLM-5.3-Flash AgentX P/D, P: PP8 -> D: TP8 on a split cache, at one
-concurrency (AGENTX_PROFILE: 1, 8, 16 or 32 lanes; default 32).
-
-The decode runs agentx.py's profile for that concurrency (running requests,
-decode buckets, MTP steps and their schedule, kernels) without its prefix
-cache and host tier, which a P/D decode does not keep. Its cache is split
-eight ways with the index-key split at every concurrency, the layout the pool
-transfer was validated with (pd_pp8_tp8_split.py), and has no raw ring, which
-needs a newer tpu-sync. The prefill is pd_pp8_tp8.py's PP8 at 1M context with
-the prefix-cache settings of the AgentX recipes (a KDA checkpoint at every
-prefill chunk, none during decode); the AgentX recipe turns on the radix cache
-and the host tier.
-"""
+"""GLM-5.3-Flash AgentX P/D, P: PP8 -> D: TP8 on a split cache + raw ring + decode radix cache."""
 
 import os
 from copy import deepcopy
 
 from benchmark.tpu.recipe.configs.glm_5_3_flash import pd_pp8_tp8_split
-from benchmark.tpu.recipe.configs.glm_5_3_flash.agentx import config_for
+from benchmark.tpu.recipe.configs.glm_5_3_flash.agentx import (
+    CONTEXT_LENGTH,
+    PROFILES,
+    config_for,
+)
 
 CONCURRENCY = int(os.environ.get("AGENTX_PROFILE") or 32)
+DECODE_RADIX = os.environ.get("DECODE_RADIX_CACHE", "1").lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 
 GROUP = deepcopy(pd_pp8_tp8_split.GROUP)
 PREFILL_CONFIG = deepcopy(pd_pp8_tp8_split.PREFILL_CONFIG)
 DECODE_CONFIG = deepcopy(pd_pp8_tp8_split.DECODE_CONFIG)
 
-_agentx = config_for(CONCURRENCY)
+_profile_key = CONCURRENCY if CONCURRENCY in PROFILES else max(k for k in PROFILES if k <= CONCURRENCY)
+_agentx = config_for(_profile_key)
 _args, _env = _agentx["server_args"], _agentx["runtime_env"]
-CONTEXT_LENGTH = _args["context_length"]
 
-# Decode: the profile's scheduling, compile grid, MTP and kernels.
+_decode_running = max(_args["max_running_requests"], min(CONCURRENCY, 64))
+if _decode_running <= 20:
+    _compile_bs = list(range(1, _decode_running + 1))
+else:
+    _tail = [b for b in range(24, _decode_running + 1, 4)]
+    if not _tail or _tail[-1] != _decode_running:
+        _tail.append(_decode_running)
+    _compile_bs = [*range(1, 21), *_tail]
+
 DECODE_CONFIG["server_args"].update(
     {
         key: _args[key]
         for key in (
             "context_length",
-            "max_running_requests",
-            "torch_compile_max_bs",
-            "tpu_compile_bs",
             "tpu_compile_tokens",
             "chunked_prefill_size",
             "max_prefill_tokens",
@@ -49,10 +52,15 @@ DECODE_CONFIG["server_args"].update(
         )
     }
 )
-# Only some profiles pin the decode-time KDA checkpoint interval.
-if "mamba_track_interval" in _args:
-    DECODE_CONFIG["server_args"]["mamba_track_interval"] = _args["mamba_track_interval"]
-# The profile's kernels and MTP schedule, on the validated split cache.
+DECODE_CONFIG["server_args"].update(
+    {
+        "max_running_requests": _decode_running,
+        "torch_compile_max_bs": _decode_running,
+        "tpu_compile_bs": _compile_bs,
+        "mamba_track_interval": CONTEXT_LENGTH,
+        "max_mamba_cache_size": max(512, _decode_running * 8),
+    }
+)
 _split_env = pd_pp8_tp8_split.DECODE_CONFIG["runtime_env"]
 _layout = (
     "LIBTPU_INIT_ARGS",
@@ -65,22 +73,27 @@ DECODE_CONFIG["runtime_env"].update(
     {
         key: value
         for key, value in _env.items()
-        if key
-        not in (
-            *_layout,
-            "SGLANG_TPU_HICACHE_STATE_RATIO",
-            "SGLANG_TPU_DSA_KPOOL_RAW_RING",
-        )
+        if key not in (*_layout, "SGLANG_TPU_HICACHE_STATE_RATIO")
     }
 )
 assert all(DECODE_CONFIG["runtime_env"][key] == _split_env[key] for key in _layout)
 
-# Prefill: PP8 at the profile's context, with the AgentX prefix-cache settings.
+if DECODE_RADIX:
+    DECODE_CONFIG["server_args"].pop("disable_radix_cache", None)
+    DECODE_CONFIG["server_args"].update(
+        {
+            "mamba_radix_cache_strategy": "extra_buffer",
+            "disaggregation_decode_enable_radix_cache": True,
+            "enable_cache_report": True,
+        }
+    )
+    DECODE_CONFIG["runtime_env"]["SGLANG_PD_DECODE_KV_ONLY_CHECKPOINT"] = "1"
+
 PREFILL_CONFIG["server_args"]["context_length"] = CONTEXT_LENGTH
 PREFILL_CONFIG["server_args"].update(
     {
         "hybrid_cache_checkpoints_level": 3,
-        # No KDA checkpoints during decode: a prefill engine never reuses them.
         "mamba_track_interval": CONTEXT_LENGTH,
+        "max_mamba_cache_size": 1600,
     }
 )

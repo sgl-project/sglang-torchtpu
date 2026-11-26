@@ -53,11 +53,12 @@ logger = logging.getLogger("sglang_tpu.disaggregation.raiden.conn")
 # pieces of this size keep the overlap while costing a few reads per request.
 CHUNK_ANNOUNCE_TOKENS = 8192
 
-# Ports each rank reserves: control+data for full, SWA, state, and unified draft.
-PORTS_PER_RANK = 8
+# Ports each rank reserves: control+data for full, SWA, state, unified draft, and raw ring.
+PORTS_PER_RANK = 10
 SWA_PORT_OFFSET = 2
 STATE_PORT_OFFSET = 4
 DRAFT_PORT_OFFSET = 6
+RING_PORT_OFFSET = 8
 
 # Base of the per-rank control ports (`base + 8*local_rank`). Not 30000: that
 # puts rank 0 on the default HTTP serving port, and the engine wins the bind --
