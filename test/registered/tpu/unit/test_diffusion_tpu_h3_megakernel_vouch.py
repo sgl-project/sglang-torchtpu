@@ -64,20 +64,22 @@ if _HERE not in sys.path:
 try:
     import jax
     import jax.numpy as jnp
-
-    # The kernel tests' small model, request and tiling.
-    import test_diffusion_tpu_h3_megakernel_kernel as kt
     from jax import lax
     from jax.experimental.pallas import tpu as pltpu
     from jax.sharding import PartitionSpec as P
 
+    _HAS_JAX = True
+except ImportError:  # pragma: no cover - depends on JAX availability
+    _HAS_JAX = False
+
+if _HAS_JAX:
+    # Outside the guard: an error in the kernel package fails the tests.
+    # The kernel tests' small model, request and tiling.
+    import test_diffusion_tpu_h3_megakernel_kernel as kt
+
     from sglang_tpu.multimodal_gen.h3_megakernel import kernel as mk
     from sglang_tpu.multimodal_gen.h3_megakernel import op
     from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
-
-    _HAS_JAX = kt._HAS_JAX
-except Exception:  # pragma: no cover - depends on JAX availability
-    _HAS_JAX = False
 
 _SKIP = "Requires JAX with Pallas TPU interpret mode"
 

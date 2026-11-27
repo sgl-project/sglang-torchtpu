@@ -51,13 +51,15 @@ try:
     from jax.experimental.pallas import tpu as pltpu
     from jax.sharding import PartitionSpec as P
 
+    _HAS_JAX = True
+except ImportError:  # pragma: no cover - depends on JAX availability
+    _HAS_JAX = False
+
+if _HAS_JAX:
+    # Outside the guard: an error in the kernel package fails the tests.
     from sglang_tpu.multimodal_gen.h3_megakernel import kernel as mk
     from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
     from sglang_tpu.multimodal_gen.h3_megakernel import tiling as tl
-
-    _HAS_JAX = True
-except Exception:  # pragma: no cover - depends on JAX availability
-    _HAS_JAX = False
 
 try:
     import torch

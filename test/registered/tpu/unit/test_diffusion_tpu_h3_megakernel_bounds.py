@@ -39,12 +39,14 @@ try:
     import jax
     import jax.numpy as jnp
 
+    _HAS_JAX = True
+except ImportError:  # pragma: no cover - depends on JAX availability
+    _HAS_JAX = False
+
+if _HAS_JAX:
+    # Outside the guard: an error in the kernel package fails the tests.
     from sglang_tpu.multimodal_gen.h3_megakernel import kernel as mk
     from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
-
-    _HAS_JAX = True
-except Exception:  # pragma: no cover - depends on JAX availability
-    _HAS_JAX = False
 
 try:
     import torch
