@@ -1260,6 +1260,21 @@ class TestKernelInterpretMultiDevice(CustomTestCase):
         self.assertFalse(self.results[2]["races"])
         _same_bits(self, self.results[2]["got"], self.results[1]["got"])
 
+    def test_four_devices_match_one_device(self):
+        """Ulysses 4 (8 heads, two a device: every owner but one parks a head in
+        ``kv_mine``, a slot a peer, for phase B): the one-device output of the same
+        rows bit for bit."""
+        case = dict(layers=1, devices=4, heads=8, rows=128, text_len=64)
+        four, one = _on_devices(
+            4,
+            [
+                dict(mesh=[4], case=case, keys=(64,) * 4),
+                dict(mesh=1, case={**case, "devices": 1, "rows": 512}, keys=(64,)),
+            ],
+        )
+        self.assertFalse(four["races"])
+        _same_bits(self, four["got"], one["got"])
+
     def test_cfg_sp_mesh_through_op(self):
         """``op.sharded_stack`` over a 2 x 2 ("cfg", "sp") mesh, a different prompt
         a CFG group (40 real text rows: 64 keys; 100: 128): each group's rows are

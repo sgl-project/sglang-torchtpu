@@ -321,6 +321,11 @@ def _kernel(
     def device(index):
         return {axis: index}
 
+    def peer_slot(o):
+        """Peer ``o``'s slot of ``kv_mine``: the peers after me in ring order (my
+        own heads never park)."""
+        return jnp.maximum((o - me) % P - 1, 0)
+
     def scope(name, level=1):
         """An xprof trace region (``trace >= level``), else nothing."""
         import contextlib
@@ -400,7 +405,9 @@ def _kernel(
             local = copy(src, dst, sem2.at[1])
             park = copy(
                 src,
-                kv_mine.at[which, owner, jnp.maximum(lh - 1, 0), pl.ds(r0, TA)],
+                kv_mine.at[
+                    which, peer_slot(owner), jnp.maximum(lh - 1, 0), pl.ds(r0, TA)
+                ],
                 sem2.at[1],
             )
             remote = pltpu.make_async_remote_copy(
@@ -702,7 +709,7 @@ def _kernel(
             """Head ``lh_next``'s q, k, v of my rows from ``kv_mine`` to every peer."""
             for o in range(P):
                 for which in range(3):
-                    src = kv_mine.at[which, o, lh_next - 1]
+                    src = kv_mine.at[which, peer_slot(o), lh_next - 1]
                     dst = kv_buf.at[
                         parity, which, lh_next, pl.ds(pl.multiple_of(me * R, R), R)
                     ]
@@ -1622,9 +1629,10 @@ def stack(
             jax.ShapeDtypeStruct((R, H), BF16),
             jax.ShapeDtypeStruct((2, 3, LH, S, cfg.head_dim), BF16),
             jax.ShapeDtypeStruct((2, cfg.heads, R, cfg.head_dim), BF16),
+            # kv_mine: the bulk exchange's parked heads (P > 1), a slot a peer
             jax.ShapeDtypeStruct(
-                (3, P, max(LH - 1, 1), R, cfg.head_dim), BF16
-            ),  # kv_mine
+                (3, P - 1, LH - 1, R, cfg.head_dim) if P > 1 else (8, 128), BF16
+            ),
             jax.ShapeDtypeStruct((R, H), BF16),  # n3 (C -> C2)
             jax.ShapeDtypeStruct(
                 (2, P, 8, 128), F32

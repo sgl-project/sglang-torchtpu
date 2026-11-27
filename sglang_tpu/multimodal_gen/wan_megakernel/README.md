@@ -90,14 +90,14 @@ interpret mode on CPU (DMAs, semaphores and remote copies simulated, races detec
 semaphore left non-zero at kernel exit fails the test) against `reference` and against
 itself:
 
-- `reference` is checked against sglang's own `WanTransformerBlock`s (a tiny model on CPU,
-  through `pack.pack_blocks`), its GELU against torch's tanh GELU, and `pack.cross_kv` and
-  `pack.modulation` against the blocks' modules.
-- One and two devices, and a 2 x 2 `("cfg", "sp")` mesh through `op.sharded_stack`; every
-  softmax variant and the row-sum floor's reruns; each layout option against the default
-  layout bit for bit, alone and together, on one and two devices; padding of 0, 6 and more
-  than a key tile; real rows independent of the padding rows' contents under each softmax
-  variant.
+- `reference`, `pack` and the kernel are checked against sglang's own `WanTransformerBlock`s
+  (a tiny model on CPU) within the bf16 rounding floor, both GELUs against torch's tanh GELU,
+  and `pack.cross_kv` and `pack.modulation` bit for bit against the blocks' modules.
+- One, two and four devices (bit for bit against one device), and a 2 x 2 `("cfg", "sp")`
+  mesh through `op.sharded_stack` (each CFG group against its own two-device run); every
+  softmax variant and the row-sum floor's reruns; each layout option against the default layout bit for bit, alone and together,
+  on one and two devices; padding of 0, 6 and more than a key tile; real rows independent of
+  the padding rows' contents under each softmax variant.
 - Cross-attention over a padded prompt's distinct keys (64 to 256 keys of 512, a different
   count on each device), `pack.cross_keys`' counts and weights, `pack` against the reference
   layout, the tilings `for_tokens` picks, and the op's name and partition specs.
