@@ -11,10 +11,11 @@ Runtime patch, tracked debt:
   (``sglang_tpu.multimodal_gen.hooks``) registers this module's hooks with
   the HookRegistry. AFTER ``MiniMaxH3DiTModel.post_load_weights``,
   :func:`pack_after_load` decides, identically on every rank, whether the
-  kernel can run (:func:`unsupported_reason`). If it can,
-  the op is registered, the blocks' projections are packed into the kernel's
-  layout (originals freed, staged through host memory) and ``model.blocks``
-  becomes ``ModuleList([H3MegakernelStack])``, the seam Cache-DiT also uses:
+  kernel can run (:func:`unsupported_reason`, with the options read once,
+  :func:`read_options`). If it can, the op is registered, the blocks'
+  projections are packed into the kernel's layout (originals freed, staged
+  through host memory) and ``model.blocks`` becomes
+  ``ModuleList([H3MegakernelStack])``, the seam Cache-DiT also uses:
   sglang's own forward then calls the stack once a step with the block
   keyword arguments. The stack builds the AdaLN tables from each block's
   resident ``adaln_proj`` on every call, the one-hot and RoPE tables from
@@ -22,34 +23,36 @@ Runtime patch, tracked debt:
   ``cu_seqlens`` on device (one program for every prompt length of a padded
   row count). AROUND ``packed_sequence.minimax_h3_padded_seq_len``,
   :func:`pad_to_kernel_rows` pads the packed sequence to a row count the
-  kernel tiles well (``tiling.padded_rows``).
-  With ``SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE=1`` the host bounds
-  also pick a static loop structure (``kernel.stack``'s
-  ``static_structure``): one program per padded row count and loop
-  structure, the generic walk at other row counts.
-  Otherwise sglang's blocks run unchanged. Packed models refuse weight
-  updates and LoRA (BEFORE ``validate_weight_update_source``,
-  ``validate_lora_layers`` and ``LoRAPipeline._reject_lora_on_packed_weights``)
-  and Cache-DiT, Spectrum and TeaCache (AROUND
-  ``MiniMaxH3DenoisingStage._run_full_loop``, :func:`run_request`). With
-  ``SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH=1`` the op is the vouched variant
-  (``op.local_vouched_stack``): each step after a request's first also
-  tries at a fixed max the heads the request's previous step's peaks vouch
-  for and checks its own peaks on device, recomputing the step with the
-  proven layers only if a tried head left the bound. Those heads live on
-  the stack from the start to the end of one request's denoise loop. With
-  both options the vouched op also takes the static structure and both its
-  attempts run the structured program. With
-  ``SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN=1`` on every rank, each rank
-  keeps the ``adaln_proj`` of a contiguous share of the blocks (the other
-  blocks' weights are freed before packing); each call projects its share's
-  tables and one all-gather over the sequence-parallel group (every rank)
-  puts all of them in block order: the replicated path's tables bit for bit
-  for an AdaLN input that is the same on every rank (checked on the device
-  at startup, on a fixed input). The kernel lever flags
-  (SGLANG_TPU_OPT_H3_MEGAKERNEL_LEAN_CUT, _SPLIT_ITEMS, _EPILOGUE_CHUNKS,
-  _WIDE_KV, _WIDE_KV_ONLINE) shape the structured calls at
-  ``op.LEVER_SHAPES``' row counts.
+  kernel tiles well (``tiling.padded_rows``). Otherwise sglang's blocks run
+  unchanged, and the hooks pass every call through. Packed models refuse
+  weight updates and LoRA (BEFORE ``validate_weight_update_source``,
+  ``validate_lora_layers`` and ``LoRAPipeline._reject_lora_on_packed_weights``),
+  Cache-DiT where it mounts (BEFORE ``DenoisingStage._maybe_enable_cache_dit``)
+  and Spectrum and TeaCache (AROUND ``MiniMaxH3DenoisingStage._run_full_loop``,
+  :func:`run_request`).
+- Options (``sglang_tpu/envs.py``, each off by default):
+  ``SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS``: rows a device the packed sequence
+  pads to. ``_STATIC_STRUCTURE``: the host live length picks a static loop
+  structure (``op.static_structure``, one program per padded row count and
+  structure) at ``op.STRUCTURED_SHAPES``, the generic walk elsewhere; the
+  kernel levers (``_LEAN_CUT``, ``_SPLIT_ITEMS``, ``_EPILOGUE_CHUNKS``,
+  ``_WIDE_KV``, ``_WIDE_KV_ONLINE``, ``_MODULATE_PIECES``, ``_PREFETCH_DOWN``,
+  ``_UNIFORM_ADALN``, ``_ZERO_AHEAD``, ``_MASK_SCORES``, ``_SUM_VOUCH``,
+  ``_CAST_FIRST``, ``_STEP_TABLES``, ``_SLAB_MODULATE``) and the tiling bounds
+  (``_TILING``) shape those structured calls at ``op.LEVER_SHAPES``' row
+  counts. ``_VOUCH``: the op is the vouched variant
+  (``op.local_vouched_stack``): each step after a request's first also tries
+  at a fixed max the heads the request's previous step vouched for and
+  checks its own peaks (with ``_SUM_VOUCH``: its softmax row sums) on device,
+  recomputing the step with the proven layers only if a tried head left the
+  bound; the heads live on the stack from the start to the end of one
+  request's denoise loop. ``_SHARD_ADALN`` on every rank: each rank keeps
+  the ``adaln_proj`` of a contiguous share of the blocks (the other blocks'
+  weights are freed before packing); each call projects its share's tables
+  and one all-gather over the sequence-parallel group (every rank) puts all
+  of them in block order: the replicated path's tables bit for bit for an
+  AdaLN input that is the same on every rank (checked on the device at
+  startup, on a fixed input).
 - Upstream PR or issue: the target seam is a shared DiT megakernel
   (block-stack) integration seam in multimodal_gen, mirroring srt's
   ``plugin_kernels`` spec and ``kernel_plugins`` binding. A kernel declares
@@ -69,27 +72,21 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import logging
-import math
 import weakref
 
-import numpy as np
 import torch
 from torch import nn
 
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang_tpu.envs import envs
-from sglang_tpu.multimodal_gen.h3_megakernel import pack
+from sglang_tpu.multimodal_gen.h3_megakernel import bounds, layout, pack
 
-logger = logging.getLogger(__name__)
+logger = init_logger(__name__)
 
 # model.__dict__ entry: the H3MegakernelStack once packed, None once refused.
 _STATE = "_tpu_h3_megakernel"
 # One registered op a process: a second registration of a name fails.
 _OPS: dict = {}
-# kernel.py's fixed-max softmax bound in log2 score units, and the slack for
-# the bf16 roundings of q and k (_FIXED_BOUND, _BOUND_SLACK).
-_FIXED_BOUND = 109.0
-_BOUND_SLACK = 1.025
 # The support vote of a rank that can run the kernel and asks for sharded
 # AdaLN projections, in place of None (_ranks_agree_sharded).
 _SHARD_VOTE = (
@@ -99,146 +96,86 @@ _SHARD_VOTE = (
 # step tries at a fixed max (SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH). Any value
 # >= 0 keeps every step exact; a lower one only adds recomputed steps.
 VOUCH_MARGIN = 1.1
+# The share of a host's free memory its ranks stage their blocks through at
+# once (_host_waves); the rest is headroom for everything else on the host.
+_HOST_HEADROOM = 0.8
 # The packed builders' padding once a DiT is packed (pad_to_kernel_rows).
 _kernel_padding = None
+# The kernel levers (op.LEVER_SHAPES' names) and their flags.
+_LEVER_FLAGS = {
+    "lean_cut": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_LEAN_CUT,
+    "split_items": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SPLIT_ITEMS,
+    "epilogue_chunks": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_EPILOGUE_CHUNKS,
+    "wide_kv": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV,
+    "wide_kv_online": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE,
+    "modulate_pieces": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_MODULATE_PIECES,
+    "prefetch_down": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_PREFETCH_DOWN,
+    "uniform_adaln": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_UNIFORM_ADALN,
+    "zero_ahead": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ZERO_AHEAD,
+    "mask_scores": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_MASK_SCORES,
+    "sum_vouch": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH,
+    "cast_first": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_CAST_FIRST,
+    "step_tables": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STEP_TABLES,
+    "slab_modulate": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SLAB_MODULATE,
+}
 
 
-def requested() -> bool:
-    """The hook is installed for the kernel."""
-    return envs.SGLANG_TPU_ENABLE_H3_MEGAKERNEL.get()
+@dataclasses.dataclass(frozen=True)
+class Options:
+    """The megakernel options of this rank's environment, read once
+    (:func:`read_options`): the op and the stack take these.
 
-
-def _structured() -> bool:
-    """The static-structure option: loops shaped by the host live length."""
-    return envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE.get()
-
-
-def _levers() -> frozenset[str]:
-    """The kernel levers whose flags are set (``op.LEVER_SHAPES``' names);
-    the structured calls take them."""
-    flags = {
-        "lean_cut": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_LEAN_CUT,
-        "split_items": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SPLIT_ITEMS,
-        "epilogue_chunks": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_EPILOGUE_CHUNKS,
-        "wide_kv": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV,
-        "wide_kv_online": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE,
-        "modulate_pieces": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_MODULATE_PIECES,
-        "prefetch_down": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_PREFETCH_DOWN,
-        "uniform_adaln": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_UNIFORM_ADALN,
-        "zero_ahead": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ZERO_AHEAD,
-        "mask_scores": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_MASK_SCORES,
-        "sum_vouch": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH,
-        "cast_first": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_CAST_FIRST,
-        "step_tables": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STEP_TABLES,
-        "slab_modulate": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SLAB_MODULATE,
-    }
-    return frozenset(name for name, flag in flags.items() if flag.get())
-
-
-def _tiling_overrides() -> tuple:
-    """The structured calls' tiling bounds
-    (SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING, ``op.parse_tiling``)."""
-    from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
-
-    return stack_op.parse_tiling(envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING.get())
-
-
-def static_structure(
-    used: int,
-    rows: int,
-    devices: int,
-    config,
-    cut_kv_compute: int = 0,
-    tiling=None,
-) -> int:
-    """The static structure the call passes for ``used`` live rows at
-    ``rows`` a device on ``devices``: the first live length whose
-    ``kernel.loop_structure`` (the call's tiling and ``cut_kv_compute``) is
-    ``used``'s. Every live length of a structure passes the same value, so
-    one program serves them all; the live length itself stays a traced
-    operand (the masks). ``tiling``: the structured call's (default
-    ``op.structured_tiling``'s)."""
-    from sglang_tpu.multimodal_gen.h3_megakernel import kernel
-    from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
-
-    def structure(value: int) -> tuple[int, ...]:
-        return kernel.loop_structure(
-            value,
-            rows,
-            devices,
-            config,
-            tiling or stack_op.structured_tiling(devices, rows),
-            cut_kv_compute=cut_kv_compute,
-        )
-
-    # A structure holds an interval of live lengths within one of the
-    # narrowed tail's 128-row steps (query tiles start on multiples of 128):
-    # bisect that step for its first, a few calls of about 60 us each.
-    want = structure(used)
-    first, last = (used - 1) // 128 * 128 + 1, used
-    while first < last:
-        middle = (first + last) // 2
-        if structure(middle) == want:
-            last = middle
-        else:
-            first = middle + 1
-    return first
-
-
-def _shard_adaln() -> bool:
-    """This rank asks for sharded AdaLN projections (the ranks agree in
-    :func:`enable`)."""
-    return envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN.get()
-
-
-def _vouch_margin() -> float | None:
-    """The margin of the vouched heads (``SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH``),
-    or None: the proven layers only."""
-    if not envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH.get():
-        return None
-    return VOUCH_MARGIN
-
-
-def proven_layers(q_norm: torch.Tensor, k_norm: torch.Tensor, config) -> list[int]:
-    """The layers whose attention the kernel runs at a fixed max.
-
-    ``kernel.fixed_max_layers``'s bound, from the ``[L, 1, D]`` norm weights
-    alone: RMSNorm leaves q and k at norm ``sqrt(D)`` before their norm
-    weights and RoPE rotates dim ``d`` with ``d + R/2``, so by Cauchy-Schwarz
-    no score exceeds ``D`` times a rotated pair's largest q weight times its
-    largest k weight (or an unrotated dim's q weight times its k weight). A
-    layer whose bound, in log2 units and with the bf16 rounding slack, stays
-    at or under 109 takes ``exp2(s - 17)`` without a running max, exactly,
-    for every input. The kernel derives the same flags itself (the call
-    passes ``fixed=None``); this host copy is for the startup log.
+    Attributes:
+      structured: The static-structure option.
+      levers: The structured calls' kernel levers, without those that would
+        change nothing (``op.effective_levers``); empty unless structured.
+      tiling_overrides: The structured calls' tiling bounds
+        (``op.parse_tiling``); empty unless structured.
+      vouch_margin: The vouched heads' margin, or None: the proven layers
+        only.
+      shard_adaln: Each rank keeps a share of the AdaLN projections.
+      rows: Rows a device to pad to, or None: ``tiling.padded_rows``.
+      trace: The kernel's xprof trace regions (profiling only).
     """
-    half = config.rope_dims // 2
-    q, k = (
-        np.abs(w.detach().float().cpu().numpy().reshape(w.shape[0], -1))
-        for w in (q_norm, k_norm)
+
+    structured: bool = False
+    levers: frozenset = frozenset()
+    tiling_overrides: tuple = ()
+    vouch_margin: float | None = None
+    shard_adaln: bool = False
+    rows: int | None = None
+    trace: int = 0
+
+
+def read_options() -> Options:
+    """This rank's megakernel options.
+
+    Raises:
+      ValueError: On tiling bounds that do not parse or a lever set no call
+        takes (``op.parse_tiling``, ``op.check_levers``).
+    """
+    structured = envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE.get()
+    margin = VOUCH_MARGIN if envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH.get() else None
+    levers, overrides = frozenset(), ()
+    if structured:
+        from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
+
+        levers = frozenset(name for name, flag in _LEVER_FLAGS.items() if flag.get())
+        stack_op.check_levers(levers)
+        levers = stack_op.effective_levers(levers, margin is not None)
+        overrides = stack_op.parse_tiling(
+            envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING.get()
+        )
+    return Options(
+        structured=structured,
+        levers=levers,
+        tiling_overrides=overrides,
+        vouch_margin=margin,
+        shard_adaln=envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN.get(),
+        rows=envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.get(),
+        # Profiling only: the kernel's xprof trace regions (kernel.stack trace).
+        trace=max(0, envs.SGLANG_TPU_MK_TRACE_REGIONS.get()),
     )
-
-    def pairs(w):
-        return np.maximum(w[:, :half], w[:, half : 2 * half])
-
-    rotated = (pairs(q) * pairs(k)).max(axis=1)
-    plain = (q[:, 2 * half :] * k[:, 2 * half :]).max(axis=1, initial=0.0)
-    bound = (
-        np.maximum(rotated, plain)
-        * np.float32(math.sqrt(config.head_dim))
-        * np.float32(math.log2(math.e))
-    )
-    proven = bound * np.float32(_BOUND_SLACK) <= np.float32(_FIXED_BOUND)
-    return [layer for layer, ok in enumerate(proven.tolist()) if ok]
-
-
-def _server_args():
-    from sglang.multimodal_gen.runtime.server_args import get_global_server_args
-
-    try:
-        return get_global_server_args()
-    except ValueError:
-        return None
 
 
 def _tpu_device_kind() -> str:
@@ -259,8 +196,10 @@ def _sparse_backend(server_args) -> str | None:
     return None
 
 
-def unsupported_reason(model) -> str | None:
-    """Why this rank cannot run ``model``'s blocks through the kernel, or None."""
+def unsupported_reason(model, options: Options) -> str | None:
+    """Why this rank cannot run ``model``'s blocks through the kernel with
+    ``options``, or None. sglang's server arguments must be set (a missing
+    global raises, which the vote counts as a refusal)."""
     from torch.distributed.tensor import DTensor
 
     from sglang.multimodal_gen import envs as gen_envs
@@ -280,6 +219,7 @@ def unsupported_reason(model) -> str | None:
     )
     from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as dit
     from sglang.multimodal_gen.runtime.platforms import current_platform
+    from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 
     if not current_platform.is_tpu():
         return "not a TPU platform"
@@ -296,34 +236,33 @@ def unsupported_reason(model) -> str | None:
         return "Ulysses rank differs from the world (Pallas mesh) rank"
     if model.adaln_cache is not None or model.adaln_t_table is not None:
         return "AdaLN cache or curve AdaLN"
-    server_args = _server_args()
-    if server_args is not None:
-        if getattr(server_args, "minimax_h3_adaln_cache_path", None) or getattr(
-            server_args, "minimax_h3_adaln_online", False
-        ):
-            return "AdaLN cache (--minimax-h3-adaln-cache-path / --minimax-h3-adaln-online)"
-        for flag in (
-            "use_fsdp_inference",
-            "dit_cpu_offload",
-            "dit_layerwise_offload",
-            "enable_torch_compile",
-        ):
-            if getattr(server_args, flag, False):
-                return f"--{flag.replace('_', '-')}"
-        if getattr(server_args, "lora_path", None):
-            return "LoRA"
-        if getattr(server_args, "comfyui_mode", False):
-            # MiniMaxH3ComfyUIStepStage runs the DiT outside run_request's
-            # per-request refusals (Cache-DiT mounts on the blocks there).
-            return "--comfyui-mode"
-        if server_args.residency_mode("transformer") != RESIDENT:
-            return "the transformer is not resident on device"
-        if server_args.pipeline_config.uses_subblock_attention(server_args):
-            return "sub-block sparse attention backend"
-        sparse = _sparse_backend(server_args)
-        if sparse is not None:
-            # The kernel runs dense attention.
-            return f"sparse attention backend {sparse}"
+    server_args = get_global_server_args()
+    if getattr(server_args, "minimax_h3_adaln_cache_path", None) or getattr(
+        server_args, "minimax_h3_adaln_online", False
+    ):
+        return "AdaLN cache (--minimax-h3-adaln-cache-path / --minimax-h3-adaln-online)"
+    for flag in (
+        "use_fsdp_inference",
+        "dit_cpu_offload",
+        "dit_layerwise_offload",
+        "enable_torch_compile",
+    ):
+        if getattr(server_args, flag, False):
+            return f"--{flag.replace('_', '-')}"
+    if getattr(server_args, "lora_path", None):
+        return "LoRA"
+    if getattr(server_args, "comfyui_mode", False):
+        # MiniMaxH3ComfyUIStepStage runs the DiT outside run_request's
+        # per-request refusals.
+        return "--comfyui-mode"
+    if server_args.residency_mode("transformer") != RESIDENT:
+        return "the transformer is not resident on device"
+    if server_args.pipeline_config.uses_subblock_attention(server_args):
+        return "sub-block sparse attention backend"
+    sparse = _sparse_backend(server_args)
+    if sparse is not None:
+        # The kernel runs dense attention.
+        return f"sparse attention backend {sparse}"
     if gen_envs.SGLANG_CACHE_DIT_ENABLED or is_layerwise_offloaded_module(model):
         return "Cache-DiT or layerwise offload"
     for block in model.blocks:
@@ -343,28 +282,19 @@ def unsupported_reason(model) -> str | None:
                     "projections are not plain bf16 device tensors "
                     "(FSDP, offload, quantization)"
                 )
-        if any(getattr(m, "bias", None) is not None for m in _projections(block)):
-            return "projection bias"
-    from sglang_tpu.multimodal_gen.h3_megakernel import tiling as tl
+    from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
 
     config = pack.config_from_arch(model.arch, len(model.blocks))
     try:
-        tl.Tiling().fit(config, 128, ulysses)
+        # The heads split over the ranks and the widths tile (any 128 rows).
+        stack_op.STACK_TILING.fit(config, 128, ulysses)
     except ValueError as error:
         return str(error)
-    rows = envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.get()
-    if rows is not None:
-        from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
-
+    if options.rows is not None:
         try:
-            stack_op.shape_tiling(ulysses, rows, tl.Tiling()).fit(config, rows, ulysses)
+            stack_op.STACK_TILING.fit(config, options.rows, ulysses)
         except ValueError as error:
-            return f"SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS={rows}: {error}"
-    if _structured():
-        try:
-            _tiling_overrides()
-        except ValueError as error:
-            return f"SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING: {error}"
+            return f"SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS={options.rows}: {error}"
     return None
 
 
@@ -457,7 +387,8 @@ def _host_available() -> int:
 
 def _host_waves(need: int) -> tuple[int, int]:
     """(this rank's wave, waves): the ranks of a host stage their blocks
-    through its memory as many at a time as fit in 80% of what is free."""
+    through its memory as many at a time as fit in ``_HOST_HEADROOM`` of what
+    is free."""
     import socket
 
     from sglang.multimodal_gen.runtime.distributed.parallel_state import (
@@ -470,7 +401,7 @@ def _host_waves(need: int) -> tuple[int, int]:
         ranks = [rank for rank, info in enumerate(infos) if info[0] == host]
         free = min(infos[rank][2] for rank in ranks)
         most = max(max(infos[rank][1] for rank in ranks), 1)
-        per_wave = max(1, int(0.8 * free) // most)
+        per_wave = max(1, int(_HOST_HEADROOM * free) // most)
         waves = max(waves, -(-len(ranks) // per_wave))
         if me in ranks:
             mine = ranks.index(me) // per_wave
@@ -506,26 +437,34 @@ def _pack_on_every_rank(blocks, config) -> dict[str, torch.Tensor]:
     return weights
 
 
+# Row counts whose padding warning was logged (padded_seq_len).
+_UNFIT_ROWS: set = set()
+
+
 def padded_seq_len(
     used: int, *, devices: int, config, rows: int | None, structured: bool = False
 ) -> int:
     """Packed rows for ``used`` live rows: ``devices`` times ``rows`` when
     the request fits them, else the kernel's ``padded_rows`` (rows a device
-    grow by 128 until its tiles are large enough; 4,992 a device at 8
-    devices for 1344x768x124). ``structured`` (the static-structure option):
-    ``op.STRUCTURED_ROWS`` replaces some of ``padded_rows``' row counts."""
+    grow by 128 until its tiles are large enough). ``structured`` (the
+    static-structure option): ``op.STRUCTURED_ROWS`` replaces some of
+    ``padded_rows``' row counts."""
     from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
     from sglang_tpu.multimodal_gen.h3_megakernel import tiling as tl
 
     if rows is not None:
         if used <= rows * devices:
             return rows * devices
-        logger.warning(
-            "MiniMax H3 megakernel: %d rows do not fit SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS"
-            "=%d a device; padding by the kernel's rule instead",
-            used,
-            rows,
-        )
+        if rows not in _UNFIT_ROWS:
+            _UNFIT_ROWS.add(rows)
+            logger.warning(
+                "MiniMax H3 megakernel: a request of %d rows does not fit "
+                "SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=%d a device; such requests pad "
+                "by the kernel's rule instead",
+                used,
+                rows,
+                main_process_only=True,
+            )
     padded = tl.padded_rows(used, devices, stack_op.ROWS_TILING, config)
     if structured:
         padded = devices * stack_op.STRUCTURED_ROWS.get(
@@ -534,15 +473,15 @@ def padded_seq_len(
     return padded
 
 
-def _use_kernel_padding(devices: int, config) -> None:
+def _use_kernel_padding(devices: int, config, options: Options) -> None:
     """Point the packed builders' padding at the kernel's row count."""
     global _kernel_padding
     _kernel_padding = functools.partial(
         padded_seq_len,
         devices=devices,
         config=config,
-        rows=envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.get(),
-        structured=_structured(),
+        rows=options.rows,
+        structured=options.structured,
     )
 
 
@@ -677,7 +616,7 @@ def _check_shard(shard: AdalnShard, tables, local, out) -> str | None:
     return None
 
 
-def _shard_on_every_rank(blocks, devices: int) -> AdalnShard | None:
+def _shard_on_every_rank(blocks, devices: int) -> AdalnShard:
     """Shard the blocks' AdaLN projections over the ranks (all of them asked;
     :func:`enable`), before packing: the freed projections are neither
     staged nor moved back. Then check, on the device, that the per-step
@@ -688,14 +627,7 @@ def _shard_on_every_rank(blocks, devices: int) -> AdalnShard | None:
     step reaches every rank through its vote before any rank enters the
     device all-gather of the second, so no rank waits in a collective its
     peers skip; a failure or a difference in the second is voted on too. A
-    rank that fails has freed some projections, so every rank raises. None,
-    with a log line, on one rank."""
-    if devices == 1:
-        logger.info(
-            "MiniMax H3 megakernel: SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN is a "
-            "no-op on one rank; every block's AdaLN projection stays"
-        )
-        return None
+    rank that fails has freed some projections, so every rank raises."""
     result, error = _try(
         "sharding the AdaLN projections", _shard_adaln_projs, blocks, devices
     )
@@ -726,6 +658,8 @@ def _shard_on_every_rank(blocks, devices: int) -> AdalnShard | None:
         shard.kept / 2**30,
         shard.freed / 2**30,
         devices,
+        main_process_only=False,
+        local_main_process_only=False,
     )
     return shard
 
@@ -750,16 +684,14 @@ class H3MegakernelStack(nn.Module):
 
     It takes the block keyword arguments sglang's forward passes each block
     and holds each block's ``adaln_proj`` (resident, run on every call) and
-    the packed weights (non-persistent buffers). ``structured`` (the
-    static-structure option): the op also takes the static structure of each
-    call's host live length (``structure``). With ``vouch_margin`` the op is
-    the vouched variant and the stack holds the running request's vouched
-    heads between :meth:`begin_request` and :meth:`end_request`. With
-    ``adaln_shard`` it holds this rank's share of the projections only and
-    each call all-gathers the tables (``pack.sharded_adaln_tables``).
-    ``levers``: the structured calls' kernel levers (None: the flags', if
-    structured); ``tiling_overrides``: their tiling bounds (None: the
-    flag's, if structured).
+    the packed weights (non-persistent buffers). ``options`` (the server's,
+    :func:`read_options`): with the static-structure option the op also
+    takes the static structure of each call's host live length
+    (:meth:`structure`); with a vouch margin the op is the vouched variant
+    and the stack holds the running request's vouched heads between
+    :meth:`begin_request` and :meth:`end_request`. With ``adaln_shard`` it
+    holds this rank's share of the projections only and each call
+    all-gathers the tables (``pack.sharded_adaln_tables``).
     """
 
     def __init__(
@@ -769,17 +701,15 @@ class H3MegakernelStack(nn.Module):
         weights,
         op,
         config,
-        devices: int = 1,
-        structured: bool = False,
-        vouch_margin=None,
+        *,
+        devices: int,
+        options: Options,
         adaln_shard: AdalnShard | None = None,
-        levers=None,
-        tiling_overrides=None,
     ) -> None:
         super().__init__()
         self.adaln = nn.ModuleList(adaln_projs)
         self.adaln_shard = adaln_shard
-        for name in pack.WEIGHT_ORDER:
+        for name in layout.WEIGHT_ORDER:
             self.register_buffer(name, weights[name], persistent=False)
         self.head_dim = config.head_dim
         self.heads = config.heads
@@ -789,18 +719,13 @@ class H3MegakernelStack(nn.Module):
         self.__dict__["op"] = op
         self.__dict__["_model"] = weakref.ref(model)
         self.__dict__["config"] = config
+        self.__dict__["options"] = options
         self.devices = devices
-        self.structured = structured
-        if levers is None:
-            levers = _levers() if structured else frozenset()
-        self.levers = frozenset(levers)
-        if tiling_overrides is None:
-            tiling_overrides = _tiling_overrides() if structured else ()
-        self.tiling_overrides = tuple(tiling_overrides)
-        # (rows a device, static structure) pairs logged once each.
+        # (live length, rows a device) -> static structure, and the (rows a
+        # device, static structure) pairs logged once each.
+        self.__dict__["_structure_of"] = {}
         self.__dict__["_structures"] = set()
         self.calls = 0
-        self.vouch_margin = vouch_margin
         self._vouching: _Vouching | None = None
 
     def _fresh_vouching(self, request_id) -> _Vouching:
@@ -816,7 +741,7 @@ class H3MegakernelStack(nn.Module):
         """A request's denoise loop starts: whatever an earlier one left is
         dropped, and its first step runs the proven layers only."""
         self._vouching = None
-        if self.vouch_margin is not None:
+        if self.options.vouch_margin is not None:
             self._vouching = self._fresh_vouching(request_id)
 
     def end_request(self) -> tuple[int, int] | None:
@@ -850,7 +775,7 @@ class H3MegakernelStack(nn.Module):
     def packed_bytes(self) -> int:
         return sum(
             getattr(self, name).numel() * getattr(self, name).element_size()
-            for name in pack.WEIGHT_ORDER
+            for name in layout.WEIGHT_ORDER
         )
 
     def operands(
@@ -883,41 +808,33 @@ class H3MegakernelStack(nn.Module):
 
     def structure(self, cu_seqlens_host, rows: int) -> int:
         """The static structure of a call over ``rows`` a device: that of the
-        host live length (``static_structure``) at the row counts the option
-        covers (``op.STRUCTURED_SHAPES``); else 0, the generic walk, as also
-        without host bounds that match the rows, and where the structured
-        tiling's key tile does not divide the rows while the live length
-        leaves a query tile of padding (``kernel.stack`` takes such a key
-        tile in the dense walk only)."""
+        host live length (``op.static_structure``, from the op's own call
+        plan, kept per live length and row count); 0, the generic walk, where
+        the op takes none or the host bounds give no live length."""
         from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
 
         total = rows * self.devices
         bounds = tuple(int(bound) for bound in cu_seqlens_host or ())
-        shape, why = 0, None
-        if (self.devices, rows) not in stack_op.STRUCTURED_SHAPES:
-            why = f"no static structure at {rows} rows a device, {self.devices} devices"
-        elif len(bounds) != 3 or bounds[2] != total or not 0 < bounds[1] <= total:
-            why = f"host bounds {cu_seqlens_host} give no live length"
+        if len(bounds) != 3 or bounds[2] != total or not 0 < bounds[1] <= total:
+            shape, why = 0, f"host bounds {cu_seqlens_host} give no live length"
         else:
-            tiling = stack_op.structured_tiling(
-                self.devices, rows, overrides=self.tiling_overrides
-            )
-            shape = static_structure(
-                bounds[1],
-                rows,
-                self.devices,
-                self.config,
-                cut_kv_compute=stack_op.cut_kv_compute(self.devices, rows, self.levers),
-                tiling=tiling,
-            )
-            fitted = tiling.fit(self.config, rows, self.devices)
-            if total % fitted.block_kv and total - shape >= fitted.block_q:
-                why = (
-                    f"live length {bounds[1]} leaves a query tile of padding at "
-                    f"{fitted.block_kv}-row key tiles that do not divide "
-                    f"{total} rows"
+            key = (bounds[1], rows)
+            if key not in self._structure_of:
+                self._structure_of[key] = stack_op.static_structure(
+                    bounds[1],
+                    self.devices,
+                    rows,
+                    self.config,
+                    self.options.levers,
+                    self.options.tiling_overrides,
                 )
-                shape = 0
+            shape = self._structure_of[key]
+            why = None
+            if not shape:
+                why = (
+                    f"no static structure for live length {bounds[1]} at {rows} "
+                    f"rows a device, {self.devices} devices"
+                )
         if (rows, shape) not in self._structures:
             self._structures.add((rows, shape))
             if why is None:
@@ -953,14 +870,6 @@ class H3MegakernelStack(nn.Module):
                 f"MiniMax H3 megakernel runs dense attention; {backend} is sparse"
             )
 
-    def _rows_supported(self, rows: int) -> bool:
-        """A multiple of 128 rows a rank, or a row count whose tiling
-        op.SHAPE_TILINGS defines (8 x 4,800 rows: query tiles that
-        cross device boundaries)."""
-        from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
-
-        return rows % 128 == 0 or (self.devices, rows) in stack_op.SHAPE_TILINGS
-
     def forward(
         self,
         hidden: torch.Tensor,
@@ -989,13 +898,12 @@ class H3MegakernelStack(nn.Module):
             or block_adaln_params is not None
             or subblock_sparse_query_block_mask is not None
             or cu_seqlens.shape[0] != 3
-            or not self._rows_supported(hidden.shape[0])
+            or hidden.shape[0] % 128
             or hidden.dtype != torch.bfloat16
         ):
             raise RuntimeError(
                 "MiniMax H3 megakernel takes one bf16 segment plus trailing "
-                "padding, a multiple of 128 rows a rank (or a row count with "
-                "its own tiling, op.SHAPE_TILINGS), under Ulysses without "
+                "padding, a multiple of 128 rows a rank, under Ulysses without "
                 "ring, sparse attention or cached AdaLN; got "
                 f"{hidden.shape[0]} {hidden.dtype} rows and cu_seqlens of "
                 f"{cu_seqlens.shape[0]}"
@@ -1003,13 +911,13 @@ class H3MegakernelStack(nn.Module):
         onehot, cos, sin, tables, used = self.operands(
             adaln_input, combined_indices, rope_cache[0], cu_seqlens
         )
-        weights = tuple(getattr(self, name) for name in pack.WEIGHT_ORDER)
+        weights = tuple(getattr(self, name) for name in layout.WEIGHT_ORDER)
         structure = (
             (self.structure(cu_seqlens_host, hidden.shape[0]),)
-            if self.structured
+            if self.options.structured
             else ()
         )
-        if self.vouch_margin is None:
+        if self.options.vouch_margin is None:
             out = self.op(
                 hidden.contiguous(),
                 onehot,
@@ -1052,60 +960,51 @@ def _world_size() -> int:
     return get_world_size()
 
 
-def _op_for(config, devices: int, structured: bool = False):
-    """The op of ``config``'s blocks; one a set of options."""
-    margin = _vouch_margin()
-    levers = _levers() if structured else frozenset()
-    overrides = _tiling_overrides() if structured else ()
-    # Profiling only: the kernel's xprof trace regions (kernel.stack trace).
-    trace = max(0, envs.SGLANG_TPU_MK_TRACE_REGIONS.get())
-    key = (config, devices, structured, margin, levers, overrides, trace)
+def _op_for(config, devices: int, options: Options):
+    """The op of ``config``'s blocks; one a set of the options it takes."""
+    key = (
+        config,
+        devices,
+        options.structured,
+        options.vouch_margin,
+        options.levers,
+        options.tiling_overrides,
+        options.trace,
+    )
     if key not in _OPS:
         from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
 
         _OPS[key] = stack_op.build_stack_op(
             config,
             devices,
-            structured=structured,
-            vouch_margin=margin,
-            **({"levers": levers} if levers else {}),
-            **({"tiling_overrides": overrides} if overrides else {}),
-            **({"trace": trace} if trace else {}),
+            structured=options.structured,
+            vouch_margin=options.vouch_margin,
+            levers=options.levers,
+            tiling_overrides=options.tiling_overrides,
+            trace=options.trace,
         )
     return _OPS[key]
-
-
-def _layer_ranges(layers: list[int]) -> str:
-    """``[0, 1, 2, 5]`` -> ``"0-2,5"``."""
-    spans, start = [], None
-    for index, layer in enumerate(layers):
-        if start is None:
-            start = layer
-        if index + 1 == len(layers) or layers[index + 1] != layer + 1:
-            spans.append(str(start) if start == layer else f"{start}-{layer}")
-            start = None
-    return ",".join(spans) or "none"
 
 
 def enable(model) -> bool:
     """Pack ``model``'s blocks and register the op, if every rank can."""
     if model.__dict__.get(_STATE, False) is not False:
         return is_packed(model)
-    reason, error = _try("the support check", unsupported_reason, model)
-    shard = _shard_adaln()
+    options, error = _try("reading the options", read_options)
+    reason = None
+    if options is not None:
+        reason, error = _try("the support check", unsupported_reason, model, options)
+    shard = envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN.get()
     if shard:
         reason, shard = _ranks_agree_sharded(error or reason)
     else:
         reason = _ranks_agree(error or reason)
     devices, config, stack_op = None, None, None
-    structured = _structured()
     if reason is None:
         devices = _world_size()
         config = pack.config_from_arch(model.arch, len(model.blocks))
         # Register the op first: packing frees the blocks' projections.
-        stack_op, error = _try(
-            "registering the op", _op_for, config, devices, structured
-        )
+        stack_op, error = _try("registering the op", _op_for, config, devices, options)
         reason = _ranks_agree(error)
     if reason is not None:
         logger.warning("MiniMax H3 megakernel off (%s); blocks run in torch.", reason)
@@ -1114,8 +1013,6 @@ def enable(model) -> bool:
     blocks = list(model.blocks)
     adaln_shard = _shard_on_every_rank(blocks, devices) if shard else None
     weights = _pack_on_every_rank(blocks, config)
-    margin = _vouch_margin()
-    levers = _levers() if structured else frozenset()
     if adaln_shard is None:
         adaln_projs = [block.adaln_proj for block in blocks]
     else:
@@ -1129,21 +1026,29 @@ def enable(model) -> bool:
         stack_op,
         config,
         devices=devices,
-        structured=structured,
-        vouch_margin=margin,
+        options=options,
         adaln_shard=adaln_shard,
-        levers=levers,
-        tiling_overrides=_tiling_overrides() if structured else (),
     )
     model.blocks = nn.ModuleList([stack])
     model.__dict__[_STATE] = stack
-    _use_kernel_padding(devices, config)
-    proven = proven_layers(weights["q_norm"], weights["k_norm"], config)
-    online = [layer for layer in range(config.layers) if layer not in proven]
-    rows = envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.get()
-    if margin is None:
+    _use_kernel_padding(devices, config, options)
+    _log_enabled(stack, devices, options)
+    return True
+
+
+def _log_enabled(stack: H3MegakernelStack, devices: int, options: Options) -> None:
+    """The startup lines: what runs, which layers at a fixed max."""
+    config = stack.config
+    proof = bounds.fixed_max_layers(
+        stack.q_norm,
+        stack.k_norm,
+        head_dim=config.head_dim,
+        rope_dims=config.rope_dims,
+    )
+    if options.vouch_margin is None:
         vouched = ""
-    elif "sum_vouch" in levers:
+    elif "sum_vouch" in options.levers:
+        # Levers come with the static-structure option, which imports op.
         from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
 
         vouched = (
@@ -1151,35 +1056,32 @@ def enable(model) -> bool:
             "layers' heads whose softmax row sums at a fixed max stayed "
             f"2^{stack_op.SUM_VOUCH_MARGIN:g} inside [2^-60, 2^104] in the request's "
             "previous step, checked on each step's own row sums (the step "
-            "recomputed with the proven layers when one is out; structured calls)"
+            "recomputed with the proven layers when one is out; structured calls "
+            "at the sum_vouch row counts)"
         )
     else:
         vouched = (
             "; from each request's second step, also at a fixed max the online "
             "layers' heads the request's previous step's q/k peaks bound within it "
-            f"by margin {margin:g}, checked on each step's own peaks (the step "
-            "recomputed with the proven layers when one is out)"
+            f"by margin {options.vouch_margin:g}, checked on each step's own peaks "
+            "(the step recomputed with the proven layers when one is out)"
         )
     logger.info(
         "MiniMax H3 megakernel on: %d blocks, Ulysses %d, %.2f GiB packed bf16 "
         "weights a device, rows a device %s; fixed-max softmax on the layers the "
-        "q/k norm weights prove (%d/%d): %s; online softmax: %s%s",
+        "q/k norm weights prove: %s%s",
         config.layers,
         devices,
         stack.packed_bytes() / 2**30,
-        rows if rows is not None else "by padded_rows",
-        len(proven),
-        config.layers,
-        _layer_ranges(proven),
-        _layer_ranges(online),
+        options.rows if options.rows is not None else "by padded_rows",
+        proof.summary(),
         vouched,
     )
-    if structured:
-        _log_structured(devices, levers)
-    return True
+    if options.structured:
+        _log_structured(devices, options)
 
 
-def _log_structured(devices: int, levers=frozenset()) -> None:
+def _log_structured(devices: int, options: Options) -> None:
     from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
 
     shapes = sorted(
@@ -1194,19 +1096,23 @@ def _log_structured(devices: int, levers=frozenset()) -> None:
     if stack_op.stack_kwargs(devices, 0).get("prefetch_down") is False:
         notes.append(
             "no phase C down-weight prefetch"
-            + (" (but the prefetch_down lever)" if "prefetch_down" in levers else "")
+            + (
+                " (but the prefetch_down lever)"
+                if "prefetch_down" in options.levers
+                else ""
+            )
         )
-    for lever in sorted(levers):
+    for lever in sorted(options.levers):
         at = sorted(
             rows for count, rows in stack_op.LEVER_SHAPES[lever] if count == devices
         )
         notes.append(
             f"kernel lever {lever} at {', '.join(map(str, at)) or 'no'} rows a device"
         )
-    overrides = _tiling_overrides()
-    if overrides:
+    if options.tiling_overrides:
         notes.append(
-            "tiling bounds " + ", ".join(f"{name}={value}" for name, value in overrides)
+            "tiling bounds "
+            + ", ".join(f"{name}={value}" for name, value in options.tiling_overrides)
         )
     logger.info(
         "MiniMax H3 megakernel: static loop structure from each call's host "
@@ -1216,30 +1122,21 @@ def _log_structured(devices: int, levers=frozenset()) -> None:
 
 
 def _packed_dit(module):
-    """The packed H3 DiT behind ``module`` (compile/parallel wrappers
-    unwrapped), or None."""
-    for _ in range(4):
-        if isinstance(getattr(module, "__dict__", None), dict) and is_packed(module):
-            return module
-        module = getattr(module, "_orig_mod", None) or getattr(module, "module", None)
-        if module is None:
-            return None
+    """``module`` if it is a packed H3 DiT, else None (whole-model compile and
+    FSDP, which would wrap it, are refused with the kernel)."""
+    if isinstance(getattr(module, "__dict__", None), dict) and is_packed(module):
+        return module
     return None
 
 
-def request_refusal(stage, batch) -> str | None:
-    """Why a packed DiT cannot serve ``batch``: step caching or Cache-DiT."""
+def request_refusal(batch) -> str | None:
+    """Why a packed DiT cannot serve ``batch``: step caching (Cache-DiT is
+    refused where it mounts, :func:`refuse_cache_dit`)."""
     params = batch.sampling_params
     if getattr(params, "enable_spectrum", False):
         return "Spectrum (step caching)"
     if getattr(params, "enable_teacache", False):
         return "TeaCache (step caching)"
-    enable = getattr(params, "enable_cache_dit", None)
-    quality = getattr(params, "quality", "lossless")
-    if enable is not False and (
-        enable or quality == "high" or stage._cache_dit_requested_for_batch(batch)
-    ):
-        return "Cache-DiT"
     return None
 
 
@@ -1285,14 +1182,14 @@ def _refuse_when_packed(what: str):
     return refuse
 
 
-# The hooks; sglang_tpu.multimodal_gen.hooks registers them.
+# The hooks; sglang_tpu.multimodal_gen.hooks registers them. Each forwards
+# whatever its target takes, so a refused kernel leaves every call as it was.
 
 
-def pack_after_load(result, model) -> None:
+def pack_after_load(result, model, *args, **kwargs) -> None:
     """AFTER ``MiniMaxH3DiTModel.post_load_weights``: route the block stack
     through the kernel when every rank can run it."""
-    if requested():
-        enable(model)
+    enable(model)
 
 
 # BEFORE MiniMaxH3DiTModel.validate_weight_update_source and validate_lora_layers.
@@ -1300,7 +1197,7 @@ refuse_weight_updates = _refuse_when_packed("weight updates")
 refuse_lora_layers = _refuse_when_packed("LoRA")
 
 
-def refuse_lora_on_packed_dit(pipeline) -> None:
+def refuse_lora_on_packed_dit(pipeline, *args, **kwargs) -> None:
     """BEFORE ``LoRAPipeline._reject_lora_on_packed_weights``, where set_lora
     and convert_to_lora_layers check before any layer is replaced."""
     for name in ("transformer", "transformer_2"):
@@ -1309,14 +1206,26 @@ def refuse_lora_on_packed_dit(pipeline) -> None:
             raise _packed_error("LoRA")
 
 
-def run_request(run_full_loop, stage, batch, server_args) -> None:
+def refuse_cache_dit(stage, *args, **kwargs) -> None:
+    """BEFORE ``DenoisingStage._maybe_enable_cache_dit``, which the H3 stage
+    calls only to mount Cache-DiT on the blocks: a packed DiT refuses it there,
+    before its blocks change."""
+    if _packed_dit(getattr(stage, "transformer", None)) is not None:
+        raise ValueError(
+            "MiniMax H3 megakernel: a request with Cache-DiT cannot run on the "
+            "packed DiT blocks; send it without, or restart without "
+            "SGLANG_TPU_ENABLE_H3_MEGAKERNEL"
+        )
+
+
+def run_request(run_full_loop, stage, *args, **kwargs):
     """AROUND ``MiniMaxH3DenoisingStage._run_full_loop``: a packed DiT's
     request refusals, vouched heads and log line."""
-    model = _packed_dit(stage.transformer)
+    model = _packed_dit(getattr(stage, "transformer", None))
     if model is None:
-        return run_full_loop(stage, batch, server_args)
-    # Before the loop: Cache-DiT would mount on the blocks first thing.
-    refusal = request_refusal(stage, batch)
+        return run_full_loop(stage, *args, **kwargs)
+    batch = kwargs["batch"] if "batch" in kwargs else args[0]
+    refusal = request_refusal(batch)
     if refusal is not None:
         raise ValueError(
             f"MiniMax H3 megakernel: a request with {refusal} cannot run "
@@ -1328,7 +1237,7 @@ def run_request(run_full_loop, stage, batch, server_args) -> None:
     # The vouched heads live from here to the end of this request's loop.
     stack.begin_request(_request_id(batch))
     try:
-        return run_full_loop(stage, batch, server_args)
+        return run_full_loop(stage, *args, **kwargs)
     finally:
         # After the loop: the one host read of the tally comes just before
         # the stage's own output check waits for the device. The tally
@@ -1343,9 +1252,9 @@ def run_request(run_full_loop, stage, batch, server_args) -> None:
         )
 
 
-def pad_to_kernel_rows(minimax_h3_padded_seq_len, used: int) -> int:
+def pad_to_kernel_rows(minimax_h3_padded_seq_len, used: int, *args, **kwargs) -> int:
     """AROUND ``packed_sequence.minimax_h3_padded_seq_len``, every packed
     builder's padding: the kernel's row count once a DiT is packed."""
     if _kernel_padding is None:
-        return minimax_h3_padded_seq_len(used)
+        return minimax_h3_padded_seq_len(used, *args, **kwargs)
     return _kernel_padding(used)

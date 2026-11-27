@@ -36,6 +36,11 @@ H3_MEGAKERNEL_HOOKS = [
         HookType.BEFORE,
     ),
     (
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.denoising.DenoisingStage._maybe_enable_cache_dit",
+        "refuse_cache_dit",
+        HookType.BEFORE,
+    ),
+    (
         "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising.MiniMaxH3DenoisingStage._run_full_loop",
         "run_request",
         HookType.AROUND,
@@ -57,6 +62,8 @@ def _h3_megakernel(name: str):
 
         return getattr(hook, name)(*args, **kwargs)
 
+    # Tracebacks and HookRegistry's logs name the hook, not "call".
+    call.__name__ = call.__qualname__ = f"h3_megakernel.hook.{name}"
     return call
 
 

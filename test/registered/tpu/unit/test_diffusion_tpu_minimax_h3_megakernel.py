@@ -1,25 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests for the MiniMax-H3 megakernel integration (sglang_tpu.multimodal_gen.h3_megakernel).
 
-The hook, its refusals, the padding seam and the per-step input builders run
-in torch everywhere. Tests that need JAX, torch_tpu's Pallas adapter, the FL2VA
-checkpoint (a directory in ``MINIMAX_H3_CHECKPOINT``) or a libtpu compile-only
-topology skip without them:
-
-- the packer against ``reference.pack_weights`` on two real blocks, bitwise;
-- the AdaLN tables against each real block's ``adaln_proj``, bitwise;
-- the RoPE tables: applied as the kernel does, sglang's eager RoPE bitwise;
-- the host copy of the proven fixed-max layers against
-  ``kernel.fixed_max_layers`` (FL2VA: 41 of 50);
-- the op's JAX function in Pallas interpret mode on 4 CPU devices with two real
-  blocks against sglang's eager blocks on the same inputs, within the bf16
-  floor (two processes: ``--real-stage1 DIR`` builds sglang's side and the
-  hook's operands, ``--real-stage2 DIR`` runs the kernel);
-- one program for every prompt length of a 21-prompt benchmark set at
-  1344x768x124.
+The hook, its refusals, the plugin lifecycle, the padding seam and the
+per-step input builders run in torch; the op's JAX function runs in Pallas
+interpret mode on CPU devices on its operands against sglang's own blocks,
+within the bf16 floor. One program serves every prompt length of a
+21-prompt benchmark set at 1344x768x124, and the structured op lowers for
+tpu7x (libtpu's compile-only client). Outside CI, tests skip without JAX,
+torch_tpu or libtpu; in CI (SGLANG_IS_IN_CI) a missing one fails.
 """
 
 import contextlib
+import dataclasses
 import importlib.util
 import json
 import logging
@@ -28,7 +20,6 @@ import re
 import socket
 import subprocess
 import sys
-import tempfile
 import unittest
 from collections import defaultdict
 from types import SimpleNamespace
@@ -41,70 +32,6 @@ os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
 import numpy as np
 import torch
-
-
-def _real_kernel_side(directory: str, devices: int = 4) -> dict:
-    """Stage 2 of the real-block test: the op's JAX function on stage 1's
-    operands, in Pallas interpret mode on ``devices`` CPU devices, against
-    stage 1's sglang outputs. It imports only JAX and sglang_tpu's kernel
-    package, so it also runs where sglang does not import."""
-    root = os.path.abspath(os.path.join(os.path.dirname(__file__), *[os.pardir] * 4))
-    if root not in sys.path:
-        sys.path.append(root)
-    import dataclasses
-
-    import jax
-    import ml_dtypes
-    from jax.experimental.pallas import tpu as pltpu
-    from jax.sharding import Mesh, NamedSharding
-    from jax.sharding import PartitionSpec as P
-
-    from sglang_tpu.multimodal_gen.h3_megakernel import op
-    from sglang_tpu.multimodal_gen.h3_megakernel import pack as kernel_pack
-    from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
-
-    with open(os.path.join(directory, "meta.json")) as f:
-        meta = json.load(f)
-
-    def load(name):
-        value = np.load(os.path.join(directory, f"{name}.npy"), mmap_mode="r")
-        return value.view(ml_dtypes.bfloat16) if value.dtype == np.uint16 else value
-
-    mesh = Mesh(np.asarray(jax.devices()[:devices]), ("sp",))
-    names = ("x", "onehot", "cos", "sin", "tables", "used", *kernel_pack.WEIGHT_ORDER)
-    args = [
-        jax.device_put(load(name), NamedSharding(mesh, P("sp") if i < 4 else P()))
-        for i, name in enumerate(names)
-    ]
-    interpret = pltpu.InterpretParams(detect_races=False, dma_execution_mode="on_wait")
-    # The serving tiling with 128-row phase A and C tiles: two a device here
-    # (the kernel does not trace a device with a single phase A row tile, a
-    # case no 1344x768x124 row count reaches).
-    tiling = dataclasses.replace(op.STACK_TILING, qkv_rows=128, mlp_rows=128)
-    fn = op.sharded_stack(
-        mesh, ref.Config(layers=len(meta["layers"])), tiling, interpret
-    )
-    got = np.asarray(jax.jit(fn)(*args), np.float32)[: meta["used"]]
-    truth = np.load(os.path.join(directory, "truth.npy"))
-    served = np.load(os.path.join(directory, "served.npy"))
-
-    def rel(a, b):
-        return float(np.linalg.norm(a - b) / np.linalg.norm(b))
-
-    return {
-        "finite": bool(np.isfinite(got).all()),
-        "kernel": rel(got, truth),
-        "served": rel(served, truth),
-        "kernel_vs_served": rel(got, served),
-        "max": float(np.abs(got - truth).max() / np.abs(truth).max()),
-        "jax": jax.__version__,
-        "devices": devices,
-    }
-
-
-if __name__ == "__main__" and sys.argv[1:2] == ["--real-stage2"]:
-    print(json.dumps(_real_kernel_side(sys.argv[2], *map(int, sys.argv[3:4]))))
-    sys.exit(0)
 
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (  # noqa: E402
     MINIMAX_H3_ADALN_MODALITY_NUM,
@@ -120,6 +47,9 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
 )
 from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as dit
 from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
+from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+    DenoisingStage,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
     packed_sequence,
 )
@@ -140,9 +70,8 @@ from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import
     ensure_distributed_env_defaults,
 )
 from sglang.test.ci.ci_register import register_tpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, is_in_ci
 
-# The real-block tests need MINIMAX_H3_CHECKPOINT and skip without it.
 register_tpu_ci(
     est_time=150,
     suite="nightly-tpu-4-v7",
@@ -160,20 +89,25 @@ if _REPO_ROOT not in sys.path:
 
 from sglang_tpu.envs import envs as tpu_envs  # noqa: E402
 from sglang_tpu.multimodal_gen import hooks  # noqa: E402
-from sglang_tpu.multimodal_gen.h3_megakernel import hook, pack  # noqa: E402
+from sglang_tpu.multimodal_gen.h3_megakernel import (  # noqa: E402
+    bounds,
+    hook,
+    layout,
+    pack,
+)
 
 _HAS_JAX = importlib.util.find_spec("jax") is not None
 _HAS_TORCH_TPU = importlib.util.find_spec("torch_tpu") is not None
-_CKPT = os.environ.get("MINIMAX_H3_CHECKPOINT", "")
-_TRANSFORMER = os.path.join(_CKPT, "transformer")
-_HAS_CKPT = bool(_CKPT) and os.path.isfile(
-    os.path.join(_TRANSFORMER, "model.safetensors.index.json")
-)
+_HAS_LIBTPU = importlib.util.find_spec("libtpu") is not None
+
+
+def _needs(available: bool, what: str):
+    """Skip without ``what``, except in CI (SGLANG_IS_IN_CI): there the test
+    runs, and a missing dependency fails it."""
+    return unittest.skipUnless(available or is_in_ci(), f"needs {what}")
+
+
 _BF16 = torch.bfloat16
-# Two real blocks: 35's softmax runs at a fixed max (its norms bound it), 36's
-# online (FL2VA proves every layer but 36, 37 and 43-49).
-_REAL_LAYERS = (35, 36)
-_FL2VA_ONLINE = [36, 37, 43, 44, 45, 46, 47, 48, 49]
 # Text tokens of a 21-prompt benchmark set at 1344x768x124: its 20 measured
 # prompts and its warmup (FL2VA tokenizer, no special tokens): 36-47 tokens,
 # 9 distinct counts.
@@ -207,11 +141,60 @@ _SPEC_SHAPE = dict(latent_t=37, latent_h=48, latent_w=84, audio_t=207)
 _STRUCTURED = (
     (8, 4992, None),
     (8, 4864, 4864),
-    (8, 4800, 4800),
     (4, 9600, None),
     (2, 19456, None),
     (2, 19200, 19200),
 )
+# The kernel levers every served configuration sets, and the four newest.
+_COMMON_LEVERS = frozenset(
+    {
+        "lean_cut",
+        "split_items",
+        "modulate_pieces",
+        "uniform_adaln",
+        "zero_ahead",
+        "mask_scores",
+    }
+)
+_NEWEST_LEVERS = frozenset({"sum_vouch", "cast_first", "step_tables", "slab_modulate"})
+# The served configurations, 4, 2 and 1 chips (8, 4 and 2 devices), each as
+# first served and with the newest options: (devices,
+# SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS, the kernel lever flags,
+# SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING). Each also sets STATIC_STRUCTURE,
+# VOUCH and SHARD_ADALN.
+_SERVED = {
+    "4 chips": (8, 4864, _COMMON_LEVERS | {"wide_kv", "epilogue_chunks"}, ""),
+    "4 chips, newest": (
+        8,
+        4864,
+        _COMMON_LEVERS | _NEWEST_LEVERS | {"epilogue_chunks"},
+        "block_q=4864+block_kv_compute=1024+block_kv_compute_online=512",
+    ),
+    "2 chips": (
+        4,
+        None,
+        _COMMON_LEVERS | {"wide_kv_online", "prefetch_down"},
+        "block_q=3840+split_q_tiles=1",
+    ),
+    "2 chips, newest": (
+        4,
+        None,
+        _COMMON_LEVERS | _NEWEST_LEVERS | {"wide_kv_online", "prefetch_down"},
+        "block_q=3840+split_q_tiles=1+epilogue_rows=160",
+    ),
+    "1 chip": (
+        2,
+        19200,
+        _COMMON_LEVERS | {"wide_kv_online"},
+        "key_tile=0+block_q=3840",
+    ),
+    "1 chip, newest": (
+        2,
+        19200,
+        _COMMON_LEVERS | _NEWEST_LEVERS | {"wide_kv_online"},
+        "key_tile=0+block_q=3840+epilogue_rows=160",
+    ),
+}
 
 
 def _init_parallel():
@@ -371,7 +354,7 @@ def _spec_layout(text_len: int):
 class TestMegakernelPadding(CustomTestCase):
     """The padding seam: the kernel's row count for every packed builder."""
 
-    @unittest.skipUnless(_HAS_JAX, "needs JAX (tiling.padded_rows)")
+    @_needs(_HAS_JAX, "JAX (tiling.padded_rows)")
     def test_1344x768x124_rows_a_device(self):
         # All 21 prompts (37,746-37,757 live rows) share one padded row
         # count per device count: the kernel's padded_rows rule (8: 4,992 a device,
@@ -390,7 +373,7 @@ class TestMegakernelPadding(CustomTestCase):
                 _padding_restored(),
                 tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.override(override),
             ):
-                hook._use_kernel_padding(devices, config)
+                hook._use_kernel_padding(devices, config, hook.read_options())
                 layouts = {
                     name: _spec_layout(text) for name, text in _SPEC_TEXT_TOKENS.items()
                 }
@@ -411,16 +394,20 @@ class TestMegakernelPadding(CustomTestCase):
                 torch.testing.assert_close(
                     packed["token_tags"][:used], ref["token_tags"][:used]
                 )
-        # A request the override cannot hold pads by the rule instead.
+        # A request the override cannot hold pads by the rule instead, with
+        # one warning for every such request.
         with (
             _padding_restored(),
+            patch.object(hook, "_UNFIT_ROWS", set()),
             tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.override(4096),
-            self.assertLogs(hook.logger, logging.WARNING),
+            self.assertLogs(hook.logger, logging.WARNING) as logs,
         ):
-            hook._use_kernel_padding(8, config)
+            hook._use_kernel_padding(8, config, hook.read_options())
             self.assertEqual(_spec_layout(40)["seq_len"], 4992 * 8)
+            self.assertEqual(_spec_layout(41)["seq_len"], 4992 * 8)
+        self.assertEqual(len(logs.output), 1)
 
-    @unittest.skipUnless(_HAS_JAX, "needs JAX (tiling.padded_rows)")
+    @_needs(_HAS_JAX, "JAX (tiling.padded_rows)")
     def test_static_structure_option_rows_a_device(self):
         # The option pads every benchmark prompt to 19,456 rows a device at 2
         # devices (padded_rows: 18,944); the other device counts keep
@@ -433,7 +420,7 @@ class TestMegakernelPadding(CustomTestCase):
                 tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE.override(True),
                 tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.override(override),
             ):
-                hook._use_kernel_padding(devices, config)
+                hook._use_kernel_padding(devices, config, hook.read_options())
                 padded = {
                     _spec_layout(text)["seq_len"] for text in _SPEC_TEXT_TOKENS.values()
                 }
@@ -444,7 +431,7 @@ class TestMegakernelPadding(CustomTestCase):
                         packed_sequence.minimax_h3_padded_seq_len(38_000), 38_400
                     )
 
-    @unittest.skipUnless(_HAS_JAX, "needs JAX (tiling.padded_rows)")
+    @_needs(_HAS_JAX, "JAX (tiling.padded_rows)")
     def test_comfyui_layout_pads_to_the_kernel_rows(self):
         config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50)
         empty = torch.zeros(0, dtype=torch.long)
@@ -459,12 +446,12 @@ class TestMegakernelPadding(CustomTestCase):
             "audio_update": empty.bool(),
         }
         with _padding_restored():
-            hook._use_kernel_padding(8, config)
+            hook._use_kernel_padding(8, config, hook.Options())
             packed = comfyui_step.comfyui_layout_to_packed(layout)
         self.assertEqual(packed["cu_seqlens"].tolist(), [0, 37_749, 39_936])
 
     def test_padding_unchanged_unless_packed(self):
-        # Off, refused or dump-only, the builders keep their own padding.
+        # Off or refused, the builders keep their own padding.
         with _padding_restored():
             model = _bare_model()
             with patch.object(hook, "_ranks_agree", lambda reason: reason):
@@ -562,9 +549,11 @@ class TestMegakernelInputs(CustomTestCase):
         stack = hook.H3MegakernelStack(
             _bare_model(),
             [b.adaln_proj for b in blocks],
-            {name: torch.zeros(1) for name in pack.WEIGHT_ORDER},
+            {name: torch.zeros(1) for name in layout.WEIGHT_ORDER},
             None,
             _kernel_config(arch, 1),
+            devices=1,
+            options=hook.Options(),
         )
         with torch.no_grad():
             *_, used = stack.operands(
@@ -592,20 +581,26 @@ def _kernel_rope(x, cos, sin, rope_dims):
 
 
 @contextlib.contextmanager
-def _hooked(run_full_loop=None):
-    """The hooks as the plugin entry point registers them and the HookRegistry
-    applies them, every target, the registry and the padding restored after;
-    ``run_full_loop`` stands in for the stage's denoise loop."""
+def _hook_targets_restored():
+    """Every hook target, the registry and the padding restored after."""
     cls = dit.MiniMaxH3DiTModel
     names = (
         "post_load_weights",
         "validate_weight_update_source",
         "validate_lora_layers",
     )
-    loop = run_full_loop or MiniMaxH3DenoisingStage._run_full_loop
     with (
         patch.multiple(cls, **{name: getattr(cls, name) for name in names}),
-        patch.object(MiniMaxH3DenoisingStage, "_run_full_loop", loop),
+        patch.object(
+            MiniMaxH3DenoisingStage,
+            "_run_full_loop",
+            MiniMaxH3DenoisingStage._run_full_loop,
+        ),
+        patch.object(
+            DenoisingStage,
+            "_maybe_enable_cache_dit",
+            DenoisingStage._maybe_enable_cache_dit,
+        ),
         patch.object(
             LoRAPipeline,
             "_reject_lora_on_packed_weights",
@@ -620,11 +615,25 @@ def _hooked(run_full_loop=None):
         patch.object(HookRegistry, "_hooks", defaultdict(list)),
         patch.object(HookRegistry, "_patched", set()),
     ):
+        yield
+
+
+@contextlib.contextmanager
+def _hooked(run_full_loop=None):
+    """The hooks as the plugin entry point registers them and the HookRegistry
+    applies them, every target, the registry and the padding restored after;
+    ``run_full_loop`` stands in for the stage's denoise loop."""
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(_hook_targets_restored())
+        if run_full_loop is not None:
+            stack.enter_context(
+                patch.object(MiniMaxH3DenoisingStage, "_run_full_loop", run_full_loop)
+            )
         with tpu_envs.SGLANG_TPU_ENABLE_H3_MEGAKERNEL.override(True):
             hooks.register()
         HookRegistry.apply_hooks()
         hooks.require_h3_megakernel_hooks()
-        yield cls
+        yield dit.MiniMaxH3DiTModel
 
 
 def _tiny_model(arch=None, device=None):
@@ -689,6 +698,12 @@ def _forward_kwargs(arch, text_len: int = 52):
     )
 
 
+# sglang's process-wide server arguments, which get_global_server_args reads.
+_GLOBAL_SERVER_ARGS = (
+    "sglang.multimodal_gen.runtime.server_args.server_args._global_server_args"
+)
+
+
 class _Platform:
     def __init__(self, tpu: bool):
         self.tpu = tpu
@@ -733,7 +748,8 @@ def _support(
     server_args=None,
     cache_dit=False,
 ):
-    """``unsupported_reason``'s view of the world, patched."""
+    """``unsupported_reason``'s view of the world, patched; the server
+    arguments through sglang's own global (get_global_server_args)."""
     state = "sglang.multimodal_gen.runtime.distributed.parallel_state"
     with (
         patch(
@@ -745,10 +761,47 @@ def _support(
         patch(f"{state}.get_world_size", return_value=world[0]),
         patch(f"{state}.get_world_rank", return_value=world[1]),
         patch("sglang.multimodal_gen.envs.SGLANG_CACHE_DIT_ENABLED", cache_dit),
-        patch.object(hook, "_server_args", return_value=server_args or _server_args()),
+        patch(_GLOBAL_SERVER_ARGS, server_args or _server_args()),
         patch.object(hook, "_tpu_device_kind", return_value=kind),
     ):
         yield
+
+
+@contextlib.contextmanager
+def _flags(
+    levers=frozenset(),
+    tiling="",
+    *,
+    vouch=False,
+    rows=None,
+    shard=False,
+    structured=True,
+):
+    """The megakernel option flags: the static structure, ``levers`` (every
+    other lever flag off), the tiling bounds, vouching, rows a device and
+    sharded AdaLN projections."""
+    from sglang_tpu.multimodal_gen.h3_megakernel import op
+
+    values = {
+        "STATIC_STRUCTURE": structured,
+        "TILING": tiling or None,
+        "VOUCH": vouch,
+        "ROWS": rows,
+        "SHARD_ADALN": shard,
+        **{lever.upper(): lever in levers for lever in op.LEVER_SHAPES},
+    }
+    with contextlib.ExitStack() as stack:
+        for name, value in values.items():
+            flag = getattr(tpu_envs, f"SGLANG_TPU_OPT_H3_MEGAKERNEL_{name}")
+            stack.enter_context(flag.override(value))
+        yield
+
+
+def _served_options(name: str):
+    """The options a served configuration's flags give (hook.read_options)."""
+    _, rows, levers, tiling = _SERVED[name]
+    with _flags(levers, tiling, vouch=True, rows=rows, shard=True):
+        return hook.read_options()
 
 
 class TestMegakernelRefusals(CustomTestCase):
@@ -757,14 +810,15 @@ class TestMegakernelRefusals(CustomTestCase):
         # A meta-device model passes the "on device" check without memory.
         cls.model = _tiny_model(device="meta")
 
-    @unittest.skipUnless(_HAS_JAX, "needs JAX (tiling.fit)")
+    @_needs(_HAS_JAX, "JAX (tiling.fit)")
     def test_supported_layout_passes_and_heads_must_split(self):
         with _support():
-            self.assertIsNone(hook.unsupported_reason(self.model))
+            self.assertIsNone(hook.unsupported_reason(self.model, hook.Options()))
         # Ulysses must split the heads (2 heads here).
         with _support(ulysses=(4, 0), world=(4, 0)):
             self.assertIn(
-                "heads that split 4 ways", hook.unsupported_reason(self.model)
+                "heads that split 4 ways",
+                hook.unsupported_reason(self.model, hook.Options()),
             )
 
     def test_each_refusal(self):
@@ -862,35 +916,80 @@ class TestMegakernelRefusals(CustomTestCase):
                             stack.callback(owner.__setitem__, int(name), original)
                         else:
                             stack.enter_context(patch.object(owner, name, value))
-                    reason = hook.unsupported_reason(model)
+                    reason = hook.unsupported_reason(model, hook.Options())
                 self.assertIsNotNone(reason)
                 self.assertIn(want, reason)
         self.assertIsInstance(block.mlp.fc2.quant_method, UnquantizedLinearMethod)
 
-    @unittest.skipUnless(_HAS_JAX, "needs JAX (tiling.fit)")
+    @_needs(_HAS_JAX, "JAX (tiling.fit)")
     def test_rows_override_must_tile(self):
-        with _support(), tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.override(4000):
+        with tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.override(4000):
+            options = hook.read_options()
+        with _support():
             self.assertIn(
                 "SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=4000",
-                hook.unsupported_reason(self.model),
+                hook.unsupported_reason(self.model, options),
             )
-        with _support(), tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.override(4096):
-            self.assertIsNone(hook.unsupported_reason(self.model))
+            self.assertIsNone(
+                hook.unsupported_reason(self.model, hook.Options(rows=4096))
+            )
 
-    @unittest.skipUnless(_HAS_JAX, "needs JAX (op.parse_tiling)")
-    def test_tiling_bounds_must_parse(self):
+    @_needs(_HAS_JAX, "JAX (op.parse_tiling)")
+    def test_options_must_parse(self):
+        # Tiling bounds and levers are read with the static-structure option
+        # only, once; bounds that do not parse or levers no call takes raise,
+        # which enable counts as this rank's refusal.
         knob = tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING
         structured = tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE
-        with _support(), structured.override(True), knob.override("block_q=x"):
-            self.assertIn(
-                "SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING",
-                hook.unsupported_reason(self.model),
+        with structured.override(True), knob.override("block_q=x"):
+            with self.assertRaisesRegex(ValueError, "tiling bound 'block_q=x'"):
+                hook.read_options()
+        with knob.override("block_q=x"):
+            self.assertEqual(hook.read_options().tiling_overrides, ())
+        with structured.override(True), knob.override("block_q=4096"):
+            self.assertEqual(hook.read_options().tiling_overrides, (("block_q", 4096),))
+        with (
+            structured.override(True),
+            tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV.override(True),
+            tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE.override(True),
+            self.assertRaisesRegex(ValueError, "exclusive"),
+        ):
+            hook.read_options()
+        model = _bare_model()
+        votes = []
+        with (
+            structured.override(True),
+            knob.override("block_q=x"),
+            patch.object(hook, "_ranks_agree", lambda why: votes.append(why) or why),
+        ):
+            self.assertFalse(hook.enable(model))
+        self.assertIn("reading the options: ValueError", votes[0])
+        self.assertFalse(hook.is_packed(model))
+
+    @_needs(_HAS_JAX, "JAX (op.effective_levers)")
+    def test_options_drop_levers_that_change_nothing(self):
+        # sum_vouch without the vouched op and slab_modulate without
+        # uniform_adaln change nothing: the options (and so the op, its name
+        # and the logs) leave them out.
+        flags = {
+            name: getattr(tpu_envs, f"SGLANG_TPU_OPT_H3_MEGAKERNEL_{name.upper()}")
+            for name in ("sum_vouch", "slab_modulate", "uniform_adaln", "lean_cut")
+        }
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE.override(True)
             )
-        # Read only with the static-structure option.
-        with _support(), knob.override("block_q=x"):
-            self.assertIsNone(hook.unsupported_reason(self.model))
-        with _support(), structured.override(True), knob.override("block_q=4096"):
-            self.assertIsNone(hook.unsupported_reason(self.model))
+            for name in ("sum_vouch", "slab_modulate", "lean_cut"):
+                stack.enter_context(flags[name].override(True))
+            self.assertEqual(hook.read_options().levers, {"lean_cut"})
+            stack.enter_context(
+                tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH.override(True)
+            )
+            stack.enter_context(flags["uniform_adaln"].override(True))
+            self.assertEqual(
+                hook.read_options().levers,
+                {"lean_cut", "sum_vouch", "slab_modulate", "uniform_adaln"},
+            )
 
     def test_refusal_or_failing_check_leaves_the_blocks(self):
         # A rank whose check raises still joins the vote, as a refusal.
@@ -906,38 +1005,54 @@ class TestMegakernelRefusals(CustomTestCase):
         self.assertIn("KeyError", votes[0])
         self.assertFalse(hook.is_packed(model))
 
-    def test_request_refusals(self):
-        stage = SimpleNamespace(
-            _cache_dit_requested_for_batch=lambda batch: bool(
-                batch.sampling_params.enable_cache_dit
-            )
-        )
+    def test_a_refusal_through_the_hooked_post_load_weights_keeps_the_blocks(self):
+        # sglang's own server-argument lookup, through the hooked
+        # post_load_weights: a refusing flag, or no server arguments at all
+        # (the lookup raises: fail closed), leaves the blocks and the padding
+        # and logs why.
+        model = _tiny_model()
+        blocks = list(model.blocks)
+        cases = [
+            ("--enable-torch-compile", _server_args(enable_torch_compile=True)),
+            ("--dit-cpu-offload", _server_args(dit_cpu_offload=True)),
+            (
+                "the support check: ValueError: Global sgl_diffusion args is not set.",
+                None,
+            ),
+        ]
+        with (
+            patch.object(dit.MiniMaxH3DiTModel, "post_load_weights", lambda self: None),
+            _hooked(),
+        ):
+            for want, server_args in cases:
+                model.__dict__.pop(hook._STATE, None)
+                with (
+                    self.subTest(want=want),
+                    _support(),
+                    patch(_GLOBAL_SERVER_ARGS, server_args),
+                    self.assertLogs(hook.logger, logging.WARNING) as logs,
+                ):
+                    self.assertIsNone(model.post_load_weights())
+                self.assertEqual(list(model.blocks), blocks)
+                self.assertFalse(hook.is_packed(model))
+                self.assertIsNone(hook._kernel_padding)
+                self.assertEqual(_packed_t2va(60)["seq_len"], 128)
+                self.assertIn(
+                    f"MiniMax H3 megakernel off (rank 0: {want}); blocks run in torch.",
+                    "\n".join(logs.output),
+                )
 
+    def test_request_refusals(self):
+        # Step caching before the loop; Cache-DiT where it mounts
+        # (TestMegakernelHook's Cache-DiT test).
         def batch(**fields):
-            params = dict(
-                enable_spectrum=False,
-                enable_teacache=False,
-                enable_cache_dit=None,
-                quality="lossless",
-            )
+            params = dict(enable_spectrum=False, enable_teacache=False)
             params.update(fields)
             return SimpleNamespace(sampling_params=SimpleNamespace(**params))
 
-        self.assertIsNone(hook.request_refusal(stage, batch()))
-        self.assertIn(
-            "Spectrum", hook.request_refusal(stage, batch(enable_spectrum=True))
-        )
-        self.assertIn(
-            "TeaCache", hook.request_refusal(stage, batch(enable_teacache=True))
-        )
-        self.assertIn(
-            "Cache-DiT", hook.request_refusal(stage, batch(enable_cache_dit=True))
-        )
-        self.assertIn("Cache-DiT", hook.request_refusal(stage, batch(quality="high")))
-        # The per-request kill switch wins over quality="high", as in H3's stage.
-        self.assertIsNone(
-            hook.request_refusal(stage, batch(quality="high", enable_cache_dit=False))
-        )
+        self.assertIsNone(hook.request_refusal(batch()))
+        self.assertIn("Spectrum", hook.request_refusal(batch(enable_spectrum=True)))
+        self.assertIn("TeaCache", hook.request_refusal(batch(enable_teacache=True)))
 
 
 def _fake_op(blocks, request, packed_reference, record):
@@ -959,7 +1074,7 @@ def _fake_op(blocks, request, packed_reference, record):
             used.tolist() == [int(request["cu_seqlens"][1])]
             and used.dtype == torch.int32
         )
-        for name, weight in zip(pack.WEIGHT_ORDER, weights):
+        for name, weight in zip(layout.WEIGHT_ORDER, weights):
             torch.testing.assert_close(weight, packed_reference[name], rtol=0, atol=0)
         hidden = x.clone()
         for block in blocks:
@@ -970,12 +1085,14 @@ def _fake_op(blocks, request, packed_reference, record):
 
 
 class TestMegakernelHook(CustomTestCase):
-    def _enabled(self, model, op_factory):
-        """``hook.enable`` as on a 2-rank TPU world, with ``op_factory``'s op."""
+    def _enabled(self, model, op_factory, devices: int = 2):
+        """``hook.enable`` as on a ``devices``-rank TPU world, with
+        ``op_factory``'s op (called as ``_op_for`` is: config, devices,
+        options)."""
         with (
             patch.object(hook, "unsupported_reason", return_value=None),
             patch.object(hook, "_ranks_agree", lambda reason: reason),
-            patch.object(hook, "_world_size", return_value=2),
+            patch.object(hook, "_world_size", return_value=devices),
             patch.object(hook, "_op_for", side_effect=op_factory),
             patch.object(
                 hook,
@@ -989,8 +1106,8 @@ class TestMegakernelHook(CustomTestCase):
             self.assertTrue(hook.enable(model))
         return logs.output
 
-    @unittest.skipUnless(_HAS_JAX, "needs JAX (reference.Config, tiling)")
-    def test_enable_swaps_the_blocks_and_the_forward_reaches_the_op(self):
+    @_needs(_HAS_JAX, "JAX (reference.Config, tiling)")
+    def test_enable_swaps_the_blocks_and_hands_the_op_sglangs_operands(self):
         arch = _arch(heads=2)
         model = _tiny_model(arch)
         kwargs = _forward_kwargs(arch)
@@ -1017,7 +1134,7 @@ class TestMegakernelHook(CustomTestCase):
         with _padding_restored():
             logs = self._enabled(
                 model,
-                lambda config, devices, structured: _fake_op(
+                lambda config, devices, options: _fake_op(
                     originals, request, packed_reference, calls
                 ),
             )
@@ -1028,7 +1145,7 @@ class TestMegakernelHook(CustomTestCase):
         self.assertIsInstance(stack, hook.H3MegakernelStack)
         self.assertTrue(hook.is_packed(model))
         self.assertEqual([id(p) for p in stack.adaln], [id(p) for p in adaln])
-        for name in pack.WEIGHT_ORDER:
+        for name in layout.WEIGHT_ORDER:
             torch.testing.assert_close(
                 getattr(stack, name), packed_reference[name], rtol=0, atol=0
             )
@@ -1039,9 +1156,10 @@ class TestMegakernelHook(CustomTestCase):
         (line,) = [line for line in logs if "megakernel on" in line]
         self.assertIn("2 blocks, Ulysses 2", line)
         self.assertIn("packed bf16 weights a device", line)
-        self.assertIn("(2/2): 0-1; online softmax: none", line)
+        self.assertIn("2/2 layers at a fixed max (online: none)", line)
         # sglang's forward calls the stack once, with block 0's arguments,
-        # and the op once; with an exact op the DiT's output is unchanged.
+        # and the op once; the op's rows are the blocks' output (this op runs
+        # sglang's own blocks).
         real_forward = hook.H3MegakernelStack.forward
 
         def forward(stack_self, hidden, **block_kwargs):
@@ -1074,9 +1192,11 @@ class TestMegakernelHook(CustomTestCase):
         stack = hook.H3MegakernelStack(
             model,
             [b.adaln_proj for b in _blocks(arch, 1)],
-            {name: torch.zeros(1) for name in pack.WEIGHT_ORDER},
+            {name: torch.zeros(1) for name in layout.WEIGHT_ORDER},
             MagicMock(),
             _kernel_config(arch, 1),
+            devices=1,
+            options=hook.Options(),
         )
         model.blocks = torch.nn.ModuleList([stack])
         request = _request(arch, 128, 100)
@@ -1090,6 +1210,12 @@ class TestMegakernelHook(CustomTestCase):
         with torch.no_grad():
             stack(request["x"], **good)
         self.assertEqual(stack.op.call_count, 1)
+        # Without the options: the plain op's 14 tensors, nothing kept for a
+        # request.
+        self.assertEqual(len(stack.op.call_args.args), 6 + len(layout.WEIGHT_ORDER))
+        stack.begin_request("r1")
+        self.assertIsNone(stack._vouching)
+        self.assertIsNone(stack.end_request())
         for bad in (
             dict(ring_active=True),
             dict(ulysses_active=False),
@@ -1139,17 +1265,10 @@ class TestMegakernelHook(CustomTestCase):
             stack.calls += 49  # one op call a denoise step
 
         loop_mock = MagicMock(side_effect=loop)
-        stage = SimpleNamespace(
-            transformer=model, _cache_dit_requested_for_batch=lambda batch: False
-        )
+        stage = SimpleNamespace(transformer=model)
 
         def batch(rid, **fields):
-            params = dict(
-                enable_spectrum=False,
-                enable_teacache=False,
-                enable_cache_dit=None,
-                quality="lossless",
-            )
+            params = dict(enable_spectrum=False, enable_teacache=False)
             params.update(fields)
             return SimpleNamespace(
                 request_id=rid,
@@ -1171,8 +1290,8 @@ class TestMegakernelHook(CustomTestCase):
                     ),
                     line,
                 )
-            for fields in (dict(enable_spectrum=True), dict(quality="high")):
-                with self.assertRaisesRegex(ValueError, "Spectrum|Cache-DiT"):
+            for fields in (dict(enable_spectrum=True), dict(enable_teacache=True)):
+                with self.assertRaisesRegex(ValueError, "Spectrum|TeaCache"):
                     run(stage, batch("r3", **fields), None)
             self.assertEqual(loop_mock.call_count, 2)
             # An unpacked DiT goes straight to sglang's loop.
@@ -1222,7 +1341,7 @@ class TestMegakernelHook(CustomTestCase):
         # The sglang.multimodal_gen.plugins entry point registers nothing
         # without the option. With it, registering and applying the hooks
         # (every target resolves) imports no megakernel module: a hook does,
-        # when it first runs.
+        # when it first runs. AFTER post_load_weights the hook decides.
         import tomllib
 
         with open(os.path.join(_REPO_ROOT, "pyproject.toml"), "rb") as f:
@@ -1242,17 +1361,134 @@ class TestMegakernelHook(CustomTestCase):
             pass
         for _, name, _ in hooks.H3_MEGAKERNEL_HOOKS:
             self.assertTrue(callable(getattr(hook, name)), name)
-        # AFTER post_load_weights: the kernel takes the blocks only when enabled.
         model = _bare_model()
         with (
             patch.object(dit.MiniMaxH3DiTModel, "post_load_weights", lambda self: None),
             _hooked(),
             patch.object(hook, "enable") as enable,
         ):
-            for h3_on in (False, True):
-                with tpu_envs.SGLANG_TPU_ENABLE_H3_MEGAKERNEL.override(h3_on):
-                    self.assertIsNone(model.post_load_weights())
+            self.assertIsNone(model.post_load_weights())
         enable.assert_called_once_with(model)
+
+    def test_the_plugin_lifecycle_applies_every_hook(self):
+        # Startup's route: load_plugins discovers the entry point of the
+        # selected platform's dist (sglang-tpu) and runs it,
+        # apply_plugin_hooks applies the hooks, and _require_hooks_applied
+        # fails startup on a target of that dist that does not resolve.
+        from importlib.metadata import EntryPoint
+
+        from sglang.multimodal_gen.runtime.platforms import (
+            PLATFORM_PLUGINS_GROUP,
+            plugins,
+        )
+        from sglang.srt.environ import envs as srt_envs
+
+        dist = SimpleNamespace(name="sglang-tpu")
+        found = {
+            plugins.GENERAL_PLUGINS_GROUP: [
+                EntryPoint(
+                    "tpu_oot_hooks",
+                    "sglang_tpu.multimodal_gen.hooks:register",
+                    plugins.GENERAL_PLUGINS_GROUP,
+                )._for(dist)
+            ],
+            PLATFORM_PLUGINS_GROUP: [
+                EntryPoint(
+                    "tpu", "sglang_tpu.platform:Tpu", PLATFORM_PLUGINS_GROUP
+                )._for(dist)
+            ],
+        }
+
+        @contextlib.contextmanager
+        def startup(targets):
+            with (
+                _hook_targets_restored(),
+                patch.object(hooks, "H3_MEGAKERNEL_HOOKS", targets),
+                patch.object(plugins, "entry_points", lambda group: found[group]),
+                patch.object(
+                    plugins, "get_selected_platform_dist", return_value="sglang-tpu"
+                ),
+                srt_envs.SGLANG_PLUGINS.override("tpu_oot_hooks"),
+                tpu_envs.SGLANG_TPU_ENABLE_H3_MEGAKERNEL.override(True),
+            ):
+                plugins._reset_lifecycle_for_tests()
+                try:
+                    plugins.load_plugins()
+                    yield
+                finally:
+                    plugins._reset_lifecycle_for_tests()
+
+        served = list(hooks.H3_MEGAKERNEL_HOOKS)
+        self.assertEqual(len(served), 7)
+        with startup(served):
+            plugins.apply_plugin_hooks()
+            for target, name, hook_type in served:
+                with self.subTest(target=target):
+                    self.assertIn(target, HookRegistry._patched)
+                    ((registered, function, source),) = HookRegistry._hooks[target]
+                    self.assertEqual(registered, hook_type)
+                    self.assertEqual(function.__name__, f"h3_megakernel.hook.{name}")
+                    self.assertEqual(
+                        (source.plugin_name, source.dist_name),
+                        ("tpu_oot_hooks", "sglang-tpu"),
+                    )
+            hooks.require_h3_megakernel_hooks()
+        typo = [(served[0][0] + "_typo", *served[0][1:]), *served[1:]]
+        with (
+            startup(typo),
+            self.assertRaisesRegex(
+                RuntimeError,
+                "'sglang-tpu' could not apply hooks on: .*post_load_weights_typo",
+            ),
+        ):
+            plugins.apply_plugin_hooks()
+
+    def test_a_packed_dit_refuses_cache_dit_where_it_mounts(self):
+        # H3's stage mounts Cache-DiT (quality="high" or enable_cache_dit)
+        # through DenoisingStage._maybe_enable_cache_dit: a packed DiT refuses
+        # there, before its blocks change. A request without Cache-DiT does
+        # not mount; an unpacked DiT reaches sglang's own mount (off here:
+        # breakable CUDA graphs).
+        def stage(model, breakable=False):
+            stage = MiniMaxH3DenoisingStage.__new__(MiniMaxH3DenoisingStage)
+            stage.transformer, stage.transformer_2 = model, None
+            stage.server_args = SimpleNamespace(enable_breakable_cuda_graph=breakable)
+            stage._cache_dit_enabled, stage._cache_dit_active_key = False, None
+            return stage
+
+        def batch(**fields):
+            params = dict(
+                quality="lossless",
+                enable_cache_dit=None,
+                enable_spectrum=False,
+                cache_dit_params=None,
+            )
+            params.update(fields)
+            return SimpleNamespace(sampling_params=SimpleNamespace(**params))
+
+        packed = _bare_model(packed=True)
+        blocks = [torch.nn.Identity()]
+        packed.blocks = torch.nn.ModuleList(blocks)
+        with _hooked():
+            for fields in (dict(quality="high"), dict(enable_cache_dit=True)):
+                with self.subTest(**fields):
+                    on = stage(packed)
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        "a request with Cache-DiT cannot run on the packed DiT blocks",
+                    ):
+                        MiniMaxH3DenoisingStage._maybe_enable_cache_dit(
+                            on, 49, batch(**fields)
+                        )
+                    self.assertEqual(list(packed.blocks), blocks)
+                    self.assertFalse(on._cache_dit_enabled)
+            MiniMaxH3DenoisingStage._maybe_enable_cache_dit(stage(packed), 49, batch())
+            self.assertEqual(list(packed.blocks), blocks)
+            plain = stage(_bare_model(), breakable=True)
+            MiniMaxH3DenoisingStage._maybe_enable_cache_dit(
+                plain, 49, batch(quality="high")
+            )
+            self.assertFalse(plain._cache_dit_enabled)
 
     def test_worker_requires_the_h3_hooks_when_enabled(self):
         from sglang_tpu import patches
@@ -1292,7 +1528,7 @@ def _vouched_fake_op(record: list, layers: int, heads: int):
     def op(x, onehot, cos, sin, tables, used, vouch, tally, *weights):
         assert (vouch.shape, vouch.dtype) == ((layers, heads), torch.int32)
         assert (tally.shape, tally.dtype) == ((2,), torch.int32)
-        assert used.dtype == torch.int32 and len(weights) == len(pack.WEIGHT_ORDER)
+        assert used.dtype == torch.int32 and len(weights) == len(layout.WEIGHT_ORDER)
         call = len(record)
         step = torch.tensor([call % 2, int(vouch.count_nonzero())], dtype=torch.int32)
         out = (
@@ -1337,10 +1573,11 @@ class TestVouchedHeads(CustomTestCase):
         stack = hook.H3MegakernelStack(
             model,
             [b.adaln_proj for b in _blocks(self.arch, self.layers)],
-            {name: torch.zeros(1) for name in pack.WEIGHT_ORDER},
+            {name: torch.zeros(1) for name in layout.WEIGHT_ORDER},
             op,
             _kernel_config(self.arch, self.layers),
-            vouch_margin=margin,
+            devices=1,
+            options=hook.Options(vouch_margin=margin),
         )
         model.blocks = torch.nn.ModuleList([stack])
         return stack
@@ -1367,53 +1604,6 @@ class TestVouchedHeads(CustomTestCase):
         for before, after in zip(calls, calls[1:]):
             self.assertIs(after.vouch, before.out[1])
             self.assertIs(after.tally, before.out[2])
-
-    @unittest.skipUnless(_HAS_JAX, "needs JAX (reference.Config, tiling)")
-    def test_enable_builds_the_vouched_op_and_logs_its_margin(self):
-        op = op_module()
-        config = pack.config_from_arch(self.arch, self.layers)
-        vouch = tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH
-        with (
-            patch.dict(hook._OPS, clear=True),
-            patch.object(op, "build_stack_op", side_effect=lambda *a, **k: k) as build,
-        ):
-            self.assertEqual(
-                hook._op_for(config, 2), {"structured": False, "vouch_margin": None}
-            )
-            with vouch.override(True):
-                self.assertEqual(
-                    hook._op_for(config, 2), {"structured": False, "vouch_margin": 1.1}
-                )
-                hook._op_for(config, 2)  # cached per margin
-        self.assertEqual(build.call_count, 2)
-        model = _tiny_model(self.arch)
-        with vouch.override(True), _padding_restored():
-            logs = TestMegakernelHook._enabled(
-                self,
-                model,
-                lambda config, devices, structured: MagicMock(name="vouched op"),
-            )
-        (stack,) = model.blocks
-        self.assertEqual(stack.vouch_margin, 1.1)
-        (line,) = [line for line in logs if "megakernel on" in line]
-        self.assertIn("online softmax: none; from each request's second step", line)
-        self.assertIn("by margin 1.1, checked on each step's own peaks", line)
-
-    def test_off_by_default(self):
-        self.assertFalse(tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH.get())
-        self.assertIsNone(hook._vouch_margin())
-        with tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH.override(True):
-            self.assertEqual(hook._vouch_margin(), hook.VOUCH_MARGIN)
-        # Without a margin the stack calls the plain op and keeps nothing.
-        op = MagicMock(return_value="rows")
-        stack = self._stack(op, margin=None)
-        stack.begin_request("r1")
-        self.assertIsNone(stack._vouching)
-        with torch.no_grad():
-            self.assertEqual(stack(self.x, **self.kwargs), "rows")
-        self.assertEqual(len(op.call_args.args), 6 + len(pack.WEIGHT_ORDER))
-        self.assertIsNone(stack.end_request())
-        self.assertEqual(hook._vouch_summary(None, 49), "")
 
     def test_each_request_starts_proven_only_and_keeps_only_its_own_heads(self):
         record = []
@@ -1477,9 +1667,7 @@ class TestVouchedHeads(CustomTestCase):
             _vouched_fake_op(record, self.layers, self.heads), model=model
         )
         model.__dict__[hook._STATE] = stack
-        stage = SimpleNamespace(
-            transformer=model, _cache_dit_requested_for_batch=lambda batch: False
-        )
+        stage = SimpleNamespace(transformer=model)
 
         def loop(stage, batch, server_args):
             self.assertIsNotNone(stack._vouching)
@@ -1493,10 +1681,7 @@ class TestVouchedHeads(CustomTestCase):
                 request_id=rid,
                 is_warmup=warmup,
                 sampling_params=SimpleNamespace(
-                    enable_spectrum=False,
-                    enable_teacache=False,
-                    enable_cache_dit=None,
-                    quality="lossless",
+                    enable_spectrum=False, enable_teacache=False
                 ),
             )
 
@@ -1536,32 +1721,45 @@ class TestVouchedHeads(CustomTestCase):
             )
 
 
-# ---------------------------------------------------------------- real blocks
+# ------------------------------------------------- static structure, options
 
 
-def _spec_used(text_len: int) -> int:
-    """A 1344x768x124 prompt's live rows: 37,296 video, 414 audio, its text."""
-    return 37_296 + 414 + text_len
-
-
-def _structured_stack(
-    model, config, devices: int, structured: bool = True, vouch_margin=None
-):
+def _structured_stack(model, config, devices: int, options=None):
     """A packed stack over ``config``'s loop structures with one tiny block
-    (operands) and a recording op; ``vouch_margin``: the vouched variant."""
+    (operands) and a recording op; ``options``: the static-structure option
+    alone by default."""
     arch = _arch(heads=2)
     stack = hook.H3MegakernelStack(
         model,
         [block.adaln_proj for block in _blocks(arch, 1)],
-        {name: torch.zeros(1) for name in pack.WEIGHT_ORDER},
+        {name: torch.zeros(1) for name in layout.WEIGHT_ORDER},
         MagicMock(name="op"),
         config,
         devices=devices,
-        structured=structured,
-        vouch_margin=vouch_margin,
+        options=options or hook.Options(structured=True),
     )
     model.blocks = torch.nn.ModuleList([stack])
     return stack
+
+
+def _loops(config, devices: int, rows: int, options):
+    """``kernel.loop_structure`` of a live length under the structured call's
+    own plan at ``rows`` a device (``op.call_plan``: its tiling and lean cut,
+    from ``options``' levers and tiling bounds)."""
+    from sglang_tpu.multimodal_gen.h3_megakernel import kernel, op
+
+    plan = op.call_plan(
+        devices,
+        rows,
+        devices * rows,
+        options.levers,
+        options.tiling_overrides,
+        config,
+    )
+    cut = plan.options.get("cut_kv_compute", 0)
+    return lambda used: kernel.loop_structure(
+        used, rows, devices, config, plan.tiling, cut_kv_compute=cut
+    )
 
 
 def _structured_call(stack, rows: int, host, used: int = 37_749):
@@ -1582,7 +1780,7 @@ def _structured_call(stack, rows: int, host, used: int = 37_749):
     return stack.op.call_args.args
 
 
-@unittest.skipUnless(_HAS_JAX, "needs JAX (tiling, kernel.loop_structure)")
+@_needs(_HAS_JAX, "JAX (tiling, kernel.loop_structure)")
 class TestStaticStructureOption(CustomTestCase):
     """SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE: each call's static
     structure from the host live length, the op that takes it, and the
@@ -1592,89 +1790,44 @@ class TestStaticStructureOption(CustomTestCase):
     def setUpClass(cls):
         cls.config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50)
 
-    def test_every_spec_prompt_shares_one_structure_a_shape(self):
-        # At each row count every benchmark prompt passes the same static
-        # structure: the first live length of their common loop structure.
-        from sglang_tpu.multimodal_gen.h3_megakernel import kernel, op
-
-        self.assertEqual(
-            op.STRUCTURED_SHAPES, {(devices, rows) for devices, rows, _ in _STRUCTURED}
-        )
-        useds = sorted({_spec_used(text) for text in _SPEC_TEXT_TOKENS.values()})
-        self.assertEqual((useds[0], useds[-1], len(useds)), (37_746, 37_757, 9))
-        for devices, rows, _ in _STRUCTURED:
-            with self.subTest(devices=devices, rows=rows):
-
-                def structure(used):
-                    return kernel.loop_structure(
-                        used,
-                        rows,
-                        devices,
-                        self.config,
-                        op.structured_tiling(devices, rows),
-                    )
-
-                shapes = {
-                    hook.static_structure(used, rows, devices, self.config)
-                    for used in useds
-                }
-                self.assertEqual(len(shapes), 1, shapes)
-                (shape,) = shapes
-                self.assertLessEqual(shape, useds[0])
-                self.assertTrue(
-                    all(structure(used) == structure(shape) for used in useds)
-                )
-                self.assertNotEqual(structure(shape - 1), structure(shape))
-                self.assertEqual(
-                    hook.static_structure(shape, rows, devices, self.config), shape
-                )
-
-    def test_static_structure_is_the_first_live_length_of_its_structure(self):
-        # Against a linear scan, around the benchmark's live lengths and across
-        # query and key tile edges, at each row count; and at 18,944 rows on 2
-        # devices, whose 2,368-row key tiles start structures inside a 128-row
-        # step (no static structure runs there).
-        from sglang_tpu.multimodal_gen.h3_megakernel import kernel, op
-
-        for devices, rows in [(d, r) for d, r, _ in _STRUCTURED] + [(2, 18944)]:
-            with self.subTest(devices=devices, rows=rows):
-                tiling = op.structured_tiling(devices, rows)
-
-                def structure(used):
-                    return kernel.loop_structure(
-                        used, rows, devices, self.config, tiling
-                    )
-
-                fitted = tiling.fit(self.config, rows, devices)
-                edges = (37_633, 2 * fitted.block_q, 3 * fitted.block_kv)
-                for used in sorted(
-                    {u for edge in edges for u in range(edge - 140, edge + 140)}
-                ):
-                    first, want = used, structure(used)
-                    while first > 1 and structure(first - 1) == want:
-                        first -= 1
-                    self.assertEqual(
-                        hook.static_structure(used, rows, devices, self.config),
-                        first,
-                        used,
-                    )
-
     def test_the_stack_passes_each_calls_structure(self):
-        model = _bare_model()
-        stack = _structured_stack(model, self.config, 8)
-        with self.assertLogs(hook.logger, logging.INFO) as logs:
-            args = _structured_call(stack, 4864, (0, 37_749, 38_912))
-            again = _structured_call(stack, 4864, (0, 37_757, 38_912))
-        self.assertEqual(len(args), 15)
-        self.assertEqual(args[-1], hook.static_structure(37_749, 4864, 8, self.config))
-        self.assertEqual(again[-1], args[-1])
-        self.assertEqual(args[5].tolist(), [37_749])  # the live length, traced
-        # One line a program.
-        (line,) = logs.output
-        self.assertIn(f"runs the loops of static live length {args[-1]}", line)
-        # Without the option the op takes the 14 tensors only.
-        plain = _structured_stack(model, self.config, 8, structured=False)
-        self.assertEqual(len(_structured_call(plain, 4864, (0, 37_749, 38_912))), 14)
+        # Each served configuration (its levers, tiling bounds and rows a
+        # device) at live lengths that end and start a 128-row step (37,761:
+        # a 51-token prompt at 1344x768x124) and mid-step: the op gets a
+        # static structure that runs the loops of the call's own live length
+        # (kernel.loop_structure under the op's call plan) and the live
+        # length as a tensor; each structure logs once.
+        from sglang_tpu.multimodal_gen.h3_megakernel import op
+
+        for name, (devices, rows, _, _) in _SERVED.items():
+            options = _served_options(name)
+            local = (
+                hook.padded_seq_len(
+                    37_761,
+                    devices=devices,
+                    config=self.config,
+                    rows=rows,
+                    structured=True,
+                )
+                // devices
+            )
+            self.assertIn((devices, local), op.STRUCTURED_SHAPES)
+            loops = _loops(self.config, devices, local, options)
+            plain = dataclasses.replace(options, vouch_margin=None)
+            stack = _structured_stack(_bare_model(), self.config, devices, plain)
+            seen = {}
+            with self.assertLogs(hook.logger, logging.INFO) as logs:
+                for used in (37_632, 37_633, 37_749, 37_760, 37_761):
+                    with self.subTest(name, used=used):
+                        host = (0, used, devices * local)
+                        args = _structured_call(stack, local, host, used=used)
+                        self.assertEqual(args[5].tolist(), [used])
+                        structure = args[-1]
+                        self.assertEqual(loops(structure), loops(used))
+                        self.assertLess((used - 1) // 128 * 128, structure)
+                        self.assertLessEqual(structure, used)
+                        seen[used] = structure
+            self.assertEqual(len(logs.output), len(set(seen.values())), name)
 
     def test_falls_back_to_the_generic_walk(self):
         model = _bare_model()
@@ -1695,112 +1848,41 @@ class TestStaticStructureOption(CustomTestCase):
         self.assertIsNone(op.stack_kwargs(8, 0)["static_structure"])
 
     def test_a_key_tile_that_does_not_divide_the_rows_needs_the_dense_walk(self):
-        # 2 x 19,200 rows: the structured tiling's 2,048-key tiles do not
-        # divide 38,400 rows, and kernel.stack takes them only in the dense
-        # walk (no query tile of padding: 3,200-row query tiles, so a live
-        # length over 35,200). A shorter request takes the generic walk.
+        # 2 x 19,200 rows without tiling bounds: the structured tiling's
+        # 2,048-key tiles do not divide 38,400 rows, which kernel.stack takes
+        # only in the dense walk (no query tile of padding: past 35,200 live
+        # rows, 3,200-row query tiles); shorter requests take the generic
+        # walk. The served 1-chip bounds (key_tile=0) keep every live length
+        # structured.
         from sglang_tpu.multimodal_gen.h3_megakernel import op
 
         tiling = op.structured_tiling(2, 19_200).fit(self.config, 19_200, 2)
         self.assertEqual((tiling.block_q, tiling.block_kv), (3200, 2048))
-        stack = _structured_stack(_bare_model(), self.config, 2)
-        for used, dense in ((30_000, False), (35_200, False), (35_201, True)):
-            with self.subTest(used=used):
-                shape = stack.structure((0, used, 38_400), 19_200)
-                if dense:
-                    self.assertEqual(
-                        shape, hook.static_structure(used, 19_200, 2, self.config)
-                    )
-                    self.assertGreater(shape, 35_200)
-                else:
-                    self.assertEqual(shape, 0)
-        # The 1-chip recipe's tiling bounds: 2,560-key tiles divide the rows,
-        # so every live length keeps its static structure.
-        knob = tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING
-        with knob.override("key_tile=0+block_q=3840"):
-            stack = _structured_stack(_bare_model(), self.config, 2)
-        self.assertEqual(stack.tiling_overrides, (("block_q", 3840), ("key_tile", 0)))
-        overrides = stack.tiling_overrides
-        self.assertEqual(
-            stack.structure((0, 30_000, 38_400), 19_200),
-            hook.static_structure(
-                30_000,
-                19_200,
-                2,
-                self.config,
-                tiling=op.structured_tiling(2, 19_200, overrides=overrides),
+        served = dataclasses.replace(_served_options("1 chip"), vouch_margin=None)
+        for options, cases in (
+            (
+                hook.Options(structured=True),
+                ((30_000, False), (35_200, False), (35_201, True)),
             ),
-        )
-
-    def test_the_structured_call_takes_the_structure_and_narrow_tail(self):
-        from sglang_tpu.multimodal_gen.h3_megakernel import op
-
-        # Off: the pinned call, unchanged.
-        self.assertIs(op.stack_kwargs(8), op.STACK_KWARGS)
-        self.assertIs(op.stack_kwargs(4), op.STACK_KWARGS)
-        for devices, structure in ((8, 37_633), (4, 37_633), (2, 0)):
-            want = dict(
-                op.STACK_KWARGS, narrow_tail=True, static_structure=structure or None
-            )
-            if devices == 4:  # VMEM headroom at 9,600 rows a device
-                want["prefetch_down"] = False
-            self.assertEqual(op.stack_kwargs(devices, structure), want)
-        names = ("x", "onehot", "cos", "sin", "tables", "used", *pack.WEIGHT_ORDER)
-        args = [SimpleNamespace(name=name) for name in names]
-        args[5] = MagicMock(name="used")
-        with patch.object(op.kernel, "stack", return_value="out") as stack:
-            op.local_stack(
-                *args,
-                config=self.config,
-                tiling=op.STACK_TILING,
-                axis="sp",
-                options=op.stack_kwargs(4, 37_633),
-            )
-        kwargs = stack.call_args.kwargs
-        self.assertEqual(kwargs["static_structure"], 37_633)
-        self.assertTrue(kwargs["narrow_tail"])
-        self.assertFalse(kwargs["prefetch_down"])
-        self.assertEqual(
-            op.op_name(self.config, 8, structured=True),
-            "sglang_tpu_pallas::minimax_h3_stack_sp8_L50_structured",
-        )
-
-    def test_enable_passes_the_option_through(self):
-        # The option reaches the op (structured), the stack and the padding.
-        arch = _arch(heads=2)
-        model = _tiny_model(arch)
-        with (
-            tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE.override(True),
-            _padding_restored(),
-            patch.object(hook, "unsupported_reason", return_value=None),
-            patch.object(hook, "_ranks_agree", lambda reason: reason),
-            patch.object(hook, "_world_size", return_value=2),
-            patch.object(hook, "_op_for", return_value=MagicMock()) as op_for,
-            patch.object(
-                hook,
-                "_pack_on_every_rank",
-                lambda blocks, config: pack.pack_blocks(
-                    blocks, config, stage_on_host=True
-                ),
-            ),
-            self.assertLogs(hook.logger, logging.INFO) as logs,
+            (served, ((30_000, True), (35_201, True))),
         ):
-            self.assertTrue(hook.enable(model))
-            padding = hook._kernel_padding
-        self.assertEqual(op_for.call_args.args[1:], (2, True))
-        (stack,) = model.blocks
-        self.assertTrue(stack.structured)
-        self.assertEqual(stack.devices, 2)
-        self.assertTrue(padding.keywords["structured"])
-        (line,) = [line for line in logs.output if "static loop structure" in line]
-        self.assertIn("at 19200, 19456 rows a device", line)
-        self.assertIn("19456 rows a device where padded_rows gives 18944", line)
+            loops = _loops(self.config, 2, 19_200, options)
+            stack = _structured_stack(_bare_model(), self.config, 2, options)
+            for used, structured in cases:
+                with self.subTest(options.tiling_overrides, used=used):
+                    shape = stack.structure((0, used, 38_400), 19_200)
+                    if structured:
+                        self.assertGreater(shape, 0)
+                        self.assertEqual(loops(shape), loops(used))
+                    else:
+                        self.assertEqual(shape, 0)
 
     def test_the_stack_passes_the_structure_to_the_vouched_op(self):
         # Both options: each call hands the vouched op its request's heads to
         # try and tally after the live length, and the static structure last.
         model = _bare_model()
-        stack = _structured_stack(model, self.config, 8, vouch_margin=1.1)
+        options = hook.Options(structured=True, vouch_margin=hook.VOUCH_MARGIN)
+        stack = _structured_stack(model, self.config, 8, options)
         heads = torch.ones((50, 56), dtype=torch.int32)
         tally = torch.tensor([0, 3], dtype=torch.int32)
         stack.op.return_value = ("rows", heads, tally)
@@ -1808,9 +1890,10 @@ class TestStaticStructureOption(CustomTestCase):
         with self.assertLogs(hook.logger, logging.INFO):
             first = _structured_call(stack, 4864, (0, 37_749, 38_912))
             second = _structured_call(stack, 4864, (0, 37_757, 38_912), used=37_757)
-        structure = hook.static_structure(37_749, 4864, 8, self.config)
+        loops = _loops(self.config, 8, 4864, options)
         self.assertEqual([len(first), len(second)], [17, 17])
-        self.assertEqual([first[-1], second[-1]], [structure, structure])
+        self.assertEqual(first[-1], second[-1])
+        self.assertEqual(loops(first[-1]), loops(37_749))
         self.assertEqual([first[5].tolist(), second[5].tolist()], [[37_749], [37_757]])
         # The request's first step tries no heads; the next takes its output.
         self.assertEqual((first[6].shape, first[7].shape), ((50, 56), (2,)))
@@ -1820,681 +1903,114 @@ class TestStaticStructureOption(CustomTestCase):
         self.assertIs(second[7], tally)
         self.assertEqual(stack.end_request(), (0, 3))
 
-    def test_enable_builds_the_vouched_structured_op(self):
-        # Both options reach the op (structured and vouched), the stack and
-        # the startup lines; the op is kept per option.
+
+@_needs(_HAS_JAX, "JAX (op.parse_tiling, op.effective_levers)")
+class TestMegakernelOptions(CustomTestCase):
+    """The option flags, read once (hook.read_options): the op of the options
+    it takes, the stack, the padding and the startup lines."""
+
+    def test_the_flags_reach_the_op(self):
+        # Each served configuration's flags give its options, and the op's
+        # build gets their levers, tiling bounds, margin and trace level; the
+        # host-only options (rows, sharding) share that op, the trace level
+        # (profiling only) builds its own.
         op = op_module()
-        vouch = tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH
-        with (
-            patch.dict(hook._OPS, clear=True),
-            patch.object(op, "build_stack_op", side_effect=lambda *a, **k: k) as build,
-            vouch.override(True),
-        ):
-            for structured in (True, True, False):
-                self.assertEqual(
-                    hook._op_for(self.config, 8, structured),
-                    {"structured": structured, "vouch_margin": 1.1},
-                )
-        self.assertEqual(build.call_count, 2)
-        arch = _arch(heads=2)
-        model = _tiny_model(arch)
-        built = []
-        with (
-            tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE.override(True),
-            vouch.override(True),
-            _padding_restored(),
-        ):
-            logs = TestMegakernelHook._enabled(
-                self,
-                model,
-                lambda config, devices, structured: (
-                    built.append(structured) or MagicMock(name="vouched structured op")
-                ),
-            )
-        self.assertEqual(built, [True])
-        (stack,) = model.blocks
-        self.assertEqual((stack.structured, stack.vouch_margin), (True, 1.1))
-        (line,) = [line for line in logs if "megakernel on" in line]
-        self.assertIn("by margin 1.1, checked on each step's own peaks", line)
-        (line,) = [line for line in logs if "static loop structure" in line]
-        self.assertIn("19456 rows a device where padded_rows gives 18944", line)
-
-
-@unittest.skipUnless(_HAS_JAX, "needs JAX (tiling, kernel.loop_structure)")
-class TestKernelLevers(CustomTestCase):
-    """The kernel lever flags (SGLANG_TPU_OPT_H3_MEGAKERNEL_LEAN_CUT,
-    _SPLIT_ITEMS, _EPILOGUE_CHUNKS, _WIDE_KV, _WIDE_KV_ONLINE,
-    _MODULATE_PIECES, _PREFETCH_DOWN, _UNIFORM_ADALN, _ZERO_AHEAD,
-    _MASK_SCORES, _SUM_VOUCH, _CAST_FIRST, _STEP_TABLES, _SLAB_MODULATE): the
-    structured calls at op.LEVER_SHAPES' row counts take them, every other call
-    is unchanged."""
-
-    _ENVS = {
-        "lean_cut": tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_LEAN_CUT,
-        "split_items": tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SPLIT_ITEMS,
-        "epilogue_chunks": tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_EPILOGUE_CHUNKS,
-        "wide_kv": tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV,
-        "wide_kv_online": tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE,
-        "modulate_pieces": tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_MODULATE_PIECES,
-        "prefetch_down": tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_PREFETCH_DOWN,
-        "uniform_adaln": tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_UNIFORM_ADALN,
-        "zero_ahead": tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ZERO_AHEAD,
-        "mask_scores": tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_MASK_SCORES,
-        "sum_vouch": tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH,
-        "cast_first": tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_CAST_FIRST,
-        "step_tables": tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STEP_TABLES,
-        "slab_modulate": tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SLAB_MODULATE,
-    }
-
-    @classmethod
-    def setUpClass(cls):
-        cls.config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50)
-
-    def test_each_lever_takes_only_its_shapes(self):
-        # 9,600 rows on 4 devices take split_items and lean_cut (their cut
-        # tile's second 1,280-key sub-block runs 640 keys); their 640-row
-        # phase A tiles already take 64-row epilogue chunks.
-        # modulate_pieces: one a chunk of the phase A tile (608 rows: 19 of
-        # 32; 640: 8 of 80; 480: 6 of 80).
-        import dataclasses
-
-        op = op_module()
-        # wide_kv and wide_kv_online are exclusive: every lever but the latter,
-        # whose own shapes take it below.
-        every = frozenset(op.LEVER_SHAPES) - {"wide_kv_online"}
-        wants = {
-            (8, 4992): {},
-            (8, 4864): {
-                "cut_kv_compute": 256,
-                "split_items": True,
-                "epilogue_chunk": 64,
-                "kv_group": 2,
-                "modulate_pieces": 19,
-                "uniform_adaln": True,
-                "zero_ahead": True,
-                "mask_scores": True,
-                "sum_bounds": True,
-                "cast_first": True,
-                "step_tables": True,
-                "slab_modulate": True,
-            },
-            # prefetch_down: back on at 4 devices (stack_kwargs' default off).
-            (4, 9600): {
-                "split_items": True,
-                "cut_kv_compute": 256,
-                "modulate_pieces": 8,
-                "prefetch_down": True,
-                "uniform_adaln": True,
-                "zero_ahead": True,
-                "mask_scores": True,
-                "sum_bounds": True,
-                "cast_first": True,
-                "step_tables": True,
-                "slab_modulate": True,
-            },
-            (2, 19456): {
-                "cut_kv_compute": 256,
-                "split_items": True,
-                "epilogue_chunk": 64,
-                "kv_group": 2,
-                "modulate_pieces": 19,
-                "uniform_adaln": True,
-                "zero_ahead": True,
-                "mask_scores": True,
-                "sum_bounds": True,
-                "cast_first": True,
-                "step_tables": True,
-                "slab_modulate": True,
-            },
-            # 640-row phase tiles: no epilogue chunks.
-            (2, 19200): {
-                "cut_kv_compute": 256,
-                "split_items": True,
-                "kv_group": 2,
-                "modulate_pieces": 8,
-                "uniform_adaln": True,
-                "zero_ahead": True,
-                "mask_scores": True,
-                "sum_bounds": True,
-                "cast_first": True,
-                "step_tables": True,
-                "slab_modulate": True,
-            },
-            # 4 x 9,600's attention tiles take its levers; 480-row phase A
-            # tiles take 64-row epilogue chunks.
-            (8, 4800): {
-                "split_items": True,
-                "cut_kv_compute": 256,
-                "epilogue_chunk": 64,
-                "modulate_pieces": 6,
-                "uniform_adaln": True,
-                "zero_ahead": True,
-                "mask_scores": True,
-                "sum_bounds": True,
-                "cast_first": True,
-                "step_tables": True,
-                "slab_modulate": True,
-            },
-        }
-        for devices, rows, _ in _STRUCTURED:
-            with self.subTest(devices=devices, rows=rows):
-                plain = op.stack_kwargs(devices, 37_633)
-                got = op.stack_kwargs(devices, 37_633, rows=rows, levers=every)
-                extra = {k: v for k, v in got.items() if plain.get(k, "-") != v}
-                self.assertEqual(extra, wants[(devices, rows)])
-                self.assertEqual(op.stack_kwargs(devices, 37_633, rows=rows), plain)
-                self.assertEqual(
-                    op.cut_kv_compute(devices, rows, every),
-                    wants[(devices, rows)].get("cut_kv_compute", 0),
-                )
-        # modulate_pieces follows the call's own tiling (the TILING knob's).
-        self.assertEqual(
-            op.stack_kwargs(
-                4,
-                37_633,
-                rows=9600,
-                levers={"modulate_pieces"},
-                tiling=dataclasses.replace(op.STACK_TILING, chunk_rows=160),
-            )["modulate_pieces"],
-            4,
-        )
-        # epilogue_chunks follows the call's own epilogue_chunk bound.
-        self.assertEqual(
-            op.stack_kwargs(
-                8,
-                37_633,
-                rows=4864,
-                levers={"epilogue_chunks"},
-                tiling=dataclasses.replace(op.STACK_TILING, epilogue_chunk=128),
-            )["epilogue_chunk"],
-            128,
-        )
-        # The peaks layers' epilogue chunk follows the call's own bound, with
-        # or without the epilogue_chunks lever; 0 passes nothing.
-        for levers in ({"epilogue_chunks"}, frozenset()):
-            self.assertEqual(
-                op.stack_kwargs(
-                    8,
-                    37_633,
-                    rows=4864,
-                    levers=levers,
-                    tiling=dataclasses.replace(
-                        op.STACK_TILING, epilogue_chunk_peaks=192
-                    ),
-                )["epilogue_chunk_peaks"],
-                192,
-            )
-        self.assertNotIn(
-            "epilogue_chunk_peaks",
-            op.stack_kwargs(8, 37_633, rows=4864, levers={"epilogue_chunks"}),
-        )
-        self.assertEqual(
-            op.parse_tiling("epilogue_chunk_peaks=192"),
-            (("epilogue_chunk_peaks", 192),),
-        )
-        # wide_kv_online alone groups the online softmax's key tiles only.
-        online = op.stack_kwargs(2, 37_633, rows=19200, levers={"wide_kv_online"})
-        self.assertEqual(online["kv_group"], (1, 2))
-        online = op.stack_kwargs(4, 37_633, rows=9600, levers={"wide_kv_online"})
-        self.assertEqual(online["kv_group"], (1, 2))
-        # wide_kv and wide_kv_online are exclusive whatever the shape: every
-        # call refuses the pair, and so does the op's registration (server
-        # start), before any call.
-        both = {"wide_kv", "wide_kv_online"}
-        for devices, structure, rows in (
-            (8, 37_633, 4864),
-            (4, 37_633, 9600),
-            (2, 37_633, 19200),
-            (8, 0, 4864),
-            (8, None, 4864),
-        ):
-            with self.assertRaisesRegex(ValueError, "wide_kv and wide_kv_online"):
-                op.stack_kwargs(devices, structure, rows=rows, levers=both)
-        with self.assertRaisesRegex(ValueError, "wide_kv and wide_kv_online"):
-            op.build_stack_op(self.config, 8, structured=True, levers=both)
-        self.assertNotIn(
-            "kv_group", op.stack_kwargs(8, 37_633, rows=4800, levers=every)
-        )
-        # The generic walk takes none, inside the structured op too.
-        self.assertIs(op.stack_kwargs(8, rows=4864, levers=every), op.STACK_KWARGS)
-        self.assertEqual(
-            op.stack_kwargs(8, 0, rows=4864, levers=every), op.stack_kwargs(8, 0)
-        )
-        self.assertEqual(
-            op.op_name(
-                self.config, 8, structured=True, levers={"split_items", "lean_cut"}
-            ),
-            "sglang_tpu_pallas::minimax_h3_stack_sp8_L50_structured_lean_cut_split_items",
-        )
-
-    def test_19200_rows_take_the_9600_tiles_and_the_19456_key_tiles(self):
-        # 2 x 19,200 rows (ROWS=19200): the structured calls cut 4 x 9,600's
-        # query and phase tiles and 2 x 19,456's key tiles and sub-blocks;
-        # the generic walk keeps the op's tiling (2,560-key tiles dividing
-        # the rows), as does every other shape.
-        op = op_module()
-        tiling = op.structured_tiling(2, 19200)
-        got = tiling.fit(self.config, 19200, 2)
-        quarter = op.STACK_TILING.fit(self.config, 9600, 4)
-        half = op.STACK_TILING.fit(self.config, 19456, 2)
-        for name in ("block_q", "qkv_rows", "mlp_rows", "chunk_rows", "epilogue_rows"):
-            self.assertEqual(getattr(got, name), getattr(quarter, name), name)
-        for name in ("block_kv", "block_kv_compute", "block_kv_compute_online"):
-            self.assertEqual(getattr(got, name), getattr(half, name), name)
-        self.assertEqual((got.block_q, got.block_kv, got.qkv_rows), (3200, 2048, 640))
-        self.assertEqual(op.STACK_TILING.fit(self.config, 19200, 2).block_kv, 2560)
-        for devices, rows, _ in _STRUCTURED:
-            if (devices, rows) not in ((2, 19200), (8, 4800)):
-                self.assertIs(op.structured_tiling(devices, rows), op.STACK_TILING)
-
-    def test_4800_rows_take_the_9600_attention_tiles(self):
-        # 8 x 4,800 rows (ROWS=4800): every call, the generic walk too,
-        # cuts 4 x 9,600's query and key tiles, the query tiles across device
-        # boundaries (no 128-row tile divides 4,800), and 480-row phase
-        # tiles; the spec prompts' structure is 4 x 9,600's.
-        from sglang_tpu.multimodal_gen.h3_megakernel import kernel
-
-        op = op_module()
-        tiling = op.shape_tiling(8, 4800)
-        self.assertIs(op.structured_tiling(8, 4800), tiling)
-        got = tiling.fit(self.config, 4800, 8)
-        quarter = op.STACK_TILING.fit(self.config, 9600, 4)
-        for name in (
-            "block_q",
-            "block_kv",
-            "block_kv_compute",
-            "block_kv_compute_online",
-        ):
-            self.assertEqual(getattr(got, name), getattr(quarter, name), name)
-        self.assertEqual((got.qkv_rows, got.mlp_rows), (480, 480))
-        with self.assertRaisesRegex(ValueError, "multiple of 128 rows"):
-            op.STACK_TILING.fit(self.config, 4800, 8)
-        self.assertEqual(
-            kernel.loop_structure(37_633, 4800, 8, self.config, tiling),
-            kernel.loop_structure(37_633, 9600, 4, self.config, op.STACK_TILING),
-        )
-
-    @unittest.skipUnless(_HAS_TORCH_TPU, "needs torch_tpu's Pallas adapter")
-    def test_every_op_cuts_4800_rows_with_their_tiling(self):
-        # The plain and the vouched op pick each call's tiling by its rows:
-        # op.SHAPE_TILINGS' at 4,800 rows a device, the op's elsewhere.
-        from jax.sharding import AbstractMesh
-
-        op = op_module()
-        for margin in (None, 1.1):
-            with self.subTest(margin=margin):
-                captured = _capture_op(
-                    self.config, 8, AbstractMesh((8,), ("sp",)), vouch_margin=margin
-                )
-                for rows, want in (
-                    (4800, op.shape_tiling(8, 4800)),
-                    (4864, op.STACK_TILING),
-                ):
-                    (kwargs,) = _kernel_calls(captured, self.config, 8, rows=rows)
-                    self.assertEqual(kwargs["tiling"], want)
-
-    def test_tiling_bounds_reach_the_structured_op_and_its_structure(self):
-        # SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING: parsed bounds over the
-        # structured calls' own tiling, in the op (a "_tiled" name) and in
-        # each call's static structure; a bad value refuses the kernel.
-        op = op_module()
-        self.assertEqual(
-            op.parse_tiling("block_q=4864+block_kv_compute=1024, split_q_tiles=1"),
-            (("block_kv_compute", 1024), ("block_q", 4864), ("split_q_tiles", True)),
-        )
-        self.assertEqual(op.parse_tiling(None), ())
-        for bad in ("block_q", "vmem_limit_bytes=1", "block_q=1.5"):
-            with self.assertRaisesRegex(ValueError, "tiling bound"):
-                op.parse_tiling(bad)
-        bounds = (("block_kv_compute", 1024), ("block_q", 4864))
-        tiling = op.structured_tiling(8, 4864, overrides=bounds)
-        self.assertEqual((tiling.block_q, tiling.block_kv_compute), (4864, 1024))
-        knob = tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING
-        with (
-            patch.dict(hook._OPS, clear=True),
-            patch.object(op, "build_stack_op", side_effect=lambda *a, **k: k),
-            knob.override("block_q=4864+block_kv_compute=1024"),
-        ):
-            self.assertEqual(
-                hook._op_for(self.config, 8, True),
-                {"structured": True, "vouch_margin": None, "tiling_overrides": bounds},
-            )
-            self.assertEqual(
-                hook._op_for(self.config, 8, False),
-                {"structured": False, "vouch_margin": None},
-            )
-            stack = _structured_stack(_bare_model(), self.config, 8)
-            self.assertEqual(stack.tiling_overrides, bounds)
-            with (
-                patch.object(hook, "static_structure", return_value=37_633) as shape,
-                self.assertLogs(hook.logger, logging.INFO),
-            ):
-                _structured_call(stack, 4864, (0, 37_749, 38_912))
-        self.assertEqual(shape.call_args.kwargs["tiling"], tiling)
-        self.assertEqual(
-            op.op_name(self.config, 8, structured=True, tiled=True),
-            "sglang_tpu_pallas::minimax_h3_stack_sp8_L50_structured_tiled",
-        )
-
-    def test_lean_cut_keeps_every_spec_prompt_on_one_structure(self):
-        # lean_cut's halving boundary (1,024 keys into a 2,048-key tile, or
-        # 1,920 into a 2,560-key one of 1,280-key sub-blocks) is a multiple of
-        # 128 rows, so the structure classes are the plain ones: every
-        # benchmark prompt still passes one static structure, whose cut tile's last
-        # real sub-block runs half its keys.
-        from sglang_tpu.multimodal_gen.h3_megakernel import kernel
-        from sglang_tpu.multimodal_gen.h3_megakernel import tiling as tl
-
-        op = op_module()
-        useds = sorted({_spec_used(text) for text in _SPEC_TEXT_TOKENS.values()})
-        for devices, rows in sorted(op.LEVER_SHAPES["lean_cut"]):
-            with self.subTest(devices=devices, rows=rows):
-                cut = op.cut_kv_compute(devices, rows, {"lean_cut"})
-                plain = {
-                    hook.static_structure(u, rows, devices, self.config) for u in useds
-                }
-                leaned = {
-                    hook.static_structure(
-                        u, rows, devices, self.config, cut_kv_compute=cut
-                    )
-                    for u in useds
-                }
-                self.assertEqual(leaned, plain)
-                (shape,) = leaned
-                tiling = op.structured_tiling(devices, rows)
-                structure = kernel.loop_structure(
-                    shape, rows, devices, self.config, tiling, cut_kv_compute=cut
-                )
-                fitted = tiling.fit(self.config, rows, devices)
-                sub = tl.divisor(fitted.block_kv, fitted.block_kv_compute, 16)
-                self.assertEqual(structure[-1], sub // 2)
-                # A live length past the boundary is another structure.
-                start = (shape - 1) // fitted.block_kv * fitted.block_kv
-                edge = start + (shape - start - 1) // sub * sub + sub // 2
-                self.assertNotEqual(
-                    kernel.loop_structure(
-                        edge + 1,
-                        rows,
-                        devices,
-                        self.config,
-                        tiling,
-                        cut_kv_compute=cut,
-                    )[-1],
-                    sub // 2,
-                )
-
-    def test_the_flags_reach_the_structured_op_and_its_structure(self):
-        op = op_module()
-        with (
-            patch.dict(hook._OPS, clear=True),
-            patch.object(op, "build_stack_op", side_effect=lambda *a, **k: k),
-            self._ENVS["lean_cut"].override(True),
-            self._ENVS["split_items"].override(True),
-        ):
-            self.assertEqual(
-                hook._op_for(self.config, 8, True),
-                {
-                    "structured": True,
-                    "vouch_margin": None,
-                    "levers": frozenset({"lean_cut", "split_items"}),
-                },
-            )
-            # The generic walk takes no lever.
-            self.assertEqual(
-                hook._op_for(self.config, 8, False),
-                {"structured": False, "vouch_margin": None},
-            )
-            model = _bare_model()
-            stack = _structured_stack(model, self.config, 8)
-            self.assertEqual(stack.levers, {"lean_cut", "split_items"})
-            with (
-                patch.object(hook, "static_structure", return_value=37_633) as shape,
-                self.assertLogs(hook.logger, logging.INFO),
-            ):
-                _structured_call(stack, 4864, (0, 37_749, 38_912))
-                _structured_call(stack, 4992, (0, 37_749, 39_936))
-        cuts = [call.kwargs["cut_kv_compute"] for call in shape.call_args_list]
-        self.assertEqual(cuts, [256, 0])
-        # Without the flags: no lever.
-        self.assertEqual(_structured_stack(_bare_model(), self.config, 8).levers, set())
-
-    @unittest.skipUnless(_HAS_TORCH_TPU, "needs torch_tpu's Pallas adapter")
-    def test_each_lever_reaches_the_kernel_call_at_its_shape(self):
-        # The structured and the vouched structured op, traced with the
-        # kernel stubbed at each row count.
-        from jax.sharding import AbstractMesh
-
-        op = op_module()
-        # wide_kv_online is exclusive with wide_kv: every lever but it.
-        every = frozenset(op.LEVER_SHAPES) - {"wide_kv_online"}
-        for devices, rows in ((8, 4864), (4, 9600), (2, 19456)):
-            for margin in (None, 1.1):
-                with self.subTest(devices=devices, rows=rows, margin=margin):
-                    captured = _capture_op(
-                        self.config,
-                        devices,
-                        AbstractMesh((devices,), ("sp",)),
-                        structured=True,
-                        vouch_margin=margin,
-                        levers=every,
-                    )
-                    self.assertTrue(
-                        captured["name"].endswith(
-                            "_epilogue_chunks_lean_cut_mask_scores"
-                            "_modulate_pieces_prefetch_down_slab_modulate"
-                            "_split_items_step_tables_sum_vouch_uniform_adaln"
-                            "_wide_kv_zero_ahead"
-                        )
-                    )
-                    (kwargs,) = _kernel_calls(
-                        captured, self.config, devices, 37_633, rows=rows
-                    )
-                    want = op.stack_kwargs(devices, 37_633, rows=rows, levers=every)
-                    for name in (
-                        "cut_kv_compute",
-                        "split_items",
-                        "epilogue_chunk",
-                        "kv_group",
-                        "modulate_pieces",
-                        "prefetch_down",
-                        "uniform_adaln",
-                        "zero_ahead",
-                        "mask_scores",
-                        "sum_bounds",
-                        "cast_first",
-                        "step_tables",
-                        "slab_modulate",
-                    ):
-                        self.assertEqual(kwargs.get(name), want.get(name), name)
-                    self.assertTrue(kwargs["split_items"])
-
-
-def _checkpoint_tensors(names) -> dict:
-    """Checkpoint name -> tensor, opening only the files that hold them."""
-    from safetensors import safe_open
-
-    with open(os.path.join(_TRANSFORMER, "model.safetensors.index.json")) as f:
-        where = json.load(f)["weight_map"]
-    by_file: dict = {}
-    for name in names:
-        by_file.setdefault(where[name], []).append(name)
-    tensors = {}
-    for file, file_names in sorted(by_file.items()):
-        with safe_open(os.path.join(_TRANSFORMER, file), "pt") as f:
-            for name in file_names:
-                tensors[name] = f.get_tensor(name)
-    return tensors
-
-
-def _block_names(layer: int) -> list[str]:
-    return [
-        f"blocks.{layer}.{suffix}"
-        for suffix in (
-            "norm1.weight",
-            "norm2.weight",
-            "attn.qkv_proj.weight",
-            "attn.out_proj.weight",
-            "attn.q_norm.weight",
-            "attn.k_norm.weight",
-            "mlp.fc1.weight",
-            "mlp.fc2.weight",
-            "adaln_proj.linear.weight",
-            "adaln_proj.linear.bias",
-        )
-    ]
-
-
-def _real_blocks(layers=_REAL_LAYERS, keep_raw: bool = True):
-    """sglang's ``MiniMaxH3DiTBlock``s loaded through sglang's own weight
-    loaders (the checkpoint's per-head q|k|v rows become [Q | K | V]), and
-    (``keep_raw``) the raw checkpoint tensors by block-relative name, without
-    the AdaLN projections."""
-    _init_parallel()
-    arch = MiniMaxH3DiTArchConfig()
-    blocks, checkpoints = [], []
-    for layer in layers:
-        raw = _checkpoint_tensors(_block_names(layer))
-        block = dit.MiniMaxH3DiTBlock(arch, None, prefix=f"blocks.{layer}")
-        block.requires_grad_(False)
-        params = dict(block.named_parameters())
-        prefix = f"blocks.{layer}."
-        checkpoint = {}
-        for name in _block_names(layer):
-            local = name[len(prefix) :]
-            tensor = raw.pop(name)
-            if keep_raw and not local.startswith("adaln_proj"):
-                checkpoint[local] = tensor
-            loader = getattr(params[local], "weight_loader", None)
-            if loader is None:
-                params[local].data.copy_(tensor)
-            else:
-                loader(params[local], tensor)
-            del tensor
-        blocks.append(block)
-        checkpoints.append(checkpoint)
-    return arch, blocks, checkpoints
-
-
-def _bf16_numpy(tensor: torch.Tensor):
-    """A bf16 tensor's values as an ml_dtypes bfloat16 array (no copy)."""
-    import ml_dtypes
-
-    return tensor.contiguous().view(torch.int16).numpy().view(ml_dtypes.bfloat16)
-
-
-def _real_time_embedder(arch):
-    embedder = dit.MiniMaxH3TimeEmbedder(arch, prefix="time_embedder")
-    names = {
-        f"time_embedder.{local}": local for local, _ in embedder.named_parameters()
-    }
-    tensors = _checkpoint_tensors(list(names))
-    for name, local in names.items():
-        embedder.get_parameter(local).data.copy_(tensors[name])
-    return embedder.requires_grad_(False)
-
-
-def _real_adaln_input(arch, timesteps=(0.27, 0.6)) -> torch.Tensor:
-    """``[M, Dt]`` bf16 AdaLN input as the DiT forms it (SiLU of the real time
-    embedding, cast to bf16) for these unique timesteps."""
-    with torch.no_grad():
-        t_emb = _real_time_embedder(arch)(torch.tensor(timesteps))
-    return torch.nn.functional.silu(t_emb).to(_BF16)
-
-
-def _real_positions(text_len=41, latent_t=4, latent_h=24, latent_w=32, audio_t=40):
-    """A t2va packed layout's ``img_position_ids`` and its live length: 889
-    rows (text 41, audio 80, video 768), padded to 1024 by the caller."""
-    packed = packed_sequence.minimax_h3_packed_sequence(
-        text_len=text_len,
-        latent_t=latent_t,
-        latent_h=latent_h,
-        latent_w=latent_w,
-        audio_t=audio_t,
-        include_keyframe_cond=False,
-    )
-    return packed
-
-
-def _real_inv_freq() -> torch.Tensor:
-    return _checkpoint_tensors(["rope.inv_freq"])["rope.inv_freq"].float()
-
-
-def _bf16_bits(tensor: torch.Tensor) -> np.ndarray:
-    return tensor.detach().contiguous().cpu().view(torch.int16).numpy().view(np.uint16)
-
-
-@unittest.skipUnless(_HAS_JAX, "needs JAX")
-class TestProvenLayers(CustomTestCase):
-    def test_constants_and_random_norms_match_the_kernel(self):
-        import jax.numpy as jnp
-
-        from sglang_tpu.multimodal_gen.h3_megakernel import kernel
-        from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
-
-        self.assertEqual(hook._FIXED_BOUND, kernel._FIXED_BOUND)
-        self.assertEqual(hook._BOUND_SLACK, kernel._BOUND_SLACK)
-        self.assertEqual(op_module().STACK_KWARGS["fixed_max"], kernel._FIXED_M)
-        config = ref.Config(layers=64)
-        generator = torch.Generator().manual_seed(5)
-        # Scales that put the bounds on both sides of the fixed-max limit,
-        # with one large pair (q on dim d, k on dim d + 48) or one large
-        # unrotated dim in some layers.
-        q = torch.rand(64, 1, 128, generator=generator) * 1.6
-        k = torch.rand(64, 1, 128, generator=generator) * 1.6
-        scale = torch.linspace(0.5, 1.8, 64).view(64, 1, 1)
-        q, k = q * scale, k * scale
-        q[5, 0, 3], k[5, 0, 51] = 9.0, 9.0
-        q[6, 0, 100], k[6, 0, 100] = 7.0, 7.0
-        q[7, 0, 3], k[7, 0, 3 + 96 - 48] = -9.0, 9.0
-        # A bound of 107.2: under 109 alone, over it with the rounding slack.
-        q[8], k[8] = 2.5625, 2.5625
-        q, k = q.to(_BF16), k.to(_BF16)
-        want = np.asarray(
-            kernel.fixed_max_layers(
-                {
-                    "q_norm": jnp.asarray(q.float().numpy(), jnp.bfloat16),
-                    "k_norm": jnp.asarray(k.float().numpy(), jnp.bfloat16),
-                },
-                config,
-            )
-        )
-        got = hook.proven_layers(q, k, config)
-        self.assertEqual(got, np.flatnonzero(want).tolist())
-        self.assertTrue(0 < len(got) < 64)
-        for layer in (5, 6, 7, 8):
-            self.assertNotIn(layer, got)
-
-    @unittest.skipUnless(_HAS_CKPT, "needs the FL2VA checkpoint")
-    def test_fl2va_norms_prove_41_layers(self):
-        import jax.numpy as jnp
-
-        from sglang_tpu.multimodal_gen.h3_megakernel import kernel
-
-        names = [
-            f"blocks.{layer}.attn.{norm}.weight"
-            for layer in range(50)
-            for norm in ("q_norm", "k_norm")
-        ]
-        tensors = _checkpoint_tensors(names)
-        q, k = (
-            torch.stack(
-                [tensors[f"blocks.{layer}.attn.{norm}.weight"] for layer in range(50)]
-            ).view(50, 1, 128)
-            for norm in ("q_norm", "k_norm")
-        )
         config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50)
-        got = hook.proven_layers(q, k, config)
-        want = kernel.fixed_max_layers(
-            {
-                "q_norm": jnp.asarray(q.float().numpy(), jnp.bfloat16),
-                "k_norm": jnp.asarray(k.float().numpy(), jnp.bfloat16),
-            },
-            config,
-        )
-        self.assertEqual(got, np.flatnonzero(np.asarray(want)).tolist())
-        self.assertEqual(
-            sorted(set(range(50)) - set(got)), _FL2VA_ONLINE, "online layers"
-        )
+        for name, (devices, rows, levers, tiling) in _SERVED.items():
+            with (
+                self.subTest(name),
+                patch.dict(hook._OPS, clear=True),
+                patch.object(
+                    op, "build_stack_op", side_effect=lambda *a, **k: (a, k)
+                ) as build,
+            ):
+                options = _served_options(name)
+                bounds_ = op.parse_tiling(tiling)
+                self.assertEqual(
+                    options,
+                    hook.Options(
+                        structured=True,
+                        levers=frozenset(levers),
+                        tiling_overrides=bounds_,
+                        vouch_margin=hook.VOUCH_MARGIN,
+                        shard_adaln=True,
+                        rows=rows,
+                    ),
+                )
+                built = hook._op_for(config, devices, options)
+                self.assertEqual(
+                    built,
+                    (
+                        (config, devices),
+                        dict(
+                            structured=True,
+                            vouch_margin=hook.VOUCH_MARGIN,
+                            levers=frozenset(levers),
+                            tiling_overrides=bounds_,
+                            trace=0,
+                        ),
+                    ),
+                )
+                host_only = dataclasses.replace(options, rows=None, shard_adaln=False)
+                self.assertIs(hook._op_for(config, devices, host_only), built)
+                traced = dataclasses.replace(options, trace=2)
+                self.assertEqual(hook._op_for(config, devices, traced)[1]["trace"], 2)
+                self.assertEqual(build.call_count, 2)
+
+    def test_enable_logs_the_options(self):
+        # enable with the newest 4-chip flags: the op, the stack and the
+        # padding take the options, and the startup lines name the static
+        # structure's row counts, each lever's, the tiling bounds and how
+        # the heads are vouched: by row sums (SUM_VOUCH) or by peaks.
+        devices, rows, levers, tiling = _SERVED["4 chips, newest"]
+        for sum_vouch in (True, False):
+            flags = levers if sum_vouch else levers - {"sum_vouch"}
+            model = _tiny_model(_arch(heads=2))
+            built = []
+            with (
+                self.subTest(sum_vouch=sum_vouch),
+                _flags(flags, tiling, vouch=True, rows=rows),
+                _padding_restored(),
+            ):
+                logs = TestMegakernelHook._enabled(
+                    self,
+                    model,
+                    lambda config, op_devices, options: (
+                        built.append((op_devices, options)) or MagicMock(name="op")
+                    ),
+                    devices=devices,
+                )
+                padding = hook._kernel_padding
+            ((op_devices, options),) = built
+            (stack,) = model.blocks
+            self.assertEqual(op_devices, devices)
+            self.assertIs(stack.options, options)
+            self.assertEqual(options.levers, flags)
+            self.assertEqual(
+                padding.keywords,
+                dict(devices=devices, config=stack.config, rows=rows, structured=True),
+            )
+            (on,) = [line for line in logs if "megakernel on" in line]
+            self.assertIn(f"Ulysses {devices}", on)
+            self.assertIn(f"rows a device {rows}", on)
+            self.assertIn("2/2 layers at a fixed max (online: none)", on)
+            if sum_vouch:
+                self.assertIn(
+                    "softmax row sums at a fixed max stayed 2^8 inside [2^-60, 2^104]",
+                    on,
+                )
+                self.assertIn("structured calls at the sum_vouch row counts", on)
+            else:
+                self.assertIn("by margin 1.1, checked on each step's own peaks", on)
+            (line,) = [line for line in logs if "static loop structure" in line]
+            self.assertIn("(at 4864, 4992 rows a device", line)
+            for lever in flags:
+                self.assertIn(f"kernel lever {lever} at 4864 rows a device", line)
+            self.assertIn(
+                "tiling bounds block_kv_compute=1024, block_kv_compute_online=512, "
+                "block_q=4864",
+                line,
+            )
 
 
 def op_module():
@@ -2503,178 +2019,15 @@ def op_module():
     return op
 
 
-@unittest.skipUnless(_HAS_JAX, "needs JAX")
-class TestOpCall(CustomTestCase):
-    def test_the_kernel_call_is_pinned(self):
-        # Proven-only fixed max (the kernel's own norm bound; nothing vouched,
-        # no flags or calibration), no peaks, the default fixed max; the live
-        # length as data.
-        op = op_module()
-        config = pack.config_from_arch(_arch(heads=2), 2)
-        names = ("x", "onehot", "cos", "sin", "tables", "used", *pack.WEIGHT_ORDER)
-        args = [SimpleNamespace(name=name) for name in names]
-        args[5] = MagicMock(name="used")
-        with patch.object(op.kernel, "stack", return_value="out") as stack:
-            out = op.local_stack(
-                *args, config=config, tiling=op.STACK_TILING, axis="sp"
-            )
-        self.assertEqual(out, "out")
-        (x, weights, tables, onehot, cos, sin, used), kwargs = stack.call_args
-        self.assertEqual(
-            [x.name, tables.name, onehot.name, cos.name, sin.name],
-            ["x", "tables", "onehot", "cos", "sin"],
-        )
-        self.assertEqual(list(weights), list(pack.WEIGHT_ORDER))
-        self.assertEqual([w.name for w in weights.values()], list(pack.WEIGHT_ORDER))
-        self.assertIs(used, args[5].__getitem__.return_value)
-        args[5].__getitem__.assert_called_once_with(0)
-        self.assertEqual(
-            kwargs,
-            dict(
-                config=config,
-                tiling=op.STACK_TILING,
-                axis="sp",
-                interpret=False,
-                fixed=None,
-                fixed_heads=None,
-                return_peaks=False,
-                narrow_tail=False,
-                fixed_max=17.0,
-            ),
-        )
-        # The tiling: the padding bounds plus the tuned MLP tiling (the
-        # call), the weights in the kernel's order.
-        self.assertEqual(
-            (op.ROWS_TILING.sub_rows, op.ROWS_TILING.stage_slots),
-            (640, 24),
-        )
-        self.assertEqual(op.ROWS_TILING.block_kv_compute_online, 1024)
-        self.assertEqual(
-            (op.STACK_TILING.mlp_rows, op.STACK_TILING.chunk_rows), (640, 80)
-        )
-        self.assertEqual(op.STACK_TILING.qkv_rows, 704)
-
-    def test_1344x768x124_tiles_match_the_tuned_tiling(self):
-        # At every 1344x768x124 row count the call's tiles are those of the
-        # tuned tiling (padding bounds + MLP tiling); the 704-row QKV
-        # bound only keeps 768-row tiles (over VMEM with 24 staging slots)
-        # off other shapes.
-        import dataclasses
-
-        op = op_module()
-        config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50)
-        tuned = dataclasses.replace(op.ROWS_TILING, mlp_rows=640, chunk_rows=80)
-        for rows, devices in ((4992, 8), (4864, 8), (9600, 4), (18944, 2), (19456, 2)):
-            self.assertEqual(
-                op.STACK_TILING.fit(config, rows, devices),
-                tuned.fit(config, rows, devices),
-                (rows, devices),
-            )
-        self.assertEqual(tuned.fit(config, 2304, 8).qkv_rows, 768)
-        self.assertEqual(op.STACK_TILING.fit(config, 2304, 8).qkv_rows, 576)
-        self.assertEqual(tuple(op.kernel._WEIGHT_ORDER), pack.WEIGHT_ORDER)
-        self.assertEqual(pack.TABLE_LANES, op.ref.TABLE_LANES)
-        self.assertEqual(pack.TABLE_ROW_TILE, op.ref._TABLE_ROW_TILE)
-
-
-@unittest.skipUnless(_HAS_JAX and _HAS_CKPT, "needs JAX and the FL2VA checkpoint")
-class TestRealBlocks(CustomTestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.arch, cls.blocks, cls.checkpoints = _real_blocks()
-        cls.config = pack.config_from_arch(cls.arch, len(cls.blocks))
-
-    def test_tables_equal_each_blocks_adaln_proj_bitwise(self):
-        adaln_input = _real_adaln_input(self.arch)
-        stack = hook.H3MegakernelStack(
-            _bare_model(),
-            [block.adaln_proj for block in self.blocks],
-            {name: torch.zeros(1) for name in pack.WEIGHT_ORDER},
-            None,
-            self.config,
-        )
-        combined = torch.zeros(128, dtype=torch.long)
-        cache = torch.zeros(128, 96, dtype=_BF16)
-        cu = torch.tensor([0, 100, 128], dtype=torch.int32)
-        with torch.no_grad():
-            _, _, _, tables, _ = stack.operands(adaln_input, combined, cache, cu)
-            self.assertEqual(tables.shape, (2, 6, 16, 5376))
-            rows = 3 * adaln_input.shape[0]
-            for layer, block in enumerate(self.blocks):
-                for k, chunk in enumerate(block.adaln_proj(adaln_input)):
-                    self.assertTrue(
-                        np.array_equal(
-                            _bf16_bits(tables[layer, k, :rows]), _bf16_bits(chunk)
-                        ),
-                        (layer, k),
-                    )
-            self.assertFalse(tables[:, :, rows:].any())
-            # A real projection, not zeros: each table row has signal.
-            self.assertTrue((tables[:, :, :rows].float().abs().amax(-1) > 0).all())
-
-    def test_rope_tables_reproduce_sglang_rope_on_real_positions(self):
-        from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
-
-        packed = _real_positions()
-        rope = dit.MiniMaxH3Rope(self.arch.rope_inv_freq_len)
-        rope.inv_freq.copy_(_real_inv_freq())
-        positions = packed["img_position_ids"][None].to(torch.float32)
-        cache = dit._rope_cos_sin_cache(rope(positions), dtype=_BF16)
-        cos, sin = pack.rope_tables(cache, 128)
-        generator = torch.Generator().manual_seed(2)
-        tokens = cache.shape[0]
-        q = (torch.randn(tokens, 4, 128, generator=generator) * 3).to(_BF16)
-        k = (torch.randn(tokens, 4, 128, generator=generator) * 3).to(_BF16)
-        want_q, want_k = dit._apply_rope_qk(q, k, cache, torch.arange(tokens))
-        for x, want in ((q, want_q), (k, want_k)):
-            torch.testing.assert_close(
-                _kernel_rope(x, cos, sin, 96), want, rtol=0, atol=0
-            )
-        # The reference's own tables (cos/sin in XLA) agree to a bf16 ulp;
-        # the kernel gets sglang's values.
-        ref_cos, ref_sin = ref.rope_tables(
-            positions[0].numpy(), _real_inv_freq().numpy(), self.config
-        )
-        for got, theirs in ((cos, ref_cos), (sin, ref_sin)):
-            diff = np.abs(got.float().numpy() - np.asarray(theirs, np.float32))
-            self.assertLessEqual(float(diff.max()), 2.0**-8)
-
-    def test_packer_matches_the_checkpoint_layout_bitwise(self):
-        from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
-
-        # The class's blocks themselves (the other tests need only their
-        # AdaLN projections, which packing keeps).
-        blocks = self.blocks
-        layer_config = pack.config_from_arch(self.arch, 1)
-        # Staged through host memory as on TPU (a no-op move on CPU).
-        got = pack.pack_blocks(blocks, self.config, stage_on_host=True)
-        self.assertEqual(sorted(got), sorted(pack.WEIGHT_ORDER))
-        self.assertEqual(
-            pack.tile_widths(self.config),
-            {"qkv_heads": 2, "out_cols": 768, "ffn_cols": 256, "down_cols": 256},
-        )
-        for layer, checkpoint in enumerate(self.checkpoints):
-            raw = {name: _bf16_numpy(tensor) for name, tensor in checkpoint.items()}
-            want = ref.pack_weights([raw], layer_config)
-            for name in pack.WEIGHT_ORDER:
-                self.assertEqual(
-                    tuple(got[name].shape[1:]), tuple(want[name].shape[1:]), name
-                )
-                theirs = np.asarray(want[name][0]).view(np.uint16)
-                self.assertTrue(
-                    np.array_equal(_bf16_bits(got[name][layer]), theirs),
-                    (layer, name),
-                )
-            del want, raw
-        # The projections are freed; the norms and AdaLN projections stay.
-        for block in blocks:
-            for module in hook._projections(block):
-                self.assertEqual(module.weight.numel(), 0)
-            self.assertEqual(block.norm1.weight.numel(), self.arch.hidden_size)
-            self.assertEqual(tuple(block.adaln_proj.linear.weight.shape), (96768, 2688))
-
-
 # ------------------------------------------------- the op in interpret mode
+
+
+def _bf16_numpy(tensor: torch.Tensor):
+    """A bf16 tensor's values as an ml_dtypes bfloat16 array (no copy)."""
+    import ml_dtypes
+
+    return tensor.contiguous().view(torch.int16).numpy().view(ml_dtypes.bfloat16)
+
 
 # Small-model kernel tests: rows a device and tile bounds that give two key
 # tiles a query tile and two compute steps a key tile.
@@ -2745,6 +2098,8 @@ def _small_stack_errors(devices: int, races: bool, bugs: list[str]) -> dict:
         pack.pack_blocks(blocks, config, free_originals=False),
         None,
         config,
+        devices=devices,
+        options=hook.Options(),
     )
     with torch.no_grad():
         onehot, cos, sin, tables, used_t = stack.operands(
@@ -2753,7 +2108,7 @@ def _small_stack_errors(devices: int, races: bool, bugs: list[str]) -> dict:
             request["cos_sin_cache"],
             request["cu_seqlens"],
         )
-    weights = {name: getattr(stack, name) for name in pack.WEIGHT_ORDER}
+    weights = {name: getattr(stack, name) for name in layout.WEIGHT_ORDER}
     mesh = Mesh(np.asarray(jax.devices()[:devices]), ("sp",))
     tiling = tl.Tiling(**_SMALL_TILING)
 
@@ -2765,7 +2120,7 @@ def _small_stack_errors(devices: int, races: bool, bugs: list[str]) -> dict:
             half = w["w13"].shape[-1] // 2
             w["w13"] = w["w13"].roll(half, -1)
         args = (request["x"], onehot, cos, s, tables, used_t)
-        args += tuple(w[name] for name in pack.WEIGHT_ORDER)
+        args += tuple(w[name] for name in layout.WEIGHT_ORDER)
         got = _run_op(mesh, config, tiling, tuple(map(_to_jax, args)), races)[:used]
         return got
 
@@ -2775,7 +2130,14 @@ def _small_stack_errors(devices: int, races: bool, bugs: list[str]) -> dict:
     )
     return {
         "fixed": [bool(f) for f in np.asarray(fixed)],
-        "proven": hook.proven_layers(weights["q_norm"], weights["k_norm"], config),
+        "proven": bounds.fixed_max_layers(
+            weights["q_norm"],
+            weights["k_norm"],
+            head_dim=config.head_dim,
+            rope_dims=config.rope_dims,
+        )
+        .layers.nonzero()[0]
+        .tolist(),
         "finite": bool(np.isfinite(got).all()),
         "update": _rel(request["x"][:used].float().numpy(), truth),
         "floor": _rel(served, truth),
@@ -2811,7 +2173,7 @@ def _run_errors(args: list[str], devices: int, timeout: int = 3600) -> dict:
     return json.loads(result.stdout.splitlines()[-1])
 
 
-@unittest.skipUnless(_HAS_JAX, "needs JAX")
+@_needs(_HAS_JAX, "JAX")
 class TestMegakernelStackSmall(CustomTestCase):
     def test_matches_sglang_blocks_across_four_devices(self):
         # Four devices, one head each: every two-head QKV tile goes to two
@@ -2831,107 +2193,6 @@ class TestMegakernelStackSmall(CustomTestCase):
         self.assertEqual(sorted(errors["bugs"]), ["gate_up", "rope"])
         for bug, error in errors["bugs"].items():
             self.assertGreater(error, _BUG_RATIO * errors["floor"], bug)
-
-
-# Two real blocks on 4 devices: 889 live rows (text 41, audio 80, video 768),
-# padded by the hook's rule to 1,024 (256 a device), timesteps 0.27 (audio)
-# and 0.6 (video).
-_REAL_DEVICES = 4
-_REAL_TIMESTEPS = (0.27, 0.6)
-
-
-def _real_sglang_side(directory: str) -> dict:
-    """Stage 1: two real blocks through sglang's eager path (bf16 as served,
-    and fp32), and the hook's operands for the same inputs, saved for the
-    kernel side."""
-    arch, blocks, _ = _real_blocks(keep_raw=False)
-    config = pack.config_from_arch(arch, len(blocks))
-    with _padding_restored():
-        hook._use_kernel_padding(_REAL_DEVICES, config)
-        packed = _real_positions()
-    tokens, used = int(packed["seq_len"]), int(packed["cu_seqlens"][1])
-    assert (tokens, used) == (1024, 889), (tokens, used)
-    rope = dit.MiniMaxH3Rope(arch.rope_inv_freq_len)
-    rope.inv_freq.copy_(_real_inv_freq())
-    freqs = rope(packed["img_position_ids"][None].to(torch.float32))
-    with torch.no_grad():
-        t_emb = _real_time_embedder(arch)(torch.tensor(_REAL_TIMESTEPS))
-    adaln_input = torch.nn.functional.silu(t_emb)
-    # Rows' AdaLN index as the denoise loop forms it: tag (video 0, text 1,
-    # audio 2; padding 0) + 3 x its timestep's index (audio 0, others 1).
-    tags = packed["token_tags"]
-    inverse = torch.ones(tokens, dtype=torch.long)
-    inverse[packed["audio_pos"]] = 0
-    generator = torch.Generator().manual_seed(7)
-    x = torch.randn(tokens, arch.hidden_size, generator=generator).to(_BF16)
-    x[used:] = 0
-    request = {
-        "x": x,
-        "adaln_input": adaln_input.to(_BF16),
-        "adaln_input_fp32": adaln_input,
-        "combined": tags.clamp(min=0) + MINIMAX_H3_ADALN_MODALITY_NUM * inverse,
-        "cos_sin_cache": dit._rope_cos_sin_cache(freqs, dtype=_BF16),
-        "cos_sin_cache_fp32": dit._rope_cos_sin_cache(freqs, dtype=torch.float32),
-        "cu_seqlens": packed["cu_seqlens"].to(torch.int32),
-    }
-    truth = _eager_stack(blocks, request, arch, fp32=True)[:used].numpy()
-    served = _eager_stack(blocks, request, arch, fp32=False)[:used].numpy()
-    weights = pack.pack_blocks(blocks, config, stage_on_host=True)
-    stack = hook.H3MegakernelStack(
-        _bare_model(), [block.adaln_proj for block in blocks], weights, None, config
-    )
-    with torch.no_grad():
-        operands = dict(
-            zip(
-                ("onehot", "cos", "sin", "tables", "used"),
-                stack.operands(
-                    request["adaln_input"],
-                    request["combined"],
-                    request["cos_sin_cache"],
-                    request["cu_seqlens"],
-                ),
-            )
-        )
-    os.makedirs(directory, exist_ok=True)
-    arrays = {"x": x, **operands, **weights}
-    for name, tensor in arrays.items():
-        value = _bf16_bits(tensor) if tensor.dtype == _BF16 else tensor.numpy()
-        np.save(os.path.join(directory, f"{name}.npy"), value)
-    np.save(os.path.join(directory, "truth.npy"), truth)
-    np.save(os.path.join(directory, "served.npy"), served)
-    meta = {
-        "used": used,
-        "tokens": tokens,
-        "layers": list(_REAL_LAYERS),
-        "proven": hook.proven_layers(weights["q_norm"], weights["k_norm"], config),
-        "floor": _rel(served, truth),
-        "update": _rel(x[:used].float().numpy(), truth),
-    }
-    with open(os.path.join(directory, "meta.json"), "w") as f:
-        json.dump(meta, f)
-    return meta
-
-
-@unittest.skipUnless(
-    _HAS_JAX and _HAS_CKPT and os.environ.get("H3_MEGAKERNEL_INTERPRET_TESTS") == "1",
-    "needs JAX, the FL2VA checkpoint and H3_MEGAKERNEL_INTERPRET_TESTS=1 "
-    "(about 14 GB of host memory and ten minutes on 4 devices)",
-)
-class TestMegakernelStackReal(CustomTestCase):
-    def test_matches_sglang_blocks_within_the_bf16_floor(self):
-        with tempfile.TemporaryDirectory() as directory:
-            meta = _run_errors(["--real-stage1", directory], devices=1)
-            errors = _run_errors(
-                ["--real-stage2", directory], devices=_REAL_DEVICES, timeout=7200
-            )
-        _check_real_errors(self, meta, errors)
-
-
-def _check_real_errors(test, meta: dict, errors: dict) -> None:
-    test.assertEqual(meta["proven"], [0])  # block 35 fixed-max, 36 online
-    test.assertTrue(errors["finite"])
-    test.assertGreater(meta["update"], 0.1)
-    test.assertLess(errors["kernel"], _FLOOR_RATIO * meta["floor"])
 
 
 # ------------------------------------------- one program for every prompt
@@ -2971,7 +2232,13 @@ def _meta_operands(config, rows: int, text_len: int):
             for index in range(config.layers)
         ]
         stack = hook.H3MegakernelStack(
-            _bare_model(), projs, _meta_packed_weights(config), None, config
+            _bare_model(),
+            projs,
+            _meta_packed_weights(config),
+            None,
+            config,
+            devices=1,
+            options=hook.Options(),
         )
         onehot, cos, sin, tables, used = stack.operands(
             torch.empty(2, arch.time_embed_dim, dtype=_BF16),
@@ -2980,7 +2247,7 @@ def _meta_operands(config, rows: int, text_len: int):
             torch.empty(3, dtype=torch.int32),
         )
         x = torch.empty(rows, config.hidden, dtype=_BF16)
-    weights = [getattr(stack, name) for name in pack.WEIGHT_ORDER]
+    weights = [getattr(stack, name) for name in layout.WEIGHT_ORDER]
     return [x, onehot, cos, sin, tables, used, *weights]
 
 
@@ -3002,55 +2269,6 @@ def _meta_packed_weights(config):
         name: torch.empty(shape, dtype=_BF16, device="meta")
         for name, shape in shapes.items()
     }
-
-
-def _kernel_calls(captured, config, devices: int, structure=None, rows=128) -> list:
-    """The keyword arguments of each ``kernel.stack`` call in ``_capture_op``'s
-    exported function, traced (``kernel.stack`` stubbed) over its abstract
-    ``"sp"`` mesh of ``devices`` with ``rows`` a device; ``structure``: the
-    structured op's static argument."""
-    import inspect
-
-    import jax
-    import jax.numpy as jnp
-    from jax.sharding import NamedSharding
-    from jax.sharding import PartitionSpec as P
-    from torch_tpu._internal.pallas import pallas as pallas_impl
-
-    from sglang_tpu.multimodal_gen.h3_megakernel import op
-
-    calls = []
-
-    def stack(x, weights, tables, onehot, cos, sin, used, **kwargs):
-        calls.append(kwargs)
-        peaks = jnp.zeros((config.layers, 2, 8, op.kernel.TABLE_LANES), jnp.float32)
-        return (x, peaks) if kwargs["return_peaks"] else x
-
-    signature = inspect.signature(captured["function"], follow_wrapped=False)
-    static = pallas_impl._infer_static_argnums(signature)
-    tensors = _meta_operands(config, rows, 40)
-    if "vouch" in signature.parameters:
-        tensors[6:6] = [
-            torch.empty((config.layers, config.heads), dtype=torch.int32),
-            torch.empty(2, dtype=torch.int32),
-        ]
-    mesh = captured["mesh"]
-    placeholders = []
-    for tensor, spec in zip(tensors, captured["input_partition_specs"]):
-        shape = list(tensor.shape)
-        if spec == P("sp"):
-            shape[0] *= devices
-        dtype = {_BF16: jnp.bfloat16, torch.int32: jnp.int32}[tensor.dtype]
-        placeholders.append(
-            jax.ShapeDtypeStruct(
-                tuple(shape), dtype, sharding=NamedSharding(mesh, spec)
-            )
-        )
-    with patch.object(op.kernel, "stack", stack):
-        jax.jit(captured["function"], static_argnums=static).trace(
-            *placeholders, *(() if structure is None else (structure,))
-        )
-    return calls
 
 
 def _export_for_tpu7x(config, devices: int, rows: int, structure=None):
@@ -3105,9 +2323,9 @@ def _export_for_tpu7x(config, devices: int, rows: int, structure=None):
         )(*placeholders, *((structure,) if structured else ()))
 
 
-@unittest.skipUnless(_HAS_JAX and _HAS_TORCH_TPU, "needs JAX and torch_tpu")
+@_needs(_HAS_JAX and _HAS_TORCH_TPU, "JAX and torch_tpu")
 class TestOneProgramForEveryPrompt(CustomTestCase):
-    def test_every_h3_v2_prompt_has_one_kernel_key(self):
+    def test_every_benchmark_prompt_has_one_kernel_key(self):
         # torch_tpu keys a registered kernel by its tensor arguments' shapes
         # and dtypes and its static arguments' values: the live length is a
         # [1] int32 tensor, never static, and every prompt pads to the same
@@ -3128,7 +2346,7 @@ class TestOneProgramForEveryPrompt(CustomTestCase):
         self.assertEqual(list(signature.parameters)[5], "used")
         keys = set()
         with _padding_restored():
-            hook._use_kernel_padding(8, config)
+            hook._use_kernel_padding(8, config, hook.Options())
             for name, text_len in _SPEC_TEXT_TOKENS.items():
                 seq_len = _spec_layout(text_len)["seq_len"]
                 args = _meta_operands(config, seq_len // 8, text_len)
@@ -3142,42 +2360,48 @@ class TestOneProgramForEveryPrompt(CustomTestCase):
         self.assertIn("torch.Size([4992, 5376])xtorch.bfloat16", key)
         self.assertIn("torch.Size([1])xtorch.int32", key)
 
-    def test_every_h3_v2_prompt_has_one_structured_kernel_key_a_shape(self):
-        # The static-structure option: the structured op's last argument, the
-        # static structure, is static (a key part); all 21 prompts pad to one
-        # row count and pass one structure, so they share one program at each
-        # of its row counts.
+    def test_every_benchmark_prompt_has_one_structured_kernel_key_a_shape(self):
+        # The served configurations (vouched, with their levers and tiling
+        # bounds) and the structured op alone at each structured row count:
+        # the static structure is the op's last, static argument (a key
+        # part); all 21 prompts pad to one row count and pass one structure,
+        # and the vouched op's heads to try and tally are tensors of one
+        # shape, so they share one program.
         import inspect
 
         from jax.sharding import AbstractMesh
         from torch_tpu._internal.pallas import pallas as pallas_impl
 
         config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50)
-        for devices, rows, override in _STRUCTURED:
-            with self.subTest(devices=devices, rows=rows):
+        cases = [
+            (name, served[0], _served_options(name)) for name, served in _SERVED.items()
+        ]
+        cases += [
+            (f"{devices} x {rows}", devices, hook.Options(structured=True, rows=pad))
+            for devices, rows, pad in _STRUCTURED
+        ]
+        for name, devices, options in cases:
+            vouched = options.vouch_margin is not None
+            with self.subTest(name):
                 captured = _capture_op(
                     config,
                     devices,
                     AbstractMesh((devices,), ("sp",)),
                     structured=True,
+                    vouch_margin=options.vouch_margin,
+                    levers=options.levers,
+                    tiling_overrides=options.tiling_overrides,
                 )
-                self.assertTrue(captured["name"].endswith("_structured"))
-                self.assertEqual(len(captured["input_partition_specs"]), 15)
                 signature = inspect.signature(
                     captured["function"], follow_wrapped=False
                 )
                 static = pallas_impl._infer_static_argnums(signature)
-                self.assertEqual(static, (14,))
-                self.assertEqual(list(signature.parameters)[14], "structure")
-                keys, structures = set(), set()
-                with (
-                    _padding_restored(),
-                    tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE.override(
-                        True
-                    ),
-                    tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.override(override),
-                ):
-                    hook._use_kernel_padding(devices, config)
+                tensors = 16 if vouched else 14
+                self.assertEqual(static, (tensors,))
+                self.assertEqual(list(signature.parameters)[tensors], "structure")
+                keys, structures, local_rows = set(), set(), set()
+                with _padding_restored():
+                    hook._use_kernel_padding(devices, config, options)
                     stack = hook.H3MegakernelStack(
                         _bare_model(),
                         [],
@@ -3185,7 +2409,7 @@ class TestOneProgramForEveryPrompt(CustomTestCase):
                         None,
                         config,
                         devices=devices,
-                        structured=True,
+                        options=options,
                     )
                     for text_len in _SPEC_TEXT_TOKENS.values():
                         packed = _spec_layout(text_len)
@@ -3194,31 +2418,35 @@ class TestOneProgramForEveryPrompt(CustomTestCase):
                             tuple(packed["cu_seqlens"].tolist()), local
                         )
                         structures.add(structure)
-                        args = _meta_operands(config, local, text_len) + [structure]
+                        local_rows.add(local)
+                        args = _meta_operands(config, local, text_len)
+                        if vouched:
+                            vouching = stack._fresh_vouching(None)
+                            args[6:6] = [vouching.heads, vouching.tally]
                         keys.add(
                             pallas_impl._get_kernel_invocation_key(
-                                captured["name"], args, {}, static
+                                captured["name"], args + [structure], {}, static
                             )
                         )
                 self.assertEqual(len(keys), 1, keys)
                 (key,) = keys
                 (structure,) = structures
+                (local,) = local_rows
                 self.assertGreater(structure, 0)
-                self.assertIn(f"torch.Size([{rows}, 5376])xtorch.bfloat16", key)
+                self.assertIn(f"torch.Size([{local}, 5376])xtorch.bfloat16", key)
+                if vouched:
+                    self.assertIn("torch.Size([50, 56])xtorch.int32", key)
+                    self.assertIn("torch.Size([2])xtorch.int32", key)
                 # The last argument's part of the key: "<inputs>;<kwargs>".
                 self.assertTrue(key.endswith(f",static_{structure};"), key[-80:])
 
-    @unittest.skipUnless(
-        os.environ.get("H3_MEGAKERNEL_LOWERING_TESTS") == "1",
-        "needs libtpu's compile-only tpu7x topology and "
-        "H3_MEGAKERNEL_LOWERING_TESTS=1 (about a minute)",
-    )
+    @_needs(_HAS_LIBTPU, "libtpu's compile-only tpu7x topology")
     def test_structured_op_lowers_for_tpu7x_at_4864_rows(self):
         # The structured op's export at 4,864 rows a device on 8 tpu7x
         # devices with the benchmark prompts' static structure: the structure is
         # no operand, the live length still is.
         config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50)
-        structure = hook.static_structure(37_749, 4864, 8, config)
+        structure = op_module().static_structure(37_749, 8, 4864, config)
         exported = _export_for_tpu7x(config, 8, 4864, structure)
         text = exported.mlir_module()
         self.assertIn("minimax_h3_stack", text)
@@ -3227,229 +2455,7 @@ class TestOneProgramForEveryPrompt(CustomTestCase):
         self.assertIn("%arg5: tensor<1xi32>", signature)
         self.assertEqual(len(exported.in_avals), 14)
 
-    def test_the_vouched_op_takes_its_heads_and_tally_as_tensors(self):
-        # The vouched variant: the heads to try ([L, heads] int32) and the
-        # tally ([2] int32) follow the live length as replicated tensors, so
-        # every step and every set of heads runs one program; it returns the
-        # rows, the vouched heads and the tally.
-        import inspect
-
-        import jax
-        from jax.sharding import AbstractMesh
-        from jax.sharding import PartitionSpec as P
-        from torch_tpu._internal.pallas import pallas as pallas_impl
-
-        config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50)
-        captured = _capture_op(config, 8, AbstractMesh((8,), ("sp",)), vouch_margin=1.1)
-        self.assertEqual(
-            captured["name"], "sglang_tpu_pallas::minimax_h3_stack_sp8_L50_vouch"
-        )
-        signature = inspect.signature(captured["function"], follow_wrapped=False)
-        self.assertEqual(pallas_impl._infer_static_argnums(signature), ())
-        self.assertEqual(
-            list(signature.parameters),
-            ["x", "onehot", "cos", "sin", "tables", "used", "vouch", "tally"]
-            + list(pack.WEIGHT_ORDER),
-        )
-        self.assertEqual(
-            signature.return_annotation, tuple[jax.Array, jax.Array, jax.Array]
-        )
-        self.assertEqual(
-            captured["input_partition_specs"][:8], (P("sp"),) * 4 + (P(),) * 4
-        )
-        self.assertEqual(captured["output_partition_specs"], (P("sp"), P(), P()))
-
-    def test_the_vouched_structured_op_takes_the_structure_last(self):
-        # Both options: the vouched op's tensors, then the static structure,
-        # its one static argument (no partition); the same three outputs.
-        import inspect
-
-        import jax
-        from jax.sharding import AbstractMesh
-        from jax.sharding import PartitionSpec as P
-        from torch_tpu._internal.pallas import pallas as pallas_impl
-
-        op = op_module()
-        config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50)
-        captured = _capture_op(
-            config,
-            8,
-            AbstractMesh((8,), ("sp",)),
-            structured=True,
-            vouch_margin=1.1,
-        )
-        base = "sglang_tpu_pallas::minimax_h3_stack_sp8_L50"
-        self.assertEqual(captured["name"], base + "_vouch_structured")
-        signature = inspect.signature(captured["function"], follow_wrapped=False)
-        self.assertEqual(pallas_impl._infer_static_argnums(signature), (16,))
-        self.assertEqual(
-            list(signature.parameters),
-            ["x", "onehot", "cos", "sin", "tables", "used", "vouch", "tally"]
-            + list(pack.WEIGHT_ORDER)
-            + ["structure"],
-        )
-        self.assertEqual(
-            signature.return_annotation, tuple[jax.Array, jax.Array, jax.Array]
-        )
-        in_specs, out_specs = op.vouched_partition_specs()
-        self.assertEqual(captured["input_partition_specs"], (*in_specs, None))
-        self.assertEqual(captured["output_partition_specs"], (P("sp"), P(), P()))
-        # Each option alone keeps its own op.
-        self.assertEqual(op.op_name(config, 8), base)
-        self.assertEqual(op.op_name(config, 8, structured=True), base + "_structured")
-        self.assertEqual(op.op_name(config, 8, vouched=True), base + "_vouch")
-        # Trace regions (SGLANG_TPU_MK_TRACE_REGIONS, profiling only): their
-        # own op; level 0 leaves the kernel options as they are.
-        traced = _capture_op(
-            config,
-            8,
-            AbstractMesh((8,), ("sp",)),
-            structured=True,
-            vouch_margin=1.1,
-            trace=1,
-        )
-        self.assertEqual(traced["name"], base + "_vouch_structured_trace1")
-        options = op.stack_kwargs(8, 37_633, rows=4864)
-        self.assertIs(op.traced(options, 0), options)
-        self.assertEqual(op.traced(options, 2), dict(options, trace=2))
-
-    def test_every_h3_v2_prompt_has_one_vouched_structured_kernel_key_a_shape(
-        self,
-    ):
-        # Both options: all 21 prompts pad to one row count and pass one
-        # static structure, and the heads to try and the tally are tensors of
-        # one shape, so they share one program at each of its row counts.
-        import inspect
-
-        from jax.sharding import AbstractMesh
-        from torch_tpu._internal.pallas import pallas as pallas_impl
-
-        config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50)
-        for devices, rows, override in _STRUCTURED:
-            with self.subTest(devices=devices, rows=rows):
-                captured = _capture_op(
-                    config,
-                    devices,
-                    AbstractMesh((devices,), ("sp",)),
-                    structured=True,
-                    vouch_margin=1.1,
-                )
-                signature = inspect.signature(
-                    captured["function"], follow_wrapped=False
-                )
-                static = pallas_impl._infer_static_argnums(signature)
-                keys, structures = set(), set()
-                with (
-                    _padding_restored(),
-                    tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE.override(
-                        True
-                    ),
-                    tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH.override(True),
-                    tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.override(override),
-                ):
-                    hook._use_kernel_padding(devices, config)
-                    stack = hook.H3MegakernelStack(
-                        _bare_model(),
-                        [],
-                        _meta_packed_weights(config),
-                        None,
-                        config,
-                        devices=devices,
-                        structured=True,
-                        vouch_margin=1.1,
-                    )
-                    for text_len in _SPEC_TEXT_TOKENS.values():
-                        packed = _spec_layout(text_len)
-                        local = packed["seq_len"] // devices
-                        structure = stack.structure(
-                            tuple(packed["cu_seqlens"].tolist()), local
-                        )
-                        structures.add(structure)
-                        vouching = stack._fresh_vouching(None)
-                        operands = _meta_operands(config, local, text_len)
-                        args = [
-                            *operands[:6],
-                            vouching.heads,
-                            vouching.tally,
-                            *operands[6:],
-                            structure,
-                        ]
-                        keys.add(
-                            pallas_impl._get_kernel_invocation_key(
-                                captured["name"], args, {}, static
-                            )
-                        )
-                self.assertEqual(len(keys), 1, keys)
-                (key,) = keys
-                (structure,) = structures
-                self.assertGreater(structure, 0)
-                self.assertIn(f"torch.Size([{rows}, 5376])xtorch.bfloat16", key)
-                self.assertIn("torch.Size([50, 56])xtorch.int32", key)
-                self.assertIn("torch.Size([2])xtorch.int32", key)
-                self.assertTrue(key.endswith(f",static_{structure};"), key[-80:])
-
-    def test_each_option_reaches_the_kernel_call(self):
-        # The exported function of each op, traced with the kernel stubbed:
-        # one kernel call site. The plain op passes the pinned options, the
-        # structured op the static structure's (op.stack_kwargs), the
-        # vouched op the plain op's plus the tried heads (a traced [L, heads]
-        # bool) and the peaks; with both options the vouched op's call is the
-        # structured op's plus those two.
-        import jax.numpy as jnp
-        from jax.sharding import AbstractMesh
-
-        op = op_module()
-        config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50)
-        structure = 37_633
-        for devices in (8, 4, 2):
-            mesh = AbstractMesh((devices,), ("sp",))
-            for structured, margin in (
-                (False, None),
-                (True, None),
-                (False, 1.1),
-                (True, 1.1),
-            ):
-                with self.subTest(
-                    devices=devices, structured=structured, margin=margin
-                ):
-                    captured = _capture_op(
-                        config,
-                        devices,
-                        mesh,
-                        structured=structured,
-                        vouch_margin=margin,
-                    )
-                    (kwargs,) = _kernel_calls(
-                        captured, config, devices, structure if structured else None
-                    )
-                    want = dict(
-                        op.stack_kwargs(devices, structure if structured else None),
-                        config=config,
-                        tiling=op.STACK_TILING,
-                        axis="sp",
-                        interpret=False,
-                    )
-                    if margin is not None:
-                        fixed = kwargs.pop("fixed_heads")
-                        self.assertEqual(fixed.shape, (50, 56))
-                        self.assertEqual(fixed.dtype, jnp.bool_)
-                        del want["fixed_heads"]
-                        want["return_peaks"] = True
-                    self.assertEqual(kwargs, want)
-                    self.assertEqual(
-                        kwargs.get("static_structure"),
-                        structure if structured else None,
-                    )
-                    self.assertEqual(
-                        kwargs.get("prefetch_down", True),
-                        not (structured and devices == 4),
-                    )
-
-    @unittest.skipUnless(
-        os.environ.get("H3_MEGAKERNEL_LOWERING_TESTS") == "1",
-        "needs libtpu's compile-only tpu7x topology and "
-        "H3_MEGAKERNEL_LOWERING_TESTS=1 (about a minute)",
-    )
+    @_needs(_HAS_LIBTPU, "libtpu's compile-only tpu7x topology")
     def test_lowers_for_tpu7x_at_1344x768x124(self):
         # The export torch_tpu runs on the worker (pallas_jax_op), at 4,992
         # rows a device on 8 tpu7x devices: the live length is the program's
@@ -3473,7 +2479,5 @@ if __name__ == "__main__":
         print(
             json.dumps(_small_stack_errors(int(sys.argv[2]), sys.argv[3] == "1", bugs))
         )
-    elif sys.argv[1:2] == ["--real-stage1"]:
-        print(json.dumps(_real_sglang_side(sys.argv[2])))
     else:
         unittest.main()

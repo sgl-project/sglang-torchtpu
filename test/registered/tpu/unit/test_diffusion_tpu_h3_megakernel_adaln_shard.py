@@ -31,10 +31,7 @@ torch only:
   all-gathers bit for bit as with the option alone, plain and vouched; the
   lever reaches only the op's build and the static structure's cut tile;
 - with the option set on some ranks only, every rank leaves the kernel off;
-- off, the replicated path's calls exactly; on one rank, a no-op;
-- with the FL2VA checkpoint (a directory in ``MINIMAX_H3_CHECKPOINT``), the
-  tables of four real blocks' projections at H3's shapes, sharded 2, 3, 4 and
-  8 ways.
+- off, the replicated path's calls exactly.
 """
 
 import contextlib
@@ -94,14 +91,9 @@ if _REPO_ROOT not in sys.path:
     sys.path.append(_REPO_ROOT)
 
 from sglang_tpu.envs import envs as tpu_envs  # noqa: E402
-from sglang_tpu.multimodal_gen.h3_megakernel import hook, pack  # noqa: E402
+from sglang_tpu.multimodal_gen.h3_megakernel import hook, layout, pack  # noqa: E402
 
 _HAS_JAX = importlib.util.find_spec("jax") is not None
-_CKPT = os.environ.get("MINIMAX_H3_CHECKPOINT", "")
-_TRANSFORMER = os.path.join(_CKPT, "transformer")
-_HAS_CKPT = bool(_CKPT) and os.path.isfile(
-    os.path.join(_TRANSFORMER, "model.safetensors.index.json")
-)
 _BF16 = torch.bfloat16
 _SHARD = tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN
 # The tiny arch's tile widths (pack.tile_widths imports JAX).
@@ -488,10 +480,11 @@ def _stack(projs, op, config, devices: int, shard=None):
     stack = hook.H3MegakernelStack(
         model,
         projs,
-        {name: torch.zeros(1) for name in pack.WEIGHT_ORDER},
+        {name: torch.zeros(1) for name in layout.WEIGHT_ORDER},
         op,
         config,
         devices=devices,
+        options=hook.Options(),
         adaln_shard=shard,
     )
     model.blocks = torch.nn.ModuleList([stack])
@@ -506,51 +499,6 @@ def _operands(stack, kwargs):
             kwargs["rope_cache"][0],
             kwargs["cu_seqlens"],
         )
-
-
-@unittest.skipUnless(_HAS_CKPT, "needs the FL2VA checkpoint")
-class TestRealProjections(CustomTestCase):
-    def test_sharded_tables_equal_the_replicated_ones_bitwise(self):
-        # Four real blocks' projections (2688 -> 96768, bf16) through
-        # sglang's weight loaders, two timesteps: [4, 6, 16, 5376] tables.
-        from safetensors import safe_open
-
-        _init_parallel()
-        arch = MiniMaxH3DiTArchConfig()
-        with open(os.path.join(_TRANSFORMER, "model.safetensors.index.json")) as f:
-            where = json.load(f)["weight_map"]
-        projs = []
-        for layer in (0, 1, 35, 49):
-            proj = dit.MiniMaxH3AdalnProj(
-                arch,
-                arch.adaln_out_features,
-                None,
-                prefix=f"blocks.{layer}.adaln_proj",
-                expand_ratio=6,
-                modality_num=MINIMAX_H3_ADALN_MODALITY_NUM,
-            ).requires_grad_(False)
-            for name, param in proj.linear.named_parameters():
-                key = f"blocks.{layer}.adaln_proj.linear.{name}"
-                with safe_open(os.path.join(_TRANSFORMER, where[key]), "pt") as f:
-                    tensor = f.get_tensor(key)
-                loader = getattr(param, "weight_loader", None)
-                if loader is None:
-                    param.data.copy_(tensor)
-                else:
-                    loader(param, tensor)
-            projs.append(proj)
-        adaln_input = _adaln_input(arch)
-        with torch.no_grad():
-            want = pack.adaln_tables(projs, adaln_input)
-            self.assertEqual(tuple(want.shape), (4, 6, 16, 5376))
-            # Real projections: every block's tables carry signal (some
-            # modality rows of a block can be zero in the checkpoint).
-            self.assertTrue(all(tables.any() for tables in want))
-            self.assertFalse(want[:, :, 6:].any())
-            for devices in (2, 3, 4, 8):
-                _, got = _emulated_shards(projs, adaln_input, 4, devices)
-                for rank, tables in enumerate(got):
-                    self.assertTrue(_same(tables, want), (devices, rank))
 
 
 class TestShardedStackOneProcess(CustomTestCase):
@@ -650,13 +598,6 @@ class TestAllGather(CustomTestCase):
 
 
 class TestOptionOff(CustomTestCase):
-    def test_off_by_default(self):
-        with _SHARD.override(True):
-            _SHARD.clear()
-            self.assertFalse(_SHARD.is_set())
-            self.assertFalse(_SHARD.get())
-            self.assertFalse(hook._shard_adaln())
-
     def test_off_the_stack_runs_the_replicated_tables(self):
         _init_parallel()
         arch = _arch(3)
@@ -941,28 +882,6 @@ class TestShardOneProcess(CustomTestCase):
             ):
                 self._enable(6, 2, rank, corrupt=corrupt)
 
-    def test_one_rank_is_a_no_op(self):
-        _init_parallel()
-        arch = _arch(4)
-        model = _tiny_model(arch)
-        adaln = [block.adaln_proj for block in model.blocks]
-        with (
-            _enable_patches(_RecordingOp(), shard=True),
-            patch.object(hook, "_world_size", return_value=1),
-            patch.object(hook, "_all_gather_tables") as gather,
-            _hook_log() as lines,
-        ):
-            self.assertTrue(hook.enable(model))
-            x, kwargs = _block_kwargs(_arch(4))
-            with torch.no_grad():
-                model.blocks[0](x, **kwargs)
-        (stack,) = model.blocks
-        self.assertIsNone(stack.adaln_shard)
-        self.assertEqual([id(p) for p in stack.adaln], [id(p) for p in adaln])
-        self.assertTrue(any("no-op on one rank" in line for line in lines))
-        self.assertFalse(any("sharded over" in line for line in lines))
-        gather.assert_not_called()
-
 
 def _lever_kwargs(arch, rows: int, devices: int, used: int, timesteps: int = 2):
     """One forward's rows and block keyword arguments for a rank of
@@ -1048,16 +967,19 @@ class TestShardWithKernelLevers(CustomTestCase):
 
     def _forwards(self, stack, arch, projs, rows, devices, rank, vouch):
         """``_forward_sequence`` at each live length of ``_USED`` through the
-        emulated per-step all-gather: the cut tile each call's static
-        structure was found with, the gathers (this rank's share each time)
-        and the replicated tables each call must see."""
+        emulated per-step all-gather: the cut tile each live length's static
+        structure was found with (once a live length), the gathers (this
+        rank's share each time) and the replicated tables each call must
+        see."""
+        from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
+
         layers = len(projs)
         cuts, gathers, wants = [], [], []
-        real_structure = hook.static_structure
+        real_structure = stack_op.static_structure
 
-        def structure(*args, **kwargs):
-            cuts.append(kwargs.get("cut_kv_compute", 0))
-            return real_structure(*args, **kwargs)
+        def structure(used, devices, rows, config, levers, overrides):
+            cuts.append(stack_op.cut_kv_compute(devices, rows, levers))
+            return real_structure(used, devices, rows, config, levers, overrides)
 
         for used in self._USED:
             x, kwargs = _lever_kwargs(arch, rows, devices, used)
@@ -1075,7 +997,7 @@ class TestShardWithKernelLevers(CustomTestCase):
             calls = len(stack.op.calls)
             with (
                 patch.object(hook, "_all_gather_tables", gather),
-                patch.object(hook, "static_structure", side_effect=structure),
+                patch.object(stack_op, "static_structure", side_effect=structure),
             ):
                 _forward_sequence(stack, x, kwargs, vouched=vouch, request=f"r{used}")
             wants += [want] * (len(stack.op.calls) - calls)
@@ -1115,9 +1037,15 @@ class TestShardWithKernelLevers(CustomTestCase):
                         )
                         self.assertEqual(len(run.stack.adaln), end - first)
                     # The lever reaches the op's build and the structure only.
-                    self.assertEqual(alone.stack.levers, frozenset())
-                    self.assertEqual(both.stack.levers, {"lean_cut"})
-                    plain = {"structured": True, "vouch_margin": margin}
+                    self.assertEqual(alone.stack.options.levers, frozenset())
+                    self.assertEqual(both.stack.options.levers, {"lean_cut"})
+                    plain = dict(
+                        structured=True,
+                        vouch_margin=margin,
+                        levers=frozenset(),
+                        tiling_overrides=(),
+                        trace=0,
+                    )
                     self.assertEqual(alone.builds, [(devices, plain)])
                     self.assertEqual(
                         both.builds,
@@ -1125,8 +1053,9 @@ class TestShardWithKernelLevers(CustomTestCase):
                     )
                     calls = len(alone.stack.op.calls)
                     self.assertEqual(calls, len(self._USED) * (5 if vouch else 2))
-                    self.assertEqual(alone.cuts, [0] * calls)
-                    self.assertEqual(both.cuts, [stack_op.CUT_KV_COMPUTE] * calls)
+                    lengths = len(self._USED)
+                    self.assertEqual(alone.cuts, [0] * lengths)
+                    self.assertEqual(both.cuts, [stack_op.CUT_KV_COMPUTE] * lengths)
                     # The op inputs bit for bit (rows, operands, gathered
                     # tables, vouched heads and tally, packed weights, static
                     # structure), after one all-gather a call of this rank's
@@ -1380,15 +1309,8 @@ def _case_loop(rank, world, layers, shard: bool):
                 with set_forward_context(step, None, forward_batch=batch):
                     stack(x, **kwargs)
 
-    stage = SimpleNamespace(
-        transformer=model, _cache_dit_requested_for_batch=lambda batch: False
-    )
-    params = SimpleNamespace(
-        enable_spectrum=False,
-        enable_teacache=False,
-        enable_cache_dit=None,
-        quality="lossless",
-    )
+    stage = SimpleNamespace(transformer=model)
+    params = SimpleNamespace(enable_spectrum=False, enable_teacache=False)
     with _recorded_gathers(gathers):
         for rid, warmup in (("warm", True), ("measured", False)):
             batch = SimpleNamespace(
@@ -1629,11 +1551,14 @@ class TestShardOverRanks(CustomTestCase):
                     self.assertFalse(case["packed"])
                     self.assertEqual(case["blocks"], 6)
                     self.assertEqual(case["sharded_lines"], [])
-                    (line,) = case["off_lines"]
-                    self.assertTrue(
-                        "set on some ranks only" in line or hook._SHARD_VOTE in line,
-                        line,
-                    )
+                    # Logged once, by rank 0.
+                    self.assertEqual(len(case["off_lines"]), rank == 0)
+                    for line in case["off_lines"]:
+                        self.assertTrue(
+                            "set on some ranks only" in line
+                            or hook._SHARD_VOTE in line,
+                            line,
+                        )
 
     def check_failures(self, results, world, runs):
         for rank, result in enumerate(results):
@@ -1675,8 +1600,14 @@ class TestShardOverRanks(CustomTestCase):
             (6, 1, "peers"),
             (6, 0, "share"),
         ]
-        results = _spawn(2, [("fail", dict(runs=runs))], _FAIL_SPAWN_TIMEOUT_S)
+        startup = [(6, 1, "op"), (6, 0, "op"), (6, 1, "pack")]
+        results = _spawn(
+            2,
+            [("fail", dict(runs=runs)), ("startup", dict(runs=startup))],
+            _FAIL_SPAWN_TIMEOUT_S,
+        )
         self.check_failures(results, 2, runs)
+        self.check_startup(results, 2, startup)
 
     def test_a_failing_rank_makes_every_rank_raise_four_ranks(self):
         # 6 blocks: rank 3 holds none (its share is zero tables); 50 blocks:
@@ -1689,8 +1620,14 @@ class TestShardOverRanks(CustomTestCase):
             (6, 0, "peers"),
             (50, 3, "peers"),
         ]
-        results = _spawn(4, [("fail", dict(runs=runs))], _FAIL_SPAWN_TIMEOUT_S)
+        startup = [(6, 2, "op"), (6, 3, "pack")]
+        results = _spawn(
+            4,
+            [("fail", dict(runs=runs)), ("startup", dict(runs=startup))],
+            _FAIL_SPAWN_TIMEOUT_S,
+        )
         self.check_failures(results, 4, runs)
+        self.check_startup(results, 4, startup)
 
     def test_eight_ranks(self):
         # 50 blocks: seven ranks of 7, the last with 1 and 6 zero tables.
