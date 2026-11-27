@@ -270,9 +270,7 @@ def _kernel(
     sems,
     bulk_send,
     kv_recv,
-    attn_send,
     attn_recv,
-    loc_sem,
     kmax_recv,
     floor_flag,  # SMEM [1] int32: an attention item's row-sum floor check (phase B)
     cfg: ref.Config,
@@ -1037,16 +1035,12 @@ def _kernel(
             abuf,
             nbuf,
             xbuf,
-            _acc,
-            _hbuf,
             k2t,
             v2t,
             sumsq,
             csem,
             ring,
-            _ring_rows,
             wsem,
-            _wsem_rows,
             *stage,  # pipelined_epilogues: o and o2 between their steps
         ):
             ostage = stage[0] if pipe else None
@@ -1307,23 +1301,18 @@ def _kernel(
             x_out(tiles - 1).wait()
             n3_out(tiles - 1).wait()
 
-        small = (8, 128)
         pl.run_scoped(
             scoped,
             pltpu.VMEM((TC, H), BF16),  # a, then q2
             pltpu.VMEM((TC, H), BF16),  # n2, then a2, then n3
             pltpu.VMEM((2, TC, H), BF16),  # x, by row-tile parity
-            pltpu.VMEM(small, F32),  # unused
-            pltpu.VMEM(small, BF16),  # unused
             pltpu.VMEM((2, CH, cfg.text_len, D), BF16),  # cross K, V: CH heads a slot
             pltpu.VMEM((2, CH, cfg.text_len, D), BF16),
             pltpu.VMEM((TC, 1), F32),
             # attention rows, x in, x out, n3 out, K2 slots, V2 slots
             pltpu.SemaphoreType.DMA((8,)),
             pltpu.VMEM((2, H, TN), BF16),  # weight ring
-            pltpu.VMEM((1, 8, 128), BF16),  # unused
             pltpu.SemaphoreType.DMA((2, NS)),
-            pltpu.SemaphoreType.DMA((2, NS)),  # unused
             *([pltpu.VMEM((TC, TN), BF16)] if pipe else []),
         )
         phase_c2(layer)
@@ -1653,9 +1642,7 @@ def stack(
                 pltpu.SemaphoreType.DMA((3,)),  # vecs, e, key weights
                 pltpu.SemaphoreType.DMA((1,)),  # bulk sends (phase B)
                 pltpu.SemaphoreType.DMA((LH,)),  # kv receive, one per own head
-                pltpu.SemaphoreType.DMA((1,)),
-                pltpu.SemaphoreType.DMA((1,)),
-                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((1,)),  # attention output receive
                 pltpu.SemaphoreType.DMA((1,)),  # key peaks receive
                 pltpu.SMEM((1,), jnp.int32),  # phase B's row-sum floor flag
             ],
