@@ -1694,6 +1694,44 @@ class TestStaticStructureOption(CustomTestCase):
 
         self.assertIsNone(op.stack_kwargs(8, 0)["static_structure"])
 
+    def test_a_key_tile_that_does_not_divide_the_rows_needs_the_dense_walk(self):
+        # 2 x 19,200 rows: the structured tiling's 2,048-key tiles do not
+        # divide 38,400 rows, and kernel.stack takes them only in the dense
+        # walk (no query tile of padding: 3,200-row query tiles, so a live
+        # length over 35,200). A shorter request takes the generic walk.
+        from sglang_tpu.multimodal_gen.h3_megakernel import op
+
+        tiling = op.structured_tiling(2, 19_200).fit(self.config, 19_200, 2)
+        self.assertEqual((tiling.block_q, tiling.block_kv), (3200, 2048))
+        stack = _structured_stack(_bare_model(), self.config, 2)
+        for used, dense in ((30_000, False), (35_200, False), (35_201, True)):
+            with self.subTest(used=used):
+                shape = stack.structure((0, used, 38_400), 19_200)
+                if dense:
+                    self.assertEqual(
+                        shape, hook.static_structure(used, 19_200, 2, self.config)
+                    )
+                    self.assertGreater(shape, 35_200)
+                else:
+                    self.assertEqual(shape, 0)
+        # The 1-chip recipe's tiling bounds: 2,560-key tiles divide the rows,
+        # so every live length keeps its static structure.
+        knob = tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING
+        with knob.override("key_tile=0+block_q=3840"):
+            stack = _structured_stack(_bare_model(), self.config, 2)
+        self.assertEqual(stack.tiling_overrides, (("block_q", 3840), ("key_tile", 0)))
+        overrides = stack.tiling_overrides
+        self.assertEqual(
+            stack.structure((0, 30_000, 38_400), 19_200),
+            hook.static_structure(
+                30_000,
+                19_200,
+                2,
+                self.config,
+                tiling=op.structured_tiling(2, 19_200, overrides=overrides),
+            ),
+        )
+
     def test_the_structured_call_takes_the_structure_and_narrow_tail(self):
         from sglang_tpu.multimodal_gen.h3_megakernel import op
 

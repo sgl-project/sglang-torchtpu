@@ -885,7 +885,10 @@ class H3MegakernelStack(nn.Module):
         """The static structure of a call over ``rows`` a device: that of the
         host live length (``static_structure``) at the row counts the option
         covers (``op.STRUCTURED_SHAPES``); else 0, the generic walk, as also
-        without host bounds that match the rows."""
+        without host bounds that match the rows, and where the structured
+        tiling's key tile does not divide the rows while the live length
+        leaves a query tile of padding (``kernel.stack`` takes such a key
+        tile in the dense walk only)."""
         from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
 
         total = rows * self.devices
@@ -896,16 +899,25 @@ class H3MegakernelStack(nn.Module):
         elif len(bounds) != 3 or bounds[2] != total or not 0 < bounds[1] <= total:
             why = f"host bounds {cu_seqlens_host} give no live length"
         else:
+            tiling = stack_op.structured_tiling(
+                self.devices, rows, overrides=self.tiling_overrides
+            )
             shape = static_structure(
                 bounds[1],
                 rows,
                 self.devices,
                 self.config,
                 cut_kv_compute=stack_op.cut_kv_compute(self.devices, rows, self.levers),
-                tiling=stack_op.structured_tiling(
-                    self.devices, rows, overrides=self.tiling_overrides
-                ),
+                tiling=tiling,
             )
+            fitted = tiling.fit(self.config, rows, self.devices)
+            if total % fitted.block_kv and total - shape >= fitted.block_q:
+                why = (
+                    f"live length {bounds[1]} leaves a query tile of padding at "
+                    f"{fitted.block_kv}-row key tiles that do not divide "
+                    f"{total} rows"
+                )
+                shape = 0
         if (rows, shape) not in self._structures:
             self._structures.add((rows, shape))
             if why is None:
