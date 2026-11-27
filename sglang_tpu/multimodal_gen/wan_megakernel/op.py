@@ -4,7 +4,7 @@
 ``cpu_export_jax_op`` exports ``kernel.stack`` under a ``shard_map`` over a
 ``("cfg", "sp")`` mesh whose row ``c`` is CFG group ``c`` and column ``u`` its
 Ulysses rank ``u`` (sglang's rank order ``tp-sp-pp-cfg-dp`` puts world rank
-``4 c + u`` there). Each process passes its local tensors: its rows of ``x``,
+``sp * c + u`` there). Each process passes its local tensors: its rows of ``x``,
 ``cos`` and ``sin`` (``P(("cfg", "sp"))``), its branch's cross K/V and the keys
 it attends to (``P("cfg")``), and its full copy of the modulation rows, the
 real-row count and the packed weights (``P()``). Nothing is donated; the
@@ -39,7 +39,7 @@ def local_stack(
     cfg: ref.Config,
     tiling: Tiling,
     sp: int,
-    softmax: str = "auto",
+    trace: int = 0,
 ):
     """One device's call; ``keys`` and ``valid`` are ``[1]`` int32 arrays."""
     return kernel.stack(
@@ -57,16 +57,16 @@ def local_stack(
         tiling=tiling,
         axis="sp" if sp > 1 else None,
         devices=sp,
-        softmax=softmax,
+        trace=trace,
     )
 
 
-def sharded_stack(mesh, cfg: ref.Config, tiling: Tiling, sp: int):
+def sharded_stack(mesh, cfg: ref.Config, tiling: Tiling, sp: int, trace: int = 0):
     from jax.sharding import PartitionSpec as P
 
     rows, branch, rep = P(AXES), P("cfg"), P()
     return jax.shard_map(
-        functools.partial(local_stack, cfg=cfg, tiling=tiling, sp=sp),
+        functools.partial(local_stack, cfg=cfg, tiling=tiling, sp=sp, trace=trace),
         mesh=mesh,
         in_specs=(rows, rows, rows, rep)
         + (branch,) * 4
@@ -77,15 +77,18 @@ def sharded_stack(mesh, cfg: ref.Config, tiling: Tiling, sp: int):
     )
 
 
-def build_stack_op(cfg: ref.Config, cfg_ranks: int, sp: int, tiling: Tiling):
-    """Register the torch op; call on every rank after distributed init."""
+def build_stack_op(
+    cfg: ref.Config, cfg_ranks: int, sp: int, tiling: Tiling, trace: int = 0
+):
+    """Register the torch op; call on every rank after distributed init.
+    ``trace``: ``kernel.stack``'s xprof regions (SGLANG_TPU_MK_TRACE_REGIONS)."""
     from jax.sharding import PartitionSpec as P
     from torch_tpu._internal.pallas import get_pallas_mesh
 
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
     mesh = get_pallas_mesh(AXES, (cfg_ranks, sp))
-    sharded = sharded_stack(mesh, cfg, tiling, sp)
+    sharded = sharded_stack(mesh, cfg, tiling, sp, trace)
 
     def stack(
         x: jax.Array,
@@ -125,10 +128,11 @@ def build_stack_op(cfg: ref.Config, cfg_ranks: int, sp: int, tiling: Tiling):
         )
 
     rows, branch, rep = P(AXES), P("cfg"), P()
+    regions = f"_tr{trace}" if trace else ""
     return cpu_export_jax_op(
         f"sglang_tpu_pallas::wan_stack_cfg{cfg_ranks}_sp{sp}_L{cfg.layers}"
         f"_q{tiling.block_q}_kv{tiling.block_kv}_s{tiling.sub_kv}_r{tiling.qkv_rows}x{tiling.mlp_rows}"
-        f"{tiling.opt_suffix()}",
+        f"{tiling.opt_suffix()}{regions}",
         stack,
         mesh=mesh,
         input_partition_specs=(rows, rows, rows, rep)

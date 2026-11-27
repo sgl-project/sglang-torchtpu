@@ -2,14 +2,21 @@
 """CPU tests for the Wan2.2 megakernel (sglang_tpu.multimodal_gen.wan_megakernel).
 
 The kernel runs in Pallas TPU interpret mode (DMAs, semaphores and remote copies
-simulated, races detected) against ``reference`` at a small size; ``pack`` is
-checked against the reference's layout. Skipped where JAX is unavailable.
+simulated, races detected, a semaphore left non-zero at kernel exit fails) against
+``reference`` at a small size, and against itself under each layout option.
+``reference`` and ``pack`` are checked against sglang's own Wan blocks. Skipped
+where JAX is unavailable, except in CI, where a missing JAX fails the file.
 """
 
+import contextlib
+import copy
 import dataclasses
+import io
+import json
 import os
 import subprocess
 import sys
+import tempfile
 import textwrap
 import types
 import unittest
@@ -23,10 +30,10 @@ os.environ.setdefault("JAX_PLATFORMS", "cpu")
 import numpy as np
 
 from sglang.test.ci.ci_register import register_tpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, is_in_ci
 
 register_tpu_ci(
-    est_time=200,
+    est_time=240,
     suite="nightly-tpu-4-v7",
     nightly=True,
     labels=["singlehost", "diffusion"],
@@ -39,6 +46,13 @@ if _REPO_ROOT not in sys.path:
     sys.path.append(_REPO_ROOT)
 
 try:
+    import jax  # noqa: F401
+except ImportError:  # pragma: no cover - outside the TPU image
+    if is_in_ci():
+        raise
+    jax = None
+_HAS_JAX = jax is not None
+if _HAS_JAX:  # the package itself must import: an error here fails the file
     import jax.numpy as jnp
     from jax.experimental.pallas import tpu as pltpu
 
@@ -46,11 +60,13 @@ try:
     from sglang_tpu.multimodal_gen.wan_megakernel import reference as ref
     from sglang_tpu.multimodal_gen.wan_megakernel.tiling import Tiling
 
-    _HAS_JAX = True
-except Exception:  # pragma: no cover - depends on JAX availability
-    _HAS_JAX = False
-
-_SKIP = "Requires JAX with Pallas TPU interpret mode"
+_SKIP = "Requires JAX"
+_OPTIONS = {  # every layout option that changes the kernel's code
+    "pipelined_epilogues": True,
+    "mask_scores": True,
+    "zero_ahead": True,
+    "up_chunks": 8,
+}
 
 
 def _case(
@@ -131,7 +147,7 @@ def _case(
     )
 
 
-def _tiling(mlp_mode="twopass"):
+def _tiling():
     return Tiling(
         qkv_rows=128,
         mlp_rows=128,
@@ -140,7 +156,6 @@ def _tiling(mlp_mode="twopass"):
         block_kv=256,
         sub_kv=128,
         chunk_rows=64,
-        mlp_mode=mlp_mode,
         down_cols=256,
     )
 
@@ -170,45 +185,69 @@ def _cross_keys(k2h, v2h, counts):
     return jnp.asarray(keys.numpy()), jnp.asarray(weights.numpy())
 
 
-def _interpret(case, tiling, softmax="auto", dma=None):
-    """One interpreted kernel call on a ``_case`` (every text row a key): its
-    output, every row, as float32. ``dma``: the DMA execution mode (else the
-    interpreter's default)."""
-    cfg, st, x, e, k2, v2, cos, sin, valid, _, _ = case
-    e8 = jnp.concatenate(
-        [e, jnp.zeros((cfg.layers, 2, cfg.hidden), jnp.float32)], axis=1
-    )
-    k2h, v2h = (
+@contextlib.contextmanager
+def _semaphores_checked():
+    """Fails if an interpreted kernel left a DMA semaphore with a non-zero count
+    at its exit. Interpret mode only prints those (on stdout), so a dropped wait
+    would otherwise pass every test."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        yield
+    left = [ln for ln in out.getvalue().splitlines() if "non-zero count" in ln]
+    if left:
+        raise AssertionError("semaphores left at kernel exit:\n" + "\n".join(left[:4]))
+
+
+def _heads_major(a, cfg):
+    """``[L, T, H]`` -> ``[L, heads, T, D]`` bf16 (the kernel's K2/V2)."""
+    return (
         a.reshape(cfg.layers, cfg.text_len, cfg.heads, cfg.head_dim)
         .transpose(0, 2, 1, 3)
         .astype(jnp.bfloat16)
-        for a in (k2, v2)
     )
-    got = mk.stack(
-        x,
-        e8,
-        k2h,
-        v2h,
-        cos,
-        sin,
-        mk.pack_kernel_weights(st, cfg, tiling),
-        valid,
-        cfg=cfg,
-        tiling=tiling,
-        interpret=pltpu.InterpretParams(
-            detect_races=True, **({"dma_execution_mode": dma} if dma else {})
-        ),
-        softmax=softmax,
+
+
+def _e8(e, cfg):
+    """``[L, 6, H]`` modulation rows -> the kernel's ``[L, 8, H]``."""
+    return jnp.concatenate(
+        [e, jnp.zeros((cfg.layers, 2, cfg.hidden), jnp.float32)], axis=1
     )
+
+
+def _interpret(case, tiling, softmax="auto", dma=None, x=None, keys=None):
+    """One interpreted kernel call on a ``_case``: its output, every row, as
+    float32. ``x`` replaces the case's rows; ``keys`` is ``(keys, key_weights)``
+    (else every text row is a key); ``dma`` the DMA execution mode (else the
+    interpreter's default). Fails on a race or a semaphore left non-zero."""
+    cfg, st, x0, e, k2, v2, cos, sin, valid, _, _ = case
+    params = {"dma_execution_mode": dma} if dma else {}
+    with _semaphores_checked():
+        got = mk.stack(
+            x0 if x is None else x,
+            _e8(e, cfg),
+            _heads_major(k2, cfg),
+            _heads_major(v2, cfg),
+            cos,
+            sin,
+            mk.pack_kernel_weights(st, cfg, tiling),
+            valid,
+            *(keys or (None, None)),
+            cfg=cfg,
+            tiling=tiling,
+            interpret=pltpu.InterpretParams(detect_races=True, **params),
+            softmax=softmax,
+        )
+        got = np.asarray(got.astype(jnp.float32))
     if _races_found():
         raise AssertionError(f"a DMA race in the interpreted kernel ({softmax})")
-    return np.asarray(got.astype(jnp.float32))
+    return got
 
 
-def envs_mod():
-    from sglang_tpu.envs import envs
-
-    return envs
+def _same_bits(test, got, want):
+    """``got`` equals ``want`` bit for bit, and ``want`` is finite (NaNs in the
+    same places would compare equal)."""
+    test.assertTrue(np.isfinite(want).all())
+    np.testing.assert_array_equal(got, want)
 
 
 def _norm_weight(layer, cfg, score):
@@ -253,6 +292,153 @@ def _padding_rows_rowfix_far(layer, cfg):
     _norm_weight(layer, cfg, 98.0)
 
 
+# ------------------------------------------------ sglang's own Wan blocks
+
+
+@contextlib.contextmanager
+def sglang_on_cpu():
+    """sglang's Wan DiT on this process's CPU as on one TPU rank: one-rank TP and
+    SP groups, ``ServerArgs.from_kwargs``' defaults as the global server args, and
+    the ops the TPU platform takes (every CustomOp's ``forward_tpu``, else its
+    ``forward_native``, as an out-of-tree TPU platform dispatches; the torch
+    scale-shift kernel, ``select_impl``'s choice on TPU). Build the model inside."""
+    from sglang.kernels.ops.diffusion.common import fallback_torch
+    from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+    from sglang.multimodal_gen.runtime import server_args as server_args_module
+    from sglang.multimodal_gen.runtime.distributed import parallel_state
+    from sglang.multimodal_gen.runtime.layers import elementwise, layernorm
+    from sglang.multimodal_gen.runtime.layers.custom_op import CustomOp
+
+    one_rank = types.SimpleNamespace(
+        world_size=1,
+        rank_in_group=0,
+        ulysses_world_size=1,
+        ring_world_size=1,
+        all_gather=lambda x, dim=-1: x,
+    )
+    with contextlib.ExitStack() as stack:
+        patch = unittest.mock.patch.object
+        for name in ("_TP", "_SP"):
+            stack.enter_context(patch(parallel_state, name, one_rank))
+        for module in (layernorm, elementwise):
+            stack.enter_context(
+                patch(
+                    module,
+                    "fuse_scale_shift_kernel",
+                    fallback_torch.fuse_scale_shift_kernel_native,
+                )
+            )
+        stack.enter_context(
+            patch(
+                CustomOp,
+                "dispatch_forward",
+                lambda op: op._defined_forward("forward_tpu") or op.forward_native,
+            )
+        )
+        with patch(PipelineConfig, "from_kwargs", return_value=PipelineConfig()):
+            server_args = server_args_module.ServerArgs.from_kwargs(model_path="/fake")
+        previous = server_args_module._global_server_args
+        server_args_module.set_global_server_args(server_args)
+        stack.callback(server_args_module.set_global_server_args, previous)
+        yield server_args
+
+
+def tiny_wan(layers=2, heads=2, ffn=512, in_channels=4, text_dim=32, seed=0):
+    """A small sglang ``WanTransformer3DModel`` (Wan2.2-A14B's block structure,
+    ``heads`` heads of 128, text length 512) with random bf16 weights at Wan-like
+    scales. Call inside ``sglang_on_cpu``."""
+    import torch
+
+    from sglang.multimodal_gen.configs.models.dits.wanvideo import (
+        WanVideoArchConfig,
+        WanVideoConfig,
+    )
+    from sglang.multimodal_gen.runtime.models.dits import wanvideo
+
+    arch = WanVideoArchConfig(
+        num_attention_heads=heads,
+        attention_head_dim=128,
+        in_channels=in_channels,
+        out_channels=in_channels,
+        text_dim=text_dim,
+        freq_dim=32,
+        ffn_dim=ffn,
+        num_layers=layers,
+    )
+    model = wanvideo.WanTransformer3DModel(WanVideoConfig(arch_config=arch), {})
+    g = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            r = torch.randn(p.shape, generator=g)
+            if "norm" in name and name.endswith("weight"):
+                p.copy_(1.0 + 0.2 * r)
+            elif name.endswith("scale_shift_table"):
+                p.copy_(r / p.shape[-1] ** 0.5)
+            elif p.dim() >= 2:
+                p.copy_(r / (p[0].numel() ** 0.5))
+            else:
+                p.copy_(0.02 * r)
+    return model.to(torch.bfloat16).eval().requires_grad_(False)
+
+
+def wan_inputs(model, frames=3, height=8, width=12, prompt=40, seed=1):
+    """A latent ``[1, C, F, H, W]``, a T5-like prompt embedding ``[1, 512, D]``
+    zero past ``prompt`` rows (sglang's padding) and a timestep, all bf16 / f32."""
+    import torch
+
+    g = torch.Generator().manual_seed(seed)
+    latent = torch.randn(1, model.in_channels, frames, height, width, generator=g)
+    text = torch.randn(1, model.text_len, model.config.text_dim, generator=g)
+    text[:, prompt:] = 0
+    return latent.to(torch.bfloat16), text.to(torch.bfloat16), torch.full((1,), 600.0)
+
+
+def run_wan(model, latent, text, timestep):
+    """``model``'s torch forward, and what its block stack saw: the first block's
+    hidden states, the text embedding, the timestep projection and the last
+    block's output (``[S, H]``, ``[T, H]``, ``[1, 6, H]``, ``[S, H]``)."""
+    import torch
+
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        set_forward_context,
+    )
+
+    seen = {}
+
+    def first(_module, args, kwargs):
+        seen["x"], seen["ctx"], seen["temb"] = args[0][0], args[1][0], args[2]
+
+    def last(_module, _args, _kwargs, output):
+        seen["out"] = (output[0] if isinstance(output, tuple) else output)[0]
+
+    batch = types.SimpleNamespace(
+        enable_sequence_shard=False,
+        enable_teacache=False,
+        enable_spectrum=False,
+        extra={},
+    )
+    hooks = [
+        model.blocks[0].register_forward_pre_hook(first, with_kwargs=True),
+        model.blocks[-1].register_forward_hook(last, with_kwargs=True),
+    ]
+    try:
+        with set_forward_context(0, None, batch), torch.no_grad():
+            out = model(latent, text, timestep)
+    finally:
+        for h in hooks:
+            h.remove()
+    return out, seen
+
+
+def to_jax(t):
+    """A torch tensor as a JAX array of the same dtype (bf16 bit for bit)."""
+    import torch
+
+    if t.dtype == torch.bfloat16:
+        return jnp.asarray(t.float().numpy()).astype(jnp.bfloat16)
+    return jnp.asarray(t.numpy())
+
+
 @unittest.skipUnless(_HAS_JAX, _SKIP)
 class TestReference(CustomTestCase):
     def test_qk_order_keeps_scores(self):
@@ -287,6 +473,201 @@ class TestReference(CustomTestCase):
         got = np.einsum("shd,thd->hst", qr, kr)
         np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-4)
 
+    def test_gelu_is_torchs_tanh_gelu(self):
+        """reference.gelu_tanh and the kernel's own GELU are torch's
+        gelu(approximate="tanh"), the GELU of sglang's Wan MLP, to f32 rounding."""
+        import torch
+
+        x = np.linspace(-8.0, 8.0, 4097, dtype=np.float32)
+        want = torch.nn.functional.gelu(torch.from_numpy(x), approximate="tanh")
+        for name, gelu in (("reference", ref.gelu_tanh), ("kernel", mk._gelu_tanh)):
+            with self.subTest(name):
+                np.testing.assert_allclose(
+                    np.asarray(gelu(jnp.asarray(x))), want.numpy(), rtol=2e-6, atol=2e-6
+                )
+
+
+def _raw_layer(block) -> dict:
+    """One sglang ``WanTransformerBlock``'s tensors under the checkpoint names
+    ``reference.pack_layer`` reads."""
+
+    def f(t):
+        return t.detach().float().numpy()
+
+    raw = {"scale_shift_table": f(block.scale_shift_table)}
+    for name, linear in (
+        ("attn1.to_q", block.to_q),
+        ("attn1.to_k", block.to_k),
+        ("attn1.to_v", block.to_v),
+        ("attn1.to_out.0", block.to_out),
+        ("attn2.to_q", block.attn2.to_q),
+        ("attn2.to_k", block.attn2.to_k),
+        ("attn2.to_v", block.attn2.to_v),
+        ("attn2.to_out.0", block.attn2.to_out),
+        ("ffn.net.0.proj", block.ffn.fc_in),
+        ("ffn.net.2", block.ffn.fc_out),
+    ):
+        raw[f"{name}.weight"], raw[f"{name}.bias"] = f(linear.weight), f(linear.bias)
+    for name, norm in (
+        ("attn1.norm_q", block.norm_q),
+        ("attn1.norm_k", block.norm_k),
+        ("attn2.norm_q", block.attn2.norm_q),
+        ("attn2.norm_k", block.attn2.norm_k),
+    ):
+        raw[f"{name}.weight"] = f(norm.weight)
+    norm2 = block.self_attn_residual_norm.norm
+    raw["norm2.weight"], raw["norm2.bias"] = f(norm2.weight), f(norm2.bias)
+    return raw
+
+
+# Rows a device and the latent grid of the real-block cases: 3 x 4 x 6 = 72 tokens.
+_REAL_GRID, _REAL_ROWS = (3, 4, 6), 256
+
+
+@unittest.skipUnless(_HAS_JAX, _SKIP)
+class TestRealBlocks(CustomTestCase):
+    """``reference``, ``pack`` and the kernel against sglang's own Wan blocks (a
+    tiny random ``WanTransformer3DModel`` on CPU, with the TPU platform's ops): the
+    specification, the attribute mapping and the torch-side operand builders are
+    each tied to the model the kernel replaces. The yardstick is the rounding
+    floor: sglang's bf16 forward against the same model in f32."""
+
+    @classmethod
+    def setUpClass(cls):
+        import torch
+
+        from sglang_tpu.multimodal_gen.wan_megakernel import pack
+
+        stack = contextlib.ExitStack()
+        cls.addClassCleanup(stack.close)
+        stack.enter_context(sglang_on_cpu())
+        cls.model = tiny_wan()
+        f, h, w = _REAL_GRID
+        inputs = wan_inputs(cls.model, f, 2 * h, 2 * w)
+        _, cls.seen = run_wan(cls.model, *inputs)
+        _, truth = run_wan(
+            copy.deepcopy(cls.model).float(),
+            *(t.float() if t.dtype == torch.bfloat16 else t for t in inputs),
+        )
+        cls.truth = truth["out"].numpy()
+        cls.cfg = pack.config_from_model(cls.model)
+        cls.floor = _rel(cls.seen["out"].float().numpy(), cls.truth, len(cls.truth))
+        cls.angles = ref.rope_angles(f, h, w, cls.cfg)
+
+    def _reference_weights(self):
+        raws = [ref.pack_layer(_raw_layer(b), self.cfg) for b in self.model.blocks]
+        return {k: jnp.asarray(v) for k, v in ref.stack_layers(raws).items()}
+
+    def test_reference_is_sglangs_block_stack(self):
+        """``reference.stack`` on the blocks' weights is sglang's block stack within
+        the rounding floor (an error of the specification, e.g. its GELU or its
+        modulation rows, moves it far past)."""
+        cfg, seen = self.cfg, self.seen
+        w = self._reference_weights()
+        ctx = to_jax(seen["ctx"]).astype(jnp.float32)
+        kv = [
+            ref.cross_kv(ctx, {k: v[i] for k, v in w.items()}, cfg)
+            for i in range(cfg.layers)
+        ]
+        e = w["table"] + to_jax(seen["temb"])
+        cos, sin = ref.rope_tables(self.angles)
+        got = ref.stack(
+            to_jax(seen["x"]),
+            e,
+            jnp.stack([k for k, _ in kv]),
+            jnp.stack([v for _, v in kv]),
+            jnp.asarray(cos),
+            jnp.asarray(sin),
+            w,
+            cfg,
+        )
+        err = _rel(np.asarray(got.astype(jnp.float32)), self.truth, len(self.truth))
+        self.assertLess(err, 1.5 * self.floor, (err, self.floor))
+
+    def test_pack_follows_sglangs_modules(self):
+        """``pack.pack_blocks`` lays out the blocks' own parameters as
+        ``reference.pack_layer`` + ``kernel.pack_kernel_weights`` do;
+        ``pack.cross_kv`` is the blocks' cross-attention K and V
+        (``project_context_kv``) and ``pack.modulation`` their
+        ``scale_shift_table + temb`` rows, bit for bit; ``pack.modulation_tables``
+        stacks the tables."""
+        import torch
+
+        from sglang_tpu.multimodal_gen.wan_megakernel import pack
+
+        cfg, tiling = self.cfg, _tiling()
+        got = pack.pack_blocks(
+            self.model,
+            cfg,
+            tiling.cols,
+            down_cols=tiling.down_cols,
+            free_originals=False,
+        )
+        want = mk.pack_kernel_weights(self._reference_weights(), cfg, tiling)
+        for name in pack.WEIGHT_ORDER:
+            with self.subTest(name=name):
+                np.testing.assert_array_equal(
+                    got[name].float().numpy(),
+                    np.asarray(jnp.asarray(want[name]).astype(jnp.float32)),
+                )
+        ctx = self.seen["ctx"].to(torch.bfloat16)
+        k2, v2 = pack.cross_kv(self.model, ctx, cfg)
+        temb = self.seen["temb"]
+        e = pack.modulation(pack.modulation_tables(self.model), temb)
+        for i, block in enumerate(self.model.blocks):
+            with self.subTest(layer=i), torch.no_grad():
+                k, v = block.attn2.project_context_kv(ctx[None])
+                self.assertTrue(torch.equal(k2[i], k[0].transpose(0, 1)))
+                self.assertTrue(torch.equal(v2[i], v[0].transpose(0, 1)))
+                rows = (block.scale_shift_table + temb.float())[0]
+                self.assertTrue(torch.equal(e[i, :6], rows))
+                self.assertFalse(e[i, 6:].any())
+
+    def test_kernel_is_sglangs_block_stack(self):
+        """The kernel (interpret mode) on ``pack``'s operands for the real blocks,
+        with ``pack.cross_keys``' 64 keys of the zero-padded prompt, is sglang's
+        block stack within the rounding floor."""
+        import torch
+
+        from sglang_tpu.multimodal_gen.wan_megakernel import pack
+
+        cfg, tiling, seen = self.cfg, _tiling(), self.seen
+        weights = pack.pack_blocks(
+            self.model,
+            cfg,
+            tiling.cols,
+            down_cols=tiling.down_cols,
+            free_originals=False,
+        )
+        k2, v2 = pack.cross_kv(self.model, seen["ctx"].to(torch.bfloat16), cfg)
+        keys, key_weights = pack.cross_keys(k2, v2, tiling.cross_keys)
+        self.assertEqual(int(keys[0]), 64)
+        e = pack.modulation(pack.modulation_tables(self.model), seen["temb"])
+        tokens = seen["x"].shape[0]
+        x = torch.nn.functional.pad(seen["x"], (0, 0, 0, _REAL_ROWS - tokens))
+        cos, sin = ref.rope_tables(self.angles, rows=_REAL_ROWS)
+        with _semaphores_checked():
+            got = mk.stack(
+                to_jax(x),
+                to_jax(e),
+                to_jax(k2),
+                to_jax(v2),
+                jnp.asarray(cos),
+                jnp.asarray(sin),
+                {n: to_jax(t) for n, t in weights.items()},
+                tokens,
+                to_jax(keys)[0],
+                to_jax(key_weights),
+                cfg=cfg,
+                tiling=tiling,
+                interpret=pltpu.InterpretParams(detect_races=True),
+            )
+            got = np.asarray(got.astype(jnp.float32))
+        self.assertFalse(_races_found())
+        self.assertTrue(np.isfinite(got).all())
+        err = _rel(got, self.truth, tokens)
+        self.assertLess(err, 1.5 * self.floor, (err, self.floor))
+
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)
 class TestKernelInterpret(CustomTestCase):
@@ -294,7 +675,6 @@ class TestKernelInterpret(CustomTestCase):
         self,
         softmax="auto",
         qk_scale=1.0,
-        mlp_mode="twopass",
         layers=1,
         tiling=None,
         dma="on_wait",
@@ -305,54 +685,29 @@ class TestKernelInterpret(CustomTestCase):
         text_len=64,
         text_real=None,
         unique=False,
+        valid_pad=6,
     ):
         """The kernel against the references; ``unique``: cross-attention over the
         keys of ``pack.cross_keys`` (else every text row). Returns the real rows'
         output and the keys attended to."""
-        cfg, st, x, e, k2, v2, cos, sin, valid, want, gold = _case(
+        case = _case(
             layers=layers,
             qk_scale=qk_scale,
             rows=rows,
             heads=heads,
             text_len=text_len,
             text_real=text_real,
+            valid_pad=valid_pad,
         )
-        tiling = tiling or _tiling(mlp_mode)
-        kw = mk.pack_kernel_weights(st, cfg, tiling)
-        e8 = jnp.concatenate(
-            [e, jnp.zeros((cfg.layers, 2, cfg.hidden), jnp.float32)], axis=1
-        )
-
-        def heads_major(t):
-            return (
-                t.reshape(cfg.layers, cfg.text_len, cfg.heads, cfg.head_dim)
-                .transpose(0, 2, 1, 3)
-                .astype(jnp.bfloat16)
+        cfg, st, x, e, k2, v2, cos, sin, valid, want, gold = case
+        tiling = tiling or _tiling()
+        keys = None
+        if unique:
+            k, w = _cross_keys(
+                _heads_major(k2, cfg), _heads_major(v2, cfg), tiling.cross_keys
             )
-
-        k2h, v2h = heads_major(k2), heads_major(v2)
-        keys, key_weights = (
-            _cross_keys(k2h, v2h, tiling.cross_keys) if unique else (None, None)
-        )
-        interp = pltpu.InterpretParams(detect_races=True, dma_execution_mode=dma)
-        got = mk.stack(
-            x,
-            e8,
-            k2h,
-            v2h,
-            cos,
-            sin,
-            kw,
-            valid,
-            None if keys is None else keys[0],
-            key_weights,
-            cfg=cfg,
-            tiling=tiling,
-            interpret=interp,
-            softmax=softmax,
-        )
-        got = np.asarray(got.astype(jnp.float32))
-        self.assertFalse(_races_found())
+            keys = (k[0], w)
+        got = _interpret(case, tiling, softmax, dma, keys=keys)
         # Padding rows too: they are the next layer's masked keys.
         self.assertTrue(np.isfinite(got).all())
         err, ref_err = _rel(got, gold, valid), _rel(want, gold, valid)
@@ -372,6 +727,38 @@ class TestKernelInterpret(CustomTestCase):
     def test_large_scores_fall_back(self):
         self._run(qk_scale=3.0)
 
+    def test_no_padding(self):
+        """Every row real: no key tile holds padding."""
+        self._run(valid_pad=0)
+
+    def test_padding_rows_do_not_reach_real_rows(self):
+        """The real rows' output is the same bits whatever the padding rows hold
+        (zeros, or random values like real rows'), under each softmax variant
+        forced (fixed, with and without mask_scores; rowfix; online), two
+        layers (the second layer's keys from the first's padding rows), with 6
+        padding rows (in one key tile) and with 262 (past a whole key tile):
+        every padding key weighs 0. (Under "auto" the padding rows' queries can
+        move an item's bound and so its path, which is why the variants are
+        forced.)"""
+        base = _tiling()
+        for pad, rows in ((6, 256), (base.block_kv + 6, 512)):
+            case = _case(layers=2, rows=rows, valid_pad=pad, qk_scale=0.25)
+            x, valid = case[2], case[8]
+            noise = np.random.default_rng(7).standard_normal(x.shape)
+            filled = x.at[valid:].set(jnp.asarray(noise[valid:], jnp.bfloat16))
+            for variant, opts in (
+                ("fixed", {}),
+                ("fixed", {"mask_scores": True}),
+                ("rowfix", {}),
+                ("online", {}),
+            ):
+                tiling = dataclasses.replace(base, **opts)
+                with self.subTest(padding=pad, variant=variant, **opts):
+                    zeros = _interpret(case, tiling, variant)
+                    other = _interpret(case, tiling, variant, x=filled)
+                    self.assertTrue(np.isfinite(other).all())
+                    _same_bits(self, other[:valid], zeros[:valid])
+
     def test_floor_guard(self):
         """The fixed path's sums are floored like rowfix's: a real row under ROW_FLOOR
         reruns its item with a running max (the output is the online path's, bit for
@@ -381,13 +768,13 @@ class TestKernelInterpret(CustomTestCase):
         tiling = _tiling()
         with self.subTest("normal sums: the fixed output"):
             case = _case(qk_scale=0.25)
-            np.testing.assert_array_equal(
-                _interpret(case, tiling), _interpret(case, tiling, "fixed")
+            _same_bits(
+                self, _interpret(case, tiling), _interpret(case, tiling, "fixed")
             )
         with self.subTest("tiny sums in padding rows only: the fixed output"):
             case = _case(craft=_padding_rows_far, rope=False, e_rows={ref.SHIFT: 0.0})
-            np.testing.assert_array_equal(
-                _interpret(case, tiling), _interpret(case, tiling, "fixed")
+            _same_bits(
+                self, _interpret(case, tiling), _interpret(case, tiling, "fixed")
             )
         with self.subTest("tiny sums in real rows: the online output"):
             # gate 50: the attention term dominates the block's output.
@@ -396,17 +783,24 @@ class TestKernelInterpret(CustomTestCase):
             )
             valid, want, gold = case[-3:]
             got = _interpret(case, tiling)
-            np.testing.assert_array_equal(got, _interpret(case, tiling, "online"))
+            _same_bits(self, got, _interpret(case, tiling, "online"))
             ref_err = _rel(want, gold, valid)
             self.assertLess(_rel(got, gold, valid), 1.1 * ref_err + 1e-4)
             # What the floor prevents: the fixed path loses most of its products.
             fixed = _interpret(case, tiling, "fixed")
             self.assertGreater(_rel(fixed, gold, valid), 10 * ref_err)
         with self.subTest("a zero rowfix sum in a padding row: the online rerun"):
+            # Only the items whose rowfix sum underflows rerun (the others keep
+            # their path), so the output is not the forced online one; the rerun
+            # items' real rows are the f32 model's within the reference's error.
             case = _case(
                 craft=_padding_rows_rowfix_far, rope=False, e_rows={ref.SHIFT: 0.0}
             )
-            self.assertTrue(np.isfinite(_interpret(case, tiling)).all())
+            valid, want, gold = case[-3:]
+            got = _interpret(case, tiling)
+            self.assertTrue(np.isfinite(got).all())
+            ref_err = _rel(want, gold, valid)
+            self.assertLess(_rel(got, gold, valid), 1.1 * ref_err + 1e-4)
             self.assertFalse(np.isfinite(_interpret(case, tiling, "rowfix")).all())
 
     def test_layout_options(self):
@@ -415,11 +809,7 @@ class TestKernelInterpret(CustomTestCase):
         128-column weight tiles: four tiles a phase C projection and eight MLP up
         tiles, so the pipelined streams reach their steady state."""
         base = dataclasses.replace(_tiling(), cols=128)
-        options = (
-            {"pipelined_epilogues": True},
-            # (interpret mode always checks bounds: dma_bounds_checks rides along)
-            {"pipelined_epilogues": True, "dma_bounds_checks": False},
-        )
+        options = ({"pipelined_epilogues": True},)
         cases = {
             "fixed": _case(qk_scale=0.25),
             "rowfix": _case(qk_scale=3.0),
@@ -429,29 +819,20 @@ class TestKernelInterpret(CustomTestCase):
         }
         for name, case in cases.items():
             want = _interpret(case, base)
-            self.assertTrue(np.isfinite(want).all())
             for opts in options:
                 with self.subTest(name, **opts):
                     got = _interpret(case, dataclasses.replace(base, **opts))
-                    np.testing.assert_array_equal(got, want)
+                    _same_bits(self, got, want)
 
     def test_more_layout_options(self):
-        """Tiling.mask_scores, zero_ahead and semaphore_checks lay the same
-        arithmetic out differently: on every softmax path the output is the
-        default layout's bit for bit, alone, together and beside
-        pipelined_epilogues. 512 rows: a full key tile before the masked one; 256
-        rows: the masked key tile alone."""
-        options = (
-            {"mask_scores": True},
-            {"zero_ahead": True},
-            # (interpret mode keeps its checks: semaphore_checks rides along)
-            {"semaphore_checks": False},
-            {
-                "mask_scores": True,
-                "zero_ahead": True,
-                "pipelined_epilogues": True,
-            },
-        )
+        """Tiling.mask_scores and zero_ahead lay the same arithmetic out
+        differently: on every softmax path the output is the default layout's
+        bit for bit, alone, and with every option at once (pipelined
+        epilogues, up_chunks 8). 512 rows: a full key tile before the masked
+        one; 256 rows: the masked key tile alone. (dma_bounds_checks and
+        semaphore_checks change only compiler parameters, which interpret mode
+        does not read: test_check_flags_reach_the_compiler.)"""
+        options = ({"mask_scores": True}, {"zero_ahead": True}, _OPTIONS)
         cases = {
             "fixed": _case(qk_scale=0.25),
             "fixed, two key tiles": _case(qk_scale=0.25, rows=512),
@@ -463,18 +844,17 @@ class TestKernelInterpret(CustomTestCase):
         base = dataclasses.replace(_tiling(), cols=128)
         for name, case in cases.items():
             want = _interpret(case, base)
-            self.assertTrue(np.isfinite(want).all())
             for opts in options:
                 with self.subTest(name, **opts):
                     got = _interpret(case, dataclasses.replace(base, **opts))
-                    np.testing.assert_array_equal(got, want)
+                    _same_bits(self, got, want)
 
     def test_up_chunks(self):
         """Tiling.up_chunks runs each MLP up-projection step's matmul and GELU by
         row chunks (with pipelined_epilogues): the same output as the default
         layout bit for bit, on every softmax path, in both DMA orders, with one
         tile a stream (cols 512) and several (cols 128). Chunks of 32 rows or more
-        (128-row tiles)."""
+        (128-row tiles), and of 16 (8 chunks)."""
         cases = {
             "fixed": _case(qk_scale=0.25),
             "rowfix": _case(qk_scale=3.0),
@@ -486,13 +866,12 @@ class TestKernelInterpret(CustomTestCase):
             base = dataclasses.replace(_tiling(), cols=cols, pipelined_epilogues=True)
             for name, case in cases.items():
                 want = _interpret(case, base)
-                for n, dma in ((4, "on_wait"), (2, "eager")):
+                for n, dma in ((4, "on_wait"), (2, "eager"), (8, "on_wait")):
                     with self.subTest(name, cols=cols, up_chunks=n, dma=dma):
                         got = _interpret(
                             case, dataclasses.replace(base, up_chunks=n), dma=dma
                         )
-                        self.assertFalse(_races_found())
-                        np.testing.assert_array_equal(got, want)
+                        _same_bits(self, got, want)
 
     def test_masked_scores_each_variant(self):
         """mask_scores with every softmax variant forced: the fixed path's masked
@@ -504,8 +883,8 @@ class TestKernelInterpret(CustomTestCase):
         ms = dataclasses.replace(base, mask_scores=True)
         for variant in ("fixed", "rowfix", "online"):
             with self.subTest(variant=variant):
-                np.testing.assert_array_equal(
-                    _interpret(case, ms, variant), _interpret(case, base, variant)
+                _same_bits(
+                    self, _interpret(case, ms, variant), _interpret(case, base, variant)
                 )
 
     def test_pipelined_epilogues_dma_orders(self):
@@ -519,13 +898,7 @@ class TestKernelInterpret(CustomTestCase):
             want = _interpret(case, base)
             for dma in ("eager", "on_wait"):
                 with self.subTest(cols=cols, dma=dma):
-                    np.testing.assert_array_equal(_interpret(case, pipe, dma=dma), want)
-        with self.subTest("acc MLP: the phase C projections only"):
-            base = _tiling("acc")
-            pipe = dataclasses.replace(base, pipelined_epilogues=True)
-            np.testing.assert_array_equal(
-                _interpret(case, pipe), _interpret(case, base)
-            )
+                    _same_bits(self, _interpret(case, pipe, dma=dma), want)
 
     def test_cross_unique_keys(self):
         """A prompt zero-padded to the text length (sglang's T5 padding) attends to
@@ -550,6 +923,16 @@ class TestKernelInterpret(CustomTestCase):
             tiling=dataclasses.replace(_tiling(), cross_step=1),
         )
         self.assertEqual(keys, 128)
+
+    def test_cross_keys_256_of_512(self):
+        """At sglang's text length (512 rows) a 200-row prompt attends to 256 keys,
+        the largest count's loop: the all-rows output up to f32 rounding of the
+        sums."""
+        full, keys = self._run(text_len=512, text_real=200)
+        self.assertIsNone(keys)
+        got, keys = self._run(text_len=512, text_real=200, unique=True)
+        self.assertEqual(keys, 256)
+        self.assertLess(_rel(got, full, len(got)), 1e-3)
 
     def test_cross_keys_arguments(self):
         """keys and key_weights go together, with the [T, 1] f32 weights."""
@@ -592,8 +975,9 @@ class TestKernelInterpret(CustomTestCase):
                     )
 
     def test_rows_and_text_arguments(self):
-        """A real-row count outside [1, S] (phase B's key tiles) or K2/V2 of other
-        than cfg.text_len rows (phase C's buffers) is refused before the kernel."""
+        """A real-row count outside [1, S] (phase B's key tiles), K2/V2 of other
+        than cfg.text_len rows (phase C's buffers) or an unknown softmax variant
+        is refused before the kernel."""
         cfg, st, x, e, k2, v2, cos, sin, valid, _, _ = _case()
         tiling = _tiling()
         kw = mk.pack_kernel_weights(st, cfg, tiling)
@@ -604,18 +988,18 @@ class TestKernelInterpret(CustomTestCase):
             for t in (k2, v2)
         )
         longer = (jnp.concatenate([k2, k2], axis=2),) * 2
-        for kv, n, why in (
-            ((k2, v2), 0, "valid"),
-            ((k2, v2), x.shape[0] + 1, "valid"),
-            (longer, valid, "text rows"),
+        for kv, n, softmax, why in (
+            ((k2, v2), 0, "auto", "valid"),
+            ((k2, v2), x.shape[0] + 1, "auto", "valid"),
+            (longer, valid, "auto", "text rows"),
+            ((k2, v2), valid, "fixd", "softmax"),
         ):
-            with self.subTest(text=kv[0].shape[2], valid=n):
+            with self.subTest(text=kv[0].shape[2], valid=n, softmax=softmax):
                 with self.assertRaisesRegex(ValueError, why):
                     args = (x, e, *kv, cos, sin, kw, n)
-                    mk.stack(*args, cfg=cfg, tiling=tiling, interpret=True)
-
-    def test_accumulator_mlp(self):
-        self._run(mlp_mode="acc", layers=2)
+                    mk.stack(
+                        *args, cfg=cfg, tiling=tiling, softmax=softmax, interpret=True
+                    )
 
     def test_odd_tile_counts(self):
         """Three QKV weight tiles (the ring's parity runs on across row tiles), one
@@ -632,7 +1016,6 @@ class TestKernelInterpret(CustomTestCase):
             block_kv=256,
             sub_kv=128,
             chunk_rows=64,
-            mlp_mode="twopass",
             down_cols=128,
         )
         for dma in ("eager", "on_wait"):
@@ -650,132 +1033,322 @@ class TestKernelInterpret(CustomTestCase):
 
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)
-class TestKernelInterpretMultiDevice(CustomTestCase):
-    def test_two_devices_bulk_exchange(self):
-        """Two devices under shard_map (Ulysses exchange, bulk head streaming, races).
-        A zero-padded prompt, with each device's own cross keys: 64 on device 0, 128
-        on device 1 (one kernel, a code path a device), its heads in steps of two."""
-        self._two_devices({}, valid_pad=6, err_factor=1.1)
+class TestLowering(CustomTestCase):
+    def _lowered(self, tiling):
+        """The module text of ``kernel.stack`` lowered for a TPU7x target on CPU."""
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
-    def _two_devices(self, tiling_over, valid_pad, err_factor):
-        """Two layers over two devices of 256 rows, ``_tiling()`` (cross_step 2) with
-        ``tiling_over``."""
+        case = _case()
+        cfg, st, x, e, k2, v2, cos, sin, valid, _, _ = case
+        weights = mk.pack_kernel_weights(st, cfg, tiling)
+
+        def fn(x, e, k2, v2, cos, sin, *w):
+            w = dict(zip(mk.KERNEL_WEIGHTS, w))
+            return mk.stack(x, e, k2, v2, cos, sin, w, valid, cfg=cfg, tiling=tiling)
+
+        args = (x, _e8(e, cfg), _heads_major(k2, cfg), _heads_major(v2, cfg), cos, sin)
+        args += tuple(weights[n] for n in mk.KERNEL_WEIGHTS)
+        with (
+            unittest.mock.patch(
+                "sglang_tpu.pallas_export.get_pallas_tpu_device_kind",
+                return_value="TPU7x",
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            lowered = jax.jit(fn).trace(*args).lower(lowering_platforms=("tpu",))
+        return lowered.as_text()
+
+    def test_check_flags_reach_the_compiler(self):
+        """dma_bounds_checks=False and semaphore_checks=False each add their one
+        Mosaic compiler flag to the kernel's custom call and change nothing else
+        (interpret mode does not read compiler parameters)."""
+        import re
+
+        base = self._lowered(_tiling())
+        for field, flag in (
+            ("dma_bounds_checks", "disable_bounds_checks"),
+            ("semaphore_checks", "disable_semaphore_checks"),
+        ):
+            with self.subTest(field):
+                key = re.compile(r",\s*\\22" + flag + r"\\22:\s*true")
+                self.assertIsNone(key.search(base))
+                text = self._lowered(dataclasses.replace(_tiling(), **{field: False}))
+                self.assertEqual(len(key.findall(text)), 1)
+                self.assertEqual(key.sub("", text), base)
+
+
+def _child_run(mesh, out, case, tiling=None, keys=(64,), branch_text=None):
+    """One interpreted kernel call in a child process with several host devices
+    (``_on_devices``); saves the output to ``out`` and returns its summary.
+
+    ``mesh``: 1 (no mesh), ``[d]`` (a ``("sp",)`` mesh of ``d`` devices, as
+    ``kernel.stack`` is called under shard_map) or ``[c, d]`` (``op.sharded_stack``
+    over a ``("cfg", "sp")`` mesh: CFG group ``c`` runs the prompt of
+    ``branch_text[c]`` real text rows, the same rows and weights). ``keys``: each
+    sp device's (or CFG group's) cross-key count."""
+    import functools
+
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    from sglang_tpu.multimodal_gen.wan_megakernel import op
+
+    tiling = dataclasses.replace(_tiling(), cross_step=2, **(tiling or {}))
+    interp = pltpu.InterpretParams(detect_races=True, dma_execution_mode="on_wait")
+    texts = branch_text or [case.get("text_real")]
+    cases = [_case(**{**case, "text_real": t}) for t in texts]
+    cfg, st, x, e, k2, v2, cos, sin, valid, want, gold = cases[0]
+    weights = mk.pack_kernel_weights(st, cfg, tiling)
+    w = [weights[n] for n in mk.KERNEL_WEIGHTS]
+    kv = [(_heads_major(c[4], cfg), _heads_major(c[5], cfg)) for c in cases]
+    per = [
+        _cross_keys(*kv[i if len(texts) > 1 else 0], (k,)) for i, k in enumerate(keys)
+    ]
+    key_counts, key_weights = (jnp.concatenate(a) for a in zip(*per))
+    with _semaphores_checked():
+        if mesh == 1:
+            got = mk.stack(
+                x,
+                _e8(e, cfg),
+                *kv[0],
+                cos,
+                sin,
+                dict(zip(mk.KERNEL_WEIGHTS, w)),
+                valid,
+                key_counts[0],
+                key_weights,
+                cfg=cfg,
+                tiling=tiling,
+                interpret=interp,
+            )
+        elif len(mesh) == 1:
+            devices = mesh[0]
+
+            def body(x_, c_, s_, e_, k_, v_, keys_, kw_, *w_):
+                return mk.stack(
+                    x_,
+                    e_,
+                    k_,
+                    v_,
+                    c_,
+                    s_,
+                    dict(zip(mk.KERNEL_WEIGHTS, w_)),
+                    valid,
+                    keys_[0],
+                    kw_,
+                    cfg=cfg,
+                    tiling=tiling,
+                    axis="sp",
+                    devices=devices,
+                    interpret=interp,
+                )
+
+            specs = (P("sp"),) * 3 + (P(),) * 3 + (P("sp"),) * 2 + (P(),) * len(w)
+            f = jax.shard_map(
+                body,
+                mesh=Mesh(np.asarray(jax.devices()[:devices]), ("sp",)),
+                in_specs=specs,
+                out_specs=P("sp"),
+                check_vma=False,
+            )
+            got = jax.jit(f)(
+                x, cos, sin, _e8(e, cfg), *kv[0], key_counts, key_weights, *w
+            )
+        else:
+            groups, devices = mesh
+            # op.local_stack calls kernel.stack: here in interpret mode.
+            mk.stack = functools.partial(mk.stack, interpret=interp)
+            m = Mesh(
+                np.asarray(jax.devices()[: groups * devices]).reshape(mesh), op.AXES
+            )
+            f = jax.jit(op.sharded_stack(m, cfg, tiling, devices))
+            got = f(
+                jnp.concatenate([x] * groups),
+                jnp.concatenate([cos] * groups),
+                jnp.concatenate([sin] * groups),
+                _e8(e, cfg),
+                jnp.concatenate([k for k, _ in kv]),
+                jnp.concatenate([v for _, v in kv]),
+                key_counts,
+                key_weights,
+                jnp.asarray([valid], jnp.int32),
+                *w,
+            )
+        got = np.asarray(got.astype(jnp.float32))
+    np.save(out, got)
+    return {
+        "err": _rel(got, gold, valid),
+        "ref_err": _rel(want, gold, valid),
+        "races": _races_found(),
+        "keys": [int(k) for k in key_counts],
+        "finite": bool(np.isfinite(got).all()),
+    }
+
+
+def _on_devices(devices: int, runs: list, timeout: int = 1800) -> list:
+    """``_child_run(**run)`` for each run in a child process with ``devices`` host
+    devices; returns each run's summary with its output (``"got"``)."""
+    with tempfile.TemporaryDirectory() as directory:
+        runs = [
+            {**run, "out": os.path.join(directory, f"{i}.npy")}
+            for i, run in enumerate(runs)
+        ]
         script = textwrap.dedent(f"""
-            import os, sys
-            os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=2"
+            import json, os, sys, types, unittest
+            os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count={devices}"
             os.environ["JAX_PLATFORMS"] = "cpu"
             sys.path.insert(0, {_REPO_ROOT!r})
             sys.path.insert(0, {os.path.dirname(__file__)!r})
-            import types, unittest
-            try:
-                import sglang.test.ci.ci_register, sglang.test.test_utils  # noqa: F401
-            except Exception:  # only the helpers below are needed here
-                for name in ("sglang", "sglang.test", "sglang.test.ci"):
-                    sys.modules.setdefault(name, types.ModuleType(name))
-                ci = types.ModuleType("sglang.test.ci.ci_register"); ci.register_tpu_ci = lambda **k: None
-                tu = types.ModuleType("sglang.test.test_utils"); tu.CustomTestCase = unittest.TestCase
-                sys.modules["sglang.test.ci.ci_register"], sys.modules["sglang.test.test_utils"] = ci, tu
-            import numpy as np, jax, jax.numpy as jnp
-            from jax.experimental.pallas import tpu as pltpu
-            from jax.sharding import Mesh, PartitionSpec as P
             import test_diffusion_tpu_wan_megakernel as t
-            from sglang_tpu.multimodal_gen.wan_megakernel import kernel as mk
-            cfg, st, x, e, k2, v2, cos, sin, valid, want, gold = t._case(
-                layers=2, devices=2, text_len=256, text_real=40, valid_pad={valid_pad!r})
-            tiling = t.dataclasses.replace(t._tiling(), cross_step=2, **{tiling_over!r})
-            kw = mk.pack_kernel_weights(st, cfg, tiling)
-            e8 = jnp.concatenate([e, jnp.zeros((cfg.layers, 2, cfg.hidden), jnp.float32)], axis=1)
-            hm = lambda a: a.reshape(cfg.layers, cfg.text_len, cfg.heads, cfg.head_dim).transpose(0, 2, 1, 3).astype(jnp.bfloat16)
-            k2h, v2h = hm(k2), hm(v2)
-            per = [t._cross_keys(k2h, v2h, (c,)) for c in (64, 128)]
-            keys, kws = (jnp.concatenate(a) for a in zip(*per))
-            interp = pltpu.InterpretParams(detect_races=True, dma_execution_mode="on_wait")
-            mesh = Mesh(np.asarray(jax.devices()[:2]), ("sp",))
-            def body(x_, c_, s_, e_, k_, v_, keys_, kw_, *w):
-                return mk.stack(x_, e_, k_, v_, c_, s_, dict(zip(mk.KERNEL_WEIGHTS, w)), valid, keys_[0], kw_,
-                                cfg=cfg, tiling=tiling, axis="sp", devices=2, interpret=interp)
-            f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=(P("sp"),) * 3 + (P(),) * 3 + (P("sp"),) * 2 + (P(),) * 7,
-                                      out_specs=P("sp"), check_vma=False))
-            got = np.asarray(f(x, cos, sin, e8, k2h, v2h, keys, kws, *(kw[n] for n in mk.KERNEL_WEIGHTS)).astype(jnp.float32))
-            from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
-            print("RESULT", t._rel(got, gold, valid), t._rel(want, gold, valid), ipc.races.races_found,
-                  ",".join(str(int(k)) for k in keys), bool(np.isfinite(got).all()))
+            runs = json.loads(sys.argv[1])
+            print("RESULT " + json.dumps([t._child_run(**run) for run in runs]))
         """)
         out = subprocess.run(
-            [sys.executable, "-c", script], capture_output=True, text=True, timeout=900
+            [sys.executable, "-c", script, json.dumps(runs)],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
         )
         line = next(
-            (ln for ln in out.stdout.splitlines() if ln.startswith("RESULT")), None
+            (ln for ln in out.stdout.splitlines() if ln.startswith("RESULT ")), None
         )
-        self.assertIsNotNone(line, out.stderr[-3000:])
-        err, ref_err, races, keys, finite = line.split()[1:]
-        self.assertEqual(races, "False")
-        self.assertEqual(keys, "64,128")
-        self.assertEqual(finite, "True")
-        self.assertLess(float(err), err_factor * float(ref_err) + 1e-4)
+        if line is None:
+            raise AssertionError(out.stdout[-2000:] + out.stderr[-4000:])
+        results = json.loads(line[len("RESULT ") :])
+        for run, result in zip(runs, results):
+            result["got"] = np.load(run["out"])
+        return results
+
+
+@unittest.skipUnless(_HAS_JAX, _SKIP)
+class TestKernelInterpretMultiDevice(CustomTestCase):
+    """Two layers over two devices of 256 rows (Ulysses exchange, bulk head
+    streaming, races and semaphores watched), and a 2 x 2 ("cfg", "sp") mesh."""
+
+    CASE = dict(layers=2, devices=2, text_len=256, text_real=40, valid_pad=6)
+
+    @classmethod
+    def setUpClass(cls):
+        one_device = {**cls.CASE, "devices": 1, "rows": 512}
+        cls.results = _on_devices(
+            2,
+            [
+                dict(mesh=[2], case=cls.CASE, keys=(64, 128)),
+                dict(mesh=[2], case=cls.CASE, keys=(64, 64)),
+                dict(mesh=[2], case=cls.CASE, keys=(64, 64), tiling=_OPTIONS),
+                dict(mesh=1, case=one_device, keys=(64,)),
+            ],
+        )
+
+    def test_two_devices_bulk_exchange(self):
+        """A zero-padded prompt, with each device's own cross keys: 64 on device 0,
+        128 on device 1 (one kernel, a code path a device), its heads in steps of
+        two; the f32 model's error is the bf16 reference's own."""
+        r = self.results[0]
+        self.assertEqual((r["races"], r["keys"], r["finite"]), (False, [64, 128], True))
+        self.assertLess(r["err"], 1.1 * r["ref_err"] + 1e-4)
+
+    def test_two_devices_match_one_device(self):
+        """Each row's arithmetic is the same whichever device holds it: the
+        two-device output is the one-device output of the same rows bit for bit."""
+        _same_bits(self, self.results[1]["got"], self.results[3]["got"])
+
+    def test_layout_options_on_two_devices(self):
+        """Every layout option at once (pipelined epilogues, up_chunks 8, masked
+        score tiles, zero-ahead sums) beside the remote exchange: the default
+        layout's two-device output bit for bit."""
+        self.assertFalse(self.results[2]["races"])
+        _same_bits(self, self.results[2]["got"], self.results[1]["got"])
+
+    def test_cfg_sp_mesh_through_op(self):
+        """``op.sharded_stack`` over a 2 x 2 ("cfg", "sp") mesh, a different prompt
+        a CFG group (40 real text rows: 64 keys; 100: 128): each group's rows are
+        that prompt's two-device ``sp`` output bit for bit."""
+        case = {**self.CASE, "text_real": None}
+        branch_text = [40, 100]
+        mesh_run, *branches = _on_devices(
+            4,
+            [dict(mesh=[2, 2], case=case, keys=(64, 128), branch_text=branch_text)]
+            + [
+                dict(mesh=[2], case={**case, "text_real": t}, keys=(k, k))
+                for t, k in zip(branch_text, (64, 128))
+            ],
+        )
+        self.assertEqual(mesh_run["keys"], [64, 128])
+        rows = mesh_run["got"].shape[0] // 2
+        for c, branch in enumerate(branches):
+            with self.subTest(cfg=c):
+                _same_bits(
+                    self, mesh_run["got"][c * rows : (c + 1) * rows], branch["got"]
+                )
+        self.assertFalse(np.array_equal(branches[0]["got"], branches[1]["got"]))
 
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)
 class TestPack(CustomTestCase):
+    def _model(self, cfg, raws):
+        """Blocks with sglang's ``WanTransformerBlock`` attribute names around
+        ``raws``' tensors (bf16; the tables f32)."""
+        import torch
+
+        def lin(name):
+            return types.SimpleNamespace(
+                weight=torch.from_numpy(raws_[name + ".weight"]).to(torch.bfloat16),
+                bias=torch.from_numpy(raws_[name + ".bias"]).to(torch.bfloat16),
+            )
+
+        def norm(name, bias=False):
+            n = types.SimpleNamespace(
+                weight=torch.from_numpy(raws_[name + ".weight"]).to(torch.bfloat16),
+                variance_epsilon=1e-6,
+            )
+            if bias:
+                n.bias = torch.from_numpy(raws_[name + ".bias"]).to(torch.bfloat16)
+            return n
+
+        blocks = []
+        for raws_ in raws:
+            b = types.SimpleNamespace(
+                to_q=lin("attn1.to_q"),
+                to_k=lin("attn1.to_k"),
+                to_v=lin("attn1.to_v"),
+                to_out=lin("attn1.to_out.0"),
+                norm_q=norm("attn1.norm_q"),
+                norm_k=norm("attn1.norm_k"),
+                self_attn_residual_norm=types.SimpleNamespace(
+                    norm=norm("norm2", bias=True)
+                ),
+                attn2=types.SimpleNamespace(
+                    to_q=lin("attn2.to_q"),
+                    to_k=lin("attn2.to_k"),
+                    to_v=lin("attn2.to_v"),
+                    to_out=lin("attn2.to_out.0"),
+                    norm_q=norm("attn2.norm_q"),
+                    norm_k=norm("attn2.norm_k"),
+                ),
+                ffn=types.SimpleNamespace(
+                    fc_in=lin("ffn.net.0.proj"), fc_out=lin("ffn.net.2")
+                ),
+                scale_shift_table=torch.from_numpy(raws_["scale_shift_table"]).float(),
+            )
+            blocks.append(b)
+        return types.SimpleNamespace(
+            blocks=blocks, num_attention_heads=cfg.heads, text_len=cfg.text_len
+        )
+
+    def setUp(self):
+        self.cfg = ref.small_config(layers=2, heads=4, ffn=1024, text_len=64)
+        rng = np.random.default_rng(3)
+        self.raws = [ref.random_layer(self.cfg, rng) for _ in range(self.cfg.layers)]
+
     def test_pack_matches_reference_layout(self):
         """pack.pack_blocks (torch, sglang module attributes) == reference + kernel layout."""
         import torch
 
         from sglang_tpu.multimodal_gen.wan_megakernel import pack
 
-        cfg = ref.small_config(layers=2, heads=4, ffn=1024, text_len=64)
-        rng = np.random.default_rng(3)
-        raws = [ref.random_layer(cfg, rng) for _ in range(cfg.layers)]
-
-        def lin(w, b):
-            return types.SimpleNamespace(
-                weight=torch.from_numpy(w).to(torch.bfloat16),
-                bias=torch.from_numpy(b).to(torch.bfloat16),
-            )
-
-        def norm(w, b=None):
-            n = types.SimpleNamespace(
-                weight=torch.from_numpy(w).to(torch.bfloat16), variance_epsilon=1e-6
-            )
-            if b is not None:
-                n.bias = torch.from_numpy(b).to(torch.bfloat16)
-            return n
-
-        def block(r):
-            b = types.SimpleNamespace()
-            b.to_q, b.to_k = (
-                lin(r["attn1.to_q.weight"], r["attn1.to_q.bias"]),
-                lin(r["attn1.to_k.weight"], r["attn1.to_k.bias"]),
-            )
-            b.to_v, b.to_out = (
-                lin(r["attn1.to_v.weight"], r["attn1.to_v.bias"]),
-                lin(r["attn1.to_out.0.weight"], r["attn1.to_out.0.bias"]),
-            )
-            b.norm_q, b.norm_k = (
-                norm(r["attn1.norm_q.weight"]),
-                norm(r["attn1.norm_k.weight"]),
-            )
-            b.self_attn_residual_norm = types.SimpleNamespace(
-                norm=norm(r["norm2.weight"], r["norm2.bias"])
-            )
-            b.attn2 = types.SimpleNamespace(
-                to_q=lin(r["attn2.to_q.weight"], r["attn2.to_q.bias"]),
-                to_out=lin(r["attn2.to_out.0.weight"], r["attn2.to_out.0.bias"]),
-                norm_q=norm(r["attn2.norm_q.weight"]),
-            )
-            b.ffn = types.SimpleNamespace(
-                fc_in=lin(r["ffn.net.0.proj.weight"], r["ffn.net.0.proj.bias"]),
-                fc_out=lin(r["ffn.net.2.weight"], r["ffn.net.2.bias"]),
-            )
-            b.scale_shift_table = torch.from_numpy(r["scale_shift_table"]).float()
-            b.to = lambda *_a, **_k: b
-            return b
-
-        model = types.SimpleNamespace(
-            blocks=[block(r) for r in raws],
-            num_attention_heads=cfg.heads,
-            text_len=cfg.text_len,
-        )
+        cfg, tiling = self.cfg, _tiling()
+        model = self._model(cfg, self.raws)
 
         def bf(v):
             return np.asarray(
@@ -784,29 +1357,72 @@ class TestPack(CustomTestCase):
 
         raws16 = [
             {k: (bf(v) if k != "scale_shift_table" else v) for k, v in r.items()}
-            for r in raws
+            for r in self.raws
         ]
         st = ref.stack_layers([ref.pack_layer(r, cfg) for r in raws16])
-        for mode in ("acc", "twopass"):
-            tiling = _tiling(mode)
-            got = pack.pack_blocks(
-                model,
-                cfg,
-                tiling.cols,
-                free_originals=False,
-                stage_on_host=False,
-                down_cols=tiling.down_cols if mode == "twopass" else None,
-            )
-            want = mk.pack_kernel_weights(st, cfg, tiling)
-            for name in pack.WEIGHT_ORDER:
-                with self.subTest(mode=mode, name=name):
-                    a = got[name].float().numpy()
-                    b = np.asarray(jnp.asarray(want[name]).astype(jnp.float32))
-                    self.assertEqual(a.shape, b.shape)
-                    np.testing.assert_array_equal(a, b)
+        got = pack.pack_blocks(
+            model,
+            cfg,
+            tiling.cols,
+            down_cols=tiling.down_cols,
+            free_originals=False,
+            stage_on_host=False,
+        )
+        want = mk.pack_kernel_weights(st, cfg, tiling)
+        for name in pack.WEIGHT_ORDER:
+            with self.subTest(name=name):
+                a = got[name].float().numpy()
+                b = np.asarray(jnp.asarray(want[name]).astype(jnp.float32))
+                self.assertEqual(a.shape, b.shape)
+                np.testing.assert_array_equal(a, b)
         np.testing.assert_array_equal(
             pack.modulation_tables(model).numpy(), st["table"]
         )
+
+    def test_free_originals(self):
+        """With free_originals (as the hook packs) the same stacks, and exactly the
+        eight packed projections' weights are emptied: biases, norms, tables and
+        the cross-attention K/V projections (``pack.cross_kv`` reads them every
+        request) stay."""
+        import torch
+
+        from sglang_tpu.multimodal_gen.wan_megakernel import pack
+
+        cfg, tiling = self.cfg, _tiling()
+        kept = self._model(cfg, self.raws)
+        model = self._model(cfg, self.raws)
+        want = pack.pack_blocks(
+            kept, cfg, tiling.cols, down_cols=tiling.down_cols, free_originals=False
+        )
+        got = pack.pack_blocks(model, cfg, tiling.cols, down_cols=tiling.down_cols)
+        for name in pack.WEIGHT_ORDER:
+            self.assertTrue(torch.equal(got[name], want[name]), name)
+        freed = {
+            "to_q.weight",
+            "to_k.weight",
+            "to_v.weight",
+            "to_out.weight",
+            "attn2.to_q.weight",
+            "attn2.to_out.weight",
+            "ffn.fc_in.weight",
+            "ffn.fc_out.weight",
+        }
+
+        def tensors(module, prefix=""):
+            for key, value in vars(module).items():
+                if isinstance(value, torch.Tensor):
+                    yield prefix + key, value
+                elif isinstance(value, types.SimpleNamespace):
+                    yield from tensors(value, f"{prefix}{key}.")
+
+        for b, b_kept in zip(model.blocks, kept.blocks):
+            old = dict(tensors(b_kept))
+            for name, t in tensors(b):
+                with self.subTest(name=name):
+                    if name in freed:
+                        self.assertEqual(t.numel(), 0)
+                    else:
+                        self.assertTrue(torch.equal(t, old[name]))
 
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)
@@ -876,27 +1492,28 @@ class TestCrossKeys(CustomTestCase):
         self.assertEqual(w.unique().tolist(), [1.0])
 
     def test_nonblocking_upload(self):
-        """nonblocking: the same keys and weights, and no blocking upload
-        (``torch.tensor(..., device=...)``): the counts go up by a non-blocking
-        copy of a host tensor."""
+        """nonblocking: the counts go up through sglang_tpu.host_upload.upload
+        (torch_tpu copies the host bytes during the call, without waiting for
+        queued work), the same keys and weights; blocking: no upload helper."""
         import torch
 
+        from sglang_tpu import host_upload
         from sglang_tpu.multimodal_gen.wan_megakernel import pack
 
-        real = torch.tensor
         for n in (40, 98, 300):
             k, v = self.kv(n)
-            want = pack.cross_keys(k, v, (64, 128, 256))
-            calls = []
+            uploads = []
 
-            def counted(*args, **kwargs):
-                calls.append("device" in kwargs)
-                return real(*args, **kwargs)
+            def upload(t, device):
+                uploads.append((t.tolist(), t.device.type, torch.device(device).type))
+                return t.to(device)
 
-            with unittest.mock.patch.object(torch, "tensor", counted):
+            with unittest.mock.patch.object(host_upload, "upload", upload):
+                want = pack.cross_keys(k, v, (64, 128, 256))
+                self.assertEqual(uploads, [])
                 got = pack.cross_keys(k, v, (64, 128, 256), nonblocking=True)
             with self.subTest(n=n):
-                self.assertEqual(calls, [False])
+                self.assertEqual(uploads, [([64, 128, 256, 512], "cpu", "cpu")])
                 for a, b in zip(got, want):
                     self.assertEqual((a.dtype, a.shape), (b.dtype, b.shape))
                     self.assertTrue(torch.equal(a, b))
@@ -916,13 +1533,11 @@ class TestTiling(CustomTestCase):
             "_pe_nb",
         )
         more = Tiling(
-            pipelined_epilogues=True,
             dma_bounds_checks=False,
             semaphore_checks=False,
-            mask_scores=True,
-            zero_ahead=True,
+            **_OPTIONS,
         )
-        self.assertEqual(more.opt_suffix(), "_pe_nb_ns_ms_za")
+        self.assertEqual(more.opt_suffix(), "_pe_nb_ns_ms_za_up8")
         for devices in (4, 2, 1):
             more.check(32768 // devices, devices, 5120, 13824, 40)
 
@@ -971,8 +1586,14 @@ class TestTiling(CustomTestCase):
         with self.assertRaises(ValueError):
             Tiling(cross_step=3).check(8192, 4, 5120, 13824, 40)
         for n in (0, 3, 128):  # chunks of 16k rows of the 1,024-row tiles
-            with self.assertRaises(ValueError):
-                Tiling(up_chunks=n).check(8192, 4, 5120, 13824, 40)
+            with self.assertRaisesRegex(ValueError, "chunks of 16k rows"):
+                Tiling(pipelined_epilogues=True, up_chunks=n).check(
+                    8192, 4, 5120, 13824, 40
+                )
+        with self.assertRaisesRegex(ValueError, "needs pipelined_epilogues"):
+            Tiling(up_chunks=8).check(8192, 4, 5120, 13824, 40)
+        with self.assertRaisesRegex(ValueError, "2 heads or more a device"):
+            Tiling().check(4096, 8, 1024, 13824, 8)  # one head a device
         with self.assertRaisesRegex(ValueError, "dividing 1536 and 8960"):
             Tiling().check(8192, 4, 1536, 8960, 12)  # Wan2.1-T2V-1.3B
         for hidden, heads in ((5120, 80), (128 * 136, 136)):  # 64-dim, 136 heads
@@ -982,6 +1603,72 @@ class TestTiling(CustomTestCase):
         self.assertEqual(up8.opt_suffix(), "_pe_up8")
         for devices in (4, 2, 1):
             up8.check(32768 // devices, devices, 5120, 13824, 40)
+
+
+@unittest.skipUnless(_HAS_JAX, _SKIP)
+class TestOp(CustomTestCase):
+    def test_name_and_partition_specs(self):
+        """``op.build_stack_op`` registers one op a (CFG, Ulysses, tiling, trace)
+        over a ("cfg", "sp") mesh: rows split over every device, a CFG group's text
+        side (K2/V2, keys, key weights) over its group, the rest replicated, in
+        the kernel's operand order. torch_tpu and the export are stand-ins."""
+        import inspect
+
+        from jax.sharding import Mesh
+        from jax.sharding import PartitionSpec as P
+
+        from sglang_tpu import pallas_jax_op
+        from sglang_tpu.multimodal_gen.wan_megakernel import op
+
+        meshes, exported = [], {}
+
+        def get_pallas_mesh(axes, shape):
+            meshes.append((axes, shape))
+            return Mesh(np.asarray(jax.devices()[:1]).reshape(1, 1), axes)
+
+        def export(name, function, **kwargs):
+            exported.update(kwargs, name=name, function=function)
+            return "op"
+
+        pallas = types.ModuleType("torch_tpu._internal.pallas")
+        pallas.get_pallas_mesh = get_pallas_mesh
+        tiling = Tiling(
+            block_q=8192,
+            block_kv=1024,
+            sub_kv=512,
+            dma_bounds_checks=False,
+            semaphore_checks=False,
+            **_OPTIONS,
+        )
+        with (
+            unittest.mock.patch.dict(
+                sys.modules,
+                {
+                    "torch_tpu": types.ModuleType("torch_tpu"),
+                    "torch_tpu._internal": types.ModuleType("torch_tpu._internal"),
+                    "torch_tpu._internal.pallas": pallas,
+                },
+            ),
+            unittest.mock.patch.object(pallas_jax_op, "cpu_export_jax_op", export),
+        ):
+            self.assertEqual(op.build_stack_op(ref.Config(), 2, 4, tiling, 2), "op")
+        self.assertEqual(meshes, [(("cfg", "sp"), (2, 4))])
+        self.assertEqual(
+            exported["name"],
+            "sglang_tpu_pallas::wan_stack_cfg2_sp4_L40_q8192_kv1024_s512_r1024x1024"
+            "_pe_nb_ns_ms_za_up8_tr2",
+        )
+        rows, branch, rep = P(("cfg", "sp")), P("cfg"), P()
+        self.assertEqual(
+            exported["input_partition_specs"],
+            (rows,) * 3 + (rep,) + (branch,) * 4 + (rep,) * 8,
+        )
+        self.assertEqual(exported["output_partition_specs"], (rows,))
+        self.assertEqual(
+            list(inspect.signature(exported["function"]).parameters),
+            ["x", "cos", "sin", "e", "k2", "v2", "keys", "key_weights", "valid"]
+            + list(mk.KERNEL_WEIGHTS),
+        )
 
 
 if __name__ == "__main__":

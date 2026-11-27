@@ -7,22 +7,26 @@ time, and the activations, norms, modulation, RoPE, softmax, residuals and
 the Ulysses exchange stay inside the kernel between layers. Under a
 ``shard_map`` over ``axis`` each of ``P`` devices holds ``R = S / P``
 consecutive rows and every weight; it owns heads ``[me * H/P, (me+1) * H/P)``
-for self-attention. Each layer runs three phases:
+for self-attention. Each layer runs four phases:
 
 - A, per row tile: LayerNorm and modulation, then the QKV projection in
   streamed column tiles (q tiles, k tiles, v tiles). Each v tile goes out at
   once, one DMA per head to the head's owner; q and k, normalized over all
   heads, rotated and rounded, go out after their last tile: q's heads during
   the k tiles (their vector work under the tiles' matmuls), k's during the v
-  tiles.
+  tiles. With several devices, only each owner's first head goes out in this
+  phase; the rest park in this device's HBM (``kv_mine``) for phase B.
 - B, per (own head, query tile): flash attention over every row, the keys
   past the real rows masked; the output tile goes by DMA to the rows' owner.
+  The parked heads go out one head ahead of the attention.
 - C, per row tile: output projection and gated residual, the affine
   LayerNorm, the cross-attention query (normalized over all heads), softmax
   over the text keys of every head (the prompt's distinct keys, each weighted
   by the text rows it stands for: see ``stack``), its output projection and
-  residual, then LayerNorm and modulation and the GELU MLP as streamed (up,
-  down) tile pairs, and the gated residual.
+  residual, then LayerNorm and modulation into n3 (to HBM).
+- C2, per row tile: the GELU MLP in two passes (up projection and GELU of
+  every column, then the down projection by output-column tiles) and the
+  gated residual.
 
 Exchanges land in HBM buffers double buffered by layer parity: a device
 writes a peer's parity-``p`` buffer of layer ``l + 2`` only after that peer
@@ -100,9 +104,9 @@ def pack_kernel_weights(
     """``reference.pack_layer`` arrays stacked over layers -> the kernel's operands.
 
     Column-tiled projections become ``[L, N/cols, H, cols]`` (each tile contiguous),
-    the MLP down projection ``[L, F/cols, cols, H]`` (or ``[L, H/down_cols, F,
-    down_cols]`` for ``mlp_mode="twopass"``), all bf16, and the per-layer vectors
-    one ``[L, 1, V]`` f32 row each (``_vec_layout``).
+    the MLP down projection ``[L, H/down_cols, F, down_cols]`` (output-column
+    tiles), all bf16, and the per-layer vectors one ``[L, 1, V]`` f32 row each
+    (``_vec_layout``).
     """
     t = tiling.cols
     L = stacked["wqkv"].shape[0]
@@ -113,11 +117,8 @@ def pack_kernel_weights(
         return w.reshape(L, k, n // t, t).transpose(0, 2, 1, 3)
 
     w2 = jnp.asarray(stacked["w2"], BF16)
-    if tiling.mlp_mode == "twopass":  # [L, H/TD, F, TD] output-column tiles
-        td = tiling.down_cols
-        w2_tiles = w2.reshape(L, cfg.ffn, cfg.hidden // td, td).transpose(0, 2, 1, 3)
-    else:  # [L, F/cols, cols, H] row tiles
-        w2_tiles = w2.reshape(L, cfg.ffn // t, t, cfg.hidden)
+    td = tiling.down_cols
+    w2_tiles = w2.reshape(L, cfg.ffn, cfg.hidden // td, td).transpose(0, 2, 1, 3)
     out = {
         "wqkv": cols(stacked["wqkv"]),
         "wo": cols(stacked["wo"]),
@@ -136,25 +137,13 @@ def pack_kernel_weights(
 KERNEL_WEIGHTS = ("wqkv", "wo", "wq2", "wo2", "w1", "w2", "vecs")
 
 
-def kernel_weight_shapes(
-    cfg: ref.Config, tiling: Tiling, layers: int
-) -> dict[str, tuple[tuple[int, ...], Any]]:
-    """``pack_kernel_weights``' shapes and dtypes, without the weights."""
-    t, H, F, L = tiling.cols, cfg.hidden, cfg.ffn, layers
-    td = tiling.down_cols
-    nv = sum(n for _, n in _vec_layout(cfg).values())
-    return {
-        "wqkv": ((L, 3 * H // t, H, t), BF16),
-        "wo": ((L, H // t, H, t), BF16),
-        "wq2": ((L, H // t, H, t), BF16),
-        "wo2": ((L, H // t, H, t), BF16),
-        "w1": ((L, F // t, H, t), BF16),
-        "w2": (
-            (L, H // td, F, td) if tiling.mlp_mode == "twopass" else (L, F // t, t, H),
-            BF16,
-        ),
-        "vecs": ((L, 1, nv), F32),
-    }
+def _gelu_tanh(x: jax.Array) -> jax.Array:
+    """GELU, tanh approximation (torch's ``gelu(approximate="tanh")``), in f32."""
+    return (
+        0.5
+        * x
+        * (1.0 + jnp.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * x * x * x)))
+    )
 
 
 def cross_counts(tiling: Tiling, text_len: int) -> tuple[int, ...]:
@@ -291,16 +280,17 @@ def _kernel(
     axis: str | None,
     devices: int,
     softmax: str = "auto",
-    skip: frozenset = frozenset(),
     trace: int = 0,
 ):
     del x_in
     H, D, heads, F = cfg.hidden, cfg.head_dim, cfg.heads, cfg.ffn
     P = devices
     LH = heads // P  # heads I own
-    # Bulk exchange: phase A sends each owner only its first head; the rest wait
-    # in my HBM (kv_mine) and go out in phase B, head h + 1 while I attend head h.
-    bulk = P > 1 and LH > 1 and "nobulk" not in skip and "noremote" not in skip
+    # Bulk exchange, on every layout of several devices (Tiling.check: two heads
+    # or more a device): phase A sends each owner only its first head; the rest
+    # wait in my HBM (kv_mine) and go out in phase B, head h + 1 while I attend
+    # head h.
+    bulk = P > 1
     R = x_ref.shape[0]  # rows I hold
     S = R * P
     L = e_ref.shape[0]
@@ -362,39 +352,14 @@ def _kernel(
         for c in copies:
             c.wait()
 
-    def send(src, dst, owner, send_sem, recv_sem, local_sem):
-        """Starts ``src`` -> ``dst`` on ``owner`` (a local copy if me); returns
-        the wait after which ``src`` may be rewritten. A remote copy lands on
-        ``recv_sem`` of the owner (waited in bulk there); a local one is done
-        once waited here."""
-        local = copy(src, dst, local_sem)
-        if P == 1 or "noremote" in skip:
-            local.start()
-            return local.wait
-        remote = pltpu.make_async_remote_copy(
-            src, dst, send_sem, recv_sem, device_id=device(owner)
-        )
-        pl.when(owner == me)(local.start)
-        pl.when(owner != me)(remote.start)
-
-        def wait():
-            pl.when(owner == me)(local.wait)
-            pl.when(owner != me)(remote.wait_send)
-
-        return wait
-
     def await_bytes(view, sem):
         """Waits until ``sem`` received as many bytes as ``view`` holds."""
-        if "noremote" in skip:
-            return
         pltpu.make_async_copy(view, view, sem).wait()
 
     def layer_norm_rows(src, rs):
         """Rows ``rs`` of ``src`` (bf16) layer-normalized, in f32. The mean and the
         mean square come from one sweep, so no second reduction runs over the rows
         minus their mean; at [chunk_rows, H] that halves the loop's spills."""
-        if "ln" in skip:
-            return src[rs, :].astype(F32)
         xs = src[rs, :].astype(F32)
         mean = jnp.mean(xs, axis=1, keepdims=True)
         # E[x^2] - mean^2 loses precision only when |mean| >> std; the max keeps
@@ -419,7 +384,7 @@ def _kernel(
         nq = H // TN  # weight tiles each of q, k, v
         hpt = TN // D  # heads a tile
         VS = 4  # v staging slots
-        QS = tiling.qk_slots  # row tiles of q and k in flight
+        QS = 1  # q and k buffers: one row tile's (its sends finish before the next)
         total = 3 * nq
 
         def head_send(which, src, h, r0, sem2):
@@ -431,8 +396,9 @@ def _kernel(
             dst = kv_buf.at[
                 parity, which, lh, pl.ds(pl.multiple_of(me * R + r0, TA), TA)
             ]
-            if not bulk:
-                return send(src, dst, owner, sem2.at[0], kv_recv.at[0], sem2.at[1])
+            if not bulk:  # one device: every head is mine
+                copy(src, dst, sem2.at[1]).start()
+                return
             local = copy(src, dst, sem2.at[1])
             park = copy(
                 src,
@@ -483,20 +449,17 @@ def _kernel(
                 src = vstage.at[0, :, pl.ds(0, D)]
                 dst = kv_buf.at[parity, 0, 0, pl.ds(0, TA)]
                 local = copy(src, dst, sem2.at[1])
-                if P == 1 or "noremote" in skip:
+                if P == 1:
                     for _ in heads_list:
                         local.wait()
                     return
                 remote = pltpu.make_async_remote_copy(
                     src, dst, sem2.at[0], kv_recv.at[0], device_id=device(0)
                 )
-                if bulk:  # remote only for a peer's first head
-                    n_local = sum(
-                        jnp.where((h // LH == me) | (h % LH != 0), 1, 0)
-                        for h in heads_list
-                    )
-                else:
-                    n_local = sum(jnp.where(h // LH == me, 1, 0) for h in heads_list)
+                # remote only for a peer's first head (bulk exchange)
+                n_local = sum(
+                    jnp.where((h // LH == me) | (h % LH != 0), 1, 0) for h in heads_list
+                )
 
                 def body_l(i, c):
                     local.wait()
@@ -522,8 +485,6 @@ def _kernel(
                 ``fac``, lane-broadcast: one rsqrt a row once the projection's last
                 tile is stored, so a head only multiplies by it (and reads no
                 ``sumsq``, which the next projection's tiles are writing)."""
-                if "finish" in skip:
-                    return
                 factor = lax.rsqrt(sumsq[:, which : which + 1] / H + eps)
                 fac[...] = jnp.broadcast_to(factor, fac.shape)
 
@@ -532,8 +493,6 @@ def _kernel(
                 work only, no DMA: emitted before the next projection tile's matmul,
                 it runs under that matmul's MXU stream instead of after it;
                 ``finish_send`` starts the head's send once the matmul is out."""
-                if "finish" in skip:
-                    return
                 cols = pl.ds(pl.multiple_of(h * D, D), D)
                 v = buf[ts, :, cols].astype(F32) * fac[...]
                 v = (v * vec(norm_name, h * D, D)).astype(BF16).astype(F32)
@@ -557,10 +516,7 @@ def _kernel(
             def matmul(g, slot, scale=None):
                 """QKV tile ``g`` (bf16); ``scale`` (a power of two) applied before the
                 rounding, so it is exact."""
-                if "qkv" in skip:
-                    acc = jnp.zeros((TA, TN), F32)
-                else:
-                    acc = jnp.dot(nbuf[...], ring[slot], preferred_element_type=F32)
+                acc = jnp.dot(nbuf[...], ring[slot], preferred_element_type=F32)
                 acc = acc + vec("bqkv", g * TN, TN)
                 return (acc if scale is None else acc * scale).astype(BF16)
 
@@ -694,11 +650,11 @@ def _kernel(
             # My key peaks to every device (phase B bounds its scores with them).
             for o in range(P):
                 dst = kmax_in.at[parity, me]
-                if P == 1 or "noremote" in skip:
+                if P == 1:
                     if o == 0:
                         c = copy(
                             kpeak,
-                            kmax_in.at[parity, 0 if P == 1 else me],
+                            kmax_in.at[parity, 0],
                             kpk_sem.at[1],
                         )
                         c.start()
@@ -743,10 +699,6 @@ def _kernel(
         full_tiles = valid // BKV  # key tiles of real rows only
         has_edge = valid % BKV != 0
         n_all = full_tiles + has_edge.astype(jnp.int32)
-        if (
-            P > 1 and not bulk
-        ):  # every peer's q, k, v of my heads (my own rows' copies were waited)
-            await_bytes(kv_buf.at[parity, :, :, pl.ds(0, (P - 1) * R)], kv_recv.at[0])
 
         def bulk_sends(lh_next, wait_only):
             """Head ``lh_next``'s q, k, v of my rows from ``kv_mine`` to every peer."""
@@ -786,7 +738,7 @@ def _kernel(
                 )
 
             # Every device's per-head key peaks (phase A): the largest over devices.
-            if P > 1 and "noremote" not in skip:
+            if P > 1:
                 await_bytes(kmax_in.at[parity, pl.ds(0, P - 1)], kmax_recv.at[0])
             ck = copy(kmax_in.at[parity], kall, bsem.at[4])
             ck.start()
@@ -869,16 +821,8 @@ def _kernel(
                         for c in kv_fetch(lh, j + 1, 1 - slot):
                             c.start()
 
-                    if variant == "online" and BKV > 2 * SUB:
-                        # rolled: the online body (a few tiles in a thousand) stays small
-                        def sub(i, c):
-                            update(slot, pl.multiple_of(i * SUB, SUB), variant, None, q)
-                            return c
-
-                        lax.fori_loop(0, BKV // SUB, sub, None)
-                    else:
-                        for st in range(0, BKV, SUB):
-                            update(slot, st, variant, None, q)
+                    for st in range(0, BKV, SUB):
+                        update(slot, st, variant, None, q)
                     return carry
 
                 lax.fori_loop(0, full_tiles, step, None)
@@ -945,10 +889,7 @@ def _kernel(
                 )
                 bound_row = jnp.sqrt(qsq[0:1, :] * kmax_s) * scale_l2
                 bound = jnp.max(bound_row)
-                if "attn" in skip:
-                    l_run[...] = jnp.ones(l_run.shape, F32)
-                    o_run[...] = jnp.zeros(o_run.shape, F32)
-                elif softmax == "auto":
+                if softmax == "auto":
                     # A row whose sum is under ROW_FLOOR may have lost its largest
                     # weights to underflow: the item reruns with a running max.
                     # Fixed: a real row whose best score is under about -80 sums
@@ -1036,7 +977,7 @@ def _kernel(
                 ]
                 src = stage.at[slot]
                 local = copy(src, dst, osem.at[slot, 1])
-                if P == 1 or "noremote" in skip:
+                if P == 1:
                     (local.wait if wait_only else local.start)()
                     return
                 remote = pltpu.make_async_remote_copy(
@@ -1090,26 +1031,22 @@ def _kernel(
         CS = min(tiling.cross_step, CH)
         groups = heads // CH
         nh = H // TN
-        nf = F // TN
-        twopass = tiling.mlp_mode == "twopass"
-        cross = "cross" not in skip
-        mlp_acc = not twopass and "mlp" not in skip
         pipe = tiling.pipelined_epilogues
 
         def scoped(
             abuf,
             nbuf,
             xbuf,
-            acc,
-            hbuf,
+            _acc,
+            _hbuf,
             k2t,
             v2t,
             sumsq,
             csem,
             ring,
-            ring_rows,
+            _ring_rows,
             wsem,
-            wsem_rows,
+            _wsem_rows,
             *stage,  # pipelined_epilogues: o and o2 between their steps
         ):
             ostage = stage[0] if pipe else None
@@ -1156,7 +1093,7 @@ def _kernel(
             def by_count(fn):
                 """``fn(nk)`` for this device's key count: one of ``counts``, else
                 ``T`` (every text row)."""
-                if not cross or not counts:
+                if not counts:
                     fn(T)
                     return
                 rest = True
@@ -1171,11 +1108,6 @@ def _kernel(
 
                 return fetch
 
-            def fetch_f(f, slot):
-                return wcopies(w1_ref.at[layer, f], ring, slot, wsem) + wcopies(
-                    w2_ref.at[layer, f], ring_rows, slot, wsem_rows
-                )
-
             # Every stream's tile 0 goes into slot 0, started once the previous
             # stream's loop is done (both slots free): a LayerNorm, the cross-
             # attention or a row tile's end lies between, longer than the copy.
@@ -1186,8 +1118,6 @@ def _kernel(
                 cols)`` (``_stream_pipelined``)."""
 
                 def matmul(i, slot):
-                    if "cproj" in skip:
-                        return jnp.zeros((TC, TN), F32)
                     return jnp.dot(src[...], ring[slot], preferred_element_type=F32)
 
                 def body(i, slot):
@@ -1246,8 +1176,7 @@ def _kernel(
                 @pl.when(t > 0)
                 def _():
                     x_out(t - 1).wait()
-                    if twopass:
-                        n3_out(t - 1).wait()
+                    n3_out(t - 1).wait()
 
                 pl.when(more)(lambda: x_in(t + 1).start())
 
@@ -1327,16 +1256,14 @@ def _kernel(
 
                     _stream(groups, functools.partial(kv2, nk), head_group)
 
-                if cross:
-                    with scope("C.cross", 2):
-                        by_count(cross_attention)
+                with scope("C.cross", 2):
+                    by_count(cross_attention)
 
                 # The next row tile's first head group, and its attention rows (abuf
                 # is free now).
                 @pl.when(more)
                 def _():
-                    if cross:
-                        by_count(lambda nk: start(kv2(nk, 0, 0)))
+                    by_count(lambda nk: start(kv2(nk, 0, 0)))
                     start(attn_rows(t + 1))
 
                 # o2 = bf16(a2 Wo2 + bo2); x = x + o2 (a bf16 add)
@@ -1350,10 +1277,7 @@ def _kernel(
 
                 with scope("C.wo2", 2):
                     proj(wo2_ref, nbuf, ep_o2, (round_out("bo2"), o2_add))
-                if mlp_acc:
-                    start(fetch_f(0, 0))
-                else:
-                    pl.when(more)(lambda: start(weights(wo_ref)(0, 0)))
+                pl.when(more)(lambda: start(weights(wo_ref)(0, 0)))
 
                 def norm3(rs):
                     n = layer_norm_rows(xv, rs)
@@ -1361,50 +1285,17 @@ def _kernel(
                         n * (1.0 + erow(ref.C_SCALE)) + erow(ref.C_SHIFT)
                     ).astype(BF16)
 
-                # twopass: x2 and n3 to HBM, waited a row tile later; the MLP runs in
-                # phase C2.
-                if twopass:
-                    x_out(t).start()  # LN3 only reads x
-                    with scope("C.ln3", 2):
-                        for_chunks(TC, norm3)
-                    n3_out(t).start()
-                    return carry
-
+                # x2 and n3 to HBM, waited a row tile later; the MLP runs in phase C2.
+                x_out(t).start()  # LN3 only reads x
                 with scope("C.ln3", 2):
                     for_chunks(TC, norm3)
-
-                # MLP: acc = sum_f bf16(gelu(bf16(n3 W1_f + b1_f))) W2_f   (bf16 weights only)
-                acc[...] = jnp.zeros(acc.shape, F32)
-
-                def mlp(f, slot):
-                    hpre = jnp.dot(nbuf[...], ring[slot], preferred_element_type=F32)
-                    hpre = (hpre + vec("b1", f * TN, TN)).astype(BF16).astype(F32)
-                    hbuf[...] = ref.gelu_tanh(hpre).astype(BF16)
-                    acc[...] += jnp.dot(
-                        hbuf[...], ring_rows[slot], preferred_element_type=F32
-                    )
-
-                if mlp_acc:
-                    with scope("C.mlp", 2):
-                        _stream(nf, fetch_f, mlp)
-                    pl.when(more)(lambda: start(weights(wo_ref)(0, 0)))
-
-                def out(rs):
-                    f_ = (acc[rs, :] + vec("b2")).astype(BF16).astype(F32)
-                    xv[rs, :] = (xv[rs, :].astype(F32) + f_ * erow(ref.C_GATE)).astype(
-                        BF16
-                    )
-
-                with scope("C.out", 2):
-                    for_chunks(TC, out)
-                x_out(t).start()
+                n3_out(t).start()
                 return carry
 
             # The first row tile's weight tile, K2/V2 group and x stream in while
             # the attention rows arrive.
             start(weights(wo_ref)(0, 0))
-            if cross:
-                by_count(lambda nk: start(kv2(nk, 0, 0)))
+            by_count(lambda nk: start(kv2(nk, 0, 0)))
             x_in(0).start()
             if P > 1:  # every peer's heads' output for my rows (mine were waited)
                 with scope("C.wait", 2):
@@ -1414,8 +1305,7 @@ def _kernel(
             start(attn_rows(0))
             lax.fori_loop(0, tiles, row_tile, None)
             x_out(tiles - 1).wait()
-            if twopass:
-                n3_out(tiles - 1).wait()
+            n3_out(tiles - 1).wait()
 
         small = (8, 128)
         pl.run_scoped(
@@ -1423,31 +1313,28 @@ def _kernel(
             pltpu.VMEM((TC, H), BF16),  # a, then q2
             pltpu.VMEM((TC, H), BF16),  # n2, then a2, then n3
             pltpu.VMEM((2, TC, H), BF16),  # x, by row-tile parity
-            pltpu.VMEM(small if twopass else (TC, H), F32),  # MLP accumulator
-            pltpu.VMEM(small if twopass else (TC, TN), BF16),  # gelu tile
+            pltpu.VMEM(small, F32),  # unused
+            pltpu.VMEM(small, BF16),  # unused
             pltpu.VMEM((2, CH, cfg.text_len, D), BF16),  # cross K, V: CH heads a slot
             pltpu.VMEM((2, CH, cfg.text_len, D), BF16),
             pltpu.VMEM((TC, 1), F32),
             # attention rows, x in, x out, n3 out, K2 slots, V2 slots
             pltpu.SemaphoreType.DMA((8,)),
             pltpu.VMEM((2, H, TN), BF16),  # weight ring
-            pltpu.VMEM((1, 8, 128) if twopass else (2, TN, H), BF16),  # MLP down ring
+            pltpu.VMEM((1, 8, 128), BF16),  # unused
             pltpu.SemaphoreType.DMA((2, NS)),
-            pltpu.SemaphoreType.DMA((2, NS)),
+            pltpu.SemaphoreType.DMA((2, NS)),  # unused
             *([pltpu.VMEM((TC, TN), BF16)] if pipe else []),
         )
-        if twopass:
-            phase_c2(layer)
+        phase_c2(layer)
 
     # ------------------------------------------------------------ phase C2
     def phase_c2(layer):
-        """The MLP in two passes a row tile (``mlp_mode="twopass"``): pass 1 the up
+        """The MLP in two passes a row tile: pass 1 the up
         projection and GELU of every column into ``h [TC, F]``, pass 2 the down
         projection in ``down_cols``-wide output tiles (the whole ``F`` contraction in
         one dot, no accumulator), each with its gated residual. A row tile's n3 is
         read into its own buffer during the previous one's pass 2."""
-        if "mlp" in skip:
-            return
         TC = tiling.mlp_rows
         TD = tiling.down_cols
         tiles = R // TC
@@ -1478,7 +1365,7 @@ def _kernel(
                         return (hp + vec("b1", f * TN, TN)).astype(BF16)
 
                     def gelu(f, hp):
-                        hfull[:, pl.ds(pl.multiple_of(f * TN, TN), TN)] = ref.gelu_tanh(
+                        hfull[:, pl.ds(pl.multiple_of(f * TN, TN), TN)] = _gelu_tanh(
                             hp.astype(F32)
                         ).astype(BF16)
 
@@ -1504,7 +1391,7 @@ def _kernel(
                             hp = hs[0, pl.ds(c * ru, ru), :]
                             hfull[
                                 pl.ds(c * ru, ru), pl.ds(pl.multiple_of(f * TN, TN), TN)
-                            ] = ref.gelu_tanh(hp.astype(F32)).astype(BF16)
+                            ] = _gelu_tanh(hp.astype(F32)).astype(BF16)
 
                         with scope("C2.up", 2):
                             _stream_pipelined_chunks(
@@ -1660,7 +1547,6 @@ def stack(
     devices: int = 1,
     interpret: Any = False,
     softmax: str = "auto",
-    skip: frozenset = frozenset(),
     trace: int = 0,
 ) -> jax.Array:
     """Every block on this device's rows (call inside ``shard_map`` when
@@ -1674,8 +1560,9 @@ def stack(
         head-major.
       cos, sin: ``[R, D]`` f32, this device's rows of ``reference.rope_tables``.
       weights: ``pack_kernel_weights``.
-      valid: real rows of the whole sequence; later rows are padding (masked
-        as keys, their outputs undefined).
+      valid: real rows of the whole sequence, at least 1; later rows are padding
+        (masked as keys; their outputs must stay finite, since a masked key's
+        value is still multiplied by its weight 0, and are otherwise unspecified).
       keys, key_weights: the cross-attention keys (``pack.cross_keys``), both or
         neither. With ``keys`` one of ``tiling.cross_keys`` below ``T_ctx``, it
         attends to the first ``keys`` text rows only, each key's softmax term
@@ -1685,6 +1572,10 @@ def stack(
         of its sums. Any other ``keys``, or neither (the default): all ``T_ctx``
         rows, unweighted. A device's own count picks its code path at run time,
         so CFG branches with different prompts share one compiled kernel.
+      softmax: "auto" (the bounds pick each attention item's variant), or one
+        variant forced for every item ("fixed", "rowfix", "online"; tests).
+      trace: xprof regions inside the kernel (1 a phase, 2 also their parts;
+        libtpu ``--xla_enable_custom_call_region_trace=true``).
     """
     R, H = x.shape
     P = devices
@@ -1696,6 +1587,8 @@ def stack(
         raise ValueError(f"stack: {T} text rows in k2/v2, cfg.text_len {cfg.text_len}")
     if isinstance(valid, int) and not 0 < valid <= S:  # phase B's key tiles
         raise ValueError(f"stack: valid must be in [1, {S}], got {valid}")
+    if softmax not in ("auto", "fixed", "rowfix", "online"):
+        raise ValueError(f"stack: softmax {softmax!r}")
     if (keys is None) != (key_weights is None):
         raise ValueError("stack: pass keys and key_weights together (pack.cross_keys)")
     if keys is None:
@@ -1720,7 +1613,6 @@ def stack(
         axis=axis,
         devices=P,
         softmax=softmax,
-        skip=frozenset(skip),
         trace=trace,
     )
     hbm = pl.BlockSpec(memory_space=pl.ANY)
@@ -1744,9 +1636,7 @@ def stack(
             jax.ShapeDtypeStruct(
                 (3, P, max(LH - 1, 1), R, cfg.head_dim), BF16
             ),  # kv_mine
-            jax.ShapeDtypeStruct(
-                (R, H) if tiling.mlp_mode == "twopass" else (8, 128), BF16
-            ),  # n3 (C1 -> C2)
+            jax.ShapeDtypeStruct((R, H), BF16),  # n3 (C -> C2)
             jax.ShapeDtypeStruct(
                 (2, P, 8, 128), F32
             ),  # every device's per-head key peaks

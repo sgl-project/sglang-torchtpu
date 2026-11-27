@@ -127,68 +127,16 @@ def rope_split(x: jax.Array, cos: jax.Array, sin: jax.Array) -> jax.Array:
 
 # -------------------------------------------------------------- weights
 
-# Per-layer checkpoint tensors (diffusers names under ``blocks.{i}.``).
-CHECKPOINT_KEYS = (
-    "scale_shift_table",
-    "attn1.to_q.weight",
-    "attn1.to_q.bias",
-    "attn1.to_k.weight",
-    "attn1.to_k.bias",
-    "attn1.to_v.weight",
-    "attn1.to_v.bias",
-    "attn1.to_out.0.weight",
-    "attn1.to_out.0.bias",
-    "attn1.norm_q.weight",
-    "attn1.norm_k.weight",
-    "norm2.weight",
-    "norm2.bias",
-    "attn2.to_q.weight",
-    "attn2.to_q.bias",
-    "attn2.to_k.weight",
-    "attn2.to_k.bias",
-    "attn2.to_v.weight",
-    "attn2.to_v.bias",
-    "attn2.to_out.0.weight",
-    "attn2.to_out.0.bias",
-    "attn2.norm_q.weight",
-    "attn2.norm_k.weight",
-    "ffn.net.0.proj.weight",
-    "ffn.net.0.proj.bias",
-    "ffn.net.2.weight",
-    "ffn.net.2.bias",
-)
-
-# The kernel's per-layer arrays (``pack_layer``), stacked on a leading layer axis.
-WEIGHT_NAMES = (
-    "wqkv",
-    "bqkv",
-    "qn",
-    "kn",
-    "wo",
-    "bo",
-    "n2w",
-    "n2b",
-    "wq2",
-    "bq2",
-    "qn2",
-    "wo2",
-    "bo2",
-    "w1",
-    "b1",
-    "w2",
-    "b2",
-)
-# Cross-attention K/V projections, used only by ``cross_kv``.
-CROSS_KV_NAMES = ("wk2", "bk2", "kn2", "wv2", "bv2")
-
 
 def pack_layer(
-    raw: Mapping[str, np.ndarray], cfg: Config = WAN22_A14B, dtype=np.float32
+    raw: Mapping[str, np.ndarray], cfg: Config = WAN22_A14B
 ) -> dict[str, np.ndarray]:
-    """One block's checkpoint tensors (``CHECKPOINT_KEYS``, any float dtype) in
-    the kernel's layout: matrices ``[in, out]`` in ``dtype`` (cast to bf16 by
-    the caller), vectors ``[1, n]`` f32. Also returns the block's
-    ``scale_shift_table`` as ``"table"`` ``[6, H]`` f32 and ``CROSS_KV_NAMES``."""
+    """One block's checkpoint tensors (diffusers names under ``blocks.{i}.``, any
+    float dtype; ``random_layer``'s keys) in the kernel's layout: matrices
+    ``[in, out]`` f32 (cast to bf16 by the caller), vectors ``[1, n]`` f32. Also
+    returns the block's ``scale_shift_table`` as ``"table"`` ``[6, H]`` f32 and
+    the cross-attention K/V projections ``wk2, bk2, kn2, wv2, bv2`` that only
+    ``cross_kv`` reads."""
     order = qk_order(cfg)
 
     def mat(name):
@@ -208,27 +156,27 @@ def pack_layer(
         vec("attn1.to_v.bias"),
     )
     out = {
-        "wqkv": np.concatenate([wq, wk, wv], axis=1).astype(dtype),
+        "wqkv": np.concatenate([wq, wk, wv], axis=1),
         "bqkv": np.concatenate([bq, bk, bv], axis=1),
         "qn": vec("attn1.norm_q.weight")[:, order],
         "kn": vec("attn1.norm_k.weight")[:, order],
-        "wo": mat("attn1.to_out.0.weight").astype(dtype),
+        "wo": mat("attn1.to_out.0.weight"),
         "bo": vec("attn1.to_out.0.bias"),
         "n2w": vec("norm2.weight"),
         "n2b": vec("norm2.bias"),
-        "wq2": mat("attn2.to_q.weight").astype(dtype),
+        "wq2": mat("attn2.to_q.weight"),
         "bq2": vec("attn2.to_q.bias"),
         "qn2": vec("attn2.norm_q.weight"),
-        "wo2": mat("attn2.to_out.0.weight").astype(dtype),
+        "wo2": mat("attn2.to_out.0.weight"),
         "bo2": vec("attn2.to_out.0.bias"),
-        "w1": mat("ffn.net.0.proj.weight").astype(dtype),
+        "w1": mat("ffn.net.0.proj.weight"),
         "b1": vec("ffn.net.0.proj.bias"),
-        "w2": mat("ffn.net.2.weight").astype(dtype),
+        "w2": mat("ffn.net.2.weight"),
         "b2": vec("ffn.net.2.bias"),
-        "wk2": mat("attn2.to_k.weight").astype(dtype),
+        "wk2": mat("attn2.to_k.weight"),
         "bk2": vec("attn2.to_k.bias"),
         "kn2": vec("attn2.norm_k.weight"),
-        "wv2": mat("attn2.to_v.weight").astype(dtype),
+        "wv2": mat("attn2.to_v.weight"),
         "bv2": vec("attn2.to_v.bias"),
         "table": np.asarray(raw["scale_shift_table"], np.float32).reshape(
             6, cfg.hidden
@@ -238,7 +186,7 @@ def pack_layer(
 
 
 def random_layer(cfg: Config, rng: np.random.Generator) -> dict[str, np.ndarray]:
-    """Checkpoint-shaped random tensors with Wan-like scales (tests, benchmarks)."""
+    """Checkpoint-shaped random tensors with Wan-like scales (for tests)."""
     h, f = cfg.hidden, cfg.ffn
 
     def w(o, i):
@@ -388,12 +336,10 @@ def stack(
     *,
     keys=None,
     mode="bf16",
-    layers=None,
 ):
     """``block`` over every layer: ``e [L, 6, H]``, ``k2, v2 [L, T_ctx, H]``,
     ``weights`` with a leading layer axis."""
-    n = cfg.layers if layers is None else layers
-    for i in range(n):
+    for i in range(cfg.layers):
         w = {k: v[i] for k, v in weights.items()}
         x = block(x, e[i], k2[i], v2[i], cos, sin, w, cfg, keys=keys, mode=mode)
     return x.astype(BF16) if mode == "bf16" else x

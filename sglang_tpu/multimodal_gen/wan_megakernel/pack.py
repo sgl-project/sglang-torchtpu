@@ -4,8 +4,9 @@
 :func:`pack_blocks` turns the loaded blocks into the kernel's tiled,
 layer-stacked weights (``kernel.pack_kernel_weights``' layout) and frees each
 block's projections once copied. :func:`cross_kv` with :func:`cross_keys`, and
-:func:`modulation` build the per-request and per-step inputs. Only the packer
-needs JAX (for the layouts); the rest is torch.
+:func:`modulation` build the per-request and per-step inputs. Everything here
+is torch; ``reference`` (imported for ``Config`` and the q/k column order)
+imports JAX.
 """
 
 from __future__ import annotations
@@ -17,20 +18,6 @@ from sglang_tpu.multimodal_gen.wan_megakernel import reference as ref
 
 # Kernel operand order (kernel.KERNEL_WEIGHTS).
 WEIGHT_ORDER = ("wqkv", "wo", "wq2", "wo2", "w1", "w2", "vecs")
-# kernel._VEC_ORDER: one f32 row of a layer's vectors.
-VEC_ORDER = (
-    "bqkv",
-    "qn",
-    "kn",
-    "bo",
-    "n2w",
-    "n2b",
-    "bq2",
-    "qn2",
-    "bo2",
-    "b2",
-    "b1",
-)
 
 
 def config_from_model(model) -> ref.Config:
@@ -59,14 +46,10 @@ def _cols(w: torch.Tensor, t: int) -> torch.Tensor:
 
 
 def _layer_tensors(
-    blk: nn.Module,
-    cfg: ref.Config,
-    t: int,
-    order: torch.Tensor,
-    down_cols: int | None = None,
+    blk: nn.Module, cfg: ref.Config, t: int, order: torch.Tensor, down_cols: int
 ) -> dict[str, torch.Tensor]:
-    """One block's kernel arrays (views where possible), from its parameters."""
-    H = cfg.hidden
+    """One block's kernel arrays (views where possible), from its parameters; the
+    vectors in ``kernel._VEC_ORDER``."""
     wq = blk.to_q.weight.index_select(0, order)
     wk = blk.to_k.weight.index_select(0, order)
     mats = {
@@ -83,11 +66,7 @@ def _layer_tensors(
         "wq2": _cols(mats["wq2"], t),
         "wo2": _cols(mats["wo2"], t),
         "w1": _cols(mats["w1"], t),
-        "w2": (
-            _cols(mats["w2"], down_cols)
-            if down_cols
-            else mats["w2"].t().reshape(cfg.ffn // t, t, H)
-        ),
+        "w2": _cols(mats["w2"], down_cols),
         "vecs": torch.cat(
             [
                 torch.cat(
@@ -143,9 +122,9 @@ def pack_blocks(
     cfg: ref.Config,
     cols: int,
     *,
+    down_cols: int,
     free_originals: bool = True,
     stage_on_host: bool = True,
-    down_cols: int | None = None,
 ) -> dict[str, torch.Tensor]:
     """Stack the blocks' weights in the kernel's layout on their device.
 
@@ -260,8 +239,9 @@ def cross_keys(
     rounding of the sums. Otherwise they share it equally. With ``keys = T``
     every weight is 1. Rows are compared exactly, so this holds for any K/V; it
     runs on the device (no host sync). ``nonblocking``: the key counts go up
-    without waiting for queued device work (on torch_tpu a blocking upload
-    returns only once the queue has drained); the same values either way.
+    through ``sglang_tpu.host_upload.upload``, without waiting for queued device
+    work (on torch_tpu a blocking upload returns only once the queue has
+    drained); the same values either way.
     """
     T = k2.shape[2]
     dev = k2.device
@@ -270,9 +250,9 @@ def cross_keys(
     differs = differs.reshape(-1, T).any(dim=0)
     n = torch.where(differs, idx, -1).max() + 1  # the repeated last row's first row
     if nonblocking:
-        sizes = torch.tensor([c for c in counts if c < T] + [T]).to(
-            dev, non_blocking=True
-        )
+        from sglang_tpu.host_upload import upload
+
+        sizes = upload(torch.tensor([c for c in counts if c < T] + [T]), dev)
     else:
         sizes = torch.tensor([c for c in counts if c < T] + [T], device=dev)
     keys = torch.where(sizes > n, sizes, T).min()

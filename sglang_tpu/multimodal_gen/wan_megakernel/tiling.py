@@ -19,8 +19,7 @@ class Tiling:
     # Phase C (projections, cross-attention, MLP): rows a tile.
     mlp_rows: int = 1024
     # Column width of every streamed weight tile of a [H, N] projection
-    # (QKV, output projections, cross q, MLP up) and row height of the MLP
-    # down projection's tiles.
+    # (QKV, output projections, cross q, MLP up).
     cols: int = 512
     # Phase B (self-attention): query rows a tile, key rows a tile, and key
     # rows a score block inside a key tile.
@@ -31,13 +30,8 @@ class Tiling:
     chunk_rows: int = 64
     # Row-chunk DMAs a weight tile streams in (several in flight at once).
     weight_splits: int = 4
-    # Phase A row tiles whose q and k buffers can be in flight (1: a row tile's
-    # q sends finish before the next one's q tiles are stored).
-    qk_slots: int = 1
-    # Phase C's MLP: "acc" (per row tile, (up, down) tile pairs into an f32
-    # accumulator) or "twopass" (phase C2: up + GELU into a [rows, F] buffer,
-    # then the down projection by down_cols-wide output tiles).
-    mlp_mode: str = "twopass"
+    # Phase C2's MLP down projection: output tiles this many columns wide, each
+    # one dot over the whole F (up + GELU first fill a [rows, F] buffer).
     down_cols: int = 256
     # Cross-attention key counts with their own code path (``kernel.stack``): a
     # prompt of n tokens, zero-padded to the text length, attends to the smallest
@@ -136,6 +130,10 @@ class Tiling:
             "sub_kv must divide block_kv",
         )
         need(heads % devices == 0, f"{devices} devices must divide {heads} heads")
+        need(
+            devices == 1 or heads >= 2 * devices,
+            f"the exchange needs 2 heads or more a device ({heads} over {devices})",
+        )
         # Phase A's key peaks take one lane of a [8, 128] tile a head.
         need(
             hidden == 128 * heads and heads <= 128,
@@ -146,7 +144,6 @@ class Tiling:
             and hidden % self.weight_splits == 0,
             "weight_splits must divide the weight tiles' rows",
         )
-        need(self.mlp_mode in ("acc", "twopass"), f"mlp_mode {self.mlp_mode}")
         need(
             all(nk > 0 and nk % 16 == 0 for nk in self.cross_keys)
             and list(self.cross_keys) == sorted(set(self.cross_keys)),
@@ -156,6 +153,10 @@ class Tiling:
         need(
             self.up_chunks >= 1 and self.mlp_rows % (16 * self.up_chunks) == 0,
             "up_chunks must cut mlp_rows into chunks of 16k rows",
+        )
+        need(
+            self.up_chunks == 1 or self.pipelined_epilogues,
+            "up_chunks needs pipelined_epilogues",
         )
         # Phase B holds the most VMEM: the f32 [sub_kv, block_q] score block, the
         # query, output and staging buffers a query row, the key/value tiles and
@@ -197,14 +198,10 @@ class Tiling:
             + 512 * tc
             + stage
         )
-        if self.mlp_mode == "acc":
-            phase_c += 4 * tc * hidden + 2 * tc * self.cols + 4 * self.cols * hidden
-            phase_c2 = 0
-        else:
-            h = 2 * tc * ffn
-            down = 4 * ffn * self.down_cols + 6 * tc * self.down_cols + row
-            up = 4 * hidden * self.cols + row + stage
-            phase_c2 = h + max(up, down)
+        h = 2 * tc * ffn
+        down = 4 * ffn * self.down_cols + 6 * tc * self.down_cols + row
+        up = 4 * hidden * self.cols + row + stage
+        phase_c2 = h + max(up, down)
         key_weights = 512 * max(
             [nk for nk in self.cross_keys if nk < text_len], default=8
         )

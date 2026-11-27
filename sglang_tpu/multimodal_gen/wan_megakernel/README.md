@@ -4,68 +4,23 @@ All 40 transformer blocks of a Wan2.2-T2V-A14B forward run as one Pallas call pe
 denoising step and CFG branch. The Ulysses exchange happens inside the kernel by
 remote DMA, so a step has no XLA collectives between blocks.
 
-## Enable
+## Layout options
 
-```bash
-SGLANG_TPU_ENABLE_WAN_MEGAKERNEL=1 \
-PARALLEL_ARGS="--cfg-parallel-size 2 --ulysses-degree 4" \
-MODEL_ARGS="--regional-compile --dit-layerwise-offload false --dit-cpu-offload false \
-  --warmup-resolutions 832x480 --warmup-num-frames 81" \
-bash benchmark/tpu/diffusion/wan22_a14b.sh
-```
+`Tiling` carries six layout options. Each changes only the compiled code, never a value:
+the kernel's output is the same bits with or without it.
 
-The two `--warmup-*` flags make the server warmup compile the served shape, so the first
-request is already warm. Set them to the shape you serve, for example `1280x720` and `81`
-for 720p.
+| Option | What it changes |
+| --- | --- |
+| `pipelined_epilogues` | Each phase C projection tile's epilogue, and each MLP up tile's GELU, runs in the next tile's step, under its matmul. |
+| `up_chunks` | With `pipelined_epilogues`, each MLP up-projection step runs its matmul as this many row chunks, the previous tile's GELU in chunks between them. |
+| `mask_scores` | On the fixed path, the key tile holding the last real row subtracts a per-key column (0 or +inf) instead of selecting its scores. |
+| `zero_ahead` | Each attention item's sum and output are zeroed in the item before's epilogue. |
+| `dma_bounds_checks=False` | Compiled without Mosaic's DMA bounds checks. |
+| `semaphore_checks=False` | Compiled without Mosaic's semaphore checks. |
 
-The full configuration also builds the per-step constants once, uses the two layout
-switches below, decodes the VAE five latent frames a decoder call with the TPU decode
-options of `../wan_vae.py`, spawns the mp4 encoder without forking the worker, and warms
-the whole step schedule:
-
-```bash
-SGLANG_TPU_ENABLE_WAN_MEGAKERNEL=1 SGLANG_TPU_ENABLE_WAN_MEGAKERNEL_STEP_CONSTANTS=1 \
-SGLANG_TPU_OPT_WAN_MEGAKERNEL_PIPELINED_EPILOGUES=1 \
-SGLANG_TPU_OPT_WAN_MEGAKERNEL_SKIP_BOUNDS_CHECKS=1 \
-SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES=5 SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS=128 \
-SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS=xla_tpu_enable_offloading_copy_to_sparsecore=false \
-IMAGEIO_FFMPEG_NO_PREVENT_SIGINT=1 \
-PARALLEL_ARGS="--cfg-parallel-size 2 --ulysses-degree 4" \
-MODEL_ARGS="--regional-compile --dit-layerwise-offload false --dit-cpu-offload false \
-  --warmup-steps 40 --warmup-resolutions 832x480 --warmup-num-frames 81" \
-bash benchmark/tpu/diffusion/wan22_a14b.sh
-```
-
-`SGLANG_TPU_ENABLE_WAN_MEGAKERNEL_STEP_CONSTANTS=1` builds each shape's per-step constants
-once: the tiling, the op and the real-row count, uploaded without waiting. A denoising step
-then makes no blocking host-to-device copy (on torch_tpu one returns only after every queued
-program has finished), so the host queues the next step's programs while the kernel runs.
-The kernel gets the same inputs.
-
-Two switches change only the compiled code's layout; each gives the same bits:
-
-- `SGLANG_TPU_OPT_WAN_MEGAKERNEL_PIPELINED_EPILOGUES=1` runs each phase C projection tile's
-  epilogue, and each MLP up tile's GELU, in the next tile's step.
-- `SGLANG_TPU_OPT_WAN_MEGAKERNEL_SKIP_BOUNDS_CHECKS=1` compiles the kernel without Mosaic's
-  DMA bounds checks, which add scalar work at every copy.
-
-`SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES=5` decodes the first latent frame alone and
-then five a call (81 frames: 5 calls instead of 21), the same video up to rounding in
-fewer, larger ops. `--vae-decode-precision bf16` shortens the decode further on TPU,
-because the worker sets fp32 matmuls to the highest precision and Wan2.2-A14B's config
-decodes in fp32 (720p decode: 4.0 s fp32, 2.3 s bf16).
-
-At load, the hook packs both experts' blocks into the kernel's layout and registers one
-op per tiling, shared by both experts. Each forward then embeds on the torch side, runs
-the kernel, and applies the head to the rank's rows. The kernel takes over when every
-rank meets all of these:
-
-- a TPU7x platform
-- ring degree 1 and TP 1, with CFG × Ulysses covering all ranks
-- bf16 projections resident on the device (no offload, FSDP or LoRA)
-- no CLIP image cross-attention and scalar timesteps
-
-Otherwise it logs the reason, and the blocks run in torch.
+The measurements below set all six, with `up_chunks` 8 at 1,024-row tiles. The torch
+integration that runs the kernel inside sglang (`hook.py`, with its environment switches)
+is a separate change.
 
 ## Layout
 
@@ -74,7 +29,7 @@ Otherwise it logs the reason, and the blocks run in torch.
 | `reference.py` | The specification in plain JAX. It follows diffusers' bf16 rounding points (`mode="bf16"`), with an f32 (`"f32"`) variant. |
 | `kernel.py` | The megakernel, with four phases per layer. |
 | `tiling.py` | Tile sizes. `for_tokens` picks a request's rows per device (padding) and attention tiles. |
-| `pack.py`, `op.py`, `hook.py` | Packing from sglang's modules, the torch op (`cpu_export_jax_op` over a `("cfg", "sp")` mesh), and the `WanTransformer3DModel` patch. |
+| `pack.py`, `op.py` | Packing from sglang's modules, and the torch op (`cpu_export_jax_op` over a `("cfg", "sp")` mesh). |
 
 The four phases of a layer in `kernel.py`:
 
@@ -131,9 +86,19 @@ errors:
 ## Tests
 
 `test/registered/tpu/unit/test_diffusion_tpu_wan_megakernel.py` runs the kernel in Pallas TPU
-interpret mode on CPU against `reference`. It covers one and two devices, every softmax
-variant and the row-sum floor's reruns, both layout switches, padding, odd tile counts, and
-cross-attention over a padded prompt's distinct keys (a different count on each device).
-Interpret mode simulates DMAs and detects races, with both eager and deferred DMA
-execution. The file also checks `pack` against the reference layout bit for bit, and
-`pack.cross_keys`' counts and weights.
+interpret mode on CPU (DMAs, semaphores and remote copies simulated, races detected, and a
+semaphore left non-zero at kernel exit fails the test) against `reference` and against
+itself:
+
+- `reference` is checked against sglang's own `WanTransformerBlock`s (a tiny model on CPU,
+  through `pack.pack_blocks`), its GELU against torch's tanh GELU, and `pack.cross_kv` and
+  `pack.modulation` against the blocks' modules.
+- One and two devices, and a 2 x 2 `("cfg", "sp")` mesh through `op.sharded_stack`; every
+  softmax variant and the row-sum floor's reruns; each layout option against the default
+  layout bit for bit, alone and together, on one and two devices; padding of 0, 6 and more
+  than a key tile; real rows independent of the padding rows' contents under each softmax
+  variant.
+- Cross-attention over a padded prompt's distinct keys (64 to 256 keys of 512, a different
+  count on each device), `pack.cross_keys`' counts and weights, `pack` against the reference
+  layout, the tilings `for_tokens` picks, and the op's name and partition specs.
+- The two check flags reach the lowered kernel's compiler parameters.
