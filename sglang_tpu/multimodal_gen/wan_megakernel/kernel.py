@@ -1692,6 +1692,10 @@ def stack(
     LH = cfg.heads // P
     S = R * P
     T = k2.shape[2]
+    if T != cfg.text_len:  # phase C's K2/V2 buffers hold cfg.text_len rows
+        raise ValueError(f"stack: {T} text rows in k2/v2, cfg.text_len {cfg.text_len}")
+    if isinstance(valid, int) and not 0 < valid <= S:  # phase B's key tiles
+        raise ValueError(f"stack: valid must be in [1, {S}], got {valid}")
     if (keys is None) != (key_weights is None):
         raise ValueError("stack: pass keys and key_weights together (pack.cross_keys)")
     if keys is None:

@@ -136,6 +136,11 @@ class Tiling:
             "sub_kv must divide block_kv",
         )
         need(heads % devices == 0, f"{devices} devices must divide {heads} heads")
+        # Phase A's key peaks take one lane of a [8, 128] tile a head.
+        need(
+            hidden == 128 * heads and heads <= 128,
+            f"needs heads of 128 dims, at most 128 of them ({heads} of {hidden / heads:g})",
+        )
         need(
             self.cols % (8 * self.weight_splits) == 0
             and hidden % self.weight_splits == 0,

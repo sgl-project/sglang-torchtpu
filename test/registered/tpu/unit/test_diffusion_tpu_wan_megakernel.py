@@ -591,6 +591,29 @@ class TestKernelInterpret(CustomTestCase):
                         interpret=True,
                     )
 
+    def test_rows_and_text_arguments(self):
+        """A real-row count outside [1, S] (phase B's key tiles) or K2/V2 of other
+        than cfg.text_len rows (phase C's buffers) is refused before the kernel."""
+        cfg, st, x, e, k2, v2, cos, sin, valid, _, _ = _case()
+        tiling = _tiling()
+        kw = mk.pack_kernel_weights(st, cfg, tiling)
+        k2, v2 = (
+            t.reshape(1, cfg.text_len, cfg.heads, cfg.head_dim)
+            .transpose(0, 2, 1, 3)
+            .astype(jnp.bfloat16)
+            for t in (k2, v2)
+        )
+        longer = (jnp.concatenate([k2, k2], axis=2),) * 2
+        for kv, n, why in (
+            ((k2, v2), 0, "valid"),
+            ((k2, v2), x.shape[0] + 1, "valid"),
+            (longer, valid, "text rows"),
+        ):
+            with self.subTest(text=kv[0].shape[2], valid=n):
+                with self.assertRaisesRegex(ValueError, why):
+                    args = (x, e, *kv, cos, sin, kw, n)
+                    mk.stack(*args, cfg=cfg, tiling=tiling, interpret=True)
+
     def test_accumulator_mlp(self):
         self._run(mlp_mode="acc", layers=2)
 
@@ -950,6 +973,11 @@ class TestTiling(CustomTestCase):
         for n in (0, 3, 128):  # chunks of 16k rows of the 1,024-row tiles
             with self.assertRaises(ValueError):
                 Tiling(up_chunks=n).check(8192, 4, 5120, 13824, 40)
+        with self.assertRaisesRegex(ValueError, "dividing 1536 and 8960"):
+            Tiling().check(8192, 4, 1536, 8960, 12)  # Wan2.1-T2V-1.3B
+        for hidden, heads in ((5120, 80), (128 * 136, 136)):  # 64-dim, 136 heads
+            with self.assertRaisesRegex(ValueError, "heads of 128 dims"):
+                Tiling().check(8192, 4, hidden, 13824, heads)
         up8 = Tiling(pipelined_epilogues=True, up_chunks=8)
         self.assertEqual(up8.opt_suffix(), "_pe_up8")
         for devices in (4, 2, 1):

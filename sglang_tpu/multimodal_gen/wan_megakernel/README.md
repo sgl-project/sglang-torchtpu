@@ -60,7 +60,7 @@ op per tiling, shared by both experts. Each forward then embeds on the torch sid
 the kernel, and applies the head to the rank's rows. The kernel takes over when every
 rank meets all of these:
 
-- the TPU platform
+- a TPU7x platform
 - ring degree 1 and TP 1, with CFG × Ulysses covering all ranks
 - bf16 projections resident on the device (no offload, FSDP or LoRA)
 - no CLIP image cross-attention and scalar timesteps
@@ -130,7 +130,7 @@ errors:
 
 ## Tests
 
-`test/registered/unit/plugins/test_tpu_wan_megakernel.py` runs the kernel in Pallas TPU
+`test/registered/tpu/unit/test_diffusion_tpu_wan_megakernel.py` runs the kernel in Pallas TPU
 interpret mode on CPU against `reference`. It covers one and two devices, every softmax
 variant and the row-sum floor's reruns, both layout switches, padding, odd tile counts, and
 cross-attention over a padded prompt's distinct keys (a different count on each device).
