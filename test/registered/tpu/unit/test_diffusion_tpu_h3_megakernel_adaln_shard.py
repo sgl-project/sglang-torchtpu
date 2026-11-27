@@ -31,7 +31,12 @@ torch only:
   all-gathers bit for bit as with the option alone, plain and vouched; the
   lever reaches only the op's build and the static structure's cut tile;
 - with the option set on some ranks only, every rank leaves the kernel off;
-- off, the replicated path's calls exactly.
+- off, the replicated path's calls exactly;
+- startup on 2 and 4 ranks (the option off): a rank whose op registration
+  fails makes every rank refuse and keep its blocks, a rank whose packing
+  fails makes every rank raise, both within seconds; with host memory for
+  fewer ranks' staging than a host holds, the ranks pack in waves, each
+  after the waves before it.
 """
 
 import contextlib
@@ -74,10 +79,9 @@ from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-# Five multi-process runs (2, 4 and 8 ranks; failures on 2 and 4), up to about
-# two minutes each on 4 cores.
+# Five multi-process runs: 2, 4 and 8 ranks, and failures on 2 and 4.
 register_tpu_ci(
-    est_time=300,
+    est_time=265,
     suite="nightly-tpu-4-v7",
     nightly=True,
     labels=["singlehost", "diffusion"],
@@ -1417,6 +1421,77 @@ def _case_fail(rank, world, runs):
     return out
 
 
+def _case_startup(rank, world, runs):
+    """``enable`` (the option off) where, for each ``(layers, failing rank,
+    where)`` of ``runs``, that rank's op registration (``"op"``) or packing
+    (``"pack"``) raises: whether each rank enabled or what it raised, how long
+    it took, and its blocks."""
+    out = []
+    for layers, failing, where in runs:
+        model = _block_model(_arch(layers))
+        held = list(model.blocks)
+        start = time.monotonic()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(_enable_patches(_RecordingOp(), shard=False))
+            if rank == failing:
+                target = (hook, "_op_for") if where == "op" else (pack, "pack_blocks")
+                stack.enter_context(
+                    patch.object(*target, side_effect=OSError("injected"))
+                )
+            stack.enter_context(_hook_log())
+            try:
+                enabled, raised = hook.enable(model), None
+            except Exception as error:  # noqa: BLE001 - recorded for the check
+                enabled, raised = None, f"{type(error).__name__}: {error}"
+        out.append(
+            dict(
+                run=[layers, failing, where],
+                enabled=enabled,
+                raised=raised,
+                seconds=time.monotonic() - start,
+                packed=hook.is_packed(model),
+                same_blocks=len(model.blocks) == len(held)
+                and all(a is b for a, b in zip(model.blocks, held)),
+                weights=all(
+                    module.weight.numel() > 0
+                    for block in held
+                    for module in hook._projections(block)
+                ),
+            )
+        )
+    return out
+
+
+def _case_waves(rank, world, layers, per_wave):
+    """``enable`` with host memory for ``per_wave`` ranks' staging at once:
+    the barriers each rank had passed when it packed, and how many it
+    passed."""
+    model = _block_model(_arch(layers))
+    # Host blocks count as no device bytes; _host_waves takes at least 1.
+    need = max(pack.device_bytes(list(model.blocks)), 1)
+    free = int((per_wave + 0.5) * need / hook._HOST_HEADROOM)
+    barriers, packed_after = [0], []
+    real_barrier, real_pack = torch.distributed.barrier, pack.pack_blocks
+
+    def barrier(*args, **kwargs):
+        barriers[0] += 1
+        return real_barrier(*args, **kwargs)
+
+    def packing(*args, **kwargs):
+        packed_after.append(barriers[0])
+        return real_pack(*args, **kwargs)
+
+    with (
+        _enable_patches(_RecordingOp(), shard=False),
+        patch.object(hook, "_host_available", return_value=free),
+        patch.object(torch.distributed, "barrier", barrier),
+        patch.object(pack, "pack_blocks", packing),
+        _hook_log(),
+    ):
+        enabled = hook.enable(model)
+    return dict(enabled=enabled, packed_after=packed_after, barriers=barriers[0])
+
+
 # Case names of _spawn: one function can run under several names (a run
 # keeps each name's result).
 _CASES = {
@@ -1426,6 +1501,8 @@ _CASES = {
     "mixed": _case_mixed,
     "mixed_one_off": _case_mixed,
     "fail": _case_fail,
+    "startup": _case_startup,
+    "waves": _case_waves,
 }
 
 
@@ -1523,10 +1600,12 @@ class TestShardOverRanks(CustomTestCase):
             [
                 ("tables", dict(layers_list=[50, 3], timesteps_list=(2, 5))),
                 ("enable", dict(layers=50)),
+                ("waves", dict(layers=6, per_wave=1)),
             ],
         )
         self.check_tables(results, 2)
         self.check_enable(results, 2, 50)
+        self.check_waves(results, 1)
 
     def test_four_ranks(self):
         # 50 blocks: 13, 13, 13, 11; 6 blocks: 2, 2, 2 and a rank with none.
@@ -1538,8 +1617,10 @@ class TestShardOverRanks(CustomTestCase):
                 ("enable6", dict(layers=6)),
                 ("mixed", dict(layers=6, on_ranks=[0, 2])),
                 ("mixed_one_off", dict(layers=6, on_ranks=[0, 1, 2])),
+                ("waves", dict(layers=6, per_wave=2)),
             ],
         )
+        self.check_waves(results, 2)
         self.check_tables(results, 4)
         self.check_enable(results, 4, 50)
         self.check_enable([dict(enable=result["enable6"]) for result in results], 4, 6)
@@ -1559,6 +1640,43 @@ class TestShardOverRanks(CustomTestCase):
                             or hook._SHARD_VOTE in line,
                             line,
                         )
+
+    def check_startup(self, results, world, runs):
+        # A rank whose op registration fails: every rank refuses and keeps its
+        # blocks. A rank whose packing fails: every rank raises (the others
+        # freed their blocks). Within seconds, no rank left waiting.
+        for rank, result in enumerate(results):
+            for case, (layers, failing, where) in zip(result["startup"], runs):
+                with self.subTest(world=world, rank=rank, run=case["run"]):
+                    self.assertEqual(case["run"], [layers, failing, where])
+                    self.assertLess(case["seconds"], _FAIL_RAISE_S)
+                    self.assertFalse(case["packed"])
+                    if where == "op":
+                        self.assertIsNone(case["raised"])
+                        self.assertFalse(case["enabled"])
+                        self.assertTrue(case["same_blocks"])
+                        self.assertTrue(case["weights"])
+                    else:
+                        self.assertEqual(
+                            case["raised"],
+                            "RuntimeError: MiniMax H3 megakernel: packing failed "
+                            f"(rank {failing}: packing: OSError: injected)",
+                        )
+
+    def check_waves(self, results, per_wave):
+        # Each rank packs in its own wave: after the barriers of the waves
+        # before it, one barrier a wave.
+        world = len(results)
+        for rank, result in enumerate(results):
+            with self.subTest(world=world, rank=rank):
+                self.assertEqual(
+                    result["waves"],
+                    dict(
+                        enabled=True,
+                        packed_after=[rank // per_wave],
+                        barriers=-(-world // per_wave),
+                    ),
+                )
 
     def check_failures(self, results, world, runs):
         for rank, result in enumerate(results):

@@ -3,8 +3,9 @@
 
 The hook, its refusals, the plugin lifecycle, the padding seam and the
 per-step input builders run in torch; the op's JAX function runs in Pallas
-interpret mode on CPU devices on its operands against sglang's own blocks,
-within the bf16 floor. One program serves every prompt length of a
+interpret mode on CPU devices: through ``enable`` and the stack's forward with
+the served options at a small size, and on its operands against sglang's own
+blocks, within the bf16 floor. One program serves every prompt length of a
 21-prompt benchmark set at 1344x768x124, and the structured op lowers for
 tpu7x (libtpu's compile-only client). Outside CI, tests skip without JAX,
 torch_tpu or libtpu; in CI (SGLANG_IS_IN_CI) a missing one fails.
@@ -73,7 +74,7 @@ from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase, is_in_ci
 
 register_tpu_ci(
-    est_time=150,
+    est_time=250,
     suite="nightly-tpu-4-v7",
     nightly=True,
     labels=["singlehost", "diffusion"],
@@ -1159,7 +1160,7 @@ class TestMegakernelHook(CustomTestCase):
         self.assertIn("2/2 layers at a fixed max (online: none)", line)
         # sglang's forward calls the stack once, with block 0's arguments,
         # and the op once; the op's rows are the blocks' output (this op runs
-        # sglang's own blocks).
+        # sglang's own blocks; the real op: TestServedOptionsSmall).
         real_forward = hook.H3MegakernelStack.forward
 
         def forward(stack_self, hidden, **block_kwargs):
@@ -2195,6 +2196,274 @@ class TestMegakernelStackSmall(CustomTestCase):
             self.assertGreater(error, _BUG_RATIO * errors["floor"], bug)
 
 
+# The served options at a small size: 2 devices of 256 rows, one head a
+# device, 2 blocks (block 0 at a fixed max, block 1 online).
+_SERVED_DEVICES = 2
+_SERVED_ROWS = 256
+# The small shape's structured tiling (op.STRUCTURED_TILINGS): 128-key tiles
+# of one sub-block. The tiling bounds (TILING) cut them to 64-key tiles of
+# 32-key fixed-max and 16-key online sub-blocks, which moves where a live
+# length's structure starts.
+_SERVED_TILING = dict(
+    _SMALL_TILING, block_kv=128, block_kv_compute=128, block_kv_compute_online=128
+)
+_SERVED_BOUNDS = "block_kv=64+block_kv_compute=32+block_kv_compute_online=16"
+# The newest 1-chip levers.
+_SERVED_LEVERS = _COMMON_LEVERS | _NEWEST_LEVERS | {"wide_kv_online"}
+# 383 live rows of 512: 63 real keys in the last key tile.
+_SERVED_USED = 383
+_SERVED_STEPS = 3
+
+
+def _from_jax(array) -> torch.Tensor:
+    import jax.numpy as jnp
+
+    if array.dtype == jnp.bfloat16:
+        return torch.from_numpy(np.asarray(array, np.float32)).to(_BF16)
+    return torch.from_numpy(np.array(array))
+
+
+def _served_small_errors() -> dict:
+    """The served options (_SERVED_*) through ``enable`` and one request of
+    ``_SERVED_STEPS`` steps on the stack's forward, against sglang's blocks.
+
+    The op is ``op.build_stack_op``'s own function (``op.stack_function``,
+    its export stubbed) on a mesh of CPU devices in interpret mode, the small
+    shape added to op's structured and lever shapes. This process is rank 0
+    of ``_SERVED_DEVICES``: the op takes rank 0's rows and operands and runs
+    every rank's (the same row-wise builders on the rest of the request), and
+    the AdaLN shard's all-gather is emulated (rank 1's share from a copy of
+    the projections)."""
+    import functools
+    import types
+
+    import jax
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding
+
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        set_forward_context,
+    )
+    from sglang_tpu.multimodal_gen.h3_megakernel import op
+    from sglang_tpu.multimodal_gen.h3_megakernel import tiling as tl
+
+    devices, rows, used = _SERVED_DEVICES, _SERVED_ROWS, _SERVED_USED
+    tokens, shape = devices * rows, (devices, _SERVED_ROWS)
+    arch = _arch(heads=devices)
+    blocks = _blocks(arch, 2, norm_scales=(1.0, 3.0))
+    originals = [_clone_block(block, arch) for block in blocks]
+    projs = [_clone_block(block, arch).adaln_proj for block in blocks]
+    model = _bare_model()
+    model.arch = arch
+    model.blocks = torch.nn.ModuleList(blocks)
+    mesh = Mesh(np.asarray(jax.devices()[:devices]), ("sp",))
+    interpret = pltpu.InterpretParams(detect_races=False, dma_execution_mode="on_wait")
+    # One request: the same positions and AdaLN rows each step, new rows and
+    # timesteps. The AdaLN rows as a t2va request's: text (row 4: tag 1,
+    # timestep 1), audio (2: tag 2, timestep 0), video (3: tag 0, timestep 1),
+    # so the video's phase C row tiles read one AdaLN row each.
+    first = _request(arch, tokens, used)
+    first["combined"] = torch.zeros(tokens, dtype=torch.long)
+    first["combined"][:41] = 4
+    first["combined"][41:101] = 2
+    first["combined"][101:used] = 3
+    requests = []
+    for step in range(_SERVED_STEPS):
+        new = _request(arch, tokens, used, seed=10 + step)
+        names = ("x", "adaln_input", "adaln_input_fp32")
+        requests.append({**first, **{name: new[name] for name in names}})
+    current = {}
+
+    def gather(local, out=None):
+        """Every rank's share in rank order, of the input whose rank-0 share
+        ``local`` is (the startup probe's or the current request's)."""
+        table_shape = (
+            projs[0].expand_ratio,
+            projs[0].modality_num,
+            projs[0].hidden_size,
+        )
+        inputs = [hook._shard_probe(projs[0])]
+        if current:
+            inputs.append(current["request"]["adaln_input"])
+        for adaln_input in inputs:
+            shares = []
+            for rank in range(devices):
+                start, end, per_rank = pack.adaln_block_range(len(projs), devices, rank)
+                with torch.no_grad():
+                    shares.append(
+                        pack.adaln_share(
+                            projs[start:end],
+                            adaln_input,
+                            per_rank=per_rank,
+                            table_shape=table_shape,
+                        )
+                    )
+            if torch.equal(shares[0].view(torch.int16), local.view(torch.int16)):
+                got = torch.cat(shares)
+                return got if out is None else out.copy_(got)
+        raise AssertionError("not rank 0's share of the probe or the request")
+
+    calls = []
+
+    def export(name, function, *, mesh, input_partition_specs, output_partition_specs):
+        structured = input_partition_specs[-1] is None
+        specs = input_partition_specs[:-1] if structured else input_partition_specs
+        jitted = jax.jit(function, static_argnums=(len(specs),) if structured else ())
+
+        def run(*args):
+            tensors, static = (args[:-1], args[-1:]) if structured else (args, ())
+            request = current["request"]
+            cos, sin = pack.rope_tables(
+                request["cos_sin_cache"], arch.attention_head_dim
+            )
+            every = (request["x"], pack.table_onehot(request["combined"]), cos, sin)
+            for mine, whole in zip(tensors[:4], every):
+                assert torch.equal(mine, whole[:rows]), "not rank 0's operands"
+            placed = [
+                jax.device_put(_to_jax(tensor), NamedSharding(mesh, spec))
+                for tensor, spec in zip((*every, *tensors[4:]), specs)
+            ]
+            out = jitted(*placed, *static)
+            outs = [
+                _from_jax(array)
+                for array in (out if isinstance(out, tuple) else (out,))
+            ]
+            calls.append(
+                dict(
+                    name=name,
+                    structure=static[0] if static else None,
+                    rows=outs[0].float().numpy(),
+                )
+            )
+            outs[0] = outs[0][:rows]
+            return tuple(outs) if isinstance(out, tuple) else outs[0]
+
+        return run
+
+    real_plain, real_vouched = op.sharded_stack, op.sharded_vouched_stack
+
+    def plain(mesh, config, tiling, interpret_=False, options=op.STACK_KWARGS):
+        return real_plain(mesh, config, tiling, interpret, options)
+
+    def vouched(
+        mesh, config, tiling, margin, interpret_=False, options=op.STACK_KWARGS
+    ):
+        return real_vouched(mesh, config, tiling, margin, interpret, options)
+
+    exporter = types.ModuleType("sglang_tpu.pallas_jax_op")
+    exporter.cpu_export_jax_op = export
+    group = SimpleNamespace(
+        world_size=devices, rank_in_group=0, device_group=None, cpu_group=None
+    )
+    with contextlib.ExitStack() as stack:
+        for patcher in (
+            patch.object(op, "STRUCTURED_SHAPES", frozenset({shape})),
+            patch.object(
+                op, "STRUCTURED_TILINGS", {shape: tl.Tiling(**_SERVED_TILING)}
+            ),
+            patch.object(
+                op,
+                "LEVER_SHAPES",
+                {lever: frozenset({shape}) for lever in op.LEVER_SHAPES},
+            ),
+            patch.object(op, "sharded_stack", plain),
+            patch.object(op, "sharded_vouched_stack", vouched),
+            patch.object(
+                op, "build_stack_op", functools.partial(op.build_stack_op, mesh=mesh)
+            ),
+            patch.dict(sys.modules, {"sglang_tpu.pallas_jax_op": exporter}),
+            patch.object(hook, "unsupported_reason", return_value=None),
+            patch.object(hook, "_world_size", return_value=devices),
+            patch.object(hook, "_shard_group", return_value=group),
+            patch.object(hook, "_all_gather_tables", gather),
+            patch.object(hook, "_kernel_padding", None),
+            patch.dict(hook._OPS, clear=True),
+            _flags(_SERVED_LEVERS, _SERVED_BOUNDS, vouch=True, shard=True),
+        ):
+            stack.enter_context(patcher)
+        assert hook.enable(model)
+        (mk,) = model.blocks
+        mk.begin_request("served")
+        for step, request in enumerate(requests):
+            current["request"] = request
+            batch = SimpleNamespace(request_id="served")
+            with set_forward_context(step, None, forward_batch=batch), torch.no_grad():
+                mk(
+                    request["x"][:rows],
+                    adaln_input=request["adaln_input"],
+                    combined_indices=request["combined"][:rows],
+                    rope_cache=(request["cos_sin_cache"][:rows], torch.arange(rows)),
+                    cu_seqlens=request["cu_seqlens"],
+                    cu_seqlens_host=(0, used, tokens),
+                    max_seqlen=used,
+                    ulysses_active=True,
+                )
+        tally = mk.end_request()
+
+        def start(options):
+            loops = _loops(mk.config, devices, rows, options)
+            value = used
+            while value > 1 and loops(value - 1) == loops(used):
+                value -= 1
+            return value
+
+        want = start(mk.options)
+        default = start(dataclasses.replace(mk.options, tiling_overrides=()))
+        shard = mk.adaln_shard
+        levers, overrides = sorted(mk.options.levers), mk.options.tiling_overrides
+    kernel, floor = [], []
+    for request, call in zip(requests, calls):
+        truth = _eager_stack(originals, request, arch, fp32=True)[:used].numpy()
+        served = _eager_stack(originals, request, arch, fp32=False)[:used].numpy()
+        kernel.append(_rel(call["rows"][:used], truth))
+        floor.append(_rel(served, truth))
+    return {
+        "levers": levers,
+        "overrides": [list(pair) for pair in overrides],
+        "names": sorted({call["name"] for call in calls}),
+        "structures": [call["structure"] for call in calls],
+        "want": want,
+        "default": default,
+        "sharded": [shard.first, shard.end, shard.per_rank],
+        "tally": list(tally),
+        "finite": all(bool(np.isfinite(call["rows"]).all()) for call in calls),
+        "kernel": kernel,
+        "floor": floor,
+    }
+
+
+@_needs(_HAS_JAX, "JAX")
+class TestServedOptionsSmall(CustomTestCase):
+    def test_the_served_options_match_sglang_blocks(self):
+        # enable with the static structure, the newest levers, tiling bounds,
+        # vouching and sharded AdaLN projections, then one request of three
+        # steps through the stack's forward and op.build_stack_op's own
+        # function (interpret mode, _served_small_errors): each step within
+        # the bf16 floor of sglang's blocks.
+        errors = _run_errors(["--served-small"], devices=_SERVED_DEVICES)
+        self.assertEqual(errors["levers"], sorted(_SERVED_LEVERS))
+        self.assertEqual(
+            errors["names"],
+            [
+                "sglang_tpu_pallas::minimax_h3_stack_sp2_L2_vouch_structured_"
+                + "_".join(sorted(_SERVED_LEVERS))
+                + "_tiled"
+            ],
+        )
+        # Rank 0 keeps block 0's projection, rank 1 block 1's.
+        self.assertEqual(errors["sharded"], [0, 1, 1])
+        # Every step runs the bounds' structure of the live length (the first
+        # live length of its loops), not the default tiling's.
+        self.assertEqual(errors["structures"], [errors["want"]] * _SERVED_STEPS)
+        self.assertLess(errors["want"], _SERVED_USED)
+        self.assertNotEqual(errors["default"], errors["want"])
+        self.assertTrue(errors["finite"])
+        # Steps after the first ran vouched heads at a fixed max.
+        self.assertGreater(errors["tally"][1], 0)
+        for step, (kernel, floor) in enumerate(zip(errors["kernel"], errors["floor"])):
+            self.assertLess(kernel, _FLOOR_RATIO * floor, step)
+
+
 # ------------------------------------------- one program for every prompt
 
 
@@ -2479,5 +2748,7 @@ if __name__ == "__main__":
         print(
             json.dumps(_small_stack_errors(int(sys.argv[2]), sys.argv[3] == "1", bugs))
         )
+    elif sys.argv[1:2] == ["--served-small"]:
+        print(json.dumps(_served_small_errors()))
     else:
         unittest.main()
