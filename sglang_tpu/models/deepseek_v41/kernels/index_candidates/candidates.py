@@ -24,12 +24,16 @@ from sglang_tpu.models.deepseek_v41.kernels.index_candidates.tuned import (
 SPARSE_CANDIDATE_BLOCK_SIZES = tuple(PAGED_MQA_GATHER_CONFIG)
 
 
-def _blocks_per_page(page_size: int, block: int) -> int:
-    if block not in PAGED_MQA_GATHER_CONFIG:
+def validate_candidate_block_size(block: int) -> None:
+    if block not in SPARSE_CANDIDATE_BLOCK_SIZES:
         raise ValueError(
-            f"Candidate gather supports blocks of {SPARSE_CANDIDATE_BLOCK_SIZES} "
-            f"tokens, got {block}"
+            "DeepSeek-V4.1 TPU candidate gather supports block sizes "
+            f"{SPARSE_CANDIDATE_BLOCK_SIZES}, got candidate_block_size={block}"
         )
+
+
+def _blocks_per_page(page_size: int, block: int) -> int:
+    validate_candidate_block_size(block)
     if page_size < block or page_size % block:
         raise ValueError(
             f"Candidate block size {block} must divide page size {page_size}"

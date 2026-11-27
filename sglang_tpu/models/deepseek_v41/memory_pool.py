@@ -213,6 +213,10 @@ class DSV41TPUIndexerPool(DeepSeekV4IndexerPool):
             for _ in range(self.layer_num)
         ]
 
+    def contiguous_page_row_buffers(self) -> list[torch.Tensor]:
+        """Expose one row per physical index page for transfer registration."""
+        return [buf.view(buf.shape[0], -1) for buf in self.index_k_with_scale_buffer]
+
     def get_bytes_per_token(self) -> int:
         return self.index_head_dim + WORD_BYTES
 

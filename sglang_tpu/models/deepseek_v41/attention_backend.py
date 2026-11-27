@@ -595,6 +595,12 @@ class DSV41TPUAttnBackend(AttentionBackend):
         self.last_candidate_consumer = (
             {} if self.is_dspark_draft else self._last_candidate_consumers(config)
         )
+        if self.last_candidate_consumer and config.candidate_topk_blocks > 0:
+            from sglang_tpu.models.deepseek_v41.kernels.index_candidates.candidates import (
+                validate_candidate_block_size,
+            )
+
+            validate_candidate_block_size(config.candidate_block_size)
         # layer_id -> (group's first layer, group's last layer) of main-KV gathers.
         self.gather_groups = (
             {}
