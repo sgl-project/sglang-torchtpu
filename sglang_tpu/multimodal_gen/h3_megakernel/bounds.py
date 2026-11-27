@@ -19,10 +19,9 @@ kernel's three constant factors into one, which can move a bound by an ulp; the
 set cannot move: a peak is a product of two bf16 weights, and at H3's head width
 none of those lies within 7e-5 (relative) of the threshold.
 
-``stack(..., fixed=None, fixed_heads=None)`` runs exactly these layers at a
-fixed max and every other layer with the online softmax; passing
-``fixed=result.layers`` and ``fixed_heads=result.heads(56)`` instead changes
-nothing.
+``stack(..., fixed_heads=None)`` runs exactly these layers at a fixed max and
+every other layer with the online softmax. The kernel takes ``FIXED_BOUND``
+and ``BOUND_SLACK`` from this module.
 """
 
 import dataclasses
@@ -32,7 +31,8 @@ from typing import Any
 
 import numpy as np
 
-# kernel._FIXED_BOUND and kernel._BOUND_SLACK (the tests pin them equal).
+# The fixed-max bound (log2 score units) and the slack for the bf16
+# roundings of q and k (kernel._FIXED_BOUND, kernel._BOUND_SLACK).
 FIXED_BOUND = 109.0
 BOUND_SLACK = 1.025
 # MiniMax-H3's head and RoPE widths (reference.Config's defaults).

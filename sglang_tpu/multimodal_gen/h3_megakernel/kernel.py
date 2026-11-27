@@ -14,7 +14,7 @@
 
 """MiniMax H3's DiT block stack, every layer in one Pallas kernel.
 
-``stack`` runs ``minimax_h3_reference``'s blocks in one ``pallas_call``:
+``stack`` runs ``reference.reference_layer``'s blocks in one ``pallas_call``:
 the weights stay in HBM and stream through VMEM tile by tile, and the
 activations, norms, RoPE, softmax, residuals and the sequence-parallel
 exchange stay in the kernel between layers. Each layer runs three phases:
@@ -59,24 +59,26 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from sglang_tpu.multimodal_gen.h3_megakernel import bounds, layout
 from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
 from sglang_tpu.multimodal_gen.h3_megakernel import tiling as tl
 
 _F32 = jnp.float32
 _BF16 = jnp.bfloat16
 TABLE_LANES = ref.TABLE_LANES
-# Barrier namespace; internal_ring_attention uses 7.
+# Barrier namespace (main's diffusion_ring_attention also uses 8; the hook
+# refuses ring degree > 1, so the two never run in one server).
 _COLLECTIVE_ID = 8
 _MASK_VALUE = -0.7 * float(np.finfo(np.dtype("float32")).max)
 # A layer whose q and k norms bound every score, in log2 units, by at most
-# ``_FIXED_BOUND`` takes ``exp2(s - _FIXED_M)`` without a running max: the
-# largest weight of a row stays above 2^-126 and a sum of 2^15 rows times
-# values under 2^20 below 2^127.
-_FIXED_BOUND, _FIXED_M = 109.0, 17.0
+# ``_FIXED_BOUND`` takes ``exp2(s - _FIXED_M)`` without a running max: every
+# weight stays in [2^-126, 2^92] and a sum of 2^15 rows times values under
+# 2^20 below 2^127.
+_FIXED_BOUND, _FIXED_M = bounds.FIXED_BOUND, 17.0
 # Rounding slack on the bound: q and k each round to bf16 (unit roundoff
 # 2^-8) three times, the normed product, RoPE's bf16 tables and the output,
 # which grows |q| |k| by at most (1 + 2^-8)^6 < 1.024.
-_BOUND_SLACK = 1.025
+_BOUND_SLACK = bounds.BOUND_SLACK
 # sum_bounds: a fixed-max softmax is the softmax up to rounding when each real
 # row's sum of weights exp2(s - _FIXED_M) lies in [2^_SUM_LO, 2^_SUM_HI]. No
 # weight then exceeds 2^_SUM_HI (each is at most its row's sum), so with
@@ -93,7 +95,7 @@ _SHIFT_MSA, _SCALE_MSA, _GATE_MSA, _SHIFT_MLP, _SCALE_MLP, _GATE_MLP = range(6)
 _CONTRACT_LAST = (((1,), (1,)), ((), ()))  # a @ b.T
 _CONTRACT_FIRST = (((0,), (0,)), ((), ()))  # a.T @ b
 # ``ref.pack_weights``'s arrays, in the kernel's operand order.
-_WEIGHT_ORDER = "norm1 norm2 q_norm k_norm wqkv wo w13 w2".split()
+_WEIGHT_ORDER = layout.WEIGHT_ORDER
 
 
 # ------------------------------------------------------------------- kernel
@@ -139,7 +141,6 @@ def _stream_pipelined(
     compute: Any,
     finish: Any,
     prologue: Any = None,
-    finish_first: bool = False,
     lead: Any = contextlib.nullcontext,
 ) -> None:
     """A stream of weight tiles through a two-slot ring, each tile's VPU
@@ -147,13 +148,12 @@ def _stream_pipelined(
 
     ``fetch(i, slot)`` lists the copies that bring tile ``i`` into ``slot``;
     ``prologue`` runs while the first tile streams. ``compute(i, slot)`` runs
-    tile ``i``'s matmul into result buffer ``i % 2``; ``finish(i)``
-    (unrolled, no loops or branches) consumes it, emitted in the same basic
-    block as ``compute(i + 1)`` so the two overlap. ``finish_first``: each step emits ``finish(i - 1)`` before ``compute(i)``,
-    so one result buffer serves both (``finish`` reads it before the matmul's
-    result pops overwrite it) and the matmul's pushes run under the epilogue.
-    ``lead``: a context (a trace region) around the first tile's load and
-    matmul.
+    tile ``i``'s matmul; ``finish(i)`` (unrolled, no loops or branches)
+    consumes its result, emitted in the same basic block as ``compute(i + 1)``
+    and before it, so one result buffer serves both (``finish`` reads it
+    before the matmul's result pops overwrite it) and the matmul's pushes run
+    under the epilogue. ``lead``: a context (a trace region) around the first
+    tile's load and matmul.
     """
     with lead():
         for copy in fetch(0, 0):
@@ -177,12 +177,8 @@ def _stream_pipelined(
             for copy in fetch(index + 1, 1 - slot):
                 copy.start()
 
-        if finish_first:
-            finish(index - 1)
-            compute(index, slot)
-        else:
-            compute(index, slot)
-            finish(index - 1)
+        finish(index - 1)
+        compute(index, slot)
         return carry
 
     lax.fori_loop(1, tiles, step, None)
@@ -289,8 +285,8 @@ def _unrolled_chunks(rows: int, chunk: int, fn: Any) -> None:
 
 # pylint: disable-next=too-many-statements
 def _kernel(
-    meta_ref: Any,  # SMEM int32: rows before the padding; per layer bit 0 =
-    # fixed-max softmax, bit 5 = the norm weights bound it (no peaks); per
+    meta_ref: Any,  # SMEM int32: rows before the padding; per layer bit 5 =
+    # the norm weights bound it (fixed max, no peaks); per
     # layer two words of fixed-max head bits (bit d heads/P + j: device d's
     # local head j); per phase A row tile its row_tile_modes; uniform_adaln:
     # then per phase C row tile 1 if its rows read one AdaLN row
@@ -339,7 +335,6 @@ def _kernel(
     cut_keys: int = 0,
     split_items: bool = False,
     epilogue_chunk: int = 0,
-    epilogue_chunk_peaks: int = 0,
     modulate_pieces: int = 0,
     uniform_adaln: bool = False,
     zero_ahead: bool = False,
@@ -351,7 +346,6 @@ def _kernel(
     kv_group: tuple[int, int] = (1, 1),
     static_used: int = 0,
     prefetch_down: bool = False,
-    fixed_max: float = _FIXED_M,
     bulk_exchange: bool = False,
     kv_mine_ref: Any = None,  # bulk_exchange: [P, heads/P, 3, T_l, D] bf16,
     # my q, k, v rows of each owner's heads that wait for phase B
@@ -378,10 +372,9 @@ def _kernel(
     scale = math.log2(math.e) / math.sqrt(dim)
     copy = pltpu.make_async_copy
 
-    def computed_head(layer, local):
-        """The head my local head ``local`` computes in ``layer``: its columns
-        of the attention rows."""
-        del layer
+    def computed_head(local):
+        """The head my local head ``local`` computes: its columns of the
+        attention rows."""
         return me * local_heads + local
 
     def scope(name, level=1):
@@ -426,8 +419,8 @@ def _kernel(
 
     def bulk_transfer(src, parity, spot, row, count, local_sem, send_sem):
         """bulk_exchange's ``transfer`` of my rows ``[row, row + count)`` of a
-        head's q, k, v (``src``): ``(start, wait)``. ``spot``: its owner and
-        local head there (``head_spot``).
+        head's q, k, v (``src``): ``(start, wait)``. ``spot``: the head, whose
+        owner and local index there come from ``owner_local``.
 
         Into its owner's ``kv_ref`` if the owner is me (a local copy) or the
         head comes first in the owner's order this layer (a remote one, onto
@@ -460,10 +453,9 @@ def _kernel(
 
         return begin, end
 
-    def await_all(view, send_sem, recv_sem, units, count):
-        """Waits for ``count`` incoming copies shaped like ``units`` in one wait
-        on ``view``, as many bytes (DMA semaphores count bytes)."""
-        del units, count
+    def await_all(view, send_sem, recv_sem):
+        """Waits for every incoming copy into ``view`` in one wait on ``view``'s
+        bytes (DMA semaphores count bytes)."""
         if devices == 1:
             return
         pltpu.make_async_remote_copy(
@@ -694,23 +686,22 @@ def _kernel(
                 return copy(x_ref.at[rs], h.at[index % 2], sems.at[index % 2])
 
             def kv_transfer(step, j):
-                """Head j of step's group: q, k, v -> its owner (``head_spot``), at
-                my rows."""
+                """Head j of step's group: q, k, v -> its owner (``owner_local``),
+                at my rows."""
                 index, first_head = place(step)
                 head, slot = first_head * group + j, stage_slot(step)
-                spot = head  # its owner and local head there: owner_local
                 if bulk_exchange:
                     return bulk_transfer(
                         stage.at[slot, j],
                         parity,
-                        spot,
+                        head,
                         index * tile,
                         tile,
                         sems.at[5 + slot * group + j],
                         kv_send.at[slot * group + j],
                     )
                 rs = pl.ds(me * rows + index * tile, tile)
-                owner, local = owner_local(spot)
+                owner, local = owner_local(head)
                 return transfer(
                     stage.at[slot, j],
                     kv_ref.at[parity, local, :, rs],
@@ -900,11 +891,7 @@ def _kernel(
                 the next step's matmul). epilogue_chunk: in chunks of that
                 many rows and a shorter last one."""
                 index, first_head = place(step)
-                epi = (
-                    (epilogue_chunk_peaks if with_peaks else 0)
-                    or epilogue_chunk
-                    or tiling.epilogue_rows
-                )
+                epi = epilogue_chunk or tiling.epilogue_rows
                 for at in range(0, tile, epi):
                     epilogue(
                         acc.at[step % 2],
@@ -997,16 +984,12 @@ def _kernel(
                         kv_ref.at[parity, 0, :, pl.ds(0, peers)],
                         kv_send.at[0],
                         kv_recv.at[parity, orders[me, 0]],
-                        kv_ref.at[parity, 0, :, pl.ds(0, tile)],
-                        tiles * (devices - 1),
                     )
                 else:
                     await_all(
                         kv_ref.at[parity, :, :, pl.ds(0, peers)],
                         kv_send.at[0],
                         kv_recv.at[parity],
-                        kv_ref.at[parity, 0, :, pl.ds(0, tile)],
-                        tiles * local_heads * (devices - 1),
                     )
 
         pl.run_scoped(
@@ -1120,15 +1103,11 @@ def _kernel(
             if sum_bounds:
                 (sums_copy,) = extra
 
-            def kv_copies(head, index, slot):
+            def kv_copy(head, index, slot):
                 """The K and V rows of key tile ``index`` in one strided copy."""
                 rs = pl.ds(index * block_kv, block_kv)
-                return (
-                    copy(
-                        kv_ref.at[parity, head, pl.ds(1, 2), rs],
-                        k.at[slot],
-                        sems.at[slot],
-                    ),
+                return copy(
+                    kv_ref.at[parity, head, pl.ds(1, 2), rs], k.at[slot], sems.at[slot]
                 )
 
             def keys_of(slot, keys):
@@ -1160,11 +1139,6 @@ def _kernel(
                 hi = jnp.where(real, real_tiles, kv_tiles)
                 return head, q_tile, real, lo, hi - lo
 
-            def tile(lo, index):
-                """The key tile an item whose walk starts at ``lo`` visits
-                ``index``-th."""
-                return lo + index
-
             def out_transfer(item, at=None):
                 """Item's output tile -> the device(s) that own its rows, at its
                 head's columns (``computed_head``): one piece, or two halves when
@@ -1179,7 +1153,7 @@ def _kernel(
                     window = attn_ref.at[
                         parity,
                         pl.ds(first - owner * rows, unit),
-                        pl.ds(computed_head(layer, head) * dim, dim),
+                        pl.ds(computed_head(head) * dim, dim),
                     ]
                     parts.append(
                         transfer(
@@ -1207,8 +1181,9 @@ def _kernel(
                 its first key tile into ``slot``."""
                 head, _, _, lo, _ = span(item)
                 q_copy(item, at).start()
-                for one in kv_copies(head, tile(lo, 0), slot):
-                    one.start()
+                # ``lo + 0``: the walk's first key tile, as later steps index it
+                # (``lo + index``), which keeps the lowered program unchanged.
+                kv_copy(head, lo + 0, slot).start()
 
             def bulk_copy(owner, head, chunk):
                 """bulk_exchange: chunk ``chunk`` of my rows of ``owner``'s local
@@ -1260,8 +1235,6 @@ def _kernel(
                             kv_ref.at[parity, head, :, pl.ds(0, rows * (devices - 1))],
                             bulk_send.at[0],
                             kv_recv.at[parity, head],
-                            kv_ref.at[parity, head, :, pl.ds(0, bulk_rows)],
-                            chunks * (devices - 1),
                         )
 
             def sends(at):
@@ -1352,7 +1325,7 @@ def _kernel(
                         key = lax.broadcasted_iota(jnp.int32, (size(start), 1), 0)
                         visible = (key + k_start + start < used) == real
                     if fixed:
-                        bias = fixed_max
+                        bias = _FIXED_M
                         if masked and mask_scores:
                             # A masked key subtracts +inf instead (a per-key column):
                             # exp2(-inf) is the select's +0, every visible score the same
@@ -1592,14 +1565,12 @@ def _kernel(
                 def kv_body(index, slot, fresh=False):
                     """One key tile: the last primes the next item, and the first
                     (peeled) writes the running state where ``fresh``."""
-                    now = tile(lo, index)
-                    for one in kv_copies(head, now, slot):
-                        one.wait()
+                    now = lo + index
+                    kv_copy(head, now, slot).wait()
 
                     @pl.when(index + 1 < count)
                     def _next():
-                        for one in kv_copies(head, tile(lo, index + 1), 1 - slot):
-                            one.start()
+                        kv_copy(head, lo + (index + 1), 1 - slot).start()
 
                     pl.when(index + 1 == count)(lambda: prime_after(slot))
                     masked = (cut & (index == 0)) | (cut_real & (now == real_tiles - 1))
@@ -1642,7 +1613,7 @@ def _kernel(
 
             def record_sums(item):
                 """sum_bounds: the largest and the largest reciprocal of item's
-                real rows' fixed-max sums (``l``; online ``l * 2^(m - fixed_max)``,
+                real rows' fixed-max sums (``l``; online ``l * 2^(m - _FIXED_M)``,
                 the sum a fixed max would take) into ``peaks`` [0] and [1], row 0,
                 at its head's lane: maxed over the head's items (zeroed each
                 layer). A sum that is not finite reads +inf (its reciprocal 0),
@@ -1652,12 +1623,12 @@ def _kernel(
                 real = lanes + q_tile_of(item) * block_q < used
                 sums = sums_copy[0:1, :]
                 if not fixed:
-                    sums = sums * jnp.exp2(sums_copy[1:2, :] - fixed_max)
+                    sums = sums * jnp.exp2(sums_copy[1:2, :] - _FIXED_M)
                 sums = jnp.where(jnp.abs(sums) < jnp.inf, sums, jnp.inf)
                 top = jnp.max(jnp.where(real, sums, 0.0), axis=1, keepdims=True)
                 inv = jnp.max(jnp.where(real, 1.0 / sums, 0.0), axis=1, keepdims=True)
                 lane = lax.broadcasted_iota(jnp.int32, (1, TABLE_LANES), 1)
-                hit = lane == computed_head(layer, head)
+                hit = lane == computed_head(head)
                 for k, value in ((0, top), (1, inv)):
                     peaks[k, 0:1, :] = jnp.maximum(
                         peaks[k, 0:1, :], jnp.where(hit, value, 0.0)
@@ -1702,16 +1673,13 @@ def _kernel(
                 def walk(width):
 
                     def body(index, slot):
-                        for one in kv_copies(head, index, slot):
-                            one.wait()
-                        for one in kv_copies(head, index + 1, 1 - slot):
-                            one.start()
+                        kv_copy(head, index, slot).wait()
+                        kv_copy(head, index + 1, 1 - slot).start()
                         update(at, slot, index * block_kv, True, False, width)
                         return 1 - slot
 
                     slot = lax.fori_loop(0, last, body, base)
-                    for one in kv_copies(head, last, slot):
-                        one.wait()
+                    kv_copy(head, last, slot).wait()
                     prime_after(slot)
                     narrow = cut and subs_cut < block_kv // sub_kv
                     update(
@@ -1794,8 +1762,6 @@ def _kernel(
                     attn_ref.at[parity, :, pl.ds(0, local_heads * (devices - 1) * dim)],
                     attn_send.at[0],
                     attn_recv.at[parity],
-                    attn_ref.at[parity, pl.ds(0, unit), pl.ds(0, dim)],
-                    rows // unit * local_heads * (devices - 1),
                 )
 
         pl.run_scoped(
@@ -1809,7 +1775,8 @@ def _kernel(
             pltpu.VMEM((8, block_q), _F32),
             pltpu.VMEM((dim, block_q), _F32),
             pltpu.VMEM((2, block_q, dim), _BF16),
-            # K slots, V slots, staging slots, query slots.
+            # K and V slots (0, 1); 2 and 3 unused; staging slots (4, 5); query
+            # slots (6, 7).
             pltpu.SemaphoreType.DMA((8,)),
             *((pltpu.VMEM((8, block_q), _F32),) if sum_bounds else ()),
         )
@@ -1838,24 +1805,21 @@ def _kernel(
             loads = []
             ptables, mtables = tables.at[pl.ds(0, 1)], tables.at[pl.ds(1, 3)]
 
-            def first_rows(count):
-                """uniform_adaln: run_scoped's scratch for ``count`` tables' ``fill``
-                (the MLP's shift and scale)."""
-                if uniform is None:
-                    return []
-                return [pltpu.VMEM((count, 1, hidden), _F32)]
+            # uniform_adaln: run_scoped's scratch for the MLP's shift and scale
+            # (``fill``).
+            fill_scratch = [] if uniform is None else [pltpu.VMEM((2, 1, hidden), _F32)]
 
             def prepare(firsts, tables, slots):
                 """uniform_adaln: ``fill`` ``firsts`` where the tile is uniform."""
                 pl.when(uniform)(functools.partial(fill, firsts, onehot, tables, slots))
 
-            def branch(fn, first, name="first"):
-                """``fn()``, or under uniform_adaln ``fn(name=first)`` where the tile
+            def branch(fn, rows):
+                """``fn()``, or under uniform_adaln ``fn(rows=rows)`` where the tile
                 is uniform and ``fn()`` where not."""
                 if uniform is None:
                     fn()
                     return
-                pl.when(uniform)(functools.partial(fn, **{name: first}))
+                pl.when(uniform)(functools.partial(fn, rows=rows))
                 pl.when(~uniform)(fn)
 
             def ahead_parts(lhs, w, acc, ahead, tables, slot, width, x_first):
@@ -1948,11 +1912,11 @@ def _kernel(
                 def up(h, w13, gate_up, u_sems, *scratch):
                     # uniform_adaln: fill's shift and scale; slab_modulate (uniform
                     # tiles): then the rms factors' scratch.
-                    slabs = slab_modulate and bool(first_rows(2))
+                    slabs = slab_modulate and uniform is not None
                     factors = scratch[-1] if slabs else None
                     if slabs:
                         scratch = scratch[:-1]
-                    firsts = None if not first_rows(2) else scratch[-1]
+                    firsts = None if uniform is None else scratch[-1]
 
                     def prologue():
                         if lead_copy is not None:  # behind this stream's first tile
@@ -1985,10 +1949,9 @@ def _kernel(
                                     modulate, x, h, onehot, tables, norm_ref.at[1], tile
                                 ),
                                 rows,
-                                "rows",
                             )
 
-                    def activation(column, result, slot, chunks):
+                    def activation(column, result):
                         cols = pl.ds(
                             pl.multiple_of(column * ffn_cols, ffn_cols), ffn_cols
                         )
@@ -2001,7 +1964,7 @@ def _kernel(
                             value = gate * ref.round_bf16(product[:, ffn_cols:])
                             act[rs, cols] = value.astype(_BF16)
 
-                        chunks(tile, chunk, activate)
+                        _unrolled_chunks(tile, chunk, activate)
 
                     # One result buffer, read by finish(i - 1) before compute(i)
                     # overwrites it, holding the bf16 rounding the activation
@@ -2011,7 +1974,7 @@ def _kernel(
                         matmul(h, w13.at[slot], gate_up.at[0], tile, sub)
 
                     def finish(column):
-                        activation(column, gate_up.at[0], None, _unrolled_chunks)
+                        activation(column, gate_up.at[0])
 
                     def fetch(column, slot):
                         return [
@@ -2026,7 +1989,6 @@ def _kernel(
                         compute,
                         finish,
                         prologue,
-                        finish_first=True,
                         lead=lambda: scope("C.up.lead", 3),
                     )
 
@@ -2037,10 +1999,10 @@ def _kernel(
                         pltpu.VMEM((2, hidden, 2 * ffn_cols), w13_ref.dtype),
                         pltpu.VMEM((1, tile, 2 * ffn_cols), _BF16),
                         pltpu.SemaphoreType.DMA((2,)),
-                        *first_rows(2),
+                        *fill_scratch,
                         *(
                             [pltpu.VMEM((tile, 1), _F32)]
-                            if slab_modulate and first_rows(2)
+                            if slab_modulate and uniform is not None
                             else []
                         ),
                     )
@@ -2297,6 +2259,17 @@ def fixed_max_layers(weights: Mapping[str, jax.Array], config: ref.Config) -> ja
     return bound * _BOUND_SLACK <= _FIXED_BOUND
 
 
+def head_words(head_fixed: jax.Array) -> jax.Array:
+    """``[L, 2]`` int32: the fixed-max head flags of ``[L, heads]`` bool
+    ``head_fixed`` (at most 64 heads) as two 32-bit words a layer, head ``i``
+    at bit ``i % 32`` of word ``i // 32`` (the kernel reads head ``i`` of
+    layer ``l`` as ``meta[1 + L + 2 l + i // 32] >> (i % 32) & 1``)."""
+    layers, heads = head_fixed.shape
+    bits = jnp.pad(head_fixed.astype(jnp.uint32), ((0, 0), (0, 64 - heads)))
+    bits = bits.reshape(layers, 2, 32) << jnp.arange(32, dtype=jnp.uint32)
+    return lax.bitcast_convert_type(bits.sum(axis=2, dtype=jnp.uint32), jnp.int32)
+
+
 def row_tile_modes(onehot: jax.Array, tile: int) -> jax.Array:
     """``[T_l / tile]`` int32: how phase A modulates each row tile.
 
@@ -2343,7 +2316,6 @@ def check_options(
     *,
     cut_kv_compute: int = 0,
     epilogue_chunk: int = 0,
-    epilogue_chunk_peaks: int = 0,
     modulate_pieces: int = 0,
     kv_group: int | tuple[int, int] = 1,
     step_tables: bool = False,
@@ -2358,14 +2330,10 @@ def check_options(
       ValueError: If the tiling does not fit the rows or an option is out of
         range (see ``stack``).
     """
-    if any(
-        value < 0 or value % 16
-        for value in (cut_kv_compute, epilogue_chunk, epilogue_chunk_peaks)
-    ):
+    if any(value < 0 or value % 16 for value in (cut_kv_compute, epilogue_chunk)):
         raise ValueError(
-            "cut_kv_compute, epilogue_chunk and epilogue_chunk_peaks take"
-            f" multiples of 16 rows; got {cut_kv_compute}, {epilogue_chunk} and"
-            f" {epilogue_chunk_peaks}"
+            "cut_kv_compute and epilogue_chunk take multiples of 16 rows; got"
+            f" {cut_kv_compute} and {epilogue_chunk}"
         )
     groups = (kv_group,) * 2 if isinstance(kv_group, numbers.Integral) else kv_group
     if len(groups) != 2 or any(
@@ -2418,19 +2386,15 @@ def stack(
     tiling: tl.Tiling,
     axis: str | None = None,
     interpret: bool | Any = False,
-    fixed: jax.Array | None = None,
     return_peaks: bool = False,
     narrow_tail: bool = False,
     trace: int = 0,
     fixed_heads: jax.Array | None = None,
-    static_items: bool = True,
     prefetch_down: bool = True,
-    fixed_max: float = _FIXED_M,
     static_structure: int | None = None,
     cut_kv_compute: int = 0,
     split_items: bool = False,
     epilogue_chunk: int = 0,
-    epilogue_chunk_peaks: int = 0,
     modulate_pieces: int = 0,
     uniform_adaln: bool = False,
     zero_ahead: bool = False,
@@ -2458,45 +2422,38 @@ def stack(
       axis: The sequence-parallel axis of the enclosing ``shard_map``, or
         None on one device; other mesh axes hold independent replicas.
       interpret: Passed to ``pallas_call`` (CPU tests).
-      fixed: ``[L]`` bool, layers to run with the fixed-max softmax besides
-        those the norm weights prove (``fixed_max_layers``). The caller
-        vouches for their scores: ``layer_bounds`` of these peaks must stay
-        at or under the fixed-max bound, or the result is not the reference's.
       return_peaks: Also return ``[L, 2, 8, 128]`` f32 peaks: per layer, row 0
         of ``[0]`` / ``[1]`` holds each head's (lane's) largest squared q / k
         norm over this device's rows (q in log2 score units).
       fixed_heads: ``[L, heads]`` bool: heads to run at a fixed max besides
-        whole layers (``fixed`` and the proven ones); the caller vouches for
-        them as for ``fixed`` (``safe_heads``).
+        the layers the norm weights prove (``fixed_max_layers``). The caller
+        vouches for their scores: ``layer_bounds`` of their peaks must stay at
+        or under the fixed-max bound (``safe_heads``), or the result is not
+        the reference's.
       trace: xprof trace regions in the kernel: 1 per layer phase and
-        their tails, 2 also per row tile and stream (profiling only).
+        their tails, 2 also per row tile and stream, 3 also per weight
+        stream's lead (profiling only).
       narrow_tail: With a static ``used``, run the last real query tile's
         attention on its real rows only (rounded up to 128): the same math,
         rounded differently (one ulp here and there).
-      static_items: With an integer ``used`` that leaves no query tile of
-        padding rows, every item walks
-        the same real key tiles: phase B runs one loop per query width whose
-        body is a single softmax variant (small loop bodies stay resident in
-        the instruction memory), the last key tile peeled with the one cut
-        variant. Each item starts from the zero fill. The same real rows, bit
-        for bit.
       prefetch_down: Phase C's down projection gets its first weight tile from
         a ``[ffn, down_cols]`` bf16 buffer of the MLP's scope, loaded during
         the up projection, so its first matmul waits for no load.
-      fixed_max: The fixed-max softmax's offset, ``exp2(s - fixed_max)`` (a
-        constant of the compiled kernel; 17 by default). The norm bound vouches
-        layers and heads for 17 only (scores within +-109 log2 units keep a
-        row's top weight in [2^-126, 2^92]); another offset is the caller's to
-        vouch, e.g. measured row maxima and an all-finite check of the output.
-        A larger one lets heads with larger row maxima run fixed-max at no
-        cost per score.
       static_structure: With a traced ``used``, a static row count whose
         ``loop_structure`` the traced one shares (the caller checks that it
-        does): ``static_items`` and ``narrow_tail`` shape the loops from it as from a static ``used``, while the masks read the
+        does): the loops take their shape from it as from a static ``used``
+        (``narrow_tail`` and the dense walk below), while the masks read the
         traced one. The result is the static ``used``'s, bit for bit; one
         compiled program serves every ``used`` of the structure. None: a
-        traced ``used`` takes the generic walk, without those three.
-      cut_kv_compute: With ``static_items``' dense walk and ``narrow_tail``,
+        traced ``used`` takes the generic walk, without either.
+
+        The dense walk: a static ``used`` (or structure) that leaves no query
+        tile of padding rows walks every item over the same real key tiles.
+        Phase B runs one loop per query width whose body is a single softmax
+        variant (small loop bodies stay resident in the instruction memory),
+        the last key tile peeled with the one cut variant; each item starts
+        from the zero fill. The same real rows, bit for bit.
+      cut_kv_compute: With the dense walk and ``narrow_tail``,
         the fixed-max softmax halves the last sub-block of its cut key tile
         that holds real keys while those keys fit in the first half and the
         half keeps at least this many keys (a multiple of 16; 0: off): at
@@ -2506,7 +2463,7 @@ def stack(
         trailing zero terms, the same bits where those reductions keep the
         first half's order (interpret mode checks it). ``loop_structure``
         takes the same value.
-      split_items: With ``static_items``' dense walk and a narrowed tail
+      split_items: With the dense walk and a narrowed tail
         (``narrow_tail``), phase B runs every head's full-width items in one
         loop and the tail items after them in a second, each loop body one
         query width (two smaller hot loops). Each item keeps its own running
@@ -2515,10 +2472,8 @@ def stack(
         k's full-width items.
       epilogue_chunk: Phase A's pipelined QKV epilogue (q/k norms, RoPE,
         staging) in chunks of this many rows and a shorter last one instead
-        of ``tiling.epilogue_rows`` (a divisor of the row tile: 32 at 608-row
-        tiles). 0: off.
-      epilogue_chunk_peaks: The same for the layers whose epilogue also takes
-        the q/k peaks (``with_peaks``); 0: as the others. The same bits.
+        of ``tiling.epilogue_rows``. Any chunk computes the same per-row
+        values: the same bits. 0: off.
       modulate_pieces: The next row tile's modulate
         in this many pieces of whole chunks (``tiling.chunk_rows``), one per
         head group step from the middle of the tile on, instead of 2 (1 at an
@@ -2534,7 +2489,7 @@ def stack(
         the tile has the same one-hot row: the same bits. (The residual gates
         of the output and down projections keep their lookups: their streams
         schedule no shorter without them.)
-      zero_ahead: With ``static_items``' dense walk, each item's running
+      zero_ahead: With the dense walk, each item's running
         state (sum and output zero, the online max at the mask value, the tail
         tile's padding sums one) is written at the end of the item before it,
         in its epilogue's block, instead of at the start of the item: the
@@ -2551,7 +2506,7 @@ def stack(
         the q/k norms: phase A records no peaks, and each item of a layer the
         norm weights leave unproven records, at its head's lane, the largest
         fixed-max row sum of its real rows (``l``; online ``l * 2^(m -
-        fixed_max)``, the sum a fixed max would take) in row 0 of peaks[0] and
+        17)``, the sum a fixed max would take) in row 0 of peaks[0] and
         the largest reciprocal of one in peaks[1], maxed over the head's items
         (``sum_safe_heads``). A fixed-max head whose sums stay in
         [2^_SUM_LO, 2^_SUM_HI] ran the softmax up to rounding (see
@@ -2572,7 +2527,7 @@ def stack(
         row's rms factor, then 256-lane slabs) instead of whole rows a chunk,
         whose spills lengthen the pass the MXUs idle through between the
         output and the up projection. The same values, the same bits.
-      kv_group: With ``static_items``' dense walk, phase B moves and walks the
+      kv_group: With the dense walk, phase B moves and walks the
         keys this many of ``tiling``'s key tiles at a time: one DMA and one
         step of the key loop per group, its sub-blocks those of one key tile
         (``block_kv_compute``, ``block_kv_compute_online``), so each row's
@@ -2610,7 +2565,6 @@ def stack(
         group,
         cut_kv_compute=cut_kv_compute,
         epilogue_chunk=epilogue_chunk,
-        epilogue_chunk_peaks=epilogue_chunk_peaks,
         modulate_pieces=modulate_pieces,
         kv_group=kv_group,
         step_tables=step_tables,
@@ -2633,26 +2587,18 @@ def stack(
     bulk = devices > 1 and local_heads > 1
     attn_shape = (2, rows, config.width)
     norm_proven = fixed_max_layers(weights, config)
-    proven = norm_proven
-    if fixed is not None:
-        proven = proven | fixed.astype(bool)
-    # Bit 5: the norm weights bound the layer (no peaks).
-    flags = proven.astype(jnp.int32) | 32 * norm_proven.astype(jnp.int32)
+    # Bit 5: the norm weights bound the layer (a fixed max, no peaks).
+    flags = 32 * norm_proven.astype(jnp.int32)
     if config.heads > 64:
         raise ValueError(f"{config.heads} heads exceed two 32-bit flag words")
-    head_fixed = jnp.broadcast_to(proven[:, None], (layers, config.heads))
+    head_fixed = jnp.broadcast_to(norm_proven[:, None], (layers, config.heads))
     if fixed_heads is not None:
         head_fixed = head_fixed | fixed_heads.astype(bool)
-    head_bits = jnp.pad(head_fixed.astype(jnp.uint32), ((0, 0), (0, 64 - config.heads)))
-    head_bits = head_bits.reshape(layers, 2, 32) << jnp.arange(32, dtype=jnp.uint32)
-    head_words = lax.bitcast_convert_type(
-        head_bits.sum(axis=2, dtype=jnp.uint32), jnp.int32
-    )
     meta = jnp.concatenate(
         (
             jnp.asarray(used, jnp.int32).reshape(1),
             flags,
-            head_words.reshape(-1),
+            head_words(head_fixed).reshape(-1),
             row_tile_modes(onehot, tiling.qkv_rows),
             *((uniform_row_tiles(onehot, tiling.mlp_rows),) if uniform_adaln else ()),
         )
@@ -2670,20 +2616,19 @@ def stack(
     # A static ``used`` whose last real query tile holds few real rows: that
     # tile's attention runs on its first ``tail_rows`` (a multiple of 128).
     tail_rows, cut_subs, cut_full = 0, (0, 0), (0, 0)
-    # static_items: a static ``used`` that leaves no query tile of padding
-    # rows, the dense walk: every item walks the same real key tiles.
+    # The dense walk: a static ``used`` that leaves no query tile of padding
+    # rows, every item walks the same real key tiles.
     static_used = 0
     if (
-        static_items
-        and isinstance(shape_used, numbers.Integral)
+        isinstance(shape_used, numbers.Integral)
         and rows * devices - shape_used < tiling.block_q
     ):
         static_used = int(shape_used)
     if (rows * devices) % tiling.block_kv and not static_used:
         raise ValueError(
             f"a key tile of {tiling.block_kv} rows that does not divide"
-            f" {rows * devices} rows takes the dense walk (static_items, a"
-            " static live length that leaves no query tile of padding)"
+            f" {rows * devices} rows takes the dense walk (a static live length"
+            " that leaves no query tile of padding)"
         )
     # The dense walk's key tiles (fixed-max, online): kv_group of the tiling's.
     kv_group = tuple(int(group) for group in groups) if static_used else (1, 1)
@@ -2739,7 +2684,6 @@ def stack(
         cut_keys=cut_keys,
         split_items=split_items,
         epilogue_chunk=epilogue_chunk,
-        epilogue_chunk_peaks=epilogue_chunk_peaks,
         modulate_pieces=modulate_pieces,
         uniform_adaln=uniform_adaln,
         zero_ahead=zero_ahead,
@@ -2751,7 +2695,6 @@ def stack(
         kv_group=kv_group,
         static_used=static_used,
         prefetch_down=prefetch_down,
-        fixed_max=float(fixed_max),
     )
     # bulk_exchange: kv_mine, an output after the four; kv receive per (parity,
     # local head); phase B's send semaphore and every device's head order
@@ -2835,8 +2778,8 @@ def loop_structure(
     tiling: tl.Tiling,
     cut_kv_compute: int = 0,
 ) -> tuple[int, ...]:
-    """What ``stack``'s loops take from a static ``used`` (``static_items``
-    and ``narrow_tail`` on): the last real query tile and its
+    """What ``stack``'s loops take from a static ``used`` (``narrow_tail``
+    on): the last real query tile and its
     rows rounded up to 128, the last real key tile, whether ``used`` cuts it
     and its real and all-real sub-blocks of each softmax, and whether a query
     tile holds only padding; with ``stack``'s ``cut_kv_compute`` also the

@@ -40,9 +40,7 @@ class Tiling:
       split_q_tiles: Also allow query tiles that cross a device boundary at
         their middle (a multiple of 256 that divides all rows, whose half
         divides a device's rows), e.g. 3840 at 9600 rows a device: each
-        output tile then goes out as two halves. A device's rows may then be
-        a multiple of 16 that no 128-row tile divides, its query tiles
-        multiples of 128 with such halves (3,200 at 4,800 rows a device).
+        output tile then goes out as two halves.
       block_kv: Key rows per attention DMA step (see ``kv_divisor``).
       key_tile: Key rows per attention DMA step whatever the rows (a multiple
         of 16), in place of ``block_kv``'s divisor (0): ``stack``'s dense walk
@@ -54,11 +52,6 @@ class Tiling:
       n_chunk: Output columns per MXU call.
       chunk_rows: Rows per pass of the norm, SwiGLU and residual loops.
       epilogue_rows: Rows per pass of phase A's q/k norm and RoPE.
-      epilogue_chunk: Rows per pass of phase A's q/k norm and RoPE under the
-        epilogue_chunks lever (``op.stack_kwargs``), a multiple of 16 with a
-        shorter last pass; 0: ``op.EPILOGUE_CHUNK``.
-      epilogue_chunk_peaks: The same for the layers whose epilogue also takes
-        the q/k peaks (not proven by the norm weights); 0: as the others.
       stage_slots: Steps phase A's q, k, v sends may stay in flight.
       vmem_limit_bytes: Mosaic's scoped-VMEM ceiling for the call.
     """
@@ -75,8 +68,6 @@ class Tiling:
     n_chunk: int = 768
     chunk_rows: int = 128
     epilogue_rows: int = 64
-    epilogue_chunk: int = 0
-    epilogue_chunk_peaks: int = 0
     stage_slots: int = 16
     vmem_limit_bytes: int = 64 * 2**20
 
@@ -87,15 +78,12 @@ class Tiling:
         column tiles are lane dims (multiples of 128).
 
         Raises:
-          ValueError: If ``rows`` is not a multiple of 128 (of 16 with
-            ``split_q_tiles`` and a query tile that fits), or the model does
+          ValueError: If ``rows`` is not a multiple of 128, or the model does
             not split over ``devices``.
         """
-        off_lanes = rows % 128 != 0
         widths = (config.hidden, config.ffn)
         if (
-            rows % 16
-            or (off_lanes and not self.split_q_tiles)
+            rows % 128
             or any(width % 128 for width in widths)
             or self.key_tile % 16
             or config.heads % devices
@@ -104,32 +92,23 @@ class Tiling:
             or config.rope_dims > config.head_dim
         ):
             raise ValueError(
-                f"MiniMax H3 megakernel takes a multiple of 128 rows a device"
-                f" (of 16 with split_q_tiles), hidden and ffn widths of 128-lane"
-                f" multiples, 128 head dims, heads that split {devices} ways and"
-                f" a key tile of 16-row multiples; got {rows} rows, key tile"
-                f" {self.key_tile} and {config}"
+                f"MiniMax H3 megakernel takes a multiple of 128 rows a device,"
+                f" hidden and ffn widths of 128-lane multiples, 128 head dims,"
+                f" heads that split {devices} ways and a key tile of 16-row"
+                f" multiples; got {rows} rows, key tile {self.key_tile} and"
+                f" {config}"
             )
         qkv = divisor(rows, self.qkv_rows, 16)
         mlp = divisor(rows, self.mlp_rows, 16)
-        block_q = 0 if off_lanes else divisor(rows, self.block_q, 128)
+        block_q = divisor(rows, self.block_q, 128)
         if self.split_q_tiles:
-            # Off whole 128-row multiples a device, 128-row steps whose halves
-            # take whole 16-row tiles.
-            step = 128 if off_lanes else 256
+            # 256-row multiples whose halves are whole 128-row tiles.
             halves = [
                 b
-                for b in range(step, min(self.block_q, rows * devices) + 1, step)
-                if (rows * devices) % b == 0
-                and rows % (b // 2) == 0
-                and (b // 2) % 16 == 0
+                for b in range(256, min(self.block_q, rows * devices) + 1, 256)
+                if (rows * devices) % b == 0 and rows % (b // 2) == 0
             ]
             block_q = max([block_q] + halves)
-        if not block_q:
-            raise ValueError(
-                f"MiniMax H3 megakernel finds no query tile for {rows} rows a"
-                f" device on {devices} devices under {self.block_q} rows"
-            )
         return dataclasses.replace(
             self,
             qkv_rows=qkv,

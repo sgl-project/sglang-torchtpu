@@ -20,16 +20,18 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
+from sglang_tpu.multimodal_gen.h3_megakernel import layout
+
 if TYPE_CHECKING:
     from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
 
 # A token's AdaLN row is a one-hot of this many lanes times a table, so the
-# lookup is one exact bf16 matmul (reference.TABLE_LANES).
-TABLE_LANES = 128
-# Table rows are stored padded to a bf16 sublane tile (reference._TABLE_ROW_TILE).
-TABLE_ROW_TILE = 16
-# The packed weights in the kernel's operand order (kernel._WEIGHT_ORDER).
-WEIGHT_ORDER = ("norm1", "norm2", "q_norm", "k_norm", "wqkv", "wo", "w13", "w2")
+# lookup is one exact bf16 matmul; table rows are stored padded to a bf16
+# sublane tile; the packed weights in the kernel's operand order.
+TABLE_LANES = layout.TABLE_LANES
+TABLE_ROW_TILE = layout.TABLE_ROW_TILE
+WEIGHT_ORDER = layout.WEIGHT_ORDER
+
 _PROJECTIONS = ("wqkv", "wo", "w13", "w2")
 _NORMS = ("norm1", "norm2", "q_norm", "k_norm")
 
