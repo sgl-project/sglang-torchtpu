@@ -168,16 +168,19 @@ def _rank_coordination_worker(rank, store_path):
             assert not recall.holds_host_landing_pages()
             assert fixture.host.used == 16
 
-            # Push retirement cannot be suppressed by the shared idle gate:
-            # an ACK on one rank and pending native reads keep both pins alive.
+            # Push offer advancement and retirement cannot be suppressed by the
+            # shared idle gate: an accepted preflight offer transitions to
+            # VictimPush while idle, and an ACK on one rank plus pending native
+            # reads keep both pins alive until both ranks settle.
             fixture.host.capacity = 32
             scheduler.running_batch.is_empty = lambda: False
             step()
             assert push.has_pushes_in_flight()
+            scheduler.running_batch.is_empty = lambda: True
+            step()
             sent = fixture.mgr.send_victim_push.call_args.kwargs
             fixture.replies[sent["seq"]] = True if rank == 0 else None
             fixture.host.transfer.complete("sent")
-            scheduler.running_batch.is_empty = lambda: True
             step()
             assert push.has_pushes_in_flight()
             try:
@@ -195,10 +198,11 @@ def _rank_coordination_worker(rank, store_path):
             scheduler.running_batch.is_empty = lambda: False
             step()
             assert push.has_pushes_in_flight()
+            scheduler.running_batch.is_empty = lambda: True
+            step()
             sent = fixture.mgr.send_victim_push.call_args.kwargs
             fixture.replies[sent["seq"]] = True if rank == 1 else None
             fixture.host.transfer.complete("sent")
-            scheduler.running_batch.is_empty = lambda: True
             step()
             assert push.has_pushes_in_flight()
             fixture.replies[sent["seq"]] = True
@@ -820,8 +824,12 @@ class TestPushThenRecallBetweenTwoEngines(CustomTestCase):
         p.cache.evict(EvictParams(num_tokens=16))
         self.assertEqual(host_hit(p.cache, session), 16)
 
-        # Push: the prefill offers the pages, the decode reads and inserts
-        # them, and its answer makes the prefill's copy the next victim.
+        # Push: 2-phase preflight VictimOffer -> VictimOfferAck, then VictimPush.
+        self._prefill_step(prefill, [])
+        self._deliver(p, d)
+        for _ in range(decode_dram_victim_receiver._CADENCE):
+            self._decode_step(decode)
+        self._deliver(d, p)
         self._prefill_step(prefill, [])
         self._deliver(p, d)
         for _ in range(decode_dram_victim_receiver._CADENCE):
@@ -938,7 +946,13 @@ class TestHybridWindowTravelsWithTheBranch(TestPushThenRecallBetweenTwoEngines):
         p.mgr._prefill.decode_addr[1] = ("10.0.0.2", 5555)
         self._commit(prefill, pushed_req(room=1, tokens=session))
 
-        # Push: four full pages and the two window pages, each to its pool.
+        # Push: 2-phase preflight VictimOffer -> VictimOfferAck, then VictimPush
+        # (four full pages and the two window pages, each to its pool).
+        self._prefill_step(prefill, [])
+        self._deliver(p, d)
+        for _ in range(decode_dram_victim_receiver._CADENCE):
+            self._decode_step(decode)
+        self._deliver(d, p)
         self._prefill_step(prefill, [])
         self._deliver(p, d)
         (push,) = d.mgr.dram_offload_channel.received_pushes().values()
