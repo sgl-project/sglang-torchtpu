@@ -474,6 +474,22 @@ def stage_uuid(room: int, group: int) -> int:
     return _derived_uuid(stage_req_id(room, group))
 
 
+# The last page of the last-page pools, for a decode that keeps it in a ring
+# (pool_ring_engine), is a native transfer of its own next to the closing
+# transfer or stage group it belongs to: "ring:<req_id>", that transfer's ring
+# half in a TwinBook.
+RING_PREFIX = "ring:"
+RING_HALF = "ring"
+
+
+def ring_req_id(req_id: str) -> str:
+    return RING_PREFIX + req_id
+
+
+def ring_uuid(req_id: str) -> int:
+    return _derived_uuid(ring_req_id(req_id))
+
+
 def parse_req_id(rid: str) -> tuple[int, Any]:
     """(room, key) of a native transfer id: None for the closing transfer, an
     int for an early part, ("s", group) for a stage group."""
@@ -565,13 +581,13 @@ def part_destination_blocks(
     source_swa_count: int | None,
     only_tags: set[str] | None = None,
     last_page: bool = False,
-    ring_page: int | None = None,
 ) -> dict:
     """Destination pages of one transfer: full-attention pages [start, start +
     count) and, when source_swa_count is given, the window; only_tags limits
     it to the layers of one stage group. A last-page pool takes one page, and
-    only with ``last_page`` (a closing transfer): the last of those pages, or
-    ``ring_page`` when it is kept in a ring (its ``ring_pages``)."""
+    only with ``last_page`` (a closing transfer): the last of those pages. A
+    decode that keeps it in a ring instead has it in another engine
+    (pool_ring_engine.destination)."""
     tags, blocks, counts, skips = [], [], [], []
     for pool in pools:
         if only_tags is not None and pool["tag"] not in only_tags:
@@ -580,9 +596,7 @@ def part_destination_blocks(
             local = list(full)[start : start + count]
             if last_page and local:
                 tags.append(pool["tag"])
-                blocks.append(
-                    int(ring_page) if pool.get("ring_pages") else int(local[-1])
-                )
+                blocks.append(int(local[-1]))
                 counts.append(1)
                 skips.append(0)
             continue
@@ -608,7 +622,7 @@ def part_destination_blocks(
 
 
 def _new_transfer_state() -> dict:
-    """Decode-side state of one early part, stage group or window twin;
+    """Decode-side state of one early part, stage group, twin or ring half;
     armed_until is when a push of it can no longer land on this rank."""
     return dict(
         sources={},
