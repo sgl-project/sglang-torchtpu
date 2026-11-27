@@ -212,6 +212,53 @@ def check_levers(levers) -> None:
         )
 
 
+def check_structured(
+    config: ref.Config,
+    devices: int,
+    tiling: tl.Tiling = STACK_TILING,
+    levers=frozenset(),
+    overrides=(),
+) -> None:
+    """Runs ``kernel.check_options`` on the structured call at each of
+    ``devices``' ``STRUCTURED_SHAPES``, with its tiling (``call_tiling``, the
+    TILING ``overrides``) and options (``stack_kwargs``, ``levers``): a bound
+    that does not fit fails here, at registration, rather than at a
+    request's first call after the blocks were packed.
+
+    Raises:
+      ValueError: If a structured shape's tiling or options do not fit.
+    """
+    group = pack.tile_widths(config)["qkv_heads"]
+    checked = (
+        "cut_kv_compute",
+        "epilogue_chunk",
+        "epilogue_chunk_peaks",
+        "modulate_pieces",
+        "kv_group",
+        "step_tables",
+    )
+    for count, rows in sorted(STRUCTURED_SHAPES):
+        if count != devices:
+            continue
+        # Any nonzero structure: the call takes the structured tiling and levers.
+        structure = rows * devices
+        call = call_tiling(devices, rows, structure, tiling, overrides)
+        try:
+            options = stack_kwargs(
+                devices, structure, rows=rows, levers=levers, tiling=call, config=config
+            )
+            kernel.check_options(
+                config,
+                call,
+                rows,
+                devices,
+                group,
+                **{key: options[key] for key in checked if key in options},
+            )
+        except ValueError as error:
+            raise ValueError(f"{rows} rows a device: {error}") from error
+
+
 def stack_kwargs(
     devices: int,
     structure: int | None = None,
@@ -625,14 +672,16 @@ def build_stack_op(
     """
     # At registration (server start), before any call is traced.
     check_levers(levers)
+    levers = frozenset(levers) if structured else frozenset()
+    overrides = tuple(tiling_overrides) if structured else ()
+    if structured:
+        check_structured(config, devices, tiling, levers, overrides)
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
     if mesh is None:
         from torch_tpu._internal.pallas import get_pallas_mesh
 
         mesh = get_pallas_mesh((AXIS,), (devices,))
-    levers = frozenset(levers) if structured else frozenset()
-    overrides = tuple(tiling_overrides) if structured else ()
     vouched = vouch_margin is not None
     in_specs, out_specs = vouched_partition_specs() if vouched else partition_specs()
     return cpu_export_jax_op(

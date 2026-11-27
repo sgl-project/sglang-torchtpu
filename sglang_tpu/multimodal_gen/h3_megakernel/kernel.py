@@ -85,6 +85,9 @@ _BOUND_SLACK = 1.025
 # zero, at most 2^15.2 of them, move a row's sum and output by under
 # 2^-110.8 / 2^_SUM_LO = 2^-50.8 of the row's sum, far below f32 rounding.
 _SUM_LO, _SUM_HI = -60.0, 104.0
+# step_tables: a step's scalars and a head's owner and local index share an
+# int32 SMEM word, 8 bits each (``with_step_tables``).
+_STEP_FIELD = 256
 # The six AdaLN tables of a block, in the checkpoint's chunk order.
 _SHIFT_MSA, _SCALE_MSA, _GATE_MSA, _SHIFT_MLP, _SCALE_MLP, _GATE_MLP = range(6)
 _CONTRACT_LAST = (((1,), (1,)), ((), ()))  # a @ b.T
@@ -2331,6 +2334,77 @@ def uniform_row_tiles(onehot: jax.Array, tile: int) -> jax.Array:
     return (bits == bits[:, :1]).all(axis=(1, 2)).astype(jnp.int32)
 
 
+def check_options(
+    config: ref.Config,
+    tiling: tl.Tiling,
+    rows: int,
+    devices: int,
+    group: int,
+    *,
+    cut_kv_compute: int = 0,
+    epilogue_chunk: int = 0,
+    epilogue_chunk_peaks: int = 0,
+    modulate_pieces: int = 0,
+    kv_group: int | tuple[int, int] = 1,
+    step_tables: bool = False,
+) -> tuple[tl.Tiling, tuple[int, int]]:
+    """``stack``'s checks of a call's static options at ``rows`` a device on
+    ``devices``, ``group`` heads a QKV tile: the tiling fitted to the rows
+    (``tl.Tiling.fit``) and the (fixed-max, online) key groups.
+    ``op.check_structured`` runs them when the op is registered, before any
+    weight is packed.
+
+    Raises:
+      ValueError: If the tiling does not fit the rows or an option is out of
+        range (see ``stack``).
+    """
+    if any(
+        value < 0 or value % 16
+        for value in (cut_kv_compute, epilogue_chunk, epilogue_chunk_peaks)
+    ):
+        raise ValueError(
+            "cut_kv_compute, epilogue_chunk and epilogue_chunk_peaks take"
+            f" multiples of 16 rows; got {cut_kv_compute}, {epilogue_chunk} and"
+            f" {epilogue_chunk_peaks}"
+        )
+    groups = (kv_group,) * 2 if isinstance(kv_group, numbers.Integral) else kv_group
+    if len(groups) != 2 or any(
+        not isinstance(group_, numbers.Integral) or group_ < 1 for group_ in groups
+    ):
+        raise ValueError(
+            f"kv_group takes a whole number >= 1 or a pair of them; got {kv_group}"
+        )
+    tiling = tiling.fit(config, rows, devices)
+    chunks = tiling.qkv_rows // tiling.chunk_rows
+    if modulate_pieces < 0 or (
+        modulate_pieces
+        and (modulate_pieces > config.heads // group or chunks % modulate_pieces)
+    ):
+        raise ValueError(
+            f"modulate_pieces takes a divisor of the row tile's {chunks} chunks"
+            f" up to its {config.heads // group} head groups; got"
+            f" {modulate_pieces}"
+        )
+    if step_tables:
+        # One field each: a step's row tile, head groups and staging slot; a
+        # head's owner and its local index there.
+        fields = (
+            rows // tiling.qkv_rows,
+            config.heads // group,
+            tiling.stage_slots,
+            devices,
+            config.heads // devices,
+        )
+        if max(fields) > _STEP_FIELD:
+            raise ValueError(
+                f"step_tables packs each step's row tile, head group and staging"
+                f" slot and each head's owner into {_STEP_FIELD}-value fields; got"
+                f" {fields[0]} row tiles, {fields[1]} head groups, {fields[2]}"
+                f" staging slots, {fields[3]} devices and {fields[4]} heads a device"
+            )
+    return tiling, tuple(int(group_) for group_ in groups)
+
+
 def stack(
     x: jax.Array,
     weights: Mapping[str, jax.Array],
@@ -2490,7 +2564,9 @@ def stack(
         slot) and each head's owner and local index come from SMEM tables
         filled once a call instead of integer divisions every step, whose
         chains lengthen the scalar blocks around each step's matmul (the
-        MXUs idle there). The same steps, the same bits.
+        MXUs idle there). The same steps, the same bits. At most 256 row
+        tiles, head groups, staging slots, devices and heads a device (each
+        an 8-bit field).
       slab_modulate: With uniform_adaln, phase C's uniform tiles modulate the
         MLP input as phase A's modulate does (``modulate_slabs``: each
         row's rms factor, then 256-lane slabs) instead of whole rows a chunk,
@@ -2523,24 +2599,22 @@ def stack(
       ValueError: If the shapes do not tile (see ``tl.Tiling.fit``) or an
         option is out of range.
     """
-    if any(
-        value < 0 or value % 16
-        for value in (cut_kv_compute, epilogue_chunk, epilogue_chunk_peaks)
-    ):
-        raise ValueError(
-            "cut_kv_compute, epilogue_chunk and epilogue_chunk_peaks take"
-            f" multiples of 16 rows; got {cut_kv_compute}, {epilogue_chunk} and"
-            f" {epilogue_chunk_peaks}"
-        )
-    groups = (kv_group,) * 2 if isinstance(kv_group, numbers.Integral) else kv_group
-    if len(groups) != 2 or any(
-        not isinstance(group, numbers.Integral) or group < 1 for group in groups
-    ):
-        raise ValueError(
-            f"kv_group takes a whole number >= 1 or a pair of them; got {kv_group}"
-        )
     devices = lax.axis_size(axis) if axis is not None else 1
     rows = x.shape[0]
+    group = weights["wqkv"].shape[-1] // (3 * config.head_dim)
+    tiling, groups = check_options(
+        config,
+        tiling,
+        rows,
+        devices,
+        group,
+        cut_kv_compute=cut_kv_compute,
+        epilogue_chunk=epilogue_chunk,
+        epilogue_chunk_peaks=epilogue_chunk_peaks,
+        modulate_pieces=modulate_pieces,
+        kv_group=kv_group,
+        step_tables=step_tables,
+    )
     layers = weights["wqkv"].shape[0]
     if tables.shape[0] != layers or (
         isinstance(used, numbers.Integral) and not 0 < used <= rows * devices
@@ -2549,18 +2623,6 @@ def stack(
             f"MiniMax H3 megakernel takes tables for its {layers} layers and"
             f" 0 < used <= {rows * devices} rows; got {tables.shape[0]} and"
             f" {used}"
-        )
-    tiling = tiling.fit(config, rows, devices)
-    group = weights["wqkv"].shape[-1] // (3 * config.head_dim)
-    chunks = tiling.qkv_rows // tiling.chunk_rows
-    if modulate_pieces < 0 or (
-        modulate_pieces
-        and (modulate_pieces > config.heads // group or chunks % modulate_pieces)
-    ):
-        raise ValueError(
-            f"modulate_pieces takes a divisor of the row tile's {chunks} chunks"
-            f" up to its {config.heads // group} head groups; got"
-            f" {modulate_pieces}"
         )
     if tables.shape[2] > TABLE_LANES:
         raise ValueError(f"{tables.shape[2]} AdaLN rows exceed {TABLE_LANES}")

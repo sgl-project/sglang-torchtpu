@@ -502,6 +502,67 @@ class TestTiling(CustomTestCase):
                 self.assertEqual(got, want)
                 self.assertGreaterEqual(rows * devices, 37757)
 
+    @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
+    def test_registration_checks_every_structured_shape(self):
+        # op.build_stack_op checks each structured shape's call before the
+        # hook packs any weight: the serving recipes' levers and tiling bounds
+        # at 4, 2 and 1 chips (8, 4 and 2 devices) pass, and so does every
+        # lever the hook reads (but wide_kv_online, exclusive with wide_kv)
+        # with the bounds the PR documents (a 4,864-row query tile at 4 chips,
+        # 160-row epilogue passes at 2 and 1).
+        from sglang_tpu.multimodal_gen.h3_megakernel import op
+
+        config = ref.Config()
+        common = {"lean_cut", "split_items", "modulate_pieces", "uniform_adaln"}
+        common |= {"zero_ahead", "mask_scores"}
+        recipes = (
+            (8, common | {"wide_kv", "epilogue_chunks"}, "", "block_q=4864"),
+            (
+                4,
+                common | {"wide_kv_online", "prefetch_down"},
+                "block_q=3840+split_q_tiles=1",
+                "block_q=3840+split_q_tiles=1+epilogue_rows=160",
+            ),
+            (
+                2,
+                common | {"wide_kv_online"},
+                "key_tile=0+block_q=3840",
+                "key_tile=0+block_q=3840+epilogue_rows=160",
+            ),
+        )
+        every = set(op.LEVER_SHAPES) - {"wide_kv_online"}
+        for devices, levers, bounds, documented in recipes:
+            with self.subTest(devices=devices):
+                served = op.parse_tiling(bounds)
+                op.check_structured(config, devices, levers=levers, overrides=served)
+                op.check_structured(
+                    config, devices, levers=every, overrides=op.parse_tiling(documented)
+                )
+        # 64-row phase A tiles at 2 x 19,200 rows: 300 row tiles, past the step
+        # tables' 8-bit fields. Refused at registration, before the export.
+        tiny = op.parse_tiling("qkv_rows=64")
+        with self.assertRaisesRegex(ValueError, "19200 rows a device: step_tables"):
+            op.check_structured(config, 2, levers={"step_tables"}, overrides=tiny)
+        op.check_structured(config, 2, overrides=tiny)
+        with self.assertRaisesRegex(ValueError, "step_tables packs"):
+            op.build_stack_op(
+                config,
+                2,
+                structured=True,
+                levers={"step_tables"},
+                tiling_overrides=tiny,
+            )
+        # An epilogue chunk off 16-row multiples, a key tile off them.
+        with self.assertRaisesRegex(ValueError, "multiples of 16 rows"):
+            op.check_structured(
+                config,
+                8,
+                levers={"epilogue_chunks"},
+                overrides=op.parse_tiling("epilogue_chunk=40"),
+            )
+        with self.assertRaisesRegex(ValueError, "key tile 24"):
+            op.check_structured(config, 4, overrides=op.parse_tiling("key_tile=24"))
+
     def test_query_tiles_across_devices_off_128_rows(self):
         # split_q_tiles at 4,800 rows a device (no 128-row tile divides it):
         # 3,200-row query tiles, halves on 1,600-row (16-row) boundaries, the
@@ -729,11 +790,14 @@ class TestStackInterpretMultiDevice(CustomTestCase):
 # ----------------------------------------------------- static loop structure
 
 
-def _kernel_arguments(used, *, traced=True, structure=None, rows=512, **options):
+def _kernel_arguments(
+    used, *, traced=True, structure=None, rows=512, tiling=None, **options
+):
     """The static arguments ``stack`` hands its kernel on one device for a
     live length ``used``, traced (shaped by ``structure``) or a Python int,
-    with ``options`` (more ``stack`` arguments). ``pallas_call`` is stubbed:
-    nothing is lowered or run."""
+    with ``options`` (more ``stack`` arguments) and ``tiling`` (default
+    ``_STRUCTURE_TILING``). ``pallas_call`` is stubbed: nothing is lowered or
+    run."""
     config = dataclasses.replace(_CONFIG, layers=2)
     weights = _weights(config, (0.3, 1.5))
     fixture = _request(config, rows)
@@ -756,7 +820,7 @@ def _kernel_arguments(used, *, traced=True, structure=None, rows=512, **options)
             fixture["sin"],
             live[0] if traced else used,
             config=config,
-            tiling=_STRUCTURE_TILING,
+            tiling=tiling or _STRUCTURE_TILING,
             narrow_tail=True,
             **_LOSSLESS,
             **extra,
@@ -1104,6 +1168,23 @@ class TestKernelLevers(CustomTestCase):
         self.assertFalse(raced)
         self.assertTrue(_same_bits(got, adaln))
         self.assertTrue(_same_bits(adaln, base))
+
+    def test_step_tables_refuse_fields_past_eight_bits(self):
+        # step_tables packs each step's row tile, head group and staging slot
+        # into 8-bit fields of one word: 256 phase A tiles of 16 rows fit
+        # (4,096 rows), 264 (4,224 rows) would carry into the head group
+        # field, so stack refuses the call; without step_tables it runs.
+        tiling = dataclasses.replace(_STRUCTURE_TILING, qkv_rows=16)
+        fitted, groups = mk.check_options(_CONFIG, tiling, 4096, 1, 2, step_tables=True)
+        self.assertEqual((4096 // fitted.qkv_rows, groups), (256, (1, 1)))
+        with self.assertRaisesRegex(ValueError, "264 row tiles"):
+            mk.check_options(_CONFIG, tiling, 4224, 1, 2, step_tables=True)
+        mk.check_options(_CONFIG, tiling, 4224, 1, 2)
+        with self.assertRaisesRegex(ValueError, "step_tables packs"):
+            _kernel_arguments(4000, rows=4224, tiling=tiling, step_tables=True)
+        self.assertEqual(
+            _kernel_arguments(4000, rows=4224, tiling=tiling)["kv_group"], (1, 1)
+        )
 
     def test_key_groups_change_no_bit(self):
         # 256-key tiles of four fixed-max and eight online sub-blocks, walked
