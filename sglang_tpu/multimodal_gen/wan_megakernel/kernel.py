@@ -698,7 +698,7 @@ def _kernel(
         )
 
     # ------------------------------------------------------------ phase B
-    def phase_b(layer, parity):
+    def phase_b(parity):
         BQ, BKV, SUB = tiling.block_q, tiling.block_kv, tiling.sub_kv
         q_tiles = S // BQ
         full_tiles = valid // BKV  # key tiles of real rows only
@@ -1517,7 +1517,7 @@ def _kernel(
         with scope("A"):
             phase_a(layer, parity)
         with scope("B"):
-            phase_b(layer, parity)
+            phase_b(parity)
         with scope("C"):
             phase_c(layer, parity)
         return carry

@@ -46,7 +46,7 @@ def _cols(w: torch.Tensor, t: int) -> torch.Tensor:
 
 
 def _layer_tensors(
-    blk: nn.Module, cfg: ref.Config, t: int, order: torch.Tensor, down_cols: int
+    blk: nn.Module, t: int, order: torch.Tensor, down_cols: int
 ) -> dict[str, torch.Tensor]:
     """One block's kernel arrays (views where possible), from its parameters; the
     vectors in ``kernel._VEC_ORDER``."""
@@ -140,7 +140,7 @@ def pack_blocks(
             b.to("cpu")
         _sync(device)
     host_order = _qk_order(cfg, blocks[0].to_q.weight.device)
-    first = _layer_tensors(blocks[0], cfg, cols, host_order, down_cols)
+    first = _layer_tensors(blocks[0], cols, host_order, down_cols)
     packed = {
         name: torch.empty(
             (len(blocks), *t.shape),
@@ -153,7 +153,7 @@ def pack_blocks(
         if i == 0:
             layer = first
         else:
-            layer = _layer_tensors(b, cfg, cols, host_order, down_cols)
+            layer = _layer_tensors(b, cols, host_order, down_cols)
         for name, t in layer.items():
             packed[name][i].copy_(t.contiguous().to(packed[name].dtype))
         del layer

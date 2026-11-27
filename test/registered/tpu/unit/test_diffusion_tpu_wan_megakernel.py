@@ -33,7 +33,7 @@ from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase, is_in_ci
 
 register_tpu_ci(
-    est_time=240,
+    est_time=900,
     suite="nightly-tpu-4-v7",
     nightly=True,
     labels=["singlehost", "diffusion"],
@@ -728,8 +728,11 @@ class TestKernelInterpret(CustomTestCase):
         self._run(qk_scale=3.0)
 
     def test_no_padding(self):
-        """Every row real: no key tile holds padding."""
-        self._run(valid_pad=0)
+        """Every row real: no key tile holds padding. Both DMA orders: eagerly,
+        a copy started past the last key tile and never waited is left at exit."""
+        for dma in ("on_wait", "eager"):
+            with self.subTest(dma=dma):
+                self._run(valid_pad=0, dma=dma)
 
     def test_padding_rows_do_not_reach_real_rows(self):
         """The real rows' output is the same bits whatever the padding rows hold
@@ -1262,9 +1265,10 @@ class TestKernelInterpretMultiDevice(CustomTestCase):
 
     def test_four_devices_match_one_device(self):
         """Ulysses 4 (8 heads, two a device: every owner but one parks a head in
-        ``kv_mine``, a slot a peer, for phase B): the one-device output of the same
+        ``kv_mine``, a slot a peer, for phase B), every row real (two full key
+        tiles, so the order of the sums shows): the one-device output of the same
         rows bit for bit."""
-        case = dict(layers=1, devices=4, heads=8, rows=128, text_len=64)
+        case = dict(layers=1, devices=4, heads=8, rows=128, text_len=64, valid_pad=0)
         four, one = _on_devices(
             4,
             [
