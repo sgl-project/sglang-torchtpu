@@ -22,14 +22,15 @@ projection with a gated residual, then the same norm and modulation
 around a SwiGLU MLP with a second gated residual. Each token reads its own
 AdaLN row: its timestep's, for its modality (video, text, audio).
 
-``reference_stack`` computes it rounding where ``minimax_h3_megakernel``
-rounds; ``pack_weights``, ``adaln_tables``, ``table_onehot`` and
-``rope_tables`` turn the checkpoint and a request into both's operands.
+``reference_stack`` computes it rounding where ``kernel.stack`` rounds;
+``pack_weights``, ``adaln_tables``, ``table_onehot`` and ``rope_tables`` turn
+the checkpoint and a request into both's operands.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -37,14 +38,16 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from sglang_tpu.multimodal_gen.h3_megakernel import layout
+
 _F32 = jnp.float32
 _BF16 = jnp.bfloat16
-# A token's AdaLN row is a one-hot of this many lanes times a table, so
+# A token's AdaLN row is a one-hot of TABLE_LANES lanes times a table, so
 # the lookup is one exact bf16 matmul; more rows than this cannot occur
-# (3 modalities x the unique timesteps of one forward).
-TABLE_LANES = 128
-# Table rows are stored padded to a bf16 sublane tile.
-_TABLE_ROW_TILE = 16
+# (3 modalities x the unique timesteps of one forward). Table rows are
+# stored padded to a bf16 sublane tile.
+TABLE_LANES = layout.TABLE_LANES
+_TABLE_ROW_TILE = layout.TABLE_ROW_TILE
 NUM_TABLES = 6
 
 
@@ -259,27 +262,33 @@ def _rotate(x: jax.Array, rope_dims: int) -> jax.Array:
     return jnp.where(lane < half, -ahead, jnp.where(lane < rope_dims, behind, 0.0))
 
 
+# The fixed-max softmax's offset: ``exp2(s - FIXED_M)`` (kernel._FIXED_M).
+FIXED_M = 17.0
+
+
 def dense_attention(
     q: jax.Array,
     k: jax.Array,
     v: jax.Array,
     used: int | jax.Array,
-    visible: jax.Array | None = None,
+    fixed: jax.Array | None = None,
 ) -> jax.Array:
     """``[T, heads, D]`` bf16 attention: real rows see real rows, padding pads.
 
-    The probabilities round to bf16 before ``P V`` and the sum stays f32, as
-    a flash kernel computes them. ``visible``: ``[T, T]`` or per head
-    ``[heads, T, T]`` bool, which keys each row may see besides.
+    ``q`` carries the softmax scale (scores come out in log2 units, as the
+    kernel's). The probabilities round to bf16 before ``P V`` and the sum
+    stays f32, as the kernel computes them: ``exp2(s - 17)`` for the heads
+    ``fixed`` (``[heads]`` bool) marks, the kernel's fixed-max softmax, and
+    ``exp2(s - row max)`` for the others.
     """
     scores = jnp.einsum("qgd,kgd->gqk", q, k, preferred_element_type=_F32)
-    scores *= q.shape[-1] ** -0.5
     padding = jnp.arange(q.shape[0]) >= used
     same = (padding[:, None] == padding[None, :])[None]
-    if visible is not None:
-        same = same & (visible if visible.ndim == 3 else visible[None])
     scores = jnp.where(same, scores, -jnp.inf)
-    probs = jnp.exp(scores - scores.max(axis=-1, keepdims=True))
+    offset = scores.max(axis=-1, keepdims=True)
+    if fixed is not None:
+        offset = jnp.where(jnp.asarray(fixed)[:, None, None], FIXED_M, offset)
+    probs = jnp.exp2(scores - offset)
     out = jnp.einsum(
         "gqk,kgd->qgd", probs.astype(_BF16), v, preferred_element_type=_F32
     )
@@ -296,6 +305,7 @@ def reference_layer(
     used: int | jax.Array,
     config: Config,
     attend: Callable[..., jax.Array] | None = None,
+    fixed: jax.Array | None = None,
 ) -> jax.Array:
     """One block on every row, in XLA, rounding where the kernel rounds.
 
@@ -312,8 +322,10 @@ def reference_layer(
       used: Rows before the padding; real rows attend real rows, padding
         rows attend padding rows.
       config: The stack's hyper-parameters.
-      attend: ``(q, k, v) -> out``, each ``[T, heads, D]`` bf16; None is
-        ``dense_attention`` over ``used``.
+      attend: ``(q, k, v) -> out``, each ``[T, heads, D]`` bf16 (q with the
+        softmax scale); None is ``dense_attention`` over ``used``.
+      fixed: ``[heads]`` bool, the heads whose softmax runs at a fixed max
+        (``dense_attention``).
 
     Returns:
       ``[T, H]`` bf16.
@@ -341,7 +353,7 @@ def reference_layer(
     q, k, v = qkv[..., :dim], qkv[..., dim : 2 * dim], qkv[..., 2 * dim :]
 
     def norm_rope(value, weight):
-        normed = rms(value.astype(_F32), config.qk_eps) * weight.astype(_F32)
+        normed = rms(value.astype(_F32), config.qk_eps) * weight
         normed = round_bf16(normed)
         rope = (
             normed * cos.astype(_F32)[:, None]
@@ -349,10 +361,13 @@ def reference_layer(
         )
         return rope.astype(_BF16)
 
-    q = norm_rope(q, layer["q_norm"])
-    k = norm_rope(k, layer["k_norm"])
+    # q carries the softmax scale, folded into its norm weight before its
+    # roundings, so scores come out in log2 units, as the kernel's.
+    scale = math.log2(math.e) / math.sqrt(dim)
+    q = norm_rope(q, layer["q_norm"].astype(_F32) * scale)
+    k = norm_rope(k, layer["k_norm"].astype(_F32))
     if attend is None:
-        attn = dense_attention(q, k, v, used)
+        attn = dense_attention(q, k, v, used, fixed)
     else:
         attn = attend(q, k, v)
     attn = attn.reshape(tokens, heads * dim)
@@ -387,11 +402,26 @@ def reference_stack(
     used: int | jax.Array,
     config: Config,
     attend: Callable[..., jax.Array] | None = None,
+    fixed: jax.Array | None = None,
 ) -> jax.Array:
-    """Every block of ``weights`` in turn; ``stack``'s math in XLA."""
+    """Every block of ``weights`` in turn; ``stack``'s math in XLA.
+
+    ``fixed``: ``[L, heads]`` bool, the heads whose softmax runs at a fixed
+    max (``kernel.stack``'s: the layers the norm weights prove and its
+    ``fixed_heads``); None: none.
+    """
     for index in range(weights["wqkv"].shape[0]):
         layer = {name: value[index] for name, value in weights.items()}
         x = reference_layer(
-            x, layer, tables[index], onehot, cos, sin, used, config, attend
+            x,
+            layer,
+            tables[index],
+            onehot,
+            cos,
+            sin,
+            used,
+            config,
+            attend,
+            None if fixed is None else fixed[index],
         )
     return x
