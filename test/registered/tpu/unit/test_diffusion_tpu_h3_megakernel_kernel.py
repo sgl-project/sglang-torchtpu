@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests for the vendored MiniMax-H3 megakernel
-(sglang_tpu.multimodal_gen.h3_megakernel: kernel, reference, tiling).
+"""CPU tests for the MiniMax-H3 megakernel
+(sglang_tpu.multimodal_gen.h3_megakernel: kernel, reference, tiling, op).
 
 The kernel runs in Pallas TPU interpret mode, which simulates its DMAs,
 semaphores and remote copies, against ``reference`` at a small size, in the
 configuration the sglang hook calls: a traced live length, the fixed-max
 softmax only on the layers the norm weights prove, bf16. Multi-device cases run
-in a fresh process with 2 or 4 CPU devices and the race detector; libtpu's
-compile-only client checks that Mosaic lowers it for v7x at H3's widths.
-Skipped where JAX is unavailable.
+in a fresh process with 2, 4 or 8 CPU devices and the race detector; libtpu's
+compile-only client compiles every served configuration for v7x at H3's
+widths, from op's own tables. Outside CI, skipped where JAX or libtpu is
+unavailable; in CI (SGLANG_IS_IN_CI) a missing one fails.
 """
 
 import dataclasses
@@ -17,6 +18,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import types
 import unittest
 from unittest.mock import patch
 
@@ -28,7 +30,7 @@ os.environ.setdefault("JAX_PLATFORMS", "cpu")
 import numpy as np
 
 from sglang.test.ci.ci_register import register_tpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, is_in_ci
 
 register_tpu_ci(
     est_time=1000,
@@ -53,6 +55,8 @@ try:
 
     _HAS_JAX = True
 except ImportError:  # pragma: no cover - depends on JAX availability
+    if is_in_ci():
+        raise
     _HAS_JAX = False
 
 if _HAS_JAX:
@@ -94,12 +98,16 @@ if _HAS_JAX:
     _STRUCTURE_TILING = dataclasses.replace(
         _TILING, block_q=256, block_kv_compute_online=16
     )
-# Relative L2 and max errors a correct kernel stays under: bf16 rounding of a
-# few layers, while a swapped weight or a stale buffer is ~10x more.
-_L2, _MAX = 5e-3, 2e-2
+# Relative L2 and max errors a correct kernel stays under. The reference
+# rounds where the kernel rounds (q with the softmax scale, the fixed-max
+# offset), so what is left is the online softmax's running max and the
+# accumulation order: 1.3-1.6e-3 L2 with one online layer of 4 heads, 2.5e-3
+# of 8 heads; a padding key leaked into the fixed-max layer alone gives
+# 5.2e-3, a swapped weight or a stale buffer ~10x.
+_L2, _MAX = 3.5e-3, 1e-2
 # What the sglang hook passes besides the operands: the kernel derives the
 # fixed-max layers from the norm weights (nothing vouched), no peaks.
-_LOSSLESS = dict(fixed=None, fixed_heads=None, return_peaks=False)
+_LOSSLESS = dict(fixed_heads=None, return_peaks=False)
 # The released FL2VA transformer/config.json.
 _RELEASED = {
     "hidden_size": 5376,
@@ -110,6 +118,56 @@ _RELEASED = {
     "rope_inv_freq_len": 16,
     "norm_eps": 1e-05,
     "qk_norm_eps": 1e-05,
+}
+
+
+# The six served cells (the verification jobs' server environments): per
+# chip count (g4 / g2 / g1: 8, 4 and 2 devices) the base options and the
+# adopted ones; devices, rows a device, the structured calls' levers and
+# tiling bounds. Every cell runs the vouched, structured op.
+_COMMON_LEVERS = frozenset(
+    {
+        "lean_cut",
+        "split_items",
+        "modulate_pieces",
+        "uniform_adaln",
+        "zero_ahead",
+        "mask_scores",
+    }
+)
+_ADOPTED_LEVERS = frozenset({"sum_vouch", "cast_first", "step_tables", "slab_modulate"})
+_CELLS = {
+    ("g4", "base"): (8, 4864, _COMMON_LEVERS | {"wide_kv", "epilogue_chunks"}, ""),
+    ("g2", "base"): (
+        4,
+        9600,
+        _COMMON_LEVERS | {"wide_kv_online", "prefetch_down"},
+        "block_q=3840+split_q_tiles=1",
+    ),
+    ("g1", "base"): (
+        2,
+        19200,
+        _COMMON_LEVERS | {"wide_kv_online"},
+        "key_tile=0+block_q=3840",
+    ),
+    ("g4", "adopted"): (
+        8,
+        4864,
+        _COMMON_LEVERS | {"epilogue_chunks"} | _ADOPTED_LEVERS,
+        "block_q=4864+block_kv_compute=1024+block_kv_compute_online=512",
+    ),
+    ("g2", "adopted"): (
+        4,
+        9600,
+        _COMMON_LEVERS | {"wide_kv_online", "prefetch_down"} | _ADOPTED_LEVERS,
+        "block_q=3840+split_q_tiles=1+epilogue_rows=160",
+    ),
+    ("g1", "adopted"): (
+        2,
+        19200,
+        _COMMON_LEVERS | {"wide_kv_online"} | _ADOPTED_LEVERS,
+        "key_tile=0+block_q=3840+epilogue_rows=160",
+    ),
 }
 
 
@@ -218,6 +276,8 @@ def _run(
     norm_scale=None,
     tiling=None,
     fixture_rows=None,
+    pad_seed=None,
+    weights=None,
     **kwargs,
 ):
     """The kernel on ``sp`` devices of ``rows`` rows, as the hook calls it.
@@ -229,6 +289,9 @@ def _run(
       races: Run the interpreter's race detector, with eager DMAs.
       fixture_rows: Cut the operands from a request of this many rows (the
         same real rows at another row count).
+      pad_seed: Replace the padding rows of ``x`` (rows ``used`` on) with
+        other finite values drawn from this seed; the real rows unchanged.
+      weights: Packed weights in place of ``_weights(config, norm_scale)``.
       kwargs: More ``stack`` arguments, over ``_LOSSLESS``.
 
     Returns:
@@ -238,9 +301,15 @@ def _run(
     total = rows * sp
     used = total - 37 if used is None else used
     config = dataclasses.replace(_CONFIG, layers=layers, heads=heads or _CONFIG.heads)
-    weights = _weights(config, norm_scale)
+    if weights is None:
+        weights = _weights(config, norm_scale)
     fixture = _request(config, max(total, fixture_rows or 0))
     operands = [fixture[name][:total] for name in ("x", "onehot", "cos", "sin")]
+    if pad_seed is not None:
+        other = np.random.default_rng(pad_seed).standard_normal(
+            (total - used, config.hidden)
+        )
+        operands[0] = operands[0].at[used:].set(jnp.asarray(other, jnp.bfloat16))
     interpret = pltpu.InterpretParams(
         detect_races=races, dma_execution_mode="eager" if races else "on_wait"
     )
@@ -275,9 +344,26 @@ def _run(
     )(*operands, weights, fixture["tables"], jnp.asarray([used], jnp.int32))
     got = np.asarray(got)
     want = ref.reference_stack(
-        *operands[:1], weights, fixture["tables"], *operands[1:], used, config
+        *operands[:1],
+        weights,
+        fixture["tables"],
+        *operands[1:],
+        used,
+        config,
+        fixed=_fixed_heads(weights, config, options.get("fixed_heads")),
     )
     return got, np.asarray(want, np.float32)[:used], _races_found()
+
+
+def _fixed_heads(weights, config, tried=None):
+    """``[L, heads]`` bool: the heads ``stack`` runs at a fixed max, every head
+    of the layers the norm weights prove and ``tried`` (its ``fixed_heads``),
+    for the reference to round alike."""
+    proof = bounds.fixed_max_layers(weights["q_norm"], weights["k_norm"])
+    fixed = proof.heads(config.heads)
+    if tried is not None:
+        fixed = fixed | np.asarray(tried, bool)
+    return jnp.asarray(fixed)
 
 
 def _races_found():
@@ -311,6 +397,7 @@ def _in_fresh_process(devices, code, timeout):
             ci.register_tpu_ci = lambda *a, **k: None
             tu = types.ModuleType("sglang.test.test_utils")
             tu.CustomTestCase = unittest.TestCase
+            tu.is_in_ci = lambda: False
             sys.modules["sglang.test.ci.ci_register"] = ci
             sys.modules["sglang.test.test_utils"] = tu
         import json, jax
@@ -345,21 +432,37 @@ class TestReference(CustomTestCase):
     """The reference and its operands are H3's block on the checkpoint."""
 
     @unittest.skipUnless(_HAS_TORCH, "needs torch")
-    def test_reference_is_the_checkpoint_block(self):
+    def test_reference_is_sglangs_block(self):
+        # sglang's own MiniMaxH3DiTBlock (eager, SDPA attention) holding the
+        # checkpoint-layout weights, against the reference on the packed ones:
+        # the reference's math, its operand layout (pack_weights, rope_tables,
+        # table_onehot) and its rounding are sglang's block. Both take the
+        # same AdaLN rows (the block's adaln_params). Two blocks, 91 live rows
+        # of 128 (the padding attends itself only), bf16 both ways.
+        sglang = _sglang_dit()
+        dit = sglang["dit"]
         layers = _blocks(_CONFIG)
         weights = ref.pack_weights(layers, _CONFIG, **_PACK)
         tokens, used = 128, 91
         fixture = _request(_CONFIG, tokens)
-        want = torch.tensor(np.asarray(fixture["x"], np.float32)).bfloat16()
         rows = torch.tensor(fixture["rows"])
-        # MiniMaxH3Rope + _rope_cos_sin_cache: [S, 96] cos | sin halves.
         angles = torch.tensor(fixture["positions"])[:, :, None] * torch.tensor(
             fixture["inv_freq"], dtype=torch.float32
         )
-        half = angles.reshape(tokens, -1)
-        cache = torch.cat((half.cos(), half.sin()), dim=-1).bfloat16()
+        angles = angles.reshape(tokens, -1)
+        cache = dit._rope_cos_sin_cache(
+            torch.cat((angles, angles), dim=-1), dtype=torch.bfloat16
+        )
+        kwargs = dict(
+            combined_indices=rows,
+            rope_cache=(cache, torch.arange(tokens)),
+            cu_seqlens=torch.tensor([0, used, tokens], dtype=torch.int32),
+            cu_seqlens_host=(0, used, tokens),
+            max_seqlen=used,
+        )
         x = fixture["x"]
-        for index, block in enumerate(layers):
+        want = torch.tensor(np.asarray(fixture["x"], np.float32)).bfloat16()
+        for index, layer_weights in enumerate(layers):
             layer = {name: value[index] for name, value in weights.items()}
             tables = fixture["tables"][index]
             x = ref.reference_layer(
@@ -372,11 +475,13 @@ class TestReference(CustomTestCase):
                 used,
                 _CONFIG,
             )
-            params = [
+            block = _sglang_block(sglang, layer_weights, index)
+            params = tuple(
                 torch.tensor(np.asarray(tables[k], np.float32)).bfloat16()
                 for k in range(6)
-            ]
-            want = _torch_block(want, block, params, rows, cache, used, _CONFIG)
+            )
+            with torch.no_grad():
+                want = block(want, adaln_input=None, adaln_params=params, **kwargs)
         got = np.asarray(x, np.float32)[:used]
         self.assertLess(_relative_error(got, want.float().numpy()[:used]), 1.5e-2)
 
@@ -473,75 +578,117 @@ class TestTiling(CustomTestCase):
         self.assertEqual(tl.kv_divisor(16 * 2047, 2560), 1424)
         self.assertEqual(tl.kv_divisor(256 * 292, 2560), 2336)
 
-    def test_1344x768x124_rows_a_core(self):
-        # 1344x768, 124 frames: 37,746-37,757 rows. The tiling the hook runs
-        # (the padding bounds plus the tuned mlp_rows and chunk_rows) at
-        # the per-core row counts it pads to; 18,944 at 2 cores (the kernel's
-        # padded_rows) takes 512-row query tiles.
-        tiling = tl.Tiling(
-            sub_rows=640,
-            stage_slots=24,
-            block_kv_compute_online=1024,
-            mlp_rows=640,
-            chunk_rows=80,
-        )
-        for devices, rows, want in (
-            (8, 4992, (624, 624, 1664, 1536, 48)),
-            (8, 4864, (608, 608, 2432, 2048, 32)),
-            (4, 9600, (640, 640, 3200, 2560, 80)),
-            (2, 19456, (608, 608, 2432, 2048, 32)),
-            (2, 18944, (592, 592, 512, 2368, 16)),
-        ):
-            with self.subTest(devices=devices, rows=rows):
-                fitted = tiling.fit(ref.Config(), rows, devices)
+    @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
+    def test_served_cells_tile_from_op_tables(self):
+        # Every served cell's structured call, from op's own tables
+        # (op.call_plan with the cell's levers and tiling bounds): phase A / C
+        # row tiles are the largest 16-row multiples under STACK_TILING's 704
+        # / 640 that divide the rows (704: a 768-row phase A tile with 24
+        # staging slots does not fit VMEM); query tiles STACK_TILING's 4,096
+        # cut to 2,432 at 4,864 rows, or the bounds' 3,840 (split across two
+        # devices at 9,600 rows) and 4,864; key tiles the largest 256-row
+        # multiple under 2,560 that divides all rows (key_tile=0 at 2 x 19,200
+        # in place of STRUCTURED_TILINGS' 2,048); the sub-blocks of each
+        # softmax, the chunk and epilogue rows. Each cell pads a 1344x768x124
+        # request (up to 37,757 live rows) to its rows.
+        from sglang_tpu.multimodal_gen.h3_megakernel import op
+
+        want = {
+            ("g4", "base"): (608, 608, 2432, 2048, (2048, 1024), 32, 32),
+            ("g2", "base"): (640, 640, 3840, 2560, (1280, 640), 80, 64),
+            ("g1", "base"): (640, 640, 3840, 2560, (1280, 640), 80, 64),
+            ("g4", "adopted"): (608, 608, 4864, 2048, (1024, 512), 32, 32),
+            ("g2", "adopted"): (640, 640, 3840, 2560, (1280, 640), 80, 160),
+            ("g1", "adopted"): (640, 640, 3840, 2560, (1280, 640), 80, 160),
+        }
+        config = ref.Config()
+        self.assertEqual(set(want), set(_CELLS))
+        for cell, (devices, rows, levers, bounds) in _CELLS.items():
+            with self.subTest(cell=cell):
+                plan = op.call_plan(
+                    devices,
+                    rows,
+                    rows * devices,
+                    levers,
+                    op.parse_tiling(bounds),
+                    config,
+                )
+                fitted = plan.tiling.fit(config, rows, devices)
+                subs = tuple(
+                    tl.divisor(fitted.block_kv, compute, 16)
+                    for compute in (
+                        fitted.block_kv_compute,
+                        fitted.block_kv_compute_online,
+                    )
+                )
                 got = (
                     fitted.qkv_rows,
                     fitted.mlp_rows,
                     fitted.block_q,
                     fitted.block_kv,
+                    subs,
                     fitted.chunk_rows,
+                    fitted.epilogue_rows,
                 )
-                self.assertEqual(got, want)
+                self.assertEqual(got, want[cell])
+                self.assertIn((devices, rows), op.STRUCTURED_SHAPES)
                 self.assertGreaterEqual(rows * devices, 37757)
+
+    @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
+    def test_query_tiles_across_devices(self):
+        # split_q_tiles at 9,600 rows a device (the 2-chip cells): 3,840-row
+        # query tiles whose 1,920-row halves sit on two devices; without it the
+        # largest 128-row divisor under the bound (3,200). A device's rows off
+        # 128-row multiples are refused, split or not.
+        from sglang_tpu.multimodal_gen.h3_megakernel import op
+
+        config = ref.Config()
+        split = op.call_plan(
+            4, 9600, 1, overrides=op.parse_tiling("block_q=3840+split_q_tiles=1")
+        ).tiling
+        fitted = split.fit(config, 9600, 4)
+        self.assertEqual(
+            (fitted.block_q, fitted.block_kv, fitted.qkv_rows, fitted.chunk_rows),
+            (3840, 2560, 640, 80),
+        )
+        self.assertEqual(
+            dataclasses.replace(split, split_q_tiles=False)
+            .fit(config, 9600, 4)
+            .block_q,
+            3200,
+        )
+        for tiling in (op.STACK_TILING, split):
+            with self.assertRaisesRegex(ValueError, "multiple of 128 rows"):
+                tiling.fit(config, 4800, 8)
 
     @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
     def test_registration_checks_every_structured_shape(self):
         # op.build_stack_op checks each structured shape's call before the
-        # hook packs any weight: the serving recipes' levers and tiling bounds
-        # at 4, 2 and 1 chips (8, 4 and 2 devices) pass, and so does every
-        # lever the hook reads (but wide_kv_online, exclusive with wide_kv)
-        # with the bounds the PR documents (a 4,864-row query tile at 4 chips,
-        # 160-row epilogue passes at 2 and 1).
+        # hook packs any weight: every served cell's levers and tiling bounds
+        # pass at its device count, and so does every lever the hook reads
+        # (but wide_kv_online, exclusive with wide_kv) with a 4,864-row query
+        # tile at 4 chips and 160-row epilogue passes at 2 and 1.
         from sglang_tpu.multimodal_gen.h3_megakernel import op
 
         config = ref.Config()
-        common = {"lean_cut", "split_items", "modulate_pieces", "uniform_adaln"}
-        common |= {"zero_ahead", "mask_scores"}
-        recipes = (
-            (8, common | {"wide_kv", "epilogue_chunks"}, "", "block_q=4864"),
-            (
-                4,
-                common | {"wide_kv_online", "prefetch_down"},
-                "block_q=3840+split_q_tiles=1",
-                "block_q=3840+split_q_tiles=1+epilogue_rows=160",
-            ),
-            (
-                2,
-                common | {"wide_kv_online"},
-                "key_tile=0+block_q=3840",
-                "key_tile=0+block_q=3840+epilogue_rows=160",
-            ),
-        )
-        every = set(op.LEVER_SHAPES) - {"wide_kv_online"}
-        for devices, levers, bounds, documented in recipes:
-            with self.subTest(devices=devices):
-                served = op.parse_tiling(bounds)
-                op.check_structured(config, devices, levers=levers, overrides=served)
+        for cell, (devices, _, levers, bounds) in _CELLS.items():
+            with self.subTest(cell=cell):
                 op.check_structured(
-                    config, devices, levers=every, overrides=op.parse_tiling(documented)
+                    config, devices, levers=levers, overrides=op.parse_tiling(bounds)
+                )
+        every = set(op.LEVER_SHAPES) - {"wide_kv_online"}
+        for devices, bounds in (
+            (8, "block_q=4864"),
+            (4, "block_q=3840+split_q_tiles=1+epilogue_rows=160"),
+            (2, "key_tile=0+block_q=3840+epilogue_rows=160"),
+        ):
+            with self.subTest(devices=devices, levers="every"):
+                op.check_structured(
+                    config, devices, levers=every, overrides=op.parse_tiling(bounds)
                 )
         # 64-row phase A tiles at 2 x 19,200 rows: 300 row tiles, past the step
-        # tables' 8-bit fields. Refused at registration, before the export.
+        # tables' 8-bit fields; 300 staging slots likewise. Refused at
+        # registration, before the export.
         tiny = op.parse_tiling("qkv_rows=64")
         with self.assertRaisesRegex(ValueError, "19200 rows a device: step_tables"):
             op.check_structured(config, 2, levers={"step_tables"}, overrides=tiny)
@@ -554,46 +701,16 @@ class TestTiling(CustomTestCase):
                 levers={"step_tables"},
                 tiling_overrides=tiny,
             )
-        # An epilogue chunk off 16-row multiples, a key tile off them.
-        with self.assertRaisesRegex(ValueError, "multiples of 16 rows"):
+        with self.assertRaisesRegex(ValueError, "300 staging slots"):
             op.check_structured(
                 config,
                 8,
-                levers={"epilogue_chunks"},
-                overrides=op.parse_tiling("epilogue_chunk=40"),
+                levers={"step_tables"},
+                overrides=op.parse_tiling("stage_slots=300"),
             )
+        # A key tile off 16-row multiples.
         with self.assertRaisesRegex(ValueError, "key tile 24"):
             op.check_structured(config, 4, overrides=op.parse_tiling("key_tile=24"))
-
-    def test_query_tiles_across_devices_off_128_rows(self):
-        # split_q_tiles at 4,800 rows a device (no 128-row tile divides it):
-        # 3,200-row query tiles, halves on 1,600-row (16-row) boundaries, the
-        # 4 x 9,600 key tiles and 480-row phase tiles. Off 128 rows without
-        # split_q_tiles, or with no tile whose half divides them: refused.
-        tiling = dataclasses.replace(
-            tl.Tiling(
-                sub_rows=640,
-                stage_slots=24,
-                block_kv_compute_online=1024,
-                mlp_rows=640,
-                chunk_rows=80,
-            ),
-            qkv_rows=704,
-        )
-        split = dataclasses.replace(tiling, split_q_tiles=True)
-        fitted = split.fit(ref.Config(), 4800, 8)
-        self.assertEqual(
-            (fitted.block_q, fitted.block_kv, fitted.qkv_rows, fitted.chunk_rows),
-            (3200, 2560, 480, 80),
-        )
-        with self.assertRaisesRegex(ValueError, "multiple of 128 rows"):
-            tiling.fit(ref.Config(), 4800, 8)
-        # 4,816 rows: no 128-row multiple of all 38,528 has a half dividing
-        # them.
-        with self.assertRaisesRegex(ValueError, "no query tile"):
-            split.fit(ref.Config(), 4816, 8)
-        # 128-row multiples keep 256-row steps: 3,840 at 9,600 rows a device.
-        self.assertEqual(split.fit(ref.Config(), 9600, 4).block_q, 3840)
 
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)
@@ -623,27 +740,29 @@ class TestStackInterpret(CustomTestCase):
                 self.assertTrue(np.isfinite(np.asarray(got, np.float32)).all())
                 self.assert_close(_errors(got, want))
 
-    def test_traced_live_length_changes_no_bit(self):
-        # A traced live length runs the generic walk: the same kernel as a
-        # static one without static_items (every row, the padding too), and
-        # the same real rows as the static walk.
-        # Passing the norm-proven layers and heads as fixed / fixed_heads
-        # (bounds.fixed_max_layers) adds nothing to the kernel's own set.
-        kwargs = dict(used=219, norm_scale=(0.3, 1.5))
-        traced, want, _ = _run(**kwargs)
-        generic, _, _ = _run(traced=False, static_items=False, **kwargs)
-        static, _, _ = _run(traced=False, static_items=True, **kwargs)
-        weights = _weights(_CONFIG, (0.3, 1.5))
-        proof = bounds.fixed_max_layers(weights["q_norm"], weights["k_norm"])
-        flagged, _, _ = _run(
-            fixed=jnp.asarray(proof.layers),
-            fixed_heads=jnp.asarray(proof.heads(_CONFIG.heads)),
-            **kwargs,
+    def test_real_rows_ignore_the_padding(self):
+        # A real row's softmax sees only real keys: masked keys enter through
+        # exact-zero probabilities, so the real rows' bits cannot depend on
+        # the padding rows' values, whatever the rounding. Layer 0 runs at a
+        # fixed max (norm-proven), layer 1 online. The generic walk at 219
+        # live rows (the second query tile straddles the padding) and 100
+        # (the second is all padding); the dense walk of a static structure
+        # with a narrowed tail, split items and a head tried at a fixed max in
+        # the online layer (kernel levers' case). A key past the live length
+        # that leaks into a real row changes its bits.
+        cases = (
+            ("generic 219", dict(used=219, norm_scale=(0.3, 1.5))),
+            ("generic 100", dict(used=100, norm_scale=(0.3, 1.5))),
+            ("dense", dict(split_items=True, **_lever_case(16))),
         )
-        self.assert_close(_errors(traced, want))
-        self.assertTrue(_same_bits(traced, generic))
-        self.assertTrue(_same_bits(traced[:219], static[:219]))
-        self.assertTrue(_same_bits(traced, flagged))
+        for name, kwargs in cases:
+            with self.subTest(name):
+                got, want, _ = _run(**kwargs)
+                other, _, _ = _run(pad_seed=7, **kwargs)
+                used = want.shape[0]
+                self.assert_close(_errors(got, want))
+                self.assertFalse(_same_bits(got[used:], other[used:]))
+                self.assertTrue(_same_bits(got[:used], other[:used]))
 
     def test_one_row_tile_a_device(self):
         # 128 rows a device in one phase A and one phase C row tile: no copy of
@@ -676,7 +795,7 @@ class TestStackInterpret(CustomTestCase):
 @unittest.skipUnless(_HAS_JAX, _SKIP)
 class TestStackInterpretMultiDevice(CustomTestCase):
     """The Ulysses exchange by remote DMA, race detector on, in a fresh
-    process with 2 or 4 CPU devices."""
+    process with 2, 4 or 8 CPU devices."""
 
     def assert_runs(self, stdout, cases, slack=1.0):
         self.assertNotIn("RACE DETECTED", stdout)
@@ -686,16 +805,18 @@ class TestStackInterpretMultiDevice(CustomTestCase):
         for l2, worst, same in results:
             self.assertLess(l2, slack * _L2)
             self.assertLess(worst, slack * _MAX)
-            self.assertTrue(same, "the traced live length changed bits")
+            self.assertTrue(same, "real rows changed bits")
 
     def test_two_devices(self):
         # Two heads a device, 256 rows each, 400 real: the padding starts on
-        # device 1, whose last query tile is all padding.
+        # device 1, whose last query tile is all padding. Other padding
+        # values leave every real row's bits.
         code = """
             kw = dict(used=400, norm_scale=(0.3, 1.5))
             got, want, raced = t._run(2, races=True, **kw)
-            static, _, _ = t._run(2, traced=False, static_items=False, **kw)
-            print(json.dumps([[*t._errors(got, want), t._same_bits(got, static) and not raced]]))
+            other, _, _ = t._run(2, pad_seed=7, **kw)
+            print(json.dumps([[*t._errors(got, want),
+                               t._same_bits(got[:400], other[:400]) and not raced]]))
         """
         self.assert_runs(_in_fresh_process(2, code, timeout=1800), 1)
 
@@ -706,8 +827,9 @@ class TestStackInterpretMultiDevice(CustomTestCase):
             tiling = dataclasses.replace(t._TILING, qkv_rows=128, mlp_rows=128)
             kw = dict(rows=128, used=200, norm_scale=(0.3, 1.5), tiling=tiling)
             got, want, raced = t._run(2, races=True, **kw)
-            static, _, _ = t._run(2, traced=False, static_items=False, **kw)
-            print(json.dumps([[*t._errors(got, want), t._same_bits(got, static) and not raced]]))
+            other, _, _ = t._run(2, pad_seed=7, **kw)
+            print(json.dumps([[*t._errors(got, want),
+                               t._same_bits(got[:200], other[:200]) and not raced]]))
         """
         self.assert_runs(_in_fresh_process(2, code, timeout=1800), 1)
 
@@ -736,30 +858,33 @@ class TestStackInterpretMultiDevice(CustomTestCase):
         code = """
             kw = dict(rows=128, heads=12, used=350, layers=3, norm_scale=(0.3, 1.5, 0.3))
             got, want, raced = t._run(4, races=True, **kw)
-            static, _, _ = t._run(4, traced=False, static_items=False, **kw)
-            print(json.dumps([[*t._errors(got, want), t._same_bits(got, static) and not raced]]))
+            other, _, _ = t._run(4, pad_seed=7, **kw)
+            print(json.dumps([[*t._errors(got, want),
+                               t._same_bits(got[:350], other[:350]) and not raced]]))
         """
-        # Twelve heads (a 1536-wide attention output into 256 hidden) round
-        # to about twice the bound.
+        # Twelve heads (a 1536-wide attention output into 256 hidden): 2.9e-3
+        # L2 and 8.5e-3 max at one device, the bound's slack doubled for the
+        # 4-head cases' margin.
         self.assert_runs(_in_fresh_process(4, code, timeout=3600), 1, slack=2)
 
     def test_four_devices_query_tiles_across_devices(self):
-        # 192 rows a device (no 128-row tile divides it): 128-row query tiles
-        # whose halves sit on two devices (split_q_tiles), the walk rotated
-        # past each device's rows; 700 live rows of 768, the dense walk with
-        # its static structure against the static live length, bit for bit,
-        # and the reference's rows. Two heads a device (bulk exchange).
+        # 384 rows a device and 768-row query tiles (split_q_tiles, as the
+        # 2-chip served tiling's 3,840-row tiles at 9,600 rows a device): each
+        # query tile's halves sit on two devices, the walk rotated past each
+        # device's rows; 1,400 live rows of 1,536, the dense walk with its
+        # static structure against the static live length, bit for bit, and
+        # the reference's rows. Two heads a device (bulk exchange).
         code = """
-            tiling = t.dataclasses.replace(t._TILING, split_q_tiles=True,
+            tiling = t.dataclasses.replace(t._TILING, split_q_tiles=True, block_q=768,
                                            block_kv_compute_online=16)
             config = t.dataclasses.replace(t._CONFIG, heads=8)
-            fitted = tiling.fit(config, 192, 4)
-            assert (fitted.block_q, fitted.block_kv) == (128, 64), fitted
-            kw = dict(rows=192, heads=8, used=700, norm_scale=(0.3, 1.5),
+            fitted = tiling.fit(config, 384, 4)
+            assert (fitted.block_q, fitted.block_kv) == (768, 64), fitted
+            kw = dict(rows=384, heads=8, used=1400, norm_scale=(0.3, 1.5),
                       tiling=tiling, narrow_tail=True)
-            first = 700
-            while (t.mk.loop_structure(first - 1, 192, 4, config, tiling)
-                   == t.mk.loop_structure(700, 192, 4, config, tiling)):
+            first = 1400
+            while (t.mk.loop_structure(first - 1, 384, 4, config, tiling)
+                   == t.mk.loop_structure(1400, 384, 4, config, tiling)):
                 first -= 1
             got, want, raced = t._run(4, races=True, static_structure=first,
                                       split_items=True, **kw)
@@ -768,6 +893,22 @@ class TestStackInterpretMultiDevice(CustomTestCase):
                                t._same_bits(got, static) and not raced]]))
         """
         self.assert_runs(_in_fresh_process(4, code, timeout=3600), 1, slack=2)
+
+    def test_eight_devices(self):
+        # Eight devices, two heads each (the bulk exchange's 8 x 8 head
+        # orders and phase A's per-device offsets), 128 rows a device, 900
+        # real: the padding starts on device 7. Other padding values leave
+        # every real row's bits.
+        code = """
+            kw = dict(rows=128, heads=16, used=900, norm_scale=(0.3, 1.5))
+            got, want, raced = t._run(8, races=True, **kw)
+            other, _, _ = t._run(8, pad_seed=7, **kw)
+            print(json.dumps([[*t._errors(got, want),
+                               t._same_bits(got[:900], other[:900]) and not raced]]))
+        """
+        # Sixteen heads (a 2048-wide attention output into 256 hidden): 3.0e-3
+        # L2 and 7.3e-3 max at one device; slack as for twelve.
+        self.assert_runs(_in_fresh_process(8, code, timeout=3600), 1, slack=2)
 
     def test_four_devices_static_structure(self):
         # A traced live length of 857 rows shaped by static_structure=850
@@ -1049,9 +1190,8 @@ class TestKernelLevers(CustomTestCase):
     def test_epilogue_chunk_changes_no_bit(self):
         # Phase A's pipelined epilogue over 128-row tiles in chunks of 64, 96
         # (and a shorter last one of 32) and 128 rows instead of the tiling's
-        # 32, and the peaks layers' epilogue alone in other chunks; layer 0
-        # proven, layer 1 takes the peaks. Every row bit for bit; the race
-        # detector on. (Chunks under 32 rows change XLA:CPU's own row-sum
+        # 32; layer 0 proven, layer 1 takes the peaks. Every row bit for bit;
+        # the race detector on. (Chunks under 32 rows change XLA:CPU's own row-sum
         # order in the interpreter, hence none here.)
         case = dict(
             rows=512,
@@ -1067,15 +1207,13 @@ class TestKernelLevers(CustomTestCase):
             dict(epilogue_chunk=64),
             dict(epilogue_chunk=96),
             dict(epilogue_chunk=128),
-            dict(epilogue_chunk_peaks=96),
-            dict(epilogue_chunk=64, epilogue_chunk_peaks=128),
         ):
             with self.subTest(**chunks):
                 got, _, raced = _run(races=True, **chunks, **case)
                 self.assertFalse(raced)
                 self.assertTrue(_same_bits(got, base))
-        with self.assertRaisesRegex(ValueError, "epilogue_chunk_peaks"):
-            _run(epilogue_chunk_peaks=40, **case)
+        with self.assertRaisesRegex(ValueError, "epilogue_chunk take multiples"):
+            _run(epilogue_chunk=40, **case)
 
     def test_zero_ahead_changes_no_bit(self):
         # The dense walk of 280 live rows of 512 (the last query tile
@@ -1329,55 +1467,435 @@ class TestKernelLevers(CustomTestCase):
         )
 
 
-_COMPILE = """
+@unittest.skipUnless(_HAS_JAX, _SKIP)
+class TestHeadFlags(CustomTestCase):
+    """The fixed-max head flags: two 32-bit words a layer
+    (``kernel.head_words``), heads 32 and up in the second, as the kernel reads
+    them."""
+
+    def test_head_words_hold_each_head_at_its_bit(self):
+        # The kernel reads head i of a layer as bit i % 32 of word i // 32:
+        # random flags at 4, 32, 33, 56 (H3's) and 64 heads decode back, and
+        # the bits past the heads stay clear.
+        rng = np.random.default_rng(0)
+        index = np.arange(64)
+        for heads in (4, 32, 33, 56, 64):
+            with self.subTest(heads=heads):
+                flags = rng.random((3, heads)) < 0.5
+                words = np.asarray(mk.head_words(jnp.asarray(flags))).view(np.uint32)
+                self.assertEqual(words.shape, (3, 2))
+                bits = (words[:, index // 32] >> (index % 32).astype(np.uint32)) & 1
+                np.testing.assert_array_equal(bits[:, :heads].astype(bool), flags)
+                self.assertFalse(bits[:, heads:].any())
+
+    def test_heads_past_32_read_the_second_word(self):
+        # 36 heads on two devices (device 1's heads 18-35; 32-35 in the second
+        # flag word). Layer 1's q/k norms (x 3) leave it unproven; its heads
+        # 0-31 have their k rows zeroed (every score 0: safe at a fixed max),
+        # its heads 32-35 score far past the fixed-max bound. Trying heads
+        # 0-31 at a fixed max leaves heads 32-35 online: the plain call's
+        # error. Trying 32-35 is the control: their fixed max overflows, so a
+        # head-word slip that read them from the first word would show.
+        code = """
+            import dataclasses
+            import numpy as np
+            config = dataclasses.replace(t._CONFIG, heads=36)
+            blocks = t._blocks(config)
+            dim = config.head_dim
+            for head in range(32):
+                blocks[1]["attn.qkv_proj.weight"][head * 3 * dim + dim:
+                                                  head * 3 * dim + 2 * dim] = 0.0
+            weights = dict(t.ref.pack_weights(blocks, config, **t._PACK))
+            factor = np.asarray((0.3, 3.0), np.float32)[:, None, None]
+            for name in ("q_norm", "k_norm"):
+                weights[name] = (weights[name].astype(np.float32) * factor).astype(
+                    weights[name].dtype)
+            low, high = np.zeros((2, 36), bool), np.zeros((2, 36), bool)
+            low[1, :32], high[1, 32:] = True, True
+            kw = dict(rows=128, heads=36, used=230, weights=weights)
+            got, want, raced = t._run(2, races=True, fixed_heads=t.jnp.asarray(low), **kw)
+            plain, _, _ = t._run(2, **kw)
+            bad, _, _ = t._run(2, fixed_heads=t.jnp.asarray(high), **kw)
+            print(json.dumps([t._errors(got, want), t._errors(plain, want),
+                              t._errors(bad, want), raced]))
+        """
+        stdout = _in_fresh_process(2, code, timeout=3600)
+        self.assertNotIn("RACE DETECTED", stdout)
+        got, plain, bad, raced = json.loads(stdout.splitlines()[-1])
+        self.assertFalse(raced)
+        self.assertTrue(np.isfinite(plain).all(), plain)
+        self.assertLess(got[0], 1.25 * plain[0])
+        self.assertLess(got[1], 1.25 * plain[1])
+        self.assertGreater(bad[0], 10 * plain[0])
+
+
+@unittest.skipUnless(_HAS_JAX and _HAS_TORCH, "needs JAX and torch (op imports pack)")
+class TestOp(CustomTestCase):
+    """op's tables, call plan and static structure: what each served cell's
+    calls take."""
+
+    @classmethod
+    def setUpClass(cls):
+        from sglang_tpu.multimodal_gen.h3_megakernel import op, pack
+
+        cls.op, cls.pack, cls.config = op, pack, ref.Config()
+
+    def test_each_lever_maps_to_its_kernel_option(self):
+        # At 8 x 4,864 (every lever's shape but prefetch_down's) each lever's
+        # kernel option, written out: lean_cut's 256-key floor, 64-row
+        # epilogue chunks, 19 modulate pieces (608-row phase A tiles of 19
+        # 32-row chunks, 28 head groups), wide_kv's two key tiles a step
+        # (wide_kv_online: online layers only). None at 8 x 4,992 (a
+        # structured shape no lever covers) or in the generic walk.
+        op = self.op
+        want = {
+            "lean_cut": {"cut_kv_compute": 256},
+            "split_items": {"split_items": True},
+            "epilogue_chunks": {"epilogue_chunk": 64},
+            "wide_kv": {"kv_group": 2},
+            "wide_kv_online": {"kv_group": (1, 2)},
+            "modulate_pieces": {"modulate_pieces": 19},
+            "uniform_adaln": {"uniform_adaln": True},
+            "zero_ahead": {"zero_ahead": True},
+            "mask_scores": {"mask_scores": True},
+            "sum_vouch": {"sum_bounds": True},
+            "cast_first": {"cast_first": True},
+            "step_tables": {"step_tables": True},
+            "slab_modulate": {"slab_modulate": True},
+        }
+        self.assertEqual(set(want) | {"prefetch_down"}, set(op.LEVER_SHAPES))
+        base = dict(op.stack_kwargs(8, 100, rows=4864))
+        self.assertEqual(
+            base,
+            {
+                "fixed_heads": None,
+                "return_peaks": False,
+                "narrow_tail": True,
+                "static_structure": 100,
+            },
+        )
+        for lever, options in want.items():
+            with self.subTest(lever=lever):
+                got = op.stack_kwargs(8, 100, rows=4864, levers={lever})
+                self.assertEqual(dict(got), {**base, **options})
+                for rows, structure in ((4992, 100), (4864, 0)):
+                    self.assertEqual(
+                        op.stack_kwargs(8, structure, rows=rows, levers={lever}),
+                        op.stack_kwargs(8, structure, rows=rows),
+                    )
+        # 4 devices turn the down-weight prefetch off; the lever turns it back
+        # on at 9,600 rows. The plain op's call is pinned.
+        self.assertFalse(op.stack_kwargs(4, 100, rows=9600)["prefetch_down"])
+        on = op.stack_kwargs(4, 100, rows=9600, levers={"prefetch_down"})
+        self.assertTrue(on["prefetch_down"])
+        self.assertEqual(
+            dict(op.stack_kwargs(8)),
+            {"fixed_heads": None, "return_peaks": False, "narrow_tail": False},
+        )
+
+    def test_levers_that_change_nothing_or_clash(self):
+        # sum_vouch certifies only the vouched op's tried heads and
+        # slab_modulate acts on uniform_adaln's tiles only: the op drops them
+        # otherwise, so its name and calls match what runs. wide_kv and
+        # wide_kv_online both set the key groups; an unknown lever is a typo.
+        op = self.op
+        self.assertEqual(
+            op.effective_levers({"sum_vouch", "lean_cut"}, False), {"lean_cut"}
+        )
+        self.assertEqual(op.effective_levers({"sum_vouch"}, True), {"sum_vouch"})
+        self.assertEqual(op.effective_levers({"slab_modulate"}, True), set())
+        both = {"slab_modulate", "uniform_adaln"}
+        self.assertEqual(op.effective_levers(both, True), both)
+        with self.assertRaisesRegex(ValueError, "exclusive"):
+            op.check_levers({"wide_kv", "wide_kv_online"})
+        with self.assertRaisesRegex(ValueError, "not among"):
+            op.check_levers({"lean_cutt"})
+        names = []
+        fake = types.ModuleType("sglang_tpu.pallas_jax_op")
+        fake.cpu_export_jax_op = lambda name, fn, **unused: names.append(name)
+        with patch.dict(sys.modules, {"sglang_tpu.pallas_jax_op": fake}):
+            levers = {"sum_vouch", "slab_modulate", "lean_cut"}
+            op.build_stack_op(
+                self.config, 8, mesh=object(), structured=True, levers=levers
+            )
+            op.build_stack_op(
+                self.config,
+                8,
+                mesh=object(),
+                structured=True,
+                vouch_margin=1.1,
+                levers=levers,
+            )
+        self.assertEqual(
+            names,
+            [
+                "sglang_tpu_pallas::minimax_h3_stack_sp8_L50_structured_lean_cut",
+                "sglang_tpu_pallas::minimax_h3_stack_sp8_L50_vouch_structured_lean_cut"
+                "_sum_vouch",
+            ],
+        )
+
+    def test_each_cell_reaches_the_kernel_call(self):
+        # The plumbing from op to kernel, once: for every served cell the
+        # registered op (build_stack_op, the export stubbed) builds each call
+        # from its call plan (op.call_plan: the cell's tiling with its bounds
+        # and its options), the options below written out per cell.
+        op = self.op
+        adopted = dict(
+            sum_bounds=True, cast_first=True, step_tables=True, slab_modulate=True
+        )
+        common = dict(
+            cut_kv_compute=256,
+            split_items=True,
+            uniform_adaln=True,
+            zero_ahead=True,
+            mask_scores=True,
+        )
+        g4 = dict(common, epilogue_chunk=64, modulate_pieces=19)
+        g1 = dict(common, kv_group=(1, 2), modulate_pieces=8)
+        want = {
+            ("g4", "base"): dict(g4, kv_group=2),
+            ("g4", "adopted"): dict(g4, **adopted),
+            ("g2", "base"): dict(g1, prefetch_down=True),
+            ("g2", "adopted"): dict(g1, prefetch_down=True, **adopted),
+            ("g1", "base"): g1,
+            ("g1", "adopted"): dict(g1, **adopted),
+        }
+        fake = types.ModuleType("sglang_tpu.pallas_jax_op")
+        fake.cpu_export_jax_op = lambda name, fn, **unused: fn
+        for cell, (devices, rows, levers, bounds) in _CELLS.items():
+            with self.subTest(cell=cell):
+                calls = []
+
+                def sharded(
+                    mesh, config, tiling, margin, interpret=False, options=None
+                ):
+                    calls.append((tiling, dict(options)))
+                    return lambda *tensors: None
+
+                overrides = op.parse_tiling(bounds)
+                with (
+                    patch.dict(sys.modules, {"sglang_tpu.pallas_jax_op": fake}),
+                    patch.object(op, "sharded_vouched_stack", sharded),
+                ):
+                    fn = op.build_stack_op(
+                        self.config,
+                        devices,
+                        mesh=object(),
+                        structured=True,
+                        vouch_margin=1.1,
+                        levers=levers,
+                        tiling_overrides=overrides,
+                    )
+                    structure = op.static_structure(
+                        37_749, devices, rows, self.config, levers, overrides
+                    )
+                    fn(np.zeros((rows * devices, 1)), structure)
+                ((tiling, options),) = calls
+                plan = op.call_plan(
+                    devices, rows, structure, levers, overrides, self.config
+                )
+                self.assertEqual(tiling, plan.tiling)
+                self.assertEqual(options, dict(plan.options))
+                self.assertEqual(
+                    options,
+                    {
+                        "fixed_heads": None,
+                        "return_peaks": False,
+                        "narrow_tail": True,
+                        "static_structure": structure,
+                        **want[cell],
+                    },
+                )
+
+    def test_static_structure_is_the_first_live_length_of_its_loops(self):
+        # Against a linear scan of kernel.loop_structure under each served
+        # cell's call plan (its tiling and lean cut), at 1344x768x124's live
+        # lengths and the 128-row step edges: a live length that starts a step
+        # (37,761) takes its own step's structure, not the step before's
+        # (37,760), whose loops drop its last row or key.
+        op = self.op
+        for cell, (devices, rows, levers, bounds) in _CELLS.items():
+            overrides = op.parse_tiling(bounds)
+            plan = op.call_plan(devices, rows, 1, levers, overrides, self.config)
+            cut = plan.options.get("cut_kv_compute", 0)
+
+            def loops(value, devices=devices, rows=rows, plan=plan, cut=cut):
+                return mk.loop_structure(
+                    value, rows, devices, self.config, plan.tiling, cut_kv_compute=cut
+                )
+
+            for used in (37_633, 37_634, 37_746, 37_749, 37_757, 37_760, 37_761):
+                with self.subTest(cell=cell, used=used):
+                    first = used
+                    while first > 1 and loops(first - 1) == loops(used):
+                        first -= 1
+                    got = op.static_structure(
+                        used, devices, rows, self.config, levers, overrides
+                    )
+                    self.assertEqual(got, first)
+                    self.assertEqual(loops(got), loops(used))
+        # Outside STRUCTURED_SHAPES: the generic walk.
+        self.assertEqual(op.static_structure(37_000, 8, 4736, self.config), 0)
+
+    def test_a_key_tile_off_the_rows_needs_the_dense_walk(self):
+        # kernel.stack runs a key tile that does not divide the rows only in
+        # the dense walk (no query tile of padding). At 2 x 19,200 rows
+        # without tiling bounds, STRUCTURED_TILINGS' 2,048-key tiles do not
+        # divide 38,400 rows: live lengths up to 35,200 (3,200-row query
+        # tiles) take the generic walk (0). At the kernel tests' size the same
+        # rule against the kernel's own refusal: 97 live rows of 384 with
+        # 256-key tiles get 0, and their structure would make stack raise.
+        op = self.op
+        fitted = op.structured_tiling(2, 19200).fit(self.config, 19200, 2)
+        self.assertEqual((fitted.block_q, fitted.block_kv), (3200, 2048))
+        for used, dense in ((30_000, False), (35_200, False), (35_201, True)):
+            got = op.static_structure(used, 2, 19200, self.config)
+            self.assertEqual(got > 35_200 if dense else got == 0, True, (used, got))
+        tiling = dataclasses.replace(_TILING, key_tile=256)
+        config = dataclasses.replace(_CONFIG, layers=2)
+        with (
+            patch.object(op, "STRUCTURED_SHAPES", {(1, 384)}),
+            patch.object(op, "STRUCTURED_TILINGS", {(1, 384): tiling}),
+        ):
+            self.assertEqual(op.static_structure(97, 1, 384, config), 0)
+            first = op.static_structure(300, 1, 384, config)
+        self.assertGreater(first, 0)
+        with self.assertRaisesRegex(ValueError, "takes the dense walk"):
+            _kernel_arguments(97, rows=384, structure=97, tiling=tiling)
+        _kernel_arguments(300, rows=384, structure=first, tiling=tiling)
+
+    def test_op_signatures(self):
+        # cpu_export_jax_op tells tensors from static arguments by the
+        # annotations: the vouched op takes the tried heads and the tally
+        # after the live length, a structured op the static structure (an
+        # int) last.
+        op = self.op
+        weights = list(self.pack.WEIGHT_ORDER)
+        tensors = ["x", "onehot", "cos", "sin", "tables", "used"]
+        for vouched, structured in ((False, False), (True, False), (True, True)):
+            signature = op._op_signature(vouched, structured)
+            names = list(signature.parameters)
+            want = tensors + (["vouch", "tally"] if vouched else []) + weights
+            self.assertEqual(names, want + (["structure"] if structured else []))
+            kinds = [p.annotation for p in signature.parameters.values()]
+            self.assertEqual(kinds[: len(want)], [jax.Array] * len(want))
+            if structured:
+                self.assertIs(kinds[-1], int)
+
+    def test_pack_blocks_is_pack_weights(self):
+        # The torch packer (sglang's [q | k | v] qkv rows, at pack.tile_widths)
+        # packs exactly the layout reference.pack_weights packs from the
+        # checkpoint (each head's q, k, v rows together), staged through host
+        # memory or not, and frees each block's projections.
+        pack, config = self.pack, _CONFIG
+        layers = _blocks(config)
+        want = ref.pack_weights(layers, config, **pack.tile_widths(config))
+        for stage in (False, True):
+            with self.subTest(stage_on_host=stage):
+                blocks = [_torch_block_module(layer, config) for layer in layers]
+                got = pack.pack_blocks(blocks, config, stage_on_host=stage)
+                self.assertEqual(list(got), list(pack.WEIGHT_ORDER))
+                for name in pack.WEIGHT_ORDER:
+                    np.testing.assert_array_equal(
+                        got[name].float().numpy(), np.asarray(want[name], np.float32)
+                    )
+                self.assertEqual(blocks[0].attn.qkv_proj.weight.numel(), 0)
+        rows = torch.tensor([0, 3, 5, 127, 1])
+        np.testing.assert_array_equal(
+            pack.table_onehot(rows).float().numpy(),
+            np.asarray(ref.table_onehot(jnp.asarray(rows.numpy())), np.float32),
+        )
+
+
+# A served cell's vouched, structured op, as hook._op_for builds it (the
+# cell's levers and tiling bounds, from op's tables), compiled for its tpu7x
+# topology at H3's widths with libtpu's compile-only client; the static
+# structure of a 1344x768x124 prompt's live length.
+_SERVED_COMPILE = r"""
+    import importlib.util
+    if importlib.util.find_spec("libtpu") is None:
+        print("SKIP no libtpu")
+        raise SystemExit(0)
     from jax.experimental import topologies
     from jax.sharding import NamedSharding, PartitionSpec as P
     import jax.numpy as jnp
     import numpy as np
-    from sglang_tpu.multimodal_gen.h3_megakernel import kernel as mk
+    from sglang_tpu.multimodal_gen.h3_megakernel import op, pack
     from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
-    from sglang_tpu.multimodal_gen.h3_megakernel import tiling as tl
-    try:
-        devices = topologies.get_topology_desc("tpu7x:1x1x1", "tpu").devices
-    except Exception as error:
-        print("SKIP", type(error).__name__)
-        raise SystemExit(0)
-    mesh = jax.sharding.Mesh(np.asarray(devices), ("sp",))
-    config = ref.Config(layers=1)
-    rows = 2 * 2048
-    tiling = tl.Tiling(sub_rows=640, stage_slots=24, block_kv_compute_online=1024,
-                       mlp_rows=640, chunk_rows=80)
-    packed = {"norm1": (1, 1, config.hidden), "norm2": (1, 1, config.hidden),
-              "q_norm": (1, 1, 128), "k_norm": (1, 1, 128),
-              "wqkv": (1, 28, config.hidden, 768), "wo": (1, 7, config.width, 768),
-              "w13": (1, 56, config.hidden, 512), "w2": (1, 21, config.ffn, 256)}
+    devices, rows, levers, bounds = t._CELLS[SERVED_CELL]
+    topology = {8: "tpu7x:2x2x1", 4: "tpu7x:2x1x1", 2: "tpu7x:1x1x1"}[devices]
+    mesh = jax.sharding.Mesh(
+        np.asarray(topologies.get_topology_desc(topology, "tpu").devices), ("sp",))
+    config = ref.Config()
+    overrides = op.parse_tiling(bounds)
+    levers = op.effective_levers(levers, vouched=True)
+    fn = op.stack_function(mesh, config, devices, margin=1.1, structured=True,
+                           levers=levers, overrides=overrides)
+    structure = op.static_structure(37_749, devices, rows, config, levers, overrides)
+    tiles = pack.tile_widths(config)
+    L, H, D, F, W, heads = (config.layers, config.hidden, config.head_dim, config.ffn,
+                            config.width, config.heads)
+    g = tiles["qkv_heads"]
+    shapes = {"norm1": (L, 1, H), "norm2": (L, 1, H), "q_norm": (L, 1, D),
+              "k_norm": (L, 1, D), "wqkv": (L, heads // g, H, 3 * g * D),
+              "wo": (L, H // tiles["out_cols"], W, tiles["out_cols"]),
+              "w13": (L, F // tiles["ffn_cols"], H, 2 * tiles["ffn_cols"]),
+              "w2": (L, H // tiles["down_cols"], F, tiles["down_cols"])}
     def spec(shape, partition, dtype=jnp.bfloat16):
         return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, partition))
-    def local(x, onehot, cos, sin, tables, used, *weights):
-        return mk.stack(x, dict(zip(mk._WEIGHT_ORDER, weights)), tables, onehot, cos, sin,
-                        used[0], config=config, tiling=tiling, axis="sp", **t._LOSSLESS)
-    shard = P("sp")
-    args = [spec((rows, config.hidden), shard), spec((rows, 128), shard),
-            spec((rows, 128), shard), spec((rows, 128), shard),
-            spec((1, 6, 16, config.hidden), P()), spec((1,), P(), jnp.int32)]
-    args += [spec(packed[name], P()) for name in mk._WEIGHT_ORDER]
-    jax.jit(jax.shard_map(local, mesh=mesh, check_vma=False,
-                          in_specs=(shard,) * 4 + (P(),) * 10,
-                          out_specs=shard)).lower(*args).compile()
-    print("COMPILED")
+    total, shard = rows * devices, P("sp")
+    args = [spec((total, H), shard), spec((total, 128), shard),
+            spec((total, D), shard), spec((total, D), shard),
+            spec((L, 6, pack.TABLE_ROW_TILE, H), P()), spec((1,), P(), jnp.int32),
+            spec((L, heads), P(), jnp.int32), spec((2,), P(), jnp.int32)]
+    args += [spec(shapes[name], P()) for name in pack.WEIGHT_ORDER]
+    jax.jit(fn, static_argnums=(len(args),)).lower(*args, structure).compile()
+    print("COMPILED " + json.dumps({"structure": structure}))
 """
+
+
+def _skip_or_fail(test, stdout: str) -> None:
+    """A compile-only test's verdict on a missing libtpu: a failure in CI, a
+    skip elsewhere."""
+    if "SKIP" in stdout:
+        if is_in_ci():
+            test.fail(f"CI needs libtpu's compile-only client: {stdout.strip()}")
+        test.skipTest(f"no compile-only v7x client: {stdout.strip()}")
 
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)
 class TestCompiledForTpu(CustomTestCase):
-    """Mosaic lowers the hook's call, remote DMAs included, for two v7x
-    cores at H3's widths (libtpu's compile-only client)."""
+    """Mosaic compiles every served cell's op (VMEM, remote DMAs) for its
+    tpu7x topology at H3's widths, built from op's own tables
+    (libtpu's compile-only client), and lowers a structure to the static
+    program."""
 
-    def test_compiles_for_v7x_at_h3_widths(self):
-        stdout = _in_fresh_process(1, _COMPILE, timeout=1800)
-        if "SKIP" in stdout:
-            self.skipTest(f"no compile-only v7x client: {stdout.strip()}")
+    def _compile(self, cell):
+        code = _SERVED_COMPILE.replace("SERVED_CELL", repr(cell))
+        stdout = _in_fresh_process(1, code, timeout=1800)
+        _skip_or_fail(self, stdout)
         self.assertIn("COMPILED", stdout)
+        result = json.loads(stdout.split("COMPILED ", 1)[1].splitlines()[0])
+        self.assertGreater(result["structure"], 0)
+
+    def test_compiles_g4_base(self):
+        self._compile(("g4", "base"))
+
+    def test_compiles_g4_adopted(self):
+        self._compile(("g4", "adopted"))
+
+    def test_compiles_g2_base(self):
+        self._compile(("g2", "base"))
+
+    def test_compiles_g2_adopted(self):
+        self._compile(("g2", "adopted"))
+
+    def test_compiles_g1_base(self):
+        self._compile(("g1", "base"))
+
+    def test_compiles_g1_adopted(self):
+        self._compile(("g1", "adopted"))
 
     def test_a_structure_lowers_to_the_static_program(self):
         # The Mosaic kernel (without source locations) of a traced live
@@ -1386,8 +1904,7 @@ class TestCompiledForTpu(CustomTestCase):
         # tiles, all three ending in query tile 1 with 1,024 tail rows and
         # cutting key tile 1. Without the structure it is another program.
         stdout = _in_fresh_process(1, _LOWER_STRUCTURE, timeout=1800)
-        if "SKIP" in stdout:
-            self.skipTest(f"no compile-only v7x client: {stdout.strip()}")
+        _skip_or_fail(self, stdout)
         result = json.loads(stdout.splitlines()[-1])
         self.assertEqual(
             len(set(map(tuple, result["structures"]))), 1, result["structures"]
@@ -1409,11 +1926,11 @@ _LOWER_STRUCTURE = r"""
     from sglang_tpu.multimodal_gen.h3_megakernel import kernel as mk
     from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
     from sglang_tpu.multimodal_gen.h3_megakernel import tiling as tl
-    try:
-        devices = topologies.get_topology_desc("tpu7x:1x1x1", "tpu").devices
-    except Exception as error:
-        print("SKIP", type(error).__name__)
+    import importlib.util
+    if importlib.util.find_spec("libtpu") is None:
+        print("SKIP no libtpu")
         raise SystemExit(0)
+    devices = topologies.get_topology_desc("tpu7x:1x1x1", "tpu").devices
     mesh = jax.sharding.Mesh(np.asarray(devices), ("sp",))
     config = ref.Config(layers=1)
     rows = 2048
@@ -1459,59 +1976,109 @@ _LOWER_STRUCTURE = r"""
 """
 
 
-@torch.no_grad() if _HAS_TORCH else (lambda f: f)
-def _torch_block(x, block, params, rows, cache, used, config):
-    """sglang's MiniMaxH3DiTBlock, eager (non-CUDA) path, bf16 on CPU."""
-    bf16 = torch.bfloat16
-    heads, dim, ffn = config.heads, config.head_dim, config.ffn
-    weight = {k: torch.tensor(v).to(bf16) for k, v in block.items()}
+def _torch_block_module(layer: dict, config):
+    """A torch module holding one checkpoint-layout block as ``pack``
+    reads sglang's (``attn.qkv_proj`` etc., bf16; qkv as [q | k | v] row
+    blocks, as sglang's loader stores it)."""
 
-    def rms_norm(value, name, eps):
-        norm = torch.nn.RMSNorm(value.shape[-1], eps=eps, dtype=bf16)
-        norm.weight.data.copy_(weight[name])
-        return norm(value)
+    def holder(**weights):
+        module = torch.nn.Module()
+        for name, value in weights.items():
+            if isinstance(value, torch.nn.Module):
+                setattr(module, name, value)
+            else:
+                param = torch.nn.Parameter(
+                    torch.tensor(value).to(torch.bfloat16), requires_grad=False
+                )
+                setattr(module, name, param)
+        return module
 
-    def modulate(value, shift, scale):
-        return (value * (1.0 + scale.index_select(0, rows))) + shift.index_select(
-            0, rows
-        )
-
-    def gate(value, gate_, other):
-        return value + gate_.index_select(0, rows) * other
-
-    shift1, scale1, gate1, shift2, scale2, gate2 = params
-    # _reorder_grouped_qkv_to_qkv: per-head [q, k, v] rows -> [q; k; v].
-    grouped = weight["attn.qkv_proj.weight"].reshape(heads, 3, dim, -1)
-    qkv_weight = grouped.transpose(0, 1).reshape(3 * heads * dim, -1)
-    h = modulate(rms_norm(x, "norm1.weight", config.eps), shift1, scale1)
-    q, k, v = (h @ qkv_weight.T).chunk(3, dim=-1)
-    q = rms_norm(q.view(-1, heads, dim), "attn.q_norm.weight", config.qk_eps)
-    k = rms_norm(k.view(-1, heads, dim), "attn.k_norm.weight", config.qk_eps)
-    half = cache.shape[-1] // 2
-    cos = torch.cat((cache[:, :half], cache[:, :half]), dim=-1).unsqueeze(1)
-    sin = torch.cat((cache[:, half:], cache[:, half:]), dim=-1).unsqueeze(1)
-
-    def rope(value):
-        rot, rest = value[..., : 2 * half], value[..., 2 * half :]
-        first, second = rot.chunk(2, dim=-1)
-        rotated = torch.cat((-second, first), dim=-1)
-        return torch.cat((rot * cos + rotated * sin, rest), dim=-1)
-
-    q, k = rope(q), rope(k)
-    # Varlen attention over the documents [0, used) and [used, T).
-    scores = torch.einsum("qhd,khd->hqk", q.float(), k.float()) * dim**-0.5
-    padding = torch.arange(x.shape[0]) >= used
-    visible = padding[:, None] == padding[None, :]
-    scores = scores.masked_fill(~visible, float("-inf"))
-    attn = torch.einsum(
-        "hqk,khd->qhd", scores.softmax(-1), v.view(-1, heads, dim).float()
+    heads, dim = config.heads, config.head_dim
+    qkv = np.asarray(layer["attn.qkv_proj.weight"]).reshape(heads, 3, dim, -1)
+    qkv = qkv.transpose(1, 0, 2, 3).reshape(3 * heads * dim, -1)
+    return holder(
+        attn=holder(
+            qkv_proj=holder(weight=qkv),
+            out_proj=holder(weight=layer["attn.out_proj.weight"]),
+            q_norm=holder(weight=layer["attn.q_norm.weight"]),
+            k_norm=holder(weight=layer["attn.k_norm.weight"]),
+        ),
+        mlp=holder(
+            fc1=holder(weight=layer["mlp.fc1.weight"]),
+            fc2=holder(weight=layer["mlp.fc2.weight"]),
+        ),
+        norm1=holder(weight=layer["norm1.weight"]),
+        norm2=holder(weight=layer["norm2.weight"]),
     )
-    out = attn.to(bf16).reshape(x.shape[0], -1) @ weight["attn.out_proj.weight"].T
-    x = gate(x, gate1, out)
-    h = modulate(rms_norm(x, "norm2.weight", config.eps), shift2, scale2)
-    gate_up = h @ weight["mlp.fc1.weight"].T
-    act = torch.nn.functional.silu(gate_up[:, :ffn]) * gate_up[:, ffn:]
-    return gate(x, gate2, act @ weight["mlp.fc2.weight"].T)
+
+
+def _sglang_dit() -> dict:
+    """sglang's MiniMax-H3 DiT module and what a block needs (one rank, SDPA
+    attention); a failure in CI, a skip where sglang's diffusion runtime does
+    not import."""
+    try:
+        from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+            MiniMaxH3DiTArchConfig,
+        )
+        from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+            maybe_init_distributed_environment_and_model_parallel,
+            model_parallel_is_initialized,
+        )
+        from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
+            SDPABackend,
+        )
+        from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as dit
+        from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import (
+            ensure_distributed_env_defaults,
+        )
+    except ImportError as error:
+        if is_in_ci():
+            raise
+        raise unittest.SkipTest(f"sglang's diffusion runtime: {error}")
+    if not model_parallel_is_initialized():
+        ensure_distributed_env_defaults()
+        maybe_init_distributed_environment_and_model_parallel(tp_size=1, sp_size=1)
+    arch = MiniMaxH3DiTArchConfig(
+        num_layers=_CONFIG.layers,
+        token_refiner_num_layers=1,
+        hidden_size=_CONFIG.hidden,
+        num_attention_heads=_CONFIG.heads,
+        attention_head_dim=_CONFIG.head_dim,
+        ffn_hidden_size=_CONFIG.ffn,
+        text_dim=64,
+        time_embed_hidden_size=64,
+        time_embed_dim=64,
+        adaln_out_features=18 * _CONFIG.hidden,
+        final_adaln_out_features=2 * _CONFIG.hidden,
+    )
+    return {"dit": dit, "arch": arch, "sdpa": SDPABackend}
+
+
+def _sglang_block(sglang: dict, layer: dict, index: int):
+    """sglang's block ``index`` holding one checkpoint-layout block of
+    ``_blocks``: qkv as sglang's loader stores it ([q | k | v] row blocks, from
+    each head's q, k, v rows together), the rest as is, bf16."""
+    dit, arch = sglang["dit"], sglang["arch"]
+    block = dit.MiniMaxH3DiTBlock(arch, None, prefix=f"blocks.{index}")
+    block.requires_grad_(False)
+    heads, dim = _CONFIG.heads, _CONFIG.head_dim
+    qkv = torch.tensor(layer["attn.qkv_proj.weight"]).reshape(heads, 3, dim, -1)
+    values = {
+        "attn.qkv_proj.weight": qkv.transpose(0, 1).reshape(3 * heads * dim, -1),
+        **{
+            name: torch.tensor(value)
+            for name, value in layer.items()
+            if name != "attn.qkv_proj.weight"
+        },
+    }
+    params = dict(block.named_parameters())
+    for name, value in values.items():
+        params[name].data.copy_(value.to(params[name].dtype))
+    block = block.to(torch.bfloat16)
+    for module in block.modules():
+        if isinstance(module, dit.MiniMaxH3Attention):
+            module._set_attention_backend(sglang["sdpa"])
+    return block
 
 
 if __name__ == "__main__":

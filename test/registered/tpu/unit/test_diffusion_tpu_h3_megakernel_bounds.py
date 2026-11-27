@@ -18,7 +18,7 @@ os.environ.setdefault("JAX_PLATFORMS", "cpu")
 import numpy as np
 
 from sglang.test.ci.ci_register import register_tpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, is_in_ci
 
 register_tpu_ci(
     est_time=60,
@@ -41,6 +41,8 @@ try:
 
     _HAS_JAX = True
 except ImportError:  # pragma: no cover - depends on JAX availability
+    if is_in_ci():
+        raise
     _HAS_JAX = False
 
 if _HAS_JAX:
@@ -126,9 +128,9 @@ class TestBounds(CustomTestCase):
         np.testing.assert_array_equal(heads, np.repeat(got.layers[:, None], 56, 1))
 
     @unittest.skipUnless(_HAS_JAX, _SKIP)
-    def test_constants_are_the_kernels(self):
-        self.assertEqual(bounds.FIXED_BOUND, mk._FIXED_BOUND)
-        self.assertEqual(bounds.BOUND_SLACK, mk._BOUND_SLACK)
+    def test_default_dims_are_h3s(self):
+        # The kernel takes FIXED_BOUND and BOUND_SLACK from this module; the
+        # default widths are reference.Config's (H3's).
         config = ref.Config()
         self.assertEqual(
             (bounds.HEAD_DIM, bounds.ROPE_DIMS), (config.head_dim, config.rope_dims)
