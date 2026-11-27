@@ -77,7 +77,7 @@ from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import
     ensure_distributed_env_defaults,
 )
 from sglang.test.ci.ci_register import register_tpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, is_in_ci
 
 # Five multi-process runs: 2, 4 and 8 ranks, and failures on 2 and 4.
 register_tpu_ci(
@@ -98,6 +98,9 @@ from sglang_tpu.envs import envs as tpu_envs  # noqa: E402
 from sglang_tpu.multimodal_gen.h3_megakernel import hook, layout, pack  # noqa: E402
 
 _HAS_JAX = importlib.util.find_spec("jax") is not None
+if is_in_ci() and not _HAS_JAX:
+    # The TPU image has JAX: in CI the static-structure and lever cases run.
+    raise ImportError("SGLANG_IS_IN_CI: these tests need JAX")
 _BF16 = torch.bfloat16
 _SHARD = tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN
 # The tiny arch's tile widths (pack.tile_widths imports JAX).
