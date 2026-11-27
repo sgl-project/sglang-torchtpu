@@ -36,12 +36,12 @@ if _REPO_ROOT not in sys.path:
 try:
     import jax.numpy  # noqa: F401
 
+    _HAS_JAX = True
+except ImportError:  # pragma: no cover - depends on JAX availability
+    _HAS_JAX = False
+if _HAS_JAX:  # the megakernel package itself must import
     from sglang_tpu.multimodal_gen.wan_megakernel import reference as ref
     from sglang_tpu.multimodal_gen.wan_megakernel.tiling import Tiling
-
-    _HAS_JAX = True
-except Exception:  # pragma: no cover - depends on JAX availability
-    _HAS_JAX = False
 
 _SKIP = "Requires JAX with Pallas TPU interpret mode"
 
@@ -107,6 +107,31 @@ class TestCrossKvCache(CustomTestCase):
         self.kv(text, request=None)
         self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.state.kv_cache, [])
+
+
+@unittest.skipUnless(_HAS_JAX, _SKIP)
+class TestKernelReason(CustomTestCase):
+    """hook._kernel_reason: what the kernel cannot run is refused before packing."""
+
+    def reason(self, kind="TPU7x", qk_norm="rms_norm_across_heads", **shape):
+        from sglang_tpu.multimodal_gen.wan_megakernel import hook
+
+        model = types.SimpleNamespace(config=types.SimpleNamespace(qk_norm=qk_norm))
+        cfg = ref.Config(**shape)
+        with unittest.mock.patch(
+            "sglang_tpu.pallas_export.get_pallas_tpu_device_kind", return_value=kind
+        ):
+            return hook._kernel_reason(model, cfg, 4)
+
+    def test_refusals(self):
+        self.assertIsNone(self.reason())  # Wan2.2-A14B
+        self.assertIn("not TPU v6 lite", self.reason(kind="TPU v6 lite"))
+        self.assertIn("q/k norm rms_norm", self.reason(qk_norm="rms_norm"))
+        # Wan2.1-T2V-1.3B: 8960 MLP columns do not split into 512-column tiles.
+        wan_1_3b = dict(hidden=1536, heads=12, ffn=8960)
+        self.assertIn("dividing 1536 and 8960", self.reason(**wan_1_3b))
+        with envs_mod().SGLANG_TPU_OPT_WAN_MEGAKERNEL_UP_ROW_CHUNKS.override(3):
+            self.assertIn("up_chunks", self.reason())
 
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)

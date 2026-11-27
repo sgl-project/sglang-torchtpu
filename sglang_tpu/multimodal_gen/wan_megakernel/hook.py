@@ -98,6 +98,39 @@ def _try(what, step, *args, **kwargs):
         return None, f"{what}: {type(error).__name__}: {error}"
 
 
+def _tiling():
+    """The kernel's tiling, with the layout options set in the environment."""
+    from sglang_tpu.multimodal_gen.wan_megakernel.tiling import Tiling
+
+    return Tiling(
+        pipelined_epilogues=envs.SGLANG_TPU_OPT_WAN_MEGAKERNEL_PIPELINED_EPILOGUES.get(),
+        dma_bounds_checks=not envs.SGLANG_TPU_OPT_WAN_MEGAKERNEL_SKIP_BOUNDS_CHECKS.get(),
+        semaphore_checks=not envs.SGLANG_TPU_OPT_WAN_MEGAKERNEL_SKIP_SEMAPHORE_CHECKS.get(),
+        mask_scores=envs.SGLANG_TPU_OPT_WAN_MEGAKERNEL_MASK_SCORES.get(),
+        zero_ahead=envs.SGLANG_TPU_OPT_WAN_MEGAKERNEL_ZERO_AHEAD.get(),
+        up_chunks=envs.SGLANG_TPU_OPT_WAN_MEGAKERNEL_UP_ROW_CHUNKS.get(),
+    )
+
+
+def _kernel_reason(model, cfg, devices: int) -> str | None:
+    """What of ``model`` the kernel cannot run over ``devices``, checked before
+    packing frees the blocks (the kernel itself compiles at the first forward)."""
+    from sglang_tpu.pallas_export import get_pallas_tpu_device_kind
+
+    if (kind := get_pallas_tpu_device_kind()) != "TPU7x":
+        return f"the kernel is built for TPU7x, not {kind}"
+    if model.config.qk_norm != "rms_norm_across_heads":
+        return f"q/k norm {model.config.qk_norm}"
+    tiling = _tiling()
+    try:
+        tiling.check(
+            tiling.row_unit(), devices, cfg.hidden, cfg.ffn, cfg.heads, cfg.text_len
+        )
+    except ValueError as error:
+        return f"tiling: {error}"
+    return None
+
+
 def unsupported_reason(model) -> str | None:
     from torch.distributed.tensor import DTensor
 
@@ -159,7 +192,7 @@ def unsupported_reason(model) -> str | None:
     cfg = pack.config_from_model(model)
     if cfg.heads % ulysses:
         return f"{cfg.heads} heads do not split over Ulysses {ulysses}"
-    return None
+    return _kernel_reason(model, cfg, ulysses)
 
 
 def enable(model) -> bool:
@@ -176,17 +209,8 @@ def enable(model) -> bool:
         get_classifier_free_guidance_world_size,
         get_ulysses_ctx,
     )
-    from sglang_tpu.multimodal_gen.wan_megakernel.tiling import Tiling
 
-    cfg = pack.config_from_model(model)
-    tiling = Tiling(
-        pipelined_epilogues=envs.SGLANG_TPU_OPT_WAN_MEGAKERNEL_PIPELINED_EPILOGUES.get(),
-        dma_bounds_checks=not envs.SGLANG_TPU_OPT_WAN_MEGAKERNEL_SKIP_BOUNDS_CHECKS.get(),
-        semaphore_checks=not envs.SGLANG_TPU_OPT_WAN_MEGAKERNEL_SKIP_SEMAPHORE_CHECKS.get(),
-        mask_scores=envs.SGLANG_TPU_OPT_WAN_MEGAKERNEL_MASK_SCORES.get(),
-        zero_ahead=envs.SGLANG_TPU_OPT_WAN_MEGAKERNEL_ZERO_AHEAD.get(),
-        up_chunks=envs.SGLANG_TPU_OPT_WAN_MEGAKERNEL_UP_ROW_CHUNKS.get(),
-    )
+    cfg, tiling = pack.config_from_model(model), _tiling()
     cfg_ranks, sp = get_classifier_free_guidance_world_size(), get_ulysses_ctx()[0]
     # Register the op first: packing frees the blocks' projections.
     op, error = _try("registering the op", _op_for, cfg, cfg_ranks, sp, tiling)
