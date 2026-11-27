@@ -241,6 +241,13 @@ def _server_args():
         return None
 
 
+def _tpu_device_kind() -> str:
+    """The TPU's device kind, as Pallas spells it ("TPU7x" on v7x)."""
+    from sglang_tpu.pallas_export import get_pallas_tpu_device_kind
+
+    return get_pallas_tpu_device_kind()
+
+
 def _sparse_backend(server_args) -> str | None:
     """The H3 DiT's selected attention backend, if it is a sparse one."""
     resolve = getattr(
@@ -276,6 +283,10 @@ def unsupported_reason(model) -> str | None:
 
     if not current_platform.is_tpu():
         return "not a TPU platform"
+    kind = _tpu_device_kind()
+    if kind != "TPU7x":
+        # Tiled and checked for TPU7x's 64 MiB of VMEM a core only.
+        return f"the kernel is built for TPU7x, not {kind}"
     ulysses, ulysses_rank = get_ulysses_ctx()
     if get_ring_ctx()[0] != 1 or get_tp_world_size() != 1:
         return "needs ring degree 1 and TP 1"
@@ -301,6 +312,10 @@ def unsupported_reason(model) -> str | None:
                 return f"--{flag.replace('_', '-')}"
         if getattr(server_args, "lora_path", None):
             return "LoRA"
+        if getattr(server_args, "comfyui_mode", False):
+            # MiniMaxH3ComfyUIStepStage runs the DiT outside run_request's
+            # per-request refusals (Cache-DiT mounts on the blocks there).
+            return "--comfyui-mode"
         if server_args.residency_mode("transformer") != RESIDENT:
             return "the transformer is not resident on device"
         if server_args.pipeline_config.uses_subblock_attention(server_args):

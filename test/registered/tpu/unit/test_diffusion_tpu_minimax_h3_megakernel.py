@@ -706,6 +706,7 @@ def _server_args(**overrides):
         dit_layerwise_offload=False,
         enable_torch_compile=False,
         lora_path=None,
+        comfyui_mode=False,
     )
     resident = overrides.pop("resident", True)
     subblock = overrides.pop("subblock", False)
@@ -724,6 +725,7 @@ def _server_args(**overrides):
 @contextlib.contextmanager
 def _support(
     tpu=True,
+    kind="TPU7x",
     ulysses=(2, 0),
     world=(2, 0),
     ring=1,
@@ -744,6 +746,7 @@ def _support(
         patch(f"{state}.get_world_rank", return_value=world[1]),
         patch("sglang.multimodal_gen.envs.SGLANG_CACHE_DIT_ENABLED", cache_dit),
         patch.object(hook, "_server_args", return_value=server_args or _server_args()),
+        patch.object(hook, "_tpu_device_kind", return_value=kind),
     ):
         yield
 
@@ -771,6 +774,7 @@ class TestMegakernelRefusals(CustomTestCase):
         block = model.blocks[1]
         cases = [
             ("not a TPU platform", dict(tpu=False), None),
+            ("built for TPU7x, not TPU v6 lite", dict(kind="TPU v6 lite"), None),
             ("ring degree 1 and TP 1", dict(ring=2), None),
             ("ring degree 1 and TP 1", dict(tp=2), None),
             ("Ulysses over the whole world", dict(ulysses=(1, 0), world=(1, 0)), None),
@@ -807,6 +811,11 @@ class TestMegakernelRefusals(CustomTestCase):
                 None,
             ),
             ("LoRA", dict(server_args=_server_args(lora_path="/lora")), None),
+            (
+                "--comfyui-mode",
+                dict(server_args=_server_args(comfyui_mode=True)),
+                None,
+            ),
             ("not resident", dict(server_args=_server_args(resident=False)), None),
             ("sub-block sparse", dict(server_args=_server_args(subblock=True)), None),
             (
