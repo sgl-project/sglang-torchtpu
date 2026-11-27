@@ -137,22 +137,17 @@ class TpuEnvs:
     # blocks' projection weights at load.
     SGLANG_TPU_ENABLE_H3_MEGAKERNEL = EnvBool(False)
     # H3 megakernel: rows a device the packed sequence pads to when a request
-    # fits them (a multiple of 128). Unset: the kernel's padded_rows rule
-    # (4,992 a device at 8 devices for 1344x768x124). With
+    # fits them (a multiple of 128). Unset: the kernel's padded_rows rule. With
     # SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE, 19200 at 2 devices runs
     # the 4 x 9,600 query and phase tiles with 2 x 19,456's key tiles
-    # (h3_megakernel/op.py STRUCTURED_TILINGS; rounding-level against 19456).
-    # 4800 at 8 devices runs 4 x 9,600's query and key tiles, the query tiles
-    # crossing device boundaries (op.py SHAPE_TILINGS; rounding-level against
-    # 4864).
+    # (h3_megakernel/op.py STRUCTURED_TILINGS).
     SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS = EnvInt(None)
     # H3 megakernel: shape the kernel's loops from each request's live length
     # on the host (kernel.stack static_structure): the narrowed last query tile
     # and cut key tile, and with no query tile of padding the dense walk. One
-    # program serves every live length of a loop structure (the 21 prompts of
-    # a 1344x768x124 benchmark set share one), at the row counts checked for
-    # that request (h3_megakernel/op.py STRUCTURED_SHAPES); other row counts
-    # keep the generic walk. Also pads to 19,456 rows a device at 2 devices where
+    # program serves every live length of a loop structure, at the row counts
+    # it was checked at (h3_megakernel/op.py STRUCTURED_SHAPES); other row
+    # counts keep the generic walk. Also pads to 19,456 rows a device at 2 devices where
     # padded_rows gives 18,944 (512-row query tiles) and drops the phase C
     # down-weight prefetch at 4 devices (VMEM headroom at 9,600 rows). Unset:
     # a traced live length takes the generic walk.
@@ -168,13 +163,12 @@ class TpuEnvs:
     SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH = EnvBool(False)
     # H3 megakernel: each rank keeps the AdaLN projections (adaln_proj) of a
     # contiguous ceil(blocks / ranks) of the blocks and frees the other blocks'
-    # at load: of H3's 24.2 GiB a rank, 12.1 / 6.3 / 3.4 GiB stay at 2 / 4 / 8
-    # ranks. Each step a rank projects its own blocks' tables exactly as the
+    # at load. Each step a rank projects its own blocks' tables exactly as the
     # replicated path does, and one all-gather over the sequence-parallel
     # group (every rank) puts all of them in block order: the same tables, bit
     # for bit, as every rank computes the same AdaLN input (each rank checks
     # the all-gather on the device at startup). Every rank must set it (set on
-    # some ranks only, the kernel stays off); a no-op on one rank.
+    # some ranks only, the kernel stays off).
     SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN = EnvBool(False)
     # H3 megakernel kernel levers of the static-structure calls (with
     # SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE), each at the row counts
@@ -188,10 +182,9 @@ class TpuEnvs:
     # instruction-overlay swaps): the same bits.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_SPLIT_ITEMS = EnvBool(False)
     # EPILOGUE_CHUNKS: phase A's QKV epilogue in 64-row chunks and a shorter
-    # last one at 608- and 480-row tiles instead of 32- and 48-row chunks (the
-    # epilogue then runs under its step's matmul instead of partly after it;
-    # 640-row tiles already take 64-row chunks). The same per-row math, may
-    # round differently.
+    # last one instead of the tiling's epilogue rows (the epilogue then runs
+    # under its step's matmul instead of partly after it): the same per-row
+    # math, the same bits.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_EPILOGUE_CHUNKS = EnvBool(False)
     # WIDE_KV: phase B moves and walks the keys two 2,048-key tiles at a time
     # (4,096-key DMAs and key steps, each run as the same 2,048- and 1,024-key
@@ -202,12 +195,12 @@ class TpuEnvs:
     # both), also at 2 x 19,200 rows.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE = EnvBool(False)
     # MODULATE_PIECES: phase A modulates the next row tile one chunk a step
-    # (19 steps at 608-row tiles, 8 at 640, 6 at 480) instead of in one or two
-    # steps whose modulate outlasts their QKV matmul: the same bits.
+    # instead of in one or two steps whose modulate outlasts their QKV matmul:
+    # the same bits.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_MODULATE_PIECES = EnvBool(False)
     # PREFETCH_DOWN: phase C's down projection loads its first weight tile during
     # the up projection at 4 x 9,600 rows too (the other row counts always do;
-    # 63.45 of the 63.94 MiB of VMEM there): the same bits.
+    # VMEM is near its limit there): the same bits.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_PREFETCH_DOWN = EnvBool(False)
     # UNIFORM_ADALN: phase C's row tiles whose rows all read one AdaLN row
     # modulate the MLP input with norm2's shift and scale from one lookup a
@@ -229,9 +222,9 @@ class TpuEnvs:
     # [2^-60, 2^104] (no weight can overflow; weights that flush to zero move a
     # row by under 2^-50 of its sum), instead of by its q/k norm peaks, and
     # tries next the heads whose sums stay 2^8 inside that; phase A then
-    # computes no peaks. Heads the norm bound leaves out (layer 49's) can run
-    # at a fixed max: rounding moves with them (a failed step still recomputes
-    # with the proven layers only).
+    # computes no peaks. Heads the norm bound leaves out can run at a fixed
+    # max: rounding moves with them (a failed step still recomputes with the
+    # proven layers only). Without SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH: a no-op.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH = EnvBool(False)
     # CAST_FIRST: phase B's item epilogue rounds each output tile to bf16 before
     # transposing it (half the bytes through the transposes): the same bits.
@@ -241,11 +234,12 @@ class TpuEnvs:
     # of integer divisions every step (scalar chains the MXUs wait out): the
     # same bits.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_STEP_TABLES = EnvBool(False)
-    # SLAB_MODULATE (with UNIFORM_ADALN): phase C's uniform row tiles modulate
-    # the MLP input a row's rms factor then 256-lane slabs at a time (as phase
-    # A's modulate pieces do) instead of whole rows a chunk: the same bits.
+    # SLAB_MODULATE (with UNIFORM_ADALN; without it a no-op): phase C's uniform
+    # row tiles modulate the MLP input a row's rms factor then 256-lane slabs
+    # at a time (as phase A's modulate pieces do) instead of whole rows a
+    # chunk: the same bits.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_SLAB_MODULATE = EnvBool(False)
-    # H3 megakernel tiling of the static-structure calls (an A/B knob, with
+    # H3 megakernel tiling of the static-structure calls (with
     # SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE): Tiling bounds over each
     # call's own tiling (h3_megakernel/op.py structured_tiling), name=value
     # pairs separated by commas, spaces or "+", e.g. "block_q=4864+
