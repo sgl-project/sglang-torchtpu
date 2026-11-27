@@ -34,6 +34,13 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 
+def _takes_keyword(fn: Callable, name: str) -> bool:
+    return any(
+        param.name == name or param.kind is inspect.Parameter.VAR_KEYWORD
+        for param in inspect.signature(fn).parameters.values()
+    )
+
+
 @dataclass(frozen=True)
 class TimestepPreparationFingerprint:
     num_inference_steps: int
@@ -118,6 +125,11 @@ class TimestepPreparationStage(PipelineStage):
         for callee in self.prepare_extra_set_timesteps_kwargs:
             key, value = callee(batch, server_args)
             assert isinstance(key, str)
+            if value is None and not _takes_keyword(scheduler.set_timesteps, key):
+                # None asks for the scheduler's own value, which a scheduler
+                # without the parameter keeps anyway (e.g. the flow-match Euler
+                # scheduler a rollout request maps a shift-taking one to).
+                continue
             extra_set_timesteps_kwargs[key] = value
             if key == "mu":
                 batch.extra["mu"] = value
