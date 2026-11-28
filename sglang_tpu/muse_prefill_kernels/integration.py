@@ -1961,7 +1961,7 @@ def _ops(
                 )
             return x_slice
 
-        def _ccs_all_gather(x_fp8):
+        def _ccs_all_gather(x_fp8, *, allow_auto: bool = True):
             if use_xor1_ccs_ag:
                 return xor1_bridge_all_gather(
                     x_fp8,
@@ -1969,7 +1969,7 @@ def _ops(
                     tiled=False,
                     xy_torus=(ccs_ag_mode >= 3),
                 )
-            if auto_tp8_ccs_ag and x_fp8.shape[0] >= 64:
+            if allow_auto and auto_tp8_ccs_ag and x_fp8.shape[0] >= 64:
                 return xor1_bridge_all_gather(
                     x_fp8,
                     axis_name=_AXIS,
@@ -2061,7 +2061,7 @@ def _ops(
                         ag_k, wqkvg, wqkvg_scale, cos_k, sin_k, next_fp8=next_fp8
                     )
                 next_fp8_b, ag_k_b = lax.optimization_barrier((next_fp8, ag_k))
-                ag_next = _ccs_all_gather(next_fp8_b)
+                ag_next = _ccs_all_gather(next_fp8_b, allow_auto=False)
                 q_out, gate_out, kv_out = a1_chunk_body(
                     ag_k_b, wqkvg, wqkvg_scale, cos_k, sin_k
                 )
@@ -2081,7 +2081,15 @@ def _ops(
                     ag_k, next_slice, wqkvg, wqkvg_scale, cos_k, sin_k
                 )
 
-            agd_sfx = "_inag" if ccs_fuse_ag_a1 == 3 else ccs_ag_sfx
+            agd_sfx = (
+                "_inag"
+                if ccs_fuse_ag_a1 == 3
+                else (
+                    f"_xag{ccs_ag_mode}"
+                    if ccs_ag_mode > 0
+                    else ("_xagccs" if use_xor1_ccs_ag else "")
+                )
+            )
             a1_chunk_agd_op = export(
                 "a1_chunk_agd_v6" + rpal_sfx + a1_w8_tag + agd_sfx,
                 a1_chunk_agd,
