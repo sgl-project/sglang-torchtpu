@@ -5808,3 +5808,234 @@ def test_w20_prestarted_wo_dma_and_vp3584_tail512_on_wait():
     ))(st_stk, ga, wo, swo, paa, pab, pfg, wpre, spre, wrt, peg)
     for got, exp in zip(pre_o, ref_o):
         np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(exp, np.float32), rtol=0, atol=0)
+
+
+def test_w21_chip_b2_qkv_d2d2_overlap_on_wait_and_aot():
+    """Verify Wave-21 ChipB2 half-K W_qkv overlap under op_d2d2 (selector, on_wait+races, tpu7x AOT)."""
+    import dataclasses
+    from types import SimpleNamespace
+    import jax
+
+    if len(jax.devices("cpu")) < 8:
+        pytest.skip("Requires XLA_FLAGS=--xla_force_host_platform_device_count=8")
+
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.attention.pallas.decode_qkv_epilogue import build_decode_rope_step_tables
+    from sglang_tpu.kernels import decode_collective_bridges_w8 as w8
+    from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_sparse import (
+        default_sparse_decode_config,
+    )
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as bmk
+
+    # 1. Selector contract & aliasing / shape safety guards.
+    def _dummy(shape, dtype=jnp.bfloat16):
+        return SimpleNamespace(shape=shape, dtype=dtype)
+
+    for ws, b_sz, interp, exp in (
+        (8, 32, True, (0, 0, 0)),
+        (8, 32, False, (0, 0, 0)),
+        (8, 64, False, (0, 0, 0)),
+        (8, 64, True, (0, 0, 0)),
+        (8, 128, False, (0, 0, 0)),
+        (8, 256, False, (1024, 64, 256)),
+        (8, 256, True, (0, 0, 0)),
+        (8, 384, False, (0, 0, 0)),
+        (16, 64, False, (0, 0, 0)),
+        (16, 128, False, (0, 0, 0)),
+        (16, 256, False, (0, 0, 0)),
+    ):
+        rp = b_sz // (ws // 2)
+        qkv_c = 1280 if ws == 8 else 640
+        got = w8._select_b2_qkv_d2d2_overlap(
+            world_size=ws, rows=b_sz, r_pair=rp, hidden=8192, qkv_cols=qkv_c,
+            post_pair_full=_dummy((rp, 8192), jnp.bfloat16),
+            next_in_vmem=_dummy((b_sz, 8192), jnp.bfloat16),
+            qkv_dst=_dummy((b_sz, qkv_c), jnp.bfloat16),
+            gate_dst=_dummy((b_sz, 1024 if ws == 8 else 512), jnp.bfloat16),
+            w_qkv_buf=_dummy((8192, qkv_c), jnp.float8_e4m3fn),
+            w_gate_buf=_dummy((8192, 1024 if ws == 8 else 512), jnp.float8_e4m3fn),
+            s_buf=_dummy((rp, 8192), jnp.float32),
+            interpret_mode=interp,
+        )
+        assert got == exp, f"ws={ws} B={b_sz} interp={interp}: got={got} exp={exp}"
+
+    # Alias and dtype guards must reject cleanly.
+    alias_ref = _dummy((64, 8192), jnp.bfloat16)
+    assert w8._select_b2_qkv_d2d2_overlap(
+        world_size=8, rows=256, r_pair=64, hidden=8192, qkv_cols=1280,
+        post_pair_full=alias_ref, next_in_vmem=_dummy((256, 8192)),
+        qkv_dst=alias_ref, gate_dst=_dummy((256, 1024)),
+        w_qkv_buf=_dummy((8192, 1280), jnp.float8_e4m3fn),
+        w_gate_buf=_dummy((8192, 1024), jnp.float8_e4m3fn),
+        s_buf=_dummy((64, 8192), jnp.float32), interpret_mode=False,
+    ) == (0, 0, 0)
+    assert w8._select_b2_qkv_d2d2_overlap(
+        world_size=8, rows=256, r_pair=64, hidden=8192, qkv_cols=1280,
+        post_pair_full=_dummy((64, 8192), jnp.float32), next_in_vmem=_dummy((256, 8192)),
+        qkv_dst=_dummy((256, 1280)), gate_dst=_dummy((256, 1024)),
+        w_qkv_buf=_dummy((8192, 1280), jnp.float8_e4m3fn),
+        w_gate_buf=_dummy((8192, 1024), jnp.float8_e4m3fn),
+        s_buf=_dummy((64, 8192), jnp.float32), interpret_mode=False,
+    ) == (0, 0, 0)
+
+    # 2. Exact VMEM bitcast slot bijection & 0-collision proof across B in {64, 128, 256}.
+    rng = np.random.default_rng(20261132)
+    for b_sz, vmem_ov in ((64, 1024), (128, 512), (256, 1024)):
+        rp = b_sz // 4
+        r_sub, bm_q, tn_q = rp // 2, 64, 256
+        n_sub = bm_q // r_sub
+        ppf = np.full((r_sub, 8192), np.nan, dtype=np.float32)
+        seen = np.zeros((r_sub, 8192), dtype=np.int32)
+        src = rng.standard_normal((b_sz, vmem_ov)).astype(np.float32)
+        for r0 in range(0, b_sz, bm_q):
+            sub_base = r0 // r_sub
+            for cn in range(0, vmem_ov, tn_q):
+                c_base = cn * 8
+                for s_i in range(n_sub):
+                    c0 = c_base + (sub_base + s_i) * tn_q
+                    assert c0 % 128 == 0 and c0 + tn_q <= 8192
+                    seen[:, c0 : c0 + tn_q] += 1
+                    ppf[:, c0 : c0 + tn_q] = src[r0 + s_i * r_sub : r0 + (s_i + 1) * r_sub, cn : cn + tn_q]
+        assert int(seen.max()) == 1 and int(seen.sum()) == b_sz * vmem_ov
+        out = np.empty_like(src)
+        for r0 in range(0, b_sz, bm_q):
+            sub_base = r0 // r_sub
+            for cn in range(0, vmem_ov, tn_q):
+                c_base = cn * 8
+                out[r0 : r0 + bm_q, cn : cn + tn_q] = np.concatenate(
+                    [ppf[:, c_base + (sub_base + s_i) * tn_q : c_base + (sub_base + s_i + 1) * tn_q] for s_i in range(n_sub)],
+                    axis=0,
+                )
+        np.testing.assert_array_equal(out, src)
+
+    # 3. Real CPU interpret on_wait + detect_races + nan regression check on TP=8 B=32 (untouched path).
+    ip_on_wait = pltpu.InterpretParams(
+        dma_execution_mode="on_wait",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    mesh8 = Mesh(np.array(jax.devices("cpu")[:8]), ("model",))
+    B32, H_c, HP_c, qkv_c, gate_c = 32, 1024, 512, 1280, 1024
+    r_p = B32 // 4
+    st_in = (rng.standard_normal((B32, H_c)) * 0.3).astype(np.float32)
+    st_stk = jnp.asarray(np.concatenate([st_in[(r >> 1) * r_p : ((r >> 1) + 1) * r_p] for r in range(8)], axis=0))
+    moe_bf = jnp.asarray((rng.standard_normal((B32, HP_c)) * 0.25).astype(np.float32), jnp.bfloat16)
+    wp2 = jnp.asarray(rng.standard_normal((HP_c, 8 * (H_c // 2))) * 0.04, jnp.float8_e4m3fn)
+    sp2 = jnp.asarray(np.abs(rng.standard_normal((1, 8 * (H_c // 2)))) * 0.02 + 1e-3, jnp.float32)
+    pff_c = jnp.full((1, H_c), 1.02, jnp.float32)
+    pfa_c = jnp.full((1, H_c), 0.93, jnp.float32)
+    pfb_c = jnp.full((1, H_c), 0.87, jnp.float32)
+    nin_c = jnp.full((1, H_c), 1.05, jnp.float32)
+    wq_c = jnp.asarray(rng.standard_normal((H_c, 8 * qkv_c)) * 0.04, jnp.float8_e4m3fn)
+    sq_c = jnp.asarray(np.abs(rng.standard_normal((1, 8 * qkv_c))) * 0.02 + 1e-3, jnp.float32)
+    wg_c = jnp.asarray(rng.standard_normal((H_c, 8 * gate_c)) * 0.04, jnp.float8_e4m3fn)
+    sg_c = jnp.asarray(np.abs(rng.standard_normal((1, 8 * gate_c))) * 0.02 + 1e-3, jnp.float32)
+    cs_c = build_decode_rope_step_tables(
+        jnp.arange(B32, dtype=jnp.int32),
+        jnp.asarray(rng.standard_normal((64, 128)).astype(np.float32) * 0.5),
+    )
+
+    def _run_b2_32(disable_ov: bool):
+        ctx = (
+            mock.patch.object(w8, "_select_b2_qkv_d2d2_overlap", return_value=(0, 0, 0))
+            if disable_ov
+            else mock.patch.object(w8, "_select_b2_qkv_d2d2_overlap", wraps=w8._select_b2_qkv_d2d2_overlap)
+        )
+        with ctx:
+            return jax.jit(
+                jax.shard_map(
+                    lambda *a: w8.moe_to_attn_chip_sharded_bridge_jax(
+                        *a[:12], a[12], world_size=8, sharded_moe_in=False,
+                        fuse_qkv_epi=True, interpret=ip_on_wait,
+                    ),
+                    mesh=mesh8,
+                    in_specs=(
+                        P("model", None), P(), P(None, "model"), P(None, "model"),
+                        P(), P(), P(), P(), P(None, "model"), P(None, "model"), P(None, "model"), P(None, "model"), P(),
+                    ),
+                    out_specs=(P("model", None), P("model"), P("model"), P("model")),
+                    check_vma=False,
+                )
+            )(st_stk, moe_bf, wp2, sp2, pff_c, pfa_c, pfb_c, nin_c, wq_c, sq_c, wg_c, sg_c, cs_c)
+
+    out_ov = _run_b2_32(disable_ov=False)
+    out_ref = _run_b2_32(disable_ov=True)
+    for got_a, ref_a in zip(out_ov, out_ref):
+        np.testing.assert_array_equal(np.asarray(got_a), np.asarray(ref_a))
+
+    # 4. Offline tpu7x=2x2x1 AOT compilation across ChipB2 B=32/64/128/256 & Step (c) B=64/128/256.
+    tpu_devs8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1").devices
+    aot_m8 = Mesh(np.array(sorted(tpu_devs8, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    SD = jax.ShapeDtypeStruct
+    for b_aot in (32, 64, 128, 256):
+        rp_a = b_aot // 4
+        sh_in = b_aot >= 64
+        c_b2 = jax.jit(
+            jax.shard_map(
+                lambda *a, _sh=sh_in: w8.moe_to_attn_chip_sharded_bridge_jax(
+                    *a[:12], a[12], world_size=8, sharded_moe_in=_sh,
+                    fuse_qkv_epi=True,
+                ),
+                mesh=aot_m8,
+                in_specs=(
+                    P("model", None), P("model", None) if sh_in else P(), P("model", None), P(),
+                    P(), P(), P(), P(), P("model", None), P(), P("model", None), P(), P(),
+                ),
+                out_specs=(P("model", None), P("model"), P("model"), P("model")),
+                check_vma=False,
+            )
+        ).lower(
+            SD((8 * rp_a, 8192), jnp.float32),
+            SD((b_aot, 4096), jnp.bfloat16),
+            SD((8 * 4096, 4096), jnp.float8_e4m3fn),
+            SD((4096,), jnp.float32),
+            SD((8192,), jnp.float32),
+            SD((8192,), jnp.float32),
+            SD((8192,), jnp.float32),
+            SD((8192,), jnp.float32),
+            SD((8 * 8192, 1280), jnp.float8_e4m3fn),
+            SD((1280,), jnp.float32),
+            SD((8 * 8192, 1024), jnp.float8_e4m3fn),
+            SD((1024,), jnp.float32),
+            SD((b_aot, 2, 128), jnp.float32),
+        ).compile()
+        assert "tpu_custom_call" in c_b2.as_text()
+
+    sc_in = (
+        P("model"), P("model", None), P(None, "model"), P("model", None), P(), P(), P(), P(),
+        P(None, "model"), P("model"), P(), P(), P(),
+        P("model", None, None), P("model", None, None), P("model", None, None), P("model", None, None), P(),
+        P("model", None), P(), P(), P(), P(), P(), P("model", None), P(), P("model", None), P(),
+        P(), P(), P(), P(), P(), P(), P(),
+    )
+    for b_aot, phys_r, d2, rpa_m in (
+        (64, 128, True, "w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4"),
+        (128, 512, False, "w8,batchfull,g4k,foldcol,pbf16,batch2"),
+        (256, 512, False, "w8,batchfull,g4k,foldcol,pbf16,batch2"),
+    ):
+        rp_a = b_aot // 4
+        cfg_a = default_sparse_decode_config(b_aot, 8, 512)
+        sc_args = (
+            SD((8,), jnp.int32), SD((8 * rp_a, 8192), jnp.float32), SD((b_aot, 8192), jnp.bfloat16),
+            SD((8192, 8192), jnp.float8_e4m3fn), SD((8192,), jnp.float32), SD((8192,), jnp.float32), SD((8192,), jnp.float32), SD((8192,), jnp.float32),
+            SD((8192, 8 * 2048), jnp.float8_e4m3fn), SD((8 * 2048,), jnp.float32), SD((8192, 256), jnp.bfloat16), SD((4096,), jnp.float32),
+            SD((1, 256), jnp.float32), SD((256, 512, 8192), jnp.uint32), SD((256, 8, 8192), jnp.bfloat16),
+            SD((256, 512, 4096), jnp.uint32), SD((256, 8, 4096), jnp.bfloat16), SD((1, 4096), jnp.float32),
+            SD((8 * 4096, 4096), jnp.float8_e4m3fn), SD((4096,), jnp.float32), SD((8192,), jnp.float32), SD((8192,), jnp.float32), SD((8192,), jnp.float32), SD((8192,), jnp.float32),
+            SD((8 * 8192, 1280), jnp.float8_e4m3fn), SD((1280,), jnp.float32), SD((8 * 8192, 1024), jnp.float8_e4m3fn), SD((1024,), jnp.float32),
+            SD((b_aot * 4 + 8, phys_r, 1, 4, 128), jnp.float8_e4m3fn), SD((b_aot,), jnp.int32), SD((b_aot * 4,), jnp.int32),
+            SD((b_aot + 1,), jnp.int32), SD((b_aot + 1,), jnp.int32), SD((3,), jnp.int32), SD((b_aot, 2, 128), jnp.float32),
+        )
+        c_sc = jax.jit(
+            jax.shard_map(
+                lambda *a, _cfg=cfg_a, _d2=d2, _rm=rpa_m: bmk.b1_moe_b2_rpad_chip_sharded_jax(
+                    *a[:34], cos_sin_step=a[34], world_size=8, rpa_sliding_window=2049,
+                    kv_pack_dense2=_d2, rpa_mode_str=_rm, config=_cfg, skip_kv_write=True,
+                ),
+                mesh=aot_m8, in_specs=sc_in, out_specs=(P("model"), P("model"), P("model")), check_vma=False,
+            )
+        ).lower(*sc_args).compile()
+        assert "tpu_custom_call" in c_sc.as_text()
