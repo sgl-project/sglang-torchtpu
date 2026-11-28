@@ -589,8 +589,8 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_PLAN = EnvInt(0)
     SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS = EnvBool(False)
     SGLANG_TPU_MUSE_KERNEL_DECODE_EP_TP2_PAIR_RS = EnvBool(False)
-    # Opt-in B=16 (LC 8K/1K) sparse execution (m_buckets=(8, 16) vs dense) unlocking FREE/MIN_P.
-    SGLANG_TPU_MUSE_KERNEL_DECODE_B16_SPARSE = EnvBool(False)
+    # Default-ON B=16 sparse execution (m_buckets=(8, 16) vs dense), unlocking dynamic FREE/MIN_P; set 0 to opt out.
+    SGLANG_TPU_MUSE_KERNEL_DECODE_B16_SPARSE = EnvBool(True)
     # Opt-in native B=8 decode MoE compile bucket on TP=8 (ep=8).
     SGLANG_TPU_MUSE_KERNEL_DECODE_B8 = EnvBool(False)
     # Opt-in non-uniform per-layer FREE/MIN_P preset or spec ("" = uniform off).

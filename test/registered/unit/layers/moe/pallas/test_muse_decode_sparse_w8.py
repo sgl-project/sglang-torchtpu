@@ -3234,23 +3234,29 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
             "fused_decode_sparse", _MUSE_DIR / "fused_decode_sparse.py"
         )
 
-        # 1. Default-OFF env & nonuniform layer FREE resolution checks.
-        self.assertIs(tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_B16_SPARSE.get(), False)
+        # 1. Default-ON B=16 sparse env (0 opt-out to dense) & nonuniform layer FREE resolution checks.
+        self.assertIs(tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_B16_SPARSE.get(), True)
         self.assertEqual(tpu_envs.SGLANG_TPU_MUSE_DECODE_NONUNIFORM_FREE.get(), "")
 
         prev_b16 = os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_B16_SPARSE")
         try:
-            os.environ["SGLANG_TPU_MUSE_KERNEL_DECODE_B16_SPARSE"] = "1"
-            cfg_b16 = v1_mod.default_sparse_decode_config(16, 8, 512)
-            self.assertEqual(cfg_b16.row_mode, "sparse")
-            self.assertEqual(cfg_b16.tile_m, 16)
-            self.assertEqual(cfg_b16.m_buckets, (8, 16))
-            self.assertEqual(cfg_b16.route_chunk_rows, 16)
+            os.environ.pop("SGLANG_TPU_MUSE_KERNEL_DECODE_B16_SPARSE", None)
+            for cur_ep in (8, 16):
+                cfg_b16 = v1_mod.default_sparse_decode_config(16, cur_ep, 512)
+                self.assertEqual(cfg_b16.row_mode, "sparse")
+                self.assertEqual(cfg_b16.tile_m, 16)
+                self.assertEqual(cfg_b16.m_buckets, (8, 16))
+                self.assertEqual(cfg_b16.route_chunk_rows, 16)
             cfg_b8 = v1_mod.default_sparse_decode_config(8, 8, 512)
             self.assertEqual(cfg_b8.row_mode, "sparse")
             self.assertEqual(cfg_b8.tile_m, 16)
             self.assertEqual(cfg_b8.m_buckets, (8,))
             self.assertEqual(cfg_b8.route_chunk_rows, 8)
+            os.environ["SGLANG_TPU_MUSE_KERNEL_DECODE_B16_SPARSE"] = "0"
+            cfg_b16_dense = v1_mod.default_sparse_decode_config(16, 8, 512)
+            self.assertEqual(cfg_b16_dense.row_mode, "dense")
+            self.assertEqual(cfg_b16_dense.tile_m, 16)
+            self.assertEqual(cfg_b16_dense.m_buckets, (16,))
         finally:
             if prev_b16 is None:
                 os.environ.pop("SGLANG_TPU_MUSE_KERNEL_DECODE_B16_SPARSE", None)
