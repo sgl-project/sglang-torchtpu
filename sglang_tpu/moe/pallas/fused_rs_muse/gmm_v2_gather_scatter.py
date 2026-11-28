@@ -1533,7 +1533,13 @@ def inner_kernel(
                 return acc_n
 
             def _compute_dual_strip_acc(
-                g_s: int, g_e: int, u_s: int, u_e: int
+                g_s: int,
+                g_e: int,
+                u_s: int,
+                u_e: int,
+                *,
+                gs_g: Any = None,
+                gs_u: Any = None,
             ) -> tuple[jax.Array, jax.Array]:
                 if _two_level_pow2 >= 1 and not use_eo_strip_fp8:
                     return _compute_strip_acc(g_s, g_e), _compute_strip_acc(u_s, u_e)
@@ -1569,6 +1575,8 @@ def inner_kernel(
                         hoist_rhs_scale=scoped_w4a8_mode >= 4,
                         skip_lhs_scale_mul=_skip_lhs_sc,
                         k_chain=w4a8_k_chain,
+                        gs_gate_val=gs_g,
+                        gs_up_val=gs_u,
                     )
                 col_size = g_e - g_s
                 use_bf16_inner = fp4_acc_mode == 3
@@ -1671,9 +1679,52 @@ def inner_kernel(
                     if _use_dual_scoped or _direct_silu >= 1:
                         _fuse_g2_amax = _can_fuse_g2_amax and not _out_is_fp8
                         _g1_m128_bf16 = None
+                        _can_fold_g1_bf16_silu = (
+                            _use_dual_scoped
+                            and scoped_w4a8_mode >= 4
+                            and _two_level_pow2 == 0
+                            and w4a8_k_chain == 0
+                            and rhs_qbs >= 256
+                            and (cfgs.tiles.tile_k % rhs_qbs == 0)
+                            and (cfgs.tiles.tile_k // rhs_qbs) >= 8
+                            and (cfgs.tiles.tile_k // rhs_qbs) % 8 == 0
+                            and cfgs.rhs_cfgs.has_scale
+                            and gs_gate_ref is not None
+                            and gs_up_ref is not None
+                            and skip_row_mask
+                            and _out_is_fp8
+                            and _direct_silu >= 1
+                            and fp4_acc_mode == 3
+                            and _skip_lhs_sc
+                            and q_block_size >= cfgs.tiles.tile_k
+                        )
                         for s_n in range(0, half_tile_n, strip_step):
                             e_n = min(half_tile_n, s_n + strip_step)
                             col_w = e_n - s_n
+                            if _can_fold_g1_bf16_silu:
+                                gate_raw, up_raw = _compute_dual_strip_acc(
+                                    s_n,
+                                    e_n,
+                                    half_tile_n + s_n,
+                                    half_tile_n + e_n,
+                                    gs_g=gs_gate_val,
+                                    gs_u=gs_up_val,
+                                )
+                                gate_b16 = gate_raw.astype(jnp.bfloat16)
+                                up_b16 = up_raw.astype(jnp.bfloat16)
+                                prod_b16 = (
+                                    gate_b16
+                                    * jax.nn.sigmoid(
+                                        gate_b16.astype(jnp.float32)
+                                    ).astype(jnp.bfloat16)
+                                    * up_b16
+                                )
+                                tiled_out_ref[:, s_n:e_n] = jnp.clip(
+                                    prod_b16,
+                                    -jnp.bfloat16(448.0),
+                                    jnp.bfloat16(448.0),
+                                ).astype(tiled_out_ref.dtype)
+                                continue
                             if _use_dual_scoped:
                                 gate_acc, up_acc = _compute_dual_strip_acc(
                                     s_n, e_n, half_tile_n + s_n, half_tile_n + e_n
@@ -1985,8 +2036,29 @@ def inner_kernel(
                             jnp.int32(0),
                         )
                 else:
-                    if pnw_full_bf16 is None and pnw_ref is not None:
-                        pnw_full_bf16 = pnw_ref[...].astype(tiled_out_ref.dtype)
+                    _fold_gs_pnw = (
+                        skip_row_mask
+                        and pnw_ref is not None
+                        and cfgs.rhs_cfgs.has_scale
+                        and gs_gate_ref is not None
+                        and jnp.dtype(tiled_out_ref.dtype) == jnp.bfloat16
+                        and use_scoped_w4a8_refs
+                        and scoped_w4a8_mode >= 1
+                        and not use_eo_strip_fp8
+                        and _two_level_pow2 == 0
+                        and fp4_acc_mode in (1, 3)
+                        and _skip_lhs_sc
+                        and q_block_size >= cfgs.tiles.tile_k
+                        and w4a8_k_chain == 0
+                    )
+                    if _fold_gs_pnw:
+                        pnw_gs_bf16 = (pnw_ref[0:1, :] * gs_gate_val).astype(
+                            jnp.bfloat16
+                        )
+                    else:
+                        pnw_gs_bf16 = None
+                        if pnw_full_bf16 is None and pnw_ref is not None:
+                            pnw_full_bf16 = pnw_ref[...].astype(tiled_out_ref.dtype)
                     for s_n in range(0, rhs_tile_n, strip_step):
                         e_n = min(rhs_tile_n, s_n + strip_step)
                         col_size = e_n - s_n
@@ -1995,6 +2067,14 @@ def inner_kernel(
                             e_n,
                             quant_otf=(_otf_inv_scale_bf16 is not None and s_n == 0),
                         )
+                        if _fold_gs_pnw:
+                            tiled_out_ref[:, s_n:e_n] = (
+                                acc_n.astype(jnp.bfloat16)
+                                * pnw_gs_bf16[
+                                    0:1, n_tile_offset + s_n : n_tile_offset + e_n
+                                ]
+                            )
+                            continue
                         if cfgs.rhs_cfgs.has_scale and gs_gate_ref is not None:
                             acc_n = acc_n.astype(acc_ref.dtype) * gs_gate_val
                         if skip_row_mask:
