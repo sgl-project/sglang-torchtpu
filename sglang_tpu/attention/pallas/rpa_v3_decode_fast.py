@@ -174,7 +174,7 @@ def _uses_ring4k_group(
         and decode_query_size == 1
         and (kv_pack_bd4 or kv_pack_dense2)
         and probe is None
-        and b_tokens >= 32
+        and b_tokens >= 16
         and b_tokens % cfg.ring_group_size == 0
         and max_num_seqs == b_tokens
     )
@@ -603,7 +603,7 @@ def parse_decode_fast_config(
             or (use_w7 and kv_cap_tokens > 20480 and decode_query_size == 1)
             or (
                 b_tokens is not None
-                and b_tokens >= 32
+                and b_tokens >= 16
                 and (kv_pack_bd4 or kv_pack_dense2)
                 and 4096 < kv_cap_tokens <= 20480
                 and decode_query_size == 1
@@ -613,7 +613,7 @@ def parse_decode_fast_config(
                 and "dyn2k" not in toks_cfg
                 and not explicit_streamdyn
                 and (
-                    use_w7
+                    (use_w7 and b_tokens >= 32)
                     or batch_full
                     or "b4" in toks_cfg
                     or "batch4" in toks_cfg
@@ -627,7 +627,7 @@ def parse_decode_fast_config(
                 kv_pack_bd4
                 and not explicit_ring4k
                 and b_tokens is not None
-                and b_tokens >= 32
+                and b_tokens >= 16
                 and 4096 < kv_cap_tokens <= 20480
                 and "c4096" not in toks_cfg
             )
@@ -636,7 +636,7 @@ def parse_decode_fast_config(
             chunk_sz = 8192 if use_ring8k else 4096
             coalesce_dma = (
                 False
-                if (b_tokens is not None and b_tokens >= 32 and (kv_pack_bd4 or kv_pack_dense2))
+                if (b_tokens is not None and b_tokens >= 16 and (kv_pack_bd4 or kv_pack_dense2))
                 else (use_w7 or explicit_ring4k or raw == "shared16_host")
             )
         elif explicit_dyn_chunk and decode_query_size == 1 and 4096 < kv_cap_tokens <= 20480:
@@ -4198,8 +4198,8 @@ def _run_rpad_vmem_core(
         meta_base_off: int = 0,
     ):
         """Grouped-sequence blocked ring attention for ``ring4k`` and ``shared*`` private tails."""
-        short_pg = 2 if (init_from_hoist and blk_pg > 2 and page_size == 512) else 0
-        mid_pg = 8 if (short_pg > 0 and blk_pg == 16) else 0
+        short_pg = 2 if (blk_pg > 2 and page_size == 512) else 0
+        mid_pg = 8 if (short_pg > 0 and blk_pg == 16) else (4 if (short_pg > 0 and blk_pg == 8) else 0)
         ahead_rg = num_slots - 1
         q_grp_out_rows = q_out_head_rows * dq
         n_grp = cdiv(n_seqs, grp_sz)
