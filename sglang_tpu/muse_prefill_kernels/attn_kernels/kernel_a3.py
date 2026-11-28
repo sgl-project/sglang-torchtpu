@@ -1040,19 +1040,23 @@ def pallas_gate_static_fp8_quant(
     t_len, k_local = gate.shape
     tm_eff = min(tm, t_len)
     has_skip = valid_tokens_1d is not None
+    is_rpa_packed = rpa_packed_out and normed_attn_out.size != t_len * k_local
     from sglang_tpu.envs import envs as _tpu_envs
 
     zs_env = getattr(_tpu_envs, "SGLANG_TPU_MUSE_KERNEL_A3_ZERO_SPILL_PROLOGUE", None)
     use_zero_spill = bool(zs_env is not None and zs_env.get()) or (t_len % tm_eff != 0)
     if use_zero_spill:
-        tm_eff = min(tm_eff, 128)
+        # Non-packed path (`_static_quant_tile_sub128`) already tiles VREG ops by
+        # `sub_r <= 128`, so keep `tm_eff <= 1024` DMAs instead of clamping to 128.
+        tm_cap = 128 if is_rpa_packed else (1024 if k_local <= 1024 else 512)
+        tm_eff = min(tm_eff, tm_cap)
     if t_len % tm_eff != 0:
-        for cand_tm in (512, 256, 128, 64):
+        for cand_tm in (1024, 512, 256, 128, 64):
             if cand_tm <= t_len and t_len % cand_tm == 0:
                 tm_eff = cand_tm
                 break
 
-    if rpa_packed_out and normed_attn_out.size != t_len * k_local:
+    if is_rpa_packed:
         num_q_slices = k_local // 128
         attn_5d = normed_attn_out.reshape(1, t_len, num_q_slices, 2, 128)
 
@@ -1200,6 +1204,7 @@ def pallas_gate_static_fp8_quant(
                 dimension_semantics=("parallel",),
                 vmem_limit_bytes=vmem_limit_mb * (1 << 20),
             ),
+            name=f"pallas_gate_static_fp8_quant_tm{tm_eff}",
         )(normed_attn_out, gate)
 
     def _static_quant_skip(vtok_ref, attn_ref, gate_ref, q_out_ref, *scratch):
