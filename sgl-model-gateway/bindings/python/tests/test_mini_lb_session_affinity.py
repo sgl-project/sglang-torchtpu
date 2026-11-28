@@ -579,3 +579,47 @@ def test_start_honors_sglang_timeout_keep_alive_env_override(monkeypatch):
         "timeout_keep_alive": 120,
     }
     assert type(captured["kwargs"]["timeout_keep_alive"]) is int
+
+
+@pytest.mark.unit
+def test_session_affinity_guardrail_env_overrides(monkeypatch):
+    # Default: decode waiting > 24 rejects with EngineOverloaded.
+    monkeypatch.delenv("SGLANG_MINI_LB_DECODE_MAX_WAITING_REQS", raising=False)
+    monkeypatch.delenv(
+        "SGLANG_MINI_LB_PREFILL_MAX_WAITING_UNCACHED_TOKENS", raising=False
+    )
+    policy_default = SessionAffinityPolicy()
+    policy_default.loads.update(D1, {"num_running_reqs": 32, "num_waiting_reqs": 40})
+    with pytest.raises(EngineOverloaded):
+        policy_default.select(
+            prefill_urls=[P1, P2], decode_urls=[D1], routing_key="s-1"
+        )
+
+    # Raising the threshold allows 40 waiting reqs and rejects 65.
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_MAX_WAITING_REQS", "64")
+    policy_raised = SessionAffinityPolicy()
+    policy_raised.loads.update(D1, {"num_running_reqs": 32, "num_waiting_reqs": 40})
+    _, decode = policy_raised.select(
+        prefill_urls=[P1, P2], decode_urls=[D1], routing_key="s-1"
+    )
+    assert decode.engine == D1
+    policy_raised.loads.update(D1, {"num_running_reqs": 32, "num_waiting_reqs": 65})
+    with pytest.raises(EngineOverloaded):
+        policy_raised.select(prefill_urls=[P1, P2], decode_urls=[D1], routing_key="s-1")
+
+    # Setting <= 0 disables both decode and prefill guardrails.
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_MAX_WAITING_REQS", "0")
+    monkeypatch.setenv("SGLANG_MINI_LB_PREFILL_MAX_WAITING_UNCACHED_TOKENS", "0")
+    policy_off = SessionAffinityPolicy()
+    policy_off.loads.update(D1, {"num_running_reqs": 32, "num_waiting_reqs": 500})
+    policy_off.loads.update(
+        P1, {"num_waiting_reqs": 10, "num_waiting_uncached_tokens": 10_000_000}
+    )
+    policy_off.loads.update(
+        P2, {"num_waiting_reqs": 10, "num_waiting_uncached_tokens": 10_000_000}
+    )
+    prefill, decode = policy_off.select(
+        prefill_urls=[P1, P2], decode_urls=[D1], routing_key="s-2"
+    )
+    assert prefill.engine in {P1, P2}
+    assert decode.engine == D1
