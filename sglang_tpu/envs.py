@@ -1601,6 +1601,10 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_DECODE_FUSE_L61 = EnvBool(True)
     # Wave-18 kill-switch for fused L0 [embed + norms + QKV/RoPE/gate + L0 RPAd] megakernel.
     SGLANG_TPU_MUSE_DECODE_FUSE_L0 = EnvBool(True)
+    # Wave-20 kill-switch for fused K=2 two-layer Step (c) decode superkernel
+    # (pairs consecutive eligible Step (c) layers in one pallas_call with VMEM carry +
+    # Layer-B wo DMA prestart overlapped under Layer-A RPAd). Requires STEP_C_SUPERKERNEL.
+    SGLANG_TPU_MUSE_DECODE_STEP_C_K2 = EnvBool(True)
     # Wave-8 fuse decode QKV RMSNorm + RoPE + KV FP8 quant epilogue directly into Bridge 2b & L0.
     SGLANG_TPU_MUSE_DECODE_BRIDGE_QKV_EPI = EnvBool(False)
     # Wave-9 unlock fused in-VMEM QKV/RoPE/FP8-KV epilogue on TP=16 (qkv_cols=640, 8Q/1KV) across

@@ -3818,6 +3818,7 @@ class MuseSparkDecoderLayer(nn.Module):
         *,
         n_tok: int,
         tp: int,
+        allow_large_b: Optional[bool] = None,
     ) -> Optional[dict]:
         """Resolve RPAd buffers and compatibility plan for Step (c) superkernels."""
         from sglang_tpu.muse_megakernel.decode.b1_moe_b2_kernel import (
@@ -3908,6 +3909,7 @@ class MuseSparkDecoderLayer(nn.Module):
             max_num_seqs=n_seqs_step_c,
             shared_group_size=shared_grp_step_c,
             has_shared_prefix=(dist_len > 3),
+            allow_large_b=allow_large_b,
         )
         if not (step_c_rpa_ok and (tp != 16 or cfg_rpa.num_slots <= 4)):
             return None
@@ -6501,6 +6503,399 @@ class MuseSparkTextModel(nn.Module):
         )
         return stream_l0, gated_l0
 
+    @staticmethod
+    def _pack_step_c_vecs_f32_torch(
+        lyr: MuseSparkDecoderLayer,
+        next_ln: MuseSparkRMSNorm,
+        next_attn: MuseSparkAttention,
+        *,
+        replicated: bool,
+    ) -> Optional[torch.Tensor]:
+        """Pack one layer's 14 static ``f32`` Step (c) vectors into ``(1, total_cols)`` own-storage ``f32``."""
+        mlp = lyr.mlp
+        pre_s_key = "_w7_spre" if replicated else "_w8_spre_pair"
+        post_s_key = "_w7_spost" if replicated else "_w9_spost_pair"
+        pre_w_key = "_w7_wpre_w8k" if replicated else "_w8_wpre_pair_w8k"
+        post_w_key = "_w7_wpost_w8k" if replicated else "_w9_wpost_pair_w8k"
+        if (
+            lyr.self_attn._o_proj_scale is None
+            or pre_s_key not in mlp._buffers
+            or post_s_key not in mlp._buffers
+            or pre_w_key not in mlp._buffers
+            or post_w_key not in mlp._buffers
+            or "_w7_wqkv_w8k" not in next_attn._buffers
+            or "_w7_wgate_w8k" not in next_attn._buffers
+            or "_w7_sqkv" not in next_attn._buffers
+            or "_w7_sgate" not in next_attn._buffers
+        ):
+            return None
+        pre_ff_gain = lyr.pre_feedforward_layernorm.gain()
+        pre_exp_gain = mlp.pre_expert_norm.gain()
+        post_ff_gain = lyr.post_feedforward_layernorm.gain()
+        next_in_gain = next_ln.gain()
+        if any(
+            g is None
+            for g in (pre_ff_gain, pre_exp_gain, post_ff_gain, next_in_gain)
+        ):
+            return None
+        from sglang_tpu.muse_megakernel.decode.b1_moe_b2_k2_kernel import (
+            step_c_vecs_f32_layout,
+        )
+
+        layout = step_c_vecs_f32_layout(
+            pre_cols=int(mlp._buffers[pre_w_key].shape[1]),
+            post_cols=int(mlp._buffers[post_w_key].shape[1]),
+            qkv_cols=int(next_attn._buffers["_w7_wqkv_w8k"].shape[1]),
+            gate_cols=int(next_attn._buffers["_w7_wgate_w8k"].shape[1]),
+        )
+        parts = (
+            lyr.self_attn._o_proj_scale,
+            lyr.post_attention_residual_gate.alpha,
+            lyr.post_attention_residual_gate.beta,
+            pre_ff_gain,
+            mlp._buffers[pre_s_key],
+            pre_exp_gain,
+            mlp._norm_2d(),
+            mlp._buffers[post_s_key],
+            post_ff_gain,
+            lyr.post_feedforward_residual_gate.alpha,
+            lyr.post_feedforward_residual_gate.beta,
+            next_in_gain,
+            next_attn._buffers["_w7_sqkv"],
+            next_attn._buffers["_w7_sgate"],
+        )
+        vecs_1d = [t.detach().to(torch.float32).reshape(1, -1) for t in parts]
+        for (nm, _, w), t in zip(layout, vecs_1d):
+            if int(t.shape[1]) != int(w):
+                return None
+        return torch.cat(vecs_1d, dim=1).contiguous().clone()
+
+    @staticmethod
+    def _step_c_k2_scalar_cfg(
+        lyr_a: MuseSparkDecoderLayer,
+        next_ln_a: MuseSparkRMSNorm,
+        next_attn_a: MuseSparkAttention,
+        lyr_b: MuseSparkDecoderLayer,
+        next_ln_b: MuseSparkRMSNorm,
+        next_attn_b: MuseSparkAttention,
+    ) -> Optional[tuple]:
+        """Return baked 16-tuple of layer-pair static scalars if both layers share identical norm/router config."""
+        shared_a = (
+            float(lyr_a.post_attention_layernorm.eps),
+            float(lyr_a.pre_feedforward_layernorm.eps),
+            bool(lyr_a.pre_feedforward_layernorm.scale_input),
+            float(lyr_a.mlp.router_multiplier),
+            float(lyr_a.mlp.pre_expert_norm.eps),
+            bool(lyr_a.mlp.pre_expert_norm.scale_input),
+            float(lyr_a.post_feedforward_layernorm.eps),
+            bool(lyr_a.post_feedforward_layernorm.scale_input),
+            float(next_ln_a.eps),
+            bool(next_ln_a.scale_input),
+            float(next_attn_a.norm_eps),
+            float(next_attn_a.query_scale),
+        )
+        shared_b = (
+            float(lyr_b.post_attention_layernorm.eps),
+            float(lyr_b.pre_feedforward_layernorm.eps),
+            bool(lyr_b.pre_feedforward_layernorm.scale_input),
+            float(lyr_b.mlp.router_multiplier),
+            float(lyr_b.mlp.pre_expert_norm.eps),
+            bool(lyr_b.mlp.pre_expert_norm.scale_input),
+            float(lyr_b.post_feedforward_layernorm.eps),
+            bool(lyr_b.post_feedforward_layernorm.scale_input),
+            float(next_ln_b.eps),
+            bool(next_ln_b.scale_input),
+            float(next_attn_b.norm_eps),
+            float(next_attn_b.query_scale),
+        )
+        if shared_a != shared_b:
+            return None
+        return (
+            *shared_a,
+            float(next_attn_a.attn.scaling),
+            float(next_attn_a.norm_eps),
+            float(next_attn_b.attn.scaling),
+            float(next_attn_b.norm_eps),
+        )
+
+    def _maybe_forward_step_c_k2(
+        self,
+        *,
+        layer_idx: int,
+        stream: torch.Tensor,
+        carried_gated: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+        cos_sin_step: Optional[torch.Tensor],
+        n_tok: int,
+        replicated: bool,
+        pending_step_c_kv_writes: list,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """Run fused K=2 two-layer Step (c) superkernel for ``(layer_idx, layer_idx + 1)`` when eligible."""
+        k2_flag = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_STEP_C_K2", None)
+        step_c_flag = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_STEP_C_SUPERKERNEL", None)
+        if (
+            k2_flag is None
+            or not bool(k2_flag.get())
+            or step_c_flag is None
+            or not bool(step_c_flag.get())
+            or carried_gated is None
+            or layer_idx + 2 >= self.end_layer
+            or layer_idx in self._capture_slots_by_layer
+            or (layer_idx + 1) in self._capture_slots_by_layer
+            or forward_batch is None
+            or not forward_batch.forward_mode.is_decode()
+        ):
+            return None
+        capture_mode = getattr(forward_batch, "capture_hidden_mode", CaptureHiddenMode.NULL)
+        if capture_mode is not None and capture_mode.is_full():
+            return None
+        if replicated:
+            if not bool(self.__dict__.get("_w20_step_c_k2_rep_b16_ready", False)) or n_tok not in (8, 16):
+                return None
+        else:
+            from sglang_tpu.muse_megakernel.decode.b1_moe_b2_k2_kernel import (
+                _CHIP_B1_SUPPORTS_PRESTARTED_WO,
+            )
+
+            allowed_chip_b = (64, 128) if _CHIP_B1_SUPPORTS_PRESTARTED_WO else (64,)
+            if (
+                not bool(self.__dict__.get("_w20_step_c_k2_chip_ready", False))
+                or n_tok not in allowed_chip_b
+            ):
+                return None
+
+        lyr_a = self.layers[layer_idx]
+        lyr_b = self.layers[layer_idx + 1]
+        next_ln_a = lyr_b.input_layernorm
+        next_attn_a = lyr_b.self_attn
+        next_ln_b = self.layers[layer_idx + 2].input_layernorm
+        next_attn_b = self.layers[layer_idx + 2].self_attn
+        tp = _layer_tp_size(lyr_a.self_attn.o_proj)
+        if tp not in (8, 16) or _layer_tp_size(lyr_b.self_attn.o_proj) != tp:
+            return None
+        tp_epi_ok = tp == 8 or bool(tpu_envs.SGLANG_TPU_MUSE_DECODE_TP16_QKV_EPI.get())
+        if not (
+            tp_epi_ok
+            and bool(lyr_a.__dict__.get("_w8_bridge_qkv_epi", False))
+            and bool(lyr_b.__dict__.get("_w8_bridge_qkv_epi", False))
+            and getattr(next_attn_a, "decode_attn_gate_fuse", False)
+            and getattr(next_attn_b, "decode_attn_gate_fuse", False)
+            and lyr_a._can_run_b1_moe_superkernel(
+                n_tok, tp=tp, is_dec_step=True, replicated=replicated
+            )
+            and lyr_b._can_run_b1_moe_superkernel(
+                n_tok, tp=tp, is_dec_step=True, replicated=replicated
+            )
+        ):
+            return None
+
+        vecs_key = "_w9_step_c_vecs_f32_rep" if replicated else "_w9_step_c_vecs_f32_chip"
+        w_pre_key = "_w7_wpre_w8k" if replicated else "_w8_wpre_pair_w8k"
+        w_post_key = "_w7_wpost_w8k" if replicated else "_w9_wpost_pair_w8k"
+        mlp_a, mlp_b = lyr_a.mlp, lyr_b.mlp
+        if (
+            vecs_key not in lyr_a._buffers
+            or vecs_key not in lyr_b._buffers
+            or w_pre_key not in mlp_a._buffers
+            or w_pre_key not in mlp_b._buffers
+            or w_post_key not in mlp_a._buffers
+            or w_post_key not in mlp_b._buffers
+            or "_w7_wqkv_w8k" not in next_attn_a._buffers
+            or "_w7_wgate_w8k" not in next_attn_a._buffers
+            or "_w7_wqkv_w8k" not in next_attn_b._buffers
+            or "_w7_wgate_w8k" not in next_attn_b._buffers
+        ):
+            return None
+
+        has_rope_a = next_attn_a.rotary_emb is not None
+        has_rope_b = next_attn_b.rotary_emb is not None
+        if (has_rope_a or has_rope_b) and cos_sin_step is None:
+            return None
+        if not (
+            _can_use_bridge_qkv_epi(n_tok, next_attn_a, cos_sin_step, forward_batch, max_tok=384)
+            and _can_use_bridge_qkv_epi(n_tok, next_attn_b, cos_sin_step, forward_batch, max_tok=384)
+        ):
+            return None
+
+        scalar_cfg = self._step_c_k2_scalar_cfg(
+            lyr_a, next_ln_a, next_attn_a, lyr_b, next_ln_b, next_attn_b
+        )
+        if scalar_cfg is None:
+            return None
+
+        w_rtr_a = mlp_a._buffers["_w7_wrouter_km"]
+        w_rtr_b = mlp_b._buffers["_w7_wrouter_km"]
+        bf16_router = w_rtr_a.dtype == torch.bfloat16
+        num_rep = int(mlp_a.__dict__.get("_fused_decode_num_replicas", 0))
+        has_spec = bool(mlp_a.__dict__.get("_fused_decode_has_spec_slot", False))
+        cost_mode = str(mlp_a.__dict__.get("_fused_decode_replica_cost_mode", "tiles"))
+        fp_a = mlp_a._free_params_for_batch(n_tok)
+        fp_b = mlp_b._free_params_for_batch(n_tok)
+        if (
+            (w_rtr_b.dtype == torch.bfloat16) != bf16_router
+            or int(mlp_b.__dict__.get("_fused_decode_num_replicas", 0)) != num_rep
+            or bool(mlp_b.__dict__.get("_fused_decode_has_spec_slot", False)) != has_spec
+            or str(mlp_b.__dict__.get("_fused_decode_replica_cost_mode", "tiles")) != cost_mode
+            or (fp_a is None) != (fp_b is None)
+        ):
+            return None
+
+        ctx_a = lyr_a._resolve_step_c_rpa_context(
+            next_attn_a, forward_batch, n_tok=n_tok, tp=tp
+        )
+        ctx_b = lyr_b._resolve_step_c_rpa_context(
+            next_attn_b, forward_batch, n_tok=n_tok, tp=tp
+        )
+        if ctx_a is None or ctx_b is None:
+            return None
+        if (
+            ctx_a["dense2"] != ctx_b["dense2"]
+            or ctx_a["bd4"] != ctx_b["bd4"]
+            or (ctx_a["kv_layer_idx"] is None) != (ctx_b["kv_layer_idx"] is None)
+            or ctx_a["rpa_mode_str"] != ctx_b["rpa_mode_str"]
+        ):
+            return None
+        if (
+            not replicated
+            and n_tok == 128
+            and ctx_a["dense2"]
+            and (not ctx_a["bd4"])
+            and bool(tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8.get())
+            and int(tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH.get()) <= 128
+            and (
+                int(getattr(mlp_a, "_fused_decode_block", 512)) >= 256
+                or int(getattr(mlp_b, "_fused_decode_block", 512)) >= 256
+            )
+        ):
+            # Re-verify with allow_large_b=False (matches single-layer Step (c) L4532-4552).
+            if (
+                lyr_a._resolve_step_c_rpa_context(
+                    next_attn_a, forward_batch, n_tok=n_tok, tp=tp, allow_large_b=False
+                )
+                is None
+                or lyr_b._resolve_step_c_rpa_context(
+                    next_attn_b, forward_batch, n_tok=n_tok, tp=tp, allow_large_b=False
+                )
+                is None
+            ):
+                return None
+
+        has_lidx = ctx_a["kv_layer_idx"] is not None
+        has_pg_b = ctx_b["page_indices"] is not ctx_a["page_indices"]
+        has_dist_b = ctx_b["distribution"] is not ctx_a["distribution"]
+
+        from sglang_tpu.muse_megakernel.decode.b1_moe_ops import (
+            get_b1_moe_b2_rpad_k2_chip_sharded_op,
+            get_b1_moe_b2_rpad_k2_replicated_b16_op,
+        )
+
+        op_fn = (
+            get_b1_moe_b2_rpad_k2_replicated_b16_op
+            if replicated
+            else get_b1_moe_b2_rpad_k2_chip_sharded_op
+        )
+        op_k2 = op_fn(
+            tp,
+            bf16_router=bf16_router,
+            num_replicas=num_rep,
+            has_spec_slot=has_spec,
+            replica_cost_mode=cost_mode,
+            has_rope_a=has_rope_a,
+            has_rope_b=has_rope_b,
+            has_page_indices_b=has_pg_b,
+            has_distribution_b=has_dist_b,
+            has_free_params=(fp_a is not None),
+            has_layer_idx=has_lidx,
+            kv_pack_dense2=ctx_a["dense2"],
+            kv_pack_bd4=ctx_a["bd4"],
+            rpa_mode_str_a=ctx_a["rpa_mode_str"],
+            rpa_mode_str_b=ctx_b["rpa_mode_str"],
+            rpa_sliding_window_a=ctx_a["sw"],
+            rpa_sliding_window_b=ctx_b["sw"],
+            scalar_cfg=scalar_cfg,
+        )
+
+        def _lay_tensors(lyr_obj, mlp_obj, next_attn_obj, ctx_obj):
+            ex = mlp_obj.experts
+            has_sh = "_decode_fp4_w1" in mlp_obj._buffers
+            w1_t = mlp_obj._buffers["_decode_fp4_w1"] if has_sh else ex.w13_weight
+            s1_t = mlp_obj._buffers["_decode_fp4_s1"] if has_sh else ex.w13_weight_scale
+            w2_t = mlp_obj._buffers["_decode_fp4_w2"] if has_sh else ex.w2_weight
+            s2_t = mlp_obj._buffers["_decode_fp4_s2"] if has_sh else ex.w2_weight_scale
+            return (
+                lyr_obj.self_attn._o_proj_w8k,
+                mlp_obj._buffers[w_pre_key],
+                mlp_obj._buffers["_w7_wrouter_km"],
+                mlp_obj._bias_2d(),
+                w1_t,
+                s1_t,
+                w2_t,
+                s2_t,
+                mlp_obj._buffers[w_post_key],
+                next_attn_obj._buffers["_w7_wqkv_w8k"],
+                next_attn_obj._buffers["_w7_wgate_w8k"],
+                lyr_obj._buffers[vecs_key],
+                ctx_obj["kv_cache"],
+            )
+
+        cs_tail = (cos_sin_step,) if (has_rope_a or has_rope_b) else ()
+        pg_b_tail = (ctx_b["page_indices"],) if has_pg_b else ()
+        dist_b_tail = (ctx_b["distribution"],) if has_dist_b else ()
+        rep_tail = (
+            (
+                mlp_a._fused_decode_rep_w1,
+                mlp_a._fused_decode_rep_s1,
+                mlp_a._fused_decode_rep_w2,
+                mlp_a._fused_decode_rep_s2,
+                mlp_a._fused_decode_replica_meta,
+                mlp_b._fused_decode_rep_w1,
+                mlp_b._fused_decode_rep_s1,
+                mlp_b._fused_decode_rep_w2,
+                mlp_b._fused_decode_rep_s2,
+                mlp_b._fused_decode_replica_meta,
+            )
+            if num_rep > 0
+            else ()
+        )
+        spec_tail = (
+            (mlp_a._fused_decode_spec_slot, mlp_b._fused_decode_spec_slot)
+            if has_spec
+            else ()
+        )
+        fp_tail = (fp_a, fp_b) if fp_a is not None else ()
+        lidx_tail = (ctx_a["kv_layer_idx"], ctx_b["kv_layer_idx"]) if has_lidx else ()
+
+        next_stream, next_gated, kv_merged_a, kv_merged_b = op_k2(
+            mlp_a._fused_decode_rank,
+            stream,
+            carried_gated,
+            ctx_a["kv_lens"],
+            ctx_a["page_indices"],
+            ctx_a["cu_q_lens"],
+            ctx_a["cu_kv_lens"],
+            ctx_a["distribution"],
+            *_lay_tensors(lyr_a, mlp_a, next_attn_a, ctx_a),
+            *_lay_tensors(lyr_b, mlp_b, next_attn_b, ctx_b),
+            *cs_tail,
+            *pg_b_tail,
+            *dist_b_tail,
+            *rep_tail,
+            *spec_tail,
+            *fp_tail,
+            *lidx_tail,
+            float(getattr(next_attn_a.attn, "k_scale_float", None) or 1.0),
+            float(getattr(next_attn_a.attn, "v_scale_float", None) or 1.0),
+            float(getattr(next_attn_b.attn, "k_scale_float", None) or 1.0),
+            float(getattr(next_attn_b.attn, "v_scale_float", None) or 1.0),
+        )
+        MuseSparkDecoderLayer._enqueue_or_write_step_c_kv(
+            ctx_a, kv_merged_a, next_attn_a, pending_step_c_kv_writes
+        )
+        MuseSparkDecoderLayer._enqueue_or_write_step_c_kv(
+            ctx_b, kv_merged_b, next_attn_b, pending_step_c_kv_writes
+        )
+        return next_stream, next_gated
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -6914,6 +7309,29 @@ class MuseSparkTextModel(nn.Module):
                     layer_idx += 1
                     continue
             if use_cross_layer_norm or use_w7_relay:
+                if (
+                    use_w7_relay
+                    and carried_gated is not None
+                    and not use_tok_sharded_relay
+                    and layer_idx + 2 < self.end_layer
+                ):
+                    k2_out = self._maybe_forward_step_c_k2(
+                        layer_idx=layer_idx,
+                        stream=stream,
+                        carried_gated=carried_gated,
+                        forward_batch=forward_batch,
+                        cos_sin_step=cos_sin_step,
+                        n_tok=n_tok_in,
+                        replicated=(not use_chip_sharded_relay),
+                        pending_step_c_kv_writes=pending_step_c_kv_writes,
+                    )
+                    if k2_out is not None:
+                        stream, carried_gated = k2_out
+                        carried_prepared_qkvg = None
+                        carried_qkv_gate = None
+                        carried_attn_input = None
+                        layer_idx += 2
+                        continue
                 has_next = layer_idx + 1 < self.end_layer
                 next_ln = (
                     self.layers[layer_idx + 1].input_layernorm if has_next else None
@@ -7776,6 +8194,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
         prewarm_ok = warm_tp in SUPPORTED_WORLD_SIZES and dist_ok
         b1_moe_b2_layer_flags = [False] * (self.end_layer - self.start_layer)
         can_fuse_l0_base = False
+        step_c_k2_cfgs: list[tuple] = []
         if prewarm_ok:
             if (tok_sharded and all_tok_sh_ready) or (
                 chip_sharded and all_chip_sh_ready
@@ -7881,6 +8300,66 @@ class MuseSparkForConditionalGeneration(nn.Module):
                         )
                         else ()
                     )
+                    step_c_k2_flag = getattr(
+                        tpu_envs, "SGLANG_TPU_MUSE_DECODE_STEP_C_K2", None
+                    )
+                    step_c_k2_cfgs: list[tuple] = []
+                    if (
+                        step_c_cfgs
+                        and step_c_k2_flag is not None
+                        and bool(step_c_k2_flag.get())
+                    ):
+                        for layer_idx in range(self.start_layer, max(self.start_layer, self.end_layer - 1)):
+                            lyr_k = self.model.layers[layer_idx]
+                            nxt_k = self.model.layers[layer_idx + 1]
+                            if eff_b1_moe_b2_super and all_chip_sh_ready:
+                                vc_chip = self.model._pack_step_c_vecs_f32_torch(
+                                    lyr_k, nxt_k.input_layernorm, nxt_k.self_attn, replicated=False
+                                )
+                                if vc_chip is not None:
+                                    lyr_k.register_buffer(
+                                        "_w9_step_c_vecs_f32_chip", vc_chip, persistent=False
+                                    )
+                            if all_rep_ready:
+                                vc_rep = self.model._pack_step_c_vecs_f32_torch(
+                                    lyr_k, nxt_k.input_layernorm, nxt_k.self_attn, replicated=True
+                                )
+                                if vc_rep is not None:
+                                    lyr_k.register_buffer(
+                                        "_w9_step_c_vecs_f32_rep", vc_rep, persistent=False
+                                    )
+                        seen_k2_pairs: set[tuple] = set()
+                        for layer_idx in range(self.start_layer, max(self.start_layer, self.end_layer - 2)):
+                            lyr_a = self.model.layers[layer_idx]
+                            lyr_b = self.model.layers[layer_idx + 1]
+                            na_a = lyr_b.self_attn
+                            na_b = self.model.layers[layer_idx + 2].self_attn
+                            sc_cfg = self.model._step_c_k2_scalar_cfg(
+                                lyr_a,
+                                lyr_b.input_layernorm,
+                                na_a,
+                                lyr_b,
+                                self.model.layers[layer_idx + 2].input_layernorm,
+                                na_b,
+                            )
+                            if sc_cfg is None:
+                                continue
+                            sw_a_raw = getattr(na_a.attn, "sliding_window_size", None)
+                            sw_a = (int(sw_a_raw) + 1) if (sw_a_raw is not None and sw_a_raw > 0) else None
+                            sw_b_raw = getattr(na_b.attn, "sliding_window_size", None)
+                            sw_b = (int(sw_b_raw) + 1) if (sw_b_raw is not None and sw_b_raw > 0) else None
+                            ra_flag = na_a.rotary_emb is not None
+                            rb_flag = na_b.rotary_emb is not None
+                            meta_combos = (
+                                ((False, False), (True, False))
+                                if sw_a == sw_b
+                                else ((False, False), (True, False), (True, True))
+                            )
+                            for has_pg_b, has_dist_b in meta_combos:
+                                item = (ra_flag, rb_flag, has_pg_b, has_dist_b, sw_a, sw_b, sc_cfg)
+                                if item not in seen_k2_pairs:
+                                    seen_k2_pairs.add(item)
+                                    step_c_k2_cfgs.append(item)
                     l0_sa = (
                         self.model.layers[self.start_layer].self_attn
                         if self.start_layer < self.end_layer
@@ -7909,11 +8388,14 @@ class MuseSparkForConditionalGeneration(nn.Module):
                         ),
                         include_fuse_l0=can_fuse_l0_base,
                         step_c_configs=step_c_cfgs,
+                        step_c_k2_configs=step_c_k2_cfgs,
                     )
                 else:
                     can_fuse_l0_base = False
+                    step_c_k2_cfgs = []
             else:
                 can_fuse_l0_base = False
+                step_c_k2_cfgs = []
             fuse_b2_dqkv = bool(
                 _env_get("SGLANG_TPU_MUSE_DECODE_BRIDGE2_DIRECT_QKV_EPI", False)
             )
@@ -7968,6 +8450,15 @@ class MuseSparkForConditionalGeneration(nn.Module):
         )
         self.model._w18_fuse_l0_rep_b16_ready = bool(
             prewarm_ok and can_fuse_l0_base and all_rep_ready
+        )
+        self.model._w20_step_c_k2_chip_ready = bool(
+            prewarm_ok
+            and step_c_k2_cfgs
+            and eff_b1_moe_b2_super
+            and all_chip_sh_ready
+        )
+        self.model._w20_step_c_k2_rep_b16_ready = bool(
+            prewarm_ok and step_c_k2_cfgs and all_rep_ready
         )
 
     def _finalize_decode_replica_banks(self, *, compact_k256: bool) -> None:

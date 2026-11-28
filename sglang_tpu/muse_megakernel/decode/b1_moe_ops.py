@@ -3,6 +3,7 @@
 
 # PEP 563 must stay off so cpu_export_jax_op sees concrete jax.Array annotations.
 
+import hashlib
 import inspect
 import re
 from threading import Lock
@@ -18,6 +19,10 @@ from sglang_tpu.muse_megakernel.decode.b1_moe_b2_b16_kernel import (
     b1_moe_b2_replicated_b16_jax,
     b1_moe_b2_rpad_replicated_b16_jax,
     b1_moe_fnorm_replicated_b16_jax,
+)
+from sglang_tpu.muse_megakernel.decode.b1_moe_b2_k2_kernel import (
+    b1_moe_b2_rpad_k2_chip_sharded_jax,
+    b1_moe_b2_rpad_k2_replicated_b16_jax,
 )
 from sglang_tpu.muse_megakernel.decode.b1_moe_b2_kernel import (
     b1_moe_b2_chip_sharded_jax,
@@ -37,6 +42,8 @@ _B1_MOE_B2_OPS: dict[tuple, Callable] = {}
 _B1_MOE_B2_B16_OPS: dict[tuple, Callable] = {}
 _B1_MOE_B2_B16_RPAD_OPS: dict[tuple, Callable] = {}
 _B1_MOE_B2_RPAD_OPS: dict[tuple, Callable] = {}
+_B1_MOE_B2_K2_RPAD_OPS: dict[tuple, Callable] = {}
+_B1_MOE_B2_K2_B16_RPAD_OPS: dict[tuple, Callable] = {}
 _B1_MOE_FNORM_OPS: dict[tuple, Callable] = {}
 _B1_MOE_FNORM_B16_OPS: dict[tuple, Callable] = {}
 _EMBED_L0_RPAD_OPS: dict[tuple, Callable] = {}
@@ -706,6 +713,440 @@ def get_b1_moe_b2_rpad_replicated_b16_op(
         kv_pack_dense2=kv_pack_dense2,
         kv_pack_bd4=kv_pack_bd4,
         rpa_mode_str=rpa_mode_str,
+    )
+
+
+_K2_SHARED_TENSOR_NAMES = (
+    "rank",
+    "stream_in",
+    "gated_attn",
+    "kv_lens",
+    "page_indices_a",
+    "cu_q_lens",
+    "cu_kv_lens",
+    "distribution_a",
+)
+
+_K2_LAY_A_TENSOR_NAMES = (
+    "wo_a",
+    "w_pre_a",
+    "w_rtr_a",
+    "bias_a",
+    "w1_a",
+    "s1_a",
+    "w2_a",
+    "s2_a",
+    "w_post_a",
+    "w_qkv_a",
+    "w_gate_a",
+    "vecs_f32_a",
+    "kv_cache_a",
+)
+
+_K2_LAY_B_TENSOR_NAMES = (
+    "wo_b",
+    "w_pre_b",
+    "w_rtr_b",
+    "bias_b",
+    "w1_b",
+    "s1_b",
+    "w2_b",
+    "s2_b",
+    "w_post_b",
+    "w_qkv_b",
+    "w_gate_b",
+    "vecs_f32_b",
+    "kv_cache_b",
+)
+
+_K2_REP_A_TENSOR_NAMES = (
+    "rep_w1_a",
+    "rep_s1_a",
+    "rep_w2_a",
+    "rep_s2_a",
+    "replica_meta_a",
+)
+
+_K2_REP_B_TENSOR_NAMES = (
+    "rep_w1_b",
+    "rep_s1_b",
+    "rep_w2_b",
+    "rep_s2_b",
+    "replica_meta_b",
+)
+
+_K2_STATIC_SPECS: tuple[tuple[str, type], ...] = (
+    ("k_scale_a", float),
+    ("v_scale_a", float),
+    ("k_scale_b", float),
+    ("v_scale_b", float),
+)
+
+_K2_DEFAULT_SCALARS: tuple = (
+    1e-8,   # pa_eps
+    1e-5,   # pre_ff_eps
+    False,  # pre_ff_scale_input
+    1.0,    # router_multiplier
+    1e-5,   # pre_exp_eps
+    False,  # pre_exp_scale_input
+    1e-8,   # post_ff_eps
+    True,   # post_ff_scale_input
+    1e-5,   # next_in_eps
+    False,  # next_in_scale_input
+    1e-5,   # qkv_norm_eps
+    1.0,    # query_scale
+    1.0,    # rpa_sm_scale_a
+    1e-5,   # rpa_out_norm_eps_a
+    1.0,    # rpa_sm_scale_b
+    1e-5,   # rpa_out_norm_eps_b
+)
+
+
+def _get_b1_moe_b2_rpad_k2_op(
+    world_size: int,
+    *,
+    cache: dict[tuple, Callable],
+    jax_fn: Callable,
+    op_prefix: str,
+    bf16_router: bool = True,
+    num_replicas: int = 0,
+    has_spec_slot: bool = False,
+    replica_cost_mode: str = "tiles",
+    has_rope_a: bool = True,
+    has_rope_b: bool = True,
+    has_page_indices_b: bool = False,
+    has_distribution_b: bool = False,
+    has_free_params: bool = False,
+    has_layer_idx: bool = False,
+    kv_pack_dense2: bool = False,
+    kv_pack_bd4: bool = False,
+    rpa_mode_str_a: str = "",
+    rpa_mode_str_b: str = "",
+    rpa_sliding_window_a: int | None = None,
+    rpa_sliding_window_b: int | None = None,
+    scalar_cfg: tuple = _K2_DEFAULT_SCALARS,
+) -> Callable:
+    """Shared cached custom-op factory for K=2 fused two-layer Step (c) superkernels (<= 57 args)."""
+    if world_size not in SUPPORTED_WORLD_SIZES:
+        raise ValueError(
+            f"{op_prefix} supports world_size in {SUPPORTED_WORLD_SIZES}, got {world_size}"
+        )
+    if kv_pack_bd4:
+        kv_pack_dense2 = False
+    eff_sw_a = (
+        int(rpa_sliding_window_a)
+        if (rpa_sliding_window_a is not None and int(rpa_sliding_window_a) > 0)
+        else -1
+    )
+    eff_sw_b = (
+        int(rpa_sliding_window_b)
+        if (rpa_sliding_window_b is not None and int(rpa_sliding_window_b) > 0)
+        else -1
+    )
+    eff_rmode_a = str(rpa_mode_str_a)
+    eff_rmode_b = str(rpa_mode_str_b) if rpa_mode_str_b else eff_rmode_a
+    if len(scalar_cfg) != len(_K2_DEFAULT_SCALARS):
+        raise ValueError(
+            f"scalar_cfg must have {len(_K2_DEFAULT_SCALARS)} entries, got {len(scalar_cfg)}"
+        )
+    sc_norm = (
+        float(scalar_cfg[0]),
+        float(scalar_cfg[1]),
+        bool(scalar_cfg[2]),
+        float(scalar_cfg[3]),
+        float(scalar_cfg[4]),
+        bool(scalar_cfg[5]),
+        float(scalar_cfg[6]),
+        bool(scalar_cfg[7]),
+        float(scalar_cfg[8]),
+        bool(scalar_cfg[9]),
+        float(scalar_cfg[10]),
+        float(scalar_cfg[11]),
+        float(scalar_cfg[12]),
+        float(scalar_cfg[13]),
+        float(scalar_cfg[14]),
+        float(scalar_cfg[15]),
+    )
+    key = (
+        int(world_size),
+        bool(bf16_router),
+        int(num_replicas),
+        bool(has_spec_slot),
+        str(replica_cost_mode),
+        bool(has_rope_a),
+        bool(has_rope_b),
+        bool(has_page_indices_b),
+        bool(has_distribution_b),
+        bool(has_free_params),
+        bool(has_layer_idx),
+        bool(kv_pack_dense2),
+        bool(kv_pack_bd4),
+        eff_rmode_a,
+        eff_rmode_b,
+        eff_sw_a,
+        eff_sw_b,
+        sc_norm,
+    )
+    op = cache.get(key)
+    if op is not None:
+        return op
+
+    with _B1_MOE_LOCK:
+        op = cache.get(key)
+        if op is None:
+            has_rep = int(num_replicas) > 0
+            use_cs = bool(has_rope_a or has_rope_b)
+            tensor_names = (
+                _K2_SHARED_TENSOR_NAMES
+                + _K2_LAY_A_TENSOR_NAMES
+                + _K2_LAY_B_TENSOR_NAMES
+                + (("cos_sin_step",) if use_cs else ())
+                + (("page_indices_b",) if has_page_indices_b else ())
+                + (("distribution_b",) if has_distribution_b else ())
+                + ((_K2_REP_A_TENSOR_NAMES + _K2_REP_B_TENSOR_NAMES) if has_rep else ())
+                + (("spec_home_slot_a", "spec_home_slot_b") if has_spec_slot else ())
+                + (("free_params_a", "free_params_b") if has_free_params else ())
+                + (("layer_idx_a", "layer_idx_b") if has_layer_idx else ())
+            )
+            if len(tensor_names) + len(_K2_STATIC_SPECS) > 64:
+                raise ValueError(
+                    f"{op_prefix} schema exceeds PyTorch 64-arg limit: "
+                    f"{len(tensor_names)} tensors + {len(_K2_STATIC_SPECS)} scalars"
+                )
+            (
+                pa_eps,
+                pre_ff_eps,
+                pre_ff_sc,
+                rmul,
+                pre_exp_eps,
+                pre_exp_sc,
+                post_ff_eps,
+                post_ff_sc,
+                next_in_eps,
+                next_in_sc,
+                qkv_eps,
+                q_sc,
+                rpa_sm_a,
+                rpa_norm_a,
+                rpa_sm_b,
+                rpa_norm_b,
+            ) = sc_norm
+            n_t = len(tensor_names)
+
+            def _local_step_c_k2(*args):
+                t_args = args[:n_t]
+                k_sc_a, v_sc_a, k_sc_b, v_sc_b = args[n_t : n_t + 4]
+                pos = 34
+                cs_arg = None
+                if use_cs:
+                    cs_arg = t_args[pos]
+                    pos += 1
+                pg_b_arg = None
+                if has_page_indices_b:
+                    pg_b_arg = t_args[pos]
+                    pos += 1
+                dist_b_arg = None
+                if has_distribution_b:
+                    dist_b_arg = t_args[pos]
+                    pos += 1
+                rep_a = (None, None, None, None, None)
+                rep_b = (None, None, None, None, None)
+                if has_rep:
+                    rep_a = t_args[pos : pos + 5]
+                    rep_b = t_args[pos + 5 : pos + 10]
+                    pos += 10
+                spec_a, spec_b = (None, None)
+                if has_spec_slot:
+                    spec_a, spec_b = t_args[pos], t_args[pos + 1]
+                    pos += 2
+                fp_a, fp_b = (None, None)
+                if has_free_params:
+                    fp_a, fp_b = t_args[pos], t_args[pos + 1]
+                    pos += 2
+                lidx_a, lidx_b = (None, None)
+                if has_layer_idx:
+                    lidx_a, lidx_b = t_args[pos], t_args[pos + 1]
+                return jax_fn(
+                    *t_args[:34],
+                    cos_sin_step=cs_arg,
+                    page_indices_b=pg_b_arg,
+                    distribution_b=dist_b_arg,
+                    rep_w1_a=rep_a[0],
+                    rep_s1_a=rep_a[1],
+                    rep_w2_a=rep_a[2],
+                    rep_s2_a=rep_a[3],
+                    replica_meta_a=rep_a[4],
+                    rep_w1_b=rep_b[0],
+                    rep_s1_b=rep_b[1],
+                    rep_w2_b=rep_b[2],
+                    rep_s2_b=rep_b[3],
+                    replica_meta_b=rep_b[4],
+                    spec_home_slot_a=spec_a,
+                    spec_home_slot_b=spec_b,
+                    free_params_a=fp_a,
+                    free_params_b=fp_b,
+                    layer_idx_a=lidx_a,
+                    layer_idx_b=lidx_b,
+                    world_size=world_size,
+                    pa_eps=pa_eps,
+                    pre_ff_eps=pre_ff_eps,
+                    pre_ff_scale_input=pre_ff_sc,
+                    router_multiplier=rmul,
+                    pre_exp_eps=pre_exp_eps,
+                    pre_exp_scale_input=pre_exp_sc,
+                    post_ff_eps=post_ff_eps,
+                    post_ff_scale_input=post_ff_sc,
+                    next_in_eps=next_in_eps,
+                    next_in_scale_input=next_in_sc,
+                    qkv_norm_eps=qkv_eps,
+                    query_scale=q_sc,
+                    has_rope_a=bool(has_rope_a),
+                    has_rope_b=bool(has_rope_b),
+                    k_scale_a=float(k_sc_a),
+                    v_scale_a=float(v_sc_a),
+                    k_scale_b=float(k_sc_b),
+                    v_scale_b=float(v_sc_b),
+                    rpa_sm_scale_a=rpa_sm_a,
+                    rpa_sliding_window_a=(eff_sw_a if eff_sw_a > 0 else None),
+                    rpa_k_scale_a=float(k_sc_a),
+                    rpa_v_scale_a=float(v_sc_a),
+                    rpa_out_norm_eps_a=rpa_norm_a,
+                    rpa_mode_str_a=(eff_rmode_a if eff_rmode_a else None),
+                    rpa_sm_scale_b=rpa_sm_b,
+                    rpa_sliding_window_b=(eff_sw_b if eff_sw_b > 0 else None),
+                    rpa_k_scale_b=float(k_sc_b),
+                    rpa_v_scale_b=float(v_sc_b),
+                    rpa_out_norm_eps_b=rpa_norm_b,
+                    rpa_mode_str_b=(eff_rmode_b if eff_rmode_b else None),
+                    kv_pack_dense2=bool(kv_pack_dense2),
+                    kv_pack_bd4=bool(kv_pack_bd4),
+                    replica_cost_mode=str(replica_cost_mode),
+                )
+
+            rtag = "r16" if bf16_router else "r32"
+            stag = "_sp" if has_spec_slot else ""
+            ftag = "_dfp" if has_free_params else ""
+            ltag = "_li" if has_layer_idx else ""
+            d2tag = "_bd4" if kv_pack_bd4 else ("_d2" if kv_pack_dense2 else "")
+            htag = (
+                f"{'_pgb' if has_page_indices_b else ''}"
+                f"{'_db' if has_distribution_b else ''}"
+            )
+            rpatag = f"_r{int(bool(has_rope_a))}{int(bool(has_rope_b))}"
+            swtag = (
+                f"_{f'sw{eff_sw_a}' if eff_sw_a > 0 else 'full'}"
+                f"_{f'sw{eff_sw_b}' if eff_sw_b > 0 else 'full'}"
+            )
+            cfg_sig = hashlib.sha1(
+                repr((eff_rmode_a, eff_rmode_b, sc_norm)).encode("utf-8")
+            ).hexdigest()[:8]
+            op_name = (
+                f"sglang_tpu_pallas::{op_prefix}_tp{world_size}_{rtag}_rep{num_replicas}"
+                f"_{replica_cost_mode}{stag}{ftag}{ltag}{d2tag}{htag}{rpatag}{swtag}_{cfg_sig}"
+            )
+            op = _export_superkernel_op(
+                op_name,
+                world_size,
+                tensor_names,
+                _K2_STATIC_SPECS,
+                4,
+                _local_step_c_k2,
+            )
+            cache[key] = op
+    return op
+
+
+def get_b1_moe_b2_rpad_k2_chip_sharded_op(
+    world_size: int,
+    *,
+    bf16_router: bool = True,
+    num_replicas: int = 0,
+    has_spec_slot: bool = False,
+    replica_cost_mode: str = "tiles",
+    has_rope_a: bool = True,
+    has_rope_b: bool = True,
+    has_page_indices_b: bool = False,
+    has_distribution_b: bool = False,
+    has_free_params: bool = False,
+    has_layer_idx: bool = False,
+    kv_pack_dense2: bool = False,
+    kv_pack_bd4: bool = False,
+    rpa_mode_str_a: str = "",
+    rpa_mode_str_b: str = "",
+    rpa_sliding_window_a: int | None = None,
+    rpa_sliding_window_b: int | None = None,
+    scalar_cfg: tuple = _K2_DEFAULT_SCALARS,
+) -> Callable:
+    """Return cached TorchTPU custom op for K=2 chip-sharded 2-scope Step (c) superkernel."""
+    return _get_b1_moe_b2_rpad_k2_op(
+        world_size,
+        cache=_B1_MOE_B2_K2_RPAD_OPS,
+        jax_fn=b1_moe_b2_rpad_k2_chip_sharded_jax,
+        op_prefix="muse_w20_k2_rpad",
+        bf16_router=bf16_router,
+        num_replicas=num_replicas,
+        has_spec_slot=has_spec_slot,
+        replica_cost_mode=replica_cost_mode,
+        has_rope_a=has_rope_a,
+        has_rope_b=has_rope_b,
+        has_page_indices_b=has_page_indices_b,
+        has_distribution_b=has_distribution_b,
+        has_free_params=has_free_params,
+        has_layer_idx=has_layer_idx,
+        kv_pack_dense2=kv_pack_dense2,
+        kv_pack_bd4=kv_pack_bd4,
+        rpa_mode_str_a=rpa_mode_str_a,
+        rpa_mode_str_b=rpa_mode_str_b,
+        rpa_sliding_window_a=rpa_sliding_window_a,
+        rpa_sliding_window_b=rpa_sliding_window_b,
+        scalar_cfg=scalar_cfg,
+    )
+
+
+def get_b1_moe_b2_rpad_k2_replicated_b16_op(
+    world_size: int,
+    *,
+    bf16_router: bool = True,
+    num_replicas: int = 0,
+    has_spec_slot: bool = False,
+    replica_cost_mode: str = "tiles",
+    has_rope_a: bool = True,
+    has_rope_b: bool = True,
+    has_page_indices_b: bool = False,
+    has_distribution_b: bool = False,
+    has_free_params: bool = False,
+    has_layer_idx: bool = False,
+    kv_pack_dense2: bool = False,
+    kv_pack_bd4: bool = False,
+    rpa_mode_str_a: str = "",
+    rpa_mode_str_b: str = "",
+    rpa_sliding_window_a: int | None = None,
+    rpa_sliding_window_b: int | None = None,
+    scalar_cfg: tuple = _K2_DEFAULT_SCALARS,
+) -> Callable:
+    """Return cached TorchTPU custom op for K=2 replicated ``B=8/16`` Step (c) superkernel."""
+    return _get_b1_moe_b2_rpad_k2_op(
+        world_size,
+        cache=_B1_MOE_B2_K2_B16_RPAD_OPS,
+        jax_fn=b1_moe_b2_rpad_k2_replicated_b16_jax,
+        op_prefix="muse_w20_k2_rep_b16_rpad",
+        bf16_router=bf16_router,
+        num_replicas=num_replicas,
+        has_spec_slot=has_spec_slot,
+        replica_cost_mode=replica_cost_mode,
+        has_rope_a=has_rope_a,
+        has_rope_b=has_rope_b,
+        has_page_indices_b=has_page_indices_b,
+        has_distribution_b=has_distribution_b,
+        has_free_params=has_free_params,
+        has_layer_idx=has_layer_idx,
+        kv_pack_dense2=kv_pack_dense2,
+        kv_pack_bd4=kv_pack_bd4,
+        rpa_mode_str_a=rpa_mode_str_a,
+        rpa_mode_str_b=rpa_mode_str_b,
+        rpa_sliding_window_a=rpa_sliding_window_a,
+        rpa_sliding_window_b=rpa_sliding_window_b,
+        scalar_cfg=scalar_cfg,
     )
 
 
@@ -1601,16 +2042,19 @@ def prewarm_b1_moe_superkernel_ops(
     include_final_norm: bool = False,
     include_fuse_l0: bool = False,
     step_c_configs: Iterable[tuple] = (),
+    step_c_k2_configs: Iterable[tuple] = (),
 ) -> None:
-    """Eagerly register Step (a), Step (b), L61, B=16, and Step (c) custom ops outside ``torch.compile``."""
+    """Eagerly register Step (a), Step (b), L61, B=16, Step (c), and K=2 custom ops outside ``torch.compile``."""
     if world_size not in SUPPORTED_WORLD_SIZES:
         return
     cfgs = list(layer_configs)
     step_c_list = list(step_c_configs)
+    step_c_k2_list = list(step_c_k2_configs)
     seen_b2: set[tuple] = set()
     seen_b1: set[tuple] = set()
     seen_b16: set[tuple] = set()
     seen_stepc: set[tuple] = set()
+    seen_stepc_k2: set[tuple] = set()
     for num_replicas, has_spec_slot, cost_mode, bf16_router in cfgs:
         b1_key = (
             int(num_replicas),
@@ -1738,6 +2182,82 @@ def prewarm_b1_moe_superkernel_ops(
                         for _k5 in (*range(2, 18), 29):
                             get_step_c_kv_write_multi_5d_op(
                                 _k5, kv_pack_dense2=eff_d2, kv_pack_bd4=eff_bd4
+                            )
+            if step_c_k2_list:
+                for sc_item in step_c_list:
+                    if len(sc_item) == 4:
+                        has_lidx, dense2, rpa_m, bd4 = sc_item
+                    else:
+                        has_lidx, dense2, rpa_m = sc_item
+                        bd4 = False
+                    eff_d2 = bool(dense2) and not bool(bd4)
+                    eff_bd4 = bool(bd4)
+                    for (
+                        ra_flag,
+                        rb_flag,
+                        has_pg_b,
+                        has_dist_b,
+                        sw_a,
+                        sw_b,
+                        sc_cfg,
+                    ) in step_c_k2_list:
+                        k2_key = (
+                            *b1_key,
+                            bool(ra_flag),
+                            bool(rb_flag),
+                            bool(has_pg_b),
+                            bool(has_dist_b),
+                            bool(has_lidx),
+                            eff_d2,
+                            eff_bd4,
+                            str(rpa_m),
+                            sw_a,
+                            sw_b,
+                            sc_cfg,
+                        )
+                        if k2_key in seen_stepc_k2:
+                            continue
+                        seen_stepc_k2.add(k2_key)
+                        get_b1_moe_b2_rpad_k2_chip_sharded_op(
+                            world_size,
+                            bf16_router=bf16_router,
+                            num_replicas=num_replicas,
+                            has_spec_slot=has_spec_slot,
+                            replica_cost_mode=cost_mode,
+                            has_rope_a=ra_flag,
+                            has_rope_b=rb_flag,
+                            has_page_indices_b=has_pg_b,
+                            has_distribution_b=has_dist_b,
+                            has_free_params=has_free_params,
+                            has_layer_idx=has_lidx,
+                            kv_pack_dense2=eff_d2,
+                            kv_pack_bd4=eff_bd4,
+                            rpa_mode_str_a=rpa_m,
+                            rpa_mode_str_b=rpa_m,
+                            rpa_sliding_window_a=sw_a,
+                            rpa_sliding_window_b=sw_b,
+                            scalar_cfg=sc_cfg,
+                        )
+                        if include_rep_b16:
+                            get_b1_moe_b2_rpad_k2_replicated_b16_op(
+                                world_size,
+                                bf16_router=bf16_router,
+                                num_replicas=num_replicas,
+                                has_spec_slot=has_spec_slot,
+                                replica_cost_mode=cost_mode,
+                                has_rope_a=ra_flag,
+                                has_rope_b=rb_flag,
+                                has_page_indices_b=has_pg_b,
+                                has_distribution_b=has_dist_b,
+                                has_free_params=has_free_params,
+                                has_layer_idx=has_lidx,
+                                kv_pack_dense2=eff_d2,
+                                kv_pack_bd4=eff_bd4,
+                                rpa_mode_str_a=rpa_m,
+                                rpa_mode_str_b=rpa_m,
+                                rpa_sliding_window_a=sw_a,
+                                rpa_sliding_window_b=sw_b,
+                                scalar_cfg=sc_cfg,
                             )
     if include_fuse_l0 and step_c_list and bridge_qkv_epi:
         seen_l0: set[tuple] = set()
