@@ -6729,6 +6729,8 @@ class MuseSparkTextModel(nn.Module):
         num_rep = int(mlp_a.__dict__.get("_fused_decode_num_replicas", 0))
         has_spec = bool(mlp_a.__dict__.get("_fused_decode_has_spec_slot", False))
         cost_mode = str(mlp_a.__dict__.get("_fused_decode_replica_cost_mode", "tiles"))
+        blk_a = int(getattr(mlp_a, "_fused_decode_block", 512))
+        blk_b = int(getattr(mlp_b, "_fused_decode_block", 512))
         fp_a = mlp_a._free_params_for_batch(n_tok)
         fp_b = mlp_b._free_params_for_batch(n_tok)
         if (
@@ -6736,6 +6738,7 @@ class MuseSparkTextModel(nn.Module):
             or int(mlp_b.__dict__.get("_fused_decode_num_replicas", 0)) != num_rep
             or bool(mlp_b.__dict__.get("_fused_decode_has_spec_slot", False)) != has_spec
             or str(mlp_b.__dict__.get("_fused_decode_replica_cost_mode", "tiles")) != cost_mode
+            or blk_a != blk_b
             or (fp_a is None) != (fp_b is None)
         ):
             return None
@@ -6780,6 +6783,60 @@ class MuseSparkTextModel(nn.Module):
             ):
                 return None
 
+        def _lay_tensors(lyr_obj, mlp_obj, next_attn_obj, ctx_obj):
+            ex = mlp_obj.experts
+            has_sh = "_decode_fp4_w1" in mlp_obj._buffers
+            w1_t = mlp_obj._buffers["_decode_fp4_w1"] if has_sh else ex.w13_weight
+            s1_t = mlp_obj._buffers["_decode_fp4_s1"] if has_sh else ex.w13_weight_scale
+            w2_t = mlp_obj._buffers["_decode_fp4_w2"] if has_sh else ex.w2_weight
+            s2_t = mlp_obj._buffers["_decode_fp4_s2"] if has_sh else ex.w2_weight_scale
+            return (
+                lyr_obj.self_attn._o_proj_w8k,
+                mlp_obj._buffers[w_pre_key],
+                mlp_obj._buffers["_w7_wrouter_km"],
+                mlp_obj._bias_2d(),
+                w1_t,
+                s1_t,
+                w2_t,
+                s2_t,
+                mlp_obj._buffers[w_post_key],
+                next_attn_obj._buffers["_w7_wqkv_w8k"],
+                next_attn_obj._buffers["_w7_wgate_w8k"],
+                lyr_obj._buffers[vecs_key],
+                ctx_obj["kv_cache"],
+            )
+
+        lay_a_t = _lay_tensors(lyr_a, mlp_a, next_attn_a, ctx_a)
+        lay_b_t = _lay_tensors(lyr_b, mlp_b, next_attn_b, ctx_b)
+        if any(
+            ta is None or tb is None or ta.shape != tb.shape or ta.dtype != tb.dtype
+            for ta, tb in zip(lay_a_t[:-1], lay_b_t[:-1])
+        ):
+            return None
+        if num_rep > 0:
+            rep_a_t = (
+                mlp_a._fused_decode_rep_w1,
+                mlp_a._fused_decode_rep_s1,
+                mlp_a._fused_decode_rep_w2,
+                mlp_a._fused_decode_rep_s2,
+                mlp_a._fused_decode_replica_meta,
+            )
+            rep_b_t = (
+                mlp_b._fused_decode_rep_w1,
+                mlp_b._fused_decode_rep_s1,
+                mlp_b._fused_decode_rep_w2,
+                mlp_b._fused_decode_rep_s2,
+                mlp_b._fused_decode_replica_meta,
+            )
+            if any(
+                ta is None or tb is None or ta.shape != tb.shape or ta.dtype != tb.dtype
+                for ta, tb in zip(rep_a_t, rep_b_t)
+            ):
+                return None
+            rep_tail = (*rep_a_t, *rep_b_t)
+        else:
+            rep_tail = ()
+
         has_lidx = ctx_a["kv_layer_idx"] is not None
         has_pg_b = ctx_b["page_indices"] is not ctx_a["page_indices"]
         has_dist_b = ctx_b["distribution"] is not ctx_a["distribution"]
@@ -6815,48 +6872,9 @@ class MuseSparkTextModel(nn.Module):
             scalar_cfg=scalar_cfg,
         )
 
-        def _lay_tensors(lyr_obj, mlp_obj, next_attn_obj, ctx_obj):
-            ex = mlp_obj.experts
-            has_sh = "_decode_fp4_w1" in mlp_obj._buffers
-            w1_t = mlp_obj._buffers["_decode_fp4_w1"] if has_sh else ex.w13_weight
-            s1_t = mlp_obj._buffers["_decode_fp4_s1"] if has_sh else ex.w13_weight_scale
-            w2_t = mlp_obj._buffers["_decode_fp4_w2"] if has_sh else ex.w2_weight
-            s2_t = mlp_obj._buffers["_decode_fp4_s2"] if has_sh else ex.w2_weight_scale
-            return (
-                lyr_obj.self_attn._o_proj_w8k,
-                mlp_obj._buffers[w_pre_key],
-                mlp_obj._buffers["_w7_wrouter_km"],
-                mlp_obj._bias_2d(),
-                w1_t,
-                s1_t,
-                w2_t,
-                s2_t,
-                mlp_obj._buffers[w_post_key],
-                next_attn_obj._buffers["_w7_wqkv_w8k"],
-                next_attn_obj._buffers["_w7_wgate_w8k"],
-                lyr_obj._buffers[vecs_key],
-                ctx_obj["kv_cache"],
-            )
-
         cs_tail = (cos_sin_step,) if (has_rope_a or has_rope_b) else ()
         pg_b_tail = (ctx_b["page_indices"],) if has_pg_b else ()
         dist_b_tail = (ctx_b["distribution"],) if has_dist_b else ()
-        rep_tail = (
-            (
-                mlp_a._fused_decode_rep_w1,
-                mlp_a._fused_decode_rep_s1,
-                mlp_a._fused_decode_rep_w2,
-                mlp_a._fused_decode_rep_s2,
-                mlp_a._fused_decode_replica_meta,
-                mlp_b._fused_decode_rep_w1,
-                mlp_b._fused_decode_rep_s1,
-                mlp_b._fused_decode_rep_w2,
-                mlp_b._fused_decode_rep_s2,
-                mlp_b._fused_decode_replica_meta,
-            )
-            if num_rep > 0
-            else ()
-        )
         spec_tail = (
             (mlp_a._fused_decode_spec_slot, mlp_b._fused_decode_spec_slot)
             if has_spec
@@ -6874,8 +6892,8 @@ class MuseSparkTextModel(nn.Module):
             ctx_a["cu_q_lens"],
             ctx_a["cu_kv_lens"],
             ctx_a["distribution"],
-            *_lay_tensors(lyr_a, mlp_a, next_attn_a, ctx_a),
-            *_lay_tensors(lyr_b, mlp_b, next_attn_b, ctx_b),
+            *lay_a_t,
+            *lay_b_t,
             *cs_tail,
             *pg_b_tail,
             *dist_b_tail,

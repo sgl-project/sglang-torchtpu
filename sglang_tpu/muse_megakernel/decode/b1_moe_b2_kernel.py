@@ -3037,7 +3037,7 @@ def resolve_step_c_rpa_plan(
         cfg_rpa.loop_kind == "ring4k"
         and cfg_rpa.ring_group_size > 1
         and eff_b == eff_seqs
-        and eff_b >= 16
+        and eff_b >= 8
         and sh_grp == 0
         and (kv_pack_bd4 or kv_pack_dense2)
     ):
