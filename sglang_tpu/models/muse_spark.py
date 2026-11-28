@@ -6653,15 +6653,7 @@ class MuseSparkTextModel(nn.Module):
             if not bool(self.__dict__.get("_w20_step_c_k2_rep_b16_ready", False)) or n_tok not in (8, 16):
                 return None
         else:
-            from sglang_tpu.muse_megakernel.decode.b1_moe_b2_k2_kernel import (
-                _CHIP_B1_SUPPORTS_PRESTARTED_WO,
-            )
-
-            allowed_chip_b = (64, 128) if _CHIP_B1_SUPPORTS_PRESTARTED_WO else (64,)
-            if (
-                not bool(self.__dict__.get("_w20_step_c_k2_chip_ready", False))
-                or n_tok not in allowed_chip_b
-            ):
+            if not bool(self.__dict__.get("_w20_step_c_k2_chip_ready", False)):
                 return None
 
         lyr_a = self.layers[layer_idx]
@@ -6673,6 +6665,23 @@ class MuseSparkTextModel(nn.Module):
         tp = _layer_tp_size(lyr_a.self_attn.o_proj)
         if tp not in (8, 16) or _layer_tp_size(lyr_b.self_attn.o_proj) != tp:
             return None
+        if not replicated:
+            from sglang_tpu.muse_megakernel.decode.b1_moe_b2_k2_kernel import (
+                _CHIP_B1_SUPPORTS_PRESTARTED_WO,
+            )
+
+            if tp == 8:
+                allowed_chip_b = (
+                    (32, 64, 128, 256)
+                    if _CHIP_B1_SUPPORTS_PRESTARTED_WO
+                    else (32, 64, 256)
+                )
+            else:
+                allowed_chip_b = (
+                    (64, 128, 256) if _CHIP_B1_SUPPORTS_PRESTARTED_WO else (64, 256)
+                )
+            if n_tok not in allowed_chip_b:
+                return None
         tp_epi_ok = tp == 8 or bool(tpu_envs.SGLANG_TPU_MUSE_DECODE_TP16_QKV_EPI.get())
         if not (
             tp_epi_ok

@@ -2797,10 +2797,8 @@ def _step_c_max_bkv_rows(
     base_rows: int,
     is_swabatch: bool = False,
 ) -> int:
-    if not kv_pack_bd4 and (
-        (eff_b == 128 and (not kv_pack_dense2 or allow_large_b))
-        or (eff_b == 256 and (allow_large_b or (is_swabatch and not kv_pack_dense2)))
-    ):
+    del is_swabatch
+    if not kv_pack_bd4 and eff_b in (128, 256) and (not kv_pack_dense2 or allow_large_b):
         return _STEP_C_B128_MAX_BKV_ROWS
     return _STEP_C_LARGE_B_MAX_BKV_ROWS if eff_b > 64 else base_rows
 
