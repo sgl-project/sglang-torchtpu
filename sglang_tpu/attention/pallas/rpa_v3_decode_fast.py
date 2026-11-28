@@ -174,7 +174,7 @@ def _uses_ring4k_group(
         and decode_query_size == 1
         and (kv_pack_bd4 or kv_pack_dense2)
         and probe is None
-        and b_tokens >= 32
+        and b_tokens >= 8
         and b_tokens % cfg.ring_group_size == 0
         and max_num_seqs == b_tokens
     )
@@ -531,7 +531,7 @@ def parse_decode_fast_config(
                 if (
                     "batch8" in toks_cfg
                     or "b8" in toks_cfg
-                    or ((auto_swa_grp or auto_swa_b2b4) and b_tokens >= 64 and kv_pack_dense2)
+                    or ((auto_swa_grp or auto_swa_b2b4) and b_tokens >= 32 and (kv_pack_bd4 or kv_pack_dense2))
                 )
                 else (
                     4
@@ -559,7 +559,7 @@ def parse_decode_fast_config(
     kv_cap_tokens = pages_per_seq * page_size
     if sliding_window is not None:
         win_pages = cdiv(sliding_window + page_size - 1, page_size)
-        num_slots = 3 if (kv_pack_bd4 and swabatch_group_size >= 16) else 4
+        num_slots = 3 if (kv_pack_bd4 and swabatch_group_size >= 8) else 4
         chunk_sz = max(default_v2_chunk if use_v2 else 256, page_size)
         if win_pages * page_size <= 4096:
             if decode_query_size > 1:
@@ -580,7 +580,7 @@ def parse_decode_fast_config(
         chunk_sz = max(default_v2_chunk if use_v2 else 256, page_size)
         if batch_full and shared_group == 0 and decode_query_size == 1 and kv_cap_tokens <= 4096:
             loop_kind = "swabatch"
-            if kv_pack_bd4 and swabatch_group_size >= 16:
+            if kv_pack_bd4 and swabatch_group_size >= 8:
                 num_slots = 3
         elif shared_group > 0 and decode_query_size == 1:
             loop_kind = f"shared{shared_group}"
@@ -588,7 +588,7 @@ def parse_decode_fast_config(
                 (
                     shared_group == 8
                     or (shared_group in (16, 32) and page_size >= 512)
-                    or (shared_group >= 64 and page_size >= 512 and batch_full)
+                    or (shared_group >= 64 and page_size >= 512 and batch_full and (kv_pack_bd4 or kv_pack_dense2))
                 )
                 and kv_cap_tokens > 16384
                 and "c2048" not in toks_cfg
@@ -603,7 +603,7 @@ def parse_decode_fast_config(
             or (use_w7 and kv_cap_tokens > 20480 and decode_query_size == 1)
             or (
                 b_tokens is not None
-                and b_tokens >= 32
+                and b_tokens >= 8
                 and (kv_pack_bd4 or kv_pack_dense2)
                 and 4096 < kv_cap_tokens <= 20480
                 and decode_query_size == 1
@@ -613,7 +613,7 @@ def parse_decode_fast_config(
                 and "dyn2k" not in toks_cfg
                 and not explicit_streamdyn
                 and (
-                    use_w7
+                    (use_w7 and b_tokens >= 32)
                     or batch_full
                     or "b4" in toks_cfg
                     or "batch4" in toks_cfg
@@ -627,7 +627,7 @@ def parse_decode_fast_config(
                 kv_pack_bd4
                 and not explicit_ring4k
                 and b_tokens is not None
-                and b_tokens >= 32
+                and b_tokens >= 8
                 and 4096 < kv_cap_tokens <= 20480
                 and "c4096" not in toks_cfg
             )
@@ -636,7 +636,7 @@ def parse_decode_fast_config(
             chunk_sz = 8192 if use_ring8k else 4096
             coalesce_dma = (
                 False
-                if (b_tokens is not None and b_tokens >= 32 and (kv_pack_bd4 or kv_pack_dense2))
+                if (b_tokens is not None and b_tokens >= 8 and (kv_pack_bd4 or kv_pack_dense2))
                 else (use_w7 or explicit_ring4k or raw == "shared16_host")
             )
         elif explicit_dyn_chunk and decode_query_size == 1 and 4096 < kv_cap_tokens <= 20480:
@@ -732,7 +732,7 @@ def parse_decode_fast_config(
                                     )
                                     and loop_kind not in toks_cfg
                                 )
-                                or (loop_kind == "shared64" and batch_full and page_size >= 512)
+                                or (loop_kind == "shared64" and batch_full and page_size >= 512 and (kv_pack_bd4 or kv_pack_dense2))
                             )
                         )
                     )
@@ -877,6 +877,7 @@ def parse_decode_fast_config(
         and page_size >= 512
         and chunk_sz >= 4096
         and shared_q_tile < 512
+        and (eff_shared_group < 64 or kv_pack_bd4 or kv_pack_dense2)
         and "q128" not in toks_cfg
         and "forceq256" not in toks_cfg
     ):
@@ -4198,8 +4199,8 @@ def _run_rpad_vmem_core(
         meta_base_off: int = 0,
     ):
         """Grouped-sequence blocked ring attention for ``ring4k`` and ``shared*`` private tails."""
-        short_pg = 2 if (init_from_hoist and blk_pg > 2 and page_size == 512) else 0
-        mid_pg = 8 if (short_pg > 0 and blk_pg == 16) else 0
+        short_pg = 2 if (blk_pg > 2 and page_size == 512) else 0
+        mid_pg = 8 if (short_pg > 0 and blk_pg == 16) else (4 if (short_pg > 0 and blk_pg == 8) else 0)
         ahead_rg = num_slots - 1
         q_grp_out_rows = q_out_head_rows * dq
         n_grp = cdiv(n_seqs, grp_sz)

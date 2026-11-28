@@ -1678,15 +1678,18 @@ def inner_kernel(
                                 gate_acc, up_acc = _compute_dual_strip_acc(
                                     s_n, e_n, half_tile_n + s_n, half_tile_n + e_n
                                 )
+                                gate_acc = gate_acc.astype(acc_ref.dtype)
                                 if cfgs.rhs_cfgs.has_scale and gs_gate_ref is not None:
                                     gate_acc = gate_acc * gs_gate_val
                             else:
                                 gate_acc = _compute_strip_acc(s_n, e_n)
-                                if cfgs.rhs_cfgs.has_scale and gs_gate_ref is not None:
-                                    gate_acc = gate_acc * gs_gate_val
                                 up_acc = _compute_strip_acc(
                                     half_tile_n + s_n, half_tile_n + e_n
                                 )
+                                gate_acc = gate_acc.astype(acc_ref.dtype)
+                                if cfgs.rhs_cfgs.has_scale and gs_gate_ref is not None:
+                                    gate_acc = gate_acc * gs_gate_val
+                            up_acc = up_acc.astype(acc_ref.dtype)
                             if cfgs.rhs_cfgs.has_scale and gs_up_ref is not None:
                                 up_acc = up_acc * gs_up_val
                             if not skip_row_mask:
@@ -1774,7 +1777,7 @@ def inner_kernel(
                                 _sn,
                                 _sn + strip_step,
                                 col_size_override=strip_step,
-                            )
+                            ).astype(acc_ref.dtype)
                             if cfgs.rhs_cfgs.has_scale and gs_gate_ref is not None:
                                 gate_acc = gate_acc * gs_gate_val
                             tiled_out_ref[:, pl.ds(_sn, strip_step)] = jax.nn.silu(
@@ -1803,7 +1806,7 @@ def inner_kernel(
                                     _un,
                                     _un + strip_step,
                                     col_size_override=strip_step,
-                                )
+                                ).astype(acc_ref.dtype)
                                 if cfgs.rhs_cfgs.has_scale and gs_up_ref is not None:
                                     up_acc = up_acc * gs_up_val
                                 _col_ds = pl.ds(_sn, strip_step)
@@ -1838,7 +1841,7 @@ def inner_kernel(
                                     _un,
                                     _un + strip_step,
                                     col_size_override=strip_step,
-                                )
+                                ).astype(acc_ref.dtype)
                                 if cfgs.rhs_cfgs.has_scale and gs_up_ref is not None:
                                     up_acc = up_acc * gs_up_val
                                 _col_ds = pl.ds(_sn, strip_step)
@@ -1853,7 +1856,9 @@ def inner_kernel(
                         for s_n in range(0, half_tile_n, strip_step):
                             e_n = min(half_tile_n, s_n + strip_step)
                             col_w = e_n - s_n
-                            gate_acc = _compute_strip_acc(s_n, e_n)
+                            gate_acc = _compute_strip_acc(s_n, e_n).astype(
+                                acc_ref.dtype
+                            )
                             if cfgs.rhs_cfgs.has_scale and gs_gate_ref is not None:
                                 gate_acc = gate_acc * gs_gate_val
                             if skip_row_mask:
@@ -1875,7 +1880,7 @@ def inner_kernel(
                             e_n = min(half_tile_n, s_n + strip_step)
                             up_acc = _compute_strip_acc(
                                 half_tile_n + s_n, half_tile_n + e_n
-                            )
+                            ).astype(acc_ref.dtype)
                             if cfgs.rhs_cfgs.has_scale and gs_up_ref is not None:
                                 up_acc = up_acc * gs_up_val
                             prod = (
@@ -1938,7 +1943,7 @@ def inner_kernel(
                                 quant_otf=False,
                                 col_size_override=strip_step,
                                 allow_w_fp8_cache=_allow_w2c,
-                            )
+                            ).astype(acc_ref.dtype)
                             if cfgs.rhs_cfgs.has_scale and gs_gate_ref is not None:
                                 acc_n = acc_n * gs_gate_val
                             out_bf16 = acc_n.astype(tiled_out_ref.dtype)
@@ -1991,7 +1996,7 @@ def inner_kernel(
                             quant_otf=(_otf_inv_scale_bf16 is not None and s_n == 0),
                         )
                         if cfgs.rhs_cfgs.has_scale and gs_gate_ref is not None:
-                            acc_n = acc_n * gs_gate_val
+                            acc_n = acc_n.astype(acc_ref.dtype) * gs_gate_val
                         if skip_row_mask:
                             out_f32 = acc_n
                         else:
@@ -2002,22 +2007,21 @@ def inner_kernel(
                                 if col_size > mxu_size
                                 else mask_col[:, :col_size]
                             )
-                            out_f32 = jnp.where(m_w, acc_n, 0.0)
+                            out_f32 = jnp.where(m_w, acc_n.astype(acc_ref.dtype), 0.0)
                         out_bf16 = out_f32.astype(tiled_out_ref.dtype)
                         if pnw_full_bf16 is not None:
-                            pnw_s = pnw_full_bf16[
-                                :, n_tile_offset + s_n : n_tile_offset + e_n
-                            ]
                             out_bf16 = (
-                                out_bf16.reshape(cfgs.tiles.tile_m // 8, 8, col_size)
-                                * pnw_s[None, :, :]
-                            ).reshape(cfgs.tiles.tile_m, col_size)
+                                out_bf16
+                                * pnw_full_bf16[
+                                    0:1, n_tile_offset + s_n : n_tile_offset + e_n
+                                ]
+                            )
                         tiled_out_ref[:, s_n:e_n] = out_bf16
                 return
 
             for start_n in range(0, rhs_tile_n, strip_step):
                 end_n = min(rhs_tile_n, start_n + strip_step)
-                acc_list.append(_compute_strip_acc(start_n, end_n))
+                acc_list.append(_compute_strip_acc(start_n, end_n).astype(acc_ref.dtype))
             acc = jnp.concatenate(acc_list, axis=1)
 
         if not is_first_k_step:

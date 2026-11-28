@@ -4307,3 +4307,103 @@ def test_w19_a3_ulysses_gate_fuse_wo_and_eplb_bias2d_host_copy():
     assert "BAD_DEVICE_RESHAPE" not in events
     assert "CPU_BOUNCE" in events
     np.testing.assert_allclose(bias_2d._t.numpy(), bias_1d.numpy()[::-1].reshape(1, 16))
+
+
+def test_w20_a3_zero_spill_prologue_tm1024_keeps_sub128_vreg_tiling():
+    """Verify A3_ZERO_SPILL_PROLOGUE=1 keeps tm<=1024 DMA on sub128 flat path while clamping packed path."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a3
+
+    rng = np.random.default_rng(2038)
+    t_cpu, k_cpu = 1024, 512
+    attn_cpu = jnp.array(rng.standard_normal((t_cpu, k_cpu)) * 0.8, jnp.bfloat16)
+    gate_cpu = jnp.array(rng.standard_normal((t_cpu, k_cpu)) * 0.4, jnp.bfloat16)
+    real_pallas = pl.pallas_call
+
+    def _eager_interpret(*args, **kwargs):
+        kwargs["interpret"] = pltpu.InterpretParams(
+            dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+        )
+        return real_pallas(*args, **kwargs)
+
+    with (
+        mock.patch.object(
+            tpu_envs.SGLANG_TPU_MUSE_KERNEL_A3_ZERO_SPILL_PROLOGUE, "get", return_value=True
+        ),
+        mock.patch.object(pl, "pallas_call", side_effect=_eager_interpret),
+    ):
+        for eps in (1e-5, None):
+            q128 = kernel_a3.pallas_gate_static_fp8_quant(
+                attn_cpu, gate_cpu, tm=128, head_norm_eps=eps
+            )
+            q1024 = kernel_a3.pallas_gate_static_fp8_quant(
+                attn_cpu, gate_cpu, tm=1024, head_norm_eps=eps
+            )
+            np.testing.assert_array_equal(
+                np.asarray(q1024).view(np.uint8),
+                np.asarray(q128).view(np.uint8),
+            )
+
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    with (
+        mock.patch(
+            "sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"
+        ),
+        tpu_info_for_cpu_export(),
+        mock.patch.object(
+            tpu_envs.SGLANG_TPU_MUSE_KERNEL_A3_ZERO_SPILL_PROLOGUE, "get", return_value=True
+        ),
+    ):
+        topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+        mesh8 = Mesh(np.array(topo.devices).reshape(8), ("model",))
+        lowered_flat = jax.jit(
+            jax.shard_map(
+                lambda a, g: kernel_a3.pallas_gate_static_fp8_quant(
+                    a[0], g[0], tm=1024, head_norm_eps=1e-5
+                )[None],
+                mesh=mesh8,
+                in_specs=(P("model"), P("model")),
+                out_specs=P("model"),
+                check_vma=False,
+            )
+        ).trace(
+            jax.ShapeDtypeStruct((8, 8192, 1024), jnp.bfloat16),
+            jax.ShapeDtypeStruct((8, 8192, 1024), jnp.bfloat16),
+        ).lower(lowering_platforms=("tpu",))
+        assert "pallas_gate_static_fp8_quant_tm1024" in lowered_flat.as_text("stablehlo")
+        lowered_flat.compile()
+
+        lowered_skip = jax.jit(
+            lambda a, g, vt: kernel_a3.pallas_gate_static_fp8_quant(
+                a, g, tm=1024, head_norm_eps=1e-5, valid_tokens_1d=vt
+            )
+        ).trace(
+            jax.ShapeDtypeStruct((8192, 1024), jnp.bfloat16),
+            jax.ShapeDtypeStruct((8192, 1024), jnp.bfloat16),
+            jax.ShapeDtypeStruct((1,), jnp.int32),
+        ).lower(lowering_platforms=("tpu",))
+        assert "pallas_gate_static_fp8_quant_skip" in lowered_skip.as_text("stablehlo")
+
+        seen_rpa_tm: list[tuple[int, ...]] = []
+        orig_pc = pl.pallas_call
+
+        def _cap_rpa(*args, **kwargs):
+            seen_rpa_tm.append(kwargs["in_specs"][0].block_shape)
+            return orig_pc(*args, **kwargs)
+
+        with mock.patch.object(pl, "pallas_call", side_effect=_cap_rpa):
+            jax.jit(
+                lambda a, g: kernel_a3.pallas_gate_static_fp8_quant(
+                    a, g, tm=1024, head_norm_eps=1e-5, rpa_packed_out=True
+                )
+            ).trace(
+                jax.ShapeDtypeStruct((1, 8192, 8, 2, 128), jnp.bfloat16),
+                jax.ShapeDtypeStruct((8192, 1024), jnp.bfloat16),
+            ).lower(lowering_platforms=("tpu",))
+        assert seen_rpa_tm == [(1, 128, 8, 2, 128)]

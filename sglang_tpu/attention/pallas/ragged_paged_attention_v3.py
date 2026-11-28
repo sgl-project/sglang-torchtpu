@@ -1434,7 +1434,18 @@ def _stationary_q_v2_process(
                         (b0, g_cat, wmode_h) for b0 in range(0, n_h, g_cat)
                     )
             elif use_la2 and is_contig_pair_ring:
-                kcat_blks = tuple((b0, 2, "ring") for b0 in range(0, n_h, 2))
+                bl_r = (
+                    4
+                    if (
+                        sliding_window is None
+                        and not use_fp8_qk
+                        and ring_covers_all
+                        and ring_total_slices >= 8
+                        and (n_h % 4) == 0
+                    )
+                    else 2
+                )
+                kcat_blks = tuple((b0, bl_r, "ring") for b0 in range(0, n_h, bl_r))
             if kcat_blks is not None:
                 acc_cur = z_acc
                 l_cur = jnp.zeros((1, 8, tq_sz), jnp.float32)
@@ -2480,9 +2491,9 @@ def _stationary_q_v2_process(
                 aligned_g0_f = (g0_f // 16) * 16
                 lead_f = g0_f - aligned_g0_f
                 if valid_rows is None:
-                    full_rows_f = tq_sz
+                    full_rows_f = bq_sz
                     row_iota_f = lax.broadcasted_iota(
-                        jnp.int32, (tq_sz + 16, 128), 0
+                        jnp.int32, (bq_sz + 16, 128), 0
                     )
                     zero_tail_f = jnp.zeros((16, 128), jnp.float32)
 
@@ -2499,7 +2510,7 @@ def _stationary_q_v2_process(
                                 [
                                     bo_x2_ref[
                                         bo_sem_idx,
-                                        :tq_sz,
+                                        :bq_sz,
                                         c_sl_f,
                                     ].astype(jnp.float32),
                                     zero_tail_f,
@@ -2516,7 +2527,7 @@ def _stationary_q_v2_process(
                             carry_pad_f = jnp.concatenate(
                                 [
                                     carry_f,
-                                    jnp.zeros((tq_sz, 128), jnp.float32),
+                                    jnp.zeros((bq_sz, 128), jnp.float32),
                                 ],
                                 axis=0,
                             )
@@ -2528,7 +2539,7 @@ def _stationary_q_v2_process(
                             )
 
                         bo_carry_ref[...] = bo_x2_ref[
-                            bo_sem_idx, pl.ds(tq_sz, 16), :
+                            bo_sem_idx, pl.ds(bq_sz, 16), :
                         ]
 
                     start_send_bo_a3(aligned_g0_f, full_rows_f, bo_sem_idx)
@@ -2537,7 +2548,7 @@ def _stationary_q_v2_process(
                 total_rows_t = lead_f + valid_rows
                 full_rows_t = (total_rows_t // 16) * 16
                 row_iota_t = lax.broadcasted_iota(
-                    jnp.int32, (tq_sz + 16, 128), 0
+                    jnp.int32, (bq_sz + 16, 128), 0
                 )
                 zero_tail_t = jnp.zeros((16, 128), jnp.float32)
 
@@ -2547,7 +2558,7 @@ def _stationary_q_v2_process(
                     c_t = jnp.concatenate(
                         [
                             bo_x2_ref[
-                                bo_sem_idx, :tq_sz, c_sl_t
+                                bo_sem_idx, :bq_sz, c_sl_t
                             ].astype(jnp.float32),
                             zero_tail_t,
                         ],
@@ -2574,7 +2585,7 @@ def _stationary_q_v2_process(
                         carry_pad_t = jnp.concatenate(
                             [
                                 carry_t,
-                                jnp.zeros((tq_sz, 128), jnp.float32),
+                                jnp.zeros((bq_sz, 128), jnp.float32),
                             ],
                             axis=0,
                         )
@@ -3000,15 +3011,11 @@ def _stationary_q_v2_process(
                     .at[bq_sem_idx, 0]
                     .reshape(512 * sq_pairs, 128)
                 )
-                g0_w = cu_q_lens_ref[seq_idx] + bq_idx * 512
                 is_al_full_w = jnp.logical_and(
                     valid_bq_rows == 512,
                     jnp.logical_and(
-                        (g0_w & 15) == 0,
-                        jnp.logical_and(
-                            (processed_q_len & 255) == 0,
-                            processed_q_len + 512 <= kv_len,
-                        ),
+                        (processed_q_len & 255) == 0,
+                        processed_q_len + 512 <= kv_len,
                     ),
                 )
                 is_sw9_all_w = jnp.logical_and(is_al_full_w, processed_q_len >= 2048)
@@ -3020,7 +3027,6 @@ def _stationary_q_v2_process(
 
                 @pl.when(is_sw9_all_w)
                 def _sw9_512_fast():
-                    bo_carry_ref[...] = jnp.zeros_like(bo_carry_ref)
                     for tq_i in range(2):
                         tq_off = tq_i * 256
                         s_lo_i = (processed_q_len + tq_off - 2048) // 256
@@ -3056,13 +3062,11 @@ def _stationary_q_v2_process(
                                         ac0[0], ac1[0], lc0[0], lc1[0]
                                     )
                                 )
-                    start_send_bo_a3(g0_w, 512, bo_sem_idx)
 
                 if use_sw_short_fuse and use_sw_short_v2:
 
                     @pl.when(is_sw_short_all_w)
                     def _sw_short_512_fast():
-                        bo_carry_ref[...] = jnp.zeros_like(bo_carry_ref)
                         t_sl0 = pl.ds(0, 256)
 
                         @pl.loop(0, 2, unroll=False)
@@ -3143,7 +3147,9 @@ def _stationary_q_v2_process(
                                     )
                                 )
 
-                        start_send_bo_a3(g0_w, 512, bo_sem_idx)
+                @pl.when(jnp.logical_or(is_sw9_all_w, is_sw_short_all_w))
+                def _send_sw512_fast():
+                    _send_fused_bo()
 
                 @pl.when(
                     jnp.logical_not(

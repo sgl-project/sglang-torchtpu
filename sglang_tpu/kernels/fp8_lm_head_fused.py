@@ -86,6 +86,282 @@ def _entry_barrier_wait(world_size: int) -> None:
     pl.semaphore_wait(pltpu.get_barrier_semaphore(), world_size - 1)
 
 
+def _choose_eff_tn_with_tail512(vp: int, tn: int, *, allow_tail512: bool = True) -> int:
+    if vp >= tn and (vp % tn == 0 or (allow_tail512 and vp % tn == 512)):
+        return tn
+    return 512
+
+
+def _argmax_vocab_bounds(
+    me,
+    *,
+    org_vocab_size: int,
+    org_vocab_padded_count: int,
+    added_width: int,
+    global_vocab_size: int,
+):
+    import jax.numpy as jnp
+
+    org_count = jnp.clip(
+        jnp.int32(org_vocab_size) - me * jnp.int32(org_vocab_padded_count),
+        jnp.int32(0),
+        jnp.int32(org_vocab_padded_count),
+    )
+    added_start = jnp.int32(org_vocab_size) + me * jnp.int32(added_width)
+    added_count = jnp.clip(
+        jnp.int32(global_vocab_size) - added_start,
+        jnp.int32(0),
+        jnp.int32(added_width),
+    )
+    return org_count, added_count
+
+
+def _col_valid_mask(c_q, *, org_count, added_count, org_vocab_padded_count: int):
+    import jax.numpy as jnp
+
+    add_p = c_q - jnp.int32(org_vocab_padded_count)
+    return (c_q < org_count) | ((add_p >= 0) & (add_p < added_count))
+
+
+def _make_fp8_w_dma(w8k_hbm, w_buf, w_sem, *, tn: int, n_full_tiles: int, has_tail_512: bool):
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    def _start_w(slot: int, tile_idx, cols_w: int = tn):
+        c0 = pl.multiple_of(tile_idx * tn, tn)
+        if cols_w == tn:
+            pltpu.make_async_copy(
+                w8k_hbm.at[:, pl.ds(c0, tn)],
+                w_buf.at[slot],
+                w_sem.at[slot],
+            ).start()
+        else:
+            pltpu.make_async_copy(
+                w8k_hbm.at[:, pl.ds(c0, cols_w)],
+                w_buf.at[slot, :, pl.ds(0, cols_w)],
+                w_sem.at[slot],
+            ).start()
+
+    def _wait_w(slot: int, cols_w: int = tn):
+        if cols_w == tn:
+            pltpu.make_async_copy(w_buf.at[slot], w_buf.at[slot], w_sem.at[slot]).wait()
+        else:
+            pltpu.make_async_copy(
+                w_buf.at[slot, :, pl.ds(0, cols_w)],
+                w_buf.at[slot, :, pl.ds(0, cols_w)],
+                w_sem.at[slot],
+            ).wait()
+
+    def _prefetch_initial():
+        if n_full_tiles >= 1:
+            _start_w(0, jnp.int32(0), tn)
+        elif has_tail_512:
+            _start_w(0, jnp.int32(0), 512)
+        if n_full_tiles >= 2:
+            _start_w(1, jnp.int32(1), tn)
+        elif n_full_tiles == 1 and has_tail_512:
+            _start_w(1, jnp.int32(1), 512)
+
+    def _prefetch_next(tile_idx, slot: int, has_next_prefetch: bool):
+        if has_next_prefetch:
+            @pl.when(tile_idx + 2 < n_full_tiles)
+            def _pf():
+                _start_w(slot, tile_idx + 2, tn)
+
+            if has_tail_512:
+                @pl.when(tile_idx + 2 == n_full_tiles)
+                def _pf_tail():
+                    _start_w(slot, tile_idx + 2, 512)
+
+    return _wait_w, _prefetch_initial, _prefetch_next
+
+
+def _run_fp8_tile_schedule(
+    *,
+    n_full_tiles: int,
+    has_tail_512: bool,
+    tn: int,
+    process_tile,
+    init_state=None,
+):
+    import jax.numpy as jnp
+    from jax import lax
+
+    state = init_state
+    n_pairs = n_full_tiles // 2
+    if n_pairs == 1:
+        state = process_tile(
+            jnp.int32(0),
+            0,
+            has_next_prefetch=(n_full_tiles > 2 or has_tail_512),
+            cols_w=tn,
+            state=state,
+        )
+        state = process_tile(
+            jnp.int32(1),
+            1,
+            has_next_prefetch=(n_full_tiles > 3 or (n_full_tiles == 3 and has_tail_512)),
+            cols_w=tn,
+            state=state,
+        )
+    elif n_pairs > 1:
+        def _pair_body(p, s):
+            t0 = p * 2
+            s = process_tile(t0, 0, has_next_prefetch=True, cols_w=tn, state=s)
+            s = process_tile(t0 + 1, 1, has_next_prefetch=True, cols_w=tn, state=s)
+            return jnp.int32(0) if s is None else s
+
+        state = lax.fori_loop(0, n_pairs, _pair_body, jnp.int32(0) if state is None else state)
+        if init_state is None:
+            state = None
+    if n_full_tiles % 2 == 1:
+        state = process_tile(
+            jnp.int32(n_full_tiles - 1),
+            0,
+            has_next_prefetch=has_tail_512,
+            cols_w=tn,
+            state=state,
+        )
+    if has_tail_512:
+        state = process_tile(
+            jnp.int32(n_full_tiles),
+            1 if (n_full_tiles % 2 == 1) else 0,
+            has_next_prefetch=False,
+            cols_w=512,
+            state=state,
+        )
+    return state
+
+
+def _argmax_pack_and_ag(
+    best_val_buf,
+    best_idx_buf,
+    pack_tmp_v,
+    pack_tmp_i,
+    send_val_buf,
+    send_id_buf,
+    recv_val_buf,
+    recv_id_buf,
+    out_val_ref,
+    out_id_ref,
+    ag_send_sem,
+    ag_val_recv_sem,
+    ag_id_recv_sem,
+    *,
+    me,
+    world_size: int,
+    b_pad: int,
+    bm_v: int,
+    local_width: int,
+    org_vocab_size: int,
+    global_vocab_size: int,
+    org_vocab_padded_count: int,
+    added_width: int,
+) -> None:
+    import jax.numpy as jnp
+    from jax import lax
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    chunk_b = min(b_pad, 128)
+    n_st = chunk_b // bm_v
+    n_pack_chunks = (b_pad // 128) if b_pad >= 128 else 1
+    for ch in range(n_pack_chunks):
+        if chunk_b < 128:
+            pack_tmp_v[...] = jnp.full((128, 8), -jnp.inf, dtype=jnp.float32)
+            pack_tmp_i[...] = jnp.full((128, 8), 0x7FFFFFFF, dtype=jnp.int32)
+
+        ch_base = ch * chunk_b
+
+        def _pack_strip(ist, _):
+            r_l = pl.multiple_of(ist * bm_v, bm_v)
+            bv = best_val_buf[pl.ds(ch_base + r_l, bm_v), :]
+            bi = best_idx_buf[pl.ds(ch_base + r_l, bm_v), :]
+            gid = _map_local_to_global_id(
+                bi,
+                me=me,
+                local_width=local_width,
+                org_vocab_size=org_vocab_size,
+                org_vocab_padded_count=org_vocab_padded_count,
+                added_width=added_width,
+            )
+            rmax = jnp.max(bv, axis=-1, keepdims=True)
+            rgid = jnp.min(
+                jnp.where(bv == rmax, gid, jnp.int32(0x7FFFFFFF)),
+                axis=-1,
+                keepdims=True,
+            )
+            pack_tmp_v[pl.ds(r_l, bm_v), :] = jnp.broadcast_to(rmax, (bm_v, 8))
+            pack_tmp_i[pl.ds(r_l, bm_v), :] = jnp.broadcast_to(rgid, (bm_v, 8))
+            return jnp.int32(0)
+
+        if n_st == 1:
+            _pack_strip(jnp.int32(0), jnp.int32(0))
+        else:
+            lax.fori_loop(0, n_st, _pack_strip, jnp.int32(0))
+
+        v_t = pack_tmp_v[...].T
+        i_t = pack_tmp_i[...].T
+        p_sl = pl.ds(ch * 8, 8)
+        send_val_buf[p_sl, :] = v_t
+        send_id_buf[p_sl, :] = i_t
+        recv_val_buf[me, p_sl, :] = v_t
+        recv_id_buf[me, p_sl, :] = i_t
+
+    _entry_barrier_wait(world_size)
+    ag_ops = []
+    for step in range(1, world_size):
+        peer = jnp.mod(me + step, world_size)
+        op_v = pltpu.make_async_remote_copy(
+            send_val_buf,
+            recv_val_buf.at[me],
+            ag_send_sem.at[2 * (step - 1)],
+            ag_val_recv_sem,
+            device_id=(peer,),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+        op_i = pltpu.make_async_remote_copy(
+            send_id_buf,
+            recv_id_buf.at[me],
+            ag_send_sem.at[2 * (step - 1) + 1],
+            ag_id_recv_sem,
+            device_id=(peer,),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+        op_v.start()
+        op_i.start()
+        ag_ops.append(op_v)
+        ag_ops.append(op_i)
+
+    pltpu.make_async_copy(
+        recv_val_buf.at[pl.ds(0, world_size - 1)],
+        recv_val_buf.at[pl.ds(0, world_size - 1)],
+        ag_val_recv_sem,
+    ).wait()
+    pltpu.make_async_copy(
+        recv_id_buf.at[pl.ds(0, world_size - 1)],
+        recv_id_buf.at[pl.ds(0, world_size - 1)],
+        ag_id_recv_sem,
+    ).wait()
+
+    for ch in range(n_pack_chunks):
+        p_sl = pl.ds(ch * 8, 8)
+        g_v = recv_val_buf[0, p_sl, :]
+        g_i = recv_id_buf[0, p_sl, :]
+        for r in range(1, world_size):
+            rv = recv_val_buf[r, p_sl, :]
+            ri = recv_id_buf[r, p_sl, :]
+            take = (rv > g_v) | ((rv == g_v) & (ri < g_i))
+            g_v = jnp.where(take, rv, g_v)
+            g_i = jnp.where(take, ri, g_i)
+        out_val_ref[p_sl, :] = g_v
+        out_id_ref[p_sl, :] = g_i
+
+    for op in ag_ops:
+        op.wait_send()
+
+
 def _map_local_to_global_id(
     local_idx,
     *,
@@ -541,248 +817,202 @@ def _fp8_lm_head_argmax_kernel(
     logit_scale: float,
     tn: int,
     bm_mxu: int,
+    use_vreg_carry: bool = False,
 ) -> None:
     """Zero-spill fused FP8 LM head + 128-lane online exact argmax + 1-hop VMEM AG.
 
-    Uses ``bm_mxu = min(b_pad, 128)`` (100% MXU utilization at ``B=128, 256``), ``512``-col
-    sub-tiles in ``tile_buf``, and ``32``-row VALU strips for both online argmax and final
-    reduction (``0 / 0`` hardware spills across all ``B=16..256``).
+    Supports ``tn=1024`` + ``has_tail_512``, hoists ``valid`` masks out of row loops, and
+    keeps ``(best_val, best_idx)`` in VREGs without ``tile_buf`` at ``B=64`` (``bm_mxu=64``).
     """
     import jax.numpy as jnp
     from jax import lax
     from jax.experimental import pallas as pl
-    from jax.experimental.pallas import tpu as pltpu
 
     b_pad, _ = x_ref.shape
     vp = w8k_hbm.shape[1]
-    n_tiles = vp // tn
+    n_full_tiles = vp // tn
+    has_tail_512 = (vp % tn) == 512
     n_m = b_pad // bm_mxu
     bm_v = min(bm_mxu, 32)
     n_v = bm_mxu // bm_v
-    n_sub = tn // 512
     added_width = local_width - org_vocab_padded_count
-    pack_rows = (b_pad // 128) * 8 if b_pad >= 128 else 8
-    n_pack_chunks = pack_rows // 8
 
     me = lax.axis_index("model").astype(jnp.int32)
     _entry_barrier_signal(me, world_size)
-
-    org_count = jnp.clip(
-        jnp.int32(org_vocab_size) - me * jnp.int32(org_vocab_padded_count),
-        jnp.int32(0),
-        jnp.int32(org_vocab_padded_count),
+    org_count, added_count = _argmax_vocab_bounds(
+        me,
+        org_vocab_size=org_vocab_size,
+        org_vocab_padded_count=org_vocab_padded_count,
+        added_width=added_width,
+        global_vocab_size=global_vocab_size,
     )
-    added_start = jnp.int32(org_vocab_size) + me * jnp.int32(added_width)
-    added_count = jnp.clip(
-        jnp.int32(global_vocab_size) - added_start,
-        jnp.int32(0),
-        jnp.int32(added_width),
+    _wait_w, _prefetch_initial, _prefetch_next = _make_fp8_w_dma(
+        w8k_hbm, w_buf, w_sem, tn=tn, n_full_tiles=n_full_tiles, has_tail_512=has_tail_512
     )
+    _prefetch_initial()
 
-    def _start_w(slot: int, tile_idx):
-        c0 = pl.multiple_of(tile_idx * tn, tn)
-        pltpu.make_async_copy(
-            w8k_hbm.at[:, pl.ds(c0, tn)],
-            w_buf.at[slot],
-            w_sem.at[slot],
-        ).start()
-
-    def _wait_w(slot: int):
-        pltpu.make_async_copy(w_buf.at[slot], w_buf.at[slot], w_sem.at[slot]).wait()
-
-    _start_w(0, jnp.int32(0))
-    if n_tiles >= 2:
-        _start_w(1, jnp.int32(1))
-
-    neg_inf = jnp.full((bm_v, 128), -jnp.inf, dtype=jnp.float32)
-    max_i32 = jnp.full((bm_v, 128), 0x7FFFFFFF, dtype=jnp.int32)
     lane_iota = lax.broadcasted_iota(jnp.int32, (1, 128), 1)
+    if use_vreg_carry and bm_mxu <= 64 and n_m == 1:
+        x_tile = x_ref[...]
+        init_state = (
+            jnp.full((bm_mxu, 128), -jnp.inf, dtype=jnp.float32),
+            jnp.full((bm_mxu, 128), 0x7FFFFFFF, dtype=jnp.int32),
+        )
 
-    n_init_strips = b_pad // bm_v
+        def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn, state=None):
+            _wait_w(slot, cols_w)
+            c_tile = pl.multiple_of(tile_idx * tn, tn)
+            cur_subs = cols_w // 512
 
-    def _init_best(ist, _):
-        rs = pl.ds(pl.multiple_of(ist * bm_v, bm_v), bm_v)
-        best_val_buf[rs, :] = neg_inf
-        best_idx_buf[rs, :] = max_i32
-        return jnp.int32(0)
-
-    if n_init_strips == 1:
-        _init_best(jnp.int32(0), jnp.int32(0))
-    else:
-        lax.fori_loop(0, n_init_strips, _init_best, jnp.int32(0))
-
-    def _process_tile(tile_idx, slot: int, has_next_prefetch: bool) -> None:
-        _wait_w(slot)
-        c_tile = pl.multiple_of(tile_idx * tn, tn)
-
-        def _sub_body(isub, _):
-            c_sub = pl.multiple_of(isub * 512, 512)
-            c_base = c_tile + c_sub
-            s_vec = scale_ref[0:1, pl.ds(c_base, 512)]
-            if logit_scale != 1.0:
-                s_vec = s_vec * jnp.float32(logit_scale)
-
-            def _m_step(im, _):
-                r_m = pl.multiple_of(im * bm_mxu, bm_mxu)
-                rs_m = pl.ds(r_m, bm_mxu)
-                acc = jnp.dot(
-                    x_ref[rs_m, :],
-                    w_buf[slot, :, pl.ds(c_sub, 512)],
-                    preferred_element_type=jnp.float32,
+            def _sub_body(isub, st):
+                cv, ci = st
+                c_sub = pl.multiple_of(isub * 512, 512)
+                c_base = c_tile + c_sub
+                s_vec = scale_ref[0:1, pl.ds(c_base, 512)]
+                if logit_scale != 1.0:
+                    s_vec = s_vec * jnp.float32(logit_scale)
+                log_512 = (
+                    jnp.dot(x_tile, w_buf[slot, :, pl.ds(c_sub, 512)], preferred_element_type=jnp.float32)
+                    * s_vec
                 )
-                tile_buf[...] = acc * s_vec
+                for q in range(4):
+                    c_q = c_base + jnp.int32(q * 128) + lane_iota
+                    valid = _col_valid_mask(
+                        c_q, org_count=org_count, added_count=added_count,
+                        org_vocab_padded_count=org_vocab_padded_count,
+                    )
+                    v_q = jnp.where(valid, log_512[:, pl.ds(q * 128, 128)], -jnp.inf)
+                    tk = v_q > cv
+                    cv = jnp.where(tk, v_q, cv)
+                    ci = jnp.where(tk, c_q, ci)
+                return cv, ci
 
-                def _v_step(iv, _):
-                    r_v = pl.multiple_of(iv * bm_v, bm_v)
-                    rs_local = pl.ds(r_v, bm_v)
-                    rs_glob = pl.ds(r_m + r_v, bm_v)
-                    cur_v = best_val_buf[rs_glob, :]
-                    cur_i = best_idx_buf[rs_glob, :]
-                    for q in range(4):
-                        c_q = c_base + jnp.int32(q * 128) + lane_iota
-                        add_p = c_q - jnp.int32(org_vocab_padded_count)
-                        valid = (c_q < org_count) | ((add_p >= 0) & (add_p < added_count))
-                        v_q = jnp.where(valid, tile_buf[rs_local, pl.ds(q * 128, 128)], -jnp.inf)
-                        better = v_q > cur_v
-                        cur_v = jnp.where(better, v_q, cur_v)
-                        cur_i = jnp.where(better, c_q, cur_i)
-                    best_val_buf[rs_glob, :] = cur_v
-                    best_idx_buf[rs_glob, :] = cur_i
+            next_state = (
+                _sub_body(jnp.int32(0), state)
+                if cur_subs == 1
+                else lax.fori_loop(0, cur_subs, _sub_body, state)
+            )
+            _prefetch_next(tile_idx, slot, has_next_prefetch)
+            return next_state
+
+        best_val_buf[...], best_idx_buf[...] = _run_fp8_tile_schedule(
+            n_full_tiles=n_full_tiles,
+            has_tail_512=has_tail_512,
+            tn=tn,
+            process_tile=_process_tile,
+            init_state=init_state,
+        )
+    else:
+        neg_inf = jnp.full((bm_v, 128), -jnp.inf, dtype=jnp.float32)
+        max_i32 = jnp.full((bm_v, 128), 0x7FFFFFFF, dtype=jnp.int32)
+        n_init_strips = b_pad // bm_v
+
+        def _init_best(ist, _):
+            rs = pl.ds(pl.multiple_of(ist * bm_v, bm_v), bm_v)
+            best_val_buf[rs, :] = neg_inf
+            best_idx_buf[rs, :] = max_i32
+            return jnp.int32(0)
+
+        if n_init_strips == 1:
+            _init_best(jnp.int32(0), jnp.int32(0))
+        else:
+            lax.fori_loop(0, n_init_strips, _init_best, jnp.int32(0))
+
+        def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn, state=None):
+            _wait_w(slot, cols_w)
+            c_tile = pl.multiple_of(tile_idx * tn, tn)
+            cur_subs = cols_w // 512
+
+            def _sub_body(isub, _):
+                c_sub = pl.multiple_of(isub * 512, 512)
+                c_base = c_tile + c_sub
+                s_vec = scale_ref[0:1, pl.ds(c_base, 512)]
+                if logit_scale != 1.0:
+                    s_vec = s_vec * jnp.float32(logit_scale)
+                c_qs = [c_base + jnp.int32(q * 128) + lane_iota for q in range(4)]
+                valids = [
+                    _col_valid_mask(
+                        cq, org_count=org_count, added_count=added_count,
+                        org_vocab_padded_count=org_vocab_padded_count,
+                    )
+                    for cq in c_qs
+                ]
+
+                def _m_step(im, _):
+                    r_m = pl.multiple_of(im * bm_mxu, bm_mxu)
+                    rs_m = pl.ds(r_m, bm_mxu)
+                    acc = jnp.dot(
+                        x_ref[rs_m, :],
+                        w_buf[slot, :, pl.ds(c_sub, 512)],
+                        preferred_element_type=jnp.float32,
+                    )
+                    tile_buf[...] = acc * s_vec
+
+                    def _v_step(iv, _):
+                        r_v = pl.multiple_of(iv * bm_v, bm_v)
+                        rs_local = pl.ds(r_v, bm_v)
+                        rs_glob = pl.ds(r_m + r_v, bm_v)
+                        cur_v = best_val_buf[rs_glob, :]
+                        cur_i = best_idx_buf[rs_glob, :]
+                        for q in range(4):
+                            v_q = jnp.where(valids[q], tile_buf[rs_local, pl.ds(q * 128, 128)], -jnp.inf)
+                            better = v_q > cur_v
+                            cur_v = jnp.where(better, v_q, cur_v)
+                            cur_i = jnp.where(better, c_qs[q], cur_i)
+                        best_val_buf[rs_glob, :] = cur_v
+                        best_idx_buf[rs_glob, :] = cur_i
+                        return jnp.int32(0)
+
+                    if n_v == 1:
+                        _v_step(jnp.int32(0), jnp.int32(0))
+                    else:
+                        lax.fori_loop(0, n_v, _v_step, jnp.int32(0))
                     return jnp.int32(0)
 
-                if n_v == 1:
-                    _v_step(jnp.int32(0), jnp.int32(0))
+                if n_m == 1:
+                    _m_step(jnp.int32(0), jnp.int32(0))
                 else:
-                    lax.fori_loop(0, n_v, _v_step, jnp.int32(0))
+                    lax.fori_loop(0, n_m, _m_step, jnp.int32(0))
                 return jnp.int32(0)
 
-            if n_m == 1:
-                _m_step(jnp.int32(0), jnp.int32(0))
+            if cur_subs == 1:
+                _sub_body(jnp.int32(0), jnp.int32(0))
             else:
-                lax.fori_loop(0, n_m, _m_step, jnp.int32(0))
-            return jnp.int32(0)
+                lax.fori_loop(0, cur_subs, _sub_body, jnp.int32(0))
+            _prefetch_next(tile_idx, slot, has_next_prefetch)
+            return None
 
-        if n_sub == 1:
-            _sub_body(jnp.int32(0), jnp.int32(0))
-        else:
-            lax.fori_loop(0, n_sub, _sub_body, jnp.int32(0))
-
-        if has_next_prefetch:
-            @pl.when(tile_idx + 2 < n_tiles)
-            def _pf():
-                _start_w(slot, tile_idx + 2)
-
-    n_pairs = n_tiles // 2
-    if n_pairs == 1:
-        _process_tile(jnp.int32(0), 0, has_next_prefetch=(n_tiles > 2))
-        _process_tile(jnp.int32(1), 1, has_next_prefetch=(n_tiles > 3))
-    elif n_pairs > 1:
-        def _pair_body(p, _):
-            t0 = p * 2
-            _process_tile(t0, 0, has_next_prefetch=True)
-            _process_tile(t0 + 1, 1, has_next_prefetch=True)
-            return jnp.int32(0)
-
-        lax.fori_loop(0, n_pairs, _pair_body, jnp.int32(0))
-    if n_tiles % 2 == 1:
-        _process_tile(jnp.int32(n_tiles - 1), 0, has_next_prefetch=False)
-
-    # Zero-spill strip-by-strip 128-lane reduction into pack_tmp (128, 8) -> native .T -> (8, 128)!
-    chunk_b = min(b_pad, 128)
-    n_st = chunk_b // bm_v
-    for ch in range(n_pack_chunks):
-        if chunk_b < 128:
-            pack_tmp_v[...] = jnp.full((128, 8), -jnp.inf, dtype=jnp.float32)
-            pack_tmp_i[...] = jnp.full((128, 8), 0x7FFFFFFF, dtype=jnp.int32)
-
-        ch_base = ch * chunk_b
-
-        def _pack_strip(ist, _):
-            r_l = pl.multiple_of(ist * bm_v, bm_v)
-            bv = best_val_buf[pl.ds(ch_base + r_l, bm_v), :]
-            bi = best_idx_buf[pl.ds(ch_base + r_l, bm_v), :]
-            gid = _map_local_to_global_id(
-                bi,
-                me=me,
-                local_width=local_width,
-                org_vocab_size=org_vocab_size,
-                org_vocab_padded_count=org_vocab_padded_count,
-                added_width=added_width,
-            )
-            rmax = jnp.max(bv, axis=-1, keepdims=True)
-            rgid = jnp.min(
-                jnp.where(bv == rmax, gid, jnp.int32(0x7FFFFFFF)),
-                axis=-1,
-                keepdims=True,
-            )
-            pack_tmp_v[pl.ds(r_l, bm_v), :] = jnp.broadcast_to(rmax, (bm_v, 8))
-            pack_tmp_i[pl.ds(r_l, bm_v), :] = jnp.broadcast_to(rgid, (bm_v, 8))
-            return jnp.int32(0)
-
-        if n_st == 1:
-            _pack_strip(jnp.int32(0), jnp.int32(0))
-        else:
-            lax.fori_loop(0, n_st, _pack_strip, jnp.int32(0))
-
-        v_t = pack_tmp_v[...].T
-        i_t = pack_tmp_i[...].T
-        p_sl = pl.ds(ch * 8, 8)
-        send_val_buf[p_sl, :] = v_t
-        send_id_buf[p_sl, :] = i_t
-        recv_val_buf[me, p_sl, :] = v_t
-        recv_id_buf[me, p_sl, :] = i_t
-
-    _entry_barrier_wait(world_size)
-    ag_ops = []
-    for step in range(1, world_size):
-        peer = jnp.mod(me + step, world_size)
-        op_v = pltpu.make_async_remote_copy(
-            send_val_buf,
-            recv_val_buf.at[me],
-            ag_send_sem.at[2 * (step - 1)],
-            ag_val_recv_sem,
-            device_id=(peer,),
-            device_id_type=pl.DeviceIdType.MESH,
+        _run_fp8_tile_schedule(
+            n_full_tiles=n_full_tiles,
+            has_tail_512=has_tail_512,
+            tn=tn,
+            process_tile=_process_tile,
         )
-        op_i = pltpu.make_async_remote_copy(
-            send_id_buf,
-            recv_id_buf.at[me],
-            ag_send_sem.at[2 * (step - 1) + 1],
-            ag_id_recv_sem,
-            device_id=(peer,),
-            device_id_type=pl.DeviceIdType.MESH,
-        )
-        op_v.start()
-        op_i.start()
-        ag_ops.append(op_v)
-        ag_ops.append(op_i)
 
-    pltpu.make_async_copy(
-        recv_val_buf.at[pl.ds(0, world_size - 1)],
-        recv_val_buf.at[pl.ds(0, world_size - 1)],
+    _argmax_pack_and_ag(
+        best_val_buf,
+        best_idx_buf,
+        pack_tmp_v,
+        pack_tmp_i,
+        send_val_buf,
+        send_id_buf,
+        recv_val_buf,
+        recv_id_buf,
+        out_val_ref,
+        out_id_ref,
+        ag_send_sem,
         ag_val_recv_sem,
-    ).wait()
-    pltpu.make_async_copy(
-        recv_id_buf.at[pl.ds(0, world_size - 1)],
-        recv_id_buf.at[pl.ds(0, world_size - 1)],
         ag_id_recv_sem,
-    ).wait()
-
-    for ch in range(n_pack_chunks):
-        p_sl = pl.ds(ch * 8, 8)
-        g_v = recv_val_buf[0, p_sl, :]
-        g_i = recv_id_buf[0, p_sl, :]
-        for r in range(1, world_size):
-            rv = recv_val_buf[r, p_sl, :]
-            ri = recv_id_buf[r, p_sl, :]
-            take = (rv > g_v) | ((rv == g_v) & (ri < g_i))
-            g_v = jnp.where(take, rv, g_v)
-            g_i = jnp.where(take, ri, g_i)
-        out_val_ref[p_sl, :] = g_v
-        out_id_ref[p_sl, :] = g_i
-
-    for op in ag_ops:
-        op.wait_send()
+        me=me,
+        world_size=world_size,
+        b_pad=b_pad,
+        bm_v=bm_v,
+        local_width=local_width,
+        org_vocab_size=org_vocab_size,
+        global_vocab_size=global_vocab_size,
+        org_vocab_padded_count=org_vocab_padded_count,
+        added_width=added_width,
+    )
 
 
 def fp8_lm_head_argmax_jax(
@@ -809,12 +1039,13 @@ def fp8_lm_head_argmax_jax(
     wk_h, vp = w8k.shape
     if wk_h != h or vp % 512 != 0:
         raise ValueError(f"Expected w8k ({h}, 512*q), got {w8k.shape}")
-    eff_tn = tn if (vp % tn == 0) else 512
     if world_size not in SUPPORTED_WORLD_SIZES:
         raise ValueError(f"Unsupported world_size={world_size}")
 
     b_pad = _pad_batch_pow2(tokens)
     bm_mxu = min(b_pad, 128)
+    eff_tn = _choose_eff_tn_with_tail512(vp, tn, allow_tail512=(b_pad < 256))
+    use_vreg_carry = (bm_mxu == 64 and b_pad == bm_mxu)
     pack_rows = (b_pad // 128) * 8 if b_pad >= 128 else 8
     x_in = x.astype(jnp.bfloat16)
     if b_pad > tokens:
@@ -837,6 +1068,7 @@ def fp8_lm_head_argmax_jax(
             logit_scale=float(logit_scale),
             tn=eff_tn,
             bm_mxu=bm_mxu,
+            use_vreg_carry=use_vreg_carry,
         ),
         out_shape=(
             jax.ShapeDtypeStruct((pack_rows, 128), jnp.float32),
@@ -846,7 +1078,7 @@ def fp8_lm_head_argmax_jax(
         out_specs=(v_spec, v_spec),
         scratch_shapes=[
             vmem((2, h, eff_tn), w8k.dtype),
-            vmem((bm_mxu, 512), jnp.float32),
+            vmem((8, 128) if use_vreg_carry else (bm_mxu, 512), jnp.float32),
             vmem((b_pad, 128), jnp.float32),
             vmem((b_pad, 128), jnp.int32),
             vmem((128, 8), jnp.float32),
@@ -1175,7 +1407,7 @@ def _fp8_lm_head_fused_topk64_kernel(
         _process_tile(
             jnp.int32(1),
             1,
-            has_next_prefetch=(n_full_tiles > 3 or (n_full_tiles == 2 and has_tail_512)),
+            has_next_prefetch=(n_full_tiles > 3 or (n_full_tiles == 3 and has_tail_512)),
         )
     elif n_pairs > 1:
         def _pair_body(p, _):
@@ -2138,272 +2370,241 @@ def _fp8_lm_head_gumbel_max_kernel(
     logit_scale: float,
     tn: int,
     bm_mxu: int,
+    use_vreg_carry: bool = False,
 ) -> None:
     """1-kernel fused FP8 LM head + stateless on-device Gumbel-max categorical sampling!
 
     - Generates i.i.d. Gumbel(0, 1) variates per ``(token, vocab_col)`` in VREGs via 2-round
       SplitMix32/Murmur3 bijective hashing on ``(seed_u32, me, row_id, col_id)`` underneath
-      ``tn=1024`` MXU dots (zero HBM logits, zero Top-64 bitonic sort, zero rank quad-merge!).
+      ``tn=1024`` (+ ``tail_512``) MXU dots (zero HBM logits, zero Top-64 bitonic sort).
+    - Keeps ``(best_val, best_idx)`` in VREGs without ``tile_buf`` at ``B=64`` (``bm_mxu=64``)
+      and hoists ``valid`` column masks outside row loops.
     - Rows with ``T <= 1e-6`` set ``gumbel_mask == 0`` and ``inv_temp == 1``, falling back
       seamlessly to exact lowest-global-ID greedy argmax inside the same compiled kernel.
     """
     import jax.numpy as jnp
     from jax import lax
     from jax.experimental import pallas as pl
-    from jax.experimental.pallas import tpu as pltpu
 
     b_pad, _ = x_ref.shape
     vp = w8k_hbm.shape[1]
-    n_tiles = vp // tn
+    n_full_tiles = vp // tn
+    has_tail_512 = (vp % tn) == 512
     n_m = b_pad // bm_mxu
     bm_v = min(bm_mxu, 32)
     n_v = bm_mxu // bm_v
-    n_sub = tn // 512
     added_width = local_width - org_vocab_padded_count
-    pack_rows = (b_pad // 128) * 8 if b_pad >= 128 else 8
-    n_pack_chunks = pack_rows // 8
 
     me = lax.axis_index("model").astype(jnp.int32)
     _entry_barrier_signal(me, world_size)
     me_salt = me.astype(jnp.uint32) * jnp.uint32(0x9E3779B9)
     seed_row = lax.bitcast_convert_type(seed_ref[0:1, :], jnp.uint32) ^ me_salt
-
-    org_count = jnp.clip(
-        jnp.int32(org_vocab_size) - me * jnp.int32(org_vocab_padded_count),
-        jnp.int32(0),
-        jnp.int32(org_vocab_padded_count),
+    org_count, added_count = _argmax_vocab_bounds(
+        me,
+        org_vocab_size=org_vocab_size,
+        org_vocab_padded_count=org_vocab_padded_count,
+        added_width=added_width,
+        global_vocab_size=global_vocab_size,
     )
-    added_start = jnp.int32(org_vocab_size) + me * jnp.int32(added_width)
-    added_count = jnp.clip(
-        jnp.int32(global_vocab_size) - added_start,
-        jnp.int32(0),
-        jnp.int32(added_width),
+    _wait_w, _prefetch_initial, _prefetch_next = _make_fp8_w_dma(
+        w8k_hbm, w_buf, w_sem, tn=tn, n_full_tiles=n_full_tiles, has_tail_512=has_tail_512
     )
+    _prefetch_initial()
 
-    def _start_w(slot: int, tile_idx):
-        c0 = pl.multiple_of(tile_idx * tn, tn)
-        pltpu.make_async_copy(
-            w8k_hbm.at[:, pl.ds(c0, tn)],
-            w_buf.at[slot],
-            w_sem.at[slot],
-        ).start()
-
-    def _wait_w(slot: int):
-        pltpu.make_async_copy(w_buf.at[slot], w_buf.at[slot], w_sem.at[slot]).wait()
-
-    _start_w(0, jnp.int32(0))
-    if n_tiles >= 2:
-        _start_w(1, jnp.int32(1))
-
-    neg_inf = jnp.full((bm_v, 128), -jnp.inf, dtype=jnp.float32)
-    max_i32 = jnp.full((bm_v, 128), 0x7FFFFFFF, dtype=jnp.int32)
     lane_iota = lax.broadcasted_iota(jnp.int32, (1, 128), 1)
-    row_sub_iota = lax.broadcasted_iota(jnp.int32, (bm_v, 128), 0)
 
-    n_init_strips = b_pad // bm_v
+    def _gumbel(row_salt, c_q):
+        h_u32 = row_salt + c_q.astype(jnp.uint32) * jnp.uint32(0x94D049BB)
+        h_u32 = h_u32 ^ lax.shift_right_logical(h_u32, jnp.uint32(16))
+        h_u32 = h_u32 * jnp.uint32(0x85EBCA6B)
+        h_u32 = h_u32 ^ lax.shift_right_logical(h_u32, jnp.uint32(13))
+        h_u32 = h_u32 * jnp.uint32(0xC2B2AE35)
+        h_u32 = h_u32 ^ lax.shift_right_logical(h_u32, jnp.uint32(16))
+        u = (
+            lax.shift_right_logical(h_u32, jnp.uint32(8)).astype(jnp.float32)
+            * jnp.float32(1.0 / 16777216.0)
+            + jnp.float32(0.5 / 16777216.0)
+        )
+        return -jnp.log(-jnp.log(u))
 
-    def _init_best(ist, _):
-        rs = pl.ds(pl.multiple_of(ist * bm_v, bm_v), bm_v)
-        best_val_buf[rs, :] = neg_inf
-        best_idx_buf[rs, :] = max_i32
-        return jnp.int32(0)
+    if use_vreg_carry and bm_mxu <= 64 and n_m == 1:
+        x_tile = x_ref[...]
+        inv_t = inv_temp_ref[:, pl.ds(0, 128)][:, 0:1]
+        g_msk = gumbel_mask_ref[:, pl.ds(0, 128)][:, 0:1]
+        row_salt = (
+            lax.broadcasted_iota(jnp.int32, (bm_mxu, 128), 0).astype(jnp.uint32)
+            * jnp.uint32(0xBF58476D)
+        ) ^ seed_row
+        init_state = (
+            jnp.full((bm_mxu, 128), -jnp.inf, dtype=jnp.float32),
+            jnp.full((bm_mxu, 128), 0x7FFFFFFF, dtype=jnp.int32),
+        )
 
-    if n_init_strips == 1:
-        _init_best(jnp.int32(0), jnp.int32(0))
-    else:
-        lax.fori_loop(0, n_init_strips, _init_best, jnp.int32(0))
+        def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn, state=None):
+            _wait_w(slot, cols_w)
+            c_tile = pl.multiple_of(tile_idx * tn, tn)
+            cur_subs = cols_w // 512
 
-    def _process_tile(tile_idx, slot: int, has_next_prefetch: bool) -> None:
-        _wait_w(slot)
-        c_tile = pl.multiple_of(tile_idx * tn, tn)
-
-        def _sub_body(isub, _):
-            c_sub = pl.multiple_of(isub * 512, 512)
-            c_base = c_tile + c_sub
-            s_vec = scale_ref[0:1, pl.ds(c_base, 512)]
-            if logit_scale != 1.0:
-                s_vec = s_vec * jnp.float32(logit_scale)
-
-            def _m_step(im, _):
-                r_m = pl.multiple_of(im * bm_mxu, bm_mxu)
-                rs_m = pl.ds(r_m, bm_mxu)
-                acc = jnp.dot(
-                    x_ref[rs_m, :],
-                    w_buf[slot, :, pl.ds(c_sub, 512)],
-                    preferred_element_type=jnp.float32,
+            def _sub_body(isub, st):
+                cv, ci = st
+                c_sub = pl.multiple_of(isub * 512, 512)
+                c_base = c_tile + c_sub
+                s_vec = scale_ref[0:1, pl.ds(c_base, 512)]
+                if logit_scale != 1.0:
+                    s_vec = s_vec * jnp.float32(logit_scale)
+                log_512 = (
+                    jnp.dot(x_tile, w_buf[slot, :, pl.ds(c_sub, 512)], preferred_element_type=jnp.float32)
+                    * s_vec
                 )
-                tile_buf[...] = acc * s_vec
+                for q in range(4):
+                    c_q = c_base + jnp.int32(q * 128) + lane_iota
+                    valid = _col_valid_mask(
+                        c_q, org_count=org_count, added_count=added_count,
+                        org_vocab_padded_count=org_vocab_padded_count,
+                    )
+                    score_q = log_512[:, pl.ds(q * 128, 128)] * inv_t + g_msk * _gumbel(row_salt, c_q)
+                    v_q = jnp.where(valid, score_q, -jnp.inf)
+                    tk = v_q > cv
+                    cv = jnp.where(tk, v_q, cv)
+                    ci = jnp.where(tk, c_q, ci)
+                return cv, ci
 
-                def _v_step(iv, _):
-                    r_v = pl.multiple_of(iv * bm_v, bm_v)
-                    rs_local = pl.ds(r_v, bm_v)
-                    rs_glob = pl.ds(r_m + r_v, bm_v)
-                    cur_v = best_val_buf[rs_glob, :]
-                    cur_i = best_idx_buf[rs_glob, :]
-                    inv_t = inv_temp_ref[rs_glob, pl.ds(0, 128)][:, 0:1]
-                    g_msk = gumbel_mask_ref[rs_glob, pl.ds(0, 128)][:, 0:1]
-                    row_salt = (
-                        (r_m + r_v + row_sub_iota).astype(jnp.uint32)
-                        * jnp.uint32(0xBF58476D)
-                    ) ^ seed_row
-                    for q in range(4):
-                        c_q = c_base + jnp.int32(q * 128) + lane_iota
-                        add_p = c_q - jnp.int32(org_vocab_padded_count)
-                        valid = (c_q < org_count) | ((add_p >= 0) & (add_p < added_count))
-                        h_u32 = row_salt + c_q.astype(jnp.uint32) * jnp.uint32(0x94D049BB)
-                        h_u32 = h_u32 ^ lax.shift_right_logical(h_u32, jnp.uint32(16))
-                        h_u32 = h_u32 * jnp.uint32(0x85EBCA6B)
-                        h_u32 = h_u32 ^ lax.shift_right_logical(h_u32, jnp.uint32(13))
-                        h_u32 = h_u32 * jnp.uint32(0xC2B2AE35)
-                        h_u32 = h_u32 ^ lax.shift_right_logical(h_u32, jnp.uint32(16))
-                        u = (
-                            lax.shift_right_logical(h_u32, jnp.uint32(8)).astype(jnp.float32)
-                            * jnp.float32(1.0 / 16777216.0)
-                            + jnp.float32(0.5 / 16777216.0)
-                        )
-                        gumbel = -jnp.log(-jnp.log(u))
-                        raw_l = tile_buf[rs_local, pl.ds(q * 128, 128)]
-                        score_q = raw_l * inv_t + g_msk * gumbel
-                        v_q = jnp.where(valid, score_q, -jnp.inf)
-                        better = v_q > cur_v
-                        cur_v = jnp.where(better, v_q, cur_v)
-                        cur_i = jnp.where(better, c_q, cur_i)
-                    best_val_buf[rs_glob, :] = cur_v
-                    best_idx_buf[rs_glob, :] = cur_i
+            next_state = (
+                _sub_body(jnp.int32(0), state)
+                if cur_subs == 1
+                else lax.fori_loop(0, cur_subs, _sub_body, state)
+            )
+            _prefetch_next(tile_idx, slot, has_next_prefetch)
+            return next_state
+
+        best_val_buf[...], best_idx_buf[...] = _run_fp8_tile_schedule(
+            n_full_tiles=n_full_tiles,
+            has_tail_512=has_tail_512,
+            tn=tn,
+            process_tile=_process_tile,
+            init_state=init_state,
+        )
+    else:
+        neg_inf = jnp.full((bm_v, 128), -jnp.inf, dtype=jnp.float32)
+        max_i32 = jnp.full((bm_v, 128), 0x7FFFFFFF, dtype=jnp.int32)
+        row_sub_iota = lax.broadcasted_iota(jnp.int32, (bm_v, 128), 0)
+        n_init_strips = b_pad // bm_v
+
+        def _init_best(ist, _):
+            rs = pl.ds(pl.multiple_of(ist * bm_v, bm_v), bm_v)
+            best_val_buf[rs, :] = neg_inf
+            best_idx_buf[rs, :] = max_i32
+            return jnp.int32(0)
+
+        if n_init_strips == 1:
+            _init_best(jnp.int32(0), jnp.int32(0))
+        else:
+            lax.fori_loop(0, n_init_strips, _init_best, jnp.int32(0))
+
+        def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn, state=None):
+            _wait_w(slot, cols_w)
+            c_tile = pl.multiple_of(tile_idx * tn, tn)
+            cur_subs = cols_w // 512
+
+            def _sub_body(isub, _):
+                c_sub = pl.multiple_of(isub * 512, 512)
+                c_base = c_tile + c_sub
+                s_vec = scale_ref[0:1, pl.ds(c_base, 512)]
+                if logit_scale != 1.0:
+                    s_vec = s_vec * jnp.float32(logit_scale)
+                c_qs = [c_base + jnp.int32(q * 128) + lane_iota for q in range(4)]
+                valids = [
+                    _col_valid_mask(
+                        cq, org_count=org_count, added_count=added_count,
+                        org_vocab_padded_count=org_vocab_padded_count,
+                    )
+                    for cq in c_qs
+                ]
+
+                def _m_step(im, _):
+                    r_m = pl.multiple_of(im * bm_mxu, bm_mxu)
+                    rs_m = pl.ds(r_m, bm_mxu)
+                    acc = jnp.dot(
+                        x_ref[rs_m, :],
+                        w_buf[slot, :, pl.ds(c_sub, 512)],
+                        preferred_element_type=jnp.float32,
+                    )
+                    tile_buf[...] = acc * s_vec
+
+                    def _v_step(iv, _):
+                        r_v = pl.multiple_of(iv * bm_v, bm_v)
+                        rs_local = pl.ds(r_v, bm_v)
+                        rs_glob = pl.ds(r_m + r_v, bm_v)
+                        cur_v = best_val_buf[rs_glob, :]
+                        cur_i = best_idx_buf[rs_glob, :]
+                        inv_t = inv_temp_ref[rs_glob, pl.ds(0, 128)][:, 0:1]
+                        g_msk = gumbel_mask_ref[rs_glob, pl.ds(0, 128)][:, 0:1]
+                        row_salt = (
+                            (r_m + r_v + row_sub_iota).astype(jnp.uint32)
+                            * jnp.uint32(0xBF58476D)
+                        ) ^ seed_row
+                        for q in range(4):
+                            c_q = c_qs[q]
+                            raw_l = tile_buf[rs_local, pl.ds(q * 128, 128)]
+                            score_q = raw_l * inv_t + g_msk * _gumbel(row_salt, c_q)
+                            v_q = jnp.where(valids[q], score_q, -jnp.inf)
+                            better = v_q > cur_v
+                            cur_v = jnp.where(better, v_q, cur_v)
+                            cur_i = jnp.where(better, c_q, cur_i)
+                        best_val_buf[rs_glob, :] = cur_v
+                        best_idx_buf[rs_glob, :] = cur_i
+                        return jnp.int32(0)
+
+                    if n_v == 1:
+                        _v_step(jnp.int32(0), jnp.int32(0))
+                    else:
+                        lax.fori_loop(0, n_v, _v_step, jnp.int32(0))
                     return jnp.int32(0)
 
-                if n_v == 1:
-                    _v_step(jnp.int32(0), jnp.int32(0))
+                if n_m == 1:
+                    _m_step(jnp.int32(0), jnp.int32(0))
                 else:
-                    lax.fori_loop(0, n_v, _v_step, jnp.int32(0))
+                    lax.fori_loop(0, n_m, _m_step, jnp.int32(0))
                 return jnp.int32(0)
 
-            if n_m == 1:
-                _m_step(jnp.int32(0), jnp.int32(0))
+            if cur_subs == 1:
+                _sub_body(jnp.int32(0), jnp.int32(0))
             else:
-                lax.fori_loop(0, n_m, _m_step, jnp.int32(0))
-            return jnp.int32(0)
+                lax.fori_loop(0, cur_subs, _sub_body, jnp.int32(0))
+            _prefetch_next(tile_idx, slot, has_next_prefetch)
+            return None
 
-        if n_sub == 1:
-            _sub_body(jnp.int32(0), jnp.int32(0))
-        else:
-            lax.fori_loop(0, n_sub, _sub_body, jnp.int32(0))
-
-        if has_next_prefetch:
-            @pl.when(tile_idx + 2 < n_tiles)
-            def _pf():
-                _start_w(slot, tile_idx + 2)
-
-    n_pairs = n_tiles // 2
-    if n_pairs == 1:
-        _process_tile(jnp.int32(0), 0, has_next_prefetch=(n_tiles > 2))
-        _process_tile(jnp.int32(1), 1, has_next_prefetch=(n_tiles > 3))
-    elif n_pairs > 1:
-        def _pair_body(p, _):
-            t0 = p * 2
-            _process_tile(t0, 0, has_next_prefetch=True)
-            _process_tile(t0 + 1, 1, has_next_prefetch=True)
-            return jnp.int32(0)
-
-        lax.fori_loop(0, n_pairs, _pair_body, jnp.int32(0))
-    if n_tiles % 2 == 1:
-        _process_tile(jnp.int32(n_tiles - 1), 0, has_next_prefetch=False)
-
-    chunk_b = min(b_pad, 128)
-    n_st = chunk_b // bm_v
-    for ch in range(n_pack_chunks):
-        if chunk_b < 128:
-            pack_tmp_v[...] = jnp.full((128, 8), -jnp.inf, dtype=jnp.float32)
-            pack_tmp_i[...] = jnp.full((128, 8), 0x7FFFFFFF, dtype=jnp.int32)
-
-        ch_base = ch * chunk_b
-
-        def _pack_strip(ist, _):
-            r_l = pl.multiple_of(ist * bm_v, bm_v)
-            bv = best_val_buf[pl.ds(ch_base + r_l, bm_v), :]
-            bi = best_idx_buf[pl.ds(ch_base + r_l, bm_v), :]
-            gid = _map_local_to_global_id(
-                bi,
-                me=me,
-                local_width=local_width,
-                org_vocab_size=org_vocab_size,
-                org_vocab_padded_count=org_vocab_padded_count,
-                added_width=added_width,
-            )
-            rmax = jnp.max(bv, axis=-1, keepdims=True)
-            rgid = jnp.min(
-                jnp.where(bv == rmax, gid, jnp.int32(0x7FFFFFFF)),
-                axis=-1,
-                keepdims=True,
-            )
-            pack_tmp_v[pl.ds(r_l, bm_v), :] = jnp.broadcast_to(rmax, (bm_v, 8))
-            pack_tmp_i[pl.ds(r_l, bm_v), :] = jnp.broadcast_to(rgid, (bm_v, 8))
-            return jnp.int32(0)
-
-        if n_st == 1:
-            _pack_strip(jnp.int32(0), jnp.int32(0))
-        else:
-            lax.fori_loop(0, n_st, _pack_strip, jnp.int32(0))
-
-        v_t = pack_tmp_v[...].T
-        i_t = pack_tmp_i[...].T
-        p_sl = pl.ds(ch * 8, 8)
-        send_val_buf[p_sl, :] = v_t
-        send_id_buf[p_sl, :] = i_t
-        recv_val_buf[me, p_sl, :] = v_t
-        recv_id_buf[me, p_sl, :] = i_t
-
-    _entry_barrier_wait(world_size)
-    ag_ops = []
-    for step in range(1, world_size):
-        peer = jnp.mod(me + step, world_size)
-        op_v = pltpu.make_async_remote_copy(
-            send_val_buf,
-            recv_val_buf.at[me],
-            ag_send_sem.at[2 * (step - 1)],
-            ag_val_recv_sem,
-            device_id=(peer,),
-            device_id_type=pl.DeviceIdType.MESH,
+        _run_fp8_tile_schedule(
+            n_full_tiles=n_full_tiles,
+            has_tail_512=has_tail_512,
+            tn=tn,
+            process_tile=_process_tile,
         )
-        op_i = pltpu.make_async_remote_copy(
-            send_id_buf,
-            recv_id_buf.at[me],
-            ag_send_sem.at[2 * (step - 1) + 1],
-            ag_id_recv_sem,
-            device_id=(peer,),
-            device_id_type=pl.DeviceIdType.MESH,
-        )
-        op_v.start()
-        op_i.start()
-        ag_ops.append(op_v)
-        ag_ops.append(op_i)
 
-    pltpu.make_async_copy(
-        recv_val_buf.at[pl.ds(0, world_size - 1)],
-        recv_val_buf.at[pl.ds(0, world_size - 1)],
+    _argmax_pack_and_ag(
+        best_val_buf,
+        best_idx_buf,
+        pack_tmp_v,
+        pack_tmp_i,
+        send_val_buf,
+        send_id_buf,
+        recv_val_buf,
+        recv_id_buf,
+        out_val_ref,
+        out_id_ref,
+        ag_send_sem,
         ag_val_recv_sem,
-    ).wait()
-    pltpu.make_async_copy(
-        recv_id_buf.at[pl.ds(0, world_size - 1)],
-        recv_id_buf.at[pl.ds(0, world_size - 1)],
         ag_id_recv_sem,
-    ).wait()
-
-    for ch in range(n_pack_chunks):
-        p_sl = pl.ds(ch * 8, 8)
-        g_v = recv_val_buf[0, p_sl, :]
-        g_i = recv_id_buf[0, p_sl, :]
-        for r in range(1, world_size):
-            rv = recv_val_buf[r, p_sl, :]
-            ri = recv_id_buf[r, p_sl, :]
-            take = (rv > g_v) | ((rv == g_v) & (ri < g_i))
-            g_v = jnp.where(take, rv, g_v)
-            g_i = jnp.where(take, ri, g_i)
-        out_val_ref[p_sl, :] = g_v
-        out_id_ref[p_sl, :] = g_i
-
-    for op in ag_ops:
-        op.wait_send()
+        me=me,
+        world_size=world_size,
+        b_pad=b_pad,
+        bm_v=bm_v,
+        local_width=local_width,
+        org_vocab_size=org_vocab_size,
+        global_vocab_size=global_vocab_size,
+        org_vocab_padded_count=org_vocab_padded_count,
+        added_width=added_width,
+    )
 
 
 def fp8_lm_head_gumbel_max_jax(
@@ -2434,10 +2635,11 @@ def fp8_lm_head_gumbel_max_jax(
         raise ValueError(f"Expected w8k ({h}, 512*q), got {w8k.shape}")
     if world_size not in SUPPORTED_WORLD_SIZES:
         raise ValueError(f"Unsupported world_size={world_size}")
-    eff_tn = tn if (vp % tn == 0) else 512
 
     b_pad = _pad_batch_pow2(tokens)
     bm_mxu = min(b_pad, 128)
+    eff_tn = _choose_eff_tn_with_tail512(vp, tn, allow_tail512=(b_pad < 256))
+    use_vreg_carry = (bm_mxu == 64 and b_pad == bm_mxu)
     pack_rows = (b_pad // 128) * 8 if b_pad >= 128 else 8
     x_in = x.astype(jnp.bfloat16)
     t_col = temperatures.reshape(tokens, 1).astype(jnp.float32)
@@ -2469,6 +2671,7 @@ def fp8_lm_head_gumbel_max_jax(
             logit_scale=float(logit_scale),
             tn=eff_tn,
             bm_mxu=bm_mxu,
+            use_vreg_carry=use_vreg_carry,
         ),
         out_shape=(
             jax.ShapeDtypeStruct((pack_rows, 128), jnp.float32),
@@ -2478,7 +2681,7 @@ def fp8_lm_head_gumbel_max_jax(
         out_specs=(v_spec, v_spec),
         scratch_shapes=[
             vmem((2, h, eff_tn), w8k.dtype),
-            vmem((bm_mxu, 512), jnp.float32),
+            vmem((8, 128) if use_vreg_carry else (bm_mxu, 512), jnp.float32),
             vmem((b_pad, 128), jnp.float32),
             vmem((b_pad, 128), jnp.int32),
             vmem((128, 8), jnp.float32),

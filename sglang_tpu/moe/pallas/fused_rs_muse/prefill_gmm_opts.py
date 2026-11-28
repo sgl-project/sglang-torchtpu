@@ -1305,8 +1305,10 @@ def scoped_w4a8_strip_acc(
                 sub_halves[mh] = sp if sub_halves[mh] is None else sub_halves[mh] + sp
 
         if skip_lhs_scale_mul:
+            # Keep sub_halves in bfloat16 when K fits in a single quant block (32 vs 64 VREGs).
+            _keep_b16 = use_bf16_inner and (q_block_size >= tile_k)
             for mh in range(num_m_halves):
-                term = sub_halves[mh].astype(acc_dtype)
+                term = sub_halves[mh] if _keep_b16 else sub_halves[mh].astype(acc_dtype)
                 acc_halves[mh] = (
                     term if acc_halves[mh] is None else acc_halves[mh] + term
                 )
