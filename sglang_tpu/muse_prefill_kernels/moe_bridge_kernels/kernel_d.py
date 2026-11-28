@@ -208,6 +208,13 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
 
     slab_w = 2048
     num_slabs = h_dim // slab_w
+    fuse_mxu_blk512_q16 = bool(
+        eff_mxu_combine
+        and use_blk_fp8_unpool
+        and eff_fp8_qbs == 512
+        and tok_tile_eff % 32 == 0
+        and n2_cols == 32
+    )
     inv_h = 1.0 / float(h_dim)
     next_in_cols = (h_dim + LANE) if emit_fp8_attn_in else h_dim
     next_in_dtype = (
@@ -291,6 +298,47 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             if track_amax:
                 amax_groups.append(amax_b)
         return jnp.concatenate(amax_groups, axis=0) if track_amax else None
+
+    def _quantize_row_blk512_fp8(u_f32):
+        b_amax_128 = vpu_tree_max_128(jnp.abs(u_f32))
+        row_amax_b = jnp.max(b_amax_128, axis=1, keepdims=True)
+        sc_b = jnp.where(
+            row_amax_b == 0,
+            jnp.zeros_like(row_amax_b),
+            row_amax_b * jnp.float32(1.0 / 448.0),
+        )
+        inv_sc_b = jnp.where(
+            row_amax_b == 0,
+            jnp.zeros_like(row_amax_b),
+            jnp.float32(448.0) / jnp.maximum(row_amax_b, jnp.float32(1e-30)),
+        )
+        u_q = jnp.clip(u_f32 * inv_sc_b, -448.0, 448.0).astype(jnp.float8_e4m3fn)
+        return u_q, sc_b
+
+    def _combine_mxu_blk512_fp8_phase1(
+        buf_2x_ref, slot, w_vmem_ref, u_fp8_scratch_ref, u_sc_blk_ref
+    ):
+        """Combine via 2048-col MXU dots and quantize 512-col FP8 blocks in-VREG without u_scratch VMEM."""
+        c_grp_2k = 16
+        for b_16 in range(tok_tile_eff // 16):
+            r0, r1 = b_16 * 16, (b_16 + 1) * 16
+            m0, m1 = r0 * topk, r1 * topk
+            w_16 = w_vmem_ref[r0:r1, :]
+            for c_blk in range(2):
+                c0, c1 = c_blk * c_grp_2k, (c_blk + 1) * c_grp_2k
+                vals_t = _load_mxu_tile_128x1024(
+                    buf_2x_ref, slot, m0, m1, c0, c1, c_grp_2k
+                )
+                u_2k_bf16 = jnp.dot(
+                    w_16, vals_t, preferred_element_type=jnp.float32
+                ).astype(jnp.bfloat16)
+                for j in range(4):
+                    kb = c_blk * 4 + j
+                    u_q, sc_b = _quantize_row_blk512_fp8(
+                        u_2k_bf16[:, j * 512 : (j + 1) * 512].astype(jnp.float32)
+                    )
+                    u_fp8_scratch_ref[r0:r1, pl.ds(kb * 512, 512)] = u_q
+                    u_sc_blk_ref[kb, r0:r1, :] = jnp.broadcast_to(sc_b, (16, LANE))
 
     if use_zero_spill:
         t_sub = min(32, tok_tile_eff)
@@ -833,6 +881,14 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                             jnp.abs(u_scratch_ref[:, u0:u1].astype(jnp.float32))
                         ),
                     )
+        elif fuse_mxu_blk512_q16:
+            _combine_mxu_blk512_fp8_phase1(
+                buf_2x_ref,
+                slot,
+                w_vmem_ref,
+                u_fp8_scratch_ref,
+                u_sc_blk_ref,
+            )
         elif eff_mxu_combine:
             track_mxu_amax = fp8_unpool and not use_blk_fp8_unpool
             amax_mxu = _combine_mxu_phase1(
@@ -887,25 +943,16 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     )
 
         if use_blk_fp8_unpool:
-            for kb in range(num_fp8_kb):
-                k0, k1 = kb * eff_fp8_qbs, (kb + 1) * eff_fp8_qbs
-                u_blk_f32 = u_scratch_ref[:, k0:k1].astype(jnp.float32)
-                b_amax_128 = vpu_tree_max_128(jnp.abs(u_blk_f32))
-                row_amax_b = jnp.max(b_amax_128, axis=1, keepdims=True)
-                sc_b = jnp.where(
-                    row_amax_b == 0,
-                    jnp.zeros_like(row_amax_b),
-                    row_amax_b * jnp.float32(1.0 / 448.0),
-                )
-                inv_sc_b = jnp.where(
-                    row_amax_b == 0,
-                    jnp.zeros_like(row_amax_b),
-                    jnp.float32(448.0) / jnp.maximum(row_amax_b, jnp.float32(1e-30)),
-                )
-                u_fp8_scratch_ref[:, k0:k1] = jnp.clip(
-                    u_blk_f32 * inv_sc_b, -448.0, 448.0
-                ).astype(jnp.float8_e4m3fn)
-                u_sc_blk_ref[kb, :, :] = jnp.broadcast_to(sc_b, (tok_tile_eff, LANE))
+            if not fuse_mxu_blk512_q16:
+                for kb in range(num_fp8_kb):
+                    k0, k1 = kb * eff_fp8_qbs, (kb + 1) * eff_fp8_qbs
+                    u_q, sc_b = _quantize_row_blk512_fp8(
+                        u_scratch_ref[:, k0:k1].astype(jnp.float32)
+                    )
+                    u_fp8_scratch_ref[:, k0:k1] = u_q
+                    u_sc_blk_ref[kb, :, :] = jnp.broadcast_to(
+                        sc_b, (tok_tile_eff, LANE)
+                    )
             u_sc = None
         elif fp8_unpool:
             row_amax_u = jnp.max(amax_u_128, axis=1, keepdims=True)
@@ -949,6 +996,11 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             s_aa_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
             s_ab_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
             s_bb_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
+        u_sc_hoisted = (
+            [u_sc_blk_ref[kb, :, 0:1] for kb in range(num_fp8_kb)]
+            if use_blk_fp8_unpool
+            else None
+        )
         for s in range(num_slabs):
             if not eff_salu_ovlp or d_fast_dma:
                 @pl.when(step == 0)
@@ -974,7 +1026,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                                 w_cache_ref[s, k0:k1, cn0:cn1],
                                 preferred_element_type=jnp.float32,
                             )
-                            * u_sc_blk_ref[kb, :, 0:1]
+                            * u_sc_hoisted[kb]
                         )
                     sc_prod = w_sc_sub
                 else:
@@ -1166,7 +1218,10 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             scratch_shapes=[
                 pltpu.VMEM((2, tok_tile_eff * topk, n2_cols, lanes), in_buf_dtype),
                 pltpu.SemaphoreType.DMA((2,)),
-                pltpu.VMEM((tok_tile_eff, he_dim), jnp.bfloat16),
+                pltpu.VMEM(
+                    (8, LANE) if fuse_mxu_blk512_q16 else (tok_tile_eff, he_dim),
+                    jnp.bfloat16,
+                ),
                 pltpu.VMEM((u_fp8_rows, he_dim), jnp.float8_e4m3fn),
                 *(
                     [pltpu.VMEM((num_fp8_kb, tok_tile_eff, LANE), jnp.float32)]

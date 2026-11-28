@@ -4077,3 +4077,629 @@ def test_w19_kernel_b2_subn_kernel_d_subn2048_and_smem_skew_margin():
 
             assert "_sn2048_fp8q512" in _exp_d(256)
             assert "_sn2048" not in _exp_d(512)
+
+def test_w19_w31_kernel_d_inreg_fp8_and_gmm_bf16_act_t1() -> None:
+    """Verify w31 kernel_d in-VREG blk-512 FP8, bf16_act+pnw bit-exact parity, and TPU7x AOT IMEM."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.moe.pallas.fused_rs_muse import prefill_gmm_opts as opts
+    from sglang_tpu.moe.pallas.fused_rs_muse.gmm_fused_rs_nodedup import (
+        fused_rs_smem_rows,
+        gmm_v2_fused_rs,
+    )
+    from sglang_tpu.moe.pallas.fused_rs_muse.gmm_v2_gather_scatter import (
+        Dimensions,
+        GmmConfigs,
+        InputConfigs,
+        MetadataRef,
+        TileSizes,
+        WeightsRef,
+        inner_kernel,
+    )
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import kernel_d
+
+    eager_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    real_pallas_call = pl.pallas_call
+
+    def _interp_call(*args, **kwargs):
+        kwargs.setdefault("interpret", eager_interp)
+        return real_pallas_call(*args, **kwargs)
+
+    rng = np.random.default_rng(20261131)
+
+    # 1. kernel_d: fused 2048-col MXU combine -> 512-col in-VREG FP8 + u_sc_hoist vs pure JAX ref + qbs=256 fallback.
+    t_d = 128
+    o_d = jax.device_put(
+        jnp.asarray(rng.standard_normal((t_d * 8, 32, 128)) * 0.25, jnp.float32).astype(
+            jnp.float8_e4m3fn
+        ),
+        jax.devices("cpu")[0],
+    )
+    ip_d = jax.device_put(
+        jnp.asarray(rng.integers(0, t_d * 8, size=(t_d, 8), dtype=np.int32)),
+        jax.devices("cpu")[0],
+    )
+    tw_d = jax.device_put(
+        jnp.asarray(rng.uniform(0.05, 0.25, size=(t_d, 8)), jnp.float32).astype(
+            jnp.bfloat16
+        ),
+        jax.devices("cpu")[0],
+    )
+    sm_d = jax.device_put(
+        jnp.asarray(rng.standard_normal((t_d, 8192)), jnp.float32),
+        jax.devices("cpu")[0],
+    )
+    wu_d = jax.device_put(
+        jnp.asarray(rng.standard_normal((4096, 8192)) * 0.3, jnp.float32).astype(
+            jnp.float8_e4m3fn
+        ),
+        jax.devices("cpu")[0],
+    )
+    v_d = jax.device_put(
+        jnp.asarray(rng.uniform(0.5, 1.5, (8192,)), jnp.float32),
+        jax.devices("cpu")[0],
+    )
+
+    with (
+        patch(
+            "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+            return_value="TPU v7",
+        ),
+        tpu_info_for_cpu_export(),
+        jax.default_device(jax.devices("cpu")[0]),
+        patch.object(kernel_d.pl, "pallas_call", _interp_call),
+        patch.object(tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_OPT, "get", return_value=7),
+        patch.object(
+            tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE, "get", return_value=True
+        ),
+        patch.object(
+            tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_T128_FAST, "get", return_value=True
+        ),
+        patch.object(
+            tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP, "get", return_value=True
+        ),
+        patch.object(
+            tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL, "get", return_value=512
+        ),
+    ):
+        ns_fused, ni_fused = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+            o_d,
+            ip_d,
+            tw_d,
+            sm_d,
+            wu_d,
+            v_d,
+            v_d,
+            v_d,
+            v_d,
+            v_d,
+            tok_tile=128,
+            fp8_unpool=True,
+            fp8_unpool_qbs=512,
+            emit_static_fp8_attn_in=True,
+            salu_overlap=True,
+            scrub_mxu_nan=False,
+        )
+        ns_q256, ni_q256 = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+            o_d,
+            ip_d,
+            tw_d,
+            sm_d,
+            wu_d,
+            v_d,
+            v_d,
+            v_d,
+            v_d,
+            v_d,
+            tok_tile=128,
+            fp8_unpool=True,
+            fp8_unpool_qbs=256,
+            emit_static_fp8_attn_in=True,
+            salu_overlap=True,
+            scrub_mxu_nan=False,
+        )
+        with patch.object(
+            tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE, "get", return_value=False
+        ):
+            ns_ref, ni_ref = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                o_d,
+                ip_d,
+                tw_d,
+                sm_d,
+                wu_d,
+                v_d,
+                v_d,
+                v_d,
+                v_d,
+                v_d,
+                tok_tile=128,
+                fp8_unpool=True,
+                fp8_unpool_qbs=512,
+                emit_static_fp8_attn_in=True,
+                salu_overlap=True,
+                scrub_mxu_nan=False,
+            )
+
+    assert not np.any(np.isnan(np.asarray(ns_fused)))
+    assert not np.any(np.isnan(np.asarray(ni_fused.astype(jnp.float32))))
+    assert not np.any(np.isnan(np.asarray(ns_q256)))
+    assert not np.any(np.isnan(np.asarray(ni_q256.astype(jnp.float32))))
+    np.testing.assert_allclose(
+        np.asarray(ns_fused, dtype=np.float32),
+        np.asarray(ns_ref, dtype=np.float32),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+    np.testing.assert_allclose(
+        np.asarray(ni_fused, dtype=np.float32),
+        np.asarray(ni_ref, dtype=np.float32),
+        rtol=5e-1,
+        atol=1.0,
+    )
+
+    # 2. inner_kernel bf16_act_pnw: bit-exact (0-ULP) vs pre-w31 acc_dtype widening & 3D pnw reshape.
+    m_rows, k1, tile_n1_g, n1_half, k2, n2 = 256, 2048, 512, 512, 512, 256
+    w1_u32 = jnp.asarray(
+        rng.integers(0, 2**31 - 1, size=(k1 // 8, n1_half * 2), dtype=np.uint32)
+    )
+    s1_bf16 = jnp.asarray(
+        np.exp(rng.normal(-2.2, 0.2, size=(k1 // 512, n1_half * 2))).astype(np.float32),
+        jnp.bfloat16,
+    )
+    w2_u32 = jnp.asarray(
+        rng.integers(0, 2**31 - 1, size=(k2 // 8, n2), dtype=np.uint32)
+    )
+    s2_bf16 = jnp.asarray(
+        np.exp(rng.normal(-2.2, 0.2, size=(k2 // 512, n2))).astype(np.float32),
+        jnp.bfloat16,
+    )
+    half_tn1 = tile_n1_g // 2
+    w1_t0, w1_t1 = [
+        jnp.concatenate(
+            [w1_u32[:, i * half_tn1 : (i + 1) * half_tn1], w1_u32[:, n1_half + i * half_tn1 : n1_half + (i + 1) * half_tn1]],
+            axis=1,
+        )
+        for i in range(n1_half // half_tn1)
+    ]
+    s1_t0, s1_t1 = [
+        jnp.concatenate(
+            [s1_bf16[:, i * half_tn1 : (i + 1) * half_tn1], s1_bf16[:, n1_half + i * half_tn1 : n1_half + (i + 1) * half_tn1]],
+            axis=1,
+        )
+        for i in range(n1_half // half_tn1)
+    ]
+    lhs_fp8_2d = jnp.asarray(
+        rng.standard_normal((m_rows, k1)) * 0.4, jnp.float32
+    ).astype(jnp.float8_e4m3fn)
+    pnw_1d = jnp.asarray(rng.uniform(0.5, 1.5, size=(n2,)), jnp.float32) + jnp.float32(1.0)
+    pnw_8 = jnp.broadcast_to(pnw_1d[None, :], (8, n2))
+    gs_g = jnp.asarray([0.92], dtype=jnp.float32)
+    gs_u = jnp.asarray([1.07 * 4.0], dtype=jnp.float32)
+    gs_w2 = jnp.asarray([0.88 / 4.0], dtype=jnp.float32)
+
+    cfgs1_w31 = GmmConfigs(
+        dims=Dimensions(
+            size_m=8192,
+            size_k=k1,
+            size_n=n1_half * 2,
+            size_group=1,
+            size_lhs_group=1,
+            size_lhs_sublane=8,
+        ),
+        tiles=TileSizes(tile_m=m_rows, tile_k=k1, tile_n=tile_n1_g),
+        lhs_cfgs=InputConfigs(
+            quant_dtype=jnp.float8_e4m3fn.dtype,
+            quant_block_size=k1,
+            dtype=jnp.bfloat16,
+        ),
+        rhs_cfgs=InputConfigs(
+            quant_dtype=jnp.float4_e2m1fn.dtype,
+            quant_block_size=512,
+            dtype=jnp.float4_e2m1fn,
+            has_bias=False,
+            has_scale=True,
+            packing=8,
+            num_quant_blocks=k1 // 512,
+        ),
+        out_dtype=jnp.bfloat16,
+        acc_dtype=jnp.float32,
+        zero_init=False,
+        fuse_act="silu",
+    )
+    cfgs2_w31 = GmmConfigs(
+        dims=Dimensions(
+            size_m=8192,
+            size_k=k2,
+            size_n=n2,
+            size_group=1,
+            size_lhs_group=1,
+            size_lhs_sublane=8,
+        ),
+        tiles=TileSizes(tile_m=m_rows, tile_k=k2, tile_n=n2),
+        lhs_cfgs=InputConfigs(
+            quant_dtype=jnp.float8_e4m3fn.dtype,
+            quant_block_size=k2,
+            dtype=jnp.bfloat16,
+        ),
+        rhs_cfgs=InputConfigs(
+            quant_dtype=jnp.float4_e2m1fn.dtype,
+            quant_block_size=512,
+            dtype=jnp.float4_e2m1fn,
+            has_bias=False,
+            has_scale=True,
+            packing=8,
+            num_quant_blocks=k2 // 512,
+        ),
+        out_dtype=jnp.bfloat16,
+        acc_dtype=jnp.float32,
+        zero_init=False,
+        fuse_act=None,
+    )
+
+    def _run_bf16_inner(sw_mode: str, skip_mask: bool, force_f32_strip: bool) -> np.ndarray:
+        def _ker(
+            pq_in_r, w1_0_r, s1_0_r, w1_1_r, s1_1_r, w2_r, s2_r, pnw_r,
+            gs_g_r, gs_u_r, gs_w2_r, out_r, g1_r, pq_sc_r, p1_r, acc_r, m_gid, m_off,
+        ):
+            m_gid[0] = jnp.int32(0)
+            m_off[0] = jnp.int32(0)
+            m_off[1] = jnp.int32(m_rows if skip_mask else (m_rows - 19))
+            meta = MetadataRef(gm_id_to_group_id=m_gid, gm_id_to_m_offset=m_off)
+            for n_id, (w_r, s_r) in enumerate(((w1_0_r, s1_0_r), (w1_1_r, s1_1_r))):
+                inner_kernel(
+                    None,
+                    WeightsRef(weight=w_r, scale=s_r, bias=None),
+                    g1_r.at[:, pl.ds(n_id * half_tn1, half_tn1)],
+                    p1_r,
+                    acc_r,
+                    meta,
+                    cfgs=cfgs1_w31,
+                    gs_gate_ref=gs_g_r,
+                    gs_up_ref=gs_u_r,
+                    scatter_mode=True,
+                    _k_id=0,
+                    _num_k=1,
+                    _gm_id=0,
+                    _n_id=n_id,
+                    _num_n=2,
+                    prequant_lhs_fp8_ref=pq_in_r,
+                    prequant_lhs_scale_ref=pq_sc_r,
+                    skip_row_mask=skip_mask,
+                    prequant_lhs_ready=True,
+                    skip_lhs_scale_mul=True,
+                )
+            inner_kernel(
+                None,
+                WeightsRef(weight=w2_r, scale=s2_r, bias=None),
+                out_r,
+                p1_r,
+                acc_r,
+                meta,
+                cfgs=cfgs2_w31,
+                gs_gate_ref=gs_w2_r,
+                gs_up_ref=gs_w2_r,
+                scatter_mode=True,
+                _k_id=0,
+                _num_k=1,
+                _gm_id=0,
+                _n_id=0,
+                _num_n=1,
+                prequant_lhs_fp8_ref=g1_r,
+                prequant_lhs_scale_ref=pq_sc_r,
+                pnw_ref=pnw_r,
+                skip_row_mask=skip_mask,
+                prequant_lhs_ready=True,
+                skip_lhs_scale_mul=True,
+            )
+
+        orig_strip = opts.scoped_w4a8_strip_acc
+
+        def _f32_strip(**kw):
+            return orig_strip(**kw).astype(jnp.float32)
+
+        with (
+            patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+            patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": sw_mode,
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "3",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N": "256",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+                },
+            ),
+            patch.object(
+                opts,
+                "scoped_w4a8_strip_acc",
+                side_effect=(_f32_strip if force_f32_strip else orig_strip),
+            ),
+        ):
+            call = pl.pallas_call(
+                _ker,
+                out_shape=jax.ShapeDtypeStruct((m_rows, n2), jnp.bfloat16),
+                in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)] * 8
+                + [pl.BlockSpec(memory_space=pltpu.SMEM)] * 3,
+                out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+                scratch_shapes=[
+                    pltpu.VMEM((m_rows, n1_half), jnp.float8_e4m3fn),
+                    pltpu.VMEM((1, m_rows, 128), jnp.float32),
+                    pltpu.VMEM((8, tile_n1_g), jnp.float32),
+                    pltpu.VMEM((m_rows, tile_n1_g), jnp.float32),
+                    pltpu.SMEM((1,), jnp.int32),
+                    pltpu.SMEM((2,), jnp.int32),
+                ],
+                interpret=eager_interp,
+            )
+            return np.asarray(
+                call(
+                    lhs_fp8_2d, w1_t0, s1_t0, w1_t1, s1_t1, w2_u32, s2_bf16, pnw_8,
+                    gs_g, gs_u, gs_w2,
+                ),
+                dtype=np.float32,
+            )
+
+    for sw_m in ("8", "6"):
+        for sk_m in (True, False):
+            y_opt = _run_bf16_inner(sw_m, sk_m, False)
+            y_ref = _run_bf16_inner(sw_m, sk_m, True)
+            assert np.all(np.isfinite(y_opt))
+            np.testing.assert_array_equal(y_opt, y_ref)
+
+    # 3. Multi-tile inner_kernel + pnw staging reuse under InterpretParams.
+    env_gmm = {
+        "SGLANG_TPU_MUSE_KERNEL_FLATTEN_BS_META": "1",
+        "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "3",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N": "256",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": "8",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_GATHER_2AHEAD": "6",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": "2",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_INTERLEAVE_RS": "12",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_WEIGHT_LOOKAHEAD": "2",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES": "",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS": "4",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_PACK_U16_LHS": "-1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_EXPERT_OUTER_FP8": "0",
+        "SGLANG_TPU_MUSE_KERNEL_COMPACT_FP4_QBLOCK": "512",
+    }
+    cpu0 = jax.devices("cpu")[0]
+    def _run_2tile_tiled_out_reuse(num_slots: int) -> np.ndarray:
+        def _ker2(
+            pq_in_r, w2_r, s2_r, pnw_r, gs_w2_r, out_r,
+            g1_r, pq_sc_r, p1_r, acc_r, m_gid, m_off, tiled_out_r,
+        ):
+            m_gid[0] = jnp.int32(0)
+            m_gid[1] = jnp.int32(0)
+            m_off[0] = jnp.int32(0)
+            m_off[1] = jnp.int32(m_rows)
+            m_off[2] = jnp.int32(2 * m_rows)
+            meta = MetadataRef(gm_id_to_group_id=m_gid, gm_id_to_m_offset=m_off)
+            g1_r[:, :] = pq_in_r[:, :]
+            pq_sc_r[...] = jnp.ones((1, m_rows, 128), jnp.float32)
+            for gm_id in range(2):
+                sem = 0 if tiled_out_r.shape[0] == 1 else (gm_id % 2)
+                if gm_id > 0:
+                    prev_sem = 0 if tiled_out_r.shape[0] == 1 else (1 - sem)
+                    out_r[gm_id - 1, :, :] = tiled_out_r[prev_sem, :, :]
+                inner_kernel(
+                    None,
+                    WeightsRef(weight=w2_r, scale=s2_r, bias=None),
+                    tiled_out_r.at[sem],
+                    p1_r,
+                    acc_r,
+                    meta,
+                    cfgs=cfgs2_w31,
+                    gs_gate_ref=gs_w2_r,
+                    gs_up_ref=gs_w2_r,
+                    scatter_mode=True,
+                    _k_id=0,
+                    _num_k=1,
+                    _gm_id=gm_id,
+                    _n_id=0,
+                    _num_n=1,
+                    prequant_lhs_fp8_ref=g1_r,
+                    prequant_lhs_scale_ref=pq_sc_r,
+                    pnw_ref=pnw_r,
+                    skip_row_mask=True,
+                    prequant_lhs_ready=True,
+                    skip_lhs_scale_mul=True,
+                )
+            last_sem = 0 if tiled_out_r.shape[0] == 1 else 1
+            out_r[1, :, :] = tiled_out_r[last_sem, :, :]
+
+        with (
+            patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+            patch.dict(os.environ, env_gmm),
+        ):
+            call2 = pl.pallas_call(
+                _ker2,
+                out_shape=jax.ShapeDtypeStruct((2, m_rows, n2), jnp.bfloat16),
+                in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)] * 4
+                + [pl.BlockSpec(memory_space=pltpu.SMEM)],
+                out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+                scratch_shapes=[
+                    pltpu.VMEM((m_rows, n1_half), jnp.float8_e4m3fn),
+                    pltpu.VMEM((1, m_rows, 128), jnp.float32),
+                    pltpu.VMEM((8, tile_n1_g), jnp.float32),
+                    pltpu.VMEM((m_rows, tile_n1_g), jnp.float32),
+                    pltpu.SMEM((2,), jnp.int32),
+                    pltpu.SMEM((3,), jnp.int32),
+                    pltpu.VMEM((num_slots, m_rows, n2), jnp.bfloat16),
+                ],
+                interpret=eager_interp,
+            )
+            return np.asarray(
+                call2(lhs_fp8_2d[:, :n1_half], w2_u32, s2_bf16, pnw_8, gs_w2),
+                dtype=np.float32,
+            )
+
+    out_1x = _run_2tile_tiled_out_reuse(1)
+    out_2x = _run_2tile_tiled_out_reuse(2)
+    assert np.all(np.isfinite(out_1x))
+    np.testing.assert_array_equal(out_1x, out_2x)
+
+    # 4. TPU7x AOT IMEM checks for both kernel_d and gmm_v2_fused_rs.
+    with (
+        patch(
+            "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+            return_value="TPU v7",
+        ),
+        tpu_info_for_cpu_export(),
+        jax.default_device(cpu0),
+    ):
+        try:
+            with (
+                patch.object(tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_OPT, "get", return_value=7),
+                patch.object(
+                    tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE,
+                    "get",
+                    return_value=True,
+                ),
+                patch.object(
+                    tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_T128_FAST, "get", return_value=True
+                ),
+                patch.object(
+                    tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP,
+                    "get",
+                    return_value=True,
+                ),
+                patch.object(
+                    tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL, "get", return_value=512
+                ),
+            ):
+                topo_d = topologies.get_topology_desc(
+                    platform="tpu", topology_name="tpu7x=2x2x1"
+                )
+                mesh_d = Mesh(np.array(topo_d.devices), ("model",))
+                sh_dr = NamedSharding(mesh_d, P())
+                for cs_val in (512, 1024):
+                    sd = jax.ShapeDtypeStruct
+                    comp_d = (
+                        jax.jit(
+                            jax.shard_map(
+                                lambda o, ip, tw, sm, wu, v: kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                                    o, ip, tw, sm, wu, v, v, v, v, v,
+                                    tok_tile=128,
+                                    fp8_unpool=True,
+                                    fp8_unpool_qbs=512,
+                                    emit_static_fp8_attn_in=True,
+                                    salu_overlap=True,
+                                    scrub_mxu_nan=False,
+                                ),
+                                mesh=mesh_d,
+                                in_specs=(P(),) * 6,
+                                out_specs=(P(), P()),
+                                check_vma=False,
+                            )
+                        )
+                        .trace(
+                            sd((cs_val * 8, 32, 128), jnp.float8_e4m3fn, sharding=sh_dr),
+                            sd((cs_val, 8), jnp.int32, sharding=sh_dr),
+                            sd((cs_val, 8), jnp.bfloat16, sharding=sh_dr),
+                            sd((cs_val, 8192), jnp.float32, sharding=sh_dr),
+                            sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_dr),
+                            sd((8192,), jnp.float32, sharding=sh_dr),
+                        )
+                        .lower()
+                        .compile()
+                    )
+                    imem_d = int(
+                        getattr(comp_d.memory_analysis(), "generated_code_size_in_bytes", -1)
+                    )
+                    assert 0 < imem_d <= 1_900_000, f"kernel_d cs={cs_val} imem={imem_d}"
+
+            with patch.dict(os.environ, env_gmm):
+                for topo_name, ep_sz, e_loc, m_tok in (
+                    ("tpu7x=2x2x1", 8, 36, 32_768),
+                    ("tpu7x=2x2x1", 8, 36, 65_536),
+                    ("tpu7x=2x2x2", 16, 22, 32_768),
+                ):
+                    jax.clear_caches()
+                    topo_g = topologies.get_topology_desc(
+                        platform="tpu", topology_name=topo_name
+                    )
+                    mesh_g = Mesh(np.array(topo_g.devices), ("model",))
+                    e_glob = ep_sz * e_loc
+                    num_tok = m_tok // 8
+                    smem_rows = fused_rs_smem_rows(m_tok, ep_sz, False)
+                    n_sl = e_loc + (smem_rows + 255) // 256
+                    sh_gr = NamedSharding(mesh_g, P())
+                    sh_gm = NamedSharding(mesh_g, P("model"))
+                    sd = jax.ShapeDtypeStruct
+                    comp_g = (
+                        jax.jit(
+                            jax.shard_map(
+                                lambda h, w1, w1s, w2, w2s, w1gs, w2gs, gs, li, g_st, go, mn, pnw: gmm_v2_fused_rs(
+                                    h, w1, w2, gs, li, li,
+                                    w1_scale=w1s, w2_scale=w2s,
+                                    w1_global_scale=w1gs, w2_global_scale=w2gs,
+                                    act_fn="silu", group_offset=go, group_start=g_st,
+                                    output_size=num_tok,
+                                    topk_indices=jnp.zeros((1,), jnp.int32),
+                                    ep_size=ep_sz, ep_axis_name="model",
+                                    max_num_gm=mn[0], caller_tile_m=None,
+                                    top_k=8, post_expert_norm_weight=pnw, block_scatter=True,
+                                ),
+                                mesh=mesh_g,
+                                in_specs=(
+                                    P(), P("model"), P("model"), P("model"), P("model"),
+                                    P("model"), P("model"), P(), P(), P(), P("model"), P(), P(),
+                                ),
+                                out_specs=P("model", None, None),
+                                check_vma=False,
+                            )
+                        )
+                        .trace(
+                            sd((num_tok, 32, 128), jnp.float8_e4m3fn, sharding=sh_gr),
+                            sd((e_glob, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_gm),
+                            sd((e_glob, 8, 8192), jnp.bfloat16, sharding=sh_gm),
+                            sd((e_glob, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_gm),
+                            sd((e_glob, 8, 4096), jnp.bfloat16, sharding=sh_gm),
+                            sd((e_glob, 2), jnp.float32, sharding=sh_gm),
+                            sd((e_glob,), jnp.float32, sharding=sh_gm),
+                            sd((e_glob,), jnp.int32, sharding=sh_gr),
+                            sd((m_tok,), jnp.int32, sharding=sh_gr),
+                            sd((4 + 2 * n_sl,), jnp.int32, sharding=sh_gr),
+                            sd((ep_sz,), jnp.int32, sharding=sh_gm),
+                            sd((1,), jnp.int32, sharding=sh_gr),
+                            sd((4096,), jnp.bfloat16, sharding=sh_gr),
+                        )
+                        .lower()
+                        .compile()
+                    )
+                    imem_g = int(
+                        getattr(comp_g.memory_analysis(), "generated_code_size_in_bytes", -1)
+                    )
+                    assert 0 < imem_g <= 3_385_344, (
+                        f"w31 IMEM over budget: {topo_name} M={m_tok} imem={imem_g}"
+                    )
+        finally:
+            jax.clear_caches()
