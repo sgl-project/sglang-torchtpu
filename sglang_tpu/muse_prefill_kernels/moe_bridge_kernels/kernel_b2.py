@@ -1529,7 +1529,7 @@ def pallas_fused_b1_b2_wpool_quant(
     use_dbl_stream = False if use_bm256 else (b2_dbl_enabled and num_steps >= 2)
     if use_bm256 or use_2d_out:
         strip_w = 256
-        sub_n = 2048 if use_bm256 else (4096 if out_rows in (128, 512) else 2048)
+        sub_n = 2048 if use_bm256 else 256
     else:
         strip_w = 256 if use_b12_fast else 2048
         sub_n = 256
@@ -1787,20 +1787,15 @@ def pallas_fused_b1_b2_wpool_quant(
         ids_list = []
         ws_list = []
         for _ in range(topk):
-            top = jnp.max(cur, axis=0, keepdims=True)
-            idx = jnp.min(
-                jnp.where(cur == top, iota, jnp.int32(num_experts)),
-                axis=0,
-                keepdims=True,
-            )
-            m = iota == idx
-            w_j = jnp.max(
-                jnp.where(m, sc_t, jnp.float32(-jnp.inf)),
-                axis=0,
-                keepdims=True,
-            )
-            cur = jnp.where(m, jnp.float32(-jnp.inf), cur)
+            idx = jnp.argmax(cur, axis=0, keepdims=True).astype(jnp.int32)
+            cur = jnp.where(iota == idx, jnp.float32(-jnp.inf), cur)
             ids_list.append(idx)
+        for idx in ids_list:
+            w_j = jnp.sum(
+                jnp.where(iota == idx, sc_t, jnp.float32(0.0)),
+                axis=0,
+                keepdims=True,
+            )
             ws_list.append(w_j)
 
         ids_k_bm = jnp.concatenate(ids_list, axis=0)
@@ -1861,11 +1856,11 @@ def pallas_fused_b1_b2_wpool_quant(
                 ).wait()
 
         elif use_2d_out:
-            for kh in range(0, he_dim, 2048):
-                x_moe_fp8_out_ref[:, kh : kh + 2048] = jnp.clip(
-                    u_scratch_ref[:, kh : kh + 2048].astype(jnp.float32)
+            for kh in range(0, he_dim, 256):
+                x_moe_fp8_out_ref[:, kh : kh + 256] = jnp.clip(
+                    u_scratch_ref[:, kh : kh + 256].astype(jnp.float32)
                     * inv_rms_pe
-                    * b2_vecs_ref[1:2, kh : kh + 2048],
+                    * b2_vecs_ref[1:2, kh : kh + 256],
                     -448.0,
                     448.0,
                 ).astype(jnp.float8_e4m3fn)

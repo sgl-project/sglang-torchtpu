@@ -997,6 +997,7 @@ def scoped_w4a8_strip_acc(
     pair_k512_unpack: bool = False,
     skip_lhs_scale_mul: bool = False,
     k_chain: int = 0,
+    rhs_global_scale: Any = None,
 ):
     """Scoped VMEM W4A8 strip matmul (`GMM_SCOPED_W4A8` modes 1, 2, 3).
 
@@ -1047,6 +1048,7 @@ def scoped_w4a8_strip_acc(
     )
     if (
         _eff_kc > rhs_qbs
+        and rhs_global_scale is None
         and can_hoist_rs
         and not _use_w_cache
         and packing == 8
@@ -1083,13 +1085,19 @@ def scoped_w4a8_strip_acc(
         )
 
     if can_hoist_rs:
-        hoisted_rhs_s_bf16 = (
-            w_scale_ref[:, pl.ds(start_n, col_size)].astype(jnp.bfloat16)
+        _raw_rs = (
+            w_scale_ref[:, pl.ds(start_n, col_size)]
             if scale_is_2d
-            else w_scale_ref[:, :, pl.ds(start_n, col_size)]
-            .reshape(num_r_blocks, col_size)
-            .astype(jnp.bfloat16)
+            else w_scale_ref[:, :, pl.ds(start_n, col_size)].reshape(
+                num_r_blocks, col_size
+            )
         )
+        if rhs_global_scale is not None:
+            hoisted_rhs_s_bf16 = (
+                _raw_rs.astype(jnp.float32) * rhs_global_scale
+            ).astype(jnp.bfloat16)
+        else:
+            hoisted_rhs_s_bf16 = _raw_rs.astype(jnp.bfloat16)
     else:
         hoisted_rhs_s_bf16 = None
 
@@ -1107,14 +1115,14 @@ def scoped_w4a8_strip_acc(
         if hoisted_rhs_s_bf16 is not None:
             return hoisted_rhs_s_bf16[r_bid : r_bid + 1, :]
         if scale_is_2d:
-            return w_scale_ref[pl.ds(r_bid, 1), pl.ds(start_n, col_size)].astype(
-                jnp.bfloat16
+            _s = w_scale_ref[pl.ds(r_bid, 1), pl.ds(start_n, col_size)]
+        else:
+            _s = w_scale_ref[pl.ds(r_bid, 1), :, pl.ds(start_n, col_size)].reshape(
+                1, col_size
             )
-        return (
-            w_scale_ref[pl.ds(r_bid, 1), :, pl.ds(start_n, col_size)]
-            .reshape(1, col_size)
-            .astype(jnp.bfloat16)
-        )
+        if rhs_global_scale is not None:
+            return (_s.astype(jnp.float32) * rhs_global_scale).astype(jnp.bfloat16)
+        return _s.astype(jnp.bfloat16)
 
     if eff_mh_outer and use_sub_m:
         if quant_otf:
@@ -1351,6 +1359,8 @@ def scoped_w4a8_dual_strip_acc(
     prequant_lhs_3d_fp8_ref: Any = None,
     skip_lhs_scale_mul: bool = False,
     k_chain: int = 0,
+    gs_gate_val: Any = None,
+    gs_up_val: Any = None,
 ):
     """Scoped VMEM dual gate+up strip matmul (`GMM_SCOPED_W4A8` modes 1..5)."""
     import jax.experimental.pallas as pl
@@ -1386,6 +1396,7 @@ def scoped_w4a8_dual_strip_acc(
             hoist_rhs_scale=hoist_rhs_scale,
             skip_lhs_scale_mul=skip_lhs_scale_mul,
             k_chain=k_chain,
+            rhs_global_scale=gs_gate_val,
         )
         acc_u = scoped_w4a8_strip_acc(
             w_weight_ref=w_weight_ref,
@@ -1414,6 +1425,7 @@ def scoped_w4a8_dual_strip_acc(
             hoist_rhs_scale=hoist_rhs_scale,
             skip_lhs_scale_mul=skip_lhs_scale_mul,
             k_chain=k_chain,
+            rhs_global_scale=gs_up_val,
         )
         return acc_g, acc_u
 
@@ -1438,23 +1450,25 @@ def scoped_w4a8_dual_strip_acc(
         ).astype(jnp.float8_e4m3fn)
 
         if scale_is_2d:
-            sg_bf16 = w_scale_ref[pl.ds(r_bid, 1), pl.ds(g_s, col_size)].astype(
-                jnp.bfloat16
-            )
-            su_bf16 = w_scale_ref[pl.ds(r_bid, 1), pl.ds(u_s, col_size)].astype(
-                jnp.bfloat16
-            )
+            _sg_raw = w_scale_ref[pl.ds(r_bid, 1), pl.ds(g_s, col_size)]
+            _su_raw = w_scale_ref[pl.ds(r_bid, 1), pl.ds(u_s, col_size)]
         else:
-            sg_bf16 = (
-                w_scale_ref[pl.ds(r_bid, 1), :, pl.ds(g_s, col_size)]
-                .reshape(1, col_size)
-                .astype(jnp.bfloat16)
+            _sg_raw = w_scale_ref[pl.ds(r_bid, 1), :, pl.ds(g_s, col_size)].reshape(
+                1, col_size
             )
-            su_bf16 = (
-                w_scale_ref[pl.ds(r_bid, 1), :, pl.ds(u_s, col_size)]
-                .reshape(1, col_size)
-                .astype(jnp.bfloat16)
+            _su_raw = w_scale_ref[pl.ds(r_bid, 1), :, pl.ds(u_s, col_size)].reshape(
+                1, col_size
             )
+        sg_bf16 = (
+            (_sg_raw.astype(jnp.float32) * gs_gate_val).astype(jnp.bfloat16)
+            if gs_gate_val is not None
+            else _sg_raw.astype(jnp.bfloat16)
+        )
+        su_bf16 = (
+            (_su_raw.astype(jnp.float32) * gs_up_val).astype(jnp.bfloat16)
+            if gs_up_val is not None
+            else _su_raw.astype(jnp.bfloat16)
+        )
         return wg_fp8, wu_fp8, sg_bf16, su_bf16
 
     if mh_outer and use_sub_m:
