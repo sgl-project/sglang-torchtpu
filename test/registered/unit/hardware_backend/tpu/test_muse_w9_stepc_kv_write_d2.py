@@ -1655,7 +1655,7 @@ def test_wave11_step_c_rpa_plan_shared_and_large_b():
     )
     assert ok_d2_full_128 is False
 
-    _, _, _, _, ok_512_256 = resolve_step_c_rpa_plan(
+    cfg_512_256, _, slot_512_256, _, ok_512_256 = resolve_step_c_rpa_plan(
         "w8,s4,batchfull,g4k,foldcol",
         sliding_window=None,
         pages_per_seq=32,
@@ -1663,7 +1663,19 @@ def test_wave11_step_c_rpa_plan_shared_and_large_b():
         b_tokens=256,
         max_num_seqs=256,
     )
-    assert ok_512_256 is False
+    assert ok_512_256 is True
+    assert (cfg_512_256.loop_kind, cfg_512_256.num_slots, slot_512_256) == ("ring4k", 3, 8)
+
+    _, _, _, _, ok_d2_256 = resolve_step_c_rpa_plan(
+        "w8,s4,batchfull,g4k,foldcol",
+        sliding_window=None,
+        pages_per_seq=32,
+        phys_page_rows=256,
+        kv_pack_dense2=True,
+        b_tokens=256,
+        max_num_seqs=256,
+    )
+    assert ok_d2_256 is False
 
     _, _, _, _, ok_512_256_lb = resolve_step_c_rpa_plan(
         "w8,s4,batchfull,g4k,foldcol",
@@ -4264,7 +4276,7 @@ def test_wave20_w36_b16_ring_grp_and_512b_shared64_vmem_guard():
         "swabatch", 4, 2, 8,
     )
 
-    _, _, _, _, ok_f16k256_no_lb = mkb.resolve_step_c_rpa_plan(
+    cfg_f16k256_no_lb, _, slot_f16k256_no_lb, _, ok_f16k256_no_lb = mkb.resolve_step_c_rpa_plan(
         rm_1k,
         sliding_window=None,
         pages_per_seq=32,
@@ -4275,7 +4287,10 @@ def test_wave20_w36_b16_ring_grp_and_512b_shared64_vmem_guard():
         max_num_seqs=256,
         allow_large_b=False,
     )
-    assert ok_f16k256_no_lb is False
+    assert ok_f16k256_no_lb is True
+    assert (cfg_f16k256_no_lb.loop_kind, cfg_f16k256_no_lb.num_slots, slot_f16k256_no_lb) == (
+        "ring4k", 3, 8,
+    )
 
     _, _, _, _, ok_d2_swa256_no_lb = mkb.resolve_step_c_rpa_plan(
         rm_1k,
@@ -4721,3 +4736,248 @@ def test_wave21_w37_k2_heterogeneous_scale_block_parity_guard():
             cos_sin_step=None, n_tok=B, replicated=True, pending_step_c_kv_writes=[],
         ) is None
         assert len(calls) == 1
+
+
+def test_wave22_w38_b256_3scope_b32_k2_and_512b_full32_aot():
+    """Wave-22 (w38):
+    1. #6151/#6154: Restore 512B B=256 Full pps=32 (context_length=16384) Step (c) ring4k s=3 slot_pg=8
+       with allow_large_b=False across all 62 layers of pd221-1k-c256 while keeping D2 B=256 alb=False rejected.
+    2. Unlock B=256 3-scope K=2 (TP=8 512B/D2, TP=16 BD4) and TP=8 B=32 2-scope K=2 (<=63 MiB TPU7x AOT + dispatch).
+    3. Gate replicated TP=8 LC split_b2_rpad on max_bkv_bytes > 8 MiB (unsplit on c4096, split on c8192).
+    """
+    from types import SimpleNamespace
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import torch
+    import torch_tpu  # noqa: F401 - registers 'tpu' torch.compile backend under AUTOLOAD=0
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models import muse_spark as ms_mod
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as mkk2
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+    from sglang_tpu.muse_megakernel.decode import b1_moe_ops as ops_mod
+
+    # 1. #6151/#6154 pd221-1k-c256 62-layer planner matrix (46 SWA + 16 Full pps=32, 512B, alb=False -> all ok=True)
+    #    and D2 B=256 alb=False -> ok=False on both SWA and Full.
+    rm_1k = "w8,batchfull,g4k,foldcol,pbf16,batch2"
+    swa_ok = 0
+    full_ok = 0
+    for layer_id in range(62):
+        is_full = (layer_id % 4 == 3) or (layer_id == 61)
+        sw = None if is_full else 2049
+        pps = 32 if is_full else 8
+        cfg_l, _, slot_l, grp_l, ok_l = mkb.resolve_step_c_rpa_plan(
+            rm_1k,
+            sliding_window=sw,
+            pages_per_seq=pps,
+            phys_page_rows=512,
+            kv_pack_dense2=False,
+            kv_pack_bd4=False,
+            b_tokens=256,
+            max_num_seqs=256,
+            allow_large_b=False,
+        )
+        assert ok_l is True, (layer_id, is_full, cfg_l)
+        if is_full:
+            assert (cfg_l.loop_kind, cfg_l.num_slots, slot_l, grp_l) == ("ring4k", 3, 8, False)
+            full_ok += 1
+        else:
+            assert (cfg_l.loop_kind, cfg_l.num_slots, cfg_l.swabatch_group_size, slot_l, grp_l) == (
+                "swabatch", 4, 2, 10, True,
+            )
+            swa_ok += 1
+    assert (swa_ok, full_ok) == (46, 16)
+
+    for sw_d2, pps_d2 in ((None, 32), (2049, 8)):
+        _, _, _, _, ok_d2 = mkb.resolve_step_c_rpa_plan(
+            rm_1k,
+            sliding_window=sw_d2,
+            pages_per_seq=pps_d2,
+            phys_page_rows=256,
+            kv_pack_dense2=True,
+            kv_pack_bd4=False,
+            b_tokens=256,
+            max_num_seqs=256,
+            allow_large_b=False,
+        )
+        assert ok_d2 is False
+
+    # 2. TPU7x AOT <= 63 MiB for K=1 & K=2 512B B=256 Full pps=32, D2 B=256, BD4 B=256, TP=8 B=32,
+    #    and replicated TP=8 B=16/8 512B/D2 LC (unsplit c4096 8 MiB + split c8192 16 MiB).
+    hlo_k1_f32 = _compile_step_c_aot(
+        tp=8, B=256, pps=32, sw=-1, mode=rm_1k,
+        dense2=False, bd4=False, dist_len=3, has_rope=False, allow_large_b=False,
+    )
+    assert "muse_w9_b1_moe_b2_rpad_b256_tp8_" in hlo_k1_f32
+
+    tpu8 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    mesh8 = Mesh(np.array(sorted(tpu8, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    tpu16 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh16 = Mesh(np.array(sorted(tpu16, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    s = jax.ShapeDtypeStruct
+
+    def _compile_k2(ws, B, d2, bd4, rm, nrep, da, db, ppsa, ppsb, swa, swb, alb):
+        mesh = mesh8 if ws == 8 else mesh16
+        rep_mode = B <= 16
+        o_in, qkv_c, n_loc = 8192 // ws, (1280 if ws == 8 else 640), 256 // ws
+        pre_c = (4096 // ws) if rep_mode else 2048
+        post_c = (8192 // ws) if rep_mode else 4096
+        phys = 128 if bd4 else (256 if d2 else 512)
+        v_cols = 8 * 8192 + pre_c + 4096 + 4096 + post_c + qkv_c + o_in
+        st_rows = B if rep_mode else (B // (ws // 2))
+
+        def _lay(n_pg):
+            return [
+                s((o_in, 8192), jnp.float8_e4m3fn), s((8192, pre_c), jnp.float8_e4m3fn),
+                s((8192, 256), jnp.bfloat16), s((1, 256), jnp.float32),
+                s((n_loc, 4096, 8192), jnp.float4_e2m1fn), s((n_loc, 8, 8192), jnp.bfloat16),
+                s((n_loc, 4096, 4096), jnp.float4_e2m1fn), s((n_loc, 8, 4096), jnp.bfloat16),
+                s((4096, post_c), jnp.float8_e4m3fn), s((8192, qkv_c), jnp.float8_e4m3fn),
+                s((8192, o_in), jnp.float8_e4m3fn), s((1, v_cols), jnp.float32),
+                s((n_pg, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            ]
+
+        rep_s = [
+            s((nrep, 4096, 8192), jnp.float4_e2m1fn), s((nrep, 8, 8192), jnp.bfloat16),
+            s((nrep, 4096, 4096), jnp.float4_e2m1fn), s((nrep, 8, 4096), jnp.bfloat16),
+            s((4, ws * nrep), jnp.int32),
+        ]
+        in_s = [
+            s((1,), jnp.int32), s((st_rows, 8192), jnp.float32), s((B, o_in), jnp.bfloat16),
+            s((B,), jnp.int32), s((B * ppsa,), jnp.int32), s((B + 1,), jnp.int32), s((B + 1,), jnp.int32), s((da,), jnp.int32),
+            *_lay(B * ppsa), *_lay(B * ppsb),
+            s((B, 2, 128), jnp.float32), s((4,), jnp.float32), s((4,), jnp.float32),
+            *rep_s, *rep_s, s((B * ppsb,), jnp.int32), s((db,), jnp.int32),
+        ]
+
+        def _body(*a):
+            la, lb = a[8:21], a[21:34]
+            cs, fpa, fpb = a[34:37]
+            ra, rb = a[37:42], a[42:47]
+            pgb, distb = a[47:49]
+            kw = dict(
+                cos_sin_step=cs, page_indices_b=pgb, distribution_b=distb,
+                rep_w1_a=ra[0], rep_s1_a=ra[1], rep_w2_a=ra[2], rep_s2_a=ra[3], replica_meta_a=ra[4],
+                rep_w1_b=rb[0], rep_s1_b=rb[1], rep_w2_b=rb[2], rep_s2_b=rb[3], replica_meta_b=rb[4],
+                free_params_a=fpa, free_params_b=fpb, world_size=ws,
+                has_rope_a=bool(swa), has_rope_b=bool(swb),
+                rpa_sliding_window_a=swa, rpa_sliding_window_b=swb,
+                rpa_mode_str_a=rm, rpa_mode_str_b=rm,
+                kv_pack_dense2=d2, kv_pack_bd4=bd4, replica_cost_mode="tiles",
+            )
+            if rep_mode:
+                return mkk2.b1_moe_b2_rpad_k2_replicated_b16_jax(*a[:8], *la, *lb, **kw)
+            return mkk2.b1_moe_b2_rpad_k2_chip_sharded_jax(*a[:8], *la, *lb, allow_large_b=alb, **kw)
+
+        with jax.set_mesh(mesh):
+            sh = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh, P())) for x in in_s)
+            hlo = jax.jit(jax.shard_map(
+                _body, mesh=mesh, in_specs=(P(),) * len(in_s), out_specs=(P(),) * 4, check_vma=False,
+            )).lower(*sh).compile().as_text()
+        want = f"muse_w20_k2_rep_rpad_b{B}_tp{ws}_" if rep_mode else f"muse_w20_k2_rpad_b{B}_tp{ws}_"
+        assert want in hlo, (want, len(hlo))
+
+    rm_d2_8 = "w8,c1024,batchfull,dyn4k"
+    rm_bd4_16 = "tp16,w8,c1024,batchfull,dyn4k"
+    rm_lc_c4k = "w8,c4096,shared64,q256,shsplit,pbf16,batchfull,foldcol,noadapt,s4,shfp8,shc4096,forceq256,noshsub"
+    rm_lc_c8k = "w8,c4096,shared64,q256,shsplit,pbf16,batchfull,foldcol,noadapt,s4,shfp8"
+    # K=2 3-scope B=256 (512B Full pps=32 alb=False, D2 Full 8K, BD4 Full 8K) + TP=8 B=32 + rep LC c4096/c8192
+    _compile_k2(8,  256, False, False, rm_1k,     8, 3, 3, 32,  8, None, 2049, False)
+    _compile_k2(8,  256, True,  False, rm_d2_8,   4, 3, 3, 20,  8, None, 2049, True)
+    _compile_k2(16, 256, False, True,  rm_bd4_16, 8, 3, 3, 16,  8, None, 2049, True)
+    _compile_k2(8,   32, True,  False, rm_d2_8,   4, 3, 3, 32,  8, None, 2049, False)
+    _compile_k2(8,   16, False, False, rm_lc_c4k, 8, 4, 3, 160, 8, None, 2049, False)
+    _compile_k2(8,    8, False, False, rm_lc_c4k, 8, 4, 3, 160, 8, None, 2049, False)
+    _compile_k2(8,   16, False, False, rm_lc_c8k, 8, 4, 3, 160, 8, None, 2049, False)
+
+    # 3. MuseSparkTextModel._maybe_forward_step_c_k2 dispatch: allows TP=8 B=32/256 & TP=16 B=256, rejects TP=16 B=32.
+    for tp_t, B_t, expect_call in ((8, 32, True), (8, 256, True), (16, 256, True), (16, 32, False)):
+        o_in_t, qkv_t, n_loc_t = 8192 // tp_t, (1280 if tp_t == 8 else 640), 256 // tp_t
+
+        def _mk_l():
+            w1 = torch.empty((n_loc_t, 4096, 4096), dtype=torch.uint8)
+            s1 = torch.empty((n_loc_t, 8, 8192), dtype=torch.bfloat16)
+            w2 = torch.empty((n_loc_t, 4096, 2048), dtype=torch.uint8)
+            s2 = torch.empty((n_loc_t, 8, 4096), dtype=torch.bfloat16)
+            ex = SimpleNamespace(w13_weight=w1, w13_weight_scale=s1, w2_weight=w2, w2_weight_scale=s2)
+            mlp = SimpleNamespace(
+                experts=ex,
+                _buffers={
+                    "_w8_wpre_pair_w8k": torch.empty((8192, 2048), dtype=torch.int8),
+                    "_w9_wpost_pair_w8k": torch.empty((4096, 4096), dtype=torch.int8),
+                    "_w7_wrouter_km": torch.empty((8192, 256), dtype=torch.bfloat16),
+                },
+                router_multiplier=1.0,
+                pre_expert_norm=SimpleNamespace(eps=1e-5, scale_input=False),
+                _fused_decode_block=512,
+                _fused_decode_num_replicas=0,
+                _fused_decode_has_spec_slot=False,
+                _fused_decode_replica_cost_mode="tiles",
+                _fused_decode_rank=torch.zeros((1,), dtype=torch.int32),
+                _free_params_for_batch=lambda _n: None,
+                _bias_2d=lambda: torch.zeros((1, 256), dtype=torch.float32),
+            )
+            attn = SimpleNamespace(
+                o_proj=SimpleNamespace(tp_size=tp_t),
+                _o_proj_w8k=torch.empty((o_in_t, 8192), dtype=torch.int8),
+                _buffers={
+                    "_w7_wqkv_w8k": torch.empty((8192, qkv_t), dtype=torch.int8),
+                    "_w7_wgate_w8k": torch.empty((8192, o_in_t), dtype=torch.int8),
+                },
+                decode_attn_gate_fuse=True,
+                rotary_emb=None,
+                norm_eps=1e-5,
+                query_scale=1.0,
+                attn=SimpleNamespace(scaling=0.125, k_scale_float=1.0, v_scale_float=1.0),
+            )
+            ctx = {
+                "dense2": False, "bd4": False, "kv_layer_idx": None, "rpa_mode_str": rm_1k, "sw": None,
+                "kv_lens": torch.ones((B_t,), dtype=torch.int32),
+                "page_indices": torch.zeros((B_t * 4,), dtype=torch.int32),
+                "cu_q_lens": torch.arange(B_t + 1, dtype=torch.int32),
+                "cu_kv_lens": torch.arange(B_t + 1, dtype=torch.int32),
+                "distribution": torch.zeros((3,), dtype=torch.int32),
+                "kv_cache": torch.empty((B_t * 4, 512, 1, 4, 128), dtype=torch.int8),
+            }
+            return SimpleNamespace(
+                self_attn=attn, mlp=mlp,
+                input_layernorm=SimpleNamespace(eps=1e-5, scale_input=False),
+                post_attention_layernorm=SimpleNamespace(eps=1e-8),
+                pre_feedforward_layernorm=SimpleNamespace(eps=1e-5, scale_input=False),
+                post_feedforward_layernorm=SimpleNamespace(eps=1e-8, scale_input=True),
+                _w8_bridge_qkv_epi=True,
+                _buffers={"_w9_step_c_vecs_f32_chip": torch.zeros((1, 1024), dtype=torch.float32)},
+                _can_run_b1_moe_superkernel=lambda *_a, **_kw: True,
+                _resolve_step_c_rpa_context=lambda *_a, _c=ctx, **_kw: _c,
+            )
+
+        mdl = ms_mod.MuseSparkTextModel.__new__(ms_mod.MuseSparkTextModel)
+        mdl.__dict__.update({
+            "end_layer": 3, "_capture_slots_by_layer": {}, "_w20_step_c_k2_chip_ready": True,
+            "layers": [_mk_l(), _mk_l(), _mk_l()],
+        })
+        fb_t = SimpleNamespace(forward_mode=SimpleNamespace(is_decode=lambda: True), capture_hidden_mode=None)
+        st_t = torch.zeros((B_t // (tp_t // 2), 8192), dtype=torch.float32)
+        cg_t = torch.zeros((B_t, o_in_t), dtype=torch.bfloat16)
+        hits = []
+        with (
+            mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_K2, "get", return_value=True),
+            mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_SUPERKERNEL, "get", return_value=True),
+            mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_TP16_QKV_EPI, "get", return_value=True),
+            mock.patch.object(ms_mod, "_layer_tp_size", return_value=tp_t),
+            mock.patch.object(ms_mod, "_can_use_bridge_qkv_epi", return_value=True),
+            mock.patch.object(
+                ops_mod, "get_b1_moe_b2_rpad_k2_chip_sharded_op",
+                return_value=lambda *_a: (hits.append(1) or (st_t, cg_t, torch.zeros((B_t, 1, 4, 128)), torch.zeros((B_t, 1, 4, 128)))),
+            ),
+            mock.patch.object(ms_mod.MuseSparkDecoderLayer, "_enqueue_or_write_step_c_kv"),
+        ):
+            out = mdl._maybe_forward_step_c_k2(
+                layer_idx=0, stream=st_t, carried_gated=cg_t, forward_batch=fb_t,
+                cos_sin_step=None, n_tok=B_t, replicated=False, pending_step_c_kv_writes=[],
+            )
+        assert (out is not None) is expect_call and (len(hits) == (1 if expect_call else 0)), (tp_t, B_t, out, hits)
