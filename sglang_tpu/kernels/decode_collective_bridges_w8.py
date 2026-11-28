@@ -8103,6 +8103,66 @@ def _run_chip_sharded_post_fast_core(
             on_stream_updated_fn()
 
 
+def _select_b2_qkv_d2d2_overlap(
+    *,
+    world_size: int,
+    rows: int,
+    r_pair: int,
+    hidden: int,
+    qkv_cols: int,
+    post_pair_full,
+    next_in_vmem,
+    qkv_dst,
+    gate_dst,
+    w_qkv_buf,
+    w_gate_buf,
+    s_buf,
+    interpret_mode: bool,
+):
+    """Select half-K ``W_qkv`` overlap under ``op_d2d2`` -> ``(vmem_cols, bm, tn)``.
+
+    On ``TP=8 B=256`` (``world_size == 8`` and ``r_pair == 64``), overlaps the first half-K
+    (``side_k0 : side_k0 + H/2``) of ``W_qkv`` (`1024` cols) on the MXU underneath the ``2 MiB``
+    ``op_d2d2`` (``next_in_vmem[:, side_k0:+H/2]`` is read-only while ``op_d2d2`` receives
+    mate's disjoint ``other_k0`` half), staging ``f32`` partial accumulators into causally dead
+    ``post_pair_full.bitcast(f32)`` (``(32, H) f32`` = exact ``(256, H // 8)`` capacity with
+    only ``n_sub = 2`` slices per ``64``-row strip, ``0`` extra VMEM). Smaller ``B <= 128``
+    and ``TP=16`` stay on the untouched ``_dot_fp8_scaled_to_ref`` path.
+    """
+    import jax.numpy as jnp
+
+    if (
+        interpret_mode
+        or world_size != 8
+        or r_pair != 64
+        or hidden % 256 != 0
+        or qkv_cols < 256
+        or qkv_cols % 256 != 0
+        or next_in_vmem.shape != (rows, hidden)
+        or w_qkv_buf.shape != (hidden, qkv_cols)
+    ):
+        return 0, 0, 0
+    bm = _pick_strip(rows, 64)
+    tn = 256
+    r_sub = r_pair // 2
+    post_cap = hidden // world_size
+    if (
+        rows % bm != 0
+        or bm % r_sub != 0
+        or post_pair_full.dtype != jnp.bfloat16
+        or post_pair_full.shape != (r_pair, hidden)
+        or post_pair_full is next_in_vmem
+        or post_pair_full is qkv_dst
+        or post_pair_full is gate_dst
+        or post_pair_full is w_qkv_buf
+        or post_pair_full is w_gate_buf
+        or post_pair_full is s_buf
+    ):
+        return 0, 0, 0
+    vmem_cols = (min(1024, post_cap, qkv_cols) // tn) * tn
+    return vmem_cols, bm, tn
+
+
 def _run_chip_b2_vmem_core(
     stream_chip_hbm,
     moe_out_ref,
@@ -8259,27 +8319,113 @@ def _run_chip_b2_vmem_core(
             [in_ici_recv.at[0], in_ici_recv.at[1], in_ici_recv.at[2], post_ici_recv.at[0], post_ici_recv.at[1]]
         )
 
-    _ag_chip_sharded_half_col_xor1(
-        next_in_pair if r_pair == 8 else None, next_in_vmem,
-        eff_in_s, eff_in_r, in_d2d2_send, in_d2d2_recv,
-        me=me, world_size=world_size, ag_3d_buf=ag_3d_buf,
-        during_ici_fn=during_in_ici_fn,
-        during_d2d2_fn=lambda: _dma_wait(w_qkv_buf, w_qkv_sem.at[0]),
-        r_pair_in=r_pair,
-        copy_local_from_pair=(r_pair == 8),
-        during_ici_early=(during_in_ici_early or (world_size == 8 and r_pair >= 32)),
-    )
-
     qkv_dst = qkv_vmem if fuse_qkv_epi else out_qkv_or_q_ref
     gate_dst = (
         gate_dst_ref
         if gate_dst_ref is not None
         else (out_gate_epi_ref if fuse_qkv_epi else out_kv_or_gate_ref)
     )
-    _dot_fp8_scaled_to_ref(
-        next_in_vmem, w_qkv_buf, next_s_qkv_ref, 0, qkv_dst, 0,
-        rows=rows, n_cols=qkv_cols,
+    hidden_b2 = s_buf.shape[1]
+    half_h_b2 = hidden_b2 // 2
+    vmem_ov_cols, bm_qkv_b2, tn_qkv_b2 = _select_b2_qkv_d2d2_overlap(
+        world_size=world_size,
+        rows=rows,
+        r_pair=r_pair,
+        hidden=hidden_b2,
+        qkv_cols=qkv_cols,
+        post_pair_full=post_pair_full,
+        next_in_vmem=next_in_vmem,
+        qkv_dst=qkv_dst,
+        gate_dst=gate_dst,
+        w_qkv_buf=w_qkv_buf,
+        w_gate_buf=w_gate_buf,
+        s_buf=s_buf,
+        interpret_mode=interpret_mode,
     )
+    if vmem_ov_cols > 0:
+        from jax.experimental import pallas as pl
+
+        side_b2 = me & jnp.int32(1)
+        other_side_b2 = jnp.int32(1) - side_b2
+        side_k0_b2 = pl.multiple_of(side_b2 * half_h_b2, 128)
+        other_k0_b2 = pl.multiple_of(other_side_b2 * half_h_b2, 128)
+        r_sub_b2 = r_pair // 2
+
+        def _during_d2d2_qkv():
+            _dma_wait(w_qkv_buf, w_qkv_sem.at[0])
+            ppf_f32 = post_pair_full.bitcast(jnp.float32)
+            n_sub = bm_qkv_b2 // r_sub_b2
+            for r0 in range(0, rows, bm_qkv_b2):
+                x_h = next_in_vmem[pl.ds(r0, bm_qkv_b2), pl.ds(side_k0_b2, half_h_b2)]
+                sub_base = r0 // r_sub_b2
+                for cn in range(0, vmem_ov_cols, tn_qkv_b2):
+                    acc0 = jnp.dot(
+                        x_h,
+                        w_qkv_buf[pl.ds(side_k0_b2, half_h_b2), pl.ds(cn, tn_qkv_b2)],
+                        preferred_element_type=jnp.float32,
+                    )
+                    c_base = cn * world_size
+                    for s_i in range(n_sub):
+                        ppf_f32[:, pl.ds(c_base + (sub_base + s_i) * tn_qkv_b2, tn_qkv_b2)] = (
+                            acc0[s_i * r_sub_b2 : (s_i + 1) * r_sub_b2, :]
+                        )
+
+        d2d2_cb = _during_d2d2_qkv
+    else:
+        d2d2_cb = lambda: _dma_wait(w_qkv_buf, w_qkv_sem.at[0])
+
+    _ag_chip_sharded_half_col_xor1(
+        next_in_pair if r_pair == 8 else None, next_in_vmem,
+        eff_in_s, eff_in_r, in_d2d2_send, in_d2d2_recv,
+        me=me, world_size=world_size, ag_3d_buf=ag_3d_buf,
+        during_ici_fn=during_in_ici_fn,
+        during_d2d2_fn=d2d2_cb,
+        r_pair_in=r_pair,
+        copy_local_from_pair=(r_pair == 8),
+        during_ici_early=(during_in_ici_early or (world_size == 8 and r_pair >= 32)),
+    )
+
+    if vmem_ov_cols > 0:
+        def _qkv_scale(c_sl):
+            return (
+                next_s_qkv_ref[c_sl].reshape(1, tn_qkv_b2)
+                if next_s_qkv_ref.ndim == 1
+                else next_s_qkv_ref[0:1, c_sl]
+            )
+
+        ppf_f32 = post_pair_full.bitcast(jnp.float32)
+        n_sub = bm_qkv_b2 // r_sub_b2
+        for r0 in range(0, rows, bm_qkv_b2):
+            rs = pl.ds(r0, bm_qkv_b2)
+            x_oth = next_in_vmem[rs, pl.ds(other_k0_b2, half_h_b2)]
+            sub_base = r0 // r_sub_b2
+            for cn in range(0, vmem_ov_cols, tn_qkv_b2):
+                c_sl = pl.ds(cn, tn_qkv_b2)
+                c_base = cn * world_size
+                acc0 = jnp.concatenate(
+                    [
+                        ppf_f32[:, pl.ds(c_base + (sub_base + s_i) * tn_qkv_b2, tn_qkv_b2)]
+                        for s_i in range(n_sub)
+                    ],
+                    axis=0,
+                )
+                acc = acc0 + jnp.dot(
+                    x_oth,
+                    w_qkv_buf[pl.ds(other_k0_b2, half_h_b2), c_sl],
+                    preferred_element_type=jnp.float32,
+                )
+                qkv_dst[rs, c_sl] = (acc * _qkv_scale(c_sl)).astype(qkv_dst.dtype)
+            if vmem_ov_cols < qkv_cols:
+                x_full = next_in_vmem[rs, :]
+                for cn in range(vmem_ov_cols, qkv_cols, tn_qkv_b2):
+                    c_sl = pl.ds(cn, tn_qkv_b2)
+                    acc = jnp.dot(x_full, w_qkv_buf[:, c_sl], preferred_element_type=jnp.float32)
+                    qkv_dst[rs, c_sl] = (acc * _qkv_scale(c_sl)).astype(qkv_dst.dtype)
+    else:
+        _dot_fp8_scaled_to_ref(
+            next_in_vmem, w_qkv_buf, next_s_qkv_ref, 0, qkv_dst, 0,
+            rows=rows, n_cols=qkv_cols,
+        )
     if fuse_qkv_epi:
         _run_in_vmem_qkv_epilogue_dispatch(
             qkv_vmem,
