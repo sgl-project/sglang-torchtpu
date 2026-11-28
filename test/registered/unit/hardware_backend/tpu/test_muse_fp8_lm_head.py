@@ -304,6 +304,7 @@ class TestMuseFp8LmHead(unittest.TestCase):
             distributed_topk_vmem_ag_jax,
             fp8_lm_head_argmax_jax,
             fp8_lm_head_fused_topk64_jax,
+            fp8_lm_head_gumbel_max_jax,
             fp8_lm_head_zsp_jax,
         )
 
@@ -319,6 +320,8 @@ class TestMuseFp8LmHead(unittest.TestCase):
                     xs = jax.ShapeDtypeStruct((b, 8192), jnp.bfloat16)
                     ws = jax.ShapeDtypeStruct((8192, vp * tp), jnp.float8_e4m3fn)
                     ss = jax.ShapeDtypeStruct((1, vp * tp), jnp.float32)
+                    ts = jax.ShapeDtypeStruct((b,), jnp.float32)
+                    sds = jax.ShapeDtypeStruct((1, 128), jnp.float32)
                     ls = jax.ShapeDtypeStruct((b, v_loc * tp), jnp.float32)
                     with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
                         for fn, args, out_shapes in [
@@ -359,6 +362,32 @@ class TestMuseFp8LmHead(unittest.TestCase):
                                     )
                                 ),
                                 (xs, ws, ss),
+                                ((b, 1), (b, 1)),
+                            ),
+                            (
+                                jax.jit(
+                                    jax.shard_map(
+                                        lambda x, w, s, t, sd: fp8_lm_head_gumbel_max_jax(
+                                            x,
+                                            w,
+                                            s,
+                                            t,
+                                            sd,
+                                            world_size=tp,
+                                            local_width=v_loc,
+                                            org_vocab_size=202048,
+                                            global_vocab_size=202048,
+                                            org_vocab_padded_count=v_loc,
+                                            logit_scale=0.1767767,
+                                            tn=1024,
+                                        ),
+                                        mesh=mesh,
+                                        in_specs=(P(), P(None, "model"), P(None, "model"), P(), P()),
+                                        out_specs=(P(), P()),
+                                        check_vma=False,
+                                    )
+                                ),
+                                (xs, ws, ss, ts, sds),
                                 ((b, 1), (b, 1)),
                             ),
                             (
@@ -412,6 +441,114 @@ class TestMuseFp8LmHead(unittest.TestCase):
                             self.assertEqual(
                                 tuple(a.shape for a in exp.out_avals), out_shapes
                             )
+
+    def test_w20_argmax_and_gumbel_tail512_vreg_carry_on_wait(self):
+        import functools
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+        from sglang_tpu.kernels import fp8_lm_head_fused as lmh
+
+        devs = list(jax.devices())
+        if len(devs) < 8:
+            self.skipTest("Requires >=8 JAX CPU devices")
+        tp = 8
+        mesh = Mesh(np.array(devs[:tp]), ("model",))
+        ip_on_wait = pltpu.InterpretParams(
+            dma_execution_mode="on_wait", detect_races=True, uninitialized_memory="nan"
+        )
+        rng = np.random.default_rng(20261128)
+        h, v_loc, vp = 128, 3200, 3584  # 3 * 1024 + 512 (has_tail_512=True)
+        v_org = tp * v_loc - 71  # Exercise partial trailing valid mask on rank 7.
+        w_np = rng.normal(0.0, 0.25, (h, tp * vp)).astype(np.float32)
+        sc_np = (np.abs(rng.normal(0.0, 0.05, (1, tp * vp))) + 1e-3).astype(np.float32)
+        w_f8 = jax.device_put(jnp.asarray(w_np, dtype=jnp.float8_e4m3fn), NamedSharding(mesh, P(None, "model")))
+        sc_j = jax.device_put(jnp.asarray(sc_np, dtype=jnp.float32), NamedSharding(mesh, P(None, "model")))
+        seed_j = jax.device_put(
+            jnp.asarray(rng.uniform(0.1, 0.9, (1, 128)).astype(np.float32)), NamedSharding(mesh, P())
+        )
+
+        # Verify InterpretParams on_wait + detect_races + tail512 (B=16 tb_seq & B=64 use_vreg_carry).
+        orig_pallas_call = pl.pallas_call
+        try:
+            pl.pallas_call = functools.partial(orig_pallas_call, interpret=ip_on_wait)
+            for b in (16, 64):
+                x_np = rng.normal(0.0, 0.5, (b, h)).astype(np.float32)
+                x_j = jax.device_put(jnp.asarray(x_np, dtype=jnp.bfloat16), NamedSharding(mesh, P()))
+
+                # Exact NumPy reference on quantized activations/weights.
+                x_bf = np.asarray(x_j.astype(jnp.float32))
+                w_f32 = np.asarray(w_f8.astype(jnp.float32))
+                logits = (x_bf @ w_f32) * sc_np * 0.5
+                valid = np.zeros(tp * vp, dtype=bool)
+                for r in range(tp):
+                    cnt = max(0, min(v_loc, v_org - r * v_loc))
+                    valid[r * vp : r * vp + cnt] = True
+                logits[:, ~valid] = -np.inf
+                ref_pos = np.argmax(logits, axis=1)
+                ref_id = (ref_pos // vp) * v_loc + (ref_pos % vp)
+                ref_val = logits[np.arange(b), ref_pos]
+
+                av, ai = jax.jit(
+                    jax.shard_map(
+                        lambda x_, w_, s_: lmh.fp8_lm_head_argmax_jax(
+                            x_, w_, s_, world_size=tp, local_width=v_loc,
+                            org_vocab_size=v_org, global_vocab_size=v_org,
+                            org_vocab_padded_count=v_loc, logit_scale=0.5, tn=1024,
+                        ),
+                        mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model")),
+                        out_specs=(P(), P()), check_vma=False,
+                    )
+                )(x_j, w_f8, sc_j)
+                np.testing.assert_array_equal(np.asarray(ai).reshape(-1), ref_id)
+                np.testing.assert_allclose(np.asarray(av).reshape(-1), ref_val, rtol=1e-5, atol=1e-5)
+
+                # Gumbel T=0 matches argmax bit-for-bit; T>0 matches tn=512 reference bit-for-bit!
+                t_zero = jax.device_put(jnp.zeros((b,), dtype=jnp.float32), NamedSharding(mesh, P()))
+                gv0, gi0 = jax.jit(
+                    jax.shard_map(
+                        lambda x_, w_, s_, t_, sd_: lmh.fp8_lm_head_gumbel_max_jax(
+                            x_, w_, s_, t_, sd_, world_size=tp, local_width=v_loc,
+                            org_vocab_size=v_org, global_vocab_size=v_org,
+                            org_vocab_padded_count=v_loc, logit_scale=0.5, tn=1024,
+                        ),
+                        mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model"), P(), P()),
+                        out_specs=(P(), P()), check_vma=False,
+                    )
+                )(x_j, w_f8, sc_j, t_zero, seed_j)
+                np.testing.assert_array_equal(np.asarray(gi0), np.asarray(ai))
+                np.testing.assert_array_equal(np.asarray(gv0), np.asarray(av))
+
+                t_pos = jax.device_put(jnp.full((b,), 0.8, dtype=jnp.float32), NamedSharding(mesh, P()))
+                gv_512, gi_512 = jax.jit(
+                    jax.shard_map(
+                        lambda x_, w_, s_, t_, sd_: lmh.fp8_lm_head_gumbel_max_jax(
+                            x_, w_, s_, t_, sd_, world_size=tp, local_width=v_loc,
+                            org_vocab_size=v_org, global_vocab_size=v_org,
+                            org_vocab_padded_count=v_loc, logit_scale=0.5, tn=512,
+                        ),
+                        mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model"), P(), P()),
+                        out_specs=(P(), P()), check_vma=False,
+                    )
+                )(x_j, w_f8, sc_j, t_pos, seed_j)
+                gv_1024, gi_1024 = jax.jit(
+                    jax.shard_map(
+                        lambda x_, w_, s_, t_, sd_: lmh.fp8_lm_head_gumbel_max_jax(
+                            x_, w_, s_, t_, sd_, world_size=tp, local_width=v_loc,
+                            org_vocab_size=v_org, global_vocab_size=v_org,
+                            org_vocab_padded_count=v_loc, logit_scale=0.5, tn=1024,
+                        ),
+                        mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model"), P(), P()),
+                        out_specs=(P(), P()), check_vma=False,
+                    )
+                )(x_j, w_f8, sc_j, t_pos, seed_j)
+                np.testing.assert_array_equal(np.asarray(gi_1024), np.asarray(gi_512))
+                np.testing.assert_array_equal(np.asarray(gv_1024), np.asarray(gv_512))
+        finally:
+            pl.pallas_call = orig_pallas_call
 
 
 if __name__ == "__main__":
