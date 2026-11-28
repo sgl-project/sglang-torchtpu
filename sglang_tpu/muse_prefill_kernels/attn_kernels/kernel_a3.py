@@ -1050,9 +1050,11 @@ def pallas_gate_static_fp8_quant(
         # `sub_r <= 128`, so keep `tm_eff <= 1024` DMAs instead of clamping to 128.
         tm_cap = 128 if is_rpa_packed else (1024 if k_local <= 1024 else 512)
         tm_eff = min(tm_eff, tm_cap)
+    else:
+        tm_cap = tm_eff
     if t_len % tm_eff != 0:
         for cand_tm in (1024, 512, 256, 128, 64):
-            if cand_tm <= t_len and t_len % cand_tm == 0:
+            if cand_tm <= tm_cap and cand_tm <= t_len and t_len % cand_tm == 0:
                 tm_eff = cand_tm
                 break
 

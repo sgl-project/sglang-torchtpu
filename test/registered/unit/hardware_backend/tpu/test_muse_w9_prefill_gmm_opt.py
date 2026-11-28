@@ -4075,8 +4075,8 @@ def test_w19_kernel_b2_subn_kernel_d_subn2048_and_smem_skew_margin():
                     jax.ShapeDtypeStruct((8192,), jnp.float32),
                 ).mlir_module()
 
-            assert "_sn2048_fp8q512" in _exp_d(256)
-            assert "_sn2048" not in _exp_d(512)
+            assert "_sn256_fp8q512" in _exp_d(256)
+            assert "_sn256_fp8q512" in _exp_d(512)
 
 def test_w19_w31_kernel_d_inreg_fp8_and_gmm_bf16_act_t1() -> None:
     """Verify w31 kernel_d in-VREG blk-512 FP8, bf16_act+pnw bit-exact parity, and TPU7x AOT IMEM."""
@@ -4700,6 +4700,275 @@ def test_w19_w31_kernel_d_inreg_fp8_and_gmm_bf16_act_t1() -> None:
                     )
                     assert 0 < imem_g <= 3_385_344, (
                         f"w31 IMEM over budget: {topo_name} M={m_tok} imem={imem_g}"
+                    )
+        finally:
+            jax.clear_caches()
+
+
+def test_w21_w32_kernel_d_sub256_parity_and_aot() -> None:
+    """Verify w32 kernel_d t64_sub_n=256 zero-spill Phase 2 parity and TPU7x AOT IMEM."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax import export
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import kernel_d
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    eager_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    real_pallas_call = pl.pallas_call
+
+    def _interp_call(*args, **kwargs):
+        kwargs.setdefault("interpret", eager_interp)
+        return real_pallas_call(*args, **kwargs)
+
+    rng = np.random.default_rng(20261306)
+    with (
+        patch(
+            "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+            return_value="TPU v7",
+        ),
+        tpu_info_for_cpu_export(),
+        jax.default_device(jax.devices("cpu")[0]),
+    ):
+        try:
+            with (
+                patch.object(kernel_d.pl, "pallas_call", _interp_call),
+                patch.object(tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_OPT, "get", return_value=7),
+                patch.object(
+                    tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE,
+                    "get",
+                    return_value=True,
+                ),
+                patch.object(
+                    tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_T128_FAST,
+                    "get",
+                    return_value=True,
+                ),
+                patch.object(
+                    tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP,
+                    "get",
+                    return_value=True,
+                ),
+                patch.object(
+                    tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL,
+                    "get",
+                    return_value=512,
+                ),
+            ):
+                for cs_val in (128, 256):
+                    ob = jnp.array(
+                        (rng.standard_normal((cs_val * 8, 32, 128)) * 0.25).astype(
+                            np.float32
+                        )
+                    ).astype(jnp.float8_e4m3fn)
+                    ip = jnp.array(
+                        rng.integers(0, cs_val * 8, size=(cs_val, 8), dtype=np.int32)
+                    )
+                    tw = jnp.array(
+                        rng.uniform(0.05, 0.25, size=(cs_val, 8)).astype(np.float32)
+                    ).astype(jnp.bfloat16)
+                    sm = jnp.array(
+                        rng.standard_normal((cs_val, 8192)).astype(np.float32)
+                    )
+                    wu = jnp.array(
+                        (rng.standard_normal((4096, 8192)) * 0.3).astype(np.float32)
+                    ).astype(jnp.float8_e4m3fn)
+                    vd = jnp.array(
+                        rng.uniform(0.5, 1.5, (8192,)).astype(np.float32)
+                    )
+                    ns_256, ni_256 = (
+                        kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                            ob,
+                            ip,
+                            tw,
+                            sm,
+                            wu,
+                            vd,
+                            vd,
+                            vd,
+                            vd,
+                            vd,
+                            tok_tile=128,
+                            fp8_unpool=True,
+                            fp8_unpool_qbs=512,
+                            emit_static_fp8_attn_in=True,
+                            salu_overlap=True,
+                            scrub_mxu_nan=False,
+                        )
+                    )
+                    ns_2048, ni_2048 = (
+                        kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                            ob,
+                            ip,
+                            tw,
+                            sm,
+                            wu,
+                            vd,
+                            vd,
+                            vd,
+                            vd,
+                            vd,
+                            tok_tile=128,
+                            t64_sub_n=2048,
+                            fp8_unpool=True,
+                            fp8_unpool_qbs=512,
+                            emit_static_fp8_attn_in=True,
+                            salu_overlap=True,
+                            scrub_mxu_nan=False,
+                        )
+                    )
+                    ns_256_arr = np.asarray(ns_256, np.float32)
+                    ns_2048_arr = np.asarray(ns_2048, np.float32)
+                    assert not np.any(np.isnan(ns_256_arr))
+                    assert np.mean(np.abs(ns_256_arr - ns_2048_arr)) < 1e-4
+                    np.testing.assert_allclose(
+                        ns_256_arr,
+                        ns_2048_arr,
+                        rtol=2e-2,
+                        atol=2e-2,
+                    )
+                    np.testing.assert_allclose(
+                        np.asarray(ni_256, np.float32),
+                        np.asarray(ni_2048, np.float32),
+                        rtol=0.15,
+                        atol=1e-3,
+                    )
+
+            with (
+                patch.object(tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_OPT, "get", return_value=7),
+                patch.object(
+                    tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE,
+                    "get",
+                    return_value=True,
+                ),
+                patch.object(
+                    tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_T128_FAST,
+                    "get",
+                    return_value=True,
+                ),
+                patch.object(
+                    tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP,
+                    "get",
+                    return_value=True,
+                ),
+                patch.object(
+                    tpu_envs.SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL,
+                    "get",
+                    return_value=512,
+                ),
+            ):
+                for cs_val in (128, 256, 512, 1024, 1536, 2048):
+                    mlir_d = export.export(
+                        jax.jit(
+                            lambda o, i, w, s, u, v: (
+                                kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                                    o,
+                                    i,
+                                    w,
+                                    s,
+                                    u,
+                                    v,
+                                    v,
+                                    v,
+                                    v,
+                                    v,
+                                    tok_tile=128,
+                                    fp8_unpool=True,
+                                    fp8_unpool_qbs=512,
+                                    emit_static_fp8_attn_in=True,
+                                    salu_overlap=True,
+                                    scrub_mxu_nan=False,
+                                )
+                            )
+                        ),
+                        platforms=("tpu",),
+                    )(
+                        jax.ShapeDtypeStruct(
+                            (cs_val * 8, 32, 128), jnp.float8_e4m3fn
+                        ),
+                        jax.ShapeDtypeStruct((cs_val, 8), jnp.int32),
+                        jax.ShapeDtypeStruct((cs_val, 8), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((cs_val, 8192), jnp.float32),
+                        jax.ShapeDtypeStruct((4096, 8192), jnp.float8_e4m3fn),
+                        jax.ShapeDtypeStruct((8192,), jnp.float32),
+                    ).mlir_module()
+                    assert "_sn256_fp8q512" in mlir_d, (
+                        f"Expected _sn256_fp8q512 for cs={cs_val}"
+                    )
+
+                for topo_name, cs_val, cap in (
+                    ("tpu7x=2x2x1", 1024, 1_860_000),
+                    ("tpu7x=2x2x2", 1536, 2_000_000),
+                ):
+                    jax.clear_caches()
+                    topo_d = topologies.get_topology_desc(
+                        platform="tpu", topology_name=topo_name
+                    )
+                    mesh_d = Mesh(np.array(topo_d.devices), ("model",))
+                    sh_dr = NamedSharding(mesh_d, P())
+                    sd = jax.ShapeDtypeStruct
+                    comp_d = (
+                        jax.jit(
+                            jax.shard_map(
+                                lambda o, ip, tw, sm, wu, v: (
+                                    kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                                        o,
+                                        ip,
+                                        tw,
+                                        sm,
+                                        wu,
+                                        v,
+                                        v,
+                                        v,
+                                        v,
+                                        v,
+                                        tok_tile=128,
+                                        fp8_unpool=True,
+                                        fp8_unpool_qbs=512,
+                                        emit_static_fp8_attn_in=True,
+                                        salu_overlap=True,
+                                        scrub_mxu_nan=False,
+                                    )
+                                ),
+                                mesh=mesh_d,
+                                in_specs=(P(),) * 6,
+                                out_specs=(P(), P()),
+                                check_vma=False,
+                            )
+                        )
+                        .trace(
+                            sd(
+                                (cs_val * 8, 32, 128),
+                                jnp.float8_e4m3fn,
+                                sharding=sh_dr,
+                            ),
+                            sd((cs_val, 8), jnp.int32, sharding=sh_dr),
+                            sd((cs_val, 8), jnp.bfloat16, sharding=sh_dr),
+                            sd((cs_val, 8192), jnp.float32, sharding=sh_dr),
+                            sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_dr),
+                            sd((8192,), jnp.float32, sharding=sh_dr),
+                        )
+                        .lower()
+                        .compile()
+                    )
+                    imem_d = int(
+                        getattr(
+                            comp_d.memory_analysis(),
+                            "generated_code_size_in_bytes",
+                            -1,
+                        )
+                    )
+                    assert 0 < imem_d <= cap, (
+                        f"w32 kernel_d {topo_name} cs={cs_val} imem={imem_d} > {cap}"
                     )
         finally:
             jax.clear_caches()

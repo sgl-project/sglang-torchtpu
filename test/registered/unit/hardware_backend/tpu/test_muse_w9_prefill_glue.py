@@ -4407,3 +4407,121 @@ def test_w20_a3_zero_spill_prologue_tm1024_keeps_sub128_vreg_tiling():
                 jax.ShapeDtypeStruct((8192, 1024), jnp.bfloat16),
             ).lower(lowering_platforms=("tpu",))
         assert seen_rpa_tm == [(1, 128, 8, 2, 128)]
+
+
+def test_w20_cand_tm_bound_and_xor0_lax1_agd():
+    """Verify #5969 cand_tm <= tm_cap bound on non-divisor packed A3 prologue and
+    that XOR1_AG_CHUNK=-1 + CCS_FUSE_AG_A1=1 keeps ag_chunk on XOR1 XY-torus while
+    a1_chunk_agd uses SparseCore lax.all_gather so AG overlaps behind A1.
+    """
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.sharding import Mesh
+
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a3
+
+    if len(jax.devices("cpu")) < 8:
+        pytest.skip("Requires >=8 CPU devices")
+
+    seen_rpa_tm: list[tuple[int, ...]] = []
+    orig_pc = pl.pallas_call
+
+    def _cap_rpa(*args, **kwargs):
+        seen_rpa_tm.append(kwargs["in_specs"][0].block_shape)
+        return orig_pc(*args, **kwargs)
+
+    with (
+        mock.patch.object(
+            tpu_envs.SGLANG_TPU_MUSE_KERNEL_A3_ZERO_SPILL_PROLOGUE, "get", return_value=True
+        ),
+        mock.patch.object(pl, "pallas_call", side_effect=_cap_rpa),
+    ):
+        jax.jit(
+            lambda a, g: kernel_a3.pallas_gate_static_fp8_quant(
+                a, g, tm=1024, head_norm_eps=1e-5, rpa_packed_out=True
+            )
+        ).trace(
+            jax.ShapeDtypeStruct((1, 384, 8, 2, 128), jnp.bfloat16),
+            jax.ShapeDtypeStruct((384, 1024), jnp.bfloat16),
+        ).lower(lowering_platforms=("tpu",))
+    assert seen_rpa_tm == [(1, 128, 8, 2, 128)]
+
+    topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+    mesh8 = Mesh(np.array(topo8.devices).reshape(8), ("model",))
+
+    def _get_ops(env_dict, ccs_fag: int):
+        integration._ops.cache_clear()
+        with (
+            mock.patch.dict(os.environ, env_dict),
+            mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh8),
+            mock.patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            return integration._ops(
+                16,
+                1,
+                "v6",
+                "v16",
+                True,
+                1e-5,
+                a1_rpa_layout=True,
+                causal_chunk_stream=True,
+                ccs_fuse_ag_a1=ccs_fag,
+            )
+
+    from sglang_tpu.kernels import xor1_bridge_all_gather as xor1_mod
+
+    xor1_calls: list[int] = []
+    lax_calls: list[int] = []
+    orig_xor1 = xor1_mod.xor1_bridge_all_gather
+    orig_lax_ag = jax.lax.all_gather
+
+    def _spy_xor1(*args, **kwargs):
+        xor1_calls.append(1)
+        return orig_xor1(*args, **kwargs)
+
+    def _spy_lax_ag(*args, **kwargs):
+        lax_calls.append(1)
+        return orig_lax_ag(*args, **kwargs)
+
+    with (
+        mock.patch.object(xor1_mod, "xor1_bridge_all_gather", side_effect=_spy_xor1),
+        mock.patch.object(jax.lax, "all_gather", side_effect=_spy_lax_ag),
+    ):
+        ops_mix = _get_ops({"SGLANG_TPU_MUSE_KERNEL_XOR1_AG_CHUNK": "-1"}, 1)
+        with (
+            tpu_info_for_cpu_export(),
+            jax._src.config.export_ignore_forward_compatibility(True),
+        ):
+            ag_exp = ops_mix.ag_chunk._init_fn.exported(
+                jax.ShapeDtypeStruct((8 * 1024, 4096), jnp.float8_e4m3fn)
+            )
+            agd_exp = ops_mix.a1_chunk_agd._init_fn.exported(
+                jax.ShapeDtypeStruct((8 * 8, 1024, 4096), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((8 * 2048, 4096), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((8 * 4096, 2176), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((8 * 1, 2176), jnp.float32),
+                jax.ShapeDtypeStruct((8 * 8 * 1024, 128), jnp.bfloat16),
+                jax.ShapeDtypeStruct((8 * 8 * 1024, 128), jnp.bfloat16),
+            )
+    assert "_xagca" in ops_mix.ag_chunk._name
+    assert ops_mix.a1_chunk_agd is not None
+    assert "_xag" not in ops_mix.a1_chunk_agd._name
+    assert len(xor1_calls) == 1
+    assert len(lax_calls) == 1
+    assert "stablehlo.all_gather" not in str(ag_exp.mlir_module())
+    assert "stablehlo.all_gather" in str(agd_exp.mlir_module())
+
+    ops_fag2 = _get_ops({"SGLANG_TPU_MUSE_KERNEL_XOR1_AG_CHUNK": "-1"}, 2)
+    assert ops_fag2.a1_chunk_agd is not None
+    assert "_xagccs" in ops_fag2.a1_chunk_agd._name
+
+    ops_x3 = _get_ops({"SGLANG_TPU_MUSE_KERNEL_XOR1_AG_CHUNK": "3"}, 1)
+    assert ops_x3.a1_chunk_agd is not None
+    assert "_xag3" in ops_x3.a1_chunk_agd._name
