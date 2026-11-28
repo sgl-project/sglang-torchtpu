@@ -6266,6 +6266,7 @@ def _run_chip_b1_vmem_core(
     skip_barrier_wait: bool = False,
     skip_stream_load: bool = False,
     skip_stream_store: bool = False,
+    prestarted_wo_dma: bool = False,
     early_router_and_log_ag: bool = False,
     during_ag_exp_ici_fn=None,
     during_ag_exp_d2d2_fn=None,
@@ -6334,12 +6335,13 @@ def _run_chip_b1_vmem_core(
 
     if not skip_barrier_signal:
         _signal_barrier(me, world_size)
-    pltpu.make_async_copy(
-        wo_hbm.at[:, pl.ds(other_c0, half)], wo_buf.at[0], wo_sem.at[0]
-    ).start()
-    pltpu.make_async_copy(
-        wo_hbm.at[:, pl.ds(own_c0, half)], wo_buf.at[1], wo_sem.at[1]
-    ).start()
+    if not prestarted_wo_dma:
+        pltpu.make_async_copy(
+            wo_hbm.at[:, pl.ds(other_c0, half)], wo_buf.at[0], wo_sem.at[0]
+        ).start()
+        pltpu.make_async_copy(
+            wo_hbm.at[:, pl.ds(own_c0, half)], wo_buf.at[1], wo_sem.at[1]
+        ).start()
     if not skip_stream_load:
         pltpu.make_async_copy(stream_chip_hbm, s_buf, s_in_sem.at[0]).start()
     pltpu.make_async_copy(w_pre_pair_hbm, w_pre_pair_buf, w_pre_sem.at[0]).start()

@@ -1175,7 +1175,7 @@ def _fp8_lm_head_fused_topk64_kernel(
         _process_tile(
             jnp.int32(1),
             1,
-            has_next_prefetch=(n_full_tiles > 3 or (n_full_tiles == 2 and has_tail_512)),
+            has_next_prefetch=(n_full_tiles > 3 or (n_full_tiles == 3 and has_tail_512)),
         )
     elif n_pairs > 1:
         def _pair_body(p, _):

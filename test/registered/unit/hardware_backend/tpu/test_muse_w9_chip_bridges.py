@@ -5636,3 +5636,175 @@ def test_w19_embed_norm_hc_and_topk64_pack_fold_on_wait_and_aot():
         hlo = cm.as_text()
         assert ("_pf" in hlo) == exp_pf
         assert ("_xbf" in hlo) == exp_xbf
+
+
+def test_w20_prestarted_wo_dma_and_vp3584_tail512_on_wait():
+    """Verify Wave-20 prestarted_wo_dma on _run_chip_b1_vmem_core/_run_rep_b1_vmem_core and vp=3584 tail-512."""
+    import inspect
+    import jax
+
+    if len(jax.devices("cpu")) < 8:
+        pytest.skip("Requires XLA_FLAGS=--xla_force_host_platform_device_count=8")
+
+    import jax.numpy as jnp
+    from jax import lax
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.kernels import decode_collective_bridges as w7
+    from sglang_tpu.kernels import decode_collective_bridges_w8 as w8
+    from sglang_tpu.kernels import fp8_lm_head_fused as lmf
+
+    for fn in (w8._run_chip_b1_vmem_core, w7._run_rep_b1_vmem_core):
+        p = inspect.signature(fn).parameters.get("prestarted_wo_dma")
+        assert p is not None and p.default is False
+
+    ip_on_wait = pltpu.InterpretParams(
+        dma_execution_mode="on_wait",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    devs8 = jax.devices("cpu")[:8]
+    mesh8 = Mesh(np.array(devs8), ("model",))
+    rng = np.random.default_rng(20261206)
+
+    # 1. vp=3584 (n_pairs==1, n_full_tiles==3, has_tail_512) under on_wait + detect_races=True + nan.
+    orig_pc = pl.pallas_call
+    v_loc, vp = 3200, 3584
+    x_u = jax.device_put(jnp.asarray(rng.standard_normal((16, 128)) * 0.25, jnp.bfloat16), NamedSharding(mesh8, P()))
+    w_u = jax.device_put(jnp.asarray(rng.standard_normal((128, 8 * vp)) * 0.2, jnp.float8_e4m3fn), NamedSharding(mesh8, P(None, "model")))
+    s_u = jax.device_put(jnp.asarray(np.abs(rng.standard_normal((1, 8 * vp))) * 0.03 + 1e-3, jnp.float32), NamedSharding(mesh8, P(None, "model")))
+    with mock.patch.object(pl, "pallas_call", lambda *a, **kw: orig_pc(*a, **{**kw, "interpret": ip_on_wait})):
+        v_pf, i_pf = jax.jit(
+            jax.shard_map(
+                lambda x0, w0, s0: lmf.fp8_lm_head_fused_topk64_jax(
+                    x0, w0, s0, world_size=8, local_width=v_loc,
+                    org_vocab_size=8 * v_loc, global_vocab_size=8 * v_loc,
+                    org_vocab_padded_count=v_loc, k=64, tn=1024,
+                    exact_tie_break=True, use_xor_butterfly=False, use_pack_fold=True,
+                ),
+                mesh=mesh8, in_specs=(P(), P(None, "model"), P(None, "model")), out_specs=(P(), P()),
+                check_vma=False,
+            )
+        )(x_u, w_u, s_u)
+    w_f32 = np.asarray(w_u, np.float32).reshape(128, 8, vp)[:, :, :v_loc].reshape(128, 8 * v_loc)
+    s_f32 = np.asarray(s_u, np.float32).reshape(1, 8, vp)[:, :, :v_loc].reshape(1, 8 * v_loc)
+    logits_ref = (np.asarray(x_u, np.float32) @ w_f32) * s_f32
+    i_ref = np.stack([np.lexsort((np.arange(8 * v_loc), -logits_ref[r]))[:64] for r in range(16)], axis=0).astype(np.int32)
+    v_ref = np.take_along_axis(logits_ref, i_ref, axis=1).astype(np.float32)
+    np.testing.assert_allclose(np.asarray(v_pf), v_ref, rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(np.asarray(i_pf), i_ref)
+
+    # 2. _run_chip_b1_vmem_core(prestarted_wo_dma=True) parity vs attn_to_moe_chip_sharded_bridge_jax.
+    B, H, H_PRE, r_pair = 32, 1024, 512, 8
+    pre_c, half = H_PRE // 2, H // 2
+    st_in = (rng.standard_normal((B, H)) * 0.3).astype(np.float32)
+    st_stk = jnp.asarray(np.concatenate([st_in[(r >> 1) * r_pair : ((r >> 1) + 1) * r_pair] for r in range(8)], axis=0))
+    ga = jnp.asarray((rng.standard_normal((B, H)) * 0.25).astype(np.float32), jnp.bfloat16)
+    wo = jnp.asarray((rng.standard_normal((H, H)) * 0.04).astype(np.float32), jnp.float8_e4m3fn)
+    swo = jnp.asarray((np.abs(rng.standard_normal((H,))) * 0.02 + 1e-3).astype(np.float32))
+    paa = jnp.full((H,), 0.91, jnp.float32)
+    pab = jnp.full((H,), 0.87, jnp.float32)
+    pfg = jnp.full((H,), 1.04, jnp.float32)
+    peg = jnp.full((H_PRE,), 0.96, jnp.float32)
+    wpre_b = (rng.standard_normal((H, H_PRE)) * 0.04).astype(np.float32)
+    spre_b = (np.abs(rng.standard_normal((H_PRE,))) * 0.02 + 1e-3).astype(np.float32)
+    wpre = jnp.asarray(np.concatenate([wpre_b[:, :pre_c] if (r & 1) == 0 else wpre_b[:, pre_c:] for r in range(8)], axis=1), jnp.float8_e4m3fn)
+    spre = jnp.asarray(np.concatenate([spre_b[:pre_c] if (r & 1) == 0 else spre_b[pre_c:] for r in range(8)], axis=0))
+    wrt = jnp.asarray((rng.standard_normal((H, 256)) * 0.03).astype(np.float32), jnp.bfloat16)
+
+    ref_o = jax.jit(jax.shard_map(
+        lambda *a: w8.attn_to_moe_chip_sharded_bridge_jax(
+            *a, world_size=8, router_multiplier=0.5, interpret=ip_on_wait,
+        ),
+        mesh=mesh8,
+        in_specs=(P("model", None), P(None, "model"), P("model", None), P(), P(), P(), P(), P(None, "model"), P("model"), P(), P()),
+        out_specs=(P("model", None), P(), P()),
+        check_vma=False,
+    ))(st_stk, ga, wo, swo, paa, pab, pfg, wpre, spre, wrt, peg)
+
+    vmem, hbm, sem = pltpu.VMEM, pltpu.HBM, pltpu.SemaphoreType.DMA
+    v_sp, h_sp = pl.BlockSpec(memory_space=vmem), pl.BlockSpec(memory_space=hbm)
+
+    def _pre_b1_kernel(*refs):
+        (
+            st_hbm, g_ref, wo_hbm, swo_ref, pa_a_ref, pa_b_ref, gpre_ref,
+            wpre_hbm, spre_ref, wrt_ref, gexp_ref, out_st_hbm, out_lg_ref, out_ex_ref,
+            wo_buf, w_pre_buf, w_rt_buf, s_buf, send_half, mate_recv, own_half,
+            rs1_a, rs1_b, rs2_a, rs2_b, my_pair_bf16, recv_pair_bf16,
+            sq_pa, ffn_pair, router_pair, pre_my, pre_mate, sq_pre, exp_3d,
+            wo_sem, w_pre_sem, w_rt_sem, s_in_sem, s_out_sem,
+            c1a_s, c1a_r, rs1_s, rs1_r, rs2_s, rs2_r, rs3_s, rs3_r,
+            c1c_s, c1c_r, pre_s, pre_r, age_s, age_r, d2d2_s, d2d2_r, log_s, log_r,
+        ) = refs
+        me = lax.axis_index("model").astype(jnp.int32)
+        side = me & jnp.int32(1)
+        other_side = jnp.int32(1) - side
+        own_c0 = pl.multiple_of(side * half, 128)
+        other_c0 = pl.multiple_of(other_side * half, 128)
+        pltpu.make_async_copy(wo_hbm.at[:, pl.ds(other_c0, half)], wo_buf.at[0], wo_sem.at[0]).start()
+        pltpu.make_async_copy(wo_hbm.at[:, pl.ds(own_c0, half)], wo_buf.at[1], wo_sem.at[1]).start()
+        w8._run_chip_b1_vmem_core(
+            st_hbm, g_ref, wo_hbm, swo_ref, pa_a_ref, pa_b_ref, gpre_ref,
+            wpre_hbm, spre_ref, wrt_ref, gexp_ref, out_st_hbm, out_lg_ref, out_ex_ref,
+            wo_buf, w_pre_buf, w_rt_buf, s_buf, send_half, mate_recv, own_half,
+            rs1_a, rs1_b, rs2_a, rs2_b, my_pair_bf16, recv_pair_bf16,
+            sq_pa, ffn_pair, router_pair, pre_my, pre_mate, sq_pre, exp_3d,
+            wo_sem, w_pre_sem, w_rt_sem, s_in_sem, s_out_sem,
+            c1a_s, c1a_r, rs1_s, rs1_r, rs2_s, rs2_r, rs3_s, rs3_r,
+            c1c_s, c1c_r, pre_s, pre_r, age_s, age_r, d2d2_s, d2d2_r, log_s, log_r,
+            world_size=8, pa_eps=1e-8, pre_ff_eps=1e-5, pre_ff_scale_input=False,
+            router_multiplier=0.5, pre_exp_eps=1e-5, pre_exp_scale_input=False,
+            prestarted_wo_dma=True,
+        )
+
+    pre_o = jax.jit(jax.shard_map(
+        lambda st_a, ga_a, wo_a, swo_a, paa_a, pab_a, pfg_a, wp_a, sp_a, wr_a, pe_a: pl.pallas_call(
+            _pre_b1_kernel,
+            out_shape=(
+                jax.ShapeDtypeStruct((r_pair, H), jnp.float32),
+                jax.ShapeDtypeStruct((B, 256), jnp.float32),
+                jax.ShapeDtypeStruct((B, H_PRE), jnp.bfloat16),
+            ),
+            in_specs=[h_sp, v_sp, h_sp, v_sp, v_sp, v_sp, v_sp, h_sp, v_sp, h_sp, v_sp],
+            out_specs=(h_sp, v_sp, v_sp),
+            scratch_shapes=[
+                vmem((2, H // 8, half), jnp.float8_e4m3fn),
+                vmem((H, pre_c), jnp.float8_e4m3fn),
+                vmem((H, 256), jnp.bfloat16),
+                vmem((r_pair, H), jnp.float32),
+                vmem((B, half), jnp.bfloat16),
+                vmem((B, half), jnp.bfloat16),
+                vmem((B, half), jnp.bfloat16),
+                vmem((8, 128), jnp.bfloat16),
+                vmem((r_pair * 2, half), jnp.bfloat16),
+                vmem((r_pair, half), jnp.bfloat16),
+                vmem((r_pair, half), jnp.bfloat16),
+                vmem((r_pair, half), jnp.bfloat16),
+                vmem((r_pair, half), jnp.bfloat16),
+                vmem((r_pair, 128), jnp.float32),
+                vmem((r_pair, H), jnp.bfloat16),
+                vmem((8, 128), jnp.float32),
+                vmem((r_pair, pre_c), jnp.bfloat16),
+                vmem((r_pair, pre_c), jnp.bfloat16),
+                vmem((r_pair, 128), jnp.float32),
+                vmem((4, 8, H_PRE), jnp.bfloat16),
+                sem((2,)), sem((1,)), sem((1,)), sem((1,)), sem((1,)),
+                sem((1,)), sem((1,)), sem((1,)), sem((1,)), sem((1,)), sem((1,)), sem((1,)), sem((1,)),
+                sem((1,)), sem((1,)), sem((1,)), sem((1,)), sem((3,)), sem((3,)), sem((1,)), sem((1,)), sem((3,)), sem((3,)),
+            ],
+            compiler_params=pltpu.CompilerParams(
+                vmem_limit_bytes=60 * 1024**2, collective_id=9920, disable_bounds_checks=True
+            ),
+            interpret=ip_on_wait,
+        )(
+            st_a, ga_a, wo_a, swo_a.reshape(1, H), paa_a.reshape(1, H), pab_a.reshape(1, H), pfg_a.reshape(1, H),
+            wp_a, sp_a.reshape(1, pre_c), wr_a, pe_a.reshape(1, H_PRE),
+        ),
+        mesh=mesh8,
+        in_specs=(P("model", None), P(None, "model"), P("model", None), P(), P(), P(), P(), P(None, "model"), P("model"), P(), P()),
+        out_specs=(P("model", None), P(), P()),
+        check_vma=False,
+    ))(st_stk, ga, wo, swo, paa, pab, pfg, wpre, spre, wrt, peg)
+    for got, exp in zip(pre_o, ref_o):
+        np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(exp, np.float32), rtol=0, atol=0)
