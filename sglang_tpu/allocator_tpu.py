@@ -30,6 +30,7 @@ The fix only affects the TPU subclass; the parent
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 
 from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
@@ -178,9 +179,21 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         # second release would let a later allocation hand it to two owners.
         self.page_is_free = torch.ones(self.num_pages + 1, dtype=torch.bool)
         self.page_is_free[0] = False
+        self._page_is_free_tensor = self.page_is_free
+        self._page_is_free_np = self.page_is_free.numpy()
+
+    def _get_page_is_free_np(self) -> np.ndarray:
+        if getattr(self, "_page_is_free_tensor", None) is not self.page_is_free:
+            self._page_is_free_tensor = self.page_is_free
+            self._page_is_free_np = self.page_is_free.numpy()
+        return self._page_is_free_np
 
     def available_size(self):
-        return super().available_size() + self.held_pages.num_pages * self.page_size
+        return (
+            self.free_pages.numel()
+            + self.num_staged_pages
+            + self.held_pages.num_pages
+        ) * self.page_size
 
     def _ensure_free_pages(self, num_pages: int) -> bool:
         """Make ``free_pages`` hold at least ``num_pages``, taking held pages
@@ -190,9 +203,11 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             and not self.kv_free_fence.in_forward_write_target
         ):
             self.kv_free_fence.stats.non_forward_allocs += 1
-        if num_pages > len(self.free_pages):
+        n_free = self.free_pages.numel()
+        if num_pages > n_free:
             self.merge_and_sort_free()
-        short = num_pages - len(self.free_pages)
+            n_free = self.free_pages.numel()
+        short = num_pages - n_free
         if short <= 0:
             return True
         if short > self.held_pages.num_pages:
@@ -208,7 +223,7 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             # the forward that may still write these.
             self.kv_free_fence.wait_for_in_flight()
             self.merge_and_sort_free()
-        return num_pages <= len(self.free_pages)
+        return num_pages <= self.free_pages.numel()
 
     def alloc_pages_host(self, num_pages: int) -> Optional[torch.Tensor]:
         """Allocate ``num_pages`` page IDs on host without token expansion."""
@@ -403,8 +418,30 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         return out_indices.int()
 
     def _mark_handed_out(self, page_ids: torch.Tensor) -> None:
-        if page_ids.numel() == 0:
+        n = page_ids.numel()
+        if n == 0:
             return
+        if page_ids.device.type == "cpu" and self.page_is_free.device.type == "cpu":
+            free_np = self._get_page_is_free_np()
+            ids_np = page_ids.numpy()
+            if n == 1:
+                idx = int(ids_np[0])
+                if 0 <= idx < free_np.size:
+                    if not free_np[idx]:
+                        raise RuntimeError(
+                            "KV page allocator handed out pages that are not free: "
+                            f"{[idx]}"
+                        )
+                    free_np[idx] = False
+                    return
+            elif ids_np.min() >= 0 and ids_np.max() < free_np.size:
+                if not free_np[ids_np].all():
+                    raise RuntimeError(
+                        "KV page allocator handed out pages that are not free: "
+                        f"{ids_np[~free_np[ids_np]].tolist()}"
+                    )
+                free_np[ids_np] = False
+                return
         ids = page_ids.long()
         if not bool(self.page_is_free[ids].all()):
             raise RuntimeError(
@@ -414,8 +451,45 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         self.page_is_free[ids] = False
 
     def _mark_released(self, page_ids: torch.Tensor) -> None:
-        if page_ids.numel() == 0:
+        n = page_ids.numel()
+        if n == 0:
             return
+        if page_ids.device.type == "cpu" and self.page_is_free.device.type == "cpu":
+            free_np = self._get_page_is_free_np()
+            ids_np = page_ids.numpy()
+            if n == 1:
+                idx = int(ids_np[0])
+                if 0 <= idx < free_np.size:
+                    if free_np[idx]:
+                        raise RuntimeError(
+                            "KV page allocator released pages that are already free: "
+                            f"{[idx]}"
+                        )
+                    free_np[idx] = True
+                    return
+            elif ids_np.min() >= 0 and ids_np.max() < free_np.size:
+                already_free = free_np[ids_np]
+                if already_free.any():
+                    raise RuntimeError(
+                        "KV page allocator released pages that are already free: "
+                        f"{ids_np[already_free].tolist()}"
+                    )
+                if n <= 64:
+                    if len(set(ids_np.tolist())) != n:
+                        unique_ids, counts = np.unique(ids_np, return_counts=True)
+                        raise RuntimeError(
+                            "KV page allocator released pages twice in one call: "
+                            f"{unique_ids[counts > 1].tolist()}"
+                        )
+                else:
+                    unique_ids, counts = np.unique(ids_np, return_counts=True)
+                    if unique_ids.size != n:
+                        raise RuntimeError(
+                            "KV page allocator released pages twice in one call: "
+                            f"{unique_ids[counts > 1].tolist()}"
+                        )
+                free_np[ids_np] = True
+                return
         ids = page_ids.long()
         already_free = self.page_is_free[ids]
         if bool(already_free.any()):
@@ -423,9 +497,9 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
                 "KV page allocator released pages that are already free: "
                 f"{ids[already_free].tolist()}"
             )
-        if ids.numel() > 1:
+        if n > 1:
             unique_ids, counts = torch.unique(ids, return_counts=True)
-            if unique_ids.numel() != ids.numel():
+            if unique_ids.numel() != n:
                 raise RuntimeError(
                     "KV page allocator released pages twice in one call: "
                     f"{unique_ids[counts > 1].tolist()}"
@@ -475,6 +549,9 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         super().free_segment(free_index, start_pos=start_pos)
 
 
+_SWA_ALLOCATOR_CLS = None
+
+
 def host_return_allocators(allocator) -> list[TpuPagedTokenToKVPoolAllocator]:
     """TPU allocators behind ``allocator`` that can return host-resident indices.
 
@@ -482,11 +559,15 @@ def host_return_allocators(allocator) -> list[TpuPagedTokenToKVPoolAllocator]:
     allocator qualifies when both inner allocators are plain TPU allocators; its
     full-to-SWA mapping is host-resident on TPU.
     """
-    from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
-
     if isinstance(allocator, TpuPagedTokenToKVPoolAllocator):
         return [allocator]
-    if isinstance(allocator, SWATokenToKVPoolAllocator):
+    global _SWA_ALLOCATOR_CLS
+    if _SWA_ALLOCATOR_CLS is None:
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+
+        _SWA_ALLOCATOR_CLS = SWATokenToKVPoolAllocator
+
+    if isinstance(allocator, _SWA_ALLOCATOR_CLS):
         inner = [allocator.full_attn_allocator, allocator.swa_attn_allocator]
         if all(isinstance(a, TpuPagedTokenToKVPoolAllocator) for a in inner) and (
             allocator.full_to_swa_index_mapping.device.type == "cpu"

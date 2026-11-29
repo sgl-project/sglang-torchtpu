@@ -211,6 +211,7 @@ class RaidenKVManager(
     _read_state_meta: Optional[Callable[[Sequence[int]], bytes]] = None
     _write_state_meta: Optional[Callable[[Sequence[int]], bytes]] = None
     state_raiden_endpoint: Optional[str] = None
+    _saw_chunk_keys: bool = False
 
     def __init__(
         self,
@@ -295,6 +296,7 @@ class RaidenKVManager(
         # transfer after the whole prefill; decided from the KV layout when the
         # pool tensors are handed over.
         self.chunked_transfer = False
+        self._saw_chunk_keys = False
 
         # Completion sets, drained from raiden and keyed by str(room). Persist
         # until clear() so repeated poll() calls before the framework advances
@@ -1010,13 +1012,22 @@ class RaidenKVManager(
                 with self._state_lock:
                     for t in done_send:
                         rid = self._norm_req_id(t.req_id)
+                        if "#" in rid:
+                            self._saw_chunk_keys = True
                         self._completed_send.add(rid)
                         if t.completed_ns is not None:
                             self._send_done_at[rid] = t.completed_ns / 1e9
-                    self._completed_recv.update(
-                        self._norm_req_id(t.req_id) for t in done_recv
-                    )
-                    norm_failed = {self._norm_req_id(t.req_id) for t in failed}
+                    for t in done_recv:
+                        rid = self._norm_req_id(t.req_id)
+                        if "#" in rid:
+                            self._saw_chunk_keys = True
+                        self._completed_recv.add(rid)
+                    norm_failed = set()
+                    for t in failed:
+                        rid = self._norm_req_id(t.req_id)
+                        if "#" in rid:
+                            self._saw_chunk_keys = True
+                        norm_failed.add(rid)
                     superseded = self._superseded_sender_reads
                     real_failed = norm_failed - superseded
                     superseded -= norm_failed
@@ -1042,12 +1053,13 @@ class RaidenKVManager(
                     logger.debug(
                         "RaidenKVManager rank%d %s", self.attn_tp_rank, failure
                     )
-        with self._state_lock:
-            settled_stale = [e for e in self._stale_plans if e[2].is_ready()]
-            for entry in settled_stale:
-                self._stale_plans.remove(entry)
-        for uuid, _room, _fut in settled_stale:
-            self._unregister_plan(uuid)
+        if self._stale_plans:
+            with self._state_lock:
+                settled_stale = [e for e in self._stale_plans if e[2].is_ready()]
+                for entry in settled_stale:
+                    self._stale_plans.remove(entry)
+            for uuid, _room, _fut in settled_stale:
+                self._unregister_plan(uuid)
 
     def _record_native_failures_locked(
         self, failed: Iterable[SettledTransfer]
@@ -1547,13 +1559,13 @@ class RaidenKVManager(
                     room
                 ):
                     return False
-                reads = list(self._decode.chunk_reads.get(room, []))
-            return all(
-                rid in self._completed_recv for rid in reads
-            ) and self._side_reads_done(room, self._completed_recv)
-        return str(room) in self._completed_recv and self._side_reads_done(
-            room, self._completed_recv
-        )
+                done = self._completed_recv
+                reads = self._decode.chunk_reads.get(room)
+                if reads and not all(rid in done for rid in reads):
+                    return False
+                return self._side_reads_done(room, done)
+        done = self._completed_recv
+        return str(room) in done and self._side_reads_done(room, done)
 
     def is_failed(self, room: int) -> bool:
         """Whether any transfer of the room -- whole, sliding-window, state, or
@@ -1562,7 +1574,19 @@ class RaidenKVManager(
             return self._is_failed_locked(room)
 
     def _is_failed_locked(self, room: int) -> bool:
-        return any(self._is_room_transfer(key, room) for key in self._failed)
+        failed = self._failed
+        if not failed:
+            return False
+        s_room = str(room)
+        if (
+            s_room in failed
+            or self._swa_req_id(room) in failed
+            or self._state_req_id(room) in failed
+            or self._draft_req_id(room) in failed
+        ):
+            return True
+        chunk_prefix = f"{s_room}#"
+        return any(key.startswith(chunk_prefix) for key in failed)
 
     def room_has_active_io(self, room: int) -> bool:
         """Whether raiden still holds a transfer of the room: an unsettled
@@ -1607,12 +1631,43 @@ class RaidenKVManager(
     def _drop_room_state(
         self, room: int, *, clear_failure_record: bool = False
     ) -> None:
-        def belongs(key: str) -> bool:
-            return self._is_room_transfer(key, room)
+        room_str = str(room)
+        base_keys = (
+            room_str,
+            self._swa_req_id(room),
+            self._state_req_id(room),
+            self._draft_req_id(room),
+        )
+        chunk_prefix = f"{room_str}#"
+
+        def _matches_room(key: str) -> bool:
+            return key in base_keys or key.startswith(chunk_prefix)
 
         with self._state_lock:
-            if self._prefill is not None:
-                self._prefill.reshard_replied_at.pop(room, None)
+            prefill = self._prefill
+            decode = self._decode
+            if prefill is not None:
+                prefill.reshard_replied_at.pop(room, None)
+            reshard_plans = getattr(self, "_reshard_plans", None)
+            send_reads = getattr(self, "_send_reads", ())
+            decode_chunks = decode.chunk_reads.get(room) if decode is not None else None
+            may_have_chunks = (
+                getattr(self, "_saw_chunk_keys", False)
+                or self.dram_offload_channel is not None
+                or (
+                    prefill is not None
+                    and (room in prefill.chunk_seq or room in prefill.reshard_chunks)
+                )
+                or (
+                    decode is not None
+                    and (
+                        (decode_chunks is not None and any("#" in r for r in decode_chunks))
+                        or room in decode.reshard_chunk_sources
+                    )
+                )
+                or room in send_reads
+                or bool(reshard_plans)
+            )
             # A read raiden still holds keeps its admission, and a push it is
             # still delivering keeps its receiver plan, each with the
             # completion that will settle it, until the engine reports it.
@@ -1621,42 +1676,84 @@ class RaidenKVManager(
                 held.update(
                     k
                     for k in self.dram_offload_channel.pending_host_reads_locked()
-                    if belongs(k)
+                    if _matches_room(k)
                 )
-            if self._pulling is not None:
-                for key in self._pulling.rooms():
-                    if not belongs(key):
-                        continue
-                    if self._pull_settled_locked(key):
-                        self._pulling.release(key)
-                        continue
-                    self._pulling_cleared.add(key)
-                    held.add(key)
-                    held.update(self._paired_reads(key))
+            pulling = self._pulling
+            if pulling is not None:
+                if len(pulling):
+                    pull_candidates = (
+                        pulling.rooms()
+                        if may_have_chunks
+                        else [k for k in base_keys if k in pulling]
+                    )
+                    for key in pull_candidates:
+                        if may_have_chunks and not _matches_room(key):
+                            continue
+                        if self._pull_settled_locked(key):
+                            pulling.release(key)
+                            continue
+                        self._pulling_cleared.add(key)
+                        held.add(key)
+                        held.update(self._paired_reads(key))
                 # A read of the room still waiting for staging will not ask
                 # again; it must not hold the line for the other rooms.
-                waiting = self._pulling.waiting
-                if waiting is not None and belongs(waiting):
-                    self._pulling.forget(waiting)
+                waiting = pulling.waiting
+                if waiting is not None and (
+                    waiting in base_keys
+                    or (may_have_chunks and waiting.startswith(chunk_prefix))
+                ):
+                    pulling.forget(waiting)
             settled_plans = []
-            plans = (getattr(self, "_reshard_plans", None) or {}).pop(room, {})
+            plans = reshard_plans.pop(room, {}) if reshard_plans is not None else {}
             for req_id, uuid in plans.items():
                 if req_id in self._completed_recv or req_id in self._native_failed:
                     settled_plans.append(uuid)
                     continue
                 self._cleared_plans[req_id] = uuid
                 held.add(req_id)
-            self._completed_send.difference_update(
-                [k for k in self._completed_send if belongs(k)]
-            )
-            for key in [k for k in self._send_done_at if belongs(k)]:
-                del self._send_done_at[key]
+            if self._completed_send:
+                for k in base_keys:
+                    self._completed_send.discard(k)
+                if may_have_chunks and self._completed_send:
+                    self._completed_send.difference_update(
+                        [k for k in self._completed_send if k.startswith(chunk_prefix)]
+                    )
+            if self._send_done_at:
+                for k in base_keys:
+                    self._send_done_at.pop(k, None)
+                if may_have_chunks and self._send_done_at:
+                    for key in [
+                        k for k in self._send_done_at if k.startswith(chunk_prefix)
+                    ]:
+                        del self._send_done_at[key]
             for ids in (self._completed_recv, self._failed, self._native_failed):
-                ids.difference_update([k for k in ids if belongs(k) and k not in held])
-            announced = self._decode.announced_at if self._decode is not None else None
-            if announced is not None:
-                for key in [k for k in announced if belongs(k)]:
-                    del announced[key]
+                if not ids:
+                    continue
+                if held:
+                    for k in base_keys:
+                        if k not in held:
+                            ids.discard(k)
+                else:
+                    for k in base_keys:
+                        ids.discard(k)
+                if may_have_chunks and ids:
+                    ids.difference_update(
+                        [
+                            k
+                            for k in ids
+                            if k.startswith(chunk_prefix) and k not in held
+                        ]
+                    )
+            announced = decode.announced_at if decode is not None else None
+            if announced:
+                for k in base_keys:
+                    announced.pop(k, None)
+                if announced:
+                    stale_announced = [
+                        k for k in announced if k.startswith(chunk_prefix)
+                    ]
+                    for key in stale_announced:
+                        del announced[key]
             if self._prefill is not None:
                 for table in (
                     self._prefill.held_chunks,

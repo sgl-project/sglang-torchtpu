@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 import msgspec
 import torch
 
+from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.advance import (
@@ -35,7 +36,9 @@ from sglang.srt.mem_cache.kv.plan import (
 from sglang.srt.mem_cache.kv.requests import RowResets
 from sglang.srt.mem_cache.kv.state_storage import StateSlotsExhausted
 from sglang.srt.mem_cache.kv.storage import ResumeUnits, SubPoolUsage, window_tail_len
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_npu, is_tpu
+
+_is_tpu = is_tpu()
 
 # The static pools' one window pool: `BaseSWAKVPool.WINDOW_SUB_POOL`.
 _WINDOW = BaseSWAKVPool.WINDOW_SUB_POOL
@@ -220,7 +223,12 @@ class StaticKVStorage:
         request_window = pool.request_window if sub_pool == _WINDOW else None
         begin = token_start
         if sub_pool == _WINDOW:
-            begin = max(begin, token_boundary - self.retained_window_lengths()[_WINDOW])
+            win_len = (
+                self._window_retention[_WINDOW]
+                if self._window_retention is not None
+                else self.retained_window_lengths()[_WINDOW]
+            )
+            begin = max(begin, token_boundary - win_len)
         begin = begin // page_size * page_size
         if request_window is not None:
             units = torch.as_tensor(
@@ -229,24 +237,54 @@ class StaticKVStorage:
                 )
             )
         else:
-            tokens = self.requests.req_to_token[
-                req.kv.req_pool_idx, begin:token_boundary
-            ]
-            from sglang.srt.layers.cp.base import is_cp_sharded_padded
-
             if is_cp_sharded_padded():
                 from sglang.srt.layers.cp.utils import (
                     get_cp_sharded_padded_cache_transfer_indices,
                 )
 
+                tokens = self.requests.req_to_token[
+                    req.kv.req_pool_idx, begin:token_boundary
+                ]
                 # Rank-local storage: the transfer reads this rank's padded rows.
                 tokens = get_cp_sharded_padded_cache_transfer_indices(tokens)
-            physical = (
-                allocator.translate_swa_indices_for_transfer(tokens)
-                if sub_pool == _WINDOW
-                else allocator.translate_kv_indices_for_transfer(tokens)
-            )
-            units = physical[::page_size] // page_size
+                stride = page_size
+            elif page_size > 1:
+                tokens = self.requests.req_to_token[
+                    req.kv.req_pool_idx, begin:token_boundary:page_size
+                ]
+                stride = 1
+            else:
+                tokens = self.requests.req_to_token[
+                    req.kv.req_pool_idx, begin:token_boundary
+                ]
+                stride = 1
+            units = None
+            if (
+                _is_tpu
+                and sub_pool == _WINDOW
+                and stride == 1
+                and page_size > 1
+                and (page_size & (page_size - 1)) == 0
+                and tokens.device.type == "cpu"
+            ):
+                translate_pages_cpu = getattr(allocator, "translate_swa_pages_cpu", None)
+                if translate_pages_cpu is not None:
+                    units = translate_pages_cpu(tokens, page_size.bit_length() - 1)
+            if units is None:
+                physical = (
+                    allocator.translate_swa_indices_for_transfer(tokens)
+                    if sub_pool == _WINDOW
+                    else allocator.translate_kv_indices_for_transfer(tokens)
+                )
+                heads = physical if stride == 1 else physical[::stride]
+                if (
+                    page_size > 1
+                    and (page_size & (page_size - 1)) == 0
+                    and heads.device.type == "cpu"
+                ):
+                    units = heads >> (page_size.bit_length() - 1)
+                else:
+                    units = heads // page_size
         return ResumeUnits(
             unit_ids=units, token_start=begin, token_boundary=token_boundary
         )
@@ -282,7 +320,8 @@ class StaticKVStorage:
     ) -> Optional[torch.Tensor]:
         # Static pages never move. A received page is written by the PD
         # transfer, not a forward, so it stays outside the forward-write scope.
-        make_room(num_tokens)
+        if not getattr(make_room, "_is_noop", False):
+            make_room(num_tokens)
         with self._write_scope(receive):
             return self._allocator.alloc(num_tokens)
 
@@ -314,17 +353,18 @@ class StaticKVStorage:
         # matching the N*ps per-request admission reserve).
         allocator = self._allocator
         shard_size = page_interleave_shard_size(allocator)
-        conservative_num_tokens = num_tokens + len(seq_lens_cpu) * (
-            allocator.page_size * shard_size
-        )
-        make_room(
-            allocator.get_extend_allocation_demand(
-                prefix_lens_cpu,
-                seq_lens_cpu,
-                conservative_num_tokens=conservative_num_tokens,
-                shard_size=shard_size,
+        if not getattr(make_room, "_is_noop", False):
+            conservative_num_tokens = num_tokens + seq_lens_cpu.numel() * (
+                allocator.page_size * shard_size
             )
-        )
+            make_room(
+                allocator.get_extend_allocation_demand(
+                    prefix_lens_cpu,
+                    seq_lens_cpu,
+                    conservative_num_tokens=conservative_num_tokens,
+                    shard_size=shard_size,
+                )
+            )
 
         is_dsv4 = rows is not None and hasattr(allocator, "c128_attn_allocator")
         extra_alloc_kwargs = {}
@@ -349,10 +389,12 @@ class StaticKVStorage:
         if return_host:
             # Opt-in allocators may defer the upload until forward-input padding.
             extra_alloc_kwargs["return_host"] = True
+        if out_indices_cpu is not None:
+            extra_alloc_kwargs["out_indices_cpu"] = out_indices_cpu
         if window_tails is not None:
             # A static pool keeps one window.
             (window_tail,) = window_tails.values()
-            with self._write_scope(receive):
+            if receive:
                 out = allocator.alloc_extend_swa_tail(
                     prefix_lens=prefix_lens,
                     prefix_lens_cpu=prefix_lens_cpu,
@@ -363,10 +405,20 @@ class StaticKVStorage:
                     swa_tail_len=window_tail,
                     **extra_alloc_kwargs,
                 )
+            else:
+                with allocator.forward_write_target():
+                    out = allocator.alloc_extend_swa_tail(
+                        prefix_lens=prefix_lens,
+                        prefix_lens_cpu=prefix_lens_cpu,
+                        seq_lens=seq_lens,
+                        seq_lens_cpu=seq_lens_cpu,
+                        last_loc=last_loc,
+                        extend_num_tokens=num_tokens,
+                        swa_tail_len=window_tail,
+                        **extra_alloc_kwargs,
+                    )
         else:
-            if out_indices_cpu is not None:
-                extra_alloc_kwargs["out_indices_cpu"] = out_indices_cpu
-            with self._write_scope(receive):
+            if receive:
                 out = allocator.alloc_extend(
                     prefix_lens,
                     prefix_lens_cpu,
@@ -376,6 +428,17 @@ class StaticKVStorage:
                     num_tokens,
                     **extra_alloc_kwargs,
                 )
+            else:
+                with allocator.forward_write_target():
+                    out = allocator.alloc_extend(
+                        prefix_lens,
+                        prefix_lens_cpu,
+                        seq_lens,
+                        seq_lens_cpu,
+                        last_loc,
+                        num_tokens,
+                        **extra_alloc_kwargs,
+                    )
         if is_dsv4:
             bundle = out
             out = None if bundle is None else bundle.out_full_loc

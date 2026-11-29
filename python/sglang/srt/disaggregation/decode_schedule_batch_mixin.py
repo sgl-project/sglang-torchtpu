@@ -43,10 +43,20 @@ class ScheduleBatchDisaggregationDecodeMixin:
         # Pre-calculate total size
         total_size = sum(req.extend_len for req in reqs)
         extend_num_tokens = total_size
-        out_cache_loc_device = "cpu" if _is_tpu else self.device
-        out_cache_loc = torch.empty(
-            total_size, dtype=torch.int64, device=out_cache_loc_device
+        # On TPU without spec decode, ScheduleBatch.filter_batch / merge_batch
+        # immediately discard out_cache_loc and set it to None; skip allocating
+        # and copying the temporary ~200K-int64 tensor on the host.
+        spec_algorithm = getattr(self, "spec_algorithm", None)
+        build_out_cache_loc = not (
+            _is_tpu and spec_algorithm is not None and spec_algorithm.is_none()
         )
+        if build_out_cache_loc:
+            out_cache_loc_device = "cpu" if _is_tpu else self.device
+            out_cache_loc = torch.empty(
+                total_size, dtype=torch.int64, device=out_cache_loc_device
+            )
+        else:
+            out_cache_loc = None
 
         # Fill the tensor in one pass
         offset = 0
@@ -54,14 +64,15 @@ class ScheduleBatchDisaggregationDecodeMixin:
             req_pool_indices.append(req.kv.req_pool_idx)
             pre_len = req.prefix_len
 
-            chunk = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx][
-                pre_len : pre_len + req.extend_len
-            ]
-            assert offset + req.extend_len <= total_size, (
-                f"Exceeds total size: offset={offset}, req.extend_len={req.extend_len}, total_size={total_size}"
-            )
-            out_cache_loc[offset : offset + req.extend_len] = chunk
-            offset += req.extend_len
+            if build_out_cache_loc:
+                chunk = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx][
+                    pre_len : pre_len + req.extend_len
+                ]
+                assert offset + req.extend_len <= total_size, (
+                    f"Exceeds total size: offset={offset}, req.extend_len={req.extend_len}, total_size={total_size}"
+                )
+                out_cache_loc[offset : offset + req.extend_len] = chunk
+                offset += req.extend_len
 
             seq_len = pre_alloc_fill_len(req)
             seq_lens.append(seq_len)

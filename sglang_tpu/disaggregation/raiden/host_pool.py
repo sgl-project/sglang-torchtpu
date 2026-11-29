@@ -49,6 +49,10 @@ class StagingAdmission:
         )
         self._in_flight: Dict[Any, Tuple[int, int, int, int]] = {}
         self._waiting: Optional[Any] = None
+        self._total_pages: int = 0
+        self._total_swa_pages: int = 0
+        self._total_state_pages: int = 0
+        self._total_draft_pages: int = 0
 
     def __len__(self) -> int:
         return len(self._in_flight)
@@ -62,16 +66,16 @@ class StagingAdmission:
         return self._waiting
 
     def pages(self) -> int:
-        return sum(pages for pages, _, _, _ in self._in_flight.values())
+        return self._total_pages
 
     def swa_pages(self) -> int:
-        return sum(swa_pages for _, swa_pages, _, _ in self._in_flight.values())
+        return self._total_swa_pages
 
     def state_pages(self) -> int:
-        return sum(state_pages for _, _, state_pages, _ in self._in_flight.values())
+        return self._total_state_pages
 
     def draft_pages(self) -> int:
-        return sum(draft_pages for _, _, _, draft_pages in self._in_flight.values())
+        return self._total_draft_pages
 
     def admit(
         self,
@@ -105,25 +109,35 @@ class StagingAdmission:
         if self._waiting is not None and self._waiting != key:
             return False
         if (
-            self.pages() + pages > self.capacity
-            or (swa_pages > 0 and self.swa_pages() + swa_pages > self.swa_capacity)
+            self._total_pages + pages > self.capacity
+            or (swa_pages > 0 and self._total_swa_pages + swa_pages > self.swa_capacity)
             or (
                 state_pages > 0
-                and self.state_pages() + state_pages > self.state_capacity
+                and self._total_state_pages + state_pages > self.state_capacity
             )
             or (
                 draft_pages > 0
-                and self.draft_pages() + draft_pages > self.draft_capacity
+                and self._total_draft_pages + draft_pages > self.draft_capacity
             )
         ):
             self._waiting = key
             return False
         self._waiting = None
         self._in_flight[key] = (pages, swa_pages, state_pages, draft_pages)
+        self._total_pages += pages
+        self._total_swa_pages += swa_pages
+        self._total_state_pages += state_pages
+        self._total_draft_pages += draft_pages
         return True
 
     def release(self, key: Any) -> None:
-        self._in_flight.pop(key, None)
+        removed = self._in_flight.pop(key, None)
+        if removed is not None:
+            pages, swa_pages, state_pages, draft_pages = removed
+            self._total_pages -= pages
+            self._total_swa_pages -= swa_pages
+            self._total_state_pages -= state_pages
+            self._total_draft_pages -= draft_pages
 
     def forget(self, key: Any) -> None:
         """Gives up ``key``'s place in line: its read will not ask again."""

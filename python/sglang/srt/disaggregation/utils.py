@@ -355,16 +355,42 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
     Mutates `polls` in-place. Called before all-reduce so that MIN across TP
     ranks naturally prevents any rank from committing before all ranks are ready.
     """
+    success_int = int(KVPoll.Success)
+    transferring_int = int(KVPoll.Transferring)
+    is_fake_backend: Optional[bool] = None
+    bootstrap_room = metadata_buffers.bootstrap_room
+    bootstrap_room_np = (
+        metadata_buffers._cpu_np_view("bootstrap_room")
+        if hasattr(metadata_buffers, "_cpu_np_view")
+        else (
+            bootstrap_room.numpy()
+            if isinstance(bootstrap_room, torch.Tensor)
+            and bootstrap_room.device.type == "cpu"
+            else None
+        )
+    )
     for i, poll_val in enumerate(polls):
-        if poll_val == int(KVPoll.Success):
+        if poll_val == success_int:
             decode_req = decode_reqs[i]
-            if _is_fake_transfer(decode_req.req):
+            req = decode_req.req
+            host = req.bootstrap_host
+            if host == FAKE_BOOTSTRAP_HOST:
                 continue
-            actual_room = metadata_buffers.bootstrap_room[
-                decode_req.metadata_buffer_index, 0
-            ].item()
-            if actual_room == 0:
-                polls[i] = int(KVPoll.Transferring)
+            if host is None:
+                if is_fake_backend is None:
+                    is_fake_backend = (
+                        get_disagg().disaggregation_transfer_backend == "fake"
+                    )
+                if is_fake_backend:
+                    continue
+            idx = decode_req.metadata_buffer_index
+            room_val = (
+                int(bootstrap_room_np[idx, 0])
+                if bootstrap_room_np is not None
+                else bootstrap_room[idx, 0].item()
+            )
+            if room_val == 0:
+                polls[i] = transferring_int
 
 
 _DISAGG_POLL_SHM_KIND = "dpoll"
@@ -504,6 +530,9 @@ def _gate_group_failure_on_drain(polls, pollers, groups):
     second phase, and withholds Failed until every rank is quiescent. Backends
     without the capability keep today's behavior exactly.
     """
+    failed_int = int(KVPoll.Failed)
+    if failed_int not in polls:
+        return polls
     gated = [
         i
         for i, (poll, poller) in enumerate(zip(polls, pollers))
@@ -1013,6 +1042,7 @@ class MetadataBuffers:
             self.bootstrap_room = torch.zeros(
                 (size, 8), dtype=bootstrap_room_dtype, device=device
             )
+            self._np_view_cache: dict[str, tuple[torch.Tensor, Optional[np.ndarray]]] = {}
 
         self.kv_checksum: torch.Tensor | None = None
         if kv_checksum_enabled:
@@ -1043,9 +1073,17 @@ class MetadataBuffers:
     def clear_slot(self, idx: int) -> None:
         """Reset the fields the next owner reads before its prefill writes
         them, so it sees "not yet written" instead of the previous owner's."""
-        self.bootstrap_room[idx] = 0
+        room_np = self._cpu_np_view("bootstrap_room")
+        if room_np is not None:
+            room_np[idx] = 0
+        else:
+            self.bootstrap_room[idx] = 0
         if self.kv_checksum is not None:
-            self.kv_checksum[idx] = 0
+            cksum_np = self._cpu_np_view("kv_checksum")
+            if cksum_np is not None:
+                cksum_np[idx] = 0
+            else:
+                self.kv_checksum[idx] = 0
 
     def get_buf_infos(self):
         bufs = [
@@ -1121,6 +1159,42 @@ class MetadataBuffers:
             self.bootstrap_room[idx].clone(),
         )
 
+    def _cpu_np_view(self, attr: str) -> Optional[np.ndarray]:
+        tensor = getattr(self, attr, None)
+        if tensor is None:
+            return None
+        cache = self.__dict__.get("_np_view_cache")
+        if cache is None:
+            cache = {}
+            self._np_view_cache = cache
+        entry = cache.get(attr)
+        if entry is not None and entry[0] is tensor:
+            return entry[1]
+        arr = (
+            tensor.numpy()
+            if isinstance(tensor, torch.Tensor) and tensor.device.type == "cpu"
+            else None
+        )
+        cache[attr] = (tensor, arr)
+        return arr
+
+    def read_scalar_metadata(self, idx: int) -> Tuple[int, int, List[int]]:
+        """Read (bootstrap_room, output_id, cached_tokens[:7]) without cloning rows."""
+        room_np = self._cpu_np_view("bootstrap_room")
+        out_np = self._cpu_np_view("output_ids")
+        cached_np = self._cpu_np_view("cached_tokens")
+        if room_np is not None and out_np is not None and cached_np is not None:
+            return (
+                int(room_np[idx, 0]),
+                int(out_np[idx, 0]),
+                cached_np[idx, :7].tolist(),
+            )
+        return (
+            int(self.bootstrap_room[idx, 0].item()),
+            int(self.output_ids[idx, 0].item()),
+            self.cached_tokens[idx, :7].tolist(),
+        )
+
     def get_customized_info(self, idx: int) -> dict[str, list[object]] | None:
         if self.output_customized_info is None:
             return None
@@ -1174,7 +1248,11 @@ class MetadataBuffers:
             self.output_customized_info[idx, : len(payload)].copy_(
                 torch.from_numpy(np.frombuffer(payload, dtype=np.uint8).copy())
             )
-        self.output_customized_info_len[idx, 0] = len(payload)
+        custom_len_np = self._cpu_np_view("output_customized_info_len")
+        if custom_len_np is not None:
+            custom_len_np[idx, 0] = len(payload)
+        else:
+            self.output_customized_info_len[idx, 0] = len(payload)
 
     def set_buf(self, req: Req):
         self.set_buf_with_first_token(req, req.output_ids[0])
@@ -1183,22 +1261,33 @@ class MetadataBuffers:
         """set_buf with the first output token passed in, for a token known
         before req's result is processed."""
         self._set_customized_info(req)
-        self.output_ids[req.metadata_buffer_index][0] = first_token
+        idx = req.metadata_buffer_index
+        out_np = self._cpu_np_view("output_ids")
+        if out_np is not None:
+            out_np[idx, 0] = first_token
+        else:
+            self.output_ids[idx, 0] = first_token
         # The cached_tokens buffer is (size, 16); slots 0-3 hold cached token
         # counts and slots 4-6 are reused for multimodal prompt token counts
         # (slots 7-15 remain spare). This avoids adding new RDMA buffers.
         # Slot map: 0=cached 1=device 2=host 3=storage 4=image 5=audio 6=video.
-        self.cached_tokens[req.metadata_buffer_index][0] = req.cached_tokens
-        self.cached_tokens[req.metadata_buffer_index][1] = req.cached_tokens_device
-        self.cached_tokens[req.metadata_buffer_index][2] = req.cached_tokens_host
-        self.cached_tokens[req.metadata_buffer_index][3] = req.cached_tokens_storage
-
-        # Compute multimodal prompt token counts on the prefill node so decode
-        # can report them in usage.
         image_t, audio_t, video_t = req.get_mm_token_counts()
-        self.cached_tokens[req.metadata_buffer_index][4] = image_t
-        self.cached_tokens[req.metadata_buffer_index][5] = audio_t
-        self.cached_tokens[req.metadata_buffer_index][6] = video_t
+        vals = (
+            req.cached_tokens,
+            req.cached_tokens_device,
+            req.cached_tokens_host,
+            req.cached_tokens_storage,
+            image_t,
+            audio_t,
+            video_t,
+        )
+        cached_np = self._cpu_np_view("cached_tokens")
+        if cached_np is not None:
+            cached_np[idx, :7] = vals
+        else:
+            row = self.cached_tokens[idx]
+            for slot, val in enumerate(vals):
+                row[slot] = val
         if req.return_logprob:
             if req.logprob.output_token_logprobs_val:  # not none or empty list
                 self.output_token_logprobs_val[req.metadata_buffer_index][0] = (
