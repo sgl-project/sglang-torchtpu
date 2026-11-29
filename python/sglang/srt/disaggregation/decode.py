@@ -192,6 +192,16 @@ if TYPE_CHECKING:
 CLIP_MAX_NEW_TOKEN = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
 _ZERO_CPU_1D_I64 = torch.tensor([0], dtype=torch.int64)
 _NEG_ONE_CPU_1D_I64 = torch.tensor([-1], dtype=torch.int64)
+_HOST_RETURN_ALLOCATORS_FN: Optional[Callable[[Any], list]] = None
+
+
+def _get_host_return_allocators(allocator) -> list:
+    global _HOST_RETURN_ALLOCATORS_FN
+    if _HOST_RETURN_ALLOCATORS_FN is None:
+        from sglang_tpu.allocator_tpu import host_return_allocators
+
+        _HOST_RETURN_ALLOCATORS_FN = host_return_allocators
+    return _HOST_RETURN_ALLOCATORS_FN(allocator)
 
 
 @dataclass
@@ -2058,6 +2068,17 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             running_loras.update(req.lora_id for req in self.transfer_queue.queue)
             running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
 
+        last_waiter_idx = -1
+        for idx in range(len(queue) - 1, -1, -1):
+            if idx in indices_to_remove:
+                continue
+            cand = queue[idx]
+            if rids_to_check is not None and cand.req.rid not in rids_to_check:
+                continue
+            if cand.waiting_for_input:
+                last_waiter_idx = idx
+                break
+
         # Then, preallocate the remaining requests if possible
         for i, decode_req in enumerate(queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
@@ -2141,21 +2162,28 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     fill_len=fill_len, prefix_len=prefix_len
                 )
                 # Matching may lock previously-evictable radix pages, so refresh
-                # the admission budget against the post-lock pool state before we
-                # decide whether this request still fits.
-                full_allocatable_tokens = self._allocatable_token_budgets(
-                    retractable_tokens=retractable_tokens,
-                    count_retracted=True,
-                    extra_reserved_reqs=num_device_preallocated,
-                    hicache_reserved_tokens=reserved_restore_tokens,
-                )
-                if uses_swa_tail_prealloc:
-                    window_allocatable_tokens = self._window_allocatable_token_budgets(
+                # the admission budget against the post-lock pool state when any
+                # cache hit locked or reserved pages.
+                if (
+                    prefix_match.l1_prefix_len > 0
+                    or prefix_match.l2_host_hit_length > 0
+                    or prefix_match.l3_storage_hit_length > 0
+                ):
+                    full_allocatable_tokens = self._allocatable_token_budgets(
                         retractable_tokens=retractable_tokens,
-                        retractable_window_tokens=retractable_window_tokens,
                         count_retracted=True,
                         extra_reserved_reqs=num_device_preallocated,
+                        hicache_reserved_tokens=reserved_restore_tokens,
                     )
+                    if uses_swa_tail_prealloc:
+                        window_allocatable_tokens = (
+                            self._window_allocatable_token_budgets(
+                                retractable_tokens=retractable_tokens,
+                                retractable_window_tokens=retractable_window_tokens,
+                                count_retracted=True,
+                                extra_reserved_reqs=num_device_preallocated,
+                            )
+                        )
             else:
                 prefix_indices = None
                 prefix_len = 0
@@ -2317,19 +2345,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # This accounts for page rounding and newly locked evictable cache.
             if prefix_match is not None:
                 reserved_restore_tokens += prefix_match.restore_token_count
-            full_allocatable_tokens = self._allocatable_token_budgets(
-                retractable_tokens=retractable_tokens,
-                count_retracted=True,
-                extra_reserved_reqs=num_device_preallocated + 1,
-                hicache_reserved_tokens=reserved_restore_tokens,
-            )
-            if window_allocatable_tokens is not None:
-                window_allocatable_tokens = self._window_allocatable_token_budgets(
+            if i < last_waiter_idx:
+                full_allocatable_tokens = self._allocatable_token_budgets(
                     retractable_tokens=retractable_tokens,
-                    retractable_window_tokens=retractable_window_tokens,
                     count_retracted=True,
                     extra_reserved_reqs=num_device_preallocated + 1,
+                    hicache_reserved_tokens=reserved_restore_tokens,
                 )
+                if window_allocatable_tokens is not None:
+                    window_allocatable_tokens = self._window_allocatable_token_budgets(
+                        retractable_tokens=retractable_tokens,
+                        retractable_window_tokens=retractable_window_tokens,
+                        count_retracted=True,
+                        extra_reserved_reqs=num_device_preallocated + 1,
+                    )
             decode_req.req.kv.protect_prefix(total_prefix_len)
 
             if self._defer_publish:
@@ -2444,6 +2473,133 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # later schedule-stream work, which the forwards wait on.
         torch.cuda.current_stream().wait_stream(self._publish_stream)
 
+    def _eval_state_payload(
+        self,
+        state_type: StateType,
+        sub_pool: Optional[str],
+        decode_req: DecodeRequest,
+        total_prefix_len: int,
+        seq_len: int,
+        non_blocking_metadata: bool,
+        storage: Any,
+    ) -> Any:
+        allocator = self.token_to_kv_pool_allocator
+        if state_type in (StateType.SWA, StateType.BLOCK_SCALE_SWA):
+            resolved_pool = (
+                sub_pool if sub_pool is not None else window_sub_pool_of(allocator)
+            )
+            resume = storage.resume_units(
+                resolved_pool,
+                decode_req.req,
+                token_start=total_prefix_len,
+                token_boundary=seq_len,
+            )
+            return resume.unit_ids.cpu().numpy()
+        if state_type == StateType.MAMBA:
+            state_ids = allocator.state_ids(self.req_to_token_pool.state_sub_pool)
+            indices = state_ids.ids(
+                self.req_to_token_pool.req_index_to_mamba_index_mapping[
+                    decode_req.req.kv.req_pool_idx
+                ]
+            )
+            return [indices if non_blocking_metadata else indices.cpu().numpy()]
+        if state_type in (
+            StateType.QSA_COMPRESSED,
+            StateType.MINIMAX_DENSE_KV,
+            StateType.BLOCK_SCALE,
+        ):
+            kv_indices_full = self.req_to_token_pool.req_to_token[
+                decode_req.req.kv.req_pool_idx, :seq_len
+            ]
+            return kv_to_page_indices(
+                kv_indices_full, self.token_to_kv_pool.page_size
+            )
+        if state_type == StateType.QSA_PENDING:
+            return get_qsa_pending_state_indices(decode_req.req)
+        if state_type == StateType.DSA:
+            return suffix_page_indices(
+                self.req_to_token_pool.req_to_token,
+                decode_req.req.kv.req_pool_idx,
+                total_prefix_len,
+                seq_len,
+                dsa_index_k_page_tokens(self.token_to_kv_pool.page_size),
+            )
+        if state_type == StateType.DSA_TAIL:
+            return get_dsa_tail_state_indices(
+                self.token_to_kv_pool,
+                decode_req.req.kv.req_pool_idx,
+                seq_len,
+            )
+        if state_type == StateType.MINIMAX_INDEX_K:
+            return minimax_index_transfer_pages(
+                self.req_to_token_pool.req_to_token[
+                    decode_req.req.kv.req_pool_idx, :seq_len
+                ],
+                page_size=self.token_to_kv_pool.page_size,
+                prefix_len=total_prefix_len,
+            )
+        if state_type == StateType.SWA_RING:
+            ring_stride = self.token_to_kv_pool.unified_swa_ring_size
+            window_size = self.token_to_kv_pool.unified_swa_window
+            window_start = max(0, seq_len - window_size)
+            positions = np.arange(window_start, seq_len, dtype=np.int64)
+            state_slot = int(decode_req.req.kv.req_pool_idx)
+            return (state_slot * ring_stride + (positions % ring_stride)).astype(
+                np.int32
+            )
+        if state_type == StateType.DRAFT_RING:
+            return self.draft_kv_ring.transfer_rows(
+                int(decode_req.req.kv.req_pool_idx), seq_len
+            )
+        if state_type == StateType.DSV4_REQUEST_STATE:
+            return self.token_to_kv_pool.request_state_transfer_indices(
+                int(decode_req.req.kv.req_pool_idx), seq_len
+            )
+        if state_type == StateType.REQUEST_ROW:
+            return np.array([decode_req.req.kv.req_pool_idx], dtype=np.int32)
+        return None
+
+    def _build_state_indices_for_publish(
+        self,
+        decode_req: DecodeRequest,
+        state_types: Sequence,
+        total_prefix_len: int,
+        seq_len: int,
+        non_blocking_metadata: bool,
+        storage: Any,
+        dsv4_extra_payloads: Optional[Dict] = None,
+    ) -> Optional[List]:
+        sub_pools = self.kv_manager.kv_args.state_sub_pools
+        if dsv4_extra_payloads:
+            return [
+                (
+                    dsv4_extra_payloads[st]()
+                    if st in dsv4_extra_payloads and (sub_pool is None or st != StateType.SWA)
+                    else self._eval_state_payload(
+                        st,
+                        sub_pool,
+                        decode_req,
+                        total_prefix_len,
+                        seq_len,
+                        non_blocking_metadata,
+                        storage,
+                    )
+                )
+                for st, sub_pool in zip(state_types, sub_pools)
+            ]
+        return [
+            self._eval_state_payload(
+                st,
+                sub_pool,
+                decode_req,
+                total_prefix_len,
+                seq_len,
+                non_blocking_metadata,
+                storage,
+            )
+            for st, sub_pool in zip(state_types, sub_pools)
+        ]
+
     def _publish_destination(
         self,
         decode_req: DecodeRequest,
@@ -2489,97 +2645,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and set(state_types) <= {StateType.MAMBA}
             and not _is_fake_transfer(decode_req.req)
         )
-
-        def _mamba_payload():
-            state_ids = self.token_to_kv_pool_allocator.state_ids(
-                self.req_to_token_pool.state_sub_pool
-            )
-            indices = state_ids.ids(
-                self.req_to_token_pool.req_index_to_mamba_index_mapping[
-                    decode_req.req.kv.req_pool_idx
-                ]
-            )
-            return [indices if non_blocking_metadata else indices.cpu().numpy()]
-
-        def _swa_payload(sub_pool=None):
-            storage = kv_storage_of(
-                self.req_to_token_pool, self.token_to_kv_pool_allocator
-            )
-            if sub_pool is None:
-                sub_pool = window_sub_pool_of(self.token_to_kv_pool_allocator)
-            resume = storage.resume_units(
-                sub_pool,
-                decode_req.req,
-                token_start=total_prefix_len,
-                token_boundary=seq_len,
-            )
-            return resume.unit_ids.cpu().numpy()
-
-        def _full_kv_pages_payload():
-            kv_indices_full = self.req_to_token_pool.req_to_token[
-                decode_req.req.kv.req_pool_idx, :seq_len
-            ]
-            # Indexer lives on device pool; always use device page_size
-            device_page_size = self.token_to_kv_pool.page_size
-            return kv_to_page_indices(kv_indices_full, device_page_size)
-
-        def _minimax_payload():
-            return minimax_index_transfer_pages(
-                self.req_to_token_pool.req_to_token[
-                    decode_req.req.kv.req_pool_idx, :seq_len
-                ],
-                page_size=self.token_to_kv_pool.page_size,
-                prefix_len=total_prefix_len,
-            )
-
-        def _dsa_pages_payload():
-            # Mirror of prefill _dsa_pages_payload: the cached prefix keeps
-            # its own indexer rows, and rows still being restored by
-            # HiCache are not written until the restore commits.
-            return suffix_page_indices(
-                self.req_to_token_pool.req_to_token,
-                decode_req.req.kv.req_pool_idx,
-                total_prefix_len,
-                seq_len,
-                dsa_index_k_page_tokens(self.token_to_kv_pool.page_size),
-            )
-
-        def _dsa_tail_payload():
-            return get_dsa_tail_state_indices(
-                self.token_to_kv_pool,
-                decode_req.req.kv.req_pool_idx,
-                seq_len,
-            )
-
-        def _qsa_pending_payload():
-            # Match the prefill request-pool row positionally; the two
-            # req_pool_idx values need not be equal.
-            return get_qsa_pending_state_indices(decode_req.req)
-
-        def _swa_ring_payload():
-            # Mirror of prefill _swa_ring_payload using this side's req_pool_idx.
-            # Same window positions and order -> positional match with prefill.
-            ring_stride = self.token_to_kv_pool.unified_swa_ring_size
-            window_size = self.token_to_kv_pool.unified_swa_window
-            window_start = max(0, seq_len - window_size)
-            positions = np.arange(window_start, seq_len, dtype=np.int64)
-            state_slot = int(decode_req.req.kv.req_pool_idx)
-            ring_rows = state_slot * ring_stride + (positions % ring_stride)
-            return ring_rows.astype(np.int32)
-
-        def _request_state_payload():
-            return self.token_to_kv_pool.request_state_transfer_indices(
-                int(decode_req.req.kv.req_pool_idx), seq_len
-            )
-
-        def _draft_ring_payload():
-            return self.draft_kv_ring.transfer_rows(
-                int(decode_req.req.kv.req_pool_idx), seq_len
-            )
-
-        def _request_row_payload():
-            return np.array([decode_req.req.kv.req_pool_idx], dtype=np.int32)
-
+        stats = self._host_staged_admission_stats
+        storage = (
+            stats.storage
+            if (stats is not None and stats.storage is not None)
+            else self._storage()
+        )
+        dsv4_extra_payloads = None
         if StateType.DSV4_REQUEST_STATE in state_types and isinstance(
             self.token_to_kv_pool, DeepSeekV4TokenToKVPool
         ):
@@ -2588,38 +2660,30 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.token_to_kv_pool.clear_request_scoped_state(
                 int(decode_req.req.kv.req_pool_idx)
             )
-        payloads = {
-            StateType.MAMBA: _mamba_payload,
-            StateType.QSA_PENDING: _qsa_pending_payload,
-            StateType.QSA_COMPRESSED: _full_kv_pages_payload,
-            StateType.SWA: _swa_payload,
-            StateType.DSA: _dsa_pages_payload,
-            StateType.DSA_TAIL: _dsa_tail_payload,
-            StateType.MINIMAX_INDEX_K: _minimax_payload,
-            StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
-            StateType.SWA_RING: _swa_ring_payload,
-            StateType.DRAFT_RING: _draft_ring_payload,
-            StateType.DSV4_REQUEST_STATE: _request_state_payload,
-            StateType.REQUEST_ROW: _request_row_payload,
-            StateType.BLOCK_SCALE: _full_kv_pages_payload,
-            StateType.BLOCK_SCALE_SWA: _swa_payload,
-        }
         if _is_npu and isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool):
             from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
                 dsv4_state_payloads,
             )
 
-            payloads.update(
-                dsv4_state_payloads(
-                    self.req_to_token_pool,
-                    decode_req.req.kv.req_pool_idx,
-                    seq_len,
-                    self.token_to_kv_pool_allocator.page_size,
-                    prefix_len=total_prefix_len,
-                )
+            dsv4_extra_payloads = dsv4_state_payloads(
+                self.req_to_token_pool,
+                decode_req.req.kv.req_pool_idx,
+                seq_len,
+                page_size,
+                prefix_len=total_prefix_len,
             )
-        state_indices: Optional[List] = state_indices_per_entry(
-            self.kv_manager.kv_args, state_types, payloads, _swa_payload
+        state_indices: Optional[List] = (
+            self._build_state_indices_for_publish(
+                decode_req,
+                state_types,
+                total_prefix_len,
+                seq_len,
+                non_blocking_metadata,
+                storage,
+                dsv4_extra_payloads=dsv4_extra_payloads,
+            )
+            if state_types
+            else []
         )
 
         device_page_indices = None
@@ -2662,9 +2726,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     raw_kv_indices
                 )
             )
-            return fresh_kv_indices, state_indices_per_entry(
-                self.kv_manager.kv_args, state_types, payloads, _swa_payload
+            fresh_state = (
+                self._build_state_indices_for_publish(
+                    decode_req,
+                    state_types,
+                    total_prefix_len,
+                    seq_len,
+                    non_blocking_metadata,
+                    storage,
+                    dsv4_extra_payloads=dsv4_extra_payloads,
+                )
+                if state_types
+                else []
             )
+            return fresh_kv_indices, fresh_state
 
         self._send_kv_metadata(
             decode_req,
@@ -2679,12 +2754,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
 
     def _record_receive(
-        self, decode_req, page_indices, page_size, state_indices
+        self, decode_req, page_indices, page_size, state_indices, storage=None
     ) -> None:
         """The peer writes these rows by physical id from now on; a failed
         transfer is done with them at its deferred release."""
+        if storage is None:
+            storage = self._storage()
         record_network_transfer(
-            self._storage(),
+            storage,
             decode_req.req,
             peer=decode_req,
             writes=True,
@@ -3555,18 +3632,33 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             f"req={req.rid}"
         )
 
-        self.req_to_token_pool.write(
-            (
-                req.kv.req_pool_idx,
-                slice(total_prefix_len, total_prefix_len + len(kv_loc)),
-            ),
-            kv_loc,
-        )
+        r2t_pool = self.req_to_token_pool
+        r2t_tensor = getattr(r2t_pool, "req_to_token", None)
+        if (
+            kv_loc.device.type == "cpu"
+            and isinstance(r2t_tensor, torch.Tensor)
+            and r2t_tensor.device.type == "cpu"
+            and kv_loc.untyped_storage().data_ptr()
+            == r2t_tensor.untyped_storage().data_ptr()
+        ):
+            r2t_pool._bump_page_table_version()
+        else:
+            r2t_pool.write(
+                (
+                    req.kv.req_pool_idx,
+                    slice(total_prefix_len, total_prefix_len + len(kv_loc)),
+                ),
+                kv_loc,
+            )
 
         # Truncate fill_len to kv_committed_len so checkpoint only
         # inserts committed KV into the radix tree. The last output token
         # hasn't had KV committed yet (output_ids is 1 ahead).
-        req.full_untruncated_fill_ids = req.origin_input_ids + req.output_ids
+        req.full_untruncated_fill_ids = (
+            req.origin_input_ids + req.output_ids
+            if req.output_ids
+            else req.origin_input_ids
+        )
         # Decode-disagg allocates before batch assembly, so it binds the prefix
         # here instead of in init_next_round_input.
         req.prefix_len = prefix_len
@@ -3654,9 +3746,7 @@ def alloc_for_decode_prealloc(
         and req_to_token_pool.req_to_token.device.type == "cpu"
         and not hasattr(allocator, "c128_attn_allocator")
     ):
-        from sglang_tpu.allocator_tpu import host_return_allocators
-
-        use_host_prealloc = bool(host_return_allocators(allocator))
+        use_host_prealloc = bool(_get_host_return_allocators(allocator))
 
     if use_host_prealloc:
         prefix_lens_cpu = (
@@ -3670,6 +3760,18 @@ def alloc_for_decode_prealloc(
             if prefix_len > 0
             else _NEG_ONE_CPU_1D_I64
         )
+        out_indices_cpu = None
+        if delta_len > 0 and req.kv.req_pool_idx is not None:
+            r2t_tensor = req_to_token_pool.req_to_token
+            if (
+                isinstance(r2t_tensor, torch.Tensor)
+                and r2t_tensor.dtype == torch.int32
+                and r2t_tensor.device.type == "cpu"
+                and fill_len <= r2t_tensor.shape[1]
+            ):
+                out_indices_cpu = r2t_tensor[
+                    req.kv.req_pool_idx, total_prefix_len:fill_len
+                ]
         kv_loc = storage.take_extend(
             rows=None,
             prefix_lens=prefix_lens_cpu,
@@ -3682,6 +3784,7 @@ def alloc_for_decode_prealloc(
             window_tails=window_tails if uses_swa_tail else None,
             tree_cache=tree_cache,
             receive=True,
+            out_indices_cpu=out_indices_cpu,
             return_host=True,
         )
     else:

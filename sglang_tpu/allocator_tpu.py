@@ -191,9 +191,11 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             and not self.kv_free_fence.in_forward_write_target
         ):
             self.kv_free_fence.stats.non_forward_allocs += 1
-        if num_pages > len(self.free_pages):
+        n_free = self.free_pages.numel()
+        if num_pages > n_free:
             self.merge_and_sort_free()
-        short = num_pages - len(self.free_pages)
+            n_free = self.free_pages.numel()
+        short = num_pages - n_free
         if short <= 0:
             return True
         if short > self.held_pages.num_pages:
@@ -209,7 +211,7 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             # the forward that may still write these.
             self.kv_free_fence.wait_for_in_flight()
             self.merge_and_sort_free()
-        return num_pages <= len(self.free_pages)
+        return num_pages <= self.free_pages.numel()
 
     def alloc_pages_host(self, num_pages: int) -> Optional[torch.Tensor]:
         """Allocate ``num_pages`` page IDs on host without token expansion."""
@@ -515,6 +517,9 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         super().free_segment(free_index, start_pos=start_pos)
 
 
+_SWA_ALLOCATOR_CLS = None
+
+
 def host_return_allocators(allocator) -> list[TpuPagedTokenToKVPoolAllocator]:
     """TPU allocators behind ``allocator`` that can return host-resident indices.
 
@@ -522,11 +527,15 @@ def host_return_allocators(allocator) -> list[TpuPagedTokenToKVPoolAllocator]:
     allocator qualifies when both inner allocators are plain TPU allocators; its
     full-to-SWA mapping is host-resident on TPU.
     """
-    from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
-
     if isinstance(allocator, TpuPagedTokenToKVPoolAllocator):
         return [allocator]
-    if isinstance(allocator, SWATokenToKVPoolAllocator):
+    global _SWA_ALLOCATOR_CLS
+    if _SWA_ALLOCATOR_CLS is None:
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+
+        _SWA_ALLOCATOR_CLS = SWATokenToKVPoolAllocator
+
+    if isinstance(allocator, _SWA_ALLOCATOR_CLS):
         inner = [allocator.full_attn_allocator, allocator.swa_attn_allocator]
         if all(isinstance(a, TpuPagedTokenToKVPoolAllocator) for a in inner) and (
             allocator.full_to_swa_index_mapping.device.type == "cpu"

@@ -1201,22 +1201,28 @@ class MetadataBuffers:
         """set_buf with the first output token passed in, for a token known
         before req's result is processed."""
         self._set_customized_info(req)
-        self.output_ids[req.metadata_buffer_index][0] = first_token
+        idx = req.metadata_buffer_index
+        self.output_ids[idx, 0] = first_token
         # The cached_tokens buffer is (size, 16); slots 0-3 hold cached token
         # counts and slots 4-6 are reused for multimodal prompt token counts
         # (slots 7-15 remain spare). This avoids adding new RDMA buffers.
         # Slot map: 0=cached 1=device 2=host 3=storage 4=image 5=audio 6=video.
-        self.cached_tokens[req.metadata_buffer_index][0] = req.cached_tokens
-        self.cached_tokens[req.metadata_buffer_index][1] = req.cached_tokens_device
-        self.cached_tokens[req.metadata_buffer_index][2] = req.cached_tokens_host
-        self.cached_tokens[req.metadata_buffer_index][3] = req.cached_tokens_storage
-
-        # Compute multimodal prompt token counts on the prefill node so decode
-        # can report them in usage.
         image_t, audio_t, video_t = req.get_mm_token_counts()
-        self.cached_tokens[req.metadata_buffer_index][4] = image_t
-        self.cached_tokens[req.metadata_buffer_index][5] = audio_t
-        self.cached_tokens[req.metadata_buffer_index][6] = video_t
+        vals = (
+            req.cached_tokens,
+            req.cached_tokens_device,
+            req.cached_tokens_host,
+            req.cached_tokens_storage,
+            image_t,
+            audio_t,
+            video_t,
+        )
+        if self.cached_tokens.device.type == "cpu":
+            self.cached_tokens.numpy()[idx, :7] = vals
+        else:
+            row = self.cached_tokens[idx]
+            for slot, val in enumerate(vals):
+                row[slot] = val
         if req.return_logprob:
             if req.logprob.output_token_logprobs_val:  # not none or empty list
                 self.output_token_logprobs_val[req.metadata_buffer_index][0] = (
