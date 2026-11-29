@@ -204,8 +204,9 @@ def forward(
     ]
     image_keys, text_keys = kwargs["tpu_keys"]
     segments = {"tpu_segments": [(image_rows, image_keys), (text_rows, text_keys)]}
+    unused = {"shared_rope_cos": None, "shared_rope_sin": None}  # rotates with rope
     for layer in self.layers:
-        x = layer(x, *rope, None, None, *modulation, attn_mask_meta=segments)
+        x = layer(x, *rope, None, None, *modulation, attn_mask_meta=segments, **unused)
     scale, shift = self.final_norm["linear"](c).chunk(2, dim=-1)
     x = self.final_norm["norm"](x) * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
     patches, _ = self.final_linear(x[:, :image_rows])
@@ -282,6 +283,7 @@ def attention_forward(
     rope_positions,
     attn_mask=None,
     attn_mask_meta=None,
+    **kwargs,
 ):
     """``ErnieImageSelfAttention.forward`` over a bucketed prompt (see :func:`forward`)."""
     segments = None
@@ -297,6 +299,7 @@ def attention_forward(
             rope_positions,
             attn_mask=attn_mask,
             attn_mask_meta=attn_mask_meta,
+            **kwargs,
         )
     q, k, v = (
         proj(x)[0].unflatten(-1, (self.num_local_heads, self.head_dim))
