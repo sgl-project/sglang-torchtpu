@@ -6514,3 +6514,117 @@ def test_wave28_w44_d2_sh64_pgrp28_bd4_b8_lc_and_kv_wave_pipe():
     _aot_k2(16, 8, False, True, 288, rm_bd4, rm_bd4, 4, 3, True)
     jax.clear_caches()
     gc.collect()
+
+
+def test_wave29_b256_nested_scope3_and_tp16_512b_unsplit():
+    """Wave-29 (w45): B=256 nested _run_b2_inner Scope-3 + TP=16 512B unsplit (<=18M)."""
+    import gc
+    import inspect
+    import os
+    from unittest import mock
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as mkk2
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+
+    # 1. Verify nested _run_b2_inner and TP=16 18 MiB / TP=8 10 MiB _need_b3_split guard.
+    rm_d2 = "w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4"
+    rm_512 = "w8,batchfull,g4k,foldcol,pbf16,batch4"
+    cfg_512_swa, ob_512, spg_512, gv_512, ok_512 = mkb.resolve_step_c_rpa_plan(
+        rm_512, sliding_window=2049, pages_per_seq=8, phys_page_rows=512,
+        kv_pack_dense2=False, kv_pack_bd4=False, b_tokens=256, max_num_seqs=256, allow_large_b=True,
+    )
+    assert ok_512 and ob_512 and gv_512 and (cfg_512_swa.num_slots, cfg_512_swa.swabatch_group_size, spg_512) == (3, 4, 20)
+    # TP=16 B=256 512B SWA: 15 MiB bkv + 2 MiB init = 17 MiB <= 18 MiB (unsplit).
+    assert 3 * 20 * 512 * 512 + 2 * 256 * 8 * 128 * 4 == 17 * 1024**2
+
+    src_k2 = inspect.getsource(mkk2._k2_chip_sharded_3scope_kernel)
+    assert "def _run_b2_inner(*b2_refs):" in src_k2
+    assert "pl.run_scoped(_run_b2_inner, *step_b3_scope3_shapes)" in src_k2
+    assert "pl.run_scoped(_run_b3_scope3, *scope2_shapes)" in src_k2
+    src_entry = inspect.getsource(mkk2.b1_moe_b2_rpad_k2_chip_sharded_jax)
+    assert "limit_b = (18 if world_size == 16 else 10) * 1024**2" in src_entry
+
+    # 2. TPU7x <=63 MiB AOT across all B=256 3-scope live shapes (with tm128=1):
+    # - TP=16 B=256 512B full_swa & swa_swa (Full 14M & SWA 17M <= 18M unsplit)
+    # - TP=16 B=256 BD4 full_swa (nested _run_b2_inner non-regression)
+    # - TP=8 B=256 D2 full_swa & swa_swa (10M split guard preserved)
+    tpu8 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    mesh8 = Mesh(np.array(sorted(tpu8, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    tpu16 = topologies.get_topology_desc("tpu7x:2x4x1", platform="tpu").devices
+    mesh16 = Mesh(np.array(sorted(tpu16, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    s = jax.ShapeDtypeStruct
+
+    def _aot_b256(ws, d2, bd4, sw_a, sw_b, pps_a, pps_b, rm_a, rm_b, nrep=4):
+        mesh = mesh8 if ws == 8 else mesh16
+        o_in = 8192 // ws
+        qkv_c = 1280 if ws == 8 else 640
+        pre_c, post_c = 2048, 4096
+        n_loc = 256 // ws
+        phys = 128 if bd4 else (256 if d2 else 512)
+        v_cols = 8 * 8192 + pre_c + 4096 + 4096 + post_c + qkv_c + o_in
+        st_rows = 256 // (ws // 2)
+        n_pg_a = min(256 * pps_a, 4096)
+
+        def _lay(n_pg):
+            return [
+                s((o_in, 8192), jnp.float8_e4m3fn), s((8192, pre_c), jnp.float8_e4m3fn),
+                s((8192, 256), jnp.bfloat16), s((1, 256), jnp.float32),
+                s((n_loc, 4096, 8192), jnp.float4_e2m1fn), s((n_loc, 8, 8192), jnp.bfloat16),
+                s((n_loc, 4096, 4096), jnp.float4_e2m1fn), s((n_loc, 8, 4096), jnp.bfloat16),
+                s((4096, post_c), jnp.float8_e4m3fn), s((8192, qkv_c), jnp.float8_e4m3fn),
+                s((8192, o_in), jnp.float8_e4m3fn), s((1, v_cols), jnp.float32),
+                s((n_pg, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            ]
+
+        rep = [
+            s((nrep, 4096, 8192), jnp.float4_e2m1fn), s((nrep, 8, 8192), jnp.bfloat16),
+            s((nrep, 4096, 4096), jnp.float4_e2m1fn), s((nrep, 8, 4096), jnp.bfloat16),
+            s((4, ws * nrep), jnp.int32),
+        ]
+        in_s = [
+            s((1,), jnp.int32), s((st_rows, 8192), jnp.float32), s((256, o_in), jnp.bfloat16),
+            s((256,), jnp.int32), s((256 * pps_a,), jnp.int32), s((257,), jnp.int32), s((257,), jnp.int32),
+            s((3,), jnp.int32),
+            *_lay(n_pg_a), *_lay(256 * pps_b),
+            s((256, 2, 128), jnp.float32), s((4,), jnp.float32), s((4,), jnp.float32),
+            *rep, *rep, s((256 * pps_b,), jnp.int32), s((3,), jnp.int32),
+        ]
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+                "SGLANG_TPU_KV_PACK_DENSE2": "1" if d2 else "0",
+                "SGLANG_TPU_KV_PACK_BD4": "1" if bd4 else "0",
+            },
+        ), jax.set_mesh(mesh):
+            sh = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh, P())) for x in in_s)
+            hlo = jax.jit(jax.shard_map(
+                lambda *a: mkk2.b1_moe_b2_rpad_k2_chip_sharded_jax(
+                    *a[:8], *a[8:21], *a[21:34],
+                    cos_sin_step=a[34], page_indices_b=a[47], distribution_b=a[48],
+                    rep_w1_a=a[37], rep_s1_a=a[38], rep_w2_a=a[39], rep_s2_a=a[40], replica_meta_a=a[41],
+                    rep_w1_b=a[42], rep_s1_b=a[43], rep_w2_b=a[44], rep_s2_b=a[45], replica_meta_b=a[46],
+                    free_params_a=a[35], free_params_b=a[36], world_size=ws,
+                    has_rope_a=(sw_a is not None), has_rope_b=(sw_b is not None),
+                    rpa_sliding_window_a=sw_a, rpa_sliding_window_b=sw_b,
+                    rpa_mode_str_a=rm_a, rpa_mode_str_b=rm_b,
+                    kv_pack_dense2=d2, kv_pack_bd4=bd4, replica_cost_mode="tiles",
+                    allow_large_b=True,
+                ),
+                mesh=mesh, in_specs=(P(),) * len(in_s), out_specs=(P(),) * 4, check_vma=False,
+            )).lower(*sh).compile().as_text()
+        assert f"muse_w20_k2_rpad_b256_tp{ws}_" in hlo and "conditional(" not in hlo
+        jax.clear_caches()
+        gc.collect()
+
+    _aot_b256(16, False, False, None, 2049, 32, 8, rm_512, rm_512)
+    _aot_b256(16, False, False, 2049, 2049, 8, 8, rm_512, rm_512)
+    _aot_b256(16, False, True, None, 2049, 33, 8, rm_d2, rm_d2)
+    _aot_b256(8, True, False, None, 2049, 33, 8, rm_d2, rm_d2)
+    _aot_b256(8, True, False, 2049, 2049, 8, 8, rm_d2, rm_d2)
+    jax.clear_caches()
+    gc.collect()
