@@ -6779,6 +6779,239 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                     self.assertIn("RPAm-", mlir_a)
                     self.assertNotIn("stablehlo.sort", mlir_a)
 
+    def test_w38_swa512_vmem_sw10_ring_mirror9_and_bf16_lead_shift(self):
+        """Verify Wave 23 w38 bq=512 SWA VMEM sw10 + ring_mirror_s=9 (slot 0 & slot 8) + TP=16 sw9_tail + 2-half bf16 lead shift parity (0.0 max diff) and TPU v7 AOT."""
+        import jax
+        import jax.numpy as jnp
+        from jax import export as jax_export
+        from jax.experimental.pallas import tpu as pltpu
+        from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_mod
+
+        interp = pltpu.InterpretParams(detect_races=True, uninitialized_memory="nan")
+        rng = np.random.default_rng(3808)
+        swa_base_opts = frozenset(
+            {
+                "stationary_q_m0_ring_fuse",
+                "skip_empty_cdma",
+                "mixed_s3",
+                "fp8_qk",
+                "bf16_pop",
+                "sub8_l",
+                "mk128",
+                "la2",
+                "mrb3",
+                "sw2048_fuse",
+                "sw_short_v2",
+                "unroll_up",
+            }
+        )
+
+        def _make_batch(sq_h, seqs, t_buf, use_d2, use_bd4):
+            q_tot = sum(q for q, _ in seqs)
+            pps_list = [(kv + 511) // 512 for _, kv in seqs]
+            max_pps = max(pps_list)
+            tot_pgs = sum(pps_list)
+            phys_pps = 128 if use_bd4 else (256 if use_d2 else 512)
+            q_np = rng.normal(0.0, 0.25, (1, t_buf, 4 * sq_h, 2, 128)).astype(
+                np.float32
+            )
+            kv_np = rng.normal(0.0, 0.20, (t_buf, 1, 4, 128)).astype(np.float32)
+            kvc_np = rng.normal(
+                0.0, 0.22, (tot_pgs + 2, phys_pps, 1, 4, 128)
+            ).astype(np.float32)
+            kvc_f8 = np.asarray(jnp.asarray(kvc_np, dtype=jnp.float8_e4m3fn))
+            kvc_u8 = kvc_f8.view(np.uint8).copy()
+            kvc_u8[-1, ...] = 0x7F
+            kvc_f8 = kvc_u8.view(kvc_f8.dtype)
+            kl = np.zeros((16,), dtype=np.int32)
+            pg = np.full((16 * max_pps,), tot_pgs + 1, dtype=np.int32)
+            cq = np.full((17,), q_tot, dtype=np.int32)
+            cq[0] = 0
+            ckv = np.arange(17, dtype=np.int32) * (max_pps * 512)
+            p_off = 0
+            q_run = 0
+            for si, (ql, kvl) in enumerate(seqs):
+                kl[si] = kvl
+                pg[si * max_pps : si * max_pps + pps_list[si]] = np.arange(
+                    p_off, p_off + pps_list[si], dtype=np.int32
+                )
+                p_off += pps_list[si]
+                q_run += ql
+                cq[si + 1] = q_run
+            return (
+                q_np,
+                kv_np,
+                kvc_f8,
+                kl,
+                pg,
+                cq,
+                ckv,
+                np.array([0, 0, len(seqs)], dtype=np.int32),
+            )
+
+        def _to_jax(batch):
+            q_np, kv_np, kvc_f8, kl, pg, cq, ckv, dist = batch
+            return (
+                jnp.asarray(q_np, dtype=jnp.bfloat16),
+                jnp.asarray(kv_np, dtype=jnp.float8_e4m3fn),
+                jnp.asarray(kvc_f8),
+                jnp.asarray(kl, dtype=jnp.int32),
+                jnp.asarray(pg, dtype=jnp.int32),
+                jnp.asarray(cq, dtype=jnp.int32),
+                jnp.asarray(ckv, dtype=jnp.int32),
+                jnp.asarray(dist, dtype=jnp.int32),
+            )
+
+        # 1. Exact bit-exact (0.0 max diff) parity of fused bq=512 SWA vs unfused
+        #    (sw2048_fuse disabled) across TP=8 & TP=16, 512B/D2/BD4, sw=2048 & 2049,
+        #    unaligned gaps (mod 256 in {1, 49, 70, 128, 254, 255}), crossing-2048,
+        #    ring wraparound at s_lo % 32 == 31 (gap=10033 -> mirrors slot 0 & slot 8!),
+        #    and lead_f in {1, 5, 14, 15} across full & partial tail blocks!
+        parity_cases = (
+            # TP=8 512B: ring-wrap s_lo%32==31 (gap=10033) + lead_f=5 + crossing-2048 + w_off==0 (gap%256==255)
+            (
+                "tp8_512b_wrap31_cross_woff0_sw2048",
+                2,
+                False,
+                False,
+                2048,
+                [(5, 5), (512, 10545), (1093, 2699), (512, 2815 + 512)],
+                2560,
+            ),
+            # TP=8 D2: multi-offset unaligned (gap%256 in {1, 128, 254}) + lead_f=15
+            (
+                "tp8_d2_unalign_offsets_lead15_sw2048",
+                2,
+                True,
+                False,
+                2048,
+                [(15, 15), (512, 2049 + 512), (512, 2176 + 512), (512, 2302 + 512)],
+                2048,
+            ),
+            # TP=16 BD4: exercises _sw10_512_fast (s_lo%32==31 wrap) + _sw9_512_tail
+            # across valid_bq_rows in {17, 256, 273, 511} & lead_f in {0, 1, 15} & 8192 wrap!
+            (
+                "tp16_bd4_wrap31_sw9tail_leads_sw2048",
+                1,
+                False,
+                True,
+                2048,
+                [(15, 15), (511, 2560 + 511), (17, 8192 + 17), (273, 7936 + 273), (512, 10033 + 512)],
+                1536,
+            ),
+            # TP=16 512B sw=2049: exercises sliding_window==2049 path (ut<=, lt>=) + valid_bq_rows==256 tail
+            (
+                "tp16_512b_sw2049_unalign_and_tail256",
+                1,
+                False,
+                False,
+                2049,
+                [(7, 7), (512, 2048 + 70 + 512), (256, 2560 + 256)],
+                1024,
+            ),
+        )
+        for tag, sq_h, use_d2, use_bd4, sw_val, seqs, t_buf in parity_cases:
+            with self.subTest(parity=tag):
+                batch_np = _make_batch(sq_h, seqs, t_buf, use_d2, use_bd4)
+                q_tot = sum(q for q, _ in seqs)
+                opts_fused = swa_base_opts | ({"tp16_sq"} if sq_h == 1 else set())
+                # For sw=2049, allow_sw_fuse is always True for m0_ring_fuse, so
+                # compare against bq_sz=256 (no sw10_512 / sw9_512_tail) with the same a3_out layout.
+                opts_ref = (opts_fused - {"sw2048_fuse"}) if sw_val == 2048 else opts_fused
+                ref_m_blocks = (512, 2048, 256, 512) if sw_val == 2048 else (256, 2048, 256, 512)
+                common_kw = dict(
+                    sm_scale=0.125,
+                    sliding_window=sw_val,
+                    _fused_out_pack=sq_h,
+                    _prepared_inputs=True,
+                    _skip_decode=True,
+                    _a3_out_layout=True,
+                    _kv_pack_dense2=use_d2,
+                    _kv_pack_bd4=use_bd4,
+                    _interpret=interp,
+                )
+                q_j, kv_j, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j = _to_jax(
+                    batch_np
+                )
+                out_ref, _ = rpa_v3_mod.ragged_paged_attention(
+                    q_j, kv_j, None, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j, None, None,
+                    m_block_sizes=ref_m_blocks,
+                    _prefill_opts=opts_ref,
+                    **common_kw,
+                )
+                q_j, kv_j, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j = _to_jax(
+                    batch_np
+                )
+                out_w38, _ = rpa_v3_mod.ragged_paged_attention(
+                    q_j, kv_j, None, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j, None, None,
+                    m_block_sizes=(512, 2048, 256, 512),
+                    _prefill_opts=opts_fused | {"poison_vmem_nan"},
+                    **common_kw,
+                )
+                a0 = np.asarray(out_ref[:q_tot], dtype=np.float32)
+                a1 = np.asarray(out_w38[:q_tot], dtype=np.float32)
+                self.assertTrue(np.all(np.isfinite(a1)), f"{tag}: non-finite output")
+                self.assertEqual(
+                    float(np.max(np.abs(a0 - a1))),
+                    0.0,
+                    f"{tag}: mismatch vs unfused reference",
+                )
+
+        # 2. TPU v7 AOT exports across TP=8 512B/D2 and TP=16 512B/BD4 bq=512 SWA.
+        try:
+            from jax._src import tpu_info as _tpu_info  # noqa: F401
+        except ImportError:
+            self.skipTest("jax._src.tpu_info not available in lightweight CPU venv")
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        with (
+            patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            for tag, sq_h, q_l, d2_a, bd4_a, phys_pps in (
+                ("tp8_512b_swa512_16k", 2, 16384, False, False, 512),
+                ("tp8_d2_swa512_16k", 2, 16384, True, False, 256),
+                ("tp16_512b_swa512_24k", 1, 24576, False, False, 512),
+                ("tp16_bd4_swa512_24k", 1, 24576, False, True, 128),
+            ):
+                with self.subTest(aot=tag):
+                    opts_a = swa_base_opts | ({"tp16_sq"} if sq_h == 1 else set())
+                    exp_a = jax_export.export(
+                        jax.jit(
+                            lambda q, kv, c, kl_i, pi_i, cq_i, ckv_i, d: rpa_v3_mod.ragged_paged_attention(
+                                q, kv, None, c, kl_i, pi_i, cq_i, ckv_i, d, None, None,
+                                sm_scale=0.125,
+                                sliding_window=2048,
+                                k_scale=1.0,
+                                v_scale=1.0,
+                                m_block_sizes=(512, 2048, 256, 512),
+                                _prefill_opts=opts_a,
+                                _fused_out_pack=sq_h,
+                                _prepared_inputs=True,
+                                _skip_decode=True,
+                                _a3_out_layout=True,
+                                _kv_pack_dense2=d2_a,
+                                _kv_pack_bd4=bd4_a,
+                            )
+                        ),
+                        platforms=["tpu"],
+                    )(
+                        jax.ShapeDtypeStruct((1, q_l, 4 * sq_h, 2, 128), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((q_l, 1, 4, 128), jnp.float8_e4m3fn),
+                        jax.ShapeDtypeStruct((1024, phys_pps, 1, 4, 128), jnp.float8_e4m3fn),
+                        jax.ShapeDtypeStruct((64,), jnp.int32),
+                        jax.ShapeDtypeStruct((64 * 16,), jnp.int32),
+                        jax.ShapeDtypeStruct((65,), jnp.int32),
+                        jax.ShapeDtypeStruct((65,), jnp.int32),
+                        jax.ShapeDtypeStruct((3,), jnp.int32),
+                    )
+                    mlir_a = exp_a.mlir_module()
+                    self.assertIn("RPAm-", mlir_a)
+                    self.assertNotIn("stablehlo.sort", mlir_a)
+
 
 if __name__ == "__main__":
     unittest.main()
