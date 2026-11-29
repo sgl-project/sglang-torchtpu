@@ -1316,7 +1316,7 @@ def _k2_chip_sharded_kernel(
         scope2_shapes=step_c_scope2_shapes_b,
         skip_s_load=True,
         skip_s_store=False,
-        prestarted_wo=(prestart_wo and (not interpret_mode)),
+        prestarted_wo=(prestart_wo and (wo_buf_outer is not None) and (not interpret_mode)),
         next_lay_wo_hbm=None,
         next_lay_vecs_hbm=None,
     )
@@ -3677,7 +3677,7 @@ def _k2_replicated_b16_kernel(
         scope2_shapes=step_c_scope2_shapes_b,
         skip_s_load=True,
         skip_s_store=False,
-        prestarted_wo=(prestart_wo and (not interpret_mode)),
+        prestarted_wo=(prestart_wo and (wo_buf_outer is not None) and (not interpret_mode)),
         prestarted_wpre=(prestart_wpre and (not interpret_mode)),
         next_lay_wo_hbm=None,
         next_lay_wpre_hbm=None,

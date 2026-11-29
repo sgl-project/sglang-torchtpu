@@ -3316,6 +3316,36 @@ def resolve_step_c_rpa_plan(
     ):
         return cfg_rpa, one_block_per_seq, cfg_rpa.max_ring_pages, False, False
 
+    raw_toks = set(
+        (rpa_mode_str or "").strip().lower().replace(",", "_").replace("-", "_").split("_")
+    )
+    # Wave-24: auto-promote uncompressed 512B swabatch grouping inside fused Step (c) when not
+    # explicitly opted out (nobatch4/b1/s2): on TPU7x silicon (both TP=8 and TP=16), g=4 s=4
+    # dominates B=32/64 (-17.4/-33.6 us/pair TP=8 & -29.4 us/pair TP=16 vs g=1; -6.1/-11.5/-11.9
+    # us/pair vs batch2), while grp_limit=40*512 cleanly caps B=128/256 at g=2 s=4 (-34.6..-79.9
+    # us/pair vs g=1).
+    if (
+        cfg_rpa.loop_kind == "swabatch"
+        and (not kv_pack_dense2)
+        and (not kv_pack_bd4)
+        and one_block_per_seq
+        and (not cfg_rpa.fp8_dots)
+        and eff_b >= 32
+        and eff_b == eff_seqs
+        and sh_grp == 0
+        and cfg_rpa.num_slots >= 3
+        and ("nobatch4" not in raw_toks)
+        and ("b1" not in raw_toks)
+        and cfg_rpa.swabatch_group_size < 4
+    ):
+        no_fold = "nofold" in raw_toks
+        cfg_rpa = dataclasses.replace(
+            cfg_rpa,
+            swabatch_group_size=4,
+            fold_col=(cfg_rpa.fold_col or (not no_fold)),
+            fold_128=(cfg_rpa.fold_128 or (not no_fold)),
+        )
+
     eff_grp = 1
     use_grp_vec = False
     if cfg_rpa.swabatch_group_size > 1 and eff_b == eff_seqs and sh_grp == 0:
@@ -4637,8 +4667,12 @@ def write_decode_kv_multi_layer_jax(
     pack_factor = 4 if kv_pack_bd4 else (2 if kv_pack_dense2 else 1)
     pack_mask = pack_factor - 1
     page_size = phys_page_size * pack_factor
-    use_vec8_4d = (not is_bundle) and is_packed
-    layer_chunk = (8 if t_tokens > 128 else 24) if is_bundle else n_wr_layers
+    use_vec8_4d = is_packed
+    layer_chunk = (
+        (min(n_wr_layers, 24) if use_vec8_4d else (8 if t_tokens > 128 else 24))
+        if is_bundle
+        else n_wr_layers
+    )
     t_pad = align_to(max(t_tokens, 1), 8)
     seq_pad = align_to(max(max_num_seqs, 1), 8)
 
@@ -4796,9 +4830,13 @@ def write_decode_kv_multi_layer_jax(
                                     ) * phys_page_size + row_in_pg
                                     pltpu.make_async_copy(
                                         src_ref=cache_in_refs[0].at[pl.ds(dst_row, 1)],
-                                        dst_ref=rmw_vmem.at[
-                                            li * seq_pad + seq_idx, pl.ds(0, 1)
-                                        ],
+                                        dst_ref=(
+                                            rmw_vmem.at[pl.ds(li * seq_pad + seq_idx, 1)]
+                                            if use_vec8_4d
+                                            else rmw_vmem.at[
+                                                li * seq_pad + seq_idx, pl.ds(0, 1)
+                                            ]
+                                        ),
                                         sem=rmw_sem.at[0],
                                     ).start()
 
@@ -4883,7 +4921,18 @@ def write_decode_kv_multi_layer_jax(
                             )
                             hi_flag = (sl_b & 1) != 0
 
-                        for li in range(n_wr_layers):
+                        dst_base_8 = []
+                        for k in range(8):
+                            sk = base_s + k
+                            _, _, _, _pos, pg_k, rip_k = _seq_meta(sk)
+                            if is_bundle:
+                                dst_base_8.append(
+                                    pg_k * (n_pool_layers * phys_page_size) + rip_k
+                                )
+                            else:
+                                dst_base_8.append(pg_k * phys_page_size + rip_k)
+
+                        def _pack_and_dma_layer(li, dst_out_ref, lid_off):
                             raw8 = _read_4d_8rows_u32(
                                 kv_chunk_vmem, li * t_pad + base_s, interpret_mode=interpret_mode
                             ) & jnp.uint32(0xFFFF)
@@ -4906,29 +4955,43 @@ def write_decode_kv_multi_layer_jax(
                             _store_4d_8rows_u32(
                                 w_vmem, w_cur + li * 8, p8, interpret_mode=interpret_mode
                             )
-
-                        for k in range(8):
-                            sk = base_s + k
-                            _, _, _, pos, pg, row_in_pg = _seq_meta(sk)
-                            dst_row = pg * phys_page_size + row_in_pg
-                            for li in range(n_wr_layers):
+                            for k in range(8):
                                 pltpu.make_async_copy(
                                     src_ref=w_vmem.at[pl.ds(w_cur + li * 8 + k, 1)],
-                                    dst_ref=cache_out_refs[li].at[pl.ds(dst_row, 1)],
+                                    dst_ref=dst_out_ref.at[
+                                        pl.ds(dst_base_8[k] + lid_off, 1)
+                                    ],
                                     sem=out_sem.at[0],
                                 ).start()
-                        return w_cur + 8 * n_wr_layers
+
+                        if is_bundle:
+
+                            @pl.loop(0, l_cnt)
+                            def _li_b(li):
+                                lid = meta_ref[off_lids + l_lo + li]
+                                _pack_and_dma_layer(
+                                    li, cache_out_refs[0], lid * phys_page_size
+                                )
+
+                        else:
+                            for li in range(n_wr_layers):
+                                _pack_and_dma_layer(li, cache_out_refs[li], jnp.int32(0))
+                        return w_cur + 8 * l_cnt
+
+                    kv_stride = t_pad if direct_seq_hbm else t_tokens
 
                     def _wr_seq_scalar(s_idx, _unused):
                         qs, ql, act, pos, pg, rip = _seq_meta(s_idx)
 
                         @pl.when(act & (ql == 1))
                         def _pack_tail():
-                            dst_row = pg * phys_page_size + rip
                             slot = pos & pack_mask
-                            for li in range(n_wr_layers):
+
+                            def _one_sc(li, dst_out_ref, dst_row):
                                 raw_u16 = _load_new_kv_1row_u16(
-                                    kv_chunk_vmem, li * t_pad + qs, interpret_mode=interpret_mode
+                                    kv_chunk_vmem,
+                                    li * kv_stride + qs,
+                                    interpret_mode=interpret_mode,
                                 )
                                 u16_ev = (
                                     jnp.where(lane_lt_64, raw_u16, jnp.uint32(0))
@@ -4937,14 +5000,19 @@ def write_decode_kv_multi_layer_jax(
                                 )
 
                                 @pl.when(slot == 0)
-                                def _s0_sc(li=li, u16_ev=u16_ev, dst_row=dst_row):
+                                def _s0_sc():
                                     _store_vmem_row_and_dma(
-                                        w_sc_5d, li, cache_out_refs[li], dst_row, u16_ev, out_sem,
+                                        w_sc_5d,
+                                        li,
+                                        dst_out_ref,
+                                        dst_row,
+                                        u16_ev,
+                                        out_sem,
                                         interpret_mode=interpret_mode,
                                     )
 
                                 @pl.when(slot != 0)
-                                def _srmw_sc(li=li, u16_ev=u16_ev, dst_row=dst_row):
+                                def _srmw_sc():
                                     blk_u32 = _read_4d_8rows_u32(
                                         rmw_vmem,
                                         li * seq_pad + (s_idx // 8) * 8,
@@ -4968,11 +5036,32 @@ def write_decode_kv_multi_layer_jax(
                                         interpret_mode=interpret_mode,
                                     )
                                     _store_vmem_row_and_dma(
-                                        w_sc_5d, li, cache_out_refs[li], dst_row, pk, out_sem,
+                                        w_sc_5d,
+                                        li,
+                                        dst_out_ref,
+                                        dst_row,
+                                        pk,
+                                        out_sem,
                                         interpret_mode=interpret_mode,
                                     )
 
-                            wref = w_sc_5d.at[pl.ds(0, n_wr_layers), pl.ds(0, 1)]
+                            if is_bundle:
+
+                                @pl.loop(0, l_cnt)
+                                def _li_sc(li):
+                                    lid = meta_ref[off_lids + l_lo + li]
+                                    _one_sc(
+                                        li,
+                                        cache_out_refs[0],
+                                        (pg * n_pool_layers + lid) * phys_page_size + rip,
+                                    )
+
+                            else:
+                                dst_row = pg * phys_page_size + rip
+                                for li in range(n_wr_layers):
+                                    _one_sc(li, cache_out_refs[li], dst_row)
+
+                            wref = w_sc_5d.at[pl.ds(0, l_cnt), pl.ds(0, 1)]
                             pltpu.make_async_copy(wref, wref, out_sem.at[0]).wait()
 
                         return jnp.int32(0)
@@ -5108,11 +5197,12 @@ def write_decode_kv_multi_layer_jax(
                 _emit_chunk(jnp.int32(0))
 
         if use_vec8_4d:
+            eff_ch = layer_chunk if is_bundle else n_wr_layers
             scratches = [
-                pltpu.VMEM((n_wr_layers * t_pad, *kv_tail_shape), cache_dtype),
-                pltpu.VMEM((n_wr_layers * seq_pad, 1, 4, 128), cache_dtype),
-                pltpu.VMEM((n_wr_layers * t_pad, 1, 4, 128), cache_dtype),
-                pltpu.VMEM((n_wr_layers, 8, 1, 4, 128), cache_dtype),
+                pltpu.VMEM((eff_ch * t_pad, *kv_tail_shape), cache_dtype),
+                pltpu.VMEM((eff_ch * seq_pad, 1, 4, 128), cache_dtype),
+                pltpu.VMEM((eff_ch * t_pad, 1, 4, 128), cache_dtype),
+                pltpu.VMEM((eff_ch, 8, 1, 4, 128), cache_dtype),
                 pltpu.SemaphoreType.DMA((1,)),
                 pltpu.SemaphoreType.DMA((1,)),
                 pltpu.SemaphoreType.DMA((1,)),
