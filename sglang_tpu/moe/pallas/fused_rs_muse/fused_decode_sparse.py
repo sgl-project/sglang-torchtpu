@@ -719,6 +719,7 @@ def _fp4_gmm_chunked(
     init_acc: jax.Array | None = None,
     nc_split512: bool = False,
     k512_chain: bool = False,
+    hoist_x_m16: bool = False,
 ) -> jax.Array:
     """Compute ``x[0:m_rows, k_offset:k_offset+k_dim] @ w[:, n0:n0+nc]`` in FP32 over K256 chunks."""
     gpc = _KC // _FP4_GROUP
@@ -739,6 +740,74 @@ def _fp4_gmm_chunked(
         chunks_per_sb = eff_sb // _KC
         x_read_m_s = max(32, read_m) if use_w4a8 else read_m
         b_off_s = k_offset // _KC
+        if (
+            hoist_x_m16
+            and (not k512_chain)
+            and n_sub == 2
+            and sub_nc == 512
+            and m_rows == 16
+        ):
+            # Share each [16, 256] x (and W4A8 scale) load across both 512-col halves.
+            s0_all = (
+                s_ref[pl.ds(0, n_real_sb), pl.ds(n0, sub_nc)]
+                if can_hoist_s
+                else None
+            )
+            s1_all = (
+                s_ref[pl.ds(0, n_real_sb), pl.ds(n0 + sub_nc, sub_nc)]
+                if can_hoist_s
+                else None
+            )
+            acc0 = init_acc[:, :sub_nc] if init_acc is not None else None
+            acc1 = init_acc[:, sub_nc:] if init_acc is not None else None
+            for sb_id in range(n_sb):
+                c0 = sb_id * _KC
+                x = x_2d_ref[pl.ds(0, x_read_m_s), pl.ds(k_offset + c0, _KC)]
+                if x_read_m_s != m_rows:
+                    x = x[:m_rows, :]
+                x_sc = (
+                    lhs_sc_ref[
+                        pl.ds(0, read_m), pl.ds((b_off_s + (c0 // _KC)) * 128, 128)
+                    ]
+                    if use_w4a8
+                    else None
+                )
+                real_sb = c0 // scale_block
+                w0 = pltpu.bitcast(
+                    w_ref[
+                        pl.ds(c0 // _FP4_PACK, _KC // _FP4_PACK),
+                        pl.ds(n0, sub_nc),
+                    ],
+                    jnp.float4_e2m1fn,
+                ).astype(jnp.float8_e4m3fn)
+                p0 = jnp.dot(x, w0, preferred_element_type=jnp.float32)
+                if use_w4a8:
+                    p0 = p0 * x_sc[:, 0:1]
+                sv0 = (
+                    s0_all[real_sb : real_sb + 1, :]
+                    if s0_all is not None
+                    else s_ref[pl.ds(real_sb, 1), pl.ds(n0, sub_nc)]
+                ).astype(jnp.float32)
+                sc0 = p0 * sv0
+                acc0 = sc0 if acc0 is None else acc0 + sc0
+                w1 = pltpu.bitcast(
+                    w_ref[
+                        pl.ds(c0 // _FP4_PACK, _KC // _FP4_PACK),
+                        pl.ds(n0 + sub_nc, sub_nc),
+                    ],
+                    jnp.float4_e2m1fn,
+                ).astype(jnp.float8_e4m3fn)
+                p1 = jnp.dot(x, w1, preferred_element_type=jnp.float32)
+                if use_w4a8:
+                    p1 = p1 * x_sc[:, 0:1]
+                sv1 = (
+                    s1_all[real_sb : real_sb + 1, :]
+                    if s1_all is not None
+                    else s_ref[pl.ds(real_sb, 1), pl.ds(n0 + sub_nc, sub_nc)]
+                ).astype(jnp.float32)
+                sc1 = p1 * sv1
+                acc1 = sc1 if acc1 is None else acc1 + sc1
+            return jnp.concatenate([acc0, acc1], axis=1)
         accs: list[jax.Array] = []
         for si in range(n_sub):
             col0 = n0 + si * sub_nc
@@ -2273,9 +2342,26 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         # Safe in B>=256 (tile_m>=64 with fori_loop unroll=2) and standalone/L61-without-B2.
         # Gated off inside B1+MoE+B2(+RPA) superkernels (K2/L60) at B<=128 (tile_m<64) to avoid I-cache bloat.
         allow_nc1024_m64 = (tile_m >= 64) or (not is_b1_moe_b2)
-    # Unrolling n_strips=4 across large tiles (tile_m >= 64) bloats IMEM and thrashes TPU7x I-cache;
-    # keep 4-strip unrolling only for tile_m < 64 (B<=64), and use fori_loop (unroll<=2) for tile_m >= 64.
-    max_strip_unroll = 4 if (cfg.unroll_strips and tile_m < 64) else 2
+    # Unrolling n_strips=4 across m=64 tiles (or extra strips on EP=16 BD4 / EP=8 B=128) bloats IMEM
+    # and thrashes TPU7x I-cache; on EP=8 at B>=256 unroll m<=32 (4 strips), while preserving compact
+    # (4 if tile_m < 64 else 2) unrolling for EP=8 B<=128 and all EP=16 shapes.
+    use_hoist_x_m16 = is_k256 and (batch_size >= 128)
+
+    def _strip_unroll_limit(m_rows: int) -> int:
+        if not cfg.unroll_strips:
+            return 2
+        if ep == 8 and tile_m >= 64:
+            return 4 if m_rows <= 32 else 2
+        return 4 if tile_m < 64 else 2
+
+    def _run_strip_loop(n_strips: int, m_rows: int, step_fn, init_carry):
+        max_unr = _strip_unroll_limit(m_rows)
+        if n_strips <= max_unr:
+            carry = init_carry
+            for jj in range(n_strips):
+                carry = step_fn(jj, carry)
+            return carry
+        return lax.fori_loop(0, n_strips, step_fn, init_carry)
 
     start_s3_part = plan_res.dma_ops.start_s3_part
     wait_s3_part = plan_res.dma_ops.wait_s3_part
@@ -2347,6 +2433,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 hoist_scales=cfg.hoist_k256_scales,
                 nc_split512=cfg.nc_split512,
                 k512_chain=cfg.k512_chain,
+                hoist_x_m16=use_hoist_x_m16,
             )
             if not is_up:
                 sg_bf = jax.nn.silu(res).astype(jnp.bfloat16)
@@ -2363,13 +2450,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 )
             return carry
 
-        n_strips = width // nc
-        max_unr = max_strip_unroll
-        if n_strips <= max_unr:
-            for jj in range(n_strips):
-                _strip(jj, 0)
-        else:
-            lax.fori_loop(0, n_strips, _strip, 0)
+        _run_strip_loop(width // nc, m_rows, _strip, 0)
 
     @jax.named_scope("gmm1_k2")
     def _run_k2_proj_half(
@@ -2420,6 +2501,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     k_offset=0,
                     nc_split512=cfg.nc_split512,
                     k512_chain=cfg.k512_chain,
+                    hoist_x_m16=use_hoist_x_m16,
                 )
                 acc_dst[pl.ds(0, m_rows), pl.ds(n0, nc)] = p0
                 return carry
@@ -2452,6 +2534,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 init_acc=acc_dst[pl.ds(0, m_rows), pl.ds(n0, nc)],
                 nc_split512=cfg.nc_split512,
                 k512_chain=cfg.k512_chain,
+                hoist_x_m16=use_hoist_x_m16,
             )
             u = _fp4_gmm_chunked(
                 lhs_eff,
@@ -2470,6 +2553,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 init_acc=acc_dst[pl.ds(0, m_rows), pl.ds(u_n0, nc)],
                 nc_split512=cfg.nc_split512,
                 k512_chain=cfg.k512_chain,
+                hoist_x_m16=use_hoist_x_m16,
             )
             h = (
                 jax.nn.silu(g).astype(jnp.bfloat16).astype(jnp.float32) * u
@@ -2477,13 +2561,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             act_dst[pl.ds(0, write_m), pl.ds(n0, nc)] = _pad_rows_to(h, write_m)
             return carry
 
-        n_s1 = _I // nc
-        max_unr1 = max_strip_unroll
-        if n_s1 <= max_unr1:
-            for jj in range(n_s1):
-                _strip_k1(jj, 0)
-        else:
-            lax.fori_loop(0, n_s1, _strip_k1, 0)
+        _run_strip_loop(_I // nc, m_rows, _strip_k1, 0)
 
     @jax.named_scope("gmm1")
     def _run_gmm1_slice(
@@ -2563,6 +2641,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     hoist_scales=cfg.hoist_k256_scales,
                     nc_split512=cfg.nc_split512,
                     k512_chain=cfg.k512_chain,
+                    hoist_x_m16=use_hoist_x_m16,
                 )
                 sg_bf = jax.nn.silu(g).astype(jnp.bfloat16)
                 act_dst[pl.ds(0, write_m), col_out] = _pad_rows_to(
@@ -2583,6 +2662,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     hoist_scales=cfg.hoist_k256_scales,
                     nc_split512=cfg.nc_split512,
                     k512_chain=cfg.k512_chain,
+                    hoist_x_m16=use_hoist_x_m16,
                 )
                 sg_read = act_dst[pl.ds(0, write_m), col_out]
                 if m_rows == 8:
@@ -2591,13 +2671,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 act_dst[pl.ds(0, write_m), col_out] = _pad_rows_to(h, write_m)
             return carry
 
-        n_strips = width // nc
-        max_unr = max_strip_unroll
-        if n_strips <= max_unr:
-            for jj in range(n_strips):
-                _strip(jj, 0)
-        else:
-            lax.fori_loop(0, n_strips, _strip, 0)
+        _run_strip_loop(width // nc, m_rows, _strip, 0)
 
     @jax.named_scope("gmm2")
     def _run_gmm2_slice(
@@ -2655,6 +2729,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 hoist_scales=cfg.hoist_k256_scales,
                 nc_split512=cfg.nc_split512,
                 k512_chain=cfg.k512_chain,
+                hoist_x_m16=use_hoist_x_m16,
             ).astype(jnp.bfloat16)
             g_col = gain_f32_buf[0:1, col_out]
             if cfg.norm_f32_stage:
@@ -2670,13 +2745,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 )
             return sq_acc
 
-        n_strips = width // nc
-        max_unr = max_strip_unroll
-        if n_strips <= max_unr:
-            for jj in range(n_strips):
-                sq_sum = _strip(jj, sq_sum)
-            return sq_sum
-        return lax.fori_loop(0, n_strips, _strip, sq_sum)
+        return _run_strip_loop(width // nc, m_rows, _strip, sq_sum)
 
     # =========================================================================
     # 6A. DENSE-ROWS EXECUTION LOOP (for K256 B <= 64 — zero pack/gather/switch!)

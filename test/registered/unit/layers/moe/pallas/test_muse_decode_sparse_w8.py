@@ -5896,6 +5896,232 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
                 )
                 self.assertIn("tpu_custom_call", comp.as_text())
 
+    def test_w26_pack4_unroll_and_hoist_x_m16_parity_and_aot(self):
+        from unittest import mock
+        from sglang_tpu.moe.pallas.fused_rs_muse import (
+            fused_decode_routing as rt_mod,
+            fused_decode_sparse as v1_mod,
+        )
+
+        try:
+            import jax
+            import jax.numpy as jnp
+            from jax.experimental import pallas as pl
+            from jax.experimental.pallas import tpu as pltpu
+            from jax.experimental.topologies import get_topology_desc
+            from jax.sharding import Mesh, PartitionSpec as P
+        except Exception as exc:
+            self.skipTest(f"JAX/Pallas TPU unavailable: {exc}")
+
+        rng = np.random.default_rng(20262635)
+        interp = pltpu.InterpretParams(
+            dma_execution_mode="on_wait",
+            detect_races=True,
+            **(
+                {"uninitialized_memory": "nan"}
+                if "uninitialized_memory" in pltpu.InterpretParams.__annotations__
+                else {}
+            ),
+        )
+
+        # 1. Bit-exact _fp4_gmm_chunked(..., hoist_x_m16=True vs False) under BF16 & W4A8 + race check.
+        m_rows, k_dim, nc, sb = 16, 4096, 1024, 512
+        x_np = rng.normal(0.0, 0.3, size=(m_rows, k_dim)).astype(np.float32)
+        x_fp8_np = np.clip(x_np, -448.0, 448.0)
+        x_sc_np = rng.uniform(0.05, 0.5, size=(m_rows, (k_dim // 256) * 128)).astype(np.float32)
+        w_u32 = rng.integers(0, 0xFFFFFFFF, size=(k_dim // 8, nc), dtype=np.uint32)
+        s_np = rng.uniform(0.01, 0.08, size=(k_dim // sb, nc)).astype(np.float32)
+        init_np = rng.normal(0.0, 0.1, size=(m_rows, nc)).astype(np.float32)
+
+        def _run_gmm_hoist(*, hoist: bool, use_w4a8: bool, with_init: bool):
+            def _kern(x_r, w_r, s_r, sc_r, i_r, out_r):
+                out_r[...] = v1_mod._fp4_gmm_chunked(
+                    x_r,
+                    w_r,
+                    s_r,
+                    m_rows,
+                    k_dim,
+                    0,
+                    nc,
+                    True,
+                    sb,
+                    lhs_sc_ref=sc_r if use_w4a8 else None,
+                    hoist_scales=True,
+                    init_acc=i_r[...] if with_init else None,
+                    nc_split512=True,
+                    k512_chain=False,
+                    hoist_x_m16=hoist,
+                )
+
+            x_arg = jnp.asarray(
+                np.pad(x_fp8_np, ((0, 16), (0, 0))) if use_w4a8 else x_np,
+                jnp.float8_e4m3fn if use_w4a8 else jnp.bfloat16,
+            )
+            w_arg = jnp.asarray(w_u32, jnp.uint32)
+            s_arg = jnp.asarray(s_np, jnp.bfloat16)
+            sc_arg = jnp.asarray(x_sc_np, jnp.float32)
+            i_arg = jnp.asarray(init_np, jnp.float32)
+            out_shape = jax.ShapeDtypeStruct((m_rows, nc), jnp.float32)
+            v_sp = pl.BlockSpec(memory_space=pltpu.VMEM)
+            return pl.pallas_call(
+                _kern,
+                out_shape=out_shape,
+                in_specs=(v_sp, v_sp, v_sp, v_sp, v_sp),
+                out_specs=v_sp,
+                interpret=interp,
+            )(x_arg, w_arg, s_arg, sc_arg, i_arg)
+
+        for use_w4a8, with_init in ((False, False), (True, False), (True, True)):
+            ref = np.asarray(_run_gmm_hoist(hoist=False, use_w4a8=use_w4a8, with_init=with_init))
+            got = np.asarray(_run_gmm_hoist(hoist=True, use_w4a8=use_w4a8, with_init=with_init))
+            self.assertEqual(float(np.max(np.abs(ref - got))), 0.0)
+
+        # 2. Bit-exact 4-token pack_active_tokens_smem vs scalar reference under InterpretParams.
+        for batch_sz in (8, 64, 128):
+            e_per_owner, num_rep = 32, 8
+            max_exec = e_per_owner + num_rep
+            r_pack = np.zeros((batch_sz, 128), dtype=np.int32)
+            n_hits = rng.integers(0, 5, size=(batch_sz,), dtype=np.int32)
+            r_pack[:, 0] = n_hits
+            cand_exec = rng.integers(0, max_exec, size=(max_exec,), dtype=np.int32)
+            cand_exec = np.where(np.arange(max_exec) % 3 == 0, -1, cand_exec).astype(np.int32)
+            exec_cnt = np.zeros((max_exec,), dtype=np.int32)
+            for t in range(batch_sz):
+                h = int(n_hits[t])
+                if h > 0:
+                    cands = rng.integers(0, max_exec, size=(h,), dtype=np.int32)
+                    ws = rng.uniform(0.05, 0.5, size=(h,)).astype(np.float32)
+                    r_pack[t, 1 : 1 + h] = cands
+                    r_pack[t, 16 : 16 + h] = ws.view(np.int32)
+                    for c in cands:
+                        k_v = int(cand_exec[c])
+                        if k_v >= 0:
+                            exec_cnt[k_v] += 1
+            exec_starts = np.zeros((max_exec + 2,), dtype=np.int32)
+            exec_starts[1 : max_exec + 1] = np.cumsum(exec_cnt)
+            total_tok = int(exec_starts[max_exec])
+            exp_ids = np.full((batch_sz * 8 + 1,), -1, dtype=np.int32)
+            exp_ws = np.zeros((batch_sz * 8 + 1,), dtype=np.float32)
+            ptrs = exec_starts[:max_exec].copy()
+            for t in range(batch_sz):
+                for j in range(int(n_hits[t])):
+                    k_v = int(cand_exec[r_pack[t, 1 + j]])
+                    if k_v >= 0:
+                        pos = int(ptrs[k_v])
+                        exp_ids[pos] = t
+                        exp_ws[pos] = r_pack[t, 16 + j : 17 + j].view(np.float32)[0]
+                        ptrs[k_v] = pos + 1
+
+            def _run_pack(has_rep: bool, fast_gs_val: bool):
+                ce_eff = np.maximum(cand_exec, 0) if not has_rep else cand_exec
+                ec = np.zeros((max_exec,), dtype=np.int32)
+                for tt in range(batch_sz):
+                    for jj in range(int(n_hits[tt])):
+                        ec[int(ce_eff[r_pack[tt, 1 + jj]])] += 1
+                st0 = np.zeros((max_exec + 2,), dtype=np.int32)
+                st0[1 : max_exec + 1] = np.cumsum(ec)
+
+                def _pk_kern(rp_r, ce_r, ws_r, out_ids, out_ws, *, _hr=has_rep, _fg=fast_gs_val):
+                    sc_shapes = rt_mod.routing_scratch_shapes(batch_sz, max_exec, topk=8, num_experts=256)
+
+                    def _inner(*sc_refs):
+                        rs = rt_mod.RoutingScratch(*sc_refs)
+                        rs.route_pack_smem[...] = rp_r[...]
+                        rs.cand_exec_idx[pl.ds(0, max_exec)] = ce_r[...]
+                        rs.exec_write_ptr[pl.ds(0, max_exec)] = ws_r[:max_exec]
+                        rt_mod.pack_active_tokens_smem(
+                            batch_sz, rs, has_replicas=_hr, fast_gs=_fg
+                        )
+                        out_ids[...] = rs.packed_tok_ids[...]
+                        out_ws[...] = rs.packed_tok_w[...]
+
+                    pl.run_scoped(_inner, *sc_shapes)
+
+                s_sp = pl.BlockSpec(memory_space=pltpu.SMEM)
+                plen = max(128, batch_sz * 8) + 1
+                ids_out, ws_out = pl.pallas_call(
+                    _pk_kern,
+                    out_shape=(
+                        jax.ShapeDtypeStruct((plen,), jnp.int32),
+                        jax.ShapeDtypeStruct((plen,), jnp.float32),
+                    ),
+                    in_specs=(s_sp, s_sp, s_sp),
+                    out_specs=(s_sp, s_sp),
+                    interpret=interp,
+                )(jnp.asarray(r_pack), jnp.asarray(ce_eff), jnp.asarray(st0))
+                return np.asarray(ids_out), np.asarray(ws_out), st0
+
+            got_ids, got_ws, _ = _run_pack(True, True)
+            np.testing.assert_array_equal(got_ids[:total_tok], exp_ids[:total_tok])
+            np.testing.assert_array_equal(got_ws[:total_tok], exp_ws[:total_tok])
+            got_ids2, got_ws2, _ = _run_pack(True, False)
+            np.testing.assert_array_equal(got_ids2[:total_tok], exp_ids[:total_tok])
+            np.testing.assert_array_equal(got_ws2[:total_tok], exp_ws[:total_tok])
+            got_ids3, got_ws3, st_nr = _run_pack(False, True)
+            tot_nr = int(st_nr[max_exec])
+            self.assertGreaterEqual(tot_nr, total_tok)
+            self.assertTrue(np.all(got_ids3[:tot_nr] >= 0))
+            self.assertTrue(np.all(got_ws3[:tot_nr] > 0))
+
+        # 3. Verify 2x2x1 (TP=8) & 2x2x2 (TP=16) AOT compilation with TP=8 B>=256 m32_4 and compact B<=128/TP=16 unroll.
+        env_w26 = {
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_PLAN": "2",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STRIP_MODE": "adaptive",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_RB16": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_HOLDER_MASK": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_SPARSE_BRIDGE64": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "128",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_M": "64",
+        }
+        with mock.patch.dict(os.environ, env_w26):
+            for topo_name, ep in (("tpu7x:2x2x1", 8), ("tpu7x:2x2x2", 16)):
+                tpu_devs = get_topology_desc(topo_name, platform="tpu").devices
+                if len(tpu_devs) < ep:
+                    continue
+                key_fn = (
+                    (lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))
+                    if ep == 16
+                    else (lambda d: (d.coords[1], d.coords[0], d.core_on_chip))
+                )
+                tpu_mesh = Mesh(np.array(sorted(tpu_devs, key=key_fn)), ("model",))
+                e_local = 256 // ep
+                for b_sz in (64, 128, 256):
+                    cfg_b = v1_mod.default_sparse_decode_config(b_sz, ep, 512)
+                    shapes = (
+                        jax.ShapeDtypeStruct((1,), jnp.int32),
+                        jax.ShapeDtypeStruct((b_sz, 256), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((1, 256), jnp.float32),
+                        jax.ShapeDtypeStruct((b_sz, 4096), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((e_local, 4096, 8192), jnp.float4_e2m1fn),
+                        jax.ShapeDtypeStruct((e_local, 4096 // 512, 8192), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((e_local, 4096, 4096), jnp.float4_e2m1fn),
+                        jax.ShapeDtypeStruct((e_local, 4096 // 512, 4096), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((1, 4096), jnp.bfloat16),
+                    )
+                    comp = (
+                        jax.jit(
+                            jax.shard_map(
+                                lambda *args, _cfg=cfg_b, _ep=ep: v1_mod.fused_decode_sparse_from_logits(
+                                    *args, ep=_ep, return_sharded=True, config=_cfg
+                                ),
+                                mesh=tpu_mesh,
+                                in_specs=(P(),) * len(shapes),
+                                out_specs=P(),
+                                check_vma=False,
+                            )
+                        )
+                        .trace(*shapes)
+                        .lower(lowering_platforms=("tpu",))
+                        .compile()
+                    )
+                    self.assertIn("tpu_custom_call", comp.as_text())
+
 
 if __name__ == "__main__":
     unittest.main()
