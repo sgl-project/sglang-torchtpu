@@ -308,19 +308,63 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         kv_ring = self._block_draft_worker.kv_ring
         if kv_ring is None:
             return rows
+        floors = self._block_draft_worker.kv_ring_floors
+        assert floors is not None
         target_candidates = verify_input.verify_cache_candidates_cpu
         assert target_candidates is not None and verify_input.committed_lens is not None
         bs = target_candidates.shape[0]
+        req_rows = verify_input.req_pool_indices_cpu[:bs]
         ring_candidates = kv_ring.verify_candidates(
-            req_rows=verify_input.req_pool_indices_cpu[:bs],
+            req_rows=req_rows,
             committed_lens=verify_input.seq_lens_cpu[:bs],
             num_candidates=target_candidates.shape[1],
+            floors=floors.of(req_rows),
         )
         return select_verify_rows(
             padded_h2d(ring_candidates, rows.cache_locs.shape[0], self.device),
             verify_input.committed_lens,
             seq_lens,
             self.num_verify_rows,
+        )
+
+    def _extend_draft_kv_ring_slots(
+        self, batch: ScheduleBatch, positions: torch.Tensor
+    ) -> torch.Tensor:
+        """Draft ring slots of a prompt pass's rows. A newly placed request's
+        window starts at its cached prefix: the ring never got those rows."""
+        kv_ring = self._block_draft_worker.kv_ring
+        floors = self._block_draft_worker.kv_ring_floors
+        assert kv_ring is not None and floors is not None
+        req_rows = batch.req_pool_indices_cpu[: len(batch.reqs)]
+        floors.record(
+            req_rows=req_rows,
+            prefix_lens=batch.prefix_lens,
+            req_generation=self.target_worker.model_runner.req_to_token_pool.req_generation,
+        )
+        return kv_ring.extend_slots(
+            req_rows=req_rows,
+            prefix_lens=batch.prefix_lens,
+            extend_lens=batch.extend_lens,
+            positions=positions,
+            floors=floors.of(req_rows),
+        )
+
+    def _draft_seq_lens(
+        self, seq_lens: torch.Tensor, verify_input: TpuSpecVerifyInput
+    ) -> torch.Tensor:
+        """[pbs] lengths the draft block attends over: the target's, or with
+        the draft KV ring each request's length past its floor, so the draft
+        attention starts every request at kv index 0 = its floor."""
+        floors = self._block_draft_worker.kv_ring_floors
+        if floors is None:
+            return seq_lens
+        bs = verify_input.seq_lens_cpu.shape[0]
+        row_floors = floors.of(verify_input.req_pool_indices_cpu[:bs])
+        # A batch without prefix hits keeps the lengths and skips the upload.
+        if not bool(row_floors.any()):
+            return seq_lens
+        return seq_lens - padded_h2d(
+            row_floors.to(seq_lens.dtype), seq_lens.shape[0], self.device
         )
 
     def extend(
@@ -367,13 +411,9 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 ).to(cache_loc_cpu.dtype)
             elif full_to_swa is not None and not self.ships_pd_hidden:
                 cache_loc_cpu = full_to_swa[cache_loc_cpu].to(cache_loc_cpu.dtype)
-            kv_ring = self._block_draft_worker.kv_ring
-            if kv_ring is not None:
-                cache_loc_cpu = kv_ring.extend_slots(
-                    req_rows=batch.req_pool_indices_cpu[: len(batch.reqs)],
-                    prefix_lens=batch.prefix_lens,
-                    extend_lens=batch.extend_lens,
-                    positions=positions_cpu,
+            if self._block_draft_worker.kv_ring is not None:
+                cache_loc_cpu = self._extend_draft_kv_ring_slots(
+                    batch, positions_cpu
                 ).to(cache_loc_cpu.dtype)
         positions = pad_rows(positions_cpu, padded_rows).to(
             self.device, non_blocking=True
@@ -489,7 +529,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         inputs = build_draft_block_inputs(
             state.bonus_tokens,
             rows,
-            state.seq_lens,
+            self._draft_seq_lens(state.seq_lens, verify_input),
             live_mask,
             self._mask_token_id,
             width,
@@ -556,6 +596,15 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                     self._mask_token_id,
                     self._draft_block_width,
                 )
+            if self._block_draft_worker.kv_ring is not None:
+                # _draft_seq_lens' floor shift.
+                for padded_bs in self._bucket_sizes():
+                    seq_lens = torch.zeros(
+                        (padded_bs,), dtype=torch.int64, device=self.device
+                    )
+                    seq_lens - padded_h2d(
+                        torch.zeros((1,), dtype=torch.int64), padded_bs, self.device
+                    )
 
     def _warmup_draft_sampling(self) -> None:
         """The eager sampled-draft chain, plus step's verify-token cat and logits cast."""

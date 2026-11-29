@@ -29,7 +29,10 @@ from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.compilation.block_compile_policy import (
     TpuBlockSpecDecodeCompilePolicyMixin,
 )
-from sglang_tpu.experimental.speculative.dflash.draft_kv_ring import DraftKvRing
+from sglang_tpu.experimental.speculative.dflash.draft_kv_ring import (
+    DraftKvRing,
+    DraftKvRingFloors,
+)
 from sglang_tpu.experimental.speculative.draft_worker import TpuDraftWorker
 from sglang_tpu.experimental.speculative.spec_ops import sample_tokens
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
@@ -92,6 +95,7 @@ class TpuBlockDraftWorker(TpuDraftWorker):
     mask_token_id: int
     # Set by alloc_memory_pool when the draft KV lives in a per-request ring.
     kv_ring: DraftKvRing | None = None
+    kv_ring_floors: DraftKvRingFloors | None = None
 
     def alloc_memory_pool(
         self,
@@ -109,6 +113,7 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         assert memory_pool_config is not None and req_to_token_pool is not None
         self.kv_ring = self._create_kv_ring()
         num_req_rows, width = req_to_token_pool.req_to_token.shape
+        self.kv_ring_floors = DraftKvRingFloors(num_req_rows)
         # The draft never allocates rows; it only reads its own page table.
         draft_req_pool = copy.copy(req_to_token_pool)
         draft_req_pool.req_to_token = self.kv_ring.req_to_token(
@@ -144,6 +149,24 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         assert self.model_runner.token_to_kv_pool.size >= self.kv_ring.num_tokens(
             num_req_rows
         ), (self.model_runner.token_to_kv_pool.size, self.kv_ring)
+
+    def init_cuda_graphs(self) -> None:
+        super().init_cuda_graphs()
+        self.restore_kv_ring_table()
+
+    def restore_kv_ring_table(self) -> None:
+        """Rewrite the ring's constant page table after the draft warmups.
+
+        Their dummy batches seed req_to_token rows like an allocator's (the spec
+        compile policy's _seed_dummy_req_to_token points row 1 at page 0), but
+        here the table is the ring map, which no allocator ever rewrites: left
+        dirty, a request in row 1 would draft on page 0 instead of its ring.
+        """
+        if self.kv_ring is None:
+            return
+        table = self.model_runner.req_to_token_pool.req_to_token
+        num_req_rows, width = table.shape
+        table.copy_(self.kv_ring.req_to_token(num_req_rows=num_req_rows, width=width))
 
     def _create_kv_ring(self) -> DraftKvRing:
         hf_config = self.model_runner.model_config.hf_config
