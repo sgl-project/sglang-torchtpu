@@ -4316,7 +4316,11 @@ def _run_rpad_vmem_core(
     ):
         """Grouped-sequence blocked ring attention for ``ring4k`` and ``shared*`` private tails."""
         short_pg = 2 if (blk_pg > 2 and page_size == 512) else 0
-        mid_pg = 8 if (short_pg > 0 and blk_pg == 16) else (4 if (short_pg > 0 and blk_pg == 8) else 0)
+        mid_pg = (
+            16
+            if (short_pg > 0 and blk_pg == 32)
+            else (8 if (short_pg > 0 and blk_pg == 16) else (4 if (short_pg > 0 and blk_pg == 8) else 0))
+        )
         ahead_rg = num_slots - 1
         q_grp_out_rows = q_out_head_rows * dq
         n_grp = cdiv(n_seqs, grp_sz)
@@ -4344,26 +4348,39 @@ def _run_rpad_vmem_core(
         @pl.loop(0, n_grp)
         def _build_grp_steps(g_i):
             mx_pg = jnp.int32(0)
+            mn_tok = jnp.int32(0x7FFFFFFF)
             for sub in range(grp_sz):
                 idx_g = grp_sz * g_i + sub
                 seq = base_seq + idx_g
-                _, act_raw, _, _, _, tpg_raw, _ = seq_info(seq)
+                _, act_raw, _, _, re_raw, tpg_raw, _ = seq_info(seq)
                 eff_pg = (
                     jnp.where((idx_g < n_seqs) & act_raw, tpg_raw, jnp.int32(0))
                     if init_from_hoist
                     else jnp.where((idx_g < n_seqs) & act_raw & (tpg_raw > shared_pgs), tpg_raw - shared_pgs, jnp.int32(0))
                 )
+                eff_tok = (
+                    jnp.where((idx_g < n_seqs) & act_raw, re_raw, jnp.int32(0))
+                    if init_from_hoist
+                    else jnp.where(
+                        (idx_g < n_seqs) & act_raw & (tpg_raw > shared_pgs),
+                        jnp.maximum(re_raw - shared_pgs * page_size, 0),
+                        jnp.int32(0),
+                    )
+                )
                 mx_pg = jnp.maximum(mx_pg, eff_pg)
+                mn_tok = jnp.minimum(mn_tok, eff_tok)
 
             @pl.when(mx_pg > 0)
             def _emit_grp_blk():
                 n_b = cdiv(mx_pg, blk_pg)
+                blk_tok_full = blk_pg * page_size
                 @pl.loop(0, n_b)
                 def _push_gb(b_i):
                     cur_idx = written_cnt_smem_ref[1]
                     written_cnt_smem_ref[1] = cur_idx + 1
                     off_m = meta_base_off + 2 * cur_idx
                     fl = jnp.where(b_i == 0, jnp.int32(1 << 0), jnp.int32(0))
+                    fl = fl | jnp.where(mn_tok >= (b_i + 1) * blk_tok_full, jnp.int32(1 << 1), jnp.int32(0))
                     if short_pg > 0:
                         rem_pg = mx_pg - b_i * blk_pg
                         fl = fl | jnp.where(rem_pg <= short_pg, jnp.int32(1 << 2), jnp.int32(0))
@@ -4481,15 +4498,16 @@ def _run_rpad_vmem_core(
             fl_val = written_cnt_smem_ref[om + 1]
             is_first = (fl_val & jnp.int32(1 << 0)) != 0
 
-            def _run_blk(w_pg: int):
+            def _run_blk(w_pg: int, *, mask_bounds: bool = True):
                 blk_tok = w_pg * page_size
                 half_w = blk_tok // 2
-                col_sub_e = (
-                    _bd4_c_even_iota(0, half_w, q_grp_out_rows)
-                    if kv_pack_bd4
-                    else (2 * lax.broadcasted_iota(jnp.int32, (q_grp_out_rows, half_w), 1))
-                )
-                col_sub_o = col_sub_e + 1
+                if mask_bounds:
+                    col_sub_e = (
+                        _bd4_c_even_iota(0, half_w, q_grp_out_rows)
+                        if kv_pack_bd4
+                        else (2 * lax.broadcasted_iota(jnp.int32, (q_grp_out_rows, half_w), 1))
+                    )
+                    col_sub_o = col_sub_e + 1
                 dst = bkv_vmem_ref.at[sl, pl.ds(0, grp_sz * w_pg)]
                 pltpu.make_async_copy(dst, dst, bkv_sems.at[sl]).wait()
 
@@ -4513,16 +4531,17 @@ def _run_rpad_vmem_core(
                     kvl_list.append(kvl)
                     sq_list.append(seq)
 
-                    @pl.when(loc_end < blk_tok)
-                    def _san_tail_sub(le=loc_end, cp=cur_pg, sb=sub, wp=w_pg):
-                        pbs = sb * wp
-                        @pl.when(cp > 0)
-                        def _sp():
-                            lp = cp - 1
-                            _sanitize_page_u32(sl, pbs + lp, 0, jnp.clip(le - lp * page_size, 0, page_size))
-                        @pl.when(cp < wp)
-                        def _zp():
-                            _zero_pages_u32(sl, pbs + cp, pbs + wp)
+                    if mask_bounds:
+                        @pl.when(loc_end < blk_tok)
+                        def _san_tail_sub(le=loc_end, cp=cur_pg, sb=sub, wp=w_pg):
+                            pbs = sb * wp
+                            @pl.when(cp > 0)
+                            def _sp():
+                                lp = cp - 1
+                                _sanitize_page_u32(sl, pbs + lp, 0, jnp.clip(le - lp * page_size, 0, page_size))
+                            @pl.when(cp < wp)
+                            def _zp():
+                                _zero_pages_u32(sl, pbs + cp, pbs + wp)
 
                 lanes_g = (
                     pl.ds(0, grp_sz * q_grp_out_rows)
@@ -4552,8 +4571,11 @@ def _run_rpad_vmem_core(
                     for sub in range(grp_sz):
                         k_sub = jnp.concatenate([k0_g[sub], k1_g[sub]], axis=0)
                         se_s, so_s = _bd4_logits_split(q_bd_g[sub], k_sub, 1, half_w)
-                        se_list.append(jnp.where(col_sub_e < le_list[sub], se_s, _MASK_LOGIT))
-                        so_list.append(jnp.where(col_sub_o < le_list[sub], so_s, _MASK_LOGIT))
+                        if mask_bounds:
+                            se_s = jnp.where(col_sub_e < le_list[sub], se_s, _MASK_LOGIT)
+                            so_s = jnp.where(col_sub_o < le_list[sub], so_s, _MASK_LOGIT)
+                        se_list.append(se_s)
+                        so_list.append(so_s)
                     m_new_g, alpha_g, pe_flat, po_flat, l_add_g = _bd4_softmax_reduce(
                         jnp.concatenate(se_list, axis=0), jnp.concatenate(so_list, axis=0),
                         m_prev_g, exp2_scale, half_w, grp_sz * q_grp_out_rows, use_page_reduce=True,
@@ -4582,8 +4604,11 @@ def _run_rpad_vmem_core(
                     for sub in range(grp_sz):
                         se_s = jnp.matmul(q_g[sub], k_e_g[sub].T, preferred_element_type=jnp.float32)
                         so_s = jnp.matmul(q_g[sub], k_o_g[sub].T, preferred_element_type=jnp.float32)
-                        se_list.append(jnp.where(col_sub_e < le_list[sub], se_s, _MASK_LOGIT))
-                        so_list.append(jnp.where(col_sub_o < le_list[sub], so_s, _MASK_LOGIT))
+                        if mask_bounds:
+                            se_s = jnp.where(col_sub_e < le_list[sub], se_s, _MASK_LOGIT)
+                            so_s = jnp.where(col_sub_o < le_list[sub], so_s, _MASK_LOGIT)
+                        se_list.append(se_s)
+                        so_list.append(so_s)
                     m_new_g, alpha_g, pe_flat, po_flat, l_add_g = _bd4_softmax_reduce(
                         jnp.concatenate(se_list, axis=0), jnp.concatenate(so_list, axis=0),
                         m_prev_g, exp2_scale, half_w, grp_sz * q_grp_out_rows, use_page_reduce=True,
@@ -4633,6 +4658,15 @@ def _run_rpad_vmem_core(
                                 slot_pg_cap=wp,
                             )
 
+            def _run_full_blk():
+                is_full_all = (fl_val & jnp.int32(1 << 1)) != 0
+                @pl.when(is_full_all)
+                def _():
+                    _run_blk(blk_pg, mask_bounds=False)
+                @pl.when(~is_full_all)
+                def _():
+                    _run_blk(blk_pg, mask_bounds=True)
+
             if short_pg > 0 and mid_pg > 0:
                 is_s = (fl_val & jnp.int32(1 << 2)) != 0
                 is_m = (fl_val & jnp.int32(1 << 3)) != 0
@@ -4644,7 +4678,7 @@ def _run_rpad_vmem_core(
                     _run_blk(mid_pg)
                 @pl.when(~(is_s | is_m))
                 def _():
-                    _run_blk(blk_pg)
+                    _run_full_blk()
             elif short_pg > 0:
                 is_s = (fl_val & jnp.int32(1 << 2)) != 0
                 @pl.when(is_s)
@@ -4652,9 +4686,9 @@ def _run_rpad_vmem_core(
                     _run_blk(short_pg)
                 @pl.when(~is_s)
                 def _():
-                    _run_blk(blk_pg)
+                    _run_full_blk()
             else:
-                _run_blk(blk_pg)
+                _run_full_blk()
 
     if cfg.shared_group_size > 0 or cfg.loop_kind == "shared16":
         group = cfg.shared_group_size or 16
