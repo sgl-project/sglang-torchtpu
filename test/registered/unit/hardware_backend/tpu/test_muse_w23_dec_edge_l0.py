@@ -1,0 +1,287 @@
+"""Unit tests for Wave-23 fused L0 decode-edge optimizations (`embed_l0_rpad_kernel.py`)."""
+
+import ast
+from pathlib import Path
+
+import numpy as np
+
+
+def test_dec_edge_embed_l0_rpad_module_invariants():
+    """Verify pep563=False, zero raw os.environ, and valid AST on embed_l0_rpad_kernel.py."""
+    kernel_path = (
+        Path(__file__).resolve().parents[5]
+        / "sglang_tpu"
+        / "muse_megakernel"
+        / "decode"
+        / "embed_l0_rpad_kernel.py"
+    )
+    src = kernel_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(kernel_path))
+    has_future_annotations = any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "__future__"
+        and any(alias.name == "annotations" for alias in node.names)
+        for node in ast.walk(tree)
+    )
+    assert not has_future_annotations, "Pallas/JAX kernel module must keep pep563=False"
+    assert "os.environ" not in src
+
+
+def test_dec_edge_embed_l0_rpad_interpret_extended_shapes():
+    """Verify pipelined 16-row lookup (`tail_len=4`, `any_hit=False`) & half-col XOR=1 Scope 1 under on_wait+races+nan."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.attention.pallas import rpa_v3_decode_fast as rpad
+    from sglang_tpu.kernels import decode_collective_bridges_w8 as dcb8
+    from sglang_tpu.muse_megakernel.decode.embed_l0_rpad_kernel import (
+        embed_l0_rpad_chip_sharded_jax,
+        embed_l0_rpad_replicated_b16_jax,
+    )
+
+    cpu_devs = jax.devices("cpu")
+    if len(cpu_devs) < 8:
+        return
+
+    mesh_cpu = Mesh(np.array(cpu_devs[:8]), ("model",))
+    ip = pltpu.InterpretParams(
+        dma_execution_mode="on_wait",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    ws, hidden = 8, 1024
+    in_sp = (
+        P(), P("model", None), P(), P("model", None), P(), P("model", None), P(),
+        P(), P(), P(), P(), P(), P(), P(),
+    )
+    rmode = "w8,s2,c2048,coal,noz,pbf16,batchfull,b2"
+
+    for B, is_rep, v_shard, cluster_tail in (
+        (128, False, 20, False),  # r_pair=32 path + tail_len=4 + empty-hit 16-row groups
+        (8, True, 20, True),      # replicated B=8 + tail_len=4 + sparse-rank any_hit=False
+        (16, True, 20, True),     # replicated B=16 + tail_len=4 + sparse-rank any_hit=False
+    ):
+        rng = np.random.default_rng(20262300 + B + v_shard)
+        if cluster_tail:
+            # Force all tokens onto ranks 0 & 7 (tail rows included) so ranks 1..6 test any_hit=False.
+            ids_np = np.where(
+                np.arange(B) % 2 == 0,
+                rng.integers(v_shard - 4, v_shard, size=(B,)),
+                7 * v_shard + rng.integers(v_shard - 4, v_shard, size=(B,)),
+            ).astype(np.int32)
+        else:
+            ids_np = rng.integers(0, ws * v_shard, size=(B,), dtype=np.int32)
+            # Zero out tokens in rows 16..31 belonging to rank 3 to exercise mixed hit/miss groups.
+            ids_np[16:32] = rng.integers(0, 2 * v_shard, size=(16,), dtype=np.int32)
+            ids_np[0] = v_shard - 1
+            ids_np[1] = 3 * v_shard + (v_shard - 4)
+            ids_np[2] = 7 * v_shard + (v_shard - 1)
+
+        emb_bf16 = jnp.asarray(
+            rng.standard_normal((ws * v_shard, hidden)) * 0.1, dtype=jnp.bfloat16
+        )
+        l0_gain = jnp.asarray(rng.uniform(0.8, 1.2, (hidden,)), dtype=jnp.float32)
+        w_qkv = jnp.asarray(
+            rng.standard_normal((ws * hidden, 1280)) * 0.05, dtype=jnp.float8_e4m3fn
+        )
+        s_qkv = jnp.full((1280,), 0.02, dtype=jnp.float32)
+        w_gate = jnp.asarray(
+            rng.standard_normal((ws * hidden, 1024)) * 0.05, dtype=jnp.float8_e4m3fn
+        )
+        s_gate = jnp.full((1024,), 0.02, dtype=jnp.float32)
+        cs = jnp.asarray(rng.standard_normal((B, 2, 128)) * 0.5, dtype=jnp.float32)
+        kv_c = jnp.asarray(
+            rng.standard_normal((B * 2, 256, 1, 4, 128)) * 0.05,
+            dtype=jnp.float8_e4m3fn,
+        )
+        kvl = jnp.full((B,), 64, dtype=jnp.int32)
+        pidx = jnp.arange(B * 2, dtype=jnp.int32)
+        cuq = jnp.arange(B + 1, dtype=jnp.int32)
+        cukv = jnp.arange(B + 1, dtype=jnp.int32) * 64
+        dist = jnp.asarray([B, B, B], dtype=jnp.int32)
+        ids_j = jnp.asarray(ids_np, dtype=jnp.int32)
+
+        def _ref(ids, emb, gain, wq, sq, wg, sg, kvc, kl, pi, cq, ckv, dt, csin):
+            if is_rep:
+                st_r = dcb8.decode_vocab_embed_norm_jax(
+                    ids, emb, world_size=ws, norm_eps=1e-5, interpret=ip
+                )
+                inv1 = jax.lax.rsqrt(
+                    jnp.mean(st_r * st_r, axis=-1, keepdims=True) + 1e-5
+                )
+                ain = ((st_r * inv1) * gain[None, :]).astype(jnp.bfloat16)
+            else:
+                st_r, ain = dcb8.decode_vocab_embed_chip_sharded_jax(
+                    ids, emb, gain, world_size=ws, embed_eps=1e-5, l0_eps=1e-5,
+                    l0_scale_input=False, interpret=ip,
+                )
+            qkv_r = (
+                jnp.matmul(ain.astype(jnp.float32), wq.astype(jnp.float32))
+                * sq[None, :]
+            ).astype(jnp.bfloat16)
+            g_r = (
+                jnp.matmul(ain.astype(jnp.float32), wg.astype(jnp.float32))
+                * sg[None, :]
+            ).astype(jnp.bfloat16)
+
+            def _ek(qr, csr, qor, kvor):
+                dcb8._run_in_vmem_qkv_epilogue_dispatch(
+                    qr, csr, qor, kvor, norm_eps=1e-5, query_scale=1.0,
+                    k_scale=1.0, v_scale=1.0, has_rope=True, interpret_mode=True,
+                )
+
+            q_e, kv_e = pl.pallas_call(
+                _ek,
+                out_shape=(
+                    jax.ShapeDtypeStruct((B, 16, 128), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((B, 1, 4, 128), jnp.float8_e4m3fn),
+                ),
+                interpret=ip,
+            )(qkv_r, csin)
+            out_r, _ = rpad.run_decode_fast_rpa(
+                q_e.reshape(1, B, 8, 2, 128), kv_e, None, kvc, kl, pi, cq, ckv, dt,
+                sm_scale=0.125, sliding_window=2048, k_scale=1.0, v_scale=1.0,
+                mode_str=rmode, kv_pack_dense2=True, gate=g_r, out_norm_eps=1e-5,
+                fused_out_pack=2, prepared_inputs=True, interpret=True,
+            )
+            return st_r, out_r, kv_e
+
+        def _fus(ids, emb, gain, wq, sq, wg, sg, kvc, kl, pi, cq, ckv, dt, csin):
+            fn = (
+                embed_l0_rpad_replicated_b16_jax
+                if is_rep
+                else embed_l0_rpad_chip_sharded_jax
+            )
+            return fn(
+                ids, emb, gain, wq, sq, wg, sg, kvc, kl, pi, cq, ckv, dt, csin,
+                world_size=ws, embed_eps=1e-5, l0_eps=1e-5, l0_scale_input=False,
+                qkv_norm_eps=1e-5, query_scale=1.0, k_scale=1.0, v_scale=1.0,
+                rpa_sm_scale=0.125, rpa_sliding_window=2048, rpa_k_scale=1.0,
+                rpa_v_scale=1.0, rpa_out_norm_eps=1e-5, rpa_mode_str=rmode,
+                kv_pack_dense2=True, kv_pack_bd4=False, skip_kv_write=True,
+                interpret=ip,
+            )
+
+        out_sp = (P() if is_rep else P("model", None), P(), P())
+        args = (
+            ids_j, emb_bf16, l0_gain, w_qkv, s_qkv, w_gate, s_gate,
+            kv_c, kvl, pidx, cuq, cukv, dist, cs,
+        )
+        r_st, r_g, r_kv = jax.jit(
+            jax.shard_map(
+                _ref, mesh=mesh_cpu, in_specs=in_sp, out_specs=out_sp, check_vma=False
+            )
+        )(*args)
+        f_st, f_g, f_kv = jax.jit(
+            jax.shard_map(
+                _fus, mesh=mesh_cpu, in_specs=in_sp, out_specs=out_sp, check_vma=False
+            )
+        )(*args)
+        assert (
+            np.max(np.abs(np.asarray(r_st, np.float32) - np.asarray(f_st, np.float32)))
+            == 0.0
+        )
+        rf = np.asarray(r_g, np.float64).ravel()
+        ff = np.asarray(f_g, np.float64).ravel()
+        g_cos = float(np.dot(rf, ff) / (np.linalg.norm(rf) * np.linalg.norm(ff) + 1e-30))
+        assert g_cos > 0.99999, f"Fused L0 gated_cos={g_cos} for B={B}, rep={is_rep}"
+        assert np.array_equal(
+            np.asarray(r_kv).view(np.uint8), np.asarray(f_kv).view(np.uint8)
+        )
+
+
+def test_dec_edge_embed_l0_rpad_full_b_grid_tpu7x_aot():
+    """Compile real Muse Spark hidden=8192 shapes across TP=8 (2x2x1) and TP=16 (2x2x2) B=8..256."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.muse_megakernel.decode.embed_l0_rpad_kernel import (
+        embed_l0_rpad_chip_sharded_jax,
+        embed_l0_rpad_replicated_b16_jax,
+    )
+
+    tpu_221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    tpu_222 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh8 = Mesh(
+        np.array(sorted(tpu_221, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))),
+        ("model",),
+    )
+    mesh16 = Mesh(
+        np.array(sorted(tpu_222, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))),
+        ("model",),
+    )
+
+    hidden = 8192
+    for ws, mesh, v_sh, cases in (
+        (
+            8,
+            mesh8,
+            25256,
+            (
+                (8, True, False, False, "w8,s4,c2048,coal,noz,pbf16,batchfull,b4"),
+                (16, True, True, False, "w8,s4,c2048,coal,noz,pbf16,batchfull,b4"),
+                (64, False, True, False, "w8,s4,c2048,coal,noz,pbf16,batchfull,b4"),
+                (128, False, True, False, "w8,s4,c2048,coal,noz,pbf16,batchfull,b4"),
+                (256, False, True, False, "w8,s3,c2048,coal,noz,pbf16,batchfull,b2"),
+                (256, False, False, False, "w8,s2,c2048,coal,noz,pbf16,batchfull,b2"),
+            ),
+        ),
+        (
+            16,
+            mesh16,
+            12628,
+            (
+                (8, True, True, False, "w8,s4,c2048,coal,noz,pbf16,batchfull,b4"),
+                (16, True, True, False, "w8,s4,c2048,coal,noz,pbf16,batchfull,b4"),
+                (64, False, True, False, "w8,s4,c2048,coal,noz,pbf16,batchfull,b4"),
+                (128, False, True, False, "w8,s4,c2048,coal,noz,pbf16,batchfull,b4"),
+                (256, False, False, True, "w8,s3,c2048,coal,noz,pbf16,batchfull,b2"),
+            ),
+        ),
+    ):
+        qkv_c = 1280 if ws == 8 else 640
+        gate_c = 1024 if ws == 8 else 512
+        for B, is_rep, d2, bd4, rmode in cases:
+            phys = 128 if bd4 else (256 if d2 else 512)
+            shapes = (
+                jax.ShapeDtypeStruct((B,), jnp.int32),
+                jax.ShapeDtypeStruct((v_sh, hidden), jnp.bfloat16),
+                jax.ShapeDtypeStruct((hidden,), jnp.float32),
+                jax.ShapeDtypeStruct((hidden, qkv_c), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((qkv_c,), jnp.float32),
+                jax.ShapeDtypeStruct((hidden, gate_c), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((gate_c,), jnp.float32),
+                jax.ShapeDtypeStruct((32, 45, phys, 1, 4, 128), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((B,), jnp.int32),
+                jax.ShapeDtypeStruct((B * 8,), jnp.int32),
+                jax.ShapeDtypeStruct((B + 1,), jnp.int32),
+                jax.ShapeDtypeStruct((B + 1,), jnp.int32),
+                jax.ShapeDtypeStruct((3,), jnp.int32),
+                jax.ShapeDtypeStruct((B, 2, 128), jnp.float32),
+                jax.ShapeDtypeStruct((), jnp.int32),
+            )
+            fn = (
+                embed_l0_rpad_replicated_b16_jax
+                if is_rep
+                else embed_l0_rpad_chip_sharded_jax
+            )
+            sm = jax.jit(
+                jax.shard_map(
+                    lambda *a, _fn=fn, _ws=ws, _rm=rmode, _d2=d2, _bd4=bd4: _fn(
+                        *a[:14], layer_idx=a[14], world_size=_ws,
+                        rpa_sliding_window=2049, rpa_mode_str=_rm,
+                        kv_pack_dense2=_d2, kv_pack_bd4=_bd4, skip_kv_write=True,
+                    ),
+                    mesh=mesh, in_specs=(P(),) * len(shapes), out_specs=(P(), P(), P()),
+                    check_vma=False,
+                )
+            )
+            assert (
+                sm.trace(*shapes).lower(lowering_platforms=("tpu",)).compile()
+                is not None
+            )
