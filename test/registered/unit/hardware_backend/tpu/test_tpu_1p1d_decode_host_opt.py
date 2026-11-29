@@ -2175,5 +2175,183 @@ class TestTpu1P1DWave29HostOpt(CustomTestCase):
         self.assertEqual(mgr.failure_records, {})
 
 
+class TestTpu1P1DWave30HostOpt(CustomTestCase):
+    def test_raiden_append_send_blocks_dedup_and_duplicate_failure(self):
+        import threading
+
+        mgr = RaidenKVManager.__new__(RaidenKVManager)
+        mgr.attn_tp_rank = 0
+        mgr._state_lock = threading.Lock()
+        mgr.failure_lock = threading.Lock()
+        mgr.failure_records = {}
+        mgr._status_lock = threading.Lock()
+        mgr.request_status = {77: KVPoll.Transferring, 78: KVPoll.Transferring}
+        mgr._aborted = {}
+        mgr._failed = set()
+        mgr._native_failed = set()
+        mgr._completed_send = set()
+        mgr._completed_recv = set()
+        mgr._send_done_at = {}
+        mgr._send_reads = {}
+        mgr._pulling = None
+        mgr._pulling_cleared = set()
+        mgr._reshard_plans = {}
+        mgr.dram_offload_channel = None
+        mgr.chunked_transfer = True
+        mgr._saw_chunk_keys = False
+        mgr._decode = None
+        mgr._prefill = SimpleNamespace(
+            send_blocks={},
+            send_block_set={},
+            send_swa_blocks={},
+            send_draft_swa_blocks={},
+            send_state_rows={},
+            decode_addr={},
+            reshard_req={},
+            reshard_replied_at={},
+            held_chunks={},
+            send_total={},
+            decode_pages={},
+            decode_swa_pages={},
+            chunk_seq={},
+            reshard_chunks={},
+            pending_offer={},
+            reshard_ready_pages={},
+            reshard_chunk_acked={},
+            send_state_meta={},
+            send_aux={},
+            replied=set(),
+            reshard_final_pushed=set(),
+            reshard_finalized=set(),
+            reshard_replied=set(),
+            reshard_ready=set(),
+            reshard_pushed=set(),
+        )
+        # First + second disjoint chunks succeed via C set fast path.
+        self.assertEqual(mgr.append_send_blocks(77, [1, 2, 3]), 0)
+        self.assertEqual(mgr.append_send_blocks(77, [4, 5]), 3)
+        self.assertEqual(mgr._prefill.send_blocks[77], [1, 2, 3, 4, 5])
+        self.assertEqual(mgr._prefill.send_block_set[77], {1, 2, 3, 4, 5})
+
+        # Duplicate block across chunks fails the room with exact positions.
+        self.assertIsNone(mgr.append_send_blocks(77, [9, 3]))
+        self.assertIn(77, mgr._aborted)
+        self.assertEqual(mgr.check_status(77), KVPoll.Failed)
+        self.assertIn("positions 2 and 6", mgr.failure_records[77])
+
+        # Duplicate block within a single send also fails cleanly.
+        self.assertIsNone(mgr.append_send_blocks(78, [10, 11, 10]))
+        self.assertIn(78, mgr._aborted)
+        self.assertIn("positions 0 and 2", mgr.failure_records[78])
+
+    def test_raiden_staging_admission_and_pull_settled_fast_paths(self):
+        import threading
+        from sglang_tpu.disaggregation.raiden.host_pool import StagingAdmission
+
+        adm = StagingAdmission(capacity=10, swa_capacity=6, state_capacity=4, draft_capacity=4)
+        self.assertTrue(adm.admit("1", 4, swa_pages=2, state_pages=1, draft_pages=1))
+        self.assertTrue(adm.admit("1", 4, swa_pages=2, state_pages=1, draft_pages=1))
+        self.assertTrue(adm.admit("2", 5, swa_pages=3, state_pages=2, draft_pages=2))
+        self.assertEqual(
+            (adm.pages(), adm.swa_pages(), adm.state_pages(), adm.draft_pages()),
+            (9, 5, 3, 3),
+        )
+        self.assertFalse(adm.admit("3", 2, swa_pages=1))
+        self.assertEqual(adm.waiting, "3")
+        adm.release("1")
+        adm.release("missing")
+        self.assertEqual(
+            (adm.pages(), adm.swa_pages(), adm.state_pages(), adm.draft_pages()),
+            (5, 3, 2, 2),
+        )
+        self.assertTrue(adm.admit("3", 2, swa_pages=1))
+
+        mgr = RaidenKVManager.__new__(RaidenKVManager)
+        mgr._state_lock = threading.Lock()
+        mgr._completed_recv = {"2", "swa:2"}
+        mgr._native_failed = set()
+        mgr._failed = set()
+        mgr._pulling = adm
+        mgr._pulling_cleared = {"2"}
+        mgr._swa_engine = object()
+        mgr._state_engine = None
+        mgr._draft_engine = None
+        mgr._cleared_plans = {}
+        mgr._completed_send = set()
+        mgr._send_reads = {}
+        mgr.chunked_transfer = True
+        mgr._decode = SimpleNamespace(
+            final_seen={2, 3},
+            chunk_queue={2: [], 3: [("3", 3, [], [], "")]},
+            chunk_reads={2: ["2"], 3: ["3"]},
+        )
+
+        # is_recv_done checks reads and side reads atomically inside lock.
+        self.assertTrue(mgr.is_recv_done(2))
+        self.assertFalse(mgr.is_recv_done(3))
+        self.assertFalse(mgr.is_failed(2))
+        mgr._failed.add("2#1")
+        self.assertTrue(mgr.is_failed(2))
+
+        # _release_pull_slots_locked releases settled "2" and clears its tombstone sets,
+        # while leaving unsettled "3" intact.
+        mgr._release_pull_slots_locked()
+        self.assertNotIn("2", adm)
+        self.assertIn("3", adm)
+        self.assertNotIn("2", mgr._completed_recv)
+        self.assertNotIn("swa:2", mgr._completed_recv)
+
+    def test_metadata_buffers_cached_np_views_and_gate(self):
+        from sglang.srt.disaggregation.utils import (
+            MetadataBuffers,
+            _apply_metadata_gate,
+            _gate_group_failure_on_drain,
+        )
+
+        mb = MetadataBuffers(
+            size=4,
+            hidden_size=8,
+            hidden_states_dtype=torch.bfloat16,
+            max_sampling_mask_tokens=0,
+            max_top_logprobs_num=4,
+            output_dsa_topk_indices_dim=0,
+            kv_checksum_enabled=False,
+        )
+        mb.bootstrap_room[1, 0] = 999
+        req = SimpleNamespace(
+            metadata_buffer_index=1,
+            customized_info=None,
+            cached_tokens=10,
+            cached_tokens_device=4,
+            cached_tokens_host=3,
+            cached_tokens_storage=1,
+            get_mm_token_counts=lambda: (2, 0, 0),
+            return_logprob=False,
+            return_sampling_mask=False,
+            hidden_states_tensor=None,
+            output_dsa_topk_indices=None,
+            bootstrap_room=999,
+        )
+        mb.set_buf_with_first_token(req, 42)
+        self.assertEqual(mb.read_scalar_metadata(1), (999, 42, [10, 4, 3, 1, 2, 0, 0]))
+
+        # Replacing tensor invalidates cached NumPy view automatically.
+        mb.bootstrap_room = torch.zeros((4, 8), dtype=torch.uint64)
+        mb.bootstrap_room[1, 0] = 777
+        self.assertEqual(mb.read_scalar_metadata(1)[0], 777)
+
+        dreqs = [
+            SimpleNamespace(metadata_buffer_index=0, req=SimpleNamespace(bootstrap_host="127.0.0.1")),
+            SimpleNamespace(metadata_buffer_index=1, req=SimpleNamespace(bootstrap_host="127.0.0.1")),
+        ]
+        polls = [int(KVPoll.Success), int(KVPoll.Success)]
+        _apply_metadata_gate(polls, dreqs, mb)
+        self.assertEqual(polls, [int(KVPoll.Transferring), int(KVPoll.Success)])
+        self.assertEqual(
+            _gate_group_failure_on_drain(polls, [SimpleNamespace(), SimpleNamespace()], []),
+            polls,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

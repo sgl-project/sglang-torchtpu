@@ -1053,12 +1053,13 @@ class RaidenKVManager(
                     logger.debug(
                         "RaidenKVManager rank%d %s", self.attn_tp_rank, failure
                     )
-        with self._state_lock:
-            settled_stale = [e for e in self._stale_plans if e[2].is_ready()]
-            for entry in settled_stale:
-                self._stale_plans.remove(entry)
-        for uuid, _room, _fut in settled_stale:
-            self._unregister_plan(uuid)
+        if self._stale_plans:
+            with self._state_lock:
+                settled_stale = [e for e in self._stale_plans if e[2].is_ready()]
+                for entry in settled_stale:
+                    self._stale_plans.remove(entry)
+            for uuid, _room, _fut in settled_stale:
+                self._unregister_plan(uuid)
 
     def _record_native_failures_locked(
         self, failed: Iterable[SettledTransfer]
@@ -1558,13 +1559,13 @@ class RaidenKVManager(
                     room
                 ):
                     return False
-                reads = list(self._decode.chunk_reads.get(room, []))
-            return all(
-                rid in self._completed_recv for rid in reads
-            ) and self._side_reads_done(room, self._completed_recv)
-        return str(room) in self._completed_recv and self._side_reads_done(
-            room, self._completed_recv
-        )
+                done = self._completed_recv
+                reads = self._decode.chunk_reads.get(room)
+                if reads and not all(rid in done for rid in reads):
+                    return False
+                return self._side_reads_done(room, done)
+        done = self._completed_recv
+        return str(room) in done and self._side_reads_done(room, done)
 
     def is_failed(self, room: int) -> bool:
         """Whether any transfer of the room -- whole, sliding-window, state, or
@@ -1573,7 +1574,19 @@ class RaidenKVManager(
             return self._is_failed_locked(room)
 
     def _is_failed_locked(self, room: int) -> bool:
-        return any(self._is_room_transfer(key, room) for key in self._failed)
+        failed = self._failed
+        if not failed:
+            return False
+        s_room = str(room)
+        if (
+            s_room in failed
+            or self._swa_req_id(room) in failed
+            or self._state_req_id(room) in failed
+            or self._draft_req_id(room) in failed
+        ):
+            return True
+        chunk_prefix = f"{s_room}#"
+        return any(key.startswith(chunk_prefix) for key in failed)
 
     def room_has_active_io(self, room: int) -> bool:
         """Whether raiden still holds a transfer of the room: an unsettled

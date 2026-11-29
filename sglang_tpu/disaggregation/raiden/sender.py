@@ -267,13 +267,21 @@ class RaidenSenderMixin:
         with self._state_lock:
             if room in self._aborted:
                 return None
-            accumulated = self._prefill.send_blocks.setdefault(room, [])
-            listed = self._prefill.send_block_set.setdefault(room, set())
+            accumulated = self._prefill.send_blocks.get(room)
+            if accumulated is None:
+                accumulated = []
+                self._prefill.send_blocks[room] = accumulated
+            listed = self._prefill.send_block_set.get(room)
             start = len(accumulated)
-            repeated = _first_repeated_block(accumulated, listed, block_ids)
-            if repeated is None:
+            block_set = set(block_ids)
+            if len(block_set) == len(block_ids) and (
+                not listed or listed.isdisjoint(block_set)
+            ):
                 accumulated.extend(block_ids)
-                listed.update(block_ids)
+                if not listed:
+                    self._prefill.send_block_set[room] = block_set
+                else:
+                    listed.update(block_set)
                 if swa_block_ids is not None:
                     self._prefill.send_swa_blocks[room] = list(swa_block_ids)
                 if draft_swa_block_ids is not None:
@@ -283,6 +291,11 @@ class RaidenSenderMixin:
                 if state_block_ids is not None:
                     self._prefill.send_state_rows[room] = list(state_block_ids)
                 return start
+            if listed is None:
+                listed = set()
+                self._prefill.send_block_set[room] = listed
+            repeated = _first_repeated_block(accumulated, listed, block_ids)
+            assert repeated is not None
             block, first, second = repeated
             reason = (
                 f"KV page {block} is listed twice for one request, at send "
@@ -619,7 +632,13 @@ class RaidenSenderMixin:
             self._send_reads.pop(room, None)
 
     def _settle_sender_reads_locked(self) -> None:
-        settled = self._completed_send | self._native_failed
+        if not self._send_reads:
+            return
+        settled = (
+            self._completed_send | self._native_failed
+            if self._native_failed
+            else self._completed_send
+        )
         for room, reads in list(self._send_reads.items()):
             closing_done = str(room) in self._completed_send and self._side_reads_done(
                 room, self._completed_send
@@ -1480,7 +1499,11 @@ class RaidenKVSender(CommonKVSender):
             if state_indices is not None
             else None
         )
-        blocks = [int(x) for x in kv_indices]
+        blocks = (
+            kv_indices.tolist()
+            if hasattr(kv_indices, "tolist")
+            else [int(x) for x in kv_indices]
+        )
         start = self.kv_mgr.append_send_blocks(
             self.bootstrap_room,
             blocks,
