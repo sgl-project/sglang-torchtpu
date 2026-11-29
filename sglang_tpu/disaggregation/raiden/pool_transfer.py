@@ -1,6 +1,8 @@
 """Layer-addressed Raiden transfers from a pipeline to DP, TP, or matching PP
 stages, and from a tensor-parallel prefill whose attention-TP ranks each hold
-every KV page (a split sparse-MLA pool) to an attention-DP decode."""
+every KV page (a split sparse-MLA pool) to an attention-DP decode. A pipeline
+stage may itself be several attention-TP ranks that each hold every KV page:
+its rank 0 sends the pages, and every rank its heads' share of the state."""
 
 from __future__ import annotations
 
@@ -511,6 +513,11 @@ class RaidenPoolTransfer:
     # (rank, workers) on a tensor-parallel producer: its ranks all hold every
     # page, and page i of a transfer moves from rank i % workers.
     stripe: tuple[int, int] | None = None
+    # Attention-TP ranks of this pipeline stage on a prefill whose stages are
+    # tensor-parallel groups; 1 otherwise. Its ranks all hold every page, and
+    # rank 0 of the stage (_stage_sends_pages) sends them; each rank sends its
+    # heads' share of a state row.
+    stage_tp: int = 1
     draft_kv_heads: int | None = None
     draft_swa_kv_heads: int | None = None
 
@@ -542,13 +549,16 @@ class RaidenPoolTransfer:
             pool_ring_engine.check_support(self, ring_pools, family)
         if family is not None:
             pool_side_engine.require_bounded_staging(family)
-        # One worker per pipeline stage or attention-TP rank. Rank 0 hosts the
-        # shared controller and, on a tensor-parallel decode, plans every
-        # transfer for all ranks.
+        # One worker per pipeline stage or attention-TP rank, or per rank of
+        # every stage, stage by stage. Rank 0 hosts the shared controller and,
+        # on a tensor-parallel decode, plans every transfer for all ranks.
         self.rank = manager.pp_rank * manager.attn_tp_size + manager.attn_tp_rank
         self.workers = manager.pp_size * manager.attn_tp_size
         if self.producer and manager.attn_tp_size > 1:
-            self.stripe = (self.rank, self.workers)
+            if manager.pp_size > 1:
+                self.stage_tp = manager.attn_tp_size
+            else:
+                self.stripe = (self.rank, self.workers)
         self.client_type = ReshardClient
         self._init_overlap_state()
         self.executor = concurrent.futures.ThreadPoolExecutor(
@@ -670,6 +680,15 @@ class RaidenPoolTransfer:
                 "pipeline-parallel prefill only; unset them on a tensor-parallel "
                 "prefill"
             )
+        if self.stage_tp > 1 and (
+            self.early_parts or self.stage_parts or self.early_close
+        ):
+            raise NotImplementedError(
+                "SGLANG_RAIDEN_PIPELINE_EARLY_PARTS, SGLANG_RAIDEN_PIPELINE_STAGE_PARTS "
+                "and SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE overlap the transfer with "
+                "pipeline stages of one attention-TP rank only; unset them on a "
+                f"prefill whose stages are {self.stage_tp} attention-TP ranks"
+            )
         if self.early_close and get_parallel().pp_async_batch_depth < 1:
             raise ValueError(
                 "SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE needs --pp-async-batch-depth 1: "
@@ -700,10 +719,10 @@ class RaidenPoolTransfer:
                 "Raiden pipeline transfer requires a pipeline producer with "
                 "attention TP=1, or a tensor-parallel one"
             )
-        if manager.attn_tp_size != 1 and manager.pp_size != 1:
+        if manager.attn_tp_size != 1 and manager.pp_size != 1 and not self.producer:
             raise ValueError(
-                "Raiden pipeline transfer takes attention TP>1 only without "
-                "pipeline stages"
+                "Raiden pipeline transfer takes attention TP>1 with pipeline "
+                "stages on the prefill only"
             )
         if (
             "wire_pool_indices"
@@ -714,13 +733,25 @@ class RaidenPoolTransfer:
             )
 
     def _check_pools(self, family) -> None:
-        """Reject pools a tensor-parallel producer cannot move. It holds its
-        heads' share of per-head KV and of linear-attention state, and the
-        whole of every other page. A tensor-parallel consumer takes either
-        from a pipeline stage; the producer refuses what it cannot slice."""
+        """Reject pools a tensor-parallel producer cannot move, be it the
+        whole prefill or one pipeline stage of it. It holds its heads' share
+        of per-head KV and of linear-attention state, and the whole of every
+        other page. A tensor-parallel consumer takes either from a pipeline
+        stage of one rank; the producer refuses what it cannot slice."""
         manager = self.manager
         if manager.attn_tp_size == 1 or not self.producer:
             return
+        if (
+            family is not None
+            and family is not pool_side_engine.STATE
+            and manager.pp_size > 1
+        ):
+            raise NotImplementedError(
+                "Raiden pipeline transfer moves from a pipeline stage of "
+                f"{manager.attn_tp_size} attention-TP ranks only pages every rank "
+                f"holds whole and linear-attention state, not {family.cargo}; "
+                "run the prefill with --tp-size 1"
+            )
         per_head = [
             pool["tag"] for pool in self.pools if not is_replicated_pool(pool["tag"])
         ]
@@ -1232,16 +1263,30 @@ class RaidenPoolTransfer:
         rank; a pool without a kv-head axis leaves it unset."""
         return int(getattr(self.manager.kv_args, "total_kv_head_num", 0) or 0)
 
+    @property
+    def _stage_sends_pages(self) -> bool:
+        """Whether this worker sends its pipeline stage's pages: the stage's
+        attention-TP rank 0, of ranks that all hold them."""
+        return self.stage_tp == 1 or self.manager.attn_tp_rank == 0
+
     def _owns_pages(self, full: list[int]) -> bool:
         """Whether this worker moves any of a transfer's pages ``full``: a
         tensor-parallel producer's rank owns none of a transfer shorter than
-        its rank."""
+        its rank, and of a pipeline stage's ranks the first owns them all."""
+        if not self._stage_sends_pages:
+            return False
         return self.stripe is None or len(full) > self.stripe[0]
 
     def _worker_fields(self) -> dict:
         """This worker among its engine's: its transfer rank and their count
-        (a pipeline stage's rank is its pipeline rank)."""
-        return dict(rank=self.rank, workers=self.workers, pp_size=self.manager.pp_size)
+        (a pipeline stage's rank is its pipeline rank; a stage of ``stage_tp``
+        attention-TP ranks holds that many consecutive ranks, and says so)."""
+        fields = dict(
+            rank=self.rank, workers=self.workers, pp_size=self.manager.pp_size
+        )
+        if self.stage_tp > 1:
+            fields["stage_tp"] = self.stage_tp
+        return fields
 
     @staticmethod
     def _source_workers(meta: dict) -> int:
@@ -1289,6 +1334,10 @@ class RaidenPoolTransfer:
             ):
                 return
             part["registered"] = True
+            if not self._owns_pages(part["full"]):
+                # No engine reports a part this worker has no page of, and its
+                # empty registration is left to the controller (_poll_producer).
+                part["done"] = True
         payload = self._source_metadata(
             part=part["index"], start=part["start"], full=len(part["full"])
         )
@@ -1643,8 +1692,10 @@ class RaidenPoolTransfer:
             for info in infos
         )
         # A pipeline stage hears its own stage. A DP or TP decode hears every
-        # worker of the producer, its stages or its attention-TP ranks, and the
-        # bootstrap names each of them once.
+        # worker of the producer, its stages or its attention-TP ranks or
+        # every attention-TP rank of every stage
+        # (RaidenKVManager._resolve_rank_mapping), and the bootstrap names
+        # each of them once.
         if mgr.pp_size > 1:
             ranks = {int(info["pp_rank"]) for info in infos}
         else:

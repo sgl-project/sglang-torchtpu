@@ -356,11 +356,12 @@ def start(
     tags = set(ring["transfer_pool_tags"])
     state["kwargs"] = dict(
         # The stages that hold a ring pool registered the half, each with the
-        # unit and controller of its own engine.
+        # unit and controller of its own engine; of a stage of several
+        # attention-TP ranks, the rank that sends its pages did.
         src_units=[
             SimpleNamespace(**meta["unit"])
             for meta in metas
-            if tags & set(meta["pool_tags"])
+            if tags & set(meta["pool_tags"]) and _sends_pages(meta)
         ],
         dst_units=link.dst_units,
         req_id=ring_req_id(req_id),
@@ -373,6 +374,13 @@ def start(
         **ring,
     )
     _submit(transfer, state)
+
+
+def _sends_pages(meta: dict) -> bool:
+    """Whether the worker that sent READY metadata ``meta`` sends its pipeline
+    stage's pages: rank 0 of the stage's ``stage_tp`` attention-TP ranks
+    (RaidenPoolTransfer._worker_fields)."""
+    return int(meta["rank"]) % int(meta.get("stage_tp", 1)) == 0
 
 
 def resume(transfer, request, *, key: tuple) -> None:
