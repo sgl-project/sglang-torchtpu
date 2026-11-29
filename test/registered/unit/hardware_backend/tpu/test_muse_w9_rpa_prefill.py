@@ -7355,6 +7355,301 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                     self.assertIn("RPAm-", mlir_a)
                     self.assertNotIn("stablehlo.sort", mlir_a)
 
+    def test_w40_fused_tail_bo_lt34_fl3_bl6_and_d2_u10_interpret_and_aot(self):
+        """Verify Wave 25 w40:
+        1. FULL8K: fused direct-bo final causal chunks (out_bo_sem/out_bo_r_sl),
+           merged has2+has1+lt (_run_lt4, _run_lt3, _run_paired_odd_lt, _right_lt1),
+           paired 3-slice odd+fl2 (_run_paired_odd_fl2 & _right_fl2), bl_r=6 on
+           _unm16/_unm8/3-slice, and partial-tail _fep_tail_bo_write fallback.
+        2. SWA: sw10_bl64, direct-bo _sw_short_512_fast (_sws_1/_sws_lt),
+           TP=8 D2 branch-free unrolled _sw10_512_fast + compact _sw_short_512_fast,
+           and dead & 0xFFFF removal in D2/BD4 KV unpack.
+        Exact 0.0 max diff under InterpretParams(detect_races=True,
+        uninitialized_memory='nan') + poison_vmem_nan + 0x7F poison, plus TPU v7 AOT.
+        """
+        from jax import export as jax_export
+        from jax.experimental.pallas import tpu as pltpu
+        from sglang_tpu.attention.pallas import (
+            ragged_paged_attention_v3 as rpa_v3_mod,
+        )
+
+        interp = pltpu.InterpretParams(
+            dma_execution_mode="eager",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        rng = np.random.default_rng(40040)
+        swa_base_opts = frozenset({
+            "stationary_q_m0_ring_fuse",
+            "skip_empty_cdma",
+            "mixed_s3",
+            "fp8_qk",
+            "bf16_pop",
+            "sub8_l",
+            "mk128",
+            "la2",
+            "mrb3",
+            "sw2048_fuse",
+            "sw_short_v2",
+            "unroll_up",
+        })
+        full_base_opts = frozenset({
+            "stationary_q_m0_ring_fuse",
+            "skip_empty_cdma",
+            "mixed_s3",
+            "prefix_fast",
+            "fp8_qk",
+            "bf16_pop",
+            "sub8_l",
+            "mk128",
+            "la2",
+            "unroll_up",
+            "bkv_full_unroll",
+        })
+
+        def _make_batch(sq_h, seqs, t_buf, use_d2, use_bd4, min_max_pps=1):
+            q_tot = sum(q for q, _ in seqs)
+            pps_list = [(kv + 511) // 512 for _, kv in seqs]
+            max_pps = max(min_max_pps, max(pps_list))
+            tot_pgs = sum(pps_list)
+            phys_pps = 128 if use_bd4 else (256 if use_d2 else 512)
+            q_np = rng.normal(
+                0.0, 0.25, (1, t_buf, 4 * sq_h, 2, 128)
+            ).astype(np.float32)
+            kv_np = rng.normal(0.0, 0.20, (t_buf, 1, 4, 128)).astype(np.float32)
+            kvc_np = rng.normal(
+                0.0, 0.22, (tot_pgs + 2, phys_pps, 1, 4, 128)
+            ).astype(np.float32)
+            kvc_f8 = np.asarray(jnp.asarray(kvc_np, dtype=jnp.float8_e4m3fn))
+            kvc_u8 = kvc_f8.view(np.uint8).copy()
+            kvc_u8[-1, ...] = 0x7F
+            kvc_f8 = kvc_u8.view(kvc_f8.dtype)
+            kl = np.zeros((16,), dtype=np.int32)
+            pg = np.full((16 * max_pps,), tot_pgs + 1, dtype=np.int32)
+            cq = np.full((17,), q_tot, dtype=np.int32)
+            cq[0] = 0
+            ckv = np.arange(17, dtype=np.int32) * (max_pps * 512)
+            p_off = 0
+            q_run = 0
+            for si, (ql, kvl) in enumerate(seqs):
+                kl[si] = kvl
+                pg[si * max_pps : si * max_pps + pps_list[si]] = np.arange(
+                    p_off, p_off + pps_list[si], dtype=np.int32
+                )
+                p_off += pps_list[si]
+                q_run += ql
+                cq[si + 1] = q_run
+            return (
+                q_np,
+                kv_np,
+                kvc_f8,
+                kl,
+                pg,
+                cq,
+                ckv,
+                np.array([0, 0, len(seqs)], dtype=np.int32),
+            )
+
+        def _to_jax(batch):
+            q_np, kv_np, kvc_f8, kl, pg, cq, ckv, dist = batch
+            return (
+                jnp.asarray(q_np, dtype=jnp.bfloat16),
+                jnp.asarray(kv_np, dtype=jnp.float8_e4m3fn),
+                jnp.asarray(kvc_f8),
+                jnp.asarray(kl, dtype=jnp.int32),
+                jnp.asarray(pg, dtype=jnp.int32),
+                jnp.asarray(cq, dtype=jnp.int32),
+                jnp.asarray(ckv, dtype=jnp.int32),
+                jnp.asarray(dist, dtype=jnp.int32),
+            )
+
+        # 1. FULL8K parity across rem_unm%4 in {0,1,2,3} (_right_lt1, _run_paired_odd_lt,
+        #    _run_lt3, _run_lt4), unaligned odd+fl2 (_run_paired_odd_fl2) & even+fl2 (_right_fl2),
+        #    and partial tail (_fep_tail_bo_write) with non-16-aligned lead_f carries!
+        full_cases = (
+            # TP=8 512B: seq0 aligned 1093 (rem_unm=0,1,2,3 + 69 tail), seq1 unaligned
+            # gap=305 (s_unm=1 odd+fl2, s_unm=2 even+fl2, + 97 partial tail), lead_f!=0!
+            (
+                "tp8_512b_full_lt34_fl3_tailbo",
+                2,
+                False,
+                False,
+                [(1093, 1093), (609, 305 + 609)],
+                2048,
+                8,
+            ),
+            # TP=16 BD4: exercises dropped &0xFFFF + lt3/lt4 + odd+fl2 + even+fl2 + lead!=0
+            (
+                "tp16_bd4_full_lt34_fl3_tailbo",
+                1,
+                False,
+                True,
+                [(13, 13), (1093, 1093), (609, 561 + 609)],
+                2048,
+                8,
+            ),
+        )
+        for tag, sq_h, use_d2, use_bd4, seqs, t_buf, min_pps in full_cases:
+            with self.subTest(full_w40=tag):
+                batch_np = _make_batch(
+                    sq_h, seqs, t_buf, use_d2, use_bd4, min_max_pps=min_pps
+                )
+                q_tot = sum(q for q, _ in seqs)
+                opts_f = full_base_opts | ({"tp16_sq"} if sq_h == 1 else set())
+                common_kw = dict(
+                    sm_scale=0.125,
+                    sliding_window=None,
+                    _fused_out_pack=sq_h,
+                    _prepared_inputs=True,
+                    _skip_decode=True,
+                    _a3_out_layout=True,
+                    _kv_pack_dense2=use_d2,
+                    _kv_pack_bd4=use_bd4,
+                    _interpret=interp,
+                )
+                q_j, kv_j, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j = _to_jax(batch_np)
+                out_ref, _ = rpa_v3_mod.ragged_paged_attention(
+                    q_j, kv_j, None, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j, None, None,
+                    m_block_sizes=(256, 4096, 256, 512),
+                    _prefill_opts=opts_f,
+                    **common_kw,
+                )
+                q_j, kv_j, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j = _to_jax(batch_np)
+                out_w40, _ = rpa_v3_mod.ragged_paged_attention(
+                    q_j, kv_j, None, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j, None, None,
+                    m_block_sizes=(512, 4096, 256, 512),
+                    _prefill_opts=opts_f | {"poison_vmem_nan"},
+                    **common_kw,
+                )
+                a0 = np.asarray(out_ref[:q_tot], dtype=np.float32)
+                a1 = np.asarray(out_w40[:q_tot], dtype=np.float32)
+                self.assertTrue(np.all(np.isfinite(a1)), f"{tag}: non-finite")
+                self.assertEqual(float(np.max(np.abs(a0 - a1))), 0.0, f"{tag}: mismatch")
+
+        # 2. SWA parity: direct-bo _sw_short_512_fast (512B/BD4), TP=8 D2 branch-free
+        #    unrolled _sw10_512_fast + compact _sw_short_512_fast + <=256 sw10 tail,
+        #    sw10_bl64, and dropped &0xFFFF in D2/BD4 KV unpack!
+        swa_cases = (
+            # TP=8 512B: direct-bo _sw_short_512_fast (1024 -> n_unm=0,1,2,3) + sw10_bl64
+            (
+                "tp8_512b_swa_short_directbo_bl64",
+                2,
+                False,
+                False,
+                [(1024, 1024), (276, 2350 + 276)],
+                1536,
+            ),
+            # TP=8 D2: use_tp8_d2_u10=True (branch-free sw10 >256, compact sw_short, <=256 sw10 fb)
+            (
+                "tp8_d2_swa_u10_compact_short_and_tails",
+                2,
+                True,
+                False,
+                [(512, 512), (276, 2100 + 276), (167, 2150 + 167)],
+                1024,
+            ),
+            # TP=16 BD4: dropped &0xFFFF + direct-bo sw_short + sw10_bl64
+            (
+                "tp16_bd4_swa_short_directbo_bl64",
+                1,
+                False,
+                True,
+                [(512, 512), (276, 2100 + 276)],
+                1024,
+            ),
+        )
+        for tag, sq_h, use_d2, use_bd4, seqs, t_buf in swa_cases:
+            with self.subTest(swa_w40=tag):
+                batch_np = _make_batch(sq_h, seqs, t_buf, use_d2, use_bd4)
+                q_tot = sum(q for q, _ in seqs)
+                opts_fused = swa_base_opts | ({"tp16_sq"} if sq_h == 1 else set())
+                common_kw = dict(
+                    sm_scale=0.125,
+                    sliding_window=2048,
+                    _fused_out_pack=sq_h,
+                    _prepared_inputs=True,
+                    _skip_decode=True,
+                    _a3_out_layout=True,
+                    _kv_pack_dense2=use_d2,
+                    _kv_pack_bd4=use_bd4,
+                    _interpret=interp,
+                )
+                q_j, kv_j, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j = _to_jax(batch_np)
+                out_ref, _ = rpa_v3_mod.ragged_paged_attention(
+                    q_j, kv_j, None, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j, None, None,
+                    m_block_sizes=(512, 2048, 256, 512),
+                    _prefill_opts=opts_fused - {"sw2048_fuse"},
+                    **common_kw,
+                )
+                q_j, kv_j, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j = _to_jax(batch_np)
+                out_w40, _ = rpa_v3_mod.ragged_paged_attention(
+                    q_j, kv_j, None, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j, None, None,
+                    m_block_sizes=(512, 2048, 256, 512),
+                    _prefill_opts=opts_fused | {"poison_vmem_nan"},
+                    **common_kw,
+                )
+                a0 = np.asarray(out_ref[:q_tot], dtype=np.float32)
+                a1 = np.asarray(out_w40[:q_tot], dtype=np.float32)
+                self.assertTrue(np.all(np.isfinite(a1)), f"{tag}: non-finite")
+                self.assertEqual(float(np.max(np.abs(a0 - a1))), 0.0, f"{tag}: mismatch")
+
+        # 3. TPU v7 AOT exports across TP=8/TP=16 SWA (512B/D2/BD4) & FULL8K (8K/16K).
+        try:
+            from jax._src import tpu_info as _tpu_info  # noqa: F401
+        except ImportError:
+            self.skipTest("jax._src.tpu_info not available in lightweight CPU venv")
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        with (
+            patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            aot_specs = (
+                ("tp8_512b_swa512", 2, 16384, 2048, (512, 2048, 256, 512), False, False, 512, 16, swa_base_opts),
+                ("tp8_d2_swa512_u10", 2, 16384, 2048, (512, 2048, 256, 512), True, False, 256, 16, swa_base_opts),
+                ("tp16_bd4_swa512", 1, 24576, 2048, (512, 2048, 256, 512), False, True, 128, 16, swa_base_opts | {"tp16_sq"}),
+                ("tp8_512b_full8k", 2, 16384, None, (512, 4096, 256, 512), False, False, 512, 16, full_base_opts),
+                ("tp8_512b_full16k", 2, 16384, None, (512, 4096, 256, 512), False, False, 512, 32, full_base_opts),
+                ("tp16_512b_full8k", 1, 24576, None, (512, 4096, 256, 512), False, False, 512, 16, full_base_opts | {"tp16_sq"}),
+            )
+            for tag, sq_h, q_l, sw_a, mb_a, d2_a, bd4_a, phys_pps, pps_a, opts_a in aot_specs:
+                with self.subTest(aot_w40=tag):
+                    exp_a = jax_export.export(
+                        jax.jit(
+                            lambda q, kv, c, kl_i, pi_i, cq_i, ckv_i, d: rpa_v3_mod.ragged_paged_attention(
+                                q, kv, None, c, kl_i, pi_i, cq_i, ckv_i, d, None, None,
+                                sm_scale=0.125,
+                                sliding_window=sw_a,
+                                k_scale=1.0,
+                                v_scale=1.0,
+                                m_block_sizes=mb_a,
+                                _prefill_opts=opts_a,
+                                _fused_out_pack=sq_h,
+                                _prepared_inputs=True,
+                                _skip_decode=True,
+                                _a3_out_layout=True,
+                                _kv_pack_dense2=d2_a,
+                                _kv_pack_bd4=bd4_a,
+                            )
+                        ),
+                        platforms=["tpu"],
+                    )(
+                        jax.ShapeDtypeStruct((1, q_l, 4 * sq_h, 2, 128), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((q_l, 1, 4, 128), jnp.float8_e4m3fn),
+                        jax.ShapeDtypeStruct((1024, phys_pps, 1, 4, 128), jnp.float8_e4m3fn),
+                        jax.ShapeDtypeStruct((64,), jnp.int32),
+                        jax.ShapeDtypeStruct((64 * pps_a,), jnp.int32),
+                        jax.ShapeDtypeStruct((65,), jnp.int32),
+                        jax.ShapeDtypeStruct((65,), jnp.int32),
+                        jax.ShapeDtypeStruct((3,), jnp.int32),
+                    )
+                    mlir_a = exp_a.mlir_module()
+                    self.assertIn("RPAm-", mlir_a)
+                    self.assertNotIn("stablehlo.sort", mlir_a)
+
 
 if __name__ == "__main__":
     unittest.main()
