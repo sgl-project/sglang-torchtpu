@@ -2063,6 +2063,13 @@ def _ops(
                     return a1_chunk_body(
                         ag_k, wqkvg, wqkvg_scale, cos_k, sin_k, next_fp8=next_fp8
                     )
+                if ccs_fuse_ag_a1 == 1:
+                    # Omit optimization_barrier so SparseCore lax.all_gather overlaps A1/D cleanly.
+                    ag_next = _ccs_all_gather(next_fp8, allow_auto=False)
+                    q_out, gate_out, kv_out = a1_chunk_body(
+                        ag_k, wqkvg, wqkvg_scale, cos_k, sin_k
+                    )
+                    return q_out, gate_out, kv_out, ag_next
                 next_fp8_b, ag_k_b = lax.optimization_barrier((next_fp8, ag_k))
                 ag_next = _ccs_all_gather(next_fp8_b, allow_auto=False)
                 q_out, gate_out, kv_out = a1_chunk_body(

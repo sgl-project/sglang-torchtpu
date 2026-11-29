@@ -4840,3 +4840,133 @@ def test_w23_a1_outspec_parallel_and_ulysses_hop_order_interpret_and_aot():
                 np.asarray(lax.bitcast_convert_type(kv3r, jnp.uint8)),
             )
             np.testing.assert_array_equal(np.asarray(gf, np.float32), np.asarray(gr, np.float32))
+
+
+def test_w25_ccs_fuse_ag_a1_mode1_barrier_free_hlo_and_parity():
+    """Verify Wave-25 pre-glue-w41 removes the mode-1 optimization_barrier in a1_chunk_agd
+    while keeping mode-2 barrier intact, preserving bit-exact parity vs separate ag_chunk + a1_chunk."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax import lax
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    if len(jax.devices("cpu")) < 8:
+        pytest.skip("Requires >=8 CPU JAX devices")
+
+    mesh = Mesh(np.array(jax.devices("cpu")[:8]), ("model",))
+
+    def _get_ops(ccs_fag: int, *, rpa_layout: bool = True):
+        integration._ops.cache_clear()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"SGLANG_TPU_MUSE_KERNEL_XOR1_AG_CHUNK": "0"},
+                clear=False,
+            ),
+            mock.patch(
+                "sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh
+            ),
+            mock.patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            mock.patch(
+                "sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            return integration._ops(
+                16,
+                1,
+                "v6",
+                "v16",
+                True,
+                1e-5,
+                a1_rpa_layout=rpa_layout,
+                causal_chunk_stream=True,
+                ccs_fuse_ag_a1=ccs_fag,
+            )
+
+    ops_m1 = _get_ops(1)
+    ops_m2 = _get_ops(2)
+    args_spec = (
+        jax.ShapeDtypeStruct((8 * 8, 1024, 8192), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((8 * 1920, 8192), jnp.bfloat16),
+        jax.ShapeDtypeStruct((8 * 8192, 2176), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((8 * 1, 2176), jnp.float32),
+        jax.ShapeDtypeStruct((8 * 8 * 1024, 128), jnp.bfloat16),
+        jax.ShapeDtypeStruct((8 * 8 * 1024, 128), jnp.bfloat16),
+    )
+    with (
+        tpu_info_for_cpu_export(),
+        jax._src.config.export_ignore_forward_compatibility(True),
+    ):
+        mlir_m1 = str(ops_m1.a1_chunk_agd._init_fn.exported(*args_spec).mlir_module())
+        mlir_m2 = str(ops_m2.a1_chunk_agd._init_fn.exported(*args_spec).mlir_module())
+    assert "stablehlo.all_gather" in mlir_m1
+    assert "stablehlo.optimization_barrier" not in mlir_m1
+    assert "stablehlo.optimization_barrier" in mlir_m2
+
+    # Also verify bit-exact parity of real ops_m1.a1_chunk_agd vs separate (ops_m0.a1_chunk, ops_m0.ag_chunk).
+    from jax.sharding import NamedSharding
+
+    ops_m0_nr = _get_ops(0, rpa_layout=False)
+    ops_m1_nr = _get_ops(1, rpa_layout=False)
+    sh_1d = NamedSharding(mesh, P("model"))
+    tp_d, c_k, c_next, hidden, h_q, h_kv = 8, 128, 128, 8192, 16, 1
+    qg_cols = 2 * h_q * 64 + 2 * h_kv * 64
+    rng = np.random.default_rng(2541)
+    ag_k = jax.device_put(
+        jnp.asarray(rng.standard_normal((tp_d * tp_d, c_k, hidden)) * 0.2, jnp.float8_e4m3fn),
+        sh_1d,
+    )
+    wqg = jax.device_put(
+        jnp.asarray(rng.standard_normal((tp_d * hidden, qg_cols)) * 0.05, jnp.float8_e4m3fn),
+        sh_1d,
+    )
+    wsc = jax.device_put(jnp.full((tp_d, qg_cols), 0.02, jnp.float32), sh_1d)
+    co = jax.device_put(jnp.ones((tp_d * tp_d * c_k, 128), jnp.bfloat16), sh_1d)
+    si = jax.device_put(jnp.zeros((tp_d * tp_d * c_k, 128), jnp.bfloat16), sh_1d)
+    real_pallas = pl.pallas_call
+
+    def _eager(*args, **kwargs):
+        kwargs["interpret"] = pltpu.InterpretParams(
+            dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+        )
+        return real_pallas(*args, **kwargs)
+
+    a1_jit = ops_m0_nr.a1_chunk._init_fn.jit_fn
+    ag_jit = ops_m0_nr.ag_chunk._init_fn.jit_fn
+    agd_jit = ops_m1_nr.a1_chunk_agd._init_fn.jit_fn
+    with (
+        mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        tpu_info_for_cpu_export(),
+        mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+        mock.patch.object(pl, "pallas_call", _eager),
+        jax.default_device(jax.devices("cpu")[0]),
+    ):
+        nx_bf16 = jax.device_put(
+            jnp.asarray(rng.standard_normal((tp_d * c_next, hidden)) * 0.2, jnp.bfloat16),
+            sh_1d,
+        )
+        nx_fp8 = jax.device_put(
+            jnp.clip(
+                nx_bf16.astype(jnp.float32) * kernel_a1.STATIC_A1_ACT_MULT, -448.0, 448.0
+            ).astype(jnp.float8_e4m3fn),
+            sh_1d,
+        )
+        for nx_arr in (nx_bf16, nx_fp8):
+            q0, g0, kv0 = a1_jit(ag_k, wqg, wsc, co, si)
+            agn0 = ag_jit(nx_arr)
+            q1, g1, kv1, agn1 = agd_jit(ag_k, nx_arr, wqg, wsc, co, si)
+            for a, b in zip((q0, g0, kv0, agn0), (q1, g1, kv1, agn1)):
+                np.testing.assert_array_equal(
+                    np.asarray(lax.bitcast_convert_type(a, jnp.uint8)),
+                    np.asarray(lax.bitcast_convert_type(b, jnp.uint8)),
+                )
