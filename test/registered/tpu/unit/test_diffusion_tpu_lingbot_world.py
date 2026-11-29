@@ -79,6 +79,8 @@ PATCHED = (
     (Stage, "_add_noise_for_next_timestep"),
     (LingBotWorldI2VConfig, "prepare_world_condition"),
     (lingbot_world.config, "camera_poses_to_plucker"),
+    (Block, "repack_qkv_projection"),
+    (Block, "_packed_qkv_params"),
 )
 
 
@@ -173,6 +175,7 @@ def _session(
     fields.update(prompt_embeds=[torch.randn(1, 6, 24, generator=gen).bfloat16()])
     fields.update(realtime_session_id="s", realtime_chunk_size=3, width=32, height=32)
     fields.update(enable_sequence_shard=sp, is_warmup=False, extra={})
+    fields.update(sampling_params=SimpleNamespace(quality="lossless"))
     fields.update(dict.fromkeys(("timesteps", "scheduler", "c2ws_plucker_emb")))
     out = []
     with torch.no_grad():
@@ -372,6 +375,7 @@ class TestRegionalCompile(_TestBase):
             return run
 
         torch._dynamo.reset()
+        model.refresh_weight_derived_caches(weights_path=None)  # repacks QKV
         compile_kwargs = {"backend": record, "fullgraph": False, "dynamic": None}
         compile_matching_submodules(model, compile_kwargs=compile_kwargs)
 

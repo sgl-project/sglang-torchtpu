@@ -37,12 +37,15 @@ Runtime patch, tracked debt:
       float32; a CPU generator (``generator_device="cpu"``) works too;
   (5) builds ``prepare_world_condition``'s camera condition with the stock code
       on the host and copies it over; a chunk whose poses repeat the previous
-      chunk's (a still camera) reuses its Plucker condition.
+      chunk's (a still camera) reuses its Plucker condition;
+  (6) keeps each block's packed QKV view from its last ``repack_qkv_projection``
+      for compiled regions, where the stock ``_packed_qkv_params`` compares
+      storage pointers, which dynamo cannot trace (a graph break per block).
 - Upstream PR or issue: none.
 - Remove when: (1) the causal KV cache takes its write position and visible
   length as device tensors over a fixed-size window; (2), (3) and (5) torch_tpu
   runs int64 and float64 device math natively; (4) torch_tpu's bfloat16
-  ``randn`` samples in float32.
+  ``randn`` samples in float32. (6) dynamo traces storage pointers.
 """
 
 from __future__ import annotations
@@ -55,6 +58,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.lingbot_world import (
 )
 from sglang.multimodal_gen.runtime.models.dits.lingbot_world import (
     CausalLingBotWorldTransformer3DModel,
+    CausalLingBotWorldTransformerBlock,
     LingBotWorldCausalSelfAttention,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.lingbot_world.lingbot_world_causal_denoising import (
@@ -72,6 +76,8 @@ _STOCK_TIMESTEPS = _Stage._prepare_causal_dmd_timesteps
 _STOCK_ADD_NOISE = _Stage._add_noise_for_next_timestep
 _STOCK_WORLD_CONDITION = LingBotWorldI2VConfig.prepare_world_condition
 _STOCK_PLUCKER = config.camera_poses_to_plucker
+_STOCK_REPACK = CausalLingBotWorldTransformerBlock.repack_qkv_projection
+_STOCK_PACKED_QKV = CausalLingBotWorldTransformerBlock._packed_qkv_params
 _last_plucker = [None, None]  # key, condition
 
 
@@ -152,6 +158,20 @@ def camera_poses_to_plucker(*, c2ws, Ks, **kwargs):
     return _last_plucker[1]
 
 
+def repack_qkv_projection(self):
+    """The stock repack, keeping the packed view for compiled regions."""
+    _STOCK_REPACK(self)
+    self._tpu_packed_qkv = _STOCK_PACKED_QKV(self)
+
+
+def _packed_qkv_params(self):
+    """The view of the last repack for TPU weights in a compiled region."""
+    packed = getattr(self, "_tpu_packed_qkv", None)
+    if torch.compiler.is_compiling() and packed and _on_tpu(packed[0].device):
+        return packed
+    return _STOCK_PACKED_QKV(self)
+
+
 def _bytes(tensor) -> bytes:
     return tensor.contiguous().view(torch.uint8).numpy().tobytes()
 
@@ -165,3 +185,5 @@ def install() -> None:
     _Stage._add_noise_for_next_timestep = _add_noise_for_next_timestep
     LingBotWorldI2VConfig.prepare_world_condition = prepare_world_condition
     config.camera_poses_to_plucker = camera_poses_to_plucker
+    CausalLingBotWorldTransformerBlock.repack_qkv_projection = repack_qkv_projection
+    CausalLingBotWorldTransformerBlock._packed_qkv_params = _packed_qkv_params
