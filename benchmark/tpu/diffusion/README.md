@@ -43,7 +43,7 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | Pika-H3-Flex | T2VA 1344x768, 5 s, 6 steps | 8 | 11.2 s | 1.14 s | 3.2 s | 83.4 GiB |
 | Pika-H3-Flex | FL2VA 1344x768 (first frame), 5 s, 6 steps | 8 | 12.0 s | 1.29 s | 3.2 s | 84.1 GiB |
 | Pika-H3-Flex | Ref2VA 1344x768 (2 images, video with audio), 5 s, 6 steps | 8 | 57.5 s | 5.65 s | 3.2 s | 93.0 GiB |
-| LingBot-World v2 14B | realtime I2V session 832x480, 12-frame chunks, 4 DMD steps | 8 | 0.85 s / chunk | — | — | 51.0 GB |
+| LingBot-World v2 14B | realtime I2V session 832x480, 12-frame chunks, 4 DMD steps | 8 | 0.83 s / chunk | — | — | 45.0 GB |
 | LingBot-World v2 14B | realtime I2V session 832x480, 12-frame chunks, 4 DMD steps | 1 | 4.09 s / chunk | — | — | 96.8 GB |
 
 
