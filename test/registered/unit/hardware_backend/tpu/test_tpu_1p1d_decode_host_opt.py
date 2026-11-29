@@ -421,5 +421,279 @@ class TestTpu1P1DAdmissionAndPolling(CustomTestCase):
         self.assertEqual(seen_keep_devices, ["cpu"])
 
 
+class TestTpu1P1DWave24HostOpt(CustomTestCase):
+    def test_alloc_extend_vectorized_cpu_bs1_prefix0_matches_general(self):
+        from sglang_tpu.allocator_tpu import alloc_extend_vectorized_cpu
+
+        page_size = 512
+        free_pages = torch.tensor(
+            [17, 3, 42, 9, 100, 7, 55, 2, 88, 11, 200, 15, 31, 64, 5, 77, 19, 81],
+            dtype=torch.int32,
+        )
+        for dtype in (torch.int32, torch.int64):
+            for total in (0, 1, 511, 512, 513, 2048, 8192, 8705):
+                with self.subTest(dtype=dtype, total=total):
+                    out_fast = torch.full((max(total, 1),), -9, dtype=dtype)
+                    alloc_extend_vectorized_cpu(
+                        torch.tensor([0], dtype=torch.int64),
+                        torch.tensor([total], dtype=torch.int64),
+                        torch.tensor([-1], dtype=torch.int64),
+                        free_pages,
+                        out_fast,
+                        page_size,
+                    )
+                    # Build exact reference via explicit per-token page math.
+                    expected = [
+                        int(free_pages[t // page_size]) * page_size + (t % page_size)
+                        for t in range(total)
+                    ]
+                    self.assertEqual(out_fast[:total].tolist(), expected)
+
+    def test_swa_tail_whole_page_clear_handles_partial_boundary(self):
+        import sglang.srt.mem_cache.allocator.swa as swa_mod
+
+        page_size = 8
+        alloc = _make_tpu_swa_allocator(num_full_pages=8, num_swa_pages=4)
+        # Override page_size=8 allocator for partial-page boundary coverage.
+        alloc = swa_mod.SWATokenToKVPoolAllocator.__new__(
+            swa_mod.SWATokenToKVPoolAllocator
+        )
+        alloc._size_full = 8 * page_size
+        alloc._size_swa = 4 * page_size
+        alloc.page_size = page_size
+        alloc.device = "cpu"
+        alloc.dtype = torch.bfloat16
+        alloc.need_sort = False
+        alloc.free_pages = None
+        alloc.release_pages = None
+        alloc.free_group = None
+        alloc.swa_free_group = []
+        alloc.swa_page_ids_group = []
+        alloc._swa_req_ring = False
+        alloc.full_attn_allocator = TpuPagedTokenToKVPoolAllocator(
+            alloc._size_full, page_size, torch.bfloat16, "cpu", None, False
+        )
+        alloc.swa_attn_allocator = TpuPagedTokenToKVPoolAllocator(
+            alloc._size_swa, page_size, torch.bfloat16, "cpu", None, False
+        )
+        # Pre-pollute mapping with non-zero sentinel so stale entries must be cleared.
+        alloc.full_to_swa_index_mapping = torch.cat(
+            [
+                torch.full((alloc._size_full + page_size,), 999, dtype=torch.int64),
+                torch.tensor([-1], dtype=torch.int64),
+            ]
+        )
+        alloc._kvcache = SimpleNamespace(
+            full_to_swa_index_mapping=alloc.full_to_swa_index_mapping
+        )
+        ver_before = getattr(alloc.full_to_swa_index_mapping, "_tpu_swa_map_version", 0)
+        with patch.object(swa_mod, "_is_tpu", True):
+            # extend=21 tokens (3 full pages), swa_tail=10 -> non_tail=11 (1 full page + 3 rem tokens)
+            kv_loc = alloc.alloc_extend_swa_tail(
+                prefix_lens=torch.tensor([0], dtype=torch.int64),
+                prefix_lens_cpu=torch.tensor([0], dtype=torch.int64),
+                seq_lens=torch.tensor([21], dtype=torch.int64),
+                seq_lens_cpu=torch.tensor([21], dtype=torch.int64),
+                last_loc=torch.tensor([-1], dtype=torch.int64),
+                extend_num_tokens=21,
+                swa_tail_len=10,
+                return_host=True,
+            )
+        self.assertEqual(kv_loc.device.type, "cpu")
+        self.assertEqual(
+            getattr(alloc.full_to_swa_index_mapping, "_tpu_swa_map_version", 0),
+            ver_before + 1,
+        )
+        self.assertTrue(
+            bool((alloc.full_to_swa_index_mapping[kv_loc[:11].long()] == 0).all())
+        )
+        self.assertTrue(
+            bool((alloc.full_to_swa_index_mapping[kv_loc[11:].long()] > 0).all())
+        )
+
+    def test_shm_all_reduce_uint8_min_and_int32_flags_and_timeout(self):
+        import ctypes
+        import torch.distributed as dist
+        import sglang.srt.disaggregation.utils as disagg_utils
+        from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
+            ShmTagExchange,
+        )
+
+        # Fake 3-rank exchange verifying multi-chunk uint8 (85 > 40) and int32 MIN/MAX.
+        class _FakeExchange:
+            width = 8
+
+            def __init__(self, peer_rows_fn):
+                self.peer_rows_fn = peer_rows_fn
+                self.calls = []
+
+            def allgather(self, values, timeout_s=None):
+                self.calls.append((list(values), timeout_s))
+                return self.peer_rows_fn(values)
+
+        # 85 uint8 elements across 3 chunks (40 + 40 + 5)
+        r0 = [int(i % 5) for i in range(85)]
+        r1 = [int((i + 2) % 5) for i in range(85)]
+        r2 = [0 if i in (0, 39, 40, 84) else 4 for i in range(85)]
+        expected_min = [min(a, b, c) for a, b, c in zip(r0, r1, r2)]
+
+        def _pack_chunk(arr, off, m):
+            words = []
+            for i in range(0, m, 5):
+                w = 0
+                for j in range(min(5, m - i)):
+                    w |= (arr[off + i + j] & 0xFF) << (8 * j)
+                words.append(w)
+            return words
+
+        chunk_idx = [0]
+
+        def _uint8_peers(my_words):
+            off = chunk_idx[0] * 40
+            m = min(40, 85 - off)
+            chunk_idx[0] += 1
+            return [my_words, _pack_chunk(r1, off, m), _pack_chunk(r2, off, m)]
+
+        ex = _FakeExchange(_uint8_peers)
+        t = torch.tensor(r0, dtype=torch.uint8)
+        with patch.object(disagg_utils, "_get_disagg_poll_shm_exchange", return_value=ex):
+            disagg_utils._all_reduce_min_bounded(t, group=object())
+        self.assertEqual(t.tolist(), expected_min)
+        self.assertEqual(len(ex.calls), 3)
+
+        # int32 MIN and MAX including negative, zero, and boundary values across >8 elements.
+        f0 = [-2**31, -5, 0, 1, 4, 100, 2**31 - 1, -1, 7, -42]
+        f1 = [-10, -2**31, 3, 0, 2, 2**31 - 1, 50, -1, 2, 99]
+        bias = 1 << 31
+        for op, fn in ((dist.ReduceOp.MIN, min), (dist.ReduceOp.MAX, max)):
+            c_idx = [0]
+
+            def _int32_peers(my_words):
+                off = c_idx[0] * 8
+                c_idx[0] += 1
+                peer_chunk = [v + bias for v in f1[off : off + len(my_words)]]
+                return [my_words, peer_chunk]
+
+            ex_f = _FakeExchange(_int32_peers)
+            with (
+                patch.object(disagg_utils, "_get_disagg_poll_shm_exchange", return_value=ex_f),
+                patch.object(dist, "get_world_size", return_value=2),
+            ):
+                got = disagg_utils.all_reduce_flags(f0, group=object(), op=op)
+            self.assertEqual(got, [fn(a, b) for a, b in zip(f0, f1)])
+
+        # Real ShmTagExchange._wait_rows bounded timeout raises RuntimeError quickly.
+        shm_ex = ShmTagExchange.__new__(ShmTagExchange)
+        shm_ex.rows = 2
+        shm_ex.width = 4
+        shm_ex.seq = 1
+        shm_ex.timeout_s = 1800.0
+        shm_ex.table = (ctypes.c_int64 * (2 * 2 * 4))()
+        with self.assertRaises(RuntimeError):
+            shm_ex._wait_rows(base=0, n=1, tag=1, timeout_s=0.02)
+
+    def test_raiden_sender_batched_poll_coalesces_drain_once(self):
+        from sglang_tpu.disaggregation.raiden.sender import RaidenKVSender
+
+        mgr = RaidenKVManager.__new__(RaidenKVManager)
+        drain_count = [0]
+        mgr.is_dummy_cp_rank = False
+        mgr.bootstrap_timeout = 60.0
+        mgr._drain_engine = lambda: drain_count.__setitem__(0, drain_count[0] + 1)
+        mgr.check_status = lambda room: KVPoll.Transferring
+        mgr.is_failed = lambda room: False
+        mgr.is_send_done = lambda room: False
+        mgr.finish_bootstrap_if_decode_requested = lambda room: False
+        mgr.fail_decode_silence = lambda room, init_t, timeout: False
+
+        pollers = []
+        for room in range(5):
+            s = RaidenKVSender.__new__(RaidenKVSender)
+            s.kv_mgr = mgr
+            s.bootstrap_room = room
+            s.conclude_state = None
+            s.init_time = 0.0
+            pollers.append(s)
+
+        polls = _poll_with_failure_injection(pollers)
+        self.assertEqual(polls, [int(KVPoll.Transferring)] * 5)
+        self.assertEqual(drain_count[0], 1)
+        self.assertFalse(getattr(mgr, "_in_batched_poll", False))
+
+    def test_event_loop_overlap_disagg_decode_defers_tpu_prealloc_after_launch(self):
+        events = []
+
+        class _FakeBatch:
+            def copy(self):
+                return self
+
+        fake_batch = _FakeBatch()
+        step = [0]
+
+        def _inc():
+            step[0] += 1
+            if step[0] == 2:
+                sched.gracefully_exit = True
+
+        def _proc_decode_queue(defer_prealloc=False):
+            events.append(("process_decode_queue", defer_prealloc))
+            return defer_prealloc
+
+        def _get_next(running_batch):
+            return SimpleNamespace(batch_to_run=fake_batch, running_batch=running_batch)
+
+        sched = SimpleNamespace(
+            gracefully_exit=False,
+            pause_state=SimpleNamespace(paused=False),
+            kv_free_fence=SimpleNamespace(
+                on_batch_formed=lambda: events.append("on_batch_formed"),
+                on_forward_launched=lambda r: events.append("on_forward_launched"),
+            ),
+            use_overlap_streams=False,
+            enable_hisparse=False,
+            disagg_decode_prealloc_queue=SimpleNamespace(
+                prefetch_prefill_dp_rank_queries=lambda: None
+            ),
+            running_batch=SimpleNamespace(),
+            ngram_embedding_manager=SimpleNamespace(
+                prepare_for_forward=lambda b, chunked_req=None: b
+            ),
+            chunked_req=None,
+            increment_scheduler_iterations=_inc,
+            ingest_requests=lambda: None,
+            process_decode_queue=_proc_decode_queue,
+            should_process_last_batch_early=lambda lb: False,
+            get_next_disagg_decode_batch_to_run=_get_next,
+            _flush_staging_scatters=lambda: None,
+            run_batch=lambda b: events.append("run_batch") or SimpleNamespace(),
+            _preallocate_new_requests=lambda: events.append("preallocate_new_requests"),
+            _apply_war_barrier=lambda: None,
+            process_batch_result=lambda b, r: events.append("process_batch_result"),
+            launch_batch_sample_if_needed=lambda br, b: None,
+            invariant_checker=SimpleNamespace(run=lambda *a, **k: None),
+        )
+        with patch.object(decode_mod, "_is_tpu", True):
+            SchedulerDisaggregationDecodeMixin.event_loop_overlap_disagg_decode(sched)
+
+        # On step 2 (steady-state overlap with last_batch present), prealloc runs
+        # AFTER on_forward_launched and BEFORE process_batch_result.
+        self.assertEqual(
+            events,
+            [
+                ("process_decode_queue", True),
+                "on_batch_formed",
+                "run_batch",
+                "on_forward_launched",
+                "preallocate_new_requests",
+                ("process_decode_queue", True),
+                "on_batch_formed",
+                "run_batch",
+                "on_forward_launched",
+                "preallocate_new_requests",
+                "process_batch_result",
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

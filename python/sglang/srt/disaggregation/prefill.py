@@ -59,6 +59,7 @@ from sglang.srt.disaggregation.utils import (
     get_kv_transfer_buf_infos,
     get_pd_kv_layout,
     get_qsa_pending_state_indices,
+    init_disagg_poll_shm_exchange,
     is_aborted,
     is_mla_backend,
     is_unadmitted_reject,
@@ -350,6 +351,9 @@ class PrefillBootstrapQueue:
                     "SGLANG_DISAGG_STAGING_BUFFER does not support pp_size > 1."
                 )
         self.kv_manager = self._init_kv_manager()
+        init_disagg_poll_shm_exchange(
+            self.scheduler.attn_tp_cpu_group, self.scheduler.attn_cp_cpu_group
+        )
         kv_storage_of(
             self.scheduler.req_to_token_pool, self.scheduler.token_to_kv_pool_allocator
         ).set_network_waiter(_send_waiter(self.scheduler))
