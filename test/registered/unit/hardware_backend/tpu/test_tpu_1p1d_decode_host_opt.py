@@ -3871,5 +3871,179 @@ class TestTpu1P1DWave37ZmqPollerAndRadixMatchOpt(CustomTestCase):
             self.assertEqual(rr._recv_requests(None), [])
 
 
+class TestTpu1P1DWave38HostInt32RadixAndWriteOpt(CustomTestCase):
+    def test_write_req_to_token_table_fast_paths_and_decode_patch(self):
+        from sglang.srt.disaggregation.decode import DecodeReqToTokenPool
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+
+        with patch.object(envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST, "get", return_value=True):
+            r2t_pool = ReqToTokenPool(
+                size=16, max_context_len=270336, device="tpu", enable_memory_saver=False
+            )
+            dec_pool = DecodeReqToTokenPool(
+                size=16,
+                max_context_len=4096,
+                device="tpu",
+                enable_memory_saver=False,
+                pre_alloc_size=16,
+            )
+
+        self.assertEqual(r2t_pool.req_to_token.device.type, "cpu")
+        self.assertEqual(dec_pool.req_to_token.device.type, "cpu")
+
+        for n in (0, 1024, 65536, 262144):
+            vals = torch.arange(10, 10 + n, dtype=torch.int32)
+            v_before = r2t_pool.req_to_token._tpu_page_table_version
+            r2t_pool.write((3, slice(0, n)), vals)
+            self.assertEqual(r2t_pool.req_to_token._tpu_page_table_version, v_before + 1)
+            self.assertIsNone(r2t_pool.req_to_token._tpu_last_decode_patch)
+            if n > 0:
+                self.assertTrue(torch.equal(r2t_pool.req_to_token[3, :n], vals))
+
+        # Int64 fallback, stepped slice fallback, and decode scatter + patch capture.
+        vals64 = torch.arange(100, 116, dtype=torch.int64)
+        dec_pool.write((2, slice(0, 32, 2)), vals64)
+        self.assertTrue(torch.equal(dec_pool.req_to_token[2, 0:32:2], vals64.to(torch.int32)))
+
+        rows = torch.tensor([1, 4, 7], dtype=torch.int32)
+        locs = torch.tensor([128, 256, 512], dtype=torch.int64)
+        dvals = torch.tensor([901, 902, 903], dtype=torch.int32)
+        dec_pool.write((rows, locs), dvals, is_decode_step=True)
+        self.assertEqual(dec_pool.req_to_token[1, 128].item(), 901)
+        self.assertEqual(dec_pool.req_to_token[4, 256].item(), 902)
+        self.assertEqual(dec_pool.req_to_token[7, 512].item(), 903)
+        patch_info = dec_pool.req_to_token._tpu_last_decode_patch
+        self.assertIsNotNone(patch_info)
+        self.assertEqual(patch_info[0], dec_pool.req_to_token._tpu_page_table_version)
+        self.assertTrue(torch.equal(patch_info[3], dvals))
+
+    def test_preferred_device_index_dtype_tpu_radix_and_unified_tree_core(self):
+        from array import array
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.kv.plan import TREE_TOKEN, TreeSlot
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+        from sglang.srt.mem_cache.radix_cache import (
+            RadixCache,
+            RadixKey,
+            preferred_device_index_dtype,
+        )
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        cpu_pool = ReqToTokenPool(
+            size=8, max_context_len=4096, device="cpu", enable_memory_saver=False
+        )
+        self.assertEqual(
+            preferred_device_index_dtype(
+                CacheInitParams(False, cpu_pool, None, 512)
+            ),
+            torch.int64,
+        )
+
+        with patch.object(envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST, "get", return_value=True):
+            tpu_pool = ReqToTokenPool(
+                size=8, max_context_len=270336, device="tpu", enable_memory_saver=False
+            )
+        fa = TpuPagedTokenToKVPoolAllocator(
+            size=600 * 512,
+            page_size=512,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=tpu_pool,
+            token_to_kv_pool_allocator=fa,
+            page_size=512,
+        )
+        self.assertEqual(preferred_device_index_dtype(params), torch.int32)
+
+        rc = RadixCache(params)
+        self.assertEqual(rc._empty_device_indices.dtype, torch.int32)
+        tokens = array("q", range(262144))
+        vals = fa.alloc(len(tokens))
+        self.assertEqual(vals.dtype, torch.int32)
+        rc.insert(InsertParams(RadixKey(tokens), vals))
+        mr = rc.match_prefix(MatchPrefixParams(RadixKey(tokens)))
+        self.assertEqual(mr.device_prefix_len, 262144)
+        node_idx = rc.path_device_indices(mr.last_device_node)
+        self.assertEqual(node_idx.dtype, torch.int32)
+        self.assertTrue(torch.equal(node_idx, vals))
+        tpu_pool.write((1, slice(0, 262144)), node_idx)
+        self.assertTrue(torch.equal(tpu_pool.req_to_token[1, :262144], vals))
+
+        # UnifiedRadixCache + UnifiedTreeCore preserve int32 index dtype for empty/insert/tail collection.
+        u_params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=tpu_pool,
+            token_to_kv_pool_allocator=fa,
+            page_size=512,
+            tree_slots=(TreeSlot(component="FULL", family=TREE_TOKEN),),
+        )
+        uc = UnifiedRadixCache(u_params)
+        core = uc.tree_core
+        self.assertEqual(core._device_index_dtype, torch.int32)
+        self.assertEqual(core._empty_device_indices.dtype, torch.int32)
+        sub_tokens = array("q", range(1024))
+        res_empty = uc.match_prefix(MatchPrefixParams(RadixKey(sub_tokens)))
+        self.assertEqual(res_empty.device_prefix_len, 0)
+        vals2 = fa.alloc(len(sub_tokens))
+        ins = uc.insert(InsertParams(RadixKey(sub_tokens), vals2))
+        tail, total_len = core.collect_full_device_indices_tail(
+            ins.last_device_node, core.root_node_handle(), 512
+        )
+        self.assertEqual(total_len, 1024)
+        self.assertEqual(tail.dtype, torch.int32)
+        self.assertTrue(torch.equal(tail, vals2[512:]))
+
+    def test_shm_all_reduce_uint8_min_list_parity(self):
+        import sglang.srt.disaggregation.utils as disagg_utils
+        from sglang.srt.environ import envs
+
+        # Single-chunk agreement and disagreement (incl. multi-chunk >320 elements).
+        polls_small = [1, 3, 2, 1, 2, 3]
+        exchange = MagicMock()
+        exchange.width = 64
+
+        w0 = (1 << 0) | (3 << 8) | (2 << 16) | (1 << 24) | (2 << 32)
+        w1 = 3
+        exchange.allgather.return_value = [[w0, w1], [w0, w1], [w0, w1]]
+        out_agree = disagg_utils._shm_all_reduce_uint8_min_list(polls_small, exchange, 5.0)
+        self.assertIs(out_agree, polls_small)
+
+        # Rank 1 downgrades index 1 (3 -> 0 Failed) and index 5 (3 -> 1)
+        w0_r1 = (1 << 0) | (0 << 8) | (2 << 16) | (1 << 24) | (2 << 32)
+        w1_r1 = 1
+        exchange.allgather.return_value = [[w0, w1], [w0_r1, w1_r1]]
+        out_min = disagg_utils._shm_all_reduce_uint8_min_list(polls_small, exchange, 0.0)
+        self.assertEqual(out_min, [1, 0, 2, 1, 2, 1])
+
+        # Verify _reduce_status_and_gate_group_failure uses zero-tensor list path when CHECK_COUNT=0.
+        group = MagicMock()
+        polls_large = [2] * 325
+        exchange_large = MagicMock()
+        exchange_large.width = 64
+        exchange_large.allgather.side_effect = lambda words, timeout_s=None: [words, words]
+        with (
+            patch.object(disagg_utils.dist, "get_world_size", return_value=8),
+            patch.object(
+                disagg_utils,
+                "_get_disagg_poll_shm_exchange",
+                return_value=exchange_large,
+            ),
+            patch.object(envs.SGLANG_DISAGGREGATION_POLL_CHECK_COUNT, "get", return_value=0),
+            patch.object(disagg_utils.torch, "tensor", side_effect=AssertionError("no tensor alloc")),
+        ):
+            res = disagg_utils._reduce_status_and_gate_group_failure(
+                polls_large, [MagicMock() for _ in polls_large], [group]
+            )
+            self.assertEqual(res, polls_large)
+            self.assertEqual(exchange_large.allgather.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

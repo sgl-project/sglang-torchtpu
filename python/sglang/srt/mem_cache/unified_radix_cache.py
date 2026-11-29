@@ -1820,7 +1820,8 @@ class UnifiedRadixCache(BasePrefixCache):
             req.kv.req_pool_idx, :token_len
         ]
         kv_indices = kv_indices_orig[:effective_cache_len]
-        values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
+        index_dtype = getattr(self.tree_core, "_device_index_dtype", torch.int64)
+        values = kv_indices[:page_aligned_len].to(dtype=index_dtype, copy=True)
 
         insert_params.key = radix_key
         insert_params.value = values
