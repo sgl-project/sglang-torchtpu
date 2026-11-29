@@ -992,10 +992,25 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         }
 
     def _running_window_retractable_tokens(self) -> Dict[str, int]:
-        total = dict.fromkeys(self.token_to_kv_pool_allocator.window_pool_names(), 0)
+        if not self._uses_swa_tail_prealloc():
+            names = self.token_to_kv_pool_allocator.window_pool_names()
+            held_sum = sum(
+                len(req.origin_input_ids) + len(req.output_ids)
+                for req in self.scheduler.running_batch.reqs
+            )
+            return dict.fromkeys(names, held_sum)
+        names = self.token_to_kv_pool_allocator.window_pool_names()
+        total = dict.fromkeys(names, 0)
+        tails_by_prompt_len: Dict[int, Dict[str, int]] = {}
         for req in self.scheduler.running_batch.reqs:
-            for name, tokens in self._window_retractable_lens(req).items():
-                total[name] += tokens
+            prompt_len = len(req.origin_input_ids)
+            tails = tails_by_prompt_len.get(prompt_len)
+            if tails is None:
+                tails = self._window_tails(prompt_len, window_names=names, uses_swa_tail=True)
+                tails_by_prompt_len[prompt_len] = tails
+            out_len = len(req.output_ids)
+            for name, tail in tails.items():
+                total[name] += tail + out_len
         return total
 
     def _prealloc_required(
@@ -3267,9 +3282,30 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _active_reserved_tokens(
         self, n_active: Optional[int] = None, extra_reserved_reqs: int = 0
     ) -> int:
+        reserve = self.num_reserved_decode_tokens
+        if reserve <= 0:
+            return 0
         if n_active is None:
             n_active = self._active_req_count(extra_reserved_reqs)
-        return self.num_reserved_decode_tokens * n_active
+        if n_active <= 0:
+            return 0
+        running_reqs = getattr(getattr(self.scheduler, "running_batch", None), "reqs", ())
+        if not running_reqs or n_active < len(running_reqs):
+            return reserve * n_active
+        total = reserve * (n_active - len(running_reqs))
+        for req in running_reqs:
+            sampling_params = getattr(req, "sampling_params", None)
+            max_new = getattr(sampling_params, "max_new_tokens", None)
+            if isinstance(max_new, int) and max_new >= 0:
+                cap = min(max_new, CLIP_MAX_NEW_TOKEN)
+                output_ids = getattr(req, "output_ids", None)
+                generated = len(output_ids) if output_ids is not None else 0
+                # Keep +1 token margin for 1-step overlap output_ids lag.
+                rem = max(1, cap - generated + 1)
+                total += min(reserve, rem)
+            else:
+                total += reserve
+        return total
 
     def _window_aware_allocatable_token_budgets(
         self,

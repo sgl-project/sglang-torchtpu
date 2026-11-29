@@ -565,24 +565,39 @@ def _shm_all_reduce_uint8_min_checked(
 ) -> List[int]:
     """Single-round-trip count agreement + uint8 MIN reduction via ShmTagExchange."""
     n = len(polls)
-    words: List[int] = []
-    for i in range(0, n, 5):
-        w = 0
-        for j in range(min(5, n - i)):
-            w |= (polls[i + j] & 0xFF) << (8 * j)
-        words.append(w)
-    rows = exchange.allgather_checked(n, words, timeout_s=timeout_s)
     if n == 0:
+        exchange.allgather_checked(0, (), timeout_s=timeout_s)
         return polls
-    out = list(polls)
-    for k, w0 in enumerate(rows[0][1:]):
-        if all(row[1 + k] == w0 for row in rows[1:]):
+    if n == 1:
+        words = [polls[0] & 0xFF]
+    elif n <= 5:
+        w = 0
+        for j, val in enumerate(polls):
+            w |= (val & 0xFF) << (8 * j)
+        words = [w]
+    else:
+        words = []
+        for i in range(0, n, 5):
+            w = 0
+            for j in range(min(5, n - i)):
+                w |= (polls[i + j] & 0xFF) << (8 * j)
+            words.append(w)
+    rows = exchange.allgather_checked(n, words, timeout_s=timeout_s)
+    r0 = rows[0]
+    peers = rows[1:]
+    out: Optional[List[int]] = None
+    for k in range(len(words)):
+        idx = 1 + k
+        w0 = r0[idx]
+        if all(row[idx] == w0 for row in peers):
             continue
+        if out is None:
+            out = list(polls)
         base_i = k * 5
         for j in range(min(5, n - base_i)):
             shift = 8 * j
-            out[base_i + j] = min((row[1 + k] >> shift) & 0xFF for row in rows)
-    return out
+            out[base_i + j] = min((row[idx] >> shift) & 0xFF for row in rows)
+    return polls if out is None else out
 
 
 def _reduce_status_and_gate_group_failure(polls, pollers, groups):

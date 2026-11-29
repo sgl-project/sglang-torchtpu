@@ -72,6 +72,7 @@ from sglang_tpu.disaggregation.raiden.dram_offload_channel import DramOffloadCha
 from sglang_tpu.disaggregation.raiden.host_pool import (
     WINDOW_SLOTS_PER_FULL_SLOT,
     StagingAdmission,
+    auto_rank_budget_bytes,
     node_worker_rank,
     ranks_per_node,
     slot_host_bytes,
@@ -753,11 +754,28 @@ class RaidenKVManager(
         full_slot_bytes = sum(
             sb for sb, is_full in zip(slot_bytes, is_full_engine) if is_full
         )
-        other_slot_bytes = other_slots_per_full_slot * sum(
+        other_slot_bytes_per_group = sum(
             sb for sb, is_full in zip(slot_bytes, is_full_engine) if not is_full
         )
-        budget = self._rank_budget_bytes()
+        other_slot_bytes = other_slots_per_full_slot * other_slot_bytes_per_group
+        local_ranks = ranks_per_node(
+            self.attn_tp_size,
+            self.attn_dp_size,
+            self.system_dp_size,
+            self.server_args.nnodes,
+            self.attn_cp_size,
+            self.pp_size,
+        )
         ceiling = self._slot_ceiling()
+        budget = auto_rank_budget_bytes(
+            base_budget_bytes=self._rank_budget_bytes(),
+            local_ranks=local_ranks,
+            full_slot_bytes=full_slot_bytes,
+            other_slot_bytes_per_group=other_slot_bytes_per_group,
+            other_slots_per_full_slot=other_slots_per_full_slot,
+            ceiling=ceiling,
+            env_is_set=tpu_envs.SGLANG_RAIDEN_HOST_POOL_GB.is_set(),
+        )
         full_slots = slots_within_budget(
             budget, full_slot_bytes + other_slot_bytes, ceiling
         )

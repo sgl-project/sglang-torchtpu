@@ -240,6 +240,73 @@ def node_worker_rank(
     return replica * max(1, attn_tp_size) + attn_tp_rank
 
 
+def _host_meminfo_gb() -> tuple[float, float]:
+    """Return ``(mem_total_gb, mem_available_gb)`` from ``/proc/meminfo``."""
+    try:
+        total_kb = 0
+        avail_kb = 0
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    total_kb = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    avail_kb = int(line.split()[1])
+                if total_kb and avail_kb:
+                    break
+        kb_to_gb = 1024.0 / (1024**3)
+        return total_kb * kb_to_gb, avail_kb * kb_to_gb
+    except OSError:
+        return 0.0, 0.0
+
+
+def auto_rank_budget_bytes(
+    *,
+    base_budget_bytes: float,
+    local_ranks: int,
+    full_slot_bytes: int,
+    other_slot_bytes_per_group: int,
+    other_slots_per_full_slot: int,
+    ceiling: int,
+    env_is_set: bool,
+    meminfo_gb: Optional[tuple[float, float]] = None,
+) -> float:
+    """Scale per-rank host staging budget upward on large-RAM hosts when unset.
+
+    Keeps ``base_budget_bytes`` exact whenever ``SGLANG_RAIDEN_HOST_POOL_GB`` is
+    explicitly configured or when host ``MemAvailable`` is under 256 GiB.
+    """
+    if env_is_set or full_slot_bytes <= 0:
+        return base_budget_bytes
+    combined_slot_bytes = (
+        full_slot_bytes + other_slots_per_full_slot * other_slot_bytes_per_group
+    )
+    if combined_slot_bytes <= 0:
+        return base_budget_bytes
+    if int(base_budget_bytes // max(1, combined_slot_bytes)) >= ceiling:
+        return base_budget_bytes
+
+    mem_total_gb, mem_avail_gb = (
+        _host_meminfo_gb() if meminfo_gb is None else meminfo_gb
+    )
+    if mem_avail_gb < 256.0:
+        return base_budget_bytes
+
+    gb = float(1024**3)
+    reserve_gb = max(160.0, 0.25 * mem_total_gb)
+    max_node_gb = min(256.0, max(64.0, (mem_avail_gb - reserve_gb) * 0.65))
+    max_rank_bytes = (max_node_gb * gb) / max(1, local_ranks)
+    if max_rank_bytes <= base_budget_bytes:
+        return base_budget_bytes
+
+    target_full_slots = min(ceiling, 16)
+    target_other_slots = min(target_full_slots * other_slots_per_full_slot, ceiling)
+    desired_bytes = (
+        target_full_slots * full_slot_bytes
+        + target_other_slots * other_slot_bytes_per_group
+    )
+    return max(base_budget_bytes, min(float(desired_bytes), max_rank_bytes))
+
+
 def slots_within_budget(budget_bytes: float, slot_bytes: int, ceiling: int) -> int:
     """Slots that fit ``budget_bytes``, at most ``ceiling`` and at least one.
 

@@ -233,9 +233,21 @@ class SchedulerRequestReceiver:
             if get_parallel().tp_size != 1:
                 tp_group = get_parallel().tp_group
                 if use_node_fanout:
-                    recv_reqs = get_node_fanout(
-                        tp_group, get_parallel().nnodes
-                    ).broadcast(recv_reqs)
+                    # Initialize fanout groups collectively across all ranks first.
+                    broadcaster = get_node_fanout(tp_group, get_parallel().nnodes)
+                    exchange = get_shm_exchange(
+                        group=tp_group.cpu_group,
+                        kind="recv",
+                        multihost=envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST.get(),
+                    )
+                    if exchange is not None:
+                        is_src = tp_group.rank == tp_group.ranks[0]
+                        has_reqs = exchange.allgather(
+                            [1 if (is_src and recv_reqs) else 0]
+                        )[0][0]
+                        if not has_reqs:
+                            return recv_reqs if is_src else []
+                    recv_reqs = broadcaster.broadcast(recv_reqs)
                 else:
                     exchange = get_shm_exchange(
                         group=tp_group.cpu_group,

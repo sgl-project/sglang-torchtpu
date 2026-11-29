@@ -3117,5 +3117,185 @@ class TestTpu1P1DWave33HostAndRaidenOpt(CustomTestCase):
         self.assertEqual(pq._window_tails.call_count, 1)
 
 
+class TestTpu1P1DWave34HostAndRaidenOpt(unittest.TestCase):
+    """Wave-34 unit coverage: node-fanout empty-poll SHM fast path, high-RAM host staging auto-scaling, remaining-token SWA reserve, and SHM checked poll fast path."""
+
+    def test_node_fanout_empty_poll_skips_gloo_with_shm_exchange(self):
+        from sglang.srt.managers.scheduler_components import request_receiver as rr_mod
+
+        rr = rr_mod.SchedulerRequestReceiver(
+            recv_from_tokenizer=None,
+            recv_from_rpc=None,
+            recv_skipper=None,
+            input_blocker=None,
+            mm_receiver=None,
+            server_args=SimpleNamespace(),
+            model_config=SimpleNamespace(is_multimodal=False),
+            max_recv_per_poll=-1,
+            request_retirer=None,
+            get_last_batch=lambda: None,
+            rust_server_mode=False,
+        )
+        broadcaster = MagicMock()
+        broadcaster.broadcast.side_effect = lambda reqs: (
+            reqs if reqs is not None else ["remote-req"]
+        )
+        exchange = MagicMock()
+        tp_group = SimpleNamespace(
+            rank=0,
+            ranks=[0, 1, 2, 3],
+            cpu_group=object(),
+        )
+        parallel = SimpleNamespace(
+            attn_dp_enabled=False,
+            tp_size=4,
+            nnodes=2,
+            tp_group=tp_group,
+        )
+
+        # Empty poll on source rank: exchange returns [[0]], broadcaster.broadcast must NOT be called.
+        exchange.allgather.return_value = [[0], [0], [0], [0]]
+        with (
+            patch.object(rr_mod, "node_fanout_enabled", return_value=True),
+            patch.object(rr_mod, "get_parallel", return_value=parallel),
+            patch.object(rr_mod, "get_node_fanout", return_value=broadcaster) as get_nf,
+            patch.object(rr_mod, "get_shm_exchange", return_value=exchange),
+        ):
+            out = rr._broadcast_reqs_across_ranks([])
+            self.assertEqual(out, [])
+            get_nf.assert_called_once_with(tp_group, 2)
+            broadcaster.broadcast.assert_not_called()
+
+            # Non-src rank with empty poll also skips Gloo and returns [].
+            tp_group.rank = 2
+            out_worker = rr._broadcast_reqs_across_ranks(None)
+            self.assertEqual(out_worker, [])
+            broadcaster.broadcast.assert_not_called()
+
+            # Non-empty poll: exchange reports [[1]], delegates cleanly to broadcaster.broadcast.
+            tp_group.rank = 0
+            exchange.allgather.return_value = [[1], [0], [0], [0]]
+            out_nonempty = rr._broadcast_reqs_across_ranks(["req-1"])
+            self.assertEqual(out_nonempty, ["req-1"])
+            broadcaster.broadcast.assert_called_once_with(["req-1"])
+
+    def test_auto_rank_budget_scales_on_high_ram_hosts_and_respects_overrides(self):
+        from sglang_tpu.disaggregation.raiden.host_pool import (
+            WINDOW_SLOTS_PER_FULL_SLOT,
+            auto_rank_budget_bytes,
+            slots_within_budget,
+        )
+
+        gb = 1024**3
+        # pd222-p256k shape: 2.18 GiB full slot, 0.056 GiB SWA slot, 8 ranks/host.
+        full_slot = int(2.18 * gb)
+        swa_slot = int(0.056 * gb)
+        base_rank = 8.0 * gb
+
+        # Small / CI host (< 256 GiB MemAvailable): unchanged 8 GiB -> 3 full slots.
+        kept_small = auto_rank_budget_bytes(
+            base_budget_bytes=base_rank,
+            local_ranks=8,
+            full_slot_bytes=full_slot,
+            other_slot_bytes_per_group=swa_slot,
+            other_slots_per_full_slot=WINDOW_SLOTS_PER_FULL_SLOT,
+            ceiling=64,
+            env_is_set=False,
+            meminfo_gb=(120.0, 96.0),
+        )
+        self.assertEqual(kept_small, base_rank)
+
+        # Explicit override: always respected even on 768 GiB host.
+        kept_override = auto_rank_budget_bytes(
+            base_budget_bytes=base_rank,
+            local_ranks=8,
+            full_slot_bytes=full_slot,
+            other_slot_bytes_per_group=swa_slot,
+            other_slots_per_full_slot=WINDOW_SLOTS_PER_FULL_SLOT,
+            ceiling=64,
+            env_is_set=True,
+            meminfo_gb=(768.0, 580.0),
+        )
+        self.assertEqual(kept_override, base_rank)
+
+        # Unset on 768 GiB TPU host (~580 GiB free): unlocks SWA c64 concurrency & >=10 full slots.
+        scaled = auto_rank_budget_bytes(
+            base_budget_bytes=base_rank,
+            local_ranks=8,
+            full_slot_bytes=full_slot,
+            other_slot_bytes_per_group=swa_slot,
+            other_slots_per_full_slot=WINDOW_SLOTS_PER_FULL_SLOT,
+            ceiling=64,
+            env_is_set=False,
+            meminfo_gb=(768.0, 580.0),
+        )
+        slots = slots_within_budget(
+            scaled, full_slot + WINDOW_SLOTS_PER_FULL_SLOT * swa_slot, 64
+        )
+        self.assertGreaterEqual(slots, 10)
+        self.assertEqual(min(slots * WINDOW_SLOTS_PER_FULL_SLOT, 64), 64)
+
+    def test_active_reserved_tokens_caps_running_reqs_by_remaining_decode_budget(self):
+        pq = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        pq.num_reserved_decode_tokens = 512
+        pq.token_to_kv_pool_allocator = SimpleNamespace(
+            window_pool_names=lambda: ("window_2047",)
+        )
+        pq._uses_swa_tail_prealloc = lambda: True
+        pq._window_tails = MagicMock(return_value={"window_2047": 512})
+
+        r_near_end = SimpleNamespace(
+            origin_input_ids=[1] * 100,
+            output_ids=[2] * 980,
+            sampling_params=SimpleNamespace(max_new_tokens=1024),
+        )
+        r_early = SimpleNamespace(
+            origin_input_ids=[1] * 100,
+            output_ids=[2] * 10,
+            sampling_params=SimpleNamespace(max_new_tokens=1024),
+        )
+        pq.scheduler = SimpleNamespace(
+            running_batch=SimpleNamespace(reqs=[r_near_end, r_early]),
+            waiting_queue=[],
+        )
+        pq.transfer_queue = SimpleNamespace(queue=SimpleNamespace(items=lambda: ()))
+        pq._host_staged_admission_stats = None
+
+        # r_near_end: cap=1024, generated=980 -> rem=45 (with +1 overlap margin).
+        # r_early: rem=1015 -> capped at 512. Plus 1 pending prealloc req -> 512.
+        reserved = pq._active_reserved_tokens(n_active=3)
+        self.assertEqual(reserved, 45 + 512 + 512)
+
+        # Same prompt_len across running requests caches _window_tails lookup.
+        retractable = pq._running_window_retractable_tokens()
+        self.assertEqual(pq._window_tails.call_count, 1)
+        self.assertEqual(retractable["window_2047"], (512 + 980) + (512 + 10))
+
+    def test_shm_all_reduce_uint8_min_checked_fast_paths(self):
+        from sglang.srt.disaggregation.utils import _shm_all_reduce_uint8_min_checked
+
+        ex = MagicMock()
+        self.assertEqual(_shm_all_reduce_uint8_min_checked([], ex, 1.0), [])
+        ex.allgather_checked.assert_called_once_with(0, (), timeout_s=1.0)
+
+        # Identical words across peers returns exact input list without mismatch work.
+        polls = [2]
+        ex.allgather_checked.reset_mock()
+        ex.allgather_checked.return_value = [[1, 2], [1, 2]]
+        res = _shm_all_reduce_uint8_min_checked(polls, ex, 1.0)
+        self.assertIs(res, polls)
+
+        # Multi-word diverging polls across ranks reduces elementwise MIN accurately.
+        polls7 = [3, 4, 2, 5, 4, 3, 2]
+        w0_a = sum((v & 0xFF) << (8 * i) for i, v in enumerate(polls7[:5]))
+        w1_a = sum((v & 0xFF) << (8 * i) for i, v in enumerate(polls7[5:]))
+        peer7 = [3, 1, 2, 5, 2, 3, 0]
+        w0_b = sum((v & 0xFF) << (8 * i) for i, v in enumerate(peer7[:5]))
+        w1_b = sum((v & 0xFF) << (8 * i) for i, v in enumerate(peer7[5:]))
+        ex.allgather_checked.return_value = [[7, w0_a, w1_a], [7, w0_b, w1_b]]
+        res7 = _shm_all_reduce_uint8_min_checked(polls7, ex, 1.0)
+        self.assertEqual(res7, [3, 1, 2, 5, 2, 3, 0])
+
+
 if __name__ == "__main__":
     unittest.main()
