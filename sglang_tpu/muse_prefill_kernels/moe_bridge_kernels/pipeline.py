@@ -1714,9 +1714,9 @@ def _resolve_b2_pipe_chunks(
         if t_local == 1024:
             return (512, 512)
         if t_local == 1536:
-            return (512, 512, 512)
+            return (256, 512, 512, 256) if ep_size >= 16 else (512, 512, 512)
         if t_local == 2048:
-            return (512, 1024, 512)
+            return (1024, 1024) if ep_size <= 8 else (512, 1024, 512)
         if t_local == 3072 and ep_size <= 8:
             return (1024, 1024, 1024)
         if t_local >= 2560 and t_local % 512 == 0:
@@ -2279,7 +2279,11 @@ def fused_moe_full_bridge_and_ffn(
             _pq_lhs_mode == 4
             or (
                 _use_static_fp8_lhs
-                and (fused_b1_b2_mode in (1, 2) or (t_local % 256 != 0))
+                and (
+                    fused_b1_b2_mode in (1, 2)
+                    or (t_local % 256 != 0)
+                    or (t_local == 512 and ep_size >= 16)
+                )
             )
         )
         _b2_direct_fp8_2half = (
@@ -2361,7 +2365,7 @@ def fused_moe_full_bridge_and_ffn(
                 str(_pipe_chunks_env.get() or ""), t_local, ep_size=ep_size
             )
             if (
-                (_use_pq_lhs_fp8 and _pq_lhs_mode >= 5)
+                (_use_pq_lhs_fp8 and _pq_lhs_mode >= 5 and not _b2_direct_fp8_1pass)
                 and fused_b1_b2_mode in (3, 4)
                 and _pipe_chunks_env is not None
             )
