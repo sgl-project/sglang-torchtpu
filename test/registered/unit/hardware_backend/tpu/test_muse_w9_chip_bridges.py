@@ -6051,6 +6051,8 @@ def test_w21_chip_b2_qkv_d2d2_overlap_on_wait_and_aot():
         (256, 1024, True),
         (256, 1280, False),
         (128, 640, False),
+        (128, 2048, False),
+        (128, 4096, True),
     ):
         k_d = 256
         x_in = jnp.asarray(rng.standard_normal((m_r, k_d)) * 0.25, jnp.bfloat16)

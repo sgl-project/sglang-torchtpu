@@ -382,7 +382,7 @@ class TestMuseFp8LmHead(unittest.TestCase):
                                     jax.jit(
                                         jax.shard_map(
                                             lambda x, w, s: fp8_lm_head_zsp_jax(
-                                                x, w, s, logit_scale=0.1767767, tn=512
+                                                x, w, s, logit_scale=0.1767767, tn=1024
                                             ),
                                             mesh=mesh,
                                             in_specs=(P(), P(None, "model"), P(None, "model")),
@@ -592,6 +592,240 @@ class TestMuseFp8LmHead(unittest.TestCase):
             np.testing.assert_allclose(
                 np.asarray(av_g).reshape(-1), logits_g[np.arange(128), ref_pos_g], rtol=1e-5, atol=1e-5
             )
+        finally:
+            pl.pallas_call = orig_pallas_call
+
+    def test_w35_fused_topk64_and_dist_topk_on_wait_parity(self):
+        import functools
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+        from sglang_tpu.kernels import fp8_lm_head_fused as lmh
+
+        devs = list(jax.devices())
+        if len(devs) < 8:
+            self.skipTest("Requires >=8 JAX CPU devices")
+        tp = 8
+        mesh = Mesh(np.array(devs[:tp]), ("model",))
+        ip_on_wait = pltpu.InterpretParams(
+            dma_execution_mode="on_wait", detect_races=True, uninitialized_memory="nan"
+        )
+        rng = np.random.default_rng(20261135)
+        h, v_loc, vp = 128, 1408, 1536  # 1 * 1024 + 512 (has_tail_512=True, fast CPU interpret)
+        org_pad, added_w = 1024, 384
+        v_org = tp * org_pad - 71
+        v_glob = v_org + tp * added_w - 29
+
+        w_np = rng.normal(0.0, 0.25, (h, tp * vp)).astype(np.float32)
+        sc_np = (np.abs(rng.normal(0.0, 0.05, (1, tp * vp))) + 1e-3).astype(np.float32)
+        w_f8 = jax.device_put(jnp.asarray(w_np, dtype=jnp.float8_e4m3fn), NamedSharding(mesh, P(None, "model")))
+        sc_j = jax.device_put(jnp.asarray(sc_np, dtype=jnp.float32), NamedSharding(mesh, P(None, "model")))
+
+        valid_g = np.zeros(tp * vp, dtype=bool)
+        gid_map = np.full(tp * vp, -1, dtype=np.int32)
+        for r in range(tp):
+            oc = max(0, min(org_pad, v_org - r * org_pad))
+            ac = max(0, min(added_w, v_glob - (v_org + r * added_w)))
+            valid_g[r * vp : r * vp + oc] = True
+            gid_map[r * vp : r * vp + oc] = r * org_pad + np.arange(oc, dtype=np.int32)
+            valid_g[r * vp + org_pad : r * vp + org_pad + ac] = True
+            gid_map[r * vp + org_pad : r * vp + org_pad + ac] = (
+                v_org + r * added_w + np.arange(ac, dtype=np.int32)
+            )
+        w_f32 = np.asarray(w_f8.astype(jnp.float32))
+
+        orig_pallas_call = pl.pallas_call
+        gid_to_col_1 = {int(g): idx for idx, g in enumerate(gid_map) if g >= 0}
+
+        def _check_topk64(got_v_arr, got_i_arr, ref_logits, gid_arr, gid_to_col, *, atol: float = 1e-5) -> None:
+            for row in range(ref_logits.shape[0]):
+                order = np.lexsort((gid_arr, -ref_logits[row]))[:64]
+                np.testing.assert_allclose(got_v_arr[row], ref_logits[row, order], rtol=atol, atol=atol)
+                ids_row = got_i_arr[row].tolist()
+                self.assertEqual(len(set(ids_row)), 64)
+                cols = [gid_to_col[int(g)] for g in ids_row]
+                np.testing.assert_allclose(got_v_arr[row], ref_logits[row, cols], rtol=atol, atol=atol)
+                # Top-64 guarantees canonical min-ID tie-break at slot 0; slots 1..63 allow value ties.
+                if ref_logits[row, order[0]] > ref_logits[row, order[1]] + 1e-6:
+                    self.assertEqual(int(got_i_arr[row, 0]), int(gid_arr[order[0]]))
+                if np.all(np.diff(ref_logits[row, order]) < -1e-6):
+                    np.testing.assert_array_equal(got_i_arr[row], gid_arr[order])
+
+        try:
+            pl.pallas_call = functools.partial(orig_pallas_call, interpret=ip_on_wait)
+            for b in (16, 64, 128):
+                x_j = jax.device_put(
+                    jnp.asarray(rng.normal(0.0, 0.5, (b, h)), dtype=jnp.bfloat16),
+                    NamedSharding(mesh, P()),
+                )
+                logits = (np.asarray(x_j.astype(jnp.float32)) @ w_f32) * sc_np * 0.5
+                logits[:, ~valid_g] = -np.inf
+                got_v, got_i = jax.jit(
+                    jax.shard_map(
+                        lambda x_, w_, s_: lmh.fp8_lm_head_fused_topk64_jax(
+                            x_, w_, s_, world_size=tp, local_width=v_loc,
+                            org_vocab_size=v_org, global_vocab_size=v_glob,
+                            org_vocab_padded_count=org_pad, k=64, logit_scale=0.5, tn=1024,
+                        ),
+                        mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model")),
+                        out_specs=(P(), P()), check_vma=False,
+                    )
+                )(x_j, w_f8, sc_j)
+                _check_topk64(np.asarray(got_v), np.asarray(got_i), logits, gid_map, gid_to_col_1)
+                jax.clear_caches()
+
+            # Verify B=256 (n_m=2, cur_sn=1024) on vp=1024 with partial tail valid mask on rank 7.
+            v_org_256 = tp * 1024 - 71
+            x256_j = jax.device_put(
+                jnp.asarray(rng.normal(0.0, 0.5, (256, h)), dtype=jnp.bfloat16),
+                NamedSharding(mesh, P()),
+            )
+            w256_f8 = jax.device_put(
+                jnp.asarray(w_np[:, : tp * 1024], dtype=jnp.float8_e4m3fn),
+                NamedSharding(mesh, P(None, "model")),
+            )
+            s256_j = jax.device_put(
+                jnp.asarray(sc_np[:, : tp * 1024], dtype=jnp.float32),
+                NamedSharding(mesh, P(None, "model")),
+            )
+            l256 = (
+                np.asarray(x256_j.astype(jnp.float32)) @ np.asarray(w256_f8.astype(jnp.float32))
+            ) * sc_np[:, : tp * 1024] * 0.5
+            gid256 = np.arange(tp * 1024, dtype=np.int32)
+            l256[:, v_org_256:] = -np.inf
+            gid256[v_org_256:] = -1
+            gv256, gi256 = jax.jit(
+                jax.shard_map(
+                    lambda x_, w_, s_: lmh.fp8_lm_head_fused_topk64_jax(
+                        x_, w_, s_, world_size=tp, local_width=1024,
+                        org_vocab_size=v_org_256, global_vocab_size=v_org_256,
+                        org_vocab_padded_count=1024, k=64, logit_scale=0.5, tn=1024,
+                    ),
+                    mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model")),
+                    out_specs=(P(), P()), check_vma=False,
+                )
+            )(x256_j, w256_f8, s256_j)
+            gid_to_col_256 = {int(g): idx for idx, g in enumerate(gid256) if g >= 0}
+            _check_topk64(np.asarray(gv256), np.asarray(gi256), l256, gid256, gid_to_col_256)
+            jax.clear_caches()
+
+            # Also verify B=32 (n_grp=4) + n_pairs=1 + has_tail_512=True (vp=2560 = 2*1024 + 512) early prefetch!
+            vp2, vloc2, opad2, aw2 = 2560, 2432, 2048, 384
+            vo2 = tp * opad2 - 71
+            vg2 = vo2 + tp * aw2 - 29
+            w2_np = rng.normal(0.0, 0.25, (h, tp * vp2)).astype(np.float32)
+            s2_np = (np.abs(rng.normal(0.0, 0.05, (1, tp * vp2))) + 1e-3).astype(np.float32)
+            w2_f8 = jax.device_put(jnp.asarray(w2_np, dtype=jnp.float8_e4m3fn), NamedSharding(mesh, P(None, "model")))
+            s2_j = jax.device_put(jnp.asarray(s2_np, dtype=jnp.float32), NamedSharding(mesh, P(None, "model")))
+            val2 = np.zeros(tp * vp2, dtype=bool)
+            gid2 = np.full(tp * vp2, -1, dtype=np.int32)
+            for r in range(tp):
+                oc = max(0, min(opad2, vo2 - r * opad2))
+                ac = max(0, min(aw2, vg2 - (vo2 + r * aw2)))
+                val2[r * vp2 : r * vp2 + oc] = True
+                gid2[r * vp2 : r * vp2 + oc] = r * opad2 + np.arange(oc, dtype=np.int32)
+                val2[r * vp2 + opad2 : r * vp2 + opad2 + ac] = True
+                gid2[r * vp2 + opad2 : r * vp2 + opad2 + ac] = vo2 + r * aw2 + np.arange(ac, dtype=np.int32)
+            x2_j = jax.device_put(jnp.asarray(rng.normal(0.0, 0.5, (32, h)), dtype=jnp.bfloat16), NamedSharding(mesh, P()))
+            l2 = (np.asarray(x2_j.astype(jnp.float32)) @ np.asarray(w2_f8.astype(jnp.float32))) * s2_np * 0.5
+            l2[:, ~val2] = -np.inf
+            gv2, gi2 = jax.jit(
+                jax.shard_map(
+                    lambda x_, w_, s_: lmh.fp8_lm_head_fused_topk64_jax(
+                        x_, w_, s_, world_size=tp, local_width=vloc2,
+                        org_vocab_size=vo2, global_vocab_size=vg2,
+                        org_vocab_padded_count=opad2, k=64, logit_scale=0.5, tn=1024,
+                    ),
+                    mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model")),
+                    out_specs=(P(), P()), check_vma=False,
+                )
+            )(x2_j, w2_f8, s2_j)
+            gid_to_col_2 = {int(g): idx for idx, g in enumerate(gid2) if g >= 0}
+            _check_topk64(np.asarray(gv2), np.asarray(gi2), l2, gid2, gid_to_col_2)
+
+            # Also verify standalone distributed_topk_vmem_ag_jax with org_vocab + added_vocab gap!
+            l_np = rng.normal(0.0, 2.0, (128, tp * v_loc)).astype(np.float32)
+            l_j = jax.device_put(jnp.asarray(l_np), NamedSharding(mesh, P(None, "model")))
+            dv, di = jax.jit(
+                jax.shard_map(
+                    lambda l_: lmh.distributed_topk_vmem_ag_jax(
+                        l_, world_size=tp, local_width=v_loc,
+                        org_vocab_size=v_org, global_vocab_size=v_glob,
+                        org_vocab_padded_count=org_pad, k=64,
+                    ),
+                    mesh=mesh, in_specs=(P(None, "model"),), out_specs=(P(), P()), check_vma=False,
+                )
+            )(l_j)
+            dv_np, di_np = np.asarray(dv), np.asarray(di)
+            valid_l = np.zeros(tp * v_loc, dtype=bool)
+            gid_l = np.full(tp * v_loc, -1, dtype=np.int32)
+            for r in range(tp):
+                oc = max(0, min(org_pad, v_org - r * org_pad))
+                ac = max(0, min(added_w, v_glob - (v_org + r * added_w)))
+                valid_l[r * v_loc : r * v_loc + oc] = True
+                gid_l[r * v_loc : r * v_loc + oc] = r * org_pad + np.arange(oc, dtype=np.int32)
+                valid_l[r * v_loc + org_pad : r * v_loc + org_pad + ac] = True
+                gid_l[r * v_loc + org_pad : r * v_loc + org_pad + ac] = (
+                    v_org + r * added_w + np.arange(ac, dtype=np.int32)
+                )
+            l_ref = l_np.copy()
+            l_ref[:, ~valid_l] = -np.inf
+            gid_to_col_l = {int(g): idx for idx, g in enumerate(gid_l) if g >= 0}
+            _check_topk64(dv_np, di_np, l_ref, gid_l, gid_to_col_l, atol=1e-6)
+        finally:
+            pl.pallas_call = orig_pallas_call
+
+    def test_w36_zsp_bm256_sub1024_on_wait_parity(self):
+        import functools
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+        from sglang_tpu.kernels import fp8_lm_head_fused as lmh
+
+        devs = list(jax.devices())
+        if len(devs) < 8:
+            self.skipTest("Requires >=8 JAX CPU devices")
+        mesh = Mesh(np.array(devs[:8]), ("model",))
+        ip_on_wait = pltpu.InterpretParams(
+            dma_execution_mode="on_wait", detect_races=True, uninitialized_memory="nan"
+        )
+        rng = np.random.default_rng(20261136)
+        h, vp = 128, 1024
+        w_f8 = jax.device_put(
+            jnp.asarray(rng.normal(0.0, 0.25, (h, 8 * vp)), dtype=jnp.float8_e4m3fn),
+            NamedSharding(mesh, P(None, "model")),
+        )
+        sc_np = (np.abs(rng.normal(0.0, 0.05, (1, 8 * vp))) + 1e-3).astype(np.float32)
+        sc_j = jax.device_put(jnp.asarray(sc_np, dtype=jnp.float32), NamedSharding(mesh, P(None, "model")))
+        w_f32 = np.asarray(w_f8.astype(jnp.float32))
+
+        orig_pallas_call = pl.pallas_call
+        try:
+            pl.pallas_call = functools.partial(orig_pallas_call, interpret=ip_on_wait)
+            for m in (64, 128, 256):
+                x_j = jax.device_put(
+                    jnp.asarray(rng.normal(0.0, 0.5, (m, h)), dtype=jnp.bfloat16),
+                    NamedSharding(mesh, P()),
+                )
+                got = jax.jit(
+                    jax.shard_map(
+                        lambda x_, w_, s_: lmh.fp8_lm_head_zsp_jax(
+                            x_, w_, s_, out_bf16=False, logit_scale=0.5, tn=1024
+                        ),
+                        mesh=mesh,
+                        in_specs=(P(), P(None, "model"), P(None, "model")),
+                        out_specs=P(None, "model"),
+                        check_vma=False,
+                    )
+                )(x_j, w_f8, sc_j)
+                ref = (np.asarray(x_j.astype(jnp.float32)) @ w_f32) * sc_np * 0.5
+                np.testing.assert_allclose(np.asarray(got), ref, rtol=1e-5, atol=1e-5)
         finally:
             pl.pallas_call = orig_pallas_call
 
