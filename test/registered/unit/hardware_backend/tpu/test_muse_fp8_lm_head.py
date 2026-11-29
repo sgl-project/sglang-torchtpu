@@ -829,6 +829,93 @@ class TestMuseFp8LmHead(unittest.TestCase):
         finally:
             pl.pallas_call = orig_pallas_call
 
+    def test_w37_dist_topk_tp16_large_b_tn1024_on_wait_parity(self):
+        import functools
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+        from sglang_tpu.kernels import fp8_lm_head_fused as lmh
+
+        devs = list(jax.devices())
+        if len(devs) < 16:
+            self.skipTest("Requires >=16 JAX CPU devices")
+        tp = 16
+        mesh = Mesh(np.array(devs[:tp]), ("model",))
+        ip_on_wait = pltpu.InterpretParams(
+            dma_execution_mode="on_wait", detect_races=True, uninitialized_memory="nan"
+        )
+        rng = np.random.default_rng(20261137)
+        h, v_loc, vp = 128, 1408, 1536  # 1 * 1024 + 512 (has_tail_512=True)
+        org_pad, added_w = 1024, 384
+        v_org = tp * org_pad - 71
+        v_glob = v_org + tp * added_w - 29
+
+        w_np = rng.normal(0.0, 0.25, (h, tp * vp)).astype(np.float32)
+        sc_np = (np.abs(rng.normal(0.0, 0.05, (1, tp * vp))) + 1e-3).astype(np.float32)
+        w_f8 = jax.device_put(jnp.asarray(w_np, dtype=jnp.float8_e4m3fn), NamedSharding(mesh, P(None, "model")))
+        sc_j = jax.device_put(jnp.asarray(sc_np, dtype=jnp.float32), NamedSharding(mesh, P(None, "model")))
+        w_f32 = np.asarray(w_f8.astype(jnp.float32))
+
+        valid_g = np.zeros(tp * vp, dtype=bool)
+        gid_map = np.full(tp * vp, -1, dtype=np.int32)
+        for r in range(tp):
+            oc = max(0, min(org_pad, v_org - r * org_pad))
+            ac = max(0, min(added_w, v_glob - (v_org + r * added_w)))
+            valid_g[r * vp : r * vp + oc] = True
+            gid_map[r * vp : r * vp + oc] = r * org_pad + np.arange(oc, dtype=np.int32)
+            valid_g[r * vp + org_pad : r * vp + org_pad + ac] = True
+            gid_map[r * vp + org_pad : r * vp + org_pad + ac] = (
+                v_org + r * added_w + np.arange(ac, dtype=np.int32)
+            )
+        gid_to_col = {int(g): idx for idx, g in enumerate(gid_map) if g >= 0}
+
+        x_j = jax.device_put(
+            jnp.asarray(rng.normal(0.0, 0.5, (128, h)), dtype=jnp.bfloat16),
+            NamedSharding(mesh, P()),
+        )
+        logits = (np.asarray(x_j.astype(jnp.float32)) @ w_f32) * sc_np * 0.5
+        logits[:, ~valid_g] = -np.inf
+
+        seen_tns = []
+        orig_fused = lmh.fp8_lm_head_fused_topk64_jax
+        orig_pallas_call = pl.pallas_call
+        try:
+            pl.pallas_call = functools.partial(orig_pallas_call, interpret=ip_on_wait)
+
+            def _spy_fused(*args, **kwargs):
+                seen_tns.append(kwargs.get("tn"))
+                return orig_fused(*args, **kwargs)
+
+            with mock.patch.object(lmh, "fp8_lm_head_fused_topk64_jax", side_effect=_spy_fused):
+                got_v, got_i = jax.jit(
+                    jax.shard_map(
+                        lambda x_, w_, s_: lmh.fp8_lm_head_distributed_topk_jax(
+                            x_, w_, s_, world_size=tp, local_width=v_loc,
+                            org_vocab_size=v_org, global_vocab_size=v_glob,
+                            org_vocab_padded_count=org_pad, k=64, logit_scale=0.5,
+                        ),
+                        mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model")),
+                        out_specs=(P(), P()), check_vma=False,
+                    )
+                )(x_j, w_f8, sc_j)
+        finally:
+            pl.pallas_call = orig_pallas_call
+
+        self.assertEqual(seen_tns, [1024])
+        got_v_np, got_i_np = np.asarray(got_v), np.asarray(got_i)
+        for row in range(128):
+            order = np.lexsort((gid_map, -logits[row]))[:64]
+            np.testing.assert_allclose(got_v_np[row], logits[row, order], rtol=1e-5, atol=1e-5)
+            ids_row = got_i_np[row].tolist()
+            self.assertEqual(len(set(ids_row)), 64)
+            cols = [gid_to_col[int(g)] for g in ids_row]
+            np.testing.assert_allclose(got_v_np[row], logits[row, cols], rtol=1e-5, atol=1e-5)
+            if logits[row, order[0]] > logits[row, order[1]] + 1e-6:
+                self.assertEqual(int(got_i_np[row, 0]), int(gid_map[order[0]]))
+
 
 if __name__ == "__main__":
     unittest.main()

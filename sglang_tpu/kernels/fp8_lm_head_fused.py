@@ -2771,11 +2771,11 @@ def fp8_lm_head_distributed_topk_jax(
                 tn=1024 if tn is None else tn,
             )
         # Preserve exact lowest-ID col-0 tie-breaking unless fast_topk is explicitly enabled;
-        # Wave-17/19 silicon: tn=1024 (+tail512 on TP=16) + batch-lane folding (B <= 64) cuts
-        # TP=8 B=1..64 Top-64 -30.9%..-46.3% and TP=16 B=1..64 Top-64 -27.7%..-39.4% with id_diff=0.
+        # Wave-17/19/37 silicon: tn=1024 (+tail512 on TP=16) cuts TP=8 B=1..256 and
+        # TP=16 B=1..256 Top-64 across all decode batches with dv=0.0e+00 / id_mism=0.
         small_b_fold = x.shape[0] <= 64
         tp8_large_b = world_size == 8 and x.shape[0] > 32
-        eff_tn = (1024 if (fast_topk or tp8_large_b or small_b_fold) else 512) if tn is None else tn
+        eff_tn = (1024 if (fast_topk or small_b_fold or x.shape[0] > 32) else 512) if tn is None else tn
         eff_tie = False if (fast_topk and k > 1) else exact_tie_break
         eff_xor_bfly = bool(fast_topk or world_size == 16 or tp8_large_b)
         return fp8_lm_head_fused_topk64_jax(

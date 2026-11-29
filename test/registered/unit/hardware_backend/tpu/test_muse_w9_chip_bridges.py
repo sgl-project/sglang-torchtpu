@@ -5839,7 +5839,7 @@ def test_w21_chip_b2_qkv_d2d2_overlap_on_wait_and_aot():
         (8, 32, False, (0, 0, 0)),
         (8, 64, False, (0, 0, 0)),
         (8, 64, True, (0, 0, 0)),
-        (8, 128, False, (0, 0, 0)),
+        (8, 128, False, (1024, 64, 256)),
         (8, 256, False, (1024, 128, 256)),
         (8, 256, True, (0, 0, 0)),
         (8, 384, False, (0, 0, 0)),
@@ -5883,7 +5883,7 @@ def test_w21_chip_b2_qkv_d2d2_overlap_on_wait_and_aot():
 
     # 2. Exact VMEM bitcast slot bijection & 0-collision proof across B in {64, 128, 256}.
     rng = np.random.default_rng(20261132)
-    for b_sz, vmem_ov, bm_q in ((64, 1024, 64), (128, 512, 64), (256, 1024, 128)):
+    for b_sz, vmem_ov, bm_q in ((64, 1024, 64), (128, 512, 64), (128, 1024, 64), (256, 1024, 128)):
         rp = b_sz // 4
         r_sub, tn_q = rp // 2, 256
         n_sub = bm_q // r_sub
@@ -6074,3 +6074,159 @@ def test_w21_chip_b2_qkv_d2d2_overlap_on_wait_and_aot():
             jnp.dot(x_in, w_in, preferred_element_type=jnp.float32) * s_1d.reshape(1, n_c)
         ).astype(jnp.bfloat16)
         np.testing.assert_allclose(np.asarray(got_d, np.float32), np.asarray(ref_d, np.float32), rtol=1e-2, atol=1e-2)
+
+
+def test_w37_tp16_r32_zpp_and_tp8_b128_qkv_d2d2_on_wait_and_aot():
+    """Verify Wave-37 TP=16 B=256 (r_pair=32) zero-post_pair_full on_wait+AOT and TP=8 B=128 d2d2."""
+    import dataclasses
+    import jax
+
+    if len(jax.devices("cpu")) < 16:
+        pytest.skip("Requires XLA_FLAGS=--xla_force_host_platform_device_count=16")
+
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.attention.pallas.decode_qkv_epilogue import build_decode_rope_step_tables
+    from sglang_tpu.kernels import decode_collective_bridges_w8 as w8
+    from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_sparse import (
+        default_sparse_decode_config,
+    )
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as bmk
+
+    ip_on_wait = pltpu.InterpretParams(
+        dma_execution_mode="on_wait", detect_races=True, uninitialized_memory="nan"
+    )
+    devs = jax.devices("cpu")
+    mesh16 = Mesh(np.array(devs[:16]), ("model",))
+    rng = np.random.default_rng(20261137)
+
+    # 1. CPU interpret (on_wait + detect_races + nan) parity for TP=16 B=256 (r_pair=32 zero-post_pair_full).
+    B16, H16, HP16, qkv_16, gate_16 = 256, 2048, 512, 640, 512
+    rp16 = B16 // 8
+    st_raw = (rng.standard_normal((B16, H16)) * 0.3).astype(np.float32)
+    st_raw[-1, :] = np.nan
+    st_stk = jnp.asarray(
+        np.concatenate([st_raw[(r >> 1) * rp16 : ((r >> 1) + 1) * rp16] for r in range(16)], axis=0)
+    )
+    moe_raw = (rng.standard_normal((B16, HP16)) * 0.2).astype(np.float32)
+    moe_raw[-1, :] = np.nan
+    moe_j = jnp.asarray(moe_raw, jnp.bfloat16)
+    wp_full = jnp.asarray(rng.standard_normal((HP16, H16)) * 0.04, jnp.float8_e4m3fn)
+    sp_full = (np.abs(rng.standard_normal((H16,))) * 0.02 + 1e-3).astype(np.float32)
+    wp2 = jnp.concatenate(
+        [wp_full[:, : H16 // 2] if (r & 1) == 0 else wp_full[:, H16 // 2 :] for r in range(16)],
+        axis=1,
+    )
+    sp2 = jnp.asarray(
+        np.concatenate(
+            [sp_full[: H16 // 2] if (r & 1) == 0 else sp_full[H16 // 2 :] for r in range(16)],
+            axis=0,
+        )
+    )
+    pff_j = jnp.full((H16,), 1.03, jnp.float32)
+    pfa_j = jnp.full((H16,), 0.92, jnp.float32)
+    pfb_j = jnp.full((H16,), 0.88, jnp.float32)
+    nig_j = jnp.full((H16,), 1.01, jnp.float32)
+    wq_j = jnp.asarray(rng.standard_normal((H16, 16 * qkv_16)) * 0.04, jnp.float8_e4m3fn)
+    sq_j = jnp.asarray(np.abs(rng.standard_normal((16 * qkv_16,))) * 0.02 + 1e-3, jnp.float32)
+    wg_j = jnp.asarray(rng.standard_normal((H16, 16 * gate_16)) * 0.04, jnp.float8_e4m3fn)
+    sg_j = jnp.asarray(np.abs(rng.standard_normal((16 * gate_16,))) * 0.02 + 1e-3, jnp.float32)
+    cs_j = build_decode_rope_step_tables(
+        jnp.arange(B16, dtype=jnp.int32),
+        jnp.asarray(rng.standard_normal((64, 128)).astype(np.float32) * 0.5),
+    )
+    s_o, q_o, kv_o, g_o = jax.jit(
+        jax.shard_map(
+            lambda *a: w8.moe_to_attn_chip_sharded_bridge_jax(
+                *a[:12], a[12], world_size=16, sharded_moe_in=True,
+                post_ff_eps=1e-6, post_ff_scale_input=False, next_in_eps=1e-5,
+                next_in_scale_input=False, fuse_qkv_epi=True, interpret=ip_on_wait,
+            ),
+            mesh=mesh16,
+            in_specs=(
+                P("model", None), P("model", None), P(None, "model"), P("model"),
+                P(), P(), P(), P(), P(None, "model"), P("model"), P(None, "model"), P("model"), P(),
+            ),
+            out_specs=(P("model", None), P("model"), P("model"), P("model")),
+            check_vma=False,
+        )
+    )(st_stk, moe_j, wp2, sp2, pff_j, pfa_j, pfb_j, nig_j, wq_j, sq_j, wg_j, sg_j, cs_j)
+    s_np = np.asarray(s_o, np.float32).reshape(16, rp16, H16)
+    valid = B16 - 1
+    for c_i in range(8):
+        lim_c = min(rp16, max(0, valid - c_i * rp16))
+        np.testing.assert_array_equal(s_np[2 * c_i, :lim_c], s_np[2 * c_i + 1, :lim_c])
+    post_ref = np.asarray(moe_j, np.float32)[:valid] @ (np.asarray(wp_full, np.float32) * sp_full.reshape(1, -1))
+    st_ref = 0.92 * st_raw[:valid] + 0.88 * _rms_norm_np(post_ref, np.asarray(pff_j), 1e-6, False)
+    s_reasm = np.concatenate([s_np[2 * c_i] for c_i in range(8)], axis=0)[:valid]
+    np.testing.assert_allclose(s_reasm, st_ref, rtol=2e-2, atol=2e-2)
+    assert np.isfinite(np.asarray(q_o, np.float32)[:, :valid]).all()
+    assert np.isfinite(np.asarray(kv_o, np.float32).reshape(16, B16, 1, 4, 128)[:, :valid]).all()
+    assert np.isfinite(np.asarray(g_o, np.float32).reshape(16, B16, gate_16)[:, :valid]).all()
+
+    # 2. Offline tpu7x=2x2x2 AOT compilation for TP=16 ChipB2 B=256 and Step (c) B=256.
+    tpu_devs16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2").devices
+    aot_m16 = Mesh(
+        np.array(sorted(tpu_devs16, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))),
+        ("model",),
+    )
+    SD = jax.ShapeDtypeStruct
+    c_b2_16 = jax.jit(
+        jax.shard_map(
+            lambda *a: w8.moe_to_attn_chip_sharded_bridge_jax(
+                *a[:12], a[12], world_size=16, sharded_moe_in=True, fuse_qkv_epi=True
+            ),
+            mesh=aot_m16,
+            in_specs=(
+                P("model", None), P("model", None), P("model", None), P(),
+                P(), P(), P(), P(), P("model", None), P(), P("model", None), P(), P(),
+            ),
+            out_specs=(P("model", None), P("model"), P("model"), P("model")),
+            check_vma=False,
+        )
+    ).lower(
+        SD((16 * 32, 8192), jnp.float32), SD((256, 4096), jnp.bfloat16),
+        SD((16 * 4096, 4096), jnp.float8_e4m3fn), SD((4096,), jnp.float32),
+        SD((8192,), jnp.float32), SD((8192,), jnp.float32), SD((8192,), jnp.float32), SD((8192,), jnp.float32),
+        SD((16 * 8192, 640), jnp.float8_e4m3fn), SD((640,), jnp.float32),
+        SD((16 * 8192, 512), jnp.float8_e4m3fn), SD((512,), jnp.float32), SD((256, 2, 128), jnp.float32),
+    ).compile()
+    assert "tpu_custom_call" in c_b2_16.as_text()
+
+    sc16_in = (
+        P("model"), P("model", None), P(None, "model"), P("model", None), P(), P(), P(), P(),
+        P(None, "model"), P("model"), P(), P(), P(),
+        P("model", None, None), P("model", None, None), P("model", None, None), P("model", None, None), P(),
+        P("model", None), P(), P(), P(), P(), P(), P("model", None), P(), P("model", None), P(),
+        P(), P(), P(), P(), P(), P(), P(),
+    )
+    cfg16 = dataclasses.replace(
+        default_sparse_decode_config(256, 16, 512),
+        weight_mode="stream3", pair_rs=True, bridge_ag=True, m_buckets=(16, 32),
+        route_chunk_rows=32, static_holder_mask=True, route_fast=True, fast_plan=2,
+        unroll_strips=True, fast_gs=True, fast_b64_epi_pro=False, spec_prime_parts=0,
+        k256_strip_mode="wide", nc_split512=False,
+    )
+    c_sc16 = jax.jit(
+        jax.shard_map(
+            lambda *a: bmk.b1_moe_b2_rpad_chip_sharded_jax(
+                *a[:34], cos_sin_step=a[34], world_size=16, rpa_sliding_window=2049,
+                kv_pack_dense2=False, kv_pack_bd4=True,
+                rpa_mode_str="w8,s4,batchfull,g4k,foldcol,batch4", config=cfg16, skip_kv_write=True,
+            ),
+            mesh=aot_m16, in_specs=sc16_in, out_specs=(P("model"), P("model"), P("model")), check_vma=False,
+        )
+    ).lower(
+        SD((16,), jnp.int32), SD((16 * 32, 8192), jnp.float32), SD((256, 8192), jnp.bfloat16),
+        SD((8192, 8192), jnp.float8_e4m3fn), SD((8192,), jnp.float32), SD((8192,), jnp.float32), SD((8192,), jnp.float32), SD((8192,), jnp.float32),
+        SD((8192, 16 * 2048), jnp.float8_e4m3fn), SD((16 * 2048,), jnp.float32), SD((8192, 256), jnp.bfloat16), SD((4096,), jnp.float32),
+        SD((1, 256), jnp.float32), SD((256, 512, 8192), jnp.uint32), SD((256, 8, 8192), jnp.bfloat16),
+        SD((256, 512, 4096), jnp.uint32), SD((256, 8, 4096), jnp.bfloat16), SD((1, 4096), jnp.float32),
+        SD((16 * 4096, 4096), jnp.float8_e4m3fn), SD((4096,), jnp.float32), SD((8192,), jnp.float32), SD((8192,), jnp.float32), SD((8192,), jnp.float32), SD((8192,), jnp.float32),
+        SD((16 * 8192, 640), jnp.float8_e4m3fn), SD((640,), jnp.float32), SD((16 * 8192, 512), jnp.float8_e4m3fn), SD((512,), jnp.float32),
+        SD((256 * 4 + 8, 128, 1, 4, 128), jnp.float8_e4m3fn), SD((256,), jnp.int32), SD((256 * 4,), jnp.int32),
+        SD((257,), jnp.int32), SD((257,), jnp.int32), SD((3,), jnp.int32), SD((256, 2, 128), jnp.float32),
+    ).compile()
+    assert "tpu_custom_call" in c_sc16.as_text()
