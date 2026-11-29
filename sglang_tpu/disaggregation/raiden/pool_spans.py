@@ -154,7 +154,12 @@ def state_shard_spans(
     Either the producer's ``workers`` attention-TP ranks each hold their heads'
     share of a row and an attention-TP 1 destination row holds every head, or a
     producer holding the whole row (one pipeline stage, ``workers`` 1) feeds a
-    ``dst_attn_tp``-wide consumer whose ranks each hold their heads' share.
+    ``dst_attn_tp``-wide consumer whose ranks each hold their heads' share. A
+    producer of ``workers`` ranks (a pipeline stage of several attention-TP
+    ranks) also feeds a consumer whose attention TP is a multiple of
+    ``workers``: rank ``rank`` holds the heads of the consumer's ranks
+    ``[rank * ratio, (rank + 1) * ratio)``, ``ratio = dst_attn_tp // workers``,
+    and cuts its share into theirs.
     Each pool's ``shard`` (pool_transfer.state_pools) gives the row geometry,
     and compute_mamba_state_slice_blocks, which the other transfer backends
     follow too, says where each share of each sub-block goes: one span per
@@ -162,18 +167,33 @@ def state_shard_spans(
     sharded axis (the taps of a conv row). The spans are page-indexed: offsets
     inside the one destination row.
     """
+    dst_ranks = range(dst_attn_tp)
     if workers > 1 and dst_attn_tp > 1:
-        raise ValueError(
-            "Raiden pipeline transfer moves linear-attention state from a "
-            "tensor-parallel producer to an attention-TP 1 consumer only; got "
-            f"attention TP {dst_attn_tp}"
-        )
+        if dst_attn_tp % workers:
+            raise ValueError(
+                "Raiden pipeline transfer moves linear-attention state from a "
+                "tensor-parallel producer to an attention-TP 1 consumer only, or "
+                "to one whose attention TP is a multiple of the producer's; got "
+                f"attention TP {dst_attn_tp} from {workers}"
+            )
+        # This rank's heads are those of ``ratio`` consecutive consumer ranks.
+        ratio = dst_attn_tp // workers
+        dst_ranks = range(rank * ratio, (rank + 1) * ratio)
+        for pool in pools:
+            shard = pool["shard"]
+            extents = shard["groups"] or [shard["full_dim"]]
+            if any(extent % dst_attn_tp for extent in extents):
+                raise ValueError(
+                    f"Raiden pipeline transfer: the state row of {pool['tag']} "
+                    f"(sub-blocks of {extents} units) does not shard evenly "
+                    f"over attention TP {dst_attn_tp}"
+                )
     result = []
     for pool in pools:
         shard = pool["shard"]
         dim, unit, outer = shard["dim"], shard["unit_bytes"], shard["outer"]
         spans = []
-        for dst_rank in range(dst_attn_tp):
+        for dst_rank in dst_ranks:
             dst_dim = dim * workers // dst_attn_tp
             blocks = compute_mamba_state_slice_blocks(
                 src_dim=dim,

@@ -463,6 +463,27 @@ class RaidenKVManager(
 
     # ----- engine lifecycle -------------------------------------------------
 
+    def _resolve_rank_mapping(self, info) -> None:
+        """The common mapping, except for a decode on the pipeline transfer
+        whose prefill is a pipeline of tensor-parallel stages: it hears every
+        attention-TP rank of every stage, as it hears every stage of a
+        pipeline and every rank of a tensor-parallel prefill. Each rank holds
+        its heads' share of the stage's linear-attention state, and decode
+        rank 0 coordinates one transfer from all of them
+        (RaidenPoolTransfer.register_decode)."""
+        super()._resolve_rank_mapping(info)
+        if (
+            self._pipeline_enabled
+            and self.disaggregation_mode == DisaggregationMode.DECODE
+            and self.pp_size == 1
+            and info.pp_size > 1
+            and info.attn_tp_size > 1
+            and info.attn_cp_size == 1
+        ):
+            # Stage by stage within each rank (_setup_bootstrap_infos); the
+            # transfer orders its sources by the rank they announce.
+            info.target_tp_ranks = list(range(info.attn_tp_size))
+
     def set_kv_caches(self, kv_caches: RaidenKVCacheGroups) -> None:
         """Hand raiden the per-layer device KV tensors and build the engine.
 
