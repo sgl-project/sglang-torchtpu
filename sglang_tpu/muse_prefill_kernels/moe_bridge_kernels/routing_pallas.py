@@ -76,6 +76,8 @@ def pallas_local_inv_perm_and_counts(
     gs_strips = (num_experts + LANE - 1) // LANE
     gs_pad_len = gs_strips * LANE
 
+    oh_dtype = jnp.float8_e4m3fn if topk <= 16 else jnp.bfloat16
+
     def _kernel(
         go_ref,
         me_ref,
@@ -85,14 +87,14 @@ def pallas_local_inv_perm_and_counts(
         gs_pad_out_ref,
         hdr_pad_out_ref,
         oh_vmem_ref,
-        blk_sum_vmem_ref,
     ):
         go = go_ref[0]
         me = me_ref[0]
         lane_128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 1)
         row_128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 0)
-        l_128 = (row_128 > lane_128).astype(jnp.bfloat16)
+        l_128_oh = (row_128 > lane_128).astype(oh_dtype)
         u_128 = (row_128 < lane_128).astype(jnp.bfloat16)
+        ones_128_128 = jnp.ones((LANE, LANE), dtype=jnp.bfloat16)
         if use_native_pack:
             lane_8_128 = lax.broadcasted_iota(jnp.int32, (8, LANE), 1)
             tok_mod16_8 = lane_8_128 & jnp.int32(15)
@@ -126,78 +128,67 @@ def pallas_local_inv_perm_and_counts(
                 p2 = [jnp.where(_b2_m16, p1[2 * i + 1], p1[2 * i]) for i in range(2)]
                 return jnp.where(_b3_m16, p2[1], p2[0])
 
-        else:
+        # Part A: Exact VMEM+MXU counting-sort rank for `inv_perm_c` (unified FP8-MXU fori_loop).
+        init_cnts = tuple(
+            jnp.zeros((LANE, LANE), dtype=jnp.int32) for _ in range(b_strips)
+        )
 
-            def _load_cols_k(b_idx: int):
-                ids_blk = local_pad_ref[pl.ds(b_idx * LANE, LANE), :]
-                return [
-                    jnp.sum(
-                        jnp.where(lane_128 == k, ids_blk, 0),
-                        axis=1,
-                        keepdims=True,
-                    )
-                    for k in range(topk)
-                ]
+        def _pass1(b, cnts_acc):
+            r0 = pl.multiple_of(b * LANE, LANE)
+            if use_native_pack:
+                cols_src = _load_cols_rows(b)
+            else:
+                cols_src = local_pad_ref[pl.ds(r0, LANE), :].T
+            cols_r = [cols_src[k : k + 1, :] for k in range(topk)]
+            new_cnts = []
+            for s in range(b_strips):
+                row_s_iota = s * LANE + row_128
+                oh_et = (cols_r[0] == row_s_iota).astype(jnp.int32)
+                for k in range(1, topk):
+                    oh_et = oh_et + (cols_r[k] == row_s_iota).astype(jnp.int32)
+                # Integer counts in [0, topk] are exact in float8_e4m3fn for topk <= 16.
+                oh_bs = oh_et.astype(oh_dtype).T
+                oh_vmem_ref[pl.ds(r0, LANE), pl.ds(s * LANE, LANE)] = oh_bs
+                new_cnts.append(cnts_acc[s] + oh_bs.astype(jnp.int32))
+            return tuple(new_cnts)
 
-        # Part A: Exact VMEM+MXU counting-sort rank for `inv_perm_c`.
-        if use_native_pack:
-            ones_128_128 = jnp.ones((LANE, LANE), dtype=jnp.bfloat16)
-            l_128_fp8 = (row_128 > lane_128).astype(jnp.float8_e4m3fn)
-            k_mod8_8 = lane_8_128 & jnp.int32(7)
-            init_cnts = tuple(
-                jnp.zeros((LANE, LANE), dtype=jnp.int32) for _ in range(b_strips)
+        tot_oh_bs = lax.fori_loop(0, n_tok_blks, _pass1, init_cnts)
+        starts_strips = []
+        carry_total = jnp.zeros((8, 1), dtype=jnp.int32)
+        for s in range(b_strips):
+            t_s = tot_oh_bs[s]
+            t_lo = (t_s & jnp.int32(127)).astype(jnp.bfloat16)
+            t_hi = lax.shift_right_logical(t_s, jnp.int32(7)).astype(jnp.bfloat16)
+            cnt_128 = lax.shift_left(
+                jnp.matmul(
+                    ones_128_128, t_hi, preferred_element_type=jnp.float32
+                ).astype(jnp.int32),
+                jnp.int32(7),
+            ) + jnp.matmul(
+                ones_128_128, t_lo, preferred_element_type=jnp.float32
+            ).astype(jnp.int32)
+            cnt_s = cnt_128[:8, :]
+            lo7 = (cnt_s & jnp.int32(127)).astype(jnp.bfloat16)
+            hi7 = lax.shift_right_logical(cnt_s, jnp.int32(7)).astype(
+                jnp.bfloat16
+            )
+            p_lo = jnp.matmul(
+                lo7, u_128, preferred_element_type=jnp.float32
+            ).astype(jnp.int32)
+            p_hi = jnp.matmul(
+                hi7, u_128, preferred_element_type=jnp.float32
+            ).astype(jnp.int32)
+            starts_strips.append(
+                lax.shift_left(p_hi, jnp.int32(7)) + p_lo + carry_total
+            )
+            carry_total = carry_total + jnp.max(
+                jnp.sum(cnt_s, axis=1, keepdims=True), axis=0, keepdims=True
             )
 
-            def _pass1_np(b, cnts_acc):
-                cols_8 = _load_cols_rows(b)
-                cols_r = [cols_8[k : k + 1, :] for k in range(topk)]
-                r0 = pl.multiple_of(b * LANE, LANE)
-                new_cnts = []
-                for s in range(b_strips):
-                    row_s_iota = s * LANE + row_128
-                    oh_et = (cols_r[0] == row_s_iota).astype(jnp.int32)
-                    for k in range(1, topk):
-                        oh_et = oh_et + (cols_r[k] == row_s_iota).astype(jnp.int32)
-                    # Integer counts in [0, 8] are exact in float8_e4m3fn (exact up to 16).
-                    oh_bs = oh_et.astype(jnp.float8_e4m3fn).T
-                    oh_vmem_ref[pl.ds(r0, LANE), pl.ds(s * LANE, LANE)] = oh_bs
-                    new_cnts.append(cnts_acc[s] + oh_bs.astype(jnp.int32))
-                return tuple(new_cnts)
+        if use_native_pack:
+            k_mod8_8 = lane_8_128 & jnp.int32(7)
 
-            tot_oh_bs = lax.fori_loop(0, n_tok_blks, _pass1_np, init_cnts)
-            starts_strips = []
-            carry_total = jnp.zeros((8, 1), dtype=jnp.int32)
-            for s in range(b_strips):
-                t_s = tot_oh_bs[s]
-                t_lo = (t_s & jnp.int32(127)).astype(jnp.bfloat16)
-                t_hi = lax.shift_right_logical(t_s, jnp.int32(7)).astype(jnp.bfloat16)
-                cnt_128 = lax.shift_left(
-                    jnp.matmul(
-                        ones_128_128, t_hi, preferred_element_type=jnp.float32
-                    ).astype(jnp.int32),
-                    jnp.int32(7),
-                ) + jnp.matmul(
-                    ones_128_128, t_lo, preferred_element_type=jnp.float32
-                ).astype(jnp.int32)
-                cnt_s = cnt_128[:8, :]
-                lo7 = (cnt_s & jnp.int32(127)).astype(jnp.bfloat16)
-                hi7 = lax.shift_right_logical(cnt_s, jnp.int32(7)).astype(
-                    jnp.bfloat16
-                )
-                p_lo = jnp.matmul(
-                    lo7, u_128, preferred_element_type=jnp.float32
-                ).astype(jnp.int32)
-                p_hi = jnp.matmul(
-                    hi7, u_128, preferred_element_type=jnp.float32
-                ).astype(jnp.int32)
-                starts_strips.append(
-                    lax.shift_left(p_hi, jnp.int32(7)) + p_lo + carry_total
-                )
-                carry_total = carry_total + jnp.max(
-                    jnp.sum(cnt_s, axis=1, keepdims=True), axis=0, keepdims=True
-                )
-
-            def _pass2_np(b, run_strips):
+            def _pass2(b, run_strips):
                 blk_8 = local_pad_ref[pl.ds(pl.multiple_of(b * 8, 8), 8), :]
                 rows_128 = jnp.concatenate(
                     [
@@ -212,7 +203,7 @@ def pallas_local_inv_perm_and_counts(
                 for s in range(b_strips):
                     oh_bs = oh_vmem_ref[pl.ds(r0, LANE), pl.ds(s * LANE, LANE)]
                     intra_s = jnp.matmul(
-                        l_128_fp8, oh_bs, preferred_element_type=jnp.float32
+                        l_128_oh, oh_bs, preferred_element_type=jnp.float32
                     ).astype(jnp.int32)
                     run_s = run_strips[s]
                     rank_bs = (
@@ -239,89 +230,42 @@ def pallas_local_inv_perm_and_counts(
                 inv_pad_out_ref[pl.ds(pl.multiple_of(b * 8, 8), 8), :] = out_8 + tie_8
                 return tuple(next_run)
 
-            lax.fori_loop(0, n_tok_blks, _pass2_np, tuple(starts_strips))
         else:
-            for b in range(n_tok_blks):
-                r_sl = pl.ds(b * LANE, LANE)
-                cols_k = _load_cols_k(b)
-                for s in range(b_strips):
-                    c_sl = pl.ds(s * LANE, LANE)
-                    iota_s = s * LANE + lane_128
-                    oh_bs = (cols_k[0] == iota_s).astype(jnp.bfloat16)
-                    for k in range(1, topk):
-                        oh_bs = oh_bs + (cols_k[k] == iota_s).astype(jnp.bfloat16)
-                    oh_vmem_ref[r_sl, c_sl] = oh_bs
-                    b_cnt = jnp.sum(oh_bs.astype(jnp.int32), axis=0, keepdims=True)
-                    blk_sum_vmem_ref[pl.ds(b * 8, 8), c_sl] = jnp.broadcast_to(
-                        b_cnt, (8, LANE)
-                    )
 
-            starts_strips = []
-            carry_total = jnp.zeros((8, 1), dtype=jnp.int32)
-            for s in range(b_strips):
-                c_sl = pl.ds(s * LANE, LANE)
-                cnt_s = blk_sum_vmem_ref[pl.ds(0, 8), c_sl]
-                for b in range(1, n_tok_blks):
-                    cnt_s = cnt_s + blk_sum_vmem_ref[pl.ds(b * 8, 8), c_sl]
-                lo7 = (cnt_s & jnp.int32(127)).astype(jnp.bfloat16)
-                hi7 = lax.shift_right_logical(cnt_s, jnp.int32(7)).astype(
-                    jnp.bfloat16
-                )
-                p_lo = jnp.matmul(
-                    lo7, u_128, preferred_element_type=jnp.float32
-                ).astype(jnp.int32)
-                p_hi = jnp.matmul(
-                    hi7, u_128, preferred_element_type=jnp.float32
-                ).astype(jnp.int32)
-                excl_s = lax.shift_left(p_hi, jnp.int32(7)) + p_lo + carry_total
-                starts_strips.append(excl_s)
-                carry_total = carry_total + jnp.max(
-                    jnp.sum(cnt_s, axis=1, keepdims=True), axis=0, keepdims=True
-                )
-
-            running_strips = list(starts_strips)
-            for b in range(n_tok_blks):
-                r_sl = pl.ds(b * LANE, LANE)
-                cols_k = _load_cols_k(b)
-                rank_strips = []
+            def _pass2(b, run_strips):
+                r0 = pl.multiple_of(b * LANE, LANE)
+                ids_blk = local_pad_ref[pl.ds(r0, LANE), :]
+                acc_128 = jnp.zeros((LANE, LANE), dtype=jnp.int32)
+                next_run = []
                 for s in range(b_strips):
-                    c_sl = pl.ds(s * LANE, LANE)
-                    oh_bs = oh_vmem_ref[r_sl, c_sl]
+                    oh_bs = oh_vmem_ref[pl.ds(r0, LANE), pl.ds(s * LANE, LANE)]
                     intra_s = jnp.matmul(
-                        l_128, oh_bs, preferred_element_type=jnp.float32
+                        l_128_oh, oh_bs, preferred_element_type=jnp.float32
                     ).astype(jnp.int32)
-                    run_s = running_strips[s]
-                    rank_strips.append(
-                        (
-                            intra_s.reshape(LANE // 8, 8, LANE)
-                            + run_s[None, :, :]
-                        ).reshape(LANE, LANE)
-                    )
-                    running_strips[s] = (
-                        run_s + blk_sum_vmem_ref[pl.ds(b * 8, 8), c_sl]
-                    )
+                    run_s = run_strips[s]
+                    rank_bs = (
+                        intra_s.reshape(LANE // 8, 8, LANE) + run_s[None, :, :]
+                    ).reshape(LANE, LANE)
+                    rel_s = ids_blk - jnp.int32(s * LANE)
+                    in_s = (rel_s >= 0) & (rel_s < LANE)
+                    idx_s = jnp.where(in_s, rel_s, jnp.int32(0))
+                    g_s = jnp.take_along_axis(rank_bs, idx_s, axis=1)
+                    acc_128 = acc_128 + jnp.where(in_s, g_s, jnp.int32(0))
+                    b_cnt_1 = intra_s[LANE - 1 : LANE, :] + oh_bs[
+                        LANE - 1 : LANE, :
+                    ].astype(jnp.int32)
+                    next_run.append(run_s + jnp.broadcast_to(b_cnt_1, (8, LANE)))
+                tie_128 = jnp.zeros((LANE, LANE), dtype=jnp.int32)
+                for d in range(1, topk):
+                    tie_128 = tie_128 + (
+                        (ids_blk == jnp.roll(ids_blk, d, axis=1)) & (lane_128 >= d)
+                    ).astype(jnp.int32)
+                inv_pad_out_ref[pl.ds(r0, LANE), :] = jnp.where(
+                    lane_128 < topk, acc_128 + tie_128, jnp.int32(0)
+                )
+                return tuple(next_run)
 
-                out_blk = jnp.zeros((LANE, LANE), dtype=jnp.int32)
-                for k in range(topk):
-                    ck = cols_k[k]
-                    val_k = jnp.zeros((LANE, 1), dtype=jnp.int32)
-                    for s in range(b_strips):
-                        iota_s = s * LANE + lane_128
-                        m_ks = ck == iota_s
-                        val_k = val_k + jnp.sum(
-                            jnp.where(m_ks, rank_strips[s], 0),
-                            axis=1,
-                            keepdims=True,
-                        )
-                        rank_strips[s] = jnp.where(
-                            m_ks, rank_strips[s] + 1, rank_strips[s]
-                        )
-                    out_blk = jnp.where(
-                        lane_128 == k,
-                        jnp.broadcast_to(val_k, (LANE, LANE)),
-                        out_blk,
-                    )
-                inv_pad_out_ref[r_sl, :] = out_blk
+        lax.fori_loop(0, n_tok_blks, _pass2, tuple(starts_strips))
 
         # Part B: Exact `chip_before_local`, `local_chip_counts`, `group_sizes`, `group_start_arg`.
         # Batch vertical counts per chip into one `(e_pad, LANE)` `axis=1` reduction (1 XLU sum per
@@ -453,13 +397,7 @@ def pallas_local_inv_perm_and_counts(
             in_specs=[v_spec, v_spec],
             out_specs=[v_spec, v_spec, v_spec],
             scratch_shapes=[
-                pltpu.VMEM(
-                    (t_local, b_pad),
-                    jnp.float8_e4m3fn if use_native_pack else jnp.bfloat16,
-                ),
-                pltpu.VMEM((8, LANE), jnp.int32)
-                if use_native_pack
-                else pltpu.VMEM((n_tok_blks * 8, b_pad), jnp.int32),
+                pltpu.VMEM((t_local, b_pad), oh_dtype),
             ],
         ),
         compiler_params=pltpu.CompilerParams(

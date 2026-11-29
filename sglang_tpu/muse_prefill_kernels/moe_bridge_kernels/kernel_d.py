@@ -332,29 +332,25 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         return u_q, sc_b
 
     def _combine_mxu_blk512_fp8_phase1(
-        buf_2x_ref, slot, w_vmem_ref, u_fp8_scratch_ref, u_sc_blk_ref
+        buf_2x_ref, slot, w_vmem_ref, u_fp8_scratch_ref
     ):
-        """Combine via 2048-col MXU dots and quantize 512-col FP8 blocks in-VREG without u_scratch VMEM."""
-        c_grp_2k = 16
+        """Combine via 4096-col MXU dots, quantize 512-col FP8 blocks in-VREG, return bf16 scales."""
+        sc_per_kb = [[] for _ in range(8)]
         for b_16 in range(tok_tile_eff // 16):
             r0, r1 = b_16 * 16, (b_16 + 1) * 16
             m0, m1 = r0 * topk, r1 * topk
             w_16 = w_vmem_ref[r0:r1, :]
-            for c_blk in range(2):
-                c0, c1 = c_blk * c_grp_2k, (c_blk + 1) * c_grp_2k
-                vals_t = _load_mxu_tile_128x1024(
-                    buf_2x_ref, slot, m0, m1, c0, c1, c_grp_2k
+            vals_t = _load_mxu_tile_128x1024(buf_2x_ref, slot, m0, m1, 0, 32, 32)
+            u_4k_bf16 = jnp.dot(
+                w_16, vals_t, preferred_element_type=jnp.float32
+            ).astype(jnp.bfloat16)
+            for kb in range(8):
+                u_q, sc_b = _quantize_row_blk512_fp8(
+                    u_4k_bf16[:, kb * 512 : (kb + 1) * 512].astype(jnp.float32)
                 )
-                u_2k_bf16 = jnp.dot(
-                    w_16, vals_t, preferred_element_type=jnp.float32
-                ).astype(jnp.bfloat16)
-                for j in range(4):
-                    kb = c_blk * 4 + j
-                    u_q, sc_b = _quantize_row_blk512_fp8(
-                        u_2k_bf16[:, j * 512 : (j + 1) * 512].astype(jnp.float32)
-                    )
-                    u_fp8_scratch_ref[r0:r1, pl.ds(kb * 512, 512)] = u_q
-                    u_sc_blk_ref[kb, r0:r1, :] = jnp.broadcast_to(sc_b, (16, LANE))
+                u_fp8_scratch_ref[r0:r1, pl.ds(kb * 512, 512)] = u_q
+                sc_per_kb[kb].append(sc_b.astype(jnp.bfloat16))
+        return [jnp.concatenate(sc_per_kb[kb], axis=0) for kb in range(8)]
 
     if use_zero_spill:
         t_sub = min(32, tok_tile_eff)
@@ -898,12 +894,11 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         ),
                     )
         elif fuse_mxu_blk512_q16:
-            _combine_mxu_blk512_fp8_phase1(
+            u_sc_vreg_list = _combine_mxu_blk512_fp8_phase1(
                 buf_2x_ref,
                 slot,
                 w_vmem_ref,
                 u_fp8_scratch_ref,
-                u_sc_blk_ref,
             )
         elif eff_mxu_combine:
             track_mxu_amax = fp8_unpool and not use_blk_fp8_unpool
@@ -1013,9 +1008,16 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             s_ab_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
             s_bb_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
         u_sc_hoisted = (
-            [u_sc_blk_ref[kb, :, 0:1].astype(jnp.bfloat16) for kb in range(num_fp8_kb)]
-            if use_blk_fp8_unpool
-            else None
+            u_sc_vreg_list
+            if fuse_mxu_blk512_q16
+            else (
+                [
+                    u_sc_blk_ref[kb, :, 0:1].astype(jnp.bfloat16)
+                    for kb in range(num_fp8_kb)
+                ]
+                if use_blk_fp8_unpool
+                else None
+            )
         )
         for s in range(num_slabs):
             if not eff_salu_ovlp or d_fast_dma:
@@ -1242,7 +1244,14 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 ),
                 pltpu.VMEM((u_fp8_rows, he_dim), jnp.float8_e4m3fn),
                 *(
-                    [pltpu.VMEM((num_fp8_kb, tok_tile_eff, LANE), jnp.float32)]
+                    [
+                        pltpu.VMEM(
+                            (8, LANE)
+                            if fuse_mxu_blk512_q16
+                            else (num_fp8_kb, tok_tile_eff, LANE),
+                            jnp.float32,
+                        )
+                    ]
                     if use_blk_fp8_unpool
                     else []
                 ),

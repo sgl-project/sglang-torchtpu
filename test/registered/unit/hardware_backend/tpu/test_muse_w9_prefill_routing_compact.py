@@ -1529,3 +1529,259 @@ def test_w37_routing_pallas_fp8_mxu_and_exact_compact_parity_and_aot():
                 )
                 imem_cmp = int(getattr(c_cmp.memory_analysis(), "generated_code_size_in_bytes", -1))
                 assert 0 < imem_cmp <= 410_000, f"w37 compact {topo_name} T={t_tot} imem={imem_cmp}"
+
+
+def test_w39_inv_perm_stock_fp8_fori_and_kd_blk512_c32_parity_and_aot():
+    """Verify Wave-29 w39 inv_perm native_pack=False FP8-MXU fori_loop + kernel_d blk512 c32 VREG scales."""
+    import gc as py_gc
+
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import (
+        kernel_d,
+        routing_pallas,
+    )
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    eager_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    rng = np.random.default_rng(20261139)
+    real_pc = pl.pallas_call
+
+    def _eager_pc(*args, **kwargs):
+        kwargs["interpret"] = eager_interp
+        return real_pc(*args, **kwargs)
+
+    try:
+        # 1. routing_pallas inv_perm native_pack=False bit-exact parity (EP=8/16, pad, zero_start, topk=4/8).
+        with (
+            mock.patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+            jax.default_device(jax.devices("cpu")[0]),
+        ):
+            for ep_sz, n_loc, t_loc, tk, has_pad, z_start in (
+                (16, 22, 128, 8, True, True),
+                (16, 22, 128, 8, False, False),
+                (8, 36, 256, 8, True, False),
+                (8, 32, 128, 4, False, True),
+            ):
+                n_exp = ep_sz * n_loc
+                t_glob = ep_sz * t_loc
+                tot_bkts = n_exp + (1 if has_pad else 0)
+                g_np = rng.integers(0, n_exp, size=(t_glob, tk), dtype=np.int32)
+                if has_pad:
+                    g_np[0::19, tk // 2 :] = n_exp
+                # Inject intra-token ties to verify tie_128 stability.
+                g_np[0:8, 1] = g_np[0:8, 0]
+                me_i = ep_sz // 2 - 1
+                go_i = me_i * n_loc
+                l_np = g_np[me_i * t_loc : (me_i + 1) * t_loc]
+
+                ref_inv = (
+                    np.argsort(
+                        np.argsort(l_np.reshape(-1), kind="stable"), kind="stable"
+                    )
+                    .astype(np.int32)
+                    .reshape(t_loc, tk)
+                )
+                ref_gs = np.zeros((n_exp,), dtype=np.int32)
+                ref_hdr = np.zeros((2 + ep_sz + n_loc * ep_sz,), dtype=np.int32)
+                bef_tot = 0
+                my_hits = 0
+                act_my = 0
+                for c in range(ep_sz):
+                    g_c = g_np[c * t_loc : (c + 1) * t_loc]
+                    bef_c = int(np.sum(g_c < go_i))
+                    bef_tot += bef_c
+                    ref_hdr[2 + c] = bef_c
+                    if has_pad and c == me_i:
+                        act_my = int(np.sum(g_c < n_exp))
+                    for e_l in range(n_loc):
+                        cnt_ce = int(np.sum(g_c == (go_i + e_l)))
+                        ref_gs[go_i + e_l] += cnt_ce
+                        ref_hdr[2 + ep_sz + e_l * ep_sz + c] = cnt_ce
+                        if c == me_i:
+                            my_hits += cnt_ce
+                ref_hdr[0] = 0 if z_start else bef_tot
+                ref_hdr[1] = (act_my - my_hits) if has_pad else (t_loc * tk - my_hits)
+
+                with mock.patch.object(pl, "pallas_call", _eager_pc):
+                    got_inv, got_gs, got_hdr, got_tr = (
+                        routing_pallas.pallas_local_inv_perm_and_counts(
+                            jnp.asarray(l_np),
+                            jnp.asarray(g_np),
+                            jnp.asarray(go_i, jnp.int32),
+                            jnp.asarray(me_i, jnp.int32),
+                            ep_size=ep_sz,
+                            num_local_experts=n_loc,
+                            total_id_buckets=tot_bkts,
+                            has_pad_sentinel=has_pad,
+                            zero_local_start=z_start,
+                            native_pack=False,
+                        )
+                    )
+                np.testing.assert_array_equal(np.asarray(got_inv), ref_inv)
+                np.testing.assert_array_equal(np.asarray(got_gs), ref_gs)
+                np.testing.assert_array_equal(np.asarray(got_hdr), ref_hdr)
+                assert int(got_tr) == int(ref_hdr[1])
+
+                if tk == 8:
+                    with mock.patch.object(pl, "pallas_call", _eager_pc):
+                        np1_outs = routing_pallas.pallas_local_inv_perm_and_counts(
+                            jnp.asarray(l_np),
+                            jnp.asarray(g_np),
+                            jnp.asarray(go_i, jnp.int32),
+                            jnp.asarray(me_i, jnp.int32),
+                            ep_size=ep_sz,
+                            num_local_experts=n_loc,
+                            total_id_buckets=tot_bkts,
+                            has_pad_sentinel=has_pad,
+                            zero_local_start=z_start,
+                            native_pack=True,
+                        )
+                    for a, b in zip((got_inv, got_gs, got_hdr, got_tr), np1_outs):
+                        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+            jax.clear_caches()
+            py_gc.collect()
+
+            # 2. kernel_d fp8_unpool_qbs=512 c_grp=32 + VREG u_sc_hoisted race-detected parity.
+            kd_env = {
+                "SGLANG_TPU_MUSE_KERNEL_D_OPT": "7",
+                "SGLANG_TPU_MUSE_KERNEL_D_T128_FAST": "1",
+                "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "512",
+                "SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE": "1",
+                "SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP": "1",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+                "SGLANG_TPU_MUSE_KERNEL_D_ZERO_SPILL": "0",
+            }
+            cs = 256
+            o3d_f8 = jnp.asarray(
+                (rng.standard_normal((cs * 8, 32, 128)) * 0.25).astype(np.float32),
+                jnp.float8_e4m3fn,
+            )
+            invp = jnp.asarray(rng.integers(0, cs * 8, size=(cs, 8), dtype=np.int32))
+            tw = jnp.asarray(
+                rng.uniform(0.05, 0.25, size=(cs, 8)).astype(np.float32),
+                jnp.bfloat16,
+            )
+            smid = jnp.asarray((rng.standard_normal((cs, 8192)) * 0.3).astype(np.float32))
+            wunp = jnp.asarray(
+                (rng.standard_normal((4096, 8192)) * 0.15).astype(np.float32),
+                jnp.float8_e4m3fn,
+            )
+            v_sc = jnp.asarray(rng.uniform(0.5, 1.5, (8192,)).astype(np.float32))
+            v_nw = jnp.asarray(rng.uniform(-0.2, 0.5, (8192,)).astype(np.float32))
+            v_a = jnp.asarray(rng.uniform(0.8, 1.2, (8192,)).astype(np.float32))
+            v_b = jnp.asarray(rng.uniform(0.4, 0.8, (8192,)).astype(np.float32))
+
+            with mock.patch.dict(os.environ, kd_env), mock.patch.object(pl, "pallas_call", _eager_pc):
+                ns_mxu, ni_mxu = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                    o3d_f8, invp, tw, smid, wunp, v_sc, v_nw, v_a, v_b, v_nw,
+                    tok_tile=128, fp8_unpool=True, fp8_unpool_qbs=512,
+                    emit_static_fp8_attn_in=True, scrub_mxu_nan=False,
+                )
+                with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE": "0"}):
+                    ns_vpu, ni_vpu = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                        o3d_f8, invp, tw, smid, wunp, v_sc, v_nw, v_a, v_b, v_nw,
+                        tok_tile=128, fp8_unpool=True, fp8_unpool_qbs=512,
+                        emit_static_fp8_attn_in=True, scrub_mxu_nan=False,
+                    )
+            cos_ns = float(
+                np.dot(np.asarray(ns_mxu, np.float64).ravel(), np.asarray(ns_vpu, np.float64).ravel())
+                / (np.linalg.norm(ns_mxu) * np.linalg.norm(ns_vpu) + 1e-30)
+            )
+            assert cos_ns > 0.9999, f"w39 kernel_d blk512 c32 cos_ns={cos_ns}"
+            assert np.all(np.isfinite(np.asarray(ni_mxu.astype(jnp.float32))))
+            jax.clear_caches()
+            py_gc.collect()
+
+            # 3. Real libtpu TPU7x AOT IMEM checks (inv_perm native_pack=False <= 480 KB vs old 2.43/4.63 MB!).
+            sd = jax.ShapeDtypeStruct
+            for topo_name, ep_sz, n_loc, t_glob in (
+                ("tpu7x=2x2x1", 8, 36, 24576),
+                ("tpu7x=2x2x2", 16, 22, 24576),
+            ):
+                topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+                shd0 = jax.sharding.SingleDeviceSharding(topo.devices[0])
+                t_loc_aot = t_glob // ep_sz
+                low_np0 = (
+                    jax.jit(
+                        lambda li, gi, gv, mv, _ep=ep_sz, _el=n_loc: (
+                            routing_pallas.pallas_local_inv_perm_and_counts(
+                                li, gi, gv, mv,
+                                ep_size=_ep,
+                                num_local_experts=_el,
+                                total_id_buckets=_ep * _el + 1,
+                                has_pad_sentinel=True,
+                                native_pack=False,
+                            )
+                        )
+                    )
+                    .trace(
+                        sd((t_loc_aot, 8), jnp.int32, sharding=shd0),
+                        sd((t_glob, 8), jnp.int32, sharding=shd0),
+                        sd((), jnp.int32, sharding=shd0),
+                        sd((), jnp.int32, sharding=shd0),
+                    )
+                    .lower(lowering_platforms=("tpu",))
+                )
+                imem_np0 = int(
+                    getattr(low_np0.compile().memory_analysis(), "generated_code_size_in_bytes", -1)
+                )
+                assert 0 < imem_np0 <= 480_000, (
+                    f"w39 inv_perm np0 {topo_name} T={t_glob} imem={imem_np0} > 480_000"
+                )
+                del low_np0
+                jax.clear_caches()
+                py_gc.collect()
+
+                with mock.patch.dict(os.environ, kd_env):
+                    low_d512 = (
+                        jax.jit(
+                            lambda a, b, c, d, e, f, g, h, i, j: (
+                                kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                                    a, b, c, d, e, f, g, h, i, j,
+                                    tok_tile=128,
+                                    fp8_unpool=True,
+                                    fp8_unpool_qbs=512,
+                                    emit_static_fp8_attn_in=True,
+                                    scrub_mxu_nan=False,
+                                )
+                            )
+                        )
+                        .trace(
+                            sd((1536 * 8, 32, 128), jnp.float8_e4m3fn, sharding=shd0),
+                            sd((1536, 8), jnp.int32, sharding=shd0),
+                            sd((1536, 8), jnp.bfloat16, sharding=shd0),
+                            sd((1536, 8192), jnp.float32, sharding=shd0),
+                            sd((4096, 8192), jnp.float8_e4m3fn, sharding=shd0),
+                            sd((8192,), jnp.float32, sharding=shd0),
+                            sd((8192,), jnp.float32, sharding=shd0),
+                            sd((8192,), jnp.float32, sharding=shd0),
+                            sd((8192,), jnp.float32, sharding=shd0),
+                            sd((8192,), jnp.float32, sharding=shd0),
+                        )
+                        .lower(lowering_platforms=("tpu",))
+                    )
+                    imem_d512 = int(
+                        getattr(low_d512.compile().memory_analysis(), "generated_code_size_in_bytes", -1)
+                    )
+                    assert 0 < imem_d512 <= 1_960_000, (
+                        f"w39 kernel_d blk512 {topo_name} imem={imem_d512} > 1_960_000"
+                    )
+                    del low_d512
+                    jax.clear_caches()
+                    py_gc.collect()
+    finally:
+        jax.clear_caches()
+        py_gc.collect()
