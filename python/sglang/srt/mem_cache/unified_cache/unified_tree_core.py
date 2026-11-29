@@ -1336,8 +1336,49 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             node = node.parent
         if not prefix_chunks:
             return self._empty_device_indices
+        if len(prefix_chunks) == 1:
+            return prefix_chunks[0]
         prefix_chunks.reverse()
         return torch.cat(prefix_chunks)
+
+    def collect_full_device_indices_tail(
+        self, from_node_id: NodeId, until_node_id: NodeId, start_offset: int
+    ) -> tuple[torch.Tensor, int]:
+        """Return ``(indices[start_offset:], total_len)`` along ``from_node`` up to
+        (exclusive) ``until_node`` without concatenating the prefix before ``start_offset``."""
+        until_node = self.node_by_id(until_node_id)
+        prefix_chunks: list[torch.Tensor] = []
+        total_len = 0
+        node = self.node_by_id(from_node_id)
+        while node is not until_node:
+            value = node.component_data[BASE_COMPONENT_TYPE].value
+            assert value is not None
+            prefix_chunks.append(value)
+            total_len += len(value)
+            node = node.parent
+        if start_offset <= 0:
+            if not prefix_chunks:
+                return self._empty_device_indices, 0
+            if len(prefix_chunks) == 1:
+                return prefix_chunks[0], total_len
+            prefix_chunks.reverse()
+            return torch.cat(prefix_chunks), total_len
+        if start_offset >= total_len:
+            return self._empty_device_indices, total_len
+        needed = total_len - start_offset
+        tail_chunks: list[torch.Tensor] = []
+        rem = needed
+        for value in prefix_chunks:
+            vlen = len(value)
+            if vlen >= rem:
+                tail_chunks.append(value if vlen == rem else value[vlen - rem :])
+                break
+            tail_chunks.append(value)
+            rem -= vlen
+        if len(tail_chunks) == 1:
+            return tail_chunks[0], total_len
+        tail_chunks.reverse()
+        return torch.cat(tail_chunks), total_len
 
     def _touch_node(self, node: UnifiedTreeNode):
         node.last_access_time = get_and_increase_time_counter()
@@ -1384,7 +1425,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if value is not None:
             value = value[: len(key)]
         else:
-            value = torch.tensor(key.token_ids[: len(key)], dtype=torch.int64)
+            value = torch.tensor(key.raw_token_ids(), dtype=torch.int64)
 
         priority = params.priority
         if priority is None:
@@ -1747,7 +1788,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self, key: RadixKey, child: UnifiedTreeNode, split_len: int
     ) -> tuple[UnifiedTreeNode, Optional[CacheAction | ComponentAction]]:
         new_node = self._new_node(priority=child.priority)
-        new_node.children = {key[split_len:].child_key(self.page_size): child}
+        new_node.children = {key.child_key_at(split_len, self.page_size): child}
         new_node.parent = child.parent
         new_node.key = child.key[:split_len]
         new_node.hit_count = child.hit_count

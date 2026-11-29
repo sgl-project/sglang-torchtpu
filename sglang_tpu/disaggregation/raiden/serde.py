@@ -93,11 +93,15 @@ class PullReq(WireMessage, omit_defaults=True):
     # omitted on the wire, so a prefill from before these fields accepts a
     # decode with the switch off.
     kv_offload: bool = False
+    # Prompt prefix tokens the decode already holds (L1 + L2 + L3); prefill
+    # starts KV slicing, checksums, and sends at this offset.
+    decode_prefix_len: int = 0
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
         require_non_negative(self.decode_pages, "decode_pages")
         require_non_negative(self.decode_swa_pages, "decode_swa_pages")
+        require_non_negative(self.decode_prefix_len, "decode_prefix_len")
         _require_port(self.decode_port)
 
 

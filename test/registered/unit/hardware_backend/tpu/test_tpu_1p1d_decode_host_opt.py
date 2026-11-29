@@ -2487,5 +2487,379 @@ class TestTpu1P1DWave31HostOpt(CustomTestCase):
         self.assertEqual(mgr._pair_blocks([1, 2], [10, 20, 30]), ([1, 2], [10, 20]))
 
 
+class TestTpu1P1DWave32HostAndRaidenOpt(CustomTestCase):
+    def test_raiden_pull_req_plumbs_and_clears_decode_prefix_len(self):
+        from sglang_tpu.disaggregation.raiden.sender import RaidenKVSender
+        from sglang_tpu.disaggregation.raiden.serde import PullReq
+        from sglang_tpu.disaggregation.raiden.state import DecodeState, PrefillState
+
+        # Default omit_defaults wire format keeps decode_prefix_len=0 implicit.
+        base_frames = PullReq(
+            room=7,
+            decode_ip="127.0.0.1",
+            decode_port=31000,
+            decode_pages=3,
+        ).to_frames()
+        decoded_base = PullReq.from_frames(base_frames)
+        self.assertEqual(decoded_base.decode_prefix_len, 0)
+
+        # Non-zero decode_prefix_len round-trips and negative values are rejected.
+        frames = PullReq(
+            room=8,
+            decode_ip="127.0.0.1",
+            decode_port=31000,
+            decode_pages=3,
+            decode_prefix_len=262144,
+        ).to_frames()
+        decoded = PullReq.from_frames(frames)
+        self.assertEqual(decoded.decode_prefix_len, 262144)
+        with self.assertRaises(ValueError):
+            PullReq(
+                room=9,
+                decode_ip="127.0.0.1",
+                decode_port=31000,
+                decode_pages=1,
+                decode_prefix_len=-1,
+            )
+
+        # Decode send_metadata -> PullReq -> Prefill _on_pull_req -> pop_decode_prefix_len.
+        sent_frames = []
+        dec_mgr = RaidenKVManager.__new__(RaidenKVManager)
+        dec_mgr._state_lock = __import__("threading").Lock()
+        dec_mgr._pipeline = None
+        dec_mgr._dynamic_host_staging = True
+        dec_mgr._bounded_staging = False
+        dec_mgr._state_engine = None
+        dec_mgr._draft_engine = None
+        dec_mgr._unified_swa_pool = None
+        dec_mgr._swa_engine = None
+        dec_mgr.dram_offload_channel = None
+        dec_mgr.local_ip = "127.0.0.2"
+        dec_mgr.rank_port = 31001
+        dec_mgr.attn_tp_rank = 0
+        dec_mgr.waiting_timeout = 60.0
+        dec_mgr.request_status = {}
+        dec_mgr._status_lock = __import__("threading").Lock()
+        dec_mgr._deferred_ack_targets = {}
+        dec_mgr._deferred_ack_poisoned_rooms = set()
+        dec_mgr._staging_outstanding = {}
+        dec_mgr._send_records = None
+        dec_mgr._decode = DecodeState()
+        dec_mgr._swa_blocks_from_state_indices = lambda s: []
+        dec_mgr._state_rows_from_state_indices = lambda s: []
+        dec_mgr._draft_swa_blocks_from_state_indices = lambda s: []
+        dec_mgr._send_multipart_locked = lambda ep, payload: sent_frames.append(
+            (ep, payload)
+        )
+
+        receiver = RaidenKVReceiver.__new__(RaidenKVReceiver)
+        receiver.kv_mgr = dec_mgr
+        receiver.bootstrap_room = 55
+        receiver.bootstrap_infos = [{"rank_ip": "127.0.0.1", "rank_port": 31000}]
+        receiver.conclude_state = None
+        receiver.send_metadata(
+            np.array([10, 11], dtype=np.int32),
+            aux_index=3,
+            state_indices=[],
+            decode_prefix_len=262144,
+        )
+        self.assertEqual(len(sent_frames), 1)
+
+        pre_mgr = RaidenKVManager.__new__(RaidenKVManager)
+        pre_mgr._state_lock = __import__("threading").Lock()
+        pre_mgr._status_lock = __import__("threading").Lock()
+        pre_mgr.request_status = {}
+        pre_mgr._aborted = {}
+        pre_mgr.dram_offload_channel = None
+        pre_mgr._pipeline = None
+        pre_mgr._pulling = None
+        pre_mgr._pulling_cleared = set()
+        pre_mgr._reshard_plans = None
+        pre_mgr._send_reads = set()
+        pre_mgr._completed_send = set()
+        pre_mgr._send_done_at = {}
+        pre_mgr._completed_recv = set()
+        pre_mgr._failed = set()
+        pre_mgr._native_failed = set()
+        pre_mgr._swa_req_id = lambda r: f"swa:{r}"
+        pre_mgr._state_req_id = lambda r: f"state:{r}"
+        pre_mgr._draft_req_id = lambda r: f"draft:{r}"
+        pre_mgr.req_to_decode_prefix_len = {}
+        pre_mgr._decode = None
+        pre_mgr._prefill = PrefillState(announce_pages=0)
+        pre_mgr._tombstone_reason_locked = lambda r: None
+        pre_mgr._maybe_reply = lambda r: None
+
+        pre_mgr._on_pull_req(sent_frames[0][1])
+        self.assertEqual(pre_mgr.req_to_decode_prefix_len[55], 262144)
+
+        sender = RaidenKVSender.__new__(RaidenKVSender)
+        sender.kv_mgr = pre_mgr
+        sender.bootstrap_room = 55
+        self.assertEqual(sender.pop_decode_prefix_len(), 262144)
+        self.assertEqual(sender.pop_decode_prefix_len(), 0)
+
+        # _drop_room_state also clears unpopped req_to_decode_prefix_len entries.
+        pre_mgr.req_to_decode_prefix_len[77] = 1024
+        pre_mgr._drop_room_state(77)
+        self.assertNotIn(77, pre_mgr.req_to_decode_prefix_len)
+
+    def test_radix_key_zero_copy_page_aligned_and_tail_collect(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+        from sglang.test.tree_slots import tree_slots_of
+
+        tokens = list(range(10, 27))  # 17 tokens -> page_size=4 aligns to 16
+        rk = RadixKey(tokens, extra_key="e1", cache_salt="s1")
+        aligned = rk.page_aligned(4)
+        self.assertIs(aligned.token_ids, tokens)
+        self.assertEqual(len(aligned), 16)
+        self.assertEqual(list(aligned), tokens[:16])
+        self.assertIs(aligned.page_aligned(4), aligned)
+
+        # Bigram mode maintains N+1 raw token backing on limit truncation.
+        bk = RadixKey(tokens, is_bigram=True)  # len = 16 -> exact multiple of 4
+        self.assertIs(bk.page_aligned(4), bk)
+        bk_unaligned = RadixKey(tokens[:-1], is_bigram=True)  # len = 15 -> 12
+        bk_aligned = bk_unaligned.page_aligned(4)
+        self.assertIs(bk_aligned.token_ids, bk_unaligned.token_ids)
+        self.assertEqual(len(bk_aligned), 12)
+        self.assertEqual(len(bk_aligned.raw_token_ids()), 13)
+        self.assertEqual(list(bk_aligned), list(zip(tokens[:12], tokens[1:13])))
+
+        # Single-chunk fast path & collect_full_device_indices_tail exact parity.
+        alloc = _make_tpu_swa_allocator(num_full_pages=16, num_swa_pages=8)
+        r2t = DecodeReqToTokenPool(
+            size=4,
+            max_context_len=64,
+            device="cpu",
+            enable_memory_saver=False,
+            pre_alloc_size=4,
+        )
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=r2t,
+            token_to_kv_pool_allocator=alloc,
+            page_size=PAGE,
+            sliding_window_size=8,
+            is_eagle=False,
+            tree_slots=tree_slots_of((ComponentType.FULL, ComponentType.SWA), window=8),
+        )
+        with envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.override("python"):
+            cache = UnifiedRadixCache(params)
+
+        core = cache.tree_core
+        n1 = core._add_new_node(
+            core.root_node,
+            RadixKey(list(range(8))),
+            torch.arange(100, 108, dtype=torch.int64),
+        )
+        single = core.collect_full_device_indices(n1.id, core.root_node.id)
+        self.assertTrue(torch.equal(single, torch.arange(100, 108, dtype=torch.int64)))
+
+        n2 = core._add_new_node(
+            n1,
+            RadixKey(list(range(8, 16))),
+            torch.arange(200, 208, dtype=torch.int64),
+        )
+        n3 = core._add_new_node(
+            n2,
+            RadixKey(list(range(16, 20))),
+            torch.arange(300, 304, dtype=torch.int64),
+        )
+        full = core.collect_full_device_indices(n3.id, core.root_node.id)
+        for off in (0, 4, 8, 12, 16, 20, 24):
+            tail, total_len = core.collect_full_device_indices_tail(
+                n3.id, core.root_node.id, off
+            )
+            self.assertEqual(total_len, 20)
+            self.assertTrue(torch.equal(tail, full[off:]))
+
+    def test_unified_radix_cache_duplicate_finished_checkpoint_and_prefix_reuse(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.common import (
+            checkpoint_kv_cache,
+            match_kv_cache,
+            release_kv_cache,
+        )
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+        from sglang.srt.runtime_context import publish, reset_context
+        from sglang.srt.sampling.sampling_params import SamplingParams
+        from sglang.srt.server_args import ServerArgs
+        from sglang.test.tree_slots import tree_slots_of
+
+        # Initialize full + SWA allocator compatible with checkpoint/release.
+        full_alloc = TpuPagedTokenToKVPoolAllocator(
+            size=64 * PAGE,
+            page_size=PAGE,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        swa_alloc = TpuPagedTokenToKVPoolAllocator(
+            size=32 * PAGE,
+            page_size=PAGE,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        size_full = 64 * PAGE
+        mapping = torch.cat(
+            [
+                torch.zeros(size_full + PAGE, dtype=torch.int64),
+                torch.tensor([-1], dtype=torch.int64),
+            ]
+        )
+        kvcache = SimpleNamespace(
+            full_to_swa_index_mapping=mapping,
+            swa_req_ring_size=None,
+            translate_loc_from_full_to_swa=lambda idx: mapping[idx.long()],
+            device="cpu",
+            page_size=PAGE,
+            window_sizes={"swa": 8},
+            get_kv_size=lambda: (size_full, 32 * PAGE),
+            is_hybrid_swa=True,
+            window_pool_names=lambda: ["swa"],
+        )
+        alloc = SWATokenToKVPoolAllocator.__new__(SWATokenToKVPoolAllocator)
+        alloc._size_full = size_full
+        alloc._size_swa = 32 * PAGE
+        alloc.page_size = PAGE
+        alloc.dtype = torch.bfloat16
+        alloc.device = "cpu"
+        alloc._kvcache = kvcache
+        alloc._swa_req_ring = False
+        alloc.full_attn_allocator = full_alloc
+        alloc.swa_attn_allocator = swa_alloc
+        alloc.full_to_swa_index_mapping = mapping
+        alloc.draft_swa_sidecar = None
+        alloc.kv_free_fence = None
+        alloc.need_sort = False
+        alloc.free_pages = None
+        alloc.release_pages = None
+        alloc.free_group = None
+        alloc.swa_free_group = []
+        alloc.swa_page_ids_group = []
+        alloc.free_group_begin = lambda: None
+        alloc.free_group_end = lambda: None
+
+        r2t = DecodeReqToTokenPool(
+            size=8,
+            max_context_len=128,
+            device="cpu",
+            enable_memory_saver=False,
+            pre_alloc_size=8,
+        )
+        storage = StaticKVStorage(r2t, alloc)
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=r2t,
+            token_to_kv_pool_allocator=alloc,
+            page_size=PAGE,
+            sliding_window_size=8,
+            is_eagle=False,
+            tree_slots=tree_slots_of((ComponentType.FULL, ComponentType.SWA), window=8),
+        )
+        with envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.override("python"):
+            cache = UnifiedRadixCache(params)
+
+        publish(ServerArgs(model_path="dummy"), role="scheduler")
+        try:
+            sp = SamplingParams(max_new_tokens=1, temperature=0.0)
+            sp.normalize(None)
+            prefix = list(range(100, 132))  # 32 tokens (8 pages)
+            toks1 = prefix + list(range(500, 514))  # 46 tokens -> 44 aligned
+            req1 = Req("r1", "", toks1, sp)
+            storage.acquire([req1])
+            req1.kv.commit_prealloc(len(toks1))
+            kv_loc1 = alloc_for_decode_prealloc(
+                storage,
+                alloc,
+                req=req1,
+                fill_len=len(toks1),
+                delta_len=len(toks1),
+                prefix_len=0,
+                total_prefix_len=0,
+                prefix_indices=None,
+                uses_swa_tail=True,
+                window_tails={"swa": len(toks1) - ((len(toks1) - 12) // PAGE) * PAGE},
+                req_to_token_pool=r2t,
+                tree_cache=cache,
+            )
+            r2t.req_to_token[req1.kv.req_pool_idx, : len(toks1)] = kv_loc1
+            req1.prefix_len = 0
+            req1.extend_end = len(toks1)
+            req1.full_untruncated_fill_ids = list(toks1) + [42]
+            req1.output_ids = [42]
+
+            checkpoint_kv_cache(req1, cache)
+            req1.update_finish_state()
+            with patch.object(
+                cache, "insert", side_effect=AssertionError("redundant insert")
+            ):
+                release_kv_cache(req1, cache, checkpoint=True)
+
+            # Second request reuses prefix via match_kv_cache, checkpoints tail, and hits fast-path on release.
+            toks2 = prefix + list(range(600, 614))
+            req2 = Req("r2", "", toks2, sp)
+            res2 = match_kv_cache(
+                req2,
+                cache,
+                req2.origin_input_ids,
+                cow_mamba=False,
+                max_prefix_len=len(toks2) - 12,
+                ignore_swa_kv_miss=True,
+            )
+            p_idx = cache.prefix_device_indices(req2)
+            self.assertEqual(len(p_idx), 32)
+            req2.lock = cache.lock(res2.last_device_node)
+            req2.kv.protect_prefix(32)
+            storage.acquire([req2])
+            req2.kv.commit_prealloc(len(toks2))
+            r2t.req_to_token[req2.kv.req_pool_idx, :32] = p_idx
+            kv_loc2 = alloc_for_decode_prealloc(
+                storage,
+                alloc,
+                req=req2,
+                fill_len=len(toks2),
+                delta_len=len(toks2) - 32,
+                prefix_len=32,
+                total_prefix_len=32,
+                prefix_indices=p_idx,
+                uses_swa_tail=True,
+                window_tails={"swa": len(toks2) - ((len(toks2) - 12) // PAGE) * PAGE},
+                req_to_token_pool=r2t,
+                tree_cache=cache,
+            )
+            r2t.req_to_token[req2.kv.req_pool_idx, 32 : len(toks2)] = kv_loc2
+            req2.prefix_len = 32
+            req2.extend_end = len(toks2)
+            req2.full_untruncated_fill_ids = list(toks2) + [43]
+            req2.output_ids = [43]
+
+            checkpoint_kv_cache(req2, cache)
+            req2.update_finish_state()
+            with patch.object(
+                cache, "insert", side_effect=AssertionError("redundant insert")
+            ):
+                release_kv_cache(req2, cache, checkpoint=True)
+
+            # Verify no page leaks after evicting all cached tokens.
+            cache.evict(EvictParams(num_tokens=1000))
+            self.assertEqual(full_alloc.available_size(), 64 * PAGE)
+            self.assertEqual(swa_alloc.available_size(), 32 * PAGE)
+        finally:
+            reset_context()
+
+
 if __name__ == "__main__":
     unittest.main()

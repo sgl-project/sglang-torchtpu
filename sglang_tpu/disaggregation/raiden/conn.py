@@ -1646,6 +1646,9 @@ class RaidenKVManager(
         with self._state_lock:
             prefill = self._prefill
             decode = self._decode
+            req_to_decode_prefix_len = getattr(self, "req_to_decode_prefix_len", None)
+            if req_to_decode_prefix_len is not None:
+                req_to_decode_prefix_len.pop(room, None)
             if prefill is not None:
                 prefill.reshard_replied_at.pop(room, None)
             reshard_plans = getattr(self, "_reshard_plans", None)
@@ -1661,7 +1664,13 @@ class RaidenKVManager(
                 or (
                     decode is not None
                     and (
-                        (decode_chunks is not None and any("#" in r for r in decode_chunks))
+                        (
+                            decode_chunks is not None
+                            and (
+                                not isinstance(decode_chunks, (list, tuple, set, frozenset))
+                                or any("#" in r for r in decode_chunks)
+                            )
+                        )
                         or room in decode.reshard_chunk_sources
                     )
                 )

@@ -129,6 +129,11 @@ class RaidenSenderMixin:
                 self._prefill.decode_addr[room] = (decode_ip, decode_port)
                 self._prefill.decode_pages[room] = decode_pages
                 self._prefill.decode_swa_pages[room] = decode_swa_pages
+                req_to_decode_prefix_len = getattr(
+                    self, "req_to_decode_prefix_len", None
+                )
+                if req_to_decode_prefix_len is not None:
+                    req_to_decode_prefix_len[room] = req.decode_prefix_len
                 if self.dram_offload_channel is not None:
                     self.dram_offload_channel.accept_prefix_offer_locked(
                         room, req.prefix_blocks, req.prefix_swa_blocks
