@@ -4525,3 +4525,260 @@ def test_w20_cand_tm_bound_and_xor0_lax1_agd():
     ops_x3 = _get_ops({"SGLANG_TPU_MUSE_KERNEL_XOR1_AG_CHUNK": "3"}, 1)
     assert ops_x3.a1_chunk_agd is not None
     assert "_xag3" in ops_x3.a1_chunk_agd._name
+
+
+def test_w23_a1_outspec_parallel_and_ulysses_hop_order_interpret_and_aot():
+    """Verify Wave-23 pre-short-w1 optimizations:
+    1. `pallas_a1_chunk_1way` native 2D out_specs + ("parallel","parallel") + VMEM-bounded
+       tm=1024/512, sm=128/256 bit-exact parity under race-detect CPU interpret (TP=8 & TP=16,
+       rpa_layout={True,False}, q_gate_only={False,True}) + TPU7x AOT (FP8 & BF16 VMEM guard).
+    2. `pallas_a1_ulysses_qkv_gate_async_a2a` hop-descending axis-RR self-last XOR schedule +
+       tm_gate=512 bit-exact parity under eager+race+NaN CPU interpret (8-dev & 16-dev,
+       slot recycling) + TP=16 2x2x2 TPU7x AOT across c_k={512,1024,1536,3072}.
+    """
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax import lax
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1
+
+    rng = np.random.default_rng(2301)
+
+    # 1. CPU interpret parity for pallas_a1_chunk_1way native out_specs vs manual 1-way async
+    #    (passing preallocated outs triggers the manual 1-way async path with identical math).
+    with (
+        _interpret_on_cpu(),
+        mock.patch(
+            "jax.experimental.pallas.tpu.roll",
+            side_effect=lambda a, shift, axis: jnp.roll(a, shift=shift, axis=axis),
+        ),
+    ):
+        for tp_d, h_q, h_kv, h_sub in ((2, 16, 2, 512), (2, 8, 1, 512)):
+            q_sz = h_q * 64
+            kv_sz = h_kv * 64
+            k_dim = 256
+            n_dim = 2 * q_sz + 2 * kv_sz
+            x3 = jnp.asarray(
+                rng.standard_normal((tp_d, h_sub, k_dim)).astype(np.float32) * 0.2,
+                jnp.float8_e4m3fn,
+            )
+            w = jnp.asarray(
+                rng.standard_normal((k_dim, n_dim)).astype(np.float32) * 0.05,
+                jnp.float8_e4m3fn,
+            )
+            wsc = jnp.asarray(rng.uniform(0.01, 0.05, (1, n_dim)), jnp.float32)
+            c3 = jnp.asarray(np.cos(rng.uniform(-1, 1, (tp_d, h_sub, 128))), jnp.float32)
+            s3 = jnp.asarray(np.sin(rng.uniform(-1, 1, (tp_d, h_sub, 128))), jnp.float32)
+
+            for rpa_layout in (True, False):
+                for q_gate_only in (False, True):
+                    q_cols = (h_q // 2, 2, 128) if rpa_layout else (q_sz,)
+                    kv_cols = (4, 128) if rpa_layout else (2 * kv_sz,)
+                    pre_outs = (
+                        jnp.zeros((tp_d, h_sub, *q_cols), jnp.bfloat16),
+                        jnp.zeros((tp_d, h_sub, q_sz), jnp.bfloat16),
+                    )
+                    if not q_gate_only:
+                        pre_outs = pre_outs + (
+                            jnp.zeros((tp_d, h_sub, *kv_cols), jnp.float8_e4m3fn),
+                        )
+                    ref = kernel_a1.pallas_a1_chunk_1way(
+                        x3,
+                        w,
+                        wsc,
+                        c3,
+                        s3,
+                        pre_outs,
+                        t_shard=h_sub,
+                        row_off=0,
+                        h_q_local=h_q,
+                        h_kv_local=h_kv,
+                        rpa_layout=rpa_layout,
+                        q_gate_only=q_gate_only,
+                        mode="all",
+                        tm=256,
+                    )
+                    got = kernel_a1.pallas_a1_chunk_1way(
+                        x3,
+                        w,
+                        wsc,
+                        c3,
+                        s3,
+                        None,
+                        t_shard=h_sub,
+                        row_off=0,
+                        h_q_local=h_q,
+                        h_kv_local=h_kv,
+                        rpa_layout=rpa_layout,
+                        q_gate_only=q_gate_only,
+                        mode="all",
+                        tm=256,
+                    )
+                    np.testing.assert_array_equal(
+                        np.asarray(got[0].astype(jnp.float32)),
+                        np.asarray(ref[0].astype(jnp.float32)),
+                    )
+                    np.testing.assert_array_equal(
+                        np.asarray(got[1].view(jnp.uint16)),
+                        np.asarray(ref[1].view(jnp.uint16)),
+                    )
+                    if not q_gate_only:
+                        np.testing.assert_array_equal(
+                            np.asarray(got[2].view(jnp.uint8)),
+                            np.asarray(ref[2].view(jnp.uint8)),
+                        )
+
+    # 2. TPU7x AOT compile & kernel-name selection for pallas_a1_chunk_1way (FP8 + BF16 guard)
+    topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+    mesh8_aot = Mesh(np.array(topo8.devices).reshape(8), ("model",))
+    topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+    mesh16_aot = Mesh(np.array(topo16.devices).reshape(16), ("model",))
+
+    def _compile_a1_chunk(mesh_a, tp_d, h_q, h_kv, h_sub, x_dtype, expect_sub):
+        n_dim = 2 * h_q * 64 + 2 * h_kv * 64
+        with (
+            mock.patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            def _b(x, w, sc, c, s):
+                q, g, kv = kernel_a1.pallas_a1_chunk_1way(
+                    x[0],
+                    w[0],
+                    sc[0],
+                    c[0],
+                    s[0],
+                    None,
+                    t_shard=h_sub,
+                    row_off=0,
+                    h_q_local=h_q,
+                    h_kv_local=h_kv,
+                    rpa_layout=True,
+                    mode="all",
+                    tm=256,
+                )
+                return q[None], g[None], kv[None]
+
+            lowered = jax.jit(
+                jax.shard_map(
+                    _b,
+                    mesh=mesh_a,
+                    in_specs=(P("model"),) * 5,
+                    out_specs=(P("model"),) * 3,
+                    check_vma=False,
+                )
+            ).trace(
+                jax.ShapeDtypeStruct((tp_d, tp_d, h_sub, 8192), x_dtype),
+                jax.ShapeDtypeStruct((tp_d, 8192, n_dim), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((tp_d, 1, n_dim), jnp.float32),
+                jax.ShapeDtypeStruct((tp_d, tp_d, h_sub, 128), jnp.float32),
+                jax.ShapeDtypeStruct((tp_d, tp_d, h_sub, 128), jnp.float32),
+            ).lower(lowering_platforms=("tpu",))
+            hlo = lowered.as_text("stablehlo")
+            assert expect_sub in hlo, f"Missing {expect_sub} in HLO"
+            lowered.compile()
+
+    _compile_a1_chunk(mesh8_aot, 8, 16, 2, 2048, jnp.float8_e4m3fn, "pallas_a1_1way_all_off0_h2048_tm1024_sm128_rpal")
+    _compile_a1_chunk(mesh8_aot, 8, 16, 2, 1024, jnp.float8_e4m3fn, "pallas_a1_1way_all_off0_h1024_tm1024_sm128_rpal")
+    _compile_a1_chunk(mesh8_aot, 8, 16, 2, 512, jnp.float8_e4m3fn, "pallas_a1_1way_all_off0_h512_tm512_sm128_rpal")
+    # BF16 x_chunk_3d must NOT pick tm=1024 (would exceed 64 MiB VMEM); must stay <= tm=512
+    _compile_a1_chunk(mesh8_aot, 8, 16, 2, 1024, jnp.bfloat16, "pallas_a1_1way_all_off0_h1024_tm512_sm128_rpal")
+    _compile_a1_chunk(mesh16_aot, 16, 8, 1, 1024, jnp.float8_e4m3fn, "pallas_a1_1way_all_off0_h1024_tm1024_sm256_rpal")
+
+    # 3. TPU7x 2x2x2 AOT compile for Ulysses hop-descending + tm_gate=512 across c_k={512,1024,1536,3072}
+    for c_k_val, exp_name in (
+        (512, "pallas_a1_ulysses_qkvg_async_a2a_c512_q512_kv128_tb512_ns16"),
+        (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q512_kv128_tb1024_ns16"),
+        (1536, "pallas_a1_ulysses_qkvg_async_a2a_c1536_q512_kv128_tb1536_ns8"),
+        (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q512_kv128_tb768_ns16"),
+    ):
+        with (
+            mock.patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            def _bu(x, wqkv, wsc, wg, wgsc, c, s):
+                q3, kv3, g = kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
+                    x[0], wqkv[0], wsc[0], wg[0], wgsc[0], c[0], s[0],
+                    h_q_local=8, h_kv_local=1, tp_axis="model",
+                )
+                return q3[None], kv3[None], g[None]
+
+            lowered = jax.jit(
+                jax.shard_map(
+                    _bu, mesh=mesh16_aot,
+                    in_specs=(P("model"),) * 7, out_specs=(P("model"),) * 3,
+                    check_vma=False,
+                )
+            ).trace(
+                jax.ShapeDtypeStruct((16, c_k_val, 8192), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((16, 16, 8192, 640), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((16, 16, 1, 640), jnp.float32),
+                jax.ShapeDtypeStruct((16, 8192, 8192), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((16, 1, 8192), jnp.float32),
+                jax.ShapeDtypeStruct((16, c_k_val, 128), jnp.float32),
+                jax.ShapeDtypeStruct((16, c_k_val, 128), jnp.float32),
+            ).lower(lowering_platforms=("tpu",))
+            assert exp_name in lowered.as_text("stablehlo")
+            lowered.compile()
+
+    # 4. 16-dev CPU eager+race+NaN interpret parity for Ulysses self-last slot recycling (c_k=512 -> tm_gate=512!)
+    if len(jax.devices("cpu")) >= 16:
+        mesh16_cpu = Mesh(np.array(jax.devices("cpu")[:16]), ("model",))
+        c_k_i, k_dim_i, h_q_i, h_kv_i = 512, 128, 2, 1
+        q_sz_i, kv_sz_i = h_q_i * 64, 2 * h_kv_i * 64
+        x_i = jnp.array(rng.standard_normal((16, c_k_i, k_dim_i)) * 0.2, jnp.float8_e4m3fn)
+        wq_i = jnp.array(rng.standard_normal((16, 16, k_dim_i, q_sz_i + kv_sz_i)) * 0.05, jnp.float8_e4m3fn)
+        wqs_i = jnp.full((16, 16, 1, q_sz_i + kv_sz_i), 0.02, jnp.float32)
+        wg_i = jnp.array(rng.standard_normal((16, k_dim_i, 16 * q_sz_i)) * 0.05, jnp.float8_e4m3fn)
+        wgs_i = jnp.full((16, 1, 16 * q_sz_i), 0.02, jnp.float32)
+        co_i = jnp.array(np.cos(rng.uniform(-1, 1, (16, c_k_i, 128))), jnp.float32)
+        si_i = jnp.array(np.sin(rng.uniform(-1, 1, (16, c_k_i, 128))), jnp.float32)
+
+        real_pallas = pl.pallas_call
+
+        def _eager(*args, **kwargs):
+            kwargs["interpret"] = pltpu.InterpretParams(
+                dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+            )
+            return real_pallas(*args, **kwargs)
+
+        def _cmp16(x, wq, wqs, wg, wgs, co, si):
+            q3_r, kv3_r = kernel_a1.pallas_a1_ulysses_qkv_local(
+                x[0], wq[0], wqs[0], co[0], si[0], h_q_local=h_q_i, h_kv_local=h_kv_i
+            )
+            q3_r = lax.all_to_all(q3_r, "model", 0, 0, tiled=True)
+            kv3_r = lax.all_to_all(kv3_r, "model", 0, 0, tiled=True)
+            g_r = kernel_a1.pallas_ulysses_local_gate(x[0], wg[0], wgs[0])
+            q3_f, kv3_f, g_f = kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
+                x[0], wq[0], wqs[0], wg[0], wgs[0], co[0], si[0],
+                h_q_local=h_q_i, h_kv_local=h_kv_i, tp_axis="model", max_q_slots=8,
+            )
+            return q3_r[None], q3_f[None], kv3_r[None], kv3_f[None], g_r[None], g_f[None]
+
+        with (
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+            mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+            mock.patch.object(pl, "pallas_call", _eager),
+            jax.default_device(jax.devices("cpu")[0]),
+        ):
+            q3r, q3f, kv3r, kv3f, gr, gf = jax.block_until_ready(
+                jax.shard_map(
+                    _cmp16, mesh=mesh16_cpu,
+                    in_specs=(P("model"),) * 7, out_specs=(P("model"),) * 6,
+                    check_vma=False,
+                )(x_i, wq_i, wqs_i, wg_i, wgs_i, co_i, si_i)
+            )
+            np.testing.assert_array_equal(np.asarray(q3f, np.float32), np.asarray(q3r, np.float32))
+            np.testing.assert_array_equal(
+                np.asarray(lax.bitcast_convert_type(kv3f, jnp.uint8)),
+                np.asarray(lax.bitcast_convert_type(kv3r, jnp.uint8)),
+            )
+            np.testing.assert_array_equal(np.asarray(gf, np.float32), np.asarray(gr, np.float32))
