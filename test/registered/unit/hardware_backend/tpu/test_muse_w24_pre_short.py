@@ -33,6 +33,7 @@ class TestMuseW24PreShort(unittest.TestCase):
             (1536, "pallas_a1_ulysses_qkvg_async_a2a_c1536_q512_kv128_tb1536_ns8"),
             (2048, "pallas_a1_ulysses_qkvg_async_a2a_c2048_q512_kv128_tb2048_ns8"),
             (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q512_kv128_tb768_ns16"),
+            (4096, "pallas_a1_ulysses_qkvg_async_a2a_c4096_q512_kv128_tb2048_ns8"),
         ]
         for c_k, exp_name in expected_tp16:
             with self.subTest(tp=16, c_k=c_k):
@@ -220,6 +221,111 @@ class TestMuseW24PreShort(unittest.TestCase):
                 self.assertEqual(float(jnp.max(jnp.abs(q0.astype(jnp.float32) - q1.astype(jnp.float32)))), 0.0)
                 self.assertEqual(float(jnp.max(jnp.abs(g0.astype(jnp.float32) - g1.astype(jnp.float32)))), 0.0)
                 self.assertEqual(int(jnp.sum(kv0.view(jnp.uint8) != kv1.view(jnp.uint8))), 0)
+
+    def test_w24_1way_hkv1_single_f8code_and_ulysses_2blk_2048_parity(self):
+        """Race-detect CPU interpret 0-ULP parity for 1-way h_kv=1 single-_f8_code_u32 & 2-blk t_blk=2048 Ulysses."""
+        devs = jax.devices("cpu")
+        interp_ul = pltpu.InterpretParams(
+            dma_execution_mode="eager",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        orig_pallas_call = pl.pallas_call
+
+        def _interp_1way_pc(*args, **kwargs):
+            kwargs["interpret"] = True
+            return orig_pallas_call(*args, **kwargs)
+
+        def _interp_ul_pc(*args, **kwargs):
+            kwargs.setdefault("interpret", interp_ul)
+            return orig_pallas_call(*args, **kwargs)
+
+        # 1. pallas_a1_chunk_1way h_kv_local=1 rpa_layout={True, False} with unit and non-unit k_scale/v_scale
+        for rpa_layout in (True, False):
+            for k_sc, v_sc in ((1.0, 1.0), (0.5, 0.25)):
+                with self.subTest(oneway_rpa=rpa_layout, k_sc=k_sc, v_sc=v_sc):
+                    tp_deg, h_sub, k_dim, h_q, h_kv = 2, 128, 128, 4, 1
+                    n_dim = 2 * h_q * 64 + 2 * h_kv * 64
+                    k1, k2, k3 = jax.random.split(jax.random.PRNGKey(2491 + int(rpa_layout)), 3)
+                    x = (jax.random.normal(k1, (tp_deg, h_sub, k_dim), jnp.float32) * 0.4).astype(jnp.float8_e4m3fn)
+                    w = (jax.random.normal(k2, (k_dim, n_dim), jnp.float32) * 0.1).astype(jnp.float8_e4m3fn)
+                    wsc = jnp.ones((1, n_dim), jnp.float32) * 0.05
+                    ang = jax.random.uniform(k3, (tp_deg, h_sub, 128), jnp.float32) * 3.14
+                    cs, sn = jnp.cos(ang), jnp.sin(ang)
+
+                    def _ref(x_, w_, s_, c_, si_):
+                        return kernel_a1.pallas_a1_chunk_1way(
+                            x_, w_, s_, c_, si_, (jnp.empty((tp_deg, h_sub, h_q // 2, 2, 128) if rpa_layout else (tp_deg, h_sub, h_q * 64), jnp.bfloat16),
+                                                   jnp.empty((tp_deg, h_sub, h_q * 64), jnp.bfloat16),
+                                                   jnp.empty((tp_deg, h_sub, 4, 128) if rpa_layout else (tp_deg, h_sub, 2 * h_kv * 64), jnp.float8_e4m3fn)),
+                            t_shard=h_sub, row_off=0, h_q_local=h_q, h_kv_local=h_kv,
+                            rpa_layout=rpa_layout, mode="all", k_scale=k_sc, v_scale=v_sc, tm=128,
+                        )
+
+                    def _cand(x_, w_, s_, c_, si_):
+                        return kernel_a1.pallas_a1_chunk_1way(
+                            x_, w_, s_, c_, si_, None,
+                            t_shard=h_sub, row_off=0, h_q_local=h_q, h_kv_local=h_kv,
+                            rpa_layout=rpa_layout, mode="all", k_scale=k_sc, v_scale=v_sc, tm=128,
+                        )
+
+                    try:
+                        pl.pallas_call = _interp_1way_pc
+                        with mock.patch(
+                            "jax.experimental.pallas.tpu.roll",
+                            side_effect=lambda a, shift, axis: jnp.roll(a, shift=shift, axis=axis),
+                        ):
+                            q0, g0, kv0 = _ref(x, w, wsc, cs, sn)
+                            q1, g1, kv1 = _cand(x, w, wsc, cs, sn)
+                    finally:
+                        pl.pallas_call = orig_pallas_call
+
+                    self.assertEqual(float(jnp.max(jnp.abs(q0.astype(jnp.float32) - q1.astype(jnp.float32)))), 0.0)
+                    self.assertEqual(float(jnp.max(jnp.abs(g0.astype(jnp.float32) - g1.astype(jnp.float32)))), 0.0)
+                    self.assertEqual(int(jnp.sum(kv0.view(jnp.uint8) != kv1.view(jnp.uint8))), 0)
+
+        # 2. Multi-block t_blk=2048 (c_k=4096 -> num_blk=2, tm_eff=128) CPU interpret 0-ULP parity
+        tp_deg, c_k, h_q, h_kv, k_dim = 2, 4096, 2, 1, 128
+        mesh = Mesh(np.array(devs[:tp_deg]), ("model",))
+        q_size, kv_cols = h_q * 64, 2 * h_kv * 64
+        qkv_cols, n_dim = q_size + kv_cols, tp_deg * q_size
+        k1, k2, k3, k4 = jax.random.split(jax.random.PRNGKey(2499), 4)
+        x = (jax.random.normal(k1, (tp_deg * c_k, k_dim), jnp.float32) * 0.4).astype(jnp.float8_e4m3fn)
+        wq = (jax.random.normal(k2, (tp_deg, k_dim, qkv_cols), jnp.float32) * 0.1).astype(jnp.float8_e4m3fn)
+        wqs = jnp.ones((tp_deg, 1, qkv_cols), jnp.float32) * 0.05
+        wg = (jax.random.normal(k3, (k_dim, n_dim), jnp.float32) * 0.1).astype(jnp.float8_e4m3fn)
+        wgs = jnp.ones((1, n_dim), jnp.float32) * 0.05
+        ang = jax.random.uniform(k4, (tp_deg * c_k, 128), jnp.float32) * 3.14
+        cs, sn = jnp.cos(ang), jnp.sin(ang)
+        in_sp = (P("model", None), P(None, None, None), P(None, None, None), P(None, None), P(None, None), P("model", None), P("model", None))
+        out_sp = (P("model", None, None), P("model", None, None), P("model", None))
+
+        def _ref4k(x_, wq_, wqs_, wg_, wgs_, cs_, sn_):
+            q_loc, kv_loc = kernel_a1.pallas_a1_ulysses_qkv_local(
+                x_, wq_, wqs_, cs_, sn_, h_q_local=h_q, h_kv_local=h_kv
+            )
+            return (
+                lax.all_to_all(q_loc, "model", split_axis=0, concat_axis=0, tiled=False),
+                lax.all_to_all(kv_loc, "model", split_axis=0, concat_axis=0, tiled=False),
+                kernel_a1.pallas_ulysses_local_gate(x_, wg_, wgs_),
+            )
+
+        try:
+            pl.pallas_call = _interp_ul_pc
+            q0, kv0, g0 = jax.shard_map(
+                _ref4k, mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False,
+            )(x, wq, wqs, wg, wgs, cs, sn)
+            q1, kv1, g1 = jax.shard_map(
+                lambda x_, wq_, wqs_, wg_, wgs_, cs_, sn_: kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
+                    x_, wq_, wqs_, wg_, wgs_, cs_, sn_, h_q_local=h_q, h_kv_local=h_kv, tp_axis="model", max_q_slots=2,
+                ),
+                mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False,
+            )(x, wq, wqs, wg, wgs, cs, sn)
+        finally:
+            pl.pallas_call = orig_pallas_call
+        self.assertEqual(float(jnp.max(jnp.abs(q0.astype(jnp.float32) - q1.astype(jnp.float32)))), 0.0)
+        self.assertEqual(float(jnp.max(jnp.abs(g0.astype(jnp.float32) - g1.astype(jnp.float32)))), 0.0)
+        self.assertEqual(int(jnp.sum(kv0.view(jnp.uint8) != kv1.view(jnp.uint8))), 0)
 
 
 if __name__ == "__main__":
