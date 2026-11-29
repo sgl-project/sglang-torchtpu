@@ -54,16 +54,17 @@ def _lookup_local_vocab_rows_fast_16row(
     partial_emb_buf,
     slot_2d_buf,
     row_sems,
+    hit_smem,
     *,
     me,
     actual_rows: int,
     interpret_mode: bool = False,
 ) -> None:
-    """Fast 16-row HBM-DMA, owner-predicated vocab gather supporting ``v_shard % 2 == 0``.
+    """Fast compacted 16-row HBM-DMA vocab gather with a continuous 8-slot circular ring.
 
-    Uses 16-row HBM->VMEM DMAs (`pl.ds(br, 16)`, avoiding TPU7x 8-row bf16 HBM DMA stalls,
-    with `tail_len in {0, 2, 4, 6}`) into an 8-slot (`128 x H`) VMEM buffer, and skips
-    extraction completely for non-owned tokens via `lax.cond(in_r, ...)`.
+    Compacts local vocab hits ``(row_idx, local_id)`` into SMEM and keeps all 8 DMA
+    slots (``slot_2d_buf`` ``128 x H``) continuously saturated across the full batch
+    instead of draining every 16-row group, with ``tail_len in {0, 2, 4, 6}`` support.
     """
     from jax import lax
     from jax.experimental import pallas as pl
@@ -79,148 +80,145 @@ def _lookup_local_vocab_rows_fast_16row(
     col_w = 1024 if (hidden % 1024 == 0) else (512 if (hidden % 512 == 0) else _COL_STRIP)
     row_iota_16 = lax.broadcasted_iota(jnp.int32, (16, col_w), 0)
 
-    def _grp(g_idx, _):
-        g0 = pl.multiple_of(g_idx * 16, 16)
+    zero_r = 32 if (pad_rows % 32 == 0 and not interpret_mode) else 16
+    row_blk_z = jnp.zeros((zero_r, col_w), dtype=jnp.bfloat16)
+    for g0 in range(0, pad_rows, zero_r):
         for c0 in range(0, hidden, col_w):
-            partial_emb_buf[pl.ds(g0, 16), pl.ds(c0, col_w)] = jnp.zeros(
-                (16, col_w), dtype=jnp.bfloat16
+            partial_emb_buf[pl.ds(g0, zero_r), pl.ds(c0, col_w)] = row_blk_z
+
+    def _scan_step(r, cnt):
+        tid = input_ids_smem[r]
+        in_r = (tid >= v_start) & (tid < v_end)
+
+        def _push(c):
+            hit_smem[c * 2] = r
+            hit_smem[c * 2 + 1] = tid - v_start
+            return c + 1
+
+        return lax.cond(in_r, _push, lambda c: c, cnt)
+
+    hit_cnt = lax.fori_loop(0, actual_rows, _scan_step, jnp.int32(0))
+
+    def _issue_h(h_idx, kk: int):
+        lid = hit_smem[h_idx * 2 + 1]
+        if tail_len == 0:
+            br = pl.multiple_of(
+                jnp.minimum((lid >> jnp.int32(4)) << jnp.int32(4), jnp.int32(max_r0)),
+                8,
             )
+            pltpu.make_async_copy(
+                embed_hbm.at[pl.ds(br, 16), :],
+                slot_2d_buf.at[pl.ds(kk * 16, 16), :],
+                row_sems.at[kk],
+            ).start()
+        else:
+            in_tail = lid >= jnp.int32(tail_r0)
 
-        any_hit = jnp.bool_(False)
-        for k16 in range(16):
-            row_idx = g0 + k16
-            valid_k = row_idx < actual_rows
-            safe_idx = jnp.minimum(row_idx, actual_rows - 1)
-            tid = input_ids_smem[safe_idx]
-            any_hit = any_hit | (valid_k & (tid >= v_start) & (tid < v_end))
+            def _t():
+                if interpret_mode:
+                    for c0 in range(0, hidden, col_w):
+                        slot_2d_buf[
+                            pl.ds(kk * 16, 16), pl.ds(c0, col_w)
+                        ] = jnp.zeros((16, col_w), dtype=jnp.bfloat16)
+                pltpu.make_async_copy(
+                    embed_hbm.at[pl.ds(tail_r0, tail_len), :],
+                    slot_2d_buf.at[pl.ds(kk * 16, tail_len), :],
+                    row_sems.at[kk],
+                ).start()
 
-        def _issue_k(row_idx, kk: int):
-            valid_k = row_idx < actual_rows
-            safe_idx = jnp.minimum(row_idx, actual_rows - 1)
-            tid = input_ids_smem[safe_idx]
-            in_r = valid_k & (tid >= v_start) & (tid < v_end)
-            loc = jnp.where(in_r, tid - v_start, jnp.int32(0))
-            if tail_len == 0:
-                b_r0 = pl.multiple_of(
-                    jnp.minimum(
-                        (loc >> jnp.int32(4)) << jnp.int32(4), jnp.int32(max_r0)
-                    ),
+            def _b():
+                br = pl.multiple_of(
+                    jnp.minimum((lid >> jnp.int32(4)) << jnp.int32(4), jnp.int32(max_r0)),
                     8,
                 )
-                lax.cond(
-                    in_r,
-                    lambda br=b_r0, kk=kk: pltpu.make_async_copy(
-                        embed_hbm.at[pl.ds(br, 16), :],
-                        slot_2d_buf.at[pl.ds(kk * 16, 16), :],
-                        row_sems.at[kk],
-                    ).start(),
-                    lambda: None,
-                )
-            else:
+                pltpu.make_async_copy(
+                    embed_hbm.at[pl.ds(br, 16), :],
+                    slot_2d_buf.at[pl.ds(kk * 16, 16), :],
+                    row_sems.at[kk],
+                ).start()
 
-                def _issue(lid=loc, kk=kk):
-                    in_tail = lid >= jnp.int32(tail_r0)
+            lax.cond(in_tail, _t, _b)
 
-                    def _t():
-                        if interpret_mode:
-                            for c0 in range(0, hidden, col_w):
-                                slot_2d_buf[
-                                    pl.ds(kk * 16, 16), pl.ds(c0, col_w)
-                                ] = jnp.zeros((16, col_w), dtype=jnp.bfloat16)
-                        pltpu.make_async_copy(
-                            embed_hbm.at[pl.ds(tail_r0, tail_len), :],
-                            slot_2d_buf.at[pl.ds(kk * 16, tail_len), :],
-                            row_sems.at[kk],
-                        ).start()
+    def _extract_h(h_idx, kk: int):
+        dst_r = hit_smem[h_idx * 2]
+        lid = hit_smem[h_idx * 2 + 1]
+        if tail_len == 0:
+            pltpu.make_async_copy(
+                slot_2d_buf.at[pl.ds(kk * 16, 16), :],
+                slot_2d_buf.at[pl.ds(kk * 16, 16), :],
+                row_sems.at[kk],
+            ).wait()
+            eff_r0 = jnp.minimum(
+                (lid >> jnp.int32(4)) << jnp.int32(4), jnp.int32(max_r0)
+            )
+        else:
+            in_tail = lid >= jnp.int32(tail_r0)
+            lax.cond(
+                in_tail,
+                lambda: pltpu.make_async_copy(
+                    slot_2d_buf.at[pl.ds(kk * 16, tail_len), :],
+                    slot_2d_buf.at[pl.ds(kk * 16, tail_len), :],
+                    row_sems.at[kk],
+                ).wait(),
+                lambda: pltpu.make_async_copy(
+                    slot_2d_buf.at[pl.ds(kk * 16, 16), :],
+                    slot_2d_buf.at[pl.ds(kk * 16, 16), :],
+                    row_sems.at[kk],
+                ).wait(),
+            )
+            eff_r0 = jnp.where(
+                in_tail,
+                jnp.int32(tail_r0),
+                jnp.minimum(
+                    (lid >> jnp.int32(4)) << jnp.int32(4), jnp.int32(max_r0)
+                ),
+            )
+        sub_r = lid - eff_r0
+        g0 = (
+            0
+            if pad_rows == 16
+            else pl.multiple_of((dst_r >> jnp.int32(4)) << jnp.int32(4), 16)
+        )
+        dst_mask = row_iota_16 == (dst_r & jnp.int32(15))
+        src_mask = row_iota_16 == sub_r
+        z_bf16 = jnp.bfloat16(0.0)
+        for c0 in range(0, hidden, col_w):
+            c_sl = pl.ds(c0, col_w)
+            blk = slot_2d_buf[pl.ds(kk * 16, 16), c_sl]
+            row_b = jnp.broadcast_to(
+                jnp.sum(jnp.where(src_mask, blk, z_bf16), axis=0, keepdims=True),
+                (16, col_w),
+            )
+            cur = partial_emb_buf[pl.ds(g0, 16), c_sl]
+            partial_emb_buf[pl.ds(g0, 16), c_sl] = jnp.where(dst_mask, row_b, cur)
 
-                    def _b():
-                        br = pl.multiple_of(
-                            jnp.minimum(
-                                (lid >> jnp.int32(4)) << jnp.int32(4),
-                                jnp.int32(max_r0),
-                            ),
-                            8,
-                        )
-                        pltpu.make_async_copy(
-                            embed_hbm.at[pl.ds(br, 16), :],
-                            slot_2d_buf.at[pl.ds(kk * 16, 16), :],
-                            row_sems.at[kk],
-                        ).start()
+    def _run_hits():
+        for k in range(8):
+            lax.cond(
+                jnp.int32(k) < hit_cnt,
+                lambda kk=k: _issue_h(jnp.int32(kk), kk),
+                lambda: None,
+            )
 
-                    lax.cond(in_tail, _t, _b)
+        def _wave(base):
+            for k in range(8):
+                h = base + jnp.int32(k)
 
-                lax.cond(in_r, _issue, lambda: None)
-
-        def _wait_extract_k(row_idx, kk: int, dst_row: int):
-            valid_k = row_idx < actual_rows
-            safe_idx = jnp.minimum(row_idx, actual_rows - 1)
-            tid = input_ids_smem[safe_idx]
-            in_r = valid_k & (tid >= v_start) & (tid < v_end)
-            loc = jnp.where(in_r, tid - v_start, jnp.int32(0))
-
-            def _extract_k(lid=loc, kk=kk, dst_row=dst_row):
-                if tail_len == 0:
-                    pltpu.make_async_copy(
-                        slot_2d_buf.at[pl.ds(kk * 16, 16), :],
-                        slot_2d_buf.at[pl.ds(kk * 16, 16), :],
-                        row_sems.at[kk],
-                    ).wait()
-                    eff_r0 = jnp.minimum(
-                        (lid >> jnp.int32(4)) << jnp.int32(4), jnp.int32(max_r0)
-                    )
-                    sub_r = lid - eff_r0
-                else:
-                    in_tail = lid >= jnp.int32(tail_r0)
+                def _do_k(h=h, kk=k):
+                    _extract_h(h, kk)
+                    nxt = h + jnp.int32(8)
                     lax.cond(
-                        in_tail,
-                        lambda: pltpu.make_async_copy(
-                            slot_2d_buf.at[pl.ds(kk * 16, tail_len), :],
-                            slot_2d_buf.at[pl.ds(kk * 16, tail_len), :],
-                            row_sems.at[kk],
-                        ).wait(),
-                        lambda: pltpu.make_async_copy(
-                            slot_2d_buf.at[pl.ds(kk * 16, 16), :],
-                            slot_2d_buf.at[pl.ds(kk * 16, 16), :],
-                            row_sems.at[kk],
-                        ).wait(),
-                    )
-                    eff_r0 = jnp.where(
-                        in_tail,
-                        jnp.int32(tail_r0),
-                        jnp.minimum(
-                            (lid >> jnp.int32(4)) << jnp.int32(4), jnp.int32(max_r0)
-                        ),
-                    )
-                    sub_r = lid - eff_r0
-                dst_mask = row_iota_16 == jnp.int32(dst_row)
-                src_mask = row_iota_16 == sub_r
-                for c0 in range(0, hidden, col_w):
-                    c_sl = pl.ds(c0, col_w)
-                    blk = slot_2d_buf[pl.ds(kk * 16, 16), c_sl].astype(jnp.float32)
-                    row_b = jnp.broadcast_to(
-                        jnp.sum(jnp.where(src_mask, blk, 0.0), axis=0, keepdims=True),
-                        (16, col_w),
-                    ).astype(jnp.bfloat16)
-                    cur = partial_emb_buf[pl.ds(g0, 16), c_sl]
-                    partial_emb_buf[pl.ds(g0, 16), c_sl] = jnp.where(
-                        dst_mask, row_b, cur
+                        nxt < hit_cnt,
+                        lambda nh=nxt, kk=kk: _issue_h(nh, kk),
+                        lambda: None,
                     )
 
-            lax.cond(in_r, _extract_k, lambda: None)
+                lax.cond(h < hit_cnt, _do_k, lambda: None)
+            return base + jnp.int32(8)
 
-        def _run_grp():
-            for k in range(8):
-                _issue_k(g0 + k, k)
-            for k in range(8):
-                _wait_extract_k(g0 + k, k, k)
-                _issue_k(g0 + 8 + k, k)
-            for k in range(8):
-                _wait_extract_k(g0 + 8 + k, k, 8 + k)
+        lax.while_loop(lambda base: base < hit_cnt, _wave, jnp.int32(0))
 
-        lax.cond(any_hit, _run_grp, lambda: None)
-        return jnp.int32(0)
-
-    lax.fori_loop(0, pad_rows // 16, _grp, jnp.int32(0))
+    lax.cond(hit_cnt > jnp.int32(0), _run_hits, lambda: None)
 
 
 def _run_l0_qkv_epi_gate_rpad_body(
@@ -559,6 +557,7 @@ def _embed_l0_rpad_chip_sharded_kernel(
             my_pair_bf16,
             mate_pair_bf16,
             emb_3d_buf,
+            hit_smem,
         ) = s1_refs
         _lookup_local_vocab_rows_fast_16row(
             input_ids_smem,
@@ -566,6 +565,7 @@ def _embed_l0_rpad_chip_sharded_kernel(
             partial_emb_buf,
             slot_2d_buf,
             row_sems,
+            hit_smem,
             me=me,
             actual_rows=rows,
             interpret_mode=interpret_mode,
@@ -1080,6 +1080,7 @@ def _embed_l0_rpad_replicated_b16_kernel(
     w_gate_sem = next(it)
     rpad_bkv_sems = next(it)
     rpad_cache_write_sem = None if rpa_skip_kv_write else next(it)
+    hit_smem = next(it)
 
     actual_rows = out_stream_hbm.shape[0]
     pad_rows, hidden = partial_emb_buf.shape
@@ -1095,6 +1096,7 @@ def _embed_l0_rpad_replicated_b16_kernel(
         partial_emb_buf,
         slot_2d_buf,
         row_sems,
+        hit_smem,
         me=me,
         actual_rows=actual_rows,
         interpret_mode=interpret_mode,
@@ -1595,6 +1597,7 @@ def embed_l0_rpad_chip_sharded_jax(
             else ((n_chips, 8, hidden) if r_pair == 8 else (8, 128)),
             jnp.bfloat16,
         ),  # emb_3d_buf
+        smem((rows * 2,), jnp.int32),  # hit_smem
     )
     scope2_shapes = (
         vmem((n_chips, 8, half_h) if r_pair == 8 else (8, 128), jnp.bfloat16),  # ag_3d_buf
@@ -1812,6 +1815,7 @@ def embed_l0_rpad_replicated_b16_jax(
         sem((1,)),  # w_gate_sem
         sem((cfg_rpa.num_slots,)),  # rpad_bkv_sems
         *([] if skip_kv_write else [sem((1,))]),  # rpad_cache_write_sem
+        smem((pad_rows * 2,), jnp.int32),  # hit_smem
     ]
 
     kernel_fn = functools.partial(
