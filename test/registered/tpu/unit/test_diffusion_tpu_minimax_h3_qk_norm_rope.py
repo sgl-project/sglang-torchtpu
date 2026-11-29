@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MiniMax-H3 fused QK RMSNorm + RoPE on TPU (minimax_h3_qk_norm_rope).
+"""MiniMax-H3 fused QK RMSNorm + RoPE on TPU (minimax_h3.kernels.qk_norm_rope).
 
 The kernel is checked against a float32 CPU reference of the CUDA fused
 kernel's numerics (RMSNorm in float32 rounded to bf16, then the half-split

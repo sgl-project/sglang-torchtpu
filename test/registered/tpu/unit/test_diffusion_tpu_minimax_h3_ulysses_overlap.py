@@ -1,4 +1,4 @@
-"""MiniMax-H3 Ulysses head-group pipeline on TPU (minimax_h3_ulysses_overlap).
+"""MiniMax-H3 Ulysses head-group pipeline on TPU (minimax_h3.ulysses_overlap).
 
 The pipeline is meant to change only the schedule and data movement of the
 attention core, so its kernels are checked bit for bit against the paths they

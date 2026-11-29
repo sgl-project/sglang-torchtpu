@@ -298,19 +298,22 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   (`SGLANG_DIFFUSION_PLATFORM_OVERRIDE=tpu`) keeps the default and still hangs
   with CFG-parallel and Ulysses on the two-stage pipeline.
 - Runtime patches applied at worker init (`multimodal_gen/worker.py`), each with
-  the debt header: `rope.py` (RoPE without stride-2 lane access) and
-  `minimax_h3.py` (MiniMax-H3 packed sequences padded to a multiple of 512
-  rows, only the 50 DiT blocks compiled, the breakable-CUDA-graph break point
-  skipped, regionally compiled blocks marked spmd-safe, the embedding built
-  with shapes that do not move with the prompt length) and
-  `minimax_h3_qk_norm_rope.py` (MiniMax-H3 QK RMSNorm + partial RoPE as one
-  Pallas kernel on eligible TPU calls) and `minimax_h3_ulysses_overlap.py`
-  (MiniMax-H3's two Ulysses all-to-alls per block pipelined per head group
-  behind attention, with QK-norm + RoPE writing the exchange buffers; on when
-  the worker set the async all-to-all libtpu flags, which it does only for an
-  H3 pipeline with Ulysses > 1 and no ring); worker init also
-  registers srt's ATen fallbacks (`patches._register_aten_fallbacks`, e.g.
-  `logaddexp`).
+  the debt header: `rope.py` (RoPE without stride-2 lane access) and the
+  MiniMax-H3 package `minimax_h3/`:
+  - `patches.py`: packed sequences padded to a multiple of 512 rows, only the
+    50 DiT blocks compiled, the breakable-CUDA-graph break point skipped,
+    regionally compiled blocks marked spmd-safe, the embedding built with
+    shapes that do not move with the prompt length;
+  - `kernels/qk_norm_rope.py`: QK RMSNorm + partial RoPE as one Pallas kernel
+    on eligible TPU calls;
+  - `ulysses_overlap.py`: the two Ulysses all-to-alls per block pipelined per
+    head group behind attention, with `kernels/ulysses_pack.py` writing
+    QK-norm + RoPE into the exchange buffers; on when the worker set the async
+    all-to-all libtpu flags, which it does only for an H3 pipeline with
+    Ulysses > 1 and no ring.
+
+  Worker init also registers srt's ATen fallbacks
+  (`sglang_tpu.patches._register_aten_fallbacks`, e.g. `logaddexp`).
 
 Gates that take the OOT arm, with the same outcome as the built-in platform:
 
