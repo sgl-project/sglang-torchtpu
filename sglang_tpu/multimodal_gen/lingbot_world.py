@@ -10,9 +10,9 @@ Runtime patch, tracked debt:
   under ``--regional-compile`` the stock blocks compile 4 or 5 new graphs a
   chunk, up to the recompile limit. Per chunk the stock path also builds the
   Ulysses shard's RoPE tables on the device (int64 position math, float64
-  tables, a ``tolist()`` read per axis), finds each DMD sigma with an int64
-  ``argmin`` on the device (torch_tpu eager aborts int64 reductions such as
-  ``mask.sum()``: "Unsupported conversion from vmreg/vreg to U64"), builds the
+  tables), finds each DMD sigma with an int64 ``argmin`` on the device
+  (torch_tpu eager aborts int64 reductions such as ``mask.sum()``:
+  "Unsupported conversion from vmreg/vreg to U64"), builds the
   Plucker camera condition from float64 poses on the device with a host read
   of ``max_norm > 0``, and draws the DMD re-noise in bfloat16, where
   torch_tpu's generator has 128 distinct values.

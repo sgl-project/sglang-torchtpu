@@ -359,9 +359,12 @@ class TestRegionalCompile(_TestBase):
 
             def run(*args):
                 # torch_tpu guards each input's storage offset, dynamo every
-                # stride: (offset, standard strides) on every call.
+                # stride: (offset, standard strides) on every call. Parameters
+                # keep their load-time layout (the QKV rows share one buffer).
                 for t in args:
-                    if isinstance(t, torch.Tensor):
+                    if isinstance(t, torch.Tensor) and not isinstance(
+                        t, torch.nn.Parameter
+                    ):
                         standard = torch.empty(t.shape).stride()
                         self.layouts.add((t.storage_offset(), t.stride() == standard))
                 return gm.forward(*args)
@@ -420,12 +423,10 @@ class TestHostRope(_TestBase):
             for a, e in zip(actual, expected):
                 self.assertEqual((a.dtype, a.storage_offset()), (torch.float32, 0))
                 self.assertTrue(a.is_contiguous() and torch.equal(a, e))
-        # The stock tables read each axis back with tolist(), which a meta
-        # tensor cannot; the host tables move to the device.
-        with self.assertRaisesRegex(NotImplementedError, "copy out of meta"):
-            rope(*args, META)
-        with _installed(("meta",)):
+        # The host tables move to the device; no op runs on it.
+        with _installed(("meta",)), _DeviceOps() as ops:
             cos, sin = rope(*args, META)
+        self.assertEqual(ops.ops, set())
         self.assertEqual(
             (cos.device, sin.dtype, sin.shape), (META, torch.float32, e.shape)
         )

@@ -10,6 +10,7 @@ reserved as the dummy-write sink for padded tokens.
 
 from __future__ import annotations
 
+import functools
 import inspect
 import logging
 import math
@@ -264,7 +265,7 @@ def _resolve_draft_attention_info(kvc, draft_mc):
     draft_dtype_str, draft_dtype = configure_kv_cache_dtype(
         server_args_kv_cache_dtype=get_model().kv_cache_dtype,
         speculative_draft_kv_cache_dtype=get_spec().speculative_draft_kv_cache_dtype,
-        model=None,
+        quant_config=None,
         model_dtype=model_dtype,
         is_draft_worker=True,
         is_dflash=spec_algo.is_dflash_family(),
@@ -383,11 +384,6 @@ def _unsupported_reason(kvc) -> Optional[str]:
         ),
         (dflash_reason is not None, dflash_reason or ""),
         (
-            not spec_algo.is_none()
-            and (memory.enable_hierarchical_cache or disagg_mode != "null"),
-            "does not yet support speculative draft KV caches with HiCache or PD disaggregation.",
-        ),
-        (
             draft_mc is not None
             and not (
                 isinstance(draft_pool_cls, type)
@@ -408,6 +404,17 @@ def _unsupported_reason(kvc) -> Optional[str]:
             mixed_draft_layers,
             "does not support speculative draft models that mix full and "
             "sliding-window attention layers.",
+        ),
+        (
+            _is_supported_eagle_spec(spec_algo)
+            and bool(getattr(get_spec(), "enable_multi_layer_eagle", False))
+            and int(getattr(get_spec(), "speculative_num_steps", 0) or 0) > 1
+            and (
+                memory.enable_hierarchical_cache
+                or getattr(disagg, "disaggregation_decode_retraction_backup", None)
+                == "host_pool"
+            ),
+            "does not support multi-runner MTP draft KV offload with HiCache.",
         ),
         (
             draft_mc is not None
@@ -457,8 +464,9 @@ def _unsupported_reason(kvc) -> Optional[str]:
             "does not support --disaggregation-decode-retraction-backup host_pool.",
         ),
         (
-            getattr(disagg, "disaggregation_decode_host_receive_threshold", 0.0) > 0,
-            "does not support --disaggregation-decode-host-receive-threshold > 0.",
+            # Upstream inverted the knob: 1 disables host receive, < 1 enables it.
+            getattr(disagg, "disaggregation_decode_host_receive_threshold", 1.0) < 1,
+            "does not support --disaggregation-decode-host-receive-threshold < 1.",
         ),
         (
             disagg_mode != "null" and tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get(),
@@ -558,6 +566,7 @@ class TpuUnifiedSWAKVPool(BaseSWAKVPool):
     """Unified Hybrid Full/SWA KV pool backed by ``G = full.num_layers`` shared 5D buffers."""
 
     AttnSpec = AttnLayerSpec
+    supports_packed_hicache_draft = False
 
     def __init__(
         self,
@@ -639,6 +648,7 @@ class TpuUnifiedSWAKVPool(BaseSWAKVPool):
             self._swa_layer_group[gid] = j // G
 
         self.full_to_swa_index_mapping: Optional[torch.Tensor] = None
+        self._draft_swa_sidecar: Optional[_DraftSwaSidecar] = None
         k_size, v_size = self.get_kv_size_bytes()
         self.mem_usage = (k_size + v_size) / GB
         logger.info(
@@ -649,6 +659,10 @@ class TpuUnifiedSWAKVPool(BaseSWAKVPool):
             G,
             self.layout.num_swa_groups,
         )
+
+    @property
+    def draft_swa_sidecar(self) -> Optional[_DraftSwaSidecar]:
+        return self._draft_swa_sidecar
 
     def _buffer_idx(self, layer_id: int) -> int:
         idx, is_swa = self.layers_mapping[layer_id]
@@ -859,6 +873,17 @@ class _DraftSwaSidecar:
         if valid.numel() > 0:
             self.allocator._release_page_ids(valid)
 
+    def translate_pages(self, target_swa_pages: torch.Tensor) -> torch.Tensor:
+        pages = target_swa_pages.to(device="cpu", dtype=torch.int64)
+        return torch.where(
+            pages > 0,
+            self.target_to_draft_page[pages.clamp(min=0)],
+            torch.zeros_like(pages),
+        )
+
+    def translate_page_list(self, pages: List[int]) -> List[int]:
+        return self.translate_pages(torch.as_tensor(pages, dtype=torch.int64)).tolist()
+
     def translate_slots(self, target_swa_slots: torch.Tensor) -> torch.Tensor:
         slots = target_swa_slots.to(device="cpu", dtype=torch.int64)
         pages = self.target_to_draft_page[slots.clamp(min=0) // self.page_size]
@@ -1009,6 +1034,176 @@ class _SharedPagesAllocator(TpuPagedTokenToKVPoolAllocator):
         self.allocated_pages = 0
 
 
+@functools.cache
+def _shared_swa_prefill_budget_cls() -> type:
+    """FULL+SWA prefill budget over one shared byte pool.
+
+    Upstream dropped ``SharedSWAPrefillBudget`` for the chain budget, which
+    needs the unified chain allocator; this keeps the joint FULL/SWA admission
+    the TPU unified allocator answers through ``can_reserve``.
+    """
+    from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+    from sglang.srt.mem_cache.prefill_budget import SWAPrefillBudget
+
+    class SharedSWAPrefillBudget(SWAPrefillBudget):
+        """FULL and SWA reservations compete for the same physical byte budget."""
+
+        def __init__(self, *args, num_mixed_decode_tokens=0, **kwargs):
+            super().__init__(
+                *args, num_mixed_decode_tokens=num_mixed_decode_tokens, **kwargs
+            )
+            self.swa_offset = num_mixed_decode_tokens
+            self.additive_chunk = False
+
+        def _fits(self, full_tokens, swa_tokens, *, empty_pool=False):
+            return self.allocator.can_reserve(
+                full_tokens + (0 if empty_pool else self.total_offset),
+                swa_tokens + (0 if empty_pool else self.swa_offset),
+                full_evictable_tokens=0
+                if empty_pool
+                else self.tree_cache.full_evictable_size(),
+                swa_evictable_tokens=0 if empty_pool else self._window_evictable(),
+                empty_pool=empty_pool,
+                require_token_slack=empty_pool,
+            )
+
+        def prepare_load_back(
+            self,
+            *,
+            full_tokens: int,
+            extend_input_len: int,
+            max_new_tokens: int,
+            chunk_limit: int | None,
+            window_host_hit_lengths=None,
+            state_slots: int = 0,
+            request_rows: int = 0,
+        ) -> bool:
+            # H2D pins both bands. Realize the selected joint budget while their
+            # holes can still be compacted, including pending prefill/decode demand.
+            full_tokens = int(self.ceil_paged_tokens(full_tokens + self.total_offset))
+            swa_tokens = int(
+                self.ceil_paged_tokens(
+                    self.swa_tokens(
+                        extend_input_len,
+                        max_new_tokens,
+                        chunk_limit=chunk_limit,
+                        window_host_hit_lengths=window_host_hit_lengths,
+                    )
+                    + self.swa_offset
+                )
+            )
+            return (
+                self.allocator.reclaim_for_prealloc(
+                    self.tree_cache,
+                    KVDemand(
+                        full_tokens=full_tokens,
+                        window_tokens={BaseSWAKVPool.WINDOW_SUB_POOL: swa_tokens},
+                    ),
+                )
+                is None
+            )
+
+        def _joint_chunk_cap(
+            self, *, max_chunk_tokens, chunk_limit, window_host_hit_lengths=None
+        ):
+            lo, hi = 0, max(0, max_chunk_tokens) // self.page_size
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                tokens = mid * self.page_size
+                if self._fits(
+                    tokens + self.page_size,
+                    self.swa_tokens(
+                        tokens,
+                        0,
+                        chunk_limit=chunk_limit,
+                        window_host_hit_lengths=window_host_hit_lengths,
+                    ),
+                ):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return lo * self.page_size
+
+        def check_prefill(
+            self,
+            *,
+            extend_input_len: int,
+            total_tokens: int,
+            max_new_tokens: int,
+            input_tokens: int,
+            chunk_limit: int | None,
+            window_host_hit_lengths=None,
+            **_,
+        ) -> tuple[bool, int | None]:
+            needed = self.swa_tokens(
+                extend_input_len,
+                max_new_tokens,
+                chunk_limit=chunk_limit,
+                window_host_hit_lengths=window_host_hit_lengths,
+            )
+            if self._fits(total_tokens, needed):
+                return True, chunk_limit
+            if chunk_limit is None or self._fits(
+                input_tokens + max_new_tokens + self.page_size,
+                self.swa_tokens(input_tokens, max_new_tokens, chunk_limit=chunk_limit),
+                empty_pool=True,
+            ):
+                return False, None
+            cap = self._joint_chunk_cap(
+                max_chunk_tokens=min(chunk_limit, max(0, extend_input_len - 1)),
+                chunk_limit=chunk_limit,
+                window_host_hit_lengths=window_host_hit_lengths,
+            )
+            return (True, min(chunk_limit, cap)) if cap > 0 else (False, None)
+
+        def has_capacity(self) -> bool:
+            return self._fits(0, 0)
+
+        def available_chunk_tokens(self, chunk_limit: int) -> int | None:
+            return chunk_limit if chunk_limit > 0 else None
+
+        def fit_chunk(
+            self,
+            req,
+            *,
+            extend_input_len: int,
+            max_new_tokens: int,
+            chunk_limit: int,
+            **_,
+        ) -> int | None:
+            candidate = min(extend_input_len, chunk_limit)
+            finishes = candidate >= extend_input_len
+            headroom = max_new_tokens if finishes else 0
+            if self._fits(
+                candidate + headroom + self.page_size,
+                self.swa_tokens(candidate, headroom, chunk_limit=chunk_limit),
+            ):
+                return chunk_limit
+            cap = self._joint_chunk_cap(
+                max_chunk_tokens=max(0, candidate - 1) if finishes else candidate,
+                chunk_limit=chunk_limit,
+            )
+            return min(chunk_limit, cap) if cap > 0 else None
+
+        def can_allocate_prefill(
+            self,
+            *,
+            paged_input: int,
+            extend_input_len: int,
+            max_new_tokens: int,
+            chunk_limit: int | None,
+            **_,
+        ) -> bool:
+            return self._fits(
+                extend_input_len + max_new_tokens + self.page_size,
+                self.swa_tokens(
+                    extend_input_len, max_new_tokens, chunk_limit=chunk_limit
+                ),
+            )
+
+    return SharedSWAPrefillBudget
+
+
 class TpuUnifiedSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
     """Logical-to-Physical Unified KV allocator for Full + SWA attention on TPU."""
 
@@ -1142,9 +1337,7 @@ class TpuUnifiedSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         )
 
     def create_prefill_budget(self, tree_cache, *, num_mixed_decode_tokens=0):
-        from sglang.srt.mem_cache.prefill_budget import SharedSWAPrefillBudget
-
-        return SharedSWAPrefillBudget(
+        return _shared_swa_prefill_budget_cls()(
             self, tree_cache, num_mixed_decode_tokens=num_mixed_decode_tokens
         )
 
@@ -1162,38 +1355,38 @@ class TpuUnifiedSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
             <= self._free_page_count()
         )
 
-    def prealloc_fits_assumes_reclaim(self) -> bool:
-        """Whether ``prealloc_fits`` already accounts for evictable RadixCache pages via ``can_reserve``."""
-        return True
+    def _demand_tokens(self, demand) -> Tuple[int, int]:
+        """(full, swa) tokens of an upstream ``KVDemand``."""
+        demand = demand.completed(self.window_pool_names())
+        return demand.full_tokens, demand.window_tokens[BaseSWAKVPool.WINDOW_SUB_POOL]
 
-    def prealloc_ceiling_fits(
-        self, full_tokens: int | float, swa_tokens: int | float
-    ) -> bool:
-        """Return True if a request needing ``(full_tokens, swa_tokens)`` can ever fit in an empty pool."""
+    def prealloc_ceiling_fits(self, demand) -> bool:
+        """Return True if ``demand``'s (full, swa) tokens can ever fit in an empty pool."""
+        full_tokens, swa_tokens = self._demand_tokens(demand)
         return self.can_reserve(
             full_tokens, swa_tokens, empty_pool=True, require_token_slack=True
         )
 
     def prealloc_fits(
         self,
-        tree_cache,
-        full_tokens: int,
-        swa_tokens: int,
+        demand,
         *,
+        evictable,
         full_budget_tokens: int,
-        swa_budget_tokens: int | None = None,
+        window_budget_tokens=None,
     ) -> bool:
         """Price Full and SWA preallocation together against the shared page store."""
+        full_tokens, swa_tokens = self._demand_tokens(demand)
+        swa_budget_tokens = (window_budget_tokens or {}).get(
+            BaseSWAKVPool.WINDOW_SUB_POOL
+        )
         if full_tokens > full_budget_tokens or (
             swa_budget_tokens is not None and swa_tokens > swa_budget_tokens
         ):
             return False
-        full_evictable_tokens = (
-            0 if tree_cache is None else tree_cache.full_evictable_size()
-        )
-        swa_evictable_tokens = (
-            0 if tree_cache is None else tree_cache.swa_evictable_size()
-        )
+        owner, _, _ = self.sub_pool_roles()
+        full_evictable_tokens = evictable.get(owner, 0)
+        swa_evictable_tokens = evictable.get(BaseSWAKVPool.WINDOW_SUB_POOL, 0)
         full_tokens += max(
             0, self.full_available_size() + full_evictable_tokens - full_budget_tokens
         )
@@ -1208,6 +1401,13 @@ class TpuUnifiedSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
             full_evictable_tokens=full_evictable_tokens,
             swa_evictable_tokens=swa_evictable_tokens,
         )
+
+    def admit_preallocation(self, tree_cache, admission, take, **budgets) -> bool:
+        # prealloc_fits credits evictable pages (can_reserve), so the rows the
+        # take needs must be reclaimed before they are handed out.
+        if not self.prealloc_fits(admission, **budgets):
+            return False
+        return self.reclaim_for_prealloc(tree_cache, take) is None
 
     def _validate_draft_swa_window(self, draft_kvc) -> None:
         layer_info = getattr(draft_kvc, "layer_info", None)
@@ -1254,6 +1454,12 @@ class TpuUnifiedSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         draft_swa_pages = _compute_draft_swa_pages(
             full_tokens // self.page_size,
             num_swa_groups=self._swa_groups,
+            page_size=self.page_size,
+            sliding_window_size=(
+                self._target_sliding_window_size
+                if self._target_sliding_window_size is not None
+                else self._target_cfg_sliding_window
+            ),
         )
         swa_tokens = min(full_tokens, draft_swa_pages * self.page_size)
         return full_tokens, full_tokens, swa_tokens
@@ -1281,6 +1487,7 @@ class TpuUnifiedSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
                 kvcache=getattr(draft_pool, "swa_kv_pool", None),
                 need_sort=self.need_sort,
             )
+            self._kvcache._draft_swa_sidecar = self._draft_swa_sidecar
             self.swa_attn_allocator._sidecar = self._draft_swa_sidecar
             if self.kv_free_fence is not None:
                 self.kv_free_fence.attach(self._draft_swa_sidecar.allocator)
@@ -1401,7 +1608,9 @@ class TpuUnifiedSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         token_capacity: int,
         sliding_window_size: int | None,
         chunk_size: int | None,
+        **_,
     ) -> int | None:
+        # The window retirement inputs upstream added are not modeled here.
         del token_capacity
         from sglang.srt.mem_cache.prefill_budget import estimate_swa_kv_tokens
 
@@ -1444,10 +1653,15 @@ class TpuUnifiedSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         lru = getattr(tree_core, "lru_lists", {}).get(ComponentType.SWA)
         if swa_comp is None or lru is None:
             evict_fn = getattr(tree_cache, "evict", None) or tree_cache.evict_for_alloc
-            evict_fn(EvictParams(num_tokens=0, swa_num_tokens=sc_short * ps))
+            evict_fn(
+                EvictParams(
+                    num_tokens=0,
+                    window_num_tokens={BaseSWAKVPool.WINDOW_SUB_POOL: sc_short * ps},
+                )
+            )
             return
 
-        enabled = tree_core.enable_session_radix_cache
+        enabled = tree_core.session_orders_device
         orig_next = swa_comp._evict_device_next_node
 
         def _owns_sidecar_pages(swa_indices: torch.Tensor) -> bool:
@@ -1457,7 +1671,7 @@ class TpuUnifiedSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
             target_pages = sample.to(device="cpu", dtype=torch.int64).clamp(min=0) // ps
             return bool(torch.any(sidecar.target_to_draft_page[target_pages] > 0))
 
-        def _filtered_next(tracker, device_frees, host_frees):
+        def _filtered_next(tracker, device_frees, host_frees, cache_actions):
             if sidecar.allocator.available_size() // ps >= need_s:
                 return None
             cur = swa_comp._evict_device_cursor
@@ -1471,11 +1685,16 @@ class TpuUnifiedSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
             swa_comp._evict_device_cursor = cur
             if cur is None:
                 return None
-            return orig_next(tracker, device_frees, host_frees)
+            return orig_next(tracker, device_frees, host_frees, cache_actions)
 
         swa_comp._evict_device_next_node = _filtered_next
         try:
-            tree_cache.evict(EvictParams(num_tokens=0, swa_num_tokens=sys.maxsize))
+            tree_cache.evict(
+                EvictParams(
+                    num_tokens=0,
+                    window_num_tokens={BaseSWAKVPool.WINDOW_SUB_POOL: sys.maxsize},
+                )
+            )
         finally:
             swa_comp._evict_device_next_node = orig_next
 
@@ -1495,22 +1714,33 @@ class TpuUnifiedSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         needed_pages = self._page_ids_needed(need_f, need_s)
         short = needed_pages - self._free_page_count()
         if short > 0:
-            tree_cache.evict_for_alloc(
-                EvictParams(num_tokens=short * ps, swa_num_tokens=0)
+            internal_swa = _internal_swa_tail_tokens(
+                tree_cache, _cdiv(short, self._swa_groups) * ps
             )
-        short = needed_pages - self._free_page_count()
+            if internal_swa > 0:
+                tree_cache.evict(
+                    EvictParams(
+                        window_num_tokens={BaseSWAKVPool.WINDOW_SUB_POOL: internal_swa}
+                    )
+                )
+                short = needed_pages - self._free_page_count()
         if short > 0:
-            tree_cache.evict_for_alloc(
+            tree_cache.evict(EvictParams(num_tokens=short * ps))
+            short = needed_pages - self._free_page_count()
+        if short > 0:
+            tree_cache.evict(
                 EvictParams(
                     num_tokens=0,
-                    swa_num_tokens=_cdiv(short, self._swa_groups) * ps,
+                    window_num_tokens={
+                        BaseSWAKVPool.WINDOW_SUB_POOL: _cdiv(short, self._swa_groups)
+                        * ps
+                    },
                 )
             )
         return self.new_pages_available(need_f, need_s)
 
-    def reclaim_for_prealloc(
-        self, tree_cache, full_tokens: int, swa_tokens: int
-    ) -> str | None:
+    def reclaim_for_prealloc(self, tree_cache, demand) -> str | None:
+        full_tokens, swa_tokens = self._demand_tokens(demand)
         ready = self.evict_to_free_tokens(
             tree_cache, full_tokens, swa_num_tokens=swa_tokens
         )
@@ -1601,20 +1831,77 @@ def resolve_unified_draft_kv_pricing(kvc) -> DraftKVPricing:
     return DraftKVPricing(full_per_token=total_layers * full_bpt)
 
 
+_DRAFT_SWA_HICACHE_WINDOW_MULT = 4.0
+_DRAFT_SWA_HICACHE_CHUNK_MULT = 2
+
+
+def _draft_swa_runtime_budget() -> Tuple[bool, int, int, int, float]:
+    """Return ``(enable_hicache, per_worker_mrr, spec_draft_tokens, chunked_prefill_size, window_mult)``."""
+    from sglang_tpu.compilation.compiled_forward_shim import DEFAULT_TPU_COMPILE_MAX_BS
+
+    raw_mult = tpu_envs.SGLANG_TPU_SPEC_DRAFT_SWA_WINDOW_MULTIPLIER.get()
+    window_mult = (
+        _DRAFT_SWA_HICACHE_WINDOW_MULT if raw_mult is None else float(raw_mult)
+    )
+    if window_mult <= 0:
+        raise ValueError(
+            "SGLANG_TPU_SPEC_DRAFT_SWA_WINDOW_MULTIPLIER must be positive, "
+            f"got {window_mult}."
+        )
+    try:
+        enable_hicache = bool(get_memory().enable_hierarchical_cache)
+        sched = get_schedule()
+        dp = max(int(get_parallel().attn_dp_size or 1), 1)
+        mrr = getattr(sched, "max_running_requests", None)
+        per_worker_mrr = (
+            max(int(mrr) // dp, 1) if mrr is not None else DEFAULT_TPU_COMPILE_MAX_BS
+        )
+        chunk_tokens = max(int(getattr(sched, "chunked_prefill_size", 0) or 0), 0)
+        spec_ctx = get_spec()
+        draft_tokens = max(
+            int(
+                getattr(spec_ctx, "speculative_num_draft_tokens", 0)
+                or getattr(spec_ctx, "speculative_dflash_block_size", 0)
+                or 0
+            ),
+            0,
+        )
+    except ValueError:
+        return False, DEFAULT_TPU_COMPILE_MAX_BS, 0, 0, window_mult
+    return enable_hicache, per_worker_mrr, draft_tokens, chunk_tokens, window_mult
+
+
 def _compute_draft_swa_pages(
     total_target_pages: int,
     *,
     num_swa_groups: int,
+    page_size: int = 1,
+    sliding_window_size: Optional[int] = None,
 ) -> int:
     """Compute compact SWA draft page count for ``total_target_pages`` unified pages.
 
-    Uses the lossless bound ``floor(N_phys / (1 + M_T))`` so SWA leaf eviction
-    never cascade-deletes cached Full prefixes.
+    Device-only uses the lossless bound ``floor(N_phys / (1 + M_T))`` so SWA leaf
+    eviction never cascade-deletes cached Full prefixes. With HiCache enabled,
+    cold SWA leaf windows spill to host RAM, so device HBM only needs
+    ``window_mult * B * w_win + 2 * w_chunk`` pages (clamped by the lossless bound).
     """
     if total_target_pages <= 0:
         return 0
     raw_ceil = max(1, total_target_pages // (1 + num_swa_groups))
-    return (raw_ceil // 8) * 8 if raw_ceil >= 8 else raw_ceil
+    ceil_pages = (raw_ceil // 8) * 8 if raw_ceil >= 8 else raw_ceil
+    enable_hicache, per_worker_mrr, draft_tokens, chunk_tokens, window_mult = (
+        _draft_swa_runtime_budget()
+    )
+    if not enable_hicache or sliding_window_size is None:
+        return ceil_pages
+    w_win = _cdiv(int(sliding_window_size) + draft_tokens + page_size, page_size)
+    w_chunk = _cdiv(chunk_tokens, page_size)
+    working_pages = (
+        math.ceil(window_mult * per_worker_mrr * w_win)
+        + _DRAFT_SWA_HICACHE_CHUNK_MULT * w_chunk
+    )
+    aligned_working = _cdiv(max(8, working_pages), 8) * 8
+    return min(aligned_working, ceil_pages)
 
 
 class TpuUnifiedSWAPoolConfigurator(MemoryPoolConfigurator):
@@ -1624,6 +1911,13 @@ class TpuUnifiedSWAPoolConfigurator(MemoryPoolConfigurator):
         _raise_if_unsupported(kvc)
         layout = _kvc_unified_layout(kvc)
         self._sliding_window_size = kvc.sliding_window_size
+        self._draft_swa_sliding_window = (
+            kvc.sliding_window_size
+            if kvc.sliding_window_size is not None
+            else getattr(
+                getattr(kvc, "model_config", None), "sliding_window_size", None
+            )
+        )
         self._num_swa_groups = layout.num_swa_groups
         self._full_layers_num = layout.num_shared_buffers
         self._full_per_token = self._compute_full_per_token(kvc, layout)
@@ -1692,6 +1986,8 @@ class TpuUnifiedSWAPoolConfigurator(MemoryPoolConfigurator):
             d_pages = _compute_draft_swa_pages(
                 n_phys,
                 num_swa_groups=self._num_swa_groups,
+                page_size=page_size,
+                sliding_window_size=self._draft_swa_sliding_window,
             )
             return n_phys * base_page_bytes + d_pages * draft_swa_page_bytes
 
@@ -1785,6 +2081,51 @@ def maybe_build_unified_kv_pool(
         start_layer=kvc.layer_info.start_layer,
         enable_memory_saver=get_exec().features.enable_memory_saver,
     )
+
+
+def _internal_swa_tail_tokens(tree_cache, max_tokens: int) -> int:
+    """Count unlocked non-leaf SWA tokens ahead of D-leaves at the SWA LRU tail."""
+    if max_tokens <= 0:
+        return 0
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+    if not isinstance(tree_cache, UnifiedRadixCache):
+        return 0
+    tree_core = tree_cache.tree_core
+    if not isinstance(tree_core, UnifiedTreeCore):
+        return 0
+    lru = tree_core.lru_lists.get(ComponentType.SWA)
+    if lru is None:
+        return 0
+    leaves = tree_core.evictable_device_leaves
+    node = lru.get_lru_no_lock()
+    if node is None or node in leaves:
+        return 0
+    swa_free_leaf_cutoff: Optional[float] = None
+    tokens = 0
+    while node is not None and node not in leaves and tokens < max_tokens:
+        prev = lru.get_prev_no_lock(node)
+        demoted = lru.skips_host_backup(node) or (
+            prev is not None and prev.last_access_time < node.last_access_time
+        )
+        if not demoted:
+            if swa_free_leaf_cutoff is None:
+                swa_free_leaf_cutoff = min(
+                    (
+                        n.last_access_time
+                        for n in leaves
+                        if n.component_data[ComponentType.SWA].value is None
+                    ),
+                    default=float("inf"),
+                )
+            if node.last_access_time > swa_free_leaf_cutoff:
+                break
+        val = node.component_data[ComponentType.SWA].value
+        if val is not None:
+            tokens += len(val)
+        node = prev
+    return min(tokens, max_tokens)
 
 
 def maybe_build_unified_kv_pool_allocator(
