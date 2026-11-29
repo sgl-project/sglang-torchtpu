@@ -194,7 +194,7 @@ def _read_fast_gs_knob() -> bool:
 def _read_b16_sparse_knob() -> bool:
     import os
 
-    val = _env_bool_fallback("SGLANG_TPU_MUSE_KERNEL_DECODE_B16_SPARSE", False)
+    val = _env_bool_fallback("SGLANG_TPU_MUSE_KERNEL_DECODE_B16_SPARSE", True)
     if os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_B16_SPARSE") is None:
         try:
             from sglang_tpu.envs import envs
@@ -492,7 +492,7 @@ def default_sparse_decode_config(
             **route_kw,
         )
 
-    # Compact K256/K512: dense fast-path at B=16 (unless DECODE_B16_SPARSE=1, or B<=64 when fast_b64==3),
+    # Compact K256/K512: sparse m_buckets=(8, 16) at B=16 by default (opt out via DECODE_B16_SPARSE=0, or dense B<=64 when fast_b64==3),
     # 2/3-bucket sparse at B in (16/32, 64), 3-bucket (16, 32, 64) at B >= 128 (~38 MiB VMEM).
     b16_sparse = _read_b16_sparse_knob() or (batch_size < 16)
     if (batch_size <= 16 and not b16_sparse) or (fast_b64 == 3 and batch_size <= 64):
