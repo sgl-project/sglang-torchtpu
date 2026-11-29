@@ -21,7 +21,7 @@ from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase, is_in_ci
 
 register_tpu_ci(
-    est_time=60,
+    est_time=30,
     suite="nightly-tpu-4-v7",
     nightly=True,
     labels=["singlehost", "diffusion"],
