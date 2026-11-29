@@ -268,6 +268,8 @@ class TestMuseW24RpaPtkLc(unittest.TestCase):
                 ("tp8_lc_bq4096_kp1", 2, 24576, (4096, 32768, 256, 512), True, False, 256, 16, 8, 1, "ptk16_qs16_ik_g8_kp8_k1b24576_sk6_tl2048"),
                 ("tp8_lc_bq1024_qs8", 2, 1024, (1024, 32768, 256, 512), True, False, 256, 16, 32, 4, "ptk16_qs8_ik_g8_kp32_k1b1024_sk6_tl2048_kpool4"),
                 ("tp16_lc_bq1024_qs8", 1, 1024, (1024, 32768, 256, 512), False, True, 128, 16, 32, 4, "ptk16_qs8_ik_g8_kp32_k1b1024_sk6_tl2048_kpool4"),
+                ("tp8_lc_u221_16k_kp1", 2, 16384, (4096, 32768, 256, 512), True, False, 256, 16, 8, 1, "ptk16_qs16_ik_g8_kp8_k1b16384_sk6_tl2048"),
+                ("tp8_lc_u221_8k_kp1", 2, 8192, (4096, 32768, 256, 512), True, False, 256, 16, 8, 1, "ptk16_qs16_ik_g8_kp8_k1b8192_sk6_tl2048"),
             ):
                 with self.subTest(aot=tag):
                     opts_a = opts_lc_base | ({"tp16_sq"} if sq_h == 1 else set())
@@ -323,6 +325,122 @@ class TestMuseW24RpaPtkLc(unittest.TestCase):
                     self.assertIn(expect_tok, mlir_a)
                     self.assertIn("-ptk_score", mlir_a)
                     self.assertNotIn("stablehlo.sort", mlir_a)
+
+    def test_w25_tail_thresh_boundary_interpret_parity(self):
+        """Verify exact Stage-1 tail_thresh skip boundary (dlo_qg == 2*ptk-1 vs 2*ptk)."""
+        from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_mod
+
+        rng = np.random.default_rng(2503)
+        interp = pltpu.InterpretParams(
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        opts_lc = frozenset(
+            {
+                "stationary_q_m0_ring_fuse",
+                "skip_empty_cdma",
+                "prefix_fast",
+                "staged_qo",
+                "gqa8",
+                "fp8_qk",
+                "bf16_pop",
+                "sub8_l",
+                "mk128",
+                "la2",
+                "unroll_up",
+                "bkv_full_unroll",
+                "poison_vmem_nan",
+            }
+        )
+        # bkv=4096 (num_s=16), ptk=4 (2*ptk=8), tl=256 -> tail_thresh = 256 + 512*4 = 2304.
+        # Case dead (dlo_qg=7 < 8): kv_len=6656 (kv_q_gap=6144), bkv=1 skipped by Stage-1.
+        # Case live (dlo_qg=8 == 8): kv_len=6912 (kv_q_gap=6400), bkv=1 MUST be scored by Stage-1.
+        # Case over_nums (2*ptk=16 > num_s=8): bkv=2048, ptk=8 -> tail_thresh=0, bkv=1 dense in Stage-2.
+        cases = (
+            ("dlo7_dead_skip", 2, [(512, 6656)], 512, 4096, 4, 256, False),
+            ("dlo8_live_keep", 2, [(512, 6912)], 512, 4096, 4, 256, True),
+            ("over_nums_guard", 2, [(512, 3584)], 512, 2048, 8, 256, False),
+        )
+        orig_pc = rpa_v3_mod.pl.pallas_call
+        for tag, sq_h, seqs, bq_v, bkv_v, ptk_v, tl_v, expect_b1_live in cases:
+            with self.subTest(boundary=tag):
+                batch_np = _make_batch(rng, sq_h, seqs, 512, True, False)
+                k1_captured = []
+
+                def _capture_pc(fn, *args, **kwargs):
+                    c = orig_pc(fn, *args, **kwargs)
+                    if str(kwargs.get("name", "")).endswith("-ptk_score"):
+                        def _w(*ca):
+                            res = c(*ca)
+                            jax.debug.callback(
+                                lambda x: k1_captured.append(np.asarray(x)),
+                                res[0],
+                            )
+                            return res
+                        return _w
+                    return c
+
+                with patch.object(rpa_v3_mod.pl, "pallas_call", side_effect=_capture_pc):
+                    q_j, kv_j, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j = _to_jax(batch_np)
+                    out_cand, _ = rpa_v3_mod.ragged_paged_attention(
+                        q_j, kv_j, None, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j, None, None,
+                        sm_scale=0.125, sliding_window=None, m_block_sizes=(bq_v, bkv_v, 256, 512),
+                        _prefill_opts=opts_lc, _fused_out_pack=sq_h, _prepared_inputs=True,
+                        _skip_decode=True, _a3_out_layout=True, _kv_pack_dense2=True,
+                        _interpret=interp, _prefill_topk_slices=ptk_v, _prefill_topk_qstride=4,
+                        _prefill_topk_in_kernel=True, _prefill_topk_gqa_batch=4,
+                        _prefill_topk_k_pair=2, _prefill_topk_k1_bq=512,
+                        _prefill_topk_sink_slices=2, _prefill_topk_tail_local=tl_v,
+                        _prefill_topk_kpool=1,
+                    )
+                jax.block_until_ready(out_cand)
+                self.assertTrue(np.all(np.isfinite(np.asarray(out_cand[:512], dtype=np.float32))))
+                self.assertEqual(len(k1_captured), 1)
+                b1_words = k1_captured[0][0, 1, :sq_h, : (ptk_v // 4)]
+                uninit_sentinel = k1_captured[0][0, 1, -1, -1]
+                if expect_b1_live:
+                    self.assertTrue(
+                        np.all(b1_words != uninit_sentinel),
+                        "dlo_qg == 2*ptk boundary must score bkv=1",
+                    )
+                    # Also verify parity vs topk_in_kernel=False when bkv=1 is live.
+                    q_j, kv_j, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j = _to_jax(batch_np)
+                    out_ref, _ = rpa_v3_mod.ragged_paged_attention(
+                        q_j, kv_j, None, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j, None, None,
+                        sm_scale=0.125, sliding_window=None, m_block_sizes=(bq_v, bkv_v, 256, 512),
+                        _prefill_opts=opts_lc - {"poison_vmem_nan"}, _fused_out_pack=sq_h,
+                        _prepared_inputs=True, _skip_decode=True, _a3_out_layout=True,
+                        _kv_pack_dense2=True, _interpret=interp, _prefill_topk_slices=ptk_v,
+                        _prefill_topk_qstride=4, _prefill_topk_in_kernel=False,
+                        _prefill_topk_gqa_batch=1, _prefill_topk_k_pair=1,
+                        _prefill_topk_k1_bq=512, _prefill_topk_sink_slices=2,
+                        _prefill_topk_tail_local=tl_v, _prefill_topk_kpool=1,
+                    )
+                    r0 = np.asarray(out_ref[:512], dtype=np.float32)
+                    r1 = np.asarray(out_cand[:512], dtype=np.float32)
+                    cos_v = float(np.dot(r0.ravel(), r1.ravel()) / (np.linalg.norm(r0) * np.linalg.norm(r1) + 1e-12))
+                    self.assertGreaterEqual(cos_v, 0.9999)
+                else:
+                    self.assertTrue(
+                        np.all(b1_words == uninit_sentinel),
+                        "Dead tail bkv=1 must remain untouched by Stage-1 DMA",
+                    )
+                    # Verify Stage-2 dense tail matches topk_tail_local=0 identically (never reads skipped bkv=1).
+                    q_j, kv_j, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j = _to_jax(batch_np)
+                    out_ref, _ = rpa_v3_mod.ragged_paged_attention(
+                        q_j, kv_j, None, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j, None, None,
+                        sm_scale=0.125, sliding_window=None, m_block_sizes=(bq_v, bkv_v, 256, 512),
+                        _prefill_opts=opts_lc - {"poison_vmem_nan"}, _fused_out_pack=sq_h,
+                        _prepared_inputs=True, _skip_decode=True, _a3_out_layout=True,
+                        _kv_pack_dense2=True, _interpret=interp, _prefill_topk_slices=ptk_v,
+                        _prefill_topk_qstride=4, _prefill_topk_in_kernel=True,
+                        _prefill_topk_gqa_batch=4, _prefill_topk_k_pair=2,
+                        _prefill_topk_k1_bq=512, _prefill_topk_sink_slices=2,
+                        _prefill_topk_tail_local=0, _prefill_topk_kpool=1,
+                    )
+                    r0 = np.asarray(out_ref[:512], dtype=np.float32)
+                    r1 = np.asarray(out_cand[:512], dtype=np.float32)
+                    self.assertEqual(float(np.max(np.abs(r0 - r1))), 0.0)
 
 
 if __name__ == "__main__":

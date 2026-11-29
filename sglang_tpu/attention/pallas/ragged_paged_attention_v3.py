@@ -4216,15 +4216,16 @@ def _stationary_q_v2_process(
                             )[None, :, :]
                         return k_flat_s2[pl.ds(b0 * 128, 256)][None, :, :]
 
+                    use_zskip = acc_init is None and sq_kv_heads > 1
                     qk_cur = _kq_dot(_k_pair(0), qt_256)
                     acc_cur = (
                         jnp.zeros((1, 64, 256), jnp.float32)
-                        if acc_init is None
+                        if (acc_init is None and not use_zskip)
                         else acc_init
                     )
                     l_cur = (
                         jnp.zeros((1, 8, 256), jnp.float32)
-                        if l_init is None
+                        if (l_init is None and not use_zskip)
                         else l_init
                     )
                     for b0 in range(2, n_h_s, 2):
@@ -4233,10 +4234,13 @@ def _stationary_q_v2_process(
                         for j in range(2):
                             qk_j = qk_cur[:, j * 128 : (j + 1) * 128, :]
                             p_j, ps_j, psc_j = _sm_eval_w(qk_j, "none", 256, None)
-                            l_cur = l_cur + ps_j
-                            acc_cur = acc_cur + _vp_scaled(
-                                vt_sub_ref[kv_sl, pb + j], p_j, psc_j
-                            )
+                            v_j = _vp_scaled(vt_sub_ref[kv_sl, pb + j], p_j, psc_j)
+                            if use_zskip and pb == 0 and j == 0:
+                                l_cur = ps_j
+                                acc_cur = v_j
+                            else:
+                                l_cur = l_cur + ps_j
+                                acc_cur = acc_cur + v_j
                         qk_cur = qk_nxt
                     pb = n_h_s - 2
                     for j in range(2):
@@ -5543,16 +5547,23 @@ def _prefix_score_kernel(
             last_qgrp_start = (
                 processed_q_len + jnp.maximum(valid_qgrps - 1, 0) * q_grp_sz
             )
+            # Stage-2 sparse tail triggers only when dlo_qg >= 2 * topk_slices
+            # (clipping at num_s), i.e., qg_abs - bkv_base >= topk_tail_local + 512 * topk_slices.
+            tail_thresh = (
+                topk_tail_local + 512 * topk_slices
+                if (topk_tail_local > 0 and 2 * topk_slices <= num_s)
+                else 0
+            )
             tail_bkv_start = (
                 jnp.clip(
                     jnp.maximum(
                         last_qgrp_start // bkv_sz,
-                        cdiv(jnp.maximum(last_qgrp_start - topk_tail_local, 0), bkv_sz),
+                        cdiv(jnp.maximum(last_qgrp_start - tail_thresh + 1, 0), bkv_sz),
                     ),
                     0,
                     end_bkv_idx,
                 )
-                if topk_tail_local > 0
+                if tail_thresh > 0
                 else jnp.clip(last_qgrp_start // bkv_sz, 0, end_bkv_idx)
             )
 
@@ -6007,15 +6018,14 @@ def _prefix_score_kernel(
                             jnp.maximum(
                                 cdiv(
                                     bkv_idx * bkv_sz
-                                    + topk_tail_local
-                                    + 256
+                                    + tail_thresh
                                     - processed_q_len,
                                     q_grp_sz,
                                 ),
                                 0,
                             ),
                         )
-                        if topk_tail_local > 0
+                        if tail_thresh > 0
                         else prefix_min_qgrp
                     )
 
@@ -6030,6 +6040,15 @@ def _prefix_score_kernel(
                         )
                         if topk_gqa_batch > 1 and (8 % topk_gqa_batch == 0):
                             col_ok_1w = lax.broadcasted_iota(jnp.int32, (1, w_q), 1) < valid_cols
+                            eff_k_pair = (
+                                16
+                                if (
+                                    topk_kpool == 1
+                                    and num_h_per_bkv == 256
+                                    and topk_k_pair == 8
+                                )
+                                else topk_k_pair
+                            )
                             for kv_h in range(sq_kv_heads):
                                 head_chunks = [[] for _ in range(8)]
                                 q_batches = [
@@ -6051,7 +6070,7 @@ def _prefix_score_kernel(
                                 )
                                 kp_eff = 1
                                 for _kp_cand in (
-                                    topk_k_pair,
+                                    eff_k_pair,
                                     64,
                                     32,
                                     16,
@@ -6062,7 +6081,7 @@ def _prefix_score_kernel(
                                 ):
                                     if (
                                         _kp_cand >= 1
-                                        and _kp_cand <= max(1, topk_k_pair)
+                                        and _kp_cand <= max(1, eff_k_pair)
                                         and (num_h_per_bkv % _kp_cand) == 0
                                     ):
                                         kp_eff = _kp_cand
