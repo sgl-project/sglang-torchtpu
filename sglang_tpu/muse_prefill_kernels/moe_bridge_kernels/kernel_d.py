@@ -270,22 +270,26 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 )
 
     def _load_mxu_tile_128x1024(buf_2x_ref, slot, m0, m1, c0, c1, c_grp):
-        vals_raw = buf_2x_ref[slot, m0:m1, c0:c1, :]
+        vals_raw = buf_2x_ref[slot, m0:m1, c0:c1, :].reshape(
+            16 * topk, c_grp * lanes
+        )
         if in_buf_is_fp8:
+            if not scrub_mxu_nan:
+                return vals_raw
             vals_raw = vals_raw.astype(jnp.bfloat16)
-        return _scrub_vals(vals_raw).reshape(16 * topk, c_grp * lanes)
+        return _scrub_vals(vals_raw)
 
     def _combine_mxu_phase1(
         buf_2x_ref, slot, w_vmem_ref, u_scratch_ref, *, track_amax: bool
     ):
-        """Combine top-k expert outputs via MXU dot at 2048-col strips (c_grp=16)."""
-        c_grp = 16 if n2_cols % 16 == 0 else 8
+        """Combine top-k expert outputs via MXU dot at 4096-col strips (c_grp=32)."""
+        c_grp = 32 if n2_cols % 32 == 0 else (16 if n2_cols % 16 == 0 else 8)
         amax_groups = []
         for b_16 in range(tok_tile_eff // 16):
             r0, r1 = b_16 * 16, (b_16 + 1) * 16
             m0, m1 = r0 * topk, r1 * topk
             w_16x128 = w_vmem_ref[r0:r1, :]
-            amax_b = jnp.zeros((16, LANE), dtype=jnp.float32)
+            amax_b = None
             for c_blk in range(n2_cols // c_grp):
                 c0, c1 = c_blk * c_grp, (c_blk + 1) * c_grp
                 u0, u1 = c0 * lanes, c1 * lanes
@@ -299,9 +303,13 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 ).astype(jnp.bfloat16)
                 u_scratch_ref[r0:r1, u0:u1] = u_sub_bf16
                 if track_amax:
-                    amax_b = jnp.maximum(
-                        amax_b,
-                        vpu_tree_max_128(jnp.abs(u_sub_bf16.astype(jnp.float32))),
+                    cur_amax = vpu_tree_max_128(
+                        jnp.abs(u_sub_bf16.astype(jnp.float32))
+                    )
+                    amax_b = (
+                        cur_amax
+                        if amax_b is None
+                        else jnp.maximum(amax_b, cur_amax)
                     )
             if track_amax:
                 amax_groups.append(amax_b)
