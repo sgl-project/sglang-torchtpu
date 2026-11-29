@@ -5,11 +5,9 @@ Runtime patch, tracked debt:
 - Why: off CUDA, Helios rotates q and k with ``apply_rotary_emb_transposed``,
   which reads the head dim and the tables with stride-2 slices and writes the
   result back with strided scatters; torch_tpu re-lays out those lane slices
-  in every block. Helios-Distilled's DMD step reads two device scalars back to
-  the host per step (``torch.full`` filled from the step's timestep and the
-  next one) and finds each sigma with an int64 ``torch.argmin`` on the device;
-  torch_tpu eager aborts int64 reductions such as ``mask.sum()``
-  ("Unsupported conversion from vmreg/vreg to U64").
+  in every block. Helios-Distilled's DMD step finds each sigma with an int64
+  ``torch.argmin`` on the device; torch_tpu eager aborts int64 reductions such
+  as ``mask.sum()`` ("Unsupported conversion from vmreg/vreg to U64").
   The UniPC schedule (Helios-Base, Helios-Mid) built on the TPU in float64
   ends in NaN where the CPU's last sigma is 0, so every Helios-Base video is
   black (NaN latents).
@@ -31,8 +29,7 @@ Runtime patch, tracked debt:
 - Remove when: (1) the diffusion kernel registry accepts a platform-provided
   Helios rotary, or torch_tpu lowers stride-2 lane slices without a relayout;
   (2) torch_tpu builds the float64 schedules as the CPU does, and (2) and (3)
-  the stock ``step_dmd`` reads no device scalars and torch_tpu eager lowers
-  int64 reductions.
+  torch_tpu eager lowers int64 reductions.
 """
 
 from __future__ import annotations
