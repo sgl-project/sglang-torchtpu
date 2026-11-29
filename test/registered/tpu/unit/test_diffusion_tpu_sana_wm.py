@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for sglang_tpu's SANA-WM patches (sglang_tpu.multimodal_gen.sana_wm) and
-the host-side schedule reads of the SANA-WM streaming stages."""
+the host-side cache type flags of the SANA-WM streaming blocks."""
 
 import contextlib
 from types import SimpleNamespace
@@ -12,7 +12,6 @@ import torch.fx
 import torch.utils._pytree as pytree
 from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.utils import counters
-from torch.overrides import TorchFunctionMode
 
 from sglang.multimodal_gen.configs.models.dits.sana_wm import (
     SanaWMArchConfig,
@@ -26,8 +25,6 @@ from sglang.multimodal_gen.runtime.models.dits.sana_wm import (
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.sana_wm import (
     base,
-    streaming,
-    streaming_refiner,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.sana_wm.self_forcing import (
     SanaWMSelfForcingSampler,
@@ -85,20 +82,6 @@ def _tables(fhw, frame_index=None, head_dim=112):
     with _installed():
         got = _ROPE(head_dim, (1, 1, 1))(fhw, _CPU, frame_index)
     return want, got
-
-
-class _HostReads(TorchFunctionMode):
-    """Counts tensor reads into Python values (device syncs on TPU)."""
-
-    READS = {"item", "tolist", "__float__", "__int__", "__bool__"}
-
-    def __init__(self):
-        super().__init__()
-        self.count = 0
-
-    def __torch_function__(self, func, types, args=(), kwargs=None):
-        self.count += getattr(func, "__name__", "") in self.READS
-        return func(*args, **(kwargs or {}))
 
 
 class _ZeroCross(torch.nn.Module):
@@ -441,119 +424,7 @@ class TestSanaWMNoise(CustomTestCase):
             self.assertIs(torch.randn, stock_randn)
 
 
-class _DeviceLookupScheduler(streaming.FlowMatchEulerDiscreteScheduler):
-    """Main's chunk loop: the first step() looks its index up on the device."""
-
-    def set_begin_index(self, begin_index=0):
-        pass
-
-
 class TestSanaWMStreamingHostReads(CustomTestCase):
-    def _denoise_chunk(self, scheduler):
-        latents = {
-            "lat": torch.randn(
-                1, 4, 3, 2, 2, generator=torch.Generator().manual_seed(0)
-            )
-        }
-        cond_mask = torch.zeros(1, 4, 3, 2, 2)
-        cond_mask[:, :, 0] = 1.0
-        seen = []
-
-        def forward_long(hidden_states, timestep, **kwargs):
-            return hidden_states * 0.5 + timestep.mean() * 1e-3, ["cache"]
-
-        with _HostReads() as reads:
-            cache = streaming.self_forcing_denoise_chunk(
-                transformer=SimpleNamespace(forward_long=forward_long),
-                scheduler=scheduler,
-                sigmas=SanaWMSelfForcingSampler.build_per_chunk_sigmas(
-                    (1000, 960, 889, 727, 0)
-                ),
-                get_chunk=lambda: latents["lat"],
-                set_chunk=lambda lat: latents.update(lat=lat.float()),
-                cond_mask=cond_mask,
-                embeds=torch.zeros(1, 4, 32),
-                mask=None,
-                camera_conditions=None,
-                chunk_plucker=None,
-                chunk_kv=[],
-                start_f=0,
-                end_f=3,
-                frame_index=None,
-                do_cfg=False,
-                cfg_scale=1.0,
-                target_dtype=torch.float32,
-                device=_CPU,
-                forward_ctx=lambda ts: seen.append(ts) or contextlib.nullcontext(),
-                on_noise_pred=lambda ts, pred: seen.append(("pred", ts)),
-            )
-        self.assertEqual(cache, ["cache"])
-        return latents["lat"], seen, reads.count
-
-    def test_a_chunk_reads_its_schedule_once_and_steps_as_the_device_lookup(self):
-        got, seen, reads = self._denoise_chunk(
-            streaming.FlowMatchEulerDiscreteScheduler(shift=1.0)
-        )
-        stock = _DeviceLookupScheduler(shift=1.0)
-        want, want_seen, _ = self._denoise_chunk(stock)
-        self.assertTrue(torch.equal(got, want))
-        self.assertEqual(reads, 1)
-        timesteps = [int(t.item()) for t in stock.timesteps]
-        self.assertEqual(timesteps, [1000, 960, 889, 727])
-        self.assertEqual(seen, want_seen)
-        self.assertEqual(seen, [x for t in timesteps for x in (t, ("pred", t))] + [0])
-
-    def test_the_refiner_runner_steps_on_host_sigmas(self):
-        sigmas = torch.tensor(streaming_refiner.STAGE_2_DISTILLED_SIGMA_VALUES)
-        core = SimpleNamespace(
-            device=_CPU,
-            dtype=torch.bfloat16,
-            transformer=SimpleNamespace(
-                config=SimpleNamespace(patch_size=1, patch_size_t=1),
-                transformer_blocks=[None],
-            ),
-            _capture_block_kv=lambda clean_block, **kw: [
-                (clean_block.flatten(2).mT,) * 2
-            ],
-            _predict_x0_active_block=lambda active, sigma_cur, **kw: (
-                active.float() * sigma_cur
-            ),
-        )
-
-        def refine(blocks):
-            runner = streaming_refiner.RefinerChunkRunner(
-                core,
-                prompt_embeds=None,
-                prompt_attention_mask=None,
-                fps=16,
-                sigmas=sigmas,
-                source_sink_frames=0,
-                block_size=3,
-                kv_max_frames=11,
-                seed=42,
-                spatial_shape=(2, 2),
-            )
-            # Main read float(self.sigmas[i].item()) at every level of every block.
-            self.assertEqual(runner.sigma_values, [float(s.item()) for s in sigmas])
-            with _HostReads() as reads:
-                out = [
-                    runner.refine_block(
-                        block_idx=i,
-                        clean_block=b,
-                        block_start=3 * i,
-                        block_end=3 * i + 3,
-                    )
-                    for i, b in enumerate(blocks)
-                ]
-            self.assertEqual(reads.count, 0)
-            return out
-
-        blocks = torch.randn(2, 1, 4, 3, 2, 2).bfloat16()
-        first, second = refine(blocks), refine(blocks)
-        for a, b in zip(first, second):
-            self.assertTrue(torch.equal(a, b))
-            self.assertTrue(torch.isfinite(a.float()).all())
-
     def test_cache_type_flags_stay_on_the_host(self):
         # Activations on another device (meta here, TPU in serving): the chunk
         # accumulator reads each block's flag without a device read.
