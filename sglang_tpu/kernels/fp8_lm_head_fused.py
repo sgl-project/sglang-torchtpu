@@ -689,14 +689,16 @@ def _fp8_lm_head_zsp_kernel(
     *,
     logit_scale: float,
 ) -> None:
-    """Zero-spill K-major FP8 LM head tile (``bm <= 128`` for 100% TPU7x MXU utilization)."""
+    """Zero-spill K-major FP8 LM head tile (``bm=256`` MXU saturation at ``M%256==0`` + ``sub1024``)."""
     import jax.numpy as jnp
     from jax import lax
     from jax.experimental import pallas as pl
 
     m, _ = x_ref.shape
     tn = w_ref.shape[1]
-    if m <= 128:
+    if m <= 256 and m % 256 == 0:
+        bm = 256
+    elif m <= 128:
         bm = m
     elif m % 128 == 0:
         bm = 128
@@ -708,15 +710,16 @@ def _fp8_lm_head_zsp_kernel(
         bm = 8
     n_m = m // bm
     scale_vec = s_ref[...] * jnp.float32(logit_scale) if logit_scale != 1.0 else s_ref[...]
+    sn = min(1024 if (tn >= 1024 and m != 128) else 512, tn)
 
     def _m_body(im, _):
         rs = pl.ds(pl.multiple_of(im * bm, bm), bm)
-        if tn <= 512:
+        if tn <= sn:
             acc = jnp.dot(x_ref[rs, :], w_ref[...], preferred_element_type=jnp.float32)
             o_ref[rs, :] = (acc * scale_vec).astype(o_ref.dtype)
         else:
-            for h in range(tn // 512):
-                cs = pl.ds(h * 512, 512)
+            for h in range(tn // sn):
+                cs = pl.ds(h * sn, sn)
                 acc = jnp.dot(x_ref[rs, :], w_ref[:, cs], preferred_element_type=jnp.float32)
                 o_ref[rs, cs] = (acc * scale_vec[:, cs]).astype(o_ref.dtype)
         return jnp.int32(0)

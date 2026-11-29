@@ -382,7 +382,7 @@ class TestMuseFp8LmHead(unittest.TestCase):
                                     jax.jit(
                                         jax.shard_map(
                                             lambda x, w, s: fp8_lm_head_zsp_jax(
-                                                x, w, s, logit_scale=0.1767767, tn=512
+                                                x, w, s, logit_scale=0.1767767, tn=1024
                                             ),
                                             mesh=mesh,
                                             in_specs=(P(), P(None, "model"), P(None, "model")),
@@ -775,6 +775,57 @@ class TestMuseFp8LmHead(unittest.TestCase):
             l_ref[:, ~valid_l] = -np.inf
             gid_to_col_l = {int(g): idx for idx, g in enumerate(gid_l) if g >= 0}
             _check_topk64(dv_np, di_np, l_ref, gid_l, gid_to_col_l, atol=1e-6)
+        finally:
+            pl.pallas_call = orig_pallas_call
+
+    def test_w36_zsp_bm256_sub1024_on_wait_parity(self):
+        import functools
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+        from sglang_tpu.kernels import fp8_lm_head_fused as lmh
+
+        devs = list(jax.devices())
+        if len(devs) < 8:
+            self.skipTest("Requires >=8 JAX CPU devices")
+        mesh = Mesh(np.array(devs[:8]), ("model",))
+        ip_on_wait = pltpu.InterpretParams(
+            dma_execution_mode="on_wait", detect_races=True, uninitialized_memory="nan"
+        )
+        rng = np.random.default_rng(20261136)
+        h, vp = 128, 1024
+        w_f8 = jax.device_put(
+            jnp.asarray(rng.normal(0.0, 0.25, (h, 8 * vp)), dtype=jnp.float8_e4m3fn),
+            NamedSharding(mesh, P(None, "model")),
+        )
+        sc_np = (np.abs(rng.normal(0.0, 0.05, (1, 8 * vp))) + 1e-3).astype(np.float32)
+        sc_j = jax.device_put(jnp.asarray(sc_np, dtype=jnp.float32), NamedSharding(mesh, P(None, "model")))
+        w_f32 = np.asarray(w_f8.astype(jnp.float32))
+
+        orig_pallas_call = pl.pallas_call
+        try:
+            pl.pallas_call = functools.partial(orig_pallas_call, interpret=ip_on_wait)
+            for m in (64, 128, 256):
+                x_j = jax.device_put(
+                    jnp.asarray(rng.normal(0.0, 0.5, (m, h)), dtype=jnp.bfloat16),
+                    NamedSharding(mesh, P()),
+                )
+                got = jax.jit(
+                    jax.shard_map(
+                        lambda x_, w_, s_: lmh.fp8_lm_head_zsp_jax(
+                            x_, w_, s_, out_bf16=False, logit_scale=0.5, tn=1024
+                        ),
+                        mesh=mesh,
+                        in_specs=(P(), P(None, "model"), P(None, "model")),
+                        out_specs=P(None, "model"),
+                        check_vma=False,
+                    )
+                )(x_j, w_f8, sc_j)
+                ref = (np.asarray(x_j.astype(jnp.float32)) @ w_f32) * sc_np * 0.5
+                np.testing.assert_allclose(np.asarray(got), ref, rtol=1e-5, atol=1e-5)
         finally:
             pl.pallas_call = orig_pallas_call
 
