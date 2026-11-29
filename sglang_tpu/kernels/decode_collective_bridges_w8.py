@@ -7478,15 +7478,15 @@ def _run_chip_sharded_post_fast_core(
         )
         op_pd2d.start()
 
-        if r_pair == 8 or r_pair == 32:
-            # Wave-18/19/37 Zero-post_pair_full + op_pd2d overlap (TP=8 B=32/128, TP=16 B=64/256):
+        if r_pair in (8, 16, 32):
+            # Wave-18/19/37/38 Zero-post_pair_full + op_pd2d overlap (TP=8 B=32..128, TP=16 B=64..256):
             # hides op_pd2d D2D underneath own_b_sq, skips post_pair_full write + 2x reads,
-            # keeps VREG-cached chunks for r_pair==8 and spill-free own/oth passes for r_pair==32,
-            # keeps TP=8 B=64 / TP=16 B=128 (r_pair==16) on the spill-free balanced path, and
-            # preserves 0.0 chipmate bit-exactness via commutative own_sq + oth_sq sums.
+            # keeps VREG-cached chunks for r_pair==8 and spill-free own/oth passes for r_pair in (16, 32)
+            # (with 1024-col spans for r_pair<=16 matching legacy _fold_cols_to_128 associativity 0-ULP),
+            # and preserves 0.0 chipmate bit-exactness via commutative own_sq + oth_sq sums.
             own_c0 = pl.multiple_of(side * half_h, 128)
             other_c0 = pl.multiple_of(other_side * half_h, 128)
-            half_spans = _tile_spans(half_h, 1024 if r_pair == 8 else 512)
+            half_spans = _tile_spans(half_h, 1024 if r_pair <= 16 else 512)
             if r_pair == 8:
                 own_b_sq = jnp.zeros((r_pair, 128), dtype=jnp.float32)
                 own_bc, own_bg = [], []
