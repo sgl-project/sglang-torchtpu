@@ -708,15 +708,13 @@ def _fused_moe_jax(
     # 2..N tokens with combine (speculative verify) on the same packed MXFP4
     # experts: the few-token variant streams each distinct local hit expert once
     # for every row; the decode MoE is bound by the experts' weights, not rows.
-    if 1 < m and not no_combine:
+    # Off by default (0); read it before importing the kernel module.
+    few_token_max = tpu_envs.SGLANG_TPU_FEW_TOKEN_MOE_MAX_TOKENS.get()
+    if 1 < m <= few_token_max and not no_combine:
         from sglang_tpu.moe.pallas import single_token_moe
 
-        max_tokens = min(
-            tpu_envs.SGLANG_TPU_FEW_TOKEN_MOE_MAX_TOKENS.get(),
-            single_token_moe.FEW_TOKENS_MAX,
-        )
         if (
-            m <= max_tokens
+            m <= single_token_moe.FEW_TOKENS_MAX
             and single_token_moe.validated(
                 hidden_size,
                 w1.shape[2] // 2,
