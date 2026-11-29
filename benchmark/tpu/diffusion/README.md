@@ -43,8 +43,8 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | Pika-H3-Flex | T2VA 1344x768, 5 s, 6 steps | 8 | 11.2 s | 1.14 s | 3.2 s | 83.4 GiB |
 | Pika-H3-Flex | FL2VA 1344x768 (first frame), 5 s, 6 steps | 8 | 12.0 s | 1.29 s | 3.2 s | 84.1 GiB |
 | Pika-H3-Flex | Ref2VA 1344x768 (2 images, video with audio), 5 s, 6 steps | 8 | 57.5 s | 5.65 s | 3.2 s | 93.0 GiB |
-| Helios-Base | T2V 640x384, 99 frames, 50 steps | 8 | 76.2 s | 0.487 s | 1.7 s | 40.5 GB |
-| Helios-Distilled | T2V 640x384, 99 frames, pyramid 3 x 10 steps | 8 | 26.1 s | — | 1.8 s | 39.7 GB |
+| Helios-Base | T2V 640x384, 99 frames, 50 steps | 8 | 63.2 s | 0.401 s | 1.7 s | 35.1 GB |
+| Helios-Distilled | T2V 640x384, 99 frames, pyramid 3 x 10 steps | 8 | 20.1 s | — | 1.5 s | 34.3 GB |
 
 
 ## Example requests
