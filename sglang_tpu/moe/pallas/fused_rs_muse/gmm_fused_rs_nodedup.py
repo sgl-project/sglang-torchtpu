@@ -2318,7 +2318,11 @@ def kernel_main_fused_rs(
                 col = pl.ds(n_id * tile_n2 + n0, nc_cur)
                 if in_kernel_post_norm_size > 0:
                     out = out * w2_bias_ref[0:1, col].astype(out.dtype)
-                tiled_out_2x_ref[sem_id, row_out, col] = out
+                tiled_out_2x_ref[
+                    jnp.int32(0) if tiled_out_2x_ref.shape[0] == 1 else sem_id,
+                    row_out,
+                    col,
+                ] = out
                 return carry
 
             if decode_strip_nc != 0 and tile_n2 == nc_cur:
@@ -2492,9 +2496,11 @@ def kernel_main_fused_rs(
             out = out * w2_bias_ref[0:1, pl.ds(n_id * tile_n2, tile_n2)].astype(
                 out.dtype
             )
-        tiled_out_2x_ref[sem_id, pl.ds(0, rows_out), pl.ds(n_id * tile_n2, tile_n2)] = (
-            _pad_rows_to(out, rows_out)
-        )
+        tiled_out_2x_ref[
+            jnp.int32(0) if tiled_out_2x_ref.shape[0] == 1 else sem_id,
+            pl.ds(0, rows_out),
+            pl.ds(n_id * tile_n2, tile_n2),
+        ] = _pad_rows_to(out, rows_out)
 
     @jax.named_scope("compute_gmm2_tile")
     def compute_gmm2_tile(buf_id, n_id, k_id, gm_id, m_rows, bd_rows=0):
@@ -2534,7 +2540,9 @@ def kernel_main_fused_rs(
                 weight=w2_tile, scale=w2_sc, bias=w2_bias_buf_ref if has_bias else None
             ),
             tiled_out_2x_ref.at[
-                sem_id, pl.ds(0, m_rows), pl.ds(n_id * tile_n2, tile_n2)
+                jnp.int32(0) if tiled_out_2x_ref.shape[0] == 1 else sem_id,
+                pl.ds(0, m_rows),
+                pl.ds(n_id * tile_n2, tile_n2),
             ],
             partial_out2_ref,
             _acc2_slice,
@@ -2732,7 +2740,9 @@ def kernel_main_fused_rs(
 
     @jax.named_scope("reshape_gmm2_output")
     def _reshape_gmm2_output(t_sem, t_stg):
-        y_bf16 = tiled_out_2x_ref[t_sem][...]
+        y_bf16 = tiled_out_2x_ref[
+            jnp.int32(0) if tiled_out_2x_ref.shape[0] == 1 else t_sem
+        ][...]
         if in_kernel_post_norm_size > 0:
             y_f32 = y_bf16.astype(jnp.float32)
             var = jnp.sum(y_f32 * y_f32, axis=1, keepdims=True) * (
@@ -2742,7 +2752,12 @@ def kernel_main_fused_rs(
                 inv_rms_s = (
                     jax.lax.rsqrt(var + 1e-8) * jnp.float32(static_fp8_rs_scale)
                 ).astype(out_dtype)
-                raw_out = jnp.clip(y_bf16 * inv_rms_s, -448.0, 448.0).astype(
+                _clip_hi = (
+                    jnp.bfloat16(448.0)
+                    if jnp.dtype(out_dtype) == jnp.bfloat16
+                    else 448.0
+                )
+                raw_out = jnp.clip(y_bf16 * inv_rms_s, -_clip_hi, _clip_hi).astype(
                     jnp.float8_e4m3fn
                 )
             else:
@@ -2757,7 +2772,11 @@ def kernel_main_fused_rs(
 
     @jax.named_scope("reshape_gmm2_output_rows")
     def _reshape_gmm2_output_rows(t_sem, t_stg, m_rows):
-        y_bf16 = tiled_out_2x_ref[t_sem, pl.ds(0, m_rows), :]
+        y_bf16 = tiled_out_2x_ref[
+            jnp.int32(0) if tiled_out_2x_ref.shape[0] == 1 else t_sem,
+            pl.ds(0, m_rows),
+            :,
+        ]
         if in_kernel_post_norm_size > 0:
             y_f32 = y_bf16.astype(jnp.float32)
             var = jnp.sum(y_f32 * y_f32, axis=1, keepdims=True) * (
@@ -2767,7 +2786,12 @@ def kernel_main_fused_rs(
                 inv_rms_s = (
                     jax.lax.rsqrt(var + 1e-8) * jnp.float32(static_fp8_rs_scale)
                 ).astype(out_dtype)
-                raw_out = jnp.clip(y_bf16 * inv_rms_s, -448.0, 448.0).astype(
+                _clip_hi = (
+                    jnp.bfloat16(448.0)
+                    if jnp.dtype(out_dtype) == jnp.bfloat16
+                    else 448.0
+                )
+                raw_out = jnp.clip(y_bf16 * inv_rms_s, -_clip_hi, _clip_hi).astype(
                     jnp.float8_e4m3fn
                 )
             else:
@@ -5433,8 +5457,15 @@ def gmm_v2_fused_rs(
             else (tile_m // size_lhs_sublane, size_lhs_sublane, size_k2),
             out_dtype,
         ),
-        # tiled_out_2x_ref
-        pltpu.VMEM((2, tile_m, aligned_n2), out_dtype),
+        # tiled_out_2x_ref — single slot when _early_rs consumes tiled_out before GMM2 writes (saves 2 MiB VMEM).
+        pltpu.VMEM(
+            (
+                1 if (_g2a_val in (1, 2, 4, 6) and _eo_raw_g2 == 0) else 2,
+                tile_m,
+                aligned_n2,
+            ),
+            out_dtype,
+        ),
         # scatter_staging_3x_ref — 4D: 4-slot staging buffer (saves 4 MiB VMEM; 4 MiB more when static FP8 RS)
         pltpu.VMEM((4, tile_m, n2_cols, num_lanes), stg_payload_dtype),
         # partial_out1_ref: 2D (tile_m, padded_k1) LHS VMEM cache for W4A16, FP8 LHS cache for W8A8, or FP8 W2 cache

@@ -996,7 +996,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             s_ab_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
             s_bb_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
         u_sc_hoisted = (
-            [u_sc_blk_ref[kb, :, 0:1] for kb in range(num_fp8_kb)]
+            [u_sc_blk_ref[kb, :, 0:1].astype(jnp.bfloat16) for kb in range(num_fp8_kb)]
             if use_blk_fp8_unpool
             else None
         )
@@ -1016,18 +1016,20 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 gn0, gn1 = s_col0 + cn0, s_col0 + cn1
                 w_sc_sub = vecs_ref[0:1, gn0:gn1]
                 if use_blk_fp8_unpool:
-                    acc = jnp.zeros((tok_tile_eff, t64_sub_n), dtype=jnp.float32)
+                    acc = None
                     for kb in range(num_fp8_kb):
                         k0, k1 = kb * eff_fp8_qbs, (kb + 1) * eff_fp8_qbs
-                        acc = acc + (
+                        _term = (
                             jnp.dot(
                                 u_fp8_scratch_ref[:, k0:k1],
                                 w_cache_ref[s, k0:k1, cn0:cn1],
                                 preferred_element_type=jnp.float32,
-                            )
+                            ).astype(jnp.bfloat16)
                             * u_sc_hoisted[kb]
                         )
-                    sc_prod = w_sc_sub
+                        acc = _term if acc is None else acc + _term
+                    # Exact Muse Spark rounding: ((u @ wunpool) * scale).to(bf16).to(f32)
+                    y_sub = (acc * w_sc_sub.astype(jnp.bfloat16)).astype(jnp.float32)
                 else:
                     acc = jnp.dot(
                         u_fp8_scratch_ref[:, :] if fp8_unpool else u_scratch_ref[:, :],
@@ -1035,8 +1037,8 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         preferred_element_type=jnp.float32,
                     )
                     sc_prod = (u_sc * w_sc_sub) if fp8_unpool else w_sc_sub
-                # Exact Muse Spark rounding: ((u @ wunpool) * scale).to(bf16).to(f32)
-                y_sub = (acc * sc_prod).astype(jnp.bfloat16).astype(jnp.float32)
+                    # Exact Muse Spark rounding: ((u @ wunpool) * scale).to(bf16).to(f32)
+                    y_sub = (acc * sc_prod).astype(jnp.bfloat16).astype(jnp.float32)
                 # post_feedforward_layernorm has scale_input=True: multiply by gain before variance!
                 fw_sub = y_sub * vecs_ref[1:2, gn0:gn1]
                 new_stream_out_ref[:, gn0:gn1] = fw_sub

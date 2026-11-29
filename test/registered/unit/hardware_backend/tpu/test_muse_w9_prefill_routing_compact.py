@@ -989,3 +989,141 @@ def test_w19_inv_perm_zax1_and_qblock_macro32_64_parity_and_aot():
         assert np.array_equal(np.asarray(ip_d), exp_dup)
         assert int(tr_d) == int(gst_d[1])
         assert int(gs_d[5 * 22 + 3]) == int(np.sum(g_dup == (5 * 22 + 3)))
+
+
+def test_w34_compact_block_align_headroom_and_qblock_stack_mxu():
+    """Verify Wave-23 w34 block-aligned Stage-1 compaction Tier-0 headroom, 5-roll parity, and stacked MXU q_block."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.muse_prefill_kernels.eplb import remap_zeroglue_virtual_ids
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.routing_pallas import (
+        pallas_compact_local_packed_keys,
+        pallas_qblock_remap_virtual_ids,
+    )
+
+    eager_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    rng = np.random.default_rng(20261134)
+
+    def _expected_sorted_keys(g_np, go_py, e_loc, ep_sz, me_py, rotate_rs):
+        t_glob = g_np.shape[0]
+        tok_bits = max(1, (t_glob - 1).bit_length())
+        chunk_sz = t_glob // ep_sz
+        flat = g_np.reshape(-1)
+        toks = np.repeat(np.arange(t_glob, dtype=np.int32), 8)
+        rel = flat - go_py
+        mask = (rel >= 0) & (rel < e_loc)
+        sel_rel = rel[mask]
+        sel_tok = toks[mask]
+        if rotate_rs:
+            chip = ((sel_tok // chunk_sz) + (ep_sz - 1) - me_py) % ep_sz
+            sel_tok = chip * chunk_sz + (sel_tok % chunk_sz)
+        return np.sort((sel_rel << tok_bits) | sel_tok)
+
+    with _tpu7x_cpu_context(interpret=False):
+        # 1. Stage-1 block-aligned Tier-0 headroom at 1.20x load (T=24576, n_macro=12, macros_per_blk=3)
+        #    plus T=8192 (n_macro=4, macros_per_blk=1, per-block sentinel padding) and Tier-1 out_mid parity.
+        for t_glob, p_loc, exp_tier, rot_rs in (
+            (24576, 1.20 / 8.0, 0, False),
+            (8192, 1.15 / 8.0, 0, True),
+            (24576, 0.22, 1, True),
+        ):
+            e_loc, ep_sz, me_py = 36, 8, 3
+            go_py = me_py * e_loc
+            g_np = rng.integers(0, ep_sz * e_loc, size=(t_glob, 8), dtype=np.int32)
+            # Replace entries cleanly to achieve target local density p_loc.
+            is_loc_m = rng.random((t_glob, 8)) < p_loc
+            loc_ids = go_py + rng.integers(0, e_loc, size=(t_glob, 8), dtype=np.int32)
+            rem_ids = ((me_py + 1) % ep_sz) * e_loc + rng.integers(
+                0, e_loc, size=(t_glob, 8), dtype=np.int32
+            )
+            g_np = np.where(is_loc_m, loc_ids, rem_ids).astype(np.int32)
+            out32, out_mid, tier = pallas_compact_local_packed_keys(
+                jnp.asarray(g_np),
+                jnp.int32(go_py),
+                jnp.int32(me_py),
+                num_local_experts=e_loc,
+                ep_size=ep_sz,
+                rotate_rs=rot_rs,
+                interpret=eager_interp,
+            )
+            assert int(tier) == exp_tier, f"t_glob={t_glob} p={p_loc}: tier={int(tier)} != {exp_tier}"
+            tok_bits = max(1, (t_glob - 1).bit_length())
+            sentinel_py = e_loc << tok_bits
+            exp_keys = _expected_sorted_keys(g_np, go_py, e_loc, ep_sz, me_py, rot_rs)
+            buf = np.asarray(out32 if exp_tier == 0 else out_mid)
+            got_keys = np.sort(buf[buf < sentinel_py])
+            assert np.array_equal(got_keys, exp_keys)
+            assert np.all(buf[buf >= sentinel_py] == sentinel_py)
+
+        # 2. pallas_qblock_remap_virtual_ids stacked MXU parity including num_replicas > 8 (_rep_rows=16).
+        for ep_sz, base_loc, n_rep, t_tot, rk in (
+            (8, 32, 4, 4096, 2),
+            (16, 16, 6, 4096, 9),
+            (8, 32, 10, 4096, 5),
+        ):
+            e_loc = base_loc + n_rep
+            g_np = rng.integers(0, ep_sz * base_loc, size=(t_tot, 8), dtype=np.int32)
+            g_j, rk_j = jnp.asarray(g_np), jnp.int32(rk)
+            with mock.patch.dict(
+                os.environ, {"SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "0"}
+            ):
+                ref_g, ref_l = remap_zeroglue_virtual_ids(
+                    g_j,
+                    rk_j,
+                    ep_size=ep_sz,
+                    num_local_experts=e_loc,
+                    num_base_local=base_loc,
+                    mode="q_block",
+                    quantum=128,
+                )
+            got_g, got_l = pallas_qblock_remap_virtual_ids(
+                g_j,
+                rk_j,
+                ep_size=ep_sz,
+                num_local_experts=e_loc,
+                num_base_local=base_loc,
+                quantum=128,
+                interpret=eager_interp,
+            )
+            assert np.array_equal(np.asarray(got_g), np.asarray(ref_g))
+            assert np.array_equal(np.asarray(got_l), np.asarray(ref_l))
+
+        # 3. Real libtpu TPU7x AOT compile for updated compact_keys & qblock_remap.
+        topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+        shd8 = jax.sharding.SingleDeviceSharding(topo8.devices[0])
+        comp_cmp = (
+            jax.jit(
+                lambda g, go, me: pallas_compact_local_packed_keys(
+                    g, go, me, num_local_experts=36, ep_size=8, rotate_rs=True
+                )
+            )
+            .trace(
+                jax.ShapeDtypeStruct((24576, 8), jnp.int32, sharding=shd8),
+                jax.ShapeDtypeStruct((), jnp.int32, sharding=shd8),
+                jax.ShapeDtypeStruct((), jnp.int32, sharding=shd8),
+            )
+            .lower()
+            .compile()
+        )
+        assert comp_cmp is not None
+        comp_qb10 = (
+            jax.jit(
+                lambda g, me: pallas_qblock_remap_virtual_ids(
+                    g, me, ep_size=8, num_local_experts=42, num_base_local=32, quantum=128
+                )
+            )
+            .trace(
+                jax.ShapeDtypeStruct((24576, 8), jnp.int32, sharding=shd8),
+                jax.ShapeDtypeStruct((), jnp.int32, sharding=shd8),
+            )
+            .lower()
+            .compile()
+        )
+        assert comp_qb10 is not None
