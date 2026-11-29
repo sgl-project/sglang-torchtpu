@@ -600,6 +600,51 @@ def _shm_all_reduce_uint8_min_checked(
     return polls if out is None else out
 
 
+def _shm_all_reduce_uint8_min_list(
+    polls: List[int], exchange, timeout_s: float
+) -> List[int]:
+    """Zero-tensor elementwise MIN over uint8 poll lists via ShmTagExchange."""
+    n = len(polls)
+    if n == 0:
+        return polls
+    chunk_elems = 5 * exchange.width
+    deadline = time.monotonic() + timeout_s if timeout_s > 0 else None
+    out: Optional[List[int]] = None
+    for off in range(0, n, chunk_elems):
+        m = min(chunk_elems, n - off)
+        if m == 1:
+            words = [polls[off] & 0xFF]
+        elif m <= 5:
+            w = 0
+            for j in range(m):
+                w |= (polls[off + j] & 0xFF) << (8 * j)
+            words = [w]
+        else:
+            words = []
+            for i in range(0, m, 5):
+                w = 0
+                for j in range(min(5, m - i)):
+                    w |= (polls[off + i + j] & 0xFF) << (8 * j)
+                words.append(w)
+        rem = (
+            max(1e-6, deadline - time.monotonic()) if deadline is not None else None
+        )
+        rows = exchange.allgather(words, timeout_s=rem)
+        r0 = rows[0]
+        peers = rows[1:]
+        for k in range(len(words)):
+            w0 = r0[k]
+            if all(row[k] == w0 for row in peers):
+                continue
+            if out is None:
+                out = list(polls)
+            base_i = off + k * 5
+            for j in range(min(5, off + m - base_i)):
+                shift = 8 * j
+                out[base_i + j] = min((row[k] >> shift) & 0xFF for row in rows)
+    return polls if out is None else out
+
+
 def _reduce_status_and_gate_group_failure(polls, pollers, groups):
     """Reduce transfer status before applying the group-wide drain gate."""
     # A single-rank group has nothing to reduce.
@@ -608,13 +653,20 @@ def _reduce_status_and_gate_group_failure(polls, pollers, groups):
         fast_exchange = (
             _get_disagg_poll_shm_exchange(groups[0]) if len(groups) == 1 else None
         )
+        check_count = envs.SGLANG_DISAGGREGATION_POLL_CHECK_COUNT.get()
         if (
             fast_exchange is not None
-            and envs.SGLANG_DISAGGREGATION_POLL_CHECK_COUNT.get()
+            and check_count
             and getattr(fast_exchange, "supports_checked_allgather", False)
             and len(polls) <= 5 * (fast_exchange.width - 1)
         ):
             polls = _shm_all_reduce_uint8_min_checked(
+                polls,
+                fast_exchange,
+                envs.SGLANG_DISAGGREGATION_POLL_ALLREDUCE_TIMEOUT.get(),
+            )
+        elif fast_exchange is not None and not check_count:
+            polls = _shm_all_reduce_uint8_min_list(
                 polls,
                 fast_exchange,
                 envs.SGLANG_DISAGGREGATION_POLL_ALLREDUCE_TIMEOUT.get(),

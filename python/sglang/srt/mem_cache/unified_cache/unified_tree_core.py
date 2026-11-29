@@ -46,7 +46,10 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransferResult,
 )
 from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_WINDOW
-from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.radix_cache import (
+    RadixKey,
+    preferred_device_index_dtype,
+)
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
     CacheAction,
@@ -577,6 +580,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # req_to_token pool (test fixtures), fall back to the allocator's
         # device.
         self.device = _placeholder_device(params)
+        self._device_index_dtype = preferred_device_index_dtype(params)
 
         # The cache builds and owns the component drivers; the tree references
         # them to drive their tree-level hooks, attaching itself as tree_core.
@@ -675,7 +679,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self.write_back_duplicate_reclaim_digest: int = 0
 
         self._empty_device_indices = torch.empty(
-            (0,), dtype=torch.int64, device=self.device
+            (0,), dtype=self._device_index_dtype, device=self.device
         )
         self._empty_match_result = MatchResult(
             device_prefix_len=0,
@@ -1425,7 +1429,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if value is not None:
             value = value[: len(key)]
         else:
-            value = torch.tensor(key.raw_token_ids(), dtype=torch.int64)
+            value = torch.tensor(
+                key.raw_token_ids(), dtype=self._device_index_dtype
+            )
 
         priority = params.priority
         if priority is None:

@@ -318,6 +318,21 @@ class TreeNode:
         return self.last_access_time < other.last_access_time
 
 
+def preferred_device_index_dtype(params: CacheInitParams) -> torch.dtype:
+    """Keep native int32 KV indices on TPU host-resident int32 page tables."""
+    pool = getattr(params, "req_to_token_pool", None)
+    if pool is not None:
+        r2t = getattr(pool, "req_to_token", None)
+        if (
+            str(getattr(pool, "device", "")).startswith("tpu")
+            and r2t is not None
+            and r2t.device.type == "cpu"
+            and r2t.dtype == torch.int32
+        ):
+            return torch.int32
+    return torch.int64
+
+
 class RadixCache(BasePrefixCache):
     def __init__(self, params: CacheInitParams):
         self.disable = params.disable
@@ -326,6 +341,7 @@ class RadixCache(BasePrefixCache):
         self.page_size = params.page_size
         self.is_eagle = params.is_eagle
         self.eviction_policy = params.eviction_policy.lower()
+        self._device_index_dtype = preferred_device_index_dtype(params)
 
         # A disabled tree holds nothing, so it reports no KV events and never
         # evicts; its eviction policy config is not built or validated.
@@ -403,7 +419,7 @@ class RadixCache(BasePrefixCache):
         self.protected_size_ = 0
         self.evictable_leaves.clear()
         self._empty_device_indices = torch.empty(
-            (0,), dtype=torch.int64, device=self.device
+            (0,), dtype=self._device_index_dtype, device=self.device
         )
         self._empty_match_result = MatchResult(
             device_prefix_len=0,
@@ -492,7 +508,9 @@ class RadixCache(BasePrefixCache):
             value = value[: len(key)]
         else:
             # Debug/test fallback: use token ids themselves as values.
-            value = torch.tensor(key.token_ids[: len(key)], dtype=torch.int64)
+            value = torch.tensor(
+                key.token_ids[: len(key)], dtype=self._device_index_dtype
+            )
 
         prefix_len, last_node = self._insert_helper(
             self.root_node, key, value, priority, inserted_len
@@ -521,7 +539,9 @@ class RadixCache(BasePrefixCache):
         if key_limit is not None:
             radix_key = radix_key[:key_limit]
         key_len = len(radix_key)
-        values = kv_indices[:key_len].to(dtype=torch.int64, copy=True)
+        values = kv_indices[:key_len].to(
+            dtype=self._device_index_dtype, copy=True
+        )
 
         # Radix Cache takes one ref in memory pool
         priority = req.priority or 0
@@ -699,6 +719,8 @@ class RadixCache(BasePrefixCache):
             node = node.parent
         if not values:
             return self._empty_device_indices
+        if len(values) == 1:
+            return values[0]
         values.reverse()
         return torch.cat(values)
 

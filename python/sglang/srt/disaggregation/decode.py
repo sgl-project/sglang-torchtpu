@@ -337,34 +337,15 @@ class DecodeReqToTokenPool:
         bump_page_table: bool = True,
         is_decode_step: bool = False,
     ):
-        # Host-resident pool: move device index/value tensors to host scatter.
-        # FIXME: please refactor this inherit from ReqToTokenPool
-        if self.req_to_token.device.type == "cpu":
-            if isinstance(indices, tuple):
-                indices = tuple(i.cpu() if torch.is_tensor(i) else i for i in indices)
-            elif torch.is_tensor(indices):
-                indices = indices.cpu()
-            if torch.is_tensor(values):
-                values = values.cpu()
-        self.req_to_token[indices] = values
-        if bump_page_table:
-            self._bump_page_table_version()
-            if (
-                is_decode_step
-                and self.req_to_token.device.type == "cpu"
-                and isinstance(indices, tuple)
-                and len(indices) == 2
-                and torch.is_tensor(indices[0])
-                and torch.is_tensor(indices[1])
-                and torch.is_tensor(values)
-                and values.device.type == "cpu"
-            ):
-                self.req_to_token._tpu_last_decode_patch = (
-                    self.req_to_token._tpu_page_table_version,
-                    indices[0],
-                    indices[1],
-                    values,
-                )
+        from sglang.srt.mem_cache.memory_pool import write_req_to_token_table
+
+        write_req_to_token_table(
+            self,
+            indices,
+            values,
+            bump_page_table=bump_page_table,
+            is_decode_step=is_decode_step,
+        )
 
     def available_size(self):
         return len(self.free_slots)
