@@ -255,6 +255,17 @@ def _agreed_chunk_env(world_group: Any) -> tuple[float, float] | None:
     return _check_chunk_env(values)
 
 
+def check_chunk_env_agreement() -> None:
+    """Fail every rank at startup when the ranks set the chunk env differently.
+
+    The token buckets depend on it, and the KV budget and the precompile read
+    them before profiling, so ranks that differ would hang in mismatched
+    collectives instead of reaching the check in profile_and_install_cost_model.
+    """
+    if pipeline_prefill_is_chunked():
+        _agreed_chunk_env(get_parallel().world_group)
+
+
 def profile_and_install_cost_model(scheduler: Scheduler) -> None:
     """Profile every stage after compilation and share the slowest cost curve."""
     runner = scheduler.tp_worker.model_runner

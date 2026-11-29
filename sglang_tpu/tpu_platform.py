@@ -1884,6 +1884,9 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang_tpu.twolevel_allreduce import register_from_parallel_state
 
         register_from_parallel_state()
+        from sglang_tpu.pp_chunk_scheduler import check_chunk_env_agreement
+
+        check_chunk_env_agreement()
 
     # ------------------------------------------------------------------
     # MultiPlatformOp integration

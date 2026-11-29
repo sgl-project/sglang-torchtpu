@@ -638,5 +638,66 @@ def test_a_slow_stage_still_sets_the_cost(monkeypatch):
     assert models[0] == _install_profiled_models(monkeypatch, ms=stage_one).models[0]
 
 
+def _two_rank_world(monkeypatch, *, chunked=True):
+    monkeypatch.setattr(
+        pp_chunk_scheduler, "pipeline_prefill_is_chunked", lambda: chunked
+    )
+    monkeypatch.setattr(
+        pp_chunk_scheduler,
+        "get_parallel",
+        lambda: NS(world_group=NS(world_size=2, cpu_group=(0, 1))),
+    )
+
+
+@pytest.mark.parametrize("flags", [(True, False), (False, True)])
+def test_dynamic_chunks_mismatch_fails_every_rank_at_startup(monkeypatch, flags):
+    """The KV budget and the precompile read token buckets that depend on the
+    flag; ranks that differ must fail before either reads them."""
+    _two_rank_world(monkeypatch)
+    for flag in flags:
+        monkeypatch.setenv("SGLANG_TPU_PP_DYNAMIC_CHUNKS", str(int(flag)))
+        sent = []
+
+        def all_gather_object(out, obj, group):
+            assert group == (0, 1)
+            sent.append(obj[0])
+            out[:] = [(f, *obj[1:]) for f in flags]
+
+        monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+        with pytest.raises(ValueError, match="DYNAMIC_CHUNKS must be the same"):
+            pp_chunk_scheduler.check_chunk_env_agreement()
+        assert sent == [flag]
+
+
+def test_startup_check_skips_servers_without_chunked_pipeline_prefill(monkeypatch):
+    _two_rank_world(monkeypatch, chunked=False)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda *args, **kwargs: pytest.fail("no gather without chunked PP prefill"),
+    )
+    pp_chunk_scheduler.check_chunk_env_agreement()
+
+
+def test_parallel_group_setup_checks_the_chunk_env_before_the_model_loads(
+    monkeypatch,
+):
+    """prepare_model_parallel_groups runs once per worker process, after the
+    world group exists and before the model, KV budget and precompile."""
+    from sglang_tpu import pp_stage_chips, twolevel_allreduce
+    from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+    calls = []
+    monkeypatch.setattr(pp_stage_chips, "validate_chips_for_pp", lambda p: None)
+    monkeypatch.setattr(
+        twolevel_allreduce, "register_from_parallel_state", lambda: None
+    )
+    monkeypatch.setattr(
+        pp_chunk_scheduler, "check_chunk_env_agreement", lambda: calls.append(1)
+    )
+    TpuSRTPlatform.prepare_model_parallel_groups(NS())
+    assert calls == [1]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
