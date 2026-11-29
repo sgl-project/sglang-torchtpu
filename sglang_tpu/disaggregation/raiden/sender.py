@@ -1524,7 +1524,8 @@ class RaidenKVSender(CommonKVSender):
         if self.kv_mgr.is_dummy_cp_rank:
             self.conclude_state = KVPoll.Success
             return KVPoll.Success
-        self.kv_mgr._drain_engine()
+        if not getattr(self.kv_mgr, "_in_batched_poll", False):
+            self.kv_mgr._drain_engine()
         # A recorded failure outranks a completion that lands after it, and
         # Failed is withheld while a stage or push still reads the room's
         # pages -- the scheduler frees them on it.

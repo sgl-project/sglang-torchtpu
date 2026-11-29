@@ -82,6 +82,7 @@ from sglang.srt.disaggregation.utils import (
     get_kv_transfer_buf_infos,
     get_pd_kv_layout,
     get_qsa_pending_state_indices,
+    init_disagg_poll_shm_exchange,
     is_mla_backend,
     is_unadmitted_reject,
     kv_layout_signature,
@@ -564,6 +565,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # Destinations published or deferred, but not yet on the transfer queue.
         self._num_published_destinations = 0
         self.attn_cp_cpu_group = attn_cp_cpu_group
+        init_disagg_poll_shm_exchange(self.gloo_group, self.attn_cp_cpu_group)
         # A page-index readback on the WAR-fenced schedule stream would wait on the
         # in-flight forward, so publish on the next call, off that stream.
         self._defer_publish = (
@@ -1790,6 +1792,17 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     ) -> Tuple[List[DecodeRequest], List[DecodeRequest]]:
         """Move the preallocated requests from the pending queue (FIFO) into
         `dst`, the transfer queue's list; return them and the failed ones."""
+        with self._use_host_staged_admission_stats(_HostStagedAdmissionStats()):
+            return self._move_preallocated_inner(
+                dst, pp_good_rids=pp_good_rids, pp_bad_rids=pp_bad_rids
+            )
+
+    def _move_preallocated_inner(
+        self,
+        dst: ReqList,
+        pp_good_rids: Optional[List[str]] = None,
+        pp_bad_rids: Optional[List[str]] = None,
+    ) -> Tuple[List[DecodeRequest], List[DecodeRequest]]:
         is_pp_mode = self.pp_size > 1
         if is_pp_mode and (pp_good_rids is None or pp_bad_rids is None):
             raise ValueError("PP consensus is required when pp_size > 1")
@@ -3542,6 +3555,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         )
         self.gloo_group = get_parallel().attn_tp_group.cpu_group
         self.attn_cp_cpu_group = attn_cp_cpu_group
+        init_disagg_poll_shm_exchange(self.gloo_group, self.attn_cp_cpu_group)
         self.req_to_metadata_buffer_idx_allocator = req_to_metadata_buffer_idx_allocator
         self.tp_rank = get_parallel().tp_rank
         self.metadata_buffers = metadata_buffers
@@ -4335,6 +4349,11 @@ class SchedulerDisaggregationDecodeMixin:
         defer_prealloc = (
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
             and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+        ) or (
+            _is_tpu
+            and self.kv_free_fence is not None
+            and not self.use_overlap_streams
+            and not self.enable_hisparse
         )
 
         def pop_and_process():
@@ -4384,12 +4403,17 @@ class SchedulerDisaggregationDecodeMixin:
                 batch_result = self.run_batch(batch)
                 # Allocation may read page indices back to the host. Submit it
                 # before the scheduler's WAR wait, after launching this forward.
-                if prealloc_deferred:
+                if prealloc_deferred and self.kv_free_fence is None:
                     self._preallocate_new_requests()
                 self._apply_war_barrier()
                 self.result_queue.append((batch.copy(), batch_result))
                 if self.kv_free_fence is not None:
                     self.kv_free_fence.on_forward_launched(batch_result)
+                # With KVFreeFence, run deferred prealloc after on_forward_launched
+                # so the launched forward is recorded in _in_flight before any
+                # prealloc allocation/eviction runs in the overlap shadow.
+                if prealloc_deferred and self.kv_free_fence is not None:
+                    self._preallocate_new_requests()
             else:
                 if prealloc_deferred:
                     self._preallocate_new_requests()

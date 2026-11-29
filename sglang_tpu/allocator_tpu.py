@@ -42,6 +42,18 @@ from sglang_tpu.kv_free_fence import HeldPages
 _ALLOC_DECODE_FAST_PATH = tpu_envs.SGLANG_TPU_ALLOC_DECODE_FAST_PATH.get()
 
 
+_PAGE_OFFSETS_CACHE: dict[tuple[int, torch.dtype], torch.Tensor] = {}
+
+
+def _get_page_offsets(page_size: int, dtype: torch.dtype) -> torch.Tensor:
+    key = (page_size, dtype)
+    offsets = _PAGE_OFFSETS_CACHE.get(key)
+    if offsets is None:
+        offsets = torch.arange(page_size, dtype=dtype, device="cpu")
+        _PAGE_OFFSETS_CACHE[key] = offsets
+    return offsets
+
+
 def alloc_extend_vectorized_cpu(
     prefix_lens: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -65,6 +77,23 @@ def alloc_extend_vectorized_cpu(
     Request 0 gets [23, 40, 41, 42, 43, 108], request 1 gets [140, 141],
     and request 2 gets [49, 50, 51]. Free page 42 is unused.
     """
+    # Fast path for bs=1, prefix_len=0 (1P1D prealloc, SWA tail, fresh single-req prefill):
+    # directly broadcast page bases + offsets instead of allocating 12 full-length int64 temps.
+    if prefix_lens.numel() == 1 and int(prefix_lens[0]) == 0:
+        total = int(seq_lens[0])
+        if total <= 0:
+            return
+        num_pages = (total + page_size - 1) // page_size
+        offsets = _get_page_offsets(page_size, out_indices.dtype)
+        if num_pages == 1:
+            base = int(free_pages[0]) * page_size
+            out_indices[:total] = offsets[:total] + base
+            return
+        pages = free_pages[:num_pages].to(out_indices.dtype)
+        slots = (pages.unsqueeze(1) * page_size + offsets).reshape(-1)
+        out_indices[:total] = slots[:total]
+        return
+
     prefix_lens = prefix_lens.to(torch.int64)
     seq_lens = seq_lens.to(torch.int64)
     last_loc = last_loc.to(torch.int64)

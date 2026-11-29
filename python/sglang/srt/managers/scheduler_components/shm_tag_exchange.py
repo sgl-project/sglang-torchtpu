@@ -27,6 +27,7 @@ import os
 import socket
 import time
 from array import array
+from datetime import timedelta
 from multiprocessing import shared_memory
 from typing import Dict, List, Optional, Sequence
 from unittest.mock import patch
@@ -87,7 +88,9 @@ class ShmTagExchange:
         )
         dist.barrier(group=group)
 
-    def allgather(self, values: Sequence[int]) -> List[List[int]]:
+    def allgather(
+        self, values: Sequence[int], timeout_s: Optional[float] = None
+    ) -> List[List[int]]:
         """Every rank passes the same number of values, each in [0, 2**40)."""
         n = len(values)
         assert n <= self.width and self.rows == self.world
@@ -95,7 +98,7 @@ class ShmTagExchange:
         tag = self.seq & _TAG_MASK
         base = (self.seq & 1) * self.rows * self.width
         self._store(base + self.rank * self.width, values, tag)
-        return self._wait_rows(base, n, tag)
+        return self._wait_rows(base, n, tag, timeout_s=timeout_s)
 
     def publish_rows(self, table: Sequence[Sequence[int]]) -> None:
         """Single writer: stores every row of this call; the other ranks call read_rows."""
@@ -105,10 +108,14 @@ class ShmTagExchange:
         for r, row in enumerate(table):
             self._store(base + r * self.width, row, tag)
 
-    def read_rows(self, n: int) -> List[List[int]]:
+    def read_rows(
+        self, n: int, timeout_s: Optional[float] = None
+    ) -> List[List[int]]:
         self.seq += 1
         tag = self.seq & _TAG_MASK
-        return self._wait_rows((self.seq & 1) * self.rows * self.width, n, tag)
+        return self._wait_rows(
+            (self.seq & 1) * self.rows * self.width, n, tag, timeout_s=timeout_s
+        )
 
     def _store(self, start: int, values: Sequence[int], tag: int) -> None:
         tagged = tag << _VAL_BITS
@@ -117,9 +124,14 @@ class ShmTagExchange:
                 raise ValueError(f"shm exchange value out of range: {v}")
             self.table[start + i] = tagged | v
 
-    def _wait_rows(self, base: int, n: int, tag: int) -> List[List[int]]:
+    def _wait_rows(
+        self, base: int, n: int, tag: int, timeout_s: Optional[float] = None
+    ) -> List[List[int]]:
         t = self.table
         out: List[List[int]] = []
+        wait_timeout = (
+            timeout_s if timeout_s is not None and timeout_s > 0 else self.timeout_s
+        )
         deadline = None
         for r in range(self.rows):
             row = base + r * self.width
@@ -128,10 +140,10 @@ class ShmTagExchange:
                 x = t[row + i]
                 while (x >> _VAL_BITS) != tag:
                     if deadline is None:
-                        deadline = time.monotonic() + self.timeout_s
+                        deadline = time.monotonic() + wait_timeout
                     elif time.monotonic() > deadline:
                         raise RuntimeError(
-                            f"shm exchange timed out after {self.timeout_s:.0f}s waiting "
+                            f"shm exchange timed out after {wait_timeout:.3f}s waiting "
                             f"for rank {r} (seq {self.seq}); a peer scheduler is stuck or dead"
                         )
                     os.sched_yield()
@@ -172,13 +184,25 @@ class _LeaderLink:
             server.close()
         else:
             self.sock = socket.create_connection(box[0], timeout=timeout_s)
+        self.default_timeout_s = timeout_s
         self.sock.settimeout(timeout_s)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
-    def swap(self, payload: bytes) -> bytes:
-        self.sock.sendall(len(payload).to_bytes(4, "little") + payload)
-        size = int.from_bytes(self._recv_exact(4), "little")
-        return self._recv_exact(size)
+    def swap(self, payload: bytes, timeout_s: Optional[float] = None) -> bytes:
+        use_timeout = timeout_s is not None and timeout_s > 0
+        if use_timeout:
+            self.sock.settimeout(timeout_s)
+        try:
+            self.sock.sendall(len(payload).to_bytes(4, "little") + payload)
+            size = int.from_bytes(self._recv_exact(4), "little")
+            return self._recv_exact(size)
+        except TimeoutError as e:
+            raise RuntimeError(
+                f"Shared-memory exchange leader link timed out after {timeout_s:.3f}s"
+            ) from e
+        finally:
+            if use_timeout:
+                self.sock.settimeout(self.default_timeout_s)
 
     def _recv_exact(self, n: int) -> bytes:
         buf = bytearray()
@@ -232,15 +256,25 @@ class HierTagExchange:
         ):
             self.link = _LeaderLink(self.leaders, host == 0, self.local.timeout_s)
 
-    def allgather(self, values: Sequence[int]) -> List[List[int]]:
+    def allgather(
+        self, values: Sequence[int], timeout_s: Optional[float] = None
+    ) -> List[List[int]]:
         n = len(values)
-        rows_here = self.local.allgather(values)
+        deadline = (
+            time.monotonic() + timeout_s
+            if timeout_s is not None and timeout_s > 0
+            else None
+        )
+        rows_here = self.local.allgather(values, timeout_s=timeout_s)
+        rem = max(1e-6, deadline - time.monotonic()) if deadline is not None else None
         if not self.is_leader:
-            return self.full.read_rows(n)
+            return self.full.read_rows(n, timeout_s=rem)
         mine = [v for row in rows_here for v in row]
         if self.link is not None:
             peer = array("q")
-            peer.frombytes(self.link.swap(array("q", mine).tobytes()))
+            peer.frombytes(
+                self.link.swap(array("q", mine).tobytes(), timeout_s=rem)
+            )
             per_host = (
                 [mine, peer.tolist()] if self.host == 0 else [peer.tolist(), mine]
             )
@@ -248,7 +282,14 @@ class HierTagExchange:
             flat = torch.zeros(self.local_max * n, dtype=torch.int64)
             flat[: len(mine)] = torch.tensor(mine, dtype=torch.int64)
             outs = [torch.empty_like(flat) for _ in self.members]
-            dist.all_gather(outs, flat, group=self.leaders)
+            if rem is not None:
+                work = dist.all_gather(outs, flat, group=self.leaders, async_op=True)
+                if not work.wait(timeout=timedelta(seconds=rem)):
+                    raise RuntimeError(
+                        f"Hierarchical shm exchange leader all_gather timed out after {timeout_s:.3f}s"
+                    )
+            else:
+                dist.all_gather(outs, flat, group=self.leaders)
             per_host = [out.tolist() for out in outs]
         table: List[List[int]] = [[] for _ in range(self.world)]
         for m, vals in zip(self.members, per_host):
@@ -259,6 +300,13 @@ class HierTagExchange:
 
 
 _EXCHANGES: Dict[tuple, object] = {}
+
+
+def get_existing_shm_exchange(group: Optional[dist.ProcessGroup], kind: str):
+    """Non-collective lookup of an already-initialized exchange, or None."""
+    if group is None:
+        return None
+    return _EXCHANGES.get((id(group), kind))
 
 
 def get_shm_exchange(

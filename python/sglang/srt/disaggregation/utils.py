@@ -373,6 +373,90 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
                 polls[i] = int(KVPoll.Transferring)
 
 
+_DISAGG_POLL_SHM_KIND = "dpoll"
+_INT32_BIAS = 1 << 31
+
+
+def init_disagg_poll_shm_exchange(*groups: Optional[dist.ProcessGroup]) -> None:
+    """Pre-warm shared-memory poll exchanges at startup (collective per group).
+
+    Must run during queue init while all ranks are alive so first-call rank
+    desyncs in `_all_reduce_min_bounded` never hang inside lazy group setup.
+    """
+    if not dist.is_initialized() or not envs.SGLANG_OPT_SCHEDULER_SHM_SYNC.get():
+        return
+    from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
+        get_shm_exchange,
+    )
+
+    for group in groups:
+        if group is not None and isinstance(group, dist.ProcessGroup):
+            get_shm_exchange(group, _DISAGG_POLL_SHM_KIND, multihost=True)
+
+
+def _get_disagg_poll_shm_exchange(group: dist.ProcessGroup):
+    from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
+        get_existing_shm_exchange,
+    )
+
+    return get_existing_shm_exchange(group, _DISAGG_POLL_SHM_KIND)
+
+
+def _shm_all_reduce_uint8_min(
+    tensor: torch.Tensor, exchange, timeout_s: float
+) -> None:
+    """In-place elementwise MIN over a 1-D CPU uint8 tensor via ShmTagExchange.
+
+    Packs 5 uint8 values per 40-bit SHM slot (40 elements per call at width=8).
+    """
+    vals = tensor.tolist()
+    n = len(vals)
+    if n == 0:
+        return
+    chunk_elems = 5 * exchange.width
+    deadline = time.monotonic() + timeout_s if timeout_s > 0 else None
+    changed = False
+    for off in range(0, n, chunk_elems):
+        m = min(chunk_elems, n - off)
+        words = []
+        for i in range(0, m, 5):
+            w = 0
+            for j in range(min(5, m - i)):
+                w |= (vals[off + i + j] & 0xFF) << (8 * j)
+            words.append(w)
+        rem = (
+            max(1e-6, deadline - time.monotonic()) if deadline is not None else None
+        )
+        rows = exchange.allgather(words, timeout_s=rem)
+        for k, w0 in enumerate(rows[0]):
+            if all(row[k] == w0 for row in rows[1:]):
+                continue
+            changed = True
+            base_i = k * 5
+            for j in range(min(5, m - base_i)):
+                shift = 8 * j
+                vals[off + base_i + j] = min((row[k] >> shift) & 0xFF for row in rows)
+    if changed:
+        tensor.copy_(torch.tensor(vals, dtype=torch.uint8))
+
+
+def _shm_all_reduce_int32_flags(
+    flags: List[int], exchange, op: dist.ReduceOp
+) -> List[int]:
+    """MIN/MAX reduction of int32 flags via ShmTagExchange using +(1<<31) bias."""
+    n = len(flags)
+    width = exchange.width
+    reduce_fn = min if op == dist.ReduceOp.MIN else max
+    out: List[int] = []
+    for off in range(0, n, width):
+        chunk = [(int(v) + _INT32_BIAS) for v in flags[off : off + width]]
+        rows = exchange.allgather(chunk)
+        m = len(chunk)
+        for j in range(m):
+            out.append(reduce_fn(row[j] for row in rows) - _INT32_BIAS)
+    return out
+
+
 def _all_reduce_min_bounded(tensor: torch.Tensor, group: dist.ProcessGroup) -> None:
     """MIN all_reduce that raises instead of parking when a peer never arrives.
 
@@ -382,6 +466,15 @@ def _all_reduce_min_bounded(tensor: torch.Tensor, group: dist.ProcessGroup) -> N
     health endpoints that do not depend on forward progress keep answering.
     """
     timeout_s = envs.SGLANG_DISAGGREGATION_POLL_ALLREDUCE_TIMEOUT.get()
+    if (
+        tensor.dtype == torch.uint8
+        and tensor.device.type == "cpu"
+        and tensor.dim() == 1
+    ):
+        exchange = _get_disagg_poll_shm_exchange(group)
+        if exchange is not None:
+            _shm_all_reduce_uint8_min(tensor, exchange, timeout_s)
+            return
     if timeout_s <= 0:
         dist.all_reduce(tensor, op=dist.ReduceOp.MIN, group=group)
         return
@@ -650,6 +743,11 @@ def all_reduce_flags(
     same number of entries in the same order. Empty or single-rank: unchanged."""
     if not flags or dist.get_world_size(group) == 1:
         return flags
+
+    if op in (dist.ReduceOp.MIN, dist.ReduceOp.MAX):
+        exchange = _get_disagg_poll_shm_exchange(group)
+        if exchange is not None:
+            return _shm_all_reduce_int32_flags(flags, exchange, op)
 
     tensor_to_reduce = torch.tensor(flags, dtype=torch.int32, device="cpu")
     dist.all_reduce(tensor_to_reduce, op=op, group=group)

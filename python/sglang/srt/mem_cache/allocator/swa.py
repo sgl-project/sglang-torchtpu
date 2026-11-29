@@ -483,7 +483,24 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             mapping_full_indices[-swa_tail_len:], alloc_swa_indices
         )
         if swa_tail_len < extend_num_tokens:
-            self.clear_full_to_swa_mapping(mapping_full_indices[:-swa_tail_len])
+            non_tail = mapping_full_indices[:-swa_tail_len]
+            mapping = self.full_to_swa_index_mapping
+            if (
+                _is_tpu
+                and mapping.device.type == "cpu"
+                and int(prefix_lens_cpu[0]) == 0
+                and non_tail.numel() >= self.page_size
+                and (mapping.numel() - 1) % self.page_size == 0
+            ):
+                ps = self.page_size
+                n_full = (non_tail.numel() // ps) * ps
+                whole_pages = (non_tail[:n_full:ps] // ps).to(torch.int64)
+                self._bump_swa_map_version()
+                mapping[:-1].view(-1, ps)[whole_pages] = 0
+                if n_full < non_tail.numel():
+                    mapping[non_tail[n_full:].to(torch.int64)] = 0
+            else:
+                self.clear_full_to_swa_mapping(non_tail)
         return alloc_full_indices
 
     def alloc_decode(
