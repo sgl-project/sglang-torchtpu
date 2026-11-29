@@ -115,6 +115,7 @@ def _unpack_rpad_scope_refs(
     rpa_kv_pack_bd4: bool,
     rpa_cfg,
     rpa_use_grp_vec: bool,
+    has_short_full: bool = False,
 ) -> tuple:
     """Unpack Scope 2 / Scope 3 RPAd VMEM buffers from a scoped ref iterator."""
     rpad_q_vmem = next(s_it)
@@ -130,7 +131,7 @@ def _unpack_rpad_scope_refs(
     )
     init_sv_vmem_ref = (
         next(s_it)
-        if (getattr(rpa_cfg, "hoist_new_kv", False) or rpa_use_grp_vec)
+        if (getattr(rpa_cfg, "hoist_new_kv", False) or rpa_use_grp_vec or has_short_full)
         else None
     )
     return (
@@ -143,6 +144,221 @@ def _unpack_rpad_scope_refs(
         kv_write_vmem_ref,
         init_sv_vmem_ref,
     )
+
+
+def _prepare_rpad_dmas_maybe_short(
+    *,
+    kv_lens_ref,
+    page_indices_ref,
+    cu_q_lens_ref,
+    cu_kv_lens_ref,
+    distribution_ref,
+    kv_cache_hbm_ref,
+    bkv_vmem_ref,
+    bkv_sems,
+    sliding_window: int | None,
+    cfg,
+    one_block_per_seq: bool,
+    kv_pack_dense2: bool,
+    kv_pack_bd4: bool,
+    interpret_mode: bool,
+    b_tokens: int,
+    init_sv_vmem_ref,
+    use_grp_vec: bool,
+    short_cfg=None,
+    short_cap_tokens: int = 0,
+    short_meta_smem=None,
+    skip_kv_write: bool = True,
+):
+    """Pre-start RPAd DMAs, branching in-kernel to ``short_cfg`` when active full-attn KV fits."""
+    from jax import lax
+    from jax.experimental import pallas as pl
+    from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
+        prepare_and_start_rpad_dmas,
+    )
+
+    if short_cfg is None:
+        return prepare_and_start_rpad_dmas(
+            kv_lens_ref=kv_lens_ref,
+            page_indices_ref=page_indices_ref,
+            cu_q_lens_ref=cu_q_lens_ref,
+            cu_kv_lens_ref=cu_kv_lens_ref,
+            distribution_ref=distribution_ref,
+            kv_cache_hbm_ref=kv_cache_hbm_ref,
+            bkv_vmem_ref=bkv_vmem_ref,
+            bkv_sems=bkv_sems,
+            sliding_window=sliding_window,
+            cfg=cfg,
+            one_block_per_seq=one_block_per_seq,
+            decode_query_size=1,
+            kv_pack_dense2=kv_pack_dense2,
+            interpret_mode=interpret_mode,
+            b_tokens=b_tokens,
+            init_sv_vmem_ref=init_sv_vmem_ref,
+            use_grp_vec=use_grp_vec,
+            kv_pack_bd4=kv_pack_bd4,
+        )
+
+    max_num_seqs = kv_lens_ref.shape[0]
+    n_act = jnp.clip(distribution_ref[0], 0, max_num_seqs)
+    max_kvl = lax.fori_loop(
+        0,
+        n_act,
+        lambda s_i, mx: jnp.maximum(
+            mx,
+            jnp.where(
+                (cu_q_lens_ref[s_i + 1] - cu_q_lens_ref[s_i]) > 0,
+                kv_lens_ref[s_i],
+                jnp.int32(0),
+            ),
+        ),
+        jnp.int32(0),
+    )
+    kvl_thresh = jnp.int32(short_cap_tokens + (1 if skip_kv_write else 0))
+    is_short = max_kvl <= kvl_thresh
+    short_meta_smem[0] = jnp.where(is_short, jnp.int32(1), jnp.int32(0))
+
+    @pl.when(is_short)
+    def _prestart_short():
+        pre_s = prepare_and_start_rpad_dmas(
+            kv_lens_ref=kv_lens_ref,
+            page_indices_ref=page_indices_ref,
+            cu_q_lens_ref=cu_q_lens_ref,
+            cu_kv_lens_ref=cu_kv_lens_ref,
+            distribution_ref=distribution_ref,
+            kv_cache_hbm_ref=kv_cache_hbm_ref,
+            bkv_vmem_ref=bkv_vmem_ref,
+            bkv_sems=bkv_sems,
+            sliding_window=None,
+            cfg=short_cfg,
+            one_block_per_seq=True,
+            decode_query_size=1,
+            kv_pack_dense2=kv_pack_dense2,
+            interpret_mode=interpret_mode,
+            b_tokens=b_tokens,
+            init_sv_vmem_ref=init_sv_vmem_ref,
+            use_grp_vec=True,
+            kv_pack_bd4=kv_pack_bd4,
+        )
+        short_meta_smem[1] = pre_s[0].astype(jnp.int32)
+        short_meta_smem[2] = pre_s[1].astype(jnp.int32)
+        short_meta_smem[3] = jnp.where(pre_s[2], jnp.int32(1), jnp.int32(0))
+
+    return None
+
+
+def _run_rpad_vmem_maybe_short(
+    *,
+    kv_lens_ref,
+    page_indices_ref,
+    cu_q_lens_ref,
+    cu_kv_lens_ref,
+    distribution_ref,
+    q_vmem_ref,
+    kv_merged_vmem_ref,
+    gate_vmem_ref,
+    kv_cache_hbm_ref,
+    o_out_vmem_ref,
+    updated_kv_cache_hbm_ref,
+    bkv_vmem_ref,
+    state_vmem_ref,
+    o_vmem_ref,
+    kv_write_vmem_ref,
+    init_sv_vmem_ref,
+    written_cnt_smem_ref,
+    bkv_sems,
+    cache_write_sem,
+    sm_scale: float,
+    sliding_window: int | None,
+    k_scale: float | None,
+    v_scale: float | None,
+    cfg,
+    one_block_per_seq: bool,
+    out_norm_eps: float,
+    kv_pack_dense2: bool,
+    kv_pack_bd4: bool,
+    interpret_mode: bool,
+    prestarted_bkv_state,
+    use_grp_vec: bool,
+    skip_kv_write: bool,
+    short_cfg=None,
+    short_meta_smem=None,
+) -> None:
+    """Execute VMEM RPAd core, dispatching in-kernel to ``short_cfg`` when active KV fits."""
+    from jax.experimental import pallas as pl
+    from sglang_tpu.attention.pallas.rpa_v3_decode_fast import _run_rpad_vmem_core
+
+    common_kw = dict(
+        kv_lens_ref=kv_lens_ref,
+        page_indices_ref=page_indices_ref,
+        cu_q_lens_ref=cu_q_lens_ref,
+        cu_kv_lens_ref=cu_kv_lens_ref,
+        distribution_ref=distribution_ref,
+        q_vmem_ref=q_vmem_ref,
+        kv_merged_vmem_ref=kv_merged_vmem_ref,
+        gate_vmem_ref=gate_vmem_ref,
+        kv_cache_hbm_ref=kv_cache_hbm_ref,
+        o_out_vmem_ref=o_out_vmem_ref,
+        updated_kv_cache_hbm_ref=updated_kv_cache_hbm_ref,
+        bkv_vmem_ref=bkv_vmem_ref,
+        state_vmem_ref=state_vmem_ref,
+        o_vmem_ref=o_vmem_ref,
+        kv_write_vmem_ref=kv_write_vmem_ref,
+        init_sv_vmem_ref=init_sv_vmem_ref,
+        written_cnt_smem_ref=written_cnt_smem_ref,
+        bkv_sems=bkv_sems,
+        cache_write_sem=cache_write_sem,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        decode_query_size=1,
+        in_kernel_pack2=True,
+        has_gate=True,
+        out_norm_eps=out_norm_eps,
+        kv_pack_dense2=kv_pack_dense2,
+        interpret_mode=interpret_mode,
+        skip_kv_write=skip_kv_write,
+        kv_pack_bd4=kv_pack_bd4,
+    )
+    if short_cfg is None:
+        _run_rpad_vmem_core(
+            **common_kw,
+            sliding_window=sliding_window,
+            cfg=cfg,
+            one_block_per_seq=one_block_per_seq,
+            prestarted_bkv_state=prestarted_bkv_state,
+            use_grp_vec=use_grp_vec,
+        )
+        return
+
+    is_short = short_meta_smem[0] != jnp.int32(0)
+
+    @pl.when(is_short)
+    def _run_short():
+        pre_s = (
+            short_meta_smem[1],
+            short_meta_smem[2],
+            short_meta_smem[3] != jnp.int32(0),
+        )
+        _run_rpad_vmem_core(
+            **common_kw,
+            sliding_window=None,
+            cfg=short_cfg,
+            one_block_per_seq=True,
+            prestarted_bkv_state=pre_s,
+            use_grp_vec=True,
+        )
+
+    @pl.when(~is_short)
+    def _run_long():
+        _run_rpad_vmem_core(
+            **common_kw,
+            sliding_window=sliding_window,
+            cfg=cfg,
+            one_block_per_seq=one_block_per_seq,
+            prestarted_bkv_state=prestarted_bkv_state,
+            use_grp_vec=use_grp_vec,
+        )
 
 
 def _b1_moe_b2_chip_sharded_impl(
@@ -188,6 +404,9 @@ def _b1_moe_b2_chip_sharded_impl(
     rpa_kv_pack_bd4: bool = False,
     rpa_use_grp_vec: bool = False,
     rpa_skip_kv_write: bool = False,
+    rpa_short_cfg=None,
+    rpa_short_cap_tokens: int = 0,
+    rpa_short_meta_off: int = 0,
     step_c_moe_is_scope1: tuple[bool, ...] = (),
     step_c_n_moe_outer: int = 0,
     step_c_n_moe_scope1: int = 0,
@@ -739,7 +958,16 @@ def _b1_moe_b2_chip_sharded_impl(
             if qkv_vmem_override is not None
             else mate_recv.at[:, pl.ds(0, qkv_cols)]
         )
-        mate_tok_slice = send_half.at[pl.ds(0, rows_per_rank), :]
+        # Keep 2-scope ts1 mate_tok_slice off next_in_vmem (remote ICI target in _ag has no pre-AG barrier).
+        mate_tok_slice = (
+            my_pair_bf16.at[pl.ds(0, rows_per_rank), :]
+            if (sharded_moe_in and not use_3scope)
+            else (
+                send_half.at[pl.ds(0, rows_per_rank), :]
+                if sharded_moe_in
+                else b2_scalar_dummy_post
+            )
+        )
         moe_full_slice = (
             moe_full_override
             if moe_full_override is not None
@@ -747,11 +975,6 @@ def _b1_moe_b2_chip_sharded_impl(
         )
 
         if rpad_refs is not None:
-            from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
-                _run_rpad_vmem_core,
-                prepare_and_start_rpad_dmas,
-            )
-
             (
                 rpad_q_vmem,
                 rpad_kv_vmem,
@@ -762,10 +985,15 @@ def _b1_moe_b2_chip_sharded_impl(
                 kv_write_vmem_ref,
                 init_sv_vmem_ref,
             ) = rpad_refs
+            short_meta_smem = (
+                written_cnt_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
+                if rpa_short_cfg is not None
+                else None
+            )
             pre_state_holder = []
 
             def _after_qkv_epi() -> None:
-                pre_state = prepare_and_start_rpad_dmas(
+                pre_state = _prepare_rpad_dmas_maybe_short(
                     kv_lens_ref=kv_lens_ref,
                     page_indices_ref=page_indices_ref,
                     cu_q_lens_ref=cu_q_lens_ref,
@@ -777,13 +1005,16 @@ def _b1_moe_b2_chip_sharded_impl(
                     sliding_window=rpa_sliding_window,
                     cfg=rpa_cfg,
                     one_block_per_seq=rpa_one_block_per_seq,
-                    decode_query_size=1,
                     kv_pack_dense2=rpa_kv_pack_dense2,
+                    kv_pack_bd4=rpa_kv_pack_bd4,
                     interpret_mode=interpret_mode,
                     b_tokens=rows,
                     init_sv_vmem_ref=init_sv_vmem_ref,
                     use_grp_vec=rpa_use_grp_vec,
-                    kv_pack_bd4=rpa_kv_pack_bd4,
+                    short_cfg=rpa_short_cfg,
+                    short_cap_tokens=rpa_short_cap_tokens,
+                    short_meta_smem=short_meta_smem,
+                    skip_kv_write=rpa_skip_kv_write,
                 )
                 pre_state_holder.append(pre_state)
 
@@ -907,7 +1138,7 @@ def _b1_moe_b2_chip_sharded_impl(
                 q_for_rpa = rpad_q_vmem.at[:, pl.ds(0, 8), :]
             else:
                 q_for_rpa = rpad_q_vmem
-            _run_rpad_vmem_core(
+            _run_rpad_vmem_maybe_short(
                 kv_lens_ref=kv_lens_ref,
                 page_indices_ref=page_indices_ref,
                 cu_q_lens_ref=cu_q_lens_ref,
@@ -933,16 +1164,15 @@ def _b1_moe_b2_chip_sharded_impl(
                 v_scale=rpa_v_scale,
                 cfg=rpa_cfg,
                 one_block_per_seq=rpa_one_block_per_seq,
-                decode_query_size=1,
-                in_kernel_pack2=True,
-                has_gate=True,
                 out_norm_eps=rpa_out_norm_eps,
                 kv_pack_dense2=rpa_kv_pack_dense2,
+                kv_pack_bd4=rpa_kv_pack_bd4,
                 interpret_mode=interpret_mode,
                 prestarted_bkv_state=(pre_state_holder[0] if pre_state_holder else None),
                 use_grp_vec=rpa_use_grp_vec,
                 skip_kv_write=rpa_skip_kv_write,
-                kv_pack_bd4=rpa_kv_pack_bd4,
+                short_cfg=rpa_short_cfg,
+                short_meta_smem=short_meta_smem,
             )
             _dma_wait(out_stream_chip_hbm, sems["s_out_sem"].at[0])
 
@@ -1484,6 +1714,7 @@ def _b1_moe_b2_chip_sharded_impl(
                     rpa_kv_pack_bd4=rpa_kv_pack_bd4,
                     rpa_cfg=rpa_cfg,
                     rpa_use_grp_vec=rpa_use_grp_vec,
+                    has_short_full=(rpa_short_cfg is not None),
                 )
                 if (has_rpad and not final_norm_only)
                 else None
@@ -1516,11 +1747,6 @@ def _b1_moe_b2_chip_sharded_impl(
             )
 
         if has_rpad and split_b2_rpad and not final_norm_only:
-            from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
-                _run_rpad_vmem_core,
-                prepare_and_start_rpad_dmas,
-            )
-
             n_shared = 2 if rpa_skip_kv_write else 3
 
             def _run_b3_split34(*shared_refs) -> None:
@@ -1632,10 +1858,19 @@ def _b1_moe_b2_chip_sharded_impl(
                     )
                     init_sv_vmem_ref = (
                         next(r_it)
-                        if (rpa_cfg.hoist_new_kv or rpa_use_grp_vec)
+                        if (
+                            rpa_cfg.hoist_new_kv
+                            or rpa_use_grp_vec
+                            or (rpa_short_cfg is not None)
+                        )
                         else None
                     )
-                    pre_state = prepare_and_start_rpad_dmas(
+                    short_meta_smem = (
+                        written_cnt_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
+                        if rpa_short_cfg is not None
+                        else None
+                    )
+                    pre_state = _prepare_rpad_dmas_maybe_short(
                         kv_lens_ref=kv_lens_ref,
                         page_indices_ref=page_indices_ref,
                         cu_q_lens_ref=cu_q_lens_ref,
@@ -1647,13 +1882,16 @@ def _b1_moe_b2_chip_sharded_impl(
                         sliding_window=rpa_sliding_window,
                         cfg=rpa_cfg,
                         one_block_per_seq=rpa_one_block_per_seq,
-                        decode_query_size=1,
                         kv_pack_dense2=rpa_kv_pack_dense2,
+                        kv_pack_bd4=rpa_kv_pack_bd4,
                         interpret_mode=interpret_mode,
                         b_tokens=rows,
                         init_sv_vmem_ref=init_sv_vmem_ref,
                         use_grp_vec=rpa_use_grp_vec,
-                        kv_pack_bd4=rpa_kv_pack_bd4,
+                        short_cfg=rpa_short_cfg,
+                        short_cap_tokens=rpa_short_cap_tokens,
+                        short_meta_smem=short_meta_smem,
+                        skip_kv_write=rpa_skip_kv_write,
                     )
                     if rpa_kv_pack_bd4:
                         q_rows_tot = rpad_q_vmem.shape[0]
@@ -1672,7 +1910,7 @@ def _b1_moe_b2_chip_sharded_impl(
                         q_for_rpa = rpad_q_vmem.at[:, pl.ds(0, 8), :]
                     else:
                         q_for_rpa = rpad_q_vmem
-                    _run_rpad_vmem_core(
+                    _run_rpad_vmem_maybe_short(
                         kv_lens_ref=kv_lens_ref,
                         page_indices_ref=page_indices_ref,
                         cu_q_lens_ref=cu_q_lens_ref,
@@ -1698,16 +1936,15 @@ def _b1_moe_b2_chip_sharded_impl(
                         v_scale=rpa_v_scale,
                         cfg=rpa_cfg,
                         one_block_per_seq=rpa_one_block_per_seq,
-                        decode_query_size=1,
-                        in_kernel_pack2=True,
-                        has_gate=True,
                         out_norm_eps=rpa_out_norm_eps,
                         kv_pack_dense2=rpa_kv_pack_dense2,
+                        kv_pack_bd4=rpa_kv_pack_bd4,
                         interpret_mode=interpret_mode,
                         prestarted_bkv_state=pre_state,
                         use_grp_vec=rpa_use_grp_vec,
                         skip_kv_write=rpa_skip_kv_write,
-                        kv_pack_bd4=rpa_kv_pack_bd4,
+                        short_cfg=rpa_short_cfg,
+                        short_meta_smem=short_meta_smem,
                     )
                     _dma_wait(out_stream_chip_hbm, sems["s_out_sem"].at[0])
 
@@ -1866,6 +2103,7 @@ def _b1_moe_b2_chip_sharded_impl(
             rpa_kv_pack_bd4=rpa_kv_pack_bd4,
             rpa_cfg=rpa_cfg,
             rpa_use_grp_vec=rpa_use_grp_vec,
+            has_short_full=(rpa_short_cfg is not None),
         )
         _run_stage5_6_b2_rpad(
             moe_dst_vmem=moe_dst_vmem,
@@ -2795,12 +3033,127 @@ def _step_c_max_bkv_rows(
     kv_pack_bd4: bool,
     allow_large_b: bool,
     base_rows: int,
-    is_swabatch: bool = False,
 ) -> int:
-    del is_swabatch
     if not kv_pack_bd4 and eff_b in (128, 256) and (not kv_pack_dense2 or allow_large_b):
         return _STEP_C_B128_MAX_BKV_ROWS
     return _STEP_C_LARGE_B_MAX_BKV_ROWS if eff_b > 64 else base_rows
+
+
+def resolve_step_c_short_full_plan(
+    rpa_mode_str: str,
+    *,
+    rpa_cfg,
+    one_block_per_seq: bool,
+    bkv_slot_pages: int,
+    sliding_window: int | None,
+    pages_per_seq: int,
+    phys_page_rows: int,
+    kv_pack_dense2: bool = False,
+    kv_pack_bd4: bool = False,
+    b_tokens: int,
+    max_num_seqs: int,
+    shared_group_size: int = 0,
+    cap_tokens: int | None = None,
+):
+    """Return ``(short_cfg, short_cap_tokens)`` for in-kernel short Full-Attn ``swabatch``, or ``(None, 0)``.
+
+    Reuses the exact ``(rpa_cfg.num_slots, bkv_slot_pages, ...)`` VMEM buffer and
+    ``bkv_sems`` of the outer ``ring4k``/``w7auto`` Full-Attn plan so short batches
+    branch in-kernel via ``@pl.when`` with zero outer ``lax.cond`` overhead.
+    Defaults to ``2048`` tokens for ``BD4`` (``g=8, 4p=32<=slot_pg``) and ``1024``
+    tokens for uncompressed ``512B`` (``g=4, 2p=8<=slot_pg``); disabled for ``D2``
+    (8K/1K & LC only) so ``D2`` Full8K pays zero IMEM overhead.
+    """
+    import dataclasses
+
+    from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
+        can_use_swabatch_group_runtime,
+        parse_decode_fast_config,
+    )
+
+    if kv_pack_bd4:
+        kv_pack_dense2 = False
+    eff_cap = (2048 if kv_pack_bd4 else 1024) if cap_tokens is None else int(cap_tokens)
+    page_size = (
+        phys_page_rows * 4
+        if kv_pack_bd4
+        else (phys_page_rows * 2 if kv_pack_dense2 else phys_page_rows)
+    )
+    if (
+        eff_cap <= 0
+        or kv_pack_dense2
+        or sliding_window is not None
+        or one_block_per_seq
+        or shared_group_size != 0
+        or rpa_cfg.loop_kind not in ("ring4k", "w7auto")
+        or rpa_cfg.fp8_dots
+        or rpa_cfg.num_slots < 2
+        or b_tokens < 32
+        or max_num_seqs != b_tokens
+        or eff_cap < page_size
+        or (eff_cap % page_size) != 0
+    ):
+        return None, 0
+    short_pages = eff_cap // page_size
+    if pages_per_seq <= short_pages:
+        return None, 0
+
+    max_g = 8 if kv_pack_bd4 else 4
+    short_grp = 0
+    for g in (8, 4, 2):
+        if g <= max_g and (b_tokens % g) == 0 and (g * short_pages) <= bkv_slot_pages:
+            short_grp = g
+            break
+    if short_grp < 2:
+        return None, 0
+
+    eff_mode = f"{rpa_mode_str},batchfull" if rpa_mode_str else "w8,batchfull"
+    base_short = parse_decode_fast_config(
+        eff_mode,
+        sliding_window=None,
+        pages_per_seq=short_pages,
+        page_size=page_size,
+        decode_query_size=1,
+        shared_group=0,
+        kv_pack_dense2=False,
+        kv_pack_bd4=kv_pack_bd4,
+        b_tokens=b_tokens,
+    )
+    raw_toks = set(
+        (rpa_mode_str or "").strip().lower().replace(",", "_").replace("-", "_").split("_")
+    )
+    no_fold = "nofold" in raw_toks
+    short_cfg = dataclasses.replace(
+        base_short,
+        loop_kind="swabatch",
+        num_slots=rpa_cfg.num_slots,
+        max_ring_pages=short_pages,
+        chunk_sz=max(short_pages * page_size, page_size),
+        lazy_slot_zero=False,
+        coalesce_dma=False,
+        hoist_new_kv=False,
+        swabatch_group_size=short_grp,
+        dense2_group=False,
+        ring_group_size=1,
+        u4_flat=False,
+        pv_bf16=rpa_cfg.pv_bf16,
+        page_reduce=rpa_cfg.page_reduce,
+        fold_col=(not no_fold),
+        fold_128=(not no_fold),
+    )
+    if not can_use_swabatch_group_runtime(
+        short_cfg,
+        one_block_per_seq=True,
+        decode_query_size=1,
+        kv_pack_dense2=False,
+        probe=None,
+        b_tokens=b_tokens,
+        max_num_seqs=max_num_seqs,
+        bkv_slot_pages=bkv_slot_pages,
+        has_init_sv=True,
+    ):
+        return None, 0
+    return short_cfg, int(eff_cap)
 
 
 def resolve_step_c_rpa_plan(
@@ -2874,14 +3227,12 @@ def resolve_step_c_rpa_plan(
         or (sh_grp > 0 and (shared_group_size <= 0 or eff_b < eff_seqs or (eff_seqs % sh_grp) != 0))
         or (sh_grp == 0 and cfg_rpa.loop_kind.startswith("shared"))
     )
-    is_swabatch = cfg_rpa.loop_kind == "swabatch"
     max_bkv_rows = _step_c_max_bkv_rows(
         eff_b,
         kv_pack_dense2=kv_pack_dense2,
         kv_pack_bd4=kv_pack_bd4,
         allow_large_b=bool(allow_large_b),
         base_rows=_STEP_C_BASE_MAX_BKV_ROWS,
-        is_swabatch=is_swabatch,
     )
     if (
         (not shared_bad)
@@ -2974,7 +3325,6 @@ def resolve_step_c_rpa_plan(
             kv_pack_bd4=kv_pack_bd4,
             allow_large_b=bool(allow_large_b),
             base_rows=_STEP_C_GROUP_MAX_BKV_ROWS,
-            is_swabatch=is_swabatch,
         )
         wide_grp_limit = (
             _STEP_C_SWABATCH_WIDE_GRP_MAX_BKV_ROWS
@@ -3203,9 +3553,9 @@ def b1_moe_b2_rpad_chip_sharded_jax(
     skip_kv_write: bool = False,
     allow_large_b: bool | None = None,
     allow_adaptive_1k: bool | None = None,
+    short_full_cap: int | None = None,
 ):
     """Fused Step (c) superkernel: ``[chip_b1 + muse_sparse(3d) + chip_b2 + RPAd]``."""
-    from jax import lax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
     from sglang_tpu.attention.pallas.rpa_v3_decode_fast import align_to, cdiv
@@ -3332,7 +3682,15 @@ def b1_moe_b2_rpad_chip_sharded_jax(
     out_specs = (h_sp, v_sp, kv_out_spec)
     pack_tag = "_bd4" if kv_pack_bd4 else ("_d2" if kv_pack_dense2 else "")
 
-    def _invoke_step_c(run_cfg, run_one_blk: bool, run_slot_pg: int, run_grp_vec: bool, suffix: str = ""):
+    def _invoke_step_c(
+        run_cfg,
+        run_one_blk: bool,
+        run_slot_pg: int,
+        run_grp_vec: bool,
+        suffix: str = "",
+        run_short_cfg=None,
+        run_short_cap: int = 0,
+    ):
         max_blks_4k = (
             cdiv(max(pages_per_seq, 1), run_cfg.max_ring_pages)
             if run_cfg.loop_kind == "ring4k"
@@ -3350,12 +3708,14 @@ def b1_moe_b2_rpad_chip_sharded_jax(
             + run_cfg.num_slots
             + max(4 * max(max_num_seqs * max_blks_4k, 0), sh_smem_words)
         )
+        has_short = run_short_cfg is not None
         rg_grp = (
             run_cfg.ring_group_size
             if (run_grp_vec and run_cfg.loop_kind == "ring4k")
             else 1
         )
         state_rows = q_heads * max(sh_grp, rg_grp)
+        has_init_sv = bool(run_cfg.hoist_new_kv or run_grp_vec or has_short)
         scope2_rpad_vmem = (
             vmem((rows, 16, 128), jnp.bfloat16),  # rpad_q_vmem
             *(
@@ -3377,12 +3737,12 @@ def b1_moe_b2_rpad_chip_sharded_jax(
             ),
             *(
                 (vmem((2, b_pad32, q_heads, 128), jnp.float32),)
-                if (run_cfg.hoist_new_kv or run_grp_vec)
+                if has_init_sv
                 else ()
             ),
         )
         outer_rpad_meta = [
-            smem((smem_words,), jnp.int32),
+            smem((smem_words + (4 if has_short else 0),), jnp.int32),
             *(
                 (
                     ([sem((run_cfg.num_slots,))])
@@ -3433,6 +3793,9 @@ def b1_moe_b2_rpad_chip_sharded_jax(
             rpa_kv_pack_bd4=bool(kv_pack_bd4),
             rpa_use_grp_vec=bool(run_grp_vec),
             rpa_skip_kv_write=bool(skip_kv_write),
+            rpa_short_cfg=run_short_cfg,
+            rpa_short_cap_tokens=int(run_short_cap),
+            rpa_short_meta_off=int(smem_words),
             use_3scope=st["use_3scope"],
             split_b2_rpad=bool(
                 st["use_3scope"]
@@ -3442,11 +3805,7 @@ def b1_moe_b2_rpad_chip_sharded_jax(
                     * run_slot_pg
                     * phys_page_rows
                     * (4 * 128 * jnp.dtype(kv_cache_flat.dtype).itemsize)
-                    + (
-                        (2 * b_pad32 * q_heads * 128 * 4)
-                        if (run_cfg.hoist_new_kv or run_grp_vec)
-                        else 0
-                    )
+                    + ((2 * b_pad32 * q_heads * 128 * 4) if has_init_sv else 0)
                     > 10 * 1024**2
                 )
             ),
@@ -3494,58 +3853,29 @@ def b1_moe_b2_rpad_chip_sharded_jax(
             ),
         )(*call_args)
 
-    if allow_adaptive_1k is None:
-        try:
-            from sglang_tpu.envs import envs as tpu_envs
-
-            allow_adaptive_1k = bool(tpu_envs.SGLANG_TPU_MUSE_MK_ADAPTIVE_1K.get())
-        except Exception:
-            allow_adaptive_1k = False
-
-    # Keep Step (c) Full-Attn unsplit by default so XLA dedups all 45 SWA rope calls into
-    # 1 IMEM binary (#4993/#4994); opt-in _c1024_ strictly for B == 64 uncompressed 512B.
-    page_size = (
-        phys_page_rows * 4
-        if kv_pack_bd4
-        else (phys_page_rows * 2 if kv_pack_dense2 else phys_page_rows)
+    eff_short_cap = 0 if allow_adaptive_1k is False else short_full_cap
+    short_cfg, short_cap = resolve_step_c_short_full_plan(
+        rpa_mode_str,
+        rpa_cfg=cfg_rpa,
+        one_block_per_seq=one_block_per_seq,
+        bkv_slot_pages=bkv_slot_pages,
+        sliding_window=eff_sw,
+        pages_per_seq=pages_per_seq,
+        phys_page_rows=phys_page_rows,
+        kv_pack_dense2=kv_pack_dense2,
+        kv_pack_bd4=kv_pack_bd4,
+        b_tokens=rows,
+        max_num_seqs=max_num_seqs,
+        shared_group_size=shared_group_size,
+        cap_tokens=eff_short_cap,
     )
-    use_adaptive_1k = (
-        bool(allow_adaptive_1k)
-        and rows == 64
-        and not kv_pack_dense2
-        and not kv_pack_bd4
-        and eff_sw is None
-        and shared_group_size == 0
-        and skip_kv_write
-        and cfg_rpa.loop_kind in ("w7auto", "ring4k")
-        and (1024 % page_size == 0)
-        and pages_per_seq > (1024 // page_size)
-    )
-    if use_adaptive_1k:
-        short_cfg, short_one_blk, short_slot_pg, short_grp_vec, short_ok = resolve_step_c_rpa_plan(
-            rpa_mode_str,
-            sliding_window=1024,
-            pages_per_seq=1024 // page_size,
-            phys_page_rows=phys_page_rows,
-            kv_pack_dense2=False,
-            kv_pack_bd4=False,
-            b_tokens=rows,
-            max_num_seqs=max_num_seqs,
-            has_shared_prefix=False,
-        )
-        if short_ok and (world_size != 16 or short_cfg.num_slots <= 4):
-            n_act_s = jnp.clip(distribution[2], 0, max_num_seqs)
-            act_kvl = jnp.where(jnp.arange(max_num_seqs) < n_act_s, kv_lens, jnp.int32(0))
-            is_short_1k = jnp.max(act_kvl) <= jnp.int32(1024)
-            st_ch, next_gated, kv_out = lax.cond(
-                is_short_1k,
-                lambda: _invoke_step_c(short_cfg, short_one_blk, short_slot_pg, short_grp_vec, "_c1024"),
-                lambda: _invoke_step_c(cfg_rpa, one_block_per_seq, bkv_slot_pages, use_grp_vec),
-            )
-            return st_ch, next_gated, kv_out
-
     st_ch, next_gated, kv_out = _invoke_step_c(
-        cfg_rpa, one_block_per_seq, bkv_slot_pages, use_grp_vec
+        cfg_rpa,
+        one_block_per_seq,
+        bkv_slot_pages,
+        use_grp_vec,
+        run_short_cfg=short_cfg,
+        run_short_cap=short_cap,
     )
     return st_ch, next_gated, (kv_out if skip_kv_write else kv_out.reshape(kv_cache_fused.shape))
 
