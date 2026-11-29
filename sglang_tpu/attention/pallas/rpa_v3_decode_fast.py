@@ -895,15 +895,19 @@ def parse_decode_fast_config(
     elif "shsub4k" in toks_cfg:
         sh_sub_chunk = 4096
     elif eff_shared_group >= 16 and page_size >= 512 and chunk_sz >= 4096:
-        sh_sub_chunk = (
-            0
-            if (eff_shared_group == 16 and not (kv_pack_bd4 or kv_pack_dense2))
-            else (
-                2048
-                if (not kv_pack_bd4 or not (shared_fp8_qkpv or shared_fp8_pv_only))
-                else (4096 if (chunk_sz >= 8192 and eff_shared_group > 16) else 0)
-            )
-        )
+        if eff_shared_group == 16 and not (kv_pack_bd4 or kv_pack_dense2):
+            sh_sub_chunk = 0
+        elif kv_pack_bd4 and (shared_fp8_qkpv or shared_fp8_pv_only):
+            sh_sub_chunk = 4096 if (chunk_sz >= 8192 and eff_shared_group > 16) else 0
+        elif (
+            kv_pack_dense2
+            and eff_shared_group == 32
+            and chunk_sz >= 8192
+            and "q1024" not in toks_cfg
+        ):
+            sh_sub_chunk = 4096
+        else:
+            sh_sub_chunk = 2048
     else:
         sh_sub_chunk = 0
 
