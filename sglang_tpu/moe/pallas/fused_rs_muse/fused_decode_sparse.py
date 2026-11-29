@@ -617,7 +617,9 @@ def _pad_rows_to(arr: jax.Array, rows: int) -> jax.Array:
     )
 
 
-def _pick_k256_nc(m_rows: int, max_n: int, strip_mode: str) -> int:
+def _pick_k256_nc(
+    m_rows: int, max_n: int, strip_mode: str, *, nc_split512: bool = False
+) -> int:
     if strip_mode == "fixed256":
         return min(256, max_n)
     if strip_mode == "fixed512":
@@ -630,8 +632,9 @@ def _pick_k256_nc(m_rows: int, max_n: int, strip_mode: str) -> int:
         # Exact STRIP_NC=-5 schedule: 2048 at m<=16, 1024 at m<=64, 512 above.
         nc = 2048 if m_rows <= 16 else (1024 if m_rows <= 64 else 512)
         return min(nc, max_n)
-    # "adaptive"
-    nc = 1024 if m_rows <= 16 else 512
+    # "adaptive": nc_split512 sub-tiles into 512-col spill-free chunks inside _fp4_gmm_chunked,
+    # allowing m_rows <= 64 to use nc=1024 (4 unrolled strips, 0 fori_loop stalls) with 0-ULP parity.
+    nc = 1024 if (m_rows <= 16 or (nc_split512 and m_rows <= 64)) else 512
     return min(nc, max_n)
 
 
@@ -2294,7 +2297,9 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         eff_fp8 = use_lhs_fp8 if use_fp8_lhs is None else use_fp8_lhs
         act_dst = act_2d_buf if act_buf is None else act_buf
         nc = (
-            _pick_k256_nc(m_rows, width, cfg.k256_strip_mode)
+            _pick_k256_nc(
+                m_rows, width, cfg.k256_strip_mode, nc_split512=cfg.nc_split512
+            )
             if is_k256
             else min(cfg.k16_strip_nc, width)
         )
@@ -2360,7 +2365,9 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         act_dst = act_2d_buf if act_buf is None else act_buf
         acc_dst = w1_acc_buf if acc_buf is None else acc_buf
         nc = (
-            _pick_k256_nc(m_rows, _I, cfg.k256_strip_mode)
+            _pick_k256_nc(
+                m_rows, _I, cfg.k256_strip_mode, nc_split512=cfg.nc_split512
+            )
             if is_k256
             else min(cfg.k16_strip_nc, _I)
         )
@@ -2466,7 +2473,9 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         eff_fp8 = use_lhs_fp8 if use_fp8_lhs is None else use_fp8_lhs
         act_dst = act_2d_buf if act_buf is None else act_buf
         nc = (
-            _pick_k256_nc(m_rows, width, cfg.k256_strip_mode)
+            _pick_k256_nc(
+                m_rows, width, cfg.k256_strip_mode, nc_split512=cfg.nc_split512
+            )
             if is_k256
             else min(cfg.k16_strip_nc, width)
         )
@@ -2574,7 +2583,9 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         eff_fp8 = use_lhs_fp8 if use_fp8_lhs is None else use_fp8_lhs
         act_src = act_2d_buf if act_buf is None else act_buf
         nc = (
-            _pick_k256_nc(m_rows, width, cfg.k256_strip_mode)
+            _pick_k256_nc(
+                m_rows, width, cfg.k256_strip_mode, nc_split512=cfg.nc_split512
+            )
             if is_k256
             else min(cfg.k16_strip_nc, width)
         )
@@ -2583,6 +2594,14 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         sc_eff = lhs_sc_buf if eff_fp8 else None
         if eff_fp8 and col_offset == 0:
             _prequant_lhs_k256(act_src, lhs_fp8_buf, lhs_sc_buf, m_rows)
+
+        def _accum_sq_512(sq_acc: jax.Array, u_mat: jax.Array) -> jax.Array:
+            if is_k256 and cfg.nc_split512 and nc > 512 and (nc % 512 == 0):
+                for s0_5 in range(0, nc, 512):
+                    u_5 = u_mat[:, s0_5 : s0_5 + 512]
+                    sq_acc = sq_acc + jnp.sum(u_5 * u_5, axis=1, keepdims=True)
+                return sq_acc
+            return sq_acc + jnp.sum(u_mat * u_mat, axis=1, keepdims=True)
 
         def _strip(j, sq_acc):
             n0 = pl.multiple_of(j * nc, nc)
@@ -2606,12 +2625,12 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             g_col = gain_f32_buf[0:1, col_out]
             if cfg.norm_f32_stage:
                 u = d.astype(jnp.float32) * g_col
-                sq_acc = sq_acc + jnp.sum(u * u, axis=1, keepdims=True)
+                sq_acc = _accum_sq_512(sq_acc, u)
                 y_stage_buf[pl.ds(0, write_m), col_out] = u
             else:
                 u_bf = d * g_col.astype(jnp.bfloat16)
                 u_f32 = u_bf.astype(jnp.float32)
-                sq_acc = sq_acc + jnp.sum(u_f32 * u_f32, axis=1, keepdims=True)
+                sq_acc = _accum_sq_512(sq_acc, u_f32)
                 y_stage_buf[pl.ds(0, write_m), col_out] = _pad_rows_to(
                     u_bf, write_m
                 )
