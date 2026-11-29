@@ -1399,25 +1399,31 @@ def _stationary_q_v2_process(
         def _decode_q_pair(u_s, s, lane_is_lo):
             if use_fp8_qk and not use_fp8_qk_dyn:
                 q_enc_sc = float(1.0 if use_f32_exp else exp_scale)
-                even_f = pltpu.bitcast(u_s << jnp.uint32(16), jnp.float32) * q_enc_sc
-                odd_f = (
-                    pltpu.bitcast(u_s & jnp.uint32(0xFFFF0000), jnp.float32) * q_enc_sc
-                )
+                even_f8 = jnp.clip(
+                    pltpu.bitcast(u_s << jnp.uint32(16), jnp.float32)
+                    * q_enc_sc,
+                    -448.0,
+                    448.0,
+                ).astype(jnp.float8_e4m3fn)
+                odd_f8 = jnp.clip(
+                    pltpu.bitcast(u_s & jnp.uint32(0xFFFF0000), jnp.float32)
+                    * q_enc_sc,
+                    -448.0,
+                    448.0,
+                ).astype(jnp.float8_e4m3fn)
                 if s < 4:
-                    pair_q_f = jnp.where(
+                    pair_q_f8 = jnp.where(
                         lane_is_lo,
-                        even_f,
-                        pltpu.roll(odd_f, shift=64, axis=1),
+                        even_f8,
+                        pltpu.roll(odd_f8, shift=64, axis=1),
                     )
                 else:
-                    pair_q_f = jnp.where(
+                    pair_q_f8 = jnp.where(
                         lane_is_lo,
-                        pltpu.roll(even_f, shift=64, axis=1),
-                        odd_f,
+                        pltpu.roll(even_f8, shift=64, axis=1),
+                        odd_f8,
                     )
-                return jnp.clip(
-                    jnp.swapaxes(pair_q_f, 0, 1), -448.0, 448.0
-                ).astype(jnp.float8_e4m3fn)
+                return jnp.swapaxes(pair_q_f8, 0, 1)
             if use_f32_exp:
                 even_bf16 = pltpu.bitcast(u_s << jnp.uint32(16), jnp.float32).astype(
                     jnp.bfloat16
@@ -1679,10 +1685,27 @@ def _stationary_q_v2_process(
             elif use_la2 and is_contig_pair_ring:
                 if (
                     sliding_window is None
-                    and sq_kv_heads == 1
                     and ring_covers_all
                     and ring_total_slices >= 8
-                    and n_h in (48, 36, 24, 12, 6)
+                    and n_h in (48, 32, 16)
+                ):
+                    kcat_blks = tuple(
+                        (b0, 16, "ring") for b0 in range(0, n_h, 16)
+                    )
+                elif (
+                    sliding_window is None
+                    and ring_covers_all
+                    and ring_total_slices >= 8
+                    and n_h in (24, 8)
+                ):
+                    kcat_blks = tuple(
+                        (b0, 8, "ring") for b0 in range(0, n_h, 8)
+                    )
+                elif (
+                    sliding_window is None
+                    and ring_covers_all
+                    and ring_total_slices >= 8
+                    and n_h in (36, 12, 6)
                 ):
                     kcat_blks = tuple(
                         (b0, 6, "ring") for b0 in range(0, n_h, 6)
@@ -1695,33 +1718,6 @@ def _stationary_q_v2_process(
                     and ring_mirror_s >= 2
                 ):
                     kcat_blks = ((0, 6, "ring"),)
-                elif (
-                    sliding_window is None
-                    and sq_kv_heads == 1
-                    and ring_covers_all
-                    and ring_total_slices >= 8
-                    and n_h == 32
-                ):
-                    kcat_blks = (
-                        (0, 6, "ring"),
-                        (6, 6, "ring"),
-                        (12, 6, "ring"),
-                        (18, 6, "ring"),
-                        (24, 4, "ring"),
-                        (28, 4, "ring"),
-                    )
-                elif (
-                    sliding_window is None
-                    and sq_kv_heads == 1
-                    and ring_covers_all
-                    and ring_total_slices >= 8
-                    and n_h == 16
-                ):
-                    kcat_blks = (
-                        (0, 6, "ring"),
-                        (6, 6, "ring"),
-                        (12, 4, "ring"),
-                    )
                 elif (
                     sliding_window is None
                     and sq_kv_heads == 1
@@ -2412,29 +2408,54 @@ def _stationary_q_v2_process(
                 and use_mk128
                 and ring_covers_all
                 and sq_kv_heads == 1
-                and ring_total_slices <= 32
-            ):
-                # TP=16 (sq_kv_heads==1) FULL8K Base-6 decomposition: pure bl=6
-                # big chunks (24/18/12/6) with static_first=True on 24/18/12 +
-                # direct-bo lt1..6 & has3_nonlt/fl2..4 (avg 1.875 chunks/strip).
-                has24 = rem_unm >= 24
-
-                @pl.when(has24)
-                def _unm24_single():
-                    _run_ring_chunk(
-                        s_unm_lo,
-                        24,
-                        jnp.bool_(True),
-                        ("none",) * 24,
-                        t_sl,
-                        static_first=True,
-                        compact_heads=compact_heads,
-                    )
-
-                s_a24 = n_unm + jnp.where(has24, jnp.int32(24), jnp.int32(0))
-                rem_a24 = rem_unm - jnp.where(
-                    has24, jnp.int32(24), jnp.int32(0)
+                and (
+                    ring_total_slices <= 32
+                    or (not kv_pack_dense2 and not kv_pack_bd4)
                 )
+            ):
+                # TP=16 (sq_kv_heads==1) FULL8K Base-6 decomposition: bl=16/8/6
+                # big chunks (24/18/12/6) + direct-bo lt1..6 & has3_nonlt/fl2..4.
+                # For ring_total_slices > 32 (e.g. live pps=33 512B), loop over
+                # 24-slice blocks and compute dynamic first_vis_cond on 18/12;
+                # skip dense2/bd4 on >32 to stay strictly under 3,800 KB IMEM.
+                if ring_total_slices <= 32:
+                    has24 = rem_unm >= 24
+
+                    @pl.when(has24)
+                    def _unm24_single():
+                        _run_ring_chunk(
+                            s_unm_lo,
+                            24,
+                            jnp.bool_(True),
+                            ("none",) * 24,
+                            t_sl,
+                            static_first=True,
+                            compact_heads=compact_heads,
+                        )
+
+                    s_a24 = n_unm + jnp.where(
+                        has24, jnp.int32(24), jnp.int32(0)
+                    )
+                    rem_a24 = rem_unm - jnp.where(
+                        has24, jnp.int32(24), jnp.int32(0)
+                    )
+                else:
+                    n24 = rem_unm // 24
+
+                    @pl.loop(0, n24, unroll=False)
+                    def _unm24_loop(i24):
+                        s_cur = s_unm_lo + i24 * 24
+                        _run_ring_chunk(
+                            s_cur,
+                            24,
+                            (base_kv_pos // 256 + s_cur) == global_first_s,
+                            ("none",) * 24,
+                            t_sl,
+                            compact_heads=compact_heads,
+                        )
+
+                    s_a24 = n_unm + n24 * 24
+                    rem_a24 = rem_unm - n24 * 24
                 has18 = rem_a24 >= 18
 
                 @pl.when(has18)
@@ -2442,10 +2463,12 @@ def _stationary_q_v2_process(
                     _run_ring_chunk(
                         s_a24,
                         18,
-                        jnp.bool_(True),
+                        jnp.bool_(True)
+                        if ring_total_slices <= 32
+                        else ((base_kv_pos // 256 + s_a24) == global_first_s),
                         ("none",) * 18,
                         t_sl,
-                        static_first=True,
+                        static_first=(ring_total_slices <= 32),
                         compact_heads=compact_heads,
                     )
 
@@ -2460,10 +2483,12 @@ def _stationary_q_v2_process(
                     _run_ring_chunk(
                         s_a18,
                         12,
-                        jnp.bool_(True),
+                        jnp.bool_(True)
+                        if ring_total_slices <= 32
+                        else ((base_kv_pos // 256 + s_a18) == global_first_s),
                         ("none",) * 12,
                         t_sl,
-                        static_first=True,
+                        static_first=(ring_total_slices <= 32),
                         compact_heads=compact_heads,
                     )
 
@@ -2747,7 +2772,7 @@ def _stationary_q_v2_process(
                 sliding_window is None
                 and ring_covers_all
                 and use_mk128
-                and sq_kv_heads == 1
+                and (sq_kv_heads == 1 or not kv_pack_dense2)
             )
             merge_h2_lt = (
                 jnp.logical_and(has2, can_lt_diag)
@@ -4735,7 +4760,7 @@ def _stationary_q_v2_process(
                     s_uh_i = jnp.clip(
                         jnp.minimum(kv_len, qf_i + 1) // 256, 0, s_hi_i
                     )
-                    use_full_direct_bo = sq_kv_heads == 1
+                    use_full_direct_bo = True
                     _run_slice_range(
                         qf_i,
                         jnp.int32(0),
