@@ -59,6 +59,7 @@ from sglang_tpu.muse_megakernel.decode.b1_moe_b2_kernel import (
     _run_rpad_vmem_maybe_short,
     _unpack_rpad_outer_meta,
     _unpack_rpad_scope_refs,
+    _unpack_scope1_b1_refs,
     resolve_step_c_rpa_plan,
     resolve_step_c_short_full_plan,
 )
@@ -876,11 +877,19 @@ def _k2_chip_sharded_kernel(
                 return_sharded=sharded_moe_in,
                 cfg=cfg,
             )
-            w_router_buf = b1_s1[0]
+            w_router_buf, b1_ephem, exp_in_s1 = _unpack_scope1_b1_refs(
+                b1_s1,
+                msc["w1_buf"],
+                world_size=world_size,
+                r_pair=r_pair,
+                half=half,
+                use_xy=use_xy,
+                need_b1_exp_in=need_b1_exp_in,
+                interpret_mode=interpret_mode,
+            )
             (
                 rs1_a, rs1_b, rs2_a, rs2_b, sq_pa, rtr_pair, pre_my, pre_mate, sq_pre, logits_vmem
-            ) = b1_s1[1:11]
-            exp_in_s1 = b1_s1[11] if need_b1_exp_in else None
+            ) = b1_ephem
             if use_3d_x:
                 expert_in_vmem = None
             elif (not interpret_mode) and sharded_moe_in:
@@ -1177,8 +1186,13 @@ def _k2_chip_sharded_kernel(
             if split_b2_rpad:
                 _start_bkv()
             else:
-                use_bkv_in_ici = (not rpa_kv_pack_dense2 or rpa_grp_vec) and (
-                    world_size != 16 or rpa_cfg.num_slots <= 4
+                # Wave-27 (w43): route _start_bkv via after_qkv_epi_fn on TP=8 B>=128 (r_pair>=32)
+                # when short_cfg (@pl.when(is_short)) is active to avoid _tp8_parallel_xy_ag
+                # during_ici_early=True RPAd corruption while keeping SWA/non-short layers in ICI.
+                use_bkv_in_ici = (
+                    (not rpa_kv_pack_dense2 or rpa_grp_vec)
+                    and (world_size != 16 or rpa_cfg.num_slots <= 4)
+                    and not (world_size == 8 and r_pair >= 32 and rpa_short_cfg is not None)
                 )
                 _run_b2_call(
                     rpad_q_vmem,
@@ -2255,7 +2269,14 @@ def _k2_chip_sharded_3scope_kernel(
                         )
                     )
 
-                use_bkv_in_ici = world_size != 16 or rpa_cfg.num_slots <= 4
+                # Wave-27 (w43): on TP=8 3-scope (r_pair>=64) with short_cfg (@pl.when(is_short)),
+                # running _start_bkv inside _tp8_parallel_xy_ag (during_ici_early=True) silently
+                # corrupts RPAd output (gated maxd=1.39); route only short_cfg layers to
+                # after_qkv_epi_fn (0.0 bit-exact) while keeping SWA/non-short layers in ICI.
+                use_bkv_in_ici = (
+                    (world_size != 16 or rpa_cfg.num_slots <= 4)
+                    and not (world_size == 8 and r_pair >= 32 and rpa_short_cfg is not None)
+                )
                 _run_b2_b3_call(
                     s3_base,
                     rpad_q_vmem,
@@ -2669,7 +2690,33 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         split_b2_rpad_a = False
         split_b2_rpad_b = False
         has_shared_lc = (sh_grp_a > 0) or (sh_grp_b > 0)
-        split_b2_rpad = (not st["interpret_mode"]) and (world_size == 8) and has_shared_lc
+        sh_bkv_bytes = max(
+            (
+                plan_a["cfg"].num_slots
+                * plan_a["slot_pg"]
+                * phys_a
+                * (4 * 128 * jnp.dtype(kv_flat_a.dtype).itemsize)
+                if sh_grp_a > 0
+                else 0
+            ),
+            (
+                plan_b["cfg"].num_slots
+                * plan_b["slot_pg"]
+                * phys_b
+                * (4 * 128 * jnp.dtype(kv_flat_b.dtype).itemsize)
+                if sh_grp_b > 0
+                else 0
+            ),
+        )
+        # Wave-27 (w43): TP=8 D2 shared LC with shared bkv <= 6 MiB (e.g. prod s=3 c=8192 = 6 MiB)
+        # fits cleanly <= 63 MiB unsplit (-5.3..-5.4 us/pair, -1.11%..-1.17%, 0-ULP);
+        # 512B shared LC or explicit s=4 c=8192 (8 MiB bkv) keeps split_b2_rpad=True.
+        split_b2_rpad = (
+            (not st["interpret_mode"])
+            and (world_size == 8)
+            and has_shared_lc
+            and ((not kv_pack_dense2) or (sh_bkv_bytes > 6 * 1024**2))
+        )
         if split_b2_rpad:
             wb_idx = st["step_c_n_moe_outer"]
             w_b_shape = st["step_c_outer_scratch"][wb_idx]
