@@ -284,48 +284,50 @@ class TestMuseW24PreShort(unittest.TestCase):
                     self.assertEqual(float(jnp.max(jnp.abs(g0.astype(jnp.float32) - g1.astype(jnp.float32)))), 0.0)
                     self.assertEqual(int(jnp.sum(kv0.view(jnp.uint8) != kv1.view(jnp.uint8))), 0)
 
-        # 2. Multi-block t_blk=2048 (c_k=4096 -> num_blk=2, tm_eff=128) CPU interpret 0-ULP parity
-        tp_deg, c_k, h_q, h_kv, k_dim = 2, 4096, 2, 1, 128
-        mesh = Mesh(np.array(devs[:tp_deg]), ("model",))
-        q_size, kv_cols = h_q * 64, 2 * h_kv * 64
-        qkv_cols, n_dim = q_size + kv_cols, tp_deg * q_size
-        k1, k2, k3, k4 = jax.random.split(jax.random.PRNGKey(2499), 4)
-        x = (jax.random.normal(k1, (tp_deg * c_k, k_dim), jnp.float32) * 0.4).astype(jnp.float8_e4m3fn)
-        wq = (jax.random.normal(k2, (tp_deg, k_dim, qkv_cols), jnp.float32) * 0.1).astype(jnp.float8_e4m3fn)
-        wqs = jnp.ones((tp_deg, 1, qkv_cols), jnp.float32) * 0.05
-        wg = (jax.random.normal(k3, (k_dim, n_dim), jnp.float32) * 0.1).astype(jnp.float8_e4m3fn)
-        wgs = jnp.ones((1, n_dim), jnp.float32) * 0.05
-        ang = jax.random.uniform(k4, (tp_deg * c_k, 128), jnp.float32) * 3.14
-        cs, sn = jnp.cos(ang), jnp.sin(ang)
-        in_sp = (P("model", None), P(None, None, None), P(None, None, None), P(None, None), P(None, None), P("model", None), P("model", None))
-        out_sp = (P("model", None, None), P("model", None, None), P("model", None))
+        # 2. Multi-block t_blk=2048 (c_k=4096 -> num_blk=2) and use_native_x (c_k=3072 -> t_blk=768, num_blk=4) CPU interpret 0-ULP parity
+        for tp_deg, c_k, max_q_slots in ((2, 4096, 2), (4, 3072, 4)):
+            with self.subTest(multi_blk_c_k=c_k, tp=tp_deg):
+                h_q, h_kv, k_dim = 2, 1, 128
+                mesh = Mesh(np.array(devs[:tp_deg]), ("model",))
+                q_size, kv_cols = h_q * 64, 2 * h_kv * 64
+                qkv_cols, n_dim = q_size + kv_cols, tp_deg * q_size
+                k1, k2, k3, k4 = jax.random.split(jax.random.PRNGKey(2499 + c_k), 4)
+                x = (jax.random.normal(k1, (tp_deg * c_k, k_dim), jnp.float32) * 0.4).astype(jnp.float8_e4m3fn)
+                wq = (jax.random.normal(k2, (tp_deg, k_dim, qkv_cols), jnp.float32) * 0.1).astype(jnp.float8_e4m3fn)
+                wqs = jnp.ones((tp_deg, 1, qkv_cols), jnp.float32) * 0.05
+                wg = (jax.random.normal(k3, (k_dim, n_dim), jnp.float32) * 0.1).astype(jnp.float8_e4m3fn)
+                wgs = jnp.ones((1, n_dim), jnp.float32) * 0.05
+                ang = jax.random.uniform(k4, (tp_deg * c_k, 128), jnp.float32) * 3.14
+                cs, sn = jnp.cos(ang), jnp.sin(ang)
+                in_sp = (P("model", None), P(None, None, None), P(None, None, None), P(None, None), P(None, None), P("model", None), P("model", None))
+                out_sp = (P("model", None, None), P("model", None, None), P("model", None))
 
-        def _ref4k(x_, wq_, wqs_, wg_, wgs_, cs_, sn_):
-            q_loc, kv_loc = kernel_a1.pallas_a1_ulysses_qkv_local(
-                x_, wq_, wqs_, cs_, sn_, h_q_local=h_q, h_kv_local=h_kv
-            )
-            return (
-                lax.all_to_all(q_loc, "model", split_axis=0, concat_axis=0, tiled=False),
-                lax.all_to_all(kv_loc, "model", split_axis=0, concat_axis=0, tiled=False),
-                kernel_a1.pallas_ulysses_local_gate(x_, wg_, wgs_),
-            )
+                def _ref_mb(x_, wq_, wqs_, wg_, wgs_, cs_, sn_):
+                    q_loc, kv_loc = kernel_a1.pallas_a1_ulysses_qkv_local(
+                        x_, wq_, wqs_, cs_, sn_, h_q_local=h_q, h_kv_local=h_kv
+                    )
+                    return (
+                        lax.all_to_all(q_loc, "model", split_axis=0, concat_axis=0, tiled=False),
+                        lax.all_to_all(kv_loc, "model", split_axis=0, concat_axis=0, tiled=False),
+                        kernel_a1.pallas_ulysses_local_gate(x_, wg_, wgs_),
+                    )
 
-        try:
-            pl.pallas_call = _interp_ul_pc
-            q0, kv0, g0 = jax.shard_map(
-                _ref4k, mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False,
-            )(x, wq, wqs, wg, wgs, cs, sn)
-            q1, kv1, g1 = jax.shard_map(
-                lambda x_, wq_, wqs_, wg_, wgs_, cs_, sn_: kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
-                    x_, wq_, wqs_, wg_, wgs_, cs_, sn_, h_q_local=h_q, h_kv_local=h_kv, tp_axis="model", max_q_slots=2,
-                ),
-                mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False,
-            )(x, wq, wqs, wg, wgs, cs, sn)
-        finally:
-            pl.pallas_call = orig_pallas_call
-        self.assertEqual(float(jnp.max(jnp.abs(q0.astype(jnp.float32) - q1.astype(jnp.float32)))), 0.0)
-        self.assertEqual(float(jnp.max(jnp.abs(g0.astype(jnp.float32) - g1.astype(jnp.float32)))), 0.0)
-        self.assertEqual(int(jnp.sum(kv0.view(jnp.uint8) != kv1.view(jnp.uint8))), 0)
+                try:
+                    pl.pallas_call = _interp_ul_pc
+                    q0, kv0, g0 = jax.shard_map(
+                        _ref_mb, mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False,
+                    )(x, wq, wqs, wg, wgs, cs, sn)
+                    q1, kv1, g1 = jax.shard_map(
+                        lambda x_, wq_, wqs_, wg_, wgs_, cs_, sn_: kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
+                            x_, wq_, wqs_, wg_, wgs_, cs_, sn_, h_q_local=h_q, h_kv_local=h_kv, tp_axis="model", max_q_slots=max_q_slots,
+                        ),
+                        mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False,
+                    )(x, wq, wqs, wg, wgs, cs, sn)
+                finally:
+                    pl.pallas_call = orig_pallas_call
+                self.assertEqual(float(jnp.max(jnp.abs(q0.astype(jnp.float32) - q1.astype(jnp.float32)))), 0.0)
+                self.assertEqual(float(jnp.max(jnp.abs(g0.astype(jnp.float32) - g1.astype(jnp.float32)))), 0.0)
+                self.assertEqual(int(jnp.sum(kv0.view(jnp.uint8) != kv1.view(jnp.uint8))), 0)
 
 
 if __name__ == "__main__":
