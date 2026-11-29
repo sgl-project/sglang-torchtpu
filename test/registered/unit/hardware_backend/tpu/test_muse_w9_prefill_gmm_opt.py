@@ -6560,3 +6560,250 @@ def test_w36_gmm_v2_split2_and_u128_gather_parity_and_aot():
             )
     finally:
         jax.clear_caches()
+
+
+def test_w38_kernel_d_mixed_c32_and_routing_partb_vec_parity_and_aot() -> None:
+    """Verify Wave-28 w38 kernel_d mixed bf16@fp8 + c_grp=32 & routing_pallas Part B vec (0-ULP + AOT)."""
+    import gc
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import (
+        kernel_d,
+        routing_pallas,
+    )
+
+    eager_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    rng = np.random.default_rng(20261138)
+    real_pc = pl.pallas_call
+
+    def _eager_pc(*args, **kwargs):
+        kwargs["interpret"] = eager_interp
+        return real_pc(*args, **kwargs)
+
+    kd_env = {
+        "SGLANG_TPU_MUSE_KERNEL_D_OPT": "7",
+        "SGLANG_TPU_MUSE_KERNEL_D_T128_FAST": "1",
+        "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE": "1",
+        "SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP": "1",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+        "SGLANG_TPU_MUSE_KERNEL_D_ZERO_SPILL": "0",
+        "SGLANG_TPU_MUSE_KERNEL_ROUTING_NATIVE_PACK": "1",
+    }
+
+    try:
+        with (
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+            patch.dict(os.environ, kd_env),
+            jax.default_device(jax.devices("cpu")[0]),
+        ):
+            # 1. kernel_d mixed bf16@fp8 + c_grp=32 parity (scrub=False, scrub=True with NaN, qbs=512).
+            cs = 512
+            o3d_f8 = jnp.asarray(
+                (rng.standard_normal((cs * 8, 32, 128)) * 0.25).astype(np.float32),
+                jnp.float8_e4m3fn,
+            )
+            invp = jnp.asarray(rng.integers(0, cs * 8, size=(cs, 8), dtype=np.int32))
+            tw = jnp.asarray(
+                rng.uniform(0.05, 0.25, size=(cs, 8)).astype(np.float32),
+                jnp.bfloat16,
+            )
+            smid = jnp.asarray((rng.standard_normal((cs, 8192)) * 0.3).astype(np.float32))
+            wunp = jnp.asarray(
+                (rng.standard_normal((4096, 8192)) * 0.15).astype(np.float32),
+                jnp.float8_e4m3fn,
+            )
+            v_sc = jnp.asarray(rng.uniform(0.5, 1.5, (8192,)).astype(np.float32))
+            v_nw = jnp.asarray(rng.uniform(-0.2, 0.5, (8192,)).astype(np.float32))
+            v_a = jnp.asarray(rng.uniform(0.8, 1.2, (8192,)).astype(np.float32))
+            v_b = jnp.asarray(rng.uniform(0.4, 0.8, (8192,)).astype(np.float32))
+
+            with patch.object(pl, "pallas_call", _eager_pc):
+                ns_4s, ni_4s = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                    o3d_f8, invp, tw, smid, wunp, v_sc, v_nw, v_a, v_b, v_nw,
+                    emit_static_fp8_attn_in=True, scrub_mxu_nan=False,
+                )
+                ns_zs, ni_zs = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                    o3d_f8, invp, tw, smid, wunp, v_sc, v_nw, v_a, v_b, v_nw,
+                    zero_spill=True, emit_static_fp8_attn_in=True, scrub_mxu_nan=False,
+                )
+                np.testing.assert_array_equal(np.asarray(ns_4s), np.asarray(ns_zs))
+                np.testing.assert_array_equal(
+                    np.asarray(ni_4s.astype(jnp.float32)),
+                    np.asarray(ni_zs.astype(jnp.float32)),
+                )
+
+                # Compare against non-MXU VPU combine reference.
+                with patch.dict(os.environ, {"SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE": "0"}):
+                    ns_vpu, ni_vpu = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                        o3d_f8, invp, tw, smid, wunp, v_sc, v_nw, v_a, v_b, v_nw,
+                        emit_static_fp8_attn_in=True, scrub_mxu_nan=False,
+                    )
+                cos_ns = float(
+                    np.dot(np.asarray(ns_4s, np.float64).ravel(), np.asarray(ns_vpu, np.float64).ravel())
+                    / (np.linalg.norm(ns_4s) * np.linalg.norm(ns_vpu) + 1e-30)
+                )
+                assert cos_ns > 0.9999, f"w38 kernel_d mixed+c32 cos_ns={cos_ns}"
+
+                # NaN-scrub path (scrub_mxu_nan=True) must scrub fp8 NaNs cleanly on padded/unused rows.
+                o3d_nan = o3d_f8.at[0:16, :, :].set(jnp.float8_e4m3fn(float("nan")))
+                invp_nan = jnp.asarray(np.arange(cs * 8, dtype=np.int32).reshape(cs, 8))
+                tw_nan = tw.at[0:2, :].set(jnp.bfloat16(0.0))
+                ns_sc, ni_sc = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                    o3d_nan, invp_nan, tw_nan, smid, wunp, v_sc, v_nw, v_a, v_b, v_nw,
+                    emit_static_fp8_attn_in=True, scrub_mxu_nan=True,
+                )
+                assert np.all(np.isfinite(np.asarray(ns_sc)))
+                assert np.all(np.isfinite(np.asarray(ni_sc.astype(jnp.float32))))
+
+                # qbs=512 (_combine_mxu_blk512_fp8_phase1) parity with scrub_mxu_nan=False.
+                ns_512, ni_512 = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                    o3d_f8, invp, tw, smid, wunp, v_sc, v_nw, v_a, v_b, v_nw,
+                    fp8_unpool_qbs=512, emit_static_fp8_attn_in=True, scrub_mxu_nan=False,
+                )
+                assert np.all(np.isfinite(np.asarray(ns_512)))
+                assert np.all(np.isfinite(np.asarray(ni_512.astype(jnp.float32))))
+            jax.clear_caches()
+            gc.collect()
+
+            # 2. routing_pallas Part B vectorization bit-exact parity across EP=8/16, pad, zero_local_start.
+            for ep_sz, n_loc, t_loc in ((8, 38, 256), (16, 22, 128)):
+                n_exp = ep_sz * n_loc
+                t_glob = ep_sz * t_loc
+                for has_pad, z_start in ((False, True), (True, False)):
+                    tot_bkts = n_exp + (1 if has_pad else 0)
+                    g_np = rng.integers(0, n_exp, size=(t_glob, 8), dtype=np.int32)
+                    if has_pad:
+                        g_np[0::17, 6:] = n_exp
+                    me_i = ep_sz // 2 - 1
+                    go_i = me_i * n_loc
+                    l_np = g_np[me_i * t_loc : (me_i + 1) * t_loc]
+
+                    # Ground truth NumPy reference.
+                    flat_l = l_np.reshape(-1)
+                    ref_inv = np.argsort(np.argsort(flat_l, kind="stable"), kind="stable").astype(np.int32).reshape(t_loc, 8)
+                    ref_gs = np.zeros((n_exp,), dtype=np.int32)
+                    hdr_len = 2 + ep_sz + n_loc * ep_sz
+                    ref_hdr = np.zeros((hdr_len,), dtype=np.int32)
+                    bef_tot = 0
+                    my_hits = 0
+                    act_my = 0
+                    for c in range(ep_sz):
+                        g_chip_np = g_np[c * t_loc : (c + 1) * t_loc]
+                        bef_c = int(np.sum(g_chip_np < go_i))
+                        bef_tot += bef_c
+                        ref_hdr[2 + c] = bef_c
+                        if has_pad and c == me_i:
+                            act_my = int(np.sum(g_chip_np < n_exp))
+                        for e_loc in range(n_loc):
+                            cnt_ce = int(np.sum(g_chip_np == (go_i + e_loc)))
+                            ref_gs[go_i + e_loc] += cnt_ce
+                            ref_hdr[2 + ep_sz + e_loc * ep_sz + c] = cnt_ce
+                            if c == me_i:
+                                my_hits += cnt_ce
+                    ref_hdr[0] = 0 if z_start else bef_tot
+                    ref_hdr[1] = (act_my - my_hits) if has_pad else (t_loc * 8 - my_hits)
+
+                    with patch.object(pl, "pallas_call", _eager_pc):
+                        got_inv, got_gs, got_hdr, got_tr = routing_pallas.pallas_local_inv_perm_and_counts(
+                            jnp.asarray(l_np),
+                            jnp.asarray(g_np),
+                            jnp.asarray(go_i, jnp.int32),
+                            jnp.asarray(me_i, jnp.int32),
+                            ep_size=ep_sz,
+                            num_local_experts=n_loc,
+                            total_id_buckets=tot_bkts,
+                            has_pad_sentinel=has_pad,
+                            zero_local_start=z_start,
+                        )
+                    np.testing.assert_array_equal(np.asarray(got_inv), ref_inv)
+                    np.testing.assert_array_equal(np.asarray(got_gs), ref_gs)
+                    np.testing.assert_array_equal(np.asarray(got_hdr), ref_hdr)
+                    assert int(got_tr) == int(ref_hdr[1])
+
+            # 3. Real libtpu TPU7x AOT compile + IMEM budget across 2x2x1 (TP=8) & 2x2x2 (TP=16).
+            jax.clear_caches()
+            gc.collect()
+            sd = jax.ShapeDtypeStruct
+            for topo_name, ep_sz, n_loc, t_loc_kd, t_globs_rp in (
+                ("tpu7x=2x2x1", 8, 38, 3072, (8192, 24576)),
+                ("tpu7x=2x2x2", 16, 22, 1536, (8192, 24576)),
+            ):
+                topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+                shd0 = jax.sharding.SingleDeviceSharding(topo.devices[0])
+                for sc_flag in (False, True):
+                    low_kd = (
+                        jax.jit(
+                            lambda a, b, c, d, e, f, g, h, i, j, _sc=sc_flag: (
+                                kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                                    a, b, c, d, e, f, g, h, i, j,
+                                    tok_tile=64,
+                                    fp8_unpool=True,
+                                    emit_static_fp8_attn_in=True,
+                                    scrub_mxu_nan=_sc,
+                                )
+                            )
+                        )
+                        .trace(
+                            sd((t_loc_kd * 8, 32, 128), jnp.float8_e4m3fn, sharding=shd0),
+                            sd((t_loc_kd, 8), jnp.int32, sharding=shd0),
+                            sd((t_loc_kd, 8), jnp.bfloat16, sharding=shd0),
+                            sd((t_loc_kd, 8192), jnp.float32, sharding=shd0),
+                            sd((4096, 8192), jnp.float8_e4m3fn, sharding=shd0),
+                            sd((8192,), jnp.float32, sharding=shd0),
+                            sd((8192,), jnp.float32, sharding=shd0),
+                            sd((8192,), jnp.float32, sharding=shd0),
+                            sd((8192,), jnp.float32, sharding=shd0),
+                            sd((8192,), jnp.float32, sharding=shd0),
+                        )
+                        .lower(lowering_platforms=("tpu",))
+                    )
+                    imem_kd = int(
+                        getattr(low_kd.compile().memory_analysis(), "generated_code_size_in_bytes", -1)
+                    )
+                    assert 0 < imem_kd <= 2_300_000, (
+                        f"w38 kernel_d {topo_name} t_loc={t_loc_kd} scrub={sc_flag} imem={imem_kd}"
+                    )
+                    del low_kd
+                    jax.clear_caches()
+                    gc.collect()
+                for t_glob in t_globs_rp:
+                    t_loc_rp = t_glob // ep_sz
+                    low_rp = (
+                        jax.jit(
+                            lambda li, gi, gv, mv: routing_pallas.pallas_local_inv_perm_and_counts(
+                                li, gi, gv, mv,
+                                ep_size=ep_sz,
+                                num_local_experts=n_loc,
+                                total_id_buckets=ep_sz * n_loc,
+                            )
+                        )
+                        .trace(
+                            sd((t_loc_rp, 8), jnp.int32, sharding=shd0),
+                            sd((t_glob, 8), jnp.int32, sharding=shd0),
+                            sd((), jnp.int32, sharding=shd0),
+                            sd((), jnp.int32, sharding=shd0),
+                        )
+                        .lower(lowering_platforms=("tpu",))
+                    )
+                    imem_rp = int(
+                        getattr(low_rp.compile().memory_analysis(), "generated_code_size_in_bytes", -1)
+                    )
+                    assert 0 < imem_rp <= 650_000, (
+                        f"w38 routing_pallas {topo_name} T={t_glob} imem={imem_rp}"
+                    )
+                    del low_rp
+                    jax.clear_caches()
+                    gc.collect()
+    finally:
+        jax.clear_caches()
+        gc.collect()

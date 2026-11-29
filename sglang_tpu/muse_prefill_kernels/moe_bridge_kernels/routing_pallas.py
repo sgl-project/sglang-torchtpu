@@ -324,63 +324,106 @@ def pallas_local_inv_perm_and_counts(
                 inv_pad_out_ref[r_sl, :] = out_blk
 
         # Part B: Exact `chip_before_local`, `local_chip_counts`, `group_sizes`, `group_start_arg`.
-        # Accumulate across `ep_size` inside `lax.fori_loop` rather than unrolling
-        # `ep_size * num_local_experts` scalar reductions in one basic block, which triggers
-        # TPU7x TensorCore scalar-program halts at `t_local <= 256`.
+        # Batch vertical counts per chip into one `(e_pad, LANE)` `axis=1` reduction (1 XLU sum per
+        # chip instead of `num_local_experts` scalar reductions + header scatters inside the loop).
         lane_1d = lax.broadcasted_iota(jnp.int32, (8, LANE), 1)
-        init_h = tuple(jnp.zeros((8, LANE), dtype=jnp.int32) for _ in range(hdr_strips))
-        init_lgs = tuple(jnp.int32(0) for _ in range(num_local_experts))
         cb_hs_lo = 2 // LANE
         cb_hs_hi = (2 + ep_size - 1) // LANE
+        e_rows_need = num_local_experts + (2 if has_pad_sentinel else 1)
+        e_pad = ((e_rows_need + 7) // 8) * 8
+        lane_e = lax.broadcasted_iota(jnp.int32, (e_pad, LANE), 1)
+        row_e = lax.broadcasted_iota(jnp.int32, (e_pad, LANE), 0)
+        _zero_pad_rows = [jnp.zeros((1, LANE), dtype=jnp.int32)] * (
+            e_pad - e_rows_need
+        )
 
         def _chip_step(c, carry):
-            hs_tup, lgs_tup, act_my, my_h, bef_tot = carry
-            hs_l = list(hs_tup)
-            lgs_l = list(lgs_tup)
+            ce_mat, lgs_mat = carry
             r0_c = (
                 pl.multiple_of(c * g_rows_per_chip, 8)
                 if g_rows_per_chip % 8 == 0
                 else c * g_rows_per_chip
             )
             g_chip = global_ref[pl.ds(r0_c, g_rows_per_chip), :]
-            bef_c = jnp.sum((g_chip < go).astype(jnp.int32))
-            if has_pad_sentinel:
-                act_c = jnp.sum((g_chip < jnp.int32(num_experts)).astype(jnp.int32))
-                act_my = jnp.where(c == me, act_c, act_my)
-            if not zero_local_start:
-                bef_tot = bef_tot + bef_c
-            idx_cb = jnp.int32(2) + c
-            for hs in range(cb_hs_lo, cb_hs_hi + 1):
-                hs_l[hs] = jnp.where(
-                    lane_1d == (idx_cb - jnp.int32(hs * LANE)), bef_c, hs_l[hs]
-                )
             rel_c = g_chip - go
-            c_tot = jnp.int32(0)
-            for e_loc in range(num_local_experts):
-                cnt_ce = jnp.sum((rel_c == e_loc).astype(jnp.int32))
-                c_tot = c_tot + cnt_ce
-                lgs_l[e_loc] = lgs_l[e_loc] + cnt_ce
-                f_base = 2 + ep_size + e_loc * ep_size
-                f_idx = jnp.int32(f_base) + c
-                for hs in range(f_base // LANE, (f_base + ep_size - 1) // LANE + 1):
-                    hs_l[hs] = jnp.where(
-                        lane_1d == (f_idx - jnp.int32(hs * LANE)), cnt_ce, hs_l[hs]
+            rows = [
+                jnp.sum((rel_c == e_loc).astype(jnp.int32), axis=0, keepdims=True)
+                for e_loc in range(num_local_experts)
+            ]
+            rows.append(
+                jnp.sum((g_chip < go).astype(jnp.int32), axis=0, keepdims=True)
+            )
+            if has_pad_sentinel:
+                rows.append(
+                    jnp.sum(
+                        (g_chip < jnp.int32(num_experts)).astype(jnp.int32),
+                        axis=0,
+                        keepdims=True,
                     )
-            my_h = jnp.where(c == me, c_tot, my_h)
-            return tuple(hs_l), tuple(lgs_l), act_my, my_h, bef_tot
+                )
+            cnt_mat = jnp.concatenate(rows + _zero_pad_rows, axis=0)
+            row_sums = jnp.broadcast_to(
+                jnp.sum(cnt_mat, axis=1, keepdims=True), (e_pad, LANE)
+            )
+            ce_mat = jnp.where(lane_e == c, row_sums, ce_mat)
+            lgs_mat = lgs_mat + row_sums
+            return ce_mat, lgs_mat
 
-        hs_fin, local_gs, active_my_slots, my_hits, bef_tot_fin = lax.fori_loop(
+        ce_fin, lgs_fin = lax.fori_loop(
             0,
             ep_size,
             _chip_step,
-            (init_h, init_lgs, jnp.int32(0), jnp.int32(0), jnp.int32(0)),
+            (
+                jnp.zeros((e_pad, LANE), dtype=jnp.int32),
+                jnp.zeros((e_pad, LANE), dtype=jnp.int32),
+            ),
         )
+        bef_8 = jnp.broadcast_to(
+            ce_fin[num_local_experts : num_local_experts + 1, :], (8, LANE)
+        )
+        bef_tot_fin = (
+            jnp.int32(0)
+            if zero_local_start
+            else jnp.max(
+                jnp.sum(jnp.where(lane_1d < ep_size, bef_8, 0), axis=1)
+            )
+        )
+        if has_pad_sentinel:
+            act_8 = jnp.broadcast_to(
+                ce_fin[num_local_experts + 1 : num_local_experts + 2, :],
+                (8, LANE),
+            )
+            active_my_slots = jnp.max(
+                jnp.sum(jnp.where(lane_1d == me, act_8, 0), axis=1)
+            )
+        else:
+            active_my_slots = jnp.int32(0)
+        my_col = jnp.where(lane_e == me, ce_fin, 0)
+        my_hits = jnp.sum(jnp.where(row_e < num_local_experts, my_col, 0))
+
+        hs_l = [jnp.zeros((8, LANE), dtype=jnp.int32) for _ in range(hdr_strips)]
+        for hs in range(cb_hs_lo, cb_hs_hi + 1):
+            off = 2 - hs * LANE
+            in_m = (lane_1d >= off) & (lane_1d < off + ep_size)
+            hs_l[hs] = jnp.where(
+                in_m, jnp.roll(bef_8, off % LANE, axis=1), hs_l[hs]
+            )
+        for e_loc in range(num_local_experts):
+            f_base = 2 + ep_size + e_loc * ep_size
+            e_row = jnp.broadcast_to(ce_fin[e_loc : e_loc + 1, :], (8, LANE))
+            for hs in range(f_base // LANE, (f_base + ep_size - 1) // LANE + 1):
+                off = f_base - hs * LANE
+                in_m = (lane_1d >= off) & (lane_1d < off + ep_size)
+                hs_l[hs] = jnp.where(
+                    in_m, jnp.roll(e_row, off % LANE, axis=1), hs_l[hs]
+                )
+        hs_fin = tuple(hs_l)
 
         for gs_s in range(gs_strips):
             rel_g = (gs_s * LANE + lane_1d) - go
             val_gs = jnp.zeros((8, LANE), dtype=jnp.int32)
             for e_loc in range(num_local_experts):
-                val_gs = jnp.where(rel_g == e_loc, local_gs[e_loc], val_gs)
+                val_gs = jnp.where(rel_g == e_loc, lgs_fin[e_loc, 0], val_gs)
             gs_pad_out_ref[pl.ds(0, 8), pl.ds(gs_s * LANE, LANE)] = val_gs
 
         local_start = jnp.int32(0) if zero_local_start else bef_tot_fin
