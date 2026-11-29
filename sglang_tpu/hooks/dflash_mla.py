@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Serve MLA DFlash drafts (``dflash_config.attention_mode == "mla"``) as MHA.
+"""Serve MLA DFlash drafts (``parse_dflash_draft_config(...).is_mla``) as MHA.
 
 select_dflash_mla_attention
   Why: for an MLA draft (Kimi-K3.1 DFlash) core ``DFlashDraftModel`` builds its
@@ -10,7 +10,7 @@ select_dflash_mla_attention
        the ``attention_cls`` argument core passes (core ``DFlashMLAAttention``
        or ``DFlashAttention``) with the TPU ``DFlashMLAAttention``.
   Upstream PR or issue: not filed yet (seam: pick the draft attention class
-       from ``dflash_config.attention_mode``; GPU sglang has its own absorbed
+       for an MLA draft through the platform; GPU sglang has its own absorbed
        ``DFlashMLAAttention`` on the MLA pool).
   Remove when: core selects the draft attention class through a seam the
        platform can answer.
