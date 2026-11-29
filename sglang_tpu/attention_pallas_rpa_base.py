@@ -881,7 +881,9 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         if cached is not None:
             return cached
 
-        dist = self._make_rpa_distribution_cpu(is_decode, non_empty_bs).to(device)
+        dist = self._make_rpa_distribution_cpu(is_decode, non_empty_bs).to(
+            device, non_blocking=True
+        )
         self._distribution_cache[key] = dist
         return dist
 
@@ -1061,9 +1063,13 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             # table lives), then move the small int32 result to the batch device.
             full_token_starts = page_indices.to(torch.int64).cpu() * page_size
             swa_pages = full_to_swa[full_token_starts] // page_size
-            swa_page_indices = swa_pages.to(torch.int32).to(device)
+            swa_page_indices = swa_pages.to(torch.int32).to(
+                device, non_blocking=True
+            )
             if self._swa_group_pages is not None:
-                swa_group_page_indices = self._swa_group_pages[:, swa_pages].to(device)
+                swa_group_page_indices = self._swa_group_pages[:, swa_pages].to(
+                    device, non_blocking=True
+                )
 
         return PallasForwardMetadata(
             kv_lens=seq_lens,
