@@ -2565,6 +2565,73 @@ def _can_dma_rows(size, dtype):
     )
 
 
+def _gather_mode2_inter32(
+    gm_id,
+    num_rows,
+    indices_ref,
+    bs_meta_ref,
+    tile_idx_smem_ref,
+    *,
+    bs_base,
+    aux_base,
+    ep_size: int,
+    my_id: int,
+    emit_8_fn,
+    emit_1_fn,
+    unroll_rows: int = 16,
+):
+    """Gather an inter32 mode-2 tail tile by compacting rotated indices in SMEM."""
+    if unroll_rows not in (8, 16):
+        raise ValueError(f"unroll_rows must be 8 or 16, got {unroll_rows}")
+    _slot_t = gm_id % 4
+
+    def _chip_copy(r_i, dst_pos):
+        _c_tgt = jnp.mod(my_id + 1 + r_i, ep_size)
+        _c_len = bs_meta_ref[bs_base + 2 * ep_size + _c_tgt]
+        _c_st = bs_meta_ref[aux_base + 1 + r_i]
+        n8 = _c_len >> 3
+
+        def _cp8(k8, _u):
+            b = k8 * 8
+            vs = [indices_ref[_c_st + b + t] for t in range(8)]
+            for t in range(8):
+                tile_idx_smem_ref[_slot_t, dst_pos + b + t] = vs[t]
+            return _u
+
+        lax.fori_loop(0, n8, _cp8, jnp.int32(0))
+
+        def _row_cp(j, _u):
+            tile_idx_smem_ref[_slot_t, dst_pos + j] = indices_ref[_c_st + j]
+            return _u
+
+        lax.fori_loop(n8 << 3, _c_len, _row_cp, jnp.int32(0))
+        return dst_pos + _c_len
+
+    lax.fori_loop(0, ep_size, _chip_copy, jnp.int32(0))
+
+    sh = 4 if unroll_rows == 16 else 3
+    n_sub = unroll_rows // 8
+    num_blk = num_rows >> sh
+
+    def _g_blk_t(h, _u):
+        i0 = h * unroll_rows
+        for sub in range(n_sub):
+            off = sub * 8
+            emit_8_fn(
+                i0 + off,
+                [tile_idx_smem_ref[_slot_t, i0 + off + k] for k in range(8)],
+            )
+        return _u
+
+    lax.fori_loop(0, num_blk, _g_blk_t, jnp.int32(0))
+
+    def _row_cp_dma(i, _u):
+        emit_1_fn(i, tile_idx_smem_ref[_slot_t, i])
+        return _u
+
+    lax.fori_loop(num_blk << sh, num_rows, _row_cp_dma, jnp.int32(0))
+
+
 @jax.named_scope("dma_gather_gm_start")
 def dma_gather_gm_start(
     src_ref,
@@ -2579,6 +2646,7 @@ def dma_gather_gm_start(
     ep_size: int = 8,
     my_id: int = 0,
     tile_idx_smem_ref=None,
+    compact_inter32: bool = False,
 ):
     """Start gathering rows for a specific gm tile via DMA.
 
@@ -2640,7 +2708,24 @@ def dma_gather_gm_start(
 
         def _gather_mode01():
             _blk_m_g = dst_ref.shape[0] // ep_size
-            if _blk_m_g == 32:
+            if compact_inter32 and _blk_m_g in (16, 32):
+                _sub_shift = 2 if _blk_m_g == 32 else 1
+                _sub_mask = (1 << _sub_shift) - 1
+
+                def _g8_blk(h, _):
+                    i0 = h * 8
+                    base = bs_meta_ref[_aux_base + 1 + (h >> _sub_shift)]
+                    off = (h & _sub_mask) << 3
+                    _emit_8_copies(
+                        i0,
+                        [indices_ref[base + off + k] for k in range(8)],
+                    )
+                    return _
+
+                num_8 = num_rows >> 3
+                lax.fori_loop(0, num_8, _g8_blk, 0)
+                rem_st = num_8 << 3
+            elif _blk_m_g == 32:
 
                 def _g32_blk(c, _):
                     i0 = c * 32
@@ -2653,6 +2738,54 @@ def dma_gather_gm_start(
                 num_32 = num_rows >> 5
                 lax.fori_loop(0, num_32, _g32_blk, 0)
                 rem_st = num_32 << 5
+            elif _blk_m_g == 16 and dst_ref.shape[0] == 128:
+
+                def _full128():
+                    for h in range(8):
+                        i0 = h * 16
+                        base = bs_meta_ref[_aux_base + 1 + h]
+                        for sub in range(2):
+                            off = sub * 8
+                            _emit_8_copies(
+                                i0 + off,
+                                [indices_ref[base + off + k] for k in range(8)],
+                            )
+                    return jnp.int32(0)
+
+                def _partial128():
+                    def _g16_blk(h, _):
+                        i0 = h * 16
+                        base = bs_meta_ref[_aux_base + 1 + h]
+                        for sub in range(2):
+                            off = sub * 8
+                            _emit_8_copies(
+                                i0 + off,
+                                [indices_ref[base + off + k] for k in range(8)],
+                            )
+                        return _
+
+                    num_16 = num_rows >> 4
+                    lax.fori_loop(0, num_16, _g16_blk, 0)
+                    rem_st = num_16 << 4
+                    has_8 = (num_rows - rem_st) >= 8
+
+                    @pl.when(has_8)
+                    def _m8():
+                        _emit_8_copies(
+                            rem_st,
+                            [indices_ref[m_start + rem_st + k] for k in range(8)],
+                        )
+
+                    r2 = rem_st + jnp.where(has_8, jnp.int32(8), jnp.int32(0))
+                    lax.fori_loop(
+                        r2,
+                        num_rows,
+                        lambda i, u: (_emit_single_copy(i, indices_ref[m_start + i]), u)[1],
+                        0,
+                    )
+                    return jnp.int32(0)
+
+                return lax.cond(num_rows == 128, _full128, _partial128)
             elif _blk_m_g == 16:
 
                 def _g16_blk(h, _):
@@ -2677,51 +2810,20 @@ def dma_gather_gm_start(
             return jnp.int32(0)
 
         def _gather_mode2():
-            _slot_t = gm_id % 4
-
-            def _chip_copy(r_i, dst_pos):
-                _c_tgt = jnp.mod(my_id + 1 + r_i, ep_size)
-                _c_len = bs_meta_ref[_bs_base + 2 * ep_size + _c_tgt]
-                _c_st = bs_meta_ref[_aux_base + 1 + r_i]
-                n8 = _c_len >> 3
-
-                def _cp8(k8, _u):
-                    b = k8 * 8
-                    vs = [indices_ref[_c_st + b + t] for t in range(8)]
-                    for t in range(8):
-                        tile_idx_smem_ref[_slot_t, dst_pos + b + t] = vs[t]
-                    return _u
-
-                lax.fori_loop(0, n8, _cp8, jnp.int32(0))
-
-                def _row_cp(j, _u):
-                    tile_idx_smem_ref[_slot_t, dst_pos + j] = indices_ref[_c_st + j]
-                    return _u
-
-                lax.fori_loop(n8 << 3, _c_len, _row_cp, jnp.int32(0))
-                return dst_pos + _c_len
-
-            lax.fori_loop(0, ep_size, _chip_copy, jnp.int32(0))
-
-            num_16 = num_rows >> 4
-
-            def _g16_t(h, _u):
-                i0 = h * 16
-                for sub in range(2):
-                    off = sub * 8
-                    _emit_8_copies(
-                        i0 + off,
-                        [tile_idx_smem_ref[_slot_t, i0 + off + k] for k in range(8)],
-                    )
-                return _u
-
-            lax.fori_loop(0, num_16, _g16_t, jnp.int32(0))
-
-            def _row_cp_dma(i, _u):
-                _emit_single_copy(i, tile_idx_smem_ref[_slot_t, i])
-                return _u
-
-            lax.fori_loop(num_16 << 4, num_rows, _row_cp_dma, jnp.int32(0))
+            _gather_mode2_inter32(
+                gm_id,
+                num_rows,
+                indices_ref,
+                bs_meta_ref,
+                tile_idx_smem_ref,
+                bs_base=_bs_base,
+                aux_base=_aux_base,
+                ep_size=ep_size,
+                my_id=my_id,
+                emit_8_fn=_emit_8_copies,
+                emit_1_fn=_emit_single_copy,
+                unroll_rows=8 if compact_inter32 else 16,
+            )
             return jnp.int32(0)
 
         lax.cond(_gm_mode == 2, _gather_mode2, _gather_mode01)
@@ -2766,6 +2868,151 @@ def dma_gather_gm_start(
     lax.cond(has_mid_8, _gather_mid_8, lambda: jnp.int32(0))
     tail_start = rem_start + jnp.where(has_mid_8, jnp.int32(8), jnp.int32(0))
     lax.fori_loop(tail_start, num_rows, _gather_body, 0)
+
+
+@jax.named_scope("dma_gather_gm_start_half_fast")
+def dma_gather_gm_start_half_fast(
+    src_ref,
+    dst_ref,
+    indices_ref,
+    sem_ref,
+    gm_id,
+    metadata_ref,
+    *,
+    half: int,
+    divisor: int = 1,
+    bs_meta_ref=None,
+    ep_size: int = 8,
+    my_id: int = 0,
+    tile_idx_smem_ref=None,
+):
+    """Emit one half (`half in (0, 1)`) of an inter32 2-ahead gather with unrolled full blocks.
+
+    Splitting a 256-row gather across the GMM1|GMM2 boundary (`half=0` after GMM1,
+    `half=1` after GMM2) keeps each DMA descriptor burst <= 128 without splitting
+    the unrolled GMM1/GMM2 MXU strip basic blocks. Mode-2 tail tiles are handled
+    in full on `half=1` so the combined byte count matches `dma_gather_gm_wait`.
+    """
+    if half not in (0, 1):
+        raise ValueError(f"half must be 0 or 1, got {half}")
+    tm_cap = dst_ref.shape[0]
+    _blk_m = tm_cap // ep_size
+    if tm_cap % 2 != 0 or ep_size % 2 != 0 or _blk_m not in (16, 32):
+        raise ValueError(
+            f"Unsupported shape for dma_gather_gm_start_half_fast: tm_cap={tm_cap}, ep_size={ep_size}"
+        )
+    if bs_meta_ref is None or tile_idx_smem_ref is None:
+        raise ValueError(
+            "dma_gather_gm_start_half_fast requires inter32 bs_meta_ref and tile_idx_smem_ref"
+        )
+    _n_slots = metadata_ref.gm_id_to_group_id.shape[0]
+    m_start = metadata_ref.gm_id_to_m_offset[gm_id]
+    m_end = (
+        metadata_ref.gm_id_to_m_offset[_n_slots + gm_id]
+        if metadata_ref.gm_id_to_m_offset.shape[0] == 2 * _n_slots
+        else metadata_ref.gm_id_to_m_offset[gm_id + 1]
+    )
+    num_rows = m_end - m_start
+    _aux_base = (_n_slots + 1) * (3 * ep_size + 2) + gm_id * (1 + ep_size)
+    _bs_base = gm_id * (3 * ep_size + 2)
+    _gm_mode = bs_meta_ref[_aux_base]
+    half_cap = tm_cap // 2
+
+    def _emit_8(dst_off, s8):
+        if divisor != 1:
+            s8 = [s // divisor for s in s8]
+        for k in range(8):
+            pltpu.make_async_copy(
+                src_ref=src_ref.at[pl.ds(s8[k], 1), :, :],
+                dst_ref=dst_ref.at[pl.ds(dst_off + k, 1), :, :],
+                sem=sem_ref,
+            ).start()
+
+    def _emit_1(dst_row, raw_idx):
+        src_row = raw_idx // divisor if divisor != 1 else raw_idx
+        pltpu.make_async_copy(
+            src_ref=src_ref.at[pl.ds(src_row, 1), :, :],
+            dst_ref=dst_ref.at[pl.ds(dst_row, 1), :, :],
+            sem=sem_ref,
+        ).start()
+
+    def _emit_part_m0(r_st, r_en):
+        def _g8_part(h, _u):
+            i0 = h * 8
+            _emit_8(i0, [indices_ref[m_start + i0 + k] for k in range(8)])
+            return _u
+
+        h_st = r_st >> 3
+        h_en = r_en >> 3
+        lax.fori_loop(h_st, h_en, _g8_part, jnp.int32(0))
+        rem = jnp.maximum(r_st, h_en << 3)
+        lax.fori_loop(
+            rem,
+            r_en,
+            lambda i, u: (_emit_1(i, indices_ref[m_start + i]), u)[1],
+            jnp.int32(0),
+        )
+
+    if half == 0:
+
+        @pl.when(_gm_mode != 2)
+        def _h0_m01():
+            def _h0_full():
+                for c in range(ep_size // 2):
+                    i0 = c * _blk_m
+                    base = bs_meta_ref[_aux_base + 1 + c]
+                    for sub in range(_blk_m // 8):
+                        off = sub * 8
+                        _emit_8(
+                            i0 + off,
+                            [indices_ref[base + off + k] for k in range(8)],
+                        )
+                return jnp.int32(0)
+
+            def _h0_part():
+                _emit_part_m0(jnp.int32(0), jnp.minimum(jnp.int32(half_cap), num_rows))
+                return jnp.int32(0)
+
+            lax.cond(num_rows >= half_cap, _h0_full, _h0_part)
+
+    else:
+
+        @pl.when(_gm_mode == 2)
+        def _h1_m2():
+            _gather_mode2_inter32(
+                gm_id,
+                num_rows,
+                indices_ref,
+                bs_meta_ref,
+                tile_idx_smem_ref,
+                bs_base=_bs_base,
+                aux_base=_aux_base,
+                ep_size=ep_size,
+                my_id=my_id,
+                emit_8_fn=_emit_8,
+                emit_1_fn=_emit_1,
+                unroll_rows=8,
+            )
+
+        @pl.when(jnp.logical_and(_gm_mode != 2, num_rows > half_cap))
+        def _h1_m01():
+            def _h1_full():
+                for c in range(ep_size // 2, ep_size):
+                    i0 = c * _blk_m
+                    base = bs_meta_ref[_aux_base + 1 + c]
+                    for sub in range(_blk_m // 8):
+                        off = sub * 8
+                        _emit_8(
+                            i0 + off,
+                            [indices_ref[base + off + k] for k in range(8)],
+                        )
+                return jnp.int32(0)
+
+            def _h1_part():
+                _emit_part_m0(jnp.int32(half_cap), num_rows)
+                return jnp.int32(0)
+
+            lax.cond(num_rows == tm_cap, _h1_full, _h1_part)
 
 
 @jax.named_scope("dma_gather_gm_wait")

@@ -36,6 +36,7 @@ from sglang_tpu.moe.pallas.fused_rs_muse.gmm_v2_gather_scatter import (
     align_to,
     calculate_tiling,
     dma_gather_gm_start,
+    dma_gather_gm_start_half_fast,
     dma_gather_gm_wait,
     get_maybe_quantize_lhs,
     inner_kernel,
@@ -3119,6 +3120,22 @@ def kernel_main_fused_rs(
         and not eo_pair_enabled
         and not hot_interleave
     )
+    _split2_gather_g1g2 = (
+        _gather_during_gmm1
+        and inter32_enabled
+        and not packed_u16_lhs
+        and tile_m == 256
+        and ep_size % 2 == 0
+        and (tile_m // ep_size) in (16, 32)
+        and num_n1 * num_k1 == 1
+        and num_n2 * num_k2 == 1
+    )
+    _fused_epilogue_flush = (
+        _early_rs
+        and not eo_pair_enabled
+        and not eo3_enabled
+        and not (enable_chipmate and cm_defer_send)
+    )
     _prologue_w_dma = (
         gather_2ahead_mode == 6
         and not hot_interleave
@@ -3162,6 +3179,7 @@ def kernel_main_fused_rs(
                         metadata_ref,
                         divisor=_gather_divisor_top,
                         packed_u16=packed_u16_lhs,
+                        compact_inter32=_split2_gather_g1g2,
                         **_inter32_gather_kw,
                     )
                     return _u
@@ -3565,13 +3583,138 @@ def kernel_main_fused_rs(
         else:
             should_run_single = should_run
 
+        _n_slots_gm = metadata_ref.gm_id_to_group_id.shape[0]
+        _prev_sem = 1 - sem_id
+        _prev_stg = (gm_id + (num_stg_slots - 1)) % num_stg_slots
+
+        def _emit_prev_reshape():
+            if decode_dual_k256 >= 4 and k256_tiles and tile_m > 32:
+                _p_gm = jnp.maximum(gm_id - 1, 0)
+                _p_val = (
+                    metadata_ref.gm_id_to_m_offset[_p_gm + 1]
+                    - metadata_ref.gm_id_to_m_offset[_p_gm]
+                )
+                lax.cond(
+                    gm_id == 0,
+                    lambda: jnp.int32(0),
+                    lambda: lax.cond(
+                        _p_val <= 16,
+                        lambda: (
+                            _reshape_gmm2_output_rows(_prev_sem, _prev_stg, 16),
+                            jnp.int32(0),
+                        )[1],
+                        lambda: lax.cond(
+                            _p_val <= 32,
+                            lambda: (
+                                _reshape_gmm2_output_rows(_prev_sem, _prev_stg, 32),
+                                jnp.int32(0),
+                            )[1],
+                            lambda: lax.cond(
+                                _p_val <= 64,
+                                lambda: (
+                                    _reshape_gmm2_output_rows(_prev_sem, _prev_stg, 64),
+                                    jnp.int32(0),
+                                )[1],
+                                lambda: (
+                                    _reshape_gmm2_output(_prev_sem, _prev_stg),
+                                    jnp.int32(0),
+                                )[1],
+                            ),
+                        ),
+                    ),
+                )
+            elif decode_dual_k256 == 3 and k256_tiles and tile_m > 32:
+                _p_gm = jnp.maximum(gm_id - 1, 0)
+                _p_val = (
+                    metadata_ref.gm_id_to_m_offset[_p_gm + 1]
+                    - metadata_ref.gm_id_to_m_offset[_p_gm]
+                )
+                lax.cond(
+                    gm_id == 0,
+                    lambda: jnp.int32(0),
+                    lambda: lax.cond(
+                        _p_val <= 32,
+                        lambda: (
+                            _reshape_gmm2_output_rows(_prev_sem, _prev_stg, 32),
+                            jnp.int32(0),
+                        )[1],
+                        lambda: (
+                            _reshape_gmm2_output(_prev_sem, _prev_stg),
+                            jnp.int32(0),
+                        )[1],
+                    ),
+                )
+            elif _USE_BUCKETS and _prefill_rb_mode in (2, 3, 4) and tile_m >= 128:
+                _p_gm = jnp.maximum(gm_id - 1, 0)
+                _p_en = (
+                    metadata_ref.gm_id_to_m_offset[_n_slots_gm + _p_gm]
+                    if metadata_ref.gm_id_to_m_offset.shape[0] == 2 * _n_slots_gm
+                    else metadata_ref.gm_id_to_m_offset[_p_gm + 1]
+                )
+                _p_val = _p_en - metadata_ref.gm_id_to_m_offset[_p_gm]
+                lax.cond(
+                    gm_id == 0,
+                    lambda: jnp.int32(0),
+                    lambda: lax.cond(
+                        _p_val <= 32,
+                        lambda: (
+                            _reshape_gmm2_output_rows(_prev_sem, _prev_stg, 32),
+                            jnp.int32(0),
+                        )[1],
+                        lambda: lax.cond(
+                            _p_val <= 64,
+                            lambda: (
+                                _reshape_gmm2_output_rows(_prev_sem, _prev_stg, 64),
+                                jnp.int32(0),
+                            )[1],
+                            lambda: (
+                                lax.cond(
+                                    _p_val <= 128,
+                                    lambda: (
+                                        _reshape_gmm2_output_rows(
+                                            _prev_sem, _prev_stg, 128
+                                        ),
+                                        jnp.int32(0),
+                                    )[1],
+                                    lambda: (
+                                        _reshape_gmm2_output(_prev_sem, _prev_stg),
+                                        jnp.int32(0),
+                                    )[1],
+                                )
+                                if tile_m > 128
+                                else (
+                                    _reshape_gmm2_output(_prev_sem, _prev_stg),
+                                    jnp.int32(0),
+                                )[1]
+                            ),
+                        ),
+                    ),
+                )
+            else:
+
+                @pl.when(gm_id > 0)
+                def _():
+                    _reshape_gmm2_output(_prev_sem, _prev_stg)
+
+        if _fused_epilogue_flush:
+            if defer_writes:
+
+                @pl.when(gm_id > 0)
+                def _():
+                    wait_staging_slot_writes(_prev_stg)
+
+            _emit_prev_reshape()
+
+            @pl.when(gm_id > 0)
+            def _():
+                _do_direct_write(gm_id - 1, _prev_stg)
+
         # Steps 1-9: Only when this chip still has compute work.
         @pl.when(should_run_single)
         def _():
             gm_id_ref[0] = gm_id
             expert_id = metadata_ref.gm_id_to_group_id[gm_id]
             fused_metadata_ref.gm_id_to_group_id[0] = expert_id
-            _n_slots_gm = metadata_ref.gm_id_to_group_id.shape[0]
             m_st = metadata_ref.gm_id_to_m_offset[gm_id]
             m_en = (
                 metadata_ref.gm_id_to_m_offset[_n_slots_gm + gm_id]
@@ -3735,121 +3878,7 @@ def kernel_main_fused_rs(
                 _e_after_cur = None
                 _is_last_tile_of_e = None
 
-            _prev_sem = 1 - sem_id
-            _prev_stg = (gm_id + (num_stg_slots - 1)) % num_stg_slots
-
-            def _emit_prev_reshape():
-                if decode_dual_k256 >= 4 and k256_tiles and tile_m > 32:
-                    _p_gm = jnp.maximum(gm_id - 1, 0)
-                    _p_val = (
-                        metadata_ref.gm_id_to_m_offset[_p_gm + 1]
-                        - metadata_ref.gm_id_to_m_offset[_p_gm]
-                    )
-                    lax.cond(
-                        gm_id == 0,
-                        lambda: jnp.int32(0),
-                        lambda: lax.cond(
-                            _p_val <= 16,
-                            lambda: (
-                                _reshape_gmm2_output_rows(_prev_sem, _prev_stg, 16),
-                                jnp.int32(0),
-                            )[1],
-                            lambda: lax.cond(
-                                _p_val <= 32,
-                                lambda: (
-                                    _reshape_gmm2_output_rows(_prev_sem, _prev_stg, 32),
-                                    jnp.int32(0),
-                                )[1],
-                                lambda: lax.cond(
-                                    _p_val <= 64,
-                                    lambda: (
-                                        _reshape_gmm2_output_rows(
-                                            _prev_sem, _prev_stg, 64
-                                        ),
-                                        jnp.int32(0),
-                                    )[1],
-                                    lambda: (
-                                        _reshape_gmm2_output(_prev_sem, _prev_stg),
-                                        jnp.int32(0),
-                                    )[1],
-                                ),
-                            ),
-                        ),
-                    )
-                elif decode_dual_k256 == 3 and k256_tiles and tile_m > 32:
-                    _p_gm = jnp.maximum(gm_id - 1, 0)
-                    _p_val = (
-                        metadata_ref.gm_id_to_m_offset[_p_gm + 1]
-                        - metadata_ref.gm_id_to_m_offset[_p_gm]
-                    )
-                    lax.cond(
-                        gm_id == 0,
-                        lambda: jnp.int32(0),
-                        lambda: lax.cond(
-                            _p_val <= 32,
-                            lambda: (
-                                _reshape_gmm2_output_rows(_prev_sem, _prev_stg, 32),
-                                jnp.int32(0),
-                            )[1],
-                            lambda: (
-                                _reshape_gmm2_output(_prev_sem, _prev_stg),
-                                jnp.int32(0),
-                            )[1],
-                        ),
-                    )
-                elif _USE_BUCKETS and _prefill_rb_mode in (2, 3, 4) and tile_m >= 128:
-                    _p_gm = jnp.maximum(gm_id - 1, 0)
-                    _p_en = (
-                        metadata_ref.gm_id_to_m_offset[_n_slots_gm + _p_gm]
-                        if metadata_ref.gm_id_to_m_offset.shape[0] == 2 * _n_slots_gm
-                        else metadata_ref.gm_id_to_m_offset[_p_gm + 1]
-                    )
-                    _p_val = _p_en - metadata_ref.gm_id_to_m_offset[_p_gm]
-                    lax.cond(
-                        gm_id == 0,
-                        lambda: jnp.int32(0),
-                        lambda: lax.cond(
-                            _p_val <= 32,
-                            lambda: (
-                                _reshape_gmm2_output_rows(_prev_sem, _prev_stg, 32),
-                                jnp.int32(0),
-                            )[1],
-                            lambda: lax.cond(
-                                _p_val <= 64,
-                                lambda: (
-                                    _reshape_gmm2_output_rows(_prev_sem, _prev_stg, 64),
-                                    jnp.int32(0),
-                                )[1],
-                                lambda: (
-                                    lax.cond(
-                                        _p_val <= 128,
-                                        lambda: (
-                                            _reshape_gmm2_output_rows(
-                                                _prev_sem, _prev_stg, 128
-                                            ),
-                                            jnp.int32(0),
-                                        )[1],
-                                        lambda: (
-                                            _reshape_gmm2_output(_prev_sem, _prev_stg),
-                                            jnp.int32(0),
-                                        )[1],
-                                    )
-                                    if tile_m > 128
-                                    else (
-                                        _reshape_gmm2_output(_prev_sem, _prev_stg),
-                                        jnp.int32(0),
-                                    )[1]
-                                ),
-                            ),
-                        ),
-                    )
-                else:
-
-                    @pl.when(gm_id > 0)
-                    def _():
-                        _reshape_gmm2_output(_prev_sem, _prev_stg)
-
-            if _early_rs:
+            if _early_rs and not _fused_epilogue_flush:
                 if defer_writes:
 
                     @pl.when(gm_id > 0)
@@ -4049,17 +4078,30 @@ def kernel_main_fused_rs(
                     @jax.named_scope("dma_gather_prefetch_2ahead_gmm1")
                     @pl.when(gm_id + 2 < local_num_gm)
                     def _():
-                        dma_gather_gm_start(
-                            hidden_states_ref,
-                            gathered_lhs_2x_ref.at[sem_id],
-                            lhs_indices_ref,
-                            gather_sem_ref.at[sem_id],
-                            gm_id + 2,
-                            metadata_ref,
-                            divisor=_gather_divisor,
-                            packed_u16=packed_u16_lhs,
-                            **_inter32_gather_kw,
-                        )
+                        if _split2_gather_g1g2:
+                            dma_gather_gm_start_half_fast(
+                                hidden_states_ref,
+                                gathered_lhs_2x_ref.at[sem_id],
+                                lhs_indices_ref,
+                                gather_sem_ref.at[sem_id],
+                                gm_id + 2,
+                                metadata_ref,
+                                half=0,
+                                divisor=_gather_divisor,
+                                **_inter32_gather_kw,
+                            )
+                        else:
+                            dma_gather_gm_start(
+                                hidden_states_ref,
+                                gathered_lhs_2x_ref.at[sem_id],
+                                lhs_indices_ref,
+                                gather_sem_ref.at[sem_id],
+                                gm_id + 2,
+                                metadata_ref,
+                                divisor=_gather_divisor,
+                                packed_u16=packed_u16_lhs,
+                                **_inter32_gather_kw,
+                            )
 
                 if step + num_w1_bufs < total_w1_steps:
                     ns = step + num_w1_bufs
@@ -4244,6 +4286,23 @@ def kernel_main_fused_rs(
                     def _():
                         start_w2_dma(0, next_e, 0, 0)
 
+            if _split2_gather_g1g2:
+
+                @jax.named_scope("dma_gather_prefetch_2ahead_gmm2")
+                @pl.when(gm_id + 2 < local_num_gm)
+                def _():
+                    dma_gather_gm_start_half_fast(
+                        hidden_states_ref,
+                        gathered_lhs_2x_ref.at[sem_id],
+                        lhs_indices_ref,
+                        gather_sem_ref.at[sem_id],
+                        gm_id + 2,
+                        metadata_ref,
+                        half=1,
+                        divisor=_gather_divisor,
+                        **_inter32_gather_kw,
+                    )
+
             if not _wla1 and not _wla2:
 
                 @pl.when(
@@ -4264,9 +4323,14 @@ def kernel_main_fused_rs(
 
         return next_skip_out if eo_skip_enabled else skip_cur
 
+    _gm_loop_iters = (
+        jnp.where(local_num_gm > 0, local_num_gm + 1, jnp.int32(0))
+        if _fused_epilogue_flush
+        else local_num_gm
+    )
     lax.fori_loop(
         0,
-        local_num_gm,
+        _gm_loop_iters,
         gm_loop_body,
         jnp.int32(0) if (eo_pair_enabled or eo3_enabled) else None,
     )
@@ -4274,8 +4338,7 @@ def kernel_main_fused_rs(
     if enable_chipmate and cm_defer_send:
         _maybe_start_deferred_cm_wt_send()
 
-    @pl.when(local_num_gm > 0)
-    def _flush_last_tile():
+    def _emit_epilogue_flush_last_tile():
         if eo3_enabled:
             return
         last_gm = local_num_gm - 1
@@ -4358,6 +4421,12 @@ def kernel_main_fused_rs(
         else:
             _reshape_gmm2_output(last_sem, last_stg)
         _do_direct_write(last_gm, last_stg)
+
+    if not _fused_epilogue_flush:
+
+        @pl.when(local_num_gm > 0)
+        def _flush_last_tile():
+            _emit_epilogue_flush_last_tile()
 
     if block_scatter:
         _n_sl_bs = metadata_ref.gm_id_to_group_id.shape[0]
