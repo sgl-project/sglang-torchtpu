@@ -47,6 +47,8 @@ from sglang.srt.runtime_context import (
     get_memory,
     mamba_cache_chunk_size,
 )
+from sglang_tpu.attention_flywheel import FLYWHEEL_BACKEND
+from sglang_tpu.attention_flywheel_gdn import build_flywheel_gdn_op
 from sglang_tpu.mamba_pool import AT_SLOT
 
 if TYPE_CHECKING:
@@ -452,8 +454,21 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
         super().__init__(model_runner)
         # Build (and JAX-export) the custom op eagerly at construction time so
         # the heavyweight export does not happen inside a torch.compile trace.
-        self._op = build_gdn_pallas_op()
+        self._use_flywheel = (
+            model_runner.decode_attention_backend_str == FLYWHEEL_BACKEND
+        )
         self._extra_buffer_enabled = get_exec().mamba.enable_mamba_extra_buffer
+        if self._use_flywheel:
+            # flywheel's kernel writes no radix snapshots (track_indices).
+            if self._extra_buffer_enabled:
+                raise ValueError(
+                    "--attention-backend flywheel runs GDN layers without radix "
+                    "cache snapshots; add --disable-radix-cache."
+                )
+            logger.info("Running the linear-attention layers on flywheel-tpu's kernel.")
+            self._op = build_flywheel_gdn_op()
+        else:
+            self._op = build_gdn_pallas_op()
         mamba_pool = self.req_to_token_pool.mamba_pool
         if mamba_pool.checkpoint_width > 1:
             # Verify windows are indexed by request pool row; a larger request
@@ -789,6 +804,29 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
         conv_weight = layer.conv_weights.unsqueeze(1)
         kernel_size = layer.conv_weights.shape[-1]
 
+        if self._use_flywheel:
+            # The flywheel backend rejects speculative decoding at startup, so
+            # there are no verify windows (read_offsets is None) here.
+            return self._op(
+                mixed_qkv,
+                b,
+                a,
+                conv_state,
+                recurrent_state,
+                conv_weight,
+                layer.bias,
+                layer.A_log,
+                layer.dt_bias,
+                query_start_loc,
+                state_rows,
+                self._distribution,
+                self._seq_lens,
+                layer.num_k_heads,
+                layer.num_v_heads,
+                layer.head_k_dim,
+                layer.head_v_dim,
+                kernel_size,
+            )
         # Op arg order: (qkv, b, a, conv_state, recurrent_state, conv_weight,
         # conv_bias, a_log, dt_bias, query_start_loc, state_indices,
         # distribution, seq_lens, n_kq, n_v, d_k, d_v, kernel_size).
