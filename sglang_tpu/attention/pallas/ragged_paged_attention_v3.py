@@ -5093,8 +5093,44 @@ def _stationary_q_v2_process(
                         )
                     return acc_cur, l_cur
 
-                @pl.loop(start_bkv_idx, tail_bkv_start, unroll=False)
+                tail_g8_active = (
+                    jnp.logical_and(
+                        tail_bkv_start > start_bkv_idx,
+                        tail_bkv_start < end_bkv_idx,
+                    )
+                    if use_tail_g8_sparse
+                    else jnp.bool_(False)
+                )
+                tail_sem_pre = (
+                    (
+                        lax.rem(
+                            sem_ids_ref[1]
+                            + jnp.maximum(tail_bkv_start - start_bkv_idx, 0),
+                            num_slots,
+                        )
+                        if num_slots > 2
+                        else (
+                            sem_ids_ref[1]
+                            ^ (jnp.maximum(tail_bkv_start - start_bkv_idx, 0) & 1)
+                        )
+                    )
+                    if use_tail_g8_sparse
+                    else sem_ids_ref[1]
+                )
+                prefix_end_bkv = (
+                    tail_bkv_start
+                    + jnp.where(tail_g8_active, jnp.int32(1), jnp.int32(0))
+                    if use_tail_g8_sparse
+                    else tail_bkv_start
+                )
+
+                @pl.loop(start_bkv_idx, prefix_end_bkv, unroll=False)
                 def _stream_prefix_bkv(bkv_idx):
+                    is_tail_blk = (
+                        jnp.logical_and(tail_g8_active, bkv_idx == tail_bkv_start)
+                        if use_tail_g8_sparse
+                        else jnp.bool_(False)
+                    )
                     bkv_sem_idx = sem_ids_ref[1]
                     (
                         next_seq_idx_kv,
@@ -5150,7 +5186,19 @@ def _stationary_q_v2_process(
                                         slots_p, axis=0
                                     )
 
-                    wait_fetch_bkv(seq_idx, bkv_idx, bkv_sem_idx)
+                    off_p, usz_p = wait_fetch_bkv(seq_idx, bkv_idx, bkv_sem_idx)
+                    if use_tail_g8_sparse:
+
+                        @pl.when(
+                            jnp.logical_and(
+                                is_tail_blk,
+                                jnp.logical_and(usz_p > 0, bq_idx == num_bq - 1),
+                            )
+                        )
+                        def _upd_t0_cache():
+                            start_update_kv_cache(
+                                seq_idx, bkv_sem_idx, off_p, usz_p
+                            )
 
                     if probe != "nocompute":
                         is_first_bkv = bkv_idx == start_bkv_idx
@@ -5186,105 +5234,142 @@ def _stationary_q_v2_process(
                                     @pl.loop(0, n_qgrps_v, unroll=False)
                                     def _exec_od_qg_g8(qg_i):
                                         qgrp_row = qg_i * prefix_q_grp_sz
-                                        for kv_h in range(sq_kv_heads):
-                                            h_ind = _load_topk_indices(
-                                                kv_h, bkv_idx, qgrp_row
-                                            )
-                                            for k_i in range(prefix_topk_slices):
-                                                _unpack_single_h_kv(
-                                                    kv_h, k_i, h_ind[k_i]
+                                        dlo_qg_p = (
+                                            jnp.clip(
+                                                (
+                                                    processed_q_len
+                                                    + qgrp_row
+                                                    - prefix_topk_tail_local
+                                                    - bkv_idx * bkv_sz
                                                 )
-
-                                        def _eval_od_strip(i256, n_rows: int):
-                                            t_sl_p = pl.ds(
-                                                pl.multiple_of(i256 * 256, 256),
-                                                256,
+                                                // 256,
+                                                0,
+                                                num_s,
                                             )
-                                            for kv_h in range(sq_kv_heads):
-                                                for r_off in range(n_rows):
-                                                    r_idx = kv_h * 8 + r_off
-                                                    r_sl = slice(r_idx, r_idx + 1)
-                                                    if (
-                                                        use_k64
-                                                        and tq_sz == 256
-                                                        and (prefix_topk_slices & 1) == 0
-                                                        and prefix_topk_slices >= 4
-                                                    ):
-                                                        acc_8h, l_8h = _eval_od_256(
-                                                            kv_h,
-                                                            q_t_ref[r_sl, :, t_sl_p],
-                                                            None
-                                                            if static_first
-                                                            else acc_ref[r_sl, :, t_sl_p],
-                                                            None
-                                                            if static_first
-                                                            else l_ref[r_sl, :, t_sl_p],
-                                                        )
-                                                        l_ref[r_sl, :, t_sl_p] = l_8h
-                                                        acc_ref[r_sl, :, t_sl_p] = acc_8h
-                                                    else:
-                                                        acc_8h, l_8h = _eval_mk128_head(
-                                                            kv_h,
-                                                            q_t_ref[r_sl, :, t_sl_p],
-                                                            None,
-                                                            0,
-                                                            num_s,
-                                                            ("none",) * num_s,
-                                                            h_indices=static_h_ind,
-                                                        )
-                                                        if static_first:
-                                                            l_ref[r_sl, :, t_sl_p] = l_8h
-                                                            acc_ref[r_sl, :, t_sl_p] = (
-                                                                acc_8h
-                                                            )
-                                                        else:
-                                                            l_ref[r_sl, :, t_sl_p] = (
-                                                                l_ref[r_sl, :, t_sl_p]
-                                                                + l_8h
-                                                            )
-                                                            acc_ref[r_sl, :, t_sl_p] = (
-                                                                acc_ref[r_sl, :, t_sl_p]
-                                                                + acc_8h
-                                                            )
-
-                                        valid_g_od = jnp.clip(
-                                            valid_bq_rows - qgrp_row,
-                                            0,
-                                            prefix_q_grp_sz,
+                                            if use_tail_g8_sparse
+                                            else num_s
                                         )
-                                        if use_direct_g8_256:
-                                            n_tq_od = cdiv(valid_g_od, 256)
-
-                                            @pl.loop(0, n_tq_od, unroll=False)
-                                            def _od_i256(loc_256):
-                                                _eval_od_strip(
-                                                    qg_i * tq_per_qgrp
-                                                    + loc_256,
-                                                    8,
-                                                )
-                                        else:
-                                            n_both_od = cdiv(
-                                                jnp.maximum(valid_g_od - 128, 0),
-                                                256,
+                                        run_qg_p = (
+                                            jnp.logical_or(
+                                                jnp.logical_not(is_tail_blk),
+                                                dlo_qg_p
+                                                >= (2 * prefix_topk_slices),
                                             )
+                                            if use_tail_g8_sparse
+                                            else jnp.bool_(True)
+                                        )
 
-                                            @pl.loop(0, n_both_od, unroll=False)
-                                            def _od_i256(loc_256):
-                                                _eval_od_strip(
-                                                    qg_i * tq_per_qgrp
-                                                    + loc_256,
-                                                    8,
+                                        @pl.when(run_qg_p)
+                                        def _run_od_qg_body():
+                                            for kv_h in range(sq_kv_heads):
+                                                h_ind = _load_topk_indices(
+                                                    kv_h, bkv_idx, qgrp_row
                                                 )
+                                                for k_i in range(prefix_topk_slices):
+                                                    _unpack_single_h_kv(
+                                                        kv_h, k_i, h_ind[k_i]
+                                                    )
 
-                                            @pl.when(
-                                                valid_g_od > n_both_od * 256
+                                            def _eval_od_strip(i256, n_rows: int):
+                                                t_sl_p = pl.ds(
+                                                    pl.multiple_of(i256 * 256, 256),
+                                                    256,
+                                                )
+                                                for kv_h in range(sq_kv_heads):
+                                                    for r_off in range(n_rows):
+                                                        r_idx = kv_h * 8 + r_off
+                                                        r_sl = slice(r_idx, r_idx + 1)
+                                                        if (
+                                                            use_k64
+                                                            and tq_sz == 256
+                                                            and (prefix_topk_slices & 1) == 0
+                                                            and prefix_topk_slices >= 4
+                                                        ):
+                                                            acc_8h, l_8h = _eval_od_256(
+                                                                kv_h,
+                                                                q_t_ref[r_sl, :, t_sl_p],
+                                                                None,
+                                                                None,
+                                                            )
+                                                            if static_first:
+                                                                l_ref[r_sl, :, t_sl_p] = l_8h
+                                                                acc_ref[r_sl, :, t_sl_p] = acc_8h
+                                                            else:
+                                                                l_ref[r_sl, :, t_sl_p] = jnp.where(
+                                                                    is_first_bkv,
+                                                                    l_8h,
+                                                                    l_ref[r_sl, :, t_sl_p] + l_8h,
+                                                                )
+                                                                acc_ref[r_sl, :, t_sl_p] = jnp.where(
+                                                                    is_first_bkv,
+                                                                    acc_8h,
+                                                                    acc_ref[r_sl, :, t_sl_p] + acc_8h,
+                                                                )
+                                                        else:
+                                                            acc_8h, l_8h = _eval_mk128_head(
+                                                                kv_h,
+                                                                q_t_ref[r_sl, :, t_sl_p],
+                                                                None,
+                                                                0,
+                                                                num_s,
+                                                                ("none",) * num_s,
+                                                                h_indices=static_h_ind,
+                                                            )
+                                                            if static_first:
+                                                                l_ref[r_sl, :, t_sl_p] = l_8h
+                                                                acc_ref[r_sl, :, t_sl_p] = (
+                                                                    acc_8h
+                                                                )
+                                                            else:
+                                                                l_ref[r_sl, :, t_sl_p] = jnp.where(
+                                                                    is_first_bkv,
+                                                                    l_8h,
+                                                                    l_ref[r_sl, :, t_sl_p] + l_8h,
+                                                                )
+                                                                acc_ref[r_sl, :, t_sl_p] = jnp.where(
+                                                                    is_first_bkv,
+                                                                    acc_8h,
+                                                                    acc_ref[r_sl, :, t_sl_p] + acc_8h,
+                                                                )
+
+                                            valid_g_od = jnp.clip(
+                                                valid_bq_rows - qgrp_row,
+                                                0,
+                                                prefix_q_grp_sz,
                                             )
-                                            def _od_i256_tail():
-                                                _eval_od_strip(
-                                                    qg_i * tq_per_qgrp
-                                                    + n_both_od,
-                                                    4,
+                                            if use_direct_g8_256:
+                                                n_tq_od = cdiv(valid_g_od, 256)
+
+                                                @pl.loop(0, n_tq_od, unroll=False)
+                                                def _od_i256(loc_256):
+                                                    _eval_od_strip(
+                                                        qg_i * tq_per_qgrp
+                                                        + loc_256,
+                                                        8,
+                                                    )
+                                            else:
+                                                n_both_od = cdiv(
+                                                    jnp.maximum(valid_g_od - 128, 0),
+                                                    256,
                                                 )
+
+                                                @pl.loop(0, n_both_od, unroll=False)
+                                                def _od_i256(loc_256):
+                                                    _eval_od_strip(
+                                                        qg_i * tq_per_qgrp
+                                                        + loc_256,
+                                                        8,
+                                                    )
+
+                                                @pl.when(
+                                                    valid_g_od > n_both_od * 256
+                                                )
+                                                def _od_i256_tail():
+                                                    _eval_od_strip(
+                                                        qg_i * tq_per_qgrp
+                                                        + n_both_od,
+                                                        4,
+                                                    )
 
                                     return
 
@@ -5312,7 +5397,7 @@ def _stationary_q_v2_process(
                                             _run_ring_chunk(
                                                 0,
                                                 num_s,
-                                                False,
+                                                is_first_bkv,
                                                 ("none",) * num_s,
                                                 t_sl,
                                                 static_first=static_first,
@@ -5517,7 +5602,9 @@ def _stationary_q_v2_process(
                                     for _tqi in range(bq_sz // tq_sz):
                                         _exec_prefix_tq(_tqi)
 
-                        if use_prefix_topk_inner:
+                        if use_prefix_topk_inner and use_sparse_od and prefix_topk_sink_slices > 0:
+                            _exec_prefix_pass(static_first=False, with_topk=True)
+                        elif use_prefix_topk_inner:
 
                             @pl.when(is_first_bkv)
                             def _exec_prefix_dense_sink():
@@ -5533,140 +5620,7 @@ def _stationary_q_v2_process(
                         else:
                             _exec_prefix_pass(static_first=False, with_topk=False)
 
-                if use_tail_g8_sparse:
-                    tail_g8_active = jnp.logical_and(
-                        tail_bkv_start > start_bkv_idx,
-                        tail_bkv_start < end_bkv_idx,
-                    )
-                    tail_sem_pre = sem_ids_ref[1]
-
-                    @pl.when(tail_g8_active)
-                    def _exec_tail_sparse_g8():
-                        (
-                            nxt_sq_t0,
-                            _,
-                            nxt_bkv_t0,
-                            nxt_sem_t0,
-                        ) = get_next_bkv_ids(
-                            seq_idx,
-                            bq_idx,
-                            tail_bkv_start,
-                            tail_sem_pre,
-                            num_bkv=end_bkv_idx,
-                        )
-
-                        @pl.when(nxt_sq_t0 < end_seq_idx)
-                        def _pf_after_tail0():
-                            sem_ids_ref[1] = nxt_sem_t0
-                            start_fetch_bkv(nxt_sq_t0, nxt_bkv_t0, nxt_sem_t0)
-
-                        off_t0, usz_t0 = wait_fetch_bkv(
-                            seq_idx, tail_bkv_start, tail_sem_pre
-                        )
-                        is_lv_t0 = bq_idx == num_bq - 1
-
-                        @pl.when(jnp.logical_and(usz_t0 > 0, is_lv_t0))
-                        def _upd_t0_cache():
-                            start_update_kv_cache(
-                                seq_idx, tail_sem_pre, off_t0, usz_t0
-                            )
-
-                        od_t_g8 = _make_od_unpacker(tail_sem_pre)
-                        tq_per_qg_t = prefix_q_grp_sz // 256
-                        n_qgs_t = cdiv(valid_bq_rows, prefix_q_grp_sz)
-                        static_h_t = tuple(range(prefix_topk_slices))
-                        tail_kv_base = tail_bkv_start * bkv_sz
-
-                        @pl.loop(0, n_qgs_t, unroll=False)
-                        def _t_qg_g8(qg_i):
-                            qg_row = qg_i * prefix_q_grp_sz
-                            qg_abs = processed_q_len + qg_row
-                            dlo_qg = jnp.clip(
-                                (
-                                    qg_abs
-                                    - prefix_topk_tail_local
-                                    - tail_kv_base
-                                )
-                                // 256,
-                                0,
-                                num_s,
-                            )
-
-                            @pl.when(dlo_qg >= (2 * prefix_topk_slices))
-                            def _run_t_qg_g8():
-                                for kv_h in range(sq_kv_heads):
-                                    h_ind = _load_topk_indices(
-                                        kv_h, tail_bkv_start, qg_row
-                                    )
-                                    for k_i in range(prefix_topk_slices):
-                                        od_t_g8(kv_h, k_i, h_ind[k_i])
-
-                                def _eval_t_od_strip(i256, n_rows: int):
-                                    t_sl_p = pl.ds(
-                                        pl.multiple_of(i256 * 256, 256), 256
-                                    )
-                                    for kv_h in range(sq_kv_heads):
-                                        for r_off in range(n_rows):
-                                            r_idx = kv_h * 8 + r_off
-                                            r_sl = slice(r_idx, r_idx + 1)
-                                            if (
-                                                use_k64
-                                                and tq_sz == 256
-                                                and (prefix_topk_slices & 1) == 0
-                                                and prefix_topk_slices >= 4
-                                            ):
-                                                acc_8h, l_8h = _eval_od_256(
-                                                    kv_h,
-                                                    q_t_ref[r_sl, :, t_sl_p],
-                                                    acc_ref[r_sl, :, t_sl_p],
-                                                    l_ref[r_sl, :, t_sl_p],
-                                                )
-                                                l_ref[r_sl, :, t_sl_p] = l_8h
-                                                acc_ref[r_sl, :, t_sl_p] = acc_8h
-                                            else:
-                                                acc_8h, l_8h = _eval_mk128_head(
-                                                    kv_h,
-                                                    q_t_ref[r_sl, :, t_sl_p],
-                                                    None,
-                                                    0,
-                                                    num_s,
-                                                    ("none",) * num_s,
-                                                    h_indices=static_h_t,
-                                                )
-                                                l_ref[r_sl, :, t_sl_p] = (
-                                                    l_ref[r_sl, :, t_sl_p] + l_8h
-                                                )
-                                                acc_ref[r_sl, :, t_sl_p] = (
-                                                    acc_ref[r_sl, :, t_sl_p] + acc_8h
-                                                )
-
-                                valid_g_t = jnp.clip(
-                                    valid_bq_rows - qg_row, 0, prefix_q_grp_sz
-                                )
-                                if use_direct_g8_256:
-                                    n_tq_t = cdiv(valid_g_t, 256)
-
-                                    @pl.loop(0, n_tq_t, unroll=False)
-                                    def _t_od_i256(loc_256):
-                                        _eval_t_od_strip(
-                                            qg_i * tq_per_qg_t + loc_256, 8
-                                        )
-                                else:
-                                    n_both_t = cdiv(
-                                        jnp.maximum(valid_g_t - 128, 0), 256
-                                    )
-
-                                    @pl.loop(0, n_both_t, unroll=False)
-                                    def _t_od_i256(loc_256):
-                                        _eval_t_od_strip(
-                                            qg_i * tq_per_qg_t + loc_256, 8
-                                        )
-
-                                    @pl.when(valid_g_t > n_both_t * 256)
-                                    def _t_od_i256_tail():
-                                        _eval_t_od_strip(
-                                            qg_i * tq_per_qg_t + n_both_t, 4
-                                        )
+                # Tail sparse g8 block (when tail_g8_active) is unified inside _stream_prefix_bkv.
 
                 if (
                     use_mk128
@@ -5915,11 +5869,18 @@ def _stationary_q_v2_process(
                                         dense_unm_lo >= (2 * prefix_topk_slices),
                                     )
 
-                                    @pl.when(do_tail_tk)
-                                    def _do_sparse_tail_blk():
+                                    can_need_tail_tk_fallback = not (
+                                        use_tail_g8_sparse
+                                        and (bq_sz - prefix_q_grp_sz - prefix_topk_tail_local)
+                                        < (512 * prefix_topk_slices)
+                                    )
+                                    if can_need_tail_tk_fallback:
 
                                         @pl.when(
-                                            jnp.logical_not(already_waited_t0)
+                                            jnp.logical_and(
+                                                do_tail_tk,
+                                                jnp.logical_not(already_waited_t0),
+                                            )
                                         )
                                         def _do_tail_tk_fallback():
                                             _run_ring_chunk(
@@ -5933,31 +5894,20 @@ def _stationary_q_v2_process(
                                                 ),
                                             )
 
-                                        _run_slice_range(
-                                            q_first,
-                                            dense_unm_lo,
-                                            loc_hi,
-                                            dense_unm_lo,
-                                            loc_unm_hi,
-                                            global_first_s,
-                                            processed_kv_len,
-                                            effective_kv_len,
-                                            t_sl,
-                                        )
-
-                                    @pl.when(jnp.logical_not(do_tail_tk))
-                                    def _do_dense_tail_blk():
-                                        _run_slice_range(
-                                            q_first,
-                                            jnp.int32(0),
-                                            loc_hi,
-                                            jnp.int32(0),
-                                            loc_unm_hi,
-                                            global_first_s,
-                                            processed_kv_len,
-                                            effective_kv_len,
-                                            t_sl,
-                                        )
+                                    s_tail_lo = jnp.where(
+                                        do_tail_tk, dense_unm_lo, jnp.int32(0)
+                                    )
+                                    _run_slice_range(
+                                        q_first,
+                                        s_tail_lo,
+                                        loc_hi,
+                                        s_tail_lo,
+                                        loc_unm_hi,
+                                        global_first_s,
+                                        processed_kv_len,
+                                        effective_kv_len,
+                                        t_sl,
+                                    )
                                 else:
                                     _run_slice_range(
                                         q_first,
