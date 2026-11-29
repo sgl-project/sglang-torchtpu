@@ -575,7 +575,8 @@ def _embed_l0_rpad_chip_sharded_kernel(
         )
         _wait_barrier(world_size)
 
-        if r_pair == 8:
+        use_half_s1 = (r_pair >= 16) or (r_pair == 8 and world_size == 16)
+        if not use_half_s1:
             for p in range(n_chips // 2):
                 r16 = pl.ds(16 * p, 16)
                 for c0 in range(0, hidden, 512):
@@ -616,7 +617,6 @@ def _embed_l0_rpad_chip_sharded_kernel(
             c_d2d.start()
             c_d2d.wait()
         else:
-            chip_r0 = pl.multiple_of(chip * r_pair, 16)
             half_h_s1 = hidden // 2
             side_s1 = me & jnp.int32(1)
             other_side_s1 = jnp.int32(1) - side_s1
@@ -635,40 +635,75 @@ def _embed_l0_rpad_chip_sharded_kernel(
             c_pre.start()
             c_pre.wait()
 
-            bm_sum = _pick_strip(rows, 32)
-            for r0_s in range(0, rows, bm_sum):
-                rs_s = pl.ds(r0_s, bm_sum)
+            if r_pair == 8:
+                for p in range(n_chips // 2):
+                    r16 = pl.ds(16 * p, 16)
+                    for c0 in range(0, half_h_s1, 512):
+                        c_l = pl.ds(c0, 512)
+                        cs_s = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), 512)
+                        blk16 = (
+                            partial_emb_buf[r16, cs_s].astype(jnp.float32)
+                            + attn_in_vmem[r16, c_l].astype(jnp.float32)
+                        ).astype(jnp.bfloat16)
+                        emb_3d_buf[2 * p, :, c_l] = blk16[0:8, :]
+                        emb_3d_buf[2 * p + 1, :, c_l] = blk16[8:16, :]
+                c_ici = []
+                for d in range(1, n_chips):
+                    peer = me ^ jnp.int32(d << 1)
+                    op = pltpu.make_async_remote_copy(
+                        emb_3d_buf.at[chip ^ jnp.int32(d)],
+                        ici_pair_recv.at[d - 1, :, pl.ds(0, half_h_s1)],
+                        ici_send.at[d - 1],
+                        ici_recv.at[d - 1],
+                        device_id=(peer,),
+                        device_id_type=pl.DeviceIdType.MESH,
+                    )
+                    op.start()
+                    c_ici.append(op)
+                for op in c_ici:
+                    op.wait()
                 for c0 in range(0, half_h_s1, 512):
                     c_l = pl.ds(c0, 512)
-                    cs_s = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), 512)
-                    partial_emb_buf[rs_s, cs_s] = (
-                        partial_emb_buf[rs_s, cs_s].astype(jnp.float32)
-                        + attn_in_vmem[rs_s, c_l].astype(jnp.float32)
-                    ).astype(jnp.bfloat16)
+                    tot_pair = emb_3d_buf[chip, :, c_l].astype(jnp.float32)
+                    for slot in range(n_chips - 1):
+                        tot_pair = tot_pair + ici_pair_recv[slot, :, c_l].astype(jnp.float32)
+                    my_pair_bf16[:, c_l] = tot_pair.astype(jnp.bfloat16)
+            else:
+                chip_r0 = pl.multiple_of(chip * r_pair, 16)
+                bm_sum = _pick_strip(rows, 32)
+                for r0_s in range(0, rows, bm_sum):
+                    rs_s = pl.ds(r0_s, bm_sum)
+                    for c0 in range(0, half_h_s1, 512):
+                        c_l = pl.ds(c0, 512)
+                        cs_s = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), 512)
+                        partial_emb_buf[rs_s, cs_s] = (
+                            partial_emb_buf[rs_s, cs_s].astype(jnp.float32)
+                            + attn_in_vmem[rs_s, c_l].astype(jnp.float32)
+                        ).astype(jnp.bfloat16)
 
-            c_ici = []
-            for d in range(1, n_chips):
-                peer = me ^ jnp.int32(d << 1)
-                peer_r0 = pl.multiple_of((chip ^ jnp.int32(d)) * r_pair, 16)
-                op = pltpu.make_async_remote_copy(
-                    partial_emb_buf.at[pl.ds(peer_r0, r_pair), pl.ds(side_h0_s1, half_h_s1)],
-                    ici_pair_recv.at[d - 1, :, pl.ds(0, half_h_s1)],
-                    ici_send.at[d - 1],
-                    ici_recv.at[d - 1],
-                    device_id=(peer,),
-                    device_id_type=pl.DeviceIdType.MESH,
-                )
-                op.start()
-                c_ici.append(op)
-            for op in c_ici:
-                op.wait()
-            for c0 in range(0, half_h_s1, 512):
-                c_l = pl.ds(c0, 512)
-                c_g = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), 512)
-                tot_pair = partial_emb_buf[pl.ds(chip_r0, r_pair), c_g].astype(jnp.float32)
-                for slot in range(n_chips - 1):
-                    tot_pair = tot_pair + ici_pair_recv[slot, :, c_l].astype(jnp.float32)
-                my_pair_bf16[:, c_l] = tot_pair.astype(jnp.bfloat16)
+                c_ici = []
+                for d in range(1, n_chips):
+                    peer = me ^ jnp.int32(d << 1)
+                    peer_r0 = pl.multiple_of((chip ^ jnp.int32(d)) * r_pair, 16)
+                    op = pltpu.make_async_remote_copy(
+                        partial_emb_buf.at[pl.ds(peer_r0, r_pair), pl.ds(side_h0_s1, half_h_s1)],
+                        ici_pair_recv.at[d - 1, :, pl.ds(0, half_h_s1)],
+                        ici_send.at[d - 1],
+                        ici_recv.at[d - 1],
+                        device_id=(peer,),
+                        device_id_type=pl.DeviceIdType.MESH,
+                    )
+                    op.start()
+                    c_ici.append(op)
+                for op in c_ici:
+                    op.wait()
+                for c0 in range(0, half_h_s1, 512):
+                    c_l = pl.ds(c0, 512)
+                    c_g = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), 512)
+                    tot_pair = partial_emb_buf[pl.ds(chip_r0, r_pair), c_g].astype(jnp.float32)
+                    for slot in range(n_chips - 1):
+                        tot_pair = tot_pair + ici_pair_recv[slot, :, c_l].astype(jnp.float32)
+                    my_pair_bf16[:, c_l] = tot_pair.astype(jnp.bfloat16)
 
             c_d2d = pltpu.make_async_remote_copy(
                 my_pair_bf16.at[:, pl.ds(0, half_h_s1)],
@@ -683,7 +718,7 @@ def _embed_l0_rpad_chip_sharded_kernel(
 
         if r_pair <= 32:
             col_blk = 1024 if (r_pair <= 16 and hidden % 1024 == 0) else 512
-            if r_pair == 8:
+            if not use_half_s1:
                 sq0 = jnp.zeros((r_pair, 128), dtype=jnp.float32)
                 for c0 in range(0, hidden, col_blk):
                     c_sl = pl.ds(c0, col_blk)
@@ -824,7 +859,7 @@ def _embed_l0_rpad_chip_sharded_kernel(
         bm_ov = _pick_strip(rows // 4, 64) if rows >= 64 else 0
         can_d2d2_qkv = (
             not interpret_mode
-            and r_pair == 64
+            and (r_pair == 64 or (r_pair == 32 and rows == 256))
             and rows >= 64
             and bm_ov == 64
             and half_h_s2 % 128 == 0
@@ -1541,7 +1576,12 @@ def embed_l0_rpad_chip_sharded_jax(
         vmem((n_chips - 1, r_pair, hidden), jnp.bfloat16),  # ici_pair_recv
         vmem((r_pair, hidden), jnp.bfloat16),  # my_pair_bf16
         vmem((r_pair, hidden), jnp.bfloat16),  # mate_pair_bf16
-        vmem((n_chips, 8, hidden) if r_pair == 8 else (8, 128), jnp.bfloat16),  # emb_3d_buf
+        vmem(
+            (n_chips, 8, half_h)
+            if (r_pair == 8 and world_size == 16)
+            else ((n_chips, 8, hidden) if r_pair == 8 else (8, 128)),
+            jnp.bfloat16,
+        ),  # emb_3d_buf
     )
     scope2_shapes = (
         vmem((n_chips, 8, half_h) if r_pair == 8 else (8, 128), jnp.bfloat16),  # ag_3d_buf

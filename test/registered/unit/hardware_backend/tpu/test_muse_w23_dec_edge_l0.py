@@ -285,3 +285,130 @@ def test_dec_edge_embed_l0_rpad_full_b_grid_tpu7x_aot():
                 sm.trace(*shapes).lower(lowering_platforms=("tpu",)).compile()
                 is not None
             )
+
+
+def test_dec_edge_w2_tp16_b64_r8_half_xor1_interpret():
+    """Verify world_size=16 B=64 (r_pair=8 half-col XOR=1 via emb_3d_buf, tail_len=4) under on_wait+races+nan."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.attention.pallas import rpa_v3_decode_fast as rpad
+    from sglang_tpu.kernels import decode_collective_bridges_w8 as dcb8
+    from sglang_tpu.muse_megakernel.decode.embed_l0_rpad_kernel import (
+        embed_l0_rpad_chip_sharded_jax,
+    )
+
+    cpu_devs = jax.devices("cpu")
+    if len(cpu_devs) < 16:
+        return
+
+    mesh_cpu = Mesh(np.array(cpu_devs[:16]), ("model",))
+    ip = pltpu.InterpretParams(
+        dma_execution_mode="on_wait",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    ws, hidden, B, v_shard = 16, 1024, 64, 20
+    qkv_c, gate_c = 640, 512
+    in_sp = (
+        P(), P("model", None), P(), P("model", None), P(), P("model", None), P(),
+        P(), P(), P(), P(), P(), P(), P(),
+    )
+    rmode = "w8,s2,c2048,coal,noz,pbf16,batchfull,b2"
+
+    rng = np.random.default_rng(20262464)
+    ids_np = rng.integers(0, ws * v_shard, size=(B,), dtype=np.int32)
+    ids_np[0] = v_shard - 1
+    ids_np[1] = 7 * v_shard + (v_shard - 4)
+    ids_np[2] = 15 * v_shard + (v_shard - 1)
+
+    emb_bf16 = jnp.asarray(
+        rng.standard_normal((ws * v_shard, hidden)) * 0.1, dtype=jnp.bfloat16
+    )
+    l0_gain = jnp.asarray(rng.uniform(0.8, 1.2, (hidden,)), dtype=jnp.float32)
+    w_qkv = jnp.asarray(
+        rng.standard_normal((ws * hidden, qkv_c)) * 0.05, dtype=jnp.float8_e4m3fn
+    )
+    s_qkv = jnp.full((qkv_c,), 0.02, dtype=jnp.float32)
+    w_gate = jnp.asarray(
+        rng.standard_normal((ws * hidden, gate_c)) * 0.05, dtype=jnp.float8_e4m3fn
+    )
+    s_gate = jnp.full((gate_c,), 0.02, dtype=jnp.float32)
+    cs = jnp.asarray(rng.standard_normal((B, 2, 128)) * 0.5, dtype=jnp.float32)
+    kv_c = jnp.asarray(
+        rng.standard_normal((B * 2, 256, 1, 4, 128)) * 0.05,
+        dtype=jnp.float8_e4m3fn,
+    )
+    kvl = jnp.full((B,), 64, dtype=jnp.int32)
+    pidx = jnp.arange(B * 2, dtype=jnp.int32)
+    cuq = jnp.arange(B + 1, dtype=jnp.int32)
+    cukv = jnp.arange(B + 1, dtype=jnp.int32) * 64
+    dist = jnp.asarray([B, B, B], dtype=jnp.int32)
+    ids_j = jnp.asarray(ids_np, dtype=jnp.int32)
+
+    def _ref(ids, emb, gain, wq, sq, wg, sg, kvc, kl, pi, cq, ckv, dt, csin):
+        st_r, ain = dcb8.decode_vocab_embed_chip_sharded_jax(
+            ids, emb, gain, world_size=ws, embed_eps=1e-5, l0_eps=1e-5,
+            l0_scale_input=False, interpret=ip,
+        )
+        qkv_r = (
+            jnp.matmul(ain.astype(jnp.float32), wq.astype(jnp.float32)) * sq[None, :]
+        ).astype(jnp.bfloat16)
+        g_r = (
+            jnp.matmul(ain.astype(jnp.float32), wg.astype(jnp.float32)) * sg[None, :]
+        ).astype(jnp.bfloat16)
+
+        def _ek(qr, csr, qor, kvor):
+            dcb8._run_in_vmem_qkv_epilogue_dispatch(
+                qr, csr, qor, kvor, norm_eps=1e-5, query_scale=1.0,
+                k_scale=1.0, v_scale=1.0, has_rope=True, interpret_mode=True,
+            )
+
+        q_e, kv_e = pl.pallas_call(
+            _ek,
+            out_shape=(
+                jax.ShapeDtypeStruct((B, 16, 128), jnp.bfloat16),
+                jax.ShapeDtypeStruct((B, 1, 4, 128), jnp.float8_e4m3fn),
+            ),
+            interpret=ip,
+        )(qkv_r, csin)
+        out_r, _ = rpad.run_decode_fast_rpa(
+            q_e[:, :8, :].reshape(1, B, 4, 2, 128),
+            kv_e, None, kvc, kl, pi, cq, ckv, dt,
+            sm_scale=0.125, sliding_window=2048, k_scale=1.0, v_scale=1.0,
+            mode_str=rmode, kv_pack_dense2=True, gate=g_r, out_norm_eps=1e-5,
+            fused_out_pack=2, prepared_inputs=True, interpret=True,
+        )
+        return st_r, out_r, kv_e
+
+    def _fus(ids, emb, gain, wq, sq, wg, sg, kvc, kl, pi, cq, ckv, dt, csin):
+        return embed_l0_rpad_chip_sharded_jax(
+            ids, emb, gain, wq, sq, wg, sg, kvc, kl, pi, cq, ckv, dt, csin,
+            world_size=ws, embed_eps=1e-5, l0_eps=1e-5, l0_scale_input=False,
+            qkv_norm_eps=1e-5, query_scale=1.0, k_scale=1.0, v_scale=1.0,
+            rpa_sm_scale=0.125, rpa_sliding_window=2048, rpa_k_scale=1.0,
+            rpa_v_scale=1.0, rpa_out_norm_eps=1e-5, rpa_mode_str=rmode,
+            kv_pack_dense2=True, kv_pack_bd4=False, skip_kv_write=True,
+            interpret=ip,
+        )
+
+    out_sp = (P("model", None), P(), P())
+    args = (
+        ids_j, emb_bf16, l0_gain, w_qkv, s_qkv, w_gate, s_gate,
+        kv_c, kvl, pidx, cuq, cukv, dist, cs,
+    )
+    r_st, r_g, r_kv = jax.jit(
+        jax.shard_map(_ref, mesh=mesh_cpu, in_specs=in_sp, out_specs=out_sp, check_vma=False)
+    )(*args)
+    f_st, f_g, f_kv = jax.jit(
+        jax.shard_map(_fus, mesh=mesh_cpu, in_specs=in_sp, out_specs=out_sp, check_vma=False)
+    )(*args)
+    assert np.max(np.abs(np.asarray(r_st, np.float32) - np.asarray(f_st, np.float32))) == 0.0
+    rf = np.asarray(r_g, np.float64).ravel()
+    ff = np.asarray(f_g, np.float64).ravel()
+    g_cos = float(np.dot(rf, ff) / (np.linalg.norm(rf) * np.linalg.norm(ff) + 1e-30))
+    assert g_cos > 0.99999, f"Fused TP=16 B=64 gated_cos={g_cos}"
+    assert np.array_equal(np.asarray(r_kv).view(np.uint8), np.asarray(f_kv).view(np.uint8))
