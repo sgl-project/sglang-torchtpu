@@ -2391,7 +2391,7 @@ def pallas_option3d_zero_copy9_persrc_async_a2a_wo_3d_static_fp8(
         if (
             opt_wo
             and not stage_sends
-            and (t_shard <= 1024 or allow_bn2048)
+            and ((t_shard <= 3072 and (t_shard <= 2048 or t_shard % 1024 == 0)) or allow_bn2048)
             and n_dim % 2048 == 0
         )
         else bn
@@ -2425,6 +2425,19 @@ def pallas_option3d_zero_copy9_persrc_async_a2a_wo_3d_static_fp8(
     out_sub_r = 512 if use_ring2 else tm_half
     n_out_sub = tm_half // out_sub_r
     num_j = n_dim // bn_eff  # 8 for bn=1024, 4 for bn=2048
+    defer_half1_step = (
+        tp_deg // 2
+        if (
+            opt_wo
+            and not stage_sends
+            and stage_sends_mode is None
+            and eff_stage_mode == 0
+            and tp_deg >= 4
+            and num_t_half == 2
+            and not use_ring2
+        )
+        else -1
+    )
     step_xors = tuple(range(tp_deg)) if d_order is None else tuple(d_order)
     src_4d = q_local_3d.reshape(tp_deg, num_t_half, tm_half, k_local)
     has_skip = valid_tokens_1d is not None
@@ -2520,7 +2533,7 @@ def pallas_option3d_zero_copy9_persrc_async_a2a_wo_3d_static_fp8(
                         # 1-in-flight staged: start d=1 (intra-chip) + d=2 (1st off-chip) for th=0.
                         for d in range(1, min(3, tp_deg)):
                             _send_remote(0, d)
-                    elif eff_stage_mode in (1, 3):
+                    elif eff_stage_mode in (1, 3) or defer_half1_step > 0:
                         # Half-deferred: launch only t_half=0 remote sends now so t_half=1 never
                         # interleaves with t_half=0 on ICI links!
                         for d in range(1, tp_deg):
@@ -2589,14 +2602,21 @@ def pallas_option3d_zero_copy9_persrc_async_a2a_wo_3d_static_fp8(
                         recv_vmem.at[pl.ds(slot_dyn, 1), pl.ds(step, 1), :, :],
                         rsems.at[t_half, step],
                     ).wait()
-                    if tp_deg > 1 and eff_stage_mode in (1, 3) and num_t_half > 1:
-                        defer_ths = (0,) if use_ring2 else range(num_t_half - 1)
-                        for _th in defer_ths:
+                    if tp_deg > 1 and num_t_half > 1:
+                        if eff_stage_mode in (1, 3):
+                            defer_ths = (0,) if use_ring2 else range(num_t_half - 1)
+                            for _th in defer_ths:
 
-                            @pl.when((t_half == _th) & (step == tp_deg - 1))
-                            def _(_next_th=_th + 1):
+                                @pl.when((t_half == _th) & (step == tp_deg - 1))
+                                def _(_next_th=_th + 1):
+                                    for d in range(1, tp_deg):
+                                        _send_remote(_next_th, d)
+                        elif defer_half1_step > 0:
+
+                            @pl.when((t_half == 0) & (step == defer_half1_step))
+                            def _():
                                 for d in range(1, tp_deg):
-                                    _send_remote(_next_th, d)
+                                    _send_remote(1, d)
 
             @pl.when(
                 (step > 0) & (step < tp_deg - 1) & half_active
@@ -3132,7 +3152,10 @@ def pallas_option3d_nchunk_async_a2a_wo_3d_static_fp8(
     )
     bn_eff = (
         2048
-        if ((t_shard <= 1024 or allow_bn2048) and n_dim % 2048 == 0)
+        if (
+            ((t_shard <= 3072 and (t_shard <= 2048 or t_shard % 1024 == 0)) or allow_bn2048)
+            and n_dim % 2048 == 0
+        )
         else bn
     )
     use_ring2 = t_shard >= 3072 and t_shard % 1024 == 0
@@ -3159,6 +3182,17 @@ def pallas_option3d_nchunk_async_a2a_wo_3d_static_fp8(
     out_sub_r = 512 if use_ring2 else tm_half
     n_out_sub = tm_half // out_sub_r
     num_j = n_dim // bn_eff
+    defer_half1_step = (
+        tp_deg // 2
+        if (
+            stage_sends_mode is None
+            and eff_stage_mode == 0
+            and tp_deg >= 4
+            and num_t_half == 2
+            and not use_ring2
+        )
+        else -1
+    )
     step_xors = tuple(range(tp_deg)) if d_order is None else tuple(d_order)
 
     # Static DMA segment table: each entry is (seg_id, th_i, part_idx, src_r0, dst_r0, nrows).
@@ -3257,7 +3291,7 @@ def pallas_option3d_nchunk_async_a2a_wo_3d_static_fp8(
                 if eff_stage_mode == 2:
                     for d in range(1, min(3, tp_deg)):
                         _send_remote(0, d)
-                elif eff_stage_mode in (1, 3):
+                elif eff_stage_mode in (1, 3) or defer_half1_step > 0:
                     for d in range(1, tp_deg):
                         _send_remote(0, d)
                 else:
@@ -3331,20 +3365,23 @@ def pallas_option3d_nchunk_async_a2a_wo_3d_static_fp8(
                                 _dst_slice(slot_i, step, d_r0, nr),
                                 rsems.at[seg_id, step],
                             ).wait()
-                        if (
-                            tp_deg > 1
-                            and eff_stage_mode in (1, 3)
-                            and (
-                                (_th == 0 and num_t_half >= 2)
-                                if use_ring2
-                                else (_th + 1 < num_t_half)
-                            )
+                        if tp_deg > 1 and (
+                            (_th == 0 and num_t_half >= 2)
+                            if use_ring2
+                            else (_th + 1 < num_t_half)
                         ):
+                            if eff_stage_mode in (1, 3):
 
-                            @pl.when(step == tp_deg - 1)
-                            def _(_next_th=_th + 1):
-                                for d in range(1, tp_deg):
-                                    _send_remote(_next_th, d)
+                                @pl.when(step == tp_deg - 1)
+                                def _(_next_th=_th + 1):
+                                    for d in range(1, tp_deg):
+                                        _send_remote(_next_th, d)
+                            elif defer_half1_step > 0 and _th == 0:
+
+                                @pl.when(step == defer_half1_step)
+                                def _():
+                                    for d in range(1, tp_deg):
+                                        _send_remote(1, d)
 
         @pl.when((step > 0) & (step < tp_deg - 1))
         def _():
@@ -3933,14 +3970,20 @@ def pallas_ulysses_norm_fp8_for_rev_a2a(
     *,
     head_norm_eps: float = 1e-5,
     quantize_fp8: bool = True,
-    tm: int = 512,
+    tm: int = 2048,
     vmem_limit_mb: int = 32,
 ) -> jax.Array:
     """Per-head RMSNorm (+ optional `* 32.0` static FP8 quant) before reverse A2A."""
     c_tok, q_local = raw_attn_out.shape
     assert q_local % 128 == 0
+    max_vmem_bytes = max(1, vmem_limit_mb - 4) * (1 << 20)
+    bytes_per_row = 2 * q_local * (3 if quantize_fp8 else 4)
     tm_eff = next(
-        t for t in (512, 256, 128, 64, 32, 16, 8) if t <= tm and c_tok % t == 0
+        t
+        for t in (2048, 1024, 512, 256, 128, 64, 32, 16, 8)
+        if t <= tm
+        and c_tok % t == 0
+        and (t <= 512 or t * bytes_per_row <= max_vmem_bytes)
     )
 
     def _norm_quant_tile(attn_ref, out_ref):
@@ -3976,16 +4019,21 @@ def pallas_ulysses_norm_fp8_range(
     *,
     head_norm_eps: float = 1e-5,
     quantize_fp8: bool = True,
-    tm: int = 512,
+    tm: int = 2048,
     vmem_limit_mb: int = 32,
 ) -> jax.Array:
     """Zero-copy row-range `[row_start : row_start + row_count]` per-head RMSNorm (+ FP8)."""
     tp_deg, c_k, q_local = raw_3d.shape
     assert q_local % 128 == 0 and 0 <= row_start and row_start + row_count <= c_k
+    max_vmem_bytes = max(1, vmem_limit_mb - 4) * (1 << 20)
+    bytes_per_row = 2 * q_local * (3 if quantize_fp8 else 4)
     tm_eff = next(
         t
-        for t in (512, 256, 128, 64, 32, 16, 8)
-        if t <= tm and row_start % t == 0 and row_count % t == 0
+        for t in (2048, 1024, 512, 256, 128, 64, 32, 16, 8)
+        if t <= tm
+        and row_start % t == 0
+        and row_count % t == 0
+        and (t <= 512 or t * bytes_per_row <= max_vmem_bytes)
     )
     blk_off = row_start // tm_eff
 
@@ -4081,7 +4129,7 @@ def pallas_ulysses_wo_local(
     wo_fp8: jax.Array,
     wo_scale_2d: jax.Array,
     *,
-    bm: int = 256,
+    bm: int = 512,
     bn: int = 1024,
     vmem_limit_mb: int = 48,
 ) -> jax.Array:
@@ -4112,7 +4160,7 @@ def pallas_ulysses_wo_local(
             for q_r in q_refs:
                 c_p = q_r.shape[0]
                 bm_p = next(
-                    t for t in (bm, 256, 128, 64, 32, 16, 8) if t <= c_p and c_p % t == 0
+                    t for t in (bm, 512, 256, 128, 64, 32, 16, 8) if t <= c_p and c_p % t == 0
                 )
                 for m0 in range(0, c_p, bm_p):
                     acc = jnp.dot(
@@ -4148,7 +4196,7 @@ def pallas_ulysses_wo_local(
         next(t for t in (1024, 512, 256, 128, 64, 32, 16, 8) if t_total % t == 0),
     )
     bm_eff = next(
-        t for t in (bm, 256, 128, 64, 32, 16, 8) if t <= t_blk and t_blk % t == 0
+        t for t in (bm, 512, 256, 128, 64, 32, 16, 8) if t <= t_blk and t_blk % t == 0
     )
 
     def _wo_tiled_kernel(q_ref, w_ref, w_sc_ref, out_ref):
@@ -4187,22 +4235,24 @@ def pallas_ulysses_gate_fuse_wo(
     wo_scale_2d: jax.Array,
     *,
     bm_g: int = 256,
-    bm_w: int = 256,
+    bm_w: int = 1024,
     bn: int = 1024,
     vmem_limit_mb: int = 62,
 ) -> jax.Array:
     """Fused ``sigmoid(gate) * attn_3d -> static-FP8`` + token-local ``Wo`` without ``q_fp8`` HBM roundtrip.
 
-    Streams ``attn_3d [tp_deg, c_k, q_local]`` and ``gate_2d [c_k, H]`` once into a VMEM-pinned
-    ``q_vmem [c_k, H]`` buffer while prefetching the first ``Wo`` column tile, then streams ``Wo``
-    once from HBM across ``n_dim // eff_bn`` column tiles (`-17.3 us/L` `-10.1%` at `c_k=1536`).
+    Streams ``attn_3d [tp_deg, c_k, q_local]`` and ``gate_2d [c_k, H]`` into VMEM-pinned
+    ``q_vmem [c_k, H]`` while overlapping the ``j = 0`` ``Wo`` column dot and ``j = 1`` prefetch
+    with incoming gate/attn DMAs, then streams ``Wo`` across remaining column tiles with ``eff_bm_w``.
     """
     tp_deg, c_k, q_local = attn_3d.shape
     g_rows, n_full = gate_2d.shape
     k_dim, n_dim = wo_fp8.shape
     assert g_rows == c_k and n_full == tp_deg * q_local and k_dim == n_full and q_local % 128 == 0
     eff_bm_g = next(t for t in (bm_g, 256, 128, 64, 32, 16, 8) if t <= c_k and c_k % t == 0)
-    eff_bm_w = next(t for t in (bm_w, 256, 128, 64, 32, 16, 8) if t <= c_k and c_k % t == 0)
+    eff_bm_w = next(
+        t for t in (bm_w, 1024, 768, 512, 256, 128, 64, 32, 16, 8) if t <= c_k and c_k % t == 0
+    )
     eff_bn = next(b for b in (bn, 1024, 512, 256, 128) if b <= n_dim and n_dim % b == 0)
     n_tiles_g = c_k // eff_bm_g
     n_tiles_w = n_dim // eff_bn
@@ -4239,6 +4289,7 @@ def pallas_ulysses_gate_fuse_wo(
             g_vmem.at[0, :, :],
             g_sems.at[0],
         ).start()
+        sc_0 = w_sc_ref[:, 0:eff_bn] * STATIC_A3_ACT_SCALE
 
         for gi in range(n_tiles_g):
             cur = gi % 2
@@ -4280,7 +4331,34 @@ def pallas_ulysses_gate_fuse_wo(
                         prod, -FP8_MAX, FP8_MAX
                     ).astype(jnp.float8_e4m3fn)
 
-        for j in range(n_tiles_w):
+            if gi == 0:
+                pltpu.make_async_copy(
+                    w_vmem.at[0, :, :],
+                    w_hbm.at[:, pl.ds(0, eff_bn)],
+                    w_sems.at[0],
+                ).wait()
+                if n_tiles_w > 1:
+                    pltpu.make_async_copy(
+                        w_hbm.at[:, pl.ds(eff_bn, eff_bn)],
+                        w_vmem.at[1, :, :],
+                        w_sems.at[1],
+                    ).start()
+            acc_0 = jnp.dot(
+                q_vmem[r_base : r_base + eff_bm_g, :],
+                w_vmem[0, :, :],
+                preferred_element_type=jnp.float32,
+            )
+            out_vmem[0, r_base : r_base + eff_bm_g, :] = (acc_0 * sc_0).astype(
+                jnp.bfloat16
+            )
+            if gi == n_tiles_g - 1:
+                pltpu.make_async_copy(
+                    out_vmem.at[0, :, :],
+                    out_hbm.at[:, pl.ds(0, eff_bn)],
+                    out_sems.at[0],
+                ).start()
+
+        for j in range(1, n_tiles_w):
             cur = j % 2
             if j + 1 < n_tiles_w:
                 nxt = (j + 1) % 2
