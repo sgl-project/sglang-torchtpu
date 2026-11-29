@@ -958,5 +958,365 @@ class TestTpu1P1DWave25HostOpt(CustomTestCase):
         self.assertEqual(_poll_with_failure_injection([poller]), [int(KVPoll.Success)])
 
 
+class TestTpu1P1DWave26HostOpt(CustomTestCase):
+    def test_swa_alloc_extend_swa_tail_tpu_fast_host_whole_and_partial_tail(self):
+        import sglang.srt.mem_cache.allocator.swa as swa_mod
+
+        ps = 8
+        for extend_tokens, swa_tail in ((16, 16), (21, 13), (21, 10), (5, 5)):
+            with self.subTest(extend=extend_tokens, tail=swa_tail):
+                alloc = swa_mod.SWATokenToKVPoolAllocator.__new__(
+                    swa_mod.SWATokenToKVPoolAllocator
+                )
+                alloc._size_full = 8 * ps
+                alloc._size_swa = 8 * ps
+                alloc.page_size = ps
+                alloc.device = "cpu"
+                alloc.dtype = torch.bfloat16
+                alloc.need_sort = False
+                alloc.free_pages = None
+                alloc.release_pages = None
+                alloc.free_group = None
+                alloc.swa_free_group = []
+                alloc.swa_page_ids_group = []
+                alloc._swa_req_ring = False
+                alloc.full_attn_allocator = TpuPagedTokenToKVPoolAllocator(
+                    alloc._size_full, ps, torch.bfloat16, "cpu", None, False
+                )
+                alloc.swa_attn_allocator = TpuPagedTokenToKVPoolAllocator(
+                    alloc._size_swa, ps, torch.bfloat16, "cpu", None, False
+                )
+                alloc.full_to_swa_index_mapping = torch.cat(
+                    [
+                        torch.full((alloc._size_full + ps,), 777, dtype=torch.int64),
+                        torch.tensor([-1], dtype=torch.int64),
+                    ]
+                )
+                alloc._kvcache = SimpleNamespace(
+                    full_to_swa_index_mapping=alloc.full_to_swa_index_mapping
+                )
+                ver_before = getattr(
+                    alloc.full_to_swa_index_mapping, "_tpu_swa_map_version", 0
+                )
+                with patch.object(swa_mod, "_is_tpu", True):
+                    kv_loc = alloc.alloc_extend_swa_tail(
+                        prefix_lens=torch.tensor([0], dtype=torch.int64),
+                        prefix_lens_cpu=torch.tensor([0], dtype=torch.int64),
+                        seq_lens=torch.tensor([extend_tokens], dtype=torch.int64),
+                        seq_lens_cpu=torch.tensor([extend_tokens], dtype=torch.int64),
+                        last_loc=torch.tensor([-1], dtype=torch.int64),
+                        extend_num_tokens=extend_tokens,
+                        swa_tail_len=swa_tail,
+                        return_host=True,
+                    )
+                    self.assertEqual(kv_loc.numel(), extend_tokens)
+                    tail_locs = kv_loc[-swa_tail:]
+                    mapped_tail = alloc.full_to_swa_index_mapping[tail_locs.long()]
+                    self.assertTrue(bool((mapped_tail >= ps).all()))
+                    expected_swa_pages = ((swa_tail + ps - 1) // ps)
+                    self.assertEqual(
+                        alloc.swa_attn_allocator.available_size(),
+                        (8 - expected_swa_pages) * ps,
+                    )
+                    if swa_tail < extend_tokens:
+                        non_tail = kv_loc[:-swa_tail]
+                        self.assertTrue(
+                            bool(
+                                (
+                                    alloc.full_to_swa_index_mapping[non_tail.long()]
+                                    == 0
+                                ).all()
+                            )
+                        )
+                    self.assertGreater(
+                        getattr(
+                            alloc.full_to_swa_index_mapping, "_tpu_swa_map_version", 0
+                        ),
+                        ver_before,
+                    )
+                    # Free round-trip restores full + swa availability.
+                    alloc.free_group_begin()
+                    tail_start = extend_tokens - swa_tail
+                    if tail_start % ps == 0:
+                        alloc.free_swa_segment(tail_locs, start_pos=tail_start)
+                        alloc.free_full_segment(kv_loc, start_pos=0)
+                    alloc.free_group_end()
+
+    def test_tpu_paged_alloc_extend_prefix0_return_host_and_mark_released(self):
+        ps = 8
+        alloc = TpuPagedTokenToKVPoolAllocator(
+            8 * ps, ps, torch.bfloat16, "cpu", None, False
+        )
+        for total in (5, 16, 21):
+            with self.subTest(total=total):
+                got = alloc.alloc_extend(
+                    prefix_lens=torch.tensor([0], dtype=torch.int64),
+                    prefix_lens_cpu=torch.tensor([0], dtype=torch.int64),
+                    seq_lens=torch.tensor([total], dtype=torch.int64),
+                    seq_lens_cpu=torch.tensor([total], dtype=torch.int64),
+                    last_loc=torch.tensor([-1], dtype=torch.int64),
+                    extend_num_tokens=total,
+                    return_host=True,
+                )
+                self.assertEqual(got.dtype, torch.int32)
+                self.assertEqual(got.device.type, "cpu")
+                self.assertEqual(got.numel(), total)
+                alloc.free_segment(got, start_pos=0)
+                self.assertEqual(alloc.available_size(), 8 * ps)
+        # Single-page free & duplicate double-free detection.
+        single = alloc.alloc_pages_host(1)
+        self.assertEqual(single.numel(), 1)
+        alloc.free_page_ids(single)
+        self.assertEqual(alloc.available_size(), 8 * ps)
+        p2 = alloc.alloc_pages_host(2)
+        with self.assertRaises(RuntimeError):
+            alloc._mark_released(torch.tensor([int(p2[0]), int(p2[0])]))
+
+    def test_metadata_buffers_selective_get_buf_skips_unused_fields(self):
+        from sglang.srt.disaggregation.utils import MetadataBuffers
+
+        mb = MetadataBuffers(
+            size=4,
+            hidden_size=32,
+            hidden_states_dtype=torch.bfloat16,
+            max_sampling_mask_tokens=0,
+            max_top_logprobs_num=4,
+            output_dsa_topk_indices_dim=8,
+            kv_checksum_enabled=False,
+        )
+        mb.output_ids[1, 0] = 42
+        mb.cached_tokens[1, 0] = 7
+        mb.bootstrap_room[1, 0] = 999
+        full = mb.get_buf(1)
+        self.assertIsNotNone(full[2])
+        self.assertIsNotNone(full[11])
+        self.assertIsNotNone(full[12])
+        sel = mb.get_buf(1, need_logprob=False, need_sampling_mask=False, need_spec=False)
+        self.assertEqual(int(sel[0][0]), 42)
+        self.assertEqual(int(sel[1][0]), 7)
+        self.assertEqual(int(sel[13][0]), 999)
+        for idx in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12):
+            self.assertIsNone(sel[idx])
+
+    def test_shm_dpoll_checked_allgather_agreement_and_mismatch(self):
+        import ctypes
+        from multiprocessing import shared_memory
+        from sglang.srt.disaggregation.utils import (
+            _DISAGG_POLL_SHM_KIND,
+            _reduce_status_and_gate_group_failure,
+            _shm_all_reduce_uint8_min_checked,
+            init_disagg_poll_shm_exchange,
+        )
+        from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
+            _EXCHANGES,
+            HierTagExchange,
+            ShmTagExchange,
+        )
+
+        # Verify init_disagg_poll_shm_exchange creates width=64 exchanges.
+        import torch.distributed as dist
+        from unittest.mock import MagicMock
+
+        fake_group = MagicMock(spec=dist.ProcessGroup)
+        seen = {}
+
+        def _fake_get_shm(group, kind, multihost=False, width=8):
+            seen["args"] = (group, kind, multihost, width)
+            return object()
+
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch(
+                "sglang.srt.disaggregation.utils.envs.SGLANG_OPT_SCHEDULER_SHM_SYNC.get",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.shm_tag_exchange.get_shm_exchange",
+                side_effect=_fake_get_shm,
+            ),
+        ):
+            init_disagg_poll_shm_exchange(fake_group)
+        self.assertEqual(seen["args"], (fake_group, _DISAGG_POLL_SHM_KIND, True, 64))
+
+        # 2-rank in-memory ShmTagExchange: agreement (120 polls > old width=8 limit) & mismatch.
+        width = 64
+        buf = (ctypes.c_int64 * (2 * 2 * width))()
+        ex0 = ShmTagExchange.__new__(ShmTagExchange)
+        ex0.rows, ex0.world, ex0.rank, ex0.width, ex0.seq, ex0.timeout_s = 2, 2, 0, width, 0, 1.0
+        ex0.table = buf
+        ex1 = ShmTagExchange.__new__(ShmTagExchange)
+        ex1.rows, ex1.world, ex1.rank, ex1.width, ex1.seq, ex1.timeout_s = 2, 2, 1, width, 0, 1.0
+        ex1.table = buf
+        self.assertTrue(ex0.supports_checked_allgather)
+        self.assertTrue(ex1.supports_checked_allgather)
+
+        # Verify _reduce_status_and_gate_group_failure dispatches directly to
+        # ShmTagExchange.allgather_checked without calling _check_poll_count_agreement.
+        fake_pg = MagicMock(spec=dist.ProcessGroup)
+        pollers_stub = [SimpleNamespace(group_failure_requires_drain=False) for _ in range(120)]
+        p0 = [int(KVPoll.Success)] * 120
+        p1 = list(p0)
+        p1[77] = int(KVPoll.Transferring)
+        p1[3] = int(KVPoll.Bootstrapping)
+        expected = [min(a, b) for a, b in zip(p0, p1)]
+
+        import threading
+
+        dispatch_res1 = []
+        t_disp = threading.Thread(
+            target=lambda: dispatch_res1.append(
+                _shm_all_reduce_uint8_min_checked(p1, ex1, 1.0)
+            )
+        )
+        t_disp.start()
+        with (
+            patch("torch.distributed.get_world_size", return_value=2),
+            patch(
+                "sglang.srt.disaggregation.utils._get_disagg_poll_shm_exchange",
+                return_value=ex0,
+            ),
+            patch(
+                "sglang.srt.disaggregation.utils._check_poll_count_agreement",
+                side_effect=AssertionError("should bypass separate count agreement"),
+            ),
+            patch(
+                "sglang.srt.disaggregation.utils.envs.SGLANG_DISAGGREGATION_POLL_CHECK_COUNT.get",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.disaggregation.utils.envs.SGLANG_DISAGGREGATION_POLL_ALLREDUCE_TIMEOUT.get",
+                return_value=1.0,
+            ),
+        ):
+            dispatch_res0 = _reduce_status_and_gate_group_failure(
+                list(p0), pollers_stub, [fake_pg]
+            )
+        t_disp.join(timeout=2.0)
+        self.assertFalse(t_disp.is_alive())
+        self.assertEqual(dispatch_res0, expected)
+        self.assertEqual(dispatch_res1[0], expected)
+
+        out1 = []
+
+        def _r1():
+            out1.append(_shm_all_reduce_uint8_min_checked(p1, ex1, 1.0))
+
+        t = threading.Thread(target=_r1)
+        t.start()
+        out0 = _shm_all_reduce_uint8_min_checked(p0, ex0, 1.0)
+        t.join(timeout=2.0)
+        self.assertFalse(t.is_alive())
+        expected = [min(a, b) for a, b in zip(p0, p1)]
+        self.assertEqual(out0, expected)
+        self.assertEqual(out1[0], expected)
+
+        # Count mismatch raises cleanly without hanging on slots 1..n-1.
+        err1 = []
+
+        def _r1_mismatch():
+            try:
+                _shm_all_reduce_uint8_min_checked([1] * 45, ex1, 0.5)
+            except RuntimeError as e:
+                err1.append(str(e))
+
+        t = threading.Thread(target=_r1_mismatch)
+        t.start()
+        with self.assertRaisesRegex(RuntimeError, "poll count differs"):
+            _shm_all_reduce_uint8_min_checked([1] * 2, ex0, 0.5)
+        t.join(timeout=2.0)
+        self.assertTrue(err1 and "poll count differs" in err1[0])
+
+        # Verify HierTagExchange.allgather_checked (2-host leader swap + mismatch).
+        from array import array
+        import socket as _socket
+
+        s0, s1 = _socket.socketpair()
+        try:
+            def _make_hier(host, is_leader, sock):
+                h = HierTagExchange.__new__(HierTagExchange)
+                h.host = host
+                h.is_leader = is_leader
+                h.world = 2
+                h.width = 64
+                h.local_max = 1
+                h.members = [[0], [1]]
+                loc_buf = (ctypes.c_int64 * (2 * 1 * 64))()
+                full_buf = (ctypes.c_int64 * (2 * 2 * 64))()
+                h.local = ShmTagExchange.__new__(ShmTagExchange)
+                h.local.rows, h.local.world, h.local.rank, h.local.width, h.local.seq, h.local.timeout_s = 1, 1, 0, 64, 0, 1.0
+                h.local.table = loc_buf
+                h.full = ShmTagExchange.__new__(ShmTagExchange)
+                h.full.rows, h.full.world, h.full.rank, h.full.width, h.full.seq, h.full.timeout_s = 2, 2, 0, 64, 0, 1.0
+                h.full.table = full_buf
+                from sglang.srt.managers.scheduler_components.shm_tag_exchange import _LeaderLink
+                lk = _LeaderLink.__new__(_LeaderLink)
+                lk.sock = sock
+                lk.default_timeout_s = 1.0
+                h.link = lk
+                return h
+
+            h0 = _make_hier(0, True, s0)
+            h1 = _make_hier(1, True, s1)
+            with patch(
+                "sglang.srt.managers.scheduler_components.shm_tag_exchange.envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP.get",
+                return_value=False,
+            ):
+                self.assertFalse(h0.supports_checked_allgather)
+            with patch(
+                "sglang.srt.managers.scheduler_components.shm_tag_exchange.envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP.get",
+                return_value=True,
+            ):
+                self.assertTrue(h0.supports_checked_allgather)
+                self.assertTrue(h1.supports_checked_allgather)
+            res1 = []
+            t_h = threading.Thread(
+                target=lambda: res1.append(
+                    _shm_all_reduce_uint8_min_checked(p1, h1, 1.0)
+                )
+            )
+            t_h.start()
+            res0 = _shm_all_reduce_uint8_min_checked(p0, h0, 1.0)
+            t_h.join(timeout=2.0)
+            self.assertEqual(res0, expected)
+            self.assertEqual(res1[0], expected)
+
+            err_h = []
+            def _h1_mismatch():
+                try:
+                    _shm_all_reduce_uint8_min_checked([1] * 10, h1, 1.0)
+                except RuntimeError as e:
+                    err_h.append(str(e))
+            t_hm = threading.Thread(target=_h1_mismatch)
+            t_hm.start()
+            with self.assertRaisesRegex(RuntimeError, "poll count differs"):
+                _shm_all_reduce_uint8_min_checked([1] * 3, h0, 1.0)
+            t_hm.join(timeout=2.0)
+            self.assertTrue(err_h and "poll count differs" in err_h[0])
+        finally:
+            s0.close()
+            s1.close()
+
+    def test_decode_required_alloc_tokens_transfer_pages_and_raiden_swa_tolist(self):
+        from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
+
+        pq = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        pq.token_to_kv_pool_allocator = SimpleNamespace(page_size=512)
+        self.assertEqual(pq._required_alloc_tokens(fill_len=1024, prefix_len=0), 1024)
+        self.assertEqual(pq._required_alloc_tokens(fill_len=1025, prefix_len=512), 1024)
+        with patch.object(decode_mod, "_is_tpu", True):
+            arr = pq._transfer_page_indices(
+                None, torch.arange(1024, dtype=torch.int32), 512
+            )
+            self.assertEqual(arr.dtype, np.int32)
+            self.assertEqual(arr.tolist(), [0, 1])
+
+        mgr = RaidenKVManager.__new__(RaidenKVManager)
+        mgr.kv_args = SimpleNamespace(state_types=[StateType.SWA])
+        mgr._swa_kv_caches = [object()]
+        mgr._unified_swa_pool = None
+        got = mgr._swa_blocks_from_state_indices([np.array([4, 9, 12], dtype=np.int64)])
+        self.assertEqual(got, [4, 9, 12])
+
+
 if __name__ == "__main__":
     unittest.main()

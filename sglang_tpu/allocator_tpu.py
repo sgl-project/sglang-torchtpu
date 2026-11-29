@@ -210,23 +210,31 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             self.merge_and_sort_free()
         return num_pages <= len(self.free_pages)
 
+    def alloc_pages_host(self, num_pages: int) -> Optional[torch.Tensor]:
+        """Allocate ``num_pages`` page IDs on host without token expansion."""
+        if num_pages <= 0:
+            return torch.empty((0,), dtype=torch.int32, device="cpu")
+        if not self._ensure_free_pages(num_pages):
+            return None
+        pages = self.free_pages[:num_pages]
+        self.free_pages = self.free_pages[num_pages:]
+        self._mark_handed_out(pages)
+        return pages
+
     def alloc(self, need_size: int):
         # Page-aligned bulk allocation, returns contiguous device indices.
         assert need_size % self.page_size == 0, (
             "The allocation size should be page-aligned"
         )
         num_pages = need_size // self.page_size
-        if not self._ensure_free_pages(num_pages):
+        out_pages = self.alloc_pages_host(num_pages)
+        if out_pages is None:
             return None
-
-        out_pages = self.free_pages[:num_pages]
-        self.free_pages = self.free_pages[num_pages:]
-        self._mark_handed_out(out_pages)
 
         # Expand to per-token indices on CPU, then one async H2D.
         out_indices = (
             out_pages[:, None] * self.page_size
-            + torch.arange(self.page_size, dtype=torch.int32)
+            + _get_page_offsets(self.page_size, torch.int32)
         ).reshape(-1)
         return out_indices.to(self.device, non_blocking=True)
 
@@ -242,52 +250,71 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         out_indices_cpu: torch.Tensor = None,
         return_host: bool = False,
     ):
+        single_prefix0 = (
+            prefix_lens_cpu.numel() == 1 and int(prefix_lens_cpu[0]) == 0
+        )
         if self.debug_mode:
             assert torch.all(
                 (last_loc + 1) % self.page_size == prefix_lens % self.page_size
             )
 
         if num_new_pages is None:
-            num_new_pages_item = get_num_new_pages(
-                seq_lens=seq_lens_cpu,
-                page_size=self.page_size,
-                prefix_lens=prefix_lens_cpu,
-            )
+            if single_prefix0:
+                num_new_pages_item = (
+                    int(seq_lens_cpu[0]) + self.page_size - 1
+                ) // self.page_size
+            else:
+                num_new_pages_item = get_num_new_pages(
+                    seq_lens=seq_lens_cpu,
+                    page_size=self.page_size,
+                    prefix_lens=prefix_lens_cpu,
+                )
         else:
             num_new_pages_item = num_new_pages
 
         if not self._ensure_free_pages(num_new_pages_item):
             return None
 
-        # Compute the per-token page indices entirely on host, then do a
-        # single H2D copy. Batch-wide tensor operations avoid the per-request
-        # Python loop in ``alloc_extend_naive``. ``prefix_lens_cpu`` and
-        # ``seq_lens_cpu`` are already mirrors of the device tensors, so only
-        # ``last_loc`` needs a D2H copy when it is not already on the host.
         if num_new_pages_item > 0:
             free_pages_cpu = self.free_pages[:num_new_pages_item]
         else:
             free_pages_cpu = torch.empty((0,), dtype=torch.int32, device="cpu")
 
-        if out_indices_cpu is None:
-            out_indices_cpu = torch.empty(
-                (extend_num_tokens,),
-                dtype=torch.int32,
-                device="cpu",
+        if single_prefix0 and return_host and out_indices_cpu is None:
+            total = int(seq_lens_cpu[0])
+            if total <= 0:
+                out_indices = torch.empty((0,), dtype=torch.int32, device="cpu")
+            elif num_new_pages_item == 1:
+                out_indices = (
+                    _get_page_offsets(self.page_size, torch.int32)[:total]
+                    + int(free_pages_cpu[0]) * self.page_size
+                )
+            else:
+                out_indices = (
+                    free_pages_cpu.unsqueeze(1) * self.page_size
+                    + _get_page_offsets(self.page_size, torch.int32)
+                ).reshape(-1)[:total]
+        else:
+            if out_indices_cpu is None:
+                out_indices_cpu = torch.empty(
+                    (extend_num_tokens,),
+                    dtype=torch.int32,
+                    device="cpu",
+                )
+            last_loc_host = last_loc if single_prefix0 else last_loc.cpu()
+            alloc_extend_vectorized_cpu(
+                prefix_lens_cpu,
+                seq_lens_cpu,
+                last_loc_host,
+                free_pages_cpu,
+                out_indices_cpu,
+                self.page_size,
             )
-        alloc_extend_vectorized_cpu(
-            prefix_lens_cpu,
-            seq_lens_cpu,
-            last_loc.cpu(),
-            free_pages_cpu,
-            out_indices_cpu,
-            self.page_size,
-        )
-        out_indices = (
-            out_indices_cpu
-            if return_host
-            else out_indices_cpu.to(self.device, non_blocking=True)
-        )
+            out_indices = (
+                out_indices_cpu
+                if return_host
+                else out_indices_cpu.to(self.device, non_blocking=True)
+            )
 
         if self.debug_mode:
             assert len(torch.unique(out_indices)) == len(out_indices)
@@ -396,12 +423,13 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
                 "KV page allocator released pages that are already free: "
                 f"{ids[already_free].tolist()}"
             )
-        unique_ids, counts = torch.unique(ids, return_counts=True)
-        if unique_ids.numel() != ids.numel():
-            raise RuntimeError(
-                "KV page allocator released pages twice in one call: "
-                f"{unique_ids[counts > 1].tolist()}"
-            )
+        if ids.numel() > 1:
+            unique_ids, counts = torch.unique(ids, return_counts=True)
+            if unique_ids.numel() != ids.numel():
+                raise RuntimeError(
+                    "KV page allocator released pages twice in one call: "
+                    f"{unique_ids[counts > 1].tolist()}"
+                )
         self.page_is_free[ids] = True
 
     def _release_page_ids(self, *page_ids: torch.Tensor) -> None:

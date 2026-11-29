@@ -100,17 +100,29 @@ class ScheduleBatchDisaggregationDecodeMixin:
         # process_prebuilt through FutureMap, so merge/forward-entry rebuilds
         # input_ids from the relay.
         self.input_ids = None
-        self.req_pool_indices = async_h2d(
-            req_pool_indices, dtype=torch.int64, device=self.metadata_device()
-        )
-        self.req_pool_indices_cpu = torch.tensor(req_pool_indices, dtype=torch.int64)
-        self.seq_lens = async_h2d(
-            seq_lens, dtype=torch.int64, device=self.metadata_device()
-        )
-        self.seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
-        self.orig_seq_lens = async_h2d(
-            seq_lens, dtype=torch.int32, device=self.metadata_device()
-        )
+        meta_device = self.metadata_device()
+        if str(meta_device) == "cpu":
+            req_pool_cpu = torch.tensor(req_pool_indices, dtype=torch.int64)
+            seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
+            self.req_pool_indices = req_pool_cpu.clone()
+            self.req_pool_indices_cpu = req_pool_cpu
+            self.seq_lens = seq_lens_cpu.clone()
+            self.seq_lens_cpu = seq_lens_cpu
+            self.orig_seq_lens = seq_lens_cpu.to(torch.int32)
+        else:
+            self.req_pool_indices = async_h2d(
+                req_pool_indices, dtype=torch.int64, device=meta_device
+            )
+            self.req_pool_indices_cpu = torch.tensor(
+                req_pool_indices, dtype=torch.int64
+            )
+            self.seq_lens = async_h2d(
+                seq_lens, dtype=torch.int64, device=meta_device
+            )
+            self.seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
+            self.orig_seq_lens = async_h2d(
+                seq_lens, dtype=torch.int32, device=meta_device
+            )
         self.out_cache_loc = out_cache_loc
         self.seq_lens_sum = sum(seq_lens)
 

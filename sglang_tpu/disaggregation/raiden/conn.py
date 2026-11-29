@@ -1458,7 +1458,12 @@ class RaidenKVManager(
             or state_indices[index] is None
         ):
             raise RuntimeError("Raiden SWA transfer is missing its page indices")
-        pages = [int(x) for x in state_indices[index]]
+        raw_pages = state_indices[index]
+        pages = (
+            raw_pages.tolist()
+            if hasattr(raw_pages, "tolist")
+            else [int(x) for x in raw_pages]
+        )
         if self._unified_swa_pool is not None:
             return self._unified_swa_pool.expand_swa_pages(pages)
         return pages
@@ -1480,7 +1485,12 @@ class RaidenKVManager(
             or state_indices[index] is None
         ):
             raise RuntimeError("Raiden draft SWA transfer is missing its page indices")
-        pages = [int(x) for x in state_indices[index]]
+        raw_pages = state_indices[index]
+        pages = (
+            raw_pages.tolist()
+            if hasattr(raw_pages, "tolist")
+            else [int(x) for x in raw_pages]
+        )
         if self._draft_swa_sidecar is not None:
             return self._draft_swa_sidecar.translate_pages(
                 torch.as_tensor(pages, dtype=torch.int64)

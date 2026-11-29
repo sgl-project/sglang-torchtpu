@@ -3193,10 +3193,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if page_size == 1:
             return fill_len - prefix_len
 
-        num_new_pages = get_num_new_pages(
-            seq_lens=torch.tensor([fill_len], dtype=torch.int64),
-            prefix_lens=torch.tensor([prefix_len], dtype=torch.int64),
-            page_size=page_size,
+        num_new_pages = ((fill_len + page_size - 1) // page_size) - (
+            prefix_len // page_size
         )
         return num_new_pages * page_size
 
@@ -3212,6 +3210,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self, decode_req: DecodeRequest, kv_indices: torch.Tensor, page_size: int
     ) -> np.ndarray:
         # int32 for ZMQ serialization -- from_zmq reads np.int32.
+        if (
+            _is_tpu
+            and isinstance(kv_indices, torch.Tensor)
+            and kv_indices.device.type == "cpu"
+        ):
+            return (
+                (kv_indices[::page_size] // page_size)
+                .numpy()
+                .astype(np.int32, copy=False)
+            )
         return kv_to_page_indices(kv_indices, page_size).astype(np.int32)
 
     def _pre_alloc(
@@ -3722,7 +3730,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             output_hidden_states,
             output_dsa_topk_indices,
             output_bootstrap_room,
-        ) = self.metadata_buffers.get_buf(idx)
+        ) = self.metadata_buffers.get_buf(
+            idx,
+            need_logprob=decode_req.req.return_logprob,
+            need_sampling_mask=decode_req.req.return_sampling_mask,
+            need_spec=not self.spec_algorithm.is_none(),
+        )
 
         # Validate bootstrap_room to detect context corruption
         actual_room = output_bootstrap_room[0].item()
