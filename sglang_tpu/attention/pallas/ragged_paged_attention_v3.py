@@ -1679,6 +1679,7 @@ def _stationary_q_v2_process(
             elif use_la2 and is_contig_pair_ring:
                 if (
                     sliding_window is None
+                    and sq_kv_heads == 1
                     and ring_covers_all
                     and ring_total_slices >= 8
                     and n_h in (48, 36, 24, 12, 6)
@@ -1687,7 +1688,8 @@ def _stationary_q_v2_process(
                         (b0, 6, "ring") for b0 in range(0, n_h, 6)
                     )
                 elif (
-                    ring_covers_all
+                    sq_kv_heads == 1
+                    and ring_covers_all
                     and ring_total_slices >= 8
                     and n_h == 6
                     and ring_mirror_s >= 2
@@ -1695,6 +1697,7 @@ def _stationary_q_v2_process(
                     kcat_blks = ((0, 6, "ring"),)
                 elif (
                     sliding_window is None
+                    and sq_kv_heads == 1
                     and ring_covers_all
                     and ring_total_slices >= 8
                     and n_h == 32
@@ -1709,6 +1712,7 @@ def _stationary_q_v2_process(
                     )
                 elif (
                     sliding_window is None
+                    and sq_kv_heads == 1
                     and ring_covers_all
                     and ring_total_slices >= 8
                     and n_h == 16
@@ -1720,6 +1724,7 @@ def _stationary_q_v2_process(
                     )
                 elif (
                     sliding_window is None
+                    and sq_kv_heads == 1
                     and ring_covers_all
                     and ring_total_slices >= 8
                     and n_h == 10
@@ -2735,8 +2740,14 @@ def _stationary_q_v2_process(
                 if use_fl2_vmem
                 else jnp.bool_(False)
             )
+            # Gate FULL8K lt3/lt4 + paired_odd_fl2 strictly to TP=16 (sq_kv_heads==1):
+            # on TP=8 (16 Q heads), expanding _run_slice_range pushes compiled IMEM
+            # over TPU7x's ~3.8 MiB cliff (3,119 KB -> 3,857 KB, +33.6% live E2E).
             use_merge_h2_lt = (
-                sliding_window is None and ring_covers_all and use_mk128
+                sliding_window is None
+                and ring_covers_all
+                and use_mk128
+                and sq_kv_heads == 1
             )
             merge_h2_lt = (
                 jnp.logical_and(has2, can_lt_diag)
@@ -2787,9 +2798,10 @@ def _stationary_q_v2_process(
             pair_odd_lt = jnp.logical_and(
                 has1, jnp.logical_and(can_lt_diag, jnp.logical_not(merge_h2_lt))
             )
+            use_pair_odd_fl2 = use_fl2_vmem and (sq_kv_heads == 1)
             pair_odd_fl2 = (
                 jnp.logical_and(has1, can_fl2_diag)
-                if use_fl2_vmem
+                if use_pair_odd_fl2
                 else jnp.bool_(False)
             )
 
@@ -2806,7 +2818,7 @@ def _stationary_q_v2_process(
                     out_bo_r_sl=out_bo_r_sl,
                 )
 
-            if use_fl2_vmem:
+            if use_pair_odd_fl2:
 
                 @pl.when(pair_odd_fl2)
                 def _run_paired_odd_fl2():
@@ -2863,7 +2875,9 @@ def _stationary_q_v2_process(
 
             if use_fl2_vmem:
 
-                @pl.when(jnp.logical_and(can_fl2_diag, jnp.logical_not(has1)))
+                @pl.when(
+                    jnp.logical_and(can_fl2_diag, jnp.logical_not(pair_odd_fl2))
+                )
                 def _right_fl2():
                     _run_ring_chunk(
                         s_unm_hi,
@@ -3830,10 +3844,10 @@ def _stationary_q_v2_process(
                         ),
                     ),
                 )
-                use_tp8_d2_u10 = (sq_kv_heads > 1) and kv_pack_dense2
-                sw10_tail_min_rows = (
-                    256 if (sq_kv_heads == 1 or use_tp8_d2_u10) else 0
-                )
+                # Keep TP=8 (sq_kv_heads > 1) SWA strictly under TPU7x's ~3.8 MiB
+                # IMEM cliff (3,678 KB 512B / 3,727 KB D2): do not unroll _sw10
+                # across tq_i or expand _sw_short into 4 direct-bo branches on TP=8.
+                sw10_tail_min_rows = 256 if sq_kv_heads == 1 else 0
                 is_sw10_tail_w = jnp.logical_and(
                     jnp.logical_and(
                         valid_bq_rows > sw10_tail_min_rows,
@@ -3914,7 +3928,7 @@ def _stationary_q_v2_process(
                 @pl.when(jnp.logical_or(is_sw10_all_w, is_sw10_tail_w))
                 def _sw10_512_fast():
                     s_lo_512 = sw_left_512 // 256
-                    if sq_kv_heads > 1 and not use_tp8_d2_u10:
+                    if sq_kv_heads > 1:
 
                         @pl.loop(0, 2, unroll=False)
                         def _sw10_tq(tq_i):
@@ -3941,8 +3955,7 @@ def _stationary_q_v2_process(
                                     sw10_vmem_specs,
                                 )
                     else:
-                        # TP=16 (16+16=32 copies) and TP=8 D2 (unlocked by compact
-                        # _sw_short_512_fast): branch-free cross-tq overlap.
+                        # TP=16 (16+16=32 hot copies): branch-free cross-tq overlap.
                         for tq_i in range(2):
                             tq_off = tq_i * 256
                             s_lo_i = s_lo_512 + tq_i
@@ -3992,8 +4005,6 @@ def _stationary_q_v2_process(
                             has4_s = (n_unm_i & 4) != 0
                             has2_s = (n_unm_i & 2) != 0
                             has1_s = (n_unm_i & 1) != 0
-                            sws_bo_sem = None if use_tp8_d2_u10 else bo_sem_idx
-                            sws_bo_r_sl = None if use_tp8_d2_u10 else r_sl_i
 
                             @pl.when(has4_s)
                             def _sws_4():
@@ -4004,84 +4015,109 @@ def _stationary_q_v2_process(
                                     ("none",) * 4,
                                     t_sl0,
                                     static_first=True,
-                                    compact_heads=use_tp8_d2_u10,
                                 )
 
                             s_a4 = jnp.where(has4_s, jnp.int32(4), jnp.int32(0))
+                            if sq_kv_heads == 1:
 
-                            @pl.when(jnp.logical_and(has2_s, has1_s))
-                            def _sws_lt4():
-                                _run_ring_chunk(
-                                    s_a4,
-                                    4,
-                                    s_a4 == 0,
-                                    ("none", "none", "none", "lt"),
-                                    t_sl0,
-                                    compact_heads=use_tp8_d2_u10,
-                                    out_bo_sem=sws_bo_sem,
-                                    out_bo_r_sl=sws_bo_r_sl,
-                                )
-
-                            @pl.when(
-                                jnp.logical_and(has2_s, jnp.logical_not(has1_s))
-                            )
-                            def _sws_lt3():
-                                _run_ring_chunk(
-                                    s_a4,
-                                    3,
-                                    s_a4 == 0,
-                                    ("none", "none", "lt"),
-                                    t_sl0,
-                                    compact_heads=use_tp8_d2_u10,
-                                    out_bo_sem=sws_bo_sem,
-                                    out_bo_r_sl=sws_bo_r_sl,
-                                )
-
-                            @pl.when(
-                                jnp.logical_and(jnp.logical_not(has2_s), has1_s)
-                            )
-                            def _sws_lt2():
-                                _run_ring_chunk(
-                                    s_a4,
-                                    2,
-                                    s_a4 == 0,
-                                    ("none", "lt"),
-                                    t_sl0,
-                                    compact_heads=use_tp8_d2_u10,
-                                    out_bo_sem=sws_bo_sem,
-                                    out_bo_r_sl=sws_bo_r_sl,
-                                )
-
-                            @pl.when(
-                                jnp.logical_and(
-                                    jnp.logical_not(has2_s),
-                                    jnp.logical_not(has1_s),
-                                )
-                            )
-                            def _sws_lt1():
-                                _run_ring_chunk(
-                                    s_a4,
-                                    1,
-                                    s_a4 == 0,
-                                    ("lt",),
-                                    t_sl0,
-                                    compact_heads=use_tp8_d2_u10,
-                                    out_bo_sem=sws_bo_sem,
-                                    out_bo_r_sl=sws_bo_r_sl,
-                                )
-
-                            if use_tp8_d2_u10:
-                                for s_p in range(sq_pairs):
-                                    c_sl_i = pl.ds(
-                                        pl.multiple_of(s_p * 128, 128), 128
+                                @pl.when(jnp.logical_and(has2_s, has1_s))
+                                def _sws_lt4():
+                                    _run_ring_chunk(
+                                        s_a4,
+                                        4,
+                                        s_a4 == 0,
+                                        ("none", "none", "none", "lt"),
+                                        t_sl0,
+                                        out_bo_sem=bo_sem_idx,
+                                        out_bo_r_sl=r_sl_i,
                                     )
-                                    bo_x2_ref[bo_sem_idx, r_sl_i, c_sl_i] = (
-                                        _pair_col_bf16(
-                                            acc_ref[2 * s_p, :, t_sl0],
-                                            acc_ref[2 * s_p + 1, :, t_sl0],
-                                            l_ref[2 * s_p, :, t_sl0],
-                                            l_ref[2 * s_p + 1, :, t_sl0],
-                                        )
+
+                                @pl.when(
+                                    jnp.logical_and(
+                                        has2_s, jnp.logical_not(has1_s)
+                                    )
+                                )
+                                def _sws_lt3():
+                                    _run_ring_chunk(
+                                        s_a4,
+                                        3,
+                                        s_a4 == 0,
+                                        ("none", "none", "lt"),
+                                        t_sl0,
+                                        out_bo_sem=bo_sem_idx,
+                                        out_bo_r_sl=r_sl_i,
+                                    )
+
+                                @pl.when(
+                                    jnp.logical_and(
+                                        jnp.logical_not(has2_s), has1_s
+                                    )
+                                )
+                                def _sws_lt2():
+                                    _run_ring_chunk(
+                                        s_a4,
+                                        2,
+                                        s_a4 == 0,
+                                        ("none", "lt"),
+                                        t_sl0,
+                                        out_bo_sem=bo_sem_idx,
+                                        out_bo_r_sl=r_sl_i,
+                                    )
+
+                                @pl.when(
+                                    jnp.logical_and(
+                                        jnp.logical_not(has2_s),
+                                        jnp.logical_not(has1_s),
+                                    )
+                                )
+                                def _sws_lt1():
+                                    _run_ring_chunk(
+                                        s_a4,
+                                        1,
+                                        s_a4 == 0,
+                                        ("lt",),
+                                        t_sl0,
+                                        out_bo_sem=bo_sem_idx,
+                                        out_bo_r_sl=r_sl_i,
+                                    )
+                            else:
+
+                                @pl.when(has2_s)
+                                def _sws_2():
+                                    _run_ring_chunk(
+                                        s_a4,
+                                        2,
+                                        s_a4 == 0,
+                                        ("none",) * 2,
+                                        t_sl0,
+                                    )
+
+                                s_a2 = s_a4 + jnp.where(
+                                    has2_s, jnp.int32(2), jnp.int32(0)
+                                )
+
+                                @pl.when(has1_s)
+                                def _sws_1():
+                                    _run_ring_chunk(
+                                        s_a2,
+                                        2,
+                                        s_a2 == 0,
+                                        ("none", "lt"),
+                                        t_sl0,
+                                        out_bo_sem=bo_sem_idx,
+                                        out_bo_r_sl=r_sl_i,
+                                    )
+
+                                @pl.when(jnp.logical_not(has1_s))
+                                def _sws_lt():
+                                    _run_ring_chunk(
+                                        n_unm_i,
+                                        1,
+                                        n_unm_i == 0,
+                                        ("lt",),
+                                        t_sl0,
+                                        out_bo_sem=bo_sem_idx,
+                                        out_bo_r_sl=r_sl_i,
                                     )
 
                 is_sw_full_fast_w = jnp.logical_or(
@@ -4699,6 +4735,7 @@ def _stationary_q_v2_process(
                     s_uh_i = jnp.clip(
                         jnp.minimum(kv_len, qf_i + 1) // 256, 0, s_hi_i
                     )
+                    use_full_direct_bo = sq_kv_heads == 1
                     _run_slice_range(
                         qf_i,
                         jnp.int32(0),
@@ -4709,17 +4746,20 @@ def _stationary_q_v2_process(
                         0,
                         kv_len,
                         t_sl0_f,
-                        out_bo_sem=bo_sem_idx,
-                        out_bo_r_sl=r_sl_i,
+                        out_bo_sem=bo_sem_idx if use_full_direct_bo else None,
+                        out_bo_r_sl=r_sl_i if use_full_direct_bo else None,
                     )
                     bo_already_written = (
                         jnp.logical_and(
                             qf_i + 256 <= kv_len,
                             jnp.bool_(True)
-                            if (mask_lt_ref is not None and mask_lt_ref.shape[0] >= 6)
+                            if (
+                                mask_lt_ref is not None
+                                and mask_lt_ref.shape[0] >= 6
+                            )
                             else ((qf_i & 255) == 0),
                         )
-                        if mask_lt_ref is not None
+                        if (use_full_direct_bo and mask_lt_ref is not None)
                         else jnp.bool_(False)
                     )
 
