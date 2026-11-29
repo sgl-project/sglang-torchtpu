@@ -8126,8 +8126,9 @@ def _select_b2_qkv_d2d2_overlap(
     ``op_d2d2`` (``next_in_vmem[:, side_k0:+H/2]`` is read-only while ``op_d2d2`` receives
     mate's disjoint ``other_k0`` half), staging ``f32`` partial accumulators into causally dead
     ``post_pair_full.bitcast(f32)`` (``(32, H) f32`` = exact ``(256, H // 8)`` capacity with
-    only ``n_sub = 2`` slices per ``64``-row strip, ``0`` extra VMEM). Smaller ``B <= 128``
-    and ``TP=16`` stay on the untouched ``_dot_fp8_scaled_to_ref`` path.
+    ``bm = 128`` / ``n_sub = 4`` slices per strip, ``0`` extra VMEM). Smaller ``B <= 128``
+    and ``TP=16`` stay on the untouched ``_dot_fp8_scaled_to_ref`` path. Callers must pass a
+    non-aliased root ``post_pair_full`` ref (the ``is`` guards below do not inspect ``.at[]`` views).
     """
     import jax.numpy as jnp
 
@@ -8142,7 +8143,7 @@ def _select_b2_qkv_d2d2_overlap(
         or w_qkv_buf.shape != (hidden, qkv_cols)
     ):
         return 0, 0, 0
-    bm = _pick_strip(rows, 64)
+    bm = _pick_strip(rows, 128)
     tn = 256
     r_sub = r_pair // 2
     post_cap = hidden // world_size

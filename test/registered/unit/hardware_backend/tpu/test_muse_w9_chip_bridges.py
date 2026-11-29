@@ -5840,7 +5840,7 @@ def test_w21_chip_b2_qkv_d2d2_overlap_on_wait_and_aot():
         (8, 64, False, (0, 0, 0)),
         (8, 64, True, (0, 0, 0)),
         (8, 128, False, (0, 0, 0)),
-        (8, 256, False, (1024, 64, 256)),
+        (8, 256, False, (1024, 128, 256)),
         (8, 256, True, (0, 0, 0)),
         (8, 384, False, (0, 0, 0)),
         (16, 64, False, (0, 0, 0)),
@@ -5883,9 +5883,9 @@ def test_w21_chip_b2_qkv_d2d2_overlap_on_wait_and_aot():
 
     # 2. Exact VMEM bitcast slot bijection & 0-collision proof across B in {64, 128, 256}.
     rng = np.random.default_rng(20261132)
-    for b_sz, vmem_ov in ((64, 1024), (128, 512), (256, 1024)):
+    for b_sz, vmem_ov, bm_q in ((64, 1024, 64), (128, 512, 64), (256, 1024, 128)):
         rp = b_sz // 4
-        r_sub, bm_q, tn_q = rp // 2, 64, 256
+        r_sub, tn_q = rp // 2, 256
         n_sub = bm_q // r_sub
         ppf = np.full((r_sub, 8192), np.nan, dtype=np.float32)
         seen = np.zeros((r_sub, 8192), dtype=np.int32)
@@ -6039,3 +6039,36 @@ def test_w21_chip_b2_qkv_d2d2_overlap_on_wait_and_aot():
             )
         ).lower(*sc_args).compile()
         assert "tpu_custom_call" in c_sc.as_text()
+
+    # 5. Direct CPU interpret (on_wait + detect_races + nan) parity for _dot_fp8_scaled_to_ref
+    #    bm=256 path (rows=256, n_cols in {640, 1024, 1280}, 1D & 2D scales) and untouched B=128.
+    from jax.experimental import pallas as pl
+    from sglang_tpu.kernels import decode_collective_bridges as w7
+
+    v_sp = pl.BlockSpec(memory_space=pltpu.VMEM)
+    for m_r, n_c, scale_2d in (
+        (256, 640, False),
+        (256, 1024, True),
+        (256, 1280, False),
+        (128, 640, False),
+    ):
+        k_d = 256
+        x_in = jnp.asarray(rng.standard_normal((m_r, k_d)) * 0.25, jnp.bfloat16)
+        w_in = jnp.asarray(rng.standard_normal((k_d, n_c)) * 0.05, jnp.float8_e4m3fn)
+        s_1d = np.abs(rng.standard_normal((n_c,))) * 0.02 + 1e-3
+        s_in = jnp.asarray(s_1d.reshape(1, n_c) if scale_2d else s_1d, jnp.float32)
+
+        def _dot_k(xr, wr, sr, dr, _mr=m_r, _nc=n_c):
+            w7._dot_fp8_scaled_to_ref(xr, wr, sr, 0, dr, 0, rows=_mr, n_cols=_nc)
+
+        got_d = pl.pallas_call(
+            _dot_k,
+            out_shape=SD((m_r, n_c), jnp.bfloat16),
+            in_specs=(v_sp, v_sp, v_sp),
+            out_specs=v_sp,
+            interpret=ip_on_wait,
+        )(x_in, w_in, s_in)
+        ref_d = (
+            jnp.dot(x_in, w_in, preferred_element_type=jnp.float32) * s_1d.reshape(1, n_c)
+        ).astype(jnp.bfloat16)
+        np.testing.assert_allclose(np.asarray(got_d, np.float32), np.asarray(ref_d, np.float32), rtol=1e-2, atol=1e-2)
