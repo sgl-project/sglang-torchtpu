@@ -3685,5 +3685,191 @@ class TestTpu1P1DWave36SwaFreeAndAllocatorOpt(CustomTestCase):
             self.assertEqual(sw2.swa_available_size(), num_pages * ps)
 
 
+class TestTpu1P1DWave37ZmqPollerAndRadixMatchOpt(CustomTestCase):
+    def test_radix_key_match_at_numpy_array_parity(self):
+        from array import array
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+
+        def _ref_match(k0: RadixKey, k1: RadixKey, offset: int, page_size: int) -> int:
+            n = min(k0._raw_len(), k1._raw_len() - offset)
+            m = 0
+            while m < n and k0.token_ids[m] == k1.token_ids[offset + m]:
+                m += 1
+            if k0.is_bigram:
+                m = max(0, min(m - 1, len(k0), len(k1) - offset))
+            else:
+                m = min(m, len(k0), len(k1) - offset)
+            return (m // page_size) * page_size if page_size > 1 else m
+
+        for tc in ("q", "i", "l"):
+            a0 = array(tc, range(3000))
+            for is_bigram in (False, True):
+                for div_at in (0, 1, 63, 64, 1024, 2500, 3000):
+                    a1 = array(tc, [999] * 17 + list(range(3000)))
+                    if div_at < 3000:
+                        a1[17 + div_at] = 1234567
+                    k0 = RadixKey(a0, is_bigram=is_bigram, limit=2600)
+                    k1 = RadixKey(a1, is_bigram=is_bigram, limit=2700)
+                    for ps in (1, 16, 512):
+                        self.assertEqual(
+                            k0.match_at(k1, offset=17, page_size=ps),
+                            _ref_match(k0, k1, offset=17, page_size=ps),
+                        )
+
+        empty0 = RadixKey(array("q"))
+        empty1 = RadixKey(array("q", [1, 2, 3]))
+        self.assertEqual(empty0.match_at(empty1, offset=0), 0)
+        self.assertEqual(empty1.match_at(empty1, offset=3), 0)
+
+        # Verify no dangling buffer lifetime after match_at (array mutation remains valid)
+        # and full 262K RadixCache match/split/evict on array('q').
+        from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+        from sglang.srt.mem_cache.radix_cache import RadixCache
+
+        mut0 = array("q", range(512))
+        mut1 = array("q", range(512))
+        self.assertEqual(RadixKey(mut0).match_at(RadixKey(mut1), 0, page_size=512), 512)
+        mut0[100] = -1  # Succeeds cleanly with zero exported BufferError.
+        self.assertEqual(RadixKey(mut0).match_at(RadixKey(mut1), 0, page_size=512), 0)
+
+        r2t = ReqToTokenPool(size=8, max_context_len=270336, device="cpu", enable_memory_saver=False)
+        fa = TpuPagedTokenToKVPoolAllocator(
+            size=600 * 512, page_size=512, dtype=torch.bfloat16, device="cpu", kvcache=None, need_sort=False
+        )
+        rc = RadixCache(CacheInitParams(disable=False, req_to_token_pool=r2t, token_to_kv_pool_allocator=fa, page_size=512))
+        shared = array("q", range(262144))
+        full_a = shared + array("q", range(262144, 263168))
+        val = fa.alloc(len(full_a))
+        rc.insert(InsertParams(RadixKey(full_a), val))
+        q = shared + array("q", [9999999 + i for i in range(1024)])
+        mr = rc.match_prefix(MatchPrefixParams(RadixKey(q)))
+        self.assertEqual(mr.device_prefix_len, 262144)
+
+    def test_request_receiver_multihost_2x2x2_collective_symmetry(self):
+        import zmq
+        import sglang.srt.managers.scheduler_components.request_receiver as rr_mod
+        from sglang.srt.managers.scheduler_components.request_receiver import (
+            SchedulerRequestReceiver,
+        )
+
+        ctx = zmq.Context()
+        s_tok = ctx.socket(zmq.PULL)
+        s_tok.bind("inproc://w37_2x2x2_tok")
+        self.addCleanup(ctx.term)
+        self.addCleanup(s_tok.close, 0)
+
+        # Simulate Host 0 rank 0 (empty ZMQ via poller) vs Host 1 rank 8 (non-rank-0).
+        for rank, sock in ((0, s_tok), (8, None)):
+            broadcaster = MagicMock()
+            broadcaster.broadcast.return_value = []
+            exchange = MagicMock()
+            exchange.allgather.return_value = [[0]] * 16
+            mm_recv = MagicMock()
+            rr = SchedulerRequestReceiver(
+                recv_from_tokenizer=sock,
+                recv_from_rpc=None,
+                recv_skipper=None,
+                input_blocker=None,
+                mm_receiver=mm_recv,
+                server_args=SimpleNamespace(enable_multimodal=False),
+                model_config=SimpleNamespace(is_multimodal=False),
+                max_recv_per_poll=-1,
+                request_retirer=MagicMock(),
+                get_last_batch=lambda: None,
+                rust_server_mode=False,
+            )
+            par = SimpleNamespace(
+                pp_rank=0,
+                attn_tp_rank=rank,
+                attn_cp_rank=0,
+                attn_dp_enabled=False,
+                tp_size=16,
+                nnodes=2,
+                tp_group=SimpleNamespace(
+                    rank=rank, ranks=list(range(16)), cpu_group=object()
+                ),
+            )
+            disagg = SimpleNamespace(language_only=False, encoder_transfer_backend=None)
+            with (
+                patch.object(rr_mod, "get_parallel", return_value=par),
+                patch.object(rr_mod, "get_disagg", return_value=disagg),
+                patch.object(rr_mod, "node_fanout_enabled", return_value=True),
+                patch.object(rr_mod, "get_node_fanout", return_value=broadcaster),
+                patch.object(rr_mod, "get_shm_exchange", return_value=exchange),
+            ):
+                self.assertEqual(rr._recv_requests(None), [])
+                # Collective exchange runs identically on BOTH Host 0 rank 0 and Host 1 rank 8.
+                exchange.allgather.assert_called_once_with([0])
+                broadcaster.broadcast.assert_not_called()
+                mm_recv.process_waiting_requests.assert_not_called()
+
+    def test_request_receiver_zmq_poller_empty_and_burst_drain(self):
+        import zmq
+        import sglang.srt.managers.scheduler_components.request_receiver as rr_mod
+        from sglang.srt.managers.scheduler_components.request_receiver import (
+            SchedulerRequestReceiver,
+        )
+
+        ctx = zmq.Context()
+        p_tok = ctx.socket(zmq.PUSH)
+        p_tok.bind("inproc://w37_tok")
+        s_tok = ctx.socket(zmq.PULL)
+        s_tok.connect("inproc://w37_tok")
+        p_rpc = ctx.socket(zmq.PUSH)
+        p_rpc.bind("inproc://w37_rpc")
+        s_rpc = ctx.socket(zmq.PULL)
+        s_rpc.connect("inproc://w37_rpc")
+        self.addCleanup(ctx.term)
+        self.addCleanup(p_tok.close, 0)
+        self.addCleanup(s_tok.close, 0)
+        self.addCleanup(p_rpc.close, 0)
+        self.addCleanup(s_rpc.close, 0)
+
+        mm_recv = MagicMock()
+        rr = SchedulerRequestReceiver(
+            recv_from_tokenizer=s_tok,
+            recv_from_rpc=s_rpc,
+            recv_skipper=None,
+            input_blocker=None,
+            mm_receiver=mm_recv,
+            server_args=SimpleNamespace(enable_multimodal=False),
+            model_config=SimpleNamespace(is_multimodal=False),
+            max_recv_per_poll=1,
+            request_retirer=MagicMock(),
+            get_last_batch=lambda: None,
+            rust_server_mode=False,
+        )
+        par = SimpleNamespace(
+            pp_rank=0,
+            attn_tp_rank=0,
+            attn_cp_rank=0,
+            attn_dp_enabled=False,
+            tp_size=1,
+        )
+        disagg = SimpleNamespace(language_only=False, encoder_transfer_backend=None)
+        with (
+            patch.object(rr_mod, "get_parallel", return_value=par),
+            patch.object(rr_mod, "get_disagg", return_value=disagg),
+            patch.object(rr_mod, "node_fanout_enabled", return_value=False),
+        ):
+            # Empty poll skips sock_recv and _apply_mm_receiver completely.
+            with patch.object(rr_mod, "sock_recv", wraps=rr_mod.sock_recv) as sr:
+                self.assertEqual(rr._recv_requests(None), [])
+                sr.assert_not_called()
+            mm_recv.process_waiting_requests.assert_not_called()
+
+            # Burst messages with max_recv_per_poll=1 drain cleanly across polls.
+            p_tok.send_pyobj(SimpleNamespace(rid="t1"))
+            p_tok.send_pyobj(SimpleNamespace(rid="t2"))
+            p_rpc.send_pyobj(SimpleNamespace(rid="r1"))
+            got = []
+            for _ in range(4):
+                got.extend(r.rid for r in rr._recv_requests(None))
+            self.assertEqual(sorted(got), ["r1", "t1", "t2"])
+            self.assertEqual(rr._recv_requests(None), [])
+
+
 if __name__ == "__main__":
     unittest.main()
