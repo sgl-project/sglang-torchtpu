@@ -2255,11 +2255,17 @@ def _prepare_chip_b1_moe_b2_setup(
             if base_cfg.weight_mode in ("stream3", "half_n")
             else ("stream3" if rows <= 64 else "half_n")
         )
+        l61_kw = (
+            {"nc1024_small_m": True}
+            if (final_norm_only and hasattr(base_cfg, "nc1024_small_m"))
+            else {}
+        )
         config = dataclasses.replace(
             base_cfg,
             weight_mode=safe_wm,
             pair_rs=True,
             bridge_ag=(world_size == 16) or base_cfg.bridge_ag,
+            **l61_kw,
         )
 
     rows_per_rank = rows // world_size
@@ -3022,7 +3028,7 @@ _STEP_C_BASE_MAX_BKV_ROWS = 80 * 512
 _STEP_C_GROUP_MAX_BKV_ROWS = 80 * 512
 _STEP_C_SWABATCH_WIDE_GRP_MAX_BKV_ROWS = 60 * 512
 _STEP_C_LARGE_B_MAX_BKV_ROWS = 16 * 512
-_STEP_C_LARGE_B_RING_GRP_MAX_BKV_ROWS = 24 * 512
+_STEP_C_LARGE_B_RING_GRP_MAX_BKV_ROWS = 48 * 512
 _STEP_C_B128_MAX_BKV_ROWS = 40 * 512
 
 
@@ -3060,9 +3066,10 @@ def resolve_step_c_short_full_plan(
     Reuses the exact ``(rpa_cfg.num_slots, bkv_slot_pages, ...)`` VMEM buffer and
     ``bkv_sems`` of the outer ``ring4k``/``w7auto`` Full-Attn plan so short batches
     branch in-kernel via ``@pl.when`` with zero outer ``lax.cond`` overhead.
-    Defaults to ``2048`` tokens for ``BD4`` (``g=8, 4p=32<=slot_pg``) and ``1024``
-    tokens for uncompressed ``512B`` (``g=4, 2p=8<=slot_pg``); disabled for ``D2``
-    (8K/1K & LC only) so ``D2`` Full8K pays zero IMEM overhead.
+    Defaults to ``2048`` tokens for both ``BD4`` (``g=8, 4p=32<=slot_pg``) and
+    uncompressed ``512B`` (``g=4, 4p=16<=slot_pg``, falling back to ``g=2, 4p=8``
+    when ``slot_pg==8``); disabled for ``D2`` (8K/1K & LC only) so ``D2`` Full8K
+    pays zero IMEM overhead.
     """
     import dataclasses
 
@@ -3073,7 +3080,7 @@ def resolve_step_c_short_full_plan(
 
     if kv_pack_bd4:
         kv_pack_dense2 = False
-    eff_cap = (2048 if kv_pack_bd4 else 1024) if cap_tokens is None else int(cap_tokens)
+    eff_cap = 2048 if cap_tokens is None else int(cap_tokens)
     page_size = (
         phys_page_rows * 4
         if kv_pack_bd4
@@ -3374,8 +3381,16 @@ def resolve_step_c_rpa_plan(
                     if (kv_pack_bd4 and cfg_rpa.num_slots == 4)
                     else (cfg_rpa.num_slots, 3, 2)
                 )
-            elif g == 4 and kv_pack_bd4 and cfg_rpa.num_slots == 4:
-                slot_opts = (4, 3)
+            elif g == 4 and (
+                (kv_pack_bd4 and cfg_rpa.num_slots == 4)
+                or (
+                    (not kv_pack_dense2)
+                    and (not kv_pack_bd4)
+                    and eff_b >= 128
+                    and cfg_rpa.num_slots >= 3
+                )
+            ):
+                slot_opts = (cfg_rpa.num_slots, 3) if cfg_rpa.num_slots > 3 else (cfg_rpa.num_slots,)
             else:
                 slot_opts = (cfg_rpa.num_slots,)
             for s in slot_opts:
@@ -3388,7 +3403,20 @@ def resolve_step_c_rpa_plan(
                 or (eff_b % cand_grp) != 0
             ):
                 continue
-            cand_limit = wide_grp_limit if cand_grp > 4 else grp_limit
+            if cand_grp > 4:
+                cand_limit = wide_grp_limit
+            elif (
+                cand_grp == 4
+                and (not kv_pack_dense2)
+                and (not kv_pack_bd4)
+                and eff_b >= 128
+                and cand_slots <= 3
+            ):
+                # Wave-25 (w41): 512B B=128/256 swabatch g=4 s=3 (60*512 = 15 MiB) beats
+                # g=2 s=4 by -20.2 us (-5.92%) on B=128 and -40.3 us (-7.18%) on B=256 (0-ULP).
+                cand_limit = _STEP_C_SWABATCH_WIDE_GRP_MAX_BKV_ROWS
+            else:
+                cand_limit = grp_limit
             cand_cfg = dataclasses.replace(
                 cfg_rpa, num_slots=cand_slots, swabatch_group_size=cand_grp
             )
@@ -3431,9 +3459,17 @@ def resolve_step_c_rpa_plan(
             )
         )
         ring_cands = []
+        # Wave-25 (w41): BD4 B>=64 8K/1K c8k s=3 g=4 (48*512 = 12 MiB) beats c4k by
+        # -8.1 us (-2.46%) on B=64, -16.3 us (-3.26%) on B=128, and -31.8 us (-3.58%) on B=256.
         base_chunks = (
-            (4096, 8192)
-            if (kv_pack_bd4 and eff_b > 64 and "ring8k" not in rpa_mode_str.lower())
+            (8192, 4096)
+            if (
+                kv_pack_bd4
+                and eff_b >= 64
+                and pages_per_seq >= 16
+                and ("c4096" not in raw_toks)
+                and ("c4k" not in raw_toks)
+            )
             else (cfg_rpa.chunk_sz,)
         )
         for c_chunk in base_chunks:
@@ -3442,7 +3478,7 @@ def resolve_step_c_rpa_plan(
             c_pgs = max(1, c_chunk // page_size)
             slot_grp_pairs = (
                 ((3, 4), (cfg_rpa.num_slots, 4), (cfg_rpa.num_slots, 2), (2, 4))
-                if (kv_pack_bd4 and eff_b > 64 and cfg_rpa.num_slots == 4)
+                if (kv_pack_bd4 and eff_b >= 64 and cfg_rpa.num_slots >= 3)
                 else (
                     (cfg_rpa.num_slots, 4),
                     (3, 4),
@@ -3489,6 +3525,27 @@ def resolve_step_c_rpa_plan(
         cfg_rpa = dataclasses.replace(cfg_rpa, swabatch_group_size=1, ring_group_size=1)
 
     bkv_slot_pages = eff_grp * cfg_rpa.max_ring_pages
+    # Wave-25 (w41): size uncompressed 512B Full ring4k bkv to 16 pages/slot (g=4 x 4p = 2048
+    # tokens, s=4 on B<=64 & s=3 on B>=128) so in-kernel short_full stays g=4 across 1..2048
+    # (100% of 1/1K decode: -16..-31 us/pair on B=32/64, -61 us on B=128, -109 us on B=256).
+    if (
+        cfg_rpa.loop_kind == "ring4k"
+        and sliding_window is None
+        and (not kv_pack_dense2)
+        and (not kv_pack_bd4)
+        and sh_grp == 0
+        and (not cfg_rpa.fp8_dots)
+        and eff_b >= 32
+        and eff_b == eff_seqs
+        and pages_per_seq > 4
+        and cfg_rpa.num_slots >= 3
+        and ("nobatch4" not in raw_toks)
+        and ("b1" not in raw_toks)
+        and (eff_b % 4) == 0
+    ):
+        if eff_b <= 64 and 4 * 16 * phys_page_rows <= _STEP_C_GROUP_MAX_BKV_ROWS:
+            cfg_rpa = dataclasses.replace(cfg_rpa, num_slots=max(cfg_rpa.num_slots, 4))
+        bkv_slot_pages = max(bkv_slot_pages, 16)
     priv_grp, priv_blk_pg = _priv_group_plan(
         cfg_rpa,
         kv_pack_dense2=kv_pack_dense2,
