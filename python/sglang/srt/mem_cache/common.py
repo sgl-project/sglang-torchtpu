@@ -63,6 +63,8 @@ class RetractionBackup(NamedTuple):
 
 
 def kv_to_page_indices(kv_indices: torch.Tensor, page_size: int) -> np.ndarray:
+    if kv_indices.device.type == "cpu":
+        return kv_indices.numpy()[::page_size] // page_size
     return (kv_indices[::page_size] // page_size).cpu().numpy()
 
 
