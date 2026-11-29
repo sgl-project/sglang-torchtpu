@@ -80,7 +80,7 @@ dependencies = [
   # The pins below form one TPU stack and must be upgraded and validated
   # together:
   # - torch_tpu and torch must be ABI compatible.
-  # - torch and torchvision must be ABI compatible.
+  # - torch, torchvision and torchaudio must be ABI compatible.
   # - torch_tpu and libtpu must be validated together.
   # - jax and jaxlib must be compatible with libtpu.
   # - tpu-sync-torch's native extension links torch_tpu's per-torch-version
@@ -97,6 +97,7 @@ dependencies = [
   "libtpu==0.0.50",
   "torch==2.11.0",
   "torchvision==0.26.0",
+  "torchaudio==2.11.0",
   "jax==0.11.2",
   "jaxlib==0.11.2",
 ]
@@ -110,6 +111,10 @@ runai = ["runai-model-streamer[s3,gcs,azure]>=0.17.0"]
 # builds too; pulled into dev_tpu so the TPU unit-test image gets it (otherwise
 # test_ray_bundle_order.py's importorskip("ray") silently skips forever).
 ray = ["ray[default]>=2.54.0"]
+
+# Kernels for --attention-backend flywheel; pulled into dev_tpu so the TPU
+# test image runs its unit and e2e tests.
+flywheel = ["flywheel-tpu==0.4.1"]
 
 tracing = [
   "opentelemetry-api",
@@ -137,7 +142,7 @@ test = [
 ]
 
 # Mirrors srt_npu / all_npu / dev_npu shape. All TPU stack pins (torch_tpu,
-# libtpu, torch, torchvision, jax, jaxlib) live in `dependencies`.
+# libtpu, torch, torchvision, torchaudio, jax, jaxlib) live in `dependencies`.
 srt_tpu = []
 all_tpu = []
 # The `diffusion` extra minus CUDA-only kernels and model-specific tooling;
@@ -161,6 +166,7 @@ dev_tpu = [
   "sglang[test]",
   "sglang[ray]",
   "sglang[runai]",
+  "sglang[flywheel]",
 ]
 
 [project.urls]
@@ -232,6 +238,7 @@ explicit = true
 torch-tpu = { index = "torch-tpu-registry" }
 torch = { index = "pytorch-cpu" }
 torchvision = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }
 
 [[tool.uv.index]]
 name = "torch-tpu-registry"
