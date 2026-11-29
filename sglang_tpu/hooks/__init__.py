@@ -89,6 +89,7 @@ from sglang_tpu.hooks.moe_topk import (
     biased_grouped_topk,
     biased_topk,
     register_router_topk,
+    stable_topk,
 )
 from sglang_tpu.hooks.mtp_fusion_proj import shard_nextn_eh_proj
 from sglang_tpu.hooks.padded_logits_sampling import (
@@ -392,6 +393,11 @@ HOOKS: list[tuple] = [
     (
         "sglang.srt.layers.moe.topk.biased_grouped_topk_impl",
         biased_grouped_topk,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.layers.moe.topk._stable_topk",
+        stable_topk,
         HookType.AROUND,
     ),
     (
