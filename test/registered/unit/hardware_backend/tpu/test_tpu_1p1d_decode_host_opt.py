@@ -1844,5 +1844,336 @@ class TestTpu1P1DWave28HostOpt(CustomTestCase):
         self.assertEqual(mb.read_scalar_metadata(2), (444, 55, [11, 5, 4, 2, 3, 1, 0]))
 
 
+class TestTpu1P1DWave29HostOpt(CustomTestCase):
+    def test_tpu_allocator_available_size_and_scalar_bookkeeping(self):
+        alloc = TpuPagedTokenToKVPoolAllocator(
+            size=4 * PAGE,
+            page_size=PAGE,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        self.assertEqual(alloc.available_size(), 4 * PAGE)
+        single = alloc.alloc_pages_host(1)
+        self.assertEqual(single.tolist(), [1])
+        self.assertEqual(alloc.available_size(), 3 * PAGE)
+        with self.assertRaises(RuntimeError):
+            alloc._mark_handed_out(single)
+
+        alloc.free_page_ids(single)
+        self.assertEqual(alloc.available_size(), 4 * PAGE)
+        with self.assertRaises(RuntimeError):
+            alloc._mark_released(single)
+
+        # Replacing page_is_free refreshes the cached NumPy view automatically.
+        alloc.page_is_free = torch.ones(alloc.num_pages + 1, dtype=torch.bool)
+        alloc.page_is_free[0] = False
+        self.assertIsNot(alloc._get_page_is_free_np().base, None)
+        p2 = alloc.alloc_pages_host(2)
+        self.assertEqual(p2.numel(), 2)
+        self.assertFalse(bool(alloc.page_is_free[int(p2[0])]))
+
+    def test_swa_fused_cpu_page_translation_and_resume_units(self):
+        import sglang.srt.mem_cache.allocator.swa as swa_mod
+        import sglang.srt.mem_cache.static_kv_storage as skv_mod
+        from sglang.srt.managers.schedule_batch import Req, SamplingParams
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+        from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        alloc = _make_tpu_swa_allocator(num_full_pages=8, num_swa_pages=8)
+        self.assertEqual(alloc.window_pool_names(), (BaseSWAKVPool.WINDOW_SUB_POOL,))
+        mapping = torch.full((8 * PAGE + 1,), -1, dtype=torch.int64, device="cpu")
+        for page_idx in range(1, 8):
+            mapping[page_idx * PAGE : (page_idx + 1) * PAGE] = (
+                torch.arange(PAGE, dtype=torch.int64) + (page_idx + 10) * PAGE
+            )
+        alloc.full_to_swa_index_mapping = mapping
+        kv_stub = SimpleNamespace(full_to_swa_index_mapping=mapping, request_window=None)
+        # Stock SWAKVPool.translate_loc_from_full_to_swa triggers the fused NumPy fast path.
+        kv_cls = type(
+            "_StockTranslateStub",
+            (),
+            {
+                "translate_loc_from_full_to_swa": SWAKVPool.translate_loc_from_full_to_swa
+            },
+        )
+        stock_pool = kv_cls()
+        stock_pool.full_to_swa_index_mapping = mapping
+        stock_pool.request_window = None
+        alloc._kvcache = stock_pool
+        alloc.get_kvcache = lambda: stock_pool
+
+        r2t = DecodeReqToTokenPool(
+            size=4,
+            max_context_len=32,
+            device="cpu",
+            enable_memory_saver=False,
+            pre_alloc_size=2,
+        )
+        storage = kv_storage_of(
+            r2t,
+            alloc,
+            shape=StaticPoolShape(
+                has_window=True, has_state=False, token_capacity=8 * PAGE, window=7
+            ),
+        )
+        storage.bind_window_retention(7, None)
+        req = Req(
+            rid="swa-resume",
+            origin_input_text="",
+            origin_input_ids=list(range(12)),
+            sampling_params=SamplingParams(max_new_tokens=2),
+        )
+        req.kv.req_pool_idx = 1
+        r2t.req_to_token[1, :12] = torch.cat(
+            [torch.arange(4, 8), torch.arange(8, 12), torch.arange(12, 16)]
+        ).to(torch.int32)
+
+        with (
+            patch.object(swa_mod, "_is_tpu", True),
+            patch.object(skv_mod, "_is_tpu", True),
+        ):
+            translated = alloc.translate_swa_indices_for_transfer(
+                torch.tensor([4, 8, 12, -1], dtype=torch.int32)
+            )
+            self.assertEqual(translated.dtype, torch.int32)
+            self.assertEqual(translated.tolist(), [11 * PAGE, 12 * PAGE, 13 * PAGE, -1])
+
+            resume = storage.resume_units(
+                BaseSWAKVPool.WINDOW_SUB_POOL, req, token_start=0, token_boundary=12
+            )
+            self.assertEqual(resume.unit_ids.dtype, torch.int32)
+            self.assertEqual(resume.unit_ids.tolist(), [12, 13])
+
+        # Custom _kvcache override must bypass fused fast path and invoke override.
+        alloc._kvcache = kv_stub
+        kv_stub.translate_loc_from_full_to_swa = lambda idx: torch.full_like(
+            idx, 77 * PAGE, dtype=torch.int32
+        )
+        alloc.get_kvcache = lambda: kv_stub
+        with (
+            patch.object(swa_mod, "_is_tpu", True),
+            patch.object(skv_mod, "_is_tpu", True),
+        ):
+            resume_custom = storage.resume_units(
+                BaseSWAKVPool.WINDOW_SUB_POOL, req, token_start=0, token_boundary=12
+            )
+            self.assertEqual(resume_custom.unit_ids.tolist(), [77, 77])
+
+    def test_take_extend_skips_noop_make_room_demand(self):
+        from sglang.srt.disaggregation.decode import _evicted_by_caller
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+
+        alloc = _make_tpu_swa_allocator(num_full_pages=8, num_swa_pages=8)
+        r2t = DecodeReqToTokenPool(
+            size=4,
+            max_context_len=32,
+            device="cpu",
+            enable_memory_saver=False,
+            pre_alloc_size=2,
+        )
+        storage = kv_storage_of(r2t, alloc)
+        zero = torch.tensor([0], dtype=torch.int64)
+        seq = torch.tensor([4], dtype=torch.int64)
+        neg = torch.tensor([-1], dtype=torch.int64)
+        with patch.object(
+            alloc,
+            "get_extend_allocation_demand",
+            side_effect=AssertionError("must skip demand on _evicted_by_caller"),
+        ):
+            out = storage.take_extend(
+                rows=None,
+                prefix_lens=zero,
+                prefix_lens_cpu=zero,
+                seq_lens=seq,
+                seq_lens_cpu=seq,
+                last_loc=neg,
+                num_tokens=4,
+                make_room=_evicted_by_caller,
+                receive=True,
+                return_host=True,
+            )
+        self.assertEqual(out.numel(), 4)
+
+    def test_prefill_send_kv_chunk_payload_and_bitshift_pages(self):
+        import sglang.srt.disaggregation.prefill as pmod
+        from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+        from sglang.srt.managers.schedule_batch import Req, SamplingParams
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+        from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
+
+        alloc = _make_tpu_swa_allocator(num_full_pages=8, num_swa_pages=8)
+        alloc.full_to_swa_index_mapping = torch.zeros(
+            8 * PAGE + 1, dtype=torch.int64, device="cpu"
+        )
+        for p in range(1, 8):
+            alloc.full_to_swa_index_mapping[p * PAGE : (p + 1) * PAGE] = (
+                torch.arange(PAGE, dtype=torch.int64) + (p + 2) * PAGE
+            )
+        alloc._kvcache = SimpleNamespace(
+            full_to_swa_index_mapping=alloc.full_to_swa_index_mapping,
+            request_window=None,
+            translate_loc_from_full_to_swa=lambda kv: alloc.full_to_swa_index_mapping[
+                kv.long()
+            ].to(torch.int32),
+        )
+        alloc.get_kvcache = lambda: alloc._kvcache
+        r2t_tensor = torch.zeros((4, 16), dtype=torch.int32)
+        r2t_tensor[1, :12] = torch.cat(
+            [torch.arange(4, 8), torch.arange(8, 12), torch.arange(12, 16)]
+        ).to(torch.int32)
+        r2t = SimpleNamespace(req_to_token=r2t_tensor, state_sub_pool=None)
+        storage = kv_storage_of(
+            r2t,
+            alloc,
+            shape=StaticPoolShape(
+                has_window=True, has_state=False, token_capacity=8 * PAGE, window=7
+            ),
+        )
+        storage.bind_window_retention(7, None)
+
+        class _PrefillStub(SchedulerDisaggregationPrefillMixin):
+            pass
+
+        sent = []
+        sched = _PrefillStub()
+        sched.req_to_token_pool = r2t
+        sched.token_to_kv_pool_allocator = alloc
+        sched.tree_cache = SimpleNamespace(supports_prefix_sharing=lambda: False)
+        sched.enable_staging = False
+        sched.disagg_metadata_buffers = SimpleNamespace(set_buf=lambda req: None)
+        sched.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            kv_manager=SimpleNamespace(
+                kv_args=SimpleNamespace(
+                    state_types=(StateType.SWA,),
+                    state_sub_pools=(BaseSWAKVPool.WINDOW_SUB_POOL,),
+                )
+            )
+        )
+        req = Req(
+            rid="pf-1",
+            origin_input_text="",
+            origin_input_ids=list(range(12)),
+            sampling_params=SamplingParams(max_new_tokens=4),
+        )
+        req.kv.req_pool_idx = 1
+        req.start_send_idx = 0
+        req.extend_end = 12
+        req.disagg_decode_prefix_len = 0
+        req.disagg_kv_sender = SimpleNamespace(
+            kv_mgr=SimpleNamespace(enable_all_cp_ranks_for_transfer=False),
+            supports_host_tensor_indices=False,
+            get_max_transfer_tokens=lambda: None,
+            should_send_kv_chunk=lambda n, is_last: True,
+            send=lambda pages, state, num_kv_tokens: sent.append(
+                (pages.tolist(), [s.tolist() for s in state], num_kv_tokens)
+            ),
+            bootstrap_room=11,
+        )
+        with patch.object(pmod, "_is_tpu", True):
+            sched._send_kv_chunk(req, last_chunk=True)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], [1, 2, 3])
+        self.assertEqual(sent[0][1], [[4, 5]])
+        self.assertEqual(sent[0][2], 12)
+
+    def test_raiden_drop_room_state_fast_and_chunked_cleanup(self):
+        import threading
+
+        mgr = RaidenKVManager.__new__(RaidenKVManager)
+        mgr._state_lock = threading.Lock()
+        mgr.failure_lock = threading.Lock()
+        mgr.failure_records = {10: "err10", 100: "err100"}
+        mgr._prefill = SimpleNamespace(
+            reshard_replied_at={10: 1.0, 100: 2.0},
+            held_chunks={},
+            send_total={},
+            decode_pages={},
+            decode_swa_pages={},
+            chunk_seq={100: 1},
+            reshard_chunks={},
+            pending_offer={},
+            reshard_ready_pages={},
+            reshard_chunk_acked={},
+            send_blocks={},
+            send_block_set={},
+            send_swa_blocks={},
+            send_draft_swa_blocks={},
+            send_state_rows={},
+            send_state_meta={},
+            send_aux={},
+            decode_addr={},
+            reshard_req={},
+            replied=set(),
+            reshard_final_pushed=set(),
+            reshard_finalized=set(),
+            reshard_replied=set(),
+            reshard_ready=set(),
+            reshard_pushed=set(),
+        )
+        mgr._decode = SimpleNamespace(
+            announced_at={"10": 1.0, "swa:10": 1.0, "100": 2.0, "100#0": 3.0},
+            chunk_queue={},
+            remote_total={},
+            announced_spans={},
+            last_announced_at={},
+            chunk_reads={10: ["10"], 100: ["100#0"]},
+            reshard_covered={},
+            reshard_chunk_registering={},
+            reshard_chunk_sources={},
+            local_blocks={},
+            local_swa_blocks={},
+            local_draft_swa_blocks={},
+            local_state_rows={},
+            decode_aux_index={},
+            remote_blocks={},
+            remote_swa_blocks={},
+            remote_draft_swa_blocks={},
+            remote_state_rows={},
+            remote_endpoint={},
+            remote_swa_endpoint={},
+            remote_draft_endpoint={},
+            remote_state_endpoint={},
+            page_tags={},
+            reshard_meta={},
+            reshard_sources={},
+            reshard_swa_sources={},
+            final_seen={10, 100},
+            reshard_registered=set(),
+        )
+        mgr._completed_send = {"10", "swa:10", "100", "100#0"}
+        mgr._send_done_at = {"10": 1.0, "100#0": 2.0}
+        mgr._completed_recv = {"10", "swa:10", "100", "100#0"}
+        mgr._failed = {"10", "100#0"}
+        mgr._native_failed = set()
+        mgr._pulling = None
+        mgr._pulling_cleared = set()
+        mgr._send_reads = {}
+        mgr._reshard_plans = {}
+        mgr.dram_offload_channel = None
+        mgr.chunked_transfer = True
+        mgr._saw_chunk_keys = False
+
+        # O(1) drop of room 10 leaves room 100 and its chunk 100#0 untouched.
+        mgr._drop_room_state(10, clear_failure_record=True)
+        self.assertEqual(mgr._completed_send, {"100", "100#0"})
+        self.assertEqual(mgr._send_done_at, {"100#0": 2.0})
+        self.assertEqual(mgr._completed_recv, {"100", "100#0"})
+        self.assertEqual(mgr._failed, {"100#0"})
+        self.assertEqual(mgr._decode.announced_at, {"100": 2.0, "100#0": 3.0})
+        self.assertEqual(mgr.failure_records, {100: "err100"})
+
+        # Drop of room 100 removes both base and chunk keys cleanly.
+        mgr._drop_room_state(100, clear_failure_record=True)
+        self.assertEqual(mgr._completed_send, set())
+        self.assertEqual(mgr._send_done_at, {})
+        self.assertEqual(mgr._completed_recv, set())
+        self.assertEqual(mgr._failed, set())
+        self.assertEqual(mgr._decode.announced_at, {})
+        self.assertEqual(mgr.failure_records, {})
+
+
 if __name__ == "__main__":
     unittest.main()

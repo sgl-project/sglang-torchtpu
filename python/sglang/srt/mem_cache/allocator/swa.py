@@ -36,6 +36,21 @@ if _is_tpu:
 
 _HOST_PAGE_OFFSETS_CACHE: dict[tuple[int, torch.dtype], torch.Tensor] = {}
 _HOST_PAGE_TABLE_NP_CACHE: dict[tuple[int, np.dtype], np.ndarray] = {}
+_WINDOW_POOL_NAMES = (BaseSWAKVPool.WINDOW_SUB_POOL,)
+_SWAKV_POOL_TRANSLATE = None
+
+
+def _uses_stock_swa_translate(kvcache) -> bool:
+    global _SWAKV_POOL_TRANSLATE
+    if _SWAKV_POOL_TRANSLATE is None:
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        _SWAKV_POOL_TRANSLATE = SWAKVPool.translate_loc_from_full_to_swa
+    return (
+        kvcache is not None
+        and getattr(type(kvcache), "translate_loc_from_full_to_swa", None)
+        is _SWAKV_POOL_TRANSLATE
+    )
 
 
 def _get_host_page_offsets(page_size: int, dtype: torch.dtype) -> torch.Tensor:
@@ -223,9 +238,26 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         )
 
     def window_pool_names(self):
-        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+        return _WINDOW_POOL_NAMES
 
-        return (BaseSWAKVPool.WINDOW_SUB_POOL,)
+    def _get_mapping_caches(self, mapping: torch.Tensor, ps: int) -> tuple[np.ndarray, np.ndarray]:
+        if getattr(self, "_cached_mapping_tensor", None) is not mapping:
+            self._cached_mapping_tensor = mapping
+            self._cached_mapping_np = mapping.numpy()
+            self._cached_map2d_np = (
+                self._cached_mapping_np[:-1].reshape(-1, ps)
+                if (mapping.numel() - 1) % ps == 0
+                else None
+            )
+            self._cached_map2d_ps = ps
+        elif getattr(self, "_cached_map2d_ps", None) != ps:
+            self._cached_map2d_np = (
+                self._cached_mapping_np[:-1].reshape(-1, ps)
+                if (mapping.numel() - 1) % ps == 0
+                else None
+            )
+            self._cached_map2d_ps = ps
+        return self._cached_mapping_np, self._cached_map2d_np
 
     def reclaim_for_prealloc(self, tree_cache, demand) -> str | None:
         """Free room for a decode-node preallocation; None means it is ready.
@@ -324,7 +356,45 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self, kv_indices: torch.Tensor
     ) -> torch.Tensor:
         """Map full-pool token ids to SWA-buffer token ids for PD transfer."""
+        if (
+            _is_tpu
+            and kv_indices.device.type == "cpu"
+            and self.full_to_swa_index_mapping.device.type == "cpu"
+            and _uses_stock_swa_translate(self._kvcache)
+            and getattr(self._kvcache, "full_to_swa_index_mapping", None)
+            is self.full_to_swa_index_mapping
+        ):
+            mapping_np, _ = self._get_mapping_caches(
+                self.full_to_swa_index_mapping, self.page_size
+            )
+            return torch.from_numpy(
+                mapping_np[kv_indices.numpy()].astype(np.int32, copy=False)
+            )
         return self.translate_loc_from_full_to_swa(kv_indices)
+
+    def translate_swa_pages_cpu(
+        self, kv_indices: torch.Tensor, page_shift: int
+    ) -> Optional[torch.Tensor]:
+        """Fused host SWA lookup + page-id shift when stock CPU mapping applies."""
+        if (
+            _is_tpu
+            and kv_indices.device.type == "cpu"
+            and self.full_to_swa_index_mapping.device.type == "cpu"
+            and type(self).translate_swa_indices_for_transfer
+            is SWATokenToKVPoolAllocator.translate_swa_indices_for_transfer
+            and _uses_stock_swa_translate(self._kvcache)
+            and getattr(self._kvcache, "full_to_swa_index_mapping", None)
+            is self.full_to_swa_index_mapping
+        ):
+            mapping_np, _ = self._get_mapping_caches(
+                self.full_to_swa_index_mapping, self.page_size
+            )
+            return torch.from_numpy(
+                (mapping_np[kv_indices.numpy()] >> page_shift).astype(
+                    np.int32, copy=False
+                )
+            )
+        return None
 
     def alloc(self, need_size: int):
         assert self.page_size == 1
@@ -443,8 +513,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         """Allocate full KV for the whole extend and SWA KV only for the tail."""
         ps = self.page_size
         assert ps > 1
-        assert len(seq_lens_cpu) == 1, "SWA tail allocation currently supports bs=1"
-        assert len(prefix_lens_cpu) == 1
+        assert seq_lens_cpu.numel() == 1, "SWA tail allocation currently supports bs=1"
+        assert prefix_lens_cpu.numel() == 1
         assert 0 <= swa_tail_len <= extend_num_tokens
         host_kwargs = {"return_host": True} if return_host else {}
 
@@ -534,7 +604,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                     alloc_full_indices = torch.from_numpy(
                         full_tbl_np[full_np].reshape(-1)[:extend_num_tokens]
                     )
-                map2d_np = mapping[:-1].numpy().reshape(-1, ps)
+                _, map2d_np = self._get_mapping_caches(mapping, ps)
                 tail_full_np = full_np[tail_page_start:]
                 if n_whole > 0:
                     map2d_np[tail_full_np[:n_whole]] = swa_tbl_np[swa_np[:n_whole]]

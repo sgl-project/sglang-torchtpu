@@ -179,9 +179,21 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         # second release would let a later allocation hand it to two owners.
         self.page_is_free = torch.ones(self.num_pages + 1, dtype=torch.bool)
         self.page_is_free[0] = False
+        self._page_is_free_tensor = self.page_is_free
+        self._page_is_free_np = self.page_is_free.numpy()
+
+    def _get_page_is_free_np(self) -> np.ndarray:
+        if getattr(self, "_page_is_free_tensor", None) is not self.page_is_free:
+            self._page_is_free_tensor = self.page_is_free
+            self._page_is_free_np = self.page_is_free.numpy()
+        return self._page_is_free_np
 
     def available_size(self):
-        return super().available_size() + self.held_pages.num_pages * self.page_size
+        return (
+            self.free_pages.numel()
+            + self.num_staged_pages
+            + self.held_pages.num_pages
+        ) * self.page_size
 
     def _ensure_free_pages(self, num_pages: int) -> bool:
         """Make ``free_pages`` hold at least ``num_pages``, taking held pages
@@ -406,12 +418,23 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         return out_indices.int()
 
     def _mark_handed_out(self, page_ids: torch.Tensor) -> None:
-        if page_ids.numel() == 0:
+        n = page_ids.numel()
+        if n == 0:
             return
         if page_ids.device.type == "cpu" and self.page_is_free.device.type == "cpu":
-            free_np = self.page_is_free.numpy()
+            free_np = self._get_page_is_free_np()
             ids_np = page_ids.numpy()
-            if ids_np.min() >= 0 and ids_np.max() < free_np.size:
+            if n == 1:
+                idx = int(ids_np[0])
+                if 0 <= idx < free_np.size:
+                    if not free_np[idx]:
+                        raise RuntimeError(
+                            "KV page allocator handed out pages that are not free: "
+                            f"{[idx]}"
+                        )
+                    free_np[idx] = False
+                    return
+            elif ids_np.min() >= 0 and ids_np.max() < free_np.size:
                 if not free_np[ids_np].all():
                     raise RuntimeError(
                         "KV page allocator handed out pages that are not free: "
@@ -432,30 +455,39 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         if n == 0:
             return
         if page_ids.device.type == "cpu" and self.page_is_free.device.type == "cpu":
-            free_np = self.page_is_free.numpy()
+            free_np = self._get_page_is_free_np()
             ids_np = page_ids.numpy()
-            if ids_np.min() >= 0 and ids_np.max() < free_np.size:
+            if n == 1:
+                idx = int(ids_np[0])
+                if 0 <= idx < free_np.size:
+                    if free_np[idx]:
+                        raise RuntimeError(
+                            "KV page allocator released pages that are already free: "
+                            f"{[idx]}"
+                        )
+                    free_np[idx] = True
+                    return
+            elif ids_np.min() >= 0 and ids_np.max() < free_np.size:
                 already_free = free_np[ids_np]
                 if already_free.any():
                     raise RuntimeError(
                         "KV page allocator released pages that are already free: "
                         f"{ids_np[already_free].tolist()}"
                     )
-                if n > 1:
-                    if n <= 64:
-                        if len(set(ids_np.tolist())) != n:
-                            unique_ids, counts = np.unique(ids_np, return_counts=True)
-                            raise RuntimeError(
-                                "KV page allocator released pages twice in one call: "
-                                f"{unique_ids[counts > 1].tolist()}"
-                            )
-                    else:
+                if n <= 64:
+                    if len(set(ids_np.tolist())) != n:
                         unique_ids, counts = np.unique(ids_np, return_counts=True)
-                        if unique_ids.size != n:
-                            raise RuntimeError(
-                                "KV page allocator released pages twice in one call: "
-                                f"{unique_ids[counts > 1].tolist()}"
-                            )
+                        raise RuntimeError(
+                            "KV page allocator released pages twice in one call: "
+                            f"{unique_ids[counts > 1].tolist()}"
+                        )
+                else:
+                    unique_ids, counts = np.unique(ids_np, return_counts=True)
+                    if unique_ids.size != n:
+                        raise RuntimeError(
+                            "KV page allocator released pages twice in one call: "
+                            f"{unique_ids[counts > 1].tolist()}"
+                        )
                 free_np[ids_np] = True
                 return
         ids = page_ids.long()

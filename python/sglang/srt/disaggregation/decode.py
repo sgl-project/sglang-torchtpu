@@ -128,7 +128,12 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     window_sub_pool_of,
 )
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
-from sglang.srt.mem_cache.capacity import capacity_decision
+from sglang.srt.mem_cache.capacity import (
+    capacity_decision,
+    reclaim_for_prealloc,
+    shares_memory,
+    windows_share_owner_memory,
+)
 from sglang.srt.mem_cache.common import (
     RetractionBackup,
     finish_restore_kv_cache,
@@ -301,7 +306,22 @@ class DecodeReqToTokenPool:
         # here: HybridMambaDecodeReqToTokenPool borrows this __init__ while
         # inheriting ReqToTokenPool.alloc, which bumps it.
         self.req_generation = torch.zeros(self._alloc_size, dtype=torch.int64)
+        self._req_generation_tensor = self.req_generation
+        self._req_generation_np = self.req_generation.numpy()
         self._aux_cache: Any = None
+
+    def _bump_slot_generation(self, slot: int) -> None:
+        if getattr(self, "_req_generation_tensor", None) is not self.req_generation:
+            self._req_generation_tensor = self.req_generation
+            self._req_generation_np = (
+                self.req_generation.numpy()
+                if self.req_generation.device.type == "cpu"
+                else None
+            )
+        if self._req_generation_np is not None:
+            self._req_generation_np[slot] += 1
+        else:
+            self.req_generation[slot] += 1
 
     def _bump_page_table_version(self) -> None:
         r2t = self.req_to_token
@@ -363,6 +383,23 @@ class DecodeReqToTokenPool:
         pass
 
     def alloc(self, reqs: List[Req]) -> Optional[List[int]]:
+        if len(reqs) == 1:
+            req = reqs[0]
+            if req.kv.holds_kv:
+                assert req.kv.kv_allocated_len > 0, (
+                    "a reused row must carry allocated KV"
+                )
+                return [req.kv.req_pool_idx]
+            if not self.free_slots:
+                return None
+            slot = self.free_slots.pop()
+            self._bump_page_table_version()
+            if self._on_alloc_rows is not None:
+                self._on_alloc_rows([slot])
+            req.kv.req_pool_idx = slot
+            self._bump_slot_generation(slot)
+            return [slot]
+
         # Indices of reqs that already have a req_pool_idx and will reuse
         # their existing slot (e.g. chunked prefill continuing across chunks).
         reusing = [i for i, r in enumerate(reqs) if r.kv.holds_kv]
@@ -387,8 +424,9 @@ class DecodeReqToTokenPool:
         offset = 0
         for r in reqs:
             if not r.kv.holds_kv:
-                r.kv.req_pool_idx = select_index[offset]
-                self.req_generation[r.kv.req_pool_idx] += 1
+                slot = select_index[offset]
+                r.kv.req_pool_idx = slot
+                self._bump_slot_generation(slot)
                 offset += 1
         return [r.kv.req_pool_idx for r in reqs]
 
@@ -699,15 +737,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _budgets_count_from_zero(self) -> bool:
         """Whether the preallocation budgets count from zero: over a shared memory each
         is minus what it holds back, priced beside the request (`prealloc_fits`)."""
-        from sglang.srt.mem_cache.capacity import shares_memory
-
         return shares_memory(self.token_to_kv_pool_allocator)
 
     def _uses_swa_reservation(self) -> bool:
         """Whether the scheduler's window budget prices preallocations: with
         tail preallocation, or when windows share the owner's bytes."""
-        from sglang.srt.mem_cache.capacity import windows_share_owner_memory
-
         return self._uses_swa_tail_prealloc() or windows_share_owner_memory(
             self.token_to_kv_pool_allocator
         )
@@ -800,8 +834,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _reclaim_prealloc_capacity(
         self, demand: KVDemand, req_id: str
     ) -> Optional[str]:
-        from sglang.srt.mem_cache.capacity import reclaim_for_prealloc
-
         shortfall = reclaim_for_prealloc(
             self.tree_cache, self.token_to_kv_pool_allocator, demand
         )
@@ -2346,10 +2378,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if prefix_match is not None:
                 reserved_restore_tokens += prefix_match.restore_token_count
             if i < last_waiter_idx:
+                next_extra_reqs = num_device_preallocated + 1
+                next_active_reqs = None
+                next_reserved_tokens = None
+                if window_allocatable_tokens is not None:
+                    next_active_reqs = self._active_req_count(next_extra_reqs)
+                    next_reserved_tokens = self._active_reserved_tokens(
+                        next_active_reqs
+                    )
                 full_allocatable_tokens = self._allocatable_token_budgets(
                     retractable_tokens=retractable_tokens,
                     count_retracted=True,
-                    extra_reserved_reqs=num_device_preallocated + 1,
+                    extra_reserved_reqs=next_extra_reqs,
+                    reserved_tokens=next_reserved_tokens,
                     hicache_reserved_tokens=reserved_restore_tokens,
                 )
                 if window_allocatable_tokens is not None:
@@ -2357,7 +2398,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                         retractable_tokens=retractable_tokens,
                         retractable_window_tokens=retractable_window_tokens,
                         count_retracted=True,
-                        extra_reserved_reqs=num_device_preallocated + 1,
+                        n_active=next_active_reqs,
+                        reserved_tokens=next_reserved_tokens,
+                        extra_reserved_reqs=next_extra_reqs,
                     )
             decode_req.req.kv.protect_prefix(total_prefix_len)
 
@@ -2494,7 +2537,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 token_start=total_prefix_len,
                 token_boundary=seq_len,
             )
-            return resume.unit_ids.cpu().numpy()
+            units = resume.unit_ids
+            return units.numpy() if units.device.type == "cpu" else units.cpu().numpy()
         if state_type == StateType.MAMBA:
             state_ids = allocator.state_ids(self.req_to_token_pool.state_sub_pool)
             indices = state_ids.ids(
@@ -2716,30 +2760,38 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if device_page_indices is not None:
             metadata_kwargs["device_kv_indices"] = device_page_indices
 
-        def refresh():
-            # The same rows' physical ids and state payloads, read again
-            # after a page move.
-            fresh_kv_indices = (
-                kv_indices
-                if self.scheduler.enable_hisparse
-                else self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
-                    raw_kv_indices
+        refresh = None
+        if (
+            self.scheduler.enable_overlap
+            and not self._defer_publish
+            and not non_blocking_metadata
+            and not self._kv_free_fence_covers_receive(state_types, storage=storage)
+        ):
+
+            def refresh():
+                # The same rows' physical ids and state payloads, read again
+                # after a page move.
+                fresh_kv_indices = (
+                    kv_indices
+                    if self.scheduler.enable_hisparse
+                    else self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+                        raw_kv_indices
+                    )
                 )
-            )
-            fresh_state = (
-                self._build_state_indices_for_publish(
-                    decode_req,
-                    state_types,
-                    total_prefix_len,
-                    seq_len,
-                    non_blocking_metadata,
-                    storage,
-                    dsv4_extra_payloads=dsv4_extra_payloads,
+                fresh_state = (
+                    self._build_state_indices_for_publish(
+                        decode_req,
+                        state_types,
+                        total_prefix_len,
+                        seq_len,
+                        non_blocking_metadata,
+                        storage,
+                        dsv4_extra_payloads=dsv4_extra_payloads,
+                    )
+                    if state_types
+                    else []
                 )
-                if state_types
-                else []
-            )
-            return fresh_kv_indices, fresh_state
+                return fresh_kv_indices, fresh_state
 
         self._send_kv_metadata(
             decode_req,
@@ -2751,6 +2803,34 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             receive_rows=(total_prefix_len, fill_len),
             refresh=refresh,
             **metadata_kwargs,
+        )
+
+    def _kv_free_fence_covers_receive(
+        self, state_types: Optional[Sequence], storage: Optional[Any] = None
+    ) -> bool:
+        # On TPU with KVFreeFence active, _pre_alloc() allocates outside
+        # forward_write_target(), so full and SWA pages are already guaranteed
+        # free of any in-flight forward (or wait_for_in_flight() synced before
+        # handing them out). Avoid the redundant TpuEvent + 1-step metadata hold.
+        if storage is None:
+            stats = self._host_staged_admission_stats
+            storage = (
+                stats.storage
+                if (stats is not None and stats.storage is not None)
+                else self._storage()
+            )
+        return (
+            getattr(self.scheduler, "kv_free_fence", None) is not None
+            and not self.scheduler.use_overlap_streams
+            and isinstance(storage, StaticKVStorage)
+            and not self.scheduler.enable_hisparse
+            and not self.transfer_queue.enable_staging
+            and not self.req_to_token_pool.holds_state_slots
+            and self.draft_kv_ring is None
+            and self.token_to_kv_pool_allocator.state_slots is None
+            and not is_swa_req_ring(self.token_to_kv_pool_allocator)
+            and state_types is not None
+            and all(st == StateType.SWA for st in state_types)
         )
 
     def _record_receive(
@@ -2842,23 +2922,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         state_types = (
             getattr(kv_args, "state_types", None) if kv_args is not None else None
         )
-        # On TPU with KVFreeFence active, _pre_alloc() allocates outside
-        # forward_write_target(), so full and SWA pages are already guaranteed
-        # free of any in-flight forward (or wait_for_in_flight() synced before
-        # handing them out). Avoid the redundant TpuEvent + 1-step metadata hold.
-        kv_free_fence_covers_receive = (
-            getattr(self.scheduler, "kv_free_fence", None) is not None
-            and not self.scheduler.use_overlap_streams
-            and isinstance(self._storage(), StaticKVStorage)
-            and not self.scheduler.enable_hisparse
-            and not self.transfer_queue.enable_staging
-            and not self.req_to_token_pool.holds_state_slots
-            and self.draft_kv_ring is None
-            and self.token_to_kv_pool_allocator.state_slots is None
-            and not is_swa_req_ring(self.token_to_kv_pool_allocator)
-            and state_types is not None
-            and set(state_types) <= {StateType.SWA}
-        )
+        kv_free_fence_covers_receive = self._kv_free_fence_covers_receive(state_types)
         held = (
             readback_ready is None
             and self.scheduler.enable_overlap
@@ -3714,6 +3778,9 @@ def alloc_for_decode_prealloc_hisparse(
 def _evicted_by_caller(num_tokens: int) -> None:
     """A pre-allocation's room was made before it: by the radix eviction in
     `_pre_alloc`, or by admission."""
+
+
+_evicted_by_caller._is_noop = True
 
 
 def alloc_for_decode_prealloc(

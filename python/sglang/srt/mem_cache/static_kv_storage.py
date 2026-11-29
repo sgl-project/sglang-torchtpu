@@ -36,7 +36,9 @@ from sglang.srt.mem_cache.kv.plan import (
 from sglang.srt.mem_cache.kv.requests import RowResets
 from sglang.srt.mem_cache.kv.state_storage import StateSlotsExhausted
 from sglang.srt.mem_cache.kv.storage import ResumeUnits, SubPoolUsage, window_tail_len
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_npu, is_tpu
+
+_is_tpu = is_tpu()
 
 # The static pools' one window pool: `BaseSWAKVPool.WINDOW_SUB_POOL`.
 _WINDOW = BaseSWAKVPool.WINDOW_SUB_POOL
@@ -256,20 +258,33 @@ class StaticKVStorage:
                     req.kv.req_pool_idx, begin:token_boundary
                 ]
                 stride = 1
-            physical = (
-                allocator.translate_swa_indices_for_transfer(tokens)
-                if sub_pool == _WINDOW
-                else allocator.translate_kv_indices_for_transfer(tokens)
-            )
-            heads = physical if stride == 1 else physical[::stride]
+            units = None
             if (
-                page_size > 1
+                _is_tpu
+                and sub_pool == _WINDOW
+                and stride == 1
+                and page_size > 1
                 and (page_size & (page_size - 1)) == 0
-                and heads.device.type == "cpu"
+                and tokens.device.type == "cpu"
             ):
-                units = heads >> (page_size.bit_length() - 1)
-            else:
-                units = heads // page_size
+                translate_pages_cpu = getattr(allocator, "translate_swa_pages_cpu", None)
+                if translate_pages_cpu is not None:
+                    units = translate_pages_cpu(tokens, page_size.bit_length() - 1)
+            if units is None:
+                physical = (
+                    allocator.translate_swa_indices_for_transfer(tokens)
+                    if sub_pool == _WINDOW
+                    else allocator.translate_kv_indices_for_transfer(tokens)
+                )
+                heads = physical if stride == 1 else physical[::stride]
+                if (
+                    page_size > 1
+                    and (page_size & (page_size - 1)) == 0
+                    and heads.device.type == "cpu"
+                ):
+                    units = heads >> (page_size.bit_length() - 1)
+                else:
+                    units = heads // page_size
         return ResumeUnits(
             unit_ids=units, token_start=begin, token_boundary=token_boundary
         )
@@ -305,7 +320,8 @@ class StaticKVStorage:
     ) -> Optional[torch.Tensor]:
         # Static pages never move. A received page is written by the PD
         # transfer, not a forward, so it stays outside the forward-write scope.
-        make_room(num_tokens)
+        if not getattr(make_room, "_is_noop", False):
+            make_room(num_tokens)
         with self._write_scope(receive):
             return self._allocator.alloc(num_tokens)
 
@@ -337,17 +353,18 @@ class StaticKVStorage:
         # matching the N*ps per-request admission reserve).
         allocator = self._allocator
         shard_size = page_interleave_shard_size(allocator)
-        conservative_num_tokens = num_tokens + len(seq_lens_cpu) * (
-            allocator.page_size * shard_size
-        )
-        make_room(
-            allocator.get_extend_allocation_demand(
-                prefix_lens_cpu,
-                seq_lens_cpu,
-                conservative_num_tokens=conservative_num_tokens,
-                shard_size=shard_size,
+        if not getattr(make_room, "_is_noop", False):
+            conservative_num_tokens = num_tokens + seq_lens_cpu.numel() * (
+                allocator.page_size * shard_size
             )
-        )
+            make_room(
+                allocator.get_extend_allocation_demand(
+                    prefix_lens_cpu,
+                    seq_lens_cpu,
+                    conservative_num_tokens=conservative_num_tokens,
+                    shard_size=shard_size,
+                )
+            )
 
         is_dsv4 = rows is not None and hasattr(allocator, "c128_attn_allocator")
         extra_alloc_kwargs = {}
