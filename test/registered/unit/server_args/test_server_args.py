@@ -17,6 +17,8 @@ import msgspec.structs
 
 import sglang.srt.server_args as server_args_module
 from sglang.srt.arg_groups import (
+    choices,
+    hicache_hook,
     parallel_hook,
     pd_disaggregation_hook,
     serving_hook,
@@ -80,7 +82,10 @@ from sglang.srt.arg_groups.parallel_hook import (
     handle_eplb_and_dispatch,
 )
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
-from sglang.srt.arg_groups.platform_hook import handle_tpu_compile_tracer
+from sglang.srt.arg_groups.platform_hook import (
+    handle_tpu_compile_tracer,
+    handle_unsafe_torch_compile_bundle,
+)
 from sglang.srt.arg_groups.serving_hook import (
     handle_admin_api_key_env,
     handle_crash_dump_env,
@@ -891,6 +896,26 @@ class TestPrepareServerArgs(CustomTestCase):
         ):
             ServerArgs(
                 model_path="dummy", prefill_decode_interval_min_bs=-1
+            ).resolve_once()
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "--prefill-decode-interval-below-min-bs must be non-negative",
+        ):
+            ServerArgs(
+                model_path="dummy",
+                prefill_decode_interval_min_bs=6,
+                prefill_decode_interval_below_min_bs=-1,
+            ).resolve_once()
+
+        # Without a min batch size the below-min-bs rounds would never apply.
+        with self.assertRaisesRegex(
+            ValueError,
+            "--prefill-decode-interval-below-min-bs needs "
+            "--prefill-decode-interval-min-bs > 0",
+        ):
+            ServerArgs(
+                model_path="dummy", prefill_decode_interval_below_min_bs=8
             ).resolve_once()
 
     def test_sampling_mask_max_tokens(self):
@@ -1912,6 +1937,20 @@ class TestLoadBalanceMethod(unittest.TestCase):
         server_args = self._load_balance_args(
             disaggregation_mode="decode",
             disaggregation_transfer_backend="mooncake",
+            dcp_size=4,
+        )
+        self.assertTrue(resolution_result(server_args, "disable_radix_cache"))
+
+    def test_pd_decode_dcp_accepts_a_registered_transfer_backend(self):
+        """A platform extending the DCP backend list must pass decode validation."""
+        saved = list(choices.DISAGG_DCP_TRANSFER_BACKEND_CHOICES)
+        self.addCleanup(
+            choices.DISAGG_DCP_TRANSFER_BACKEND_CHOICES.__setitem__, slice(None), saved
+        )
+        choices.add_disagg_dcp_transfer_backend_choices(["mooncake_tcp"])
+        server_args = self._load_balance_args(
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="mooncake_tcp",
             dcp_size=4,
         )
         self.assertTrue(resolution_result(server_args, "disable_radix_cache"))
@@ -3087,6 +3126,31 @@ class TestHiCacheArgs(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, "must be between 0 and 1"):
                     handle_pd_disaggregation(args)
 
+    def test_hicache_dcp_on_mha_requires_a_platform_that_shards_every_pool(self):
+        """Non-MLA HiCache + DCP is allowed only when the platform shards every KV pool."""
+        args = self._make_args(
+            enable_hierarchical_cache=True, dcp_size=2, speculative_algorithm=None
+        )
+        with patch(
+            "sglang.srt.arg_groups.hicache_hook.use_mla_backend", return_value=False
+        ):
+            for shards, ok in ((False, False), (True, True)):
+                with (
+                    self.subTest(shards_every_pool=shards),
+                    patch.object(
+                        hicache_hook.current_platform,
+                        "dcp_shards_every_kv_pool",
+                        return_value=shards,
+                    ),
+                ):
+                    if ok:
+                        hicache_hook.resolve_hicache_dcp_compatibility(args)
+                    else:
+                        with self.assertRaisesRegex(
+                            NotImplementedError, "only supported for MLA models"
+                        ):
+                            hicache_hook.resolve_hicache_dcp_compatibility(args)
+
     def test_linker_mla_dedup_requires_mooncake_linker(self):
         for enabled, linker, backend in (
             (False, False, "mooncake"),
@@ -3105,6 +3169,27 @@ class TestHiCacheArgs(CustomTestCase):
                         handle_hicache(args)
                 else:
                     handle_hicache(args)
+
+    def test_hicache_swa_fraction_needs_a_share_of_hicache_size(self):
+        """The fraction splits --hicache-size, so a ratio-sized host pool rejects
+        it instead of ignoring it."""
+        for fraction, size, error in (
+            (0.3, 56, None),
+            (0.3, 0, "pass --hicache-size"),
+            (0.0, 56, r"in \(0, 1\)"),
+            (1.0, 56, r"in \(0, 1\)"),
+        ):
+            with self.subTest(fraction=fraction, size=size):
+                args = self._make_args(
+                    enable_hierarchical_cache=True,
+                    hicache_size=size,
+                    hicache_swa_fraction=fraction,
+                )
+                if error is None:
+                    handle_hicache(args)
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        handle_hicache(args)
 
     def _make_args(self, **overrides) -> ServerArgs:
         # Not resolved: a dummy model path takes the pipeline's early return,
@@ -3877,7 +3962,6 @@ class TestTpuCompileTracer(unittest.TestCase):
         cases = (
             ({"device": "cuda"}, "supported only on TPU"),
             ({"speculative_algorithm": "EAGLE"}, "does not support.*EAGLE"),
-            ({"unsafe_save_torch_compile_bundle": "/tmp/bundle"}, "bundles"),
         )
         for overrides, error in cases:
             with (
@@ -3888,6 +3972,42 @@ class TestTpuCompileTracer(unittest.TestCase):
                 config.update(overrides)
                 args = ServerArgs(model_path="dummy", **config)
                 handle_tpu_compile_tracer(args)
+
+    def test_direct_accepts_one_torch_compile_bundle_flag(self):
+        # Under the direct tracer the flag selects the direct_compile
+        # executable store.
+        config = {
+            "device": "tpu",
+            "tpu_compile_tracer": "direct",
+            "enable_torch_compile": True,
+        }
+        for flag in (
+            "unsafe_save_torch_compile_bundle",
+            "unsafe_load_torch_compile_bundle",
+        ):
+            with self.subTest(flag=flag):
+                args = ServerArgs(model_path="dummy", **config, **{flag: "/tmp/b"})
+                handle_tpu_compile_tracer(args)
+                handle_unsafe_torch_compile_bundle(args)
+        args = ServerArgs(
+            model_path="dummy",
+            **config,
+            unsafe_save_torch_compile_bundle="/tmp/b",
+            unsafe_load_torch_compile_bundle="/tmp/b",
+        )
+        handle_tpu_compile_tracer(args)
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            handle_unsafe_torch_compile_bundle(args)
+        # The store lives on the scheduler's warmup queue, which needs async
+        # compiles; without them the flag would do nothing.
+        args = ServerArgs(
+            model_path="dummy", **config, unsafe_load_torch_compile_bundle="/tmp/b"
+        )
+        with (
+            envs.SGLANG_DIRECT_COMPILE_ASYNC.override(False),
+            self.assertRaisesRegex(ValueError, "SGLANG_DIRECT_COMPILE_ASYNC=1"),
+        ):
+            handle_unsafe_torch_compile_bundle(args)
 
 
 class TestTpuBatchLimitsUnderAttentionDp(CustomTestCase):

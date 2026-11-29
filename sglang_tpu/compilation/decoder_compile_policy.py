@@ -52,6 +52,7 @@ from sglang.srt.speculative.spec_info import SpecInput
 from sglang.srt.state_capturer.base import BaseDeviceCache
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+from sglang.srt.utils.common import round_up
 from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation import aot_fast_runtime_wrapper
 from sglang_tpu.compilation.attention_rank_inputs import (
@@ -473,16 +474,22 @@ class _DummyForwardBatchFields(msgspec.Struct, frozen=True):
         device: str | torch.device,
         slot: int,
         out_cache_loc_dtype: torch.dtype,
+        prefix_len: int = 0,
     ) -> _DummyForwardBatchFields:
-        """Reserved-slot EXTEND with one prefix-free request per entry of
-        ``request_lens`` (a context-parallel warmup batch)."""
+        """Reserved-slot EXTEND with one request per entry of ``request_lens``
+        (a context-parallel warmup batch), each after ``prefix_len`` cached
+        tokens (0: prefix-free)."""
         bs = len(request_lens)
         num_tokens = sum(request_lens)
         lens = torch.tensor(request_lens, dtype=torch.int64)
+        seq_lens = lens + prefix_len
         input_ids = torch.zeros(num_tokens, dtype=torch.int64, device=device)
         input_ids[:bs] = 1
         positions = torch.cat(
-            [torch.arange(length, dtype=torch.int64) for length in request_lens]
+            [
+                torch.arange(prefix_len, prefix_len + length, dtype=torch.int64)
+                for length in request_lens
+            ]
         ).to(device)
         extend_start_loc = torch.zeros(bs, dtype=torch.int32)
         extend_start_loc[1:] = torch.cumsum(lens, dim=0)[:-1].to(torch.int32)
@@ -492,18 +499,20 @@ class _DummyForwardBatchFields(msgspec.Struct, frozen=True):
             out_cache_loc=torch.full(
                 (num_tokens,), slot, dtype=out_cache_loc_dtype, device=device
             ),
-            seq_lens=lens.to(device),
-            orig_seq_lens=lens.to(device),
-            seq_lens_cpu=lens.clone(),
+            seq_lens=seq_lens.to(device),
+            orig_seq_lens=seq_lens.to(device),
+            seq_lens_cpu=seq_lens.clone(),
             req_pool_indices=torch.full((bs,), slot, dtype=torch.int64, device=device),
             req_pool_indices_cpu=torch.full((bs,), slot, dtype=torch.int64),
-            seq_lens_sum=num_tokens,
+            seq_lens_sum=int(seq_lens.sum()),
             extend_num_tokens=num_tokens,
             extend_seq_lens=lens.to(torch.int32).to(device),
-            extend_prefix_lens=torch.zeros(bs, dtype=torch.int32, device=device),
+            extend_prefix_lens=torch.full(
+                (bs,), prefix_len, dtype=torch.int32, device=device
+            ),
             extend_start_loc=extend_start_loc.to(device),
             extend_seq_lens_cpu=list(request_lens),
-            extend_prefix_lens_cpu=[0] * bs,
+            extend_prefix_lens_cpu=[prefix_len] * bs,
             extend_logprob_start_lens_cpu=[0] * bs,
         )
 
@@ -591,6 +600,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         )
         self.t_bucketer = t_bucketer
         self.b_bucketer = b_bucketer
+        self.cp_t_bucketer: Bucketer | None = None
         self.tracer = tracer
         self.extend_bs: int | None = None
         self.compiled_forward_shim: CompiledForwardShim | None = None
@@ -604,6 +614,48 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         """Prefill context-parallel strategy, or None when not configured; not
         cached, since the strategy may initialize after this policy is built."""
         return get_cp_strategy()
+
+    def _configure_cp_ring(self) -> None:
+        """Tell the zigzag strategy the largest local bucket, which caps the
+        batches ring mode admits. Idempotent: runs at setup and again at
+        warmup, as the strategy may initialize later."""
+        if self._cp_strategy is not None:
+            self._cp_strategy.set_ring_capacity(self._cp_local_bucketer().max_val)
+
+    def _cp_local_bucketer(self) -> Bucketer:
+        """Local token buckets of the context-parallel extend program.
+
+        The token buckets of at least the extend batch cap, each rounded up to
+        a multiple of the layout's row unit and capped at the largest bucket
+        (rounded down), so the program never exceeds the planned token budget.
+        The row unit is 1 in gather mode; in ring mode it is 2 x page size,
+        because every request reserves two whole-page blocks on every rank
+        (``cp_layout.ring_max_local_rows``), so any other bucket would end in
+        rows that are always padding.
+        """
+        if self.cp_t_bucketer is not None:
+            return self.cp_t_bucketer
+        assert self.t_bucketer is not None
+        ring = current_platform.pcp_ring_enabled()
+        row_unit = 2 * self.model_runner.page_size if ring else 1
+        cap = self._extend_compile_cap()
+        # The largest multiple of row_unit that still fits the token budget
+        # (e.g. 8000 tokens, row_unit 512 -> 7680).
+        max_bucket = (self.t_bucketer.max_val // row_unit) * row_unit
+        buckets = set()
+        for bucket in self.t_bucketer.buckets:
+            if bucket < cap:
+                continue
+            # Round up to whole row units, but not past max_bucket.
+            buckets.add(min(round_up(bucket, row_unit), max_bucket))
+        if max_bucket < cap or not buckets:
+            raise ValueError(
+                "Prefill context parallelism needs a prefill token bucket of at "
+                f"least the extend batch cap {cap} and of {row_unit} tokens (the "
+                f"layout's row unit); got buckets {list(self.t_bucketer.buckets)}."
+            )
+        self.cp_t_bucketer = Bucketer(name="CpLocalTokenBucketer", buckets=buckets)
+        return self.cp_t_bucketer
 
     def _record_compile_step(
         self,
@@ -714,11 +766,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             return []
         assert self.t_bucketer is not None
         cap = self._extend_compile_cap()
-        return [
-            (num_tokens, cap)
-            for num_tokens in self.t_bucketer.buckets
-            if num_tokens >= cap
-        ]
+        return [(num_tokens, cap) for num_tokens in self._cp_local_bucketer().buckets]
 
     def _extend_compile_shapes(self) -> list[tuple[int, int]]:
         return list(
@@ -815,6 +863,10 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 get_schedule().prefill_max_requests or b_bucketer.max_val,
                 b_bucketer.max_val,
             )
+        # Needs the buckets above; before any batch is admitted. Ring mode
+        # refuses speculative decoding, so this is never a draft worker.
+        if current_platform.pcp_ring_enabled():
+            self._configure_cp_ring()
 
         outer_model = self.model_runner.model
         existing_prep = getattr(outer_model, "prepare_forward_batch", None)
@@ -1181,7 +1233,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         if self._cp_batch_active(forward_batch):
             real_q, real_b = prepare_tpu_cp_forward_batch(
                 forward_batch,
-                t_bucketer=self.t_bucketer,
+                t_bucketer=self._cp_local_bucketer(),
                 b_bucketer=self.b_bucketer,
                 extend_bs=self.extend_bs,
                 cp_size=self._cp_strategy.cp_size,
@@ -1738,14 +1790,27 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         rows on every context-parallel rank, with the CP-v2 metadata built
         the way serving builds it."""
         assert self._cp_strategy is not None
+        page_size, prefix_len = 1, 0
+        if current_platform.pcp_ring_enabled():
+            self._configure_cp_ring()
+            page_size = self.model_runner.page_size
+            # One program serves first chunks and cached prefixes alike; warming
+            # it with a cached logical page (the reserved page 0 on every rank)
+            # makes the warmup run the ring's remote DMAs, not just its barrier,
+            # so a ring that cannot rotate fails at startup.
+            prefix_len = page_size * self._cp_strategy.cp_size
         request_lens = warmup_request_lengths(
-            local_rows=local_tokens, cp_size=self._cp_strategy.cp_size, max_reqs=bs
+            local_rows=local_tokens,
+            cp_size=self._cp_strategy.cp_size,
+            max_reqs=bs,
+            page_size=page_size,
         )
         layout = _DummyForwardBatchFields.cp_extend(
             request_lens,
             device=self.model_runner.device,
             slot=self._dummy_kv_slot(),
             out_cache_loc_dtype=self._dummy_out_cache_loc_dtype(ForwardMode.EXTEND),
+            prefix_len=prefix_len,
         )
         forward_batch = self._forward_batch_from_layout(
             layout,
@@ -2716,3 +2781,293 @@ class BailingVLDecoderTpuCompilePolicy(Qwen3VLDecoderTpuCompilePolicy):
                 "on TPU yet."
             )
         return super().install()
+
+
+class Glm5NextVLDecoderTpuCompilePolicy(Qwen3VLDecoderTpuCompilePolicy):
+    """Dedicated TPU decoder compile policy for multimodal GLM-5.3-Flash.
+
+    Compiles ``_Glm5NextLanguageModel`` (embedding + 45 hybrid KDA/DSA/MoE/mHC
+    layers + final norm + ``logits_processor``) in one XLA graph without dead
+    ``text_ids`` variants, while warming eager text-only and multimodal prompt
+    embedding and row placement.
+
+    ``spmd_safe``: rank-dependent values reach the graph as inputs (the lifted
+    rank for the DSA indexer split, MoE EP offsets, and vocab shards; attention
+    rank tensors; per-rank weights and hybrid KV/KDA pools), matching
+    ``Glm5NextDecoderTpuCompilePolicy``. ``--enable-attn-tp-input-scattered`` is
+    not rank-uniform because scattered prefill slices rows at a per-rank
+    constant offset, so ``install()`` rejects combining it with
+    ``--use-spmd-compile``.
+    """
+
+    spmd_safe = True
+
+    def install(self) -> bool:
+        if self.model_runner is None:
+            return super().install()
+
+        parallel = get_parallel()
+        if parallel.pp_size > 1:
+            raise ValueError(
+                "GLM-5.3-Flash's multimodal model does not support "
+                "pipeline parallelism with --enable-torch-compile on TPU yet."
+            )
+        if self._cp_strategy is not None:
+            raise NotImplementedError(
+                "GLM-5.3-Flash's multimodal model does not support prefill "
+                "context parallelism with --enable-torch-compile on TPU yet."
+            )
+        input_scattered_enabled = bool(
+            parallel.enable_attn_tp_input_scattered
+            or getattr(
+                self.model_runner.server_args,
+                "enable_attn_tp_input_scattered",
+                False,
+            )
+        )
+        use_spmd_compile = bool(
+            get_exec().graph.use_spmd_compile
+            or getattr(self.model_runner.server_args, "use_spmd_compile", False)
+        )
+        if input_scattered_enabled and use_spmd_compile:
+            raise ValueError(
+                "GLM-5.3-Flash's multimodal model cannot combine "
+                "--enable-attn-tp-input-scattered with --use-spmd-compile on "
+                "TPU: scattered prefill slices rows at a per-rank constant "
+                "offset. Disable one of the two flags."
+            )
+        if input_scattered_enabled and parallel.attn_tp_size != parallel.tp_size:
+            raise NotImplementedError(
+                "GLM-5.3-Flash's multimodal model requires "
+                "attn_tp_size == tp_size when --enable-attn-tp-input-scattered "
+                "is enabled on TPU."
+            )
+        if (torch.distributed.is_initialized() or input_scattered_enabled) and getattr(
+            self.model_runner, "device", None
+        ) is not None:
+            from sglang.srt.layers import dp_attention
+
+            device = torch.device(self.model_runner.device)
+            if ("attn_tp", device) not in dp_attention._RANK_TENSORS:
+                dp_attention._init_rank_tensors(device)
+
+        return super().install()
+
+    def _extend_input_variants(self) -> tuple[str, ...]:
+        if not self._uses_input_embeds(self.owner):
+            return super()._extend_input_variants()
+        return ("text_only",)
+
+    def _extend_serving_variants(self) -> tuple[str, ...]:
+        if not self._uses_input_embeds(self.owner):
+            return super()._extend_serving_variants()
+        if tpu_envs.SGLANG_TPU_VL_TEXT_ONLY_EXTEND.get():
+            return ("text_ids",)
+        return ("text_only",)
+
+    def _make_warmup_inputs(
+        self,
+        *,
+        num_tokens: int,
+        bs: int,
+        mode: ForwardMode,
+        variant: str = "plain",
+        capture_hidden_mode: CaptureHiddenMode = CaptureHiddenMode.NULL,
+        spec_info: Any | None = None,
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        if variant == "text_ids" and self._uses_input_embeds(self.owner):
+            forward_batch = self._make_dummy_forward_batch(
+                num_tokens=num_tokens,
+                bs=bs,
+                mode=mode,
+                capture_hidden_mode=capture_hidden_mode,
+                spec_info=spec_info,
+            )
+            positions = (
+                forward_batch.mrope_positions
+                if self._model_is_mrope
+                else forward_batch.positions
+            )
+            return (
+                (forward_batch.input_ids, positions, forward_batch),
+                self._pp_warmup_kwargs(num_tokens),
+            )
+        return super()._make_warmup_inputs(
+            num_tokens=num_tokens,
+            bs=bs,
+            mode=mode,
+            variant=variant,
+            capture_hidden_mode=capture_hidden_mode,
+            spec_info=spec_info,
+        )
+
+    def _extend_logits_output_modes(self) -> tuple[LogitsOutputMode, ...]:
+        """Pin EXTEND to FULL_VOCAB to avoid duplicating 45-layer prefill graphs.
+
+        Next-token logits on EXTEND gather at most ``extend_bs`` rows (<0.01% of
+        prefill time), whereas compiling ``DISTRIBUTED_TOP_K`` across token
+        buckets doubles prefill compile time and executable HBM. ``DECODE`` still
+        warms ``DISTRIBUTED_TOP_K`` via ``_warmup_logits_output_modes(bs)``.
+        """
+        return (LogitsOutputMode.FULL_VOCAB,)
+
+    def _precompile_extend(self) -> list[PendingCall]:
+        if not self._uses_input_embeds(self.owner):
+            return super()._precompile_extend()
+
+        assert self.t_bucketer is not None
+        assert self.b_bucketer is not None
+
+        compile_cases = self._extend_compile_cases()
+        if not compile_cases:
+            raise ValueError(
+                "No TPU extend compile shapes are valid: token buckets "
+                f"{list(self.t_bucketer.buckets)} are all smaller than the "
+                f"extend batch cap {self._extend_compile_cap()}."
+            )
+
+        variants = self._extend_serving_variants()
+        extend_capture_hidden_mode = (
+            CaptureHiddenMode.FULL
+            if tpu_envs.SGLANG_TPU_ENABLE_PROMPT_LOGPROB.get()
+            else CaptureHiddenMode.NULL
+        )
+        compile_items = [
+            (num_tokens, bs, mode, variant, logits_output_mode)
+            for num_tokens, bs, mode in compile_cases
+            for variant in variants
+            for logits_output_mode in self._extend_logits_output_modes()
+        ]
+        logger.info(
+            "[decoder compile policy] GLM5-VL EXTEND: %d graph variants "
+            "(batch_caps=%s, token_buckets=%s, variants=%s)",
+            len(compile_items),
+            sorted({(mode.name, batch_size) for _, batch_size, mode in compile_cases}),
+            list(self.t_bucketer.buckets),
+            variants,
+        )
+        compile_range = (
+            tqdm.tqdm(
+                compile_items,
+                desc="Compiling GLM5-VL EXTEND",
+                bar_format=_COMPILE_BAR_FORMAT,
+            )
+            if get_parallel().tp_rank == 0
+            else compile_items
+        )
+        pending = []
+        for num_tokens, bs, mode, variant, logits_output_mode in compile_range:
+            hbm_before = _get_hbm_usage_mb()
+            start = time.perf_counter()
+            warmup = self._run_one(
+                num_tokens=num_tokens,
+                bs=bs,
+                mode=mode,
+                variant=variant,
+                logits_output_mode=logits_output_mode,
+                capture_hidden_mode=extend_capture_hidden_mode,
+            )
+            elapsed = time.perf_counter() - start
+            warmup = self._record_compile_step(
+                pending_call=warmup,
+                phase=mode.name.lower(),
+                duration_seconds=elapsed,
+                batch_size=bs,
+                num_tokens=num_tokens,
+                input_variant=variant,
+                logits_output_mode=logits_output_mode.name.lower(),
+                capture_hidden_mode=extend_capture_hidden_mode.name.lower(),
+            )
+            if warmup is not None:
+                pending.append(warmup)
+            if get_parallel().tp_rank == 0:
+                status, elapsed, hbm_str = _warmup_progress(warmup, start, hbm_before)
+                compile_range.set_description(
+                    f"{status} GLM5-VL {mode.name} (tokens={num_tokens}, bs={bs}, "
+                    f"variant={variant}, logits={logits_output_mode.name}) "
+                    f"in {elapsed:.1f}s{hbm_str}"
+                )
+        self._precompile_mm_embed_placement()
+        return pending
+
+    def _precompile_mm_embed_placement(self) -> None:
+        """Warm eager prompt token embedding and multimodal row placement."""
+        if tpu_envs.SGLANG_TPU_VL_TEXT_ONLY_EXTEND.get():
+            return
+        pp_group = self.model_runner.pp_group
+        if pp_group is not None and not pp_group.is_first_rank:
+            return
+
+        from sglang_tpu.mm_embed_tpu import apply_host_mm_embeds, merge_mm_rows
+
+        assert self.t_bucketer is not None
+
+        embed_tokens = self.owner.get_input_embeddings()
+        device = self.model_runner.device
+        buckets = list(self.t_bucketer.buckets)
+        on_device = bool(envs.SGLANG_TPU_MM_EMBED_ON_DEVICE.get())
+
+        start = time.perf_counter()
+        with torch.no_grad():
+            for num_tokens in buckets:
+                # 1. Text-only EXTEND (general_mm_embed_routine else-branch):
+                #    materialized device input_ids -> embed_tokens(ids).
+                text_ids = torch.zeros(num_tokens, dtype=torch.int64).to(device)
+                text_ids.cpu()
+                embed_tokens(text_ids).cpu()
+
+                # 2. Multimodal EXTEND (_embed_mm_inputs): keep clamp_,
+                #    embed_tokens, and row placement in one uninterrupted eager
+                #    chain so torch_tpu fuses them identically to live serving.
+                if on_device:
+                    # Warm both exact-row (no F.pad) and fewer-row (F.pad)
+                    # branches of merge_mm_rows without allocating a 0-row
+                    # device tensor.
+                    src_row_counts = (
+                        (num_tokens, 1) if num_tokens > 1 else (num_tokens,)
+                    )
+                    for src_rows in src_row_counts:
+                        mm_ids = torch.zeros(num_tokens, dtype=torch.int64).to(device)
+                        mm_ids.cpu()
+                        mm_ids.clamp_(min=0, max=embed_tokens.num_embeddings - 1)
+                        mm_embeds = embed_tokens(mm_ids)
+                        hidden = mm_embeds.shape[-1]
+                        embed_dtype = mm_embeds.dtype
+                        mm_embeds.copy_(
+                            merge_mm_rows(
+                                mm_embeds,
+                                torch.zeros((src_rows, hidden), dtype=embed_dtype).to(
+                                    device
+                                ),
+                                torch.arange(num_tokens, dtype=torch.int32).to(device),
+                                torch.zeros((num_tokens, 1), dtype=torch.bool).to(
+                                    device
+                                ),
+                            )
+                        )
+                        mm_embeds.cpu()
+                else:
+                    mm_ids = torch.zeros(num_tokens, dtype=torch.int64).to(device)
+                    mm_ids.cpu()
+                    mm_ids.clamp_(min=0, max=embed_tokens.num_embeddings - 1)
+                    mm_embeds = embed_tokens(mm_ids)
+                    hidden = mm_embeds.shape[-1]
+                    embed_dtype = mm_embeds.dtype
+                    apply_host_mm_embeds(
+                        input_embeds=mm_embeds,
+                        host_src=torch.zeros((num_tokens, hidden), dtype=embed_dtype),
+                        host_mask=torch.zeros((num_tokens, 1), dtype=torch.bool),
+                    ).cpu()
+        elapsed = time.perf_counter() - start
+        logger.info(
+            "[decoder compile policy] GLM5-VL MM EMBED PLACEMENT: "
+            "%d token buckets in %.1fs (mode=%s)",
+            len(buckets),
+            elapsed,
+            "device_scatter" if on_device else "host_placement",
+        )
+        self._record_compile_step(
+            phase="mm_embed_placement",
+            duration_seconds=elapsed,
+            input_variant="device_scatter" if on_device else "host_placement",
+        )
