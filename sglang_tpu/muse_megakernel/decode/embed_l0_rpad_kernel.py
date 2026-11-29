@@ -550,9 +550,6 @@ def _embed_l0_rpad_chip_sharded_kernel(
     chip = me >> jnp.int32(1)
 
     _signal_barrier(me, world_size)
-    # Prestart L0 W_qkv and W_gate DMAs so they hide completely behind embed + RS + norms + AG!
-    pltpu.make_async_copy(w_qkv_hbm, w_qkv_buf, w_qkv_sem.at[0]).start()
-    pltpu.make_async_copy(w_gate_hbm, w_gate_buf, w_gate_sem.at[0]).start()
 
     def _scope1_embed(*s1_refs) -> None:
         (
@@ -574,6 +571,10 @@ def _embed_l0_rpad_chip_sharded_kernel(
             interpret_mode=interpret_mode,
         )
         _wait_barrier(world_size)
+        # Start L0 W_qkv and W_gate DMAs after vocab lookup so random-access row
+        # gathers suffer 0 HBM DMA contention while still hiding behind RS+Norms+AG.
+        pltpu.make_async_copy(w_qkv_hbm, w_qkv_buf, w_qkv_sem.at[0]).start()
+        pltpu.make_async_copy(w_gate_hbm, w_gate_buf, w_gate_sem.at[0]).start()
 
         use_half_s1 = (r_pair >= 16) or (r_pair == 8 and world_size == 16)
         if not use_half_s1:
@@ -635,12 +636,13 @@ def _embed_l0_rpad_chip_sharded_kernel(
             c_pre.start()
             c_pre.wait()
 
+            col_s1_blk = 1024 if (r_pair <= 16 and half_h_s1 % 1024 == 0) else 512
             if r_pair == 8:
                 for p in range(n_chips // 2):
                     r16 = pl.ds(16 * p, 16)
-                    for c0 in range(0, half_h_s1, 512):
-                        c_l = pl.ds(c0, 512)
-                        cs_s = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), 512)
+                    for c0 in range(0, half_h_s1, col_s1_blk):
+                        c_l = pl.ds(c0, col_s1_blk)
+                        cs_s = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), col_s1_blk)
                         blk16 = (
                             partial_emb_buf[r16, cs_s].astype(jnp.float32)
                             + attn_in_vmem[r16, c_l].astype(jnp.float32)
@@ -662,8 +664,8 @@ def _embed_l0_rpad_chip_sharded_kernel(
                     c_ici.append(op)
                 for op in c_ici:
                     op.wait()
-                for c0 in range(0, half_h_s1, 512):
-                    c_l = pl.ds(c0, 512)
+                for c0 in range(0, half_h_s1, col_s1_blk):
+                    c_l = pl.ds(c0, col_s1_blk)
                     tot_pair = emb_3d_buf[chip, :, c_l].astype(jnp.float32)
                     for slot in range(n_chips - 1):
                         tot_pair = tot_pair + ici_pair_recv[slot, :, c_l].astype(jnp.float32)
@@ -697,9 +699,9 @@ def _embed_l0_rpad_chip_sharded_kernel(
                     c_ici.append(op)
                 for op in c_ici:
                     op.wait()
-                for c0 in range(0, half_h_s1, 512):
-                    c_l = pl.ds(c0, 512)
-                    c_g = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), 512)
+                for c0 in range(0, half_h_s1, col_s1_blk):
+                    c_l = pl.ds(c0, col_s1_blk)
+                    c_g = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), col_s1_blk)
                     tot_pair = partial_emb_buf[pl.ds(chip_r0, r_pair), c_g].astype(jnp.float32)
                     for slot in range(n_chips - 1):
                         tot_pair = tot_pair + ici_pair_recv[slot, :, c_l].astype(jnp.float32)
@@ -714,7 +716,8 @@ def _embed_l0_rpad_chip_sharded_kernel(
                 device_id_type=pl.DeviceIdType.MESH,
             )
             c_d2d.start()
-            c_d2d.wait()
+            if r_pair > 32:
+                c_d2d.wait()
 
         if r_pair <= 32:
             col_blk = 1024 if (r_pair <= 16 and hidden % 1024 == 0) else 512
@@ -735,15 +738,20 @@ def _embed_l0_rpad_chip_sharded_kernel(
                 oth_h0_s1 = pl.multiple_of(other_side_s1 * half_h_s1, 128)
                 col_blk_h = 1024 if (r_pair <= 16 and half_h_s1 % 1024 == 0) else 512
                 sq0 = jnp.zeros((r_pair, 128), dtype=jnp.float32)
+                # Overlap local half unpack + sq0 accumulation under c_d2d.
                 for c0 in range(0, half_h_s1, col_blk_h):
                     c_l = pl.ds(c0, col_blk_h)
                     cs_s = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), col_blk_h)
-                    cs_o = pl.ds(pl.multiple_of(oth_h0_s1 + c0, 128), col_blk_h)
                     vs = my_pair_bf16[:, c_l].astype(jnp.float32)
-                    vo = mate_pair_bf16[:, c_l].astype(jnp.float32)
                     s_out_buf[:, cs_s] = vs
+                    sq0 = sq0 + _fold_cols_to_128(vs * vs)
+                c_d2d.wait()
+                for c0 in range(0, half_h_s1, col_blk_h):
+                    c_l = pl.ds(c0, col_blk_h)
+                    cs_o = pl.ds(pl.multiple_of(oth_h0_s1 + c0, 128), col_blk_h)
+                    vo = mate_pair_bf16[:, c_l].astype(jnp.float32)
                     s_out_buf[:, cs_o] = vo
-                    sq0 = sq0 + _fold_cols_to_128(vs * vs) + _fold_cols_to_128(vo * vo)
+                    sq0 = sq0 + _fold_cols_to_128(vo * vo)
             inv0 = lax.rsqrt(
                 jnp.sum(sq0, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
                 + jnp.float32(embed_eps)
@@ -760,8 +768,12 @@ def _embed_l0_rpad_chip_sharded_kernel(
                 jnp.sum(sq1, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
                 + jnp.float32(l0_eps)
             )
-            for c0 in range(0, hidden, col_blk):
-                c_sl = pl.ds(c0, col_blk)
+            # Scope-2 half-col AG only reads me's own side_h0:side_h0+half_h slice of attn_pair.
+            half_h_a = hidden // 2
+            side_a0 = pl.multiple_of((me & jnp.int32(1)) * half_h_a, 128)
+            col_blk_a = 1024 if (r_pair <= 16 and half_h_a % 1024 == 0) else 512
+            for c0 in range(0, half_h_a, col_blk_a):
+                c_sl = pl.ds(pl.multiple_of(side_a0 + c0, 128), col_blk_a)
                 st = s_out_buf[:, c_sl]
                 g0 = l0_gain_ref[0:1, c_sl]
                 a0 = (st * g0) * inv1 if l0_scale_input else (st * inv1) * g0
@@ -802,8 +814,8 @@ def _embed_l0_rpad_chip_sharded_kernel(
                     jnp.sum(sq1, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
                     + jnp.float32(l0_eps)
                 )
-                for c0 in range(0, hidden, 512):
-                    c_sl = pl.ds(c0, 512)
+                for c0 in range(0, half_h_s1, 512):
+                    c_sl = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), 512)
                     st = s_out_buf[rs, c_sl]
                     g0 = l0_gain_ref[0:1, c_sl]
                     a0 = (st * g0) * inv1 if l0_scale_input else (st * inv1) * g0
@@ -1076,8 +1088,6 @@ def _embed_l0_rpad_replicated_b16_kernel(
     mate = me ^ jnp.int32(1)
 
     _signal_barrier(me, world_size)
-    pltpu.make_async_copy(w_qkv_hbm, w_qkv_buf, w_qkv_sem.at[0]).start()
-    pltpu.make_async_copy(w_gate_hbm, w_gate_buf, w_gate_sem.at[0]).start()
 
     _lookup_local_vocab_rows_fast_16row(
         input_ids_smem,
@@ -1090,6 +1100,9 @@ def _embed_l0_rpad_replicated_b16_kernel(
         interpret_mode=interpret_mode,
     )
     _wait_barrier(world_size)
+    # Start L0 W_qkv and W_gate DMAs after vocab lookup to avoid HBM contention.
+    pltpu.make_async_copy(w_qkv_hbm, w_qkv_buf, w_qkv_sem.at[0]).start()
+    pltpu.make_async_copy(w_gate_hbm, w_gate_buf, w_gate_sem.at[0]).start()
 
     half_h = hidden // 2
     side = me & jnp.int32(1)
