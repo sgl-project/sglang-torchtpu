@@ -1664,7 +1664,9 @@ class RaidenKVReceiver(CommonKVReceiver):
             return
         self.kv_mgr.register_decode_request(
             self.bootstrap_room,
-            [int(x) for x in kv_indices],
+            kv_indices.tolist()
+            if hasattr(kv_indices, "tolist")
+            else [int(x) for x in kv_indices],
             self.kv_mgr._swa_blocks_from_state_indices(state_indices),
             aux_index,
             self.bootstrap_infos,

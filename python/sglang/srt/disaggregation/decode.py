@@ -1574,6 +1574,60 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             decode_req.kv_receiver, decode_req.req.build_rebootstrap_payload()
         )
 
+    def can_preallocate_unheld(
+        self,
+        post_req_avail: int,
+        full_budget: Tuple[int, int],
+        swa_budget: Tuple[int, int],
+    ) -> bool:
+        """Whether retrying preallocation after pop_and_process() can admit at
+        least one waiting request without touching KVFreeFence held pages."""
+        if (
+            post_req_avail <= 0
+            or not self.queue
+            or self.scheduler.enable_priority_scheduling
+            or self.scheduler.enable_hisparse
+            or get_disagg().disaggregation_decode_host_receive_threshold < 1
+            or get_disagg().disaggregation_decode_enable_radix_cache
+        ):
+            return False
+        meta_avail = self.req_to_metadata_buffer_idx_allocator.available_size()
+        if meta_avail <= 0:
+            return False
+        unheld_f, held_f = full_budget
+        unheld_s, held_s = swa_budget
+        if held_f == 0 and held_s == 0:
+            return True
+        ps = self.token_to_kv_pool_allocator.page_size
+        uses_swa = self._uses_swa_tail_prealloc()
+        max_admit = min(post_req_avail, meta_avail)
+        safe_any = False
+        for decode_req in self.queue.items():
+            if (
+                isinstance(decode_req.req.finished_reason, FINISH_ABORT)
+                or not decode_req.waiting_for_input
+            ):
+                continue
+            fill_len = pre_alloc_fill_len(decode_req.req)
+            need_f = ceil_align(fill_len, ps)
+            if uses_swa:
+                tail_len = next(iter(self._window_tails(fill_len).values()), fill_len)
+                need_s = ceil_align(min(fill_len, tail_len), ps)
+            else:
+                need_s = 0
+            if need_f <= unheld_f and need_s <= unheld_s:
+                unheld_f -= need_f
+                unheld_s -= need_s
+                safe_any = True
+                max_admit -= 1
+                if max_admit == 0:
+                    return True
+            elif need_f <= unheld_f + held_f and need_s <= unheld_s + held_s:
+                return False
+            else:
+                return safe_any
+        return safe_any
+
     def _update_handshake_waiters(
         self,
         rids_to_check: Optional[List[str]] = None,
@@ -1587,6 +1641,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # Receiver polling observes asynchronous failures while KV allocation
         # is blocked.
         if self.pp_size > 1:
+            items = list(self.queue.items())
             polls = poll_and_all_reduce_pp(
                 (req.rid for req in self.queue),
                 KVPoll.WaitingForInput,
@@ -1594,15 +1649,25 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 pp_bad_rids,
             )
         else:
+            raw_items = list(self.queue.items())
+            self._handshake_poll_step = (
+                getattr(self, "_handshake_poll_step", 0) + 1
+            ) & 15
+            if len(raw_items) <= 16 or self._handshake_poll_step == 0:
+                items = raw_items
+            else:
+                items = [d for d in raw_items if not d.waiting_for_input]
+            if not items:
+                return
             polls = poll_and_all_reduce(
-                [decode_req.kv_receiver for decode_req in self.queue.items()],
+                [decode_req.kv_receiver for decode_req in items],
                 self.gloo_group,
                 additional_groups=(
                     [attn_cp_cpu_group] if attn_cp_cpu_group is not None else None
                 ),
             )
 
-        for decode_req, poll in zip(self.queue.items(), polls):
+        for decode_req, poll in zip(items, polls):
             if poll is None:
                 continue
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
@@ -4295,6 +4360,36 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             )
 
 
+def _paged_unheld_and_held_tokens(alloc) -> Tuple[int, int]:
+    free_pages = getattr(alloc, "free_pages", None)
+    if free_pages is None:
+        return (alloc.available_size(), 0)
+    ps = alloc.page_size
+    unheld = (len(free_pages) + getattr(alloc, "num_staged_pages", 0)) * ps
+    held_pages = getattr(alloc, "held_pages", None)
+    held = held_pages.num_pages * ps if held_pages is not None else 0
+    return (unheld, held)
+
+
+def _unheld_and_held_tokens(
+    allocator: BaseTokenToKVPoolAllocator,
+) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+    full_alloc = getattr(allocator, "full_attn_allocator", None)
+    if full_alloc is not None:
+        full_b = _paged_unheld_and_held_tokens(full_alloc)
+        if getattr(allocator, "_swa_req_ring", False):
+            return full_b, (full_b[0], 0)
+        swa_alloc = getattr(allocator, "swa_attn_allocator", None)
+        swa_b = (
+            _paged_unheld_and_held_tokens(swa_alloc)
+            if swa_alloc is not None
+            else (full_b[0], 0)
+        )
+        return full_b, swa_b
+    full_b = _paged_unheld_and_held_tokens(allocator)
+    return full_b, (full_b[0], 0)
+
+
 class SchedulerDisaggregationDecodeMixin:
     @torch.no_grad()
     def event_loop_normal_disagg_decode(self: Scheduler):
@@ -4422,10 +4517,37 @@ class SchedulerDisaggregationDecodeMixin:
 
             # Process the last batch
             if self.last_batch:
+                pq = self.disagg_decode_prealloc_queue
+                retry_prealloc_watch = (
+                    prealloc_deferred
+                    and self.kv_free_fence is not None
+                    and batch is not None
+                    and not process_last_batch_early
+                    and not getattr(pq, "retracted_queue", ())
+                    and bool(getattr(pq, "queue", ()))
+                )
+                if retry_prealloc_watch:
+                    pre_req_avail = self.req_to_token_pool.available_size()
+                    pre_full_b, pre_swa_b = _unheld_and_held_tokens(
+                        self.token_to_kv_pool_allocator
+                    )
                 if not process_last_batch_early:
                     keep = 1 if batch is not None else 0
                     while len(self.result_queue) > keep:
                         pop_and_process()
+                if retry_prealloc_watch:
+                    post_req_avail = self.req_to_token_pool.available_size()
+                    post_full_b, post_swa_b = _unheld_and_held_tokens(
+                        self.token_to_kv_pool_allocator
+                    )
+                    if (
+                        post_req_avail > pre_req_avail
+                        or post_full_b[0] > pre_full_b[0]
+                        or post_swa_b[0] > pre_swa_b[0]
+                    ) and self.disagg_decode_prealloc_queue.can_preallocate_unheld(
+                        post_req_avail, post_full_b, post_swa_b
+                    ):
+                        self._preallocate_new_requests()
             elif batch is None:
                 self.on_idle()
 

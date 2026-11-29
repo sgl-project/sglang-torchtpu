@@ -197,8 +197,14 @@ class _LeaderLink:
             size = int.from_bytes(self._recv_exact(4), "little")
             return self._recv_exact(size)
         except TimeoutError as e:
+            eff_timeout = timeout_s if use_timeout else self.default_timeout_s
+            detail = (
+                f"after {eff_timeout:.3f}s"
+                if eff_timeout is not None
+                else "at default timeout"
+            )
             raise RuntimeError(
-                f"Shared-memory exchange leader link timed out after {timeout_s:.3f}s"
+                f"Shared-memory exchange leader link timed out {detail}"
             ) from e
         finally:
             if use_timeout:
