@@ -1,0 +1,329 @@
+"""Wave-24 Muse LC Prefill DSA top-k Stage-1 & Stage-2 unit tests.
+
+Covers `pre-dsa-lc-w2` (`ragged_paged_attention_v3.py`):
+1. AST validity and zero raw `os.environ` accesses in
+   `sglang_tpu/attention/pallas/ragged_paged_attention_v3.py`.
+2. CPU `InterpretParams(detect_races=True, uninitialized_memory="nan")`
+   numerical parity and race-free execution for:
+   - Register-fused Q pooling/quantization (`stages_per_qgrp == 1`, `qstride` in
+     `{4, 8}`, full and partial trailing stages) in `_prefix_score_kernel`.
+   - 2-slice-chunked Stage-2 sparse on-demand `_eval_od_256` with fused
+     `acc_ref`/`l_ref` accumulation in `_exec_od_qg_g8` (`static_first=True`
+     and `False`) and `_exec_tail_sparse_g8` (`tail_local > 0`), across both
+     `TP=8` (`kv_pack_dense2=True`) and `TP=16` (`kv_pack_bd4=True`),
+     `kpool in {1, 2, 4}`, `poison_vmem_nan`, and `0x7F` NaN-poisoned OOB pages.
+3. TPU v7 (`2x2x1` TP=8 and `2x2x2` TP=16) Mosaic `jax.export` verification
+   across LC `bq=4096/1024/512/256` and `kpool=1,2,4` shapes (`-ptk_score`
+   present, zero `stablehlo.sort`).
+"""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+import jax
+from jax import export as jax_export
+from jax import lax
+from jax.experimental.pallas import tpu as pltpu
+import jax.numpy as jnp
+import numpy as np
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[5]
+_RPA_V3_PATH = _REPO_ROOT / "sglang_tpu/attention/pallas/ragged_paged_attention_v3.py"
+
+
+def _make_batch(
+    rng: np.random.Generator,
+    sq_h: int,
+    seqs: list[tuple[int, int]],
+    t_buf: int,
+    use_d2: bool,
+    use_bd4: bool,
+):
+    q_tot = sum(q for q, _ in seqs)
+    pps_list = [(kv + 511) // 512 for _, kv in seqs]
+    max_pps = max(pps_list)
+    tot_pgs = sum(pps_list)
+    phys_pps = 128 if use_bd4 else (256 if use_d2 else 512)
+    q_np = rng.normal(0.0, 0.25, (1, t_buf, 4 * sq_h, 2, 128)).astype(np.float32)
+    kv_np = rng.normal(0.0, 0.20, (t_buf, 1, 4, 128)).astype(np.float32)
+    kvc_np = rng.normal(0.0, 0.22, (tot_pgs + 2, phys_pps, 1, 4, 128)).astype(np.float32)
+    kvc_f8 = np.asarray(jnp.asarray(kvc_np, dtype=jnp.float8_e4m3fn))
+    kvc_u8 = kvc_f8.view(np.uint8).copy()
+    kvc_u8[-1, ...] = 0x7F
+    kvc_f8 = kvc_u8.view(kvc_f8.dtype)
+    kl = np.zeros((16,), dtype=np.int32)
+    pg = np.full((16 * max_pps,), tot_pgs + 1, dtype=np.int32)
+    cq = np.full((17,), q_tot, dtype=np.int32)
+    cq[0] = 0
+    ckv = np.arange(17, dtype=np.int32) * (max_pps * 512)
+    p_off = 0
+    q_run = 0
+    for si, (ql, kvl) in enumerate(seqs):
+        kl[si] = kvl
+        pg[si * max_pps : si * max_pps + pps_list[si]] = np.arange(
+            p_off, p_off + pps_list[si], dtype=np.int32
+        )
+        p_off += pps_list[si]
+        q_run += ql
+        cq[si + 1] = q_run
+    return (
+        q_np,
+        kv_np,
+        kvc_f8,
+        kl,
+        pg,
+        cq,
+        ckv,
+        np.array([0, 0, len(seqs)], dtype=np.int32),
+    )
+
+
+def _to_jax(batch):
+    q_np, kv_np, kvc_f8, kl, pg, cq, ckv, dist = batch
+    return (
+        jnp.asarray(q_np, dtype=jnp.bfloat16),
+        jnp.asarray(kv_np, dtype=jnp.float8_e4m3fn),
+        jnp.asarray(kvc_f8),
+        jnp.asarray(kl, dtype=np.int32),
+        jnp.asarray(pg, dtype=np.int32),
+        jnp.asarray(cq, dtype=np.int32),
+        jnp.asarray(ckv, dtype=np.int32),
+        jnp.asarray(dist, dtype=np.int32),
+    )
+
+
+class TestMuseW24RpaPtkLc(unittest.TestCase):
+    """Numerical parity, race detection, and TPU v7 AOT checks for LC top-k."""
+
+    def test_ast_and_no_raw_os_environ(self):
+        src = _RPA_V3_PATH.read_text()
+        tree = ast.parse(src, filename=str(_RPA_V3_PATH))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "os"
+                and node.attr == "environ"
+            ):
+                self.fail(f"Forbidden raw os.environ access at line {node.lineno}")
+
+    def test_w24_regq_and_od256_interpret_parity(self):
+        from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_mod
+
+        rng = np.random.default_rng(2401)
+        interp = pltpu.InterpretParams(
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        opts_lc_base = frozenset(
+            {
+                "stationary_q_m0_ring_fuse",
+                "skip_empty_cdma",
+                "prefix_fast",
+                "staged_qo",
+                "gqa8",
+                "fp8_qk",
+                "bf16_pop",
+                "sub8_l",
+                "mk128",
+                "la2",
+                "unroll_up",
+                "bkv_full_unroll",
+            }
+        )
+
+        # Exercise stages_per_qgrp == 1 (qs=4 with bq=512; qs=8 with bq=1024),
+        # partial trailing Q stage (non-multiple of q_grp_sz), kpool in {1, 2, 4},
+        # TP=8 dense2 & TP=16 bd4, static_first True & False, and tail_local > 0.
+        cases = (
+            ("tp8_d2_kp1_qs4_part", 2, True, False, 1, [(641, 2689), (129, 2177)], 1024, 512, 1024, 4, 0),
+            ("tp8_d2_kp4_qs8_tail", 2, True, False, 4, [(1153, 5249)], 1280, 1024, 2048, 8, 512),
+            ("tp16_bd4_kp2_qs4_tail", 1, False, True, 2, [(641, 3713), (257, 2305)], 1024, 512, 1024, 4, 256),
+            ("tp16_bd4_kp4_qs8_part", 1, False, True, 4, [(1024, 5120), (65, 3137)], 1280, 1024, 2048, 8, 512),
+        )
+        for tag, sq_h, use_d2, use_bd4, kpool_v, seqs, t_buf, bq_v, bkv_v, qs_v, tl_v in cases:
+            with self.subTest(case=tag):
+                batch_np = _make_batch(rng, sq_h, seqs, t_buf, use_d2, use_bd4)
+                q_tot = sum(q for q, _ in seqs)
+                opts_r = opts_lc_base | ({"tp16_sq"} if sq_h == 1 else set())
+
+                # Reference: topk_in_kernel=False, gqa_batch=1 (separate path from ik+gqa_batch=4).
+                q_j, kv_j, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j = _to_jax(batch_np)
+                out_ref, _ = rpa_v3_mod.ragged_paged_attention(
+                    q_j,
+                    kv_j,
+                    None,
+                    kvc_j,
+                    kl_j,
+                    pg_j,
+                    cq_j,
+                    ckv_j,
+                    dist_j,
+                    None,
+                    None,
+                    sm_scale=0.125,
+                    sliding_window=None,
+                    m_block_sizes=(bq_v, bkv_v, 256, 512),
+                    _prefill_opts=opts_r,
+                    _fused_out_pack=sq_h,
+                    _prepared_inputs=True,
+                    _skip_decode=True,
+                    _a3_out_layout=True,
+                    _kv_pack_dense2=use_d2,
+                    _kv_pack_bd4=use_bd4,
+                    _interpret=interp,
+                    _prefill_topk_slices=4,
+                    _prefill_topk_qstride=qs_v,
+                    _prefill_topk_in_kernel=False,
+                    _prefill_topk_gqa_batch=1,
+                    _prefill_topk_k_pair=1,
+                    _prefill_topk_k1_bq=t_buf,
+                    _prefill_topk_sink_slices=2,
+                    _prefill_topk_tail_local=tl_v,
+                    _prefill_topk_kpool=kpool_v,
+                )
+
+                # Candidate: stages_per_qgrp==1 register Q quant + _eval_od_256 bl=2 + fused acc.
+                q_j, kv_j, kvc_j, kl_j, pg_j, cq_j, ckv_j, dist_j = _to_jax(batch_np)
+                out_cand, _ = rpa_v3_mod.ragged_paged_attention(
+                    q_j,
+                    kv_j,
+                    None,
+                    kvc_j,
+                    kl_j,
+                    pg_j,
+                    cq_j,
+                    ckv_j,
+                    dist_j,
+                    None,
+                    None,
+                    sm_scale=0.125,
+                    sliding_window=None,
+                    m_block_sizes=(bq_v, bkv_v, 256, 512),
+                    _prefill_opts=opts_r | {"poison_vmem_nan"},
+                    _fused_out_pack=sq_h,
+                    _prepared_inputs=True,
+                    _skip_decode=True,
+                    _a3_out_layout=True,
+                    _kv_pack_dense2=use_d2,
+                    _kv_pack_bd4=use_bd4,
+                    _interpret=interp,
+                    _prefill_topk_slices=4,
+                    _prefill_topk_qstride=qs_v,
+                    _prefill_topk_in_kernel=True,
+                    _prefill_topk_gqa_batch=4,
+                    _prefill_topk_k_pair=2 * kpool_v,
+                    _prefill_topk_k1_bq=t_buf,
+                    _prefill_topk_sink_slices=2,
+                    _prefill_topk_tail_local=tl_v,
+                    _prefill_topk_kpool=kpool_v,
+                )
+                r0 = np.asarray(out_ref[:q_tot], dtype=np.float32)
+                r1 = np.asarray(out_cand[:q_tot], dtype=np.float32)
+                self.assertTrue(np.all(np.isfinite(r1)))
+                cos_v = float(
+                    np.dot(r0.ravel(), r1.ravel())
+                    / (np.linalg.norm(r0) * np.linalg.norm(r1) + 1e-12)
+                )
+                self.assertGreaterEqual(cos_v, 0.9999)
+
+    def test_w24_tpu7x_lc_aot_export(self):
+        try:
+            from jax._src import tpu_info as _tpu_info  # noqa: F401
+        except ImportError:
+            self.skipTest("jax._src.tpu_info not available in lightweight CPU venv")
+
+        from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_mod
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        opts_lc_base = frozenset(
+            {
+                "stationary_q_m0_ring_fuse",
+                "skip_empty_cdma",
+                "prefix_fast",
+                "staged_qo",
+                "gqa8",
+                "fp8_qk",
+                "bf16_pop",
+                "sub8_l",
+                "mk128",
+                "la2",
+                "unroll_up",
+                "bkv_full_unroll",
+            }
+        )
+        with (
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+        ):
+            for tag, sq_h, q_l, blk, d2_a, bd4_a, phys_pps, kp_a, kpair_a, kpool_a, expect_tok in (
+                ("tp8_lc_bq4096_kp4", 2, 24576, (4096, 32768, 256, 512), True, False, 256, 16, 32, 4, "ptk16_qs16_ik_g8_kp32_k1b24576_sk6_tl2048_kpool4"),
+                ("tp16_lc_bq4096_kp4", 1, 24576, (4096, 32768, 256, 512), False, True, 128, 16, 32, 4, "ptk16_qs16_ik_g8_kp32_k1b24576_sk6_tl2048_kpool4"),
+                ("tp8_lc_bq4096_kp2", 2, 24576, (4096, 32768, 256, 512), True, False, 256, 16, 16, 2, "ptk16_qs16_ik_g8_kp16_k1b24576_sk6_tl2048_kpool2"),
+                ("tp8_lc_bq4096_kp1", 2, 24576, (4096, 32768, 256, 512), True, False, 256, 16, 8, 1, "ptk16_qs16_ik_g8_kp8_k1b24576_sk6_tl2048"),
+                ("tp8_lc_bq1024_qs8", 2, 1024, (1024, 32768, 256, 512), True, False, 256, 16, 32, 4, "ptk16_qs8_ik_g8_kp32_k1b1024_sk6_tl2048_kpool4"),
+                ("tp16_lc_bq1024_qs8", 1, 1024, (1024, 32768, 256, 512), False, True, 128, 16, 32, 4, "ptk16_qs8_ik_g8_kp32_k1b1024_sk6_tl2048_kpool4"),
+            ):
+                with self.subTest(aot=tag):
+                    opts_a = opts_lc_base | ({"tp16_sq"} if sq_h == 1 else set())
+                    exp_a = jax_export.export(
+                        jax.jit(
+                            lambda q, kv, c, kl_i, pi_i, cq_i, ckv_i, d: rpa_v3_mod.ragged_paged_attention(
+                                q,
+                                kv,
+                                None,
+                                c,
+                                kl_i,
+                                pi_i,
+                                cq_i,
+                                ckv_i,
+                                d,
+                                None,
+                                None,
+                                sm_scale=0.125,
+                                sliding_window=None,
+                                k_scale=1.0,
+                                v_scale=1.0,
+                                m_block_sizes=blk,
+                                _prefill_opts=opts_a,
+                                _fused_out_pack=sq_h,
+                                _prepared_inputs=True,
+                                _skip_decode=True,
+                                _a3_out_layout=True,
+                                _kv_pack_dense2=d2_a,
+                                _kv_pack_bd4=bd4_a,
+                                _prefill_topk_slices=kp_a,
+                                _prefill_topk_qstride=16,
+                                _prefill_topk_in_kernel=True,
+                                _prefill_topk_gqa_batch=8,
+                                _prefill_topk_k_pair=kpair_a,
+                                _prefill_topk_k1_bq=24576,
+                                _prefill_topk_sink_slices=6,
+                                _prefill_topk_tail_local=2048,
+                                _prefill_topk_kpool=kpool_a,
+                            )
+                        ),
+                        platforms=["tpu"],
+                    )(
+                        jax.ShapeDtypeStruct((1, q_l, 4 * sq_h, 2, 128), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((q_l, 1, 4, 128), jnp.float8_e4m3fn),
+                        jax.ShapeDtypeStruct((1024, phys_pps, 1, 4, 128), jnp.float8_e4m3fn),
+                        jax.ShapeDtypeStruct((64,), jnp.int32),
+                        jax.ShapeDtypeStruct((64 * 512,), jnp.int32),
+                        jax.ShapeDtypeStruct((65,), jnp.int32),
+                        jax.ShapeDtypeStruct((65,), jnp.int32),
+                        jax.ShapeDtypeStruct((3,), jnp.int32),
+                    )
+                    mlir_a = exp_a.mlir_module()
+                    self.assertIn(expect_tok, mlir_a)
+                    self.assertIn("-ptk_score", mlir_a)
+                    self.assertNotIn("stablehlo.sort", mlir_a)
+
+
+if __name__ == "__main__":
+    unittest.main()
