@@ -1444,6 +1444,19 @@ class RaidenKVSender(CommonKVSender):
                         preserve_reason=True,
                     )
                     self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+            # A pipeline stage's decode request may have outrun this sender:
+            # its handler found no room to move, so move it now.
+            self.kv_mgr.finish_bootstrap_if_decode_requested(self.bootstrap_room)
+
+    def poll_pp_consensus(self) -> KVPoll:
+        """PP0's poll of a pipeline prefill: the minimum status over all
+        stages. Every stage moves its room out of Bootstrapping when the
+        decode's request arrives (pool_transfer's PIPELINE_REQ handler, or
+        __init__); PP0 checks its own room again here, as poll() does, for a
+        request that came in while the room could not move yet."""
+        if self.conclude_state is None and not self.kv_mgr.is_dummy_cp_rank:
+            self.kv_mgr.finish_bootstrap_if_decode_requested(self.bootstrap_room)
+        return super().poll_pp_consensus()
 
     def init(self, num_kv_indices: int, aux_index: Optional[int] = None):
         super().init(num_kv_indices, aux_index)

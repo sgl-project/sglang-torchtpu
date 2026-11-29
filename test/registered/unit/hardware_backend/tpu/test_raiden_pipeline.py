@@ -149,6 +149,7 @@ def transfer(producer=False, pp_size=1, pp_rank=0, attn_tp_size=1, attn_tp_rank=
         failure_lock=threading.Lock(),
         failure_records={},
         update_status=Mock(),
+        finish_bootstrap_if_decode_requested=Mock(return_value=True),
         kv_args=SimpleNamespace(total_kv_head_num=8),
         local_ip="10.0.0.2",
         rank_port=31000,
@@ -685,6 +686,8 @@ class TestPipelineLifetimes(unittest.TestCase):
         pipe.client.register_request_blocks.assert_not_called()
         request = [MessageTag.PIPELINE_REQ, b"7", b"tcp://decode:31003"]
         pipe.on_message(request + [b'{"attn_tp_size": 8, "attn_tp_rank": 3}'])
+        # The request ends the stage's Bootstrapping (no poll() on a PP prefill).
+        pipe.manager.finish_bootstrap_if_decode_requested.assert_called_once_with(7)
         spans = pipe.client.register_request_blocks.call_args.kwargs["pool_spans"]
         self.assertEqual([len(entry.spans) for entry in spans], [16, 8])
         request[2] = b"tcp://decode:31000"
