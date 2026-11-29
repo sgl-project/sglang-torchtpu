@@ -987,7 +987,12 @@ def _stationary_q_v2_process(
             kv_u32 = _bkv_slice_u32(kv_u32_all, bkv_sem_idx, s_loc * 256, 256)
             _write_unpacked_kv_slice(slot_base_s + s_loc, kv_u32)
 
-    def _unpack_bkv_block(bkv_sem_idx, bkv_block_idx, slot_base_s, valid_keys):
+    def _unpack_bkv_block(
+        bkv_sem_idx, bkv_block_idx, slot_base_s, valid_keys, s_start_unpack=0
+    ):
+        has_lo_skip = not isinstance(s_start_unpack, int) or s_start_unpack > 0
+        s_full_end = valid_keys // 256
+        has_tail_part = (valid_keys & 255) != 0
         if kv_pack_bd4:
             kv_u32_all = (
                 None
@@ -996,25 +1001,61 @@ def _stationary_q_v2_process(
                 .at[bkv_sem_idx]
                 .reshape((bkv_sz // 4) * bkv_stride, 128)
             )
+            full_cond_bd4 = (
+                jnp.logical_and(valid_keys == bkv_sz, s_start_unpack == 0)
+                if has_lo_skip
+                else (valid_keys == bkv_sz)
+            )
 
-            @pl.when(valid_keys == bkv_sz)
+            @pl.when(full_cond_bd4)
             def _up_full_bd4():
                 _unpack_full_bkv_block(bkv_sem_idx, slot_base_s)
 
-            @pl.when(valid_keys < bkv_sz)
+            @pl.when(jnp.logical_not(full_cond_bd4))
             def _up_partial_bd4():
-                s_lim = cdiv(valid_keys, 256)
-                r_64 = lax.broadcasted_iota(jnp.int32, (64, 128), 0)
                 use_bd4_sq1_part = use_mk128 and use_k64 and sq_kv_heads == 1
-                is_lo_64 = (
-                    lax.broadcasted_iota(jnp.int32, (64, 128), 1) < 64
-                    if use_bd4_sq1_part
-                    else None
-                )
 
-                @pl.loop(0, s_lim, unroll=False)
-                def _up_one_bd4(s_loc):
-                    pair_u32 = _bkv_slice_u32(kv_u32_all, bkv_sem_idx, s_loc * 64, 64)
+                @pl.loop(s_start_unpack, s_full_end, unroll=False)
+                def _up_unm_bd4(s_loc):
+                    pair_u32 = _bkv_slice_u32(
+                        kv_u32_all, bkv_sem_idx, s_loc * 64, 64
+                    )
+                    lo = pair_u32 & jnp.uint32(0xFFFF)
+                    hi = pair_u32 >> jnp.uint32(16)
+                    even_128 = jnp.concatenate([lo, hi], axis=0)
+                    if use_bd4_sq1_part:
+                        _write_bd4_pair_sq1(2 * (slot_base_s + s_loc), even_128)
+                        return
+                    odd_128 = jnp.concatenate(
+                        [_roll64(lo), _roll64(hi)], axis=0
+                    )
+                    if use_mk128:
+                        _write_unpacked_kv_slice(
+                            2 * (slot_base_s + s_loc), even_128
+                        )
+                        _write_unpacked_kv_slice(
+                            2 * (slot_base_s + s_loc) + 1, odd_128
+                        )
+                    else:
+                        _write_unpacked_kv_slice(
+                            slot_base_s + s_loc,
+                            jnp.concatenate([even_128, odd_128], axis=0),
+                        )
+
+                @pl.when(
+                    jnp.logical_and(has_tail_part, s_full_end >= s_start_unpack)
+                )
+                def _up_tail_bd4():
+                    s_loc = s_full_end
+                    r_64 = lax.broadcasted_iota(jnp.int32, (64, 128), 0)
+                    is_lo_64 = (
+                        lax.broadcasted_iota(jnp.int32, (64, 128), 1) < 64
+                        if use_bd4_sq1_part
+                        else None
+                    )
+                    pair_u32 = _bkv_slice_u32(
+                        kv_u32_all, bkv_sem_idx, s_loc * 64, 64
+                    )
                     lo = pair_u32 & jnp.uint32(0xFFFF)
                     hi = pair_u32 >> jnp.uint32(16)
                     tok0 = s_loc * 256 + 4 * r_64
@@ -1029,13 +1070,19 @@ def _stationary_q_v2_process(
                         )
                         return
                     u0 = jnp.where(tok0 < valid_keys, lo, jnp.uint32(0))
-                    u1 = jnp.where((tok0 + 1) < valid_keys, _roll64(lo), jnp.uint32(0))
+                    u1 = jnp.where(
+                        (tok0 + 1) < valid_keys, _roll64(lo), jnp.uint32(0)
+                    )
                     u2 = jnp.where((tok0 + 2) < valid_keys, hi, jnp.uint32(0))
-                    u3 = jnp.where((tok0 + 3) < valid_keys, _roll64(hi), jnp.uint32(0))
+                    u3 = jnp.where(
+                        (tok0 + 3) < valid_keys, _roll64(hi), jnp.uint32(0)
+                    )
                     even_128 = jnp.concatenate([u0, u2], axis=0)
                     odd_128 = jnp.concatenate([u1, u3], axis=0)
                     if use_mk128:
-                        _write_unpacked_kv_slice(2 * (slot_base_s + s_loc), even_128)
+                        _write_unpacked_kv_slice(
+                            2 * (slot_base_s + s_loc), even_128
+                        )
                         _write_unpacked_kv_slice(
                             2 * (slot_base_s + s_loc) + 1, odd_128
                         )
@@ -1055,20 +1102,46 @@ def _stationary_q_v2_process(
                 .at[bkv_sem_idx]
                 .reshape((bkv_sz // 2) * bkv_stride, 128)
             )
+            full_cond_d2 = (
+                jnp.logical_and(valid_keys == bkv_sz, s_start_unpack == 0)
+                if has_lo_skip
+                else (valid_keys == bkv_sz)
+            )
 
-            @pl.when(valid_keys == bkv_sz)
+            @pl.when(full_cond_d2)
             def _up_full_d2():
                 _unpack_full_bkv_block(bkv_sem_idx, slot_base_s)
 
-            @pl.when(valid_keys < bkv_sz)
+            @pl.when(jnp.logical_not(full_cond_d2))
             def _up_partial_d2():
-                s_lim = cdiv(valid_keys, 256)
 
-                @pl.loop(0, s_lim, unroll=False)
-                def _up_one_d2(s_loc):
-                    pair_start = s_loc * 128
+                @pl.loop(s_start_unpack, s_full_end, unroll=False)
+                def _up_unm_d2(s_loc):
                     pair_u32 = _bkv_slice_u32(
-                        kv_u32_all, bkv_sem_idx, pair_start, 128
+                        kv_u32_all, bkv_sem_idx, s_loc * 128, 128
+                    )
+                    lo_u32 = pair_u32 & jnp.uint32(0xFFFF)
+                    hi_u32 = pair_u32 >> jnp.uint32(16)
+                    if use_mk128:
+                        _write_unpacked_kv_slice(
+                            2 * (slot_base_s + s_loc), lo_u32
+                        )
+                        _write_unpacked_kv_slice(
+                            2 * (slot_base_s + s_loc) + 1, hi_u32
+                        )
+                    else:
+                        _write_unpacked_kv_slice(
+                            slot_base_s + s_loc,
+                            jnp.concatenate([lo_u32, hi_u32], axis=0),
+                        )
+
+                @pl.when(
+                    jnp.logical_and(has_tail_part, s_full_end >= s_start_unpack)
+                )
+                def _up_tail_d2():
+                    s_loc = s_full_end
+                    pair_u32 = _bkv_slice_u32(
+                        kv_u32_all, bkv_sem_idx, s_loc * 128, 128
                     )
                     r_128 = lax.broadcasted_iota(jnp.int32, (128, 128), 0)
                     tok_even = s_loc * 256 + 2 * r_128
@@ -1090,8 +1163,10 @@ def _stationary_q_v2_process(
                             2 * (slot_base_s + s_loc) + 1, hi_u32
                         )
                     else:
-                        kv_u32 = jnp.concatenate([lo_u32, hi_u32], axis=0)
-                        _write_unpacked_kv_slice(slot_base_s + s_loc, kv_u32)
+                        _write_unpacked_kv_slice(
+                            slot_base_s + s_loc,
+                            jnp.concatenate([lo_u32, hi_u32], axis=0),
+                        )
 
             return
 
@@ -1102,12 +1177,17 @@ def _stationary_q_v2_process(
             .at[bkv_sem_idx]
             .reshape(bkv_sz * bkv_stride, 128)
         )
+        full_cond_512 = (
+            jnp.logical_and(valid_keys == bkv_sz, s_start_unpack == 0)
+            if has_lo_skip
+            else (valid_keys == bkv_sz)
+        )
 
-        @pl.when(valid_keys == bkv_sz)
+        @pl.when(full_cond_512)
         def _up_full():
             _unpack_full_bkv_block(bkv_sem_idx, slot_base_s)
 
-        @pl.when(valid_keys < bkv_sz)
+        @pl.when(jnp.logical_not(full_cond_512))
         def _up_partial():
             if use_mk128:
                 # Must unpack BOTH 128-row halves of every touched 256-key slice
@@ -1115,26 +1195,39 @@ def _stationary_q_v2_process(
                 # `s_hi = cdiv(valid_keys, 256)` full 256-key slices (`2 * s_hi` halves)
                 # and `0.0 * NaN = NaN` if the odd second half retains dirty VMEM bits
                 # from prior Unified decode kernels!
-                h_lim = 2 * cdiv(valid_keys, 256)
+                h_full_end = 2 * s_full_end
 
-                @pl.loop(0, h_lim, unroll=False)
-                def _up_one_mk(h_loc):
-                    bkv_start = h_loc * 128
+                @pl.loop(2 * s_start_unpack, h_full_end, unroll=False)
+                def _up_unm_mk(h_loc):
                     kv_u32_h = _bkv_slice_u32(
-                        kv_u32_all, bkv_sem_idx, bkv_start, 128
-                    )
-                    k_pos = bkv_start + lax.broadcasted_iota(
-                        jnp.int32, (128, 128), 0
-                    )
-                    kv_u32_h = jnp.where(
-                        k_pos < valid_keys, kv_u32_h, jnp.uint32(0)
+                        kv_u32_all, bkv_sem_idx, h_loc * 128, 128
                     )
                     _write_unpacked_kv_slice(2 * slot_base_s + h_loc, kv_u32_h)
+
+                @pl.when(
+                    jnp.logical_and(has_tail_part, s_full_end >= s_start_unpack)
+                )
+                def _up_tail_mk():
+                    r_128 = lax.broadcasted_iota(jnp.int32, (128, 128), 0)
+                    for sub_h in range(2):
+                        h_loc = h_full_end + sub_h
+                        bkv_start = h_loc * 128
+                        kv_u32_h = _bkv_slice_u32(
+                            kv_u32_all, bkv_sem_idx, bkv_start, 128
+                        )
+                        kv_u32_h = jnp.where(
+                            (bkv_start + r_128) < valid_keys,
+                            kv_u32_h,
+                            jnp.uint32(0),
+                        )
+                        _write_unpacked_kv_slice(
+                            2 * slot_base_s + h_loc, kv_u32_h
+                        )
 
                 return
             s_lim = cdiv(valid_keys, 256)
 
-            @pl.loop(0, s_lim, unroll=False)
+            @pl.loop(s_start_unpack, s_lim, unroll=False)
             def _up_one(s_loc):
                 bkv_start = s_loc * 256
                 kv_u32 = _bkv_slice_u32(kv_u32_all, bkv_sem_idx, bkv_start, 256)
@@ -1616,7 +1709,10 @@ def _stationary_q_v2_process(
                             acc_ref[g_sl, :, t_sl] + acc_1,
                         )
 
-                if n_slices <= 8 and topk_loader is None:
+                if (
+                    n_slices <= 8
+                    or (sq_kv_heads == 1 and ring_covers_all and n_slices <= 16)
+                ) and topk_loader is None:
                     for kv_h in range(sq_kv_heads):
                         for g_off in range(8):
                             _run_one_mk_head(kv_h, kv_h * 8 + g_off, None)
@@ -2059,6 +2155,41 @@ def _stationary_q_v2_process(
                 and sliding_window_chunk_skip
             ):
                 s_after8 = n_unm
+            elif (
+                sliding_window is None
+                and use_mk128
+                and sq_kv_heads == 1
+                and ring_covers_all
+            ):
+                n16 = rem_unm // 16
+
+                @pl.loop(0, n16, unroll=False)
+                def _unm16(i16):
+                    s_cur = s_unm_lo + i16 * 16
+                    _run_ring_chunk(
+                        s_cur,
+                        16,
+                        (base_kv_pos // 256 + s_cur) == global_first_s,
+                        ("none",) * 16,
+                        t_sl,
+                    )
+
+                s_after16 = n_unm + n16 * 16
+                has8 = (rem_unm & 8) != 0
+
+                @pl.when(has8)
+                def _unm8_rem():
+                    _run_ring_chunk(
+                        s_after16,
+                        8,
+                        (base_kv_pos // 256 + s_after16) == global_first_s,
+                        ("none",) * 8,
+                        t_sl,
+                    )
+
+                s_after8 = s_after16 + jnp.where(
+                    has8, jnp.int32(8), jnp.int32(0)
+                )
             else:
                 n8 = rem_unm // 8
 
@@ -3715,6 +3846,7 @@ def _stationary_q_v2_process(
                 and "gqa8" in prefill_opts
                 and not use_fp8_qk_dyn
                 and (bq_sz % 256 == 0)
+                and (tq_sz % 256 == 0)
                 and (not use_prefix_topk_inner or (prefix_q_grp_sz % 256 == 0))
                 and probe != "nocompute"
             )
@@ -4503,7 +4635,30 @@ def _stationary_q_v2_process(
                     effective_bkv_sz = jnp.clip(
                         effective_kv_len - processed_kv_len, 0, bkv_sz
                     )
-                    _unpack_bkv_block(bkv_sem_idx, bkv_idx, 0, effective_bkv_sz)
+                    if use_tail_g8_sparse:
+                        dlo_min_up = jnp.clip(
+                            (
+                                processed_q_len
+                                - prefix_topk_tail_local
+                                - processed_kv_len
+                            )
+                            // 256,
+                            0,
+                            num_s,
+                        )
+                        s_up_lo = jnp.where(
+                            jnp.logical_and(
+                                already_waited_t0,
+                                dlo_min_up >= (2 * prefix_topk_slices),
+                            ),
+                            dlo_min_up,
+                            jnp.int32(0),
+                        )
+                    else:
+                        s_up_lo = 0
+                    _unpack_bkv_block(
+                        bkv_sem_idx, bkv_idx, 0, effective_bkv_sz, s_up_lo
+                    )
 
                     def _exec_stream_tq(_tqi):
                         tq_start = _tqi * tq_sz
@@ -4819,8 +4974,12 @@ def _prefix_score_kernel(
             ]
 
         inv_kp_bf16 = jnp.bfloat16(1.0 / float(topk_kpool))
-        u_k_s = 4 if (num_s % 4) == 0 else 1
-        u_k_h = 4 if (num_h_per_bkv % 4) == 0 else 1
+        u_k_s = 8 if (num_s % 8) == 0 else (4 if (num_s % 4) == 0 else 1)
+        u_k_h = (
+            8
+            if (num_h_per_bkv % 8) == 0
+            else (4 if (num_h_per_bkv % 4) == 0 else 1)
+        )
         if kv_pack_bd4:
             kv_u32_all = (
                 None
