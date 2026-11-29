@@ -7478,12 +7478,12 @@ def _run_chip_sharded_post_fast_core(
         )
         op_pd2d.start()
 
-        if r_pair == 8 or (world_size == 8 and r_pair == 32):
-            # Wave-18/19 Zero-post_pair_full + op_pd2d overlap (TP=8 B=32/128, TP=16 B=64):
+        if r_pair == 8 or r_pair == 32:
+            # Wave-18/19/37 Zero-post_pair_full + op_pd2d overlap (TP=8 B=32/128, TP=16 B=64/256):
             # hides op_pd2d D2D underneath own_b_sq, skips post_pair_full write + 2x reads,
             # keeps VREG-cached chunks for r_pair==8 and spill-free own/oth passes for r_pair==32,
-            # keeps TP=8 B=64 (r_pair==16) on the spill-free balanced path, and preserves 0.0
-            # chipmate bit-exactness via commutative own_sq + oth_sq sums.
+            # keeps TP=8 B=64 / TP=16 B=128 (r_pair==16) on the spill-free balanced path, and
+            # preserves 0.0 chipmate bit-exactness via commutative own_sq + oth_sq sums.
             own_c0 = pl.multiple_of(side * half_h, 128)
             other_c0 = pl.multiple_of(other_side * half_h, 128)
             half_spans = _tile_spans(half_h, 1024 if r_pair == 8 else 512)
@@ -8121,21 +8121,22 @@ def _select_b2_qkv_d2d2_overlap(
 ):
     """Select half-K ``W_qkv`` overlap under ``op_d2d2`` -> ``(vmem_cols, bm, tn)``.
 
-    On ``TP=8 B=256`` (``world_size == 8`` and ``r_pair == 64``), overlaps the first half-K
-    (``side_k0 : side_k0 + H/2``) of ``W_qkv`` (`1024` cols) on the MXU underneath the ``2 MiB``
+    On ``TP=8 B in {128, 256}`` (``world_size == 8`` and ``r_pair in (32, 64)``), overlaps the
+    first half-K (``side_k0 : side_k0 + H/2``) of ``W_qkv`` (`1024` cols) on the MXU underneath
     ``op_d2d2`` (``next_in_vmem[:, side_k0:+H/2]`` is read-only while ``op_d2d2`` receives
     mate's disjoint ``other_k0`` half), staging ``f32`` partial accumulators into causally dead
-    ``post_pair_full.bitcast(f32)`` (``(32, H) f32`` = exact ``(256, H // 8)`` capacity with
-    ``bm = 128`` / ``n_sub = 4`` slices per strip, ``0`` extra VMEM). Smaller ``B <= 128``
-    and ``TP=16`` stay on the untouched ``_dot_fp8_scaled_to_ref`` path. Callers must pass a
-    non-aliased root ``post_pair_full`` ref (the ``is`` guards below do not inspect ``.at[]`` views).
+    ``post_pair_full.bitcast(f32)`` (``(r_pair // 2, H) f32`` = exact ``(rows, 1024)`` capacity
+    with ``bm = 64`` at ``r_pair == 32`` / ``bm = 128`` at ``r_pair == 64``, ``n_sub = 4``
+    slices per strip, ``0`` extra VMEM). ``B <= 64`` and ``TP=16`` stay on the untouched
+    ``_dot_fp8_scaled_to_ref`` path. Callers must pass a non-aliased root ``post_pair_full`` ref
+    (the ``is`` guards below do not inspect ``.at[]`` views).
     """
     import jax.numpy as jnp
 
     if (
         interpret_mode
         or world_size != 8
-        or r_pair != 64
+        or r_pair not in (32, 64)
         or hidden % 256 != 0
         or qkv_cols < 256
         or qkv_cols % 256 != 0
@@ -8143,7 +8144,7 @@ def _select_b2_qkv_d2d2_overlap(
         or w_qkv_buf.shape != (hidden, qkv_cols)
     ):
         return 0, 0, 0
-    bm = _pick_strip(rows, 128)
+    bm = _pick_strip(rows, 64 if r_pair == 32 else 128)
     tn = 256
     r_sub = r_pair // 2
     post_cap = hidden // world_size
