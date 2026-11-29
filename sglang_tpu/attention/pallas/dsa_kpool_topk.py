@@ -31,6 +31,8 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.attention.pallas.kpool_compress import (
     compress_and_store,
@@ -54,11 +56,12 @@ _AMAX_FLOOR = 1e-4
 # the mixed pass fails to compile; 32-page blocks keep it under 128 KB.
 _NUM_POOLS_PER_BLOCK = 1024
 _NUM_QUERIES_PER_BLOCK = (1, 128, 128)
-# Query rows per scoring chunk: the kernel's score buffer is rows x positions.
-_CHUNK_TOKENS = 2048
-# Row-chunk only when one pass's f32 score buffer would exceed this; an
-# unchunked 8k prefill at 10k context is ~84 MiB.
-_MAX_UNCHUNKED_SCORE_BYTES = 512 << 20
+# Query rows per scoring chunk: 1024 at <=8K and 512 at >=64K with
+# overlap_chunks=True overlaps TensorCore scoring with SparseCore top-k.
+_CHUNK_TOKENS = 1024
+# Row-chunk whenever one pass's f32 score buffer exceeds 16 MiB (e.g. 8K+
+# prefill), keeping smaller contexts unchunked.
+_MAX_UNCHUNKED_SCORE_BYTES = 16 << 20
 
 
 def _hadamard_matrix(n: int) -> np.ndarray:
@@ -72,6 +75,19 @@ def _hadamard_matrix(n: int) -> np.ndarray:
 def hadamard_rotate(x: jax.Array) -> jax.Array:
     """x @ H_d * d**-0.5 in f32, d = x.shape[-1] (a power of two)."""
     d = x.shape[-1]
+    if x.dtype == jnp.bfloat16:
+        # +-1 entries of H_d are exact in bfloat16, so 1-pass bf16->f32 MXU
+        # dot avoids multi-pass Precision.HIGHEST emulation without input loss.
+        h_bf16 = jnp.asarray(_hadamard_matrix(d), dtype=jnp.bfloat16)
+        return (
+            jax.lax.dot_general(
+                x,
+                h_bf16,
+                (((x.ndim - 1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            * (d**-0.5)
+        )
     h = jnp.asarray(_hadamard_matrix(d))
     return jnp.einsum(
         "...i,ij->...j",
@@ -79,6 +95,85 @@ def hadamard_rotate(x: jax.Array) -> jax.Array:
         h,
         precision=jax.lax.Precision.HIGHEST,
     ) * (d**-0.5)
+
+
+def _quantize_ue8m0_bitcast(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Fast exact UE8M0 quantization via IEEE-754 exponent bitcast (finite inputs)."""
+    xf = x.astype(jnp.float32)
+    amax = jnp.maximum(jnp.max(jnp.abs(xf), axis=-1, keepdims=True), _AMAX_FLOOR)
+    bits = jax.lax.bitcast_convert_type(amax, jnp.int32)
+    exp = (bits >> 23) - 135 + ((bits & 0x7FFFFF) > 0x600000).astype(jnp.int32)
+    exp = jnp.clip(exp, -126, 127)
+    inv_scale = jax.lax.bitcast_convert_type((127 - exp) << 23, jnp.float32)
+    scale = jax.lax.bitcast_convert_type((127 + exp) << 23, jnp.float32)
+    q = jnp.clip(xf * inv_scale, -_FP8_MAX, _FP8_MAX).astype(jnp.float8_e4m3fn)
+    scale_byte = (exp + 127).astype(jnp.uint8)
+    return q, scale, scale_byte
+
+
+def _hadamard_quantize_query_pallas(
+    query: jax.Array,
+    head_weights: jax.Array,
+    weight_scale: float,
+) -> tuple[jax.Array, jax.Array]:
+    """Fused BF16 MXU Hadamard + UE8M0 quantization + head-weight scaling."""
+    num_tokens, num_heads, head_dim = query.shape
+    total_rows = num_tokens * num_heads
+    block_rows = 1024
+    groups_per_block = block_rows // 128
+    q_2d = query.reshape(total_rows, head_dim)
+    hw_2d = head_weights.astype(jnp.float32).reshape(total_rows // 128, 128)
+    h_bf16 = jnp.asarray(_hadamard_matrix(head_dim), dtype=jnp.bfloat16)
+    inv_sqrt_d = float(head_dim**-0.5)
+    ws = float(weight_scale)
+
+    def _kern(x_ref, h_ref, hw_ref, q_out_ref, w_out_ref):
+        rot = (
+            jax.lax.dot_general(
+                x_ref[...],
+                h_ref[...],
+                (((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            * inv_sqrt_d
+        )
+        xf = rot.astype(jnp.bfloat16).astype(jnp.float32)
+        amax = jnp.maximum(jnp.max(jnp.abs(xf), axis=-1, keepdims=True), _AMAX_FLOOR)
+        bits = jax.lax.bitcast_convert_type(amax, jnp.int32)
+        exp = (bits >> 23) - 135 + ((bits & 0x7FFFFF) > 0x600000).astype(jnp.int32)
+        exp = jnp.clip(exp, -126, 127)
+        inv_scale = jax.lax.bitcast_convert_type((127 - exp) << 23, jnp.float32)
+        scale = jax.lax.bitcast_convert_type((127 + exp) << 23, jnp.float32)
+        q_out_ref[...] = jnp.clip(xf * inv_scale, -_FP8_MAX, _FP8_MAX).astype(
+            jnp.float8_e4m3fn
+        )
+        sc_vec = jnp.broadcast_to(scale, (block_rows, 128))[:, 0]
+        w_out_ref[...] = hw_ref[...] * sc_vec.reshape(groups_per_block, 128) * ws
+
+    q_fp8, w_out = pl.pallas_call(
+        _kern,
+        out_shape=(
+            jax.ShapeDtypeStruct((total_rows, head_dim), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((total_rows // 128, 128), jnp.float32),
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(total_rows // block_rows,),
+            in_specs=[
+                pl.BlockSpec((block_rows, head_dim), lambda i: (i, 0)),
+                pl.BlockSpec((head_dim, head_dim), lambda i: (0, 0)),
+                pl.BlockSpec((groups_per_block, 128), lambda i: (i, 0)),
+            ],
+            out_specs=[
+                pl.BlockSpec((block_rows, head_dim), lambda i: (i, 0)),
+                pl.BlockSpec((groups_per_block, 128), lambda i: (i, 0)),
+            ],
+        ),
+        name="kpool_hadamard_quant_q",
+    )(q_2d, h_bf16, hw_2d)
+    return q_fp8.reshape(num_tokens, num_heads, head_dim), w_out.reshape(
+        num_tokens, num_heads
+    )
 
 
 def quantize_ue8m0(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -310,7 +405,70 @@ def _round_bf16(x: jax.Array) -> jax.Array:
     return jax.lax.reduce_precision(x, exponent_bits=8, mantissa_bits=7)
 
 
-def store_pooled_keys(
+def _pool_records_fast(compressed: jax.Array, record_bytes: int) -> jax.Array:
+    """Fast UE8M0 pool record packing via bitcast exponent manipulation."""
+    k_fp8, _, k_scale_byte = _quantize_ue8m0_bitcast(compressed)
+    key_bytes = jax.lax.bitcast_convert_type(k_fp8, jnp.uint8)
+    head_dim = key_bytes.shape[-1]
+    key_lanes = _align(head_dim, _LANE_BYTES)
+    key_bytes = jnp.pad(key_bytes, ((0, 0), (0, key_lanes - head_dim)))
+    records = jnp.concatenate([key_bytes, k_scale_byte], axis=-1)
+    return jnp.pad(records, ((0, 0), (0, record_bytes - records.shape[-1])))
+
+
+def _scatter_whole_quads(
+    pooled_cache: jax.Array,  # u8[num_pages, quads_per_page, 4, record_bytes]
+    records: jax.Array,  # u8[num_tokens, record_bytes]
+    p_page: jax.Array,  # i32[num_tokens]; out-of-range when not closing
+    record: jax.Array,  # i32[num_tokens]
+    closing: jax.Array,  # bool[num_tokens]
+    *,
+    kpool: int,
+) -> jax.Array:
+    """Write closed pool records one whole 4-slot quad row at a time (no full-pool copy)."""
+    num_tokens = records.shape[0]
+    num_pages = pooled_cache.shape[0]
+    quad = record // _TOKENS_PER_ROW
+    col = record % _TOKENS_PER_ROW
+    rows_q = pooled_cache[jnp.minimum(p_page, num_pages - 1), quad]
+    max_off = min(num_tokens - 1, _TOKENS_PER_ROW * kpool - 1)
+    if max_off <= 0:
+        w_page = jnp.where(closing, p_page, num_pages)
+        rows_q = rows_q.at[jnp.arange(num_tokens), col].set(records)
+        return pooled_cache.at[w_page, quad].set(rows_q, mode="drop", unique_indices=True)
+
+    p_p = jnp.pad(p_page, (max_off, max_off), mode="edge")
+    q_p = jnp.pad(quad, (max_off, max_off), mode="edge")
+    c_p = jnp.pad(col, (max_off, max_off), mode="edge")
+    r_p = jnp.pad(records, ((max_off, max_off), (0, 0)), mode="edge")
+    v_p = jnp.pad(closing, (max_off, max_off), mode="constant", constant_values=False)
+
+    def sh(xp, delta):
+        return xp[max_off + delta : max_off + delta + num_tokens]
+
+    new_cols = []
+    for j in range(_TOKENS_PER_ROW):
+        slot_j = rows_q[:, j]
+        for d_off in range(-max_off, max_off + 1):
+            lands = (
+                sh(v_p, d_off)
+                & (sh(p_p, d_off) == p_page)
+                & (sh(q_p, d_off) == quad)
+                & (sh(c_p, d_off) == j)
+            )
+            slot_j = jnp.where(lands[:, None], sh(r_p, d_off), slot_j)
+        new_cols.append(slot_j)
+    rows_q = jnp.stack(new_cols, axis=1)
+    prior_same = jnp.zeros((num_tokens,), dtype=jnp.bool_)
+    for d_off in range(1, max_off + 1):
+        prior_same = prior_same | (
+            sh(v_p, -d_off) & (sh(p_p, -d_off) == p_page) & (sh(q_p, -d_off) == quad)
+        )
+    w_page = jnp.where(closing & ~prior_same, p_page, num_pages)
+    return pooled_cache.at[w_page, quad].set(rows_q, mode="drop", unique_indices=True)
+
+
+def _store_pooled_keys_with_rows(
     key: jax.Array,  # bf16[num_tokens, d]; k_norm(wk(x)), not rotated
     gate: jax.Array,  # bf16[num_tokens, d]; compress_gate(x)
     ape: jax.Array,  # f32[kpool, d]
@@ -325,13 +483,8 @@ def store_pooled_keys(
     max_query_length: int | None = None,
     raw_page_base: jax.Array | None = None,  # i32[max_num_seqs]; raw ring only
     raw_ring_pages_cnt: int = 0,
-) -> tuple[jax.Array, jax.Array]:
-    """Store this step's raw key | gate records and compress the pools it
-    closes; return ``(raw_cache, pooled_cache)``.
-
-    The store half of ``kpool_indexer_step``: any other writer of these caches
-    must call it to leave the indexer step's bytes.
-    """
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Store raw keys and compress closed pools, also returning ``(pos, valid)``."""
     num_tokens, d = key.shape
     num_raw, page_size, _ = raw_cache.shape
     num_pages = pooled_cache.shape[0]
@@ -401,16 +554,7 @@ def store_pooled_keys(
             raw_ring_pages_cnt=raw_ring_pages_cnt,
         )
     else:
-        # Logged at trace time, once per compiled shape.
-        logger.warning(
-            "kpool indexer: kpool=%d, head_dim=%d, page_size=%d, raw dtype=%s has "
-            "no fused pooling kernel; using the generic scatter, which can copy "
-            "the whole pooled cache per step.",
-            kpool,
-            d,
-            page_size,
-            raw_cache.dtype,
-        )
+        # Whole-quad update keeps native cache layout without full-pool copies.
         closing = valid & (pos % kpool == kpool - 1)
         first = pos - (kpool - 1)
         member = first[:, None] + jnp.arange(kpool, dtype=jnp.int32)[None, :]
@@ -421,14 +565,58 @@ def store_pooled_keys(
             **raw_loc,
         )
         rows = raw_cache[jnp.minimum(m_page, num_raw - 1), m_slot]  # [T, kpool, 2d]
-        pooled = compress_pools(rows[..., :d], rows[..., d:], ape)
-        records = _pool_records(pooled, record_bytes)
+        score = rows[..., d:].astype(jnp.float32) + ape.astype(jnp.float32)
+        weight = jax.nn.softmax(score, axis=-2)
+        pooled_bf16 = jnp.sum(
+            weight * rows[..., :d].astype(jnp.float32), axis=-2
+        ).astype(jnp.bfloat16)
+        records = _pool_records_fast(hadamard_rotate(pooled_bf16), record_bytes)
         p_page, p_slot = _page_slot(req, jnp.maximum(first, 0), valid=closing, **loc)
         record = p_slot // kpool
-        pooled_cache = pooled_cache.at[
-            p_page, record // tokens_per_row, record % tokens_per_row
-        ].set(records, mode="drop")
+        pooled_cache = _scatter_whole_quads(
+            pooled_cache, records, p_page, record, closing, kpool=kpool
+        )
 
+    return raw_cache, pooled_cache, pos, valid
+
+
+def store_pooled_keys(
+    key: jax.Array,  # bf16[num_tokens, d]; k_norm(wk(x)), not rotated
+    gate: jax.Array,  # bf16[num_tokens, d]; compress_gate(x)
+    ape: jax.Array,  # f32[kpool, d]
+    raw_cache: jax.Array,  # bf16[num_pages, page_size, 2 * d]: key | gate
+    pooled_cache: jax.Array,  # u8[num_pages, page_size // 4, 4, record_bytes]
+    kv_lens: jax.Array,  # i32[max_num_seqs]; already counts this step's tokens
+    page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
+    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
+    distribution: jax.Array,  # i32[3]; [2] is the number of real requests
+    *,
+    kpool: int,
+    max_query_length: int | None = None,
+    raw_page_base: jax.Array | None = None,  # i32[max_num_seqs]; raw ring only
+    raw_ring_pages_cnt: int = 0,
+) -> tuple[jax.Array, jax.Array]:
+    """Store this step's raw key | gate records and compress the pools it
+    closes; return ``(raw_cache, pooled_cache)``.
+
+    The store half of ``kpool_indexer_step``: any other writer of these caches
+    must call it to leave the indexer step's bytes.
+    """
+    raw_cache, pooled_cache, _, _ = _store_pooled_keys_with_rows(
+        key,
+        gate,
+        ape,
+        raw_cache,
+        pooled_cache,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        kpool=kpool,
+        max_query_length=max_query_length,
+        raw_page_base=raw_page_base,
+        raw_ring_pages_cnt=raw_ring_pages_cnt,
+    )
     return raw_cache, pooled_cache
 
 
@@ -474,7 +662,7 @@ def kpool_indexer_step(
     num_seqs = kv_lens.shape[0]
     if topk % kpool != 0:
         raise ValueError(f"topk ({topk}) must be a multiple of kpool ({kpool})")
-    raw_cache, pooled_cache = store_pooled_keys(
+    raw_cache, pooled_cache, pos, valid = _store_pooled_keys_with_rows(
         key,
         gate,
         ape,
@@ -489,7 +677,6 @@ def kpool_indexer_step(
         raw_page_base=raw_page_base,
         raw_ring_pages_cnt=raw_ring_pages_cnt,
     )
-    _, pos, valid = _token_rows(kv_lens, cu_q_lens, distribution, num_tokens)
 
     # 3. Score each query against its request's closed pools and keep the best
     # topk // kpool. The pooled cache is paged like the raw cache with
@@ -505,18 +692,28 @@ def kpool_indexer_step(
         ((0, 0), (0, pool_pages - pages_per_seq)),
     ).reshape(-1)
     # Upstream rotates the bf16 query (rotate_activation) before quantizing.
-    query = hadamard_rotate(query).astype(jnp.bfloat16)
-    q_fp8, q_scale, _ = quantize_ue8m0(query)
-    w = head_weights.astype(jnp.float32) * q_scale[..., 0] * weight_scale  # [T, H]
+    d = query.shape[-1]
+    if (
+        d == 128
+        and query.dtype == jnp.bfloat16
+        and (num_tokens * query.shape[1]) % 1024 == 0
+    ):
+        q_fp8, w = _hadamard_quantize_query_pallas(query, head_weights, weight_scale)
+    else:
+        query = hadamard_rotate(query).astype(jnp.bfloat16)
+        q_fp8, q_scale, _ = _quantize_ue8m0_bitcast(query)
+        w = head_weights.astype(jnp.float32) * q_scale[..., 0] * weight_scale  # [T, H]
     n_pick = topk // kpool
     # A token split window scores few rows; the kernel takes no row chunks
     # with a window.
+    chunk_len = 512 if pool_pages * pool_page_size >= 16384 else _CHUNK_TOKENS
     chunked = (
         not row_count
-        and num_tokens > _CHUNK_TOKENS
-        and num_tokens % _CHUNK_TOKENS == 0
+        and num_tokens > chunk_len
+        and num_tokens % chunk_len == 0
         and num_tokens * pool_pages * pool_page_size * 4 > _MAX_UNCHUNKED_SCORE_BYTES
     )
+    bq_prefill = 256 if (not row_count and num_tokens >= 256) or row_count >= 256 else 128
     # causal_offset = kpool - 1: a query at pos sees pools < (pos + 1) // kpool,
     # the ones closed at or before it.
     picked = streamindex_topk(
@@ -531,14 +728,14 @@ def kpool_indexer_step(
         compression_ratio=kpool,
         causal_offset=kpool - 1,
         num_kv_pages_per_block=(block_pages,) * 3,
-        num_queries_per_block=_NUM_QUERIES_PER_BLOCK,
+        num_queries_per_block=(1, bq_prefill, bq_prefill),
         decode_query_size=decode_query_size,
         enable_early_exit=False,
         kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
         # GLM-5.3-Flash only; the DeepSeek-V4.1 indexer keeps the prefetched table.
         page_table_in_hbm=tpu_envs.SGLANG_TPU_GLM_FLASH_PAGE_TABLE_HBM.get(),
-        chunk_tokens=_CHUNK_TOKENS if chunked else None,
-        overlap_chunks=False,
+        chunk_tokens=chunk_len if chunked else None,
+        overlap_chunks=chunked,
         **(
             dict(row_start=row_start.reshape(()), row_count=row_count)
             if row_count

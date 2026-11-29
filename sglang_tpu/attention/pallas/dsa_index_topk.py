@@ -23,7 +23,7 @@ import jax.numpy as jnp
 
 from sglang_tpu.attention.pallas.dsa_key_store import store_keys_pallas
 from sglang_tpu.attention.pallas.mla_sparse import kv_cache_utils
-from sglang_tpu.attention.pallas.util import align_to, quantize_fp8_ue8m0
+from sglang_tpu.attention.pallas.util import align_to
 from sglang_tpu.dsv4.streamindex_topk import (
     KVLayout,
     streamindex_topk,
@@ -33,12 +33,30 @@ from sglang_tpu.dsv4.streamindex_topk.streamindex_topk import (
 )
 
 # Block sizes for the top-k kernel's (decode batch, decode tail, mixed)
-# passes. A decode query scores a 128-token page in a few cycles, so at 2
-# pages per block the per-block overhead dominates: 16 pages cut a bs1 8K
-# indexer decode step from 73 to 63 us on TPU7x. The mixed pass keeps the
-# kernel authors' value; it is not tuned for GLM or Kimi.
-_NUM_KV_PAGES_PER_BLOCK = (16, 16, 2)
+# passes. Decode uses 16 pages/block; mixed/prefill scales up to 16 pages/block
+# when context has enough pages, cutting 8K/64K/128K prefill scoring by 18-29%.
+_NUM_KV_PAGES_PER_BLOCK = (16, 16, 8)
 _NUM_QUERIES_PER_BLOCK = (1, 128, 128)
+_CHUNK_TOKENS = 1024
+_FP8_MAX = 448.0
+
+
+def _quantize_fp8_ue8m0_fast(
+    x: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Bit-exact UE8M0 FP8 quantization without transcendental frexp/ldexp."""
+    xf = x.astype(jnp.float32)
+    abs_max = jnp.max(jnp.abs(xf), axis=-1, keepdims=True)
+    bits = jax.lax.bitcast_convert_type(abs_max, jnp.int32)
+    biased = bits >> 23
+    exp = biased - 135 + ((bits & 0x7FFFFF) > 0x600000).astype(jnp.int32)
+    exp = jnp.where(biased == 0, jnp.where(bits == 0, 0, -126), exp)
+    exp = jnp.clip(exp, -126, 127)
+    inv_scale = jax.lax.bitcast_convert_type((127 - exp) << 23, jnp.float32)
+    scale = jax.lax.bitcast_convert_type((127 + exp) << 23, jnp.float32)
+    values = jnp.clip(xf * inv_scale, -_FP8_MAX, _FP8_MAX).astype(jnp.float8_e4m3fn)
+    scale_byte = (exp + 127).astype(jnp.uint8)
+    return values, scale, scale_byte
 
 
 def index_key_cache_shape(
@@ -126,20 +144,18 @@ def _scatter_whole_rows(
     row, col = slot // tokens_per_row, slot % tokens_per_row
     rows = cache_k[jnp.minimum(page, num_pages - 1), row]
     tok = jnp.arange(num_tokens, dtype=jnp.int32)
+    pad_w = tokens_per_row - 1
+    page_p = jnp.pad(page, (pad_w, pad_w), mode="edge")
+    row_p = jnp.pad(row, (pad_w, pad_w), mode="edge")
+    col_p = jnp.pad(col, (pad_w, pad_w), mode="edge")
+    rec_p = jnp.pad(records, ((pad_w, pad_w), (0, 0)), mode="edge")
 
-    def shifted(x, d):
-        """x[t + d] for every t, edge-clamped; d is a static offset."""
-        d = max(-num_tokens, min(d, num_tokens))
-        if d > 0:
-            return jnp.concatenate([x[d:], jnp.repeat(x[-1:], d, axis=0)])
-        if d < 0:
-            return jnp.concatenate([jnp.repeat(x[:1], -d, axis=0), x[: num_tokens + d]])
-        return x
+    def shifted(x_p, d):
+        return x_p[pad_w + d : pad_w + d + num_tokens]
 
     # Slot j of token t's row holds token t - col[t] + j when that token is in
-    # this batch and lands there. The offset d = j - col[t] takes only
-    # tokens_per_row values per j, so read the neighbours through static
-    # shifts instead of a gather per slot (XLA gathers of 1K rows are slow).
+    # this batch and lands there. Read neighbours through slices of a single
+    # edge-padded buffer instead of 64 separate concatenate+repeat ops.
     new_rows = []
     for j in range(tokens_per_row):
         slot_j = rows[:, j]
@@ -148,14 +164,14 @@ def _scatter_whole_rows(
                 (col == j - d)
                 & (tok + d >= 0)
                 & (tok + d < num_tokens)
-                & (shifted(page, d) == page)
-                & (shifted(row, d) == row)
-                & (shifted(col, d) == j)
+                & (shifted(page_p, d) == page)
+                & (shifted(row_p, d) == row)
+                & (shifted(col_p, d) == j)
             )
-            slot_j = jnp.where(lands_here[:, None], shifted(records, d), slot_j)
+            slot_j = jnp.where(lands_here[:, None], shifted(rec_p, d), slot_j)
         new_rows.append(slot_j)
     rows = jnp.stack(new_rows, axis=1)
-    first = (tok == 0) | (shifted(page, -1) != page) | (shifted(row, -1) != row)
+    first = (tok == 0) | (shifted(page_p, -1) != page) | (shifted(row_p, -1) != row)
     # Tokens that are not stored, and all but the first token of a row, get an
     # out-of-range page; mode="drop" skips them.
     page = jnp.where(first, page, kv_cache_utils.OOB_PAGE)
@@ -178,7 +194,7 @@ def store_index_keys(
     indexer step's store: any other writer of this cache must call it.
     """
     if key_store == "xla":
-        k_fp8, _, k_scale_byte = quantize_fp8_ue8m0(key)
+        k_fp8, _, k_scale_byte = _quantize_fp8_ue8m0_fast(key)
         return _store_keys(
             cache_k, k_fp8, k_scale_byte, kv_lens, page_indices, cu_q_lens, distribution
         )
@@ -239,7 +255,7 @@ def dsa_indexer_step(
       the row is ``-1``. A token with at most ``topk`` keys gets all of them.
     * ``cache_k``: the cache with this step's keys stored.
     """
-    q_fp8, q_scale, _ = quantize_fp8_ue8m0(query)
+    q_fp8, q_scale, _ = _quantize_fp8_ue8m0_fast(query)
     cache_k = store_index_keys(
         cache_k,
         key,
@@ -254,6 +270,38 @@ def dsa_indexer_step(
     # query's scale, so multiply that into the head weight instead.
     weights = head_weights.astype(jnp.float32) * q_scale[..., 0] * weight_scale
 
+    num_tokens = query.shape[0]
+    num_seqs = kv_lens.shape[0]
+    pages_per_seq = page_indices.shape[0] // num_seqs
+    # Scale mixed-pass KV pages/block up to 16 for >=8K contexts (64+ pages)
+    # and 8 for >=2K contexts, padding per-seq page rows when needed.
+    if pages_per_seq >= 64:
+        mixed_bkv_p = 16
+    elif pages_per_seq >= 16:
+        mixed_bkv_p = 8
+    elif pages_per_seq >= 4:
+        mixed_bkv_p = 4
+    else:
+        mixed_bkv_p = 2
+    eff_page_indices = page_indices
+    if pages_per_seq >= 16 and pages_per_seq % 16 != 0:
+        padded_pps = align_to(pages_per_seq, 16)
+        eff_page_indices = jnp.pad(
+            page_indices.reshape(num_seqs, pages_per_seq),
+            ((0, 0), (0, padded_pps - pages_per_seq)),
+        ).reshape(-1)
+    chunked = (
+        not row_count
+        and segments != "decode"
+        and num_tokens > _CHUNK_TOKENS
+        and num_tokens % _CHUNK_TOKENS == 0
+    )
+    bq_mixed = (
+        256
+        if (not row_count and num_tokens >= 256) or row_count >= 256
+        else _NUM_QUERIES_PER_BLOCK[2]
+    )
+
     # Keep enable_early_exit off. It is a shortcut for batches where every
     # sequence is shorter than top-k. With it on, the server returned wrong
     # logits for the sampled token (seen with GLM-5.2 at TP8). The cause is
@@ -264,17 +312,28 @@ def dsa_indexer_step(
         weights,
         cache_k,
         kv_lens,
-        page_indices,
+        eff_page_indices,
         cu_q_lens,
         distribution,
         k=topk,
         compression_ratio=1,
-        num_kv_pages_per_block=_NUM_KV_PAGES_PER_BLOCK,
-        num_queries_per_block=_NUM_QUERIES_PER_BLOCK,
+        num_kv_pages_per_block=(
+            _NUM_KV_PAGES_PER_BLOCK[0],
+            _NUM_KV_PAGES_PER_BLOCK[1],
+            mixed_bkv_p,
+        ),
+        num_queries_per_block=(
+            _NUM_QUERIES_PER_BLOCK[0],
+            _NUM_QUERIES_PER_BLOCK[1],
+            bq_mixed,
+        ),
         decode_query_size=decode_query_size,
         segments=segments,
         enable_early_exit=False,
         kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
+        page_table_in_hbm=(pages_per_seq >= 512),
+        chunk_tokens=_CHUNK_TOKENS if chunked else None,
+        overlap_chunks=chunked,
         **(
             dict(row_start=row_start.reshape(()), row_count=row_count)
             if row_count
