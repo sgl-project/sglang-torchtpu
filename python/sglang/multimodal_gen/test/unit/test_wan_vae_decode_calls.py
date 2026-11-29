@@ -82,15 +82,18 @@ class TestWanVaeDecodeCalls(unittest.TestCase):
                     self.assertIs(vae._compiled_decoder["decoder"], vae.decoder)
                     self.assertNotIn("_compiled_decoder", dict(vae.named_modules()))
 
-    def test_compiled_calls_take_offset_zero_contiguous_frames(self):
+    def test_compiled_calls_take_offset_zero_contiguous_inputs(self):
         # torch_tpu guards input offsets and strides: a view of the latent
-        # would compile one graph per frame and per clip length.
+        # would compile one graph per frame and per clip length, and caches in
+        # the eager calls' frames-major layout a second graph.
         vae = _tiny_vae(True)
         seen = []
 
         def recording_compile(module, **kwargs):
             def compiled(x):
-                seen.append((x.storage_offset(), x.is_contiguous()))
+                caches = [c for c in wanvae.feat_cache.get() if torch.is_tensor(c)]
+                contiguous = all(c.is_contiguous() for c in caches)
+                seen.append((x.storage_offset(), x.is_contiguous(), contiguous))
                 return module(x)
 
             return compiled
@@ -108,7 +111,7 @@ class TestWanVaeDecodeCalls(unittest.TestCase):
                 self.assertTrue(torch.equal(actual, expected))
         # Calls 3 to 8 and 3 to 10 run compiled.
         self.assertEqual(len(seen), 6 + 8)
-        self.assertEqual(set(seen), {(0, True)})
+        self.assertEqual(set(seen), {(0, True, True)})
 
     def test_failed_compiled_call_decodes_eagerly_from_then_on(self):
         vae = _tiny_vae(True)

@@ -1919,6 +1919,13 @@ class AutoencoderKLWan(ParallelTiledVAE):
             }
         if entry["module"] is None:
             return decoder(x)
+        # Eager calls leave the slots after a temporal upsample frames-major, a
+        # layout a compiled call need not return; TPU backends guard on strides,
+        # so the compiled calls take contiguous caches.
+        caches = feat_cache.get()
+        for i, cached in enumerate(caches):
+            if isinstance(cached, torch.Tensor) and not cached.is_contiguous():
+                caches[i] = cached.contiguous()
         try:
             with traceable_decode_vars():
                 # The frame is a view of the whole latent, at an offset and with
