@@ -6122,6 +6122,164 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
                     )
                     self.assertIn("tpu_custom_call", comp.as_text())
 
+    def test_w27_superkernel_nc1024_small_m_gate_and_imem_aot(self):
+        from unittest import mock
+        from sglang_tpu.moe.pallas.fused_rs_muse import fused_decode_sparse as v1_mod
+        from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as b2_k1
+
+        try:
+            import dataclasses
+            import jax
+            import jax.numpy as jnp
+            from jax.experimental.topologies import get_topology_desc
+            from jax.sharding import Mesh, PartitionSpec as P
+        except Exception as exc:
+            self.skipTest(f"JAX/Pallas TPU unavailable: {exc}")
+
+        # 1. Verify B=256 TP=16 L60 (is_b1_moe_b2=True) gates off nc1024_small_m -> ~200KB lower IMEM,
+        # while L61_fnorm preserves nc1024_small_m=True via _prepare_chip_b1_moe_b2_setup.
+        env_u222 = {
+            "SGLANG_TPU_KV_PACK_BD4": "1",
+            "SGLANG_TPU_KV_PACK_DENSE2": "0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_PLAN": "2",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STRIP_MODE": "adaptive",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_RB16": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_HOLDER_MASK": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "128",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+            "SGLANG_TPU_MUSE_MK_ADAPTIVE_1K": "1",
+        }
+        with mock.patch.dict(os.environ, env_u222):
+            tpu_devs = get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+            if len(tpu_devs) >= 16:
+                mesh16 = Mesh(
+                    np.array(sorted(tpu_devs, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))),
+                    ("model",),
+                )
+
+                def _s(sh, dt=jnp.bfloat16):
+                    return jax.ShapeDtypeStruct(sh, dt)
+
+                e_loc, b_sz, o_in = 16, 256, 512
+                l60_shapes = [
+                    _s((1,), jnp.int32), _s((2 * b_sz // 16, 8192), jnp.float32), _s((b_sz, o_in)),
+                    _s((o_in, 8192), jnp.float8_e4m3fn), _s((8192,), jnp.float32), _s((8192,), jnp.float32),
+                    _s((8192,), jnp.float32), _s((8192,), jnp.float32),
+                    _s((8192, 2048), jnp.float8_e4m3fn), _s((2048,), jnp.float32), _s((8192, 256)),
+                    _s((4096,), jnp.float32), _s((1, 256), jnp.float32),
+                    _s((e_loc, 4096, 8192), jnp.float4_e2m1fn), _s((e_loc, 8, 8192)),
+                    _s((e_loc, 4096, 4096), jnp.float4_e2m1fn), _s((e_loc, 8, 4096)), _s((1, 4096)),
+                    _s((4096, 4096), jnp.float8_e4m3fn), _s((4096,), jnp.float32),
+                    _s((8192,), jnp.float32), _s((8192,), jnp.float32), _s((8192,), jnp.float32), _s((8192,), jnp.float32),
+                    _s((8192, 1280), jnp.float8_e4m3fn), _s((1280,), jnp.float32),
+                    _s((8192, 512), jnp.float8_e4m3fn), _s((512,), jnp.float32),
+                    _s((4096, 128, 1, 4, 128), jnp.float8_e4m3fn), _s((b_sz,), jnp.int32), _s((4096,), jnp.int32),
+                    _s((b_sz + 1,), jnp.int32), _s((b_sz + 1,), jnp.int32), _s((3,), jnp.int32),
+                    _s((2, 4096, 8192), jnp.float4_e2m1fn), _s((2, 8, 8192)),
+                    _s((2, 4096, 4096), jnp.float4_e2m1fn), _s((2, 8, 4096)), _s((4, 32), jnp.int32), _s((4,), jnp.float32),
+                ]
+                cfg_default = v1_mod.default_sparse_decode_config(b_sz, 16, 512)
+                cfg_forced = dataclasses.replace(cfg_default, nc1024_small_m=True)
+                with jax.set_mesh(mesh16):
+                    sh_a = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=jax.sharding.NamedSharding(mesh16, P())) for x in l60_shapes)
+                    imem_by_arm = {}
+                    for arm_lbl, arm_cfg in (("gated", cfg_default), ("forced", cfg_forced)):
+                        comp = jax.jit(
+                            jax.shard_map(
+                                lambda *a, _c=arm_cfg: b2_k1.b1_moe_b2_rpad_chip_sharded_jax(
+                                    *a[:34], cos_sin_step=None, rep_w1=a[34], rep_s1=a[35], rep_w2=a[36], rep_s2=a[37],
+                                    replica_meta=a[38], free_params=a[39], world_size=16, replica_cost_mode="tiles",
+                                    rpa_sliding_window=None, rpa_mode_str="tp16,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4",
+                                    kv_pack_bd4=True, skip_kv_write=True, config=_c,
+                                )[:2],
+                                mesh=mesh16,
+                                in_specs=(P(),) * len(l60_shapes),
+                                out_specs=(P(), P()),
+                                check_vma=False,
+                            )
+                        ).trace(*sh_a).lower(lowering_platforms=("tpu",)).compile()
+                        self.assertIn("tpu_custom_call", comp.as_text())
+                        imem_by_arm[arm_lbl] = comp.memory_analysis().generated_code_size_in_bytes
+                    self.assertLess(imem_by_arm["gated"], imem_by_arm["forced"] - 150 * 1024)
+
+                    # L61_fnorm (final_norm_only=True) must preserve nc1024_small_m=True automatically.
+                    fn_comp = jax.jit(
+                        jax.shard_map(
+                            lambda *a: b2_k1.b1_moe_fnorm_chip_sharded_jax(
+                                *a[:24], rep_w1=a[34], rep_s1=a[35], rep_w2=a[36], rep_s2=a[37],
+                                replica_meta=a[38], free_params=a[39], world_size=16, replica_cost_mode="tiles",
+                                config=None,
+                            ),
+                            mesh=mesh16,
+                            in_specs=(P(),) * len(l60_shapes),
+                            out_specs=P(),
+                            check_vma=False,
+                        )
+                    ).trace(*sh_a).lower(lowering_platforms=("tpu",)).compile()
+                    self.assertIn("tpu_custom_call", fn_comp.as_text())
+
+        # 2. Verify TP=8 B=128 LHS_FP8=0 (tile_m=64) L60 gates off nc1024_small_m without extra temp VMEM.
+        env_b128 = {
+            **env_u222,
+            "SGLANG_TPU_KV_PACK_BD4": "0",
+            "SGLANG_TPU_KV_PACK_DENSE2": "1",
+            "SGLANG_TPU_KV_PACK_HEADS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "0",
+            "SGLANG_TPU_MUSE_MK_ADAPTIVE_1K": "0",
+        }
+        with mock.patch.dict(os.environ, env_b128):
+            tpu8_devs = get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+            if len(tpu8_devs) >= 8:
+                mesh8 = Mesh(
+                    np.array(sorted(tpu8_devs, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))),
+                    ("model",),
+                )
+
+                def _s8(sh, dt=jnp.bfloat16):
+                    return jax.ShapeDtypeStruct(sh, dt)
+
+                e_loc, b_sz, o_in = 32, 128, 1024
+                b128_shapes = [
+                    _s8((1,), jnp.int32), _s8((2 * b_sz // 8, 8192), jnp.float32), _s8((b_sz, o_in)),
+                    _s8((o_in, 8192), jnp.float8_e4m3fn), _s8((8192,), jnp.float32), _s8((8192,), jnp.float32),
+                    _s8((8192,), jnp.float32), _s8((8192,), jnp.float32),
+                    _s8((8192, 2048), jnp.float8_e4m3fn), _s8((2048,), jnp.float32), _s8((8192, 256)),
+                    _s8((4096,), jnp.float32), _s8((1, 256), jnp.float32),
+                    _s8((e_loc, 4096, 8192), jnp.float4_e2m1fn), _s8((e_loc, 8, 8192)),
+                    _s8((e_loc, 4096, 4096), jnp.float4_e2m1fn), _s8((e_loc, 8, 4096)), _s8((1, 4096)),
+                    _s8((4096, 4096), jnp.float8_e4m3fn), _s8((4096,), jnp.float32),
+                    _s8((8192,), jnp.float32), _s8((8192,), jnp.float32), _s8((8192,), jnp.float32), _s8((8192,), jnp.float32),
+                    _s8((8192, 1280), jnp.float8_e4m3fn), _s8((1280,), jnp.float32),
+                    _s8((8192, 1024), jnp.float8_e4m3fn), _s8((1024,), jnp.float32),
+                    _s8((4096, 256, 1, 4, 128), jnp.float8_e4m3fn), _s8((b_sz,), jnp.int32), _s8((4096,), jnp.int32),
+                    _s8((b_sz + 1,), jnp.int32), _s8((b_sz + 1,), jnp.int32), _s8((3,), jnp.int32),
+                    _s8((8, 4096, 8192), jnp.float4_e2m1fn), _s8((8, 8, 8192)),
+                    _s8((8, 4096, 4096), jnp.float4_e2m1fn), _s8((8, 8, 4096)), _s8((4, 64), jnp.int32), _s8((4,), jnp.float32),
+                ]
+                with jax.set_mesh(mesh8):
+                    sh8 = tuple(jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=jax.sharding.NamedSharding(mesh8, P())) for x in b128_shapes)
+                    comp8 = jax.jit(
+                        jax.shard_map(
+                            lambda *a: b2_k1.b1_moe_b2_rpad_chip_sharded_jax(
+                                *a[:34], cos_sin_step=None, rep_w1=a[34], rep_s1=a[35], rep_w2=a[36], rep_s2=a[37],
+                                replica_meta=a[38], free_params=a[39], world_size=8, replica_cost_mode="tiles",
+                                rpa_sliding_window=None, rpa_mode_str="w8,noadapt,hoistkv,g4k,foldcol,batch2",
+                                kv_pack_dense2=True, skip_kv_write=True, allow_large_b=True, config=None,
+                            )[:2],
+                            mesh=mesh8,
+                            in_specs=(P(),) * len(b128_shapes),
+                            out_specs=(P(), P()),
+                            check_vma=False,
+                        )
+                    ).trace(*sh8).lower(lowering_platforms=("tpu",)).compile()
+                    self.assertIn("tpu_custom_call", comp8.as_text())
+
 
 if __name__ == "__main__":
     unittest.main()

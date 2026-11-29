@@ -2339,9 +2339,10 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     if cfg.nc1024_small_m is not None:
         allow_nc1024_m64 = bool(cfg.nc1024_small_m)
     else:
-        # Safe in B>=256 (tile_m>=64 with fori_loop unroll=2) and standalone/L61-without-B2.
-        # Gated off inside B1+MoE+B2(+RPA) superkernels (K2/L60) at B<=128 (tile_m<64) to avoid I-cache bloat.
-        allow_nc1024_m64 = (tile_m >= 64) or (not is_b1_moe_b2)
+        # Gate nc=1024 for m<=64 off inside B1+MoE+B2(+RPA) superkernels (K2/L60) to stay
+        # below TPU7x ~270 MB program IMEM/ICache and 63 MiB VMEM limits across B=128/256;
+        # keep active for standalone/L61-without-B2 (explicit nc1024_small_m=True).
+        allow_nc1024_m64 = not is_b1_moe_b2
     # Unrolling n_strips=4 across m=64 tiles (or extra strips on EP=16 BD4 / EP=8 B=128) bloats IMEM
     # and thrashes TPU7x I-cache; on EP=8 at B>=256 unroll m<=32 (4 strips), while preserving compact
     # (4 if tile_m < 64 else 2) unrolling for EP=8 B<=128 and all EP=16 shapes.
