@@ -2898,29 +2898,26 @@ def pallas_a1_chunk_1way(
                             kv_norm, cos_kv, sin_kv, lane, rope_mode=rope_mode
                         )
                         kv_f32 = kv_rot.astype(jnp.float32)
+                        kv_unit_sc = k_scale == 1.0 and v_scale == 1.0
+                        kv_scaled = (
+                            kv_f32
+                            if kv_unit_sc
+                            else kv_f32 * jnp.where(is_lo, inv_k_scale, inv_v_scale)
+                        )
                         if rpa_layout:
-                            k8 = jnp.clip(
-                                jnp.where(is_lo, kv_f32 * inv_k_scale, 0.0),
-                                -FP8_MAX,
-                                FP8_MAX,
-                            ).astype(jnp.float8_e4m3fn)
-                            v8 = jnp.clip(
-                                jnp.where(
-                                    is_lo,
-                                    pltpu.roll(kv_f32, shift=64, axis=1)
-                                    * inv_v_scale,
-                                    0.0,
-                                ),
-                                -FP8_MAX,
-                                FP8_MAX,
-                            ).astype(jnp.float8_e4m3fn)
-                            kv_words[m0:m1, :] = _f8_code_u32(k8) | (
-                                _f8_code_u32(v8) << 8
+                            kv_f8 = jnp.clip(kv_scaled, -FP8_MAX, FP8_MAX).astype(
+                                jnp.float8_e4m3fn
                             )
+                            kv_u32 = _f8_code_u32(kv_f8)
+                            zero_u32 = jnp.uint32(0)
+                            k_code = jnp.where(is_lo, kv_u32, zero_u32)
+                            v_code = jnp.where(
+                                is_lo, pltpu.roll(kv_u32, shift=64, axis=1), zero_u32
+                            )
+                            kv_words[m0:m1, :] = k_code | (v_code << 8)
                         else:
-                            kv_sc = jnp.where(is_lo, inv_k_scale, inv_v_scale)
                             kv_out_ref[0, m0:m1, 0:128] = jnp.clip(
-                                kv_f32 * kv_sc, -FP8_MAX, FP8_MAX
+                                kv_scaled, -FP8_MAX, FP8_MAX
                             ).astype(jnp.float8_e4m3fn)
 
         os_in_specs = [
@@ -6015,10 +6012,10 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     assert q_size <= 512 and c_k >= 128 and c_k % 128 == 0
 
     num_q_slices = q_size // 128
-    # Single-block c_k=2048 (32K LC, ns=8) and c_k=1536 (24K, ns=8) eliminate 151 MB
-    # weight reloads and extra inter-block barriers/ICI drains within 62 MiB VMEM.
+    # Multi-block t_blk=2048 (ns=8) covers c_k=2048 (32K LC) and c_k=4096 (64K LC) within
+    # 62 MiB VMEM, cutting entry barriers and 136 MiB weight reloads in half vs 1024.
     if (
-        c_k == 2048
+        c_k % 2048 == 0
         and q_size <= 512
         and h_kv_local == 1
         and tp_deg <= 16
@@ -6039,9 +6036,14 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         )
         num_q_slots = min(max_q_slots, tp_deg)
     num_blk = c_k // t_blk
-    tm_eff = next(t for t in (256, 128) if t_blk % t == 0)
+    tm_eff = (
+        128
+        if (t_blk == 512 or c_k >= 3072 or t_blk % 256 != 0)
+        else next(t for t in (256, 128) if t_blk % t == 0)
+    )
     tm_gate = next(t for t in (512, 256, 128) if t_blk % t == 0)
     local_slot = (tp_deg - 1) % num_q_slots
+    kv_unit_scale = k_scale == 1.0 and v_scale == 1.0
 
     # Per-core orthogonal torus peer schedules (SMEM-prefetched for 2D-grid native
     # BlockSpec pipelining, always placing self `me` strictly last at `idx == tp_deg - 1`).
@@ -6208,12 +6210,13 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
                 kv_norm = (
                     (acc_kv * inv_rms_kv).astype(jnp.bfloat16).astype(jnp.float32)
                 )
-                kv_rot = _rope_128_vreg(
+                kv_rot_f32 = _rope_128_vreg(
                     kv_norm, cos_kv, sin_kv, lane, rope_mode=rope_mode
-                )
-                kv_sc = jnp.where(is_lo, inv_k_scale, inv_v_scale)
+                ).astype(jnp.float32)
+                if not kv_unit_scale:
+                    kv_rot_f32 = kv_rot_f32 * jnp.where(is_lo, inv_k_scale, inv_v_scale)
                 kv_send_vmem[qslot, m0:m1, :] = jnp.clip(
-                    kv_rot.astype(jnp.float32) * kv_sc, -FP8_MAX, FP8_MAX
+                    kv_rot_f32, -FP8_MAX, FP8_MAX
                 ).astype(jnp.float8_e4m3fn)
             else:
                 k_pair = acc_kv[:, 0:128]
