@@ -3521,5 +3521,169 @@ class TestTpu1P1DWave35AllocatorAndSwaDeltaOpt(CustomTestCase):
         )
 
 
+class TestTpu1P1DWave36SwaFreeAndAllocatorOpt(CustomTestCase):
+    def test_tpu_allocator_free_and_free_segment_int64_and_free_group(self):
+        ps = 512
+        for debug_mode in (False, True):
+            alloc = TpuPagedTokenToKVPoolAllocator(
+                size=16 * ps,
+                page_size=ps,
+                dtype=torch.bfloat16,
+                device="cpu",
+                kvcache=None,
+                need_sort=False,
+            )
+            alloc.debug_mode = debug_mode
+            init_avail = alloc.available_size()
+
+            # Empty free / free_segment are safe no-ops.
+            alloc.free(torch.empty((0,), dtype=torch.int64))
+            alloc.free_segment(torch.empty((0,), dtype=torch.int64), start_pos=0)
+            self.assertEqual(alloc.available_size(), init_avail)
+
+            # int64 tokens + duplicate tokens within pages deduplicate cleanly on free().
+            toks = alloc.alloc(3 * ps)
+            dup_toks = torch.cat([toks, toks[:ps].flip(0)]).to(torch.int64)
+            alloc.free(dup_toks)
+            self.assertEqual(alloc.available_size(), init_avail)
+            self.assertEqual(alloc.free_pages.dtype, torch.int32)
+
+            # Deferred free_group_begin/free_group_end preserves int32 pool dtype.
+            toks2 = alloc.alloc(2 * ps)
+            alloc.free_group_begin()
+            alloc.free(toks2[:ps].to(torch.int64))
+            self.assertEqual(alloc.available_size(), init_avail - 2 * ps)
+            alloc.free(toks2[ps:].to(torch.int64))
+            alloc.free_group_end()
+            self.assertEqual(alloc.available_size(), init_avail)
+            self.assertEqual(alloc.free_pages.dtype, torch.int32)
+
+            # free_segment on int64 KV-row slice restores pages without full copy.
+            toks3 = alloc.alloc(4 * ps).to(torch.int64)
+            alloc.free_segment(toks3, start_pos=ps)
+            self.assertEqual(alloc.available_size(), init_avail)
+            self.assertEqual(alloc.free_pages.dtype, torch.int32)
+            with self.assertRaises(AssertionError):
+                alloc.free_segment(toks3, start_pos=1)
+
+    def test_swa_free_swa_free_full_and_invariant_warn_parity(self):
+        import sglang.srt.mem_cache.allocator.swa as swa_mod
+        from sglang.srt.environ import InvariantCheckLevel
+
+        ps = 512
+        num_pages = 16
+
+        def _make_swa():
+            fa = TpuPagedTokenToKVPoolAllocator(
+                size=num_pages * ps,
+                page_size=ps,
+                dtype=torch.bfloat16,
+                device="cpu",
+                kvcache=None,
+                need_sort=False,
+            )
+            sa = TpuPagedTokenToKVPoolAllocator(
+                size=num_pages * ps,
+                page_size=ps,
+                dtype=torch.bfloat16,
+                device="cpu",
+                kvcache=None,
+                need_sort=False,
+            )
+            m = torch.zeros(((num_pages + 1) * ps + 1,), dtype=torch.int64)
+            sw = SWATokenToKVPoolAllocator.__new__(SWATokenToKVPoolAllocator)
+            sw._size_full = num_pages * ps
+            sw._size_swa = num_pages * ps
+            sw.page_size = ps
+            sw.dtype = torch.bfloat16
+            sw.device = "cpu"
+            sw._kvcache = SimpleNamespace(
+                full_to_swa_index_mapping=m,
+                swa_req_ring_size=None,
+                translate_loc_from_full_to_swa=lambda idx: m[idx.long()],
+            )
+            sw._swa_req_ring = False
+            sw.full_attn_allocator = fa
+            sw.swa_attn_allocator = sa
+            sw.full_to_swa_index_mapping = m
+            sw.draft_swa_sidecar = None
+            sw.kv_free_fence = None
+            sw.free_group = None
+            sw.swa_free_group = []
+            sw.swa_page_ids_group = []
+            return sw
+
+        sw = _make_swa()
+        with (
+            patch.object(swa_mod, "_is_tpu", True),
+            patch.object(
+                swa_mod,
+                "TpuPagedTokenToKVPoolAllocator",
+                TpuPagedTokenToKVPoolAllocator,
+                create=True,
+            ),
+        ):
+            pr = torch.tensor([0], dtype=torch.int64)
+            sq = torch.tensor([6 * ps], dtype=torch.int64)
+            ll = torch.tensor([-1], dtype=torch.int64)
+            out = sw.alloc_extend_swa_tail(
+                pr, pr, sq, sq, ll, 6 * ps, 2 * ps, return_host=True
+            )
+            self.assertEqual(sw.full_available_size(), (num_pages - 6) * ps)
+            self.assertEqual(sw.swa_available_size(), (num_pages - 2) * ps)
+
+            # Freeing unmapped non-tail portion via free_swa is an early no-op for SWA pool.
+            v_before = getattr(sw.full_to_swa_index_mapping, "_tpu_swa_map_version", 0)
+            sw.free_swa(out[: 2 * ps])
+            self.assertGreater(
+                getattr(sw.full_to_swa_index_mapping, "_tpu_swa_map_version", 0), v_before
+            )
+            self.assertEqual(sw.swa_available_size(), (num_pages - 2) * ps)
+
+            # With STRICT invariants enabled, free_full catches live SWA peers on CPU mapping.
+            import sglang.srt.utils.invariants as inv_mod
+
+            with (
+                patch.object(
+                    swa_mod, "resolve_level", return_value=InvariantCheckLevel.STRICT
+                ),
+                patch.object(
+                    inv_mod, "resolve_level", return_value=InvariantCheckLevel.STRICT
+                ),
+                patch.object(torch, "_assert_async") as assert_mock,
+            ):
+                sw.free_full(out[-2 * ps :].clone())
+                # out[-2*ps:] still has SWA peers mapped -> ok tensor is False!
+                assert_mock.assert_called_once()
+                ok_all_arg = assert_mock.call_args[0][0]
+                self.assertFalse(bool(ok_all_arg))
+
+            # Clean sequence with OFF invariants: free_swa then free_full restores full+SWA pools.
+            sw2 = _make_swa()
+            out2 = sw2.alloc_extend_swa_tail(
+                pr, pr, sq, sq, ll, 6 * ps, 2 * ps, return_host=True
+            )
+            with patch.object(
+                swa_mod, "resolve_level", return_value=InvariantCheckLevel.OFF
+            ):
+                sw2.free_swa(out2)
+                sw2.free_full(out2)
+            self.assertEqual(sw2.full_available_size(), num_pages * ps)
+            self.assertEqual(sw2.swa_available_size(), num_pages * ps)
+            self.assertTrue(torch.all(sw2.full_to_swa_index_mapping[out2.long()] == 0))
+
+            # free_swa_segment + free_full_segment restore full+SWA pools cleanly.
+            out3 = sw2.alloc_extend_swa_tail(
+                pr, pr, sq, sq, ll, 6 * ps, 2 * ps, return_host=True
+            )
+            with patch.object(
+                swa_mod, "resolve_level", return_value=InvariantCheckLevel.OFF
+            ):
+                sw2.free_swa_segment(out3[-2 * ps :], start_pos=0)
+                sw2.free_full_segment(out3, start_pos=0)
+            self.assertEqual(sw2.full_available_size(), num_pages * ps)
+            self.assertEqual(sw2.swa_available_size(), num_pages * ps)
+
+
 if __name__ == "__main__":
     unittest.main()

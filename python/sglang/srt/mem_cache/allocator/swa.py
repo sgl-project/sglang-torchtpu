@@ -11,10 +11,11 @@ from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.utils import get_num_new_pages
+from sglang.srt.environ import InvariantCheckLevel
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_npu, is_tpu
 from sglang.srt.utils.device import async_h2d
-from sglang.srt.utils.invariants import Bucket, Invariant, IsTrue, expect
+from sglang.srt.utils.invariants import Bucket, Invariant, IsTrue, expect, resolve_level
 
 logger = logging.getLogger(__name__)
 
@@ -845,11 +846,22 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             # produces a variable output shape and reintroduces the per-page TPU
             # recompiles the host-resident redesign removed.
             mapping = self.full_to_swa_index_mapping
-            idx = free_index.to(mapping.device)
-            swa_indices = mapping[idx]
-            swa_indices = swa_indices[swa_indices > 0]
-            mapping[idx] = 0
-            self._bump_swa_map_version()
+            if free_index.device.type == "cpu" and mapping.device.type == "cpu":
+                mapping_np, _ = self._get_mapping_caches(mapping, self.page_size)
+                idx_np = free_index.numpy()
+                raw_swa = mapping_np[idx_np]
+                mapping_np[idx_np] = 0
+                self._bump_swa_map_version()
+                swa_np = raw_swa[raw_swa > 0]
+                if swa_np.size == 0:
+                    return
+                swa_indices = torch.from_numpy(swa_np.astype(np.int32, copy=False))
+            else:
+                idx = free_index.to(mapping.device)
+                swa_indices = mapping[idx]
+                swa_indices = swa_indices[swa_indices > 0]
+                mapping[idx] = 0
+                self._bump_swa_map_version()
             if self.free_group is not None:
                 # Defer ownership to free_group_end (matches the path below, which
                 # stores resolved swa_indices in swa_free_group).
@@ -918,8 +930,25 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self, full_page_representatives: torch.Tensor
     ) -> torch.Tensor:
         ps = self.page_size
-        swa_tokens = self.full_to_swa_index_mapping[full_page_representatives]
-        expect(_SWA_PEER_MAPPED, swa_tokens > 0, msg="caller wants free_full")
+        mapping = self.full_to_swa_index_mapping
+        if (
+            _is_tpu
+            and full_page_representatives.device.type == "cpu"
+            and mapping.device.type == "cpu"
+        ):
+            mapping_np, _ = self._get_mapping_caches(mapping, ps)
+            swa_tokens_np = mapping_np[full_page_representatives.numpy()]
+            if resolve_level() >= InvariantCheckLevel.WARN:
+                expect(
+                    _SWA_PEER_MAPPED,
+                    torch.from_numpy(swa_tokens_np > 0),
+                    msg="caller wants free_full",
+                )
+            swa_tokens = torch.from_numpy(swa_tokens_np)
+        else:
+            swa_tokens = mapping[full_page_representatives]
+            if resolve_level() >= InvariantCheckLevel.WARN:
+                expect(_SWA_PEER_MAPPED, swa_tokens > 0, msg="caller wants free_full")
 
         if ps == 1:
             swa_pages = swa_tokens
@@ -986,11 +1015,17 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         # Checked at enqueue: a cache action later in this group may pair the
         # slot again, and that new peer is not this call's to judge.
         mapping = self.full_to_swa_index_mapping
-        expect(
-            _SWA_PEER_RELEASED,
-            mapping[free_index.to(mapping.device)] == 0,
-            msg="caller wants free",
-        )
+        if resolve_level() >= InvariantCheckLevel.WARN:
+            if (
+                _is_tpu
+                and free_index.device.type == "cpu"
+                and mapping.device.type == "cpu"
+            ):
+                mapping_np, _ = self._get_mapping_caches(mapping, self.page_size)
+                ok = torch.from_numpy(mapping_np[free_index.numpy()] == 0)
+            else:
+                ok = mapping[free_index.to(mapping.device)] == 0
+            expect(_SWA_PEER_RELEASED, ok, msg="caller wants free")
         self.full_attn_allocator.free(free_index)
         assert (
             self.full_attn_allocator.available_size() <= self.full_attn_allocator.size
@@ -1009,21 +1044,22 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return
         mapping = self.full_to_swa_index_mapping
         ps = self.page_size
-        check_index = (
-            free_index[::ps]
-            if (
-                _is_tpu
-                and mapping.device.type == "cpu"
-                and ps > 1
-                and not self.full_attn_allocator.debug_mode
+        if resolve_level() >= InvariantCheckLevel.WARN:
+            check_index = (
+                free_index[::ps]
+                if (
+                    _is_tpu
+                    and mapping.device.type == "cpu"
+                    and ps > 1
+                    and not self.full_attn_allocator.debug_mode
+                )
+                else free_index
             )
-            else free_index
-        )
-        expect(
-            _SWA_PEER_RELEASED,
-            mapping[check_index.to(mapping.device)] == 0,
-            msg="caller wants free_segment",
-        )
+            expect(
+                _SWA_PEER_RELEASED,
+                mapping[check_index.to(mapping.device)] == 0,
+                msg="caller wants free_segment",
+            )
         self.full_attn_allocator.free_segment(free_index, start_pos=start_pos)
 
     def free_group_begin(self):

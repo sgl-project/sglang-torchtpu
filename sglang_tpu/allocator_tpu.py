@@ -543,18 +543,37 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
 
     def free(self, free_index: torch.Tensor) -> None:
         # Page pools are host-resident int32 tensors. Scheduler locations can
-        # be int64, so normalize before the parent derives and reinserts page
-        # IDs; otherwise torch.cat promotes the pool and the next decode-page
-        # assignment fails against its int32 destination.
+        # be int64, so normalize before reinserting page IDs; otherwise
+        # torch.cat promotes the pool and decode assignments fail.
+        if free_index.numel() == 0:
+            return
         if free_index.device.type != "cpu":
             free_index = free_index.cpu()
+        if self.free_group is None:
+            pages_np = np.unique(free_index.numpy() // self.page_size).astype(
+                np.int32, copy=False
+            )
+            self._release_page_ids(torch.from_numpy(pages_np))
+            if self.debug_mode:
+                self._debug_check_no_duplicate_pages()
+            return
         free_index = free_index.to(dtype=torch.int32)
         super().free(free_index)
 
     def free_segment(self, free_index: torch.Tensor, *, start_pos: int) -> None:
-        # Radix-cache node values are int64. Normalize to host-resident int32 so
-        # torch.cat does not promote the release pool, keeping the free pages
-        # int32 for subsequent decode assignments.
+        # Radix-cache node values are int64. Slice page representatives before
+        # normalizing dtype so long-context frees skip O(seq_len) token copies.
+        if free_index.numel() == 0:
+            return
+        ps = self.page_size
+        assert start_pos % ps == 0, f"segment start {start_pos} is not page-aligned"
+        if not self.debug_mode:
+            reps = free_index[::ps]
+            if reps.device.type != "cpu":
+                reps = reps.cpu()
+            pages_np = (reps.numpy() // ps).astype(np.int32, copy=False)
+            self.free_page_ids(torch.from_numpy(pages_np))
+            return
         if free_index.device.type != "cpu":
             free_index = free_index.cpu()
         free_index = free_index.to(dtype=torch.int32)
