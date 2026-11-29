@@ -148,8 +148,22 @@ class RadixKey:
     def page_aligned(self, page_size: int) -> RadixKey:
         if page_size == 1:
             return self
-        aligned_len = len(self) // page_size * page_size
-        return self[:aligned_len]
+        cur_len = len(self)
+        aligned_len = cur_len // page_size * page_size
+        if aligned_len == cur_len:
+            return self
+        new_limit = (
+            aligned_len + 1
+            if (self.is_bigram and aligned_len > 0)
+            else aligned_len
+        )
+        return RadixKey(
+            self.token_ids,
+            self.extra_key,
+            is_bigram=self.is_bigram,
+            limit=new_limit,
+            cache_salt=self.cache_salt,
+        )
 
     def maybe_to_bigram_view(
         self,

@@ -72,6 +72,7 @@ from sglang_tpu.disaggregation.raiden.dram_offload_channel import DramOffloadCha
 from sglang_tpu.disaggregation.raiden.host_pool import (
     WINDOW_SLOTS_PER_FULL_SLOT,
     StagingAdmission,
+    auto_rank_budget_bytes,
     node_worker_rank,
     ranks_per_node,
     slot_host_bytes,
@@ -753,11 +754,28 @@ class RaidenKVManager(
         full_slot_bytes = sum(
             sb for sb, is_full in zip(slot_bytes, is_full_engine) if is_full
         )
-        other_slot_bytes = other_slots_per_full_slot * sum(
+        other_slot_bytes_per_group = sum(
             sb for sb, is_full in zip(slot_bytes, is_full_engine) if not is_full
         )
-        budget = self._rank_budget_bytes()
+        other_slot_bytes = other_slots_per_full_slot * other_slot_bytes_per_group
+        local_ranks = ranks_per_node(
+            self.attn_tp_size,
+            self.attn_dp_size,
+            self.system_dp_size,
+            self.server_args.nnodes,
+            self.attn_cp_size,
+            self.pp_size,
+        )
         ceiling = self._slot_ceiling()
+        budget = auto_rank_budget_bytes(
+            base_budget_bytes=self._rank_budget_bytes(),
+            local_ranks=local_ranks,
+            full_slot_bytes=full_slot_bytes,
+            other_slot_bytes_per_group=other_slot_bytes_per_group,
+            other_slots_per_full_slot=other_slots_per_full_slot,
+            ceiling=ceiling,
+            env_is_set=tpu_envs.SGLANG_RAIDEN_HOST_POOL_GB.is_set(),
+        )
         full_slots = slots_within_budget(
             budget, full_slot_bytes + other_slot_bytes, ceiling
         )
@@ -1356,6 +1374,18 @@ class RaidenKVManager(
             )
         return interval
 
+    def _has_waiting_chunk_pulls(self) -> bool:
+        """Whether queued chunk announcements are blocked behind an active pull."""
+        decode = self._decode
+        pulling = self._pulling
+        return (
+            self.chunked_transfer
+            and decode is not None
+            and pulling is not None
+            and bool(decode.chunk_queue)
+            and bool(len(pulling))
+        )
+
     def _listen(self) -> None:
         # chunked_transfer and _pipeline are only known after set_kv_caches,
         # which runs after this thread starts; _sweep_pulls checks them per sweep.
@@ -1363,6 +1393,12 @@ class RaidenKVManager(
         stop = self._stop_listener
         next_sweep = time.monotonic() + self._listener_sweep_interval_s
         while stop is None or not stop.is_set():
+            if sweeps and self._has_waiting_chunk_pulls():
+                active_limit = time.monotonic() + min(
+                    self._listener_sweep_interval_s, 0.02
+                )
+                if next_sweep > active_limit:
+                    next_sweep = active_limit
             try:
                 ready = not sweeps or self.server_socket.poll(
                     max(0, int((next_sweep - time.monotonic()) * 1000))
@@ -1381,8 +1417,12 @@ class RaidenKVManager(
             if sweeps and time.monotonic() >= next_sweep:
                 now = time.monotonic()
                 interval = self._listener_sweep_interval_s
-                next_sweep = now + interval
-                if now - self._last_scheduler_drain < interval:
+                waiting_chunks = self._has_waiting_chunk_pulls()
+                effective_interval = (
+                    min(interval, 0.02) if waiting_chunks else interval
+                )
+                next_sweep = now + effective_interval
+                if now - self._last_scheduler_drain < effective_interval:
                     continue
                 try:
                     self._sweep_pulls()
@@ -1646,6 +1686,9 @@ class RaidenKVManager(
         with self._state_lock:
             prefill = self._prefill
             decode = self._decode
+            req_to_decode_prefix_len = getattr(self, "req_to_decode_prefix_len", None)
+            if req_to_decode_prefix_len is not None:
+                req_to_decode_prefix_len.pop(room, None)
             if prefill is not None:
                 prefill.reshard_replied_at.pop(room, None)
             reshard_plans = getattr(self, "_reshard_plans", None)
@@ -1661,7 +1704,13 @@ class RaidenKVManager(
                 or (
                     decode is not None
                     and (
-                        (decode_chunks is not None and any("#" in r for r in decode_chunks))
+                        (
+                            decode_chunks is not None
+                            and (
+                                not isinstance(decode_chunks, (list, tuple, set, frozenset))
+                                or any("#" in r for r in decode_chunks)
+                            )
+                        )
                         or room in decode.reshard_chunk_sources
                     )
                 )

@@ -1706,17 +1706,14 @@ class UnifiedRadixCache(BasePrefixCache):
         # A finished request hands its component state (mamba) to the tree
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
-        token_ids = req.full_untruncated_fill_ids[:up_to]
+        raw_token_ids = req.full_untruncated_fill_ids
+        token_len = min(up_to, len(raw_token_ids))
 
         if self.disable:
             if is_finished:
                 for comp in self._components_tuple:
                     comp.cleanup_after_caching_req(req, is_finished=True)
             return
-
-        kv_indices_orig = self.req_to_token_pool.req_to_token[
-            req.kv.req_pool_idx, : len(token_ids)
-        ]
 
         # components prepare insert data + return effective cache_len
         insert_params = InsertParams(
@@ -1728,12 +1725,12 @@ class UnifiedRadixCache(BasePrefixCache):
             session_id=req.session_id,
             rotation_base=req.kv_rotation_base,
         )
-        effective_cache_len = len(token_ids)
+        effective_cache_len = token_len
         for comp in self._components_tuple:
             cl = comp.prepare_for_caching_req(
                 req=req,
                 insert_params=insert_params,
-                token_ids_len=len(token_ids),
+                token_ids_len=token_len,
                 is_finished=is_finished,
             )
             if cl is not None:
@@ -1743,9 +1740,10 @@ class UnifiedRadixCache(BasePrefixCache):
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
 
         radix_key = RadixKey(
-            token_ids[:effective_cache_len],
+            raw_token_ids,
             req.extra_key,
             is_bigram=self.tree_core.is_eagle,
+            limit=effective_cache_len,
             cache_salt=req.cache_salt,
         )
 
@@ -1768,10 +1766,60 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             return
 
-        kv_indices = kv_indices_orig[:effective_cache_len]
-
         radix_key = radix_key.page_aligned(self.page_size)
         page_aligned_len = len(radix_key)
+
+        prompt_key = RadixKey(
+            req.origin_input_ids,
+            req.extra_key,
+            is_bigram=self.tree_core.is_eagle,
+            cache_salt=req.cache_salt,
+        ).page_aligned(self.page_size)
+        needs_prompt_split = (
+            len(self._components_tuple) == 1
+            and self._components_tuple[0].component_type == BASE_COMPONENT_TYPE
+            and 0 < len(prompt_key) < page_aligned_len
+        )
+        if (
+            is_finished
+            and page_aligned_len > 0
+            and req.kv.cache_inserted_len >= page_aligned_len
+            and req.kv.cache_protected_len >= page_aligned_len
+            and req.last_node is not None
+            and not self.supports_mamba()
+            and not req.kv.holds_mamba
+            and not getattr(self.tree_core, "enable_hicache", False)
+            and self.linker is None
+            and insert_params.swa_branching_seqlen is None
+            and not needs_prompt_split
+        ):
+            cached_result = InsertResult(
+                prefix_len=page_aligned_len,
+                last_device_node=req.last_node,
+            )
+            for comp in self._components_tuple:
+                comp.cleanup_after_caching_req(
+                    req,
+                    is_finished=True,
+                    insert_result=cached_result,
+                    insert_params=insert_params,
+                )
+            if self.enable_session_radix_cache:
+                from sglang.srt.managers.req_types import FINISH_ABORT
+
+                if not isinstance(req.finished_reason, FINISH_ABORT):
+                    self.session_refs.register_session_ref(
+                        req,
+                        leaf=self.finished_session_leaf(
+                            req.last_node, len(prompt_key)
+                        ),
+                    )
+            return
+
+        kv_indices_orig = self.req_to_token_pool.req_to_token[
+            req.kv.req_pool_idx, :token_len
+        ]
+        kv_indices = kv_indices_orig[:effective_cache_len]
         values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
 
         insert_params.key = radix_key
@@ -1786,7 +1834,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if reuse_existing_mamba:
             insert_params.allow_missing_mamba = True
         try:
-            with self._linker_offload_skip_prefix(req, token_ids):
+            with self._linker_offload_skip_prefix(req, raw_token_ids):
                 result = self.insert(insert_params)
         finally:
             if reuse_existing_mamba:
@@ -1812,17 +1860,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
         # from being freed as duplicates.
-        prompt_key = RadixKey(
-            req.origin_input_ids,
-            req.extra_key,
-            is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
-        ).page_aligned(self.page_size)
-        if (
-            len(self._components_tuple) == 1
-            and self._components_tuple[0].component_type == BASE_COMPONENT_TYPE
-            and 0 < len(prompt_key) < len(radix_key)
-        ):
+        if needs_prompt_split:
             self.insert(
                 replace(
                     insert_params,
@@ -1839,17 +1877,26 @@ class UnifiedRadixCache(BasePrefixCache):
         # With PD decode radix caching, SWA matching can stop short of the inserted path.
         # Repoint from that path to protect all tree-owned KV.
         new_last_node = result.last_device_node
-        new_indices = self.path_device_indices(new_last_node)
+        protected = req.kv.cache_protected_len
+        tail_fn = getattr(self.tree_core, "collect_full_device_indices_tail", None)
+        if tail_fn is not None:
+            tail_indices, total_len = tail_fn(
+                new_last_node, self.root_node_handle(), protected
+            )
+        else:
+            new_indices = self.path_device_indices(new_last_node)
+            total_len = len(new_indices)
+            tail_indices = new_indices[protected:]
         new_prefix_len = result.prefix_len
-        assert req.kv.cache_protected_len <= len(new_indices) + self.page_size - 1, (
-            f"{req.kv.cache_protected_len=}, {len(new_indices)=}, {page_aligned_len=}"
+        assert protected <= total_len + self.page_size - 1, (
+            f"{protected=}, {total_len=}, {page_aligned_len=}"
         )
-        assert (
-            new_prefix_len <= len(new_indices) and len(new_indices) == page_aligned_len
-        ), f"{new_prefix_len=}, {len(new_indices)=}, {page_aligned_len=}"
+        assert new_prefix_len <= total_len and total_len == page_aligned_len, (
+            f"{new_prefix_len=}, {total_len=}, {page_aligned_len=}"
+        )
         self.req_to_token_pool.write(
-            (req.kv.req_pool_idx, slice(req.kv.cache_protected_len, len(new_indices))),
-            new_indices[req.kv.cache_protected_len :],
+            (req.kv.req_pool_idx, slice(protected, total_len)),
+            tail_indices,
         )
 
         self.unlock(req.lock)
@@ -1870,7 +1917,7 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
         # Update req fields
-        req.kv.protect_prefix(len(new_indices))
+        req.kv.protect_prefix(total_len)
         req.last_node = new_last_node
 
         # cleanup

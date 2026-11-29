@@ -262,6 +262,7 @@ class RaidenReceiverMixin:
         *,
         local_state_rows: Sequence[int] = (),
         local_draft_swa_blocks: Sequence[int] = (),
+        decode_prefix_len: int = 0,
     ) -> None:
         if self._pipeline is not None:
             self._pipeline.register_decode(
@@ -342,6 +343,7 @@ class RaidenReceiverMixin:
             prefix_blocks=prefix_blocks,
             prefix_swa_blocks=prefix_swa_blocks,
             kv_offload=self.dram_offload_channel is not None,
+            decode_prefix_len=decode_prefix_len,
         ).to_frames()
         for info in bootstrap_infos:
             endpoint = _tcp_endpoint(ip=info["rank_ip"], port=info["rank_port"])
@@ -1707,6 +1709,7 @@ class RaidenKVReceiver(CommonKVReceiver):
             local_draft_swa_blocks=self.kv_mgr._draft_swa_blocks_from_state_indices(
                 state_indices
             ),
+            decode_prefix_len=int(decode_prefix_len or 0),
         )
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
         # The waiting timeout counts from here: the request is now known to

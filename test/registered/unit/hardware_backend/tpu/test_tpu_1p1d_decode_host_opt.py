@@ -2487,5 +2487,815 @@ class TestTpu1P1DWave31HostOpt(CustomTestCase):
         self.assertEqual(mgr._pair_blocks([1, 2], [10, 20, 30]), ([1, 2], [10, 20]))
 
 
+class TestTpu1P1DWave32HostAndRaidenOpt(CustomTestCase):
+    def test_raiden_pull_req_plumbs_and_clears_decode_prefix_len(self):
+        from sglang_tpu.disaggregation.raiden.sender import RaidenKVSender
+        from sglang_tpu.disaggregation.raiden.serde import PullReq
+        from sglang_tpu.disaggregation.raiden.state import DecodeState, PrefillState
+
+        # Default omit_defaults wire format keeps decode_prefix_len=0 implicit.
+        base_frames = PullReq(
+            room=7,
+            decode_ip="127.0.0.1",
+            decode_port=31000,
+            decode_pages=3,
+        ).to_frames()
+        decoded_base = PullReq.from_frames(base_frames)
+        self.assertEqual(decoded_base.decode_prefix_len, 0)
+
+        # Non-zero decode_prefix_len round-trips and negative values are rejected.
+        frames = PullReq(
+            room=8,
+            decode_ip="127.0.0.1",
+            decode_port=31000,
+            decode_pages=3,
+            decode_prefix_len=262144,
+        ).to_frames()
+        decoded = PullReq.from_frames(frames)
+        self.assertEqual(decoded.decode_prefix_len, 262144)
+        with self.assertRaises(ValueError):
+            PullReq(
+                room=9,
+                decode_ip="127.0.0.1",
+                decode_port=31000,
+                decode_pages=1,
+                decode_prefix_len=-1,
+            )
+
+        # Decode send_metadata -> PullReq -> Prefill _on_pull_req -> pop_decode_prefix_len.
+        sent_frames = []
+        dec_mgr = RaidenKVManager.__new__(RaidenKVManager)
+        dec_mgr._state_lock = __import__("threading").Lock()
+        dec_mgr._pipeline = None
+        dec_mgr._dynamic_host_staging = True
+        dec_mgr._bounded_staging = False
+        dec_mgr._state_engine = None
+        dec_mgr._draft_engine = None
+        dec_mgr._unified_swa_pool = None
+        dec_mgr._swa_engine = None
+        dec_mgr.dram_offload_channel = None
+        dec_mgr.local_ip = "127.0.0.2"
+        dec_mgr.rank_port = 31001
+        dec_mgr.attn_tp_rank = 0
+        dec_mgr.waiting_timeout = 60.0
+        dec_mgr.request_status = {}
+        dec_mgr._status_lock = __import__("threading").Lock()
+        dec_mgr._deferred_ack_targets = {}
+        dec_mgr._deferred_ack_poisoned_rooms = set()
+        dec_mgr._staging_outstanding = {}
+        dec_mgr._send_records = None
+        dec_mgr._decode = DecodeState()
+        dec_mgr._swa_blocks_from_state_indices = lambda s: []
+        dec_mgr._state_rows_from_state_indices = lambda s: []
+        dec_mgr._draft_swa_blocks_from_state_indices = lambda s: []
+        dec_mgr._send_multipart_locked = lambda ep, payload: sent_frames.append(
+            (ep, payload)
+        )
+
+        receiver = RaidenKVReceiver.__new__(RaidenKVReceiver)
+        receiver.kv_mgr = dec_mgr
+        receiver.bootstrap_room = 55
+        receiver.bootstrap_infos = [{"rank_ip": "127.0.0.1", "rank_port": 31000}]
+        receiver.conclude_state = None
+        receiver.send_metadata(
+            np.array([10, 11], dtype=np.int32),
+            aux_index=3,
+            state_indices=[],
+            decode_prefix_len=262144,
+        )
+        self.assertEqual(len(sent_frames), 1)
+
+        pre_mgr = RaidenKVManager.__new__(RaidenKVManager)
+        pre_mgr._state_lock = __import__("threading").Lock()
+        pre_mgr._status_lock = __import__("threading").Lock()
+        pre_mgr.request_status = {}
+        pre_mgr._aborted = {}
+        pre_mgr.dram_offload_channel = None
+        pre_mgr._pipeline = None
+        pre_mgr._pulling = None
+        pre_mgr._pulling_cleared = set()
+        pre_mgr._reshard_plans = None
+        pre_mgr._send_reads = set()
+        pre_mgr._completed_send = set()
+        pre_mgr._send_done_at = {}
+        pre_mgr._completed_recv = set()
+        pre_mgr._failed = set()
+        pre_mgr._native_failed = set()
+        pre_mgr._swa_req_id = lambda r: f"swa:{r}"
+        pre_mgr._state_req_id = lambda r: f"state:{r}"
+        pre_mgr._draft_req_id = lambda r: f"draft:{r}"
+        pre_mgr.req_to_decode_prefix_len = {}
+        pre_mgr._decode = None
+        pre_mgr._prefill = PrefillState(announce_pages=0)
+        pre_mgr._tombstone_reason_locked = lambda r: None
+        pre_mgr._maybe_reply = lambda r: None
+
+        pre_mgr._on_pull_req(sent_frames[0][1])
+        self.assertEqual(pre_mgr.req_to_decode_prefix_len[55], 262144)
+
+        sender = RaidenKVSender.__new__(RaidenKVSender)
+        sender.kv_mgr = pre_mgr
+        sender.bootstrap_room = 55
+        self.assertEqual(sender.pop_decode_prefix_len(), 262144)
+        self.assertEqual(sender.pop_decode_prefix_len(), 0)
+
+        # _drop_room_state also clears unpopped req_to_decode_prefix_len entries.
+        pre_mgr.req_to_decode_prefix_len[77] = 1024
+        pre_mgr._drop_room_state(77)
+        self.assertNotIn(77, pre_mgr.req_to_decode_prefix_len)
+
+    def test_radix_key_zero_copy_page_aligned_and_tail_collect(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+        from sglang.test.tree_slots import tree_slots_of
+
+        tokens = list(range(10, 27))  # 17 tokens -> page_size=4 aligns to 16
+        rk = RadixKey(tokens, extra_key="e1", cache_salt="s1")
+        aligned = rk.page_aligned(4)
+        self.assertIs(aligned.token_ids, tokens)
+        self.assertEqual(len(aligned), 16)
+        self.assertEqual(list(aligned), tokens[:16])
+        self.assertIs(aligned.page_aligned(4), aligned)
+
+        # Bigram mode maintains N+1 raw token backing on limit truncation.
+        bk = RadixKey(tokens, is_bigram=True)  # len = 16 -> exact multiple of 4
+        self.assertIs(bk.page_aligned(4), bk)
+        bk_unaligned = RadixKey(tokens[:-1], is_bigram=True)  # len = 15 -> 12
+        bk_aligned = bk_unaligned.page_aligned(4)
+        self.assertIs(bk_aligned.token_ids, bk_unaligned.token_ids)
+        self.assertEqual(len(bk_aligned), 12)
+        self.assertEqual(len(bk_aligned.raw_token_ids()), 13)
+        self.assertEqual(list(bk_aligned), list(zip(tokens[:12], tokens[1:13])))
+
+        # Single-chunk fast path & collect_full_device_indices_tail exact parity.
+        alloc = _make_tpu_swa_allocator(num_full_pages=16, num_swa_pages=8)
+        r2t = DecodeReqToTokenPool(
+            size=4,
+            max_context_len=64,
+            device="cpu",
+            enable_memory_saver=False,
+            pre_alloc_size=4,
+        )
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=r2t,
+            token_to_kv_pool_allocator=alloc,
+            page_size=PAGE,
+            sliding_window_size=8,
+            is_eagle=False,
+            tree_slots=tree_slots_of((ComponentType.FULL, ComponentType.SWA), window=8),
+        )
+        with envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.override("python"):
+            cache = UnifiedRadixCache(params)
+
+        core = cache.tree_core
+        n1 = core._add_new_node(
+            core.root_node,
+            RadixKey(list(range(8))),
+            torch.arange(100, 108, dtype=torch.int64),
+        )
+        single = core.collect_full_device_indices(n1.id, core.root_node.id)
+        self.assertTrue(torch.equal(single, torch.arange(100, 108, dtype=torch.int64)))
+
+        n2 = core._add_new_node(
+            n1,
+            RadixKey(list(range(8, 16))),
+            torch.arange(200, 208, dtype=torch.int64),
+        )
+        n3 = core._add_new_node(
+            n2,
+            RadixKey(list(range(16, 20))),
+            torch.arange(300, 304, dtype=torch.int64),
+        )
+        full = core.collect_full_device_indices(n3.id, core.root_node.id)
+        for off in (0, 4, 8, 12, 16, 20, 24):
+            tail, total_len = core.collect_full_device_indices_tail(
+                n3.id, core.root_node.id, off
+            )
+            self.assertEqual(total_len, 20)
+            self.assertTrue(torch.equal(tail, full[off:]))
+
+    def test_unified_radix_cache_duplicate_finished_checkpoint_and_prefix_reuse(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.common import (
+            checkpoint_kv_cache,
+            match_kv_cache,
+            release_kv_cache,
+        )
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+        from sglang.srt.runtime_context import publish, reset_context
+        from sglang.srt.sampling.sampling_params import SamplingParams
+        from sglang.srt.server_args import ServerArgs
+        from sglang.test.tree_slots import tree_slots_of
+
+        # Initialize full + SWA allocator compatible with checkpoint/release.
+        full_alloc = TpuPagedTokenToKVPoolAllocator(
+            size=64 * PAGE,
+            page_size=PAGE,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        swa_alloc = TpuPagedTokenToKVPoolAllocator(
+            size=32 * PAGE,
+            page_size=PAGE,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        size_full = 64 * PAGE
+        mapping = torch.cat(
+            [
+                torch.zeros(size_full + PAGE, dtype=torch.int64),
+                torch.tensor([-1], dtype=torch.int64),
+            ]
+        )
+        kvcache = SimpleNamespace(
+            full_to_swa_index_mapping=mapping,
+            swa_req_ring_size=None,
+            translate_loc_from_full_to_swa=lambda idx: mapping[idx.long()],
+            device="cpu",
+            page_size=PAGE,
+            window_sizes={"swa": 8},
+            get_kv_size=lambda: (size_full, 32 * PAGE),
+            is_hybrid_swa=True,
+            window_pool_names=lambda: ["swa"],
+        )
+        alloc = SWATokenToKVPoolAllocator.__new__(SWATokenToKVPoolAllocator)
+        alloc._size_full = size_full
+        alloc._size_swa = 32 * PAGE
+        alloc.page_size = PAGE
+        alloc.dtype = torch.bfloat16
+        alloc.device = "cpu"
+        alloc._kvcache = kvcache
+        alloc._swa_req_ring = False
+        alloc.full_attn_allocator = full_alloc
+        alloc.swa_attn_allocator = swa_alloc
+        alloc.full_to_swa_index_mapping = mapping
+        alloc.draft_swa_sidecar = None
+        alloc.kv_free_fence = None
+        alloc.need_sort = False
+        alloc.free_pages = None
+        alloc.release_pages = None
+        alloc.free_group = None
+        alloc.swa_free_group = []
+        alloc.swa_page_ids_group = []
+        alloc.free_group_begin = lambda: None
+        alloc.free_group_end = lambda: None
+
+        r2t = DecodeReqToTokenPool(
+            size=8,
+            max_context_len=128,
+            device="cpu",
+            enable_memory_saver=False,
+            pre_alloc_size=8,
+        )
+        storage = StaticKVStorage(r2t, alloc)
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=r2t,
+            token_to_kv_pool_allocator=alloc,
+            page_size=PAGE,
+            sliding_window_size=8,
+            is_eagle=False,
+            tree_slots=tree_slots_of((ComponentType.FULL, ComponentType.SWA), window=8),
+        )
+        with envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.override("python"):
+            cache = UnifiedRadixCache(params)
+
+        publish(ServerArgs(model_path="dummy"), role="scheduler")
+        try:
+            sp = SamplingParams(max_new_tokens=1, temperature=0.0)
+            sp.normalize(None)
+            prefix = list(range(100, 132))  # 32 tokens (8 pages)
+            toks1 = prefix + list(range(500, 514))  # 46 tokens -> 44 aligned
+            req1 = Req("r1", "", toks1, sp)
+            storage.acquire([req1])
+            req1.kv.commit_prealloc(len(toks1))
+            kv_loc1 = alloc_for_decode_prealloc(
+                storage,
+                alloc,
+                req=req1,
+                fill_len=len(toks1),
+                delta_len=len(toks1),
+                prefix_len=0,
+                total_prefix_len=0,
+                prefix_indices=None,
+                uses_swa_tail=True,
+                window_tails={"swa": len(toks1) - ((len(toks1) - 12) // PAGE) * PAGE},
+                req_to_token_pool=r2t,
+                tree_cache=cache,
+            )
+            r2t.req_to_token[req1.kv.req_pool_idx, : len(toks1)] = kv_loc1
+            req1.prefix_len = 0
+            req1.extend_end = len(toks1)
+            req1.full_untruncated_fill_ids = list(toks1) + [42]
+            req1.output_ids = [42]
+
+            checkpoint_kv_cache(req1, cache)
+            req1.update_finish_state()
+            with patch.object(
+                cache, "insert", side_effect=AssertionError("redundant insert")
+            ):
+                release_kv_cache(req1, cache, checkpoint=True)
+
+            # Second request reuses prefix via match_kv_cache, checkpoints tail, and hits fast-path on release.
+            toks2 = prefix + list(range(600, 614))
+            req2 = Req("r2", "", toks2, sp)
+            res2 = match_kv_cache(
+                req2,
+                cache,
+                req2.origin_input_ids,
+                cow_mamba=False,
+                max_prefix_len=len(toks2) - 12,
+                ignore_swa_kv_miss=True,
+            )
+            p_idx = cache.prefix_device_indices(req2)
+            self.assertEqual(len(p_idx), 32)
+            req2.lock = cache.lock(res2.last_device_node)
+            req2.kv.protect_prefix(32)
+            storage.acquire([req2])
+            req2.kv.commit_prealloc(len(toks2))
+            r2t.req_to_token[req2.kv.req_pool_idx, :32] = p_idx
+            kv_loc2 = alloc_for_decode_prealloc(
+                storage,
+                alloc,
+                req=req2,
+                fill_len=len(toks2),
+                delta_len=len(toks2) - 32,
+                prefix_len=32,
+                total_prefix_len=32,
+                prefix_indices=p_idx,
+                uses_swa_tail=True,
+                window_tails={"swa": len(toks2) - ((len(toks2) - 12) // PAGE) * PAGE},
+                req_to_token_pool=r2t,
+                tree_cache=cache,
+            )
+            r2t.req_to_token[req2.kv.req_pool_idx, 32 : len(toks2)] = kv_loc2
+            req2.prefix_len = 32
+            req2.extend_end = len(toks2)
+            req2.full_untruncated_fill_ids = list(toks2) + [43]
+            req2.output_ids = [43]
+
+            checkpoint_kv_cache(req2, cache)
+            req2.update_finish_state()
+            with patch.object(
+                cache, "insert", side_effect=AssertionError("redundant insert")
+            ):
+                release_kv_cache(req2, cache, checkpoint=True)
+
+            # Verify no page leaks after evicting all cached tokens.
+            cache.evict(EvictParams(num_tokens=1000))
+            self.assertEqual(full_alloc.available_size(), 64 * PAGE)
+            self.assertEqual(swa_alloc.available_size(), 32 * PAGE)
+        finally:
+            reset_context()
+
+
+class TestTpu1P1DWave33HostAndRaidenOpt(CustomTestCase):
+    def test_invariant_checker_deduplicates_unchanged_idle_ticks_and_catches_changes(
+        self,
+    ):
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.managers.scheduler_components.invariant_checker import (
+            SchedulerInvariantChecker,
+        )
+        from sglang.srt.managers.scheduler_components.pool_stats_observer import (
+            PoolStats,
+        )
+        from sglang.srt.managers.scheduler_components.state_check import CheckPhase
+        from sglang.test.test_utils import published_topology
+
+        ps = PoolStats(
+            full_num_used=0,
+            full_token_usage=0.0,
+            full_available_size=64,
+            full_evictable_size=0,
+            full_capacity=64,
+            windows=(),
+            is_hybrid_ssm=False,
+        )
+        req_pool = SimpleNamespace(
+            free_slots=[0, 1, 2, 3],
+            size=4,
+            pre_alloc_size=0,
+        )
+        alloc = SimpleNamespace(free_pages=torch.arange(1, 65, dtype=torch.int32))
+        observer = SimpleNamespace(
+            get_pool_stats=MagicMock(return_value=ps),
+            session_held_tokens=lambda: 0,
+            session_held_req_count=lambda: 0,
+            storage=SimpleNamespace(accounting_violations=lambda: []),
+        )
+        tree_cache = SimpleNamespace(
+            full_protected_size=lambda: 0,
+            full_evictable_size=lambda: 0,
+            protected_size=lambda: 0,
+            evictable_size=lambda: 0,
+            supports_prefix_sharing=lambda: True,
+            supports_swa=lambda: False,
+            supports_mamba=lambda: False,
+            sanity_check=MagicMock(),
+        )
+        checker = SchedulerInvariantChecker(
+            disaggregation_mode=DisaggregationMode.NULL,
+            page_size=1,
+            tree_cache=tree_cache,
+            token_to_kv_pool_allocator=alloc,
+            req_to_token_pool=req_pool,
+            pool_stats_observer=observer,
+            scheduler_stage_metrics=None,
+            idle_recheck_interval_s=10.0,
+        )
+
+        with published_topology():
+            # Repeated unchanged IDLE ticks execute get_pool_stats() once.
+            for _ in range(5):
+                checker.run(CheckPhase.IDLE)
+            self.assertEqual(observer.get_pool_stats.call_count, 1)
+
+            # Direct pool free_pages mutation invalidates the O(1) signature immediately.
+            alloc.free_pages = torch.arange(1, 65, dtype=torch.int32)[:-1]
+            observer.get_pool_stats.return_value = PoolStats(
+                full_num_used=1,
+                full_token_usage=1.0 / 64.0,
+                full_available_size=63,
+                full_evictable_size=1,
+                full_capacity=64,
+                windows=(),
+                is_hybrid_ssm=False,
+            )
+            tree_cache.evictable_size = lambda: 1
+            checker.run(CheckPhase.IDLE)
+            self.assertEqual(observer.get_pool_stats.call_count, 2)
+
+            # FLUSH / BUSY transitions mark idle dirty immediately.
+            checker.run(CheckPhase.FLUSH)
+            self.assertEqual(observer.get_pool_stats.call_count, 3)
+            checker.run(CheckPhase.IDLE)
+            self.assertEqual(observer.get_pool_stats.call_count, 4)
+
+    def test_serde_aux_blob_round_trip_handles_empty_and_binary_slots(self):
+        import ctypes
+        from sglang_tpu.disaggregation.raiden.serde import (
+            read_aux_blob,
+            write_aux_blob,
+        )
+
+        slot0 = (ctypes.c_byte * 16)()
+        slot1 = (ctypes.c_byte * 0)()
+        slot2 = (ctypes.c_byte * 24)()
+        src0 = bytes(range(8))
+        src2 = b"\x00\xff\x01\xfe" * 3
+        (ctypes.c_byte * 8).from_address(ctypes.addressof(slot0) + 8)[:] = src0
+        (ctypes.c_byte * 12).from_address(ctypes.addressof(slot2) + 12)[:] = src2
+
+        ptrs = [
+            ctypes.addressof(slot0),
+            ctypes.addressof(slot1),
+            ctypes.addressof(slot2),
+        ]
+        lens = [8, 0, 12]
+        blob = read_aux_blob(ptrs, lens, aux_index=1)
+
+        dst0 = (ctypes.c_byte * 16)()
+        dst1 = (ctypes.c_byte * 0)()
+        dst2 = (ctypes.c_byte * 24)()
+        d_ptrs = [
+            ctypes.addressof(dst0),
+            ctypes.addressof(dst1),
+            ctypes.addressof(dst2),
+        ]
+        write_aux_blob(d_ptrs, lens, aux_index=1, blob=blob)
+
+        self.assertEqual(ctypes.string_at(d_ptrs[0] + 8, 8), src0)
+        self.assertEqual(ctypes.string_at(d_ptrs[2] + 12, 12), src2)
+
+    def test_raiden_has_waiting_chunk_pulls_gates_active_sweep(self):
+        from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
+
+        class _Pulling:
+            def __len__(self):
+                return 1
+
+        mgr = object.__new__(RaidenKVManager)
+        mgr.chunked_transfer = True
+        mgr._decode = SimpleNamespace(chunk_queue={})
+        mgr._pulling = _Pulling()
+        self.assertFalse(mgr._has_waiting_chunk_pulls())
+
+        mgr._decode.chunk_queue[7] = [("7#0", 7, [0], [1], "tcp://127.0.0.1:1")]
+        self.assertTrue(mgr._has_waiting_chunk_pulls())
+
+        mgr.chunked_transfer = False
+        self.assertFalse(mgr._has_waiting_chunk_pulls())
+
+    def test_move_preallocated_lazy_budget_refresh_and_window_cache(self):
+        from sglang.srt.managers.scheduler_components.request_list import (
+            IndexedReqList,
+            ListKind,
+            move,
+        )
+
+        pq = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        pq.pp_size = 1
+        pq.gloo_group = object()
+        pq.tp_rank = 0
+        pq.defer_publish = False
+        pq._defer_publish = False
+        pq.enable_staging = False
+        pq.draft_kv_ring = None
+        pq._uses_swa_reservation = lambda: True
+        pq._uses_swa_tail_prealloc = lambda: True
+        pq._storage = lambda: None
+        pq._hicache_pending_restore_tokens = lambda: 0
+        pq._retracted_token_counts = lambda: (0, {})
+        pq._running_window_retractable_tokens = lambda: {"window_2047": 0}
+        pq._resolve_pending_reqs = lambda: None
+        pq._update_handshake_waiters = lambda *a, **kw: None
+        pq.note_destinations_queued = lambda n: None
+        pq.req_to_token_pool = SimpleNamespace(
+            available_size=lambda: 10, holds_state_slots=False
+        )
+        pq.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
+            available_size=lambda: 10
+        )
+        pq.token_to_kv_pool_allocator = SimpleNamespace(
+            page_size=512, window_pool_names=lambda: ("window_2047",), state=None
+        )
+        pq.tree_cache = SimpleNamespace()
+        pq.scheduler = SimpleNamespace(
+            running_batch=SimpleNamespace(reqs=[]),
+            waiting_queue=[],
+            enable_priority_scheduling=False,
+            enable_hisparse=False,
+            enable_lora=False,
+            enable_decode_hicache=False,
+            metrics_reporter=SimpleNamespace(enable_metrics=False),
+            request_retirer=SimpleNamespace(release=lambda *a, **kw: None),
+        )
+        pq.num_reserved_decode_tokens = 8
+        pq._window_tails = MagicMock(return_value={"window_2047": 512})
+        pq._prealloc_required = MagicMock(
+            return_value=(512, {"window_2047": 512})
+        )
+        pq._pending_state_slots = lambda req: 0
+        pq._prealloc_demand = lambda req, full_toks, **kw: (full_toks, kw)
+        pq._prealloc_reservation_fits = lambda *a, **kw: True
+        pq._reclaim_prealloc_capacity = lambda *a, **kw: None
+        pq._pre_alloc = lambda req, *a, **kw: torch.zeros(1, dtype=torch.int32)
+        pq._publish_destination = lambda **kw: None
+        pq.queue = IndexedReqList(ListKind.PD_PREALLOC, req_of=lambda x: x.req)
+        dst = IndexedReqList(ListKind.PD_RECEIVING, req_of=lambda x: x.req)
+        pq.transfer_queue = SimpleNamespace(queue=dst)
+
+        def _make_dreq(rid):
+            req = SimpleNamespace(
+                rid=rid,
+                finished_reason=None,
+                origin_input_ids=[1],
+                output_ids=[],
+                sampling_params=SimpleNamespace(max_new_tokens=8),
+                kv=SimpleNamespace(protect_prefix=lambda n: None),
+                priority=0,
+                lora_id=None,
+                linker_offload_skip_prefix_len=0,
+                owner_list=None,
+            )
+            dreq = SimpleNamespace(
+                req=req,
+                kv_receiver=SimpleNamespace(clear=lambda: None, abort=lambda: None),
+                waiting_for_input=True,
+                is_rebootstrap=False,
+            )
+            return dreq
+
+        reqs = [_make_dreq("r0"), _make_dreq("r1"), _make_dreq("r2")]
+        reqs[2].waiting_for_input = False
+        move(reqs, pq.queue)
+
+        with (
+            patch.object(
+                pq, "_allocatable_token_budgets", return_value=10000
+            ) as mock_full_budget,
+            patch.object(
+                pq,
+                "_window_allocatable_token_budgets",
+                return_value={"window_2047": 10000},
+            ) as mock_win_budget,
+            patch.object(
+                decode_mod,
+                "get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_host_receive_threshold=1.0,
+                    disaggregation_decode_enable_radix_cache=False,
+                ),
+            ),
+            patch.object(
+                decode_mod,
+                "get_memory",
+                return_value=SimpleNamespace(disable_radix_cache=True),
+            ),
+        ):
+            admitted, failed = pq.move_preallocated(dst)
+
+        self.assertEqual(len(admitted), 2)
+        self.assertEqual(len(failed), 0)
+        # Initial budget (1) + lazy refresh before r1 (1); r2 is not waiting_for_input -> skipped.
+        self.assertEqual(mock_full_budget.call_count, 2)
+        self.assertEqual(mock_win_budget.call_count, 2)
+        # Same fill_len across r0 & r1 -> _window_tails computed once and cached.
+        self.assertEqual(pq._window_tails.call_count, 1)
+
+
+class TestTpu1P1DWave34HostAndRaidenOpt(unittest.TestCase):
+    """Wave-34 unit coverage: node-fanout empty-poll SHM fast path, high-RAM host staging auto-scaling, remaining-token SWA reserve, and SHM checked poll fast path."""
+
+    def test_node_fanout_empty_poll_skips_gloo_with_shm_exchange(self):
+        from sglang.srt.managers.scheduler_components import request_receiver as rr_mod
+
+        rr = rr_mod.SchedulerRequestReceiver(
+            recv_from_tokenizer=None,
+            recv_from_rpc=None,
+            recv_skipper=None,
+            input_blocker=None,
+            mm_receiver=None,
+            server_args=SimpleNamespace(),
+            model_config=SimpleNamespace(is_multimodal=False),
+            max_recv_per_poll=-1,
+            request_retirer=None,
+            get_last_batch=lambda: None,
+            rust_server_mode=False,
+        )
+        broadcaster = MagicMock()
+        broadcaster.broadcast.side_effect = lambda reqs: (
+            reqs if reqs is not None else ["remote-req"]
+        )
+        exchange = MagicMock()
+        tp_group = SimpleNamespace(
+            rank=0,
+            ranks=[0, 1, 2, 3],
+            cpu_group=object(),
+        )
+        parallel = SimpleNamespace(
+            attn_dp_enabled=False,
+            tp_size=4,
+            nnodes=2,
+            tp_group=tp_group,
+        )
+
+        # Empty poll on source rank: exchange returns [[0]], broadcaster.broadcast must NOT be called.
+        exchange.allgather.return_value = [[0], [0], [0], [0]]
+        with (
+            patch.object(rr_mod, "node_fanout_enabled", return_value=True),
+            patch.object(rr_mod, "get_parallel", return_value=parallel),
+            patch.object(rr_mod, "get_node_fanout", return_value=broadcaster) as get_nf,
+            patch.object(rr_mod, "get_shm_exchange", return_value=exchange),
+        ):
+            out = rr._broadcast_reqs_across_ranks([])
+            self.assertEqual(out, [])
+            get_nf.assert_called_once_with(tp_group, 2)
+            broadcaster.broadcast.assert_not_called()
+
+            # Non-src rank with empty poll also skips Gloo and returns [].
+            tp_group.rank = 2
+            out_worker = rr._broadcast_reqs_across_ranks(None)
+            self.assertEqual(out_worker, [])
+            broadcaster.broadcast.assert_not_called()
+
+            # Non-empty poll: exchange reports [[1]], delegates cleanly to broadcaster.broadcast.
+            tp_group.rank = 0
+            exchange.allgather.return_value = [[1], [0], [0], [0]]
+            out_nonempty = rr._broadcast_reqs_across_ranks(["req-1"])
+            self.assertEqual(out_nonempty, ["req-1"])
+            broadcaster.broadcast.assert_called_once_with(["req-1"])
+
+    def test_auto_rank_budget_scales_on_high_ram_hosts_and_respects_overrides(self):
+        from sglang_tpu.disaggregation.raiden.host_pool import (
+            WINDOW_SLOTS_PER_FULL_SLOT,
+            auto_rank_budget_bytes,
+            slots_within_budget,
+        )
+
+        gb = 1024**3
+        # pd222-p256k shape: 2.18 GiB full slot, 0.056 GiB SWA slot, 8 ranks/host.
+        full_slot = int(2.18 * gb)
+        swa_slot = int(0.056 * gb)
+        base_rank = 8.0 * gb
+
+        # Small / CI host (< 256 GiB MemAvailable): unchanged 8 GiB -> 3 full slots.
+        kept_small = auto_rank_budget_bytes(
+            base_budget_bytes=base_rank,
+            local_ranks=8,
+            full_slot_bytes=full_slot,
+            other_slot_bytes_per_group=swa_slot,
+            other_slots_per_full_slot=WINDOW_SLOTS_PER_FULL_SLOT,
+            ceiling=64,
+            env_is_set=False,
+            meminfo_gb=(120.0, 96.0),
+        )
+        self.assertEqual(kept_small, base_rank)
+
+        # Explicit override: always respected even on 768 GiB host.
+        kept_override = auto_rank_budget_bytes(
+            base_budget_bytes=base_rank,
+            local_ranks=8,
+            full_slot_bytes=full_slot,
+            other_slot_bytes_per_group=swa_slot,
+            other_slots_per_full_slot=WINDOW_SLOTS_PER_FULL_SLOT,
+            ceiling=64,
+            env_is_set=True,
+            meminfo_gb=(768.0, 580.0),
+        )
+        self.assertEqual(kept_override, base_rank)
+
+        # Unset on 768 GiB TPU host (~580 GiB free): unlocks SWA c64 concurrency & >=10 full slots.
+        scaled = auto_rank_budget_bytes(
+            base_budget_bytes=base_rank,
+            local_ranks=8,
+            full_slot_bytes=full_slot,
+            other_slot_bytes_per_group=swa_slot,
+            other_slots_per_full_slot=WINDOW_SLOTS_PER_FULL_SLOT,
+            ceiling=64,
+            env_is_set=False,
+            meminfo_gb=(768.0, 580.0),
+        )
+        slots = slots_within_budget(
+            scaled, full_slot + WINDOW_SLOTS_PER_FULL_SLOT * swa_slot, 64
+        )
+        self.assertGreaterEqual(slots, 10)
+        self.assertEqual(min(slots * WINDOW_SLOTS_PER_FULL_SLOT, 64), 64)
+
+    def test_active_reserved_tokens_caps_running_reqs_by_remaining_decode_budget(self):
+        pq = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        pq.num_reserved_decode_tokens = 512
+        pq.token_to_kv_pool_allocator = SimpleNamespace(
+            window_pool_names=lambda: ("window_2047",)
+        )
+        pq._uses_swa_tail_prealloc = lambda: True
+        pq._window_tails = MagicMock(return_value={"window_2047": 512})
+
+        r_near_end = SimpleNamespace(
+            origin_input_ids=[1] * 100,
+            output_ids=[2] * 980,
+            sampling_params=SimpleNamespace(max_new_tokens=1024),
+        )
+        r_early = SimpleNamespace(
+            origin_input_ids=[1] * 100,
+            output_ids=[2] * 10,
+            sampling_params=SimpleNamespace(max_new_tokens=1024),
+        )
+        pq.scheduler = SimpleNamespace(
+            running_batch=SimpleNamespace(reqs=[r_near_end, r_early]),
+            waiting_queue=[],
+        )
+        pq.transfer_queue = SimpleNamespace(queue=SimpleNamespace(items=lambda: ()))
+        pq._host_staged_admission_stats = None
+
+        # r_near_end: cap=1024, generated=980 -> rem=45 (with +1 overlap margin).
+        # r_early: rem=1015 -> capped at 512. Plus 1 pending prealloc req -> 512.
+        reserved = pq._active_reserved_tokens(n_active=3)
+        self.assertEqual(reserved, 45 + 512 + 512)
+
+        # Same prompt_len across running requests caches _window_tails lookup.
+        retractable = pq._running_window_retractable_tokens()
+        self.assertEqual(pq._window_tails.call_count, 1)
+        self.assertEqual(retractable["window_2047"], (512 + 980) + (512 + 10))
+
+    def test_shm_all_reduce_uint8_min_checked_fast_paths(self):
+        from sglang.srt.disaggregation.utils import _shm_all_reduce_uint8_min_checked
+
+        ex = MagicMock()
+        self.assertEqual(_shm_all_reduce_uint8_min_checked([], ex, 1.0), [])
+        ex.allgather_checked.assert_called_once_with(0, (), timeout_s=1.0)
+
+        # Identical words across peers returns exact input list without mismatch work.
+        polls = [2]
+        ex.allgather_checked.reset_mock()
+        ex.allgather_checked.return_value = [[1, 2], [1, 2]]
+        res = _shm_all_reduce_uint8_min_checked(polls, ex, 1.0)
+        self.assertIs(res, polls)
+
+        # Multi-word diverging polls across ranks reduces elementwise MIN accurately.
+        polls7 = [3, 4, 2, 5, 4, 3, 2]
+        w0_a = sum((v & 0xFF) << (8 * i) for i, v in enumerate(polls7[:5]))
+        w1_a = sum((v & 0xFF) << (8 * i) for i, v in enumerate(polls7[5:]))
+        peer7 = [3, 1, 2, 5, 2, 3, 0]
+        w0_b = sum((v & 0xFF) << (8 * i) for i, v in enumerate(peer7[:5]))
+        w1_b = sum((v & 0xFF) << (8 * i) for i, v in enumerate(peer7[5:]))
+        ex.allgather_checked.return_value = [[7, w0_a, w1_a], [7, w0_b, w1_b]]
+        res7 = _shm_all_reduce_uint8_min_checked(polls7, ex, 1.0)
+        self.assertEqual(res7, [3, 1, 2, 5, 2, 3, 0])
+
+
 if __name__ == "__main__":
     unittest.main()
