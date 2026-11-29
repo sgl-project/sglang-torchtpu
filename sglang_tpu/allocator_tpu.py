@@ -78,21 +78,30 @@ def alloc_extend_vectorized_cpu(
     Request 0 gets [23, 40, 41, 42, 43, 108], request 1 gets [140, 141],
     and request 2 gets [49, 50, 51]. Free page 42 is unused.
     """
-    # Fast path for bs=1, prefix_len=0 (1P1D prealloc, SWA tail, fresh single-req prefill):
-    # directly broadcast page bases + offsets instead of allocating 12 full-length int64 temps.
-    if prefix_lens.numel() == 1 and int(prefix_lens[0]) == 0:
-        total = int(seq_lens[0])
+    # Fast path for bs=1 (chunked prefill, shared-prefix LC extend, 1P1D prealloc,
+    # SWA tail, fresh single-req prefill): compute up to 3 contiguous runs directly
+    # without allocating 16 full-length int64 intermediate tensors.
+    if prefix_lens.numel() == 1:
+        prefix0 = int(prefix_lens[0])
+        total = int(seq_lens[0]) - prefix0
         if total <= 0:
             return
-        num_pages = (total + page_size - 1) // page_size
         offsets = _get_page_offsets(page_size, out_indices.dtype)
-        if num_pages == 1:
-            base = int(free_pages[0]) * page_size
-            out_indices[:total] = offsets[:total] + base
-            return
-        pages = free_pages[:num_pages].to(out_indices.dtype)
-        slots = (pages.unsqueeze(1) * page_size + offsets).reshape(-1)
-        out_indices[:total] = slots[:total]
+        page_offset = prefix0 % page_size
+        num1 = min(total, page_size - page_offset) if page_offset > 0 else 0
+        if num1 > 0:
+            out_indices[:num1] = offsets[:num1] + (int(last_loc[0]) + 1)
+        rem = total - num1
+        if rem > 0:
+            num_new_pages = (rem + page_size - 1) // page_size
+            if num_new_pages == 1:
+                out_indices[num1:total] = offsets[:rem] + (
+                    int(free_pages[0]) * page_size
+                )
+            else:
+                pages = free_pages[:num_new_pages].to(out_indices.dtype)
+                slots = (pages.unsqueeze(1) * page_size + offsets).reshape(-1)
+                out_indices[num1:total] = slots[:rem]
         return
 
     prefix_lens = prefix_lens.to(torch.int64)
@@ -265,19 +274,21 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         out_indices_cpu: torch.Tensor = None,
         return_host: bool = False,
     ):
-        single_prefix0 = (
-            prefix_lens_cpu.numel() == 1 and int(prefix_lens_cpu[0]) == 0
-        )
+        single_req = prefix_lens_cpu.numel() == 1
+        prefix0 = int(prefix_lens_cpu[0]) if single_req else -1
+        single_aligned = single_req and prefix0 % self.page_size == 0
         if self.debug_mode:
             assert torch.all(
                 (last_loc + 1) % self.page_size == prefix_lens % self.page_size
             )
 
         if num_new_pages is None:
-            if single_prefix0:
+            if single_req:
                 num_new_pages_item = (
                     int(seq_lens_cpu[0]) + self.page_size - 1
-                ) // self.page_size
+                ) // self.page_size - (
+                    (prefix0 + self.page_size - 1) // self.page_size
+                )
             else:
                 num_new_pages_item = get_num_new_pages(
                     seq_lens=seq_lens_cpu,
@@ -295,8 +306,8 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         else:
             free_pages_cpu = torch.empty((0,), dtype=torch.int32, device="cpu")
 
-        if single_prefix0 and return_host and out_indices_cpu is None:
-            total = int(seq_lens_cpu[0])
+        if single_aligned and return_host and out_indices_cpu is None:
+            total = int(seq_lens_cpu[0]) - prefix0
             if total <= 0:
                 out_indices = torch.empty((0,), dtype=torch.int32, device="cpu")
             elif num_new_pages_item == 1:
@@ -316,7 +327,7 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
                     dtype=torch.int32,
                     device="cpu",
                 )
-            last_loc_host = last_loc if single_prefix0 else last_loc.cpu()
+            last_loc_host = last_loc if single_aligned else last_loc.cpu()
             alloc_extend_vectorized_cpu(
                 prefix_lens_cpu,
                 seq_lens_cpu,
@@ -474,7 +485,7 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
                         "KV page allocator released pages that are already free: "
                         f"{ids_np[already_free].tolist()}"
                     )
-                if n <= 64:
+                if n <= 128:
                     if len(set(ids_np.tolist())) != n:
                         unique_ids, counts = np.unique(ids_np, return_counts=True)
                         raise RuntimeError(
@@ -482,8 +493,9 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
                             f"{unique_ids[counts > 1].tolist()}"
                         )
                 else:
-                    unique_ids, counts = np.unique(ids_np, return_counts=True)
-                    if unique_ids.size != n:
+                    sorted_ids = np.sort(ids_np)
+                    if bool(np.any(sorted_ids[1:] == sorted_ids[:-1])):
+                        unique_ids, counts = np.unique(ids_np, return_counts=True)
                         raise RuntimeError(
                             "KV page allocator released pages twice in one call: "
                             f"{unique_ids[counts > 1].tolist()}"

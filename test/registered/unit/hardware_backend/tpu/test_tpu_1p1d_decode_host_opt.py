@@ -3297,5 +3297,229 @@ class TestTpu1P1DWave34HostAndRaidenOpt(unittest.TestCase):
         self.assertEqual(res7, [3, 1, 2, 5, 2, 3, 0])
 
 
+class TestTpu1P1DWave35AllocatorAndSwaDeltaOpt(CustomTestCase):
+    def test_alloc_extend_vectorized_cpu_bs1_prefix_gt0_parity(self):
+        from sglang_tpu.allocator_tpu import alloc_extend_vectorized_cpu
+
+        def _ref_single(prefix0, seq0, last0, free_pages, page_size):
+            out = []
+            cur = last0
+            pos = prefix0
+            fp_idx = 0
+            while pos < seq0:
+                if pos % page_size == 0:
+                    cur = int(free_pages[fp_idx]) * page_size
+                    fp_idx += 1
+                else:
+                    cur += 1
+                out.append(cur)
+                pos += 1
+            return out
+
+        cases = [
+            # (page_size, prefix0, seq0, last0, free_pages)
+            (16, 0, 0, -1, []),
+            (16, 512, 512, 8191, []),
+            (16, 5, 11, 164, []),  # Fits inside current partial page; free_pages unused.
+            (16, 5, 20, 164, [42]),  # Partial current + 1 partial new page.
+            (16, 5, 32, 164, [42]),  # Partial current + 1 exact new page.
+            (16, 5, 41, 164, [42, 9]),  # Partial current + 1 full + 1 partial.
+            (512, 513, 1540, 2048, [11, 25, 3]),  # 511 + 512 + 4 on 512B pages.
+            (512, 1024, 2560, 999999, [7, 13, 29]),  # Aligned prefix0 > 0, whole pages.
+            (512, 1024, 2565, 999999, [7, 13, 29, 31]),  # Aligned prefix0 > 0 + tail.
+        ]
+        for page_size, prefix0, seq0, last0, fp in cases:
+            total = seq0 - prefix0
+            out = torch.full((max(total, 1),), -777, dtype=torch.int32)
+            free_t = torch.tensor(fp, dtype=torch.int32)
+            alloc_extend_vectorized_cpu(
+                torch.tensor([prefix0], dtype=torch.int64),
+                torch.tensor([seq0], dtype=torch.int64),
+                torch.tensor([last0], dtype=torch.int64),
+                free_t,
+                out,
+                page_size,
+            )
+            expected = _ref_single(prefix0, seq0, last0, fp, page_size)
+            self.assertEqual(out[:total].tolist(), expected)
+
+    def test_tpu_allocator_aligned_prefix_gt0_and_mark_released_512(self):
+        alloc = TpuPagedTokenToKVPoolAllocator(
+            size=600 * 512,
+            page_size=512,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+
+        class _NoCpuTouch:
+            device = SimpleNamespace(type="tpu")
+
+            def cpu(self):
+                raise AssertionError("page-aligned bs=1 alloc_extend must not sync last_loc")
+
+        out = alloc.alloc_extend(
+            prefix_lens=torch.tensor([1024], dtype=torch.int64),
+            prefix_lens_cpu=torch.tensor([1024], dtype=torch.int64),
+            seq_lens=torch.tensor([2560], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([2560], dtype=torch.int64),
+            last_loc=_NoCpuTouch(),
+            extend_num_tokens=1536,
+            return_host=True,
+        )
+        self.assertIsNotNone(out)
+        self.assertEqual(out.device.type, "cpu")
+        self.assertEqual(out.numel(), 1536)
+        self.assertEqual(out[::512].tolist(), [512, 1024, 1536])
+
+        # Allocate 512 pages and verify O(n) n<=4096 _mark_released clean & duplicate paths.
+        big = alloc.alloc(512 * 512)
+        self.assertEqual(big.numel(), 512 * 512)
+        alloc.free(big)
+
+        # Freeing a page-id tensor with a duplicate page at n=512 still detects double-free.
+        big2 = alloc.alloc(512 * 512)
+        dup_pages = big2[::512] // 512
+        dup_pages[-1] = dup_pages[0]
+        with self.assertRaises(RuntimeError):
+            alloc.free_page_ids(dup_pages)
+
+    def test_alloc_extend_swa_tail_aligned_prefix_gt0_fast_path_parity(self):
+        import sglang.srt.mem_cache.allocator.swa as swa_mod
+
+        ps = 512
+        num_full_pages = 16
+        num_swa_pages = 16
+
+        def _build_swa(debug_mode: bool):
+            full_alloc = TpuPagedTokenToKVPoolAllocator(
+                size=num_full_pages * ps,
+                page_size=ps,
+                dtype=torch.bfloat16,
+                device="cpu",
+                kvcache=None,
+                need_sort=False,
+            )
+            swa_alloc = TpuPagedTokenToKVPoolAllocator(
+                size=num_swa_pages * ps,
+                page_size=ps,
+                dtype=torch.bfloat16,
+                device="cpu",
+                kvcache=None,
+                need_sort=False,
+            )
+            full_alloc.debug_mode = debug_mode
+            swa_alloc.debug_mode = debug_mode
+            mapping = torch.full(
+                ((num_full_pages + 1) * ps + 1,), -1, dtype=torch.int64, device="cpu"
+            )
+            kvcache = SimpleNamespace(
+                full_to_swa_index_mapping=mapping,
+                swa_req_ring_size=None,
+                translate_loc_from_full_to_swa=lambda idx: mapping[idx.long()],
+                _swa_map_version=0,
+            )
+            alloc = SWATokenToKVPoolAllocator.__new__(SWATokenToKVPoolAllocator)
+            alloc._size_full = num_full_pages * ps
+            alloc._size_swa = num_swa_pages * ps
+            alloc.page_size = ps
+            alloc.dtype = torch.bfloat16
+            alloc.device = "cpu"
+            alloc._kvcache = kvcache
+            alloc._swa_req_ring = False
+            alloc.full_attn_allocator = full_alloc
+            alloc.swa_attn_allocator = swa_alloc
+            alloc.full_to_swa_index_mapping = mapping
+            alloc.draft_swa_sidecar = None
+            alloc.kv_free_fence = None
+            return alloc
+
+        class _NoCpuTouch:
+            device = SimpleNamespace(type="tpu")
+
+            def cpu(self):
+                raise AssertionError("fast path must not touch last_loc")
+
+        fast_alloc = _build_swa(debug_mode=False)
+        ref_alloc = _build_swa(debug_mode=True)
+
+        prefix0 = 1024  # Page-aligned prefix > 0 (e.g. 1P1D radix cache hit).
+        seq0 = 3587  # extend=2563 tokens, 6 full pages (last partial=3).
+        swa_tail_len = 1539  # tail_start=1024 (aligned to ps=512): 2 zeroed non-tail pages + 4 tail pages.
+        extend = seq0 - prefix0
+        prefix_t = torch.tensor([prefix0], dtype=torch.int64)
+        seq_t = torch.tensor([seq0], dtype=torch.int64)
+        ref_last = torch.tensor([3 * ps - 1], dtype=torch.int64)
+
+        with (
+            patch.object(swa_mod, "_is_tpu", True),
+            patch.object(
+                swa_mod,
+                "TpuPagedTokenToKVPoolAllocator",
+                TpuPagedTokenToKVPoolAllocator,
+                create=True,
+            ),
+        ):
+            host_buf = torch.empty((extend + 8,), dtype=torch.int32)
+            out_fast = fast_alloc.alloc_extend_swa_tail(
+                prefix_lens=prefix_t,
+                prefix_lens_cpu=prefix_t,
+                seq_lens=seq_t,
+                seq_lens_cpu=seq_t,
+                last_loc=_NoCpuTouch(),
+                extend_num_tokens=extend,
+                swa_tail_len=swa_tail_len,
+                out_indices_cpu=host_buf,
+                return_host=True,
+            )
+            out_ref = ref_alloc.alloc_extend_swa_tail(
+                prefix_lens=prefix_t,
+                prefix_lens_cpu=prefix_t,
+                seq_lens=seq_t,
+                seq_lens_cpu=seq_t,
+                last_loc=ref_last,
+                extend_num_tokens=extend,
+                swa_tail_len=swa_tail_len,
+                return_host=True,
+            )
+
+        self.assertEqual(out_fast.tolist(), out_ref.tolist())
+        self.assertTrue(
+            torch.equal(
+                fast_alloc.full_to_swa_index_mapping,
+                ref_alloc.full_to_swa_index_mapping,
+            )
+        )
+        # Non-tail pages [0:1024] zeroed; tail tokens mapped identically to SWA pool.
+        self.assertTrue(
+            torch.all(
+                fast_alloc.full_to_swa_index_mapping[out_fast[:-swa_tail_len].long()] == 0
+            )
+        )
+        self.assertGreaterEqual(
+            getattr(fast_alloc.full_to_swa_index_mapping, "_tpu_swa_map_version", 0), 1
+        )
+
+    def test_kv_to_page_indices_cpu_fast_path(self):
+        from sglang.srt.mem_cache.common import kv_to_page_indices
+
+        for ps in (512, 12):
+            for dtype in (torch.int32, torch.int64):
+                t = torch.arange(0, 5 * ps, dtype=dtype)
+                res = kv_to_page_indices(t, ps)
+                ref = (t[::ps] // ps).cpu().numpy()
+                np.testing.assert_array_equal(res, ref)
+                self.assertEqual(res.dtype, ref.dtype)
+
+        empty = torch.empty((0,), dtype=torch.int32)
+        np.testing.assert_array_equal(kv_to_page_indices(empty, 512), np.empty((0,), dtype=np.int32))
+
+        with_neg = torch.tensor([-512, *([0] * 511), 1024, *([0] * 511)], dtype=torch.int32)
+        np.testing.assert_array_equal(
+            kv_to_page_indices(with_neg, 512), np.array([-1, 2], dtype=np.int32)
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

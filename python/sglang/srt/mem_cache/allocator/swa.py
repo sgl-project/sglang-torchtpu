@@ -545,7 +545,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         if (
             _is_tpu
             and (return_host or out_indices_cpu is not None)
-            and prefix0 == 0
+            and prefix0 % ps == 0
             and swa_tail_len > 0
             and tail_start % ps == 0
             and mapping.device.type == "cpu"
@@ -701,7 +701,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             if (
                 _is_tpu
                 and mapping.device.type == "cpu"
-                and int(prefix_lens_cpu[0]) == 0
+                and int(prefix_lens_cpu[0]) % self.page_size == 0
                 and non_tail.numel() >= self.page_size
                 and (mapping.numel() - 1) % self.page_size == 0
             ):
