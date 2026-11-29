@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import (
@@ -89,6 +90,18 @@ class SchedulerInvariantChecker:
     recent_busy_msgs: Deque[str] = field(
         default_factory=lambda: deque(maxlen=BUSY_MEM_CHECK_LOG_RING_SIZE)
     )
+    # Minimum interval before repeating an identical unchanged CheckPhase.IDLE
+    # scan; any non-idle phase, pool free-count delta, or due-check change
+    # invalidates immediately so busy->idle transitions are always checked live.
+    idle_recheck_interval_s: float = 1.0
+    _idle_clean: bool = field(default=False, init=False, repr=False)
+    _last_idle_check_ts: float = field(default=0.0, init=False, repr=False)
+    _last_idle_due_sig: Optional[Tuple[int, ...]] = field(
+        default=None, init=False, repr=False
+    )
+    _last_idle_pool_sig: Optional[Tuple[Optional[int], ...]] = field(
+        default=None, init=False, repr=False
+    )
     checks: Dict[CheckPhase, List[StateCheck]] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -149,16 +162,58 @@ class SchedulerInvariantChecker:
     def _idle_pool_checks_due(self) -> bool:
         return not self.get_skip_idle_pool_checks()
 
+    def _quick_idle_pool_sig(self) -> Tuple[Optional[int], ...]:
+        """Return an O(1), lock-free snapshot of free slot/page counts."""
+        req_pool = self.req_to_token_pool
+        req_slots = getattr(req_pool, "free_slots", None)
+        req_len = (
+            len(req_slots)
+            if isinstance(req_slots, (list, tuple, set, deque))
+            else None
+        )
+
+        def _pages_len(a: object) -> Optional[int]:
+            fp = getattr(a, "free_pages", None)
+            return len(fp) if isinstance(fp, (torch.Tensor, list, tuple)) else None
+
+        alloc = self.token_to_kv_pool_allocator
+        return (
+            req_len,
+            _pages_len(alloc),
+            _pages_len(getattr(alloc, "full_attn_allocator", None)),
+            _pages_len(getattr(alloc, "swa_attn_allocator", None)),
+        )
+
     def run(self, phase: CheckPhase, batch: Optional[ScheduleBatch] = None) -> None:
         """Run the checks at `phase` that are due, in registration order.
         LAUNCH and RESULT checks get `batch`. BUSY runs only when `batch` is
         the batch the iteration ran (None skips it). BUSY and IDLE record the
-        sanity-check stage: IDLE on every run, BUSY when a check is due."""
+        sanity-check stage: IDLE when due or rechecked, BUSY when a check is due."""
         if phase is CheckPhase.BUSY and batch is None:
             return
+        if phase is not CheckPhase.IDLE:
+            self._idle_clean = False
         due = [check for check in self.checks[phase] if check.when()]
         args = () if batch is None else (batch,)
-        if phase is CheckPhase.IDLE or (phase is CheckPhase.BUSY and due):
+        if phase is CheckPhase.IDLE:
+            due_sig = tuple(id(check.fn) for check in due)
+            pool_sig = self._quick_idle_pool_sig()
+            now = time.monotonic()
+            if (
+                self._idle_clean
+                and self.idle_recheck_interval_s > 0
+                and not self.unended
+                and due_sig == self._last_idle_due_sig
+                and pool_sig == self._last_idle_pool_sig
+                and (now - self._last_idle_check_ts) < self.idle_recheck_interval_s
+            ):
+                return
+            self._run_in_sanity_stage(due)
+            self._idle_clean = not self.unended
+            self._last_idle_check_ts = now
+            self._last_idle_due_sig = due_sig
+            self._last_idle_pool_sig = pool_sig
+        elif phase is CheckPhase.BUSY and due:
             self._run_in_sanity_stage(due)
         else:
             for check in due:
@@ -653,6 +708,7 @@ class SchedulerInvariantChecker:
         request. A request never re-enters the batch while one does, which is what
         lets `Scheduler.still_in_batch` look at the batch lists alone. Gated like
         the request-list check."""
+        self._idle_clean = False
         if not envs.SGLANG_ENABLE_RUNNING_REQS_CHECK.get():
             return
         self._raise_if_any(
@@ -718,6 +774,7 @@ class SchedulerInvariantChecker:
     def expect_output(self, req: Req) -> None:
         """Record that `req`, now kept by the scheduler, owes a final output and
         an exit through the retirer."""
+        self._idle_clean = False
         if envs.SGLANG_ENABLE_RUNNING_REQS_CHECK.get():
             self.unended.add(req)
 

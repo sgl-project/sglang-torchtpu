@@ -681,7 +681,8 @@ class PrefillBootstrapQueue:
                     f"Unexpected poll state {poll} for req {req.rid} in move_bootstrapped"
                 )
 
-        move(bootstrapped_reqs, dst)
+        if bootstrapped_reqs:
+            move(bootstrapped_reqs, dst)
 
         return bootstrapped_reqs
 
@@ -924,9 +925,10 @@ class SchedulerDisaggregationPrefillMixin:
         return ev is None or envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get()
 
     def _yield_gil_if_needed(self: Scheduler) -> None:
-        if self.dp_tp_group.world_size == 1:
-            # No collective parks this thread at shard size 1. A bounded sleep lets
-            # bootstrap, transfer and cache workers reacquire the GIL.
+        if self.dp_tp_group.world_size == 1 or _is_tpu:
+            # No collective parks this thread at shard size 1, and TPU shards
+            # may spin on SHM collectives; yield briefly so bootstrap/transfer
+            # threads can reacquire the GIL.
             time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)
 
     @torch.no_grad()
@@ -1531,19 +1533,20 @@ class SchedulerDisaggregationPrefillMixin:
                 if "speed_gb_s" in metrics:
                     self.metrics_reporter.kv_transfer_speed_gb_s = metrics["speed_gb_s"]
 
-        # Stream requests which have finished transfer
-        self.output_streamer.stream_output(
-            done_reqs,
-            any(req.return_logprob for req in done_reqs),
-            None,
-        )
-        for req in done_reqs:
-            req: Req
-
-            maybe_release_metadata_buffer(
-                req, self.req_to_metadata_buffer_idx_allocator
+        if done_reqs:
+            # Stream requests which have finished transfer
+            self.output_streamer.stream_output(
+                done_reqs,
+                any(req.return_logprob for req in done_reqs),
+                None,
             )
-            self._release_mm_inputs(req)
+            for req in done_reqs:
+                req: Req
+
+                maybe_release_metadata_buffer(
+                    req, self.req_to_metadata_buffer_idx_allocator
+                )
+                self._release_mm_inputs(req)
 
         return done_reqs
 

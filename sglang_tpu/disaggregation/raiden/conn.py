@@ -1356,6 +1356,18 @@ class RaidenKVManager(
             )
         return interval
 
+    def _has_waiting_chunk_pulls(self) -> bool:
+        """Whether queued chunk announcements are blocked behind an active pull."""
+        decode = self._decode
+        pulling = self._pulling
+        return (
+            self.chunked_transfer
+            and decode is not None
+            and pulling is not None
+            and bool(decode.chunk_queue)
+            and bool(len(pulling))
+        )
+
     def _listen(self) -> None:
         # chunked_transfer and _pipeline are only known after set_kv_caches,
         # which runs after this thread starts; _sweep_pulls checks them per sweep.
@@ -1363,6 +1375,12 @@ class RaidenKVManager(
         stop = self._stop_listener
         next_sweep = time.monotonic() + self._listener_sweep_interval_s
         while stop is None or not stop.is_set():
+            if sweeps and self._has_waiting_chunk_pulls():
+                active_limit = time.monotonic() + min(
+                    self._listener_sweep_interval_s, 0.02
+                )
+                if next_sweep > active_limit:
+                    next_sweep = active_limit
             try:
                 ready = not sweeps or self.server_socket.poll(
                     max(0, int((next_sweep - time.monotonic()) * 1000))
@@ -1381,8 +1399,12 @@ class RaidenKVManager(
             if sweeps and time.monotonic() >= next_sweep:
                 now = time.monotonic()
                 interval = self._listener_sweep_interval_s
-                next_sweep = now + interval
-                if now - self._last_scheduler_drain < interval:
+                waiting_chunks = self._has_waiting_chunk_pulls()
+                effective_interval = (
+                    min(interval, 0.02) if waiting_chunks else interval
+                )
+                next_sweep = now + effective_interval
+                if now - self._last_scheduler_drain < effective_interval:
                     continue
                 try:
                     self._sweep_pulls()

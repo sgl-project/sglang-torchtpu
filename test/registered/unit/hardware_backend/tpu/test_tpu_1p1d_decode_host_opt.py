@@ -2861,5 +2861,261 @@ class TestTpu1P1DWave32HostAndRaidenOpt(CustomTestCase):
             reset_context()
 
 
+class TestTpu1P1DWave33HostAndRaidenOpt(CustomTestCase):
+    def test_invariant_checker_deduplicates_unchanged_idle_ticks_and_catches_changes(
+        self,
+    ):
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.managers.scheduler_components.invariant_checker import (
+            SchedulerInvariantChecker,
+        )
+        from sglang.srt.managers.scheduler_components.pool_stats_observer import (
+            PoolStats,
+        )
+        from sglang.srt.managers.scheduler_components.state_check import CheckPhase
+        from sglang.test.test_utils import published_topology
+
+        ps = PoolStats(
+            full_num_used=0,
+            full_token_usage=0.0,
+            full_available_size=64,
+            full_evictable_size=0,
+            full_capacity=64,
+            windows=(),
+            is_hybrid_ssm=False,
+        )
+        req_pool = SimpleNamespace(
+            free_slots=[0, 1, 2, 3],
+            size=4,
+            pre_alloc_size=0,
+        )
+        alloc = SimpleNamespace(free_pages=torch.arange(1, 65, dtype=torch.int32))
+        observer = SimpleNamespace(
+            get_pool_stats=MagicMock(return_value=ps),
+            session_held_tokens=lambda: 0,
+            session_held_req_count=lambda: 0,
+            storage=SimpleNamespace(accounting_violations=lambda: []),
+        )
+        tree_cache = SimpleNamespace(
+            full_protected_size=lambda: 0,
+            full_evictable_size=lambda: 0,
+            protected_size=lambda: 0,
+            evictable_size=lambda: 0,
+            supports_prefix_sharing=lambda: True,
+            supports_swa=lambda: False,
+            supports_mamba=lambda: False,
+            sanity_check=MagicMock(),
+        )
+        checker = SchedulerInvariantChecker(
+            disaggregation_mode=DisaggregationMode.NULL,
+            page_size=1,
+            tree_cache=tree_cache,
+            token_to_kv_pool_allocator=alloc,
+            req_to_token_pool=req_pool,
+            pool_stats_observer=observer,
+            scheduler_stage_metrics=None,
+            idle_recheck_interval_s=10.0,
+        )
+
+        with published_topology():
+            # Repeated unchanged IDLE ticks execute get_pool_stats() once.
+            for _ in range(5):
+                checker.run(CheckPhase.IDLE)
+            self.assertEqual(observer.get_pool_stats.call_count, 1)
+
+            # Direct pool free_pages mutation invalidates the O(1) signature immediately.
+            alloc.free_pages = torch.arange(1, 65, dtype=torch.int32)[:-1]
+            observer.get_pool_stats.return_value = PoolStats(
+                full_num_used=1,
+                full_token_usage=1.0 / 64.0,
+                full_available_size=63,
+                full_evictable_size=1,
+                full_capacity=64,
+                windows=(),
+                is_hybrid_ssm=False,
+            )
+            tree_cache.evictable_size = lambda: 1
+            checker.run(CheckPhase.IDLE)
+            self.assertEqual(observer.get_pool_stats.call_count, 2)
+
+            # FLUSH / BUSY transitions mark idle dirty immediately.
+            checker.run(CheckPhase.FLUSH)
+            self.assertEqual(observer.get_pool_stats.call_count, 3)
+            checker.run(CheckPhase.IDLE)
+            self.assertEqual(observer.get_pool_stats.call_count, 4)
+
+    def test_serde_aux_blob_round_trip_handles_empty_and_binary_slots(self):
+        import ctypes
+        from sglang_tpu.disaggregation.raiden.serde import (
+            read_aux_blob,
+            write_aux_blob,
+        )
+
+        slot0 = (ctypes.c_byte * 16)()
+        slot1 = (ctypes.c_byte * 0)()
+        slot2 = (ctypes.c_byte * 24)()
+        src0 = bytes(range(8))
+        src2 = b"\x00\xff\x01\xfe" * 3
+        (ctypes.c_byte * 8).from_address(ctypes.addressof(slot0) + 8)[:] = src0
+        (ctypes.c_byte * 12).from_address(ctypes.addressof(slot2) + 12)[:] = src2
+
+        ptrs = [
+            ctypes.addressof(slot0),
+            ctypes.addressof(slot1),
+            ctypes.addressof(slot2),
+        ]
+        lens = [8, 0, 12]
+        blob = read_aux_blob(ptrs, lens, aux_index=1)
+
+        dst0 = (ctypes.c_byte * 16)()
+        dst1 = (ctypes.c_byte * 0)()
+        dst2 = (ctypes.c_byte * 24)()
+        d_ptrs = [
+            ctypes.addressof(dst0),
+            ctypes.addressof(dst1),
+            ctypes.addressof(dst2),
+        ]
+        write_aux_blob(d_ptrs, lens, aux_index=1, blob=blob)
+
+        self.assertEqual(ctypes.string_at(d_ptrs[0] + 8, 8), src0)
+        self.assertEqual(ctypes.string_at(d_ptrs[2] + 12, 12), src2)
+
+    def test_raiden_has_waiting_chunk_pulls_gates_active_sweep(self):
+        from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
+
+        class _Pulling:
+            def __len__(self):
+                return 1
+
+        mgr = object.__new__(RaidenKVManager)
+        mgr.chunked_transfer = True
+        mgr._decode = SimpleNamespace(chunk_queue={})
+        mgr._pulling = _Pulling()
+        self.assertFalse(mgr._has_waiting_chunk_pulls())
+
+        mgr._decode.chunk_queue[7] = [("7#0", 7, [0], [1], "tcp://127.0.0.1:1")]
+        self.assertTrue(mgr._has_waiting_chunk_pulls())
+
+        mgr.chunked_transfer = False
+        self.assertFalse(mgr._has_waiting_chunk_pulls())
+
+    def test_move_preallocated_lazy_budget_refresh_and_window_cache(self):
+        from sglang.srt.managers.scheduler_components.request_list import (
+            IndexedReqList,
+            ListKind,
+            move,
+        )
+
+        pq = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        pq.pp_size = 1
+        pq.gloo_group = object()
+        pq.tp_rank = 0
+        pq.defer_publish = False
+        pq._defer_publish = False
+        pq.enable_staging = False
+        pq.draft_kv_ring = None
+        pq._uses_swa_reservation = lambda: True
+        pq._uses_swa_tail_prealloc = lambda: True
+        pq._storage = lambda: None
+        pq._hicache_pending_restore_tokens = lambda: 0
+        pq._retracted_token_counts = lambda: (0, {})
+        pq._running_window_retractable_tokens = lambda: {"window_2047": 0}
+        pq._resolve_pending_reqs = lambda: None
+        pq._update_handshake_waiters = lambda *a, **kw: None
+        pq.note_destinations_queued = lambda n: None
+        pq.req_to_token_pool = SimpleNamespace(
+            available_size=lambda: 10, holds_state_slots=False
+        )
+        pq.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
+            available_size=lambda: 10
+        )
+        pq.token_to_kv_pool_allocator = SimpleNamespace(
+            page_size=512, window_pool_names=lambda: ("window_2047",), state=None
+        )
+        pq.tree_cache = SimpleNamespace()
+        pq.scheduler = SimpleNamespace(
+            running_batch=SimpleNamespace(reqs=[]),
+            waiting_queue=[],
+            enable_priority_scheduling=False,
+            enable_hisparse=False,
+            enable_lora=False,
+            enable_decode_hicache=False,
+            metrics_reporter=SimpleNamespace(enable_metrics=False),
+            request_retirer=SimpleNamespace(release=lambda *a, **kw: None),
+        )
+        pq.num_reserved_decode_tokens = 8
+        pq._window_tails = MagicMock(return_value={"window_2047": 512})
+        pq._prealloc_required = MagicMock(
+            return_value=(512, {"window_2047": 512})
+        )
+        pq._pending_state_slots = lambda req: 0
+        pq._prealloc_demand = lambda req, full_toks, **kw: (full_toks, kw)
+        pq._prealloc_reservation_fits = lambda *a, **kw: True
+        pq._reclaim_prealloc_capacity = lambda *a, **kw: None
+        pq._pre_alloc = lambda req, *a, **kw: torch.zeros(1, dtype=torch.int32)
+        pq._publish_destination = lambda **kw: None
+        pq.queue = IndexedReqList(ListKind.PD_PREALLOC, req_of=lambda x: x.req)
+        dst = IndexedReqList(ListKind.PD_RECEIVING, req_of=lambda x: x.req)
+        pq.transfer_queue = SimpleNamespace(queue=dst)
+
+        def _make_dreq(rid):
+            req = SimpleNamespace(
+                rid=rid,
+                finished_reason=None,
+                origin_input_ids=[1],
+                output_ids=[],
+                sampling_params=SimpleNamespace(max_new_tokens=8),
+                kv=SimpleNamespace(protect_prefix=lambda n: None),
+                priority=0,
+                lora_id=None,
+                linker_offload_skip_prefix_len=0,
+                owner_list=None,
+            )
+            dreq = SimpleNamespace(
+                req=req,
+                kv_receiver=SimpleNamespace(clear=lambda: None, abort=lambda: None),
+                waiting_for_input=True,
+                is_rebootstrap=False,
+            )
+            return dreq
+
+        reqs = [_make_dreq("r0"), _make_dreq("r1"), _make_dreq("r2")]
+        reqs[2].waiting_for_input = False
+        move(reqs, pq.queue)
+
+        with (
+            patch.object(
+                pq, "_allocatable_token_budgets", return_value=10000
+            ) as mock_full_budget,
+            patch.object(
+                pq,
+                "_window_allocatable_token_budgets",
+                return_value={"window_2047": 10000},
+            ) as mock_win_budget,
+            patch.object(
+                decode_mod,
+                "get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_host_receive_threshold=1.0,
+                    disaggregation_decode_enable_radix_cache=False,
+                ),
+            ),
+            patch.object(
+                decode_mod,
+                "get_memory",
+                return_value=SimpleNamespace(disable_radix_cache=True),
+            ),
+        ):
+            admitted, failed = pq.move_preallocated(dst)
+
+        self.assertEqual(len(admitted), 2)
+        self.assertEqual(len(failed), 0)
+        # Initial budget (1) + lazy refresh before r1 (1); r2 is not waiting_for_input -> skipped.
+        self.assertEqual(mock_full_budget.call_count, 2)
+        self.assertEqual(mock_win_budget.call_count, 2)
+        # Same fill_len across r0 & r1 -> _window_tails computed once and cached.
+        self.assertEqual(pq._window_tails.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
