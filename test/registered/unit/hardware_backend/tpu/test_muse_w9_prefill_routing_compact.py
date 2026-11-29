@@ -1127,3 +1127,166 @@ def test_w34_compact_block_align_headroom_and_qblock_stack_mxu():
             .compile()
         )
         assert comp_qb10 is not None
+
+
+def test_w35_xlu_gather_inv_perm_and_compact_2sp():
+    """Verify Wave-24 w35 XLU take_along_axis(axis=1) inv_perm + compact stagger + 2-SP parity and TPU7x AOT."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.routing_pallas import (
+        pallas_compact_local_packed_keys,
+        pallas_local_inv_perm_and_counts,
+    )
+
+    eager_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    rng = np.random.default_rng(20261135)
+
+    with _tpu7x_cpu_context(interpret=False):
+        # 1. pallas_local_inv_perm_and_counts (native_pack=True): XLU gather + 7-roll tie_8 + 2-SP
+        #    across EP=8/16, pad sentinels, duplicate slots, and both () & (1,) scalar shapes.
+        for ep_sz, e_loc, t_loc, has_pad, rk, wrap_1d in (
+            (8, 36, 256, False, 3, False),
+            (16, 22, 256, True, 9, True),
+        ):
+            n_exp = ep_sz * e_loc
+            n_bkt = n_exp + (1 if has_pad else 0)
+            g_np = rng.integers(0, n_exp, size=(ep_sz * t_loc, 8), dtype=np.int32)
+            # Inject intra-token duplicates across multiple slots/groups to stress 7-roll tie_8.
+            loc_start = rk * t_loc
+            g_np[loc_start + 7, :] = rk * e_loc + 5
+            g_np[loc_start + 19, [1, 3, 6]] = rk * e_loc + 2
+            g_np[loc_start + 127, [0, 7]] = 0
+            if has_pad:
+                g_np[loc_start + t_loc - 32 : loc_start + t_loc, :] = n_exp
+            l_np = g_np[loc_start : loc_start + t_loc]
+            go_arg = jnp.asarray([rk * e_loc], jnp.int32) if wrap_1d else jnp.int32(rk * e_loc)
+            me_arg = jnp.asarray([rk], jnp.int32) if wrap_1d else jnp.int32(rk)
+            ip_got, gs_got, hdr_got, tr_got = pallas_local_inv_perm_and_counts(
+                jnp.asarray(l_np),
+                jnp.asarray(g_np),
+                go_arg,
+                me_arg,
+                ep_size=ep_sz,
+                num_local_experts=e_loc,
+                total_id_buckets=n_bkt,
+                has_pad_sentinel=has_pad,
+                zero_local_start=True,
+                native_pack=True,
+                interpret=eager_interp,
+            )
+            ip_exp = (
+                np.argsort(np.argsort(l_np.reshape(-1), kind="stable"))
+                .reshape(t_loc, 8)
+                .astype(np.int32)
+            )
+            assert np.array_equal(np.asarray(ip_got), ip_exp)
+            # Cross-check against native_pack=False reference for exact gs/hdr/t_recv parity.
+            ip_ref, gs_ref, hdr_ref, tr_ref = pallas_local_inv_perm_and_counts(
+                jnp.asarray(l_np),
+                jnp.asarray(g_np),
+                jnp.int32(rk * e_loc),
+                jnp.int32(rk),
+                ep_size=ep_sz,
+                num_local_experts=e_loc,
+                total_id_buckets=n_bkt,
+                has_pad_sentinel=has_pad,
+                zero_local_start=True,
+                native_pack=False,
+                interpret=eager_interp,
+            )
+            assert np.array_equal(np.asarray(ip_got), np.asarray(ip_ref))
+            assert np.array_equal(np.asarray(gs_got), np.asarray(gs_ref))
+            assert np.array_equal(np.asarray(hdr_got), np.asarray(hdr_ref))
+            assert int(tr_got) == int(tr_ref)
+
+        # 2. pallas_compact_local_packed_keys: XLU stagger + 2-SP (both () and (1,) scalar shapes).
+        for rot_rs, wrap_1d in ((False, False), (True, True)):
+            t_glob, ep_sz, e_loc, rk = 8192, 8, 36, 2
+            go_py = rk * e_loc
+            g_np = rng.integers(0, ep_sz * e_loc, size=(t_glob, 8), dtype=np.int32)
+            go_arg = jnp.asarray([go_py], jnp.int32) if wrap_1d else jnp.int32(go_py)
+            me_arg = jnp.asarray([rk], jnp.int32) if wrap_1d else jnp.int32(rk)
+            o32, omid, tier = pallas_compact_local_packed_keys(
+                jnp.asarray(g_np),
+                go_arg,
+                me_arg,
+                num_local_experts=e_loc,
+                ep_size=ep_sz,
+                rotate_rs=rot_rs,
+                interpret=eager_interp,
+            )
+            assert int(tier) == 0
+            tok_bits = max(1, (t_glob - 1).bit_length())
+            sentinel_py = e_loc << tok_bits
+            flat = g_np.reshape(-1)
+            toks = np.repeat(np.arange(t_glob, dtype=np.int32), 8)
+            rel = flat - go_py
+            m = (rel >= 0) & (rel < e_loc)
+            sel_t = toks[m]
+            if rot_rs:
+                ch = t_glob // ep_sz
+                sel_t = (((sel_t // ch) + (ep_sz - 1) - rk) % ep_sz) * ch + (sel_t % ch)
+            exp_keys = np.sort((rel[m] << tok_bits) | sel_t)
+            buf = np.asarray(o32)
+            assert np.array_equal(np.sort(buf[buf < sentinel_py]), exp_keys)
+            assert np.all(buf[buf >= sentinel_py] == sentinel_py)
+
+        # 3. Real libtpu TPU7x AOT compile + IMEM headroom checks (EP=8 2x2x1 & EP=16 2x2x2).
+        for topo_name, ep_sz, e_loc, ip_cap, cmp_cap in (
+            ("tpu7x=2x2x1", 8, 36, 580_000, 410_000),
+            ("tpu7x=2x2x2", 16, 22, 460_000, 410_000),
+        ):
+            topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+            shd = jax.sharding.SingleDeviceSharding(topo.devices[0])
+            sd = jax.ShapeDtypeStruct
+            t_loc = 24576 // ep_sz
+            c_ip = (
+                jax.jit(
+                    lambda l, g, go, me, _ep=ep_sz, _el=e_loc: pallas_local_inv_perm_and_counts(
+                        l,
+                        g,
+                        go,
+                        me,
+                        ep_size=_ep,
+                        num_local_experts=_el,
+                        total_id_buckets=_ep * _el,
+                        has_pad_sentinel=False,
+                        zero_local_start=True,
+                        native_pack=True,
+                    )
+                )
+                .trace(
+                    sd((t_loc, 8), jnp.int32, sharding=shd),
+                    sd((24576, 8), jnp.int32, sharding=shd),
+                    sd((), jnp.int32, sharding=shd),
+                    sd((), jnp.int32, sharding=shd),
+                )
+                .lower()
+                .compile()
+            )
+            imem_ip = int(getattr(c_ip.memory_analysis(), "generated_code_size_in_bytes", -1))
+            assert 0 < imem_ip <= ip_cap, f"w35 inv_perm {topo_name} imem={imem_ip} > {ip_cap}"
+
+            c_cmp = (
+                jax.jit(
+                    lambda g, go, me, _ep=ep_sz, _el=e_loc: pallas_compact_local_packed_keys(
+                        g, go, me, num_local_experts=_el, ep_size=_ep, rotate_rs=True
+                    )
+                )
+                .trace(
+                    sd((24576, 8), jnp.int32, sharding=shd),
+                    sd((), jnp.int32, sharding=shd),
+                    sd((), jnp.int32, sharding=shd),
+                )
+                .lower()
+                .compile()
+            )
+            imem_cmp = int(getattr(c_cmp.memory_analysis(), "generated_code_size_in_bytes", -1))
+            assert 0 < imem_cmp <= cmp_cap, f"w35 compact {topo_name} imem={imem_cmp} > {cmp_cap}"

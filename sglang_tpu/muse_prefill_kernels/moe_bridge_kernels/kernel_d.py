@@ -135,10 +135,20 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
     use_blk_fp8_unpool = 0 < eff_fp8_qbs < he_dim
     num_fp8_kb = (he_dim // eff_fp8_qbs) if use_blk_fp8_unpool else 1
     use_salu_overlap = salu_overlap or envs.SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP.get()
+    num_rows = chunk_size - row_start if num_rows is None else num_rows
     use_zero_spill = (
         zero_spill
         or envs.SGLANG_TPU_MUSE_KERNEL_D_ZERO_SPILL.get()
-        or tok_tile_eff > 64
+        or (
+            tok_tile_eff > 64
+            and not (
+                tok_tile_eff == 128
+                and emit_static_fp8_attn_in
+                and fp8_unpool
+                and in_buf_is_fp8
+                and num_rows >= 512
+            )
+        )
         or (tok_tile_eff >= 32 and chunk_size <= 32)
     ) and not (emit_fp8_attn_in or use_blk_fp8_unpool)
     if not use_zero_spill:
@@ -149,7 +159,6 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         elif not emit_static_fp8_attn_in:
             tok_tile_eff = min(tok_tile_eff, 64)
 
-    num_rows = chunk_size - row_start if num_rows is None else num_rows
     assert row_start % tok_tile_eff == 0 and num_rows % tok_tile_eff == 0, (
         row_start,
         num_rows,
