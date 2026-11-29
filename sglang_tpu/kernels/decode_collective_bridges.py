@@ -188,7 +188,10 @@ def _dot_fp8_scaled_to_ref(
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
 
-    bm = _pick_strip(rows, 64)
+    # Saturate TPU7x's 256x256 MXU with 0 scf.for trips for B>=256 (rows>=256, %256==0,
+    # non-w8a8); smaller rows<=128 keep bm<=64 and <=16 f32 accumulator VREGs (0/0 LLO spills).
+    bm_cap = 256 if (rows >= 256 and rows % 256 == 0 and w8a8_scale_ref is None) else 64
+    bm = _pick_strip(rows, bm_cap)
     # Use tn=1024 (bm<=16) / tn=512 (bm==32) so B<=32 LC decodes cut x_ref VMEM re-reads 2-4x
     # while still keeping <= 16 f32 accumulator VREGs (0/0 LLO spills); bm==64 keeps _DOT_TN=256.
     max_tn = 1024 if bm <= 16 else (512 if bm <= 32 else _DOT_TN)
