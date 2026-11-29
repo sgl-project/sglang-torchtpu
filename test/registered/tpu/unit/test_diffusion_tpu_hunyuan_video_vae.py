@@ -71,15 +71,15 @@ def _installed(enable_torch_compile=False, device_types=("cpu",)):
 @contextlib.contextmanager
 def _stock_one_rank():
     """The stock decode as the only SP rank: its collectives copy."""
+    sp = SimpleNamespace(world_size=1, rank_in_group=0, device_group=0, cpu_group=0)
     dist = SimpleNamespace(
-        all_gather=lambda outputs, input_: outputs[0].copy_(input_),
-        all_gather_object=lambda outputs, obj: outputs.__setitem__(0, obj),
+        all_gather=lambda outputs, input_, group: outputs[0].copy_(input_),
+        all_gather_object=lambda outputs, obj, group: outputs.__setitem__(0, obj),
     )
     with (
-        patch.object(common, "get_sp_world_size", lambda: 1),
-        patch.object(common, "get_sp_parallel_rank", lambda: 0),
+        patch.object(common, "get_sp_group", lambda: sp),
         patch.object(common, "dist", dist),
-        patch.object(common, "all_gather_single", lambda out, in_: out.copy_(in_)),
+        patch.object(common, "all_gather_single", lambda o, i, group: o.copy_(i)),
     ):
         yield
 
@@ -89,6 +89,7 @@ class _DecodeGroup:
     GroupCoordinator.all_gather over the collective patched in by _split_decode."""
 
     all_gather = group_coordinator.GroupCoordinator.all_gather
+    shm_handle = None
 
     def __init__(self, world, rank):
         self.world_size = world
