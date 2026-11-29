@@ -833,6 +833,14 @@ def parse_decode_fast_config(
         lazy_slot_zero = False
 
     num_slots = max(2, num_slots)
+    if (
+        loop_kind == "shared32"
+        and not (kv_pack_bd4 or kv_pack_dense2)
+        and chunk_sz >= 8192
+        and (b_tokens is None or b_tokens >= 32)
+        and num_slots > 3
+    ):
+        num_slots = 3
     d2_grp_env = getattr(envs, "SGLANG_TPU_RPA_V3_DENSE2_GROUP", None)
     dense2_group = (
         ("d2grp" in toks_cfg)
@@ -842,7 +850,9 @@ def parse_decode_fast_config(
     sh_hkv_env = getattr(envs, "SGLANG_TPU_RPA_V3_SHARED_HOISTKV", None)
     eff_shared_group = shared_group if (sliding_window is None and loop_kind.startswith("shared")) else 0
     shared_hoistkv = bool(sh_hkv_env is not None and sh_hkv_env.get()) or (
-        eff_shared_group >= 32 and batch_full and decode_query_size == 1
+        (eff_shared_group >= 32 or (eff_shared_group >= 16 and (kv_pack_bd4 or kv_pack_dense2)))
+        and batch_full
+        and decode_query_size == 1
     )
     if eff_shared_group > 0 and decode_query_size == 1 and shared_hoistkv and "nohoistkv" not in toks_cfg:
         hoist_new_kv = True
@@ -891,7 +901,7 @@ def parse_decode_fast_config(
             else (
                 2048
                 if (not kv_pack_bd4 or not (shared_fp8_qkpv or shared_fp8_pv_only))
-                else (4096 if chunk_sz >= 8192 else 0)
+                else (4096 if (chunk_sz >= 8192 and eff_shared_group > 16) else 0)
             )
         )
     else:
@@ -1955,7 +1965,11 @@ def _run_rpad_vmem_core(
         can_rg_grp = bool(use_grp_vec)
     else:
         can_rg_grp = can_rg_runtime
-    use_hoist_kv = (cfg.hoist_new_kv or can_grp_vec or can_rg_grp) and decode_query_size == 1
+    use_hoist_kv = (
+        (cfg.hoist_new_kv or can_grp_vec or can_rg_grp)
+        and decode_query_size == 1
+        and init_sv_vmem_ref is not None
+    )
 
     s_scale = float(sm_scale * (k_scale if k_scale is not None else 1.0))
     exp2_scale = float(s_scale * _LOG2_E)
