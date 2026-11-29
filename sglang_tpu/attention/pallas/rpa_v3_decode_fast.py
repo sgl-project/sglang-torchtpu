@@ -606,11 +606,19 @@ def parse_decode_fast_config(
         elif shared_group > 0 and decode_query_size == 1:
             loop_kind = f"shared{shared_group}"
             use_sh_16k = (
-                shared_group >= 64
-                and kv_pack_bd4
+                kv_pack_bd4
                 and page_size >= 512
                 and batch_full
-                and 32768 <= kv_cap_tokens <= 163840
+                and (
+                    (shared_group >= 64 and 32768 <= kv_cap_tokens <= 163840)
+                    or (
+                        shared_group == 16
+                        and kv_cap_tokens >= 262144
+                        and (shared_fp8_qkpv or shared_fp8_pv_only)
+                        and "s4" not in toks_cfg
+                        and "s3" not in toks_cfg
+                    )
+                )
                 and "c2048" not in toks_cfg
                 and "c8192" not in toks_cfg
                 and "shc4096" not in toks_cfg
@@ -677,7 +685,7 @@ def parse_decode_fast_config(
                 kv_pack_bd4
                 and not explicit_ring4k
                 and b_tokens is not None
-                and 16 <= b_tokens <= 64
+                and 8 <= b_tokens <= 64
                 and kv_cap_tokens >= 131072
                 and not (toks_cfg & {"c4096", "c8192", "ring8k", "s3", "s4"})
             )
@@ -960,7 +968,9 @@ def parse_decode_fast_config(
             sh_sub_chunk = 0
         elif kv_pack_bd4 and eff_shared_group >= 64 and chunk_sz >= 16384:
             sh_sub_chunk = 8192
-        elif kv_pack_bd4 and (shared_fp8_qkpv or shared_fp8_pv_only):
+        elif (kv_pack_bd4 or (kv_pack_dense2 and eff_shared_group <= 16)) and (
+            shared_fp8_qkpv or shared_fp8_pv_only
+        ):
             sh_sub_chunk = 4096 if (chunk_sz >= 8192 and eff_shared_group > 16) else 0
         elif (
             kv_pack_dense2
