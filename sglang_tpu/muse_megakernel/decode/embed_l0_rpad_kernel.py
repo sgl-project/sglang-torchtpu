@@ -77,7 +77,7 @@ def _lookup_local_vocab_rows_fast_16row(
     tail_r0 = v_shard & ~7
     tail_len = v_shard - tail_r0
     max_r0 = tail_r0 - 16
-    col_w = 1024 if (hidden % 1024 == 0) else (512 if (hidden % 512 == 0) else _COL_STRIP)
+    col_w = 2048 if (hidden % 2048 == 0 and not interpret_mode) else (1024 if (hidden % 1024 == 0) else (512 if (hidden % 512 == 0) else _COL_STRIP))
     row_iota_16 = lax.broadcasted_iota(jnp.int32, (16, col_w), 0)
 
     zero_r = 64 if (pad_rows % 64 == 0 and not interpret_mode) else (32 if (pad_rows % 32 == 0 and not interpret_mode) else 16)
@@ -621,10 +621,11 @@ def _embed_l0_rpad_chip_sharded_kernel(
 
         use_half_s1 = (r_pair >= 16) or (r_pair == 8 and world_size == 16)
         if not use_half_s1:
+            col_p = 1024 if (hidden % 1024 == 0 and not interpret_mode) else 512
             for p in range(n_chips // 2):
                 r16 = pl.ds(16 * p, 16)
-                for c0 in range(0, hidden, 512):
-                    c_sl = pl.ds(c0, 512)
+                for c0 in range(0, hidden, col_p):
+                    c_sl = pl.ds(c0, col_p)
                     blk16 = partial_emb_buf[r16, c_sl]
                     emb_3d_buf[2 * p, :, c_sl] = blk16[0:8, :]
                     emb_3d_buf[2 * p + 1, :, c_sl] = blk16[8:16, :]
@@ -643,8 +644,8 @@ def _embed_l0_rpad_chip_sharded_kernel(
                 c_ici.append(op)
             for op in c_ici:
                 op.wait()
-            for c0 in range(0, hidden, 512):
-                c_sl = pl.ds(c0, 512)
+            for c0 in range(0, hidden, col_p):
+                c_sl = pl.ds(c0, col_p)
                 tot_pair = emb_3d_buf[chip, :, c_sl].astype(jnp.float32)
                 for slot in range(n_chips - 1):
                     tot_pair = tot_pair + ici_pair_recv[slot, :, c_sl].astype(jnp.float32)
@@ -1185,9 +1186,14 @@ def _embed_l0_rpad_replicated_b16_kernel(
     side_h0 = pl.multiple_of(side * half_h, 128)
     oth_h0 = pl.multiple_of(other_side * half_h, 128)
 
-    # Half-col XOR=1 D2D (-50% D2D bytes).
+    # Half-col XOR=1 D2D (-50% D2D bytes); slice actual_rows (8 vs 16) when rows==8.
+    c1_src = (
+        partial_emb_buf.at[:, pl.ds(oth_h0, half_h)]
+        if pad_rows == actual_rows
+        else partial_emb_buf.at[pl.ds(0, actual_rows), pl.ds(oth_h0, half_h)]
+    )
     c1 = pltpu.make_async_remote_copy(
-        partial_emb_buf.at[:, pl.ds(oth_h0, half_h)],
+        c1_src,
         mate_buf.at[:, pl.ds(0, half_h)],
         d2d_send.at[0],
         d2d_recv.at[0],
@@ -1198,10 +1204,11 @@ def _embed_l0_rpad_replicated_b16_kernel(
     c1.wait()
 
     col_blk = 1024 if (half_h % 1024 == 0) else 512
+    a_r_sl = pl.ds(0, actual_rows)
     for c0 in range(0, half_h, col_blk):
         c_l = pl.ds(c0, col_blk)
         c_g = pl.ds(pl.multiple_of(side_h0 + c0, 128), col_blk)
-        v = partial_emb_buf[:, c_g].astype(jnp.float32) + mate_buf[:, c_l].astype(
+        v = partial_emb_buf[a_r_sl, c_g].astype(jnp.float32) + mate_buf[:, c_l].astype(
             jnp.float32
         )
         mate_buf[:, c_l] = v.astype(jnp.bfloat16)
@@ -1263,7 +1270,7 @@ def _embed_l0_rpad_replicated_b16_kernel(
         device_id_type=pl.DeviceIdType.MESH,
     )
     c3.start()
-    sq0_h = jnp.zeros((pad_rows, 128), dtype=jnp.float32)
+    sq0_h = jnp.zeros((actual_rows, 128), dtype=jnp.float32)
     for c0 in range(0, half_h, col_blk):
         c_g = pl.ds(pl.multiple_of(side_h0 + c0, 128), col_blk)
         tot = s_out_buf[:, c_g]
@@ -1282,25 +1289,23 @@ def _embed_l0_rpad_replicated_b16_kernel(
         + jnp.float32(embed_eps)
     )
     col_blk_full = 1024 if (hidden % 1024 == 0) else 512
-    sq1 = jnp.zeros((pad_rows, 128), dtype=jnp.float32)
+    sq1 = jnp.zeros((actual_rows, 128), dtype=jnp.float32)
     for c0 in range(0, hidden, col_blk_full):
         c_sl = pl.ds(c0, col_blk_full)
         st = (s_out_buf[:, c_sl] * inv0).astype(jnp.bfloat16).astype(jnp.float32)
         s_out_buf[:, c_sl] = st
         lv = st * l0_gain_ref[0:1, c_sl] if l0_scale_input else st
         sq1 = sq1 + _fold_cols_to_128(lv * lv)
-    s_src = s_out_buf if pad_rows == actual_rows else s_out_buf.at[pl.ds(0, actual_rows), :]
-    pltpu.make_async_copy(s_src, out_stream_hbm, s_out_sem.at[0]).start()
+    pltpu.make_async_copy(s_out_buf, out_stream_hbm, s_out_sem.at[0]).start()
     inv1 = lax.rsqrt(
         jnp.sum(sq1, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
         + jnp.float32(l0_eps)
     )
     for c0 in range(0, hidden, col_blk_full):
         c_sl = pl.ds(c0, col_blk_full)
-        st = s_out_buf[pl.ds(0, actual_rows), c_sl]
+        st = s_out_buf[:, c_sl]
         g0 = l0_gain_ref[0:1, c_sl]
-        inv1_a = inv1[0:actual_rows, :]
-        a0 = (st * g0) * inv1_a if l0_scale_input else (st * inv1_a) * g0
+        a0 = (st * g0) * inv1 if l0_scale_input else (st * inv1) * g0
         attn_in_vmem[:, c_sl] = a0.astype(jnp.bfloat16)
 
     _run_l0_qkv_epi_gate_rpad_body(
@@ -1850,9 +1855,9 @@ def embed_l0_rpad_replicated_b16_jax(
     scratch_shapes = [
         vmem((pad_rows, hidden), jnp.bfloat16),  # partial_emb_buf
         vmem((128, hidden), jnp.bfloat16),  # slot_2d_buf (8 sems x 16 rows)
-        vmem((pad_rows, hidden), jnp.bfloat16),  # mate_buf
-        vmem((n_chips - 1, pad_rows, hidden), jnp.bfloat16),  # ici_buf
-        vmem((pad_rows, hidden), jnp.float32),  # s_out_buf
+        vmem((rows, hidden), jnp.bfloat16),  # mate_buf
+        vmem((n_chips - 1, rows, hidden), jnp.bfloat16),  # ici_buf
+        vmem((rows, hidden), jnp.float32),  # s_out_buf
         vmem((rows, hidden), jnp.bfloat16),  # attn_in_vmem
         vmem((hidden, st["qkv_cols"]), l0_w_qkv_w8k.dtype),  # w_qkv_buf
         vmem((hidden, st["gate_cols"]), l0_w_gate_w8k.dtype),  # w_gate_buf
