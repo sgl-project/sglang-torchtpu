@@ -587,14 +587,23 @@ def parse_decode_fast_config(
             use_sh_8k = (
                 (
                     shared_group == 8
-                    or (shared_group in (16, 32) and page_size >= 512)
+                    or (shared_group == 16 and page_size >= 512 and (kv_pack_bd4 or kv_pack_dense2))
+                    or (shared_group == 32 and page_size >= 512)
                     or (shared_group >= 64 and page_size >= 512 and batch_full and (kv_pack_bd4 or kv_pack_dense2))
                 )
                 and kv_cap_tokens > 16384
                 and "c2048" not in toks_cfg
                 and "shc4096" not in toks_cfg
             )
-            chunk_sz = 8192 if use_sh_8k else (4096 if "shc4096" in toks_cfg else 2048)
+            use_sh_4k_512b = (
+                (not use_sh_8k)
+                and (not (kv_pack_bd4 or kv_pack_dense2))
+                and shared_group == 16
+                and page_size >= 512
+                and kv_cap_tokens > 16384
+                and "c2048" not in toks_cfg
+            )
+            chunk_sz = 8192 if use_sh_8k else (4096 if ("shc4096" in toks_cfg or use_sh_4k_512b) else 2048)
             num_slots = (4 if shared_group == 16 else 3) if use_sh_8k else 4
             coalesce_dma = True
         elif (
@@ -628,10 +637,18 @@ def parse_decode_fast_config(
                 and not explicit_ring4k
                 and b_tokens is not None
                 and b_tokens >= 8
-                and 4096 < kv_cap_tokens <= 20480
+                and kv_cap_tokens > 4096
                 and "c4096" not in toks_cfg
             )
-            use_ring8k = explicit_ring8k or use_bd4_8k
+            use_d2_lc_8k = (
+                kv_pack_dense2
+                and not explicit_ring4k
+                and b_tokens is not None
+                and 16 <= b_tokens <= 64
+                and kv_cap_tokens > 20480
+                and "c4096" not in toks_cfg
+            )
+            use_ring8k = explicit_ring8k or use_bd4_8k or use_d2_lc_8k
             num_slots = 3 if (use_ring8k or (kv_pack_bd4 and b_tokens is not None and b_tokens > 64)) else 4
             chunk_sz = 8192 if use_ring8k else 4096
             coalesce_dma = (
@@ -825,7 +842,7 @@ def parse_decode_fast_config(
     sh_hkv_env = getattr(envs, "SGLANG_TPU_RPA_V3_SHARED_HOISTKV", None)
     eff_shared_group = shared_group if (sliding_window is None and loop_kind.startswith("shared")) else 0
     shared_hoistkv = bool(sh_hkv_env is not None and sh_hkv_env.get()) or (
-        eff_shared_group >= 64 and batch_full and decode_query_size == 1
+        eff_shared_group >= 32 and batch_full and decode_query_size == 1
     )
     if eff_shared_group > 0 and decode_query_size == 1 and shared_hoistkv and "nohoistkv" not in toks_cfg:
         hoist_new_kv = True
@@ -868,7 +885,15 @@ def parse_decode_fast_config(
     elif "shsub4k" in toks_cfg:
         sh_sub_chunk = 4096
     elif eff_shared_group >= 16 and page_size >= 512 and chunk_sz >= 4096:
-        sh_sub_chunk = 2048 if (not kv_pack_bd4 or not (shared_fp8_qkpv or shared_fp8_pv_only)) else (4096 if chunk_sz >= 8192 else 0)
+        sh_sub_chunk = (
+            0
+            if (eff_shared_group == 16 and not (kv_pack_bd4 or kv_pack_dense2))
+            else (
+                2048
+                if (not kv_pack_bd4 or not (shared_fp8_qkpv or shared_fp8_pv_only))
+                else (4096 if chunk_sz >= 8192 else 0)
+            )
+        )
     else:
         sh_sub_chunk = 0
 
@@ -877,7 +902,7 @@ def parse_decode_fast_config(
         and page_size >= 512
         and chunk_sz >= 4096
         and shared_q_tile < 512
-        and (eff_shared_group < 64 or kv_pack_bd4 or kv_pack_dense2)
+        and (eff_shared_group in (8, 32) or kv_pack_bd4 or kv_pack_dense2)
         and "q128" not in toks_cfg
         and "forceq256" not in toks_cfg
     ):
