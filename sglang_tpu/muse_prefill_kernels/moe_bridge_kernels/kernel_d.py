@@ -315,9 +315,10 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 amax_groups.append(amax_b)
         return jnp.concatenate(amax_groups, axis=0) if track_amax else None
 
-    def _quantize_row_blk512_fp8(u_f32):
-        b_amax_128 = vpu_tree_max_128(jnp.abs(u_f32))
-        row_amax_b = jnp.max(b_amax_128, axis=1, keepdims=True)
+    def _quantize_row_blk512_fp8(u_in):
+        b_amax_128 = vpu_tree_max_128(jnp.abs(u_in))
+        row_amax_b = jnp.max(b_amax_128, axis=1, keepdims=True).astype(jnp.float32)
+        u_f32 = u_in.astype(jnp.float32)
         sc_b = jnp.where(
             row_amax_b == 0,
             jnp.zeros_like(row_amax_b),
@@ -346,7 +347,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             ).astype(jnp.bfloat16)
             for kb in range(8):
                 u_q, sc_b = _quantize_row_blk512_fp8(
-                    u_4k_bf16[:, kb * 512 : (kb + 1) * 512].astype(jnp.float32)
+                    u_4k_bf16[:, kb * 512 : (kb + 1) * 512]
                 )
                 u_fp8_scratch_ref[r0:r1, pl.ds(kb * 512, 512)] = u_q
                 sc_per_kb[kb].append(sc_b.astype(jnp.bfloat16))
@@ -958,7 +959,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 for kb in range(num_fp8_kb):
                     k0, k1 = kb * eff_fp8_qbs, (kb + 1) * eff_fp8_qbs
                     u_q, sc_b = _quantize_row_blk512_fp8(
-                        u_scratch_ref[:, k0:k1].astype(jnp.float32)
+                        u_scratch_ref[:, k0:k1]
                     )
                     u_fp8_scratch_ref[:, k0:k1] = u_q
                     u_sc_blk_ref[kb, :, :] = jnp.broadcast_to(
@@ -996,12 +997,8 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         sem=w_sem_ref.at[sw_i],
                     ).wait()
 
-        next_s_k = jnp.minimum(step + 1, num_steps - 1)
         t_per_slab_k = tok_tile_eff // num_slabs
         subs_per_slab = slab_w // t64_sub_n
-        total_subs = num_slabs * subs_per_slab
-        finer_so = d_fast_dma and eff_salu_ovlp and (tok_tile_eff % total_subs == 0)
-        t_per_sub = (tok_tile_eff // total_subs) if finer_so else 0
         sq_ffn_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
         if d_fuse_p34:
             s_aa_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
@@ -1068,21 +1065,15 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     s_aa_128 = s_aa_128 + vpu_tree_sum_128(a_smid * a_smid)
                     s_ab_128 = s_ab_128 + vpu_tree_sum_128(a_smid * b_fw)
                     s_bb_128 = s_bb_128 + vpu_tree_sum_128(b_fw * b_fw)
-                if finer_so:
-                    sub_idx = s * subs_per_slab + sub
+            if eff_salu_ovlp:
+                @pl.when(step + 1 < num_steps)
+                def _prefetch_next_slab(s=s):
                     _start_step_range(
-                        next_s_k,
+                        step + 1,
                         1 - slot,
-                        sub_idx * t_per_sub,
-                        (sub_idx + 1) * t_per_sub,
+                        s * t_per_slab_k,
+                        (s + 1) * t_per_slab_k,
                     )
-            if eff_salu_ovlp and not finer_so:
-                _start_step_range(
-                    next_s_k,
-                    1 - slot,
-                    s * t_per_slab_k,
-                    (s + 1) * t_per_slab_k,
-                )
 
         inv_rms_ffn = jax.lax.rsqrt(
             jnp.sum(sq_ffn_128, axis=1, keepdims=True) * jnp.float32(inv_h)
@@ -1198,11 +1189,6 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     next_in_out_ref[:, c0:c1] = (
                         new_s * inv_rms_next * vecs_ref[4:5, c0:c1]
                     ).astype(jnp.bfloat16)
-
-        if eff_salu_ovlp:
-            @pl.when(step == num_steps - 1)
-            def _drain_extra_pf_k():
-                _wait_step(1 - slot)
 
     u_fp8_rows = tok_tile_eff if fp8_unpool else 8
     kernel, extra_in, extra_spec, aliases = _d_4slab_kernel, (), [], {}
