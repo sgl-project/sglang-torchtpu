@@ -348,11 +348,16 @@ def unpack_3d_pq_lhs_to_2d_fp8(
 
     if tile_m % 32 == 0 and tile_k % 4096 == 0 and tile_k >= 4096:
         n_kh = tile_k // 4096
-        for m0 in range(0, tile_m, 32):
+        m_blk = (
+            128
+            if (tile_m >= 128 and tile_m % 128 == 0)
+            else (64 if (tile_m >= 64 and tile_m % 64 == 0) else 32)
+        )
+        for m0 in range(0, tile_m, m_blk):
             for kh in range(n_kh):
-                dst_fp8_ref[pl.ds(m0, 32), pl.ds(kh * 4096, 4096)] = lhs_3d_fp8_ref[
-                    pl.ds(m0, 32), pl.ds(kh * 32, 32), :
-                ].reshape(32, 4096)
+                dst_fp8_ref[pl.ds(m0, m_blk), pl.ds(kh * 4096, 4096)] = lhs_3d_fp8_ref[
+                    pl.ds(m0, m_blk), pl.ds(kh * 32, 32), :
+                ].reshape(m_blk, 4096)
         return
 
     m_ch = 32 if (tile_m >= 32 and tile_m % 32 == 0) else tile_m
