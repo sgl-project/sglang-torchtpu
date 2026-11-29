@@ -299,29 +299,23 @@ class NetworkTransferWaiter:
 
 def _poll_with_failure_injection(pollers) -> List[int]:
     mgr = getattr(pollers[0], "kv_mgr", None) if pollers else None
-    batched = (
-        mgr.batched_poll()
-        if mgr is not None
-        and hasattr(mgr, "batched_poll")
+    has_batched_poll = (
+        mgr is not None
+        and callable(getattr(type(mgr), "batched_poll", None))
         and all(getattr(p, "kv_mgr", None) is mgr for p in pollers)
-        else None
     )
-    if batched is not None:
-        with batched:
-            if (failure_prob := envs.SGLANG_TEST_DISAGG_FAILURE_PROB.get()) > 0:
-                return [
-                    int(KVPoll.Failed)
-                    if random.random() < failure_prob
-                    else int(poller.poll())
-                    for poller in pollers
-                ]
-            return [int(poller.poll()) for poller in pollers]
-    if (failure_prob := envs.SGLANG_TEST_DISAGG_FAILURE_PROB.get()) > 0:
-        return [
-            int(KVPoll.Failed) if random.random() < failure_prob else int(poller.poll())
-            for poller in pollers
-        ]
-    return [int(poller.poll()) for poller in pollers]
+    ctx = mgr.batched_poll() if has_batched_poll else nullcontext()
+    if not (hasattr(ctx, "__enter__") and hasattr(ctx, "__exit__")):
+        ctx = nullcontext()
+    with ctx:
+        if (failure_prob := envs.SGLANG_TEST_DISAGG_FAILURE_PROB.get()) > 0:
+            return [
+                int(KVPoll.Failed)
+                if random.random() < failure_prob
+                else int(poller.poll())
+                for poller in pollers
+            ]
+        return [int(poller.poll()) for poller in pollers]
 
 
 def _poll_with_failure_injection_pp(pollers) -> List[int]:

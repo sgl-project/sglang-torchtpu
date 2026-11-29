@@ -695,5 +695,268 @@ class TestTpu1P1DWave24HostOpt(CustomTestCase):
         )
 
 
+class TestTpu1P1DWave25HostOpt(CustomTestCase):
+    def test_leader_link_swap_timeout_formats_none_cleanly(self):
+        from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
+            _LeaderLink,
+        )
+
+        class _TimeoutSock:
+            def settimeout(self, t):
+                pass
+
+            def sendall(self, data):
+                raise TimeoutError("timed out")
+
+        for default_timeout, expected in [(12.5, "after 12.500s"), (None, "at default timeout")]:
+            link = _LeaderLink.__new__(_LeaderLink)
+            link.sock = _TimeoutSock()
+            link.default_timeout_s = default_timeout
+            with self.assertRaisesRegex(RuntimeError, expected):
+                link.swap(b"abc", timeout_s=None)
+
+    def test_swa_whole_page_clear_and_free_full_segment_fast_check(self):
+        from sglang.srt.mem_cache.allocator import swa as swa_mod
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+        from sglang.srt.mem_cache.common import free_kv_row_segments
+
+        class _DummySWAKVPool(BaseSWAKVPool):
+            def __init__(self, size, size_swa, page_size):
+                self.page_size = page_size
+                self.full_kv_pool = SimpleNamespace(size=size, page_size=page_size)
+                self.swa_kv_pool = SimpleNamespace(size=size_swa, page_size=page_size)
+                self.swa_req_ring_size = None
+                self.sliding_window = 8
+                self.request_window = None
+                self.full_to_swa_index_mapping = None
+
+            def register_mapping(self, m):
+                self.full_to_swa_index_mapping = m
+
+            def translate_loc_from_full_to_swa(self, kv_indices):
+                return self.full_to_swa_index_mapping[kv_indices.long()]
+
+            def get_key_buffer(self, layer_id):
+                return None
+
+            def get_value_buffer(self, layer_id):
+                return None
+
+            def get_kv_buffer(self, layer_id):
+                return None
+
+            def set_kv_buffer(self, *a, **kw):
+                pass
+
+            def get_state_buf_infos(self):
+                return ()
+
+            def get_cpu_copy(self, *a, **kw):
+                return None
+
+            def load_cpu_copy(self, *a, **kw):
+                return None
+
+        ps = 4
+        size_full, size_swa = 32, 16
+        with patch.object(swa_mod, "_is_tpu", True):
+            alloc = swa_mod.SWATokenToKVPoolAllocator(
+                size_full,
+                size_swa,
+                ps,
+                torch.uint8,
+                "cpu",
+                _DummySWAKVPool(size_full, size_swa, ps),
+                need_sort=False,
+            )
+            p0 = torch.tensor([0], dtype=torch.int64)
+            s0 = torch.tensor([16], dtype=torch.int64)
+            l0 = torch.tensor([-1], dtype=torch.int64)
+            kv_loc = alloc.alloc_extend_swa_tail(
+                p0, p0, s0, s0, l0, 16, swa_tail_len=8, return_host=True
+            )
+            alloc.free_group_begin()
+            free_kv_row_segments(alloc, [(kv_loc, 0)], window_evicted_seqlen=8)
+            alloc.free_group_end()
+            self.assertEqual(alloc.full_available_size(), size_full)
+            self.assertEqual(alloc.swa_available_size(), size_swa)
+            self.assertFalse(alloc.full_to_swa_index_mapping[:-1].any())
+
+    def test_update_handshake_waiters_throttles_waiting_for_input_only(self):
+        q = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        q.pp_size = 1
+        q.gloo_group = object()
+        q.tp_rank = 0
+        q.scheduler = SimpleNamespace(metrics_reporter=SimpleNamespace(enable_metrics=False))
+
+        polled_rids = []
+
+        class _FakeRecv:
+            def __init__(self, rid, status):
+                self.rid = rid
+                self.status = status
+
+            def poll(self):
+                polled_rids.append(self.rid)
+                return self.status
+
+        items = [
+            SimpleNamespace(
+                req=SimpleNamespace(
+                    rid=f"r{i}",
+                    time_stats=SimpleNamespace(set_bootstrap_done_time=lambda: None),
+                ),
+                kv_receiver=_FakeRecv(
+                    f"r{i}",
+                    KVPoll.Bootstrapping if i == 19 else KVPoll.WaitingForInput,
+                ),
+                waiting_for_input=(i < 19),
+            )
+            for i in range(20)
+        ]
+        q.queue = SimpleNamespace(items=lambda: items)
+
+        with patch.object(
+            decode_mod,
+            "poll_and_all_reduce",
+            side_effect=lambda recvs, *a, **kw: [int(r.poll()) for r in recvs],
+        ):
+            # Step 1: only Bootstrapping item (r19) is polled.
+            q._update_handshake_waiters()
+            self.assertEqual(polled_rids, ["r19"])
+            polled_rids.clear()
+            # Advance to step 16: all 20 items are polled.
+            for _ in range(14):
+                q._update_handshake_waiters()
+                polled_rids.clear()
+            q._update_handshake_waiters()
+            self.assertEqual(len(polled_rids), 20)
+
+    def test_post_pop_prealloc_retry_unblocks_slot_without_fence_sync(self):
+        events = []
+
+        class _FakeBatch:
+            def copy(self):
+                return self
+
+        fake_batch = _FakeBatch()
+        step = [0]
+        req_avail = [0]
+        held_pages = SimpleNamespace(num_pages=4)
+        allocator = SimpleNamespace(
+            page_size=256,
+            free_pages=torch.arange(1, 20, dtype=torch.int32),
+            num_staged_pages=0,
+            held_pages=held_pages,
+        )
+
+        pq = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        pq.retracted_queue = []
+        waiting_req = SimpleNamespace(
+            req=SimpleNamespace(
+                finished_reason=None,
+                origin_input_ids=list(range(500)),
+                output_ids=[],
+                sampling_params=SimpleNamespace(max_new_tokens=16),
+            ),
+            waiting_for_input=True,
+        )
+        pq.queue = SimpleNamespace(items=lambda: [waiting_req], __bool__=lambda self: True)
+        pq.req_to_metadata_buffer_idx_allocator = SimpleNamespace(available_size=lambda: 8)
+        pq.token_to_kv_pool_allocator = allocator
+        pq._uses_swa_tail_prealloc = lambda: False
+        pq.prefetch_prefill_dp_rank_queries = lambda: None
+        pq.scheduler = SimpleNamespace(enable_priority_scheduling=False, enable_hisparse=False)
+
+        def _inc():
+            step[0] += 1
+            if step[0] == 2:
+                sched.gracefully_exit = True
+
+        def _pop_proc(b, r):
+            events.append("process_batch_result")
+            if step[0] == 2:
+                req_avail[0] = 1
+
+        sched = SimpleNamespace(
+            gracefully_exit=False,
+            pause_state=SimpleNamespace(paused=False),
+            kv_free_fence=SimpleNamespace(
+                on_batch_formed=lambda: None,
+                on_forward_launched=lambda r: None,
+            ),
+            use_overlap_streams=False,
+            enable_hisparse=False,
+            disagg_decode_prealloc_queue=pq,
+            req_to_token_pool=SimpleNamespace(available_size=lambda: req_avail[0]),
+            token_to_kv_pool_allocator=allocator,
+            running_batch=SimpleNamespace(),
+            ngram_embedding_manager=SimpleNamespace(
+                prepare_for_forward=lambda b, chunked_req=None: b
+            ),
+            chunked_req=None,
+            increment_scheduler_iterations=_inc,
+            ingest_requests=lambda: None,
+            process_decode_queue=lambda defer_prealloc=False: defer_prealloc,
+            should_process_last_batch_early=lambda lb: False,
+            get_next_disagg_decode_batch_to_run=lambda running_batch: SimpleNamespace(
+                batch_to_run=fake_batch, running_batch=running_batch
+            ),
+            _flush_staging_scatters=lambda: None,
+            run_batch=lambda b: events.append("run_batch") or SimpleNamespace(),
+            _preallocate_new_requests=lambda: events.append("preallocate_new_requests"),
+            _apply_war_barrier=lambda: None,
+            process_batch_result=_pop_proc,
+            launch_batch_sample_if_needed=lambda br, b: None,
+            invariant_checker=SimpleNamespace(run=lambda *a, **k: None),
+        )
+        with (
+            patch.object(decode_mod, "_is_tpu", True),
+            patch.object(
+                decode_mod,
+                "get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_host_receive_threshold=1.0,
+                    disaggregation_decode_enable_radix_cache=False,
+                ),
+            ),
+        ):
+            SchedulerDisaggregationDecodeMixin.event_loop_overlap_disagg_decode(sched)
+
+        # On step 2, process_batch_result freed a req_to_token slot and unheld
+        # free_pages (19*256=4864) covers the 512-token request -> immediate retry.
+        self.assertEqual(
+            events,
+            [
+                "run_batch",
+                "preallocate_new_requests",
+                "run_batch",
+                "preallocate_new_requests",
+                "process_batch_result",
+                "preallocate_new_requests",
+            ],
+        )
+        # Borderline check: if held_pages would be needed, refuse retry to avoid fence sync.
+        allocator.free_pages = torch.tensor([1], dtype=torch.int32)  # 256 < 512
+        held_pages.num_pages = 4  # 256 + 1024 >= 512
+        with patch.object(
+            decode_mod,
+            "get_disagg",
+            return_value=SimpleNamespace(
+                disaggregation_decode_host_receive_threshold=1.0,
+                disaggregation_decode_enable_radix_cache=False,
+            ),
+        ):
+            self.assertFalse(
+                pq.can_preallocate_unheld(1, (256, 1024), (256, 0))
+            )
+
+    def test_poll_with_failure_injection_handles_bare_mock_pollers(self):
+        from unittest.mock import Mock
+
+        poller = Mock(poll=Mock(return_value=KVPoll.Success))
+        self.assertEqual(_poll_with_failure_injection([poller]), [int(KVPoll.Success)])
+
+
 if __name__ == "__main__":
     unittest.main()

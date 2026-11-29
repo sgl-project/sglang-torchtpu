@@ -710,20 +710,31 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         if ps == 1:
             swa_pages = swa_tokens
-            mapping_indices = full_page_representatives
+            self.clear_full_to_swa_mapping(full_page_representatives)
         else:
             swa_pages = swa_tokens // ps
-            # Both pools page in step (alloc_extend / alloc_decode drive them
-            # with one seq_lens), so a rep's peer page is the whole peer page.
-            mapping_indices = self._expand_to_full_pages(full_page_representatives)
-            if self.swa_attn_allocator.debug_mode:
-                ref = self.full_to_swa_index_mapping[mapping_indices].cpu()
-                assert torch.equal(
-                    torch.sort(swa_pages.cpu())[0],
-                    torch.unique(ref[ref > 0] // ps),
-                ), "swa pages do not match the mapped pages"
+            mapping = self.full_to_swa_index_mapping
+            if (
+                _is_tpu
+                and mapping.device.type == "cpu"
+                and not self.swa_attn_allocator.debug_mode
+                and (mapping.numel() - 1) % ps == 0
+            ):
+                whole_pages = (full_page_representatives // ps).to(torch.int64)
+                self._bump_swa_map_version()
+                mapping[:-1].view(-1, ps)[whole_pages] = 0
+            else:
+                # Both pools page in step (alloc_extend / alloc_decode drive them
+                # with one seq_lens), so a rep's peer page is the whole peer page.
+                mapping_indices = self._expand_to_full_pages(full_page_representatives)
+                if self.swa_attn_allocator.debug_mode:
+                    ref = mapping[mapping_indices].cpu()
+                    assert torch.equal(
+                        torch.sort(swa_pages.cpu())[0],
+                        torch.unique(ref[ref > 0] // ps),
+                    ), "swa pages do not match the mapped pages"
 
-        self.clear_full_to_swa_mapping(mapping_indices)
+                self.clear_full_to_swa_mapping(mapping_indices)
         return swa_pages
 
     def _free_swa_pages_cuda(
@@ -784,9 +795,20 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         if free_index.numel() == 0:
             return
         mapping = self.full_to_swa_index_mapping
+        ps = self.page_size
+        check_index = (
+            free_index[::ps]
+            if (
+                _is_tpu
+                and mapping.device.type == "cpu"
+                and ps > 1
+                and not self.full_attn_allocator.debug_mode
+            )
+            else free_index
+        )
         expect(
             _SWA_PEER_RELEASED,
-            mapping[free_index.to(mapping.device)] == 0,
+            mapping[check_index.to(mapping.device)] == 0,
             msg="caller wants free_segment",
         )
         self.full_attn_allocator.free_segment(free_index, start_pos=start_pos)
