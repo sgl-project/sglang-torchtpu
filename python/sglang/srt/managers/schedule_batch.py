@@ -3623,11 +3623,30 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # No need to filter
             return
 
-        keep_indices_device = torch.tensor(
-            keep_indices,
-            dtype=torch.int64,
-            pin_memory=is_pin_memory_available(self.device),
-        ).to(self.device, non_blocking=True)
+        # Skip the keep_indices H2D upload when every filtered batch field lives
+        # on CPU (TPU host-padded decode path).
+        skip_keep_h2d = (
+            not self.model_config.is_encoder_decoder
+            and self.req_pool_indices.device.type == "cpu"
+            and self.seq_lens.device.type == "cpu"
+            and self.orig_seq_lens.device.type == "cpu"
+            and self.input_ids is None
+            and self.spec_info is None
+            and self.sampling_info.sampling_params_on_cpu
+            and not self.sampling_info.penalizer_orchestrator.is_required
+            and self.sampling_info.logit_bias is None
+            and self.sampling_info.watermark_keys is None
+            and self.sampling_info.watermark_context_windows is None
+            and self.sampling_info.watermark_enabled is None
+        )
+        if skip_keep_h2d:
+            keep_indices_device = torch.tensor(keep_indices, dtype=torch.int64)
+        else:
+            keep_indices_device = torch.tensor(
+                keep_indices,
+                dtype=torch.int64,
+                pin_memory=is_pin_memory_available(self.device),
+            ).to(self.device, non_blocking=True)
 
         if self.model_config.is_encoder_decoder:
             self.encoder_lens = self.encoder_lens[keep_indices_device]

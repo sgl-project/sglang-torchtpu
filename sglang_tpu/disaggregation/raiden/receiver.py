@@ -1714,7 +1714,8 @@ class RaidenKVReceiver(CommonKVReceiver):
         then hand its pages back while that transfer runs."""
         if self.conclude_state is not None:
             return self.conclude_state
-        self.kv_mgr._drain_engine()
+        if not getattr(self.kv_mgr, "_in_batched_poll", False):
+            self.kv_mgr._drain_engine()
         if self.kv_mgr.is_failed(self.bootstrap_room):
             return self._conclude_failed()
         status = self.kv_mgr.check_status(self.bootstrap_room)
