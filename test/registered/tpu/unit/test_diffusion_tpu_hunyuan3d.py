@@ -76,6 +76,7 @@ class _DecodeGroup:
         self.world_size = world
         self.rank_in_group = self.device_group = rank
         self.ranks = list(range(world))
+        self.shm_handle = None  # no CPU shared-memory all-gather
 
 
 @contextlib.contextmanager
