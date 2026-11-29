@@ -5721,6 +5721,181 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
             )
             self.assertIn("tpu_custom_call", comp.as_text())
 
+    def test_w25_adaptive_nc1024_b256_b128_and_superkernel_gate(self):
+        """Wave-25: B=128 adaptive nc_split512, B=256 nc=1024 (unroll=2), and K2/L60/L61 gate."""
+        v1_mod = _load_pkg_module(
+            "fused_decode_sparse", _MUSE_DIR / "fused_decode_sparse.py"
+        )
+        clean_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("SGLANG_TPU_")
+        }
+        with mock.patch.dict(
+            os.environ,
+            {
+                **clean_env,
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_STRIP_MODE": "adaptive",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "128",
+            },
+            clear=True,
+        ):
+            c64 = v1_mod.default_sparse_decode_config(64, 8, 512)
+            c128 = v1_mod.default_sparse_decode_config(128, 8, 512)
+            c256 = v1_mod.default_sparse_decode_config(256, 8, 512)
+            self.assertTrue(hasattr(c64, "nc1024_small_m"))
+            self.assertIsNone(c64.nc1024_small_m)
+            self.assertTrue(c64.nc_split512)
+            self.assertTrue(c128.lhs_fp8 and c128.nc_split512)
+            self.assertEqual(c128.tile_m, 32)
+            self.assertEqual(c128.m_buckets, (16, 32))
+            self.assertTrue(c256.lhs_fp8 and c256.nc_split512)
+            self.assertEqual(c256.tile_m, 64)
+
+        for m_rows in (8, 16, 32, 64):
+            self.assertEqual(
+                v1_mod._pick_k256_nc(
+                    m_rows, 4096, "adaptive", nc_split512=True, allow_nc1024_m64=False
+                ),
+                1024 if m_rows <= 16 else 512,
+            )
+            self.assertEqual(
+                v1_mod._pick_k256_nc(
+                    m_rows, 4096, "adaptive", nc_split512=True, allow_nc1024_m64=True
+                ),
+                1024,
+            )
+            self.assertEqual(
+                v1_mod._pick_k256_nc(
+                    m_rows, 4096, "adaptive", nc_split512=False, allow_nc1024_m64=True
+                ),
+                1024 if m_rows <= 16 else 512,
+            )
+
+        try:
+            import dataclasses
+            import jax
+            import jax.numpy as jnp
+            from jax.experimental import pallas as pl
+            from jax.experimental.pallas import tpu as pltpu
+            from jax.experimental.topologies import get_topology_desc
+            from jax.sharding import Mesh, PartitionSpec as P
+        except Exception as exc:
+            self.skipTest(f"JAX/Pallas TPU unavailable: {exc}")
+
+        rng = np.random.default_rng(2504)
+        interpret = pltpu.InterpretParams(
+            dma_execution_mode="on_wait",
+            detect_races=True,
+            **(
+                {"uninitialized_memory": "nan"}
+                if "uninitialized_memory" in pltpu.InterpretParams.__annotations__
+                else {}
+            ),
+        )
+        for m_rows in (16, 32, 64):
+            act_2d = jnp.asarray(rng.normal(0.0, 0.25, (m_rows, 4096)), jnp.bfloat16)
+            w2_u32 = jnp.asarray(
+                rng.integers(0, 0xFFFFFFFF, size=(4096 // 8, 4096), dtype=np.uint32)
+            )
+            s2_bf = jnp.asarray(
+                rng.uniform(0.01, 0.05, size=(4096 // 512, 4096)), jnp.bfloat16
+            )
+            gain_1d = jnp.asarray(rng.uniform(0.8, 1.2, size=(1, 4096)), jnp.float32)
+
+            def _run_gmm2(nc: int):
+                def _kern(act_r, w_r, s_r, g_r, out_sq_r, out_y_r):
+                    sq_acc = jnp.zeros((m_rows, 1), dtype=jnp.float32)
+                    for n0 in range(0, 4096, nc):
+                        col_out = pl.ds(n0, nc)
+                        d = v1_mod._fp4_gmm_chunked(
+                            act_r,
+                            w_r,
+                            s_r,
+                            m_rows,
+                            4096,
+                            n0,
+                            nc,
+                            True,
+                            512,
+                            hoist_scales=True,
+                            nc_split512=True,
+                        ).astype(jnp.bfloat16)
+                        u = d.astype(jnp.float32) * g_r[0:1, col_out]
+                        if nc > 512 and (nc % 512 == 0):
+                            for s0_5 in range(0, nc, 512):
+                                u_5 = u[:, s0_5 : s0_5 + 512]
+                                sq_acc = sq_acc + jnp.sum(
+                                    u_5 * u_5, axis=1, keepdims=True
+                                )
+                        else:
+                            sq_acc = sq_acc + jnp.sum(u * u, axis=1, keepdims=True)
+                        out_y_r[pl.ds(0, m_rows), col_out] = u
+                    out_sq_r[...] = sq_acc
+
+                vm = pltpu.VMEM
+                return pl.pallas_call(
+                    _kern,
+                    out_shape=(
+                        jax.ShapeDtypeStruct((m_rows, 1), jnp.float32),
+                        jax.ShapeDtypeStruct((m_rows, 4096), jnp.float32),
+                    ),
+                    in_specs=(pl.BlockSpec(memory_space=vm),) * 4,
+                    out_specs=(pl.BlockSpec(memory_space=vm),) * 2,
+                    interpret=interpret,
+                )(act_2d, w2_u32, s2_bf, gain_1d)
+
+            sq_512, y_512 = _run_gmm2(512)
+            sq_1024, y_1024 = _run_gmm2(1024)
+            np.testing.assert_array_equal(np.asarray(y_512), np.asarray(y_1024))
+            np.testing.assert_array_equal(np.asarray(sq_512), np.asarray(sq_1024))
+
+        for topo_name, ep in (("tpu7x:2x2x1", 8), ("tpu7x:2x2x2", 16)):
+            tpu_devs = get_topology_desc(topo_name, platform="tpu").devices
+            if len(tpu_devs) < ep:
+                continue
+            key_fn = (
+                (lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))
+                if ep == 16
+                else (lambda d: (d.coords[1], d.coords[0], d.core_on_chip))
+            )
+            tpu_mesh = Mesh(np.array(sorted(tpu_devs, key=key_fn)), ("model",))
+            e_local = 256 // ep
+            for b_sz, cfg_mod in (
+                (64, dataclasses.replace(c64, nc1024_small_m=True)),
+                (128, c128),
+                (256, c256),
+            ):
+                shapes = (
+                    jax.ShapeDtypeStruct((1,), jnp.int32),
+                    jax.ShapeDtypeStruct((b_sz, 256), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((1, 256), jnp.float32),
+                    jax.ShapeDtypeStruct((b_sz, 4096), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((e_local, 4096, 8192), jnp.float4_e2m1fn),
+                    jax.ShapeDtypeStruct((e_local, 4096 // 512, 8192), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((e_local, 4096, 4096), jnp.float4_e2m1fn),
+                    jax.ShapeDtypeStruct((e_local, 4096 // 512, 4096), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((1, 4096), jnp.bfloat16),
+                )
+                comp = (
+                    jax.jit(
+                        jax.shard_map(
+                            lambda *args, _cfg=cfg_mod, _ep=ep: v1_mod.fused_decode_sparse_from_logits(
+                                *args, ep=_ep, return_sharded=True, config=_cfg
+                            ),
+                            mesh=tpu_mesh,
+                            in_specs=(P(),) * len(shapes),
+                            out_specs=P(),
+                            check_vma=False,
+                        )
+                    )
+                    .trace(*shapes)
+                    .lower(lowering_platforms=("tpu",))
+                    .compile()
+                )
+                self.assertIn("tpu_custom_call", comp.as_text())
+
 
 if __name__ == "__main__":
     unittest.main()

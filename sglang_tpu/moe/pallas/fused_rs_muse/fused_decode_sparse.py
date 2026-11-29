@@ -82,6 +82,7 @@ class SparseDecodeConfig:
     k256_strip_mode: str = "wide"  # "wide" (cand_w8_zi default: 2048 at m<=16, 1024 at m<=64), "adaptive", "fixed512"
     k256_dual_mode: str = "hybrid"  # "vstage", "dual", "hybrid" (dual at m<=16, vstage at m>=32)
     nc_split512: bool = False  # opt-in: sub-tile N into <=512-col sub-strips inside _fp4_gmm_chunked
+    nc1024_small_m: bool | None = None  # None = auto (True for B>=256 or standalone; False in b1_moe_b2* B<=128)
     k512_chain: bool = False  # opt-in: chain K256 MXU FP32 dots across scale_block=512 before 1x VPU scale
     unroll_strips: bool = False  # opt-in: Python-unroll n_strips <= 4 to avoid Ghostfish sbr MXU drains
     route_rb16_mode: int = 0  # 0 = cand_w8_zi rb=64 routing; 1 = 2-pass rb=16; 2 = 2-pass rb=16 unrolled
@@ -555,11 +556,12 @@ def default_sparse_decode_config(
         )
     use_v_tm128 = use_verify_tm128 and batch_size >= 256
     b128_w4a8 = w4a8_eligible and (batch_size == 128)
-    if b128_w4a8:
+    if b128_w4a8 and eff_strip != "adaptive":
         import os
 
         # Shrink tile_m to 32 (fits <63.94 MiB VMEM on Step-B superkernel) and prefer
         # wide N-strips unless NC_SPLIT512 is explicitly overridden by env.
+        # Under "adaptive", keep nc_split512=True so m=16 (nc=1024) stays 512-col spill-free (-6.4 us/L K2).
         if os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_NC_SPLIT512") is None:
             route_kw["nc_split512"] = False
     tile_m_large = 128 if use_v_tm128 else (32 if b128_w4a8 else 64)
@@ -617,7 +619,14 @@ def _pad_rows_to(arr: jax.Array, rows: int) -> jax.Array:
     )
 
 
-def _pick_k256_nc(m_rows: int, max_n: int, strip_mode: str) -> int:
+def _pick_k256_nc(
+    m_rows: int,
+    max_n: int,
+    strip_mode: str,
+    *,
+    nc_split512: bool = False,
+    allow_nc1024_m64: bool = False,
+) -> int:
     if strip_mode == "fixed256":
         return min(256, max_n)
     if strip_mode == "fixed512":
@@ -630,8 +639,13 @@ def _pick_k256_nc(m_rows: int, max_n: int, strip_mode: str) -> int:
         # Exact STRIP_NC=-5 schedule: 2048 at m<=16, 1024 at m<=64, 512 above.
         nc = 2048 if m_rows <= 16 else (1024 if m_rows <= 64 else 512)
         return min(nc, max_n)
-    # "adaptive"
-    nc = 1024 if m_rows <= 16 else 512
+    # "adaptive": nc_split512 sub-tiles into 512-col spill-free chunks inside _fp4_gmm_chunked,
+    # allowing m_rows <= 64 to use nc=1024 with 0-ULP parity when allow_nc1024_m64=True.
+    nc = (
+        1024
+        if (m_rows <= 16 or (allow_nc1024_m64 and nc_split512 and m_rows <= 64))
+        else 512
+    )
     return min(nc, max_n)
 
 
@@ -2252,9 +2266,16 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     exec_slot_smem = plan_res.exec_slot_smem
     tile_m = cfg.tile_m
     rows_per_rank = batch_size // ep
-    # Unrolling n_strips=4 across all m_buckets (16..128) when tile_m>=128 bloats IMEM (~6 MiB)
-    # and thrashes ICache on TPU7x; keep strip unrolling active only for tile_m < 128.
-    max_strip_unroll = 4 if (cfg.unroll_strips and tile_m < 128) else 2
+    is_b1_moe_b2 = x_is_3d or (on_experts_done_fn is not None)
+    if cfg.nc1024_small_m is not None:
+        allow_nc1024_m64 = bool(cfg.nc1024_small_m)
+    else:
+        # Safe in B>=256 (tile_m>=64 with fori_loop unroll=2) and standalone/L61-without-B2.
+        # Gated off inside B1+MoE+B2(+RPA) superkernels (K2/L60) at B<=128 (tile_m<64) to avoid I-cache bloat.
+        allow_nc1024_m64 = (tile_m >= 64) or (not is_b1_moe_b2)
+    # Unrolling n_strips=4 across large tiles (tile_m >= 64) bloats IMEM and thrashes TPU7x I-cache;
+    # keep 4-strip unrolling only for tile_m < 64 (B<=64), and use fori_loop (unroll<=2) for tile_m >= 64.
+    max_strip_unroll = 4 if (cfg.unroll_strips and tile_m < 64) else 2
 
     start_s3_part = plan_res.dma_ops.start_s3_part
     wait_s3_part = plan_res.dma_ops.wait_s3_part
@@ -2294,7 +2315,13 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         eff_fp8 = use_lhs_fp8 if use_fp8_lhs is None else use_fp8_lhs
         act_dst = act_2d_buf if act_buf is None else act_buf
         nc = (
-            _pick_k256_nc(m_rows, width, cfg.k256_strip_mode)
+            _pick_k256_nc(
+                m_rows,
+                width,
+                cfg.k256_strip_mode,
+                nc_split512=cfg.nc_split512,
+                allow_nc1024_m64=allow_nc1024_m64,
+            )
             if is_k256
             else min(cfg.k16_strip_nc, width)
         )
@@ -2360,7 +2387,13 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         act_dst = act_2d_buf if act_buf is None else act_buf
         acc_dst = w1_acc_buf if acc_buf is None else acc_buf
         nc = (
-            _pick_k256_nc(m_rows, _I, cfg.k256_strip_mode)
+            _pick_k256_nc(
+                m_rows,
+                _I,
+                cfg.k256_strip_mode,
+                nc_split512=cfg.nc_split512,
+                allow_nc1024_m64=allow_nc1024_m64,
+            )
             if is_k256
             else min(cfg.k16_strip_nc, _I)
         )
@@ -2466,7 +2499,13 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         eff_fp8 = use_lhs_fp8 if use_fp8_lhs is None else use_fp8_lhs
         act_dst = act_2d_buf if act_buf is None else act_buf
         nc = (
-            _pick_k256_nc(m_rows, width, cfg.k256_strip_mode)
+            _pick_k256_nc(
+                m_rows,
+                width,
+                cfg.k256_strip_mode,
+                nc_split512=cfg.nc_split512,
+                allow_nc1024_m64=allow_nc1024_m64,
+            )
             if is_k256
             else min(cfg.k16_strip_nc, width)
         )
@@ -2574,7 +2613,13 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         eff_fp8 = use_lhs_fp8 if use_fp8_lhs is None else use_fp8_lhs
         act_src = act_2d_buf if act_buf is None else act_buf
         nc = (
-            _pick_k256_nc(m_rows, width, cfg.k256_strip_mode)
+            _pick_k256_nc(
+                m_rows,
+                width,
+                cfg.k256_strip_mode,
+                nc_split512=cfg.nc_split512,
+                allow_nc1024_m64=allow_nc1024_m64,
+            )
             if is_k256
             else min(cfg.k16_strip_nc, width)
         )
@@ -2583,6 +2628,14 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         sc_eff = lhs_sc_buf if eff_fp8 else None
         if eff_fp8 and col_offset == 0:
             _prequant_lhs_k256(act_src, lhs_fp8_buf, lhs_sc_buf, m_rows)
+
+        def _accum_sq_512(sq_acc: jax.Array, u_mat: jax.Array) -> jax.Array:
+            if is_k256 and cfg.nc_split512 and nc > 512 and (nc % 512 == 0):
+                for s0_5 in range(0, nc, 512):
+                    u_5 = u_mat[:, s0_5 : s0_5 + 512]
+                    sq_acc = sq_acc + jnp.sum(u_5 * u_5, axis=1, keepdims=True)
+                return sq_acc
+            return sq_acc + jnp.sum(u_mat * u_mat, axis=1, keepdims=True)
 
         def _strip(j, sq_acc):
             n0 = pl.multiple_of(j * nc, nc)
@@ -2606,12 +2659,12 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             g_col = gain_f32_buf[0:1, col_out]
             if cfg.norm_f32_stage:
                 u = d.astype(jnp.float32) * g_col
-                sq_acc = sq_acc + jnp.sum(u * u, axis=1, keepdims=True)
+                sq_acc = _accum_sq_512(sq_acc, u)
                 y_stage_buf[pl.ds(0, write_m), col_out] = u
             else:
                 u_bf = d * g_col.astype(jnp.bfloat16)
                 u_f32 = u_bf.astype(jnp.float32)
-                sq_acc = sq_acc + jnp.sum(u_f32 * u_f32, axis=1, keepdims=True)
+                sq_acc = _accum_sq_512(sq_acc, u_f32)
                 y_stage_buf[pl.ds(0, write_m), col_out] = _pad_rows_to(
                     u_bf, write_m
                 )
