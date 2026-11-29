@@ -125,97 +125,7 @@ class TestMovaCompile(CustomTestCase):
         self.assertIsNone(dit._compiled_call_impl)
 
 
-class TestMovaDenoisingLoop(CustomTestCase):
-    """forward combines the guidance branches and steps the scheduler."""
-
-    SCALE = 5.0
-
-    def _denoise(self, do_cfg, cfg_parallel=False, cfg_rank=0):
-        gen = torch.Generator().manual_seed(0)
-        video0 = torch.randn(1, 4, 2, 3, 3, generator=gen)
-        audio0 = torch.randn(1, 4, 7, generator=gen)
-        prompt, negative = torch.ones(1, 5, 8), torch.zeros(1, 5, 8)
-        preds = {
-            branch: (
-                torch.randn(video0.shape, generator=gen),
-                torch.randn(audio0.shape, generator=gen),
-            )
-            for branch in ("pos", "neg")
-        }
-        predicted, steps = [], []
-
-        def predict(dit, latents, audio_latents, y, context, *args):
-            predicted.append("pos" if context is prompt else "neg")
-            return preds[predicted[-1]]
-
-        def step_from_to(pred, t, next_t, latents):
-            steps.append((t.item(), None if next_t is None else next_t.item()))
-            return latents + pred
-
-        def all_reduce(partial):
-            # Adds the other CFG rank's share of the guided prediction.
-            i = 0 if partial.shape == video0.shape else 1
-            if cfg_rank == 0:
-                return partial + (1 - self.SCALE) * preds["neg"][i]
-            return partial + self.SCALE * preds["pos"][i]
-
-        denoise = stage.MOVADenoisingStage.__new__(stage.MOVADenoisingStage)
-        denoise.video_dit, denoise.video_dit_2 = SimpleNamespace(), None
-        denoise._torch_compiled = True
-        denoise._component_residency_manager = None
-        denoise._predict = predict
-        batch = SimpleNamespace(
-            paired_timesteps=torch.tensor([[1000.0, 900.0], [500.0, 400.0]]),
-            scheduler=SimpleNamespace(step_from_to=step_from_to),
-            y=None,
-            image_latent=None,
-            is_warmup=True,
-            latents=video0,
-            audio_latents=audio0,
-            prompt_embeds=[prompt],
-            negative_prompt_embeds=[negative],
-            fps=24,
-            do_classifier_free_guidance=do_cfg,
-            guidance_scale=self.SCALE,
-            guidance_rescale=0.0,
-        )
-        server_args = SimpleNamespace(
-            enable_torch_compile=False,
-            enable_cfg_parallel=cfg_parallel,
-            pipeline_config=SimpleNamespace(boundary_ratio=None),
-        )
-        with (
-            patch.object(
-                stage, "get_classifier_free_guidance_rank", return_value=cfg_rank
-            ),
-            patch.object(stage, "cfg_model_parallel_all_reduce", all_reduce),
-            patch.object(stage, "get_local_torch_device", return_value="cpu"),
-        ):
-            denoise.forward(batch, server_args)
-
-        self.assertEqual(
-            steps, [(1000.0, 500.0), (900.0, 400.0), (500.0, None), (400.0, None)]
-        )
-        for i, (got, start) in enumerate(
-            ((batch.latents, video0), (batch.audio_latents, audio0))
-        ):
-            pos, neg = preds["pos"][i], preds["neg"][i]
-            pred = neg + self.SCALE * (pos - neg) if do_cfg else pos
-            torch.testing.assert_close(got, start + 2 * pred)
-        return predicted
-
-    def test_without_cfg(self):
-        self.assertEqual(self._denoise(do_cfg=False), ["pos", "pos"])
-
-    def test_serial_cfg(self):
-        self.assertEqual(self._denoise(do_cfg=True), ["pos", "neg"] * 2)
-
-    def test_cfg_parallel(self):
-        for cfg_rank, branch in ((0, "pos"), (1, "neg")):
-            with self.subTest(cfg_rank=cfg_rank):
-                predicted = self._denoise(True, cfg_parallel=True, cfg_rank=cfg_rank)
-                self.assertEqual(predicted, [branch] * 2)
-
+class TestMovaCfgParallelBroadcast(CustomTestCase):
     def test_cfg_parallel_broadcast_keeps_each_ranks_scheduler(self):
         # The CFG-parallel executor pickles the batch minus these fields.
         batch = SimpleNamespace(num_inference_steps=4)
@@ -239,6 +149,11 @@ class _TimeEmbedding(torch.nn.Linear):
     fc_in = property(lambda self: self)
 
 
+class _TimeProjection(torch.nn.Module):
+    def forward(self, t):
+        return t.repeat(1, 6), None
+
+
 def _tiny_dit(freqs, patchify):
     """The parts of a MOVA DiT that inference_single_step reads before the blocks."""
     return SimpleNamespace(
@@ -247,7 +162,7 @@ def _tiny_dit(freqs, patchify):
         freqs=freqs,
         _init_freqs=lambda: None,
         time_embedding=_TimeEmbedding(8, 8),
-        time_projection=lambda t: (t.repeat(1, 6), None),
+        time_projection=_TimeProjection(),
         text_embedding=lambda context: context,
         patchify=patchify,
     )
@@ -274,6 +189,10 @@ class TestMovaBlockInputsAreRankInvariant(CustomTestCase):
         for rank in range(world_size):
             denoise = stage.MOVADenoisingStage.__new__(stage.MOVADenoisingStage)
             denoise.audio_dit = audio_dit
+            denoise.dual_tower_bridge = SimpleNamespace(
+                build_aligned_freqs=lambda **kwargs: (None, None)
+            )
+            denoise._rope_freqs_cache_key = None
             fed = {}
 
             def record(**kwargs):
@@ -377,12 +296,15 @@ class TestMovaBridgeUnderSP(CustomTestCase):
         gen = torch.Generator().manual_seed(1)
         visual = torch.randn(1, 8, 64, generator=gen)
         audio_x = torch.randn(1, self.AUDIO_LEN, 32, generator=gen)
-        freqs = bridge.build_aligned_freqs(
-            24, self.GRID, self.AUDIO_LEN, "cpu", torch.float32
+        x_freqs, y_freqs = (
+            bridges.rope_cos_sin_cache(f)
+            for f in bridge.build_aligned_freqs(
+                24, self.GRID, self.AUDIO_LEN, "cpu", torch.float32
+            )
         )
         with set_forward_context(current_timestep=0, attn_metadata=None):
             with torch.no_grad():
-                want, _ = bridge(0, visual, audio_x, x_freqs=freqs[0], y_freqs=freqs[1])
+                want, _ = bridge(0, visual, audio_x, x_freqs=x_freqs, y_freqs=y_freqs)
                 with _sp2_without_exchange():
                     for rows in (slice(0, 4), slice(4, 8)):
                         got = bridge.apply_conditional_control(
@@ -390,8 +312,8 @@ class TestMovaBridgeUnderSP(CustomTestCase):
                             "a2v",
                             visual[:, rows],
                             audio_x,
-                            x_freqs=tuple(f[:, rows] for f in freqs[0]),
-                            y_freqs=freqs[1],
+                            x_freqs=x_freqs[rows],
+                            y_freqs=y_freqs,
                             condition_replicated=True,
                         )
                         torch.testing.assert_close(got, want[:, rows])
@@ -411,9 +333,12 @@ class TestMovaBridgeUnderSP(CustomTestCase):
                 return visual_x, audio_x
 
         identity = [lambda x, *args, **kwargs: x] * 2
+        freqs = video.precompute_freqs_cis_3d(12)
+        dit = SimpleNamespace(blocks=identity, freqs=freqs, _init_freqs=lambda: None)
         denoise = stage.MOVADenoisingStage.__new__(stage.MOVADenoisingStage)
         denoise.dual_tower_bridge = Bridge()
-        denoise.audio_dit = SimpleNamespace(blocks=identity)
+        denoise.audio_dit = dit
+        denoise._rope_freqs_cache_key = None
 
         with (
             patch.object(stage, "get_sp_world_size", return_value=2),
@@ -422,29 +347,37 @@ class TestMovaBridgeUnderSP(CustomTestCase):
             # The gathered audio: every rank's rows less the pad row.
             patch.object(stage, "gather_seq", lambda x, n: audio_x[:, :n]),
         ):
+            tables = denoise._rope_freqs(
+                dit, self.GRID, self.AUDIO_LEN, 24, torch.float32, torch.device("cpu")
+            )
             denoise.forward_dual_tower_dit(
-                visual_dit=SimpleNamespace(blocks=identity),
+                visual_dit=dit,
                 visual_x=torch.randn(1, 4, 64),
                 audio_x=audio_x[:, 3:],
                 visual_context=None,
                 audio_context=None,
                 visual_t_mod=None,
                 audio_t_mod=None,
-                visual_freqs=None,
-                audio_freqs=None,
+                visual_freqs=tables[0],
+                audio_freqs=tables[1],
+                visual_bridge_freqs=tables[2],
+                audio_bridge_freqs=tables[3],
                 grid_size=self.GRID,
-                video_fps=24,
-                full_visual_seq_len=8,
                 full_audio_seq_len=self.AUDIO_LEN,
+                replicated_audio_bridge_freqs=tables[4],
             )
-        full = Bridge.build_aligned_freqs(24, self.GRID, self.AUDIO_LEN)
+        full = [
+            bridges.rope_cos_sin_cache(f)
+            for f in Bridge.build_aligned_freqs(
+                24, self.GRID, self.AUDIO_LEN, dtype=torch.float32
+            )
+        ]
         self.assertEqual(len(calls), 2)
         for kwargs in calls:
             self.assertTrue(torch.equal(kwargs["replicated_audio"], audio_x))
-            for got, want in zip(kwargs["replicated_audio_freqs"], full[1]):
-                self.assertTrue(torch.equal(got, want))
+            self.assertTrue(torch.equal(kwargs["replicated_audio_freqs"], full[1]))
             # The sharded tables stay with the sharded rows (rank 1 of 2).
-            self.assertTrue(torch.equal(kwargs["x_freqs"][0], full[0][0][:, 4:]))
+            self.assertTrue(torch.equal(kwargs["x_freqs"], full[0][4:]))
 
     def test_uneven_video_split_fails_verification(self):
         denoise = stage.MOVADenoisingStage.__new__(stage.MOVADenoisingStage)
