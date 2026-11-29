@@ -81,7 +81,7 @@ from sglang.test.test_utils import CustomTestCase, is_in_ci
 
 # Five multi-process runs: 2, 4 and 8 ranks, and failures on 2 and 4.
 register_tpu_ci(
-    est_time=265,
+    est_time=180,
     suite="nightly-tpu-4-v7",
     nightly=True,
     labels=["singlehost", "diffusion"],
