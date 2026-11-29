@@ -244,6 +244,31 @@ def _prepare_rpad_dmas_maybe_short(
         short_meta_smem[2] = pre_s[1].astype(jnp.int32)
         short_meta_smem[3] = jnp.where(pre_s[2], jnp.int32(1), jnp.int32(0))
 
+    if one_block_per_seq:
+        @pl.when(~is_short)
+        def _prestart_long():
+            prepare_and_start_rpad_dmas(
+                kv_lens_ref=kv_lens_ref,
+                page_indices_ref=page_indices_ref,
+                cu_q_lens_ref=cu_q_lens_ref,
+                cu_kv_lens_ref=cu_kv_lens_ref,
+                distribution_ref=distribution_ref,
+                kv_cache_hbm_ref=kv_cache_hbm_ref,
+                bkv_vmem_ref=bkv_vmem_ref,
+                bkv_sems=bkv_sems,
+                sliding_window=sliding_window,
+                cfg=cfg,
+                one_block_per_seq=one_block_per_seq,
+                decode_query_size=1,
+                kv_pack_dense2=kv_pack_dense2,
+                interpret_mode=interpret_mode,
+                b_tokens=b_tokens,
+                init_sv_vmem_ref=init_sv_vmem_ref,
+                use_grp_vec=use_grp_vec,
+                kv_pack_bd4=kv_pack_bd4,
+            )
+
+        return ()
     return None
 
 
@@ -3090,7 +3115,7 @@ def resolve_step_c_short_full_plan(
         eff_cap <= 0
         or kv_pack_dense2
         or sliding_window is not None
-        or one_block_per_seq
+        or (one_block_per_seq and rpa_cfg.loop_kind != "w7auto")
         or shared_group_size != 0
         or rpa_cfg.loop_kind not in ("ring4k", "w7auto")
         or rpa_cfg.fp8_dots
@@ -3368,11 +3393,18 @@ def resolve_step_c_rpa_plan(
             if kv_pack_bd4
             else min(grp_limit, _STEP_C_SWABATCH_WIDE_GRP_MAX_BKV_ROWS)
         )
-        # Cap fused Step (c) swabatch grouping at g=8: on TP=16 BD4 silicon, g8 s3 (7.5 MiB bkv)
-        # beats both g4 and g16 s3 (15 MiB bkv) across B=64 (-1.74 / -6.41 us/L), B=128 (-3.25 /
-        # -1.17 us/L), and B=256 (-6.57 / -0.76 us/L); on TP=8 D2, g8 beats g4 across B=64..256.
+        # Cap fused Step (c) swabatch grouping: on TP=16 BD4 silicon, g8 s3 (7.5 MiB bkv, 64 Q rows)
+        # beats g4 and g16 across B=64..256; on TP=8 D2 B>=64 (16 Q heads), g4 s4 (10 MiB bkv, 64 Q
+        # rows) beats g8 s3/s2 across B=64 (-2.63 us -1.27%), B=128 (-7.51 us -2.26%), and B=256
+        # (-10.42 us -1.94%, 0-ULP) while preserving explicit batch8/b8 opt-in.
+        d2_prefer_g4_s4 = (
+            kv_pack_dense2
+            and eff_b >= 64
+            and ("batch8" not in raw_toks)
+            and ("b8" not in raw_toks)
+        )
         grp_cands = []
-        for g in (8, 4, 2):
+        for g in ((4, 2) if d2_prefer_g4_s4 else (8, 4, 2)):
             if g > cfg_rpa.swabatch_group_size:
                 continue
             if g == 8:
@@ -3447,45 +3479,84 @@ def resolve_step_c_rpa_plan(
         and sh_grp == 0
         and (kv_pack_bd4 or kv_pack_dense2)
     ):
-        rg_limit = (
-            _STEP_C_LARGE_B_RING_GRP_MAX_BKV_ROWS
-            if (eff_b > 64 and kv_pack_bd4)
-            else _step_c_max_bkv_rows(
+        if eff_b > 64 and kv_pack_bd4:
+            rg_limit = _STEP_C_LARGE_B_RING_GRP_MAX_BKV_ROWS
+        elif kv_pack_dense2 and bool(allow_large_b) and eff_b == 256:
+            # Wave-26 (w42): B=256 D2 runs 3-scope split_b2_rpad (>10 MiB), unlocking c8k s=3 g=4
+            # (96*512 = 24 MiB bkv: -86.94 us/pair -9.75% = -1.30 ms/step vs s4 g2 c4k).
+            rg_limit = 96 * 512
+        elif kv_pack_dense2 and bool(allow_large_b) and eff_b == 128:
+            # Wave-26 (w42): B=128 D2 unsplit 2-scope fits s=3 g=4 c4k (48*512 = 12 MiB bkv:
+            # -34.81 us/pair -6.78%, 0-ULP vs s4 g2 c4k).
+            rg_limit = _STEP_C_LARGE_B_RING_GRP_MAX_BKV_ROWS
+        else:
+            rg_limit = _step_c_max_bkv_rows(
                 eff_b,
                 kv_pack_dense2=kv_pack_dense2,
                 kv_pack_bd4=kv_pack_bd4,
                 allow_large_b=bool(allow_large_b),
                 base_rows=_STEP_C_GROUP_MAX_BKV_ROWS,
             )
-        )
         ring_cands = []
-        # Wave-25 (w41): BD4 B>=64 8K/1K c8k s=3 g=4 (48*512 = 12 MiB) beats c4k by
-        # -8.1 us (-2.46%) on B=64, -16.3 us (-3.26%) on B=128, and -31.8 us (-3.58%) on B=256.
-        base_chunks = (
-            (8192, 4096)
-            if (
-                kv_pack_bd4
-                and eff_b >= 64
-                and pages_per_seq >= 16
-                and ("c4096" not in raw_toks)
-                and ("c4k" not in raw_toks)
-            )
-            else (cfg_rpa.chunk_sz,)
+        # Wave-26 (w42):
+        # - BD4 LC (pps>=64, 32<=B<=64): s=2 g=4 c16k (16 MiB unsplit) beats s3 g4 c8k by
+        #   -20.80 us (-3.94%) at 64K and -40.78 us (-5.28%) at 128K while 8K/1K (pps<64) keeps c8k.
+        # - BD4 B>=64 8K/1K (pps>=16): c8k s=3 g=4 (12 MiB) beats c4k by -8.1/-15.7/-31.2 us.
+        # - D2 B=256 (pps>=16): c8k s=3 g=4 (24 MiB, 3-scope split) beats c4k g=2 by -86.94 us (-9.75%).
+        bd4_lc_c16k = (
+            kv_pack_bd4
+            and 32 <= eff_b <= 64
+            and pages_per_seq >= 64
+            and not (raw_toks & {"c4096", "c4k", "c8192", "c8k", "ring4k", "ring8k", "s3", "s4"})
+        )
+        d2_b256_c8k = (
+            kv_pack_dense2
+            and eff_b == 256
+            and bool(allow_large_b)
+            and pages_per_seq >= 16
+            and ("c4096" not in raw_toks)
+            and ("c4k" not in raw_toks)
+        )
+        if bd4_lc_c16k:
+            base_chunks = (16384, 8192, 4096)
+        elif (
+            kv_pack_bd4
+            and eff_b >= 64
+            and pages_per_seq >= 16
+            and ("c4096" not in raw_toks)
+            and ("c4k" not in raw_toks)
+        ) or d2_b256_c8k:
+            base_chunks = (8192, 4096)
+        else:
+            base_chunks = (cfg_rpa.chunk_sz,)
+        d2_lc_s2g4 = (
+            kv_pack_dense2
+            and 32 <= eff_b <= 64
+            and pages_per_seq >= 64
+            and ("s3" not in raw_toks)
+            and ("s4" not in raw_toks)
         )
         for c_chunk in base_chunks:
             if c_chunk < page_size or (c_chunk % page_size) != 0:
                 continue
             c_pgs = max(1, c_chunk // page_size)
-            slot_grp_pairs = (
-                ((3, 4), (cfg_rpa.num_slots, 4), (cfg_rpa.num_slots, 2), (2, 4))
-                if (kv_pack_bd4 and eff_b >= 64 and cfg_rpa.num_slots >= 3)
-                else (
+            if kv_pack_bd4 and c_chunk >= 16384:
+                slot_grp_pairs = ((2, 4),)
+            elif kv_pack_bd4 and eff_b >= 64 and cfg_rpa.num_slots >= 3:
+                slot_grp_pairs = ((3, 4), (cfg_rpa.num_slots, 4), (cfg_rpa.num_slots, 2), (2, 4))
+            elif kv_pack_dense2 and eff_b >= 128 and bool(allow_large_b) and cfg_rpa.num_slots >= 3:
+                slot_grp_pairs = ((3, 4), (cfg_rpa.num_slots, 4), (3, 2), (cfg_rpa.num_slots, 2))
+            elif d2_lc_s2g4 and c_chunk >= 8192:
+                # Wave-26 (w42): D2 B=64 LC s=2 g=4 c8k (16 MiB unsplit, 0-ULP) beats s3 g2 c8k by
+                # -23.30 us (-3.42%) at 64K and -48.84 us (-4.27%) at 128K.
+                slot_grp_pairs = ((cfg_rpa.num_slots, 4), (3, 4), (2, 4), (cfg_rpa.num_slots, 2))
+            else:
+                slot_grp_pairs = (
                     (cfg_rpa.num_slots, 4),
                     (3, 4),
                     (cfg_rpa.num_slots, 2),
                     (2, 4),
                 )
-            )
             for c_slots, c_grp in slot_grp_pairs:
                 ring_cands.append((c_slots, c_grp, c_chunk, c_pgs))
         for cand_slots, cand_grp, cand_chunk, cand_pgs in ring_cands:
@@ -4725,11 +4796,7 @@ def write_decode_kv_multi_layer_jax(
     pack_mask = pack_factor - 1
     page_size = phys_page_size * pack_factor
     use_vec8_4d = is_packed
-    layer_chunk = (
-        (min(n_wr_layers, 24) if use_vec8_4d else (8 if t_tokens > 128 else 24))
-        if is_bundle
-        else n_wr_layers
-    )
+    layer_chunk = min(n_wr_layers, 48) if is_bundle else n_wr_layers
     t_pad = align_to(max(t_tokens, 1), 8)
     seq_pad = align_to(max(max_num_seqs, 1), 8)
 

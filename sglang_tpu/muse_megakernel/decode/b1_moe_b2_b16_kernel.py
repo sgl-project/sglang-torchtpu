@@ -1143,12 +1143,18 @@ def _prepare_rep_b16_setup(
 
     if config is None:
         base_cfg = default_sparse_decode_config(rows, world_size, scale_block)
+        l61_kw = (
+            {"nc1024_small_m": True}
+            if (final_norm_only and hasattr(base_cfg, "nc1024_small_m"))
+            else {}
+        )
         # TP=8 uses pair_rs=True (total 60 sems); TP=16 uses flat RS+AG (38+22=60 <= 64).
         config = dataclasses.replace(
             base_cfg,
             weight_mode="stream3",
             pair_rs=(world_size == 8),
             bridge_ag=False,
+            **l61_kw,
         )
     else:
         if world_size == 16 and (config.pair_rs or config.bridge_ag):
