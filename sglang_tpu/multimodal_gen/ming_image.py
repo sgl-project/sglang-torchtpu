@@ -268,6 +268,12 @@ def dit_forward(self, *args, tpu_layout=None, **kwargs):
     return _bucketed_forward(self, tpu_layout, **kwargs)
 
 
+def _rope_kwargs(self, freqs) -> dict:
+    """The layers' RoPE inputs from a (cos, sin) table, as the stock forward builds."""
+    keys = ("rope_cos_sin_cache", "rope_positions", "rope_freqs_complex")
+    return dict(zip(keys, self._build_rope_cache(freqs)))
+
+
 def _bucketed_forward(
     self,
     layout,
@@ -302,6 +308,7 @@ def _bucketed_forward(
         "_ming_x_mask", [x_length] * batch_size, x_target, x.device
     )
     adaln = self.t_embedder(((1000.0 - timestep) / 1000.0) * self.t_scale).to(x.dtype)
+    x_rope = _rope_kwargs(self, x_freqs)
     for layer in self.noise_refiner:
         x = layer(
             x,
@@ -310,10 +317,12 @@ def _bucketed_forward(
             attn_mask=x_mask,
             attn_mask_meta=x_meta,
             skip_sequence_parallel_override=True,
+            **x_rope,
         )
     cap_meta = {"tpu_segments": [(cap.shape[1], cap_keys)]}
+    cap_rope = _rope_kwargs(self, cap_freqs)
     for layer in self.context_refiner:
-        cap = layer(cap, cap_freqs, attn_mask_meta=cap_meta)
+        cap = layer(cap, cap_freqs, attn_mask_meta=cap_meta, **cap_rope)
     sp = get_sp_world_size()
     image_rows, cap_rows = -(-x_length // sp), cap.shape[1] // sp
     x = F.pad(x[:, :x_length], (0, 0, 0, image_rows * sp - x_length))
@@ -324,8 +333,9 @@ def _bucketed_forward(
         cap = cap.narrow(1, rank * cap_rows, cap_rows)
     unified = torch.cat((x, cap), 1)
     meta = {"tpu_segments": [(image_rows, image_keys), (cap_rows, cap_keys)]}
+    rope = _rope_kwargs(self, joint_freqs)
     for layer in self.layers:
-        unified = layer(unified, joint_freqs, adaln, attn_mask_meta=meta)
+        unified = layer(unified, joint_freqs, adaln, attn_mask_meta=meta, **rope)
     output = self.all_final_layer["2-1"](unified[:, :image_rows], adaln)
     output = gather_seq(output, x_length)[:, :x_length]
     output = output.reshape(batch_size, frames, height // 2, width // 2, 2, 2, channels)
