@@ -10,11 +10,13 @@ def install_runtime_patches() -> None:
     """Patch a worker; call after ``torch_tpu`` is imported."""
     import torch
 
-    from sglang_tpu.multimodal_gen import (
-        minimax_h3,
-        minimax_h3_qk_norm_rope,
-        minimax_h3_ulysses_overlap,
-        rope,
+    from sglang_tpu.multimodal_gen import rope
+    from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
+    from sglang_tpu.multimodal_gen.minimax_h3 import (
+        ulysses_overlap as minimax_h3_ulysses_overlap,
+    )
+    from sglang_tpu.multimodal_gen.minimax_h3.kernels import (
+        qk_norm_rope as minimax_h3_qk_norm_rope,
     )
     from sglang_tpu.patches import _register_aten_fallbacks
 
@@ -64,7 +66,7 @@ def apply_libtpu_flags() -> None:
     they run on TPU).
     """
     from sglang_tpu.env_override import _override_libtpu_flags
-    from sglang_tpu.multimodal_gen.minimax_h3_ulysses_overlap import LIBTPU_FLAGS
+    from sglang_tpu.multimodal_gen.minimax_h3.ulysses_overlap import LIBTPU_FLAGS
 
     if not _wants_ulysses_overlap_flags():
         return

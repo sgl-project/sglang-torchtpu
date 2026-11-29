@@ -22,8 +22,8 @@ from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbeddin
 from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as dit
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.utils import is_in_ci
-from sglang_tpu.multimodal_gen import minimax_h3_qk_norm_rope as qk_rope
 from sglang_tpu.multimodal_gen import worker
+from sglang_tpu.multimodal_gen.minimax_h3.kernels import qk_norm_rope as qk_rope
 
 register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
 
@@ -198,7 +198,7 @@ class TestMiniMaxH3QkNormRopeTpu(unittest.TestCase):
             with (
                 patch("sglang_tpu.patches._register_aten_fallbacks"),
                 patch("sglang_tpu.multimodal_gen.rope.install"),
-                patch("sglang_tpu.multimodal_gen.minimax_h3.install"),
+                patch("sglang_tpu.multimodal_gen.minimax_h3.patches.install"),
                 patch.object(qk_rope, "install") as install,
             ):
                 worker.install_runtime_patches()

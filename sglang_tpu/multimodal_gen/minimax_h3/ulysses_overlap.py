@@ -270,7 +270,7 @@ def _pipelined_core(attention, q, k, v, *, cu_seqlens):
 def _pack_op_counts(h_local: int) -> tuple[int, ...]:
     """Group counts of the pack ops a rank with ``h_local`` heads calls:
     group 0 alone, then the others (see :func:`_fused_attend`)."""
-    from sglang_tpu.multimodal_gen import minimax_h3_ulysses_pack as pack_mod
+    from sglang_tpu.multimodal_gen.minimax_h3.kernels import ulysses_pack as pack_mod
 
     sizes, _ = pack_mod.group_layout(h_local, HEADS_PER_GROUP, LEAD)
     return (1, len(sizes) - 1) if len(sizes) > 1 else (1,)
@@ -285,7 +285,7 @@ def _register_pack_ops(attention) -> None:
         get_ulysses_parallel_world_size,
         model_parallel_is_initialized,
     )
-    from sglang_tpu.multimodal_gen import minimax_h3_ulysses_pack as pack_mod
+    from sglang_tpu.multimodal_gen.minimax_h3.kernels import ulysses_pack as pack_mod
 
     if not model_parallel_is_initialized():
         return
@@ -329,10 +329,12 @@ def _fused_pack_eligible(attention, x, rope_cache, kwargs) -> bool:
         get_ulysses_parallel_world_size,
     )
     from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
-    from sglang_tpu.multimodal_gen import (
-        minimax_h3_qk_norm_rope,
-        minimax_h3_ulysses_pack,
-        tpu_splash_attn,
+    from sglang_tpu.multimodal_gen import tpu_splash_attn
+    from sglang_tpu.multimodal_gen.minimax_h3.kernels import (
+        qk_norm_rope as minimax_h3_qk_norm_rope,
+    )
+    from sglang_tpu.multimodal_gen.minimax_h3.kernels import (
+        ulysses_pack as minimax_h3_ulysses_pack,
     )
 
     if not (
@@ -408,7 +410,7 @@ def _fused_attend(attention, qkv, cos_sin_cache, cu_seqlens):
     from sglang.multimodal_gen.runtime.distributed.parallel_state import (
         get_ulysses_parallel_world_size,
     )
-    from sglang_tpu.multimodal_gen import minimax_h3_ulysses_pack as pack_mod
+    from sglang_tpu.multimodal_gen.minimax_h3.kernels import ulysses_pack as pack_mod
 
     world = get_ulysses_parallel_world_size()
     rows = qkv.shape[0]

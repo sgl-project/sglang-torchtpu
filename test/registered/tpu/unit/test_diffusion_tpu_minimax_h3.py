@@ -41,7 +41,8 @@ from sglang.multimodal_gen.test.unit.test_minimax_h3_encoder_device import (  # 
 )
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.multimodal_gen import minimax_h3, worker
+from sglang_tpu.multimodal_gen import worker
+from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
 from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
 from sglang_tpu.multimodal_gen.tpu_splash_attn import TpuSplashAttentionImpl
 
