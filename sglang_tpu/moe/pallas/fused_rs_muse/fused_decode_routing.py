@@ -2629,6 +2629,77 @@ def pack_active_tokens_smem(
         trash_pos = jnp.int32(int(scratch.packed_tok_ids.shape[0]) - 1)
         scratch.exec_write_ptr[trash_k] = trash_pos
 
+    def _emit_hit(t_idx, k_val, w_val):
+        if use_branchless_rep:
+            valid_k = k_val >= 0
+            safe_k = jnp.where(valid_k, k_val, trash_k)
+            pos = scratch.exec_write_ptr[safe_k]
+            scratch.packed_tok_ids[pos] = t_idx
+            scratch.packed_tok_w[pos] = w_val
+            scratch.exec_write_ptr[safe_k] = jnp.where(
+                valid_k, pos + jnp.int32(1), trash_pos
+            )
+        elif has_replicas:
+
+            @pl.when(k_val >= 0)
+            def _store():
+                pos = scratch.exec_write_ptr[k_val]
+                scratch.packed_tok_ids[pos] = t_idx
+                scratch.packed_tok_w[pos] = w_val
+                scratch.exec_write_ptr[k_val] = pos + jnp.int32(1)
+
+        else:
+            pos = scratch.exec_write_ptr[k_val]
+            scratch.packed_tok_ids[pos] = t_idx
+            scratch.packed_tok_w[pos] = w_val
+            scratch.exec_write_ptr[k_val] = pos + jnp.int32(1)
+
+    if batch_size % 4 == 0:
+        # Pipeline independent SMEM reads (n_loc, cand0, w0, k0) across 4 tokens and
+        # unroll j=0 under nq > 0, cutting pack overhead while preserving exact token order.
+        def _scan_4tok(qi, _):
+            t0 = qi * 4
+            ns = [scratch.route_pack_smem[t0 + q, 0] for q in range(4)]
+            c0s = [
+                jnp.where(
+                    ns[q] > 0, scratch.route_pack_smem[t0 + q, 1], jnp.int32(0)
+                )
+                for q in range(4)
+            ]
+            w0s = [
+                lax.bitcast_convert_type(
+                    scratch.route_pack_smem[t0 + q, 16], jnp.float32
+                )
+                for q in range(4)
+            ]
+            k0s = [scratch.cand_exec_idx[c0s[q]] for q in range(4)]
+            for q in range(4):
+                t_q = t0 + q
+                nq = ns[q]
+
+                @pl.when(nq > 0)
+                def _hit0(_t=t_q, _nq=nq, _k0=k0s[q], _w0=w0s[q]):
+                    _emit_hit(_t, _k0, _w0)
+
+                    @pl.when(_nq > 1)
+                    def _hit_rest(__t=_t, __nq=_nq):
+                        def _sc_rest(j, _c):
+                            cand = scratch.route_pack_smem[__t, 1 + j]
+                            k = scratch.cand_exec_idx[cand]
+                            w_val = lax.bitcast_convert_type(
+                                scratch.route_pack_smem[__t, 16 + j],
+                                jnp.float32,
+                            )
+                            _emit_hit(__t, k, w_val)
+                            return _c
+
+                        lax.fori_loop(1, __nq, _sc_rest, jnp.int32(0))
+
+            return _
+
+        lax.fori_loop(0, batch_size // 4, _scan_4tok, jnp.int32(0))
+        return
+
     def _scan_tok(t, _):
         n_loc = scratch.route_pack_smem[t, 0]
 
@@ -2638,29 +2709,7 @@ def pack_active_tokens_smem(
             w_val = lax.bitcast_convert_type(
                 scratch.route_pack_smem[t, 16 + j], jnp.float32
             )
-            if use_branchless_rep:
-                valid_k = k >= 0
-                safe_k = jnp.where(valid_k, k, trash_k)
-                pos = scratch.exec_write_ptr[safe_k]
-                scratch.packed_tok_ids[pos] = t
-                scratch.packed_tok_w[pos] = w_val
-                scratch.exec_write_ptr[safe_k] = jnp.where(
-                    valid_k, pos + jnp.int32(1), trash_pos
-                )
-            elif has_replicas:
-
-                @pl.when(k >= 0)
-                def _store():
-                    pos = scratch.exec_write_ptr[k]
-                    scratch.packed_tok_ids[pos] = t
-                    scratch.packed_tok_w[pos] = w_val
-                    scratch.exec_write_ptr[k] = pos + jnp.int32(1)
-
-            else:
-                pos = scratch.exec_write_ptr[k]
-                scratch.packed_tok_ids[pos] = t
-                scratch.packed_tok_w[pos] = w_val
-                scratch.exec_write_ptr[k] = pos + jnp.int32(1)
+            _emit_hit(t, k, w_val)
             return _c
 
         lax.fori_loop(0, n_loc, _scatter_hit, jnp.int32(0))
