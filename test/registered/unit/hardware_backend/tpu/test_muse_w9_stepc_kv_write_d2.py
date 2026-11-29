@@ -2488,7 +2488,7 @@ def test_wave18_step_c_d2_swa_g4_and_shared64_shsub_aot():
         has_shared_prefix=True,
     )
     assert (ok_sh_d2, cfg_sh_d2.chunk_sz, cfg_sh_d2.shared_q_tile, cfg_sh_d2.sh_sub_chunk, cfg_sh_d2.fold_col, cfg_sh_d2.priv_group_size, cfg_sh_d2.hoist_new_kv) == (
-        True, 8192, 1024, 2048, True, 1, True
+        True, 8192, 1024, 2048, True, 2, True
     )
 
     cfg_sh_bd4, _, slot_sh_bd4, _, ok_sh_bd4 = resolve_step_c_rpa_plan(
@@ -2606,7 +2606,7 @@ def test_wave17_step_c_ring_grp_and_priv_grp_aot_and_interpret():
         shared_group_size=64,
         has_shared_prefix=True,
     )
-    assert ok_sh_d2 is True and (cfg_sh_d2.priv_group_size, cfg_sh_d2.priv_blk_pages, slot_sh_d2) == (1, 0, 16)
+    assert ok_sh_d2 is True and (cfg_sh_d2.priv_group_size, cfg_sh_d2.priv_blk_pages, slot_sh_d2) == (2, 8, 16)
 
     for tp_a, b_a, pps_a, d2_a, bd4_a, dist_a, mode_a in (
         (8, 64, 20, True, False, 3, "w8,c1024,batchfull,dyn4k"),
@@ -6286,5 +6286,231 @@ def test_wave27_w43_rs_w1_alias_512b_cap1k_bd4_lc_d2_sh64_and_kv_v64():
         dense2=False, bd4=False, dist_len=3, has_rope=False, allow_large_b=True,
     )
     assert "muse_w9_b1_moe_b2_rpad_b256_tp8_" in hlo_k1_512_b256
+    jax.clear_caches()
+    gc.collect()
+
+
+def test_wave28_w44_d2_sh64_pgrp28_bd4_b8_lc_and_kv_wave_pipe():
+    """Wave-28 (w44):
+    1. TP=8 D2 shared64 c=8192 (spg=16, 6 MiB unsplit) enables priv_group_size=2, priv_blk_pages=8
+       (0 extra bkv VMEM; noprivgrp & shc4096 spg=8 opt out cleanly to 1/0).
+    2. BD4 LC c16k s=2 g=4 widens to B=8 (pps>=64; 8K pps=16 & opt-outs keep c=8192).
+    3. write_decode_kv_multi_layer_jax early kv_in + 16x-unrolled RMW + 2-wave (pw=4) R/W pipeline
+       is bit-exact & race-free under InterpretParams(detect_races=True, uninitialized_memory='nan')
+       across full wave-pipe, partial tail, pure-tail (n_vec=0, n_seqs=5), empty, all-slot-0,
+       non-iota hole slow path, 50-layer multi-chunk, and 5D non-bundle caches.
+    4. TPU7x <=63 MiB AOT for TP=8 D2 shared64 pgrp=2/8 (K=2 & K=1) and TP=16 BD4 B=8 LC (K=2).
+    """
+    import gc
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as mkk2
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+
+    # 1. TP=8 D2 shared64 pgrp=2/8 (0 extra bkv) + noprivgrp / shc4096 opt-outs.
+    rm_sh_d2 = "w8,c4096,shared64,q1024,shsplit,pbf16,batchfull,foldcol,noadapt,shfp8,batch4"
+    cfg_p28, _, spg_p28, _, ok_p28 = mkb.resolve_step_c_rpa_plan(
+        rm_sh_d2, sliding_window=None, pages_per_seq=288, phys_page_rows=256,
+        kv_pack_dense2=True, b_tokens=64, max_num_seqs=64, shared_group_size=64, has_shared_prefix=True,
+    )
+    assert ok_p28 and (cfg_p28.chunk_sz, cfg_p28.num_slots, spg_p28, cfg_p28.priv_group_size, cfg_p28.priv_blk_pages) == (
+        8192, 3, 16, 2, 8,
+    )
+    cfg_nopg, _, spg_nopg, _, ok_nopg = mkb.resolve_step_c_rpa_plan(
+        f"{rm_sh_d2},noprivgrp", sliding_window=None, pages_per_seq=288, phys_page_rows=256,
+        kv_pack_dense2=True, b_tokens=64, max_num_seqs=64, shared_group_size=64, has_shared_prefix=True,
+    )
+    assert ok_nopg and (cfg_nopg.priv_group_size, cfg_nopg.priv_blk_pages, spg_nopg) == (1, 0, 16)
+    cfg_c4k, _, spg_c4k, _, ok_c4k = mkb.resolve_step_c_rpa_plan(
+        f"{rm_sh_d2},shc4096", sliding_window=None, pages_per_seq=288, phys_page_rows=256,
+        kv_pack_dense2=True, b_tokens=64, max_num_seqs=64, shared_group_size=64, has_shared_prefix=True,
+    )
+    assert ok_c4k and (cfg_c4k.priv_group_size, cfg_c4k.priv_blk_pages, spg_c4k) == (1, 0, 8)
+
+    # 2. BD4 B=8 LC (pps>=64) upgrades to s=2 g=4 c=16384; 8K (pps=16) & c8192 opt-out stay c=8192.
+    rm_bd4 = "tp16,w8,c1024,batchfull,dyn4k"
+    cfg_b8_lc, _, spg_b8_lc, gv_b8_lc, ok_b8_lc = mkb.resolve_step_c_rpa_plan(
+        rm_bd4, sliding_window=None, pages_per_seq=288, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=8, max_num_seqs=8,
+    )
+    assert ok_b8_lc and gv_b8_lc and (cfg_b8_lc.loop_kind, cfg_b8_lc.num_slots, cfg_b8_lc.chunk_sz, cfg_b8_lc.ring_group_size, spg_b8_lc) == (
+        "ring4k", 2, 16384, 4, 128,
+    )
+    cfg_b8_8k, _, _, gv_b8_8k, ok_b8_8k = mkb.resolve_step_c_rpa_plan(
+        rm_bd4, sliding_window=None, pages_per_seq=16, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=8, max_num_seqs=8,
+    )
+    assert ok_b8_8k and gv_b8_8k and (cfg_b8_8k.num_slots, cfg_b8_8k.chunk_sz) == (3, 8192)
+    cfg_b8_opt, _, _, _, ok_b8_opt = mkb.resolve_step_c_rpa_plan(
+        f"{rm_bd4},c8192", sliding_window=None, pages_per_seq=288, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=8, max_num_seqs=8,
+    )
+    assert ok_b8_opt and cfg_b8_opt.chunk_sz == 8192
+
+    # 3. Race-detected InterpretParams parity across every write_decode_kv_multi_layer_jax wave-pipe branch.
+    interp = pltpu.InterpretParams(detect_races=True, uninitialized_memory="nan")
+    rng = np.random.default_rng(44044)
+
+    def _check_kv(n_lay, B_kv, n_act, *, is_d2, is_bd4, all_slot0=False, hole_idx=None, is_bundle=True):
+        phys_k = 128 if is_bd4 else (256 if is_d2 else 512)
+        pack_f = 4 if is_bd4 else (2 if is_d2 else 1)
+        ps_k = phys_k * pack_f
+        n_blk = B_kv + 4
+        kv_new = jnp.asarray(
+            rng.normal(0.0, 0.5, (n_lay, B_kv, 1, 4, 128)).astype(np.float32)
+        ).astype(jnp.float8_e4m3fn)
+        kvl_np = np.array(
+            [(1 + pack_f * (i % 3)) if all_slot0 else (1 + (i % (pack_f * 2))) for i in range(B_kv)],
+            dtype=np.int32,
+        )
+        pgs_np = np.arange(B_kv, dtype=np.int32) % n_blk
+        cuq_np = np.arange(B_kv + 1, dtype=np.int32)
+        if hole_idx is not None:
+            cuq_np[hole_idx + 1 :] = cuq_np[hole_idx : B_kv]
+        cuk_np = np.arange(B_kv + 1, dtype=np.int32) * ps_k
+        kvl, pgs, cuq, cuk = jnp.asarray(kvl_np), jnp.asarray(pgs_np), jnp.asarray(cuq_np), jnp.asarray(cuk_np)
+        dist = jnp.asarray([n_act, n_act, n_act], jnp.int32)
+        if is_bundle:
+            kvc = jnp.asarray(
+                rng.normal(0.0, 0.5, (n_blk, n_lay, phys_k, 1, 4, 128)).astype(np.float32)
+            ).astype(jnp.float8_e4m3fn)
+            lids = jnp.arange(n_lay, dtype=jnp.int32)
+            got = mkb.write_decode_kv_multi_layer_jax(
+                kv_new, kvc, kvl, pgs, cuq, cuk, dist,
+                layer_ids=lids, kv_pack_dense2=is_d2, kv_pack_bd4=is_bd4,
+                assume_decode_q1=True, interpret=interp,
+            )
+            for li in sorted({0, n_lay // 2, n_lay - 1}):
+                ref_li = mkb.write_decode_kv_merged_jax(
+                    kv_new[li], kvc[:, li], kvl, pgs, cuq, cuk, dist,
+                    kv_pack_dense2=is_d2, kv_pack_bd4=is_bd4, interpret=interp,
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(got[:, li]).view(np.uint8),
+                    np.asarray(ref_li).view(np.uint8),
+                )
+        else:
+            caches = tuple(
+                jnp.asarray(
+                    rng.normal(0.0, 0.5, (n_blk, phys_k, 1, 4, 128)).astype(np.float32)
+                ).astype(jnp.float8_e4m3fn)
+                for _ in range(n_lay)
+            )
+            got = mkb.write_decode_kv_multi_layer_jax(
+                tuple(kv_new[i] for i in range(n_lay)), caches, kvl, pgs, cuq, cuk, dist,
+                layer_ids=None, kv_pack_dense2=is_d2, kv_pack_bd4=is_bd4,
+                assume_decode_q1=True, interpret=interp,
+            )
+            for li in sorted({0, n_lay // 2, n_lay - 1}):
+                ref_li = mkb.write_decode_kv_merged_jax(
+                    kv_new[li], caches[li], kvl, pgs, cuq, cuk, dist,
+                    kv_pack_dense2=is_d2, kv_pack_bd4=is_bd4, interpret=interp,
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(got[li]).view(np.uint8),
+                    np.asarray(ref_li).view(np.uint8),
+                )
+
+    for is_d2_c, is_bd4_c in ((False, True), (True, False), (False, False)):
+        # 6D bundle: n_lay=9 (>2 waves @ pw=4 -> 4+4+1); n_act=5 (do_wave_pipe=False, n_vec=0).
+        _check_kv(n_lay=9, B_kv=64, n_act=64, is_d2=is_d2_c, is_bd4=is_bd4_c)
+        _check_kv(n_lay=5, B_kv=64, n_act=45, is_d2=is_d2_c, is_bd4=is_bd4_c)
+        _check_kv(n_lay=5, B_kv=16, n_act=5, is_d2=is_d2_c, is_bd4=is_bd4_c)
+        _check_kv(n_lay=5, B_kv=64, n_act=0, is_d2=is_d2_c, is_bd4=is_bd4_c)
+        _check_kv(n_lay=5, B_kv=64, n_act=64, is_d2=is_d2_c, is_bd4=is_bd4_c, all_slot0=True)
+        _check_kv(n_lay=5, B_kv=64, n_act=64, is_d2=is_d2_c, is_bd4=is_bd4_c, hole_idx=13)
+        # 5D non-bundle (live E2E m_{16,17,29}): n_lay=17 (>2 waves @ pw=8 -> 8+8+1), partial tail,
+        # pure tail (do_wave_pipe=False), empty, all_slot0, hole_idx, and single-wave n_lay=3 (< pw=8).
+        _check_kv(n_lay=17, B_kv=64, n_act=64, is_d2=is_d2_c, is_bd4=is_bd4_c, is_bundle=False)
+        _check_kv(n_lay=10, B_kv=64, n_act=45, is_d2=is_d2_c, is_bd4=is_bd4_c, is_bundle=False)
+        _check_kv(n_lay=10, B_kv=16, n_act=5, is_d2=is_d2_c, is_bd4=is_bd4_c, is_bundle=False)
+        _check_kv(n_lay=10, B_kv=64, n_act=0, is_d2=is_d2_c, is_bd4=is_bd4_c, is_bundle=False)
+        _check_kv(n_lay=10, B_kv=64, n_act=64, is_d2=is_d2_c, is_bd4=is_bd4_c, all_slot0=True, is_bundle=False)
+        _check_kv(n_lay=10, B_kv=64, n_act=64, is_d2=is_d2_c, is_bd4=is_bd4_c, hole_idx=13, is_bundle=False)
+        _check_kv(n_lay=3, B_kv=64, n_act=64, is_d2=is_d2_c, is_bd4=is_bd4_c, is_bundle=False)
+    # Multi-chunk 6D bundle (50 layers = 48 + 2, testing ch_idx=0 early kv_in + ch_idx=1 wave-pipe < pw).
+    _check_kv(n_lay=50, B_kv=64, n_act=64, is_d2=False, is_bd4=True)
+    jax.clear_caches()
+    gc.collect()
+
+    # 4. TPU7x <=63 MiB AOT: TP=8 D2 shared64 pgrp=2/8 (K=2 & K=1) + TP=16 BD4 B=8 LC (K=2).
+    tpu8 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    mesh8 = Mesh(np.array(sorted(tpu8, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    tpu16 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh16 = Mesh(np.array(sorted(tpu16, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    s = jax.ShapeDtypeStruct
+
+    def _aot_k2(ws, B, d2, bd4, pps_a, rm_a, rm_b, nrep, dist_a_len, rep_b16):
+        mesh = mesh8 if ws == 8 else mesh16
+        o_in = 8192 // ws
+        qkv_c = 1280 if ws == 8 else 640
+        pre_c = (4096 // ws) if rep_b16 else 2048
+        post_c = (8192 // ws) if rep_b16 else 4096
+        n_loc = 256 // ws
+        phys = 128 if bd4 else 256
+        v_cols = 8 * 8192 + pre_c + 4096 + 4096 + post_c + qkv_c + o_in
+        st_rows = B if rep_b16 else (B // (ws // 2))
+        n_pg_a = min(B * pps_a, 6256)
+
+        def _lay(n_pg):
+            return [
+                s((o_in, 8192), jnp.float8_e4m3fn), s((8192, pre_c), jnp.float8_e4m3fn),
+                s((8192, 256), jnp.bfloat16), s((1, 256), jnp.float32),
+                s((n_loc, 4096, 8192), jnp.float4_e2m1fn), s((n_loc, 8, 8192), jnp.bfloat16),
+                s((n_loc, 4096, 4096), jnp.float4_e2m1fn), s((n_loc, 8, 4096), jnp.bfloat16),
+                s((4096, post_c), jnp.float8_e4m3fn), s((8192, qkv_c), jnp.float8_e4m3fn),
+                s((8192, o_in), jnp.float8_e4m3fn), s((1, v_cols), jnp.float32),
+                s((n_pg, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            ]
+
+        rep = [
+            s((nrep, 4096, 8192), jnp.float4_e2m1fn), s((nrep, 8, 8192), jnp.bfloat16),
+            s((nrep, 4096, 4096), jnp.float4_e2m1fn), s((nrep, 8, 4096), jnp.bfloat16),
+            s((4, ws * nrep), jnp.int32),
+        ]
+        in_s = [
+            s((1,), jnp.int32), s((st_rows, 8192), jnp.float32), s((B, o_in), jnp.bfloat16),
+            s((B,), jnp.int32), s((B * pps_a,), jnp.int32), s((B + 1,), jnp.int32), s((B + 1,), jnp.int32),
+            s((dist_a_len,), jnp.int32),
+            *_lay(n_pg_a), *_lay(B * 8),
+            s((B, 2, 128), jnp.float32), s((4,), jnp.float32), s((4,), jnp.float32),
+            *rep, *rep, s((B * 8,), jnp.int32), s((3,), jnp.int32),
+        ]
+        fn_k2 = mkk2.b1_moe_b2_rpad_k2_replicated_b16_jax if rep_b16 else mkk2.b1_moe_b2_rpad_k2_chip_sharded_jax
+        with jax.set_mesh(mesh):
+            sh = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh, P())) for x in in_s)
+            hlo = jax.jit(jax.shard_map(
+                lambda *a: fn_k2(
+                    *a[:8], *a[8:21], *a[21:34],
+                    cos_sin_step=a[34], page_indices_b=a[47], distribution_b=a[48],
+                    rep_w1_a=a[37], rep_s1_a=a[38], rep_w2_a=a[39], rep_s2_a=a[40], replica_meta_a=a[41],
+                    rep_w1_b=a[42], rep_s1_b=a[43], rep_w2_b=a[44], rep_s2_b=a[45], replica_meta_b=a[46],
+                    free_params_a=a[35], free_params_b=a[36], world_size=ws,
+                    has_rope_a=False, has_rope_b=True,
+                    rpa_sliding_window_a=None, rpa_sliding_window_b=2049,
+                    rpa_mode_str_a=rm_a, rpa_mode_str_b=rm_b,
+                    kv_pack_dense2=d2, kv_pack_bd4=bd4, replica_cost_mode="tiles",
+                    **({} if rep_b16 else {"allow_large_b": True}),
+                ),
+                mesh=mesh, in_specs=(P(),) * len(in_s), out_specs=(P(),) * 4, check_vma=False,
+            )).lower(*sh).compile().as_text()
+        want = f"muse_w20_k2_rep_rpad_b{B}_tp{ws}_" if rep_b16 else f"muse_w20_k2_rpad_b{B}_tp{ws}_"
+        assert want in hlo and "conditional(" not in hlo
+        jax.clear_caches()
+        gc.collect()
+
+    _aot_k2(8, 64, True, False, 288, rm_sh_d2, "w8,c1024,batchfull,dyn4k", 8, 4, False)
+    hlo_k1_sh = _compile_step_c_aot(
+        tp=8, B=64, pps=288, sw=-1, mode=rm_sh_d2,
+        dense2=True, bd4=False, dist_len=4, has_rope=False, allow_large_b=True,
+    )
+    assert "muse_w9_b1_moe_b2_rpad_b64_tp8_" in hlo_k1_sh
+    _aot_k2(16, 8, False, True, 288, rm_bd4, rm_bd4, 4, 3, True)
     jax.clear_caches()
     gc.collect()
