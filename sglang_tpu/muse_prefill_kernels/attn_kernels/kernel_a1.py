@@ -6036,14 +6036,25 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         )
         num_q_slots = min(max_q_slots, tp_deg)
     num_blk = c_k // t_blk
-    tm_eff = (
-        128
-        if (t_blk == 512 or c_k >= 3072 or t_blk % 256 != 0)
-        else next(t for t in (256, 128) if t_blk % t == 0)
+    tm_eff = 128 if (t_blk == 512 or t_blk % 256 != 0) else next(
+        t for t in (256, 128) if t_blk % t == 0
     )
     tm_gate = next(t for t in (512, 256, 128) if t_blk % t == 0)
     local_slot = (tp_deg - 1) % num_q_slots
     kv_unit_scale = k_scale == 1.0 and v_scale == 1.0
+    # Double-buffer x/cos/sin via native Mosaic BlockSpec on multi-block calls when VMEM permits
+    # (e.g. c_k=3072 -> t_blk=768, num_blk=4), hiding inter-block HBM->VMEM reloads.
+    est_native_x_vmem = (
+        2 * t_blk * (k_dim + 128 * 8)
+        + num_q_slots * t_blk * (q_size * 2 + kv_cols)
+        + 2 * k_dim * (qkv_cols + q_size)
+        + 2 * t_blk * q_size * 2
+    )
+    use_native_x = (
+        num_blk >= 2
+        and t_blk <= 1024
+        and est_native_x_vmem <= int((vmem_limit_mb - 2) * (1 << 20))
+    )
 
     # Per-core orthogonal torus peer schedules (SMEM-prefetched for 2D-grid native
     # BlockSpec pipelining, always placing self `me` strictly last at `idx == tp_deg - 1`).
@@ -6091,31 +6102,21 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     fn_env = getattr(_tpu_envs, "SGLANG_TPU_MUSE_KERNEL_A1_FAST_NORM", None)
     use_fast_norm = bool(fn_env is not None and fn_env.get())
 
-    def _kernel(
-        peers_ref,
-        x_hbm,
-        wqkv_ref,
-        wqkv_sc_ref,
-        wg_ref,
-        wg_sc_ref,
-        cos_hbm,
-        sin_hbm,
-        q_out_hbm,
-        kv_out_hbm,
-        g_out_ref,
-        x_vmem,
-        cos_vmem,
-        sin_vmem,
-        q_send_vmem,
-        kv_send_vmem,
-        x_sem,
-        q_rsems,
-        kv_rsems,
-        q_local_sem,
-        kv_local_sem,
-        q_ssems,
-        kv_ssems,
-    ):
+    def _kernel(*kargs):
+        peers_ref = kargs[0]
+        x_arg, wqkv_ref, wqkv_sc_ref, wg_ref, wg_sc_ref, cos_arg, sin_arg = kargs[1:8]
+        q_out_hbm, kv_out_hbm, g_out_ref = kargs[8:11]
+        rest = kargs[11:]
+        if use_native_x:
+            x_vmem, cos_vmem, sin_vmem = x_arg, cos_arg, sin_arg
+            q_send_vmem, kv_send_vmem = rest[0], rest[1]
+            q_rsems, kv_rsems, q_local_sem, kv_local_sem, q_ssems, kv_ssems = rest[2:8]
+            x_sem = None
+        else:
+            x_vmem, cos_vmem, sin_vmem, q_send_vmem, kv_send_vmem = rest[:5]
+            x_sem, q_rsems, kv_rsems, q_local_sem, kv_local_sem, q_ssems, kv_ssems = (
+                rest[5:12]
+            )
         blk = pl.program_id(0)
         idx = pl.program_id(1)
         me = peers_ref[tp_deg - 1]
@@ -6126,29 +6127,31 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
 
         @pl.when(idx == 0)
         def _load_x_and_signal():
-            pltpu.make_async_copy(
-                x_hbm.at[pl.ds(row0, t_blk), :], x_vmem, x_sem.at[0]
-            ).start()
-            pltpu.make_async_copy(
-                cos_hbm.at[pl.ds(row0, t_blk), :], cos_vmem, x_sem.at[1]
-            ).start()
-            pltpu.make_async_copy(
-                sin_hbm.at[pl.ds(row0, t_blk), :], sin_vmem, x_sem.at[2]
-            ).start()
+            if not use_native_x:
+                pltpu.make_async_copy(
+                    x_arg.at[pl.ds(row0, t_blk), :], x_vmem, x_sem.at[0]
+                ).start()
+                pltpu.make_async_copy(
+                    cos_arg.at[pl.ds(row0, t_blk), :], cos_vmem, x_sem.at[1]
+                ).start()
+                pltpu.make_async_copy(
+                    sin_arg.at[pl.ds(row0, t_blk), :], sin_vmem, x_sem.at[2]
+                ).start()
             if barrier is not None:
                 for d in range(1, tp_deg):
                     pl.semaphore_signal(
                         barrier, device_id={tp_axis: lax.rem(me + d, tp_deg)}
                     )
-            pltpu.make_async_copy(
-                x_vmem, x_hbm.at[pl.ds(0, t_blk), :], x_sem.at[0]
-            ).wait()
-            pltpu.make_async_copy(
-                cos_vmem, cos_hbm.at[pl.ds(0, t_blk), :], x_sem.at[1]
-            ).wait()
-            pltpu.make_async_copy(
-                sin_vmem, sin_hbm.at[pl.ds(0, t_blk), :], x_sem.at[2]
-            ).wait()
+            if not use_native_x:
+                pltpu.make_async_copy(
+                    x_vmem, x_arg.at[pl.ds(0, t_blk), :], x_sem.at[0]
+                ).wait()
+                pltpu.make_async_copy(
+                    cos_vmem, cos_arg.at[pl.ds(0, t_blk), :], x_sem.at[1]
+                ).wait()
+                pltpu.make_async_copy(
+                    sin_vmem, sin_arg.at[pl.ds(0, t_blk), :], x_sem.at[2]
+                ).wait()
 
         if num_q_slots < tp_deg:
 
@@ -6334,33 +6337,51 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
 
     any_spec = pl.BlockSpec(memory_space=getattr(pltpu, "ANY", pltpu.HBM))
     in_specs = [
-        any_spec,
+        pl.BlockSpec((t_blk, k_dim), lambda blk, idx, peers: (blk, 0))
+        if use_native_x
+        else any_spec,
         pl.BlockSpec((1, k_dim, qkv_cols), lambda blk, idx, peers: (peers[idx], 0, 0)),
         pl.BlockSpec((1, 1, qkv_cols), lambda blk, idx, peers: (peers[idx], 0, 0)),
         pl.BlockSpec((k_dim, q_size), lambda blk, idx, peers: (0, idx)),
         pl.BlockSpec((1, q_size), lambda blk, idx, peers: (0, idx)),
-        any_spec,
-        any_spec,
+        pl.BlockSpec((t_blk, 128), lambda blk, idx, peers: (blk, 0))
+        if use_native_x
+        else any_spec,
+        pl.BlockSpec((t_blk, 128), lambda blk, idx, peers: (blk, 0))
+        if use_native_x
+        else any_spec,
     ]
     out_specs = [
         any_spec,
         any_spec,
         pl.BlockSpec((t_blk, q_size), lambda blk, idx, peers: (blk, idx)),
     ]
-    scratches = [
-        pltpu.VMEM((t_blk, k_dim), jnp.float8_e4m3fn),
-        pltpu.VMEM((t_blk, 128), jnp.float32),
-        pltpu.VMEM((t_blk, 128), jnp.float32),
-        pltpu.VMEM((num_q_slots, t_blk, q_size), jnp.bfloat16),
-        pltpu.VMEM((num_q_slots, t_blk, kv_cols), jnp.float8_e4m3fn),
-        pltpu.SemaphoreType.DMA((3,)),
-        pltpu.SemaphoreType.DMA((tp_deg,)),
-        pltpu.SemaphoreType.DMA((tp_deg,)),
-        pltpu.SemaphoreType.DMA((1,)),
-        pltpu.SemaphoreType.DMA((1,)),
-        pltpu.SemaphoreType.DMA((num_q_slots,)),
-        pltpu.SemaphoreType.DMA((num_q_slots,)),
-    ]
+    if use_native_x:
+        scratches = [
+            pltpu.VMEM((num_q_slots, t_blk, q_size), jnp.bfloat16),
+            pltpu.VMEM((num_q_slots, t_blk, kv_cols), jnp.float8_e4m3fn),
+            pltpu.SemaphoreType.DMA((tp_deg,)),
+            pltpu.SemaphoreType.DMA((tp_deg,)),
+            pltpu.SemaphoreType.DMA((1,)),
+            pltpu.SemaphoreType.DMA((1,)),
+            pltpu.SemaphoreType.DMA((num_q_slots,)),
+            pltpu.SemaphoreType.DMA((num_q_slots,)),
+        ]
+    else:
+        scratches = [
+            pltpu.VMEM((t_blk, k_dim), jnp.float8_e4m3fn),
+            pltpu.VMEM((t_blk, 128), jnp.float32),
+            pltpu.VMEM((t_blk, 128), jnp.float32),
+            pltpu.VMEM((num_q_slots, t_blk, q_size), jnp.bfloat16),
+            pltpu.VMEM((num_q_slots, t_blk, kv_cols), jnp.float8_e4m3fn),
+            pltpu.SemaphoreType.DMA((3,)),
+            pltpu.SemaphoreType.DMA((tp_deg,)),
+            pltpu.SemaphoreType.DMA((tp_deg,)),
+            pltpu.SemaphoreType.DMA((1,)),
+            pltpu.SemaphoreType.DMA((1,)),
+            pltpu.SemaphoreType.DMA((num_q_slots,)),
+            pltpu.SemaphoreType.DMA((num_q_slots,)),
+        ]
     return pl.pallas_call(
         _kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
