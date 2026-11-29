@@ -1,6 +1,7 @@
 import logging
 from typing import Dict, Optional
 
+import numpy as np
 import torch
 
 from sglang.kernels.ops.memory.allocator import get_and_clear_swa_pages
@@ -34,6 +35,7 @@ if _is_tpu:
 
 
 _HOST_PAGE_OFFSETS_CACHE: dict[tuple[int, torch.dtype], torch.Tensor] = {}
+_HOST_PAGE_TABLE_NP_CACHE: dict[tuple[int, np.dtype], np.ndarray] = {}
 
 
 def _get_host_page_offsets(page_size: int, dtype: torch.dtype) -> torch.Tensor:
@@ -43,6 +45,23 @@ def _get_host_page_offsets(page_size: int, dtype: torch.dtype) -> torch.Tensor:
         offsets = torch.arange(page_size, dtype=dtype, device="cpu")
         _HOST_PAGE_OFFSETS_CACHE[key] = offsets
     return offsets
+
+
+def _get_host_page_table_np(
+    num_pages: int, page_size: int, dtype
+) -> Optional[np.ndarray]:
+    needed = num_pages + 1
+    if num_pages <= 0 or needed * page_size > 16_777_216:
+        return None
+    key = (page_size, dtype)
+    tbl = _HOST_PAGE_TABLE_NP_CACHE.get(key)
+    if tbl is None or tbl.shape[0] < needed:
+        np_dtype = np.dtype(dtype)
+        base = np.arange(needed, dtype=np_dtype)[:, None] * np_dtype.type(page_size)
+        offs = np.arange(page_size, dtype=np_dtype)[None, :]
+        tbl = base + offs
+        _HOST_PAGE_TABLE_NP_CACHE[key] = tbl
+    return tbl
 
 
 # free_swa releases whatever the mapping points at, so an entry that reads as the
@@ -468,6 +487,39 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             swa_pages = self.swa_attn_allocator.alloc_pages_host(num_swa_pages)
             assert swa_pages is not None
 
+            full_tbl_np = _get_host_page_table_np(
+                self.full_attn_allocator.num_pages, ps, np.int32
+            )
+            swa_tbl_np = _get_host_page_table_np(
+                self.swa_attn_allocator.num_pages, ps, np.int64
+            )
+            tail_page_start = tail_start // ps
+            n_whole = swa_tail_len // ps
+            rem = swa_tail_len % ps
+            if full_tbl_np is not None and swa_tbl_np is not None:
+                full_np = full_pages.numpy()
+                swa_np = swa_pages.numpy()
+                if num_full_pages == 1:
+                    alloc_full_indices = _get_host_page_offsets(ps, torch.int32)[
+                        :extend_num_tokens
+                    ] + (int(full_np[0]) * ps)
+                else:
+                    alloc_full_indices = torch.from_numpy(
+                        full_tbl_np[full_np].reshape(-1)[:extend_num_tokens]
+                    )
+                map2d_np = mapping[:-1].numpy().reshape(-1, ps)
+                tail_full_np = full_np[tail_page_start:]
+                if n_whole > 0:
+                    map2d_np[tail_full_np[:n_whole]] = swa_tbl_np[swa_np[:n_whole]]
+                if rem > 0:
+                    map2d_np[tail_full_np[n_whole], :rem] = swa_tbl_np[
+                        swa_np[n_whole], :rem
+                    ]
+                if tail_page_start > 0:
+                    map2d_np[full_np[:tail_page_start]] = 0
+                self._bump_swa_map_version()
+                return alloc_full_indices
+
             offsets_i32 = _get_host_page_offsets(ps, torch.int32)
             if num_full_pages == 1:
                 alloc_full_indices = offsets_i32[:extend_num_tokens] + (
@@ -480,16 +532,13 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
             offsets_i64 = _get_host_page_offsets(ps, torch.int64)
             mapping_2d = mapping[:-1].view(-1, ps)
-            tail_page_start = tail_start // ps
             full_pages_i64 = full_pages.to(torch.int64)
             swa_pages_i64 = swa_pages.to(torch.int64)
             tail_full_pages = full_pages_i64[tail_page_start:]
-            n_whole = swa_tail_len // ps
             if n_whole > 0:
                 mapping_2d[tail_full_pages[:n_whole]] = (
                     swa_pages_i64[:n_whole].unsqueeze(1) * ps + offsets_i64
                 )
-            rem = swa_tail_len % ps
             if rem > 0:
                 f_base = int(tail_full_pages[n_whole]) * ps
                 s_base = int(swa_pages_i64[n_whole]) * ps

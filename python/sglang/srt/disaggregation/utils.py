@@ -355,16 +355,26 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
     Mutates `polls` in-place. Called before all-reduce so that MIN across TP
     ranks naturally prevents any rank from committing before all ranks are ready.
     """
+    success_int = int(KVPoll.Success)
+    transferring_int = int(KVPoll.Transferring)
+    is_fake_backend: Optional[bool] = None
+    bootstrap_room = metadata_buffers.bootstrap_room
     for i, poll_val in enumerate(polls):
-        if poll_val == int(KVPoll.Success):
+        if poll_val == success_int:
             decode_req = decode_reqs[i]
-            if _is_fake_transfer(decode_req.req):
+            req = decode_req.req
+            host = req.bootstrap_host
+            if host == FAKE_BOOTSTRAP_HOST:
                 continue
-            actual_room = metadata_buffers.bootstrap_room[
-                decode_req.metadata_buffer_index, 0
-            ].item()
-            if actual_room == 0:
-                polls[i] = int(KVPoll.Transferring)
+            if host is None:
+                if is_fake_backend is None:
+                    is_fake_backend = (
+                        get_disagg().disaggregation_transfer_backend == "fake"
+                    )
+                if is_fake_backend:
+                    continue
+            if bootstrap_room[decode_req.metadata_buffer_index, 0].item() == 0:
+                polls[i] = transferring_int
 
 
 _DISAGG_POLL_SHM_KIND = "dpoll"
@@ -1119,6 +1129,14 @@ class MetadataBuffers:
                 else None
             ),
             self.bootstrap_room[idx].clone(),
+        )
+
+    def read_scalar_metadata(self, idx: int) -> Tuple[int, int, List[int]]:
+        """Read (bootstrap_room, output_id, cached_tokens[:7]) without cloning rows."""
+        return (
+            int(self.bootstrap_room[idx, 0].item()),
+            int(self.output_ids[idx, 0].item()),
+            self.cached_tokens[idx, :7].tolist(),
         )
 
     def get_customized_info(self, idx: int) -> dict[str, list[object]] | None:

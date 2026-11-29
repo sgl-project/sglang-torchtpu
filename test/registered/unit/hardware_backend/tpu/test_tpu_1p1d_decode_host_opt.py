@@ -1318,5 +1318,321 @@ class TestTpu1P1DWave26HostOpt(CustomTestCase):
         self.assertEqual(got, [4, 9, 12])
 
 
+class TestTpu1P1DWave27HostOpt(CustomTestCase):
+    def test_tpu_allocator_numpy_mark_handed_out_and_released(self):
+        # Small (<=64 pages) and large (>64 pages) mark paths + invariants.
+        for num_pages in (12, 80):
+            alloc = TpuPagedTokenToKVPoolAllocator(
+                size=num_pages * PAGE,
+                page_size=PAGE,
+                dtype=torch.bfloat16,
+                device="cpu",
+                kvcache=None,
+                need_sort=False,
+            )
+            pages = alloc.alloc_pages_host(num_pages)
+            self.assertEqual(len(pages), num_pages)
+            self.assertEqual(alloc.available_size(), 0)
+            with self.assertRaisesRegex(RuntimeError, "not free"):
+                alloc._mark_handed_out(pages[:2])
+            if num_pages > 2:
+                # Duplicate in _mark_released while currently handed out
+                with self.assertRaisesRegex(RuntimeError, "twice in one call"):
+                    alloc._mark_released(torch.tensor([pages[0], pages[0]], dtype=torch.int64))
+                if num_pages == 80:
+                    dup_large = torch.cat([pages[:65], pages[:1]])
+                    with self.assertRaisesRegex(RuntimeError, "twice in one call"):
+                        alloc._mark_released(dup_large)
+            alloc._release_page_ids(pages)
+            self.assertEqual(alloc.available_size(), num_pages * PAGE)
+            with self.assertRaisesRegex(RuntimeError, "already free"):
+                alloc._mark_released(pages[:2])
+            with self.assertRaises(IndexError):
+                alloc._mark_handed_out(torch.tensor([num_pages + 5], dtype=torch.int64))
+
+    def test_swa_alloc_extend_swa_tail_numpy_page_table_parity(self):
+        import sglang.srt.mem_cache.allocator.swa as swa_mod
+
+        self.assertIsNone(swa_mod._get_host_page_table_np(0, 512, np.int32))
+        self.assertIsNone(swa_mod._get_host_page_table_np(40000, 512, np.int32))
+
+        for tail_len in (8, 6):  # whole pages and partial tail (rem > 0)
+            a_np = _make_tpu_swa_allocator(num_full_pages=8, num_swa_pages=8)
+            a_pt = _make_tpu_swa_allocator(num_full_pages=8, num_swa_pages=8)
+            # Align mapping length to (num_full_pages * PAGE + 1) as in StaticKVStorage.
+            a_np.full_to_swa_index_mapping = torch.zeros(
+                8 * PAGE + 1, dtype=torch.int64, device="cpu"
+            )
+            a_pt.full_to_swa_index_mapping = torch.zeros(
+                8 * PAGE + 1, dtype=torch.int64, device="cpu"
+            )
+            kwargs = dict(
+                prefix_lens=torch.tensor([0], dtype=torch.int64),
+                prefix_lens_cpu=torch.tensor([0], dtype=torch.int64),
+                seq_lens=torch.tensor([16], dtype=torch.int64),
+                seq_lens_cpu=torch.tensor([16], dtype=torch.int64),
+                last_loc=torch.tensor([-1], dtype=torch.int64),
+                extend_num_tokens=16,
+                swa_tail_len=tail_len,
+                return_host=True,
+            )
+            with patch.object(swa_mod, "_is_tpu", True):
+                out_np = a_np.alloc_extend_swa_tail(**kwargs)
+                with patch.object(
+                    swa_mod, "_get_host_page_table_np", return_value=None
+                ):
+                    out_pt = a_pt.alloc_extend_swa_tail(**kwargs)
+            self.assertTrue(torch.equal(out_np, out_pt))
+            self.assertTrue(
+                torch.equal(
+                    a_np.full_to_swa_index_mapping, a_pt.full_to_swa_index_mapping
+                )
+            )
+
+    def test_static_kv_storage_resume_units_strided_parity(self):
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+        from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
+
+        alloc = _make_tpu_swa_allocator(num_full_pages=8, num_swa_pages=8)
+        alloc.full_to_swa_index_mapping = torch.zeros(
+            8 * PAGE + 1, dtype=torch.int64, device="cpu"
+        )
+        alloc._kvcache = SimpleNamespace(
+            full_to_swa_index_mapping=alloc.full_to_swa_index_mapping,
+            request_window=None,
+            translate_loc_from_full_to_swa=lambda kv: alloc.full_to_swa_index_mapping[
+                kv.long()
+            ],
+            layer_router=SimpleNamespace(sub_pool=lambda k: BaseSWAKVPool.WINDOW_SUB_POOL),
+        )
+        r2t = DecodeReqToTokenPool(
+            size=4,
+            max_context_len=32,
+            device="cpu",
+            enable_memory_saver=False,
+            pre_alloc_size=2,
+        )
+        storage = kv_storage_of(
+            r2t,
+            alloc,
+            shape=StaticPoolShape(
+                has_window=True, has_state=False, token_capacity=8 * PAGE, window=7
+            ),
+        )
+        storage.bind_window_retention(7, None)
+        req = SimpleNamespace(kv=ReqKvInfo(req_pool_idx=1))
+        # Write 20 tokens across 5 pages; SWA maps pages 3,4 -> swa pages 2,1
+        r2t.req_to_token[1, :20] = torch.arange(PAGE, 20 + PAGE, dtype=torch.int32)
+        for fp, sp in ((4, 2), (5, 1)):
+            alloc.full_to_swa_index_mapping[fp * PAGE : (fp + 1) * PAGE] = (
+                torch.arange(sp * PAGE, (sp + 1) * PAGE, dtype=torch.int64)
+            )
+        for boundary in (20, 18):
+            fast = storage.resume_units(
+                BaseSWAKVPool.WINDOW_SUB_POOL,
+                req,
+                token_start=0,
+                token_boundary=boundary,
+            )
+            with (
+                patch("sglang.srt.layers.cp.base.is_cp_sharded_padded", return_value=True),
+                patch(
+                    "sglang.srt.layers.cp.utils.get_cp_sharded_padded_cache_transfer_indices",
+                    side_effect=lambda t: t,
+                ),
+            ):
+                slow = storage.resume_units(
+                    BaseSWAKVPool.WINDOW_SUB_POOL,
+                    req,
+                    token_start=0,
+                    token_boundary=boundary,
+                )
+            self.assertTrue(torch.equal(fast.unit_ids, slow.unit_ids))
+
+    def test_metadata_buffers_scalar_read_gate_and_commit_transfer(self):
+        from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
+        from sglang.srt.disaggregation.utils import (
+            FAKE_BOOTSTRAP_HOST,
+            MetadataBuffers,
+            _apply_metadata_gate,
+        )
+        from sglang.srt.managers.schedule_batch import Req, SamplingParams
+
+        mb = MetadataBuffers(
+            size=4,
+            hidden_size=8,
+            hidden_states_dtype=torch.bfloat16,
+            max_sampling_mask_tokens=0,
+            max_top_logprobs_num=4,
+            output_dsa_topk_indices_dim=0,
+            kv_checksum_enabled=False,
+        )
+        mb.bootstrap_room[1, 0] = 777
+        mb.output_ids[1, 0] = 99
+        mb.cached_tokens[1, :7] = torch.tensor([10, 4, 3, 2, 1, 0, 5])
+        self.assertEqual(mb.read_scalar_metadata(1), (777, 99, [10, 4, 3, 2, 1, 0, 5]))
+
+        # _apply_metadata_gate works without disagg runtime_context when host != None
+        r_fake = SimpleNamespace(
+            req=SimpleNamespace(bootstrap_host=FAKE_BOOTSTRAP_HOST),
+            metadata_buffer_index=0,
+        )
+        r_wait = SimpleNamespace(
+            req=SimpleNamespace(bootstrap_host="10.0.0.1"), metadata_buffer_index=2
+        )
+        r_ready = SimpleNamespace(
+            req=SimpleNamespace(bootstrap_host="10.0.0.1"), metadata_buffer_index=1
+        )
+        polls = [int(KVPoll.Success), int(KVPoll.Success), int(KVPoll.Success)]
+        _apply_metadata_gate(polls, [r_fake, r_wait, r_ready], mb)
+        self.assertEqual(
+            polls, [int(KVPoll.Success), int(KVPoll.Transferring), int(KVPoll.Success)]
+        )
+
+        # _commit_transfer_to_req scalar fast path commits cached_tokens + output_id
+        tq = DecodeTransferQueue.__new__(DecodeTransferQueue)
+        tq.metadata_buffers = mb
+        tq.spec_algorithm = SpeculativeAlgorithm.NONE
+        committed = []
+        tq.scheduler = SimpleNamespace(
+            enable_decode_hicache=False,
+            kv_checksum_computer=None,
+            batch_result_processor=SimpleNamespace(
+                commit_handoff_token=lambda req, tok, **kw: committed.append(tok)
+            ),
+        )
+        req = Req(
+            rid="r-commit",
+            origin_input_text="",
+            origin_input_ids=[1, 2, 3, 4],
+            sampling_params=SamplingParams(max_new_tokens=4),
+        )
+        req.bootstrap_host = "10.0.0.1"
+        req.bootstrap_room = 777
+        dr = DecodeRequest(
+            req=req,
+            kv_receiver=SimpleNamespace(clear=lambda: None),
+            metadata_buffer_index=1,
+        )
+        tq._commit_transfer_to_req(dr)
+        self.assertEqual(committed, [99])
+        self.assertEqual(req.cached_tokens, 10)
+        self.assertEqual(req.already_computed, 10)
+        self.assertEqual(
+            (
+                req.cached_tokens_device,
+                req.cached_tokens_host,
+                req.cached_tokens_storage,
+                req.mm_image_tokens,
+                req.mm_audio_tokens,
+                req.mm_video_tokens,
+            ),
+            (4, 3, 2, 1, 0, 5),
+        )
+        self.assertTrue(req.mm_token_counts_ready)
+
+    def test_decode_req_pool_tail_pop_and_prepare_for_prebuilt_out_cache_loc(self):
+        import sglang.srt.disaggregation.decode_schedule_batch_mixin as dbm
+        from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
+            ScheduleBatchDisaggregationDecodeMixin,
+        )
+        from sglang.srt.managers.schedule_batch import Req, SamplingParams
+
+        pool = DecodeReqToTokenPool(
+            size=4,
+            max_context_len=16,
+            device="cpu",
+            enable_memory_saver=False,
+            pre_alloc_size=2,
+        )
+        r0 = SimpleNamespace(kv=ReqKvInfo())
+        r1 = SimpleNamespace(kv=ReqKvInfo())
+        r2 = SimpleNamespace(kv=ReqKvInfo())
+        self.assertEqual(pool.alloc([r0]), [6])
+        self.assertEqual(pool.alloc([r1, r2]), [4, 5])
+        self.assertEqual(pool.alloc([]), [])
+        self.assertEqual(pool.available_size(), 3)
+        pool.free(r1)
+        self.assertEqual(pool.available_size(), 4)
+        self.assertEqual(pool.req_generation[6].item(), 1)
+
+        # _transfer_page_indices power-of-2 bit-shift vs non-power-of-2 fallback
+        pq = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        with patch.object(decode_mod, "_is_tpu", True):
+            self.assertEqual(
+                pq._transfer_page_indices(
+                    None, torch.arange(1536, dtype=torch.int32), 512
+                ).tolist(),
+                [0, 1, 2],
+            )
+            self.assertEqual(
+                pq._transfer_page_indices(
+                    None, torch.arange(12, dtype=torch.int32), 6
+                ).tolist(),
+                [0, 1],
+            )
+
+        # prepare_for_prebuilt skips dead out_cache_loc when _is_tpu & spec NONE
+        req = Req(
+            rid="pb-0",
+            origin_input_text="",
+            origin_input_ids=list(range(8)),
+            sampling_params=SamplingParams(max_new_tokens=2),
+        )
+        req.kv.req_pool_idx = 1
+        req.kv.commit_prealloc(8)
+        req.prefix_len = 0
+        req.extend_end = 8
+        pool.req_to_token[1, :8] = torch.arange(100, 108, dtype=torch.int32)
+        with (
+            patch.object(dbm, "_is_tpu", True),
+            patch.object(dbm.SamplingBatchInfo, "from_schedule_batch", return_value=None),
+        ):
+            b_none = ScheduleBatch.__new__(ScheduleBatch)
+            b_none.reqs = [req]
+            b_none.device = "cpu"
+            b_none.req_to_token_pool = pool
+            b_none.spec_algorithm = SpeculativeAlgorithm.NONE
+            b_none.return_logprob = False
+            b_none.return_sampling_mask = False
+            b_none.enable_custom_logit_processor = False
+            b_none.has_grammar = False
+            b_none.metadata_device = lambda: "cpu"
+            b_none.model_config = SimpleNamespace(vocab_size=32000)
+            ScheduleBatchDisaggregationDecodeMixin.prepare_for_prebuilt(b_none)
+            self.assertIsNone(b_none.out_cache_loc)
+
+            req.retracted_stain = True
+            b_spec = ScheduleBatch.__new__(ScheduleBatch)
+            b_spec.reqs = [req]
+            b_spec.device = "cpu"
+            b_spec.req_to_token_pool = pool
+            b_spec.spec_algorithm = SpeculativeAlgorithm.EAGLE
+            b_spec.return_logprob = False
+            b_spec.return_sampling_mask = False
+            b_spec.enable_custom_logit_processor = False
+            b_spec.has_grammar = False
+            b_spec.metadata_device = lambda: "cpu"
+            b_spec.model_config = SimpleNamespace(vocab_size=32000)
+            ScheduleBatchDisaggregationDecodeMixin.prepare_for_prebuilt(b_spec)
+            self.assertIsNotNone(b_spec.out_cache_loc)
+            self.assertEqual(b_spec.out_cache_loc.tolist(), list(range(100, 108)))
+
+            b_minimal = SimpleNamespace(
+                reqs=[req],
+                device="cpu",
+                req_to_token_pool=pool,
+                return_logprob=False,
+                return_sampling_mask=False,
+                enable_custom_logit_processor=False,
+                has_grammar=False,
+                metadata_device=lambda: "cpu",
+                model_config=SimpleNamespace(vocab_size=32000),
+            )
+            ScheduleBatchDisaggregationDecodeMixin.prepare_for_prebuilt(b_minimal)
+            self.assertIsNotNone(b_minimal.out_cache_loc)
+            self.assertEqual(b_minimal.out_cache_loc.tolist(), list(range(100, 108)))
+
+
 if __name__ == "__main__":
     unittest.main()

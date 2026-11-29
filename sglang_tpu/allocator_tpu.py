@@ -30,6 +30,7 @@ The fix only affects the TPU subclass; the parent
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 
 from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
@@ -405,6 +406,17 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
     def _mark_handed_out(self, page_ids: torch.Tensor) -> None:
         if page_ids.numel() == 0:
             return
+        if page_ids.device.type == "cpu" and self.page_is_free.device.type == "cpu":
+            free_np = self.page_is_free.numpy()
+            ids_np = page_ids.numpy()
+            if ids_np.min() >= 0 and ids_np.max() < free_np.size:
+                if not free_np[ids_np].all():
+                    raise RuntimeError(
+                        "KV page allocator handed out pages that are not free: "
+                        f"{ids_np[~free_np[ids_np]].tolist()}"
+                    )
+                free_np[ids_np] = False
+                return
         ids = page_ids.long()
         if not bool(self.page_is_free[ids].all()):
             raise RuntimeError(
@@ -414,8 +426,36 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         self.page_is_free[ids] = False
 
     def _mark_released(self, page_ids: torch.Tensor) -> None:
-        if page_ids.numel() == 0:
+        n = page_ids.numel()
+        if n == 0:
             return
+        if page_ids.device.type == "cpu" and self.page_is_free.device.type == "cpu":
+            free_np = self.page_is_free.numpy()
+            ids_np = page_ids.numpy()
+            if ids_np.min() >= 0 and ids_np.max() < free_np.size:
+                already_free = free_np[ids_np]
+                if already_free.any():
+                    raise RuntimeError(
+                        "KV page allocator released pages that are already free: "
+                        f"{ids_np[already_free].tolist()}"
+                    )
+                if n > 1:
+                    if n <= 64:
+                        if len(set(ids_np.tolist())) != n:
+                            unique_ids, counts = np.unique(ids_np, return_counts=True)
+                            raise RuntimeError(
+                                "KV page allocator released pages twice in one call: "
+                                f"{unique_ids[counts > 1].tolist()}"
+                            )
+                    else:
+                        unique_ids, counts = np.unique(ids_np, return_counts=True)
+                        if unique_ids.size != n:
+                            raise RuntimeError(
+                                "KV page allocator released pages twice in one call: "
+                                f"{unique_ids[counts > 1].tolist()}"
+                            )
+                free_np[ids_np] = True
+                return
         ids = page_ids.long()
         already_free = self.page_is_free[ids]
         if bool(already_free.any()):
@@ -423,9 +463,9 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
                 "KV page allocator released pages that are already free: "
                 f"{ids[already_free].tolist()}"
             )
-        if ids.numel() > 1:
+        if n > 1:
             unique_ids, counts = torch.unique(ids, return_counts=True)
-            if unique_ids.numel() != ids.numel():
+            if unique_ids.numel() != n:
                 raise RuntimeError(
                     "KV page allocator released pages twice in one call: "
                     f"{unique_ids[counts > 1].tolist()}"

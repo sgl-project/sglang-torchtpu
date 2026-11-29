@@ -229,9 +229,6 @@ class StaticKVStorage:
                 )
             )
         else:
-            tokens = self.requests.req_to_token[
-                req.kv.req_pool_idx, begin:token_boundary
-            ]
             from sglang.srt.layers.cp.base import is_cp_sharded_padded
 
             if is_cp_sharded_padded():
@@ -239,14 +236,28 @@ class StaticKVStorage:
                     get_cp_sharded_padded_cache_transfer_indices,
                 )
 
+                tokens = self.requests.req_to_token[
+                    req.kv.req_pool_idx, begin:token_boundary
+                ]
                 # Rank-local storage: the transfer reads this rank's padded rows.
                 tokens = get_cp_sharded_padded_cache_transfer_indices(tokens)
+                stride = page_size
+            elif page_size > 1:
+                tokens = self.requests.req_to_token[
+                    req.kv.req_pool_idx, begin:token_boundary:page_size
+                ]
+                stride = 1
+            else:
+                tokens = self.requests.req_to_token[
+                    req.kv.req_pool_idx, begin:token_boundary
+                ]
+                stride = 1
             physical = (
                 allocator.translate_swa_indices_for_transfer(tokens)
                 if sub_pool == _WINDOW
                 else allocator.translate_kv_indices_for_transfer(tokens)
             )
-            units = physical[::page_size] // page_size
+            units = (physical if stride == 1 else physical[::stride]) // page_size
         return ResumeUnits(
             unit_ids=units, token_start=begin, token_boundary=token_boundary
         )
