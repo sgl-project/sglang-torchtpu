@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.platforms import current_platform
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,7 @@ def handle_hicache(server_args: Any):
         return
 
     validate_hicache_host_memory_mode(server_args)
+    validate_hicache_swa_fraction(server_args)
 
     if cfg.disaggregation_decode_host_receive_threshold < 1:
         # The shared host pool must match KV transfer's per-layer buffers.
@@ -164,7 +166,10 @@ def resolve_hicache_dcp_compatibility(server_args: Any):
             "--enable-hisparse with --dcp-size > 1 is not supported: the "
             "HiSparse host pool is constructed without DCP translation."
         )
-    if not use_mla_backend(server_args):
+    if (
+        not use_mla_backend(server_args)
+        and not current_platform.dcp_shards_every_kv_pool()
+    ):
         raise NotImplementedError(
             "HiCache with --dcp-size > 1 is only supported for MLA models: "
             "the index translation lives in MLATokenToKVPoolHost, and the "
@@ -391,6 +396,20 @@ def resolve_unified_memory_layout_io(server_args: Any):
         "pool's strided KV rows, switching to the page_first layout with the "
         "kernel io backend"
     )
+
+
+def validate_hicache_swa_fraction(server_args: Any):
+    cfg = resolving_view(server_args)
+    fraction = cfg.hicache_swa_fraction
+    if fraction is None:
+        return
+    if not 0 < fraction < 1:
+        raise ValueError("--hicache-swa-fraction must be in (0, 1).")
+    if cfg.hicache_size <= 0:
+        # --hicache-ratio sizes each host pool from its own device pool.
+        raise ValueError(
+            "--hicache-swa-fraction splits --hicache-size; pass --hicache-size."
+        )
 
 
 def validate_hicache_host_memory_mode(server_args: Any):
