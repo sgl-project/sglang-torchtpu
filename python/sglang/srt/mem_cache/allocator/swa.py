@@ -406,12 +406,14 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         last_loc: torch.Tensor,  # last_loc for full layers
         extend_num_tokens: int,
         swa_tail_len: int,
+        return_host: bool = False,
     ):
         """Allocate full KV for the whole extend and SWA KV only for the tail."""
         assert self.page_size > 1
         assert len(seq_lens_cpu) == 1, "SWA tail allocation currently supports bs=1"
         assert len(prefix_lens_cpu) == 1
         assert 0 <= swa_tail_len <= extend_num_tokens
+        host_kwargs = {"return_host": True} if return_host else {}
 
         num_full_pages = get_num_new_pages(
             seq_lens=seq_lens_cpu, page_size=self.page_size, prefix_lens=prefix_lens_cpu
@@ -430,6 +432,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 last_loc,
                 extend_num_tokens,
                 num_new_pages=num_full_pages,
+                **host_kwargs,
             )
 
         alloc_full_indices = self.full_attn_allocator.alloc_extend(
@@ -440,18 +443,24 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             last_loc,
             extend_num_tokens,
             num_new_pages=num_full_pages,
+            **host_kwargs,
         )
         assert alloc_full_indices is not None
 
         if swa_tail_len == 0:
             return alloc_full_indices
 
-        device = self.device
-        swa_prefix_lens = torch.zeros((1,), dtype=torch.int64, device=device)
         swa_prefix_lens_cpu = torch.zeros((1,), dtype=torch.int64)
-        swa_seq_lens = async_h2d([swa_tail_len], dtype=torch.int64, device=device)
         swa_seq_lens_cpu = torch.tensor([swa_tail_len], dtype=torch.int64)
-        swa_last_loc = async_h2d([-1], dtype=torch.int64, device=device)
+        if return_host:
+            swa_prefix_lens = swa_prefix_lens_cpu
+            swa_seq_lens = swa_seq_lens_cpu
+            swa_last_loc = torch.tensor([-1], dtype=torch.int64)
+        else:
+            device = self.device
+            swa_prefix_lens = torch.zeros((1,), dtype=torch.int64, device=device)
+            swa_seq_lens = async_h2d([swa_tail_len], dtype=torch.int64, device=device)
+            swa_last_loc = async_h2d([-1], dtype=torch.int64, device=device)
 
         alloc_swa_indices = self.swa_attn_allocator.alloc_extend(
             swa_prefix_lens,
@@ -461,6 +470,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             swa_last_loc,
             swa_tail_len,
             num_new_pages=num_swa_pages,
+            **host_kwargs,
         )
         assert alloc_swa_indices is not None
 

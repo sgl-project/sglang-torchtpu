@@ -55,7 +55,7 @@ class HostPaddingFutureMap(FutureMap):
             width = self.bucketer.next_bucket(len(values))
             padded = values.new_zeros(width)
             padded[: len(values)].copy_(values)
-            values = padded.to(self.device)
+            values = padded.to(self.device, non_blocking=True)
         if (
             self._direct_handoff_enabled
             and not overlap_utils._DEBUG_ASSERT

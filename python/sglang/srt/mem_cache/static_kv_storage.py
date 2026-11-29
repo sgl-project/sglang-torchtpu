@@ -346,6 +346,9 @@ class StaticKVStorage:
             if batch is not None:
                 extra_alloc_kwargs["req_to_token_pool"] = batch.req_to_token_pool
 
+        if return_host:
+            # Opt-in allocators may defer the upload until forward-input padding.
+            extra_alloc_kwargs["return_host"] = True
         if window_tails is not None:
             # A static pool keeps one window.
             (window_tail,) = window_tails.values()
@@ -361,9 +364,6 @@ class StaticKVStorage:
                     **extra_alloc_kwargs,
                 )
         else:
-            if return_host:
-                # Opt-in allocators may defer the upload until forward-input padding.
-                extra_alloc_kwargs["return_host"] = True
             if out_indices_cpu is not None:
                 extra_alloc_kwargs["out_indices_cpu"] = out_indices_cpu
             with self._write_scope(receive):

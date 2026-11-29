@@ -2572,11 +2572,33 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
             device_pages, device_state_indices = page_indices, state_indices
         to_device = metadata_kwargs.get("destination") != KVTransferDestination.HOST
+        kv_args = getattr(self.kv_manager, "kv_args", None)
+        state_types = (
+            getattr(kv_args, "state_types", None) if kv_args is not None else None
+        )
+        # On TPU with KVFreeFence active, _pre_alloc() allocates outside
+        # forward_write_target(), so full and SWA pages are already guaranteed
+        # free of any in-flight forward (or wait_for_in_flight() synced before
+        # handing them out). Avoid the redundant TpuEvent + 1-step metadata hold.
+        kv_free_fence_covers_receive = (
+            getattr(self.scheduler, "kv_free_fence", None) is not None
+            and not self.scheduler.use_overlap_streams
+            and isinstance(self._storage(), StaticKVStorage)
+            and not self.scheduler.enable_hisparse
+            and not self.transfer_queue.enable_staging
+            and not self.req_to_token_pool.holds_state_slots
+            and self.draft_kv_ring is None
+            and self.token_to_kv_pool_allocator.state_slots is None
+            and not is_swa_req_ring(self.token_to_kv_pool_allocator)
+            and state_types is not None
+            and set(state_types) <= {StateType.SWA}
+        )
         held = (
             readback_ready is None
             and self.scheduler.enable_overlap
             and not self._defer_publish
             and to_device
+            and not kv_free_fence_covers_receive
         )
         ready = readback_ready
         if held:
@@ -3348,42 +3370,77 @@ def alloc_for_decode_prealloc(
         return storage.take_tokens(
             delta_len, make_room=_evicted_by_caller, receive=True
         )
-    device = allocator.device
-    last_loc = (
-        prefix_indices[-1:].to(dtype=torch.int64, device=device)
-        if prefix_len > 0
-        else async_h2d([-1], dtype=torch.int64, device=device)
-    )
-    if hasattr(allocator, "c128_attn_allocator"):
-        # NPU DeepSeek-V4 pre-allocates its c4/c128 pages with the tokens.
-        return _alloc_for_decode_prealloc_dsv4(
-            allocator,
-            req=req,
-            fill_len=fill_len,
-            delta_len=delta_len,
-            total_prefix_len=total_prefix_len,
-            last_loc=last_loc,
-            uses_swa_tail=uses_swa_tail,
-            # The NPU pool keeps one window.
-            swa_tail_len=next(iter(window_tails.values()), fill_len),
-            req_to_token_pool=req_to_token_pool,
+    use_host_prealloc = False
+    if (
+        _is_tpu
+        and isinstance(storage, StaticKVStorage)
+        and req_to_token_pool is not None
+        and req_to_token_pool.req_to_token.device.type == "cpu"
+        and not hasattr(allocator, "c128_attn_allocator")
+    ):
+        from sglang_tpu.allocator_tpu import host_return_allocators
+
+        use_host_prealloc = bool(host_return_allocators(allocator))
+
+    if use_host_prealloc:
+        prefix_lens_cpu = torch.tensor([total_prefix_len], dtype=torch.int64)
+        seq_lens_cpu = torch.tensor([fill_len], dtype=torch.int64)
+        last_loc = (
+            prefix_indices[-1:].to(dtype=torch.int64, device="cpu")
+            if prefix_len > 0
+            else torch.tensor([-1], dtype=torch.int64)
         )
-    kv_loc = storage.take_extend(
-        rows=None,
-        prefix_lens=async_h2d([total_prefix_len], dtype=torch.int64, device=device),
-        prefix_lens_cpu=torch.tensor([total_prefix_len], dtype=torch.int64),
-        seq_lens=async_h2d([fill_len], dtype=torch.int64, device=device),
-        seq_lens_cpu=torch.tensor([fill_len], dtype=torch.int64),
-        last_loc=last_loc,
-        num_tokens=delta_len,
-        make_room=_evicted_by_caller,
-        # Full-attention layers reuse prefix KV; window layers allocate only
-        # the live tail of their own window.
-        window_tails=window_tails if uses_swa_tail else None,
-        tree_cache=tree_cache,
-        # The rows a peer's KV lands in: the receive writes them first.
-        receive=True,
-    )
+        kv_loc = storage.take_extend(
+            rows=None,
+            prefix_lens=prefix_lens_cpu,
+            prefix_lens_cpu=prefix_lens_cpu,
+            seq_lens=seq_lens_cpu,
+            seq_lens_cpu=seq_lens_cpu,
+            last_loc=last_loc,
+            num_tokens=delta_len,
+            make_room=_evicted_by_caller,
+            window_tails=window_tails if uses_swa_tail else None,
+            tree_cache=tree_cache,
+            receive=True,
+            return_host=True,
+        )
+    else:
+        device = allocator.device
+        last_loc = (
+            prefix_indices[-1:].to(dtype=torch.int64, device=device)
+            if prefix_len > 0
+            else async_h2d([-1], dtype=torch.int64, device=device)
+        )
+        if hasattr(allocator, "c128_attn_allocator"):
+            # NPU DeepSeek-V4 pre-allocates its c4/c128 pages with the tokens.
+            return _alloc_for_decode_prealloc_dsv4(
+                allocator,
+                req=req,
+                fill_len=fill_len,
+                delta_len=delta_len,
+                total_prefix_len=total_prefix_len,
+                last_loc=last_loc,
+                uses_swa_tail=uses_swa_tail,
+                # The NPU pool keeps one window.
+                swa_tail_len=next(iter(window_tails.values()), fill_len),
+                req_to_token_pool=req_to_token_pool,
+            )
+        kv_loc = storage.take_extend(
+            rows=None,
+            prefix_lens=async_h2d([total_prefix_len], dtype=torch.int64, device=device),
+            prefix_lens_cpu=torch.tensor([total_prefix_len], dtype=torch.int64),
+            seq_lens=async_h2d([fill_len], dtype=torch.int64, device=device),
+            seq_lens_cpu=torch.tensor([fill_len], dtype=torch.int64),
+            last_loc=last_loc,
+            num_tokens=delta_len,
+            make_room=_evicted_by_caller,
+            # Full-attention layers reuse prefix KV; window layers allocate only
+            # the live tail of their own window.
+            window_tails=window_tails if uses_swa_tail else None,
+            tree_cache=tree_cache,
+            # The rows a peer's KV lands in: the receive writes them first.
+            receive=True,
+        )
     if uses_swa_tail and kv_loc is not None:
         for name, tail in window_tails.items():
             evicted_seqlen = fill_len - tail
@@ -4394,6 +4451,15 @@ class SchedulerDisaggregationDecodeMixin:
         self: Scheduler, running_batch: ScheduleBatch
     ) -> NextBatchPlan:
         """Process prebuilt batch and schedule the next decode batch."""
+        # Filter already-finished requests before prebuilt admission so newly
+        # freed batch slots admit waiting replacements on the same step
+        # (mirrors unified Scheduler.get_next_batch_to_run).
+        if not running_batch.is_empty():
+            running_bs = running_batch.batch_size()
+            running_batch.filter_batch()
+            if running_batch.batch_size() < running_bs:
+                running_batch.batch_is_full = False
+
         # Process pending prebuilt batch: output processing + filter + merge
         new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
         if new_prebuilt_batch:
@@ -4754,7 +4820,29 @@ class SchedulerDisaggregationDecodeMixin:
         self.polling_count = (self.polling_count + 1) % self.polling_interval
 
         prealloc_deferred = False
-        if self.polling_count % self.polling_interval == 0:
+        poll_now = self.polling_count % self.polling_interval == 0
+        # On TPU, prealloc is pure-host (no device sync) and Raiden drains are
+        # coalesced per batch; poll immediately while transfers are in flight
+        # or prealloc work can be admitted (all predicates are identical across
+        # TP ranks) to eliminate multi-step slot-underfill latency when
+        # polling_interval > 1 without spinning Gloo while saturated.
+        if (
+            not poll_now
+            and _is_tpu
+            and (
+                len(self.disagg_decode_transfer_queue.queue) > 0
+                or (
+                    admit_new_reqs
+                    and len(self.disagg_decode_prealloc_queue.queue) > 0
+                    and (
+                        self.req_to_token_pool.available_size() > 0
+                        or get_disagg().disaggregation_decode_host_receive_threshold < 1
+                    )
+                )
+            )
+        ):
+            poll_now = True
+        if poll_now:
             if (
                 admit_new_reqs
                 and get_disagg().disaggregation_decode_host_receive_threshold == 1

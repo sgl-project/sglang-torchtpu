@@ -941,6 +941,17 @@ class RaidenKVManager(
             start, tail = len(blocks) - 1, blocks[-1:]
         return start, tail
 
+    @contextlib.contextmanager
+    def batched_poll(self):
+        """Drain engines once across a batch of RaidenKVReceiver.poll() calls."""
+        self._drain_engine()
+        prev = getattr(self, "_in_batched_poll", False)
+        self._in_batched_poll = True
+        try:
+            yield
+        finally:
+            self._in_batched_poll = prev
+
     def _drain_engine(self) -> None:
         """Take the engines' settled transfers into the room tables.
 
