@@ -81,6 +81,12 @@ class TpuOOTPlatform(TpuPlatform):
         return True
 
     @classmethod
+    def supports_rank_subset_collectives(cls) -> bool:
+        # torch_tpu launches a subgroup's collectives on every device of the
+        # slice, so every rank has to issue them together.
+        return False
+
+    @classmethod
     def get_attn_backend_cls_str(
         cls,
         selected_backend: AttentionBackendEnum | None,
@@ -97,6 +103,9 @@ class TpuOOTPlatform(TpuPlatform):
 
     @classmethod
     def _init_worker_process(cls) -> None:
+        # Before the base class initializes the device, when libtpu reads
+        # LIBTPU_INIT_ARGS (its env dump lists these flags).
+        worker.apply_libtpu_flags()
         super()._init_worker_process()
         # The torch_tpu backend compiles static shapes only. The out-of-tree
         # compile path leaves dynamic=None, so keep a recompile for a new shape
@@ -163,6 +172,12 @@ class TpuOOTPlatform(TpuPlatform):
         # AutoencoderKL decoder (torch_tpu 0.2.0rc4, libtpu 0.0.50: view() cannot
         # turn a channels-last [1, 512, 128, 128] activation into [1, 32, 262144]),
         # and the other VAEs are untested under it.
+        return False
+
+    @classmethod
+    def runs_dit_attention_eager_under_compile(cls) -> bool:
+        # The TPU attention path traces, and a compiled DiT block must stay
+        # one program (#1886); an eager attention island splits it.
         return False
 
     @classmethod

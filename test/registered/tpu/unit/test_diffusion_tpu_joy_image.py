@@ -129,7 +129,10 @@ def _inputs(text_len, dtype=torch.bfloat16, sizes=_SIZES):
 
 
 def _run(model, kwargs, sizes=_SIZES):
-    batch = SimpleNamespace(enable_sequence_shard=True, vae_image_sizes=sizes)
+    params = SimpleNamespace(quality="lossless")  # the request default
+    batch = SimpleNamespace(
+        enable_sequence_shard=True, vae_image_sizes=sizes, sampling_params=params
+    )
     with (
         set_forward_context(
             current_timestep=0, attn_metadata=None, forward_batch=batch

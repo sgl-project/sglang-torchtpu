@@ -293,16 +293,28 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
 - `--ring-degree` (non-causal, by K/V all-gather) on the splash backend, its
   default under ring; an automatic selection may give it to any layer that takes
   `torch_sdpa`. The built-in platform has no ring-capable backend.
+- Subgroup collectives need every rank (`supports_rank_subset_collectives`), so
+  LTX-2's two-stage refinement runs on every CFG rank. The built-in platform
+  (`SGLANG_DIFFUSION_PLATFORM_OVERRIDE=tpu`) keeps the default and still hangs
+  with CFG-parallel and Ulysses on the two-stage pipeline.
 - Runtime patches applied at worker init (`multimodal_gen/worker.py`), each with
-  the debt header: `rope.py` (RoPE without stride-2 lane access),
+  the debt header: `rope.py` (RoPE without stride-2 lane access) and
   `minimax_h3.py` (MiniMax-H3 packed sequences padded to a multiple of 512
   rows, only the 50 DiT blocks compiled, the breakable-CUDA-graph break point
-  skipped, regionally compiled blocks marked spmd-safe) and `joy_image.py`
-  (JoyAI-Image-Edit prompt rows padded to a multiple of 256 and sharded over
-  the Ulysses ranks, the real key counts on device, resumable attention over
-  the real image and prompt keys, host-built pair-swap image RoPE, prompt
-  tokens padded to 256, spmd-safe blocks); worker init also registers srt's
-  ATen fallbacks (`patches._register_aten_fallbacks`, e.g. `logaddexp`).
+  skipped, regionally compiled blocks marked spmd-safe, the embedding built
+  with shapes that do not move with the prompt length) and
+  `minimax_h3_qk_norm_rope.py` (MiniMax-H3 QK RMSNorm + partial RoPE as one
+  Pallas kernel on eligible TPU calls) and `minimax_h3_ulysses_overlap.py`
+  (MiniMax-H3's two Ulysses all-to-alls per block pipelined per head group
+  behind attention, with QK-norm + RoPE writing the exchange buffers; on when
+  the worker set the async all-to-all libtpu flags, which it does only for an
+  H3 pipeline with Ulysses > 1 and no ring) and `joy_image.py` (JoyAI-Image-Edit
+  prompt rows padded to a multiple of 256 and sharded over the Ulysses ranks,
+  the real key counts on device, resumable attention over the real image and
+  prompt keys, host-built pair-swap image RoPE, prompt tokens padded to 256,
+  spmd-safe blocks); worker init also
+  registers srt's ATen fallbacks (`patches._register_aten_fallbacks`, e.g.
+  `logaddexp`).
 
 Gates that take the OOT arm, with the same outcome as the built-in platform:
 
