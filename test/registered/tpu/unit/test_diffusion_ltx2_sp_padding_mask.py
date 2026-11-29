@@ -16,7 +16,7 @@ from sglang.multimodal_gen.test.unit.test_ltx2_guider_cfg_off import (  # noqa: 
 )
 from sglang.multimodal_gen.test.unit.test_ltx2_sp_padding_mask import (  # noqa: F401
     TestLtx2SplitRotaryEmb,
-    TestLtx2SpPaddingMask,
+    TestLTX2SPPaddingMask,
 )
 from sglang.multimodal_gen.test.unit.test_ltx2_two_stage_cfg_parallel import (  # noqa: F401
     TestLtx2RefinementStageParallelism,

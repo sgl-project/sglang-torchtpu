@@ -32,6 +32,12 @@ class Schedule(msgspec.Struct):
         Optional[int],
         "The maximum number of running requests.",
     ] = None
+    # Recorded by the cache hook from the raw input: a value resolved for the model
+    # (DeepSeek-V4's default) leaves it False.
+    _max_running_requests_explicitly_set: A[
+        Optional[bool],
+        Arg(no_cli=True),
+    ] = None
     max_queued_requests: A[
         Optional[int],
         "The maximum number of queued requests. This option is ignored when using disaggregation-mode.",
@@ -56,10 +62,18 @@ class Schedule(msgspec.Struct):
     prefill_decode_interval: A[
         Optional[int],
         Arg(
-            help="The number of decode rounds to run after a prefill batch before scheduling the next prefill. By default, this is disabled except for profiled Qwen3-VL serving configurations on Hopper. In data-parallel attention mode, the interval is synchronized across all DP ranks. Set to 0 to disable.",
+            help="The number of decode rounds to run after a prefill batch before scheduling the next prefill. By default, this is disabled except for profiled Qwen3-VL serving configurations on Hopper. Without data-parallel attention, the interval is skipped while no request is decoding. In data-parallel attention mode, the interval is synchronized across all DP ranks. Set to 0 to disable.",
             resolvable=True,
         ),
     ] = None
+    prefill_decode_interval_min_bs: A[
+        int,
+        "Apply --prefill-decode-interval only while the running batch holds at least this many requests. Below it, prefill is admitted once --prefill-decode-interval-below-min-bs decode rounds have run (by default every round) so the batch fills quickly. In data-parallel attention mode, each rank compares its own running batch. Set to 0 to apply the interval at any batch size.",
+    ] = 0
+    prefill_decode_interval_below_min_bs: A[
+        int,
+        "The number of decode rounds to run after a prefill batch while the running batch holds fewer than --prefill-decode-interval-min-bs requests; at or above that size the full --prefill-decode-interval applies. A batch that shrinks below that size mid-interval ends the interval once this many rounds have run. Set to 0 to admit prefill every round below that size. Requires --prefill-decode-interval-min-bs > 0.",
+    ] = 0
     enable_dynamic_chunking: A[
         bool,
         "Enable dynamic chunk size adjustment for pipeline parallelism. When enabled, chunk sizes are dynamically calculated based on fitted function to maintain consistent execution time across chunks.",
@@ -79,6 +93,10 @@ class Schedule(msgspec.Struct):
         Optional[int],
         "The maximum number of requests in a prefill batch. If not specified, there is no limit.",
     ] = None
+    prefill_chunk_share_min_tokens: A[
+        int,
+        "While a prompt is prefilled in chunks, waiting requests whose uncached prefill fits share each prefill batch with it, in queue order, passing over longer ones; the chunked prompt keeps at least this many tokens of each batch. Cuts the wait of short turns behind a long cold prompt. Not for --schedule-policy shortest-prefill-first, which reserves room for shorter prefills itself. 0 disables.",
+    ] = 0
     schedule_policy: A[
         str,
         Arg(
@@ -96,6 +114,10 @@ class Schedule(msgspec.Struct):
             ],
         ),
     ] = "fcfs"
+    shortest_prefill_aging_factor: A[
+        float,
+        "With --schedule-policy shortest-prefill-first, each prefill token processed while a request waits lowers its rank by this many tokens, bounding its wait to about its uncached length divided by the factor, in processed tokens. 0 disables aging.",
+    ] = 0.0
     enable_priority_scheduling: A[
         bool,
         "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default.",
@@ -168,7 +190,9 @@ class Schedule(msgspec.Struct):
                 "When the SWA KV pool is sized from the request cap (DeepSeek-V4 "
                 "family), how many radix-cached prefix tails it keeps room for. "
                 "Each tail is one sliding window plus one page. Default: 4 x "
-                "max_running_requests per attention-DP rank, 0 when the radix "
+                "max_running_requests per attention-DP rank, multiplied by "
+                "num_layers // draft_layers under encoder SWA bounded replay with "
+                "DSpark (only draft layers are paged there); 0 when the radix "
                 "cache is disabled."
             ),
         ),

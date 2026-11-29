@@ -42,7 +42,8 @@ class TestLtx2GuiderWithoutCfg(unittest.TestCase):
             latents=torch.zeros(1, 4, 8),
             audio_latents=torch.zeros(1, 4, 8),
             audio_scheduler=object(),
-            scheduler=SimpleNamespace(sigmas=torch.tensor([1.0, 0.5])),
+            sigmas_host=torch.tensor([1.0, 0.5]),
+            sigmas_device=torch.tensor([1.0, 0.5]),
         )
         server_args = SimpleNamespace(enable_cfg_parallel=False)
         inputs = SimpleNamespace(latent_model_input=torch.zeros(1, 4, 8))
@@ -51,6 +52,7 @@ class TestLtx2GuiderWithoutCfg(unittest.TestCase):
             patch.object(stage, "_build_ltx2_base_model_kwargs", return_value={}),
             patch.object(stage, "_get_ltx_prompt_attention_mask", return_value=None),
             patch.object(stage, "_build_ltx2_model_kwargs", lambda c, b, **kw: kw),
+            patch.object(stage, "_use_cached_ltx2_prompt_kv", lambda c, s, kw: kw),
             patch.object(
                 stage, "_ltx2_model_forward_context", lambda c, s: nullcontext()
             ),
