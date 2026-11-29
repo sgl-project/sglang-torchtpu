@@ -33,6 +33,18 @@ if _is_tpu:
     )
 
 
+_HOST_PAGE_OFFSETS_CACHE: dict[tuple[int, torch.dtype], torch.Tensor] = {}
+
+
+def _get_host_page_offsets(page_size: int, dtype: torch.dtype) -> torch.Tensor:
+    key = (page_size, dtype)
+    offsets = _HOST_PAGE_OFFSETS_CACHE.get(key)
+    if offsets is None:
+        offsets = torch.arange(page_size, dtype=dtype, device="cpu")
+        _HOST_PAGE_OFFSETS_CACHE[key] = offsets
+    return offsets
+
+
 # free_swa releases whatever the mapping points at, so an entry that reads as the
 # padding slot would push slot 0 into the SWA free list and hand it out twice.
 _SWA_PEER_MAPPED = Invariant("swa.peer_mapped", Bucket.FATAL_UNCONTAINABLE, IsTrue())
@@ -409,16 +421,17 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         return_host: bool = False,
     ):
         """Allocate full KV for the whole extend and SWA KV only for the tail."""
-        assert self.page_size > 1
+        ps = self.page_size
+        assert ps > 1
         assert len(seq_lens_cpu) == 1, "SWA tail allocation currently supports bs=1"
         assert len(prefix_lens_cpu) == 1
         assert 0 <= swa_tail_len <= extend_num_tokens
         host_kwargs = {"return_host": True} if return_host else {}
 
-        num_full_pages = get_num_new_pages(
-            seq_lens=seq_lens_cpu, page_size=self.page_size, prefix_lens=prefix_lens_cpu
-        )
-        num_swa_pages = (swa_tail_len + self.page_size - 1) // self.page_size
+        prefix0 = int(prefix_lens_cpu[0])
+        seq0 = int(seq_lens_cpu[0])
+        num_full_pages = (seq0 + ps - 1) // ps - (prefix0 // ps)
+        num_swa_pages = (swa_tail_len + ps - 1) // ps
         if not self.new_pages_available(num_full_pages, num_swa_pages):
             return None
 
@@ -434,6 +447,57 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 num_new_pages=num_full_pages,
                 **host_kwargs,
             )
+
+        mapping = self.full_to_swa_index_mapping
+        tail_start = extend_num_tokens - swa_tail_len
+        if (
+            _is_tpu
+            and return_host
+            and prefix0 == 0
+            and swa_tail_len > 0
+            and tail_start % ps == 0
+            and mapping.device.type == "cpu"
+            and (mapping.numel() - 1) % ps == 0
+            and isinstance(self.full_attn_allocator, TpuPagedTokenToKVPoolAllocator)
+            and isinstance(self.swa_attn_allocator, TpuPagedTokenToKVPoolAllocator)
+            and not self.full_attn_allocator.debug_mode
+            and not self.swa_attn_allocator.debug_mode
+        ):
+            full_pages = self.full_attn_allocator.alloc_pages_host(num_full_pages)
+            assert full_pages is not None
+            swa_pages = self.swa_attn_allocator.alloc_pages_host(num_swa_pages)
+            assert swa_pages is not None
+
+            offsets_i32 = _get_host_page_offsets(ps, torch.int32)
+            if num_full_pages == 1:
+                alloc_full_indices = offsets_i32[:extend_num_tokens] + (
+                    int(full_pages[0]) * ps
+                )
+            else:
+                alloc_full_indices = (
+                    full_pages.unsqueeze(1) * ps + offsets_i32
+                ).reshape(-1)[:extend_num_tokens]
+
+            offsets_i64 = _get_host_page_offsets(ps, torch.int64)
+            mapping_2d = mapping[:-1].view(-1, ps)
+            tail_page_start = tail_start // ps
+            full_pages_i64 = full_pages.to(torch.int64)
+            swa_pages_i64 = swa_pages.to(torch.int64)
+            tail_full_pages = full_pages_i64[tail_page_start:]
+            n_whole = swa_tail_len // ps
+            if n_whole > 0:
+                mapping_2d[tail_full_pages[:n_whole]] = (
+                    swa_pages_i64[:n_whole].unsqueeze(1) * ps + offsets_i64
+                )
+            rem = swa_tail_len % ps
+            if rem > 0:
+                f_base = int(tail_full_pages[n_whole]) * ps
+                s_base = int(swa_pages_i64[n_whole]) * ps
+                mapping[f_base : f_base + rem] = s_base + offsets_i64[:rem]
+            if tail_page_start > 0:
+                mapping_2d[full_pages_i64[:tail_page_start]] = 0
+            self._bump_swa_map_version()
+            return alloc_full_indices
 
         alloc_full_indices = self.full_attn_allocator.alloc_extend(
             prefix_lens,

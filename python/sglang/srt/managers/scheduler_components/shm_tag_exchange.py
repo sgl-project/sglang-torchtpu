@@ -88,6 +88,8 @@ class ShmTagExchange:
         )
         dist.barrier(group=group)
 
+    supports_checked_allgather = True
+
     def allgather(
         self, values: Sequence[int], timeout_s: Optional[float] = None
     ) -> List[List[int]]:
@@ -99,6 +101,22 @@ class ShmTagExchange:
         base = (self.seq & 1) * self.rows * self.width
         self._store(base + self.rank * self.width, values, tag)
         return self._wait_rows(base, n, tag, timeout_s=timeout_s)
+
+    def allgather_checked(
+        self,
+        count: int,
+        values: Sequence[int],
+        timeout_s: Optional[float] = None,
+    ) -> List[List[int]]:
+        """Allgather with ``count`` in column 0 checked before reading the tail."""
+        payload = [count, *values]
+        n = len(payload)
+        assert n <= self.width and self.rows == self.world
+        self.seq += 1
+        tag = self.seq & _TAG_MASK
+        base = (self.seq & 1) * self.rows * self.width
+        self._store(base + self.rank * self.width, payload, tag)
+        return self._wait_rows_checked(base, count, n, tag, timeout_s=timeout_s)
 
     def publish_rows(self, table: Sequence[Sequence[int]]) -> None:
         """Single writer: stores every row of this call; the other ranks call read_rows."""
@@ -117,6 +135,19 @@ class ShmTagExchange:
             (self.seq & 1) * self.rows * self.width, n, tag, timeout_s=timeout_s
         )
 
+    def read_rows_checked(
+        self, count: int, n: int, timeout_s: Optional[float] = None
+    ) -> List[List[int]]:
+        self.seq += 1
+        tag = self.seq & _TAG_MASK
+        return self._wait_rows_checked(
+            (self.seq & 1) * self.rows * self.width,
+            count,
+            n,
+            tag,
+            timeout_s=timeout_s,
+        )
+
     def _store(self, start: int, values: Sequence[int], tag: int) -> None:
         tagged = tag << _VAL_BITS
         for i, v in enumerate(values):
@@ -124,31 +155,71 @@ class ShmTagExchange:
                 raise ValueError(f"shm exchange value out of range: {v}")
             self.table[start + i] = tagged | v
 
-    def _wait_rows(
-        self, base: int, n: int, tag: int, timeout_s: Optional[float] = None
-    ) -> List[List[int]]:
+    def _wait_slot(
+        self, idx: int, r: int, tag: int, wait_timeout: float, deadline: Optional[float]
+    ) -> tuple[int, Optional[float]]:
         t = self.table
-        out: List[List[int]] = []
+        x = t[idx]
+        while (x >> _VAL_BITS) != tag:
+            if deadline is None:
+                deadline = time.monotonic() + wait_timeout
+            elif time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"shm exchange timed out after {wait_timeout:.3f}s waiting "
+                    f"for rank {r} (seq {self.seq}); a peer scheduler is stuck or dead"
+                )
+            os.sched_yield()
+            x = t[idx]
+        return x & _VAL_MASK, deadline
+
+    def _wait_rows_checked(
+        self,
+        base: int,
+        count: int,
+        n: int,
+        tag: int,
+        timeout_s: Optional[float] = None,
+    ) -> List[List[int]]:
         wait_timeout = (
             timeout_s if timeout_s is not None and timeout_s > 0 else self.timeout_s
         )
         deadline = None
+        counts: List[int] = []
+        for r in range(self.rows):
+            c, deadline = self._wait_slot(
+                base + r * self.width, r, tag, wait_timeout, deadline
+            )
+            counts.append(c)
+        low, high = min(counts), max(counts)
+        if low != high:
+            raise RuntimeError(
+                f"Transfer-status poll count differs across ranks: this rank polls "
+                f"{count} requests, peers poll between {low} and {high}"
+            )
+        out: List[List[int]] = []
+        for r in range(self.rows):
+            row = base + r * self.width
+            vals = [counts[r]]
+            for i in range(1, n):
+                v, deadline = self._wait_slot(row + i, r, tag, wait_timeout, deadline)
+                vals.append(v)
+            out.append(vals)
+        return out
+
+    def _wait_rows(
+        self, base: int, n: int, tag: int, timeout_s: Optional[float] = None
+    ) -> List[List[int]]:
+        wait_timeout = (
+            timeout_s if timeout_s is not None and timeout_s > 0 else self.timeout_s
+        )
+        deadline = None
+        out: List[List[int]] = []
         for r in range(self.rows):
             row = base + r * self.width
             vals = []
             for i in range(n):
-                x = t[row + i]
-                while (x >> _VAL_BITS) != tag:
-                    if deadline is None:
-                        deadline = time.monotonic() + wait_timeout
-                    elif time.monotonic() > deadline:
-                        raise RuntimeError(
-                            f"shm exchange timed out after {wait_timeout:.3f}s waiting "
-                            f"for rank {r} (seq {self.seq}); a peer scheduler is stuck or dead"
-                        )
-                    os.sched_yield()
-                    x = t[row + i]
-                vals.append(x & _VAL_MASK)
+                v, deadline = self._wait_slot(row + i, r, tag, wait_timeout, deadline)
+                vals.append(v)
             out.append(vals)
         return out
 
@@ -262,6 +333,72 @@ class HierTagExchange:
         ):
             self.link = _LeaderLink(self.leaders, host == 0, self.local.timeout_s)
 
+    @property
+    def supports_checked_allgather(self) -> bool:
+        # 2-host leader TCP link exchanges variable-length payloads cleanly;
+        # multi-host Gloo all_gather requires matching tensor sizes.
+        return len(self.members) <= 1 or (
+            len(self.members) == 2
+            and envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP.get()
+        )
+
+    def allgather_checked(
+        self,
+        count: int,
+        values: Sequence[int],
+        timeout_s: Optional[float] = None,
+    ) -> List[List[int]]:
+        n = 1 + len(values)
+        deadline = (
+            time.monotonic() + timeout_s
+            if timeout_s is not None and timeout_s > 0
+            else None
+        )
+        rows_here = self.local.allgather_checked(count, values, timeout_s=timeout_s)
+        rem = max(1e-6, deadline - time.monotonic()) if deadline is not None else None
+        if not self.is_leader:
+            return self.full.read_rows_checked(count, n, timeout_s=rem)
+        mine = [v for row in rows_here for v in row]
+        if self.link is not None:
+            peer = array("q")
+            peer.frombytes(
+                self.link.swap(array("q", mine).tobytes(), timeout_s=rem)
+            )
+            peer_vals = peer.tolist()
+            peer_count = peer_vals[0] if peer_vals else -1
+            if peer_count != count:
+                mismatch_table: List[List[int]] = [[] for _ in range(self.world)]
+                for g in self.members[self.host]:
+                    mismatch_table[g] = [count]
+                for g in self.members[1 - self.host]:
+                    mismatch_table[g] = [peer_count]
+                self.full.publish_rows(mismatch_table)
+                low, high = min(count, peer_count), max(count, peer_count)
+                raise RuntimeError(
+                    f"Transfer-status poll count differs across ranks: this rank polls "
+                    f"{count} requests, peers poll between {low} and {high}"
+                )
+            per_host = [mine, peer_vals] if self.host == 0 else [peer_vals, mine]
+        else:
+            flat = torch.zeros(self.local_max * n, dtype=torch.int64)
+            flat[: len(mine)] = torch.tensor(mine, dtype=torch.int64)
+            outs = [torch.empty_like(flat) for _ in self.members]
+            if rem is not None:
+                work = dist.all_gather(outs, flat, group=self.leaders, async_op=True)
+                if not work.wait(timeout=timedelta(seconds=rem)):
+                    raise RuntimeError(
+                        f"Hierarchical shm exchange leader all_gather timed out after {timeout_s:.3f}s"
+                    )
+            else:
+                dist.all_gather(outs, flat, group=self.leaders)
+            per_host = [out.tolist() for out in outs]
+        table: List[List[int]] = [[] for _ in range(self.world)]
+        for m, vals in zip(self.members, per_host):
+            for j, g in enumerate(m):
+                table[g] = vals[j * n : (j + 1) * n]
+        self.full.publish_rows(table)
+        return table
+
     def allgather(
         self, values: Sequence[int], timeout_s: Optional[float] = None
     ) -> List[List[int]]:
@@ -316,7 +453,10 @@ def get_existing_shm_exchange(group: Optional[dist.ProcessGroup], kind: str):
 
 
 def get_shm_exchange(
-    group: Optional[dist.ProcessGroup], kind: str, multihost: bool = False
+    group: Optional[dist.ProcessGroup],
+    kind: str,
+    multihost: bool = False,
+    width: int = 8,
 ):
     """Collective on first call per (group, kind): every rank of the group must call it
     at the same point. Returns None (stock path) when disabled, under --sleep-on-idle,
@@ -337,7 +477,7 @@ def get_shm_exchange(
 
             same = in_the_same_node_as(group, source_rank=0)
             if all(same):
-                _EXCHANGES[key] = ShmTagExchange(group, kind)
+                _EXCHANGES[key] = ShmTagExchange(group, kind, width=width)
                 logger.info(
                     "Shared-memory exchange '%s' enabled for a %d-rank group",
                     kind,
@@ -350,7 +490,7 @@ def get_shm_exchange(
             ):
                 # Only when this group is the whole default group, so the subgroup
                 # creation inside is collective over exactly these ranks.
-                _EXCHANGES[key] = HierTagExchange(group, kind)
+                _EXCHANGES[key] = HierTagExchange(group, kind, width=width)
                 logger.info(
                     "Hierarchical shared-memory exchange '%s' enabled for a %d-rank group on %d hosts",
                     kind,

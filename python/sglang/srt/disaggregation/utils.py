@@ -385,7 +385,7 @@ def init_disagg_poll_shm_exchange(*groups: Optional[dist.ProcessGroup]) -> None:
 
     for group in groups:
         if group is not None and isinstance(group, dist.ProcessGroup):
-            get_shm_exchange(group, _DISAGG_POLL_SHM_KIND, multihost=True)
+            get_shm_exchange(group, _DISAGG_POLL_SHM_KIND, multihost=True, width=64)
 
 
 def _get_disagg_poll_shm_exchange(group: dist.ProcessGroup):
@@ -531,16 +531,56 @@ def _gate_group_failure_on_drain(polls, pollers, groups):
     return polls
 
 
+def _shm_all_reduce_uint8_min_checked(
+    polls: List[int], exchange, timeout_s: float
+) -> List[int]:
+    """Single-round-trip count agreement + uint8 MIN reduction via ShmTagExchange."""
+    n = len(polls)
+    words: List[int] = []
+    for i in range(0, n, 5):
+        w = 0
+        for j in range(min(5, n - i)):
+            w |= (polls[i + j] & 0xFF) << (8 * j)
+        words.append(w)
+    rows = exchange.allgather_checked(n, words, timeout_s=timeout_s)
+    if n == 0:
+        return polls
+    out = list(polls)
+    for k, w0 in enumerate(rows[0][1:]):
+        if all(row[1 + k] == w0 for row in rows[1:]):
+            continue
+        base_i = k * 5
+        for j in range(min(5, n - base_i)):
+            shift = 8 * j
+            out[base_i + j] = min((row[1 + k] >> shift) & 0xFF for row in rows)
+    return out
+
+
 def _reduce_status_and_gate_group_failure(polls, pollers, groups):
     """Reduce transfer status before applying the group-wide drain gate."""
     # A single-rank group has nothing to reduce.
     groups = [group for group in groups if dist.get_world_size(group) != 1]
     if groups:
-        _check_poll_count_agreement(len(polls), groups)
-        tensor_to_reduce = torch.tensor(polls, dtype=torch.uint8, device="cpu")
-        for group in groups:
-            _all_reduce_min_bounded(tensor_to_reduce, group)
-        polls = tensor_to_reduce.tolist()
+        fast_exchange = (
+            _get_disagg_poll_shm_exchange(groups[0]) if len(groups) == 1 else None
+        )
+        if (
+            fast_exchange is not None
+            and envs.SGLANG_DISAGGREGATION_POLL_CHECK_COUNT.get()
+            and getattr(fast_exchange, "supports_checked_allgather", False)
+            and len(polls) <= 5 * (fast_exchange.width - 1)
+        ):
+            polls = _shm_all_reduce_uint8_min_checked(
+                polls,
+                fast_exchange,
+                envs.SGLANG_DISAGGREGATION_POLL_ALLREDUCE_TIMEOUT.get(),
+            )
+        else:
+            _check_poll_count_agreement(len(polls), groups)
+            tensor_to_reduce = torch.tensor(polls, dtype=torch.uint8, device="cpu")
+            for group in groups:
+                _all_reduce_min_bounded(tensor_to_reduce, group)
+            polls = tensor_to_reduce.tolist()
     return _gate_group_failure_on_drain(polls, pollers, groups)
 
 
@@ -1040,35 +1080,42 @@ class MetadataBuffers:
         item_lens = [buf[0].nbytes for buf in bufs]
         return ptrs, data_lens, item_lens
 
-    def get_buf(self, idx: int):
+    def get_buf(
+        self,
+        idx: int,
+        *,
+        need_logprob: bool = True,
+        need_sampling_mask: bool = True,
+        need_spec: bool = True,
+    ):
         return (
             self.output_ids[idx].clone(),
             self.cached_tokens[idx].clone(),
-            self.output_token_logprobs_val[idx].clone(),
-            self.output_token_logprobs_idx[idx].clone(),
-            self.output_top_logprobs_val[idx].clone(),
-            self.output_top_logprobs_idx[idx].clone(),
+            self.output_token_logprobs_val[idx].clone() if need_logprob else None,
+            self.output_token_logprobs_idx[idx].clone() if need_logprob else None,
+            self.output_top_logprobs_val[idx].clone() if need_logprob else None,
+            self.output_top_logprobs_idx[idx].clone() if need_logprob else None,
             (
                 self.output_token_sampling_mask_len[idx].clone()
-                if self.enable_sampling_mask
+                if need_sampling_mask and self.enable_sampling_mask
                 else None
             ),
             (
                 self.output_token_sampling_mask_idx[idx].clone()
-                if self.enable_sampling_mask
+                if need_sampling_mask and self.enable_sampling_mask
                 else None
             ),
             (
                 self.output_token_sampling_logprobs[idx].clone()
-                if self.enable_sampling_mask
+                if need_sampling_mask and self.enable_sampling_mask
                 else None
             ),
-            self.output_topk_p[idx].clone(),
-            self.output_topk_index[idx].clone(),
-            self.output_hidden_states[idx].clone(),
+            self.output_topk_p[idx].clone() if need_spec else None,
+            self.output_topk_index[idx].clone() if need_spec else None,
+            self.output_hidden_states[idx].clone() if need_spec else None,
             (
                 self.output_dsa_topk_indices[idx].clone()
-                if self.output_dsa_topk_indices is not None
+                if need_spec and self.output_dsa_topk_indices is not None
                 else None
             ),
             self.bootstrap_room[idx].clone(),
