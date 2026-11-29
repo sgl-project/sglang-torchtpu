@@ -67,6 +67,31 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_ZMQ_POLLER_CACHE: dict[
+    tuple[int, int], tuple[zmq.Socket, Optional[zmq.Socket], zmq.Poller]
+] = {}
+
+
+def _get_zmq_poller(
+    tok_sock: Any, rpc_sock: Any
+) -> Optional[zmq.Poller]:
+    if not isinstance(tok_sock, zmq.Socket):
+        return None
+    if rpc_sock is not None and not isinstance(rpc_sock, zmq.Socket):
+        return None
+    key = (id(tok_sock), id(rpc_sock) if rpc_sock is not None else 0)
+    cached = _ZMQ_POLLER_CACHE.get(key)
+    if cached is not None and cached[0] is tok_sock and cached[1] is rpc_sock:
+        return cached[2]
+    poller = zmq.Poller()
+    poller.register(tok_sock, zmq.POLLIN)
+    if rpc_sock is not None:
+        poller.register(rpc_sock, zmq.POLLIN)
+    if len(_ZMQ_POLLER_CACHE) >= 64:
+        _ZMQ_POLLER_CACHE.clear()
+    _ZMQ_POLLER_CACHE[key] = (tok_sock, rpc_sock, poller)
+    return poller
+
 
 @dataclass(kw_only=True, slots=True, frozen=True)
 class SchedulerRequestReceiver:
@@ -119,6 +144,9 @@ class SchedulerRequestReceiver:
 
         recv_reqs = self._recv_and_broadcast(local_reqs)
 
+        if not recv_reqs:
+            return recv_reqs
+
         self._finalize_shm_features(recv_reqs)
 
         return recv_reqs
@@ -130,6 +158,14 @@ class SchedulerRequestReceiver:
             recv_reqs = self.input_blocker.handle(recv_reqs)
 
         recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
+
+        if not recv_reqs and not (
+            get_parallel().pp_rank == 0
+            and get_disagg().language_only
+            and get_disagg().encoder_transfer_backend
+            in ["zmq_to_scheduler", "mooncake"]
+        ):
+            return []
 
         if get_parallel().pp_rank == 0:
             self.unwrap_pickle_wrapper(recv_reqs)
@@ -148,6 +184,37 @@ class SchedulerRequestReceiver:
                     recv_reqs.extend(
                         self.recv_from_tokenizer.drain(self.max_recv_per_poll)
                     )
+                    return recv_reqs
+
+                poller = _get_zmq_poller(self.recv_from_tokenizer, self.recv_from_rpc)
+                if poller is not None:
+                    ready = poller.poll(0)
+                    if not ready:
+                        return recv_reqs
+                    ready_socks = {sock for sock, _ in ready}
+                    if self.recv_from_tokenizer in ready_socks:
+                        while True:
+                            try:
+                                if self.recv_limit_reached(len(recv_reqs)):
+                                    break
+                                recv_req = sock_recv(
+                                    self.recv_from_tokenizer, zmq.NOBLOCK
+                                )
+                            except zmq.ZMQError:
+                                break
+                            recv_reqs.append(recv_req)
+                    if (
+                        self.recv_from_rpc is not None
+                        and self.recv_from_rpc in ready_socks
+                    ):
+                        while True:
+                            try:
+                                if self.recv_limit_reached(len(recv_reqs)):
+                                    break
+                                recv_rpc = sock_recv(self.recv_from_rpc, zmq.NOBLOCK)
+                            except zmq.ZMQError:
+                                break
+                            recv_reqs.append(recv_rpc)
                     return recv_reqs
 
                 while True:

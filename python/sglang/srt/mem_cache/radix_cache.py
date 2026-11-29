@@ -29,6 +29,7 @@ from array import array
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Tuple, Union
 
+import numpy as np
 import torch
 
 logger = logging.getLogger(__name__)
@@ -204,26 +205,50 @@ class RadixKey:
         t0, t1 = self.token_ids, other.token_ids
         assert type(t0) is type(t1), (type(t0), type(t1))
         n = min(self._raw_len(), other._raw_len() - offset)
+        if n == 0 or t0[0] != t1[offset]:
+            return 0
 
-        # Exponential search for the first diverging token: gallop in doubling
-        # windows (one C-level slice compare each), then binary-search the window
-        # holding the divergence -- no per-token Python loop on long shared prefixes.
-        matched_tokens = n
-        lo = 0
-        step = 1
-        while lo < n:
-            hi = lo + step if lo + step < n else n
-            if t0[lo:hi] != t1[offset + lo : offset + hi]:
-                while hi - lo > 1:
-                    mid = (lo + hi) // 2
-                    if t0[lo:mid] == t1[offset + lo : offset + mid]:
-                        lo = mid
-                    else:
-                        hi = mid
-                matched_tokens = lo
-                break
-            lo = hi
-            step *= 2
+        # Exponential search for the first diverging token: zero-copy NumPy
+        # spans for long array buffers, avoiding per-window array slice copies.
+        if (
+            n >= 256
+            and isinstance(t0, array)
+            and isinstance(t1, array)
+            and t0.typecode == t1.typecode
+            and t0.typecode in ("q", "i", "l")
+        ):
+            b0 = np.frombuffer(t0, dtype=t0.typecode, count=self._raw_len())
+            b1 = np.frombuffer(t1, dtype=t1.typecode, count=other._raw_len())
+            matched_tokens = n
+            lo = 0
+            step = 64
+            while lo < n:
+                hi = lo + step if lo + step < n else n
+                if not np.array_equal(b0[lo:hi], b1[offset + lo : offset + hi]):
+                    matched_tokens = lo + int(
+                        np.argmax(b0[lo:hi] != b1[offset + lo : offset + hi])
+                    )
+                    break
+                lo = hi
+                step *= 4
+        else:
+            # Exponential search in Python slices for short / non-array keys.
+            matched_tokens = n
+            lo = 0
+            step = 1
+            while lo < n:
+                hi = lo + step if lo + step < n else n
+                if t0[lo:hi] != t1[offset + lo : offset + hi]:
+                    while hi - lo > 1:
+                        mid = (lo + hi) // 2
+                        if t0[lo:mid] == t1[offset + lo : offset + mid]:
+                            lo = mid
+                        else:
+                            hi = mid
+                    matched_tokens = lo
+                    break
+                lo = hi
+                step *= 2
 
         if self.is_bigram:
             matched = max(0, min(matched_tokens - 1, len(self), len(other) - offset))
