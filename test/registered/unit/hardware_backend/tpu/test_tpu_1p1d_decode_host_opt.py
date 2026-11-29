@@ -2353,5 +2353,139 @@ class TestTpu1P1DWave30HostOpt(CustomTestCase):
         )
 
 
+class TestTpu1P1DWave31HostOpt(CustomTestCase):
+    def test_prealloc_reservation_fits_skips_evictable_for_base_pool(self):
+        from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+
+        alloc = _make_tpu_swa_allocator(num_full_pages=8, num_swa_pages=8)
+        pq = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        pq.token_to_kv_pool_allocator = alloc
+        pq.tree_cache = SimpleNamespace(
+            full_evictable_size=lambda: 0,
+            window_evictable_size=lambda _: 0,
+        )
+        demand = KVDemand(
+            full_tokens=8,
+            window_tokens={BaseSWAKVPool.WINDOW_SUB_POOL: 8},
+        )
+        with patch.object(
+            decode_mod,
+            "evictable_by_sub_pool",
+            side_effect=AssertionError("must not call evictable_by_sub_pool"),
+        ):
+            self.assertTrue(
+                pq._prealloc_reservation_fits(
+                    demand,
+                    full_allocatable_tokens=16,
+                    window_allocatable_tokens={BaseSWAKVPool.WINDOW_SUB_POOL: 16},
+                    skip_evictable=True,
+                )
+            )
+            self.assertFalse(
+                pq._prealloc_reservation_fits(
+                    demand,
+                    full_allocatable_tokens=4,
+                    window_allocatable_tokens={BaseSWAKVPool.WINDOW_SUB_POOL: 16},
+                    skip_evictable=True,
+                )
+            )
+
+    def test_metadata_buffers_clear_slot_np_view_and_checksum(self):
+        from sglang.srt.disaggregation.utils import MetadataBuffers
+
+        mb = MetadataBuffers(
+            size=4,
+            hidden_size=8,
+            hidden_states_dtype=torch.bfloat16,
+            max_sampling_mask_tokens=0,
+            max_top_logprobs_num=4,
+            output_dsa_topk_indices_dim=0,
+            kv_checksum_enabled=True,
+        )
+        mb.bootstrap_room[2] = 555
+        mb.kv_checksum[2, 0] = 1234
+        mb.kv_checksum[2, 1] = 5678
+        mb.clear_slot(2)
+        self.assertEqual(mb.bootstrap_room[2].tolist(), [0] * 8)
+        self.assertEqual(mb.get_kv_checksum(2), (0, 0))
+
+    def test_raiden_on_blocks_unchunked_and_chunked_pull_slice(self):
+        import threading
+        from sglang_tpu.disaggregation.raiden.host_pool import StagingAdmission
+        from sglang_tpu.disaggregation.raiden.serde import Blocks
+
+        mgr = RaidenKVManager.__new__(RaidenKVManager)
+        mgr._state_lock = threading.Lock()
+        mgr._status_lock = threading.Lock()
+        mgr.request_status = {41: KVPoll.WaitingForInput}
+        mgr._aborted = {}
+        mgr._failed = set()
+        mgr._native_failed = set()
+        mgr._completed_recv = set()
+        mgr.chunked_transfer = True
+        mgr._listener_start_read = False
+        mgr.kv_layout = "per_layer"
+        mgr._swa_engine = None
+        mgr._state_engine = None
+        mgr._draft_engine = None
+        mgr._unified_swa_pool = None
+        mgr._pipeline = None
+        mgr._full_engine_max_blocks = 16
+        mgr._dynamic_host_staging = True
+        mgr._monotonic = lambda: 100.0
+        mgr._decode = SimpleNamespace(
+            announced_at={},
+            last_announced_at={},
+            final_seen=set(),
+            remote_blocks={},
+            remote_endpoint={},
+            remote_swa_blocks={},
+            remote_swa_endpoint={},
+            remote_draft_endpoint={},
+            remote_draft_swa_blocks={},
+            remote_state_rows={},
+            remote_state_endpoint={},
+            page_tags={},
+            decode_aux_index={},
+            local_blocks={41: [11, 12, 13]},
+            announced_spans={},
+            remote_total={},
+            chunk_queue={},
+            chunk_reads={},
+            local_swa_blocks={},
+            local_draft_swa_blocks={},
+            local_state_rows={},
+        )
+        mgr._on_blocks(
+            Blocks(
+                room=41,
+                blocks=[21, 22, 23],
+                endpoint="tcp://127.0.0.1:9001",
+                swa_blocks=[],
+                swa_endpoint="",
+                aux_blob=b"",
+                kv_layout="per_layer",
+            ).to_frames()
+        )
+        self.assertEqual(
+            mgr._decode.chunk_queue[41],
+            [("41", 41, [0, 1, 2], [21, 22, 23], "tcp://127.0.0.1:9001")],
+        )
+
+        # Verify _start_chunked_pull consumes remote/local slices identically.
+        started = []
+        mgr._pulling = StagingAdmission(16)
+        mgr._timeout_s = 60.0
+        mgr._ensure_engine = lambda: object()
+        mgr._start_read_or_fail = lambda **kw: started.append(
+            (kw["remote"], kw["local"])
+        ) or True
+        self.assertTrue(mgr._start_chunked_pull(41))
+        self.assertEqual(started, [([21, 22, 23], [11, 12, 13])])
+        self.assertEqual(mgr._pair_blocks([1, 2, 3, 4], [10, 20]), ([3, 4], [10, 20]))
+        self.assertEqual(mgr._pair_blocks([1, 2], [10, 20, 30]), ([1, 2], [10, 20]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -202,7 +202,12 @@ class RaidenReceiverMixin:
                         total,
                     )
                 self._decode.remote_total[room] = total
-                missing = self._uncovered_pages(total, spans)
+                if spans:
+                    missing = self._uncovered_pages(total, spans)
+                    pull_blocks = [remote_blocks[p] for p in missing]
+                else:
+                    missing = list(range(total))
+                    pull_blocks = remote_blocks
                 if holds_nothing:
                     # Full prefix hit: BLOCKS and its aux blob complete the KV
                     # engines without a closing read; GDN state is still pulled.
@@ -217,7 +222,7 @@ class RaidenReceiverMixin:
                             str(room),  # Request ID; the integer below is the UUID.
                             room,
                             missing,
-                            [remote_blocks[p] for p in missing],
+                            pull_blocks,
                             endpoint,
                         )
                     )
@@ -346,15 +351,15 @@ class RaidenReceiverMixin:
     def _pair_blocks(
         remote: List[int], local: List[int]
     ) -> Tuple[List[int], List[int]]:
-        local = list(local)
-        remote = list(remote)
-        if not local:
-            remote = []
-        elif len(remote) > len(local):
-            remote = remote[-len(local) :]
-        elif len(remote) < len(local):
-            local = local[: len(remote)]
-        return remote, local
+        n_local = len(local)
+        if not n_local:
+            return [], []
+        n_remote = len(remote)
+        if n_remote > n_local:
+            return remote[-n_local:], list(local)
+        if n_remote < n_local:
+            return list(remote), local[:n_remote]
+        return list(remote), list(local)
 
     def _paired_swa_read(self, key: str) -> Optional[str]:
         """The sliding-window read issued alongside the read ``key``, if any.
@@ -626,30 +631,37 @@ class RaidenReceiverMixin:
                 # base were already here, or reserved for the first decode
                 # token, and are not pulled.
                 base = total - len(local)
-                pairs = [
-                    (blk, local[pg - base])
-                    for pg, blk in zip(pages, blocks)
-                    if pg >= base
-                ]
+                if base <= 0 and len(pages) == len(blocks) == len(local):
+                    remote_slice = list(blocks)
+                    local_slice = list(local)
+                else:
+                    remote_slice = []
+                    local_slice = []
+                    for pg, blk in zip(pages, blocks):
+                        if pg >= base:
+                            remote_slice.append(blk)
+                            local_slice.append(local[pg - base])
                 if closing and self._unified_swa_pool is not None:
                     remote_swa, local_swa = self._pair_blocks(
                         list(self._decode.remote_swa_blocks.get(room, [])),
                         list(self._decode.local_swa_blocks.get(room, [])),
                     )
-                    pairs.extend(zip(remote_swa, local_swa))
+                    remote_slice.extend(remote_swa)
+                    local_slice.extend(local_swa)
                 if (
                     closing
                     and self._draft_engine is not None
-                    and not pairs
+                    and not local_slice
                     and local
                     and self._decode.remote_blocks.get(room)
                 ):
-                    pairs.append((self._decode.remote_blocks[room][-1], local[-1]))
-                if not pairs:
+                    remote_slice.append(self._decode.remote_blocks[room][-1])
+                    local_slice.append(local[-1])
+                if not local_slice:
                     queue.pop(0)
                     self._pulling.forget(req_id)
                     continue
-                full_pages = len({local_block for _, local_block in pairs})
+                full_pages = len(set(local_slice))
                 if full_pages > self._full_engine_max_blocks:
                     oversized = (
                         full_pages,
@@ -740,8 +752,6 @@ class RaidenReceiverMixin:
                 # abort's Failed.
                 self.update_status(room, KVPoll.Transferring)
                 queue.pop(0)
-                remote_slice = [blk for blk, _ in pairs]
-                local_slice = [loc for _, loc in pairs]
                 self._decode.chunk_reads.setdefault(room, []).append(req_id)
             swa_rid = (
                 self._swa_req_id(room)

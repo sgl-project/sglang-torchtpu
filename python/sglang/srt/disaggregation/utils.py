@@ -1073,9 +1073,17 @@ class MetadataBuffers:
     def clear_slot(self, idx: int) -> None:
         """Reset the fields the next owner reads before its prefill writes
         them, so it sees "not yet written" instead of the previous owner's."""
-        self.bootstrap_room[idx] = 0
+        room_np = self._cpu_np_view("bootstrap_room")
+        if room_np is not None:
+            room_np[idx] = 0
+        else:
+            self.bootstrap_room[idx] = 0
         if self.kv_checksum is not None:
-            self.kv_checksum[idx] = 0
+            cksum_np = self._cpu_np_view("kv_checksum")
+            if cksum_np is not None:
+                cksum_np[idx] = 0
+            else:
+                self.kv_checksum[idx] = 0
 
     def get_buf_infos(self):
         bufs = [

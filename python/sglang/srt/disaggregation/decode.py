@@ -198,6 +198,7 @@ CLIP_MAX_NEW_TOKEN = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
 _ZERO_CPU_1D_I64 = torch.tensor([0], dtype=torch.int64)
 _NEG_ONE_CPU_1D_I64 = torch.tensor([-1], dtype=torch.int64)
 _HOST_RETURN_ALLOCATORS_FN: Optional[Callable[[Any], list]] = None
+_EMPTY_EVICTABLE: Dict[str, int] = {}
 
 
 def _get_host_return_allocators(allocator) -> list:
@@ -764,11 +765,22 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         *,
         full_allocatable_tokens: int,
         window_allocatable_tokens: Optional[Dict[str, int]],
+        skip_evictable: Optional[bool] = None,
     ) -> bool:
         allocator = self.token_to_kv_pool_allocator
+        if skip_evictable is None:
+            stats = getattr(self, "_host_staged_admission_stats", None)
+            skip_evictable = stats is not None and stats.count_from_zero is False
+        evictable = (
+            _EMPTY_EVICTABLE
+            if skip_evictable
+            and type(allocator).prealloc_fits
+            is BaseTokenToKVPoolAllocator.prealloc_fits
+            else evictable_by_sub_pool(self.tree_cache, allocator)
+        )
         return allocator.prealloc_fits(
             demand,
-            evictable=evictable_by_sub_pool(self.tree_cache, allocator),
+            evictable=evictable,
             full_budget_tokens=full_allocatable_tokens,
             window_budget_tokens=window_allocatable_tokens,
         )
