@@ -55,9 +55,12 @@ from sglang_tpu.muse_megakernel.decode.b1_moe_b2_kernel import (
     _alias_b2_weights,
     _alias_w_post_buf,
     _prepare_chip_b1_moe_b2_setup,
+    _prepare_rpad_dmas_maybe_short,
+    _run_rpad_vmem_maybe_short,
     _unpack_rpad_outer_meta,
     _unpack_rpad_scope_refs,
     resolve_step_c_rpa_plan,
+    resolve_step_c_short_full_plan,
 )
 from sglang_tpu.muse_megakernel.decode.b1_moe_kernel import (
     _E_TOTAL,
@@ -195,6 +198,7 @@ def _build_rpad_scope_plan(
     has_shared_prefix: bool,
     allow_large_b: bool | None,
     replicated: bool,
+    short_full_cap: int | None = 0,
 ) -> dict:
     """Resolve one layer's Step (c) RPAd plan and Scope-2 VMEM/SMEM shapes."""
     from jax.experimental.pallas import tpu as pltpu
@@ -246,6 +250,26 @@ def _build_rpad_scope_plan(
         cfg_rpa.ring_group_size if (grp_vec and cfg_rpa.loop_kind == "ring4k") else 1
     )
     state_rows = q_heads * max(sh_grp, rg_grp)
+    short_cfg, short_cap = (
+        (None, 0)
+        if (replicated or (short_full_cap is not None and short_full_cap <= 0))
+        else resolve_step_c_short_full_plan(
+            rpa_mode_str,
+            rpa_cfg=cfg_rpa,
+            one_block_per_seq=one_blk,
+            bkv_slot_pages=slot_pg,
+            sliding_window=sliding_window,
+            pages_per_seq=pages_per_seq,
+            phys_page_rows=phys_page_rows,
+            kv_pack_dense2=kv_pack_dense2,
+            kv_pack_bd4=kv_pack_bd4,
+            b_tokens=rows,
+            max_num_seqs=max_num_seqs,
+            shared_group_size=shared_group_size,
+            cap_tokens=short_full_cap,
+        )
+    )
+    has_init_sv = bool(cfg_rpa.hoist_new_kv or grp_vec or (short_cfg is not None))
     b_pad32 = align_to(rows, 32)
     rpad_vmem = (
         *((vmem((rows, qkv_cols), jnp.bfloat16),) if replicated else ()),
@@ -256,7 +280,7 @@ def _build_rpad_scope_plan(
         vmem((rows, q_heads, 128), jnp.bfloat16),
         *(
             (vmem((2, b_pad32, q_heads, 128), jnp.float32),)
-            if (cfg_rpa.hoist_new_kv or grp_vec)
+            if has_init_sv
             else ()
         ),
     )
@@ -265,6 +289,8 @@ def _build_rpad_scope_plan(
         one_blk=bool(one_blk),
         slot_pg=int(slot_pg),
         grp_vec=bool(grp_vec),
+        short_cfg=short_cfg,
+        short_cap=int(short_cap),
         smem_words=int(smem_words),
         scope2_shapes=rpad_vmem,
     )
@@ -417,6 +443,8 @@ def _k2_chip_sharded_kernel(
     rpa_cfg_a,
     rpa_one_blk_a: bool,
     rpa_grp_vec_a: bool,
+    rpa_short_cfg_a,
+    rpa_short_cap_a: int,
     rpa_sm_scale_b: float,
     rpa_sliding_window_b: int | None,
     rpa_k_scale_b: float,
@@ -425,6 +453,9 @@ def _k2_chip_sharded_kernel(
     rpa_cfg_b,
     rpa_one_blk_b: bool,
     rpa_grp_vec_b: bool,
+    rpa_short_cfg_b,
+    rpa_short_cap_b: int,
+    rpa_short_meta_off: int,
     rpa_kv_pack_dense2: bool,
     rpa_kv_pack_bd4: bool,
     cfg: SparseDecodeConfig,
@@ -438,16 +469,13 @@ def _k2_chip_sharded_kernel(
     step_c_scope2_shapes_a: tuple,
     step_c_scope2_shapes_b: tuple,
     prestart_wo: bool,
+    prestart_wo_a: bool,
     b1_core_fn,
     split_b2_rpad: bool = False,
 ) -> None:
     """Pallas TPU kernel body for chip-sharded 2-scope K=2 Step (c)."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
-    from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
-        _run_rpad_vmem_core,
-        prepare_and_start_rpad_dmas,
-    )
 
     it = iter(all_refs)
     # 1. Scalar prefetch SMEM refs
@@ -684,7 +712,12 @@ def _k2_chip_sharded_kernel(
         moe_dst_vmem = None
 
     qkv_vmem_slice = mate_recv.at[:, pl.ds(0, qkv_cols)]
-    mate_tok_slice = send_half.at[pl.ds(0, rows_per_rank), :]
+    # Keep ts1 mate_tok_slice off next_in_vmem (op1_x/op1_y ICI target on chips 1..3 has no pre-AG barrier).
+    mate_tok_slice = (
+        my_pair_bf16.at[pl.ds(0, rows_per_rank), :]
+        if sharded_moe_in
+        else b2_scalar_dummy_post
+    )
     moe_full_slice = mate_recv.at[pl.ds(0, r_pair), :]
 
     def _run_layer(
@@ -704,6 +737,8 @@ def _k2_chip_sharded_kernel(
         rpa_cfg,
         rpa_one_blk: bool,
         rpa_grp_vec: bool,
+        rpa_short_cfg,
+        rpa_short_cap: int,
         scope2_shapes: tuple,
         skip_s_load: bool,
         skip_s_store: bool,
@@ -1079,7 +1114,11 @@ def _k2_chip_sharded_kernel(
                 kv_write_vmem_ref = None
                 init_sv_vmem_ref = (
                     next(s2_it)
-                    if (getattr(rpa_cfg, "hoist_new_kv", False) or rpa_grp_vec)
+                    if (
+                        getattr(rpa_cfg, "hoist_new_kv", False)
+                        or rpa_grp_vec
+                        or (rpa_short_cfg is not None)
+                    )
                     else None
                 )
             else:
@@ -1099,12 +1138,18 @@ def _k2_chip_sharded_kernel(
                     rpa_kv_pack_bd4=rpa_kv_pack_bd4,
                     rpa_cfg=rpa_cfg,
                     rpa_use_grp_vec=rpa_grp_vec,
+                    has_short_full=(rpa_short_cfg is not None),
                 )
+            short_meta_smem = (
+                written_cnt_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
+                if rpa_short_cfg is not None
+                else None
+            )
             pre_holder = []
 
             def _start_bkv() -> None:
                 pre_holder.append(
-                    prepare_and_start_rpad_dmas(
+                    _prepare_rpad_dmas_maybe_short(
                         kv_lens_ref=kv_lens_ref,
                         page_indices_ref=lay["page_indices_ref"],
                         cu_q_lens_ref=cu_q_lens_ref,
@@ -1116,13 +1161,16 @@ def _k2_chip_sharded_kernel(
                         sliding_window=rpa_sw,
                         cfg=rpa_cfg,
                         one_block_per_seq=rpa_one_blk,
-                        decode_query_size=1,
                         kv_pack_dense2=rpa_kv_pack_dense2,
+                        kv_pack_bd4=rpa_kv_pack_bd4,
                         interpret_mode=interpret_mode,
                         b_tokens=rows,
                         init_sv_vmem_ref=init_sv_vmem_ref,
                         use_grp_vec=rpa_grp_vec,
-                        kv_pack_bd4=rpa_kv_pack_bd4,
+                        short_cfg=rpa_short_cfg,
+                        short_cap_tokens=rpa_short_cap,
+                        short_meta_smem=short_meta_smem,
+                        skip_kv_write=True,
                     )
                 )
 
@@ -1165,7 +1213,7 @@ def _k2_chip_sharded_kernel(
             else:
                 q_for_rpa = rpad_q_vmem
 
-            _run_rpad_vmem_core(
+            _run_rpad_vmem_maybe_short(
                 kv_lens_ref=kv_lens_ref,
                 page_indices_ref=lay["page_indices_ref"],
                 cu_q_lens_ref=cu_q_lens_ref,
@@ -1191,16 +1239,15 @@ def _k2_chip_sharded_kernel(
                 v_scale=rpa_v_scale,
                 cfg=rpa_cfg,
                 one_block_per_seq=rpa_one_blk,
-                decode_query_size=1,
-                in_kernel_pack2=True,
-                has_gate=True,
                 out_norm_eps=rpa_out_norm_eps,
                 kv_pack_dense2=rpa_kv_pack_dense2,
+                kv_pack_bd4=rpa_kv_pack_bd4,
                 interpret_mode=interpret_mode,
                 prestarted_bkv_state=pre_holder[0],
                 use_grp_vec=rpa_grp_vec,
                 skip_kv_write=True,
-                kv_pack_bd4=rpa_kv_pack_bd4,
+                short_cfg=rpa_short_cfg,
+                short_meta_smem=short_meta_smem,
             )
             if next_lay_vecs_hbm is not None:
                 pltpu.make_async_copy(next_lay_vecs_hbm, vecs_vmem, s_out_sem.at[0]).wait()
@@ -1209,7 +1256,19 @@ def _k2_chip_sharded_kernel(
 
         pl.run_scoped(_scope2, *scope2_shapes)
 
+    use_pre_wo_a = bool(prestart_wo_a and (wo_buf_outer is not None) and (not interpret_mode))
     pltpu.make_async_copy(lay_a["vecs_hbm"], vecs_vmem, s_out_sem.at[0]).start()
+    if use_pre_wo_a:
+        pltpu.make_async_copy(
+            lay_a["wo_hbm"].at[:, pl.ds(other_c0, half)],
+            wo_buf_outer.at[0],
+            msc_outer["w1_sem"].at[0],
+        ).start()
+        pltpu.make_async_copy(
+            lay_a["wo_hbm"].at[:, pl.ds(own_c0, half)],
+            wo_buf_outer.at[1],
+            msc_outer["w1_sem"].at[1],
+        ).start()
     pltpu.make_async_copy(lay_a["vecs_hbm"], vecs_vmem, s_out_sem.at[0]).wait()
     _run_layer(
         lay_a,
@@ -1227,10 +1286,12 @@ def _k2_chip_sharded_kernel(
         rpa_cfg=rpa_cfg_a,
         rpa_one_blk=rpa_one_blk_a,
         rpa_grp_vec=rpa_grp_vec_a,
+        rpa_short_cfg=rpa_short_cfg_a,
+        rpa_short_cap=rpa_short_cap_a,
         scope2_shapes=step_c_scope2_shapes_a,
         skip_s_load=False,
         skip_s_store=True,
-        prestarted_wo=False,
+        prestarted_wo=use_pre_wo_a,
         next_lay_wo_hbm=lay_b["wo_hbm"],
         next_lay_vecs_hbm=lay_b["vecs_hbm"],
     )
@@ -1250,6 +1311,8 @@ def _k2_chip_sharded_kernel(
         rpa_cfg=rpa_cfg_b,
         rpa_one_blk=rpa_one_blk_b,
         rpa_grp_vec=rpa_grp_vec_b,
+        rpa_short_cfg=rpa_short_cfg_b,
+        rpa_short_cap=rpa_short_cap_b,
         scope2_shapes=step_c_scope2_shapes_b,
         skip_s_load=True,
         skip_s_store=False,
@@ -1298,6 +1361,8 @@ def _k2_chip_sharded_3scope_kernel(
     rpa_cfg_a,
     rpa_one_blk_a: bool,
     rpa_grp_vec_a: bool,
+    rpa_short_cfg_a,
+    rpa_short_cap_a: int,
     rpa_sm_scale_b: float,
     rpa_sliding_window_b: int | None,
     rpa_k_scale_b: float,
@@ -1306,6 +1371,9 @@ def _k2_chip_sharded_3scope_kernel(
     rpa_cfg_b,
     rpa_one_blk_b: bool,
     rpa_grp_vec_b: bool,
+    rpa_short_cfg_b,
+    rpa_short_cap_b: int,
+    rpa_short_meta_off: int,
     rpa_kv_pack_dense2: bool,
     rpa_kv_pack_bd4: bool,
     cfg: SparseDecodeConfig,
@@ -1323,15 +1391,12 @@ def _k2_chip_sharded_3scope_kernel(
     split_b2_rpad_a: bool,
     split_b2_rpad_b: bool,
     prestart_wo: bool,
+    prestart_wo_a: bool,
     b1_core_fn,
 ) -> None:
     """Pallas TPU kernel body for chip-sharded 3-scope K=2 Step (c) (``B = 256``)."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
-    from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
-        _run_rpad_vmem_core,
-        prepare_and_start_rpad_dmas,
-    )
 
     it = iter(all_refs)
     rank_smem = next(it)
@@ -1568,6 +1633,8 @@ def _k2_chip_sharded_3scope_kernel(
         rpa_cfg,
         rpa_one_blk: bool,
         rpa_grp_vec: bool,
+        rpa_short_cfg,
+        rpa_short_cap: int,
         scope2_shapes: tuple,
         split_b2_rpad_lay: bool,
         skip_s_load: bool,
@@ -2019,7 +2086,12 @@ def _k2_chip_sharded_3scope_kernel(
             else:
                 q_for_rpa = rpad_q_vmem
 
-            _run_rpad_vmem_core(
+            short_meta_smem = (
+                written_cnt_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
+                if rpa_short_cfg is not None
+                else None
+            )
+            _run_rpad_vmem_maybe_short(
                 kv_lens_ref=kv_lens_ref,
                 page_indices_ref=lay["page_indices_ref"],
                 cu_q_lens_ref=cu_q_lens_ref,
@@ -2045,22 +2117,26 @@ def _k2_chip_sharded_3scope_kernel(
                 v_scale=rpa_v_scale,
                 cfg=rpa_cfg,
                 one_block_per_seq=rpa_one_blk,
-                decode_query_size=1,
-                in_kernel_pack2=True,
-                has_gate=True,
                 out_norm_eps=rpa_out_norm_eps,
                 kv_pack_dense2=rpa_kv_pack_dense2,
+                kv_pack_bd4=rpa_kv_pack_bd4,
                 interpret_mode=interpret_mode,
                 prestarted_bkv_state=pre_state,
                 use_grp_vec=rpa_grp_vec,
                 skip_kv_write=True,
-                kv_pack_bd4=rpa_kv_pack_bd4,
+                short_cfg=rpa_short_cfg,
+                short_meta_smem=short_meta_smem,
             )
             if next_lay_vecs_hbm is not None:
                 pltpu.make_async_copy(next_lay_vecs_hbm, vecs_vmem, s_out_sem.at[0]).wait()
             if not skip_s_store:
                 _dma_wait(out_stream_chip_hbm, s_out_sem.at[0])
 
+        short_meta_smem = (
+            written_cnt_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
+            if rpa_short_cfg is not None
+            else None
+        )
         if split_b2_rpad_lay:
             def _run_b3_split34(*shared_refs) -> None:
                 rpad_q_vmem, rpad_gate_vmem = shared_refs
@@ -2084,10 +2160,14 @@ def _k2_chip_sharded_3scope_kernel(
                     o_vmem_ref = next(r_it)
                     init_sv_vmem_ref = (
                         next(r_it)
-                        if (getattr(rpa_cfg, "hoist_new_kv", False) or rpa_grp_vec)
+                        if (
+                            getattr(rpa_cfg, "hoist_new_kv", False)
+                            or rpa_grp_vec
+                            or (rpa_short_cfg is not None)
+                        )
                         else None
                     )
-                    pre_state = prepare_and_start_rpad_dmas(
+                    pre_state = _prepare_rpad_dmas_maybe_short(
                         kv_lens_ref=kv_lens_ref,
                         page_indices_ref=lay["page_indices_ref"],
                         cu_q_lens_ref=cu_q_lens_ref,
@@ -2099,13 +2179,16 @@ def _k2_chip_sharded_3scope_kernel(
                         sliding_window=rpa_sw,
                         cfg=rpa_cfg,
                         one_block_per_seq=rpa_one_blk,
-                        decode_query_size=1,
                         kv_pack_dense2=rpa_kv_pack_dense2,
+                        kv_pack_bd4=rpa_kv_pack_bd4,
                         interpret_mode=interpret_mode,
                         b_tokens=rows,
                         init_sv_vmem_ref=init_sv_vmem_ref,
                         use_grp_vec=rpa_grp_vec,
-                        kv_pack_bd4=rpa_kv_pack_bd4,
+                        short_cfg=rpa_short_cfg,
+                        short_cap_tokens=rpa_short_cap,
+                        short_meta_smem=short_meta_smem,
+                        skip_kv_write=True,
                     )
                     _finish_rpad_and_prestarts(
                         rpad_q_vmem,
@@ -2141,12 +2224,13 @@ def _k2_chip_sharded_3scope_kernel(
                     rpa_kv_pack_bd4=rpa_kv_pack_bd4,
                     rpa_cfg=rpa_cfg,
                     rpa_use_grp_vec=rpa_grp_vec,
+                    has_short_full=(rpa_short_cfg is not None),
                 )
                 pre_holder = []
 
                 def _start_bkv() -> None:
                     pre_holder.append(
-                        prepare_and_start_rpad_dmas(
+                        _prepare_rpad_dmas_maybe_short(
                             kv_lens_ref=kv_lens_ref,
                             page_indices_ref=lay["page_indices_ref"],
                             cu_q_lens_ref=cu_q_lens_ref,
@@ -2158,13 +2242,16 @@ def _k2_chip_sharded_3scope_kernel(
                             sliding_window=rpa_sw,
                             cfg=rpa_cfg,
                             one_block_per_seq=rpa_one_blk,
-                            decode_query_size=1,
                             kv_pack_dense2=rpa_kv_pack_dense2,
+                            kv_pack_bd4=rpa_kv_pack_bd4,
                             interpret_mode=interpret_mode,
                             b_tokens=rows,
                             init_sv_vmem_ref=init_sv_vmem_ref,
                             use_grp_vec=rpa_grp_vec,
-                            kv_pack_bd4=rpa_kv_pack_bd4,
+                            short_cfg=rpa_short_cfg,
+                            short_cap_tokens=rpa_short_cap,
+                            short_meta_smem=short_meta_smem,
+                            skip_kv_write=True,
                         )
                     )
 
@@ -2190,7 +2277,19 @@ def _k2_chip_sharded_3scope_kernel(
 
             pl.run_scoped(_run_b3_scope3, *step_b3_scope3_shapes, *scope2_shapes)
 
+    use_pre_wo_a = bool(prestart_wo_a and (wo_buf_outer is not None) and (not interpret_mode))
     pltpu.make_async_copy(lay_a["vecs_hbm"], vecs_vmem, s_out_sem.at[0]).start()
+    if use_pre_wo_a:
+        pltpu.make_async_copy(
+            lay_a["wo_hbm"].at[:, pl.ds(other_c0, half)],
+            wo_buf_outer.at[0],
+            msc_outer["w1_sem"].at[0],
+        ).start()
+        pltpu.make_async_copy(
+            lay_a["wo_hbm"].at[:, pl.ds(own_c0, half)],
+            wo_buf_outer.at[1],
+            msc_outer["w1_sem"].at[1],
+        ).start()
     pltpu.make_async_copy(lay_a["vecs_hbm"], vecs_vmem, s_out_sem.at[0]).wait()
     _run_layer_b3(
         lay_a,
@@ -2208,11 +2307,13 @@ def _k2_chip_sharded_3scope_kernel(
         rpa_cfg=rpa_cfg_a,
         rpa_one_blk=rpa_one_blk_a,
         rpa_grp_vec=rpa_grp_vec_a,
+        rpa_short_cfg=rpa_short_cfg_a,
+        rpa_short_cap=rpa_short_cap_a,
         scope2_shapes=step_c_scope2_shapes_a,
         split_b2_rpad_lay=split_b2_rpad_a,
         skip_s_load=False,
         skip_s_store=True,
-        prestarted_wo=False,
+        prestarted_wo=use_pre_wo_a,
         next_lay_wo_hbm=lay_b["wo_hbm"],
         next_lay_vecs_hbm=lay_b["vecs_hbm"],
     )
@@ -2232,11 +2333,13 @@ def _k2_chip_sharded_3scope_kernel(
         rpa_cfg=rpa_cfg_b,
         rpa_one_blk=rpa_one_blk_b,
         rpa_grp_vec=rpa_grp_vec_b,
+        rpa_short_cfg=rpa_short_cfg_b,
+        rpa_short_cap=rpa_short_cap_b,
         scope2_shapes=step_c_scope2_shapes_b,
         split_b2_rpad_lay=split_b2_rpad_b,
         skip_s_load=True,
         skip_s_store=False,
-        prestarted_wo=(prestart_wo and (not interpret_mode)),
+        prestarted_wo=(prestart_wo and (wo_buf_outer is not None) and (not interpret_mode)),
         next_lay_wo_hbm=None,
         next_lay_vecs_hbm=None,
     )
@@ -2340,6 +2443,8 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     interpret: bool = False,
     allow_large_b: bool | None = None,
     prestart_wo: bool | None = None,
+    prestart_wo_a: bool | None = None,
+    short_full_cap: int | None = None,
     b1_core_fn=None,
 ):
     """Fused K=2 chip-sharded Step (c) superkernel (2-scope ``B<=128``, 3-scope ``B=256``)."""
@@ -2359,6 +2464,9 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         else ("prestarted_wo_dma" in inspect.signature(eff_b1_core).parameters)
     )
     eff_prestart_wo = b1_supports_wo if prestart_wo is None else (bool(prestart_wo) and b1_supports_wo)
+    eff_prestart_wo_a = (
+        b1_supports_wo if prestart_wo_a is None else (bool(prestart_wo_a) and b1_supports_wo)
+    )
 
     # Reuse _prepare_chip_b1_moe_b2_setup with dummy 1D slices of vecs_f32_a for exact 2-scope scratches.
     pre_cols = int(w_pre_a.shape[1])
@@ -2492,6 +2600,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         has_shared_prefix=(dist_len_a > 3),
         allow_large_b=allow_large_b,
         replicated=False,
+        short_full_cap=short_full_cap,
     )
     plan_b = _build_rpad_scope_plan(
         world_size=world_size,
@@ -2509,14 +2618,16 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         has_shared_prefix=(dist_len_b > 3),
         allow_large_b=allow_large_b,
         replicated=False,
+        short_full_cap=short_full_cap,
     )
 
     vmem, hbm, smem, sem = pltpu.VMEM, pltpu.HBM, pltpu.SMEM, pltpu.SemaphoreType.DMA
     v_sp, h_sp = pl.BlockSpec(memory_space=vmem), pl.BlockSpec(memory_space=hbm)
     max_slots = max(plan_a["cfg"].num_slots, plan_b["cfg"].num_slots)
     max_smem = max(plan_a["smem_words"], plan_b["smem_words"])
+    has_short_any = (plan_a["short_cfg"] is not None) or (plan_b["short_cfg"] is not None)
     outer_rpad_meta = [
-        smem((max_smem,), jnp.int32),
+        smem((max_smem + (4 if has_short_any else 0),), jnp.int32),
         *([sem((max_slots,))] if world_size == 8 else []),
     ]
     use_3scope = bool(st["use_3scope"])
@@ -2538,7 +2649,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             )
             init_b = (
                 (2 * b_pad32 * q_heads * 128 * 4)
-                if (cfg_p.hoist_new_kv or plan_d["grp_vec"])
+                if (cfg_p.hoist_new_kv or plan_d["grp_vec"] or (plan_d["short_cfg"] is not None))
                 else 0
             )
             return (bkv_b + init_b) > 10 * 1024**2
@@ -2692,6 +2803,8 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         rpa_cfg_a=plan_a["cfg"],
         rpa_one_blk_a=plan_a["one_blk"],
         rpa_grp_vec_a=plan_a["grp_vec"],
+        rpa_short_cfg_a=plan_a["short_cfg"],
+        rpa_short_cap_a=plan_a["short_cap"],
         rpa_sm_scale_b=float(rpa_sm_scale_b),
         rpa_sliding_window_b=eff_sw_b,
         rpa_k_scale_b=float(rpa_k_scale_b),
@@ -2700,6 +2813,9 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         rpa_cfg_b=plan_b["cfg"],
         rpa_one_blk_b=plan_b["one_blk"],
         rpa_grp_vec_b=plan_b["grp_vec"],
+        rpa_short_cfg_b=plan_b["short_cfg"],
+        rpa_short_cap_b=plan_b["short_cap"],
+        rpa_short_meta_off=int(max_smem),
         rpa_kv_pack_dense2=bool(kv_pack_dense2),
         rpa_kv_pack_bd4=bool(kv_pack_bd4),
         cfg=st["config"],
@@ -2707,6 +2823,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         step_c_scope2_shapes_a=eff_scope2_a,
         step_c_scope2_shapes_b=eff_scope2_b,
         prestart_wo=eff_prestart_wo,
+        prestart_wo_a=eff_prestart_wo_a,
         b1_core_fn=eff_b1_core,
     )
     if use_3scope:
