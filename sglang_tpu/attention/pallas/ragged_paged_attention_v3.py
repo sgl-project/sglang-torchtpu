@@ -970,7 +970,7 @@ def _stationary_q_v2_process(
                     )
                     _write_unpacked_kv_slice(
                         2 * (slot_base_s + s_loc),
-                        pair_u32 & jnp.uint32(0xFFFF),
+                        pair_u32,
                     )
                     _write_unpacked_kv_slice(
                         2 * (slot_base_s + s_loc) + 1,
@@ -2407,54 +2407,31 @@ def _stationary_q_v2_process(
                 and use_mk128
                 and ring_covers_all
                 and sq_kv_heads == 1
-                and (
-                    ring_total_slices <= 32
-                    or (not kv_pack_dense2 and not kv_pack_bd4)
-                )
+                and ring_total_slices <= 32
             ):
-                # TP=16 (sq_kv_heads==1) FULL8K Base-6 decomposition: bl=16/8/6
-                # big chunks (24/18/12/6) + direct-bo lt1..6 & has3_nonlt/fl2..4.
-                # For ring_total_slices > 32 (e.g. live pps=33 512B), loop over
-                # 24-slice blocks and compute dynamic first_vis_cond on 18/12;
-                # skip dense2/bd4 on >32 to stay strictly under 3,800 KB IMEM.
-                if ring_total_slices <= 32:
-                    has24 = rem_unm >= 24
+                # TP=16 (sq_kv_heads==1) FULL8K Base-6 decomposition for
+                # ring_total_slices <= 32: bl=16/8/6 big chunks (24/18/12/6) +
+                # direct-bo lt1..6 & has3_nonlt/fl2..4. Live pps>=33
+                # (ring_total_slices > 32) stays on binary bl=16/8/6 (~2,165-2,220 KB)
+                # to remain strictly below TPU7x's ~3.3 MB live 62L IMEM cliff.
+                has24 = rem_unm >= 24
 
-                    @pl.when(has24)
-                    def _unm24_single():
-                        _run_ring_chunk(
-                            s_unm_lo,
-                            24,
-                            jnp.bool_(True),
-                            ("none",) * 24,
-                            t_sl,
-                            static_first=True,
-                            compact_heads=compact_heads,
-                        )
-
-                    s_a24 = n_unm + jnp.where(
-                        has24, jnp.int32(24), jnp.int32(0)
+                @pl.when(has24)
+                def _unm24_single():
+                    _run_ring_chunk(
+                        s_unm_lo,
+                        24,
+                        jnp.bool_(True),
+                        ("none",) * 24,
+                        t_sl,
+                        static_first=True,
+                        compact_heads=compact_heads,
                     )
-                    rem_a24 = rem_unm - jnp.where(
-                        has24, jnp.int32(24), jnp.int32(0)
-                    )
-                else:
-                    n24 = rem_unm // 24
 
-                    @pl.loop(0, n24, unroll=False)
-                    def _unm24_loop(i24):
-                        s_cur = s_unm_lo + i24 * 24
-                        _run_ring_chunk(
-                            s_cur,
-                            24,
-                            (base_kv_pos // 256 + s_cur) == global_first_s,
-                            ("none",) * 24,
-                            t_sl,
-                            compact_heads=compact_heads,
-                        )
-
-                    s_a24 = n_unm + n24 * 24
-                    rem_a24 = rem_unm - n24 * 24
+                s_a24 = n_unm + jnp.where(has24, jnp.int32(24), jnp.int32(0))
+                rem_a24 = rem_unm - jnp.where(
+                    has24, jnp.int32(24), jnp.int32(0)
+                )
                 has18 = rem_a24 >= 18
 
                 @pl.when(has18)
@@ -2462,12 +2439,10 @@ def _stationary_q_v2_process(
                     _run_ring_chunk(
                         s_a24,
                         18,
-                        jnp.bool_(True)
-                        if ring_total_slices <= 32
-                        else ((base_kv_pos // 256 + s_a24) == global_first_s),
+                        jnp.bool_(True),
                         ("none",) * 18,
                         t_sl,
-                        static_first=(ring_total_slices <= 32),
+                        static_first=True,
                         compact_heads=compact_heads,
                     )
 
@@ -2482,12 +2457,10 @@ def _stationary_q_v2_process(
                     _run_ring_chunk(
                         s_a18,
                         12,
-                        jnp.bool_(True)
-                        if ring_total_slices <= 32
-                        else ((base_kv_pos // 256 + s_a18) == global_first_s),
+                        jnp.bool_(True),
                         ("none",) * 12,
                         t_sl,
-                        static_first=(ring_total_slices <= 32),
+                        static_first=True,
                         compact_heads=compact_heads,
                     )
 
@@ -2766,12 +2739,13 @@ def _stationary_q_v2_process(
             )
             # Gate FULL8K lt3/lt4 + paired_odd_fl2 strictly to TP=16 (sq_kv_heads==1):
             # on TP=8 (16 Q heads), expanding _run_slice_range pushes compiled IMEM
-            # over TPU7x's ~3.8 MiB cliff (3,119 KB -> 3,857 KB, +33.6% live E2E).
+            # over TPU7x's ~3.3 MB live 62L IMEM cliff (3,108 KB -> 3,600 KB 512B /
+            # 3,147 KB -> 3,406 KB D2, causing +33.2% live E2E regression).
             use_merge_h2_lt = (
                 sliding_window is None
                 and ring_covers_all
                 and use_mk128
-                and (sq_kv_heads == 1 or not kv_pack_dense2)
+                and sq_kv_heads == 1
             )
             merge_h2_lt = (
                 jnp.logical_and(has2, can_lt_diag)
@@ -2822,9 +2796,7 @@ def _stationary_q_v2_process(
             pair_odd_lt = jnp.logical_and(
                 has1, jnp.logical_and(can_lt_diag, jnp.logical_not(merge_h2_lt))
             )
-            use_pair_odd_fl2 = use_fl2_vmem and (
-                sq_kv_heads == 1 or kv_pack_dense2
-            )
+            use_pair_odd_fl2 = use_fl2_vmem and sq_kv_heads == 1
             pair_odd_fl2 = (
                 jnp.logical_and(has1, can_fl2_diag)
                 if use_pair_odd_fl2
@@ -7914,52 +7886,152 @@ def _ragged_paged_attention_kernel_loop(
                                     )
                                     row_chunk = 128 if (bkv_sz // 4) >= 128 else 64
                                     n_row_chunks = (bkv_sz // 4) // row_chunk
-                                    r_iota = lax.broadcasted_iota(
-                                        jnp.int32, (row_chunk, head_dim), 0
-                                    )
+                                    tok_per_c = 4 * row_chunk
                                     lo_h = (
                                         lax.broadcasted_iota(
                                             jnp.int32, (row_chunk, head_dim), 1
                                         )
                                         < 64
                                     )
-                                    for c_idx in range(n_row_chunks):
-                                        tok_base = c_idx * (4 * row_chunk)
-                                        row_base = c_idx * row_chunk
-                                        t0 = tok_base + 4 * r_iota + jnp.where(lo_h, 0, 1)
-                                        t1 = tok_base + 4 * r_iota + jnp.where(lo_h, 2, 3)
-                                        old_p = dst_u32[pl.ds(row_base, row_chunk)]
-                                        n0 = bnew_u32[pl.ds(tok_base, row_chunk, 4)] & jnp.uint32(0xFFFF)
-                                        n1 = pltpu.roll(
-                                            bnew_u32[pl.ds(tok_base + 1, row_chunk, 4)] & jnp.uint32(0xFFFF),
-                                            shift=64,
-                                            axis=1,
+                                    is_full_new_b = jnp.logical_and(
+                                        bkv_sz_frm_cache == 0,
+                                        bkv_sz_frm_new == bkv_sz,
+                                    )
+
+                                    @pl.when(is_full_new_b)
+                                    def _pk_bd4_full_new():
+                                        for c_idx in range(n_row_chunks):
+                                            tok_base = c_idx * tok_per_c
+                                            row_base = c_idx * row_chunk
+                                            n0 = bnew_u32[
+                                                pl.ds(tok_base, row_chunk, 4)
+                                            ] & jnp.uint32(0xFFFF)
+                                            n1 = pltpu.roll(
+                                                bnew_u32[
+                                                    pl.ds(tok_base + 1, row_chunk, 4)
+                                                ]
+                                                & jnp.uint32(0xFFFF),
+                                                shift=64,
+                                                axis=1,
+                                            )
+                                            n2 = bnew_u32[
+                                                pl.ds(tok_base + 2, row_chunk, 4)
+                                            ] << jnp.uint32(16)
+                                            n3 = pltpu.roll(
+                                                bnew_u32[
+                                                    pl.ds(tok_base + 3, row_chunk, 4)
+                                                ]
+                                                << jnp.uint32(16),
+                                                shift=64,
+                                                axis=1,
+                                            )
+                                            dst_u32[
+                                                pl.ds(row_base, row_chunk)
+                                            ] = jnp.where(
+                                                lo_h, n0, n1
+                                            ) | jnp.where(lo_h, n2, n3)
+
+                                    @pl.when(jnp.logical_not(is_full_new_b))
+                                    def _pk_bd4_part():
+                                        r_iota = lax.broadcasted_iota(
+                                            jnp.int32, (row_chunk, head_dim), 0
                                         )
-                                        n2 = bnew_u32[pl.ds(tok_base + 2, row_chunk, 4)] & jnp.uint32(0xFFFF)
-                                        n3 = pltpu.roll(
-                                            bnew_u32[pl.ds(tok_base + 3, row_chunk, 4)] & jnp.uint32(0xFFFF),
-                                            shift=64,
-                                            axis=1,
+                                        c_lo_b = bkv_sz_frm_cache // tok_per_c
+                                        c_hi_b = (
+                                            cdiv(total_valid, tok_per_c)
+                                            if q_t_ref is not None
+                                            else n_row_chunks
                                         )
-                                        new_lo = jnp.where(lo_h, n0, n1)
-                                        new_hi = jnp.where(lo_h, n2, n3)
-                                        lo = jnp.where(
-                                            t0 < bkv_sz_frm_cache,
-                                            old_p & jnp.uint32(0xFFFF),
-                                            jnp.where(
-                                                t0 < total_valid, new_lo, jnp.uint32(0)
-                                            ),
-                                        )
-                                        hi = jnp.where(
-                                            t1 < bkv_sz_frm_cache,
-                                            (old_p >> jnp.uint32(16)) & jnp.uint32(0xFFFF),
-                                            jnp.where(
-                                                t1 < total_valid, new_hi, jnp.uint32(0)
-                                            ),
-                                        )
-                                        dst_u32[pl.ds(row_base, row_chunk)] = lo | (
-                                            hi << jnp.uint32(16)
-                                        )
+
+                                        @pl.loop(c_lo_b, c_hi_b, unroll=False)
+                                        def _pk_bd4_p(c_idx):
+                                            tok_base = c_idx * tok_per_c
+                                            row_base = c_idx * row_chunk
+                                            t0 = (
+                                                tok_base
+                                                + 4 * r_iota
+                                                + jnp.where(lo_h, 0, 1)
+                                            )
+                                            t1 = (
+                                                tok_base
+                                                + 4 * r_iota
+                                                + jnp.where(lo_h, 2, 3)
+                                            )
+                                            old_p = dst_u32[
+                                                pl.ds(
+                                                    pl.multiple_of(
+                                                        row_base, row_chunk
+                                                    ),
+                                                    row_chunk,
+                                                )
+                                            ]
+                                            n0 = bnew_u32[
+                                                pl.ds(
+                                                    pl.multiple_of(
+                                                        tok_base, row_chunk
+                                                    ),
+                                                    row_chunk,
+                                                    4,
+                                                )
+                                            ] & jnp.uint32(0xFFFF)
+                                            n1 = pltpu.roll(
+                                                bnew_u32[
+                                                    pl.ds(
+                                                        tok_base + 1,
+                                                        row_chunk,
+                                                        4,
+                                                    )
+                                                ]
+                                                & jnp.uint32(0xFFFF),
+                                                shift=64,
+                                                axis=1,
+                                            )
+                                            n2 = bnew_u32[
+                                                pl.ds(
+                                                    tok_base + 2, row_chunk, 4
+                                                )
+                                            ] & jnp.uint32(0xFFFF)
+                                            n3 = pltpu.roll(
+                                                bnew_u32[
+                                                    pl.ds(
+                                                        tok_base + 3,
+                                                        row_chunk,
+                                                        4,
+                                                    )
+                                                ]
+                                                & jnp.uint32(0xFFFF),
+                                                shift=64,
+                                                axis=1,
+                                            )
+                                            new_lo = jnp.where(lo_h, n0, n1)
+                                            new_hi = jnp.where(lo_h, n2, n3)
+                                            lo = jnp.where(
+                                                t0 < bkv_sz_frm_cache,
+                                                old_p & jnp.uint32(0xFFFF),
+                                                jnp.where(
+                                                    t0 < total_valid,
+                                                    new_lo,
+                                                    jnp.uint32(0),
+                                                ),
+                                            )
+                                            hi = jnp.where(
+                                                t1 < bkv_sz_frm_cache,
+                                                (old_p >> jnp.uint32(16))
+                                                & jnp.uint32(0xFFFF),
+                                                jnp.where(
+                                                    t1 < total_valid,
+                                                    new_hi,
+                                                    jnp.uint32(0),
+                                                ),
+                                            )
+                                            dst_u32[
+                                                pl.ds(
+                                                    pl.multiple_of(
+                                                        row_base, row_chunk
+                                                    ),
+                                                    row_chunk,
+                                                )
+                                            ] = lo | (hi << jnp.uint32(16))
                             elif interpret:
                                 b_u8 = lax.bitcast_convert_type(
                                     bnew_kv_ref[bkv_sem_idx, :, 0, :, :], jnp.uint8
@@ -8023,38 +8095,92 @@ def _ragged_paged_attention_kernel_loop(
                                 )
                                 pair_chunk = 128 if (bkv_sz // 2) >= 128 else 64
                                 n_pair_chunks = (bkv_sz // 2) // pair_chunk
-                                r_iota = lax.broadcasted_iota(
-                                    jnp.int32, (pair_chunk, head_dim), 0
+                                tok_per_p = 2 * pair_chunk
+                                is_full_new_d = jnp.logical_and(
+                                    bkv_sz_frm_cache == 0,
+                                    bkv_sz_frm_new == bkv_sz,
                                 )
-                                for c_idx in range(n_pair_chunks):
-                                    tok_base = c_idx * (2 * pair_chunk)
-                                    pair_base = c_idx * pair_chunk
-                                    t_even = tok_base + 2 * r_iota
-                                    t_odd = t_even + 1
-                                    old_p = dst_u32[pl.ds(pair_base, pair_chunk)]
-                                    new_lo = bnew_u32[
-                                        pl.ds(tok_base, pair_chunk, 2)
-                                    ] & jnp.uint32(0xFFFF)
-                                    new_hi = bnew_u32[
-                                        pl.ds(tok_base + 1, pair_chunk, 2)
-                                    ] & jnp.uint32(0xFFFF)
-                                    lo = jnp.where(
-                                        t_even < bkv_sz_frm_cache,
-                                        old_p & jnp.uint32(0xFFFF),
-                                        jnp.where(
-                                            t_even < total_valid, new_lo, jnp.uint32(0)
-                                        ),
+
+                                @pl.when(is_full_new_d)
+                                def _pk_d2_full_new():
+                                    for c_idx in range(n_pair_chunks):
+                                        tok_base = c_idx * tok_per_p
+                                        pair_base = c_idx * pair_chunk
+                                        new_lo = bnew_u32[
+                                            pl.ds(tok_base, pair_chunk, 2)
+                                        ] & jnp.uint32(0xFFFF)
+                                        new_hi = bnew_u32[
+                                            pl.ds(tok_base + 1, pair_chunk, 2)
+                                        ] << jnp.uint32(16)
+                                        dst_u32[
+                                            pl.ds(pair_base, pair_chunk)
+                                        ] = new_lo | new_hi
+
+                                @pl.when(jnp.logical_not(is_full_new_d))
+                                def _pk_d2_part():
+                                    r_iota = lax.broadcasted_iota(
+                                        jnp.int32, (pair_chunk, head_dim), 0
                                     )
-                                    hi = jnp.where(
-                                        t_odd < bkv_sz_frm_cache,
-                                        (old_p >> jnp.uint32(16)) & jnp.uint32(0xFFFF),
-                                        jnp.where(
-                                            t_odd < total_valid, new_hi, jnp.uint32(0)
-                                        ),
+                                    c_lo_d = bkv_sz_frm_cache // tok_per_p
+                                    c_hi_d = (
+                                        cdiv(total_valid, tok_per_p)
+                                        if q_t_ref is not None
+                                        else n_pair_chunks
                                     )
-                                    dst_u32[pl.ds(pair_base, pair_chunk)] = lo | (
-                                        hi << jnp.uint32(16)
-                                    )
+
+                                    @pl.loop(c_lo_d, c_hi_d, unroll=False)
+                                    def _pk_d2_p(c_idx):
+                                        tok_base = c_idx * tok_per_p
+                                        pair_base = c_idx * pair_chunk
+                                        t_even = tok_base + 2 * r_iota
+                                        t_odd = t_even + 1
+                                        old_p = dst_u32[
+                                            pl.ds(
+                                                pl.multiple_of(
+                                                    pair_base, pair_chunk
+                                                ),
+                                                pair_chunk,
+                                            )
+                                        ]
+                                        new_lo = bnew_u32[
+                                            pl.ds(
+                                                pl.multiple_of(
+                                                    tok_base, pair_chunk
+                                                ),
+                                                pair_chunk,
+                                                2,
+                                            )
+                                        ] & jnp.uint32(0xFFFF)
+                                        new_hi = bnew_u32[
+                                            pl.ds(tok_base + 1, pair_chunk, 2)
+                                        ] & jnp.uint32(0xFFFF)
+                                        lo = jnp.where(
+                                            t_even < bkv_sz_frm_cache,
+                                            old_p & jnp.uint32(0xFFFF),
+                                            jnp.where(
+                                                t_even < total_valid,
+                                                new_lo,
+                                                jnp.uint32(0),
+                                            ),
+                                        )
+                                        hi = jnp.where(
+                                            t_odd < bkv_sz_frm_cache,
+                                            (old_p >> jnp.uint32(16))
+                                            & jnp.uint32(0xFFFF),
+                                            jnp.where(
+                                                t_odd < total_valid,
+                                                new_hi,
+                                                jnp.uint32(0),
+                                            ),
+                                        )
+                                        dst_u32[
+                                            pl.ds(
+                                                pl.multiple_of(
+                                                    pair_base, pair_chunk
+                                                ),
+                                                pair_chunk,
+                                            )
+                                        ] = lo | (hi << jnp.uint32(16))
                         return
 
                     def _pack_new_chunk(cur_tok_start, cur_sz):
