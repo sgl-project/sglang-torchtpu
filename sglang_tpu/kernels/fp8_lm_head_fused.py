@@ -821,8 +821,10 @@ def _fp8_lm_head_argmax_kernel(
 ) -> None:
     """Zero-spill fused FP8 LM head + 128-lane online exact argmax + 1-hop VMEM AG.
 
-    Supports ``tn=1024`` + ``has_tail_512``, hoists ``valid`` masks out of row loops, and
-    keeps ``(best_val, best_idx)`` in VREGs without ``tile_buf`` at ``B=64`` (``bm_mxu=64``).
+    Supports ``tn=1024`` + ``has_tail_512`` across all batches, computes ``1024``-col subtiles
+    directly without ``tile_buf`` staging, skips interior valid masks when
+    ``c_tile + cols_w <= org_count``, keeps ``(best_val, best_idx)`` in VREGs for ``B <= 64``,
+    and saturates TPU7x's ``256x256`` MXU at ``B=256`` (``bm_mxu=256, bm_v=64``).
     """
     import jax.numpy as jnp
     from jax import lax
@@ -833,7 +835,8 @@ def _fp8_lm_head_argmax_kernel(
     n_full_tiles = vp // tn
     has_tail_512 = (vp % tn) == 512
     n_m = b_pad // bm_mxu
-    bm_v = min(bm_mxu, 32)
+    bm_v = min(bm_mxu, 64)
+    pack_bm_v = min(bm_mxu, 32)
     n_v = bm_mxu // bm_v
     added_width = local_width - org_vocab_padded_count
 
@@ -862,36 +865,44 @@ def _fp8_lm_head_argmax_kernel(
         def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn, state=None):
             _wait_w(slot, cols_w)
             c_tile = pl.multiple_of(tile_idx * tn, tn)
-            cur_subs = cols_w // 512
+            cur_sn = min(1024, cols_w)
+            cur_subs = cols_w // cur_sn
 
-            def _sub_body(isub, st):
+            def _run_s(st, c_sub, do_mask: bool):
                 cv, ci = st
-                c_sub = pl.multiple_of(isub * 512, 512)
-                c_base = c_tile + c_sub
-                s_vec = scale_ref[0:1, pl.ds(c_base, 512)]
+                is_z = isinstance(c_sub, int) and c_sub == 0
+                c_base = c_tile if is_z else (c_tile + c_sub)
+                s_vec = scale_ref[0:1, pl.ds(c_base, cur_sn)]
                 if logit_scale != 1.0:
                     s_vec = s_vec * jnp.float32(logit_scale)
-                log_512 = (
-                    jnp.dot(x_tile, w_buf[slot, :, pl.ds(c_sub, 512)], preferred_element_type=jnp.float32)
-                    * s_vec
-                )
-                for q in range(4):
+                w_sl = w_buf[slot, :, pl.ds(0, cur_sn)] if is_z else w_buf[slot, :, pl.ds(c_sub, cur_sn)]
+                log_s = jnp.dot(x_tile, w_sl, preferred_element_type=jnp.float32) * s_vec
+                for q in range(cur_sn // 128):
                     c_q = c_base + jnp.int32(q * 128) + lane_iota
-                    valid = _col_valid_mask(
-                        c_q, org_count=org_count, added_count=added_count,
-                        org_vocab_padded_count=org_vocab_padded_count,
-                    )
-                    v_q = jnp.where(valid, log_512[:, pl.ds(q * 128, 128)], -jnp.inf)
+                    v_q = log_s[:, pl.ds(q * 128, 128)]
+                    if do_mask:
+                        valid = _col_valid_mask(
+                            c_q, org_count=org_count, added_count=added_count,
+                            org_vocab_padded_count=org_vocab_padded_count,
+                        )
+                        v_q = jnp.where(valid, v_q, -jnp.inf)
                     tk = v_q > cv
                     cv = jnp.where(tk, v_q, cv)
                     ci = jnp.where(tk, c_q, ci)
                 return cv, ci
 
-            next_state = (
-                _sub_body(jnp.int32(0), state)
-                if cur_subs == 1
-                else lax.fori_loop(0, cur_subs, _sub_body, state)
-            )
+            def _do_all(do_m: bool):
+                if cur_subs == 1:
+                    return _run_s(state, 0, do_m)
+                return lax.fori_loop(
+                    0,
+                    cur_subs,
+                    lambda isub, st: _run_s(st, pl.multiple_of(isub * cur_sn, cur_sn), do_m),
+                    state,
+                )
+
+            all_valid = (c_tile + jnp.int32(cols_w)) <= org_count
+            next_state = lax.cond(all_valid, lambda: _do_all(False), lambda: _do_all(True))
             _prefetch_next(tile_idx, slot, has_next_prefetch)
             return next_state
 
@@ -921,64 +932,70 @@ def _fp8_lm_head_argmax_kernel(
         def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn, state=None):
             _wait_w(slot, cols_w)
             c_tile = pl.multiple_of(tile_idx * tn, tn)
-            cur_subs = cols_w // 512
+            cur_sn = min(1024, cols_w)
+            cur_subs = cols_w // cur_sn
 
-            def _sub_body(isub, _):
-                c_sub = pl.multiple_of(isub * 512, 512)
-                c_base = c_tile + c_sub
-                s_vec = scale_ref[0:1, pl.ds(c_base, 512)]
+            def _run_sub(c_sub, do_mask: bool):
+                is_z = isinstance(c_sub, int) and c_sub == 0
+                c_base = c_tile if is_z else (c_tile + c_sub)
+                s_vec = scale_ref[0:1, pl.ds(c_base, cur_sn)]
                 if logit_scale != 1.0:
                     s_vec = s_vec * jnp.float32(logit_scale)
-                c_qs = [c_base + jnp.int32(q * 128) + lane_iota for q in range(4)]
-                valids = [
-                    _col_valid_mask(
-                        cq, org_count=org_count, added_count=added_count,
-                        org_vocab_padded_count=org_vocab_padded_count,
-                    )
-                    for cq in c_qs
-                ]
+                n_q = cur_sn // 128
+                c_qs = [c_base + jnp.int32(q * 128) + lane_iota for q in range(n_q)]
+                valids = (
+                    [
+                        _col_valid_mask(
+                            cq, org_count=org_count, added_count=added_count,
+                            org_vocab_padded_count=org_vocab_padded_count,
+                        )
+                        for cq in c_qs
+                    ]
+                    if do_mask
+                    else None
+                )
+                w_sl = w_buf[slot, :, pl.ds(0, cur_sn)] if is_z else w_buf[slot, :, pl.ds(c_sub, cur_sn)]
 
                 def _m_step(im, _):
                     r_m = pl.multiple_of(im * bm_mxu, bm_mxu)
                     rs_m = pl.ds(r_m, bm_mxu)
-                    acc = jnp.dot(
-                        x_ref[rs_m, :],
-                        w_buf[slot, :, pl.ds(c_sub, 512)],
-                        preferred_element_type=jnp.float32,
+                    scaled = (
+                        jnp.dot(x_ref[rs_m, :], w_sl, preferred_element_type=jnp.float32) * s_vec
                     )
-                    tile_buf[...] = acc * s_vec
-
-                    def _v_step(iv, _):
-                        r_v = pl.multiple_of(iv * bm_v, bm_v)
-                        rs_local = pl.ds(r_v, bm_v)
+                    for iv in range(n_v):
+                        r_v = iv * bm_v
                         rs_glob = pl.ds(r_m + r_v, bm_v)
                         cur_v = best_val_buf[rs_glob, :]
                         cur_i = best_idx_buf[rs_glob, :]
-                        for q in range(4):
-                            v_q = jnp.where(valids[q], tile_buf[rs_local, pl.ds(q * 128, 128)], -jnp.inf)
+                        for q in range(n_q):
+                            v_q = scaled[r_v : r_v + bm_v, q * 128 : (q + 1) * 128]
+                            if do_mask:
+                                v_q = jnp.where(valids[q], v_q, -jnp.inf)
                             better = v_q > cur_v
                             cur_v = jnp.where(better, v_q, cur_v)
                             cur_i = jnp.where(better, c_qs[q], cur_i)
                         best_val_buf[rs_glob, :] = cur_v
                         best_idx_buf[rs_glob, :] = cur_i
-                        return jnp.int32(0)
-
-                    if n_v == 1:
-                        _v_step(jnp.int32(0), jnp.int32(0))
-                    else:
-                        lax.fori_loop(0, n_v, _v_step, jnp.int32(0))
                     return jnp.int32(0)
 
                 if n_m == 1:
                     _m_step(jnp.int32(0), jnp.int32(0))
                 else:
                     lax.fori_loop(0, n_m, _m_step, jnp.int32(0))
-                return jnp.int32(0)
 
-            if cur_subs == 1:
-                _sub_body(jnp.int32(0), jnp.int32(0))
-            else:
-                lax.fori_loop(0, cur_subs, _sub_body, jnp.int32(0))
+            def _do_all(do_m: bool):
+                if cur_subs == 1:
+                    _run_sub(0, do_m)
+                else:
+                    def _sb(isub, _):
+                        _run_sub(pl.multiple_of(isub * cur_sn, cur_sn), do_m)
+                        return jnp.int32(0)
+
+                    lax.fori_loop(0, cur_subs, _sb, jnp.int32(0))
+                return None
+
+            all_valid = (c_tile + jnp.int32(cols_w)) <= org_count
+            lax.cond(all_valid, lambda: _do_all(False), lambda: _do_all(True))
             _prefetch_next(tile_idx, slot, has_next_prefetch)
             return None
 
@@ -1006,7 +1023,7 @@ def _fp8_lm_head_argmax_kernel(
         me=me,
         world_size=world_size,
         b_pad=b_pad,
-        bm_v=bm_v,
+        bm_v=pack_bm_v,
         local_width=local_width,
         org_vocab_size=org_vocab_size,
         global_vocab_size=global_vocab_size,
@@ -1043,9 +1060,9 @@ def fp8_lm_head_argmax_jax(
         raise ValueError(f"Unsupported world_size={world_size}")
 
     b_pad = _pad_batch_pow2(tokens)
-    bm_mxu = min(b_pad, 128)
-    eff_tn = _choose_eff_tn_with_tail512(vp, tn, allow_tail512=(b_pad < 256))
-    use_vreg_carry = (bm_mxu == 64 and b_pad == bm_mxu)
+    bm_mxu = 256 if b_pad == 256 else min(b_pad, 128)
+    eff_tn = _choose_eff_tn_with_tail512(vp, tn, allow_tail512=True)
+    use_vreg_carry = (bm_mxu <= 64 and b_pad == bm_mxu)
     pack_rows = (b_pad // 128) * 8 if b_pad >= 128 else 8
     x_in = x.astype(jnp.bfloat16)
     if b_pad > tokens:
@@ -1078,7 +1095,7 @@ def fp8_lm_head_argmax_jax(
         out_specs=(v_spec, v_spec),
         scratch_shapes=[
             vmem((2, h, eff_tn), w8k.dtype),
-            vmem((8, 128) if use_vreg_carry else (bm_mxu, 512), jnp.float32),
+            vmem((8, 128), jnp.float32),
             vmem((b_pad, 128), jnp.float32),
             vmem((b_pad, 128), jnp.int32),
             vmem((128, 8), jnp.float32),
@@ -2391,7 +2408,8 @@ def _fp8_lm_head_gumbel_max_kernel(
     n_full_tiles = vp // tn
     has_tail_512 = (vp % tn) == 512
     n_m = b_pad // bm_mxu
-    bm_v = min(bm_mxu, 32)
+    bm_v = min(bm_mxu, 64)
+    pack_bm_v = min(bm_mxu, 32)
     n_v = bm_mxu // bm_v
     added_width = local_width - org_vocab_padded_count
 
@@ -2443,37 +2461,46 @@ def _fp8_lm_head_gumbel_max_kernel(
         def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn, state=None):
             _wait_w(slot, cols_w)
             c_tile = pl.multiple_of(tile_idx * tn, tn)
-            cur_subs = cols_w // 512
+            cur_sn = min(1024, cols_w)
+            cur_subs = cols_w // cur_sn
 
-            def _sub_body(isub, st):
+            def _run_s(st, c_sub, do_mask: bool):
                 cv, ci = st
-                c_sub = pl.multiple_of(isub * 512, 512)
-                c_base = c_tile + c_sub
-                s_vec = scale_ref[0:1, pl.ds(c_base, 512)]
+                is_z = isinstance(c_sub, int) and c_sub == 0
+                c_base = c_tile if is_z else (c_tile + c_sub)
+                s_vec = scale_ref[0:1, pl.ds(c_base, cur_sn)]
                 if logit_scale != 1.0:
                     s_vec = s_vec * jnp.float32(logit_scale)
-                log_512 = (
-                    jnp.dot(x_tile, w_buf[slot, :, pl.ds(c_sub, 512)], preferred_element_type=jnp.float32)
-                    * s_vec
-                )
-                for q in range(4):
+                w_sl = w_buf[slot, :, pl.ds(0, cur_sn)] if is_z else w_buf[slot, :, pl.ds(c_sub, cur_sn)]
+                log_s = jnp.dot(x_tile, w_sl, preferred_element_type=jnp.float32) * s_vec
+                for q in range(cur_sn // 128):
                     c_q = c_base + jnp.int32(q * 128) + lane_iota
-                    valid = _col_valid_mask(
-                        c_q, org_count=org_count, added_count=added_count,
-                        org_vocab_padded_count=org_vocab_padded_count,
-                    )
-                    score_q = log_512[:, pl.ds(q * 128, 128)] * inv_t + g_msk * _gumbel(row_salt, c_q)
-                    v_q = jnp.where(valid, score_q, -jnp.inf)
+                    score_q = log_s[:, pl.ds(q * 128, 128)] * inv_t + g_msk * _gumbel(row_salt, c_q)
+                    if do_mask:
+                        valid = _col_valid_mask(
+                            c_q, org_count=org_count, added_count=added_count,
+                            org_vocab_padded_count=org_vocab_padded_count,
+                        )
+                        v_q = jnp.where(valid, score_q, -jnp.inf)
+                    else:
+                        v_q = score_q
                     tk = v_q > cv
                     cv = jnp.where(tk, v_q, cv)
                     ci = jnp.where(tk, c_q, ci)
                 return cv, ci
 
-            next_state = (
-                _sub_body(jnp.int32(0), state)
-                if cur_subs == 1
-                else lax.fori_loop(0, cur_subs, _sub_body, state)
-            )
+            def _do_all(do_m: bool):
+                if cur_subs == 1:
+                    return _run_s(state, 0, do_m)
+                return lax.fori_loop(
+                    0,
+                    cur_subs,
+                    lambda isub, st: _run_s(st, pl.multiple_of(isub * cur_sn, cur_sn), do_m),
+                    state,
+                )
+
+            all_valid = (c_tile + jnp.int32(cols_w)) <= org_count
+            next_state = lax.cond(all_valid, lambda: _do_all(False), lambda: _do_all(True))
             _prefetch_next(tile_idx, slot, has_next_prefetch)
             return next_state
 
@@ -2504,36 +2531,38 @@ def _fp8_lm_head_gumbel_max_kernel(
         def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn, state=None):
             _wait_w(slot, cols_w)
             c_tile = pl.multiple_of(tile_idx * tn, tn)
-            cur_subs = cols_w // 512
+            cur_sn = min(1024, cols_w)
+            cur_subs = cols_w // cur_sn
 
-            def _sub_body(isub, _):
-                c_sub = pl.multiple_of(isub * 512, 512)
-                c_base = c_tile + c_sub
-                s_vec = scale_ref[0:1, pl.ds(c_base, 512)]
+            def _run_sub(c_sub, do_mask: bool):
+                is_z = isinstance(c_sub, int) and c_sub == 0
+                c_base = c_tile if is_z else (c_tile + c_sub)
+                s_vec = scale_ref[0:1, pl.ds(c_base, cur_sn)]
                 if logit_scale != 1.0:
                     s_vec = s_vec * jnp.float32(logit_scale)
-                c_qs = [c_base + jnp.int32(q * 128) + lane_iota for q in range(4)]
-                valids = [
-                    _col_valid_mask(
-                        cq, org_count=org_count, added_count=added_count,
-                        org_vocab_padded_count=org_vocab_padded_count,
-                    )
-                    for cq in c_qs
-                ]
+                n_q = cur_sn // 128
+                c_qs = [c_base + jnp.int32(q * 128) + lane_iota for q in range(n_q)]
+                valids = (
+                    [
+                        _col_valid_mask(
+                            cq, org_count=org_count, added_count=added_count,
+                            org_vocab_padded_count=org_vocab_padded_count,
+                        )
+                        for cq in c_qs
+                    ]
+                    if do_mask
+                    else None
+                )
+                w_sl = w_buf[slot, :, pl.ds(0, cur_sn)] if is_z else w_buf[slot, :, pl.ds(c_sub, cur_sn)]
 
                 def _m_step(im, _):
                     r_m = pl.multiple_of(im * bm_mxu, bm_mxu)
                     rs_m = pl.ds(r_m, bm_mxu)
-                    acc = jnp.dot(
-                        x_ref[rs_m, :],
-                        w_buf[slot, :, pl.ds(c_sub, 512)],
-                        preferred_element_type=jnp.float32,
+                    scaled = (
+                        jnp.dot(x_ref[rs_m, :], w_sl, preferred_element_type=jnp.float32) * s_vec
                     )
-                    tile_buf[...] = acc * s_vec
-
-                    def _v_step(iv, _):
-                        r_v = pl.multiple_of(iv * bm_v, bm_v)
-                        rs_local = pl.ds(r_v, bm_v)
+                    for iv in range(n_v):
+                        r_v = iv * bm_v
                         rs_glob = pl.ds(r_m + r_v, bm_v)
                         cur_v = best_val_buf[rs_glob, :]
                         cur_i = best_idx_buf[rs_glob, :]
@@ -2543,34 +2572,36 @@ def _fp8_lm_head_gumbel_max_kernel(
                             (r_m + r_v + row_sub_iota).astype(jnp.uint32)
                             * jnp.uint32(0xBF58476D)
                         ) ^ seed_row
-                        for q in range(4):
+                        for q in range(n_q):
                             c_q = c_qs[q]
-                            raw_l = tile_buf[rs_local, pl.ds(q * 128, 128)]
+                            raw_l = scaled[r_v : r_v + bm_v, q * 128 : (q + 1) * 128]
                             score_q = raw_l * inv_t + g_msk * _gumbel(row_salt, c_q)
-                            v_q = jnp.where(valids[q], score_q, -jnp.inf)
+                            v_q = jnp.where(valids[q], score_q, -jnp.inf) if do_mask else score_q
                             better = v_q > cur_v
                             cur_v = jnp.where(better, v_q, cur_v)
                             cur_i = jnp.where(better, c_q, cur_i)
                         best_val_buf[rs_glob, :] = cur_v
                         best_idx_buf[rs_glob, :] = cur_i
-                        return jnp.int32(0)
-
-                    if n_v == 1:
-                        _v_step(jnp.int32(0), jnp.int32(0))
-                    else:
-                        lax.fori_loop(0, n_v, _v_step, jnp.int32(0))
                     return jnp.int32(0)
 
                 if n_m == 1:
                     _m_step(jnp.int32(0), jnp.int32(0))
                 else:
                     lax.fori_loop(0, n_m, _m_step, jnp.int32(0))
-                return jnp.int32(0)
 
-            if cur_subs == 1:
-                _sub_body(jnp.int32(0), jnp.int32(0))
-            else:
-                lax.fori_loop(0, cur_subs, _sub_body, jnp.int32(0))
+            def _do_all(do_m: bool):
+                if cur_subs == 1:
+                    _run_sub(0, do_m)
+                else:
+                    def _sb(isub, _):
+                        _run_sub(pl.multiple_of(isub * cur_sn, cur_sn), do_m)
+                        return jnp.int32(0)
+
+                    lax.fori_loop(0, cur_subs, _sb, jnp.int32(0))
+                return None
+
+            all_valid = (c_tile + jnp.int32(cols_w)) <= org_count
+            lax.cond(all_valid, lambda: _do_all(False), lambda: _do_all(True))
             _prefetch_next(tile_idx, slot, has_next_prefetch)
             return None
 
@@ -2598,7 +2629,7 @@ def _fp8_lm_head_gumbel_max_kernel(
         me=me,
         world_size=world_size,
         b_pad=b_pad,
-        bm_v=bm_v,
+        bm_v=pack_bm_v,
         local_width=local_width,
         org_vocab_size=org_vocab_size,
         global_vocab_size=global_vocab_size,
@@ -2637,9 +2668,9 @@ def fp8_lm_head_gumbel_max_jax(
         raise ValueError(f"Unsupported world_size={world_size}")
 
     b_pad = _pad_batch_pow2(tokens)
-    bm_mxu = min(b_pad, 128)
-    eff_tn = _choose_eff_tn_with_tail512(vp, tn, allow_tail512=(b_pad < 256))
-    use_vreg_carry = (bm_mxu == 64 and b_pad == bm_mxu)
+    bm_mxu = 256 if b_pad == 256 else min(b_pad, 128)
+    eff_tn = _choose_eff_tn_with_tail512(vp, tn, allow_tail512=True)
+    use_vreg_carry = (bm_mxu <= 64 and b_pad == bm_mxu)
     pack_rows = (b_pad // 128) * 8 if b_pad >= 128 else 8
     x_in = x.astype(jnp.bfloat16)
     t_col = temperatures.reshape(tokens, 1).astype(jnp.float32)
@@ -2681,7 +2712,7 @@ def fp8_lm_head_gumbel_max_jax(
         out_specs=(v_spec, v_spec),
         scratch_shapes=[
             vmem((2, h, eff_tn), w8k.dtype),
-            vmem((8, 128) if use_vreg_carry else (bm_mxu, 512), jnp.float32),
+            vmem((8, 128), jnp.float32),
             vmem((b_pad, 128), jnp.float32),
             vmem((b_pad, 128), jnp.int32),
             vmem((128, 8), jnp.float32),

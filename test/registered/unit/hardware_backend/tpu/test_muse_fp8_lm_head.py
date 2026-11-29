@@ -315,7 +315,7 @@ class TestMuseFp8LmHead(unittest.TestCase):
             mesh = Mesh(np.array(all_devs[:tp]), ("model",))
             v_loc = 202048 // tp
             vp = -(-v_loc // 512) * 512 if tp == 16 else -(-v_loc // 1024) * 1024
-            for b in (1, 16, 32, 64, 128, 256):
+            for b in (1, 16, 32, 64, 128, 256, 384):
                 with self.subTest(tp=tp, b=b):
                     xs = jax.ShapeDtypeStruct((b, 8192), jnp.bfloat16)
                     ws = jax.ShapeDtypeStruct((8192, vp * tp), jnp.float8_e4m3fn)
@@ -324,22 +324,7 @@ class TestMuseFp8LmHead(unittest.TestCase):
                     sds = jax.ShapeDtypeStruct((1, 128), jnp.float32)
                     ls = jax.ShapeDtypeStruct((b, v_loc * tp), jnp.float32)
                     with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
-                        for fn, args, out_shapes in [
-                            (
-                                jax.jit(
-                                    jax.shard_map(
-                                        lambda x, w, s: fp8_lm_head_zsp_jax(
-                                            x, w, s, logit_scale=0.1767767, tn=512
-                                        ),
-                                        mesh=mesh,
-                                        in_specs=(P(), P(None, "model"), P(None, "model")),
-                                        out_specs=P(None, "model"),
-                                        check_vma=False,
-                                    )
-                                ),
-                                (xs, ws, ss),
-                                ((b, vp * tp),),
-                            ),
+                        export_cases = [
                             (
                                 jax.jit(
                                     jax.shard_map(
@@ -390,53 +375,72 @@ class TestMuseFp8LmHead(unittest.TestCase):
                                 (xs, ws, ss, ts, sds),
                                 ((b, 1), (b, 1)),
                             ),
-                            (
-                                jax.jit(
-                                    jax.shard_map(
-                                        lambda x, w, s: fp8_lm_head_fused_topk64_jax(
-                                            x,
-                                            w,
-                                            s,
-                                            world_size=tp,
-                                            local_width=v_loc,
-                                            org_vocab_size=202048,
-                                            global_vocab_size=202048,
-                                            org_vocab_padded_count=v_loc,
-                                            k=64,
-                                            logit_scale=0.1767767,
-                                            tn=1024,
-                                        ),
-                                        mesh=mesh,
-                                        in_specs=(P(), P(None, "model"), P(None, "model")),
-                                        out_specs=(P(), P()),
-                                        check_vma=False,
-                                    )
+                        ]
+                        if b <= 256:
+                            export_cases.extend([
+                                (
+                                    jax.jit(
+                                        jax.shard_map(
+                                            lambda x, w, s: fp8_lm_head_zsp_jax(
+                                                x, w, s, logit_scale=0.1767767, tn=512
+                                            ),
+                                            mesh=mesh,
+                                            in_specs=(P(), P(None, "model"), P(None, "model")),
+                                            out_specs=P(None, "model"),
+                                            check_vma=False,
+                                        )
+                                    ),
+                                    (xs, ws, ss),
+                                    ((b, vp * tp),),
                                 ),
-                                (xs, ws, ss),
-                                ((b, 64), (b, 64)),
-                            ),
-                            (
-                                jax.jit(
-                                    jax.shard_map(
-                                        lambda l: distributed_topk_vmem_ag_jax(
-                                            l,
-                                            world_size=tp,
-                                            local_width=v_loc,
-                                            org_vocab_size=202048,
-                                            global_vocab_size=202048,
-                                            org_vocab_padded_count=v_loc,
-                                            k=64,
-                                        ),
-                                        mesh=mesh,
-                                        in_specs=(P(None, "model"),),
-                                        out_specs=(P(), P()),
-                                        check_vma=False,
-                                    )
+                                (
+                                    jax.jit(
+                                        jax.shard_map(
+                                            lambda x, w, s: fp8_lm_head_fused_topk64_jax(
+                                                x,
+                                                w,
+                                                s,
+                                                world_size=tp,
+                                                local_width=v_loc,
+                                                org_vocab_size=202048,
+                                                global_vocab_size=202048,
+                                                org_vocab_padded_count=v_loc,
+                                                k=64,
+                                                logit_scale=0.1767767,
+                                                tn=1024,
+                                            ),
+                                            mesh=mesh,
+                                            in_specs=(P(), P(None, "model"), P(None, "model")),
+                                            out_specs=(P(), P()),
+                                            check_vma=False,
+                                        )
+                                    ),
+                                    (xs, ws, ss),
+                                    ((b, 64), (b, 64)),
                                 ),
-                                (ls,),
-                                ((b, 64), (b, 64)),
-                            ),
-                        ]:
+                                (
+                                    jax.jit(
+                                        jax.shard_map(
+                                            lambda l: distributed_topk_vmem_ag_jax(
+                                                l,
+                                                world_size=tp,
+                                                local_width=v_loc,
+                                                org_vocab_size=202048,
+                                                global_vocab_size=202048,
+                                                org_vocab_padded_count=v_loc,
+                                                k=64,
+                                            ),
+                                            mesh=mesh,
+                                            in_specs=(P(None, "model"),),
+                                            out_specs=(P(), P()),
+                                            check_vma=False,
+                                        )
+                                    ),
+                                    (ls,),
+                                    ((b, 64), (b, 64)),
+                                ),
+                            ])
+                        for fn, args, out_shapes in export_cases:
                             exp = jax.export.export(fn, platforms=("tpu",))(*args)
                             self.assertEqual(
                                 tuple(a.shape for a in exp.out_avals), out_shapes
@@ -471,11 +475,12 @@ class TestMuseFp8LmHead(unittest.TestCase):
             jnp.asarray(rng.uniform(0.1, 0.9, (1, 128)).astype(np.float32)), NamedSharding(mesh, P())
         )
 
-        # Verify InterpretParams on_wait + detect_races + tail512 (B=16 tb_seq & B=64 use_vreg_carry).
+        # Verify InterpretParams on_wait + detect_races + tail512 across both
+        # use_vreg_carry (B<=64) and direct no-tilebuf bm_mxu=128/256 (B>=128), plus added_vocab.
         orig_pallas_call = pl.pallas_call
         try:
             pl.pallas_call = functools.partial(orig_pallas_call, interpret=ip_on_wait)
-            for b in (16, 64):
+            for b in (16, 32, 64, 128, 256):
                 x_np = rng.normal(0.0, 0.5, (b, h)).astype(np.float32)
                 x_j = jax.device_put(jnp.asarray(x_np, dtype=jnp.bfloat16), NamedSharding(mesh, P()))
 
@@ -547,6 +552,46 @@ class TestMuseFp8LmHead(unittest.TestCase):
                 )(x_j, w_f8, sc_j, t_pos, seed_j)
                 np.testing.assert_array_equal(np.asarray(gi_1024), np.asarray(gi_512))
                 np.testing.assert_array_equal(np.asarray(gv_1024), np.asarray(gv_512))
+
+            # Verify non-zero added_vocab + org_vocab padding gap (exercises all_valid=False path).
+            org_pad, added_w = 2560, 640  # local_width = 3200
+            v_org_gap = tp * org_pad - 137
+            v_glob_gap = v_org_gap + tp * added_w - 53
+            x_gap = jax.device_put(
+                jnp.asarray(rng.normal(0.0, 0.5, (128, h)), dtype=jnp.bfloat16),
+                NamedSharding(mesh, P()),
+            )
+            av_g, ai_g = jax.jit(
+                jax.shard_map(
+                    lambda x_, w_, s_: lmh.fp8_lm_head_argmax_jax(
+                        x_, w_, s_, world_size=tp, local_width=v_loc,
+                        org_vocab_size=v_org_gap, global_vocab_size=v_glob_gap,
+                        org_vocab_padded_count=org_pad, logit_scale=0.5, tn=1024,
+                    ),
+                    mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model")),
+                    out_specs=(P(), P()), check_vma=False,
+                )
+            )(x_gap, w_f8, sc_j)
+            x_bf_g = np.asarray(x_gap.astype(jnp.float32))
+            w_f32_g = np.asarray(w_f8.astype(jnp.float32))
+            logits_g = (x_bf_g @ w_f32_g) * sc_np * 0.5
+            valid_g = np.zeros(tp * vp, dtype=bool)
+            gid_map = np.full(tp * vp, -1, dtype=np.int32)
+            for r in range(tp):
+                oc = max(0, min(org_pad, v_org_gap - r * org_pad))
+                ac = max(0, min(added_w, v_glob_gap - (v_org_gap + r * added_w)))
+                valid_g[r * vp : r * vp + oc] = True
+                gid_map[r * vp : r * vp + oc] = r * org_pad + np.arange(oc, dtype=np.int32)
+                valid_g[r * vp + org_pad : r * vp + org_pad + ac] = True
+                gid_map[r * vp + org_pad : r * vp + org_pad + ac] = (
+                    v_org_gap + r * added_w + np.arange(ac, dtype=np.int32)
+                )
+            logits_g[:, ~valid_g] = -np.inf
+            ref_pos_g = np.argmax(logits_g, axis=1)
+            np.testing.assert_array_equal(np.asarray(ai_g).reshape(-1), gid_map[ref_pos_g])
+            np.testing.assert_allclose(
+                np.asarray(av_g).reshape(-1), logits_g[np.arange(128), ref_pos_g], rtol=1e-5, atol=1e-5
+            )
         finally:
             pl.pallas_call = orig_pallas_call
 
