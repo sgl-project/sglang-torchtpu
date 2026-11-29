@@ -291,3 +291,180 @@ def single_token_moe(
         w2_scale,
     )
     return out[:1, :hidden_size]
+
+
+# Few-token variant (speculative verify windows): the decode MoE is bound by
+# pushing each hit expert's weights through the MXU, not by its row count, so
+# one step per distinct hit expert runs every row and weights each token's
+# output by that token's routing weight (0 when it did not pick the expert).
+FEW_TOKENS_MAX = 64
+
+
+def _few_kernel(
+    ids_flat_ref,
+    x_ref,
+    ids_ref,
+    w_ref,
+    w13_hbm,
+    s13_hbm,
+    w2_hbm,
+    s2_hbm,
+    o_ref,
+    acc_ref,
+    seen_ref,
+    uniq_ref,
+    num_uniq_ref,
+    step_ref,
+    *,
+    slots: int,
+    num_experts: int,
+    k_dim: int,
+    h_out: int,
+    num_tiles: int,
+    tn: int,
+    act: str,
+):
+    from sglang_tpu.moe.pallas.gmm_v2 import apply_act_fn
+
+    def clear(e, carry):
+        seen_ref[e] = 0
+        return carry
+
+    lax.fori_loop(0, num_experts, clear, 0)
+    num_uniq_ref[0] = 0
+
+    def compact(s, carry):
+        # ids are already local; other ranks' experts and -1 padding fall outside.
+        e = ids_flat_ref[s]
+
+        @pl.when((e >= 0) & (e < num_experts))
+        def _():
+            @pl.when(seen_ref[e] == 0)
+            def _():
+                seen_ref[e] = 1
+                c = num_uniq_ref[0]
+                uniq_ref[c] = e
+                num_uniq_ref[0] = c + 1
+
+        return carry
+
+    lax.fori_loop(0, slots, compact, 0)
+    acc_ref[...] = jnp.zeros_like(acc_ref)
+    step_ref[0] = 0
+    x = x_ref[...]
+    ids = ids_ref[...]
+    wts = w_ref[...]
+
+    def body(w1_gate, w1_up, s1_gate, s1_up, w2, s2):
+        step = step_ref[0]
+        step_ref[0] = step + 1
+        e = uniq_ref[step // num_tiles]
+        # [T, 1]: each token's routing weight for expert e (0 if not picked).
+        wt = jnp.sum(jnp.where(ids == e, wts, 0.0), axis=1, keepdims=True)
+        gate = jnp.dot(
+            x, _dequant(w1_gate, s1_gate, k_dim), preferred_element_type=jnp.float32
+        )
+        up = jnp.dot(
+            x, _dequant(w1_up, s1_up, k_dim), preferred_element_type=jnp.float32
+        )
+        h = apply_act_fn(jnp.concatenate([gate, up], axis=-1), tn, act)
+        y = jnp.dot(
+            h.astype(jnp.bfloat16),
+            _dequant(w2, s2, tn),
+            preferred_element_type=jnp.float32,
+        )
+        acc_ref[...] += wt * y
+
+    hit = lambda i: uniq_ref[i]
+    pltpu.emit_pipeline(
+        body,
+        grid=(num_uniq_ref[0], num_tiles),
+        in_specs=[
+            pl.BlockSpec((1, k_dim // 2, tn), lambda i, j: (hit(i), 0, j)),
+            pl.BlockSpec((1, k_dim // 2, tn), lambda i, j: (hit(i), 0, j + num_tiles)),
+            pl.BlockSpec((1, k_dim // 32, 1, tn), lambda i, j: (hit(i), 0, 0, j)),
+            pl.BlockSpec(
+                (1, k_dim // 32, 1, tn), lambda i, j: (hit(i), 0, 0, j + num_tiles)
+            ),
+            pl.BlockSpec((1, tn // 2, h_out), lambda i, j: (hit(i), j, 0)),
+            pl.BlockSpec((1, tn // 32, 1, h_out), lambda i, j: (hit(i), j, 0, 0)),
+        ],
+        out_specs=[],
+    )(w13_hbm, w13_hbm, s13_hbm, s13_hbm, w2_hbm, s2_hbm)
+    o_ref[...] = acc_ref[...].astype(o_ref.dtype)
+
+
+def few_token_moe(
+    hidden_states,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    topk_ids,
+    topk_weights,
+    *,
+    offset: int | jax.Array,
+    act: str,
+    hidden_size: int,
+):
+    """hidden_states [T, K] with 1 < T <= FEW_TOKENS_MAX; topk_ids /
+    topk_weights [T, k] with global ids. Streams each distinct local hit
+    expert's weights once for all T rows. Returns the weighted sum over the
+    local hits, [T, hidden_size]; like single_token_moe, experts accumulate in
+    f32 and round once, so it differs from the gmm_v2 combine by bf16 rounding."""
+    tokens = hidden_states.shape[0]
+    num_experts = w1.shape[0]
+    k_dim = w1.shape[1] * 2
+    n = w1.shape[2] // 2
+    h_out = w2.shape[2]
+    k = topk_ids.shape[1]
+    tn = _tile_n(k_dim, n, h_out, jnp.dtype(w1_scale.dtype).itemsize)
+    rows = -(-tokens // 16) * 16
+    x = jnp.pad(hidden_states, ((0, rows - tokens), (0, 0)))
+    local_ids = topk_ids.astype(jnp.int32) - jnp.asarray(
+        offset, dtype=jnp.int32
+    ).reshape(())
+    # Padded rows pick no expert (-1) and weigh 0.
+    ids = jnp.pad(local_ids, ((0, rows - tokens), (0, 0)), constant_values=-1)
+    wts = jnp.pad(topk_weights.astype(jnp.float32), ((0, rows - tokens), (0, 0)))
+    slots = tokens * k
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    out = pl.pallas_call(
+        functools.partial(
+            _few_kernel,
+            slots=slots,
+            num_experts=num_experts,
+            k_dim=k_dim,
+            h_out=h_out,
+            num_tiles=n // tn,
+            tn=tn,
+            act=act,
+        ),
+        out_shape=jax.ShapeDtypeStruct((rows, h_out), hidden_states.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(),
+            in_specs=[vmem, vmem, vmem] + [hbm] * 4,
+            out_specs=vmem,
+            scratch_shapes=[
+                pltpu.VMEM((rows, h_out), jnp.float32),
+                pltpu.SMEM((num_experts,), jnp.int32),
+                pltpu.SMEM((min(slots, num_experts),), jnp.int32),
+                pltpu.SMEM((1,), jnp.int32),
+                pltpu.SMEM((1,), jnp.int32),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=scoped_limit(
+                _VMEM_LIMIT,
+                _vmem_bytes(k_dim, tn, h_out, jnp.dtype(w1_scale.dtype).itemsize)
+                + _VMEM_HEADROOM
+                + 3 * rows * h_out * 4,
+                ratio=1.0,
+                margin=2 * 1024 * 1024,
+            )
+        ),
+        name=f"few_token_moe_t{rows}_e{num_experts}_n{n}",
+    )(local_ids[:tokens].reshape(slots), x, ids, wts, w1, w1_scale, w2, w2_scale)
+    return out[:tokens, :hidden_size]
