@@ -3233,7 +3233,10 @@ def test_w16_b2_bm256_hbm_and_kd_smid4_interpret_and_aot() -> None:
                         ).lower(lowering_platforms=("tpu",))
                         hlo_d = low_d.as_text("stablehlo")
                         if qbs_aot == 4096:
-                            assert "_sm4" in hlo_d and "_p256_" in hlo_d
+                            if ob_dt == jnp.bfloat16:
+                                assert "_sm4" in hlo_d and "_p256_" in hlo_d
+                            else:
+                                assert "pallas_d_combine_unpool_4slab_t128" in hlo_d
                         comp_d = low_d.compile()
                         imem_d = getattr(comp_d.memory_analysis(), "generated_code_size_in_bytes", -1)
                         assert 0 < imem_d <= 3_385_344, f"{topo_name} q={qbs_aot} d imem={imem_d}"
@@ -5878,5 +5881,299 @@ def test_w34_kernel_d_bf16_acc_unpack_m128_and_tiled_out_1x() -> None:
                     assert 0 < imem_g <= cap, (
                         f"w34 gmm_v2 {topo_name} M={m_tok} imem={imem_g} > {cap}"
                     )
+        finally:
+            jax.clear_caches()
+
+
+def test_w35_kernel_d_4slab_qbs4096_and_gmm_stg8() -> None:
+    """Verify Wave-24 w35 kernel_d qbs=4096 _d_4slab_kernel routing (0-ULP + guards) & gmm_v2 stg8 AOT/guards."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.moe.pallas.fused_rs_muse.gmm_fused_rs_nodedup import (
+        fused_rs_smem_rows,
+        gmm_v2_fused_rs,
+    )
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import kernel_d
+
+    eager_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    rng = np.random.default_rng(20261135)
+    real_pc = pl.pallas_call
+
+    with (
+        patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        tpu_info_for_cpu_export(),
+        jax.default_device(jax.devices("cpu")[0]),
+    ):
+        try:
+            kd_env = {
+                "SGLANG_TPU_MUSE_KERNEL_D_OPT": "7",
+                "SGLANG_TPU_MUSE_KERNEL_D_T128_FAST": "1",
+                "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "4096",
+                "SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE": "1",
+                "SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP": "1",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+                "SGLANG_TPU_MUSE_KERNEL_D_ZERO_SPILL": "0",
+            }
+            wunp = jnp.asarray(
+                (rng.standard_normal((4096, 8192)) * 0.15).astype(np.float32),
+                jnp.float8_e4m3fn,
+            )
+            v_sc = jnp.asarray(rng.uniform(0.5, 1.5, (8192,)).astype(np.float32))
+            v_nw = jnp.asarray(rng.uniform(-0.2, 0.5, (8192,)).astype(np.float32))
+            v_a = jnp.asarray(rng.uniform(0.8, 1.2, (8192,)).astype(np.float32))
+            v_b = jnp.asarray(rng.uniform(0.4, 0.8, (8192,)).astype(np.float32))
+
+            seen_kd_names: list[str] = []
+
+            def _eager_spy_kd(*args, **kwargs):
+                seen_kd_names.append(str(kwargs.get("name", "")))
+                kwargs["interpret"] = eager_interp
+                return real_pc(*args, **kwargs)
+
+            # 1. cs=512 full & cs=1024 partial_rows=512 + stream_out aliasing:
+            #    must route to _d_4slab_kernel and match zero_spill=True bit-identically (0-ULP).
+            cs = 512
+            o3d_f8 = jnp.asarray(
+                (rng.standard_normal((cs * 8, 32, 128)) * 0.25).astype(np.float32),
+                jnp.float8_e4m3fn,
+            )
+            invp = jnp.asarray(np.arange(cs * 8, dtype=np.int32).reshape(cs, 8))
+            tw = jnp.full((cs, 8), 0.125, jnp.bfloat16)
+            smid = jnp.asarray((rng.standard_normal((cs, 8192)) * 0.3).astype(np.float32))
+
+            with patch.object(pl, "pallas_call", _eager_spy_kd), patch.dict(os.environ, kd_env):
+                seen_kd_names.clear()
+                got_ns, got_ni = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                    o3d_f8, invp, tw, smid, wunp, v_sc, v_nw, v_a, v_b, v_nw,
+                    emit_static_fp8_attn_in=True,
+                )
+                assert seen_kd_names and "pallas_d_combine_unpool_4slab_t128" in seen_kd_names[-1]
+
+                seen_kd_names.clear()
+                ref_ns, ref_ni = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                    o3d_f8, invp, tw, smid, wunp, v_sc, v_nw, v_a, v_b, v_nw,
+                    zero_spill=True, emit_static_fp8_attn_in=True,
+                )
+                assert seen_kd_names and "pallas_d_combine_4slab_v3_t128" in seen_kd_names[-1]
+
+            assert np.array_equal(np.asarray(got_ns), np.asarray(ref_ns))
+            assert np.array_equal(
+                np.asarray(got_ni.astype(jnp.float32)),
+                np.asarray(ref_ni.astype(jnp.float32)),
+            )
+
+            # Partial rows (num_rows=512 with stream_out alias on cs=1024) routes to _d_4slab_kernel & matches!
+            o3d_1k = jnp.concatenate([o3d_f8, o3d_f8], axis=0)
+            invp_1k = jnp.asarray(np.arange(1024 * 8, dtype=np.int32).reshape(1024, 8))
+            tw_1k = jnp.full((1024, 8), 0.125, jnp.bfloat16)
+            smid_1k = jnp.concatenate([smid, smid], axis=0)
+            s_init = jnp.zeros((1024, 8192), jnp.float32)
+            with patch.object(pl, "pallas_call", _eager_spy_kd), patch.dict(os.environ, kd_env):
+                seen_kd_names.clear()
+                p_ns, p_ni = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                    o3d_1k, invp_1k, tw_1k, smid_1k, wunp, v_sc, v_nw, v_a, v_b, v_nw,
+                    row_start=512, num_rows=512, stream_out=s_init,
+                    emit_static_fp8_attn_in=True,
+                )
+                assert seen_kd_names and "pallas_d_combine_unpool_4slab_t128" in seen_kd_names[-1]
+            assert np.array_equal(np.asarray(p_ns[512:]), np.asarray(ref_ns))
+            assert np.array_equal(
+                np.asarray(p_ni.astype(jnp.float32)),
+                np.asarray(ref_ni.astype(jnp.float32)),
+            )
+
+            # 2. Safety guards: cs=256, partial num_rows=256, and bf16 out_buf_3d (VMEM guard)
+            #    must stay on _d_4slab_zs_kernel (`pallas_d_combine_4slab_v3_t128`).
+            def _trace_kd_name(o3d_in, invp_in, tw_in, smid_in, **kw) -> str:
+                names: list[str] = []
+
+                def _spy(*a, **k):
+                    names.append(str(k.get("name", "")))
+                    return real_pc(*a, **k)
+
+                with patch.object(pl, "pallas_call", _spy), patch.dict(os.environ, kd_env):
+                    jax.jit(
+                        lambda a, b, c, d, e, f, g, h, i, j: (
+                            kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                                a, b, c, d, e, f, g, h, i, j,
+                                emit_static_fp8_attn_in=True, **kw,
+                            )
+                        )
+                    ).trace(
+                        jax.ShapeDtypeStruct(o3d_in.shape, o3d_in.dtype),
+                        jax.ShapeDtypeStruct(invp_in.shape, invp_in.dtype),
+                        jax.ShapeDtypeStruct(tw_in.shape, tw_in.dtype),
+                        jax.ShapeDtypeStruct(smid_in.shape, smid_in.dtype),
+                        jax.ShapeDtypeStruct(wunp.shape, wunp.dtype),
+                        jax.ShapeDtypeStruct(v_sc.shape, v_sc.dtype),
+                        jax.ShapeDtypeStruct(v_nw.shape, v_nw.dtype),
+                        jax.ShapeDtypeStruct(v_a.shape, v_a.dtype),
+                        jax.ShapeDtypeStruct(v_b.shape, v_b.dtype),
+                        jax.ShapeDtypeStruct(v_nw.shape, v_nw.dtype),
+                    )
+                return names[-1]
+
+            assert "pallas_d_combine_4slab_v3_t128" in _trace_kd_name(
+                o3d_f8[: 256 * 8], invp[:256], tw[:256], smid[:256]
+            )
+            assert "pallas_d_combine_4slab_v3_t128" in _trace_kd_name(
+                o3d_f8, invp, tw, smid, row_start=0, num_rows=256
+            )
+            assert "pallas_d_combine_4slab_v3_t128" in _trace_kd_name(
+                o3d_f8.astype(jnp.bfloat16), invp, tw, smid
+            )
+
+            # 3. kernel_d TPU7x AOT compile for live cs=1536 qbs=4096.
+            with patch.dict(os.environ, kd_env):
+                topo_d = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+                shd_d = jax.sharding.SingleDeviceSharding(topo_d.devices[0])
+                sd = jax.ShapeDtypeStruct
+                low_kd = (
+                    jax.jit(
+                        lambda a, b, c, d, e, f, g, h, i, j: (
+                            kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                                a, b, c, d, e, f, g, h, i, j, emit_static_fp8_attn_in=True
+                            )
+                        )
+                    )
+                    .trace(
+                        sd((1536 * 8, 32, 128), jnp.float8_e4m3fn, sharding=shd_d),
+                        sd((1536, 8), jnp.int32, sharding=shd_d),
+                        sd((1536, 8), jnp.bfloat16, sharding=shd_d),
+                        sd((1536, 8192), jnp.float32, sharding=shd_d),
+                        sd((4096, 8192), jnp.float8_e4m3fn, sharding=shd_d),
+                        sd((8192,), jnp.float32, sharding=shd_d),
+                        sd((8192,), jnp.float32, sharding=shd_d),
+                        sd((8192,), jnp.float32, sharding=shd_d),
+                        sd((8192,), jnp.float32, sharding=shd_d),
+                        sd((8192,), jnp.float32, sharding=shd_d),
+                    )
+                    .lower()
+                )
+                assert "pallas_d_combine_unpool_4slab_t128" in low_kd.as_text("stablehlo")
+                imem_kd = int(
+                    getattr(low_kd.compile().memory_analysis(), "generated_code_size_in_bytes", -1)
+                )
+                assert 0 < imem_kd <= 1_960_000, f"w35 kernel_d cs=1536 imem={imem_kd}"
+
+            # 4. gmm_v2_fused_rs stg8 AOT + VMEM/IMEM check (2x2x1 M=32K/65K, 2x2x2 M=32K)
+            #    and fallback to 4 slots when PREFILL_STATIC_FP8_RS=0.0.
+            env_gmm_w35 = {
+                "SGLANG_TPU_MUSE_KERNEL_FLATTEN_BS_META": "1",
+                "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+                "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "3",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N": "256",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": "8",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_W4A8_K_CHAIN": "0",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_W2_FP8_CACHE": "1",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_EXPERT_OUTER_FP8": "0",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU": "1",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_GATHER_2AHEAD": "6",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS": "4",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": "2",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_INTERLEAVE_RS": "12",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_WEIGHT_LOOKAHEAD": "2",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES": "",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_PACK_U16_LHS": "-1",
+                "SGLANG_TPU_MUSE_KERNEL_COMPACT_FP4_QBLOCK": "512",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_SMEM_WINDOW_ROWS": "0",
+            }
+            for topo_name, ep_sz, e_loc, m_tok, cap, sfp8_rs, exp_stg in (
+                ("tpu7x=2x2x1", 8, 36, 32_768, 3_250_000, "6.0", 8),
+                ("tpu7x=2x2x1", 8, 36, 65_536, 3_280_000, "6.0", 8),
+                ("tpu7x=2x2x2", 16, 22, 32_768, 3_385_344, "6.0", 8),
+                ("tpu7x=2x2x1", 8, 36, 32_768, 3_385_344, "0.0", 4),
+            ):
+                jax.clear_caches()
+                topo_g = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+                mesh_g = Mesh(np.array(topo_g.devices), ("model",))
+                e_glob = ep_sz * e_loc
+                num_tok = m_tok // 8
+                smem_rows = fused_rs_smem_rows(m_tok, ep_sz, False)
+                n_sl = e_loc + (smem_rows + 255) // 256
+                sh_gr = NamedSharding(mesh_g, P())
+                sh_gm = NamedSharding(mesh_g, P("model"))
+                sd = jax.ShapeDtypeStruct
+                seen_stg_slots: list[int] = []
+
+                def _spy_stg(*args, **kwargs):
+                    gs_sp = kwargs.get("grid_spec")
+                    ss = getattr(gs_sp, "scratch_shapes", None) or kwargs.get("scratch_shapes")
+                    if ss is not None and len(ss) > 6 and hasattr(ss[6], "shape"):
+                        seen_stg_slots.append(int(ss[6].shape[0]))
+                    return real_pc(*args, **kwargs)
+
+                with (
+                    patch.dict(
+                        os.environ,
+                        {**env_gmm_w35, "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": sfp8_rs},
+                    ),
+                    patch.object(pl, "pallas_call", _spy_stg),
+                ):
+                    low_g = (
+                        jax.jit(
+                            jax.shard_map(
+                                lambda h, w1, w1s, w2, w2s, w1gs, w2gs, gs_v, li, g_st, go, mn, pnw_v: (
+                                    gmm_v2_fused_rs(
+                                        h, w1, w2, gs_v, li, li,
+                                        w1_scale=w1s, w2_scale=w2s,
+                                        w1_global_scale=w1gs, w2_global_scale=w2gs,
+                                        act_fn="silu", group_offset=go, group_start=g_st,
+                                        output_size=num_tok,
+                                        topk_indices=jnp.zeros((1,), jnp.int32),
+                                        ep_size=ep_sz, ep_axis_name="model",
+                                        max_num_gm=mn[0], caller_tile_m=None, top_k=8,
+                                        post_expert_norm_weight=pnw_v, block_scatter=True,
+                                    )
+                                ),
+                                mesh=mesh_g,
+                                in_specs=(
+                                    P(), P("model"), P("model"), P("model"), P("model"),
+                                    P("model"), P("model"), P(), P(), P(), P("model"), P(), P(),
+                                ),
+                                out_specs=P("model", None, None),
+                                check_vma=False,
+                            )
+                        )
+                        .trace(
+                            sd((num_tok, 32, 128), jnp.float8_e4m3fn, sharding=sh_gr),
+                            sd((e_glob, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_gm),
+                            sd((e_glob, 8, 8192), jnp.bfloat16, sharding=sh_gm),
+                            sd((e_glob, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_gm),
+                            sd((e_glob, 8, 4096), jnp.bfloat16, sharding=sh_gm),
+                            sd((e_glob, 2), jnp.float32, sharding=sh_gm),
+                            sd((e_glob,), jnp.float32, sharding=sh_gm),
+                            sd((e_glob,), jnp.int32, sharding=sh_gr),
+                            sd((m_tok,), jnp.int32, sharding=sh_gr),
+                            sd((4 + 2 * n_sl,), jnp.int32, sharding=sh_gr),
+                            sd((ep_sz,), jnp.int32, sharding=sh_gm),
+                            sd((1,), jnp.int32, sharding=sh_gr),
+                            sd((4096,), jnp.bfloat16, sharding=sh_gr),
+                        )
+                        .lower()
+                    )
+                assert seen_stg_slots == [exp_stg], (
+                    f"Expected stg_slots=[{exp_stg}] for sfp8_rs={sfp8_rs}, got {seen_stg_slots}"
+                )
+                imem_g = int(
+                    getattr(low_g.compile().memory_analysis(), "generated_code_size_in_bytes", -1)
+                )
+                assert 0 < imem_g <= cap, (
+                    f"w35 gmm_v2 {topo_name} M={m_tok} sfp8_rs={sfp8_rs} imem={imem_g} > {cap}"
+                )
         finally:
             jax.clear_caches()

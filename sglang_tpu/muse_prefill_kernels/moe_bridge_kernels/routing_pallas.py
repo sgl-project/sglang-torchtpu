@@ -68,12 +68,8 @@ def pallas_local_inv_perm_and_counts(
     global_2d = global_topk_ids.astype(jnp.int32).reshape(
         ep_size * g_rows_per_chip, LANE
     )
-    meta_sp = jnp.stack(
-        [
-            go_val.reshape(-1)[0].astype(jnp.int32),
-            my_id.reshape(-1)[0].astype(jnp.int32),
-        ]
-    )
+    go_sp = go_val.reshape(-1)[0:1].astype(jnp.int32)
+    me_sp = my_id.reshape(-1)[0:1].astype(jnp.int32)
     hdr_len = 2 + ep_size + num_local_experts * ep_size
     hdr_strips = (hdr_len + LANE - 1) // LANE
     hdr_pad_len = hdr_strips * LANE
@@ -81,7 +77,8 @@ def pallas_local_inv_perm_and_counts(
     gs_pad_len = gs_strips * LANE
 
     def _kernel(
-        meta_ref,
+        go_ref,
+        me_ref,
         local_pad_ref,
         global_ref,
         inv_pad_out_ref,
@@ -90,8 +87,8 @@ def pallas_local_inv_perm_and_counts(
         oh_vmem_ref,
         blk_sum_vmem_ref,
     ):
-        go = meta_ref[0]
-        me = meta_ref[1]
+        go = go_ref[0]
+        me = me_ref[0]
         lane_128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 1)
         row_128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 0)
         l_128 = (row_128 > lane_128).astype(jnp.bfloat16)
@@ -135,8 +132,10 @@ def pallas_local_inv_perm_and_counts(
 
         # Part A: Exact VMEM+MXU counting-sort rank for `inv_perm_c`.
         if use_native_pack:
+            ones_128_128 = jnp.ones((LANE, LANE), dtype=jnp.bfloat16)
+            k_mod8_8 = lane_8_128 & jnp.int32(7)
             init_cnts = tuple(
-                jnp.zeros((8, LANE), dtype=jnp.int32) for _ in range(b_strips)
+                jnp.zeros((LANE, LANE), dtype=jnp.int32) for _ in range(b_strips)
             )
 
             def _pass1_np(b, cnts_acc):
@@ -151,18 +150,25 @@ def pallas_local_inv_perm_and_counts(
                         oh_et = oh_et + (cols_r[k] == row_s_iota).astype(jnp.bfloat16)
                     oh_bs = oh_et.T
                     oh_vmem_ref[pl.ds(r0, LANE), pl.ds(s * LANE, LANE)] = oh_bs
-                    b_cnt = jnp.broadcast_to(
-                        jnp.sum(oh_bs.astype(jnp.int32), axis=0, keepdims=True),
-                        (8, LANE),
-                    )
-                    new_cnts.append(cnts_acc[s] + b_cnt)
+                    new_cnts.append(cnts_acc[s] + oh_bs.astype(jnp.int32))
                 return tuple(new_cnts)
 
-            tot_cnts = lax.fori_loop(0, n_tok_blks, _pass1_np, init_cnts)
+            tot_oh_bs = lax.fori_loop(0, n_tok_blks, _pass1_np, init_cnts)
             starts_strips = []
             carry_total = jnp.zeros((8, 1), dtype=jnp.int32)
             for s in range(b_strips):
-                cnt_s = tot_cnts[s]
+                t_s = tot_oh_bs[s]
+                t_lo = (t_s & jnp.int32(127)).astype(jnp.bfloat16)
+                t_hi = lax.shift_right_logical(t_s, jnp.int32(7)).astype(jnp.bfloat16)
+                cnt_128 = lax.shift_left(
+                    jnp.matmul(
+                        ones_128_128, t_hi, preferred_element_type=jnp.float32
+                    ).astype(jnp.int32),
+                    jnp.int32(7),
+                ) + jnp.matmul(
+                    ones_128_128, t_lo, preferred_element_type=jnp.float32
+                ).astype(jnp.int32)
+                cnt_s = cnt_128[:8, :]
                 lo7 = (cnt_s & jnp.int32(127)).astype(jnp.bfloat16)
                 hi7 = lax.shift_right_logical(cnt_s, jnp.int32(7)).astype(
                     jnp.bfloat16
@@ -181,10 +187,16 @@ def pallas_local_inv_perm_and_counts(
                 )
 
             def _pass2_np(b, run_strips):
-                cols_8 = _load_cols_rows(b)
-                cols_r = [cols_8[k : k + 1, :] for k in range(topk)]
+                blk_8 = local_pad_ref[pl.ds(pl.multiple_of(b * 8, 8), 8), :]
+                rows_128 = jnp.concatenate(
+                    [
+                        jnp.broadcast_to(blk_8[r : r + 1, :], (16, LANE))
+                        for r in range(8)
+                    ],
+                    axis=0,
+                )
                 r0 = pl.multiple_of(b * LANE, LANE)
-                rank_s_t_list = []
+                acc_128 = jnp.zeros((LANE, LANE), dtype=jnp.int32)
                 next_run = []
                 for s in range(b_strips):
                     oh_bs = oh_vmem_ref[pl.ds(r0, LANE), pl.ds(s * LANE, LANE)]
@@ -192,35 +204,28 @@ def pallas_local_inv_perm_and_counts(
                         l_128, oh_bs, preferred_element_type=jnp.float32
                     ).astype(jnp.int32)
                     run_s = run_strips[s]
-                    rank_s = (
+                    rank_bs = (
                         intra_s.reshape(LANE // 8, 8, LANE) + run_s[None, :, :]
                     ).reshape(LANE, LANE)
-                    rank_s_t_list.append(rank_s.T)
-                    b_cnt = jnp.broadcast_to(
-                        jnp.sum(oh_bs.astype(jnp.int32), axis=0, keepdims=True),
-                        (8, LANE),
-                    )
-                    next_run.append(run_s + b_cnt)
-                val_rows = []
-                for k in range(topk):
-                    ck_r = cols_r[k]
-                    val_r = jnp.zeros((1, LANE), dtype=jnp.int32)
-                    for j in range(k):
-                        val_r = val_r + (ck_r == cols_r[j]).astype(jnp.int32)
-                    for s in range(b_strips):
-                        row_s_iota = s * LANE + row_128
-                        val_r = val_r + jnp.sum(
-                            jnp.where(ck_r == row_s_iota, rank_s_t_list[s], 0),
-                            axis=0,
-                            keepdims=True,
-                        )
-                    val_rows.append(val_r)
-                val_8 = jnp.concatenate(val_rows, axis=0)
-                val_128_t = jnp.concatenate([val_8] * 16, axis=0).T
-                inv_pad_out_ref[pl.ds(pl.multiple_of(b * 8, 8), 8), :] = jnp.sum(
-                    jnp.where(pack_mask_128, val_128_t, 0).reshape(8, 16, LANE),
+                    rel_s = rows_128 - jnp.int32(s * LANE)
+                    in_s = (rel_s >= 0) & (rel_s < LANE)
+                    idx_s = jnp.where(in_s, rel_s, jnp.int32(0))
+                    g_s = jnp.take_along_axis(rank_bs, idx_s, axis=1)
+                    acc_128 = acc_128 + jnp.where(in_s, g_s, jnp.int32(0))
+                    b_cnt_1 = intra_s[LANE - 1 : LANE, :] + oh_bs[
+                        LANE - 1 : LANE, :
+                    ].astype(jnp.int32)
+                    next_run.append(run_s + jnp.broadcast_to(b_cnt_1, (8, LANE)))
+                out_8 = jnp.sum(
+                    jnp.where(pack_mask_128, acc_128, 0).reshape(8, 16, LANE),
                     axis=1,
                 )
+                tie_8 = jnp.zeros((8, LANE), dtype=jnp.int32)
+                for d in range(1, topk):
+                    tie_8 = tie_8 + (
+                        (blk_8 == jnp.roll(blk_8, d, axis=1)) & (k_mod8_8 >= d)
+                    ).astype(jnp.int32)
+                inv_pad_out_ref[pl.ds(pl.multiple_of(b * 8, 8), 8), :] = out_8 + tie_8
                 return tuple(next_run)
 
             lax.fori_loop(0, n_tok_blks, _pass2_np, tuple(starts_strips))
@@ -389,13 +394,15 @@ def pallas_local_inv_perm_and_counts(
             jax.ShapeDtypeStruct((8, hdr_pad_len), jnp.int32),
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1,
+            num_scalar_prefetch=2,
             grid=(1,),
             in_specs=[v_spec, v_spec],
             out_specs=[v_spec, v_spec, v_spec],
             scratch_shapes=[
                 pltpu.VMEM((t_local, b_pad), jnp.bfloat16),
-                pltpu.VMEM((n_tok_blks * 8, b_pad), jnp.int32),
+                pltpu.VMEM((8, LANE), jnp.int32)
+                if use_native_pack
+                else pltpu.VMEM((n_tok_blks * 8, b_pad), jnp.int32),
             ],
         ),
         compiler_params=pltpu.CompilerParams(
@@ -412,7 +419,7 @@ def pallas_local_inv_perm_and_counts(
             f"_tl{t_local}_el{num_local_experts}_b{b_pad}"
             f"{'_pad' if has_pad_sentinel else ''}"
         ),
-    )(meta_sp, local_in, global_2d)
+    )(go_sp, me_sp, local_in, global_2d)
 
     inv_perm_c = (
         inv_raw.reshape(t_local, topk) if use_native_pack else inv_raw[:, :topk]
@@ -1045,12 +1052,8 @@ def pallas_compact_local_packed_keys(
     sentinel_py = int(num_local_experts) << tok_bits
 
     g_2d = global_topk_ids.astype(jnp.int32).reshape(n_macro * LANE, LANE)
-    meta_sp = jnp.stack(
-        [
-            go_val.reshape(-1)[0].astype(jnp.int32),
-            my_id.reshape(-1)[0].astype(jnp.int32),
-        ]
-    )
+    go_sp = go_val.reshape(-1)[0:1].astype(jnp.int32)
+    me_sp = my_id.reshape(-1)[0:1].astype(jnp.int32)
 
     def _compact_128x128(val, sentinel_v, lane_128, row_128, u_128, l_128):
         is_act = val < sentinel_v
@@ -1068,8 +1071,7 @@ def pallas_compact_local_packed_keys(
         rot_amt = lax.shift_left(
             (row_128 * jnp.int32(17)) & jnp.int32(31), jnp.int32(2)
         )
-        for sh in (4, 8, 16, 32, 64):
-            val = jnp.where((rot_amt & sh) != 0, jnp.roll(val, sh, axis=1), val)
+        val = jnp.take_along_axis(val, (lane_128 - rot_amt) & jnp.int32(127), axis=1)
         is_act2 = val < sentinel_v
         dst_row = jnp.matmul(
             l_128, is_act2.astype(jnp.bfloat16), preferred_element_type=jnp.float32
@@ -1086,10 +1088,10 @@ def pallas_compact_local_packed_keys(
             )
         return val
 
-    def _kernel(meta_ref, g_ref, out32_ref, out_mid_ref, flag_out_ref):
+    def _kernel(go_ref, me_ref, g_ref, out32_ref, out_mid_ref, flag_out_ref):
         sentinel = jnp.int32(sentinel_py)
-        go = meta_ref[0]
-        me = meta_ref[1]
+        go = go_ref[0]
+        me = me_ref[0]
         lane_128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 1)
         row_128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 0)
         u_128 = (row_128 < lane_128).astype(jnp.bfloat16)
@@ -1200,7 +1202,7 @@ def pallas_compact_local_packed_keys(
             jax.ShapeDtypeStruct((8, LANE), jnp.int32),
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1,
+            num_scalar_prefetch=2,
             grid=(1,),
             in_specs=[v_spec],
             out_specs=[v_spec, v_spec, v_spec],
@@ -1215,5 +1217,5 @@ def pallas_compact_local_packed_keys(
             f"pallas_compact_local_keys_tg{t_global}_el{num_local_experts}"
             f"{'_rrs' if rotate_rs else ''}"
         ),
-    )(meta_sp, g_2d)
+    )(go_sp, me_sp, g_2d)
     return out32.reshape(-1), out_mid.reshape(-1), flag_pad[0, 0]

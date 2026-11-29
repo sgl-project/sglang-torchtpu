@@ -3228,7 +3228,7 @@ def kernel_main_fused_rs(
             jnp.logical_and(is_active, skip_cur == 0) if eo_skip_enabled else is_active
         )
         sem_id = gm_id % 2
-        stg_id = gm_id % 4
+        stg_id = gm_id % num_stg_slots
         next_skip_out = jnp.int32(0)
 
         if eo3_enabled:
@@ -3371,7 +3371,7 @@ def kernel_main_fused_rs(
                 _div_p = top_k if pack_indices else 1
                 sem0 = sem_id
                 sem1 = 1 - sem_id
-                stg_prev = (gm_id + 3) % 4
+                stg_prev = (gm_id + (num_stg_slots - 1)) % num_stg_slots
                 stg0 = stg_id
 
                 @pl.when(gm_id == 0)
@@ -3736,7 +3736,7 @@ def kernel_main_fused_rs(
                 _is_last_tile_of_e = None
 
             _prev_sem = 1 - sem_id
-            _prev_stg = (gm_id + 3) % 4
+            _prev_stg = (gm_id + (num_stg_slots - 1)) % num_stg_slots
 
             def _emit_prev_reshape():
                 if decode_dual_k256 >= 4 and k256_tiles and tile_m > 32:
@@ -4280,7 +4280,7 @@ def kernel_main_fused_rs(
             return
         last_gm = local_num_gm - 1
         last_sem = last_gm % 2
-        last_stg = last_gm % 4
+        last_stg = last_gm % num_stg_slots
         if defer_writes:
             wait_staging_slot_writes(last_stg)
         if decode_dual_k256 >= 4 and k256_tiles and tile_m > 32:
@@ -5466,8 +5466,27 @@ def gmm_v2_fused_rs(
             ),
             out_dtype,
         ),
-        # scatter_staging_3x_ref — 4D: 4-slot staging buffer (saves 4 MiB VMEM; 4 MiB more when static FP8 RS)
-        pltpu.VMEM((4, tile_m, n2_cols, num_lanes), stg_payload_dtype),
+        # scatter_staging_3x_ref — 4D: 8-slot staging under static FP8 RS (1 MiB/slot, reuses
+        # existing 8-slot sems & tiled_out_1x VMEM headroom to absorb ICI RS jitter); 4-slot otherwise.
+        pltpu.VMEM(
+            (
+                8
+                if (
+                    eff_static_fp8_rs > 0.0
+                    and not fp8_direct_write
+                    and _eo_raw_g2 == 0
+                    and _g2a_val in (1, 2, 4, 6)
+                    and tile_m <= 256
+                    and not eff_hot_interleave
+                    and not enable_chipmate
+                )
+                else 4,
+                tile_m,
+                n2_cols,
+                num_lanes,
+            ),
+            stg_payload_dtype,
+        ),
         # partial_out1_ref: 2D (tile_m, padded_k1) LHS VMEM cache for W4A16, FP8 LHS cache for W8A8, or FP8 W2 cache
         pltpu.VMEM(
             (num_w2_bufs, tile_k2, tile_n2),
