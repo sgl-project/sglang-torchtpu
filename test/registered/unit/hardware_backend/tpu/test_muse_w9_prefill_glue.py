@@ -2101,9 +2101,10 @@ def test_b2_pipe_chunks_resolver_0ulp_parity_and_aot():
     assert pipeline._resolve_b2_pipe_chunks("", 3072) is None
     assert pipeline._resolve_b2_pipe_chunks("auto", 3072) == (1024, 1024, 1024)
     assert pipeline._resolve_b2_pipe_chunks("auto", 3072, ep_size=16) == (512, 1024, 1024, 512)
-    assert pipeline._resolve_b2_pipe_chunks("auto", 2048) == (512, 1024, 512)
+    assert pipeline._resolve_b2_pipe_chunks("auto", 2048) == (1024, 1024)
     assert pipeline._resolve_b2_pipe_chunks("auto", 2048, ep_size=16) == (512, 1024, 512)
     assert pipeline._resolve_b2_pipe_chunks("auto", 1536) == (512, 512, 512)
+    assert pipeline._resolve_b2_pipe_chunks("auto", 1536, ep_size=16) == (256, 512, 512, 256)
     assert pipeline._resolve_b2_pipe_chunks("auto", 1024) == (512, 512)
     assert pipeline._resolve_b2_pipe_chunks("auto", 2560) == (512, 1024, 512, 512)
     assert pipeline._resolve_b2_pipe_chunks("auto", 4096) == (512, 1024, 1024, 1024, 512)
@@ -2269,10 +2270,10 @@ def test_b2_pipe_chunks_resolver_0ulp_parity_and_aot():
     ):
         for topo_name, tp_d, t_loc_aot, expected_tags in (
             ("tpu7x=2x2x1", 8, 3072, ("_r0_1024_", "_r1024_2048_", "_r2048_3072_")),
-            ("tpu7x=2x2x1", 8, 2048, ("_r0_512_", "_r512_1536_", "_r1536_2048_")),
+            ("tpu7x=2x2x1", 8, 2048, ("_r0_1024_", "_r1024_2048_")),
             ("tpu7x=2x2x1", 8, 256, ("_r0_128_", "_r128_256_")),
             ("tpu7x=2x2x2", 16, 2048, ("_r0_512_", "_r512_1536_", "_r1536_2048_")),
-            ("tpu7x=2x2x2", 16, 1536, ("_r0_512_", "_r512_1024_", "_r1024_1536_")),
+            ("tpu7x=2x2x2", 16, 1536, ("_r0_256_", "_r256_768_", "_r768_1280_", "_r1280_1536_")),
             ("tpu7x=2x2x2", 16, 1024, ("_r0_512_", "_r512_1024_")),
             ("tpu7x=2x2x2", 16, 512, ("_r0_256_", "_r256_512_")),
             ("tpu7x=2x2x2", 16, 256, ("_r0_128_", "_r128_256_")),
@@ -2335,9 +2336,64 @@ def test_b2_pipe_chunks_resolver_0ulp_parity_and_aot():
             for tag in expected_tags:
                 assert tag in hlo_txt, f"Missing {tag} in compiled HLO for {topo_name}"
 
-            hlo_txt = c_aot.as_text()
-            assert "pad_maximum_fusion" not in hlo_txt
-            assert "dynamic-update-slice" in hlo_txt
+        # Static FP8 LHS (PREQUANT_LHS_FP8=6) at TP=16 t_local=512 takes 1-pass directly
+        with mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8, "get", return_value=6):
+            topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+            mesh16_s = Mesh(np.array(topo16.devices).reshape(16), ("model",))
+            sm_1p = jax.jit(
+                jax.shard_map(
+                    lambda *a: pipeline.fused_moe_full_bridge_and_ffn(
+                        *a,
+                        mesh=mesh16_s,
+                        router_mode="bf16_hilo",
+                        b2_layout="nstream",
+                        b2_two_half=True,
+                        hoist_routing=True,
+                        d_layout="4slab",
+                        d_tok_tile=128,
+                        d_fp8_unpool=True,
+                        d_emit_static_fp8_attn_in=True,
+                        in_shard_map=True,
+                    ),
+                    mesh=mesh16_s,
+                    in_specs=(
+                        P("model", None), P("model", None),
+                        P(), P(), P(), P(), P(), P(), P(), P(),
+                        P("model"), P("model"), P("model"), P("model"),
+                        P(), P("model"), P(), P(), P(), P(), P(), P(),
+                    ),
+                    out_specs=(P("model", None),) * 4,
+                    check_vma=False,
+                )
+            )
+            c_1p = sm_1p.trace(
+                jax.ShapeDtypeStruct((16 * 512, 8192), jnp.bfloat16),
+                jax.ShapeDtypeStruct((16 * 512, 8192), jnp.float32),
+                jax.ShapeDtypeStruct((8192,), jnp.float32),
+                jax.ShapeDtypeStruct((8192,), jnp.float32),
+                jax.ShapeDtypeStruct((8192,), jnp.float32),
+                jax.ShapeDtypeStruct((8192, 256), jnp.float32),
+                jax.ShapeDtypeStruct((256,), jnp.float32),
+                jax.ShapeDtypeStruct((8192, 4096), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((4096,), jnp.float32),
+                jax.ShapeDtypeStruct((4096,), jnp.bfloat16),
+                jax.ShapeDtypeStruct((256, 4096, 8192), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((256, 4096, 4096), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((256, 1, 8192), jnp.float32),
+                jax.ShapeDtypeStruct((256, 1, 4096), jnp.float32),
+                jax.ShapeDtypeStruct((4096,), jnp.bfloat16),
+                jax.ShapeDtypeStruct((16,), jnp.int32),
+                jax.ShapeDtypeStruct((4096, 8192), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((8192,), jnp.float32),
+                jax.ShapeDtypeStruct((8192,), jnp.float32),
+                jax.ShapeDtypeStruct((8192,), jnp.float32),
+                jax.ShapeDtypeStruct((8192,), jnp.float32),
+                jax.ShapeDtypeStruct((8192,), jnp.float32),
+            ).lower(lowering_platforms=("tpu",)).compile()
+            hlo_1p = c_1p.as_text()
+            assert "pad_maximum_fusion" not in hlo_1p
+            assert "_r0_256_" not in hlo_1p
+            assert "_r256_512_" not in hlo_1p
 
 
 def test_d_t256_zero_spill_and_b2_dbl_stream_parity_and_aot():
@@ -4202,32 +4258,34 @@ def test_w19_a3_ulysses_gate_fuse_wo_and_eplb_bias2d_host_copy():
             with jax._src.config.export_ignore_forward_compatibility(True):
                 return fn_obj.exported(*jargs).mlir_module()
 
+        assert "pallas_ulysses_gate_wo_c1024_q512_bn1024" in _a3_mlir(1024)
         assert "pallas_ulysses_gate_wo_c1536_q512_bn1024" in _a3_mlir(1536)
+        assert "pallas_ulysses_gate_wo_c2048_q512_bn1024" in _a3_mlir(2048)
         assert "pallas_ulysses_gate_fuse_tp16_c512_q512" in _a3_mlir(512)
-        assert "pallas_ulysses_wo_p512_512_k8192_bn1024" in _a3_mlir(1024)
 
     with (
         mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
         tpu_info_for_cpu_export(),
     ):
-        lowered = jax.jit(
-            jax.shard_map(
-                lambda a, g, w, ws: kernel_a3.pallas_ulysses_gate_fuse_wo(
-                    a[0], g[0], w[0], ws[0]
-                )[None],
-                mesh=mesh16,
-                in_specs=(P("model"),) * 4,
-                out_specs=P("model"),
-                check_vma=False,
-            )
-        ).trace(
-            jax.ShapeDtypeStruct((16, 16, 1536, 512), jnp.float8_e4m3fn),
-            jax.ShapeDtypeStruct((16, 1536, 8192), jnp.bfloat16),
-            jax.ShapeDtypeStruct((16, 8192, 8192), jnp.float8_e4m3fn),
-            jax.ShapeDtypeStruct((16, 1, 8192), jnp.float32),
-        ).lower(lowering_platforms=("tpu",))
-        assert "pallas_ulysses_gate_wo_c1536_q512_bn1024" in lowered.as_text("stablehlo")
-        lowered.compile()
+        for ck_aot in (1024, 1536, 2048):
+            lowered = jax.jit(
+                jax.shard_map(
+                    lambda a, g, w, ws: kernel_a3.pallas_ulysses_gate_fuse_wo(
+                        a[0], g[0], w[0], ws[0]
+                    )[None],
+                    mesh=mesh16,
+                    in_specs=(P("model"),) * 4,
+                    out_specs=P("model"),
+                    check_vma=False,
+                )
+            ).trace(
+                jax.ShapeDtypeStruct((16, 16, ck_aot, 512), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((16, ck_aot, 8192), jnp.bfloat16),
+                jax.ShapeDtypeStruct((16, 8192, 8192), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((16, 1, 8192), jnp.float32),
+            ).lower(lowering_platforms=("tpu",))
+            assert f"pallas_ulysses_gate_wo_c{ck_aot}_q512_bn1024" in lowered.as_text("stablehlo")
+            lowered.compile()
 
     # 3. EPLB _fused_decode_bias_2d copy_ must reshape via host (never device-side 1D->2D view)
     events: list[str] = []

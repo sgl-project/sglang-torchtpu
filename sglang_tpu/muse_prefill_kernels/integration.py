@@ -1777,8 +1777,17 @@ def _ops(
         def a3_ul_full_body(raw_attn_k, gate_k, wo_in, wo_sc):
             c_tok, q_loc = raw_attn_k.shape
             c_k = c_tok // tp_d_ul
+            use_gate_fuse_wo = (
+                not ulysses_rev_bf16
+                and 1024 <= c_k <= 2048
+                and c_k % 128 == 0
+                and tp_d_ul * q_loc == wo_in.shape[0]
+                and q_loc % 128 == 0
+                and wo_in.shape[1] % 1024 == 0
+            )
             if (
-                ulysses_async_a2a
+                not use_gate_fuse_wo
+                and ulysses_async_a2a
                 and not ulysses_rev_bf16
                 and tp_d_ul >= 8
                 and c_k == 1024
@@ -1810,13 +1819,7 @@ def _ops(
                 qf1 = a3_ul_gate_fuse_body(a1, gate_k[h:])
                 return kernel_a3.pallas_ulysses_wo_local((qf0, qf1), wo_in, wo_sc)
             attn_3d = a3_ul_rev_a2a_body(raw_attn_k)
-            if (
-                not ulysses_rev_bf16
-                and c_k == 1536
-                and tp_d_ul * q_loc == wo_in.shape[0]
-                and q_loc % 128 == 0
-                and wo_in.shape[1] % 1024 == 0
-            ):
+            if use_gate_fuse_wo:
                 return kernel_a3.pallas_ulysses_gate_fuse_wo(
                     attn_3d, gate_k, wo_in, wo_sc
                 )
