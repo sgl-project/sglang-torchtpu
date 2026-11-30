@@ -238,10 +238,12 @@ class TestExperimentalSpecHooks(CustomTestCase):
         logits = SimpleNamespace(
             next_token_logits=torch.zeros(2, 4), has_next_token_global_top_k=False
         )
+        attn_backend = object()
         worker._target_worker = SimpleNamespace(
             forward_batch_generation=MagicMock(
                 return_value=SimpleNamespace(logits_output=logits)
-            )
+            ),
+            model_runner=SimpleNamespace(attn_backend=attn_backend),
         )
         draft = DraftResult(
             torch.tensor([[1]]), None, torch.tensor([1]), torch.tensor([0, 1])
@@ -254,7 +256,13 @@ class TestExperimentalSpecHooks(CustomTestCase):
         )
         metadata = SimpleNamespace()
         accepted = object()
-        batch, rows, addressing = object(), object(), object()
+        # The verify input carries the slots and committed lengths the slot-only
+        # attention metadata is prepared from, ahead of the draft read.
+        addressing = SimpleNamespace(
+            req_pool_indices_cpu=torch.tensor([3]), seq_lens_cpu=torch.tensor([4])
+        )
+        batch, rows = object(), object()
+        prepare = MagicMock()
         with (
             patch.object(worker, "make_verify_input", return_value=metadata) as make,
             patch.object(
@@ -263,8 +271,19 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 return_value=SimpleNamespace(spec_info=metadata),
             ) as build,
             patch.object(base_spec_worker, "accept_greedy_step", return_value=accepted),
+            patch.object(base_spec_worker.slot_metadata, "prepare", prepare),
+            patch.object(
+                base_spec_worker, "max_speculative_num_draft_tokens", return_value=2
+            ),
         ):
             result = worker.verify(batch, bucket, rows, draft, addressing)
+        # Committed length 4 plus twice the verify window (2) bounds the KV read.
+        prepare.assert_called_once_with(
+            attn_backend,
+            addressing.req_pool_indices_cpu,
+            reuse=True,
+            kv_len_bound=8,
+        )
         make.assert_called_once_with(
             batch=batch,
             verify_tokens=draft.verify_tokens,
@@ -1099,6 +1118,8 @@ class TestExperimentalSpecHooks(CustomTestCase):
 
         worker = object.__new__(TpuBlockSpecWorker)
         worker._idle_inputs = {}
+        # The verify width is part of the cache key (adaptive workers change it).
+        worker.num_verify_rows = 4
         worker._build_idle_step_inputs = lambda padded_bs: object()
         with tpu_envs.SGLANG_TPU_SPEC_IDLE_INPUT_CACHE.override(False):
             self.assertIsNot(worker._idle_step_inputs(4), worker._idle_step_inputs(4))
