@@ -4363,24 +4363,9 @@ class SchedulerDisaggregationDecodeMixin:
             else:
                 new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
 
-            if new_prebuilt_batch:
-                assert self.chunked_req is None
-                self.batch_result_processor.process_batch_result_prebuilt(
-                    new_prebuilt_batch
-                )
-                new_prebuilt_batch.filter_batch()
-                if not new_prebuilt_batch.is_empty():
-                    if running_batch.is_empty():
-                        running_batch = new_prebuilt_batch
-                        if self.enable_hisparse:
-                            running_batch.hisparse_coordinator = (
-                                self.hisparse_coordinator
-                            )
-                    else:
-                        running_batch.merge_batch(new_prebuilt_batch)
-
-            if not running_batch.is_empty():
-                running_batch = self.update_running_batch(running_batch)
+            running_batch = self._process_decode_prebuilt_batch(
+                running_batch, new_prebuilt_batch
+            )
 
         ret = running_batch if not running_batch.is_empty() else None
 
@@ -4388,6 +4373,29 @@ class SchedulerDisaggregationDecodeMixin:
         if ret:
             set_schedule_time_batch(ret)
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+
+    def _process_decode_prebuilt_batch(
+        self: Scheduler,
+        running_batch: ScheduleBatch,
+        new_prebuilt_batch: Optional[ScheduleBatch],
+    ) -> ScheduleBatch:
+        if new_prebuilt_batch:
+            assert self.chunked_req is None
+            self.batch_result_processor.process_batch_result_prebuilt(
+                new_prebuilt_batch
+            )
+            new_prebuilt_batch.filter_batch()
+            if not new_prebuilt_batch.is_empty():
+                if running_batch.is_empty():
+                    running_batch = new_prebuilt_batch
+                    if self.enable_hisparse:
+                        running_batch.hisparse_coordinator = self.hisparse_coordinator
+                else:
+                    running_batch.merge_batch(new_prebuilt_batch)
+
+        if not running_batch.is_empty():
+            running_batch = self.update_running_batch(running_batch)
+        return running_batch
 
     def get_new_prebuilt_batch(
         self, running_batch: ScheduleBatch, *, health_check_only: bool = False
