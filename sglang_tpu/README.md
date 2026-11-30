@@ -315,10 +315,12 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   (MiniMax-H3's two Ulysses all-to-alls per block pipelined per head group
   behind attention, with QK-norm + RoPE writing the exchange buffers; on when
   the worker set the async all-to-all libtpu flags, which it does only for an
-  H3 pipeline with Ulysses > 1 and no ring) and `qwen_image21.py` (Qwen-Image
+  H3 pipeline with Ulysses > 1 and no ring), `qwen_image21.py` (Qwen-Image
   2.1 prefix padded to 512 rows with its real length and image rows on device,
   prefix-then-target resumable attention, pair-swap RoPE, prompt tokens padded
-  to 256, spmd-safe regional blocks); worker init also
+  to 256, spmd-safe regional blocks) and `wan_animate_2.py` (Wan-Animate-2's
+  flex in-context attention as flash-kernel calls, one compiled graph for every
+  block); worker init also
   registers srt's ATen fallbacks (`patches._register_aten_fallbacks`, e.g.
   `logaddexp`).
 

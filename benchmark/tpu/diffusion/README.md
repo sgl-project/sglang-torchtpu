@@ -15,6 +15,7 @@ and runs Ulysses across the two cores of a chip with a K/V all-gather ring acros
 | `wan22_a14b.sh` | `Wan-AI/Wan2.2-T2V-A14B-Diffusers`, `Wan-AI/Wan2.2-I2V-A14B-Diffusers` | 8 | CFG 2 x Ulysses 2 x ring 2 |
 | `ltx2.sh` | `Lightricks/LTX-2` | 8 | Ulysses 8 (32 heads) |
 | `pika_h3_flex.sh` | `Pika-Labs/Pika-H3-Flex` | 8 | Ulysses 8, LoRA adapters unmerged |
+| `wan_animate_2.sh` | `Wan-AI/Wan2.2-Animate-2-14B-Diffusers`, `Wan-AI/Wan2.2-Animate-2-14B-Distilled-Diffusers` | 8 | Ulysses 8 (base: CFG branches serial) |
 | `qwen_image21.sh` | `Qwen/Qwen-Image-2.1` | 1 or 8 | Ulysses = cores (32 heads) |
 | `vdn_h3.sh` | `OpenVDN/vdn-minimax-h3` | 8 | Ulysses 8 (`hybrid_window_attn_h3`) |
 | `joy_echo.sh` | `jdopensource/JoyAI-Echo` | 8 | Ulysses 8 (unguided, 32 heads) |
@@ -47,6 +48,12 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | Pika-H3-Flex | T2VA 1344x768, 5 s, 6 steps | 8 | 11.2 s | 1.14 s | 3.2 s | 83.4 GiB |
 | Pika-H3-Flex | FL2VA 1344x768 (first frame), 5 s, 6 steps | 8 | 12.0 s | 1.29 s | 3.2 s | 84.1 GiB |
 | Pika-H3-Flex | Ref2VA 1344x768 (2 images, video with audio), 5 s, 6 steps | 8 | 57.5 s | 5.65 s | 3.2 s | 93.0 GiB |
+| Wan2.2-Animate-2-14B | 576x1024 budget, 24 driving frames (one clip), 40 steps | 8 | 23.6 s | 0.524 s | in loop | 43.0 GB |
+| Wan2.2-Animate-2-14B | 640x800 budget, 64 driving frames (two clips), 40 steps | 8 | 55.9 s | | in loop | 42.9 GB |
+| Wan2.2-Animate-2-14B | 720x1280 budget, 24 driving frames (one clip), 40 steps | 8 | 49.3 s | | in loop | 46.0 GB |
+| Wan2.2-Animate-2-14B-Distilled | 576x1024 budget, 24 driving frames (one clip), 10 steps | 8 | 5.4 s | 0.27 s | in loop | 43.0 GB |
+| Wan2.2-Animate-2-14B-Distilled | 640x800 budget, 64 driving frames (two clips), 10 steps | 8 | 11.1 s | | in loop | 42.9 GB |
+| Wan2.2-Animate-2-14B-Distilled | 720x1280 budget, 64 driving frames at 24 fps (96 frames, two clips of 81), 10 steps | 8 | 37.6 s | | in loop | 56.8 GB |
 | Qwen-Image-2.1 | T2I 1024x1024, 40 steps | 8 | 1.31 s | 0.026 s | 0.16 s | 35.7 GB |
 | Qwen-Image-2.1 | T2I 2048x2048, 40 steps | 1 | 24.2 s | | | 93.6 GB |
 | Qwen-Image-2.1 | T2I 2048x2048, 40 steps | 8 | 5.19 s | 0.103 s | 0.59 s | 86.0 GB |
@@ -59,6 +66,11 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | LTX-2.5 † | T2V+audio 960x544, 121 frames, 8 steps | 8 | 6.3 s | 0.186 s | 2.7 s | 83.2 GB |
 | LTX-2.5 † | T2V+audio 1280x704, 121 frames, 8 steps | 8 | 9.8 s | 0.248 s | 3.9 s | 84.7 GB |
 | LTX-2.5 † | T2V+audio 1920x1088, 121 frames, 8 steps | 8 | 22.0 s | 0.563 s | 12.0 s | 87.4 GB |
+
+Wan-Animate-2 rows use the CI inputs of `wan2_2_animate_2_14b_ref2v` (a 9:16 reference image and a 480x832 driving
+video at 16 fps, clip_len 37); the 64-frame video is that video looped. Each clip is VAE-decoded inside the denoising
+stage. The base checkpoint's denoise step (both CFG branches) is the difference of a synced 8-step and 40-step
+request; the distilled one is its 10-step request less the same per-request work (VAE, CLIP, reference pass).
 
 
 ## Example requests
@@ -112,5 +124,15 @@ Wan2.2-T2V-A14B (`wan22_a14b.sh`):
 curl -s -X POST http://localhost:30000/v1/videos -H "Content-Type: application/json" -d '{
   "prompt": "A skateboarder in a red hoodie carves down a sunlit concrete bowl, kicks off the coping into a high air, grabs the board and lands smoothly as dust swirls; tracking camera, golden hour, with the clack of the board and wind.",
   "size": "1280x720", "num_frames": 81, "num_inference_steps": 40, "guidance_scale": 4.0, "seed": 42
+}'
+```
+
+Wan2.2-Animate-2-14B (`wan_animate_2.sh`; `input_reference` is the image to animate, `video_path` the motion video
+the server reads, and `size` a pixel-area budget the output fits at the image's aspect ratio):
+
+```bash
+curl -s -X POST http://localhost:30000/v1/videos -H "Content-Type: application/json" -d '{
+  "prompt": "a person dancing", "input_reference": "/path/to/reference.png", "video_path": "/path/to/motion.mp4",
+  "size": "640x800", "clip_len": 37, "fps": 16, "seed": 42
 }'
 ```

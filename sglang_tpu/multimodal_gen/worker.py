@@ -17,6 +17,7 @@ def install_runtime_patches() -> None:
         noise,
         qwen_image21,
         rope,
+        wan_animate_2,
     )
     from sglang_tpu.patches import _register_aten_fallbacks
 
@@ -32,6 +33,7 @@ def install_runtime_patches() -> None:
     minimax_h3_qk_norm_rope.install()
     minimax_h3_ulysses_overlap.install()
     qwen_image21.install()
+    wan_animate_2.install()
 
 
 def _wants_ulysses_overlap_flags() -> bool:
