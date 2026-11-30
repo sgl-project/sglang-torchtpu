@@ -4045,5 +4045,182 @@ class TestTpu1P1DWave38HostInt32RadixAndWriteOpt(CustomTestCase):
             self.assertEqual(exchange_large.allgather.call_count, 2)
 
 
+class TestTpu1P1DWave39HostOverlapOpt(CustomTestCase):
+    def test_can_preallocate_unheld_with_decode_radix_cache(self):
+        import sglang.srt.disaggregation.decode as decode_mod
+        from sglang.srt.disaggregation.decode import DecodePreallocQueue
+
+        pq = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        waiting_req = SimpleNamespace(
+            req=SimpleNamespace(
+                finished_reason=None,
+                origin_input_ids=[1] * 400,
+                output_ids=[],
+                sampling_params=SimpleNamespace(max_new_tokens=16),
+            ),
+            waiting_for_input=True,
+        )
+        pq.queue = SimpleNamespace(items=lambda: [waiting_req], __bool__=lambda self: True)
+        pq.req_to_metadata_buffer_idx_allocator = SimpleNamespace(available_size=lambda: 8)
+        pq.token_to_kv_pool_allocator = SimpleNamespace(
+            page_size=256,
+            pools_share_memory=False,
+        )
+        pq._uses_swa_tail_prealloc = lambda: True
+        pq._window_tails = lambda fill_len: {"window_2047": min(fill_len, 2048)}
+        pq.scheduler = SimpleNamespace(enable_priority_scheduling=False, enable_hisparse=False)
+
+        with patch.object(
+            decode_mod,
+            "get_disagg",
+            return_value=SimpleNamespace(
+                disaggregation_decode_host_receive_threshold=1.0,
+                disaggregation_decode_enable_radix_cache=True,
+            ),
+        ):
+            # Unheld pages (512 full, 512 swa) cover ceil_align(400, 256) == 512 cleanly.
+            self.assertTrue(pq.can_preallocate_unheld(1, (512, 1024), (512, 256)))
+
+            # Even with held=0, if unheld < need (256 < 512), refuse retry under
+            # radix cache so eviction cannot populate held_pages and force a sync.
+            self.assertFalse(pq.can_preallocate_unheld(1, (256, 0), (512, 0)))
+
+            # Second waiting request exceeding remaining unheld also refuses retry.
+            waiting_req2 = SimpleNamespace(
+                req=SimpleNamespace(
+                    finished_reason=None,
+                    origin_input_ids=[1] * 400,
+                    output_ids=[],
+                    sampling_params=SimpleNamespace(max_new_tokens=16),
+                ),
+                waiting_for_input=True,
+            )
+            pq.queue = SimpleNamespace(
+                items=lambda: [waiting_req, waiting_req2], __bool__=lambda self: True
+            )
+            self.assertFalse(pq.can_preallocate_unheld(2, (512, 0), (512, 0)))
+            self.assertTrue(pq.can_preallocate_unheld(2, (1024, 512), (1024, 256)))
+
+            # Shared-memory allocators count from zero and are excluded.
+            pq.token_to_kv_pool_allocator.pools_share_memory = True
+            self.assertFalse(pq.can_preallocate_unheld(1, (1024, 0), (1024, 0)))
+
+    def test_prefill_tpu_async_result_polling_defaults_and_shm_ready(self):
+        from unittest.mock import MagicMock, patch
+        import sglang.srt.disaggregation.prefill as prefill_mod
+        from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+        from sglang.srt.environ import envs
+
+        TPUAsyncCopyWorker = type("TPUAsyncCopyWorker", (), {})
+        sched = SimpleNamespace(
+            tpu_async_copy_worker=TPUAsyncCopyWorker(),
+            spec_algorithm=SimpleNamespace(is_none=lambda: True),
+            is_generation=True,
+            dllm_config=None,
+            dp_tp_group=SimpleNamespace(world_size=8),
+            dp_tp_cpu_group=object(),
+        )
+        sched._supports_result_wait_polling = (
+            SchedulerDisaggregationPrefillMixin._supports_result_wait_polling.__get__(
+                sched
+            )
+        )
+        sched._supports_tpu_async_result_polling = (
+            SchedulerDisaggregationPrefillMixin._supports_tpu_async_result_polling.__get__(
+                sched
+            )
+        )
+        sched._is_continuous_input_polling_enabled = (
+            SchedulerDisaggregationPrefillMixin._is_continuous_input_polling_enabled.__get__(
+                sched
+            )
+        )
+        sched._is_transfer_wait_polling_enabled = (
+            SchedulerDisaggregationPrefillMixin._is_transfer_wait_polling_enabled.__get__(
+                sched
+            )
+        )
+
+        parallel = SimpleNamespace(attn_cp_size=1, attn_dp_size=1)
+        with (
+            patch.object(prefill_mod, "_is_tpu", True),
+            patch.object(prefill_mod, "get_parallel", return_value=parallel),
+        ):
+            # When unset, real TPUAsyncCopyWorker enables both polling loops.
+            self.assertTrue(sched._is_continuous_input_polling_enabled())
+            self.assertTrue(sched._is_transfer_wait_polling_enabled())
+
+            # Explicit False overrides are strictly respected.
+            with envs.SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING.override(
+                False
+            ):
+                self.assertFalse(sched._is_continuous_input_polling_enabled())
+            with envs.SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING.override(
+                False
+            ):
+                self.assertFalse(sched._is_transfer_wait_polling_enabled())
+
+            # Mock workers must not auto-enable.
+            mock_sched = SimpleNamespace(
+                **{**sched.__dict__, "tpu_async_copy_worker": MagicMock()}
+            )
+            mock_sched._supports_tpu_async_result_polling = (
+                SchedulerDisaggregationPrefillMixin._supports_tpu_async_result_polling.__get__(
+                    mock_sched
+                )
+            )
+            self.assertFalse(mock_sched._supports_tpu_async_result_polling())
+
+            # SHM collective path on is_disagg_prefill_batch_result_ready.
+            exchange = MagicMock()
+            exchange.width = 64
+            status_tensor = torch.empty(1, dtype=torch.int32)
+            with (
+                patch.object(
+                    prefill_mod, "_get_disagg_poll_shm_exchange", return_value=exchange
+                ),
+                patch.object(
+                    prefill_mod.torch.distributed,
+                    "all_reduce",
+                    side_effect=AssertionError("unexpected Gloo all_reduce"),
+                ),
+            ):
+                # Local copy done (2), peer pending (1) -> min=1 -> False.
+                exchange.allgather.return_value = [[2], [1]]
+                res_ready = SchedulerDisaggregationPrefillMixin.is_disagg_prefill_batch_result_ready(
+                    sched,
+                    SimpleNamespace(
+                        copy_done=SimpleNamespace(query=lambda: True),
+                        delay_sample_func=None,
+                    ),
+                    status_tensor,
+                )
+                self.assertFalse(res_ready)
+
+                # All ranks ready -> min=2 -> True.
+                exchange.allgather.return_value = [[2], [2]]
+                res_ready = SchedulerDisaggregationPrefillMixin.is_disagg_prefill_batch_result_ready(
+                    sched,
+                    SimpleNamespace(
+                        copy_done=SimpleNamespace(query=lambda: True),
+                        delay_sample_func=None,
+                    ),
+                    status_tensor,
+                )
+                self.assertTrue(res_ready)
+
+                # Any rank unsubmitted (0) raises RuntimeError.
+                exchange.allgather.return_value = [[2], [0]]
+                with self.assertRaises(RuntimeError):
+                    SchedulerDisaggregationPrefillMixin.is_disagg_prefill_batch_result_ready(
+                        sched,
+                        SimpleNamespace(
+                            copy_done=SimpleNamespace(query=lambda: True),
+                            delay_sample_func=None,
+                        ),
+                        status_tensor,
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

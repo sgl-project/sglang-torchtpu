@@ -52,6 +52,8 @@ from sglang.srt.disaggregation.utils import (
     NetworkTransferWaiter,
     ReqToMetadataIdxAllocator,
     TransferBackend,
+    _get_disagg_poll_shm_exchange,
+    _shm_all_reduce_uint8_min_list,
     build_kv_layer_ids,
     build_staging_slot_metadata,
     get_dsa_tail_state_indices,
@@ -352,7 +354,9 @@ class PrefillBootstrapQueue:
                 )
         self.kv_manager = self._init_kv_manager()
         init_disagg_poll_shm_exchange(
-            self.scheduler.attn_tp_cpu_group, self.scheduler.attn_cp_cpu_group
+            self.scheduler.attn_tp_cpu_group,
+            self.scheduler.attn_cp_cpu_group,
+            getattr(self.scheduler, "dp_tp_cpu_group", None),
         )
         kv_storage_of(
             self.scheduler.req_to_token_pool, self.scheduler.token_to_kv_pool_allocator
@@ -877,9 +881,21 @@ class SchedulerDisaggregationPrefillMixin:
             and self.dllm_config is None
         )
 
+    def _supports_tpu_async_result_polling(self: Scheduler) -> bool:
+        worker = getattr(self, "tpu_async_copy_worker", None)
+        return (
+            _is_tpu
+            and worker is not None
+            and type(worker).__name__ == "TPUAsyncCopyWorker"
+        )
+
     def _is_continuous_input_polling_enabled(self: Scheduler) -> bool:
         """Check support once on entry to the prefill overlap loop."""
-        if not envs.SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING.get():
+        flag = envs.SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING
+        enabled_by_cfg = (
+            flag.get() if flag.is_set() else self._supports_tpu_async_result_polling()
+        )
+        if not enabled_by_cfg:
             return False
         enabled = self._supports_result_wait_polling()
         # Intake and batch creation run TP-wide collectives on per-shard arrivals.
@@ -893,7 +909,11 @@ class SchedulerDisaggregationPrefillMixin:
 
     def _is_transfer_wait_polling_enabled(self: Scheduler) -> bool:
         """Check support once on entry to the prefill overlap loop."""
-        if not envs.SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING.get():
+        flag = envs.SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING
+        enabled_by_cfg = (
+            flag.get() if flag.is_set() else self._supports_tpu_async_result_polling()
+        )
+        if not enabled_by_cfg:
             return False
         enabled = self._supports_result_wait_polling()
         if not enabled:
@@ -1115,13 +1135,23 @@ class SchedulerDisaggregationPrefillMixin:
             # 1: copy unfinished; 2: copy finished locally.
             state = 2 if batch_result.copy_done.query() else 1
         if self.dp_tp_group.world_size > 1:
-            batch_result_completion_status.fill_(state)
-            torch.distributed.all_reduce(
-                batch_result_completion_status,
-                op=torch.distributed.ReduceOp.MIN,
-                group=self.dp_tp_cpu_group,
+            exchange = (
+                _get_disagg_poll_shm_exchange(self.dp_tp_cpu_group)
+                if _is_tpu
+                else None
             )
-            state = batch_result_completion_status.item()
+            if exchange is not None:
+                state = _shm_all_reduce_uint8_min_list([state], exchange, timeout_s=0.0)[
+                    0
+                ]
+            else:
+                batch_result_completion_status.fill_(state)
+                torch.distributed.all_reduce(
+                    batch_result_completion_status,
+                    op=torch.distributed.ReduceOp.MIN,
+                    group=self.dp_tp_cpu_group,
+                )
+                state = batch_result_completion_status.item()
         if state == 0:
             # Every rank must submit delayed sampling before entering this wait.
             raise RuntimeError("Prefill result copy must be submitted before polling")
