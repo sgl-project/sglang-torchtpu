@@ -585,7 +585,16 @@ def _select_fp8_indexer_jax(
     *,
     query_start_loc: jax.Array | None = None,
     prefill_chunk_rows: int | None = None,
+    compact: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
+    """``compact``: return selected ids valid-ascending then -1 (``compact_ids``).
+    The pipelined block top-k path already returns that order and skips the sort."""
+
+    def done(result, already_compact=False):
+        if not compact or already_compact:
+            return result
+        return compact_ids(result[0]), result[1]
+
     layout = PackedFP8Layout(*layout_args)
     tokens, width = q.shape[0], score_width
     if tokens == 0:
@@ -632,27 +641,29 @@ def _select_fp8_indexer_jax(
                 candidates,
             )
 
-        return jax.lax.cond(
-            jnp.minimum(batch_max.max(), width) <= topk,
-            lambda: select_fp8_indexer_jax(
-                q,
-                banks,
-                page_table,
-                weights,
-                lengths,
-                candidates,
-                requests,
-                batch_max,
-                layout_args,
-                topk,
-                block_size,
-                False,
-                False,
-                unordered,
-                width,
-                query_start_loc=query_start_loc,
-            ),
-            sparse,
+        return done(
+            jax.lax.cond(
+                jnp.minimum(batch_max.max(), width) <= topk,
+                lambda: select_fp8_indexer_jax(
+                    q,
+                    banks,
+                    page_table,
+                    weights,
+                    lengths,
+                    candidates,
+                    requests,
+                    batch_max,
+                    layout_args,
+                    topk,
+                    block_size,
+                    False,
+                    False,
+                    unordered,
+                    width,
+                    query_start_loc=query_start_loc,
+                ),
+                sparse,
+            )
         )
     key_tile = paged_mqa_key_tile(
         width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile
@@ -823,7 +834,7 @@ def _select_fp8_indexer_jax(
         or chunk_rows > rows
         or padded != tokens
     ):
-        return select_serial()
+        return done(select_serial())
 
     def select(tile, scores, group):
         row_lengths = jax.lax.dynamic_slice_in_dim(
@@ -894,10 +905,23 @@ def _select_fp8_indexer_jax(
 
     # A caller-supplied query_start_loc asserts grouped rows, as upstream: no
     # runtime branch. Derived boundaries fall back to the sorting serial path.
+    # Pipelined block top-k ids (and the short-context bypass) are already
+    # valid-ascending then -1; the serial path sorts its own ids by request only.
     if not derived_offsets:
-        return select_pipelined()
+        return done(select_pipelined(), block_select)
     grouped = jnp.all(inputs[-1][1:] >= inputs[-1][:-1])
-    return jax.lax.cond(grouped, select_pipelined, select_serial)
+    return jax.lax.cond(
+        grouped,
+        lambda: done(select_pipelined(), block_select),
+        lambda: done(select_serial()),
+    )
+
+
+def compact_ids(ids: jax.Array) -> jax.Array:
+    """Valid (>= 0) ids ascending, then -1."""
+    limit = jnp.iinfo(jnp.int32).max
+    ids = jnp.sort(jnp.where(ids >= 0, ids, limit), axis=-1)
+    return jnp.where(ids == limit, -1, ids)
 
 
 def select_fp8_indexer_jax(
@@ -918,8 +942,11 @@ def select_fp8_indexer_jax(
     score_width: int,
     *,
     query_start_loc: jax.Array | None = None,
+    compact: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    """Select exact FP8 scores with a bounded, overlapped prefill working set."""
+    """Select exact FP8 scores with a bounded, overlapped prefill working set.
+
+    ``compact``: selected ids come back valid-ascending then -1."""
     arguments = (
         q,
         banks,
@@ -956,7 +983,7 @@ def select_fp8_indexer_jax(
         or jax.default_backend() != "tpu"
     ):
         return _select_fp8_indexer_jax(
-            *arguments, score_width, query_start_loc=query_start_loc
+            *arguments, score_width, query_start_loc=query_start_loc, compact=compact
         )
 
     # Preserve score-buffer row boundaries for both widths. Only contexts
@@ -970,12 +997,14 @@ def select_fp8_indexer_jax(
             *arguments,
             width,
             query_start_loc=query_start_loc,
+            compact=compact,
             prefill_chunk_rows=chunk,
         ),
         lambda: _select_fp8_indexer_jax(
             *arguments,
             score_width,
             query_start_loc=query_start_loc,
+            compact=compact,
             prefill_chunk_rows=chunk,
         ),
     )

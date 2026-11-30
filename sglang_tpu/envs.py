@@ -886,6 +886,9 @@ class TpuEnvs:
     SGLANG_TPU_DSV41_PUBLISH_CLAMP = EnvBool(False)
     # With PUBLISH_CLAMP: also clamp the prefill publishing tiles (the full clamp).
     SGLANG_TPU_DSV41_PUBLISH_CLAMP_PREFILL = EnvBool(False)
+    # Decode indexer: compact selected ids inside select_fp8_indexer_jax, skipping
+    # the sort where block top-k already returns ascending -1-padded ids (bitwise).
+    SGLANG_TPU_DSV41_IDX_BLOCK_COMPACT = EnvBool(False)
     # Decoder SWA bounded replay: start the decoder tail at the last kv_source layer
     # (core's boundary) instead of after it. That layer's compressed KV
     # and index K are written for every row first (write_tail_source_kv); its

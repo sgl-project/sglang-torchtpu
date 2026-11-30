@@ -61,3 +61,21 @@ def test_mask_pages_past_rows_invalidates_trailing_and_idle_columns():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))
+
+
+def test_compact_ids_matches_ops_compact():
+    """selection.compact_ids (IDX_BLOCK_COMPACT) is the ops-level _compact."""
+    from sglang_tpu.kernels.deepseek_v41.index_selection.selection import compact_ids
+
+    rng = np.random.default_rng(0)
+    ids = rng.integers(-1, 1 << 20, size=(37, 512)).astype(np.int32)
+    ids[3] = -1
+    ids[5, ::2] = -1
+    np.testing.assert_array_equal(
+        np.asarray(compact_ids(jnp.asarray(ids))),
+        np.asarray(indexer._compact(jnp.asarray(ids))),
+    )
+    already = np.asarray(indexer._compact(jnp.asarray(ids)))
+    np.testing.assert_array_equal(
+        np.asarray(compact_ids(jnp.asarray(already))), already
+    )
