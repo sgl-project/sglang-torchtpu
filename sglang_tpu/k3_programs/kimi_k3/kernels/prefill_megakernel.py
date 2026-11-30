@@ -4297,20 +4297,32 @@ def _key_loop(
         )
 
     slots = k_buf.shape[0]
+    # Tiles in flight ahead of the one being folded (KernelConfig.
+    # mla_flash_prefetch): a small tile's fold is shorter than a DMA's latency.
+    ahead = slots - 1
 
     def prime():
-        for copy in copies(lo, lo % slots):
-            copy.start()
+        if ahead == 1:
+            for copy in copies(lo, lo % slots):
+                copy.start()
+            return
+        for i in range(ahead):
+
+            @pl.when(lo + i < hi)
+            def start(i=i):
+                for copy in copies(lo + i, (lo + i) % slots):
+                    copy.start()
 
     def block(key_block):
-        """Wait for this block's key/value tile and prefetch the next."""
+        """Wait for this block's key/value tile and prefetch ``ahead`` on."""
         slot = key_block % slots
         for copy in copies(key_block, slot):
             copy.wait()
 
-        @pl.when(key_block + 1 < hi)
+        @pl.when(key_block + ahead < hi)
         def prefetch():
-            for copy in copies(key_block + 1, (key_block + 1) % slots):
+            # The slot of the block folded last step, its tile already read.
+            for copy in copies(key_block + ahead, (key_block + ahead) % slots):
                 copy.start()
 
         k, v = k_buf[slot], v_buf[slot]
@@ -4839,6 +4851,7 @@ def mla_flash_prefill_packed(
         raise ValueError(f"segments must be [{fields} * count]")
     length = jnp.asarray(length, jnp.int32).reshape((1,))
     q_tile, k_tile = _tiles(tokens, tokens, tile)
+    slots = 1 + _config().mla_flash_prefetch
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     scalars = (length, segments.astype(jnp.int32))
     operands = (
@@ -4877,9 +4890,9 @@ def mla_flash_prefill_packed(
             in_specs=in_specs,
             out_specs=pl.BlockSpec((1, q_tile, 128), lambda h, i, *_: (h, i, 0)),
             scratch_shapes=(
-                pltpu.VMEM((2, k_tile, 256), jnp.bfloat16),
-                pltpu.VMEM((2, 128, k_tile), jnp.bfloat16),
-                pltpu.SemaphoreType.DMA((2, 2)),
+                pltpu.VMEM((slots, k_tile, 256), jnp.bfloat16),
+                pltpu.VMEM((slots, 128, k_tile), jnp.bfloat16),
+                pltpu.SemaphoreType.DMA((2, slots)),
             ),
         ),
         compiler_params=pltpu.CompilerParams(
@@ -4895,6 +4908,8 @@ def _tiles(tokens, capacity, tile):
     tiles; ``KernelConfig.mla_flash_qtile`` / ``mla_flash_ktile`` override."""
     q_tile = _config().mla_flash_qtile
     k_tile = _config().mla_flash_ktile
+    if _config().mla_flash_whole_window and tokens < q_tile:
+        q_tile = tokens  # one query tile, so the prefix streams once a head
     q_tile = q_tile if tokens % q_tile == 0 else tile
     k_tile = (
         k_tile if capacity % k_tile == 0 else (512 if capacity % 512 == 0 else tile)

@@ -197,6 +197,17 @@ class KernelConfig:
     # Prefill MLA flash tiles (queries x keys per step).
     mla_flash_qtile: int = 1024
     mla_flash_ktile: int = 2048
+    # Key/value tiles the prefill MLA flash kernel fetches ahead of the one it
+    # folds (1: double buffering). A 512- or 1024-token window streams the
+    # prefix in 512-key tiles whose fold is shorter than a DMA's latency; more
+    # tiles in flight hide it. The same tiles in the same order (bit-identical).
+    mla_flash_prefetch: int = 1
+    # A window shorter than mla_flash_qtile (512 tokens) runs as one query
+    # tile, so each head streams the prefix once instead of twice. Each query
+    # folds the same key tiles in the same order; a stale-maximum rerun
+    # (a key block 2**64 above the running maximum) then covers the whole
+    # window rather than its half.
+    mla_flash_whole_window: bool = False
     # Kimi-K3.1: the prefill's MLA attends each token's DSA top-k (token-split
     # indexer, sparse MLA kernels) instead of every earlier token.
     prefill_sparse: bool = False
@@ -650,6 +661,8 @@ class KernelConfig:
             raise ValueError("decode_copy_free_weights needs attention_dp=1")
         if self.moe_reduce_dtype not in ("float32", "bfloat16"):
             raise ValueError("moe_reduce_dtype is float32 or bfloat16")
+        if not 1 <= self.mla_flash_prefetch <= 7:
+            raise ValueError("mla_flash_prefetch is 1 to 7")
         if self.mla_decode_ktile not in (1024, 2048):
             raise ValueError("mla_decode_ktile supports 1024 or experimental 2048")
         if self.mla_decode_ktile == 2048 and (
