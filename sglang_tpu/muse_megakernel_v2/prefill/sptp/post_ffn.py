@@ -16,13 +16,15 @@ from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.muse_megakernel_v2.common.coll import GridColl, ag_kinds
 from sglang_tpu.muse_megakernel_v2.common.config import PFConfig
-from sglang_tpu.muse_megakernel_v2.common.consts import small_row
+from sglang_tpu.muse_megakernel_v2.common.consts import SMALL_ROWS, small_row
 from sglang_tpu.muse_megakernel_v2.common.trace import _scope
+from sglang_tpu.muse_megakernel_v2.prefill.sptp.postattn import _row
 from sglang_tpu.muse_megakernel_v2.prefill.sptp.xag_qkvg import _RowBlocks
 
 # Barrier id; distinct from common.consts' (0, 6, 7, 9-12) and sptp/xag_qkvg (15).
 SPTP_POST_FFN_COLLECTIVE_ID = 16
 _FP8_MAX = 448.0
+_F32, _FP8 = jnp.float32, jnp.float8_e4m3fn
 _KINDS = ag_kinds("x") + ag_kinds("xsc")
 
 
@@ -366,5 +368,131 @@ def post_ffn_call(
             name=f"muse_sptp_post_ffn_t{T}_s{seg}_p{n_pre}_c{ncw}{'_2p' if two_pass else ''}{'_dr' if defer_res else ''}",
             **({"interpret": interpret} if interpret is not None else {}),
         )(lyr, y, stream, wunpool, smalls)
+
+    return call
+
+
+def unpool_res_call(c: PFConfig, tn: int = 1024, rb: int = 128, tm: int = 256):
+    """(layer [1] i32, u8 [Ts, He] e4m3 token-major rows, u_s [Ts, 1] f32, stacked wunpool
+    [L, He, H] e4m3, smalls [L, 16, H] f32, stream [Ts, H] f32) -> stream': the unpool
+    (wunpool streamed once in tn-column tiles), post-FFN norm and the FFN residual gate
+    (spep.residual) in one pass; stream is updated in place. The unpool output stays in VMEM."""
+    T, H, tp, He = c.rows, c.hidden, c.tp, c.expert_hidden
+    Ts = T // tp
+    nn, nr, nm = H // tn, Ts // rb, Ts // tm
+    if H % tn or Ts % rb or Ts % tm or tn % 128:
+        raise ValueError(f"unpool+res tiles {tn} / {rb} / {tm}: H {H}, rows {Ts}")
+
+    def kernel(
+        lyr,
+        u8_ref,
+        us_ref,
+        sm_ref,
+        w_hbm,
+        st_hbm,
+        so_hbm,
+        w_v,
+        f_v,
+        ssq,
+        sbuf,
+        wsem,
+        ssem,
+        osem,
+    ):
+        l = lyr[0]
+
+        def w_cp(n, slot):
+            return pltpu.make_async_copy(
+                w_hbm.at[l, :, pl.ds(n * tn, tn)], w_v.at[slot], wsem.at[slot]
+            )
+
+        def s_in(i, slot):
+            return pltpu.make_async_copy(
+                st_hbm.at[pl.ds(i * rb, rb)], sbuf.at[slot], ssem.at[slot]
+            )
+
+        def s_out(i, slot):
+            return pltpu.make_async_copy(
+                sbuf.at[slot], so_hbm.at[pl.ds(i * rb, rb)], osem.at[slot]
+            )
+
+        w_cp(0, 0).start()
+        s_in(0, 0).start()
+        ssq[...] = jnp.zeros(ssq.shape, _F32)
+        with _scope("ur_unpool"):
+            for n in range(nn):
+                slot = n % 2
+                w_cp(n, slot).wait()
+                if n + 1 < nn:
+                    w_cp(n + 1, 1 - slot).start()
+                cols = pl.ds(n * tn, tn)
+                ws = _row(sm_ref, "wunpool_s", n * tn, tn)
+                pw = _row(sm_ref, "post_ffn_w", n * tn, tn)
+
+                def mblk(m, carry, slot=slot, cols=cols, ws=ws, pw=pw):
+                    rows = pl.ds(pl.multiple_of(m * tm, tm), tm)
+                    y = jnp.dot(u8_ref[rows, :], w_v[slot], preferred_element_type=_F32)
+                    # dense(): dot * row scale * column scale, then bf16 (the unpool output)
+                    f = ((y * us_ref[rows, :]) * ws).astype(jnp.bfloat16)
+                    f_v[rows, cols] = f
+                    d = f.astype(_F32) * pw
+                    ssq[rows, :] += jnp.sum(d * d, axis=1, keepdims=True)
+                    return carry
+
+                jax.lax.fori_loop(0, nm, mblk, 0)
+        with _scope("ur_res"):
+            alpha = _row(sm_ref, "ffn_alpha", 0, H)
+            beta = _row(sm_ref, "ffn_beta", 0, H)
+            pw = _row(sm_ref, "post_ffn_w", 0, H)
+            for i in range(nr):
+                slot = i % 2
+                s_in(i, slot).wait()
+                if i + 1 < nr:
+                    if i >= 1:
+                        s_out(i - 1, 1 - slot).wait()
+                    s_in(i + 1, 1 - slot).start()
+                rows = pl.ds(i * rb, rb)
+                inv = jax.lax.rsqrt(ssq[rows, :] / H + c.post_eps)
+                d = f_v[rows, :].astype(_F32) * pw
+                r = (d * inv).astype(jnp.bfloat16).astype(_F32)
+                sbuf[slot] = alpha * sbuf[slot] + beta * r
+                s_out(i, slot).start()
+            for i in (nr - 2, nr - 1):
+                s_out(i, i % 2).wait()
+
+    anyspec = pl.BlockSpec(memory_space=pl.ANY)
+    grid_spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=1,
+        grid=(1,),
+        in_specs=[
+            pl.BlockSpec((Ts, He), lambda i, lyr: (0, 0)),
+            pl.BlockSpec((Ts, 1), lambda i, lyr: (0, 0)),
+            pl.BlockSpec((None, SMALL_ROWS, H), lambda i, lyr: (lyr[0], 0, 0)),
+            anyspec,
+            anyspec,
+        ],
+        out_specs=anyspec,
+        scratch_shapes=[
+            pltpu.VMEM((2, He, tn), _FP8),
+            pltpu.VMEM((Ts, H), jnp.bfloat16),
+            pltpu.VMEM((Ts, 1), _F32),
+            pltpu.VMEM((2, rb, H), _F32),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2,)),
+        ],
+    )
+
+    def call(layer, u8, u_s, wunpool, smalls, stream):
+        return pl.pallas_call(
+            kernel,
+            grid_spec=grid_spec,
+            out_shape=jax.ShapeDtypeStruct((Ts, H), _F32),
+            input_output_aliases={5: 0},
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("arbitrary",), vmem_limit_bytes=60 * 2**20
+            ),
+            name=f"muse_sptp_unpool_res_t{T}_n{tn}",
+        )(layer, u8, u_s, smalls, wunpool, stream)
 
     return call

@@ -206,7 +206,11 @@ def xe_unpack_gathered_call(rows: int, cols: int, tp: int, n: int, tm: int):
             return ((r * n + j) * nb + i, 0, 0)
 
         gk = g.shape[1]
-        in_specs = [pl.BlockSpec((bm, gk, 128), lambda r, i, s: (r * nb + i, 0, 0))]
+        # g: chunk j alone, or every chunk stacked chunk-major (read in place, no slice copy)
+        off = j * tp * nb if g.shape[0] == rows else 0
+        in_specs = [
+            pl.BlockSpec((bm, gk, 128), lambda r, i, s: (off + r * nb + i, 0, 0))
+        ]
         args = [s_all, g]
         aliases = {}
         if out is not None:
@@ -237,7 +241,10 @@ def xe_unpack_gathered_call(rows: int, cols: int, tp: int, n: int, tm: int):
         out = None
         for j, g in enumerate(gathered):
             gk = nk if g.dtype == jnp.float8_e4m3fn else nk // 4
-            out = chunk(j, g.reshape(rows // n, gk, 128), xs_all.reshape(rows), out)
+            g = g.reshape(-1, gk, 128)
+            if g.shape[0] not in (rows // n, rows):
+                raise ValueError(f"xe unpack: chunk of {g.shape[0]} rows")
+            out = chunk(j, g, xs_all.reshape(rows), out)
         return out
 
     return call

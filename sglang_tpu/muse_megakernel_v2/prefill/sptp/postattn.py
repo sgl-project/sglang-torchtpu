@@ -14,6 +14,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from sglang_tpu.muse_megakernel_v2.common.coll import GridColl, ag_kinds
 from sglang_tpu.muse_megakernel_v2.common.config import PFConfig
 from sglang_tpu.muse_megakernel_v2.common.consts import SMALL, SMALL_ROWS
 from sglang_tpu.muse_megakernel_v2.common.trace import _scope
@@ -1301,3 +1302,183 @@ def _ogate_stage(
     for it in range(nsub):
         if it + NS >= n_it:
             slot_wait(it % NS)
+
+
+# ----------------------------------------------------------------------------- grid xe AG
+_GAG_KINDS = ag_kinds("xe") + ag_kinds("xs")
+
+
+def pool_gag_call(
+    c: PFConfig,
+    collective_id: int,
+    tpn: int = 512,
+    rc: int = 64,
+    flat: bool = False,
+    group: tuple = (),
+    axis: str = "model",
+):
+    """pool_call whose row group j of n starts the expert input's grid all-gather (GridColl:
+    two 1-hop cross-chip phases with relay, then the partner core; no 2-hop routes).
+
+    (lyr_me [2] i32, f8, fs, smalls, wpool, *prev) -> (xa [n, tp, Tg, He / 128, 128] e4m3,
+    sa [n, tp, 1, Tg] f32, *12 DMA semaphore arrays [n]). Group 0 creates them; group j > 0
+    takes group 0's outputs (prev; xa / sa aliased) and returns (xa, sa), first relays group j - 1 (its phase 1 landed
+    during the kernels in between), then starts its own phase 1. gag_wait_call finishes."""
+    Tf, tp, qd = _dims(c)
+    gj, ng = group or (0, 1)
+    Tg = Tf // ng
+    H, He = c.hidden, c.expert_hidden
+    nk = He // 128
+    nP = He // tpn
+    if He % tpn or Tg % rc or Tg % 128 or rc % 32 or He % 128:
+        raise ValueError(f"pool grid AG tiles {tpn} / {rc} do not fit He {He} Tg {Tg}")
+    nsem = 2 * len(_GAG_KINDS)
+
+    def kernel(lm, f8_ref, fs_ref, sm_ref, wp_ref, *refs):
+        if gj:
+            # previous (xa, sa) aliased to ours, then group 0's semaphores
+            sems = refs[2 : 2 + nsem]
+            xa, sa = refs[2 + nsem : 4 + nsem]
+        else:
+            xa, sa = refs[:2]
+            sems = refs[2 : 2 + nsem]
+        xe_v, xs_v, pooled, ssq, amx, xsc, lsem = refs[4 + nsem if gj else 2 + nsem :]
+        p = pl.program_id(0)
+        # axis_index: the named-axis effect marks the kernel as communicating (mesh info)
+        me = jax.lax.axis_index(axis).astype(jnp.int32)
+        col = GridColl(
+            tp,
+            me,
+            {k: (sems[2 * i], sems[2 * i + 1]) for i, k in enumerate(_GAG_KINDS)},
+        )
+        kp = [("xe", xa), ("xs", sa)]
+
+        @pl.when(p == 0)
+        def _():
+            if gj:
+                with _scope("pa_gag_relay"):
+                    col.ag_relay(kp, gj - 1)
+            else:
+                # every peer's xa is allocated before anyone writes into it
+                with _scope("pa_xe_barrier"):
+                    col.barrier()
+
+        _pool_step(
+            c, p, nP, tpn, rc, f8_ref, fs_ref, sm_ref, wp_ref, pooled, ssq, amx, xsc,
+            xe_v, xs_v,
+        )  # fmt: skip
+
+        @pl.when(p == nP - 1)
+        def _():
+            cps = (
+                pltpu.make_async_copy(xe_v, xa.at[gj, me], lsem.at[0]),
+                pltpu.make_async_copy(xs_v, sa.at[gj, me], lsem.at[1]),
+            )
+            for cp in cps:
+                cp.start()
+            for cp in cps:
+                cp.wait()
+            with _scope("pa_gag_start"):
+                col.ag_start(kp, gj)
+
+    def whole(*shape):
+        return pl.BlockSpec(shape, lambda p, lm: (0,) * len(shape))
+
+    # HBM: peers write these by remote DMA, XLA must not stage them in another memory
+    anyspec = pl.BlockSpec(memory_space=pltpu.HBM)
+    semspec = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
+    grid_spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=1,
+        grid=(nP,),
+        in_specs=[
+            whole(*((Tg, H) if flat else (tp, Tg, qd))),
+            whole(Tg, 1),
+            pl.BlockSpec((None, SMALL_ROWS, H), lambda p, lm: (lm[0], 0, 0)),
+            pl.BlockSpec((None, H, tpn), lambda p, lm: (lm[0], 0, p)),
+        ]
+        + ([anyspec, anyspec] + [semspec] * nsem if gj else []),
+        out_specs=(anyspec, anyspec) + ((semspec,) * nsem if not gj else ()),
+        scratch_shapes=[
+            pltpu.VMEM((Tg, nk, 128), _FP8),
+            pltpu.VMEM((1, Tg), _F32),
+            pltpu.VMEM((Tg, He), _F32),
+            pltpu.VMEM((Tg, 1), _F32),
+            pltpu.VMEM((Tg, 1), _F32),
+            pltpu.VMEM((Tg, 1), _F32),
+            pltpu.SemaphoreType.DMA((2,)),
+        ],
+    )
+    params = pltpu.CompilerParams(
+        dimension_semantics=("arbitrary",),
+        vmem_limit_bytes=60 * 2**20,
+        # only group 0 holds the barrier
+        collective_id=None if gj else collective_id,
+    )
+
+    def call(layer: int, me, f8, fs, smalls, wpool, prev=()):
+        if bool(prev) != bool(gj):
+            raise ValueError("pool grid AG: groups j > 0 take group 0's outputs")
+        lm = jnp.stack([jnp.asarray(layer, jnp.int32), me.astype(jnp.int32)])
+        n_in = 5
+        return pl.pallas_call(
+            kernel,
+            grid_spec=grid_spec,
+            out_shape=(
+                jax.ShapeDtypeStruct((ng, tp, Tg, nk, 128), _FP8),
+                jax.ShapeDtypeStruct((ng, tp, 1, Tg), _F32),
+            )
+            + ((pltpu.SemaphoreType.DMA((ng,)),) * nsem if not gj else ()),
+            compiler_params=params,
+            input_output_aliases={n_in: 0, n_in + 1: 1} if gj else {},
+            name=f"muse_sptp_pa_pool_gag_t{c.rows}_p{tpn}{'_f' if flat else ''}_g{gj}of{ng}",
+        )(lm, f8, fs, smalls, wpool, *prev)
+
+    return call
+
+
+def gag_wait_call(c: PFConfig, ng: int, axis: str = "model"):
+    """(lyr_me, xa, sa, *sems) -> (xa, sa) gathered: relays the last group, sends every group's
+    blocks to the partner core and waits for all of it."""
+    tp = c.tp
+    nsem = 2 * len(_GAG_KINDS)
+
+    def kernel(lm, xa_in, sa_in, *refs):
+        sems = refs[:nsem]
+        xa, sa = refs[nsem:]
+        me = jax.lax.axis_index(axis).astype(jnp.int32)
+        col = GridColl(
+            tp,
+            me,
+            {k: (sems[2 * i], sems[2 * i + 1]) for i, k in enumerate(_GAG_KINDS)},
+        )
+        kp = [("xe", xa), ("xs", sa)]
+        with _scope("pa_gag_wait"):
+            col.ag_relay(kp, ng - 1)
+            for j in range(ng):
+                col.ag_to_partner(kp, j)
+            for j in range(ng):
+                col.ag_wait(kp, j)
+
+    # HBM: peers write these by remote DMA, XLA must not stage them in another memory
+    anyspec = pl.BlockSpec(memory_space=pltpu.HBM)
+    semspec = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
+
+    def call(layer: int, me, xa, sa, *sems):
+        lm = jnp.stack([jnp.asarray(layer, jnp.int32), me.astype(jnp.int32)])
+        with _scope("sp_xe_wait"):
+            return pl.pallas_call(
+                kernel,
+                grid_spec=pltpu.PrefetchScalarGridSpec(
+                    num_scalar_prefetch=1,
+                    in_specs=[anyspec, anyspec] + [semspec] * nsem,
+                    out_specs=(anyspec, anyspec),
+                ),
+                out_shape=(
+                    jax.ShapeDtypeStruct(xa.shape, xa.dtype),
+                    jax.ShapeDtypeStruct(sa.shape, sa.dtype),
+                ),
+                input_output_aliases={1: 0, 2: 1},
+                name=f"muse_sptp_pa_gag_wait_t{c.rows}",
+            )(lm, xa, sa, *sems)
+
+    return call

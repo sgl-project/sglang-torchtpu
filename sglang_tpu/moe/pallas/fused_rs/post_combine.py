@@ -171,16 +171,20 @@ def _pair_combine_scatter_kernel(
     w_scatter: bool = False,
     out_q8: int = 0,
     pipe: bool = False,
+    f32_rows: bool = False,
 ):
     """Pallas kernel: block sum + RMSNorm + top-k weight + VMEM scatter-add.
 
     q8_blocks > 0: that many more blocks arrive as e4m3 rows with f32 row scales.
     w_scatter: the weights are SMEM scalars applied per row in the scatter loop.
     out_q8 1: also each token's amax over its bf16 output row; 2: e4m3 rows (row / scale,
-    scale = amax / 448) and the scales instead of the bf16 rows.
+    scale = amax / 448) and the scales instead of the bf16 rows; 3: those e4m3 rows as a
+    token-major [chunk, h1 * h2] matrix (a dot's lhs layout).
     pipe: step s's scatter-add runs in straight-line code beside step s + 1's norm pass (two
     row buffers, three input slots), so its load / store chain fills the VALU-bound pass;
     same ops in the same order per accumulator row.
+    f32_rows (with pipe): no bf16 rounding of the block sum (y), the normed row (z) or the
+    weighted row; numerics change.
     """
     if w_scatter:
         ws_ref, x_hbm_ref, gain_ref, *refs = refs
@@ -197,7 +201,7 @@ def _pair_combine_scatter_kernel(
         n_in = 2 if q8_blocks else 0
         amax_ref = refs[n_in + 1]
         refs = refs[: n_in + 1] + refs[n_in + 2 :]
-        if out_q8 == 2:
+        if out_q8 >= 2:
             q8_buf = refs[-1]
             refs = refs[:-1]
     if q8_blocks:
@@ -308,11 +312,14 @@ def _pair_combine_scatter_kernel(
         # unconditional (no branch splitting the block): the last two refetch the last step,
         # waited after the loop
         _start_in((step + 2) % 3, jnp.minimum(step + 2, num_steps - 1))
-        y = acc.astype(x_buf_ref.dtype).astype(jnp.float32) * gain_ref[...][None]
+        if f32_rows:
+            y = acc * gain_ref[...][None]
+        else:
+            y = acc.astype(x_buf_ref.dtype).astype(jnp.float32) * gain_ref[...][None]
         sum_sq = jnp.sum(jnp.sum(y * y, axis=1), axis=-1, keepdims=True)
-        z = (y * jax.lax.rsqrt(sum_sq / hidden + eps)[:, :, None]).astype(
-            x_buf_ref.dtype
-        )
+        z = y * jax.lax.rsqrt(sum_sq / hidden + eps)[:, :, None]
+        if not f32_rows:
+            z = z.astype(x_buf_ref.dtype)
         rbuf[...] = z.astype(rbuf.dtype)
 
     def _scatter(step, rbuf):
@@ -320,11 +327,16 @@ def _pair_combine_scatter_kernel(
         for r in range(rb):
             t = tok_ref[base + r]
             row = rbuf[r].astype(jnp.float32) * ws_ref[base + r]
-            row = row.astype(rbuf.dtype).astype(jnp.float32)
+            if not f32_rows:
+                row = row.astype(rbuf.dtype).astype(jnp.float32)
             acc_ref[t] = acc_ref[t] + row
 
     if pipe:
-        bufs = (row_buf_ref.at[pl.ds(0, rb)], row_buf2_ref)
+        bufs = (
+            (row_buf2_ref.at[0], row_buf2_ref.at[1])
+            if f32_rows
+            else (row_buf_ref.at[pl.ds(0, rb)], row_buf2_ref)
+        )
         _main(0, bufs[0])
 
         def _pair(k, carry):
@@ -343,6 +355,32 @@ def _pair_combine_scatter_kernel(
             _wait_in(k % 3)
     else:
         jax.lax.fori_loop(0, num_steps, _step, 0)
+
+    def _store_acc_tok(c, carry):
+        # out_q8 3: a token's [h1, h2] row as one [out_b, h1 * h2] row: chunk j of out_b tokens
+        # is one stride-h1 load of the accumulator
+        acc2 = acc_ref.reshape(chunk_size * h1, h2)
+        ys = [
+            acc2[pl.ds(c * out_b * h1 + j, out_b, stride=h1), :]
+            .astype(row_buf_ref.dtype)
+            .astype(jnp.float32)
+            for j in range(h1)
+        ]
+        m = jnp.abs(ys[0])
+        for yj in ys[1:]:
+            m = jnp.maximum(m, jnp.abs(yj))
+        sc = jnp.maximum(jnp.max(m, axis=-1, keepdims=True), 1e-30) / 448.0
+        for j, yj in enumerate(ys):
+            q8_buf[:, j * h2 : (j + 1) * h2] = (yj / sc).astype(q8_buf.dtype)
+        amax_ref[pl.ds(c * out_b, out_b), :] = sc
+        cp = pltpu.make_async_copy(
+            src_ref=q8_buf,
+            dst_ref=o_hbm_ref.at[pl.ds(c * out_b, out_b)],
+            sem=out_sem.at[0],
+        )
+        cp.start()
+        cp.wait()
+        return carry
 
     def _store_acc(c, carry):
         y = acc_ref[pl.ds(c * out_b, out_b)].astype(row_buf_ref.dtype)
@@ -371,7 +409,9 @@ def _pair_combine_scatter_kernel(
         ).wait()
         return carry
 
-    jax.lax.fori_loop(0, chunk_size // out_b, _store_acc, 0)
+    jax.lax.fori_loop(
+        0, chunk_size // out_b, _store_acc_tok if out_q8 == 3 else _store_acc, 0
+    )
 
 
 def pair_post_combine_scatter(
@@ -419,6 +459,11 @@ def pair_post_combine_scatter(
             "SGLANG_TPU_FUSED_RS_COMBINE_PIPE pairs steps of the w_scatter combine: "
             f"COMBINE_W_SCATTER=1 and an even step count >= 4, got {num_steps}"
         )
+    f32_rows = tpu_envs.SGLANG_TPU_FUSED_RS_COMBINE_F32.get()
+    if f32_rows and not pipe:
+        raise ValueError(
+            "SGLANG_TPU_FUSED_RS_COMBINE_F32 is a COMBINE_PIPE variant: set it"
+        )
     ns = 3 if pipe else 2
     if w_scatter:
         in_specs = [hbm, vmem]
@@ -438,7 +483,8 @@ def pair_post_combine_scatter(
             pltpu.VMEM((ns, q8_blocks, rb, recv_q8_scale.shape[-1]), jnp.float32),
         ]
     out_shape = jax.ShapeDtypeStruct(
-        (chunk_size, h1, h2), jnp.float8_e4m3fn if out_q8 == 2 else out_dtype
+        (chunk_size, h1 * h2) if out_q8 == 3 else (chunk_size, h1, h2),
+        jnp.float8_e4m3fn if out_q8 >= 2 else out_dtype,
     )
     out_specs = hbm
     out_scratch = []
@@ -447,6 +493,8 @@ def pair_post_combine_scatter(
         out_specs = (hbm, vmem)
     if out_q8 == 2:
         out_scratch = [pltpu.VMEM((out_b, h1, h2), jnp.float8_e4m3fn)]
+    elif out_q8 == 3:
+        out_scratch = [pltpu.VMEM((out_b, h1 * h2), jnp.float8_e4m3fn)]
     out = pl.pallas_call(
         functools.partial(
             _pair_combine_scatter_kernel,
@@ -460,6 +508,7 @@ def pair_post_combine_scatter(
             w_scatter=w_scatter,
             out_q8=out_q8,
             pipe=pipe,
+            f32_rows=f32_rows,
         ),
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -474,7 +523,13 @@ def pair_post_combine_scatter(
                 pltpu.SemaphoreType.DMA((ns,)),
                 pltpu.SemaphoreType.DMA((1,)),
                 *out_scratch,
-                *([pltpu.VMEM((rb, h1, h2), out_dtype)] if pipe else []),
+                *(
+                    [pltpu.VMEM((2, rb, h1, h2), jnp.float32)]
+                    if f32_rows
+                    else [pltpu.VMEM((rb, h1, h2), out_dtype)]
+                    if pipe
+                    else []
+                ),
             ],
         ),
         compiler_params=pltpu.CompilerParams(
@@ -484,7 +539,8 @@ def pair_post_combine_scatter(
         name=f"pair_post_combine_scatter-C_{chunk_size}-R_{rows}"
         + (f"-q8_{q8_blocks}" if q8_blocks else "")
         + (f"-oq{out_q8}" if out_q8 else "")
-        + ("-pipe" if pipe else ""),
+        + ("-pipe" if pipe else "")
+        + ("-f32" if f32_rows else ""),
     )(*args)
     if out_q8:
         return out[0].reshape(chunk_size, h1 * h2), out[1]
