@@ -13,7 +13,7 @@ import torch
 from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache import memory_pool
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu import tpu_platform
 from sglang_tpu.envs import envs as tpu_envs
@@ -21,7 +21,14 @@ from sglang_tpu.hooks import k3_program as hooks
 from sglang_tpu.k3_programs import sglang_pools
 from sglang_tpu.k3_programs.kimi_k3.layout import KDA, MLA
 
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+# Needs jax (sglang_pools imports the programs' pool layout), which the CPU
+# runners do not install; test_k3_programs_nightly.py runs it in the TPU nightly.
+register_tpu_ci(
+    est_time=30,
+    suite="nightly-tpu-4-v7",
+    nightly=True,
+    disabled="runs in the TPU nightly through test_k3_programs_nightly.py",
+)
 
 PAGE = 8192  # one logical block in bf16: 32 ranks x 256 tokens
 
