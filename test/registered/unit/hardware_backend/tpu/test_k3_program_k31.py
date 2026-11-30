@@ -1268,6 +1268,32 @@ class TestVerifyFusedTail(CustomTestCase):
             self._tail(positions, tables, (6,), targets=[2, 4], sources=[3, 9], heads=8)
         )
 
+    def test_chunked_state_copy(self):
+        """KernelConfig.verify_tail_state_chunks: the post-states copied in
+        chunks along the layers (each written once it lands) give the same
+        banks, one and two sequences, repeated null-slot targets."""
+        from unittest import mock
+
+        from sglang_tpu.k3_programs.kimi_k3 import config as kconfig
+        from sglang_tpu.k3_programs.kimi_k3.kernels import paged
+
+        if not self._interpretable():
+            self.skipTest("Pallas TPU interpret mode unavailable")
+        for chunks in (2, 3, 7):
+            config = kconfig.KernelConfig(verify_tail_state_chunks=chunks)
+            with (
+                self.subTest(chunks=chunks),
+                mock.patch.object(paged, "_config", return_value=config),
+            ):
+                tables = np.tile(np.array([[3, 1, 4, 2]], np.int32), (8, 1))
+                positions = 512 * 37 + 29 + np.arange(8, dtype=np.int32)
+                list(self._tail(positions, tables, (5,), [3], [6]))
+                positions = np.tile(512 * 70 + 250 + np.arange(8, dtype=np.int32), 2)
+                tables = np.repeat(
+                    np.array([[0, 0, 2, 0], [0, 0, 5, 0]], np.int32), 8, axis=0
+                )
+                list(self._tail(positions, tables, (6,), [0, 0], [7, 12]))
+
 
 class TestVerifyFusedTailOps(CustomTestCase):
     """The verify ops' plumbing for KernelConfig.verify_fused_tail (Pallas

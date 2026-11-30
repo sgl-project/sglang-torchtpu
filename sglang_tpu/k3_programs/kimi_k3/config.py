@@ -439,6 +439,12 @@ class KernelConfig:
     # runs the DSA commit under the first KDA post-state's reads. The same
     # bytes (bit-identical).
     verify_fused_tail: bool = False
+    # With verify_fused_tail: the commit's copy of each accepted KDA post-state
+    # (HBM -> VMEM -> HBM, 69 layers of [3, 128, 128] FP32 a bank) moves in this
+    # many chunks along the layers, each written back once it has landed, so
+    # the writes overlap the reads (0 or 1: one read, then one write). The
+    # same bytes (bit-identical).
+    verify_tail_state_chunks: int = 0
     # 16-row decode steps: records in the instruction-overlay allocation table
     # (XLA's xla_tpu_overlay_allocation_table_size; 0: the compiler's 10). At
     # 16 rows the KDA layers' overlays are larger than IMEM. With 2 records
