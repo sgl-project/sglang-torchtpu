@@ -5494,5 +5494,162 @@ class TestTpu1P1DWave44HostOpt(CustomTestCase):
         self.assertEqual(transfer_polls, [17, 18])
 
 
+class TestTpu1P1DWave45HostOpt(CustomTestCase):
+    def test_process_decode_queue_skips_deferred_prealloc_when_prealloc_queue_empty(self):
+        import sglang.srt.disaggregation.decode as decode_mod
+        from sglang.srt.disaggregation.decode import SchedulerDisaggregationDecodeMixin
+
+        def _make_sched(prealloc_queue):
+            return SimpleNamespace(
+                scheduler_stage_metrics=None,
+                enable_decode_hicache=False,
+                tree_cache=SimpleNamespace(linker=None),
+                req_to_token_pool=SimpleNamespace(size=8, available_size=lambda: 8),
+                max_running_requests=4,
+                waiting_queue=[],
+                running_batch=SimpleNamespace(is_empty=lambda: True, reqs=[]),
+                enable_hisparse=False,
+                enable_priority_scheduling=False,
+                grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
+                should_process_last_batch_early=lambda lb: False,
+                disagg_decode_prealloc_queue=SimpleNamespace(
+                    queue=prealloc_queue,
+                    retracted_queue=[],
+                    publish_pending_destinations=lambda: None,
+                    move_resumed=lambda dst: None,
+                ),
+                disagg_decode_transfer_queue=SimpleNamespace(
+                    queue=[],
+                    resolve_deferred_releases=lambda: None,
+                    publish_pending_metadata=lambda: None,
+                    move_transferred=lambda dst: [],
+                ),
+            )
+
+        disagg = SimpleNamespace(
+            disaggregation_decode_enable_offload_kvcache=False,
+            disaggregation_decode_polling_interval=1,
+            disaggregation_decode_host_receive_threshold=1.0,
+        )
+        with (
+            patch.object(decode_mod, "_is_tpu", True),
+            patch.object(decode_mod, "get_disagg", return_value=disagg),
+        ):
+            empty_sched = _make_sched([])
+            self.assertFalse(
+                SchedulerDisaggregationDecodeMixin.process_decode_queue(
+                    empty_sched, defer_prealloc=True
+                )
+            )
+            non_empty_sched = _make_sched([object()])
+            self.assertTrue(
+                SchedulerDisaggregationDecodeMixin.process_decode_queue(
+                    non_empty_sched, defer_prealloc=True
+                )
+            )
+
+    def test_move_preallocated_inner_skips_budget_scan_when_slots_exhausted_or_unready(self):
+        import sglang.srt.disaggregation.decode as decode_mod
+        from sglang.srt.disaggregation.decode import DecodePreallocQueue
+        from sglang.srt.managers.req_types import FINISH_ABORT
+
+        budget_calls = [0]
+
+        def _make_q(items, *, meta_avail=1, req_avail=1, host_threshold=1.0):
+            q = object.__new__(DecodePreallocQueue)
+            q.pp_size = 1
+            q.gloo_group = None
+            q.queue = SimpleNamespace(
+                items=lambda: items,
+                reorder=lambda new_q: None,
+                __bool__=lambda self: bool(items),
+            )
+            q.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
+                available_size=lambda: meta_avail
+            )
+            q.req_to_token_pool = SimpleNamespace(available_size=lambda: req_avail)
+            q.transfer_queue = SimpleNamespace(queue=[])
+            q.token_to_kv_pool_allocator = SimpleNamespace(
+                page_size=512, window_pool_names=lambda: ()
+            )
+            q._host_staged_admission_stats = None
+            q._defer_publish = False
+            q._resolve_pending_reqs = lambda: None
+            q._update_handshake_waiters = lambda *a, **k: None
+            q._uses_swa_tail_prealloc = lambda: False
+            q._uses_swa_reservation = lambda: False
+            q._hicache_pending_restore_tokens = lambda: 0
+
+            def _alloc_budgets(*a, **k):
+                budget_calls[0] += 1
+                return 0
+
+            q._allocatable_token_budgets = _alloc_budgets
+            released = []
+            q.scheduler = SimpleNamespace(
+                enable_priority_scheduling=False,
+                running_batch=SimpleNamespace(reqs=[]),
+                output_streamer=SimpleNamespace(stream_output=lambda *a, **k: None),
+                request_retirer=SimpleNamespace(
+                    release=lambda req, checkpoint=False: released.append(req.rid)
+                ),
+            )
+            return q, released
+
+        # Case 1: metadata buffers exhausted, still releases aborted item & skips budget scan.
+        aborted = SimpleNamespace(
+            waiting_for_input=False,
+            kv_receiver=SimpleNamespace(clear=lambda: None),
+            req=SimpleNamespace(
+                rid="aborted-1",
+                finished_reason=FINISH_ABORT("client gone"),
+                return_logprob=False,
+            ),
+        )
+        ready = SimpleNamespace(
+            waiting_for_input=True,
+            kv_receiver=SimpleNamespace(clear=lambda: None),
+            req=SimpleNamespace(rid="ready-1", finished_reason=None, return_logprob=False),
+        )
+        disagg1 = SimpleNamespace(
+            disaggregation_decode_host_receive_threshold=1.0,
+            disaggregation_decode_enable_radix_cache=False,
+        )
+        mem_cfg = SimpleNamespace(disable_radix_cache=True)
+        with (
+            patch.object(decode_mod, "get_disagg", return_value=disagg1),
+            patch.object(decode_mod, "get_memory", return_value=mem_cfg),
+        ):
+            q1, rel1 = _make_q([aborted, ready], meta_avail=0, req_avail=4)
+            pre1, fail1 = DecodePreallocQueue._move_preallocated_inner(q1, [])
+            self.assertEqual((pre1, len(fail1), rel1, budget_calls[0]), ([], 1, ["aborted-1"], 0))
+
+            # Case 2: req_to_token_pool full under threshold==1 -> skips budget scan.
+            q2, _ = _make_q([ready], meta_avail=4, req_avail=0)
+            pre2, fail2 = DecodePreallocQueue._move_preallocated_inner(q2, [])
+            self.assertEqual((pre2, fail2, budget_calls[0]), ([], [], 0))
+
+            # Case 3: all items still Bootstrapping (waiting_for_input=False) -> skips budget scan.
+            unready = SimpleNamespace(
+                waiting_for_input=False,
+                kv_receiver=SimpleNamespace(clear=lambda: None),
+                req=SimpleNamespace(rid="boot-1", finished_reason=None, return_logprob=False),
+            )
+            q3, _ = _make_q([unready], meta_avail=4, req_avail=4)
+            pre3, fail3 = DecodePreallocQueue._move_preallocated_inner(q3, [])
+            self.assertEqual((pre3, fail3, budget_calls[0]), ([], [], 0))
+
+    def test_prefetch_prefill_dp_rank_queries_fast_exits_when_empty(self):
+        from sglang.srt.disaggregation.decode import DecodePreallocQueue
+
+        q = object.__new__(DecodePreallocQueue)
+        q.queue = []
+        q._prefill_dp_rank_queries = {}
+        called = [0]
+        q._reqs_awaiting_prefill_dp_rank = lambda: called.__setitem__(0, called[0] + 1) or []
+        DecodePreallocQueue.prefetch_prefill_dp_rank_queries(q)
+        self.assertEqual(called[0], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
