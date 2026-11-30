@@ -538,6 +538,13 @@ class TpuEnvs:
     # chunk is masked by key column only (MKConfig.attn_col_mask).
     SGLANG_TPU_MUSE_MK_ATTN_SKIP_IDLE = EnvBool(False)
     SGLANG_TPU_MUSE_MK_ATTN_COL_MASK = EnvBool(False)
+    # Decode global-layer attention (4-token verify step): fp8 x fp8 QK with per-row Q scales;
+    # PV with fp8 P: 1 one scale per row and chunk pair, 2 one per row and 512-key sub-block.
+    SGLANG_TPU_MUSE_MK_ATTN_FP8_QK = EnvBool(False)
+    SGLANG_TPU_MUSE_MK_ATTN_FP8_PV = EnvInt(0)
+    # The pipelined global loop also takes the request's last chunks (masked last step) instead
+    # of the unpipelined two-stream loop.
+    SGLANG_TPU_MUSE_MK_ATTN_TAIL = EnvBool(False)
     # pages_swa windows DMA'd into SMEM instead of the whole table: "auto" (when the two page
     # tables exceed the SMEM budget), "1" or "0" (forced, e.g. to A/B the two paths)
     SGLANG_TPU_MUSE_MK_SWA_WINDOW_TABLE = EnvStr("auto")

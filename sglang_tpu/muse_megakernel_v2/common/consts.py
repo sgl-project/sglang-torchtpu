@@ -18,6 +18,8 @@ FP4_PACK = 8
 FP4_GROUP = 16
 E2M1_MAX = 6.0  # fp4 e2m1's largest magnitude
 QBLOCK_SIZES = (64, 128, 256)  # SGLANG_TPU_MUSE_MK_QBLOCK: K rows per scale row
+# keys per fp8 P scale (attn_fp8_pv=2)
+FP8_P_SUB = 512
 
 
 # small-slab rows (replicated per layer, f32, width = hidden)
