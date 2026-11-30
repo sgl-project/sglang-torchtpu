@@ -146,6 +146,11 @@ jobs:
               - 'python/sglang/multimodal_gen/runtime/models/dits/wan_animate_2.py'
               - 'python/sglang/multimodal_gen/runtime/models/dits/wan_animate_2_block.py'
               - 'python/sglang/multimodal_gen/configs/pipeline_configs/wan.py'
+              # FLUX.2 text encoder sizes for encoder folding, the folding rule, and
+              # their core test.
+              - 'python/sglang/multimodal_gen/configs/models/encoders/flux_2.py'
+              - 'python/sglang/multimodal_gen/runtime/models/encoders/base.py'
+              - 'python/sglang/multimodal_gen/test/unit/test_flux2_text_encoder_fold.py'
               - 'python/pyproject_tpu.toml'
               - 'benchmark/tpu/**'
               - 'docker/tpu.Dockerfile'
