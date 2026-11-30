@@ -529,9 +529,12 @@ def moe_gmm_local_rs_nodedup(
     gather_in_gmm1 = (
         tpu_envs.SGLANG_TPU_FUSED_RS_GATHER_IN_GMM1.get() if expert_tp else 0
     )
+    gather_b = tpu_envs.SGLANG_TPU_FUSED_RS_GATHER_B.get() if gather_in_gmm1 else 0
+    gather_b_gmm2 = bool(gather_b) and tpu_envs.SGLANG_TPU_FUSED_RS_GATHER_B_GMM2.get()
     qblock_small_m = (
         tpu_envs.SGLANG_TPU_FUSED_RS_QBLOCK_SMALL_M.get() if fp4_w4a16 else 0
     )
+    qblock_gmm2_m = tpu_envs.SGLANG_TPU_FUSED_RS_QBLOCK_GMM2_M.get() if fp4_w4a16 else 0
     out_buf = gmm_v2_fused_rs_nodedup(
         hidden_states_local,
         w1,
@@ -577,7 +580,10 @@ def moe_gmm_local_rs_nodedup(
         pair_send_bucket=pair_send_bucket,
         pair_src_table=pair_src_table,
         gather_in_gmm1=gather_in_gmm1,
+        gather_b=gather_b,
+        gather_b_gmm2=gather_b_gmm2,
         qblock_small_m=qblock_small_m,
+        qblock_gmm2_m=qblock_gmm2_m,
     )
 
     # Post-kernel: apply topk weights and reduce over top_k. Stay in bf16

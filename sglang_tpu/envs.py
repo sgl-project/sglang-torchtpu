@@ -670,6 +670,10 @@ class TpuEnvs:
     # across (VMEM: slots x tile_m x hidden x 2 B). Measured on the Muse Spark expert-TP
     # call: 6 slots -1.5% per layer vs 3, 8 slots -2%.
     SGLANG_TPU_FUSED_RS_STAGING_SLOTS = EnvInt(3)
+    # Expert-TP LOCAL_ROWS fp4 calls (4096+ token chunks): tile_m override (0 = tuned table).
+    SGLANG_TPU_FUSED_RS_LOCAL_ROWS_TILE_M = EnvInt(0)
+    # Fused-RS nodedup kernel: scoped VMEM limit as a fraction of VMEM capacity.
+    SGLANG_TPU_FUSED_RS_VMEM_LIMIT_FRAC = EnvFloat(0.95)
     # Fused-RS: when an expert's W1 and W2 each fit one DMA, they alternate between the two
     # weight buffers by expert parity and the next expert's are fetched at the start of a tile,
     # behind its whole compute, instead of one buffer refilled between matmuls (exact).
@@ -715,6 +719,18 @@ class TpuEnvs:
     # 256-K block with the fp4 codes pushed as e4m3 and the block scale applied to the f32
     # partial (half the weight pushes; numerics change). 0 = off; 64 measured best.
     SGLANG_TPU_FUSED_RS_QBLOCK_SMALL_M = EnvInt(0)
+    # The same for GMM2 only, up to this many rows (K=512: two blocks, so the f32 rescale stays
+    # cheap in large buckets). 0 = QBLOCK_SMALL_M.
+    SGLANG_TPU_FUSED_RS_QBLOCK_GMM2_M = EnvInt(0)
+    # Fused-RS direct stage: GMM2 columns per staging store group (0 = one bf16 sublane tile,
+    # 2048). Smaller groups give the scheduler shorter relayout runs to overlap with matmuls.
+    SGLANG_TPU_FUSED_RS_STAGE_GROUP_COLS = EnvInt(0)
+    # Fused-RS GMM1 (fused activation, whole K): matmul gate and up column blocks in pairs and
+    # finish each pair's activation and store while the next pair runs (same ops; exact).
+    SGLANG_TPU_FUSED_RS_GMM1_PAIR_EPI = EnvBool(False)
+    # GATHER_IN_GMM1 / Q8_IN_GMM1 work placed ahead of the matmuls in the GMM1 bucket branch
+    # (program order only; the LLO scheduler otherwise leaves it after the last push).
+    SGLANG_TPU_FUSED_RS_GMM1_PRE_ISSUE = EnvBool(False)
     # Fused-RS: extra row buckets (comma list, multiples of the sublane tiling) added
     # to the power-of-two buckets; exact.
     SGLANG_TPU_FUSED_RS_EXTRA_M_BUCKETS = EnvStr(None)
@@ -738,6 +754,11 @@ class TpuEnvs:
     # Fused-RS expert TP: the first N row gathers of tile g + 1 are issued inside GMM1(g)'s
     # straight-line code (co-issued with the matmul) instead of in a scalar loop before it.
     SGLANG_TPU_FUSED_RS_GATHER_IN_GMM1 = EnvInt(0)
+    # With GATHER_IN_GMM1: the next N row gathers of tile g + 1 as well, on their own semaphore,
+    # waited only when the tile has more rows than the GMM1 prefix (else one tile later).
+    SGLANG_TPU_FUSED_RS_GATHER_B = EnvInt(0)
+    # GATHER_B rows are issued in GMM2(g)'s straight-line code instead of GMM1(g)'s.
+    SGLANG_TPU_FUSED_RS_GATHER_B_GMM2 = EnvBool(False)
     # e4m3 pair path: piece offsets by masking the run length (no running sum), the q8 and
     # scale DMAs of a piece under one predicate, pieces >= 64 rows behind one branch.
     SGLANG_TPU_FUSED_RS_PAIR_MASK_OFFSETS = EnvBool(False)

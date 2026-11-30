@@ -563,8 +563,12 @@ def kernel_main_fused_rs(
     pair_send_bucket: bool = False,  # sibling send: one bucket-sized DMA from GMM2
     pair_src_table: bool = False,  # run start rows from a metadata table
     gather_in_gmm1: int = 0,  # first rows of tile g + 1's gather issued inside GMM1(g)
+    gather_b: int = 0,  # the next rows of that gather, on gather_b_sem_ref
+    gather_b_gmm2: bool = False,  # gather_b rows issued in GMM2(g) instead of GMM1(g)
+    gather_b_sem_ref=None,  # DMA (2,): gather_b rows per gather buffer
     idx16: bool = False,  # lhs_indices_ref: two 16-bit token ids per int32
     qblock_small_m: int = 0,  # buckets of <= this many rows: e4m3 codes, scale after each dot
+    qblock_gmm2_m: int = 0,  # the same for GMM2 alone, up to this many rows
 ):
     """Fused gather + GMM1 + act + GMM2 + ICI direct-write kernel.
 
@@ -1016,11 +1020,11 @@ def kernel_main_fused_rs(
         and tile_n2 % (_sls_out * num_lanes) == 0
     )
 
-    def _bucket_cfgs(cfgs, m_rows):
+    def _bucket_cfgs(cfgs, m_rows, qblock_m=qblock_small_m):
         # Few rows: a 256-K dot per scale block with e4m3 codes pushes half the weight vregs;
         # the per-block f32 rescale grows with rows, so large buckets keep cfgs.
         tiles = dataclasses.replace(cfgs.tiles, tile_m=m_rows)
-        if m_rows > qblock_small_m:
+        if m_rows > qblock_m:
             return dataclasses.replace(cfgs, tiles=tiles)
         return dataclasses.replace(
             cfgs,
@@ -1059,6 +1063,8 @@ def kernel_main_fused_rs(
                 bias=w1_bias_tile.at[:, pl.ds(0, tile_n1)] if has_bias else None,
             )
             w1_weights = FusedWeightsRef(gate=w1_gate, up=w1_up)
+        if gmm1_pre_issue:
+            _gmm1_side_work(gm_id, n_id, k_id)
         inner_kernel(
             lhs_data,
             w1_weights,
@@ -1078,8 +1084,16 @@ def kernel_main_fused_rs(
             _gm_id=0,
             _n_id=n_id,
         )
+        if not gmm1_pre_issue:
+            _gmm1_side_work(gm_id, n_id, k_id)
+
+    gmm1_pre_issue = tpu_envs.SGLANG_TPU_FUSED_RS_GMM1_PRE_ISSUE.get()
+
+    def _gmm1_side_work(gm_id, n_id, k_id):
         if gather_in_gmm1 and n_id == 0 and k_id == 0:
             _gather_prefix(gm_id + 1)
+            if gather_b and not gather_b_gmm2:
+                _gather_b(gm_id + 1)
         if q8_in_gmm1 and n_id == 0 and k_id == 0:
             # Straight-line code in the bucket branch: co-issues with the matmul (no shared
             # refs). Tiles 0 and 1 recompute tile 0's blocks from a stale ring; GMM1(2)
@@ -1094,7 +1108,7 @@ def kernel_main_fused_rs(
         if _ablate & {"nocompute", "nogmm2"}:
             return
         sem_id = gm_id % 2
-        _cfgs2 = _bucket_cfgs(cfgs2, m_rows)
+        _cfgs2 = _bucket_cfgs(cfgs2, m_rows, max(qblock_small_m, qblock_gmm2_m))
         lhs_data = intermediate_ref[
             pl.ds(0, m_rows // dims.size_lhs_sublane),
             :,
@@ -1130,6 +1144,8 @@ def kernel_main_fused_rs(
             _gm_id=0,
             _n_id=n_id,
         )
+        if gather_b and gather_b_gmm2 and n_id == 0 and k_id == 0:
+            _gather_b(gm_id + 1)
         if pair_send_bucket and n_id == 0 and k_id == 0 and not _no_ring:
             # after the staging stores in program order; the credit was waited before GMM2
             stg = gm_id % staging_slots
@@ -1253,6 +1269,34 @@ def kernel_main_fused_rs(
                 sem=gather_sem_ref.at[g % 2],
             ).start()
 
+    def _gather_b(g):
+        """Rows [gather_in_gmm1, + gather_b) of tile g, unconditional as in _gather_prefix."""
+        m_s = metadata_ref.gm_id_to_m_offset[g]
+        dst0 = m_s % _sls_g
+        last = _num_idx_rows - 1
+        for i in range(gather_in_gmm1, gather_in_gmm1 + gather_b):
+            src_row = _lhs_idx(jnp.minimum(m_s + i, last)) // _gather_div
+            pltpu.make_async_copy(
+                src_ref=hidden_states_ref.at[pl.ds(src_row, 1), :, :],
+                dst_ref=gathered_lhs_2x_ref.at[g % 2, pl.ds(dst0 + i, 1), :, :],
+                sem=gather_b_sem_ref.at[g % 2],
+            ).start()
+
+    def _gather_b_wait(g):
+        dst0 = metadata_ref.gm_id_to_m_offset[g] % _sls_g + gather_in_gmm1
+        pltpu.make_async_copy(
+            src_ref=gathered_lhs_2x_ref.at[g % 2, pl.ds(dst0, gather_b), :, :],
+            dst_ref=gathered_lhs_2x_ref.at[g % 2, pl.ds(dst0, gather_b), :, :],
+            sem=gather_b_sem_ref.at[g % 2],
+        ).wait()
+
+    def _tile_rows(g):
+        return metadata_ref.gm_id_to_m_offset[g + 1] - metadata_ref.gm_id_to_m_offset[g]
+
+    _gather_pre = (
+        gather_in_gmm1 + gather_b
+    )  # rows of a tile gathered from the previous tile
+
     def _gather_rest(g):
         m_s = metadata_ref.gm_id_to_m_offset[g]
         n = metadata_ref.gm_id_to_m_offset[g + 1] - m_s
@@ -1270,12 +1314,12 @@ def kernel_main_fused_rs(
 
         def _blk(b, c):
             for j in range(u):
-                _row(gather_in_gmm1 + b * u + j, c)
+                _row(_gather_pre + b * u + j, c)
             return c
 
-        nb = jnp.maximum(n - gather_in_gmm1, 0) // u
+        nb = jnp.maximum(n - _gather_pre, 0) // u
         lax.fori_loop(0, nb, _blk, 0)
-        lax.fori_loop(gather_in_gmm1 + nb * u, n, _row, 0)
+        lax.fori_loop(_gather_pre + nb * u, n, _row, 0)
 
     def _gather_wait(g, rows):
         dst0 = metadata_ref.gm_id_to_m_offset[g] % _sls_g
@@ -1928,6 +1972,21 @@ def kernel_main_fused_rs(
         if pair_self_count_ref is not None and not _fast_issue:
             pair_self_count_ref[0] = pair_self_count_ref[0] + self_sent
 
+    # MUSE_FRS_SEG_TRACE=1: consecutive named spans over a tile's scalar segments.
+    _seg_trace = os.environ.get("MUSE_FRS_SEG_TRACE", "0") == "1"
+    _seg_cur = []
+
+    def _seg_off():
+        while _seg_cur:
+            _seg_cur.pop().__exit__(None, None, None)
+
+    def _seg_on(name):
+        _seg_off()
+        if _seg_trace:
+            sc = jax.named_scope(name)
+            sc.__enter__()
+            _seg_cur.append(sc)
+
     @jax.named_scope("gm_loop_body")
     def gm_loop_body(gm_id, _):
         is_active = gm_id < local_num_gm
@@ -1948,6 +2007,7 @@ def kernel_main_fused_rs(
                 gm_id + 1
             ]
             expert_id = fused_metadata_ref.gm_id_to_group_id[0]
+            _seg_on("seg_head")
 
             # DMA gather. When indices are packed, set divisor=top_k so the
             # gather extracts the actual lhs_idx via integer division.
@@ -1968,12 +2028,27 @@ def kernel_main_fused_rs(
                     **({"index_fn": _idx_fn} if idx16 else {}),
                 )
 
+            if gather_b:
+                # tile g - 1's B rows were not needed; they land in the buffer the
+                # gathers below refill
+                @pl.when(
+                    jnp.logical_and(
+                        gm_id >= 2,
+                        _tile_rows(jnp.maximum(gm_id - 1, 0)) <= gather_in_gmm1,
+                    )
+                )
+                def _():
+                    _gather_b_wait(gm_id - 1)
+
             if gather_in_gmm1:
 
-                @jax.named_scope("dma_gather_rest")
                 @pl.when(gm_id + 1 < local_num_gm)
                 def _():
-                    _gather_rest(gm_id + 1)
+                    if _seg_trace:
+                        with jax.named_scope("seg_rest"):
+                            _gather_rest(gm_id + 1)
+                    else:
+                        _gather_rest(gm_id + 1)
 
             else:
 
@@ -2074,6 +2149,7 @@ def kernel_main_fused_rs(
                     for _i in range(min(num_w2_bufs, total_w2_steps)):
                         start_w2_dma(_i, expert_id, _i // num_k2, _i % num_k2)
 
+            _seg_on("seg_gwait")
             # Wait for gather (weight DMAs running in parallel).
             if gather_in_gmm1:
                 _n_rows = (
@@ -2083,9 +2159,19 @@ def kernel_main_fused_rs(
                 _gather_wait(
                     gm_id,
                     jnp.where(
-                        gm_id == 0, _n_rows, jnp.maximum(_n_rows, gather_in_gmm1)
+                        gm_id == 0,
+                        _n_rows,
+                        gather_in_gmm1 + jnp.maximum(_n_rows - _gather_pre, 0)
+                        if gather_b
+                        else jnp.maximum(_n_rows, gather_in_gmm1),
                     ),
                 )
+                if gather_b:
+
+                    @pl.when(jnp.logical_and(gm_id >= 1, _n_rows > gather_in_gmm1))
+                    def _():
+                        _gather_b_wait(gm_id)
+
             else:
                 dma_gather_gm_wait(
                     gathered_lhs_2x_ref.at[sem_id],
@@ -2094,6 +2180,7 @@ def kernel_main_fused_rs(
                     metadata_ref,
                 )
 
+            _seg_on("seg_bidx")
             # Pick the smallest row-bucket >= this tile's real rows (capped at
             # tile_m), then dispatch each matmul over that bucket via lax.switch.
             # NOTE: this is applied UNCONDITIONALLY to every gm-tile. An earlier
@@ -2126,12 +2213,14 @@ def kernel_main_fused_rs(
                 else:
                     fn(*args, tile_m)
 
+            _seg_on("seg_ring")
             if q8_in_gmm1:
 
                 @pl.when(gm_id >= 2)
                 def _():
                     _wait_ring(gm_id - 2)
 
+            _seg_off()
             # GMM1 loop.
             for step in range(total_w1_steps):
                 _n1 = step // num_k1
@@ -2172,6 +2261,8 @@ def kernel_main_fused_rs(
                         def _():
                             start_w1_dma(0, next_e, 0, 0)
 
+            _seg_on("seg_g1tail")
+
             @pl.when(gm_id + 1 < local_num_gm)
             def _():
                 next_e = metadata_ref.gm_id_to_group_id[gm_id + 1]
@@ -2187,6 +2278,7 @@ def kernel_main_fused_rs(
                     ):
                         start_w1_dma(_i, next_e, _i // num_k1, _i % num_k1)
 
+            _seg_off()
             with jax.named_scope("interlude"):
                 # Copy gmm1_out (f32) to intermediate_ref (bf16, scatter layout).
                 # Activation was already applied inside inner_kernel via fuse_act.
@@ -2216,6 +2308,7 @@ def kernel_main_fused_rs(
 
                 _dispatch(_interlude)
 
+            _seg_on("seg_mid")
             if _direct_stage and defer_writes:
                 wait_staging_slot_writes(stg_id)
 
@@ -2225,6 +2318,7 @@ def kernel_main_fused_rs(
                 def _():
                     pl.semaphore_wait(pair_credit_ref.at[0], 1)  # the sibling freed it
 
+            _seg_off()
             # GMM2 loop.
             for step in range(total_w2_steps):
                 _n2 = step // num_k2
@@ -2247,6 +2341,7 @@ def kernel_main_fused_rs(
                         same_parity=True,
                     )
 
+            _seg_on("seg_post")
             m_st = metadata_ref.gm_id_to_m_offset[gm_id]
             m_en = metadata_ref.gm_id_to_m_offset[gm_id + 1]
             _sls = pltpu.get_tpu_info().get_sublane_tiling(out_dtype)
@@ -2478,6 +2573,7 @@ def kernel_main_fused_rs(
 
             if not pair_exchange:
                 _do_direct_write()
+            _seg_off()
 
         return _
 
@@ -2487,6 +2583,19 @@ def kernel_main_fused_rs(
         @pl.when(local_num_gm > 0)
         def _():
             _gather_wait(local_num_gm, gather_in_gmm1)
+            if gather_b:
+                _gather_b_wait(local_num_gm)
+
+        if gather_b:
+            last_g = local_num_gm - 1
+
+            @pl.when(
+                jnp.logical_and(
+                    last_g >= 1, _tile_rows(jnp.maximum(last_g, 0)) <= gather_in_gmm1
+                )
+            )
+            def _():
+                _gather_b_wait(last_g)
 
     if pair_exchange and q8_in_gmm1:
 
@@ -2790,7 +2899,10 @@ def _pair_exchange_metadata(
         "pair_send_bucket",
         "pair_src_table",
         "gather_in_gmm1",
+        "gather_b",
+        "gather_b_gmm2",
         "qblock_small_m",
+        "qblock_gmm2_m",
     ],
 )
 def gmm_v2_fused_rs(
@@ -2836,10 +2948,13 @@ def gmm_v2_fused_rs(
     q8_in_gmm1: int = 0,
     q8_tree: bool = False,
     gather_in_gmm1: int = 0,
+    gather_b: int = 0,
+    gather_b_gmm2: bool = False,
     pair_mask_offsets: bool = False,
     pair_send_bucket: bool = False,
     pair_src_table: bool = False,
     qblock_small_m: int = 0,
+    qblock_gmm2_m: int = 0,
 ) -> jax.Array | PairFp8Out:
     """Fused gather + GMM1 + act + GMM2 + ICI direct-write.
 
@@ -2936,7 +3051,10 @@ def gmm_v2_fused_rs(
     if group_start is None:
         group_start = jnp.array([0], dtype=jnp.int32)
     if vmem_limit_bytes is None:
-        vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.95)
+        vmem_limit_bytes = int(
+            pltpu.get_tpu_info().vmem_capacity_bytes
+            * tpu_envs.SGLANG_TPU_FUSED_RS_VMEM_LIMIT_FRAC.get()
+        )
 
     num_lanes = pltpu.get_tpu_info().num_lanes
     sls = pltpu.get_tpu_info().get_sublane_tiling(hidden_states.dtype)
@@ -3555,12 +3673,25 @@ def gmm_v2_fused_rs(
         # rows past a tile land in the buffer's slack: at most tile_m - 16 (fp8 layers' tiles
         # are smaller than the fp4 ones)
         kernel_kwargs["gather_in_gmm1"] = max(0, min(gather_in_gmm1, tile_m - 16))
+    # the prefix and the B rows share the buffer slack (fp8 layers' smaller tiles get none)
+    gather_b = max(
+        0, min(gather_b, tile_m - 16 - kernel_kwargs.get("gather_in_gmm1", 0))
+    )
+    if gather_b:
+        if not (gather_in_gmm1 and pair_exchange):
+            raise ValueError("gather_b needs gather_in_gmm1 and the pair exchange")
+        kernel_kwargs["gather_b"] = gather_b
+        kernel_kwargs["gather_b_gmm2"] = gather_b_gmm2
     if idx16:
         kernel_kwargs["idx16"] = True
     if qblock_small_m:
         if not fp4_w4a16 or w4a8_rows:
             raise ValueError("qblock_small_m modifies the bf16-lhs fp4_w4a16 path")
         kernel_kwargs["qblock_small_m"] = qblock_small_m
+    if qblock_gmm2_m:
+        if not fp4_w4a16 or w4a8_rows:
+            raise ValueError("qblock_gmm2_m modifies the bf16-lhs fp4_w4a16 path")
+        kernel_kwargs["qblock_gmm2_m"] = qblock_gmm2_m
     in_specs = [
         pl.BlockSpec(memory_space=pltpu.HBM),  # hidden_states_3d
         pl.BlockSpec(memory_space=pltpu.HBM),  # w1
@@ -3658,9 +3789,14 @@ def gmm_v2_fused_rs(
                 pltpu.VMEM((staging_slots, tile_m, num_lanes), jnp.float32),
             ]
 
+        if gather_b:
+            scratch_shapes = scratch_shapes + [pltpu.SemaphoreType.DMA((2,))]
+
         def kernel_fn(*refs, _base=kernel_fn):
             refs = list(refs)
             extra = {}
+            if gather_b:
+                extra["gather_b_sem_ref"] = refs.pop()
             if pair_fp8_rows:
                 extra["pair_qs_ref"] = refs.pop()
                 extra["pair_q8_ref"] = refs.pop()
