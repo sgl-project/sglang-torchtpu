@@ -773,6 +773,7 @@ class MuseMegakernel(torch.nn.Module):
             ex_issue_pairs=n_units <= _ARMS5_MAX_UNITS
             and (rows <= _COMPACT4_MAX_ROWS or (opt and not tiled)),
             ex_bd_all=opt and not tiled,
+            ex_pair=tpu_envs.SGLANG_TPU_MUSE_MK_EX_PAIR.get(),
         )
         if cfg.tiled_fold and tiled:
             do_fold = n_req * q > 2 and not (
@@ -799,7 +800,11 @@ class MuseMegakernel(torch.nn.Module):
                     else cfg
                 )
                 b_vy = (
-                    _TILED_VY2_VMEM_BUDGET
+                    dev_int(
+                        tpu_envs.SGLANG_TPU_MUSE_MK_DEV_TILED_VY2_BUDGET_MIB,
+                        _TILED_VY2_VMEM_BUDGET // 2**20,
+                    )
+                    * 2**20
                     if vy >= 2
                     else (
                         (
@@ -900,7 +905,16 @@ class MuseMegakernel(torch.nn.Module):
             # aliasing + packed xfull when needed to keep the 10-slot ring (24 rows at
             # q >= 5 and 32 rows).
             plans = [
-                (cfg, _SCRATCH_VMEM_BUDGET, ((3, 11),), False),
+                (
+                    cfg,
+                    dev_int(
+                        tpu_envs.SGLANG_TPU_MUSE_MK_DEV_SCRATCH_BUDGET_MIB,
+                        _SCRATCH_VMEM_BUDGET // 2**20,
+                    )
+                    * 2**20,
+                    ((3, 11),),
+                    False,
+                ),
                 (
                     msgspec.structs.replace(
                         cfg,
@@ -916,11 +930,16 @@ class MuseMegakernel(torch.nn.Module):
             ]
         else:
             plans = [(cfg, _SCRATCH_VMEM_BUDGET, _DEPTH_RING_PREFERENCE, False)]
+        ex_depth = dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EXPERT_DEPTH, 0)
         for base_cfg, budget, prefs, step_down_vy in plans:
             for depth, cap in prefs:
                 if step_down_vy and (depth < 3 or cap < 5):
                     break
-                cand = msgspec.structs.replace(base_cfg, expert_depth=depth)
+                cand = msgspec.structs.replace(
+                    base_cfg,
+                    expert_depth=ex_depth or depth,
+                    kv_ring_depth=depth if ex_depth else 0,
+                )
                 slots = fit_ring_slots(cand, cap=cap)
                 if (
                     tiled

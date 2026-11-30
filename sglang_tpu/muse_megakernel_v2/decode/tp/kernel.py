@@ -757,7 +757,11 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                     .reshape(c.kv_ring, c.chunk_pages * ps // LANE, c.sal_words, LANE)
                 )
             if c.kv_sal:
-                return S["w13"].reshape(c.kv_ring, c.sal_words, c.chunk_pages * ps)
+                # every chunk the slots hold; the ring uses the first kv_ring
+                n_chunks = math.prod(S["w13"].shape) // (
+                    c.sal_words * c.chunk_pages * ps
+                )
+                return S["w13"].reshape(n_chunks, c.sal_words, c.chunk_pages * ps)
             return S["kv_chunk"]
 
         def ring_words(geo, slot, off=0, n=None):

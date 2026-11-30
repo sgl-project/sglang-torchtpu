@@ -307,6 +307,12 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
         # right after the issue): half the walks
         pairs = c.ex_issue_pairs and nslot >= 4
         pdepth = nslot - 2 if pairs else depth
+        # ex_pair 2 / 3: the few-row loop keeps one bucket (split_rows), so pair arms add no code
+        few_one_arm = c.ex_pair >= 2 and kind == "fp4" and bool(c.split_rows)
+        if few_one_arm and c.split_rows not in compact_buckets(c):
+            raise ValueError(
+                f"ex_pair={c.ex_pair}: split_rows {c.split_rows} is not a compact bucket"
+            )
 
         def do_prologue():
             issue_experts(0, jnp.minimum(pdepth, n_u))
@@ -637,7 +643,9 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                                 arms.append((None, full_expert))
                 else:
                     arms[-1] = (None, arms[-1][1])
-                if part == "few":
+                if part == "few" and few_one_arm:
+                    arms = [(None, functools.partial(compact_expert, c.split_rows))]
+                elif part == "few":
                     arms = [
                         a for a in arms if a[0] is not None and a[0] <= c.split_rows
                     ]
@@ -659,16 +667,120 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                 pick(arms)
             else:
                 full_expert()
+            return y_progress(i, 1, carry)
+
+        def y_progress(i, n_new, carry):
             if y_block:
                 # carry: the next owner block to send. Block nb is final once its
                 # group's last expert is done; an empty group fires with the one before
                 # (at expert 0 if no group before it has an expert).
                 def ready(nb):
                     end = rget("blk_end", jnp.minimum(nb, c.tp - 2))
-                    return (nb < c.tp - 1) & (end <= i + 1)
+                    return (nb < c.tp - 1) & (end <= i + n_new)
 
                 return jax.lax.while_loop(ready, send_block, carry)
             return carry
+
+        use_pair = c.ex_pair > 0 and kind == "fp4" and c.compact_rows > 0
+        if use_pair and not (c.qblock and pairs):
+            raise ValueError(
+                "MKConfig.ex_pair needs qblock fp4 experts and paired expert DMA issue "
+                f"(qblock={c.qblock}, ex_issue_pairs={c.ex_issue_pairs}, nslot={nslot})"
+            )
+        pair_many = c.ex_pair in (1, 3)
+
+        def pair_buckets(part):
+            bs = compact_buckets(c)
+            if part == "few" and few_one_arm:
+                return [c.split_rows]
+            if part == "few":
+                return [b for b in bs if b <= c.split_rows]
+            if part == "many":
+                return [b for b in bs if b > c.split_rows]
+            return list(bs)
+
+        def pair_body(i, carry, part):
+            """Experts i and i + 1 in one arm; i is even, so its paired DMA issue (experts
+            i + pdepth and i + pdepth + 1) overwrites neither slot."""
+            pl.when(i + pdepth < n_u)(
+                lambda: issue_experts(i + pdepth, jnp.minimum(i + pdepth + 2, n_u))
+            )
+            with _scope("ex_wait"):
+                wait_expert(i % nslot)
+                wait_expert((i + 1) % nslot)
+            offs = [rget("ex_off", i + j) for j in range(2)]
+            cnts = [rget("ex_cnt", i + j) for j in range(2)]
+
+            def arm(nrows):
+                with _scope(f"ex_p{nrows}"):
+                    for j in range(2):
+                        slot_j = (i + j) % nslot
+                        ps_ = [
+                            rget("perm", offs[j] + jnp.minimum(r, cnts[j] - 1))
+                            for r in range(nrows)
+                        ]
+                        xc = gather_x_pair(ps_)
+                        y = _fp4_qblock_ffn(
+                            xc,
+                            W13.at[slot_j],
+                            S["w13s"].at[slot_j],
+                            W2.at[slot_j],
+                            S["w2s"].at[slot_j],
+                            He,
+                            Il,
+                            c.qblock,
+                        )
+                        yp = _pack_y(y, c)
+                        for r, p in enumerate(ps_):
+                            S["ysend"].at[p // K][pl.ds(p % K, 1), :] = yp[r : r + 1]
+
+            arms = [(b, functools.partial(arm, b)) for b in pair_buckets(part)]
+            arms[-1] = (None, arms[-1][1])
+            pick_arm(arms, jnp.maximum(cnts[0], cnts[1]))
+            return y_progress(i, 2, carry)
+
+        def gather_x_pair(ps_):
+            if c.xfull_packed:
+                packed = jnp.concatenate(
+                    [S["xfull"][pl.ds(p // K, 1), :] for p in ps_], axis=0
+                )
+                return _unpack_bf16x2(packed).astype(jnp.bfloat16)
+            return jnp.concatenate(
+                [S["xfull"][pl.ds(p // K, 1), :] for p in ps_], axis=0
+            ).astype(jnp.bfloat16)
+
+        def pick_arm(arms, cnt):
+            if len(arms) == 1:
+                arms[0][1]()
+                return
+            mid = len(arms) // 2
+            jax.lax.cond(
+                cnt <= arms[mid - 1][0],
+                lambda: pick_arm(arms[:mid], cnt),
+                lambda: pick_arm(arms[mid:], cnt),
+            )
+
+        def expert_run(lo, hi, carry, part=None):
+            if not use_pair or (part == "many" and not pair_many):
+                return jax.lax.fori_loop(
+                    lo, hi, functools.partial(ebody, part=part), carry
+                )
+            cap = pair_buckets(part)[-1]
+
+            def body(st):
+                i, cr = st
+                two = (i % 2 == 0) & (i + 1 < hi)
+                if part != "few":
+                    nxt_cnt = rget("ex_cnt", jnp.minimum(i + 1, hi - 1))
+                    two = two & (jnp.maximum(rget("ex_cnt", i), nxt_cnt) <= cap)
+                cr = jax.lax.cond(
+                    two,
+                    lambda: pair_body(i, cr, part),
+                    lambda: ebody(i, cr, part=part),
+                )
+                return i + 1 + two.astype(jnp.int32), cr
+
+            return jax.lax.while_loop(lambda st: st[0] < hi, body, (lo, carry))[1]
 
         def do_loop():
             with _scope("experts"):
@@ -679,21 +791,14 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                             g_ == 0, 0, rget("blk_end", jnp.maximum(g_ - 1, 0))
                         )
                         mid, hi = rget("blk_mid", g_), rget("blk_end", g_)
-                        carry = jax.lax.fori_loop(
-                            lo, mid, functools.partial(ebody, part="few"), carry
-                        )
-                        return jax.lax.fori_loop(
-                            mid,
-                            hi,
-                            functools.partial(ebody, part="many"),
-                            carry,
-                        )
+                        carry = expert_run(lo, mid, carry, part="few")
+                        return expert_run(mid, hi, carry, part="many")
 
                     sent = jax.lax.fori_loop(
                         0, c.tp if y_block else 1, group, jnp.int32(0)
                     )
                 else:
-                    sent = jax.lax.fori_loop(0, n_u, ebody, jnp.int32(0))
+                    sent = expert_run(0, n_u, jnp.int32(0))
                 if y_block:
                     # Blocks no expert closed (n_u = 0: every live row routed to no valid
                     # expert, e.g. NaN scores) still go out, or y_rs waits forever.
