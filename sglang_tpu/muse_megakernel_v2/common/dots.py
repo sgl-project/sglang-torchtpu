@@ -111,7 +111,15 @@ def qblock_dot(
 
 
 def _fp4_qblock_ffn(
-    x: jax.Array, w13, s13, w2, s2, He: int, Il: int, block: int
+    x: jax.Array,
+    w13,
+    s13,
+    w2,
+    s2,
+    He: int,
+    Il: int,
+    block: int,
+    tn_half_rows: int = 32,
 ) -> jax.Array:
     """silu(x @ gate) * (x @ up) @ w2 on block-scaled slabs -> f32 [R, He], in values. h comes
     in block columns (gate and up of a block together) and w2 runs K block by K block over
@@ -122,7 +130,7 @@ def _fp4_qblock_ffn(
         g = qblock_dot(xb, w13, s13, 0, He, c0, block, block)
         u = qblock_dot(xb, w13, s13, 0, He, Il + c0, block, block)
         hs.append((g * jax.nn.sigmoid(g) * u).astype(jnp.bfloat16))
-    tn = min(He, QBLOCK_TN if x.shape[0] <= 32 else QBLOCK_TN // 2)
+    tn = min(He, QBLOCK_TN if x.shape[0] <= tn_half_rows else QBLOCK_TN // 2)
     tiles = range(0, He, tn)
     parts = [
         [qblock_dot(h, w2, s2, kb * block, block, n0, tn, block) for n0 in tiles]
@@ -138,7 +146,15 @@ def _fp4_qblock_ffn(
 
 
 def _nocomp_ffn(
-    x: jax.Array, w13, s13, w2, s2, He: int, Il: int, block: int
+    x: jax.Array,
+    w13,
+    s13,
+    w2,
+    s2,
+    He: int,
+    Il: int,
+    block: int,
+    tn_half_rows: int = 32,
 ) -> jax.Array:
     """Profiling only (MKConfig.ex_nocomp): no expert compute, zeros in _fp4_qblock_ffn's
     shape."""

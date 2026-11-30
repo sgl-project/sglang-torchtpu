@@ -365,6 +365,7 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                     He,
                     Il,
                     c.qblock,
+                    tn_half_rows=c.qblock_tn_half_rows,
                 )
 
             e = rget("uniq", i)
@@ -744,6 +745,7 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                             He,
                             Il,
                             c.qblock,
+                            tn_half_rows=c.qblock_tn_half_rows,
                         )
                         yp = _pack_y(y, c)
                         for r, p in enumerate(ps_):
@@ -796,7 +798,7 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                 return jax.lax.fori_loop(
                     lo, hi, functools.partial(ebody, part=part), carry
                 )
-            if part == "few" and c.ex_pair == 4:
+            if part == "few" and c.ex_pair >= 4:
                 return static_pairs(lo, hi, carry)
             cap = pair_buckets(part)[-1]
 

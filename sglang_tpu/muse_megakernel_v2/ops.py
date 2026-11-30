@@ -778,6 +778,9 @@ class MuseMegakernel(torch.nn.Module):
                 dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_PAIR_LATE_WAIT, 0)
             ),
             ex_nocomp=bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_NOCOMP, 0)),
+            qblock_tn_half_rows=dev_int(
+                tpu_envs.SGLANG_TPU_MUSE_MK_DEV_QBLOCK_TN_HALF_ROWS, 32
+            ),
         )
         if cfg.tiled_fold and tiled:
             do_fold = n_req * q > 2 and not (

@@ -596,6 +596,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 He,
                 Il,
                 c.qblock,
+                tn_half_rows=c.qblock_tn_half_rows,
             )
             # full arms quantize bf16 y, as their VMEM-staged path did
             yp = _pack_y(y if blockdiag else y.astype(bf16), c)
@@ -980,7 +981,11 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 arms.append((None, full))
             else:
                 arms[-1] = (None, arms[-1][1])
-            if part == "few" and few_one_arm:
+            if part == "c8":
+                arms = [(None, functools.partial(compact, c.split2_rows))]
+            elif part == "busy":
+                arms = [(None, full)]
+            elif part == "few" and few_one_arm:
                 arms = [(None, functools.partial(compact, c.split_rows))]
             elif part is None and few_one_arm:
                 # one compact bucket (the largest) before the busy path
@@ -1034,6 +1039,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
     def pair_buckets(part):
         bs = compact_buckets(c)
+        if part == "c8":
+            return [c.split2_rows]
         if part == "few" and few_one_arm:
             return [c.split_rows]
         if part is None and few_one_arm:
@@ -1082,8 +1089,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     def expert_run(lo, hi, carry, part=None):
         if not use_pair or (part == "many" and not pair_many):
             return jax.lax.fori_loop(lo, hi, functools.partial(ebody, part=part), carry)
-        if part == "few" and c.ex_pair == 4:
-            return static_pairs(lo, hi, carry)
+        if part == "few" and c.ex_pair >= 4:
+            return static_pairs(lo, hi, carry, part)
         cap = pair_buckets(part)[-1]
 
         def body(st):
@@ -1101,20 +1108,20 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
         return jax.lax.while_loop(lambda st: st[0] < hi, body, (lo, carry))[1]
 
-    def static_pairs(lo, hi, carry):
-        """Few-row experts [lo, hi): an odd lo runs alone first (pairs start even), then
-        pairs, then a last odd expert."""
+    def static_pairs(lo, hi, carry, part):
+        """Experts [lo, hi) of one compact bucket: an odd lo runs alone first (pairs start
+        even), then pairs, then a last odd expert."""
         head = lo % 2
         carry = jax.lax.fori_loop(
-            lo, jnp.minimum(lo + head, hi), functools.partial(ebody, part="few"), carry
+            lo, jnp.minimum(lo + head, hi), functools.partial(ebody, part=part), carry
         )
         p0 = jnp.minimum(lo + head, hi)
         n_p = (hi - p0) // 2
         carry = jax.lax.fori_loop(
-            0, n_p, lambda t, cr: pair_body(p0 + 2 * t, cr, "few"), carry
+            0, n_p, lambda t, cr: pair_body(p0 + 2 * t, cr, part), carry
         )
         return jax.lax.fori_loop(
-            p0 + 2 * n_p, hi, functools.partial(ebody, part="few"), carry
+            p0 + 2 * n_p, hi, functools.partial(ebody, part=part), carry
         )
 
     with _scope("experts"):
@@ -1127,6 +1134,12 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 lo = jnp.where(g_ == 0, 0, rget("blk_end", jnp.maximum(g_ - 1, 0)))
                 mid, hi = rget("blk_mid", g_), rget("blk_end", g_)
                 carry = expert_run(lo, mid, carry, part="few")
+                if use_pair and c.split2_rows:
+                    mid2 = rget("blk_mid2", g_)
+                    carry = static_pairs(mid, mid2, carry, "c8")
+                    return jax.lax.fori_loop(
+                        mid2, hi, functools.partial(ebody, part="busy"), carry
+                    )
                 return expert_run(mid, hi, carry, part="many")
 
             nb_sent = jax.lax.fori_loop(0, n_groups, group, jnp.int32(0))

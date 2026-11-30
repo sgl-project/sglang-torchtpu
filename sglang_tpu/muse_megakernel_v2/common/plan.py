@@ -166,7 +166,10 @@ def route_blocks(c):
 
 def route_rows(c):
     """vec_route table rows: uniq, count, offset, perm fields, then n_u, then blk_end (and blk_mid)."""
-    return -(-(4 * route_blocks(c) + 2 + bool(c.split_rows)) // 8) * 8
+    return (
+        -(-(4 * route_blocks(c) + 2 + bool(c.split_rows) + bool(c.split2_rows)) // 8)
+        * 8
+    )
 
 
 def compact_buckets(c):
