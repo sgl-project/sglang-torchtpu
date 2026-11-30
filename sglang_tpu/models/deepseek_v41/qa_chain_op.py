@@ -89,7 +89,10 @@ def _boundary_qa_body(
 
     t = residual.shape[0]
     rows = padded_rows(t)
-    if rows != t:
+    six_rows = mhc.six_rows_mode(
+        t, "boundary_qa_rope" if rope_table is not None else "boundary_qa"
+    )
+    if rows != t and not six_rows:
         # Zero rows stay finite (rsqrt(0 + eps) * 0) and are sliced off.
         y, residual, post, comb, pre = (
             jnp.pad(a, ((0, rows - t),) + ((0, 0),) * (a.ndim - 1))
@@ -131,7 +134,11 @@ def _boundary_qa_body(
         unpadded_gates=True,
         early_prep=True,
         epilogue=epilogue,
+        logical_rows=t if six_rows else None,
     )
+    if six_rows:
+        # The mHC outputs come back unpadded; the epilogue's at the padded tile.
+        return outs[:5] + tuple(o[:t] for o in outs[5:])
     return tuple(o[:t] for o in outs)
 
 

@@ -583,6 +583,10 @@ class TpuEnvs:
     # (#2411/#2475). A lower floor is opt-in: seams under 96 rows are then padded
     # to a multiple of 16 inside the op; seams of 96+ rows must be multiples of 16.
     SGLANG_TPU_DSV41_SHIFTED_MHC_MIN_ROWS = EnvInt(96)
+    # Shifted mHC seams of even, non-16-multiple rows up to one 128-row tile
+    # (c4 verify: 6/12/18/24) run unpadded: the kernel stages the rows in VMEM
+    # instead of wrapper row pads, 128-lane gate pads and output slices.
+    SGLANG_TPU_DSV41_MHC_SIX_ROWS = EnvBool(False)
     # The TPU mhc_combine (hc_mult 4, BF16 streams) sums the four D-wide column
     # slices in XLA's reduce order instead of reducing an FP32 [T,4,D] view, which
     # costs a relayout of the whole residual.
