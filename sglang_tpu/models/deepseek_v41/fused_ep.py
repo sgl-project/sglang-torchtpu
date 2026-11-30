@@ -193,6 +193,7 @@ PUSH_ENV_OPTIONS = (
     "pair_kernel",
     "wide_pair_kernel",
     "decode_combine",
+    "large_schedule_min_rows",
 )
 
 

@@ -274,6 +274,19 @@ _LAYER_SM_CACHE = {}
 _LAYER_SM_CACHE_LOCK = threading.Lock()
 
 
+# Kernel schedule options (push kernel.py) a K512 step with at least
+# `large_schedule_min_rows` rows per rank takes: the set upstream's K32Z schedule
+# runs at 1024 rows (layer.K32Z_PUSH_RECIPES). Every one leaves the output bits
+# unchanged; at t_local 2048 with skewed routing they cut the expert kernel ~11%
+# (per-source receive semaphores, per-tile early return, own rows read in place).
+LARGE_SCHEDULE = dict(early_ship=2, defer_push=True, run_sems=8, self_direct=True)
+
+
+def large_schedule_options(t_local, min_rows):
+    """LARGE_SCHEDULE when 0 < min_rows <= t_local, else no options."""
+    return dict(LARGE_SCHEDULE) if min_rows and t_local >= min_rows else {}
+
+
 def fused_ep_moe_push(
     x,
     w1,
@@ -326,6 +339,7 @@ def fused_ep_moe_push(
     pair_kernel=False,
     wide_pair_kernel=False,
     decode_combine=True,
+    large_schedule_min_rows=0,
     fuse_metadata=True,
     expert_slot=None,
     expert_load=None,
@@ -565,6 +579,7 @@ def fused_ep_moe_push(
         hbm_staging=hbm_staging,
         dispatch_ahead=dispatch_ahead,
         single_barrier=bool(single_barrier),
+        **large_schedule_options(t_local, large_schedule_min_rows),
     )
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)

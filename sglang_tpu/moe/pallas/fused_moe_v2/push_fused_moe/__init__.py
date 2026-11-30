@@ -34,6 +34,7 @@ K512_ONLY_OPTIONS = (
     "pair_kernel",
     "wide_pair_kernel",
     "decode_combine",
+    "large_schedule_min_rows",
 )
 
 
@@ -76,6 +77,7 @@ PUSH_OPTIONS = (
     "pair_kernel",
     "wide_pair_kernel",
     "decode_combine",
+    "large_schedule_min_rows",
     "fuse_metadata",
 )
 # K32Z builds on the exchange-table path also take the per-bucket schedule in

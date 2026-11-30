@@ -1310,6 +1310,7 @@ def test_push_options_k512_from_envs_k32z_unchanged(monkeypatch):
         "pair_kernel": True,
         "wide_pair_kernel": True,
         "decode_combine": True,
+        "large_schedule_min_rows": 0,
     }
     assert k512["dispatch_ahead"] == 25
     monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DISPATCH_AHEAD", "48")
@@ -1371,3 +1372,40 @@ def test_push_pad_rows_pads_the_op_and_slices(monkeypatch):
     assert seen["shape"] == ((16, H), (16, e)) and seen["pad_inf"]
     ref = h * 2 * torch.isfinite(gating[:, :1]) + 1
     assert out.shape == (t, H) and torch.equal(out, ref)
+
+
+def test_push_large_schedule_options():
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import layer_k512 as L
+
+    assert L.large_schedule_options(2048, 0) == {}
+    assert L.large_schedule_options(512, 1024) == {}
+    assert L.large_schedule_options(1024, 1024) == L.LARGE_SCHEDULE
+    assert L.large_schedule_options(2048, 1024) == dict(
+        early_ship=2, defer_push=True, run_sems=8, self_direct=True
+    )
+
+
+def test_push_options_accept_every_env_forwarded_option():
+    """Every push option fused_ep forwards from an env passes fused_ep_moe_v2's
+    push_options check (large_schedule_min_rows once failed it and halted every
+    rank at boot)."""
+    from sglang_tpu.models.deepseek_v41 import fused_ep
+    from sglang_tpu.moe.pallas.fused_moe_v2 import layer as v2
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import PUSH_OPTIONS
+
+    forwarded = set(fused_ep.PUSH_ENV_OPTIONS)
+    assert "large_schedule_min_rows" in forwarded
+    assert forwarded <= set(PUSH_OPTIONS), sorted(forwarded - set(PUSH_OPTIONS))
+    options = {name: 0 for name in forwarded}
+    assert (
+        v2._check_dispatch(
+            "push",
+            push_options=options,
+            shared_expert=None,
+            shared_limit=None,
+            stage="fused",
+            routed=None,
+            gather_positions=None,
+        )
+        == options
+    )
