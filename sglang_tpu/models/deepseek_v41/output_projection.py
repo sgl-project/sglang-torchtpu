@@ -43,6 +43,9 @@ FP8_MAX = 448.0
 
 _OP: Optional[Callable] = None
 _ENABLED_ATTR = "_dsv41_fused_oproj"
+# Set on a prepared layer's attn_mqa: the backend leaves padded output rows
+# unmasked and project_wo_a/_wo_b zero them (SGLANG_TPU_DSV41_OPROJ_ROW_MASK).
+DEFER_ROW_MASK_ATTR = "_dsv41_defer_row_mask"
 _LOGGED: set = set()
 
 
@@ -347,6 +350,29 @@ def prepare_layer(attn: torch.nn.Module, *, keep_bf16: bool = False) -> None:
         "scale. Restart without it to update weights."
     )
     setattr(attn, _ENABLED_ATTR, True)
+    if row_mask_enabled() and hasattr(attn, "attn_mqa"):
+        setattr(attn.attn_mqa, DEFER_ROW_MASK_ATTR, True)
+
+
+def row_mask_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_OPROJ_ROW_MASK.get())
+
+
+def _deferred_valid(attn, o, forward_batch) -> Optional[torch.Tensor]:
+    """Row validity [T] when the backend left this layer's padded rows unmasked.
+
+    Idle and empty forwards never reach the backend's masking (it returns zeros
+    or nothing), so there is nothing deferred and no metadata to read."""
+    mqa = getattr(attn, "attn_mqa", None)
+    if not getattr(mqa, DEFER_ROW_MASK_ATTR, False):
+        return None
+    if o is None or o.shape[0] == 0 or forward_batch.forward_mode.is_idle():
+        return None
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+
+    return get_attn_backend().get_or_create_metadata(forward_batch).valid
 
 
 def prepare_model(model: torch.nn.Module) -> int:
@@ -407,10 +433,12 @@ class PreWoA:
     """The inverse-RoPE'd attention output ``[T, 64, 512]`` that
     ``MQALayer._project_wo_a`` hands to ``_project_wo_b`` for a prepared layer."""
 
-    __slots__ = ("o",)
+    __slots__ = ("o", "valid")
 
-    def __init__(self, o: torch.Tensor) -> None:
+    def __init__(self, o: torch.Tensor, valid: Optional[torch.Tensor] = None) -> None:
         self.o = o
+        # [T] row validity whose padded rows project_wo_b zeroes (ROW_MASK).
+        self.valid = valid
 
 
 def project_wo_a(
@@ -420,7 +448,11 @@ def project_wo_a(
     as the default TPU path does and defer wo_a to ``project_wo_b``."""
     if getattr(attn, _ENABLED_ATTR, False) and o.shape[0] < min_tokens():
         _log_engagement(int(o.shape[0]), False, "below_min_tokens")
+    valid = _deferred_valid(attn, o, forward_batch)
     if not getattr(attn, _ENABLED_ATTR, False) or o.shape[0] < min_tokens():
+        if valid is not None:
+            # The default path gets the attention output exactly as before.
+            o = o.masked_fill(~valid[:, None, None], 0)
         return original(
             attn,
             o,
@@ -442,7 +474,7 @@ def project_wo_a(
             "SGLANG_TPU_DSV41_FUSED_OPROJ needs an attention backend with "
             f"apply_mqa_inv_rope; got {type(backend).__name__}"
         )
-    return PreWoA(backend.apply_mqa_inv_rope(attn, o, positions))
+    return PreWoA(backend.apply_mqa_inv_rope(attn, o, positions), valid)
 
 
 def project_wo_b(original, attn, o, defer_all_reduce: bool = False):
@@ -458,11 +490,19 @@ def project_wo_b(original, attn, o, defer_all_reduce: bool = False):
         _log_engagement(int(tokens), True, "kernel_cast_bf16")
         x = x.to(torch.bfloat16)
     else:
-        _log_engagement(int(tokens), True, "kernel")
-    return register_op()(
+        _log_engagement(
+            int(tokens), True, "kernel" if o.valid is None else "kernel_row_mask"
+        )
+    out = register_op()(
         x.contiguous(),
         attn.dsv41_oproj_wa,
         attn.dsv41_oproj_sa,
         attn.wo_b.weight,
         attn.dsv41_oproj_sb,
     )
+    if o.valid is not None:
+        # Rows project independently and a zero row projects to zero, so this
+        # equals masking the attention output first, at 5120 instead of 32768
+        # values per row.
+        out = out.masked_fill(~o.valid[:, None], 0)
+    return out

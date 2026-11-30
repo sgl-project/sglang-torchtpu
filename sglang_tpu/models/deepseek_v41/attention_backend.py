@@ -2434,6 +2434,13 @@ class DSV41TPUAttnBackend(AttentionBackend):
                 0,
                 float(layer.scaling),
             )
+        from sglang_tpu.models.deepseek_v41.output_projection import (
+            DEFER_ROW_MASK_ATTR,
+        )
+
+        if getattr(layer, DEFER_ROW_MASK_ATTR, False):
+            # output_projection masks the padded rows after the projection.
+            return out
         return out.masked_fill(~metadata.valid[:, None, None], 0)
 
     def _attend_main(

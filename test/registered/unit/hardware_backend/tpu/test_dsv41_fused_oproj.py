@@ -189,7 +189,7 @@ def routed(monkeypatch):
     return calls
 
 
-def _project(attn, x):
+def _project(attn, x, forward_batch=None):
     def original_a(*args, **kwargs):
         raise AssertionError("prepared layer must not run the default wo_a")
 
@@ -201,7 +201,7 @@ def _project(attn, x):
         attn,
         x,
         positions=None,
-        forward_batch=None,
+        forward_batch=forward_batch,
         inv_rope=None,
         wo_a_quant_freqs=None,
     )
@@ -559,3 +559,101 @@ def test_prepare_model_selection(monkeypatch):
         and "Online weight updates" in l0._derived_weight_cache_error
     )
     assert not hasattr(l1, "dsv41_oproj_wa") and not hasattr(l2, "dsv41_oproj_wa")
+
+
+def _row_mask_layer(monkeypatch, routed, valid):
+    """A prepared layer under SGLANG_TPU_DSV41_OPROJ_ROW_MASK whose backend
+    metadata reports `valid` row validity."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    monkeypatch.setattr(tpu_envs.SGLANG_TPU_DSV41_OPROJ_ROW_MASK, "get", lambda: True)
+    attn = _fake_layer()
+    attn.attn_mqa = torch.nn.Module()
+    oproj.prepare_layer(attn)
+    assert getattr(attn.attn_mqa, oproj.DEFER_ROW_MASK_ATTR)
+    import sglang.srt.model_executor.forward_context as fc
+
+    backend = fc.get_attn_backend()
+    backend.get_or_create_metadata = lambda fb: SimpleNamespace(valid=valid)
+    return attn
+
+
+def _fb(idle=False):
+    return SimpleNamespace(forward_mode=SimpleNamespace(is_idle=lambda: idle))
+
+
+def test_row_mask_after_projection_is_bitwise(monkeypatch, routed):
+    """Masking the projected rows equals masking the attention output first,
+    including padded rows that hold NaN/inf garbage."""
+    valid = torch.tensor([True] * 40 + [False] * 8)
+    attn = _row_mask_layer(monkeypatch, routed, valid)
+    x = torch.randn(48, H, HD).to(torch.bfloat16)
+    x[40:] = float("nan")
+    x[44, 3, 7] = float("inf")
+    out = _project(attn, x, _fb())
+    ref = oproj.reference_output_projection(
+        x.masked_fill(~valid[:, None, None], 0),
+        attn.dsv41_oproj_wa,
+        attn.dsv41_oproj_sa,
+        attn.wo_b.weight,
+        attn.dsv41_oproj_sb,
+    )
+    assert torch.equal(out, ref)
+    assert torch.equal(out[40:], torch.zeros_like(out[40:]))
+
+
+def test_row_mask_default_path_gets_masked_input(monkeypatch, routed):
+    """Below min_tokens the default wo_a receives the masked attention output."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    valid = torch.tensor([True, True, False])
+    attn = _row_mask_layer(monkeypatch, routed, valid)
+    monkeypatch.setattr(
+        tpu_envs.SGLANG_TPU_DSV41_FUSED_OPROJ_MIN_TOKENS, "get", lambda: 16
+    )
+    x = torch.randn(3, H, HD).to(torch.bfloat16)
+    x[2] = float("nan")
+    seen = []
+    oproj.project_wo_a(
+        lambda attn_, o, **k: seen.append(o) or "A",
+        attn,
+        x,
+        positions=None,
+        forward_batch=_fb(),
+        inv_rope=None,
+        wo_a_quant_freqs=None,
+    )
+    assert torch.equal(seen[0], x.masked_fill(~valid[:, None, None], 0))
+    assert routed == []
+
+
+def test_row_mask_off_keeps_backend_mask(routed):
+    attn = _fake_layer()
+    attn.attn_mqa = torch.nn.Module()
+    oproj.prepare_layer(attn)
+    assert not getattr(attn.attn_mqa, oproj.DEFER_ROW_MASK_ATTR, False)
+
+
+def test_row_mask_idle_and_empty_forwards_read_no_metadata(monkeypatch, routed):
+    """Idle/empty forwards skip the backend mask, so nothing is deferred."""
+    attn = _row_mask_layer(monkeypatch, routed, None)
+    import sglang.srt.model_executor.forward_context as fc
+
+    def boom(fb):
+        raise AssertionError("metadata read on an idle/empty forward")
+
+    fc.get_attn_backend().get_or_create_metadata = boom
+    out = _project(attn, torch.empty(0, H, HD, dtype=torch.bfloat16), _fb())
+    assert out.shape == (0, N)
+    x = torch.randn(8, H, HD).to(torch.bfloat16)
+    out = _project(attn, x, _fb(idle=True))
+    assert out.shape == (8, N)
+
+
+def test_backend_reads_the_shared_attribute_name():
+    import inspect
+
+    from sglang_tpu.models.deepseek_v41 import attention_backend
+
+    src = inspect.getsource(attention_backend.DSV41TPUAttnBackend._attention)
+    assert "DEFER_ROW_MASK_ATTR" in src

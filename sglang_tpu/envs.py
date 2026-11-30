@@ -839,6 +839,10 @@ class TpuEnvs:
     # Forwards with fewer rows keep the default wo_a/wo_b (e.g. 416: extend chunks
     # only); a positive value keeps the BF16 wo_a for them. 0: every forward.
     SGLANG_TPU_DSV41_FUSED_OPROJ_MIN_TOKENS = EnvInt(0)
+    # With SGLANG_TPU_DSV41_FUSED_OPROJ: zero the padded rows on the [T, 5120] output
+    # projection result instead of the [T, 64, 512] attention output (6.4x fewer
+    # bytes; bitwise, since every projection row is computed independently).
+    SGLANG_TPU_DSV41_OPROJ_ROW_MASK = EnvBool(False)
     # K512 push dispatch knobs (moe/pallas/fused_moe_v2/push_fused_moe), read once
     # per op build for the shapes that push (SGLANG_TPU_DSV41_FUSED_EP_DISPATCH
     # push, or auto's push shapes); K32Z builds ignore them. Defaults are the
