@@ -17,6 +17,7 @@ and run Ulysses across the two cores of a chip with a K/V all-gather ring across
 | `ltx2.sh` | `Lightricks/LTX-2` | 8 | CFG 2 x Ulysses 4 |
 | `pika_h3_flex.sh` | `Pika-Labs/Pika-H3-Flex` | 8 | Ulysses 8, LoRA adapters unmerged |
 | `qwen_image21.sh` | `Qwen/Qwen-Image-2.1` | 1 or 8 | Ulysses = cores (32 heads) |
+| `ltx25.sh` | `Lightricks/LTX-2.5-Diffusers` | 8 | Ulysses 8 (unguided, 32 heads) |
 
 Override `NUM_GPUS`, `PARALLEL_ARGS`, `MODEL_ARGS`, `HOST` (default `127.0.0.1`) or `PORT` from the environment
 (an empty `PARALLEL_ARGS`/`MODEL_ARGS` drops the recipe's flags). Flags in `LIBTPU_INIT_ARGS` are kept; the clock and
@@ -25,7 +26,7 @@ e.g. `./ltx2.sh --warmup-resolutions 1280x720`.
 
 ## Performance
 
-tpu7x 2x2x1, torch_tpu 0.2.0, libtpu 0.0.50, steady-state request (the first two requests compile and warm up), seed 42. E2E and peak HBM come from a default run;
+tpu7x 2x2x1, torch_tpu 0.2.0 (rows marked † use 0.2.1.dev20261028201649, main's pin), libtpu 0.0.50, steady-state request (the first two requests compile and warm up), seed 42. E2E and peak HBM come from a default run;
 denoise step and VAE decode from a run with `SGLANG_DIFFUSION_SYNC_STAGE_PROFILING=1`, which synchronizes the device at
 stage boundaries (otherwise queued denoising work is counted in the decode stage).
 
@@ -50,6 +51,9 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | Qwen-Image-2.1 | T2I 2048x2048, 40 steps | 1 | 24.2 s | | | 93.6 GB |
 | Qwen-Image-2.1 | T2I 2048x2048, 40 steps | 8 | 5.19 s | 0.103 s | 0.59 s | 86.0 GB |
 | Qwen-Image-2.1 | Edit 1024x1024, 40 steps | 8 | 1.79 s | 0.034 s | 0.16 s | 41.8 GB |
+| LTX-2.5 † | T2V+audio 960x544, 121 frames, 8 steps | 8 | 6.3 s | 0.186 s | 2.7 s | 83.2 GB |
+| LTX-2.5 † | T2V+audio 1280x704, 121 frames, 8 steps | 8 | 9.8 s | 0.248 s | 3.9 s | 84.7 GB |
+| LTX-2.5 † | T2V+audio 1920x1088, 121 frames, 8 steps | 8 | 22.0 s | 0.563 s | 12.0 s | 87.4 GB |
 
 
 ## Example requests
