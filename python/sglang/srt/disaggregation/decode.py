@@ -4483,7 +4483,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         return transferred_reqs
 
     def publish_pending_metadata(self, polls: Optional[List[int]] = None) -> None:
-        if not any(d.pending_metadata is not None for d in self.queue.items()):
+        if not self.queue or not any(
+            d.pending_metadata is not None for d in self.queue.items()
+        ):
             return
         pending = []
         ready = []

@@ -14,13 +14,14 @@ import urllib
 import warnings
 from http import HTTPStatus
 from itertools import chain
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import aiohttp
 import orjson
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import ORJSONResponse, Response, StreamingResponse
+from fastapi.routing import APIRoute
 from sglang_router.mini_lb_policy import (
     EngineOverloaded,
     LoadPoller,
@@ -833,7 +834,29 @@ async def _lifespan(_app: FastAPI):
             await lb.close_http_session()
 
 
+class _ORJSONRequest(Request):
+    """FastAPI Request using orjson for incoming large-prompt JSON decoding."""
+
+    async def json(self) -> Any:
+        if not hasattr(self, "_json"):
+            self._json = orjson.loads(await self.body())
+        return self._json
+
+
+class _ORJSONRoute(APIRoute):
+    def get_route_handler(self):
+        original_handler = super().get_route_handler()
+
+        async def custom_handler(request: Request):
+            return await original_handler(
+                _ORJSONRequest(request.scope, request.receive)
+            )
+
+        return custom_handler
+
+
 app = FastAPI(lifespan=_lifespan)
+app.router.route_class = _ORJSONRoute
 lb: Optional[MiniLoadBalancer] = None
 
 
@@ -1063,6 +1086,12 @@ async def handle_generate_request(
     return await _forward_to_backend(request_data, "generate", x_routing_key)
 
 
+@functools.lru_cache(maxsize=256)
+def _prefill_bootstrap_host(prefill_server: str) -> str:
+    parsed_url = urllib.parse.urlparse(prefill_server)
+    return maybe_wrap_ipv6_address(parsed_url.hostname)
+
+
 async def _forward_to_backend(
     request_data: dict, endpoint_name: str, routing_key: Optional[str]
 ):
@@ -1083,8 +1112,7 @@ async def _forward_to_backend(
             status_code=HTTPStatus.TOO_MANY_REQUESTS,
         )
 
-    parsed_url = urllib.parse.urlparse(prefill_server)
-    hostname = maybe_wrap_ipv6_address(parsed_url.hostname)
+    hostname = _prefill_bootstrap_host(prefill_server)
     modified_request = request_data.copy()
     modified_request.update(
         {
