@@ -813,6 +813,9 @@ class TpuEnvs:
     # scatter-add loop (load-bound, VALU slack) instead of a [rows, 128] f32 broadcast
     # multiplied in the VALU-bound norm pass; same ops in the same order (bit-identical).
     SGLANG_TPU_FUSED_RS_COMBINE_W_SCATTER = EnvBool(False)
+    # With COMBINE_W_SCATTER: each step's scatter-add as straight-line code beside the next
+    # step's VALU-bound norm pass (load / store chain under VALU); bit-identical.
+    SGLANG_TPU_FUSED_RS_COMBINE_PIPE = EnvBool(False)
     # Batched RPA: run target-verify rows (speculative_num_draft_tokens per request) as MIXED
     # with a q block of that width; the prefill block search otherwise pads each request's
     # rows to a ~2048-row block (16 x 8 rows at 150K context: 42 -> 2.2 ms per layer).

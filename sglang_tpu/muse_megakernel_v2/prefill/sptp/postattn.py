@@ -791,14 +791,19 @@ def pool_call(
     head: bool = False,
     flat: bool = False,
     group: tuple = (),
+    own_out: bool = False,
+    xe3d: bool = False,
 ):
     """(lyr [1] i32, f8 [tp, Ts, qd] e4m3, fs [Ts, 1] f32, smalls [L, 16, H],
     wpool [L, H, He] e4m3) -> (xe8 [Ts, He] e4m3, xs [1, Ts] f32): pool, pre-expert rms + e4m3.
     group (j, n): f8 / fs are row group j of n; xe8 / xs [.., Tf] get its block over the
-    previous group's outputs (call(..., prev=(xe8, xs)))."""
+    previous group's outputs (call(..., prev=(xe8, xs))). own_out: the group's rows alone, so
+    their AG starts before the next group's kernels. xe3d: xe8 in the MoE's row-tiled
+    [.., He / 128, 128] layout (a row is one e4m3 tile), so no relayout follows its AG."""
     Tf, tp, qd = _dims(c)
     gj, ng = group or (0, 1)
     Ts = Tf // ng
+    alias = bool(gj) and not own_out
     H, He = c.hidden, c.expert_hidden
     nP = He // tpn
     if He % tpn or Ts % rc:
@@ -832,14 +837,16 @@ def pool_call(
             pl.BlockSpec((None, SMALL_ROWS, H), lambda p, lyr: (lyr[0], 0, 0)),
             pl.BlockSpec((None, H, tpn), lambda p, lyr: (lyr[0], 0, p)),
         ]
-        + [pl.BlockSpec(memory_space=pl.ANY)] * (2 if gj else 0),
+        + [pl.BlockSpec(memory_space=pl.ANY)] * (2 if alias else 0),
         out_specs=(
             (
-                pl.BlockSpec((Ts, He), lambda p, lyr: (gj, 0)),
+                pl.BlockSpec((Ts, He // 128, 128), lambda p, lyr: (gj, 0, 0))
+                if xe3d
+                else pl.BlockSpec((Ts, He), lambda p, lyr: (gj, 0)),
                 pl.BlockSpec((1, Ts), lambda p, lyr: (0, gj)),
             )
-            if ng > 1
-            else (whole(Ts, He), whole(1, Ts))
+            if ng > 1 and not own_out
+            else (whole(Ts, He // 128, 128) if xe3d else whole(Ts, He), whole(1, Ts))
         ),
         scratch_shapes=[
             pltpu.VMEM((Ts, He), _F32),
@@ -852,17 +859,21 @@ def pool_call(
         dimension_semantics=("arbitrary",), vmem_limit_bytes=60 * 2**20
     )
 
+    To = Ts if own_out else Tf
+
     def call(layer: int, f8, fs, smalls, wpool, prev=()):
+        if own_out and prev:
+            raise ValueError("own_out pool groups take no previous outputs")
         tag = f"_g{gj}of{ng}" if ng > 1 else ""
         return pl.pallas_call(
             kernel,
             grid_spec=grid_spec,
             out_shape=(
-                jax.ShapeDtypeStruct((Tf, He), _FP8),
-                jax.ShapeDtypeStruct((1, Tf), _F32),
+                jax.ShapeDtypeStruct((To, He // 128, 128) if xe3d else (To, He), _FP8),
+                jax.ShapeDtypeStruct((1, To), _F32),
             ),
             compiler_params=params,
-            input_output_aliases={5: 0, 6: 1} if gj else {},
+            input_output_aliases={5: 0, 6: 1} if alias else {},
             name=f"muse_sptp_pa_pool_t{c.rows}_p{tpn}{'_h' if head else ''}{'_f' if flat else ''}{tag}",
         )(jnp.full((1,), layer, jnp.int32), f8, fs, smalls, wpool, *prev)
 
