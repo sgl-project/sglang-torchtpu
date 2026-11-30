@@ -807,12 +807,21 @@ def _bitonic_stage_128_lanes(v_list, k: int, dir_asc_rows, *, lane_masks):
     return v_list
 
 
-def _bitonic_16_tiles(tiles, asc: bool, *, start_k: int = 0, end_k: int = 14):
-    """Bitonic sort/merge over 16 `(8, 128)` VREG tiles (`16,384` `int32` keys)."""
+def _bitonic_n_tiles(
+    tiles,
+    n_tiles: int,
+    asc: bool,
+    *,
+    start_k: int = 0,
+    end_k: int | None = None,
+):
+    """Bitonic sort/merge over `n_tiles` (`8` or `16`) `(8, 128)` VREG tiles."""
     from jax import lax
     import jax.numpy as jnp
     from jax.experimental.pallas import tpu as pltpu
 
+    if end_k is None:
+        end_k = 13 if n_tiles == 8 else 14
     r8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
     lane = lax.broadcasted_iota(jnp.int32, (8, 128), 1)
     lane_masks = tuple((lane & jnp.int32(1 << b)) != 0 for b in range(7))
@@ -821,10 +830,10 @@ def _bitonic_16_tiles(tiles, asc: bool, *, start_k: int = 0, end_k: int = 14):
     if start_k <= 6:
         for k in range(start_k, min(end_k, 7)):
             if k <= 5:
-                dirs = [asc] * 16
+                dirs = [asc] * n_tiles
             else:
                 d0 = ~r8_masks[0]
-                dirs = [d0 if asc else ~d0] * 16
+                dirs = [d0 if asc else ~d0] * n_tiles
             tiles = _bitonic_stage_128_lanes(tiles, k, dirs, lane_masks=lane_masks)
 
     for k in range(max(start_k, 7), min(end_k, 10)):
@@ -833,7 +842,7 @@ def _bitonic_16_tiles(tiles, asc: bool, *, start_k: int = 0, end_k: int = 14):
             (((jnp.int32(b * 8) + r8) & dir_bit_r) == 0)
             if asc
             else (((jnp.int32(b * 8) + r8) & dir_bit_r) != 0)
-            for b in range(16)
+            for b in range(n_tiles)
         ]
         for j in range(k - 7, -1, -1):
             sh_r = 1 << j
@@ -858,12 +867,12 @@ def _bitonic_16_tiles(tiles, asc: bool, *, start_k: int = 0, end_k: int = 14):
         dir_bit_b = 1 << (k - 9)
         dirs = [
             (((b & dir_bit_b) == 0) if asc else ((b & dir_bit_b) != 0))
-            for b in range(16)
+            for b in range(n_tiles)
         ]
         for j in range(k - 10, -1, -1):
             sb = 1 << j
-            nt = [None] * 16
-            for b in range(16):
+            nt = [None] * n_tiles
+            for b in range(n_tiles):
                 if (b & sb) == 0:
                     pb = b | sb
                     a, c = tiles[b], tiles[pb]
@@ -891,6 +900,113 @@ def _bitonic_16_tiles(tiles, asc: bool, *, start_k: int = 0, end_k: int = 14):
     return tiles
 
 
+def _bitonic_16_tiles(tiles, asc: bool, *, start_k: int = 0, end_k: int = 14):
+    """Bitonic sort/merge over 16 `(8, 128)` VREG tiles (`16,384` `int32` keys)."""
+    return _bitonic_n_tiles(tiles, 16, asc, start_k=start_k, end_k=end_k)
+
+
+def _divmod_chunk(val, chunk_size: int, cs_pow2: bool, cs_div3: bool):
+    """Fast integer ``val // chunk_size, val % chunk_size`` in VREGs."""
+    from jax import lax
+    import jax.numpy as jnp
+
+    if cs_pow2:
+        cs_sh = chunk_size.bit_length() - 1
+        return lax.shift_right_logical(val, jnp.int32(cs_sh)), val & jnp.int32(chunk_size - 1)
+    if cs_div3:
+        b_sh = (chunk_size // 3).bit_length() - 1
+        q_b = lax.shift_right_logical(val, jnp.int32(b_sh))
+        q_c = lax.shift_right_logical(q_b * jnp.int32(43691), jnp.int32(17))
+        return q_c, val - q_c * jnp.int32(chunk_size)
+    return lax.div(val, jnp.int32(chunk_size)), lax.rem(val, jnp.int32(chunk_size))
+
+
+def _make_bitonic_pack_decode_fns(
+    *,
+    num_tokens: int,
+    chunk_size: int,
+    ep_size: int,
+    num_local_experts: int,
+    rotate_rs: bool,
+    mask_sentinel: bool,
+):
+    """Build VREG tile packers/decoders sharing chunk/chip arithmetic."""
+    from jax import lax
+    import jax.numpy as jnp
+
+    tok_bits = max(1, (num_tokens - 1).bit_length())
+    tok_mask_py = (1 << tok_bits) - 1
+    sentinel_py = int(num_local_experts) << tok_bits
+    ep_pow2 = (ep_size & (ep_size - 1)) == 0
+    cs_pow2 = (chunk_size & (chunk_size - 1)) == 0
+    cs_div3 = (
+        chunk_size % 3 == 0
+        and ((chunk_size // 3) & ((chunk_size // 3) - 1)) == 0
+        and (num_tokens // max(1, chunk_size // 3)) <= 65535
+    )
+
+    def _pack_tile(b: int, g_tile, go_val, me_val, r8, lane_tok):
+        rel = g_tile - go_val
+        is_loc = (rel >= 0) & (rel < jnp.int32(num_local_experts))
+        tok_id = (jnp.int32(b * 8) + r8) * jnp.int32(16) + lane_tok
+        if not rotate_rs:
+            bucket = jnp.where(is_loc, rel, jnp.int32(num_local_experts))
+            return lax.shift_left(bucket, jnp.int32(tok_bits)) | tok_id
+        q_c, rem_t = _divmod_chunk(tok_id, chunk_size, cs_pow2, cs_div3)
+        if ep_pow2:
+            chip_r = (q_c + jnp.int32(ep_size - 1) - me_val) & jnp.int32(ep_size - 1)
+        else:
+            chip_r = jnp.mod(q_c + jnp.int32(ep_size - 1) - me_val, jnp.int32(ep_size))
+        sort_tok = chip_r * jnp.int32(chunk_size) + rem_t
+        return jnp.where(
+            is_loc,
+            lax.shift_left(rel, jnp.int32(tok_bits)) | sort_tok,
+            jnp.int32(sentinel_py),
+        )
+
+    def _decode_tile(tile, me_val):
+        raw_tok = tile & jnp.int32(tok_mask_py)
+        if not rotate_rs:
+            return jnp.where(tile < jnp.int32(sentinel_py), raw_tok, jnp.int32(0)) if mask_sentinel else raw_tok
+        is_valid = tile < jnp.int32(sentinel_py)
+        q_c, rem_t = _divmod_chunk(raw_tok, chunk_size, cs_pow2, cs_div3)
+        if ep_pow2:
+            orig_c = (q_c + me_val + jnp.int32(1)) & jnp.int32(ep_size - 1)
+        else:
+            orig_c = jnp.mod(q_c + me_val + jnp.int32(1), jnp.int32(ep_size))
+        return jnp.where(is_valid, orig_c * jnp.int32(chunk_size) + rem_t, jnp.int32(0))
+
+    return _pack_tile, _decode_tile
+
+
+def _run_bitonic_32k_two_half(load_lo_fn, load_hi_fn, decode_fn, out_ref, me_val):
+    """Sort+decode `32,768` keys in two VMEM halves (`Q0 asc` / `Q1 desc` -> merge)."""
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+
+    t0 = _bitonic_n_tiles(load_lo_fn(), 16, True)
+    for b in range(16):
+        out_ref[pl.ds(b * 8, 8), :] = t0[b]
+    t1 = _bitonic_n_tiles(load_hi_fn(), 16, False)
+    hi = []
+    for b in range(16):
+        a, c = out_ref[pl.ds(b * 8, 8), :], t1[b]
+        out_ref[pl.ds(b * 8, 8), :] = jnp.minimum(a, c)
+        hi.append(jnp.maximum(a, c))
+    hi_s = _bitonic_n_tiles(hi, 16, True, start_k=13, end_k=14)
+    for b in range(16):
+        out_ref[pl.ds(128 + b * 8, 8), :] = decode_fn(hi_s[b], me_val)
+    lo_s = _bitonic_n_tiles(
+        [out_ref[pl.ds(b * 8, 8), :] for b in range(16)],
+        16,
+        True,
+        start_k=13,
+        end_k=14,
+    )
+    for b in range(16):
+        out_ref[pl.ds(b * 8, 8), :] = decode_fn(lo_s[b], me_val)
+
+
 def pallas_bitonic_sort_decode_compact_keys(
     x_1d,
     my_id,
@@ -904,7 +1020,6 @@ def pallas_bitonic_sort_decode_compact_keys(
 ):
     """Pallas VMEM bitonic sort + fused token decode for Tier-0 compacted keys (`16K` / `32K`)."""
     import jax
-    from jax import lax
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
@@ -912,77 +1027,35 @@ def pallas_bitonic_sort_decode_compact_keys(
     n = int(x_1d.shape[0])
     if n not in (16384, 32768):
         raise ValueError(f"Expected 16384 or 32768 compacted keys, got {n}")
-    tok_bits = max(1, (num_tokens - 1).bit_length())
-    tok_mask_py = (1 << tok_bits) - 1
-    sentinel_py = int(num_local_experts) << tok_bits
     x_2d = x_1d.reshape(n // 128, 128)
     me_sp = my_id.reshape(-1)[0:1].astype(jnp.int32)
-    ep_pow2 = (ep_size & (ep_size - 1)) == 0
-    cs_pow2 = (chunk_size & (chunk_size - 1)) == 0
-    cs_div3 = (
-        chunk_size % 3 == 0
-        and ((chunk_size // 3) & ((chunk_size // 3) - 1)) == 0
-        and (num_tokens // max(1, chunk_size // 3)) <= 65535
+    _, _decode_tile = _make_bitonic_pack_decode_fns(
+        num_tokens=num_tokens,
+        chunk_size=chunk_size,
+        ep_size=ep_size,
+        num_local_experts=num_local_experts,
+        rotate_rs=rotate_rs,
+        mask_sentinel=True,
     )
-
-    def _decode_tile(tile, me_val):
-        is_valid = tile < jnp.int32(sentinel_py)
-        raw_tok = tile & jnp.int32(tok_mask_py)
-        if rotate_rs:
-            if cs_pow2:
-                cs_sh = chunk_size.bit_length() - 1
-                q_c = lax.shift_right_logical(raw_tok, jnp.int32(cs_sh))
-                rem_t = raw_tok & jnp.int32(chunk_size - 1)
-            elif cs_div3:
-                base = chunk_size // 3
-                b_sh = base.bit_length() - 1
-                q_b = lax.shift_right_logical(raw_tok, jnp.int32(b_sh))
-                q_c = lax.shift_right_logical(q_b * jnp.int32(43691), jnp.int32(17))
-                rem_t = raw_tok - q_c * jnp.int32(chunk_size)
-            else:
-                q_c = lax.div(raw_tok, jnp.int32(chunk_size))
-                rem_t = lax.rem(raw_tok, jnp.int32(chunk_size))
-            if ep_pow2:
-                orig_c = (q_c + me_val + jnp.int32(1)) & jnp.int32(ep_size - 1)
-            else:
-                orig_c = jnp.mod(q_c + me_val + jnp.int32(1), jnp.int32(ep_size))
-            raw_tok = orig_c * jnp.int32(chunk_size) + rem_t
-        return jnp.where(is_valid, raw_tok, jnp.int32(0))
 
     if n == 16384:
 
         def _kern(me_ref, in_ref, out_ref):
             me_val = me_ref[0]
-            tiles = _bitonic_16_tiles([in_ref[pl.ds(b * 8, 8), :] for b in range(16)], True)
+            tiles = _bitonic_n_tiles([in_ref[pl.ds(b * 8, 8), :] for b in range(16)], 16, True)
             for b in range(16):
                 out_ref[pl.ds(b * 8, 8), :] = _decode_tile(tiles[b], me_val)
 
     else:
 
         def _kern(me_ref, in_ref, out_ref):
-            me_val = me_ref[0]
-            t0 = _bitonic_16_tiles([in_ref[pl.ds(b * 8, 8), :] for b in range(16)], True)
-            for b in range(16):
-                out_ref[pl.ds(b * 8, 8), :] = t0[b]
-            t1 = _bitonic_16_tiles(
-                [in_ref[pl.ds(128 + b * 8, 8), :] for b in range(16)], False
+            _run_bitonic_32k_two_half(
+                lambda: [in_ref[pl.ds(b * 8, 8), :] for b in range(16)],
+                lambda: [in_ref[pl.ds(128 + b * 8, 8), :] for b in range(16)],
+                _decode_tile,
+                out_ref,
+                me_ref[0],
             )
-            hi = []
-            for b in range(16):
-                a, c = out_ref[pl.ds(b * 8, 8), :], t1[b]
-                out_ref[pl.ds(b * 8, 8), :] = jnp.minimum(a, c)
-                hi.append(jnp.maximum(a, c))
-            hi_s = _bitonic_16_tiles(hi, True, start_k=13, end_k=14)
-            for b in range(16):
-                out_ref[pl.ds(128 + b * 8, 8), :] = _decode_tile(hi_s[b], me_val)
-            lo_s = _bitonic_16_tiles(
-                [out_ref[pl.ds(b * 8, 8), :] for b in range(16)],
-                True,
-                start_k=13,
-                end_k=14,
-            )
-            for b in range(16):
-                out_ref[pl.ds(b * 8, 8), :] = _decode_tile(lo_s[b], me_val)
 
     call_kw = dict(
         out_shape=jax.ShapeDtypeStruct((n // 128, 128), jnp.int32),
@@ -999,3 +1072,98 @@ def pallas_bitonic_sort_decode_compact_keys(
     if interpret is not False:
         call_kw["interpret"] = interpret
     return pl.pallas_call(_kern, **call_kw)(me_sp, x_2d).reshape(-1)
+
+
+def pallas_pack_bitonic_sort_decode(
+    global_topk_ids,
+    go_val,
+    my_id,
+    *,
+    ep_size: int,
+    num_local_experts: int,
+    rotate_rs: bool,
+    interpret: bool | object = False,
+):
+    """Fused VMEM key-pack, bitonic sort, and token decode for `n_flat in (8192, 16384, 32768)`."""
+    import jax
+    from jax import lax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    if global_topk_ids.ndim != 2 or int(global_topk_ids.shape[1]) != 8:
+        raise ValueError(f"Expected global_topk_ids shape (T, 8), got {global_topk_ids.shape}")
+    num_tokens = int(global_topk_ids.shape[0])
+    n_flat = num_tokens * 8
+    if n_flat not in (8192, 16384, 32768):
+        raise ValueError(f"Expected n_flat in (8192, 16384, 32768), got {n_flat}")
+    chunk_size = num_tokens // ep_size
+    g_2d = global_topk_ids.astype(jnp.int32).reshape(n_flat // 128, 128)
+    go_sp = go_val.reshape(-1)[0:1].astype(jnp.int32)
+    me_sp = my_id.reshape(-1)[0:1].astype(jnp.int32)
+    _pack_tile, _decode_tile = _make_bitonic_pack_decode_fns(
+        num_tokens=num_tokens,
+        chunk_size=chunk_size,
+        ep_size=ep_size,
+        num_local_experts=num_local_experts,
+        rotate_rs=rotate_rs,
+        mask_sentinel=False,
+    )
+
+    if n_flat in (8192, 16384):
+        n_tiles = n_flat // 1024
+
+        def _kern(go_ref, me_ref, g_ref, out_ref):
+            go_v, me_v = go_ref[0], me_ref[0]
+            r8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+            lane_tok = lax.shift_right_logical(
+                lax.broadcasted_iota(jnp.int32, (8, 128), 1), jnp.int32(3)
+            )
+            tiles = _bitonic_n_tiles(
+                [
+                    _pack_tile(b, g_ref[pl.ds(b * 8, 8), :], go_v, me_v, r8, lane_tok)
+                    for b in range(n_tiles)
+                ],
+                n_tiles,
+                True,
+            )
+            for b in range(n_tiles):
+                out_ref[pl.ds(b * 8, 8), :] = _decode_tile(tiles[b], me_v)
+
+    else:
+
+        def _kern(go_ref, me_ref, g_ref, out_ref):
+            go_v, me_v = go_ref[0], me_ref[0]
+            r8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+            lane_tok = lax.shift_right_logical(
+                lax.broadcasted_iota(jnp.int32, (8, 128), 1), jnp.int32(3)
+            )
+            _run_bitonic_32k_two_half(
+                lambda: [
+                    _pack_tile(b, g_ref[pl.ds(b * 8, 8), :], go_v, me_v, r8, lane_tok)
+                    for b in range(16)
+                ],
+                lambda: [
+                    _pack_tile(16 + b, g_ref[pl.ds(128 + b * 8, 8), :], go_v, me_v, r8, lane_tok)
+                    for b in range(16)
+                ],
+                _decode_tile,
+                out_ref,
+                me_v,
+            )
+
+    call_kw = dict(
+        out_shape=jax.ShapeDtypeStruct((n_flat // 128, 128), jnp.int32),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(1,),
+            in_specs=(pl.BlockSpec(memory_space=pltpu.VMEM),),
+            out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+            scratch_shapes=(),
+        ),
+        compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
+        name=f"pallas_pack_bitonic_decode_{n_flat}{'_rot' if rotate_rs else ''}",
+    )
+    if interpret is not False:
+        call_kw["interpret"] = interpret
+    return pl.pallas_call(_kern, **call_kw)(go_sp, me_sp, g_2d).reshape(-1)

@@ -6600,3 +6600,230 @@ def test_w41_pallas_bitonic_sort_decode_0ulp_race_and_aot():
         )
         assert "stablehlo.scatter" not in exp_pipe.mlir_module()
         assert "pallas_bitonic_sort_decode_32768" in exp_pipe.mlir_module()
+
+
+def test_w42_pallas_pack_bitonic_sort_decode_0ulp_race_and_aot():
+    """Verify fused VMEM pack+bitonic sort+decode for 8K/16K/32K is race-free 0-ULP and hits IMEM caps."""
+    from unittest import mock
+    jax = pytest.importorskip("jax")
+    from jax import export
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.kernels.xor1_bridge_all_gather import (
+        pallas_pack_bitonic_sort_decode,
+    )
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.pipeline import (
+        _sort_local_packed_lhs_indices,
+    )
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    eager_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    rng = np.random.default_rng(20261131)
+
+    def _ref_pack_sort_decode(g_np, go_py, me_py, *, ep, e_loc, rot):
+        tg = g_np.shape[0]
+        cs = tg // ep
+        tok_bits = max(1, (tg - 1).bit_length())
+        tok_mask = (1 << tok_bits) - 1
+        sent = int(e_loc) << tok_bits
+        flat = g_np.reshape(-1).astype(np.int64)
+        tok = np.arange(flat.shape[0], dtype=np.int64) >> 3
+        rel = flat - go_py
+        loc = (rel >= 0) & (rel < e_loc)
+        bucket = np.where(loc, rel, e_loc)
+        if rot:
+            chip_r = (tok // cs + ep - 1 - me_py) % ep
+            st = chip_r * cs + (tok % cs)
+            keys = np.where(loc, (bucket << tok_bits) | st, sent)
+        else:
+            keys = (bucket << tok_bits) | tok
+        sk = np.sort(keys)
+        if not rot:
+            return (sk & tok_mask).astype(np.int32)
+        iv = sk < sent
+        rt = sk & tok_mask
+        oc = (rt // cs + me_py + 1) % ep
+        return np.where(iv, oc * cs + (rt % cs), 0).astype(np.int32)
+
+    with jax.default_device(jax.devices("cpu")[0]):
+        for tg, ep, e_loc, rot, skew in (
+            (1024, 8, 36, True, False),
+            (1024, 8, 36, False, False),
+            (1024, 16, 22, True, True),
+            (1024, 16, 22, False, True),
+            (2048, 8, 36, True, False),
+            (2048, 16, 22, False, False),
+            (4096, 8, 36, True, False),
+            (4096, 16, 22, False, True),
+            (1024, 5, 18, True, False),
+            (2048, 8, 36, False, True),
+        ):
+            if skew:
+                g_np = rng.integers(0, e_loc, size=(tg, 8), dtype=np.int32)
+            else:
+                g_np = rng.integers(-2, ep * e_loc + 3, size=(tg, 8), dtype=np.int32)
+            me_py = 2 % ep
+            go_py = (me_py * e_loc) if (ep * e_loc <= 288) else 0
+            got = pallas_pack_bitonic_sort_decode(
+                jnp.asarray(g_np),
+                jnp.int32(go_py),
+                jnp.int32(me_py),
+                ep_size=ep,
+                num_local_experts=e_loc,
+                rotate_rs=rot,
+                interpret=eager_interp,
+            )
+            ref = _ref_pack_sort_decode(g_np, go_py, me_py, ep=ep, e_loc=e_loc, rot=rot)
+            assert np.array_equal(np.asarray(got), ref), (
+                f"mismatch tg={tg} ep={ep} e_loc={e_loc} rot={rot} skew={skew}"
+            )
+
+        with pytest.raises(ValueError, match="8192, 16384, 32768"):
+            pallas_pack_bitonic_sort_decode(
+                jnp.zeros((3072, 8), dtype=jnp.int32),
+                jnp.int32(0),
+                jnp.int32(0),
+                ep_size=8,
+                num_local_experts=36,
+                rotate_rs=True,
+                interpret=eager_interp,
+            )
+
+        # Untargeted CPU fallback safety check (matches test_ep16_sortfree_routing_parity_and_compact_sort_guard).
+        g_cpu = rng.integers(0, 288, size=(1024, 8), dtype=np.int32)
+        ti_cpu = jnp.arange(1024 * 8, dtype=jnp.int32) >> 3
+        ref_cpu = _sort_local_packed_lhs_indices(
+            global_topk_ids=jnp.asarray(g_cpu),
+            topk_indices_flat=jnp.asarray(g_cpu).reshape(-1),
+            tok_ids_flat=ti_cpu,
+            go_val=jnp.int32(72),
+            my_id=jnp.int32(2),
+            num_tokens=1024,
+            chunk_size=128,
+            ep_size=8,
+            num_local_experts=36,
+            topk=8,
+            rotate_rs=True,
+            compact_mode=1,
+        )
+        assert np.array_equal(
+            np.asarray(ref_cpu),
+            _ref_pack_sort_decode(g_cpu, 72, 2, ep=8, e_loc=36, rot=True),
+        )
+
+        # End-to-end _sort_local_packed_lhs_indices with TPU target + interpret across 8K/16K/32K.
+        real_pallas_call = pl.pallas_call
+
+        def _interp_pc(*a, **kw):
+            kw["interpret"] = pltpu.InterpretParams()
+            return real_pallas_call(*a, **kw)
+
+        with (
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+            mock.patch.object(pl, "pallas_call", side_effect=_interp_pc),
+        ):
+            for tg, ep, e_loc, rot in (
+                (1024, 8, 36, True),
+                (2048, 8, 36, False),
+                (4096, 16, 16, True),
+            ):
+                g_e2e = rng.integers(0, ep * e_loc, size=(tg, 8), dtype=np.int32)
+                ti_e2e = jnp.arange(tg * 8, dtype=jnp.int32) >> 3
+                got_e2e = _sort_local_packed_lhs_indices(
+                    global_topk_ids=jnp.asarray(g_e2e),
+                    topk_indices_flat=jnp.asarray(g_e2e).reshape(-1),
+                    tok_ids_flat=ti_e2e,
+                    go_val=jnp.int32(e_loc),
+                    my_id=jnp.int32(1),
+                    num_tokens=tg,
+                    chunk_size=tg // ep,
+                    ep_size=ep,
+                    num_local_experts=e_loc,
+                    topk=8,
+                    rotate_rs=rot,
+                    compact_mode=1,
+                )
+                ref_e2e = _ref_pack_sort_decode(g_e2e, e_loc, 1, ep=ep, e_loc=e_loc, rot=rot)
+                assert np.array_equal(np.asarray(got_e2e), ref_e2e)
+
+    with (
+        mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        tpu_info_for_cpu_export(),
+        jax.default_device(jax.devices("cpu")[0]),
+    ):
+        for topo_name, tg, ep, e_loc, cap in (
+            ("tpu7x=2x2x1", 1024, 8, 36, 320_000),
+            ("tpu7x=2x2x2", 1024, 16, 22, 320_000),
+            ("tpu7x=2x2x1", 2048, 8, 36, 560_000),
+            ("tpu7x=2x2x2", 4096, 16, 22, 990_000),
+        ):
+            topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+            shd0 = jax.sharding.SingleDeviceSharding(topo.devices[0])
+            exp = export.export(
+                jax.jit(
+                    lambda g, go, me, _ep=ep, _el=e_loc: pallas_pack_bitonic_sort_decode(
+                        g, go, me, ep_size=_ep, num_local_experts=_el, rotate_rs=True,
+                    )
+                ),
+                platforms=("tpu",),
+            )(
+                jax.ShapeDtypeStruct((tg, 8), jnp.int32, sharding=shd0),
+                jax.ShapeDtypeStruct((), jnp.int32, sharding=shd0),
+                jax.ShapeDtypeStruct((), jnp.int32, sharding=shd0),
+            )
+            assert "stablehlo.scatter" not in exp.mlir_module()
+            comp = (
+                jax.jit(
+                    lambda g, go, me, _ep=ep, _el=e_loc: pallas_pack_bitonic_sort_decode(
+                        g, go, me, ep_size=_ep, num_local_experts=_el, rotate_rs=True,
+                    )
+                )
+                .trace(
+                    jax.ShapeDtypeStruct((tg, 8), jnp.int32, sharding=shd0),
+                    jax.ShapeDtypeStruct((), jnp.int32, sharding=shd0),
+                    jax.ShapeDtypeStruct((), jnp.int32, sharding=shd0),
+                )
+                .lower()
+                .compile()
+            )
+            imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
+            assert 0 < imem <= cap, f"{topo_name} tg={tg} imem={imem} > {cap}"
+
+        topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+        shd8 = jax.sharding.SingleDeviceSharding(topo8.devices[0])
+        for tg, ep, e_loc in ((1024, 8, 36), (2048, 8, 36), (4096, 8, 36)):
+            exp_pipe = export.export(
+                jax.jit(
+                    lambda g, go, me, ti, _tg=tg, _ep=ep, _el=e_loc: _sort_local_packed_lhs_indices(
+                        global_topk_ids=g,
+                        topk_indices_flat=g.reshape(-1),
+                        tok_ids_flat=ti,
+                        go_val=go,
+                        my_id=me,
+                        num_tokens=_tg,
+                        chunk_size=_tg // _ep,
+                        ep_size=_ep,
+                        num_local_experts=_el,
+                        topk=8,
+                        rotate_rs=True,
+                        compact_mode=1,
+                    )
+                ),
+                platforms=("tpu",),
+            )(
+                jax.ShapeDtypeStruct((tg, 8), jnp.int32, sharding=shd8),
+                jax.ShapeDtypeStruct((), jnp.int32, sharding=shd8),
+                jax.ShapeDtypeStruct((), jnp.int32, sharding=shd8),
+                jax.ShapeDtypeStruct((tg * 8,), jnp.int32, sharding=shd8),
+            )
+            mlir_pipe = exp_pipe.mlir_module()
+            assert "stablehlo.scatter" not in mlir_pipe
+            assert f"pallas_pack_bitonic_decode_{tg * 8}" in mlir_pipe
