@@ -4348,24 +4348,8 @@ class SchedulerDisaggregationDecodeMixin:
         self: Scheduler, running_batch: ScheduleBatch
     ) -> NextBatchPlan:
         """Process prebuilt batch and schedule the next decode batch."""
-        for health_check_only in (False, True):
-            # One-token or aborted users can all finish at prebuilt, without
-            # proving inference progress. Give a queued probe its own forward
-            # before admitting more such users, even when the queue stays busy.
-            if health_check_only:
-                if not running_batch.is_empty() or not any(
-                    is_health_check_req(req) for req in self.waiting_queue
-                ):
-                    break
-                new_prebuilt_batch = self.get_new_prebuilt_batch(
-                    running_batch, health_check_only=True
-                )
-            else:
-                new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
-
-            running_batch = self._process_decode_prebuilt_batch(
-                running_batch, new_prebuilt_batch
-            )
+        running_batch = self._process_normal_decode_prebuilt_pass(running_batch)
+        running_batch = self._process_probe_only_decode_prebuilt_pass(running_batch)
 
         ret = running_batch if not running_batch.is_empty() else None
 
@@ -4373,6 +4357,28 @@ class SchedulerDisaggregationDecodeMixin:
         if ret:
             set_schedule_time_batch(ret)
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+
+    def _process_normal_decode_prebuilt_pass(
+        self: Scheduler, running_batch: ScheduleBatch
+    ) -> ScheduleBatch:
+        """Admit normal traffic, process finishes, then update the running batch."""
+        new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
+        return self._process_decode_prebuilt_batch(running_batch, new_prebuilt_batch)
+
+    def _process_probe_only_decode_prebuilt_pass(
+        self: Scheduler, running_batch: ScheduleBatch
+    ) -> ScheduleBatch:
+        """Consider the fallback only after the normal pass leaves no requests."""
+        if not running_batch.is_empty() or not any(
+            is_health_check_req(req) for req in self.waiting_queue
+        ):
+            return running_batch
+        # One-token or aborted users can all finish at prebuilt without proving
+        # inference progress. Run a queued probe before admitting more such users.
+        new_prebuilt_batch = self.get_new_prebuilt_batch(
+            running_batch, health_check_only=True
+        )
+        return self._process_decode_prebuilt_batch(running_batch, new_prebuilt_batch)
 
     def _process_decode_prebuilt_batch(
         self: Scheduler,
