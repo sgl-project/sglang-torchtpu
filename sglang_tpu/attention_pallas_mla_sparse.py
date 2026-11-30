@@ -353,6 +353,13 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
     # Set by _build_kernel_op under the q-block opt-in.
     _prefill_op = None
     runs_own_dcp_forward = True
+    # Target verify needs nothing of its own under DCP. Its W rows per request
+    # reach _forward_mla_dcp as ragged queries (cu_q_lens), as an extend's do:
+    # the replicated indexer runs as it does unsharded, so row i's top-k holds
+    # global positions <= seq_len + i, and sparse_mla_attention_dcp writes the
+    # rows' latents at seq_len + i in the owning stripe before attending. Only
+    # the global lengths must count the rows (_build_metadata_host).
+    runs_dcp_target_verify = True
 
     def __init__(
         self, model_runner: "ModelRunner", speculative_step_id: int = 0

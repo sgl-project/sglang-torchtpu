@@ -296,6 +296,11 @@ class TpuEnvs:
     # A DFlash draft whose layers all use a sliding window keeps its KV in a
     # per-request ring instead of one slot per target token.
     SGLANG_TPU_DFLASH_DRAFT_KV_RING = EnvBool(False)
+    # DFLASH under decode context parallelism (pallas_tpu_mla_sparse, the
+    # experimental spec worker): target verify runs on the sparse MLA DCP
+    # path, and the draft runs without DCP over an unsharded KV pool. Off
+    # refuses the combination at startup.
+    SGLANG_TPU_DCP_SPEC_VERIFY = EnvBool(False)
     # Multiplier applied to max_running_requests * sliding_window when sizing the
     # compact SWA draft KV pool on TpuUnifiedSWAKVPool under hierarchical cache.
     SGLANG_TPU_SPEC_DRAFT_SWA_WINDOW_MULTIPLIER = EnvFloat(4.0)
