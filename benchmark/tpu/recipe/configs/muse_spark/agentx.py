@@ -23,7 +23,10 @@ MOE_MODE=ep: the same profile on the EP megakernel (sglang_tpu/muse_megakernel_v
 EP8 experts, extend on prefill/spep, decode and verify on decode/spep, 8-token verify.
 EP_ARM picks gather / a2a / mixed (default mixed).
 
-    MOE_MODE=ep python3 -m benchmark.tpu.recipe.configs.muse_spark.agentx --conc 22 --mk-prefill
+    MOE_MODE=ep python3 -m benchmark.tpu.recipe.configs.muse_spark.agentx --conc 22
+
+The megakernel prefill program and block-256 experts are on by default, as the
+submitted AgentX curve ran them; --no-mk-prefill / --mk-qblock 0 turn them off.
 """
 
 import argparse
@@ -132,6 +135,17 @@ MK_PREFILL_ENV = {
     "SGLANG_TPU_RPA_TRANSPOSED": "1",
 }
 
+# --mk-prefill from conc 16 (4096/8192 graphs): fused-RS tile_m 320 for local-row calls, 16 rows
+# per DMA loop iteration, f32 pair combine. Prefill at R=8192 ctx 8192: 232.51 -> 229.71 ms;
+# GSM8K c22 0.970 / AL 3.2617 (0.966 / 3.2641 without).
+MK_PREFILL_LARGE_ENV = {
+    "SGLANG_TPU_FUSED_RS_LOCAL_ROWS_TILE_M": "320",
+    "SGLANG_TPU_FUSED_RS_VMEM_LIMIT_FRAC": "0.97",
+    "SGLANG_TPU_FUSED_RS_EXTRA_M_BUCKETS": "192",
+    "SGLANG_TPU_FUSED_RS_ROW_LOOP_UNROLL": "16",
+    "SGLANG_TPU_FUSED_RS_COMBINE_F32": "1",
+}
+
 
 # MOE_MODE=ep: the env PR #2231's _validate_ep_serving requires; KPERM and the e4m3 prefill
 # gathers are TP-layout knobs the EP programs refuse. EP keeps the profile's stacked expert
@@ -201,9 +215,9 @@ def config_for(
     *,
     draft_model_path=None,
     simulate_acceptance=True,
-    mk_prefill=False,
+    mk_prefill=True,
     mk_decode=False,
-    mk_qblock=0,
+    mk_qblock=256,
     moe_mode="tp",
     ep_arm="mixed",
 ):
@@ -412,6 +426,9 @@ def config_for(
                 max_prefill_tokens=8192,
                 tpu_compile_tokens=[4096, 8192],
             )
+            if moe_mode == "tp":
+                # Gated on the TP program only (GSM8K c22); EP keeps its measured env.
+                env.update(MK_PREFILL_LARGE_ENV)
     if mk_qblock:
         # Block-256 requantized fp4 experts (main #2131) and the key-column mask.
         env["SGLANG_TPU_MUSE_MK_QBLOCK"] = str(mk_qblock)
@@ -440,8 +457,9 @@ def main(argv=None):
     )
     parser.add_argument(
         "--mk-prefill",
-        action="store_true",
-        help="megakernel prefill program and its settings (MK_PREFILL_ENV)",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="megakernel prefill program and its settings (MK_PREFILL_ENV; default on)",
     )
     parser.add_argument(
         "--mk-decode",
@@ -451,8 +469,8 @@ def main(argv=None):
     parser.add_argument(
         "--mk-qblock",
         type=int,
-        default=0,
-        help="fp4 experts requantized to one scale per this many K rows (0 off, 256)",
+        default=256,
+        help="fp4 experts requantized to one scale per this many K rows (default 256, 0 off)",
     )
     args = parser.parse_args(argv)
     config = config_for(

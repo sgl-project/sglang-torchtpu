@@ -7,6 +7,8 @@ only where things live (model and draft paths, host, port) is left out. A change
 here is a change to what the recipes reproduce.
 """
 
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -22,6 +24,7 @@ sys.path.insert(0, str(ROOT))
 
 from benchmark.tpu.launch_server import load_recipe, plan_launch  # noqa: E402
 from benchmark.tpu.recipe.configs.muse_spark import (  # noqa: E402
+    agentx,
     agentx_summary,
     windowed_draft,
 )
@@ -66,6 +69,42 @@ class TestAgentxRecipes(unittest.TestCase):
                 rendered_flags, rendered_env = render(conc)
                 self.assertEqual(rendered_flags, {**COMMON_FLAGS, **flags})
                 self.assertEqual(rendered_env, {**COMMON_ENV, **env})
+
+    def test_mk_prefill_and_qblock_256_by_default(self):
+        default = agentx.config_for(22, draft_model_path="/d")
+        env = default["runtime_env"]
+        self.assertEqual(env["SGLANG_TPU_MUSE_MK_PREFILL"], "1")
+        self.assertEqual(env["SGLANG_TPU_MUSE_MK_QBLOCK"], "256")
+        self.assertEqual(default["server_args"]["chunked_prefill_size"], 8192)
+        for name, value in agentx.MK_PREFILL_LARGE_ENV.items():
+            self.assertEqual(env[name], value)
+        self.assertNotIn(
+            "SGLANG_TPU_FUSED_RS_COMBINE_F32",
+            agentx.config_for(10, draft_model_path="/d")["runtime_env"],
+        )
+        explicit = agentx.config_for(
+            22, draft_model_path="/d", mk_prefill=True, mk_qblock=256
+        )
+        self.assertEqual(default, explicit)
+
+        def cli(*flags):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                agentx.main(["--conc", "22", "--draft-model-path", "/d", *flags])
+            return json.loads(out.getvalue())
+
+        self.assertEqual(cli(), explicit)
+        self.assertEqual(cli("--mk-prefill", "--mk-qblock", "256"), explicit)
+        off = cli("--no-mk-prefill", "--mk-qblock", "0")
+        self.assertEqual(
+            off,
+            agentx.config_for(22, draft_model_path="/d", mk_prefill=False, mk_qblock=0),
+        )
+        self.assertNotIn("SGLANG_TPU_MUSE_MK_PREFILL", off["runtime_env"])
+        self.assertNotIn("SGLANG_TPU_MUSE_MK_QBLOCK", off["runtime_env"])
+        self.assertEqual(off["server_args"]["chunked_prefill_size"], 4096)
+        self.assertEqual(off["runtime_env"]["SGLANG_TPU_FUSED_RS_ROW_LOOP_UNROLL"], "8")
+        self.assertNotIn("SGLANG_TPU_FUSED_RS_COMBINE_F32", off["runtime_env"])
 
     def test_windowed_draft_declares_the_sliding_windows(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -141,8 +180,6 @@ COMMON_FLAGS = {
     "--speculative-draft-attention-backend": ["pallas_tpu_rpa_v3"],
     "--page-size": ["256"],
     "--kv-cache-dtype": ["fp8_e4m3"],
-    "--chunked-prefill-size": ["4096"],
-    "--max-prefill-tokens": ["4096"],
     "--swa-full-tokens-ratio": ["0.0625"],
     "--mem-fraction-static": ["0.95"],
     "--enable-torch-compile": [],
@@ -182,7 +219,7 @@ COMMON_ENV = {
     "SGLANG_TPU_DECODE_SKIP_GUARD_EVAL": "1",
     "SGLANG_TPU_ENABLE_NN_MODULE_GUARD_FILTER": "1",
     "SGLANG_TPU_DFLASH_FP8_DRAFT": "1",
-    "SGLANG_TPU_FP4_DEQUANT_VIA_FP8": "1",
+    "SGLANG_TPU_FP4_DEQUANT_VIA_FP8": "0",
     "SGLANG_TPU_FUSED_RS_ETP_FUSED_COMBINE": "1",
     "SGLANG_TPU_FUSED_RS_ETP_LOCAL_ROWS": "1",
     "SGLANG_TPU_FUSED_RS_ETP_PAIR_EXCHANGE": "1",
@@ -221,6 +258,20 @@ COMMON_ENV = {
     "SGLANG_TPU_RPA_SWA_PREFILL_BLOCKS": "512:512",
     "SGLANG_TPU_RPA_TRANSPOSED": "1",
     "SGLANG_TPU_USE_SEQ_ALONG_LANE_KV": "1",
+    # The megakernel prefill program (agentx.py MK_PREFILL_ENV) and block-256 experts.
+    "MUSE_FUSED_RS_DIRECT_STAGE": "2",
+    "MUSE_FUSED_RS_FAST_ISSUE": "1",
+    "MUSE_FUSED_RS_FWD_PSUM": "1",
+    "MUSE_PF_2D_AG": "1",
+    "MUSE_PF_2D_RS": "1",
+    "MUSE_PF_FUSED_SCATTER_COMBINE": "1",
+    "MUSE_PF_STAGE_GAP": "1",
+    "SGLANG_TPU_MUSE_MK_ATTN_COL_MASK": "1",
+    "SGLANG_TPU_MUSE_MK_EXPERT_GROUP": "15",
+    "SGLANG_TPU_MUSE_MK_OPT": "1",
+    "SGLANG_TPU_MUSE_MK_PREFILL": "1",
+    "SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER": "1",
+    "SGLANG_TPU_MUSE_MK_QBLOCK": "256",
     "TORCH_LOGS": "+recompiles",
     "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS": "false",
     "TPU_DIAGNOSTIC_HARVESTER_INTERVAL_SEC": "86400",
@@ -233,6 +284,15 @@ COMMON_ENV = {
     "TPU_TELEMETRY_INTERVAL_SECONDS": "86400",
 }
 
+# From conc 16 (4096/8192 prefill graphs): the GSM8K-gated fused-RS prefill switches.
+MK_PREFILL_LARGE_ENV = {
+    "SGLANG_TPU_FUSED_RS_COMBINE_F32": "1",
+    "SGLANG_TPU_FUSED_RS_EXTRA_M_BUCKETS": "192",
+    "SGLANG_TPU_FUSED_RS_LOCAL_ROWS_TILE_M": "320",
+    "SGLANG_TPU_FUSED_RS_ROW_LOOP_UNROLL": "16",
+    "SGLANG_TPU_FUSED_RS_VMEM_LIMIT_FRAC": "0.97",
+}
+
 PER_CONC = {
     1: (
         {
@@ -241,6 +301,8 @@ PER_CONC = {
             "--torch-compile-max-bs": ["2"],
             "--tpu-compile-bs": ["1", "2"],
             "--tpu-compile-tokens": ["1024", "2048", "4096"],
+            "--chunked-prefill-size": ["4096"],
+            "--max-prefill-tokens": ["4096"],
             "--prefill-decode-interval": ["128"],
             "--hicache-ratio": ["2.0"],
             "--hicache-write-policy": ["write_back"],
@@ -257,6 +319,8 @@ PER_CONC = {
             "--torch-compile-max-bs": ["3"],
             "--tpu-compile-bs": ["1", "2", "3"],
             "--tpu-compile-tokens": ["1024", "2048", "4096"],
+            "--chunked-prefill-size": ["4096"],
+            "--max-prefill-tokens": ["4096"],
             "--prefill-decode-interval": ["128"],
             "--hicache-ratio": ["2.0"],
             "--hicache-write-policy": ["write_back"],
@@ -273,6 +337,8 @@ PER_CONC = {
             "--torch-compile-max-bs": ["2"],
             "--tpu-compile-bs": ["1", "2"],
             "--tpu-compile-tokens": ["1024", "2048", "4096"],
+            "--chunked-prefill-size": ["4096"],
+            "--max-prefill-tokens": ["4096"],
             "--prefill-decode-interval": ["128"],
             "--hicache-ratio": ["2.0"],
             "--hicache-write-policy": ["write_back"],
@@ -289,6 +355,8 @@ PER_CONC = {
             "--torch-compile-max-bs": ["4"],
             "--tpu-compile-bs": ["1", "2", "3", "4"],
             "--tpu-compile-tokens": ["1024", "2048", "4096"],
+            "--chunked-prefill-size": ["4096"],
+            "--max-prefill-tokens": ["4096"],
             "--prefill-decode-interval": ["128"],
             "--hicache-ratio": ["2.0"],
             "--hicache-write-policy": ["write_back"],
@@ -305,6 +373,8 @@ PER_CONC = {
             "--torch-compile-max-bs": ["8"],
             "--tpu-compile-bs": ["1", "2", "3", "4", "5", "6", "7", "8"],
             "--tpu-compile-tokens": ["1024", "2048", "4096"],
+            "--chunked-prefill-size": ["4096"],
+            "--max-prefill-tokens": ["4096"],
             "--prefill-decode-interval": ["64"],
             "--hicache-ratio": ["2.0"],
             "--hicache-write-policy": ["write_back"],
@@ -333,7 +403,9 @@ PER_CONC = {
                 "12",
                 "16",
             ],
-            "--tpu-compile-tokens": ["4096"],
+            "--tpu-compile-tokens": ["4096", "8192"],
+            "--chunked-prefill-size": ["8192"],
+            "--max-prefill-tokens": ["8192"],
             "--prefill-decode-interval": ["64"],
             "--hicache-ratio": ["3.0"],
             "--hicache-write-policy": ["write_through"],
@@ -349,6 +421,7 @@ PER_CONC = {
             "SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE": "16384",
             "SGLANG_TPU_MUSE_MK_EXPERT_SPLIT": "4",
             "SGLANG_TPU_MUSE_MK_MAX_ROWS": "64",
+            **MK_PREFILL_LARGE_ENV,
         },
     ),
     22: (
@@ -370,7 +443,9 @@ PER_CONC = {
                 "12",
                 "16",
             ],
-            "--tpu-compile-tokens": ["4096"],
+            "--tpu-compile-tokens": ["4096", "8192"],
+            "--chunked-prefill-size": ["8192"],
+            "--max-prefill-tokens": ["8192"],
             "--prefill-decode-interval": ["64"],
             "--hicache-ratio": ["3.0"],
             "--hicache-write-policy": ["write_through"],
@@ -387,6 +462,7 @@ PER_CONC = {
             "SGLANG_PREFILL_DECODE_INTERVAL_ADAPTIVE": "6:8",
             "SGLANG_TPU_MUSE_MK_EXPERT_SPLIT": "4",
             "SGLANG_TPU_MUSE_MK_MAX_ROWS": "64",
+            **MK_PREFILL_LARGE_ENV,
         },
     ),
 }
