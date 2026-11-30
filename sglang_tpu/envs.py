@@ -520,6 +520,10 @@ class TpuEnvs:
     # verify hash and commit there, with no host history, flush or upload. Needs
     # SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS at or above the largest token bucket.
     SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY = EnvBool(False)
+    # With the device Engram history: upload host inputs of a staged forward (an
+    # extend's scheduler rows) without waiting for the queued programs; the
+    # blocking copy held the extend's launch behind the in-flight verify. Same ids.
+    SGLANG_TPU_DSV41_ENGRAM_ASYNC_UPLOAD = EnvBool(False)
     # With MXFP4 HBM Engram: gather the (packed) shard rows on the SparseCore
     # (ragged_gather_v2) instead of an XLA gather, which the serving flag
     # --xla_tpu_offload_gather_to_sparsecore=false keeps on the TensorCore.

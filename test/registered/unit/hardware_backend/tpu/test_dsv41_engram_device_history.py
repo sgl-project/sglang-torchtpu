@@ -115,11 +115,14 @@ class _Run:
     _prepare_engram_history behind the TPU hook), staged forwards and verify
     commits (the TPU deferred-commit hook)."""
 
-    def __init__(self):
+    def __init__(self, async_upload=False):
         from sglang_tpu.envs import envs as tpu_envs
 
         self.hasher = _hasher()
-        with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.override(True):
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_ENGRAM_ASYNC_UPLOAD.override(async_upload),
+        ):
             engram_host._attach_device_history(
                 self.hasher, [(0, None), (1, None)], frozenset({0, 1}), "cpu"
             )
@@ -260,11 +263,13 @@ class _Run:
             self.live[req.kv.req_pool_idx] = (req, len(req))
 
 
-def test_device_history_steps_match_the_host_hash():
+@pytest.mark.parametrize("async_upload", [False, True])
+def test_device_history_steps_match_the_host_hash(async_upload):
     """Decode, verify (equal and ragged), commits, chunked prefill, mixed and
     extends after prefix hits hash bit-identically to hash_on_host; every live
-    slot then holds its request's tail, though padded rows index live slot 0."""
-    run = _Run()
+    slot then holds its request's tail, though padded rows index live slot 0.
+    Same with SGLANG_TPU_DSV41_ENGRAM_ASYNC_UPLOAD."""
+    run = _Run(async_upload=async_upload)
     # Slot 0 is live: padded rows (slot 0, out_cache_loc 0) must leave it alone.
     a = _Req([1, 2, IMAGE, 4, 5, 6, 0, 2, 4], slot=0)
     b = _Req([3, MM, 5, 1, 2, 6], slot=3)
@@ -313,6 +318,44 @@ def test_device_history_steps_match_the_host_hash():
     d1 = _Req([4, 0, 1, 2, 5], slot=6)
     run.extend([d1], [1], [4], pad_t=8, pad_b=4)  # prefix shorter than n - 1
     run.check_history()
+
+
+@pytest.mark.parametrize("async_upload", [False, True])
+def test_async_upload_queues_the_scheduler_rows(async_upload):
+    """SGLANG_TPU_DSV41_ENGRAM_ASYNC_UPLOAD: an extend's host scheduler rows
+    (padded to the bucket, clamped, int32) reach the device through the
+    non-blocking upload, not a blocking cpu.to(device); off, nothing is queued."""
+    from sglang_tpu import host_upload
+    from sglang_tpu.models.deepseek_v41 import engram_device_history
+
+    run = _Run(async_upload=async_upload)
+    a = _Req([1, 2, IMAGE, 4, 5, 6, 0, 2, 4], slot=0)
+    b = _Req([3, MM, 5, 1, 2, 6], slot=3)
+    run.extend([a, b], [0, 0], [5, 2], pad_t=16, pad_b=4)
+    queued = []
+
+    def spy(t, device):
+        queued.append(t)
+        return host_upload.upload(t, device)
+
+    with patch.object(engram_device_history, "upload", spy):
+        run.extend([a, b], [5, 2], [2, 4], pad_t=8, pad_b=4)
+    run.check_history()
+    if not async_upload:
+        assert queued == []
+        return
+    want = torch.tensor(
+        [
+            run.hasher.history_row(a.full_untruncated_fill_ids[:5][-(NGRAM - 1) :]),
+            run.hasher.history_row(b.full_untruncated_fill_ids[:2][-(NGRAM - 1) :]),
+            [0] * (NGRAM - 1),
+            [0] * (NGRAM - 1),
+        ],
+        dtype=torch.int32,
+    )
+    rows = [t for t in queued if t.dim() == 2]
+    assert len(rows) == 1 and torch.equal(rows[0], want)
+    assert all(t.dtype == torch.int32 for t in queued)
 
 
 def test_retract_readmission_and_prebuilt_rebuild_the_rows():

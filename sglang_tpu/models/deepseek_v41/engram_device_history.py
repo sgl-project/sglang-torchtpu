@@ -30,6 +30,8 @@ import jax.numpy as jnp
 import numpy as np
 import torch
 
+from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.host_upload import upload
 from sglang_tpu.models.deepseek_v41.engram_host import _MM_PAD_SHIFT_VALUE, hbm_serves
 from sglang_tpu.models.deepseek_v41.engram_mirror import _cpu_op, commit_history_rows
 from sglang_tpu.models.deepseek_v41.kernels.engram_hash import (
@@ -375,6 +377,8 @@ class EngramDeviceHistory:
         )
         # Device constants, by (name, shape).
         self._constants: dict[tuple, torch.Tensor] = {}
+        self._async_upload = tpu_envs.SGLANG_TPU_DSV41_ENGRAM_ASYNC_UPLOAD.get()
+        self._async_upload_logged = False
         hasher.history = hasher.history.to(
             device=self.device, dtype=torch.int32, copy=True
         )
@@ -398,7 +402,18 @@ class EngramDeviceHistory:
         self._hasher_ref().history = value
 
     def _int32(self, t: torch.Tensor) -> torch.Tensor:
+        if t.is_cpu and self._async_upload:
+            # A host tensor (an extend's scheduler rows are built on the host
+            # stand-in): a blocking cpu.to(tpu) waits for every queued program,
+            # i.e. the in-flight verify. Cast on the host, then queue the copy.
+            return self._upload_int32(t)
         return t.to(device=self.device, dtype=torch.int32)
+
+    def _upload_int32(self, t: torch.Tensor) -> torch.Tensor:
+        return upload(
+            t.to(dtype=torch.int32, memory_format=torch.contiguous_format),
+            self.device,
+        )
 
     def _tokens_int32(self, t: torch.Tensor) -> torch.Tensor:
         """Token ids as int32, multimodal pad ids clamped to MM_PAD_SHIFT_VALUE
@@ -410,7 +425,10 @@ class EngramDeviceHistory:
         key = (name, size)
         cached = self._constants.get(key)
         if cached is None:
-            cached = fill(size).to(device=self.device, dtype=torch.int32)
+            if self._async_upload:
+                cached = self._upload_int32(fill(size))
+            else:
+                cached = fill(size).to(device=self.device, dtype=torch.int32)
             self._constants[key] = cached
         return cached
 
@@ -510,6 +528,14 @@ class EngramDeviceHistory:
             # Padded on the host when the rows are there, so the upload has the
             # bucket's shape.
             rows = torch.cat([rows, rows.new_zeros(missing, rows.shape[1])])
+        if rows.is_cpu and self._async_upload and not self._async_upload_logged:
+            # Here, not in _int32: the init row-write warmup uploads host rows too.
+            self._async_upload_logged = True
+            logger.info(
+                "SGLANG_TPU_DSV41_ENGRAM_ASYNC_UPLOAD engagement: host rows "
+                "%s queued without waiting",
+                tuple(rows.shape),
+            )
         return self._tokens_int32(rows)
 
     def commit_verify(
