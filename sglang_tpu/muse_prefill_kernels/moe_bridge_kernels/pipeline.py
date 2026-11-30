@@ -2280,6 +2280,7 @@ def fused_moe_full_bridge_and_ffn(
                 and (
                     fused_b1_b2_mode in (1, 2)
                     or (t_local % 256 != 0)
+                    or (t_local == 256)
                     or (t_local == 512 and ep_size >= 16)
                 )
             )

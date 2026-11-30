@@ -2336,64 +2336,72 @@ def test_b2_pipe_chunks_resolver_0ulp_parity_and_aot():
             for tag in expected_tags:
                 assert tag in hlo_txt, f"Missing {tag} in compiled HLO for {topo_name}"
 
-        # Static FP8 LHS (PREQUANT_LHS_FP8=6) at TP=16 t_local=512 takes 1-pass directly
-        with mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8, "get", return_value=6):
-            topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
-            mesh16_s = Mesh(np.array(topo16.devices).reshape(16), ("model",))
-            sm_1p = jax.jit(
-                jax.shard_map(
-                    lambda *a: pipeline.fused_moe_full_bridge_and_ffn(
-                        *a,
-                        mesh=mesh16_s,
-                        router_mode="bf16_hilo",
-                        b2_layout="nstream",
-                        b2_two_half=True,
-                        hoist_routing=True,
-                        d_layout="4slab",
-                        d_tok_tile=128,
-                        d_fp8_unpool=True,
-                        d_emit_static_fp8_attn_in=True,
-                        in_shard_map=True,
-                    ),
-                    mesh=mesh16_s,
-                    in_specs=(
-                        P("model", None), P("model", None),
-                        P(), P(), P(), P(), P(), P(), P(), P(),
-                        P("model"), P("model"), P("model"), P("model"),
-                        P(), P("model"), P(), P(), P(), P(), P(), P(),
-                    ),
-                    out_specs=(P("model", None),) * 4,
-                    check_vma=False,
+        # Static FP8 LHS (PREQUANT_LHS_FP8=6) at TP=16 t_local=512 and t_local=256 (TP=8/TP=16) takes 1-pass directly
+        with (
+            mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8, "get", return_value=6),
+            mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS, "get", return_value="auto"),
+        ):
+            for topo_1p, tp_1p, t_loc_1p, forbid_tags in (
+                ("tpu7x=2x2x2", 16, 512, ("_r0_256_", "_r256_512_")),
+                ("tpu7x=2x2x2", 16, 256, ("_r0_128_", "_r128_256_")),
+                ("tpu7x=2x2x1", 8, 256, ("_r0_128_", "_r128_256_")),
+            ):
+                topo_s = topologies.get_topology_desc(platform="tpu", topology_name=topo_1p)
+                mesh_s = Mesh(np.array(topo_s.devices).reshape(tp_1p), ("model",))
+                sm_1p = jax.jit(
+                    jax.shard_map(
+                        lambda *a, _mesh=mesh_s: pipeline.fused_moe_full_bridge_and_ffn(
+                            *a,
+                            mesh=_mesh,
+                            router_mode="bf16_hilo",
+                            b2_layout="nstream",
+                            b2_two_half=True,
+                            hoist_routing=True,
+                            d_layout="4slab",
+                            d_tok_tile=128,
+                            d_fp8_unpool=True,
+                            d_emit_static_fp8_attn_in=True,
+                            in_shard_map=True,
+                        ),
+                        mesh=mesh_s,
+                        in_specs=(
+                            P("model", None), P("model", None),
+                            P(), P(), P(), P(), P(), P(), P(), P(),
+                            P("model"), P("model"), P("model"), P("model"),
+                            P(), P("model"), P(), P(), P(), P(), P(), P(),
+                        ),
+                        out_specs=(P("model", None),) * 4,
+                        check_vma=False,
+                    )
                 )
-            )
-            c_1p = sm_1p.trace(
-                jax.ShapeDtypeStruct((16 * 512, 8192), jnp.bfloat16),
-                jax.ShapeDtypeStruct((16 * 512, 8192), jnp.float32),
-                jax.ShapeDtypeStruct((8192,), jnp.float32),
-                jax.ShapeDtypeStruct((8192,), jnp.float32),
-                jax.ShapeDtypeStruct((8192,), jnp.float32),
-                jax.ShapeDtypeStruct((8192, 256), jnp.float32),
-                jax.ShapeDtypeStruct((256,), jnp.float32),
-                jax.ShapeDtypeStruct((8192, 4096), jnp.float8_e4m3fn),
-                jax.ShapeDtypeStruct((4096,), jnp.float32),
-                jax.ShapeDtypeStruct((4096,), jnp.bfloat16),
-                jax.ShapeDtypeStruct((256, 4096, 8192), jnp.float8_e4m3fn),
-                jax.ShapeDtypeStruct((256, 4096, 4096), jnp.float8_e4m3fn),
-                jax.ShapeDtypeStruct((256, 1, 8192), jnp.float32),
-                jax.ShapeDtypeStruct((256, 1, 4096), jnp.float32),
-                jax.ShapeDtypeStruct((4096,), jnp.bfloat16),
-                jax.ShapeDtypeStruct((16,), jnp.int32),
-                jax.ShapeDtypeStruct((4096, 8192), jnp.float8_e4m3fn),
-                jax.ShapeDtypeStruct((8192,), jnp.float32),
-                jax.ShapeDtypeStruct((8192,), jnp.float32),
-                jax.ShapeDtypeStruct((8192,), jnp.float32),
-                jax.ShapeDtypeStruct((8192,), jnp.float32),
-                jax.ShapeDtypeStruct((8192,), jnp.float32),
-            ).lower(lowering_platforms=("tpu",)).compile()
-            hlo_1p = c_1p.as_text()
-            assert "pad_maximum_fusion" not in hlo_1p
-            assert "_r0_256_" not in hlo_1p
-            assert "_r256_512_" not in hlo_1p
+                c_1p = sm_1p.trace(
+                    jax.ShapeDtypeStruct((tp_1p * t_loc_1p, 8192), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((tp_1p * t_loc_1p, 8192), jnp.float32),
+                    jax.ShapeDtypeStruct((8192,), jnp.float32),
+                    jax.ShapeDtypeStruct((8192,), jnp.float32),
+                    jax.ShapeDtypeStruct((8192,), jnp.float32),
+                    jax.ShapeDtypeStruct((8192, 256), jnp.float32),
+                    jax.ShapeDtypeStruct((256,), jnp.float32),
+                    jax.ShapeDtypeStruct((8192, 4096), jnp.float8_e4m3fn),
+                    jax.ShapeDtypeStruct((4096,), jnp.float32),
+                    jax.ShapeDtypeStruct((4096,), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((256, 4096, 8192), jnp.float8_e4m3fn),
+                    jax.ShapeDtypeStruct((256, 4096, 4096), jnp.float8_e4m3fn),
+                    jax.ShapeDtypeStruct((256, 1, 8192), jnp.float32),
+                    jax.ShapeDtypeStruct((256, 1, 4096), jnp.float32),
+                    jax.ShapeDtypeStruct((4096,), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((tp_1p,), jnp.int32),
+                    jax.ShapeDtypeStruct((4096, 8192), jnp.float8_e4m3fn),
+                    jax.ShapeDtypeStruct((8192,), jnp.float32),
+                    jax.ShapeDtypeStruct((8192,), jnp.float32),
+                    jax.ShapeDtypeStruct((8192,), jnp.float32),
+                    jax.ShapeDtypeStruct((8192,), jnp.float32),
+                    jax.ShapeDtypeStruct((8192,), jnp.float32),
+                ).lower(lowering_platforms=("tpu",)).compile()
+                hlo_1p = c_1p.as_text()
+                assert "pad_maximum_fusion" not in hlo_1p
+                for tag in forbid_tags:
+                    assert tag not in hlo_1p, f"Unexpected {tag} in 1-pass HLO for {topo_1p} t_loc={t_loc_1p}"
 
 
 def test_d_t256_zero_spill_and_b2_dbl_stream_parity_and_aot():
