@@ -110,7 +110,7 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     # pushes hide the first's MXU drain and y quantization. 1: pairs in both expert loops;
     # 2: few-row loop only, with one bucket (split_rows) so the loop code does not grow;
     # 3: 2 plus c8 pairs in the many-row loop; 4: 2 with the few-row pairs in a static loop
-    # (unsplit loops as 2)
+    # (unsplit loops as 2); 5: 4 plus static c8 pairs, the busy experts sorted after them
     ex_pair: int = 0
     # pair arms wait for the second expert's slabs between the two experts, not up front
     ex_pair_late_wait: bool = False
@@ -119,6 +119,8 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     ex_pair_odd: bool = False
     # profiling only: fp4 expert arms skip their dots (y = 0), for an HBM-only expert loop
     ex_nocomp: bool = False
+    # qblock FFN: w2 column tiles halve (512 -> 256) past this many rows
+    qblock_tn_half_rows: int = 32
     # in a step of at most few_rows_max rows (n_req * rows_per_req), the o-proj all-reduce is one
     # gather of those rows' partials (one latency phase instead of two) and the ffn-output
     # gather ships only those rows
@@ -321,6 +323,11 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
             // 2
             * (self.chunk_pages // (self.swa_chunk_pages or self.chunk_pages))
         )
+
+    @property
+    def split2_rows(self):
+        """ex_pair 5: the many-row experts split again at compact_rows (pairable first)."""
+        return self.compact_rows if (self.ex_pair == 5 and self.split_rows) else 0
 
     @property
     def split_rows(self):

@@ -893,9 +893,10 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         k.NBR = NBR
 
         def route_get(field, i):
-            """vec_route table entry (0 expert, 1 count, 2 offset, 3 pair, 5 y-block end, 6 blk_mid)."""
-            if field in (5, 6):
-                return S["route_s"][4 * NBR + 1 + (field == 6), i]
+            """vec_route table entry (0 expert, 1 count, 2 offset, 3 pair, 5 y-block end, 6 blk_mid,
+            7 blk_mid2)."""
+            if field in (5, 6, 7):
+                return S["route_s"][4 * NBR + 1 + (field - 5), i]
             return S["route_s"][field * NBR + i // LANE, i % LANE]
 
         def rget(name, i):
@@ -909,6 +910,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                     "perm": 3,
                     "blk_end": 5,
                     "blk_mid": 6,
+                    "blk_mid2": 7,
                 }[name],
                 i,
             )
