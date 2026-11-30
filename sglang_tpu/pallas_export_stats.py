@@ -12,6 +12,7 @@ import threading
 from collections.abc import Iterable, Mapping, Sequence
 
 import msgspec
+import torch
 
 from sglang_tpu._logging import get_logger
 from sglang_tpu.envs import envs as tpu_envs
@@ -142,10 +143,12 @@ def _signatures(
 
 
 def _shape_dtype(arg: object) -> object:
-    # Host-side tensor metadata: reading it does not sync the device.
-    if getattr(arg, "shape", None) is None:
-        return None if arg is None else type(arg).__qualname__
-    return tuple(arg.shape), str(arg.dtype)
+    if arg is None:
+        return None
+    if isinstance(arg, torch.Tensor):
+        # Host-side tensor metadata: reading it does not sync the device.
+        return tuple(arg.shape), str(arg.dtype)
+    return type(arg).__qualname__
 
 
 def _digest(value: object) -> str:

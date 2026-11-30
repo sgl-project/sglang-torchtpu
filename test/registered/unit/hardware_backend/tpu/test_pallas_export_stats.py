@@ -6,6 +6,8 @@ import os
 import unittest
 from unittest.mock import patch
 
+import torch
+
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu import pallas_export_stats
@@ -23,10 +25,8 @@ _LOGGER = pallas_export_stats.logger.name
 _THRESHOLD_ENV = "SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD"
 
 
-class _Tensor:
-    def __init__(self, *shape, dtype="float32"):
-        self.shape = shape
-        self.dtype = dtype
+def _tensor(*shape, dtype=torch.float32):
+    return torch.empty(shape, dtype=dtype)
 
 
 class _Op:
@@ -72,7 +72,7 @@ class TestPallasExportStats(CustomTestCase):
         with self.assertLogs(_LOGGER, level="WARNING") as logs:
             for _ in range(2):
                 for layer_index in range(62):
-                    op(_Tensor(8, 128), layer_index)
+                    op(_tensor(8, 128), layer_index)
 
         self.assertEqual(
             get_export_stats(op.name),
@@ -94,7 +94,7 @@ class TestPallasExportStats(CustomTestCase):
         op = _Op("test::bounded", ("x", "schedule_id"), (1,))
         with self.assertNoLogs(_LOGGER, level="WARNING"):
             for layer_index in range(62):
-                op(_Tensor(8, 128), layer_index % 2)
+                op(_tensor(8, 128), layer_index % 2)
 
         stats = get_export_stats(op.name)
         self.assertEqual((stats.misses, stats.hits), (2, 60))
@@ -104,8 +104,8 @@ class TestPallasExportStats(CustomTestCase):
         op = _Op("test::shapes", ("x", "eps"), (1,))
         with self.assertNoLogs(_LOGGER, level="WARNING"):
             for tokens in range(1, 41):
-                op(_Tensor(tokens, 128), 1e-6)
-            op(_Tensor(40, 128, dtype="bfloat16"), 1e-6)
+                op(_tensor(tokens, 128), 1e-6)
+            op(_tensor(40, 128, dtype=torch.bfloat16), 1e-6)
 
         stats = get_export_stats(op.name)
         self.assertEqual((stats.misses, stats.shape_variants), (41, 41))
@@ -117,7 +117,7 @@ class TestPallasExportStats(CustomTestCase):
         op = _Op("test::bucketed", ("x", "block"), (1,))
         with self.assertNoLogs(_LOGGER, level="WARNING"):
             for bucket in range(1, 41):
-                op(_Tensor(bucket * 8, 128), bucket)
+                op(_tensor(bucket * 8, 128), bucket)
 
         stats = get_export_stats(op.name)
         self.assertEqual(stats.static_variants, 40)
@@ -128,7 +128,7 @@ class TestPallasExportStats(CustomTestCase):
         with self.assertLogs(_LOGGER, level="WARNING") as logs:
             for bucket in (1, 2):
                 for layer_index in range(20):
-                    op(_Tensor(bucket * 8, 128), bucket, layer_index)
+                    op(_tensor(bucket * 8, 128), bucket, layer_index)
 
         self.assertEqual(len(logs.output), 1)
         self.assertIn("varying static args: layer_index=17.", logs.output[0])
@@ -137,7 +137,7 @@ class TestPallasExportStats(CustomTestCase):
         op = _Op("test::tagged", ("x", "tag"), (1,))
         with self.assertLogs(_LOGGER, level="WARNING") as logs:
             for i in range(17):
-                op(_Tensor(4), f"private-{i}")
+                op(_tensor(4), f"private-{i}")
 
         self.assertIn("tag=17", logs.output[0])
         self.assertNotIn("private", logs.output[0])
@@ -147,22 +147,22 @@ class TestPallasExportStats(CustomTestCase):
         disabled = _Op("test::disabled", ("x", "layer_index"), (1,))
         with self.assertNoLogs(_LOGGER, level="WARNING"):
             for layer_index in range(64):
-                disabled(_Tensor(8), layer_index)
+                disabled(_tensor(8), layer_index)
         self.assertEqual(get_export_stats(disabled.name).misses, 64)
 
         os.environ[_THRESHOLD_ENV] = "4"
         low = _Op("test::low_threshold", ("x", "layer_index"), (1,))
         with self.assertNoLogs(_LOGGER, level="WARNING"):
             for layer_index in range(4):
-                low(_Tensor(8), layer_index)
+                low(_tensor(8), layer_index)
         with self.assertLogs(_LOGGER, level="WARNING") as logs:
-            low(_Tensor(8), 4)
+            low(_tensor(8), 4)
         self.assertIn("(threshold 4)", logs.output[0])
 
     def test_kwargs_and_unnamed_args(self):
         op = _Op("test::unnamed", (), (1,))  # no names: falls back to argN
         for i in range(3):
-            op(_Tensor(8), i, mode="a" if i < 2 else "b")
+            op(_tensor(8), i, mode="a" if i < 2 else "b")
 
         self.assertEqual(
             get_export_stats(op.name).varying_static_args, {"arg1": 3, "mode": 2}
@@ -171,11 +171,11 @@ class TestPallasExportStats(CustomTestCase):
     def test_debug_log_explains_each_miss(self):
         op = _Op("test::explained", ("x", "layer_index"), (1,))
         with self.assertLogs(_LOGGER, level="DEBUG") as logs:
-            op(_Tensor(8), 0)
-            op(_Tensor(8), 1)
-            op(_Tensor(16), 1)
-            op(_Tensor(16), 1)  # hit: not logged
-            op(_Tensor(16), 0)
+            op(_tensor(8), 0)
+            op(_tensor(8), 1)
+            op(_tensor(16), 1)
+            op(_tensor(16), 1)  # hit: not logged
+            op(_tensor(16), 0)
 
         causes = [line.split(": ", 1)[1] for line in logs.output]
         self.assertEqual(
@@ -190,10 +190,10 @@ class TestPallasExportStats(CustomTestCase):
 
     def test_hits_skip_signature_work(self):
         op = _Op("test::hits", ("x", "k"), (1,))
-        op(_Tensor(8), 4)
+        op(_tensor(8), 4)
         with patch.object(pallas_export_stats, "_signatures") as signatures:
             for _ in range(100):
-                op(_Tensor(8), 4)
+                op(_tensor(8), 4)
 
         signatures.assert_not_called()
         self.assertEqual(get_export_stats(op.name).hits, 100)
@@ -202,16 +202,16 @@ class TestPallasExportStats(CustomTestCase):
         os.environ[_THRESHOLD_ENV] = "1"
         op = _Op("test::reset", ("x", "layer_index"), (1,))
         with self.assertLogs(_LOGGER, level="WARNING"):
-            op(_Tensor(8), 0)
-            op(_Tensor(8), 1)
+            op(_tensor(8), 0)
+            op(_tensor(8), 1)
 
         reset_export_stats()
         self.assertIsNone(get_export_stats(op.name))
-        op(_Tensor(8), 0)  # still cached by the op, so a hit after the reset
+        op(_tensor(8), 0)  # still cached by the op, so a hit after the reset
         self.assertEqual(get_export_stats(op.name).hits, 1)
         with self.assertLogs(_LOGGER, level="WARNING"):  # the warning re-arms
-            op(_Tensor(8), 2)
-            op(_Tensor(8), 3)
+            op(_tensor(8), 2)
+            op(_tensor(8), 3)
 
 
 if __name__ == "__main__":
