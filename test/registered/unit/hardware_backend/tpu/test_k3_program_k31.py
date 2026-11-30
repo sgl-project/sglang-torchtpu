@@ -6334,6 +6334,103 @@ print("OK")
         )
 
 
+class TestDensePairRows(CustomTestCase):
+    """``KernelConfig.decode_dense_pair_rows`` (``_pair_reduce_rows``): layer
+    0's dense TP32 sum of only each rank pair's two rows, in Pallas interpret
+    mode on 32 host devices (TestAttentionHostBf16's harness, race detection
+    on, DMAs on wait and eagerly), on FP32 partials of a wide dynamic range
+    (so every BF16 term and FP32 sum rounds). Rank (host h, lane 2p + q)'s
+    rows equal, bit for bit, rows 2p and 2p + 1 of ``_all_reduce_rows`` on
+    the same partials, whose rows every rank holds; the reduction buffers
+    hold stale NaN bytes outside what lands; no DMA semaphore is left
+    nonzero."""
+
+    SCRIPT = (
+        TestAttentionHostBf16.PRELUDE
+        + r"""
+import sys
+
+MODE = sys.argv[1] if len(sys.argv) > 1 else "on_wait"
+rng = np.random.default_rng(5)
+
+
+def reduce(partials, pair_rows):
+    from sglang_tpu.k3_programs.common import collectives32
+
+    def kernel(partial_ref, out_ref, local, hosts, sends, recvs):
+        local[...] = jnp.full(local.shape, jnp.nan, jnp.float32)
+        hosts[...] = jnp.full(hosts.shape, jnp.nan, jnp.float32)
+        collectives32.barrier()  # every buffer poisoned before any round lands
+        if pair_rows:
+            out_ref[...] = dmk._pair_reduce_rows(partial_ref[...], local, hosts, sends, recvs)
+        else:
+            out_ref[...] = dmk._all_reduce_rows(partial_ref[...], local, hosts, sends, recvs)
+
+    vmem = pltpu.VMEM
+    rows = 2 if pair_rows else 8
+
+    def body(x):
+        return pl.pallas_call(
+            kernel,
+            out_shape=jax.ShapeDtypeStruct((rows, H), jnp.float32),
+            in_specs=[pl.BlockSpec(memory_space=vmem)],
+            out_specs=pl.BlockSpec(memory_space=vmem),
+            scratch_shapes=[vmem((8, 224, 128), jnp.float32), vmem((4, 224, 128), jnp.float32),
+                            pltpu.SemaphoreType.DMA((16,)), pltpu.SemaphoreType.DMA((16,))],
+            compiler_params=pltpu.CompilerParams(has_side_effects=True, collective_id=7),
+            interpret=pltpu.InterpretParams(detect_races=True, dma_execution_mode=MODE),
+        )(x[0])[None]
+
+    f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=P("tp"), out_specs=P("tp"),
+                              check_vma=False))
+    out = np.asarray(f(partials))
+    assert not ipc.races.races_found, "race"
+    return out
+
+
+for trial in range(2):
+    scale = 2.0 ** rng.integers(-10, 11, (32, 8, H))
+    partials = (rng.standard_normal((32, 8, H)) * scale).astype(np.float32)
+    full = reduce(partials, False)
+    pairs = reduce(partials, True)
+    for r in range(32):
+        pair = (r % 8) // 2
+        want = full[r, 2 * pair:2 * pair + 2]
+        assert np.array_equal(pairs[r].view(np.uint32), want.view(np.uint32)), (trial, r)
+        assert np.array_equal(full[r].view(np.uint32), full[0].view(np.uint32)), (trial, r)
+    print(f"trial {trial} ({MODE}): pair rows bit-exact", flush=True)
+print("OK")
+"""
+    )
+
+    def _run(self, mode):
+        import os
+        import subprocess
+        import sys
+
+        from jax.experimental.pallas import tpu as pltpu
+
+        if not hasattr(pltpu, "InterpretParams"):
+            self.skipTest("Pallas TPU interpret mode unavailable")
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), NPROC="128")
+        result = subprocess.run(
+            [sys.executable, "-c", self.SCRIPT, mode],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=1500,
+        )
+        output = result.stdout[-2000:] + result.stderr[-3000:]
+        self.assertIn("OK", result.stdout, output)
+        self.assertNotIn("non-zero count", result.stdout + result.stderr, output)
+
+    def test_pair_rows_match_the_full_sum(self):
+        self._run("on_wait")
+
+    def test_pair_rows_match_the_full_sum_eager_dmas(self):
+        self._run("eager")
+
+
 @kernel_test
 class TestLatentDownPrefetch(CustomTestCase):
     """``KernelConfig.decode_latent_down_prefetch``: the decode MoE

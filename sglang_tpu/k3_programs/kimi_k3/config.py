@@ -185,6 +185,13 @@ class KernelConfig:
     # traces the last iteration waits ~0.8 us for its slabs, middle ones
     # ~0.2 us). The same bytes (bit-identical).
     moe_latent_up_after_slabs: bool = False
+    # 8-row token-scattered steps (four rank-pair owners): layer 0's dense MLP
+    # sums only each rank pair's two rows (_pair_reduce_rows: every lane sends
+    # each local peer just that peer's pair's rows, then the host round on
+    # the pair's rows) instead of all eight on every rank and then keeping
+    # the pair's (in traces the sum takes ~25 us of the ~41 us dense MLP).
+    # The same sums of the same BF16 terms in the same order (bit-identical).
+    decode_dense_pair_rows: bool = False
     # Serving batches beyond the powers of two, by request count: plain
     # decode and three-draft verifies (e.g. "48" / "12"; multiples of 16 rows
     # take the staged MoE paths).

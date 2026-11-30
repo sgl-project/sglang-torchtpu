@@ -3719,6 +3719,9 @@ DEFERRED_SECOND_PAIR = _config().moe_deferred_second_pair
 # KernelConfig.moe_latent_up_after_slabs: the token-parallel tail's latent-up
 # copy starts once the last pair's first gate/up slabs have landed.
 LATENT_UP_AFTER_SLABS = _config().moe_latent_up_after_slabs
+# KernelConfig.decode_dense_pair_rows: layer 0's dense TP32 sum keeps only the
+# rank pair's rows (_pair_reduce_rows).
+DENSE_PAIR_ROWS = _config().decode_dense_pair_rows
 # Its output round waited in the next layer (KernelConfig.
 # moe_output_round_next_layer; the stack decides per step).
 OUTPUT_ROUND_NEXT_LAYER = _config().moe_output_round_next_layer
@@ -8938,6 +8941,84 @@ def _all_reduce_rows(partial, local, hosts, sends, recvs):
     return decode(hosts[:, :payload, :])
 
 
+def _pair_reduce_rows(partial, local, hosts, sends, recvs):
+    """_all_reduce_rows with only this rank pair's two rows delivered
+    (KernelConfig.decode_dense_pair_rows; 8 rows, four rank-pair owners):
+    the same encodes, decodes and leading-axis sums on the same buffers, but
+    each lane sends a local peer only the peer's pair's quarter of its
+    packed partial (and each host only the pair's quarter of its sum), a
+    quarter of the bytes. The pair's elements are the same sums of the same
+    BF16 terms in the same order (bit-identical); the other rows' sums are
+    of stale bytes and unused. Returns the pair's two rows, FP32 [2,
+    hidden]. Semaphores 0..6 and 7..9 as _all_reduce_rows (left idle)."""
+    rank = jax.lax.axis_index("tp")
+    lane, host = rank % 8, rank // 8
+    batch_size, hidden = partial.shape
+    if batch_size != 8 or hidden % 128:
+        raise ValueError("The pair-row dense reduction takes 8 rows")
+    rows = batch_size * hidden // 128
+    payload = rows // 2
+    quarter = payload // 4  # one pair's two rows, in packed words
+    assert payload <= local.shape[1] and payload <= hosts.shape[1]
+
+    def encode(value, destination):
+        packed = tpu.bitcast(value.reshape(rows, 128).astype(jnp.bfloat16), jnp.uint32)
+        destination[:payload, :] = jax.lax.bitcast_convert_type(packed, jnp.float32)
+
+    def decode(buffer):
+        decoded = tpu.bitcast(
+            jax.lax.bitcast_convert_type(buffer, jnp.uint32), jnp.bfloat16
+        ).astype(jnp.float32)
+        return jnp.sum(decoded, axis=0).reshape(batch_size, hidden)
+
+    def pair_view(ref, pair):
+        return ref.at[pl.ds(pl.multiple_of(pair * quarter, 8), quarter)]
+
+    def exchange(buffer, index, offsets, stride, semaphore_base, pair_of):
+        copies = []
+        for offset in offsets:
+            view = pair_view(buffer.at[index], pair_of(offset))
+            copy = tpu.make_async_remote_copy(
+                view,
+                view,
+                sends.at[semaphore_base + offset],
+                recvs.at[semaphore_base + offset],
+                device_id=(rank ^ (stride * offset),),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            copy.start()
+            copies.append(copy)
+        for copy in copies:
+            copy.wait()
+
+    pair = lane // 2
+    encode(partial, local.at[lane])
+    # Each peer its own pair's quarter (rows 2q, 2q + 1 of the packed partial).
+    exchange(local, lane, range(7, 0, -1), 1, -1, lambda offset: (lane ^ offset) // 2)
+    encode(decode(local[:, :payload, :]), hosts.at[host])
+    # The other hosts' lane is this pair's too: the pair's quarter of the sum.
+    exchange(hosts, host, range(3, 0, -1), 8, 6, lambda offset: pair)
+    reduced = decode(hosts[:, :payload, :])
+    return jnp.where(
+        jax.lax.broadcasted_iota(jnp.int32, (2, 1), 0) == 0,
+        _pair_rows(reduced, pair, 0),
+        _pair_rows(reduced, pair, 1),
+    )
+
+
+def _pair_rows(reduced, pair, row):
+    """Row ``2 pair + row`` of ``reduced`` [8, hidden] at a traced pair, [1,
+    hidden] (a select over the four pairs: no dynamic sublane slice)."""
+    value = reduced[row : row + 1]
+    for candidate in range(1, 4):
+        value = jnp.where(
+            pair == candidate,
+            reduced[2 * candidate + row : 2 * candidate + row + 1],
+            value,
+        )
+    return value
+
+
 def _gather_sp8_local_rows(row, out, local, sends, recvs):
     """Eight owners directly feed the existing pre-attention all-gather."""
     rank = jax.lax.axis_index("tp")
@@ -13305,6 +13386,22 @@ def stack(
                         communication_workspace.receive_semaphores,
                         sp_owners,
                     )
+                elif (
+                    DENSE_PAIR_ROWS
+                    and batch_size == 8
+                    and moe_token_scatter_output
+                    and sp_owners == 4
+                    and owned_rows == 2
+                ):
+                    # KernelConfig.decode_dense_pair_rows: only the pair's
+                    # rows are summed and kept (the same bits).
+                    owned_rows_vmem[...] = _pair_reduce_rows(
+                        accumulator,
+                        communication_workspace.shared_local_reduction_vmem,
+                        communication_workspace.shared_host_reduction_vmem,
+                        communication_workspace.send_semaphores,
+                        communication_workspace.receive_semaphores,
+                    ).astype(jnp.bfloat16)
                 else:
                     reduced = (
                         jnp.concatenate(
