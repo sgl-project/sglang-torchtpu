@@ -786,9 +786,10 @@ class MuseMegakernel(torch.nn.Module):
             pair_ag=dev_int(
                 tpu_envs.SGLANG_TPU_MUSE_MK_DEV_PAIR_AG, 1 if (opt and tiled) else 0
             ),
+            # q4: the y blocks go out once, unpaired (no second int8 requantization)
             tiled_pair_y=dev_int(
                 tpu_envs.SGLANG_TPU_MUSE_MK_DEV_TILED_PAIR_Y,
-                _default_tiled_pair_y(rows),
+                0 if q4 else _default_tiled_pair_y(rows),
             )
             if (opt and tiled)
             else 0,
@@ -798,6 +799,10 @@ class MuseMegakernel(torch.nn.Module):
             alias_oag_f=opt and tiled,
             sal_kv_split=opt and kv_sal and kv_sal_fp8,
             attn_head_fp8=1 if (opt and kv_sal and kv_sal_fp8) else 0,
+            attn_fp8_qk=bool(
+                dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ATTN_FP8_QK, int(q4))
+            ),
+            attn_tail=bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ATTN_TAIL, int(q4))),
             topk_xpose=opt and rows >= 64,
             pair_y_stream=opt and tiled and rows > 64,
             y_send_group_end=bool(
@@ -983,7 +988,12 @@ class MuseMegakernel(torch.nn.Module):
                         xfull_packed=True,
                         vmem_limit_bytes=dev_int(
                             tpu_envs.SGLANG_TPU_MUSE_MK_DEV_OPT_VMEM_LIMIT_KIB,
-                            _OPT_ALIASED_VMEM_LIMIT // 2**10,
+                            (
+                                _Q4_OPT_ALIASED_VMEM_LIMIT
+                                if q4
+                                else _OPT_ALIASED_VMEM_LIMIT
+                            )
+                            // 2**10,
                         )
                         * 2**10,
                     ),
@@ -1389,6 +1399,8 @@ _Q4_TUNED_ROWS = (16, 32, 64)
 # 32 rows of 8 at that budget needed 60.25 MiB with temporaries; scoped VMEM may go to the
 # 62 MiB v7x limit, so the aliased plan takes it rather than a smaller ring.
 _OPT_ALIASED_VMEM_LIMIT = 62 * 2**20
+# b8 with depth-5 experts and fp8 QK needs 62.06 MiB of scoped VMEM (of 63.94 physical)
+_Q4_OPT_ALIASED_VMEM_LIMIT = 63 * 2**20
 # On libtpu 0.0.50 (2026-10-07), row-tiled LLO temporaries add ~10.5-11.0 MiB on top of
 # declared scratch; capping row-tiled budgets at 50 MiB keeps total scoped VMEM <= 60.5 MiB
 # under the 62 MiB v7x limit across rows=48..128 without LLO retry thrashing.
@@ -1467,7 +1479,8 @@ def _compact_arms(
 
 def _q4_tuned(*, opt: bool, moe_mode: MoeMode, rows: int, q: int) -> bool:
     """4-token verify TP steps of 4, 8 or 16 requests with qblock fp4 experts: paired expert
-    arms, depth-5 expert ring, group-end y sends (tuned and measured there only)."""
+    arms, depth-5 expert ring, group-end y sends, unpaired row-tiled y blocks, fp8 QK and the
+    pipelined attention tail (tuned and measured there only)."""
     return bool(
         opt
         and moe_mode == "tp"

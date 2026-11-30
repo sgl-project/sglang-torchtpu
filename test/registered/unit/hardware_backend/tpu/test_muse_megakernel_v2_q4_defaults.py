@@ -83,6 +83,14 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
                 # odd-start pairs on the row-tiled program only (b16)
                 self.assertEqual(cfg.ex_pair_odd, bool(cfg.row_tile))
                 self.assertFalse(cfg.ex_nocomp)
+                self.assertTrue(cfg.attn_fp8_qk)
+                self.assertTrue(cfg.attn_tail)
+                self.assertEqual(cfg.tiled_pair_y, 0)
+
+    def test_q4_b8_aliased_plan_vmem_limit(self):
+        cfg = _config(q=4, n_req=8)
+        self.assertFalse(cfg.row_tile)
+        self.assertEqual(cfg.vmem_limit_bytes, ops._Q4_OPT_ALIASED_VMEM_LIMIT)
 
     def test_other_shapes_keep_the_base_plan(self):
         shapes = [(1, 4), (1, 16), (8, 4), (8, 16), (4, 6), (4, 32)]
@@ -100,6 +108,8 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
         self.assertFalse(cfg.y_send_group_end)
         self.assertEqual(cfg.kv_ring_depth, 0)
         self.assertIn(cfg.expert_depth, (1, 3))
+        self.assertFalse(cfg.attn_fp8_qk)
+        self.assertFalse(cfg.attn_tail)
 
 
 if __name__ == "__main__":
