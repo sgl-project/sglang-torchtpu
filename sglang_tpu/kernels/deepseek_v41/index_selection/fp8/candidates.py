@@ -671,20 +671,27 @@ def canonical_candidate_blocks(
     count = queries * per_query
     # Keep half of subcore VMEM free for compiler temporaries and alignment.
     info = pltpu.get_tpu_info().sparse_core if jax.default_backend() == "tpu" else None
-    fits = (
-        info is not None
-        and _metadata_scratch_words(
-            queries,
-            per_query,
-            blocks,
-            table.shape[1],
-            offsets=offsets.size if direct else 0,
-            requests=requests.size if requests is not None else 0,
+
+    def fits(histogram_blocks):
+        return (
+            info is not None
+            and _metadata_scratch_words(
+                queries,
+                per_query,
+                histogram_blocks,
+                table.shape[1],
+                offsets=offsets.size if direct else 0,
+                requests=requests.size if requests is not None else 0,
+            )
+            * jnp.dtype(jnp.int32).itemsize
+            <= info.vmem_capacity_bytes // 2
         )
-        * jnp.dtype(jnp.int32).itemsize
-        <= info.vmem_capacity_bytes // 2
-    )
-    if not fits:
+
+    # Wide ranges (512K / 1M tokens) scan the block range in chunks so the
+    # per-query presence histograms fit; chunks run in ascending ID order, so
+    # the union and its partition are unchanged.
+    chunk_blocks = blocks if fits(blocks) else min(blocks, _HISTOGRAM_CHUNK)
+    if not fits(chunk_blocks):
         if direct:
             raise ValueError("Direct candidate metadata exceeds its TPU scratch budget")
         return _canonical_candidate_blocks_ref(
@@ -695,7 +702,8 @@ def canonical_candidate_blocks(
     lanes, units = info.num_lanes, info.num_cores * info.num_subcores
     alignment = pltpu.get_tpu_info().num_lanes
     columns = pl.cdiv(count, alignment) * alignment
-    histogram_width = pl.cdiv(blocks, alignment) * alignment
+    histogram_width = pl.cdiv(chunk_blocks, alignment) * alignment
+    chunks = pl.cdiv(blocks, histogram_width)
     if not direct:
         candidates = jnp.pad(
             candidates.reshape(rows, count),
@@ -794,12 +802,6 @@ def canonical_candidate_blocks(
                 page_row = row_id
             read_pages = pltpu.async_copy(pages.at[page_row], page_ids, sem.at[1])
 
-            @plsc.parallel_loop(
-                0, queries * histogram_width, lanes, unroll=alignment // lanes
-            )
-            def clear_hist(i):
-                hist[pl.ds(i, lanes)] = jnp.zeros(lanes, jnp.int32)
-
             @plsc.parallel_loop(0, columns + lanes, lanes)
             def clear_result(i):
                 logical_ids[pl.ds(i, lanes)] = jnp.full(lanes, -1, jnp.int32)
@@ -809,75 +811,93 @@ def canonical_candidate_blocks(
                 copy.wait()
             read_pages.wait()
 
-            # One presence histogram per query; a block's owner bit is set when
-            # that query lists it. ``scan_count`` dedupes repeats within a query.
-            @plsc.parallel_loop(0, columns, lanes, unroll=alignment // lanes)
-            def scatter(i):
-                keys = ids[pl.ds(i, lanes)]
-                query = (i + jnp.arange(lanes)) // per_query
-                base = query * histogram_width
-                inc, mask = plsc.scan_count(
-                    keys,
-                    mask=(keys >= 0)
-                    & (keys < blocks)
-                    & (query < row_queries)
-                    & row_valid,
-                )
-                plsc.addupdate_scatter(
-                    hist,
-                    [base + jnp.clip(keys, 0, histogram_width - 1)],
-                    inc,
-                    mask=mask,
-                )
+            def scan_chunk(chunk, union_size):
+                """Blocks [first, first + histogram_width), appended in ID order."""
+                first = chunk * histogram_width
 
-            def compact(i, count):
-                logical = i + jnp.arange(lanes)
-                owner = jnp.zeros(lanes, jnp.int32)
-                for query in range(queries):
-                    present = hist[pl.ds(query * histogram_width + i, lanes)] != 0
-                    owner = owner | (present.astype(jnp.int32) << query)
-                page = plsc.load_gather(
-                    page_ids,
-                    [jnp.minimum(logical // per_page * parts, table.shape[1] - 1)],
+                @plsc.parallel_loop(
+                    0, queries * histogram_width, lanes, unroll=alignment // lanes
                 )
-                valid = (
-                    (owner != 0)
-                    & (logical < blocks)
-                    & (logical * block < table.shape[1] * page_size)
-                    & (page >= 0)
-                    & (page < cache_pages)
-                )
-                for part in range(1, parts):
-                    column = logical * parts + part
-                    following = plsc.load_gather(
-                        page_ids, [jnp.minimum(column, table.shape[1] - 1)]
-                    )
-                    valid &= (logical * block + part * page_size >= width) | (
-                        (column < table.shape[1])
-                        & (following >= 0)
-                        & (following < cache_pages)
-                    )
-                plsc.store_compressed(
-                    logical_ids.at[pl.ds(count, lanes)], logical, mask=valid
-                )
-                plsc.store_compressed(
-                    owner_ids.at[pl.ds(count, lanes)], owner, mask=valid
-                )
-                return count + plsc.all_reduce_population_count(valid)[0]
+                def clear_hist(i):
+                    hist[pl.ds(i, lanes)] = jnp.zeros(lanes, jnp.int32)
 
-            loop = cast(
-                Callable[[Callable[[jax.Array, jax.Array], jax.Array]], jax.Array],
-                plsc.parallel_loop(
-                    0,
-                    histogram_width,
-                    lanes,
-                    # Fully unrolling one histogram vector miscompiles the
-                    # page-ID gather in libtpu 0.0.50.
-                    unroll=1 if histogram_width == alignment else alignment // lanes,
-                    carry=jnp.int32(0),
-                ),
-            )
-            union_size = loop(compact)
+                # One presence histogram per query; a block's owner bit is set
+                # when that query lists it. ``scan_count`` dedupes repeats
+                # within a query.
+                @plsc.parallel_loop(0, columns, lanes, unroll=alignment // lanes)
+                def scatter(i):
+                    keys = ids[pl.ds(i, lanes)]
+                    local = keys - first
+                    query = (i + jnp.arange(lanes)) // per_query
+                    base = query * histogram_width
+                    live = (keys >= 0) & (keys < blocks)
+                    if chunks > 1:
+                        live &= (local >= 0) & (local < histogram_width)
+                    inc, mask = plsc.scan_count(
+                        keys, mask=live & (query < row_queries) & row_valid
+                    )
+                    plsc.addupdate_scatter(
+                        hist,
+                        [base + jnp.clip(local, 0, histogram_width - 1)],
+                        inc,
+                        mask=mask,
+                    )
+
+                def compact(i, count):
+                    logical = first + i + jnp.arange(lanes)
+                    owner = jnp.zeros(lanes, jnp.int32)
+                    for query in range(queries):
+                        present = hist[pl.ds(query * histogram_width + i, lanes)] != 0
+                        owner = owner | (present.astype(jnp.int32) << query)
+                    page = plsc.load_gather(
+                        page_ids,
+                        [jnp.minimum(logical // per_page * parts, table.shape[1] - 1)],
+                    )
+                    valid = (
+                        (owner != 0)
+                        & (logical < blocks)
+                        & (logical * block < table.shape[1] * page_size)
+                        & (page >= 0)
+                        & (page < cache_pages)
+                    )
+                    for part in range(1, parts):
+                        column = logical * parts + part
+                        following = plsc.load_gather(
+                            page_ids, [jnp.minimum(column, table.shape[1] - 1)]
+                        )
+                        valid &= (logical * block + part * page_size >= width) | (
+                            (column < table.shape[1])
+                            & (following >= 0)
+                            & (following < cache_pages)
+                        )
+                    plsc.store_compressed(
+                        logical_ids.at[pl.ds(count, lanes)], logical, mask=valid
+                    )
+                    plsc.store_compressed(
+                        owner_ids.at[pl.ds(count, lanes)], owner, mask=valid
+                    )
+                    return count + plsc.all_reduce_population_count(valid)[0]
+
+                loop = cast(
+                    Callable[[Callable[[jax.Array, jax.Array], jax.Array]], jax.Array],
+                    plsc.parallel_loop(
+                        0,
+                        histogram_width,
+                        lanes,
+                        # Fully unrolling one histogram vector miscompiles the
+                        # page-ID gather in libtpu 0.0.50.
+                        unroll=(
+                            1 if histogram_width == alignment else alignment // lanes
+                        ),
+                        carry=union_size,
+                    ),
+                )
+                return loop(compact)
+
+            if chunks == 1:
+                union_size = scan_chunk(0, jnp.int32(0))
+            else:
+                union_size = lax.fori_loop(0, chunks, scan_chunk, jnp.int32(0))
             ends = []
             position = jnp.int32(0)
             for ownership in (1, 3, 2):
@@ -977,6 +997,9 @@ def canonical_candidate_blocks(
             page_size=page_size,
         )
     return candidate_block_ids, physical_block_ids, owners
+
+
+_HISTOGRAM_CHUNK = 16384  # blocks per presence-histogram pass (64 KiB per query)
 
 
 def _rotate_rows_left(values: jax.Array, shift: jax.Array) -> jax.Array:
