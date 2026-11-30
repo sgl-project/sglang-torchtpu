@@ -57,7 +57,14 @@ class _DeviceRows:
         return self._rows
 
     def to(self, *args, **kwargs):
-        raise AssertionError("device rows were written to the host buffer")
+        targets = (*args, *kwargs.values())
+        if not any(
+            isinstance(target, (str, torch.device))
+            and torch.device(target).type == "cpu"
+            for target in targets
+        ):
+            raise AssertionError("device rows were written to the host buffer")
+        return self._rows.to(*args, **kwargs)
 
 
 def _embed_only(**kwargs) -> torch.Tensor:
