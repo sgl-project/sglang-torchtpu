@@ -111,7 +111,14 @@ def _rms_fp8_rows(x, eps: float, w):
 
 
 def n_expert_refs(c: PFConfig) -> int:
-    """prefill/tp's expert operands: (w13, s13, w2, s2) per expert unit."""
+    """prefill/tp's expert operands: (w13, s13, w2, s2) per expert unit; with c.sp (EP MoE),
+    prefill/spep's."""
+    if c.sp:
+        from sglang_tpu.muse_megakernel_v2.prefill.spep.program import (
+            n_expert_refs as sp_refs,
+        )
+
+        return sp_refs(c)
     return plan.n_expert_refs(c)
 
 
@@ -119,15 +126,23 @@ def build_forward(c: PFConfig, axis: str = "model"):
     """prefill/tp's (meta, pos, kv_lens, cu_q, dist, pf, psw, emb, *weights, *experts, *kv) ->
     (hidden, aux, *kv), dense path sequence-parallel, MoE expert-TP."""
     c.validate()
-    if c.sp or c.fp8_gather:
-        raise ValueError("SP + TP takes prefill/tp's config without sp / fp8_gather")
+    if c.fp8_gather:
+        raise ValueError("SP + TP takes no fp8_gather")
+    # c.sp: the same dense path with prefill/spep's EP MoE on own rows (no expert-input AG)
+    ep = c.sp
     L, T, tp, hd = c.n_layers, c.rows, c.tp, c.head_dim
     Ts = T // tp
     H, He, qd = c.hidden, c.expert_hidden, c.q_dim
     if Ts % 8:
         raise ValueError(f"{T} rows: rows / tp must be a multiple of 8")
     ne = n_expert_refs(c)
-    layer_experts = plan.layer_units(c)
+    if ep:
+        from sglang_tpu.muse_megakernel_v2.prefill.spep.program import build_ep_moe
+
+        ep_moe, ep_combine = build_ep_moe(c, axis)
+        layer_experts = None
+    else:
+        layer_experts = plan.layer_units(c)
     q8 = _bf16_rows if DEBUG_BF16_ACTIVATIONS else _fp8_rows
     # SPTP_RMS_QUANT_3PASS=1: rms, then a separate amax pass, then the cast
     fused_rq = (
@@ -390,7 +405,11 @@ def build_forward(c: PFConfig, axis: str = "model"):
     # skips its XLA reduction); =2: the combine writes the e4m3 rows and scales itself
     # default 2 where the MoE takes the pair-exchange combine (it raises otherwise)
     pair_combine = T >= tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_MIN_TOKENS.get()
-    combine_q8 = int(os.environ.get("SPTP_COMBINE_Q8", "2" if pair_combine else "0"))
+    combine_q8 = int(
+        os.environ.get("SPTP_COMBINE_Q8", "2" if pair_combine and not ep else "0")
+    )
+    if ep and combine_q8:
+        raise ValueError("EP MoE: its combine returns bf16 rows, no SPTP_COMBINE_Q8")
     if combine_q8 and os.environ.get("SPTP_XAG_PRE", "0") != "0":
         raise ValueError("SPTP_COMBINE_Q8 feeds the XLA unpool: no SPTP_XAG_PRE")
     # SPTP_XE_AG_GROUPS=1: one xe AG per in-kernel a2a row group, each started after its pool
@@ -937,8 +956,19 @@ def build_forward(c: PFConfig, axis: str = "model"):
                         f8, f_s = q8(ffn)
                     pooled = dense(f8, f_s, wpool[l], sm, "wpool", He)
                     xe8, xs = rms_q8(pooled, small_row(sm, "pre_expert_w")[:, :He])
+            if ep:
+                if pa and pa_xag:
+                    raise NotImplementedError("EP MoE: no SPTP_PA_XE_AG (no expert-input AG)")
+                # own rows only: the EP MoE moves each (row, slot) to its expert's rank
+                ids_o, tw_o = (ids.T, tw.T) if pa else (ids, tw)
+                with _scope("sp_moe"):
+                    y_ep = ep_combine(
+                        ep_moe(l, me, xe8, xs.reshape(Ts, 1), ids_o, experts), tw_o, sm
+                    ).astype(_BF16)
             with _scope("sp_xe_ag"):
-                if pa:
+                if ep:
+                    pass
+                elif pa:
                     # lane-dense [k, Ts] / [1, Ts] kernel outputs: gather on the row axis
                     def ag1(x):
                         return jax.lax.all_gather(x, axis, axis=1, tiled=True)
@@ -1016,7 +1046,7 @@ def build_forward(c: PFConfig, axis: str = "model"):
                     ids_all, tw_all = ag(ids, axis), ag(tw, axis)
                     ids_own = ids
                 counts = None
-                if local_counts:
+                if local_counts and not ep:
                     # per-expert counts of own rows' slots, summed over ranks (the MoE's one-hot
                     # count over every rank's slots, 1/tp of the compares); out-of-range ids
                     # count as expert 0, as the MoE routes them
@@ -1030,23 +1060,26 @@ def build_forward(c: PFConfig, axis: str = "model"):
                         axis=0,
                     )
                     counts = jnp.sum(ag(own[None], axis), axis=0)
-            with _scope("sp_moe"):
-                y_q8 = fused_rs_moe(
-                    c,
-                    layer_experts,
-                    l,
-                    xe,
-                    ids_all,
-                    tw_all,
-                    experts,
-                    group_offset,
-                    sm,
-                    axis,
-                    # ids / tw are all-gathered: equal on every rank, no rank-0 broadcast
-                    skip_routing_psum=True,
-                    group_sizes=counts,
-                    combine_q8=combine_q8,
-                )
+            if ep:
+                y_q8 = y_ep
+            else:
+                with _scope("sp_moe"):
+                    y_q8 = fused_rs_moe(
+                        c,
+                        layer_experts,
+                        l,
+                        xe,
+                        ids_all,
+                        tw_all,
+                        experts,
+                        group_offset,
+                        sm,
+                        axis,
+                        # ids / tw are all-gathered: equal on every rank, no rank-0 broadcast
+                        skip_routing_psum=True,
+                        group_sizes=counts,
+                        combine_q8=combine_q8,
+                    )
             if combine_q8:
                 y, y_aux = y_q8
             else:
