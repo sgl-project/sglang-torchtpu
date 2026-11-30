@@ -50,6 +50,7 @@ from sglang_tpu.compilation.compiled_forward_shim import CompiledForwardShim
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
 from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
+from sglang_tpu.fused_eager import fused_eager_ops, submit
 from sglang_tpu.models.deepseek_v41 import engram_host
 
 logger = logging.getLogger(__name__)
@@ -312,6 +313,38 @@ def is_deepseek_v41(model_runner) -> bool:
     return getattr(config, "model_type", None) == "deepseek_v41"
 
 
+_ID_CLAMP_LOGGED: set = set()
+
+
+def _log_id_clamp(rows: int, used: bool) -> None:
+    """Once per (rows, used): the region yields no program where the eager mode
+    already defers (a recipe's global DEFER_AND_FUSE) or while a graph traces."""
+    key = (rows, used)
+    if key not in _ID_CLAMP_LOGGED:
+        _ID_CLAMP_LOGGED.add(key)
+        logger.info(
+            "[dsv41] site=fused_id_clamp rows=%d used=%s%s",
+            rows,
+            used,
+            "" if used else " why=no_defer",
+        )
+
+
+def _fuses_id_clamp(forward_batch: ForwardBatch) -> bool:
+    """SGLANG_TPU_DSV41_FUSED_ID_CLAMP, for a mode with a fixed token count per
+    request: a fused program is keyed by its live shapes (compiled_forward_shim's
+    padding rule), and prompt lengths would make one per extend length."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    mode = forward_batch.forward_mode
+    return tpu_envs.SGLANG_TPU_DSV41_FUSED_ID_CLAMP.get() and (
+        mode.is_decode()
+        or mode.is_idle()
+        or mode.is_target_verify()
+        or mode.is_draft_extend_v2()
+    )
+
+
 class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
     """Decoder policy that stages host Engram rows and DP token embeddings.
 
@@ -414,13 +447,20 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             if image_token_id is not None and 0 <= image_token_id < config.vocab_size
             else config.engram_pad_token_id
         )
+        ids = forward_batch.input_ids
         with torch.no_grad():
-            ids = forward_batch.input_ids
-            safe_ids = torch.where(
-                (ids < 0) | (ids >= engram_host._MM_PAD_SHIFT_VALUE),
-                fallback_id,
-                ids,
-            )
+            # The gather stays a program of its own: only the integer clamp fuses.
+            fuse = _fuses_id_clamp(forward_batch)
+            with fused_eager_ops(fuse) as fused:
+                safe_ids = torch.where(
+                    (ids < 0) | (ids >= engram_host._MM_PAD_SHIFT_VALUE),
+                    fallback_id,
+                    ids,
+                )
+            if fused:
+                submit((safe_ids,))
+            if fuse:
+                _log_id_clamp(int(ids.shape[0]), fused)
             forward_batch.input_embeds = self._embed(safe_ids)
 
     # ------------------------------------------------------------------ #

@@ -493,6 +493,10 @@ class TpuEnvs:
     # DSV4.1 spec device rows: build the verify SWA ring table on the device
     # instead of on the host plus an upload ([B, context / 64] int32).
     SGLANG_TPU_DSV41_DEVICE_RING_TABLE = EnvBool(False)
+    # DSV4.1 attention DP: run the id clamp of a decode / spec forward's outside-graph
+    # embedding as one program, not 5, so the eager programs between the verify and
+    # the drafter stay under PJRT's 32 in flight. The embedding gather stays apart.
+    SGLANG_TPU_DSV41_FUSED_ID_CLAMP = EnvBool(False)
     # DSV4.1 spec slot tables: gather page columns only up to the batch's KV-length
     # bound (plus a page); the rest stay the null page. _CHECK raises instead of
     # rebuilding when a forward needs more positions than were gathered.
