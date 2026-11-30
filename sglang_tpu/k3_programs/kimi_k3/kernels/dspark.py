@@ -101,6 +101,9 @@ class DraftConfig:
     # kernel matches the verify's draft tokens (the ids) against its targets,
     # its count and bonus the greedy decisions the verify commits.
     decides: bool = False
+    # KernelConfig.ring_draft_anchor_late_wait: an anchor row's owner waits
+    # for its 31 sends at the kernel's end, not in the prologue.
+    anchor_late_wait: bool = False
 
     @property
     def q_width(self) -> int:
@@ -1923,8 +1926,27 @@ def _make_body(
                 ]
                 for item in copies:
                     item.start()
-                for item in copies:
-                    item.wait_send()
+                if not c.anchor_late_wait:
+                    for item in copies:
+                        item.wait_send()
+
+        def drain_anchor_sends():
+            """DraftConfig.anchor_late_wait: the owners' sends of their anchor
+            rows, left in flight by the prologue, waited at the end (bcast_buf
+            is not written again)."""
+            if not c.anchor_late_wait:
+                return
+            for j in range(R):
+
+                @pl.when(rank == owner[j])
+                def drain_anchor_row(j=j):
+                    for offset in range(1, 32):
+                        remote(
+                            bcast_buf.at[j],
+                            bcast_buf.at[j],
+                            SEM_BCAST + j,
+                            rank ^ offset,
+                        ).wait_send()
 
         def receive_anchor_rows():
             for j in range(R):
@@ -1956,6 +1978,7 @@ def _make_body(
             for item in copies:
                 item.wait()
             receive_anchor_rows()
+            drain_anchor_sends()
 
         _phase_end(scope)
         # ---------------- fc: context features for the new rows ----------------
@@ -2107,6 +2130,7 @@ def _make_body(
             for item in drain:
                 if item is not None:
                     item.wait()
+            drain_anchor_sends()
             tokens_copy = tpu.make_async_copy(tokens_v, tokens_out, small_sems.at[0])
             tokens_copy.start()
             if epilogue:  # the layers' new context rows, for single_epilogue

@@ -558,6 +558,13 @@ class KernelConfig:
     # decisions reach the draft as before. The same decisions for finite
     # logits (bit-identical).
     ring_draft_decides: bool = False
+    # The ring draft kernel's anchor rows: the owner of each request's anchor
+    # (its vocabulary shard) sends the row to the 31 peers in the prologue and
+    # waits for those sends at the kernel's end instead of right there (the
+    # wait is a round trip to the farthest peer on the owner's path to the
+    # fc all-reduce, which every rank then waits for). The same rows
+    # (bit-identical).
+    ring_draft_anchor_late_wait: bool = False
     # MLA DSpark drafts with FP8 pools: the DCP attention stages its pages as
     # [span * 512, 640] in the MXU's native tile (each page DMA retiles a pool
     # block, as attention DP2's plain decode does) instead of the pool's

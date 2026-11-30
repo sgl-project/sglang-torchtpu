@@ -283,6 +283,7 @@ class DsparkDraft:
             markov_trim=kernel_config.active().ring_draft_markov_trim,
             epilogue_kernel=kernel_config.active().ring_draft_epilogue_kernel,
             decides=kernel_config.active().ring_draft_decides,
+            anchor_late_wait=kernel_config.active().ring_draft_anchor_late_wait,
         )
         self.mesh, self.rank = kernel_mesh(AXIS, TP_SIZE)
         if self.rank == 0:
