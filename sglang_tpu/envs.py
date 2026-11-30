@@ -603,6 +603,10 @@ class TpuEnvs:
     # rank reads 1/W of the tables per step instead of all of them. Needs the
     # vocab-parallel LM head.
     SGLANG_TPU_DSV41_DSPARK_MARKOV_SHARD = EnvBool(False)
+    # With MARKOV_SHARD: fewer collectives per draft step, bitwise identical drafts. The latent
+    # row comes from the replicated w1 the head already holds (a local gather replaces the
+    # one-owner psum), and the step's (max, argmax) exchange is one all-to-all, not two.
+    SGLANG_TPU_DSV41_DSPARK_MARKOV_FEWER_COLLECTIVES = EnvBool(False)
     # Cut the eager input-logprob chunks of a forward holding one request at every
     # multiple of this many rows from the request's first row (hooks/logprob_grid.py),
     # so a prefill chunk larger than the grid hands the epilogue the same row sets as
