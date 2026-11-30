@@ -99,6 +99,37 @@ def test_block_topk(rows, width, distribution, publish):
             np.testing.assert_array_equal(np.asarray(result[1])[row], expected)
 
 
+@pytest.mark.parametrize("block", [8, 16])
+@pytest.mark.parametrize("rows,width", [(256, 524288), (128, 262144)])
+def test_block_topk_unpublished_matches_exact_top_k(rows, width, block):
+    """Without publication, every row's selection is the exact top-k multiset.
+
+    Wide rows of distinct |N(0, 1)| scores: with only k blocks scanned, some rows
+    returned a key below the k-th instead of the k-th itself.
+    """
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore top-k requires TPU")
+    if not is_supported(rows, width, K, block):
+        pytest.skip("Block maxima of this width do not fit SparseCore VMEM")
+    rng = np.random.default_rng(rows + width + K)
+    lengths = rng.integers(width // 2, width + 1, rows).astype(np.int32)
+    scores = np.abs(rng.normal(size=(rows, width))).astype(np.float32)
+    scores *= rng.uniform(0.5, 2.0, (rows, 1)).astype(np.float32)
+    scores[np.arange(width)[None, :] >= lengths[:, None]] = np.nan
+    selected = np.asarray(
+        block_topk(jnp.asarray(scores), jnp.asarray(lengths), k=K, block_size=block)
+    )
+    for row, length in enumerate(lengths):
+        visible = scores[row, :length]
+        ids = selected[row][selected[row] >= 0]
+        assert np.unique(ids).size == ids.size == K
+        assert (ids < length).all()
+        expected = np.sort(np.partition(visible, length - K)[length - K :])
+        np.testing.assert_array_equal(
+            np.sort(visible[ids]), expected, err_msg=f"row {row}"
+        )
+
+
 def _export_candidate_source():
     from jax import export
 

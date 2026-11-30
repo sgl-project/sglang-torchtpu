@@ -107,7 +107,7 @@ def block_topk(
     """Return ascending top-k key IDs per row, padded with -1.
 
     Args:
-        scores: FP32 [rows, width]; keys at or past a row's length are -inf.
+        scores: FP32 [rows, width]; keys at or past a row's length are ignored.
         lengths: Int32 [rows] visible keys, clipped to [0, width].
         k: Selected keys per row. Negative infinity is never selected.
         block_size: Keys per block maximum.
@@ -126,7 +126,9 @@ def block_topk(
         or publish % lanes
     ):
         raise ValueError("Unsupported block top-k shapes or dtypes")
-    blocks = default_blocks(k, lanes, forced=bool(publish))
+    # Always one lane group past k blocks: with exactly k blocks, rows lose
+    # one key equal to the k-th value (iid scores, no ties needed).
+    blocks = default_blocks(k, lanes)
     candidates = blocks * block_size
     block_width = pl.cdiv(pl.cdiv(width, block_size), alignment) * alignment
     lengths = jnp.clip(lengths.astype(jnp.int32), 0, width)
