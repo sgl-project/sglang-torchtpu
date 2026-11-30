@@ -6,7 +6,8 @@ payload, invalid scale), ranks with fewer real tokens (-1 hash rows), padded
 token buckets, 6 to 2048 tokens (both sides of the FP8 merged-exchange bound),
 FP8 rows with a scale tail, and plans where some ranks own no column. The shard
 plan gives every row exactly one owner and all ranks equal rows; an MXFP4
-column whose scales are not whole words is refused."""
+column whose scales are not whole words is refused. The boot self-test
+passes on intact shards and names the owner of a corrupted shard row."""
 
 import os
 import subprocess
@@ -60,13 +61,26 @@ _CHECK = textwrap.dedent(
             flat[cells[r][1::2]] = -1
         return ids
 
-    def check(bounds, dim, tokens, padded, counts, mxfp4):
+    def check(bounds, dim, tokens, padded, counts, mxfp4, packed=False, sc=False):
         plan = engram_hbm.plan_shards(bounds, W)
         weight, scale = table(bounds, dim, mxfp4)
         ids = hashes(plan, tokens)
         shards = [engram_hbm.upload_shard(weight, scale, plan=plan, rank=r,
-                                          device="cpu", mxfp4=mxfp4, chunk_bytes=1000)
+                                          device="cpu", mxfp4=mxfp4, chunk_bytes=1000,
+                                          packed=packed)
                   for r in range(W)]
+        if packed:
+            # The same words as the unpacked shard, rows laid out lane-dense.
+            plain = [engram_hbm.upload_shard(weight, scale, plan=plan, rank=r,
+                                             device="cpu", mxfp4=True, chunk_bytes=1000)
+                     for r in range(W)]
+            for (pt, ps), (ut, us) in zip(shards, plain):
+                assert pt.shape == engram_hbm.packed_shape(plan.rows, ut.shape[1])
+                assert ps.shape == engram_hbm.packed_shape(plan.rows, us.shape[1])
+                assert torch.equal(pt.reshape(-1)[: ut.numel()], ut.reshape(-1))
+                assert torch.equal(ps.reshape(-1)[: us.numel()], us.reshape(-1))
+                assert (pt.reshape(-1)[ut.numel():] == 0).all()
+                assert (ps.reshape(-1)[us.numel():] == -1).all()
         dtype = torch.int32 if mxfp4 else torch.uint8
         assert shards[0][0].dtype == shards[0][1].dtype == dtype
         sent = ids.copy()
@@ -74,7 +88,8 @@ _CHECK = textwrap.dedent(
             sent[r, n:] = -1
         put = lambda a, s: jax.device_put(a, NamedSharding(mesh, s))
         fn = jax.jit(engram_hbm.make_lookup(
-            mesh, plan, dim=dim, padded_tokens=padded, mxfp4=mxfp4))
+            mesh, plan, dim=dim, padded_tokens=padded, mxfp4=mxfp4, packed=packed,
+            sparse_core=sc))
         got = fn(
             put(sent.reshape(W * tokens, -1).astype(np.int32), P("model", None)),
             put(np.concatenate([s[0].numpy() for s in shards]), P("model", None)),
@@ -114,8 +129,24 @@ _CHECK = textwrap.dedent(
                 (2048, 2048, [2048] * W),
             ):
                 check(bounds, dim, tokens, padded, counts, mxfp4)
+                if mxfp4:
+                    check(bounds, dim, tokens, padded, counts, mxfp4, packed=True)
+                    # Off TPU the SparseCore gather falls back to an XLA gather:
+                    # this checks the plumbing; the kernel runs on TPU.
+                    check(bounds, dim, tokens, padded, counts, mxfp4, packed=True,
+                          sc=True)
 
     plan = engram_hbm.plan_shards(uneven, W)
+    try:
+        engram_hbm.make_lookup(mesh, plan, dim=256, mxfp4=True, sparse_core=True)
+        raise AssertionError("a SparseCore gather on unpacked shards was accepted")
+    except ValueError as e:
+        assert "packed" in str(e)
+    try:
+        engram_hbm.make_lookup(mesh, plan, dim=256, packed=True)
+        raise AssertionError("a packed FP8 lookup was accepted")
+    except ValueError as e:
+        assert "MXFP4" in str(e)
     try:
         engram_hbm.make_lookup(mesh, plan, dim=96, mxfp4=True)
         raise AssertionError("MXFP4 dim 96 (3 scale bytes per column) was accepted")
@@ -132,12 +163,135 @@ _CHECK = textwrap.dedent(
         assert (owners == 1).all(), owners
         assert plan.rows == max(plan.row_range(r)[1] - plan.row_range(r)[0]
                                 for r in range(W))
+
+    # Boot self-test: every owner's first and last rows through the lookup equal
+    # the host table on every rank; a corrupted shard row names its owner.
+    def sentinel(bounds, dim, mxfp4, corrupt=None, packed=False, tokens=2):
+        plan = engram_hbm.plan_shards(bounds, W)
+        weight, scale = table(bounds, dim, mxfp4)
+        shards = [engram_hbm.upload_shard(weight, scale, plan=plan, rank=r,
+                                          device="cpu", mxfp4=mxfp4, packed=packed)
+                  for r in range(W)]
+        if corrupt is not None:
+            shards[corrupt][0][0, 0] += 1  # that owner's first owned row
+        ids = engram_hbm.sentinel_ids(plan, tokens)
+        assert ids.shape == (max(2, tokens), plan.num_cols)
+        put = lambda a, s: jax.device_put(a, NamedSharding(mesh, s))
+        fn = jax.jit(engram_hbm.make_lookup(mesh, plan, dim=dim, mxfp4=mxfp4,
+                                            packed=packed, sparse_core=packed))
+        got = fn(
+            put(np.tile(ids, (W, 1)), P("model", None)),
+            put(np.concatenate([s[0].numpy() for s in shards]), P("model", None)),
+            put(np.concatenate([s[1].numpy() for s in shards]), P("model", None)),
+            put(np.arange(W, dtype=np.int32)[:, None], P("model", None)),
+        )
+        got = np.asarray(got).reshape(W, -1)
+        for r in range(W):
+            engram_hbm.check_sentinel_rows(
+                torch.from_numpy(got[r].copy()), ids=ids, weight=weight, scale=scale,
+                plan=plan, mxfp4=mxfp4, layer=1)
+
+    for mxfp4, dim in ((False, 96), (True, 256)):
+        sentinel(uneven, dim, mxfp4)
+        # Rank 3 owns column 2 of the uneven plan (ranks 0 and 4 own none).
+        try:
+            sentinel(uneven, dim, mxfp4, corrupt=3)
+            raise AssertionError("a corrupted shard passed the self-test")
+        except RuntimeError as e:
+            # 410 = 211 + 199, column 2's first row; its last row is intact.
+            assert str(e).endswith("owner 3 column 2 row 410"), str(e)
+    # The SparseCore path's boot check: packed shards, sentinels padded to the
+    # SC threshold (repeated rows; a corrupted row is reported at each repeat).
+    sentinel(uneven, 256, True, packed=True, tokens=256)
+    try:
+        sentinel(uneven, 256, True, corrupt=3, packed=True, tokens=256)
+        raise AssertionError("a corrupted packed shard passed the self-test")
+    except RuntimeError as e:
+        assert "owner 3 column 2 row 410" in str(e), str(e)
     print("ENGRAM_HBM_OK")
     """
 )
 
 
+_SC_SELECT_CHECK = textwrap.dedent(
+    """
+    import os
+    os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    # With a TPU lowering target (as during the served op's CPU export) the
+    # SparseCore path is chosen even though JAX's default backend is the CPU.
+    import sys, types
+    import jax, jax.numpy as jnp, numpy as np
+    from unittest import mock
+    calls = []
+    stub = types.ModuleType("sglang_tpu.moe.pallas.sparse_core.ragged_gather_v2")
+    def ragged_gather_v2(x, idx, start, end):
+        calls.append(int(idx.shape[0]))
+        return jnp.take(x, idx, axis=0)
+    stub.ragged_gather_v2 = ragged_gather_v2
+    sys.modules[stub.__name__] = stub
+    from sglang_tpu.models.deepseek_v41 import engram_hbm
+    table = jnp.arange(40 * 128, dtype=jnp.int32).reshape(40, 128)
+    row = jnp.array([0, 5, 159, 77], jnp.int32)
+    plain = engram_hbm.gather_packed(table, row, 32, sparse_core=False)
+    SC = types.SimpleNamespace(sparse_core=object())
+    with mock.patch("sglang_tpu.pallas_export.get_tpu_info_or_none", return_value=SC):
+        got = engram_hbm.gather_packed(table, row, 32, sparse_core=True)
+    assert calls == [4], calls
+    assert np.array_equal(np.asarray(got), np.asarray(plain))
+    assert np.array_equal(np.asarray(plain), np.asarray(table).reshape(-1, 32)[np.asarray(row)])
+    with mock.patch("sglang_tpu.pallas_export.get_tpu_info_or_none", return_value=None):
+        engram_hbm.gather_packed(table, row, 32, sparse_core=True)
+    assert calls == [4], calls
+    # A target without SparseCores, and an empty lookup, keep the XLA gather.
+    with mock.patch("sglang_tpu.pallas_export.get_tpu_info_or_none",
+                    return_value=types.SimpleNamespace(sparse_core=None)):
+        engram_hbm.gather_packed(table, row, 32, sparse_core=True)
+    with mock.patch("sglang_tpu.pallas_export.get_tpu_info_or_none", return_value=SC):
+        engram_hbm.gather_packed(table, jnp.zeros((0,), jnp.int32), 32, sparse_core=True)
+    assert calls == [4], calls
+
+    # The threshold: programs with fewer hash rows per rank than sc_min_tokens
+    # keep the TensorCore gather (payload and scales: 2 gathers per program).
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    W = 8
+    mesh = Mesh(np.array(jax.devices()[:W]), ("model",))
+    bounds = tuple(int(x) for x in np.concatenate([[0], np.cumsum([64] * 24)]))
+    plan = engram_hbm.plan_shards(bounds, W)
+    words = engram_hbm.packed_shape(plan.rows, 32)
+    swords = engram_hbm.packed_shape(plan.rows, 2)
+    put = lambda a: jax.device_put(a, NamedSharding(mesh, P("model", None)))
+    tab = put(np.zeros((W * words[0], 128), np.int32))
+    sc = put(np.zeros((W * swords[0], 128), np.int32))
+    rk = put(np.arange(W, dtype=np.int32)[:, None])
+    for tokens, want in ((4, 0), (8, 2)):
+        calls.clear()
+        fn = engram_hbm.make_lookup(mesh, plan, dim=256, mxfp4=True, packed=True,
+                                    sparse_core=True, sc_min_tokens=8)
+        with mock.patch("sglang_tpu.pallas_export.get_tpu_info_or_none",
+                        return_value=types.SimpleNamespace(sparse_core=object())):
+            jax.jit(fn).lower(put(np.zeros((W * tokens, 24), np.int32)), tab, sc, rk)
+        assert len(calls) == want, (tokens, calls)
+    print("SC_SELECT_OK")
+    """
+)
+
+
 class EngramHbmLookupTest(unittest.TestCase):
+    def test_sparse_core_selected_by_lowering_target(self):
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 5))
+        env = dict(os.environ, JAX_PLATFORMS="cpu")
+        env["PYTHONPATH"] = os.pathsep.join(
+            [os.path.join(root, "python"), root, env.get("PYTHONPATH", "")]
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", _SC_SELECT_CHECK],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            env=env,
+        )
+        self.assertIn("SC_SELECT_OK", proc.stdout, proc.stderr[-3000:])
+
     def test_sharded_lookup_equals_pack_rows(self):
         root = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 5))
         env = dict(os.environ, JAX_PLATFORMS="cpu")

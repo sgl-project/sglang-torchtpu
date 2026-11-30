@@ -520,6 +520,14 @@ class TpuEnvs:
     # verify hash and commit there, with no host history, flush or upload. Needs
     # SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS at or above the largest token bucket.
     SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY = EnvBool(False)
+    # With MXFP4 HBM Engram: gather the (packed) shard rows on the SparseCore
+    # (ragged_gather_v2) instead of an XLA gather, which the serving flag
+    # --xla_tpu_offload_gather_to_sparsecore=false keeps on the TensorCore.
+    # Implies the packed layout. Same outputs.
+    SGLANG_TPU_DSV41_ENGRAM_HBM_SC_GATHER = EnvBool(False)
+    # SC_GATHER only for lookups of at least this many hash rows per rank (a
+    # program's static token count): below it the SparseCore's fixed cost loses.
+    SGLANG_TPU_DSV41_ENGRAM_HBM_SC_MIN_TOKENS = EnvInt(256)
     # Spec step: skip the step's sequence-length read; the DSV4.1 draft and verify
     # metadata build their position-dependent rows on the device (device_rows.py).
     SGLANG_TPU_SPEC_DEVICE_ROWS = EnvBool(False)

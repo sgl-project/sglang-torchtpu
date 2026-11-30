@@ -3480,6 +3480,17 @@ def test_engram_hbm_all_refusals_and_upload(monkeypatch):
             coordinator = engram_host.get_or_create_coordinator(
                 model, _real_hasher(), "cpu"
             )
+            # The boot self-test runs the attached op: wrong rows refuse to start.
+            monkeypatch.setattr(
+                engram_hbm,
+                "attach_shard",
+                functools.partial(
+                    engram_hbm.attach_shard,
+                    build_op=lambda *key: lambda *a: _fake_hbm_op(*a) * 0,
+                ),
+            )
+            with pytest.raises(RuntimeError, match="boot self-test, layer 0"):
+                engram_hbm.prepare_engram_hbm(model)
     assert coordinator.hbm_layers == frozenset({0, 1})
     assert coordinator._history_mirror.layers == (0, 1)
 
