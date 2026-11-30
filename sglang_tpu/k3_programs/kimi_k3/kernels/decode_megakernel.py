@@ -4149,17 +4149,7 @@ class _TokenParallelUp:
         """send_outputs up to its seven copies, started and returned
         (KernelConfig.moe_output_round_next_layer leaves them in flight past
         the MoE: finish_token_parallel_outputs)."""
-        # The lane-block tail's ``(up + shared).astype(bf16)``: the compiler
-        # picks the product's MXU accumulation (result-buffer or popped and
-        # added per pass) by how the product is used, so it is used the same
-        # way here (as AOT bundles of both tails show at 8 and 16 rows).
-        local_output = (up + tile[:, : self.block]).astype(jnp.bfloat16)
-        # Every row of the product is stored (the send slots repeat the
-        # pair's tokens), as the lane-block transpose stores every row.
-        for slot in range(4):
-            self.output_vmem[slot] = local_output[
-                slot * self.tokens : (slot + 1) * self.tokens
-            ].reshape(self.piece_rows, 128)
+        self.store_outputs(up, tile)
         send = self.output_vmem.at[0]
         receive = self.output_vmem.at[pl.ds(4, 8)]
         receive[self.producer] = send[...]
@@ -4180,6 +4170,22 @@ class _TokenParallelUp:
             copy.start()
             copies.append(copy)
         return copies
+
+    def store_outputs(self, up, tile):
+        """send_outputs' stores: this rank's BF16 block of the pair's tokens
+        (``up`` plus the shared block) in the four send slots; slot 0 holds
+        the pair's two rows (KernelConfig.chip_finished_rows sends it)."""
+        # The lane-block tail's ``(up + shared).astype(bf16)``: the compiler
+        # picks the product's MXU accumulation (result-buffer or popped and
+        # added per pass) by how the product is used, so it is used the same
+        # way here (as AOT bundles of both tails show at 8 and 16 rows).
+        local_output = (up + tile[:, : self.block]).astype(jnp.bfloat16)
+        # Every row of the product is stored (the send slots repeat the
+        # pair's tokens), as the lane-block transpose stores every row.
+        for slot in range(4):
+            self.output_vmem[slot] = local_output[
+                slot * self.tokens : (slot + 1) * self.tokens
+            ].reshape(self.piece_rows, 128)
 
 
 def _token_parallel_output_copy(
@@ -4233,6 +4239,327 @@ def _one_trip_region(phase, body):
     place the loop as one region: code after a loop inside it stays in that
     loop's overlay instead of starting the next one."""
     pl.loop(0, (phase[0] >= 0).astype(jnp.int32))(lambda _: body())
+
+
+def chip_rows_scratch():
+    """KernelConfig.chip_finished_rows' persistent scratch at 8 rows, (name,
+    spec) in _ChipRows' field order: the receive slots, the send slot, and
+    the send and receive DMA semaphores of its four rounds."""
+    return [
+        ("chip rows receive slots", tpu.VMEM((2, 8, 16, 128), jnp.bfloat16)),
+        ("chip rows send slot", tpu.VMEM((16, 128), jnp.bfloat16)),
+        ("chip rows send semaphores", tpu.SemaphoreType.DMA((4,))),
+        ("chip rows receive semaphores", tpu.SemaphoreType.DMA((4,))),
+    ]
+
+
+@dataclasses.dataclass(frozen=True)
+class _ChipRows:
+    """The residual rows of KernelConfig.chip_finished_rows (8 rows, rank
+    rows, token-parallel latent-up). Rank (h, 2k + c) (host h, chip k, core
+    c) owns rows 2k and 2k + 1, its rank pair's, and produces block b = 2h + c
+    (1024 columns; block 7 is padding) of their MoE output.
+
+    Producer step (``produce``: the end of each MoE tail and of layer 0's
+    dense MLP): once its pair peer's q9 rows are in the prefix wire, the rank
+    adds block b of the pair's prefix rows (its own row from the prefix, the
+    peer's from the wire) to its BF16 block of the pair's output -- q0's
+    ``(prefix + mixture).astype(bf16)`` on those columns -- and sends the sum
+    to the finishing core of pair k on every chip (core k // 2), into that
+    core's receive slot [k % 2, b]: sixteen messages, its own chip's by a
+    local store when the rank is that core ("own": core == chip // 2, the
+    core that finishes its chip's pair).
+
+    Finishing step (``finish``, then ``gather``; the next layer's head, the
+    epilogue for the last layer): core c of every chip waits for the sixteen
+    blocks of pairs 2c and 2c + 1 (fifteen remote when own), assembles the
+    pairs' next prefix rows (q0's result) and, pair by pair, runs the
+    caller's per-pair code (the owners' q1: residual mixture and snapshots,
+    or the final mixture) and the attention norm on the [2, hidden] rows,
+    stores them in the normalized rows and copies them to the same rows of
+    its sibling (rank ^ 1). The own core copies its chip's pair's prefix rows
+    to the sibling, which needs them in q9 (its own row; its snapshot at a
+    block boundary: ``snapshot_own_row``) and in its next producer step. At
+    an aux capture each core also puts its four prefix rows in its own and
+    its sibling's aux rows (the mixture rows, unused at these steps), which
+    then hold all eight. Each core then waits for its sibling's four
+    normalized rows (and the non-own core for its pair's prefix rows). The
+    finishing step's sends drain at q9 (``drain``).
+
+    Rounds, each on DMA semaphores of its own: FANOUT (producers to
+    finishers), ROWS (normalized rows), PREFIX (the chip pair's prefix rows),
+    AUX (an aux capture's prefix rows). The same sums per column, the same
+    per-pair code on the same rows and the same snapshot values
+    (bit-identical): the rows only travel.
+
+    Ordering (layer L's blocks are finished in layer L + 1's head):
+    (a) Receive slots. Finisher F reads its layer-L blocks in layer L + 1's
+        head and only then sends its layer L + 1 output-projection local round
+        (RANK_ROWS_LOCAL_SEMAPHORE, every rank of F's host). Producer P's
+        layer L + 1 fan-out follows its layer L + 1 host round (p2b), which
+        waits for P's lane peer on F's host (h_F, lane_P); that rank's host
+        send follows its local round, which received F's send (or it is F).
+        So P's next write of F's slot follows F's read, and F's FANOUT receive
+        semaphore counts one layer's blocks at a time.
+    (b) Send slot: P waits for its fan-out's sends before it writes the slot
+        again (its next producer step) and after the layer loop.
+    (c) ROWS, PREFIX and AUX targets. F writes sibling S's rows in layer L +
+        1's head. S last read its normalized rows in its layer-L MoE (the
+        input rows), before its routed send (t1), which F's t3 waited for (at
+        layer 0: the dense all-reduce's local round). The PREFIX copy is the
+        only remote write into a prefix: S, which F's copy targets, last read
+        its prefix rows in its producer step (which reads whole tiles, every
+        row) and wrote them in q9 before it, and its wait there covers its q9
+        copy out of them; then it sends its fan-out, which F receives (F
+        finishes S's pair). The AUX rows land in S's mixture rows, which only
+        S's aux copy reads (waited at its drain). S consumes each round's
+        messages in its layer L + 1 head, before its attention and so before
+        its next t1, which F's next copies follow: no semaphore mixes layers.
+        F's sources stay unwritten until its drain (q9) waits for the sends.
+    (d) The output round's guarantee (a rank's MoE ended only once the eight
+        owners of its pair had sent) becomes: no rank starts its attention,
+        whose rounds land in other ranks' buffers, before all 32 producers
+        have sent (sixteen to its finishing step, sixteen to its sibling's,
+        whose rows it waits for).
+    (e) KernelConfig.moe_host_round_odd_cores: core-1 rank (h, 2p + 1) hears
+        from (h', 2p) and (h', 2p + 1) for every h' before its next t4: their
+        blocks reach it directly when it finishes pair p, else its sibling's
+        rows follow them.
+    """
+
+    receive: Any  # [2, 8, 16, 128] BF16: block b of finished pair 2c + q at [q, b]
+    send: Any  # [16, 128] BF16: the producer step's block
+    send_semaphores: Any  # DMA [4]: FANOUT, ROWS, PREFIX, AUX
+    receive_semaphores: Any  # DMA [4]
+    rank: Any
+
+    FANOUT, ROWS, PREFIX, AUX = range(4)
+    block = 1024
+    blocks = 7  # the prefix's blocks (7168 columns); block 7 is padding
+
+    @property
+    def core(self):
+        return self.rank % 2
+
+    @property
+    def chip(self):
+        """The chip on this rank's host, its rank pair."""
+        return (self.rank % 8) // 2
+
+    @property
+    def own(self):
+        """This rank finishes its chip's pair (pair chip, core chip // 2)."""
+        return self.core == self.chip // 2
+
+    @property
+    def producer(self):
+        """The block this rank produces: 2 * host + core."""
+        return 2 * (self.rank // 8) + self.core
+
+    def _fanout_copy(self, offset):
+        # This rank's block to its pair's finishing core on the chip of rank
+        # rank ^ offset (offset: host and chip bits), slot [chip % 2, block].
+        return tpu.make_async_remote_copy(
+            self.send,
+            self.receive.at[self.chip % 2, self.producer],
+            self.send_semaphores.at[self.FANOUT],
+            self.receive_semaphores.at[self.FANOUT],
+            device_id=(self.rank ^ offset ^ (self.core ^ self.chip // 2),),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    def _wait_blocks(self, semaphores):
+        # Fifteen 4 KiB messages, and a sixteenth where the own chip's block
+        # travels to the sibling (an own rank stores that block locally).
+        for view in (self.receive.at[0], self.receive.at[1, pl.ds(0, 7)]):
+            tpu.make_async_copy(view, view, semaphores.at[self.FANOUT]).wait()
+
+        @pl.when(jnp.logical_not(self.own))
+        def sixteenth():
+            view = self.receive.at[1, 7]
+            tpu.make_async_copy(view, view, semaphores.at[self.FANOUT]).wait()
+
+    def wait_sends(self):
+        """The last producer step's sixteen (own: fifteen) sends."""
+        self._wait_blocks(self.send_semaphores)
+
+    def produce(self, block, prefix_vmem, peer_rows, *, wait_prefix, wait_sends):
+        """The producer step. ``block(column)`` is this rank's BF16 [2, 1024]
+        block of its pair's output, ``column`` the block's first prefix
+        column; ``peer_rows(columns)`` the pair peer's q9 rows [2, 1024] at
+        those prefix columns once ``wait_prefix()`` returns (whole-tile loads:
+        Mosaic loads no tile-strided view at a traced column). ``wait_sends``:
+        drain the last step's sends before the send slot is written."""
+        chip, core = self.chip, self.core
+        # Block 7 is past the prefix (zero padding; finishers never read it):
+        # it takes block 6's prefix columns.
+        column = pl.multiple_of(
+            jnp.minimum(self.producer, self.blocks - 1) * self.block, self.block
+        )
+        if wait_sends:
+            self.wait_sends()
+        wait_prefix()
+        for pair in range(4):
+
+            @pl.when(chip == pair)
+            def add_prefix(pair=pair):
+                # q0's sum on this block's columns: the pair's prefix rows,
+                # the peer's from its q9 copy.
+                columns = pl.ds(column, self.block)
+                prefix_rows = prefix_vmem[:, columns][2 * pair : 2 * pair + 2]
+                row_indices = jax.lax.broadcasted_iota(jnp.int32, prefix_rows.shape, 0)
+                prefix_rows = jnp.where(
+                    row_indices == core, prefix_rows, peer_rows(columns)
+                )
+                self.send[...] = (
+                    (prefix_rows + block(column))
+                    .astype(jnp.bfloat16)
+                    .reshape(self.send.shape)
+                )
+
+        @pl.when(self.own)
+        def store_own_block():
+            self.receive[chip % 2, self.producer] = self.send[...]
+
+        # The farthest host first (host h ^ 2, then h ^ 1 and h ^ 3: the
+        # hosts form a ring of four), on each host the farthest chip first.
+        for host_offset in (2, 1, 3, 0):
+            for chip_offset in (3, 1, 2, 0):
+                if host_offset or chip_offset:
+                    self._fanout_copy(8 * host_offset + 2 * chip_offset).start()
+                else:
+                    # This chip's finishing core: the sibling, unless own.
+                    pl.when(jnp.logical_not(self.own))(
+                        lambda: self._fanout_copy(0).start()
+                    )
+
+    def start_rows(self, ref, first, count, slot, destination=None):
+        """Rows ``first`` .. ``first + count`` of ``ref`` to the same rows of
+        the sibling's ``destination`` (default ``ref``; round ``slot``)."""
+        rows = ref.at[pl.ds(first, count)]
+        tpu.make_async_remote_copy(
+            rows,
+            (ref if destination is None else destination).at[pl.ds(first, count)],
+            self.send_semaphores.at[slot],
+            self.receive_semaphores.at[slot],
+            device_id=(self.rank ^ 1,),
+            device_id_type=pl.DeviceIdType.MESH,
+        ).start()
+
+    def wait_rows(self, ref, count, slot, *, sends=False):
+        """``count`` rows of ``ref``'s width received (or sent) in ``slot``."""
+        view = ref.at[pl.ds(0, count)]
+        semaphores = self.send_semaphores if sends else self.receive_semaphores
+        tpu.make_async_copy(view, view, semaphores.at[slot]).wait()
+
+    def finish(
+        self,
+        prefix_vmem,
+        normalized_vmem,
+        mixed_vmem,
+        *,
+        finish_pair,
+        normalize,
+        aux=None,
+        aux_vmem=None,
+    ):
+        """The finishing step up to its sends. ``finish_pair(pair)`` writes
+        the pair's [2, hidden] rows into ``mixed_vmem`` (from the pair's
+        prefix rows), ``normalize(mixed_vmem)`` normalizes them in place.
+        ``aux``: the layer's aux capture flag (traced, or False: no captures;
+        the rows go to ``aux_vmem`` [8, hidden]); None in the epilogue, which
+        sends no prefix rows."""
+        with _phase("q0_finish_rows"):
+            self._wait_blocks(self.receive_semaphores)
+        for core in range(2):
+
+            @pl.when(self.core == core)
+            def finish_pairs(core=core):
+                pairs = (2 * core, 2 * core + 1)
+                for pair in pairs:
+                    for index in range(self.blocks):
+                        columns = slice(index * self.block, (index + 1) * self.block)
+                        prefix_vmem[2 * pair : 2 * pair + 2, columns] = self.receive[
+                            pair % 2, index
+                        ].reshape(2, self.block)
+                if aux is not None:
+                    for pair in pairs:
+                        # The chip's own pair (this core finishes it).
+                        pl.when(self.chip == pair)(
+                            functools.partial(
+                                self.start_rows, prefix_vmem, 2 * pair, 2, self.PREFIX
+                            )
+                        )
+                if aux is not None and aux is not False:
+
+                    @pl.when(aux)
+                    def aux_rows():
+                        rows = pl.ds(4 * core, 4)
+                        aux_vmem[rows] = prefix_vmem[rows]
+                        self.start_rows(prefix_vmem, 4 * core, 4, self.AUX, aux_vmem)
+
+                for pair in pairs:
+                    finish_pair(pair)
+                    normalize(mixed_vmem)
+                    normalized_vmem[2 * pair : 2 * pair + 2] = mixed_vmem[...]
+                    self.start_rows(normalized_vmem, 2 * pair, 2, self.ROWS)
+
+    def gather(
+        self, prefix_vmem, normalized_vmem, *, aux=None, aux_vmem=None, capture=None
+    ):
+        """The finishing step's waits: the sibling's four normalized rows;
+        with ``aux`` (not None) the non-own core's pair's prefix rows and, at
+        an aux capture, the sibling's four aux rows and ``capture()``."""
+        self.wait_rows(normalized_vmem, 4, self.ROWS)
+        if aux is None:
+            return
+        pl.when(jnp.logical_not(self.own))(
+            lambda: self.wait_rows(prefix_vmem, 2, self.PREFIX)
+        )
+        if aux is not False:
+
+            @pl.when(aux)
+            def aux_rows():
+                self.wait_rows(aux_vmem, 4, self.AUX)
+                capture()
+
+    def snapshot_own_row(self, blocks_vmem, prefix_vmem, layer_index):
+        """At a block boundary, the non-own core's snapshot of its own row
+        (q9 reads it; its sibling wrote the pair's). After ``gather``."""
+
+        @pl.when(jnp.logical_not(self.own) & (layer_index % 12 == 0))
+        def snapshot():
+            row = self.rank % 8
+            # The non-own rows: core 1 of chips 0 and 1, core 0 of chips 2, 3.
+            value = prefix_vmem[6:7]
+            for candidate in (1, 3, 4):
+                value = jnp.where(
+                    row == candidate, prefix_vmem[candidate : candidate + 1], value
+                )
+            row_blocks = blocks_vmem.at[row]
+            block_mask = (
+                jax.lax.broadcasted_iota(jnp.int32, row_blocks.shape, 0)
+                == layer_index // 12
+            )
+            row_blocks[...] = jnp.where(
+                block_mask, value.astype(jnp.float32), row_blocks[...]
+            )
+
+    def drain(self, rows_ref, *, aux=None, captured=None):
+        """The finishing step's sends (and ``captured()``, the aux copy's
+        wait, at an aux capture), before their sources are written again:
+        q9 (the pair's prefix rows) and the MoE input gather. ``rows_ref``:
+        any [>= 4, hidden] BF16 ref (wait sizes)."""
+        self.wait_rows(rows_ref, 4, self.ROWS, sends=True)
+        if aux is None:
+            return
+        pl.when(self.own)(lambda: self.wait_rows(rows_ref, 2, self.PREFIX, sends=True))
+        if aux is not False:
+
+            @pl.when(aux)
+            def aux_rows():
+                self.wait_rows(rows_ref, 4, self.AUX, sends=True)
+                captured()
 
 
 def moe(
