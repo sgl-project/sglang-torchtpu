@@ -122,6 +122,8 @@ from sglang_tpu.hooks.twolevel_allreduce import (
 )
 from sglang_tpu.kv_pool_host import register_unified_hicache_strategy
 from sglang_tpu.models.deepseek_v41.hooks import hook_specs as dsv41_hooks
+from sglang_tpu.rust_tree_core import hook_specs as rust_tree_core_hooks
+from sglang_tpu.rust_tree_core import register_rust_tpu_tree_cores
 
 logger = logging.getLogger(__name__)
 
@@ -515,6 +517,9 @@ HOOKS.extend(fused_ep_live_rows_hooks())
 HOOKS.extend(config_probe_cache_hooks())
 # After dsv4_hooks: the V4.1 pool hooks must be the outer wrapper.
 HOOKS.extend(dsv41_hooks())
+# DSV4.1 Rust TreeCore on the host (pass-through unless
+# SGLANG_TPU_DSV41_RUST_TREE_CORE).
+HOOKS.extend(rust_tree_core_hooks())
 
 _registered = False
 
@@ -548,6 +553,7 @@ def register() -> None:
     add_attention_backend_choices(["flywheel"])
     register_tpu_dsv4_resolution_hooks()
     register_unified_hicache_strategy()
+    register_rust_tpu_tree_cores()
 
     from sglang.srt.plugins.hook_registry import HookRegistry
 

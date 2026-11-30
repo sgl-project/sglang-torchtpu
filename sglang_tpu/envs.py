@@ -506,6 +506,20 @@ class TpuEnvs:
     # every Nth hit and raises if the cached layout differs (debug).
     SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE = EnvBool(False)
     SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY = EnvInt(0)
+    # DSV4.1: the upstream Rust radix TreeCore with its native core on the host
+    # (sglang_tpu/rust_tree_core.py) instead of the Python TreeCore.
+    SGLANG_TPU_DSV41_RUST_TREE_CORE = EnvBool(False)
+    # A prebuilt mem_cache extension file (for the image's Python and torch) to import
+    # as the Rust TreeCore module; TPU images carry no Rust toolchain to build it.
+    SGLANG_TPU_DSV41_RUST_TREE_CORE_EXTENSION = EnvStr(None)
+    # Refuse the prebuilt extension unless its sha256 matches (pin the staged file).
+    # Required whenever _EXTENSION is set: an unpinned extension is refused.
+    SGLANG_TPU_DSV41_RUST_TREE_CORE_EXTENSION_SHA256 = EnvStr(None)
+    # The Rust TreeCore must serve (implies the gate): where it cannot (missing or
+    # mismatched extension, an incompatible cache, or a non-rust backend selection),
+    # startup fails instead of falling back to the Python TreeCore.
+    # For benchmark recipes that measure Rust.
+    SGLANG_TPU_DSV41_RUST_TREE_CORE_REQUIRED = EnvBool(False)
     # DSV4.1 spec device rows: build the verify SWA ring table on the device
     # instead of on the host plus an upload ([B, context / 64] int32).
     SGLANG_TPU_DSV41_DEVICE_RING_TABLE = EnvBool(False)
