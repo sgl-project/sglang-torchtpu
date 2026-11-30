@@ -142,6 +142,11 @@ class K3ProgramAlgo(CustomSpecAlgo):
             return
         server_args.mamba_radix_cache_strategy = "extra_buffer"
         server_args.chunked_prefill_size = server_args.page_size
+        # Every prefill chunk's checkpoint goes into the tree, with no cap on
+        # the states a path keeps: a hit resumes only at a checkpoint (or a
+        # prefix tail anchored on one), and a fork or a rollback resumes at
+        # the chunk boundary it shares, not at the request's last.
+        server_args.hybrid_cache_checkpoints_level = 3
         if colocated:
             # The decode program keeps a request's KDA state in its own slots:
             # no decode step may be tracked into the radix cache (the interval

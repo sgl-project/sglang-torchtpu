@@ -604,6 +604,9 @@ class TestRegisteredAlgorithm(CustomTestCase):
         self.assertEqual(
             (prefill.mamba_track_interval, prefill.chunked_prefill_size), (16384, 16384)
         )
+        # Every chunk's checkpoint kept, no per-path cap.
+        self.assertEqual(prefill.hybrid_cache_checkpoints_level, 3)
+        self.assertFalse(hasattr(args, "hybrid_cache_checkpoints_level"))
         # Colocated (no disaggregation): the radix cache stays, decode never tracked.
         colocated = SimpleNamespace(
             kv_cache_dtype="fp8_e4m3",
@@ -614,6 +617,7 @@ class TestRegisteredAlgorithm(CustomTestCase):
         self.assertFalse(colocated.disable_radix_cache)
         self.assertEqual(colocated.mamba_radix_cache_strategy, "extra_buffer")
         self.assertGreaterEqual(colocated.mamba_track_interval, 1 << 30)
+        self.assertEqual(colocated.hybrid_cache_checkpoints_level, 3)
         self.assertEqual(colocated.mamba_track_interval % 16384, 0)
         self.assertEqual(
             (
