@@ -970,6 +970,9 @@ class TpuEnvs:
     # K512 push steps with at least this many rows per rank take upstream's K32Z
     # 1024-row kernel schedule (push layer_k512.LARGE_SCHEDULE; bit-exact). 0: off.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_LARGE_SCHEDULE_MIN_ROWS = EnvInt(0)
+    # K512 push with the in-op shared expert on its unfused path: run the shared
+    # gate_up while the routing exchange's rows are in flight (bit-exact).
+    SGLANG_TPU_DSV41_FUSED_EP_PUSH_SPLIT_EXCHANGE = EnvBool(False)
     # K512 push only: comma-separated local row buckets (e.g. "16,32,48"). A layer
     # whose t_local is below the largest bucket and not in the set runs the push op
     # on the smallest bucket >= t_local; the extra rows get -inf logits (routed

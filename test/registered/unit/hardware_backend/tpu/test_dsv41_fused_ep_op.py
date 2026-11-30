@@ -1311,12 +1311,16 @@ def test_push_options_k512_from_envs_k32z_unchanged(monkeypatch):
         "wide_pair_kernel": True,
         "decode_combine": True,
         "large_schedule_min_rows": 0,
+        "split_exchange": False,
     }
     assert k512["dispatch_ahead"] == 25
     monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DISPATCH_AHEAD", "48")
     monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAIR_KERNEL", "0")
     k512 = fe.push_options(fe.EXPERT_FORMAT_K512, 48)
     assert k512["dispatch_ahead"] == 48 and k512["pair_kernel"] is False
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_SPLIT_EXCHANGE", "1")
+    assert fe.push_options(fe.EXPERT_FORMAT_K512, 48)["split_exchange"] is True
+    assert "split_exchange" not in fe.push_options(fe.EXPERT_FORMAT_K32Z, 48)
 
 
 def _pad_key(fmt, dispatch, bound=0):

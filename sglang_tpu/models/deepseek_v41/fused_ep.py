@@ -194,6 +194,7 @@ PUSH_ENV_OPTIONS = (
     "wide_pair_kernel",
     "decode_combine",
     "large_schedule_min_rows",
+    "split_exchange",
 )
 
 
