@@ -894,7 +894,7 @@ class IndexSelect:
             for step in range(self.page_slots - 1):
                 pl_when(step < total)(lambda step=step: self._page_copy(step))
 
-    def score(self, query, w_t_ref, query_rows=None, pages_started=False):
+    def score(self, query, w_t_ref, query_rows=None, pages_started=False, during=None):
         """``query(row)``: the row's fp8 ``[32, 128]`` index query heads
         (``row`` traced or not); ``query_rows(first)``: the ``S`` rows of the
         sequence starting at row ``first`` as one ``[S * 32, 128]`` block
@@ -902,7 +902,9 @@ class IndexSelect:
         head weights (column ``b``: row ``b``); after ``in_flight``. A
         sequence's rows share its pages: each page is copied and scored once
         for all of them (one ``[S * 32, 128] x [128, 128]`` product a subpage).
-        ``pages_started``: ``start_pages`` already ran."""
+        ``pages_started``: ``start_pages`` already ran. ``during`` ``(k,
+        fn)``: ``fn()`` once, at the start of page step ``k`` (after the
+        steps, when there are no more than ``k``)."""
         refs, T, S = self.refs, self.T, self.S
         sequences = self.batch // S
         if query_rows is None:
@@ -919,6 +921,8 @@ class IndexSelect:
         lane_row = jax.lax.broadcasted_iota(jnp.int32, (1, LANES), 1)
 
         def page_step(step, carry):
+            if during is not None:
+                pl_when(step == during[0])(during[1])
             seq, local = refs["page_seq"][step], refs["page_local"][step]
             first_row = seq * S
             slot, stage = step % self.page_slots, step % stages
@@ -1165,6 +1169,8 @@ class IndexSelect:
             return carry
 
         jax.lax.fori_loop(0, total, page_step, 0)
+        if during is not None:
+            pl_when(total <= during[0])(during[1])
         if resident:
             self._keys_out(start=True)
             return

@@ -364,6 +364,16 @@ class KernelConfig:
     # a per-row gather, two transposes and a scatter. The same values
     # (bit-identical).
     dsa_centres_slot_slice: bool = False
+    # Kimi-K3.1 decode, the MLA DCP attention's query gather (sent during the
+    # indexer: queries_sent) in two stages when > 0: each rank sends its query
+    # slot to its lane on the three other hosts, and at this scoring step of
+    # the indexer it forwards its lane's four slots to the host's seven other
+    # lanes (DcpAttention.query_relay). Every slot crosses to each other host
+    # once instead of to each of its eight ranks: the one-shot gather's
+    # cross-host bytes, bound by the middle z cut, outlast the scoring and
+    # slow the selection's first count exchange. The same slots
+    # (bit-identical).
+    dcp_query_relay_step: int = 0
     # MLA DCP combine of unchunked one-group calls with three heads a rank
     # (B1, B4, B8 and the 8-row verifies) in two stages: the chip's two
     # cores (members 2k, 2k + 1) first merge their partials on-chip, each

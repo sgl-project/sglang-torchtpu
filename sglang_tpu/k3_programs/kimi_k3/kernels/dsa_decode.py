@@ -414,6 +414,7 @@ class DecodeIndexer:
         in_exchange=None,
         keys_ready=None,
         during_gather=None,
+        during_score=None,
     ) -> mla_dcp.DcpSelection:
         """``hidden`` [B, hidden] and ``query_latent`` [B, 1536] (normalized,
         BF16) values; ``cache`` the layer's ``mla_dcp.DcpCache``.
@@ -426,7 +427,8 @@ class DecodeIndexer:
         ``during_gather`` (KernelConfig.dsa_gather_overlap): runs while the
         index query gather is in flight, after the early plan's page copies
         and before the head gates (e.g. the MLA projections the indexer does
-        not read)."""
+        not read). ``during_score`` ``(k, fn)``: ``fn()`` once, at scoring
+        step ``k`` (``IndexSelect.score``'s ``during``)."""
         with dsa_dcp._scope("d_indexer"):
             return self._selection(
                 cache,
@@ -438,6 +440,7 @@ class DecodeIndexer:
                 in_exchange,
                 keys_ready,
                 during_gather,
+                during_score,
             )
 
     def _selection(
@@ -451,6 +454,7 @@ class DecodeIndexer:
         in_exchange=None,
         keys_ready=None,
         during_gather=None,
+        during_score=None,
     ) -> mla_dcp.DcpSelection:
         s, batch = self.scoped, hidden.shape[0]
         group = cache.group
@@ -569,6 +573,7 @@ class DecodeIndexer:
             s["w_t"],
             lambda first: s["q8"][pl.ds(first, S)].reshape(S * HEADS, DIM),
             pages_started=early,
+            during=during_score,
         )
         span_rows = s["attend_keys"].shape[2]
         steps = self.keys.shape[1] // span_rows

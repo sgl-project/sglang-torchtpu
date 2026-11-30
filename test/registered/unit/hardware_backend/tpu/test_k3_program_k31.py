@@ -6572,6 +6572,127 @@ print("OK")
 
 
 @kernel_test
+class TestQueryRelay(CustomTestCase):
+    """``KernelConfig.dcp_query_relay_step`` (``DcpAttention.query_relay``):
+    the MLA DCP query gather in two stages -- each rank's slot to its lane on
+    the three other hosts, then each lane's four slots to the host's seven
+    other lanes -- in Pallas interpret mode on 32 host devices (race
+    detection on, DMAs on wait and eagerly), both buffer parities in turn.
+    After ``_wait_gather`` every rank holds every member's slot, as the
+    one-shot gather leaves them; the other slots start poisoned; no DMA
+    semaphore is left nonzero."""
+
+    SCRIPT = r"""
+import os, sys
+os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=32"
+os.environ["JAX_PLATFORMS"] = "cpu"
+from sglang_tpu.k3_programs.kimi_k3 import config as kc
+kc.install(kc.KernelConfig(dcp_query_relay_step=int(sys.argv[2])))
+from types import SimpleNamespace
+import numpy as np, jax, jax.numpy as jnp
+from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import Mesh, PartitionSpec as P
+from sglang_tpu.k3_programs.common import collectives32
+from sglang_tpu.k3_programs.kimi_k3.kernels import mla_dcp
+
+MODE = sys.argv[1]
+G, B, HEADS = 32, 8, 3
+SLOTS = mla_dcp.packet_layout(B, HEADS)[0]
+ROWS = SLOTS * B
+mesh = Mesh(np.asarray(jax.devices()), ("tp",))
+
+
+def attention(gathered, semaphores, rank):
+    a = object.__new__(mla_dcp.DcpAttention)
+    a.ws = SimpleNamespace(gathered=gathered, gather_semaphores=semaphores)
+    a.group, a.member, a.base, a.batch, a.heads = G, rank % G, rank - rank % G, B, HEADS
+    a.slots, a.groups = mla_dcp.packet_layout(B, HEADS)
+    a.skip, a.trace = set(), ""
+    return a
+
+
+def pattern(member, parity):
+    rows = jax.lax.broadcasted_iota(jnp.int32, (ROWS, mla_dcp.LANES), 0)
+    lanes = jax.lax.broadcasted_iota(jnp.int32, (ROWS, mla_dcp.LANES), 1)
+    return ((member * 37 + rows * 11 + lanes * 3 + parity * 101) % 251).astype(jnp.uint8)
+
+
+def kernel(out_ref, gathered, semaphores):
+    rank = jax.lax.axis_index("tp")
+    a = attention(gathered, semaphores, rank)
+    assert a.query_relay() == (int(sys.argv[2]) > 0)
+    gathered[...] = jnp.full(gathered.shape, 255, jnp.uint8)
+    for parity in (0, 1):
+        gathered[parity, a.member] = pattern(a.member, parity)
+    collectives32.barrier()  # every slot poisoned and packed before any copy lands
+    for parity in (0, 1):
+        a.start_query_sends(parity)
+        if a.query_relay():
+            a.relay_queries(parity)
+        a._wait_gather(parity, 0)
+        out_ref[parity] = gathered[parity]
+
+
+def body():
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((2, G, ROWS, mla_dcp.LANES), jnp.uint8),
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        scratch_shapes=[pltpu.VMEM((2, G, ROWS, mla_dcp.LANES), jnp.uint8),
+                        pltpu.SemaphoreType.DMA((2, 2, mla_dcp.MAX_GROUPS))],
+        compiler_params=pltpu.CompilerParams(has_side_effects=True, collective_id=7),
+        interpret=pltpu.InterpretParams(detect_races=True, dma_execution_mode=MODE),
+    )()[None]
+
+
+f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=(), out_specs=P("tp"), check_vma=False))
+out = np.asarray(f())
+assert not ipc.races.races_found, "race"
+member = np.arange(G)[:, None, None]
+rows = np.arange(ROWS)[None, :, None]
+lanes = np.arange(mla_dcp.LANES)[None, None, :]
+for parity in (0, 1):
+    want = ((member * 37 + rows * 11 + lanes * 3 + parity * 101) % 251).astype(np.uint8)
+    for r in range(32):
+        assert np.array_equal(out[r, parity], want), (MODE, r, parity)
+print(f"query gather ({MODE}, relay step {sys.argv[2]}): every slot on every rank")
+print("OK")
+"""
+
+    def _run(self, mode, step):
+        import os
+        import subprocess
+        import sys
+
+        from jax.experimental.pallas import tpu as pltpu
+
+        if not hasattr(pltpu, "InterpretParams"):
+            self.skipTest("Pallas TPU interpret mode unavailable")
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), NPROC="128")
+        result = subprocess.run(
+            [sys.executable, "-c", self.SCRIPT, mode, str(step)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=1500,
+        )
+        output = result.stdout[-2000:] + result.stderr[-3000:]
+        self.assertIn("OK", result.stdout, output)
+        self.assertNotIn("non-zero count", result.stdout + result.stderr, output)
+
+    def test_relay_on_wait(self):
+        self._run("on_wait", 8)
+
+    def test_relay_eager(self):
+        self._run("eager", 8)
+
+    def test_one_shot_reference(self):
+        self._run("on_wait", 0)
+
+
+@kernel_test
 class TestLatentDownPrefetch(CustomTestCase):
     """``KernelConfig.decode_latent_down_prefetch``: the decode MoE
     (``decode_megakernel.moe``) at 8 rows with the presorted router, the
