@@ -37,6 +37,9 @@ from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.candidates import (
 from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import (
     fp8_paged_mqa_logits,
 )
+from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.dense_logits_v2 import (
+    fp8_paged_mqa_logits as score_visible_tiles,
+)
 from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.sparse_logits import (
     candidate_windows,
     fp8_gathered_mqa_logits,
@@ -695,9 +698,11 @@ def _select_fp8_indexer_jax(
     # Trailing padding rows belong to the last request, as in safe_requests.
     query_offsets = jnp.minimum(query_start_loc.astype(jnp.int32), tokens)
     query_offsets = query_offsets.at[-1].set(tokens)
-    if padded > tokens:
-        # Tile padding rows own request 0, after its rows once sorted.
-        query_offsets = query_offsets.at[1:].add(padded - tokens)
+    # Serial padding rows own request 0 after sorting; fixed pipeline tiles
+    # use the original request boundaries even when serial tiling needs padding.
+    serial_offsets = (
+        query_offsets.at[1:].add(padded - tokens) if padded > tokens else query_offsets
+    )
     stream_select = (
         unordered
         and not sparse_logits
@@ -716,28 +721,55 @@ def _select_fp8_indexer_jax(
         # Attention re-sorts the records; skip ID tie-breaks and output sorting.
         unordered=unordered,
     )
-    # TorchTPU traces on CPU with target TPU metadata. A publishing source
-    # can rank keys and candidate blocks in the same SparseCore pass.
-    export_source = (
-        publish_rows
-        and unordered
-        and candidates.shape[1] == 2048
-        and block_size == 8
-        and topk == 512
-        and padded == tokens
-    )
+    # The fixed row tiles have their own stride. Serial padding does not
+    # disqualify a batch (e.g. 288 verify rows at a 1M serving width).
+    dense_route = unordered and not sparse_logits and topk <= width
     chunk_rows = prefill_chunk_rows or indexer_query_rows(
-        tokens, query_tile, cpu_export=export_source
+        tokens, query_tile, cpu_export=dense_route
     )
-    # Decode top-k scans only the blocks that can hold a winner. Publishing
-    # layers rank the same SparseCore block maxima for their candidates.
-    select_block = block_size if publish_rows else _BLOCK_TOPK_BLOCK
-    block_select = (
-        (stream_select or (export_source and chunk_rows <= rows))
+    # A 1024-row extend is not a multiple of the six-query decode tile.
+    # Reuse its existing bounded score-row stride when it divides the batch.
+    if dense_route and chunk_rows > rows and tokens % rows == 0:
+        chunk_rows = rows
+    maxima_block = block_size if publish_rows else _BLOCK_TOPK_BLOCK
+    publish = candidates.shape[1] if publish_rows else 0
+    select_block = None
+    resident = False
+    if (
+        dense_route
         and prefill_chunk_rows is None
-        and chunk_rows is not None
-        and block_topk.is_supported(chunk_rows, capacity, topk, select_block)
-    )
+        and chunk_rows <= rows
+        and tokens % chunk_rows == 0
+    ):
+        resident = block_topk.is_supported(
+            chunk_rows,
+            capacity,
+            topk,
+            maxima_block,
+            publish=publish,
+            resident_only=True,
+        )
+        if resident:
+            select_block = maxima_block
+        else:
+            # Wide publishers rank tokens from folded maxima but publish IDs
+            # at their original eight-key granularity.
+            for size in (
+                (maxima_block, 2 * maxima_block) if publish else (maxima_block,)
+            ):
+                if block_topk.is_supported(
+                    chunk_rows,
+                    capacity,
+                    topk,
+                    size,
+                    given_maxima=True,
+                    maxima_block=maxima_block,
+                    publish_maxima=publish,
+                    publish=publish,
+                ):
+                    select_block = size
+                    break
+    block_select = select_block is not None
     pool = banks[0] if len(banks) == 1 else banks
 
     def score(start, rows, inputs, *, pipelined, group=None):
@@ -750,16 +782,20 @@ def _select_fp8_indexer_jax(
         )
         # Pipelined tiles inline inside the outer model jit so scheduling
         # metadata reaches the Pallas call instead of the inner jit boundary.
-        scorer = fp8_paged_mqa_logits.__wrapped__ if pipelined else fp8_paged_mqa_logits
+        # Only the length-masked block selector can consume unwritten score
+        # tails. Serial and streaming fallbacks retain fully initialized scores.
+        use_v2 = pipelined and block_select
+        scorer = score_visible_tiles if use_v2 else fp8_paged_mqa_logits
+        if pipelined:
+            scorer = scorer.__wrapped__
+        offsets = query_offsets if pipelined else serial_offsets
         scores = scorer(
             queries,
             pool,
             row_weights.astype(jnp.float32),
             row_lengths,
             pages,
-            query_start_loc=(
-                query_offsets if shared else jnp.clip(query_offsets - start, 0, rows)
-            ),
+            query_start_loc=(offsets if shared else jnp.clip(offsets - start, 0, rows)),
             max_model_len=(
                 capacity if stream_select or (block_select and pipelined) else width
             ),
@@ -769,6 +805,16 @@ def _select_fp8_indexer_jax(
             query_start=start if shared else 0,
             query_count=rows,
             reuse_keys=prefill_chunk_rows is not None and capacity == key_tile,
+            **(
+                dict(
+                    # Resident rows reduce the final partial block from scores.
+                    # Publishers force it to win; other layers need its exact maximum.
+                    visible_only=bool(publish) or not resident,
+                    block_maxima=0 if resident else maxima_block,
+                )
+                if use_v2
+                else {}
+            ),
         )
         if group is None:
             return scores
@@ -821,7 +867,8 @@ def _select_fp8_indexer_jax(
         not (stream_select or block_select)
         or chunk_rows is None
         or chunk_rows > rows
-        or padded != tokens
+        or tokens % chunk_rows
+        or (padded != tokens and not block_select)
     ):
         return select_serial()
 
@@ -830,13 +877,16 @@ def _select_fp8_indexer_jax(
             inputs[2], tile * chunk_rows, chunk_rows
         )
         if block_select:
-            # One SparseCore pass ranks the block maxima for both outputs.
+            scores, maxima = (scores, None) if resident else scores
             return block_topk.block_topk(
                 scores,
                 row_lengths,
                 k=topk,
                 block_size=select_block,
-                publish=candidates.shape[1] if publish_rows else 0,
+                publish=publish,
+                maxima=maxima,
+                maxima_block=maxima_block,
+                publish_maxima=bool(publish) and not resident,
                 scheduling_group_id=group,
             )
         selected = select_topk(
@@ -868,11 +918,11 @@ def _select_fp8_indexer_jax(
             output = (output, jnp.full(candidates.shape, -1, jnp.int32))
         pipeline = (
             pipeline_score_topk_bounded
-            if prefill_chunk_rows is not None or publish_rows
+            if prefill_chunk_rows is not None or publish_rows or padded != tokens
             else pipeline_score_topk_unrolled
         )
         selected = pipeline(
-            padded // chunk_rows,
+            tokens // chunk_rows,
             lambda tile: tile * chunk_rows,
             lambda start, group: score(
                 start, chunk_rows, inputs, pipelined=True, group=group
@@ -896,7 +946,7 @@ def _select_fp8_indexer_jax(
     # runtime branch. Derived boundaries fall back to the sorting serial path.
     if not derived_offsets:
         return select_pipelined()
-    grouped = jnp.all(inputs[-1][1:] >= inputs[-1][:-1])
+    grouped = jnp.all(safe_requests[1:] >= safe_requests[:-1])
     return jax.lax.cond(grouped, select_pipelined, select_serial)
 
 

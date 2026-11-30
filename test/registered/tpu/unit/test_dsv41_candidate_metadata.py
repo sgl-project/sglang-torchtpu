@@ -172,6 +172,18 @@ def test_publication_ascends(rows, width, count):
         assert np.all(row[live.size :] == -1) and np.all(np.diff(live) > 0)
 
 
+def test_visible_block_scores_ignore_unwritten_maxima():
+    from sglang_tpu.kernels.deepseek_v41.index_selection.publication import (
+        visible_block_scores,
+    )
+
+    maxima = jnp.array([[jnp.nan, jnp.nan], [1.0, jnp.nan], [2.0, 3.0]])
+    lengths = jnp.array([0, BLOCK, BLOCK + 1], jnp.int32)
+    actual = visible_block_scores(maxima, lengths, block_size=BLOCK)
+    expected = [[-np.inf, -np.inf], [np.inf, -np.inf], [2.0, np.inf]]
+    np.testing.assert_array_equal(np.asarray(actual), expected)
+
+
 def _export_prepared_candidates():
     """Trace the registered TorchTPU op's JAX function on its CPU backend."""
     from jax import export
