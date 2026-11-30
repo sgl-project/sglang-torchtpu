@@ -1395,7 +1395,7 @@ class RaidenKVManager(
         while stop is None or not stop.is_set():
             if sweeps and self._has_waiting_chunk_pulls():
                 active_limit = time.monotonic() + min(
-                    self._listener_sweep_interval_s, 0.02
+                    self._listener_sweep_interval_s, 0.002
                 )
                 if next_sweep > active_limit:
                     next_sweep = active_limit
@@ -1419,10 +1419,13 @@ class RaidenKVManager(
                 interval = self._listener_sweep_interval_s
                 waiting_chunks = self._has_waiting_chunk_pulls()
                 effective_interval = (
-                    min(interval, 0.02) if waiting_chunks else interval
+                    min(interval, 0.002) if waiting_chunks else interval
                 )
                 next_sweep = now + effective_interval
-                if now - self._last_scheduler_drain < effective_interval:
+                if (
+                    not waiting_chunks
+                    and now - self._last_scheduler_drain < effective_interval
+                ):
                     continue
                 try:
                     self._sweep_pulls()

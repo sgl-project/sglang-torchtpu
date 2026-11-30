@@ -231,6 +231,7 @@ class _HostStagedAdmissionStats:
     storage: Optional[Any] = None
     uses_swa_tail: Optional[bool] = None
     last_window_tails: Optional[Tuple[int, Dict[str, int]]] = None
+    running_reserved_tokens: Optional[int] = None
 
 
 def _bootstrap_addr(req: Req) -> str:
@@ -3269,6 +3270,29 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             stats.retracted_tokens = (full_tokens, window_tokens)
         return full_tokens, window_tokens
 
+    @staticmethod
+    def _remaining_decode_page_tokens(req: Req, reserve: int, page_size: int) -> int:
+        sampling_params = getattr(req, "sampling_params", None)
+        max_new = getattr(sampling_params, "max_new_tokens", None)
+        output_ids = getattr(req, "output_ids", None)
+        generated = len(output_ids) if output_ids is not None else 0
+        if isinstance(max_new, int) and max_new >= 0:
+            cap = min(max_new, CLIP_MAX_NEW_TOKEN)
+            # Keep +1 token margin for 1-step overlap output_ids lag.
+            rem = max(1, cap - generated + 1)
+            steps = min(reserve, rem)
+        else:
+            steps = reserve
+        if page_size <= 1:
+            return steps
+        origin_input_ids = getattr(req, "origin_input_ids", None)
+        if origin_input_ids is None:
+            return steps
+        cur_len = max(len(origin_input_ids) + generated, 1)
+        return ceil_align(cur_len + steps, page_size) - ceil_align(
+            cur_len, page_size
+        )
+
     def _active_reserved_tokens(
         self, n_active: Optional[int] = None, extra_reserved_reqs: int = 0
     ) -> int:
@@ -3279,23 +3303,27 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             n_active = self._active_req_count(extra_reserved_reqs)
         if n_active <= 0:
             return 0
-        running_reqs = getattr(getattr(self.scheduler, "running_batch", None), "reqs", ())
+        running_reqs = getattr(
+            getattr(self.scheduler, "running_batch", None), "reqs", ()
+        )
         if not running_reqs or n_active < len(running_reqs):
             return reserve * n_active
-        total = reserve * (n_active - len(running_reqs))
-        for req in running_reqs:
-            sampling_params = getattr(req, "sampling_params", None)
-            max_new = getattr(sampling_params, "max_new_tokens", None)
-            if isinstance(max_new, int) and max_new >= 0:
-                cap = min(max_new, CLIP_MAX_NEW_TOKEN)
-                output_ids = getattr(req, "output_ids", None)
-                generated = len(output_ids) if output_ids is not None else 0
-                # Keep +1 token margin for 1-step overlap output_ids lag.
-                rem = max(1, cap - generated + 1)
-                total += min(reserve, rem)
-            else:
-                total += reserve
-        return total
+        stats = getattr(self, "_host_staged_admission_stats", None)
+        running_reserved = (
+            stats.running_reserved_tokens if stats is not None else None
+        )
+        if running_reserved is None:
+            raw_page_size = getattr(
+                getattr(self, "token_to_kv_pool_allocator", None), "page_size", 1
+            )
+            page_size = raw_page_size if isinstance(raw_page_size, int) else 1
+            running_reserved = sum(
+                self._remaining_decode_page_tokens(req, reserve, page_size)
+                for req in running_reqs
+            )
+            if stats is not None:
+                stats.running_reserved_tokens = running_reserved
+        return running_reserved + reserve * (n_active - len(running_reqs))
 
     def _window_aware_allocatable_token_budgets(
         self,
