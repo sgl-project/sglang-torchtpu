@@ -307,9 +307,10 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
         # right after the issue): half the walks
         pairs = c.ex_issue_pairs and nslot >= 4
         pdepth = nslot - 2 if pairs else depth
-        # ex_pair 2 / 3: the few-row loop keeps one bucket (split_rows), so pair arms add no code
-        few_one_arm = c.ex_pair >= 2 and kind == "fp4" and bool(c.split_rows)
-        if few_one_arm and c.split_rows not in compact_buckets(c):
+        # ex_pair 2 / 3: the few-row (or unsplit) loop keeps one compact bucket, so pair
+        # arms add little code
+        few_one_arm = c.ex_pair >= 2 and kind == "fp4" and c.compact_rows > 0
+        if few_one_arm and c.split_rows and c.split_rows not in compact_buckets(c):
             raise ValueError(
                 f"ex_pair={c.ex_pair}: split_rows {c.split_rows} is not a compact bucket"
             )
@@ -650,6 +651,13 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                     arms[-1] = (None, arms[-1][1])
                 if part == "few" and few_one_arm:
                     arms = [(None, functools.partial(compact_expert, c.split_rows))]
+                elif part is None and few_one_arm:
+                    # one compact bucket (the largest) before the busy arms
+                    arms = [a for a in arms if a[0] is None or a[0] >= buckets[-1]]
+                    arms[0] = (
+                        arms[0][0],
+                        functools.partial(compact_expert, buckets[-1]),
+                    )
                 elif part == "few":
                     arms = [
                         a for a in arms if a[0] is not None and a[0] <= c.split_rows
@@ -698,6 +706,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
             bs = compact_buckets(c)
             if part == "few" and few_one_arm:
                 return [c.split_rows]
+            if part is None and few_one_arm:
+                return [bs[-1]]
             if part == "few":
                 return [b for b in bs if b <= c.split_rows]
             if part == "many":

@@ -541,9 +541,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             yemit(yp, first, n_valid)
 
     split_w = c.ex_opt
-    # ex_pair 2 / 3: the few-row loop keeps one bucket (split_rows), so pair arms add no code
-    few_one_arm = c.ex_pair >= 2 and kind == "fp4" and bool(c.split_rows)
-    if few_one_arm and c.split_rows not in compact_buckets(c):
+    # ex_pair 2 / 3: the few-row (or unsplit) loop keeps one compact bucket, so pair arms
+    # add little code
+    few_one_arm = c.ex_pair >= 2 and kind == "fp4" and c.compact_rows > 0
+    if few_one_arm and c.split_rows and c.split_rows not in compact_buckets(c):
         raise ValueError(
             f"ex_pair={c.ex_pair}: split_rows {c.split_rows} is not a compact bucket"
         )
@@ -983,6 +984,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 arms[-1] = (None, arms[-1][1])
             if part == "few" and few_one_arm:
                 arms = [(None, functools.partial(compact, c.split_rows))]
+            elif part is None and few_one_arm:
+                # one compact bucket (the largest) before the busy path
+                arms = [a for a in arms if a[0] is None or a[0] >= buckets[-1]]
+                arms[0] = (arms[0][0], functools.partial(compact, buckets[-1]))
             elif part == "few":
                 arms = [a for a in arms if a[0] is not None and a[0] <= c.split_rows]
                 arms[-1] = (None, arms[-1][1])
@@ -1033,6 +1038,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         bs = compact_buckets(c)
         if part == "few" and few_one_arm:
             return [c.split_rows]
+        if part is None and few_one_arm:
+            return [bs[-1]]
         if part == "few":
             return [b for b in bs if b <= c.split_rows]
         if part == "many":
