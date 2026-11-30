@@ -757,7 +757,8 @@ class TestPrefillContextParallelValidation(CustomTestCase):
 
     def test_resolves_the_cp_backend_and_turns_off_sparse_core_gathers(self):
         """On the current libtpu the context-parallel forward returns wrong tokens
-        or halts with SparseCore gathers; a user's own libtpu flag value stays."""
+        or halts with the XLA SparseCore offloads; a user's own libtpu flag value
+        stays. The fused MoE's SparseCore gather stays on."""
         user_flag = "--xla_tpu_offload_gather_to_sparsecore=true"
         env = {
             "SGLANG_TPU_REQ_TO_TOKEN_ON_HOST": "0",
@@ -771,7 +772,7 @@ class TestPrefillContextParallelValidation(CustomTestCase):
             )
             self.assertEqual(self._resolved(args, "sampling_backend"), "pytorch")
             self.assertTrue(envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.get())
-            self.assertFalse(tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.get())
+            self.assertTrue(tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.get())
             libtpu_args = os.environ["LIBTPU_INIT_ARGS"].split()
         self.assertIn(user_flag, libtpu_args)
         self.assertNotIn("--xla_tpu_offload_gather_to_sparsecore=false", libtpu_args)

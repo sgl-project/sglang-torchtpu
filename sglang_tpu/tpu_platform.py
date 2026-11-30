@@ -326,10 +326,6 @@ def _validate_prefill_context_parallel(server_args: ServerArgs) -> None:
         )
     # The layout and the KV slot table are built from the host req_to_token.
     _pin_req_to_token_on_host("prefill context parallelism")
-    # TODO(yinlin09): drop once libtpu is fixed. Next to the per-layer K/V
-    # all-gathers, the fused MoE's SparseCore gather gives wrong tokens (seen on
-    # libtpu 0.0.47; this forward's SparseCore regressions start with 0.0.46).
-    _pin_fused_moe_tensorcore_gather("prefill context parallelism")
     if TpuSRTPlatform.pcp_ring_enabled():
         _validate_prefill_context_parallel_ring(server_args, architectures)
 
@@ -411,21 +407,6 @@ def _pin_req_to_token_on_host(reason: str) -> None:
             f"{reason} requires host-resident req_to_token."
         )
     envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.set(True)
-
-
-def _pin_fused_moe_tensorcore_gather(reason: str) -> None:
-    """Force SGLANG_TPU_FUSED_MOE_SC_GATHER off, warning if it was turned on."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    if (
-        tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.is_set()
-        and tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.get()
-    ):
-        logger.warning(
-            "Overriding SGLANG_TPU_FUSED_MOE_SC_GATHER=1 -> 0: "
-            f"{reason} gathers the fused-MoE rows on the TensorCore."
-        )
-    tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.set(False)
 
 
 def _pin_moe_gather_permute_for_static_fp8(parts: frozenset[str]) -> None:
