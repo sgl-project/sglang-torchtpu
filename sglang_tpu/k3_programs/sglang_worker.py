@@ -50,6 +50,7 @@ from sglang_tpu.k3_programs.sglang_algorithm import WIDTH
 from sglang_tpu.k3_programs.sglang_algorithm import K3ProgramAlgo as K3ProgramAlgo
 from sglang_tpu.k3_programs.sglang_algorithm import K3ProgramInput
 from sglang_tpu.k3_programs.sglang_algorithm import register as register
+from sglang_tpu.k3_programs.sglang_tails import _page_digests
 
 logger = logging.getLogger(__name__)
 
@@ -454,6 +455,13 @@ class PrefillSteps:
         self._prompts = _Prompts()
         self.stats = collections.Counter()
         self.clock = StepClock("prefill", every=200)
+        from sglang_tpu.envs import envs as tpu_envs
+
+        # SGLANG_TPU_K3_PROGRAM_OPT_TAIL_DIGESTS_ONCE / _OPT_SPLIT_STEP_NO_WAIT.
+        self.digests_once = tpu_envs.SGLANG_TPU_K3_PROGRAM_OPT_TAIL_DIGESTS_ONCE.get()
+        self.split_no_wait = tpu_envs.SGLANG_TPU_K3_PROGRAM_OPT_SPLIT_STEP_NO_WAIT.get()
+        if self.split_no_wait and hasattr(program, "idle_tokens_on_host"):
+            program.idle_tokens_on_host = True
         # Colocated: shared with the decode steps (DecodeSteps.first_tokens).
         self.first_tokens: dict[str, int] | None = None
 
@@ -509,9 +517,19 @@ class PrefillSteps:
             computed, end = int(prefix), int(prefix) + int(extend)
             columns = []
             hit_tail = None
+            digests = None
+            if (
+                self.digests_once
+                and tails is not None
+                and req.rid not in self._live
+                and end == len(prompt)
+                and end // align * align > end // page * page
+            ):
+                # The lookup's digest and the new tail's record, in one pass.
+                digests = _page_digests(prompt, page, end // page * page)
             if tails is not None and req.rid not in self._live:
                 limit = min(end - 1, len(prompt) - 1) // align * align
-                hit = tails.lookup(prompt, computed, limit)
+                hit = tails.lookup(prompt, computed, limit, digests=digests)
                 if hit is not None:
                     tail, tail_end = hit
                     hit_tail = tail
@@ -526,7 +544,7 @@ class PrefillSteps:
             if tails is not None and end == len(prompt):
                 tail_end = end // align * align
                 if tail_end > end // page * page and tail_end > computed:
-                    tail = tails.record(prompt, tail_end, own=hit_tail)
+                    tail = tails.record(prompt, tail_end, own=hit_tail, digests=digests)
                     if tail is not None:
                         cut = (tail_end, tail)
             if cut is None:
@@ -567,9 +585,14 @@ class PrefillSteps:
             src, dst = zip(*hit_copies)
             self.kv_pool.copy_blocks(src, dst)
         tokens = self.program.step(StepInput(first_rows, finished)).tokens
+        more = None
+        if split_rows and self.split_no_wait:
+            # Queued before the cut step's tokens are read back.
+            more = self.program.step(StepInput(split_rows)).tokens
         first = np.asarray(tokens[: len(reqs)].cpu(), dtype=np.int64)[:, 0]
         if split_rows:
-            more = self.program.step(StepInput(split_rows)).tokens
+            if more is None:
+                more = self.program.step(StepInput(split_rows)).tokens
             more = np.asarray(more[: len(split_rows)].cpu(), dtype=np.int64)[:, 0]
             for row, i in enumerate(split_index):
                 first[i] = more[row]

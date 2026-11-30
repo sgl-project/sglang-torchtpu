@@ -95,13 +95,21 @@ class TailIndex:
         self._pinned = collections.Counter()
 
     def lookup(
-        self, prompt: np.ndarray, hit: int, limit: int
+        self,
+        prompt: np.ndarray,
+        hit: int,
+        limit: int,
+        digests: dict[int, bytes] | None = None,
     ) -> tuple[int, int] | None:
         """The tail extending a page-aligned radix ``hit`` of ``prompt`` the
-        furthest, ending at most at ``limit``: ``(tail, end)`` or None."""
+        furthest, ending at most at ``limit``: ``(tail, end)`` or None.
+        ``digests``: ``prompt``'s :func:`_page_digests`, if already taken."""
         if hit % self.page or limit <= hit:
             return None
-        bucket = self._by_key.get((_digest(prompt[:hit]), hit))
+        digest = None if digests is None else digests.get(hit)
+        if digest is None:
+            digest = _digest(prompt[:hit])
+        bucket = self._by_key.get((digest, hit))
         best = None
         for t in bucket or ():
             tail = self._tails[t]
@@ -115,7 +123,11 @@ class TailIndex:
         return best
 
     def record(
-        self, prompt: np.ndarray, end: int, own: int | None = None
+        self,
+        prompt: np.ndarray,
+        end: int,
+        own: int | None = None,
+        digests: dict[int, bytes] | None = None,
     ) -> int | None:
         """A slot for the tail of ``prompt`` ending at ``end`` (a multiple of
         the alignment past its last page boundary), or None when there is
@@ -123,7 +135,9 @@ class TailIndex:
         kept (refreshed). ``own``: the tail this request's lookup hit in the
         same batch, which its new tail may replace (the program reads the hit
         state inside the step, before any checkpoint write, and the tail
-        copies run after it) unless another request of the batch reads it."""
+        copies run after it) unless another request of the batch reads it.
+        ``digests``: ``_page_digests(prompt, page, floor)`` for the tail's
+        ``floor``, if already taken (any other dict is recomputed)."""
         if end % self.align:
             raise ValueError(
                 f"a tail ends on the {self.align}-token alignment, not {end}"
@@ -131,7 +145,12 @@ class TailIndex:
         floor = end // self.page * self.page
         if end == floor:
             return None
-        digests = _page_digests(prompt, self.page, floor)
+        if (
+            digests is None
+            or floor not in digests
+            or len(digests) != floor // self.page + 1
+        ):
+            digests = _page_digests(prompt, self.page, floor)
         key = (digests[floor], floor)
         tokens = np.array(prompt[floor:end], dtype=np.int32)
         for t in self._by_key.get(key, ()):

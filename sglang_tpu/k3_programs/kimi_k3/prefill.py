@@ -1307,6 +1307,10 @@ class KimiPrefiller:
         self._zero_logits: torch.Tensor | None = None
         self._sampler: Any = None
         self._loaded = False
+        # A step that runs no window (every row waits for a later step, as a
+        # prefix tail's cut does) returns its all -1 tokens from the host,
+        # without the first-token op and its read-back.
+        self.idle_tokens_on_host = False
         # With the DSpark speculator: each request's draft ring, computed from
         # the windows' residual streams and written with its KDA state.
         self.ring = None
@@ -1496,6 +1500,12 @@ class KimiPrefiller:
                 )
             )
         self._read_hit_states(rows, hits)
+        if (
+            not work
+            and self.idle_tokens_on_host
+            and len(rows) <= self.config.max_num_seqs
+        ):
+            return StepOutput(torch.full((max(len(rows), 1), 1), -1, dtype=torch.int32))
         logits: dict[int, torch.Tensor] = {}
         by_row = {i: (state, stops) for i, state, _, stops, _ in work}
         for wave in range(max((len(pieces) for _, _, pieces, _, _ in work), default=0)):

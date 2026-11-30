@@ -411,5 +411,201 @@ class TestPrefillTails(CustomTestCase):
         self.assertEqual(len(self.program.inputs), 1)
 
 
+class LoggedTokens:
+    """A step's tokens that log when they are read back to the host."""
+
+    def __init__(self, rows, events):
+        self.rows, self.events = rows, events
+
+    def __getitem__(self, index):
+        return LoggedTokens(self.rows[index], self.events)
+
+    def cpu(self):
+        self.events.append("read")
+        return self.rows
+
+
+class TestTailStepCuts(TestPrefillTails):
+    """SGLANG_TPU_K3_PROGRAM_OPT_TAIL_DIGESTS_ONCE and _OPT_SPLIT_STEP_NO_WAIT:
+    the same program steps, outputs, tails and pools; one prefix hash a
+    prompt, and the rest of a cut prompt queued before the read-back."""
+
+    def _turns(self, **flags):
+        """Turn A (cut and kept), B (continues A's tail, cut and kept), C
+        (continues B's tail past the next page boundary: its radix hit is
+        below its new tail's page): everything the program, the tails and the
+        pools saw, the step order and the prefix hashes taken."""
+        from sglang_tpu.k3_programs import sglang_tails
+
+        self.setUp()  # fresh pools, program and tails
+        with (
+            tpu_envs.SGLANG_TPU_K3_PROGRAM_OPT_TAIL_DIGESTS_ONCE.override(
+                flags.get("digests", False)
+            ),
+            tpu_envs.SGLANG_TPU_K3_PROGRAM_OPT_SPLIT_STEP_NO_WAIT.override(
+                flags.get("no_wait", False)
+            ),
+        ):
+            steps = worker.PrefillSteps(
+                self.program,
+                self.plan,
+                table_width=128,
+                kda_width=self.steps.kda_width,
+                tails=TailIndex(2, PAGE, ALIGN),
+                kv_pool=self.kv,
+                state_pool=self.state,
+            )
+        events, hashed = [], []
+        stub_step = self.program.step
+
+        def step(step_input):
+            events.append("step")
+            return StepOutput(LoggedTokens(stub_step(step_input).tokens, events))
+
+        def counted(fn):
+            def wrapper(tokens, *args):
+                hashed.append(len(tokens) if not args else args[-1])
+                return fn(tokens, *args)
+
+            return wrapper
+
+        prompt_a = np.arange(2 * PAGE + 3000, dtype=np.int32)
+        prompt_b = np.concatenate([prompt_a, np.arange(4000, dtype=np.int32) + 500_000])
+        prompt_c = np.concatenate([prompt_b, np.arange(4000, dtype=np.int32) + 700_000])
+        a = self._req("a", prompt_a, pool_idx=1, slot=1, pages=(1, 2, 3))
+        b = self._req("b", prompt_b, pool_idx=2, slot=2, pages=(1, 2, 5))
+        c = self._req("c", prompt_c, pool_idx=3, slot=3, pages=(1, 2, 6, 7))
+        for pool in self.kv.raw_pools():
+            pool[3].fill_(9.0)
+        outputs = []
+        with (
+            mock.patch.object(self.program, "step", step),
+            mock.patch.object(worker, "_page_digests", counted(worker._page_digests)),
+            mock.patch.object(
+                sglang_tails, "_page_digests", counted(sglang_tails._page_digests)
+            ),
+            mock.patch.object(sglang_tails, "_digest", counted(sglang_tails._digest)),
+        ):
+            outputs.append(steps.step([a], [2 * PAGE], [3000], self._starts()))
+            outputs.append(
+                steps.step([b], [2 * PAGE], [len(prompt_b) - 2 * PAGE], self._starts())
+            )
+            outputs.append(
+                steps.step([c], [2 * PAGE], [len(prompt_c) - 2 * PAGE], self._starts())
+            )
+        inputs = [
+            (
+                sorted(step_input.finished),
+                [
+                    (
+                        r.req_id,
+                        r.computed,
+                        r.scheduled,
+                        [t.tolist() for t in r.block_tables],
+                    )
+                    for r in step_input.requests
+                ],
+            )
+            for step_input in self.program.inputs
+        ]
+        tails = steps.tails
+        kept = [
+            None if t is None else (t.floor, t.end, t.tokens.tolist(), t.key)
+            for t in tails._tails
+        ]
+        pools = [float(pool.float().sum()) for pool in self.kv.raw_pools()]
+        pools += [float(pool.float().sum()) for pool in self.state.host_pools()]
+        summary = (
+            [o.tolist() for o in outputs],
+            inputs,
+            dict(steps.stats),
+            kept,
+            list(tails._lru),
+            pools,
+        )
+        return summary, events, hashed
+
+    def test_one_prefix_hash_a_prompt(self):
+        base, events, hashed = self._turns()
+        # B and C each continued the tail before them (A's, then B's).
+        hits = [(2 * PAGE + n) // ALIGN * ALIGN - 2 * PAGE for n in (3000, 7000)]
+        self.assertEqual(base[2]["tail_hit_tokens"], sum(hits))
+        once, once_events, once_hashed = self._turns(digests=True)
+        self.assertEqual(once, base)
+        self.assertEqual(once_events, events)
+        # Each turn hashed its prefix for the lookup and again for the record.
+        self.assertEqual(len(hashed), 6)
+        self.assertEqual(len(once_hashed), 3)
+
+    def test_rest_of_a_cut_prompt_queued_before_the_read_back(self):
+        base, events, _ = self._turns()
+        queued, queued_events, _ = self._turns(no_wait=True)
+        self.assertEqual(queued, base)
+        self.assertEqual(events, ["step", "read", "step", "read"] * 3)
+        self.assertEqual(queued_events, ["step", "step", "read", "read"] * 3)
+        both, both_events, _ = self._turns(digests=True, no_wait=True)
+        self.assertEqual(both, base)
+        self.assertEqual(both_events, queued_events)
+
+
+class TestIdleStepTokensOnHost(CustomTestCase):
+    """A prefill step that runs no window (a cut prompt's first part) gives
+    the same all -1 tokens with idle_tokens_on_host, without the first-token
+    op (whose mask keeps no row when no prompt finishes)."""
+
+    def _step(self, on_host):
+        from sglang_tpu.k3_programs.kimi_k3 import prefill as prefill_mod
+        from sglang_tpu.k3_programs.program import RequestInput, StepInput
+
+        page = 512
+        prefiller = prefill_mod.KimiPrefiller.__new__(prefill_mod.KimiPrefiller)
+        prefiller._writer = object()
+        prefiller._requests = {}
+        prefiller._kda_groups = []
+        prefiller.page_tokens = page
+        prefiller.program = SimpleNamespace(windows=prefill_mod.WINDOWS)
+        prefiller.config = SimpleNamespace(max_num_seqs=4)
+        prefiller.idle_tokens_on_host = on_host
+        calls = []
+
+        def first_tokens(rows, logits, done):
+            calls.append(set(done))
+            sampled = torch.full((4,), 5, dtype=torch.int32)
+            keep = torch.tensor([i in done for i in range(4)], dtype=torch.bool)
+            return torch.where(keep, sampled, torch.full_like(sampled, -1))[
+                : max(len(rows), 1), None
+            ]
+
+        prefiller._first_tokens = first_tokens
+        prefiller._read_hit_states = lambda rows, hits: calls.append(len(hits))
+        prefiller._blocks = lambda values: "blocks"
+        block = page * prefill_mod.DCP_SIZE
+        row = RequestInput(
+            req_id="a",
+            computed=block,
+            scheduled=1024,  # cut at a tail inside the prompt's last block
+            token_ids=np.arange(block + 1300, dtype=np.int32),
+            num_tokens=block + 1300,
+            num_prompt_tokens=block + 1300,
+            block_tables=(),
+        )
+        with mock.patch.object(
+            prefill_mod, "kda_blocks_at_length", return_value=np.zeros(3)
+        ):
+            out = prefiller.step(StepInput([row]))
+        state = prefiller._requests["a"]
+        return out.tokens.tolist(), [t for t, _ in state.skipped], state.start, calls
+
+    def test_same_tokens_and_state_without_the_op(self):
+        tokens, skipped, start, calls = self._step(on_host=False)
+        self.assertEqual(
+            (tokens, skipped, start), ([[-1]], [512 * 32 + 1024], 512 * 32)
+        )
+        self.assertEqual(calls, [1, set()])  # the hit read, then the op
+        host = self._step(on_host=True)
+        self.assertEqual(host[:3], (tokens, skipped, start))
+        self.assertEqual(host[3], [1])  # the hit read only
+
+
 if __name__ == "__main__":
     unittest.main()

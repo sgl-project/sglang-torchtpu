@@ -270,6 +270,14 @@ class TpuEnvs:
     # drops the last turn's content and continues from the turn before it then
     # resumes at that turn's tail, not at the page boundary.
     SGLANG_TPU_K3_PROGRAM_PREFIX_TAILS_KEEP_EXTENDED = EnvBool(False)
+    # Prefix tails: a prompt that ends in the step hashes its prefix once (the
+    # tail lookup reads the page digests the new tail's record takes).
+    SGLANG_TPU_K3_PROGRAM_OPT_TAIL_DIGESTS_ONCE = EnvBool(False)
+    # Prefix tails: when a prompt's end is cut and kept, the step running the
+    # rest of the prompt is queued before the cut step's tokens are read back
+    # (same ops in the same order; the host does not wait for the device in
+    # between).
+    SGLANG_TPU_K3_PROGRAM_OPT_SPLIT_STEP_NO_WAIT = EnvBool(False)
     # A Kimi tokenizer's chat segment encodings reused across requests
     # (sglang_tpu/hooks/kimi_tokenizer.py): up to this many cached tokens, the
     # least recently used out first (0: off). A session's next turn encodes
