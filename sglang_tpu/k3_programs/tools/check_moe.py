@@ -13,6 +13,12 @@ the share of rows whose own relative distance exceeds ``--row-tolerance``
 paths add each token's experts and the 32 ranks' partials in other FP32
 orders, so small distances are expected; the check fails above
 ``--tolerance``.
+
+``--variant FIELD=VALUE[,...]`` also runs the fused MoE with those
+KernelConfig fields changed (built and traced in the same process with the
+module's config patched) and counts the BF16 output elements that differ
+from the installed config's fused MoE; with ``--require-identical`` any
+difference fails.
 """
 
 from __future__ import annotations
@@ -31,9 +37,17 @@ def add_arguments(sub) -> None:
     parser.add_argument("--tolerance", type=float, default=2e-2)
     parser.add_argument("--row-tolerance", type=float, default=5e-2)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--variant",
+        default="",
+        help="FIELD=VALUE[,...]: also compare the fused MoE under these fields",
+    )
+    parser.add_argument("--require-identical", action="store_true")
 
 
 def run_moe(args, records: harness.Records) -> None:
+    from unittest import mock
+
     import torch
     import torch.distributed as dist
     from jax.sharding import PartitionSpec as P
@@ -67,26 +81,41 @@ def run_moe(args, records: harness.Records) -> None:
     mesh = program.mesh
     sharded, replicated = P(AXIS), P()
     generator = torch.Generator().manual_seed(args.seed * 1000 + harness.rank())
+    variant = None
+    if args.variant:
+        fields = dict(item.split("=", 1) for item in args.variant.split(",") if item)
+        variant = cfg.replace(**fields)
+        if variant == cfg:
+            harness.fail("check moe: --variant changes nothing")
     failed = False
     for window in windows:
         rows = window // 32
         ops = {}
-        for tag, make in (
+        makers = [
             (
                 "unfused",
                 lambda w: k._make_indexed_moe_sp_ring_reference(mesh, seq_len=w),
+                cfg,
             ),
             (
                 "fused",
                 lambda w: fused.make_indexed_moe_sp_ring(
                     mesh, seq_len=w, expert_parallel=8
                 ),
+                cfg,
             ),
-        ):
-            layer = make(window)
+        ]
+        if variant is not None:
+            makers.append(("variant", makers[1][1], variant))
+        for tag, make, layer_cfg in makers:
+            with mock.patch.object(k, "_config", lambda c=layer_cfg: c):
+                layer = make(window)
 
-            def body(hidden, prefix, length, slot, *weights, layer=layer):
-                return layer(hidden, prefix, dict(zip(names, weights)), length, slot)
+            def body(hidden, prefix, length, slot, *weights, layer=layer, c=layer_cfg):
+                with mock.patch.object(k, "_config", lambda: c):
+                    return layer(
+                        hidden, prefix, dict(zip(names, weights)), length, slot
+                    )
 
             ops[tag] = bridge.register_global_op(
                 f"pallas::k3_check_moe_{tag}_w{window}",
@@ -105,11 +134,36 @@ def run_moe(args, records: harness.Records) -> None:
                     torch.tensor([length], dtype=torch.int32).to("tpu"),
                     torch.tensor([slot], dtype=torch.int32).to("tpu"),
                 )
-                out = {}
+                out, raw = {}, {}
                 for tag, op in ops.items():
                     # A registered op returns its outputs as a tuple.
                     (result,) = op(hidden, prefix, *scalars, *families)
+                    raw[tag] = result
                     out[tag] = result.float()
+                if variant is not None:
+                    differ = (
+                        (raw["variant"].cpu().view(torch.int16))
+                        != raw["fused"].cpu().view(torch.int16)
+                    ).sum()
+                    differ = torch.tensor([float(differ)]).to("tpu")
+                    dist.all_reduce(differ, op=dist.ReduceOp.SUM)
+                    differ = int(differ.cpu()[0])
+                    failed |= args.require_identical and differ != 0
+                    harness.log(
+                        f"moe w{window} slot {slot} length {length}: {args.variant} "
+                        + (
+                            f"{differ} BF16 elements differ"
+                            if differ
+                            else "bit-identical"
+                        )
+                    )
+                    records.add(
+                        check="moe_variant",
+                        window=window,
+                        slot=slot,
+                        length=length,
+                        differ=differ,
+                    )
                 base = prefix.float()
                 ref, new = out["unfused"] - base, out["fused"] - base
                 diff = new - ref
