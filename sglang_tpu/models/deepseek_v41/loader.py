@@ -33,6 +33,10 @@ _MTP_PREFIX = "mtp."
 _DSPARK_DRAFT_ARCH = "DeepseekV4ForCausalLMDSpark"
 
 
+# Prefix of a recipe placeholder for SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR.
+ENGRAM_TABLE_DIR_REQUIRED_PREFIX = "REQUIRED:"
+
+
 def engram_shard_of(
     shard_of: Mapping[str, str], tables: frozenset[str]
 ) -> Mapping[str, str]:
@@ -44,6 +48,13 @@ def engram_shard_of(
     table_dir = tpu_envs.SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR.get()
     if not table_dir:
         return shard_of
+    if table_dir.startswith(ENGRAM_TABLE_DIR_REQUIRED_PREFIX):
+        # A recipe placeholder: the recipe needs the table export and the
+        # environment did not provide it.
+        raise RuntimeError(
+            "SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR is not set; the recipe needs it: "
+            + table_dir[len(ENGRAM_TABLE_DIR_REQUIRED_PREFIX) :].strip()
+        )
     moved = dict(shard_of)
     for name in tables:
         moved[name] = posixpath.join(table_dir, posixpath.basename(shard_of[name]))

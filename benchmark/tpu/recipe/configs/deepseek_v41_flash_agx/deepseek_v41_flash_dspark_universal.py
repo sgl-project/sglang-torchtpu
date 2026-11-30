@@ -17,6 +17,14 @@ GSM8K is GSM8K-1319 unless noted.
 """
 
 import json
+import os
+
+# Placeholder for SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR when the environment does not
+# set it; the loader refuses to start with it (same prefix as loader.py).
+ENGRAM_TABLE_DIR_REQUIRED = (
+    "REQUIRED: export SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR=<directory of the MXFP4 "
+    "Engram table export (engram_mxfp4_convert --layout engram-only)>"
+)
 
 UNIVERSAL_RUNTIME_ENV: dict[str, str] = {
     # --- Host scheduler and DP lockstep ---------------------------------------
@@ -77,7 +85,12 @@ UNIVERSAL_RUNTIME_ENV: dict[str, str] = {
     "SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HASH": "1",
     "SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY": "1",
     "SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS": "65536",
-    "SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR": "gs://pyc-sglang-models/dsv41-engram-mxfp4-ocp",
+    # The MXFP4 Engram table export (engram_mxfp4_convert --layout engram-only):
+    # taken from the environment when the recipe is rendered; unset, the server
+    # fails at weight load with a message naming this env (loader.engram_shard_of).
+    "SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR": os.environ.get(
+        "SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR", ENGRAM_TABLE_DIR_REQUIRED
+    ),
     # Engram HBM lookup rows gathered on the SparseCore (bitwise; >= SC_MIN_TOKENS
     # rows). Round 3: c256 j-70d2a752 141,297 tok/s/chip, p90 122.7 (product ~1.11
     # vs v2, cross-run); c4 j-29a46c98 neutral; GSM8K 0.914 vs 0.906 (p=0.29).
@@ -247,7 +260,7 @@ RUST_TREE_CORE_RUNTIME_ENV: dict[str, str] = {
     # pair j-0129ab08-2a3a-45c8-84f6 product x1.068, p90 1.050 [1.043, 1.057] (queued
     # admission adm q1-4 1.59 -> 0.30 ms, calc_priority q5-16 0.68 -> 0.11 ms with
     # match reuse off). The extension (sha-pinned) ships at the path below in the TPU
-    # image pyc-sglang/sglang-torchtpu-dsv41@sha256:
+    # image sha256:
     # b87b62723ca6b9c4c18f8b65f5c9c1990fbcc29ad4c28125447d09d1835a9196 and later
     # (smoke j-91a53fbc-e26e-4727-b917). An older image needs the .so staged in the
     # job payload and _EXTENSION overridden to /payload/<file>. _REQUIRED fails
