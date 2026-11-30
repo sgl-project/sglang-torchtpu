@@ -343,6 +343,8 @@ class TpuPallasMlaAttnBackend(TpuPallasRpaV3AttnBackend):
         forward_batch: ForwardBatch,
         q_rope: Optional[torch.Tensor],
         k_rope: Optional[torch.Tensor],
+        kv_lens: Optional[torch.Tensor] = None,
+        page_indices: Optional[torch.Tensor] = None,
     ) -> tuple:
         """The MLA op's positional arguments for one layer."""
         assert self.forward_metadata is not None, (
@@ -385,8 +387,12 @@ class TpuPallasMlaAttnBackend(TpuPallasRpaV3AttnBackend):
             new_kv_c,
             new_k_pe,
             *self._kv_cache_buffers(layer.layer_id),
-            self._kv_lens(forward_batch),
-            self.forward_metadata.page_indices,
+            kv_lens if kv_lens is not None else self._kv_lens(forward_batch),
+            (
+                page_indices
+                if page_indices is not None
+                else self.forward_metadata.page_indices
+            ),
             self.forward_metadata.cu_q_lens,
             self.forward_metadata.cu_kv_lens,
             self.forward_metadata.distribution,

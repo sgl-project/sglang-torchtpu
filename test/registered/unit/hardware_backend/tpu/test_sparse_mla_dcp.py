@@ -104,7 +104,8 @@ class TestForwardSparseMlaDcp(CustomTestCase):
 
         def kernel(ql_nope, q_pe, *rest):
             topk, rank_t = rest[-2], rest[-1]
-            # args[7], the page table: the latent stripe's, not the indexer's.
+            # Explicit kv_lens / page_indices passed through _mla_kernel_args.
+            assert rest[4] == "global lens", rest[4]
             assert rest[5] == "latent stripe", rest[5]
             rank = int(rank_t)
             local = remap_dcp_sparse_indices(topk, world, rank, interleave_size=PAGE)
@@ -116,18 +117,35 @@ class TestForwardSparseMlaDcp(CustomTestCase):
 
         def rank_main(rank):
             mine = q_all[:, rank * heads : (rank + 1) * heads]
-            args = (mine, torch.zeros(tokens, heads, 2)) + ("indexer",) * 12
+
+            def kernel_args(*, kv_lens=None, page_indices=None, **_):
+                return (
+                    mine,
+                    torch.zeros(tokens, heads, 2),
+                    "kv_c",
+                    "k_pe",
+                    "cache_nope",
+                    "cache_rope",
+                    kv_lens,
+                    page_indices,
+                    "cu_q_lens",
+                    "cu_kv_lens",
+                    "dist",
+                    scale,
+                    1.0,
+                    1.0,
+                )
+
             backend = SimpleNamespace(
-                _mla_kernel_args=lambda **_: args,
+                _mla_kernel_args=kernel_args,
                 forward_metadata=SimpleNamespace(
-                    dcp_latent_page_indices="latent stripe"
+                    page_indices="latent stripe",
+                    dcp_kv_lens_global="global lens",
+                    dcp_cp_rank=torch.tensor([rank], dtype=torch.int32),
                 ),
                 _dcp_op=kernel,
                 _dcp_group=group,
                 _dcp=world,
-                _cp_rank_t=torch.tensor([rank], dtype=torch.int32),
-                _cp_rank_index=torch.tensor([rank]),
-                _cp_rank_mask=torch.arange(world) == rank,
             )
             layer = SimpleNamespace(tp_q_head_num=heads, v_head_dim=dim)
             out = TpuPallasSparseMlaAttnBackend._forward_mla_dcp(
@@ -158,6 +176,34 @@ class TestIndexPageIndices(CustomTestCase):
                 widened = int(stripe[seq, pos // (PAGE * dcp)])
                 slot = widened * PAGE * dcp + pos % (PAGE * dcp)
                 self.assertEqual(int(got[seq, pos // PAGE]), slot // PAGE)
+
+    def test_rebind_dcp_metadata_preserves_base_fields(self):
+        from sglang_tpu.attention_pallas_mla_sparse import (
+            _index_kv_lens,
+            _index_page_indices,
+        )
+
+        stripe = torch.tensor([5, 2, 9, 1, 7, 0], dtype=torch.int32)
+        local_kv = torch.tensor([10, 20], dtype=torch.int32)
+        global_kv = torch.tensor([40, 80], dtype=torch.int32)
+        md = SimpleNamespace(
+            page_indices=stripe,
+            kv_lens=local_kv,
+            dcp_kv_lens_global=global_kv,
+            cu_q_lens=torch.tensor([0, 1, 2], dtype=torch.int32),
+            dcp_index_page_indices=None,
+        )
+        backend = SimpleNamespace(
+            _dcp=4,
+            forward_metadata=md,
+            _kv_lens=lambda _: md.kv_lens,
+        )
+        TpuPallasSparseMlaAttnBackend._rebind_dcp_metadata(backend)
+        self.assertIs(md.page_indices, stripe)
+        self.assertIs(md.kv_lens, local_kv)
+        self.assertIs(_index_kv_lens(backend, None), global_kv)
+        expected = index_page_indices(stripe, num_seqs=2, dcp=4)
+        torch.testing.assert_close(_index_page_indices(backend), expected)
 
 
 if __name__ == "__main__":

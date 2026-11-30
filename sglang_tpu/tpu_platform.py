@@ -1080,11 +1080,17 @@ def _validate_decode_context_parallel(server_args) -> None:
             "--enable-torch-compile is required with "
             "--decode-context-parallel-size > 1 on TPU."
         )
-    if cfg.tpu_compile_tracer not in ("dynamo", "direct"):
+    allowed_tracers = (
+        ("dynamo", "direct")
+        if cfg.attention_backend == _DCP_SPARSE_MLA_BACKEND
+        else ("dynamo",)
+    )
+    if cfg.tpu_compile_tracer not in allowed_tracers:
         raise ValueError(
-            "--tpu-compile-tracer must be 'dynamo' or 'direct' with "
-            "--decode-context-parallel-size > 1 on TPU (got "
-            f"{cfg.tpu_compile_tracer!r})."
+            "--tpu-compile-tracer must be "
+            f"{' or '.join(repr(t) for t in allowed_tracers)} with "
+            "--decode-context-parallel-size > 1 on TPU "
+            f"(backend={cfg.attention_backend!r}, got {cfg.tpu_compile_tracer!r})."
         )
     if not envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.get():
         raise ValueError(

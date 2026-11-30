@@ -194,10 +194,10 @@ class PallasForwardMetadata:
     raw_page_base: torch.Tensor | None = None
     # Prefill context parallelism using ring attention (SGLANG_TPU_PCP_MODE=ring)
     cp_ring: PcpRingMetadata | None = None
-    # Sparse MLA under DCP only: i32[max_num_seqs * pages_per_seq]  the latent
-    # stripe's page table. ``page_indices`` then covers the allocator's whole
-    # slot space (the replicated indexer's) and ``kv_lens`` is global.
-    dcp_latent_page_indices: torch.Tensor | None = None
+    # Sparse MLA under DCP only: i32[max_num_seqs * pages_per_seq * dcp]  the
+    # replicated indexer's page table covering the allocator's whole slot space.
+    # ``page_indices`` and ``kv_lens`` keep their base striped-latent meanings.
+    dcp_index_page_indices: torch.Tensor | None = None
 
 
 def _make_active_num_tokens(cu_q_lens: torch.Tensor, non_empty_bs: int) -> torch.Tensor:

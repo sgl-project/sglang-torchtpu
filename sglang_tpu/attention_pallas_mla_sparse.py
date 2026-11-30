@@ -291,6 +291,18 @@ def _has_zero_rope(hf_config) -> bool:
     return rope_dim == 0
 
 
+def _index_kv_lens(backend, forward_batch: ForwardBatch) -> torch.Tensor:
+    if backend._dcp > 1:
+        return backend.forward_metadata.dcp_kv_lens_global
+    return backend._kv_lens(forward_batch)
+
+
+def _index_page_indices(backend) -> torch.Tensor:
+    if backend._dcp > 1:
+        return backend.forward_metadata.dcp_index_page_indices
+    return backend.forward_metadata.page_indices
+
+
 def _kpool_query_bound(metadata, *, num_tokens: int) -> int:
     """Static per-request new-token bound for fused kpool pooling.
 
@@ -435,15 +447,13 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._rebind_dcp_metadata()
 
     def _rebind_dcp_metadata(self) -> None:
-        """Recompuate DCP metadata for backend."""
+        """Build the replicated indexer's page table under DCP."""
         metadata = self.forward_metadata
-        metadata.dcp_latent_page_indices = metadata.page_indices
-        metadata.page_indices = index_page_indices(
+        metadata.dcp_index_page_indices = index_page_indices(
             metadata.page_indices,
             num_seqs=metadata.cu_q_lens.shape[0] - 1,
             dcp=self._dcp,
         )
-        metadata.kv_lens = metadata.dcp_kv_lens_global
 
     def _raw_page_base(self, forward_batch: ForwardBatch) -> torch.Tensor:
         """i32[rows]: each row's first raw-ring page, its request slot times the ring."""
@@ -665,8 +675,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             key.contiguous(),
             head_weights.contiguous(),
             self.token_to_kv_pool.get_index_key_cache(layer_id),
-            self._kv_lens(forward_batch),
-            metadata.page_indices,
+            _index_kv_lens(self, forward_batch),
+            _index_page_indices(self),
             metadata.cu_q_lens,
             metadata.distribution,
             weight_scale,
@@ -709,8 +719,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             key.contiguous(),
             head_weights.contiguous(),
             self.token_to_kv_pool.get_index_key_cache(layer_id),
-            self._kv_lens(forward_batch),
-            metadata.page_indices,
+            _index_kv_lens(self, forward_batch),
+            _index_page_indices(self),
             metadata.cu_q_lens,
             metadata.distribution,
             row_start,
@@ -773,8 +783,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             ape.contiguous(),
             pool.get_kpool_raw_cache(layer_id),
             pool.get_index_key_cache(layer_id),
-            self._kv_lens(forward_batch),
-            metadata.page_indices,
+            _index_kv_lens(self, forward_batch),
+            _index_page_indices(self),
             metadata.cu_q_lens,
             metadata.distribution,
             raw_page_base,
@@ -816,7 +826,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         metadata = self.forward_metadata
         pool = self.token_to_kv_pool
         num_tokens = query.shape[0]
-        kv_lens = self._kv_lens(forward_batch)
+        kv_lens = _index_kv_lens(self, forward_batch)
         rank = _rank_tensor("attn_tp", query.device)
         row_start = (rank * split_rows).to(torch.int32).reshape(1)
         raw_page_base, raw_ring_pages_cnt = self._raw_ring_args()
@@ -829,7 +839,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             pool.get_kpool_raw_cache(layer_id),
             pool.get_index_key_cache(layer_id),
             kv_lens,
-            metadata.page_indices,
+            _index_page_indices(self),
             metadata.cu_q_lens,
             metadata.distribution,
             row_start,
@@ -868,21 +878,19 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         topk_indices: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
-        # TODO(weiyulin): Current collectives for RPA DCP is not optimal.
-        # We should replace it with AG + RS or two A2A
-        args = list(
-            self._mla_kernel_args(
-                q=q,
-                k=k,
-                layer=layer,
-                forward_batch=forward_batch,
-                q_rope=q_rope,
-                k_rope=k_rope,
-            )
-        )
-        # _mla_kernel_args passes page_indices, the indexer's under DCP.
+        # TODO(sglang-torchtpu#2471): Replace masked all-reduce collectives
+        # with AG + RS.
         md = self.forward_metadata
-        args[7] = md.dcp_latent_page_indices
+        args = self._mla_kernel_args(
+            q=q,
+            k=k,
+            layer=layer,
+            forward_batch=forward_batch,
+            q_rope=q_rope,
+            k_rope=k_rope,
+            kv_lens=md.dcp_kv_lens_global,
+            page_indices=md.page_indices,
+        )
         cp_rank = getattr(md, "dcp_cp_rank", None)
         if cp_rank is None:
             cp_rank = self._cp_rank_t

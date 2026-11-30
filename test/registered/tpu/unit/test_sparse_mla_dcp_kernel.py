@@ -37,6 +37,7 @@ from sglang_tpu.attention.pallas.mla_sparse_dcp import sparse_mla_attention_dcp
 from sglang_tpu.attention.pallas.mla_sparse_fused import (
     NOPE_DIM,
     ROPE_DIM,
+    _split_specs,
     sparse_mla_attention_fused,
 )
 
@@ -113,15 +114,46 @@ def _merge(outs, lses):
     any(d.platform == "tpu" for d in jax.devices()), "needs a TPU device"
 )
 class TestSparseMlaDcpKernel(CustomTestCase):
-    def _step(self, layout, caches, q_lens, kv_lens, *, is_decode, seed):
+    def _make_caches(self, layout, *, zero_rope: bool):
+        full_nope_spec, full_rope_spec = _split_specs(layout.full_pages, _PAGE)
+        stripe_nope_spec, stripe_rope_spec = _split_specs(layout.stripe_pages, _PAGE)
+
+        def _rope_buf(spec):
+            if zero_rope:
+                return _placeholder_rope()
+            return jnp.zeros(spec.shape, spec.jax_dtype)
+
+        return {
+            "full": (
+                jnp.zeros(full_nope_spec.shape, full_nope_spec.jax_dtype),
+                _rope_buf(full_rope_spec),
+            ),
+            **{
+                r: (
+                    jnp.zeros(stripe_nope_spec.shape, stripe_nope_spec.jax_dtype),
+                    _rope_buf(stripe_rope_spec),
+                )
+                for r in range(_DCP)
+            },
+        }
+
+    def _step(
+        self, layout, caches, q_lens, kv_lens, *, is_decode, seed, zero_rope=True
+    ):
         rng = np.random.default_rng(seed)
         bucket = sum(q_lens)
         ql_nope = jnp.asarray(
             rng.normal(size=(bucket, _HEADS, NOPE_DIM)).astype(ml_dtypes.bfloat16)
         )
-        q_pe = jnp.zeros((bucket, _HEADS, ROPE_DIM), jnp.bfloat16)
         new_kv_c = jnp.asarray(rng.normal(size=(bucket, NOPE_DIM)).astype(_FP8))
-        new_k_pe = jnp.zeros((bucket, ROPE_DIM), jnp.float8_e4m3fn)
+        if zero_rope:
+            q_pe = jnp.zeros((bucket, _HEADS, ROPE_DIM), jnp.bfloat16)
+            new_k_pe = jnp.zeros((bucket, ROPE_DIM), jnp.float8_e4m3fn)
+        else:
+            q_pe = jnp.asarray(
+                rng.normal(size=(bucket, _HEADS, ROPE_DIM)).astype(ml_dtypes.bfloat16)
+            )
+            new_k_pe = jnp.asarray(rng.normal(size=(bucket, ROPE_DIM)).astype(_FP8))
         cu_q_lens = np.concatenate([[0], np.cumsum(q_lens)]).astype(np.int32)
         rows = jnp.asarray(_rows(rng, cu_q_lens[:-1], q_lens, kv_lens, bucket))
         n = layout.num_seqs
@@ -132,13 +164,14 @@ class TestSparseMlaDcpKernel(CustomTestCase):
             distribution=dist,
         )
 
-        want, full_nope, _ = sparse_mla_attention_fused(
+        full_nope_in, full_rope_in = caches["full"]
+        want, full_nope, full_rope = sparse_mla_attention_fused(
             ql_nope,
             q_pe,
             new_kv_c,
             new_k_pe,
-            caches["full"],
-            _placeholder_rope(),
+            full_nope_in,
+            full_rope_in,
             common["kv_lens"],
             jnp.asarray(layout.full.reshape(-1)),
             common["cu_q_lens"],
@@ -146,18 +179,19 @@ class TestSparseMlaDcpKernel(CustomTestCase):
             rows,
             sm_scale=_SM_SCALE,
             k_scale=1.0,
-            zero_rope=True,
+            zero_rope=zero_rope,
         )
-        caches["full"] = full_nope
+        caches["full"] = (full_nope, full_rope)
         outs, lses = [], []
         for rank in range(_DCP):
-            out, lse, nope, _ = sparse_mla_attention_dcp(
+            nope_in, rope_in = caches[rank]
+            out, lse, nope, rope = sparse_mla_attention_dcp(
                 ql_nope,
                 q_pe,
                 new_kv_c,
                 new_k_pe,
-                caches[rank],
-                _placeholder_rope(),
+                nope_in,
+                rope_in,
                 common["kv_lens"],
                 jnp.asarray(layout.stripe.reshape(-1)),
                 common["cu_q_lens"],
@@ -167,9 +201,9 @@ class TestSparseMlaDcpKernel(CustomTestCase):
                 sm_scale=_SM_SCALE,
                 k_scale=1.0,
                 dcp_size=_DCP,
-                zero_rope=True,
+                zero_rope=zero_rope,
             )
-            caches[rank] = nope
+            caches[rank] = (nope, rope)
             outs.append(np.asarray(out, np.float32))
             lses.append(np.asarray(lse, np.float32))
         got = _merge(outs, lses)
@@ -177,38 +211,62 @@ class TestSparseMlaDcpKernel(CustomTestCase):
         diff = np.abs(got - want)
         self.assertLess(diff.max(), _MAX_ABS_DIFF)
         self.assertLess(diff.mean(), _MEAN_ABS_DIFF)
-        self._assert_stripes(layout, caches, kv_lens)
+        self._assert_stripes(layout, caches, kv_lens, zero_rope=zero_rope)
 
-    def _assert_stripes(self, layout, caches, kv_lens):
-        full = np.asarray(caches["full"]).reshape(layout.full_pages, _PAGE, -1)
-        stripes = [
-            np.asarray(caches[r]).reshape(layout.stripe_pages, _PAGE, -1)
-            for r in range(_DCP)
-        ]
-        for seq, kv_len in enumerate(kv_lens):
-            for pos in range(kv_len):
-                rank, page, slot = layout.stripe_slot(seq, pos)
-                full_page = int(layout.full[seq, pos // _PAGE])
-                np.testing.assert_array_equal(
-                    stripes[rank][page, slot], full[full_page, pos % _PAGE]
-                )
+    def _assert_stripes(self, layout, caches, kv_lens, *, zero_rope=True):
+        buf_indices = (0,) if zero_rope else (0, 1)
+        for idx in buf_indices:
+            full = np.asarray(caches["full"][idx]).reshape(layout.full_pages, _PAGE, -1)
+            stripes = [
+                np.asarray(caches[r][idx]).reshape(layout.stripe_pages, _PAGE, -1)
+                for r in range(_DCP)
+            ]
+            for seq, kv_len in enumerate(kv_lens):
+                for pos in range(kv_len):
+                    rank, page, slot = layout.stripe_slot(seq, pos)
+                    full_page = int(layout.full[seq, pos // _PAGE])
+                    np.testing.assert_array_equal(
+                        stripes[rank][page, slot], full[full_page, pos % _PAGE]
+                    )
+
+    def _run_sequence(self, *, zero_rope: bool):
+        # First extend fills 2+ widened pages for seq 0 and <1 widened page for
+        # seq 1 (so ranks 1-3 own none of seq 1's first keys). A second extend
+        # over the cached prefix exercises reading history across stripes,
+        # followed by a decode step.
+        ext1_q = [_PAGE * _DCP * 2 + 70, 200]
+        ext2_q = [190, _PAGE * _DCP + 45]
+        ext2_kv = [a + b for a, b in zip(ext1_q, ext2_q)]
+        dec_kv = [n + 1 for n in ext2_kv]
+        layout = _Layout(dec_kv)
+        caches = self._make_caches(layout, zero_rope=zero_rope)
+        self._step(
+            layout, caches, ext1_q, ext1_q, is_decode=False, seed=0, zero_rope=zero_rope
+        )
+        self._step(
+            layout,
+            caches,
+            ext2_q,
+            ext2_kv,
+            is_decode=False,
+            seed=1,
+            zero_rope=zero_rope,
+        )
+        self._step(
+            layout,
+            caches,
+            [1] * len(ext1_q),
+            dec_kv,
+            is_decode=True,
+            seed=2,
+            zero_rope=zero_rope,
+        )
 
     def test_extend_then_decode(self):
-        # 3 widened pages for the first sequence; the second has 1, so ranks 1-3
-        # own none of its first tokens' keys (the -inf / dummy-key rows).
-        lens = [_PAGE * _DCP * 2 + 70, 200]
-        layout = _Layout([n + 1 for n in lens])
-        caches = {
-            "full": jnp.zeros((layout.full_pages, _PAGE, 4, 128), jnp.uint8),
-            **{
-                r: jnp.zeros((layout.stripe_pages, _PAGE, 4, 128), jnp.uint8)
-                for r in range(_DCP)
-            },
-        }
-        self._step(layout, caches, lens, lens, is_decode=False, seed=0)
-        decode_lens = [n + 1 for n in lens]
-        ones = [1] * len(lens)
-        self._step(layout, caches, ones, decode_lens, is_decode=True, seed=1)
+        self._run_sequence(zero_rope=True)
+
+    def test_extend_then_decode_with_rope(self):
+        self._run_sequence(zero_rope=False)
 
 
 if __name__ == "__main__":

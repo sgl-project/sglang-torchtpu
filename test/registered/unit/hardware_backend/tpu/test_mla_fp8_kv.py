@@ -339,6 +339,7 @@ class TestSparseIndexerKvLens(CustomTestCase):
             _index_topk_op=MagicMock(),
             _topk=4,
             _kpool_width=8,
+            _dcp=1,
             raw_ring_pages_cnt=0,
             forward_metadata=SimpleNamespace(
                 kv_lens="kv_lens",
