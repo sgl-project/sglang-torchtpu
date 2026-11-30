@@ -275,6 +275,13 @@ class TpuEnvs:
     # least recently used out first (0: off). A session's next turn encodes
     # only its new messages.
     SGLANG_TPU_KIMI_TOKENIZER_SEGMENT_CACHE_TOKENS = EnvInt(0)
+    # Per-request host stage timestamps (sglang_tpu/stage_timer.py): TP0 logs
+    # one "K3 stage ns" line per request at its first prefill window, with the
+    # wall-clock ns at which the HTTP body arrived, the request was parsed,
+    # rendered and tokenized, sent to the scheduler, received, prefix-matched,
+    # admitted into a batch, given its req_to_token rows and page starts, and
+    # dispatched. Off: no hooks are installed.
+    SGLANG_TPU_STAGE_TIMER = EnvBool(False)
     # The decode program's DSpark schedule, "min:max:drafts,..." per batch size
     # (drafts 7 or 3 through batch 8, 3 through 16). Empty: 7 through four
     # requests, 3 through eight.

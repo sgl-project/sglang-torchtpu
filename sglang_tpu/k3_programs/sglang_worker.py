@@ -41,6 +41,7 @@ import torch
 
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang_tpu import stage_timer
 from sglang_tpu.k3_programs import sglang_bridge as bridge
 from sglang_tpu.k3_programs import sglang_dp, sglang_step
 from sglang_tpu.k3_programs.program import MegakernelProgram, StepInput
@@ -718,6 +719,9 @@ class K3ProgramWorker(BaseSpecWorker):
             .numpy()
         )
         clock.mark("page_starts")
+        if stage_timer.ON and prefill:
+            for req in batch.reqs:
+                stage_timer.mark(req.rid, "page_starts")
         # sglang's deferred writes since the last step run as a program of
         # their own, not inside the program's next op (sglang_deferred).
         future_map = getattr(getattr(on_publish, "func", None), "__self__", None)

@@ -104,6 +104,7 @@ from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
 from sglang_tpu.hooks.scheduler import initialize_dense_moe_config
 from sglang_tpu.hooks.spec_tp_sync import broadcast_undeferred
 from sglang_tpu.hooks.spec_worker import select_experimental_spec_worker
+from sglang_tpu.hooks.stage_timer import hook_specs as stage_timer_hooks
 from sglang_tpu.hooks.swa_miss_metrics import hook_specs as swa_miss_metrics_hooks
 from sglang_tpu.hooks.twolevel_allreduce import all_reduce as twolevel_all_reduce
 from sglang_tpu.hooks.twolevel_allreduce import (
@@ -484,6 +485,8 @@ HOOKS.extend(hook_specs())
 HOOKS.extend(k3_program_hooks())
 
 HOOKS.extend(kimi_tokenizer_hooks())
+
+HOOKS.extend(stage_timer_hooks())
 
 HOOKS.extend(padded_logits_sampling_hooks())
 

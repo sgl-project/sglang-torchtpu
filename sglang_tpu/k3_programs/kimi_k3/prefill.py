@@ -39,6 +39,7 @@ import numpy as np
 import torch
 from jax.sharding import PartitionSpec as P
 
+from sglang_tpu import stage_timer
 from sglang_tpu.k3_programs._support.logger import init_logger
 from sglang_tpu.k3_programs.bridge import (
     hbm,
@@ -1809,6 +1810,10 @@ class KimiPrefiller:
                     + ("" if p.stop is None else f" ckpt {p.stop}")
                     for p, o in members
                 ),
+            )
+        if stage_timer.ON:
+            stage_timer.dispatched(
+                [by_row[p.row][0].req_id for p, _ in members], self.rank
             )
         return logits
 
