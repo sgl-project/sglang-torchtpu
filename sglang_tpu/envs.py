@@ -755,6 +755,9 @@ class TpuEnvs:
     SGLANG_TPU_FUSED_RS_Q8_IN_GMM1 = EnvInt(0)
     # With Q8_IN_GMM1: q8 blocks of 8 rows whose row maxima come from a sublane tree (same bytes).
     SGLANG_TPU_FUSED_RS_Q8_TREE = EnvBool(False)
+    # With Q8_IN_GMM1: per GMM1 row bucket q8 block counts, "rows:blocks,..." (a bucket takes
+    # the first entry with rows >= its own; larger buckets keep Q8_IN_GMM1).
+    SGLANG_TPU_FUSED_RS_Q8_BUCKET_BLOCKS = EnvStr(None)
     # Fused-RS expert TP: the first N row gathers of tile g + 1 are issued inside GMM1(g)'s
     # straight-line code (co-issued with the matmul) instead of in a scalar loop before it.
     SGLANG_TPU_FUSED_RS_GATHER_IN_GMM1 = EnvInt(0)

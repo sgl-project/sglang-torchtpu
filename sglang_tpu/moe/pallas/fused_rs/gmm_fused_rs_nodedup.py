@@ -1080,7 +1080,7 @@ def kernel_main_fused_rs(
         if side and gmm1_side_order == 1:
             _gmm1_gathers(gm_id)
         if side and gmm1_side_order in (1, 3):
-            _gmm1_q8(gm_id)
+            _gmm1_q8(gm_id, m_rows)
         inner_kernel(
             lhs_data,
             w1_weights,
@@ -1101,11 +1101,11 @@ def kernel_main_fused_rs(
             _n_id=n_id,
         )
         if side and gmm1_side_order == 2:
-            _gmm1_q8(gm_id)
+            _gmm1_q8(gm_id, m_rows)
         if side and gmm1_side_order in (0, 2, 3):
             _gmm1_gathers(gm_id)
         if side and gmm1_side_order == 0:
-            _gmm1_q8(gm_id)
+            _gmm1_q8(gm_id, m_rows)
 
     gmm1_side_order = tpu_envs.SGLANG_TPU_FUSED_RS_GMM1_SIDE_ORDER.get()
 
@@ -1115,15 +1115,30 @@ def kernel_main_fused_rs(
             if gather_b and not gather_b_gmm2:
                 _gather_b(gm_id + 1)
 
-    def _gmm1_q8(gm_id):
+    q8_bucket_blocks = {}
+    if q8_in_gmm1 and (bb := tpu_envs.SGLANG_TPU_FUSED_RS_Q8_BUCKET_BLOCKS.get()):
+        for item in bb.split(","):
+            rows, blocks = item.split(":")
+            q8_bucket_blocks[int(rows)] = int(blocks)
+
+    def _q8_blocks(m_rows):
+        for rows in sorted(q8_bucket_blocks):
+            if m_rows <= rows:
+                return q8_bucket_blocks[rows]
+        return q8_in_gmm1
+
+    def _gmm1_q8(gm_id, m_rows):
         if q8_in_gmm1:
             # Straight-line code in the bucket branch: co-issues with the matmul (no shared
             # refs). Tiles 0 and 1 recompute tile 0's blocks from a stale ring; GMM1(2)
             # redoes them, and the epilogue covers the last two tiles in full.
             g2 = jnp.maximum(gm_id - 2, 0)
             runs = _q8_runs(g2)
-            for i in range(q8_in_gmm1):
+            n_q8 = _q8_blocks(m_rows)
+            for i in range(n_q8):
                 _q8_step(g2, runs, i)
+            if q8_bucket_blocks:
+                gm_id_ref[gm_id_ref.shape[0] - 1] = jnp.int32(n_q8)
 
     @jax.named_scope("compute_gmm2_tile")
     def compute_gmm2_tile(buf_id, n_id, k_id, gm_id, m_rows):
@@ -2454,7 +2469,13 @@ def kernel_main_fused_rs(
 
                     @pl.when(gm_id >= 2)
                     def _():
-                        _pf_cross(gm_id - 2, q8_in_gmm1, wait=False)
+                        _pf_cross(
+                            gm_id - 2,
+                            gm_id_ref[gm_id_ref.shape[0] - 1]
+                            if q8_bucket_blocks
+                            else q8_in_gmm1,
+                            wait=False,
+                        )
 
                 else:
 
@@ -3134,6 +3155,9 @@ def gmm_v2_fused_rs(
             pltpu.get_tpu_info().vmem_capacity_bytes
             * tpu_envs.SGLANG_TPU_FUSED_RS_VMEM_LIMIT_FRAC.get()
         )
+    _q8_bb = bool(q8_in_gmm1) and bool(
+        tpu_envs.SGLANG_TPU_FUSED_RS_Q8_BUCKET_BLOCKS.get()
+    )
 
     num_lanes = pltpu.get_tpu_info().num_lanes
     sls = pltpu.get_tpu_info().get_sublane_tiling(hidden_states.dtype)
@@ -3475,7 +3499,7 @@ def gmm_v2_fused_rs(
         # zero_sem_ref
         pltpu.SemaphoreType.DMA((1,)),
         # gm_id_ref: [0]=gm_id, then per-slot send counts, then per-slot local counts
-        pltpu.SMEM((1 + 2 * staging_slots,), jnp.int32),
+        pltpu.SMEM((1 + 2 * staging_slots + (1 if _q8_bb else 0),), jnp.int32),
         # w1_buf_ref
         pltpu.VMEM(
             (
