@@ -643,6 +643,11 @@ class TpuEnvs:
     # of the full-vocabulary torch sort. Disable to A/B the sampled
     # distribution against the reference path.
     SGLANG_TPU_ENABLE_BSEARCH_SAMPLING = EnvBool(True)
+    # Precompile the exponential-race draw at every extend sampling bucket (full
+    # vocabulary and gathered top-k width) ahead of the spec worker's sampler
+    # warmup, so those draws run the compiled program instead of compiling the
+    # eager one at serving time. Same per-row distribution; different draws.
+    SGLANG_TPU_SAMPLE_DRAW_ROW_BUCKETS = EnvBool(False)
     # Vision-encoder precompile ladder. Unset uses the computed square-grid
     # ladder (Kimi-K3 with vision splash attention defaults to a ladder up to
     # 66564); set-but-empty disables precompile entirely.

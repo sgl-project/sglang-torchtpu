@@ -156,7 +156,7 @@ from sglang_tpu.mamba_pool import (
     verify_track_steps,
 )
 from sglang_tpu.overlap_utils_tpu import flush_direct_handoff_tpu
-from sglang_tpu.sampler import TpuSampler
+from sglang_tpu.sampler import TpuSampler, warmup_sample_draw_rows
 from sglang_tpu.top_k import register_tpu_top_k_ops
 
 if TYPE_CHECKING:
@@ -1805,6 +1805,12 @@ class TpuSpecWorker(BaseSpecWorker):
         # A multimodal wrapper's eager outer logits processor emits live rows,
         # which TpuSampler pads to the batch bucket (whatever the input modality).
         eager_logits = not self._compile_policy()._compiles_logits_processor()
+        # First, so the eager warmup below runs the draw boundaries serving runs.
+        warmup_sample_draw_rows(
+            device=self.device,
+            row_buckets={self._pad_bs(bs) for bs in extend_sizes} | {cap},
+            vocab_size=vocab_size,
+        )
         with torch.no_grad(), eager_warmup() as materialize:
             for pbs in sorted({self._pad_bs(bs) for bs in extend_sizes}):
                 for variant in _SAMPLING_WARMUP_VARIANTS:
