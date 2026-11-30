@@ -219,7 +219,7 @@ def _priv_group_plan(
     if (
         cfg.priv_group_size <= 1
         or cfg.priv_blk_pages <= 0
-        or cfg.shared_group_size < 16
+        or cfg.shared_group_size < 8
         or cfg.shared_group_size % cfg.priv_group_size != 0
         or not (kv_pack_bd4 or kv_pack_dense2)
     ):
@@ -968,7 +968,7 @@ def parse_decode_fast_config(
         sh_sub_chunk = 4096
     elif "shsub8k" in toks_cfg:
         sh_sub_chunk = 8192
-    elif eff_shared_group >= 16 and page_size >= 512 and chunk_sz >= 4096:
+    elif (eff_shared_group >= 16 or (eff_shared_group == 8 and kv_pack_bd4)) and page_size >= 512 and chunk_sz >= 4096:
         if eff_shared_group == 16 and not (kv_pack_bd4 or kv_pack_dense2):
             sh_sub_chunk = 0
         elif kv_pack_bd4 and eff_shared_group >= 64 and chunk_sz >= 16384:
@@ -1055,7 +1055,8 @@ def parse_decode_fast_config(
     use_priv_grp = (
         (
             eff_shared_group >= 32
-            or (eff_shared_group >= 16 and (kv_pack_dense2 or kv_cap_tokens >= 131072))
+            or (eff_shared_group >= 16 and kv_pack_dense2)
+            or (eff_shared_group >= 8 and kv_pack_bd4 and kv_cap_tokens >= 32768)
         )
         and decode_query_size == 1
         and (kv_pack_bd4 or kv_pack_dense2)
