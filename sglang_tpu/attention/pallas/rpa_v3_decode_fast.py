@@ -20,7 +20,7 @@ Ghostfish LLO-optimized architecture (Wave 1-4):
 
 import functools
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import jax
 import jax.numpy as jnp
@@ -610,7 +610,11 @@ def parse_decode_fast_config(
                 and page_size >= 512
                 and batch_full
                 and (
-                    (shared_group >= 64 and 32768 <= kv_cap_tokens <= 163840)
+                    (
+                        shared_group >= 64
+                        and 32768 <= kv_cap_tokens <= 163840
+                        and (shared_fp8_qkpv or shared_fp8_pv_only)
+                    )
                     or (
                         shared_group == 16
                         and kv_cap_tokens >= 262144
@@ -977,6 +981,7 @@ def parse_decode_fast_config(
             kv_pack_dense2
             and eff_shared_group == 32
             and chunk_sz >= 8192
+            and (shared_fp8_qkpv or shared_fp8_pv_only)
             and "q1024" not in toks_cfg
         ):
             sh_sub_chunk = 4096
@@ -6808,6 +6813,37 @@ def run_decode_fast_rpa(
         kv_pack_bd4=kv_pack_bd4,
         b_tokens=b_tokens,
     )
+    if (
+        kv_pack_bd4
+        and decode_query_size == 1
+        and sliding_window is None
+        and shared_grp == 0
+        and cfg.loop_kind == "ring4k"
+        and cfg.ring_group_size == 4
+        and 8 <= b_tokens <= 64
+        and (pages_per_seq * page_size) >= 32768
+        and not (
+            raw_toks
+            & {
+                "c4096",
+                "c8192",
+                "ring4k",
+                "ring8k",
+                "s2",
+                "s4",
+                "b1",
+                "nobatch4",
+                "noringgrp",
+            }
+        )
+    ):
+        # Standalone RPAd has a full 32 MiB VMEM budget, unlike Step (c) fused VMEM caps.
+        cfg = replace(
+            cfg,
+            num_slots=3,
+            chunk_sz=16384,
+            max_ring_pages=max(1, 16384 // page_size),
+        )
     use_tp16_q8 = native_tp16 and ("noq8" not in raw_toks)
     if kv_pack_bd4:
         q8 = q_3d[:, :8, :64]
