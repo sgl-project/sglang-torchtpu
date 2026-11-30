@@ -425,6 +425,15 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         return S["route_s"][3 * NBR + hi, lo]
 
     pad_y = S["pad_y"]
+    # only the split expert loop has one group per owner block
+    group_end_send = bool(
+        c.y_send_group_end
+        and vy >= 1
+        and y_block
+        and not use_pair_y
+        and c.split_rows
+        and kind == "fp4"
+    )
     if vy == 0:
         y_rsem = S["tc_rsems"].at[tc_rmap["y"]]
         for b in range(3):
@@ -984,7 +993,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 return nb + 1
 
             return jax.lax.while_loop(ready_py, send_py, carry)
-        if vy >= 1 and y_block and not use_pair_y:
+        if vy >= 1 and y_block and not use_pair_y and not group_end_send:
 
             def ready(nb):
                 end = rget("blk_end", jnp.minimum(nb, c.tp - 2))
@@ -1010,9 +1019,17 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 carry = jax.lax.fori_loop(
                     lo, mid, functools.partial(ebody, part="few"), carry
                 )
-                return jax.lax.fori_loop(
+                carry = jax.lax.fori_loop(
                     mid, hi, functools.partial(ebody, part="many"), carry
                 )
+                if not group_end_send:
+                    return carry
+                # group g_ closes owner block g_ (the last group is this device's own rows)
+                owner = blk_owner(g_)
+                pl.when((g_ < c.tp - 1) & (owner * Rc < n_live))(
+                    y_block_cp(owner).start
+                )
+                return jnp.minimum(g_ + 1, c.tp - 1)
 
             nb_sent = jax.lax.fori_loop(0, n_groups, group, jnp.int32(0))
         else:

@@ -101,12 +101,18 @@ def _row_tile() -> int:
     return dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ROW_TILE, _ROW_TILE)
 
 
+def _base_step_max_rows() -> int:
+    return dev_int(
+        tpu_envs.SGLANG_TPU_MUSE_MK_DEV_BASE_STEP_MAX_ROWS, BASE_STEP_MAX_ROWS
+    )
+
+
 def step_rows(n_tokens: int, tp: int, moe_mode: MoeMode) -> int:
     """Padded rows of a step: a multiple of the TP size; row-tiled steps (every EP step) also
     of the row tile (each device then owns rows / tp rows of the expert reduce-scatter and u
     all-gather)."""
     rows = _round_up(n_tokens, tp)
-    if rows > BASE_STEP_MAX_ROWS or moe_mode == "ep":
+    if rows > _base_step_max_rows() or moe_mode == "ep":
         rows = _round_up(n_tokens, math.lcm(_row_tile(), tp))
     return rows
 
@@ -623,7 +629,7 @@ class MuseMegakernel(torch.nn.Module):
         opt = tpu_envs.SGLANG_TPU_MUSE_MK_OPT.get()
         fold_env = tpu_envs.SGLANG_TPU_MUSE_MK_FOLD.get()
         # the EP layout runs the row-tiled program at every size
-        tiled = rows > BASE_STEP_MAX_ROWS or self.moe_mode == "ep"
+        tiled = rows > _base_step_max_rows() or self.moe_mode == "ep"
         # few-row steps (decode) gather their rows in one round and have nothing to fold
         fold_base = fold_env and n_req * q > 2 and not tiled
         unshifted = 1.02 * g.scale_query_by * g.head_dim * g.attn_scale <= UNSHIFTED_MAX
@@ -713,7 +719,9 @@ class MuseMegakernel(torch.nn.Module):
             alias_tiled_temps=opt and tiled,
             combine_loop=opt and tiled,
             untiled_max_rows=48 if opt else 128,
-            y_quant=1 if (opt and tiled) else 0,
+            y_quant=dev_int(
+                tpu_envs.SGLANG_TPU_MUSE_MK_DEV_Y_QUANT, 1 if (opt and tiled) else 0
+            ),
             alias_oy=tiled,
             alias_p=tiled,
             xfull_packed=False,
@@ -721,19 +729,26 @@ class MuseMegakernel(torch.nn.Module):
             tiled_vmem_y=2 if (opt and tiled) else 0,
             tiled_o_rot=opt and tiled,
             tiled_fold=opt and tiled and fold_env,
-            pair_ag=1 if (opt and tiled) else 0,
+            pair_ag=dev_int(
+                tpu_envs.SGLANG_TPU_MUSE_MK_DEV_PAIR_AG, 1 if (opt and tiled) else 0
+            ),
             tiled_pair_y=dev_int(
                 tpu_envs.SGLANG_TPU_MUSE_MK_DEV_TILED_PAIR_Y,
                 _default_tiled_pair_y(rows),
             )
             if (opt and tiled)
             else 0,
-            pair_o_rs=opt and tiled,
+            pair_o_rs=bool(
+                dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_PAIR_O_RS, int(opt and tiled))
+            ),
             alias_oag_f=opt and tiled,
             sal_kv_split=opt and kv_sal and kv_sal_fp8,
             attn_head_fp8=1 if (opt and kv_sal and kv_sal_fp8) else 0,
             topk_xpose=opt and rows >= 64,
             pair_y_stream=opt and tiled and rows > 64,
+            y_send_group_end=bool(
+                dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_Y_SEND_GROUP_END, 0)
+            ),
             ex_w2_stage=opt and tiled,
             # fp8 x fp8 expert LHS loses accuracy at R >= 256 (8K cc=64 verify).
             ex_lhs_fp8=1 if (opt and (tiled or rows >= 32) and rows <= 128) else 0,

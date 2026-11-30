@@ -212,6 +212,9 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     ex_w2_stage: bool = False
     ex_lhs_fp8: int = 0
     pair_y_stream: bool = False
+    # direct y block sends: block g goes out after expert group g's loops, not after a
+    # readiness test per expert
+    y_send_group_end: bool = False
     sal_kv_split: bool = False
     attn_head_fp8: int = 0
     alias_oag_f: bool = False

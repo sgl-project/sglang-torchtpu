@@ -311,6 +311,11 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
         def do_prologue():
             issue_experts(0, jnp.minimum(pdepth, n_u))
 
+        # only the split expert loop has one group per owner block
+        group_end_send = bool(
+            c.y_send_group_end and y_block and c.split_rows and kind == "fp4"
+        )
+
         def send_block(nb):
             owner = blk_owner(nb)
             pl.when(owner * Rc < n_live)(
@@ -659,7 +664,7 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                 pick(arms)
             else:
                 full_expert()
-            if y_block:
+            if y_block and not group_end_send:
                 # carry: the next owner block to send. Block nb is final once its
                 # group's last expert is done; an empty group fires with the one before
                 # (at expert 0 if no group before it has an expert).
@@ -682,12 +687,20 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                         carry = jax.lax.fori_loop(
                             lo, mid, functools.partial(ebody, part="few"), carry
                         )
-                        return jax.lax.fori_loop(
+                        carry = jax.lax.fori_loop(
                             mid,
                             hi,
                             functools.partial(ebody, part="many"),
                             carry,
                         )
+                        if not group_end_send:
+                            return carry
+                        # group g_ closes owner block g_ (the last is this device's rows)
+                        owner = blk_owner(g_)
+                        pl.when((g_ < c.tp - 1) & (owner * Rc < n_live))(
+                            coll.block_copy("y", S["ysend"], owner, Rc).start
+                        )
+                        return jnp.minimum(g_ + 1, c.tp - 1)
 
                     sent = jax.lax.fori_loop(
                         0, c.tp if y_block else 1, group, jnp.int32(0)
