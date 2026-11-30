@@ -103,6 +103,11 @@ k3_program_prefill_wait
        --prefill-decode-interval: once a prefill batch has armed its N rounds,
        a prefill that waits while requests keep decoding is held for up to
        (W + 1) * (N + 1) - 1 rounds; it runs as soon as nothing decodes.
+       With SGLANG_TPU_K3_PROGRAM_PREFILL_WAIT_BOUNDED the interval counts
+       down through the wait and the count starts again only after a prefill
+       runs: a prefill batch waits at most max(W, N) rounds. With
+       SGLANG_TPU_K3_PROGRAM_PREFILL_WAIT_PREDICT_TOKENS as well, it waits
+       only while some decoding request will end within the rounds left.
   Upstream PR or issue: <to be filed> (a scheduling policy seam for
        prefill/decode priority).
   Remove when: that seam exists.
@@ -349,20 +354,69 @@ def prefill_wait_defers(scheduler: Any, rounds: int) -> bool:
     return False
 
 
+def decode_ends_within(scheduler: Any, rounds: int, tokens_per_round: float) -> bool:
+    """Whether some decoding request has at most ``rounds`` rounds of
+    ``tokens_per_round`` tokens left of its max_new_tokens (the same on every
+    TP rank: their batches hold the same requests and outputs)."""
+    running = scheduler.running_batch
+    for req in getattr(running, "reqs", None) or ():
+        limit = getattr(getattr(req, "sampling_params", None), "max_new_tokens", None)
+        if limit is None:
+            continue
+        if limit - len(req.output_ids) <= rounds * tokens_per_round:
+            return True
+    return False
+
+
+def prefill_wait_holds(
+    scheduler: Any, rounds: int, tokens_per_round: float = 0.0
+) -> bool:
+    """The bounded hold: like prefill_wait_defers, but the count restarts only
+    when nothing waits or decodes (or a prefill runs, see
+    k3_program_prefill_wait), not when the hold runs out. With
+    ``tokens_per_round``, it holds only while some decoding request ends
+    within the rounds left."""
+    running = scheduler.running_batch
+    decoding = not (running is None or running.is_empty() or running.is_prefill_only)
+    waiting = bool(scheduler.waiting_queue) or scheduler.chunked_req is not None
+    if not (decoding and waiting):
+        scheduler._k3_prefill_wait_rounds = 0
+        return False
+    held = getattr(scheduler, "_k3_prefill_wait_rounds", 0)
+    if held >= rounds:
+        return False
+    if tokens_per_round > 0 and not decode_ends_within(
+        scheduler, rounds - held, tokens_per_round
+    ):
+        return False
+    scheduler._k3_prefill_wait_rounds = held + 1
+    return True
+
+
 def k3_program_prefill_wait(original, scheduler: Any, *args, **kwargs) -> bool:
     """AROUND Scheduler._should_defer_prefill."""
     from sglang.srt.disaggregation.mode import DisaggregationMode
     from sglang_tpu.envs import envs as tpu_envs
 
     rounds = tpu_envs.SGLANG_TPU_K3_PROGRAM_PREFILL_WAIT_ROUNDS.get()
-    if (
+    if not (
         rounds > 0
         and k3_program_active()
         and scheduler.disaggregation_mode == DisaggregationMode.NULL
-        and prefill_wait_defers(scheduler, rounds)
     ):
+        return original(scheduler, *args, **kwargs)
+    if not tpu_envs.SGLANG_TPU_K3_PROGRAM_PREFILL_WAIT_BOUNDED.get():
+        if prefill_wait_defers(scheduler, rounds):
+            return True
+        return original(scheduler, *args, **kwargs)
+    # Bounded: the interval counts down through the hold every round, and the
+    # hold's count restarts once the prefill runs.
+    interval = original(scheduler, *args, **kwargs)
+    tokens = tpu_envs.SGLANG_TPU_K3_PROGRAM_PREFILL_WAIT_PREDICT_TOKENS.get()
+    if prefill_wait_holds(scheduler, rounds, tokens) or interval:
         return True
-    return original(scheduler, *args, **kwargs)
+    scheduler._k3_prefill_wait_rounds = 0
+    return False
 
 
 def _dp2() -> bool:

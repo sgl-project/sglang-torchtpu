@@ -382,6 +382,128 @@ class TestPrefillWait(CustomTestCase):
         self.assertEqual(original.call_count, 2)
 
 
+class TestBoundedPrefillWait(CustomTestCase):
+    """The wait with sglang's own prefill-decode interval (its real check):
+    by default the two compound, bounded they overlap."""
+
+    def _scheduler(self, interval, decoding=True, waiting=1, outputs=None):
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+
+        reqs = [
+            SimpleNamespace(
+                sampling_params=SimpleNamespace(max_new_tokens=limit),
+                output_ids=[0] * done,
+            )
+            for limit, done in outputs or ()
+        ]
+        running = SimpleNamespace(is_prefill_only=False, reqs=reqs)
+        if outputs is None:
+            running.is_empty = lambda: not decoding
+        else:
+            running.is_empty = lambda: not running.reqs
+        running.batch_size = lambda: 0 if running.is_empty() else 1
+        return SimpleNamespace(
+            running_batch=running,
+            waiting_queue=[object()] * waiting,
+            chunked_req=None,
+            disaggregation_mode=DisaggregationMode.NULL,
+            _prefill_decode_interval_remaining=interval,
+            prefill_decode_interval_min_bs=0,
+            require_mlp_sync=False,
+        )
+
+    def _held_rounds(self, scheduler, grow=0, limit=10_000):
+        """Rounds the prefill is deferred before it runs; each deferred round
+        the decoding requests take ``grow`` tokens and leave at their limit."""
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang_tpu.hooks import k3_program as hooks
+
+        running = scheduler.running_batch
+        for n in range(limit):
+            if not hooks.k3_program_prefill_wait(
+                Scheduler._should_defer_prefill, scheduler, running
+            ):
+                return n
+            for req in running.reqs:
+                req.output_ids += [0] * grow
+            running.reqs = [
+                r
+                for r in running.reqs
+                if r.sampling_params.max_new_tokens is None
+                or len(r.output_ids) < r.sampling_params.max_new_tokens
+            ]
+        return limit
+
+    def _rounds(self, wait, interval, bounded, tokens=0.0, grow=0, **kwargs):
+        from sglang_tpu.hooks import k3_program as hooks
+
+        with (
+            mock.patch.object(hooks, "k3_program_active", return_value=True),
+            tpu_envs.SGLANG_TPU_K3_PROGRAM_PREFILL_WAIT_ROUNDS.override(wait),
+            tpu_envs.SGLANG_TPU_K3_PROGRAM_PREFILL_WAIT_BOUNDED.override(bounded),
+            tpu_envs.SGLANG_TPU_K3_PROGRAM_PREFILL_WAIT_PREDICT_TOKENS.override(tokens),
+        ):
+            return self._held_rounds(self._scheduler(interval, **kwargs), grow=grow)
+
+    def test_the_wait_and_the_interval(self):
+        for wait, interval in ((3, 2), (2, 5), (150, 32), (4, 0)):
+            # By default the wait starts over after each round the interval
+            # adds: (W + 1) * (N + 1) - 1 rounds while requests decode.
+            self.assertEqual(
+                self._rounds(wait, interval, False), (wait + 1) * (interval + 1) - 1
+            )
+            # Bounded: the longer of the two.
+            self.assertEqual(self._rounds(wait, interval, True), max(wait, interval))
+        # Nothing decoding: no wait either way.
+        self.assertEqual(self._rounds(150, 32, True, decoding=False), 0)
+        self.assertEqual(self._rounds(150, 32, False, decoding=False), 0)
+        # A decode that ends releases the prefill either way.
+        for bounded in (False, True):
+            self.assertEqual(
+                self._rounds(150, 32, bounded, grow=1, outputs=[(10, 0)]), 10
+            )
+
+    def test_the_count_starts_again_after_a_prefill(self):
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang_tpu.hooks import k3_program as hooks
+
+        scheduler = self._scheduler(0)
+        with (
+            mock.patch.object(hooks, "k3_program_active", return_value=True),
+            tpu_envs.SGLANG_TPU_K3_PROGRAM_PREFILL_WAIT_ROUNDS.override(3),
+            tpu_envs.SGLANG_TPU_K3_PROGRAM_PREFILL_WAIT_BOUNDED.override(True),
+        ):
+            self.assertEqual(self._held_rounds(scheduler), 3)
+            # The prefill ran and armed the interval; the next chunk waits again.
+            scheduler._prefill_decode_interval_remaining = 2
+            self.assertEqual(self._held_rounds(scheduler), 3)
+            # Nothing waiting resets the count.
+            scheduler._k3_prefill_wait_rounds = 2
+            scheduler.waiting_queue = []
+            self.assertFalse(
+                hooks.k3_program_prefill_wait(
+                    Scheduler._should_defer_prefill, scheduler, scheduler.running_batch
+                )
+            )
+            self.assertEqual(scheduler._k3_prefill_wait_rounds, 0)
+
+    def test_waits_only_for_a_decode_that_ends_within_the_rounds(self):
+        # 4 tokens a round, 3 rounds: a decode 12 tokens from its end is waited
+        # for (to its end), one 13 tokens away is not.
+        self.assertEqual(self._rounds(3, 0, True, 4.0, grow=4, outputs=[(100, 88)]), 3)
+        self.assertEqual(self._rounds(3, 0, True, 4.0, grow=4, outputs=[(100, 87)]), 0)
+        # A far decode leaves the interval alone to decide.
+        self.assertEqual(self._rounds(3, 2, True, 4.0, outputs=[(100, 87)]), 2)
+        # Waits for the decode that ends soon, then not for the long one.
+        both = [(100, 0), (100, 99)]
+        self.assertEqual(self._rounds(3, 0, True, 4.0, grow=4, outputs=both), 1)
+        # A request without a limit never ends soon.
+        self.assertEqual(self._rounds(3, 0, True, 4.0, outputs=[(None, 0)]), 0)
+        # Slower than predicted: the wait stops once the decode can no longer
+        # end within the rounds left.
+        self.assertEqual(self._rounds(3, 0, True, 4.0, grow=1, outputs=[(100, 90)]), 1)
+
+
 class TestPrefillShare(CustomTestCase):
     """Colocated engines defer prefill by rounds sized from the batch."""
 

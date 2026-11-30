@@ -321,6 +321,17 @@ class TpuEnvs:
     # request's time to first token for the decoding requests' inter-token
     # latency (hooks/k3_program.py, k3_program_prefill_wait). 0: off.
     SGLANG_TPU_K3_PROGRAM_PREFILL_WAIT_ROUNDS = EnvInt(0)
+    # That wait, bounded: --prefill-decode-interval counts down through it and
+    # the count starts again only once a prefill runs, so a prefill batch
+    # waits at most max(rounds, interval) decode rounds (otherwise up to
+    # (rounds + 1) * (interval + 1) - 1, or until nothing decodes).
+    SGLANG_TPU_K3_PROGRAM_PREFILL_WAIT_BOUNDED = EnvBool(False)
+    # With the bounded hold: tokens a decoding request takes a round (its
+    # speculative accept length). When set, a prefill is held only while some
+    # decoding request has at most the hold's remaining rounds times this many
+    # tokens left of its max_new_tokens: a decode that runs past the hold is
+    # stalled by the prefill either way, so it does not wait for it. 0: off.
+    SGLANG_TPU_K3_PROGRAM_PREFILL_WAIT_PREDICT_TOKENS = EnvFloat(0.0)
     # K3_PROGRAM decode program: attention data parallelism (1, or 2: two
     # DCP16 groups, k3_programs/sglang_dp.py). A P/D server sets it on the
     # decode only; a colocated server's decode program takes it.
