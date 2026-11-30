@@ -545,8 +545,6 @@ class TpuEnvs:
     # The pipelined global loop also takes the request's last chunks (masked last step) instead
     # of the unpipelined two-stream loop.
     SGLANG_TPU_MUSE_MK_ATTN_TAIL = EnvBool(False)
-    # Sliding-window layers attend two requests per loop trip (their latency chains interleave).
-    SGLANG_TPU_MUSE_MK_ATTN_SWA_PAIR = EnvBool(False)
     # pages_swa windows DMA'd into SMEM instead of the whole table: "auto" (when the two page
     # tables exceed the SMEM budget), "1" or "0" (forced, e.g. to A/B the two paths)
     SGLANG_TPU_MUSE_MK_SWA_WINDOW_TABLE = EnvStr("auto")

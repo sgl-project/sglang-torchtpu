@@ -32,7 +32,6 @@ from sglang_tpu.muse_megakernel_v2.common.scratch import (
 from sglang_tpu.muse_megakernel_v2.common.trace import (
     _scope,
 )
-from sglang_tpu.muse_megakernel_v2.decode.tp.attn import run_requests
 from sglang_tpu.muse_megakernel_v2.decode.tp.ctx import KernelCtx
 
 
@@ -238,6 +237,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     per_geom = k.per_geom
     q = k.q
     rcopy = k.rcopy
+    request_attention_body = k.request_attention_body
     tile_pass = k.tile_pass
     tiled_fold_lhs = k.tiled_fold_lhs
     tsem = k.tsem
@@ -424,7 +424,14 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     with _scope("attn_core"):
         n_req_live = jnp.minimum((n_live + q - 1) // q, c.n_req)
 
-        per_geom(is_global, lambda geo: run_requests(k, geo, l, n_req_live))
+        def run_geom(geo):
+            def req_loop(j, carry):
+                request_attention_body(geo, l, j, n_req_live)
+                return carry
+
+            jax.lax.fori_loop(0, n_req_live, req_loop, 0)
+
+        per_geom(is_global, run_geom)
         kv_out_cp.wait()
 
     if (c.ex_opt or c.tiled_vmem_pads) and R <= c.untiled_max_rows:
