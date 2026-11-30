@@ -898,6 +898,9 @@ class TpuEnvs:
     # IDX_MAXIMA engages only for programs of at most this many rows (verify
     # buckets); extend programs keep the default selection.
     SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS = EnvInt(384)
+    # Index-K writer: merge packed FP8 pages per run of consecutive slots
+    # (bitwise) instead of one masked page select per record.
+    SGLANG_TPU_DSV41_IDX_KWRITE_RUNS = EnvBool(False)
     # Decoder SWA bounded replay: start the decoder tail at the last kv_source layer
     # (core's boundary) instead of after it. That layer's compressed KV
     # and index K are written for every row first (write_tail_source_kv); its
