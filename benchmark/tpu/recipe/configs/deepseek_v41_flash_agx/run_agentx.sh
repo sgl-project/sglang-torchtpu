@@ -33,6 +33,15 @@ RUN_DIR=${RUN_DIR:-$REPO/agentx_runs/deepseek_v41_flash/$(date -u +%Y%m%d_%H%M%S
 MODEL=${MODEL:-/weights/DeepSeek-V4.1-Flash}
 SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-deepseek-ai/DeepSeek-V4.1-Flash}
 TOKENIZER=${TOKENIZER:-$MODEL}
+# MXFP4 Engram table export (engram_mxfp4_convert --layout engram-only): a local
+# directory or gs://... holding one file per Engram table, named like the
+# checkpoint shard it replaces. The shared recipe
+# (deepseek_v41_flash_dspark_universal.py) reads SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR
+# when the config is rendered; without it the server refuses to load weights.
+ENGRAM_TABLE_DIR=${ENGRAM_TABLE_DIR:-${SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR:-}}
+if [ -n "$ENGRAM_TABLE_DIR" ]; then
+    export SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR=$ENGRAM_TABLE_DIR
+fi
 # Simulated DSpark acceptance length for AgentX throughput sweeps (recorded
 # assistant turns). Set EVAL=1 or SIMULATE_ACC_LEN="" for real acceptance.
 SIMULATE_ACC_LEN=${SIMULATE_ACC_LEN-3.51}
@@ -133,6 +142,20 @@ PY
         MODEL="$MODEL" PORT="$SERVER_PORT" \
         "$PYTHON" -m benchmark.tpu.launch_server --config "@$out/server_config.json" --dry-run \
         > "$out/launch_plan.json")
+    check_engram_table_dir "$out/server_config.json"
+}
+
+check_engram_table_dir() {  # server_config.json: stop before booting without the export
+    local value
+    value=$("$PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["runtime_env"].get("SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR", ""))' "$1")
+    if [[ "$value" == REQUIRED:* ]]; then
+        if [[ "${PRINT_ONLY:-0}" == 1 ]]; then
+            echo "[agentx] warning: ENGRAM_TABLE_DIR is not set; the server would refuse to start" >&2
+        else
+            echo "[agentx] set ENGRAM_TABLE_DIR (or SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR) to the MXFP4 Engram table export (engram_mxfp4_convert --layout engram-only)" >&2
+            exit 1
+        fi
+    fi
 }
 
 endpoint_port() {

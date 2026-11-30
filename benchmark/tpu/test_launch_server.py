@@ -318,12 +318,19 @@ class TestDeepSeekV41FlashAgentXRecipes(unittest.TestCase):
             / "benchmark/tpu/recipe/configs/deepseek_v41_flash_agx/run_agentx.sh"
         )
         with tempfile.TemporaryDirectory() as tmp:
+            engram_dir = "gs://bucket/dsv41-engram-mxfp4"
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("ENGRAM_TABLE_DIR", "SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR")
+            }
             env = {
-                **os.environ,
+                **base_env,
                 "PRINT_ONLY": "1",
                 "CONCS": "4 64",
                 "RUN_DIR": tmp,
                 "PYTHON": sys.executable,
+                "ENGRAM_TABLE_DIR": engram_dir,
             }
             subprocess.run(["bash", str(script)], env=env, check=True)
             for conc, expected_max in ((4, 128), (64, 256)):
@@ -336,6 +343,9 @@ class TestDeepSeekV41FlashAgentXRecipes(unittest.TestCase):
                 self.assertTrue(cfg["server_args"]["enable_cache_report"])
                 self.assertEqual(cfg["runtime_env"]["SGLANG_TIMEOUT_KEEP_ALIVE"], "900")
                 self.assertEqual(cfg["runtime_env"]["SGLANG_SIMULATE_ACC_LEN"], "3.51")
+                self.assertEqual(
+                    cfg["runtime_env"]["SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR"], engram_dir
+                )
 
                 plan = json.loads((out / "launch_plan.json").read_text())
                 self.assertIn("--enable-metrics", plan["command"])
@@ -373,10 +383,32 @@ class TestDeepSeekV41FlashAgentXRecipes(unittest.TestCase):
             )
             eval_cfg = json.loads((eval_dir / "c32/server_config.json").read_text())
             self.assertNotIn("SGLANG_SIMULATE_ACC_LEN", eval_cfg["runtime_env"])
+            self.assertEqual(
+                eval_cfg["runtime_env"]["SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR"], engram_dir
+            )
             self.assertFalse((eval_dir / "c32/proxy_command.txt").exists())
             self.assertIn(
                 "--url http://localhost:30000",
                 (eval_dir / "c32/benchmark_command.txt").read_text(),
+            )
+
+            # Without the Engram table export the shared recipe renders its
+            # placeholder (the server would refuse it); PRINT_ONLY only warns.
+            unset_dir = Path(tmp) / "engram_unset"
+            unset_env = {k: v for k, v in env.items() if k != "ENGRAM_TABLE_DIR"}
+            result = subprocess.run(
+                ["bash", str(script)],
+                env={**unset_env, "CONCS": "32", "RUN_DIR": str(unset_dir)},
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("ENGRAM_TABLE_DIR is not set", result.stderr)
+            unset_cfg = json.loads((unset_dir / "c32/server_config.json").read_text())
+            self.assertTrue(
+                unset_cfg["runtime_env"][
+                    "SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR"
+                ].startswith("REQUIRED:")
             )
 
 

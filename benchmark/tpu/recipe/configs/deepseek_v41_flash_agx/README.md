@@ -26,6 +26,13 @@ Each per-concurrency file overrides only what its concurrency needs:
 | `deepseek_v41_flash_dspark_c128.py` | 384 (48) | `[8, 16, 32, 64]` | 8192 (1024) | `SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE=131072`, `SGLANG_SET_CPU_AFFINITY=1` |
 | `deepseek_v41_flash_dspark_c256.py` | 512 (64) | `[8, 16, 32, 64]` | 8192 (1024) | `SGLANG_SET_CPU_AFFINITY=1` |
 
+After its own lines, each per-concurrency recipe calls
+`apply_universal(CONFIG, name="c<N>", except_={...})` from
+`deepseek_v41_flash_dspark_universal.py`, which adds the env set and server args
+shared by every concurrency (including `SGLANG_SET_CPU_AFFINITY=1`, the HBM MXFP4
+Engram tables and the Rust radix TreeCore); `except_` names the shared keys a recipe
+skips, with the reason.
+
 ## One-command AgentX sweep (`run_agentx.sh`)
 
 `run_agentx.sh` runs the full loop for each concurrency point: renders the config
@@ -36,7 +43,17 @@ on `:30000`, starts `affinity_proxy.py` on `:30001`, replays
 (`754356e9a39a`) in an isolated `uv` venv, writes `summary.txt` / `summary.json`,
 and stops both processes.
 
+The shared env set (`deepseek_v41_flash_dspark_universal.py`) serves MXFP4 Engram
+tables, so every run needs `ENGRAM_TABLE_DIR` (or
+`SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR`): the directory, local or `gs://...`, of the
+table export from
+`python sglang_tpu/models/deepseek_v41/engram_mxfp4_convert.py --layout engram-only`
+(one file per Engram table, named like the checkpoint shard it replaces). The examples
+below assume it is exported in the shell.
+
 ```bash
+export ENGRAM_TABLE_DIR=gs://bucket/dsv41-engram-mxfp4
+
 # Full canonical sweep (c4 .. c256, 3600s profiling per point):
 MODEL=/weights/DeepSeek-V4.1-Flash \
     benchmark/tpu/recipe/configs/deepseek_v41_flash_agx/run_agentx.sh
@@ -64,6 +81,10 @@ PRINT_ONLY=1 benchmark/tpu/recipe/configs/deepseek_v41_flash_agx/run_agentx.sh
 
 Useful environment overrides:
 
+- `ENGRAM_TABLE_DIR`: the MXFP4 Engram table export (required; see above). The
+  runner exports it as `SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR` before rendering and stops
+  before booting when the rendered config still holds the recipe's `REQUIRED:`
+  placeholder (`PRINT_ONLY=1` only warns).
 - `CONCS`: space-separated concurrencies (default `"4 8 16 32 64 128 256"`).
 - `SERVER_PORT` / `PROXY_PORT`: server and proxy ports (default `30000` / `30001`).
 - `USE_PROXY`: `1` (default) routes AIPerf through `affinity_proxy.py`; `0` sends
