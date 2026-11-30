@@ -552,6 +552,9 @@ class TpuEnvs:
     # Keep one device copy per DP token-count row of the bucket-padded spec
     # forwards instead of uploading two per forward (decoder_compile_policy.py).
     SGLANG_TPU_DP_COUNT_CACHE = EnvBool(False)
+    # Build the attention-DP device token counts of a bucket-padded decode / spec
+    # forward inside its padding program (compiled_forward_shim), not as two more.
+    SGLANG_TPU_FUSED_DP_COUNTS = EnvBool(False)
     # Debug: also build each device-row forward's metadata on the host from read-back
     # rows and raise if any field differs (adds the reads back).
     SGLANG_TPU_SPEC_DEVICE_ROWS_CHECK = EnvBool(False)
