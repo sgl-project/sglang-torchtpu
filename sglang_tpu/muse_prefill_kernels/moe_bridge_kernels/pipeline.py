@@ -1716,7 +1716,7 @@ def _resolve_b2_pipe_chunks(
         if t_local == 1536:
             return (256, 512, 512, 256) if ep_size >= 16 else (512, 512, 512)
         if t_local == 2048:
-            return (1024, 1024) if ep_size <= 8 else (512, 1024, 512)
+            return (512, 512, 512, 512) if ep_size <= 8 else (512, 1024, 512)
         if t_local == 3072 and ep_size <= 8:
             return (1024, 1024, 1024)
         if t_local >= 2560 and t_local % 512 == 0:
