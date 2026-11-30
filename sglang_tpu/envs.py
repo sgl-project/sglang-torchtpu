@@ -755,7 +755,8 @@ class TpuEnvs:
     SGLANG_TPU_FUSED_RS_LEAN_EPILOGUE = EnvBool(True)
     # e4m3 pair exchange: the first N q8 blocks of each forwarded run of tile g - 2 are summed
     # and quantized inside tile g's GMM1 (co-issued with its matmul) instead of after GMM2.
-    SGLANG_TPU_FUSED_RS_Q8_IN_GMM1 = EnvInt(6)
+    # Unset: 6 from 8192 tokens per call (longer runs per tile), else 3 (measured).
+    SGLANG_TPU_FUSED_RS_Q8_IN_GMM1 = EnvInt(None)
     # With Q8_IN_GMM1: q8 blocks of 8 rows whose row maxima come from a sublane tree (same bytes).
     SGLANG_TPU_FUSED_RS_Q8_TREE = EnvBool(True)
     # With Q8_IN_GMM1: per GMM1 row bucket q8 block counts, "rows:blocks,..." (a bucket takes

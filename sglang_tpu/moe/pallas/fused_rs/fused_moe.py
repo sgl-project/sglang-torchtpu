@@ -452,7 +452,10 @@ def moe_gmm_local_rs_nodedup(
     pair_fp8_rows = pair_exchange and tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_FP8_ROWS.get()
     pair_sum_bf16 = pair_exchange and tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_SUM_BF16.get()
     lean_epilogue = pair_fp8_rows and tpu_envs.SGLANG_TPU_FUSED_RS_LEAN_EPILOGUE.get()
-    q8_in_gmm1 = tpu_envs.SGLANG_TPU_FUSED_RS_Q8_IN_GMM1.get() if pair_fp8_rows else 0
+    q8_env = tpu_envs.SGLANG_TPU_FUSED_RS_Q8_IN_GMM1.get()
+    if q8_env is None:
+        q8_env = 6 if num_tokens >= 8192 else 3
+    q8_in_gmm1 = q8_env if pair_fp8_rows else 0
     q8_tree = bool(q8_in_gmm1) and tpu_envs.SGLANG_TPU_FUSED_RS_Q8_TREE.get()
     pair_mask_offsets = (
         bool(q8_in_gmm1) and tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_MASK_OFFSETS.get()
