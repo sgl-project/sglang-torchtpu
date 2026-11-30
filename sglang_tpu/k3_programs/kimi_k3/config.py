@@ -523,6 +523,17 @@ class KernelConfig:
     # The ring draft kernel stops its Markov chain one slot early: that slot's
     # draft is never verified (DraftConfig.markov_trim).
     ring_draft_markov_trim: bool = False
+    # The ring draft's single op inside the verify's (ring_draft_with_verify)
+    # ends in one small kernel without collectives (dspark.single_epilogue):
+    # the draft kernel reads the ring without writing it back and returns its
+    # new context rows, which the epilogue writes into the donated ring with
+    # their positions, in place, and it builds the emitted tokens, next ids and
+    # control state (draft.lean_epilogue's values) instead of XLA's small ops.
+    # XLA copies a collective kernel's outputs that are its op's, and the
+    # donated ring and positions with them. The draft kernel also takes the
+    # ids and the decisions as its scalar operands. The same ring, positions
+    # and outputs (bit-identical).
+    ring_draft_epilogue_kernel: bool = False
     # MLA DSpark drafts with FP8 pools: the DCP attention stages its pages as
     # [span * 512, 640] in the MXU's native tile (each page DMA retiles a pool
     # block, as attention DP2's plain decode does) instead of the pool's

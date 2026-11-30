@@ -281,6 +281,7 @@ class DsparkDraft:
             flat_norms=kernel_config.active().ring_draft_flat_norms,
             ring_fresh=kernel_config.active().ring_draft_ring_fresh,
             markov_trim=kernel_config.active().ring_draft_markov_trim,
+            epilogue_kernel=kernel_config.active().ring_draft_epilogue_kernel,
         )
         self.mesh, self.rank = kernel_mesh(AXIS, TP_SIZE)
         if self.rank == 0:
@@ -531,8 +532,9 @@ class DsparkDraft:
                 "the ring draft's single op has no verify packet or deferred commit"
             )
         dspark, rows, names = self.dspark, self.dspark.ROWS, self.names
+        epilogue = self.config.epilogue_kernel
         local = dspark.make_fused_draft(
-            self.config, self.mesh, rows, requests=1, local_only=True
+            self.config, self.mesh, rows, requests=1, local_only=True, epilogue=epilogue
         )
         count = len(names)
         lean = self.config.lean_epilogue
@@ -544,6 +546,27 @@ class DsparkDraft:
             cache, positions, aux, logits, previous, ids, state, decisions = args[
                 count:
             ]
+            if epilogue:
+                # KernelConfig.ring_draft_epilogue_kernel: the kernel reads the
+                # ring; dspark.single_epilogue commits its new rows and builds
+                # the outputs lean_epilogue does.
+                vector, new_rows = local(
+                    weights, cache, positions, aux, logits, previous, ids, decisions
+                )
+                vector, emitted, following_ids, state, cache, positions = (
+                    dspark.single_epilogue(
+                        self.config,
+                        control,
+                        rows,
+                        ids,
+                        vector,
+                        state,
+                        new_rows,
+                        cache,
+                        positions,
+                    )
+                )
+                return vector, cache, positions, emitted, following_ids, state
             tokens, base, slot = ids[:rows], ids[rows], ids[2 * rows]
             forced_count, forced_anchor = decisions[0, 0], decisions[0, 1]
             vector, cache, positions = local(

@@ -727,6 +727,124 @@ class TestRingDraftWithVerify(CustomTestCase):
         self.assertEqual(dec.draft_state.cache, "ring2")
 
 
+class TestRingDraftEpilogueKernel(CustomTestCase):
+    """KernelConfig.ring_draft_epilogue_kernel: dspark.single_epilogue (Pallas
+    interpret mode) writes the draft kernel's new context rows into the ring at
+    the slots its write_context_rows uses ((base + k) % window, k < block) and
+    their positions, in place, and returns the vector and the emitted tokens,
+    next ids and control state draft.lean_epilogue builds -- bit for bit, at
+    every accepted count, slot 0 and others, bases inside one 128-row slab,
+    across two and across the window's wrap."""
+
+    def test_matches_lean_epilogue_and_the_kernel_ring_writes(self):
+        import jax
+        from jax.experimental.pallas import tpu as pltpu
+
+        if not hasattr(pltpu, "InterpretParams"):
+            self.skipTest("Pallas TPU interpret mode unavailable")
+        c, control, rows = dspark.DraftConfig(), Control(3, 1, 64), dspark.ROWS
+        width = 2 * c.head_dim
+        size = 3 * rows + 1 + rows * control.pages  # the single op's ids
+        call = jax.jit(
+            lambda *a: dspark.single_epilogue(
+                c, control, rows, *a, interpret=pltpu.InterpretParams()
+            )
+        )
+        rng = np.random.default_rng(3)
+        cases = [  # (base, accepted, slot)
+            (0, 0, 0),
+            (100, 7, 1),
+            (120, 3, 2),
+            (125, 5, 1),
+            (2040, 7, 2),
+            (2044, 2, 1),
+            (2047, 6, 0),
+            (344064, 4, 1),
+            (344061, 1, 2),
+        ]
+        for base, accepted, slot in cases:
+            ring = rng.standard_normal((1, c.layers, c.window, width)).astype(
+                jnp.bfloat16
+            )
+            positions = rng.integers(-1, 9999, (1, c.window)).astype(np.int32)
+            new_rows = rng.standard_normal((c.layers, rows, width)).astype(jnp.bfloat16)
+            vector = rng.integers(0, 163840, (1, 128)).astype(np.int32)
+            vector[0, dspark.OUT_COUNT] = accepted
+            ids = rng.integers(0, 163840, size).astype(np.int32)
+            ids[rows], ids[2 * rows] = base, slot
+            state = rng.integers(0, 99, control.size).astype(np.int32)
+            out = [
+                np.asarray(x)
+                for x in call(
+                    jnp.asarray(ids),
+                    jnp.asarray(vector),
+                    jnp.asarray(state),
+                    jnp.asarray(new_rows),
+                    jnp.asarray(ring),
+                    jnp.asarray(positions),
+                )
+            ]
+            emitted, following, control_state = draft_mod.lean_epilogue(
+                dspark,
+                control,
+                rows,
+                jnp.asarray(vector),
+                jnp.asarray(ids),
+                jnp.asarray(state),
+            )
+            want_ring, want_positions = ring.copy(), positions.copy()
+            for k in range(rows):  # block = ROWS rows, as single_parts calls it
+                want_ring[0, :, (base + k) % c.window] = new_rows[:, k]
+                want_positions[0, (base + k) % c.window] = base + k
+            want = [
+                vector,
+                np.asarray(emitted)[None],
+                np.asarray(following),
+                np.asarray(control_state),
+                want_ring,
+                want_positions,
+            ]
+            self.assertEqual(len(out), len(want))
+            for got, ref in zip(out, want):
+                self.assertEqual(got.shape, ref.shape)
+                np.testing.assert_array_equal(
+                    got.view(np.int16) if got.dtype == jnp.bfloat16 else got,
+                    ref.view(np.int16) if ref.dtype == jnp.bfloat16 else ref,
+                    err_msg=str((base, accepted, slot)),
+                )
+
+    def test_single_parts_route_through_the_epilogue(self):
+        import dataclasses
+
+        d, control = TestRingDraftWithVerify._draft(self), Control(3, 1, 64)
+        d.config = dataclasses.replace(d.config, epilogue_kernel=True)
+        calls = []
+
+        def make_fused_draft(*a, **k):
+            calls.append(("fused", k.get("epilogue")))
+            return lambda *args: ("vector", "rows")
+
+        def single_epilogue(c, ctl, block, ids, vector, state, rows, cache, pos):
+            calls.append(("epilogue", block, ids, vector, state, rows, cache, pos))
+            return ("vector2", "emitted", "following", "state2", "ring2", "pos2")
+
+        with (
+            mock.patch.object(dspark, "make_fused_draft", make_fused_draft),
+            mock.patch.object(dspark, "single_epilogue", single_epilogue),
+        ):
+            step, d_in, d_out, donated, _ = d.single_parts(control)
+            out = step("w", "ring", "pos", "aux", "logits", "prev", "ids", "st", "dec")
+        self.assertEqual(calls[0], ("fused", True))
+        self.assertEqual(
+            calls[1],
+            ("epilogue", dspark.ROWS, "ids", "vector", "st", "rows", "ring", "pos"),
+        )
+        self.assertEqual(
+            out, ("vector2", "ring2", "pos2", "emitted", "following", "state2")
+        )
+        self.assertEqual(donated, (1, 2))
+
+
 class TestDraftRevision(CustomTestCase):
     def test_revision_pinned_checkpoint(self):
         with mock.patch(
