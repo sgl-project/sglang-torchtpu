@@ -2655,6 +2655,13 @@ def fs_combine_chunk(t_local, topk):
     return 0
 
 
+def fold_scaled_add(routed, addend, scale):
+    """addend + routed * scale in the routed output's dtype: the scale and the
+    shared-expert add as the MoE layer's caller applies them to its outputs
+    (two ops in that dtype, each result rounded)."""
+    return addend + routed * jnp.asarray(scale, routed.dtype)
+
+
 def _build_combine_fs_kernel(
     *, t_local, topk, hidden, lane_blocks, wire_dtype, out_dtype
 ):
@@ -2877,15 +2884,284 @@ _COMBINE_CACHE = {}
 _COMBINE_CACHE_LOCK = threading.Lock()
 
 
+def _build_combine_fs_fold_kernel(
+    *, t_local, topk, hidden, lane_blocks, wire_dtype, out_dtype, out_scale
+):
+    """The fs combine with the shared-expert fold (SGLANG_TPU_DSV41_FUSED_EP_PUSH_SHARED_INOP).
+    Kept apart from _build_combine_fs_kernel so the unfolded combine's program
+    (table staging included) is the one built before the fold existed.
+
+    out[i] = sum_k scales[scl[i, k]] * w[i, k] * arrivals[pos[i, k]].
+
+    v2's combine with the arrival-scale lookup folded in: `scl` (the clamped
+    mirror element) indexes the flattened arrival scale mirror in SMEM rather
+    than through an XLA gather, which the SparseCore offloads and serializes
+    behind its other work. Same f32 coefficient, same order over k.
+
+    The kernel is a pipeline of chunks of `ch` tokens: chunk c waits for its
+    topk * ch arrival rows (one DMA a row, started FS_COMBINE_LEAD chunks
+    earlier into ring slot c % FS_COMBINE_RING), starts chunk c + lead's rows,
+    sums its tokens and stores them. The time goes to the per-slot scalar
+    work (a row's DMA, its coefficient) beside the per-element vector work,
+    so both are kept to the minimum:
+
+    * Every SMEM read in the loop has a static address. The tables are read
+      a block of FS_COMBINE_RING chunks at a time, each block's slice staged
+      by DMA into one of two fixed SMEM buffers, and the loop body is
+      unrolled over the two; a dynamic index would cost an address add per
+      read. The pos slice is the one lead chunks ahead.
+    * The coefficient scales[scl] * w is formed on the vector unit from the
+      two splats: the same f32 product, one scalar op a slot fewer.
+    * A token is summed in the arrival row's layout ([lane blocks, 128], the
+      token's hidden axis along sublanes) and stored in f32; the output tile
+      group is read back with a sublane-strided load, one lane block of 16
+      tokens at a time, and rounded to bf16 there.
+
+    With `out_scale`, the call also takes the token mask and an addend of the
+    output's shape and returns what the layer's caller would make of them:
+    the combine, zero on masked rows, rounded, times out_scale, rounded, plus
+    the addend, rounded (see `fold_scaled_add`). The addend's rows are fetched
+    beside the chunk's arrival rows.
+    """
+    ch = fs_combine_chunk(t_local, topk)
+    assert ch, (t_local, topk)
+    ring, lead = FS_COMBINE_RING, FS_COMBINE_LEAD
+    gt = COMBINE_GROUP
+    lanes = HIDDEN_LANE_BLOCK
+    blk = ring * ch
+    n_blocks = t_local // blk
+    n_tab = topk * blk
+    # A token's f32 sum, padded to whole registers in the accumulator.
+    acc_rows = align_up(lane_blocks, 8)
+    # Block b reads its own tokens' scl and w and starts the rows of the
+    # tokens lead chunks past its own, so its pos slice is `shift` entries
+    # later. Each slice is staged as the tile-aligned window around it; its
+    # offset in the window is static per buffer (fs_combine_chunk). The
+    # tables are padded so that every window lies inside them.
+    shift = topk * lead * ch
+    window = align_up(n_tab, _TABLE_TILE) + _TABLE_TILE
+    table_len = align_up((n_blocks - 1) * n_tab + shift + window, _TABLE_TILE)
+
+    def at(buf, base):
+        """(window start, slice offset in it) of block b's slice that starts
+        `base` entries into the block, for b of parity buf."""
+        off = (buf * n_tab + base) % _TABLE_TILE
+        return buf * n_tab + base - off, off
+
+    # The loop covers pairs of blocks; the last two or three are unrolled
+    # after it, the last one starting no rows past the end.
+    tail = 2 + n_blocks % 2
+    fold = out_scale is not None
+
+    def kernel(*refs):
+        if fold:
+            pos_sm, scales_sm, keep_sm, pos_hbm, scl_hbm, tw_hbm, arr_hbm, add_hbm = (
+                refs[:8]
+            )
+            refs = refs[8:]
+        else:
+            pos_sm, scales_sm, pos_hbm, scl_hbm, tw_hbm, arr_hbm = refs[:6]
+            refs = refs[6:]
+        out_hbm, pos_st, scl_st, tw_st, rows_vm, acc_vm, out_vm = refs[:7]
+        row_sems, out_sems, tab_sems, *add_scratch = refs[7:]
+
+        def add_copy(c, slot):
+            add_vm, add_sems = add_scratch
+            return pltpu.make_async_copy(
+                add_hbm.at[pl.ds(c * ch, ch)], add_vm.at[slot], add_sems.at[slot]
+            )
+
+        def stage_copies(b, buf):
+            # b - buf is even, so (b - buf) * n_tab is whole tiles.
+            pair = (b - buf) * n_tab
+            dst = pl.ds(buf * window, window)
+            copies = []
+            for i, (src, st, base) in enumerate(
+                ((pos_hbm, pos_st, shift), (scl_hbm, scl_st, 0), (tw_hbm, tw_st, 0))
+            ):
+                start = pl.multiple_of(pair + at(buf, base)[0], _TABLE_TILE)
+                copies.append(
+                    pltpu.make_async_copy(
+                        src.at[pl.ds(start, window)], st.at[dst], tab_sems.at[i, buf]
+                    )
+                )
+            return copies
+
+        def start_row(p, slot, u, k):
+            # Alternate queues by slot: an in-order queue retires a small
+            # descriptor slower than its bytes. Both signal the slot's one
+            # semaphore, which counts bytes and not descriptors.
+            pltpu.make_async_copy(
+                arr_hbm.at[p], rows_vm.at[slot, k * ch + u], row_sems.at[slot]
+            ).start(priority=k % 2)
+
+        def coef(buf, e):
+            e += buf * window + at(buf, 0)[1]
+            c = jnp.full((8, lanes), scales_sm[scl_st[e]], jnp.float32)
+            c = c * jnp.full((8, lanes), tw_st[e], jnp.float32)
+            return jnp.tile(c, (pl.cdiv(lane_blocks, 8), 1))[:lane_blocks]
+
+        def one_chunk(b, buf, r, last):
+            slot, nslot = r, (r + lead) % ring
+            pos_at = buf * window + at(buf, shift)[1]
+            pltpu.make_async_copy(
+                rows_vm.at[slot], rows_vm.at[slot], row_sems.at[slot]
+            ).wait()
+            starts = not (last and r + lead >= ring)
+            if fold:
+                add_copy(0, slot).wait()
+                if starts:
+                    add_copy(b * ring + r + lead, nslot).start()
+
+            @pl.when(b > 0)
+            def _():
+                pltpu.make_async_copy(
+                    out_vm.at[slot], out_vm.at[slot], out_sems.at[slot]
+                ).wait()
+
+            for u in range(ch):
+                e0 = (r * ch + u) * topk
+                if starts:
+                    for k in range(topk):
+                        start_row(pos_st[pos_at + e0 + k], nslot, u, k)
+                acc = None
+                for k in range(topk):
+                    term = rows_vm[slot, k * ch + u].astype(jnp.float32) * coef(
+                        buf, e0 + k
+                    )
+                    acc = term if acc is None else acc + term
+                if fold:
+                    keep = keep_sm[b * blk + r * ch + u] != 0
+                    acc = jnp.where(keep, acc, jnp.zeros_like(acc))
+                g, gu = divmod(u, gt)
+                acc_vm[g, pl.ds(gu * acc_rows, lane_blocks)] = acc
+            for g in range(ch // gt):
+                for lb in range(lane_blocks):
+                    tile = (slot, pl.ds(g * gt, gt), pl.ds(lb * lanes, lanes))
+                    v = acc_vm[g, pl.ds(lb, gt, stride=acc_rows)].astype(out_dtype)
+                    if fold:
+                        v = fold_scaled_add(v, add_scratch[0][tile], out_scale)
+                    out_vm[tile] = v
+            pltpu.make_async_copy(
+                out_vm.at[slot],
+                out_hbm.at[pl.ds(b * blk + r * ch, ch)],
+                out_sems.at[slot],
+            ).start()
+
+        def one_block(b, buf, last=False):
+            for cp in stage_copies(b, buf):
+                cp.wait()
+            if not last:
+                for cp in stage_copies(b + 1, 1 - buf):
+                    cp.start()
+            for r in range(ring):
+                one_chunk(b, buf, r, last)
+
+        def block_pair(j, carry):
+            for buf in range(2):
+                one_block(2 * j + buf, buf)
+            return carry
+
+        for cp in stage_copies(0, 0):
+            cp.start()
+        for c in range(lead):
+            for u in range(ch):
+                for k in range(topk):
+                    start_row(pos_sm[(c * ch + u) * topk + k], c, u, k)
+            if fold:
+                add_copy(c, c).start()
+        lax.fori_loop(0, (n_blocks - tail) // 2, block_pair, jnp.int32(0))
+        for i in range(tail):
+            one_block(
+                n_blocks - tail + i,
+                i % 2,
+                last=i == tail - 1,
+            )
+        for s in range(ring):
+            pltpu.make_async_copy(out_vm.at[s], out_vm.at[s], out_sems.at[s]).wait()
+
+    hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
+    add_scratch = (
+        (
+            pltpu.VMEM((ring, ch, hidden), out_dtype),
+            pltpu.SemaphoreType.DMA((ring,)),
+        )
+        if fold
+        else ()
+    )
+    call = pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2 + fold,
+            in_specs=[hbm] * (4 + fold),
+            out_specs=hbm,
+            scratch_shapes=(
+                pltpu.SMEM((2 * window,), jnp.int32),
+                pltpu.SMEM((2 * window,), jnp.int32),
+                pltpu.SMEM((2 * window,), jnp.float32),
+                pltpu.VMEM((ring, topk * ch, lane_blocks, lanes), wire_dtype),
+                pltpu.VMEM((ch // gt, gt * acc_rows, lanes), jnp.float32),
+                pltpu.VMEM((ring, ch, hidden), out_dtype),
+                pltpu.SemaphoreType.DMA((ring,)),
+                pltpu.SemaphoreType.DMA((ring,)),
+                pltpu.SemaphoreType.DMA((3, 2)),
+                *add_scratch,
+            ),
+            grid=(),
+        ),
+        out_shape=jax.ShapeDtypeStruct((t_local, hidden), out_dtype),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=host.vmem_limit(), disable_bounds_checks=True
+        ),
+        name=f"moe_v2_combine_t{t_local}_k{topk}_c{ch}_r{ring}_l{lead}_fs"
+        + ("_add" if fold else ""),
+    )
+
+    def fn(arrivals, arrival_scales, scl, topk_weights, pos, keep=None, addend=None):
+        # Every table flattens TOKEN-major, like v2's combine, padded to
+        # table_len (the pad lands in the flattening copy). pos rides scalar
+        # prefetch for the first lead chunks' rows and HBM for the rest.
+        def flat(table, dtype):
+            table = table.astype(dtype).reshape(-1)
+            return jnp.pad(table, (0, table_len - table.size))
+
+        pos = flat(pos, jnp.int32)
+        scales = arrival_scales.astype(jnp.float32).reshape(-1)
+        tables = (
+            pos,
+            flat(scl, jnp.int32),
+            flat(topk_weights, jnp.float32),
+            arrivals,
+        )
+        if not fold:
+            return call(pos, scales, *tables)
+        return call(pos, scales, keep.astype(jnp.int32).reshape(-1), *tables, addend)
+
+    return fn
+
+
+_COMBINE_CACHE = {}
+_COMBINE_CACHE_LOCK = threading.Lock()
+
+
 def build_combine_fs_kernel(**kwargs):
-    """Memoizing front door for _build_combine_fs_kernel."""
+    """Memoizing front door for _build_combine_fs_kernel, or for
+    _build_combine_fs_fold_kernel when out_scale is given."""
+    out_scale = kwargs.pop("out_scale", None)
+    if out_scale is not None:
+        kwargs["out_scale"] = out_scale
     key = tuple(sorted((k, str(v)) for k, v in kwargs.items()))
     fn = _COMBINE_CACHE.get(key)
     if fn is None:
         with _COMBINE_CACHE_LOCK:
             fn = _COMBINE_CACHE.get(key)
             if fn is None:
-                fn = _build_combine_fs_kernel(**kwargs)
+                build = (
+                    _build_combine_fs_kernel
+                    if out_scale is None
+                    else _build_combine_fs_fold_kernel
+                )
+                fn = build(**kwargs)
                 _COMBINE_CACHE[key] = fn
     return fn
 
@@ -3021,6 +3297,180 @@ def _build_combine_decode_kernel(
             arrivals,
         )
 
+    return fn
+
+
+# Rows of a chunk in the chunked decode combine: two chunks in flight hold as many
+# rows and SMEM scale sublanes (2 * 32 * topk) as the one-pass combine does at its
+# COMBINE_TOKENS cap, so the in-flight DMA count stays inside what that kernel
+# already runs.
+DECODE_CHUNK_TOKENS = 32
+
+
+def decode_chunk_tokens(t_local):
+    """Chunk rows for the chunked decode combine at t_local, or 0 where it does
+    not apply: above the one-pass combine's COMBINE_TOKENS cap, below the
+    pipelined combine's floor, whole bf16 output tiles, and a chunk (a multiple
+    of COMBINE_GROUP, at most DECODE_CHUNK_TOKENS) that divides t_local."""
+    if (
+        combine_step_tokens(t_local)
+        or t_local <= COMBINE_TOKENS
+        or t_local % COMBINE_GROUP
+    ):
+        return 0
+    ch = DECODE_CHUNK_TOKENS
+    while ch >= COMBINE_GROUP:
+        if not t_local % ch and not ch % COMBINE_GROUP:
+            return ch
+        ch -= COMBINE_GROUP
+    return 0
+
+
+def _build_combine_decode_chunked_kernel(
+    *, t_local, topk, mirror_lanes, lane_blocks, wire_dtype, out_dtype
+):
+    """The one-pass decode combine (_build_combine_decode_kernel) over chunks of
+    decode_chunk_tokens(t_local) tokens, for 64 < t_local < 256 (the c256
+    verify step's 96 rows a shard). Chunk c + 1's rows and scale sublanes are
+    fetched while chunk c is reduced, on the other parity's semaphores.
+
+    Per token the arithmetic is the one-pass kernel's: the same f32 coefficient
+    scales[scl] * w, the same order over k, one cast to out_dtype.
+    """
+    ch = decode_chunk_tokens(t_local)
+    assert ch, t_local
+    n_chunks = t_local // ch
+    m = ch * topk
+    gt = COMBINE_GROUP
+    hidden = lane_blocks * HIDDEN_LANE_BLOCK
+
+    def kernel(
+        pos_sm,
+        sub_sm,
+        lane_sm,
+        tw_sm,
+        scales_hbm,
+        arr_hbm,
+        out_ref,
+        rows_vm,
+        scl_sm,
+        tile_vm,
+        sems,
+    ):
+        def issue(c, par):
+            def start(ii, carry):
+                i = c * ch + ii
+                for k in range(topk):
+                    j = i * topk + k
+                    pltpu.make_async_copy(
+                        arr_hbm.at[pos_sm[j]],
+                        rows_vm.at[par, k * ch + ii],
+                        sems.at[2 * par],
+                    ).start(priority=k % 2)
+                    pltpu.make_async_copy(
+                        scales_hbm.at[pl.ds(sub_sm[j], 1)],
+                        scl_sm.at[par, pl.ds(ii * topk + k, 1)],
+                        sems.at[2 * par + 1],
+                    ).start()
+                return carry
+
+            lax.fori_loop(0, ch, start, jnp.int32(0))
+
+        def wait(par):
+            # DMA semaphores count bytes: one wait the size of each buffer half.
+            pltpu.make_async_copy(
+                scl_sm.at[par], scl_sm.at[par], sems.at[2 * par + 1]
+            ).wait()
+            pltpu.make_async_copy(
+                rows_vm.at[par], rows_vm.at[par], sems.at[2 * par]
+            ).wait()
+
+        def reduce(c, par):
+            def reduce_token(ii, carry):
+                i = c * ch + ii
+                acc = None
+                for k in range(topk):
+                    j = i * topk + k
+                    jj = ii * topk + k
+                    c_val = scl_sm[par, jj, lane_sm[j]] * tw_sm[j]
+                    term = rows_vm[par, k * ch + ii].astype(jnp.float32) * c_val
+                    acc = term if acc is None else acc + term
+                tile_vm[i] = cast(jax.Array, acc).astype(out_dtype)
+                return carry
+
+            lax.fori_loop(0, ch, reduce_token, jnp.int32(0))
+
+        issue(0, 0)
+        for c in range(n_chunks):
+            par = c % 2
+            if c + 1 < n_chunks:
+                issue(c + 1, 1 - par)
+            wait(par)
+            reduce(c, par)
+        for g in range(t_local // gt):
+            out_ref[pl.ds(g * gt, gt)] = tile_vm[pl.ds(g * gt, gt)].reshape(gt, hidden)
+
+    rows_bytes = (
+        2 * m * lane_blocks * HIDDEN_LANE_BLOCK * jnp.dtype(wire_dtype).itemsize
+    )
+    tile_bytes = t_local * hidden * jnp.dtype(out_dtype).itemsize
+    call = pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=4,
+            in_specs=[pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)] * 2,
+            out_specs=pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM),
+            scratch_shapes=(
+                pltpu.VMEM((2, m, lane_blocks, HIDDEN_LANE_BLOCK), wire_dtype),
+                pltpu.SMEM((2, m, mirror_lanes), jnp.float32),
+                pltpu.VMEM((t_local, lane_blocks, HIDDEN_LANE_BLOCK), out_dtype),
+                pltpu.SemaphoreType.DMA((4,)),
+            ),
+            grid=(),
+        ),
+        out_shape=jax.ShapeDtypeStruct((t_local, hidden), out_dtype),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=rows_bytes + 2 * tile_bytes + (2 << 20),
+            disable_bounds_checks=True,
+        ),
+        name=f"moe_combine_decode_chunked_t{t_local}_c{ch}_k{topk}",
+    )
+
+    @jax.jit
+    def pinned_call(pos, sub, lane, tw, arrival_scales, arrivals):
+        return call(
+            pos,
+            sub,
+            lane,
+            tw,
+            pltpu.with_memory_space_constraint(arrival_scales, pltpu.HBM),
+            pltpu.with_memory_space_constraint(arrivals, pltpu.HBM),
+        )
+
+    def fn(arrivals, arrival_scales, scl, topk_weights, pos):
+        scl = scl.astype(jnp.int32).reshape(-1)
+        return pinned_call(
+            pos.astype(jnp.int32).reshape(-1),
+            scl // mirror_lanes,
+            scl % mirror_lanes,
+            topk_weights.astype(jnp.float32).reshape(-1),
+            arrival_scales.astype(jnp.float32),
+            arrivals,
+        )
+
+    return fn
+
+
+def build_combine_decode_chunked_kernel(**kwargs):
+    """Memoizing front door for _build_combine_decode_chunked_kernel."""
+    key = ("decode_chunked",) + tuple(sorted((k, str(v)) for k, v in kwargs.items()))
+    fn = _COMBINE_CACHE.get(key)
+    if fn is None:
+        with _COMBINE_CACHE_LOCK:
+            fn = _COMBINE_CACHE.get(key)
+            if fn is None:
+                fn = _build_combine_decode_chunked_kernel(**kwargs)
+                _COMBINE_CACHE[key] = fn
     return fn
 
 

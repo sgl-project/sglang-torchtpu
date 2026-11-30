@@ -80,10 +80,13 @@ from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.host import (
     run_tables,
 )
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.kernel import (
+    build_combine_decode_chunked_kernel,
     build_combine_decode_kernel,
     build_combine_fs_kernel,
     build_push_moe_kernel,
+    decode_chunk_tokens,
     decode_combine_applies,
+    fold_scaled_add,
     fs_combine_chunk,
 )
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.plan_kernel_k512 import (
@@ -108,7 +111,28 @@ from sglang_tpu.moe.pallas.fused_moe_v2.router_ops import pallas_select
 from sglang_tpu.moe.pallas.fused_moe_v2.token_parallel import TokenReplicaLayout
 
 logger = get_logger(__name__)
+
+_SHARED_INOP_LOGGED: set = set()
+
+
+def _log_shared_inop(rows: int, kernel: str, split: bool) -> None:
+    """Once per (rows, kernel, split), at lowering: the in-op shared expert ran
+    inside this op (scope moe_shared_expert), as the fused Pallas kernel
+    (fp8_swiglu_mlp.SHARED_EXPERT_TUNING shapes) or as XLA matmuls."""
+    key = (rows, kernel, split)
+    if key not in _SHARED_INOP_LOGGED:
+        _SHARED_INOP_LOGGED.add(key)
+        logger.info(
+            "[dsv41] site=fused_ep_shared_inop rows=%d used=True kernel=%s split=%s",
+            rows,
+            kernel,
+            split,
+        )
+
+
 _LOGGED_PATHS: set = set()
+# fp8_linear._quantize_activation_per_row's floor on the per-row activation scale.
+SERVING_ACT_SCALE_FLOOR = 1e-12
 
 
 def _log_path(t_local: int, path: str, used: bool) -> None:
@@ -155,13 +179,50 @@ def _pack_routing_exchange(pairs, scale_bits, counts, layout):
     return jnp.concatenate(parts)
 
 
+def decode_chunked_combine() -> bool:
+    """SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED: combine 64 < t_local < 256
+    steps in the chunked one-pass decode combine (default off)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED.get())
+
+
+def decode_chunked_min_rows() -> int:
+    """SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED_MIN_ROWS: the fewest rows a
+    shard for which the chunked combine is used (default 128)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return int(tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED_MIN_ROWS.get())
+
+
+def decode_chunked_applies(t_local: int) -> bool:
+    """The chunked decode combine serves this step: env on, at least the row
+    floor, and a chunk size that divides the step."""
+    return (
+        decode_chunked_combine()
+        and t_local >= decode_chunked_min_rows()
+        and bool(decode_chunk_tokens(t_local))
+    )
+
+
 def _combine_arrivals_fs(
-    arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype, decode=True
+    arrivals,
+    arrival_scales,
+    pos,
+    mirror_pos,
+    topk_weights,
+    out_dtype,
+    decode=True,
+    fold=None,
 ):
     """v2's `_combine_arrivals`, with the arrival-scale lookup done inside the
     combine kernel (see kernel._build_combine_fs_kernel) where that kernel
     applies, the one-pass decode combine (kernel._build_combine_decode_kernel)
-    at decode sizes where `decode`, and v2's XLA epilogue everywhere else."""
+    at decode sizes where `decode`, and v2's XLA epilogue everywhere else.
+
+    `fold` = (keep [t_local] bool, addend [t_local, hidden], scale) returns
+    kernel.fold_scaled_add(combined zeroed where not keep, addend, scale)
+    instead, inside the fs kernel where it applies."""
     t_local, topk = pos.shape
     recv_rows, lane_blocks, lanes = arrivals.shape
     mirror_sublanes, tile_m = arrival_scales.shape
@@ -181,22 +242,46 @@ def _combine_arrivals_fs(
             wire_dtype=arrivals.dtype,
             out_dtype=out_dtype,
         )
-        return combine(arrivals, arrival_scales, scl, topk_weights, rows)
+        combined = combine(arrivals, arrival_scales, scl, topk_weights, rows)
+        return combined if fold is None else _fold(combined, *fold)
+    if decode and decode_chunked_combine():
+        chunked = decode_chunked_applies(t_local)
+        _log_path(t_local, "decode_combine_chunked", chunked)
+        if chunked:
+            combine = build_combine_decode_chunked_kernel(
+                t_local=t_local,
+                topk=topk,
+                mirror_lanes=tile_m,
+                lane_blocks=lane_blocks,
+                wire_dtype=arrivals.dtype,
+                out_dtype=out_dtype,
+            )
+            combined = combine(arrivals, arrival_scales, scl, topk_weights, rows)
+            return combined if fold is None else _fold(combined, *fold)
     # v2's step rule keeps its COMBINE_MIN_TOKENS floor; the fs kernel tiles
     # by its own chunk.
-    if not (combine_step_tokens(t_local) and fs_combine_chunk(t_local, topk)):
-        return _combine_arrivals(
-            arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype
+    if combine_step_tokens(t_local) and fs_combine_chunk(t_local, topk):
+        combine = build_combine_fs_kernel(
+            t_local=t_local,
+            topk=topk,
+            hidden=lane_blocks * lanes,
+            lane_blocks=lane_blocks,
+            wire_dtype=arrivals.dtype,
+            out_dtype=out_dtype,
+            out_scale=None if fold is None else fold[2],
         )
-    combine = build_combine_fs_kernel(
-        t_local=t_local,
-        topk=topk,
-        hidden=lane_blocks * lanes,
-        lane_blocks=lane_blocks,
-        wire_dtype=arrivals.dtype,
-        out_dtype=out_dtype,
+        operands = (arrivals, arrival_scales, scl, topk_weights, rows)
+        return combine(*operands, *(() if fold is None else fold[:2]))
+    combined = _combine_arrivals(
+        arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype
     )
-    return combine(arrivals, arrival_scales, scl, topk_weights, rows)
+    return combined if fold is None else _fold(combined, *fold)
+
+
+def _fold(combined, keep, addend, scale):
+    """`_combine_arrivals_fs`'s `fold` on a combined output."""
+    combined = jnp.where(keep[:, None], combined, jnp.zeros_like(combined))
+    return fold_scaled_add(combined, addend, scale)
 
 
 def _repeat_bits(bits, repeats):
@@ -345,6 +430,7 @@ def fused_ep_moe_push(
     expert_load=None,
     shared_expert=None,
     shared_limit=None,
+    shared_output_scale=None,
 ):
     """Push implementation of fused_ep_moe_v2's fused stage.
 
@@ -418,6 +504,15 @@ def fused_ep_moe_push(
     has_shared = shared_expert is not None
     if has_shared and (len(shared_expert) != 4 or shared_limit is None):
         raise ValueError("shared_expert is (w13, s13, w2, s2) with a shared_limit")
+    if shared_output_scale is not None and not has_shared:
+        raise ValueError(
+            "shared_output_scale scales the routed output for a shared add"
+        )
+    # In-op (folded) shared expert: quantize its activations with the serving
+    # dense FP8 linear's floored scale, as the TP1 shared expert it replaces does.
+    shared_scale_floor = (
+        SERVING_ACT_SCALE_FLOOR if shared_output_scale is not None else None
+    )
     # Global experts the router scores; without a layout, one slot each.
     e_logical = gating.shape[1] if has_expert_slot else e_total
     if has_expert_slot and (
@@ -1076,6 +1171,21 @@ def fused_ep_moe_push(
                 (me * t_local, 0),
                 (t_local, topk),
             )
+        # A row that routed nowhere read arrival rows nobody wrote; its weight is
+        # zero, but zero times an unwritten NaN is not: such rows are zeroed.
+        fold = None
+        if shared_output_scale is not None:
+            if shared_out[0].dtype != out_dtype:
+                raise ValueError(
+                    f"the shared output is {shared_out[0].dtype}, the routed "
+                    f"{jnp.dtype(out_dtype).name}: the folded add takes one dtype"
+                )
+            # The shared expert ran on the shard's own rows, the combine's
+            # only when no replica group splits them.
+            if len(token_layout.groups[0]) != 1:
+                raise ValueError("the folded shared add needs unsplit token rows")
+            fold = (row_routes.reshape(-1), shared_out[0], shared_output_scale)
+            shared_out = ()
         combined = _combine_arrivals_fs(
             arrivals,
             arrival_scales,
@@ -1084,10 +1194,10 @@ def fused_ep_moe_push(
             topk_weights,
             out_dtype,
             decode=decode_combine,
+            fold=fold,
         )
-        # A row that routed nowhere read arrival rows nobody wrote; its weight is
-        # zero, but zero times an unwritten NaN is not.
-        combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
+        if fold is None:
+            combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
         out = token_layout.restore(combined, ax)
         outs = (out,) + (() if updated_load is None else (updated_load,))
         outs += tuple(shared_out)
@@ -1126,11 +1236,27 @@ def fused_ep_moe_push(
         if shared_l is not None:
             assert shared_limit is not None
             w13, s13, w2, s2 = shared_l
+            floor_kw = (
+                {}
+                if shared_scale_floor is None
+                else {"scale_floor": shared_scale_floor}
+            )
+            _log_shared_inop(
+                int(x_l.shape[0]),
+                "pallas" if shared_expert_fused(x_l, *shared_l) else "xla",
+                bool(split_shared),
+            )
             if split_shared:
-                shared_fn = functools.partial(fp8_swiglu_down, w2=w2, s2=s2)
+                shared_fn = functools.partial(fp8_swiglu_down, w2=w2, s2=s2, **floor_kw)
             else:
                 shared_fn = functools.partial(
-                    fp8_swiglu_mlp, w13=w13, s13=s13, w2=w2, s2=s2, limit=shared_limit
+                    fp8_swiglu_mlp,
+                    w13=w13,
+                    s13=s13,
+                    w2=w2,
+                    s2=s2,
+                    limit=shared_limit,
+                    **floor_kw,
                 )
         if exchange_row_gather:
             # The sorted rows are copied by the exchange kernel itself.
@@ -1165,7 +1291,7 @@ def fused_ep_moe_push(
                 shared_in, handle = lax.optimization_barrier((shared_in, handle))
                 with jax.named_scope("moe_shared_expert"):
                     shared_in = fp8_swiglu_gate_up(
-                        shared_in, w13, s13, limit=shared_limit
+                        shared_in, w13, s13, limit=shared_limit, **floor_kw
                     )
                 shared_in, handle = lax.optimization_barrier((shared_in, handle))
                 exchange, q_sorted, *pre_tables, exchange_slab = done(
@@ -1320,7 +1446,16 @@ def fused_ep_moe_push(
         bool(decode_combine),
         bool(fuse_metadata),
     )
-    out_specs = (P(ax),) + ((P(),) if has_expert_load else ()) + ((P(ax),) * has_shared)
+    # Options added after the key above: appended only when on, so every
+    # default build keeps its key.
+    if decode_combine and decode_chunked_combine():
+        key += (("decode_chunked", decode_chunked_min_rows()),)
+    if shared_output_scale is not None:
+        key += (("shared_output_scale", float(shared_output_scale)),)
+    returns_shared = has_shared and shared_output_scale is None
+    out_specs = (
+        (P(ax),) + ((P(),) if has_expert_load else ()) + ((P(ax),) * returns_shared)
+    )
     out_specs = out_specs if len(out_specs) > 1 else out_specs[0]
     sm = _LAYER_SM_CACHE.get(key)
     if sm is None:

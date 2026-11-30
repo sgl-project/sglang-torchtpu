@@ -1409,3 +1409,66 @@ def test_push_options_accept_every_env_forwarded_option():
         )
         == options
     )
+
+
+def test_shared_inop_key_and_name():
+    base = (8, TOPK, True, SCALE, I, "ep")
+    plain = op_mod._op_key(*base, dispatch=fe.DISPATCH_PUSH)
+    shared = op_mod._op_key(*base, dispatch=fe.DISPATCH_PUSH, shared_limit=10.0)
+    assert not op_mod.key_has_shared(plain) and len(plain) == 10
+    assert op_mod.key_has_shared(shared) and len(shared) == 13
+    assert shared[10:] == (False, False, 10.0)
+    name = op_mod._op_name(*base, dispatch=fe.DISPATCH_PUSH, shared_limit=10.0)
+    assert name.endswith("_sh10") and name != op_mod._op_name(
+        *base, dispatch=fe.DISPATCH_PUSH
+    )
+    placed = op_mod._op_key(
+        *base, dispatch=fe.DISPATCH_PUSH, placed=True, shared_limit=10.0
+    )
+    assert placed[10:] == (True, False, 10.0)
+
+
+def test_shared_inop_forward_skips_the_outside_add(monkeypatch):
+    t = 6
+    key = op_mod._op_key(
+        2, TOPK, True, SCALE, I, "ep", dispatch=fe.DISPATCH_PUSH, shared_limit=10.0
+    )
+    moe = SimpleNamespace(
+        **{op_mod._KEY_ATTR: key},
+        _forward_shared_experts=lambda h: pytest.fail("outside shared add ran"),
+    )
+    fb = SimpleNamespace(dp_padding_mode=MaxLen(), global_num_tokens_cpu=[t, t])
+    monkeypatch.setattr(
+        op_mod, "local_gating_logits", lambda m, h, n: torch.zeros(t, 8)
+    )
+    monkeypatch.setattr(op_mod, "real_row_count", lambda fb: None)
+    monkeypatch.setattr(op_mod, "apply_fused_ep", lambda m, h, g: h * 3)
+    h = torch.randn(t, H)
+    assert torch.equal(op_mod.forward_fused_ep_moe(moe, h, fb), h * 3)
+
+
+def test_shared_inop_operands_and_limit_checks():
+    k, n_inter = 64, 32
+
+    def lin(kk, nn, block=None):
+        return SimpleNamespace(
+            weight=torch.zeros(kk, nn, dtype=torch.float8_e4m3fn),
+            weight_scale=torch.ones(nn, 1, dtype=torch.float32),
+            weight_block_size=block,
+        )
+
+    mlp = SimpleNamespace(
+        swiglu_limit=10.0, gate_up_proj=lin(k, 2 * n_inter), down_proj=lin(n_inter, k)
+    )
+    moe = SimpleNamespace(shared_experts=mlp)
+    assert op_mod.shared_inop_limit(moe) == 10.0
+    w13, s13, w2, s2 = op_mod.shared_inop_operands(moe)
+    assert w13.shape == (k, 2 * n_inter) and s13.shape == (2 * n_inter,)
+    assert w2.shape == (n_inter, k) and s2.shape == (k,)
+    mlp.down_proj = lin(n_inter, k, block=[128, 128])
+    with pytest.raises(ValueError, match="block-FP8"):
+        op_mod.shared_inop_limit(moe)
+    mlp.down_proj = lin(n_inter, k)
+    mlp.swiglu_limit = None
+    with pytest.raises(ValueError, match="swiglu_limit"):
+        op_mod.shared_inop_limit(moe)

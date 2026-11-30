@@ -557,6 +557,7 @@ def fused_ep_moe_v2(
     push_options=None,
     shared_expert=None,
     shared_limit=None,
+    shared_output_scale=None,
 ):
     """Run fused EP MoE with all-gather or push dispatch.
 
@@ -588,7 +589,9 @@ def fused_ep_moe_v2(
 
     dispatch="push" supports the fused stage only and takes explicit
     push_options from push_fused_moe.PUSH_OPTIONS. Optional replicated FP8
-    shared_expert=(w13, s13, w2, s2) appends a separate shared output.
+    shared_expert=(w13, s13, w2, s2) appends a separate shared output;
+    with shared_output_scale (K512 push only) the one output is instead
+    shared + routed * shared_output_scale, the add folded into the combine.
     See README.md for placement, padding and caller-owned state contracts.
 
     K32Z (weight_format=WeightFormat.K32Z, either dispatch): w1/w2 are
@@ -604,6 +607,8 @@ def fused_ep_moe_v2(
         routed=routed,
         gather_positions=gather_positions,
     )
+    if push_kw is None and shared_output_scale is not None:
+        raise ValueError('shared_output_scale needs dispatch="push"')
     if push_kw is not None:
         from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import fused_ep_moe_push
 
@@ -639,6 +644,11 @@ def fused_ep_moe_v2(
             expert_load=expert_load,
             shared_expert=shared_expert,
             shared_limit=shared_limit,
+            **(
+                {}
+                if shared_output_scale is None
+                else {"shared_output_scale": shared_output_scale}
+            ),
             **push_kw,
         )
     form = weight_form(weight_format)

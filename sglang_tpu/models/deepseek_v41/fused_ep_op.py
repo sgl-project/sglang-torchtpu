@@ -227,6 +227,7 @@ def _op_name(
     push_max_rows: int = fe.PUSH_MAX_ROWS,
     placed: bool = False,
     with_load: bool = False,
+    shared_limit: float = 0.0,
 ) -> str:
     """One torch custom-op name per closure configuration (the kernel's other
     settings are module constants of fused_ep and part of the name too)."""
@@ -242,6 +243,7 @@ def _op_name(
         f"{head}{_dispatch_tag(dispatch, push_max_rows)}_{axis_name}"
         + ("_placed" if placed else "")
         + ("_load" if with_load else "")
+        + (f"_sh{_tag(shared_limit)}" if shared_limit else "")
     )
 
 
@@ -258,6 +260,7 @@ def _op_key(
     push_max_rows: int = fe.PUSH_MAX_ROWS,
     placed: bool = False,
     with_load: bool = False,
+    shared_limit: float = 0.0,
 ) -> tuple:
     """``_build_op``'s arguments, normalized: one key per op (and op name)."""
     if dispatch not in fe.DISPATCHES:
@@ -277,6 +280,17 @@ def _op_key(
     if expert_format == fe.EXPERT_FORMAT_K512:
         gate_up_bits = 0
     bound = int(push_max_rows) if dispatch == fe.DISPATCH_AUTO else 0
+    if shared_limit:
+        # The in-op shared expert (K512 push): all twelve fields plus its limit.
+        return key + (
+            str(expert_format),
+            int(gate_up_bits),
+            str(dispatch),
+            bound,
+            bool(placed),
+            bool(with_load),
+            float(shared_limit),
+        )
     if placed:
         return key + (
             str(expert_format),
@@ -307,6 +321,7 @@ def _make_jax_fn(
     push_max_rows: int = fe.PUSH_MAX_ROWS,
     placed: bool = False,
     with_load: bool = False,
+    shared_limit: float = 0.0,
 ):
     """The exported JAX body, its input and its output partition specs.
 
@@ -333,6 +348,7 @@ def _make_jax_fn(
         expert_format=expert_format,
         dispatch=dispatch,
         push_max_rows=push_max_rows,
+        shared_limit=shared_limit or None,
     )
 
     def dsv41_fused_ep(
@@ -387,8 +403,63 @@ def _make_jax_fn(
             expert_load,
         )
 
+    # In-op shared expert: the replicated FP8 (w13, s13, w2, s2) last.
+    def dsv41_fused_ep_shared(
+        x: jax.Array,
+        gating: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        score_bias: jax.Array,
+        rank: jax.Array,
+        shared_w13: jax.Array,
+        shared_s13: jax.Array,
+        shared_w2: jax.Array,
+        shared_s2: jax.Array,
+    ) -> jax.Array:
+        shared = (shared_w13, shared_s13, shared_w2, shared_s2)
+        return moe(
+            x, gating, w1, w2, w1_scale, w2_scale, score_bias, rank, shared=shared
+        )
+
+    def dsv41_fused_ep_placed_shared(
+        x: jax.Array,
+        gating: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        score_bias: jax.Array,
+        rank: jax.Array,
+        expert_slot: jax.Array,
+        shared_w13: jax.Array,
+        shared_s13: jax.Array,
+        shared_w2: jax.Array,
+        shared_s2: jax.Array,
+    ) -> jax.Array:
+        shared = (shared_w13, shared_s13, shared_w2, shared_s2)
+        return moe(
+            x,
+            gating,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            score_bias,
+            rank,
+            expert_slot,
+            shared=shared,
+        )
+
     rows = P(axis_name)
     in_specs = (rows,) * 6 + (P(), rows)
+    if shared_limit:
+        if with_load:
+            raise NotImplementedError("the in-op shared expert has no load output")
+        if not placed:
+            return dsv41_fused_ep_shared, in_specs + (P(),) * 4, (rows,)
+        return dsv41_fused_ep_placed_shared, in_specs + (P(),) * 5, (rows,)
     if not placed:
         return dsv41_fused_ep, in_specs, (rows,)
     if not with_load:
@@ -420,6 +491,7 @@ def _build_op(
     push_max_rows: int = fe.PUSH_MAX_ROWS,
     placed: bool = False,
     with_load: bool = False,
+    shared_limit: float = 0.0,
 ) -> Callable:
     mesh = _get_mesh(ep, axis_name)
     fn, in_specs, out_specs = _make_jax_fn(
@@ -435,6 +507,7 @@ def _build_op(
         push_max_rows,
         placed,
         with_load,
+        shared_limit,
     )
     op = _export_op(
         _op_name(
@@ -450,6 +523,7 @@ def _build_op(
             push_max_rows,
             placed,
             with_load,
+            shared_limit,
         ),
         fn,
         mesh=mesh,
@@ -474,6 +548,7 @@ def _get_op(
     push_max_rows: int = fe.PUSH_MAX_ROWS,
     placed: bool = False,
     with_load: bool = False,
+    shared_limit: float = 0.0,
 ) -> Callable:
     key = _op_key(
         ep,
@@ -488,6 +563,7 @@ def _get_op(
         push_max_rows,
         placed,
         with_load,
+        shared_limit,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -882,6 +958,9 @@ def prepare_moe_layer_for_fused_ep(
     to_k32z = k32z.is_deferred(experts)
     gate_up_bits = k32z.SERVING_GATE_UP_BITS if to_k32z else 0
     dispatch, push_max_rows = selected_dispatch(), fe.PUSH_MAX_ROWS
+    shared_limit = 0.0
+    if not to_k32z and dispatch == fe.DISPATCH_PUSH and shared_inop_enabled():
+        shared_limit = shared_inop_limit(moe)
     key = _op_key(
         ep,
         config.num_experts_per_tok,
@@ -895,6 +974,7 @@ def prepare_moe_layer_for_fused_ep(
         push_max_rows,
         placed,
         with_load,
+        shared_limit,
     )
     # Build the op first (outside Dynamo): a failure leaves the weights as loaded.
     _get_op(*key)
@@ -1097,13 +1177,75 @@ def apply_fused_ep(
         moe.gate.e_score_correction_bias,
         _rank_operand(experts, getattr(moe, _RANK_ATTR), key[0]),
     ]
-    # Only a placed key (_op_key) has 12 fields: (..., True, with_load).
-    placed, with_load = key[10:12] if len(key) == 12 else (False, False)
+    # A placed key (_op_key) has 12 fields: (..., True, with_load); a shared
+    # one has 13: (..., placed, with_load, shared_limit).
+    placed, with_load = key[10:12] if len(key) >= 12 else (False, False)
     if placed:
         args.append(getattr(experts, EXPERT_SLOT))
     if with_load:
         raise NotImplementedError("expert_load needs the routed-count diagnostic")
+    if key_has_shared(key):
+        args.extend(shared_inop_operands(moe))
     return op(*args)
+
+
+def key_has_shared(key: tuple) -> bool:
+    """Whether the op of ``key`` runs the shared expert inside (13 fields)."""
+    return len(key) == 13 and bool(key[12])
+
+
+def shared_inop_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_PUSH_SHARED_INOP.get())
+
+
+def _shared_linears(moe: torch.nn.Module):
+    mlp = getattr(moe, "shared_experts", None)
+    if mlp is None:
+        raise ValueError("SGLANG_TPU_DSV41_FUSED_EP_PUSH_SHARED_INOP: no shared expert")
+    return mlp, mlp.gate_up_proj, mlp.down_proj
+
+
+def shared_inop_limit(moe: torch.nn.Module) -> float:
+    """The shared expert's SwiGLU clamp limit, after checking that it runs the
+    per-channel FP8 path (apply_tpu_fp8_linear: [K, N] float8_e4m3fn weight,
+    [N, 1] float32 scale) the in-op fp8_swiglu_mlp computes op for op."""
+    mlp, gate_up, down = _shared_linears(moe)
+    limit = getattr(mlp, "swiglu_limit", None)
+    problems = []
+    if limit is None:
+        problems.append("no swiglu_limit")
+    for name, lin, k in (("gate_up", gate_up, None), ("down", down, None)):
+        w, sc = getattr(lin, "weight", None), getattr(lin, "weight_scale", None)
+        if w is None or w.dtype != torch.float8_e4m3fn or w.ndim != 2:
+            problems.append(f"{name} weight is not a 2-D float8_e4m3fn [K, N]")
+        elif sc is None or sc.dtype != torch.float32 or sc.numel() != w.shape[1]:
+            problems.append(f"{name} scale is not per-output-channel float32")
+        if getattr(lin, "weight_block_size", None):
+            problems.append(f"{name} keeps block-FP8 scales")
+    if not problems and gate_up.weight.shape[0] != down.weight.shape[1]:
+        problems.append("gate_up K != down N")
+    if not problems and gate_up.weight.shape[1] != 2 * down.weight.shape[0]:
+        problems.append("gate_up N != 2 * down K")
+    if problems:
+        raise ValueError(
+            "SGLANG_TPU_DSV41_FUSED_EP_PUSH_SHARED_INOP: the shared expert is not the "
+            "per-channel FP8 SwiGLU the in-op path computes: " + "; ".join(problems)
+        )
+    return float(limit)
+
+
+def shared_inop_operands(moe: torch.nn.Module) -> list:
+    """(w13 [H, 2I] fp8, s13 [2I] f32, w2 [I, H] fp8, s2 [H] f32) of the TP1
+    shared expert, as apply_tpu_fp8_linear reads them (gate then up)."""
+    _, gate_up, down = _shared_linears(moe)
+    return [
+        gate_up.weight,
+        gate_up.weight_scale.reshape(-1),
+        down.weight,
+        down.weight_scale.reshape(-1),
+    ]
 
 
 def push_pad_rows(t_local: int, key: tuple) -> int:
@@ -1170,6 +1312,9 @@ def forward_fused_ep_moe(
         )[:t_local]
     else:
         out = apply_fused_ep(moe, hidden_states, gating)
+    if key_has_shared(key):
+        # The op ran the shared expert and added it inside its combine.
+        return out
     shared = moe._forward_shared_experts(hidden_states)
     if shared is not None:
         out = out + shared

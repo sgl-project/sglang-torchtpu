@@ -835,6 +835,14 @@ class TpuEnvs:
     # slot's arrival scale * router weight in SMEM from the scale mirror instead
     # of an XLA row-scale lookup ahead of it.
     SGLANG_TPU_FUSED_EP_V2_COMBINE_FUSE_SCALES = EnvBool(False)
+    # Push fused EP MoE (K512): combine steps of 64 < t_local < 256 tokens a shard
+    # (the c256 verify step's 96 rows) in the one-pass decode combine run over
+    # 32-token chunks, instead of v2's XLA gather epilogue.
+    SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED = EnvBool(False)
+    # With COMBINE_DECODE_CHUNKED: only steps of at least this many rows a shard
+    # take the chunked combine (TPU microbenchmark: slower than the XLA epilogue at 96 rows,
+    # faster at 128 and 240).
+    SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED_MIN_ROWS = EnvInt(128)
     # Packed-FP4 MoE GMM2 (down projection, gmm_v2): take gmm_v2's VMEM-budgeted
     # calculate_tiling instead of the tuned-table lookup, which has no float4 entry and
     # falls back to tk512/tn1280. Same outputs; one K x N step per expert at V4.1's shapes.
@@ -917,6 +925,11 @@ class TpuEnvs:
     # on the smallest bucket >= t_local; the extra rows get -inf logits (routed
     # nowhere, zero output) and are sliced off. Empty keeps today's shapes.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS = EnvStr("")
+    # K512 push only: run the replicated shared expert inside the push op (FP8
+    # per-channel gate/up and down, the SwiGLU clamp) and fold the shared add
+    # into the combine, instead of adding the TP1
+    # shared expert outside the op. Needs SGLANG_TPU_DSV41_FUSED_EP_DISPATCH=push.
+    SGLANG_TPU_DSV41_FUSED_EP_PUSH_SHARED_INOP = EnvBool(False)
     # Static expert placement for fused EP: path of a per-layer permutation JSON
     # (models/deepseek_v41/expert_layout.py). Unset keeps the contiguous order.
     SGLANG_TPU_DSV41_FUSED_EP_LAYOUT = EnvStr(None)

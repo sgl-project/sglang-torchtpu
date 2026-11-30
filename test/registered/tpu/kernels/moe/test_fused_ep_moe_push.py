@@ -753,6 +753,27 @@ def test_decode_combine_matches_xla_epilogue(t_local, topk):
 
 
 @pytest.mark.parametrize(
+    "t_local,topk", [(96, 6), (80, 6), (128, 6), (240, 6), (96, 3)]
+)
+def test_chunked_decode_combine_matches_xla_epilogue(t_local, topk):
+    """SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED: between the one-pass cap and
+    the pipelined floor (96 is the DSV4.1 c256 verify bucket) the combine is the
+    one-pass kernel run over chunks; it gives v2's XLA epilogue bit for bit,
+    unwritten (NaN) mirror entries and repeated arrival rows included."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.kernel import (
+        decode_chunk_tokens,
+    )
+
+    assert decode_chunk_tokens(t_local)
+    args, weights = _combine_case(
+        t_local, topk, t_local * topk + 97, 40, 773, 128, t_local * 10 + topk
+    )
+    with tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED.override(True):
+        _assert_combine_matches_xla(args, weights)
+
+
+@pytest.mark.parametrize(
     "t_local,lane_blocks", [(256, 40), (320, 40), (384, 40), (256, 20), (256, 4)]
 )
 def test_fs_combine_matches_xla_epilogue(t_local, lane_blocks):

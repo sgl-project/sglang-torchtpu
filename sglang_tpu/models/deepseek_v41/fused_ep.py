@@ -246,6 +246,7 @@ def make_fused_ep_moe(
     expert_format: str = EXPERT_FORMAT_K512,
     dispatch: str = DISPATCH,
     push_max_rows: int = PUSH_MAX_ROWS,
+    shared_limit: float | None = None,
 ):
     """Return ``(x, gating, w1, w2, w1_scale, w2_scale, score_bias[, rank]) -> out``.
 
@@ -306,6 +307,16 @@ def make_fused_ep_moe(
             f"{EXPERT_FORMAT_K32Z!r}, got {expert_format!r}"
         )
     mesh_ep_ranks = tuple(range(ep))
+    # shared_limit: the replicated shared expert runs inside the push op (its
+    # SwiGLU clamp limit), and the op returns shared + routed in one output,
+    # the add folded into the combine. The routed scale is already applied
+    # inside the kernel, so the fold's scale is 1.0 (an exact multiply).
+    if shared_limit is not None and (
+        expert_format != EXPERT_FORMAT_K512 or dispatch != DISPATCH_PUSH
+    ):
+        raise ValueError(
+            "the in-op shared expert needs expert_format='k512' and dispatch='push'"
+        )
     # The K512 push knobs are read once, here, so every shape this builder
     # traces uses the same options (they are not in the op's key).
     env_options = (
@@ -325,6 +336,7 @@ def make_fused_ep_moe(
         rank=None,
         expert_slot=None,
         expert_load=None,
+        shared=None,
     ):
         # Static placement (expert_slot) and load accounting (expert_load) only
         # when given, so the default call is unchanged.
@@ -342,6 +354,14 @@ def make_fused_ep_moe(
             push["push_options"] = push_options(
                 expert_format, w1.shape[0] // ep, env_options
             )
+        if (shared is None) != (shared_limit is None):
+            raise ValueError(
+                "pass the shared operands exactly when shared_limit is set"
+            )
+        if shared is not None:
+            push["shared_expert"] = tuple(shared)
+            push["shared_limit"] = float(shared_limit)
+            push["shared_output_scale"] = 1.0
         return kernel_fn(
             x,
             w1,
