@@ -33,6 +33,8 @@ m [KV, 1, rows] and acc [KV, head_dim + 16, rows] in f32, and Q^T is built
 once per (sequence, q block) in VMEM.
 """
 
+import contextlib
+import dataclasses
 import math
 import os
 
@@ -65,8 +67,30 @@ def _exp2_valu(s: jax.Array) -> jax.Array:
     return (poly * scale).astype(s.dtype)
 
 
+@dataclasses.dataclass(frozen=True)
+class LazyQ:
+    """The q block left in VMEM: refresh_qt loads one KV head's rows when it rebuilds Q^T."""
+
+    ref: jax.Ref  # u32 [KV * head_rows, aligned_q_head_dim]
+    head_rows: int  # u32 rows of one KV head
+    dtype: jnp.dtype
+
+    def head(self, kv_head: int) -> jax.Array:
+        """[rows, aligned_q_head_dim] of one KV head."""
+        return utils.strided_load(
+            self.ref, kv_head * self.head_rows, self.head_rows, 1, dtype=self.dtype
+        )
+
+
+def scope(cfgs: configs.RpaConfigs, name: str):
+    """A named in-kernel region with transposed_trace, else nothing."""
+    if cfgs.serve.transposed_trace:
+        return jax.named_scope(name)
+    return contextlib.nullcontext()
+
+
 def refresh_qt(
-    q: jax.Array,  # [1, KV, rows, aligned_q_head_dim]
+    q: jax.Array | LazyQ,  # [1, KV, rows, aligned_q_head_dim]
     qt_ref: jax.Ref,  # [KV, aligned_kv_head_dim, rows]
     qkey_ref: jax.Ref,  # SMEM [2]: (s_idx, q_idx) the cached Q^T belongs to
     s_idx: jax.Array,
@@ -82,12 +106,11 @@ def refresh_qt(
         scale = cfgs.model.sm_scale * LOG2E
         hd = cfgs.aligned_kv_head_dim
         for kv_head in range(cfgs.model.num_kv_heads):
+            q_h = q.head(kv_head) if isinstance(q, LazyQ) else q[0, kv_head]
             if cfgs.serve.transposed_qt_bf16:
-                qt = q[0, kv_head].T[:hd].astype(jnp.float32) * scale  # [hd, rows]
+                qt = q_h.T[:hd].astype(jnp.float32) * scale  # [hd, rows]
             else:
-                qh = (
-                    q[0, kv_head].astype(jnp.float32) * scale
-                )  # [rows, aligned_q_head_dim]
+                qh = q_h.astype(jnp.float32) * scale  # [rows, aligned_q_head_dim]
                 qt = qh.T[:hd]  # [hd, rows]
             info = jnp.finfo(qt_ref.dtype)
             qt = jnp.clip(qt, float(info.min), float(info.max))
@@ -198,6 +221,18 @@ def store_tile(
     )
 
 
+def _head(x: jax.Array, kv_head) -> jax.Array:
+    """x[0, kv_head] of [1, KV, rows, cols] fp8; a traced head (transposed_kv_loop)
+    selects among the heads' u32 words."""
+    if isinstance(kv_head, int):
+        return x[0, kv_head]
+    words = [pltpu.bitcast(x[0, h], jnp.uint32) for h in range(x.shape[1])]
+    out = words[0]
+    for h in range(1, len(words)):
+        out = jnp.where(kv_head == h, words[h], out)
+    return pltpu.bitcast(out, x.dtype)
+
+
 def tile(
     step: jax.Array,
     k: jax.Array,  # [1, KV, aligned_kv_head_dim, bkv] fp8
@@ -227,6 +262,8 @@ def tile(
     offset = processed_kv_len - processed_q_len  # kv index of the first query
     # QK-normed q and k bound |s| (log2 units) far inside exp2's range.
     no_max = cfgs.serve.no_max
+    if cfgs.serve.transposed_kv_loop and (not no_max or cfgs.serve.transposed_chunk_vt):
+        raise ValueError("transposed_kv_loop needs no_max and not transposed_chunk_vt")
 
     if apply_mask:
         kv_iota = lax.broadcasted_iota(jnp.int32, (bkv, lanes), 0)
@@ -254,14 +291,15 @@ def tile(
         kc_cap = cfgs.serve.transposed_key_chunk or min(bkv, 1536)
         kc = math.gcd(bkv, min(bkv, kc_cap))
         chunk_vt = cfgs.serve.transposed_chunk_vt
-        for kv_head in range(cfgs.model.num_kv_heads):
-            kh = k[0, kv_head]  # [hd, bkv] fp8
+
+        def head_body(kv_head):
+            kh = _head(k, kv_head)  # [hd, bkv] fp8
             ones_rows = cfgs.acct_scratch_shape[1] - hd
             vt = None
             if not chunk_vt:
                 vt = jnp.concatenate(
                     [
-                        v[0, kv_head].astype(jnp.bfloat16),
+                        _head(v, kv_head).astype(jnp.bfloat16),
                         jnp.ones((ones_rows, bkv), jnp.bfloat16),
                     ],
                     axis=0,
@@ -365,6 +403,16 @@ def tile(
             else:
                 for bq_start in range(0, cfgs.bq_sz, cfgs.bq_c_sz):
                     q_chunk(bq_start, slice(bq_start * heads, bq_start * heads + lanes))
+
+        if (
+            cfgs.serve.transposed_kv_loop
+            and not apply_mask
+            and not cfgs.serve.transposed_kv_unroll & 1
+        ):
+            pl.loop(0, cfgs.model.num_kv_heads)(head_body)
+        else:
+            for kv_head in range(cfgs.model.num_kv_heads):
+                head_body(kv_head)
     else:
         _tile_shifted(
             step,
@@ -567,45 +615,61 @@ def tile_tri(
             biases[d0] = jnp.where(ok, 0.0, -3e4).astype(jnp.bfloat16)
         return biases[d0]
 
-    kvs = []
-    for kv_head in range(cfgs.model.num_kv_heads):
-        ones_rows = cfgs.acct_scratch_shape[1] - hd
+    ones_rows = cfgs.acct_scratch_shape[1] - hd
+
+    def head_kv(kv_head):
         vt = jnp.concatenate(
             [
-                v[0, kv_head].astype(jnp.bfloat16),
+                _head(v, kv_head).astype(jnp.bfloat16),
                 jnp.ones((ones_rows, bkv), jnp.bfloat16),
             ],
             axis=0,
         )
-        kvs.append((k[0, kv_head], vt))
-    items = []
-    for kv_head in range(cfgs.model.num_kv_heads):
-        for bq_start in range(0, cfgs.bq_sz, cfgs.bq_c_sz):
-            rng = _tri_range(rel, bq_start, bq_start + cfgs.bq_c_sz - 1, cfgs)
-            if rng is not None:
-                items.append((kv_head, bq_start, rng))
-    for kv_head, bq_start, rng in items:
-        kh, vt = kvs[kv_head]
-        a, b, masked = rng
-        cs = slice(bq_start * heads, bq_start * heads + lanes)
-        s = lax.dot_general(
-            kh[:, a:b],
-            qt_ref[kv_head, :, cs],
-            (((0,), (0,)), ((), ())),
-            preferred_element_type=s_dtype,
-        ).astype(jnp.bfloat16)  # [b - a, lanes]
-        if masked:
-            pieces, r = [], a
-            for m0 in masked:
-                if m0 > r:
-                    pieces.append(s[r - a : m0 - a])
-                pieces.append(s[m0 - a : m0 - a + c] + bias(rel + bq_start - m0))
-                r = m0 + c
-            if r < b:
-                pieces.append(s[r - a :])
-            s = jnp.concatenate(pieces, axis=0) if len(pieces) > 1 else pieces[0]
-        p = jnp.exp2(s)
-        o_t = lax.dot_general(
-            vt[:, a:b], p, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
-        )
-        acc_ref[kv_head, :, cs] = acc_ref[kv_head, :, cs] + o_t
+        return _head(k, kv_head), vt  # K after V^T: the unrolled kernel's op order
+
+    blocks = []
+    for bq_start in range(0, cfgs.bq_sz, cfgs.bq_c_sz):
+        rng = _tri_range(rel, bq_start, bq_start + cfgs.bq_c_sz - 1, cfgs)
+        if rng is not None:
+            blocks.append((bq_start, rng))
+
+    def head_blocks(kv_head, kh, vt):
+        for bq_start, rng in blocks:
+            a, b, masked = rng
+            cs = slice(bq_start * heads, bq_start * heads + lanes)
+            s = lax.dot_general(
+                kh[:, a:b],
+                qt_ref[kv_head, :, cs],
+                (((0,), (0,)), ((), ())),
+                preferred_element_type=s_dtype,
+            ).astype(jnp.bfloat16)  # [b - a, lanes]
+            if masked:
+                pieces, r = [], a
+                for m0 in masked:
+                    if m0 > r:
+                        pieces.append(s[r - a : m0 - a])
+                    pieces.append(s[m0 - a : m0 - a + c] + bias(rel + bq_start - m0))
+                    r = m0 + c
+                if r < b:
+                    pieces.append(s[r - a :])
+                s = jnp.concatenate(pieces, axis=0) if len(pieces) > 1 else pieces[0]
+            p = jnp.exp2(s)
+            o_t = lax.dot_general(
+                vt[:, a:b],
+                p,
+                (((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            acc_ref[kv_head, :, cs] = acc_ref[kv_head, :, cs] + o_t
+
+    if cfgs.serve.transposed_kv_loop and not cfgs.serve.transposed_kv_unroll & 2:
+
+        @pl.loop(0, cfgs.model.num_kv_heads)
+        def _(kv_head):
+            biases.clear()  # bias values are traced inside the loop body
+            head_blocks(kv_head, *head_kv(kv_head))
+
+    else:
+        kvs = [head_kv(h) for h in range(cfgs.model.num_kv_heads)]
+        for kv_head in range(cfgs.model.num_kv_heads):
+            head_blocks(kv_head, *kvs[kv_head])

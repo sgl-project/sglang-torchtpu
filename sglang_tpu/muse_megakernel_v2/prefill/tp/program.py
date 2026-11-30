@@ -44,9 +44,11 @@ def fused_rs_moe(
     axis: str = "model",
     skip_routing_psum: bool | None = None,
     group_sizes=None,
+    combine_q8: int = 0,
 ):
     """The expert-TP fused-RS MoE of layer l: xe [T, He] bf16 and routing of every row ->
-    y [T / tp, He] bf16 of this rank's token block (post-expert norm and top-k sum applied)."""
+    y [T / tp, He] bf16 of this rank's token block (post-expert norm and top-k sum applied).
+    combine_q8: moe_gmm_local_rs_nodedup's (y, row amax) / (e4m3 y, row scales)."""
     from sglang_tpu.moe.pallas.fused_rs.fused_moe import moe_gmm_local_rs_nodedup
 
     u, in_group = layer_experts[l]
@@ -83,6 +85,7 @@ def fused_rs_moe(
         fp4_w4a16=l in c.w4a16_layers,
         skip_routing_psum=skip_routing_psum,
         group_sizes=group_sizes,
+        combine_q8=combine_q8,
     )
 
 

@@ -40,6 +40,14 @@ class RpaOpts:
     prefill_only: bool = False
     # transposed_out_tok: o[0] holds the output token major (tok_rows)
     out_tok: bool = False
+    # transposed_kv_loop on SWA layers: roll the KV heads (1024:1024 SWA blocks fit IMEM)
+    swa_kv_loop: bool = False
+    # transposed_lazy_q: q loaded inside the Q^T refresh only
+    lazy_q: bool = False
+    # transposed_kv_unroll on SWA layers: 1 full, 2 tri, 3 both tiles unrolled
+    swa_kv_unroll: int = 0
+    # transposed_trace: named in-kernel regions (profiling)
+    trace: bool = False
 
     @classmethod
     def from_env(cls) -> "RpaOpts":
@@ -52,6 +60,10 @@ class RpaOpts:
             kv_stack=int(env("SPTP_RPA_KV_STACK", "0")),
             prefill_only=env("SPTP_RPA_PREFILL_ONLY", "1") == "1",
             out_tok=env("SPTP_RPA_OUT_TOK", "0") == "1",
+            swa_kv_loop=env("SPTP_RPA_SWA_KV_LOOP", "0") == "1",
+            lazy_q=env("SPTP_RPA_LAZY_Q", "0") == "1",
+            swa_kv_unroll=int(env("SPTP_RPA_SWA_KV_UNROLL", "0")),
+            trace=env("SPTP_RPA_TRACE", "0") == "1",
         )
 
 
@@ -190,6 +202,10 @@ def _rpa_prepared(
         transposed_tri=opts.tri,
         transposed_qt_bf16=opts.qt_bf16,
         transposed_out_tok=opts.out_tok,
+        transposed_kv_loop=opts.swa_kv_loop and sliding_window is not None,
+        transposed_lazy_q=opts.lazy_q,
+        transposed_kv_unroll=opts.swa_kv_unroll if sliding_window is not None else 0,
+        transposed_trace=opts.trace,
         transposed=tpu_envs.SGLANG_TPU_RPA_TRANSPOSED.get() and d <= 64,
         skip_pad_q=tpu_envs.SGLANG_TPU_RPA_SKIP_PAD_Q.get(),
         skip_pad_q_group=tpu_envs.SGLANG_TPU_RPA_SKIP_PAD_Q_GROUP.get(),

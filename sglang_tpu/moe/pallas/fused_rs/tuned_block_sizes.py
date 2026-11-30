@@ -125,6 +125,13 @@ def get_fused_rs_tuned_block_sizes(
         and n1 > k1  # EP holds whole experts: N1 = 2 x intermediate > hidden
     ):
         result = tuple(int(x) for x in override.split(","))
+    big_tile_m = tpu_envs.SGLANG_TPU_FUSED_RS_LOCAL_ROWS_TILE_M.get()
+    if (
+        big_tile_m
+        and m_key in ("262144_silu", "524288_silu", "1048576_silu")
+        and jnp.dtype(rhs_dtype) == jnp.float4_e2m1fn
+    ):
+        result = (big_tile_m,) + tuple(result[1:])
     # Tuning override for any fused-RS call (tile_m,k1,n1,k2,n2,w1_bufs,w2_bufs).
     forced = os.environ.get("MUSE_FUSED_RS_TILES")
     if forced:

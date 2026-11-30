@@ -306,22 +306,27 @@ def rpa_body(
     # Step 2: Fetch inputs.
     q_p = cfgs.aligned_num_q_heads_per_kv_head // cfgs.serve.packing_q
     q_ref = q_vref.bitcast(jnp.uint32).reshape(-1, cfgs.aligned_q_head_dim)
-    q_loaded = utils.strided_load(
-        q_ref,
-        0,
-        cfgs.batch_size * cfgs.model.num_kv_heads * cfgs.bq_sz * q_p,
-        1,
-        dtype=cfgs.serve.dtype_q,
-    )
-    q = q_loaded.reshape(
-        cfgs.batch_size,
-        cfgs.model.num_kv_heads,
-        cfgs.bq_sz * cfgs.aligned_num_q_heads_per_kv_head,
-        cfgs.aligned_q_head_dim,
-    )
-    q_wide = q
-    if cfgs.aligned_q_head_dim != cfgs.aligned_kv_head_dim:
-        q = q[..., : cfgs.aligned_kv_head_dim]
+    lazy_q = cfgs.use_transposed and cfgs.serve.transposed_lazy_q
+    if lazy_q:
+        assert cfgs.batch_size == 1
+        q_wide = transposed.LazyQ(q_ref, cfgs.bq_sz * q_p, cfgs.serve.dtype_q)
+    else:
+        q_loaded = utils.strided_load(
+            q_ref,
+            0,
+            cfgs.batch_size * cfgs.model.num_kv_heads * cfgs.bq_sz * q_p,
+            1,
+            dtype=cfgs.serve.dtype_q,
+        )
+        q = q_loaded.reshape(
+            cfgs.batch_size,
+            cfgs.model.num_kv_heads,
+            cfgs.bq_sz * cfgs.aligned_num_q_heads_per_kv_head,
+            cfgs.aligned_q_head_dim,
+        )
+        q_wide = q
+        if cfgs.aligned_q_head_dim != cfgs.aligned_kv_head_dim:
+            q = q[..., : cfgs.aligned_kv_head_dim]
 
     # We want to load k, v from (batch, bkv_sz, bkv_stride, kv_packing, d)
     # where bkv_stride ~= num_kv_heads * 2 // kv_packing
@@ -431,14 +436,16 @@ def rpa_body(
         )
 
     if cfgs.use_transposed:
-        transposed.refresh_qt(
-            q_wide,
-            qt_scratch_ref,
-            qkey_scratch_ref,
-            schedule_ref.s_idx[step, 0],
-            schedule_ref.q_idx[step, 0],
-            cfgs=cfgs,
-        )
+        scope = functools.partial(transposed.scope, cfgs)
+        with scope("rpa_qt"):
+            transposed.refresh_qt(
+                q_wide,
+                qt_scratch_ref,
+                qkey_scratch_ref,
+                schedule_ref.s_idx[step, 0],
+                schedule_ref.q_idx[step, 0],
+                cfgs=cfgs,
+            )
         run_tile = functools.partial(
             transposed.tile,
             step,
@@ -477,7 +484,8 @@ def rpa_body(
             full_tile = _full_tile(
                 step, schedule_ref, processed_q_len, processed_kv_len, cfgs
             )
-            pl.when(full_tile)(lambda: run_tile(apply_mask=False))
+            with scope("rpa_full"):
+                pl.when(full_tile)(lambda: run_tile(apply_mask=False))
             masked = jnp.logical_not(full_tile)
             if cfgs.serve.transposed_tri:
                 assert cfgs.serve.no_max and cfgs.serve.causal
@@ -494,22 +502,30 @@ def rpa_body(
                 rel = processed_q_len[0] - processed_kv_len[0]
                 for r in transposed.tri_offsets(cfgs):
                     hit = jnp.logical_and(tri_ok, rel == r)
-                    pl.when(hit)(
-                        functools.partial(
-                            transposed.tile_tri,
-                            k,
-                            v,
-                            acc_scratch_ref,
-                            qt_scratch_ref,
-                            rel=r,
-                            cfgs=cfgs,
+                    with scope(f"rpa_tri{r}"):
+                        pl.when(hit)(
+                            functools.partial(
+                                transposed.tile_tri,
+                                k,
+                                v,
+                                acc_scratch_ref,
+                                qt_scratch_ref,
+                                rel=r,
+                                cfgs=cfgs,
+                            )
                         )
-                    )
                     masked = jnp.logical_and(masked, jnp.logical_not(hit))
-            pl.when(masked)(lambda: run_tile(apply_mask=True))
-        transposed.store_tile(
-            step, schedule_ref, acc_scratch_ref, o_vref, cfgs=cfgs, tok_ref=tok_scratch
-        )
+            with scope("rpa_masked"):
+                pl.when(masked)(lambda: run_tile(apply_mask=True))
+        with scope("rpa_store"):
+            transposed.store_tile(
+                step,
+                schedule_ref,
+                acc_scratch_ref,
+                o_vref,
+                cfgs=cfgs,
+                tok_ref=tok_scratch,
+            )
         return
 
     # Step 3: Perform compute, then step 4: write back outputs.
@@ -776,6 +792,12 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
             name += "-qtb"
         if cfgs.serve.transposed_out_tok:
             name += "-otok"
+        if cfgs.serve.transposed_kv_loop:
+            name += "-kvl"
+        if cfgs.serve.transposed_lazy_q:
+            name += "-lq"
+        if cfgs.serve.transposed_kv_unroll:
+            name += f"-ku{cfgs.serve.transposed_kv_unroll}"
     return name
 
 
@@ -784,6 +806,10 @@ SPTP_ONLY_OPTIONS = (
     "serve.transposed_tri",
     "serve.transposed_qt_bf16",
     "serve.transposed_out_tok",
+    "serve.transposed_kv_loop",
+    "serve.transposed_lazy_q",
+    "serve.transposed_kv_unroll",
+    "serve.transposed_trace",
 )
 
 
