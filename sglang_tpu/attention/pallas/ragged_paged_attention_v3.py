@@ -487,7 +487,21 @@ def _stationary_q_v2_process(
         and ring_covers_all
         and sliding_window is not None
     )
-    use_sw19 = not kv_pack_bd4
+    use_bd4_c128 = (
+        kv_pack_bd4
+        and use_mk128
+        and use_k64
+        and sq_kv_heads == 1
+        and ring_covers_all
+        and sliding_window is not None
+    )
+    use_sw19 = (not kv_pack_bd4) or use_bd4_c128
+    use_sw_tq128_g2 = (
+        use_sw19
+        and use_mk128
+        and ring_covers_all
+        and sliding_window is not None
+    )
 
     s_scale = sm_scale * (k_scale if k_scale is not None else 1.0)
     exp_scale = float(s_scale * math.log2(math.e))
@@ -520,7 +534,14 @@ def _stationary_q_v2_process(
         if use_mk128:
             q_io_h = lax.broadcasted_iota(jnp.int32, (1, 128, tq_sz), 2)
             k_128 = lax.broadcasted_iota(jnp.int32, (1, 128, tq_sz), 1)
-            if kv_pack_bd4:
+            if use_bd4_c128:
+                k_io_0 = (
+                    4 * (k_128 & 31)
+                    + jnp.where((k_128 & 32) != 0, 2, 0)
+                    + jnp.where(k_128 >= 64, 1, 0)
+                )
+                k_io_1 = k_io_0 + 128
+            elif kv_pack_bd4:
                 k_io_0 = jnp.where(k_128 < 64, 4 * k_128, 4 * (k_128 - 64) + 2)
                 k_io_1 = k_io_0 + 1
             elif use_d2_c128:
@@ -550,6 +571,23 @@ def _stationary_q_v2_process(
                 mask_ut_ref[1:2] = jnp.where(
                     ut1_c, jnp.bfloat16(0.0), jnp.bfloat16(-jnp.inf)
                 )
+                if use_sw_tq128_g2 and mask_ut_ref.shape[0] >= 10:
+                    q_g2 = lax.broadcasted_iota(jnp.int32, (1, 128, 128), 2)
+                    kp_g2 = k_io_0[:, :, :128]
+                    ut_g2 = jnp.where(
+                        (q_g2 < kp_g2)
+                        if sliding_window == 2048
+                        else (q_g2 <= kp_g2),
+                        jnp.bfloat16(0.0),
+                        jnp.bfloat16(-jnp.inf),
+                    )
+                    lt_g2 = jnp.where(
+                        q_g2 >= kp_g2,
+                        jnp.bfloat16(0.0),
+                        jnp.bfloat16(-jnp.inf),
+                    )
+                    mask_ut_ref[2:3] = jnp.concatenate([ut_g2, ut_g2], axis=2)
+                    mask_ut_ref[3:4] = jnp.concatenate([lt_g2, lt_g2], axis=2)
             return
         q_io = lax.broadcasted_iota(jnp.int32, (1, 256, tq_sz), 2)
         k_raw = lax.broadcasted_iota(jnp.int32, (1, 256, tq_sz), 1)
@@ -893,6 +931,38 @@ def _stationary_q_v2_process(
         return jnp.roll(arr_u32, 64, axis=1) if interpret else pltpu.roll(arr_u32, shift=64, axis=1)
 
     def _write_bd4_pair_sq1(dst_h0, pair_128):
+        if use_bd4_c128:
+            if use_fp8_kv:
+                k_f = pltpu.bitcast(pair_128.astype(jnp.uint8), kv_dtype)
+                k_sub_ref[0, dst_h0] = jnp.concatenate(
+                    [k_f[:64, :64], k_f[:64, 64:]], axis=0
+                )
+                k_sub_ref[0, dst_h0 + 1] = jnp.concatenate(
+                    [k_f[64:, :64], k_f[64:, 64:]], axis=0
+                )
+            else:
+                k_b = pltpu.bitcast(pair_128.astype(jnp.uint8), kv_dtype).astype(
+                    jnp.bfloat16
+                )
+                k_sub_ref[0, dst_h0] = jnp.concatenate(
+                    [k_b[:64, :64], k_b[:64, 64:]], axis=0
+                )
+                k_sub_ref[0, dst_h0 + 1] = jnp.concatenate(
+                    [k_b[64:, :64], k_b[64:, 64:]], axis=0
+                )
+            v_bf16 = pltpu.bitcast(
+                (pair_128 >> jnp.uint32(8)).astype(jnp.uint8), kv_dtype
+            ).astype(jnp.bfloat16)
+            vt_128 = jnp.swapaxes(v_bf16, 0, 1)
+            vt0 = jnp.concatenate([vt_128[:64, :64], vt_128[64:, :64]], axis=1)
+            vt1 = jnp.concatenate([vt_128[:64, 64:], vt_128[64:, 64:]], axis=1)
+            if use_vt_fp8:
+                vt_sub_ref[0, dst_h0] = vt0.astype(kv_dtype)
+                vt_sub_ref[0, dst_h0 + 1] = vt1.astype(kv_dtype)
+            else:
+                vt_sub_ref[0, dst_h0] = vt0
+                vt_sub_ref[0, dst_h0 + 1] = vt1
+            return
         if use_fp8_kv:
             k_f = pltpu.bitcast(pair_128.astype(jnp.uint8), kv_dtype)
             k_sub_ref[0, dst_h0] = k_f[:, :64]
@@ -928,6 +998,13 @@ def _stationary_q_v2_process(
             def _emit_bd4_slice(s_loc):
                 pair_u32 = _bkv_slice_u32(kv_u32_all, bkv_sem_idx, s_loc * 64, 64)
                 hi = pair_u32 >> jnp.uint32(16)
+                if use_bd4_c128:
+                    even_128 = jnp.concatenate(
+                        [pair_u32[:32], hi[:32], pair_u32[32:], hi[32:]],
+                        axis=0,
+                    )
+                    _write_bd4_pair_sq1(2 * (slot_base_s + s_loc), even_128)
+                    return
                 even_128 = jnp.concatenate([pair_u32, hi], axis=0)
                 if use_bd4_sq1_fast:
                     _write_bd4_pair_sq1(2 * (slot_base_s + s_loc), even_128)
@@ -1073,6 +1150,14 @@ def _stationary_q_v2_process(
                     )
                     lo = pair_u32 & jnp.uint32(0xFFFF)
                     hi = pair_u32 >> jnp.uint32(16)
+                    if use_bd4_c128:
+                        _write_bd4_pair_sq1(
+                            2 * (slot_base_s + s_loc),
+                            jnp.concatenate(
+                                [lo[:32], hi[:32], lo[32:], hi[32:]], axis=0
+                            ),
+                        )
+                        return
                     even_128 = jnp.concatenate([lo, hi], axis=0)
                     if use_bd4_sq1_part:
                         _write_bd4_pair_sq1(2 * (slot_base_s + s_loc), even_128)
@@ -1115,10 +1200,15 @@ def _stationary_q_v2_process(
                         tok_hi = jnp.where(is_lo_64, tok0 + 2, tok0 + 3)
                         u_lo = jnp.where(tok_lo < valid_keys, lo, jnp.uint32(0))
                         u_hi = jnp.where(tok_hi < valid_keys, hi, jnp.uint32(0))
-                        _write_bd4_pair_sq1(
-                            2 * (slot_base_s + s_loc),
-                            jnp.concatenate([u_lo, u_hi], axis=0),
+                        cat_bd4 = (
+                            jnp.concatenate(
+                                [u_lo[:32], u_hi[:32], u_lo[32:], u_hi[32:]],
+                                axis=0,
+                            )
+                            if use_bd4_c128
+                            else jnp.concatenate([u_lo, u_hi], axis=0)
                         )
+                        _write_bd4_pair_sq1(2 * (slot_base_s + s_loc), cat_bd4)
                         return
                     u0 = jnp.where(tok0 < valid_keys, lo, jnp.uint32(0))
                     u1 = jnp.where(
@@ -1388,42 +1478,50 @@ def _stationary_q_v2_process(
             k_128 = lax.broadcasted_iota(jnp.int32, (1, 128, tq_sz), 1)
             z_b = jnp.bfloat16(0.0)
             ni_b = jnp.bfloat16(-jnp.inf)
-            if use_sw19:
-                w_off_s = seq_sw_left_0 & 127
-                q_rel_w = (
-                    lax.broadcasted_iota(jnp.int32, (1, 128, tq_sz), 2)
-                    + w_off_s
+            if use_sw_tq128_g2:
+                q_off_s = kv_q_gap & 127
+                q_rel_128 = (
+                    lax.broadcasted_iota(jnp.int32, (1, 128, 128), 2)
+                    + q_off_s
                 )
-                k_p = (
-                    jnp.where(k_128 < 64, 2 * k_128, 2 * (k_128 - 64) + 1)
-                    if use_d2_c128
-                    else k_128
-                )
-                mask_ut_ref[2:3] = jnp.where(q_rel_w <= k_p, z_b, ni_b)
-                mask_ut_ref[3:4] = jnp.where(q_rel_w <= (k_p + 128), z_b, ni_b)
-                mask_ut_ref[4:5] = jnp.where(q_rel_w <= (k_p + 256), z_b, ni_b)
-                if sliding_window == 2048:
-                    mask_ut_ref[5:6] = jnp.where(q_rel_w > k_p, z_b, ni_b)
-                    mask_ut_ref[6:7] = jnp.where(
-                        q_rel_w > (k_p + 128), z_b, ni_b
+                k_128_h = lax.broadcasted_iota(jnp.int32, (1, 128, 128), 1)
+                if use_bd4_c128:
+                    k_p = (
+                        4 * (k_128_h & 31)
+                        + jnp.where((k_128_h & 32) != 0, 2, 0)
+                        + jnp.where(k_128_h >= 64, 1, 0)
                     )
-                    mask_ut_ref[7:8] = jnp.where(
-                        q_rel_w > (k_p + 256), z_b, ni_b
+                elif use_d2_c128:
+                    k_p = jnp.where(
+                        k_128_h < 64, 2 * k_128_h, 2 * (k_128_h - 64) + 1
                     )
                 else:
-                    mask_ut_ref[5:6] = jnp.where(q_rel_w >= k_p, z_b, ni_b)
-                    mask_ut_ref[6:7] = jnp.where(
-                        q_rel_w >= (k_p + 128), z_b, ni_b
-                    )
-                    mask_ut_ref[7:8] = jnp.where(
-                        q_rel_w >= (k_p + 256), z_b, ni_b
-                    )
+                    k_p = k_128_h
+                if sliding_window == 2048:
+                    u0 = jnp.where(q_rel_128 < k_p, z_b, ni_b)
+                    u1 = jnp.where(q_rel_128 < (k_p + 128), z_b, ni_b)
+                else:
+                    u0 = jnp.where(q_rel_128 <= k_p, z_b, ni_b)
+                    u1 = jnp.where(q_rel_128 <= (k_p + 128), z_b, ni_b)
+                l0 = jnp.where(q_rel_128 >= k_p, z_b, ni_b)
+                l1 = jnp.where(q_rel_128 >= (k_p + 128), z_b, ni_b)
+                mask_ut_ref[4:5] = jnp.concatenate([u0, u0], axis=2)
+                mask_ut_ref[5:6] = jnp.concatenate([u1, u1], axis=2)
+                mask_ut_ref[6:7] = jnp.concatenate([l0, l0], axis=2)
+                mask_ut_ref[7:8] = jnp.concatenate([l1, l1], axis=2)
                 return
             w_off_s = seq_sw_left_0 & 255
             q_rel_w = (
                 lax.broadcasted_iota(jnp.int32, (1, 128, tq_sz), 2) + w_off_s
             )
-            if kv_pack_bd4:
+            if use_bd4_c128:
+                k_r0 = (
+                    4 * (k_128 & 31)
+                    + jnp.where((k_128 & 32) != 0, 2, 0)
+                    + jnp.where(k_128 >= 64, 1, 0)
+                )
+                k_r1 = k_r0 + 128
+            elif kv_pack_bd4:
                 k_r0 = jnp.where(k_128 < 64, 4 * k_128, 4 * (k_128 - 64) + 2)
                 k_r1 = k_r0 + 1
             elif use_d2_c128:
@@ -1727,14 +1825,28 @@ def _stationary_q_v2_process(
                 and n_h >= 4
                 and (n_h % 2) == 0
             )
+            is_sw17_kcat = (
+                h_indices is None
+                and use_k64
+                and max_h_idx is None
+                and n_h == 17
+                and ring_covers_all
+                and ring_mirror_s >= 8
+            )
             is_sw9_kcat = (
                 h_indices is None
                 and use_k64
                 and max_h_idx is None
                 and n_h == 18
-                and h_specs == ("ut0", "ut1") + ("none",) * 14 + ("lt0", "lt1")
                 and ring_covers_all
-                and ring_mirror_s >= 8
+                and (
+                    ring_mirror_s >= 9
+                    or (
+                        ring_mirror_s >= 8
+                        and h_specs
+                        == ("ut0", "ut1") + ("none",) * 14 + ("lt0", "lt1")
+                    )
+                )
             )
             is_sw19_kcat = (
                 h_indices is None
@@ -1753,7 +1865,13 @@ def _stationary_q_v2_process(
                 and ring_mirror_s >= 9
             )
             kcat_blks = None
-            if use_la2 and is_sw9_kcat:
+            if use_la2 and is_sw17_kcat:
+                kcat_blks = (
+                    (0, 5, "lin"),
+                    (5, 6, "lin"),
+                    (11, 6, "lin"),
+                )
+            elif use_la2 and is_sw9_kcat:
                 kcat_blks = (
                     (0, 6, "lin"),
                     (6, 6, "lin"),
@@ -1855,16 +1973,7 @@ def _stationary_q_v2_process(
                 l_cur = jnp.zeros((1, 8, tq_sz), jnp.float32)
                 k_flat_s2 = (
                     k_sub_ref.at[kv_h].reshape(k_sub_ref.shape[1] * 128, 64)
-                    if (
-                        not interpret
-                        and (
-                            is_contig_ind
-                            or is_contig_pair_ring
-                            or is_sw9_kcat
-                            or is_sw19_kcat
-                            or is_sw10_kcat
-                        )
-                    )
+                    if (use_k64 and not interpret)
                     else None
                 )
                 h_base_lin = (h_base & ring_h_mask) if ring_covers_all else h_base
@@ -2427,7 +2536,15 @@ def _stationary_q_v2_process(
                     jnp.int32, (1, 128, tq_sz), 2
                 )
                 k_128 = lax.broadcasted_iota(jnp.int32, (1, 128, tq_sz), 1)
-                if kv_pack_bd4:
+                if use_bd4_c128:
+                    k_b = (
+                        4 * (k_128 & 31)
+                        + jnp.where((k_128 & 32) != 0, 2, 0)
+                        + jnp.where(k_128 >= 64, 1, 0)
+                    )
+                    kp0 = key_pos_base + k_b
+                    kp1 = key_pos_base + (k_b + 128)
+                elif kv_pack_bd4:
                     k_e = jnp.where(k_128 < 64, 4 * k_128, 4 * (k_128 - 64) + 2)
                     kp0 = key_pos_base + k_e
                     kp1 = key_pos_base + (k_e + 1)
@@ -3420,7 +3537,14 @@ def _stationary_q_v2_process(
                 lax.broadcasted_iota(jnp.int32, (1, 128, tq_sz), 2) + w_off
             )
             k_128 = lax.broadcasted_iota(jnp.int32, (1, 128, tq_sz), 1)
-            if kv_pack_bd4:
+            if use_bd4_c128:
+                k_r0 = (
+                    4 * (k_128 & 31)
+                    + jnp.where((k_128 & 32) != 0, 2, 0)
+                    + jnp.where(k_128 >= 64, 1, 0)
+                )
+                k_r1 = k_r0 + 128
+            elif kv_pack_bd4:
                 k_r0 = jnp.where(k_128 < 64, 4 * k_128, 4 * (k_128 - 64) + 2)
                 k_r1 = k_r0 + 1
             elif use_d2_c128:
@@ -3874,7 +3998,9 @@ def _stationary_q_v2_process(
                 # live 62L IMEM cliff (~3,202 KB 512B / ~3,232 KB D2): roll
                 # both _sw9 and _sw10 across tq_i (handling all valid_bq_rows
                 # > 0 so _fb_sw9_compact is dead on TP=8), unlocking _sws_lt1..4!
-                sw9_tail_min_rows = 256 if sq_kv_heads == 1 else 0
+                sw9_tail_min_rows = (
+                    0 if use_sw_tq128_g2 else (256 if sq_kv_heads == 1 else 0)
+                )
                 is_sw9_tail_wide_w = jnp.logical_and(
                     jnp.logical_and(
                         valid_bq_rows > sw9_tail_min_rows, valid_bq_rows < 512
@@ -3887,7 +4013,9 @@ def _stationary_q_v2_process(
                         ),
                     ),
                 )
-                sw10_tail_min_rows = 256 if sq_kv_heads == 1 else 0
+                sw10_tail_min_rows = (
+                    0 if use_sw_tq128_g2 else (256 if sq_kv_heads == 1 else 0)
+                )
                 is_sw10_tail_w = (
                     jnp.logical_and(
                         jnp.logical_and(
@@ -3920,6 +4048,83 @@ def _stationary_q_v2_process(
                         ),
                     )
                 )
+
+                is_lo_128 = (
+                    lax.broadcasted_iota(jnp.int32, (128, 128), 1) < 64
+                    if use_sw_tq128_g2
+                    else None
+                )
+
+                def _bq_pair_u32_128(q_u32_src, src_row_off, s_pair):
+                    if interpret:
+                        u16 = lax.bitcast_convert_type(
+                            bq_x2_ref[
+                                bq_sem_idx,
+                                0,
+                                pl.ds(src_row_off, 128),
+                                s_pair,
+                                :,
+                                :,
+                            ],
+                            jnp.uint16,
+                        ).astype(jnp.uint32)
+                        return u16[:, 0, :] | (u16[:, 1, :] << jnp.uint32(16))
+                    return q_u32_src[
+                        pl.ds(
+                            src_row_off * sq_pairs + s_pair, 128, sq_pairs
+                        )
+                    ]
+
+                def _ep_g2_128(acc_2h, l_2h):
+                    if use_sub8_l:
+                        l_s = jnp.broadcast_to(
+                            jnp.sum(l_2h, axis=0, keepdims=True), (8, 256)
+                        )
+                    else:
+                        l_s = l_2h
+                    inv_l = jnp.where(
+                        l_s > 0.0,
+                        pltpu.reciprocal(l_s, approx=True) * v_scale_val,
+                        0.0,
+                    )
+                    o_t = (
+                        (acc_2h.reshape(8, 8, 256) * inv_l[None, :, :])
+                        .reshape(64, 256)
+                        .astype(jnp.bfloat16)
+                    )
+                    pair_t = jnp.concatenate(
+                        [o_t[:, :128], o_t[:, 128:]], axis=0
+                    )
+                    return jnp.swapaxes(pair_t, 0, 1)
+
+                def _emit_sw512_g2_strip(
+                    q_u32_src, src_row_off, r_sl_i, h_lo_i, specs_h, n_h_sw
+                ):
+                    for kv_h in range(sq_kv_heads):
+                        for gp in range(4):
+                            s_pair = kv_h * 4 + gp
+                            u_s = _bq_pair_u32_128(
+                                q_u32_src, src_row_off, s_pair
+                            )
+                            pair_q_t = _decode_q_pair(u_s, kv_h * 4, is_lo_128)
+                            qt_2h = jnp.concatenate(
+                                [pair_q_t[:64, :], pair_q_t[64:, :]], axis=1
+                            )[None, :, :]
+                            ac_p, lc_p = _eval_mk128_head(
+                                kv_h,
+                                qt_2h,
+                                None,
+                                h_lo_i,
+                                0,
+                                specs_h,
+                                n_h_override=n_h_sw,
+                            )
+                            c_sl_i = pl.ds(
+                                pl.multiple_of(s_pair * 128, 128), 128
+                            )
+                            bo_x2_ref[bo_sem_idx, r_sl_i, c_sl_i] = _ep_g2_128(
+                                ac_p[0], lc_p[0]
+                            )
 
                 def _emit_sw512_strip(
                     q_u32_src,
@@ -3964,9 +4169,63 @@ def _stationary_q_v2_process(
                             )
 
                 sw9_specs_512 = ("ut",) + ("none",) * 7 + ("lt",)
+                sw17_specs = (("sw10_0", *(("none",) * 15), "sw10_1"),)
+                sw18_specs = (
+                    (
+                        "sw10_2",
+                        "sw10_3",
+                        *(("none",) * 14),
+                        "sw10_4",
+                        "sw10_5",
+                    ),
+                )
 
                 @pl.when(jnp.logical_or(is_sw9_all_w, is_sw9_tail_wide_w))
                 def _sw9_512_fast():
+                    if use_sw_tq128_g2:
+                        # N = tq128 x gqa2 = 256: 17 half-slices (5,6,6) at
+                        # exact 32/32 VREG saturation, branch-free across strips.
+                        h_lo_9_0 = (processed_q_len - 2048) // 128
+                        if sq_kv_heads > 1:
+
+                            @pl.loop(0, 2, unroll=False)
+                            def _sw9_tq(tq_g):
+                                for sub_i in range(2):
+                                    tq_i = 2 * tq_g + sub_i
+                                    tq_off = tq_i * 128
+                                    h_lo_i = h_lo_9_0 + tq_i
+                                    r_sl_i = pl.ds(
+                                        pl.multiple_of(tq_off, 128), 128
+                                    )
+                                    q_u32_sub = (
+                                        None
+                                        if interpret
+                                        else bq_x2_ref.bitcast(jnp.uint32)
+                                        .at[bq_sem_idx, 0, r_sl_i]
+                                        .reshape(128 * sq_pairs, 128)
+                                    )
+                                    _emit_sw512_g2_strip(
+                                        q_u32_sub,
+                                        tq_off if interpret else 0,
+                                        r_sl_i,
+                                        h_lo_i,
+                                        sw17_specs,
+                                        17,
+                                    )
+                        else:
+                            for tq_i in range(4):
+                                tq_off = tq_i * 128
+                                h_lo_i = h_lo_9_0 + tq_i
+                                r_sl_i = pl.ds(tq_off, 128)
+                                _emit_sw512_g2_strip(
+                                    q_u32_512,
+                                    tq_off,
+                                    r_sl_i,
+                                    h_lo_i,
+                                    sw17_specs,
+                                    17,
+                                )
+                        return
                     h_lo_9_0 = (
                         (processed_q_len - 2048) // 128
                         if use_sw19
@@ -4018,6 +4277,50 @@ def _stationary_q_v2_process(
 
                 @pl.when(jnp.logical_or(is_sw10_all_w, is_sw10_tail_w))
                 def _sw10_512_fast():
+                    if use_sw_tq128_g2:
+                        # N = tq128 x gqa2 = 256: 18 half-slices (6,6,6) for all
+                        # unaligned q_off in 1..127 (incl. SWA 128-contig D2/BD4).
+                        h_lo_18_0 = (processed_q_len - 2048) // 128
+                        if sq_kv_heads > 1:
+
+                            @pl.loop(0, 2, unroll=False)
+                            def _sw10_tq(tq_g):
+                                for sub_i in range(2):
+                                    tq_i = 2 * tq_g + sub_i
+                                    tq_off = tq_i * 128
+                                    h_lo_i = h_lo_18_0 + tq_i
+                                    r_sl_i = pl.ds(
+                                        pl.multiple_of(tq_off, 128), 128
+                                    )
+                                    q_u32_sub = (
+                                        None
+                                        if interpret
+                                        else bq_x2_ref.bitcast(jnp.uint32)
+                                        .at[bq_sem_idx, 0, r_sl_i]
+                                        .reshape(128 * sq_pairs, 128)
+                                    )
+                                    _emit_sw512_g2_strip(
+                                        q_u32_sub,
+                                        tq_off if interpret else 0,
+                                        r_sl_i,
+                                        h_lo_i,
+                                        sw18_specs,
+                                        18,
+                                    )
+                        else:
+                            for tq_i in range(4):
+                                tq_off = tq_i * 128
+                                h_lo_i = h_lo_18_0 + tq_i
+                                r_sl_i = pl.ds(tq_off, 128)
+                                _emit_sw512_g2_strip(
+                                    q_u32_512,
+                                    tq_off,
+                                    r_sl_i,
+                                    h_lo_i,
+                                    sw18_specs,
+                                    18,
+                                )
+                        return
                     h_lo_512 = (
                         sw_left_512 // 128
                         if use_sw19
@@ -4232,7 +4535,9 @@ def _stationary_q_v2_process(
                                 t_sl0_fb,
                             )
                         qf_i = processed_q_len + tq_s
-                        use_fb9_direct = sq_kv_heads == 1
+                        use_fb9_direct = (
+                            sq_kv_heads == 1 and not use_sw_tq128_g2
+                        )
                         is_sw9_fb = (
                             jnp.logical_and(
                                 (qf_i & al_mask_sw) == 0,
@@ -4244,7 +4549,9 @@ def _stationary_q_v2_process(
                             if use_fb9_direct
                             else jnp.bool_(False)
                         )
-                        use_fb10_direct = sq_kv_heads == 1
+                        use_fb10_direct = (
+                            sq_kv_heads == 1 and not use_sw_tq128_g2
+                        )
                         sw_left_fb = qf_i - _sw_off
                         is_sw10_fb = (
                             (
