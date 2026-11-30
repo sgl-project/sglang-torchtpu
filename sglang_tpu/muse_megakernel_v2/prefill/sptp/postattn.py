@@ -201,6 +201,7 @@ def oproj_a2a_call(
     group: tuple = (),
     ogate: bool = False,
     ogate_tok: bool = False,
+    landed: bool = False,
 ):
     """oproj_call with the gated-output a2a inside: (lyr_me [2] i32 (layer, rank), g8 [T, qd]
     e4m3 (this rank's heads of every row, token major), gs [1, T] f32 (their row scales),
@@ -229,7 +230,10 @@ def oproj_a2a_call(
     g8 / gs are the raw batched-RPA output o [Hkv, T * G, 128] bf16 and gate [T, qd] bf16; each
     destination's rows are gated 128 at a time and sent as they are done (own rows first, then
     the send order), with no HBM round trip of the e4m3 rows. ogate_tok: o from
-    SPTP_RPA_OUT_TOK (slot 0 = the token-major [T, Hkv * G * d] rows; only slot 0 is read)."""
+    SPTP_RPA_OUT_TOK (slot 0 = the token-major [T, Hkv * G * d] rows; only slot 0 is read).
+    landed (row groups, tmaj): the o gate kernel already sent the blocks (ogate.o_gate_a2a_call):
+    g8 / gs are its land [ng, tp, qd, Ts] / lands [ng, tp, 1, Ts], call(..., land=(this group's
+    recv sem,)); this kernel waits for its group's blocks, with no barrier or sends."""
     Tf, tp, qd = _dims(c)
     gj, ng = group or (0, 1)
     if Tf % ng or (ng > 1 and (Tf // ng) % 128):
@@ -240,6 +244,8 @@ def oproj_a2a_call(
     row0 = gj * Ts
     if ng > 1 and (pool_tn or not tmaj):
         raise ValueError("row groups need the tmaj layout and the separate pool kernel")
+    if landed and (ng < 2 or ogate or la < tp - 1):
+        raise ValueError("landed blocks need row groups, no o gate stage, LA 7")
     H, E = c.hidden, n_router
     if (
         H % tn
@@ -292,6 +298,9 @@ def oproj_a2a_call(
             ) = refs  # fmt: skip
             f8_hbm = None
         else:
+            if landed:
+                # the o gate kernel's recv sem of this group, after wrouter
+                rsem_in, refs = refs[6], refs[:6] + refs[7:]
             if ng > 1 and gj:
                 # the previous group's ids / tw: aliased to this call's outputs, never read
                 refs = refs[:6] + refs[8:]
@@ -343,6 +352,18 @@ def oproj_a2a_call(
                 pltpu.make_async_copy(gs_hbm.at[:, rows], gsr.at[d], rs.at[d]),
             )
 
+        def landed_cps(d):
+            # landed: src d's block of this group, already in this rank's HBM
+            return (
+                pltpu.make_async_copy(g8_hbm.at[gj, d], gq.at[d], rg.at[d]),
+                pltpu.make_async_copy(gs_hbm.at[gj, d], gsr.at[d], rs.at[d]),
+            )
+
+        def landed_wait():
+            # byte-count templates: the tp blocks (and scales) of this group on one sem
+            for x in (g8_hbm, gs_hbm):
+                pltpu.make_async_copy(x.at[gj], x.at[gj], rsem_in).wait()
+
         def wo_cp(step, slot):
             # wo's K block of step's source, by hand: the first one loads under the barrier
             k0 = pl.multiple_of(jnp.bitwise_xor(me, peer_xor(step)) * qd, qd)
@@ -373,7 +394,21 @@ def oproj_a2a_call(
                     )  # fmt: skip
                 wo_cp(1, 1).start()
 
-        if not ogate:
+        if landed:
+
+            @pl.when(r == 0)
+            def _():
+                wo_cp(0, 0).start()
+                wo_cp(1, 1).start()
+                wr_cp.start()
+                with _scope("pa_land_wait"):
+                    landed_wait()
+                # the whole group into VMEM at once (a 512 KB copy per step cost ~3.5 us)
+                for k in range(tp):
+                    for cp in landed_cps(jnp.bitwise_xor(me, order[k])):
+                        cp.start()
+
+        if not ogate and not landed:
 
             @pl.when(r == 0)
             def _():
@@ -420,6 +455,9 @@ def oproj_a2a_call(
                             gsr.at[src], gsr.at[src], rs.at[src]
                         ).wait()
 
+                elif landed:
+                    for cp in landed_cps(src):
+                        cp.wait()
                 else:
                     for cp in locals_(src):
                         cp.wait()
@@ -485,6 +523,8 @@ def oproj_a2a_call(
             )
             ep.route(f8b, f8_hbm, sem.at[0], wr, wr_cp, E, ids_ref, tw_ref)
             for k in range(1, tp):
+                if landed:
+                    break
                 d = jnp.bitwise_xor(me, order[k])
                 if ogate:
                     # the stage's sends to d: its rows out of gst (one byte count) and scales
@@ -596,7 +636,8 @@ def oproj_a2a_call(
     params = pltpu.CompilerParams(
         dimension_semantics=("arbitrary",),
         vmem_limit_bytes=62 * 2**20,
-        collective_id=collective_id,
+        # landed: no barrier here (Mosaic rejects a collective id without one)
+        collective_id=None if landed else collective_id,
     )
 
     if ng > 1:
@@ -604,19 +645,28 @@ def oproj_a2a_call(
         grid_spec = pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(tp + nP,),
-            in_specs=in_specs + ([anyspec, anyspec] if gj else []),
+            in_specs=in_specs
+            + ([pl.BlockSpec(memory_space=pltpu.SEMAPHORE)] if landed else [])
+            + ([anyspec, anyspec] if gj else []),
             out_specs=tuple(out_specs),
             scratch_shapes=scratch,
         )
         aliases = {3: 0}
         if gj:
-            aliases.update({7: 1, 8: 2})
+            o = 1 if landed else 0
+            aliases.update({7 + o: 1, 8 + o: 2})
     else:
         aliases = {}
 
-    def call(layer: int, me, g8, gs, stream, smalls, wo, wrouter, *wpool, prev=()):
+    def call(
+        layer: int, me, g8, gs, stream, smalls, wo, wrouter, *wpool, prev=(), land=()
+    ):
         lm = jnp.stack([jnp.asarray(layer, jnp.int32), me.astype(jnp.int32)])
         tag = f"_g{gj}of{ng}" if ng > 1 else ""
+        if len(land) != (1 if landed else 0):
+            raise ValueError("landed: pass the o gate kernel's recv sem of this group")
+        if landed:
+            tag += "_ld"
         outs = pl.pallas_call(
             kernel,
             grid_spec=grid_spec,
@@ -624,7 +674,7 @@ def oproj_a2a_call(
             compiler_params=params,
             input_output_aliases=aliases,
             name=f"muse_sptp_pa_oproj_a2a{'_og' if ogate else ''}{'t' if ogate_tok else ''}_t{c.rows}_n{tn}_r{rc}_la{la}_p{pool_tn}_s{ns}_o{''.join(map(str, order))}{'_h' if head else ''}{'_t' if tmaj else ''}{tag}",
-        )(lm, g8, gs, stream, smalls, wo, wrouter, *wpool, *prev)
+        )(lm, g8, gs, stream, smalls, wo, wrouter, *wpool, *land, *prev)
         return outs[:5] if ogate else outs
 
     return call

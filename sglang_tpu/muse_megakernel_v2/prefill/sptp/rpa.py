@@ -46,6 +46,9 @@ class RpaOpts:
     lazy_q: bool = False
     # transposed_kv_unroll on SWA layers: 1 full, 2 tri, 3 both tiles unrolled
     swa_kv_unroll: int = 0
+    # out_head_norm_eps (SGLANG_TPU_RPA_OUT_HEAD_NORM_EPS) in the out_tok store: the o gate
+    # skips its head norm
+    head_norm: bool = False
     # transposed_trace: named in-kernel regions (profiling)
     trace: bool = False
 
@@ -63,8 +66,20 @@ class RpaOpts:
             swa_kv_loop=env("SPTP_RPA_SWA_KV_LOOP", "0") == "1",
             lazy_q=env("SPTP_RPA_LAZY_Q", "0") == "1",
             swa_kv_unroll=int(env("SPTP_RPA_SWA_KV_UNROLL", "0")),
+            head_norm=env("SPTP_RPA_HEAD_NORM", "0") == "1",
             trace=env("SPTP_RPA_TRACE", "0") == "1",
         )
+
+
+def _head_norm_eps(opts: RpaOpts) -> float | None:
+    if not opts.head_norm:
+        return None
+    eps = tpu_envs.SGLANG_TPU_RPA_OUT_HEAD_NORM_EPS.get()
+    if eps is None or not opts.out_tok:
+        raise ValueError(
+            "SPTP_RPA_HEAD_NORM needs SPTP_RPA_OUT_TOK and SGLANG_TPU_RPA_OUT_HEAD_NORM_EPS"
+        )
+    return eps
 
 
 def tok_rows(o):
@@ -209,8 +224,8 @@ def _rpa_prepared(
         transposed=tpu_envs.SGLANG_TPU_RPA_TRANSPOSED.get() and d <= 64,
         skip_pad_q=tpu_envs.SGLANG_TPU_RPA_SKIP_PAD_Q.get(),
         skip_pad_q_group=tpu_envs.SGLANG_TPU_RPA_SKIP_PAD_Q_GROUP.get(),
-        # the program normalizes each head itself
-        out_head_norm_eps=None,
+        # the program normalizes each head itself, or the out_tok store does (head_norm)
+        out_head_norm_eps=_head_norm_eps(opts),
     )
     if new_kv_hbm is None:
         new_kv_hbm = {0: new_kv, 1: new_kv_stacked, 2: new_kv_words}[opts.kv_stack](

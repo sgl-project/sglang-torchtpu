@@ -15,6 +15,21 @@ from sglang_tpu.muse_megakernel_v2.common.config import PFConfig
 from sglang_tpu.muse_megakernel_v2.prefill.sptp.qkvg import _heads_rms_mxu
 
 
+def _gated(gf, x2, blk, hd: int, eps: float, normed: bool):
+    """sigmoid(gate) * x2 * its heads' rsqrt(mean square + eps), x2 [rows, 128] two heads of hd
+    lanes: head sums as two bf16 dots with the 0/1 block matrix (hi + lo); normed: the RPA's
+    store already normalized x2 (SPTP_RPA_HEAD_NORM)."""
+    if normed:
+        return jax.nn.sigmoid(gf) * x2
+    q = x2 * x2
+    qh = q.astype(jnp.bfloat16)
+    ql = (q - qh.astype(jnp.float32)).astype(jnp.bfloat16)
+    ss = jnp.dot(qh, blk, preferred_element_type=jnp.float32) + jnp.dot(
+        ql, blk, preferred_element_type=jnp.float32
+    )
+    return jax.nn.sigmoid(gf) * x2 * jax.lax.rsqrt(ss / hd + eps)
+
+
 def o_gate_call(c: PFConfig, tm: int = 256, gate4: bool = False):
     """(o [Hkv, T, G / 2, 2, 128] bf16 raw batched-RPA output, gate [T, qd] bf16, or
     [Hkv, T, G, 128] with gate4) -> (e4m3 [T, qd], f32 [T, 1] row scale)."""
@@ -72,7 +87,7 @@ def o_gate_call(c: PFConfig, tm: int = 256, gate4: bool = False):
     return call
 
 
-def o_gate_pk_call(c: PFConfig, tm: int = 256, v: int = 1):
+def o_gate_pk_call(c: PFConfig, tm: int = 256, v: int = 1, normed: bool = False):
     """(o [Hkv, T, G / 2, 2, 128] bf16 raw batched-RPA output, gate [T, qd] bf16) -> (e4m3
     [T, qd], f32 [T, 1] row scale), the XLA o gate's math (SPTP_PA_OGATE_TOK) in one pass.
 
@@ -165,15 +180,9 @@ def o_gate_pk_call(c: PFConfig, tm: int = 256, v: int = 1):
                     x2 = pltpu.bitcast(w & jnp.uint32(0xFFFF0000), jnp.float32)
                 else:
                     x2 = pltpu.bitcast(w << 16, jnp.float32)
-                q = x2 * x2
-                qh = q.astype(jnp.bfloat16)
-                ql = (q - qh.astype(jnp.float32)).astype(jnp.bfloat16)
-                ss = jnp.dot(qh, blk, preferred_element_type=jnp.float32) + jnp.dot(
-                    ql, blk, preferred_element_type=jnp.float32
-                )
                 col = j * 128
                 gf = g_ref[pl.ds(r0, RB), col : col + 128].astype(jnp.float32)
-                a = jax.nn.sigmoid(gf) * x2 * jax.lax.rsqrt(ss / hd + c.rms_eps)
+                a = _gated(gf, x2, blk, hd, c.rms_eps, normed)
                 a_ref[pl.ds(r0, RB), col : col + 128] = a
                 m = jnp.maximum(m, jnp.abs(a))
             sc = jnp.maximum(jnp.max(m, axis=1, keepdims=True), 1e-30) / 448.0
@@ -271,5 +280,152 @@ def o_gate_pk_call(c: PFConfig, tm: int = 256, v: int = 1):
             compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
             name=f"muse_sptp_o_gate_pk_t{T}_m{tm}_v{v}",
         )(o3, gate.reshape(T, qd))
+
+    return call
+
+
+def o_gate_a2a_call(c: PFConfig, collective_id: int, ng: int, normed: bool = False):
+    """o_gate_pk_call v14 that also does the in-kernel a2a's sends (SPTP_OGATE_A2A): (me, o
+    (OUT_TOK raw RPA output), gate [T, qd]) -> (land [ng, tp, qd, Ts] e4m3, lands [ng, tp, 1, Ts]
+    f32, a recv sem per group). Step s gates row block (d, j) = (me ^ s % tp, s // tp) (rank d's
+    group j of Ts rows) into a VMEM slot and DMAs it to d's land[j, me] (rank-xor order spreads
+    the destinations; a slot is reused once its send two steps back left); the o proj kernel
+    (land=...) only waits for its blocks. Same ops per row as v14."""
+    T, qd, hd = c.rows, c.q_dim, c.head_dim
+    hkv, gq = c.kv_heads, c.q_heads // c.kv_heads
+    npair = gq // 2
+    tp = c.tp
+    Ts = T // tp // ng
+    nb = T // Ts
+    if T % (tp * ng) or Ts % 128 or hd != 64 or gq % 2:
+        raise ValueError(
+            f"o gate a2a: {T} rows / {tp} ranks / {ng} groups, head_dim {hd}"
+        )
+    RB = min(512, Ts)
+
+    def blk_of(s, me):
+        # row block of step s: rank me ^ (s % tp)'s group s // tp
+        return jnp.bitwise_xor(me, s % tp) * ng + s // tp
+
+    def kernel(lm, o_ref, g_ref, land, lands, *refs):
+        rsems, (a_ref, s_ref, xt, sv, ssl) = refs[:ng], refs[ng:]
+        s = pl.program_id(0)
+        me = lm[0]
+        d = jnp.bitwise_xor(me, s % tp)
+        j = s // tp
+        slot = s % 2
+
+        def sends(step, sl):
+            # step's block from slot sl to its rank (a byte-count template once issued)
+            dd = jnp.bitwise_xor(me, step % tp)
+            jj_ = step // tp
+            return tuple(
+                pltpu.make_async_remote_copy(
+                    src, dst.at[jj_, me], ssl.at[sl], rsems[0],
+                    device_id=(dd,), device_id_type=pl.DeviceIdType.MESH,
+                )
+                for src, dst in ((xt.at[sl], land), (sv.at[sl], lands))
+            )  # fmt: skip
+
+        def wait_sent(step, sl):
+            for cp in sends(step, sl):
+                cp.wait_send()
+
+        @pl.when(s == 0)
+        def _():
+            # every peer is in this kernel (its land allocated) before anyone writes into it
+            bar = pltpu.get_barrier_semaphore()
+            for p in range(tp):
+                pl.semaphore_signal(
+                    bar, device_id=(p,), device_id_type=pl.DeviceIdType.MESH
+                )
+            pl.semaphore_wait(bar, tp)
+
+        ou = o_ref.bitcast(jnp.uint32)  # [1, Ts * G / 2, 128]
+        blk = (
+            jax.lax.broadcasted_iota(jnp.int32, (128, 128), 0) // hd
+            == jax.lax.broadcasted_iota(jnp.int32, (128, 128), 1) // hd
+        ).astype(jnp.bfloat16)
+        for r0 in range(0, Ts, RB):
+            m = jnp.zeros((RB, 128), jnp.float32)
+            for jj in range(hkv * npair):
+                w = ou[0, pl.ds(r0 * npair + jj // 2, RB, stride=npair), :]
+                if jj % 2:
+                    x2 = pltpu.bitcast(w & jnp.uint32(0xFFFF0000), jnp.float32)
+                else:
+                    x2 = pltpu.bitcast(w << 16, jnp.float32)
+                col = jj * 128
+                gf = g_ref[pl.ds(r0, RB), col : col + 128].astype(jnp.float32)
+                a = _gated(gf, x2, blk, hd, c.rms_eps, normed)
+                a_ref[pl.ds(r0, RB), col : col + 128] = a
+                m = jnp.maximum(m, jnp.abs(a))
+            sc = jnp.maximum(jnp.max(m, axis=1, keepdims=True), 1e-30) / 448.0
+            s_ref[pl.ds(r0, RB), :] = sc
+
+        @pl.when(s >= 2)
+        def _():
+            wait_sent(s - 2, slot)
+
+        for r0 in range(0, Ts, 128):
+            inv = 1.0 / s_ref[pl.ds(r0, 128), :]
+            x8 = jnp.clip(a_ref[pl.ds(r0, 128), :] * inv, -448.0, 448.0).astype(
+                jnp.float8_e4m3fn
+            )
+            xt[slot, :, pl.ds(r0, 128)] = x8.T
+        # lane-dense row scales: the o proj kernel's [1, T] operand
+        sv[slot] = jnp.transpose(jnp.broadcast_to(s_ref[...], (Ts, 128)))[0:1]
+        # every block by remote DMA, own rank's too, so each slot has one send to wait for
+        for g in range(ng):
+
+            @pl.when(j == g)
+            def _(g=g):
+                for src, dst in ((xt.at[slot], land), (sv.at[slot], lands)):
+                    pltpu.make_async_remote_copy(
+                        src, dst.at[g, me], ssl.at[slot], rsems[g],
+                        device_id=(d,), device_id_type=pl.DeviceIdType.MESH,
+                    ).start()  # fmt: skip
+
+        @pl.when(s == nb - 1)
+        def _():
+            for k in (2, 1):
+                wait_sent(s + 1 - k, (s + 1 - k) % 2)
+
+    anyspec = pl.BlockSpec(memory_space=pl.ANY)
+    semspec = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
+    grid_spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=1,
+        grid=(nb,),
+        in_specs=[
+            pl.BlockSpec((1, Ts * gq, 128), lambda s, lm: (0, blk_of(s, lm[0]), 0)),
+            pl.BlockSpec((Ts, qd), lambda s, lm: (blk_of(s, lm[0]), 0)),
+        ],
+        out_specs=(anyspec, anyspec) + (semspec,) * ng,
+        scratch_shapes=[
+            pltpu.VMEM((Ts, qd), jnp.float32),
+            pltpu.VMEM((Ts, 1), jnp.float32),
+            pltpu.VMEM((2, qd, Ts), jnp.float8_e4m3fn),
+            pltpu.VMEM((2, 1, Ts), jnp.float32),
+            pltpu.SemaphoreType.DMA((2,)),
+        ],
+    )
+
+    def call(me, o, gate):
+        return pl.pallas_call(
+            kernel,
+            grid_spec=grid_spec,
+            out_shape=(
+                jax.ShapeDtypeStruct((ng, tp, qd, Ts), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((ng, tp, 1, Ts), jnp.float32),
+                *[pltpu.SemaphoreType.DMA(()) for _ in range(ng)],
+            ),
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("arbitrary",), collective_id=collective_id
+            ),
+            name=f"muse_sptp_o_gate_a2a_t{T}_s{Ts}",
+        )(
+            me.astype(jnp.int32).reshape(1),
+            o.reshape(hkv, T * gq, 128),
+            gate.reshape(T, qd),
+        )
 
     return call
