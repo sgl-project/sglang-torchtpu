@@ -30,6 +30,8 @@ register_tpu_ci(
     labels=["singlehost", "infra"],
 )
 
+import sys
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -295,3 +297,7 @@ def test_tables_only_plan_matches_the_sharded_xla_plan(kind, t_local):
         # Elements past the slab's last row take off-shard pairs and are never
         # read (as in the full-build test above).
         np.testing.assert_array_equal(scale[:stride], want["scale_slab"][:stride])
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

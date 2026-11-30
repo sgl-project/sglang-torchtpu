@@ -97,3 +97,11 @@ def test_tables_whose_products_could_go_negative_are_refused():
     ) + 1  # x the largest id crosses 2^63
     with pytest.raises(ValueError):
         engram_hash.hash_tables(**tables)
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

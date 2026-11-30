@@ -84,3 +84,11 @@ def test_logged_where_the_shared_fn_is_built():
     build = src.index("shared_fn = functools.partial(", branch)
     assert branch < log < build
     assert '"pallas" if shared_expert_fused(x_l, *shared_l) else "xla"' in src
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

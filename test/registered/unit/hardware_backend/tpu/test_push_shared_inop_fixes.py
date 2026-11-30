@@ -158,3 +158,11 @@ def test_floor_only_on_the_folded_path():
     src = inspect.getsource(layer_k512.fused_ep_moe_push)
     assert "SERVING_ACT_SCALE_FLOOR if shared_output_scale is not None else None" in src
     assert layer_k512.SERVING_ACT_SCALE_FLOOR == 1e-12
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

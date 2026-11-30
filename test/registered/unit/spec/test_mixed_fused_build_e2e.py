@@ -551,3 +551,11 @@ def test_verify_tokens_land_in_the_verify_rows(ranks):
         n_seg = len(VERIFIES[kind]) or (0 if PROMPTS[kind] else 1)
         verify = fb.input_ids[prompt_rows : prompt_rows + n_seg * R].tolist()
         assert verify == list(range(900, 900 + n_seg * R)), kind
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

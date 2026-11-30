@@ -1197,3 +1197,11 @@ def test_every_non_field_forward_batch_attribute_is_carried():
     assert set_attrs <= set(mixed_step._MIXED_ATTRS), sorted(
         set_attrs - set(mixed_step._MIXED_ATTRS)
     )
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

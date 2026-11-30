@@ -658,3 +658,11 @@ def test_warmup_compiles_commit_and_row_writes_without_touching_history():
     TpuBlockSpecWorker._warmup_engram_commit_ids(worker)
     assert [s[0] for s in shapes["commit"]] == [1, 2, 4, 8]
     assert torch.equal(owner.history[:8], live)
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

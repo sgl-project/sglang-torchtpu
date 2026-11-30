@@ -188,3 +188,11 @@ def test_gather_mixed_counts_uses_the_one_hop_sync_exchange(cp, tp):
         prompts, verifies = mv.gather_mixed_counts(512, 3)
     assert calls == ["cpu-group"]
     assert prompts == [512, 0, 64] and verifies == [3, 5, 0]
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

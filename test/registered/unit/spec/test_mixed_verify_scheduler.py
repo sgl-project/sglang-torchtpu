@@ -282,3 +282,11 @@ def test_update_running_batch_none_skips_this_steps_verify():
     ret, run = _step(([1024, 0], [0, 2]), None, running, skip=True, fused=False)
     assert run is running and ret.forward_mode.is_idle()
     assert ret.mixed_verify is not None and ret.mixed_verify.n_verify == 0
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

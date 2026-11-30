@@ -164,3 +164,11 @@ def test_hook_registered_only_with_layout(monkeypatch):
         assert target not in [s[0] for s in fused_ep_hook_specs()]
         with tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_LAYOUT.override("/x.json"):
             assert target in [s[0] for s in fused_ep_hook_specs()]
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

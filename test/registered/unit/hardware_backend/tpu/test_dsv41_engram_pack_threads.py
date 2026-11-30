@@ -77,3 +77,11 @@ def test_thread_count_capped_by_affinity(monkeypatch):
     assert eh._engage_pack_threads(8) == 2
     assert torch.get_num_threads() == 2
     assert eh._engage_pack_threads(8) == 2  # set once per process
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

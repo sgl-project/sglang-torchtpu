@@ -81,3 +81,11 @@ def test_real_probe_through_the_hook_matches_and_registration_is_gated():
         ((target, hook, _),) = config_probe_cache.hook_specs()
     assert target == "sglang.srt.configs.hybrid_arch.mambaish_config"
     assert hook is config_probe_cache.cached_mambaish_config
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

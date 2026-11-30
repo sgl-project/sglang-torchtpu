@@ -183,3 +183,11 @@ def test_qb_rope_matches_channelwise_linear_and_rope(tokens, packed, seed):
     )
     actual = torch.compile(fused, backend="tpu", fullgraph=True, dynamic=False)(*args)
     torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

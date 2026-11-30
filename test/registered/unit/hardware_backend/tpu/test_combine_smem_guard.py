@@ -258,3 +258,11 @@ def test_non_fold_footprint_formula_and_the_budget_edge(monkeypatch):
     with envs.SGLANG_TPU_FUSED_EP_COMBINE_SMEM_BUDGET.override(999):
         fn(None, jnp.zeros((1,)), None, None, None)
     assert calls == ["p", "s"]
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

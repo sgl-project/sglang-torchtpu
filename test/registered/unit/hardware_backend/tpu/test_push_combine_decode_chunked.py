@@ -168,3 +168,11 @@ def test_env_on_96_rows_traces_the_base_program():
         h128 = hashlib.sha256(_combine_jaxpr(128).encode()).hexdigest()[:16]
     assert h96 == BASE_JAXPR_SHA[96]
     assert h128 != BASE_JAXPR_SHA[128]
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

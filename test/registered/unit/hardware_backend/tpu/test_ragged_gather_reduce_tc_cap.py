@@ -230,3 +230,11 @@ BASE_HASHES = {
     960: "b32e9fd993d712da",
     1920: "52865295f21b63d7",
 }
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

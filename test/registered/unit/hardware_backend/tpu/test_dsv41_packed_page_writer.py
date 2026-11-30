@@ -83,3 +83,11 @@ def test_packed_page_writer_matches_scatter(
         want = bank.at[local, words % 128].set(values, mode="drop")
         np.testing.assert_array_equal(np.asarray(out), np.asarray(want))
         start += bank.shape[0]
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

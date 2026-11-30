@@ -584,3 +584,11 @@ def test_fused_tail_equals_extend_tail_and_target_verify(storage, folded):
         mt, et, vt = (_get(x, name) for x in (m.tail, e.tail, v))
         _assert_equal(mt[:bp], et[:bp], f"tail prompt part of {name}")
         _assert_equal(mt[bp : bp + bv], vt[:bv], f"tail verify part of {name}")
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

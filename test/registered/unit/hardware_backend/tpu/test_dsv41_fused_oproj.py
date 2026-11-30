@@ -657,3 +657,11 @@ def test_backend_reads_the_shared_attribute_name():
 
     src = inspect.getsource(attention_backend.DSV41TPUAttnBackend._attention)
     assert "DEFER_ROW_MASK_ATTR" in src
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

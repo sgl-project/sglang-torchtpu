@@ -202,3 +202,11 @@ def test_row_cap_slack_and_fine_bucket():
         max_val=2048, next_bucket=lambda n: next(b for b in (512, 1024, 2048) if b >= n)
     )
     assert mixed_step.row_cap_from_bucketer(coarse, fine=True)(896) == 1024
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

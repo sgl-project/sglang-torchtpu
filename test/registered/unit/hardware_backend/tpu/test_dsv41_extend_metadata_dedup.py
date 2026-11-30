@@ -88,3 +88,11 @@ def test_upload_metadata_large_fields_outside_the_pack():
         packed["big"].untyped_storage().data_ptr()
         != packed["small_i"].untyped_storage().data_ptr()
     )
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))
