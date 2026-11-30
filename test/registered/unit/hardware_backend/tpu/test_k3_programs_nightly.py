@@ -20,7 +20,7 @@ from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_tpu_ci(
-    est_time=1980,
+    est_time=2010,
     suite="nightly-tpu-4-v7",
     nightly=True,
     chips=1,
@@ -46,6 +46,7 @@ MODULES = (
     "test_k3_prefill_gather_free.py",
     "test_k3_prefill_mla_local_projections.py",
     "test_k3_prefill_moe_ep8.py",
+    "test_k3_prefill_rings.py",
     "test_k3_programs_bridge.py",
     "test_mla_sparse_reciprocal.py",
 )
