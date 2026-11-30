@@ -66,7 +66,6 @@ def attention(k: KernelCtx, l, qkvg_fn, use_rope, is_global, nxt, sm):
     pd = k.pd
     per_geom = k.per_geom
     q = k.q
-    request_attention_body = k.request_attention_body
     sin_x = k.sin_x
     ws = k.ws
     per_geom(is_global, lambda geo: kv_prologue(geo, l, 0))
@@ -146,14 +145,7 @@ def attention(k: KernelCtx, l, qkvg_fn, use_rope, is_global, nxt, sm):
     with _scope("attn_core"):
         n_req_live = jnp.minimum((n_live + q - 1) // q, c.n_req)
 
-        def run_geom(geo):
-            def req_loop(j, carry):
-                request_attention_body(geo, l, j, n_req_live)
-                return carry
-
-            jax.lax.fori_loop(0, n_req_live, req_loop, 0)
-
-        per_geom(is_global, run_geom)
+        per_geom(is_global, lambda geo: run_requests(k, geo, l, n_req_live))
         kv_out_cp.wait()
     attn = S["attn_buf"][...]
     attn = _heads_rms(attn, hq, hd, c.rms_eps).astype(jnp.bfloat16).astype(jnp.float32)
@@ -1722,6 +1714,228 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                         res[
                             h * qg + t * g + gi : h * qg + t * g + gi + 1,
                             lanes(h),
+                        ]
+                        for h in range(hkv)
+                        for gi in range(g)
+                    ],
+                    axis=1,
+                )
+
+
+def _keep_if(ok, new, old):
+    return jnp.where(ok, new, old)
+
+
+def run_requests(k: KernelCtx, geo, l, n_req_live):
+    """Every live request's attention for one layer geometry: one request per loop trip, or
+    with attn_swa_pair, sliding-window requests two at a time."""
+    if not (k.c.attn_swa_pair and geo.is_global is False):
+
+        def req_loop(j, carry):
+            k.request_attention_body(geo, l, j, n_req_live)
+            return carry
+
+        jax.lax.fori_loop(0, n_req_live, req_loop, 0)
+        return
+
+    def pair_loop(m, carry):
+        swa_pair_body(k, geo, l, 2 * m, n_req_live)
+        return carry
+
+    jax.lax.fori_loop(0, n_req_live // 2, pair_loop, 0)
+
+    @pl.when(n_req_live % 2 == 1)
+    def _():
+        k.request_attention_body(geo, l, n_req_live - 1, n_req_live)
+
+
+def swa_pair_body(k: KernelCtx, geo, l, j0, n_req_live):
+    """Sliding-window attention of live requests j0 and j0 + 1 in one block: their chunk loops
+    and own rows interleave, so one request's MXU / EUP latency hides behind the other's.
+
+    Request j's window takes ring slots from (j * W) % KR; requests j0 + 2 and j0 + 3 are
+    prefetched here (the ring holds four windows).
+    """
+    S, c, g, hd, hkv, q = k.S, k.c, k.g, k.hd, k.hkv, k.q
+    KR, cpt = geo.kr, geo.cp * k.ps
+    qg = q * g
+    M = hkv * qg
+    W = swa_prefetch_slots(c.window, q, cpt, KR)
+    if not (
+        c.kv_sal
+        and c.packed_attn
+        and c.attn_unshifted
+        and c.attn_exp2
+        and k.ph == 1
+        and W > 0
+        and 4 * W <= KR
+    ):
+        raise NotImplementedError(
+            "attn_swa_pair: SAL packed unshifted SWA, ring of 4 windows"
+        )
+
+    @pl.when(j0 == 0)
+    def _():
+        with _scope("kv_prologue"):
+            k.kv_prologue(geo, l, 1, W % KR)
+
+    def prefetch(j):
+        with _scope("kv_prologue"):
+            k.kv_prologue(geo, l, j, (j * W) % KR)
+
+    for d in (2, 3):
+        pl.when(j0 + d < n_req_live)(functools.partial(prefetch, j0 + d))
+
+    col = jax.lax.broadcasted_iota(jnp.int32, (1, cpt), 1)
+
+    def state(j):
+        r0 = pl.multiple_of(j * q, q)
+        p_lo, first_ch, n_ch = k.req_geom(geo, j)
+        qrows = k.rows_at(S["qn_s"], r0, q)
+        z = jnp.zeros((1, hd), jnp.float32)
+        q2 = jnp.concatenate(
+            [
+                jnp.concatenate(
+                    [
+                        qrows[t : t + 1, (h * g + gi) * hd : (h * g + gi + 1) * hd]
+                        if hh == h
+                        else z
+                        for hh in range(hkv)
+                    ],
+                    axis=1,
+                )
+                for h in range(hkv)
+                for t in range(q)
+                for gi in range(g)
+            ],
+            axis=0,
+        )
+        q2 = (q2 * (c.attn_scale * LOG2E)).astype(jnp.bfloat16)
+        rowpos = jnp.concatenate(
+            [jnp.broadcast_to(k.pos_ref[r0 + t], (g, 1)) for t in range(q)] * hkv,
+            axis=0,
+        )
+        return {
+            "j": j,
+            "r0": r0,
+            "p_lo": p_lo,
+            "first_ch": first_ch,
+            "n_ch": n_ch,
+            "q2": q2,
+            "rowpos": rowpos,
+        }
+
+    def chunk(st, i):
+        """Masked scores and V of chunk i (past the last: the last one's slot, all masked)."""
+        n_ch = st["n_ch"]
+        valid = i < n_ch
+        ic = jnp.minimum(i, jnp.maximum(n_ch - 1, 0))
+        slot = (ic + (st["j"] * W) % KR) % KR
+        x8 = pltpu.bitcast(k.ring_load(geo, slot), c.kv_dtype)
+        kk = jnp.concatenate([x8[2 * h * hd : (2 * h + 1) * hd] for h in range(hkv)], 0)
+        vk = jnp.concatenate(
+            [x8[(2 * h + 1) * hd : (2 * h + 2) * hd] for h in range(hkv)], 0
+        )
+        if c.sal_fp8_dot < 1:
+            kk = kk.astype(jnp.bfloat16)
+        if c.sal_fp8_dot < 2:
+            vk = vk.astype(jnp.bfloat16)
+        keypos = col + (st["first_ch"] + ic) * cpt
+        rowpos = st["rowpos"]
+        live = (keypos < st["p_lo"]) & (keypos <= rowpos) & valid
+        live = live & (rowpos - keypos < c.window)
+        with _scope("qk"):
+            s_ = jax.lax.dot_general(
+                st["q2"],
+                kk,
+                (((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+        return valid, jnp.where(live, s_, NEG), vk
+
+    def online(carry, s_, v, v_t):
+        lsum, acc = carry
+        with _scope("softmax"):
+            pexp = jnp.exp2(s_)
+            if lsum.shape[1] == LANE:
+                for lt in range(pexp.shape[1] // LANE):
+                    lsum = lsum + pexp[:, lt * LANE : (lt + 1) * LANE]
+            else:
+                lsum = lsum + jnp.sum(pexp, axis=1, keepdims=True)
+        with _scope("pv"):
+            acc = acc + jax.lax.dot_general(
+                pexp.astype(jnp.bfloat16),
+                v,
+                (((1,), (1 if v_t else 0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+        return lsum, acc
+
+    sts = [state(j0), state(j0 + 1)]
+    init = (
+        jnp.zeros((M, LANE), jnp.float32),
+        jnp.zeros((M, c.attn_width), jnp.float32),
+    )
+
+    def body(kk_, carry):
+        out = []
+        for st, cr in zip(sts, carry):
+            i0, i1 = 2 * kk_, 2 * kk_ + 1
+            with _scope("kv_wait"):
+                for i in (i0, i1):
+                    pl.when(i < st["n_ch"])(
+                        functools.partial(
+                            k.wait_chunk, geo, (i + (st["j"] * W) % KR) % KR
+                        )
+                    )
+            new = []
+            for i, cs in zip((i0, i1), cr):
+                valid, s_, vk = chunk(st, i)
+                n_cs = online(cs, s_, vk, True)
+                # a request with no cached chunk reads a never-filled slot: keep its carry
+                new.append(jax.tree.map(functools.partial(_keep_if, valid), n_cs, cs))
+            out.append(tuple(new))
+        return tuple(out)
+
+    n_it = jnp.maximum((sts[0]["n_ch"] + 1) // 2, (sts[1]["n_ch"] + 1) // 2)
+    with _scope("chunk_loop"):
+        carry = jax.lax.fori_loop(0, n_it, body, ((init, init), (init, init)))
+
+    with _scope("own_rows"):
+        q8 = -(-q // 8) * 8
+        nt = jax.lax.broadcasted_iota(jnp.int32, (1, q8), 1)
+        for st, ((l_a, a_a), (l_b, a_b)) in zip(sts, carry):
+            r0 = st["r0"]
+            krows = k.rows_at(S["kb_s"], r0, q).astype(jnp.bfloat16)
+            vrows = k.rows_at(S["vb_s"], r0, q).astype(jnp.bfloat16)
+            if q8 > q:
+                zrows = jnp.zeros((q8 - q, c.kv_dim), jnp.bfloat16)
+                krows = jnp.concatenate([krows, zrows], axis=0)
+                vrows = jnp.concatenate([vrows, zrows], axis=0)
+            newpos = jnp.zeros(nt.shape, jnp.int32) + 2**30
+            for t in range(q):
+                newpos = jnp.where(nt == t, k.pos_ref[r0 + t], newpos)
+            rowpos = st["rowpos"]
+            live_new = (newpos <= rowpos) & (rowpos - newpos < c.window)
+            s_ = jax.lax.dot_general(
+                st["q2"],
+                krows,
+                (((1,), (1,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            lsum, acc = online(
+                (jnp.sum(l_a + l_b, axis=1, keepdims=True), a_a + a_b),
+                jnp.where(live_new, s_, NEG),
+                vrows,
+                False,
+            )
+            res = acc / jnp.maximum(lsum, 1e-30)
+            for t in range(q):
+                S["attn_buf"][pl.ds(r0 + t, 1), :] = jnp.concatenate(
+                    [
+                        res[
+                            h * qg + t * g + gi : h * qg + t * g + gi + 1,
+                            h * hd : (h + 1) * hd,
                         ]
                         for h in range(hkv)
                         for gi in range(g)

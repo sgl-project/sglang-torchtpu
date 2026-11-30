@@ -735,6 +735,7 @@ class MuseMegakernel(torch.nn.Module):
             attn_fp8_qk=tpu_envs.SGLANG_TPU_MUSE_MK_ATTN_FP8_QK.get(),
             attn_fp8_pv=tpu_envs.SGLANG_TPU_MUSE_MK_ATTN_FP8_PV.get(),
             attn_tail=tpu_envs.SGLANG_TPU_MUSE_MK_ATTN_TAIL.get(),
+            attn_swa_pair=tpu_envs.SGLANG_TPU_MUSE_MK_ATTN_SWA_PAIR.get(),
             topk_xpose=opt and rows >= 64,
             pair_y_stream=opt and tiled and rows > 64,
             ex_w2_stage=opt and tiled,

@@ -217,6 +217,7 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     attn_fp8_qk: bool = False
     attn_fp8_pv: int = 0
     attn_tail: bool = False
+    attn_swa_pair: bool = False
     alias_oag_f: bool = False
     vmem_limit_bytes: int = 60 * 2**20
     # SGLANG_TPU_MUSE_MK_QBLOCK: fp4 experts requantized to one bf16 scale per qblock K rows
