@@ -1705,22 +1705,29 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         swa_budget: Tuple[int, int],
     ) -> bool:
         """Whether retrying preallocation after pop_and_process() can admit at
-        least one waiting request without touching KVFreeFence held pages."""
+        least one waiting request without touching KVFreeFence held pages or
+        triggering radix eviction into held pages."""
+        disagg = get_disagg()
         if (
             post_req_avail <= 0
             or not self.queue
             or self.scheduler.enable_priority_scheduling
             or self.scheduler.enable_hisparse
-            or get_disagg().disaggregation_decode_host_receive_threshold < 1
-            or get_disagg().disaggregation_decode_enable_radix_cache
+            or disagg.disaggregation_decode_host_receive_threshold < 1
+            or getattr(self.token_to_kv_pool_allocator, "pools_share_memory", False)
         ):
             return False
         meta_avail = self.req_to_metadata_buffer_idx_allocator.available_size()
         if meta_avail <= 0:
             return False
+        decode_radix_enabled = disagg.disaggregation_decode_enable_radix_cache
         unheld_f, held_f = full_budget
         unheld_s, held_s = swa_budget
-        if held_f == 0 and held_s == 0:
+        # Without radix eviction, zero held pages cannot trigger a fence sync;
+        # with radix cache, eviction of freshly checkpointed nodes can populate
+        # held_pages, so only proceed when unheld free pages cover all needed
+        # allocations with zero eviction.
+        if not decode_radix_enabled and held_f == 0 and held_s == 0:
             return True
         ps = self.token_to_kv_pool_allocator.page_size
         uses_swa = self._uses_swa_tail_prealloc()
@@ -1746,7 +1753,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 max_admit -= 1
                 if max_admit == 0:
                     return True
-            elif need_f <= unheld_f + held_f and need_s <= unheld_s + held_s:
+            elif decode_radix_enabled or (
+                need_f <= unheld_f + held_f and need_s <= unheld_s + held_s
+            ):
                 return False
             else:
                 return safe_any
