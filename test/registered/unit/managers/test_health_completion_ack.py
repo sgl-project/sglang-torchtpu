@@ -617,9 +617,10 @@ class TestSchedulerHealthWiring(CustomTestCase):
             scheduler.request_retirer.abort.assert_not_called()
             finish.assert_not_called()
             scheduler._host_restores_ready.return_value = {id(probe)}
+            leave = scheduler.request_retirer.abort.side_effect
             scheduler.request_retirer.abort.side_effect = lambda req, **kwargs: (
                 finish.assert_called_once_with(req, scheduler.tree_cache),
-                req.owner_list._leave([req]),
+                leave(req, **kwargs),
             )
             self.assertIsNone(scheduler._get_new_prebuilt_batch(running))
         self.assertFalse(scheduler.waiting_queue)
