@@ -19,6 +19,8 @@ SPTP_XAG_QKVG_COLLECTIVE_ID = 15
 SPTP_PA_COLLECTIVE_ID = 17
 # its pool kernel's remote-DMA all-gather of the expert input (SPTP_PA_XE_AG)
 SPTP_PA_XE_COLLECTIVE_ID = 18
+# its EP4xTP2 MoE's die-to-die exchange of silu(gate) * up halves (SPTP_MOE=ep4tp2)
+SPTP_EP_PAIR_COLLECTIVE_ID = 19
 # every remote-DMA kernel of one program needs its own id (fused-RS MoE 0, all-reduce 7)
 _IDS = (
     0,
@@ -31,6 +33,7 @@ _IDS = (
     SPTP_XAG_QKVG_COLLECTIVE_ID,
     SPTP_PA_COLLECTIVE_ID,
     SPTP_PA_XE_COLLECTIVE_ID,
+    SPTP_EP_PAIR_COLLECTIVE_ID,
 )
 assert len(set(_IDS)) == len(_IDS), f"collective ids collide: {_IDS}"
 FP4_PACK = 8

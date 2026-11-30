@@ -43,6 +43,7 @@ from sglang_tpu.muse_megakernel_v2.prefill.spep.program import (
     route,
     to_owner,
 )
+from sglang_tpu.muse_megakernel_v2.prefill.sptp import ep_moe
 from sglang_tpu.muse_megakernel_v2.prefill.sptp.ogate import o_gate_call, o_gate_pk_call
 from sglang_tpu.muse_megakernel_v2.prefill.sptp.post_ffn import post_ffn_call
 from sglang_tpu.muse_megakernel_v2.prefill.sptp.postattn import (
@@ -106,7 +107,10 @@ def _rms_fp8_rows(x, eps: float, w):
 
 
 def n_expert_refs(c: PFConfig) -> int:
-    """prefill/tp's expert operands: (w13, s13, w2, s2) per expert unit."""
+    """prefill/tp's expert operands: (w13, s13, w2, s2) per expert unit; per layer under an
+    EP MoE (SPTP_MOE)."""
+    if ep_moe.variant() != "tp":
+        return 4 * c.n_layers
     return plan.n_expert_refs(c)
 
 
@@ -122,7 +126,11 @@ def build_forward(c: PFConfig, axis: str = "model"):
     if Ts % 8:
         raise ValueError(f"{T} rows: rows / tp must be a multiple of 8")
     ne = n_expert_refs(c)
-    layer_experts = _layer_experts(c)
+    # SPTP_MOE=ep8 / ep8rep / ep4tp2: an EP MoE (sptp/ep_moe.py) instead of the fused-RS kernel
+    moe_v = ep_moe.variant()
+    ep = moe_v != "tp"
+    ep_k = ep_moe.build_ep_moe(c, moe_v, axis) if ep else None
+    layer_experts = None if ep else _layer_experts(c)
     q8 = _bf16_rows if DEBUG_BF16_ACTIVATIONS else _fp8_rows
     # SPTP_RMS_QUANT_3PASS=1: rms, then a separate amax pass, then the cast
     fused_rq = (
@@ -844,7 +852,14 @@ def build_forward(c: PFConfig, axis: str = "model"):
                     pooled = dense(f8, f_s, wpool[l], sm, "wpool", He)
                     xe8, xs = rms_q8(pooled, small_row(sm, "pre_expert_w")[:, :He])
             with _scope("sp_xe_ag"):
-                if pa:
+                if moe_v == "ep8":
+                    # own rows go out by the MoE's dispatch: no AG of the expert input
+                    ids_all = tw_all = xe = None
+                    if pa:
+                        ids_own, tw_own, xs_own = ids.T, tw.T, xs.reshape(Ts, 1)
+                    else:
+                        ids_own, tw_own, xs_own = ids, tw, xs
+                elif pa:
                     # lane-dense [k, Ts] / [1, Ts] kernel outputs: gather on the row axis
                     def ag1(x):
                         return jax.lax.all_gather(x, axis, axis=1, tiled=True)
@@ -879,7 +894,10 @@ def build_forward(c: PFConfig, axis: str = "model"):
                     ids_all, tw_all = ag(ids, axis), ag(tw, axis)
                     ids_own = ids
                 counts = None
-                if local_counts:
+                if ep:
+                    if moe_v != "ep8":
+                        tw_own = tw.T if pa else tw
+                elif local_counts:
                     # per-expert counts of own rows' slots, summed over ranks (the MoE's one-hot
                     # count over every rank's slots, 1/tp of the compares); out-of-range ids
                     # count as expert 0, as the MoE routes them
@@ -894,21 +912,36 @@ def build_forward(c: PFConfig, axis: str = "model"):
                     )
                     counts = jnp.sum(ag(own[None], axis), axis=0)
             with _scope("sp_moe"):
-                y = fused_rs_moe(
-                    c,
-                    layer_experts,
-                    l,
-                    xe,
-                    ids_all,
-                    tw_all,
-                    experts,
-                    group_offset,
-                    sm,
-                    axis,
-                    # ids / tw are all-gathered: equal on every rank, no rank-0 broadcast
-                    skip_routing_psum=True,
-                    group_sizes=counts,
-                )
+                if ep:
+                    y = ep_k(
+                        l,
+                        me,
+                        xe8,
+                        xs_own if moe_v == "ep8" else None,
+                        ids_own,
+                        tw_own,
+                        ids_all,
+                        tw_all,
+                        xe,
+                        experts,
+                        sm,
+                    )
+                else:
+                    y = fused_rs_moe(
+                        c,
+                        layer_experts,
+                        l,
+                        xe,
+                        ids_all,
+                        tw_all,
+                        experts,
+                        group_offset,
+                        sm,
+                        axis,
+                        # ids / tw are all-gathered: equal on every rank, no rank-0 broadcast
+                        skip_routing_psum=True,
+                        group_sizes=counts,
+                    )
             if defer_res and l + 1 < L:
                 # stream stays the pre-residual one until the next layer's kernel finishes it
                 with _scope("sp_unpool"):
