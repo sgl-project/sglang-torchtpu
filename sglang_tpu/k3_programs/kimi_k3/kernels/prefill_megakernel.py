@@ -931,6 +931,13 @@ def ring_tables(devices, token_ranks):
     return np.asarray(result, np.int32)
 
 
+def _sp_ring_tables(mesh):
+    """``ring_tables`` of a flat k3_sp mesh, each rank owning its own rows."""
+    if mesh.size != 32 or tuple(mesh.axis_names) != ("k3_sp",):
+        raise ValueError("the TP32 rings need a flat k3_sp mesh")
+    return ring_tables(list(mesh.devices.flat), tuple(range(32)))
+
+
 def _regions(rows, width):
     """The ring streams' ``(row, rows, column, columns)`` regions: two groups
     x three cycles x two directions. From 64 rows a stream carries a quarter
@@ -5467,46 +5474,11 @@ def ring_reduce_scatter_fp32(
         or partials.dtype not in (jnp.float32, jnp.bfloat16)
     ):
         raise ValueError("FP32 ring needs [32,T,D] BF16 or FP32 partials")
-    tokens, width = partials.shape[1:]
-    if tokens % 32 or tokens // 32 > 256:
-        raise ValueError("FP32 ring needs at most 256 local rows")
-    rows = tokens // 32
-    regions = _regions(rows, width)
-    streams, buffers = len(regions), 2
-    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
 
     def local(part):
-        scratch = (
-            pltpu.SemaphoreType.DMA((streams,)),
-            pltpu.SemaphoreType.DMA((streams,)),
-            pltpu.SemaphoreType.DMA((buffers, streams)),
-            pltpu.SemaphoreType.REGULAR((streams,)),
-            pltpu.SemaphoreType.DMA,
-            pltpu.VMEM((rows, width), partials.dtype),  # local rows, as given
-            pltpu.VMEM((rows, width), dtype),
-            pltpu.VMEM((buffers, rows, width), dtype),
+        return _ring_reduce_scatter_local(
+            part[0], tables, collective_id=collective_id, dtype=dtype
         )
-        call = pl.pallas_call(
-            functools.partial(
-                _reduce_scatter_kernel,
-                streams=regions,
-                buffers=buffers,
-            ),
-            out_shape=jax.ShapeDtypeStruct((rows, width), dtype),
-            grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=1,
-                grid=(1, 32),
-                in_specs=(hbm,),
-                out_specs=hbm,
-                scratch_shapes=scratch,
-            ),
-            compiler_params=pltpu.CompilerParams(
-                collective_id=collective_id,
-                vmem_limit_bytes=4 * rows * width * 4 + 8 * 1024**2,
-            ),
-            name="kimi_prefill_fp32_ring_rs",
-        )
-        return call(jnp.asarray(tables, jnp.int32), part[0])
 
     return jax.shard_map(
         local,
@@ -5515,6 +5487,49 @@ def ring_reduce_scatter_fp32(
         out_specs=P("k3_sp", None),
         check_vma=False,
     )(partials)
+
+
+def _ring_reduce_scatter_local(part, tables, *, collective_id, dtype):
+    """``ring_reduce_scatter_fp32`` on one rank, inside a ``k3_sp``
+    shard_map: its [T, D] partials to the sums of its T/32 rows."""
+    tokens, width = part.shape
+    if tokens % 32 or tokens // 32 > 256:
+        raise ValueError("FP32 ring needs at most 256 local rows")
+    rows = tokens // 32
+    regions = _regions(rows, width)
+    streams, buffers = len(regions), 2
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    scratch = (
+        pltpu.SemaphoreType.DMA((streams,)),
+        pltpu.SemaphoreType.DMA((streams,)),
+        pltpu.SemaphoreType.DMA((buffers, streams)),
+        pltpu.SemaphoreType.REGULAR((streams,)),
+        pltpu.SemaphoreType.DMA,
+        pltpu.VMEM((rows, width), part.dtype),  # local rows, as given
+        pltpu.VMEM((rows, width), dtype),
+        pltpu.VMEM((buffers, rows, width), dtype),
+    )
+    call = pl.pallas_call(
+        functools.partial(
+            _reduce_scatter_kernel,
+            streams=regions,
+            buffers=buffers,
+        ),
+        out_shape=jax.ShapeDtypeStruct((rows, width), dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(1, 32),
+            in_specs=(hbm,),
+            out_specs=hbm,
+            scratch_shapes=scratch,
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=collective_id,
+            vmem_limit_bytes=4 * rows * width * 4 + 8 * 1024**2,
+        ),
+        name="kimi_prefill_fp32_ring_rs",
+    )
+    return call(jnp.asarray(tables, jnp.int32), part)
 
 
 # ============================================================================
@@ -6628,6 +6643,7 @@ def make_dense_ffn_sp(mesh, *, seq_len):
         raise ValueError("dense FFN SP requires flat TP32 and T divisible by 32")
     axis_name = mesh.axis_names[0]
     local_tokens = seq_len // 32
+    tables = _sp_ring_tables(mesh) if _config().prefill_dense_ring else None
 
     def local(hidden, prefix, gate_up, down, length):
         x = hidden[0]
@@ -6657,12 +6673,18 @@ def make_dense_ffn_sp(mesh, *, seq_len):
             (((1,), (0,)), ((), ())),
             preferred_element_type=jnp.float32,
         )
-        reduced = jax.lax.psum_scatter(
-            partial,
-            axis_name,
-            scatter_dimension=0,
-            tiled=True,
-        ).astype(jnp.bfloat16)
+        if tables is not None:
+            reduced = _ring_reduce_scatter_local(
+                partial, tables, collective_id=46, dtype=jnp.float32
+            )
+        else:
+            reduced = jax.lax.psum_scatter(
+                partial,
+                axis_name,
+                scatter_dimension=0,
+                tiled=True,
+            )
+        reduced = reduced.astype(jnp.bfloat16)
         rank = jax.lax.axis_index(axis_name)
         valid = (
             sp_token_index(rank, jnp.arange(local_tokens), window_stripe(local_tokens))
@@ -7257,6 +7279,7 @@ def make_embedding_sp(mesh, *, seq_len, vocab_per_rank=5120):
         raise ValueError("embedding SP requires flat TP32 and T divisible by 32")
     axis_name = mesh.axis_names[0]
     local_tokens = seq_len // 32
+    tables = _sp_ring_tables(mesh) if _config().prefill_embedding_ring else None
 
     def local(tokens, embedding, length):
         rank = jax.lax.axis_index(axis_name)
@@ -7268,10 +7291,17 @@ def make_embedding_sp(mesh, *, seq_len, vocab_per_rank=5120):
             raise ValueError("embedding table has wrong per-rank shape")
         partial = jnp.where(
             matched[:, None], table[jnp.clip(local_ids, 0, vocab_per_rank - 1)], 0
-        ).astype(jnp.float32)
-        hidden = jax.lax.psum_scatter(
-            partial, axis_name, scatter_dimension=0, tiled=True
-        ).astype(jnp.bfloat16)
+        )
+        if tables is not None:
+            # One rank holds each token's row and the others add zeros, so
+            # every order and either precision gives the row's own bits.
+            hidden = _ring_reduce_scatter_local(
+                partial, tables, collective_id=45, dtype=jnp.bfloat16
+            )
+        else:
+            hidden = jax.lax.psum_scatter(
+                partial.astype(jnp.float32), axis_name, scatter_dimension=0, tiled=True
+            ).astype(jnp.bfloat16)
         valid = (
             sp_token_index(rank, jnp.arange(local_tokens), window_stripe(local_tokens))
             < length[0]

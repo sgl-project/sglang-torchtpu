@@ -637,6 +637,13 @@ class KernelConfig:
     prefill_moe_compact_code: bool = False
     # Both prefill MoE rings: BF16 halves transfer bytes, rounding every hop.
     moe_reduce_dtype: str = "float32"
+    # The prefill embedding's reduce-scatter on the TP32 ring in BF16 instead
+    # of XLA's FP32 psum_scatter: one rank holds each token's row and the
+    # others add zeros, so every sum is the row itself (bit-identical).
+    prefill_embedding_ring: bool = False
+    # Layer 0's dense FFN reduce-scatter on the TP32 FP32 ring instead of
+    # XLA's psum_scatter: the same FP32 partials, summed in the ring's order.
+    prefill_dense_ring: bool = False
     # Weight loading.
     read_streams: int = 4
     load_inflight_gb: float = 16.0
