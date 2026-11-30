@@ -267,7 +267,9 @@ class TestDeepSeekV41FlashAgentXRecipes(unittest.TestCase):
                 self.assertEqual(args["speculative_algorithm"], "DSPARK")
                 self.assertTrue(args["enable_encoder_swa_bounded_replay"])
                 self.assertTrue(args["enable_decoder_swa_bounded_replay"])
-                self.assertEqual(args["max_running_requests"], expected_max_running[conc])
+                self.assertEqual(
+                    args["max_running_requests"], expected_max_running[conc]
+                )
                 self.assertEqual(plan.env["SGLANG_TPU_DSV41_FUSED_EP"], "1")
                 self.assertEqual(plan.env["SGLANG_TPU_DP_PROMPT_BACKLOG_ROUTED"], "1")
                 self.assertIn("--no-enable-multimodal", plan.command)
