@@ -3957,18 +3957,46 @@ def resolve_step_c_rpa_plan(
         else:
             cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=1, priv_blk_pages=0)
     elif priv_grp > 1 and kv_pack_dense2 and bkv_slot_pages >= 16 and sh_grp >= 64:
-        # Wave-28/33 (w44/w49): on TP=8 D2 shared64 c=8192:
-        # - s<=3 (6 MiB unsplit): keep priv_group_size=2, priv_blk_pages=8 (spg=16, 0 extra bkv).
-        # - s>=4 (already split_b2_rpad=True at >=8 MiB, e.g. live u221/pd221-p64k/128k/256k-c64):
-        #   promote to priv_group_size=4, priv_blk_pages=8 (spg=32, 16 MiB split), saving
-        #   -15.39/-14.87 us/pair (-1.81%/-1.44%, 0.00e+00) at 8K priv and -1.71..-3.30 us at 1K/4K
-        #   across both shfp8 and !shfp8 with zero regressions.
+        # Wave-28/33/39 (w44/w49/w55): on TP=8 D2 shared64 c=8192 (live u221/pd221-p64k/128k/256k-c64):
+        # - K=2 (k2_fused=True, TP=8, B=64, pps>=64): defer_b2_weights frees 18 MiB w_pre_pair_buf
+        #   with zero overhead (-0.2..-1.1 us, 0-ULP on B=64 PAIR_RS=1), unlocking s=4 + pg=4/8
+        #   (16 MiB) + sh_sub_chunk=4096 for shfp8 (-11.73/-10.97/-16.66 us/pair uniform, -10.47/
+        #   -11.52/-11.58 us minimal-MoE sparse, -3.33 us p=512 & -2.80 us p=2K across 64K..256K).
+        # - K=1 (k2_fused=False): s<=3 stays 6 MiB unsplit (pg=2/8); s>=4 promotes pg=4/8 (16 MiB).
         need_pg4_slot = max(bkv_slot_pages, 32)
+        d2_sh64_k2 = (
+            k2_fused
+            and (world_size is None or int(world_size) == 8)
+            and eff_b == 64
+            and pages_per_seq >= 64
+            and cfg_rpa.num_slots >= 3
+        )
+        eff_s = (
+            max(cfg_rpa.num_slots, 4)
+            if (d2_sh64_k2 and not (raw_toks & {"s2", "s3"}))
+            else cfg_rpa.num_slots
+        )
         if (
-            cfg_rpa.num_slots >= 4
-            and cfg_rpa.num_slots * need_pg4_slot * phys_page_rows <= max_bkv_rows
+            (eff_s >= 4 or d2_sh64_k2)
+            and eff_s * need_pg4_slot * phys_page_rows <= max_bkv_rows
         ):
-            cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=4, priv_blk_pages=8)
+            eff_sub = (
+                4096
+                if (
+                    d2_sh64_k2
+                    and cfg_rpa.shared_fp8_qkpv
+                    and cfg_rpa.chunk_sz == 8192
+                    and not (raw_toks & {"shsub1k", "shsub2k", "shsub512", "noshsub"})
+                )
+                else cfg_rpa.sh_sub_chunk
+            )
+            cfg_rpa = dataclasses.replace(
+                cfg_rpa,
+                num_slots=eff_s,
+                sh_sub_chunk=eff_sub,
+                priv_group_size=4,
+                priv_blk_pages=8,
+            )
             bkv_slot_pages = need_pg4_slot
         else:
             cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=2, priv_blk_pages=8)
