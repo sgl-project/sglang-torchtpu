@@ -889,6 +889,11 @@ class TpuEnvs:
     # Decode indexer: compact selected ids inside select_fp8_indexer_jax, skipping
     # the sort where block top-k already returns ascending -1-padded ids (bitwise).
     SGLANG_TPU_DSV41_IDX_BLOCK_COMPACT = EnvBool(False)
+    # With IDX_BLOCK_COMPACT: the pipelined streaming top-k path (prefill) also skips the
+    # compact_ids sort. streaming_topk(unordered) already returns a valid prefix (winners,
+    # then -1), the same set as the sorted ids but in scan order, so CSA2 accumulates in a
+    # different order: same-set exact, not bitwise (needs the GSM8K gate). Default off.
+    SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT = EnvBool(False)
     # DSV4.1 indexer decode: the dense scorer also reduces block maxima, which
     # the maxima-based block top-k consumes (and folds for the 1M publishing layer).
     SGLANG_TPU_DSV41_IDX_MAXIMA = EnvBool(False)

@@ -173,6 +173,41 @@ _BLOCK_TOPK_BLOCK = 8
 _LOGGED_MAXIMA = set()
 
 
+def stream_skips_compact(
+    compact: bool,
+    stream_select: bool,
+    block_compact: bool,
+    enabled: bool,
+    prefill: bool,
+) -> bool:
+    """SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT: the pipelined path's ids skip
+    compact_ids when they come from streaming top-k (a valid prefix: winners, then
+    -1). Only with ``compact`` (IDX_BLOCK_COMPACT), where the caller does not sort
+    again; only for extend-sized programs (``prefill``: at least
+    STREAM_NO_COMPACT_MIN_ROWS rows, the smallest extend token bucket; decode and
+    verify programs are at most 64 x 6 = 384 rows and keep their order); never on
+    the block top-k paths (already ascending)."""
+    return bool(enabled and compact and prefill and stream_select and not block_compact)
+
+
+# The smallest extend token bucket; decode / verify programs stay below it.
+STREAM_NO_COMPACT_MIN_ROWS = 512
+
+_LOGGED_STREAM_NO_COMPACT = set()
+
+
+def _log_stream_no_compact(tokens: int, width: int, used: bool) -> None:
+    # Debug (flag on only): once per traced bucket, whether the ids skipped the sort.
+    key = (int(tokens), int(width), bool(used))
+    if key not in _LOGGED_STREAM_NO_COMPACT:
+        _LOGGED_STREAM_NO_COMPACT.add(key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[dsv41] site=idx_stream_no_compact tokens=%d width=%d used=%s", *key
+        )
+
+
 def _log_maxima(site: str, rows: int, width: int, used: bool) -> None:
     # Debug: once per traced bucket, whether the scorer-maxima path engaged.
     key = (site, int(rows), int(width), bool(used))
@@ -1009,12 +1044,23 @@ def _select_fp8_indexer_jax(
     # runtime branch. Derived boundaries fall back to the sorting serial path.
     # Pipelined block top-k ids (and the short-context bypass) are already
     # valid-ascending then -1; the serial path sorts its own ids by request only.
+    ascending = block_select or given_select or folded_select
+    skip_stream = stream_skips_compact(
+        compact,
+        stream_select,
+        ascending,
+        tpu_envs.SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT.get(),
+        tokens >= STREAM_NO_COMPACT_MIN_ROWS,
+    )
+    if tpu_envs.SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT.get() and compact:
+        _log_stream_no_compact(tokens, capacity, skip_stream)
+    pipelined_compact = ascending or skip_stream
     if not derived_offsets:
-        return done(select_pipelined(), block_select or given_select or folded_select)
+        return done(select_pipelined(), pipelined_compact)
     grouped = jnp.all(inputs[-1][1:] >= inputs[-1][:-1])
     return jax.lax.cond(
         grouped,
-        lambda: done(select_pipelined(), block_select or given_select or folded_select),
+        lambda: done(select_pipelined(), pipelined_compact),
         lambda: done(select_serial()),
     )
 
