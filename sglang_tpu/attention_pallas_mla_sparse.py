@@ -385,7 +385,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         if self._dcp == 1:
             return
         if self._prefill_op is not None:
-            # TODO(weiyulin): Supports SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL with DCP
+            # TODO(RFC #2441): Supports SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL with DCP
             logger.info(
                 "Decode context parallelism: SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_"
                 "PREFILL is ignored"
@@ -878,8 +878,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         topk_indices: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
-        # TODO(sglang-torchtpu#2471): Replace masked all-reduce collectives
-        # with AG + RS.
+        # TODO(RFC #2441): Replace masked all-reduce collectives with AG + RS.
         md = self.forward_metadata
         args = self._mla_kernel_args(
             q=q,
