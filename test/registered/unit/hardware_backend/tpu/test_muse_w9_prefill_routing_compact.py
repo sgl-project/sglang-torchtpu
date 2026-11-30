@@ -1986,3 +1986,247 @@ def test_w40_kernel_d_slab4_skip_last_and_bf16_amax_parity_and_aot() -> None:
     finally:
         jax.clear_caches()
         py_gc.collect()
+
+
+def test_w41_kernel_b2_m64_and_axis1_top8_parity_and_aot():
+    """Verify w41 kernel_b2 64-row Passes 1-3 + axis=1 XLU top-8 parity, ties, and TPU7x AOT."""
+    import gc as py_gc
+    import os
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    import numpy as np
+
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import kernel_b2
+
+    rng = np.random.default_rng(20261141)
+    orig_pc = pl.pallas_call
+
+    def _eager_pc(*args, **kwargs):
+        kwargs = dict(kwargs)
+        kwargs["interpret"] = True
+        return orig_pc(*args, **kwargs)
+
+    def _np_ref_b1_b2(
+        attn, stream, alpha, beta, pre_ffn_nw, wrouter, ebias, wpool, wsc, penw,
+        *, row_start, row_end, fp8_wpool=True, emit_fp8_gmm=True, static_fp8_scale=8.0,
+    ):
+        a = np.asarray(attn[row_start:row_end], np.float32)
+        s = np.asarray(stream[row_start:row_end], np.float32)
+        al = np.asarray(alpha, np.float32)[None, :]
+        be = np.asarray(beta, np.float32)[None, :]
+        gn = (np.asarray(pre_ffn_nw, np.float32) + 1.0)[None, :]
+        wr = np.asarray(wrouter, np.float32)
+        eb = np.asarray(ebias, np.float32)[None, :]
+        wp = np.asarray(wpool, np.float32)
+        ws = np.asarray(wsc, np.float32)[None, :]
+        pe = (np.asarray(penw, np.float32) + 1.0)[None, :]
+
+        # Use exact same JAX vpu_tree_sum_128 + rsqrt + bf16 rounding as kernel_b2 (0-ULP smid!).
+        from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import kernel_b1
+        a_j = jnp.asarray(a, jnp.float32)
+        sq_a = jnp.zeros((a.shape[0], 128), dtype=jnp.float32)
+        for c0 in range(0, 8192, 256):
+            a_s = a_j[:, c0 : c0 + 256]
+            sq_a = sq_a + kernel_b1.vpu_tree_sum_128(a_s * a_s)
+        inv_a = np.asarray(
+            jax.lax.rsqrt(
+                jnp.sum(sq_a, axis=1, keepdims=True) * jnp.float32(1.0 / 8192.0)
+                + jnp.float32(1e-8)
+            ),
+            np.float32,
+        )
+        branch = np.asarray((a_j * inv_a).astype(jnp.bfloat16), np.float32)
+        smid = al * s + be * branch
+        sm_j = jnp.asarray(smid, jnp.float32)
+        sq_m = jnp.zeros((a.shape[0], 128), dtype=jnp.float32)
+        for c0 in range(0, 8192, 256):
+            s_s = sm_j[:, c0 : c0 + 256]
+            sq_m = sq_m + kernel_b1.vpu_tree_sum_128(s_s * s_s)
+        inv_m = np.asarray(
+            jax.lax.rsqrt(
+                jnp.sum(sq_m, axis=1, keepdims=True) * jnp.float32(1.0 / 8192.0)
+                + jnp.float32(1e-5)
+            ),
+            np.float32,
+        )
+        r_f32 = smid * inv_m * gn
+        logits = r_f32 @ wr
+        sc = 1.0 / (1.0 + np.exp(-logits * 0.17677669529663687))
+        cur = sc + eb
+        # Stable lowest-index tie-breaking exact top-8
+        ids = np.zeros((a.shape[0], 8), dtype=np.int32)
+        w8 = np.zeros((a.shape[0], 8), dtype=np.float32)
+        for k in range(8):
+            idx = np.argmax(cur, axis=1)
+            ids[:, k] = idx
+            w8[:, k] = sc[np.arange(a.shape[0]), idx]
+            cur[np.arange(a.shape[0]), idx] = -np.inf
+        w8 = w8 / (np.sum(w8, axis=1, keepdims=True) + 1e-15)
+        if fp8_wpool:
+            r_am = np.max(np.abs(r_f32), axis=1, keepdims=True)
+            r_sc = np.where(r_am == 0, 0.0, r_am / 448.0)
+            r_q = np.asarray(
+                jnp.asarray(np.clip(r_f32 / np.where(r_am == 0, 1.0, r_sc), -448.0, 448.0), jnp.float8_e4m3fn),
+                np.float32,
+            )
+            u = (r_q @ wp) * (r_sc * ws)
+        else:
+            r_b = np.asarray(jnp.asarray(r_f32, jnp.bfloat16), np.float32)
+            u = (r_b @ wp) * ws
+        u_bf16 = np.asarray(jnp.asarray(u, jnp.bfloat16), np.float32)
+        inv_pe = 1.0 / np.sqrt(np.mean(u_bf16 * u_bf16, axis=1, keepdims=True) + 1e-5)
+        x_norm = u_bf16 * inv_pe * pe
+        if emit_fp8_gmm:
+            x_out = np.asarray(
+                jnp.asarray(np.clip(x_norm * static_fp8_scale, -448.0, 448.0), jnp.float8_e4m3fn),
+                np.float32,
+            )
+        else:
+            x_out = x_norm
+        return x_out, smid, ids, w8
+
+    b2_env = {
+        "SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2": "4",
+        "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST": "1",
+        "SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM": "1",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+    }
+
+    try:
+        t_tot = 384
+        attn = jnp.asarray((rng.standard_normal((t_tot, 8192)) * 0.25).astype(np.float32), jnp.bfloat16)
+        stream = jnp.asarray((rng.standard_normal((t_tot, 8192)) * 0.3).astype(np.float32))
+        alpha = jnp.asarray(rng.uniform(0.8, 1.2, (8192,)).astype(np.float32))
+        beta = jnp.asarray(rng.uniform(0.4, 0.8, (8192,)).astype(np.float32))
+        nw = jnp.asarray(rng.uniform(-0.2, 0.4, (8192,)).astype(np.float32))
+        wrouter = jnp.asarray((rng.standard_normal((8192, 256)) * 0.1).astype(np.float32), jnp.bfloat16)
+        ebias = jnp.asarray((rng.standard_normal((256,)) * 0.08).astype(np.float32))
+        wpool = jnp.asarray((rng.standard_normal((8192, 4096)) * 0.15).astype(np.float32), jnp.float8_e4m3fn)
+        wsc = jnp.asarray(rng.uniform(0.5, 1.5, (4096,)).astype(np.float32))
+        penw = jnp.asarray(rng.uniform(-0.2, 0.4, (4096,)).astype(np.float32))
+
+        # 1. Interpret parity: bm=128 dbl (r0_256 + partial r128_384), bm=256 (dbl=0), int8 & bf16 wpool.
+        for dbl_v, r_rng, fp8_wp, emit_fp8 in (
+            ("1", (0, 256), True, True),
+            ("1", (128, 384), True, True),
+            ("0", (0, 256), True, True),
+            ("1", (0, 128), False, False),
+        ):
+            env_cur = dict(b2_env, SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM=dbl_v)
+            with mock.patch.dict(os.environ, env_cur), mock.patch.object(pl, "pallas_call", _eager_pc):
+                res = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                    attn, stream, alpha, beta, nw, wrouter, ebias, wpool, wsc, penw,
+                    router_mode="bf16_hilo_pre",
+                    fp8_wpool=fp8_wp,
+                    row_range=r_rng,
+                    emit_fp8_gmm=emit_fp8,
+                    static_fp8_scale=8.0 if emit_fp8 else None,
+                )
+            x_ref, sm_ref, id_ref, w_ref = _np_ref_b1_b2(
+                attn, stream, alpha, beta, nw, wrouter, ebias, wpool, wsc, penw,
+                row_start=r_rng[0], row_end=r_rng[1],
+                fp8_wpool=fp8_wp, emit_fp8_gmm=emit_fp8, static_fp8_scale=8.0,
+            )
+            if emit_fp8:
+                x_got, sc_got, sm_got, id_got, w_got = res
+                assert sc_got is None
+                assert x_got.shape == (r_rng[1] - r_rng[0], 32, 128)
+                x_got_f = np.asarray(x_got, np.float32).reshape(-1, 4096)
+                cos_x = float(
+                    np.dot(x_got_f.ravel(), x_ref.ravel())
+                    / (np.linalg.norm(x_got_f.ravel()) * np.linalg.norm(x_ref.ravel()) + 1e-30)
+                )
+                assert cos_x > 0.9999, f"cos_x={cos_x} for dbl={dbl_v} r={r_rng}"
+            else:
+                x_i8_got, sm_got, id_got, w_got = res
+                assert x_i8_got.shape == (r_rng[1] - r_rng[0], 4224)
+            np.testing.assert_allclose(np.asarray(sm_got, np.float32), sm_ref, rtol=1e-4, atol=2e-4)
+            np.testing.assert_array_equal(np.asarray(id_got, np.int32), id_ref)
+            np.testing.assert_allclose(np.asarray(w_got, np.float32), w_ref, rtol=2e-2, atol=2e-3)
+
+        # 2. Explicit all-zero router tie-breaking check: must pick [0, 1, ..., 7] deterministically.
+        with mock.patch.dict(os.environ, b2_env), mock.patch.object(pl, "pallas_call", _eager_pc):
+            _, _, _, ids_tie, ws_tie = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                jnp.zeros((128, 8192), jnp.bfloat16),
+                jnp.ones((128, 8192), jnp.float32),
+                alpha, beta, nw,
+                jnp.zeros((8192, 256), jnp.bfloat16),
+                jnp.zeros((256,), jnp.float32),
+                wpool, wsc, penw,
+                router_mode="bf16_hilo_pre",
+                fp8_wpool=True,
+                emit_fp8_gmm=True,
+                static_fp8_scale=8.0,
+            )
+        np.testing.assert_array_equal(
+            np.asarray(ids_tie, np.int32),
+            np.broadcast_to(np.arange(8, dtype=np.int32)[None, :], (128, 8)),
+        )
+        np.testing.assert_allclose(
+            np.asarray(ws_tie, np.float32),
+            np.full((128, 8), 0.125, dtype=np.float32),
+            atol=1e-2,
+        )
+        jax.clear_caches()
+        py_gc.collect()
+
+        # 3. Real libtpu TPU7x AOT IMEM & kernel-name checks (2x2x1 1024/512 + 2x2x2 256/512 + bm256).
+        sd = jax.ShapeDtypeStruct
+        for topo_name, out_r, dbl_v, imem_cap, name_frag in (
+            ("tpu7x=2x2x1", 1024, "1", 1_160_000, "pallas_fused_b1_b2_bf16_hilo_pre_fp8_r0_1024_bm128_f256_dbl_outfp8_s8"),
+            ("tpu7x=2x2x1", 512, "1", 1_190_000, "pallas_fused_b1_b2_bf16_hilo_pre_fp8_r0_512_bm128_f256_dbl_outfp8_s8"),
+            ("tpu7x=2x2x2", 256, "1", 1_140_000, "pallas_fused_b1_b2_bf16_hilo_pre_fp8_r0_256_bm128_f256_dbl_outfp8_s8"),
+            ("tpu7x=2x2x1", 512, "0", 1_970_000, "pallas_fused_b1_b2_bf16_hilo_pre_fp8_r0_512_bm256_f256_outfp8_s8"),
+        ):
+            topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+            shd0 = jax.sharding.SingleDeviceSharding(topo.devices[0])
+            env_aot = dict(b2_env, SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM=dbl_v)
+            with mock.patch.dict(os.environ, env_aot):
+                low_b2 = (
+                    jax.jit(
+                        lambda a, s, al, be, nw_v, wr, eb, wp, ws_v, pe_v, _r=out_r: (
+                            kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                                a, s, al, be, nw_v, wr, eb, wp, ws_v, pe_v,
+                                router_mode="bf16_hilo_pre",
+                                fp8_wpool=True,
+                                row_range=(0, _r),
+                                emit_fp8_gmm=True,
+                                static_fp8_scale=8.0,
+                            )
+                        )
+                    )
+                    .trace(
+                        sd((out_r, 8192), jnp.bfloat16, sharding=shd0),
+                        sd((out_r, 8192), jnp.float32, sharding=shd0),
+                        sd((8192,), jnp.float32, sharding=shd0),
+                        sd((8192,), jnp.float32, sharding=shd0),
+                        sd((8192,), jnp.float32, sharding=shd0),
+                        sd((8192, 256), jnp.bfloat16, sharding=shd0),
+                        sd((256,), jnp.float32, sharding=shd0),
+                        sd((8192, 4096), jnp.float8_e4m3fn, sharding=shd0),
+                        sd((4096,), jnp.float32, sharding=shd0),
+                        sd((4096,), jnp.float32, sharding=shd0),
+                    )
+                    .lower(lowering_platforms=("tpu",))
+                )
+                assert name_frag in low_b2.as_text()
+                imem_b2 = int(
+                    getattr(
+                        low_b2.compile().memory_analysis(),
+                        "generated_code_size_in_bytes",
+                        -1,
+                    )
+                )
+                assert 0 < imem_b2 <= imem_cap, (
+                    f"w41 kernel_b2 {topo_name} r={out_r} dbl={dbl_v} imem={imem_b2} > {imem_cap}"
+                )
+                del low_b2
+                jax.clear_caches()
+                py_gc.collect()
+    finally:
+        jax.clear_caches()
+        py_gc.collect()

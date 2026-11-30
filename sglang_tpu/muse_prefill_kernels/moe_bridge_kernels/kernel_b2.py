@@ -1541,6 +1541,14 @@ def pallas_fused_b1_b2_wpool_quant(
     inv_he = 1.0 / float(he_dim)
     out_cols = he_dim + LANE
     r_dtype = jnp.float8_e4m3fn if fp8_wpool else jnp.bfloat16
+    use_axis1_top8 = (num_experts >= LANE) and (num_experts % LANE == 0)
+    row_blk = 64
+    bias_arg = (
+        jnp.broadcast_to(bias_t_256x128[:, 0:1].T, (8, num_experts))
+        if use_axis1_top8
+        else bias_t_256x128
+    )
+    bias_block_shape = (8, num_experts) if use_axis1_top8 else (num_experts, LANE)
 
     def _fused_b1_b2_kernel(
         attn_ref,
@@ -1640,17 +1648,20 @@ def pallas_fused_b1_b2_wpool_quant(
                 sem=dma_sems.at[0],
             ).start()
 
-        # Pass 1 (overlaps with stream_in HBM->VMEM DMA): post-attention norm variance
-        sq_a_128 = jnp.zeros((bm, LANE), dtype=jnp.float32)
-        for s in range(num_strips):
-            c0, c1 = s * strip_w, (s + 1) * strip_w
-            a_s = attn_ref[:, c0:c1].astype(jnp.float32)
-            sq_a_128 = sq_a_128 + vpu_tree_sum_128(a_s * a_s)
-
-        inv_rms_a = jax.lax.rsqrt(
-            jnp.sum(sq_a_128, axis=1, keepdims=True) * jnp.float32(inv_h)
-            + jnp.float32(post_norm_eps)
-        )
+        # Pass 1 (overlaps with stream_in HBM->VMEM DMA): 64-row sub-tiled post-attn norm variance
+        inv_rms_a_parts = []
+        for _r0 in range(0, bm, row_blk):
+            _sq_a = jnp.zeros((row_blk, LANE), dtype=jnp.float32)
+            for s in range(num_strips):
+                c0, c1 = s * strip_w, (s + 1) * strip_w
+                a_s = attn_ref[_r0 : _r0 + row_blk, c0:c1].astype(jnp.float32)
+                _sq_a = _sq_a + vpu_tree_sum_128(a_s * a_s)
+            inv_rms_a_parts.append(
+                jax.lax.rsqrt(
+                    jnp.sum(_sq_a, axis=1, keepdims=True) * jnp.float32(inv_h)
+                    + jnp.float32(post_norm_eps)
+                )
+            )
 
         pltpu.make_async_copy(
             src_ref=stream_hbm_ref.at[pl.ds(in_row0, bm), :],
@@ -1658,38 +1669,47 @@ def pallas_fused_b1_b2_wpool_quant(
             sem=dma_sems.at[slot if use_dbl_stream else 0],
         ).wait()
 
-        # Pass 2: Gated residual + Pre-FFN RMSNorm variance (+ algebraic gain*smid amax for fp8_wpool)
-        sq_m_128 = jnp.zeros((bm, LANE), dtype=jnp.float32)
-        g_amax_128 = jnp.zeros((bm, LANE), dtype=jnp.float32)
-        for s in range(num_strips):
-            c0, c1 = s * strip_w, (s + 1) * strip_w
-            a_s = attn_ref[:, c0:c1].astype(jnp.float32)
-            branch_s = (a_s * inv_rms_a).astype(jnp.bfloat16).astype(jnp.float32)
-            alpha_s = b1_vecs_ref[0:1, c0:c1]
-            beta_s = b1_vecs_ref[1:2, c0:c1]
-            cur_stream_s = (
-                stream_buf_ref[slot, :, c0:c1]
-                if use_dbl_stream
-                else stream_buf_ref[:, c0:c1]
-            )
-            smid_s = alpha_s * cur_stream_s + beta_s * branch_s
-            if use_dbl_stream:
-                stream_buf_ref[slot, :, c0:c1] = smid_s
-            else:
-                stream_buf_ref[:, c0:c1] = smid_s
-            sq_m_128 = sq_m_128 + vpu_tree_sum_128(smid_s * smid_s)
-            if fp8_wpool:
-                gain_s = b1_vecs_ref[2:3, c0:c1]
-                g_amax_128 = jnp.maximum(
-                    g_amax_128, vpu_tree_max_128(jnp.abs(smid_s * gain_s))
+        # Pass 2: 64-row zero-spill gated residual + Pre-FFN RMSNorm variance (+ gain*smid amax)
+        inv_rms_m_parts = []
+        g_amax_parts = []
+        for _ri, _r0 in enumerate(range(0, bm, row_blk)):
+            _inv_a = inv_rms_a_parts[_ri]
+            _sq_m = jnp.zeros((row_blk, LANE), dtype=jnp.float32)
+            _g_am = jnp.zeros((row_blk, LANE), dtype=jnp.float32)
+            for s in range(num_strips):
+                c0, c1 = s * strip_w, (s + 1) * strip_w
+                a_s = attn_ref[_r0 : _r0 + row_blk, c0:c1].astype(jnp.float32)
+                branch_s = (a_s * _inv_a).astype(jnp.bfloat16).astype(jnp.float32)
+                alpha_s = b1_vecs_ref[0:1, c0:c1]
+                beta_s = b1_vecs_ref[1:2, c0:c1]
+                cur_stream_s = (
+                    stream_buf_ref[slot, _r0 : _r0 + row_blk, c0:c1]
+                    if use_dbl_stream
+                    else stream_buf_ref[_r0 : _r0 + row_blk, c0:c1]
                 )
+                smid_s = alpha_s * cur_stream_s + beta_s * branch_s
+                if use_dbl_stream:
+                    stream_buf_ref[slot, _r0 : _r0 + row_blk, c0:c1] = smid_s
+                else:
+                    stream_buf_ref[_r0 : _r0 + row_blk, c0:c1] = smid_s
+                _sq_m = _sq_m + vpu_tree_sum_128(smid_s * smid_s)
+                if fp8_wpool:
+                    gain_s = b1_vecs_ref[2:3, c0:c1]
+                    _g_am = jnp.maximum(
+                        _g_am, vpu_tree_max_128(jnp.abs(smid_s * gain_s))
+                    )
+            inv_rms_m_parts.append(
+                jax.lax.rsqrt(
+                    jnp.sum(_sq_m, axis=1, keepdims=True) * jnp.float32(inv_h)
+                    + jnp.float32(rms_eps)
+                )
+            )
+            if fp8_wpool:
+                g_amax_parts.append(jnp.max(_g_am, axis=1, keepdims=True))
 
-        inv_rms_m = jax.lax.rsqrt(
-            jnp.sum(sq_m_128, axis=1, keepdims=True) * jnp.float32(inv_h)
-            + jnp.float32(rms_eps)
-        )
+        inv_rms_m = jnp.concatenate(inv_rms_m_parts, axis=0)
         if fp8_wpool:
-            r_amax = jnp.max(g_amax_128, axis=1, keepdims=True) * inv_rms_m
+            r_amax = jnp.concatenate(g_amax_parts, axis=0) * inv_rms_m
             r_sc_x = jnp.where(
                 r_amax == 0,
                 jnp.zeros_like(r_amax),
@@ -1704,7 +1724,7 @@ def pallas_fused_b1_b2_wpool_quant(
             r_sc_x = None
             r_inv_sc = None
 
-        # Pass 3: Materialize router_in into VMEM r_scratch_ref + accumulate router logits
+        # Pass 3: 64-row zero-spill router_in materialization + router logits accumulation
         if use_hbm_out:
 
             @pl.when(step > 0)
@@ -1717,55 +1737,67 @@ def pallas_fused_b1_b2_wpool_quant(
                     sem=dma_sems.at[2],
                 ).wait()
 
-        logits = jnp.zeros((bm, num_experts), dtype=jnp.float32)
-        for s in range(num_strips):
-            c0, c1 = s * strip_w, (s + 1) * strip_w
-            smid_s = (
-                stream_buf_ref[slot, :, c0:c1]
-                if use_dbl_stream
-                else stream_buf_ref[:, c0:c1]
-            )
-            gain_s = b1_vecs_ref[2:3, c0:c1]
-            r_f32 = smid_s * inv_rms_m * gain_s
-            r_bf16 = r_f32.astype(jnp.bfloat16)
-            if fp8_wpool:
-                r_scratch_ref[:, c0:c1] = jnp.clip(
-                    r_f32 * r_inv_sc, -448.0, 448.0
-                ).astype(jnp.float8_e4m3fn)
-            else:
-                r_scratch_ref[:, c0:c1] = r_bf16
-
-            if k_rmode == "fp32":
-                logits = logits + jnp.dot(
-                    r_f32,
-                    w_hi_ref[c0:c1, :],
-                    precision=jax.lax.Precision.HIGHEST,
-                    preferred_element_type=jnp.float32,
+        logits_parts = []
+        for _r0 in range(0, bm, row_blk):
+            _inv_m = inv_rms_m[_r0 : _r0 + row_blk, :]
+            _inv_sc = r_inv_sc[_r0 : _r0 + row_blk, :] if fp8_wpool else None
+            _lg = jnp.zeros((row_blk, num_experts), dtype=jnp.float32)
+            for s in range(num_strips):
+                c0, c1 = s * strip_w, (s + 1) * strip_w
+                smid_s = (
+                    stream_buf_ref[slot, _r0 : _r0 + row_blk, c0:c1]
+                    if use_dbl_stream
+                    else stream_buf_ref[_r0 : _r0 + row_blk, c0:c1]
                 )
-            elif k_rmode == "bf16_hilo":
-                r_lo = (r_f32 - r_bf16.astype(jnp.float32)).astype(jnp.bfloat16)
-                w_hi_sub = w_hi_ref[c0:c1, :]
-                if skip_zero_wlo:
-                    hl = jnp.dot(
-                        jnp.concatenate([r_bf16, r_lo], axis=0),
-                        w_hi_sub,
+                gain_s = b1_vecs_ref[2:3, c0:c1]
+                r_f32 = smid_s * _inv_m * gain_s
+                r_bf16 = r_f32.astype(jnp.bfloat16)
+                if fp8_wpool:
+                    r_scratch_ref[_r0 : _r0 + row_blk, c0:c1] = jnp.clip(
+                        r_f32 * _inv_sc, -448.0, 448.0
+                    ).astype(jnp.float8_e4m3fn)
+                else:
+                    r_scratch_ref[_r0 : _r0 + row_blk, c0:c1] = r_bf16
+
+                if k_rmode == "fp32":
+                    _lg = _lg + jnp.dot(
+                        r_f32,
+                        w_hi_ref[c0:c1, :],
+                        precision=jax.lax.Precision.HIGHEST,
                         preferred_element_type=jnp.float32,
                     )
-                    logits = logits + hl[:bm, :] + hl[bm:, :]
+                elif k_rmode == "bf16_hilo":
+                    r_lo = (r_f32 - r_bf16.astype(jnp.float32)).astype(jnp.bfloat16)
+                    w_hi_sub = w_hi_ref[c0:c1, :]
+                    if skip_zero_wlo:
+                        hl = jnp.dot(
+                            jnp.concatenate([r_bf16, r_lo], axis=0),
+                            w_hi_sub,
+                            preferred_element_type=jnp.float32,
+                        )
+                        _lg = _lg + hl[:row_blk, :] + hl[row_blk:, :]
+                    else:
+                        w_lo_sub = w_lo_ref[c0:c1, :]
+                        _lg = (
+                            _lg
+                            + jnp.dot(
+                                r_bf16, w_hi_sub, preferred_element_type=jnp.float32
+                            )
+                            + jnp.dot(
+                                r_bf16, w_lo_sub, preferred_element_type=jnp.float32
+                            )
+                            + jnp.dot(
+                                r_lo, w_hi_sub, preferred_element_type=jnp.float32
+                            )
+                        )
                 else:
-                    w_lo_sub = w_lo_ref[c0:c1, :]
-                    logits = (
-                        logits
-                        + jnp.dot(r_bf16, w_hi_sub, preferred_element_type=jnp.float32)
-                        + jnp.dot(r_bf16, w_lo_sub, preferred_element_type=jnp.float32)
-                        + jnp.dot(r_lo, w_hi_sub, preferred_element_type=jnp.float32)
+                    _lg = _lg + jnp.dot(
+                        r_bf16,
+                        w_hi_ref[c0:c1, :],
+                        preferred_element_type=jnp.float32,
                     )
-            else:
-                logits = logits + jnp.dot(
-                    r_bf16,
-                    w_hi_ref[c0:c1, :],
-                    preferred_element_type=jnp.float32,
-                )
+            logits_parts.append(_lg)
+        logits = jnp.concatenate(logits_parts, axis=0)
 
         # Async write stream_mid [128, 8192] to HBM overlapped under router top-8 + wpool MXU!
         pltpu.make_async_copy(
@@ -1776,39 +1808,67 @@ def pallas_fused_b1_b2_wpool_quant(
 
         # In-VMEM router sigmoid + top-8
         sc = jax.nn.sigmoid(logits * jnp.float32(router_multiplier))
-        sc_t = jnp.swapaxes(sc, 0, 1)
-        bias_b = (
-            bias_t_ref[:, :]
-            if bm == LANE
-            else jnp.concatenate([bias_t_ref[:, :]] * (bm // LANE), axis=1)
-        )
-        cur = sc_t + bias_b
-        iota = jax.lax.broadcasted_iota(jnp.int32, (num_experts, bm), 0)
-        ids_list = []
-        ws_list = []
-        for _ in range(topk):
-            idx = jnp.argmax(cur, axis=0, keepdims=True).astype(jnp.int32)
-            cur = jnp.where(iota == idx, jnp.float32(-jnp.inf), cur)
-            ids_list.append(idx)
-        for idx in ids_list:
-            w_j = jnp.sum(
-                jnp.where(iota == idx, sc_t, jnp.float32(0.0)),
-                axis=0,
-                keepdims=True,
+        if use_axis1_top8:
+            cur = sc + bias_t_ref[0:1, :]
+            iota_e = jax.lax.broadcasted_iota(jnp.int32, (bm, num_experts), 1)
+            ids_list = []
+            for _ in range(topk):
+                idx = jnp.argmax(cur, axis=1, keepdims=True).astype(jnp.int32)
+                cur = jnp.where(iota_e == idx, jnp.float32(-jnp.inf), cur)
+                ids_list.append(idx)
+            ids_bm_pad = jnp.pad(
+                jnp.concatenate(ids_list, axis=1), ((0, 0), (0, LANE - topk))
             )
-            ws_list.append(w_j)
+            idx_lo = ids_bm_pad & jnp.int32(LANE - 1)
+            w_g = jnp.take_along_axis(sc[:, :LANE], idx_lo, axis=1)
+            for eb in range(1, num_experts // LANE):
+                w_eb = jnp.take_along_axis(
+                    sc[:, eb * LANE : (eb + 1) * LANE], idx_lo, axis=1
+                )
+                w_g = jnp.where(ids_bm_pad >= (eb * LANE), w_eb, w_g)
+            lane_k = jax.lax.broadcasted_iota(jnp.int32, (bm, LANE), 1)
+            ws_pad = jnp.where(lane_k < topk, w_g, jnp.float32(0.0))
+            ws_norm = (
+                ws_pad
+                / (jnp.sum(ws_pad, axis=1, keepdims=True) + jnp.float32(route_eps))
+            ) * jnp.float32(route_scale)
+            ids_out_ref[:, :] = ids_bm_pad
+            ws_out_ref[:, :] = ws_norm.astype(jnp.bfloat16)
+        else:
+            sc_t = jnp.swapaxes(sc, 0, 1)
+            bias_b = (
+                bias_t_ref[:, :]
+                if bm == LANE
+                else jnp.concatenate([bias_t_ref[:, :]] * (bm // LANE), axis=1)
+            )
+            cur = sc_t + bias_b
+            iota = jax.lax.broadcasted_iota(jnp.int32, (num_experts, bm), 0)
+            ids_list = []
+            ws_list = []
+            for _ in range(topk):
+                idx = jnp.argmax(cur, axis=0, keepdims=True).astype(jnp.int32)
+                cur = jnp.where(iota == idx, jnp.float32(-jnp.inf), cur)
+                ids_list.append(idx)
+            for idx in ids_list:
+                w_j = jnp.sum(
+                    jnp.where(iota == idx, sc_t, jnp.float32(0.0)),
+                    axis=0,
+                    keepdims=True,
+                )
+                ws_list.append(w_j)
 
-        ids_k_bm = jnp.concatenate(ids_list, axis=0)
-        ws_k_bm = jnp.concatenate(ws_list, axis=0)
-        ws_k_bm = (
-            ws_k_bm / (jnp.sum(ws_k_bm, axis=0, keepdims=True) + jnp.float32(route_eps))
-        ) * jnp.float32(route_scale)
-        ids_out_ref[:, :] = jnp.swapaxes(
-            jnp.pad(ids_k_bm, ((0, LANE - topk), (0, 0))), 0, 1
-        )
-        ws_out_ref[:, :] = jnp.swapaxes(
-            jnp.pad(ws_k_bm.astype(jnp.bfloat16), ((0, LANE - topk), (0, 0))), 0, 1
-        )
+            ids_k_bm = jnp.concatenate(ids_list, axis=0)
+            ws_k_bm = jnp.concatenate(ws_list, axis=0)
+            ws_k_bm = (
+                ws_k_bm
+                / (jnp.sum(ws_k_bm, axis=0, keepdims=True) + jnp.float32(route_eps))
+            ) * jnp.float32(route_scale)
+            ids_out_ref[:, :] = jnp.swapaxes(
+                jnp.pad(ids_k_bm, ((0, LANE - topk), (0, 0))), 0, 1
+            )
+            ws_out_ref[:, :] = jnp.swapaxes(
+                jnp.pad(ws_k_bm.astype(jnp.bfloat16), ((0, LANE - topk), (0, 0))), 0, 1
+            )
 
         # Pass 4: wpool MXU sub-tiled [bm, sub_n] + pre_expert_norm + output quant
         sq_pe_128 = jnp.zeros((bm, LANE), dtype=jnp.float32)
@@ -2091,7 +2151,7 @@ def pallas_fused_b1_b2_wpool_quant(
                 pl.BlockSpec((bm, h_dim), lambda i, m_off=m_offset: (i + m_off, 0)),
                 pl.BlockSpec(memory_space=pltpu.HBM),
                 pl.BlockSpec((8, h_dim), lambda i: (0, 0)),
-                pl.BlockSpec((num_experts, LANE), lambda i: (0, 0)),
+                pl.BlockSpec(bias_block_shape, lambda i: (0, 0)),
                 pl.BlockSpec((h_dim, num_experts), lambda i: (0, 0)),
                 pl.BlockSpec(w_lo_block_shape, lambda i, _idx=w_lo_idx: (_idx, 0)),
                 pl.BlockSpec((h_dim, he_dim), lambda i: (0, 0)),
@@ -2121,7 +2181,7 @@ def pallas_fused_b1_b2_wpool_quant(
         attn_out_shard,
         stream_shard,
         b1_vecs,
-        bias_t_256x128,
+        bias_arg,
         w_hi,
         w_lo,
         wpool_fp8,
