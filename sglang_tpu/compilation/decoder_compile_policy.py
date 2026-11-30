@@ -1161,9 +1161,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         if pp_group is None or pp_group.is_first_rank:
             return {}
         hidden_size = self.model_runner.model_config.hidden_size
-        transfer_size = pp_transfer_hidden_size(
-            self.model_runner.model, self.model_runner.model_config
-        )
+        transfer_size = pp_transfer_hidden_size(self.model_runner.model_config)
         # Serving trims the wave's max-bucket buffers to the batch's bucket
         # (_fit_pp_proxy_rows), so the program takes row views of them; warm
         # with the same views, or each bucket copies its view on first use.

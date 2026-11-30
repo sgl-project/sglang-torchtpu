@@ -470,10 +470,11 @@ class PPAuxWave(PPWave):
         return super().probe_blocks(got) + [got[AUX_HIDDEN_STATES_PROXY_KEY]]
 
 
-def pp_transfer_hidden_size(model: nn.Module, model_config: Any) -> int:
-    """Width of the activations a pipeline stage hands on: the model's own
-    ``pp_transfer_hidden_size`` when it declares one, else its hidden size."""
-    return int(getattr(model, "pp_transfer_hidden_size", model_config.hidden_size))
+def pp_transfer_hidden_size(model_config: Any) -> int:
+    """Width of the activations a pipeline stage hands on: every mHC stream
+    (``ModelConfig.hc_hidden_size``) for a model that runs mHC, which only its
+    last layer contracts, else the hidden size."""
+    return int(getattr(model_config, "hc_hidden_size", None) or model_config.hidden_size)
 
 
 def num_relayed_aux_slots(config: SpecAuxHiddenStateConfig, model: nn.Module) -> int:

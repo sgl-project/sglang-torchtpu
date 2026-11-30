@@ -195,12 +195,12 @@ class TestWarmupProxy(CustomTestCase):
         self.assertEqual(proxy[AUX_HIDDEN_STATES_PROXY_KEY].dtype, torch.bfloat16)
         self.assertEqual(proxy[AUX_HIDDEN_STATES_PROXY_KEY].shape, (64, 3 * _HIDDEN))
 
-    def test_warmup_proxy_uses_the_model_pp_transfer_hidden_size(self):
+    def test_warmup_proxy_hands_on_every_mhc_stream(self):
         from sglang.srt.layers.aux_hidden_states import AUX_HIDDEN_STATES_PROXY_KEY
 
         runner = _model_runner(_pp_group(first=False, last=False))
         # mHC hands on every stream; the aux capture slots stay one hidden wide.
-        runner.model.pp_transfer_hidden_size = 4 * _HIDDEN
+        runner.model_config.hc_hidden_size = 4 * _HIDDEN
         runner.model.relays_pp_aux_hidden_states = True
         runner.spec_aux_config = SimpleNamespace(
             eagle_use_aux_hidden_state=False,

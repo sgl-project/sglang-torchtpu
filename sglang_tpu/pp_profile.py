@@ -102,7 +102,7 @@ def set_profile_inputs(policy, batch, args, kwargs, tokens, prefix):
         )
 
         hidden = runner.model_config.hidden_size
-        transfer_size = pp_transfer_hidden_size(runner.model, runner.model_config)
+        transfer_size = pp_transfer_hidden_size(runner.model_config)
         # The wave's buffer height and hand-off dtype (see _pp_init_wave), not
         # this chunk's token count and the model config dtype: serving always
         # delivers the full buffer and the shim trims it to the padded bucket,
