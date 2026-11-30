@@ -372,7 +372,11 @@ def post_ffn_call(
     return call
 
 
-def unpool_res_call(c: PFConfig, tn: int = 1024, rb: int = 128, tm: int = 256):
+# unpool+res inner tiles: dot columns, residual rows / columns (vreg-sized live values)
+_UR_SUB, _UR_RSUB, _UR_CSUB = 256, 16, 1024
+
+
+def unpool_res_call(c: PFConfig, tn: int = 1024, rb: int = 128, tm: int = 128):
     """(layer [1] i32, u8 [Ts, He] e4m3 token-major rows, u_s [Ts, 1] f32, stacked wunpool
     [L, He, H] e4m3, smalls [L, 16, H] f32, stream [Ts, H] f32) -> stream': the unpool
     (wunpool streamed once in tn-column tiles), post-FFN norm and the FFN residual gate
@@ -425,25 +429,33 @@ def unpool_res_call(c: PFConfig, tn: int = 1024, rb: int = 128, tm: int = 256):
                 w_cp(n, slot).wait()
                 if n + 1 < nn:
                     w_cp(n + 1, 1 - slot).start()
-                cols = pl.ds(n * tn, tn)
-                ws = _row(sm_ref, "wunpool_s", n * tn, tn)
-                pw = _row(sm_ref, "post_ffn_w", n * tn, tn)
 
-                def mblk(m, carry, slot=slot, cols=cols, ws=ws, pw=pw):
+                def mblk(m, carry, slot=slot, n=n):
                     rows = pl.ds(pl.multiple_of(m * tm, tm), tm)
-                    y = jnp.dot(u8_ref[rows, :], w_v[slot], preferred_element_type=_F32)
-                    # dense(): dot * row scale * column scale, then bf16 (the unpool output)
-                    f = ((y * us_ref[rows, :]) * ws).astype(jnp.bfloat16)
-                    f_v[rows, cols] = f
-                    d = f.astype(_F32) * pw
-                    ssq[rows, :] += jnp.sum(d * d, axis=1, keepdims=True)
+                    acc = None
+                    for k0 in range(0, tn, _UR_SUB):
+                        cols = pl.ds(n * tn + k0, _UR_SUB)
+                        y = jnp.dot(
+                            u8_ref[rows, :],
+                            w_v[slot, :, pl.ds(k0, _UR_SUB)],
+                            preferred_element_type=_F32,
+                        )
+                        # dense(): dot * row scale * column scale, then bf16 (the unpool output)
+                        f = (
+                            (y * us_ref[rows, :])
+                            * _row(sm_ref, "wunpool_s", n * tn + k0, _UR_SUB)
+                        ).astype(jnp.bfloat16)
+                        f_v[rows, cols] = f
+                        d = f.astype(_F32) * _row(
+                            sm_ref, "post_ffn_w", n * tn + k0, _UR_SUB
+                        )
+                        part = jnp.sum(d * d, axis=1, keepdims=True)
+                        acc = part if acc is None else acc + part
+                    ssq[rows, :] += acc
                     return carry
 
                 jax.lax.fori_loop(0, nm, mblk, 0)
         with _scope("ur_res"):
-            alpha = _row(sm_ref, "ffn_alpha", 0, H)
-            beta = _row(sm_ref, "ffn_beta", 0, H)
-            pw = _row(sm_ref, "post_ffn_w", 0, H)
             for i in range(nr):
                 slot = i % 2
                 s_in(i, slot).wait()
@@ -451,11 +463,25 @@ def unpool_res_call(c: PFConfig, tn: int = 1024, rb: int = 128, tm: int = 256):
                     if i >= 1:
                         s_out(i - 1, 1 - slot).wait()
                     s_in(i + 1, 1 - slot).start()
-                rows = pl.ds(i * rb, rb)
-                inv = jax.lax.rsqrt(ssq[rows, :] / H + c.post_eps)
-                d = f_v[rows, :].astype(_F32) * pw
-                r = (d * inv).astype(jnp.bfloat16).astype(_F32)
-                sbuf[slot] = alpha * sbuf[slot] + beta * r
+
+                def rsub(k, carry, slot=slot, i=i):
+                    r0 = pl.multiple_of(k * _UR_RSUB, _UR_RSUB)
+                    rows = pl.ds(i * rb + r0, _UR_RSUB)
+                    inv = jax.lax.rsqrt(ssq[rows, :] / H + c.post_eps)
+                    for c0 in range(0, H, _UR_CSUB):
+                        cs = pl.ds(c0, _UR_CSUB)
+                        d = f_v[rows, cs].astype(_F32) * _row(
+                            sm_ref, "post_ffn_w", c0, _UR_CSUB
+                        )
+                        r = (d * inv).astype(jnp.bfloat16).astype(_F32)
+                        st = sbuf[slot, pl.ds(r0, _UR_RSUB), cs]
+                        sbuf[slot, pl.ds(r0, _UR_RSUB), cs] = (
+                            _row(sm_ref, "ffn_alpha", c0, _UR_CSUB) * st
+                            + _row(sm_ref, "ffn_beta", c0, _UR_CSUB) * r
+                        )
+                    return carry
+
+                jax.lax.fori_loop(0, rb // _UR_RSUB, rsub, 0)
                 s_out(i, slot).start()
             for i in (nr - 2, nr - 1):
                 s_out(i, i % 2).wait()

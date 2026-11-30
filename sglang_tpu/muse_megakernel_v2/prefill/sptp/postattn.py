@@ -1306,6 +1306,7 @@ def _ogate_stage(
 
 # ----------------------------------------------------------------------------- grid xe AG
 _GAG_KINDS = ag_kinds("xe") + ag_kinds("xs")
+_GAG_SROWS = 8
 
 
 def pool_gag_call(
@@ -1321,7 +1322,8 @@ def pool_gag_call(
     two 1-hop cross-chip phases with relay, then the partner core; no 2-hop routes).
 
     (lyr_me [2] i32, f8, fs, smalls, wpool, *prev) -> (xa [n, tp, Tg, He / 128, 128] e4m3,
-    sa [n, tp, 1, Tg] f32, *12 DMA semaphore arrays [n]). Group 0 creates them; group j > 0
+    sa [n, tp, 8, Tg] f32 (each row scale broadcast over 8 rows: a small buffer is staged by
+    XLA in another memory, where the peers' DMAs never land), *12 DMA semaphore arrays [n]). Group 0 creates them; group j > 0
     takes group 0's outputs (prev; xa / sa aliased) and returns (xa, sa), first relays group j - 1 (its phase 1 landed
     during the kernels in between), then starts its own phase 1. gag_wait_call finishes."""
     Tf, tp, qd = _dims(c)
@@ -1342,7 +1344,9 @@ def pool_gag_call(
         else:
             xa, sa = refs[:2]
             sems = refs[2 : 2 + nsem]
-        xe_v, xs_v, pooled, ssq, amx, xsc, lsem = refs[4 + nsem if gj else 2 + nsem :]
+        xe_v, xs_v, pooled, ssq, amx, xsc, lsem, sa_v = refs[
+            4 + nsem if gj else 2 + nsem :
+        ]
         p = pl.program_id(0)
         # axis_index: the named-axis effect marks the kernel as communicating (mesh info)
         me = jax.lax.axis_index(axis).astype(jnp.int32)
@@ -1370,9 +1374,10 @@ def pool_gag_call(
 
         @pl.when(p == nP - 1)
         def _():
+            sa_v[...] = jnp.broadcast_to(xs_v[...], sa_v.shape)
             cps = (
                 pltpu.make_async_copy(xe_v, xa.at[gj, me], lsem.at[0]),
-                pltpu.make_async_copy(xs_v, sa.at[gj, me], lsem.at[1]),
+                pltpu.make_async_copy(sa_v, sa.at[gj, me], lsem.at[1]),
             )
             for cp in cps:
                 cp.start()
@@ -1406,6 +1411,7 @@ def pool_gag_call(
             pltpu.VMEM((Tg, 1), _F32),
             pltpu.VMEM((Tg, 1), _F32),
             pltpu.SemaphoreType.DMA((2,)),
+            pltpu.VMEM((_GAG_SROWS, Tg), _F32),
         ],
     )
     params = pltpu.CompilerParams(
@@ -1425,7 +1431,7 @@ def pool_gag_call(
             grid_spec=grid_spec,
             out_shape=(
                 jax.ShapeDtypeStruct((ng, tp, Tg, nk, 128), _FP8),
-                jax.ShapeDtypeStruct((ng, tp, 1, Tg), _F32),
+                jax.ShapeDtypeStruct((ng, tp, _GAG_SROWS, Tg), _F32),
             )
             + ((pltpu.SemaphoreType.DMA((ng,)),) * nsem if not gj else ()),
             compiler_params=params,

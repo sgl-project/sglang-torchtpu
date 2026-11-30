@@ -392,7 +392,11 @@ def build_forward(c: PFConfig, axis: str = "model"):
     # SPTP_UNPOOL_RES=1 (with SPTP_COMBINE_Q8=3): unpool + post-FFN norm + FFN residual as one
     # Pallas kernel on the combine's token-major e4m3 rows (sptp/post_ffn.unpool_res_call)
     unpool_res = (
-        unpool_res_call(c, int(os.environ.get("SPTP_UNPOOL_TN", "1024")))
+        unpool_res_call(
+            c,
+            int(os.environ.get("SPTP_UNPOOL_TN", "1024")),
+            tm=int(os.environ.get("SPTP_UNPOOL_TM", "128")),
+        )
         if os.environ.get("SPTP_UNPOOL_RES", "0") == "1"
         else None
     )
@@ -992,7 +996,7 @@ def build_forward(c: PFConfig, axis: str = "model"):
                     if gag_out:
                         xa, sa = gag_wait_call(c, pa_ng, axis)(l, me, *gag_out)
                         Tg = Ts // pa_ng
-                        xs_all = sa.transpose(1, 0, 2, 3).reshape(T, 1)
+                        xs_all = sa[:, :, 0].transpose(1, 0, 2).reshape(T, 1)
                         xe = xe_unpack_gathered_call(T, He, tp, pa_ng, xe_tm or 512)(
                             [xa.reshape(T, He // 128, 128)] * pa_ng,
                             xs_all,
