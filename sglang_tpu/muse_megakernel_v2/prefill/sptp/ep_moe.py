@@ -19,6 +19,7 @@ Expert operands per layer (w13, s13, w2, s2), natural K order, w13 columns [gate
         [Ec, I / blk, He / 2], Ec = E / (tp / 2)
 """
 
+import functools
 import os
 from typing import NamedTuple
 
@@ -32,6 +33,7 @@ from sglang_tpu.muse_megakernel_v2.common.config import PFConfig
 from sglang_tpu.muse_megakernel_v2.common.consts import (
     LANE,
     SP_COMBINE_COLLECTIVE_ID,
+    SP_DISPATCH_COLLECTIVE_ID,
     SPTP_EP_PAIR_COLLECTIVE_ID,
     small_row,
 )
@@ -299,6 +301,129 @@ def _unpack_sum(words, he: int):
     return x * jax.lax.bitcast_convert_type(words[:, q : q + 1], jnp.float32)
 
 
+_BIN_MAX = 64  # largest segment DMA in SEG-row chunks (512 rows)
+
+
+def _seg_copy_n(src_buf, dst_buf, s0, d0, rows: int, peer, me, recv, sent) -> None:
+    """a2a.seg_copy of `rows` rows (a multiple of SEG) from src row s0 to peer's dst row d0."""
+    src = src_buf.at[pl.ds(pl.multiple_of(s0, a2a.SEG), rows)]
+    dst = dst_buf.at[pl.ds(pl.multiple_of(d0, a2a.SEG), rows)]
+
+    @pl.when(peer == me)
+    def _():
+        pltpu.make_async_copy(src, dst, recv).start()
+
+    @pl.when(peer != me)
+    def _():
+        pltpu.make_async_remote_copy(
+            src_ref=src,
+            dst_ref=dst,
+            send_sem=sent,
+            recv_sem=recv,
+            device_id=(peer,),
+            device_id_type=pl.DeviceIdType.MESH,
+        ).start()
+
+
+def send_bin(
+    tp: int,
+    rows_out: int,
+    width: int,
+    dtype,
+    cid: int,
+    name: str,
+    chained: bool,
+    chain_barrier: bool = True,
+):
+    """a2a._send with each segment in few DMAs (_BIN_MAX-chunk DMAs, then one per set bit of the
+    remainder) instead of one per SEG rows: the combine is bound by DMA count, not bytes
+    (fp8 rows took as long as bf16). Receivers still wait per SEG-row chunk: DMA semaphores
+    count bytes. chain_barrier=False: a chained call skips the entry barrier (the first call's
+    barrier already saw every peer's destination live), so ranks do not sync per chunk."""
+    seg = a2a.SEG
+
+    def kernel(tab_ref, me_ref, src_hbm, *refs):
+        n_chunks = tab_ref.shape[0]
+        out_hbm, sems = refs[-1 - 2 * n_chunks], refs[-2 * n_chunks :]
+        me = me_ref[0]
+        if chain_barrier or not chained:
+            bar = pltpu.get_barrier_semaphore()
+            for p_ in range(tp):
+                pl.semaphore_signal(
+                    bar, device_id=(p_,), device_id_type=pl.DeviceIdType.MESH
+                )
+            pl.semaphore_wait(bar, tp)
+        n_seg = tab_ref.shape[1]
+
+        for c in range(n_chunks):
+            recv, sent = sems[2 * c], sems[2 * c + 1]
+
+            def segment(i, carry, c=c, recv=recv, sent=sent):
+                fr, to, n, peer = (tab_ref[c, i, j] for j in range(4))
+
+                def big(k, cc):
+                    off = k * (_BIN_MAX * seg)
+                    _seg_copy_n(
+                        src_hbm,
+                        out_hbm,
+                        fr + off,
+                        to + off,
+                        _BIN_MAX * seg,
+                        peer,
+                        me,
+                        recv,
+                        sent,
+                    )
+                    return cc
+
+                nb = n // _BIN_MAX
+                jax.lax.fori_loop(0, nb, big, 0)
+                rem = n - nb * _BIN_MAX
+                bit = _BIN_MAX // 2
+                while bit >= 1:
+                    off = (nb * _BIN_MAX + (rem // (2 * bit)) * (2 * bit)) * seg
+
+                    @pl.when((rem & bit) != 0)
+                    def _(off=off, bit=bit):
+                        _seg_copy_n(
+                            src_hbm,
+                            out_hbm,
+                            fr + off,
+                            to + off,
+                            bit * seg,
+                            peer,
+                            me,
+                            recv,
+                            sent,
+                        )
+
+                    bit //= 2
+                return carry
+
+            jax.lax.fori_loop(0, n_seg, segment, 0)
+
+    def run(tab, me, src, prev=None):
+        n_chunks = tab.shape[0]
+        operands = (tab, me, src) + ((prev,) if chained else ())
+        return pl.pallas_call(
+            kernel,
+            out_shape=(jax.ShapeDtypeStruct((rows_out, width), dtype),)
+            + (pltpu.SemaphoreType.DMA(()),) * (2 * n_chunks),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=2,
+                in_specs=[_HBM] * (2 if chained else 1),
+                out_specs=(_HBM,) + (_SEM,) * (2 * n_chunks),
+            ),
+            input_output_aliases={3: 0} if chained else {},
+            compiler_params=pltpu.CompilerParams(
+                collective_id=cid if chain_barrier or not chained else None
+            ),
+            name=name + "_bin",
+        )(*operands)
+
+    return run
+
+
 def _copy_rows(src, dst, lo, hi, me, peer, recv, sent) -> None:
     """Start rows [lo, hi) (GROUP_ALIGN-aligned) of src into the same rows of dst: locally when
     peer == me, else into peer's dst (DMAs of _BIG_DMA rows, then _ROWS_DMA rows)."""
@@ -417,9 +542,48 @@ def build_ep_moe(c: PFConfig, v: str, axis: str = "model"):
     if El % n_chunks:
         raise ValueError(f"SPTP_EP_CHUNKS={n_chunks}: {El} experts per group")
     xchg = a2a.exchange(tp, cap, Pp, He) if v == "ep8" else None
+    # SPTP_EP_BIN=1: dispatch / combine segments in few large DMAs (send_bin)
+    # SPTP_EP_CHAIN_NOBAR=1 (with SPTP_EP_BIN): no per-chunk barrier after the first combine
+    chain_bar = os.environ.get("SPTP_EP_CHAIN_NOBAR", "0") != "1"
+    if os.environ.get("SPTP_EP_BIN", "0") == "1":
+        sender = functools.partial(send_bin, chain_barrier=chain_bar)
+    elif not chain_bar:
+        raise ValueError("SPTP_EP_CHAIN_NOBAR needs SPTP_EP_BIN=1")
+    else:
+        sender = a2a._send
+    if v == "ep8" and sender is not a2a._send:
+        xchg = xchg._replace(
+            dispatch_send=send_bin(
+                tp,
+                cap,
+                a2a.row_words(He),
+                jnp.uint32,
+                SP_DISPATCH_COLLECTIVE_ID,
+                "sp_moe_dispatch",
+                False,
+            ),
+            combine_first=send_bin(
+                tp,
+                Pp,
+                He,
+                jnp.bfloat16,
+                SP_COMBINE_COLLECTIVE_ID,
+                "sp_moe_combine",
+                False,
+            ),
+            combine_next=sender(
+                tp,
+                Pp,
+                He,
+                jnp.bfloat16,
+                SP_COMBINE_COLLECTIVE_ID,
+                "sp_moe_combine",
+                True,
+            ),
+        )
     hw = He // rpg  # combine row width per rank
     comb = {
-        ch: a2a._send(
+        ch: sender(
             tp,
             rpg * Pp,
             hw,
@@ -451,7 +615,7 @@ def build_ep_moe(c: PFConfig, v: str, axis: str = "model"):
     if fp8_comb:
         W = a2a.row_words(He)
         comb = {
-            ch: a2a._send(
+            ch: sender(
                 tp, Pp, W, jnp.uint32, SP_COMBINE_COLLECTIVE_ID, "sp_moe_combine", ch
             )
             for ch in (False, True)

@@ -185,6 +185,21 @@ def build_forward(c: PFConfig, axis: str = "model"):
     gq = c.q_heads // c.kv_heads
     # SPTP_GLOBAL_COUNTS=1: the MoE counts every rank's slots itself
     local_counts = os.environ.get("SPTP_GLOBAL_COUNTS", "0") != "1"
+    # SPTP_UNIFORM_ROUTE=1 (load-skew A/B only): hashed ids, top_k distinct experts per row
+    # spread evenly over all experts, in place of the router's picks (weights unchanged)
+    uniform_route = os.environ.get("SPTP_UNIFORM_ROUTE", "0") == "1"
+
+    def uniform_ids(l: int, me, rows_major: bool):
+        r = (me * Ts + jnp.arange(Ts, dtype=jnp.int32)).astype(jnp.uint32)
+        h = r * jnp.uint32(2654435761) + jnp.uint32(l * 40503 + 1)
+        h = (h ^ (h >> 15)) * jnp.uint32(2246822519)
+        base = ((h ^ (h >> 13)) % jnp.uint32(c.n_experts)).astype(jnp.int32)
+        step = c.n_experts // c.top_k
+        ids = (
+            base[:, None] + step * jnp.arange(c.top_k, dtype=jnp.int32)[None]
+        ) % c.n_experts
+        return ids if rows_major else ids.T
+
     # SPTP_OGATE_KERNEL=1: the Pallas o-gate card (its 64-lane head relayouts and f32 MXU head
     # norm measured 72 us / layer, 171.6 vs 169.4 ms / chunk for XLA on the RPA layout)
     # SPTP_AUX_LATE_AG=1: one AG of every capture after the last layer
@@ -851,6 +866,8 @@ def build_forward(c: PFConfig, axis: str = "model"):
                         f8, f_s = q8(ffn)
                     pooled = dense(f8, f_s, wpool[l], sm, "wpool", He)
                     xe8, xs = rms_q8(pooled, small_row(sm, "pre_expert_w")[:, :He])
+            if uniform_route:
+                ids = uniform_ids(l, me, rows_major=not pa)
             with _scope("sp_xe_ag"):
                 if moe_v == "ep8":
                     # own rows go out by the MoE's dispatch: no AG of the expert input
