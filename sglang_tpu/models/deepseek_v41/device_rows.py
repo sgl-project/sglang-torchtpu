@@ -18,7 +18,9 @@ from sglang_tpu.models.deepseek_v41.request_window import (
     WINDOW_TOKENS,
     WindowPlan,
     live_plan_rows,
+    page_moves_enabled,
     ring_rows,
+    window_page_moves,
 )
 
 
@@ -108,6 +110,16 @@ def window_pages(
     commit_token = torch.where(kept_ok, row_start + kept - first[:, None], 0)
     commit_dst = torch.where(kept_ok, ring_rows(slot, kept.clamp(min=0)), -1)
     keep = live_plan_rows(live[:, 0], requests)
+    if page_moves_enabled():
+        return pages, window_page_moves(
+            pages=pages,
+            slots=slots,
+            first=first,
+            counts=counts,
+            minimum=minimum,
+            live=live[:, 0],
+            keep=keep,
+        )
     if keep is not None:
         history_src, history_dst, commit_token, commit_dst = (
             t.index_select(0, keep)

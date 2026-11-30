@@ -481,6 +481,10 @@ class TpuEnvs:
     # DeepSeek-V4.1 request window: size an extend's SWA row moves to the rank's
     # request slots instead of the fixed extend batch (torch_compile_max_bs).
     SGLANG_TPU_DSV41_SWA_PLAN_TRIM = EnvBool(False)
+    # DeepSeek-V4.1 request window: move an extend's SWA window (ring history in,
+    # chunk tail out) as whole 64-token page copies instead of per-row records in
+    # every layer's SWA publish.
+    SGLANG_TPU_DSV41_SWA_PAGE_MOVES = EnvBool(False)
     # DSV4.1 spec device rows: one host-to-device copy per metadata build.
     SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD = EnvBool(False)
     # DSV4.1 spec device rows: build the verify SWA ring table on the device

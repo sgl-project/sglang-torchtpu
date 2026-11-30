@@ -56,6 +56,96 @@ class WindowPlan(NamedTuple):
     commit_dst: torch.Tensor
 
 
+class WindowPageMoves(NamedTuple):
+    """The same moves as WindowPlan as whole 64-token page copies (under
+    SGLANG_TPU_DSV41_SWA_PAGE_MOVES), each INT32 ``[R * PAGE_MOVES]`` page ids,
+    -1 where unused.
+
+    Ring and workspace pages are both position-aligned (position ``p`` is row
+    ``p % 64`` of its page), so a window move is a copy of the at most 3 pages it
+    spans. The rows such a copy adds over the row moves are invisible: a history
+    page's rows below the window or the replay floor, and a commit page's rows
+    outside the chunk's last window, land at positions no later query reads
+    before the row is rewritten (stale workspace rows are invisible already).
+    History pages are copied whole, floor or not, so a commit page's rows below
+    the chunk write back the ring's own bytes."""
+
+    # Ring page -> workspace page, before the layer's publish.
+    history_src: torch.Tensor
+    history_dst: torch.Tensor
+    # Workspace page -> ring page, after the layer's publish wrote the chunk.
+    commit_src: torch.Tensor
+    commit_dst: torch.Tensor
+
+
+# A 128-token window spans at most 3 consecutive 64-token pages.
+PAGE_MOVES = 3
+
+
+def page_moves_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_DSV41_SWA_PAGE_MOVES.get()
+
+
+def window_page_moves(
+    *,
+    pages: torch.Tensor,
+    slots: torch.Tensor,
+    first: torch.Tensor,
+    counts: torch.Tensor,
+    minimum: torch.Tensor,
+    live: torch.Tensor,
+    keep: Optional[torch.Tensor],
+) -> WindowPageMoves:
+    """WindowPageMoves of an extend from its workspace table ``pages`` [B, C] and
+    the ``[B]`` request rows (``live``: the request moves rows). ``keep`` selects
+    the plan's request rows (live_plan_rows). Shape-static and free of int64
+    device ops, so the device build uses it too."""
+    del minimum  # history pages are copied whole regardless of the floor (below)
+    dtype = first.dtype
+    columns = pages.shape[1]
+    lane = torch.arange(PAGE_MOVES, dtype=dtype, device=first.device)[None, :]
+    page_tokens = SWA_PAGE_TOKENS
+    live = live[:, None]
+
+    def ring_page(column):
+        return RESERVED_PAGES + slots[:, None] * RING_PAGES + column % RING_PAGES
+
+    def workspace_page(column):
+        return pages.gather(1, column.clamp(min=0, max=columns - 1)).to(dtype)
+
+    # History: the pages of [max(first - 128, 0), first), regardless of the
+    # replay floor. The first commit page starts at or after first - 63, so its
+    # rows below ``first`` are then always the ring's own bytes: a floor holds for
+    # this forward only (a decoder replay tail sets minimum == first), and the
+    # next decode reads those ring rows again.
+    low = (first - WINDOW_TOKENS).clamp(min=0)
+    column = (low // page_tokens)[:, None] + lane
+    history_ok = (
+        live
+        & (low < first)[:, None]
+        & (column <= ((first - 1) // page_tokens)[:, None])
+    )
+    history_src = torch.where(history_ok, ring_page(column), -1)
+    history_dst = torch.where(history_ok, workspace_page(column), -1)
+
+    # Commit: the pages of [max(first, first + count - 128), first + count).
+    end = first + counts
+    low = torch.maximum(first, end - WINDOW_TOKENS)
+    column = (low // page_tokens)[:, None] + lane
+    commit_ok = (
+        live & (counts > 0)[:, None] & (column <= ((end - 1) // page_tokens)[:, None])
+    )
+    commit_src = torch.where(commit_ok, workspace_page(column), -1)
+    commit_dst = torch.where(commit_ok, ring_page(column), -1)
+
+    moves = (history_src, history_dst, commit_src, commit_dst)
+    if keep is not None:
+        moves = tuple(t.index_select(0, keep) for t in moves)
+    return WindowPageMoves(*(t.to(torch.int32).reshape(-1).clone() for t in moves))
+
+
 def window_chunk_tokens(chunked_prefill_size) -> int:
     """Rows one forward plans windows for: the prefill chunk, plus the rows a fused
     mixed prefill + verify step may add on its fine token bucket
@@ -205,8 +295,9 @@ def extend_window_pages(
     base_page: int,
     capacity_pages: int,
     requests: Optional[int] = None,
-) -> tuple[torch.Tensor, WindowPlan]:
-    """Workspace SWA table and row moves of an extend forward.
+) -> tuple[torch.Tensor, "WindowPlan | WindowPageMoves"]:
+    """Workspace SWA table and row moves of an extend forward (WindowPageMoves
+    under SGLANG_TPU_DSV41_SWA_PAGE_MOVES).
 
     ``slots``, ``first`` (first position of the chunk), ``counts`` (chunk rows)
     and ``minimum`` (first visible position) are ``[B]`` int64 host tensors.
@@ -250,6 +341,16 @@ def extend_window_pages(
     commit_token = torch.where(kept_ok, row_start + kept - first[:, None], 0)
     commit_dst = torch.where(kept_ok, ring_rows(slot, kept.clamp(min=0)), -1)
     keep = live_plan_rows(live[:, 0], requests)
+    if page_moves_enabled():
+        return pages, window_page_moves(
+            pages=pages,
+            slots=slots,
+            first=first,
+            counts=counts,
+            minimum=minimum,
+            live=live[:, 0],
+            keep=keep,
+        )
     if keep is not None:
         history_src, history_dst, commit_token, commit_dst = (
             t[keep] for t in (history_src, history_dst, commit_token, commit_dst)

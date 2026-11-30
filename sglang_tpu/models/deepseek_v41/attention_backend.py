@@ -37,7 +37,7 @@ IMPORTANT: Do NOT add ``from __future__ import annotations``; see
 
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Dict, NamedTuple, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, NamedTuple, Optional, Sequence, Tuple, Union
 
 import msgspec
 import torch
@@ -77,6 +77,7 @@ from sglang_tpu.models.deepseek_v41.qa_chain_op import take_precomputed
 from sglang_tpu.models.deepseek_v41.request_window import (
     WINDOW_TOKENS,
     DSV41TPURequestWindow,
+    WindowPageMoves,
     WindowPlan,
     decode_window_pages,
     extend_window_pages,
@@ -188,8 +189,9 @@ class DSV41TPUForwardMetadata:
     # lookup (engram_host), carried here as graph inputs because the tracer
     # rebuilds ForwardBatch from its dataclass fields only. None otherwise.
     engram: Optional[tuple] = None
-    # Request-window row moves of an extend forward (history in, window out).
-    swa_window_plan: Optional[WindowPlan] = None
+    # Request-window row moves of an extend forward (history in, window out), or
+    # the same moves as whole pages under SGLANG_TPU_DSV41_SWA_PAGE_MOVES.
+    swa_window_plan: Optional[Union[WindowPlan, WindowPageMoves]] = None
     # Decoder SWA bounded replay (decoder_replay.py): the decoder rows' own
     # metadata, and [D] int32 full-batch rows to gather them from (padding rows:
     # a row the decoder does not keep). None outside a decoder-replay extend.
@@ -579,6 +581,23 @@ def _window_swa_table(
         base_page=window.workspace_first_page,
         capacity_pages=window.workspace_pages,
         requests=getattr(window, "plan_requests", None),
+    )
+
+
+_LOGGED_PAGE_MOVES = set()
+
+
+def _log_page_moves(rows: int, moves: int) -> None:
+    """Once per traced bucket: the engagement proof of SGLANG_TPU_DSV41_SWA_PAGE_MOVES."""
+    if (rows, moves) in _LOGGED_PAGE_MOVES:
+        return
+    _LOGGED_PAGE_MOVES.add((rows, moves))
+    logger.info(
+        "[swa_page_moves] used=True rows=%d page_moves=%d (window records removed "
+        "from the SWA publish: %d)",
+        rows,
+        moves,
+        2 * moves // 3 * WINDOW_TOKENS,
     )
 
 
@@ -987,7 +1006,7 @@ def _metadata_leaves(fields: Dict[str, object]):
         elif isinstance(value, dict):
             for meta in value.values():
                 yield from meta
-        elif isinstance(value, WindowPlan):
+        elif isinstance(value, (WindowPlan, WindowPageMoves)):
             yield from value
 
 
@@ -1028,7 +1047,7 @@ def _metadata_tensors(a: DSV41TPUForwardMetadata, b: DSV41TPUForwardMetadata):
             for ratio, meta in x.items():
                 for field_name, t, u in zip(meta._fields, meta, y[ratio]):
                     yield f"{name}.{ratio}.{field_name}", t, u
-        elif isinstance(x, WindowPlan):
+        elif isinstance(x, (WindowPlan, WindowPageMoves)):
             for field_name, t, u in zip(x._fields, x, y):
                 yield f"{name}.{field_name}", t, u
 
@@ -1403,14 +1422,16 @@ def _assemble_metadata(
     )
 
 
-def _upload_window_plan(plan: WindowPlan, device: torch.device) -> WindowPlan:
+def _upload_window_plan(plan, device: torch.device):
     """The host plan on ``device``: as built (int64 source rows), or all int32 with
-    SGLANG_TPU_SPEC_DEVICE_ROWS, matching the device-built plan's graph inputs."""
+    SGLANG_TPU_SPEC_DEVICE_ROWS, matching the device-built plan's graph inputs.
+    WindowPageMoves are int32 already."""
     from sglang_tpu.envs import envs as tpu_envs
 
-    if tpu_envs.SGLANG_TPU_SPEC_DEVICE_ROWS.get():
+    kind = type(plan)
+    if kind is WindowPlan and tpu_envs.SGLANG_TPU_SPEC_DEVICE_ROWS.get():
         plan = WindowPlan(*(t.to(torch.int32) for t in plan))
-    return WindowPlan(*(t.to(device=device, non_blocking=True) for t in plan))
+    return kind(*(t.to(device=device, non_blocking=True) for t in plan))
 
 
 def _packs_rows(forward_batch: ForwardBatch) -> bool:
@@ -2398,13 +2419,25 @@ class DSV41TPUAttnBackend(AttentionBackend):
         kv = k.reshape(k.shape[0], -1).contiguous()
         records = metadata.swa_write_records
         plan = metadata.swa_window_plan
-        if plan is not None:
-            # One publish also copies ring history into the workspace pages the
-            # chunk attends and the chunk's last window back into the ring.
-            history = swa.reshape(-1, kv.shape[1])[plan.history_src]
-            kv = torch.cat((kv, history, kv[plan.commit_token]))
-            records = torch.cat((records, plan.history_dst, plan.commit_dst))
-        swa.copy_(self._publish_swa(metadata, swa, records, kv))
+        if isinstance(plan, WindowPageMoves):
+            # Ring history pages into the workspace, the chunk's rows, then the
+            # pages of the chunk's last window back into the ring.
+            _log_page_moves(records.shape[0], plan.history_src.shape[0])
+            swa.copy_(
+                self.csa2_ops.copy_swa_pages(swa, plan.history_src, plan.history_dst)
+            )
+            swa.copy_(self._publish_swa(metadata, swa, records, kv))
+            swa.copy_(
+                self.csa2_ops.copy_swa_pages(swa, plan.commit_src, plan.commit_dst)
+            )
+        else:
+            if plan is not None:
+                # One publish also copies ring history into the workspace pages
+                # the chunk attends and the chunk's last window back into the ring.
+                history = swa.reshape(-1, kv.shape[1])[plan.history_src]
+                kv = torch.cat((kv, history, kv[plan.commit_token]))
+                records = torch.cat((records, plan.history_dst, plan.commit_dst))
+            swa.copy_(self._publish_swa(metadata, swa, records, kv))
 
         if attn_sink is None:
             sink = torch.zeros(q.shape[1], dtype=torch.float32, device=q.device)

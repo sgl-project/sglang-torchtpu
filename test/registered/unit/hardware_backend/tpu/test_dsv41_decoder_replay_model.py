@@ -110,6 +110,14 @@ class RefCsa2:
         return out
 
     @staticmethod
+    def copy_swa_pages(pages, src, dst):
+        out = pages.clone()
+        for s, d in zip(src.tolist(), dst.tolist()):
+            if s >= 0:
+                out[d] = pages[s]
+        return out
+
+    @staticmethod
     def publish_main(words, scales, records, latent):
         q, scale = _fp8_rows(latent)
         # Byte g of lane l is feature 128 g + l.

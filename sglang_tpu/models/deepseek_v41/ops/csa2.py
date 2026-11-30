@@ -55,6 +55,9 @@ from sglang_tpu.models.deepseek_v41.kernels.paged_swa import (
 from sglang_tpu.models.deepseek_v41.kernels.paged_swa import (
     write_swa_pages,
 )
+from sglang_tpu.models.deepseek_v41.kernels.swa_page_copy import (
+    copy_swa_pages as _jax_copy_swa_pages,
+)
 from sglang_tpu.models.deepseek_v41.memory_pool import SWA_PAGE_TOKENS as SWA_PAGE_SIZE
 
 SWA_WINDOW = 128
@@ -114,6 +117,10 @@ def _swa_plan(
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     (plan,) = _jax_swa_publish_plan(pages, records)
     return plan
+
+
+def _copy_swa_pages(pages: jax.Array, src: jax.Array, dst: jax.Array) -> jax.Array:
+    return _jax_copy_swa_pages(pages, src, dst)
 
 
 def _publish_swa_planned(
@@ -426,6 +433,10 @@ def _fake_swa_plan(pages, records):
     )
 
 
+def _fake_copy_swa_pages(pages, src, dst):
+    return torch.empty_like(pages)
+
+
 def _fake_publish_swa_planned(pages, *args):
     return torch.empty_like(pages)
 
@@ -459,6 +470,7 @@ _DEFINITIONS = {
     "publish_swa": (_publish_swa, _fake_publish_swa, (0,)),
     "swa_plan": (_swa_plan, _fake_swa_plan, ()),
     "publish_swa_planned": (_publish_swa_planned, _fake_publish_swa_planned, (0,)),
+    "copy_swa_pages": (_copy_swa_pages, _fake_copy_swa_pages, (0,)),
     "publish_main": (_publish_main, _fake_publish_main, (0, 1)),
     "write_rows": (_write_rows, _fake_write_rows, (0,)),
     "attend_swa": (_attend_swa, _fake_attend, ()),
@@ -551,6 +563,15 @@ def publish_swa_planned(
 ) -> torch.Tensor:
     """``publish_swa`` with the records' ``swa_plan``; writes the same pool."""
     return _op("publish_swa_planned")(pages, kv.reshape(-1, HEAD_DIM), *plan)
+
+
+def copy_swa_pages(
+    pages: torch.Tensor, src: torch.Tensor, dst: torch.Tensor
+) -> torch.Tensor:
+    """``pages[dst[i]] = pages[src[i]]`` for ``src[i] >= 0``, whole 64-token pages
+    (request-window page moves). Valid sources and destinations are disjoint.
+    Returns the new ``pages``; the caller does ``pages.copy_(...)``."""
+    return _op("copy_swa_pages")(pages, _i32(src), _i32(dst))
 
 
 def publish_main(
