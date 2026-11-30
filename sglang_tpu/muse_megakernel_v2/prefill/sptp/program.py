@@ -43,11 +43,7 @@ from sglang_tpu.muse_megakernel_v2.prefill.spep.program import (
     route,
     to_owner,
 )
-from sglang_tpu.muse_megakernel_v2.prefill.sptp.ogate import (
-    o_gate_a2a_call,
-    o_gate_call,
-    o_gate_pk_call,
-)
+from sglang_tpu.muse_megakernel_v2.prefill.sptp.ogate import o_gate_call, o_gate_pk_call
 from sglang_tpu.muse_megakernel_v2.prefill.sptp.post_ffn import post_ffn_call
 from sglang_tpu.muse_megakernel_v2.prefill.sptp.postattn import (
     oproj_a2a_call,
@@ -338,13 +334,9 @@ def build_forward(c: PFConfig, axis: str = "model"):
     # SPTP_OGATE_PK=13 (with SPTP_PA_TMAJ): the same Pallas o gate writing the [qd, T] layout
     # SPTP_OGATE_PK=14 (with SPTP_RPA_OUT_TOK): that o gate on the RPA's token-major slot 0
     ogate_pk_v = os.environ.get("SPTP_OGATE_PK", "0")
-    # SPTP_RPA_HEAD_NORM=1 (with PK 14): the RPA's token-major store normalizes the heads
-    rpa_hn = RpaOpts.from_env().head_norm
-    if rpa_hn and ogate_pk_v != "14":
-        raise ValueError("SPTP_RPA_HEAD_NORM goes with SPTP_OGATE_PK=14")
     ogate_tm = (
         o_gate_pk_call(
-            c, int(os.environ.get("SPTP_OGATE_PK_TM", "512")), int(ogate_pk_v), rpa_hn
+            c, int(os.environ.get("SPTP_OGATE_PK_TM", "512")), int(ogate_pk_v)
         )
         if pa_tmaj and not xag_gate4 and ogate_pk_v in ("13", "14")
         else None
@@ -372,9 +364,6 @@ def build_forward(c: PFConfig, axis: str = "model"):
             "SPTP_RPA_OUT_TOK needs SPTP_PA_OGATE_TOK with the XLA o gate or "
             "SPTP_PA_OGATE_FUSE, or SPTP_OGATE_PK=14"
         )
-    # SPTP_OGATE_A2A=1 (with PK 14 and row groups): the o gate kernel sends the in-kernel a2a's
-    # blocks itself, under its own compute; the o proj kernels only wait for them
-    og_a2a = os.environ.get("SPTP_OGATE_A2A", "0") == "1"
     if pa_ogf and os.environ.get("SPTP_OGATE_PK", "0") != "12":
         raise ValueError("SPTP_PA_OGATE_FUSE reproduces SPTP_OGATE_PK=12: set it")
     pa_pool = pool_call(c, pa_tp, pa_rc, pa_head, pa_tmaj) if pa else None
@@ -400,10 +389,6 @@ def build_forward(c: PFConfig, axis: str = "model"):
                 raise ValueError(
                     f"SPTP_PA_A2A: {T} rows do not split into 128-row groups"
                 )
-    if og_a2a and not (ogate_tok14 and pa_ng > 1):
-        raise ValueError(
-            "SPTP_OGATE_A2A needs SPTP_OGATE_PK=14 and more than 512 rows per rank"
-        )
     if pa_a2a and Ts % 128:
         raise ValueError(f"SPTP_PA_A2A needs rows / tp a multiple of 128, got {T} rows")
     if pa_gtok and pa_ng > 1:
@@ -700,13 +685,7 @@ def build_forward(c: PFConfig, axis: str = "model"):
                             else:
                                 xe8, xs = pa_pool(l, f8, f_s, smalls, wpool)
                 else:
-                    og_sems = ()
-                    if og_a2a:
-                        with _scope("sp_o_gate"):
-                            g8, g_s, *og_sems = o_gate_a2a_call(
-                                c, SPTP_PA_COLLECTIVE_ID, pa_ng, rpa_hn
-                            )(me, o, gate)
-                    elif ogate_tm is not None:
+                    if ogate_tm is not None:
                         with _scope("sp_o_gate"):
                             g8, g_s = ogate_tm(o, gate)
                     elif ogate_kernel:
@@ -773,13 +752,12 @@ def build_forward(c: PFConfig, axis: str = "model"):
                                     pa_head,
                                     pa_tmaj,
                                     grp,
-                                    landed=og_a2a,
                                 )
                                 args = (
                                     l,
                                     me,
                                     g8,
-                                    g_s if og_a2a else g_s.reshape(1, T),
+                                    g_s.reshape(1, T),
                                     stream,
                                     smalls,
                                     wo,
@@ -789,11 +767,7 @@ def build_forward(c: PFConfig, axis: str = "model"):
                                     stream, ids, tw, xe8, xs = pa_o(*args, wpool)
                                     continue
                                 prev = (ids, tw) if gj else ()
-                                stream, ids, tw, f8, f_s = pa_o(
-                                    *args,
-                                    prev=prev,
-                                    land=(og_sems[gj],) if og_a2a else (),
-                                )
+                                stream, ids, tw, f8, f_s = pa_o(*args, prev=prev)
                                 pool = (
                                     pool_call(c, pa_tp, pa_rc, pa_head, pa_tmaj, grp)
                                     if grp

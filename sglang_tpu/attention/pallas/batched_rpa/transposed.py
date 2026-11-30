@@ -157,7 +157,10 @@ def store_tile(
         (4r, 4r + 2) at lanes 0..63 and (4r + 1, 4r + 3) at 64..127 (low, high half)."""
         (xt_ref,) = tok_ref
         assert heads == 8 and hd == 64 and cfgs.aligned_q_head_dim == 128
-        assert cfgs.bq_sz % configs.TOK_TOKENS == 0
+        assert (
+            cfgs.serve.out_head_norm_eps is None
+            and cfgs.bq_sz % configs.TOK_TOKENS == 0
+        )
         o_u32 = o_vref.at[0].bitcast(jnp.uint32).reshape(-1, cfgs.aligned_q_head_dim)
         xt_u32 = xt_ref.bitcast(jnp.uint32)  # [(token, head pair), hd]
         nt = configs.TOK_TOKENS
@@ -169,13 +172,7 @@ def store_tile(
                 if no_max and cfgs.serve.skip_pad_q:
                     l = jnp.maximum(l, 1e-30)
                 o_t = acc_ref[kv_head, :hd, cols] * pl.reciprocal(l, approx=True)
-                o_t = o_t.astype(cfgs.serve.dtype_out)
-                if cfgs.serve.out_head_norm_eps is not None:
-                    # O^T: a head's values are a column, the norm a sublane reduction
-                    o_t = utils.head_norm(
-                        o_t, 0, cfgs.model.head_dim, cfgs.serve.out_head_norm_eps
-                    )
-                xt_ref[...] = o_t.T
+                xt_ref[...] = o_t.astype(cfgs.serve.dtype_out).T
                 for j in range(2):
                     a = xt_u32[pl.ds(2 * j, nt, 4)]  # heads (4j, 4j + 1)
                     b = xt_u32[pl.ds(2 * j + 1, nt, 4)]  # heads (4j + 2, 4j + 3)
