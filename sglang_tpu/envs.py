@@ -746,7 +746,7 @@ class TpuEnvs:
     SGLANG_TPU_FUSED_RS_PAIR_SUM_BF16 = EnvBool(False)
     # Pair exchange metadata: each tile's per-owner row counts as one 0/1 matmul over the
     # tile boundaries instead of a cumsum over every local row and a gather (same integers).
-    SGLANG_TPU_FUSED_RS_PAIR_MXU_COUNTS = EnvBool(False)
+    SGLANG_TPU_FUSED_RS_PAIR_MXU_COUNTS = EnvBool(True)
     # Fused-RS routing: argsort of expert ids as one sort of (id, index) packed in an int32 key
     # (index in the low bits) instead of a key + iota two-operand sort; the same order.
     SGLANG_TPU_FUSED_RS_KEY_SORT = EnvBool(False)
@@ -755,7 +755,7 @@ class TpuEnvs:
     SGLANG_TPU_FUSED_RS_LEAN_EPILOGUE = EnvBool(True)
     # e4m3 pair exchange: the first N q8 blocks of each forwarded run of tile g - 2 are summed
     # and quantized inside tile g's GMM1 (co-issued with its matmul) instead of after GMM2.
-    SGLANG_TPU_FUSED_RS_Q8_IN_GMM1 = EnvInt(3)
+    SGLANG_TPU_FUSED_RS_Q8_IN_GMM1 = EnvInt(6)
     # With Q8_IN_GMM1: q8 blocks of 8 rows whose row maxima come from a sublane tree (same bytes).
     SGLANG_TPU_FUSED_RS_Q8_TREE = EnvBool(True)
     # With Q8_IN_GMM1: per GMM1 row bucket q8 block counts, "rows:blocks,..." (a bucket takes
@@ -769,7 +769,7 @@ class TpuEnvs:
     SGLANG_TPU_FUSED_RS_GATHER_B = EnvInt(0)
     # With GATHER_IN_GMM1: the row indices get tile_m zero entries of slack so the
     # unconditional gathers past the last row read them unclamped (two scalar ops per DMA).
-    SGLANG_TPU_FUSED_RS_GATHER_NOCLAMP = EnvBool(False)
+    SGLANG_TPU_FUSED_RS_GATHER_NOCLAMP = EnvBool(True)
     # GATHER_B rows are issued in GMM2(g)'s straight-line code instead of GMM1(g)'s.
     SGLANG_TPU_FUSED_RS_GATHER_B_GMM2 = EnvBool(False)
     # e4m3 pair path: piece offsets by masking the run length (no running sum), the q8 and
@@ -782,7 +782,7 @@ class TpuEnvs:
     # With PAIR_SEND_BUCKET + PAIR_SRC_TABLE: rows of an expert ordered by owner parity, then
     # token (each owner's rows keep their order), so the sibling ring carries only the rows
     # of the sibling's parity instead of the whole tile (exact).
-    SGLANG_TPU_FUSED_RS_PAIR_PARITY_ORDER = EnvBool(False)
+    SGLANG_TPU_FUSED_RS_PAIR_PARITY_ORDER = EnvBool(True)
     # e4m3 pair path: staging as one ring of this many rows; a tile takes its bucket's rows
     # and its slot (STAGING_SLOTS) only for semaphores (0 = one tile_m slot per tile).
     SGLANG_TPU_FUSED_RS_STAGING_ROWS = EnvInt(0)
@@ -824,8 +824,9 @@ class TpuEnvs:
     # multiplied in the VALU-bound norm pass; same ops in the same order (bit-identical).
     SGLANG_TPU_FUSED_RS_COMBINE_W_SCATTER = EnvBool(True)
     # With COMBINE_W_SCATTER: each step's scatter-add as straight-line code beside the next
-    # step's VALU-bound norm pass (load / store chain under VALU); bit-identical.
-    SGLANG_TPU_FUSED_RS_COMBINE_PIPE = EnvBool(False)
+    # step's VALU-bound norm pass (load / store chain under VALU); bit-identical. Calls with
+    # an odd or < 4 step count run the same steps unpaired.
+    SGLANG_TPU_FUSED_RS_COMBINE_PIPE = EnvBool(True)
     # With COMBINE_PIPE: no bf16 rounding of the block sum, normed and weighted rows (f32
     # throughout); changes numerics.
     SGLANG_TPU_FUSED_RS_COMBINE_F32 = EnvBool(False)

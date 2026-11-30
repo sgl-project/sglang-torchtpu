@@ -424,6 +424,52 @@ def moe_gmm_local_rs_nodedup(
     # every rank does 1/ep_size of the work of each routed expert.
     kernel_topk = topk * ep_size if expert_tp else topk
 
+    local_rows = expert_tp and tpu_envs.SGLANG_TPU_FUSED_RS_ETP_LOCAL_ROWS.get()
+    # Below PAIR_MIN_TOKENS every row goes to its owner as its own DMA.
+    pair_exchange = (
+        expert_tp
+        and num_tokens >= tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_MIN_TOKENS.get()
+        and local_rows
+        and ep_size % 2 == 0
+        and ep_size >= 4
+        and not fp8_direct_write
+        and tpu_envs.SGLANG_TPU_FUSED_RS_ETP_PAIR_EXCHANGE.get()
+    )
+    w4a8_rows = fp4_w4a16 and tpu_envs.SGLANG_TPU_FUSED_RS_W4A8_ROWS.get()
+    for old, new in (
+        ("SGLANG_TPU_FUSED_RS_GMM1_FOLD", "SGLANG_TPU_FUSED_RS_GMM1_DEQUANT_WEIGHTS"),
+        ("SGLANG_TPU_FUSED_RS_GMM2_FOLD", "SGLANG_TPU_FUSED_RS_GMM2_DEQUANT_WEIGHTS"),
+    ):
+        # renamed prototype switches: a stale setting must not run with the feature off
+        if old in os.environ:
+            raise ValueError(f"{old} was renamed to {new}")
+    gmm2_dequant_weights = (
+        fp4_w4a16 and tpu_envs.SGLANG_TPU_FUSED_RS_GMM2_DEQUANT_WEIGHTS.get()
+    )
+    gmm1_dequant_weights = (
+        fp4_w4a16 and tpu_envs.SGLANG_TPU_FUSED_RS_GMM1_DEQUANT_WEIGHTS.get()
+    )
+    pair_fp8_rows = pair_exchange and tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_FP8_ROWS.get()
+    pair_sum_bf16 = pair_exchange and tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_SUM_BF16.get()
+    lean_epilogue = pair_fp8_rows and tpu_envs.SGLANG_TPU_FUSED_RS_LEAN_EPILOGUE.get()
+    q8_in_gmm1 = tpu_envs.SGLANG_TPU_FUSED_RS_Q8_IN_GMM1.get() if pair_fp8_rows else 0
+    q8_tree = bool(q8_in_gmm1) and tpu_envs.SGLANG_TPU_FUSED_RS_Q8_TREE.get()
+    pair_mask_offsets = (
+        bool(q8_in_gmm1) and tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_MASK_OFFSETS.get()
+    )
+    pair_send_bucket = (
+        bool(q8_in_gmm1) and tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_SEND_BUCKET.get()
+    )
+    pair_src_table = (
+        bool(q8_in_gmm1) and tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_SRC_TABLE.get()
+    )
+    # owner-parity row order exists only for the sibling ring of this pair path
+    pair_parity = (
+        pair_send_bucket
+        and pair_src_table
+        and tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_PARITY_ORDER.get()
+    )
+
     # Routing — inlined here so bincount lives in the SAME shard_map as the
     # kernel call. Mirrors v1 where bincount is co-located with the heavy
     # ``hidden_states[token_indices_sorted]`` gather, letting XLA fuse them.
@@ -437,7 +483,7 @@ def moe_gmm_local_rs_nodedup(
                 # the caller's per-expert counts of topk_indices (sequence-parallel callers
                 # count their own rows and all-gather the counts)
                 group_sizes=group_sizes,
-                parity_order=tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_PARITY_ORDER.get(),
+                parity_order=pair_parity,
             )
         )
     else:
@@ -445,7 +491,6 @@ def moe_gmm_local_rs_nodedup(
             _compute_rs_routing(topk_indices, num_experts=num_experts, topk=topk)
         )
     size_m = lhs_indices.shape[0]
-    local_rows = expert_tp and tpu_envs.SGLANG_TPU_FUSED_RS_ETP_LOCAL_ROWS.get()
     tiled_output = (
         expert_tp
         and not fp8_direct_write
@@ -515,44 +560,6 @@ def moe_gmm_local_rs_nodedup(
         dtype=jnp.int32,
     )
 
-    # Below PAIR_MIN_TOKENS every row goes to its owner as its own DMA.
-    pair_exchange = (
-        expert_tp
-        and num_tokens >= tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_MIN_TOKENS.get()
-        and local_rows
-        and ep_size % 2 == 0
-        and ep_size >= 4
-        and not fp8_direct_write
-        and tpu_envs.SGLANG_TPU_FUSED_RS_ETP_PAIR_EXCHANGE.get()
-    )
-    w4a8_rows = fp4_w4a16 and tpu_envs.SGLANG_TPU_FUSED_RS_W4A8_ROWS.get()
-    for old, new in (
-        ("SGLANG_TPU_FUSED_RS_GMM1_FOLD", "SGLANG_TPU_FUSED_RS_GMM1_DEQUANT_WEIGHTS"),
-        ("SGLANG_TPU_FUSED_RS_GMM2_FOLD", "SGLANG_TPU_FUSED_RS_GMM2_DEQUANT_WEIGHTS"),
-    ):
-        # renamed prototype switches: a stale setting must not run with the feature off
-        if old in os.environ:
-            raise ValueError(f"{old} was renamed to {new}")
-    gmm2_dequant_weights = (
-        fp4_w4a16 and tpu_envs.SGLANG_TPU_FUSED_RS_GMM2_DEQUANT_WEIGHTS.get()
-    )
-    gmm1_dequant_weights = (
-        fp4_w4a16 and tpu_envs.SGLANG_TPU_FUSED_RS_GMM1_DEQUANT_WEIGHTS.get()
-    )
-    pair_fp8_rows = pair_exchange and tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_FP8_ROWS.get()
-    pair_sum_bf16 = pair_exchange and tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_SUM_BF16.get()
-    lean_epilogue = pair_fp8_rows and tpu_envs.SGLANG_TPU_FUSED_RS_LEAN_EPILOGUE.get()
-    q8_in_gmm1 = tpu_envs.SGLANG_TPU_FUSED_RS_Q8_IN_GMM1.get() if pair_fp8_rows else 0
-    q8_tree = bool(q8_in_gmm1) and tpu_envs.SGLANG_TPU_FUSED_RS_Q8_TREE.get()
-    pair_mask_offsets = (
-        bool(q8_in_gmm1) and tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_MASK_OFFSETS.get()
-    )
-    pair_send_bucket = (
-        bool(q8_in_gmm1) and tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_SEND_BUCKET.get()
-    )
-    pair_src_table = (
-        bool(q8_in_gmm1) and tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_SRC_TABLE.get()
-    )
     gather_in_gmm1 = (
         tpu_envs.SGLANG_TPU_FUSED_RS_GATHER_IN_GMM1.get() if expert_tp else 0
     )
@@ -606,6 +613,7 @@ def moe_gmm_local_rs_nodedup(
         pair_mask_offsets=pair_mask_offsets,
         pair_send_bucket=pair_send_bucket,
         pair_src_table=pair_src_table,
+        pair_parity=pair_parity,
         gather_in_gmm1=gather_in_gmm1,
         gather_b=gather_b,
         gather_b_gmm2=gather_b_gmm2,

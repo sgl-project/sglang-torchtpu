@@ -3120,6 +3120,7 @@ def _pair_exchange_metadata(
         "pair_mask_offsets",
         "pair_send_bucket",
         "pair_src_table",
+        "pair_parity",
         "gather_in_gmm1",
         "gather_b",
         "gather_b_gmm2",
@@ -3175,6 +3176,7 @@ def gmm_v2_fused_rs(
     pair_mask_offsets: bool = False,
     pair_send_bucket: bool = False,
     pair_src_table: bool = False,
+    pair_parity: bool = False,
     qblock_small_m: int = 0,
     qblock_gmm2_m: int = 0,
 ) -> jax.Array | PairFp8Out:
@@ -3814,7 +3816,6 @@ def gmm_v2_fused_rs(
             "pair_fp8_rows needs pair exchange with the tiled, unpadded output"
         )
     pair_chunk = tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_CHUNK.get()
-    pair_parity = tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_PARITY_ORDER.get()
     if staging_rows:
         # three live tiles plus a skipped tail must fit: a tile's rows are reused only
         # after its pair sends were issued (two tiles later)
@@ -3830,9 +3831,9 @@ def gmm_v2_fused_rs(
     if pair_parity and not (
         pair_exchange and q8_in_gmm1 and pair_send_bucket and pair_src_table
     ):
-        # the routing already ordered rows by owner parity (fused_moe)
+        # the caller ordered the routed rows by owner parity
         raise ValueError(
-            "SGLANG_TPU_FUSED_RS_PAIR_PARITY_ORDER needs PAIR_SEND_BUCKET and PAIR_SRC_TABLE"
+            "pair_parity needs the e4m3 pair path, pair_send_bucket, pair_src_table"
         )
     if pair_chunk and not (pair_exchange and q8_in_gmm1 and pair_mask_offsets):
         raise ValueError("SGLANG_TPU_FUSED_RS_PAIR_CHUNK needs PAIR_MASK_OFFSETS")

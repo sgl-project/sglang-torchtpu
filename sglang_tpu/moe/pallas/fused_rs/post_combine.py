@@ -424,16 +424,18 @@ def pair_post_combine_scatter(
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     w_scatter = tpu_envs.SGLANG_TPU_FUSED_RS_COMBINE_W_SCATTER.get()
-    pipe = tpu_envs.SGLANG_TPU_FUSED_RS_COMBINE_PIPE.get()
-    if pipe and not (w_scatter and num_steps % 2 == 0 and num_steps >= 4):
-        raise ValueError(
-            "SGLANG_TPU_FUSED_RS_COMBINE_PIPE pairs steps of the w_scatter combine: "
-            f"COMBINE_W_SCATTER=1 and an even step count >= 4, got {num_steps}"
-        )
+    # pairs need the w_scatter combine and an even step count >= 4 (same ops either way)
+    pipe = (
+        tpu_envs.SGLANG_TPU_FUSED_RS_COMBINE_PIPE.get()
+        and w_scatter
+        and num_steps % 2 == 0
+        and num_steps >= 4
+    )
     f32_rows = tpu_envs.SGLANG_TPU_FUSED_RS_COMBINE_F32.get()
     if f32_rows and not pipe:
         raise ValueError(
-            "SGLANG_TPU_FUSED_RS_COMBINE_F32 is a COMBINE_PIPE variant: set it"
+            "SGLANG_TPU_FUSED_RS_COMBINE_F32 is a COMBINE_PIPE variant: needs "
+            f"COMBINE_PIPE, COMBINE_W_SCATTER and an even step count >= 4, got {num_steps}"
         )
     ns = 3 if pipe else 2
     if w_scatter:

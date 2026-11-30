@@ -59,9 +59,13 @@ class RpaOpts:
             swa_blocks=env("SPTP_RPA_SBLOCKS", ""),
             kv_stack=int(env("SPTP_RPA_KV_STACK", "0")),
             prefill_only=env("SPTP_RPA_PREFILL_ONLY", "1") == "1",
-            out_tok=env("SPTP_RPA_OUT_TOK", "0") == "1",
+            # the default o gate (SPTP_OGATE_PK=14) reads the token-major slot 0
+            out_tok=env(
+                "SPTP_RPA_OUT_TOK", "1" if env("SPTP_OGATE_PK", "14") == "14" else "0"
+            )
+            == "1",
             swa_kv_loop=env("SPTP_RPA_SWA_KV_LOOP", "0") == "1",
-            lazy_q=env("SPTP_RPA_LAZY_Q", "0") == "1",
+            lazy_q=env("SPTP_RPA_LAZY_Q", "1") == "1",
             swa_kv_unroll=int(env("SPTP_RPA_SWA_KV_UNROLL", "0")),
             trace=env("SPTP_RPA_TRACE", "0") == "1",
         )

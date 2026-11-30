@@ -20,6 +20,7 @@ import os
 import jax
 import jax.numpy as jnp
 
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.muse_megakernel_v2.common import plan
 from sglang_tpu.muse_megakernel_v2.common.config import PFConfig
 from sglang_tpu.muse_megakernel_v2.common.consts import (
@@ -342,7 +343,7 @@ def build_forward(c: PFConfig, axis: str = "model"):
     )
     # SPTP_OGATE_PK=13 (with SPTP_PA_TMAJ): the same Pallas o gate writing the [qd, T] layout
     # SPTP_OGATE_PK=14 (with SPTP_RPA_OUT_TOK): that o gate on the RPA's token-major slot 0
-    ogate_pk_v = os.environ.get("SPTP_OGATE_PK", "13")
+    ogate_pk_v = os.environ.get("SPTP_OGATE_PK", "14")
     ogate_tm = (
         o_gate_pk_call(
             c, int(os.environ.get("SPTP_OGATE_PK_TM", "512")), int(ogate_pk_v)
@@ -390,7 +391,9 @@ def build_forward(c: PFConfig, axis: str = "model"):
         )
     # SPTP_COMBINE_Q8=1: the MoE combine also emits each own row's amax (the unpool's row quant
     # skips its XLA reduction); =2: the combine writes the e4m3 rows and scales itself
-    combine_q8 = int(os.environ.get("SPTP_COMBINE_Q8", "0"))
+    # default 2 where the MoE takes the pair-exchange combine (it raises otherwise)
+    pair_combine = T >= tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_MIN_TOKENS.get()
+    combine_q8 = int(os.environ.get("SPTP_COMBINE_Q8", "2" if pair_combine else "0"))
     if combine_q8 and os.environ.get("SPTP_XAG_PRE", "0") != "0":
         raise ValueError("SPTP_COMBINE_Q8 feeds the XLA unpool: no SPTP_XAG_PRE")
     # SPTP_XE_AG_GROUPS=1: one xe AG per in-kernel a2a row group, each started after its pool
@@ -404,7 +407,8 @@ def build_forward(c: PFConfig, axis: str = "model"):
     # the last o proj (its AG then overlaps the pools, not the o proj's a2a)
     xe_groups = int(os.environ.get("SPTP_XE_AG_GROUPS", "0")) if pa_a2a else 0
     xe_groups_late = xe_groups and os.environ.get("SPTP_XE_AG_GROUPS_LATE", "0") == "1"
-    xe_pool3d = pa_a2a and os.environ.get("SPTP_XE_POOL3D", "0") == "1"
+    xe_pool3d_env = os.environ.get("SPTP_XE_POOL3D")
+    xe_pool3d = pa_a2a and xe_pool3d_env == "1"
     if xe_pool3d and (xe_groups or pa_xag or xe_n or xe_pallas):
         raise ValueError(
             "SPTP_XE_POOL3D chains the row-group pools: no XE_AG_GROUPS / PA_XE_AG / "
@@ -427,6 +431,11 @@ def build_forward(c: PFConfig, axis: str = "model"):
                 raise ValueError(
                     f"SPTP_PA_A2A: {T} rows do not split into 128-row groups"
                 )
+    # default on where it applies: two or more pool row groups and the XLA xe AG
+    if xe_pool3d_env is None:
+        xe_pool3d = (
+            pa_a2a and pa_ng >= 2 and not (xe_groups or pa_xag or xe_n or xe_pallas)
+        )
     if xe_pool3d and pa_ng < 2:
         raise ValueError("SPTP_XE_POOL3D chains row-group pools: rows / tp > 512")
     if pa_a2a and Ts % 128:
