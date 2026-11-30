@@ -14,6 +14,7 @@ def install_runtime_patches() -> None:
         minimax_h3,
         minimax_h3_qk_norm_rope,
         minimax_h3_ulysses_overlap,
+        noise,
         qwen_image21,
         rope,
     )
@@ -27,6 +28,7 @@ def install_runtime_patches() -> None:
     torch.set_float32_matmul_precision("highest")
     rope.install()
     minimax_h3.install()
+    noise.install()
     minimax_h3_qk_norm_rope.install()
     minimax_h3_ulysses_overlap.install()
     qwen_image21.install()
