@@ -217,6 +217,7 @@ def _build_rpad_scope_plan(
         shared_group_size=shared_group_size,
         has_shared_prefix=has_shared_prefix,
         allow_large_b=allow_large_b,
+        world_size=world_size,
     )
     if not is_ok:
         raise ValueError(
@@ -2219,37 +2220,25 @@ def _k2_chip_sharded_3scope_kernel(
 
             pl.run_scoped(_run_b3_split34, *scope2_shapes[:2])
         else:
-            def _run_b3_scope3(*rpad_refs) -> None:
-                (
-                    rpad_q_vmem,
-                    _,
-                    rpad_gate_vmem,
-                    bkv_vmem_ref,
-                    state_vmem_ref,
-                    o_vmem_ref,
-                    kv_write_vmem_ref,
-                    init_sv_vmem_ref,
-                ) = _unpack_rpad_scope_refs(
-                    iter(rpad_refs),
-                    rpa_skip_kv_write=True,
-                    rpa_kv_pack_dense2=rpa_kv_pack_dense2,
-                    rpa_kv_pack_bd4=rpa_kv_pack_bd4,
-                    rpa_cfg=rpa_cfg,
-                    rpa_use_grp_vec=rpa_grp_vec,
-                    has_short_full=(rpa_short_cfg is not None),
-                )
-                # Wave-27 (w43): on TP=8 3-scope (r_pair>=64) with short_cfg (@pl.when(is_short)),
-                # running _start_bkv inside _tp8_parallel_xy_ag (during_ici_early=True) silently
-                # corrupts RPAd output (gated maxd=1.39); route only short_cfg layers to
-                # after_qkv_epi_fn (0.0 bit-exact) while keeping SWA/non-short layers in ICI.
+            # Wave-30 (w46): hold only (rpad_q, rpad_gate, bkv) across _run_b2_inner and defer
+            # (state_vmem, o_vmem, init_sv_vmem) into sibling _run_rpad_inner after B2 VMEM is
+            # released (-5.1 MiB on TP=8 B=256, -2.55 MiB on TP=16 B=256). On TP=8 3-scope
+            # (r_pair>=32), routing _start_bkv to after_qkv_fn avoids _tp8_parallel_xy_ag
+            # during_ici_early=True @pl.when hazards while overlapping bkv prefetch with Gate
+            # (unlocking unsplit TP=8 B=256 D2 SWA s4_g4: -11.4..-12.0 us/pair, 0-ULP).
+            has_init_sv_lay = bool(
+                getattr(rpa_cfg, "hoist_new_kv", False)
+                or rpa_grp_vec
+                or (rpa_short_cfg is not None)
+            )
+
+            def _run_b3_scope3(*shared_bkv_refs) -> None:
+                rpad_q_vmem, rpad_gate_vmem, bkv_vmem_ref = shared_bkv_refs
                 use_bkv_in_ici = (
                     (world_size != 16 or rpa_cfg.num_slots <= 4)
-                    and not (world_size == 8 and r_pair >= 32 and rpa_short_cfg is not None)
+                    and not (world_size == 8 and r_pair >= 32)
                 )
 
-                # Wave-29 (w45): nest step_b3_scope3_shapes (up to 25.4 MiB of B2 scratch/weights)
-                # inside _run_b2_inner so all B2 VMEM is released before RPAd executes while still
-                # overlapping bkv DMA prestart inside B2's ICI AG.
                 def _run_b2_inner(*b2_refs):
                     pre_holder = []
 
@@ -2271,7 +2260,7 @@ def _k2_chip_sharded_3scope_kernel(
                                 kv_pack_bd4=rpa_kv_pack_bd4,
                                 interpret_mode=interpret_mode,
                                 b_tokens=rows,
-                                init_sv_vmem_ref=init_sv_vmem_ref,
+                                init_sv_vmem_ref=(bkv_vmem_ref if has_init_sv_lay else None),
                                 use_grp_vec=rpa_grp_vec,
                                 short_cfg=rpa_short_cfg,
                                 short_cap_tokens=rpa_short_cap,
@@ -2291,18 +2280,26 @@ def _k2_chip_sharded_3scope_kernel(
                     return pre_holder[0]
 
                 pre_state = pl.run_scoped(_run_b2_inner, *step_b3_scope3_shapes)
-                _finish_rpad_and_prestarts(
-                    rpad_q_vmem,
-                    rpad_gate_vmem,
-                    bkv_vmem_ref,
-                    state_vmem_ref,
-                    o_vmem_ref,
-                    kv_write_vmem_ref,
-                    init_sv_vmem_ref,
-                    pre_state,
-                )
 
-            pl.run_scoped(_run_b3_scope3, *scope2_shapes)
+                def _run_rpad_inner(*rpad_tail_refs) -> None:
+                    r_it = iter(rpad_tail_refs)
+                    state_vmem_ref = next(r_it)
+                    o_vmem_ref = next(r_it)
+                    init_sv_vmem_ref = next(r_it) if has_init_sv_lay else None
+                    _finish_rpad_and_prestarts(
+                        rpad_q_vmem,
+                        rpad_gate_vmem,
+                        bkv_vmem_ref,
+                        state_vmem_ref,
+                        o_vmem_ref,
+                        None,
+                        init_sv_vmem_ref,
+                        pre_state,
+                    )
+
+                pl.run_scoped(_run_rpad_inner, *scope2_shapes[3:])
+
+            pl.run_scoped(_run_b3_scope3, *scope2_shapes[:3])
 
     use_pre_wo_a = bool(prestart_wo_a and (wo_buf_outer is not None) and (not interpret_mode))
     pltpu.make_async_copy(lay_a["vecs_hbm"], vecs_vmem, s_out_sem.at[0]).start()
@@ -2659,11 +2656,6 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     ]
     use_3scope = bool(st["use_3scope"])
     if use_3scope:
-        from sglang_tpu.attention.pallas.rpa_v3_decode_fast import align_to
-
-        q_heads = 16 if world_size == 8 else 8
-        b_pad32 = align_to(rows, 32)
-
         def _need_b3_split(plan_d, phys_rows: int, kv_dtype) -> bool:
             if kv_pack_bd4:
                 return False
@@ -2674,17 +2666,12 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
                 * phys_rows
                 * (4 * 128 * jnp.dtype(kv_dtype).itemsize)
             )
-            init_b = (
-                (2 * b_pad32 * q_heads * 128 * 4)
-                if (cfg_p.hoist_new_kv or plan_d["grp_vec"] or (plan_d["short_cfg"] is not None))
-                else 0
-            )
-            # Wave-29 (w45): nested _run_b2_inner frees B2 VMEM before RPAd, unlocking unsplit
-            # (use_bkv_in_ici=True, during_in_ici_early=True) up to 18 MiB on TP=16 (512B Full 14M
-            # & SWA 17M: -3.87/-8.89 us/pair, 0-ULP); TP=8 keeps 10 MiB to stay off _tp8_parallel_xy_ag
-            # during_ici_early=True @pl.when hazards on SWA.
-            limit_b = (18 if world_size == 16 else 10) * 1024**2
-            return (bkv_b + init_b) > limit_b
+            # Wave-30 (w46): deferring state+o+init_sv into sibling _run_rpad_inner removes
+            # init_sv (4 MiB TP=8, 2 MiB TP=16) from _run_b2_inner peak VMEM, raising unsplit
+            # bkv headroom to 20 MiB on TP=16 (512B SWA s4_g4 20M: -2.18 us/pair, 0-ULP) and
+            # 12 MiB on TP=8 (D2 SWA s4_g4 10M via after_qkv_fn: -11.4..-12.0 us/pair, 0-ULP).
+            limit_b = (20 if world_size == 16 else 12) * 1024**2
+            return bkv_b > limit_b
 
         split_b2_rpad_a = _need_b3_split(plan_a, phys_a, kv_flat_a.dtype)
         split_b2_rpad_b = _need_b3_split(plan_b, phys_b, kv_flat_b.dtype)
