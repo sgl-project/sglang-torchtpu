@@ -16,7 +16,11 @@ How: pass-through unless SGLANG_DP_ATTN_WORK_CAP > 0 (cap) or
     decoded in the last step that tells.
   * AROUND SchedulePolicy.shortest_prefill_chunk_limit, the per-pass limit of
     the resumed chunked request (core assigns it to chunked_req_limit before
-    adding it first), lowers that limit to the cap.
+    adding it first), lowers that limit to the cap. With
+    SGLANG_TPU_SPF_HOLDBACK_FIX=1 core's shortest-prefill-first hold-back
+    inside that limit backs off from a request it kept reserving for without
+    admitting it (sglang_tpu/spf_holdback.py; other policies and priority
+    scheduling keep core's hold-back).
   * AROUND PrefillAdder.add_one_req lowers chunk_tokens_cap to the cap (core
     ends the pass after a capped request is cut), or refuses a request that
     gets no cut unit (page and truncation alignment) of room after the pass's
@@ -24,6 +28,10 @@ How: pass-through unless SGLANG_DP_ATTN_WORK_CAP > 0 (cap) or
     it may end at; ignore_eos requests without a radix cache (core's
     add_one_req_ignore_eos takes no chunk_tokens_cap) get the cap as a lowered
     chunk budget.
+  * AROUND PrefillAdder.add_chunked_req records, with
+    SGLANG_TPU_SPF_HOLDBACK_FIX=1, the chunk core would give the resumed
+    request without a hold-back, before it runs (read only), so a hold-back
+    the memory made moot is not charged.
   * AROUND Scheduler.init_schedule_policy builds the policy as
     shortest-prefill-first when SGLANG_PREFILL_SPF=1 and the configured policy
     is fcfs, and refuses the cap together with the hierarchical (host) cache
@@ -40,6 +48,7 @@ import math
 from contextlib import contextmanager
 
 from sglang.srt.plugins.hook_registry import HookType
+from sglang_tpu import spf_holdback
 from sglang_tpu.attn_work_cap import (
     batch_shows_decode,
     capped_chunk_tokens,
@@ -120,7 +129,21 @@ def cap_prefill_pass(original, scheduler, *args, **kwargs):
 def cap_resumed_chunk(
     original, policy, chunked_req, waiting_queue, budget, page_size, **kwargs
 ):
-    limit = original(policy, chunked_req, waiting_queue, budget, page_size, **kwargs)
+    if spf_holdback.enabled() and not spf_holdback.bypassed(policy):
+        limit = spf_holdback.chunk_limit(
+            original,
+            policy,
+            chunked_req,
+            waiting_queue,
+            budget,
+            page_size,
+            cap=_Pass.cap,
+            **kwargs,
+        )
+    else:
+        limit = original(
+            policy, chunked_req, waiting_queue, budget, page_size, **kwargs
+        )
     if not _Pass.cap:
         return limit
     # The resumed request is the pass's first prefill: at least one page.
@@ -230,6 +253,12 @@ def check_cap_config(scheduler) -> None:
         )
 
 
+def observe_resumed_chunk(original, adder, req, *args, **kwargs):
+    if spf_holdback.enabled():
+        spf_holdback.observe_chunk_memory(adder, req)
+    return original(adder, req, *args, **kwargs)
+
+
 def shortest_prefill_first(original, scheduler, *args, **kwargs):
     from sglang_tpu.envs import envs
 
@@ -258,5 +287,10 @@ def hook_specs() -> list[tuple]:
             HookType.AROUND,
         ),
         (f"{policy}.PrefillAdder.add_one_req", cap_new_request, HookType.AROUND),
+        (
+            f"{policy}.PrefillAdder.add_chunked_req",
+            observe_resumed_chunk,
+            HookType.AROUND,
+        ),
         (f"{scheduler}.init_schedule_policy", shortest_prefill_first, HookType.AROUND),
     ]

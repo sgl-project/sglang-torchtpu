@@ -1071,6 +1071,17 @@ class TpuEnvs:
     # Turn --schedule-policy fcfs into shortest-prefill-first (fewest uncached
     # prompt tokens first, ties by arrival). Other policies are left alone.
     SGLANG_PREFILL_SPF = EnvBool(False)
+    # Keep core's shortest-prefill-first hold-back of a resumed chunked request
+    # but leave out a waiting request whose hold was wasted (the chunk ran
+    # shortened, the request was not admitted) MAX_IDLE_PASSES passes in a
+    # row, and hold nothing after 2 x MAX_IDLE_PASSES wasted passes in a row,
+    # each for 16 productive passes doubling per repeat up to 256
+    # (spf_holdback.py). Off: core's hold-back. MAX_IDLE_PASSES 4 bounds the
+    # waste at about 4 x 0.4 s on an idle DP rank per window while a request
+    # refused for a passing reason (memory, a load-back) still gets retries;
+    # 0 turns the fix off.
+    SGLANG_TPU_SPF_HOLDBACK_FIX = EnvBool(False)
+    SGLANG_TPU_SPF_HOLDBACK_MAX_IDLE_PASSES = EnvInt(4)
 
     @classmethod
     def names(cls) -> list[str]:
