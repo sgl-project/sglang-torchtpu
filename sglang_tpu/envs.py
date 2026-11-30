@@ -275,6 +275,10 @@ class TpuEnvs:
     # least recently used out first (0: off). A session's next turn encodes
     # only its new messages.
     SGLANG_TPU_KIMI_TOKENIZER_SEGMENT_CACHE_TOKENS = EnvInt(0)
+    # With that cache: each cached segment keeps its ids as an int64 array too,
+    # and a chat's ids come out with the concatenation, which the tokenizer
+    # manager sends instead of converting the prompt's id list to an array.
+    SGLANG_TPU_KIMI_TOKENIZER_IDS_ARRAY = EnvBool(False)
     # Per-request host stage timestamps (sglang_tpu/stage_timer.py): TP0 logs
     # one "K3 stage ns" line per request at its first prefill window, with the
     # wall-clock ns at which the HTTP body arrived, the request was parsed,
