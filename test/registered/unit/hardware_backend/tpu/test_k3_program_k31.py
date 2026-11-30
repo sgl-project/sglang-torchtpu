@@ -7495,6 +7495,8 @@ class TestSeededWindowMath(CustomTestCase):
             (False, 8, 8, False),
             (True, 16, 8, False),  # two requests
             (True, 8, 1, False),  # eight one-row requests
+            (True, 1, 1, False),  # a plain one-row step (its slot holds 8)
+            (True, 4, 4, False),  # a 4-row verify
         ):
             config = kc.KernelConfig(dsa_centres_slot_slice=knob)
             with mock.patch.object(kc, "active", return_value=config):

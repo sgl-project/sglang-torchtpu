@@ -469,15 +469,21 @@ def scatter_centres(centres, slots, sequence_rows, new):
     )
 
 
+CENTRE_ROWS = 8  # rows of a slot's centres (DecodeOps.VERIFY_ROWS)
+
+
 def centres_slot_slice(batch: int, sequence_rows: int) -> bool:
-    """``KernelConfig.dsa_centres_slot_slice`` applies: a one-request step (a
-    verify's rows share their slot). Its centres travel row-major: row ``b``'s
-    MLA layer ``m`` at ``b L + m``, as the slot array keeps them."""
+    """``KernelConfig.dsa_centres_slot_slice`` applies: a one-request step of
+    a slot's ``CENTRE_ROWS`` rows (a verify's rows share their slot; plain
+    one-row steps keep the per-row gather). Its centres travel row-major: row
+    ``b``'s MLA layer ``m`` at ``b L + m``, as the slot array keeps them."""
     from sglang_tpu.k3_programs.kimi_k3.config import active
 
     config = active()
     return bool(
-        config is not None and config.dsa_centres_slot_slice and sequence_rows == batch
+        config is not None
+        and config.dsa_centres_slot_slice
+        and sequence_rows == batch == CENTRE_ROWS
     )
 
 
