@@ -1776,6 +1776,9 @@ class TpuDcpSplitMLATokenToKVPool(TpuSplitMLATokenToKVPool):
     The latent buffers hold this rank's page stripe; the index-key buffers are
     replicated over the DCP group and span the allocator's whole slot space,
     ``attn_dcp_size`` pages per latent page (attention_pallas_mla_sparse_dcp).
+    With SGLANG_TPU_DCP_SHARDED_INDEX the index keys are striped like the
+    latents instead (dsa_index_dcp): one index page per latent page, and a
+    token's index bytes are counted once, not ``attn_dcp_size`` times.
     Page copies (P/D, host tier) address every buffer by one page id, so they
     are refused under DCP (tpu_platform._validate_decode_context_parallel).
     """
@@ -1784,6 +1787,8 @@ class TpuDcpSplitMLATokenToKVPool(TpuSplitMLATokenToKVPool):
     def index_dcp_size(cls) -> int:
         from sglang.srt.runtime_context import get_parallel
 
+        if tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.get():
+            return 1
         return get_parallel().attn_dcp_size
 
 

@@ -38,7 +38,21 @@ from sglang_tpu.attention_pallas_mla_sparse_dcp import (
     build_sparse_mla_dcp_op,
     index_page_indices,
 )
-from sglang_tpu.attention_pallas_rpa_dcp import cp_lse_ag_out_rs, gather_heads
+from sglang_tpu.attention_pallas_rpa_dcp import (
+    _all_reduce_gather,
+    cp_lse_ag_out_rs,
+    gather_heads,
+)
+from sglang_tpu.dsa_index_dcp import (
+    DcpIndexRows,
+    assemble_dense_index_cache,
+    build_dsa_index_key_store_gather_dcp_op,
+    build_dsa_index_topk_dcp_op,
+    build_dsa_topk_merge_dcp_op,
+    build_dsa_topk_threshold_merge_dcp_op,
+    dcp_verify_rows,
+    dense_index_page_indices,
+)
 from sglang_tpu.dsa_indexer_tpu import (
     build_dsa_index_topk_op,
     build_dsa_index_topk_split_op,
@@ -68,6 +82,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _PALLAS_SPARSE_MLA_OPS = {}
+
+# The threshold merge of the sharded DCP index (SGLANG_TPU_DCP_TOPK_THRESHOLD_
+# MERGE) sums rows x dcp x topk keys per search step; decode and verify
+# batches stay far below this, and larger ones keep the gathering merge.
+_DCP_THRESHOLD_MERGE_MAX_ROWS = 1024
+# sparsecore_topk.BITS_NEG_INF (f32 -inf as int32 bits), not imported so the
+# backend does not load the SparseCore kernels at import.
+_BITS_NEG_INF = -8388608
 
 
 def topk_row_width(hf_config) -> int:
@@ -294,7 +316,10 @@ def _index_kv_lens(backend, forward_batch: ForwardBatch) -> torch.Tensor:
 
 
 def _index_page_indices(backend) -> torch.Tensor:
-    if backend._dcp > 1:
+    # Sharded DCP index keys (SGLANG_TPU_DCP_SHARDED_INDEX) share the latents'
+    # stripe table; the replicated ones span the allocator's whole slot space.
+    # getattr: tests drive these methods on stand-in backends.
+    if backend._dcp > 1 and not getattr(backend, "_dcp_sharded_index", False):
         return backend.forward_metadata.dcp_index_page_indices
     return backend.forward_metadata.page_indices
 
@@ -340,6 +365,20 @@ def _assemble_split_rows(
     return (buf - 1).reshape(world * local_rows.shape[0], local_rows.shape[1])
 
 
+def _topk_rows_leave_layer(forward_batch: ForwardBatch) -> bool:
+    """Whether this forward's top-k rows are read outside the layer: MTP top-k
+    sharing (IndexTopKShareState publishes them) or the indexer top-k
+    capturer. A layer must then return every row of the whole top-k."""
+    from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
+
+    spec_info = getattr(forward_batch, "spec_info", None)
+    return (
+        getattr(forward_batch, "reuse_dsa_topk_indices", False)
+        or getattr(spec_info, "dsa_seed_topk_capture", None) is not None
+        or get_global_indexer_capturer() is not None
+    )
+
+
 def _split_pool(pool):
     """The TPU split MLA pool behind a hybrid linear-attention model's pool."""
     from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
@@ -352,6 +391,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
 
     # Set by _build_kernel_op under the q-block opt-in.
     _prefill_op = None
+    # Set by _init_dcp_sharded_index under SGLANG_TPU_DCP_SHARDED_INDEX.
+    _dcp_sharded_index = False
     runs_own_dcp_forward = True
 
     def __init__(
@@ -389,6 +430,39 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._prefill_op = None
         self._dcp_op = build_sparse_mla_dcp_op(
             dcp_size=self._dcp, zero_rope=self._zero_rope
+        )
+        if tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.get():
+            self._init_dcp_sharded_index()
+
+    def _init_dcp_sharded_index(self) -> None:
+        """SGLANG_TPU_DCP_SHARDED_INDEX: the index keys are page-striped like
+        the latents (dsa_index_dcp). The platform refuses the pooled indexer at
+        startup; these checks keep a backend built another way from scoring a
+        cache laid out differently."""
+        if self._kpool > 1:
+            raise RuntimeError(
+                "SGLANG_TPU_DCP_SHARDED_INDEX supports plain DSA only, not the "
+                f"pooled indexer (index_kpool={self._kpool})."
+            )
+        pool = _split_pool(self.token_to_kv_pool)
+        if getattr(pool, "index_dcp", 1) != 1:
+            raise RuntimeError(
+                "SGLANG_TPU_DCP_SHARDED_INDEX is on, but the KV pool replicates "
+                f"the index keys over {pool.index_dcp} DCP ranks."
+            )
+        self._dcp_sharded_index = True
+        # Rank r holds the r-th page_size run of every widened page, as the
+        # latent stripe does (sparse_mla_attention_dcp).
+        interleave = self.page_size
+        self._index_topk_dcp_op = build_dsa_index_topk_dcp_op(self._dcp, interleave)
+        self._index_key_store_gather_op = build_dsa_index_key_store_gather_dcp_op(
+            self._dcp, interleave
+        )
+        self._topk_merge_dcp_op = build_dsa_topk_merge_dcp_op()
+        self._topk_threshold_merge_dcp_op = (
+            build_dsa_topk_threshold_merge_dcp_op()
+            if tpu_envs.SGLANG_TPU_DCP_TOPK_THRESHOLD_MERGE.get()
+            else None
         )
 
     def _init_attention_token_split(self) -> None:
@@ -444,6 +518,11 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
 
     def _rebind_dcp_metadata(self) -> None:
         """Build the replicated indexer's page table under DCP."""
+        # getattr: tests drive these methods on stand-in backends.
+        if getattr(self, "_dcp_sharded_index", False):
+            # The sharded index keys share the latents' stripe: the indexer
+            # reads page_indices with the global lengths (_index_page_indices).
+            return
         metadata = self.forward_metadata
         metadata.dcp_index_page_indices = index_page_indices(
             metadata.page_indices,
@@ -548,16 +627,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             return 0
         if not forward_batch.forward_mode.is_extend_without_speculative():
             return 0
-        # Rows that leave the layer must be the whole batch's: MTP top-k sharing
-        # (IndexTopKShareState publishes them) and the indexer top-k capturer.
-        from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
-
-        spec_info = getattr(forward_batch, "spec_info", None)
-        if (
-            getattr(forward_batch, "reuse_dsa_topk_indices", False)
-            or getattr(spec_info, "dsa_seed_topk_capture", None) is not None
-            or get_global_indexer_capturer() is not None
-        ):
+        # Rows that leave the layer must be the whole batch's.
+        if _topk_rows_leave_layer(forward_batch):
             return 0
         rows = self._indexer_split_rows(forward_batch, num_tokens)
         if not rows or self._prefill_takes_qblock(num_tokens):
@@ -649,7 +720,18 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         rows under the attention token split. Each row lists the chosen key
         positions, counted from the start of the token's own sequence. The
         chosen positions come first and the rest of the row is ``-1``.
+        Under DCP with sharded index keys, see ``_index_topk_dcp``.
         """
+        # getattr: tests drive these methods on stand-in backends.
+        if getattr(self, "_dcp_sharded_index", False):
+            return self._index_topk_dcp(
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+                query=query,
+                key=key,
+                head_weights=head_weights,
+                weight_scale=weight_scale,
+            )
         metadata = self.forward_metadata
         num_tokens = query.shape[0]
         split_rows = self._indexer_split_rows(forward_batch, num_tokens)
@@ -693,6 +775,9 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         weight_scale: float,
         key_store: str,
         split_rows: int,
+        index_key_cache: Optional[torch.Tensor] = None,
+        page_indices: Optional[torch.Tensor] = None,
+        kv_lens: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """index_topk with the DSA indexer token split.
 
@@ -703,6 +788,10 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         token split, each rank attends its own slice and gets ``i32[split_rows,
         topk]`` back instead. The rank enters as a device tensor, so all ranks
         run one compiled program.
+
+        ``index_key_cache``, ``page_indices`` and ``kv_lens`` replace the
+        pool's cache and the forward's metadata (the gathered DCP prefill
+        scores an unsharded copy of the index keys).
         """
         from sglang.srt.layers.dp_attention import _rank_tensor
 
@@ -710,13 +799,15 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         num_tokens = query.shape[0]
         rank = _rank_tensor("attn_tp", query.device)
         row_start = (rank * split_rows).to(torch.int32).reshape(1)
+        if index_key_cache is None:
+            index_key_cache = self.token_to_kv_pool.get_index_key_cache(layer_id)
         local_rows = self._index_topk_split_op(
             query.contiguous(),
             key.contiguous(),
             head_weights.contiguous(),
-            self.token_to_kv_pool.get_index_key_cache(layer_id),
-            _index_kv_lens(self, forward_batch),
-            _index_page_indices(self),
+            index_key_cache,
+            _index_kv_lens(self, forward_batch) if kv_lens is None else kv_lens,
+            _index_page_indices(self) if page_indices is None else page_indices,
             metadata.cu_q_lens,
             metadata.distribution,
             row_start,
@@ -738,6 +829,214 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             # Padding rows of the last slices (all -1) are dropped.
             rows = rows[:num_tokens].contiguous()
         return rows
+
+    def _dcp_rank_input(self) -> torch.Tensor:
+        """i32[1] rank of this rank in its DCP group, as data of the forward
+        (see _forward_mla_dcp)."""
+        dcp_rank = getattr(self.forward_metadata, "dcp_rank", None)
+        if dcp_rank is None:
+            dcp_rank = self._dcp_rank_tensor
+        return dcp_rank
+
+    def _index_topk_dcp(
+        self,
+        *,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        head_weights: torch.Tensor,
+        weight_scale: float,
+    ) -> torch.Tensor:
+        """index_topk under DCP with sharded index keys (dsa_index_dcp).
+
+        Returns global positions, as the replicated indexer does, for
+        _forward_mla_dcp, which localizes them. Decode and target verify score
+        each rank's shard and merge the group's candidates; any other forward
+        (prefill) scores an unsharded copy of the batch's index keys. The
+        branch is a function of the forward mode alone, so every rank of the
+        group takes it and issues the same collectives.
+        """
+        mode = forward_batch.forward_mode
+        if mode.is_decode() or mode.is_target_verify():
+            return self._index_topk_dcp_shards(
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+                query=query,
+                key=key,
+                head_weights=head_weights,
+                weight_scale=weight_scale,
+            )
+        return self._index_topk_dcp_gathered(
+            forward_batch=forward_batch,
+            layer_id=layer_id,
+            query=query,
+            key=key,
+            head_weights=head_weights,
+            weight_scale=weight_scale,
+        )
+
+    def _dcp_index_rows(self, forward_batch: ForwardBatch) -> DcpIndexRows:
+        """The sequences dsa_index_topk_dcp scores for this forward: the
+        forward's own, or target verify's rows as one-token sequences
+        (dcp_verify_rows)."""
+        md = self.forward_metadata
+        if not forward_batch.forward_mode.is_target_verify():
+            return DcpIndexRows(
+                seq_lens=md.dcp_kv_lens_global,
+                page_indices=md.page_indices,
+                cu_q_lens=md.cu_q_lens,
+                distribution=md.distribution,
+                segments=md.segments,
+            )
+        assert forward_batch.spec_info is not None
+        return dcp_verify_rows(
+            global_lens=md.dcp_kv_lens_global,
+            page_indices=md.page_indices,
+            distribution=md.distribution,
+            width=forward_batch.spec_info.num_tokens_per_req,
+        )
+
+    def _dcp_threshold_merge(self, forward_batch: ForwardBatch, rows: int) -> bool:
+        """Whether this forward merges the sharded top-k by score threshold.
+
+        Static per trace (env, batch bucket, capture state), so every rank of
+        the group decides alike. Its rows are each rank's own winners, not the
+        whole top-k, so it is skipped when the rows leave the layer.
+        """
+        return (
+            self._topk_threshold_merge_dcp_op is not None
+            and rows <= _DCP_THRESHOLD_MERGE_MAX_ROWS
+            and not _topk_rows_leave_layer(forward_batch)
+        )
+
+    def _index_topk_dcp_shards(
+        self,
+        *,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        head_weights: torch.Tensor,
+        weight_scale: float,
+    ) -> torch.Tensor:
+        """Decode / verify: store the owned keys, score this rank's shard and
+        merge the group's candidates into the global top-k."""
+        rows = self._dcp_index_rows(forward_batch)
+        cp_rank = self._dcp_rank_input()
+        indices, scores = self._index_topk_dcp_op(
+            query.contiguous(),
+            key.contiguous(),
+            head_weights.contiguous(),
+            self.token_to_kv_pool.get_index_key_cache(layer_id),
+            rows.seq_lens,
+            rows.page_indices,
+            rows.cu_q_lens,
+            rows.distribution,
+            cp_rank,
+            weight_scale,
+            self._topk,
+            rows.segments,
+        )
+        # A rank that owns no key of a row returns it all -1; its scores go to
+        # -inf before they cross the group, so they never displace a winner.
+        scores = torch.where(indices >= 0, scores, _BITS_NEG_INF)
+        if self._dcp_threshold_merge(forward_batch, query.shape[0]):
+            # Only the scores cross the group; each rank keeps its own winners.
+            all_scores = _all_reduce_gather(
+                scores.unsqueeze(0), self._dcp_group, self._dcp, cp_rank, dim=0
+            )  # i32[dcp, num_tokens, topk]
+            return self._topk_threshold_merge_dcp_op(
+                all_scores, indices, scores, cp_rank, self._topk
+            )
+        # One gather for both: int32 sums of zero-padded blocks are exact.
+        candidates = _all_reduce_gather(
+            torch.stack([indices, scores]).unsqueeze(0),
+            self._dcp_group,
+            self._dcp,
+            cp_rank,
+            dim=0,
+        )  # i32[dcp, 2, num_tokens, topk]
+        return self._topk_merge_dcp_op(
+            candidates[:, 0].contiguous(), candidates[:, 1].contiguous(), self._topk
+        )
+
+    def _index_topk_dcp_gathered(
+        self,
+        *,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        head_weights: torch.Tensor,
+        weight_scale: float,
+    ) -> torch.Tensor:
+        """Prefill: store the owned keys, gather the group's index pages of
+        every page-table slot of the batch into an unsharded cache, and run the
+        unsharded indexer on it (rows equal to an unsharded server's).
+
+        The gather reads the whole stripe page table, ``bs * pages_per_seq``
+        widened pages: one static shape per prefill graph (no gather buckets
+        to compile), and the extent a cap bucket would read anyway. Slots
+        past a row's length hold whatever page the table names there; the
+        indexer reads only up to each row's length.
+        """
+        md = self.forward_metadata
+        num_seqs = md.cu_q_lens.shape[0] - 1
+        stripe = md.page_indices
+        global_lens = md.dcp_kv_lens_global
+        cp_rank = self._dcp_rank_input()
+        pages = self._index_key_store_gather_op(
+            key.contiguous(),
+            self.token_to_kv_pool.get_index_key_cache(layer_id),
+            global_lens,
+            stripe,
+            md.cu_q_lens,
+            md.distribution,
+            cp_rank,
+            stripe,
+        )
+        dense = assemble_dense_index_cache(pages, self._dcp_group, self._dcp, cp_rank)
+        dense_pages = dense_index_page_indices(
+            num_seqs=num_seqs,
+            pages_per_seq=stripe.shape[0] // num_seqs,
+            dcp=self._dcp,
+            device=stripe.device,
+        )
+        # Every attention-TP rank now holds the unsharded index keys, as
+        # without DCP, so the token split applies unchanged. The dense copy is
+        # discarded after the layer: the indexer's store into it only repeats
+        # the keys the gather brought.
+        split_rows = self._indexer_split_rows(forward_batch, query.shape[0])
+        if split_rows:
+            return self._index_topk_token_split(
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+                query=query,
+                key=key,
+                head_weights=head_weights,
+                weight_scale=weight_scale,
+                key_store="xla",
+                split_rows=split_rows,
+                index_key_cache=dense,
+                page_indices=dense_pages,
+                kv_lens=global_lens,
+            )
+        return self._index_topk_op(
+            query.contiguous(),
+            key.contiguous(),
+            head_weights.contiguous(),
+            dense,
+            global_lens,
+            dense_pages,
+            md.cu_q_lens,
+            md.distribution,
+            weight_scale,
+            self._topk,
+            md.decode_query_size,
+            md.segments,
+            "xla",
+        )
 
     def index_topk_kpool(
         self,
