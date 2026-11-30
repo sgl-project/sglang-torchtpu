@@ -171,6 +171,7 @@ def _pair_combine_scatter_kernel(
     w_scatter: bool = False,
     out_q8: int = 0,
     pipe: bool = False,
+    f32_rows: bool = False,
 ):
     """Pallas kernel: block sum + RMSNorm + top-k weight + VMEM scatter-add.
 
@@ -181,6 +182,8 @@ def _pair_combine_scatter_kernel(
     pipe: step s's scatter-add runs in straight-line code beside step s + 1's norm pass (two
     row buffers, three input slots), so its load / store chain fills the VALU-bound pass;
     same ops in the same order per accumulator row.
+    f32_rows (with pipe): no bf16 rounding of the block sum (y), the normed row (z) or the
+    weighted row; numerics change.
     """
     if w_scatter:
         ws_ref, x_hbm_ref, gain_ref, *refs = refs
@@ -308,11 +311,14 @@ def _pair_combine_scatter_kernel(
         # unconditional (no branch splitting the block): the last two refetch the last step,
         # waited after the loop
         _start_in((step + 2) % 3, jnp.minimum(step + 2, num_steps - 1))
-        y = acc.astype(x_buf_ref.dtype).astype(jnp.float32) * gain_ref[...][None]
+        if f32_rows:
+            y = acc * gain_ref[...][None]
+        else:
+            y = acc.astype(x_buf_ref.dtype).astype(jnp.float32) * gain_ref[...][None]
         sum_sq = jnp.sum(jnp.sum(y * y, axis=1), axis=-1, keepdims=True)
-        z = (y * jax.lax.rsqrt(sum_sq / hidden + eps)[:, :, None]).astype(
-            x_buf_ref.dtype
-        )
+        z = y * jax.lax.rsqrt(sum_sq / hidden + eps)[:, :, None]
+        if not f32_rows:
+            z = z.astype(x_buf_ref.dtype)
         rbuf[...] = z.astype(rbuf.dtype)
 
     def _scatter(step, rbuf):
@@ -320,11 +326,16 @@ def _pair_combine_scatter_kernel(
         for r in range(rb):
             t = tok_ref[base + r]
             row = rbuf[r].astype(jnp.float32) * ws_ref[base + r]
-            row = row.astype(rbuf.dtype).astype(jnp.float32)
+            if not f32_rows:
+                row = row.astype(rbuf.dtype).astype(jnp.float32)
             acc_ref[t] = acc_ref[t] + row
 
     if pipe:
-        bufs = (row_buf_ref.at[pl.ds(0, rb)], row_buf2_ref)
+        bufs = (
+            (row_buf2_ref.at[0], row_buf2_ref.at[1])
+            if f32_rows
+            else (row_buf_ref.at[pl.ds(0, rb)], row_buf2_ref)
+        )
         _main(0, bufs[0])
 
         def _pair(k, carry):
@@ -419,6 +430,11 @@ def pair_post_combine_scatter(
             "SGLANG_TPU_FUSED_RS_COMBINE_PIPE pairs steps of the w_scatter combine: "
             f"COMBINE_W_SCATTER=1 and an even step count >= 4, got {num_steps}"
         )
+    f32_rows = tpu_envs.SGLANG_TPU_FUSED_RS_COMBINE_F32.get()
+    if f32_rows and not pipe:
+        raise ValueError(
+            "SGLANG_TPU_FUSED_RS_COMBINE_F32 is a COMBINE_PIPE variant: set it"
+        )
     ns = 3 if pipe else 2
     if w_scatter:
         in_specs = [hbm, vmem]
@@ -460,6 +476,7 @@ def pair_post_combine_scatter(
             w_scatter=w_scatter,
             out_q8=out_q8,
             pipe=pipe,
+            f32_rows=f32_rows,
         ),
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -474,7 +491,13 @@ def pair_post_combine_scatter(
                 pltpu.SemaphoreType.DMA((ns,)),
                 pltpu.SemaphoreType.DMA((1,)),
                 *out_scratch,
-                *([pltpu.VMEM((rb, h1, h2), out_dtype)] if pipe else []),
+                *(
+                    [pltpu.VMEM((2, rb, h1, h2), jnp.float32)]
+                    if f32_rows
+                    else [pltpu.VMEM((rb, h1, h2), out_dtype)]
+                    if pipe
+                    else []
+                ),
             ],
         ),
         compiler_params=pltpu.CompilerParams(
@@ -484,7 +507,8 @@ def pair_post_combine_scatter(
         name=f"pair_post_combine_scatter-C_{chunk_size}-R_{rows}"
         + (f"-q8_{q8_blocks}" if q8_blocks else "")
         + (f"-oq{out_q8}" if out_q8 else "")
-        + ("-pipe" if pipe else ""),
+        + ("-pipe" if pipe else "")
+        + ("-f32" if f32_rows else ""),
     )(*args)
     if out_q8:
         return out[0].reshape(chunk_size, h1 * h2), out[1]
