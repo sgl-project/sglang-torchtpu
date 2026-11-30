@@ -64,6 +64,36 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_LOGGED_SC_GATHER: set = set()
+
+
+def _use_sc_gather(
+    routed_rows: int, num_experts: Optional[int] = None, topk: Optional[int] = None
+) -> int:
+    """SparseCore gather for the permute/unpermute at or above
+    SGLANG_TPU_FUSED_MOE_SC_GATHER_MIN_ROWS routed rows; logged once per bucket.
+    num_experts/topk (when given) tag the line so readers can tell models apart
+    (e.g. DSV4.1 target 384 experts top-6 vs DSpark drafter 128 top-3)."""
+    used = int(
+        tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.get()
+        and routed_rows >= tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER_MIN_ROWS.get()
+    )
+    key = (int(routed_rows), bool(used), num_experts, topk)
+    if key not in _LOGGED_SC_GATHER:
+        _LOGGED_SC_GATHER.add(key)
+        if num_experts is None:
+            logger.info(
+                "[moe] site=fused_moe_sc_gather routed_rows=%d used=%s", *key[:2]
+            )
+        else:
+            logger.info(
+                "[moe] site=fused_moe_sc_gather routed_rows=%d used=%s "
+                "experts=%d topk=%s",
+                *key,
+            )
+    return used
+
+
 # Singleton: one ``torch.library`` op for the whole process. The JaxCallable
 # beneath does its own per-(static_arg, input-shape) trace caching, so a
 # single op covers every (topk, activation, dtype, shape) combination the
@@ -1409,9 +1439,8 @@ def fused_moe_call(
     op = _build_fused_moe_op()
     # Routed rows for this (bucket-padded) call; static per compiled graph.
     routed_rows = int(hidden_states.shape[0]) * int(topk)
-    use_sc_gather = int(
-        tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.get()
-        and routed_rows >= tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER_MIN_ROWS.get()
+    use_sc_gather = _use_sc_gather(
+        routed_rows, int(global_num_experts or w1.shape[0]), int(topk)
     )
     expert_group_offset_int, expert_group_offset_tensor = _resolve_expert_group_offset(
         expert_group_offset,

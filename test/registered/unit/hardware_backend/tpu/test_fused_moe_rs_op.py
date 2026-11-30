@@ -413,5 +413,62 @@ class TestFusedMoeRsOp(CustomTestCase):
         torch.testing.assert_close(output, torch.tensor([[5]], dtype=torch.bfloat16))
 
 
+class TestFusedMoeScGatherChoice(CustomTestCase):
+    @unittest.skipUnless(
+        importlib.util.find_spec("torch_tpu"), "fused_moe_op imports TorchTPU"
+    )
+    def test_threshold_and_engagement_line(self):
+        """The readout greps this exact line to confirm which gather the drafter's
+        MoE took; >= at the threshold, and the master switch wins."""
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.moe.pallas import fused_moe_op
+
+        fused_moe_op._LOGGED_SC_GATHER.clear()
+        with self.assertLogs(fused_moe_op.__name__, level="INFO") as logs:
+            with tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.override(True):
+                with tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER_MIN_ROWS.override(0):
+                    self.assertEqual(fused_moe_op._use_sc_gather(144), 1)
+                with tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER_MIN_ROWS.override(1024):
+                    self.assertEqual(fused_moe_op._use_sc_gather(144), 0)
+                    self.assertEqual(fused_moe_op._use_sc_gather(144), 0)
+                    self.assertEqual(fused_moe_op._use_sc_gather(1024), 1)
+            with tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.override(False):
+                self.assertEqual(fused_moe_op._use_sc_gather(4096), 0)
+        lines = [m.split(":", 2)[2] for m in logs.output if "fused_moe_sc_gather" in m]
+        self.assertEqual(
+            lines,
+            [
+                "[moe] site=fused_moe_sc_gather routed_rows=144 used=True",
+                "[moe] site=fused_moe_sc_gather routed_rows=144 used=False",
+                "[moe] site=fused_moe_sc_gather routed_rows=1024 used=True",
+                "[moe] site=fused_moe_sc_gather routed_rows=4096 used=False",
+            ],
+        )
+
+    def test_engagement_line_tags_experts_and_topk(self):
+        """With the expert count and top-k the line tells target from drafter
+        (same routed_rows can come from either); each (rows, used, model) once."""
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.moe.pallas import fused_moe_op
+
+        fused_moe_op._LOGGED_SC_GATHER.clear()
+        with self.assertLogs(fused_moe_op.__name__, level="INFO") as logs:
+            with tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.override(True):
+                with tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER_MIN_ROWS.override(1024):
+                    self.assertEqual(fused_moe_op._use_sc_gather(960, 384, 6), 0)
+                    self.assertEqual(fused_moe_op._use_sc_gather(960, 128, 3), 0)
+                    self.assertEqual(fused_moe_op._use_sc_gather(960, 128, 3), 0)
+        lines = [m.split(":", 2)[2] for m in logs.output if "fused_moe_sc_gather" in m]
+        self.assertEqual(
+            lines,
+            [
+                "[moe] site=fused_moe_sc_gather routed_rows=960 used=False "
+                "experts=384 topk=6",
+                "[moe] site=fused_moe_sc_gather routed_rows=960 used=False "
+                "experts=128 topk=3",
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
