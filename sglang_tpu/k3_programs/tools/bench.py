@@ -123,6 +123,12 @@ def add_arguments(parser, profile: bool = False) -> None:
             default="",
             help="directory: rank 0 saves an xprof trace of each case",
         )
+        role.add_argument(
+            "--trace-ranks",
+            default="",
+            help="with --trace: the ranks that trace, comma separated (e.g. "
+            "0,10,20,30), each under rank<r>/; default: TRACE_RANKS, else rank 0",
+        )
         if profile:
             role.add_argument(
                 "--llo", default="", help="directory for the compiled LLO of every op"
@@ -142,10 +148,13 @@ def _prompt_tokens(rng, corpus, size):
 
 
 @contextmanager
-def _trace(directory: str, tag: str, last: bool):
+def _trace(directory: str, tag: str, last: bool, trace_ranks: str = ""):
     """Rank 0 saves an xprof trace of the last repeat under ``directory``
-    (``TRACE_RANKS``, e.g. ``0,8,16,24``: those ranks, under ``rank<r>/``)."""
-    ranks = [int(r) for r in os.environ.get("TRACE_RANKS", "0").split(",")]
+    (``trace_ranks`` -- ``--trace-ranks``, else ``TRACE_RANKS`` -- e.g.
+    ``0,8,16,24``: those ranks, under ``rank<r>/``)."""
+    ranks = [
+        int(r) for r in (trace_ranks or os.environ.get("TRACE_RANKS", "0")).split(",")
+    ]
     if not (directory and last and harness.rank() in ranks):
         yield
         return
@@ -296,7 +305,7 @@ def run_decode(args, records: harness.Records) -> None:
         bridge.materialize(decoder.step(rows_for(batch, context, False, tag)).tokens)
         times, outs = [], []
         for repeat in range(args.repeats):
-            with _trace(args.trace, tag, repeat == args.repeats - 1):
+            with _trace(args.trace, tag, repeat == args.repeats - 1, args.trace_ranks):
                 started = time.perf_counter()
                 for _ in range(args.steps):
                     outs.append(
@@ -456,7 +465,7 @@ def run_prefill(args, records: harness.Records) -> None:
                 )
                 for r in range(count)
             ]
-            with _trace(args.trace, tag, repeat == args.repeats):
+            with _trace(args.trace, tag, repeat == args.repeats, args.trace_ranks):
                 started = time.perf_counter()
                 bridge.materialize(prefiller.step(mk.StepInput(rows)).tokens)
                 elapsed = 1e3 * (time.perf_counter() - started)
