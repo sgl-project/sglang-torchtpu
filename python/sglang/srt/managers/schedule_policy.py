@@ -69,6 +69,7 @@ from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budg
 from sglang.srt.mem_cache.common import (
     _req_radix_key,
     match_kv_cache,
+    req_prefix_token_ids,
     touch_waiting_prefix,
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
@@ -171,7 +172,7 @@ def estimate_prefill_extend_tile_metrics(
 def matched_prefix_len(tree_cache: BasePrefixCache, req: Req) -> int:
     """Cached tokens admission would reuse for ``req`` (device and host hits,
     capped like ``num_matched_prefix_tokens``), without writing to ``req``."""
-    token_ids = req.origin_input_ids + req.output_ids
+    token_ids = req_prefix_token_ids(req)
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(key=_req_radix_key(tree_cache, req, token_ids))
     )
@@ -564,7 +565,7 @@ class SchedulePolicy:
         self.waiting_queue_radix_tree.reset()
 
         for r in waiting_queue:
-            prefix_ids = r.origin_input_ids + r.output_ids
+            prefix_ids = req_prefix_token_ids(r)
             extra_key = r.extra_key
             cache_salt = r.cache_salt
             match_result = match_kv_cache(r, self.tree_cache, prefix_ids)

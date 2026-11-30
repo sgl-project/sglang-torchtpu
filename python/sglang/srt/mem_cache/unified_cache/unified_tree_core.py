@@ -1079,7 +1079,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         key, _ = key.maybe_to_bigram_view(self.is_eagle)
         if len(key) == 0:
             return self._empty_match_result
-        key = key.page_aligned(self.page_size)
+        # The walk reads the key only through len / child_key_at / match_at,
+        # which honor RadixKey.limit; the view skips a whole-key copy per match.
+        key = (
+            key.page_aligned_view(self.page_size)
+            if envs.SGLANG_OPT_PREFIX_MATCH_NO_COPY.get()
+            else key.page_aligned(self.page_size)
+        )
         if len(key) == 0:
             return self._empty_match_result
 

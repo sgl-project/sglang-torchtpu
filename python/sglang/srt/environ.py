@@ -815,6 +815,11 @@ class Envs:
     # Unified-cache insert walk: track an offset into the key instead of slicing
     # the remaining key at every node (a copy each step, O(len(key) x nodes)).
     SGLANG_OPT_RADIX_INSERT_KEY_OFFSET = EnvBool(False)
+    # Prefix matching without whole-prompt copies: a request with no output yet
+    # reads origin_input_ids directly instead of origin_input_ids + output_ids,
+    # and the unified tree's match page-aligns the key as a view (every waiting
+    # request is re-matched each scheduling round).
+    SGLANG_OPT_PREFIX_MATCH_NO_COPY = EnvBool(False)
     # Hybrid-SWA unified cache: insert a mid-prefill chunk only if it reaches a
     # multiple of this many tokens (0: every chunk); each insert pins an SWA window.
     SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE = EnvInt(0)

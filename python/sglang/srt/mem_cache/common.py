@@ -135,6 +135,14 @@ def free_kv_row_segments(
         allocator.free_segments(swa_alive)
 
 
+def req_prefix_token_ids(req: Req) -> array[int]:
+    """origin_input_ids + output_ids, without the copy when there is no output
+    (SGLANG_OPT_PREFIX_MATCH_NO_COPY). The result is read, never mutated."""
+    if not req.output_ids and envs.SGLANG_OPT_PREFIX_MATCH_NO_COPY.get():
+        return req.origin_input_ids
+    return req.origin_input_ids + req.output_ids
+
+
 def _req_radix_key(
     tree_cache: BasePrefixCache,
     req: Req,
@@ -178,9 +186,7 @@ def storage_prefetch_end(
 
 
 def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
-    tree_cache.touch_prefix(
-        _req_radix_key(tree_cache, req, req.origin_input_ids + req.output_ids)
-    )
+    tree_cache.touch_prefix(_req_radix_key(tree_cache, req, req_prefix_token_ids(req)))
 
 
 def match_kv_cache(
@@ -197,7 +203,7 @@ def match_kv_cache(
     ``ignore_swa_kv_miss`` matches past SWA misses (PD decode, which receives
     the request's SWA window fresh from prefill)."""
     if token_ids is None:
-        token_ids = req.origin_input_ids + req.output_ids
+        token_ids = req_prefix_token_ids(req)
 
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(
