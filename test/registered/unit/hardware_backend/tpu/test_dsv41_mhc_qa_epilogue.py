@@ -122,6 +122,19 @@ class StashTest(unittest.TestCase):
         self.assertIs(got[1], kv)
         self.assertIsNone(qa_chain_op.take_precomputed(x))
 
+    def test_roped_flag_travels_with_the_entry(self):
+        x = torch.zeros(16, 8)
+        q, kv = torch.ones(16, 4), torch.ones(16, 2)
+        qa_chain_op.stash(x, q, kv, roped=True)
+        got = qa_chain_op.take_precomputed(x, with_rope=True)
+        self.assertEqual((got[0] is q, got[1] is kv, got[2]), (True, True, True))
+        qa_chain_op.stash(x, q, kv)
+        self.assertFalse(qa_chain_op.take_precomputed(x, with_rope=True)[2])
+
+    def test_kv_rope_inputs_off_by_default(self):
+        with tpu_envs.SGLANG_TPU_DSV41_QA_KV_ROPE.override(False):
+            self.assertIsNone(qa_chain_op._kv_rope_inputs(object()))
+
 
 class SchemaTest(unittest.TestCase):
     """torch.library must infer the op's schema (jax.Array read as Tensor); a
@@ -137,7 +150,22 @@ class SchemaTest(unittest.TestCase):
                 return typing.Tuple[tuple(conv(x) for x in typing.get_args(a))]
             return a
 
-        sig = inspect.signature(qa_chain_op._boundary_qa)
+        self._check(qa_chain_op._boundary_qa)
+
+    def test_boundary_qa_rope_schema(self):
+        self._check(qa_chain_op._boundary_qa_rope)
+
+    def _check(self, function):
+        import jax
+
+        def conv(a):
+            if a is jax.Array:
+                return torch.Tensor
+            if typing.get_origin(a) in (tuple, typing.Tuple):
+                return typing.Tuple[tuple(conv(x) for x in typing.get_args(a))]
+            return a
+
+        sig = inspect.signature(function)
         params = [
             inspect.Parameter(p.name, p.kind, annotation=conv(p.annotation))
             for p in sig.parameters.values()

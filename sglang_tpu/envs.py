@@ -485,6 +485,9 @@ class TpuEnvs:
     # chunk tail out) as whole 64-token page copies instead of per-row records in
     # every layer's SWA publish.
     SGLANG_TPU_DSV41_SWA_PAGE_MOVES = EnvBool(False)
+    # DeepSeek-V4.1 G-B-lite (SGLANG_TPU_DSV41_MHC_QA_EPILOGUE): apply the kv RoPE in
+    # the boundary's qa_chain epilogue instead of a separate RoPE call per layer.
+    SGLANG_TPU_DSV41_QA_KV_ROPE = EnvBool(False)
     # DSV4.1 spec device rows: one host-to-device copy per metadata build.
     SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD = EnvBool(False)
     # DSV4.1 spec device rows: build the verify SWA ring table on the device

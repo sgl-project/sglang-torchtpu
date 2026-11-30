@@ -8,7 +8,9 @@ first for single-tile row counts. It reuses #2411's packed mix-weight buffer
 and owner reference on the next norm (ops/mhc.py), runs the boundary kernel
 with the qa_chain epilogue (kernels/qa_chain.py), and stashes (q_lora, kv) for
 the next attention's ``prepare_mqa_qkv`` under the identity of the normed
-input it returns. kv RoPE stays the existing call there.
+input it returns. kv RoPE stays the existing call there, or with
+SGLANG_TPU_DSV41_QA_KV_ROPE runs in the epilogue on the forward's positions and
+the attention's RoPE table (the same f32 math over the bf16 normed kv).
 
 c4 XProf (6 rows/rank, padded to 16): -0.41 ms per verify; GSM8K-1319 0.919.
 
@@ -31,6 +33,7 @@ logger = logging.getLogger(__name__)
 # The kernel takes one token tile; the boundary kernel's largest is 128 rows.
 MAX_ROWS = 128
 _OP = None
+_ROPE_OP = None
 _OP_LOCK = Lock()
 _ENGAGEMENT_LOGGED: set = set()
 # id(normed attention input) -> (weakref to it, q_lora, kv): the boundary's
@@ -56,7 +59,7 @@ def _log_engagement(rows: int, used: bool, why: str = "") -> None:
         )
 
 
-def _boundary_qa(
+def _boundary_qa_body(
     y: jax.Array,
     residual: jax.Array,
     post: jax.Array,
@@ -76,8 +79,11 @@ def _boundary_qa(
     norm_eps: float,
     q_rank: int,
     qa_eps: float,
-) -> Tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """#2411's ``_shifted_jax`` plus the qa_chain epilogue, rows padded to 16."""
+    rope_positions=None,
+    rope_table=None,
+):
+    """#2411's ``_shifted_jax`` plus the qa_chain epilogue, rows padded to 16.
+    With ``rope_positions`` / ``rope_table`` the epilogue also RoPEs kv."""
     from sglang_tpu.models.deepseek_v41.kernels.mhc import shifted_post_pre_rms as mhc
     from sglang_tpu.models.deepseek_v41.kernels.qa_chain import qa_chain_epilogue
 
@@ -89,13 +95,20 @@ def _boundary_qa(
             jnp.pad(a, ((0, rows - t),) + ((0, 0),) * (a.ndim - 1))
             for a in (y, residual, post, comb, pre)
         )
+    cos_sin = None
+    if rope_table is not None:
+        from sglang_tpu.dsv4.rope import cos_sin_rows
+
+        # Padded rows take position 0's row; they are sliced off.
+        positions = jnp.pad(rope_positions.astype(jnp.int32), (0, rows - t))
+        cos_sin = cos_sin_rows(rope_table, positions).astype(jnp.float32)
     epilogue = qa_chain_epilogue(
         rows,
         qa_weight,
         qa_weight_scale,
         q_norm_weight,
         kv_norm_weight,
-        None,
+        cos_sin,
         q_rank=q_rank,
         eps=qa_eps,
     )
@@ -120,6 +133,51 @@ def _boundary_qa(
         epilogue=epilogue,
     )
     return tuple(o[:t] for o in outs)
+
+
+def _boundary_qa(
+    y: jax.Array,
+    residual: jax.Array,
+    post: jax.Array,
+    comb: jax.Array,
+    packed: jax.Array,
+    scale: jax.Array,
+    base: jax.Array,
+    pre: jax.Array,
+    norm_weight: jax.Array,
+    qa_weight: jax.Array,
+    qa_weight_scale: jax.Array,
+    q_norm_weight: jax.Array,
+    kv_norm_weight: jax.Array,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    norm_eps: float,
+    q_rank: int,
+    qa_eps: float,
+) -> Tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """#2411's ``_shifted_jax`` plus the qa_chain epilogue (kv without RoPE)."""
+    return _boundary_qa_body(
+        y,
+        residual,
+        post,
+        comb,
+        packed,
+        scale,
+        base,
+        pre,
+        norm_weight,
+        qa_weight,
+        qa_weight_scale,
+        q_norm_weight,
+        kv_norm_weight,
+        rms_eps,
+        hc_eps,
+        sinkhorn_iters,
+        norm_eps,
+        q_rank,
+        qa_eps,
+    )
 
 
 def _boundary_qa_fake(
@@ -150,6 +208,89 @@ def _boundary_qa_fake(
     )
 
 
+def _boundary_qa_rope(
+    y: jax.Array,
+    residual: jax.Array,
+    post: jax.Array,
+    comb: jax.Array,
+    packed: jax.Array,
+    scale: jax.Array,
+    base: jax.Array,
+    pre: jax.Array,
+    norm_weight: jax.Array,
+    qa_weight: jax.Array,
+    qa_weight_scale: jax.Array,
+    q_norm_weight: jax.Array,
+    kv_norm_weight: jax.Array,
+    rope_positions: jax.Array,
+    rope_table: jax.Array,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    norm_eps: float,
+    q_rank: int,
+    qa_eps: float,
+) -> Tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``_boundary_qa`` whose epilogue also RoPEs kv (SGLANG_TPU_DSV41_QA_KV_ROPE)."""
+    return _boundary_qa_body(
+        y,
+        residual,
+        post,
+        comb,
+        packed,
+        scale,
+        base,
+        pre,
+        norm_weight,
+        qa_weight,
+        qa_weight_scale,
+        q_norm_weight,
+        kv_norm_weight,
+        rms_eps,
+        hc_eps,
+        sinkhorn_iters,
+        norm_eps,
+        q_rank,
+        qa_eps,
+        rope_positions=rope_positions,
+        rope_table=rope_table,
+    )
+
+
+def _rope_op():
+    global _ROPE_OP
+    if _ROPE_OP is None:
+        from sglang_tpu.pallas_jax_op import cpu_export_jax_op
+
+        with _OP_LOCK:
+            if _ROPE_OP is None:
+                op = cpu_export_jax_op(
+                    "sglang_tpu_pallas::dsv41_mhc_boundary_qa_rope", _boundary_qa_rope
+                )
+                op.register_fake(_boundary_qa_fake)
+                _ROPE_OP = op
+    return _ROPE_OP
+
+
+def _kv_rope_inputs(attn):
+    """(positions, RoPE table) for the epilogue's kv RoPE, or None: flag off, or
+    no forward metadata (the attention then RoPEs kv itself)."""
+    if not tpu_envs.SGLANG_TPU_DSV41_QA_KV_ROPE.get():
+        return None
+    from sglang.srt.model_executor.forward_context import get_forward_context
+    from sglang_tpu.models.deepseek_v41.attention_backend import rope_table
+
+    try:
+        metadata = get_forward_context().attn_backend.forward_metadata
+    except Exception:
+        return None
+    positions = getattr(metadata, "positions", None)
+    freqs = getattr(attn, "freqs_cis", None)
+    if positions is None or freqs is None:
+        return None
+    return positions.to(torch.int32), rope_table(freqs)
+
+
 def _op():
     global _OP
     if _OP is None:
@@ -169,6 +310,8 @@ def register_boundary_qa_op() -> None:
     """Register the op before the model is traced (flag on only)."""
     if tpu_envs.SGLANG_TPU_DSV41_MHC_QA_EPILOGUE.get():
         _op()
+        if tpu_envs.SGLANG_TPU_DSV41_QA_KV_ROPE.get():
+            _rope_op()
 
 
 def _next_attention(next_boundary):
@@ -244,7 +387,11 @@ def try_boundary_qa(hc, y, residual, coefficients, next_boundary):
     from sglang.srt.models.deepseek_v4_mhc import HcNormed, HcState
 
     pre, post, comb = coefficients
-    updated, next_post, next_comb, normalized, next_pre, q_lora, kv = _op()(
+    rope = _kv_rope_inputs(attn)
+    if rope is not None and rope[0].shape[0] != rows:
+        rope = None
+    op, rope_args = (_op(), ()) if rope is None else (_rope_op(), rope)
+    updated, next_post, next_comb, normalized, next_pre, q_lora, kv = op(
         y,
         residual.flatten(1),
         post,
@@ -258,6 +405,7 @@ def try_boundary_qa(hc, y, residual, coefficients, next_boundary):
         attn.wqkv_a.weight_scale,
         attn.q_norm.weight,
         attn.kv_norm.weight,
+        *rope_args,
         next_hc.cfg.rms_eps,
         next_hc.cfg.eps,
         next_hc.cfg.sinkhorn_iters,
@@ -265,8 +413,8 @@ def try_boundary_qa(hc, y, residual, coefficients, next_boundary):
         int(attn.q_lora_rank),
         float(attn.eps),
     )
-    _log_engagement(rows, True)
-    stash(normalized, q_lora, kv)
+    _log_engagement(rows, True, "kv_rope" if rope is not None else "")
+    stash(normalized, q_lora, kv, roped=rope is not None)
     return HcState(
         updated.view_as(residual),
         pre,
@@ -275,17 +423,22 @@ def try_boundary_qa(hc, y, residual, coefficients, next_boundary):
     )
 
 
-def stash(normalized: torch.Tensor, q_lora: torch.Tensor, kv: torch.Tensor) -> None:
+def stash(
+    normalized: torch.Tensor,
+    q_lora: torch.Tensor,
+    kv: torch.Tensor,
+    roped: bool = False,
+) -> None:
     # An entry nobody took (the attention sliced its input) dies with its input.
     for key in [k for k, v in _PRECOMPUTED.items() if v[0]() is None]:
         del _PRECOMPUTED[key]
-    _PRECOMPUTED[id(normalized)] = (weakref.ref(normalized), q_lora, kv)
+    _PRECOMPUTED[id(normalized)] = (weakref.ref(normalized), q_lora, kv, roped)
 
 
-def take_precomputed(x: torch.Tensor):
-    """The boundary's (normed q_lora, normed kv without RoPE) for this exact
-    input, or None."""
+def take_precomputed(x: torch.Tensor, with_rope: bool = False):
+    """The boundary's (normed q_lora, normed kv) for this exact input, or None;
+    with ``with_rope`` also whether kv is already RoPE'd (QA_KV_ROPE)."""
     entry = _PRECOMPUTED.pop(id(x), None)
     if entry is None or entry[0]() is not x:
         return None
-    return entry[1], entry[2]
+    return (entry[1], entry[2], entry[3]) if with_rope else (entry[1], entry[2])

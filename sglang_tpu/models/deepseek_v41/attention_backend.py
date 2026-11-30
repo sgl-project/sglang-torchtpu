@@ -2055,9 +2055,10 @@ class DSV41TPUAttnBackend(AttentionBackend):
         # A module reference, never a tensor: safe to keep across traces.
         self.rope_owners.setdefault(layer.layer_id, layer)
         # G-B-lite: the mHC boundary already ran this layer's wqkv_a and norms.
-        precomputed = take_precomputed(x_linear)
+        precomputed = take_precomputed(x_linear, with_rope=True)
+        kv_roped = False
         if precomputed is not None:
-            q_lora, kv = precomputed
+            q_lora, kv, kv_roped = precomputed
         else:
             q_lora = layer.q_norm(q_lora)
         table = rope_table(layer.freqs_cis)
@@ -2084,7 +2085,8 @@ class DSV41TPUAttnBackend(AttentionBackend):
             else:
                 kv, _ = layer.wkv(x_linear)
             kv = layer.kv_norm(kv)
-        kv = apply_rope(kv, positions, layer.freqs_cis)
+        if not kv_roped:
+            kv = apply_rope(kv, positions, layer.freqs_cis)
         if q_out is not None:
             q_out.copy_(q)
             q = q_out
