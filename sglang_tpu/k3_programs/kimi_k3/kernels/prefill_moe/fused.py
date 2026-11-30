@@ -69,6 +69,16 @@ def _phase(name):
     return contextlib.nullcontext()
 
 
+def _clear(ref, rows):
+    """Zero ``ref`` in a rolled loop of ``rows``-row stores
+    (KernelConfig.prefill_moe_compact_code): a whole-ref store unrolls one
+    store per vreg into the routed pipelines' instruction overlays."""
+
+    @pl.loop(0, ref.shape[0] // rows)
+    def fill(i):
+        ref[pl.ds(i * rows, rows)] = jnp.zeros((rows, *ref.shape[1:]), ref.dtype)
+
+
 def layout_for(expert_parallel: int, steal: bool = False) -> Layout:
     """The fused MoE's layout at ``expert_parallel`` 16 or 8. EP8 routes
     twice EP16's rows a rank, so its 8K SMEM metadata holds twice as many."""
@@ -1061,6 +1071,7 @@ def _routed_experts(
     first_down_unroll = 2 if tokens < 8192 else 8
     metadata_row_capacity = 0 if tokens < 8192 else layout.capacity
     half = layout.width  # each expert's gate (and up) columns
+    compact = k._config().prefill_moe_compact_code
     ring_dtype = jnp.float32
     assert tokens in (512, 1024, 2048, 4096, 8192)
     x = jax.ShapeDtypeStruct((tokens * 16, half), latent.dtype)
@@ -1274,7 +1285,10 @@ def _routed_experts(
 
                 @pl.when(g == 0)
                 def clear():
-                    sums[...] = jnp.zeros(sums.shape, jnp.float32)
+                    if compact:
+                        _clear(sums, 128)
+                    else:
+                        sums[...] = jnp.zeros(sums.shape, jnp.float32)
 
             if not first:
                 advance(
@@ -1397,7 +1411,10 @@ def _routed_experts(
                     # The <=4K probability DMA can overlap metadata and prefetch;
                     # drain once here before any expert reads its probability.
                     probabilities_ready()
-                    sums[...] = jnp.zeros(sums.shape, jnp.float32)
+                    if compact:
+                        _clear(sums, 128)
+                    else:
+                        sums[...] = jnp.zeros(sums.shape, jnp.float32)
                     packed.at[1][...] = jnp.zeros(packed.at[1].shape, packed.dtype)
 
                 @pl.when(active_ng > 0)
@@ -1422,6 +1439,7 @@ def _routed_experts(
                         metadata,
                         cfgs=gu_cfg,
                         overlap_work=lambda panel: gu_work(g, panel),
+                        one_tile=compact,
                     )
 
                 inner(gy, dw, metadata, first=True)
@@ -1646,7 +1664,9 @@ def _expert_product(lhs, rhs, *, cfgs, bucket_rows, overlap_work):
     return jnp.concatenate(panels, axis=1)
 
 
-def _gu_inner(lhs, rhs, output, partial, metadata, *, cfgs, overlap_work):
+def _gu_inner(
+    lhs, rhs, output, partial, metadata, *, cfgs, overlap_work, one_tile=False
+):
     """GU/SiTU with the production row buckets and adjacent-expert carry.
 
     Expert boundaries need not align with the 16-row BF16 sublane. Mask outside
@@ -1676,6 +1696,12 @@ def _gu_inner(lhs, rhs, output, partial, metadata, *, cfgs, overlap_work):
 
     # At 8K, share the 128-row product for both small buckets.
     # Keep route order, trading padded work for fewer instruction overlays.
+    # ``one_tile``: every expert tile runs the full-tile product (its rows past
+    # the expert's are masked as before; gate/up waits on the weights'
+    # dequantization, not the MXU), so one product's code fills the step.
+    if one_tile:
+        product(cfgs.tiles.tile_m // cfgs.tiles.bucket_base - 1)
+        return
     first_bucket = 1 if cfgs.tiles.tile_m == 256 else 0
     branches = [
         functools.partial(product, bucket_index=i)

@@ -629,6 +629,12 @@ class KernelConfig:
     # so FP32 sums run in another order, and the router's sigmoid is the fused
     # kernel's (as at EP16).
     prefill_fused_moe_ep8: bool = False
+    # The fused prefill MoE's routed pipelines with less code a step, so each
+    # pipeline's step fits fewer instruction overlays: the FP32 accumulators
+    # clear in a rolled loop and every gate/up expert tile runs the full-tile
+    # product (rows past the expert's are masked as before). Each row's
+    # products and sums are the same.
+    prefill_moe_compact_code: bool = False
     # Both prefill MoE rings: BF16 halves transfer bytes, rounding every hop.
     moe_reduce_dtype: str = "float32"
     # Weight loading.
