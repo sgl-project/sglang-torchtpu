@@ -730,6 +730,7 @@ def calculate_block_sizes(
         "cp_group_size",
         "attention_scope",
         "rpa_cases",
+        "mask_invalid_v",
     ),
     donate_argnames=("queries", "keys", "values", "kv_cache"),
 )
@@ -769,6 +770,7 @@ def ragged_paged_attention(
     kv_lens_global: jax.Array | None = None,
     attention_scope: configs.AttentionScope | int = configs.AttentionScope.FULL,
     rpa_cases: tuple[configs.RpaCase, ...] | configs.RpaCase | None = None,
+    mask_invalid_v: bool | None = None,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -945,6 +947,7 @@ def ragged_paged_attention(
             and attention_scope == configs.AttentionScope.FULL
             and cp_group_size is None
         ),
+        mask_invalid_v=mask_invalid_v,
     )
 
     q_hbm, new_kv_hbm = prepare_inputs(

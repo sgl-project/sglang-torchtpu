@@ -176,6 +176,10 @@ class ServingConfigs:
     # SEQ_ALONG_LANE: fetch, stitch and write back new KV only in blocks holding new
     # tokens (multi-row q blocks read wholly from the cache skip it).
     guard_new_kv: bool = False
+    # Zero out invalid V token slices before PV so NaNs in stale VMEM or shared
+    # new-KV pages cannot propagate through 0.0 * NaN. Defaults to True for
+    # SEQ_ALONG_LANE and False for HEAD_ALONG_SUBLANE.
+    mask_invalid_v: bool | None = None
 
     def __post_init__(self):
         if self.cache_only and self.attention_scope == AttentionScope.FULL:
@@ -184,6 +188,12 @@ class ServingConfigs:
             object.__setattr__(self, "cache_only", True)
         if (self.skip_pad_q or self.transposed_tri) and not self.no_max:
             raise ValueError("skip_pad_q and transposed_tri need no_max.")
+        if self.mask_invalid_v is None:
+            object.__setattr__(
+                self,
+                "mask_invalid_v",
+                self.kv_layout == KVLayout.SEQ_ALONG_LANE,
+            )
 
     @property
     def pages_per_seq(self) -> int:
