@@ -75,6 +75,14 @@ class TestKimiK31ColocatedProgramRecipe(unittest.TestCase):
         self.assertEqual(env["SGLANG_TPU_K3_PROGRAM_PREFILL_WAIT_ROUNDS"], "150")
         self.assertEqual(env["SGLANG_TPU_K3_PROGRAM_OPT_HOST_BOOKKEEPING"], "1")
         self.assertEqual(env["SGLANG_TPU_K3_PROGRAM_OPT_FIRST_STEP_DRAFTS"], "1")
+        for name in (
+            "SGLANG_TPU_KIMI_TOKENIZER_IDS_ARRAY",
+            "SGLANG_TPU_KIMI_TOKENIZER_OPT_ARRAY_VOCAB_CHECK",
+            "SGLANG_TPU_OPT_RADIX_BYTES_CHILD_KEYS",
+            "SGLANG_TPU_K3_PROGRAM_OPT_TAIL_DIGESTS_ONCE",
+            "SGLANG_TPU_K3_PROGRAM_OPT_SPLIT_STEP_NO_WAIT",
+        ):
+            self.assertEqual(env[name], "1", name)
         self.assertIn("--xla_tpu_dvfs_p_state=7", env["LIBTPU_INIT_ARGS"].split())
         # K3_PROGRAM_CONCURRENCY sizes the engine as the Kimi-K3 recipe does.
         config = resolve(K3_PROGRAM_CONCURRENCY="4")
@@ -131,9 +139,33 @@ class TestKimiK31ColocatedProgramRecipe(unittest.TestCase):
                 "ring_draft_lm_prefetch",
                 "draft_rope_bf16",
                 "ring_draft_first_step",
+                "ring_draft_epilogue_kernel",
+                "ring_draft_decides",
+                "ring_draft_local_anchor",
             },
         )
         self.assertEqual(settings["prefill_fused_moe_ep8"], "true")
+        # chip_finished_rows replaces these three on its steps (the decode
+        # build raises when they are on together).
+        self.assertEqual(settings["chip_finished_rows"], "true")
+        for name in (
+            "attention_input_gather_in_branches",
+            "moe_output_round_next_layer",
+            "aux_capture_in_flight",
+        ):
+            self.assertNotIn(name, settings)
+        for name in (
+            "prefill_moe_compact_code",
+            "prefill_moe_half_ring",
+            "prefill_kda_tile_staging",
+            "prefill_embedding_ring",
+            "prefill_dense_ring",
+            "prefill_dense_ring_gather",
+            "prefill_mla_local_projections",
+            "mla_flash_whole_window",
+        ):
+            self.assertEqual(settings[name], "true", name)
+        self.assertEqual(settings["mla_flash_prefetch"], "5")
         self.assertLessEqual(set(settings), set(KernelConfig.__dataclass_fields__))
         # The FP8 weights are opt-in, and K3_PROGRAM_KERNEL_EXTRA comes last.
         for name in FP8_WEIGHTS:

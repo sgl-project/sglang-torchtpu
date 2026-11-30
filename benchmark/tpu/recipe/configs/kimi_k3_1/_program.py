@@ -112,9 +112,6 @@ DECODE_SETTINGS = (
     "dsa_native_pages=true",
     "dcp_pair_lse_rows=true",
     "moe_routed_send_in_expert_region=true",
-    "attention_input_gather_in_branches=true",
-    "moe_output_round_next_layer=true",
-    "aux_capture_in_flight=true",
     "moe_host_round_odd_cores=true",
     "decode_embedding_replicated=true",
     # The released draft's ring draft (kernels.dspark): q staged padded, the
@@ -130,9 +127,38 @@ DECODE_SETTINGS = (
     "ring_draft_lm_prefetch=true",
     "draft_rope_bf16=true",
     "ring_draft_first_step=true",
+    # The decode step's exact settings (bit-identical tokens): the latent-up
+    # matmul after the expert slabs, the dense pair's rows, finished rows
+    # captured by each chip (replacing attention_input_gather_in_branches,
+    # moe_output_round_next_layer and aux_capture_in_flight), the ring draft's
+    # epilogue kernel, decisions and local anchor, the DSA centres' slot slice,
+    # the commit tail's KDA state in chunks and the two-stage query relay.
+    "moe_latent_up_after_slabs=true",
+    "decode_dense_pair_rows=true",
+    "chip_finished_rows=true",
+    "ring_draft_epilogue_kernel=true",
+    "dsa_centres_slot_slice=true",
+    "ring_draft_decides=true",
+    "ring_draft_local_anchor=true",
+    "verify_tail_state_chunks=4",
+    "dcp_query_relay_step=10",
     # The prefill's MoE as one fused kernel on the EP8 experts it shares with
     # the decode.
     "prefill_fused_moe_ep8=true",
+    # The prefill's flash attention prefetch and whole window, the fused MoE's
+    # compact code and half-ring reduce-scatter, the staged KDA tile, the
+    # embedding and layer-0 dense collectives on the TP32 ring and the MLA
+    # projections on each rank's rows. The half ring, the dense ring and its
+    # gather and the local projections sum in another FP32 order.
+    "mla_flash_prefetch=5",
+    "mla_flash_whole_window=true",
+    "prefill_moe_compact_code=true",
+    "prefill_moe_half_ring=true",
+    "prefill_kda_tile_staging=true",
+    "prefill_embedding_ring=true",
+    "prefill_dense_ring=true",
+    "prefill_dense_ring_gather=true",
+    "prefill_mla_local_projections=true",
 )
 # The TensorCore's highest DVFS clock (p-state 7): the MXU, vector and scalar
 # work runs faster; the interconnect is unchanged.
@@ -226,6 +252,15 @@ def colocated_defaults(config: dict) -> dict:
         ("SGLANG_TPU_K3_PROGRAM_PREFIX_TAILS_KEEP_EXTENDED", "1"),
         # A session's next turn encodes only the messages it adds.
         ("SGLANG_TPU_KIMI_TOKENIZER_SEGMENT_CACHE_TOKENS", "8000000"),
+        # The chat's token ids travel as one int32 array, checked against the
+        # vocabulary as an array; the radix tree keys pages by their bytes;
+        # a prefix tail's digests are taken once and its cut step does not
+        # wait on the host.
+        ("SGLANG_TPU_KIMI_TOKENIZER_IDS_ARRAY", "1"),
+        ("SGLANG_TPU_KIMI_TOKENIZER_OPT_ARRAY_VOCAB_CHECK", "1"),
+        ("SGLANG_TPU_OPT_RADIX_BYTES_CHILD_KEYS", "1"),
+        ("SGLANG_TPU_K3_PROGRAM_OPT_TAIL_DIGESTS_ONCE", "1"),
+        ("SGLANG_TPU_K3_PROGRAM_OPT_SPLIT_STEP_NO_WAIT", "1"),
     ):
         env[name] = os.environ.get(name, default)
     env["SGLANG_TPU_K3_PROGRAM_PREFILL_WAIT_ROUNDS"] = os.environ.get(
