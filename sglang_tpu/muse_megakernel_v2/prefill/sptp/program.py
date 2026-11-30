@@ -341,9 +341,13 @@ def build_forward(c: PFConfig, axis: str = "model"):
         else None
     )
     # SPTP_OGATE_PK=13 (with SPTP_PA_TMAJ): the same Pallas o gate writing the [qd, T] layout
+    # SPTP_OGATE_PK=14 (with SPTP_RPA_OUT_TOK): that o gate on the RPA's token-major slot 0
+    ogate_pk_v = os.environ.get("SPTP_OGATE_PK", "0")
     ogate_tm = (
-        o_gate_pk_call(c, int(os.environ.get("SPTP_OGATE_PK_TM", "512")), 13)
-        if pa_tmaj and not xag_gate4 and os.environ.get("SPTP_OGATE_PK", "0") == "13"
+        o_gate_pk_call(
+            c, int(os.environ.get("SPTP_OGATE_PK_TM", "512")), int(ogate_pk_v)
+        )
+        if pa_tmaj and not xag_gate4 and ogate_pk_v in ("13", "14")
         else None
     )
     pa_head = pa_head and not pa_gtok and not pa_tmaj
@@ -355,9 +359,19 @@ def build_forward(c: PFConfig, axis: str = "model"):
     pa_ogf_tok = pa_ogf and rpa_out_tok
     # OUT_TOK leaves o's slot 1 unwritten: only the XLA token-major o gate and the fused stage
     # read slot 0 alone
-    if rpa_out_tok and not (q_rpa and pa_gtok and (ogate_pk is None or pa_ogf)):
+    ogate_tok14 = ogate_tm is not None and ogate_pk_v == "14"
+    if ogate_tok14 != (ogate_pk_v == "14") or (
+        ogate_tok14 and not (rpa_out_tok and q_rpa)
+    ):
+        raise ValueError("SPTP_OGATE_PK=14 needs SPTP_PA_TMAJ and SPTP_RPA_OUT_TOK")
+    if (
+        rpa_out_tok
+        and not ogate_tok14
+        and not (q_rpa and pa_gtok and (ogate_pk is None or pa_ogf))
+    ):
         raise ValueError(
-            "SPTP_RPA_OUT_TOK needs SPTP_PA_OGATE_TOK with the XLA o gate or SPTP_PA_OGATE_FUSE"
+            "SPTP_RPA_OUT_TOK needs SPTP_PA_OGATE_TOK with the XLA o gate or "
+            "SPTP_PA_OGATE_FUSE, or SPTP_OGATE_PK=14"
         )
     if pa_ogf and os.environ.get("SPTP_OGATE_PK", "0") != "12":
         raise ValueError("SPTP_PA_OGATE_FUSE reproduces SPTP_OGATE_PK=12: set it")

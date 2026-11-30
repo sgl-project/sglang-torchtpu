@@ -33,6 +33,8 @@ m [KV, 1, rows] and acc [KV, head_dim + 16, rows] in f32, and Q^T is built
 once per (sequence, q block) in VMEM.
 """
 
+import contextlib
+import dataclasses
 import math
 import os
 
@@ -65,8 +67,30 @@ def _exp2_valu(s: jax.Array) -> jax.Array:
     return (poly * scale).astype(s.dtype)
 
 
+@dataclasses.dataclass(frozen=True)
+class LazyQ:
+    """The q block left in VMEM: refresh_qt loads one KV head's rows when it rebuilds Q^T."""
+
+    ref: jax.Ref  # u32 [KV * head_rows, aligned_q_head_dim]
+    head_rows: int  # u32 rows of one KV head
+    dtype: jnp.dtype
+
+    def head(self, kv_head: int) -> jax.Array:
+        """[rows, aligned_q_head_dim] of one KV head."""
+        return utils.strided_load(
+            self.ref, kv_head * self.head_rows, self.head_rows, 1, dtype=self.dtype
+        )
+
+
+def scope(cfgs: configs.RpaConfigs, name: str):
+    """A named in-kernel region with transposed_trace, else nothing."""
+    if cfgs.serve.transposed_trace:
+        return jax.named_scope(name)
+    return contextlib.nullcontext()
+
+
 def refresh_qt(
-    q: jax.Array,  # [1, KV, rows, aligned_q_head_dim]
+    q: jax.Array | LazyQ,  # [1, KV, rows, aligned_q_head_dim]
     qt_ref: jax.Ref,  # [KV, aligned_kv_head_dim, rows]
     qkey_ref: jax.Ref,  # SMEM [2]: (s_idx, q_idx) the cached Q^T belongs to
     s_idx: jax.Array,
@@ -82,12 +106,11 @@ def refresh_qt(
         scale = cfgs.model.sm_scale * LOG2E
         hd = cfgs.aligned_kv_head_dim
         for kv_head in range(cfgs.model.num_kv_heads):
+            q_h = q.head(kv_head) if isinstance(q, LazyQ) else q[0, kv_head]
             if cfgs.serve.transposed_qt_bf16:
-                qt = q[0, kv_head].T[:hd].astype(jnp.float32) * scale  # [hd, rows]
+                qt = q_h.T[:hd].astype(jnp.float32) * scale  # [hd, rows]
             else:
-                qh = (
-                    q[0, kv_head].astype(jnp.float32) * scale
-                )  # [rows, aligned_q_head_dim]
+                qh = q_h.astype(jnp.float32) * scale  # [rows, aligned_q_head_dim]
                 qt = qh.T[:hd]  # [hd, rows]
             info = jnp.finfo(qt_ref.dtype)
             qt = jnp.clip(qt, float(info.min), float(info.max))
@@ -381,7 +404,11 @@ def tile(
                 for bq_start in range(0, cfgs.bq_sz, cfgs.bq_c_sz):
                     q_chunk(bq_start, slice(bq_start * heads, bq_start * heads + lanes))
 
-        if cfgs.serve.transposed_kv_loop and not apply_mask:
+        if (
+            cfgs.serve.transposed_kv_loop
+            and not apply_mask
+            and not cfgs.serve.transposed_kv_unroll & 1
+        ):
             pl.loop(0, cfgs.model.num_kv_heads)(head_body)
         else:
             for kv_head in range(cfgs.model.num_kv_heads):
@@ -635,7 +662,7 @@ def tile_tri(
             )
             acc_ref[kv_head, :, cs] = acc_ref[kv_head, :, cs] + o_t
 
-    if cfgs.serve.transposed_kv_loop:
+    if cfgs.serve.transposed_kv_loop and not cfgs.serve.transposed_kv_unroll & 2:
 
         @pl.loop(0, cfgs.model.num_kv_heads)
         def _(kv_head):
