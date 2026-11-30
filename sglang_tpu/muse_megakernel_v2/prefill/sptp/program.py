@@ -398,9 +398,6 @@ def build_forward(c: PFConfig, axis: str = "model"):
             f"SPTP_PA_OGATE_TOK takes rows / tp <= 512, got {T} rows: use SPTP_PA_TMAJ "
             "(SPTP_OGATE_PK=13 for the Pallas o gate)"
         )
-    # SPTP_PA_PRESEND=s (row groups): at o proj step s a group sends the next group's rows to
-    # the peers' HBM, so that group skips its barrier and a2a wait
-    pa_presend = int(os.environ.get("SPTP_PA_PRESEND", "0")) if pa_ng > 1 else 0
     # SPTP_PA_A2A_LA=n: its sends in flight ahead of use (7: all at the start)
     pa_la = int(os.environ.get("SPTP_PA_A2A_LA", "7"))
     # SPTP_PA_FUSE_POOL=n: the pool steps (column tiles of n) inside that kernel; 0 = own kernel
@@ -740,7 +737,6 @@ def build_forward(c: PFConfig, axis: str = "model"):
                                 g8 = g8.transpose(1, 0, 2, 3).reshape(T, qd)
                             # one call per row group of up to 512 own rows (VMEM)
                             ids = tw = xe8 = xs = None
-                            land = ()
                             for gj in range(pa_ng):
                                 grp = (gj, pa_ng) if pa_ng > 1 else ()
                                 pa_o = oproj_a2a_call(
@@ -756,7 +752,6 @@ def build_forward(c: PFConfig, axis: str = "model"):
                                     pa_head,
                                     pa_tmaj,
                                     grp,
-                                    presend=pa_presend,
                                 )
                                 args = (
                                     l,
@@ -772,9 +767,7 @@ def build_forward(c: PFConfig, axis: str = "model"):
                                     stream, ids, tw, xe8, xs = pa_o(*args, wpool)
                                     continue
                                 prev = (ids, tw) if gj else ()
-                                outs = pa_o(*args, prev=prev, land=land)
-                                stream, ids, tw, f8, f_s = outs[:5]
-                                land = tuple(outs[5:])
+                                stream, ids, tw, f8, f_s = pa_o(*args, prev=prev)
                                 pool = (
                                     pool_call(c, pa_tp, pa_rc, pa_head, pa_tmaj, grp)
                                     if grp

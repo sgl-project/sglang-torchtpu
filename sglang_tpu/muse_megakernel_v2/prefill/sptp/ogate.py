@@ -4,6 +4,8 @@ e4m3 rows and row scales for the row a2a. Port of junyanxu/mk-v2-sptp-proto f9d3
 o_gate_call, plus gate4: gate in the qkvg kernel's [Hkv, T, G, 128] head layout (SPTP_XAG_GATE4),
 unpadded by the same 0/1 dot as o."""
 
+import os
+
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
@@ -148,17 +150,17 @@ def o_gate_pk_call(c: PFConfig, tm: int = 256, v: int = 1):
         # v14: v13 on SPTP_RPA_OUT_TOK's slot 0 ([T, Hkv * G * hd] token-major rows): column
         # block j is the low (j even) / high (j odd) bf16 of u32 row (t, j // 2), already v13's
         # head pair (no roll); the [qd, T] output transposes e4m3 tiles, not f32 ones
-        R = 32
+        # rows per head-sum dot: the 0/1 matrix is pushed once per RB rows, not per 32
+        RB = int(os.environ.get("SPTP_OGATE_V14_RB", "512"))
         ou = o_ref.bitcast(jnp.uint32)  # [1, tm * G / 2, 128]
         blk = (
             jax.lax.broadcasted_iota(jnp.int32, (128, 128), 0) // hd
             == jax.lax.broadcasted_iota(jnp.int32, (128, 128), 1) // hd
         ).astype(jnp.bfloat16)
-        for ci in range(tm // R):
-            r0 = ci * R
-            m = jnp.zeros((R, 128), jnp.float32)
+        for r0 in range(0, tm, RB):
+            m = jnp.zeros((RB, 128), jnp.float32)
             for j in range(hkv * npair):
-                w = ou[0, pl.ds(r0 * npair + j // 2, R, stride=npair), :]
+                w = ou[0, pl.ds(r0 * npair + j // 2, RB, stride=npair), :]
                 if j % 2:
                     x2 = pltpu.bitcast(w & jnp.uint32(0xFFFF0000), jnp.float32)
                 else:
@@ -170,12 +172,12 @@ def o_gate_pk_call(c: PFConfig, tm: int = 256, v: int = 1):
                     ql, blk, preferred_element_type=jnp.float32
                 )
                 col = j * 128
-                gf = g_ref[pl.ds(r0, R), col : col + 128].astype(jnp.float32)
+                gf = g_ref[pl.ds(r0, RB), col : col + 128].astype(jnp.float32)
                 a = jax.nn.sigmoid(gf) * x2 * jax.lax.rsqrt(ss / hd + c.rms_eps)
-                a_ref[pl.ds(r0, R), col : col + 128] = a
+                a_ref[pl.ds(r0, RB), col : col + 128] = a
                 m = jnp.maximum(m, jnp.abs(a))
             sc = jnp.maximum(jnp.max(m, axis=1, keepdims=True), 1e-30) / 448.0
-            s_ref[pl.ds(r0, R), :] = sc
+            s_ref[pl.ds(r0, RB), :] = sc
         for r0 in range(0, tm, 128):
             inv = 1.0 / s_ref[pl.ds(r0, 128), :]
             x8 = jnp.clip(a_ref[pl.ds(r0, 128), :] * inv, -448.0, 448.0).astype(
