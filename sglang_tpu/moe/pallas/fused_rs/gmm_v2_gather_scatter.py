@@ -626,6 +626,12 @@ def inner_kernel(
                             f" and be a multiple of {mxu_size}"
                         )
                     grp_blks = grp_cols // num_lanes
+                    # f32 rows relayout as (8, 128) tiles and pack after (same values)
+                    grp_dtype = (
+                        acc_ref.dtype
+                        if tpu_envs.SGLANG_TPU_FUSED_RS_STAGE_F32_RELAYOUT.get()
+                        else tiled_out_ref.dtype
+                    )
                     n_grp = grp_cols // mxu_size
                     for g_col in range(0, rhs_tile_n, grp_cols):
                         if share_lhs:
@@ -655,7 +661,7 @@ def inner_kernel(
                                         acc_n
                                         if mask_col is None
                                         else jnp.where(mask_col, acc_n, 0)
-                                    ).astype(tiled_out_ref.dtype)
+                                    ).astype(grp_dtype)
                                 )
                         else:
                             grp_outs = []
@@ -685,7 +691,7 @@ def inner_kernel(
                                         acc_n
                                         if mask_col is None
                                         else jnp.where(mask_col, acc_n, 0)
-                                    ).astype(tiled_out_ref.dtype)
+                                    ).astype(grp_dtype)
                                 )
                         g_blk = g_col // num_lanes
                         with (
@@ -693,11 +699,12 @@ def inner_kernel(
                             if share_lhs
                             else _frs_scope("frs_epilogue")
                         ):
-                            tiled_out_ref[:, pl.ds(g_blk, grp_blks), :] = (
-                                jnp.concatenate(grp_outs, axis=1).reshape(
-                                    cfgs.tiles.tile_m, grp_blks, num_lanes
-                                )
+                            grp_val = jnp.concatenate(grp_outs, axis=1).reshape(
+                                cfgs.tiles.tile_m, grp_blks, num_lanes
                             )
+                            if grp_dtype != tiled_out_ref.dtype:
+                                grp_val = grp_val.astype(tiled_out_ref.dtype)
+                            tiled_out_ref[:, pl.ds(g_blk, grp_blks), :] = grp_val
                         if share_lhs:
                             _e_scope.__exit__(None, None, None)
                     return

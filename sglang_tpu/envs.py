@@ -725,6 +725,9 @@ class TpuEnvs:
     # Fused-RS direct stage: GMM2 columns per staging store group (0 = one bf16 sublane tile,
     # 2048). Smaller groups give the scheduler shorter relayout runs to overlap with matmuls.
     SGLANG_TPU_FUSED_RS_STAGE_GROUP_COLS = EnvInt(0)
+    # Direct stage: relayout GMM2's f32 rows into the per-row staging layout, then cast to
+    # bf16 (same values), instead of relayouting packed bf16.
+    SGLANG_TPU_FUSED_RS_STAGE_F32_RELAYOUT = EnvBool(False)
     # Fused-RS GMM1 (fused activation, whole K): matmul gate and up column blocks in pairs and
     # finish each pair's activation and store while the next pair runs (same ops; exact).
     SGLANG_TPU_FUSED_RS_GMM1_PAIR_EPI = EnvBool(False)
@@ -780,6 +783,9 @@ class TpuEnvs:
     # token (each owner's rows keep their order), so the sibling ring carries only the rows
     # of the sibling's parity instead of the whole tile (exact).
     SGLANG_TPU_FUSED_RS_PAIR_PARITY_ORDER = EnvBool(False)
+    # e4m3 pair path: staging as one ring of this many rows; a tile takes its bucket's rows
+    # and its slot (STAGING_SLOTS) only for semaphores (0 = one tile_m slot per tile).
+    SGLANG_TPU_FUSED_RS_STAGING_ROWS = EnvInt(0)
     # With Q8_IN_GMM1: a tile's partial rows go to the sibling's ring as one DMA of the tile's
     # row bucket, issued at the end of the GMM2 bucket branch (the ring slot is private to
     # the tile; the rows past the tile are never read) instead of power-of-two pieces.
