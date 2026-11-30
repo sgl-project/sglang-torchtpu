@@ -898,6 +898,10 @@ class TpuEnvs:
     # slot's arrival scale * router weight in SMEM from the scale mirror instead
     # of an XLA row-scale lookup ahead of it.
     SGLANG_TPU_FUSED_EP_V2_COMBINE_FUSE_SCALES = EnvBool(False)
+    # Fused EP push fs combine: scalar-memory budget (bytes) above which the call
+    # takes the pre-gathered-scale build (bitwise; the whole scale mirror leaves
+    # scalar prefetch). tpu7x cliff ~616-633 KB; 0 disables the guard.
+    SGLANG_TPU_FUSED_EP_COMBINE_SMEM_BUDGET = EnvInt(512 * 1024)
     # Push fused EP MoE (K512): combine steps of 64 < t_local < 256 tokens a shard
     # (the c256 verify step's 96 rows) in the one-pass decode combine run over
     # 32-token chunks, instead of v2's XLA gather epilogue.

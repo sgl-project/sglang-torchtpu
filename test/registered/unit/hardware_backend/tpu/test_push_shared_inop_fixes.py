@@ -98,8 +98,10 @@ def test_unfolded_fs_combine_is_the_pre_fold_kernel():
             out_dtype="bf16",
         )
         kernel._COMBINE_CACHE.clear()
-        assert kernel.build_combine_fs_kernel(**common, out_scale=None) == 1
-        assert kernel.build_combine_fs_kernel(**common, out_scale=1.0) == 2
+        # The front door wraps the build in the scalar-memory guard; built objects
+        # are reached through it (combine_smem_guard tests cover the routing).
+        kernel.build_combine_fs_kernel(**common, out_scale=None)
+        kernel.build_combine_fs_kernel(**common, out_scale=1.0)
         assert built[0] == ("base", common)
         assert built[1][0] == "fold" and built[1][1]["out_scale"] == 1.0
     finally:

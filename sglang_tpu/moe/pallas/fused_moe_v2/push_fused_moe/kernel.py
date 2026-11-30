@@ -2885,7 +2885,15 @@ _COMBINE_CACHE_LOCK = threading.Lock()
 
 
 def _build_combine_fs_fold_kernel(
-    *, t_local, topk, hidden, lane_blocks, wire_dtype, out_dtype, out_scale
+    *,
+    t_local,
+    topk,
+    hidden,
+    lane_blocks,
+    wire_dtype,
+    out_dtype,
+    out_scale,
+    pregather=False,
 ):
     """The fs combine with the shared-expert fold (SGLANG_TPU_DSV41_FUSED_EP_PUSH_SHARED_INOP).
     Kept apart from _build_combine_fs_kernel so the unfolded combine's program
@@ -2952,16 +2960,22 @@ def _build_combine_fs_fold_kernel(
     # after it, the last one starting no rows past the end.
     tail = 2 + n_blocks % 2
     fold = out_scale is not None
+    # pregather: the slot's arrival scale (scales[scl]) arrives pre-gathered in a
+    # per-slot f32 table staged per block like the weights, instead of the whole
+    # scale mirror riding scalar prefetch. Same f32 product, same order over k.
+    n_sp = 1 + (not pregather) + fold
 
     def kernel(*refs):
+        sp, refs = refs[:n_sp], refs[n_sp:]
+        pos_sm = sp[0]
+        scales_sm = None if pregather else sp[1]
+        keep_sm = sp[-1] if fold else None
         if fold:
-            pos_sm, scales_sm, keep_sm, pos_hbm, scl_hbm, tw_hbm, arr_hbm, add_hbm = (
-                refs[:8]
-            )
-            refs = refs[8:]
+            pos_hbm, scl_hbm, tw_hbm, arr_hbm, add_hbm = refs[:5]
+            refs = refs[5:]
         else:
-            pos_sm, scales_sm, pos_hbm, scl_hbm, tw_hbm, arr_hbm = refs[:6]
-            refs = refs[6:]
+            pos_hbm, scl_hbm, tw_hbm, arr_hbm = refs[:4]
+            refs = refs[4:]
         out_hbm, pos_st, scl_st, tw_st, rows_vm, acc_vm, out_vm = refs[:7]
         row_sems, out_sems, tab_sems, *add_scratch = refs[7:]
 
@@ -2997,7 +3011,8 @@ def _build_combine_fs_fold_kernel(
 
         def coef(buf, e):
             e += buf * window + at(buf, 0)[1]
-            c = jnp.full((8, lanes), scales_sm[scl_st[e]], jnp.float32)
+            scale = scl_st[e] if pregather else scales_sm[scl_st[e]]
+            c = jnp.full((8, lanes), scale, jnp.float32)
             c = c * jnp.full((8, lanes), tw_st[e], jnp.float32)
             return jnp.tile(c, (pl.cdiv(lane_blocks, 8), 1))[:lane_blocks]
 
@@ -3092,12 +3107,12 @@ def _build_combine_fs_fold_kernel(
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2 + fold,
+            num_scalar_prefetch=n_sp,
             in_specs=[hbm] * (4 + fold),
             out_specs=hbm,
             scratch_shapes=(
                 pltpu.SMEM((2 * window,), jnp.int32),
-                pltpu.SMEM((2 * window,), jnp.int32),
+                pltpu.SMEM((2 * window,), jnp.float32 if pregather else jnp.int32),
                 pltpu.SMEM((2 * window,), jnp.float32),
                 pltpu.VMEM((ring, topk * ch, lane_blocks, lanes), wire_dtype),
                 pltpu.VMEM((ch // gt, gt * acc_rows, lanes), jnp.float32),
@@ -3114,7 +3129,8 @@ def _build_combine_fs_fold_kernel(
             vmem_limit_bytes=host.vmem_limit(), disable_bounds_checks=True
         ),
         name=f"moe_v2_combine_t{t_local}_k{topk}_c{ch}_r{ring}_l{lead}_fs"
-        + ("_add" if fold else ""),
+        + ("_add" if fold else "")
+        + ("_pg" if pregather else ""),
     )
 
     def fn(arrivals, arrival_scales, scl, topk_weights, pos, keep=None, addend=None):
@@ -3127,15 +3143,27 @@ def _build_combine_fs_fold_kernel(
 
         pos = flat(pos, jnp.int32)
         scales = arrival_scales.astype(jnp.float32).reshape(-1)
-        tables = (
-            pos,
-            flat(scl, jnp.int32),
-            flat(topk_weights, jnp.float32),
-            arrivals,
-        )
+        if pregather:
+            # One XLA gather of t x topk scales; the kernel reads them per block.
+            scl_table = flat(scales[scl.astype(jnp.int32)], jnp.float32)
+            sp = (pos,)
+        else:
+            scl_table = flat(scl, jnp.int32)
+            sp = (pos, scales)
+        tables = (pos, scl_table, flat(topk_weights, jnp.float32), arrivals)
         if not fold:
-            return call(pos, scales, *tables)
-        return call(pos, scales, keep.astype(jnp.int32).reshape(-1), *tables, addend)
+            return call(*sp, *tables)
+        return call(*sp, keep.astype(jnp.int32).reshape(-1), *tables, addend)
+
+    fn.smem_bytes = lambda scales_size: (
+        4
+        * (
+            table_len
+            + (0 if pregather else scales_size)
+            + (t_local if fold else 0)
+            + 3 * 2 * window
+        )
+    )
 
     return fn
 
@@ -3144,9 +3172,74 @@ _COMBINE_CACHE = {}
 _COMBINE_CACHE_LOCK = threading.Lock()
 
 
+def combine_smem_budget_bytes() -> int:
+    """SGLANG_TPU_FUSED_EP_COMBINE_SMEM_BUDGET (read when the call is traced, so a
+    change needs a retrace): the scalar-memory footprint
+    (scalar prefetch + SMEM staging) above which the fs combine takes its
+    pre-gathered-scale build. Measured cliff on tpu7x: between ~616 KB (fine)
+    and ~633 KB (each per-slot SMEM read ~150x slower; served T4096 _fs_add
+    15.4 ms/call vs 0.11 ms). 0 disables the guard."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return int(tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_SMEM_BUDGET.get())
+
+
+def _guarded_combine(kwargs, out_scale, primary):
+    """`primary` while its SMEM footprint fits the budget (byte-identical to the
+    unguarded build), else the pre-gathered-scale fold build (fold or not)."""
+    safe = []
+
+    def fn(arrivals, arrival_scales, scl, topk_weights, pos, keep=None, addend=None):
+        budget = combine_smem_budget_bytes()
+        over = budget > 0 and (
+            primary_smem_bytes(primary, kwargs, out_scale, arrival_scales.size) > budget
+        )
+        if not over:
+            if out_scale is None:
+                return primary(arrivals, arrival_scales, scl, topk_weights, pos)
+            return primary(
+                arrivals, arrival_scales, scl, topk_weights, pos, keep, addend
+            )
+        if not safe:
+            build = _build_combine_fs_fold_kernel(
+                **kwargs, out_scale=out_scale, pregather=True
+            )
+            need = getattr(build, "smem_bytes", lambda _size: 0)(0)
+            if need > budget:
+                # The fallback carries no mirror, but pos (t x topk), keep and the
+                # staging still scale with t: say so instead of silently slowing.
+                logger.warning(
+                    "fs combine t_local=%d: even the pre-gathered build needs %d "
+                    "bytes of scalar memory (budget %d)",
+                    kwargs["t_local"],
+                    need,
+                    budget,
+                )
+            safe.append(build)
+        return safe[0](arrivals, arrival_scales, scl, topk_weights, pos, keep, addend)
+
+    return fn
+
+
+def primary_smem_bytes(primary, kwargs, out_scale, scales_size) -> int:
+    """Scalar-memory bytes of the unguarded build at this mirror size."""
+    smem = getattr(primary, "smem_bytes", None)
+    if smem is not None:
+        return smem(scales_size)
+    # _build_combine_fs_kernel: whole pos + mirror in scalar prefetch, plus its
+    # pos / scl / w staging (2 x n_pos + 4 x n_tab words).
+    ch = fs_combine_chunk(kwargs["t_local"], kwargs["topk"])
+    n_tab = kwargs["topk"] * FS_COMBINE_RING * ch
+    n_pos = n_tab + _TABLE_TILE
+    return 4 * (
+        kwargs["t_local"] * kwargs["topk"] + scales_size + 2 * n_pos + 4 * n_tab
+    )
+
+
 def build_combine_fs_kernel(**kwargs):
     """Memoizing front door for _build_combine_fs_kernel, or for
-    _build_combine_fs_fold_kernel when out_scale is given."""
+    _build_combine_fs_fold_kernel when out_scale is given; either is guarded by
+    the scalar-memory budget (combine_smem_budget_bytes)."""
     out_scale = kwargs.pop("out_scale", None)
     if out_scale is not None:
         kwargs["out_scale"] = out_scale
@@ -3161,7 +3254,8 @@ def build_combine_fs_kernel(**kwargs):
                     if out_scale is None
                     else _build_combine_fs_fold_kernel
                 )
-                fn = build(**kwargs)
+                base = {k: v for k, v in kwargs.items() if k != "out_scale"}
+                fn = _guarded_combine(base, out_scale, build(**kwargs))
                 _COMBINE_CACHE[key] = fn
     return fn
 
