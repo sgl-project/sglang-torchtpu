@@ -677,8 +677,8 @@ class TpuEnvs:
     # Read when the plugin hooks are built.
     SGLANG_TPU_MOE_FUSED_EP_KERNEL_IMPL = EnvStr(None)
     # Push-dispatch knobs (fused_ep.PUSH_OPTIONS), forwarded only under
-    # SGLANG_TPU_MOE_FUSED_EP_KERNEL_IMPL=push. Unset keeps the kernel default
-    # (fused_ep_moe_push: sc_prepush=2, tc_exchange=False).
+    # SGLANG_TPU_MOE_FUSED_EP_KERNEL_IMPL=push. Unset keeps fused_ep.PUSH_DEFAULTS
+    # (all push optimizations enabled, including sc_prepush=2, tc_exchange=True).
     SGLANG_TPU_MOE_FUSED_EP_PUSH_SC_PREPUSH = EnvInt(None)
     SGLANG_TPU_MOE_FUSED_EP_PUSH_TC_EXCHANGE = EnvBool(None)
 

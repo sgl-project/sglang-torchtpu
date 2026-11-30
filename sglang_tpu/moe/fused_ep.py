@@ -39,10 +39,33 @@ _PUSH_ENV_PREFIX = "SGLANG_TPU_MOE_FUSED_EP_PUSH_"
 # Implementation name -> fused_ep_moe_v2's dispatch.
 _DISPATCH = {"v2": "all_gather", "push": "push"}
 
-# The push knobs with an env: the ones vllm-torchtpu's DSV4.1 recipe sets
-# (scripts/dsv41_bench). Every other push_fused_moe.PUSH_OPTIONS entry keeps
-# the kernel default; add one here (and its env) once a measurement needs it.
+# The push knobs exposed as env overrides.
 PUSH_OPTIONS = ("sc_prepush", "tc_exchange")
+
+# Optimized push defaults (mirroring vllm-torchtpu's tuned DSV4.1 push bundle;
+# tc_exchange defaults True so exchange_row_gather and exchange_tables are
+# active out of the box). Any knob in PUSH_OPTIONS overrides its entry when its
+# env var is set; overriding tc_exchange=False also turns off the options that
+# require it (exchange_row_gather, exchange_tables).
+PUSH_DEFAULTS: dict[str, Any] = {
+    "sc_prepush": 2,
+    "tc_exchange": True,
+    "tail_barrier": False,
+    "onehot_slots": True,
+    "hbm_staging": True,
+    "dispatch_ahead": 25,
+    "matmul_scale_repeat": True,
+    "exchange_row_gather": True,
+    "bf16_sort_counts": True,
+    "slim_prepush_barrier": True,
+    "fused_dispatch_meta": True,
+    "table_kernel": True,
+    "exchange_tables": True,
+    "kernel_plan_tables": True,
+    "light_prepush": 2,
+    "single_barrier": True,
+    "early_scale_scatter": 2,
+}
 
 # Modules that admit MoE layers to the fused path.
 _PROVIDERS = ("sglang_tpu.models.deepseek_v41.fused_ep_op",)
@@ -74,12 +97,15 @@ def _push_env_field(option: str):
 
 
 def _set_push_options() -> tuple[tuple[str, Any], ...]:
-    options = []
+    options = dict(PUSH_DEFAULTS)
     for option in PUSH_OPTIONS:
         field = _push_env_field(option)
         if field.is_set():
-            options.append((option, field.get()))
-    return tuple(sorted(options))
+            options[option] = field.get()
+    if not options["tc_exchange"]:
+        options["exchange_row_gather"] = False
+        options["exchange_tables"] = False
+    return tuple(sorted(options.items()))
 
 
 def is_fused_ep_requested() -> bool:

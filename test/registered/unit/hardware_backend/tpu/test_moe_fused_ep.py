@@ -44,10 +44,11 @@ def _kernel_push_defaults() -> dict:
         for n in tree.body
         if isinstance(n, ast.FunctionDef) and n.name == "fused_ep_moe_push"
     ]
+    valid = set(fused_ep.PUSH_OPTIONS) | set(fused_ep.PUSH_DEFAULTS)
     return {
         arg.arg: ast.literal_eval(default)
         for arg, default in zip(fn.args.kwonlyargs, fn.args.kw_defaults)
-        if arg.arg in fused_ep.PUSH_OPTIONS
+        if arg.arg in valid
     }
 
 
@@ -61,7 +62,12 @@ def _unset(monkeypatch):
 def test_push_options_exist_on_the_kernel():
     # A renamed kernel option would otherwise fail only on TPU, in
     # fused_ep_moe_v2's push_options check.
-    assert set(fused_ep.PUSH_OPTIONS) <= set(_kernel_push_options())
+    kernel_opts = set(_kernel_push_options())
+    assert set(fused_ep.PUSH_OPTIONS) <= kernel_opts
+    assert set(fused_ep.PUSH_DEFAULTS) <= kernel_opts
+    defaults = _kernel_push_defaults()
+    for option, value in fused_ep.PUSH_DEFAULTS.items():
+        assert type(value) is type(defaults[option]), option
 
 
 def test_every_push_option_has_a_typed_env_that_keeps_the_kernel_default():
@@ -73,7 +79,7 @@ def test_every_push_option_has_a_typed_env_that_keeps_the_kernel_default():
     assert declared == expected
     for option in fused_ep.PUSH_OPTIONS:
         field = vars(TpuEnvs)[fused_ep.push_option_env(option)]
-        # Unset forwards nothing, so the kernel default applies.
+        # Unset keeps PUSH_DEFAULTS.
         assert field.default is None, option
         kind = EnvBool if isinstance(defaults[option], bool) else EnvInt
         assert type(field) is kind, option
@@ -97,18 +103,31 @@ def test_v2_uses_all_gather_and_forwards_no_push_options():
         )
 
 
-def test_push_forwards_only_the_set_options_sorted():
+def test_push_enables_defaults_and_applies_env_overrides():
     with tpu_envs.SGLANG_TPU_MOE_FUSED_EP_KERNEL_IMPL.override("push"):
         assert fused_ep.resolve_fused_ep_impl() == fused_ep.FusedEpImpl(
-            name="push", dispatch="push"
+            name="push",
+            dispatch="push",
+            push_options=tuple(sorted(fused_ep.PUSH_DEFAULTS.items())),
         )
         with (
             tpu_envs.SGLANG_TPU_MOE_FUSED_EP_PUSH_TC_EXCHANGE.override(True),
             tpu_envs.SGLANG_TPU_MOE_FUSED_EP_PUSH_SC_PREPUSH.override(1),
         ):
             impl = fused_ep.resolve_fused_ep_impl()
+        with tpu_envs.SGLANG_TPU_MOE_FUSED_EP_PUSH_TC_EXCHANGE.override(False):
+            no_tc = fused_ep.resolve_fused_ep_impl()
     # Sorted, so the same knobs always build (and name) the same cached op.
-    assert impl.push_options == (("sc_prepush", 1), ("tc_exchange", True))
+    expected = dict(fused_ep.PUSH_DEFAULTS, sc_prepush=1, tc_exchange=True)
+    assert impl.push_options == tuple(sorted(expected.items()))
+    # Disabling tc_exchange also turns off the options that require it.
+    expected_no_tc = dict(
+        fused_ep.PUSH_DEFAULTS,
+        tc_exchange=False,
+        exchange_row_gather=False,
+        exchange_tables=False,
+    )
+    assert no_tc.push_options == tuple(sorted(expected_no_tc.items()))
 
 
 def test_unknown_impl_is_refused():

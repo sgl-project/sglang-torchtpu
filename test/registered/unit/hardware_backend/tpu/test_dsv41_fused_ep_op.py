@@ -592,7 +592,14 @@ def test_provider_gets_the_resolved_impl(monkeypatch):
     monkeypatch.setenv(fused_ep_mod.push_option_env("sc_prepush"), "1")
     model = object()
     assert fused_ep_mod.prepare_model_for_fused_ep(model) == 3
-    assert seen == [(model, PUSH)]
+    expected_push = fused_ep_mod.FusedEpImpl(
+        name="push",
+        dispatch="push",
+        push_options=tuple(
+            sorted({**fused_ep_mod.PUSH_DEFAULTS, "sc_prepush": 1}.items())
+        ),
+    )
+    assert seen == [(model, expected_push)]
 
 
 # --------------------------------------------------------------------------- #
