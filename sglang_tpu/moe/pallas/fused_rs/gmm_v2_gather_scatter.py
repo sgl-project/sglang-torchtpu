@@ -547,7 +547,11 @@ def inner_kernel(
                             quant_dtype=cfgs.lhs_cfgs.quant_dtype,
                         )
                     else:
-                        block_rhs_for_matmul = block_rhs
+                        block_rhs_for_matmul = (
+                            block_rhs_for_quant
+                            if cfgs.rhs_cfgs.e4m3_codes
+                            else block_rhs
+                        )
                         rhs_online_scale = None
                 elif fp8_activation_quant:
                     block_lhs_for_matmul, lhs_scale = _online_quantize(

@@ -562,10 +562,12 @@ def kernel_main_fused_rs(
     pair_mask_offsets: bool = False,  # grouped pair-path DMA sites (see _send_grouped)
     pair_send_bucket: bool = False,  # sibling send: one bucket-sized DMA from GMM2
     pair_src_table: bool = False,  # run start rows from a metadata table
+    pair_chunk: int = 0,  # owner runs as pair_chunk-row DMAs (see _send_chunked)
     gather_in_gmm1: int = 0,  # first rows of tile g + 1's gather issued inside GMM1(g)
     gather_b: int = 0,  # the next rows of that gather, on gather_b_sem_ref
     gather_b_gmm2: bool = False,  # gather_b rows issued in GMM2(g) instead of GMM1(g)
     gather_b_sem_ref=None,  # DMA (2,): gather_b rows per gather buffer
+    gather_noclamp: bool = False,  # lhs_indices_ref carries tile_m entries of slack
     idx16: bool = False,  # lhs_indices_ref: two 16-bit token ids per int32
     qblock_small_m: int = 0,  # buckets of <= this many rows: e4m3 codes, scale after each dot
     qblock_gmm2_m: int = 0,  # the same for GMM2 alone, up to this many rows
@@ -1020,20 +1022,31 @@ def kernel_main_fused_rs(
         and tile_n2 % (_sls_out * num_lanes) == 0
     )
 
-    def _bucket_cfgs(cfgs, m_rows, qblock_m=qblock_small_m):
+    def _bucket_cfgs(cfgs, m_rows, qblock_m=qblock_small_m, fp8_lhs_m=0):
         # Few rows: a 256-K dot per scale block with e4m3 codes pushes half the weight vregs;
         # the per-block f32 rescale grows with rows, so large buckets keep cfgs.
         tiles = dataclasses.replace(cfgs.tiles, tile_m=m_rows)
-        if m_rows > qblock_m:
+        fp8_lhs = m_rows <= fp8_lhs_m
+        if m_rows > qblock_m and not fp8_lhs:
             return dataclasses.replace(cfgs, tiles=tiles)
         return dataclasses.replace(
             cfgs,
             tiles=tiles,
             lhs_cfgs=dataclasses.replace(
-                cfgs.lhs_cfgs, quant_block_size=cfgs.rhs_cfgs.quant_block_size
+                cfgs.lhs_cfgs,
+                quant_block_size=cfgs.rhs_cfgs.quant_block_size,
+                **(
+                    {"quant_dtype": jnp.float8_e4m3fn.dtype, "row_scale": True}
+                    if fp8_lhs
+                    else {}
+                ),
             ),
             rhs_cfgs=dataclasses.replace(cfgs.rhs_cfgs, e4m3_codes=True),
         )
+
+    gmm1_fp8_lhs_m = (
+        tpu_envs.SGLANG_TPU_FUSED_RS_GMM1_FP8_LHS.get() if qblock_small_m else 0
+    )
 
     # --- GMM compute helpers ---
     @jax.named_scope("compute_gmm1_tile")
@@ -1041,7 +1054,7 @@ def kernel_main_fused_rs(
         if _ablate & {"nocompute", "nogmm1"}:
             return
         sem_id = gm_id % 2
-        _cfgs1 = _bucket_cfgs(cfgs1, m_rows)
+        _cfgs1 = _bucket_cfgs(cfgs1, m_rows, fp8_lhs_m=gmm1_fp8_lhs_m)
         k_cols = tile_k1 // num_lanes
         k_offset = k_id * k_cols
         lhs_data = gathered_lhs_2x_ref[
@@ -1063,8 +1076,11 @@ def kernel_main_fused_rs(
                 bias=w1_bias_tile.at[:, pl.ds(0, tile_n1)] if has_bias else None,
             )
             w1_weights = FusedWeightsRef(gate=w1_gate, up=w1_up)
-        if gmm1_pre_issue:
-            _gmm1_side_work(gm_id, n_id, k_id)
+        side = n_id == 0 and k_id == 0
+        if side and gmm1_side_order == 1:
+            _gmm1_gathers(gm_id)
+        if side and gmm1_side_order in (1, 3):
+            _gmm1_q8(gm_id)
         inner_kernel(
             lhs_data,
             w1_weights,
@@ -1084,17 +1100,23 @@ def kernel_main_fused_rs(
             _gm_id=0,
             _n_id=n_id,
         )
-        if not gmm1_pre_issue:
-            _gmm1_side_work(gm_id, n_id, k_id)
+        if side and gmm1_side_order == 2:
+            _gmm1_q8(gm_id)
+        if side and gmm1_side_order in (0, 2, 3):
+            _gmm1_gathers(gm_id)
+        if side and gmm1_side_order == 0:
+            _gmm1_q8(gm_id)
 
-    gmm1_pre_issue = tpu_envs.SGLANG_TPU_FUSED_RS_GMM1_PRE_ISSUE.get()
+    gmm1_side_order = tpu_envs.SGLANG_TPU_FUSED_RS_GMM1_SIDE_ORDER.get()
 
-    def _gmm1_side_work(gm_id, n_id, k_id):
-        if gather_in_gmm1 and n_id == 0 and k_id == 0:
+    def _gmm1_gathers(gm_id):
+        if gather_in_gmm1:
             _gather_prefix(gm_id + 1)
             if gather_b and not gather_b_gmm2:
                 _gather_b(gm_id + 1)
-        if q8_in_gmm1 and n_id == 0 and k_id == 0:
+
+    def _gmm1_q8(gm_id):
+        if q8_in_gmm1:
             # Straight-line code in the bucket branch: co-issues with the matmul (no shared
             # refs). Tiles 0 and 1 recompute tile 0's blocks from a stale ring; GMM1(2)
             # redoes them, and the epilogue covers the last two tiles in full.
@@ -1262,7 +1284,8 @@ def kernel_main_fused_rs(
         dst0 = m_s % _sls_g
         last = _num_idx_rows - 1
         for i in range(gather_in_gmm1):
-            src_row = _lhs_idx(jnp.minimum(m_s + i, last)) // _gather_div
+            row = m_s + i if gather_noclamp else jnp.minimum(m_s + i, last)
+            src_row = _lhs_idx(row) // _gather_div
             pltpu.make_async_copy(
                 src_ref=hidden_states_ref.at[pl.ds(src_row, 1), :, :],
                 dst_ref=gathered_lhs_2x_ref.at[g % 2, pl.ds(dst0 + i, 1), :, :],
@@ -1275,7 +1298,8 @@ def kernel_main_fused_rs(
         dst0 = m_s % _sls_g
         last = _num_idx_rows - 1
         for i in range(gather_in_gmm1, gather_in_gmm1 + gather_b):
-            src_row = _lhs_idx(jnp.minimum(m_s + i, last)) // _gather_div
+            row = m_s + i if gather_noclamp else jnp.minimum(m_s + i, last)
+            src_row = _lhs_idx(row) // _gather_div
             pltpu.make_async_copy(
                 src_ref=hidden_states_ref.at[pl.ds(src_row, 1), :, :],
                 dst_ref=gathered_lhs_2x_ref.at[g % 2, pl.ds(dst0 + i, 1), :, :],
@@ -1444,7 +1468,49 @@ def kernel_main_fused_rs(
 
     stg_of = [None]  # staging slot whose send semaphore the pieces signal
 
+    def _send_chunked(run_len, src, dst, pairs, dev):
+        """Runs of pair_chunk+ rows: pair_chunk-row DMAs, the last ending at the run's end;
+        shorter runs: the largest power-of-two piece at both ends. Overlaps rewrite the same
+        bytes. Returns the DMAs issued."""
+
+        def issue(b, off):
+            for s_ref, d_ref in pairs:
+                pltpu.make_async_remote_copy(
+                    src_ref=s_ref.at[pl.ds(src + off, b)],
+                    dst_ref=d_ref.at[pl.ds(dst + off, b)],
+                    send_sem=send_sems_ref.at[stg_of[0]],
+                    recv_sem=recv_sem_ref.at[0],
+                    device_id={ep_axis_name: dev},
+                    device_id_type=pltpu.DeviceIdType.MESH,
+                ).start()
+
+        def small(b):
+            issue(b, 0)
+
+            @pl.when(run_len != b)
+            def _():
+                issue(b, run_len - b)
+
+        def big():
+            def body(j, c):
+                issue(pair_chunk, jnp.minimum(j * pair_chunk, run_len - pair_chunk))
+                return c
+
+            lax.fori_loop(0, (run_len + pair_chunk - 1) // pair_chunk, body, 0)
+
+        sizes = [b for b in pair_pieces[::-1] if b < pair_chunk]
+        case = sum((run_len >= b).astype(jnp.int32) for b in sizes) + (
+            run_len >= pair_chunk
+        ).astype(jnp.int32)
+        lax.switch(
+            case,
+            [lambda: None] + [functools.partial(small, b) for b in sizes] + [big],
+        )
+        return _chunk_count(run_len, pair_chunk) * len(pairs)
+
     def _send_grouped(run_len, src, dst, pairs, dev):
+        if pair_chunk:
+            return _send_chunked(run_len, src, dst, pairs, dev)
         """_send_pieces for several (src_ref, dst_ref) pairs under one predicate per piece;
         offsets by masking (largest piece first), pieces >= 64 rows behind one branch."""
 
@@ -2794,6 +2860,14 @@ def kernel_main_fused_rs_fp8(
     )
 
 
+def _chunk_count(n, chunk):
+    """DMAs _send_chunked issues for a run of n rows."""
+    two = jnp.where((n & (n - 1)) == 0, 1, 2)
+    return jnp.where(
+        n >= chunk, (n + chunk - 1) // chunk, jnp.where(n == 0, 0, two)
+    ).astype(jnp.int32)
+
+
 def _pair_exchange_metadata(
     group_start: jax.Array,
     local_idx: jax.Array,
@@ -2808,6 +2882,7 @@ def _pair_exchange_metadata(
     num_blocks: int,
     src_table: bool = False,
     sls: int = 16,
+    chunk: int = 0,
 ) -> tuple[jax.Array, int, int]:
     """Append per-(tile, owner) run lengths and ranks to the local-rows metadata.
 
@@ -2843,9 +2918,13 @@ def _pair_exchange_metadata(
         run_len = counts[m_offset[1:]] - run_rank
     my_rank = group_offset[0] // size_group
     my_len = jnp.take(run_len, my_rank, axis=1)
-    pieces = sum(
-        ((my_len & b) != 0).astype(jnp.int32)
-        for b in (512, 256, 128, 64, 32, 16, 8, 4, 2, 1)
+    pieces = (
+        _chunk_count(my_len, chunk)
+        if chunk
+        else sum(
+            ((my_len & b) != 0).astype(jnp.int32)
+            for b in (512, 256, 128, 64, 32, 16, 8, 4, 2, 1)
+        )
     )
     total_recv = num_blocks * jnp.sum(pieces)
     head = group_start.at[2].set(total_recv.astype(jnp.int32))
@@ -3572,6 +3651,9 @@ def gmm_v2_fused_rs(
         raise ValueError(
             "pair_fp8_rows needs pair exchange with the tiled, unpadded output"
         )
+    pair_chunk = tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_CHUNK.get()
+    if pair_chunk and not (pair_exchange and q8_in_gmm1 and pair_mask_offsets):
+        raise ValueError("SGLANG_TPU_FUSED_RS_PAIR_CHUNK needs PAIR_MASK_OFFSETS")
     if pair_exchange:
         group_start, pair_meta_base, pair_meta_stride = _pair_exchange_metadata(
             group_start,
@@ -3587,6 +3669,7 @@ def gmm_v2_fused_rs(
             num_blocks=num_pair_blocks + (ep_size // 2 - 1 if pair_fp8_rows else 0),
             src_table=pair_src_table,
             sls=pltpu.get_tpu_info().get_sublane_tiling(out_dtype),
+            chunk=pair_chunk,
         )
         out_buf_init = jax.ShapeDtypeStruct(
             (num_pair_blocks * chunk_size * (top_k // ep_size), n2_cols, num_lanes),
@@ -3596,6 +3679,13 @@ def gmm_v2_fused_rs(
         p = primary_idx_ref.astype(jnp.int32)
         p = jnp.pad(p, (0, p.shape[0] % 2))
         primary_idx_ref = p[0::2] | (p[1::2] << 16)
+    gather_noclamp = (
+        bool(gather_in_gmm1)
+        and not idx16
+        and tpu_envs.SGLANG_TPU_FUSED_RS_GATHER_NOCLAMP.get()
+    )
+    if gather_noclamp:
+        primary_idx_ref = jnp.pad(primary_idx_ref, (0, tile_m))
 
     pallas_inputs = (
         group_sizes,
@@ -3667,12 +3757,16 @@ def gmm_v2_fused_rs(
         kernel_kwargs["pair_mask_offsets"] = pair_mask_offsets
         kernel_kwargs["pair_send_bucket"] = pair_send_bucket
         kernel_kwargs["pair_src_table"] = pair_src_table
+        if pair_chunk:
+            kernel_kwargs["pair_chunk"] = pair_chunk
     if gather_in_gmm1:
         if not expert_tp:
             raise ValueError("gather_in_gmm1 needs expert TP")
         # rows past a tile land in the buffer's slack: at most tile_m - 16 (fp8 layers' tiles
         # are smaller than the fp4 ones)
         kernel_kwargs["gather_in_gmm1"] = max(0, min(gather_in_gmm1, tile_m - 16))
+        if gather_noclamp:
+            kernel_kwargs["gather_noclamp"] = True
     # the prefix and the B rows share the buffer slack (fp8 layers' smaller tiles get none)
     gather_b = max(
         0, min(gather_b, tile_m - 16 - kernel_kwargs.get("gather_in_gmm1", 0))

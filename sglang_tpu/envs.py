@@ -728,9 +728,13 @@ class TpuEnvs:
     # Fused-RS GMM1 (fused activation, whole K): matmul gate and up column blocks in pairs and
     # finish each pair's activation and store while the next pair runs (same ops; exact).
     SGLANG_TPU_FUSED_RS_GMM1_PAIR_EPI = EnvBool(False)
-    # GATHER_IN_GMM1 / Q8_IN_GMM1 work placed ahead of the matmuls in the GMM1 bucket branch
-    # (program order only; the LLO scheduler otherwise leaves it after the last push).
-    SGLANG_TPU_FUSED_RS_GMM1_PRE_ISSUE = EnvBool(False)
+    # Program order of the GMM1 bucket branch's side work (a DMA start orders the vector
+    # accesses around it): 0 matmul, gathers, q8; 1 gathers, q8, matmul; 2 matmul, q8,
+    # gathers; 3 q8, matmul, gathers.
+    SGLANG_TPU_FUSED_RS_GMM1_SIDE_ORDER = EnvInt(0)
+    # Fused-RS W4A16 GMM1, row buckets up to this many rows: rows requantized to e4m3 with a
+    # row scale in the kernel, e4m3 x e4m3-code dots per 256-K block (fp8 MXU rate; study).
+    SGLANG_TPU_FUSED_RS_GMM1_FP8_LHS = EnvInt(0)
     # Fused-RS: extra row buckets (comma list, multiples of the sublane tiling) added
     # to the power-of-two buckets; exact.
     SGLANG_TPU_FUSED_RS_EXTRA_M_BUCKETS = EnvStr(None)
@@ -757,11 +761,18 @@ class TpuEnvs:
     # With GATHER_IN_GMM1: the next N row gathers of tile g + 1 as well, on their own semaphore,
     # waited only when the tile has more rows than the GMM1 prefix (else one tile later).
     SGLANG_TPU_FUSED_RS_GATHER_B = EnvInt(0)
+    # With GATHER_IN_GMM1: the row indices get tile_m zero entries of slack so the
+    # unconditional gathers past the last row read them unclamped (two scalar ops per DMA).
+    SGLANG_TPU_FUSED_RS_GATHER_NOCLAMP = EnvBool(False)
     # GATHER_B rows are issued in GMM2(g)'s straight-line code instead of GMM1(g)'s.
     SGLANG_TPU_FUSED_RS_GATHER_B_GMM2 = EnvBool(False)
     # e4m3 pair path: piece offsets by masking the run length (no running sum), the q8 and
     # scale DMAs of a piece under one predicate, pieces >= 64 rows behind one branch.
     SGLANG_TPU_FUSED_RS_PAIR_MASK_OFFSETS = EnvBool(False)
+    # With PAIR_MASK_OFFSETS: a run goes out as N-row DMAs (the last one overlapping) when it
+    # has N+ rows, else as two overlapping power-of-two pieces, under one branch, instead of
+    # a predicated site per set bit (same bytes; 0 = off).
+    SGLANG_TPU_FUSED_RS_PAIR_CHUNK = EnvInt(0)
     # With Q8_IN_GMM1: a tile's partial rows go to the sibling's ring as one DMA of the tile's
     # row bucket, issued at the end of the GMM2 bucket branch (the ring slot is private to
     # the tile; the rows past the tile are never read) instead of power-of-two pieces.
