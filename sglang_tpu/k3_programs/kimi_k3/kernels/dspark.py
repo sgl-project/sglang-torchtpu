@@ -104,6 +104,10 @@ class DraftConfig:
     # KernelConfig.ring_draft_anchor_late_wait: an anchor row's owner waits
     # for its 31 sends at the kernel's end, not in the prologue.
     anchor_late_wait: bool = False
+    # KernelConfig.ring_draft_local_anchor (the single op, with the decoder's
+    # replicated embedding): every rank reads the anchor rows from the
+    # ``embed_full`` table operand, no owner broadcast.
+    local_anchor: bool = False
 
     @property
     def q_width(self) -> int:
@@ -1417,6 +1421,9 @@ def _make_body(
             scalars, aux_hbm, positions_hbm, logits_hbm, previous_hbm = args[:5]
             refs = args[5:]
         weights = dict(zip(WEIGHT_NAMES, refs[: len(WEIGHT_NAMES)], strict=True))
+        if c.local_anchor:  # the replicated [V, hidden] table, after the weights
+            embed_full = refs[len(WEIGHT_NAMES)]
+            refs = refs[: len(WEIGHT_NAMES)] + refs[len(WEIGHT_NAMES) + 1 :]
         cache_in = refs[len(WEIGHT_NAMES)]
         if epilogue:
             tokens_out, rows_out = refs[len(WEIGHT_NAMES) + 1 : len(WEIGHT_NAMES) + 3]
@@ -1906,6 +1913,16 @@ def _make_body(
         owner = anchor_token // vocab  # [R]
 
         for j in range(R):
+            if c.local_anchor:
+                # DraftConfig.local_anchor: the row from the replicated table,
+                # the owner's block of the same 16 rows and the same packing.
+                embed_start = pl.multiple_of((anchor_token[j] // 16) * 16, 16)
+                item = copy(embed_full.at[pl.ds(embed_start, 16)], embed_blk, 10 + j)
+                item.start()
+                item.wait()
+                row = _select_rows(_f32(embed_blk[...]), anchor_token[j] % 16, 1)
+                bcast_buf[j] = pack(_bf16(row))
+                continue
 
             @pl.when(rank == owner[j])
             def send_anchor_row(j=j):
@@ -1934,7 +1951,7 @@ def _make_body(
             """DraftConfig.anchor_late_wait: the owners' sends of their anchor
             rows, left in flight by the prologue, waited at the end (bcast_buf
             is not written again)."""
-            if not c.anchor_late_wait:
+            if not c.anchor_late_wait or c.local_anchor:
                 return
             for j in range(R):
 
@@ -1949,6 +1966,8 @@ def _make_body(
                         ).wait_send()
 
         def receive_anchor_rows():
+            if c.local_anchor:  # (each rank read its own)
+                return
             for j in range(R):
 
                 @pl.when(rank != owner[j])
@@ -2522,6 +2541,7 @@ def make_fused_draft(
         *,
         scalar_operands=None,
     ):
+        tables = (weights["embed_full"][0],) if c.local_anchor else ()
         weights = {name: weights[name][0] for name in WEIGHT_NAMES}
         if R == 1:
             # The single-request operands carry no request axis.
@@ -2556,7 +2576,8 @@ def make_fused_draft(
                 (aux.shape[0], rows, aux.shape[-1]), aux.dtype
             )
         in_specs = [
-            pl.BlockSpec(memory_space=tpu.HBM) for _ in range(4 + len(WEIGHT_NAMES) + 1)
+            pl.BlockSpec(memory_space=tpu.HBM)
+            for _ in range(4 + len(WEIGHT_NAMES) + len(tables) + 1)
         ]
         out_specs = [
             pl.BlockSpec(memory_space=tpu.HBM) for _ in range(2 if epilogue else 3)
@@ -2617,7 +2638,7 @@ def make_fused_draft(
             tpu.SemaphoreType.DMA((2 * SEMS_PER_SLOT,)),
         )
         cache_index = (
-            1 + 4 + len(WEIGHT_NAMES)
+            1 + 4 + len(WEIGHT_NAMES) + len(tables)
         )  # scalars, aux, positions, logits, previous, weights
         out_shape = (
             jax.ShapeDtypeStruct((R, 128), jnp.int32),
@@ -2651,6 +2672,7 @@ def make_fused_draft(
             logits,
             previous,
             *[weights[name] for name in WEIGHT_NAMES],
+            *tables,
             cache,
         )
         if epilogue:

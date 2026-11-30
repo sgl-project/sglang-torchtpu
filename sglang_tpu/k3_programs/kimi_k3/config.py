@@ -565,6 +565,13 @@ class KernelConfig:
     # fc all-reduce, which every rank then waits for). The same rows
     # (bit-identical).
     ring_draft_anchor_late_wait: bool = False
+    # With decode_embedding_replicated and ring_draft_with_verify: the ring
+    # draft kernel reads each request's anchor row from the decoder's
+    # replicated [V, hidden] embedding (an operand of the verify's op), on
+    # every rank, instead of the anchor's owner sending it to the 31 peers
+    # (31 copies of its 14 KB row from one rank, on the path to the fc
+    # all-reduce). The same rows (bit-identical).
+    ring_draft_local_anchor: bool = False
     # MLA DSpark drafts with FP8 pools: the DCP attention stages its pages as
     # [span * 512, 640] in the MXU's native tile (each page DMA retiles a pool
     # block, as attention DP2's plain decode does) instead of the pool's

@@ -933,6 +933,84 @@ class TestRingDraftDecides(CustomTestCase):
             )
 
 
+class TestRingDraftLocalAnchor(CustomTestCase):
+    """KernelConfig.ring_draft_local_anchor: the single op takes the decoder's
+    replicated embedding (``embedding_full``) as its ``embed_full`` weight --
+    from the verify's own operand, not the draft's -- and the draft's
+    operands leave it out; the kernel reads the anchor rows from it."""
+
+    def test_the_table_comes_from_the_decoder(self):
+        import dataclasses
+
+        from sglang_tpu.k3_programs.kimi_k3 import decode_ops
+
+        d, control = TestRingDraftWithVerify._draft(self), Control(3, 1, 64)
+        d.config = dataclasses.replace(d.config, local_anchor=True)
+        d.single_names = ("w", "embed_full")
+        d.target_weights = {"embed_full": "embedding_full"}
+        d.weights = {"w": "weight"}
+        self.assertEqual(d.single_operands()[0], "weight")
+        self.assertNotIn("embed_full", d.single_operands())
+        seen = {}
+
+        def make_fused_draft(*a, **k):
+            def local(weights, *rest):
+                seen["weights"] = dict(weights)
+                return ("vector", "ring2", "pos2")
+
+            return local
+
+        with mock.patch.object(dspark, "make_fused_draft", make_fused_draft):
+            step, d_in, d_out, donated, _ = d.single_parts(control)
+        self.assertEqual(donated, (2, 3))  # the ring and positions follow both weights
+        self.assertEqual(len(d_in), 2 + 8)
+        captured = {}
+
+        def register_op(name, mesh, body, in_specs, out_specs, **kwargs):
+            captured["body"], captured["donate"] = body, kwargs["donate_argnums"]
+            return body
+
+        def verify_parts(aux_layers, ctl, rates, decides=False):
+            def verify(*args):
+                return "logits", "aux", jnp.zeros((1, 2), jnp.int32), "conv", "rec"
+
+            return verify, (P(),) * 3, (P(),) * 5, (1,), "vkey"
+
+        def fake_step(*args):
+            seen["step"] = args
+            return ("vector", "ring2", "pos2", "emitted", "next", "state2")
+
+        ops = object.__new__(decode_ops.DecodeOps)
+        ops.names, ops.mesh, ops._ops = ("x", "embedding_full"), None, {}
+        with (
+            mock.patch.object(ops, "_verify_parts", verify_parts, create=True),
+            mock.patch.object(
+                d,
+                "single_parts",
+                lambda ctl, packet=False: (fake_step, d_in, d_out, donated, "dkey"),
+                create=True,
+            ),
+            mock.patch.object(decode_ops, "register_op", register_op),
+        ):
+            ops._build_verify_draft(d, K31_AUX, control)
+        rows = dspark.ROWS
+        ids = jnp.zeros(3 * rows + 1 + rows * control.pages, jnp.int32)
+        state = jnp.zeros(control.size, jnp.int32)
+        captured["body"](
+            "x0",
+            "table",
+            "w",
+            "ring",
+            "pos",
+            "prev",
+            ids,
+            state,
+            jnp.ones(1, jnp.int32),
+        )
+        self.assertEqual(seen["step"][:4], ("w", "table", "ring", "pos"))
+        self.assertEqual(captured["donate"], (1, 3, 4))
+
+
 class TestDraftRevision(CustomTestCase):
     def test_revision_pinned_checkpoint(self):
         with mock.patch(

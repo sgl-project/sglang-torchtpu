@@ -284,7 +284,17 @@ class DsparkDraft:
             epilogue_kernel=kernel_config.active().ring_draft_epilogue_kernel,
             decides=kernel_config.active().ring_draft_decides,
             anchor_late_wait=kernel_config.active().ring_draft_anchor_late_wait,
+            local_anchor=kernel_config.active().ring_draft_local_anchor,
         )
+        if self.config.local_anchor and not (
+            kernel_config.active().decode_embedding_replicated
+            and kernel_config.active().ring_draft_with_verify
+        ):
+            raise ValueError(
+                "ring_draft_local_anchor reads the decoder's replicated embedding "
+                "inside the verify's op (decode_embedding_replicated, "
+                "ring_draft_with_verify)"
+            )
         self.mesh, self.rank = kernel_mesh(AXIS, TP_SIZE)
         if self.rank == 0:
             for width, rates in (synthetic_rates_by_width or {}).items():
@@ -302,6 +312,10 @@ class DsparkDraft:
                     1 + sum(synthetic_rates),
                 )
         self.names = tuple(self.dspark.WEIGHT_NAMES)
+        if self.config.local_anchor:
+            # The single op also takes the decoder's [V, hidden] table.
+            self.single_names = (*self.names, "embed_full")
+            self.target_weights = {"embed_full": "embedding_full"}
         self.max_position = int(max_position)
         self.weights: dict[str, torch.Tensor] = {}
         self._presharded = (
@@ -521,7 +535,14 @@ class DsparkDraft:
             )
         else:
             ring = (state.cache, state.positions)
-        return (*(self.weights[n] for n in self.names), *ring)
+        return (
+            *(
+                self.weights[n]
+                for n in getattr(self, "single_names", self.names)
+                if n not in self.target_weights
+            ),
+            *ring,
+        )
 
     def single_parts(self, control: Any, packet: bool = False, defer: bool = False):
         """``(step, in_specs, out_specs, donated, export key)`` of the single op
@@ -533,7 +554,8 @@ class DsparkDraft:
             raise NotImplementedError(
                 "the ring draft's single op has no verify packet or deferred commit"
             )
-        dspark, rows, names = self.dspark, self.dspark.ROWS, self.names
+        dspark, rows = self.dspark, self.dspark.ROWS
+        names = getattr(self, "single_names", self.names)  # (+ embed_full)
         epilogue = self.config.epilogue_kernel
         local = dspark.make_fused_draft(
             self.config,
