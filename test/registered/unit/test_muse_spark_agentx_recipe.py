@@ -127,6 +127,17 @@ class TestAgentxRecipes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 windowed_draft.windowed_config(config)
 
+    def test_runtime_headroom_above_16_running(self):
+        def frac(conc, **kw):
+            cfg = agentx.config_for(conc, draft_model_path="/d", **kw)
+            return cfg["server_args"]["mem_fraction_static"]
+
+        self.assertEqual(frac(32), 0.93)
+        self.assertEqual(frac(26), 0.93)
+        for conc in (10, 16, 22):
+            self.assertEqual(frac(conc), 0.95)
+        self.assertEqual(frac(32, mk_prefill=False), 0.95)
+
     def test_summary_definitions(self):
         def record(start_s, e2e_s, ttft_s, prompt, completion, **extra):
             itl = (e2e_s - ttft_s) / (completion - 1)

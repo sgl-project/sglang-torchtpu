@@ -139,7 +139,8 @@ lm-eval wrapper against that server, and that wrapper is private. This repo's
 All points share the same base:
 - fp8 KV in the SEQ_ALONG_LANE layout, with 256-token pages, batched-RPA prefill
   and megakernel decode;
-- a 0.0625 sliding-window pool and `mem_fraction_static` 0.95;
+- a 0.0625 sliding-window pool and `mem_fraction_static` 0.95 (0.93 above 16 running
+  requests on TP);
 - FCFS admission;
 - HiCache over raiden, `page_first_fused`;
 - DFlash verifying 8 tokens, narrowing to 4 once *min* or more requests decode;

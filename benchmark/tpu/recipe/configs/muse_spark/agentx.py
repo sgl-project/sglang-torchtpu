@@ -429,6 +429,10 @@ def config_for(
             if moe_mode == "tp":
                 # Gated on the TP program only (GSM8K c22); EP keeps its measured env.
                 env.update(MK_PREFILL_LARGE_ENV)
+                if running > 16:
+                    # The 0.95 headroom (4.7 GB) ran out on c32's first step beside the
+                    # 8192-token programs and 20 request buckets (RESOURCE_EXHAUSTED).
+                    args["mem_fraction_static"] = 0.93
     if mk_qblock:
         # Block-256 requantized fp4 experts (main #2131) and the key-column mask.
         env["SGLANG_TPU_MUSE_MK_QBLOCK"] = str(mk_qblock)
