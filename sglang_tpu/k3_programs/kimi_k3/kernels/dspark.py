@@ -1373,6 +1373,7 @@ def _make_body(
     requests: int = 1,
     epilogue: bool = False,
     decides: bool = False,
+    local_anchor: bool = False,
 ):
     """``stop_after`` (profiling): end the kernel after a phase (``STOP_POINTS``);
     outputs are incomplete, timing only. ``host_bf16`` sends the cross-host
@@ -1421,7 +1422,7 @@ def _make_body(
             scalars, aux_hbm, positions_hbm, logits_hbm, previous_hbm = args[:5]
             refs = args[5:]
         weights = dict(zip(WEIGHT_NAMES, refs[: len(WEIGHT_NAMES)], strict=True))
-        if c.local_anchor:  # the replicated [V, hidden] table, after the weights
+        if local_anchor:  # the replicated [V, hidden] table, after the weights
             embed_full = refs[len(WEIGHT_NAMES)]
             refs = refs[: len(WEIGHT_NAMES)] + refs[len(WEIGHT_NAMES) + 1 :]
         cache_in = refs[len(WEIGHT_NAMES)]
@@ -1913,7 +1914,7 @@ def _make_body(
         owner = anchor_token // vocab  # [R]
 
         for j in range(R):
-            if c.local_anchor:
+            if local_anchor:
                 # DraftConfig.local_anchor: the row from the replicated table,
                 # the owner's block of the same 16 rows and the same packing.
                 embed_start = pl.multiple_of((anchor_token[j] // 16) * 16, 16)
@@ -1951,7 +1952,7 @@ def _make_body(
             """DraftConfig.anchor_late_wait: the owners' sends of their anchor
             rows, left in flight by the prologue, waited at the end (bcast_buf
             is not written again)."""
-            if not c.anchor_late_wait or c.local_anchor:
+            if not c.anchor_late_wait or local_anchor:
                 return
             for j in range(R):
 
@@ -1966,7 +1967,7 @@ def _make_body(
                         ).wait_send()
 
         def receive_anchor_rows():
-            if c.local_anchor:  # (each rank read its own)
+            if local_anchor:  # (each rank read its own)
                 return
             for j in range(R):
 
@@ -2487,6 +2488,7 @@ def make_fused_draft(
     requests: int = 1,
     epilogue: bool = False,
     decides: bool = False,
+    local_anchor: bool = False,
 ):
     """``(weights, cache, positions, aux, logits, previous, positions0, forced_counts[, forced_anchors])`` ->
     ``(vectors [R, 128] int32, cache, positions)``.
@@ -2521,12 +2523,16 @@ def make_fused_draft(
         raise ValueError("the draft epilogue takes one request's per-rank call")
     if decides and not epilogue:
         raise ValueError("the draft decides with its epilogue (it reads the ids)")
+    if local_anchor and not local_only:
+        raise ValueError("the local anchor table comes with the single op's weights")
     eps = c.eps if eps is None else eps
     window, hidden = c.window, c.hidden
     R, T = requests, requests * rows
     packed = T * CHUNK // 256  # FP32 rows holding one BF16 [T, 896] chunk
     _, rope_rows, rope_dtype = _rope_window(c)
-    body = _make_body(c, block, eps, stop_after, host_bf16, requests, epilogue, decides)
+    body = _make_body(
+        c, block, eps, stop_after, host_bf16, requests, epilogue, decides, local_anchor
+    )
 
     def local(
         weights,
@@ -2541,7 +2547,7 @@ def make_fused_draft(
         *,
         scalar_operands=None,
     ):
-        tables = (weights["embed_full"][0],) if c.local_anchor else ()
+        tables = (weights["embed_full"][0],) if local_anchor else ()
         weights = {name: weights[name][0] for name in WEIGHT_NAMES}
         if R == 1:
             # The single-request operands carry no request axis.

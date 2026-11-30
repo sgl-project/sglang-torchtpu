@@ -1010,6 +1010,17 @@ class TestRingDraftLocalAnchor(CustomTestCase):
         self.assertEqual(seen["step"][:4], ("w", "table", "ring", "pos"))
         self.assertEqual(captured["donate"], (1, 3, 4))
 
+    def test_only_the_single_op_reads_the_table(self):
+        # The standalone ops (first-step drafts) keep the owner broadcast:
+        # the table operand comes with the single op's weights only.
+        with self.assertRaises(ValueError):
+            dspark.make_fused_draft(
+                dspark.DraftConfig(local_anchor=True),
+                SimpleNamespace(size=dspark.RANKS),
+                dspark.ROWS,
+                local_anchor=True,
+            )
+
 
 class TestDraftRevision(CustomTestCase):
     def test_revision_pinned_checkpoint(self):

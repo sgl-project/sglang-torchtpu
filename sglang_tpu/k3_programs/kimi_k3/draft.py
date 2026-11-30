@@ -565,6 +565,7 @@ class DsparkDraft:
             local_only=True,
             epilogue=epilogue,
             decides=self.config.decides,
+            local_anchor=self.config.local_anchor,
         )
         count = len(names)
         lean = self.config.lean_epilogue
