@@ -82,7 +82,7 @@ class SparseDecodeConfig:
     k256_strip_mode: str = "wide"  # "wide" (cand_w8_zi default: 2048 at m<=16, 1024 at m<=64), "adaptive", "fixed512"
     k256_dual_mode: str = "hybrid"  # "vstage", "dual", "hybrid" (dual at m<=16, vstage at m>=32)
     nc_split512: bool = False  # opt-in: sub-tile N into <=512-col sub-strips inside _fp4_gmm_chunked
-    nc1024_small_m: bool | None = None  # None = auto (True for B>=256 or standalone; False in b1_moe_b2* B<=128)
+    nc1024_small_m: bool | None = None  # None = auto (True standalone/L61-no-B2; False in B1+MoE+B2(+RPA))
     k512_chain: bool = False  # opt-in: chain K256 MXU FP32 dots across scale_block=512 before 1x VPU scale
     unroll_strips: bool = False  # opt-in: Python-unroll n_strips <= 4 to avoid Ghostfish sbr MXU drains
     route_rb16_mode: int = 0  # 0 = cand_w8_zi rb=64 routing; 1 = 2-pass rb=16; 2 = 2-pass rb=16 unrolled
@@ -4174,51 +4174,74 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         on_experts_done_fn()
 
     # 7. Contiguous EP-1 multi-row Reduce-Scatter.
-    if cfg.rs_wire_bf16:
-        if (cfg.fast_b64_epi_pro and batch_size <= 64) or (
-            cfg.fast_gs and batch_size <= 256
-        ):
-            cast_step = min(batch_size, 32)
-            for r0 in range(0, batch_size, cast_step):
-                rs_send_bf16[pl.ds(r0, cast_step), :, :] = accum_3d[
-                    pl.ds(r0, cast_step), :, :
-                ].astype(jnp.bfloat16)
+    use_stagger_rs = use_pair_rs and (
+        (batch_size >= 128) or (ep == 16 and batch_size >= 64)
+    )
+    pipe_pair_cast = (
+        use_stagger_rs
+        and cfg.rs_wire_bf16
+        and (batch_size >= 128)
+        and (not wait_entry_barrier)
+    )
+    if not pipe_pair_cast:
+        if cfg.rs_wire_bf16:
+            if (cfg.fast_b64_epi_pro and batch_size <= 64) or (
+                cfg.fast_gs and batch_size <= 256
+            ):
+                cast_step = min(batch_size, 32)
+                for r0 in range(0, batch_size, cast_step):
+                    rs_send_bf16[pl.ds(r0, cast_step), :, :] = accum_3d[
+                        pl.ds(r0, cast_step), :, :
+                    ].astype(jnp.bfloat16)
+            else:
+                cast_rc = 16 if (cfg.fast_gs and batch_size >= 128) else min(batch_size, 8)
+
+                def _cast_rs_chunk(ci, _):
+                    r0 = ci * cast_rc
+                    rs_send_bf16[pl.ds(r0, cast_rc), :, :] = accum_3d[
+                        pl.ds(r0, cast_rc), :, :
+                    ].astype(jnp.bfloat16)
+                    return _
+
+                lax.fori_loop(0, batch_size // cast_rc, _cast_rs_chunk, jnp.int32(0))
+            rs_src_ref = rs_send_bf16
         else:
-            cast_rc = 16 if (cfg.fast_gs and batch_size >= 128) else min(batch_size, 8)
+            rs_src_ref = accum_3d
 
-            def _cast_rs_chunk(ci, _):
-                r0 = ci * cast_rc
-                rs_send_bf16[pl.ds(r0, cast_rc), :, :] = accum_3d[
-                    pl.ds(r0, cast_rc), :, :
-                ].astype(jnp.bfloat16)
-                return _
-
-            lax.fori_loop(0, batch_size // cast_rc, _cast_rs_chunk, jnp.int32(0))
-        rs_src_ref = rs_send_bf16
-    else:
-        rs_src_ref = accum_3d
-
-    if wait_entry_barrier:
-        pl.semaphore_wait(barrier_sem, ep)
+        if wait_entry_barrier:
+            pl.semaphore_wait(barrier_sem, ep)
 
     if use_pair_rs:
         # 2-stage intra-chip XOR=1 paired Reduce-Scatter: exchanges partner blocks over
         # the 733 GB/s die-to-die link first, cutting off-chip/inter-host ICI sends by >50%!
+        # When use_stagger_rs is True (B>=128 or EP=16 B>=64), schedules off-chip ICI in a
+        # conflict-free staggered ring and pipelines per-partner wire casts at B>=128.
         num_chips_rs = ep // 2
         core_rs = me & jnp.int32(1)
         chip_rs = me >> 1
         partner_rs = jnp.bitwise_xor(me, jnp.int32(1))
+        if pipe_pair_cast:
+            rs_src_ref = rs_send_bf16
 
+        p1_slots = list(range(1, num_chips_rs)) + [0] if use_stagger_rs else range(num_chips_rs)
         p1_ops = []
-        for c in range(num_chips_rs):
-            dest_for_partner = jnp.int32(2 * c) + (jnp.int32(1) - core_rs)
+        for slot in p1_slots:
+            c_dyn = (
+                (chip_rs + jnp.int32(slot)) % jnp.int32(num_chips_rs)
+                if use_stagger_rs
+                else jnp.int32(slot)
+            )
+            dest_for_partner = jnp.int32(2) * c_dyn + (jnp.int32(1) - core_rs)
+            r_p = dest_for_partner * rows_per_rank
+            if pipe_pair_cast:
+                rs_send_bf16[pl.ds(r_p, rows_per_rank), :, :] = accum_3d[
+                    pl.ds(r_p, rows_per_rank), :, :
+                ].astype(jnp.bfloat16)
             op_p = pltpu.make_async_remote_copy(
-                rs_src_ref.at[
-                    pl.ds(dest_for_partner * rows_per_rank, rows_per_rank), :, :
-                ],
-                rs_pair_recv.at[c],
-                rs_pair_ssem.at[c],
-                rs_pair_rsem.at[c],
+                rs_src_ref.at[pl.ds(r_p, rows_per_rank), :, :],
+                rs_pair_recv.at[slot],
+                rs_pair_ssem.at[slot],
+                rs_pair_rsem.at[slot],
                 device_id={ep_axis_name: partner_rs},
                 device_id_type=pl.DeviceIdType.MESH,
             )
@@ -4226,34 +4249,48 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             p1_ops.append(op_p)
 
         chip_ops = []
-        for c in range(num_chips_rs):
+        for slot in range(1 if use_stagger_rs else 0, num_chips_rs):
             pltpu.make_async_copy(
-                rs_pair_recv.at[c], rs_pair_recv.at[c], rs_pair_rsem.at[c]
+                rs_pair_recv.at[slot], rs_pair_recv.at[slot], rs_pair_rsem.at[slot]
             ).wait()
-            target_rank = jnp.int32(2 * c) + core_rs
+            c_dyn = (
+                (chip_rs + jnp.int32(slot)) % jnp.int32(num_chips_rs)
+                if use_stagger_rs
+                else jnp.int32(slot)
+            )
+            target_rank = jnp.int32(2) * c_dyn + core_rs
 
-            @pl.when(c != chip_rs)
-            def _sum_and_send_chip(c=c, target_rank=target_rank):
+            def _prep_chip_send(slot=slot, target_rank=target_rank):
                 r_off = target_rank * rows_per_rank
                 pair_f32 = accum_3d[
                     pl.ds(r_off, rows_per_rank), :, :
-                ] + rs_pair_recv[c].astype(jnp.float32)
-                rs_chip_send[c] = pair_f32.astype(rs_chip_send.dtype)
+                ] + rs_pair_recv[slot].astype(jnp.float32)
+                rs_chip_send[slot] = pair_f32.astype(rs_chip_send.dtype)
 
             op_c = pltpu.make_async_remote_copy(
-                rs_chip_send.at[c],
+                rs_chip_send.at[slot],
                 rs_chip_recv.at[chip_rs],
-                rs_chip_ssem.at[c],
+                rs_chip_ssem.at[slot],
                 rs_chip_rsem,
                 device_id={ep_axis_name: target_rank},
                 device_id_type=pl.DeviceIdType.MESH,
             )
-            chip_ops.append((c, op_c))
+            chip_ops.append((slot, op_c))
 
-            @pl.when(c != chip_rs)
-            def _start_chip_rs(_op=op_c):
-                _op.start()
+            if use_stagger_rs:
+                _prep_chip_send()
+                op_c.start()
+            else:
 
+                @pl.when(slot != chip_rs)
+                def _run_chip_rs(_prep=_prep_chip_send, _op=op_c):
+                    _prep()
+                    _op.start()
+
+        if use_stagger_rs:
+            pltpu.make_async_copy(
+                rs_pair_recv.at[0], rs_pair_recv.at[0], rs_pair_rsem.at[0]
+            ).wait()
         pltpu.make_async_copy(
             rs_chip_recv.at[pl.ds(0, num_chips_rs - 1)],
             rs_chip_recv.at[pl.ds(0, num_chips_rs - 1)],
@@ -4266,9 +4303,10 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             r0 = ci * red_rc
             acc = accum_3d[pl.ds(me * rows_per_rank + r0, red_rc), :, :]
             for c in range(num_chips_rs):
+                pair_slot = 0 if use_stagger_rs else c
                 part_c = jnp.where(
                     c == chip_rs,
-                    rs_pair_recv[c, pl.ds(r0, red_rc), :, :].astype(jnp.float32),
+                    rs_pair_recv[pair_slot, pl.ds(r0, red_rc), :, :].astype(jnp.float32),
                     rs_chip_recv[c, pl.ds(r0, red_rc), :, :].astype(jnp.float32),
                 )
                 acc = acc + part_c
@@ -4282,11 +4320,14 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         def _finish_rs_sends():
             for op_p in p1_ops:
                 op_p.wait_send()
-            for c, op_c in chip_ops:
+            for slot, op_c in chip_ops:
+                if use_stagger_rs:
+                    op_c.wait_send()
+                else:
 
-                @pl.when(c != chip_rs)
-                def _wc(_op=op_c):
-                    _op.wait_send()
+                    @pl.when(slot != chip_rs)
+                    def _wc(_op=op_c):
+                        _op.wait_send()
 
     elif rows_per_rank == 0:
         if return_sharded or cfg.pair_rs or cfg.bridge_ag:
@@ -4405,6 +4446,9 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             _write_sharded_owner_out(output_ref, owner_3d, rows_per_rank)
     elif cfg.bridge_ag:
         # 8A. 2-Stage Chip-Hierarchical Bridge All-Gather (halves off-chip ICI!).
+        # At EP=16, schedules Stage 1/2 across a staggered conflict-free ring so no two
+        # senders target the same chip on the same step without @pl.when branches.
+        use_stagger_bag = ep == 16
         num_chips = ep // 2
         my_chip = me >> 1
         my_par = me & 1
@@ -4422,22 +4466,32 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         )
         mate_op.start()
 
+        bag_slots = range(1 if use_stagger_bag else 0, num_chips)
         s1_ops = []
-        for c in range(num_chips):
-            dest = jnp.int32(c * 2) + my_par
+        for slot in bag_slots:
+            c_dyn = (
+                (my_chip + jnp.int32(slot)) % jnp.int32(num_chips)
+                if use_stagger_bag
+                else jnp.int32(slot)
+            )
+            dest = jnp.int32(2) * c_dyn + my_par
+            sem_idx = slot if use_stagger_bag else (1 + slot)
             op = pltpu.make_async_remote_copy(
                 owner_3d,
                 fan_3d_buf.at[pl.ds(my_row_off, rows_per_rank), :, :],
-                fan_send_sem.at[1 + c],
+                fan_send_sem.at[sem_idx],
                 fan_recv_sem,
                 device_id={ep_axis_name: dest},
                 device_id_type=pl.DeviceIdType.MESH,
             )
-            s1_ops.append((c, op))
+            s1_ops.append((slot, op))
+            if use_stagger_bag:
+                op.start()
+            else:
 
-            @pl.when(my_chip != c)
-            def _start_s1(_op=op):
-                _op.start()
+                @pl.when(my_chip != slot)
+                def _start_s1(_op=op):
+                    _op.start()
 
         s1_recv_rows = num_chips * rows_per_rank
         pltpu.make_async_copy(
@@ -4447,22 +4501,31 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         ).wait()
 
         s2_ops = []
-        for c in range(num_chips):
-            src_rank = jnp.int32(c * 2) + my_par
+        for slot in bag_slots:
+            c_dyn = (
+                (my_chip + jnp.int32(slot)) % jnp.int32(num_chips)
+                if use_stagger_bag
+                else jnp.int32(slot)
+            )
+            src_rank = jnp.int32(2) * c_dyn + my_par
             r_off = src_rank * rows_per_rank
+            sem_idx = (slot - 1) if use_stagger_bag else slot
             op2 = pltpu.make_async_remote_copy(
                 fan_3d_buf.at[pl.ds(r_off, rows_per_rank), :, :],
                 fan_3d_buf.at[pl.ds(r_off, rows_per_rank), :, :],
-                fan_s2_send_sem.at[c],
+                fan_s2_send_sem.at[sem_idx],
                 fan_s2_recv_sem,
                 device_id={ep_axis_name: mate},
                 device_id_type=pl.DeviceIdType.MESH,
             )
-            s2_ops.append((c, op2))
+            s2_ops.append((slot, op2))
+            if use_stagger_bag:
+                op2.start()
+            else:
 
-            @pl.when(my_chip != c)
-            def _start_s2(_op=op2):
-                _op.start()
+                @pl.when(my_chip != slot)
+                def _start_s2(_op=op2):
+                    _op.start()
 
         s2_recv_rows = (num_chips - 1) * rows_per_rank
         pltpu.make_async_copy(
@@ -4479,17 +4542,15 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 ].reshape(out_rc, _H)
 
         mate_op.wait_send()
-        for c, op in s1_ops:
+        for ops in (s1_ops, s2_ops):
+            for slot, op in ops:
+                if use_stagger_bag:
+                    op.wait_send()
+                else:
 
-            @pl.when(my_chip != c)
-            def _wait_s1(_op=op):
-                _op.wait_send()
-
-        for c, op2 in s2_ops:
-
-            @pl.when(my_chip != c)
-            def _wait_s2(_op=op2):
-                _op.wait_send()
+                    @pl.when(my_chip != slot)
+                    def _wait_bag(_op=op):
+                        _op.wait_send()
     elif rows_per_rank == 0:
         # 8C. Partial-owner Flat (B < EP, e.g. B=8 EP=16) All-Gather fan-out.
         rs_owners = batch_size
