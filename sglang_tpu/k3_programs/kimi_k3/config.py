@@ -208,6 +208,12 @@ class KernelConfig:
     # (a key block 2**64 above the running maximum) then covers the whole
     # window rather than its half.
     mla_flash_whole_window: bool = False
+    # The dense prefill MLA's shared projections (query and KV down
+    # projections, their norms, the DSA index keys) on each rank's own rows of
+    # the gathered window, then all-gathered, instead of on every row on every
+    # rank. The same math for each token; the per-rank head projections and
+    # the attention are unchanged.
+    prefill_mla_local_projections: bool = False
     # Kimi-K3.1: the prefill's MLA attends each token's DSA top-k (token-split
     # indexer, sparse MLA kernels) instead of every earlier token.
     prefill_sparse: bool = False

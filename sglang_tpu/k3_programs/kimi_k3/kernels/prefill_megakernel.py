@@ -3261,6 +3261,92 @@ def mla_projections(
     return query, new_key, new_value, output_gate
 
 
+def _sp_rows(window, stripe):
+    """This rank's rows of a gathered window, in local (``sp_token_index``)
+    order; inside a k3_sp shard_map."""
+    tokens, width = window.shape
+    blocks = window.reshape(tokens // (32 * stripe), 32, stripe, width)
+    rank = jax.lax.axis_index("k3_sp")
+    own = jax.lax.dynamic_index_in_dim(blocks, rank, axis=1, keepdims=False)
+    return own.reshape(-1, width)
+
+
+def _sp_window(rows, stripe):
+    """Every rank's local rows as the window (``_sp_rows`` inverted)."""
+    local, width = rows.shape
+    every = jax.lax.all_gather(
+        rows.reshape(local // stripe, stripe, width), "k3_sp", axis=1
+    )
+    return every.reshape(-1, width)
+
+
+def mla_projections_sharded(
+    hidden, weights, *, index_key=None, epsilon=1e-5, query_scale=1.0
+):
+    """``mla_projections(return_latent=True)`` (with ``index_key`` =
+    ``(projection, norm)``, the DSA index keys in latent lanes 576:704) where
+    each rank computes the projections every rank shares (the query and KV
+    down projections, their norms, the index keys) for its own rows of the
+    gathered window and all-gathers them; the per-rank head projections run
+    on the window as before. The same math for each token; inside a k3_sp
+    shard_map."""
+    tokens = hidden.shape[0]
+    stripe = window_stripe(tokens // 32)
+    own = _sp_rows(hidden, stripe)
+    query_latent = _dot(own, weights.query_down_projection)
+    query_latent = (
+        query_latent
+        * jax.lax.rsqrt(
+            jnp.mean(query_latent * query_latent, axis=1, keepdims=True) + epsilon
+        )
+        * weights.query_normalization
+    ).astype(jnp.bfloat16)
+    compressed = _dot(own, weights.key_value_down_projection).astype(jnp.bfloat16)
+    kv_latent = compressed[:, :512].astype(jnp.float32)
+    kv_latent = (
+        kv_latent
+        * jax.lax.rsqrt(
+            jnp.mean(kv_latent * kv_latent, axis=1, keepdims=True) + epsilon
+        )
+        * weights.key_value_normalization
+    ).astype(jnp.bfloat16)
+    shared = [query_latent, kv_latent, compressed[:, 512:576]]
+    if index_key is not None:
+        from sglang_tpu.k3_programs.kimi_k3.kernels import dsa_decode
+
+        projection, norm = index_key
+        raw = (
+            jnp.dot(own, projection, preferred_element_type=jnp.float32)
+            .astype(jnp.bfloat16)
+            .astype(jnp.float32)
+        )
+        norm = norm.astype(jnp.float32)
+        shared.append(
+            dsa_decode.layer_norm(raw, norm[0:1], norm[1:2], 1e-5).astype(jnp.bfloat16)
+        )
+    shared = _sp_window(jnp.concatenate(shared, axis=1), stripe)
+    query_latent, latent = shared[:, :1536], shared[:, 1536:]
+    query = (_dot(query_latent, weights.query_up_projection) * query_scale).astype(
+        jnp.bfloat16
+    )
+    query = query.reshape(tokens, _HEADS, 256)
+    expanded = _dot(latent[:, :512], weights.key_value_up_projection).astype(
+        jnp.bfloat16
+    )
+    expanded = expanded.reshape(tokens, _HEADS, 256)
+    new_key = jnp.concatenate(
+        (
+            expanded[:, :, :128],
+            jnp.broadcast_to(latent[:, None, 512:576], (tokens, _HEADS, 64)),
+            jnp.zeros((tokens, _HEADS, 64), jnp.bfloat16),
+        ),
+        axis=2,
+    )
+    new_value = expanded[:, :, 128:]
+    output_gate = _dot(hidden, weights.output_gate_projection).astype(jnp.bfloat16)
+    return query, new_key, new_value, output_gate, latent
+
+
 # ---------------------------------------------------------------------------
 # Residual mixture (dense form, used by the logits; the kernel streams it)
 # ---------------------------------------------------------------------------
@@ -5304,14 +5390,28 @@ def make_mla_attention_layer_sp_ring(
             and _config().prefill_sparse
             and "index_query_projection" in local_weights
         )
-        query, new_key, new_value, output_gate, latent, query_latent = mla_projections(
-            full_hidden,
-            projections,
-            return_latent=True,
-            query_scale=1.0 if sparse else SCALE_LOG2,
-            return_query_latent=True,
-        )
-        if "index_key_projection" in local_weights:
+        sharded = _config().prefill_mla_local_projections and not sparse
+        if sharded:
+            index_key = local_weights.get("index_key_projection")
+            query, new_key, new_value, output_gate, latent = mla_projections_sharded(
+                full_hidden,
+                projections,
+                index_key=None
+                if index_key is None
+                else (index_key, local_weights["index_key_norm"]),
+                query_scale=SCALE_LOG2,
+            )
+        else:
+            query, new_key, new_value, output_gate, latent, query_latent = (
+                mla_projections(
+                    full_hidden,
+                    projections,
+                    return_latent=True,
+                    query_scale=1.0 if sparse else SCALE_LOG2,
+                    return_query_latent=True,
+                )
+            )
+        if "index_key_projection" in local_weights and not sharded:
             # Kimi-K3.1: the window tokens' normed DSA index keys (as the
             # decode computes them) ride in lanes 576:704 of the latents.
             from sglang_tpu.k3_programs.kimi_k3.kernels import dsa_decode
