@@ -853,22 +853,15 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
 
         @pl.when(step == 0)
         def _init_step0():
-            if d_fast_dma:
-                for s in range(num_slabs):
-                    pltpu.make_async_copy(
-                        src_ref=wunpool_hbm_ref.at[:, pl.ds(s * slab_w, slab_w)],
-                        dst_ref=w_cache_ref.at[s],
-                        sem=w_sem_ref.at[s],
-                    ).start()
-                _start_step(0, 0)
-            else:
-                _start_step(0, 0)
-                for s in range(num_slabs):
-                    pltpu.make_async_copy(
-                        src_ref=wunpool_hbm_ref.at[:, pl.ds(s * slab_w, slab_w)],
-                        dst_ref=w_cache_ref.at[s],
-                        sem=w_sem_ref.at[s],
-                    ).start()
+            # Start step-0 token gather (4 MiB) before the 32 MiB wunpool slabs so
+            # step-0 Phase 1 overlaps wunpool HBM->VMEM streaming (0-ULP).
+            _start_step(0, 0)
+            for s in range(num_slabs):
+                pltpu.make_async_copy(
+                    src_ref=wunpool_hbm_ref.at[:, pl.ds(s * slab_w, slab_w)],
+                    dst_ref=w_cache_ref.at[s],
+                    sem=w_sem_ref.at[s],
+                ).start()
 
         if not eff_salu_ovlp:
             @pl.when(step + 1 < num_steps)
@@ -1116,27 +1109,57 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     scaled_next = jnp.clip(scaled_next, -448.0, 448.0)
                 next_in_out_ref[:, c0:c1] = scaled_next.astype(out_dt)
         else:
-            # Phase 3: Gated residual + next_layer.input_layernorm variance (+ algebraic amax) in a single sweep
+            # Phase 3: Gated residual + next_layer.input_layernorm variance (+ algebraic amax) in a single sweep.
+            # Sub-tile 128-row fast tiles into 64-row blocks to halve Phase 3/4 live VREG pressure (0-ULP).
             p_step = 256 if d_fast_dma else slab_w
-            sq_next_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
-            amax_next_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
-            for c0 in range(0, h_dim, p_step):
-                c1 = c0 + p_step
-                fw_s = new_stream_out_ref[:, c0:c1]
-                branch_s = (
-                    (fw_s * inv_rms_ffn).astype(jnp.bfloat16).astype(jnp.float32)
+            p34_r_blk = (
+                64
+                if (tok_tile_eff == 128 and d_fast_dma and use_blk_fp8_unpool)
+                else tok_tile_eff
+            )
+            sq_parts = []
+            amax_parts = []
+            for rb0 in range(0, tok_tile_eff, p34_r_blk):
+                rb1 = rb0 + p34_r_blk
+                ir_r = inv_rms_ffn[rb0:rb1, :]
+                sq_r = jnp.zeros((p34_r_blk, LANE), dtype=jnp.float32)
+                amax_r = (
+                    jnp.zeros((p34_r_blk, LANE), dtype=jnp.float32)
+                    if emit_fp8_attn_in
+                    else None
                 )
-                new_s = (
-                    vecs_ref[2:3, c0:c1] * stream_mid_ref[:, c0:c1]
-                    + vecs_ref[3:4, c0:c1] * branch_s
-                )
-                new_stream_out_ref[:, c0:c1] = new_s
-                sq_next_128 = sq_next_128 + vpu_tree_sum_128(new_s * new_s)
-                if emit_fp8_attn_in:
-                    unscaled_next = new_s * vecs_ref[4:5, c0:c1]
-                    amax_next_128 = jnp.maximum(
-                        amax_next_128, vpu_tree_max_128(jnp.abs(unscaled_next))
+                for c0 in range(0, h_dim, p_step):
+                    c1 = c0 + p_step
+                    fw_s = new_stream_out_ref[rb0:rb1, c0:c1]
+                    branch_s = (
+                        (fw_s * ir_r).astype(jnp.bfloat16).astype(jnp.float32)
                     )
+                    new_s = (
+                        vecs_ref[2:3, c0:c1] * stream_mid_ref[rb0:rb1, c0:c1]
+                        + vecs_ref[3:4, c0:c1] * branch_s
+                    )
+                    new_stream_out_ref[rb0:rb1, c0:c1] = new_s
+                    sq_r = sq_r + vpu_tree_sum_128(new_s * new_s)
+                    if emit_fp8_attn_in:
+                        unscaled_next = new_s * vecs_ref[4:5, c0:c1]
+                        amax_r = jnp.maximum(
+                            amax_r, vpu_tree_max_128(jnp.abs(unscaled_next))
+                        )
+                sq_parts.append(sq_r)
+                if emit_fp8_attn_in:
+                    amax_parts.append(amax_r)
+
+            sq_next_128 = (
+                sq_parts[0]
+                if len(sq_parts) == 1
+                else jnp.concatenate(sq_parts, axis=0)
+            )
+            if emit_fp8_attn_in:
+                amax_next_128 = (
+                    amax_parts[0]
+                    if len(amax_parts) == 1
+                    else jnp.concatenate(amax_parts, axis=0)
+                )
 
             inv_rms_next = jax.lax.rsqrt(
                 jnp.sum(sq_next_128, axis=1, keepdims=True) * jnp.float32(inv_h)
@@ -1166,29 +1189,38 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     jnp.broadcast_to(s_hi_f8, (tok_tile_eff, LANE)),
                     jnp.broadcast_to(s_lo_f8, (tok_tile_eff, LANE)),
                 )
-                for c0 in range(0, h_dim, p_step):
-                    c1 = c0 + p_step
-                    new_s = new_stream_out_ref[:, c0:c1]
-                    next_in_out_ref[:, c0:c1] = jnp.clip(
-                        new_s * vecs_ref[4:5, c0:c1] * inv_q_sc, -448.0, 448.0
-                    ).astype(jnp.float8_e4m3fn)
+                for rb0 in range(0, tok_tile_eff, p34_r_blk):
+                    rb1 = rb0 + p34_r_blk
+                    iq_r = inv_q_sc[rb0:rb1, :]
+                    for c0 in range(0, h_dim, p_step):
+                        c1 = c0 + p_step
+                        new_s = new_stream_out_ref[rb0:rb1, c0:c1]
+                        next_in_out_ref[rb0:rb1, c0:c1] = jnp.clip(
+                            new_s * vecs_ref[4:5, c0:c1] * iq_r, -448.0, 448.0
+                        ).astype(jnp.float8_e4m3fn)
             elif emit_static_fp8_attn_in:
                 inv_rms_next_s32 = inv_rms_next * jnp.float32(32.0)
-                for c0 in range(0, h_dim, p_step):
-                    c1 = c0 + p_step
-                    new_s = new_stream_out_ref[:, c0:c1]
-                    next_in_out_ref[:, c0:c1] = jnp.clip(
-                        new_s * inv_rms_next_s32 * vecs_ref[4:5, c0:c1],
-                        -448.0,
-                        448.0,
-                    ).astype(jnp.float8_e4m3fn)
+                for rb0 in range(0, tok_tile_eff, p34_r_blk):
+                    rb1 = rb0 + p34_r_blk
+                    ir_n = inv_rms_next_s32[rb0:rb1, :]
+                    for c0 in range(0, h_dim, p_step):
+                        c1 = c0 + p_step
+                        new_s = new_stream_out_ref[rb0:rb1, c0:c1]
+                        next_in_out_ref[rb0:rb1, c0:c1] = jnp.clip(
+                            new_s * ir_n * vecs_ref[4:5, c0:c1],
+                            -448.0,
+                            448.0,
+                        ).astype(jnp.float8_e4m3fn)
             else:
-                for c0 in range(0, h_dim, p_step):
-                    c1 = c0 + p_step
-                    new_s = new_stream_out_ref[:, c0:c1]
-                    next_in_out_ref[:, c0:c1] = (
-                        new_s * inv_rms_next * vecs_ref[4:5, c0:c1]
-                    ).astype(jnp.bfloat16)
+                for rb0 in range(0, tok_tile_eff, p34_r_blk):
+                    rb1 = rb0 + p34_r_blk
+                    ir_n = inv_rms_next[rb0:rb1, :]
+                    for c0 in range(0, h_dim, p_step):
+                        c1 = c0 + p_step
+                        new_s = new_stream_out_ref[rb0:rb1, c0:c1]
+                        next_in_out_ref[rb0:rb1, c0:c1] = (
+                            new_s * ir_n * vecs_ref[4:5, c0:c1]
+                        ).astype(jnp.bfloat16)
 
     u_fp8_rows = tok_tile_eff if fp8_unpool else 8
     kernel, extra_in, extra_spec, aliases = _d_4slab_kernel, (), [], {}
