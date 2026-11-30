@@ -852,6 +852,11 @@ class Envs:
     # On a PD decode server, a preallocation pass that has reserved nothing
     # releases them until its next request fits.
     SGLANG_OPT_SWA_CAP_MEDIA_ANCHORS = EnvInt(0)
+    # Memoize the per-request token comparisons of the scheduler's priority-time
+    # radix match (mem_cache/match_memo.py). Exact: the match still runs in full.
+    SGLANG_OPT_RADIX_MATCH_MEMO = EnvBool(False)
+    # With the memo on, recompute every memo hit and assert it agrees.
+    SGLANG_OPT_RADIX_MATCH_MEMO_VERIFY = EnvBool(False)
     # CAP for requests without media (they have no media anchor, and their reuse
     # is an exact repeat of the whole prompt, which needs the prompt-end window):
     # "release" (the CAP behaviour above), "skip" (keep the prompt-end window

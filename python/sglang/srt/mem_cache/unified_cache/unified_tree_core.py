@@ -1114,7 +1114,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # match for scheduler prefix indices and locking.
         node = self.root_node
         key_offset = 0
-        child_key = key.child_key_at(key_offset, self.page_size)
+        memo = params.match_memo
+        child_key = (
+            memo.child_key_at(key, key_offset, self.page_size)
+            if memo is not None
+            else key.child_key_at(key_offset, self.page_size)
+        )
         value: list[torch.Tensor] = []
         best_match_node = node
         best_match_device_node = node
@@ -1159,7 +1164,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             if child.evicted and not child.backuped:
                 break
 
-            prefix_len = child.key.match_at(key, key_offset, page_size=self.page_size)
+            prefix_len = (
+                memo.match_at(child.id, child.key, key, key_offset, self.page_size)
+                if memo is not None
+                else child.key.match_at(key, key_offset, page_size=self.page_size)
+            )
             full_kv_hit_length += prefix_len
             if prefix_len < len(child.key):
                 node, action = self._split_node(child.key, child, prefix_len)
@@ -1174,7 +1183,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             _update_best_if_valid(node)
             key_offset += prefix_len
             if key_offset < len(key):
-                child_key = key.child_key_at(key_offset, self.page_size)
+                child_key = (
+                    memo.child_key_at(key, key_offset, self.page_size)
+                    if memo is not None
+                    else key.child_key_at(key_offset, self.page_size)
+                )
 
         return self._match_post_processor(
             params,

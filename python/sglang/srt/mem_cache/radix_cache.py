@@ -197,19 +197,31 @@ class RadixKey:
 
     def match_at(self, other: RadixKey, offset: int, page_size: int = 1) -> int:
         """Match without slicing while preserving bigram boundaries and limit semantics."""
+        n = self._match_window(other, offset)
+        return self._finish_match(
+            self._first_divergence(other, offset, n), other, offset, page_size
+        )
+
+    def _match_window(self, other: RadixKey, offset: int) -> int:
+        """Raw tokens match_at compares: the checks, then min of both raw lengths."""
         self._check_compatible(other)
         if self.is_bigram != other.is_bigram:
             raise ValueError("RadixKey operations require matching bigram modes")
         if offset < 0 or offset > len(other):
             raise IndexError(f"RadixKey offset out of range: {offset}")
-        t0, t1 = self.token_ids, other.token_ids
-        assert type(t0) is type(t1), (type(t0), type(t1))
-        n = min(self._raw_len(), other._raw_len() - offset)
+        assert type(self.token_ids) is type(other.token_ids), (
+            type(self.token_ids),
+            type(other.token_ids),
+        )
+        return min(self._raw_len(), other._raw_len() - offset)
 
+    def _first_divergence(self, other: RadixKey, offset: int, n: int) -> int:
+        """Index of the first raw token in [0, n) where self and other[offset:]
+        differ, or n when they agree on all n."""
+        t0, t1 = self.token_ids, other.token_ids
         # Exponential search for the first diverging token: gallop in doubling
         # windows (one C-level slice compare each), then binary-search the window
         # holding the divergence -- no per-token Python loop on long shared prefixes.
-        matched_tokens = n
         lo = 0
         step = 1
         while lo < n:
@@ -221,11 +233,15 @@ class RadixKey:
                         lo = mid
                     else:
                         hi = mid
-                matched_tokens = lo
-                break
+                return lo
             lo = hi
             step *= 2
+        return n
 
+    def _finish_match(
+        self, matched_tokens: int, other: RadixKey, offset: int, page_size: int
+    ) -> int:
+        """match_at's result from the raw matched token count."""
         if self.is_bigram:
             matched = max(0, min(matched_tokens - 1, len(self), len(other) - offset))
             return (matched // page_size) * page_size if page_size > 1 else matched

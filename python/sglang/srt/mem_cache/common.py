@@ -198,6 +198,7 @@ def match_kv_cache(
     defer_cow_slot: bool = False,
     max_prefix_len: Optional[int] = None,
     ignore_swa_kv_miss: bool = False,
+    match_memo=None,
 ) -> MatchResult:
     """Match token_ids against tree_cache and adopt the hit as req's prefix.
     ``ignore_swa_kv_miss`` matches past SWA misses (PD decode, which receives
@@ -212,6 +213,7 @@ def match_kv_cache(
             defer_cow_slot=defer_cow_slot,
             req=req,
             ignore_swa_kv_miss=ignore_swa_kv_miss,
+            match_memo=match_memo,
         )
     )
     if envs.SGLANG_RADIX_FORCE_MISS.get():

@@ -5120,6 +5120,10 @@ class Scheduler(
             # request clears the flag elsewhere, so admission would stay shut.
             running_batch.batch_is_full = False
 
+        if len(self.waiting_queue) == 0:
+            # No priority pass runs on an empty queue: release the memos of
+            # requests that left it (SGLANG_OPT_RADIX_MATCH_MEMO).
+            self.policy.drop_match_memos()
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
         ) and self.chunked_req is None:
@@ -5173,6 +5177,7 @@ class Scheduler(
                     if self.disagg_prefill_bootstrap_queue is not None
                     else []
                 ),
+                allow_match_memo=True,
             )
         )
 
@@ -5474,6 +5479,10 @@ class Scheduler(
         # Every other request of the batch comes from the waiting queue.
         admitted = [req for req in can_run_list if req is not resumed_req]
         self.invariant_checker.check_admitted(admitted)
+        for req in admitted:
+            # The priority-time match memo only serves waiting requests; drop
+            # its references to tree keys.
+            self.policy.invalidate_match_cache(req)
         new_chunked_req = adder.new_chunked_req
         if new_chunked_req is not None:
             # Update chunked prefill

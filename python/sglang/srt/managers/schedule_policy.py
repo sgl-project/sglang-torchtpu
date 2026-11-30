@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import weakref
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
@@ -72,6 +73,7 @@ from sglang.srt.mem_cache.common import (
     req_prefix_token_ids,
     touch_waiting_prefix,
 )
+from sglang.srt.mem_cache.match_memo import get_match_memo, invalidate_match_memo
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
@@ -250,6 +252,16 @@ class SchedulePolicy:
         self.priority_sign = 1 if schedule_low_priority_values_first else -1
         self.shortest_prefill_aging_factor = shortest_prefill_aging_factor
         self._shortest_prefill_calls = 0
+        # Requests holding a radix match memo (SGLANG_OPT_RADIX_MATCH_MEMO), by
+        # id, weakly (a finished request is not kept alive here): a request that
+        # leaves the waiting queue by any path (admission, abort, dLLM staging,
+        # policy fallback) drops its memo at the next priority pass or when the
+        # queue empties. Until then the retention is bounded by the last pass's
+        # queue (its path edges).
+        self._match_memo_reqs: weakref.WeakValueDictionary[int, Req] = (
+            weakref.WeakValueDictionary()
+        )
+        self._match_memo_use = False
         self._waiting_prefix_refresh_calls = 0
 
         # It is used to find the matching prefix for in-batch prefix caching.
@@ -261,9 +273,19 @@ class SchedulePolicy:
         running_batch: Optional[ScheduleBatch] = None,
         processed_tokens: int = 0,
         bootstrap_queue: Iterable[Req] = (),
+        allow_match_memo: bool = False,
     ) -> List[Req]:
-        """The waiting requests in the order the policy admits them."""
+        """The waiting requests in the order the policy admits them.
+
+        ``allow_match_memo``: the caller drops a request's memo when it leaves
+        the queue (the regular prefill path); other callers never get one."""
         waiting_queue = list(waiting)
+        # Memo lifetime follows the whole waiting queue (bounded LPM matches it
+        # in two cohorts).
+        self._match_memo_use = (
+            self._sync_match_memos(waiting_queue if allow_match_memo else [])
+            and allow_match_memo
+        )
         if self._bounded_active or (
             len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
             and self._bounded_lpm_enabled
@@ -327,6 +349,8 @@ class SchedulePolicy:
             )
 
         policy = self._determine_active_policy(waiting_queue)
+        if self._match_memo_reqs and not isinstance(policy, CacheAwarePolicy):
+            self.drop_match_memos()
 
         # Cache-agnostic policies sort without matching; match anyway so the load
         # snapshot sees num_matched_prefix_tokens. Decode never prefills.
@@ -563,12 +587,18 @@ class SchedulePolicy:
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
         self.waiting_queue_radix_tree.reset()
+        use_memo = getattr(self, "_match_memo_use", False)
 
         for r in waiting_queue:
             prefix_ids = req_prefix_token_ids(r)
             extra_key = r.extra_key
             cache_salt = r.cache_salt
-            match_result = match_kv_cache(r, self.tree_cache, prefix_ids)
+            match_result = match_kv_cache(
+                r,
+                self.tree_cache,
+                prefix_ids,
+                match_memo=get_match_memo(r) if use_memo else None,
+            )
 
             # NOTE(sang): This logic is for in-batch prefix caching;
             # If there are more than 1 request that have small matching prefix from
@@ -609,6 +639,37 @@ class SchedulePolicy:
                         )
                     )
         return temporary_deprioritized
+
+    def _sync_match_memos(self, waiting_queue: List[Req]) -> bool:
+        """Drop the memos of requests no longer waiting and register this
+        pass's; False when the memo is off or the tree cannot use it."""
+        live = {id(r): r for r in waiting_queue}
+        for key, req in list(self._match_memo_reqs.items()):
+            if key not in live:
+                invalidate_match_memo(req)
+        supports = getattr(self.tree_cache, "supports_match_memo", None)
+        use = bool(
+            envs.SGLANG_OPT_RADIX_MATCH_MEMO.get()
+            and supports is not None
+            and supports()
+        )
+        self._match_memo_reqs = weakref.WeakValueDictionary(live if use else {})
+        return use
+
+    def drop_match_memos(self) -> None:
+        """Drop every tracked request's memo (a pass that does not match, or
+        an empty queue)."""
+        if not self._match_memo_reqs:
+            return
+        for req in list(self._match_memo_reqs.values()):
+            invalidate_match_memo(req)
+        self._match_memo_reqs = weakref.WeakValueDictionary()
+
+    @staticmethod
+    def invalidate_match_cache(req: Req) -> None:
+        """Drop the request's match memo (SGLANG_OPT_RADIX_MATCH_MEMO). Always
+        safe: the memo only caches token comparisons, so matches stay exact."""
+        invalidate_match_memo(req)
 
     def poll_storage_prefetches(self, waiting_queue: Iterable[Req]) -> None:
         """Observe finished storage prefetches before ranking. Completion is
