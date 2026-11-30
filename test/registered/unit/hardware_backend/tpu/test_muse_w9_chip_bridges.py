@@ -6396,3 +6396,207 @@ def test_w38_r16_zero_post_pair_full_interpret_and_aot():
         SD((65,), jnp.int32), SD((65,), jnp.int32), SD((3,), jnp.int32), SD((64, 2, 128), jnp.float32),
     ).compile()
     assert "tpu_custom_call" in c_sc8.as_text()
+
+
+def test_w41_pallas_bitonic_sort_decode_0ulp_race_and_aot():
+    """Verify Pallas VMEM bitonic sort+decode is race-free 0-ULP across 16K/32K and hits TPU7x IMEM caps."""
+    from unittest import mock
+    jax = pytest.importorskip("jax")
+    from jax import export
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.kernels.xor1_bridge_all_gather import (
+        pallas_bitonic_sort_decode_compact_keys,
+    )
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.pipeline import (
+        _sort_local_packed_lhs_indices,
+    )
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    eager_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    rng = np.random.default_rng(20261130)
+
+    def _ref_decode(x_np, me_py, *, tg, cs, ep, e_loc, rot):
+        tok_bits = max(1, (tg - 1).bit_length())
+        tok_mask = (1 << tok_bits) - 1
+        sentinel = int(e_loc) << tok_bits
+        sk = np.sort(x_np)
+        if not rot:
+            return (sk & tok_mask).astype(np.int32)
+        iv = sk < sentinel
+        rt = sk & tok_mask
+        oc = (rt // cs + me_py + 1) % ep
+        return np.where(iv, oc * cs + (rt % cs), 0).astype(np.int32)
+
+    with jax.default_device(jax.devices("cpu")[0]):
+        for n_keys, ep, cs, tg, e_loc, rot in (
+            (16384, 8, 1024, 8192, 36, True),
+            (16384, 8, 1024, 8192, 36, False),
+            (16384, 16, 1536, 24576, 22, True),
+            (16384, 16, 1024, 16384, 22, False),
+            (16384, 5, 1280, 6400, 18, True),
+            (32768, 8, 2048, 16384, 36, True),
+            (32768, 8, 3072, 24576, 36, True),
+            (32768, 8, 3072, 24576, 36, False),
+        ):
+            tok_bits = max(1, (tg - 1).bit_length())
+            sentinel = int(e_loc) << tok_bits
+            n_valid = int(n_keys * 0.72)
+            buckets = rng.integers(0, e_loc, size=n_valid, dtype=np.int32)
+            toks = rng.integers(0, tg, size=n_valid, dtype=np.int32)
+            valid_keys = (buckets << tok_bits) | toks
+            keys_np = np.concatenate(
+                [valid_keys, np.full(n_keys - n_valid, sentinel, dtype=np.int32)]
+            )
+            rng.shuffle(keys_np)
+            me_py = 2 % ep
+
+            got = pallas_bitonic_sort_decode_compact_keys(
+                jnp.asarray(keys_np),
+                jnp.int32(me_py),
+                num_tokens=tg,
+                chunk_size=cs,
+                ep_size=ep,
+                num_local_experts=e_loc,
+                rotate_rs=rot,
+                interpret=eager_interp,
+            )
+            ref = _ref_decode(keys_np, me_py, tg=tg, cs=cs, ep=ep, e_loc=e_loc, rot=rot)
+            assert np.array_equal(np.asarray(got), ref), (
+                f"mismatch n={n_keys} ep={ep} cs={cs} tg={tg} rot={rot}"
+            )
+
+        with pytest.raises(ValueError, match="16384 or 32768"):
+            pallas_bitonic_sort_decode_compact_keys(
+                jnp.zeros((8192,), dtype=jnp.int32),
+                jnp.int32(0),
+                num_tokens=8192,
+                chunk_size=1024,
+                ep_size=8,
+                num_local_experts=34,
+                rotate_rs=True,
+                interpret=eager_interp,
+            )
+
+        # End-to-end _sort_local_packed_lhs_indices Tier-0 parity + zero-scatter MLIR verification.
+        g_np = rng.integers(0, 8 * 34, size=(24576, 8), dtype=np.int32)
+        g_j = jnp.asarray(g_np)
+        ti_j = jnp.arange(24576 * 8, dtype=jnp.int32) >> 3
+        go_j, me_j = jnp.int32(68), jnp.int32(2)
+        from jax.experimental import pallas as pl
+
+        real_pallas_call = pl.pallas_call
+
+        def _interp_pc(*a, **kw):
+            kw["interpret"] = pltpu.InterpretParams()
+            return real_pallas_call(*a, **kw)
+
+        with mock.patch.object(pl, "pallas_call", side_effect=_interp_pc):
+            ref_lhs = _sort_local_packed_lhs_indices(
+                global_topk_ids=g_j,
+                topk_indices_flat=g_j.reshape(-1),
+                tok_ids_flat=ti_j,
+                go_val=go_j,
+                my_id=me_j,
+                num_tokens=24576,
+                chunk_size=3072,
+                ep_size=8,
+                num_local_experts=34,
+                topk=8,
+                rotate_rs=True,
+                compact_mode=0,
+            )
+            got_lhs = _sort_local_packed_lhs_indices(
+                global_topk_ids=g_j,
+                topk_indices_flat=g_j.reshape(-1),
+                tok_ids_flat=ti_j,
+                go_val=go_j,
+                my_id=me_j,
+                num_tokens=24576,
+                chunk_size=3072,
+                ep_size=8,
+                num_local_experts=34,
+                topk=8,
+                rotate_rs=True,
+                compact_mode=1,
+            )
+        assert np.array_equal(np.asarray(ref_lhs), np.asarray(got_lhs))
+
+    with (
+        mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        tpu_info_for_cpu_export(),
+        jax.default_device(jax.devices("cpu")[0]),
+    ):
+        for topo_name, n_keys, ep, cs, tg, e_loc, cap in (
+            ("tpu7x=2x2x1", 16384, 8, 1024, 8192, 36, 460_000),
+            ("tpu7x=2x2x2", 16384, 16, 1536, 24576, 22, 460_000),
+            ("tpu7x=2x2x1", 32768, 8, 3072, 24576, 36, 820_000),
+        ):
+            topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+            shd0 = jax.sharding.SingleDeviceSharding(topo.devices[0])
+            exp = export.export(
+                jax.jit(
+                    lambda x, me, _tg=tg, _cs=cs, _ep=ep, _el=e_loc: pallas_bitonic_sort_decode_compact_keys(
+                        x, me, num_tokens=_tg, chunk_size=_cs, ep_size=_ep,
+                        num_local_experts=_el, rotate_rs=True,
+                    )
+                ),
+                platforms=("tpu",),
+            )(
+                jax.ShapeDtypeStruct((n_keys,), jnp.int32, sharding=shd0),
+                jax.ShapeDtypeStruct((), jnp.int32, sharding=shd0),
+            )
+            mlir = exp.mlir_module()
+            assert "stablehlo.scatter" not in mlir
+            comp = (
+                jax.jit(
+                    lambda x, me, _tg=tg, _cs=cs, _ep=ep, _el=e_loc: pallas_bitonic_sort_decode_compact_keys(
+                        x, me, num_tokens=_tg, chunk_size=_cs, ep_size=_ep,
+                        num_local_experts=_el, rotate_rs=True,
+                    )
+                )
+                .trace(
+                    jax.ShapeDtypeStruct((n_keys,), jnp.int32, sharding=shd0),
+                    jax.ShapeDtypeStruct((), jnp.int32, sharding=shd0),
+                )
+                .lower()
+                .compile()
+            )
+            imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
+            assert 0 < imem <= cap, f"{topo_name} N={n_keys} imem={imem} > {cap}"
+
+        # Ensure pipeline.py compact_mode=1 export still compiles with 0 stablehlo.scatter.
+        topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+        shd8 = jax.sharding.SingleDeviceSharding(topo8.devices[0])
+        exp_pipe = export.export(
+            jax.jit(
+                lambda g, go, me, ti: _sort_local_packed_lhs_indices(
+                    global_topk_ids=g,
+                    topk_indices_flat=g.reshape(-1),
+                    tok_ids_flat=ti,
+                    go_val=go,
+                    my_id=me,
+                    num_tokens=24576,
+                    chunk_size=3072,
+                    ep_size=8,
+                    num_local_experts=34,
+                    topk=8,
+                    rotate_rs=True,
+                    compact_mode=1,
+                )
+            ),
+            platforms=("tpu",),
+        )(
+            jax.ShapeDtypeStruct((24576, 8), jnp.int32, sharding=shd8),
+            jax.ShapeDtypeStruct((), jnp.int32, sharding=shd8),
+            jax.ShapeDtypeStruct((), jnp.int32, sharding=shd8),
+            jax.ShapeDtypeStruct((24576 * 8,), jnp.int32, sharding=shd8),
+        )
+        assert "stablehlo.scatter" not in exp_pipe.mlir_module()
+        assert "pallas_bitonic_sort_decode_32768" in exp_pipe.mlir_module()
