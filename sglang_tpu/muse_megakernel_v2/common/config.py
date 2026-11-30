@@ -88,6 +88,9 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     stream_depth: int = 10
     # expert slots = expert_depth + 1, sized for fp4 slabs; fp8 layers use adjacent slot pairs
     expert_depth: int = 3
+    # expert depth the SAL KV ring is sized by (0: expert_depth); a deeper expert ring keeps the
+    # tuned KV ring (and its own fp8 chunk VMEM) this way
+    kv_ring_depth: int = 0
     # fp4 experts used by at most this many live (row, slot) pairs (0, 1, 2, 4 or 8) run the
     # exact fp8 block-diagonal dot on just those rows, padded up to the next power of two;
     # busier experts dequantize to bf16 for all rows
@@ -103,6 +106,14 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     # (~0.03 us per expert less). Its looped leaves grow the expert loop's code: with per-layer
     # expert operands (62 leaves) the loop no longer fits the instruction memory.
     ex_issue_pairs: bool = False
+    # qblock fp4: the few-row (or unsplit) loop runs two compact experts per arm (one basic
+    # block), so the second's pushes hide the first's MXU drain and y quantization
+    ex_pair: bool = False
+    # ex_pair, row-tiled: pairs may start at an odd expert (its even partner issues its DMA
+    # pair after the arm), so owner-block groups leave no odd-start singles
+    ex_pair_odd: bool = False
+    # profiling only: fp4 expert arms skip their dots (y = 0), for an HBM-only expert loop
+    ex_nocomp: bool = False
     # in a step of at most few_rows_max rows (n_req * rows_per_req), the o-proj all-reduce is one
     # gather of those rows' partials (one latency phase instead of two) and the ffn-output
     # gather ships only those rows
@@ -197,7 +208,6 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     # pages_swa stays in HBM and each step DMAs every request's window of it into SMEM: at
     # 1M context and cc >= 28 the two page tables would crowd the 1 MiB SMEM out
     swa_window_table: bool = False
-    attn_skip_idle_streams: bool = False
     attn_col_mask: bool = False
     fold_attn_scale: bool = False
     expert_split: int = 0
@@ -213,6 +223,9 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     ex_w2_stage: bool = False
     ex_lhs_fp8: int = 0
     pair_y_stream: bool = False
+    # direct y block sends: block g goes out after expert group g's loops, not after a
+    # readiness test per expert
+    y_send_group_end: bool = False
     sal_kv_split: bool = False
     attn_head_fp8: int = 0
     alias_oag_f: bool = False
@@ -278,11 +291,19 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     def kv_ring(self):
         if self.kv_sal:  # every chunk the expert w13 slots hold (sal_kv_view)
             return (
-                (self.expert_depth + 1)
+                ((self.kv_ring_depth or self.expert_depth) + 1)
                 * (self.expert_hidden // FP4_PACK)
                 // self.sal_words
             )
         return 2 * self.kv_group
+
+    @property
+    def kv_ring_fp8(self) -> bool:
+        """Global-layer SAL chunks in their own page-shaped fp8 ring (DMAs need no relayout).
+
+        Needs the global geometry split from SWA; SWA stays on the w13 view (no gain there).
+        """
+        return self.kv_sal and self.swa_chunk_pages > 0
 
     @property
     def swa_kv_group(self):
@@ -326,9 +347,6 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
         )
         assert self.n_req * self.rows_per_req <= self.rows
         assert 1 <= self.stream_depth <= self.ring_slots - 1
-        assert "fp8" not in self.expert_kinds or (self.expert_depth + 1) % 2 == 0, (
-            "fp8 layers pair the expert slots"
-        )
         assert self.compact_rows in (0, 1, 2, 4, 8)
         assert self.expert_split in (0, 1, 2, 4)
         assert not self.expert_split or self.vec_route
@@ -447,6 +465,8 @@ POST_MOE_TILE = 128
 ROW_ALIGN = POST_MOE_TILE
 # the SP program has no post_moe tiling: rows split evenly over tp ranks, 2+ rows each
 SP_ROW_ALIGN = 16
+# prefill/sptp's post-attention kernels tile 128 own rows per rank
+SPTP_ROW_ALIGN = 128 * PREFILL_TP
 
 
 class PFConfig(MuseGeometry, frozen=True, kw_only=True):
@@ -462,13 +482,19 @@ class PFConfig(MuseGeometry, frozen=True, kw_only=True):
     expert_kinds: tuple = ()
     # SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT: experts / pool / unpool in decode EP's layout
     sp_ep_layout: bool = False
+    # prefill/sptp: prefill/spep's sequence-parallel dense path, prefill/tp's expert-TP MoE
+    sptp: bool = False
 
     def validate(self) -> "PFConfig":
         if self.tp != PREFILL_TP:
             raise ValueError(
                 f"the Muse prefill program runs at TP {PREFILL_TP}, got {self.tp}"
             )
-        align = SP_ROW_ALIGN if self.sp else ROW_ALIGN
+        if self.sptp and (self.sp or self.fp8_gather):
+            raise ValueError(
+                "prefill/sptp takes prefill/tp's config without sp / fp8_gather"
+            )
+        align = SPTP_ROW_ALIGN if self.sptp else SP_ROW_ALIGN if self.sp else ROW_ALIGN
         if self.rows % align:
             raise ValueError(
                 f"{self.rows}-row extend step: the Muse prefill program needs multiples of "
