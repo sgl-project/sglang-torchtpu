@@ -4222,5 +4222,201 @@ class TestTpu1P1DWave39HostOverlapOpt(CustomTestCase):
                     )
 
 
+class TestTpu1P1DWave40DecodeReserveAndRaidenSweep(CustomTestCase):
+    def test_active_reserved_tokens_page_aligned_eliminates_phantom_tail_stall(self):
+        from sglang.srt.disaggregation.decode import _HostStagedAdmissionStats
+
+        pq = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        pq.num_reserved_decode_tokens = 512
+        pq.token_to_kv_pool_allocator = SimpleNamespace(
+            page_size=512, window_pool_names=lambda: ("window_2047",)
+        )
+        # Reproduce 1k_c256 tail: 254 reqs at cur_len in [513..1024] with max_new_tokens <= 1022
+        # (already holding all 1024 slots they will ever allocate) + 1 req with max_new_tokens=1024.
+        reqs = [
+            SimpleNamespace(
+                origin_input_ids=[1],
+                output_ids=[2] * 700,
+                sampling_params=SimpleNamespace(max_new_tokens=950),
+            )
+            for _ in range(254)
+        ] + [
+            SimpleNamespace(
+                origin_input_ids=[1],
+                output_ids=[2] * 700,
+                sampling_params=SimpleNamespace(max_new_tokens=1024),
+            )
+        ]
+        pq.scheduler = SimpleNamespace(
+            running_batch=SimpleNamespace(reqs=reqs),
+            waiting_queue=[],
+        )
+        pq.transfer_queue = SimpleNamespace(queue=SimpleNamespace(items=lambda: ()))
+        pq._host_staged_admission_stats = _HostStagedAdmissionStats()
+
+        # 254 capped reqs need 0 more pages; 1 boundary req needs 1 page (512).
+        reserved = pq._active_reserved_tokens(n_active=255)
+        self.assertEqual(reserved, 512)
+        # Reuses cached running_reserved_tokens for extra pending preallocs (O(1) per req).
+        self.assertEqual(pq._host_staged_admission_stats.running_reserved_tokens, 512)
+        self.assertEqual(pq._active_reserved_tokens(n_active=256), 1024)
+
+        # Unbounded / long-horizon reqs on exact page boundary still reserve 1 page.
+        req_boundary = SimpleNamespace(
+            origin_input_ids=[1] * 512,
+            output_ids=[],
+            sampling_params=SimpleNamespace(max_new_tokens=None),
+        )
+        self.assertEqual(
+            pq._remaining_decode_page_tokens(req_boundary, reserve=512, page_size=512),
+            512,
+        )
+
+    def test_raiden_listener_kick_drains_settled_chunk_before_pull(self):
+        import queue as py_queue
+        import threading
+        import time
+        from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
+        from sglang_tpu.disaggregation.raiden.host_pool import StagingAdmission
+        from sglang_tpu.disaggregation.raiden.serde import Blocks, Chunk
+        from sglang_tpu.disaggregation.raiden.state import DecodeState
+
+        mgr = RaidenKVManager.__new__(RaidenKVManager)
+        mgr._prefill = None
+        mgr._decode = DecodeState()
+        mgr.attn_tp_rank = 0
+        mgr.chunked_transfer = True
+        mgr._listener_start_read = True
+        mgr._listener_sweep_interval_s = 1.0
+        mgr._last_scheduler_drain = float("-inf")
+        mgr._state_lock = threading.Lock()
+        mgr._drain_lock = threading.Lock()
+        mgr._status_lock = threading.Lock()
+        mgr._stop_listener = threading.Event()
+        mgr.kv_layout = "per-layer"
+        mgr._swa_engine = None
+        mgr._state_engine = None
+        mgr._draft_engine = None
+        mgr._unified_swa_pool = None
+        mgr._pipeline = None
+        mgr._full_engine_max_blocks = 16
+        mgr._dynamic_host_staging = True
+        mgr._timeout_s = 30.0
+        mgr.dram_offload_channel = None
+        mgr.request_status = {61: KVPoll.WaitingForInput}
+        mgr._aborted = {}
+        mgr._failed = set()
+        mgr._native_failed = set()
+        mgr._superseded_sender_reads = set()
+        mgr._completed_send = set()
+        mgr._completed_recv = set()
+        mgr._send_done_at = {}
+        mgr._send_reads = {}
+        mgr._pulling_cleared = set()
+        mgr._cleared_plans = {}
+        mgr._stale_plans = []
+        mgr._engine_poll_failing_since = {}
+        mgr._pulling = StagingAdmission(16, 0, 0, 0)
+        mgr._engine = MagicMock()
+        mgr._ensure_engine = lambda: mgr._engine
+        mgr._decode.local_blocks[61] = [10, 11, 12]
+
+        # Chunk 0 starts without calling _try_drain_engine (no active read yet).
+        mgr._engine.poll_stats_with_details.return_value = SimpleNamespace(
+            sent=[], received=[], failed=[]
+        )
+        mgr._on_chunk(
+            Chunk(
+                room=61,
+                req_id="61#0",
+                uuid=100,
+                start=0,
+                total_pages=3,
+                blocks=[20],
+                endpoint="tcp://127.0.0.1:9001",
+            ).to_frames()
+        )
+        self.assertEqual(mgr._engine.poll_stats_with_details.call_count, 0)
+        self.assertEqual(mgr._engine.start_read.call_args_list[-1].args[0], "61#0")
+
+        # When 61#0 has already finished on engine, arriving 61#1 drains and starts immediately.
+        mgr._engine.poll_stats_with_details.return_value = SimpleNamespace(
+            sent=[],
+            received=[SimpleNamespace(req_id="61#0", completed_ns=None)],
+            failed=[],
+        )
+        mgr._on_chunk(
+            Chunk(
+                room=61,
+                req_id="61#1",
+                uuid=101,
+                start=1,
+                total_pages=3,
+                blocks=[21],
+                endpoint="tcp://127.0.0.1:9001",
+            ).to_frames()
+        )
+        self.assertEqual(mgr._engine.poll_stats_with_details.call_count, 1)
+        self.assertEqual(
+            [c.args[0] for c in mgr._engine.start_read.call_args_list],
+            ["61#0", "61#1"],
+        )
+
+        # Arriving BLOCKS drains settled 61#1 and launches closing read "61".
+        mgr._engine.poll_stats_with_details.return_value = SimpleNamespace(
+            sent=[],
+            received=[SimpleNamespace(req_id="61#1", completed_ns=None)],
+            failed=[],
+        )
+        mgr._on_blocks(
+            Blocks(
+                room=61,
+                blocks=[20, 21, 22],
+                endpoint="tcp://127.0.0.1:9001",
+                swa_blocks=[],
+                swa_endpoint="",
+                aux_blob=b"",
+            ).to_frames()
+        )
+        self.assertEqual(
+            [c.args[0] for c in mgr._engine.start_read.call_args_list],
+            ["61#0", "61#1", "61"],
+        )
+
+        # Active waiting chunk sweeps quickly (<20ms) even when _last_scheduler_drain is fresh.
+        class _IdleSock:
+            def __init__(self):
+                self._q = py_queue.Queue()
+
+            def poll(self, timeout_ms):
+                try:
+                    self._pending = self._q.get(timeout=max(timeout_ms, 0) / 1000.0)
+                    return 1
+                except py_queue.Empty:
+                    return 0
+
+            def recv_multipart(self):
+                return self._pending
+
+        mgr.server_socket = _IdleSock()
+        swept = threading.Event()
+        mgr._last_scheduler_drain = time.monotonic() + 10.0  # simulate scheduler just drained
+        mgr._decode.chunk_queue[62] = [("62#0", 200, [0], [30], "tcp://127.0.0.1:9001")]
+
+        def _on_poll():
+            swept.set()
+            return SimpleNamespace(sent=[], received=[], failed=[])
+
+        mgr._engine.poll_stats_with_details.side_effect = _on_poll
+        t = threading.Thread(target=mgr._listen, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(swept.wait(timeout=0.1))
+        finally:
+            mgr._stop_listener.set()
+            t.join(timeout=1.0)
+            self.assertFalse(t.is_alive())
+
+
 if __name__ == "__main__":
     unittest.main()

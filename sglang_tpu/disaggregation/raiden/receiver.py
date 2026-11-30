@@ -90,6 +90,22 @@ class RaidenReceiverMixin:
         self.update_status(room, KVPoll.Failed)
         return True
 
+    def _listener_kick_chunked_pull(self, room: int) -> None:
+        if not (self._listener_start_read and self.chunked_transfer):
+            return
+        if getattr(self, "_drain_lock", None) is not None:
+            with self._state_lock:
+                pulling = self._pulling
+                reads = self._decode.chunk_reads.get(room) if self._decode else None
+                need_drain = bool(
+                    pulling is not None
+                    and reads
+                    and any(rid in pulling for rid in reads)
+                )
+            if need_drain:
+                self._try_drain_engine()
+        self._start_chunked_pull(room)
+
     def _on_chunk(self, msg: List[bytes]) -> None:
         req = Chunk.from_frames(msg)
         room = req.room
@@ -124,8 +140,7 @@ class RaidenReceiverMixin:
             )
         # The listener handles control messages in order, so start_read must
         # stay cheap.
-        if self._listener_start_read and self.chunked_transfer:
-            self._start_chunked_pull(room)
+        self._listener_kick_chunked_pull(room)
 
     def _on_blocks(self, msg: List[bytes]) -> None:
         req = Blocks.from_frames(msg)
@@ -227,8 +242,7 @@ class RaidenReceiverMixin:
                         )
                     )
                 self._decode.final_seen.add(room)
-        if self._listener_start_read and self.chunked_transfer:
-            self._start_chunked_pull(room)
+        self._listener_kick_chunked_pull(room)
 
     def _on_room_failed(self, msg: List[bytes]) -> None:
         """Fail a room its prefill has already failed, so its KV pages free on
