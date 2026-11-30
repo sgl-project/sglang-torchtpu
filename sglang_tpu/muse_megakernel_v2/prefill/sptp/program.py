@@ -34,6 +34,8 @@ from sglang_tpu.muse_megakernel_v2.common.trace import _scope
 from sglang_tpu.muse_megakernel_v2.prefill.spep.program import (
     _BF16,
     _F32,
+    _FP8,
+    _FP8_MAX,
     _bf,
     _fp8_rows,
     ag,
@@ -63,7 +65,12 @@ from sglang_tpu.muse_megakernel_v2.prefill.sptp.rpa import (
     tok_rows,
 )
 from sglang_tpu.muse_megakernel_v2.prefill.sptp.xag_qkvg import xag_qkvg_call
-from sglang_tpu.muse_megakernel_v2.prefill.sptp.xe_ag import xe_ag_dequant_call
+from sglang_tpu.muse_megakernel_v2.prefill.sptp.xe_ag import (
+    xe_ag_dequant_call,
+    xe_dequant_gathered_call,
+    xe_pack_call,
+    xe_unpack_gathered_call,
+)
 from sglang_tpu.muse_megakernel_v2.prefill.tp.program import (
     _layer_experts,
     fused_rs_moe,
@@ -197,10 +204,12 @@ def build_forward(c: PFConfig, axis: str = "model"):
     # SPTP_XE_AG_CHUNKS=n (with SPTP_POSTATTN=1): xe AG in n row chunks, each dequantized by
     # Pallas as it lands (sptp/xe_ag.py)
     xe_n = int(os.environ.get("SPTP_XE_AG_CHUNKS", "0"))
-    # SPTP_XE_TILED=1: write it in the MoE's [T, He / 128, 128] lhs layout
+    # SPTP_XE_TILED=1: write it in the MoE's [T, He / 128, 128] lhs layout; SPTP_XE_TM=n: n-row
+    # dequant steps (0: a rank's whole chunk)
+    xe_tm = int(os.environ.get("SPTP_XE_TM", "0"))
     xe_ag_k = (
         xe_ag_dequant_call(
-            T, He, tp, xe_n, axis, int(os.environ.get("SPTP_XE_TILED", "0"))
+            T, He, tp, xe_n, axis, int(os.environ.get("SPTP_XE_TILED", "0")), xe_tm
         )
         if xe_n
         else None
@@ -365,6 +374,35 @@ def build_forward(c: PFConfig, axis: str = "model"):
         raise ValueError(
             "SPTP_PA_XE_AG goes with the tmaj / ogate-tok layouts and the XLA dequant"
         )
+    # SPTP_COMBINE_Q8=1: the MoE combine also emits each own row's amax (the unpool's row quant
+    # skips its XLA reduction); =2: the combine writes the e4m3 rows and scales itself
+    combine_q8 = int(os.environ.get("SPTP_COMBINE_Q8", "0"))
+    if combine_q8 and os.environ.get("SPTP_XAG_PRE", "0") != "0":
+        raise ValueError("SPTP_COMBINE_Q8 feeds the XLA unpool: no SPTP_XAG_PRE")
+    # SPTP_XE_AG_GROUPS=1: one xe AG per in-kernel a2a row group, each started after its pool
+    # kernel, so the first group's gather overlaps the next group's o proj and pool; =2: the
+    # gathered groups dequantized by Pallas straight into the MoE's lhs layout (SPTP_XE_TILED,
+    # default 3), not XLA's concat + dequant fusions and SparseCore relayout; =3: each group's
+    # rows packed to u32 row tiles before a 2D AG, unpacked row by row with SMEM scales
+    # (SPTP_XE_TM rows per step); =4: as 3, the pools writing the e4m3 row tiles themselves
+    # (no pack); SPTP_XE_POOL3D=1: one AG of that layout (pools chained as without groups),
+    # the same row unpack; SPTP_XE_AG_GROUPS_LATE=1: the first group's pool waits for
+    # the last o proj (its AG then overlaps the pools, not the o proj's a2a)
+    xe_groups = int(os.environ.get("SPTP_XE_AG_GROUPS", "0")) if pa_a2a else 0
+    xe_groups_late = xe_groups and os.environ.get("SPTP_XE_AG_GROUPS_LATE", "0") == "1"
+    xe_pool3d = pa_a2a and os.environ.get("SPTP_XE_POOL3D", "0") == "1"
+    if xe_pool3d and (xe_groups or pa_xag or xe_n or xe_pallas):
+        raise ValueError(
+            "SPTP_XE_POOL3D chains the row-group pools: no XE_AG_GROUPS / PA_XE_AG / "
+            "XE_AG_CHUNKS / XE_PALLAS_DEQUANT"
+        )
+    if xe_groups and (
+        pa_xag or os.environ.get("SPTP_PA_FUSE_POOL", "0") != "0" or xe_n or xe_pallas
+    ):
+        raise ValueError(
+            "SPTP_XE_AG_GROUPS replaces the XLA xe AG: no PA_XE_AG / PA_FUSE_POOL / XE_AG_CHUNKS"
+            " / XE_PALLAS_DEQUANT"
+        )
     # the in-kernel a2a's row groups: up to 512 own rows each (its o accumulator lives in VMEM)
     pa_ng = 1
     if pa_a2a and Ts > 512:
@@ -375,6 +413,8 @@ def build_forward(c: PFConfig, axis: str = "model"):
                 raise ValueError(
                     f"SPTP_PA_A2A: {T} rows do not split into 128-row groups"
                 )
+    if xe_pool3d and pa_ng < 2:
+        raise ValueError("SPTP_XE_POOL3D chains row-group pools: rows / tp > 512")
     if pa_a2a and Ts % 128:
         raise ValueError(f"SPTP_PA_A2A needs rows / tp a multiple of 128, got {T} rows")
     if pa_gtok and pa_ng > 1:
@@ -467,6 +507,8 @@ def build_forward(c: PFConfig, axis: str = "model"):
         # post_ffn's hand-over to the next layer (SPTP_XAG_PRE / SPTP_POST_DEFER)
         stn = fpf = invpf = xg = xsc = None
         for l in range(L):
+            xe_parts: list[tuple[jax.Array, jax.Array]] = []
+            pool_in: list = []
             sm = smalls[l]
             if defer_res and l > 0:
                 with _scope("sp_xag_qkvg"):
@@ -775,6 +817,38 @@ def build_forward(c: PFConfig, axis: str = "model"):
                                         out[:2] + (xa_out[2:] if gj else ()) + out[2:]
                                     )
                                     continue
+                                if xe_groups and grp:
+                                    pool = pool_call(
+                                        c,
+                                        pa_tp,
+                                        pa_rc,
+                                        pa_head,
+                                        pa_tmaj,
+                                        grp,
+                                        own_out=True,
+                                        xe3d=xe_groups == 4,
+                                    )
+                                    pool_in.append((pool, f8, f_s))
+                                    if xe_groups_late and gj + 1 < pa_ng:
+                                        continue
+                                    for pk, f8p, fsp in pool_in:
+                                        if xe_groups_late:
+                                            f8p, fsp, _ = jax.lax.optimization_barrier(
+                                                (f8p, fsp, stream)
+                                            )
+                                        xe_parts.append(pk(l, f8p, fsp, smalls, wpool))
+                                    pool_in = []
+                                    continue
+                                if xe_pool3d:
+                                    pool = pool_call(
+                                        c,
+                                        pa_tp,
+                                        pa_rc,
+                                        pa_head,
+                                        pa_tmaj,
+                                        grp,
+                                        xe3d=True,
+                                    )
                                 prev = (xe8, xs) if gj else ()
                                 xe8, xs = pool(l, f8, f_s, smalls, wpool, prev=prev)
                     elif pa:
@@ -851,7 +925,46 @@ def build_forward(c: PFConfig, axis: str = "model"):
 
                     ids_all, tw_all = ag1(ids).T, ag1(tw).T
                     ids_own = ids.T
-                    if pa_xag:
+                    if xe_parts:
+                        # group-major gathers -> rank-major rows (rank r: its groups in order)
+                        Tg = Ts // len(xe_parts)
+                        xs_all = jnp.stack(
+                            [ag1(s1).reshape(tp, Tg) for _, s1 in xe_parts], axis=1
+                        ).reshape(T, 1)
+                        if xe_groups == 4:
+                            xe = xe_unpack_gathered_call(
+                                T, He, tp, len(xe_parts), xe_tm or 512
+                            )([ag(x8, axis) for x8, _ in xe_parts], xs_all)
+                        elif xe_groups == 3:
+                            pack = xe_pack_call(Tg, He)
+                            xe = xe_unpack_gathered_call(
+                                T, He, tp, len(xe_parts), xe_tm or 512
+                            )(
+                                [
+                                    ag(pack(x8).reshape(Tg * He // 512, 128), axis)
+                                    for x8, _ in xe_parts
+                                ],
+                                xs_all,
+                            )
+                        elif xe_groups == 2:
+                            xe = xe_dequant_gathered_call(
+                                T,
+                                He,
+                                tp,
+                                len(xe_parts),
+                                int(os.environ.get("SPTP_XE_TILED", "3")),
+                                xe_tm,
+                            )([ag(x8, axis) for x8, _ in xe_parts], xs_all)
+                        else:
+                            xe_all = jnp.stack(
+                                [
+                                    ag(x8, axis).reshape(tp, Tg, He)
+                                    for x8, _ in xe_parts
+                                ],
+                                axis=1,
+                            ).reshape(T, He)
+                            xe = (xe_all.astype(_F32) * xs_all).astype(_BF16)
+                    elif pa_xag:
                         xe_all, xs_row = xe_wait_call(c, 1 if pa_gtok else pa_ng)(
                             *xa_out
                         )
@@ -862,8 +975,12 @@ def build_forward(c: PFConfig, axis: str = "model"):
                         )
                     else:
                         xs_all = ag1(xs).reshape(T, 1)
-                    if pa_xag:
+                    if pa_xag or xe_parts:
                         pass
+                    elif xe_pool3d:
+                        xe = xe_unpack_gathered_call(T, He, tp, 1, xe_tm or 1024)(
+                            [ag(xe8, axis)], xs_all
+                        )
                     elif xe_ag_k is not None:
                         xe = xe_ag_k(xe8, xs_all)
                     elif xe_pallas:
@@ -894,7 +1011,7 @@ def build_forward(c: PFConfig, axis: str = "model"):
                     )
                     counts = jnp.sum(ag(own[None], axis), axis=0)
             with _scope("sp_moe"):
-                y = fused_rs_moe(
+                y_q8 = fused_rs_moe(
                     c,
                     layer_experts,
                     l,
@@ -908,7 +1025,12 @@ def build_forward(c: PFConfig, axis: str = "model"):
                     # ids / tw are all-gathered: equal on every rank, no rank-0 broadcast
                     skip_routing_psum=True,
                     group_sizes=counts,
+                    combine_q8=combine_q8,
                 )
+            if combine_q8:
+                y, y_aux = y_q8
+            else:
+                y, y_aux = y_q8, None
             if defer_res and l + 1 < L:
                 # stream stays the pre-residual one until the next layer's kernel finishes it
                 with _scope("sp_unpool"):
@@ -922,7 +1044,14 @@ def build_forward(c: PFConfig, axis: str = "model"):
                     )
             else:
                 with _scope("sp_unpool"):
-                    u8, u_s = q8(y.astype(_F32))
+                    if combine_q8 == 2:
+                        u8, u_s = y, y_aux
+                    elif combine_q8 == 1:
+                        # _fp8_rows with the combine's amax
+                        u_s = jnp.maximum(y_aux, 1e-30) / _FP8_MAX
+                        u8 = (y.astype(_F32) / u_s).astype(_FP8)
+                    else:
+                        u8, u_s = q8(y.astype(_F32))
                     # bf16: the unpool output feeds the post-FFN norm
                     f = dense(u8, u_s, wunpool[l], sm, "wunpool", H).astype(_BF16)
                 with _scope("sp_ffn_res"):
