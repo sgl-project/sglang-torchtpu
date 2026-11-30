@@ -946,6 +946,35 @@ def simulated_real_accept_logits_step(
 
 
 @compiled_op()
+def draft_ring_rows(
+    rows: VerifyRows,
+    req_pool_indices: torch.Tensor,
+    reserved_pages: int,
+    ring_pages: int,
+    page_tokens: int,
+) -> VerifyRows:
+    """``rows`` with cache_locs the draft SWA ring rows of each verify position
+    (request_window.ring_rows: page reserved + slot * ring_pages + (position //
+    page_tokens) % ring_pages); slot 0 (bucket padding) writes nothing (0), as the
+    zero-padded host ring window gave (SGLANG_TPU_SPEC_DEVICE_DRAFT_RING_ROWS).
+    A row whose target cache loc is 0 (dead: guarded or masked by the selector)
+    writes nothing either. Address math in int32 (ring rows stay far below 2**31);
+    the locations return int64, as VerifyRows carries them."""
+    slots = req_pool_indices.to(torch.int32)[:, None]
+    positions = rows.positions.to(torch.int32)
+    page = reserved_pages + slots * ring_pages + (positions // page_tokens) % ring_pages
+    locs = page * page_tokens + positions % page_tokens
+    live = (slots != 0) & (rows.cache_locs != 0)
+    locs = torch.where(live, locs, torch.zeros_like(locs)).to(torch.int64)
+    return VerifyRows(
+        positions=rows.positions,
+        cache_locs=locs,
+        flat_positions=rows.flat_positions,
+        flat_cache_locs=locs.reshape(-1),
+    )
+
+
+@compiled_op()
 def live_result_rows(
     accept_tokens: torch.Tensor, accept_lens: torch.Tensor, bs: int
 ) -> tuple[torch.Tensor, torch.Tensor]:

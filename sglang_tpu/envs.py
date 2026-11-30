@@ -559,6 +559,11 @@ class TpuEnvs:
     # Spec step: skip the step's sequence-length read; the DSV4.1 draft and verify
     # metadata build their position-dependent rows on the device (device_rows.py).
     SGLANG_TPU_SPEC_DEVICE_ROWS = EnvBool(False)
+    # DSpark with a per-request draft SWA ring (DeepSeek-V4.1): commit's draft SWA
+    # write rows come from the verify rows' device positions (ring_rows(slot,
+    # position), one compiled op) instead of a host [bs, 2 * cap] ring window built
+    # from seq_lens_cpu and uploaded every cycle. Same rows.
+    SGLANG_TPU_SPEC_DEVICE_DRAFT_RING_ROWS = EnvBool(False)
     # Reuse an idle DP rank's all-padding spec step inputs per batch bucket
     # instead of rebuilding and uploading them every step (base_spec_worker.py).
     SGLANG_TPU_SPEC_IDLE_INPUT_CACHE = EnvBool(False)

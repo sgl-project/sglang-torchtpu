@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import functools
 import itertools
+import logging
 
 import torch
 
@@ -62,6 +63,7 @@ from sglang_tpu.experimental.speculative.dspark.dspark_draft_worker import (
 from sglang_tpu.experimental.speculative.spec_ops import (
     TARGET_CANDIDATES,
     build_draft_block_inputs,
+    draft_ring_rows,
     select_verify_rows,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
@@ -84,6 +86,9 @@ _DRAFT_WORKER_CLS: dict[SpeculativeAlgorithm, type[TpuBlockDraftWorker]] = {
     SpeculativeAlgorithm.DFLASH: TpuDflashDraftWorker,
     SpeculativeAlgorithm.DSPARK: TpuDsparkDraftWorker,
 }
+
+
+logger = logging.getLogger(__name__)
 
 
 def committed_verify_ids(
@@ -143,6 +148,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         )
         if not is_pp_non_decode:
             self._warmup_draft_block_inputs()
+            self._warmup_device_draft_ring_rows()
             if self._sampled_drafts:
                 self._warmup_draft_sampling()
         self._warmup_extend_draft_inputs()
@@ -241,7 +247,11 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         assert target_hidden.shape[0] == rows.cache_locs.numel(), (
             "verify hidden must keep the batch bucket rows"
         )
-        swa_candidates = self._draft_swa_candidates(verify_input)
+        if _device_draft_ring_rows(self._block_draft_worker):
+            rows = _device_ring_rows(rows, state.req_pool_indices)
+            swa_candidates = None
+        else:
+            swa_candidates = self._draft_swa_candidates(verify_input)
         if swa_candidates is not None:
             rows = select_verify_rows(
                 padded_h2d(swa_candidates, rows.cache_locs.shape[0], self.device),
@@ -276,6 +286,29 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             req_pool_indices=state.req_pool_indices,
         )
         return CommitResult(state=next_state, kv_fence_tail=kv_fence_tail)
+
+    def _warmup_device_draft_ring_rows(self) -> None:
+        # getattr: init_cuda_graphs calls this on every worker, including doubles
+        # without a draft worker; the flag-off path must not touch it.
+        if not _device_draft_ring_rows(getattr(self, "_block_draft_worker", None)):
+            return
+        with torch.no_grad():
+            for width, padded_bs in itertools.product(
+                self.verify_widths(), self._bucket_sizes()
+            ):
+                # Four separate buffers, as serving's select_verify_rows gives
+                # (no aliasing between the leaves).
+                def zeros(*shape):
+                    return torch.zeros(shape, dtype=torch.int64, device=self.device)
+
+                rows = VerifyRows(
+                    positions=zeros(padded_bs, width),
+                    cache_locs=zeros(padded_bs, width),
+                    flat_positions=zeros(padded_bs * width),
+                    flat_cache_locs=zeros(padded_bs * width),
+                )
+                slots = torch.zeros((padded_bs,), dtype=torch.int64, device=self.device)
+                warmup_compiled_op(draft_ring_rows, rows, slots, *_ring_constants())
 
     def _draft_swa_candidates(
         self, verify_input: TpuSpecVerifyInput
@@ -809,6 +842,39 @@ class TpuBlockSpecWorker(TpuSpecWorker):
     # return the info records once the confidence budget is ported.
     def dump_info_records(self) -> dict | None:
         return None
+
+
+_RING_ROWS_LOGGED: set = set()
+
+
+def _device_draft_ring_rows(draft_worker) -> bool:
+    """SGLANG_TPU_SPEC_DEVICE_DRAFT_RING_ROWS with a per-request draft SWA ring;
+    the flag is read first (workers and doubles without a ring are unaffected),
+    logged once per setting."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    used = bool(
+        tpu_envs.SGLANG_TPU_SPEC_DEVICE_DRAFT_RING_ROWS.get()
+        and getattr(draft_worker, "swa_ring_pool", None) is not None
+    )
+    if used not in _RING_ROWS_LOGGED:
+        _RING_ROWS_LOGGED.add(used)
+        logger.info("[spec] site=device_draft_ring_rows used=%s", used)
+    return used
+
+
+def _ring_constants() -> tuple[int, int, int]:
+    from sglang_tpu.models.deepseek_v41 import request_window
+
+    return (
+        request_window.RESERVED_PAGES,
+        request_window.RING_PAGES,
+        request_window.SWA_PAGE_TOKENS,
+    )
+
+
+def _device_ring_rows(rows: VerifyRows, req_pool_indices: torch.Tensor) -> VerifyRows:
+    return draft_ring_rows(rows, req_pool_indices, *_ring_constants())
 
 
 def _extend_ring_rows(*, ring_pool, batch: ScheduleBatch, positions: torch.Tensor):
