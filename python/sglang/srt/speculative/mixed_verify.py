@@ -98,12 +98,15 @@ def global_step_kind(
 def gather_mixed_counts(prompt_rows: int, n_verify: int) -> tuple[list[int], list[int]]:
     """All-gather (prompt rows, verify requests) over the attention-DP ranks.
 
-    One small CPU collective on the TP group's CPU group, as the prefill
-    delayer's negotiation; the attention-TP ranks of a DP rank hold the same
-    batch, so the first of each is taken."""
+    One small CPU collective on the TP group's CPU group, through the MLP
+    sync's exchange (dp_attn.exchange_sync_rows: gather + broadcast, one hop
+    plus a log-depth tree) rather than gloo's all-gather ring of world_size - 1
+    serial hops, which ran on every mixed-path step (c4: every verify step
+    ~0.27 ms later). The attention-TP ranks of a DP rank hold the same batch, so
+    the first of each is taken."""
     import torch
 
-    from sglang.srt.distributed.utils import all_gather_single
+    from sglang.srt.managers.scheduler_components.dp_attn import exchange_sync_rows
     from sglang.srt.runtime_context import get_parallel
 
     parallel = get_parallel()
@@ -111,7 +114,7 @@ def gather_mixed_counts(prompt_rows: int, n_verify: int) -> tuple[list[int], lis
     inner = parallel.attn_cp_size * parallel.attn_tp_size
     buf = torch.empty((parallel.num_dp_ranks, inner, 2), dtype=torch.int64)
     local = torch.tensor([int(prompt_rows), int(n_verify)], dtype=torch.int64)
-    all_gather_single(buf.flatten(), local, group=group.cpu_group)
+    exchange_sync_rows(buf.flatten(), local, group=group.cpu_group)
     per_rank = buf[:, 0, :]
     return per_rank[:, 0].tolist(), per_rank[:, 1].tolist()
 

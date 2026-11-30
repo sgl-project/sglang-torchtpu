@@ -146,3 +146,45 @@ def test_mixed_step_fits():
     assert not mv.mixed_step_fits([1024, 0], [4, 0], 6, cap)  # full chunk: no slack
     assert not mv.mixed_step_fits([1000, 0], [0, 200], 6, cap)  # 1200 verify rows
     assert mv.mixed_step_fits([1024, 0], [4, 0], 6, None)  # no cap
+
+
+@pytest.mark.parametrize("cp, tp", [(1, 2), (2, 2), (2, 1)])
+def test_gather_mixed_counts_uses_the_one_hop_sync_exchange(cp, tp):
+    """The per-step count gather goes through dp_attn.exchange_sync_rows (gather +
+    broadcast), not gloo's world_size - 1 hop all-gather ring; it reads the first
+    attention-TP rank of each DP rank."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch
+
+    from sglang.srt.managers.scheduler_components import dp_attn
+
+    rows = {0: (512, 3), 1: (0, 5), 2: (64, 0)}  # per DP rank
+    calls = []
+
+    def fake_exchange(flat, local, group):
+        calls.append(group)
+        view = flat.view(3, cp * tp, 2)
+        for dp, (p, v) in rows.items():
+            view[dp, 0] = torch.tensor([p, v])
+            view[dp, 1:] = -1  # other attention CP/TP ranks: never read
+        assert local.tolist() == [512, 3]
+
+    parallel = SimpleNamespace(
+        tp_group=SimpleNamespace(cpu_group="cpu-group"),
+        num_dp_ranks=3,
+        attn_cp_size=cp,
+        attn_tp_size=tp,
+    )
+    with (
+        patch.object(dp_attn, "exchange_sync_rows", side_effect=fake_exchange),
+        patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+        patch(
+            "sglang.srt.distributed.utils.all_gather_single",
+            side_effect=AssertionError("ring all-gather used"),
+        ),
+    ):
+        prompts, verifies = mv.gather_mixed_counts(512, 3)
+    assert calls == ["cpu-group"]
+    assert prompts == [512, 0, 64] and verifies == [3, 5, 0]
