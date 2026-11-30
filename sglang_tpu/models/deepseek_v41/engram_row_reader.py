@@ -363,6 +363,13 @@ def load_local_rows(original, embedding, param, loaded_weight):
     row_start = getattr(loaded_weight, ROW_START_ATTR, None)
     if row_start is None:
         return original(embedding, param, loaded_weight)
+    if loaded_weight.dtype != param.dtype:
+        # copy_ would convert values; core's _load_rows asserts the same.
+        raise ValueError(
+            f"checkpoint Engram tensor {loaded_weight.dtype} does not fit "
+            f"{param.dtype}; an MXFP4 (U8) table needs "
+            "quantization_config.engram_embed_quant = 'mxfp4'"
+        )
     row_end = row_start + loaded_weight.shape[0]
     if (
         row_start < embedding.row_start

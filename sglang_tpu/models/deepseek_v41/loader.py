@@ -10,6 +10,7 @@ streams only its ``mtp.*`` tensors (``_draft_weights``).
 from __future__ import annotations
 
 import json
+import posixpath
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 
@@ -30,6 +31,28 @@ logger = get_logger(__name__)
 # DeepseekV4ForCausalLM.load_weights skips every MTP tensor of the target model.
 _MTP_PREFIX = "mtp."
 _DSPARK_DRAFT_ARCH = "DeepseekV4ForCausalLMDSpark"
+
+
+def engram_shard_of(
+    shard_of: Mapping[str, str], tables: frozenset[str]
+) -> Mapping[str, str]:
+    """``shard_of`` with each Engram table moved to SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR
+    (same file name as its checkpoint shard), e.g. converted MXFP4 tables; the
+    rest of the checkpoint is read from where it is."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    table_dir = tpu_envs.SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR.get()
+    if not table_dir:
+        return shard_of
+    moved = dict(shard_of)
+    for name in tables:
+        moved[name] = posixpath.join(table_dir, posixpath.basename(shard_of[name]))
+    logger.info(
+        "V4.1 Engram tables read from %s: %s",
+        table_dir,
+        sorted({moved[name] for name in tables}),
+    )
+    return moved
 
 
 def is_bundled_dspark_draft(model_config) -> bool:
@@ -134,6 +157,7 @@ class DSV41RunaiModelStreamerLoader(EPLocalRunaiModelStreamerLoader):
             tp_rank=parallel.tp_rank,
             tp_size=parallel.tp_size,
         )
+        shard_of = engram_shard_of(shard_of, tables)
         shared = None if self._model is None else shared_table_rows(self._model, ranges)
         rows = iter_row_tables(shard_of=shard_of, ranges=ranges, shared=shared)
         return streamed, rows

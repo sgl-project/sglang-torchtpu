@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests for DSV4.1 host Engram overlap, double-buffered DMA, prefetch, and hooks."""
 
+import functools
 from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -179,15 +180,31 @@ def test_capture_rejects_missing_token_like_blocking_capture():
         deferred.resolve(pending)
 
 
-def _table(rows, dim=64, seed=1):
+def _table(rows, dim=128, seed=1, mxfp4=False):
     gen = torch.Generator().manual_seed(seed)
+    if mxfp4:
+        # E2M1 pairs [rows, dim / 2] uint8; every nibble, so -0.0 and 6.0 occur.
+        weight = torch.randint(
+            0, 256, (rows, dim // 2), dtype=torch.uint8, generator=gen
+        )
+        scale = torch.randint(
+            100, 140, (rows, dim // 32), dtype=torch.uint8, generator=gen
+        )
+        return weight, scale.view(torch.float8_e8m0fnu)
     weight = torch.randint(0, 127, (rows, dim), dtype=torch.uint8, generator=gen)
     scale = torch.randint(100, 140, (rows, dim // 32), dtype=torch.uint8, generator=gen)
     return weight.view(torch.float8_e4m3fn), scale.view(torch.float8_e8m0fnu)
 
 
 def _coordinator(
-    *, image_token_id=None, batch_transfer_mod=None, layout_mod=None, sync_fn=None
+    *,
+    image_token_id=None,
+    batch_transfer_mod=None,
+    layout_mod=None,
+    sync_fn=None,
+    embeddings=None,
+    hbm_layers=frozenset(),
+    mxfp4=False,
 ):
     tables = _tables()
     hasher = SimpleNamespace(
@@ -197,23 +214,26 @@ def _coordinator(
         image_token_id=image_token_id,
         history=None,
     )
-    embeddings = []
-    for layer in (0, 1):
-        weight, scale = _table(rows=130, seed=layer + 3)
-        embeddings.append(
-            (
-                layer,
-                SimpleNamespace(
-                    weight=weight,
-                    scale=scale,
-                    dim=weight.shape[1],
-                    row_start=0,
-                    _shared=True,
-                    host_table=SimpleNamespace(layout="shared"),
-                    tpu_hash_index=layer,
-                ),
+    if embeddings is None:
+        embeddings = []
+        for layer in (0, 1):
+            weight, scale = _table(rows=130, seed=layer + 3, mxfp4=mxfp4)
+            embeddings.append(
+                (
+                    layer,
+                    SimpleNamespace(
+                        weight=weight,
+                        scale=scale,
+                        dim=128,
+                        mxfp4=mxfp4,
+                        row_start=0,
+                        _shared=True,
+                        host_table=SimpleNamespace(layout="shared"),
+                        tpu_hash_index=layer,
+                        tpu_hbm_op=None,
+                    ),
+                )
             )
-        )
     return (
         HostEngramCoordinator(
             hasher,
@@ -222,6 +242,7 @@ def _coordinator(
             batch_transfer_mod=batch_transfer_mod,
             layout_mod=layout_mod,
             sync_fn=sync_fn,
+            hbm_layers=hbm_layers,
         ),
         embeddings,
         hasher,
@@ -952,6 +973,7 @@ def test_fast_path_commits_hasher_history_for_fallback_decode():
                     weight=weight,
                     scale=scale,
                     dim=weight.shape[1],
+                    mxfp4=False,
                     row_start=0,
                     _shared=True,
                     host_table=SimpleNamespace(layout="shared"),
@@ -1080,6 +1102,7 @@ def test_direct_tracer_carrying_packed_engram_tensors_end_to_end():
         dim=weight.shape[1],
         tpu_hash_index=0,
         host_table=SimpleNamespace(layout="shared"),
+        tpu_hbm_op=None,
     )
 
     def fake_compiled_fn(input_ids, positions, forward_batch):
@@ -1694,6 +1717,7 @@ def test_target_verify_single_threaded_numpy_staging_matches_engram_hasher():
                     weight=weight,
                     scale=scale,
                     dim=weight.shape[1],
+                    mxfp4=False,
                     row_start=0,
                     _shared=True,
                     host_table=SimpleNamespace(layout="shared"),
@@ -1849,6 +1873,7 @@ def test_deferred_verify_history_commits_order_across_verify_extend_and_prebuilt
                     weight=weight,
                     scale=scale,
                     dim=weight.shape[1],
+                    mxfp4=False,
                     row_start=0,
                     _shared=True,
                     host_table=SimpleNamespace(layout="shared"),
@@ -1993,6 +2018,7 @@ def test_speculative_verify_discards_same_bucket_next_chunk_prefetch():
                     weight=weight,
                     scale=scale,
                     dim=weight.shape[1],
+                    mxfp4=False,
                     row_start=0,
                     _shared=True,
                     host_table=SimpleNamespace(layout="shared"),
@@ -2186,6 +2212,7 @@ def test_stage_all_falls_back_when_folded_extend_lens_drift():
                     weight=weight,
                     scale=scale,
                     dim=weight.shape[1],
+                    mxfp4=False,
                     row_start=0,
                     _shared=True,
                     host_table=SimpleNamespace(layout="shared"),
@@ -2656,3 +2683,960 @@ def test_next_chunk_prefetch_survives_staging_on_another_bucket():
     _, uploads4, _ = coordinator.stage_from_hashes(same_hashes, 8)
     coordinator.record_consumers(uploads4, [torch.tensor([5])])
     assert coordinator._prefetch is None
+
+
+def _fake_hbm_op(hash_ids, table, scales, rank, *, mxfp4=False):
+    """The SPMD lookup's contract on one rank holding the whole table: pack_rows of
+    the leading non-negative hash rows, padded to every staged row. The shard is
+    int32 words; pack_rows reads its bytes."""
+    real = int((hash_ids[:, 0] >= 0).sum())
+    return pack_rows(
+        table.view(torch.uint8),
+        scales.view(torch.uint8),
+        hash_ids[:real],
+        row_start=0,
+        padded_tokens=hash_ids.shape[0],
+        mxfp4=mxfp4,
+    )
+
+
+def _fake_build_op(layer, plan, dim, mxfp4):
+    return functools.partial(_fake_hbm_op, mxfp4=True) if mxfp4 else _fake_hbm_op
+
+
+def _hbm_twin(mxfp4=False):
+    """A host-path coordinator and one whose layer 0 is an HBM layer (world 1)."""
+    from sglang_tpu.models.deepseek_v41.engram_hbm import attach_shard
+
+    host, embeddings, host_hasher = _coordinator(mxfp4=mxfp4)
+    source = embeddings[0][1]
+    embed = torch.nn.Module()
+    embed.weight, embed.scale = source.weight, source.scale
+    embed.dim, embed.tpu_hash_index = source.dim, 0
+    embed.mxfp4 = mxfp4
+    primes = _tables()["primes"][0].ravel()
+    attach_shard(
+        embed,
+        hash_index=0,
+        column_bounds=tuple(int(x) for x in np.cumsum([0, *primes])),
+        world=1,
+        rank=0,
+        device="cpu",
+        build_op=_fake_build_op,
+    )
+    hbm, _, hbm_hasher = _coordinator(
+        embeddings=[(0, embed), embeddings[1]], hbm_layers=frozenset({0})
+    )
+    for hasher in (host_hasher, hbm_hasher):
+        hasher.history = torch.zeros((8, NGRAM - 1), dtype=torch.int32)
+    return host, hbm, embeddings[0][1], embed
+
+
+def _assert_hbm_matches_host(host_staged, hbm_staged, host_embed, embed, real_rows):
+    from sglang_tpu.models.deepseek_v41.engram_host import (
+        local_row_ids,
+        staged_lookup,
+    )
+
+    padded = hbm_staged[0].numel() // 4
+    # Layer 1 keeps its packed rows; layer 0 carries hash ids, -1 past the batch.
+    assert torch.equal(hbm_staged[1], host_staged[1])
+    assert torch.all(hbm_staged[0].view(padded, 4)[real_rows:] == -1)
+    assert torch.all(hbm_staged[0].view(padded, 4)[:real_rows] >= 0)
+    ids = local_row_ids(padded, 2, 4, "cpu")[:, 0]
+    got = staged_lookup(embed, ids, hbm_staged)
+    assert torch.equal(got, staged_lookup(host_embed, ids, host_staged))
+    return ids
+
+
+@pytest.mark.parametrize("mxfp4", [False, True], ids=["fp8", "mxfp4"])
+def test_hbm_layer_stages_hash_ids_and_looks_up_the_host_rows(mxfp4):
+    """With layer 0 in HBM, every staging path (extend, next-chunk prefetch,
+    fallback hashes, a fused mixed step appending verify rows to a prefetched
+    slot) stages its hash ids, and the lookup returns the host path's rows, for
+    FP8 and MXFP4 tables."""
+    from sglang_tpu.experimental.speculative.mixed_step import MixedHostRows
+    from sglang_tpu.models.deepseek_v41.engram_host import staged_lookup
+
+    host, hbm, host_embed, embed = _hbm_twin(mxfp4)
+    prompt = [1, 2, 3, 4, 5, 6, 7, 0, 2, 4, 6, 1, 3, 5, 7, 2, 4, 6]
+    reqs = [_request(prompt, req_pool_idx=2) for _ in range(2)]
+    # Chunk [0:6] on bucket 8, then [6:12] from the prefetch on bucket 16.
+    for start, padded in ((0, 8), (6, 16)):
+        staged = []
+        for coordinator, req in zip((host, hbm), reqs):
+            prefetch = coordinator._prefetch
+            coordinator.prepare(
+                _batch(
+                    [req],
+                    starts=[start],
+                    lengths=[6],
+                    req_pool_indices_cpu=torch.tensor([2]),
+                )
+            )
+            if start:
+                assert coordinator.hashes is prefetch.hashes
+            out, uploads, _ = coordinator.stage_all(padded)
+            staged.append([t.clone() for t in out])
+            coordinator.record_consumers(uploads, [torch.tensor([1])])
+            coordinator.finish_forward(16)
+            coordinator.clear_step()
+        ids = _assert_hbm_matches_host(*staged, host_embed, embed, real_rows=6)
+    with pytest.raises(AssertionError):
+        staged_lookup(embed, ids[:3], staged[1])
+
+    hashes = hash_on_host(
+        _reference_capture([_request(prompt)], [3], [5], NGRAM), **_tables()
+    )
+    staged = []
+    for coordinator in (host, hbm):
+        out, uploads, _ = coordinator.stage_from_hashes(hashes, 8)
+        staged.append([t.clone() for t in out])
+        coordinator.record_consumers(uploads, [torch.tensor([2])])
+    _assert_hbm_matches_host(*staged, host_embed, embed, real_rows=5)
+
+    # Chunk [12:18] was prefetched at bucket 16: the verify rows land after it.
+    staged = []
+    for coordinator in (host, hbm):
+        prefetch = coordinator._prefetch
+        assert prefetch is not None and prefetch.starts == [12]
+        rows = MixedHostRows(
+            prompt_reqs=list(prefetch.requests),
+            prompt_starts=[12],
+            prompt_lengths=[6],
+            prompt_slots=[2],
+            prompt_folded=False,
+            verify_tokens=torch.tensor([5, 6, 7, 1]),
+            verify_positions=torch.tensor([20, 21, 22, 23]),
+            verify_slots=torch.tensor([3, 4]),
+            num_verify_rows=2,
+        )
+        out, uploads, _ = coordinator.stage_mixed(16, rows)
+        assert out[0] is prefetch.uploads[0].device
+        staged.append([t.clone() for t in out])
+        coordinator.record_consumers(uploads, [torch.tensor([3])])
+    _assert_hbm_matches_host(*staged, host_embed, embed, real_rows=10)
+
+
+def test_engram_hbm_off_leaves_host_staging_unchanged(monkeypatch):
+    """Off: no hook, no table upload, and the model's coordinator stages packed
+    rows for every layer, byte for byte pack_rows."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41 import engram_host
+    from sglang_tpu.models.deepseek_v41.engram_hbm import prepare_engram_hbm
+
+    _, embeddings, hasher = _coordinator()
+    model = SimpleNamespace(
+        model=SimpleNamespace(
+            layers=[
+                SimpleNamespace(
+                    engram=SimpleNamespace(layer_hash_index=layer, embed=embed)
+                )
+                for layer, embed in embeddings
+            ]
+        ),
+        _tpu_host_engram_coordinator=None,
+    )
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM.override("off"):
+        assert hooks.engram_hbm_hook_specs() == []
+        prepare_engram_hbm(SimpleNamespace())
+        coordinator = engram_host.get_or_create_coordinator(model, hasher, "cpu")
+    assert coordinator.hbm_layers == frozenset()
+    hashes = hash_on_host(
+        _reference_capture([_request([1, 2, 3, 4])], [0], [4], NGRAM), **_tables()
+    )
+    staged, _, _ = coordinator.stage_from_hashes(hashes, 8)
+    for (layer, embed), words in zip(embeddings, staged, strict=True):
+        expected = pack_rows(
+            embed.weight, embed.scale, hashes[:, layer], row_start=0, padded_tokens=8
+        )
+        assert torch.equal(words, expected)
+
+
+def test_engram_hbm_refuses_unsupported_layouts(monkeypatch):
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41 import engram_hbm
+
+    ok = dict(world=8, attn_tp_size=1, attn_dp_size=8, moe_ep_size=8, pp_size=1)
+    engram_hbm.check_parallel(**ok)
+    for bad in (
+        dict(attn_tp_size=2, attn_dp_size=4),
+        dict(attn_dp_size=4),
+        dict(moe_ep_size=4),
+        dict(pp_size=2),
+    ):
+        with pytest.raises(ValueError, match="attention TP1"):
+            engram_hbm.check_parallel(**{**ok, **bad})
+    with pytest.raises(ValueError, match="'off', 'first' or 'all'"):
+        engram_hbm.hbm_hash_indices("last", (0, 1))
+
+    # Without shared host tables there is nothing to upload from.
+    monkeypatch.setattr(engram_hbm, "_parallel_ranks", lambda: (8, 0))
+    embed = SimpleNamespace(_shared=False)
+    model = SimpleNamespace(
+        model=SimpleNamespace(
+            layers=[
+                SimpleNamespace(engram=SimpleNamespace(layer_hash_index=0, embed=embed))
+            ]
+        )
+    )
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM.override("first"):
+        with pytest.raises(ValueError, match="shared host Engram tables"):
+            engram_hbm.prepare_engram_hbm(model)
+
+
+@pytest.mark.parametrize("mxfp4", [False, True], ids=["fp8", "mxfp4"])
+def test_hbm_layer_keeps_host_rows_above_the_bucket_cap(mxfp4):
+    """Buckets above SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS stage the HBM layer's
+    packed host rows (extend steps keep the overlapped host pack); buckets at or
+    below it stage hash ids. staged_lookup agrees with the coordinator either way."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41.engram_host import (
+        local_row_ids,
+        staged_lookup,
+    )
+
+    host, hbm, host_embed, embed = _hbm_twin(mxfp4)
+    prompt = [1, 2, 3, 4, 5, 6, 7, 0, 2, 4, 6, 1, 3, 5, 7, 2, 4, 6]
+    hashes = hash_on_host(
+        _reference_capture([_request(prompt)], [3], [5], NGRAM), **_tables()
+    )
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS.override(8):
+        for padded, stage_ids in ((8, True), (16, False)):
+            staged = []
+            for coordinator in (host, hbm):
+                out, uploads, _ = coordinator.stage_from_hashes(hashes, padded)
+                staged.append([t.clone() for t in out])
+                coordinator.record_consumers(uploads, [torch.tensor([padded])])
+            assert torch.equal(staged[1][0], staged[0][0]) is not stage_ids
+            ids = local_row_ids(padded, 2, 4, "cpu")[:, 0]
+            got = staged_lookup(embed, ids, staged[1])
+            assert torch.equal(got, staged_lookup(host_embed, ids, staged[0]))
+
+
+def _real_hasher(num_req_slots=8, image_token_id=7):
+    from sglang.srt.layers.engram import EngramHasher
+
+    tables = _tables()
+    hasher = EngramHasher.__new__(EngramHasher)
+    torch.nn.Module.__init__(hasher)
+    hasher.max_ngram_size = NGRAM
+    hasher.pad_id = tables["pad_id"]
+    hasher.image_token_id = image_token_id
+    for k in ("token_map", "multipliers", "primes", "offsets"):
+        hasher.register_buffer(k, torch.as_tensor(tables[k], dtype=torch.int64))
+    hasher.history = None
+    hasher.init_history(num_req_slots=num_req_slots, device="cpu")
+    return hasher
+
+
+def _verify_twins():
+    """Phase A (layer 0 staged as host hash ids) and phase B (layer 0 hashed on the
+    device from the history mirror) coordinators over equal real hashers."""
+    from sglang_tpu.models.deepseek_v41.engram_mirror import create_history_mirror
+
+    embeddings = []
+    for layer in (0, 1):
+        weight, scale = _table(rows=130, seed=layer + 21)
+        embeddings.append(
+            (
+                layer,
+                SimpleNamespace(
+                    weight=weight,
+                    scale=scale,
+                    dim=weight.shape[1],
+                    mxfp4=False,
+                    tpu_hash_index=layer,
+                    tpu_hbm_op=None,
+                ),
+            )
+        )
+    twins = []
+    for device_hash in (False, True):
+        hasher = _real_hasher()
+        mirror = (
+            create_history_mirror(hasher, layers=(0,), device="cpu")
+            if device_hash
+            else None
+        )
+        coordinator = HostEngramCoordinator(
+            hasher,
+            embeddings,
+            "cpu",
+            hbm_layers=frozenset({0}),
+            history_mirror=mirror,
+        )
+        twins.append((coordinator, hasher, mirror))
+    return twins
+
+
+def _mode(kind):
+    return SimpleNamespace(
+        is_decode=lambda: kind == "decode",
+        is_target_verify=lambda: kind == "verify",
+        is_extend=lambda: kind == "extend",
+        is_extend_without_speculative=lambda: kind == "extend",
+        is_idle=lambda: False,
+    )
+
+
+def _host_hash_fb(kind, input_ids, slots, *, positions, lens=None):
+    """A forward batch host_hash_ids hashes (and commits) on the host."""
+    lens_t = None if lens is None else torch.tensor(lens)
+    return SimpleNamespace(
+        forward_mode=_mode(kind),
+        spec_info=None,
+        positions=torch.tensor(positions),
+        req_pool_indices=torch.tensor(slots),
+        out_cache_loc=torch.arange(1, len(input_ids) + 1),
+        extend_seq_lens=lens_t,
+        extend_start_loc=None if lens is None else torch.cumsum(lens_t, 0) - lens_t,
+        engram_history=None,
+        tpu_engram_local_ids=None,
+        tpu_engram_staged=None,
+    )
+
+
+def _verify_fb(slots, positions, block, live_seq_lens):
+    return SimpleNamespace(
+        forward_mode=_mode("verify"),
+        spec_info=SimpleNamespace(
+            draft_token_num=block, live_seq_lens_cpu=torch.tensor(live_seq_lens)
+        ),
+        positions=torch.tensor(positions),
+        req_pool_indices=torch.tensor(slots),
+        req_pool_indices_cpu=torch.tensor(slots),
+        ragged_verify_layout=None,
+        tpu_engram_local_ids=None,
+        tpu_engram_staged=None,
+    )
+
+
+class _PhaseBRun:
+    """Drives the phase A / phase B twins through the same steps and checks them."""
+
+    def __init__(self):
+        self.twins = _verify_twins()
+        self.mirror = self.twins[1][2]
+        self.device_calls = 0
+        device_hash = self.mirror.verify_hash_ids
+
+        def counted(**kwargs):
+            self.device_calls += 1
+            return device_hash(**kwargs)
+
+        self.mirror.verify_hash_ids = counted
+
+    def check_mirror(self):
+        hasher = self.twins[1][1]
+        assert torch.equal(self.mirror.rows, hasher.history)
+        assert torch.equal(hasher.history, self.twins[0][1].history)
+
+    @staticmethod
+    def _stage(coordinator, hasher, input_ids, fb):
+        from sglang_tpu.models.deepseek_v41.compile_policy import _stage_host_engram
+
+        uploads = _stage_host_engram(coordinator, hasher, input_ids, fb)
+        staged = [t.clone() for t in fb.tpu_engram_staged]
+        coordinator.record_consumers(uploads, [torch.tensor([1])])
+        coordinator.clear_step()
+        return staged
+
+    def extend_fast(self, reqs, starts, lengths, slots, padded):
+        for coordinator, hasher, _ in self.twins:
+            batch = _batch(
+                reqs,
+                starts=starts,
+                lengths=lengths,
+                req_pool_indices_cpu=torch.tensor(slots),
+            )
+            coordinator.prepare(batch)
+            fb = SimpleNamespace(
+                forward_mode=batch.forward_mode,
+                tpu_engram_local_ids=None,
+                tpu_engram_staged=None,
+            )
+            self._stage(coordinator, hasher, torch.zeros(padded, dtype=torch.int64), fb)
+        self.check_mirror()
+
+    def host_hash(self, kind, input_ids, slots, positions, lens=None):
+        ids = torch.tensor(input_ids)
+        for coordinator, hasher, _ in self.twins:
+            fb = _host_hash_fb(kind, ids, slots, positions=positions, lens=lens)
+            self._stage(coordinator, hasher, ids, fb)
+        self.check_mirror()
+
+    def verify(self, slots, base, block, live, tokens, *, device):
+        from sglang_tpu.models.deepseek_v41.engram_host import verify_inputs_from_host
+
+        positions = (np.asarray(base)[:, None] + np.arange(block)).reshape(-1)
+        ids = torch.tensor(tokens)
+        calls = self.device_calls
+        staged = [
+            self._stage(c, h, ids, _verify_fb(slots, positions, block, live))
+            for c, h, _ in self.twins
+        ]
+        assert self.device_calls - calls == int(device)
+        for a, b in zip(*staged, strict=True):
+            assert torch.equal(a, b)
+        self.check_mirror()
+        if device:
+            want = hash_on_host(
+                verify_inputs_from_host(
+                    self.twins[1][1].history,
+                    ids,
+                    torch.tensor(positions),
+                    torch.tensor(slots),
+                    block=block,
+                    ngram=NGRAM,
+                    live_seq_lens_cpu=torch.tensor(live),
+                ),
+                **_tables(),
+                image_token_id=7,
+            )[:, 0]
+            assert torch.equal(staged[1][0], want.to(torch.int32).reshape(-1))
+
+    def defer(self, verify_ids_2d, slots, commit_lens):
+        for _, hasher, _ in self.twins:
+            hooks.tpu_dsv41_defer_engram_commit(
+                lambda *a, **kw: pytest.fail("verify commits are deferred"),
+                SimpleNamespace(engram_hasher=hasher),
+                verify_ids_2d=torch.tensor(verify_ids_2d),
+                req_pool_indices=torch.tensor(slots),
+                commit_lens=torch.tensor(commit_lens, dtype=torch.int32),
+            )
+
+    def prebuilt_write(self, slot, row):
+        for _, hasher, _ in self.twins:
+
+            def prepare_prebuilt(manager, batch, hasher=hasher):
+                hasher.history[slot] = torch.tensor(row, dtype=torch.int32)
+
+            hooks.tpu_dsv41_flush_engram_before_prebuilt(
+                prepare_prebuilt,
+                SimpleNamespace(engram_hasher=hasher),
+                SimpleNamespace(forward_mode=SimpleNamespace(is_prebuilt=lambda: True)),
+            )
+        self.check_mirror()
+
+
+def test_device_verify_hash_and_history_mirror_match_the_host_path():
+    """Phase B: across extends (fast path and host_hash_ids), decode, verifies,
+    deferred commits of every length (0 included), slot reuse and a PD prebuilt
+    write, the history mirror equals the host history whenever the host has
+    flushed, the device layer-0 verify ids equal hash_on_host's, and every staged
+    entry equals phase A's; buckets above the HBM cap stage host rows as phase A."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    run = _PhaseBRun()
+    run.extend_fast([_request([1, 2, 3, 4, 5, 6], req_pool_idx=2)], [0], [6], [2], 8)
+    run.host_hash(
+        "extend", [6, 0, 7, 2, 5, 0, 0, 0], [5], [0, 1, 2, 3, 4, 0, 0, 0], [5]
+    )
+    run.host_hash("decode", [3, 4], [2, 5], [6, 5])
+    # Slot 0 pads the batch; live rows past n - 1 tokens: host-built positions.
+    tokens = [1, 7, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0]
+    run.verify([2, 5, 0], [7, 6, 0], 4, [7, 6], tokens, device=True)
+    # A live row committing nothing writes the pad row, as padding does.
+    run.defer([[1, 7, 2, 3], [4, 5, 6, 0], [0, 0, 0, 0]], [2, 5, 0], [3, 0, 0])
+    # A live length below n - 1: the host reads the device positions.
+    tokens = [2, 2, 1, 0, 5, 3, 1, 6, 0, 0, 0, 0]
+    run.verify([2, 5, 0], [10, 6, 0], 4, [10, 1], tokens, device=True)
+    run.defer([[2, 2, 1, 0], [5, 3, 1, 6], [0, 0, 0, 0]], [2, 5, 0], [4, 1, 0])
+    # Slot 5's request leaves; a new one reuses it after the queued commits.
+    run.extend_fast([_request([4, 4, 1, 3, 2], req_pool_idx=5)], [0], [5], [5], 8)
+    run.defer([[3, 1, 0, 0]], [2], [2])
+    run.prebuilt_write(6, [1, 4])
+    tokens = [0, 3, 7, 1, 2, 4, 0, 0]
+    run.verify([2, 5, 6, 0], [12, 5, 2, 0], 2, [12, 5, 2], tokens, device=True)
+    run.defer([[0, 3], [7, 1], [2, 4], [0, 0]], [2, 5, 6, 0], [2, 1, 2, 0])
+    # Above the HBM bucket cap (on a bucket not staged before; the cap is fixed
+    # while serving) layer 0 stages host rows.
+    tokens = [1, 2, 3, 4, 5, 6, 0, 1, 2]
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS.override(8):
+        run.verify([2, 5, 6], [14, 6, 4], 3, [14, 6, 4], tokens, device=False)
+    run.verify([2, 5, 6], [14, 6, 4], 2, [14, 6, 4], tokens[:6], device=True)
+
+
+def test_engram_device_hash_needs_the_first_layer_in_hbm():
+    """The device hash flag without SGLANG_TPU_DSV41_ENGRAM_HBM=first refuses to
+    start rather than silently staging host ids; off, no mirror is built."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41 import engram_host
+
+    _, embeddings, _ = _coordinator()
+
+    def model():
+        return SimpleNamespace(
+            model=SimpleNamespace(
+                layers=[
+                    SimpleNamespace(
+                        engram=SimpleNamespace(layer_hash_index=layer, embed=embed)
+                    )
+                    for layer, embed in embeddings
+                ]
+            ),
+            _tpu_host_engram_coordinator=None,
+        )
+
+    hasher = _real_hasher()
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HASH.override(True):
+        with pytest.raises(ValueError, match="ENGRAM_HBM=first"):
+            engram_host.get_or_create_coordinator(model(), hasher, "cpu")
+    coordinator = engram_host.get_or_create_coordinator(model(), hasher, "cpu")
+    assert coordinator._history_mirror is None
+
+
+def test_verify_host_hash_skips_device_layers_bit_identically():
+    """stage_verify_host hashes only the layers the device did not: each layer's
+    ids equal the all-layer hash's, and a skipped layer's entries are unread zeros."""
+    coordinator = _verify_twins()[0][0]
+    inputs = HostEngramInputs(
+        tokens=np.asarray([[1, 7, 2], [4, 0, 6], [5, 5, 3]], dtype=np.int64),
+        positions=np.asarray([0, 4, 9], dtype=np.int64),
+    )
+    full = coordinator._hash_layers(inputs, [0, 1])
+    assert torch.equal(full, hash_on_host(inputs, **_tables(), image_token_id=7))
+    late = coordinator._hash_layers(inputs, [1])
+    assert torch.equal(late[:, 1], full[:, 1])
+    assert not late[:, 0].any()
+
+
+def _all_hbm_twins(mxfp4=False):
+    """A host-path coordinator (every layer packed on the host) and an "all" one
+    (both layers in HBM shards, both hashed on the device from the history
+    mirror), over equal real hashers and equal table bytes."""
+    from sglang_tpu.models.deepseek_v41.engram_hbm import attach_shard
+    from sglang_tpu.models.deepseek_v41.engram_mirror import create_history_mirror
+
+    host_embeds, hbm_embeds = [], []
+    for layer in (0, 1):
+        weight, scale = _table(rows=130, seed=layer + 21, mxfp4=mxfp4)
+        host_embeds.append(
+            (
+                layer,
+                SimpleNamespace(
+                    weight=weight,
+                    scale=scale,
+                    dim=128,
+                    mxfp4=mxfp4,
+                    tpu_hash_index=layer,
+                    tpu_hbm_op=None,
+                ),
+            )
+        )
+        embed = torch.nn.Module()
+        embed.weight, embed.scale = weight, scale
+        embed.dim, embed.tpu_hash_index = 128, layer
+        embed.mxfp4 = mxfp4
+        attach_shard(
+            embed,
+            hash_index=layer,
+            column_bounds=tuple(
+                int(x) for x in np.cumsum([0, *_tables()["primes"][layer].ravel()])
+            ),
+            world=1,
+            rank=0,
+            device="cpu",
+            build_op=_fake_build_op,
+        )
+        hbm_embeds.append((layer, embed))
+    host_hasher, hbm_hasher = _real_hasher(), _real_hasher()
+    mirror = create_history_mirror(hbm_hasher, layers=(0, 1), device="cpu")
+    host = HostEngramCoordinator(host_hasher, host_embeds, "cpu")
+    hbm = HostEngramCoordinator(
+        hbm_hasher,
+        hbm_embeds,
+        "cpu",
+        hbm_layers=frozenset({0, 1}),
+        history_mirror=mirror,
+    )
+    return (
+        [(host, host_hasher, None), (hbm, hbm_hasher, mirror)],
+        host_embeds,
+        hbm_embeds,
+    )
+
+
+class _AllHbmRun(_PhaseBRun):
+    """Drives the host-path and "all" twins through the same steps. Host
+    writers (extends, decode, PD prebuilt) flush both twins, so check_mirror
+    holds after them; a verify flushes only the host twin."""
+
+    # engram_host functions that read or stage host Engram for a verify.
+    HOST_READS = (
+        "flush_engram_commits",
+        "start_engram_read",
+        "finish_engram_read",
+        "_read_to_host",
+        "hash_on_host",
+        "pack_rows",
+        "fill_hash_rows",
+    )
+
+    def __init__(self, mxfp4=False):
+        self.twins, self.host_embeds, self.hbm_embeds = _all_hbm_twins(mxfp4)
+        self.mirror = self.twins[1][2]
+        self.device_calls = 0
+        device_hash = self.mirror.verify_hash_ids
+
+        def counted(**kwargs):
+            self.device_calls += 1
+            return device_hash(**kwargs)
+
+        self.mirror.verify_hash_ids = counted
+
+    def verify(self, slots, base, block, live, tokens, *, device, drains=False):
+        from sglang_tpu.models.deepseek_v41 import engram_host
+        from sglang_tpu.models.deepseek_v41.engram_host import (
+            local_row_ids,
+            staged_lookup,
+            verify_inputs_from_host,
+        )
+
+        positions = (np.asarray(base)[:, None] + np.arange(block)).reshape(-1)
+        ids = torch.tensor(tokens)
+        (host, host_hasher, _), (hbm, hbm_hasher, _) = self.twins
+        host_staged = self._stage(
+            host, host_hasher, ids, _verify_fb(slots, positions, block, live)
+        )
+        calls, host_reads = self.device_calls, []
+
+        def spy(name):
+            original = getattr(engram_host, name)
+
+            def call(*a, **kw):
+                host_reads.append(name)
+                return original(*a, **kw)
+
+            return patch.object(engram_host, name, call)
+
+        patches = [spy(name) for name in self.HOST_READS]
+        for p in patches:
+            p.start()
+        try:
+            hbm_staged = self._stage(
+                hbm, hbm_hasher, ids, _verify_fb(slots, positions, block, live)
+            )
+        finally:
+            for p in patches:
+                p.stop()
+        assert self.device_calls - calls == int(device)
+        if not device:
+            # Above the cap: both layers packed on the host, as the host twin.
+            assert "flush_engram_commits" in host_reads
+            for a, b in zip(host_staged, hbm_staged, strict=True):
+                assert torch.equal(a, b)
+            self.check_mirror()
+            return
+        # A drain only submits a non-blocking read of the queued commits.
+        assert host_reads == (["start_engram_read", "_read_to_host"] if drains else [])
+        # The host twin just flushed every commit; the mirror holds them all.
+        assert torch.equal(self.mirror.rows, host_hasher.history)
+        want = hash_on_host(
+            verify_inputs_from_host(
+                host_hasher.history,
+                ids,
+                torch.tensor(positions),
+                torch.tensor(slots),
+                block=block,
+                ngram=NGRAM,
+                live_seq_lens_cpu=torch.tensor(live),
+            ),
+            **_tables(),
+            image_token_id=7,
+        )
+        padded = len(tokens)
+        for layer in (0, 1):
+            assert torch.equal(
+                hbm_staged[layer], want[:, layer].to(torch.int32).reshape(-1)
+            )
+            rows = local_row_ids(padded, 2, 4, "cpu")[:, layer]
+            got = staged_lookup(self.hbm_embeds[layer][1], rows, hbm_staged)
+            assert torch.equal(
+                got, staged_lookup(self.host_embeds[layer][1], rows, host_staged)
+            )
+
+
+@pytest.mark.parametrize("mxfp4", [False, True], ids=["fp8", "mxfp4"])
+def test_engram_hbm_all_verify_reads_no_host_engram(monkeypatch, mxfp4):
+    """SGLANG_TPU_DSV41_ENGRAM_HBM=all: a verify stages both layers' device hash
+    ids, bit-identical to hash_on_host, whose HBM lookup gives the host path's
+    rows, with no host Engram read (no flush, read, host hash, pack or fill). Its
+    commits stay queued until the next host writer (extend, decode, prebuilt)
+    flushes them, after which the mirror equals the host history; queued
+    commits past _DRAIN_COMMITS drain without blocking and land in order;
+    buckets above the HBM cap stage both layers from the host."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41 import engram_host
+
+    run = _AllHbmRun(mxfp4)
+    hbm_hasher = run.twins[1][1]
+    run.extend_fast([_request([1, 2, 3, 4, 5, 6], req_pool_idx=2)], [0], [6], [2], 8)
+    run.host_hash(
+        "extend", [6, 0, 7, 2, 5, 0, 0, 0], [5], [0, 1, 2, 3, 4, 0, 0, 0], [5]
+    )
+    run.host_hash("decode", [3, 4], [2, 5], [6, 5])
+    tokens = [1, 7, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0]
+    run.verify([2, 5, 0], [7, 6, 0], 4, [7, 6], tokens, device=True)
+    run.defer([[1, 7, 2, 3], [4, 5, 6, 0], [0, 0, 0, 0]], [2, 5, 0], [3, 0, 0])
+    tokens = [2, 2, 1, 0, 5, 3, 1, 6, 0, 0, 0, 0]
+    run.verify([2, 5, 0], [10, 6, 0], 4, [10, 1], tokens, device=True)
+    run.defer([[2, 2, 1, 0], [5, 3, 1, 6], [0, 0, 0, 0]], [2, 5, 0], [4, 1, 0])
+    assert len(engram_host._PENDING_COMMITS[hbm_hasher]) == 2
+    # Slot 5's request leaves; the new one's extend applies both queued commits
+    # first, then writes its row and re-uploads the mirror.
+    run.extend_fast([_request([4, 4, 1, 3, 2], req_pool_idx=5)], [0], [5], [5], 8)
+    assert not engram_host.has_pending_engram_commits(hbm_hasher)
+
+    # A decode with no host writer: the third queued commit starts a drain.
+    monkeypatch.setattr(engram_host, "_DRAIN_COMMITS", 3)
+    tokens = [0, 3, 7, 1, 2, 4, 0, 0]
+    for step in range(4):
+        base = [12 + 2 * step, 5, 2, 0]
+        run.verify(
+            [2, 5, 6, 0], base, 2, base[:3], tokens, device=True, drains=step == 3
+        )
+        run.defer([[0, 3], [7, 1], [2, 4], [0, 0]], [2, 5, 6, 0], [2, 1, 0, 0])
+        tokens = tokens[2:] + tokens[:2]
+    # Three queued at the fourth verify drained; the fourth commit queued after.
+    assert hbm_hasher in engram_host._DRAINS
+    assert len(engram_host._PENDING_COMMITS[hbm_hasher]) == 1
+    run.prebuilt_write(6, [1, 4])
+    assert not engram_host.has_pending_engram_commits(hbm_hasher)
+    run.defer([[3, 1, 0, 0]], [2], [2])
+    run.host_hash("decode", [5, 1], [2, 6], [21, 3])
+
+    # Above the HBM bucket cap (on a bucket not staged before) both layers
+    # stage host rows; the next HBM-bucket verify is device-only again.
+    tokens = [1, 2, 3, 4, 5, 6, 0, 1, 2]
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS.override(8):
+        run.verify([2, 5, 6], [22, 6, 4], 3, [22, 6, 4], tokens, device=False)
+    run.verify([2, 5, 6], [22, 6, 4], 2, [22, 6, 4], tokens[:6], device=True)
+
+
+def test_engram_hbm_all_refusals_and_upload(monkeypatch):
+    """ "all" puts every Engram layer in HBM and needs the device hash.
+    prepare_engram_hbm uploads a shard per layer and the coordinator's mirror
+    hashes both."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41 import engram_hbm, engram_host
+
+    assert engram_hbm.hbm_hash_indices("all", (1, 0)) == (0, 1)
+    assert engram_hbm.hbm_hash_indices("first", (0, 1)) == (0,)
+    engram_hbm.check_mode(mode="all", device_hash=True)
+    engram_hbm.check_mode(mode="first", device_hash=False)
+    with pytest.raises(ValueError, match="DEVICE_HASH=1"):
+        engram_hbm.check_mode(mode="all", device_hash=False)
+
+    _, host_embeds, _ = _all_hbm_twins()
+    embeds = []
+    for layer, source in host_embeds:
+        embed = torch.nn.Module()
+        embed.weight, embed.scale, embed.dim = source.weight, source.scale, source.dim
+        embed.mxfp4 = False
+        embed._shared = True
+        embed.tpu_hbm_op = None
+        embeds.append(embed)
+    primes = _tables()["primes"]
+    model = SimpleNamespace(
+        model=SimpleNamespace(
+            layers=[
+                SimpleNamespace(engram=None),
+                *(
+                    SimpleNamespace(
+                        engram=SimpleNamespace(
+                            layer_hash_index=i,
+                            embed=embed,
+                            q_weight=torch.empty(0),
+                        )
+                    )
+                    for i, embed in enumerate(embeds)
+                ),
+            ],
+            engram_layout=SimpleNamespace(
+                column_bounds=lambda i: tuple(
+                    int(x) for x in np.cumsum([0, *primes[i].ravel()])
+                )
+            ),
+        ),
+        _tpu_host_engram_coordinator=None,
+    )
+    monkeypatch.setattr(engram_hbm, "_parallel_ranks", lambda: (1, 0))
+    monkeypatch.setattr(
+        engram_hbm,
+        "attach_shard",
+        functools.partial(engram_hbm.attach_shard, build_op=_fake_build_op),
+    )
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM.override("all"):
+        with pytest.raises(ValueError, match="DEVICE_HASH=1"):
+            engram_hbm.prepare_engram_hbm(model)
+        assert all(embed.tpu_hbm_op is None for embed in embeds)
+        with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HASH.override(True):
+            engram_hbm.prepare_engram_hbm(model)
+            assert all(embed.tpu_hbm_op is _fake_hbm_op for embed in embeds)
+            for embed, layer in zip(embeds, (0, 1)):
+                assert embed.tpu_hbm_table.shape[0] == int(primes[layer].sum())
+            coordinator = engram_host.get_or_create_coordinator(
+                model, _real_hasher(), "cpu"
+            )
+    assert coordinator.hbm_layers == frozenset({0, 1})
+    assert coordinator._history_mirror.layers == (0, 1)
+
+
+def test_engram_hbm_attach_shard_uploads_mxfp4_rows():
+    """An MXFP4 table uploads its [rows, dim / 2] E2M1 pairs and E8M0 scales as
+    int32 words and builds the MXFP4 op; an FP8 table uploads uint8 bytes; a row
+    width that does not match the format is refused."""
+    from sglang_tpu.models.deepseek_v41.engram_hbm import attach_shard
+
+    weight, scale = _table(rows=50, dim=128, seed=9, mxfp4=True)
+    built = []
+
+    def embed_of(mxfp4):
+        embed = torch.nn.Module()
+        embed.weight, embed.scale, embed.dim, embed.mxfp4 = weight, scale, 128, mxfp4
+        return embed
+
+    embed = embed_of(True)
+    nbytes = attach_shard(
+        embed,
+        hash_index=1,
+        column_bounds=(0, 20, 50),
+        world=2,
+        rank=1,
+        device="cpu",
+        build_op=lambda *key: built.append(key) or "op",
+    )
+    assert embed.tpu_hbm_op == "op" and built[0][2:] == (128, True)
+    # int32 words of the host bytes, bitcast at upload.
+    assert embed.tpu_hbm_table.dtype == embed.tpu_hbm_scales.dtype == torch.int32
+    assert torch.equal(embed.tpu_hbm_table.view(torch.uint8), weight[20:50])
+    assert torch.equal(
+        embed.tpu_hbm_scales.view(torch.uint8), scale.view(torch.uint8)[20:50]
+    )
+    assert nbytes == 30 * (64 + 4)
+    # FP8 shards stay uint8 (its lookup exchanges bytes).
+    fp8_weight, fp8_scale = _table(rows=50, dim=128, seed=9)
+    fp8 = torch.nn.Module()
+    fp8.weight, fp8.scale, fp8.dim, fp8.mxfp4 = fp8_weight, fp8_scale, 128, False
+    attach_shard(
+        fp8,
+        hash_index=1,
+        column_bounds=(0, 20, 50),
+        world=2,
+        rank=1,
+        device="cpu",
+        build_op=lambda *key: "op",
+    )
+    assert fp8.tpu_hbm_table.dtype == fp8.tpu_hbm_scales.dtype == torch.uint8
+    assert torch.equal(fp8.tpu_hbm_table, fp8_weight.view(torch.uint8)[20:50])
+    with pytest.raises(ValueError, match="row width"):
+        attach_shard(
+            embed_of(False),
+            hash_index=1,
+            column_bounds=(0, 20, 50),
+            world=2,
+            rank=1,
+            device="cpu",
+            build_op=lambda *key: "op",
+        )
+
+
+class _VerifyShimRun:
+    """The Engram shim over a phase-B coordinator, with a stand-in verify graph
+    that records what it sees and spies on the staging steps (one shared log)."""
+
+    def __init__(self):
+        from sglang_tpu.compilation.compiled_forward_shim import CompiledForwardShim
+        from sglang_tpu.models.deepseek_v41 import engram_host
+        from sglang_tpu.models.deepseek_v41.compile_policy import (
+            DeepseekV4DecoderTpuCompilePolicy,
+            _EngramCompiledForwardShim,
+        )
+
+        (self.twin, _, _), (coordinator, hasher, _) = _verify_twins()
+        self.coordinator, self.log, self.seen = coordinator, [], {}
+        for name in ("stage_verify_device", "stage_verify_host"):
+            method = getattr(coordinator, name)
+
+            def spy(*a, _name=name, _method=method, **kw):
+                self.log.append(_name)
+                return _method(*a, **kw)
+
+            setattr(coordinator, name, spy)
+        flush = engram_host.flush_engram_commits
+
+        def flush_spy(*a, **kw):
+            self.log.append("flush")
+            return flush(*a, **kw)
+
+        self.patches = [
+            patch.object(engram_host, "flush_engram_commits", flush_spy),
+            patch.object(
+                engram_host,
+                "start_engram_read",
+                self._spy("read_start", engram_host.start_engram_read),
+            ),
+            patch.object(
+                engram_host,
+                "finish_engram_read",
+                self._spy("read_done", engram_host.finish_engram_read),
+            ),
+            # The base shim's padding is out of scope: call the graph as is.
+            patch.object(
+                CompiledForwardShim,
+                "_forward",
+                lambda s, fn, ids, pos, fb, *a, **kw: fn(ids, pos, fb, *a, **kw),
+            ),
+        ]
+
+        model = SimpleNamespace(_tpu_host_engram_coordinator=coordinator)
+        policy = object.__new__(DeepseekV4DecoderTpuCompilePolicy)
+        policy.model_runner = SimpleNamespace(model=model, device="cpu")
+        policy._engram_hasher = hasher
+        self.shim = object.__new__(_EngramCompiledForwardShim)
+        self.shim.policy = policy
+
+    def _spy(self, name, fn):
+        def spy(*a, **kw):
+            self.log.append(name)
+            return fn(*a, **kw)
+
+        return spy
+
+    def single(self, ids, pos, fb):
+        self.log.append("single")
+        self.seen["single"] = [t.clone() for t in fb.tpu_engram_staged]
+        return _FakeLogitsOutput(next_token_logits=torch.ones(ids.shape[0], 4))
+
+    def verify(self):
+        """One verify through this shim; returns its output and the rows phase A's
+        plain staging builds for the same step."""
+        from sglang_tpu.models.deepseek_v41.compile_policy import _stage_host_engram
+
+        block, slots, live = 4, [2, 5, 0], [7, 6]
+        positions = (np.asarray([7, 6, 0])[:, None] + np.arange(block)).reshape(-1)
+        ids = torch.tensor([1, 7, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0])
+        fb = _verify_fb(slots, positions, block, live)
+        for p in self.patches:
+            p.start()
+        try:
+            out = self.shim._forward(self.single, ids, fb.positions, fb)
+        finally:
+            for p in reversed(self.patches):
+                p.stop()
+        assert fb.tpu_engram_staged is None and fb.tpu_engram_local_ids is None
+        twin_fb = _verify_fb(slots, positions, block, live)
+        _stage_host_engram(self.twin, self.twin._hasher, ids, twin_fb)
+        return out, list(twin_fb.tpu_engram_staged)
+
+
+def test_verify_shim_stages_every_layer_before_the_single_graph():
+    """A verify through the Engram shim: one graph, launched after every layer
+    is staged, on the rows phase A's plain staging builds."""
+    run = _VerifyShimRun()
+    _, want = run.verify()
+    assert run.log == ["stage_verify_device", "stage_verify_host", "flush", "single"]
+    for got, ref in zip(run.seen["single"], want, strict=True):
+        assert torch.equal(got, ref)

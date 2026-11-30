@@ -660,16 +660,32 @@ class TpuBlockSpecWorker(TpuSpecWorker):
 
     def _warmup_engram_commit_ids(self) -> None:
         """commit's Engram verify ids (committed_verify_ids over finalize_accept
-        outputs) and their host copy for the deferred history commit, at every
-        decode batch bucket."""
+        outputs) at every decode batch bucket, and the history commit they feed:
+        their host copy for the deferred host commit, or the device-owned
+        history's commit op (zero commit lengths write its pad row only)."""
         ngram = self.target_worker.model_runner.ngram_embedding_manager
         if ngram is None or ngram.engram_hasher is None:
             return
+        from sglang_tpu.models.deepseek_v41.engram_host import device_history
+
+        owner = device_history(ngram.engram_hasher)
         with torch.no_grad():
             for padded_bs in self._bucket_sizes():
                 accept = self._warmup_accept(padded_bs, self.num_verify_rows)
-                committed_verify_ids(accept.bonus_tokens, accept.accept_tokens).cpu()
-                accept.accept_lens.cpu()
+                verify_ids = committed_verify_ids(
+                    accept.bonus_tokens, accept.accept_tokens
+                )
+                if owner is None:
+                    verify_ids.cpu()
+                    accept.accept_lens.cpu()
+                    continue
+                owner.commit_verify(
+                    verify_ids_2d=verify_ids,
+                    req_pool_indices=torch.zeros(
+                        padded_bs, dtype=torch.int64, device=self.device
+                    ),
+                    commit_lens=torch.zeros_like(accept.accept_lens),
+                )
 
     def _warmup_folded_drop_draft_kv(self) -> None:
         """A folded encoder-replay extend hands the draft KV writer hidden rows

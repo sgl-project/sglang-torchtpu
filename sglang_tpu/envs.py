@@ -49,6 +49,10 @@ class TpuEnvs:
     # chunks) run torch.index_select on this many intra-op threads, capped at the
     # rank's CPU affinity set (engram_host.pack_rows). 0 keeps single-threaded NumPy.
     SGLANG_TPU_DSV41_ENGRAM_PACK_THREADS = EnvInt(0)
+    # DeepSeek-V4.1: read the Engram tables from this directory (local or gs://)
+    # instead of the checkpoint, each from the file of its checkpoint shard's name
+    # (engram_mxfp4_convert --layout engram-only output); "" = the checkpoint.
+    SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR = EnvStr("")
     SGLANG_TPU_DSV41_ENGRAM_PACK_THREADS_MIN_ROWS = EnvInt(8192)
     # Kimi-K3: run these RMSNorm-fed dense decode GEMVs as fp8 W8A8 with a static
     # input scale (see kimi_k3/static_fp8.py). Comma-separated subset of
@@ -496,6 +500,26 @@ class TpuEnvs:
     # Host Engram flush: read the 64-bit commit and draft-token tensors in one
     # device-to-host transfer too, not one transfer each.
     SGLANG_TPU_DSV41_ENGRAM_BATCH_INT64 = EnvBool(False)
+    # Engram layers looked up from a table split over the attention-DP ranks in HBM
+    # (models/deepseek_v41/engram_hbm.py) instead of host-packed rows: "off",
+    # "first" for the first Engram layer, or "all" for every Engram layer (needs
+    # SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HASH; a verify then reads nothing from the
+    # host, and the KV pool gets the HBM left after both tables). Needs attention
+    # TP1 with DP = EP = world.
+    SGLANG_TPU_DSV41_ENGRAM_HBM = EnvStr("off")
+    # Largest padded token bucket an HBM Engram layer serves from HBM; bigger
+    # (extend / mixed) steps keep the host pack, which overlaps prefill. 64 is the
+    # largest c4..c16 verify bucket per rank.
+    SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS = EnvInt(64)
+    # With SGLANG_TPU_DSV41_ENGRAM_HBM=first or all: hash a verify's HBM-layer ids on
+    # the device from a device copy of the Engram history (engram_mirror.py),
+    # without reading the draft tokens back for those layers.
+    SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HASH = EnvBool(False)
+    # With SGLANG_TPU_DSV41_ENGRAM_HBM=all: keep the Engram n-gram history on the
+    # device as its only copy (engram_device_history.py); decode, extend and
+    # verify hash and commit there, with no host history, flush or upload. Needs
+    # SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS at or above the largest token bucket.
+    SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY = EnvBool(False)
     # Spec step: skip the step's sequence-length read; the DSV4.1 draft and verify
     # metadata build their position-dependent rows on the device (device_rows.py).
     SGLANG_TPU_SPEC_DEVICE_ROWS = EnvBool(False)

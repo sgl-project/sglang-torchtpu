@@ -25,7 +25,13 @@ bounded replay, speculative extend, mixed, and idle without beam/CP/PP):
    (``verify_inputs_from_host``), hashes via ``hash_on_host``, and stages
    through the same double-buffered async DMA slots, while
    ``defer_engram_commit`` defers post-verify history updates to the next host
-   staging point so the host never stalls on verify acceptance.
+   staging point so the host never stalls on verify acceptance. With
+   SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HASH the HBM layers' verify ids are
+   hashed on the device from a history mirror instead (``engram_mirror``);
+   with every layer in HBM ("all") the verify reads nothing from the host.
+   With SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY ("all" only) none of this
+   runs: the history lives on the device and every step hashes and commits
+   there (``engram_device_history``).
 4. After the compiled forward is dispatched, ``finish_forward`` prefetches the
    next same-size chunked-prefill chunk into the inactive double-buffer slots.
 5. Inside the compiled graph, ``EngramHasher.forward`` returns cached
@@ -55,6 +61,7 @@ import msgspec
 import numpy as np
 import torch
 
+from sglang.srt.layers.engram import EngramEmbedding
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 
 logger = logging.getLogger(__name__)
@@ -62,6 +69,9 @@ logger = logging.getLogger(__name__)
 # Per-call inputs the host stage sets; None outside a staged V4.1 forward.
 ForwardBatch.tpu_engram_local_ids = None
 ForwardBatch.tpu_engram_staged = None
+# The HBM lookup op of an embedding engram_hbm.attach_shard put in HBM, with
+# its tpu_hbm_table / tpu_hbm_scales / tpu_hbm_rank buffers; None otherwise.
+EngramEmbedding.tpu_hbm_op = None
 
 _INVALID_SCALE = 255
 # The SGLang checkpoint layout uses one scale per 32 FP8 values.
@@ -71,6 +81,7 @@ _MM_PAD_SHIFT_VALUE = 1_000_000
 
 # (num_tokens, num_layers, num_cols, device_str) -> cached [T, L, C] int32 ids.
 _LOCAL_ROW_IDS: dict[tuple[int, int, int, str], torch.Tensor] = {}
+_HBM_LOGGED: set[tuple[int, int]] = set()
 
 
 def signed_sqrt(dot: torch.Tensor, clamp_value: float) -> torch.Tensor:
@@ -386,16 +397,26 @@ def hash_on_host(
     return torch.from_numpy(np.ascontiguousarray(hashed))
 
 
+def _row_payload_bytes(dim: int, mxfp4: bool) -> int:
+    # MXFP4 stores two E2M1 values per byte; FP8 one e4m3 byte per value.
+    return dim // 2 if mxfp4 else dim
+
+
 def packed_row_words(
     heads: int,
     dim: int,
     padded_tokens: int,
     block_size: int = _FP8_BLOCK_SIZE,
+    *,
+    mxfp4: bool = False,
 ) -> int:
-    if padded_tokens < 0 or dim % block_size or dim % 4:
+    """int32 words of ``padded_tokens`` staged rows of ``heads`` table rows of
+    logical width ``dim``: payload (``dim`` FP8 bytes, or ``dim // 2`` bytes of
+    MXFP4 E2M1 pairs, per row) then the E8M0 scales, padded to 4 bytes."""
+    if padded_tokens < 0 or dim % block_size or _row_payload_bytes(dim, mxfp4) % 4:
         raise ValueError("Invalid Engram staging shape")
     blocks = dim // block_size
-    raw_bytes = heads * dim
+    raw_bytes = heads * _row_payload_bytes(dim, mxfp4)
     scale_bytes = heads * blocks
     row_bytes = raw_bytes + ((scale_bytes + 3) // 4) * 4
     return padded_tokens * (row_bytes // 4)
@@ -469,9 +490,12 @@ def pack_rows(
     padded_tokens: int,
     block_size: int = _FP8_BLOCK_SIZE,
     out: torch.Tensor | None = None,
+    mxfp4: bool = False,
 ) -> torch.Tensor:
     """Gather CPU bytes into one flat int32 upload, with zero-output padding.
 
+    ``weight`` is [rows, dim] FP8 bytes, or with ``mxfp4`` [rows, dim // 2]
+    bytes of E2M1 pairs; ``scale`` is [rows, dim // block_size] E8M0 either way.
     Single-threaded NumPy, not torch: torch's intra-op thread pool made this
     gather cost milliseconds on a host shared by 8 scheduler processes.
     """
@@ -480,13 +504,14 @@ def pack_rows(
     if any(t.device.type != "cpu" for t in (weight, scale, indices)):
         raise ValueError("Engram row gathering requires CPU tensors")
     tokens, heads = indices.shape
-    rows, dim = weight.shape
-    if padded_tokens < tokens or dim % block_size or dim % 4:
+    rows, row_payload = weight.shape
+    dim = row_payload * 2 if mxfp4 else row_payload
+    if padded_tokens < tokens or dim % block_size or row_payload % 4:
         raise ValueError("Invalid Engram staging shape")
     blocks = dim // block_size
     if scale.shape != (rows, blocks):
-        raise ValueError("Engram scale shape does not match the FP8 table")
-    raw_bytes = heads * dim
+        raise ValueError("Engram scale shape does not match the table")
+    raw_bytes = heads * row_payload
     scale_bytes = heads * blocks
     # Interleave payload and scales per token, so graph padding has whole rows.
     row_bytes = raw_bytes + ((scale_bytes + 3) // 4) * 4
@@ -532,6 +557,29 @@ def pack_rows(
     return result
 
 
+def fill_hash_rows(ids: torch.Tensor, *, padded_tokens: int, out: torch.Tensor) -> None:
+    """An HBM layer's upload: CPU hash ids [T, C] into int32 ``out``
+    [padded_tokens * C], -1 (the lookup's padding token) past T."""
+    rows = out.numpy().reshape(padded_tokens, -1)
+    tokens = ids.shape[0]
+    if tokens > padded_tokens or (tokens and ids.shape[1] != rows.shape[1]):
+        raise ValueError("Engram hash ids do not match the upload slot")
+    rows[:tokens] = ids.numpy()
+    rows[tokens:] = -1
+
+
+def _e2m1_pairs_to_f32(pairs: torch.Tensor) -> torch.Tensor:
+    """[..., n] uint8 E2M1 pairs (even column in the low nibble) -> [..., 2n]
+    fp32, exact: integer ops and a bitcast, the decode of core's
+    engram_gather (magnitude code m: 0 -> 0.0, 1 -> 0.5, m >= 2 -> fp32 bits
+    (m + 252) << 22; the nibble's bit 3 is the sign)."""
+    byte = pairs.to(torch.int32)
+    nibble = torch.stack([byte & 0xF, byte >> 4], dim=-1).flatten(-2)
+    magnitude = nibble & 0x7
+    bits = torch.where(magnitude >= 2, (magnitude + 252) << 22, magnitude * (252 << 22))
+    return (bits | ((nibble & 0x8) << 28)).view(torch.float32)
+
+
 def unpack_rows(
     packed: torch.Tensor,
     *,
@@ -539,25 +587,36 @@ def unpack_rows(
     heads: int,
     dim: int,
     block_size: int = _FP8_BLOCK_SIZE,
+    mxfp4: bool = False,
 ) -> torch.Tensor:
-    """Device-side inverse of ``pack_rows``: dequantize FP8 + E8M0 bytes to bf16.
+    """Device-side inverse of ``pack_rows``: dequantize FP8 (or with ``mxfp4``,
+    E2M1 pairs, the even column in the low nibble) + E8M0 bytes to bf16.
 
     Integer e8m0 dequant: the power of two is ``(byte << 23)`` bitcast to fp32,
     exact for bytes 1..254 (byte 0 gives 0 instead of 2**-127; byte 255 marks
     padded/unowned rows and yields exact 0.0 even if raw FP8 bytes are NaN).
     """
-    raw_bytes = heads * dim
+    raw_bytes = heads * _row_payload_bytes(dim, mxfp4)
     blocks = dim // block_size
     scale_bytes = heads * blocks
     shifts = torch.arange(0, 32, 8, dtype=torch.int32, device=packed.device)
     unpacked = ((packed.unsqueeze(-1) >> shifts) & 0xFF).to(torch.uint8)
     row_bytes = raw_bytes + ((scale_bytes + 3) // 4) * 4
     unpacked = unpacked.reshape(tokens, row_bytes)
-    raw = unpacked[:, :raw_bytes].contiguous().view(tokens, heads, dim)
     scale = unpacked[:, raw_bytes : raw_bytes + scale_bytes].contiguous()
     scale = scale.view(tokens, heads, blocks)
-    values = raw.view(torch.float8_e4m3fn).float().unflatten(-1, (blocks, block_size))
+    if mxfp4:
+        values = _e2m1_pairs_to_f32(
+            unpacked[:, :raw_bytes].reshape(tokens, heads, dim // 2)
+        ).unflatten(-1, (blocks, block_size))
+    else:
+        raw = unpacked[:, :raw_bytes].contiguous().view(tokens, heads, dim)
+        values = raw.view(torch.float8_e4m3fn).float()
+        values = values.unflatten(-1, (blocks, block_size))
     power = (scale.to(torch.int32) << 23).view(torch.float32)
+    if mxfp4:
+        # E8M0 byte 0 is 2^-127, an f32 subnormal the exponent bitcast reads as 0.
+        power = torch.where(scale == 0, 2.0**-127, power)
     invalid = (scale == _INVALID_SCALE).unsqueeze(-1)
     scaled = torch.where(invalid, 0.0, values * power.unsqueeze(-1))
     return scaled.flatten(-2).to(torch.bfloat16)
@@ -784,6 +843,8 @@ class HostEngramCoordinator:
         layout_mod: Any = None,
         sync_fn: Any = None,
         event_cls: Any = None,
+        hbm_layers: frozenset[int] = frozenset(),
+        history_mirror: Any = None,
     ):
         self._hasher = hasher
         self.ngram = hasher.max_ngram_size
@@ -799,6 +860,13 @@ class HostEngramCoordinator:
         self.image_token_id = hasher.image_token_id
         self.embeddings = list(embeddings)
         self.by_layer = dict(embeddings)
+        # Layers staged as int32 hash ids for their HBM lookup, not packed rows.
+        self.hbm_layers = hbm_layers
+        # engram_mirror.EngramHistoryMirror when a verify hashes its HBM layers
+        # on the device; None otherwise.
+        self._history_mirror = history_mirror
+        if history_mirror is not None:
+            _HISTORY_MIRRORS[hasher] = history_mirror
         self.device = torch.device(device)
         self._batch_transfer_mod = batch_transfer_mod
         self._layout_mod = layout_mod
@@ -857,9 +925,7 @@ class HostEngramCoordinator:
         by_tokens = self._uploads_by_layer[layer_index]
         slots = by_tokens.get(padded_tokens)
         if slots is None:
-            embedding = self.by_layer[layer_index]
-            heads = self.tables["offsets"].shape[1]
-            words = packed_row_words(heads, embedding.weight.shape[1], padded_tokens)
+            words = self._layer_words(layer_index, padded_tokens)
             slots = [
                 PreparedEngramUpload(
                     words,
@@ -878,19 +944,49 @@ class HostEngramCoordinator:
         last = self._last_bucket_upload.get((layer_index, padded_tokens))
         return next(slot for slot in slots if slot is not last)
 
+    def _layer_words(self, layer_index: int, padded_tokens: int) -> int:
+        heads = int(self.tables["offsets"].shape[1])
+        if layer_index in self.hbm_layers and hbm_serves(padded_tokens):
+            return padded_tokens * heads
+        embedding = self.by_layer[layer_index]
+        return packed_row_words(
+            heads, embedding.dim, padded_tokens, mxfp4=embedding.mxfp4
+        )
+
+    def _fill_layer(
+        self,
+        layer_index: int,
+        ids: torch.Tensor,
+        *,
+        padded_tokens: int,
+        out: torch.Tensor,
+    ) -> None:
+        """Layer's upload words for hash ids [T, C]: the ids for an HBM layer,
+        else its packed host rows."""
+        if layer_index in self.hbm_layers and hbm_serves(padded_tokens):
+            fill_hash_rows(ids, padded_tokens=padded_tokens, out=out)
+            return
+        embedding = self.by_layer[layer_index]
+        pack_rows(
+            embedding.weight,
+            embedding.scale,
+            ids,
+            row_start=0,
+            padded_tokens=padded_tokens,
+            out=out,
+            mxfp4=embedding.mxfp4,
+        )
+
     def _start_layer_upload(
         self,
         layer_index: int,
         padded_tokens: int,
         hashes: torch.Tensor,
     ) -> PreparedEngramUpload:
-        embedding = self.by_layer[layer_index]
         upload = self._reserve_upload(layer_index, padded_tokens)
-        pack_rows(
-            embedding.weight,
-            embedding.scale,
+        self._fill_layer(
+            layer_index,
             hashes[:, layer_index],
-            row_start=0,
             padded_tokens=padded_tokens,
             out=upload.acquire(),
         )
@@ -967,6 +1063,8 @@ class HostEngramCoordinator:
         )
         slot_tensor = torch.tensor(slots, dtype=torch.int64, device=history.device)
         history[slot_tensor] = tail_tensor
+        if self._history_mirror is not None:
+            self._history_mirror.upload(history)
         self._history_commit = []
 
     def prepare(
@@ -1177,8 +1275,16 @@ class HostEngramCoordinator:
         return True
 
     def _stage_layers(
-        self, hashes: torch.Tensor, padded_tokens: int, *, use_prestaged: bool
+        self,
+        hashes: torch.Tensor,
+        padded_tokens: int,
+        *,
+        use_prestaged: bool,
+        device_entries: dict[int, torch.Tensor] | None = None,
     ) -> tuple[tuple[torch.Tensor, ...], list[PreparedEngramUpload], int]:
+        """``device_entries``: layers whose staged words are already on the
+        device; they take no upload slot."""
+        device_entries = device_entries or {}
         if hashes.shape[0] > padded_tokens:
             raise ValueError("Host Engram rows exceed the padded local token count")
         if (
@@ -1201,6 +1307,8 @@ class HostEngramCoordinator:
         # overlaps with layer i+1's single-threaded NumPy pack_rows.
         uploads: list[tuple[int, PreparedEngramUpload]] = []
         for layer_index, _ in self.embeddings:
+            if layer_index in device_entries:
+                continue
             upload = (
                 self._staged_uploads.pop(layer_index, None) if use_prestaged else None
             )
@@ -1210,13 +1318,15 @@ class HostEngramCoordinator:
         self._staged_padded_tokens = None
         # Pass 2: wait for every layer's H2D DMA and mark slots active.
         ordered: list[PreparedEngramUpload] = []
+        staged = dict(device_entries)
         for layer_index, upload in uploads:
             upload.activate()
             self._active_uploads[layer_index] = upload
             self._last_bucket_upload[(layer_index, padded_tokens)] = upload
             ordered.append(upload)
+            staged[layer_index] = upload.device
         num_cols = int(hashes.shape[2])
-        return tuple(upload.device for upload in ordered), ordered, num_cols
+        return tuple(staged[i] for i, _ in self.embeddings), ordered, num_cols
 
     def stage_all(
         self, padded_tokens: int, *, forward_batch: Any = None
@@ -1243,7 +1353,63 @@ class HostEngramCoordinator:
     def stage_verify(
         self, input_ids: torch.Tensor, forward_batch
     ) -> tuple[tuple[torch.Tensor, ...], list[PreparedEngramUpload], int] | None:
-        """Hash and stage a ``TARGET_VERIFY`` step on CPU in single-threaded NumPy."""
+        """Hash and stage a ``TARGET_VERIFY`` step: the device-hashed layers
+        (``stage_verify_device``), then the rest on the host (``stage_verify_host``).
+
+        When the device hashed every layer, nothing is read from the host: no
+        draft tokens, no queued commits (they stay queued for the next host
+        writer, which flushes before it touches the history)."""
+        device_entries = self.stage_verify_device(input_ids, forward_batch)
+        device_only = bool(device_entries) and len(device_entries) == len(
+            self.embeddings
+        )
+        _count_verify(device_only)
+        if device_only:
+            drain_engram_commits(self._hasher)
+            num_cols = int(self.tables["offsets"].shape[1])
+            return tuple(device_entries[i] for i, _ in self.embeddings), [], num_cols
+        return self.stage_verify_host(
+            input_ids, forward_batch, device_entries=device_entries
+        )
+
+    def stage_verify_device(
+        self, input_ids: torch.Tensor, forward_batch
+    ) -> dict[int, torch.Tensor]:
+        """``{layer: int32 [P * C] hash ids}`` of the HBM layers the history
+        mirror hashes on the device, queued without any device-to-host read;
+        empty when they are staged from the host this step."""
+        mirror = self._history_mirror
+        if mirror is None or not forward_batch.forward_mode.is_target_verify():
+            return {}
+        spec_info = forward_batch.spec_info
+        if spec_info is None or not spec_info.draft_token_num:
+            return {}
+        padded_tokens = int(input_ids.shape[0])
+        bs = int(forward_batch.req_pool_indices.shape[0])
+        if (
+            not hbm_serves(padded_tokens)
+            or forward_batch.ragged_verify_layout is not None
+            or padded_tokens != bs * int(spec_info.draft_token_num)
+            or int(forward_batch.positions.shape[0]) != padded_tokens
+        ):
+            return {}
+        # Device positions: verify_inputs_from_host's host-built positions give
+        # the same lookback masks whenever it skips reading them.
+        return mirror.verify_hash_ids(
+            input_ids=input_ids,
+            req_pool_indices=forward_batch.req_pool_indices,
+            positions=forward_batch.positions,
+        )
+
+    def stage_verify_host(
+        self,
+        input_ids: torch.Tensor,
+        forward_batch,
+        *,
+        device_entries: dict[int, torch.Tensor],
+    ) -> tuple[tuple[torch.Tensor, ...], list[PreparedEngramUpload], int] | None:
+        """Hash a ``TARGET_VERIFY`` step on CPU in single-threaded NumPy and
+        stage every layer not in ``device_entries``."""
         # The draft tokens come back with the queued commits, in one read.
         (input_ids_cpu,) = flush_engram_commits(self._hasher, also_read=(input_ids,))
         if not forward_batch.forward_mode.is_target_verify():
@@ -1287,13 +1453,40 @@ class HostEngramCoordinator:
             )
         except (ValueError, IndexError):
             return None
-        hashes = hash_on_host(
-            inputs,
-            **self.tables,
-            pad_id=self.pad_id,
-            image_token_id=self.image_token_id,
+        hashes = self._hash_layers(
+            inputs, [i for i, _ in self.embeddings if i not in device_entries]
         )
-        return self._stage_layers(hashes, padded_tokens, use_prestaged=False)
+        return self._stage_layers(
+            hashes,
+            padded_tokens,
+            use_prestaged=False,
+            device_entries=device_entries,
+        )
+
+    def _hash_layers(self, inputs: HostEngramInputs, layers: list[int]) -> torch.Tensor:
+        """hash_on_host's [T, L, C] ids, computed for ``layers`` only (hash
+        indices); the other layers' entries are zeros nothing reads. Each layer's
+        ids depend on its own table rows only, so they equal the full hash's."""
+        num_layers = int(self.tables["multipliers"].shape[0])
+        if len(layers) == num_layers:
+            return hash_on_host(
+                inputs,
+                **self.tables,
+                pad_id=self.pad_id,
+                image_token_id=self.image_token_id,
+            )
+        tables = {
+            name: table if name == "token_map" else table[layers]
+            for name, table in self.tables.items()
+        }
+        part = hash_on_host(
+            inputs, **tables, pad_id=self.pad_id, image_token_id=self.image_token_id
+        )
+        hashes = torch.zeros(
+            (part.shape[0], num_layers, part.shape[2]), dtype=part.dtype
+        )
+        hashes[:, layers] = part
+        return hashes
 
     def stage_mixed(
         self, padded_tokens: int, rows: Any
@@ -1397,18 +1590,15 @@ class HostEngramCoordinator:
             else None
         )
         uploads: list[tuple[int, PreparedEngramUpload]] = []
-        for layer_index, embedding in self.embeddings:
+        for layer_index, _ in self.embeddings:
             if reuse is not None:
                 upload = reuse[layer_index]
                 if verify_rows:
-                    heads = shape[1]
-                    words = packed_row_words(heads, embedding.weight.shape[1], 1)
+                    words = self._layer_words(layer_index, 1)
                     host = upload.acquire()
-                    pack_rows(
-                        embedding.weight,
-                        embedding.scale,
+                    self._fill_layer(
+                        layer_index,
                         verify_hashes[:, layer_index],
-                        row_start=0,
                         padded_tokens=verify_rows,
                         out=host[
                             prompt_rows * words : (prompt_rows + verify_rows) * words
@@ -1421,11 +1611,9 @@ class HostEngramCoordinator:
                     padded_tokens,
                     avoid=None if keep is None else keep.uploads.get(layer_index),
                 )
-                pack_rows(
-                    embedding.weight,
-                    embedding.scale,
+                self._fill_layer(
+                    layer_index,
                     hashes[:, layer_index],
-                    row_start=0,
                     padded_tokens=padded_tokens,
                     out=upload.acquire(),
                 )
@@ -1631,9 +1819,76 @@ def get_or_create_coordinator(
     if not embeddings:
         return None
     move_hasher_to_host(hasher)
-    coordinator = HostEngramCoordinator(hasher, embeddings, device)
+    hbm_layers = frozenset(i for i, e in embeddings if e.tpu_hbm_op is not None)
+    coordinator = HostEngramCoordinator(
+        hasher,
+        embeddings,
+        device,
+        hbm_layers=hbm_layers,
+        history_mirror=_device_hash_mirror(hasher, hbm_layers, device),
+    )
+    _attach_device_history(hasher, embeddings, hbm_layers, device)
     model._tpu_host_engram_coordinator = coordinator
     return coordinator
+
+
+def _attach_device_history(
+    hasher, embeddings: list[tuple[int, Any]], hbm_layers: frozenset[int], device
+) -> None:
+    """Move ``hasher``'s history to the device for good when
+    SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY asks for it."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.get():
+        return
+    if hbm_layers != frozenset(i for i, _ in embeddings):
+        raise ValueError(
+            "SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY hashes every Engram layer on "
+            "the device: it needs SGLANG_TPU_DSV41_ENGRAM_HBM=all"
+        )
+    from sglang_tpu.models.deepseek_v41.engram_device_history import (
+        EngramDeviceHistory,
+    )
+
+    # Nothing has queued a commit yet (the coordinator is built at the first
+    # forward), so the host history moved here is complete.
+    flush_engram_commits(hasher)
+    _DEVICE_HISTORIES[hasher] = EngramDeviceHistory(hasher, device=device)
+
+
+def device_history(hasher) -> Any:
+    """``hasher``'s engram_device_history.EngramDeviceHistory, or None."""
+    # Only the device history registers; without it the hasher is never weak-referenced.
+    if not _DEVICE_HISTORIES:
+        return None
+    try:
+        return _DEVICE_HISTORIES.get(hasher)
+    except TypeError:  # not weak-referenceable, so it was never registered
+        return None
+
+
+def _device_hash_mirror(hasher, hbm_layers: frozenset[int], device) -> Any:
+    """The history mirror SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HASH asks for, or None."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if (
+        not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HASH.get()
+        # The device history hashes every step itself; there is no host copy to mirror.
+        or tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.get()
+    ):
+        return None
+    if 0 not in hbm_layers:
+        raise ValueError(
+            "SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HASH hashes the HBM Engram layers: "
+            "it needs SGLANG_TPU_DSV41_ENGRAM_HBM=first or =all"
+        )
+    from sglang_tpu.models.deepseek_v41.engram_mirror import create_history_mirror
+
+    # The mirror starts from a complete host history.
+    flush_engram_commits(hasher)
+    return create_history_mirror(
+        hasher, layers=tuple(sorted(hbm_layers)), device=device
+    )
 
 
 def local_row_ids(
@@ -1671,15 +1926,47 @@ def staged_inputs(forward_batch):
 
 
 def staged_lookup(embedding, indices, staged) -> torch.Tensor:
-    """EngramEmbedding.forward from the packed int32 rows staged for this batch."""
-    packed = staged[embedding.tpu_hash_index]
+    """EngramEmbedding.forward from the int32 words staged for this batch: packed
+    rows, or an HBM layer's hash ids looked up into packed rows here."""
     tokens, heads = indices.shape
     dim = embedding.dim
-    row_words = packed_row_words(heads, dim, 1)
+    mxfp4 = getattr(embedding, "mxfp4", False)
+    row_words = packed_row_words(heads, dim, 1, mxfp4=mxfp4)
+    if embedding.tpu_hbm_op is not None and hbm_serves(tokens):
+        packed = _hbm_packed_rows(embedding, staged[embedding.tpu_hash_index], heads)
+        # A late-layer tail selects rows of the last layers only, never these.
+        assert packed.numel() == tokens * row_words, "HBM Engram rows were sliced"
+        return unpack_rows(packed, tokens=tokens, heads=heads, dim=dim, mxfp4=mxfp4)
+    packed = staged[embedding.tpu_hash_index]
     if packed.numel() != tokens * row_words:
         # A late-layer tail (or other row selection) sliced dim 0 of local_row_ids.
         packed = packed.view(-1, row_words)[indices[:, 0]].reshape(-1)
-    return unpack_rows(packed, tokens=tokens, heads=heads, dim=dim)
+    return unpack_rows(packed, tokens=tokens, heads=heads, dim=dim, mxfp4=mxfp4)
+
+
+def hbm_serves(padded_tokens: int) -> bool:
+    """Whether an HBM Engram layer's rows for this token bucket come from HBM;
+    the coordinator and staged_lookup must agree, and every DP rank shares the bucket."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return padded_tokens <= tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS.get()
+
+
+def _hbm_packed_rows(embedding, hash_words: torch.Tensor, heads: int) -> torch.Tensor:
+    """pack_rows' words for the staged int32 hash ids [P * C], from the HBM shard."""
+    hash_ids = hash_words.view(-1, heads)
+    key = (embedding.tpu_hash_index, int(hash_ids.shape[0]))
+    if key not in _HBM_LOGGED:
+        _HBM_LOGGED.add(key)
+        logger.info(
+            "[dsv41] site=engram_hbm layer=%d tokens=%d used=True", key[0], key[1]
+        )
+    return embedding.tpu_hbm_op(
+        hash_ids,
+        embedding.tpu_hbm_table,
+        embedding.tpu_hbm_scales,
+        embedding.tpu_hbm_rank,
+    )
 
 
 def collect_output_tensors(
@@ -1724,7 +2011,11 @@ def move_hasher_to_host(hasher) -> None:
     forward reads the staged local ids instead of calling the hasher."""
     if hasher.token_map.device.type != "cpu":
         hasher.to("cpu")
-    if hasher.history is not None and hasher.history.device.type != "cpu":
+    if (
+        hasher.history is not None
+        and hasher.history.device.type != "cpu"
+        and device_history(hasher) is None
+    ):
         hasher.history = hasher.history.to("cpu")
 
 
@@ -1762,7 +2053,11 @@ def host_hash_ids(hasher, input_ids: torch.Tensor, forward_batch) -> torch.Tenso
         # Engram.forward reads it in target-verify mode; None is equal blocks.
         ragged_verify_layout=getattr(forward_batch, "ragged_verify_layout", None),
     )
-    return hasher(_cpu(input_ids), batch)
+    hash_ids = hasher(_cpu(input_ids), batch)
+    if not mode.is_target_verify():
+        # Decode and extend commit their last tokens to the host history.
+        refresh_history_mirror(hasher)
+    return hash_ids
 
 
 def _padded_history(history, req_pool_indices):
@@ -1812,6 +2107,35 @@ def host_table_without_cuda():
 
 # hasher -> verify commits not yet applied to its host history, oldest first.
 _PENDING_COMMITS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+# hasher -> its engram_mirror.EngramHistoryMirror (device Engram hash only).
+_HISTORY_MIRRORS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+# hasher -> its engram_device_history.EngramDeviceHistory (device-owned history only).
+_DEVICE_HISTORIES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+# hasher -> EngramRead of queued commits drain_engram_commits popped and is
+# reading back; the next flush (or drain) applies them before anything newer.
+_DRAINS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+# Queued verify commits that start a drain. A verify with every Engram layer in
+# HBM flushes nothing, so a long decode with no host writer would queue one
+# commit per step; arbitrary bound, each drain is one non-blocking read.
+_DRAIN_COMMITS = 32
+
+
+def _history_mirror(hasher) -> Any:
+    # Only the device hash registers; without it the hasher is never weak-referenced.
+    return _HISTORY_MIRRORS.get(hasher) if _HISTORY_MIRRORS else None
+
+
+def refresh_history_mirror(hasher) -> None:
+    """Re-upload ``hasher``'s device history mirror, if any, after a host write
+    of its history; the writer must have flushed the queued verify commits."""
+    mirror = _history_mirror(hasher)
+    if mirror is None:
+        return
+    # The mirror already holds queued commits; the host history does not yet.
+    assert not has_pending_engram_commits(hasher), (
+        "Flush the Engram verify commits before writing the host history"
+    )
+    mirror.upload(hasher.history)
 
 
 def commit_engram_history(
@@ -1860,23 +2184,82 @@ def defer_engram_commit(
 
     Committing in the verify step copies the verify outputs to the host and
     blocks it until the verify finishes; the next reader of the history runs
-    after the next draft is dispatched.
+    after the next draft is dispatched. A device history mirror applies the
+    commit now, on the device; a device-owned history applies it there only.
     """
+    owner = device_history(hasher)
+    if owner is not None:
+        owner.commit_verify(
+            verify_ids_2d=verify_ids_2d,
+            req_pool_indices=req_pool_indices,
+            commit_lens=commit_lens,
+        )
+        return
     commit = (verify_ids_2d, req_pool_indices, commit_lens)
     _PENDING_COMMITS.setdefault(hasher, []).append(commit)
+    mirror = _history_mirror(hasher)
+    if mirror is not None:
+        mirror.commit(
+            verify_ids_2d=verify_ids_2d,
+            req_pool_indices=req_pool_indices,
+            commit_lens=commit_lens,
+        )
 
 
 def has_pending_engram_commits(hasher) -> bool:
     # Only DSpark verify queues; without a queue the hasher is never weak-referenced.
+    if hasher is None:
+        return False
     return bool(
-        hasher is not None and _PENDING_COMMITS and _PENDING_COMMITS.get(hasher)
+        (_PENDING_COMMITS and _PENDING_COMMITS.get(hasher))
+        or (_DRAINS and hasher in _DRAINS)
     )
+
+
+def drain_engram_commits(hasher) -> bool:
+    """With at least ``_DRAIN_COMMITS`` verify commits queued, start reading them back
+    without waiting (``start_engram_read``); the next flush applies them first.
+    Returns whether a drain started.
+
+    The read waits only for the programs already queued, whose commits are
+    from earlier verifies; finishing the previous drain here waits for a read
+    submitted ``_DRAIN_COMMITS`` verifies ago."""
+    pending = _PENDING_COMMITS.get(hasher) if _PENDING_COMMITS else None
+    if not pending or len(pending) < _DRAIN_COMMITS:
+        return False
+    _DRAINS[hasher] = start_engram_read(hasher, also_read=())
+    return True
+
+
+def _finish_drain(hasher) -> None:
+    """Apply ``hasher``'s drained commits, if any, ahead of any queued after them."""
+    read = _DRAINS.pop(hasher, None) if _DRAINS and hasher is not None else None
+    if read is not None:
+        finish_engram_read(read)
 
 
 def flush_all_engram_commits() -> None:
     """Apply every hasher's queued verify commits (flush_engram_commits for each)."""
     for hasher in list(_PENDING_COMMITS.keys()):
         flush_engram_commits(hasher)
+
+
+# Debug: verify staging counts, logged every _VERIFY_STATS_EVERY verifies, so a
+# run shows how many verifies read Engram on the host.
+_VERIFY_STATS = {"verifies": 0, "device_only": 0}
+_VERIFY_STATS_EVERY = 2000
+
+
+def _count_verify(device_only: bool) -> None:
+    _VERIFY_STATS["verifies"] += 1
+    _VERIFY_STATS["device_only"] += int(device_only)
+    if _VERIFY_STATS["verifies"] % _VERIFY_STATS_EVERY == 0:
+        logger.info(
+            "[dsv41] engram verify staging: verifies=%d device_only=%d host_read=%d",
+            _VERIFY_STATS["verifies"],
+            _VERIFY_STATS["device_only"],
+            _VERIFY_STATS["verifies"] - _VERIFY_STATS["device_only"],
+        )
 
 
 def flush_engram_commits(
@@ -1886,6 +2269,7 @@ def flush_engram_commits(
 
     Returns host copies of ``also_read``, read back in the same transfer as the
     commits' device tensors (each separate read waits for the device queue)."""
+    _finish_drain(hasher)
     pending = []
     if hasher is not None and _PENDING_COMMITS:
         pending = list(_PENDING_COMMITS.pop(hasher, ()))
@@ -1901,7 +2285,57 @@ def flush_engram_commits(
     return host[3 * len(pending) :]
 
 
-def _read_to_host(tensors: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+class EngramRead(msgspec.Struct):
+    """An Engram read started ahead of the program queued next: the popped
+    commits' and ``also_read``'s host copies, complete once ``event`` fires."""
+
+    hasher: Any
+    num_commits: int
+    host: list
+    event: Any
+
+
+def start_engram_read(hasher, *, also_read: Sequence[torch.Tensor]) -> EngramRead:
+    """flush_engram_commits' read, submitted without waiting.
+
+    Submitted before the next program is queued, the copy waits only for the
+    programs already queued, not for the next one."""
+    _finish_drain(hasher)
+    pending = []
+    if hasher is not None and _PENDING_COMMITS:
+        pending = list(_PENDING_COMMITS.pop(hasher, ()))
+    tensors = [t for commit in pending for t in commit] + list(also_read)
+    host = _read_to_host(tensors, non_blocking=True)
+    device = next((t.device for t in tensors if t.device.type != "cpu"), None)
+    event = None
+    if device is not None:
+        event = torch.get_device_module(device.type).Event()
+        event.record()
+    return EngramRead(hasher=hasher, num_commits=len(pending), host=host, event=event)
+
+
+def finish_engram_read(read: EngramRead) -> list[torch.Tensor]:
+    """Wait for ``read``, apply its commits in order, return the ``also_read`` copies."""
+    if read.event is not None:
+        read.event.synchronize()
+    for i in range(read.num_commits):
+        verify_ids_2d, req_pool_indices, commit_lens = read.host[3 * i : 3 * i + 3]
+        commit_engram_history(
+            read.hasher,
+            verify_ids_2d=verify_ids_2d,
+            req_pool_indices=req_pool_indices,
+            commit_lens=commit_lens,
+        )
+    return read.host[3 * read.num_commits :]
+
+
+def _to_host(t: torch.Tensor, non_blocking: bool) -> torch.Tensor:
+    return t.to("cpu", non_blocking=True) if non_blocking else t.cpu()
+
+
+def _read_to_host(
+    tensors: Sequence[torch.Tensor], *, non_blocking: bool = False
+) -> list[torch.Tensor]:
     """``tensors`` on the host, one read per dtype (concatenated on the device).
 
     Without SGLANG_TPU_DSV41_ENGRAM_BATCH_INT64 only int32 joins a batch and
@@ -1922,7 +2356,9 @@ def _read_to_host(tensors: Sequence[torch.Tensor]) -> list[torch.Tensor]:
         if len(batch) < 2:
             continue
         try:
-            flat = torch.cat([tensors[i].reshape(-1) for i in batch]).cpu()
+            flat = _to_host(
+                torch.cat([tensors[i].reshape(-1) for i in batch]), non_blocking
+            )
         except RuntimeError:
             if dtype == torch.int32:
                 raise
@@ -1938,5 +2374,5 @@ def _read_to_host(tensors: Sequence[torch.Tensor]) -> list[torch.Tensor]:
             offset += n
     for i, t in enumerate(out):
         if t.device.type != "cpu":
-            out[i] = t.cpu()
+            out[i] = _to_host(t, non_blocking)
     return out

@@ -36,6 +36,7 @@ its dataclass fields only. V4.1's graphs are ``spmd_safe``.
 from __future__ import annotations
 
 import functools
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -51,6 +52,8 @@ from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.models.deepseek_v41 import engram_host
 
+logger = logging.getLogger(__name__)
+
 
 def _stage_host_engram(coordinator, hasher, input_ids, forward_batch):
     """Pack and stage this rank's Engram rows on the host via ``coordinator``."""
@@ -59,7 +62,8 @@ def _stage_host_engram(coordinator, hasher, input_ids, forward_batch):
     engram_host.move_hasher_to_host(hasher)
     # DSpark verify commits wait here, after the next draft is dispatched; both
     # paths below read or write hasher.history. A verify flushes in stage_verify,
-    # where its draft tokens come back in the same read.
+    # where its draft tokens come back in the same read, or not at all when
+    # every Engram layer is hashed on the device (the commits stay queued).
     verify = forward_batch.forward_mode.is_target_verify() and not coordinator.started
     if not verify:
         engram_host.flush_engram_commits(hasher)
@@ -115,6 +119,11 @@ class _EngramCompiledForwardShim(CompiledForwardShim):
         if coordinator is None:
             return super()._forward(
                 fn, input_ids, positions, forward_batch, *args, **kwargs
+            )
+        owner = engram_host.device_history(hasher)
+        if owner is not None:
+            return self._forward_device_history(
+                owner, fn, input_ids, positions, forward_batch, *args, **kwargs
             )
         saved_ids = forward_batch.tpu_engram_local_ids
         saved_staged = forward_batch.tpu_engram_staged
@@ -217,6 +226,52 @@ class _EngramCompiledForwardShim(CompiledForwardShim):
             forward_batch.tpu_engram_local_ids = saved_ids
             forward_batch.tpu_engram_staged = saved_staged
 
+    def _forward_device_history(
+        self,
+        owner,
+        fn: Callable[..., Any],
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: Any,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """A forward whose Engram ids are hashed (and committed) on the device
+        from the device-owned history (engram_device_history), in one op queued
+        ahead of it: no host staging, upload slot or consumer event."""
+        saved_ids = forward_batch.tpu_engram_local_ids
+        saved_staged = forward_batch.tpu_engram_staged
+        with torch.no_grad():
+            staged = owner.stage(input_ids, forward_batch)
+        local_ids = engram_host.local_row_ids(
+            int(input_ids.shape[0]), len(staged), owner.num_cols, input_ids.device
+        )
+        forward_batch.tpu_engram_staged = staged
+        forward_batch.tpu_engram_local_ids = local_ids
+        try:
+            out = super()._forward(
+                fn, input_ids, positions, forward_batch, *args, **kwargs
+            )
+        finally:
+            forward_batch.tpu_engram_local_ids = saved_ids
+            forward_batch.tpu_engram_staged = saved_staged
+        if not isinstance(out, PendingCall):
+            return out
+
+        def _run_pending():
+            # A deferred warmup call reads the staged fields at wait().
+            prev_ids = forward_batch.tpu_engram_local_ids
+            prev_staged = forward_batch.tpu_engram_staged
+            forward_batch.tpu_engram_local_ids = local_ids
+            forward_batch.tpu_engram_staged = staged
+            try:
+                return out.wait()
+            finally:
+                forward_batch.tpu_engram_local_ids = prev_ids
+                forward_batch.tpu_engram_staged = prev_staged
+
+        return PendingCall(_run_pending)
+
 
 def _local_decoder_rows(forward_batch: ForwardBatch) -> int:
     """Decoder rows of this rank's (folded) extend, as the backend will plan
@@ -295,12 +350,40 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         )
         if self._engram_hasher is None:
             return
+        self._check_engram_device_history()
         base = self.compiled_forward_shim
         assert base is not None
         self.compiled_forward_shim = _EngramCompiledForwardShim(
             base.fn, policy=self, warmup_async_fn=base.warmup_async_fn
         )
         setattr(self.owner, self.method_name, self.compiled_forward_shim)
+
+    def _check_engram_device_history(self) -> None:
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.models.deepseek_v41.engram_hbm import check_device_history
+
+        if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.get():
+            return
+        check_device_history(
+            max_tokens=tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS.get(),
+            largest_bucket=self._largest_forward_tokens(),
+            fused_mixed=_fused_mixed(),
+        )
+
+    def _largest_forward_tokens(self) -> int:
+        """The most token rows any forward family is padded to: extend and mixed
+        (the token buckets), decode (the batch buckets) and, with speculative
+        decoding, TARGET_VERIFY (the largest batch bucket times the verify width,
+        forward_pad_shape / _dp_attn_prepare_padding)."""
+        from sglang_tpu.compilation.spec_decode_compile_policy import (
+            BaseSpecDecodeCompilePolicyMixin,
+        )
+
+        largest = self.max_padded_tokens()
+        if isinstance(self, BaseSpecDecodeCompilePolicyMixin):
+            assert self.b_bucketer is not None
+            largest = max(largest, self.b_bucketer.max_val * self.draft_token_num)
+        return largest
 
     def _embed_outside_graph(self, forward_batch: ForwardBatch) -> None:
         model = self.model_runner.model

@@ -350,7 +350,13 @@ tpu_dsv41_defer_engram_commit, tpu_dsv41_flush_engram_before_prebuilt
   How: AROUND NgramEmbeddingManager.update_after_verify queues the commit;
        the next host Engram staging (compile_policy) applies the queue, and a
        PD prebuilt batch, which writes history rows in _prepare_engram_history
-       without staging, applies it first.
+       without staging, applies it first. With the device Engram hash
+       (engram_mirror) the queued commit also applies to the device history
+       mirror at once, and the prebuilt write re-uploads the mirror. With the
+       device-owned history (engram_device_history) nothing queues: the commit
+       applies on the device only, and _prepare_engram_history runs against a
+       host stand-in hasher so its rows stay on the host and enter the device
+       history as inputs.
   Upstream PR or issue: not filed (V4.1 TPU bring-up, PR2).
   Remove when: the Engram history lives on the device and commits in-graph.
 
@@ -367,6 +373,19 @@ tpu_dsv41_dspark_prepare_markov_after_load (markov_shard.py)
        the updated rows into the same buffers in place.
   Upstream PR or issue: not filed.
   Remove when: core shards the Markov drafts under attention DP.
+
+tpu_dsv41_prepare_engram_hbm_after_load (engram_hbm.py)
+  (registered only with SGLANG_TPU_DSV41_ENGRAM_HBM other than "off")
+  Why: the host Engram path packs every layer's rows on the host each step; a
+       layer whose table is split over the attention-DP ranks' HBM stages only
+       its hash ids. The shared host table is complete only after
+       load_weights' finish_load barrier (post_load_weights runs before it).
+  How: AFTER DeepseekV4ForCausalLM.load_weights (inside load_model, before
+       the KV pool is sized from free HBM) uploads this rank's shard of each
+       HBM layer ("first": one, "all": every Engram layer) and builds the SPMD
+       lookup op that engram_host.staged_lookup calls.
+  Upstream PR or issue: not filed.
+  Remove when: the Engram lookup has a device path that works under attention DP.
 
 prepare_tpu_dsv41_fused_ep
   (registered only with SGLANG_TPU_DSV41_FUSED_EP=1, see fused_ep_hook_specs)
@@ -962,7 +981,8 @@ def tpu_dsv41_engram_worker_forward(original, worker, batch, *args, **kwargs):
     from sglang_tpu.models.deepseek_v41 import engram_host
 
     coordinator = engram_host.get_or_create_coordinator(model, hasher, runner.device)
-    if coordinator is None:
+    if coordinator is None or engram_host.device_history(hasher) is not None:
+        # The device-owned history hashes on the device; nothing to capture.
         return original(worker, batch, *args, **kwargs)
     is_verify = bool(kwargs.get("is_verify", False))
     spec_active = (
@@ -1203,15 +1223,31 @@ def tpu_dsv41_defer_engram_commit(
 
 def tpu_dsv41_flush_engram_before_prebuilt(original, manager, batch):
     """AROUND NgramEmbeddingManager._prepare_engram_history: a PD prebuilt batch
-    writes history rows directly, so queued verify commits land first."""
+    writes history rows directly, so queued verify commits land first, and the
+    device history mirror (if any) takes the written rows after."""
+    from types import SimpleNamespace
+
     from sglang_tpu.models.deepseek_v41 import engram_host
 
     hasher = manager.engram_hasher
-    if batch.forward_mode.is_prebuilt() and engram_host.has_pending_engram_commits(
-        hasher
-    ):
+    prebuilt = batch.forward_mode.is_prebuilt()
+    owner = engram_host.device_history(hasher)
+    if owner is not None:
+        # Core builds the rows on the history's device; on the host stand-in they
+        # stay on the host and reach the device history at the bucket shape (an
+        # extend's as its window rows, a prebuilt batch's as one row write).
+        host = SimpleNamespace(engram_hasher=owner.host_rows_hasher)
+        result = original(host, batch)
+        if prebuilt:
+            slots = [req.kv.req_pool_idx for req in batch.reqs]
+            owner.write_rows(slots, owner.host_rows_hasher.history[slots])
+        return result
+    if prebuilt and engram_host.has_pending_engram_commits(hasher):
         engram_host.flush_engram_commits(hasher)
-    return original(manager, batch)
+    result = original(manager, batch)
+    if prebuilt:
+        engram_host.refresh_history_mirror(hasher)
+    return result
 
 
 def prepare_tpu_dsv41_fused_ep(result, model, target_device):
@@ -1349,6 +1385,26 @@ def fused_mhc_hook_specs():
             "sglang.srt.models.deepseek_v4_mhc._post_fusion",
             post_fusion,
             HookType.AROUND,
+        ),
+    ]
+
+
+def engram_hbm_hook_specs():
+    """The HBM Engram layers, only with SGLANG_TPU_DSV41_ENGRAM_HBM other than "off"."""
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM.get() == "off":
+        return []
+    from sglang_tpu.models.deepseek_v41.engram_hbm import (
+        tpu_dsv41_prepare_engram_hbm_after_load,
+    )
+
+    return [
+        (
+            "sglang.srt.models.deepseek_v4.DeepseekV4ForCausalLM.load_weights",
+            tpu_dsv41_prepare_engram_hbm_after_load,
+            HookType.AFTER,
         ),
     ]
 
@@ -1573,4 +1629,5 @@ def hook_specs():
         *fused_oproj_hook_specs(),
         *dspark_markov_shard_hook_specs(),
         *fused_mhc_hook_specs(),
+        *engram_hbm_hook_specs(),
     ] + fused_ep_hook_specs()

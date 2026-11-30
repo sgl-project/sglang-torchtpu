@@ -929,9 +929,12 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         )
 
     def _direct_compile(
-        self, fn: Callable[..., Any]
+        self, fn: Callable[..., Any], *, name: str | None = None
     ) -> tuple[Callable[..., Any], Callable[..., PendingCall]]:
-        """Compile directly through TorchTPU without Dynamo or AOTAutograd."""
+        """Compile directly through TorchTPU without Dynamo or AOTAutograd.
+
+        ``name`` names the compilation boundary (default: the policy's); a
+        policy compiling more than one graph per forward gives each its own."""
         from sglang_tpu.compilation.direct_compile import (
             direct_compile,
         )
@@ -966,7 +969,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         compiled = direct_compile(
             trace_forward,
             specialization_key=self._direct_compile_specialization_key,
-            name=self.name,
+            name=name or self.name,
             spmd_safe=self.spmd_safe,
             # Subgroup rank inputs require the recipe's SPMD safety contract.
             lift_rank=(

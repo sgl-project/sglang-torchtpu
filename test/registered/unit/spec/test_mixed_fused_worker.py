@@ -724,6 +724,8 @@ def _coordinator():
                 SimpleNamespace(
                     weight=weight.view(torch.float8_e4m3fn),
                     scale=scale.view(torch.float8_e8m0fnu),
+                    dim=64,
+                    mxfp4=False,
                 ),
             )
         )
