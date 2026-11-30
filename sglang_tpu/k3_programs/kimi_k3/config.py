@@ -171,6 +171,46 @@ class KernelConfig:
     # core-0-to-core-0 delivery hold every token owner's output round). The
     # same bits in the same host slots (bit-identical).
     moe_host_round_odd_cores: bool = False
+    # 8-row scheduled steal steps (expert_steal with decode_presorted_routing):
+    # the second expert pair's initial slab copies start in the expert
+    # stream's first iteration, once the first expert's gate/up slabs have
+    # landed, instead of with the first pair's at routing, so the first
+    # pair's slabs do not share the HBM with the second pair's (in traces the
+    # first iteration waits ~0.8 us for its slabs, later ones ~0.2 us). The
+    # same slabs into the same slots (bit-identical).
+    moe_deferred_second_pair: bool = False
+    # Steps with moe_token_parallel_up: the latent-up weight copy starts once
+    # the last expert pair's first gate/up slabs have landed instead of at the
+    # start of that pair's iteration, so it no longer competes with them (in
+    # traces the last iteration waits ~0.8 us for its slabs, middle ones
+    # ~0.2 us). The same bytes (bit-identical).
+    moe_latent_up_after_slabs: bool = False
+    # 8-row token-scattered steps (four rank-pair owners): layer 0's dense MLP
+    # sums only each rank pair's two rows (_pair_reduce_rows: every lane sends
+    # each local peer just that peer's pair's rows, then the host round on
+    # the pair's rows) instead of all eight on every rank and then keeping
+    # the pair's (in traces the sum takes ~25 us of the ~41 us dense MLP).
+    # The same sums of the same BF16 terms in the same order (bit-identical).
+    decode_dense_pair_rows: bool = False
+    # Steps with decode_presorted_routing: the shared expert's gate/up product
+    # (MXU weight pushes) runs inside the presorted top-k, after its first
+    # selection, instead of after the routing: the instruction scheduler can
+    # fill the top-k's chain of dependent lane reductions with it (in traces
+    # the top-k and plan take ~2.1 us a layer, the product ~0.85 us after
+    # them). The same product and activation (bit-identical).
+    moe_shared_in_select: bool = False
+    # 8-row steps with moe_token_parallel_up and attention_rank_rows (layer 0
+    # in the stack): the MoE output round sends each rank's block of its pair's
+    # rows with that block of the pair's prefix added (q0's sum) to one core of
+    # every chip, core c finishing pairs 2c and 2c + 1 (the residual mixture,
+    # snapshots and attention norm, as the owners did); the chip's two cores
+    # exchange their four normalized rows, and the core that finished the
+    # chip's own pair copies those prefix rows to the other. The attention
+    # input gather across chips goes away. Replaces
+    # attention_input_gather_in_branches, moe_output_round_next_layer and
+    # aux_capture_in_flight on these steps. The same operations on the same
+    # values (bit-identical).
+    chip_finished_rows: bool = False
     # Serving batches beyond the powers of two, by request count: plain
     # decode and three-draft verifies (e.g. "48" / "12"; multiples of 16 rows
     # take the staged MoE paths).
@@ -327,6 +367,25 @@ class KernelConfig:
     # keys, the value the masked products give them. Other pages keep one
     # straight-line body. The same keys (bit-identical).
     dsa_skip_empty_subpages: bool = False
+    # Kimi-K3.1 window centres (dsa_seeded_window) of a one-request step (a
+    # verify's rows share their slot): the step reads its centres as the
+    # slot's slice of the slot array and writes the kernel's next centres back
+    # as that slice in place (dsa_dcp.gather_centres_slot /
+    # scatter_centres_slot), row-major in and out of the decode kernel (row
+    # b's MLA layer m at b * 24 + m, the slot array's byte order), instead of
+    # a per-row gather, two transposes and a scatter. The same values
+    # (bit-identical).
+    dsa_centres_slot_slice: bool = False
+    # Kimi-K3.1 decode, the MLA DCP attention's query gather (sent during the
+    # indexer: queries_sent) in two stages when > 0: each rank sends its query
+    # slot to its lane on the three other hosts, and at this scoring step of
+    # the indexer it forwards its lane's four slots to the host's seven other
+    # lanes (DcpAttention.query_relay). Every slot crosses to each other host
+    # once instead of to each of its eight ranks: the one-shot gather's
+    # cross-host bytes, bound by the middle z cut, outlast the scoring and
+    # slow the selection's first count exchange. The same slots
+    # (bit-identical).
+    dcp_query_relay_step: int = 0
     # MLA DCP combine of unchunked one-group calls with three heads a rank
     # (B1, B4, B8 and the 8-row verifies) in two stages: the chip's two
     # cores (members 2k, 2k + 1) first merge their partials on-chip, each
@@ -402,6 +461,12 @@ class KernelConfig:
     # runs the DSA commit under the first KDA post-state's reads. The same
     # bytes (bit-identical).
     verify_fused_tail: bool = False
+    # With verify_fused_tail: the commit's copy of each accepted KDA post-state
+    # (HBM -> VMEM -> HBM, 69 layers of [3, 128, 128] FP32 a bank) moves in this
+    # many chunks along the layers, each written back once it has landed, so
+    # the writes overlap the reads (0 or 1: one read, then one write). The
+    # same bytes (bit-identical).
+    verify_tail_state_chunks: int = 0
     # 16-row decode steps: records in the instruction-overlay allocation table
     # (XLA's xla_tpu_overlay_allocation_table_size; 0: the compiler's 10). At
     # 16 rows the KDA layers' overlays are larger than IMEM. With 2 records
@@ -495,6 +560,40 @@ class KernelConfig:
     # The ring draft kernel stops its Markov chain one slot early: that slot's
     # draft is never verified (DraftConfig.markov_trim).
     ring_draft_markov_trim: bool = False
+    # The ring draft's single op inside the verify's (ring_draft_with_verify)
+    # ends in one small kernel without collectives (dspark.single_epilogue):
+    # the draft kernel reads the ring without writing it back and returns its
+    # new context rows, which the epilogue writes into the donated ring with
+    # their positions, in place, and it builds the emitted tokens, next ids and
+    # control state (draft.lean_epilogue's values) instead of XLA's small ops.
+    # XLA copies a collective kernel's outputs that are its op's, and the
+    # donated ring and positions with them. The draft kernel also takes the
+    # ids and the decisions as its scalar operands. The same ring, positions
+    # and outputs (bit-identical).
+    ring_draft_epilogue_kernel: bool = False
+    # With ring_draft_epilogue_kernel: the verify-and-draft op runs no greedy
+    # decisions kernel. The draft kernel already gathers every verify row's
+    # target (its 31-peer argmax round); it matches the verify's draft tokens
+    # against them (its count and bonus, sampling.verify_acceptance's greedy
+    # decisions) and the KDA and cache commits follow it with its decisions.
+    # Fixed counts (cold rows, synthetic draws) and sampled requests'
+    # decisions reach the draft as before. The same decisions for finite
+    # logits (bit-identical).
+    ring_draft_decides: bool = False
+    # The ring draft kernel's anchor rows: the owner of each request's anchor
+    # (its vocabulary shard) sends the row to the 31 peers in the prologue and
+    # waits for those sends at the kernel's end instead of right there (the
+    # wait is a round trip to the farthest peer on the owner's path to the
+    # fc all-reduce, which every rank then waits for). The same rows
+    # (bit-identical).
+    ring_draft_anchor_late_wait: bool = False
+    # With decode_embedding_replicated and ring_draft_with_verify: the ring
+    # draft kernel reads each request's anchor row from the decoder's
+    # replicated [V, hidden] embedding (an operand of the verify's op), on
+    # every rank, instead of the anchor's owner sending it to the 31 peers
+    # (31 copies of its 14 KB row from one rank, on the path to the fc
+    # all-reduce). The same rows (bit-identical).
+    ring_draft_local_anchor: bool = False
     # MLA DSpark drafts with FP8 pools: the DCP attention stages its pages as
     # [span * 512, 640] in the MXU's native tile (each page DMA retiles a pool
     # block, as attention DP2's plain decode does) instead of the pool's

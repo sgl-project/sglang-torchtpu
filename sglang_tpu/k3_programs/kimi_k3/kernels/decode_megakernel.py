@@ -425,17 +425,19 @@ def _route_hidden_states(
     if routing_scores_vmem.shape[-1] != 1024:
         raise ValueError("Routing score workspace must have padded width 1024")
 
-    _project_routing_scores(
-        rank,
-        hidden_states,
-        routing_projection_vmem,
-        routing_scores_vmem,
-        send_semaphore,
-        receive_semaphore,
-        after_scores=after_scores,
-        after_score_send=after_score_send,
-        wait_for_projection_half=wait_for_projection_half,
-    )
+    with _phase("p3a_router_products"):
+        _project_routing_scores(
+            rank,
+            hidden_states,
+            routing_projection_vmem,
+            routing_scores_vmem,
+            send_semaphore,
+            receive_semaphore,
+            after_scores=after_scores,
+            after_score_send=after_score_send,
+            wait_for_projection_half=wait_for_projection_half,
+        )
+    select_scope = _phase_start("p3b_router_select")
 
     raw_scores = routing_scores_vmem[:, :expert_count]
     if routing_scale_ref is not None:
@@ -486,6 +488,7 @@ def _route_hidden_states(
                     totals = jnp.where(live_rows, totals, 1.0)
                 return totals
 
+            _phase_end(select_scope)
             return finish_probabilities
     # Only top-k rank is sequential. Every score reduction and ownership
     # operation carries the leading batch dimension with no per-row control.
@@ -540,6 +543,7 @@ def _route_hidden_states(
 
     if live_rows is not None:
         probability_totals = jnp.where(live_rows, probability_totals, 1.0)
+    _phase_end(select_scope)
     if steal_planner is not None:
         return probability_totals
     return (
@@ -1357,6 +1361,8 @@ def _run_routed_expert_stream(
     progress=None,
     expert_schedule=None,
     stolen=None,
+    defer_second_pair=False,
+    after_gate_up=None,
 ):
     """Execute the next route shared by any ready batch rows.
 
@@ -1382,10 +1388,19 @@ def _run_routed_expert_stream(
     iteration. With ``stolen.timing`` (expert_steal.modelled_moves) they run
     just before the last own pair when that pair starts at position 4 or
     later and the model has their slabs landed in time (SCHEDULE_OWN_COUNT).
+
+    ``defer_second_pair`` (KernelConfig.moe_deferred_second_pair; 8 rows on
+    the schedule, the caller started only the first pair's copies): the
+    first iteration starts the next pair's copies (schedule positions 2 and
+    3, own experts) once its first expert's gate/up slabs have landed.
+    ``after_gate_up(iteration)`` runs at that point of every iteration (in
+    the branch that runs, once).
     """
     batch_size, selected_expert_count = selected_experts.shape
     if stolen is not None and expert_schedule is None:
         raise ValueError("Stolen experts run on the expert schedule")
+    if defer_second_pair and (expert_schedule is None or batch_size != 8):
+        raise ValueError("The deferred second pair needs the 8-row expert schedule")
 
     def accumulator(expert):
         """The FP32 output ``expert``'s weighted rows are added to."""
@@ -2345,6 +2360,52 @@ def _run_routed_expert_stream(
                 def prefetch_fourth():
                     _start_async_copies(fourth_copies)
 
+                # Work run once this pair's first expert's gate/up slabs have
+                # landed (_WaitThen on its gate/up scales, the last of those
+                # waits on every path).
+                gate_up_hooks = []
+                if defer_second_pair:
+                    # The first iteration's next pair (positions 2 and 3,
+                    # before any stolen expert), deferred by the caller.
+                    deferred_third = has_third & (iteration == 0)
+                    deferred_fourth = has_fourth & (iteration == 0)
+                    if stolen is not None:
+                        deferred_third &= third_expert < stolen.first_expert
+                        deferred_fourth &= fourth_expert < stolen.first_expert
+
+                    def start_deferred_pair():
+                        @pl.when(deferred_third)
+                        def deferred_third_copies():
+                            _start_async_copies(third_copies)
+
+                        @pl.when(deferred_fourth)
+                        def deferred_fourth_copies():
+                            _start_async_copies(fourth_copies)
+
+                    gate_up_hooks.append(start_deferred_pair)
+                if after_gate_up is not None:
+                    gate_up_hooks.append(functools.partial(after_gate_up, iteration))
+
+                def with_gate_up_hooks(copies, when=None):
+                    """``copies`` whose gate/up-scales wait then runs the hooks
+                    (``when``: only if it holds)."""
+                    if not gate_up_hooks:
+                        return copies
+
+                    def hooks():
+                        for hook in gate_up_hooks:
+                            hook()
+
+                    then = hooks if when is None else (lambda: pl.when(when)(hooks))
+                    return SimpleNamespace(
+                        **{
+                            **vars(copies),
+                            "gate_up_scales": _WaitThen(copies.gate_up_scales, then),
+                        }
+                    )
+
+                first_copies = with_gate_up_hooks(first_copies)
+
                 if stolen is not None:
                     # Stolen experts in the copy window (this pair and the
                     # next) not copied in yet: from staging, this pair's after
@@ -2713,7 +2774,9 @@ def _run_routed_expert_stream(
                                 run_expert_in_passes(
                                     pick(first, first_rows, second_rows),
                                     pick(first, first_slot_mask, second_slot_mask),
-                                    copy_expert(expert, slot),
+                                    with_gate_up_hooks(
+                                        copy_expert(expert, slot), when=first
+                                    ),
                                     pick(first, first_row_count, second_row_count),
                                     slot,
                                     paired_gate=compact_overflow,
@@ -3031,6 +3094,23 @@ class _ScopedWait:
             self.copy.wait()
 
 
+class _WaitThen:
+    """An async copy whose wait then runs ``then()`` (work that must follow
+    the copy's landing, e.g. starting the next copies)."""
+
+    def __init__(self, copy, then):
+        if copy is None:
+            raise ValueError("_WaitThen needs a copy")
+        self.copy, self.then = copy, then
+
+    def start(self):
+        self.copy.start()
+
+    def wait(self):
+        self.copy.wait()
+        self.then()
+
+
 class _CopyGroup:
     """Several async copies started and waited as one (EP16/TP2 half experts)."""
 
@@ -3131,7 +3211,15 @@ class _ExpertStealStep:
         )
 
     def begin_scheduled(
-        self, planner, tag, *, schedule, copy_expert, slot_count, gate_up_first_pair
+        self,
+        planner,
+        tag,
+        *,
+        schedule,
+        copy_expert,
+        slot_count,
+        gate_up_first_pair,
+        defer_second_pair=False,
     ):
         """``begin``, the initial expert copies and the expert schedule
         (_start_initial_expert_weight_copies, _start_expert_schedule) with
@@ -3149,6 +3237,8 @@ class _ExpertStealStep:
         count move to scalars together (independent moves, no
         vector-scalar-vector chain). Gate/up copies of the first pair go out
         before the packet and the slab pushes when ``gate_up_first_pair``.
+        With ``defer_second_pair`` only the first pair's copies start (the
+        stream starts the next pair's, ``_run_routed_expert_stream``).
         Returns the routes, as ``begin``."""
         first_pair = min(2, slot_count)
         # The first pair's families before the packet, and after it.
@@ -3211,8 +3301,9 @@ class _ExpertStealStep:
         if gate_up_first_pair:
             for slot in range(first_pair):
                 start_copies(slot, slot < own_count, families[1])
-        for slot in range(first_pair, slot_count):
-            start_copies(slot, slot < own_count, {})
+        if not defer_second_pair:
+            for slot in range(first_pair, slot_count):
+                start_copies(slot, slot < own_count, {})
         schedule.staging[...] = table
         schedule.copy.start()
         return routes
@@ -3622,6 +3713,18 @@ TOKEN_PARALLEL_UP = _config().moe_token_parallel_up
 # Its expert stream, steal combine and routed send in one overlay region
 # (KernelConfig.moe_routed_send_in_expert_region).
 ROUTED_SEND_IN_EXPERT_REGION = _config().moe_routed_send_in_expert_region
+# KernelConfig.moe_deferred_second_pair: the 8-row scheduled steal steps start
+# the second expert pair's slab copies in the stream's first iteration.
+DEFERRED_SECOND_PAIR = _config().moe_deferred_second_pair
+# KernelConfig.moe_latent_up_after_slabs: the token-parallel tail's latent-up
+# copy starts once the last pair's first gate/up slabs have landed.
+LATENT_UP_AFTER_SLABS = _config().moe_latent_up_after_slabs
+# KernelConfig.decode_dense_pair_rows: layer 0's dense TP32 sum keeps only the
+# rank pair's rows (_pair_reduce_rows).
+DENSE_PAIR_ROWS = _config().decode_dense_pair_rows
+# KernelConfig.moe_shared_in_select: the shared gate/up product inside the
+# presorted top-k.
+SHARED_IN_SELECT = _config().moe_shared_in_select
 # Its output round waited in the next layer (KernelConfig.
 # moe_output_round_next_layer; the stack decides per step).
 OUTPUT_ROUND_NEXT_LAYER = _config().moe_output_round_next_layer
@@ -4046,17 +4149,7 @@ class _TokenParallelUp:
         """send_outputs up to its seven copies, started and returned
         (KernelConfig.moe_output_round_next_layer leaves them in flight past
         the MoE: finish_token_parallel_outputs)."""
-        # The lane-block tail's ``(up + shared).astype(bf16)``: the compiler
-        # picks the product's MXU accumulation (result-buffer or popped and
-        # added per pass) by how the product is used, so it is used the same
-        # way here (as AOT bundles of both tails show at 8 and 16 rows).
-        local_output = (up + tile[:, : self.block]).astype(jnp.bfloat16)
-        # Every row of the product is stored (the send slots repeat the
-        # pair's tokens), as the lane-block transpose stores every row.
-        for slot in range(4):
-            self.output_vmem[slot] = local_output[
-                slot * self.tokens : (slot + 1) * self.tokens
-            ].reshape(self.piece_rows, 128)
+        self.store_outputs(up, tile)
         send = self.output_vmem.at[0]
         receive = self.output_vmem.at[pl.ds(4, 8)]
         receive[self.producer] = send[...]
@@ -4077,6 +4170,26 @@ class _TokenParallelUp:
             copy.start()
             copies.append(copy)
         return copies
+
+    def store_outputs(self, up, tile):
+        """send_outputs' stores: this rank's BF16 block of the pair's tokens
+        (``up`` plus the shared block) in the four send slots; slot 0 holds
+        the pair's two rows (KernelConfig.chip_finished_rows sends it)."""
+        # The lane-block tail's ``(up + shared).astype(bf16)``: the compiler
+        # picks the product's MXU accumulation (result-buffer or popped and
+        # added per pass) by how the product is used, so it is used the same
+        # way here (as AOT bundles of both tails show at 8 and 16 rows).
+        local_output = (up + tile[:, : self.block]).astype(jnp.bfloat16)
+        # Every row of the product is stored (the send slots repeat the
+        # pair's tokens), as the lane-block transpose stores every row.
+        for slot in range(4):
+            self.output_vmem[slot] = local_output[
+                slot * self.tokens : (slot + 1) * self.tokens
+            ].reshape(self.piece_rows, 128)
+
+
+# KernelConfig.chip_finished_rows (the stack decides per step; _ChipRows).
+CHIP_FINISHED_ROWS = _config().chip_finished_rows
 
 
 def _token_parallel_output_copy(
@@ -4132,6 +4245,327 @@ def _one_trip_region(phase, body):
     pl.loop(0, (phase[0] >= 0).astype(jnp.int32))(lambda _: body())
 
 
+def chip_rows_scratch():
+    """KernelConfig.chip_finished_rows' persistent scratch at 8 rows, (name,
+    spec) in _ChipRows' field order: the receive slots, the send slot, and
+    the send and receive DMA semaphores of its four rounds."""
+    return [
+        ("chip rows receive slots", tpu.VMEM((2, 8, 16, 128), jnp.bfloat16)),
+        ("chip rows send slot", tpu.VMEM((16, 128), jnp.bfloat16)),
+        ("chip rows send semaphores", tpu.SemaphoreType.DMA((4,))),
+        ("chip rows receive semaphores", tpu.SemaphoreType.DMA((4,))),
+    ]
+
+
+@dataclasses.dataclass(frozen=True)
+class _ChipRows:
+    """The residual rows of KernelConfig.chip_finished_rows (8 rows, rank
+    rows, token-parallel latent-up). Rank (h, 2k + c) (host h, chip k, core
+    c) owns rows 2k and 2k + 1, its rank pair's, and produces block b = 2h + c
+    (1024 columns; block 7 is padding) of their MoE output.
+
+    Producer step (``produce``: the end of each MoE tail and of layer 0's
+    dense MLP): once its pair peer's q9 rows are in the prefix wire, the rank
+    adds block b of the pair's prefix rows (its own row from the prefix, the
+    peer's from the wire) to its BF16 block of the pair's output -- q0's
+    ``(prefix + mixture).astype(bf16)`` on those columns -- and sends the sum
+    to the finishing core of pair k on every chip (core k // 2), into that
+    core's receive slot [k % 2, b]: sixteen messages, its own chip's by a
+    local store when the rank is that core ("own": core == chip // 2, the
+    core that finishes its chip's pair).
+
+    Finishing step (``finish``, then ``gather``; the next layer's head, the
+    epilogue for the last layer): core c of every chip waits for the sixteen
+    blocks of pairs 2c and 2c + 1 (fifteen remote when own), assembles the
+    pairs' next prefix rows (q0's result) and, pair by pair, runs the
+    caller's per-pair code (the owners' q1: residual mixture and snapshots,
+    or the final mixture) and the attention norm on the [2, hidden] rows,
+    stores them in the normalized rows and copies them to the same rows of
+    its sibling (rank ^ 1). The own core copies its chip's pair's prefix rows
+    to the sibling, which needs them in q9 (its own row; its snapshot at a
+    block boundary: ``snapshot_own_row``) and in its next producer step. At
+    an aux capture each core also puts its four prefix rows in its own and
+    its sibling's aux rows (the mixture rows, unused at these steps), which
+    then hold all eight. Each core then waits for its sibling's four
+    normalized rows (and the non-own core for its pair's prefix rows). The
+    finishing step's sends drain at q9 (``drain``).
+
+    Rounds, each on DMA semaphores of its own: FANOUT (producers to
+    finishers), ROWS (normalized rows), PREFIX (the chip pair's prefix rows),
+    AUX (an aux capture's prefix rows). The same sums per column, the same
+    per-pair code on the same rows and the same snapshot values
+    (bit-identical): the rows only travel.
+
+    Ordering (layer L's blocks are finished in layer L + 1's head):
+    (a) Receive slots. Finisher F reads its layer-L blocks in layer L + 1's
+        head and only then sends its layer L + 1 output-projection local round
+        (RANK_ROWS_LOCAL_SEMAPHORE, every rank of F's host). Producer P's
+        layer L + 1 fan-out follows its layer L + 1 host round (p2b), which
+        waits for P's lane peer on F's host (h_F, lane_P); that rank's host
+        send follows its local round, which received F's send (or it is F).
+        So P's next write of F's slot follows F's read, and F's FANOUT receive
+        semaphore counts one layer's blocks at a time.
+    (b) Send slot: P waits for its fan-out's sends before it writes the slot
+        again (its next producer step) and after the layer loop.
+    (c) ROWS, PREFIX and AUX targets. F writes sibling S's rows in layer L +
+        1's head. S last read its normalized rows in its layer-L MoE (the
+        input rows), before its routed send (t1), which F's t3 waited for (at
+        layer 0: the dense all-reduce's local round). The PREFIX copy is the
+        only remote write into a prefix: S, which F's copy targets, last read
+        its prefix rows in its producer step (which reads whole tiles, every
+        row) and wrote them in q9 before it, and its wait there covers its q9
+        copy out of them; then it sends its fan-out, which F receives (F
+        finishes S's pair). The AUX rows land in S's mixture rows, which only
+        S's aux copy reads (waited at its drain). S consumes each round's
+        messages in its layer L + 1 head, before its attention and so before
+        its next t1, which F's next copies follow: no semaphore mixes layers.
+        F's sources stay unwritten until its drain (q9) waits for the sends.
+    (d) The output round's guarantee (a rank's MoE ended only once the eight
+        owners of its pair had sent) becomes: no rank starts its attention,
+        whose rounds land in other ranks' buffers, before all 32 producers
+        have sent (sixteen to its finishing step, sixteen to its sibling's,
+        whose rows it waits for).
+    (e) KernelConfig.moe_host_round_odd_cores: core-1 rank (h, 2p + 1) hears
+        from (h', 2p) and (h', 2p + 1) for every h' before its next t4: their
+        blocks reach it directly when it finishes pair p, else its sibling's
+        rows follow them.
+    """
+
+    receive: Any  # [2, 8, 16, 128] BF16: block b of finished pair 2c + q at [q, b]
+    send: Any  # [16, 128] BF16: the producer step's block
+    send_semaphores: Any  # DMA [4]: FANOUT, ROWS, PREFIX, AUX
+    receive_semaphores: Any  # DMA [4]
+    rank: Any
+
+    FANOUT, ROWS, PREFIX, AUX = range(4)
+    block = 1024
+    blocks = 7  # the prefix's blocks (7168 columns); block 7 is padding
+
+    @property
+    def core(self):
+        return self.rank % 2
+
+    @property
+    def chip(self):
+        """The chip on this rank's host, its rank pair."""
+        return (self.rank % 8) // 2
+
+    @property
+    def own(self):
+        """This rank finishes its chip's pair (pair chip, core chip // 2)."""
+        return self.core == self.chip // 2
+
+    @property
+    def producer(self):
+        """The block this rank produces: 2 * host + core."""
+        return 2 * (self.rank // 8) + self.core
+
+    def _fanout_copy(self, offset):
+        # This rank's block to its pair's finishing core on the chip of rank
+        # rank ^ offset (offset: host and chip bits), slot [chip % 2, block].
+        return tpu.make_async_remote_copy(
+            self.send,
+            self.receive.at[self.chip % 2, self.producer],
+            self.send_semaphores.at[self.FANOUT],
+            self.receive_semaphores.at[self.FANOUT],
+            device_id=(self.rank ^ offset ^ (self.core ^ self.chip // 2),),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    def _wait_blocks(self, semaphores):
+        # Fifteen 4 KiB messages, and a sixteenth where the own chip's block
+        # travels to the sibling (an own rank stores that block locally).
+        for view in (self.receive.at[0], self.receive.at[1, pl.ds(0, 7)]):
+            tpu.make_async_copy(view, view, semaphores.at[self.FANOUT]).wait()
+
+        @pl.when(jnp.logical_not(self.own))
+        def sixteenth():
+            view = self.receive.at[1, 7]
+            tpu.make_async_copy(view, view, semaphores.at[self.FANOUT]).wait()
+
+    def wait_sends(self):
+        """The last producer step's sixteen (own: fifteen) sends."""
+        self._wait_blocks(self.send_semaphores)
+
+    def produce(self, block, prefix_vmem, peer_rows, *, wait_prefix, wait_sends):
+        """The producer step. ``block(column)`` is this rank's BF16 [2, 1024]
+        block of its pair's output, ``column`` the block's first prefix
+        column; ``peer_rows(columns)`` the pair peer's q9 rows [2, 1024] at
+        those prefix columns once ``wait_prefix()`` returns (whole-tile loads:
+        Mosaic loads no tile-strided view at a traced column). ``wait_sends``:
+        drain the last step's sends before the send slot is written."""
+        chip, core = self.chip, self.core
+        # Block 7 is past the prefix (zero padding; finishers never read it):
+        # it takes block 6's prefix columns.
+        column = pl.multiple_of(
+            jnp.minimum(self.producer, self.blocks - 1) * self.block, self.block
+        )
+        if wait_sends:
+            self.wait_sends()
+        wait_prefix()
+        for pair in range(4):
+
+            @pl.when(chip == pair)
+            def add_prefix(pair=pair):
+                # q0's sum on this block's columns: the pair's prefix rows,
+                # the peer's from its q9 copy.
+                columns = pl.ds(column, self.block)
+                prefix_rows = prefix_vmem[:, columns][2 * pair : 2 * pair + 2]
+                row_indices = jax.lax.broadcasted_iota(jnp.int32, prefix_rows.shape, 0)
+                prefix_rows = jnp.where(
+                    row_indices == core, prefix_rows, peer_rows(columns)
+                )
+                self.send[...] = (
+                    (prefix_rows + block(column))
+                    .astype(jnp.bfloat16)
+                    .reshape(self.send.shape)
+                )
+
+        @pl.when(self.own)
+        def store_own_block():
+            self.receive[chip % 2, self.producer] = self.send[...]
+
+        # The farthest host first (host h ^ 2, then h ^ 1 and h ^ 3: the
+        # hosts form a ring of four), on each host the farthest chip first.
+        for host_offset in (2, 1, 3, 0):
+            for chip_offset in (3, 1, 2, 0):
+                if host_offset or chip_offset:
+                    self._fanout_copy(8 * host_offset + 2 * chip_offset).start()
+                else:
+                    # This chip's finishing core: the sibling, unless own.
+                    pl.when(jnp.logical_not(self.own))(
+                        lambda: self._fanout_copy(0).start()
+                    )
+
+    def start_rows(self, ref, first, count, slot, destination=None):
+        """Rows ``first`` .. ``first + count`` of ``ref`` to the same rows of
+        the sibling's ``destination`` (default ``ref``; round ``slot``)."""
+        rows = ref.at[pl.ds(first, count)]
+        tpu.make_async_remote_copy(
+            rows,
+            (ref if destination is None else destination).at[pl.ds(first, count)],
+            self.send_semaphores.at[slot],
+            self.receive_semaphores.at[slot],
+            device_id=(self.rank ^ 1,),
+            device_id_type=pl.DeviceIdType.MESH,
+        ).start()
+
+    def wait_rows(self, ref, count, slot, *, sends=False):
+        """``count`` rows of ``ref``'s width received (or sent) in ``slot``."""
+        view = ref.at[pl.ds(0, count)]
+        semaphores = self.send_semaphores if sends else self.receive_semaphores
+        tpu.make_async_copy(view, view, semaphores.at[slot]).wait()
+
+    def finish(
+        self,
+        prefix_vmem,
+        normalized_vmem,
+        mixed_vmem,
+        *,
+        finish_pair,
+        normalize,
+        aux=None,
+        aux_vmem=None,
+    ):
+        """The finishing step up to its sends. ``finish_pair(pair)`` writes
+        the pair's [2, hidden] rows into ``mixed_vmem`` (from the pair's
+        prefix rows), ``normalize(mixed_vmem)`` normalizes them in place.
+        ``aux``: the layer's aux capture flag (traced, or False: no captures;
+        the rows go to ``aux_vmem`` [8, hidden]); None in the epilogue, which
+        sends no prefix rows."""
+        with _phase("q0_finish_rows"):
+            self._wait_blocks(self.receive_semaphores)
+        for core in range(2):
+
+            @pl.when(self.core == core)
+            def finish_pairs(core=core):
+                pairs = (2 * core, 2 * core + 1)
+                for pair in pairs:
+                    for index in range(self.blocks):
+                        columns = slice(index * self.block, (index + 1) * self.block)
+                        prefix_vmem[2 * pair : 2 * pair + 2, columns] = self.receive[
+                            pair % 2, index
+                        ].reshape(2, self.block)
+                if aux is not None:
+                    for pair in pairs:
+                        # The chip's own pair (this core finishes it).
+                        pl.when(self.chip == pair)(
+                            functools.partial(
+                                self.start_rows, prefix_vmem, 2 * pair, 2, self.PREFIX
+                            )
+                        )
+                if aux is not None and aux is not False:
+
+                    @pl.when(aux)
+                    def aux_rows():
+                        rows = pl.ds(4 * core, 4)
+                        aux_vmem[rows] = prefix_vmem[rows]
+                        self.start_rows(prefix_vmem, 4 * core, 4, self.AUX, aux_vmem)
+
+                for pair in pairs:
+                    finish_pair(pair)
+                    normalize(mixed_vmem)
+                    normalized_vmem[2 * pair : 2 * pair + 2] = mixed_vmem[...]
+                    self.start_rows(normalized_vmem, 2 * pair, 2, self.ROWS)
+
+    def gather(
+        self, prefix_vmem, normalized_vmem, *, aux=None, aux_vmem=None, capture=None
+    ):
+        """The finishing step's waits: the sibling's four normalized rows;
+        with ``aux`` (not None) the non-own core's pair's prefix rows and, at
+        an aux capture, the sibling's four aux rows and ``capture()``."""
+        self.wait_rows(normalized_vmem, 4, self.ROWS)
+        if aux is None:
+            return
+        pl.when(jnp.logical_not(self.own))(
+            lambda: self.wait_rows(prefix_vmem, 2, self.PREFIX)
+        )
+        if aux is not False:
+
+            @pl.when(aux)
+            def aux_rows():
+                self.wait_rows(aux_vmem, 4, self.AUX)
+                capture()
+
+    def snapshot_own_row(self, blocks_vmem, prefix_vmem, layer_index):
+        """At a block boundary, the non-own core's snapshot of its own row
+        (q9 reads it; its sibling wrote the pair's). After ``gather``."""
+
+        @pl.when(jnp.logical_not(self.own) & (layer_index % 12 == 0))
+        def snapshot():
+            row = self.rank % 8
+            # The non-own rows: core 1 of chips 0 and 1, core 0 of chips 2, 3.
+            value = prefix_vmem[6:7]
+            for candidate in (1, 3, 4):
+                value = jnp.where(
+                    row == candidate, prefix_vmem[candidate : candidate + 1], value
+                )
+            row_blocks = blocks_vmem.at[row]
+            block_mask = (
+                jax.lax.broadcasted_iota(jnp.int32, row_blocks.shape, 0)
+                == layer_index // 12
+            )
+            row_blocks[...] = jnp.where(
+                block_mask, value.astype(jnp.float32), row_blocks[...]
+            )
+
+    def drain(self, rows_ref, *, aux=None, captured=None):
+        """The finishing step's sends (and ``captured()``, the aux copy's
+        wait, at an aux capture), before their sources are written again:
+        q9 (the pair's prefix rows) and the MoE input gather. ``rows_ref``:
+        any [>= 4, hidden] BF16 ref (wait sizes)."""
+        self.wait_rows(rows_ref, 4, self.ROWS, sends=True)
+        if aux is None:
+            return
+        pl.when(self.own)(lambda: self.wait_rows(rows_ref, 2, self.PREFIX, sends=True))
+        if aux is not False:
+
+            @pl.when(aux)
+            def aux_rows():
+                self.wait_rows(rows_ref, 4, self.AUX, sends=True)
+                captured()
+
+
 def moe(
     hidden_ref: TensorLike,  # [batch_size, hidden_size]
     output_ref: TensorLike,  # [batch_size, hidden_size] or owned token rows
@@ -4161,6 +4595,7 @@ def moe(
     token_parallel_up: bool = False,
     latent_input_prefetch=None,
     output_round_next_layer: bool = False,
+    chip_fanout=None,
 ) -> None:
     """Execute one mixture-of-experts layer inside a Pallas program.
 
@@ -4200,6 +4635,10 @@ def moe(
     with ``token_parallel_up``) returns once the output round's copies have
     started; the caller finishes it (finish_token_parallel_outputs) and
     advances the reduction phase by 3.
+    ``chip_fanout`` (KernelConfig.chip_finished_rows, with
+    ``token_parallel_up``) replaces the output round: it is called with the
+    send slot holding this rank's BF16 block of its pair's rows ([tokens *
+    1024 / 128, 128]) and ``output_ref`` is not written.
     """
     batch_size, hidden_size = hidden_ref.shape
     expert_count = weights.routing_projection.shape[1]
@@ -4484,6 +4923,8 @@ def moe(
             "output_round_next_layer takes KernelConfig.moe_output_round_next_layer "
             "and the token-parallel latent-up"
         )
+    if chip_fanout is not None and not token_parallel_up:
+        raise ValueError("chip_fanout takes the token-parallel latent-up")
     if token_parallel_up:
         if not (
             TOKEN_PARALLEL_UP
@@ -4588,12 +5029,27 @@ def moe(
         and selected_expert_count == 16
         and expert_count == 896
     )
+    # KernelConfig.moe_deferred_second_pair: the scheduled steal's 8-row steps
+    # start the second pair's slabs from the stream (begin_scheduled skips them).
+    defer_second_pair = (
+        DEFERRED_SECOND_PAIR
+        and presorted_routing
+        and steal_step is not None
+        and expert_schedule is not None
+        and batch_size == 8
+    )
     overlap_router_latent = (
         (overlap_router_latent or presorted_routing)
         and overlap_latent_gather
         and owned_hidden_ref is None
     )
     overlap_shared_routing = overlap_router_latent and shared_sharded
+    # KernelConfig.moe_shared_in_select: with the presorted router (its top-k
+    # calls after_selection), the shared expert's gate/up product runs in the
+    # top-k after its first selection instead of after the routing.
+    shared_in_select = (
+        SHARED_IN_SELECT and presorted_routing and not overlap_shared_routing
+    )
     # KernelConfig.decode_latent_down_prefetch: the latent-down weight was
     # copied during the attention, so the latent product and its sends lead.
     latent_first = latent_input_prefetch is not None
@@ -4807,6 +5263,11 @@ def moe(
         def overlap_routing_with_latent_gather(selection):
             if overlap_shared_routing and selection == 7:
                 prepare_shared_compute()
+            if shared_in_select and selection == 0:
+                # KernelConfig.moe_shared_in_select: the shared gate/up product
+                # (MXU) amid the top-k's dependent lane reductions.
+                with _phase("p0b_shared_gate_up"):
+                    prepare_shared_compute()
             if selection == 3 and overlap_latent_gather and not overlap_router_latent:
                 start_latent_gather(
                     latent_input_projection_vmem,
@@ -4847,14 +5308,16 @@ def moe(
                 # Plan, start the copies and the schedule with one batch of
                 # scalar moves; the probabilities follow (probability_totals
                 # is finish_probabilities here).
-                routes = steal_step.begin_scheduled(
-                    planner,
-                    steal.tag,
-                    schedule=expert_schedule,
-                    copy_expert=copy_expert,
-                    slot_count=expert_prefetch_slot_count,
-                    gate_up_first_pair=late_shared_down,
-                )
+                with _phase("p3c_steal_begin"):
+                    routes = steal_step.begin_scheduled(
+                        planner,
+                        steal.tag,
+                        schedule=expert_schedule,
+                        copy_expert=copy_expert,
+                        slot_count=expert_prefetch_slot_count,
+                        gate_up_first_pair=late_shared_down,
+                        defer_second_pair=defer_second_pair,
+                    )
                 return (*routes, probability_totals)
             # Plan, send the packet and push the given slabs first.
             routes = steal_step.begin(planner, steal.tag)
@@ -4944,7 +5407,8 @@ def moe(
         if scheduled_steal:
             # begin_scheduled started the copies and the schedule; now the
             # probabilities (the planner's, in the routes' selection slots).
-            selected_probability_totals = selected_probability_totals()
+            with _phase("p0a_route_probabilities"):
+                selected_probability_totals = selected_probability_totals()
             selected_probabilities_vmem[...] = jnp.pad(
                 steal_step.planner_state.probabilities,
                 ((0, 0), (0, 128 - route_columns)),
@@ -4984,8 +5448,9 @@ def moe(
 
         if overlap_shared_routing:
             dense_copies.down.wait()
-        else:
-            prepare_shared_compute()
+        elif not shared_in_select:
+            with _phase("p0b_shared_gate_up"):
+                prepare_shared_compute()
 
         if steal_step is not None:
             # The sibling's packet (sent when it planned) arrived during the
@@ -4997,7 +5462,8 @@ def moe(
                     expert_schedule, routes[0], routes[2], local_expert_count
                 )
 
-            steal_step.receive(replace_routes)
+            with _phase("p0c_steal_receive"):
+                steal_step.receive(replace_routes)
 
     if prepare_weights_vmem is not None:
         latent_down_vmem, shared_gate_up_vmem, shared_down_vmem = prepare_weights_vmem
@@ -5534,6 +6000,7 @@ def moe(
                 progress=poll_shared,
                 expert_schedule=expert_schedule,
                 stolen=None if steal_step is None else steal_step.stream_hooks(),
+                defer_second_pair=defer_second_pair,
             )
 
         @pl.when(progress_state[0] == 0)
@@ -5542,7 +6009,7 @@ def moe(
                 finish_shared_reduction(payload)
             progress_state[0] = 1
 
-    def run_expert_stream(progress=None):
+    def run_expert_stream(progress=None, after_gate_up=None):
         with _phase("p4_experts"):
             _run_routed_expert_stream(
                 latent_vmem,
@@ -5568,6 +6035,8 @@ def moe(
                 progress=progress,
                 expert_schedule=expert_schedule,
                 stolen=None if steal_step is None else steal_step.stream_hooks(),
+                defer_second_pair=defer_second_pair,
+                after_gate_up=after_gate_up,
             )
 
     # KernelConfig.moe_routed_send_in_expert_region: the token-parallel tail's
@@ -5599,7 +6068,12 @@ def moe(
                 latent_output_copy.start()
                 started[0] = 1
 
-        run_expert_stream(start_with_last_pair)
+        if LATENT_UP_AFTER_SLABS:
+            # Once the last pair's first gate/up slabs have landed: the copy
+            # then follows them instead of sharing the HBM with them.
+            run_expert_stream(after_gate_up=start_with_last_pair)
+        else:
+            run_expert_stream(start_with_last_pair)
 
         @pl.when(started[0] == 0)
         def start_without_pairs():
@@ -5705,7 +6179,11 @@ def moe(
             if output_round_next_layer:
                 token_parallel.start_outputs(up, routed_outputs_vmem)
                 return
-            token_parallel.send_outputs(up, routed_outputs_vmem, output_ref)
+            if chip_fanout is None:
+                token_parallel.send_outputs(up, routed_outputs_vmem, output_ref)
+            else:
+                token_parallel.store_outputs(up, routed_outputs_vmem)
+                chip_fanout(output_vmem.at[0])
         # The lane-block tail's three reduction phases.
         reduction_phase[0] += 3
         return
@@ -6885,6 +7363,10 @@ def kda(
                     state_stream.finish()
                 attended = attended_vmem[...]
         else:
+            # Profiling: the sequence rows' recurrence apart from the
+            # projections, as the plain path's q4 (no code without scopes).
+            _phase_end(kda_scope.pop())
+            kda_scope.append(_phase_start("q4_kda_recurrence"))
             convolution_filter = _kda_filter(weights.convolution_filter).astype(
                 jnp.float32
             )
@@ -7298,6 +7780,9 @@ def mla(
             cache_verify_rows=sequence_rows > 1 and dcp[0].dtype == jnp.float8_e4m3fn,
             selection=selection,
         )
+        if PHASE_SCOPES:
+            # Profiling: q7's parts (local steps, combine waits, merge).
+            attention.trace = "q7_"
         if prime:
             attention.prime()
         return attention
@@ -7512,6 +7997,17 @@ def mla(
             def stage_queries():
                 make_attention(prime=False).stage_queries(dcp[0].layer % 2)
 
+            # KernelConfig.dcp_query_relay_step: the query gather's second
+            # stage, at that scoring step (DcpAttention.query_relay).
+            relay = None
+            if queries_sent and mla_dcp.query_relay_applies(
+                batch_size, dcp[0].group, skip=dcp_skip
+            ):
+                relay = (
+                    int(_config().dcp_query_relay_step),
+                    lambda: make_attention(prime=False).relay_queries(dcp[0].layer % 2),
+                )
+
             def prime_keys_early(selection):
                 # The staged prologue no longer covers the first key copies'
                 # latency: they start once the keys scratch is complete.
@@ -7528,6 +8024,7 @@ def mla(
                     in_exchange=stage_queries if queries_staged else None,
                     keys_ready=prime_keys_early if queries_staged else None,
                     during_gather=during_gather if overlap else None,
+                    during_score=relay,
                 ),
                 prime=False,
             )
@@ -8810,6 +9307,84 @@ def _all_reduce_rows(partial, local, hosts, sends, recvs):
     encode(decode(local[:, :payload, :]), hosts.at[host])
     exchange(hosts, host, range(3, 0, -1), 8, 6)
     return decode(hosts[:, :payload, :])
+
+
+def _pair_reduce_rows(partial, local, hosts, sends, recvs):
+    """_all_reduce_rows with only this rank pair's two rows delivered
+    (KernelConfig.decode_dense_pair_rows; 8 rows, four rank-pair owners):
+    the same encodes, decodes and leading-axis sums on the same buffers, but
+    each lane sends a local peer only the peer's pair's quarter of its
+    packed partial (and each host only the pair's quarter of its sum), a
+    quarter of the bytes. The pair's elements are the same sums of the same
+    BF16 terms in the same order (bit-identical); the other rows' sums are
+    of stale bytes and unused. Returns the pair's two rows, FP32 [2,
+    hidden]. Semaphores 0..6 and 7..9 as _all_reduce_rows (left idle)."""
+    rank = jax.lax.axis_index("tp")
+    lane, host = rank % 8, rank // 8
+    batch_size, hidden = partial.shape
+    if batch_size != 8 or hidden % 128:
+        raise ValueError("The pair-row dense reduction takes 8 rows")
+    rows = batch_size * hidden // 128
+    payload = rows // 2
+    quarter = payload // 4  # one pair's two rows, in packed words
+    assert payload <= local.shape[1] and payload <= hosts.shape[1]
+
+    def encode(value, destination):
+        packed = tpu.bitcast(value.reshape(rows, 128).astype(jnp.bfloat16), jnp.uint32)
+        destination[:payload, :] = jax.lax.bitcast_convert_type(packed, jnp.float32)
+
+    def decode(buffer):
+        decoded = tpu.bitcast(
+            jax.lax.bitcast_convert_type(buffer, jnp.uint32), jnp.bfloat16
+        ).astype(jnp.float32)
+        return jnp.sum(decoded, axis=0).reshape(batch_size, hidden)
+
+    def pair_view(ref, pair):
+        return ref.at[pl.ds(pl.multiple_of(pair * quarter, 8), quarter)]
+
+    def exchange(buffer, index, offsets, stride, semaphore_base, pair_of):
+        copies = []
+        for offset in offsets:
+            view = pair_view(buffer.at[index], pair_of(offset))
+            copy = tpu.make_async_remote_copy(
+                view,
+                view,
+                sends.at[semaphore_base + offset],
+                recvs.at[semaphore_base + offset],
+                device_id=(rank ^ (stride * offset),),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            copy.start()
+            copies.append(copy)
+        for copy in copies:
+            copy.wait()
+
+    pair = lane // 2
+    encode(partial, local.at[lane])
+    # Each peer its own pair's quarter (rows 2q, 2q + 1 of the packed partial).
+    exchange(local, lane, range(7, 0, -1), 1, -1, lambda offset: (lane ^ offset) // 2)
+    encode(decode(local[:, :payload, :]), hosts.at[host])
+    # The other hosts' lane is this pair's too: the pair's quarter of the sum.
+    exchange(hosts, host, range(3, 0, -1), 8, 6, lambda offset: pair)
+    reduced = decode(hosts[:, :payload, :])
+    return jnp.where(
+        jax.lax.broadcasted_iota(jnp.int32, (2, 1), 0) == 0,
+        _pair_rows(reduced, pair, 0),
+        _pair_rows(reduced, pair, 1),
+    )
+
+
+def _pair_rows(reduced, pair, row):
+    """Row ``2 pair + row`` of ``reduced`` [8, hidden] at a traced pair, [1,
+    hidden] (a select over the four pairs: no dynamic sublane slice)."""
+    value = reduced[row : row + 1]
+    for candidate in range(1, 4):
+        value = jnp.where(
+            pair == candidate,
+            reduced[2 * candidate + row : 2 * candidate + row + 1],
+            value,
+        )
+    return value
 
 
 def _gather_sp8_local_rows(row, out, local, sends, recvs):
@@ -10438,6 +11013,30 @@ def stack(
     )
     if aux_in_flight:
         tail_scratch += [("aux capture semaphores", tpu.SemaphoreType.DMA((2,)))]
+    # KernelConfig.chip_finished_rows on the 8-row token-parallel rank-row
+    # steps (_ChipRows): the loop's head finishes the previous layer's rows
+    # (layer 0's too: it needs layer 0 in the stack) and captures them.
+    chip_finished_rows = bool(
+        CHIP_FINISHED_ROWS
+        and token_parallel_up
+        and rank_row_wires
+        and include_layer_zero
+        and aux_capture == "layer"
+    )
+    if chip_finished_rows and any(
+        getattr(_config(), name, False)
+        for name in (
+            "attention_input_gather_in_branches",
+            "moe_output_round_next_layer",
+            "aux_capture_in_flight",
+        )
+    ):
+        raise ValueError(
+            "chip_finished_rows replaces attention_input_gather_in_branches, "
+            "moe_output_round_next_layer and aux_capture_in_flight on its steps"
+        )
+    if chip_finished_rows:
+        tail_scratch += chip_rows_scratch()
 
     def body(position_ref, state_row_ref, *refs):
         if tail_scratch:
@@ -10602,6 +11201,11 @@ def stack(
             tail_refs[len(tail_refs) - 1] if aux_in_flight else None
         )
         aux_stage = mixture_vmem.at[pl.ds(0, owned_rows)] if aux_in_flight else None
+        chip_rows = (
+            _ChipRows(*tail_refs, jax.lax.axis_index("tp"))
+            if chip_finished_rows
+            else None
+        )
         if compact_outputs:
             # Attention's whole-batch output argument is shape-checked but
             # unused with token scatter; the normalized input has its shape.
@@ -11588,6 +12192,25 @@ def stack(
                         functools.partial(capture_aux_hidden, index=layer_index - 1)
                     )
 
+            def capture_chip_rows():
+                # KernelConfig.chip_finished_rows: the rows entering this
+                # layer (all eight in the mixture rows) to their aux slot;
+                # the copy is waited at the drain (captured_chip_rows).
+                for aux_slot, aux_layer in enumerate(aux_hidden_layers):
+
+                    @pl.when(layer_index == aux_layer)
+                    def capture(aux_slot=aux_slot):
+                        tpu.make_async_copy(
+                            mixture_vmem,
+                            aux_output_ref.at[aux_slot],
+                            aux_semaphore.at[0],
+                        ).start()
+
+            def captured_chip_rows():
+                tpu.make_async_copy(
+                    mixture_vmem, aux_output_ref.at[0], aux_semaphore.at[0]
+                ).wait()
+
             norm_copies = [
                 tpu.make_async_copy(
                     layer_weights[name].at[layer_index],
@@ -11605,6 +12228,16 @@ def stack(
             ]
             norm_copies[0].wait()
             norm_copies[2].wait()
+            # KernelConfig.chip_finished_rows: the loop's head finishes the
+            # previous layer's rows and captures them (aux layer L: the rows
+            # entering layer L, here).
+            chip_head = chip_rows is not None and not dense_layer
+            chip_aux = False
+            if chip_head and aux_hidden_layers:
+                chip_aux = functools.reduce(
+                    jnp.logical_or,
+                    [layer_index == aux_layer for aux_layer in aux_hidden_layers],
+                )
             layer_scope = [_phase_start("q1_pre_mix")]
             if attention_dp_ownership:
                 mix_dp_rows(
@@ -11616,66 +12249,77 @@ def stack(
             elif sequence_parallel_pre_attention:
                 rank = jax.lax.axis_index("tp")
                 pair = (rank % 8) // (8 // sp_owners)
-                for owner_pair in owner_indices(pair):
 
-                    @owner_when(pair, owner_pair)
-                    def prepare_owned_attention_rows():
-                        row_offset = owner_pair * owned_rows
-                        row_slice = pl.ds(owner_start(row_offset), owned_rows)
+                def prepare_owned_attention_rows(owner_pair):
+                    row_offset = owner_pair * owned_rows
+                    row_slice = pl.ds(owner_start(row_offset), owned_rows)
 
-                        def mix_row(local_row):
+                    def mix_row(local_row):
+                        global_row = row_offset + local_row
+                        return _residual_mixture_row(
+                            block_rows(owner_block_row(global_row, local_row)),
+                            owner_prefix_row(global_row, row_slice, local_row),
+                            attention_residual_vmem,
+                            (layer_index - 1) // 12 + 1,
+                            epsilon=eps,
+                            relaxed_reduction_order=(
+                                residual_reduction_order == "relaxed"
+                            ),
+                        )
+
+                    store_mixed_rows(mix_row, owned_rows_vmem)
+
+                    @pl.when((layer_index % 12 == 0) if blocks_block_major else False)
+                    def start_owned_residual_block_major():
+                        for local_row in range(owned_rows):
                             global_row = row_offset + local_row
-                            return _residual_mixture_row(
-                                block_rows(owner_block_row(global_row, local_row)),
-                                owner_prefix_row(global_row, row_slice, local_row),
-                                attention_residual_vmem,
-                                (layer_index - 1) // 12 + 1,
-                                epsilon=eps,
-                                relaxed_reduction_order=(
-                                    residual_reduction_order == "relaxed"
-                                ),
+                            row = (
+                                owner_block_row(global_row, local_row) % block_rows_held
                             )
-
-                        store_mixed_rows(mix_row, owned_rows_vmem)
-
-                        @pl.when(
-                            (layer_index % 12 == 0) if blocks_block_major else False
-                        )
-                        def start_owned_residual_block_major():
-                            for local_row in range(owned_rows):
-                                global_row = row_offset + local_row
-                                row = (
-                                    owner_block_row(global_row, local_row)
-                                    % block_rows_held
-                                )
-                                half = blocks_vmem.at[row // 2, pl.ds((row % 2) * 8, 8)]
-                                block_mask = (
-                                    jax.lax.broadcasted_iota(jnp.int32, half.shape, 0)
-                                    == layer_index // 12
-                                )
-                                half[...] = jnp.where(
-                                    block_mask,
-                                    owner_prefix_row(global_row, row_slice, local_row),
-                                    half[...],
-                                )
-
-                        @pl.when(
-                            False if blocks_block_major else (layer_index % 12 == 0)
-                        )
-                        def start_owned_residual_block():
+                            half = blocks_vmem.at[row // 2, pl.ds((row % 2) * 8, 8)]
                             block_mask = (
-                                jax.lax.broadcasted_iota(
-                                    jnp.int32,
-                                    blocks_vmem[row_slice].shape,
-                                    1,
-                                )
+                                jax.lax.broadcasted_iota(jnp.int32, half.shape, 0)
                                 == layer_index // 12
                             )
-                            blocks_vmem[row_slice] = jnp.where(
+                            half[...] = jnp.where(
                                 block_mask,
-                                prefix_vmem[row_slice][:, None, :].astype(jnp.float32),
-                                blocks_vmem[row_slice],
+                                owner_prefix_row(global_row, row_slice, local_row),
+                                half[...],
                             )
+
+                    @pl.when(False if blocks_block_major else (layer_index % 12 == 0))
+                    def start_owned_residual_block():
+                        block_mask = (
+                            jax.lax.broadcasted_iota(
+                                jnp.int32,
+                                blocks_vmem[row_slice].shape,
+                                1,
+                            )
+                            == layer_index // 12
+                        )
+                        blocks_vmem[row_slice] = jnp.where(
+                            block_mask,
+                            prefix_vmem[row_slice][:, None, :].astype(jnp.float32),
+                            blocks_vmem[row_slice],
+                        )
+
+                if chip_head:
+                    # q0's sum came with the blocks: q1 and q2's norm of the
+                    # two pairs this core finishes.
+                    chip_rows.finish(
+                        prefix_vmem,
+                        normalized_vmem,
+                        owned_rows_vmem,
+                        finish_pair=prepare_owned_attention_rows,
+                        normalize=lambda rows: normalize(rows, attention_norm_vmem),
+                        aux=chip_aux,
+                        aux_vmem=mixture_vmem,
+                    )
+                else:
+                    for owner_pair in owner_indices(pair):
+                        owner_when(pair, owner_pair)(
+                            functools.partial(prepare_owned_attention_rows, owner_pair)
+                        )
             else:
                 residual(
                     normalized_vmem,
@@ -11771,6 +12415,16 @@ def stack(
                             )
 
                 _phase_end(t0)
+            elif chip_head:
+                # The sibling's rows (at an aux capture all prefix rows too).
+                chip_rows.gather(
+                    prefix_vmem,
+                    normalized_vmem,
+                    aux=chip_aux,
+                    aux_vmem=mixture_vmem,
+                    capture=capture_chip_rows,
+                )
+                chip_rows.snapshot_own_row(blocks_vmem, prefix_vmem, layer_index)
             elif sequence_parallel_pre_attention:
                 normalize(owned_rows_vmem, attention_norm_vmem)
                 finish_input_gather = _gather_local_pair_rows(
@@ -12566,6 +13220,12 @@ def stack(
                 with _phase("t10_moe_input_gather"):
                     gather_dp_rows(normalized_vmem, split=sp8_residual)
             elif attention_rank_rows:
+                if chip_head:
+                    # The finishing step's sends and aux copy, before q9 and
+                    # the MoE input gather write their sources.
+                    chip_rows.drain(
+                        normalized_vmem, aux=chip_aux, captured=captured_chip_rows
+                    )
                 rank = jax.lax.axis_index("tp")
                 pair, parity = (rank % 8) // 2, rank % 2
                 rows = owned_rows // 2
@@ -13003,6 +13663,25 @@ def stack(
                         latent_down_copy(layer_index) if latent_down_prefetch else None
                     ),
                     output_round_next_layer=output_round_next_layer,
+                    chip_fanout=(
+                        None
+                        if chip_rows is None
+                        else lambda slot: produce_chip_rows(
+                            lambda column: slot[...].reshape(2, chip_rows.block)
+                        )
+                    ),
+                )
+
+            def produce_chip_rows(block):
+                # KernelConfig.chip_finished_rows' producer step (layer 0's
+                # sends nothing before it), q0's peer-row wait included.
+                chip_rows.produce(
+                    block,
+                    prefix_vmem,
+                    # rank_prefix_wire's rows of the whole attention output.
+                    lambda columns: attention_output[:, columns][14:16],
+                    wait_prefix=wait_rank_prefix_copy,
+                    wait_sends=not dense_layer,
                 )
 
             def run_dense_mlp():
@@ -13131,6 +13810,7 @@ def stack(
                             block_copy(k + slabs).start()
                     return accumulator
 
+                stream_scope = _phase_start("z0_dense_stream")
                 if batch_size <= 8:
                     accumulator = stream_blocks()
                 else:
@@ -13142,10 +13822,12 @@ def stack(
                         tpu.VMEM((batch_size, gu_width), jnp.float32),
                         tpu.VMEM((batch_size, hidden_size), jnp.float32),
                     )
+                _phase_end(stream_scope)
                 # The pool is free again: stage layer 1 while the sum travels.
                 if pool is not None:
                     pool.release("dense")
                 after_experts()
+                reduce_scope = _phase_start("z0_dense_reduce")
 
                 def reduce_half(first):
                     if first:
@@ -13176,6 +13858,22 @@ def stack(
                         communication_workspace.receive_semaphores,
                         sp_owners,
                     )
+                elif (
+                    DENSE_PAIR_ROWS
+                    and batch_size == 8
+                    and moe_token_scatter_output
+                    and sp_owners == 4
+                    and owned_rows == 2
+                ):
+                    # KernelConfig.decode_dense_pair_rows: only the pair's
+                    # rows are summed and kept (the same bits).
+                    owned_rows_vmem[...] = _pair_reduce_rows(
+                        accumulator,
+                        communication_workspace.shared_local_reduction_vmem,
+                        communication_workspace.shared_host_reduction_vmem,
+                        communication_workspace.send_semaphores,
+                        communication_workspace.receive_semaphores,
+                    ).astype(jnp.bfloat16)
                 else:
                     reduced = (
                         jnp.concatenate(
@@ -13204,6 +13902,7 @@ def stack(
                                 ].astype(jnp.bfloat16)
                     else:
                         mixture_vmem[...] = reduced.astype(jnp.bfloat16)
+                _phase_end(reduce_scope)
 
             if aux_capture == "mixture_input":
                 capture_aux_hidden(normalized_vmem)
@@ -13214,6 +13913,18 @@ def stack(
                 with _phase("p0_moe"):
                     if "moe" not in DEBUG_SKIP:
                         pl.run_scoped(run_mixture, *moe_scoped_scratch)
+            if chip_rows is not None:
+                if dense_layer:
+                    # Layer 0's producer step (the MoE's ran in its tail).
+                    with _phase("t8_output_transport"):
+                        produce_chip_rows(
+                            lambda column: owned_rows_vmem[
+                                :, pl.ds(column, chip_rows.block)
+                            ]
+                        )
+                # The next layer's head (the epilogue) finishes and captures
+                # these rows.
+                return
             if not output_round_next_layer or dense_layer:
                 finish_layer(capture_aux_hidden)
 
@@ -13391,49 +14102,61 @@ def stack(
                 rank = jax.lax.axis_index("tp")
                 pair = (rank % 8) // (8 // sp_owners)
                 final_block_count = (layers - 1) // 12 + 1
-                for owner_pair in owner_indices(pair):
 
-                    @owner_when(pair, owner_pair)
-                    def finish_owned_decoder_rows():
-                        row_offset = owner_pair * owned_rows
-                        row_slice = pl.ds(owner_start(row_offset), owned_rows)
+                def finish_owned_decoder_rows(owner_pair):
+                    row_offset = owner_pair * owned_rows
+                    row_slice = pl.ds(owner_start(row_offset), owned_rows)
 
-                        def mix_row(local_row):
-                            global_row = row_offset + local_row
-                            values = jnp.concatenate(
-                                (
-                                    block_rows(
-                                        owner_block_row(global_row, local_row),
-                                        final_block_count,
-                                    ),
-                                    owner_prefix_row(global_row, row_slice, local_row),
+                    def mix_row(local_row):
+                        global_row = row_offset + local_row
+                        values = jnp.concatenate(
+                            (
+                                block_rows(
+                                    owner_block_row(global_row, local_row),
+                                    final_block_count,
                                 ),
-                                axis=0,
-                            ).astype(jnp.float32)
-                            scores = jnp.sum(
-                                values * attention_residual_vmem[0], axis=1
-                            )
-                            scores *= jax.lax.rsqrt(
-                                jnp.mean(values * values, axis=1) + eps
-                            )
-                            return jnp.sum(
-                                jax.nn.softmax(scores)[:, None] * values,
-                                axis=0,
-                                keepdims=True,
-                            ).astype(jnp.bfloat16)
+                                owner_prefix_row(global_row, row_slice, local_row),
+                            ),
+                            axis=0,
+                        ).astype(jnp.float32)
+                        scores = jnp.sum(values * attention_residual_vmem[0], axis=1)
+                        scores *= jax.lax.rsqrt(jnp.mean(values * values, axis=1) + eps)
+                        return jnp.sum(
+                            jax.nn.softmax(scores)[:, None] * values,
+                            axis=0,
+                            keepdims=True,
+                        ).astype(jnp.bfloat16)
 
-                        store_mixed_rows(mix_row, owned_rows_vmem)
+                    store_mixed_rows(mix_row, owned_rows_vmem)
 
-                normalize(owned_rows_vmem, attention_norm_vmem)
-                _gather_local_pair_rows(
-                    owned_rows_vmem,
-                    normalized_vmem,
-                    communication_workspace.send_semaphores,
-                    communication_workspace.receive_semaphores,
-                    communication_workspace.shared_local_reduction_vmem,
-                    owners=sp_owners,
-                    cross_cores=crossed_pair_gathers,
-                )
+                if chip_rows is not None:
+                    # The last layer's rows: the finishing step with the final
+                    # mixture and norm; then the last sends.
+                    chip_rows.finish(
+                        prefix_vmem,
+                        normalized_vmem,
+                        owned_rows_vmem,
+                        finish_pair=finish_owned_decoder_rows,
+                        normalize=lambda rows: normalize(rows, attention_norm_vmem),
+                    )
+                    chip_rows.gather(prefix_vmem, normalized_vmem)
+                    chip_rows.wait_sends()
+                    chip_rows.drain(normalized_vmem)
+                else:
+                    for owner_pair in owner_indices(pair):
+                        owner_when(pair, owner_pair)(
+                            functools.partial(finish_owned_decoder_rows, owner_pair)
+                        )
+                    normalize(owned_rows_vmem, attention_norm_vmem)
+                    _gather_local_pair_rows(
+                        owned_rows_vmem,
+                        normalized_vmem,
+                        communication_workspace.send_semaphores,
+                        communication_workspace.receive_semaphores,
+                        communication_workspace.shared_local_reduction_vmem,
+                        owners=sp_owners,
+                        cross_cores=crossed_pair_gathers,
+                    )
 
             def store_output(semaphore):
                 copy = tpu.make_async_copy(normalized_vmem, output_ref, semaphore)

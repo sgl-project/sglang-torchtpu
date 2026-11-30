@@ -1268,6 +1268,32 @@ class TestVerifyFusedTail(CustomTestCase):
             self._tail(positions, tables, (6,), targets=[2, 4], sources=[3, 9], heads=8)
         )
 
+    def test_chunked_state_copy(self):
+        """KernelConfig.verify_tail_state_chunks: the post-states copied in
+        chunks along the layers (each written once it lands) give the same
+        banks, one and two sequences, repeated null-slot targets."""
+        from unittest import mock
+
+        from sglang_tpu.k3_programs.kimi_k3 import config as kconfig
+        from sglang_tpu.k3_programs.kimi_k3.kernels import paged
+
+        if not self._interpretable():
+            self.skipTest("Pallas TPU interpret mode unavailable")
+        for chunks in (2, 3, 7):
+            config = kconfig.KernelConfig(verify_tail_state_chunks=chunks)
+            with (
+                self.subTest(chunks=chunks),
+                mock.patch.object(paged, "_config", return_value=config),
+            ):
+                tables = np.tile(np.array([[3, 1, 4, 2]], np.int32), (8, 1))
+                positions = 512 * 37 + 29 + np.arange(8, dtype=np.int32)
+                list(self._tail(positions, tables, (5,), [3], [6]))
+                positions = np.tile(512 * 70 + 250 + np.arange(8, dtype=np.int32), 2)
+                tables = np.repeat(
+                    np.array([[0, 0, 2, 0], [0, 0, 5, 0]], np.int32), 8, axis=0
+                )
+                list(self._tail(positions, tables, (6,), [0, 0], [7, 12]))
+
 
 class TestVerifyFusedTailOps(CustomTestCase):
     """The verify ops' plumbing for KernelConfig.verify_fused_tail (Pallas
@@ -4650,6 +4676,120 @@ class TestVerifyGreedyKernel(CustomTestCase):
         _run_script(self, self.SCRIPT)
 
 
+class TestDraftDecides(CustomTestCase):
+    """``KernelConfig.ring_draft_decides``: ``sampling.verify_acceptance(...,
+    draft_decides=True)`` on four host devices leaves greedy requests'
+    targets to the draft kernel -- ``(forced, -1)``: -1 counts but cold rows'
+    0 and synthetic draws, which match the knob-off decisions' counts --
+    and returns sampled requests' decisions unchanged; the verify-and-draft
+    op commits the draft's count and bonus (its vector's) through
+    ``DecodeOps._verify_pending``."""
+
+    SCRIPT = """
+        import os
+        N = 4
+        os.environ["XLA_FLAGS"] = f"--xla_force_host_platform_device_count={N}"
+        os.environ["JAX_PLATFORMS"] = "cpu"
+        import numpy as np, jax, jax.numpy as jnp
+        from jax.sharding import Mesh, PartitionSpec as P
+        from sglang_tpu.k3_programs.kimi_k3 import sampling
+
+        mesh = Mesh(np.asarray(jax.devices()), ("tp",))
+        W, rows = 128, 8
+        rng = np.random.default_rng(4)
+
+        def decide(logits, tokens, modes, temperature, rates, decides):
+            def body(logits, tokens, positions, modes, t, p, k, s):
+                return sampling.verify_acceptance(logits[0], tokens, positions, modes, (t, p, k, s),
+                                                  synthetic_rates=rates, single=True,
+                                                  draft_decides=decides)[None]
+            f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=(P("tp"),) + (P(),) * 7, out_specs=P("tp"),
+                                      check_vma=False))
+            shards = np.ascontiguousarray(logits.reshape(rows, N, W).transpose(1, 0, 2))
+            args = (shards, tokens, np.array([1234], np.int32), modes, temperature, np.full(1, 0.9, np.float32),
+                    np.zeros(1, np.int32), np.array([77], np.int32))
+            out = np.asarray(f(*map(jnp.asarray, args)))
+            assert all((out[r] == out[0]).all() for r in range(N))
+            return out[0]
+
+        rates = (0.9, 0.7, 0.6, 0.4, 0.3, 0.2, 0.1)
+        for trial in range(4):
+            logits = rng.standard_normal((rows, N * W)).astype(np.float32)
+            tokens = rng.integers(0, N * W, (1, rows)).astype(np.int32)
+            greedy = np.zeros(1, np.float32)
+            for mode in (0, 1):
+                modes = np.array([mode], np.int32)
+                got = decide(logits, tokens, modes, greedy, None, True)
+                np.testing.assert_array_equal(got, [[0 if mode == 0 else -1, -1]])
+                off = decide(logits, tokens, modes, greedy, rates, False)
+                got = decide(logits, tokens, modes, greedy, rates, True)
+                np.testing.assert_array_equal(got, [[off[0, 0], -1]])  # the draws, not the targets
+            sampled = np.full(1, 0.7, np.float32)
+            np.testing.assert_array_equal(decide(logits, tokens, np.array([1], np.int32), sampled, None, True),
+                                          decide(logits, tokens, np.array([1], np.int32), sampled, None, False))
+        print("OK")
+    """
+
+    def test_acceptance_leaves_greedy_targets_to_the_draft(self):
+        _run_script(self, self.SCRIPT)
+
+    def test_verify_pending_commits_the_draft_decisions(self):
+        from unittest import mock
+
+        import jax.numpy as jnp
+
+        from sglang_tpu.k3_programs.kimi_k3 import decode_ops, sampling
+
+        ops = object.__new__(decode_ops.DecodeOps)
+        control = decode_ops.Control(3, 1, 64)
+        seen = {}
+
+        def acceptance(*args, **kwargs):
+            seen["acceptance"] = kwargs
+            return jnp.asarray([[-1, -1]], jnp.int32)
+
+        def finish_verify(*args, pool=(), pending=None, decisions=None):
+            seen["finish"] = (args, pool, pending, decisions)
+            return decisions, args[3] + 1, args[4] + 2, tuple(p + 3 for p in pool)
+
+        with (
+            mock.patch.object(sampling, "verify_acceptance", acceptance),
+            mock.patch.object(ops, "_finish_verify", finish_verify, create=True),
+        ):
+            logits = jnp.zeros((8, 16), jnp.float32)
+            out = ops._verify_pending(
+                control,
+                "old_conv",
+                "old_recurrent",
+                jnp.zeros((2,)),
+                jnp.zeros((3,)),
+                logits,
+                "aux",
+                jnp.arange(8, dtype=jnp.int32),
+                jnp.arange(8, dtype=jnp.int32) + 100,
+                jnp.full((8,), 2, jnp.int32),
+                jnp.zeros((1, control.FIELDS), jnp.int32),
+                jnp.ones((1,), jnp.int32),
+                None,
+                (jnp.zeros((4,)),),
+                "pending",
+            )
+            logits_out, aux, pending_decisions, finish = out
+            self.assertEqual(logits_out.shape, (1, 8, 16))
+            self.assertEqual(aux, "aux")
+            self.assertTrue(seen["acceptance"]["draft_decides"])
+            np.testing.assert_array_equal(np.asarray(pending_decisions), [[-1, -1]])
+            final = jnp.asarray([[3, 4242]], jnp.int32)
+            conv, recurrent, pool = finish(final)
+        args, pool_in, pending, decisions = seen["finish"]
+        self.assertEqual(args[1:3], ("old_conv", "old_recurrent"))
+        self.assertEqual(pending, "pending")
+        np.testing.assert_array_equal(np.asarray(decisions), [[3, 4242]])
+        self.assertEqual(conv.shape, (1, 2))
+        self.assertEqual(float(recurrent[0, 0]), 2.0)
+        self.assertEqual(float(pool[0]), 3.0)
+
+
 def _run_script(case, script):
     import os
     import subprocess
@@ -6335,6 +6475,225 @@ print("OK")
 
 
 @kernel_test
+class TestDensePairRows(CustomTestCase):
+    """``KernelConfig.decode_dense_pair_rows`` (``_pair_reduce_rows``): layer
+    0's dense TP32 sum of only each rank pair's two rows, in Pallas interpret
+    mode on 32 host devices (TestAttentionHostBf16's harness, race detection
+    on, DMAs on wait and eagerly), on FP32 partials of a wide dynamic range
+    (so every BF16 term and FP32 sum rounds). Rank (host h, lane 2p + q)'s
+    rows equal, bit for bit, rows 2p and 2p + 1 of ``_all_reduce_rows`` on
+    the same partials, whose rows every rank holds; the reduction buffers
+    hold stale NaN bytes outside what lands; no DMA semaphore is left
+    nonzero."""
+
+    SCRIPT = (
+        TestAttentionHostBf16.PRELUDE
+        + r"""
+import sys
+
+MODE = sys.argv[1] if len(sys.argv) > 1 else "on_wait"
+rng = np.random.default_rng(5)
+
+
+def reduce(partials, pair_rows):
+    from sglang_tpu.k3_programs.common import collectives32
+
+    def kernel(partial_ref, out_ref, local, hosts, sends, recvs):
+        local[...] = jnp.full(local.shape, jnp.nan, jnp.float32)
+        hosts[...] = jnp.full(hosts.shape, jnp.nan, jnp.float32)
+        collectives32.barrier()  # every buffer poisoned before any round lands
+        if pair_rows:
+            out_ref[...] = dmk._pair_reduce_rows(partial_ref[...], local, hosts, sends, recvs)
+        else:
+            out_ref[...] = dmk._all_reduce_rows(partial_ref[...], local, hosts, sends, recvs)
+
+    vmem = pltpu.VMEM
+    rows = 2 if pair_rows else 8
+
+    def body(x):
+        return pl.pallas_call(
+            kernel,
+            out_shape=jax.ShapeDtypeStruct((rows, H), jnp.float32),
+            in_specs=[pl.BlockSpec(memory_space=vmem)],
+            out_specs=pl.BlockSpec(memory_space=vmem),
+            scratch_shapes=[vmem((8, 224, 128), jnp.float32), vmem((4, 224, 128), jnp.float32),
+                            pltpu.SemaphoreType.DMA((16,)), pltpu.SemaphoreType.DMA((16,))],
+            compiler_params=pltpu.CompilerParams(has_side_effects=True, collective_id=7),
+            interpret=pltpu.InterpretParams(detect_races=True, dma_execution_mode=MODE),
+        )(x[0])[None]
+
+    f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=P("tp"), out_specs=P("tp"),
+                              check_vma=False))
+    out = np.asarray(f(partials))
+    assert not ipc.races.races_found, "race"
+    return out
+
+
+for trial in range(2):
+    scale = 2.0 ** rng.integers(-10, 11, (32, 8, H))
+    partials = (rng.standard_normal((32, 8, H)) * scale).astype(np.float32)
+    full = reduce(partials, False)
+    pairs = reduce(partials, True)
+    for r in range(32):
+        pair = (r % 8) // 2
+        want = full[r, 2 * pair:2 * pair + 2]
+        assert np.array_equal(pairs[r].view(np.uint32), want.view(np.uint32)), (trial, r)
+        assert np.array_equal(full[r].view(np.uint32), full[0].view(np.uint32)), (trial, r)
+    print(f"trial {trial} ({MODE}): pair rows bit-exact", flush=True)
+print("OK")
+"""
+    )
+
+    def _run(self, mode):
+        import os
+        import subprocess
+        import sys
+
+        from jax.experimental.pallas import tpu as pltpu
+
+        if not hasattr(pltpu, "InterpretParams"):
+            self.skipTest("Pallas TPU interpret mode unavailable")
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), NPROC="128")
+        result = subprocess.run(
+            [sys.executable, "-c", self.SCRIPT, mode],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=1500,
+        )
+        output = result.stdout[-2000:] + result.stderr[-3000:]
+        self.assertIn("OK", result.stdout, output)
+        self.assertNotIn("non-zero count", result.stdout + result.stderr, output)
+
+    def test_pair_rows_match_the_full_sum(self):
+        self._run("on_wait")
+
+    def test_pair_rows_match_the_full_sum_eager_dmas(self):
+        self._run("eager")
+
+
+@kernel_test
+class TestQueryRelay(CustomTestCase):
+    """``KernelConfig.dcp_query_relay_step`` (``DcpAttention.query_relay``):
+    the MLA DCP query gather in two stages -- each rank's slot to its lane on
+    the three other hosts, then each lane's four slots to the host's seven
+    other lanes -- in Pallas interpret mode on 32 host devices (race
+    detection on, DMAs on wait and eagerly), both buffer parities in turn.
+    After ``_wait_gather`` every rank holds every member's slot, as the
+    one-shot gather leaves them; the other slots start poisoned; no DMA
+    semaphore is left nonzero."""
+
+    SCRIPT = r"""
+import os, sys
+os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=32"
+os.environ["JAX_PLATFORMS"] = "cpu"
+from sglang_tpu.k3_programs.kimi_k3 import config as kc
+kc.install(kc.KernelConfig(dcp_query_relay_step=int(sys.argv[2])))
+from types import SimpleNamespace
+import numpy as np, jax, jax.numpy as jnp
+from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import Mesh, PartitionSpec as P
+from sglang_tpu.k3_programs.common import collectives32
+from sglang_tpu.k3_programs.kimi_k3.kernels import mla_dcp
+
+MODE = sys.argv[1]
+G, B, HEADS = 32, 8, 3
+SLOTS = mla_dcp.packet_layout(B, HEADS)[0]
+ROWS = SLOTS * B
+mesh = Mesh(np.asarray(jax.devices()), ("tp",))
+
+
+def attention(gathered, semaphores, rank):
+    a = object.__new__(mla_dcp.DcpAttention)
+    a.ws = SimpleNamespace(gathered=gathered, gather_semaphores=semaphores)
+    a.group, a.member, a.base, a.batch, a.heads = G, rank % G, rank - rank % G, B, HEADS
+    a.slots, a.groups = mla_dcp.packet_layout(B, HEADS)
+    a.skip, a.trace = set(), ""
+    return a
+
+
+def pattern(member, parity):
+    rows = jax.lax.broadcasted_iota(jnp.int32, (ROWS, mla_dcp.LANES), 0)
+    lanes = jax.lax.broadcasted_iota(jnp.int32, (ROWS, mla_dcp.LANES), 1)
+    return ((member * 37 + rows * 11 + lanes * 3 + parity * 101) % 251).astype(jnp.uint8)
+
+
+def kernel(out_ref, gathered, semaphores):
+    rank = jax.lax.axis_index("tp")
+    a = attention(gathered, semaphores, rank)
+    assert a.query_relay() == (int(sys.argv[2]) > 0)
+    gathered[...] = jnp.full(gathered.shape, 255, jnp.uint8)
+    for parity in (0, 1):
+        gathered[parity, a.member] = pattern(a.member, parity)
+    collectives32.barrier()  # every slot poisoned and packed before any copy lands
+    for parity in (0, 1):
+        a.start_query_sends(parity)
+        if a.query_relay():
+            a.relay_queries(parity)
+        a._wait_gather(parity, 0)
+        out_ref[parity] = gathered[parity]
+
+
+def body():
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((2, G, ROWS, mla_dcp.LANES), jnp.uint8),
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        scratch_shapes=[pltpu.VMEM((2, G, ROWS, mla_dcp.LANES), jnp.uint8),
+                        pltpu.SemaphoreType.DMA((2, 2, mla_dcp.MAX_GROUPS))],
+        compiler_params=pltpu.CompilerParams(has_side_effects=True, collective_id=7),
+        interpret=pltpu.InterpretParams(detect_races=True, dma_execution_mode=MODE),
+    )()[None]
+
+
+f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=(), out_specs=P("tp"), check_vma=False))
+out = np.asarray(f())
+assert not ipc.races.races_found, "race"
+member = np.arange(G)[:, None, None]
+rows = np.arange(ROWS)[None, :, None]
+lanes = np.arange(mla_dcp.LANES)[None, None, :]
+for parity in (0, 1):
+    want = ((member * 37 + rows * 11 + lanes * 3 + parity * 101) % 251).astype(np.uint8)
+    for r in range(32):
+        assert np.array_equal(out[r, parity], want), (MODE, r, parity)
+print(f"query gather ({MODE}, relay step {sys.argv[2]}): every slot on every rank")
+print("OK")
+"""
+
+    def _run(self, mode, step):
+        import os
+        import subprocess
+        import sys
+
+        from jax.experimental.pallas import tpu as pltpu
+
+        if not hasattr(pltpu, "InterpretParams"):
+            self.skipTest("Pallas TPU interpret mode unavailable")
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), NPROC="128")
+        result = subprocess.run(
+            [sys.executable, "-c", self.SCRIPT, mode, str(step)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=1500,
+        )
+        output = result.stdout[-2000:] + result.stderr[-3000:]
+        self.assertIn("OK", result.stdout, output)
+        self.assertNotIn("non-zero count", result.stdout + result.stderr, output)
+
+    def test_relay_on_wait(self):
+        self._run("on_wait", 8)
+
+    def test_relay_eager(self):
+        self._run("eager", 8)
+
+    def test_one_shot_reference(self):
+        self._run("on_wait", 0)
+
+
+@kernel_test
 class TestLatentDownPrefetch(CustomTestCase):
     """``KernelConfig.decode_latent_down_prefetch``: the decode MoE
     (``decode_megakernel.moe``) at 8 rows with the presorted router, the
@@ -6472,6 +6831,65 @@ print("OK")
                 "-c",
                 self.SETUP + prelude[: prelude.index("def project(")] + self.MAIN,
             ],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=1800,
+        )
+        self.assertIn(
+            "OK", result.stdout, result.stdout[-2000:] + result.stderr[-3000:]
+        )
+        self.assertNotIn("non-zero count", result.stdout + result.stderr)
+
+
+@kernel_test
+class TestSharedInSelect(CustomTestCase):
+    """``KernelConfig.moe_shared_in_select``: TestLatentDownPrefetch's decode
+    MoE (8 rows, presorted router, expert schedule, late shared down,
+    token-parallel latent-up, the latent-down copy prefetched) with the
+    shared expert's gate/up product inside the presorted top-k: every rank's
+    output rows and gathered latents equal the plain order's bit for bit,
+    with eager DMAs and with DMAs executed at their waits, race detection
+    on, no DMA semaphore left nonzero."""
+
+    MAIN = r"""
+for mode in ("eager", "on_wait"):
+    dmk.SHARED_IN_SELECT = False
+    want = run(True, mode)
+    assert not ipc.races.races_found, mode
+    dmk.SHARED_IN_SELECT = True
+    got = run(True, mode)
+    assert not ipc.races.races_found, mode
+    out = want[0].astype(np.float32)
+    assert np.isfinite(out).all() and np.abs(out).max() > 0, mode
+    for name, a, b in zip(("output rows", "gathered latents"), want, got):
+        assert a.tobytes() == b.tobytes(), (mode, name)
+    print(f"{mode}: bit-exact (rms {np.sqrt(np.mean(out ** 2)):.3f})", flush=True)
+print("OK")
+"""
+
+    def script(self):
+        prelude = TestAttentionHostBf16.PRELUDE
+        main = TestLatentDownPrefetch.MAIN
+        return (
+            TestLatentDownPrefetch.SETUP
+            + prelude[: prelude.index("def project(")]
+            + main[: main.index('for mode in ("eager", "on_wait"):')]
+            + self.MAIN
+        )
+
+    def test_shared_product_in_the_top_k_is_bitwise_unchanged(self):
+        import os
+        import subprocess
+        import sys
+
+        from jax.experimental.pallas import tpu as pltpu
+
+        if not hasattr(pltpu, "InterpretParams"):
+            self.skipTest("Pallas TPU interpret mode unavailable")
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), NPROC="128")
+        result = subprocess.run(
+            [sys.executable, "-c", self.script()],
             capture_output=True,
             text=True,
             env=env,
@@ -7298,6 +7716,157 @@ class TestSeededWindowMath(CustomTestCase):
                 if slots[b]:
                     expect[slots[b], m, b % 4] = new[m * 8 + b]
         np.testing.assert_array_equal(out, expect)  # slot 0 unchanged
+
+    def test_centre_slot_slice(self):
+        # KernelConfig.dsa_centres_slot_slice: one request's rows (B = R, a
+        # verify's rows sharing their slot) read and write the slot's slice,
+        # row-major (row b's layer m at b L + m): the per-row gather's and
+        # scatter's values, slot 0 unchanged.
+        from unittest import mock
+
+        import jax
+        import jax.numpy as jnp
+
+        from sglang_tpu.k3_programs.kimi_k3 import config as kc
+        from sglang_tpu.k3_programs.kimi_k3.kernels import dsa_dcp
+
+        rng = np.random.default_rng(5)
+        L, B = 24, 8
+        centres = rng.integers(-(2**31), 2**31 - 1, (5, L, B), dtype=np.int64)
+        centres = jnp.asarray(centres.astype(np.int32))
+        gather = jax.jit(dsa_dcp.gather_centres_slot)
+        scatter = jax.jit(dsa_dcp.scatter_centres_slot)
+        for slot in range(5):
+            slots = jnp.full((B,), slot, jnp.int32)
+            per_row = dsa_dcp.gather_centres(centres, slots, B)  # m B + b
+            np.testing.assert_array_equal(
+                np.asarray(gather(centres, jnp.int32(slot))),
+                np.asarray(per_row).reshape(L, B).T.reshape(-1),
+            )
+            new = rng.integers(-(2**31), 2**31 - 1, L * B).astype(np.int32)
+            np.testing.assert_array_equal(
+                np.asarray(scatter(centres, jnp.int32(slot), jnp.asarray(new))),
+                np.asarray(
+                    dsa_dcp.scatter_centres(
+                        centres, slots, B, jnp.asarray(new.reshape(B, L).T.reshape(-1))
+                    )
+                ),
+            )
+        for knob, batch, rows, want in (
+            (True, 8, 8, True),
+            (False, 8, 8, False),
+            (True, 16, 8, False),  # two requests
+            (True, 8, 1, False),  # eight one-row requests
+            (True, 1, 1, False),  # a plain one-row step (its slot holds 8)
+            (True, 4, 4, False),  # a 4-row verify
+        ):
+            config = kc.KernelConfig(dsa_centres_slot_slice=knob)
+            with mock.patch.object(kc, "active", return_value=config):
+                self.assertEqual(dsa_dcp.centres_slot_slice(batch, rows), want)
+
+
+@kernel_test
+class TestIndexSelectStridedCentres(CustomTestCase):
+    """KernelConfig.dsa_centres_slot_slice's row-major centres in the
+    selection (``IndexSelect`` centres ``(in, out, base, stride)``):
+    ``select_call`` in interpret mode on a 4-rank group, one 8-row sequence
+    (B1 x7), two steps of the seeded window on the same queries, the second
+    seeded with the first's next centres. Read and written at ``base + b *
+    stride`` of longer arrays (garbage elsewhere) they give the contiguous
+    call's thresholds, tie positions, own flags, keys and next centres
+    (window hit bits included) bit for bit."""
+
+    SCRIPT = """
+        import os
+        os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
+        os.environ["JAX_PLATFORMS"] = "cpu"
+        from sglang_tpu.k3_programs.kimi_k3 import config as kc
+        kc.install(kc.KernelConfig(dsa_select_rounds=5, dsa_seeded_window=True))
+        import ml_dtypes, numpy as np, jax, jax.numpy as jnp
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, PartitionSpec as P
+        from sglang_tpu.k3_programs.kimi_k3 import dsa
+        from sglang_tpu.k3_programs.kimi_k3.kernels import dsa_dcp
+
+        G, T, TOPK, S, LAYERS, LAYER = 4, 512, 300, 8, 3, 1
+        rng = np.random.default_rng(11)
+        p0 = 2800
+        pages = -(-(p0 + S + T) // T) // G + 2
+        raw = rng.standard_normal((p0 + S, 128)).astype(np.float32)
+        k8, _ = dsa.quantize_fp8(raw)
+        rec = np.asarray(dsa_dcp.key_records(jnp.asarray(raw)))
+        pools = rng.integers(0, 256, (G, 1 + pages, 132, 4, 128), dtype=np.uint8)
+        tables = np.zeros((G, S, pages), np.int32)
+        tables[:, :] = 1 + np.arange(pages)
+        new_k8 = np.zeros((S, 128), np.float32); new_exp = np.zeros(S, np.int32)
+        for r in range(S):
+            new_k8[r] = k8[p0 + r]; new_exp[r] = rec[p0 + r, 128]
+        t = np.arange(p0)
+        page = t // T
+        blk = tables[page % G, 0, page // G]
+        (row, sub), (srow, lane) = dsa_dcp.record_place(t % T)
+        pools[page % G, blk, row, sub] = rec[t, :128]
+        pools[page % G, blk, srow, 0, lane] = rec[t, 128]
+        positions = (p0 + np.arange(S)).astype(np.int32)
+        mesh = Mesh(np.asarray(jax.devices()), ("tp",))
+
+        def run(seed, centres, layout):
+            r = np.random.default_rng(seed)
+            q8 = np.zeros((S, 32, 128), np.float32); w = np.zeros((S, 32), np.float32)
+            for b in range(S):
+                q8[b], w[b] = dsa.index_query(r.standard_normal(4096).astype(np.float32),
+                                              r.standard_normal(32).astype(np.float32))
+            w_t = np.zeros((32, 128), np.float32); w_t[:, :S] = w.T
+            def body(q8, w_t, pool, tables, positions, new_k8, new_exp, centres):
+                out = dsa_dcp.select_call(q8, w_t, new_k8, pool[0], tables[0], positions, new_exp,
+                                          pages=pages, topk=TOPK, group=G, max_local_pages=pages,
+                                          sequence_rows=S, interpret=pltpu.InterpretParams(),
+                                          centres=centres, centres_layout=layout)
+                return tuple(x[None] for x in out)
+            f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=(P(), P(), P("tp"), P("tp"), P(), P(), P(), P()),
+                                      out_specs=(P("tp"),) * 5, check_vma=False))
+            return [np.asarray(x)[0] for x in f(q8.astype(ml_dtypes.float8_e4m3fn), w_t, pools,
+                                                tables.reshape(G, -1), positions, new_k8, new_exp,
+                                                jnp.asarray(centres, jnp.int32))]
+
+        # The same queries twice: the second step's thresholds are the first's,
+        # so its window (seeded with the first's next centres) hits.
+        first = run(1, np.zeros(S, np.int32), None)
+        seeds = first[4]
+        plain = run(1, seeds, None)
+        long = rng.integers(-(2**31), 2**31 - 1, S * LAYERS, dtype=np.int64).astype(np.int32)
+        long[LAYER + np.arange(S) * LAYERS] = seeds
+        strided = run(1, long, (LAYER, LAYERS))
+        for name, a, b in zip(("tau", "p_tie", "own", "keys"), plain[:4], strided[:4]):
+            np.testing.assert_array_equal(a, b, err_msg=name)
+        np.testing.assert_array_equal(plain[4], strided[4][LAYER + np.arange(S) * LAYERS])
+        hits = int(np.sum(plain[4] & 1))
+        print("hits", hits, "next", plain[4][:3])
+        assert hits > 0, plain[4]  # the seeded step hit: the strided seeds were read
+        print("OK")
+    """
+
+    def test_strided_centres_match_contiguous(self):
+        import os
+        import subprocess
+        import sys
+        import textwrap
+
+        from jax.experimental.pallas import tpu as pltpu
+
+        if not hasattr(pltpu, "InterpretParams"):
+            self.skipTest("Pallas TPU interpret mode unavailable")
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+        result = subprocess.run(
+            [sys.executable, "-c", textwrap.dedent(self.SCRIPT)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=2400,
+        )
+        self.assertIn(
+            "OK", result.stdout, result.stdout[-2000:] + result.stderr[-3000:]
+        )
 
 
 @kernel_test
@@ -9849,6 +10418,447 @@ print("OK")
                 self.assertIn(
                     "OK", result.stdout, result.stdout[-2000:] + result.stderr[-3000:]
                 )
+
+
+@kernel_test
+class TestChipFinishedRows(CustomTestCase):
+    """``KernelConfig.chip_finished_rows`` (``decode_megakernel._ChipRows``):
+    the 8-row rank-row decoder's residual rows over 25 layers (layer 0 dense;
+    two block boundaries; aux captures at layers 5 and 12, the second at a
+    boundary as layer 84 is in serving) and the epilogue, in Pallas interpret
+    mode on 32 host devices (TestAttentionHostBf16's harness), once as the
+    stack runs them today (the token-parallel output round, q0, the aux
+    gather, q1 and q2's norm and crossed gather, ``_TokenParallelUp`` and the
+    module helpers) and once with the producer and finishing steps. Attention
+    and MoE are stubs that keep the rounds the knob's ordering rests on, in the
+    stack's buffers and on its semaphores (the output projection's local round
+    into the shared buffer and host round; the routed send, routed host round
+    and shared local round into the shared buffer; the output stores), with
+    random MoE blocks and attention rows; q9 (rank rows) and the MoE input
+    gather are the stack's. The receive slots, the prefix wire and every
+    prefix row the knob rewrites hold NaN until written, as do the normalized
+    rows past the MoE's reads, and the knob's run poisons the snapshot rows a
+    rank does not hold. Every rank's normalized rows (each layer's attention
+    and MoE input), aux rows and final rows, the finished pairs' last prefix
+    rows and every snapshot row a rank holds equal today's bit for bit; with
+    race detection, DMAs executed on wait and eagerly, core 0 or core 1 held
+    back in the producer and finishing steps; no DMA semaphore is left
+    nonzero. (Layer 0's dense all-reduce gets its own buffers here: in the
+    stack it shares the output projection's, and only the work between them
+    orders its exchange after layer 0's host-round reads and, today, its
+    reads before layer 1's rounds; the producer and finishing steps order
+    the latter.)"""
+
+    MAIN = r"""
+import functools
+import sys
+
+from sglang_tpu.k3_programs.common import collectives32
+
+F32, EPS, B = jnp.float32, 1e-5, 8
+LAYERS, AUX = int(sys.argv[1]), tuple(int(a) for a in sys.argv[2].split(",") if a.strip("-"))
+DMA_MODE, LAG = sys.argv[3], int(sys.argv[4])  # LAG: 0 none, 1 core 0 late, 2 core 1 late
+TRIPS = int(sys.argv[5]) if len(sys.argv) > 5 else 40
+FINAL_BLOCKS = (LAYERS - 1) // 12 + 1
+bf16 = jnp.bfloat16
+nan = lambda ref: jnp.full(ref.shape, jnp.nan, ref.dtype)
+
+
+def decoder(chip_rows_on, emb, att, up, tile, dense, res, norms, fin):
+    # The 8-row rank-row decoder's residual rows over LAYERS layers (layer 0 dense), op for op as the stack
+    # runs them: today's (output round, q0, aux gather, q1, q2's norm and crossed gather) or with
+    # KernelConfig.chip_finished_rows (_ChipRows' producer and finishing steps). Attention and MoE are stubs
+    # keeping the rounds the ordering rests on, in the stack's buffers and on its semaphores: the output
+    # projection's local round (into the shared buffer) and host round, the routed send (t1/t3), the routed
+    # host round (t4), the shared local round (t2, into the shared buffer) and the output stores.
+
+    def kernel(emb_ref, att_ref, up_ref, tile_ref, dense_ref, res_ref, norm_ref, fin_ref,
+               out_norm, out_moe, out_final, out_prefix, out_blocks, aux_out,
+               prefix, blocks, normalized, owned, sl, el, shh, eh, attn_out, wires, sends, recvs,
+               outv, osend, orecv, ssend, srecv, crecv, csend, csems, crsems, aux_sem, res_v, norm_v,
+               moe_in, spin, dl, dh, mix):
+        rank = jax.lax.axis_index("tp")
+        lane, chip, core = rank % 8, (rank % 8) // 2, rank % 2
+        for ref in (normalized, owned, sl, el, shh, eh, attn_out, wires, outv, crecv, csend, moe_in, mix):
+            ref[...] = nan(ref)
+        prefix[...] = emb_ref[...]
+        blocks[...] = jnp.zeros(blocks.shape, F32)
+        blocks[:, 0] = emb_ref[...].astype(F32)
+        spin[...] = jnp.zeros(spin.shape, F32)
+        if chip_rows_on:
+            # Rows this rank never reads: neither its pair's (layer 0's q1) nor the two pairs it finishes.
+            for row in range(B):
+                keep = (row // 2 == chip) | (row // 4 == core)
+                blocks[row] = jnp.where(keep, blocks[row], jnp.nan)
+        collectives32.barrier()
+        rank_rows = attn_out.at[pl.ds(0, 1)]  # rank_attention_vmem / rank_mixed_vmem at 8 rows
+        wire = attn_out.at[pl.ds(14, 2)]  # rank_prefix_wire
+        tp = dmk._TokenParallelUp(B, HALF, rank, sl, shh, el, eh, ssend, srecv, sends, recvs, outv,
+                                  osend, orecv)
+        rows = dmk._ChipRows(crecv, csend, csems, crsems, rank) if chip_rows_on else None
+        attn_res, mlp_res = res_v.at[pl.ds(0, 1)], res_v.at[pl.ds(1, 1)]
+        attn_norm, ffn_norm = norm_v.at[pl.ds(0, 1)], norm_v.at[pl.ds(1, 1)]
+
+        def lag():
+            late = (core == 0) if LAG == 1 else (core == 1)
+
+            def trip(i, carry):
+                spin[0:1, :] = spin[0:1, :] + 1.0
+                return carry
+
+            if LAG:
+                jax.lax.fori_loop(0, jnp.where(late, TRIPS, 0), trip, 0)
+
+        def normalize(destination, scale):  # the stack's normalize
+            value = destination[...].astype(F32)
+            destination[...] = (value * jax.lax.rsqrt(jnp.mean(value * value, axis=1, keepdims=True) + EPS)
+                                * scale[...]).astype(bf16)
+
+        def prepare_owned_attention_rows(layer, owner_pair):  # the stack's q1 of a pair (8 rows)
+            row_offset = 2 * owner_pair
+            row_slice = pl.ds(row_offset, 2)
+
+            def mix_row(local_row):
+                global_row = row_offset + local_row
+                return dmk._residual_mixture_row(blocks[global_row], prefix[pl.ds(global_row, 1)], attn_res,
+                                                 (layer - 1) // 12 + 1, epsilon=EPS, relaxed_reduction_order=True)
+
+            owned[...] = jnp.concatenate([mix_row(0), mix_row(1)], axis=0)
+
+            @pl.when(layer % 12 == 0)
+            def start_owned_residual_block():
+                block_mask = jax.lax.broadcasted_iota(jnp.int32, blocks[row_slice].shape, 1) == layer // 12
+                blocks[row_slice] = jnp.where(block_mask, prefix[row_slice][:, None, :].astype(F32),
+                                              blocks[row_slice])
+
+        def finish_owned_decoder_rows(owner_pair):  # the epilogue's final mixture of a pair
+            def mix_row(local_row):
+                global_row = 2 * owner_pair + local_row
+                values = jnp.concatenate((blocks[global_row, :FINAL_BLOCKS], prefix[pl.ds(global_row, 1)]),
+                                         axis=0).astype(F32)
+                scores = jnp.sum(values * attn_res[0], axis=1)
+                scores *= jax.lax.rsqrt(jnp.mean(values * values, axis=1) + EPS)
+                return jnp.sum(jax.nn.softmax(scores)[:, None] * values, axis=0, keepdims=True).astype(bf16)
+
+            owned[...] = jnp.concatenate([mix_row(0), mix_row(1)], axis=0)
+
+        def rank_prefix_copy(source):
+            return pltpu.make_async_remote_copy(source, wire, sends.at[dmk.RANK_ROWS_PREFIX_SEMAPHORE],
+                                                recvs.at[dmk.RANK_ROWS_PREFIX_SEMAPHORE], device_id=(rank ^ 1,),
+                                                device_id_type=pl.DeviceIdType.MESH)
+
+        def wait_rank_prefix_copy():
+            for semaphores in (sends, recvs):
+                pltpu.make_async_copy(wire, wire, semaphores.at[dmk.RANK_ROWS_PREFIX_SEMAPHORE]).wait()
+
+        def local_round(buffer, semaphores, slot):
+            # Eight local ranks, 4 KiB each into slot [source lane] (signals of a round the stack has).
+            buffer[lane, 0:8] = jnp.full((8, 128), 1.0, F32)
+            copies = [pltpu.make_async_remote_copy(buffer.at[lane, pl.ds(0, 8)], buffer.at[lane, pl.ds(0, 8)],
+                                                   semaphores[0].at[slot(offset)], semaphores[1].at[slot(offset)],
+                                                   device_id=(rank ^ offset,), device_id_type=pl.DeviceIdType.MESH)
+                      for offset in range(7, 0, -1)]
+            for copy in copies:
+                copy.start()
+            for copy in copies:
+                copy.wait()
+            buffer[lane, 0:8] = buffer[lane, 0:8] + jnp.sum(buffer[:, 0:8], axis=0)
+
+        def host_round(buffer, base):
+            host = rank // 8
+            buffer[host, 0:8] = jnp.full((8, 128), 1.0, F32)
+            copies = [pltpu.make_async_remote_copy(buffer.at[host, pl.ds(0, 8)], buffer.at[host, pl.ds(0, 8)],
+                                                   sends.at[base + offset], recvs.at[base + offset],
+                                                   device_id=(rank ^ (8 * offset),),
+                                                   device_id_type=pl.DeviceIdType.MESH)
+                      for offset in range(3, 0, -1)]
+            for copy in copies:
+                copy.start()
+            for copy in copies:
+                copy.wait()
+            buffer[host, 0:8] = buffer[host, 0:8] + jnp.sum(buffer[:, 0:8], axis=0)
+
+        def capture(layer):  # chip rows: the rows entering this layer
+            for slot, aux_layer in enumerate(AUX):
+                @pl.when(layer == aux_layer)
+                def start(slot=slot):
+                    pltpu.make_async_copy(mix, aux_out.at[slot], aux_sem.at[0]).start()
+
+        def captured():
+            pltpu.make_async_copy(mix, aux_out.at[0], aux_sem.at[0]).wait()
+
+        def aux_flag(layer):
+            if not AUX:
+                return False
+            flag = layer == AUX[0]
+            for aux_layer in AUX[1:]:
+                flag = flag | (layer == aux_layer)
+            return flag
+
+        def head(layer, dense):
+            res_v[...] = res_ref[layer]
+            norm_v[...] = norm_ref[layer]
+            lag()
+            if chip_rows_on and not dense:
+                aux = aux_flag(layer)
+                rows.finish(prefix, normalized, owned, finish_pair=functools.partial(prepare_owned_attention_rows, layer),
+                            normalize=lambda r: normalize(r, attn_norm), aux=aux, aux_vmem=mix)
+                rows.gather(prefix, normalized, aux=aux, aux_vmem=mix, capture=functools.partial(capture, layer))
+                rows.snapshot_own_row(blocks, prefix, layer)
+                crecv[...] = nan(crecv)  # read: the next layer's blocks land after this rank's p2 send
+            else:
+                for pair in range(4):
+                    pl.when(chip == pair)(functools.partial(prepare_owned_attention_rows, layer, pair))
+                normalize(owned, attn_norm)
+                dmk._gather_local_pair_rows(owned, normalized, sends, recvs, sl, owners=4, cross_cores=True)
+
+        def attention(layer):
+            out_norm[layer] = normalized[...]
+            # The output projection's local round (into the shared buffer, as the stack's) and host round.
+            local_round(sl, (sends, recvs), lambda offset: dmk.RANK_ROWS_LOCAL_SEMAPHORE)
+            host_round(shh, 2)
+            rank_rows[...] = att_ref[layer, pl.ds(lane, 1), :]
+
+        def post_rows(layer, dense):  # q9 (rank rows, 8 rows) and the MoE input gather
+            if chip_rows_on and not dense:
+                rows.drain(normalized, aux=aux_flag(layer), captured=captured)
+                mix[...] = nan(mix)  # copied out; the next capture's rows land past this layer's t1
+            for pair in range(4):
+                @pl.when(chip == pair)
+                def prepare_rank_rows(pair=pair):
+                    pair_slice = pl.ds(2 * pair, 2)
+                    prefix_pair = prefix[pair_slice]
+                    prefix_rows = jnp.where(core == 0, prefix_pair[:1], prefix_pair[1:])
+                    updated = jnp.where(layer % 12 == 0, rank_rows[...], prefix_rows + rank_rows[...]).astype(bf16)
+                    row_indices = jax.lax.broadcasted_iota(jnp.int32, prefix_pair.shape, 0)
+                    prefix[pair_slice] = jnp.where(row_indices == core, jnp.broadcast_to(updated, prefix_pair.shape),
+                                                   prefix_pair)
+                    rank_prefix_copy(prefix.at[pair_slice]).start()
+                    rank_rows[...] = dmk._residual_mixture_row(blocks[2 * pair + core], updated, mlp_res,
+                                                               layer // 12 + 1, epsilon=EPS,
+                                                               relaxed_reduction_order=True)
+
+            normalize(rank_rows, ffn_norm)
+            dmk._gather_local_pair_rows(rank_rows, normalized, sends, recvs, wires, owners=8,
+                                        semaphore=dmk.RANK_ROWS_GATHER_SEMAPHORE, transpose_wires=True)
+            out_moe[layer] = normalized[...]
+
+        def mixture_reads():
+            # The MoE (dense MLP) reads its input rows; they are dead past it.
+            moe_in[...] = normalized[...]
+            normalized[...] = nan(normalized)
+
+        def poison_prefix():
+            # Before the producer step: every prefix row but the pair's is rewritten before its next read.
+            for pair in range(4):
+                @pl.when(chip != pair)
+                def poison(pair=pair):
+                    prefix[2 * pair:2 * pair + 2] = jnp.full((2, H), jnp.nan, bf16)
+
+        def produce(block, wait_sends):
+            lag()
+            if chip_rows_on:
+                poison_prefix()
+            rows.produce(block, prefix, lambda columns: attn_out[:, columns][14:16],
+                         wait_prefix=wait_rank_prefix_copy, wait_sends=wait_sends)
+            wire[...] = nan(wire)
+
+        def q0(layer):  # today's: the peer's rows, the sum, the aux gather
+            wait_rank_prefix_copy()
+            for pair in range(4):
+                @pl.when(chip == pair)
+                def finish_owned_rows(pair=pair):
+                    prefix_rows = prefix[pl.ds(2 * pair, 2)]
+                    row_indices = jax.lax.broadcasted_iota(jnp.int32, prefix_rows.shape, 0)
+                    prefix_rows = jnp.where(row_indices == core, prefix_rows, wire[...])
+                    finished = (prefix_rows + owned[...]).astype(bf16)
+                    owned[:, :H // 2] = finished[:, :H // 2]
+                    owned[:, H // 2:] = finished[:, H // 2:]
+
+            for pair in range(4):
+                @pl.when(chip == pair)
+                def store_owned_prefix_rows(pair=pair):
+                    prefix[pl.ds(2 * pair, 2)] = owned[...]
+
+            for slot, aux_layer in enumerate(AUX):
+                @pl.when(layer == aux_layer - 1)
+                def capture_today(slot=slot):
+                    dmk._gather_local_pair_rows(owned, prefix, sends, recvs, sl, owners=4, cross_cores=True)
+                    copy = pltpu.make_async_copy(prefix, aux_out.at[slot], aux_sem.at[0])
+                    copy.start()
+                    copy.wait()
+
+        def dense_layer():
+            mixture_reads()
+            # Its own buffers: in the stack it shares the output projection's (layer 0's rounds before it,
+            # layer 1's after it), a reuse today's decoder orders by the work between them alone.
+            reduced = dmk._all_reduce_rows(dense_ref[...], dl, dh, sends, recvs)
+            for pair in range(4):
+                @pl.when(chip == pair)
+                def store_owned_dense_rows(pair=pair):
+                    owned[...] = reduced[2 * pair:2 * pair + 2].astype(bf16)
+
+            if chip_rows_on:
+                produce(lambda column: owned[:, pl.ds(column, 1024)], wait_sends=False)
+            else:
+                q0(0)
+
+        def moe_layer(layer):
+            mixture_reads()
+            # t1/t3: the routed send to the local lanes and their sums (expert local buffer, semaphore 3).
+            local_round(el, (sends, recvs), lambda offset: dmk._TOKEN_PARALLEL_ROUTED_SEMAPHORE)
+            # t4: the routed host round (expert host buffer, semaphores 7..9).
+            host_round(eh, 6)
+            # t2: the shared local round (shared buffer: the output projection's local round lands there too).
+            local_round(sl, (ssend, srecv), lambda offset: offset - 1)
+            if chip_rows_on:
+                tp.store_outputs(up_ref[layer], tile_ref.at[layer])
+                produce(lambda column: outv[0].reshape(2, 1024), wait_sends=True)
+            else:
+                lag()
+                tp.send_outputs(up_ref[layer], tile_ref.at[layer], owned)
+                q0(layer)
+
+        head(0, True)
+        attention(0)
+        post_rows(0, True)
+        dense_layer()
+
+        @pl.loop(1, LAYERS)
+        def layer_loop(layer):
+            head(layer, False)
+            attention(layer)
+            post_rows(layer, False)
+            moe_layer(layer)
+
+        res_v[...] = fin_ref[...]
+        norm_v[...] = fin_ref[...]
+        if chip_rows_on:
+            rows.finish(prefix, normalized, owned, finish_pair=finish_owned_decoder_rows,
+                        normalize=lambda r: normalize(r, norm_v.at[pl.ds(1, 1)]))
+            rows.gather(prefix, normalized)
+            rows.wait_sends()
+            rows.drain(normalized)
+        else:
+            for pair in range(4):
+                pl.when(chip == pair)(functools.partial(finish_owned_decoder_rows, pair))
+            normalize(owned, norm_v.at[pl.ds(1, 1)])
+            dmk._gather_local_pair_rows(owned, normalized, sends, recvs, sl, owners=4, cross_cores=True)
+        out_final[...] = normalized[...]
+        out_prefix[...] = prefix[...]
+        out_blocks[...] = blocks[...]
+
+    vmem, dma = pltpu.VMEM, pltpu.SemaphoreType.DMA
+    scratch = [vmem((B, H), bf16), vmem((B, 8, H), F32), vmem((B, H), bf16), vmem((2, H), bf16),
+               *dmk.communication_scratch(B)[:4], vmem((16, H), bf16), vmem((8, 32, 128), F32), dma((16,)),
+               dma((16,)), vmem((12, 16, 128), bf16), dma((7,)), dma((7,)), dma((10,)), dma((10,)),
+               *(spec for _, spec in dmk.chip_rows_scratch()), dma((1,)), vmem((2, H), F32),
+               vmem((2, H), F32), vmem((B, H), bf16), vmem((8, 128), F32), vmem((8, 224, 128), F32),
+               vmem((4, 224, 128), F32), vmem((B, H), bf16)]
+    outs = (jax.ShapeDtypeStruct((LAYERS, B, H), bf16), jax.ShapeDtypeStruct((LAYERS, B, H), bf16),
+            jax.ShapeDtypeStruct((B, H), bf16), jax.ShapeDtypeStruct((B, H), bf16),
+            jax.ShapeDtypeStruct((B, 8, H), F32), jax.ShapeDtypeStruct((max(1, len(AUX)), B, H), bf16))
+
+    def body(*args):
+        out = pl.pallas_call(
+            kernel,
+            out_shape=outs,
+            in_specs=[pl.BlockSpec(memory_space=vmem)] * 8,
+            out_specs=[pl.BlockSpec(memory_space=vmem)] * 5 + [pl.BlockSpec(memory_space=pl.ANY)],
+            scratch_shapes=scratch,
+            compiler_params=pltpu.CompilerParams(has_side_effects=True, collective_id=7),
+            interpret=pltpu.InterpretParams(detect_races=True, dma_execution_mode=DMA_MODE),
+        )(*(a[0] if i in (2, 3, 4) else a for i, a in enumerate(args)))
+        return tuple(x[None] for x in out)
+
+    specs = tuple(P("tp") if i in (2, 3, 4) else P() for i in range(8))
+    f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=specs, out_specs=(P("tp"),) * 6, check_vma=False))
+    return [np.asarray(x) for x in f(emb, att, up, tile, dense, res, norms, fin)]
+
+
+rng = np.random.default_rng(11)
+spread = lambda shape: np.where(rng.random(shape) < 0.25, 2.0 ** rng.integers(-8, 9, shape), 1.0)
+emb = (rng.standard_normal((B, H)) * spread((B, H))).astype(BF16)
+att = (rng.standard_normal((LAYERS, B, H)) * 0.3 * spread((LAYERS, B, H))).astype(BF16)
+# Each rank's latent-up product and shared block: row r holds the pair's token r % 2.
+up = np.tile((rng.standard_normal((32, LAYERS, 2, 1024)) * 0.2).astype(np.float32), (1, 1, 4, 1))
+tile = np.tile((rng.standard_normal((32, LAYERS, 2, 1024)) * 0.1).astype(np.float32), (1, 1, 4, 1))
+dense = (rng.standard_normal((32, B, H)) * 0.05).astype(np.float32)
+res = (rng.standard_normal((LAYERS, 2, H)) * 0.05).astype(np.float32)
+norms = (1 + 0.1 * rng.standard_normal((LAYERS, 2, H))).astype(np.float32)
+fin = np.stack([rng.standard_normal(H) * 0.05, 1 + 0.1 * rng.standard_normal(H)]).astype(np.float32)
+inputs = (emb, att, up, tile, dense, res, norms, fin)
+
+bits = lambda x: np.ascontiguousarray(x).view(np.uint16 if x.dtype.itemsize == 2 else np.uint32)
+today = decoder(False, *inputs)
+today_races = ipc.races.races_found
+print(f"today's path done ({LAYERS} layers, aux {AUX}, {DMA_MODE}, lag {LAG}), races {today_races}", flush=True)
+chip = decoder(True, *inputs)
+print(f"chip rows path done, races {ipc.races.races_found}", flush=True)
+t_norm, t_moe, t_final, t_prefix, t_blocks, t_aux = today
+c_norm, c_moe, c_final, c_prefix, c_blocks, c_aux = chip
+assert np.isfinite(t_norm.astype(np.float32)).all() and np.isfinite(t_final.astype(np.float32)).all()
+for layer in range(1, LAYERS):
+    assert not np.array_equal(bits(t_norm[0, layer]), bits(t_norm[0, layer - 1])), layer
+for r in range(32):  # today's: every rank holds the same rows
+    assert bits(t_norm[r]).tobytes() == bits(t_norm[0]).tobytes(), r
+assert bits(c_norm).tobytes() == bits(t_norm).tobytes(), "attention input rows"
+assert bits(c_moe).tobytes() == bits(t_moe).tobytes(), "MoE input rows (q9)"
+assert bits(c_final).tobytes() == bits(t_final).tobytes(), "final rows"
+if AUX:
+    assert bits(c_aux).tobytes() == bits(t_aux).tobytes(), "aux rows"
+for r in range(32):
+    chip_index, core_index = (r % 8) // 2, r % 2
+    finished = list(range(4 * core_index, 4 * core_index + 4))
+    held = finished + ([] if core_index == chip_index // 2 else [r % 8])
+    for row in finished:  # the last layer's next prefix rows (today: on the row's owners)
+        owner = 8 * (r // 8) + 2 * (row // 2)
+        assert bits(c_prefix[r, row]).tobytes() == bits(t_prefix[owner, row]).tobytes(), (r, row)
+    for row in held:  # every snapshot this rank holds
+        owner = 8 * (r // 8) + 2 * (row // 2)
+        assert bits(c_blocks[r, row]).tobytes() == bits(t_blocks[owner, row]).tobytes(), (r, row)
+print(f"chip rows bit-exact: {LAYERS} layers, aux {AUX}, {DMA_MODE}, lag {LAG}", flush=True)
+assert not today_races and not ipc.races.races_found
+print("OK")
+"""
+
+    def _run(self, layers, aux, dma_mode, lag):
+        import os
+        import subprocess
+        import sys
+
+        from jax.experimental.pallas import tpu as pltpu
+
+        if not hasattr(pltpu, "InterpretParams"):
+            self.skipTest("Pallas TPU interpret mode unavailable")
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), NPROC="128")
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                TestAttentionHostBf16.PRELUDE + self.MAIN,
+                str(layers),
+                aux,
+                dma_mode,
+                str(lag),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=5400,
+        )
+        output = result.stdout[-2000:] + result.stderr[-3000:]
+        self.assertIn("OK", result.stdout, output)
+        self.assertNotIn("non-zero count", result.stdout + result.stderr, output)
+
+    def test_rows_match_today_with_dmas_on_wait(self):
+        self._run(25, "5,12", "on_wait", 0)
+
+    def test_rows_match_today_with_core_0_late(self):
+        self._run(13, "5,12", "eager", 1)
+
+    def test_rows_match_today_with_core_1_late(self):
+        self._run(13, "5,12", "eager", 2)
 
 
 if __name__ == "__main__":

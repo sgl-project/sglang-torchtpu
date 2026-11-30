@@ -323,12 +323,17 @@ def verify_acceptance(
     *,
     synthetic_rates=None,
     single=False,
+    draft_decides=False,
 ):
     """Replicated [requests, 2] accepted-count/bonus before KDA state commit.
 
     Runs inside the verifier's shard_map. Preserve the drafter's lowest-rank,
     lowest-token greedy ties, per-request random draws and forced cold counts.
     Synthetic acceptance takes precedence over temperature, as in the drafter.
+    ``draft_decides`` (KernelConfig.ring_draft_decides): greedy requests get
+    ``(forced, -1)`` -- the count only where it is fixed (cold rows, synthetic
+    draws), else -1 -- and the draft kernel finds the targets, the count and
+    the bonus; sampled requests' decisions are as without it.
     """
     requests, rows = tokens.shape
     temperature, top_p, top_k, seed = parameters
@@ -343,6 +348,8 @@ def verify_acceptance(
         forced = jnp.where(modes == 0, 0, drawn).astype(jnp.int32)
 
     def greedy_decision(_):
+        if draft_decides:
+            return jnp.stack((forced, jnp.full_like(forced, -1)), axis=1)
         kernels = _decision_kernels(local_logits, rows)
         if kernels is not None:
             return kernels.greedy_decisions(local_logits, tokens, forced)
