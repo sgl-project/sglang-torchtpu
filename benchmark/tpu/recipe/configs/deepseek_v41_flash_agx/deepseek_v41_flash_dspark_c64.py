@@ -17,8 +17,8 @@ Capacity, computed (the boot log and smoke run check it on hardware):
   windows, draft ring and state come out of the same budget, ~320 MiB more per
   rank at 32 requests, so the pool shrinks by a few percent. 32 requests x
   ~140k average context is 4.5M (22%).
-- Compile buckets: tpu_compile_bs [8, 16, 32, 64] covers 32 per rank; no new
-  compile shapes.
+- Compile buckets: tpu_compile_bs [1, 2, 4, 8, 16, 32, 64] (per-c line below)
+  covers 32 per rank; the small buckets are the ones c4/c16/c32 already run.
 - HBM: 14.7 GB was free after precompile at 16 per rank, with the bs 64
   programs compiled. Headroom at 32 per rank is not measured yet.
 """
@@ -26,14 +26,11 @@ Capacity, computed (the boot log and smoke run check it on hardware):
 from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark_agentx import (
     with_max_running_requests,
 )
+from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark_universal import (
+    apply_universal,
+)
 
 CONFIG = with_max_running_requests(256)
-# Pin each rank's scheduler process to its own CPUs (SGLANG_SET_CPU_AFFINITY): the
-# MLP-sync wait across DP ranks halves, per-op costs unchanged. Paired per-request
-# interactivity: c32 +2.9% (j-fff55c92 vs j-b29f6ac4), c64 canonical +2.3%
-# (j-10b94a15-88dd-40a2-af97 vs j-b598a23c-9c0b-4fef-87d2); neutral at c4
-# (j-6643e364-2d36-454b-ae78 vs j-eecd8be6-a630-4b97-879e), so off at c4 (c16: see its recipe).
-CONFIG["runtime_env"]["SGLANG_SET_CPU_AFFINITY"] = "1"
 # 8 decode rounds after each prefill step (the DSpark base runs 4), and at most one
 # new request per prefill step. AgentX canonical c64, same tree and image:
 # pdi 8 + prefill_max_requests 1 (j-7629e917-d728-46f0-b13f) vs pdi 8 alone
@@ -47,17 +44,26 @@ CONFIG["runtime_env"]["SGLANG_SET_CPU_AFFINITY"] = "1"
 # cap 1 (j-625ee78d-2fab-4067-b5f1): paired p90 ratio 1.231 (95% CI
 # 1.224-1.240), tok/s/chip 66,825 -> 60,780; product 1.119
 # (pdi 12: 1.105).
-CONFIG["server_args"]["prefill_decode_interval"] = 16
-CONFIG["server_args"]["prefill_max_requests"] = 1
-# Fused attention output projection (wo_a requantized to per-channel FP8), all
-# layers. AgentX c64 real-draft canonical, only this differs
-# (j-48518c8c-9c54-42dd-b883 vs j-44717140-1cc1-4baf-a65d): paired p90
-# interactivity ratio 1.054 (95% CI 1.043-1.064), tok/s/chip +1.1%, KV +4.4%.
-CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_OPROJ"] = "1"
-# Shifted mHC row floor 1, measured with the indexer publication clamp (not in this
-# tree yet): AgentX c64 (j-0d42aad8 vs j-d7edaa78): p90 1.0015 (n.s.), median +1.5%,
-# TTFT -5%, tok/s +0.5%; product ~1.007, exact.
-CONFIG["runtime_env"]["SGLANG_TPU_DSV41_SHIFTED_MHC_MIN_ROWS"] = "1"
+# Raised to 32: c64 tune same-pod FAST pair j-d10b424e-26f3-4dc9-a1b8 (order b a, fold
+# 71c4fb46d6), only this differs: product x1.098 (tok/s/chip 91,857 -> 88,971, p90
+# interactivity 169.0 -> 191.5), paired p90 interactivity 1.134 [1.128, 1.138], median
+# 1.130; p90 TTFT 3.0 -> 7.8 s (within the <= 10 s preference); 0 serving compiles.
+# Extends/min 158.6 -> 109.2, ranks per prefill pass 2.73 -> 3.74.
+CONFIG["server_args"]["prefill_decode_interval"] = 32
+# TTFT pin (c64 tune SPF arm, tree 1da81788c2): shortest-prefill-first
+# with aging 1.0, up to 4 new requests and 16384-token chunks per prefill step.
+# SPF arm j-b6b6e35a-37c7-430a-89b0 vs the same stack without them (control
+# j-6f1ff1d5-09f6-4694-b738): p90 TTFT 10.7 -> 3.8 s (paired 0.353 [0.329, 0.381]),
+# product 16.19M -> 16.00M (x0.988, a tie within noise) -> TTFT tie-break (3.8 vs
+# 10.7 s; TTFT <= 10 s is a preference, not a gate: decided 2026-11-29). SPF also turns on the SPF-coupled match lines (universal).
+# Final c64 recipe accuracy: GSM8K-1319 0.908 (j-4c4d19bc-a29a-458d-8451; Rust, drafter
+# fused-EP, hold-back, universal set) vs 0.911 with the drafter off (j-11c3309c-f443-4f5c-b73c):
+# paired diff -0.0038 (7 vs 12 discordant, McNemar p=0.359); gate >= 0.90 and >= -0.01 met.
+CONFIG["server_args"]["prefill_max_requests"] = 4
+CONFIG["server_args"]["chunked_prefill_size"] = 16384
+CONFIG["server_args"]["max_prefill_tokens"] = 16384
+CONFIG["server_args"]["shortest_prefill_aging_factor"] = 1.0
+CONFIG["runtime_env"]["SGLANG_PREFILL_SPF"] = "1"
 # libtpu flags (as at c4/c16/c256): XLA sorts on
 # SparseCore, async all-to-all, no deduplicated calls. Replaces the inherited
 # string: the flags are part of the compile-cache key. AgentX c64, only this
@@ -82,7 +88,50 @@ CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] += (
 )
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_DISPATCH"] = "push"
 CONFIG["runtime_env"]["SGLANG_TPU_FUSED_EP_V2_PLAN_KERNEL"] = "0"
-# Extend SWA window plan sized to this rank's request slots instead of the fixed
-# extend batch of 64 (exact; no-op at 64+ slots per rank, so not set at c256+).
-# paired c64 (j-0f04009f / j-d8028ecf): product x1.029, p90 interactivity x1.022 [1.019, 1.025]. GSM8K 0.904 vs 0.903.
-CONFIG["runtime_env"]["SGLANG_TPU_DSV41_SWA_PLAN_TRIM"] = "1"
+# Latency-hiding scheduler, as in the c64 tune measured arms (c256 stack libtpu line).
+CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] += (
+    " --xla_tpu_enable_latency_hiding_scheduler=true"
+)
+
+# Shared env set (deepseek_v41_flash_dspark_universal.py). Pinned to the c64 tune's SPF arm
+# arm j-b6b6e35a-37c7-430a-89b0: the c256-style stack (vs base j-802be728: x1.577 at
+# chunk 8192, j-7e8b5fb2) + the TTFT lines above; plus the universal Rust TreeCore
+# lines (c64 tune pair 4: Rust arm j-491910db-c090-465a-aea0 vs control
+# j-09985a00-4ba1-4127-92da, same tree/image: product x1.072, paired p90 1.044
+# [1.039, 1.049], tok/s +2.6%, RustTpuTreeCore 8/8, 0 fallbacks). Needs the Rust image
+# sha256:b87b62723ca6b9c4c18f8b65f5c9c1990fbcc29ad4c28125447d09d1835a9196 (or a staged
+# .so + /payload override). Shared-set bundle pair (c64 tune j-d57514bb, same pod,
+# FAST): B = A + DP_COUNT_CACHE, ENGRAM_BATCH_INT64, ENGRAM_PACK_THREADS, PUSH_PAD_ROWS,
+# PUSH_SPLIT_EXCHANGE, MHC_SIX_ROWS, QB_ROPE_SMALL_ROWS, SWA_PUBLISH_PLAN,
+# RAGGED_GATHER_REDUCE_TC_MAX_BYTES, SPEC_IDLE_INPUT_CACHE: product x1.002, paired p90
+# 1.000 [0.997, 1.003], median 1.004 [1.002, 1.006], p90 TTFT 0.891 [0.797, 0.978],
+# 0 serving compiles (small-row lines not exercised at c64's bs-8 floor). c64 runs the
+# whole shared set except EAGER_MODE.
+# Decode buckets from 1 (per-c; c4/c16/c32 run the same list): lightly loaded ranks
+# stop padding verify rows up to bs 8. c64 tune same-pod FAST pair j-718b1583-4c28-4154-af63
+# (order b a, tree 854562162e, image b87b6272): product x1.027 (tok/s/chip 90,702 ->
+# 92,013), paired p90 interactivity 1.012 [1.008, 1.016], median 1.020, p90 TTFT 0.877
+# [0.754, 0.994], 0 serving-time compiles; S-step p50 14.97 -> 14.21 ms (0-7 decoding
+# 12.59 -> 11.38 ms). MHC_SIX_ROWS / QB_ROPE_SMALL_ROWS engage only with these buckets.
+# c128/c256 untested (heavier per-rank load).
+CONFIG["server_args"]["tpu_compile_bs"] = [1, 2, 4, 8, 16, 32, 64]
+# Visit-balanced fused-EP expert layout (c128's packaged JSON, gate routing). c64 tune
+# same-pod FAST pair j-0b950a8b-ade0-4c44-9e14 (order b a, tree 89bffd9dc2), only this
+# differs: product x1.017, paired p90 interactivity 1.013 [1.008, 1.018], median 1.013,
+# 0 serving compiles; 40 MoE layers placed on ep ranks 0-7. GSM8K-1319 on it
+# j-617edad3-d5fc-4457-88c8: 0.906 (vs 0.9075, McNemar p 0.905).
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_LAYOUT"] = (
+    "dsv41_flash_dp8_agentx_c128_visit.json"
+)
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_LAYOUT_ROUTING"] = "gate"
+
+apply_universal(
+    CONFIG,
+    name="c64",
+    except_={
+        "SGLANG_TPU_EAGER_MODE": (
+            "unmeasured at c64; host-side mode with compile families, not priced"
+            " (excepted unless someone prices it)"
+        ),
+    },
+)

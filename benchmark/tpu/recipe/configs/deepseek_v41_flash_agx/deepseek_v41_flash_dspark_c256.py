@@ -27,14 +27,11 @@ Capacity, computed (the boot log and smoke run check it on hardware):
 from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark_agentx import (
     with_max_running_requests,
 )
+from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark_universal import (
+    apply_universal,
+)
 
 CONFIG = with_max_running_requests(512)
-# Pin each rank's scheduler process to its own CPUs (SGLANG_SET_CPU_AFFINITY): the
-# MLP-sync wait across DP ranks halves, per-op costs unchanged. Paired per-request
-# interactivity: c32 +2.9% (j-fff55c92 vs j-b29f6ac4), c64 canonical +2.3%
-# (j-10b94a15-88dd-40a2-af97 vs j-b598a23c-9c0b-4fef-87d2); neutral at c4
-# (j-6643e364-2d36-454b-ae78 vs j-eecd8be6-a630-4b97-879e), so off at c4 (c16: see its recipe).
-CONFIG["runtime_env"]["SGLANG_SET_CPU_AFFINITY"] = "1"
 # Poll the tokenizer for new requests every 8 scheduler steps instead of every
 # step: fewer host-side receives in the decode loop. AgentX canonical c256, only
 # this differs from the fused candidate (j-b01658da-4e8e-46d2-9f49 vs
@@ -116,14 +113,6 @@ CONFIG["runtime_env"]["SGLANG_PREFILL_SPF"] = "1"
 # interactivity 1.015 (95% CI 1.012-1.018), median 0.994; product 1.17. Worst TTFT
 # 33.4 -> 5.4 min, >=32K-uncached p99 21.1 -> 3.3 min; <20K TTFT p50 3.2 -> 6.3 s.
 CONFIG["server_args"]["shortest_prefill_aging_factor"] = 1.0
-# Fused attention output projection (wo_a requantized to per-channel FP8), all
-# layers. AgentX c256 real-draft, only this differs (j-5fa78565-fffd-4f9f-99ed vs
-# j-9bcca990-173d-45cb-9ae1): paired p90 interactivity ratio 1.022 (95% CI
-# 1.012-1.033), tok/s/chip flat (-0.3%), KV +4.6%; product 1.019.
-CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_OPROJ"] = "1"
-# Host Engram pack on 4 threads: AgentX c256 paired vs the sweep c256
-# point: p90 interactivity 1.015 (significant), tok/s/chip +2.6%; product 1.042.
-CONFIG["runtime_env"]["SGLANG_TPU_DSV41_ENGRAM_PACK_THREADS"] = "4"
 
 # Fused EP push dispatch (K512 push build, K512 dispatch_ahead 25)
 # with the all-gather plan kernel off and push's in-kernel remote DMAs allowed.
@@ -136,3 +125,49 @@ CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] += (
 )
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_DISPATCH"] = "push"
 CONFIG["runtime_env"]["SGLANG_TPU_FUSED_EP_V2_PLAN_KERNEL"] = "0"
+# Round 4 scheduling line (AgentX single arm c256
+# j-347d0bad: 142,473 tok/s/chip, p90 129.0, product ~1.06 vs v3, cross-run).
+# - 18 verify rounds per prefill step instead of 17 (scheduling)
+CONFIG["server_args"]["prefill_decode_interval"] = 17
+
+# Round 7 host cuts (per-c, not universal; see the universal file): scheduler
+# ingress under DP attention as a control-broadcast handshake through shared memory
+# + one-poll idle drain check; direct_compile launches through torch_tpu's pre-bound
+# runner (same executable and outputs; TPU bitwise parity j-0349340e).
+CONFIG["runtime_env"]["SGLANG_TPU_INGRESS_SHM"] = "1"
+CONFIG["runtime_env"]["SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER"] = "1"
+# Visit-balanced fused-EP expert layout (c128's packaged JSON, gate routing). Same-pod
+# FAST pair j-bf4e37b7-3a04-49c7-91e5 (order b a, tree 89bffd9dc2), only this differs:
+# product x1.121 (tok/s/chip 171,533 -> 177,800), paired p90 interactivity 1.078
+# [1.062, 1.088], p90 TTFT 0.897 [0.877, 0.922]; 40 MoE layers placed on ep ranks 0-7.
+# Numerics path covered by c128's GSM8K (same file + routing); c64 GSM8K 0.906 on it.
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_LAYOUT"] = (
+    "dsv41_flash_dp8_agentx_c128_visit.json"
+)
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_LAYOUT_ROUTING"] = "gate"
+
+# Shared env set (deepseek_v41_flash_dspark_universal.py), minus what c256 does not run.
+# Shared-set pair j-5d9b65d0-de50-4efd-a1b9 (same pod, FAST, tree 787fac4386): B = A +
+# DP_COUNT_CACHE, SPEC_IDLE_INPUT_CACHE, ENGRAM_BATCH_INT64, PUSH_PAD_ROWS,
+# PUSH_SPLIT_EXCHANGE, MHC_SIX_ROWS, QB_ROPE_SMALL_ROWS, SHIFTED_MHC_MIN_ROWS,
+# SWA_PUBLISH_PLAN: paired p90 1.021 [1.013, 1.027], median 1.014 [1.013, 1.016], median
+# TPOT -1.7%. Caveat: FAST total tok/s/chip -5.7% (171,709 -> 161,906) from window
+# composition (cached prompt tokens -3.0%); server prefill_compute tok/s +0.4%, decode
+# tokens -2.6% tracking completions (7102 -> 6854). Re-check: the v9 sweep's canonical
+# c256 point vs the v8 c256 point (194,024) after the other folds.
+apply_universal(
+    CONFIG,
+    name="c256",
+    except_={
+        "SGLANG_TPU_DSV41_SWA_PLAN_TRIM": (
+            "no-op at >=64 slots/rank (exact); kept off as recorded"
+        ),
+        "SGLANG_TPU_EAGER_MODE": (
+            "c256 audit j-292202fb-db80-46b6-8c86 (same-pod FAST): product x0.911, paired p90"
+            " 0.933 [0.920, 0.946]; 429 post-warmup compiles vs 17 (index_copy / index /"
+            " execute_as_strided). Re-audit only after an op-level precompile AND a"
+            " fix for the FutureMap relay index_copy / index families (376 of the 429; host"
+            " padding to buckets)"
+        ),
+    },
+)

@@ -14,14 +14,11 @@ from copy import deepcopy
 from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark_agentx import (
     CONFIG as _AGENTX,
 )
+from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark_universal import (
+    apply_universal,
+)
 
 CONFIG = deepcopy(_AGENTX)
-# Pin each rank's scheduler process to its own CPUs (SGLANG_SET_CPU_AFFINITY): the
-# MLP-sync wait across DP ranks halves, per-op costs unchanged. Paired per-request
-# interactivity: c32 +2.9% (j-fff55c92 vs j-b29f6ac4), c64 canonical +2.3%
-# (j-10b94a15-88dd-40a2-af97 vs j-b598a23c-9c0b-4fef-87d2); neutral at c4
-# (j-6643e364-2d36-454b-ae78 vs j-eecd8be6-a630-4b97-879e), so off at c4 (c16: see its recipe).
-CONFIG["runtime_env"]["SGLANG_SET_CPU_AFFINITY"] = "1"
 # 16 decode rounds after each prefill step (the DSpark base runs 4): the slowest
 # users' decode is interrupted less often. AgentX c32 FAST, same tree and image,
 # only this differs (j-015ef2f5-8ed0-450d-b4e8 vs j-f301a224-21e0-4757-931f):
@@ -47,13 +44,6 @@ CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_LAYOUT"] = (
     "dsv41_flash_dp8_agentx_c32_visit.json"
 )
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_LAYOUT_ROUTING"] = "gate"
-# Shifted mHC row floor 1: verify seams below 96 rows take the shifted kernel
-# (same basis as c4/c64; exact).
-CONFIG["runtime_env"]["SGLANG_TPU_DSV41_SHIFTED_MHC_MIN_ROWS"] = "1"
-# SWA publish plan: plan a forward's write records once, pack each layer against it
-# (equivalence 16/16). AgentX c32 same-cluster pair: p90 1.0125, median 1.007;
-# product 1.016.
-CONFIG["runtime_env"]["SGLANG_TPU_DSV41_SWA_PUBLISH_PLAN"] = "1"
 # libtpu flags (as at c4/c16/c64/c256): XLA sorts on
 # SparseCore, async all-to-all, no deduplicated calls. Replaces the inherited
 # string: the flags are part of the compile-cache key. AgentX c32,
@@ -79,12 +69,39 @@ CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] += (
 )
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_DISPATCH"] = "push"
 CONFIG["runtime_env"]["SGLANG_TPU_FUSED_EP_V2_PLAN_KERNEL"] = "0"
-# Extend SWA window plan sized to this rank's request slots instead of the fixed
-# extend batch of 64 (exact; no-op at 64+ slots per rank, so not set at c256+).
-# adopted on the mechanism (exact; extends plan fewer padded window rows). GSM8K 0.904 vs 0.903.
-CONFIG["runtime_env"]["SGLANG_TPU_DSV41_SWA_PLAN_TRIM"] = "1"
-# Fused attention output projection (FP8 wo_a + wo_b, one Pallas kernel), by mechanism:
-# it removes the BF16 wo_a stream (~0.4 ms per cycle), measured on at c4 (device
-# 42.4 -> 24.7 us per layer, paired median interactivity 1.023) and c64-c256. The
-# next full sweep re-measures c32.
-CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_OPROJ"] = "1"
+
+# Integrated-stack tune for c32 (c32 tune): stack cf7a56d45b + prefill_decode_interval 28
+# (6c619d153d). Measured arm j-8c58e85e-6bc7-40c1-8a93: 13.16M product, p90 interactivity 235.4,
+# 55,916 tok/s/chip, p90 TTFT 7.0 s (base j-845d6524 7.37M; stack j-04c27538 12.66M).
+# GSM8K-1319 0.912 (j-3b522b46, on pdi32; pdi changes scheduling only).
+# Values are PINNED to the measured arm's resolved config (no live import of the c4 recipe), so
+# later c4 recipe lines (e.g. v7 SGLANG_TPU_INGRESS_SHM / DIRECT_COMPILE_USE_FAST_RUNNER, untested at
+# c32) do NOT reach c32.
+CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] = (
+    "--xla_tpu_offload_gather_to_sparsecore=false"
+    " --xla_tpu_dvfs_p_state=7"
+    " --xla_tpu_enable_offloading_sort_to_sparsecore=true"
+    " --xla_tpu_enable_async_all_to_all=true"
+    " --xla_tpu_enable_deduplicated_calls=false"
+    " --xla_mosaic_unsafe_allow_multicore_remote_dma=true"
+    " --xla_tpu_enable_latency_hiding_scheduler=true"
+)
+CONFIG["runtime_env"]["SGLANG_TPU_SHARED_COMPILE_COST_PROFILE"] = (
+    "dsv41_flash_agentx_c4.json"
+)
+CONFIG["server_args"]["tpu_compile_bs"] = [1, 2, 4, 8, 16, 32, 64]
+CONFIG["server_args"]["prefill_decode_interval"] = 28
+
+# Shared env set (deepseek_v41_flash_dspark_universal.py): the c32 tune measured arm
+# ran all of it except the keys below; the Rust TreeCore lines are measured at c32
+# (same-pod pair j-0129ab08-2a3a-45c8-84f6: x1.068).
+# The shared set includes the Rust TreeCore with REQUIRED=1 and the extension path in
+# the TPU image sha256:b87b62723ca6b9c4c18f8b65f5c9c1990fbcc29ad4c28125447d09d1835a9196
+# (or later): on an older image this recipe fails at startup unless the .so is staged
+# in the payload and _EXTENSION overridden to /payload/<file>.
+# c32 runs the whole shared set: shared-set pair j-c50f4dd4 (c32 tune, same pod, FAST):
+# B = A + ENGRAM_PACK_THREADS, FUSED_ID_CLAMP, FUSED_DP_COUNTS,
+# RAGGED_GATHER_REDUCE_TC_MAX_BYTES: product 1.022, paired p90 1.008 [1.003, 1.017], median
+# 1.005 [0.997, 1.010]; all 4 inert at c32 (FUSED_ID_CLAMP / FUSED_DP_COUNTS used=False
+# why=no_defer, PACK_THREADS on the DEVICE_HISTORY path, RAGGED_TC not hit); 0 serving compiles.
+apply_universal(CONFIG, name="c32")

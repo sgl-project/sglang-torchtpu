@@ -38,6 +38,9 @@ from copy import deepcopy
 from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark_agentx import (
     CONFIG as _AGENTX,
 )
+from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark_universal import (
+    apply_universal,
+)
 
 CONFIG = deepcopy(_AGENTX)
 CONFIG["runtime_env"]["SGLANG_TPU_SHARED_COMPILE_COST_PROFILE"] = (
@@ -45,40 +48,17 @@ CONFIG["runtime_env"]["SGLANG_TPU_SHARED_COMPILE_COST_PROFILE"] = (
 )
 CONFIG["server_args"].update(
     {
-        "prefill_decode_interval_min_bs": 8,
+        # prefill_decode_interval off. The inherited pdi 4 with min_bs 8 never
+        # engaged at c4: _should_defer_prefill resets the countdown whenever this
+        # rank's running batch is below min_bs, and a c4 rank never holds 8
+        # running requests. Same
+        # scheduler decisions as before; a c4 pdi retune is pending.
+        "prefill_decode_interval": 0,
         "tpu_compile_bs": [1, 2, 4, 8, 16, 32, 64],
         "chunked_prefill_size": 16384,
         "max_prefill_tokens": 16384,
     }
 )
-# fused_moe_v2 plan kernel for the EP dispatch plan: engages at t_local <= 42
-# (c4 verify buckets: 6/12/24), self-gates above. AgentX c4, only this differs
-# (j-9ebcf26c-8e0b-407e-ae77 vs j-624728b3-4914-4b44-b24d): median per-request
-# interactivity ratio 1.0145 (95% CI 1.0107-1.0178), p90 1.012 (n.s.), median
-# TTFT 0.977. Superseded at c4 by push dispatch (below), which turns it off.
-# Host Engram batch read with int64 indices: numerics-exact (16/16). AgentX c4,
-# only this differs (j-402c28f8 vs j-20dcea16): p90 interactivity ratio 1.020,
-# median 1.012 (95% CI 1.008-1.017), tok/s/chip +0.2%; product 1.022.
-CONFIG["runtime_env"]["SGLANG_TPU_DSV41_ENGRAM_BATCH_INT64"] = "1"
-# Eager-mode defer-and-fuse for the host-side eager ops. AgentX c4: product
-# p90 interactivity x tok/s 1.057; GSM8K 0.905 vs 0.907 (flips 36/34, p=0.905), accept 3.56.
-CONFIG["runtime_env"]["SGLANG_TPU_EAGER_MODE"] = "DEFER_AND_FUSE"
-# Shifted mHC row floor at 1. Measured together with the indexer publication
-# live-length clamp (not in this tree yet): AgentX c4 product 1.093; GSM8K 0.917
-# (flips 40/27, p=0.14), accept 3.48.
-CONFIG["runtime_env"]["SGLANG_TPU_DSV41_SHIFTED_MHC_MIN_ROWS"] = "1"
-# DP lockstep host overhead: DP sync rows through shared
-# memory instead of gloo, an idle DP rank's spec inputs and attention metadata reused per
-# shape, DP token counts kept on device. Decode step wall 15.28 -> 14.34 ms, DP gather
-# wait 1.57 -> 0.56 ms (span diag). AgentX c4, only this differs, two pairs: paired
-# median interactivity 1.046 (95% CI 1.039-1.053) and 1.008 (1.002-1.011), p90 1.010 and
-# 1.014 (n.s.) (j-115506ff-d740-4c11-abfb vs j-3cf9d790-7db7-4ccd-82cd;
-# j-27880e24-e456-42fc-a85b vs j-5c1cdf9e-08e7-45c9-9ebf). GSM8K 0.906 (j-45978f7e).
-# Gated to c4 by the small->large rule (adopt gated where it helps in any regime):
-# c16 product 0.990 (j-0b7878ea-05b5-430a-8a29 vs j-b47e7127-a384-4059-b636), off there.
-CONFIG["runtime_env"]["SGLANG_TPU_DP_SYNC_SHM"] = "1"
-CONFIG["runtime_env"]["SGLANG_TPU_SPEC_IDLE_INPUT_CACHE"] = "1"
-CONFIG["runtime_env"]["SGLANG_TPU_DP_COUNT_CACHE"] = "1"
 # libtpu flags: XLA sorts on SparseCore (the indexer's
 # candidate sorts run async beside TensorCore work), async all-to-all, and no
 # deduplicated calls (no per-layer code reloads). Replaces the inherited string:
@@ -94,6 +74,11 @@ CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] = (
     # Push dispatch's in-kernel remote DMAs (below).
     " --xla_mosaic_unsafe_allow_multicore_remote_dma=true"
 )
+# fused_moe_v2 plan kernel for the EP dispatch plan: engages at t_local <= 42
+# (c4 verify buckets: 6/12/24), self-gates above. AgentX c4, only this differs
+# (j-9ebcf26c-8e0b-407e-ae77 vs j-624728b3-4914-4b44-b24d): median per-request
+# interactivity ratio 1.0145 (95% CI 1.0107-1.0178), p90 1.012 (n.s.), median
+# TTFT 0.977. Superseded at c4 by push dispatch (below), which turns it off.
 # Fused EP push dispatch (K512 push build: decode combine,
 # pair kernels, one-hot scale slab; K512 dispatch_ahead 25) with the all-gather
 # plan kernel off, as measured. AgentX c4, only this differs (same tree,
@@ -104,16 +89,29 @@ CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] = (
 # SparseCore halt.
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_DISPATCH"] = "push"
 CONFIG["runtime_env"]["SGLANG_TPU_FUSED_EP_V2_PLAN_KERNEL"] = "0"
-# Extend SWA window plan sized to this rank's request slots instead of the fixed
-# extend batch of 64 (exact; no-op at 64+ slots per rank, so not set at c256+).
-# paired c4 (j-13a56955 / j-7d1cea83): product x0.997 (flat), median TTFT -2.9%. GSM8K 0.904 vs 0.903.
-CONFIG["runtime_env"]["SGLANG_TPU_DSV41_SWA_PLAN_TRIM"] = "1"
-# Fused attention output projection (FP8 wo_a + wo_b in one Pallas kernel; BF16 wo_a
-# released). AgentX c4 real-draft canonical, only this differs (same tree 8521a53e08
-# + the host-copy wo_b scale fix, j-549beab4-4ff0-4e16-b660 vs j-73bf53ac-44d7-436e-96c1):
-# paired median interactivity 1.023 (95% CI 1.017-1.031), p90 1.062 (0.990-1.114, n.s.),
-# median TTFT 0.959 (0.946-0.969). tok/s/chip -6.7% is the client's replay schedule
-# (one 300 s idle cap, 26 of 28 missing requests in one trace; matched requests all
-# faster), within c4 run-to-run noise. Device: o-proj 42.4 -> 24.7 us
-# per layer per verify (XProf j-cf23a401-c328-475d-ac85, ~1.03x the HBM floor).
-CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_OPROJ"] = "1"
+# libtpu latency-hiding scheduler (round 6; c256 already has it);
+# changes compile caches.
+CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] += (
+    " --xla_tpu_enable_latency_hiding_scheduler=true"
+)
+
+# Round 7 host cuts (per-c, not universal; see the universal file): scheduler
+# ingress under DP attention as a control-broadcast handshake through shared memory
+# + one-poll idle drain check; direct_compile launches through torch_tpu's pre-bound
+# runner (same executable and outputs; TPU bitwise parity j-0349340e).
+CONFIG["runtime_env"]["SGLANG_TPU_INGRESS_SHM"] = "1"
+CONFIG["runtime_env"]["SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER"] = "1"
+
+# Shared env set (deepseek_v41_flash_dspark_universal.py), minus what c4 does not run.
+# The shared set includes the Rust TreeCore with REQUIRED=1 and the extension path in
+# the TPU image sha256:b87b62723ca6b9c4c18f8b65f5c9c1990fbcc29ad4c28125447d09d1835a9196
+# (or later): on an older image this recipe fails at startup unless the .so is staged
+# in the payload and _EXTENSION overridden to /payload/<file>.
+# c4 runs the whole shared set (shared-set pair j-acc2df73-78a8-48e5-8a09, same pod,
+# canonical: B = A + ENGRAM_PACK_THREADS, FUSED_ID_CLAMP, FUSED_DP_COUNTS,
+# PUBLISH_CLAMP_PREFILL, SWA_PUBLISH_PLAN, RAGGED_GATHER_REDUCE_TC_MAX_BYTES: paired p90
+# 1.021 [0.987, 1.057] n.s., median 1.005 [1.001, 1.010], ITL -0.008 ms/tok, busy-rank
+# host cycle 10.01 -> 9.96 ms). Caveat: unpaired tok/s 8,513 -> 8,190 (-3.8%) follows the
+# completed-request count in the replay window (651 -> 629, -3.4%), not per-request speed;
+# re-check if the next canonical c4 point shows tok/s down > 3% vs that arm A.
+apply_universal(CONFIG, name="c4")
