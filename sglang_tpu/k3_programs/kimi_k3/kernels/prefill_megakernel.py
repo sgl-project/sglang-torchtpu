@@ -1170,6 +1170,24 @@ def _ring_enter(tables, rank):
         pl.semaphore_wait(ready, len(peers))
 
 
+def _scoped(name):
+    """Run the decorated function in an XProf named scope when
+    KernelConfig.phase_scopes is on (diagnostics), else as it is."""
+
+    def wrap(fn):
+        if not _config().phase_scopes:
+            return fn
+
+        @functools.wraps(fn)
+        def run(*args, **kwargs):
+            with jax.named_scope(name):
+                return fn(*args, **kwargs)
+
+        return run
+
+    return wrap
+
+
 def _all_gather_kernel(
     tables,
     x,
@@ -3945,7 +3963,7 @@ def kda_prefill_tiled_body(
             if block_tiles > 1:
                 store_tile(t - 1, 1 - buf).wait()
 
-    pl.loop(first_tile, end_tile)(tile_body)
+    pl.loop(first_tile, end_tile)(_scoped("kda_tile")(tile_body))
     if finish_unused is not None:
         when(last)(finish_unused)
         return  # each sequence's state was stored after its last tile
@@ -6454,6 +6472,7 @@ def _kda_layer_body(
     pl.when(step == 0)(lambda: _ring_enter(tables_ref, jax.lax.axis_index("k3_sp")))
 
     @pl.when(step < blocks)  # only block 0's mixture delays the first ring
+    @_scoped("kda_normalize")
     def normalize():
         rows = pl.ds(step * stripe, stripe)
         mixture_norm_tiled_body(
@@ -6470,6 +6489,7 @@ def _kda_layer_body(
         )
 
     @pl.when(phase < blocks)
+    @_scoped("kda_gather")
     def gather():
         _half_gather_step(
             tables_ref,
@@ -6481,6 +6501,7 @@ def _kda_layer_body(
         )
 
     @pl.when(phase >= 2)
+    @_scoped("kda_reduce")
     def reduce():
         _half_reduce_step(
             tables_ref,
