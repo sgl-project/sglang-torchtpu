@@ -137,9 +137,12 @@ class TestCarry(StageTimerCase):
         try:
             with _clock():
                 hooks.stamp_rendered("result")
-                hooks.stamp_sent(obj)
+                self.assertIs(hooks.attach_stamps(obj, "manager"), obj)
         finally:
             stage_timer._CURRENT.reset(token)
+        # The send comes later, outside the handler's context.
+        with mock.patch.object(stage_timer, "now", return_value=1001):
+            hooks.stamp_sent(time_stats)
         carried = getattr(self._round_trip(time_stats), stage_timer.CARRY_ATTR)
         self.assertEqual(
             carried, {"http_body": 1, "parsed": 2, "rendered": 1000, "sent": 1001}
@@ -150,8 +153,9 @@ class TestCarry(StageTimerCase):
 
     def test_outside_an_http_request_nothing_is_attached(self):
         time_stats = self._stats()
-        hooks.stamp_sent(SimpleNamespace(time_stats=time_stats))
-        hooks.stamp_sent(SimpleNamespace(time_stats=None))
+        hooks.attach_stamps(SimpleNamespace(time_stats=time_stats))
+        hooks.attach_stamps(SimpleNamespace(time_stats=None))
+        hooks.stamp_sent(time_stats)
         self.assertFalse(hasattr(time_stats, stage_timer.CARRY_ATTR))
 
 
@@ -186,7 +190,7 @@ class TestSchedulerStages(StageTimerCase):
         self.assertEqual(hooks.hook_specs(), [])
         stage_timer.set_enabled(True)
         targets = [target for target, _, _ in hooks.hook_specs()]
-        self.assertEqual(len(targets), 11)
+        self.assertEqual(len(targets), 12)
         self.assertIn(
             "sglang.srt.managers.schedule_batch.ScheduleBatch.prepare_for_extend",
             targets,

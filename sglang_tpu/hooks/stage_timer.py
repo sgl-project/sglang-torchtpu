@@ -8,10 +8,11 @@ Why: a request's time from its HTTP body to its first prefill window grows
 How: only with SGLANG_TPU_STAGE_TIMER set (otherwise none of these hooks is
      registered). BEFORE http_server.launch_server adds an ASGI middleware
      (the body's last chunk); BEFORE OpenAIServingChat.handle_request and
-     AFTER ._process_messages stamp the HTTP request; BEFORE
-     TokenizedGenerateReqInput.wrap_pickle_fields stamps the send and hangs
-     the stamps on its time_stats, whose pickled state (AROUND
-     ReqTimeStatsBase.__getstate__ / __setstate__) carries them; BEFORE
+     AFTER ._process_messages stamp the HTTP request; AFTER
+     TokenizerManager._create_tokenized_object hangs the stamps on the
+     request's time_stats, BEFORE its set_api_server_dispatch_time stamps the
+     send, and its pickled state (AROUND ReqTimeStatsBase.__getstate__ /
+     __setstate__) carries them to the scheduler; BEFORE
      Scheduler.handle_generate_request, AFTER Req.__init__,
      Req.init_next_round_input, ScheduleBatch.init_new and
      ScheduleBatch.prepare_for_extend stamp the scheduler stages. The K3
@@ -54,17 +55,26 @@ def stamp_rendered(result: Any, *args, **kwargs) -> Any:
     return result
 
 
-def stamp_sent(obj: Any, *args, **kwargs) -> None:
-    """BEFORE TokenizedGenerateReqInput.wrap_pickle_fields."""
+def attach_stamps(tokenized: Any, *args, **kwargs) -> Any:
+    """AFTER TokenizerManager._create_tokenized_object: the HTTP request's
+    stamps on the request's time_stats (the same dict: later stamps land on
+    it too)."""
     found = stage_timer.current()
-    time_stats = getattr(obj, "time_stats", None)
-    if found is None or time_stats is None:
-        return None
-    found.setdefault("sent", stage_timer.now())
-    try:
-        setattr(time_stats, stage_timer.CARRY_ATTR, dict(found))
-    except (AttributeError, TypeError):
-        pass
+    time_stats = getattr(tokenized, "time_stats", None)
+    if found is not None and time_stats is not None:
+        try:
+            setattr(time_stats, stage_timer.CARRY_ATTR, found)
+        except (AttributeError, TypeError):
+            pass
+    return tokenized
+
+
+def stamp_sent(time_stats: Any, *args, **kwargs) -> None:
+    """BEFORE APIServerReqTimeStats.set_api_server_dispatch_time (the request
+    is about to be pickled for the scheduler)."""
+    found = getattr(time_stats, stage_timer.CARRY_ATTR, None)
+    if found is not None:
+        found.setdefault("sent", stage_timer.now())
     return None
 
 
@@ -140,7 +150,13 @@ def hook_specs() -> list[tuple]:
         (f"{chat}.handle_request", stamp_parsed, HookType.BEFORE),
         (f"{chat}._process_messages", stamp_rendered, HookType.AFTER),
         (
-            "sglang.srt.managers.io_struct.TokenizedGenerateReqInput.wrap_pickle_fields",
+            "sglang.srt.managers.tokenizer_manager.TokenizerManager._create_tokenized_object",
+            attach_stamps,
+            HookType.AFTER,
+        ),
+        (
+            "sglang.srt.observability.req_time_stats.APIServerReqTimeStats"
+            ".set_api_server_dispatch_time",
             stamp_sent,
             HookType.BEFORE,
         ),

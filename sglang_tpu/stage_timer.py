@@ -10,7 +10,7 @@ prefill program dispatches the request's first window, then forgets it.
 
 Stages, in order: ``http_body`` (the last body chunk arrived), ``parsed``
 (the endpoint has the validated request), ``rendered`` (chat rendered and
-tokenized), ``sent`` (pickled for the scheduler), ``sched_recv``,
+tokenized), ``sent`` (dispatched to the scheduler), ``sched_recv``,
 ``prefix_match``, ``admitted`` (into a prefill batch), ``r2t`` (the batch's
 req_to_token rows written), ``page_starts`` (the K3 worker read them),
 ``dispatch`` (the first window queued on the device).
