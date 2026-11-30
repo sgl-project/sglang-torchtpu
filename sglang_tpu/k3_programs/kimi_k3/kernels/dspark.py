@@ -93,6 +93,21 @@ class DraftConfig:
     # whose draft (the token after the verify's last row) no verify takes;
     # its output lane keeps the vector's -1.
     markov_trim: bool = False
+    # KernelConfig.ring_draft_epilogue_kernel: the single op's kernel reads
+    # the ring without writing it back and returns its new context rows, which
+    # single_epilogue commits (read by DsparkDraft.single_parts).
+    epilogue_kernel: bool = False
+    # KernelConfig.ring_draft_decides (with epilogue_kernel): the single op's
+    # kernel matches the verify's draft tokens (the ids) against its targets,
+    # its count and bonus the greedy decisions the verify commits.
+    decides: bool = False
+    # KernelConfig.ring_draft_anchor_late_wait: an anchor row's owner waits
+    # for its 31 sends at the kernel's end, not in the prologue.
+    anchor_late_wait: bool = False
+    # KernelConfig.ring_draft_local_anchor (the single op, with the decoder's
+    # replicated embedding): every rank reads the anchor rows from the
+    # ``embed_full`` table operand, no owner broadcast.
+    local_anchor: bool = False
 
     @property
     def q_width(self) -> int:
@@ -1356,6 +1371,9 @@ def _make_body(
     stop_after: str = "full",
     host_bf16: bool = True,
     requests: int = 1,
+    epilogue: bool = False,
+    decides: bool = False,
+    local_anchor: bool = False,
 ):
     """``stop_after`` (profiling): end the kernel after a phase (``STOP_POINTS``);
     outputs are incomplete, timing only. ``host_bf16`` sends the cross-host
@@ -1392,14 +1410,36 @@ def _make_body(
     SEM_FC, SEM_W2T, SEM_OWN = 1, 8, 9
     SEM_RING = 10 + 6 * R
 
-    def body(scalars, aux_hbm, positions_hbm, logits_hbm, previous_hbm, *refs):
+    def body(*args):
+        if epilogue:
+            # single_epilogue commits the ring: the ids and decisions arrive
+            # as scalar operands, the new context rows leave in rows_out.
+            ids_s, decisions_s, aux_hbm, positions_hbm, logits_hbm, previous_hbm = args[
+                :6
+            ]
+            refs = args[6:]
+        else:
+            scalars, aux_hbm, positions_hbm, logits_hbm, previous_hbm = args[:5]
+            refs = args[5:]
         weights = dict(zip(WEIGHT_NAMES, refs[: len(WEIGHT_NAMES)], strict=True))
+        if local_anchor:  # the replicated [V, hidden] table, after the weights
+            embed_full = refs[len(WEIGHT_NAMES)]
+            refs = refs[: len(WEIGHT_NAMES)] + refs[len(WEIGHT_NAMES) + 1 :]
         cache_in = refs[len(WEIGHT_NAMES)]
-        tokens_out, positions_out, cache_out = refs[
-            len(WEIGHT_NAMES) + 1 : len(WEIGHT_NAMES) + 4
-        ]
-        scratch = refs[len(WEIGHT_NAMES) + 4 :]
+        if epilogue:
+            tokens_out, rows_out = refs[len(WEIGHT_NAMES) + 1 : len(WEIGHT_NAMES) + 3]
+            positions_out = cache_out = None
+            scratch = refs[len(WEIGHT_NAMES) + 3 :]
+        else:
+            tokens_out, positions_out, cache_out = refs[
+                len(WEIGHT_NAMES) + 1 : len(WEIGHT_NAMES) + 4
+            ]
+            scratch = refs[len(WEIGHT_NAMES) + 4 :]
         small = dict(zip(SMALL_NAMES, scratch[: len(SMALL_NAMES)], strict=True))
+        named = scratch[len(SMALL_NAMES) :]
+        rows_stage = None
+        if epilogue:  # each layer's new context rows [layers, T, 128]
+            *named, rows_stage = named
         (
             a_buf,
             q_buf,
@@ -1430,21 +1470,26 @@ def _make_body(
             small_sems,
             sends,
             recvs,
-        ) = scratch[len(SMALL_NAMES) :]
+        ) = named
 
         rank = jax.lax.axis_index("tp")
         lane = rank % 8
         host = rank // 8
         # The scalars operand is SMEM-prefetched: only element loads.
-        new_position = jnp.stack(
-            [scalars[j] for j in range(R)]
-        )  # [R]: the verify step's first row
-        forced_count = jnp.stack(
-            [scalars[R + j] for j in range(R)]
-        )  # [R]: >= 0 fixes the accepted count (prefill); else from the matches
-        forced_anchor = jnp.stack(
-            [scalars[2 * R + j] for j in range(R)]
-        )  # [R]: >= 0 fixes the bonus token (sampled by the caller); else the target at ``count``
+        if epilogue:  # one request: the ids' base position, the decisions
+            new_position = jnp.stack([ids_s[ROWS]])
+            forced_count = jnp.stack([decisions_s[0]])
+            forced_anchor = jnp.stack([decisions_s[1]])
+        else:
+            new_position = jnp.stack(
+                [scalars[j] for j in range(R)]
+            )  # [R]: the verify step's first row
+            forced_count = jnp.stack(
+                [scalars[R + j] for j in range(R)]
+            )  # [R]: >= 0 fixes the accepted count (prefill); else from the matches
+            forced_anchor = jnp.stack(
+                [scalars[2 * R + j] for j in range(R)]
+            )  # [R]: >= 0 fixes the bonus token (sampled by the caller); else the target at ``count``
 
         def norm_row(name, layer):
             """A layer's ln1 / ln2 / qnorm / kvnorm row ``[1, width]`` (stored
@@ -1624,6 +1669,8 @@ def _make_body(
                 if ring["out"][b] is not None:
                     ring["out"][b].wait()
                     ring["out"][b] = None
+            if epilogue:  # the ring is an input only (single_epilogue commits)
+                return
             for v in range(ring["done"], layers * R):
                 b = v % 2
                 item = copy(cache_in.at[v % R, v // R], ring_vmem.at[b], SEM_RING + b)
@@ -1734,6 +1781,12 @@ def _make_body(
             axis=2,
             keepdims=True,
         )  # [R, 8, 1]: proposal k was verify row k + 1
+        if decides:
+            # KernelConfig.ring_draft_decides: the verify's own draft tokens
+            # (ids rows 1 ..), as sampling.verify_acceptance matches them.
+            proposals = jnp.zeros((R, rows, 1), jnp.int32)
+            for k in range(rows - 1):
+                proposals = jnp.where(row_iota_col == k, ids_s[k + 1], proposals)
         drafts_count = block - 1
         # matches[j, k] = proposals[j, k] == targets[j, k] for k < drafts_count
         match_rows = (row_iota_col < drafts_count) & (
@@ -1861,6 +1914,16 @@ def _make_body(
         owner = anchor_token // vocab  # [R]
 
         for j in range(R):
+            if local_anchor:
+                # DraftConfig.local_anchor: the row from the replicated table,
+                # the owner's block of the same 16 rows and the same packing.
+                embed_start = pl.multiple_of((anchor_token[j] // 16) * 16, 16)
+                item = copy(embed_full.at[pl.ds(embed_start, 16)], embed_blk, 10 + j)
+                item.start()
+                item.wait()
+                row = _select_rows(_f32(embed_blk[...]), anchor_token[j] % 16, 1)
+                bcast_buf[j] = pack(_bf16(row))
+                continue
 
             @pl.when(rank == owner[j])
             def send_anchor_row(j=j):
@@ -1881,10 +1944,31 @@ def _make_body(
                 ]
                 for item in copies:
                     item.start()
-                for item in copies:
-                    item.wait_send()
+                if not c.anchor_late_wait:
+                    for item in copies:
+                        item.wait_send()
+
+        def drain_anchor_sends():
+            """DraftConfig.anchor_late_wait: the owners' sends of their anchor
+            rows, left in flight by the prologue, waited at the end (bcast_buf
+            is not written again)."""
+            if not c.anchor_late_wait or local_anchor:
+                return
+            for j in range(R):
+
+                @pl.when(rank == owner[j])
+                def drain_anchor_row(j=j):
+                    for offset in range(1, 32):
+                        remote(
+                            bcast_buf.at[j],
+                            bcast_buf.at[j],
+                            SEM_BCAST + j,
+                            rank ^ offset,
+                        ).wait_send()
 
         def receive_anchor_rows():
+            if local_anchor:  # (each rank read its own)
+                return
             for j in range(R):
 
                 @pl.when(rank != owner[j])
@@ -1904,9 +1988,9 @@ def _make_body(
                 item.wait()
             copies = [
                 tpu.make_async_copy(tokens_v, tokens_out, small_sems.at[0]),
-                tpu.make_async_copy(
-                    small["positions"], positions_out, small_sems.at[1]
-                ),
+                tpu.make_async_copy(small["positions"], positions_out, small_sems.at[1])
+                if not epilogue
+                else tpu.make_async_copy(rows_stage, rows_out, small_sems.at[1]),
             ]
             for item in copies:
                 item.start()
@@ -1914,6 +1998,7 @@ def _make_body(
             for item in copies:
                 item.wait()
             receive_anchor_rows()
+            drain_anchor_sends()
 
         _phase_end(scope)
         # ---------------- fc: context features for the new rows ----------------
@@ -2001,10 +2086,12 @@ def _make_body(
                 positions,
             )
         small["positions"][...] = positions
-        positions_copy = tpu.make_async_copy(
-            small["positions"], positions_out, small_sems.at[1]
-        )
-        positions_copy.start()
+        positions_copy = None
+        if not epilogue:  # (single_epilogue writes them into the op's positions)
+            positions_copy = tpu.make_async_copy(
+                small["positions"], positions_out, small_sems.at[1]
+            )
+            positions_copy.start()
         context_allowed = (
             (positions >= 0)
             & (positions < anchor_position[:, None])
@@ -2063,11 +2150,15 @@ def _make_body(
             for item in drain:
                 if item is not None:
                     item.wait()
+            drain_anchor_sends()
             tokens_copy = tpu.make_async_copy(tokens_v, tokens_out, small_sems.at[0])
             tokens_copy.start()
+            if epilogue:  # the layers' new context rows, for single_epilogue
+                rows_copy = tpu.make_async_copy(rows_stage, rows_out, small_sems.at[1])
+                rows_copy.start()
             ring_drain()
             tokens_copy.wait()
-            positions_copy.wait()
+            (rows_copy if epilogue else positions_copy).wait()
 
         _phase_end(scope)
         if stop_after == "fc":
@@ -2194,6 +2285,8 @@ def _make_body(
                 ring["in"][b].wait()
                 ring["in"][b] = None
                 write_context_rows(j, b)
+                if epilogue:  # (one request: its rows are the layer's T rows)
+                    rows_stage[layer] = newkv_buf[...]
                 ring_tile = ring_vmem[b]  # [window, 128] bf16
                 q_rows = q[j * rows : (j + 1) * rows]
                 attended_j = jnp.zeros((rows, q_width), jnp.float32)
@@ -2223,9 +2316,12 @@ def _make_body(
                         placed = placed[:, :q_width]
                     attended_j = attended_j + placed  # V lanes -> head lanes
                 attended_rows.append(attended_j)
-                item = copy(ring_vmem.at[b], cache_out.at[j, layer], SEM_RING + 2 + b)
-                item.start()
-                ring["out"][b] = item
+                if not epilogue:
+                    item = copy(
+                        ring_vmem.at[b], cache_out.at[j, layer], SEM_RING + 2 + b
+                    )
+                    item.start()
+                    ring["out"][b] = item
                 ring["done"] += 1
                 if v + 2 < layers * R:
                     ring_start_in(v + 2)
@@ -2390,9 +2486,19 @@ def make_fused_draft(
     host_bf16: bool = True,
     local_only: bool = False,
     requests: int = 1,
+    epilogue: bool = False,
+    decides: bool = False,
+    local_anchor: bool = False,
 ):
     """``(weights, cache, positions, aux, logits, previous, positions0, forced_counts[, forced_anchors])`` ->
     ``(vectors [R, 128] int32, cache, positions)``.
+
+    ``epilogue`` (KernelConfig.ring_draft_epilogue_kernel; one request, with
+    ``local_only``): the per-rank ``(weights, cache, positions, aux, logits,
+    previous, ids, decisions)`` -> ``(vector [1, 128], new rows [layers, 8,
+    128] BF16)``; the kernel reads the ring, its positions and its scalars
+    (the ids' base position, the decisions' forced count and anchor) without
+    writing the ring back, and :func:`single_epilogue` commits the new rows.
 
     One call covers ``requests`` sequences: their rows share one weight stream
     while each keeps its own ring, positions, anchor and Markov chain. With one
@@ -2413,12 +2519,20 @@ def make_fused_draft(
     rows = _fused_rows(requests, block)
     if mesh.size != RANKS:
         raise ValueError("the fused draft needs the 32-rank mesh")
+    if epilogue and (requests != 1 or not local_only):
+        raise ValueError("the draft epilogue takes one request's per-rank call")
+    if decides and not epilogue:
+        raise ValueError("the draft decides with its epilogue (it reads the ids)")
+    if local_anchor and not local_only:
+        raise ValueError("the local anchor table comes with the single op's weights")
     eps = c.eps if eps is None else eps
     window, hidden = c.window, c.hidden
     R, T = requests, requests * rows
     packed = T * CHUNK // 256  # FP32 rows holding one BF16 [T, 896] chunk
     _, rope_rows, rope_dtype = _rope_window(c)
-    body = _make_body(c, block, eps, stop_after, host_bf16, requests)
+    body = _make_body(
+        c, block, eps, stop_after, host_bf16, requests, epilogue, decides, local_anchor
+    )
 
     def local(
         weights,
@@ -2430,7 +2544,10 @@ def make_fused_draft(
         position,
         forced_count,
         forced_anchor,
+        *,
+        scalar_operands=None,
     ):
+        tables = (weights["embed_full"][0],) if local_anchor else ()
         weights = {name: weights[name][0] for name in WEIGHT_NAMES}
         if R == 1:
             # The single-request operands carry no request axis.
@@ -2446,11 +2563,13 @@ def make_fused_draft(
             aux = aux.reshape(aux.shape[0], T, aux.shape[-1])
             logits = logits[:, :rows, :]
         # [R, layers, window, 128], [R, window], [R, rows, vocab], [R, 128]
-        scalars = (
-            jnp.stack((position, forced_count, forced_anchor))
-            .reshape(3 * R)
-            .astype(jnp.int32)
-        )  # [3R]
+        if scalar_operands is None:
+            scalars = (
+                jnp.stack((position, forced_count, forced_anchor))
+                .reshape(3 * R)
+                .astype(jnp.int32)
+            )  # [3R]
+            scalar_operands = (scalars,)
         small_shapes = {
             "aux": aux,
             "positions": positions,
@@ -2463,9 +2582,12 @@ def make_fused_draft(
                 (aux.shape[0], rows, aux.shape[-1]), aux.dtype
             )
         in_specs = [
-            pl.BlockSpec(memory_space=tpu.HBM) for _ in range(4 + len(WEIGHT_NAMES) + 1)
+            pl.BlockSpec(memory_space=tpu.HBM)
+            for _ in range(4 + len(WEIGHT_NAMES) + len(tables) + 1)
         ]
-        out_specs = [pl.BlockSpec(memory_space=tpu.HBM) for _ in range(3)]
+        out_specs = [
+            pl.BlockSpec(memory_space=tpu.HBM) for _ in range(2 if epilogue else 3)
+        ]
         scratch = (
             *(
                 tpu.VMEM(small_shapes[name].shape, small_shapes[name].dtype)
@@ -2522,38 +2644,72 @@ def make_fused_draft(
             tpu.SemaphoreType.DMA((2 * SEMS_PER_SLOT,)),
         )
         cache_index = (
-            1 + 4 + len(WEIGHT_NAMES)
+            1 + 4 + len(WEIGHT_NAMES) + len(tables)
         )  # scalars, aux, positions, logits, previous, weights
-        tokens, positions_out, cache_out = pl.pallas_call(
+        out_shape = (
+            jax.ShapeDtypeStruct((R, 128), jnp.int32),
+            jax.ShapeDtypeStruct((R, window), jnp.int32),
+            jax.ShapeDtypeStruct(cache.shape, cache.dtype),
+        )
+        aliases = {} if c.ring_fresh else {cache_index: 2}
+        if epilogue:  # the vector and each layer's new context rows (rows_stage)
+            rows_shape = (c.layers, T, 2 * c.head_dim)
+            out_shape = (out_shape[0], jax.ShapeDtypeStruct(rows_shape, jnp.bfloat16))
+            scratch = (*scratch, tpu.VMEM(rows_shape, jnp.bfloat16))
+            aliases = {}
+        outputs = pl.pallas_call(
             body,
             name="dspark_fused_draft",
-            out_shape=(
-                jax.ShapeDtypeStruct((R, 128), jnp.int32),
-                jax.ShapeDtypeStruct((R, window), jnp.int32),
-                jax.ShapeDtypeStruct(cache.shape, cache.dtype),
-            ),
+            out_shape=out_shape,
             grid_spec=tpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=1,
+                num_scalar_prefetch=len(scalar_operands),
                 in_specs=in_specs,
                 out_specs=out_specs,
                 scratch_shapes=scratch,
             ),
-            input_output_aliases={} if c.ring_fresh else {cache_index: 2},
+            input_output_aliases=aliases,
             compiler_params=tpu.CompilerParams(
                 collective_id=25, vmem_limit_bytes=64 * 1024**2
             ),
         )(
-            scalars,
+            *scalar_operands,
             aux,
             positions,
             logits,
             previous,
             *[weights[name] for name in WEIGHT_NAMES],
+            *tables,
             cache,
         )
+        if epilogue:
+            return outputs
+        tokens, positions_out, cache_out = outputs
         if R == 1:
             return tokens, cache_out[0][None], positions_out
         return tokens, cache_out[None], positions_out[None]
+
+    if epilogue:
+
+        def local_epilogue(
+            weights, cache, positions, aux, logits, previous, ids, decisions
+        ):
+            return local(
+                weights,
+                cache,
+                positions,
+                aux,
+                logits,
+                previous,
+                None,
+                None,
+                None,
+                scalar_operands=(
+                    ids.astype(jnp.int32),
+                    decisions.reshape(-1).astype(jnp.int32),
+                ),
+            )
+
+        return local_epilogue
 
     if local_only:
         # The per-rank function, for a caller's own shard_map (the verify's
@@ -2597,6 +2753,194 @@ def make_fused_draft(
         )
 
     return fused_draft
+
+
+def single_epilogue(
+    c: DraftConfig,
+    control,
+    block: int,
+    ids,
+    vector,
+    state,
+    new_rows,
+    cache,
+    positions,
+    *,
+    interpret=None,
+):
+    """KernelConfig.ring_draft_epilogue_kernel: the single op's tail
+    (``DsparkDraft.single_parts``) as one kernel without collectives, after
+    ``make_fused_draft(..., epilogue=True)``'s call. Its new context rows
+    ``new_rows`` ``[layers, ROWS, 128]`` go into the ring ``cache`` ``[1,
+    layers, window, 128]`` at slots ``(base + k) % window`` (``k < block``)
+    through the two aligned 128-row slabs the slots span, as the call writes
+    its resident slices, and their positions ``base + k`` into ``positions``
+    ``[1, window]``, both in place. Returns ``(vector, emitted [1, ROWS],
+    next ids, control state, cache, positions)``: the call's vector and what
+    ``draft.lean_epilogue`` builds from it, ``ids`` and ``state``. XLA copies
+    a collective kernel's outputs that are its op's (and the donated ring and
+    positions with them); this kernel's outputs are the op's own."""
+    rows, layers, window = ROWS, c.layers, c.window
+    width = 2 * c.head_dim
+    n_ids, n_state = ids.shape[0], state.shape[0]
+    slots, reset = control.slots, control.plan_start + control.RESET
+
+    def kernel(
+        ids_s,
+        state_s,
+        vec_s,
+        rows_hbm,
+        cache_in,
+        positions_in,
+        vector_out,
+        emitted_out,
+        ids_out,
+        state_out,
+        cache_out,
+        positions_out,
+        rows_v,
+        slabs,
+        positions_v,
+        vec_o,
+        emitted_o,
+        ids_o,
+        state_o,
+        sems,
+    ):
+        del cache_in, positions_in  # aliased to cache_out / positions_out
+        base, slot = ids_s[rows], ids_s[2 * rows]
+        accepted, bonus = vec_s[OUT_COUNT], vec_s[OUT_BONUS]
+        starts = [
+            pl.multiple_of((base + k) % window // 128 * 128, 128)
+            for k in (0, block - 1)
+        ]
+        loads = [
+            tpu.make_async_copy(rows_hbm, rows_v, sems.at[0]),
+            tpu.make_async_copy(positions_out, positions_v, sems.at[0]),
+        ] + [
+            tpu.make_async_copy(
+                cache_out.at[0, layer, pl.ds(starts[half], 128)],
+                slabs.at[layer, half],
+                sems.at[0],
+            )
+            for layer in range(layers)
+            for half in (0, 1)
+        ]
+        for item in loads:
+            item.start()
+
+        # The scalar outputs while the slabs land.
+        def copy_words(dst, src, count):
+            def one(i, carry):
+                dst[i] = src[i]
+                return carry
+
+            jax.lax.fori_loop(0, count, one, 0, unroll=8)
+
+        copy_words(vec_o, vec_s, 128)
+        for r in range(rows):
+            emitted_o[r] = jnp.where(
+                r < accepted,
+                ids_s[min(r + 1, rows - 1)],
+                jnp.where(r == accepted, bonus, -1),
+            )
+        copy_words(ids_o, ids_s, n_ids)
+        ids_o[0] = bonus  # the next tokens: the bonus, then the drafts
+        for lane in range(1, rows):
+            ids_o[lane] = vec_s[OUT_DRAFTS + lane - 1]
+        for lane in range(rows, 2 * rows):  # their positions
+            ids_o[lane] = base + accepted + 1 + (lane - rows)
+        ids_o[3 * rows] = accepted  # the state row
+        copy_words(state_o, state_s, n_state)
+
+        # lean_epilogue's selects, lowest precedence first.
+        def put(index, value):
+            @pl.when((index >= 0) & (index < n_state))
+            def _():
+                state_o[index] = value
+
+        @pl.when(slot != 0)
+        def _():
+            state_o[reset] = 0
+
+        put(2 * slots + slot, accepted)
+        put(slots + slot, base + accepted + 1)
+        put(slot, bonus)
+        stores = [
+            tpu.make_async_copy(vec_o, vector_out.at[0], sems.at[1]),
+            tpu.make_async_copy(emitted_o, emitted_out.at[0], sems.at[1]),
+            tpu.make_async_copy(ids_o, ids_out, sems.at[1]),
+            tpu.make_async_copy(state_o, state_out, sems.at[1]),
+        ]
+        for item in stores:
+            item.start()
+
+        for item in loads:
+            item.wait()
+        lane = jax.lax.broadcasted_iota(jnp.int32, positions_v.shape, 1)
+        values = positions_v[...]
+        for k in range(block):
+            values = jnp.where(lane == (base + k) % window, base + k, values)
+        positions_v[...] = values
+        stores.append(tpu.make_async_copy(positions_v, positions_out, sems.at[1]))
+        stores[-1].start()
+        slab_row = jax.lax.broadcasted_iota(jnp.int32, (128, width), 0)
+        for layer in range(layers):
+            for half in (0, 1):
+                slab = slabs[layer, half]
+                for k in range(block):
+                    slab = jnp.where(
+                        slab_row + starts[half] == (base + k) % window,
+                        rows_v[layer, k : k + 1, :],
+                        slab,
+                    )
+                slabs[layer, half] = slab
+                # Both halves hold every row of their span: when the slots
+                # share one slab its two copies are written with equal bytes.
+                stores.append(
+                    tpu.make_async_copy(
+                        slabs.at[layer, half],
+                        cache_out.at[0, layer, pl.ds(starts[half], 128)],
+                        sems.at[1],
+                    )
+                )
+                stores[-1].start()
+        for item in stores:
+            item.wait()
+
+    hbm = pl.BlockSpec(memory_space=tpu.HBM)
+    return pl.pallas_call(
+        kernel,
+        name="dspark_single_epilogue",
+        out_shape=(
+            jax.ShapeDtypeStruct((1, 128), jnp.int32),
+            jax.ShapeDtypeStruct((1, rows), jnp.int32),
+            jax.ShapeDtypeStruct((n_ids,), jnp.int32),
+            jax.ShapeDtypeStruct((n_state,), jnp.int32),
+            jax.ShapeDtypeStruct(cache.shape, cache.dtype),
+            jax.ShapeDtypeStruct(positions.shape, jnp.int32),
+        ),
+        grid_spec=tpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=3,
+            in_specs=[hbm, hbm, hbm],
+            out_specs=[hbm] * 6,
+            scratch_shapes=[
+                tpu.VMEM(new_rows.shape, new_rows.dtype),
+                tpu.VMEM((layers, 2, 128, width), cache.dtype),
+                tpu.VMEM(positions.shape, jnp.int32),
+                tpu.SMEM((128,), jnp.int32),
+                tpu.SMEM((rows,), jnp.int32),
+                tpu.SMEM((n_ids,), jnp.int32),
+                tpu.SMEM((n_state,), jnp.int32),
+                tpu.SemaphoreType.DMA((2,)),
+            ],
+        ),
+        input_output_aliases={
+            4: 4,
+            5: 5,
+        },  # (ids, state, vector, rows, cache, positions)
+        interpret=interpret if interpret is not None else False,
+    )(ids, state, vector.reshape(-1), new_rows, cache, positions)
 
 
 # --------------------------------------------------------------------------

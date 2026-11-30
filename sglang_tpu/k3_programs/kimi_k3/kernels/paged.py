@@ -857,6 +857,25 @@ def commit_verify_tail(
         idx_out = refs[count + 2 + lat_count : 2 * count + 2]
         scratch = refs[2 * count + 2 :]
         conv_buffer, state_buffer, semaphores = scratch[dsa_count:]
+        if chunked:
+            return chunked_kernel(
+                position_ref,
+                table_ref,
+                target_ref,
+                source_ref,
+                handoff_hbm,
+                records_hbm,
+                new_conv,
+                new_state,
+                out_conv,
+                out_state,
+                lat_out,
+                idx_out,
+                scratch[:dsa_count],
+                conv_buffer,
+                state_buffer,
+                semaphores,
+            )
 
         def reads(i):
             source = source_ref[i]
@@ -906,6 +925,90 @@ def commit_verify_tail(
             for item in writes(i):
                 item.wait()
 
+    # KernelConfig.verify_tail_state_chunks: the post-state copy in chunks
+    # along the layers (axis 1), each chunk's write started once its read
+    # lands; one semaphore a read and a write (the chunks' equal byte counts
+    # must not satisfy each other's waits).
+    chunks = min(int(_config().verify_tail_state_chunks), recurrent.shape[1])
+    chunked = chunks > 1
+    bounds = [recurrent.shape[1] * k // max(chunks, 1) for k in range(chunks + 1)]
+
+    def chunked_kernel(
+        position_ref,
+        table_ref,
+        target_ref,
+        source_ref,
+        handoff_hbm,
+        records_hbm,
+        new_conv,
+        new_state,
+        out_conv,
+        out_state,
+        lat_out,
+        idx_out,
+        dsa_refs,
+        conv_buffer,
+        state_buffer,
+        semaphores,
+    ):
+        def part(ref, row, k):
+            return ref.at[pl.ds(row, 1), pl.ds(bounds[k], bounds[k + 1] - bounds[k])]
+
+        def reads(i):
+            source = source_ref[i]
+            return [
+                tpu.make_async_copy(
+                    new_conv.at[pl.ds(source, 1)], conv_buffer, semaphores.at[0]
+                )
+            ] + [
+                tpu.make_async_copy(
+                    part(new_state, source, k),
+                    part(state_buffer, 0, k),
+                    semaphores.at[1 + k],
+                )
+                for k in range(chunks)
+            ]
+
+        def writes(i):
+            target = target_ref[i]
+            return [
+                tpu.make_async_copy(
+                    conv_buffer, out_conv.at[pl.ds(target, 1)], semaphores.at[0]
+                )
+            ] + [
+                tpu.make_async_copy(
+                    part(state_buffer, 0, k),
+                    part(out_state, target, k),
+                    semaphores.at[1 + chunks + k],
+                )
+                for k in range(chunks)
+            ]
+
+        for item in reads(0):
+            item.start()
+        commit(
+            position_ref,
+            table_ref,
+            handoff_hbm,
+            records_hbm,
+            lat_out,
+            idx_out,
+            dsa_refs,
+        )
+
+        @pl.loop(0, requests)
+        def row(i):
+            @pl.when(i > 0)
+            def _():
+                for item in reads(i):
+                    item.start()
+
+            for read, write in zip(reads(i), writes(i), strict=True):
+                read.wait()
+                write.start()
+            for item in writes(i):
+                item.wait()
+
     operands = (conv_slots, recurrent_slots, *pools, *index_pools)
     # The decoder's outputs stay in HBM (with pl.ANY XLA stages the ones that
     # fit into VMEM with copies first); the aliased banks and pools as the
@@ -925,7 +1028,7 @@ def commit_verify_tail(
                 *dsa_scratch,
                 tpu.VMEM((1, *conv.shape[1:]), conv.dtype),
                 tpu.VMEM((1, *recurrent.shape[1:]), recurrent.dtype),
-                tpu.SemaphoreType.DMA((2,)),
+                tpu.SemaphoreType.DMA((1 + 2 * chunks,) if chunked else (2,)),
             ),
         ),
         input_output_aliases={6: 0, 7: 1, **{10 + i: 2 + i for i in range(count)}},
@@ -1057,12 +1160,18 @@ def decode_paged(
     seeded = bool(dsa_pools) and dsa_dcp.seeded_window(batch_size)
     centres_in = None
     sequence_rows = decode_options.get("sequence_rows", 1)
+    slot_slice = dsa_centres is not None and dsa_dcp.centres_slot_slice(
+        batch_size, sequence_rows
+    )
+    if slot_slice and dsa_centres.shape[2] != batch_size:
+        raise ValueError("dsa_centres_slot_slice: a slot holds the step's rows")
     if seeded:
-        centres_in = (
-            jnp.zeros((dsa_pools * batch_size,), jnp.int32)
-            if dsa_centres is None
-            else dsa_dcp.gather_centres(dsa_centres, slots, sequence_rows)
-        )
+        if dsa_centres is None:
+            centres_in = jnp.zeros((dsa_pools * batch_size,), jnp.int32)
+        elif slot_slice:  # KernelConfig.dsa_centres_slot_slice
+            centres_in = dsa_dcp.gather_centres_slot(dsa_centres, slots[0])
+        else:
+            centres_in = dsa_dcp.gather_centres(dsa_centres, slots, sequence_rows)
     result = decode_local(
         weights,
         (conv, recurrent, *pools),
@@ -1086,7 +1195,11 @@ def decode_paged(
         logits, (conv, recurrent, new_keys, new_values, *records) = result
     if seeded:
         *records, centres_out = records
-        if dsa_centres is not None:
+        if slot_slice:
+            dsa_centres = dsa_dcp.scatter_centres_slot(
+                dsa_centres, slots[0], centres_out
+            )
+        elif dsa_centres is not None:
             dsa_centres = dsa_dcp.scatter_centres(
                 dsa_centres, slots, sequence_rows, centres_out
             )

@@ -425,17 +425,19 @@ def _route_hidden_states(
     if routing_scores_vmem.shape[-1] != 1024:
         raise ValueError("Routing score workspace must have padded width 1024")
 
-    _project_routing_scores(
-        rank,
-        hidden_states,
-        routing_projection_vmem,
-        routing_scores_vmem,
-        send_semaphore,
-        receive_semaphore,
-        after_scores=after_scores,
-        after_score_send=after_score_send,
-        wait_for_projection_half=wait_for_projection_half,
-    )
+    with _phase("p3a_router_products"):
+        _project_routing_scores(
+            rank,
+            hidden_states,
+            routing_projection_vmem,
+            routing_scores_vmem,
+            send_semaphore,
+            receive_semaphore,
+            after_scores=after_scores,
+            after_score_send=after_score_send,
+            wait_for_projection_half=wait_for_projection_half,
+        )
+    select_scope = _phase_start("p3b_router_select")
 
     raw_scores = routing_scores_vmem[:, :expert_count]
     if routing_scale_ref is not None:
@@ -486,6 +488,7 @@ def _route_hidden_states(
                     totals = jnp.where(live_rows, totals, 1.0)
                 return totals
 
+            _phase_end(select_scope)
             return finish_probabilities
     # Only top-k rank is sequential. Every score reduction and ownership
     # operation carries the leading batch dimension with no per-row control.
@@ -540,6 +543,7 @@ def _route_hidden_states(
 
     if live_rows is not None:
         probability_totals = jnp.where(live_rows, probability_totals, 1.0)
+    _phase_end(select_scope)
     if steal_planner is not None:
         return probability_totals
     return (
@@ -1357,6 +1361,8 @@ def _run_routed_expert_stream(
     progress=None,
     expert_schedule=None,
     stolen=None,
+    defer_second_pair=False,
+    after_gate_up=None,
 ):
     """Execute the next route shared by any ready batch rows.
 
@@ -1382,10 +1388,19 @@ def _run_routed_expert_stream(
     iteration. With ``stolen.timing`` (expert_steal.modelled_moves) they run
     just before the last own pair when that pair starts at position 4 or
     later and the model has their slabs landed in time (SCHEDULE_OWN_COUNT).
+
+    ``defer_second_pair`` (KernelConfig.moe_deferred_second_pair; 8 rows on
+    the schedule, the caller started only the first pair's copies): the
+    first iteration starts the next pair's copies (schedule positions 2 and
+    3, own experts) once its first expert's gate/up slabs have landed.
+    ``after_gate_up(iteration)`` runs at that point of every iteration (in
+    the branch that runs, once).
     """
     batch_size, selected_expert_count = selected_experts.shape
     if stolen is not None and expert_schedule is None:
         raise ValueError("Stolen experts run on the expert schedule")
+    if defer_second_pair and (expert_schedule is None or batch_size != 8):
+        raise ValueError("The deferred second pair needs the 8-row expert schedule")
 
     def accumulator(expert):
         """The FP32 output ``expert``'s weighted rows are added to."""
@@ -2345,6 +2360,52 @@ def _run_routed_expert_stream(
                 def prefetch_fourth():
                     _start_async_copies(fourth_copies)
 
+                # Work run once this pair's first expert's gate/up slabs have
+                # landed (_WaitThen on its gate/up scales, the last of those
+                # waits on every path).
+                gate_up_hooks = []
+                if defer_second_pair:
+                    # The first iteration's next pair (positions 2 and 3,
+                    # before any stolen expert), deferred by the caller.
+                    deferred_third = has_third & (iteration == 0)
+                    deferred_fourth = has_fourth & (iteration == 0)
+                    if stolen is not None:
+                        deferred_third &= third_expert < stolen.first_expert
+                        deferred_fourth &= fourth_expert < stolen.first_expert
+
+                    def start_deferred_pair():
+                        @pl.when(deferred_third)
+                        def deferred_third_copies():
+                            _start_async_copies(third_copies)
+
+                        @pl.when(deferred_fourth)
+                        def deferred_fourth_copies():
+                            _start_async_copies(fourth_copies)
+
+                    gate_up_hooks.append(start_deferred_pair)
+                if after_gate_up is not None:
+                    gate_up_hooks.append(functools.partial(after_gate_up, iteration))
+
+                def with_gate_up_hooks(copies, when=None):
+                    """``copies`` whose gate/up-scales wait then runs the hooks
+                    (``when``: only if it holds)."""
+                    if not gate_up_hooks:
+                        return copies
+
+                    def hooks():
+                        for hook in gate_up_hooks:
+                            hook()
+
+                    then = hooks if when is None else (lambda: pl.when(when)(hooks))
+                    return SimpleNamespace(
+                        **{
+                            **vars(copies),
+                            "gate_up_scales": _WaitThen(copies.gate_up_scales, then),
+                        }
+                    )
+
+                first_copies = with_gate_up_hooks(first_copies)
+
                 if stolen is not None:
                     # Stolen experts in the copy window (this pair and the
                     # next) not copied in yet: from staging, this pair's after
@@ -2713,7 +2774,9 @@ def _run_routed_expert_stream(
                                 run_expert_in_passes(
                                     pick(first, first_rows, second_rows),
                                     pick(first, first_slot_mask, second_slot_mask),
-                                    copy_expert(expert, slot),
+                                    with_gate_up_hooks(
+                                        copy_expert(expert, slot), when=first
+                                    ),
                                     pick(first, first_row_count, second_row_count),
                                     slot,
                                     paired_gate=compact_overflow,
@@ -3031,6 +3094,23 @@ class _ScopedWait:
             self.copy.wait()
 
 
+class _WaitThen:
+    """An async copy whose wait then runs ``then()`` (work that must follow
+    the copy's landing, e.g. starting the next copies)."""
+
+    def __init__(self, copy, then):
+        if copy is None:
+            raise ValueError("_WaitThen needs a copy")
+        self.copy, self.then = copy, then
+
+    def start(self):
+        self.copy.start()
+
+    def wait(self):
+        self.copy.wait()
+        self.then()
+
+
 class _CopyGroup:
     """Several async copies started and waited as one (EP16/TP2 half experts)."""
 
@@ -3131,7 +3211,15 @@ class _ExpertStealStep:
         )
 
     def begin_scheduled(
-        self, planner, tag, *, schedule, copy_expert, slot_count, gate_up_first_pair
+        self,
+        planner,
+        tag,
+        *,
+        schedule,
+        copy_expert,
+        slot_count,
+        gate_up_first_pair,
+        defer_second_pair=False,
     ):
         """``begin``, the initial expert copies and the expert schedule
         (_start_initial_expert_weight_copies, _start_expert_schedule) with
@@ -3149,6 +3237,8 @@ class _ExpertStealStep:
         count move to scalars together (independent moves, no
         vector-scalar-vector chain). Gate/up copies of the first pair go out
         before the packet and the slab pushes when ``gate_up_first_pair``.
+        With ``defer_second_pair`` only the first pair's copies start (the
+        stream starts the next pair's, ``_run_routed_expert_stream``).
         Returns the routes, as ``begin``."""
         first_pair = min(2, slot_count)
         # The first pair's families before the packet, and after it.
@@ -3211,8 +3301,9 @@ class _ExpertStealStep:
         if gate_up_first_pair:
             for slot in range(first_pair):
                 start_copies(slot, slot < own_count, families[1])
-        for slot in range(first_pair, slot_count):
-            start_copies(slot, slot < own_count, {})
+        if not defer_second_pair:
+            for slot in range(first_pair, slot_count):
+                start_copies(slot, slot < own_count, {})
         schedule.staging[...] = table
         schedule.copy.start()
         return routes
@@ -3622,6 +3713,18 @@ TOKEN_PARALLEL_UP = _config().moe_token_parallel_up
 # Its expert stream, steal combine and routed send in one overlay region
 # (KernelConfig.moe_routed_send_in_expert_region).
 ROUTED_SEND_IN_EXPERT_REGION = _config().moe_routed_send_in_expert_region
+# KernelConfig.moe_deferred_second_pair: the 8-row scheduled steal steps start
+# the second expert pair's slab copies in the stream's first iteration.
+DEFERRED_SECOND_PAIR = _config().moe_deferred_second_pair
+# KernelConfig.moe_latent_up_after_slabs: the token-parallel tail's latent-up
+# copy starts once the last pair's first gate/up slabs have landed.
+LATENT_UP_AFTER_SLABS = _config().moe_latent_up_after_slabs
+# KernelConfig.decode_dense_pair_rows: layer 0's dense TP32 sum keeps only the
+# rank pair's rows (_pair_reduce_rows).
+DENSE_PAIR_ROWS = _config().decode_dense_pair_rows
+# KernelConfig.moe_shared_in_select: the shared gate/up product inside the
+# presorted top-k.
+SHARED_IN_SELECT = _config().moe_shared_in_select
 # Its output round waited in the next layer (KernelConfig.
 # moe_output_round_next_layer; the stack decides per step).
 OUTPUT_ROUND_NEXT_LAYER = _config().moe_output_round_next_layer
@@ -4588,12 +4691,27 @@ def moe(
         and selected_expert_count == 16
         and expert_count == 896
     )
+    # KernelConfig.moe_deferred_second_pair: the scheduled steal's 8-row steps
+    # start the second pair's slabs from the stream (begin_scheduled skips them).
+    defer_second_pair = (
+        DEFERRED_SECOND_PAIR
+        and presorted_routing
+        and steal_step is not None
+        and expert_schedule is not None
+        and batch_size == 8
+    )
     overlap_router_latent = (
         (overlap_router_latent or presorted_routing)
         and overlap_latent_gather
         and owned_hidden_ref is None
     )
     overlap_shared_routing = overlap_router_latent and shared_sharded
+    # KernelConfig.moe_shared_in_select: with the presorted router (its top-k
+    # calls after_selection), the shared expert's gate/up product runs in the
+    # top-k after its first selection instead of after the routing.
+    shared_in_select = (
+        SHARED_IN_SELECT and presorted_routing and not overlap_shared_routing
+    )
     # KernelConfig.decode_latent_down_prefetch: the latent-down weight was
     # copied during the attention, so the latent product and its sends lead.
     latent_first = latent_input_prefetch is not None
@@ -4807,6 +4925,11 @@ def moe(
         def overlap_routing_with_latent_gather(selection):
             if overlap_shared_routing and selection == 7:
                 prepare_shared_compute()
+            if shared_in_select and selection == 0:
+                # KernelConfig.moe_shared_in_select: the shared gate/up product
+                # (MXU) amid the top-k's dependent lane reductions.
+                with _phase("p0b_shared_gate_up"):
+                    prepare_shared_compute()
             if selection == 3 and overlap_latent_gather and not overlap_router_latent:
                 start_latent_gather(
                     latent_input_projection_vmem,
@@ -4847,14 +4970,16 @@ def moe(
                 # Plan, start the copies and the schedule with one batch of
                 # scalar moves; the probabilities follow (probability_totals
                 # is finish_probabilities here).
-                routes = steal_step.begin_scheduled(
-                    planner,
-                    steal.tag,
-                    schedule=expert_schedule,
-                    copy_expert=copy_expert,
-                    slot_count=expert_prefetch_slot_count,
-                    gate_up_first_pair=late_shared_down,
-                )
+                with _phase("p3c_steal_begin"):
+                    routes = steal_step.begin_scheduled(
+                        planner,
+                        steal.tag,
+                        schedule=expert_schedule,
+                        copy_expert=copy_expert,
+                        slot_count=expert_prefetch_slot_count,
+                        gate_up_first_pair=late_shared_down,
+                        defer_second_pair=defer_second_pair,
+                    )
                 return (*routes, probability_totals)
             # Plan, send the packet and push the given slabs first.
             routes = steal_step.begin(planner, steal.tag)
@@ -4944,7 +5069,8 @@ def moe(
         if scheduled_steal:
             # begin_scheduled started the copies and the schedule; now the
             # probabilities (the planner's, in the routes' selection slots).
-            selected_probability_totals = selected_probability_totals()
+            with _phase("p0a_route_probabilities"):
+                selected_probability_totals = selected_probability_totals()
             selected_probabilities_vmem[...] = jnp.pad(
                 steal_step.planner_state.probabilities,
                 ((0, 0), (0, 128 - route_columns)),
@@ -4984,8 +5110,9 @@ def moe(
 
         if overlap_shared_routing:
             dense_copies.down.wait()
-        else:
-            prepare_shared_compute()
+        elif not shared_in_select:
+            with _phase("p0b_shared_gate_up"):
+                prepare_shared_compute()
 
         if steal_step is not None:
             # The sibling's packet (sent when it planned) arrived during the
@@ -4997,7 +5124,8 @@ def moe(
                     expert_schedule, routes[0], routes[2], local_expert_count
                 )
 
-            steal_step.receive(replace_routes)
+            with _phase("p0c_steal_receive"):
+                steal_step.receive(replace_routes)
 
     if prepare_weights_vmem is not None:
         latent_down_vmem, shared_gate_up_vmem, shared_down_vmem = prepare_weights_vmem
@@ -5534,6 +5662,7 @@ def moe(
                 progress=poll_shared,
                 expert_schedule=expert_schedule,
                 stolen=None if steal_step is None else steal_step.stream_hooks(),
+                defer_second_pair=defer_second_pair,
             )
 
         @pl.when(progress_state[0] == 0)
@@ -5542,7 +5671,7 @@ def moe(
                 finish_shared_reduction(payload)
             progress_state[0] = 1
 
-    def run_expert_stream(progress=None):
+    def run_expert_stream(progress=None, after_gate_up=None):
         with _phase("p4_experts"):
             _run_routed_expert_stream(
                 latent_vmem,
@@ -5568,6 +5697,8 @@ def moe(
                 progress=progress,
                 expert_schedule=expert_schedule,
                 stolen=None if steal_step is None else steal_step.stream_hooks(),
+                defer_second_pair=defer_second_pair,
+                after_gate_up=after_gate_up,
             )
 
     # KernelConfig.moe_routed_send_in_expert_region: the token-parallel tail's
@@ -5599,7 +5730,12 @@ def moe(
                 latent_output_copy.start()
                 started[0] = 1
 
-        run_expert_stream(start_with_last_pair)
+        if LATENT_UP_AFTER_SLABS:
+            # Once the last pair's first gate/up slabs have landed: the copy
+            # then follows them instead of sharing the HBM with them.
+            run_expert_stream(after_gate_up=start_with_last_pair)
+        else:
+            run_expert_stream(start_with_last_pair)
 
         @pl.when(started[0] == 0)
         def start_without_pairs():
@@ -6885,6 +7021,10 @@ def kda(
                     state_stream.finish()
                 attended = attended_vmem[...]
         else:
+            # Profiling: the sequence rows' recurrence apart from the
+            # projections, as the plain path's q4 (no code without scopes).
+            _phase_end(kda_scope.pop())
+            kda_scope.append(_phase_start("q4_kda_recurrence"))
             convolution_filter = _kda_filter(weights.convolution_filter).astype(
                 jnp.float32
             )
@@ -7298,6 +7438,9 @@ def mla(
             cache_verify_rows=sequence_rows > 1 and dcp[0].dtype == jnp.float8_e4m3fn,
             selection=selection,
         )
+        if PHASE_SCOPES:
+            # Profiling: q7's parts (local steps, combine waits, merge).
+            attention.trace = "q7_"
         if prime:
             attention.prime()
         return attention
@@ -7512,6 +7655,17 @@ def mla(
             def stage_queries():
                 make_attention(prime=False).stage_queries(dcp[0].layer % 2)
 
+            # KernelConfig.dcp_query_relay_step: the query gather's second
+            # stage, at that scoring step (DcpAttention.query_relay).
+            relay = None
+            if queries_sent and mla_dcp.query_relay_applies(
+                batch_size, dcp[0].group, skip=dcp_skip
+            ):
+                relay = (
+                    int(_config().dcp_query_relay_step),
+                    lambda: make_attention(prime=False).relay_queries(dcp[0].layer % 2),
+                )
+
             def prime_keys_early(selection):
                 # The staged prologue no longer covers the first key copies'
                 # latency: they start once the keys scratch is complete.
@@ -7528,6 +7682,7 @@ def mla(
                     in_exchange=stage_queries if queries_staged else None,
                     keys_ready=prime_keys_early if queries_staged else None,
                     during_gather=during_gather if overlap else None,
+                    during_score=relay,
                 ),
                 prime=False,
             )
@@ -8810,6 +8965,84 @@ def _all_reduce_rows(partial, local, hosts, sends, recvs):
     encode(decode(local[:, :payload, :]), hosts.at[host])
     exchange(hosts, host, range(3, 0, -1), 8, 6)
     return decode(hosts[:, :payload, :])
+
+
+def _pair_reduce_rows(partial, local, hosts, sends, recvs):
+    """_all_reduce_rows with only this rank pair's two rows delivered
+    (KernelConfig.decode_dense_pair_rows; 8 rows, four rank-pair owners):
+    the same encodes, decodes and leading-axis sums on the same buffers, but
+    each lane sends a local peer only the peer's pair's quarter of its
+    packed partial (and each host only the pair's quarter of its sum), a
+    quarter of the bytes. The pair's elements are the same sums of the same
+    BF16 terms in the same order (bit-identical); the other rows' sums are
+    of stale bytes and unused. Returns the pair's two rows, FP32 [2,
+    hidden]. Semaphores 0..6 and 7..9 as _all_reduce_rows (left idle)."""
+    rank = jax.lax.axis_index("tp")
+    lane, host = rank % 8, rank // 8
+    batch_size, hidden = partial.shape
+    if batch_size != 8 or hidden % 128:
+        raise ValueError("The pair-row dense reduction takes 8 rows")
+    rows = batch_size * hidden // 128
+    payload = rows // 2
+    quarter = payload // 4  # one pair's two rows, in packed words
+    assert payload <= local.shape[1] and payload <= hosts.shape[1]
+
+    def encode(value, destination):
+        packed = tpu.bitcast(value.reshape(rows, 128).astype(jnp.bfloat16), jnp.uint32)
+        destination[:payload, :] = jax.lax.bitcast_convert_type(packed, jnp.float32)
+
+    def decode(buffer):
+        decoded = tpu.bitcast(
+            jax.lax.bitcast_convert_type(buffer, jnp.uint32), jnp.bfloat16
+        ).astype(jnp.float32)
+        return jnp.sum(decoded, axis=0).reshape(batch_size, hidden)
+
+    def pair_view(ref, pair):
+        return ref.at[pl.ds(pl.multiple_of(pair * quarter, 8), quarter)]
+
+    def exchange(buffer, index, offsets, stride, semaphore_base, pair_of):
+        copies = []
+        for offset in offsets:
+            view = pair_view(buffer.at[index], pair_of(offset))
+            copy = tpu.make_async_remote_copy(
+                view,
+                view,
+                sends.at[semaphore_base + offset],
+                recvs.at[semaphore_base + offset],
+                device_id=(rank ^ (stride * offset),),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            copy.start()
+            copies.append(copy)
+        for copy in copies:
+            copy.wait()
+
+    pair = lane // 2
+    encode(partial, local.at[lane])
+    # Each peer its own pair's quarter (rows 2q, 2q + 1 of the packed partial).
+    exchange(local, lane, range(7, 0, -1), 1, -1, lambda offset: (lane ^ offset) // 2)
+    encode(decode(local[:, :payload, :]), hosts.at[host])
+    # The other hosts' lane is this pair's too: the pair's quarter of the sum.
+    exchange(hosts, host, range(3, 0, -1), 8, 6, lambda offset: pair)
+    reduced = decode(hosts[:, :payload, :])
+    return jnp.where(
+        jax.lax.broadcasted_iota(jnp.int32, (2, 1), 0) == 0,
+        _pair_rows(reduced, pair, 0),
+        _pair_rows(reduced, pair, 1),
+    )
+
+
+def _pair_rows(reduced, pair, row):
+    """Row ``2 pair + row`` of ``reduced`` [8, hidden] at a traced pair, [1,
+    hidden] (a select over the four pairs: no dynamic sublane slice)."""
+    value = reduced[row : row + 1]
+    for candidate in range(1, 4):
+        value = jnp.where(
+            pair == candidate,
+            reduced[2 * candidate + row : 2 * candidate + row + 1],
+            value,
+        )
+    return value
 
 
 def _gather_sp8_local_rows(row, out, local, sends, recvs):
@@ -13131,6 +13364,7 @@ def stack(
                             block_copy(k + slabs).start()
                     return accumulator
 
+                stream_scope = _phase_start("z0_dense_stream")
                 if batch_size <= 8:
                     accumulator = stream_blocks()
                 else:
@@ -13142,10 +13376,12 @@ def stack(
                         tpu.VMEM((batch_size, gu_width), jnp.float32),
                         tpu.VMEM((batch_size, hidden_size), jnp.float32),
                     )
+                _phase_end(stream_scope)
                 # The pool is free again: stage layer 1 while the sum travels.
                 if pool is not None:
                     pool.release("dense")
                 after_experts()
+                reduce_scope = _phase_start("z0_dense_reduce")
 
                 def reduce_half(first):
                     if first:
@@ -13176,6 +13412,22 @@ def stack(
                         communication_workspace.receive_semaphores,
                         sp_owners,
                     )
+                elif (
+                    DENSE_PAIR_ROWS
+                    and batch_size == 8
+                    and moe_token_scatter_output
+                    and sp_owners == 4
+                    and owned_rows == 2
+                ):
+                    # KernelConfig.decode_dense_pair_rows: only the pair's
+                    # rows are summed and kept (the same bits).
+                    owned_rows_vmem[...] = _pair_reduce_rows(
+                        accumulator,
+                        communication_workspace.shared_local_reduction_vmem,
+                        communication_workspace.shared_host_reduction_vmem,
+                        communication_workspace.send_semaphores,
+                        communication_workspace.receive_semaphores,
+                    ).astype(jnp.bfloat16)
                 else:
                     reduced = (
                         jnp.concatenate(
@@ -13204,6 +13456,7 @@ def stack(
                                 ].astype(jnp.bfloat16)
                     else:
                         mixture_vmem[...] = reduced.astype(jnp.bfloat16)
+                _phase_end(reduce_scope)
 
             if aux_capture == "mixture_input":
                 capture_aux_hidden(normalized_vmem)

@@ -38,6 +38,15 @@ plans (and, unperturbed, to the steal layout alone), each core must receive
 its sibling's combined outputs, and every layer must run the region once,
 start the copy once and send once.
 
+KernelConfig.moe_deferred_second_pair and moe_latent_up_after_slabs (modes
+region_slabs*): in the region, begin_scheduled starts only the first pair's
+copies and the stream starts the second pair's once the first expert's
+gate/up slabs have landed, and the latent-up stand-in starts once the last
+pair's first gate/up slabs have landed (after the loop when no pair ran).
+The same plans and bit-identical outputs as the combine after the loop
+(perturbed plans take the unscheduled begin: the latent-up start only), one
+copy start a layer, no race and no DMA semaphore left nonzero.
+
 A stolen expert runs on the receiver in another pairing and path (pair or
 tail, single-row or full) than it would on the giver, so this also checks
 that a row's expert output does not depend on them. XLA:CPU runs without FMA
@@ -209,6 +218,9 @@ def _child(mode, batch):
     # KernelConfig.moe_routed_send_in_expert_region's region, on the B8
     # compact pairs (as the 8-row verify step).
     region = mode.startswith("region")
+    # KernelConfig.moe_deferred_second_pair / moe_latent_up_after_slabs in the
+    # region (the scheduled begin's second pair only when it is scheduled).
+    slabs = mode.startswith("region_slabs")
     compact_pairs = mode == "compact" or region
     config.install(
         config.KernelConfig(
@@ -269,7 +281,10 @@ def _child(mode, batch):
         else (pltpu.VMEM((1, K), jnp.bfloat16),) * 2
     )
 
-    def run(steal, in_region=False):
+    def run(steal, in_region=False, slab_order=False):
+        # The deferred second pair needs the scheduled begin.
+        defer_second_pair = slab_order and scheduled and batch == 8
+
         def kernel(
             winners_ref, probabilities_ref, totals_ref, live_ref, latents_ref, *refs
         ):
@@ -408,6 +423,7 @@ def _child(mode, batch):
                             copy_expert=copy_expert,
                             slot_count=4,
                             gate_up_first_pair=batch == 8,
+                            defer_second_pair=defer_second_pair,
                         )
                         for selection in range(TOP_K):
                             planner.add_probabilities(
@@ -464,7 +480,7 @@ def _child(mode, batch):
                 routes_ref[layer, :, :128] = experts_vmem[...]
                 routes_ref[layer, :, 128:] = counts_vmem[...]
 
-                def stream(progress=None):
+                def stream(progress=None, after_gate_up=None):
                     dmk._run_routed_expert_stream(
                         source,
                         experts_vmem[:, :TOP_K],
@@ -486,6 +502,8 @@ def _child(mode, batch):
                         progress=progress,
                         expert_schedule=schedule,
                         stolen=step.stream_hooks() if steal else None,
+                        defer_second_pair=defer_second_pair,
+                        after_gate_up=after_gate_up,
                     )
 
                 if in_region:
@@ -533,7 +551,10 @@ def _child(mode, batch):
                     def expert_region():
                         counters[0] += 1
                         started[0] = 0
-                        stream(start_with_last_pair)
+                        if slab_order:
+                            stream(after_gate_up=start_with_last_pair)
+                        else:
+                            stream(start_with_last_pair)
                         pl.when(started[0] == 0)(start_latent_copy)
                         counters[2] += 1
                         step.combine(accumulators.at[0], OUT)
@@ -671,7 +692,7 @@ def _child(mode, batch):
     raced = bool(races is not None and races.races_found)
     if region:
         region_outputs, region_routes, region_info, sibling_outputs = run(
-            True, in_region=True
+            True, in_region=True, slab_order=slabs
         )
         races = interpret_pallas_call.races
         raced |= bool(races is not None and races.races_found)
@@ -900,6 +921,15 @@ class TestK3ExpertStealMegakernel(CustomTestCase):
 
     def test_b8_expert_region_perturbed_plans(self):
         self._run("region_perturbed", 8)
+
+    def test_b8_expert_region_slab_order(self):
+        self._run("region_slabs", 8)
+
+    def test_b8_expert_region_slab_order_eager_dmas(self):
+        self._run("region_slabs_eager", 8)
+
+    def test_b8_expert_region_slab_order_perturbed_plans(self):
+        self._run("region_slabs_perturbed", 8)
 
 
 if __name__ == "__main__":

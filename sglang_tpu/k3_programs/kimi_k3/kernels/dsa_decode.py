@@ -222,7 +222,8 @@ class DecodeIndexer:
     ``records_out`` the HBM record handoff ``[B, 24, 2, 128]`` int32 (kernel
     outputs); ``persistent`` / ``scoped`` the scratch above. ``centres``
     (``KernelConfig.dsa_seeded_window``): SMEM ``(in, out)`` refs of the
-    rows' window centres, MLA layer ``m``'s row ``b`` at ``m * B + b``."""
+    rows' window centres, MLA layer ``m``'s row ``b`` at ``m * B + b`` (at
+    ``b * 24 + m`` under ``KernelConfig.dsa_centres_slot_slice``)."""
 
     weights: dict
     pools: tuple
@@ -374,9 +375,12 @@ class DecodeIndexer:
             global_pages=cache.global_pages,
             table_row=cache.table_row,
             centres=(
-                (*self.centres, self.layer * batch)
-                if self.centres is not None
-                else None
+                None
+                if self.centres is None
+                # KernelConfig.dsa_centres_slot_slice: row-major (b L + m).
+                else (*self.centres, self.layer, self.centres[0].shape[0] // batch)
+                if dsa_dcp.centres_slot_slice(batch, self.sequence_rows)
+                else (*self.centres, self.layer * batch)
             ),
         )
 
@@ -410,6 +414,7 @@ class DecodeIndexer:
         in_exchange=None,
         keys_ready=None,
         during_gather=None,
+        during_score=None,
     ) -> mla_dcp.DcpSelection:
         """``hidden`` [B, hidden] and ``query_latent`` [B, 1536] (normalized,
         BF16) values; ``cache`` the layer's ``mla_dcp.DcpCache``.
@@ -422,7 +427,8 @@ class DecodeIndexer:
         ``during_gather`` (KernelConfig.dsa_gather_overlap): runs while the
         index query gather is in flight, after the early plan's page copies
         and before the head gates (e.g. the MLA projections the indexer does
-        not read)."""
+        not read). ``during_score`` ``(k, fn)``: ``fn()`` once, at scoring
+        step ``k`` (``IndexSelect.score``'s ``during``)."""
         with dsa_dcp._scope("d_indexer"):
             return self._selection(
                 cache,
@@ -434,6 +440,7 @@ class DecodeIndexer:
                 in_exchange,
                 keys_ready,
                 during_gather,
+                during_score,
             )
 
     def _selection(
@@ -447,6 +454,7 @@ class DecodeIndexer:
         in_exchange=None,
         keys_ready=None,
         during_gather=None,
+        during_score=None,
     ) -> mla_dcp.DcpSelection:
         s, batch = self.scoped, hidden.shape[0]
         group = cache.group
@@ -565,6 +573,7 @@ class DecodeIndexer:
             s["w_t"],
             lambda first: s["q8"][pl.ds(first, S)].reshape(S * HEADS, DIM),
             pages_started=early,
+            during=during_score,
         )
         span_rows = s["attend_keys"].shape[2]
         steps = self.keys.shape[1] // span_rows

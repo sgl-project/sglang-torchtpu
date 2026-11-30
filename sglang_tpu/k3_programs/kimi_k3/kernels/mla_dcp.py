@@ -2130,9 +2130,56 @@ class DcpAttention:
             else ws.own_rows[...].astype(jnp.bfloat16)
         )
 
+    def query_relay(self):
+        """KernelConfig.dcp_query_relay_step: the query gather in two stages
+        (one row group, the 32-rank group of four hosts): ``start_query_sends``
+        sends this rank's slot to its lane on the three other hosts, then
+        ``relay_queries`` forwards the lane's four slots to the host's seven
+        other lanes. Every slot crosses to each other host once instead of
+        to each of its eight ranks (``query_relay_applies``)."""
+        return query_relay_applies(
+            self.batch, self.group, self.heads, self.skip, self.force_chunked
+        )
+
+    def _relay_copy(self, parity, slot, peer, receive):
+        ws = self.ws
+        rows = pl.ds(0, self.slots * self.batch)
+        return tpu.make_async_remote_copy(
+            ws.gathered.at[parity, slot, rows],
+            ws.gathered.at[parity, slot, rows],
+            ws.gather_semaphores.at[0, parity, 0],
+            # Stage one lands on row group 1's receive semaphore (free with
+            # one row group): stage two's bytes must not count toward it.
+            ws.gather_semaphores.at[1, parity, receive],
+            device_id=(self.base + peer,),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    def relay_queries(self, parity):
+        """``query_relay``'s second stage: once the three slots of this lane
+        from the other hosts have landed, the lane's four slots go to the
+        host's seven other lanes (28 copies, all within the host)."""
+        ws, member = self.ws, self.member
+        lane, host = member % HOST_LANES, member // HOST_LANES
+        landed = ws.gathered.at[parity, pl.ds(0, 3), pl.ds(0, self.slots * self.batch)]
+        tpu.make_async_copy(
+            landed, landed, ws.gather_semaphores.at[1, parity, 1]
+        ).wait()
+        for offset in range(1, HOST_LANES):
+            peer = host * HOST_LANES + (lane ^ offset)
+            for source in range(4):
+                self._relay_copy(parity, source * HOST_LANES + lane, peer, 0).start()
+
     def start_query_sends(self, parity):
         """``send_queries``' remote copies of the slot ``pack_queries`` packed."""
         ws, group, member, base = self.ws, self.group, self.member, self.base
+        if self.query_relay():  # stage one: this lane on the other hosts
+            lane, host = member % HOST_LANES, member // HOST_LANES
+            for offset in range(1, 4):
+                self._relay_copy(
+                    parity, member, (host ^ offset) * HOST_LANES + lane, 1
+                ).start()
+            return
         groups = self.row_groups()
 
         def rows_of(g):
@@ -2280,13 +2327,20 @@ class DcpAttention:
         first, end = self.row_groups()[g]
         rows = pl.ds(self.slots * first, self.slots * (end - first))
         others = ws.gathered.at[parity, pl.ds(0, group - 1), rows]
+        # query_relay: the 31 sends of both stages, the second stage's 28
+        # receives (relay_queries waited for the first stage's three).
+        received = (
+            ws.gathered.at[parity, pl.ds(0, group - 4), rows]
+            if self.query_relay()
+            else others
+        )
         if "gather" not in self.skip:
             with self._scope("gather_wait"):
                 tpu.make_async_copy(
                     others, others, ws.gather_semaphores.at[0, parity, g]
                 ).wait()
                 tpu.make_async_copy(
-                    others, others, ws.gather_semaphores.at[1, parity, g]
+                    received, received, ws.gather_semaphores.at[1, parity, g]
                 ).wait()
 
     def _unpack_queries(self, parity, first, end):
@@ -2835,6 +2889,20 @@ def _merge_received_keys(
             peer, :, :LATENT
         ].astype(jnp.float32)
     return accumulator / denominator
+
+
+def query_relay_applies(
+    batch, group, heads=HEADS_PER_RANK, skip=(), force_chunked=False
+) -> bool:
+    """Whether a call's query gather runs in two stages
+    (``DcpAttention.query_relay``), from its static shape."""
+    return (
+        int(_config().dcp_query_relay_step) > 0
+        and group == 4 * HOST_LANES
+        and packet_layout(batch, heads)[1] == 1
+        and not chunked(batch, force_chunked)
+        and "gather" not in set(skip)
+    )
 
 
 def _pack_fp8_query(query):
