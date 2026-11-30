@@ -30,6 +30,7 @@ from sglang_tpu.muse_megakernel_v2.common.numerics import (
 from sglang_tpu.muse_megakernel_v2.common.packing import (
     _pack_bf16x2,
     _quant_fp8_rows,
+    _row_amax,
     _scale_fp8_range,
 )
 from sglang_tpu.muse_megakernel_v2.common.scratch import (
@@ -761,8 +762,23 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                 raise NotImplementedError(
                     "attn_fp8_pv=2 needs the stack2 global-layer loop"
                 )
+            late_p = c.attn_fp8_pv == 3
+            if late_p and not use_stack2:
+                raise NotImplementedError(
+                    "attn_fp8_pv=3 needs the stack2 global-layer loop"
+                )
             SUB = FP8_P_SUB
             nsub = cpt_g // SUB
+
+            def p_to_fp8(p_, inv):
+                # inv is a power of two: P * inv and the later * 1 / inv are exact
+                return jnp.concatenate(
+                    [
+                        (p_[:, t * LANE : (t + 1) * LANE].astype(jnp.float32) * inv)
+                        for t in range(cpt_g // LANE)
+                    ],
+                    axis=1,
+                ).astype(jnp.float8_e4m3fn)
 
             def live_slot(i):
                 # chunks past the request's last read its slot, masked: never a stale slot
@@ -793,6 +809,16 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                     for lt in range(cpt_g // LANE):
                         ls0 = ls0 + pa[:, lt * LANE : (lt + 1) * LANE]
                         ls1 = ls1 + pb[:, lt * LANE : (lt + 1) * LANE]
+                    if late_p:
+                        # P stays bf16; the pair's row max only, cast to fp8 at PV time
+                        amax = jnp.maximum(_row_amax(pa), _row_amax(pb))
+                        return (
+                            pa.astype(jnp.bfloat16),
+                            pb.astype(jnp.bfloat16),
+                            amax,
+                            ls0,
+                            ls1,
+                        )
                     if use_fp8_p and c.attn_fp8_pv == 2:
                         # one scale per row and SUB keys: each [M, SUB] block quantizes alone
                         qs, scs = [], []
@@ -1398,6 +1424,15 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                         [psc_get(par, nsub * 2 * u + b) for b in range(2 * nsub)],
                         masked,
                     )
+                elif late_p:
+                    inv = psc_get(par, 2 * u + 1)
+                    dpv = pv_pair(
+                        i0 + 2 * u,
+                        i0 + 2 * u + 1,
+                        p_to_fp8(p_get(par, 2 * u), inv),
+                        p_to_fp8(p_get(par, 2 * u + 1), inv),
+                        masked,
+                    ) * psc_get(par, 2 * u)
                 else:
                     dpv = pv_pair(
                         i0 + 2 * u,
@@ -1422,7 +1457,15 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                     refill()
                 p_put(par, 2 * u, pa)
                 p_put(par, 2 * u + 1, pb)
-                if sub_p:
+                if late_p:
+                    e = jnp.where(
+                        psc_ab > 0,
+                        jnp.floor(jnp.log2(448.0 / jnp.maximum(psc_ab, 1e-30))),
+                        0.0,
+                    )
+                    psc_put(par, 2 * u, jnp.exp2(-e))
+                    psc_put(par, 2 * u + 1, jnp.exp2(e))
+                elif sub_p:
                     for b, sc_ in enumerate(psc_ab):
                         psc_put(par, nsub * 2 * u + b, sc_)
                 elif use_fp8_p:
