@@ -72,10 +72,7 @@ from sglang_tpu.muse_megakernel_v2.prefill.sptp.xe_ag import (
     xe_pack_call,
     xe_unpack_gathered_call,
 )
-from sglang_tpu.muse_megakernel_v2.prefill.tp.program import (
-    _layer_experts,
-    fused_rs_moe,
-)
+from sglang_tpu.muse_megakernel_v2.prefill.tp.program import fused_rs_moe
 
 # Numerics debugging only: bf16 activations (scale 1) where the program quantizes rows to e4m3,
 # to separate layout bugs from e4m3 rounding. The recipe sets it at build time.
@@ -130,7 +127,7 @@ def build_forward(c: PFConfig, axis: str = "model"):
     if Ts % 8:
         raise ValueError(f"{T} rows: rows / tp must be a multiple of 8")
     ne = n_expert_refs(c)
-    layer_experts = _layer_experts(c)
+    layer_experts = plan.layer_units(c)
     q8 = _bf16_rows if DEBUG_BF16_ACTIVATIONS else _fp8_rows
     # SPTP_RMS_QUANT_3PASS=1: rms, then a separate amax pass, then the cast
     fused_rq = (
