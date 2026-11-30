@@ -1065,8 +1065,10 @@ def test_fused_forward_matches_current_path(cpu_op, dtype, impl):
     tol = 2e-5 if dtype == torch.float32 else 1e-2
     assert _rel_rows(got[:6], want[:6]) < tol
     # Padding rows: routed part exactly 0, so only the shared expert remains.
+    # Slice shared(x) rather than calling shared(x[6:]) so CPU GEMM uses the
+    # same batch shape (and accumulation order) as forward_fused_ep_moe.
     np.testing.assert_array_equal(
-        _bits(got[6:].float().numpy()), _bits(shared(x[6:]).float().numpy())
+        _bits(got[6:].float().numpy()), _bits(shared(x)[6:].float().numpy())
     )
 
     (call,) = kernel.calls
