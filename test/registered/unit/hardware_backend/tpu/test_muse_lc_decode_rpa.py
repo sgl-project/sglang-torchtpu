@@ -8361,6 +8361,207 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             )
             self.assertIn("muse_w9_b1_moe_b2_rpad_b64_tp16_", hlo_c)
 
+    def test_wave24_w42_sh64_sh32_nonfp8_and_sa_bd4_c16k_s3(self):
+        """Verify wave24 (w42): !shfp8 BD4 sh64 c8k+s3+shsub2k, !shfp8 D2 sh32 shsub2k, standalone BD4 LC c16k+s3 & Step (c) parity/AOT."""
+        import gc
+        from unittest.mock import patch
+
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, PartitionSpec as P
+        from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
+            parse_decode_fast_config,
+            run_decode_fast_rpa,
+        )
+        from sglang_tpu.muse_megakernel.decode.b1_moe_b2_kernel import (
+            resolve_step_c_rpa_plan,
+        )
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+        from test.registered.unit.hardware_backend.tpu.test_muse_w9_stepc_kv_write_d2 import (
+            _compile_step_c_aot,
+        )
+
+        # 1. Config routing & opt-out checks (live Muse !shfp8 vs shfp8 + Step (c) preservation).
+        for pps_i in (66, 132, 264, 520):
+            c_sh64_live = parse_decode_fast_config(
+                "tp16,w8,c1024,batchfull,dyn4k",
+                sliding_window=None, pages_per_seq=pps_i, page_size=512,
+                shared_group=64, kv_pack_bd4=True, b_tokens=64,
+            )
+            self.assertEqual(
+                (c_sh64_live.loop_kind, c_sh64_live.chunk_sz, c_sh64_live.num_slots, c_sh64_live.sh_sub_chunk),
+                ("shared64", 8192, 3, 2048),
+            )
+        c_sh64_fp8 = parse_decode_fast_config(
+            "tp16,w8,c1024,batchfull,dyn4k,shfp8",
+            sliding_window=None, pages_per_seq=132, page_size=512,
+            shared_group=64, kv_pack_bd4=True, b_tokens=64,
+        )
+        self.assertEqual((c_sh64_fp8.chunk_sz, c_sh64_fp8.num_slots, c_sh64_fp8.sh_sub_chunk), (16384, 2, 8192))
+        c_sh64_opt = parse_decode_fast_config(
+            "tp16,w8,c16384,s2,shsub8k,batchfull,dyn4k",
+            sliding_window=None, pages_per_seq=132, page_size=512,
+            shared_group=64, kv_pack_bd4=True, b_tokens=64,
+        )
+        self.assertEqual((c_sh64_opt.chunk_sz, c_sh64_opt.num_slots, c_sh64_opt.sh_sub_chunk), (16384, 2, 8192))
+
+        for pps_i in (66, 132, 264, 528):
+            c_d2_sh32 = parse_decode_fast_config(
+                "w8,c1024,batchfull,dyn4k",
+                sliding_window=None, pages_per_seq=pps_i, page_size=512,
+                shared_group=32, kv_pack_dense2=True, b_tokens=32,
+            )
+            self.assertEqual((c_d2_sh32.loop_kind, c_d2_sh32.chunk_sz, c_d2_sh32.num_slots, c_d2_sh32.sh_sub_chunk), ("shared32", 8192, 3, 2048))
+        c_d2_sh32_fp8 = parse_decode_fast_config(
+            "w8,c1024,batchfull,dyn4k,shfp8",
+            sliding_window=None, pages_per_seq=264, page_size=512,
+            shared_group=32, kv_pack_dense2=True, b_tokens=32,
+        )
+        self.assertEqual(c_d2_sh32_fp8.sh_sub_chunk, 4096)
+        c_d2_sh32_opt = parse_decode_fast_config(
+            "w8,c1024,batchfull,dyn4k,shsub4k",
+            sliding_window=None, pages_per_seq=264, page_size=512,
+            shared_group=32, kv_pack_dense2=True, b_tokens=32,
+        )
+        self.assertEqual(c_d2_sh32_opt.sh_sub_chunk, 4096)
+
+        cfg_stepc_lc, _, slot_stepc_lc, _, ok_stepc_lc = resolve_step_c_rpa_plan(
+            "tp16,w8,c1024,batchfull,dyn4k",
+            sliding_window=None, pages_per_seq=128, phys_page_rows=128,
+            kv_pack_bd4=True, b_tokens=64, max_num_seqs=64,
+        )
+        self.assertTrue(ok_stepc_lc)
+        self.assertEqual((cfg_stepc_lc.chunk_sz, cfg_stepc_lc.num_slots, cfg_stepc_lc.ring_group_size, slot_stepc_lc), (16384, 2, 4, 128))
+
+        # 2. Eager race + NaN + 0x7F KV-poison parity.
+        rng = np.random.default_rng(20264201)
+        ip = pltpu.InterpretParams(dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan")
+        cases = (
+            ("bd4_sh64_nonfp8_c8k2k", 64, 38, 34, 60, False, True,  [17900] * 30 + [18100] * 30 + [17500] * 4, "tp16,w8,c1024,batchfull,dyn4k", "tp16,w8,c16384,s2,shsub8k,batchfull,dyn4k"),
+            ("d2_sh32_nonfp8_sh2k",   32, 36, 32, 30, True,  False, [16900] * 15 + [17100] * 15 + [16500] * 2, "w8,c1024,batchfull,dyn4k",      "w8,c1024,batchfull,dyn4k,shsub4k"),
+            ("bd4_lc_32k_c16k_s3",    16, 64,  0, 14, False, True,  [32000, 32700, 16384, 24576] + [28000] * 10 + [1024] * 2, "tp16,w8,c1024,batchfull,dyn4k", "tp16,w8,c8192,s3,ring4k,batchfull,dyn4k"),
+        )
+        for lbl, bs_i, pps_i, sh_pg, n_act, d2_i, bd4_i, kvl_list, m_new, m_ref in cases:
+            phys_r = 128 if bd4_i else 256
+            cols = 512 if bd4_i else 1024
+            pg_mat = np.empty((bs_i, pps_i), dtype=np.int32)
+            if sh_pg > 0:
+                pg_mat[:, :sh_pg] = np.arange(sh_pg, dtype=np.int32)[None, :]
+            priv_pool = np.arange(sh_pg, sh_pg + bs_i * (pps_i - sh_pg), dtype=np.int32)
+            rng.shuffle(priv_pool)
+            pg_mat[:, sh_pg:] = priv_pool.reshape(bs_i, pps_i - sh_pg)
+            kvc_u8 = np.full((sh_pg + bs_i * (pps_i - sh_pg) + 8, phys_r, 1, 4, 128), 0x7F, dtype=np.uint8)
+            kvl_np = np.asarray(kvl_list, dtype=np.int32)
+            for pg_id in range(sh_pg + bs_i * (pps_i - sh_pg)):
+                kvc_u8[pg_id] = rng.integers(0x30, 0x3D, size=(phys_r, 1, 4, 128), dtype=np.uint8)
+            for s_i in range(bs_i):
+                end_tok = max(int(kvl_np[s_i]) - 1, 0) if s_i < n_act else 0
+                hi_pg = end_tok // 512
+                for p in range(sh_pg, pps_i):
+                    if p > hi_pg or s_i >= n_act:
+                        kvc_u8[pg_mat[s_i, p]] = 0x7F
+                    elif p == hi_pg:
+                        for t in range(end_tok % 512, 512):
+                            if bd4_i:
+                                r_p, pair_p, c0_p = t // 4, (t % 4) // 2, (t % 2) * 64
+                                kvc_u8[pg_mat[s_i, p], r_p, 0, pair_p * 2 : pair_p * 2 + 2, c0_p : c0_p + 64] = 0x7F
+                            else:
+                                kvc_u8[pg_mat[s_i, p], t // 2, 0, (t % 2) * 2 :, :] = 0x7F
+            kvc_j = jax.lax.bitcast_convert_type(jnp.asarray(kvc_u8, jnp.uint8), jnp.float8_e4m3fn)
+            q_j = jnp.asarray(rng.standard_normal((1, bs_i, 8, 2, 128)) * 0.1, jnp.bfloat16)
+            km_j = jax.lax.bitcast_convert_type(jnp.asarray(rng.integers(0x30, 0x3D, size=(bs_i, 1, 4, 128), dtype=np.uint8), jnp.uint8), jnp.float8_e4m3fn)
+            gt_j = jnp.asarray(rng.standard_normal((bs_i, cols)) * 0.1, jnp.bfloat16)
+            kl_j = jnp.asarray(kvl_np, jnp.int32)
+            pi_j = jnp.asarray(pg_mat.reshape(-1), jnp.int32)
+            cq_j = jnp.arange(bs_i + 1, dtype=np.int32)
+            ckv_j = jnp.arange(bs_i + 1, dtype=np.int32) * (pps_i * 512)
+            dt_j = jnp.asarray([n_act, n_act, n_act], jnp.int32)
+            sp_j = jnp.asarray([sh_pg], jnp.int32) if sh_pg > 0 else None
+            with patch("sglang_tpu.attention.pallas.util.get_torch_tpu_device_kind", return_value="TPU v7"):
+                o_new, kv_new = run_decode_fast_rpa(
+                    q_j, km_j, None, kvc_j, kl_j, pi_j, cq_j, ckv_j, dt_j,
+                    sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                    mode_str=m_new, decode_query_size=1, fused_out_pack=2, prepared_inputs=True,
+                    gate=gt_j, out_norm_eps=1e-5, kv_pack_dense2=d2_i, kv_pack_bd4=bd4_i,
+                    shared_pages=sp_j, interpret=ip,
+                )
+                o_ref, kv_ref = run_decode_fast_rpa(
+                    q_j, km_j, None, kvc_j, kl_j, pi_j, cq_j, ckv_j, dt_j,
+                    sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                    mode_str=m_ref, decode_query_size=1, fused_out_pack=2, prepared_inputs=True,
+                    gate=gt_j, out_norm_eps=1e-5, kv_pack_dense2=d2_i, kv_pack_bd4=bd4_i,
+                    shared_pages=sp_j, interpret=ip,
+                )
+            o_np = np.asarray(o_new, np.float64)[:n_act].ravel()
+            o_ref_np = np.asarray(o_ref, np.float64)[:n_act].ravel()
+            self.assertTrue(np.all(np.isfinite(o_np)), lbl)
+            self.assertTrue(np.all(np.asarray(o_new)[n_act:] == 0), lbl)
+            cos = float(np.dot(o_np, o_ref_np) / (np.linalg.norm(o_np) * np.linalg.norm(o_ref_np) + 1e-12))
+            self.assertGreater(cos, 0.999999, f"{lbl} cos={cos}")
+            self.assertTrue(np.array_equal(np.asarray(kv_new).view(np.uint8), np.asarray(kv_ref).view(np.uint8)), lbl)
+
+        # 3. Standalone & Step (c) TPU7x AOT (<32/63 MiB VMEM) + standalone s3-c16384 scope verification.
+        try:
+            from jax._src import tpu_info  # noqa: F401
+        except ImportError:
+            self.skipTest("jax._src.tpu_info not available")
+
+        s = lambda sh, dt_: jax.ShapeDtypeStruct(sh, dt_)
+        for topo, lbl, bs_a, pps_a, sh_a, d2_a, bd4_a, m_a, want_sub in (
+            ("tpu7x:2x2x2", "sa_bd4_sh64_nonfp8_128k", 64, 264, 64, False, True, "tp16,w8,c1024,batchfull,dyn4k", "RPAd_fast-s3-c8192-shared64"),
+            ("tpu7x:2x2x1", "sa_d2_sh32_nonfp8_128k",  32, 264, 32, True,  False, "w8,c1024,batchfull,dyn4k",    "RPAd_fast-s3-c8192-shared32"),
+            ("tpu7x:2x2x2", "sa_bd4_lc_32k_b64_c16k_s3", 64, 64, 0, False, True, "tp16,w8,c1024,batchfull,dyn4k", "RPAd_fast-s3-c16384-ring4k"),
+            ("tpu7x:2x2x2", "sa_bd4_lc_128k_b16_c16k_s3", 16, 264, 0, False, True, "tp16,w8,c1024,batchfull,dyn4k", "RPAd_fast-s3-c16384-ring4k"),
+            ("tpu7x:2x2x2", "sa_bd4_lc_64k_b64_s2_opt",   64, 128, 0, False, True, "tp16,w8,c1024,s2,batchfull,dyn4k", "RPAd_fast-s2-c16384-ring4k"),
+        ):
+            phys_r = 128 if bd4_a else 256
+            cols = 512 if bd4_a else 1024
+            tpu_devs = topologies.get_topology_desc(topo, platform="tpu").devices
+            mesh = Mesh(np.array(tpu_devs[:1]), ("x",))
+            abs_in = [
+                s((1, bs_a, 8, 2, 128), jnp.bfloat16),
+                s((bs_a, 1, 4, 128), jnp.float8_e4m3fn),
+                s((bs_a, cols), jnp.bfloat16),
+                s((bs_a * pps_a + 16, phys_r, 1, 4, 128), jnp.float8_e4m3fn),
+                s((bs_a,), jnp.int32),
+                s((bs_a * pps_a,), jnp.int32),
+                s((bs_a + 1,), jnp.int32),
+                s((bs_a + 1,), jnp.int32),
+                s((3,), jnp.int32),
+            ]
+            if sh_a > 0:
+                abs_in.append(s((bs_a // sh_a,), jnp.int32))
+            with patch("sglang_tpu.attention.pallas.util.get_torch_tpu_device_kind", return_value="TPU v7"), tpu_info_for_cpu_export():
+                def _fn_w42(q_, km_, gt_, c_, kl_, pi_, cq_, ckv_, dt_, *rest, m_=m_a, d2_=d2_a, b4_=bd4_a):
+                    sp_ = rest[0] if rest else None
+                    return run_decode_fast_rpa(
+                        q_, km_, None, c_, kl_, pi_, cq_, ckv_, dt_,
+                        sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                        mode_str=m_, decode_query_size=1, fused_out_pack=2, prepared_inputs=True,
+                        gate=gt_, out_norm_eps=1e-5, kv_pack_dense2=d2_, kv_pack_bd4=b4_, shared_pages=sp_,
+                    )
+                comp = jax.jit(
+                    jax.shard_map(_fn_w42, mesh=mesh, in_specs=(P(),) * len(abs_in), out_specs=(P(), P()), check_vma=False)
+                ).lower(*abs_in).compile()
+            self.assertGreater(comp.memory_analysis().generated_code_size_in_bytes, 0, lbl)
+            self.assertIn(want_sub, comp.as_text(), lbl)
+            del comp
+            jax.clear_caches()
+            gc.collect()
+
+        with patch.dict("os.environ", {"SGLANG_TPU_MUSE_MK_LC_FULL": "1"}):
+            for tp_c, b_c, pps_c, d2_c, bd4_c in (
+                (16, 64, 132, False, True),
+                (16, 64, 264, False, True),
+                (8,  32, 264, True,  False),
+            ):
+                hlo_c = _compile_step_c_aot(
+                    tp=tp_c, B=b_c, pps=pps_c, sw=-1,
+                    mode=("tp16," if bd4_c else "") + "w8,c1024,batchfull,dyn4k",
+                    dense2=d2_c, bd4=bd4_c, dist_len=4, has_rope=False, allow_large_b=False,
+                )
+                self.assertIn(f"muse_w9_b1_moe_b2_rpad_b{b_c}_tp{tp_c}_", hlo_c)
+
 
 if __name__ == "__main__":
     unittest.main()
