@@ -1637,7 +1637,7 @@ def test_wave11_step_c_rpa_plan_shared_and_large_b():
         slot_full_256,
     ) == (
         "ring4k",
-        3,
+        4,
         8192,
         4,
         64,
@@ -2396,7 +2396,7 @@ def test_wave16_step_c_bd4_swa_s3_b4_and_streamdyn_ring8k():
         slot_dyn,
     ) == (
         "ring4k",
-        3,
+        4,
         8192,
         4,
         64,
@@ -2473,7 +2473,7 @@ def test_wave18_step_c_d2_swa_g4_and_shared64_shsub_aot():
         max_num_seqs=256,
     )
     assert (ok_swa_bd4, grp_swa_bd4, cfg_swa_bd4.num_slots, cfg_swa_bd4.swabatch_group_size, cfg_swa_bd4.fold_col) == (
-        True, True, 3, 8, True
+        True, True, 4, 8, True
     )
 
     cfg_sh_d2, _, _, _, ok_sh_d2 = resolve_step_c_rpa_plan(
@@ -2558,7 +2558,7 @@ def test_wave17_step_c_ring_grp_and_priv_grp_aot_and_interpret():
     )
     assert (ok_64_bd4, one_64_bd4, grp_64_bd4) == (True, False, True)
     assert (cfg_64_bd4.loop_kind, cfg_64_bd4.num_slots, cfg_64_bd4.chunk_sz, cfg_64_bd4.ring_group_size, slot_64_bd4) == (
-        "ring4k", 3, 8192, 4, 64
+        "ring4k", 4, 8192, 4, 64
     )
 
     cfg_8_d2, _, slot_8_d2, grp_8_d2, ok_8_d2 = resolve_step_c_rpa_plan(
@@ -3313,10 +3313,10 @@ def test_wave19_w33_swabatch_g16_g8_step_c_plan_and_aot():
     # Step (c) caps g16 -> g8 (silicon-optimal across B=64/128/256 BD4 and D2; -50% BD4 bkv VMEM).
     plan_cases = [
         # (label, B, sw, pps, phys, d2, bd4, req_g, want_s, want_g)
-        ("tp16_b64_bd4_1k_cap_g16_to_g8", 64, None, 3, 128, False, True, 16, 3, 8),
-        ("tp16_b64_bd4_swa_cap_g16_to_g8", 64, 2049, 8, 128, False, True, 16, 3, 8),
-        ("tp16_b128_bd4_swa_cap_g16_to_g8", 128, 2049, 8, 128, False, True, 16, 3, 8),
-        ("tp16_b256_bd4_swa_cap_g16_to_g8", 256, 2049, 8, 128, False, True, 16, 3, 8),
+        ("tp16_b64_bd4_1k_cap_g16_to_g8", 64, None, 3, 128, False, True, 16, 4, 8),
+        ("tp16_b64_bd4_swa_cap_g16_to_g8", 64, 2049, 8, 128, False, True, 16, 4, 8),
+        ("tp16_b128_bd4_swa_cap_g16_to_g8", 128, 2049, 8, 128, False, True, 16, 4, 8),
+        ("tp16_b256_bd4_swa_cap_g16_to_g8", 256, 2049, 8, 128, False, True, 16, 4, 8),
         ("tp8_b64_d2_1k_cap_g16_to_g4", 64, None, 3, 256, True, False, 16, 4, 4),
         ("tp8_b64_d2_swa_g4_s4", 64, 2049, 8, 256, True, False, 8, 4, 4),
         ("tp8_b128_d2_swa_g4_s4", 128, 2049, 8, 256, True, False, 8, 4, 4),
@@ -5583,7 +5583,7 @@ def test_wave25_w41_512b_g4s3_short2k_bd4_c8k_and_l61_hook():
         )
         assert ok_b and (not one_b) and grp_b
         assert (cfg_b.loop_kind, cfg_b.num_slots, cfg_b.chunk_sz, cfg_b.ring_group_size, spg_b) == (
-            "ring4k", 3, 8192, 4, 64,
+            "ring4k", 4, 8192, 4, 64,
         )
     for opt_bd4, pps_bd4 in ((f"{rm_bd4_8k},c4096", 32), (f"{rm_bd4_8k},c4k", 32), (rm_bd4_8k, 8)):
         cfg_opt, _, spg_opt, grp_opt, ok_opt = mkb.resolve_step_c_rpa_plan(
@@ -6536,17 +6536,19 @@ def test_wave29_b256_nested_scope3_and_tp16_512b_unsplit():
     cfg_512_swa, ob_512, spg_512, gv_512, ok_512 = mkb.resolve_step_c_rpa_plan(
         rm_512, sliding_window=2049, pages_per_seq=8, phys_page_rows=512,
         kv_pack_dense2=False, kv_pack_bd4=False, b_tokens=256, max_num_seqs=256, allow_large_b=True,
+        world_size=16,
     )
-    assert ok_512 and ob_512 and gv_512 and (cfg_512_swa.num_slots, cfg_512_swa.swabatch_group_size, spg_512) == (3, 4, 20)
-    # TP=16 B=256 512B SWA: 15 MiB bkv + 2 MiB init = 17 MiB <= 18 MiB (unsplit).
-    assert 3 * 20 * 512 * 512 + 2 * 256 * 8 * 128 * 4 == 17 * 1024**2
+    assert ok_512 and ob_512 and gv_512 and (cfg_512_swa.num_slots, cfg_512_swa.swabatch_group_size, spg_512) == (4, 4, 20)
+    # TP=16 B=256 512B SWA: 20 MiB bkv <= 20 MiB unsplit (Wave-30 defers init_sv into sibling _run_rpad_inner).
+    assert 4 * 20 * 512 * 512 == 20 * 1024**2
 
     src_k2 = inspect.getsource(mkk2._k2_chip_sharded_3scope_kernel)
     assert "def _run_b2_inner(*b2_refs):" in src_k2
+    assert "def _run_rpad_inner(*rpad_tail_refs)" in src_k2
     assert "pl.run_scoped(_run_b2_inner, *step_b3_scope3_shapes)" in src_k2
-    assert "pl.run_scoped(_run_b3_scope3, *scope2_shapes)" in src_k2
+    assert "pl.run_scoped(_run_b3_scope3, *scope2_shapes[:3])" in src_k2
     src_entry = inspect.getsource(mkk2.b1_moe_b2_rpad_k2_chip_sharded_jax)
-    assert "limit_b = (18 if world_size == 16 else 10) * 1024**2" in src_entry
+    assert "limit_b = (20 if world_size == 16 else 12) * 1024**2" in src_entry
 
     # 2. TPU7x <=63 MiB AOT across all B=256 3-scope live shapes (with tm128=1):
     # - TP=16 B=256 512B full_swa & swa_swa (Full 14M & SWA 17M <= 18M unsplit)
@@ -6626,5 +6628,257 @@ def test_wave29_b256_nested_scope3_and_tp16_512b_unsplit():
     _aot_b256(16, False, True, None, 2049, 33, 8, rm_d2, rm_d2)
     _aot_b256(8, True, False, None, 2049, 33, 8, rm_d2, rm_d2)
     _aot_b256(8, True, False, 2049, 2049, 8, 8, rm_d2, rm_d2)
+    jax.clear_caches()
+    gc.collect()
+
+
+def test_wave30_w46_deferred_rpad_tail_planner_and_5d_seqblk():
+    """Wave-30 (mk-decode-w46): deferred _run_rpad_inner (20M TP=16 / 12M TP=8), BD4/512B/shared64 planner & 5D seqblk."""
+    import gc
+    import inspect
+    import os
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as mkk2
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+
+    # 1. Verify Wave-30 K=2 3-scope sibling _run_rpad_inner + 20M/12M bkv limits + TP=8 after_qkv_fn routing.
+    src_k2 = inspect.getsource(mkk2._k2_chip_sharded_3scope_kernel)
+    assert "def _run_b2_inner(*b2_refs):" in src_k2
+    assert "def _run_rpad_inner(*rpad_tail_refs)" in src_k2
+    assert "pl.run_scoped(_run_rpad_inner, *scope2_shapes[3:])" in src_k2
+    assert "pl.run_scoped(_run_b3_scope3, *scope2_shapes[:3])" in src_k2
+    assert "and not (world_size == 8 and r_pair >= 32)" in src_k2
+    src_entry = inspect.getsource(mkk2.b1_moe_b2_rpad_k2_chip_sharded_jax)
+    assert "limit_b = (20 if world_size == 16 else 12) * 1024**2" in src_entry
+    assert "return bkv_b > limit_b" in src_entry
+
+    # 2. Verify Step (c) planner upgrades & explicit opt-outs.
+    rm_bd4 = "w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4"
+    rm_512 = "w8,batchfull,g4k,foldcol,pbf16,batch4"
+    rm_sh64 = "w8,batchfull,shared64,g4k,foldcol,batch2,batch4"
+
+    # 2a. BD4 SWA B=64/128/256 -> (s=4, g=8, spg=40); s3 opt-out & B=32 stay s=3.
+    for B_s in (64, 128, 256):
+        c, ob, spg, gv, ok = mkb.resolve_step_c_rpa_plan(
+            rm_bd4, sliding_window=2049, pages_per_seq=8, phys_page_rows=128,
+            kv_pack_bd4=True, b_tokens=B_s, max_num_seqs=B_s, allow_large_b=(B_s > 64),
+        )
+        assert ok and ob and gv and (c.num_slots, c.swabatch_group_size, spg) == (4, 8, 40)
+    c_opt, _, _, _, ok_opt = mkb.resolve_step_c_rpa_plan(
+        f"{rm_bd4},s3", sliding_window=2049, pages_per_seq=8, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=256, max_num_seqs=256, allow_large_b=True,
+    )
+    assert ok_opt and (c_opt.num_slots, c_opt.swabatch_group_size) == (3, 8)
+    c_b32, _, _, _, ok_b32 = mkb.resolve_step_c_rpa_plan(
+        rm_bd4, sliding_window=2049, pages_per_seq=8, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=32, max_num_seqs=32, allow_large_b=False,
+    )
+    assert ok_b32 and (c_b32.num_slots, c_b32.swabatch_group_size) == (4, 4)
+
+    # 2b. 512B SWA B=256 TP=16 -> (s=4, g=4, 20M unsplit); TP=8 & B=128 stay (s=3, g=4, 15M).
+    c_512_256, _, spg_512_256, gv_512_256, ok_512_256 = mkb.resolve_step_c_rpa_plan(
+        rm_512, sliding_window=2049, pages_per_seq=8, phys_page_rows=512,
+        b_tokens=256, max_num_seqs=256, allow_large_b=True, world_size=16,
+    )
+    assert ok_512_256 and gv_512_256 and (c_512_256.num_slots, c_512_256.swabatch_group_size, spg_512_256) == (4, 4, 20)
+    c_512_tp8, _, spg_512_tp8, gv_512_tp8, ok_512_tp8 = mkb.resolve_step_c_rpa_plan(
+        rm_512, sliding_window=2049, pages_per_seq=8, phys_page_rows=512,
+        b_tokens=256, max_num_seqs=256, allow_large_b=True, world_size=8,
+    )
+    assert ok_512_tp8 and gv_512_tp8 and (c_512_tp8.num_slots, c_512_tp8.swabatch_group_size, spg_512_tp8) == (3, 4, 20)
+    c_512_128, _, spg_512_128, gv_512_128, ok_512_128 = mkb.resolve_step_c_rpa_plan(
+        rm_512, sliding_window=2049, pages_per_seq=8, phys_page_rows=512,
+        b_tokens=128, max_num_seqs=128, allow_large_b=True, world_size=16,
+    )
+    assert ok_512_128 and gv_512_128 and (c_512_128.num_slots, c_512_128.swabatch_group_size, spg_512_128) == (3, 4, 20)
+
+    # 2c. BD4 8K1K Full (16 <= pps < 64, B=64/128/256) -> (s=4, c=8192, g=4, spg=64); s3 & LC (pps>=64) preserved.
+    for B_f in (64, 128, 256):
+        cf, obf, spgf, gvf, okf = mkb.resolve_step_c_rpa_plan(
+            rm_bd4, sliding_window=None, pages_per_seq=33, phys_page_rows=128,
+            kv_pack_bd4=True, b_tokens=B_f, max_num_seqs=B_f, allow_large_b=(B_f > 64),
+        )
+        assert okf and (not obf) and gvf and (cf.num_slots, cf.chunk_sz, cf.ring_group_size, spgf) == (4, 8192, 4, 64)
+    cf_s3, _, _, _, okf_s3 = mkb.resolve_step_c_rpa_plan(
+        f"{rm_bd4},s3", sliding_window=None, pages_per_seq=33, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=256, max_num_seqs=256, allow_large_b=True,
+    )
+    assert okf_s3 and (cf_s3.num_slots, cf_s3.chunk_sz, cf_s3.ring_group_size) == (3, 8192, 4)
+    cf_lc, _, spg_lc, _, ok_lc = mkb.resolve_step_c_rpa_plan(
+        rm_bd4, sliding_window=None, pages_per_seq=130, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=256, max_num_seqs=256, allow_large_b=True,
+    )
+    assert ok_lc and (cf_lc.num_slots, cf_lc.chunk_sz, cf_lc.ring_group_size, spg_lc) == (2, 16384, 4, 128)
+
+    # 2d. BD4 shared64 64K/128K caps fused K=2 c16k_s2_sub8k -> c8k_s3_sub2k (6 MiB bkv, spg=32); explicit c16384 honored.
+    for pps_sh in (136, 264):
+        csh, obsh, spg_sh, gv_sh, ok_sh = mkb.resolve_step_c_rpa_plan(
+            rm_sh64, sliding_window=None, pages_per_seq=pps_sh, phys_page_rows=128,
+            kv_pack_bd4=True, b_tokens=64, max_num_seqs=64, shared_group_size=64,
+            has_shared_prefix=True, allow_large_b=True,
+        )
+        assert ok_sh and (not obsh) and (not gv_sh)
+        assert (csh.loop_kind, csh.num_slots, csh.chunk_sz, csh.sh_sub_chunk, spg_sh) == (
+            "shared64", 3, 8192, 2048, 32,
+        )
+    csh_exp, _, _, _, ok_sh_exp = mkb.resolve_step_c_rpa_plan(
+        f"{rm_sh64},c16384", sliding_window=None, pages_per_seq=264, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=64, max_num_seqs=64, shared_group_size=64,
+        has_shared_prefix=True, allow_large_b=True,
+    )
+    assert ok_sh_exp and csh_exp.chunk_sz == 16384
+
+    # 3. 5D write_decode_kv_multi_layer_jax Seq-Block Ping-Pong (use_seqblk_5d, blk_r=16, n_wr_layers>=24, B>=128):
+    # Bit-exact 0.0 parity under detect_races=True, uninitialized_memory="nan" across ALL edge cases:
+    # full 128 (mixed/all-RMW/0-RMW), partial tail 103, sub-block 11, non-iota slow path, and empty 0!
+    interp = pltpu.InterpretParams(detect_races=True, uninitialized_memory="nan")
+    rng = np.random.default_rng(3046)
+    for bd4_5d in (True, False):
+        d2_5d = not bd4_5d
+        n_lay, B_5d, phys_5d, pf_5d = 24, 128, (8 if bd4_5d else 16), (4 if bd4_5d else 2)
+        pg_sz_5d = phys_5d * pf_5d
+        pps_5d = 2
+        n_pgs_5d = B_5d * pps_5d + 16
+        max_kvl_5d = pps_5d * pg_sz_5d - 1
+        kv_in_5d = tuple(
+            jnp.array((rng.normal(0, 0.25, (B_5d, 1, 4, 128))).astype(np.float32), jnp.float8_e4m3fn)
+            for _ in range(n_lay)
+        )
+        caches_5d = tuple(
+            jnp.array((rng.normal(0, 0.25, (n_pgs_5d, phys_5d, 1, 4, 128))).astype(np.float32), jnp.float8_e4m3fn)
+            for _ in range(n_lay)
+        )
+        pi_5d = jnp.array(rng.permutation(n_pgs_5d)[: B_5d * pps_5d], jnp.int32)
+        ckv_5d = jnp.arange(B_5d + 1, dtype=jnp.int32) * (pps_5d * pg_sz_5d)
+
+        cases_5d = [
+            ("full_mixed", B_5d, rng.integers(1, max_kvl_5d, size=(B_5d,), dtype=np.int32), np.arange(B_5d + 1, dtype=np.int32)),
+            ("full_0rmw", B_5d, (rng.integers(0, max_kvl_5d // pf_5d, size=(B_5d,), dtype=np.int32) * pf_5d + 1).astype(np.int32), np.arange(B_5d + 1, dtype=np.int32)),
+            ("tail_103", 103, rng.integers(1, max_kvl_5d, size=(B_5d,), dtype=np.int32), np.arange(B_5d + 1, dtype=np.int32)),
+            ("subblk_11", 11, rng.integers(1, max_kvl_5d, size=(B_5d,), dtype=np.int32), np.arange(B_5d + 1, dtype=np.int32)),
+            ("non_iota", 40, rng.integers(1, max_kvl_5d, size=(B_5d,), dtype=np.int32), np.concatenate([[0, 0], np.arange(1, B_5d, dtype=np.int32)])),
+            ("empty_0", 0, rng.integers(1, max_kvl_5d, size=(B_5d,), dtype=np.int32), np.arange(B_5d + 1, dtype=np.int32)),
+        ]
+        for cname_5d, n_act_5d, kvl_np, cuq_np in cases_5d:
+            kvl_j = jnp.array(kvl_np, jnp.int32)
+            cuq_j = jnp.array(cuq_np, jnp.int32)
+            dist_j = jnp.array([n_act_5d, n_act_5d, n_act_5d], jnp.int32)
+            got = mkb.write_decode_kv_multi_layer_jax(
+                kv_in_5d, caches_5d, kvl_j, pi_5d, cuq_j, ckv_5d, dist_j,
+                kv_pack_dense2=d2_5d, kv_pack_bd4=bd4_5d, assume_decode_q1=True, interpret=interp,
+            )
+            # Cross-check against per-layer reference on representative layers 0, 11, 23.
+            for li_chk in (0, 11, 23):
+                ref_i = mkb.write_decode_kv_merged_jax(
+                    kv_in_5d[li_chk], caches_5d[li_chk], kvl_j, pi_5d, cuq_j, ckv_5d, dist_j,
+                    kv_pack_dense2=d2_5d, kv_pack_bd4=bd4_5d, interpret=interp,
+                )
+                md = float(np.max(np.abs(np.asarray(got[li_chk], np.float32) - np.asarray(ref_i, np.float32))))
+                assert md == 0.0, f"5D seqblk bd4={bd4_5d} {cname_5d} lay={li_chk} md={md}"
+
+    # 4. TPU7x <=63 MiB AOT across Wave-30 live shapes (5D seqblk + K=2 TP=8/TP=16 + BD4 shared64 128K).
+    tpu8 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    mesh8 = Mesh(np.array(sorted(tpu8, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    tpu16 = topologies.get_topology_desc("tpu7x:2x4x1", platform="tpu").devices
+    mesh16 = Mesh(np.array(sorted(tpu16, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    s = jax.ShapeDtypeStruct
+
+    for bd4_a, mesh_a in ((True, mesh16), (False, mesh8)):
+        phys_a = 128 if bd4_a else 256
+        kw_sh = (
+            tuple(s((256, 1, 4, 128), jnp.float8_e4m3fn, sharding=NamedSharding(mesh_a, P())) for _ in range(29)),
+            tuple(s((256, phys_a, 1, 4, 128), jnp.float8_e4m3fn, sharding=NamedSharding(mesh_a, P())) for _ in range(29)),
+            s((256,), jnp.int32, sharding=NamedSharding(mesh_a, P())),
+            s((256 * 8,), jnp.int32, sharding=NamedSharding(mesh_a, P())),
+            s((257,), jnp.int32, sharding=NamedSharding(mesh_a, P())),
+            s((257,), jnp.int32, sharding=NamedSharding(mesh_a, P())),
+            s((3,), jnp.int32, sharding=NamedSharding(mesh_a, P())),
+        )
+        with jax.set_mesh(mesh_a):
+            hlo_kw = jax.jit(jax.shard_map(
+                lambda kv, c, kl, pi, cq, ckv, di, _b=bd4_a: mkb.write_decode_kv_multi_layer_jax(
+                    kv, c, kl, pi, cq, ckv, di, kv_pack_dense2=(not _b), kv_pack_bd4=_b, assume_decode_q1=True,
+                ),
+                mesh=mesh_a,
+                in_specs=((P(),) * 29, (P(),) * 29, P(), P(), P(), P(), P()),
+                out_specs=(P(),) * 29,
+                check_vma=False,
+            )).lower(*kw_sh).compile().as_text()
+        assert "StepC_write_kv_multi_" in hlo_kw
+
+    def _aot_k2(ws, rows, d2, bd4, sw_a, sw_b, pps_a, pps_b, rm_a, rm_b, dist_a_len=3):
+        mesh = mesh8 if ws == 8 else mesh16
+        o_in = 8192 // ws
+        qkv_c = 1280 if ws == 8 else 640
+        pre_c, post_c, n_loc, nrep = 2048, 4096, 256 // ws, 4
+        phys = 128 if bd4 else (256 if d2 else 512)
+        v_cols = 8 * 8192 + pre_c + 4096 + 4096 + post_c + qkv_c + o_in
+        st_rows = rows // (ws // 2)
+        n_pg_a = min(rows * pps_a, 4096)
+
+        def _lay(n_pg):
+            return [
+                s((o_in, 8192), jnp.float8_e4m3fn), s((8192, pre_c), jnp.float8_e4m3fn),
+                s((8192, 256), jnp.bfloat16), s((1, 256), jnp.float32),
+                s((n_loc, 4096, 8192), jnp.float4_e2m1fn), s((n_loc, 8, 8192), jnp.bfloat16),
+                s((n_loc, 4096, 4096), jnp.float4_e2m1fn), s((n_loc, 8, 4096), jnp.bfloat16),
+                s((4096, post_c), jnp.float8_e4m3fn), s((8192, qkv_c), jnp.float8_e4m3fn),
+                s((8192, o_in), jnp.float8_e4m3fn), s((1, v_cols), jnp.float32),
+                s((n_pg, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            ]
+
+        rep = [
+            s((nrep, 4096, 8192), jnp.float4_e2m1fn), s((nrep, 8, 8192), jnp.bfloat16),
+            s((nrep, 4096, 4096), jnp.float4_e2m1fn), s((nrep, 8, 4096), jnp.bfloat16),
+            s((4, ws * nrep), jnp.int32),
+        ]
+        in_s = [
+            s((1,), jnp.int32), s((st_rows, 8192), jnp.float32), s((rows, o_in), jnp.bfloat16),
+            s((rows,), jnp.int32), s((rows * pps_a,), jnp.int32), s((rows + 1,), jnp.int32), s((rows + 1,), jnp.int32),
+            s((dist_a_len,), jnp.int32),
+            *_lay(n_pg_a), *_lay(rows * pps_b),
+            s((rows, 2, 128), jnp.float32), s((4,), jnp.float32), s((4,), jnp.float32),
+            *rep, *rep, s((rows * pps_b,), jnp.int32), s((3,), jnp.int32),
+        ]
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+                "SGLANG_TPU_KV_PACK_DENSE2": "1" if d2 else "0",
+                "SGLANG_TPU_KV_PACK_BD4": "1" if bd4 else "0",
+            },
+        ), jax.set_mesh(mesh):
+            sh = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh, P())) for x in in_s)
+            hlo = jax.jit(jax.shard_map(
+                lambda *a: mkk2.b1_moe_b2_rpad_k2_chip_sharded_jax(
+                    *a[:8], *a[8:21], *a[21:34],
+                    cos_sin_step=a[34], page_indices_b=a[47], distribution_b=a[48],
+                    rep_w1_a=a[37], rep_s1_a=a[38], rep_w2_a=a[39], rep_s2_a=a[40], replica_meta_a=a[41],
+                    rep_w1_b=a[42], rep_s1_b=a[43], rep_w2_b=a[44], rep_s2_b=a[45], replica_meta_b=a[46],
+                    free_params_a=a[35], free_params_b=a[36], world_size=ws,
+                    has_rope_a=(sw_a is not None), has_rope_b=(sw_b is not None),
+                    rpa_sliding_window_a=sw_a, rpa_sliding_window_b=sw_b,
+                    rpa_mode_str_a=rm_a, rpa_mode_str_b=rm_b,
+                    kv_pack_dense2=d2, kv_pack_bd4=bd4, replica_cost_mode="tiles",
+                    allow_large_b=True,
+                ),
+                mesh=mesh, in_specs=(P(),) * len(in_s), out_specs=(P(),) * 4, check_vma=False,
+            )).lower(*sh).compile().as_text()
+        assert f"muse_w20_k2_rpad_b{rows}_tp{ws}_" in hlo and "conditional(" not in hlo
+        jax.clear_caches()
+        gc.collect()
+
+    _aot_k2(8, 256, True, False, 2049, 2049, 8, 8, rm_bd4, rm_bd4)
+    _aot_k2(8, 256, False, False, 2049, 2049, 8, 8, rm_512, rm_512)
+    _aot_k2(16, 256, False, False, 2049, 2049, 8, 8, rm_512, rm_512)
+    _aot_k2(16, 256, False, True, None, 2049, 33, 8, rm_bd4, rm_bd4)
+    _aot_k2(16, 64, False, True, None, 2049, 264, 8, rm_sh64, rm_bd4, dist_a_len=4)
     jax.clear_caches()
     gc.collect()
