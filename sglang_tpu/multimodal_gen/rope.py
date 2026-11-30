@@ -1,18 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Rotary embedding without stride-2 lane access, for TPU workers.
+"""Rotary embedding without stride-2 lane access or complex arithmetic, for TPU workers.
 
 Runtime patch, tracked debt:
 - Why: ``apply_rotary_embedding_native`` reads the last dim with stride 2, and
   torch_tpu re-lays out those lane slices (~0.13 s per Wan2.2-A14B step).
+  Z-Image (and Ming-Image, on its blocks) builds a complex table for its
+  ``[S, D/2]`` RoPE caches, which ``RotaryEmbedding.forward_native`` rotates as
+  complex64 products over q and k (``view_as_complex``): 0.092 s per Z-Image
+  denoise step against 0.054 s with the pair swap (tpu7x, Ulysses 8, CFG).
 - How: :func:`install` rebinds ``apply_rotary_embedding`` in
   ``sglang.multimodal_gen.runtime.layers.rotary_embedding.utils``, the name the
-  non-neox ``_apply_rotary_emb`` path calls.
+  non-neox ``_apply_rotary_emb`` path calls; builds Z-Image's ``[S, D/2]`` RoPE
+  caches without the complex table (:func:`build_rope_cache_without_complex`);
+  and registers :func:`rotary_embedding_forward_tpu` as ``RotaryEmbedding``'s
+  ``tpu`` forward, which rotates the cos|sin cache those calls then pass
+  through that path. The compiled Z-Image and Ming-Image blocks carry no
+  complex tensors.
 - Upstream PR or issue: none.
 - Remove when: the diffusion kernel registry accepts a platform-provided rotary
-  implementation, or torch_tpu lowers stride-2 lane slices without a relayout.
+  implementation, or torch_tpu lowers stride-2 lane slices without a relayout
+  and complex64 products as fast as the pair swap.
 """
 
 from __future__ import annotations
+
+from typing import Optional
 
 import torch
 from torch import Tensor
@@ -69,8 +81,105 @@ def apply_rotary_embedding_pair_swap(
     return (x.float() * cos + torch.matmul(x, rot).float() * sin).to(x.dtype)
 
 
+# bfloat16 rotates through the pair swap and float32 through the strided form,
+# both in float32 with one rounding, as the complex product does. float16 calls
+# keep forward_native.
+_CACHE_ROTATION_DTYPES = (torch.bfloat16, torch.float32)
+
+
+def rotary_embedding_forward_tpu(
+    self,
+    positions: Optional[Tensor] = None,
+    query: Optional[Tensor] = None,
+    key: Optional[Tensor] = None,
+    position_offset: int = 0,
+    cos: Optional[Tensor] = None,
+    sin: Optional[Tensor] = None,
+    complex_freqs: Optional[Tensor] = None,
+    cos_sin_cache: Optional[Tensor] = None,
+    offsets: Optional[Tensor] = None,
+    **kwargs,
+) -> tuple[Tensor, Tensor]:
+    """``RotaryEmbedding.forward_native`` with cos|sin-cache-only calls through the pair swap.
+
+    With caches from :func:`build_rope_cache_without_complex`, Z-Image's
+    attention passes a ``[rows, D]`` float32 cos|sin cache with
+    ``positions=None`` and neither ``complex_freqs`` nor cos/sin. For a full
+    interleaved rotation of 4D bfloat16 or float32 q/k, cos and sin are the
+    cache rows forward_native reads (``position_offset`` onward), rotated
+    through ``_apply_cos_sin``: one float32 evaluation and one rounding, as
+    ``_apply_rotary_emb_complex`` rotates the complex table built from the same
+    rows. Other calls run ``forward_native``.
+    """
+    if (
+        cos is None
+        and sin is None
+        and complex_freqs is None
+        and positions is None
+        and cos_sin_cache is not None
+        and cos_sin_cache.dim() == 2
+        and cos_sin_cache.shape[-1] == self.rotary_dim
+        and not self.use_precomputed_cache
+        and self._is_complex_style
+        and self._is_full_rotation
+        and query is not None
+        and key is not None
+        and query.dim() == 4
+        and key.dim() == 4
+        and query.dtype in _CACHE_ROTATION_DTYPES
+        and key.dtype == query.dtype
+        and cos_sin_cache.shape[0] >= position_offset + query.shape[1]
+    ):
+        rows = cos_sin_cache[position_offset : position_offset + query.shape[1]]
+        cos, sin = rows.chunk(2, dim=-1)
+        return self._apply_cos_sin(query, key, cos, sin)
+    return self.forward_native(
+        positions=positions,
+        query=query,
+        key=key,
+        position_offset=position_offset,
+        cos=cos,
+        sin=sin,
+        complex_freqs=complex_freqs,
+        cos_sin_cache=cos_sin_cache,
+        offsets=offsets,
+        **kwargs,
+    )
+
+
+_ORIGINAL_BUILD_ROPE_CACHE = None
+
+
+def build_rope_cache_without_complex(freqs_cis):
+    """``ZImageTransformer2DModel._build_rope_cache`` without the complex table.
+
+    The attention then passes the float32 cos|sin cache alone, which
+    :func:`rotary_embedding_forward_tpu` rotates from.
+    """
+    cos_sin_cache, positions, _ = _ORIGINAL_BUILD_ROPE_CACHE(freqs_cis)
+    return cos_sin_cache, positions, None
+
+
 def install() -> None:
     """Route diffusion RoPE through :func:`apply_rotary_embedding_pair_swap`."""
-    from sglang.multimodal_gen.runtime.layers.rotary_embedding import utils
+    global _ORIGINAL_BUILD_ROPE_CACHE
+    from sglang.multimodal_gen.runtime.layers.custom_op import CustomOp
+    from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
+        RotaryEmbedding,
+        utils,
+    )
+    from sglang.multimodal_gen.runtime.models.dits.zimage import (
+        ZImageTransformer2DModel,
+    )
 
     utils.apply_rotary_embedding = apply_rotary_embedding_pair_swap
+    # TpuOOTPlatform.get_dispatch_key_name(); RotaryEmbedding modules built
+    # after this (the worker installs before it loads a model) take it.
+    CustomOp.register_oot_forward(
+        RotaryEmbedding, fn=rotary_embedding_forward_tpu, platform_key="tpu"
+    )
+    if _ORIGINAL_BUILD_ROPE_CACHE is None:
+        _ORIGINAL_BUILD_ROPE_CACHE = ZImageTransformer2DModel._build_rope_cache
+    ZImageTransformer2DModel._build_rope_cache = staticmethod(
+        build_rope_cache_without_complex
+    )
