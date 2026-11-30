@@ -7363,10 +7363,10 @@ def test_wave33_w49_bd4_b16_b8_c16k_s3_and_d2_sh64_pg4_aot():
     for B_o, rm_o, pps_o, want_c, want_s in (
         (16, f"{rm_bd4_fp8},c8192", 264, 8192, 4),
         (16, f"{rm_bd4_fp8},shc4096", 264, 4096, 4),
-        (16, rm_bd4_bf16, 264, 8192, 4),
+        (16, rm_bd4_bf16, 264, 16384, 3),
         (16, rm_bd4_fp8, 33, 8192, 4),
         (8,  f"{rm_bd4_fp8},c8192", 264, 8192, 4),
-        (8,  rm_bd4_bf16, 264, 8192, 4),
+        (8,  rm_bd4_bf16, 264, 16384, 3),
         (8,  rm_bd4_fp8, 33, 8192, 4),
     ):
         co, _, _, _, oko = mkb.resolve_step_c_rpa_plan(
@@ -7905,4 +7905,149 @@ def test_wave35_w51_512b_sh64_q1024_and_bd4_b16_short_c4k_aot():
         )
         assert "muse_w9_b1_moe_b2_rpad_b64_tp8_" in hlo_k1
     jax.clear_caches()
+    gc.collect()
+
+
+def test_wave36_w52_bd4_sh8_sh16_bf16_c16k_sub0_pg48_aot():
+    """Verify w52 BD4 B=8/B=16 shared8/shared16 !shfp8 & shfp8 c=16384 s=3 sub=0 pg=4/8 + K=1/K=2 TPU7x AOT."""
+    import gc
+    import os
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_b16_kernel as mkb16
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as mkk2
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+
+    rm_bf = "tp16,w8,c4096,shared64,q256,pbf16,batchfull,foldcol,noadapt,s4,batch4"
+    rm_fp = f"{rm_bf},shfp8"
+
+    # 1. Both B=8 & B=16 and both !shfp8 & shfp8 promote to c=16384 s=3 sub=0 pg=4/8 (spg=32, 6 MiB) for pps>=64.
+    for B_sh in (8, 16):
+        for rm_m, is_fp in ((rm_bf, False), (rm_fp, True)):
+            for pps_lc in (136, 264, 520):
+                c, _, spg, _, ok = mkb.resolve_step_c_rpa_plan(
+                    rm_m, sliding_window=None, pages_per_seq=pps_lc, phys_page_rows=128,
+                    kv_pack_bd4=True, b_tokens=B_sh, max_num_seqs=B_sh, shared_group_size=B_sh,
+                    has_shared_prefix=True, world_size=16, k2_fused=True,
+                )
+                assert ok and (
+                    c.loop_kind, c.chunk_sz, c.num_slots, c.sh_sub_chunk,
+                    bool(c.shared_fp8_qkpv), c.priv_group_size, c.priv_blk_pages, spg,
+                ) == (f"shared{B_sh}", 16384, 3, 0, is_fp, 4, 8, 32)
+
+    # 2. Opt-outs (c8192, shc4096, shsub1k/2k/4k, noprivgrp, pps<64) & B=64 unaffected.
+    for B_o, rm_o, pps_o, want in (
+        (8,  f"{rm_bf},c8192",     264, (8192, 4, 1024, 4, 4)),
+        (16, f"{rm_bf},c8192",     264, (8192, 4, 1024, 4, 4)),
+        (8,  f"{rm_bf},shc4096",   264, (4096, 4, 1024, 4, 4)),
+        (8,  f"{rm_bf},shsub1k",   264, (16384, 3, 1024, 4, 8)),
+        (16, f"{rm_bf},shsub2k",   264, (16384, 3, 2048, 4, 8)),
+        (8,  f"{rm_bf},shsub4k",   264, (16384, 3, 4096, 4, 8)),
+        (8,  f"{rm_bf},noprivgrp", 264, (16384, 3, 0, 1, 0)),
+        (8,  rm_bf,                 33, (8192, 4, 1024, 1, 0)),
+    ):
+        co, _, _, _, oko = mkb.resolve_step_c_rpa_plan(
+            rm_o, sliding_window=None, pages_per_seq=pps_o, phys_page_rows=128,
+            kv_pack_bd4=True, b_tokens=B_o, max_num_seqs=B_o, shared_group_size=B_o,
+            has_shared_prefix=True, world_size=16, k2_fused=True,
+        )
+        assert oko and (co.chunk_sz, co.num_slots, co.sh_sub_chunk, co.priv_group_size, co.priv_blk_pages) == want
+
+    c64_bf, _, _, _, ok64 = mkb.resolve_step_c_rpa_plan(
+        "tp16,w8,c4096,shared64,q256,pbf16,batchfull,foldcol,noadapt,batch4",
+        sliding_window=None, pages_per_seq=264, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=64, max_num_seqs=64, shared_group_size=64,
+        has_shared_prefix=True, allow_large_b=True, world_size=16, k2_fused=True,
+    )
+    assert ok64 and (c64_bf.chunk_sz, c64_bf.num_slots, c64_bf.sh_sub_chunk) == (8192, 3, 1024)
+
+    # 3. TPU7x <=63.94 MiB AOT: K=2 (B=8/B=16 !shfp8 & B=8 shfp8) + K=1 replicated_b16 (B=8/B=16 !shfp8).
+    tpu16 = topologies.get_topology_desc("tpu7x:2x4x1", platform="tpu").devices
+    mesh16 = Mesh(np.array(sorted(tpu16, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    s = jax.ShapeDtypeStruct
+    H, o_in, qkv_c, pre_c, post_c, n_loc, nrep = 8192, 512, 640, 256, 512, 16, 4
+    v_cols = 8 * H + pre_c + 4096 + 4096 + post_c + qkv_c + o_in
+
+    with mock.patch.dict(
+        os.environ,
+        {
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+            "SGLANG_TPU_KV_PACK_DENSE2": "0",
+            "SGLANG_TPU_KV_PACK_BD4": "1",
+        },
+    ), jax.set_mesh(mesh16):
+        for B_k2, rm_k2 in ((8, rm_bf), (16, rm_bf), (8, rm_fp)):
+            pps_a = 520
+            def _lay(n_pg):
+                return [
+                    s((o_in, H), jnp.float8_e4m3fn), s((H, pre_c), jnp.float8_e4m3fn),
+                    s((H, 256), jnp.bfloat16), s((1, 256), jnp.float32),
+                    s((n_loc, 4096, 8192), jnp.float4_e2m1fn), s((n_loc, 8, 8192), jnp.bfloat16),
+                    s((n_loc, 4096, 4096), jnp.float4_e2m1fn), s((n_loc, 8, 4096), jnp.bfloat16),
+                    s((4096, post_c), jnp.float8_e4m3fn), s((H, qkv_c), jnp.float8_e4m3fn),
+                    s((H, o_in), jnp.float8_e4m3fn), s((1, v_cols), jnp.float32),
+                    s((n_pg, 128, 1, 4, 128), jnp.float8_e4m3fn),
+                ]
+            rep_t = [
+                s((nrep, 4096, 8192), jnp.float4_e2m1fn), s((nrep, 8, 8192), jnp.bfloat16),
+                s((nrep, 4096, 4096), jnp.float4_e2m1fn), s((nrep, 8, 4096), jnp.bfloat16),
+                s((4, 16 * nrep), jnp.int32),
+            ]
+            in_s = [
+                s((1,), jnp.int32), s((B_k2, H), jnp.float32), s((B_k2, o_in), jnp.bfloat16),
+                s((B_k2,), jnp.int32), s((B_k2 * pps_a,), jnp.int32), s((B_k2 + 1,), jnp.int32), s((B_k2 + 1,), jnp.int32),
+                s((4,), jnp.int32), *_lay(4096), *_lay(B_k2 * 8),
+                s((B_k2, 2, 128), jnp.float32), s((4,), jnp.float32), s((4,), jnp.float32),
+                *rep_t, *rep_t, s((B_k2 * 8,), jnp.int32), s((3,), jnp.int32),
+            ]
+            sh = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh16, P())) for x in in_s)
+            hlo = jax.jit(jax.shard_map(
+                lambda *a, _rm=rm_k2: mkk2.b1_moe_b2_rpad_k2_replicated_b16_jax(
+                    *a[:8], *a[8:21], *a[21:34],
+                    cos_sin_step=a[34], page_indices_b=a[47], distribution_b=a[48],
+                    rep_w1_a=a[37], rep_s1_a=a[38], rep_w2_a=a[39], rep_s2_a=a[40], replica_meta_a=a[41],
+                    rep_w1_b=a[42], rep_s1_b=a[43], rep_w2_b=a[44], rep_s2_b=a[45], replica_meta_b=a[46],
+                    free_params_a=a[35], free_params_b=a[36], world_size=16,
+                    has_rope_a=False, has_rope_b=True, rpa_sliding_window_a=None, rpa_sliding_window_b=2049,
+                    rpa_mode_str_a=_rm, rpa_mode_str_b=_rm,
+                    kv_pack_dense2=False, kv_pack_bd4=True, replica_cost_mode="tiles",
+                ),
+                mesh=mesh16, in_specs=(P(),) * len(in_s), out_specs=(P(),) * 4, check_vma=False,
+            )).lower(*sh).compile().as_text()
+            assert f"muse_w20_k2_rep_rpad_b{B_k2}_tp16_" in hlo and "conditional(" not in hlo
+            jax.clear_caches()
+
+        for B_k1 in (8, 16):
+            specs_k1 = [
+                s((16,), jnp.int32), s((B_k1, H), jnp.float32), s((B_k1, o_in), jnp.bfloat16),
+                s((o_in, H), jnp.float8_e4m3fn), s((1, H), jnp.float32), s((1, H), jnp.float32),
+                s((1, H), jnp.float32), s((1, H), jnp.float32), s((H, pre_c), jnp.float8_e4m3fn),
+                s((1, pre_c), jnp.float32), s((H, 256), jnp.bfloat16), s((1, 4096), jnp.float32),
+                s((1, 256), jnp.float32),
+                s((n_loc, 4096, 8192), jnp.float4_e2m1fn), s((n_loc, 8, 8192), jnp.bfloat16),
+                s((n_loc, 4096, 4096), jnp.float4_e2m1fn), s((n_loc, 8, 4096), jnp.bfloat16),
+                s((1, 4096), jnp.float32), s((4096, post_c), jnp.float8_e4m3fn), s((1, post_c), jnp.float32),
+                s((1, H), jnp.float32), s((1, H), jnp.float32), s((1, H), jnp.float32), s((1, H), jnp.float32),
+                s((H, qkv_c), jnp.float8_e4m3fn), s((1, qkv_c), jnp.float32),
+                s((H, o_in), jnp.float8_e4m3fn), s((1, o_in), jnp.float32),
+                s((2048, 128, 1, 4, 128), jnp.float8_e4m3fn), s((B_k1,), jnp.int32), s((B_k1 * 264,), jnp.int32),
+                s((B_k1 + 1,), jnp.int32), s((B_k1 + 1,), jnp.int32), s((4,), jnp.int32),
+            ]
+            sh_k1 = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh16, P())) for x in specs_k1)
+            hlo_k1 = jax.jit(jax.shard_map(
+                lambda *a: mkb16.b1_moe_b2_rpad_replicated_b16_jax(
+                    *a[:28], kv_cache_fused=a[28], kv_lens=a[29], page_indices=a[30],
+                    cu_q_lens=a[31], cu_kv_lens=a[32], distribution=a[33],
+                    world_size=16, rpa_sliding_window=None,
+                    rpa_mode_str=rm_bf, kv_pack_dense2=False, kv_pack_bd4=True,
+                ),
+                mesh=mesh16, in_specs=(P(),) * len(specs_k1), out_specs=(P(),) * 3, check_vma=False,
+            )).lower(*sh_k1).compile().as_text()
+            assert f"b{B_k1}_tp16_" in hlo_k1
+            jax.clear_caches()
     gc.collect()

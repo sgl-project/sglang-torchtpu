@@ -3412,24 +3412,24 @@ def resolve_step_c_rpa_plan(
         and kv_pack_bd4
         and page_size >= 512
         and pages_per_seq >= 64
-        and cfg_rpa.shared_fp8_qkpv
         and cfg_rpa.chunk_sz <= 16384
         and not (raw_toks & {"shc4096", "shc1024", "c2048", "c8192", "c8k", "s2"})
         and 3 * max(1, 16384 // max(page_size, 1)) * phys_page_rows <= max_bkv_rows
     ):
-        # Wave-33 (w49): on BD4 B=16/B=8 shared16/shared8 shfp8 (e.g. u222/pd222-p64k/128k/256k-b16s
-        # & c8), c=16384 s=3 sub=0 (6 MiB bkv, matching priv_blk_pages=8 for shared16) avoids the
-        # s=4 VMEM spill wall (+10 us) and beats c=8192 s=4 by -16.73/-21.65/-21.79 us/pair
-        # (-5.97%/-7.55%/-6.70%) on B=16 and -7.40/-6.36 us/pair (-3.16%/-2.47%) on B=8.
+        # Wave-33/36 (w49/w52): on BD4 B=16/B=8 shared16/shared8 (both shfp8 & !shfp8, e.g.
+        # u222/pd222-p64k/128k/256k-b16s & c8), c=16384 s=3 sub=0 pg=4/8 (6 MiB bkv) avoids the
+        # s=4 VMEM spill wall (+10 us) and beats c=8192 s=4 across shfp8 (-16.7..-21.8 us B=16,
+        # -7.4..-9.0 us B=8 incl. -1.2..-1.6 us from pg=4/8) and !shfp8 (-11.6/-22.2/-43.4 us/pair
+        # = -5.1%/-8.9%/-14.9% on B=8 and -10.4/-16.3/-28.6 us/pair = -3.6%/-5.4%/-8.0% on B=16).
         c_pgs = max(1, 16384 // max(page_size, 1))
-        use_bd4_sh16_pg4 = (
-            sh_grp >= 16
+        use_bd4_sh_pg4 = (
+            sh_grp >= 8
             and not (raw_toks & {"noprivgrp", "b1", "nobatch4", "noringgrp"})
         )
-        eff_pg = 4 if use_bd4_sh16_pg4 else cfg_rpa.priv_group_size
+        eff_pg = 4 if use_bd4_sh_pg4 else cfg_rpa.priv_group_size
         eff_pbp = (
             max(cfg_rpa.priv_blk_pages, min(8, c_pgs))
-            if use_bd4_sh16_pg4
+            if use_bd4_sh_pg4
             else cfg_rpa.priv_blk_pages
         )
         cfg_rpa = dataclasses.replace(
