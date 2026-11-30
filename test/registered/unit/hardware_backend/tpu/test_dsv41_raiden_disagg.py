@@ -1187,16 +1187,16 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
         import jax
         import jax.numpy as jnp
 
-        from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.cache import (
+        from sglang_tpu.kernels.index_selection.fp8.cache import (
             PackedFP8Layout,
-        )
-        from sglang_tpu.kernels.deepseek_v41.index_selection.selection import (
-            prepare_fp8_candidates,
-            select_fp8_indexer_jax,
-            select_fp8_prepared,
         )
         from sglang_tpu.models.deepseek_v41.kernels.csa2.cache import (
             gather_csa2_kv_sc,
+        )
+        from sglang_tpu.models.deepseek_v41.kernels.index_candidates.selection import (
+            prepare_fp8_candidates,
+            select_fp8_indexer_jax,
+            select_fp8_prepared,
         )
         from sglang_tpu.models.deepseek_v41.ops.csa2 import (
             _publish_main,
