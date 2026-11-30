@@ -543,6 +543,15 @@ class KernelConfig:
     # ids and the decisions as its scalar operands. The same ring, positions
     # and outputs (bit-identical).
     ring_draft_epilogue_kernel: bool = False
+    # With ring_draft_epilogue_kernel: the verify-and-draft op runs no greedy
+    # decisions kernel. The draft kernel already gathers every verify row's
+    # target (its 31-peer argmax round); it matches the verify's draft tokens
+    # against them (its count and bonus, sampling.verify_acceptance's greedy
+    # decisions) and the KDA and cache commits follow it with its decisions.
+    # Fixed counts (cold rows, synthetic draws) and sampled requests'
+    # decisions reach the draft as before. The same decisions for finite
+    # logits (bit-identical).
+    ring_draft_decides: bool = False
     # MLA DSpark drafts with FP8 pools: the DCP attention stages its pages as
     # [span * 512, 640] in the MXU's native tile (each page DMA retiles a pool
     # block, as attention DP2's plain decode does) instead of the pool's

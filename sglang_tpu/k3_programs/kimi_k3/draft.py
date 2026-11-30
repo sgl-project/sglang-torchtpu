@@ -282,6 +282,7 @@ class DsparkDraft:
             ring_fresh=kernel_config.active().ring_draft_ring_fresh,
             markov_trim=kernel_config.active().ring_draft_markov_trim,
             epilogue_kernel=kernel_config.active().ring_draft_epilogue_kernel,
+            decides=kernel_config.active().ring_draft_decides,
         )
         self.mesh, self.rank = kernel_mesh(AXIS, TP_SIZE)
         if self.rank == 0:
@@ -534,7 +535,13 @@ class DsparkDraft:
         dspark, rows, names = self.dspark, self.dspark.ROWS, self.names
         epilogue = self.config.epilogue_kernel
         local = dspark.make_fused_draft(
-            self.config, self.mesh, rows, requests=1, local_only=True, epilogue=epilogue
+            self.config,
+            self.mesh,
+            rows,
+            requests=1,
+            local_only=True,
+            epilogue=epilogue,
+            decides=self.config.decides,
         )
         count = len(names)
         lean = self.config.lean_epilogue

@@ -97,6 +97,10 @@ class DraftConfig:
     # the ring without writing it back and returns its new context rows, which
     # single_epilogue commits (read by DsparkDraft.single_parts).
     epilogue_kernel: bool = False
+    # KernelConfig.ring_draft_decides (with epilogue_kernel): the single op's
+    # kernel matches the verify's draft tokens (the ids) against its targets,
+    # its count and bonus the greedy decisions the verify commits.
+    decides: bool = False
 
     @property
     def q_width(self) -> int:
@@ -1361,6 +1365,7 @@ def _make_body(
     host_bf16: bool = True,
     requests: int = 1,
     epilogue: bool = False,
+    decides: bool = False,
 ):
     """``stop_after`` (profiling): end the kernel after a phase (``STOP_POINTS``);
     outputs are incomplete, timing only. ``host_bf16`` sends the cross-host
@@ -1765,6 +1770,12 @@ def _make_body(
             axis=2,
             keepdims=True,
         )  # [R, 8, 1]: proposal k was verify row k + 1
+        if decides:
+            # KernelConfig.ring_draft_decides: the verify's own draft tokens
+            # (ids rows 1 ..), as sampling.verify_acceptance matches them.
+            proposals = jnp.zeros((R, rows, 1), jnp.int32)
+            for k in range(rows - 1):
+                proposals = jnp.where(row_iota_col == k, ids_s[k + 1], proposals)
         drafts_count = block - 1
         # matches[j, k] = proposals[j, k] == targets[j, k] for k < drafts_count
         match_rows = (row_iota_col < drafts_count) & (
@@ -2432,6 +2443,7 @@ def make_fused_draft(
     local_only: bool = False,
     requests: int = 1,
     epilogue: bool = False,
+    decides: bool = False,
 ):
     """``(weights, cache, positions, aux, logits, previous, positions0, forced_counts[, forced_anchors])`` ->
     ``(vectors [R, 128] int32, cache, positions)``.
@@ -2464,12 +2476,14 @@ def make_fused_draft(
         raise ValueError("the fused draft needs the 32-rank mesh")
     if epilogue and (requests != 1 or not local_only):
         raise ValueError("the draft epilogue takes one request's per-rank call")
+    if decides and not epilogue:
+        raise ValueError("the draft decides with its epilogue (it reads the ids)")
     eps = c.eps if eps is None else eps
     window, hidden = c.window, c.hidden
     R, T = requests, requests * rows
     packed = T * CHUNK // 256  # FP32 rows holding one BF16 [T, 896] chunk
     _, rope_rows, rope_dtype = _rope_window(c)
-    body = _make_body(c, block, eps, stop_after, host_bf16, requests, epilogue)
+    body = _make_body(c, block, eps, stop_after, host_bf16, requests, epilogue, decides)
 
     def local(
         weights,

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import jax.numpy as jnp
+from jax.sharding import PartitionSpec as P
 import numpy as np
 import torch
 
@@ -843,6 +844,93 @@ class TestRingDraftEpilogueKernel(CustomTestCase):
             out, ("vector2", "ring2", "pos2", "emitted", "following", "state2")
         )
         self.assertEqual(donated, (1, 2))
+
+
+class TestRingDraftDecides(CustomTestCase):
+    """KernelConfig.ring_draft_decides: the verify-and-draft op passes the
+    verify's pending decisions to the draft step, then commits the draft's
+    count and bonus (its vector's lanes) through the verify's ``finish``;
+    the op's outputs are the commits' and the draft's, as without the knob.
+    The draft kernel needs its epilogue (it reads the ids)."""
+
+    def test_the_commits_follow_the_draft(self):
+        import dataclasses
+
+        from sglang_tpu.k3_programs.kimi_k3 import decode_ops
+
+        d, control = TestRingDraftWithVerify._draft(self), Control(3, 1, 64)
+        d.config = dataclasses.replace(d.config, epilogue_kernel=True, decides=True)
+        d.target_weights = {}
+        rows = dspark.ROWS
+        vector = np.full((1, 128), -1, np.int32)
+        vector[0, dspark.OUT_COUNT], vector[0, dspark.OUT_BONUS] = 3, 4242
+        seen = {}
+
+        def step(*args):
+            seen["step"] = args
+            return (jnp.asarray(vector), "ring2", "pos2", "emitted", "next", "state2")
+
+        def finish(decisions):
+            seen["finish"] = np.asarray(decisions)
+            return ("conv", "recurrent", "pool")
+
+        def verify(*args):
+            seen["verify"] = args
+            return "logits", "aux", "pending", finish
+
+        def verify_parts(aux_layers, ctl, rates, decides=False):
+            seen["decides"] = decides
+            return verify, (P(),) * 3, (P(),) * 6, (1,), "vkey"
+
+        captured = {}
+
+        def register_op(name, mesh, body, in_specs, out_specs, **kwargs):
+            captured["body"] = body
+            return body
+
+        ops = object.__new__(decode_ops.DecodeOps)
+        ops.names, ops.mesh, ops._ops = ("x",), None, {}
+        with (
+            mock.patch.object(ops, "_verify_parts", verify_parts, create=True),
+            mock.patch.object(
+                d,
+                "single_parts",
+                lambda ctl, packet=False: (
+                    step,
+                    (P(),) * 9,
+                    (P(),) * 6,
+                    (1, 2),
+                    "dkey",
+                ),
+                create=True,
+            ),
+            mock.patch.object(decode_ops, "register_op", register_op),
+        ):
+            ops._build_verify_draft(d, K31_AUX, control)
+        self.assertTrue(seen["decides"])
+        ids = jnp.zeros(3 * rows + 1 + rows * control.pages, jnp.int32)
+        state = jnp.zeros(control.size, jnp.int32)
+        modes = jnp.ones((1,), jnp.int32)
+        out = captured["body"](
+            "v0", "v1", "w", "ring", "pos", "prev", ids, state, modes
+        )
+        self.assertEqual(seen["verify"][:2], ("v0", "v1"))
+        self.assertEqual(seen["step"][:3], ("w", "ring", "pos"))
+        self.assertEqual(seen["step"][3:6], ("aux", "logits", "prev"))
+        self.assertEqual(seen["step"][-1], "pending")
+        np.testing.assert_array_equal(seen["finish"], [[3, 4242]])
+        self.assertEqual(out[:3], ("conv", "recurrent", "pool"))
+        self.assertEqual(out[4:], ("ring2", "pos2", "emitted", "next", "state2"))
+
+    def test_needs_the_epilogue(self):
+        with self.assertRaises(ValueError):
+            dspark.make_fused_draft(
+                dspark.DraftConfig(),
+                SimpleNamespace(size=dspark.RANKS),
+                dspark.ROWS,
+                local_only=True,
+                decides=True,
+            )
 
 
 class TestDraftRevision(CustomTestCase):

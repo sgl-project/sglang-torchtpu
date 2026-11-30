@@ -718,10 +718,17 @@ class DecodeOps:
         return self._ops[key]
 
     def _verify_parts(
-        self, aux_layers: tuple[int, ...], control, synthetic_rates=None
+        self,
+        aux_layers: tuple[int, ...],
+        control,
+        synthetic_rates=None,
+        decides=False,
     ) -> tuple:
         """:meth:`_build_verify`'s op before registration: ``(body,
-        in_specs, out_specs, donated operands, export key)``."""
+        in_specs, out_specs, donated operands, export key)``. ``decides``
+        (KernelConfig.ring_draft_decides, the verify-and-draft op): the body
+        returns ``(logits, aux, pending decisions, finish)``, ``finish(
+        decisions)`` the commits' outputs once the draft has decided."""
         rows, paged, names = self.VERIFY_ROWS, self.paged, self.names
         count = len(names)
         options = decode_options(rows)
@@ -773,6 +780,24 @@ class DecodeOps:
             )
             outputs, pending = self._pending_commit(outputs, options)
             (logits, aux, conv, recurrent), pool = self._step_outputs(outputs)
+            if decides:
+                return self._verify_pending(
+                    control,
+                    old_conv,
+                    old_recurrent,
+                    conv,
+                    recurrent,
+                    logits,
+                    aux,
+                    tokens,
+                    positions,
+                    slots,
+                    plan,
+                    modes,
+                    synthetic_rates,
+                    pool,
+                    pending,
+                )
             decisions, conv, recurrent, pool = self._finish_verify(
                 control,
                 old_conv,
@@ -845,8 +870,11 @@ class DecodeOps:
         key = ("verify_draft", id(draft), aux_layers, control.key(), synthetic_rates)
         if key in self._ops:
             return self._ops[key]
+        # KernelConfig.ring_draft_decides: the draft kernel decides greedy
+        # requests; the commits follow it.
+        decides = bool(getattr(draft.config, "decides", False))
         verify, v_in, v_out, v_donated, v_key = self._verify_parts(
-            aux_layers, control, synthetic_rates
+            aux_layers, control, synthetic_rates, decides=decides
         )
         step, d_in, d_out, d_donated, d_key = draft.single_parts(control, packet=False)
         # The draft's pool operands (the ring draft: its ring and positions).
@@ -867,7 +895,11 @@ class DecodeOps:
             verify_args = args[:operands]
             previous, ids, state, modes = args[start + layers :]
             packet = self.pack_verify_metadata(control, 1, ids, state, modes)
-            logits, aux, decisions, *persistent = verify(*verify_args, packet)
+            if decides:
+                logits, aux, decisions, finish = verify(*verify_args, packet)
+                persistent = None
+            else:
+                logits, aux, decisions, *persistent = verify(*verify_args, packet)
             weights = dict(zip(own, args[operands:start], strict=True))
             weights.update((i, verify_args[j]) for i, j in shared.items())
             outputs = step(
@@ -880,6 +912,18 @@ class DecodeOps:
                 state,
                 decisions,
             )
+            if decides:  # the draft's count and bonus (its vector) commit
+                vector = outputs[0]
+                dspark = draft.dspark
+                persistent = finish(
+                    jnp.concatenate(
+                        (
+                            vector[:, dspark.OUT_COUNT : dspark.OUT_COUNT + 1],
+                            vector[:, dspark.OUT_BONUS : dspark.OUT_BONUS + 1],
+                        ),
+                        axis=1,
+                    )
+                )
             return (*persistent, *outputs)
 
         in_specs = (
@@ -1143,6 +1187,68 @@ class DecodeOps:
             packet[-requests:],
         )
 
+    def _verify_pending(
+        self,
+        control,
+        conv,
+        recurrent,
+        new_conv,
+        new_recurrent,
+        logits,
+        aux,
+        tokens,
+        positions,
+        slots,
+        plan,
+        modes,
+        synthetic_rates,
+        pool,
+        pending,
+    ):
+        """KernelConfig.ring_draft_decides: the verify-and-draft op's verify
+        up to its decisions: ``(logits, aux, pending decisions, finish)``.
+        The pending decisions are those fixed before the targets
+        (``verify_acceptance(..., draft_decides=True)``); ``finish(decisions)``
+        returns the commits' outputs (conv, recurrent, pools) for the
+        decisions the draft kernel found."""
+        from sglang_tpu.k3_programs.kimi_k3 import sampling
+
+        requests = modes.shape[0]
+        rows_per = tokens.shape[0] // requests
+        decisions = sampling.verify_acceptance(
+            logits,
+            tokens.reshape(requests, rows_per),
+            positions.reshape(requests, rows_per)[:, 0],
+            modes,
+            control.sampling(plan),
+            synthetic_rates=synthetic_rates,
+            single=True,
+            draft_decides=True,
+        )
+
+        def finish(final):
+            _, conv_out, recurrent_out, pool_out = self._finish_verify(
+                control,
+                conv,
+                recurrent,
+                new_conv,
+                new_recurrent,
+                logits,
+                tokens,
+                positions,
+                slots,
+                plan,
+                modes,
+                synthetic_rates,
+                True,
+                pool=pool,
+                pending=pending,
+                decisions=final,
+            )
+            return (conv_out[None], recurrent_out[None], *pool_out)
+
+        return logits[None], aux, decisions, finish
+
     def _finish_verify(
         self,
         control,
@@ -1161,25 +1267,28 @@ class DecodeOps:
         *,
         pool=(),
         pending=None,
+        decisions=None,
     ):
         """Acceptance and the commits: returns ``(decisions, conv, recurrent,
         pool)``. ``pending`` (``decode_paged``'s deferred latent commit):
         the latents and index keys commit into ``pool`` (the op's pools, then
         any window centres) with the accepted KDA states
-        (``paged.commit_verify_tail``)."""
+        (``paged.commit_verify_tail``). ``decisions`` (KernelConfig.
+        ring_draft_decides): the draft's, instead of the acceptance's."""
         from sglang_tpu.k3_programs.kimi_k3 import sampling
 
         requests = modes.shape[0]
         rows_per = tokens.shape[0] // requests
-        decisions = sampling.verify_acceptance(
-            logits,
-            tokens.reshape(requests, rows_per),
-            positions.reshape(requests, rows_per)[:, 0],
-            modes,
-            control.sampling(plan),
-            synthetic_rates=synthetic_rates,
-            single=single,
-        )
+        if decisions is None:
+            decisions = sampling.verify_acceptance(
+                logits,
+                tokens.reshape(requests, rows_per),
+                positions.reshape(requests, rows_per)[:, 0],
+                modes,
+                control.sampling(plan),
+                synthetic_rates=synthetic_rates,
+                single=single,
+            )
         targets = slots.reshape(requests, rows_per)[:, 0]
         # The native custom call finishes before this consumer can write the
         # donated banks. It never aliases its temporary outputs to the banks.

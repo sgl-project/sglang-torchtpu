@@ -4650,6 +4650,120 @@ class TestVerifyGreedyKernel(CustomTestCase):
         _run_script(self, self.SCRIPT)
 
 
+class TestDraftDecides(CustomTestCase):
+    """``KernelConfig.ring_draft_decides``: ``sampling.verify_acceptance(...,
+    draft_decides=True)`` on four host devices leaves greedy requests'
+    targets to the draft kernel -- ``(forced, -1)``: -1 counts but cold rows'
+    0 and synthetic draws, which match the knob-off decisions' counts --
+    and returns sampled requests' decisions unchanged; the verify-and-draft
+    op commits the draft's count and bonus (its vector's) through
+    ``DecodeOps._verify_pending``."""
+
+    SCRIPT = """
+        import os
+        N = 4
+        os.environ["XLA_FLAGS"] = f"--xla_force_host_platform_device_count={N}"
+        os.environ["JAX_PLATFORMS"] = "cpu"
+        import numpy as np, jax, jax.numpy as jnp
+        from jax.sharding import Mesh, PartitionSpec as P
+        from sglang_tpu.k3_programs.kimi_k3 import sampling
+
+        mesh = Mesh(np.asarray(jax.devices()), ("tp",))
+        W, rows = 128, 8
+        rng = np.random.default_rng(4)
+
+        def decide(logits, tokens, modes, temperature, rates, decides):
+            def body(logits, tokens, positions, modes, t, p, k, s):
+                return sampling.verify_acceptance(logits[0], tokens, positions, modes, (t, p, k, s),
+                                                  synthetic_rates=rates, single=True,
+                                                  draft_decides=decides)[None]
+            f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=(P("tp"),) + (P(),) * 7, out_specs=P("tp"),
+                                      check_vma=False))
+            shards = np.ascontiguousarray(logits.reshape(rows, N, W).transpose(1, 0, 2))
+            args = (shards, tokens, np.array([1234], np.int32), modes, temperature, np.full(1, 0.9, np.float32),
+                    np.zeros(1, np.int32), np.array([77], np.int32))
+            out = np.asarray(f(*map(jnp.asarray, args)))
+            assert all((out[r] == out[0]).all() for r in range(N))
+            return out[0]
+
+        rates = (0.9, 0.7, 0.6, 0.4, 0.3, 0.2, 0.1)
+        for trial in range(4):
+            logits = rng.standard_normal((rows, N * W)).astype(np.float32)
+            tokens = rng.integers(0, N * W, (1, rows)).astype(np.int32)
+            greedy = np.zeros(1, np.float32)
+            for mode in (0, 1):
+                modes = np.array([mode], np.int32)
+                got = decide(logits, tokens, modes, greedy, None, True)
+                np.testing.assert_array_equal(got, [[0 if mode == 0 else -1, -1]])
+                off = decide(logits, tokens, modes, greedy, rates, False)
+                got = decide(logits, tokens, modes, greedy, rates, True)
+                np.testing.assert_array_equal(got, [[off[0, 0], -1]])  # the draws, not the targets
+            sampled = np.full(1, 0.7, np.float32)
+            np.testing.assert_array_equal(decide(logits, tokens, np.array([1], np.int32), sampled, None, True),
+                                          decide(logits, tokens, np.array([1], np.int32), sampled, None, False))
+        print("OK")
+    """
+
+    def test_acceptance_leaves_greedy_targets_to_the_draft(self):
+        _run_script(self, self.SCRIPT)
+
+    def test_verify_pending_commits_the_draft_decisions(self):
+        from unittest import mock
+
+        import jax.numpy as jnp
+
+        from sglang_tpu.k3_programs.kimi_k3 import decode_ops, sampling
+
+        ops = object.__new__(decode_ops.DecodeOps)
+        control = decode_ops.Control(3, 1, 64)
+        seen = {}
+
+        def acceptance(*args, **kwargs):
+            seen["acceptance"] = kwargs
+            return jnp.asarray([[-1, -1]], jnp.int32)
+
+        def finish_verify(*args, pool=(), pending=None, decisions=None):
+            seen["finish"] = (args, pool, pending, decisions)
+            return decisions, args[3] + 1, args[4] + 2, tuple(p + 3 for p in pool)
+
+        with (
+            mock.patch.object(sampling, "verify_acceptance", acceptance),
+            mock.patch.object(ops, "_finish_verify", finish_verify, create=True),
+        ):
+            logits = jnp.zeros((8, 16), jnp.float32)
+            out = ops._verify_pending(
+                control,
+                "old_conv",
+                "old_recurrent",
+                jnp.zeros((2,)),
+                jnp.zeros((3,)),
+                logits,
+                "aux",
+                jnp.arange(8, dtype=jnp.int32),
+                jnp.arange(8, dtype=jnp.int32) + 100,
+                jnp.full((8,), 2, jnp.int32),
+                jnp.zeros((1, control.FIELDS), jnp.int32),
+                jnp.ones((1,), jnp.int32),
+                None,
+                (jnp.zeros((4,)),),
+                "pending",
+            )
+            logits_out, aux, pending_decisions, finish = out
+            self.assertEqual(logits_out.shape, (1, 8, 16))
+            self.assertEqual(aux, "aux")
+            self.assertTrue(seen["acceptance"]["draft_decides"])
+            np.testing.assert_array_equal(np.asarray(pending_decisions), [[-1, -1]])
+            final = jnp.asarray([[3, 4242]], jnp.int32)
+            conv, recurrent, pool = finish(final)
+        args, pool_in, pending, decisions = seen["finish"]
+        self.assertEqual(args[1:3], ("old_conv", "old_recurrent"))
+        self.assertEqual(pending, "pending")
+        np.testing.assert_array_equal(np.asarray(decisions), [[3, 4242]])
+        self.assertEqual(conv.shape, (1, 2))
+        self.assertEqual(float(recurrent[0, 0]), 2.0)
+        self.assertEqual(float(pool[0]), 3.0)
+
+
 def _run_script(case, script):
     import os
     import subprocess
