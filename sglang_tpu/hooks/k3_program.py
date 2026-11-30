@@ -64,6 +64,21 @@ k3_program_no_spec_state_reserve
        state scratch it needs).
   Remove when: that seam exists.
 
+k3_program_pool_class
+  Why: KVCacheConfigurator resolves every KV pool kind up front and requires a
+       platform's class to subclass the kind's in-tree pool; under K3_PROGRAM
+       the TPU platform's MLA (and DSA) class is K3UnifiedKVPool, the unified
+       pools that stand in for an MLA pool without being one (subclassing it
+       would switch on isinstance-gated MLA paths elsewhere).
+  How: AROUND sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator
+       ._resolve_kv_pool_class returns K3UnifiedKVPool unchecked when the
+       platform names it for the kind under K3_PROGRAM (as the configurator
+       took the platform's class before the check existed); every other
+       class, kind and algorithm goes through the check.
+  Upstream PR or issue: <to be filed> (a platform's say in which pool stands
+       in for a kind).
+  Remove when: that seam exists.
+
 k3_program_decode_tree
   Why: a P/D decode's prefix cache needs no KDA states under K3_PROGRAM (the
        transfer delivers each request's state into its slot; a state copied
@@ -245,6 +260,18 @@ def size_k3_program_pools(result: None, configurator, kvc, *args, **kwargs) -> N
         dsa=is_k31(getattr(getattr(kvc, "model_config", None), "hf_config", None)),
     )
     return result
+
+
+def k3_program_pool_class(original, configurator: Any, *args, **kwargs) -> type:
+    """AROUND KVCacheConfigurator._resolve_kv_pool_class."""
+    if k3_program_active():
+        from sglang.srt.mem_cache import kv_cache_configurator
+        from sglang_tpu.k3_programs.sglang_pools import K3UnifiedKVPool
+
+        platform = kv_cache_configurator.current_platform
+        if platform.get_kv_pool_cls(kind=kwargs.get("kind")) is K3UnifiedKVPool:
+            return K3UnifiedKVPool
+    return original(configurator, *args, **kwargs)
 
 
 def k3_program_decode_tree(original, ctx: Any, *args, **kwargs):
@@ -654,6 +681,11 @@ def hook_specs() -> list[tuple]:
             "sglang.srt.model_executor.pool_configurator.DefaultPoolConfigurator.__init__",
             size_k3_program_pools,
             HookType.AFTER,
+        ),
+        (
+            "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._resolve_kv_pool_class",
+            k3_program_pool_class,
+            HookType.AROUND,
         ),
         (
             "sglang.srt.mem_cache.registry.create_unified_radix_cache",
