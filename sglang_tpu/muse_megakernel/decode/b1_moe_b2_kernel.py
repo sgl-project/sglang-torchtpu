@@ -3369,26 +3369,58 @@ def resolve_step_c_rpa_plan(
         )
     if (
         (not shared_bad)
+        and sh_grp == 16
+        and eff_b == 16
+        and (not kv_pack_dense2)
+        and (not kv_pack_bd4)
+        and page_size >= 512
+        and pages_per_seq >= 64
+        and cfg_rpa.shared_fp8_qkpv
+        and cfg_rpa.chunk_sz == 4096
+        and not (raw_toks & {"shc4096", "shc1024", "c2048"})
+        and cfg_rpa.num_slots * max(1, 8192 // max(page_size, 1)) * phys_page_rows <= max_bkv_rows
+    ):
+        # Wave-32 (w48): on uncompressed 512B B=16 shared16 shfp8 (e.g. pd221/u221-p64k/128k/256k-b16s),
+        # promoting c=4096 -> c=8192 s=4 (16 MiB unsplit in replicated_b16_jax) saves
+        # -13.34/-20.43/-20.92 us/pair (-3.19%/-4.53%/-3.94%) across 64K/128K/256K (strictly gated on
+        # shfp8 because non-shfp8 512B c=8192 s=4 sub=0 hits a vector program error on TPU7x silicon).
+        c_pgs = max(1, 8192 // max(page_size, 1))
+        cfg_rpa = dataclasses.replace(
+            cfg_rpa,
+            chunk_sz=8192,
+            max_ring_pages=c_pgs,
+        )
+    if (
+        (not shared_bad)
         and sh_grp >= 64
         and kv_pack_bd4
         and cfg_rpa.chunk_sz >= 8192
         and not (raw_toks & {"c16384", "c16k", "shsub4k", "shsub8k"})
     ):
-        # Wave-30/31 (w46/w47): inside fused K=2 (63 MiB shared with B1+MoE+B2), BD4 shared64
-        # c16k_s2_sub8k hits the VMEM spill wall; capping to c8k_s3_sub2k cut 128K by -79.8 us
-        # (-13.4%) & 64K by -55.4 us (-11.1%), and non-shfp8 sh_sub_chunk=1024 cuts a further
-        # -7.42 us (-1.62%) at 64K, -13.32 us (-2.60%) at 128K, and -29.45 us (-4.78%) at 256K
-        # (beating sub512 +6.7..+26.1 us, sub4k +19.4..+75.3 us, and q256 +1.8..+6.6 us).
+        # Wave-30/31/32 (w46/w47/w48): inside fused K=2 (63 MiB shared with B1+MoE+B2), BD4
+        # shared64 c16k_s2_sub8k hits the VMEM spill wall; capping to c8k_s3 saves -55.4/-79.8 us,
+        # non-shfp8 sh_sub_chunk=1024 saves a further -7.42/-13.32/-29.45 us across 64K/128K/256K,
+        # and shfp8 sh_sub_chunk=0 (full 8K chunk, avoiding sub-chunk loop without VREG spills)
+        # saves -5.87/-11.53/-26.22 us (-1.31%/-2.33%/-4.50%) across 64K/128K/256K (beating
+        # sub4k and c16k_s2_sub8k while c8k_s4 OOMs).
         eff_c = min(cfg_rpa.chunk_sz, 8192)
         c_pgs = max(1, eff_c // max(page_size, 1))
         use_bd4_sh64_sub1k = (
             not (cfg_rpa.shared_fp8_qkpv or cfg_rpa.shared_fp8_pv_only)
             and not (raw_toks & {"shsub2k", "shsub512", "noshsub"})
         )
+        use_bd4_sh64_fp8_sub0 = (
+            bool(cfg_rpa.shared_fp8_qkpv)
+            and not (raw_toks & {"shsub1k", "shsub2k", "shsub512"})
+        )
         eff_sub = (
             1024
             if use_bd4_sh64_sub1k
-            else (min(cfg_rpa.sh_sub_chunk, 2048) if cfg_rpa.sh_sub_chunk > 0 else 0)
+            else (
+                0
+                if use_bd4_sh64_fp8_sub0
+                else (min(cfg_rpa.sh_sub_chunk, 2048) if cfg_rpa.sh_sub_chunk > 0 else 0)
+            )
         )
         if cfg_rpa.chunk_sz >= 16384 or eff_sub != cfg_rpa.sh_sub_chunk:
             cfg_rpa = dataclasses.replace(
