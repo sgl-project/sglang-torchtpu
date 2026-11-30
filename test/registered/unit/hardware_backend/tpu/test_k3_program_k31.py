@@ -10007,6 +10007,7 @@ print("OK")
                 )
 
 
+@kernel_test
 class TestChipFinishedRows(CustomTestCase):
     """``KernelConfig.chip_finished_rows`` (``decode_megakernel._ChipRows``):
     the 8-row rank-row decoder's residual rows over 25 layers (layer 0 dense;
