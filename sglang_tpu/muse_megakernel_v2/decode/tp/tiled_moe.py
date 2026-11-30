@@ -1345,9 +1345,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 u_finish()
                 padu = S["pad_u"]
             else:
-                padu = coll.all_gather(
-                    "u", S["u_send"], me, live=lambda m: m * Rc < n_live
-                )
+                with _scope("u_ag_wait"):
+                    padu = coll.all_gather(
+                        "u", S["u_send"], me, live=lambda m: m * Rc < n_live
+                    )
             if c.combine_loop and R % 16 == 0:
 
                 def _store_u16(r0, raw16):

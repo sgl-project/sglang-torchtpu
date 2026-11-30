@@ -558,8 +558,9 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
         if use_pair_o_rs:
             core_o = me % 2
             chip_o = me // 2
-            for b_p in range(4):
-                o_pair_cp(b_p).wait()
+            with _scope("o_pair_wait"):
+                for b_p in range(4):
+                    o_pair_cp(b_p).wait()
             if c.combine_loop and R > 64:
                 for b_p in range(4):
 
@@ -590,10 +591,11 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
             ]
             for cp in ors_cps:
                 cp.start()
-            for cp in ors_cps:
-                cp.wait_send()
-            for cp in ors_cps:
-                cp.wait_recv()
+            with _scope("o_cross_wait"):
+                for cp in ors_cps:
+                    cp.wait_send()
+                for cp in ors_cps:
+                    cp.wait_recv()
 
             def _tile(rs, t):
                 mine = _unpack_bf16x2(S["pad_o_rs"][4, rs])
