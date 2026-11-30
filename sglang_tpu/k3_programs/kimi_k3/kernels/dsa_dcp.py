@@ -1819,11 +1819,13 @@ class IndexSelect:
 
         self._fill_wait()
         if in_exchange is not None:
-            in_exchange()
+            with _scope("d3_hook"):
+                in_exchange()
         others = refs["exchange"].at[parity, pl.ds(0, group - 1), pl.ds(0, rows)]
-        pltpu.make_async_copy(
-            others, others, refs["exchange_sems"].at[1, parity]
-        ).wait()
+        with _scope("d3_wait"):
+            pltpu.make_async_copy(
+                others, others, refs["exchange_sems"].at[1, parity]
+            ).wait()
         return jnp.sum(refs["exchange"][parity, :, pl.ds(0, rows)], axis=0)
 
     def _wide_update(self, total, shift, candidates):
@@ -3045,6 +3047,11 @@ for _name, _method in (
     ("d2_count", "_count"),
     ("d2_count", "_count_groups_wide"),
     ("d3_exchange", "_all_reduce"),
+    ("d3_exchange", "_exchange_wide"),
+    ("d3_fill", "_fill_wait"),
+    ("d3_update", "_wide_update"),
+    ("d3_update", "_window_update"),
+    ("d7_tau", "_finish_tau"),
     ("d4_select", "select"),
     ("d6_activity", "step_activity"),
     ("d6_activity", "dense_activity"),

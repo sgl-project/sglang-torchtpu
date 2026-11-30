@@ -425,17 +425,19 @@ def _route_hidden_states(
     if routing_scores_vmem.shape[-1] != 1024:
         raise ValueError("Routing score workspace must have padded width 1024")
 
-    _project_routing_scores(
-        rank,
-        hidden_states,
-        routing_projection_vmem,
-        routing_scores_vmem,
-        send_semaphore,
-        receive_semaphore,
-        after_scores=after_scores,
-        after_score_send=after_score_send,
-        wait_for_projection_half=wait_for_projection_half,
-    )
+    with _phase("p3a_router_products"):
+        _project_routing_scores(
+            rank,
+            hidden_states,
+            routing_projection_vmem,
+            routing_scores_vmem,
+            send_semaphore,
+            receive_semaphore,
+            after_scores=after_scores,
+            after_score_send=after_score_send,
+            wait_for_projection_half=wait_for_projection_half,
+        )
+    select_scope = _phase_start("p3b_router_select")
 
     raw_scores = routing_scores_vmem[:, :expert_count]
     if routing_scale_ref is not None:
@@ -486,6 +488,7 @@ def _route_hidden_states(
                     totals = jnp.where(live_rows, totals, 1.0)
                 return totals
 
+            _phase_end(select_scope)
             return finish_probabilities
     # Only top-k rank is sequential. Every score reduction and ownership
     # operation carries the leading batch dimension with no per-row control.
@@ -540,6 +543,7 @@ def _route_hidden_states(
 
     if live_rows is not None:
         probability_totals = jnp.where(live_rows, probability_totals, 1.0)
+    _phase_end(select_scope)
     if steal_planner is not None:
         return probability_totals
     return (
@@ -4949,15 +4953,16 @@ def moe(
                 # Plan, start the copies and the schedule with one batch of
                 # scalar moves; the probabilities follow (probability_totals
                 # is finish_probabilities here).
-                routes = steal_step.begin_scheduled(
-                    planner,
-                    steal.tag,
-                    schedule=expert_schedule,
-                    copy_expert=copy_expert,
-                    slot_count=expert_prefetch_slot_count,
-                    gate_up_first_pair=late_shared_down,
-                    defer_second_pair=defer_second_pair,
-                )
+                with _phase("p3c_steal_begin"):
+                    routes = steal_step.begin_scheduled(
+                        planner,
+                        steal.tag,
+                        schedule=expert_schedule,
+                        copy_expert=copy_expert,
+                        slot_count=expert_prefetch_slot_count,
+                        gate_up_first_pair=late_shared_down,
+                        defer_second_pair=defer_second_pair,
+                    )
                 return (*routes, probability_totals)
             # Plan, send the packet and push the given slabs first.
             routes = steal_step.begin(planner, steal.tag)
@@ -5047,7 +5052,8 @@ def moe(
         if scheduled_steal:
             # begin_scheduled started the copies and the schedule; now the
             # probabilities (the planner's, in the routes' selection slots).
-            selected_probability_totals = selected_probability_totals()
+            with _phase("p0a_route_probabilities"):
+                selected_probability_totals = selected_probability_totals()
             selected_probabilities_vmem[...] = jnp.pad(
                 steal_step.planner_state.probabilities,
                 ((0, 0), (0, 128 - route_columns)),
@@ -5088,7 +5094,8 @@ def moe(
         if overlap_shared_routing:
             dense_copies.down.wait()
         else:
-            prepare_shared_compute()
+            with _phase("p0b_shared_gate_up"):
+                prepare_shared_compute()
 
         if steal_step is not None:
             # The sibling's packet (sent when it planned) arrived during the
@@ -5100,7 +5107,8 @@ def moe(
                     expert_schedule, routes[0], routes[2], local_expert_count
                 )
 
-            steal_step.receive(replace_routes)
+            with _phase("p0c_steal_receive"):
+                steal_step.receive(replace_routes)
 
     if prepare_weights_vmem is not None:
         latent_down_vmem, shared_gate_up_vmem, shared_down_vmem = prepare_weights_vmem
@@ -6996,6 +7004,10 @@ def kda(
                     state_stream.finish()
                 attended = attended_vmem[...]
         else:
+            # Profiling: the sequence rows' recurrence apart from the
+            # projections, as the plain path's q4 (no code without scopes).
+            _phase_end(kda_scope.pop())
+            kda_scope.append(_phase_start("q4_kda_recurrence"))
             convolution_filter = _kda_filter(weights.convolution_filter).astype(
                 jnp.float32
             )
@@ -7409,6 +7421,9 @@ def mla(
             cache_verify_rows=sequence_rows > 1 and dcp[0].dtype == jnp.float8_e4m3fn,
             selection=selection,
         )
+        if PHASE_SCOPES:
+            # Profiling: q7's parts (local steps, combine waits, merge).
+            attention.trace = "q7_"
         if prime:
             attention.prime()
         return attention
@@ -13242,6 +13257,7 @@ def stack(
                             block_copy(k + slabs).start()
                     return accumulator
 
+                stream_scope = _phase_start("z0_dense_stream")
                 if batch_size <= 8:
                     accumulator = stream_blocks()
                 else:
@@ -13253,10 +13269,12 @@ def stack(
                         tpu.VMEM((batch_size, gu_width), jnp.float32),
                         tpu.VMEM((batch_size, hidden_size), jnp.float32),
                     )
+                _phase_end(stream_scope)
                 # The pool is free again: stage layer 1 while the sum travels.
                 if pool is not None:
                     pool.release("dense")
                 after_experts()
+                reduce_scope = _phase_start("z0_dense_reduce")
 
                 def reduce_half(first):
                     if first:
@@ -13315,6 +13333,7 @@ def stack(
                                 ].astype(jnp.bfloat16)
                     else:
                         mixture_vmem[...] = reduced.astype(jnp.bfloat16)
+                _phase_end(reduce_scope)
 
             if aux_capture == "mixture_input":
                 capture_aux_hidden(normalized_vmem)
