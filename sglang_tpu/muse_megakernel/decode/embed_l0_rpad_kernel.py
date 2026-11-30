@@ -619,7 +619,7 @@ def _embed_l0_rpad_chip_sharded_kernel(
         pltpu.make_async_copy(w_qkv_hbm, w_qkv_buf, w_qkv_sem.at[0]).start()
         pltpu.make_async_copy(w_gate_hbm, w_gate_buf, w_gate_sem.at[0]).start()
 
-        use_half_s1 = (r_pair >= 16) or (r_pair == 8 and world_size == 16)
+        use_half_s1 = r_pair >= 8
         if not use_half_s1:
             col_p = 1024 if (hidden % 1024 == 0 and not interpret_mode) else 512
             for p in range(n_chips // 2):
@@ -1687,8 +1687,8 @@ def embed_l0_rpad_chip_sharded_jax(
         vmem((r_pair, hidden), jnp.bfloat16),  # mate_pair_bf16
         vmem(
             (n_chips, 8, half_h)
-            if (r_pair == 8 and world_size == 16)
-            else ((n_chips, 8, hidden) if r_pair == 8 else (8, 128)),
+            if r_pair == 8
+            else (8, 128),
             jnp.bfloat16,
         ),  # emb_3d_buf
         smem((rows * 2,), jnp.int32),  # hit_smem
