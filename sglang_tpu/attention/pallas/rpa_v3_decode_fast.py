@@ -977,6 +977,8 @@ def parse_decode_fast_config(
             shared_fp8_qkpv or shared_fp8_pv_only
         ):
             sh_sub_chunk = 4096 if (chunk_sz >= 8192 and eff_shared_group > 16) else 0
+        elif kv_pack_bd4:
+            sh_sub_chunk = 1024
         elif (
             kv_pack_dense2
             and eff_shared_group == 32
