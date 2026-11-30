@@ -2837,13 +2837,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         ct = BASE_COMPONENT_TYPE
         if node is self.root_node or node.evicted:
             return False
-        if any(cd.lock_ref > 0 for cd in node.component_data):
-            return False
-        if any(
-            child.component_data[ct].value is not None
-            for child in node.children.values()
-        ):
-            return False
+        for cd in node.component_data:
+            if cd.lock_ref > 0:
+                return False
+        for child in node.children.values():
+            if child.component_data[ct].value is not None:
+                return False
         return True
 
     def _is_round_write_pending(self, node: UnifiedTreeNode) -> bool:

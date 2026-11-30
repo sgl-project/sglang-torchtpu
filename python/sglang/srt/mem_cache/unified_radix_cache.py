@@ -1821,7 +1821,9 @@ class UnifiedRadixCache(BasePrefixCache):
         ]
         kv_indices = kv_indices_orig[:effective_cache_len]
         index_dtype = getattr(self.tree_core, "_device_index_dtype", torch.int64)
-        values = kv_indices[:page_aligned_len].to(dtype=index_dtype, copy=True)
+        values = kv_indices[:page_aligned_len]
+        if values.dtype != index_dtype:
+            values = values.to(dtype=index_dtype)
 
         insert_params.key = radix_key
         insert_params.value = values
@@ -1879,26 +1881,29 @@ class UnifiedRadixCache(BasePrefixCache):
         # Repoint from that path to protect all tree-owned KV.
         new_last_node = result.last_device_node
         protected = req.kv.cache_protected_len
-        tail_fn = getattr(self.tree_core, "collect_full_device_indices_tail", None)
-        if tail_fn is not None:
-            tail_indices, total_len = tail_fn(
-                new_last_node, self.root_node_handle(), protected
-            )
+        if protected == page_aligned_len:
+            total_len = page_aligned_len
         else:
-            new_indices = self.path_device_indices(new_last_node)
-            total_len = len(new_indices)
-            tail_indices = new_indices[protected:]
-        new_prefix_len = result.prefix_len
-        assert protected <= total_len + self.page_size - 1, (
-            f"{protected=}, {total_len=}, {page_aligned_len=}"
-        )
-        assert new_prefix_len <= total_len and total_len == page_aligned_len, (
-            f"{new_prefix_len=}, {total_len=}, {page_aligned_len=}"
-        )
-        self.req_to_token_pool.write(
-            (req.kv.req_pool_idx, slice(protected, total_len)),
-            tail_indices,
-        )
+            tail_fn = getattr(self.tree_core, "collect_full_device_indices_tail", None)
+            if tail_fn is not None:
+                tail_indices, total_len = tail_fn(
+                    new_last_node, self.root_node_handle(), protected
+                )
+            else:
+                new_indices = self.path_device_indices(new_last_node)
+                total_len = len(new_indices)
+                tail_indices = new_indices[protected:]
+            new_prefix_len = result.prefix_len
+            assert protected <= total_len + self.page_size - 1, (
+                f"{protected=}, {total_len=}, {page_aligned_len=}"
+            )
+            assert new_prefix_len <= total_len and total_len == page_aligned_len, (
+                f"{new_prefix_len=}, {total_len=}, {page_aligned_len=}"
+            )
+            self.req_to_token_pool.write(
+                (req.kv.req_pool_idx, slice(protected, total_len)),
+                tail_indices,
+            )
 
         self.unlock(req.lock)
         # Opt-in: leave the matched-prefix mamba evictable during decode (it is

@@ -4418,5 +4418,398 @@ class TestTpu1P1DWave40DecodeReserveAndRaidenSweep(CustomTestCase):
             self.assertFalse(t.is_alive())
 
 
+def _w41_shm_broadcast_worker(rank: int, init_file: str, payloads: list) -> None:
+    from array import array
+    from unittest.mock import patch
+    from sglang.srt.environ import envs
+    from sglang.srt.managers.scheduler_components import shm_tag_exchange
+    from sglang.srt.managers.scheduler_components.request_receiver import (
+        _broadcast_via_exchange,
+    )
+
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+    )
+    group = torch.distributed.group.WORLD
+    try:
+        with (
+            envs.SGLANG_OPT_SCHEDULER_SHM_SYNC.override(True),
+            patch.object(
+                shm_tag_exchange,
+                "get_device",
+                return_value=SimpleNamespace(sleep_on_idle=False),
+            ),
+        ):
+            exchange = shm_tag_exchange.get_shm_exchange(group, "w41bcast")
+        assert getattr(exchange, "supports_payload_shm", False)
+        tp_group = SimpleNamespace(rank=rank, ranks=[0, 1], cpu_group=group)
+        try:
+            for item in payloads:
+                got = _broadcast_via_exchange(
+                    item if rank == 0 else None,
+                    exchange=exchange,
+                    tp_group=tp_group,
+                )
+                if item == []:
+                    assert got == [], (rank, got)
+                else:
+                    assert len(got) == len(item), (rank, len(got), len(item))
+                    assert list(got[0]["ids"]) == list(item[0]["ids"])
+        finally:
+            exchange.close()
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def _w41_hier_broadcast_worker(rank: int, init_file: str, payloads: list) -> None:
+    from unittest.mock import patch
+    from sglang.srt.environ import envs
+    from sglang.srt.managers.scheduler_components import shm_tag_exchange
+    from sglang.srt.managers.scheduler_components.request_receiver import (
+        _broadcast_via_exchange,
+    )
+
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=4,
+    )
+    group = torch.distributed.group.WORLD
+    fake_host = "hostA" if rank < 2 else "hostB"
+    try:
+        with (
+            envs.SGLANG_OPT_SCHEDULER_SHM_SYNC.override(True),
+            envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST.override(True),
+            patch("socket.gethostname", return_value=fake_host),
+            patch.object(
+                shm_tag_exchange,
+                "get_device",
+                return_value=SimpleNamespace(sleep_on_idle=False),
+            ),
+            patch.object(
+                shm_tag_exchange,
+                "in_the_same_node_as",
+                create=True,
+                side_effect=lambda *a, **k: [True, True, False, False],
+            ),
+        ):
+            ex = shm_tag_exchange.HierTagExchange(group, "w41h")
+        assert getattr(ex, "supports_hier_payload_shm", False)
+        tp_group = SimpleNamespace(rank=rank, ranks=[0, 1, 2, 3], cpu_group=group)
+        try:
+            for item in payloads:
+                got = _broadcast_via_exchange(
+                    item if rank == 0 else None,
+                    exchange=ex,
+                    tp_group=tp_group,
+                )
+                if item == []:
+                    assert got == [], (rank, got)
+                else:
+                    assert len(got) == len(item)
+                    assert list(got[0]["ids"]) == list(item[0]["ids"])
+        finally:
+            if getattr(ex, "link", None) is not None:
+                ex.link.sock.close()
+            ex.local.close()
+            ex.full.close()
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+class TestTpu1P1DWave41HostOpt(unittest.TestCase):
+    def test_shm_broadcast_double_buffered_and_gloo_fallback(self):
+        import ctypes
+        import tempfile
+        from array import array
+        from sglang.srt.managers.scheduler_components import shm_tag_exchange
+        from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
+            ShmTagExchange,
+        )
+
+        large_arr = array("q", range(4096))
+        payloads = [
+            [],
+            [{"rid": "r1", "ids": large_arr}],
+            [],
+            [{"rid": "r2", "ids": array("q", range(100, 2148))}],
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            init_file = f"{d}/gloo_init"
+            torch.multiprocessing.spawn(
+                _w41_shm_broadcast_worker,
+                args=(init_file, payloads),
+                nprocs=2,
+                join=True,
+            )
+            init_file_h = f"{d}/hier_init"
+            torch.multiprocessing.spawn(
+                _w41_hier_broadcast_worker,
+                args=(init_file_h, payloads),
+                nprocs=4,
+                join=True,
+            )
+
+        ex = ShmTagExchange.__new__(ShmTagExchange)
+        ex.width = 2
+        ex.rows = 1
+        ex.world = 1
+        ex.rank = 0
+        ex.seq = 0
+        ex.timeout_s = 1.0
+        ex.table = (ctypes.c_int64 * 4)()
+        self.assertEqual(ex.allgather_leader_value(42), 42)
+
+        # Verify mocked/Gloo path when _PAYLOAD_SHM_MAX_SIZE forces Gloo fallback.
+        from sglang.srt.managers.scheduler_components import (
+            request_receiver as rr_mod,
+        )
+
+        captured = {}
+        ex_gloo = ShmTagExchange.__new__(ShmTagExchange)
+        ex_gloo.supports_payload_shm = True
+        ex_gloo._payload_disabled = False
+        ex_gloo._payload_mv = None
+        ex_gloo.seq = 0
+        ex_gloo.allgather_leader_value = lambda val: (captured.setdefault("hdr", val) or val)
+        tp_group = SimpleNamespace(rank=0, ranks=[0, 1], cpu_group=object())
+        with (
+            patch.object(rr_mod, "_PAYLOAD_SHM_MAX_SIZE", 4),
+            patch("torch.distributed.broadcast") as bcast_mock,
+        ):
+            got = rr_mod._broadcast_via_exchange(
+                [{"rid": "big", "x": 123}], exchange=ex_gloo, tp_group=tp_group
+            )
+        self.assertEqual(got, [{"rid": "big", "x": 123}])
+        self.assertEqual(bcast_mock.call_count, 1)
+        self.assertEqual(captured["hdr"] & shm_tag_exchange._PAYLOAD_SHM_FLAG, 0)
+
+    def test_move_preallocated_skips_match_when_swa_blocked_and_skips_redundant_refresh(self):
+        from sglang.srt.disaggregation.decode import DecodeRequest
+        from sglang.srt.managers.scheduler_components.request_list import (
+            IndexedReqList,
+            ListKind,
+            move,
+        )
+
+        pq, req_pool, alloc, storage = self._build_swa_tail_queue(
+            full_tokens=16, swa_tokens=8, num_reserved=4
+        )
+        pq._update_handshake_waiters = lambda *a, **kw: None
+        pq._storage = lambda: storage
+        pq.transfer_queue = SimpleNamespace(
+            queue=IndexedReqList(ListKind.PD_RECEIVING, req_of=lambda x: x.req)
+        )
+        # Occupy SWA capacity so candidate cannot fit even with max prefix hit.
+        occupied_swa = alloc.swa_attn_allocator.alloc(8)
+        req = SimpleNamespace(
+            rid="blocked_swa",
+            origin_input_ids=list(range(12)),
+            output_ids=[],
+            sampling_params=SimpleNamespace(max_new_tokens=4),
+            kv=SimpleNamespace(
+                req_pool_idx=None,
+                cache_protected_len=0,
+                eviction_ranges=None,
+                protect_prefix=lambda _n: None,
+            ),
+            lock=None,
+            linker_offload_skip_prefix_len=0,
+            is_retracted=False,
+            is_rebootstrap=False,
+            finished_reason=None,
+            lora_id=None,
+            priority=0,
+            owner_list=None,
+        )
+        dummy_recv = SimpleNamespace(
+            init=lambda *a, **k: None,
+            poll=lambda: decode_mod.KVPoll.WaitingForInput,
+            prefill_info=None,
+            supports_host_destination=False,
+        )
+        dreq = DecodeRequest(req=req, kv_receiver=dummy_recv, is_rebootstrap=False)
+        dreq.waiting_for_input = True
+        dreq.awaiting_prefill_dp_rank = False
+        move([dreq], pq.queue)
+
+        match_calls = 0
+
+        def _fail_if_matched(_req):
+            nonlocal match_calls
+            match_calls += 1
+            raise AssertionError("_match_prefix_and_lock must not run when SWA cannot fit")
+
+        pq._match_prefix_and_lock = _fail_if_matched
+        with (
+            patch.object(
+                decode_mod,
+                "get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_host_receive_threshold=1,
+                    disaggregation_decode_enable_radix_cache=True,
+                    disaggregation_decode_enable_offload_kvcache=False,
+                ),
+            ),
+            patch.object(
+                decode_mod,
+                "get_memory",
+                return_value=SimpleNamespace(disable_radix_cache=False),
+            ),
+        ):
+            admitted, failed = pq.move_preallocated(
+                IndexedReqList(ListKind.WAITING, req_of=lambda x: x.req)
+            )
+        self.assertEqual(admitted, [])
+        self.assertEqual(failed, [])
+        self.assertEqual(match_calls, 0)
+
+        # Part 2: when already-locked shared prefix hits (evictable counts unchanged),
+        # _move_preallocated_inner must skip the post-match redundant budget refresh.
+        alloc.swa_attn_allocator.free(occupied_swa)
+        from sglang.srt.disaggregation.decode import DecodePrefixMatch
+
+        pq._match_prefix_and_lock = lambda r: DecodePrefixMatch(
+            prefix_indices=torch.zeros(4, dtype=torch.int32),
+            l2_host_hit_length=0,
+            l3_storage_hit_length=0,
+            last_device_node=None,
+        )
+        pq._pre_alloc = lambda r, *a, **kw: torch.arange(4, 12, dtype=torch.int32)
+        pq._publish_destination = lambda **kw: None
+        dst2 = IndexedReqList(ListKind.PD_RECEIVING, req_of=lambda x: x.req)
+        with (
+            patch.object(
+                pq,
+                "_allocatable_token_budgets",
+                wraps=pq._allocatable_token_budgets,
+            ) as spy_full_budget,
+            patch.object(
+                pq,
+                "_window_allocatable_token_budgets",
+                wraps=pq._window_allocatable_token_budgets,
+            ) as spy_win_budget,
+            patch.object(
+                decode_mod,
+                "get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_host_receive_threshold=1,
+                    disaggregation_decode_enable_radix_cache=True,
+                    disaggregation_decode_enable_offload_kvcache=False,
+                ),
+            ),
+            patch.object(
+                decode_mod,
+                "get_memory",
+                return_value=SimpleNamespace(disable_radix_cache=False),
+            ),
+        ):
+            admitted2, failed2 = pq.move_preallocated(dst2)
+        self.assertEqual(len(admitted2), 1)
+        self.assertEqual(len(failed2), 0)
+        self.assertEqual(spy_full_budget.call_count, 1)
+        self.assertEqual(spy_win_budget.call_count, 1)
+
+    def _build_swa_tail_queue(self, *, full_tokens: int, swa_tokens: int, num_reserved: int):
+        from sglang.srt.managers.scheduler_components.request_list import (
+            IndexedReqList,
+            ListKind,
+        )
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+        from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
+
+        set_global_server_args_for_scheduler(ServerArgs(model_path="dummy", page_size=4))
+        req_pool = ReqToTokenPool(
+            size=8, max_context_len=64, device="cpu", enable_memory_saver=False
+        )
+        kv_pool = SWAKVPool(
+            size=full_tokens,
+            size_swa=swa_tokens,
+            page_size=4,
+            dtype=torch.bfloat16,
+            head_num=1,
+            head_dim=1,
+            swa_attention_layer_ids=[0],
+            full_attention_layer_ids=[1],
+            device="cpu",
+        )
+        alloc = SWATokenToKVPoolAllocator(
+            size=full_tokens,
+            size_swa=swa_tokens,
+            page_size=4,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=kv_pool,
+            need_sort=False,
+        )
+        storage = kv_storage_of(req_pool, alloc)
+        storage.bind_window_retention(3, None)
+
+        class _TreeCache:
+            supports_swa = lambda self: True
+            supports_mamba = lambda self: False
+            full_evictable_size = lambda self: 0
+            window_evictable_size = lambda self, _n: 0
+            lock = lambda self, _node: None
+            unlock = lambda self, _lock: None
+            release_swa = lambda self, _lock: None
+            evict = lambda self, params: EvictParams
+            evict_for_alloc = lambda self, _d: SimpleNamespace(num_tokens_evicted=0)
+
+        tree_cache = _TreeCache()
+        scheduler = SimpleNamespace(
+            running_batch=SimpleNamespace(reqs=[]),
+            waiting_queue=[],
+            last_batch=None,
+            enable_hisparse=False,
+            enable_lora=False,
+            enable_priority_scheduling=False,
+            enable_decode_hicache=False,
+            enable_overlap=False,
+            sliding_window_size=3,
+            tp_worker=SimpleNamespace(is_hybrid_swa=True),
+            output_streamer=SimpleNamespace(stream_output=lambda *a, **k: None),
+            metrics_reporter=SimpleNamespace(enable_metrics=False),
+            request_retirer=SimpleNamespace(
+                release=lambda *a, **k: None, retire_unadmitted=lambda *a, **k: None
+            ),
+        )
+        pq = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        pq._uses_swa_reservation = lambda: True
+        pq._uses_swa_tail_prealloc = lambda: True
+        pq._hicache_pending_restore_tokens = lambda: 0
+        pq.queue = IndexedReqList(ListKind.PD_PREALLOC, req_of=lambda x: x.req)
+        pq.retracted_queue = []
+        pq.held_rebootstrap_reqs = []
+        pq._pending_publish = []
+        pq._prefill_dp_rank_queries = {}
+        pq._ensure_last_attempt_time = {}
+        pq._ensure_retry_count = {}
+        pq._host_staged_admission_stats = None
+        pq._defer_publish = False
+        pq.pp_size = 1
+        pq.gloo_group = None
+        pq.tp_rank = 0
+        pq.enable_staging = False
+        pq.draft_kv_ring = None
+        pq.req_to_token_pool = req_pool
+        pq.token_to_kv_pool_allocator = alloc
+        pq.tree_cache = tree_cache
+        pq.scheduler = scheduler
+        pq.transfer_queue = SimpleNamespace(queue=[])
+        pq.req_to_metadata_buffer_idx_allocator = SimpleNamespace(available_size=lambda: 8)
+        pq.num_reserved_decode_tokens = num_reserved
+        pq.note_destinations_queued = lambda _n: None
+        return pq, req_pool, alloc, storage
+
+
 if __name__ == "__main__":
     unittest.main()

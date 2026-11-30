@@ -39,6 +39,8 @@ from sglang.srt.managers.scheduler_components.node_fanout import (
     node_fanout_enabled,
 )
 from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
+    _PAYLOAD_SHM_FLAG,
+    _PAYLOAD_SHM_MAX_SIZE,
     ShmTagExchange,
     get_shm_exchange,
 )
@@ -464,12 +466,119 @@ class SchedulerRequestReceiver:
         return work_reqs, control_reqs
 
 
+def _broadcast_bytes_via_shm_exchange(
+    payload: Optional[Union[bytes, bytearray, memoryview]],
+    *,
+    exchange: ShmTagExchange,
+    group,
+    src_rank: int,
+    is_src: bool,
+) -> Optional[Any]:
+    """Broadcast raw bytes across a single-host ShmTagExchange via double-buffered SHM,
+    falling back to Gloo broadcast for oversized payloads or non-writable SHM."""
+    if is_src:
+        if not payload:
+            exchange.allgather_leader_value(0)
+            return None
+        size = len(payload)
+        if (
+            size <= _PAYLOAD_SHM_MAX_SIZE
+            and exchange._ensure_payload_shm_sender()
+            and size <= exchange._payload_slot_bytes
+        ):
+            slot = (exchange.seq + 1) & 1
+            off = slot * exchange._payload_slot_bytes
+            exchange._payload_mv[off : off + size] = payload
+            exchange.allgather_leader_value(size | _PAYLOAD_SHM_FLAG)
+            return payload
+        exchange.allgather_leader_value(size)
+        raw = payload if isinstance(payload, bytearray) else bytearray(payload)
+        data = torch.frombuffer(raw, dtype=torch.uint8)
+        torch.distributed.broadcast(data, src=src_rank, group=group)
+        return payload
+
+    hdr = exchange.allgather_leader_value(0)
+    if hdr == 0:
+        return None
+    if hdr & _PAYLOAD_SHM_FLAG:
+        size = hdr & (_PAYLOAD_SHM_FLAG - 1)
+        exchange._attach_payload_shm_peer()
+        slot = exchange.seq & 1
+        off = slot * exchange._payload_slot_bytes
+        return pickle.loads(exchange._payload_mv[off : off + size])
+    data = torch.empty(hdr, dtype=torch.uint8)
+    torch.distributed.broadcast(data, src=src_rank, group=group)
+    return pickle.loads(memoryview(data.numpy()))
+
+
 def _broadcast_via_exchange(
     recv_reqs: Optional[List], *, exchange: ShmTagExchange, tp_group
 ) -> List:
-    """Same result as broadcast_pyobj; the size travels through shared memory and
-    only a non-empty payload goes over the cpu group."""
+    """Same result as broadcast_pyobj; uses single-host or 2-level hierarchical
+    double-buffered SHM payload exchange when available, falling back cleanly to
+    Gloo for oversized payloads or mock exchanges."""
     is_src = tp_group.rank == tp_group.ranks[0]
+    if getattr(exchange, "supports_payload_shm", False):
+        payload = pickle.dumps(recv_reqs) if is_src and recv_reqs else None
+        out = _broadcast_bytes_via_shm_exchange(
+            payload,
+            exchange=exchange,
+            group=tp_group.cpu_group,
+            src_rank=tp_group.ranks[0],
+            is_src=is_src,
+        )
+        if is_src:
+            return recv_reqs
+        return [] if out is None else out
+
+    if getattr(exchange, "supports_hier_payload_shm", False):
+        payload = pickle.dumps(recv_reqs) if is_src and recv_reqs else None
+        size = exchange.allgather_leader_value(len(payload) if payload is not None else 0)
+        if size == 0:
+            return recv_reqs if is_src else []
+        if size <= _PAYLOAD_SHM_MAX_SIZE:
+            local_payload = None
+            if exchange.is_leader:
+                leader_src = torch.distributed.get_process_group_ranks(
+                    exchange.leaders
+                )[0]
+                if is_src:
+                    data = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+                    torch.distributed.broadcast(
+                        data, src=leader_src, group=exchange.leaders
+                    )
+                    local_payload = payload
+                else:
+                    data = torch.empty(size, dtype=torch.uint8)
+                    torch.distributed.broadcast(
+                        data, src=leader_src, group=exchange.leaders
+                    )
+                    local_payload = memoryview(data.numpy())
+            local = exchange.local
+            local_src = torch.distributed.get_process_group_ranks(local.group)[0]
+            out = _broadcast_bytes_via_shm_exchange(
+                local_payload,
+                exchange=local,
+                group=local.group,
+                src_rank=local_src,
+                is_src=exchange.is_leader,
+            )
+            if is_src:
+                return recv_reqs
+            if exchange.is_leader:
+                return pickle.loads(local_payload)
+            return out
+        # Oversized fallback across full tp_group.cpu_group
+        if is_src:
+            data = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+            torch.distributed.broadcast(
+                data, src=tp_group.ranks[0], group=tp_group.cpu_group
+            )
+            return recv_reqs
+        data = torch.empty(size, dtype=torch.uint8)
+        torch.distributed.broadcast(data, src=tp_group.ranks[0], group=tp_group.cpu_group)
+        return pickle.loads(memoryview(data.numpy()))
+
     payload = pickle.dumps(recv_reqs) if is_src and recv_reqs else b""
     size = exchange.allgather([len(payload)])[0][0]
     if size == 0:
@@ -482,4 +591,4 @@ def _broadcast_via_exchange(
         return recv_reqs
     data = torch.empty(size, dtype=torch.uint8)
     torch.distributed.broadcast(data, src=tp_group.ranks[0], group=tp_group.cpu_group)
-    return pickle.loads(data.numpy().tobytes())
+    return pickle.loads(memoryview(data.numpy()))
