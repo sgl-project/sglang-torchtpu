@@ -284,6 +284,7 @@ from sglang.srt.managers.scheduler_components.health_monitor import (
 from sglang.srt.managers.scheduler_components.idle_sleeper import (
     IdleSleeper,
     RustServerIdleSleeper,
+    TpuLockstepIdleSleeper,
 )
 from sglang.srt.managers.scheduler_components.internal_state import (
     SchedulerInternalStateController,
@@ -960,6 +961,7 @@ class Scheduler(
             logger.warning("load snapshot writer init failed: %s", e)
 
     def init_idle_sleeper(self) -> None:
+        self._sched_loop_seq = 0
         if (
             get_parallel().pp_rank == 0
             and get_parallel().attn_tp_rank == 0
@@ -972,6 +974,10 @@ class Scheduler(
                     self.ipc_channels.recv_from_rpc,
                 ],
                 can_empty_cache=lambda: not self.pause_state.paused,
+            )
+        elif get_device().device == "tpu" and not get_device().sleep_on_idle:
+            self.idle_sleeper = TpuLockstepIdleSleeper(
+                get_loop_seq=lambda: getattr(self, "_sched_loop_seq", 0),
             )
         else:
             self.idle_sleeper = None
@@ -2740,6 +2746,7 @@ class Scheduler(
             self.schedule_stream.wait_stream(self.forward_stream)
 
     def increment_scheduler_iterations(self) -> None:
+        self._sched_loop_seq = getattr(self, "_sched_loop_seq", 0) + 1
         if get_observability().enable_metrics:
             self.metrics_collector.increment_scheduler_iterations()
 

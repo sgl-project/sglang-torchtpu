@@ -132,7 +132,8 @@ logger = logging.getLogger(__name__)
 # threads reliably win the GIL even when the input socket is empty, and far
 # below the duration of any prefill forward, so it adds no visible latency.
 PREFILL_INPUT_POLL_INTERVAL_S = 0.0001
-PREFILL_TPU_WAIT_POLL_INTERVAL_S = 0.0002
+PREFILL_TPU_WAIT_POLL_FAST_S = 0.00015
+PREFILL_TPU_WAIT_POLL_LONG_S = 0.0005
 
 _is_npu = is_npu()
 _is_tpu = is_tpu()
@@ -1009,12 +1010,20 @@ class SchedulerDisaggregationPrefillMixin:
             ):
                 # Stride cross-host intake/bootstrap/transfer collectives while a TPU
                 # forward is in flight so scheduler polling does not saturate Raiden
-                # _drain_lock and HierTagExchange; iter 1 still polls immediately.
-                should_poll_inputs = (
-                    (wait_poll_iter & 7) == 1
-                    if len(self.result_queue) >= 2
-                    else (wait_poll_iter & 3) == 1
-                )
+                # _drain_lock and HierTagExchange; iter 1 still polls immediately,
+                # and long forwards (>= 8 iters) step down further.
+                if wait_poll_iter < 8:
+                    should_poll_inputs = (
+                        (wait_poll_iter & 7) == 1
+                        if len(self.result_queue) >= 2
+                        else (wait_poll_iter & 3) == 1
+                    )
+                else:
+                    should_poll_inputs = (
+                        (wait_poll_iter & 15) == 1
+                        if len(self.result_queue) >= 2
+                        else (wait_poll_iter & 7) == 1
+                    )
             # Stop dispatching at pause requests while waiting for a batch result.
             received_inputs = should_poll_inputs and self.ingest_requests(
                 stop_at_pause=waiting_for_batch_result
@@ -1023,11 +1032,12 @@ class SchedulerDisaggregationPrefillMixin:
                 self._record_scheduler_state_for_paused_engine()
                 self._yield_gil_if_needed()
                 continue
+            bootstrap_mask = 7 if wait_poll_iter < 8 else 15
             should_poll_bootstrap = should_ingest_requests and (
                 not waiting_for_batch_result
                 or not stride_tpu_wait_polls
                 or bool(received_inputs)
-                or (wait_poll_iter & 7) == 1
+                or (wait_poll_iter & bootstrap_mask) == 1
             )
             bootstrapped_reqs = (
                 self.disagg_prefill_bootstrap_queue.move_bootstrapped(
@@ -1116,8 +1126,10 @@ class SchedulerDisaggregationPrefillMixin:
                         )
                     ):
                         waiting_for_batch_result = True
+                        wait_mask = 7 if wait_poll_iter < 8 else 15
                         if poll_transfers_while_waiting and (
-                            not stride_tpu_wait_polls or (wait_poll_iter & 7) == 0
+                            not stride_tpu_wait_polls
+                            or (wait_poll_iter & wait_mask) == 0
                         ):
                             self.process_disagg_prefill_transfer_queue()
                         if war_barrier_pending:
@@ -1127,13 +1139,15 @@ class SchedulerDisaggregationPrefillMixin:
                             self._process_hicache_events(
                                 should_retry_storage_prefetch=False
                             )
-                        self._yield_gil_if_needed(
-                            poll_interval_s=(
-                                PREFILL_TPU_WAIT_POLL_INTERVAL_S
-                                if stride_tpu_wait_polls
-                                else PREFILL_INPUT_POLL_INTERVAL_S
+                        if stride_tpu_wait_polls:
+                            tpu_poll_s = (
+                                PREFILL_TPU_WAIT_POLL_FAST_S
+                                if wait_poll_iter < 8
+                                else PREFILL_TPU_WAIT_POLL_LONG_S
                             )
-                        )
+                        else:
+                            tpu_poll_s = PREFILL_INPUT_POLL_INTERVAL_S
+                        self._yield_gil_if_needed(poll_interval_s=tpu_poll_s)
                         wait_poll_iter += 1
                         continue
                 # Process the oldest batch result.

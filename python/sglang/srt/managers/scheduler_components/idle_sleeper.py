@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import time
+from typing import TYPE_CHECKING, Callable
 
 import zmq
 
@@ -77,3 +78,36 @@ class RustServerIdleSleeper:
             self.last_empty_time = real_time()
             if self.can_empty_cache is None or self.can_empty_cache():
                 current_platform.empty_cache()
+
+
+class TpuLockstepIdleSleeper:
+    """Symmetric progressive idle sleep across all TPU ranks when sleep_on_idle is off.
+
+    When sleep_on_idle is False (required so ShmTagExchange / HierTagExchange do not
+    spin non-zero ranks against rank 0's zmq.Poller), leaving idle_sleeper=None makes
+    every fully-idle scheduler iteration hot-spin across all ranks, firing load
+    snapshots and cross-host HierTagExchange collectives thousands of times/sec.
+
+    Because every rank enters increment_scheduler_iterations() and on_idle() in
+    lockstep, tracking consecutive fully-idle loop sequence numbers yields identical
+    sleep durations across all ranks and resets immediately when any work arrives.
+    """
+
+    def __init__(self, get_loop_seq: Callable[[], int]):
+        self._get_loop_seq = get_loop_seq
+        self._last_idle_seq = -2
+        self._streak = 0
+
+    def maybe_sleep(self) -> None:
+        seq = self._get_loop_seq()
+        if seq == self._last_idle_seq + 1:
+            self._streak += 1
+        else:
+            self._streak = 0
+        self._last_idle_seq = seq
+        if self._streak < 4:
+            time.sleep(0.0001)
+        elif self._streak < 16:
+            time.sleep(0.0003)
+        else:
+            time.sleep(0.001)
