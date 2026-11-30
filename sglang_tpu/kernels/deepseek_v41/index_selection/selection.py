@@ -772,7 +772,7 @@ def _select_fp8_indexer_jax(
     block_select = select_block is not None
     pool = banks[0] if len(banks) == 1 else banks
 
-    def score(start, rows, inputs, *, pipelined, group=None):
+    def score(start, rows, inputs, *, pipelined):
         """Scores of `rows` queries from `start`; decode tiles share the inputs."""
         shared = pipelined and prefill_chunk_rows is None
         queries, row_weights, row_lengths = (
@@ -789,7 +789,7 @@ def _select_fp8_indexer_jax(
         if pipelined:
             scorer = scorer.__wrapped__
         offsets = query_offsets if pipelined else serial_offsets
-        scores = scorer(
+        return scorer(
             queries,
             pool,
             row_weights.astype(jnp.float32),
@@ -816,12 +816,6 @@ def _select_fp8_indexer_jax(
                 else {}
             ),
         )
-        if group is None:
-            return scores
-        tag = functools.partial(
-            xla_metadata.set_xla_metadata, _scheduling_group_id=group
-        )
-        return jax.tree.map(tag, scores)
 
     def select_serial():
         order = jnp.argsort(inputs[-1], stable=True)
@@ -872,23 +866,44 @@ def _select_fp8_indexer_jax(
     ):
         return select_serial()
 
+    def tag(result, group):
+        if group is None:
+            return result
+        return jax.tree.map(
+            functools.partial(
+                xla_metadata.set_xla_metadata, _scheduling_group_id=group
+            ),
+            result,
+        )
+
+    def score_tile(start):
+        return score(start, chunk_rows, inputs, pipelined=True)
+
+    def select_block_tile(scores, row_lengths):
+        scores, maxima = (scores, None) if resident else scores
+        return block_topk.block_topk(
+            scores,
+            row_lengths,
+            k=topk,
+            block_size=select_block,
+            publish=publish,
+            maxima=maxima,
+            maxima_block=maxima_block,
+            publish_maxima=bool(publish) and not resident,
+        )
+
+    if block_select and tokens > chunk_rows:
+        # Trace each Pallas body once across repeated tiles. Inlining keeps
+        # the per-tile scheduling metadata on the individual kernel calls.
+        score_tile = jax.jit(score_tile, inline=True)
+        select_block_tile = jax.jit(select_block_tile, inline=True)
+
     def select(tile, scores, group):
         row_lengths = jax.lax.dynamic_slice_in_dim(
             inputs[2], tile * chunk_rows, chunk_rows
         )
         if block_select:
-            scores, maxima = (scores, None) if resident else scores
-            return block_topk.block_topk(
-                scores,
-                row_lengths,
-                k=topk,
-                block_size=select_block,
-                publish=publish,
-                maxima=maxima,
-                maxima_block=maxima_block,
-                publish_maxima=bool(publish) and not resident,
-                scheduling_group_id=group,
-            )
+            return tag(select_block_tile(scores, row_lengths), group)
         selected = select_topk(
             scores, valid_lengths=row_lengths, scheduling_group_id=group
         )
@@ -924,9 +939,7 @@ def _select_fp8_indexer_jax(
         selected = pipeline(
             tokens // chunk_rows,
             lambda tile: tile * chunk_rows,
-            lambda start, group: score(
-                start, chunk_rows, inputs, pipelined=True, group=group
-            ),
+            lambda start, group: tag(score_tile(start), group),
             select,
             write,
             output,

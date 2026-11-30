@@ -7,6 +7,7 @@
 import os
 import sys
 from functools import partial
+from unittest.mock import patch
 
 from sglang.test.ci.ci_register import register_tpu_ci
 
@@ -232,7 +233,20 @@ def test_agentx_wide_indexer(rows, width, publish):
             consume=False,
         )
     )
-    lowered = select.lower(*args)
+    if rows == 1024:
+        # The eight runtime tiles share one host trace per kernel body.
+        from sglang_tpu.kernels.deepseek_v41.index_selection import selection
+
+        scorer = selection.score_visible_tiles
+        selector = selection.block_topk
+        with (
+            patch.object(scorer, "__wrapped__", wraps=scorer.__wrapped__) as score,
+            patch.object(selector, "block_topk", wraps=selector.block_topk) as topk,
+        ):
+            lowered = select.lower(*args)
+        assert score.call_count == topk.call_count == 1
+    else:
+        lowered = select.lower(*args)
     ir = lowered.as_text()
     assert 'kernel_name = "fp8_paged_mqa_logits_dense_v2"' in ir
     assert 'kernel_name = "block_topk"' in ir
