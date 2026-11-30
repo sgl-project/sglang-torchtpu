@@ -1291,7 +1291,7 @@ def _routed_experts(
                         sums[...] = jnp.zeros(sums.shape, jnp.float32)
 
             if not first:
-                advance(
+                k._scoped("moe_ring_poll")(advance)(
                     jnp.minimum(32, (g + 1) * 32 // ng),
                     n - 1,
                     subtotal_vmem,
@@ -1331,6 +1331,7 @@ def _routed_experts(
                     previous[...] = jnp.zeros(previous.shape, previous.dtype)
 
             @pl.when(active_ng > 0)
+            @k._scoped("moe_first_down" if first else "moe_down")
             def product():
                 _down_inner(
                     x,
@@ -1342,6 +1343,7 @@ def _routed_experts(
                 )
 
             @pl.when(g > 0)
+            @k._scoped("moe_combine")
             def previous_tail():
                 consume(
                     previous_g,
@@ -1351,6 +1353,7 @@ def _routed_experts(
                 )
 
             @pl.when(g == ng - 1)
+            @k._scoped("moe_finish")
             def finish():
                 consume(g, current, loop_unroll=8 if first else unroll)
                 if not first:
@@ -1425,13 +1428,16 @@ def _routed_experts(
 
                     _, nrows = bounds(g)
                     active = acts.at[bank, pl.ds(0, nrows)]
-                    pltpu.make_async_copy(active, active, act_sems.at[bank]).wait()
+                    k._scoped("moe_gather_wait")(
+                        pltpu.make_async_copy(active, active, act_sems.at[bank]).wait
+                    )()
 
                     @pl.when(g + 1 < ng)
+                    @k._scoped("moe_gather_issue")
                     def following():
                         start(g + 1, 1 - bank)
 
-                    _gu_inner(
+                    k._scoped("moe_gate_up")(_gu_inner)(
                         _PackedRows(acts.at[bank]),
                         gw,
                         gy,
