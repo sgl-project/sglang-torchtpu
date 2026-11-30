@@ -293,13 +293,11 @@ def _validate_prefill_context_parallel(server_args: ServerArgs) -> None:
         raise NotImplementedError(f"{feature} does not support speculative decoding.")
     if cfg.attn_dp_size > 1:
         raise NotImplementedError(f"{feature} does not support DP attention.")
-    if cfg.moe_dp_size != attn_cp_size:
+    # MoE DP 1: experts sharded over all ranks, run on the CP group's gathered tokens.
+    if cfg.moe_dp_size not in (1, attn_cp_size):
         raise NotImplementedError(
-            f"{feature} requires --moe-dp-size {attn_cp_size} (the MoE runs on "
-            "each rank's own tokens; --ep-size may shard the experts inside each "
-            "MoE-DP group, with --ep-size x --moe-dp-size == --tp-size); "
-            "expert-parallel MoE over the CP-gathered tokens is not supported, "
-            f"got {cfg.moe_dp_size}."
+            f"{feature} requires --moe-dp-size {attn_cp_size} or 1, got "
+            f"{cfg.moe_dp_size}."
         )
     if not cfg.enable_torch_compile:
         raise NotImplementedError(f"{feature} requires --enable-torch-compile.")

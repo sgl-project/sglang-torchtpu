@@ -814,7 +814,7 @@ class TestPrefillContextParallelValidation(CustomTestCase):
             ),
             (dict(speculative_algorithm="EAGLE3"), {}, "speculative decoding"),
             (dict(attn_dp_size=8), {}, "DP attention"),
-            (dict(moe_dp_size=1), {}, "requires --moe-dp-size 8"),
+            (dict(moe_dp_size=2, ep_size=4), {}, "requires --moe-dp-size 8"),
             (dict(enable_torch_compile=False), {}, "requires --enable-torch-compile"),
             (dict(tpu_compile_tracer="direct"), {}, "requires --tpu-compile-tracer"),
             (dict(sampling_backend="tpu"), {}, "requires --sampling-backend pytorch"),
@@ -828,6 +828,10 @@ class TestPrefillContextParallelValidation(CustomTestCase):
             with self.subTest(message=message), patch.dict(os.environ, env):
                 with self.assertRaisesRegex(NotImplementedError, message):
                     self._apply_cp(**overrides)
+
+    def test_moe_dp_one_is_admitted(self):
+        """--moe-dp-size 1 shards the experts over all ranks."""
+        self._apply_cp(attn_cp_size=4, moe_dp_size=1, ep_size=8)
 
     def test_gpt_oss_bf16_kv_runs_at_cp_two(self):
         """The bf16 refusal covers only the CP sizes that fail."""

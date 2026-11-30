@@ -12,8 +12,7 @@
 # ATTN_CP_SIZE=4 is PCP4 x attention TP 2: each core keeps 2 of Qwen3's 4 KV
 # heads (an fp8 cache packs 4 rows per word, so 1 head per core would waste
 # half the pool), and the ring runs along the CP axis of a (4, 2) mesh.
-# With ATTN_CP_SIZE < 8 the MoE runs MoE DP x EP: EP_SIZE defaults to
-# 8 / ATTN_CP_SIZE, so each core holds whole experts (override with EP_SIZE).
+# MOE_DP_SIZE=1 shards the experts over all 8 cores (EP 8).
 #
 # MAX_TOTAL_TOKENS is the KV pool of ONE core; with ATTN_CP_SIZE stripes the
 # server holds ATTN_CP_SIZE times as many tokens as one core's pool.
@@ -22,14 +21,12 @@
 # of 2 x PAGE_SIZE.
 set -euo pipefail
 cd "$(dirname "$0")/.."   # recipe/ -> benchmark/tpu
-if (( ${ATTN_CP_SIZE:-8} < 8 )); then
-  EP_SIZE="${EP_SIZE:-$(( 8 / ${ATTN_CP_SIZE:-8} ))}"
-fi
+MOE_DP_SIZE="${MOE_DP_SIZE:-${ATTN_CP_SIZE:-8}}"
 exec env \
   SGLANG_TPU_PCP_MODE=ring \
   MODEL="${MODEL:-Qwen/Qwen3-30B-A3B-FP8}" \
   TP_SIZE=8 \
-  EP_SIZE="${EP_SIZE:-}" \
+  EP_SIZE="${EP_SIZE:-$(( 8 / MOE_DP_SIZE ))}" \
   ATTENTION_BACKEND=pallas_tpu_rpa_batched \
   PAGE_SIZE="${PAGE_SIZE:-256}" \
   CONTEXT_LEN="${CONTEXT_LEN:-8192}" \
@@ -38,6 +35,6 @@ exec env \
   MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-131072}" \
   MEM_FRACTION_STATIC="${MEM_FRACTION_STATIC:-0.6}" \
   EXTRA_ARGS="--attn-cp-size ${ATTN_CP_SIZE:-8} --enable-prefill-cp --cp-strategy zigzag \
---moe-dp-size ${ATTN_CP_SIZE:-8} --moe-runner-backend pallas_tpu --sampling-backend pytorch \
+--moe-dp-size ${MOE_DP_SIZE} --moe-runner-backend pallas_tpu --sampling-backend pytorch \
 --watchdog-timeout 3600${EXTRA_ARGS:+ $EXTRA_ARGS}" \
   bash launch_server.sh
