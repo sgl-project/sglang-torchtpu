@@ -218,6 +218,7 @@ def _build_rpad_scope_plan(
         has_shared_prefix=has_shared_prefix,
         allow_large_b=allow_large_b,
         world_size=world_size,
+        k2_fused=True,
     )
     if not is_ok:
         raise ValueError(

@@ -3281,6 +3281,7 @@ def resolve_step_c_rpa_plan(
     has_shared_prefix: bool = False,
     allow_large_b: bool | None = None,
     world_size: int | None = None,
+    k2_fused: bool = False,
 ):
     """Resolve Step (c) RPAd config, ``one_block_per_seq``, ``bkv_slot_pages``, and ``use_grp_vec``."""
     from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
@@ -3354,19 +3355,56 @@ def resolve_step_c_rpa_plan(
         and sh_grp >= 64
         and (not kv_pack_dense2)
         and (not kv_pack_bd4)
-        and (cfg_rpa.chunk_sz > 4096 or cfg_rpa.shared_q_tile > 256)
     ):
         eff_c = min(cfg_rpa.chunk_sz, 4096)
         c_pgs = max(1, eff_c // max(page_size, 1))
-        cfg_rpa = dataclasses.replace(
-            cfg_rpa,
-            chunk_sz=eff_c,
-            shared_q_tile=min(cfg_rpa.shared_q_tile, 256),
-            max_ring_pages=c_pgs,
-            sh_sub_chunk=(
-                min(cfg_rpa.sh_sub_chunk, 2048) if cfg_rpa.sh_sub_chunk > 0 else 0
-            ),
-        )
+        use_512_sh64_opt = (eff_b == 64) and (eff_c == 4096)
+        if use_512_sh64_opt and cfg_rpa.shared_fp8_qkpv:
+            # Wave-35 (w51): 512B B=64 shared64 shfp8 (u221/pd221-p64k/128k/256k-c64) keeps
+            # c=4096 s=4 (8.0 MiB unsplit bkv) while setting sub=0; fused K=2 (k2_fused=True)
+            # also promotes q=256->1024 (-33.9/-58.5/-105.3 us/pair across 64K/128K/256K),
+            # whereas K=1 stays q<=256 to fit under 63.94 MiB VMEM.
+            if k2_fused:
+                eff_q = (
+                    cfg_rpa.shared_q_tile
+                    if (raw_toks & {"q128", "shq256", "q512"})
+                    else 1024
+                )
+            else:
+                eff_q = min(cfg_rpa.shared_q_tile, 256)
+            eff_sub = (
+                (min(cfg_rpa.sh_sub_chunk, 2048) if cfg_rpa.sh_sub_chunk > 0 else 0)
+                if (raw_toks & {"shsub1k", "shsub2k", "shsub512"})
+                else 0
+            )
+        elif use_512_sh64_opt:
+            # Wave-35 (w51): 512B B=64 shared64 !shfp8 (bf16) promotes q=256->512 with sub=2048
+            # (-24.6/-48.0/-94.4 us/pair = -0.39/-0.77/-1.51 ms/step, 0.00e+00, cos=0.9999999).
+            eff_q = (
+                cfg_rpa.shared_q_tile
+                if (raw_toks & {"q128", "shq256"})
+                else 512
+            )
+            eff_sub = (
+                (min(cfg_rpa.sh_sub_chunk, 2048) if cfg_rpa.sh_sub_chunk > 0 else 0)
+                if (raw_toks & {"shsub1k", "shsub512", "noshsub"})
+                else 2048
+            )
+        else:
+            eff_q = min(cfg_rpa.shared_q_tile, 256)
+            eff_sub = min(cfg_rpa.sh_sub_chunk, 2048) if cfg_rpa.sh_sub_chunk > 0 else 0
+        if (
+            eff_c != cfg_rpa.chunk_sz
+            or eff_q != cfg_rpa.shared_q_tile
+            or eff_sub != cfg_rpa.sh_sub_chunk
+        ):
+            cfg_rpa = dataclasses.replace(
+                cfg_rpa,
+                chunk_sz=eff_c,
+                shared_q_tile=eff_q,
+                max_ring_pages=c_pgs,
+                sh_sub_chunk=eff_sub,
+            )
     if (
         (not shared_bad)
         and sh_grp in (8, 16)
@@ -3744,8 +3782,18 @@ def resolve_step_c_rpa_plan(
             and ("c4096" not in raw_toks)
             and ("c4k" not in raw_toks)
         )
+        bd4_b16_short_c4k = (
+            kv_pack_bd4
+            and eff_b == 16
+            and pages_per_seq < 64
+            and not (raw_toks & {"c8192", "c8k", "ring8k", "s2", "s3"})
+        )
         if bd4_lc_c16k:
             base_chunks = (16384, 8192, 4096)
+        elif bd4_b16_short_c4k:
+            # Wave-35 (w51): BD4 B=16 non-LC (pps<64, u222/pd222-p0k-b16s & 11k-f18) cuts
+            # bkv 12->8 MiB with c4k s=4 g=4 (-8.40..-12.55 us/pair = -2.8%..-4.4% across 1K..24K).
+            base_chunks = (4096, 8192)
         elif (
             kv_pack_bd4
             and eff_b >= 64
@@ -3769,6 +3817,8 @@ def resolve_step_c_rpa_plan(
             c_pgs = max(1, c_chunk // page_size)
             if kv_pack_bd4 and c_chunk >= 16384:
                 slot_grp_pairs = ((2, 4),)
+            elif bd4_b16_short_c4k and c_chunk == 4096:
+                slot_grp_pairs = ((4, 4), (3, 4), (cfg_rpa.num_slots, 2), (2, 4))
             elif bd4_8k_s4 and c_chunk == 8192:
                 slot_grp_pairs = ((4, 4), (3, 4), (cfg_rpa.num_slots, 2), (2, 4))
             elif kv_pack_bd4 and eff_b >= 64 and cfg_rpa.num_slots >= 3:
@@ -3791,7 +3841,14 @@ def resolve_step_c_rpa_plan(
             for c_slots, c_grp in slot_grp_pairs:
                 ring_cands.append((c_slots, c_grp, c_chunk, c_pgs))
         for cand_slots, cand_grp, cand_chunk, cand_pgs in ring_cands:
-            max_r_slots = 4 if (bd4_8k_s4 and cand_chunk == 8192) else cfg_rpa.num_slots
+            max_r_slots = (
+                4
+                if (
+                    (bd4_8k_s4 and cand_chunk == 8192)
+                    or (bd4_b16_short_c4k and cand_chunk == 4096)
+                )
+                else cfg_rpa.num_slots
+            )
             if (
                 cand_slots > max_r_slots
                 or cand_grp > cfg_rpa.ring_group_size
