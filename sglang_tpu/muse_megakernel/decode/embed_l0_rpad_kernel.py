@@ -682,8 +682,11 @@ def _embed_l0_rpad_chip_sharded_kernel(
 
             col_s1_blk = 1024 if (r_pair <= 16 and half_h_s1 % 1024 == 0) else 512
             if r_pair == 8:
-                for p in range(n_chips // 2):
-                    r16 = pl.ds(16 * p, 16)
+                c_ici = [None] * (n_chips - 1)
+                my_pair = chip >> jnp.int32(1)
+
+                def _pack_pair_3d(p_idx) -> None:
+                    r16 = pl.ds(pl.multiple_of(p_idx << jnp.int32(4), 16), 16)
                     for c0 in range(0, half_h_s1, col_s1_blk):
                         c_l = pl.ds(c0, col_s1_blk)
                         cs_s = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), col_s1_blk)
@@ -691,21 +694,31 @@ def _embed_l0_rpad_chip_sharded_kernel(
                             partial_emb_buf[r16, cs_s].astype(jnp.float32)
                             + attn_in_vmem[r16, c_l].astype(jnp.float32)
                         ).astype(jnp.bfloat16)
-                        emb_3d_buf[2 * p, :, c_l] = blk16[0:8, :]
-                        emb_3d_buf[2 * p + 1, :, c_l] = blk16[8:16, :]
-                c_ici = []
-                for d in range(1, n_chips):
-                    peer = me ^ jnp.int32(d << 1)
+                        emb_3d_buf[2 * p_idx, :, c_l] = blk16[0:8, :]
+                        emb_3d_buf[2 * p_idx + 1, :, c_l] = blk16[8:16, :]
+
+                def _start_r8_ici(slot_d: int) -> None:
+                    peer = me ^ jnp.int32(slot_d << 1)
                     op = pltpu.make_async_remote_copy(
-                        emb_3d_buf.at[chip ^ jnp.int32(d)],
-                        ici_pair_recv.at[d - 1, :, pl.ds(0, half_h_s1)],
-                        ici_send.at[d - 1],
-                        ici_recv.at[d - 1],
+                        emb_3d_buf.at[chip ^ jnp.int32(slot_d)],
+                        ici_pair_recv.at[slot_d - 1, :, pl.ds(0, half_h_s1)],
+                        ici_send.at[slot_d - 1],
+                        ici_recv.at[slot_d - 1],
                         device_id=(peer,),
                         device_id_type=pl.DeviceIdType.MESH,
                     )
                     op.start()
-                    c_ici.append(op)
+                    c_ici[slot_d - 1] = op
+
+                # Pack remote pairs first and start both peer ICI copies immediately so remaining
+                # packing overlaps behind active transfers; pack local pair last.
+                for dp in range(1, n_chips // 2):
+                    p_rem = my_pair ^ jnp.int32(dp)
+                    _pack_pair_3d(p_rem)
+                    _start_r8_ici(2 * dp)
+                    _start_r8_ici(2 * dp + 1)
+                _pack_pair_3d(my_pair)
+                _start_r8_ici(1)
                 for op in c_ici:
                     op.wait()
                 for c0 in range(0, half_h_s1, col_s1_blk):
