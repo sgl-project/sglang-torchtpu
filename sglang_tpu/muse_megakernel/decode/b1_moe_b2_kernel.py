@@ -3392,6 +3392,46 @@ def resolve_step_c_rpa_plan(
         )
     if (
         (not shared_bad)
+        and sh_grp in (8, 16)
+        and eff_b == sh_grp
+        and kv_pack_bd4
+        and page_size >= 512
+        and pages_per_seq >= 64
+        and cfg_rpa.shared_fp8_qkpv
+        and cfg_rpa.chunk_sz <= 16384
+        and not (raw_toks & {"shc4096", "shc1024", "c2048", "c8192", "c8k", "s2"})
+        and 3 * max(1, 16384 // max(page_size, 1)) * phys_page_rows <= max_bkv_rows
+    ):
+        # Wave-33 (w49): on BD4 B=16/B=8 shared16/shared8 shfp8 (e.g. u222/pd222-p64k/128k/256k-b16s
+        # & c8), c=16384 s=3 sub=0 (6 MiB bkv, matching priv_blk_pages=8 for shared16) avoids the
+        # s=4 VMEM spill wall (+10 us) and beats c=8192 s=4 by -16.73/-21.65/-21.79 us/pair
+        # (-5.97%/-7.55%/-6.70%) on B=16 and -7.40/-6.36 us/pair (-3.16%/-2.47%) on B=8.
+        c_pgs = max(1, 16384 // max(page_size, 1))
+        use_bd4_sh16_pg4 = (
+            sh_grp >= 16
+            and not (raw_toks & {"noprivgrp", "b1", "nobatch4", "noringgrp"})
+        )
+        eff_pg = 4 if use_bd4_sh16_pg4 else cfg_rpa.priv_group_size
+        eff_pbp = (
+            max(cfg_rpa.priv_blk_pages, min(8, c_pgs))
+            if use_bd4_sh16_pg4
+            else cfg_rpa.priv_blk_pages
+        )
+        cfg_rpa = dataclasses.replace(
+            cfg_rpa,
+            chunk_sz=16384,
+            num_slots=3,
+            max_ring_pages=c_pgs,
+            sh_sub_chunk=(
+                cfg_rpa.sh_sub_chunk
+                if (raw_toks & {"shsub1k", "shsub2k", "shsub4k", "shsub8k"})
+                else 0
+            ),
+            priv_group_size=eff_pg,
+            priv_blk_pages=eff_pbp,
+        )
+    if (
+        (not shared_bad)
         and sh_grp >= 64
         and kv_pack_bd4
         and cfg_rpa.chunk_sz >= 8192
@@ -3844,10 +3884,21 @@ def resolve_step_c_rpa_plan(
         else:
             cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=1, priv_blk_pages=0)
     elif priv_grp > 1 and kv_pack_dense2 and bkv_slot_pages >= 16 and sh_grp >= 64:
-        # Wave-28 (w44): TP=8 D2 shared64 c=8192 already has bkv_slot_pages=16 (6.0 MiB unsplit);
-        # priv_group_size=2, priv_blk_pages=8 (2*8=16, 0 extra bkv VMEM) beats single-seq across
-        # every private length (1K -11.6us/-2.28%, 2K -11.5us/-2.22%, 4K -31.6us/-5.77%, 8K -0.4us).
-        cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=2, priv_blk_pages=8)
+        # Wave-28/33 (w44/w49): on TP=8 D2 shared64 c=8192:
+        # - s<=3 (6 MiB unsplit): keep priv_group_size=2, priv_blk_pages=8 (spg=16, 0 extra bkv).
+        # - s>=4 (already split_b2_rpad=True at >=8 MiB, e.g. live u221/pd221-p64k/128k/256k-c64):
+        #   promote to priv_group_size=4, priv_blk_pages=8 (spg=32, 16 MiB split), saving
+        #   -15.39/-14.87 us/pair (-1.81%/-1.44%, 0.00e+00) at 8K priv and -1.71..-3.30 us at 1K/4K
+        #   across both shfp8 and !shfp8 with zero regressions.
+        need_pg4_slot = max(bkv_slot_pages, 32)
+        if (
+            cfg_rpa.num_slots >= 4
+            and cfg_rpa.num_slots * need_pg4_slot * phys_page_rows <= max_bkv_rows
+        ):
+            cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=4, priv_blk_pages=8)
+            bkv_slot_pages = need_pg4_slot
+        else:
+            cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=2, priv_blk_pages=8)
     elif priv_grp > 1:
         cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=1, priv_blk_pages=0)
     return cfg_rpa, one_block_per_seq, bkv_slot_pages, use_grp_vec, True
