@@ -14,9 +14,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 import jax.numpy as jnp
-from jax.sharding import PartitionSpec as P
 import numpy as np
 import torch
+from jax.sharding import PartitionSpec as P
 
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
