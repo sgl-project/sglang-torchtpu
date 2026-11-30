@@ -5651,5 +5651,176 @@ class TestTpu1P1DWave45HostOpt(CustomTestCase):
         self.assertEqual(called[0], 0)
 
 
+def _w46_raw_zmq_shm_worker(rank: int, init_file: str, world: int, hier: bool) -> None:
+    import zmq
+    from unittest.mock import MagicMock, patch
+    from sglang.srt.environ import envs
+    from sglang.srt.managers.io_struct import AbortReq
+    from sglang.srt.managers.scheduler_components import request_receiver as rr_mod
+    from sglang.srt.managers.scheduler_components import shm_tag_exchange
+
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world,
+    )
+    group = torch.distributed.group.WORLD
+    fake_host = "hostA" if rank < 2 else "hostB"
+    ctx = None
+    p_tok = None
+    s_tok = None
+    p_rpc = None
+    s_rpc = None
+    try:
+        ctx = zmq.Context()
+        if rank == 0:
+            p_tok = ctx.socket(zmq.PUSH)
+            p_tok.bind("inproc://w46_tok")
+            s_tok = ctx.socket(zmq.PULL)
+            s_tok.connect("inproc://w46_tok")
+            p_rpc = ctx.socket(zmq.PUSH)
+            p_rpc.bind("inproc://w46_rpc")
+            s_rpc = ctx.socket(zmq.PULL)
+            s_rpc.connect("inproc://w46_rpc")
+
+        patches = [
+            patch.object(
+                shm_tag_exchange,
+                "get_device",
+                return_value=SimpleNamespace(sleep_on_idle=False),
+            ),
+        ]
+        if hier:
+            patches.extend(
+                [
+                    patch("socket.gethostname", return_value=fake_host),
+                    patch.object(
+                        shm_tag_exchange,
+                        "in_the_same_node_as",
+                        create=True,
+                        side_effect=lambda *a, **k: [True, True, False, False],
+                    ),
+                ]
+            )
+        with (
+            envs.SGLANG_OPT_SCHEDULER_SHM_SYNC.override(True),
+            envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST.override(hier),
+            patches[0],
+        ):
+            if hier:
+                with patches[1], patches[2]:
+                    exchange = shm_tag_exchange.HierTagExchange(group, "w46recv")
+            else:
+                exchange = shm_tag_exchange.get_shm_exchange(
+                    group, "w46recv", multihost=False
+                )
+
+        tp_group = SimpleNamespace(rank=rank, ranks=list(range(world)), cpu_group=group)
+        par = SimpleNamespace(
+            pp_rank=0,
+            attn_tp_rank=rank,
+            attn_cp_rank=0,
+            attn_dp_enabled=False,
+            tp_size=world,
+            nnodes=2 if hier else 1,
+            tp_group=tp_group,
+        )
+        disagg = SimpleNamespace(language_only=False, encoder_transfer_backend=None)
+        rr = rr_mod.SchedulerRequestReceiver(
+            recv_from_tokenizer=s_tok,
+            recv_from_rpc=s_rpc,
+            recv_skipper=None,
+            input_blocker=None,
+            mm_receiver=MagicMock(),
+            server_args=SimpleNamespace(),
+            model_config=SimpleNamespace(is_multimodal=False),
+            max_recv_per_poll=2,
+            request_retirer=MagicMock(),
+            get_last_batch=lambda: None,
+            rust_server_mode=False,
+        )
+        try:
+            with (
+                patch.object(rr_mod, "get_parallel", return_value=par),
+                patch.object(rr_mod, "get_disagg", return_value=disagg),
+                patch.object(rr_mod, "node_fanout_enabled", return_value=hier),
+                patch.object(rr_mod, "get_shm_exchange", return_value=exchange),
+            ):
+                # 1. Empty poll returns [] with zero fallback deserialization.
+                assert rr._recv_requests(None) == []
+
+                # 2. Raw ZMQ burst drain (3 queued, max_recv_per_poll=2 -> 2 then 1).
+                if rank == 0:
+                    p_tok.send_pyobj(AbortReq(rid="r0"))
+                    p_tok.send_pyobj(AbortReq(rid="r1"))
+                    p_tok.send_pyobj(AbortReq(rid="r2"))
+                got1 = rr._recv_requests(None)
+                got2 = rr._recv_requests(None)
+                assert [r.rid for r in got1] == ["r0", "r1"], (rank, got1)
+                assert [r.rid for r in got2] == ["r2"], (rank, got2)
+
+                # 3. Local abort + RPC message fallback (_TAG_PICKLED).
+                if rank == 0:
+                    p_rpc.send_pyobj(AbortReq(rid="rpc-1"))
+                local = [AbortReq(rid="local-1")] if rank == 0 else None
+                got3 = rr._recv_requests(local)
+                assert sorted(r.rid for r in got3) == ["local-1", "rpc-1"], (
+                    rank,
+                    got3,
+                )
+        finally:
+            if getattr(exchange, "link", None) is not None:
+                exchange.link.sock.close()
+            if hasattr(exchange, "local"):
+                exchange.local.close()
+                exchange.full.close()
+            elif hasattr(exchange, "close"):
+                exchange.close()
+    finally:
+        for sock in (s_tok, p_tok, s_rpc, p_rpc):
+            if sock is not None:
+                sock.close(0)
+        if ctx is not None:
+            ctx.term()
+        torch.distributed.destroy_process_group()
+
+
+class TestTpu1P1DWave46HostOpt(unittest.TestCase):
+    """Wave-46 unit coverage: raw ZMQ SHM pass-through & parallel decode, Hier non-MM bypass, and _pack_raw_frames roundtrip."""
+
+    def test_pack_raw_frames_and_msgpack_roundtrip(self):
+        from sglang.srt.managers import io_struct
+        from sglang.srt.managers.scheduler_components import (
+            request_receiver as rr_mod,
+        )
+
+        r1 = io_struct.AbortReq(rid="a1")
+        r2 = io_struct.AbortReq(rid="a2")
+        with patch.object(io_struct, "_USE_PICKLE_IPC", False):
+            frames = [io_struct.msgpack_encode(r1), io_struct.msgpack_encode(r2)]
+            packed = rr_mod._pack_raw_frames(frames)
+            self.assertEqual(packed[0], rr_mod._TAG_RAW_FRAMES)
+            decoded = rr_mod._unpack_and_decode_raw_frames(memoryview(packed))
+            self.assertEqual([d.rid for d in decoded], ["a1", "a2"])
+
+    def test_raw_zmq_shm_passthrough_singlehost_and_multihost(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            torch.multiprocessing.spawn(
+                _w46_raw_zmq_shm_worker,
+                args=(f"{d}/gloo_2", 2, False),
+                nprocs=2,
+                join=True,
+            )
+            torch.multiprocessing.spawn(
+                _w46_raw_zmq_shm_worker,
+                args=(f"{d}/gloo_4", 4, True),
+                nprocs=4,
+                join=True,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

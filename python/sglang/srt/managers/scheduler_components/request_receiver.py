@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import pickle
+import struct
 import time
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -21,6 +22,7 @@ from torch.distributed import ReduceOp, all_reduce, barrier
 from sglang.srt.disaggregation.utils import prepare_abort
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.environ import envs
+from sglang.srt.managers import io_struct
 from sglang.srt.managers.io_struct import (
     AbortReq,
     BatchTokenizedEmbeddingReqInput,
@@ -73,6 +75,47 @@ logger = logging.getLogger(__name__)
 _ZMQ_POLLER_CACHE: dict[
     tuple[int, int], tuple[zmq.Socket, Optional[zmq.Socket], zmq.Poller]
 ] = {}
+_ORIGINAL_SOCK_RECV = sock_recv
+_RAW_FRAME_U32 = struct.Struct("<I")
+_TAG_PICKLED = 0
+_TAG_RAW_FRAMES = 1
+
+
+def _decode_ipc_frame(frame: Union[bytes, bytearray, memoryview]) -> Any:
+    if io_struct._USE_PICKLE_IPC:
+        return pickle.loads(frame)
+    return io_struct.msgpack_decode(frame)
+
+
+def _pack_raw_frames(frames: List[bytes]) -> bytearray:
+    """Pack raw ZMQ IPC frames into `[tag=1][u32 count][u32 len_i, frame_i]...`."""
+    n = len(frames)
+    total = 5 + 4 * n + sum(len(f) for f in frames)
+    buf = bytearray(total)
+    buf[0] = _TAG_RAW_FRAMES
+    _RAW_FRAME_U32.pack_into(buf, 1, n)
+    off = 5
+    for f in frames:
+        flen = len(f)
+        _RAW_FRAME_U32.pack_into(buf, off, flen)
+        off += 4
+        buf[off : off + flen] = f
+        off += flen
+    return buf
+
+
+def _unpack_and_decode_raw_frames(
+    mv: memoryview,
+) -> List[Any]:
+    count = _RAW_FRAME_U32.unpack_from(mv, 1)[0]
+    off = 5
+    out: List[Any] = [None] * count
+    for i in range(count):
+        flen = _RAW_FRAME_U32.unpack_from(mv, off)[0]
+        off += 4
+        out[i] = _decode_ipc_frame(mv[off : off + flen])
+        off += flen
+    return out
 
 
 def _get_zmq_poller(
@@ -164,6 +207,25 @@ class SchedulerRequestReceiver:
         return recv_reqs
 
     def _recv_and_broadcast(self, local_reqs: Optional[List[AbortReq]]) -> List:
+        parallel = get_parallel()
+        disagg = get_disagg()
+        if (
+            parallel.pp_rank == 0
+            and not parallel.attn_dp_enabled
+            and parallel.tp_size > 1
+            and self.input_blocker is None
+            and not self.rust_server_mode
+            and sock_recv is _ORIGINAL_SOCK_RECV
+            and not (
+                disagg.language_only
+                and disagg.encoder_transfer_backend in ["zmq_to_scheduler", "mooncake"]
+            )
+        ):
+            fast = self._try_shm_recv_and_broadcast(local_reqs, parallel=parallel)
+            if fast is not None:
+                self.unwrap_pickle_wrapper(fast)
+                return self._apply_mm_receiver(fast)
+
         recv_reqs = self._pull_raw_reqs()
 
         if self.input_blocker is not None:
@@ -172,17 +234,119 @@ class SchedulerRequestReceiver:
         recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
 
         if not recv_reqs and not (
-            get_parallel().pp_rank == 0
-            and get_disagg().language_only
-            and get_disagg().encoder_transfer_backend
-            in ["zmq_to_scheduler", "mooncake"]
+            parallel.pp_rank == 0
+            and disagg.language_only
+            and disagg.encoder_transfer_backend in ["zmq_to_scheduler", "mooncake"]
         ):
             return []
 
-        if get_parallel().pp_rank == 0:
+        if parallel.pp_rank == 0:
             self.unwrap_pickle_wrapper(recv_reqs)
 
         return self._apply_mm_receiver(recv_reqs)
+
+    def _try_shm_recv_and_broadcast(
+        self, local_reqs: Optional[List[AbortReq]], *, parallel: Any
+    ) -> Optional[List]:
+        """Pass raw ZMQ frames straight through SHM so rank 0 skips decode+repickle
+        and all TP ranks decode in parallel."""
+        tp_group = parallel.tp_group
+        use_node_fanout = node_fanout_enabled()
+        exchange = get_shm_exchange(
+            group=tp_group.cpu_group,
+            kind="recv",
+            multihost=envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST.get(),
+        )
+        if exchange is None:
+            return None
+        if use_node_fanout:
+            if (
+                self.model_config.is_multimodal
+                or getattr(exchange, "supports_hier_payload_shm", False) is not True
+            ):
+                return None
+        elif not (
+            getattr(exchange, "supports_payload_shm", False) is True
+            or getattr(exchange, "supports_hier_payload_shm", False) is True
+        ):
+            return None
+
+        is_src = tp_group.rank == tp_group.ranks[0]
+        payload: Optional[Union[bytes, bytearray]] = None
+        src_frames: Optional[List[bytes]] = None
+        src_decoded: Optional[List[Any]] = None
+
+        if is_src:
+            local_list = local_reqs or []
+            can_raw_zmq = (
+                not local_list
+                and isinstance(self.recv_from_tokenizer, zmq.Socket)
+                and getattr(type(self.recv_from_tokenizer), "recv", None)
+                is zmq.Socket.recv
+                and (self.recv_from_rpc is None or isinstance(self.recv_from_rpc, zmq.Socket))
+            )
+            if can_raw_zmq:
+                poller = _get_zmq_poller(self.recv_from_tokenizer, self.recv_from_rpc)
+                assert poller is not None
+                ready = poller.poll(0)
+                if not ready:
+                    payload = None
+                    src_decoded = []
+                else:
+                    ready_socks = {sock for sock, _ in ready}
+                    if (
+                        self.recv_from_tokenizer in ready_socks
+                        and (
+                            self.recv_from_rpc is None
+                            or self.recv_from_rpc not in ready_socks
+                        )
+                    ):
+                        frames: List[bytes] = []
+                        while not self.recv_limit_reached(len(frames)):
+                            try:
+                                frames.append(self.recv_from_tokenizer.recv(zmq.NOBLOCK))
+                            except zmq.ZMQError:
+                                break
+                        if frames:
+                            src_frames = frames
+                            payload = _pack_raw_frames(frames)
+                        else:
+                            src_decoded = []
+                    else:
+                        pulled = self._pull_raw_reqs() or []
+                        if pulled:
+                            src_decoded = pulled
+                            payload = bytes([_TAG_PICKLED]) + pickle.dumps(
+                                pulled, protocol=pickle.HIGHEST_PROTOCOL
+                            )
+                        else:
+                            src_decoded = []
+            else:
+                pulled = (self._pull_raw_reqs() or []) + local_list
+                if pulled:
+                    src_decoded = pulled
+                    payload = bytes([_TAG_PICKLED]) + pickle.dumps(
+                        pulled, protocol=pickle.HIGHEST_PROTOCOL
+                    )
+                else:
+                    src_decoded = []
+
+        raw_out = _broadcast_raw_bytes_via_exchange(
+            payload, exchange=exchange, tp_group=tp_group
+        )
+        if raw_out is None:
+            return []
+        if is_src:
+            if src_frames is not None:
+                return [_decode_ipc_frame(f) for f in src_frames]
+            return src_decoded if src_decoded is not None else []
+        mv = memoryview(raw_out)
+        tag = mv[0]
+        if tag == _TAG_RAW_FRAMES:
+            return _unpack_and_decode_raw_frames(mv)
+        if tag == _TAG_PICKLED:
+            return pickle.loads(mv[1:])
+        raise ValueError(f"Unknown SHM request broadcast tag: {tag}")
 
     def _pull_raw_reqs(self) -> Optional[List]:
         if get_parallel().pp_rank == 0:
@@ -483,6 +647,7 @@ def _broadcast_bytes_via_shm_exchange(
     group,
     src_rank: int,
     is_src: bool,
+    decode: bool = True,
 ) -> Optional[Any]:
     """Broadcast raw bytes across a single-host ShmTagExchange via double-buffered SHM,
     falling back to Gloo broadcast for oversized payloads or non-writable SHM."""
@@ -515,45 +680,47 @@ def _broadcast_bytes_via_shm_exchange(
         exchange._attach_payload_shm_peer()
         slot = exchange.seq & 1
         off = slot * exchange._payload_slot_bytes
-        return pickle.loads(exchange._payload_mv[off : off + size])
+        mv = exchange._payload_mv[off : off + size]
+        return pickle.loads(mv) if decode else mv
     data = torch.empty(hdr, dtype=torch.uint8)
     torch.distributed.broadcast(data, src=src_rank, group=group)
-    return pickle.loads(memoryview(data.numpy()))
+    mv = memoryview(data.numpy())
+    return pickle.loads(mv) if decode else mv
 
 
-def _broadcast_via_exchange(
-    recv_reqs: Optional[List], *, exchange: ShmTagExchange, tp_group
-) -> List:
-    """Same result as broadcast_pyobj; uses single-host or 2-level hierarchical
-    double-buffered SHM payload exchange when available, falling back cleanly to
-    Gloo for oversized payloads or mock exchanges."""
+def _broadcast_raw_bytes_via_exchange(
+    payload: Optional[Union[bytes, bytearray]],
+    *,
+    exchange: ShmTagExchange,
+    tp_group,
+) -> Optional[Union[bytes, bytearray, memoryview]]:
+    """Broadcast pre-encoded payload bytes using ShmTagExchange or HierTagExchange."""
     is_src = tp_group.rank == tp_group.ranks[0]
     if getattr(exchange, "supports_payload_shm", False):
-        payload = pickle.dumps(recv_reqs) if is_src and recv_reqs else None
         out = _broadcast_bytes_via_shm_exchange(
             payload,
             exchange=exchange,
             group=tp_group.cpu_group,
             src_rank=tp_group.ranks[0],
             is_src=is_src,
+            decode=False,
         )
-        if is_src:
-            return recv_reqs
-        return [] if out is None else out
+        return payload if is_src else out
 
     if getattr(exchange, "supports_hier_payload_shm", False):
-        payload = pickle.dumps(recv_reqs) if is_src and recv_reqs else None
         size = exchange.allgather_leader_value(len(payload) if payload is not None else 0)
         if size == 0:
-            return recv_reqs if is_src else []
+            return None
         if size <= _PAYLOAD_SHM_MAX_SIZE:
-            local_payload = None
+            local_payload: Optional[Union[bytes, bytearray, memoryview]] = None
             if exchange.is_leader:
                 leader_src = torch.distributed.get_process_group_ranks(
                     exchange.leaders
                 )[0]
                 if is_src:
-                    data = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+                    assert payload is not None
+                    raw = payload if isinstance(payload, bytearray) else bytearray(payload)
+                    data = torch.frombuffer(raw, dtype=torch.uint8)
                     torch.distributed.broadcast(
                         data, src=leader_src, group=exchange.leaders
                     )
@@ -572,33 +739,59 @@ def _broadcast_via_exchange(
                 group=local.group,
                 src_rank=local_src,
                 is_src=exchange.is_leader,
+                decode=False,
             )
             if is_src:
-                return recv_reqs
+                return payload
             if exchange.is_leader:
-                return pickle.loads(local_payload)
+                return local_payload
             return out
         # Oversized fallback across full tp_group.cpu_group
         if is_src:
-            data = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+            assert payload is not None
+            raw = payload if isinstance(payload, bytearray) else bytearray(payload)
+            data = torch.frombuffer(raw, dtype=torch.uint8)
             torch.distributed.broadcast(
                 data, src=tp_group.ranks[0], group=tp_group.cpu_group
             )
-            return recv_reqs
+            return payload
         data = torch.empty(size, dtype=torch.uint8)
         torch.distributed.broadcast(data, src=tp_group.ranks[0], group=tp_group.cpu_group)
-        return pickle.loads(memoryview(data.numpy()))
+        return memoryview(data.numpy())
 
-    payload = pickle.dumps(recv_reqs) if is_src and recv_reqs else b""
-    size = exchange.allgather([len(payload)])[0][0]
+    raw_bytes = b"" if not (is_src and payload) else bytes(payload)
+    size = exchange.allgather([len(raw_bytes)])[0][0]
     if size == 0:
-        return recv_reqs if is_src else []
+        return None
     if is_src:
-        data = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+        data = torch.frombuffer(bytearray(raw_bytes), dtype=torch.uint8)
         torch.distributed.broadcast(
             data, src=tp_group.ranks[0], group=tp_group.cpu_group
         )
-        return recv_reqs
+        return payload
     data = torch.empty(size, dtype=torch.uint8)
     torch.distributed.broadcast(data, src=tp_group.ranks[0], group=tp_group.cpu_group)
-    return pickle.loads(memoryview(data.numpy()))
+    return memoryview(data.numpy())
+
+
+def _broadcast_via_exchange(
+    recv_reqs: Optional[List], *, exchange: ShmTagExchange, tp_group
+) -> List:
+    """Same result as broadcast_pyobj; uses single-host or 2-level hierarchical
+    double-buffered SHM payload exchange when available, falling back cleanly to
+    Gloo for oversized payloads or mock exchanges."""
+    is_src = tp_group.rank == tp_group.ranks[0]
+    payload = (
+        pickle.dumps(recv_reqs, protocol=pickle.HIGHEST_PROTOCOL)
+        if is_src and recv_reqs
+        else None
+    )
+    out = _broadcast_raw_bytes_via_exchange(
+        payload, exchange=exchange, tp_group=tp_group
+    )
+    if out is None:
+        return recv_reqs if (is_src and recv_reqs is not None) else []
+    if is_src:
+        assert recv_reqs is not None
+        return recv_reqs
+    return pickle.loads(out)
