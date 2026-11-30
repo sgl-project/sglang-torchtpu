@@ -5005,17 +5005,19 @@ class TestTpu1P1DWave42HostOpt(unittest.TestCase):
             sched.event_loop_overlap_disagg_prefill()
 
         # Pass 1 + Pass 2 (not waiting): 2 calls. During 16 wait iters (wait_poll_iter=1..16):
-        # len(result_queue)==1 -> (iter & 3) == 1 matches iter 1, 5, 9, 13 -> 4 calls.
-        self.assertEqual(sched.ingest_requests.call_count, 2 + 4)
-        # During 16 wait iters: (iter & 7) == 1 matches iter 1, 9 -> 2 calls.
+        # Phase 1 (<8): (iter & 3) == 1 -> iter 1, 5; Phase 2 (>=8): (iter & 7) == 1 -> iter 9.
+        self.assertEqual(sched.ingest_requests.call_count, 2 + 3)
+        # Phase 1 (<8): (iter & 7) == 1 -> iter 1; Phase 2 (>=8): (iter & 15) == 1 -> none in 8..16.
         self.assertEqual(
-            sched.disagg_prefill_bootstrap_queue.move_bootstrapped.call_count, 2 + 2
+            sched.disagg_prefill_bootstrap_queue.move_bootstrapped.call_count, 2 + 1
         )
         # Outer post-forward runs on pass 1 + pass 2 completion = 2;
-        # during 16 wait iters (wait_poll_iter=0..15): (iter & 7) == 0 matches iter 0, 8 -> 2 calls.
-        self.assertEqual(sched.process_disagg_prefill_transfer_queue.call_count, 2 + 2)
+        # during 16 wait iters (wait_poll_iter=0..15): iter 0 only (next is iter 16).
+        self.assertEqual(sched.process_disagg_prefill_transfer_queue.call_count, 2 + 1)
         self.assertEqual(mock_sleep.call_count, 16)
-        mock_sleep.assert_called_with(prefill_mod.PREFILL_TPU_WAIT_POLL_INTERVAL_S)
+        sleep_args = [c.args[0] for c in mock_sleep.call_args_list]
+        self.assertEqual(sleep_args[:8], [prefill_mod.PREFILL_TPU_WAIT_POLL_FAST_S] * 8)
+        self.assertEqual(sleep_args[8:], [prefill_mod.PREFILL_TPU_WAIT_POLL_LONG_S] * 8)
 
     def test_checkpoint_into_tree_skips_prompt_key_on_multi_component_cache(self):
         import sglang.srt.mem_cache.unified_radix_cache as urc_mod
@@ -5073,6 +5075,71 @@ class TestTpu1P1DWave42HostOpt(unittest.TestCase):
         # Only 1 RadixKey constructed (for effective tokens), NOT a second one for prompt_key.
         self.assertEqual(spy_radix_key.call_count, 1)
         self.assertEqual(cleaned, [0, 1])
+
+
+class TestTpu1P1DWave43HostOpt(unittest.TestCase):
+    def test_tpu_lockstep_idle_sleeper_progressive_backoff_and_instant_reset(self):
+        import sglang.srt.managers.scheduler_components.idle_sleeper as sleeper_mod
+
+        seq = [0]
+        sleeper = sleeper_mod.TpuLockstepIdleSleeper(get_loop_seq=lambda: seq[0])
+
+        with patch.object(sleeper_mod.time, "sleep") as mock_sleep:
+            # Consecutive fully-idle iterations: 0..3 -> 100 us, 4..15 -> 300 us, 16+ -> 1 ms.
+            for _ in range(20):
+                seq[0] += 1
+                sleeper.maybe_sleep()
+
+            sleeps = [c.args[0] for c in mock_sleep.call_args_list]
+            self.assertEqual(sleeps[:4], [0.0001] * 4)
+            self.assertEqual(sleeps[4:16], [0.0003] * 12)
+            self.assertEqual(sleeps[16:20], [0.001] * 4)
+
+            # Non-consecutive seq (a request or active step happened in between) resets to 0!
+            mock_sleep.reset_mock()
+            seq[0] += 2
+            sleeper.maybe_sleep()
+            mock_sleep.assert_called_once_with(0.0001)
+
+    def test_init_idle_sleeper_installs_lockstep_on_all_tpu_ranks(self):
+        import sglang.srt.managers.scheduler as sched_mod
+        import sglang.srt.managers.scheduler_components.idle_sleeper as sleeper_mod
+
+        for rank in (0, 7):
+            sched = object.__new__(sched_mod.Scheduler)
+            sched.pause_state = SimpleNamespace(paused=False)
+            sched.ipc_channels = SimpleNamespace(
+                recv_from_tokenizer=None, recv_from_rpc=None
+            )
+            sched.metrics_collector = SimpleNamespace(
+                increment_scheduler_iterations=lambda: None
+            )
+            with (
+                patch.object(
+                    sched_mod,
+                    "get_parallel",
+                    return_value=SimpleNamespace(
+                        pp_rank=0, attn_tp_rank=rank, attn_cp_rank=0
+                    ),
+                ),
+                patch.object(
+                    sched_mod,
+                    "get_device",
+                    return_value=SimpleNamespace(device="tpu", sleep_on_idle=False),
+                ),
+                patch.object(
+                    sched_mod,
+                    "get_observability",
+                    return_value=SimpleNamespace(enable_metrics=False),
+                ),
+            ):
+                sched.init_idle_sleeper()
+                self.assertIsInstance(
+                    sched.idle_sleeper, sleeper_mod.TpuLockstepIdleSleeper
+                )
+                self.assertEqual(sched._sched_loop_seq, 0)
+                sched.increment_scheduler_iterations()
+                self.assertEqual(sched._sched_loop_seq, 1)
 
 
 if __name__ == "__main__":
