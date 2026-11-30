@@ -219,7 +219,7 @@ def _priv_group_plan(
     if (
         cfg.priv_group_size <= 1
         or cfg.priv_blk_pages <= 0
-        or cfg.shared_group_size < 64
+        or cfg.shared_group_size < 16
         or cfg.shared_group_size % cfg.priv_group_size != 0
         or not (kv_pack_bd4 or kv_pack_dense2)
     ):
@@ -686,7 +686,7 @@ def parse_decode_fast_config(
                 and not explicit_ring4k
                 and b_tokens is not None
                 and 8 <= b_tokens <= 64
-                and kv_cap_tokens >= 131072
+                and kv_cap_tokens >= 65536
                 and not (toks_cfg & {"c4096", "c8192", "ring8k", "s3", "s4"})
             )
             use_bd4_8k = (
@@ -702,7 +702,8 @@ def parse_decode_fast_config(
                 kv_pack_dense2
                 and not explicit_ring4k
                 and b_tokens is not None
-                and 16 <= b_tokens <= 64
+                and 8 <= b_tokens <= 64
+                and (b_tokens >= 16 or (batch_full and "g4k" not in toks_cfg))
                 and kv_cap_tokens > 20480
                 and "c4096" not in toks_cfg
             )
@@ -1044,6 +1045,16 @@ def parse_decode_fast_config(
         else:
             max_ring_pages = min(align_to(max(pages_per_seq, 1), 16), max_full_pps)
 
+    use_priv_grp = (
+        (
+            eff_shared_group >= 32
+            or (eff_shared_group >= 16 and (kv_pack_dense2 or kv_cap_tokens >= 131072))
+        )
+        and decode_query_size == 1
+        and (kv_pack_bd4 or kv_pack_dense2)
+        and not disable_rg_grp
+        and "noprivgrp" not in toks_cfg
+    )
     return DecodeFastConfig(
         num_slots=num_slots,
         chunk_sz=chunk_sz,
@@ -1072,26 +1083,10 @@ def parse_decode_fast_config(
         swabatch_group_size=eff_swabatch_grp,
         dense2_group=dense2_group,
         ring_group_size=eff_ring_grp,
-        priv_group_size=(
-            4
-            if (
-                eff_shared_group >= 64
-                and decode_query_size == 1
-                and (kv_pack_bd4 or kv_pack_dense2)
-                and not disable_rg_grp
-                and "noprivgrp" not in toks_cfg
-            )
-            else 1
-        ),
+        priv_group_size=(4 if use_priv_grp else 1),
         priv_blk_pages=(
-            min(8 if kv_pack_bd4 else 4, max_ring_pages)
-            if (
-                eff_shared_group >= 64
-                and decode_query_size == 1
-                and (kv_pack_bd4 or kv_pack_dense2)
-                and not disable_rg_grp
-                and "noprivgrp" not in toks_cfg
-            )
+            min(8 if (kv_pack_bd4 and (eff_shared_group >= 64 or max_ring_pages >= 32)) else 4, max_ring_pages)
+            if use_priv_grp
             else 0
         ),
         sh_sub_chunk=sh_sub_chunk,
