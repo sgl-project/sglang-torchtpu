@@ -6280,6 +6280,344 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
                     ).trace(*sh8).lower(lowering_platforms=("tpu",)).compile()
                     self.assertIn("tpu_custom_call", comp8.as_text())
 
+    def test_w40_staggered_pair_rs_and_bridge_ag_parity_and_aot(self):
+        from sglang_tpu.moe.pallas.fused_rs_muse import (
+            fused_decode_routing as rt_mod,
+            fused_decode_sparse as v1_mod,
+        )
+
+        try:
+            import jax
+            import jax.numpy as jnp
+            from jax.experimental import pallas as pl
+            from jax.experimental.pallas import tpu as pltpu
+            from jax.experimental.topologies import get_topology_desc
+            from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        except Exception as exc:
+            self.skipTest(f"JAX/Pallas TPU unavailable: {exc}")
+
+        interp = pltpu.InterpretParams(
+            dma_execution_mode="on_wait",
+            detect_races=True,
+            **(
+                {"uninitialized_memory": "nan"}
+                if "uninitialized_memory" in pltpu.InterpretParams.__annotations__
+                else {}
+            ),
+        )
+
+        def _ref_pair_rs_and_bag(
+            acc_np: np.ndarray, ep: int, return_sharded: bool, rs_wire_bf16: bool
+        ) -> np.ndarray:
+            rpr = acc_np.shape[1] // ep
+            num_chips = ep // 2
+
+            def _wire(arr: jax.Array) -> jax.Array:
+                return arr.astype(jnp.bfloat16) if rs_wire_bf16 else arr
+
+            acc_j = jnp.asarray(acc_np, jnp.float32)
+            owners = []
+            for me in range(ep):
+                chip_rs = me >> 1
+                core_rs = me & 1
+                partner_rs = me ^ 1
+                sl = slice(me * rpr, (me + 1) * rpr)
+                acc_me = acc_j[me, sl]
+                for c in range(num_chips):
+                    if c == chip_rs:
+                        part_c = _wire(acc_j[partner_rs, sl]).astype(jnp.float32)
+                    else:
+                        r_self_core = 2 * c + core_rs
+                        r_partner_core = 2 * c + (1 - core_rs)
+                        pair_sum = acc_j[r_self_core, sl] + _wire(
+                            acc_j[r_partner_core, sl]
+                        ).astype(jnp.float32)
+                        part_c = _wire(pair_sum).astype(jnp.float32)
+                    acc_me = acc_me + part_c
+                owners.append(acc_me.astype(jnp.bfloat16).reshape(rpr, 4096))
+            if return_sharded:
+                return np.asarray(jnp.stack(owners, axis=0))
+            full = jnp.concatenate(owners, axis=0)
+            return np.asarray(jnp.broadcast_to(full[None, :, :], (ep, acc_np.shape[1], 4096)))
+
+        rng = np.random.default_rng(20264008)
+        devs_all = jax.devices()
+        vmem = pltpu.VMEM
+        sem = pltpu.SemaphoreType.DMA
+
+        for ep, b_sz, ret_sh, bag, wait_bar in (
+            (8, 64, True, True, True),
+            (8, 128, True, True, True),
+            (8, 128, True, True, False),
+            (16, 64, False, True, True),
+            (16, 64, False, True, False),
+            (16, 128, False, True, True),
+        ):
+            if len(devs_all) < ep:
+                continue
+            mesh = Mesh(np.array(devs_all[:ep]), ("model",))
+            rpr = b_sz // ep
+            num_chips = ep // 2
+            acc_np = rng.normal(0.0, 0.3, size=(ep, b_sz, 32, 128)).astype(np.float32)
+            sh_e = NamedSharding(mesh, P("model"))
+            acc_sh = jax.make_array_from_callback(
+                (ep, b_sz, 32, 128), sh_e, lambda idx: jnp.asarray(acc_np[idx], jnp.float32)
+            )
+            rks = jax.make_array_from_callback(
+                (ep,), sh_e, lambda idx: jnp.arange(ep, dtype=jnp.int32)[idx]
+            )
+            r_shapes = rt_mod.routing_scratch_shapes(b_sz, 2, topk=8, num_experts=256)
+            cfg = v1_mod.SparseDecodeConfig(
+                row_mode="sparse",
+                weight_mode="stream3",
+                tile_m=32,
+                m_buckets=(16, 32),
+                rs_wire_bf16=True,
+                pair_rs=True,
+                bridge_ag=bag,
+                fast_gs=True,
+                fast_b64_epi_pro=True,
+            )
+            scratch_list = [
+                *r_shapes,
+                vmem((2, 4096 // 8, 4096), jnp.uint32),
+                vmem((2, 8, 4096), jnp.bfloat16),
+                vmem((4096 // 8, 4096), jnp.uint32),
+                vmem((8, 4096), jnp.bfloat16),
+                sem((2,)),
+                sem((1,)),
+                vmem((b_sz, 32, 128), jnp.bfloat16),
+                vmem((32, 32, 128), jnp.bfloat16),
+                vmem((32, 4096), jnp.bfloat16),
+                vmem((32, 4096), jnp.bfloat16),
+                vmem((32, 4096), jnp.float32),
+                vmem((1, 4096), jnp.float32),
+                vmem((b_sz + 1, 32, 128), jnp.float32),
+                vmem((b_sz, 32, 128), jnp.bfloat16),
+                vmem((rpr, 32, 128), jnp.bfloat16),
+                vmem((num_chips, rpr, 32, 128), jnp.bfloat16),
+                vmem((num_chips, rpr, 32, 128), jnp.bfloat16),
+                vmem((num_chips, rpr, 32, 128), jnp.bfloat16),
+                sem((num_chips,)),
+                sem((num_chips,)),
+                sem((num_chips,)),
+                sem,
+                vmem((b_sz, 32, 128), jnp.bfloat16),
+                *(
+                    [sem((1 + num_chips,)), sem, sem((num_chips,)), sem]
+                    if (not ret_sh and bag)
+                    else ([sem((ep,)), sem] if not ret_sh else [])
+                ),
+            ]
+
+            def _per_rank(rk, acc_in):
+                def _kern(rk_ref, acc_in_r, out_r, *sc):
+                    me = rk_ref[0]
+                    it = iter(sc)
+                    r_scratch = rt_mod.RoutingScratch(
+                        *(next(it) for _ in range(len(rt_mod.RoutingScratch._fields)))
+                    )
+                    w1_buf, s1_buf, w2_buf, s2_buf = (
+                        next(it), next(it), next(it), next(it)
+                    )
+                    _ = next(it), next(it)
+                    x_3d_buf, io_3d_buf, lhs_2d_buf, act_2d_buf, y_stage_buf, gain_f32_buf = (
+                        next(it), next(it), next(it), next(it), next(it), next(it)
+                    )
+                    accum_3d = next(it)
+                    fan_3d_buf = next(it)
+                    owner_3d = next(it)
+                    rs_pair_recv = next(it)
+                    rs_chip_send = next(it)
+                    rs_chip_recv = next(it)
+                    rs_pair_ssem = next(it)
+                    rs_pair_rsem = next(it)
+                    rs_chip_ssem = next(it)
+                    rs_chip_rsem = next(it)
+                    rs_send_bf16 = next(it)
+                    if not ret_sh and bag:
+                        fan_send_sem, fan_recv_sem, fan_s2_send_sem, fan_s2_recv_sem = (
+                            next(it), next(it), next(it), next(it)
+                        )
+                    elif not ret_sh:
+                        fan_send_sem, fan_recv_sem = next(it), next(it)
+                        fan_s2_send_sem = fan_s2_recv_sem = None
+                    else:
+                        fan_send_sem = fan_recv_sem = fan_s2_send_sem = fan_s2_recv_sem = None
+
+                    accum_3d[pl.ds(0, b_sz), :, :] = acc_in_r[...]
+                    accum_3d[pl.ds(b_sz, 1), :, :] = jnp.zeros((1, 32, 128), jnp.float32)
+
+                    bsem = pltpu.get_barrier_semaphore()
+                    for dest in range(ep):
+                        pl.semaphore_signal(
+                            bsem,
+                            device_id={"model": jnp.int32(dest)},
+                            device_id_type=pl.DeviceIdType.MESH,
+                        )
+                    if not wait_bar:
+                        pl.semaphore_wait(bsem, ep)
+
+                    noop = lambda *a, **kw: None
+                    dma_ops = v1_mod._WeightDmaOps(
+                        "stream3", *(noop,) * 16
+                    )
+                    plan_res = v1_mod.MuseSparsePlanResult(
+                        num_exec=jnp.int32(0),
+                        spec_slot=None,
+                        spec_enabled=jnp.bool_(False),
+                        is_dense=False,
+                        is_k256=True,
+                        w_mode="stream3",
+                        use_bd=False,
+                        has_replicas=False,
+                        use_lhs_fp8=False,
+                        use_pair_rs=True,
+                        exec_eid_smem=r_scratch.exec_expert_id,
+                        exec_src_smem=r_scratch.exec_weight_src,
+                        exec_slot_smem=r_scratch.exec_weight_slot,
+                        dma_ops=dma_ops,
+                    )
+                    v1_mod.run_muse_sparse_experts_and_rs_from_vmem(
+                        me,
+                        None,
+                        plan_res,
+                        d_scratch=None,
+                        r_scratch=r_scratch,
+                        w1_buf=w1_buf,
+                        s1_buf=s1_buf,
+                        w2_buf=w2_buf,
+                        s2_buf=s2_buf,
+                        w1_acc_buf=None,
+                        x_3d_buf=x_3d_buf,
+                        io_3d_buf=io_3d_buf,
+                        lhs_2d_buf=lhs_2d_buf,
+                        act_2d_buf=act_2d_buf,
+                        y_stage_buf=y_stage_buf,
+                        lhs_fp8_buf=None,
+                        lhs_sc_buf=None,
+                        masked_x_buf=None,
+                        bd_sc_buf=None,
+                        gain_f32_buf=gain_f32_buf,
+                        accum_3d=accum_3d,
+                        accum_2d=None,
+                        fan_3d_buf=fan_3d_buf,
+                        rs_send_bf16=rs_send_bf16,
+                        rs_pair_recv=rs_pair_recv,
+                        rs_chip_send=rs_chip_send,
+                        rs_chip_recv=rs_chip_recv,
+                        rs_pair_ssem=rs_pair_ssem,
+                        rs_pair_rsem=rs_pair_rsem,
+                        rs_chip_ssem=rs_chip_ssem,
+                        rs_chip_rsem=rs_chip_rsem,
+                        rs_recv_3d=None,
+                        rs_send_sem=None,
+                        rs_recv_sem=None,
+                        owner_3d=owner_3d,
+                        fan_send_sem=fan_send_sem,
+                        fan_recv_sem=fan_recv_sem,
+                        fan_s2_send_sem=fan_s2_send_sem,
+                        fan_s2_recv_sem=fan_s2_recv_sem,
+                        barrier_sem=bsem,
+                        output_ref=out_r,
+                        ep=ep,
+                        batch_size=b_sz,
+                        scale_block=512,
+                        return_sharded=ret_sh,
+                        ep_axis_name="model",
+                        cfg=cfg,
+                        x_is_3d=True,
+                        wait_entry_barrier=wait_bar,
+                        write_output_ref=True,
+                    )
+
+                out_rows = rpr if ret_sh else b_sz
+                return pl.pallas_call(
+                    _kern,
+                    out_shape=jax.ShapeDtypeStruct((out_rows, 4096), jnp.bfloat16),
+                    grid_spec=pltpu.PrefetchScalarGridSpec(
+                        num_scalar_prefetch=1,
+                        in_specs=(pl.BlockSpec(memory_space=vmem),),
+                        out_specs=pl.BlockSpec(memory_space=vmem),
+                        scratch_shapes=tuple(scratch_list),
+                    ),
+                    compiler_params=pltpu.CompilerParams(collective_id=101),
+                    interpret=interp,
+                )(rk, acc_in[0])
+
+            with jax.set_mesh(mesh):
+                got = jax.jit(
+                    jax.shard_map(
+                        _per_rank,
+                        mesh=mesh,
+                        in_specs=(P("model"), P("model")),
+                        out_specs=P("model"),
+                        check_vma=False,
+                    )
+                )(rks, acc_sh)
+            ref_np = _ref_pair_rs_and_bag(acc_np, ep, ret_sh, True)
+            out_rows = rpr if ret_sh else b_sz
+            got_np = np.asarray(got, dtype=np.float32).reshape(ep, out_rows, 4096)
+            np.testing.assert_array_equal(got_np, ref_np.astype(np.float32))
+
+        for topo_name, ep, cases in (
+            ("tpu7x:2x2x1", 8, ((128, True), (256, False))),
+            ("tpu7x:2x2x2", 16, ((64, False), (128, True), (256, False))),
+        ):
+            tpu_devs = get_topology_desc(topo_name, platform="tpu").devices
+            if len(tpu_devs) < ep:
+                continue
+            key_fn = (
+                (lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))
+                if ep == 16
+                else (lambda d: (d.coords[1], d.coords[0], d.core_on_chip))
+            )
+            tpu_mesh = Mesh(np.array(sorted(tpu_devs, key=key_fn)), ("model",))
+            e_local = 256 // ep
+            for b_sz, ret_sh in cases:
+                cfg_b = v1_mod.SparseDecodeConfig(
+                    row_mode="sparse",
+                    weight_mode="stream3",
+                    tile_m=32,
+                    m_buckets=(16, 32),
+                    rs_wire_bf16=True,
+                    pair_rs=True,
+                    bridge_ag=not ret_sh,
+                    fast_gs=True,
+                    fast_b64_epi_pro=True,
+                    route_fast=True,
+                    route_rb16_mode=1,
+                    static_holder_mask=True,
+                )
+                shapes = (
+                    jax.ShapeDtypeStruct((1,), jnp.int32),
+                    jax.ShapeDtypeStruct((b_sz, 256), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((1, 256), jnp.float32),
+                    jax.ShapeDtypeStruct((b_sz, 4096), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((e_local, 4096, 8192), jnp.float4_e2m1fn),
+                    jax.ShapeDtypeStruct((e_local, 4096 // 512, 8192), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((e_local, 4096, 4096), jnp.float4_e2m1fn),
+                    jax.ShapeDtypeStruct((e_local, 4096 // 512, 4096), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((1, 4096), jnp.bfloat16),
+                )
+                comp = (
+                    jax.jit(
+                        jax.shard_map(
+                            lambda *args, _cfg=cfg_b, _ep=ep, _rs=ret_sh: v1_mod.fused_decode_sparse_from_logits(
+                                *args, ep=_ep, return_sharded=_rs, config=_cfg
+                            ),
+                            mesh=tpu_mesh,
+                            in_specs=(P(),) * len(shapes),
+                            out_specs=P(),
+                            check_vma=False,
+                        )
+                    )
+                    .trace(*shapes)
+                    .lower(lowering_platforms=("tpu",))
+                    .compile()
+                )
+                self.assertIn("tpu_custom_call", comp.as_text())
+
 
 if __name__ == "__main__":
     unittest.main()
