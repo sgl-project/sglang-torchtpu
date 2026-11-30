@@ -3722,6 +3722,9 @@ LATENT_UP_AFTER_SLABS = _config().moe_latent_up_after_slabs
 # KernelConfig.decode_dense_pair_rows: layer 0's dense TP32 sum keeps only the
 # rank pair's rows (_pair_reduce_rows).
 DENSE_PAIR_ROWS = _config().decode_dense_pair_rows
+# KernelConfig.moe_shared_in_select: the shared gate/up product inside the
+# presorted top-k.
+SHARED_IN_SELECT = _config().moe_shared_in_select
 # Its output round waited in the next layer (KernelConfig.
 # moe_output_round_next_layer; the stack decides per step).
 OUTPUT_ROUND_NEXT_LAYER = _config().moe_output_round_next_layer
@@ -4703,6 +4706,12 @@ def moe(
         and owned_hidden_ref is None
     )
     overlap_shared_routing = overlap_router_latent and shared_sharded
+    # KernelConfig.moe_shared_in_select: with the presorted router (its top-k
+    # calls after_selection), the shared expert's gate/up product runs in the
+    # top-k after its first selection instead of after the routing.
+    shared_in_select = (
+        SHARED_IN_SELECT and presorted_routing and not overlap_shared_routing
+    )
     # KernelConfig.decode_latent_down_prefetch: the latent-down weight was
     # copied during the attention, so the latent product and its sends lead.
     latent_first = latent_input_prefetch is not None
@@ -4916,6 +4925,11 @@ def moe(
         def overlap_routing_with_latent_gather(selection):
             if overlap_shared_routing and selection == 7:
                 prepare_shared_compute()
+            if shared_in_select and selection == 0:
+                # KernelConfig.moe_shared_in_select: the shared gate/up product
+                # (MXU) amid the top-k's dependent lane reductions.
+                with _phase("p0b_shared_gate_up"):
+                    prepare_shared_compute()
             if selection == 3 and overlap_latent_gather and not overlap_router_latent:
                 start_latent_gather(
                     latent_input_projection_vmem,
@@ -5096,7 +5110,7 @@ def moe(
 
         if overlap_shared_routing:
             dense_copies.down.wait()
-        else:
+        elif not shared_in_select:
             with _phase("p0b_shared_gate_up"):
                 prepare_shared_compute()
 

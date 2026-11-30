@@ -6581,6 +6581,65 @@ print("OK")
 
 
 @kernel_test
+class TestSharedInSelect(CustomTestCase):
+    """``KernelConfig.moe_shared_in_select``: TestLatentDownPrefetch's decode
+    MoE (8 rows, presorted router, expert schedule, late shared down,
+    token-parallel latent-up, the latent-down copy prefetched) with the
+    shared expert's gate/up product inside the presorted top-k: every rank's
+    output rows and gathered latents equal the plain order's bit for bit,
+    with eager DMAs and with DMAs executed at their waits, race detection
+    on, no DMA semaphore left nonzero."""
+
+    MAIN = r"""
+for mode in ("eager", "on_wait"):
+    dmk.SHARED_IN_SELECT = False
+    want = run(True, mode)
+    assert not ipc.races.races_found, mode
+    dmk.SHARED_IN_SELECT = True
+    got = run(True, mode)
+    assert not ipc.races.races_found, mode
+    out = want[0].astype(np.float32)
+    assert np.isfinite(out).all() and np.abs(out).max() > 0, mode
+    for name, a, b in zip(("output rows", "gathered latents"), want, got):
+        assert a.tobytes() == b.tobytes(), (mode, name)
+    print(f"{mode}: bit-exact (rms {np.sqrt(np.mean(out ** 2)):.3f})", flush=True)
+print("OK")
+"""
+
+    def script(self):
+        prelude = TestAttentionHostBf16.PRELUDE
+        main = TestLatentDownPrefetch.MAIN
+        return (
+            TestLatentDownPrefetch.SETUP
+            + prelude[: prelude.index("def project(")]
+            + main[: main.index('for mode in ("eager", "on_wait"):')]
+            + self.MAIN
+        )
+
+    def test_shared_product_in_the_top_k_is_bitwise_unchanged(self):
+        import os
+        import subprocess
+        import sys
+
+        from jax.experimental.pallas import tpu as pltpu
+
+        if not hasattr(pltpu, "InterpretParams"):
+            self.skipTest("Pallas TPU interpret mode unavailable")
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), NPROC="128")
+        result = subprocess.run(
+            [sys.executable, "-c", self.script()],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=1800,
+        )
+        self.assertIn(
+            "OK", result.stdout, result.stdout[-2000:] + result.stderr[-3000:]
+        )
+        self.assertNotIn("non-zero count", result.stdout + result.stderr)
+
+
+@kernel_test
 class TestFirstPairGateUpCopies(CustomTestCase):
     """The initial routed-expert copies with ``gate_up_first_pair``
     (``KernelConfig.decode_late_shared_down``) in Pallas interpret mode: on

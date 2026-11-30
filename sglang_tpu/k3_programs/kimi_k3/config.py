@@ -192,6 +192,13 @@ class KernelConfig:
     # the pair's (in traces the sum takes ~25 us of the ~41 us dense MLP).
     # The same sums of the same BF16 terms in the same order (bit-identical).
     decode_dense_pair_rows: bool = False
+    # Steps with decode_presorted_routing: the shared expert's gate/up product
+    # (MXU weight pushes) runs inside the presorted top-k, after its first
+    # selection, instead of after the routing: the instruction scheduler can
+    # fill the top-k's chain of dependent lane reductions with it (in traces
+    # the top-k and plan take ~2.1 us a layer, the product ~0.85 us after
+    # them). The same product and activation (bit-identical).
+    moe_shared_in_select: bool = False
     # Serving batches beyond the powers of two, by request count: plain
     # decode and three-draft verifies (e.g. "48" / "12"; multiples of 16 rows
     # take the staged MoE paths).
