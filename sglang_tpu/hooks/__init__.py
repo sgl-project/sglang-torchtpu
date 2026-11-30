@@ -20,6 +20,7 @@ from sglang_tpu.hooks.all_gather_via_all_reduce import (
 from sglang_tpu.hooks.attn_residual import register_attn_residual_ops
 from sglang_tpu.hooks.attn_tp import device_supports_input_scattered
 from sglang_tpu.hooks.attn_work_cap import hook_specs as attn_work_cap_hooks
+from sglang_tpu.hooks.config_probe_cache import hook_specs as config_probe_cache_hooks
 from sglang_tpu.hooks.cpu_pinning import bind_rank_cpu_set, pin_scheduler_main_thread
 from sglang_tpu.hooks.dflash_mla import (
     dflash_mla_head_dims,
@@ -502,6 +503,8 @@ HOOKS.extend(server_prompt_ids_hooks())
 HOOKS.extend(attn_work_cap_hooks())
 # Shared-memory DP MLP-sync exchange (pass-through unless SGLANG_TPU_DP_SYNC_SHM).
 HOOKS.extend(dp_sync_shm_hooks())
+# hybrid_arch.mambaish_config cached per model config (only with SGLANG_TPU_MAMBAISH_CONFIG_CACHE).
+HOOKS.extend(config_probe_cache_hooks())
 # After dsv4_hooks: the V4.1 pool hooks must be the outer wrapper.
 HOOKS.extend(dsv41_hooks())
 

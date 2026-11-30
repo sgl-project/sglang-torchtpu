@@ -549,6 +549,9 @@ class TpuEnvs:
     # Reuse an idle DP rank's all-padding spec step inputs per batch bucket
     # instead of rebuilding and uploading them every step (base_spec_worker.py).
     SGLANG_TPU_SPEC_IDLE_INPUT_CACHE = EnvBool(False)
+    # Cache hybrid_arch.mambaish_config per model config instead of re-probing the
+    # hybrid configs on every forward (hooks/config_probe_cache.py).
+    SGLANG_TPU_MAMBAISH_CONFIG_CACHE = EnvBool(False)
     # Keep one device copy per DP token-count row of the bucket-padded spec
     # forwards instead of uploading two per forward (decoder_compile_policy.py).
     SGLANG_TPU_DP_COUNT_CACHE = EnvBool(False)
