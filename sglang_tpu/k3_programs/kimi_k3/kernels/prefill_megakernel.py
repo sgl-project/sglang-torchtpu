@@ -5795,8 +5795,11 @@ def routed_experts(
     )
 
 
-def _moe_latent_all_gather(latent, tables):
-    """Gather BF16 SP latents in mesh-rank order using the TP32 ring.
+def _moe_latent_all_gather(
+    latent, tables, *, collective_id=41, name="kimi_prefill_moe_latent_ag"
+):
+    """Gather BF16 SP latents in mesh-rank order using the TP32 ring
+    (``jax.lax.all_gather(tiled=True)``'s order).
 
     The gather's owners are mesh ranks, independent of the routed-output
     ring's token ownership permutation.
@@ -5823,10 +5826,10 @@ def _moe_latent_all_gather(latent, tables):
             ),
         ),
         compiler_params=pltpu.CompilerParams(
-            collective_id=41,
+            collective_id=collective_id,
             vmem_limit_bytes=3 * rows * width * 2 + 8 * 1024**2,
         ),
-        name="kimi_prefill_moe_latent_ag",
+        name=name,
     )(jnp.asarray(tables, jnp.int32), latent)
 
 
@@ -6765,6 +6768,9 @@ def make_dense_ffn_sp(mesh, *, seq_len):
     axis_name = mesh.axis_names[0]
     local_tokens = seq_len // 32
     tables = _sp_ring_tables(mesh) if _config().prefill_dense_ring else None
+    gather_tables = (
+        _sp_ring_tables(mesh) if _config().prefill_dense_ring_gather else None
+    )
 
     def local(hidden, prefix, gate_up, down, length):
         x = hidden[0]
@@ -6778,7 +6784,14 @@ def make_dense_ffn_sp(mesh, *, seq_len):
         # weights are TP32 over the intermediate dimension, so every rank
         # applies its shard to every rank's rows (gathered in rank order) and
         # the partial outputs are reduce-scattered back to their owners.
-        x = jax.lax.all_gather(x, axis_name, tiled=True)
+        if gather_tables is not None:
+            # The TP32 ring's all-gather, then the plain matmul (the serving
+            # flags would fold an XLA all-gather into a collective-matmul loop).
+            x = _moe_latent_all_gather(
+                x, gather_tables, collective_id=47, name="kimi_prefill_dense_ag"
+            )
+        else:
+            x = jax.lax.all_gather(x, axis_name, tiled=True)
         gu = jax.lax.dot_general(
             x,
             gate_up[0],

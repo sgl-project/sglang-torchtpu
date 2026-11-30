@@ -650,6 +650,10 @@ class KernelConfig:
     # Layer 0's dense FFN reduce-scatter on the TP32 FP32 ring instead of
     # XLA's psum_scatter: the same FP32 partials, summed in the ring's order.
     prefill_dense_ring: bool = False
+    # Layer 0's dense FFN all-gathers its rows on the TP32 ring and then runs
+    # the plain matmul; under the serving LIBTPU flags XLA folds its own
+    # all-gather and the matmul into a collective-matmul loop.
+    prefill_dense_ring_gather: bool = False
     # Weight loading.
     read_streams: int = 4
     load_inflight_gb: float = 16.0
