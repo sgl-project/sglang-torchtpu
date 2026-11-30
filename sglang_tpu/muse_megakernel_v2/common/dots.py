@@ -137,6 +137,14 @@ def _fp4_qblock_ffn(
     return cols[0] if len(cols) == 1 else jnp.concatenate(cols, axis=1)
 
 
+def _nocomp_ffn(
+    x: jax.Array, w13, s13, w2, s2, He: int, Il: int, block: int
+) -> jax.Array:
+    """Profiling only (MKConfig.ex_nocomp): no expert compute, zeros in _fp4_qblock_ffn's
+    shape."""
+    return jnp.zeros((x.shape[0], He), jnp.float32)
+
+
 def _fp4_dot(
     x,
     wslot,

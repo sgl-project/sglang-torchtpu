@@ -25,6 +25,7 @@ from sglang_tpu.muse_megakernel_v2.common.dots import (
     _fp4_dot,
     _fp4_qblock_ffn,
     _fp8_dot,
+    _nocomp_ffn,
 )
 from sglang_tpu.muse_megakernel_v2.common.numerics import (
     _rms,
@@ -74,8 +75,13 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u):
         nslot, W13, W2 = c.expert_depth + 1, S["w13"], S["w2"]
     else:
         nslot = (c.expert_depth + 1) // 2
-        W13 = S["w13"].reshape(nslot, He // 4, 2 * Il)
-        W2 = S["w2"].reshape(nslot, Il // 4, He)
+        W13, W2 = S["w13"], S["w2"]
+        if (c.expert_depth + 1) % 2:
+            # an odd fp4 slot count: fp8 slot pairs leave the last slot out
+            W13 = W13.at[pl.ds(0, 2 * nslot)]
+            W2 = W2.at[pl.ds(0, 2 * nslot)]
+        W13 = W13.reshape(nslot, He // 4, 2 * Il)
+        W2 = W2.reshape(nslot, Il // 4, He)
     depth = nslot - 1
     S13, S2 = S["w13s"], S["w2s"]
     pack = FP4_PACK if kind == "fp4" else 4
@@ -580,7 +586,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             pairs = [pair_fn(j) for j in range(nrows)]
             rk = [divmod_nn(p, K) if q_idx else (p // K, p % K) for p in pairs]
             xs = jnp.concatenate([S["xfull"][pl.ds(r, 1), :] for r, _ in rk], axis=0)
-            y = _fp4_qblock_ffn(
+            ffn = _nocomp_ffn if c.ex_nocomp else _fp4_qblock_ffn
+            y = ffn(
                 _unpack_bf16x2(xs).astype(bf16),
                 W13.at[slot],
                 S["w13s"].at[slot],
@@ -1043,13 +1050,17 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         start_expert(i)
         with _scope("ex_wait"):
             wait_expert(i % nslot)
-            wait_expert((i + 1) % nslot)
+            if not c.ex_pair_late_wait:
+                wait_expert((i + 1) % nslot)
         offs = [rget("ex_off", i + j) for j in range(2)]
         cnts = [rget("ex_cnt", i + j) for j in range(2)]
 
         def arm(nrows):
             with _scope(f"ex_p{nrows}"):
                 for j in range(2):
+                    if j == 1 and c.ex_pair_late_wait:
+                        with _scope("ex_wait"):
+                            wait_expert((i + 1) % nslot)
                     run_ffn_and_store(
                         nrows,
                         lambda r, off=offs[j], cnt=cnts[j]: perm_at(
@@ -1071,6 +1082,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     def expert_run(lo, hi, carry, part=None):
         if not use_pair or (part == "many" and not pair_many):
             return jax.lax.fori_loop(lo, hi, functools.partial(ebody, part=part), carry)
+        if part == "few" and c.ex_pair == 4:
+            return static_pairs(lo, hi, carry)
         cap = pair_buckets(part)[-1]
 
         def body(st):
@@ -1087,6 +1100,22 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             return i + 1 + two.astype(jnp.int32), cr
 
         return jax.lax.while_loop(lambda st: st[0] < hi, body, (lo, carry))[1]
+
+    def static_pairs(lo, hi, carry):
+        """Few-row experts [lo, hi): an odd lo runs alone first (pairs start even), then
+        pairs, then a last odd expert."""
+        head = lo % 2
+        carry = jax.lax.fori_loop(
+            lo, jnp.minimum(lo + head, hi), functools.partial(ebody, part="few"), carry
+        )
+        p0 = jnp.minimum(lo + head, hi)
+        n_p = (hi - p0) // 2
+        carry = jax.lax.fori_loop(
+            0, n_p, lambda t, cr: pair_body(p0 + 2 * t, cr, "few"), carry
+        )
+        return jax.lax.fori_loop(
+            p0 + 2 * n_p, hi, functools.partial(ebody, part="few"), carry
+        )
 
     with _scope("experts"):
         if c.split_rows and kind == "fp4":

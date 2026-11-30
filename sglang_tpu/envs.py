@@ -626,6 +626,9 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_MK_DEV_EXPERT_DEPTH = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_TILED_VY2_BUDGET_MIB = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_OPT_BASE_BUDGET_MIB = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_EX_PAIR_LATE_WAIT = EnvInt(None)
+    # Profiling only: fp4 expert arms skip their dots (wrong output), HBM-only expert loop.
+    SGLANG_TPU_MUSE_MK_DEV_EX_NOCOMP = EnvInt(None)
     # EP megakernel arm: auto | a2a | gather; auto takes a2a from EP_MIN_ROWS rows up.
     SGLANG_TPU_MUSE_MK_EP_ARM = EnvStr("auto")
     SGLANG_TPU_MUSE_MK_EP_MIN_ROWS = EnvInt(None)
