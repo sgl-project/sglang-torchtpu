@@ -76,6 +76,12 @@ class TestAgentxRecipes(unittest.TestCase):
         self.assertEqual(env["SGLANG_TPU_MUSE_MK_PREFILL"], "1")
         self.assertEqual(env["SGLANG_TPU_MUSE_MK_QBLOCK"], "256")
         self.assertEqual(default["server_args"]["chunked_prefill_size"], 8192)
+        for name, value in agentx.MK_PREFILL_LARGE_ENV.items():
+            self.assertEqual(env[name], value)
+        self.assertNotIn(
+            "SGLANG_TPU_FUSED_RS_COMBINE_F32",
+            agentx.config_for(10, draft_model_path="/d")["runtime_env"],
+        )
         explicit = agentx.config_for(
             22, draft_model_path="/d", mk_prefill=True, mk_qblock=256
         )
@@ -97,6 +103,8 @@ class TestAgentxRecipes(unittest.TestCase):
         self.assertNotIn("SGLANG_TPU_MUSE_MK_PREFILL", off["runtime_env"])
         self.assertNotIn("SGLANG_TPU_MUSE_MK_QBLOCK", off["runtime_env"])
         self.assertEqual(off["server_args"]["chunked_prefill_size"], 4096)
+        self.assertEqual(off["runtime_env"]["SGLANG_TPU_FUSED_RS_ROW_LOOP_UNROLL"], "8")
+        self.assertNotIn("SGLANG_TPU_FUSED_RS_COMBINE_F32", off["runtime_env"])
 
     def test_windowed_draft_declares_the_sliding_windows(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -276,6 +284,15 @@ COMMON_ENV = {
     "TPU_TELEMETRY_INTERVAL_SECONDS": "86400",
 }
 
+# From conc 16 (4096/8192 prefill graphs): the GSM8K-gated fused-RS prefill switches.
+MK_PREFILL_LARGE_ENV = {
+    "SGLANG_TPU_FUSED_RS_COMBINE_F32": "1",
+    "SGLANG_TPU_FUSED_RS_EXTRA_M_BUCKETS": "192",
+    "SGLANG_TPU_FUSED_RS_LOCAL_ROWS_TILE_M": "320",
+    "SGLANG_TPU_FUSED_RS_ROW_LOOP_UNROLL": "16",
+    "SGLANG_TPU_FUSED_RS_VMEM_LIMIT_FRAC": "0.97",
+}
+
 PER_CONC = {
     1: (
         {
@@ -404,6 +421,7 @@ PER_CONC = {
             "SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE": "16384",
             "SGLANG_TPU_MUSE_MK_EXPERT_SPLIT": "4",
             "SGLANG_TPU_MUSE_MK_MAX_ROWS": "64",
+            **MK_PREFILL_LARGE_ENV,
         },
     ),
     22: (
@@ -444,6 +462,7 @@ PER_CONC = {
             "SGLANG_PREFILL_DECODE_INTERVAL_ADAPTIVE": "6:8",
             "SGLANG_TPU_MUSE_MK_EXPERT_SPLIT": "4",
             "SGLANG_TPU_MUSE_MK_MAX_ROWS": "64",
+            **MK_PREFILL_LARGE_ENV,
         },
     ),
 }
