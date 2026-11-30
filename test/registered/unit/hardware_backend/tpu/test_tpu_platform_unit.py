@@ -1233,6 +1233,27 @@ class TestTpuPlatformDecodeContextParallel(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "SGLANG_TPU_DCP_SHARDED_INDEX"):
             self._validate(self._args(**sparse), env=merge)
 
+    def test_gathered_prefill_admits_only_the_plain_indexer(self):
+        """SGLANG_TPU_DCP_GATHERED_PREFILL runs the plain DSA prefill over an
+        unsharded copy of the history, with either index layout; the pooled
+        indexer is refused, and the all-gather exists only for it."""
+        sparse = dict(
+            attention_backend="pallas_tpu_mla_sparse", kv_cache_dtype="fp8_e4m3"
+        )
+        on = {"SGLANG_TPU_DCP_GATHERED_PREFILL": "1"}
+        all_gather = {"SGLANG_TPU_DCP_PREFILL_ALL_GATHER": "1"}
+        sharded = {"SGLANG_TPU_DCP_SHARDED_INDEX": "1"}
+        self._validate(self._args(**sparse), env=on)
+        self._validate(self._args(**sparse), env={**on, **sharded})
+        self._validate(self._args(**sparse), env={**on, **sharded, **all_gather})
+        with (
+            patch("sglang_tpu.tpu_platform._dsa_index_kpool", return_value=4),
+            self.assertRaisesRegex(ValueError, "(?i)pooled indexer"),
+        ):
+            self._validate(self._args(**sparse), env=on)
+        with self.assertRaisesRegex(ValueError, "SGLANG_TPU_DCP_GATHERED_PREFILL"):
+            self._validate(self._args(**sparse), env=all_gather)
+
     def test_refuses_a_tp_size_the_dcp_group_does_not_divide(self):
         self._assert_refused(
             "(?i)tp[-_ ]size|tensor[-_ ]parallel", tp_size=6, dcp_size=4

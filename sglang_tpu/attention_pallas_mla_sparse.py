@@ -43,15 +43,18 @@ from sglang_tpu.attention_pallas_rpa_dcp import (
     cp_lse_ag_out_rs,
     gather_heads,
 )
+from sglang_tpu.dcp_gathered_prefill import (
+    assemble_dense_pages,
+    build_sparse_mla_kv_store_gather_dcp_op,
+    dense_page_indices,
+)
 from sglang_tpu.dsa_index_dcp import (
     DcpIndexRows,
-    assemble_dense_index_cache,
     build_dsa_index_key_store_gather_dcp_op,
     build_dsa_index_topk_dcp_op,
     build_dsa_topk_merge_dcp_op,
     build_dsa_topk_threshold_merge_dcp_op,
     dcp_verify_rows,
-    dense_index_page_indices,
 )
 from sglang_tpu.dsa_indexer_tpu import (
     build_dsa_index_topk_op,
@@ -393,6 +396,11 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
     _prefill_op = None
     # Set by _init_dcp_sharded_index under SGLANG_TPU_DCP_SHARDED_INDEX.
     _dcp_sharded_index = False
+    # Set by _init_dcp_gathered_prefill under SGLANG_TPU_DCP_GATHERED_PREFILL;
+    # the all-gather op under SGLANG_TPU_DCP_PREFILL_ALL_GATHER.
+    _dcp_gathered_prefill = False
+    _dcp_gathered_min_tokens = 0
+    _dcp_all_gather_op = None
     runs_own_dcp_forward = True
     # Target verify needs nothing of its own under DCP. Its W rows per request
     # reach _forward_mla_dcp as ragged queries (cu_q_lens), as an extend's do:
@@ -440,6 +448,69 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         )
         if tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.get():
             self._init_dcp_sharded_index()
+        if tpu_envs.SGLANG_TPU_DCP_GATHERED_PREFILL.get():
+            self._init_dcp_gathered_prefill()
+
+    def _init_dcp_gathered_prefill(self) -> None:
+        """SGLANG_TPU_DCP_GATHERED_PREFILL: extend forwards attend over an
+        unsharded copy of the batch's history (_forward_mla_dcp_gathered).
+
+        Either index layout composes with it: the replicated indexer and the
+        sharded one's gathered prefill (_index_topk_dcp_gathered) both hand
+        the attention global positions, which the unsharded op reads as an
+        unsharded server's rows. The platform refuses the pooled indexer at
+        startup; these checks keep a backend built another way from running
+        a layout the gathered op does not read."""
+        if self._kpool > 1:
+            raise RuntimeError(
+                "SGLANG_TPU_DCP_GATHERED_PREFILL supports plain DSA only, not "
+                f"the pooled indexer (index_kpool={self._kpool})."
+            )
+        if self._zero_rope:
+            # The rope stripe is a placeholder without rope; gathering it
+            # would read one page dcp * pages_per_seq times for nothing.
+            raise RuntimeError(
+                "SGLANG_TPU_DCP_GATHERED_PREFILL needs a model with rope "
+                "(qk_rope_head_dim > 0)."
+            )
+        self._dcp_gathered_prefill = True
+        self._dcp_gathered_min_tokens = (
+            tpu_envs.SGLANG_TPU_DCP_GATHERED_PREFILL_MIN_TOKENS.get()
+        )
+        self._kv_store_gather_op = build_sparse_mla_kv_store_gather_dcp_op(self._dcp)
+        if tpu_envs.SGLANG_TPU_DCP_PREFILL_ALL_GATHER.get():
+            self._dcp_all_gather_op = self._build_dcp_all_gather_op()
+
+    def _build_dcp_all_gather_op(self):
+        """The DCP-group DMA all-gather (kernels/dcp_group_all_gather.py).
+
+        The kernel addresses peers by position on the ``model`` mesh axis and
+        takes mesh positions ``[g * dcp, (g + 1) * dcp)`` as DCP group ``g``.
+        The mesh is rank-aligned (get_pallas_mesh), so the attention-TP group
+        must be the whole world in rank order and the DCP groups its
+        consecutive runs. Built here: the op registry takes a lock, which
+        traced code cannot."""
+        import torch.distributed as dist
+
+        from sglang.srt.runtime_context import get_parallel
+        from sglang_tpu.oneshot_collectives import get_dcp_group_all_gather_op
+
+        parallel = get_parallel()
+        world = dist.get_world_size()
+        rank = dist.get_rank()
+        if (
+            parallel.attn_tp_size != world
+            or parallel.attn_tp_rank != rank
+            or self._dcp_rank != rank % self._dcp
+        ):
+            raise RuntimeError(
+                "SGLANG_TPU_DCP_PREFILL_ALL_GATHER needs an attention-TP group "
+                "that spans the world in rank order, with each DCP group a "
+                f"consecutive run of {self._dcp} ranks (rank {rank}: attention "
+                f"TP {parallel.attn_tp_rank}/{parallel.attn_tp_size}, DCP rank "
+                f"{self._dcp_rank})."
+            )
+        return get_dcp_group_all_gather_op(world, self._dcp)
 
     def _init_dcp_sharded_index(self) -> None:
         """SGLANG_TPU_DCP_SHARDED_INDEX: the index keys are page-striped like
@@ -1003,11 +1074,20 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             cp_rank,
             stripe,
         )
-        dense = assemble_dense_index_cache(pages, self._dcp_group, self._dcp, cp_rank)
-        dense_pages = dense_index_page_indices(
+        # getattr: tests drive these methods on stand-in backends.
+        all_gather_op = getattr(self, "_dcp_all_gather_op", None)
+        dense = assemble_dense_pages(
+            pages,
+            self._dcp_group,
+            self._dcp,
+            cp_rank,
+            all_gather_op=all_gather_op,
+        )
+        dense_pages = dense_page_indices(
             num_seqs=num_seqs,
             pages_per_seq=stripe.shape[0] // num_seqs,
             dcp=self._dcp,
+            rank_major=all_gather_op is not None,
             device=stripe.device,
         )
         # Every attention-TP rank now holds the unsharded index keys, as
@@ -1230,6 +1310,113 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             q.shape[0], layer.tp_q_head_num * layer.v_head_dim
         )
 
+    def _dcp_gathers_prefill(
+        self, forward_batch: ForwardBatch, num_tokens: int
+    ) -> bool:
+        """Whether this forward attends through _forward_mla_dcp_gathered.
+
+        Extend (prefill) only: decode and target verify keep the sharded path.
+        A function of the env, the forward mode and the token bucket, so it is
+        static per compiled graph and every rank of the group takes the same
+        branch and issues the same collectives.
+        """
+        # getattr: tests drive these methods on stand-in backends.
+        return (
+            getattr(self, "_dcp_gathered_prefill", False)
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and num_tokens >= getattr(self, "_dcp_gathered_min_tokens", 0)
+        )
+
+    def _forward_mla_dcp_gathered(
+        self, args: tuple, topk_indices: torch.Tensor
+    ) -> torch.Tensor:
+        """Prefill under DCP: the unsharded sparse MLA op, with this rank's
+        own heads, over an unsharded copy of the batch's history.
+
+        One op stores the chunk's latents this rank owns in its stripes (as
+        sparse_mla_attention_dcp does) and reads the pages of the whole stripe
+        page table back; the group's pages put together (assemble_dense_pages)
+        hold every position of every row at the page dense_page_indices names.
+        The unsharded op then stores the chunk again into that per-layer copy
+        (the same bytes the gather brought) and attends. ``topk_indices`` are
+        global positions, as an unsharded indexer's rows. No query gather and
+        no partial-output merge: each rank's output is its own heads.
+
+        The gather reads ``bs * pages_per_seq`` widened pages whatever the
+        rows' lengths: one static shape per prefill graph (no gather buckets),
+        and slots past a row's length hold whatever page the table names
+        there, which the op never reads (it attends only top-k positions below
+        each row's length). Padding rows store nothing and attend as in the
+        unsharded op.
+        """
+        (
+            ql_nope,
+            q_pe,
+            new_kv_c,
+            new_k_pe,
+            cache_nope,
+            cache_rope,
+            kv_lens,  # global: dcp_kv_lens_global (_forward_mla)
+            stripe,  # this rank's latent stripe table: page_indices
+            cu_q_lens,
+            cu_kv_lens,
+            distribution,
+            sm_scale,
+            k_scale,
+            v_scale,
+        ) = args
+        num_seqs = cu_q_lens.shape[0] - 1
+        cp_rank = self._dcp_rank_input()
+        nope_pages, rope_pages = self._kv_store_gather_op(
+            new_kv_c,
+            new_k_pe,
+            cache_nope,
+            cache_rope,
+            kv_lens,
+            stripe,
+            cu_q_lens,
+            distribution,
+            cp_rank,
+            stripe,
+        )
+        all_gather_op = getattr(self, "_dcp_all_gather_op", None)
+
+        def assemble(pages: torch.Tensor) -> torch.Tensor:
+            return assemble_dense_pages(
+                pages,
+                self._dcp_group,
+                self._dcp,
+                cp_rank,
+                all_gather_op=all_gather_op,
+            )
+
+        dense_nope = assemble(nope_pages)
+        dense_rope = assemble(rope_pages)
+        dense_pages = dense_page_indices(
+            num_seqs=num_seqs,
+            pages_per_seq=stripe.shape[0] // num_seqs,
+            dcp=self._dcp,
+            rank_major=all_gather_op is not None,
+            device=stripe.device,
+        )
+        return self._op(
+            ql_nope,
+            q_pe,
+            new_kv_c,
+            new_k_pe,
+            dense_nope,
+            dense_rope,
+            kv_lens,
+            dense_pages,
+            cu_q_lens,
+            cu_kv_lens,
+            distribution,
+            sm_scale,
+            k_scale,
+            v_scale,
+            topk_indices.contiguous(),
+        )
+
     def _forward_mla(
         self,
         q: torch.Tensor,
@@ -1254,6 +1441,20 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 "were built for a model without rope."
             )
         if self._dcp > 1:
+            if self._dcp_gathers_prefill(forward_batch, q.shape[0]):
+                md = self.forward_metadata
+                args = self._mla_kernel_args(
+                    q=q,
+                    k=k,
+                    layer=layer,
+                    forward_batch=forward_batch,
+                    q_rope=q_rope,
+                    k_rope=k_rope,
+                    kv_lens=md.dcp_kv_lens_global,
+                    page_indices=md.page_indices,
+                )
+                out = self._forward_mla_dcp_gathered(args, topk_indices)
+                return out.reshape(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
             return self._forward_mla_dcp(
                 q,
                 k,
