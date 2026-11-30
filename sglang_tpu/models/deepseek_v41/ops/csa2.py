@@ -182,6 +182,25 @@ def _bq(tokens: int) -> int:
     return 6 if tokens <= 384 else 16
 
 
+_PACKED_LOGGED: set = set()
+
+
+def _packed_operands(call: str, rows: int) -> bool:
+    """SGLANG_TPU_DSV41_CSA2_PACKED_OPERANDS, read when the bridges trace the kernel;
+    logs site=csa2_packed_operands once per (call, rows, used)."""
+    from sglang_tpu._logging import get_logger
+    from sglang_tpu.envs import envs
+
+    used = bool(envs.SGLANG_TPU_DSV41_CSA2_PACKED_OPERANDS.get())
+    key = (call, int(rows), used)
+    if key not in _PACKED_LOGGED:
+        _PACKED_LOGGED.add(key)
+        get_logger(__name__).info(
+            "[dsv41] site=csa2_packed_operands call=%s rows=%d used=%s", *key
+        )
+    return used
+
+
 def _attend_swa(
     q: jax.Array,
     swa: jax.Array,
@@ -205,6 +224,7 @@ def _attend_swa(
         swa_metadata=metadata,
         scale=scale,
         bq=_bq(q.shape[0]),
+        packed_operands=_packed_operands("swa", q.shape[0]),
     )
 
 
@@ -233,6 +253,7 @@ def _attend_swa_non_causal(
         swa_bounds=bounds,
         scale=scale,
         bq=_bq(q.shape[0]),
+        packed_operands=_packed_operands("swa_non_causal", q.shape[0]),
     )
 
 
@@ -292,6 +313,7 @@ def _gather_attend_main(
         scale=scale,
         compress_ratio=compress_ratio,
         deep_gather=True,
+        packed_operands=_packed_operands("gather_main", q.shape[0]),
     )
     return output, gathered_words, gathered_scales, counts
 
@@ -325,6 +347,7 @@ def _attend_gathered(
         scale=scale,
         compress_ratio=compress_ratio,
         bq=_bq(q.shape[0]),
+        packed_operands=_packed_operands("gathered", q.shape[0]),
     )
 
 

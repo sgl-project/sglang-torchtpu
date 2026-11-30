@@ -488,6 +488,9 @@ class TpuEnvs:
     # DeepSeek-V4.1 G-B-lite (SGLANG_TPU_DSV41_MHC_QA_EPILOGUE): apply the kv RoPE in
     # the boundary's qa_chain epilogue instead of a separate RoPE call per layer.
     SGLANG_TPU_DSV41_QA_KV_ROPE = EnvBool(False)
+    # DSV4.1 CSA2: one packed scalar-prefetch operand; sink, RoPE rows and main
+    # scales stay in HBM for the kernel to DMA (bitwise identical).
+    SGLANG_TPU_DSV41_CSA2_PACKED_OPERANDS = EnvBool(False)
     # DSV4.1 spec device rows: one host-to-device copy per metadata build.
     SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD = EnvBool(False)
     # DSV4.1 spec device rows (packed upload): reuse a forward's host row layout and its
