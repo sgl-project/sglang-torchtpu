@@ -10,11 +10,13 @@ and runs Ulysses across the two cores of a chip with a K/V all-gather ring acros
 | Recipe | Model | Cores | Parallelism |
 | :--- | :--- | :---: | :--- |
 | `flux2_klein_4b.sh` | `black-forest-labs/FLUX.2-klein-4B` | 1 or 4 | Ulysses = cores (24 heads) |
+| `flux2_dev.sh` | `black-forest-labs/FLUX.2-dev` | 8 | Ulysses = cores (48 heads) |
 | `zimage_turbo.sh` | `Tongyi-MAI/Z-Image-Turbo` | 8 or 1 | Ulysses = cores (30 heads, padded to 32) |
 | `wan22_a14b.sh` | `Wan-AI/Wan2.2-T2V-A14B-Diffusers`, `Wan-AI/Wan2.2-I2V-A14B-Diffusers` | 8 | CFG 2 x Ulysses 2 x ring 2 |
 | `ltx2.sh` | `Lightricks/LTX-2` | 8 | Ulysses 8 (32 heads) |
 | `pika_h3_flex.sh` | `Pika-Labs/Pika-H3-Flex` | 8 | Ulysses 8, LoRA adapters unmerged |
 | `ltx23.sh` | `Lightricks/LTX-2.3` | 8 | Ulysses 8 (32 heads) |
+| `ltx25.sh` | `Lightricks/LTX-2.5-Diffusers` | 8 | Ulysses 8 (unguided, 32 heads) |
 
 Override `NUM_GPUS`, `PARALLEL_ARGS`, `MODEL_ARGS`, `HOST` (default `127.0.0.1`) or `PORT` from the environment
 (an empty `PARALLEL_ARGS`/`MODEL_ARGS` drops the recipe's flags). Flags in `LIBTPU_INIT_ARGS` are kept; the clock and
@@ -31,6 +33,8 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | :--- | :--- | :---: | ---: | ---: | ---: | ---: |
 | FLUX.2-klein-4B | T2I 1024x1024, 4 steps | 1 | 0.43 s | 0.075 s | 0.10 s | 24.8 GB |
 | FLUX.2-klein-4B | T2I 1024x1024, 4 steps | 4 | 0.32 s | 0.047 s | 0.10 s | 19.2 GB |
+| FLUX.2-dev | T2I 1024x1024, 50 steps | 8 | 6.0 s | 0.113 s | 0.09 s | 78.3 GB |
+| FLUX.2-dev | T2I 2048x2048, 50 steps (tiled VAE decode) | 8 | 21.1 s | 0.390 s | 1.0 s | 81.7 GB |
 | Z-Image-Turbo | T2I 1024x1024, 9 steps | 1 | 0.97 s | 0.094 s | 0.10 s | 29.2 GB |
 | Z-Image-Turbo | T2I 1024x1024, 9 steps | 8 | 0.36 s | 0.026 s | 0.10 s | 22.4 GB |
 | Wan2.2-T2V-A14B | T2V 1280x720, 81 frames, 20 steps | 8 | 60.3 s | 2.77 s | 4.0 s | 68.8 GB |
@@ -41,6 +45,9 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | Pika-H3-Flex | FL2VA 1344x768 (first frame), 5 s, 6 steps | 8 | 12.0 s | 1.29 s | 3.2 s | 84.1 GiB |
 | Pika-H3-Flex | Ref2VA 1344x768 (2 images, video with audio), 5 s, 6 steps | 8 | 57.5 s | 5.65 s | 3.2 s | 93.0 GiB |
 | LTX-2.3 † | T2V+audio 1280x704, 121 frames, 30 steps, one-stage | 8 | 35.6 s | 0.975 s | 3.9 s | 66.0 GB |
+| LTX-2.5 † | T2V+audio 960x544, 121 frames, 8 steps | 8 | 6.3 s | 0.186 s | 2.7 s | 83.2 GB |
+| LTX-2.5 † | T2V+audio 1280x704, 121 frames, 8 steps | 8 | 9.8 s | 0.248 s | 3.9 s | 84.7 GB |
+| LTX-2.5 † | T2V+audio 1920x1088, 121 frames, 8 steps | 8 | 22.0 s | 0.563 s | 12.0 s | 87.4 GB |
 
 
 ## Example requests
