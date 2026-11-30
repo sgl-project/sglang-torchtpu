@@ -415,6 +415,9 @@ def discard_kv_cache_backup(req: Req, tree_cache: BasePrefixCache) -> None:
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
     """Give the request's kv row back; with ``checkpoint`` the tree first keeps
     what it can key."""
+    # A held radix match (SGLANG_OPT_TREE_MATCH_REUSE) pins tree nodes and their
+    # index tensors; a request that gives its row back matches no more.
+    req._tree_match_reuse = None
     assert (not req.kv.holds_kv) == req.kv.is_kv_released
     # A mamba-capable cache may alloc mamba state before alloc KV cache
     if not req.kv.holds_kv:

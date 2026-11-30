@@ -653,7 +653,9 @@ class SchedulePolicy:
             and supports is not None
             and supports()
         )
-        self._match_memo_reqs = weakref.WeakValueDictionary(live if use else {})
+        # Held radix matches (SGLANG_OPT_TREE_MATCH_REUSE) leave with the queue too.
+        track = use or envs.SGLANG_OPT_TREE_MATCH_REUSE.get()
+        self._match_memo_reqs = weakref.WeakValueDictionary(live if track else {})
         return use
 
     def drop_match_memos(self) -> None:

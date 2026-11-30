@@ -158,6 +158,9 @@ def get_match_memo(req: Optional[Req]) -> Optional[MatchMemo]:
 
 
 def invalidate_match_memo(req: Req) -> None:
-    """Drop the request's memo (always safe: the next match recomputes)."""
+    """Drop the request's memo and held radix match (always safe: the next
+    match recomputes)."""
     if getattr(req, "_radix_match_memo", None) is not None:
         req._radix_match_memo = None
+    if getattr(req, "_tree_match_reuse", None) is not None:
+        req._tree_match_reuse = None

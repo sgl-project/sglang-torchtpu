@@ -857,6 +857,15 @@ class Envs:
     SGLANG_OPT_RADIX_MATCH_MEMO = EnvBool(False)
     # With the memo on, recompute every memo hit and assert it agrees.
     SGLANG_OPT_RADIX_MATCH_MEMO_VERIFY = EnvBool(False)
+    # Reuse a request's last radix match while every tree entry its walk read is
+    # unchanged (priority-time match, then admission, then later rounds): the walk
+    # is skipped and its side effects replayed. Exact; unified tree core only.
+    SGLANG_OPT_TREE_MATCH_REUSE = EnvBool(False)
+    # With match reuse on, validate each held step by node identity (the child still
+    # has that parent and is still registered) instead of re-hashing its page key in
+    # the parent's children dict. Exact: a child entry changes only by a split (which
+    # re-parents the old child) or a leaf removal (which unregisters it).
+    SGLANG_OPT_TREE_MATCH_REUSE_IDENTITY_CHECK = EnvBool(False)
     # CAP for requests without media (they have no media anchor, and their reuse
     # is an exact repeat of the whole prompt, which needs the prompt-end window):
     # "release" (the CAP behaviour above), "skip" (keep the prompt-end window
