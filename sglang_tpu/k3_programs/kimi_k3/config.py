@@ -237,6 +237,29 @@ class KernelConfig:
     # Prefill MLA flash tiles (queries x keys per step).
     mla_flash_qtile: int = 1024
     mla_flash_ktile: int = 2048
+    # Key/value tiles the prefill MLA flash kernel fetches ahead of the one it
+    # folds (1: double buffering). A 512- or 1024-token window streams the
+    # prefix in 512-key tiles whose fold is shorter than a DMA's latency; more
+    # tiles in flight hide it. The same tiles in the same order (bit-identical).
+    mla_flash_prefetch: int = 1
+    # A window shorter than mla_flash_qtile (512 tokens) runs as one query
+    # tile, so each head streams the prefix once instead of twice. Each query
+    # folds the same key tiles in the same order; a stale-maximum rerun
+    # (a key block 2**64 above the running maximum) then covers the whole
+    # window rather than its half.
+    mla_flash_whole_window: bool = False
+    # The dense prefill MLA's shared projections (query and KV down
+    # projections, their norms, the DSA index keys) on each rank's own rows of
+    # the gathered window, then all-gathered, instead of on every row on every
+    # rank. The same math for each token; the per-rank head projections and
+    # the attention are unchanged.
+    prefill_mla_local_projections: bool = False
+    # The prefill KDA tile with its large values staged in VMEM: the
+    # projections and gates, the conv window (convolved one 128-channel group
+    # at a time) and the delta rule's per-chunk inputs, instead of
+    # [tile, 3, 3, 128] values (fewer register spills and relayouts). Every
+    # element sees the same operations in the same order.
+    prefill_kda_tile_staging: bool = False
     # Kimi-K3.1: the prefill's MLA attends each token's DSA top-k (token-split
     # indexer, sparse MLA kernels) instead of every earlier token.
     prefill_sparse: bool = False
@@ -717,8 +740,31 @@ class KernelConfig:
     # so FP32 sums run in another order, and the router's sigmoid is the fused
     # kernel's (as at EP16).
     prefill_fused_moe_ep8: bool = False
+    # The fused prefill MoE's routed pipelines with less code a step, so each
+    # pipeline's step fits fewer instruction overlays: the FP32 accumulators
+    # clear in a rolled loop and every gate/up expert tile runs the full-tile
+    # product (rows past the expert's are masked as before). Each row's
+    # products and sums are the same.
+    prefill_moe_compact_code: bool = False
+    # The fused prefill MoE's reduce-scatter on half rings: per cycle family,
+    # one direction brings each owner the running sum of the 16 ranks behind
+    # it and the other that of the 15 ahead, 17 ring steps instead of 32; the
+    # owner adds its own partial, then the two sums. FP32 sums in another
+    # order than the full ring's.
+    prefill_moe_half_ring: bool = False
     # Both prefill MoE rings: BF16 halves transfer bytes, rounding every hop.
     moe_reduce_dtype: str = "float32"
+    # The prefill embedding's reduce-scatter on the TP32 ring in BF16 instead
+    # of XLA's FP32 psum_scatter: one rank holds each token's row and the
+    # others add zeros, so every sum is the row itself (bit-identical).
+    prefill_embedding_ring: bool = False
+    # Layer 0's dense FFN reduce-scatter on the TP32 FP32 ring instead of
+    # XLA's psum_scatter: the same FP32 partials, summed in the ring's order.
+    prefill_dense_ring: bool = False
+    # Layer 0's dense FFN all-gathers its rows on the TP32 ring and then runs
+    # the plain matmul; under the serving LIBTPU flags XLA folds its own
+    # all-gather and the matmul into a collective-matmul loop.
+    prefill_dense_ring_gather: bool = False
     # Weight loading.
     read_streams: int = 4
     load_inflight_gb: float = 16.0
@@ -749,6 +795,8 @@ class KernelConfig:
             raise ValueError("decode_copy_free_weights needs attention_dp=1")
         if self.moe_reduce_dtype not in ("float32", "bfloat16"):
             raise ValueError("moe_reduce_dtype is float32 or bfloat16")
+        if not 1 <= self.mla_flash_prefetch <= 7:
+            raise ValueError("mla_flash_prefetch is 1 to 7")
         if self.mla_decode_ktile not in (1024, 2048):
             raise ValueError("mla_decode_ktile supports 1024 or experimental 2048")
         if self.mla_decode_ktile == 2048 and (

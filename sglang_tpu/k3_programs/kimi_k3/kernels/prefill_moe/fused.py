@@ -22,6 +22,7 @@ EP8/TP4's (112 local experts, a 768-column quarter, in ``expert_steal``'s group
 order when it is on), which reads the decode program's routed experts in place.
 """
 
+import contextlib
 import dataclasses
 import functools
 from typing import Any
@@ -59,6 +60,23 @@ class Layout:
 
 
 EP16 = Layout(experts=56, width=1536, groups=16, capacity=32768)
+
+
+def _phase(name):
+    """A named phase scope for XProf (KernelConfig.phase_scopes), else nothing."""
+    if k._config().phase_scopes:
+        return jax.named_scope(name)
+    return contextlib.nullcontext()
+
+
+def _clear(ref, rows):
+    """Zero ``ref`` in a rolled loop of ``rows``-row stores
+    (KernelConfig.prefill_moe_compact_code): a whole-ref store unrolls one
+    store per vreg into the routed pipelines' instruction overlays."""
+
+    @pl.loop(0, ref.shape[0] // rows)
+    def fill(i):
+        ref[pl.ds(i * rows, rows)] = jnp.zeros((rows, *ref.shape[1:]), ref.dtype)
 
 
 def layout_for(expert_parallel: int, steal: bool = False) -> Layout:
@@ -893,6 +911,8 @@ def _prologue(
         gu_copy(0, 3072, up_buffers, up_sems).start()
         if rows == 256:
             latent_progress()
+        phase = _phase("moe_shared_gu")
+        phase.__enter__()
         for panel in range(12):
             if rows <= 128:
                 latent_progress()
@@ -937,6 +957,9 @@ def _prologue(
                 jnp.bfloat16
             )
 
+        phase.__exit__(None, None, None)
+        phase = _phase("moe_shared_down")
+        phase.__enter__()
         down_copy(0).start()
         pending = None
         for panel in range(28):
@@ -968,6 +991,9 @@ def _prologue(
                 if rows == 256 or row == rows:
                     latent_progress()
         finish_reduction(pending)
+        phase.__exit__(None, None, None)
+        phase = _phase("moe_prologue_drain")
+        phase.__enter__()
         if rows == 256:
             for _ in metadata_steps:
                 latent_progress()
@@ -978,6 +1004,7 @@ def _prologue(
             latent_progress(drain=True)
             for _ in metadata_steps:
                 pass
+        phase.__exit__(None, None, None)
 
     scratch = dict(
         pair=vmem((2 * rows, hidden_size), jnp.bfloat16),
@@ -1044,6 +1071,7 @@ def _routed_experts(
     first_down_unroll = 2 if tokens < 8192 else 8
     metadata_row_capacity = 0 if tokens < 8192 else layout.capacity
     half = layout.width  # each expert's gate (and up) columns
+    compact = k._config().prefill_moe_compact_code
     ring_dtype = jnp.float32
     assert tokens in (512, 1024, 2048, 4096, 8192)
     x = jax.ShapeDtypeStruct((tokens * 16, half), latent.dtype)
@@ -1074,7 +1102,8 @@ def _routed_experts(
     )
     sub = cfg.dims.size_lhs_sublane
     max_gm = cfg.dims.size_group + pl.cdiv(rows, tm) - 1
-    regions = k._regions(localrows, tn)
+    half_ring = k._config().prefill_moe_half_ring
+    regions = _half_regions(localrows, tn) if half_ring else k._regions(localrows, tn)
     streams = len(regions)
     store_tile = 128
     gu_cfg = k.make_gmm_configs(
@@ -1149,6 +1178,27 @@ def _routed_experts(
                 family, 1, (position - direction) & 31
             ]
 
+            if half_ring:  # step s adds the partial of the owner hops - s ahead
+                hops = _half_hops(directed)
+
+                @pl.loop(0, hops + 1)
+                def half_hop(
+                    step,
+                    *,
+                    family=family,
+                    position=position,
+                    direction=direction,
+                    directed=directed,
+                    hops=hops,
+                ):
+                    owner_mesh = tables[
+                        family, 1, (position + direction * (hops - step)) & 31
+                    ]
+                    owner = tables[family, 2, owner_mesh]
+                    ring_meta[directed * 34 + 2 + step] = owner * localrows
+
+                continue
+
             @pl.loop(0, 32)
             def hop(
                 step,
@@ -1177,7 +1227,7 @@ def _routed_experts(
         # Real-prompt tuning: short expert loops need all twelve streams per
         # poll; longer loops alternate six-stream groups to bound polling cost.
         def advance(stop, block, subtotal_vmem, *, drain=False, poll_round=0):
-            _ready_reduce(
+            (_ready_reduce_half if half_ring else _ready_reduce)(
                 tables,
                 subtotal_vmem,
                 out.at[:, pl.ds(block * tn, tn)],
@@ -1257,10 +1307,13 @@ def _routed_experts(
 
                 @pl.when(g == 0)
                 def clear():
-                    sums[...] = jnp.zeros(sums.shape, jnp.float32)
+                    if compact:
+                        _clear(sums, 128)
+                    else:
+                        sums[...] = jnp.zeros(sums.shape, jnp.float32)
 
             if not first:
-                advance(
+                k._scoped("moe_ring_poll")(advance)(
                     jnp.minimum(32, (g + 1) * 32 // ng),
                     n - 1,
                     subtotal_vmem,
@@ -1300,6 +1353,7 @@ def _routed_experts(
                     previous[...] = jnp.zeros(previous.shape, previous.dtype)
 
             @pl.when(active_ng > 0)
+            @k._scoped("moe_first_down" if first else "moe_down")
             def product():
                 _down_inner(
                     x,
@@ -1311,6 +1365,7 @@ def _routed_experts(
                 )
 
             @pl.when(g > 0)
+            @k._scoped("moe_combine")
             def previous_tail():
                 consume(
                     previous_g,
@@ -1320,6 +1375,7 @@ def _routed_experts(
                 )
 
             @pl.when(g == ng - 1)
+            @k._scoped("moe_finish")
             def finish():
                 consume(g, current, loop_unroll=8 if first else unroll)
                 if not first:
@@ -1333,6 +1389,9 @@ def _routed_experts(
 
         (_, gu_ws), gu_ys = k.generate_block_specs(metadata, gu_cfg)
         gu_ws = k.FusedWeightsRef(gate=gu_ws, up=gu_ws)
+
+        phase = _phase("moe_first_column")  # brackets the run_scoped call below
+        phase.__enter__()
 
         @functools.partial(
             pl.run_scoped,
@@ -1377,7 +1436,10 @@ def _routed_experts(
                     # The <=4K probability DMA can overlap metadata and prefetch;
                     # drain once here before any expert reads its probability.
                     probabilities_ready()
-                    sums[...] = jnp.zeros(sums.shape, jnp.float32)
+                    if compact:
+                        _clear(sums, 128)
+                    else:
+                        sums[...] = jnp.zeros(sums.shape, jnp.float32)
                     packed.at[1][...] = jnp.zeros(packed.at[1].shape, packed.dtype)
 
                 @pl.when(active_ng > 0)
@@ -1388,13 +1450,16 @@ def _routed_experts(
 
                     _, nrows = bounds(g)
                     active = acts.at[bank, pl.ds(0, nrows)]
-                    pltpu.make_async_copy(active, active, act_sems.at[bank]).wait()
+                    k._scoped("moe_gather_wait")(
+                        pltpu.make_async_copy(active, active, act_sems.at[bank]).wait
+                    )()
 
                     @pl.when(g + 1 < ng)
+                    @k._scoped("moe_gather_issue")
                     def following():
                         start(g + 1, 1 - bank)
 
-                    _gu_inner(
+                    k._scoped("moe_gate_up")(_gu_inner)(
                         _PackedRows(acts.at[bank]),
                         gw,
                         gy,
@@ -1402,6 +1467,7 @@ def _routed_experts(
                         metadata,
                         cfgs=gu_cfg,
                         overlap_work=lambda panel: gu_work(g, panel),
+                        one_tile=compact,
                     )
 
                 inner(gy, dw, metadata, first=True)
@@ -1463,6 +1529,10 @@ def _routed_experts(
 
             pl.run_scoped(run_pipeline, (padded_gu, *allocations[1:]))
 
+        phase.__exit__(None, None, None)
+        phase = _phase("moe_remaining_columns")
+        phase.__enter__()
+
         @functools.partial(
             pl.run_scoped, subtotal_vmem=pltpu.VMEM((tokens, tn), x.dtype)
         )
@@ -1489,6 +1559,8 @@ def _routed_experts(
                 in_specs=(xs, shifted_ws),
                 out_specs=(),
             )(middle.reshape(-1, sub, half), w, scratches=(metadata,))
+
+        phase.__exit__(None, None, None)
 
     def run(**scratch):
         kernel(
@@ -1519,8 +1591,8 @@ def _routed_experts(
         receives=pltpu.SemaphoreType.DMA((2, streams)),
         credits=pltpu.SemaphoreType.REGULAR((streams,)),
         stores=pltpu.SemaphoreType.DMA,
-        payload=pltpu.VMEM((localrows, tn), ring_dtype),
-        rx=pltpu.VMEM((2, localrows, tn), ring_dtype),
+        payload=pltpu.VMEM(((2,) if half_ring else ()) + (localrows, tn), ring_dtype),
+        rx=pltpu.VMEM((2,) + ((2,) if half_ring else ()) + (localrows, tn), ring_dtype),
         state=pltpu.SMEM((1 + 2 * streams,), jnp.int32),
         ring_meta=pltpu.SMEM((6 * 34,), jnp.int32),
     )
@@ -1620,7 +1692,9 @@ def _expert_product(lhs, rhs, *, cfgs, bucket_rows, overlap_work):
     return jnp.concatenate(panels, axis=1)
 
 
-def _gu_inner(lhs, rhs, output, partial, metadata, *, cfgs, overlap_work):
+def _gu_inner(
+    lhs, rhs, output, partial, metadata, *, cfgs, overlap_work, one_tile=False
+):
     """GU/SiTU with the production row buckets and adjacent-expert carry.
 
     Expert boundaries need not align with the 16-row BF16 sublane. Mask outside
@@ -1650,6 +1724,12 @@ def _gu_inner(lhs, rhs, output, partial, metadata, *, cfgs, overlap_work):
 
     # At 8K, share the 128-row product for both small buckets.
     # Keep route order, trading padded work for fewer instruction overlays.
+    # ``one_tile``: every expert tile runs the full-tile product (its rows past
+    # the expert's are masked as before; gate/up waits on the weights'
+    # dequantization, not the MXU), so one product's code fills the step.
+    if one_tile:
+        product(cfgs.tiles.tile_m // cfgs.tiles.bucket_base - 1)
+        return
     first_bucket = 1 if cfgs.tiles.tile_m == 256 else 0
     branches = [
         functools.partial(product, bucket_index=i)
@@ -1989,6 +2069,231 @@ def _ready_reduce(
                     sweep(group)
 
 
+def _half_regions(rows, width):
+    """The half rings' ``(row, rows, column, columns)`` regions
+    (KernelConfig.prefill_moe_half_ring): per cycle family and direction,
+    every row and the family's column third. Stream ``2 f + d`` is family
+    ``f`` in direction ``-1`` (``d = 0``) or ``+1`` (``d = 1``), as the
+    directed rings of ``ring_meta``."""
+    blocks = width // 128
+    widths = [128 * (blocks // 3 + (i < blocks % 3)) for i in range(3)]
+    cols = [0, widths[0], widths[0] + widths[1]]
+    return tuple((0, rows, cols[f], widths[f]) for f in range(3) for _ in range(2))
+
+
+def _half_hops(stream):
+    """Hops of a half-ring stream: the +1 direction carries each owner's
+    sum over the 16 ranks behind it, the -1 direction over the 15 ahead."""
+    return 16 if stream % 2 else 15
+
+
+def _ready_reduce_half(
+    tables_ref,
+    x_ref,
+    o_ref,
+    send_sems,
+    recv_sems,
+    credits,
+    store_sem,
+    payload,
+    received,
+    *,
+    streams,
+    buffers,
+    state,
+    ring_meta,
+    drain=False,
+    poll_round=0,
+    sparse_poll=True,
+):
+    """``_ready_reduce`` on half rings (KernelConfig.prefill_moe_half_ring):
+    per cycle family, the +1 direction brings each owner the running sum of
+    the 16 ranks behind it and the -1 direction that of the 15 ahead (17
+    ring steps instead of 32); the owner adds its own partial, the +1 sum
+    and then the -1 sum. ``payload`` is ``[2 (direction), rows, tn]``,
+    ``received`` ``[2 (bank), 2 (direction), rows, tn]``; ``ring_meta``'s
+    directed ring ``s`` lists the owners of steps ``0 .. hops`` (step
+    ``hops``: this rank). Other state as ``_ready_reduce``: per stream its
+    step and phase (0 receive, 1 forward, 2 final sum arrived, 3 combined,
+    4 released)."""
+    assert buffers == 2 and len(streams) == 6
+    count = len(streams)
+
+    def remote(stream, rows, cols, target, bank):
+        side = stream % 2
+        return pltpu.make_async_remote_copy(
+            payload.at[side, rows, cols],
+            received.at[bank, side, rows, cols],
+            send_sems.at[stream],
+            recv_sems.at[bank, stream],
+            device_id=target,
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    def region_refs(stream):
+        begin, size, col_begin, width = streams[stream]
+        return begin, size, pl.ds(begin, size), pl.ds(col_begin, width), width
+
+    @pl.when(state[0] == 0)
+    def initialize():
+        peers = [(ring_meta[d * 34],) for d in range(6)]
+        sem = pltpu.get_barrier_semaphore()
+        for peer in peers:
+            pl.semaphore_signal(
+                sem, 1, device_id=peer, device_id_type=pl.DeviceIdType.MESH
+            )
+        pl.semaphore_wait(sem, len(peers))
+
+        @functools.partial(pl.run_scoped, ready=pltpu.SemaphoreType.REGULAR)
+        def initialized(ready):
+            for peer in peers:
+                pl.semaphore_signal(
+                    ready, 1, device_id=peer, device_id_type=pl.DeviceIdType.MESH
+                )
+            pl.semaphore_wait(ready, len(peers))
+
+        for stream in range(count):
+            begin, size, rows, cols, _ = region_refs(stream)
+            base = stream * 34
+            source_rows = pl.ds(
+                pl.multiple_of(ring_meta[base + 2], o_ref.shape[0]) + begin, size
+            )
+            payload.at[stream % 2, rows, cols][...] = x_ref.at[source_rows, cols][
+                ...
+            ].astype(payload.dtype)
+            remote(stream, rows, cols, (ring_meta[base],), jnp.int32(0)).start()
+            state[1 + stream] = 1
+            state[1 + count + stream] = 0
+        state[0] = count + 1
+
+    def sweep(selected=None):
+        for stream in range(count):
+            if selected is not None and stream // 3 != selected:
+                continue
+            begin, size, rows, cols, width = region_refs(stream)
+            base = stream * 34
+            hops = _half_hops(stream)
+            units = size * width * 4 // 32
+            step = state[1 + stream]
+
+            @pl.when(state[1 + count + stream] == 0)
+            def receive(
+                *,
+                step=step,
+                stream=stream,
+                units=units,
+                base=base,
+                rows=rows,
+                cols=cols,
+                begin=begin,
+                size=size,
+                hops=hops,
+            ):
+                bank = (step - 1) & 1
+                ready = (pl.semaphore_read(send_sems.at[stream]) >= units) & (
+                    pl.semaphore_read(recv_sems.at[bank, stream]) >= units
+                )
+
+                @pl.when(ready)
+                def reduce():
+                    remote(stream, rows, cols, (ring_meta[base],), bank).wait()
+
+                    @pl.when(step < hops)
+                    def add():
+                        source_rows = pl.ds(
+                            pl.multiple_of(ring_meta[base + 2 + step], o_ref.shape[0])
+                            + begin,
+                            size,
+                        )
+                        side = stream % 2
+                        payload.at[side, rows, cols][...] = (
+                            x_ref.at[source_rows, cols][...].astype(payload.dtype)
+                            + received.at[bank, side, rows, cols][...]
+                        )
+                        pl.semaphore_signal(
+                            credits.at[stream],
+                            1,
+                            device_id=(ring_meta[base + 1],),
+                            device_id_type=pl.DeviceIdType.MESH,
+                        )
+
+                    # The final sum stays in its bank until the owner's add.
+                    state[1 + count + stream] = jnp.where(step == hops, 2, 1)
+
+            @pl.when(state[1 + count + stream] == 1)
+            def forward(*, step=step, stream=stream, rows=rows, cols=cols, base=base):
+                available = (step < buffers) | (
+                    pl.semaphore_read(credits.at[stream]) >= 1
+                )
+
+                @pl.when(available)
+                def send():
+                    @pl.when(step >= buffers)
+                    def acquire():
+                        pl.semaphore_wait(credits.at[stream], 1)
+
+                    remote(stream, rows, cols, (ring_meta[base],), step & 1).start()
+                    state[1 + stream] = step + 1
+                    state[1 + count + stream] = 0
+
+            @pl.when(state[1 + count + stream] == 3)
+            def release(*, stream=stream):
+                @pl.when(pl.semaphore_read(credits.at[stream]) >= buffers)
+                def released():
+                    pl.semaphore_wait(credits.at[stream], buffers)
+                    state[1 + count + stream] = 4
+                    state[0] = state[0] - 1
+
+        for family in range(3):
+            back, ahead = 2 * family, 2 * family + 1
+
+            @pl.when((state[1 + count + back] == 2) & (state[1 + count + ahead] == 2))
+            def combine(*, back=back, ahead=ahead):
+                begin, size, rows, cols, _ = region_refs(ahead)
+                own_rows = pl.ds(
+                    pl.multiple_of(
+                        ring_meta[ahead * 34 + 2 + _half_hops(ahead)], o_ref.shape[0]
+                    )
+                    + begin,
+                    size,
+                )
+                payload.at[1, rows, cols][...] = (
+                    x_ref.at[own_rows, cols][...].astype(payload.dtype)
+                    + received.at[(_half_hops(ahead) - 1) & 1, 1, rows, cols][...]
+                ) + received.at[(_half_hops(back) - 1) & 1, 0, rows, cols][...]
+                for stream in (back, ahead):  # the senders' last buffers are free
+                    pl.semaphore_signal(
+                        credits.at[stream],
+                        1,
+                        device_id=(ring_meta[stream * 34 + 1],),
+                        device_id_type=pl.DeviceIdType.MESH,
+                    )
+                    state[1 + count + stream] = 3
+
+    if drain:
+
+        def pending(i):
+            return state[0] != 1
+
+        def iterate(i):
+            sweep()
+            return i + 1
+
+        jax.lax.while_loop(pending, iterate, jnp.int32(0))
+        output = pltpu.make_async_copy(payload.at[1], o_ref, store_sem)
+        output.start()
+        output.wait()
+    else:
+
+        @pl.when(state[0] != 1)
+        def progress():
+            for group in range(2):
+
+                @pl.when(((poll_round & 1) == group) | ~sparse_poll)
+                def selected(*, group=group):
+                    sweep(group)
+
+
 def _epilogue(control, reduced, shared, norm_weight, up_weight, prefix, output):
     """Normalize routed output and project up with three weight/prefix banks.
 
@@ -2163,25 +2468,26 @@ def _layer_kernel(
                 indices.start()
                 probability_copy(probs_v).start()
 
-            _prologue(
-                tables,
-                control,
-                hidden,
-                router,
-                bias,
-                latent_down,
-                shared_gu,
-                shared_down,
-                s["shared"],
-                latent,
-                ids_v,
-                probs_v,
-                s["counts_v"],
-                maximum,
-                counts_ready=counts_ready,
-                metadata_ready=metadata_ready,
-                layout=layout,
-            )
+            with _phase("moe_prologue"):
+                _prologue(
+                    tables,
+                    control,
+                    hidden,
+                    router,
+                    bias,
+                    latent_down,
+                    shared_gu,
+                    shared_down,
+                    s["shared"],
+                    latent,
+                    ids_v,
+                    probs_v,
+                    s["counts_v"],
+                    maximum,
+                    counts_ready=counts_ready,
+                    metadata_ready=metadata_ready,
+                    layout=layout,
+                )
             count_copy().wait()
             if tokens == 8192:
                 maximum_copy().wait()
@@ -2237,9 +2543,10 @@ def _layer_kernel(
                 probabilities_ready=probabilities_ready,
                 layout=layout,
             )
-            _epilogue(
-                control, s["reduced"], s["shared"], norm, latent_up, prefix, output
-            )
+            with _phase("moe_epilogue"):
+                _epilogue(
+                    control, s["reduced"], s["shared"], norm, latent_up, prefix, output
+                )
 
         if tokens < 8192:
             fast()

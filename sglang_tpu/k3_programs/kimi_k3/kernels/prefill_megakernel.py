@@ -931,6 +931,13 @@ def ring_tables(devices, token_ranks):
     return np.asarray(result, np.int32)
 
 
+def _sp_ring_tables(mesh):
+    """``ring_tables`` of a flat k3_sp mesh, each rank owning its own rows."""
+    if mesh.size != 32 or tuple(mesh.axis_names) != ("k3_sp",):
+        raise ValueError("the TP32 rings need a flat k3_sp mesh")
+    return ring_tables(list(mesh.devices.flat), tuple(range(32)))
+
+
 def _regions(rows, width):
     """The ring streams' ``(row, rows, column, columns)`` regions: two groups
     x three cycles x two directions. From 64 rows a stream carries a quarter
@@ -1161,6 +1168,24 @@ def _ring_enter(tables, rank):
                 ready, 1, device_id=(p,), device_id_type=pl.DeviceIdType.MESH
             )
         pl.semaphore_wait(ready, len(peers))
+
+
+def _scoped(name):
+    """Run the decorated function in an XProf named scope when
+    KernelConfig.phase_scopes is on (diagnostics), else as it is."""
+
+    def wrap(fn):
+        if not _config().phase_scopes:
+            return fn
+
+        @functools.wraps(fn)
+        def run(*args, **kwargs):
+            with jax.named_scope(name):
+                return fn(*args, **kwargs)
+
+        return run
+
+    return wrap
 
 
 def _all_gather_kernel(
@@ -3254,6 +3279,92 @@ def mla_projections(
     return query, new_key, new_value, output_gate
 
 
+def _sp_rows(window, stripe):
+    """This rank's rows of a gathered window, in local (``sp_token_index``)
+    order; inside a k3_sp shard_map."""
+    tokens, width = window.shape
+    blocks = window.reshape(tokens // (32 * stripe), 32, stripe, width)
+    rank = jax.lax.axis_index("k3_sp")
+    own = jax.lax.dynamic_index_in_dim(blocks, rank, axis=1, keepdims=False)
+    return own.reshape(-1, width)
+
+
+def _sp_window(rows, stripe):
+    """Every rank's local rows as the window (``_sp_rows`` inverted)."""
+    local, width = rows.shape
+    every = jax.lax.all_gather(
+        rows.reshape(local // stripe, stripe, width), "k3_sp", axis=1
+    )
+    return every.reshape(-1, width)
+
+
+def mla_projections_sharded(
+    hidden, weights, *, index_key=None, epsilon=1e-5, query_scale=1.0
+):
+    """``mla_projections(return_latent=True)`` (with ``index_key`` =
+    ``(projection, norm)``, the DSA index keys in latent lanes 576:704) where
+    each rank computes the projections every rank shares (the query and KV
+    down projections, their norms, the index keys) for its own rows of the
+    gathered window and all-gathers them; the per-rank head projections run
+    on the window as before. The same math for each token; inside a k3_sp
+    shard_map."""
+    tokens = hidden.shape[0]
+    stripe = window_stripe(tokens // 32)
+    own = _sp_rows(hidden, stripe)
+    query_latent = _dot(own, weights.query_down_projection)
+    query_latent = (
+        query_latent
+        * jax.lax.rsqrt(
+            jnp.mean(query_latent * query_latent, axis=1, keepdims=True) + epsilon
+        )
+        * weights.query_normalization
+    ).astype(jnp.bfloat16)
+    compressed = _dot(own, weights.key_value_down_projection).astype(jnp.bfloat16)
+    kv_latent = compressed[:, :512].astype(jnp.float32)
+    kv_latent = (
+        kv_latent
+        * jax.lax.rsqrt(
+            jnp.mean(kv_latent * kv_latent, axis=1, keepdims=True) + epsilon
+        )
+        * weights.key_value_normalization
+    ).astype(jnp.bfloat16)
+    shared = [query_latent, kv_latent, compressed[:, 512:576]]
+    if index_key is not None:
+        from sglang_tpu.k3_programs.kimi_k3.kernels import dsa_decode
+
+        projection, norm = index_key
+        raw = (
+            jnp.dot(own, projection, preferred_element_type=jnp.float32)
+            .astype(jnp.bfloat16)
+            .astype(jnp.float32)
+        )
+        norm = norm.astype(jnp.float32)
+        shared.append(
+            dsa_decode.layer_norm(raw, norm[0:1], norm[1:2], 1e-5).astype(jnp.bfloat16)
+        )
+    shared = _sp_window(jnp.concatenate(shared, axis=1), stripe)
+    query_latent, latent = shared[:, :1536], shared[:, 1536:]
+    query = (_dot(query_latent, weights.query_up_projection) * query_scale).astype(
+        jnp.bfloat16
+    )
+    query = query.reshape(tokens, _HEADS, 256)
+    expanded = _dot(latent[:, :512], weights.key_value_up_projection).astype(
+        jnp.bfloat16
+    )
+    expanded = expanded.reshape(tokens, _HEADS, 256)
+    new_key = jnp.concatenate(
+        (
+            expanded[:, :, :128],
+            jnp.broadcast_to(latent[:, None, 512:576], (tokens, _HEADS, 64)),
+            jnp.zeros((tokens, _HEADS, 64), jnp.bfloat16),
+        ),
+        axis=2,
+    )
+    new_value = expanded[:, :, 128:]
+    output_gate = _dot(hidden, weights.output_gate_projection).astype(jnp.bfloat16)
+    return query, new_key, new_value, output_gate, latent
+
+
 # ---------------------------------------------------------------------------
 # Residual mixture (dense form, used by the logits; the kernel streams it)
 # ---------------------------------------------------------------------------
@@ -3487,6 +3598,127 @@ def make_mixture_norm_sp(mesh, *, seq_len, eps=1e-5):
 # The window streams through VMEM in tiles; the KDA state carries across them.
 
 
+def _staged_tile_attention(
+    first_row,
+    row_end,
+    projected,
+    raw_gate,
+    conv_w_vmem,
+    alog_vmem,
+    dt_vmem,
+    norm_vmem,
+    conv_hist_vmem,
+    rec_state_vmem,
+    out_buf,
+    proj_vmem,
+    conv_vmem,
+    filtered_vmem,
+    *,
+    decay_lower_bound,
+    epsilon,
+):
+    """``kda_prefill_tiled_body``'s attention for one tile (rows from
+    ``first_row``, real below ``row_end``) with its large values staged in
+    VMEM (KernelConfig.prefill_kda_tile_staging): the projections and gates
+    in ``proj_vmem``, the conv window in ``conv_vmem`` (window row r at row
+    5 + r, FP32), the conv one 128-channel group at a time into
+    ``filtered_vmem``, then the delta rule chunk by chunk on inputs read
+    from there, its output stored head by head. Each element sees the same
+    operations in the same order as in the unstaged tile; only the partial
+    tile's history carry reshapes the projections. Writes the gated output
+    to ``out_buf`` [tile, 384]."""
+    tile = projected.shape[0]
+    head_count, channels, chunk = _HEADS, _CHANNELS, _KDA_CHUNK
+    width = head_count * channels
+
+    def real(rows, start=0):  # which of the tile's rows start.. are real
+        return jnp.arange(rows, dtype=jnp.int32) + (first_row + start) < row_end
+
+    proj_vmem[:, pl.ds(0, projected.shape[1])] = projected
+    proj_vmem[:, pl.ds(1664, width)] = raw_gate.reshape(tile, width)
+    conv_vmem[pl.ds(5, 3), :] = (
+        conv_hist_vmem[...].reshape(3, 3 * width).astype(jnp.float32)
+    )
+    conv_vmem[pl.ds(8, tile), :] = projected[:, : 3 * width].astype(jnp.float32)
+
+    # The history starts at the end of the real prefix (as in the batched form).
+    real_count = jnp.clip(row_end - first_row, 0, tile)
+
+    @pl.when(real_count == tile)
+    def carry_full_tile():
+        last = proj_vmem[pl.ds(tile - 16, 16), pl.ds(0, 3 * width)]
+        conv_hist_vmem[...] = last.reshape(16, 3, head_count, channels)[13:]
+
+    @pl.when((real_count > 0) & (real_count < tile))
+    def carry_partial_tile():
+        qkv = proj_vmem[:, pl.ds(0, 3 * width)].reshape(tile, 3, head_count, channels)
+        window = jnp.concatenate((conv_hist_vmem[...], qkv), axis=0)
+        rows = jnp.arange(tile + 3, dtype=jnp.int32)
+        picked = []
+        for i in range(3):
+            picked.append(jnp.sum(_row_where(rows == real_count + i, window), axis=0))
+        conv_hist_vmem[...] = jnp.stack(picked)
+
+    # ---- 4-tap causal conv, one (q/k/v, head) group of 128 channels at a time ----
+    for g in range(3 * head_count):
+        lanes = pl.ds(g * channels, channels)
+        convolved = jnp.zeros((tile, channels), jnp.float32)
+        for tap in range(4):
+            convolved = (
+                convolved
+                + conv_vmem[pl.ds(5 + tap, tile), lanes]
+                * conv_w_vmem[tap, g // head_count, pl.ds(g % head_count, 1), :]
+            )
+        filtered = jax.nn.silu(convolved).astype(jnp.bfloat16)
+        filtered_vmem[:, lanes] = _row_where(real(tile), filtered)
+
+    # ---- the delta rule over the tile's 64-token chunks (heads batched) ----
+    for c in range(tile // chunk):
+        rows = pl.ds(c * chunk, chunk)
+        real_rows = real(chunk, c * chunk)
+        queries, keys, values, decays = [], [], [], []
+        for h in range(head_count):
+            query = filtered_vmem[rows, pl.ds(h * channels, channels)]
+            key = filtered_vmem[rows, pl.ds(width + h * channels, channels)]
+            value = filtered_vmem[rows, pl.ds(2 * width + h * channels, channels)]
+            query, key = kda_normalize_query_key(
+                query.astype(jnp.float32), key.astype(jnp.float32), channels
+            )
+            gate = proj_vmem[rows, pl.ds(1664 + h * channels, channels)]
+            decays.append(
+                kda_decay(
+                    decay_lower_bound,
+                    jnp.exp(alog_vmem[pl.ds(h, 1), :]),
+                    _row_where(real_rows, gate, -1e30),
+                    dt_vmem[pl.ds(h, 1), :],
+                )
+            )
+            queries.append(query)
+            keys.append(key)
+            values.append(value.astype(jnp.float32))
+        rate = proj_vmem[rows, pl.ds(4 * width, 128)][:, :head_count]
+        rate = _row_where(real_rows, rate, -1e30)
+        out, new_state = kda_chunk(
+            jnp.stack(queries),
+            jnp.stack(keys),
+            jnp.stack(values),
+            jnp.stack(decays),
+            jax.nn.sigmoid(rate.astype(jnp.float32)).transpose(1, 0),
+            rec_state_vmem[...],
+        )
+        rec_state_vmem[...] = new_state
+        for h in range(head_count):
+            lanes = pl.ds(h * channels, channels)
+            attended = out[h].astype(jnp.bfloat16).astype(jnp.float32)
+            attended *= jax.lax.rsqrt(
+                jnp.mean(attended * attended, axis=-1, keepdims=True) + epsilon
+            )
+            output_gate = proj_vmem[rows, pl.ds(3 * width + h * channels, channels)]
+            out_buf[rows, lanes] = (attended * norm_vmem[pl.ds(0, 1), :]).astype(
+                jnp.bfloat16
+            ) * jax.nn.sigmoid(output_gate.astype(jnp.float32)).astype(jnp.bfloat16)
+
+
 def kda_prefill_tiled_body(
     length_ref,  # [1] INT32 scalar prefetch
     hidden_ref,  # [T, hidden] BF16 HBM
@@ -3517,6 +3749,9 @@ def kda_prefill_tiled_body(
     hidden_sems,
     out_sems,
     weight_sems,
+    proj_vmem=None,  # KernelConfig.prefill_kda_tile_staging: (tile, 2048) BF16,
+    conv_vmem=None,  # (tile + 8, 1152) FP32 and (tile, 1152) BF16
+    filtered_vmem=None,
     *,
     tile,
     decay_lower_bound,
@@ -3741,80 +3976,101 @@ def kda_prefill_tiled_body(
         projected = _dot(hidden_tile, proj_w_vmem[...]).astype(
             jnp.bfloat16
         )  # [tile, 1664]
-        qkv = projected[:, : 3 * width].reshape(tile, 3, head_count, channels)
-        output_gate = projected[:, 3 * width : 4 * width].reshape(
-            tile, head_count, channels
-        )
-        update_rate = projected[:, 4 * width : 4 * width + head_count]  # [tile, 3]
-        real_rows = jnp.arange(tile, dtype=jnp.int32) + t * tile < row_end
-        raw_gate = _row_where(real_rows, raw_gate, -1e30)
-        update_rate = _row_where(real_rows, update_rate, -1e30)
-
-        # ---- 4-tap causal conv (carrying the 3-token history) ----
-        window = jnp.concatenate(
-            (conv_hist_vmem[...], qkv), axis=0
-        )  # [tile+3, 3,3,128]
-        convolved = jnp.zeros((tile, 3, head_count, channels), jnp.float32)
-        for tap in range(4):
-            convolved = (
-                convolved
-                + window[tap : tap + tile].astype(jnp.float32) * conv_filter[tap]
+        if proj_vmem is not None:
+            _staged_tile_attention(
+                t * tile,
+                row_end,
+                projected,
+                raw_gate,
+                conv_w_vmem,
+                alog_vmem,
+                dt_vmem,
+                norm_vmem,
+                conv_hist_vmem,
+                rec_state_vmem,
+                out_bufs.at[buf],
+                proj_vmem,
+                conv_vmem,
+                filtered_vmem,
+                decay_lower_bound=decay_lower_bound,
+                epsilon=epsilon,
             )
-        filtered = jax.nn.silu(convolved).astype(jnp.bfloat16)
-        filtered = _row_where(real_rows, filtered)
-        # The history starts at the end of the real prefix. Mosaic does not
-        # lower dynamic_slice on a value, so only the one partial tile uses a
-        # masked reduction; full tiles use a static slice.
-        real_count = jnp.clip(row_end - t * tile, 0, tile)
+            attended = out_bufs.at[buf][...]
+        else:
+            qkv = projected[:, : 3 * width].reshape(tile, 3, head_count, channels)
+            output_gate = projected[:, 3 * width : 4 * width].reshape(
+                tile, head_count, channels
+            )
+            update_rate = projected[:, 4 * width : 4 * width + head_count]  # [tile, 3]
+            real_rows = jnp.arange(tile, dtype=jnp.int32) + t * tile < row_end
+            raw_gate = _row_where(real_rows, raw_gate, -1e30)
+            update_rate = _row_where(real_rows, update_rate, -1e30)
 
-        @pl.when(real_count == tile)
-        def carry_full_tile():
-            conv_hist_vmem[...] = window[tile : tile + 3]
-
-        @pl.when((real_count > 0) & (real_count < tile))
-        def carry_partial_tile():
-            rows = jnp.arange(tile + 3, dtype=jnp.int32)
-            picked = []
-            for i in range(3):
-                picked.append(
-                    jnp.sum(_row_where(rows == real_count + i, window), axis=0)
+            # ---- 4-tap causal conv (carrying the 3-token history) ----
+            window = jnp.concatenate(
+                (conv_hist_vmem[...], qkv), axis=0
+            )  # [tile+3, 3,3,128]
+            convolved = jnp.zeros((tile, 3, head_count, channels), jnp.float32)
+            for tap in range(4):
+                convolved = (
+                    convolved
+                    + window[tap : tap + tile].astype(jnp.float32) * conv_filter[tap]
                 )
-            conv_hist_vmem[...] = jnp.stack(picked)
+            filtered = jax.nn.silu(convolved).astype(jnp.bfloat16)
+            filtered = _row_where(real_rows, filtered)
+            # The history starts at the end of the real prefix. Mosaic does not
+            # lower dynamic_slice on a value, so only the one partial tile uses a
+            # masked reduction; full tiles use a static slice.
+            real_count = jnp.clip(row_end - t * tile, 0, tile)
 
-        query = filtered[:, 0].astype(jnp.float32)
-        key = filtered[:, 1].astype(jnp.float32)
-        value = filtered[:, 2].astype(jnp.float32)
-        query, key = kda_normalize_query_key(query, key, channels)
-        decay = kda_decay(
-            decay_lower_bound, a_log[None], raw_gate, dt_bias[None]
-        )  # [tile, 3, 128] FP32
-        beta = jax.nn.sigmoid(update_rate.astype(jnp.float32))  # [tile, 3] FP32
+            @pl.when(real_count == tile)
+            def carry_full_tile():
+                conv_hist_vmem[...] = window[tile : tile + 3]
 
-        # ---- chunked delta rule over this tile's 64-token chunks ----
-        outputs = []
-        for c in range(tile // _KDA_CHUNK):
-            s0, s1 = c * _KDA_CHUNK, (c + 1) * _KDA_CHUNK
-            chunk_out, new_state = kda_chunk(
-                query[s0:s1].transpose(1, 0, 2),
-                key[s0:s1].transpose(1, 0, 2),
-                value[s0:s1].transpose(1, 0, 2),
-                decay[s0:s1].transpose(1, 0, 2),
-                beta[s0:s1].transpose(1, 0),
-                rec_state_vmem[...],
+            @pl.when((real_count > 0) & (real_count < tile))
+            def carry_partial_tile():
+                rows = jnp.arange(tile + 3, dtype=jnp.int32)
+                picked = []
+                for i in range(3):
+                    picked.append(
+                        jnp.sum(_row_where(rows == real_count + i, window), axis=0)
+                    )
+                conv_hist_vmem[...] = jnp.stack(picked)
+
+            query = filtered[:, 0].astype(jnp.float32)
+            key = filtered[:, 1].astype(jnp.float32)
+            value = filtered[:, 2].astype(jnp.float32)
+            query, key = kda_normalize_query_key(query, key, channels)
+            decay = kda_decay(
+                decay_lower_bound, a_log[None], raw_gate, dt_bias[None]
+            )  # [tile, 3, 128] FP32
+            beta = jax.nn.sigmoid(update_rate.astype(jnp.float32))  # [tile, 3] FP32
+
+            # ---- chunked delta rule over this tile's 64-token chunks ----
+            outputs = []
+            for c in range(tile // _KDA_CHUNK):
+                s0, s1 = c * _KDA_CHUNK, (c + 1) * _KDA_CHUNK
+                chunk_out, new_state = kda_chunk(
+                    query[s0:s1].transpose(1, 0, 2),
+                    key[s0:s1].transpose(1, 0, 2),
+                    value[s0:s1].transpose(1, 0, 2),
+                    decay[s0:s1].transpose(1, 0, 2),
+                    beta[s0:s1].transpose(1, 0),
+                    rec_state_vmem[...],
+                )
+                rec_state_vmem[...] = new_state
+                outputs.append(chunk_out.transpose(1, 0, 2))  # [64, 3, 128]
+
+            attended = jnp.concatenate(outputs, axis=0)  # [tile, 3, 128] FP32
+            attended = attended.astype(jnp.bfloat16).astype(jnp.float32)
+            attended *= jax.lax.rsqrt(
+                jnp.mean(attended * attended, axis=-1, keepdims=True) + epsilon
             )
-            rec_state_vmem[...] = new_state
-            outputs.append(chunk_out.transpose(1, 0, 2))  # [64, 3, 128]
-
-        attended = jnp.concatenate(outputs, axis=0)  # [tile, 3, 128] FP32
-        attended = attended.astype(jnp.bfloat16).astype(jnp.float32)
-        attended *= jax.lax.rsqrt(
-            jnp.mean(attended * attended, axis=-1, keepdims=True) + epsilon
-        )
-        attended = (attended * norm).astype(jnp.bfloat16) * jax.nn.sigmoid(
-            output_gate.astype(jnp.float32)
-        ).astype(jnp.bfloat16)
-        attended = attended.reshape(tile, width)
-        out_bufs.at[buf][...] = attended
+            attended = (attended * norm).astype(jnp.bfloat16) * jax.nn.sigmoid(
+                output_gate.astype(jnp.float32)
+            ).astype(jnp.bfloat16)
+            attended = attended.reshape(tile, width)
+            out_bufs.at[buf][...] = attended
         if projection is not None:
             columns = weight_vmem.shape[1] // 4
             for c in range(4):  # in column quarters: bounded temporaries
@@ -3852,7 +4108,7 @@ def kda_prefill_tiled_body(
             if block_tiles > 1:
                 store_tile(t - 1, 1 - buf).wait()
 
-    pl.loop(first_tile, end_tile)(tile_body)
+    pl.loop(first_tile, end_tile)(_scoped("kda_tile")(tile_body))
     if finish_unused is not None:
         when(last)(finish_unused)
         return  # each sequence's state was stored after its last tile
@@ -3906,6 +4162,14 @@ def kda_prefill_tiled_scratch_shapes(
         pltpu.SemaphoreType.DMA((2,)),
         pltpu.SemaphoreType.DMA((2,)),
         pltpu.SemaphoreType.DMA((16,)),
+    ) + (
+        (
+            pltpu.VMEM((tile, 2048), jnp.bfloat16),
+            pltpu.VMEM((tile + 8, 3 * width), jnp.float32),
+            pltpu.VMEM((tile, 3 * width), jnp.bfloat16),
+        )
+        if _config().prefill_kda_tile_staging
+        else ()
     )
 
 
@@ -4297,20 +4561,32 @@ def _key_loop(
         )
 
     slots = k_buf.shape[0]
+    # Tiles in flight ahead of the one being folded (KernelConfig.
+    # mla_flash_prefetch): a small tile's fold is shorter than a DMA's latency.
+    ahead = slots - 1
 
     def prime():
-        for copy in copies(lo, lo % slots):
-            copy.start()
+        if ahead == 1:
+            for copy in copies(lo, lo % slots):
+                copy.start()
+            return
+        for i in range(ahead):
+
+            @pl.when(lo + i < hi)
+            def start(i=i):
+                for copy in copies(lo + i, (lo + i) % slots):
+                    copy.start()
 
     def block(key_block):
-        """Wait for this block's key/value tile and prefetch the next."""
+        """Wait for this block's key/value tile and prefetch ``ahead`` on."""
         slot = key_block % slots
         for copy in copies(key_block, slot):
             copy.wait()
 
-        @pl.when(key_block + 1 < hi)
+        @pl.when(key_block + ahead < hi)
         def prefetch():
-            for copy in copies(key_block + 1, (key_block + 1) % slots):
+            # The slot of the block folded last step, its tile already read.
+            for copy in copies(key_block + ahead, (key_block + ahead) % slots):
                 copy.start()
 
         k, v = k_buf[slot], v_buf[slot]
@@ -4839,6 +5115,7 @@ def mla_flash_prefill_packed(
         raise ValueError(f"segments must be [{fields} * count]")
     length = jnp.asarray(length, jnp.int32).reshape((1,))
     q_tile, k_tile = _tiles(tokens, tokens, tile)
+    slots = 1 + _config().mla_flash_prefetch
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     scalars = (length, segments.astype(jnp.int32))
     operands = (
@@ -4877,9 +5154,9 @@ def mla_flash_prefill_packed(
             in_specs=in_specs,
             out_specs=pl.BlockSpec((1, q_tile, 128), lambda h, i, *_: (h, i, 0)),
             scratch_shapes=(
-                pltpu.VMEM((2, k_tile, 256), jnp.bfloat16),
-                pltpu.VMEM((2, 128, k_tile), jnp.bfloat16),
-                pltpu.SemaphoreType.DMA((2, 2)),
+                pltpu.VMEM((slots, k_tile, 256), jnp.bfloat16),
+                pltpu.VMEM((slots, 128, k_tile), jnp.bfloat16),
+                pltpu.SemaphoreType.DMA((2, slots)),
             ),
         ),
         compiler_params=pltpu.CompilerParams(
@@ -4895,6 +5172,8 @@ def _tiles(tokens, capacity, tile):
     tiles; ``KernelConfig.mla_flash_qtile`` / ``mla_flash_ktile`` override."""
     q_tile = _config().mla_flash_qtile
     k_tile = _config().mla_flash_ktile
+    if _config().mla_flash_whole_window and tokens < q_tile:
+        q_tile = tokens  # one query tile, so the prefix streams once a head
     q_tile = q_tile if tokens % q_tile == 0 else tile
     k_tile = (
         k_tile if capacity % k_tile == 0 else (512 if capacity % 512 == 0 else tile)
@@ -5282,14 +5561,28 @@ def make_mla_attention_layer_sp_ring(
             and _config().prefill_sparse
             and "index_query_projection" in local_weights
         )
-        query, new_key, new_value, output_gate, latent, query_latent = mla_projections(
-            full_hidden,
-            projections,
-            return_latent=True,
-            query_scale=1.0 if sparse else SCALE_LOG2,
-            return_query_latent=True,
-        )
-        if "index_key_projection" in local_weights:
+        sharded = _config().prefill_mla_local_projections and not sparse
+        if sharded:
+            index_key = local_weights.get("index_key_projection")
+            query, new_key, new_value, output_gate, latent = mla_projections_sharded(
+                full_hidden,
+                projections,
+                index_key=None
+                if index_key is None
+                else (index_key, local_weights["index_key_norm"]),
+                query_scale=SCALE_LOG2,
+            )
+        else:
+            query, new_key, new_value, output_gate, latent, query_latent = (
+                mla_projections(
+                    full_hidden,
+                    projections,
+                    return_latent=True,
+                    query_scale=1.0 if sparse else SCALE_LOG2,
+                    return_query_latent=True,
+                )
+            )
+        if "index_key_projection" in local_weights and not sharded:
             # Kimi-K3.1: the window tokens' normed DSA index keys (as the
             # decode computes them) ride in lanes 576:704 of the latents.
             from sglang_tpu.k3_programs.kimi_k3.kernels import dsa_decode
@@ -5452,46 +5745,11 @@ def ring_reduce_scatter_fp32(
         or partials.dtype not in (jnp.float32, jnp.bfloat16)
     ):
         raise ValueError("FP32 ring needs [32,T,D] BF16 or FP32 partials")
-    tokens, width = partials.shape[1:]
-    if tokens % 32 or tokens // 32 > 256:
-        raise ValueError("FP32 ring needs at most 256 local rows")
-    rows = tokens // 32
-    regions = _regions(rows, width)
-    streams, buffers = len(regions), 2
-    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
 
     def local(part):
-        scratch = (
-            pltpu.SemaphoreType.DMA((streams,)),
-            pltpu.SemaphoreType.DMA((streams,)),
-            pltpu.SemaphoreType.DMA((buffers, streams)),
-            pltpu.SemaphoreType.REGULAR((streams,)),
-            pltpu.SemaphoreType.DMA,
-            pltpu.VMEM((rows, width), partials.dtype),  # local rows, as given
-            pltpu.VMEM((rows, width), dtype),
-            pltpu.VMEM((buffers, rows, width), dtype),
+        return _ring_reduce_scatter_local(
+            part[0], tables, collective_id=collective_id, dtype=dtype
         )
-        call = pl.pallas_call(
-            functools.partial(
-                _reduce_scatter_kernel,
-                streams=regions,
-                buffers=buffers,
-            ),
-            out_shape=jax.ShapeDtypeStruct((rows, width), dtype),
-            grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=1,
-                grid=(1, 32),
-                in_specs=(hbm,),
-                out_specs=hbm,
-                scratch_shapes=scratch,
-            ),
-            compiler_params=pltpu.CompilerParams(
-                collective_id=collective_id,
-                vmem_limit_bytes=4 * rows * width * 4 + 8 * 1024**2,
-            ),
-            name="kimi_prefill_fp32_ring_rs",
-        )
-        return call(jnp.asarray(tables, jnp.int32), part[0])
 
     return jax.shard_map(
         local,
@@ -5500,6 +5758,49 @@ def ring_reduce_scatter_fp32(
         out_specs=P("k3_sp", None),
         check_vma=False,
     )(partials)
+
+
+def _ring_reduce_scatter_local(part, tables, *, collective_id, dtype):
+    """``ring_reduce_scatter_fp32`` on one rank, inside a ``k3_sp``
+    shard_map: its [T, D] partials to the sums of its T/32 rows."""
+    tokens, width = part.shape
+    if tokens % 32 or tokens // 32 > 256:
+        raise ValueError("FP32 ring needs at most 256 local rows")
+    rows = tokens // 32
+    regions = _regions(rows, width)
+    streams, buffers = len(regions), 2
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    scratch = (
+        pltpu.SemaphoreType.DMA((streams,)),
+        pltpu.SemaphoreType.DMA((streams,)),
+        pltpu.SemaphoreType.DMA((buffers, streams)),
+        pltpu.SemaphoreType.REGULAR((streams,)),
+        pltpu.SemaphoreType.DMA,
+        pltpu.VMEM((rows, width), part.dtype),  # local rows, as given
+        pltpu.VMEM((rows, width), dtype),
+        pltpu.VMEM((buffers, rows, width), dtype),
+    )
+    call = pl.pallas_call(
+        functools.partial(
+            _reduce_scatter_kernel,
+            streams=regions,
+            buffers=buffers,
+        ),
+        out_shape=jax.ShapeDtypeStruct((rows, width), dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(1, 32),
+            in_specs=(hbm,),
+            out_specs=hbm,
+            scratch_shapes=scratch,
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=collective_id,
+            vmem_limit_bytes=4 * rows * width * 4 + 8 * 1024**2,
+        ),
+        name="kimi_prefill_fp32_ring_rs",
+    )
+    return call(jnp.asarray(tables, jnp.int32), part)
 
 
 # ============================================================================
@@ -5647,8 +5948,11 @@ def routed_experts(
     )
 
 
-def _moe_latent_all_gather(latent, tables):
-    """Gather BF16 SP latents in mesh-rank order using the TP32 ring.
+def _moe_latent_all_gather(
+    latent, tables, *, collective_id=41, name="kimi_prefill_moe_latent_ag"
+):
+    """Gather BF16 SP latents in mesh-rank order using the TP32 ring
+    (``jax.lax.all_gather(tiled=True)``'s order).
 
     The gather's owners are mesh ranks, independent of the routed-output
     ring's token ownership permutation.
@@ -5675,10 +5979,10 @@ def _moe_latent_all_gather(latent, tables):
             ),
         ),
         compiler_params=pltpu.CompilerParams(
-            collective_id=41,
+            collective_id=collective_id,
             vmem_limit_bytes=3 * rows * width * 2 + 8 * 1024**2,
         ),
-        name="kimi_prefill_moe_latent_ag",
+        name=name,
     )(jnp.asarray(tables, jnp.int32), latent)
 
 
@@ -6324,6 +6628,7 @@ def _kda_layer_body(
     pl.when(step == 0)(lambda: _ring_enter(tables_ref, jax.lax.axis_index("k3_sp")))
 
     @pl.when(step < blocks)  # only block 0's mixture delays the first ring
+    @_scoped("kda_normalize")
     def normalize():
         rows = pl.ds(step * stripe, stripe)
         mixture_norm_tiled_body(
@@ -6340,6 +6645,7 @@ def _kda_layer_body(
         )
 
     @pl.when(phase < blocks)
+    @_scoped("kda_gather")
     def gather():
         _half_gather_step(
             tables_ref,
@@ -6351,6 +6657,7 @@ def _kda_layer_body(
         )
 
     @pl.when(phase >= 2)
+    @_scoped("kda_reduce")
     def reduce():
         _half_reduce_step(
             tables_ref,
@@ -6613,6 +6920,10 @@ def make_dense_ffn_sp(mesh, *, seq_len):
         raise ValueError("dense FFN SP requires flat TP32 and T divisible by 32")
     axis_name = mesh.axis_names[0]
     local_tokens = seq_len // 32
+    tables = _sp_ring_tables(mesh) if _config().prefill_dense_ring else None
+    gather_tables = (
+        _sp_ring_tables(mesh) if _config().prefill_dense_ring_gather else None
+    )
 
     def local(hidden, prefix, gate_up, down, length):
         x = hidden[0]
@@ -6626,7 +6937,14 @@ def make_dense_ffn_sp(mesh, *, seq_len):
         # weights are TP32 over the intermediate dimension, so every rank
         # applies its shard to every rank's rows (gathered in rank order) and
         # the partial outputs are reduce-scattered back to their owners.
-        x = jax.lax.all_gather(x, axis_name, tiled=True)
+        if gather_tables is not None:
+            # The TP32 ring's all-gather, then the plain matmul (the serving
+            # flags would fold an XLA all-gather into a collective-matmul loop).
+            x = _moe_latent_all_gather(
+                x, gather_tables, collective_id=47, name="kimi_prefill_dense_ag"
+            )
+        else:
+            x = jax.lax.all_gather(x, axis_name, tiled=True)
         gu = jax.lax.dot_general(
             x,
             gate_up[0],
@@ -6642,12 +6960,18 @@ def make_dense_ffn_sp(mesh, *, seq_len):
             (((1,), (0,)), ((), ())),
             preferred_element_type=jnp.float32,
         )
-        reduced = jax.lax.psum_scatter(
-            partial,
-            axis_name,
-            scatter_dimension=0,
-            tiled=True,
-        ).astype(jnp.bfloat16)
+        if tables is not None:
+            reduced = _ring_reduce_scatter_local(
+                partial, tables, collective_id=46, dtype=jnp.float32
+            )
+        else:
+            reduced = jax.lax.psum_scatter(
+                partial,
+                axis_name,
+                scatter_dimension=0,
+                tiled=True,
+            )
+        reduced = reduced.astype(jnp.bfloat16)
         rank = jax.lax.axis_index(axis_name)
         valid = (
             sp_token_index(rank, jnp.arange(local_tokens), window_stripe(local_tokens))
@@ -7242,6 +7566,7 @@ def make_embedding_sp(mesh, *, seq_len, vocab_per_rank=5120):
         raise ValueError("embedding SP requires flat TP32 and T divisible by 32")
     axis_name = mesh.axis_names[0]
     local_tokens = seq_len // 32
+    tables = _sp_ring_tables(mesh) if _config().prefill_embedding_ring else None
 
     def local(tokens, embedding, length):
         rank = jax.lax.axis_index(axis_name)
@@ -7253,10 +7578,17 @@ def make_embedding_sp(mesh, *, seq_len, vocab_per_rank=5120):
             raise ValueError("embedding table has wrong per-rank shape")
         partial = jnp.where(
             matched[:, None], table[jnp.clip(local_ids, 0, vocab_per_rank - 1)], 0
-        ).astype(jnp.float32)
-        hidden = jax.lax.psum_scatter(
-            partial, axis_name, scatter_dimension=0, tiled=True
-        ).astype(jnp.bfloat16)
+        )
+        if tables is not None:
+            # One rank holds each token's row and the others add zeros, so
+            # every order and either precision gives the row's own bits.
+            hidden = _ring_reduce_scatter_local(
+                partial, tables, collective_id=45, dtype=jnp.bfloat16
+            )
+        else:
+            hidden = jax.lax.psum_scatter(
+                partial.astype(jnp.float32), axis_name, scatter_dimension=0, tiled=True
+            ).astype(jnp.bfloat16)
         valid = (
             sp_token_index(rank, jnp.arange(local_tokens), window_stripe(local_tokens))
             < length[0]

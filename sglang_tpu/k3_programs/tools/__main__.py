@@ -17,6 +17,14 @@ Commands (Kimi-K3; see each module's docstring):
     check greedy --output FILE  prompts replayed on the decoder, then greedy tokens
     check masked                grammar-masked (structured outputs) vs unmasked decode
     check moe                   the fused EP8 prefill MoE against the unfused EP8 path
+    check embed                 the prefill embedding and the TP32 ring against
+                                psum_scatter
+    check mlaproj               the MLA shared projections on each rank's rows
+                                against every row
+    check kda --variant F=V     the fused KDA layer, installed config vs variant,
+                                bit for bit
+    check dense --variant F=V   the layer-0 dense FFN, installed config vs
+                                variant, bit for bit
     profile decode|prefill ...  the bench's cases with an xprof trace (--trace) and,
                                 with --llo DIR, the compiled LLO of every op (fresh
                                 compile caches, so nothing is skipped)
