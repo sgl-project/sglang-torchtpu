@@ -905,16 +905,7 @@ class MuseMegakernel(torch.nn.Module):
             # aliasing + packed xfull when needed to keep the 10-slot ring (24 rows at
             # q >= 5 and 32 rows).
             plans = [
-                (
-                    cfg,
-                    dev_int(
-                        tpu_envs.SGLANG_TPU_MUSE_MK_DEV_SCRATCH_BUDGET_MIB,
-                        _SCRATCH_VMEM_BUDGET // 2**20,
-                    )
-                    * 2**20,
-                    ((3, 11),),
-                    False,
-                ),
+                (cfg, _SCRATCH_VMEM_BUDGET, ((3, 11),), False),
                 (
                     msgspec.structs.replace(
                         cfg,
@@ -923,7 +914,11 @@ class MuseMegakernel(torch.nn.Module):
                         xfull_packed=True,
                         vmem_limit_bytes=_OPT_ALIASED_VMEM_LIMIT,
                     ),
-                    _OPT_BASE_VMEM_BUDGET,
+                    dev_int(
+                        tpu_envs.SGLANG_TPU_MUSE_MK_DEV_OPT_BASE_BUDGET_MIB,
+                        _OPT_BASE_VMEM_BUDGET // 2**20,
+                    )
+                    * 2**20,
                     _DEPTH_RING_PREFERENCE,
                     False,
                 ),
