@@ -3598,6 +3598,127 @@ def make_mixture_norm_sp(mesh, *, seq_len, eps=1e-5):
 # The window streams through VMEM in tiles; the KDA state carries across them.
 
 
+def _staged_tile_attention(
+    first_row,
+    row_end,
+    projected,
+    raw_gate,
+    conv_w_vmem,
+    alog_vmem,
+    dt_vmem,
+    norm_vmem,
+    conv_hist_vmem,
+    rec_state_vmem,
+    out_buf,
+    proj_vmem,
+    conv_vmem,
+    filtered_vmem,
+    *,
+    decay_lower_bound,
+    epsilon,
+):
+    """``kda_prefill_tiled_body``'s attention for one tile (rows from
+    ``first_row``, real below ``row_end``) with its large values staged in
+    VMEM (KernelConfig.prefill_kda_tile_staging): the projections and gates
+    in ``proj_vmem``, the conv window in ``conv_vmem`` (window row r at row
+    5 + r, FP32), the conv one 128-channel group at a time into
+    ``filtered_vmem``, then the delta rule chunk by chunk on inputs read
+    from there, its output stored head by head. Each element sees the same
+    operations in the same order as in the unstaged tile; only the partial
+    tile's history carry reshapes the projections. Writes the gated output
+    to ``out_buf`` [tile, 384]."""
+    tile = projected.shape[0]
+    head_count, channels, chunk = _HEADS, _CHANNELS, _KDA_CHUNK
+    width = head_count * channels
+
+    def real(rows, start=0):  # which of the tile's rows start.. are real
+        return jnp.arange(rows, dtype=jnp.int32) + (first_row + start) < row_end
+
+    proj_vmem[:, pl.ds(0, projected.shape[1])] = projected
+    proj_vmem[:, pl.ds(1664, width)] = raw_gate.reshape(tile, width)
+    conv_vmem[pl.ds(5, 3), :] = (
+        conv_hist_vmem[...].reshape(3, 3 * width).astype(jnp.float32)
+    )
+    conv_vmem[pl.ds(8, tile), :] = projected[:, : 3 * width].astype(jnp.float32)
+
+    # The history starts at the end of the real prefix (as in the batched form).
+    real_count = jnp.clip(row_end - first_row, 0, tile)
+
+    @pl.when(real_count == tile)
+    def carry_full_tile():
+        last = proj_vmem[pl.ds(tile - 16, 16), pl.ds(0, 3 * width)]
+        conv_hist_vmem[...] = last.reshape(16, 3, head_count, channels)[13:]
+
+    @pl.when((real_count > 0) & (real_count < tile))
+    def carry_partial_tile():
+        qkv = proj_vmem[:, pl.ds(0, 3 * width)].reshape(tile, 3, head_count, channels)
+        window = jnp.concatenate((conv_hist_vmem[...], qkv), axis=0)
+        rows = jnp.arange(tile + 3, dtype=jnp.int32)
+        picked = []
+        for i in range(3):
+            picked.append(jnp.sum(_row_where(rows == real_count + i, window), axis=0))
+        conv_hist_vmem[...] = jnp.stack(picked)
+
+    # ---- 4-tap causal conv, one (q/k/v, head) group of 128 channels at a time ----
+    for g in range(3 * head_count):
+        lanes = pl.ds(g * channels, channels)
+        convolved = jnp.zeros((tile, channels), jnp.float32)
+        for tap in range(4):
+            convolved = (
+                convolved
+                + conv_vmem[pl.ds(5 + tap, tile), lanes]
+                * conv_w_vmem[tap, g // head_count, pl.ds(g % head_count, 1), :]
+            )
+        filtered = jax.nn.silu(convolved).astype(jnp.bfloat16)
+        filtered_vmem[:, lanes] = _row_where(real(tile), filtered)
+
+    # ---- the delta rule over the tile's 64-token chunks (heads batched) ----
+    for c in range(tile // chunk):
+        rows = pl.ds(c * chunk, chunk)
+        real_rows = real(chunk, c * chunk)
+        queries, keys, values, decays = [], [], [], []
+        for h in range(head_count):
+            query = filtered_vmem[rows, pl.ds(h * channels, channels)]
+            key = filtered_vmem[rows, pl.ds(width + h * channels, channels)]
+            value = filtered_vmem[rows, pl.ds(2 * width + h * channels, channels)]
+            query, key = kda_normalize_query_key(
+                query.astype(jnp.float32), key.astype(jnp.float32), channels
+            )
+            gate = proj_vmem[rows, pl.ds(1664 + h * channels, channels)]
+            decays.append(
+                kda_decay(
+                    decay_lower_bound,
+                    jnp.exp(alog_vmem[pl.ds(h, 1), :]),
+                    _row_where(real_rows, gate, -1e30),
+                    dt_vmem[pl.ds(h, 1), :],
+                )
+            )
+            queries.append(query)
+            keys.append(key)
+            values.append(value.astype(jnp.float32))
+        rate = proj_vmem[rows, pl.ds(4 * width, 128)][:, :head_count]
+        rate = _row_where(real_rows, rate, -1e30)
+        out, new_state = kda_chunk(
+            jnp.stack(queries),
+            jnp.stack(keys),
+            jnp.stack(values),
+            jnp.stack(decays),
+            jax.nn.sigmoid(rate.astype(jnp.float32)).transpose(1, 0),
+            rec_state_vmem[...],
+        )
+        rec_state_vmem[...] = new_state
+        for h in range(head_count):
+            lanes = pl.ds(h * channels, channels)
+            attended = out[h].astype(jnp.bfloat16).astype(jnp.float32)
+            attended *= jax.lax.rsqrt(
+                jnp.mean(attended * attended, axis=-1, keepdims=True) + epsilon
+            )
+            output_gate = proj_vmem[rows, pl.ds(3 * width + h * channels, channels)]
+            out_buf[rows, lanes] = (attended * norm_vmem[pl.ds(0, 1), :]).astype(
+                jnp.bfloat16
+            ) * jax.nn.sigmoid(output_gate.astype(jnp.float32)).astype(jnp.bfloat16)
+
+
 def kda_prefill_tiled_body(
     length_ref,  # [1] INT32 scalar prefetch
     hidden_ref,  # [T, hidden] BF16 HBM
@@ -3628,6 +3749,9 @@ def kda_prefill_tiled_body(
     hidden_sems,
     out_sems,
     weight_sems,
+    proj_vmem=None,  # KernelConfig.prefill_kda_tile_staging: (tile, 2048) BF16,
+    conv_vmem=None,  # (tile + 8, 1152) FP32 and (tile, 1152) BF16
+    filtered_vmem=None,
     *,
     tile,
     decay_lower_bound,
@@ -3852,80 +3976,101 @@ def kda_prefill_tiled_body(
         projected = _dot(hidden_tile, proj_w_vmem[...]).astype(
             jnp.bfloat16
         )  # [tile, 1664]
-        qkv = projected[:, : 3 * width].reshape(tile, 3, head_count, channels)
-        output_gate = projected[:, 3 * width : 4 * width].reshape(
-            tile, head_count, channels
-        )
-        update_rate = projected[:, 4 * width : 4 * width + head_count]  # [tile, 3]
-        real_rows = jnp.arange(tile, dtype=jnp.int32) + t * tile < row_end
-        raw_gate = _row_where(real_rows, raw_gate, -1e30)
-        update_rate = _row_where(real_rows, update_rate, -1e30)
-
-        # ---- 4-tap causal conv (carrying the 3-token history) ----
-        window = jnp.concatenate(
-            (conv_hist_vmem[...], qkv), axis=0
-        )  # [tile+3, 3,3,128]
-        convolved = jnp.zeros((tile, 3, head_count, channels), jnp.float32)
-        for tap in range(4):
-            convolved = (
-                convolved
-                + window[tap : tap + tile].astype(jnp.float32) * conv_filter[tap]
+        if proj_vmem is not None:
+            _staged_tile_attention(
+                t * tile,
+                row_end,
+                projected,
+                raw_gate,
+                conv_w_vmem,
+                alog_vmem,
+                dt_vmem,
+                norm_vmem,
+                conv_hist_vmem,
+                rec_state_vmem,
+                out_bufs.at[buf],
+                proj_vmem,
+                conv_vmem,
+                filtered_vmem,
+                decay_lower_bound=decay_lower_bound,
+                epsilon=epsilon,
             )
-        filtered = jax.nn.silu(convolved).astype(jnp.bfloat16)
-        filtered = _row_where(real_rows, filtered)
-        # The history starts at the end of the real prefix. Mosaic does not
-        # lower dynamic_slice on a value, so only the one partial tile uses a
-        # masked reduction; full tiles use a static slice.
-        real_count = jnp.clip(row_end - t * tile, 0, tile)
+            attended = out_bufs.at[buf][...]
+        else:
+            qkv = projected[:, : 3 * width].reshape(tile, 3, head_count, channels)
+            output_gate = projected[:, 3 * width : 4 * width].reshape(
+                tile, head_count, channels
+            )
+            update_rate = projected[:, 4 * width : 4 * width + head_count]  # [tile, 3]
+            real_rows = jnp.arange(tile, dtype=jnp.int32) + t * tile < row_end
+            raw_gate = _row_where(real_rows, raw_gate, -1e30)
+            update_rate = _row_where(real_rows, update_rate, -1e30)
 
-        @pl.when(real_count == tile)
-        def carry_full_tile():
-            conv_hist_vmem[...] = window[tile : tile + 3]
-
-        @pl.when((real_count > 0) & (real_count < tile))
-        def carry_partial_tile():
-            rows = jnp.arange(tile + 3, dtype=jnp.int32)
-            picked = []
-            for i in range(3):
-                picked.append(
-                    jnp.sum(_row_where(rows == real_count + i, window), axis=0)
+            # ---- 4-tap causal conv (carrying the 3-token history) ----
+            window = jnp.concatenate(
+                (conv_hist_vmem[...], qkv), axis=0
+            )  # [tile+3, 3,3,128]
+            convolved = jnp.zeros((tile, 3, head_count, channels), jnp.float32)
+            for tap in range(4):
+                convolved = (
+                    convolved
+                    + window[tap : tap + tile].astype(jnp.float32) * conv_filter[tap]
                 )
-            conv_hist_vmem[...] = jnp.stack(picked)
+            filtered = jax.nn.silu(convolved).astype(jnp.bfloat16)
+            filtered = _row_where(real_rows, filtered)
+            # The history starts at the end of the real prefix. Mosaic does not
+            # lower dynamic_slice on a value, so only the one partial tile uses a
+            # masked reduction; full tiles use a static slice.
+            real_count = jnp.clip(row_end - t * tile, 0, tile)
 
-        query = filtered[:, 0].astype(jnp.float32)
-        key = filtered[:, 1].astype(jnp.float32)
-        value = filtered[:, 2].astype(jnp.float32)
-        query, key = kda_normalize_query_key(query, key, channels)
-        decay = kda_decay(
-            decay_lower_bound, a_log[None], raw_gate, dt_bias[None]
-        )  # [tile, 3, 128] FP32
-        beta = jax.nn.sigmoid(update_rate.astype(jnp.float32))  # [tile, 3] FP32
+            @pl.when(real_count == tile)
+            def carry_full_tile():
+                conv_hist_vmem[...] = window[tile : tile + 3]
 
-        # ---- chunked delta rule over this tile's 64-token chunks ----
-        outputs = []
-        for c in range(tile // _KDA_CHUNK):
-            s0, s1 = c * _KDA_CHUNK, (c + 1) * _KDA_CHUNK
-            chunk_out, new_state = kda_chunk(
-                query[s0:s1].transpose(1, 0, 2),
-                key[s0:s1].transpose(1, 0, 2),
-                value[s0:s1].transpose(1, 0, 2),
-                decay[s0:s1].transpose(1, 0, 2),
-                beta[s0:s1].transpose(1, 0),
-                rec_state_vmem[...],
+            @pl.when((real_count > 0) & (real_count < tile))
+            def carry_partial_tile():
+                rows = jnp.arange(tile + 3, dtype=jnp.int32)
+                picked = []
+                for i in range(3):
+                    picked.append(
+                        jnp.sum(_row_where(rows == real_count + i, window), axis=0)
+                    )
+                conv_hist_vmem[...] = jnp.stack(picked)
+
+            query = filtered[:, 0].astype(jnp.float32)
+            key = filtered[:, 1].astype(jnp.float32)
+            value = filtered[:, 2].astype(jnp.float32)
+            query, key = kda_normalize_query_key(query, key, channels)
+            decay = kda_decay(
+                decay_lower_bound, a_log[None], raw_gate, dt_bias[None]
+            )  # [tile, 3, 128] FP32
+            beta = jax.nn.sigmoid(update_rate.astype(jnp.float32))  # [tile, 3] FP32
+
+            # ---- chunked delta rule over this tile's 64-token chunks ----
+            outputs = []
+            for c in range(tile // _KDA_CHUNK):
+                s0, s1 = c * _KDA_CHUNK, (c + 1) * _KDA_CHUNK
+                chunk_out, new_state = kda_chunk(
+                    query[s0:s1].transpose(1, 0, 2),
+                    key[s0:s1].transpose(1, 0, 2),
+                    value[s0:s1].transpose(1, 0, 2),
+                    decay[s0:s1].transpose(1, 0, 2),
+                    beta[s0:s1].transpose(1, 0),
+                    rec_state_vmem[...],
+                )
+                rec_state_vmem[...] = new_state
+                outputs.append(chunk_out.transpose(1, 0, 2))  # [64, 3, 128]
+
+            attended = jnp.concatenate(outputs, axis=0)  # [tile, 3, 128] FP32
+            attended = attended.astype(jnp.bfloat16).astype(jnp.float32)
+            attended *= jax.lax.rsqrt(
+                jnp.mean(attended * attended, axis=-1, keepdims=True) + epsilon
             )
-            rec_state_vmem[...] = new_state
-            outputs.append(chunk_out.transpose(1, 0, 2))  # [64, 3, 128]
-
-        attended = jnp.concatenate(outputs, axis=0)  # [tile, 3, 128] FP32
-        attended = attended.astype(jnp.bfloat16).astype(jnp.float32)
-        attended *= jax.lax.rsqrt(
-            jnp.mean(attended * attended, axis=-1, keepdims=True) + epsilon
-        )
-        attended = (attended * norm).astype(jnp.bfloat16) * jax.nn.sigmoid(
-            output_gate.astype(jnp.float32)
-        ).astype(jnp.bfloat16)
-        attended = attended.reshape(tile, width)
-        out_bufs.at[buf][...] = attended
+            attended = (attended * norm).astype(jnp.bfloat16) * jax.nn.sigmoid(
+                output_gate.astype(jnp.float32)
+            ).astype(jnp.bfloat16)
+            attended = attended.reshape(tile, width)
+            out_bufs.at[buf][...] = attended
         if projection is not None:
             columns = weight_vmem.shape[1] // 4
             for c in range(4):  # in column quarters: bounded temporaries
@@ -4017,6 +4162,14 @@ def kda_prefill_tiled_scratch_shapes(
         pltpu.SemaphoreType.DMA((2,)),
         pltpu.SemaphoreType.DMA((2,)),
         pltpu.SemaphoreType.DMA((16,)),
+    ) + (
+        (
+            pltpu.VMEM((tile, 2048), jnp.bfloat16),
+            pltpu.VMEM((tile + 8, 3 * width), jnp.float32),
+            pltpu.VMEM((tile, 3 * width), jnp.bfloat16),
+        )
+        if _config().prefill_kda_tile_staging
+        else ()
     )
 
 

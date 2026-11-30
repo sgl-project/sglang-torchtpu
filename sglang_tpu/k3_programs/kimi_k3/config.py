@@ -214,6 +214,12 @@ class KernelConfig:
     # rank. The same math for each token; the per-rank head projections and
     # the attention are unchanged.
     prefill_mla_local_projections: bool = False
+    # The prefill KDA tile with its large values staged in VMEM: the
+    # projections and gates, the conv window (convolved one 128-channel group
+    # at a time) and the delta rule's per-chunk inputs, instead of
+    # [tile, 3, 3, 128] values (fewer register spills and relayouts). Every
+    # element sees the same operations in the same order.
+    prefill_kda_tile_staging: bool = False
     # Kimi-K3.1: the prefill's MLA attends each token's DSA top-k (token-split
     # indexer, sparse MLA kernels) instead of every earlier token.
     prefill_sparse: bool = False
