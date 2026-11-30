@@ -22,6 +22,7 @@ EP8/TP4's (112 local experts, a 768-column quarter, in ``expert_steal``'s group
 order when it is on), which reads the decode program's routed experts in place.
 """
 
+import contextlib
 import dataclasses
 import functools
 from typing import Any
@@ -59,6 +60,13 @@ class Layout:
 
 
 EP16 = Layout(experts=56, width=1536, groups=16, capacity=32768)
+
+
+def _phase(name):
+    """A named phase scope for XProf (KernelConfig.phase_scopes), else nothing."""
+    if k._config().phase_scopes:
+        return jax.named_scope(name)
+    return contextlib.nullcontext()
 
 
 def layout_for(expert_parallel: int, steal: bool = False) -> Layout:
@@ -893,6 +901,8 @@ def _prologue(
         gu_copy(0, 3072, up_buffers, up_sems).start()
         if rows == 256:
             latent_progress()
+        phase = _phase("moe_shared_gu")
+        phase.__enter__()
         for panel in range(12):
             if rows <= 128:
                 latent_progress()
@@ -937,6 +947,9 @@ def _prologue(
                 jnp.bfloat16
             )
 
+        phase.__exit__(None, None, None)
+        phase = _phase("moe_shared_down")
+        phase.__enter__()
         down_copy(0).start()
         pending = None
         for panel in range(28):
@@ -968,6 +981,9 @@ def _prologue(
                 if rows == 256 or row == rows:
                     latent_progress()
         finish_reduction(pending)
+        phase.__exit__(None, None, None)
+        phase = _phase("moe_prologue_drain")
+        phase.__enter__()
         if rows == 256:
             for _ in metadata_steps:
                 latent_progress()
@@ -978,6 +994,7 @@ def _prologue(
             latent_progress(drain=True)
             for _ in metadata_steps:
                 pass
+        phase.__exit__(None, None, None)
 
     scratch = dict(
         pair=vmem((2 * rows, hidden_size), jnp.bfloat16),
@@ -1334,6 +1351,9 @@ def _routed_experts(
         (_, gu_ws), gu_ys = k.generate_block_specs(metadata, gu_cfg)
         gu_ws = k.FusedWeightsRef(gate=gu_ws, up=gu_ws)
 
+        phase = _phase("moe_first_column")  # brackets the run_scoped call below
+        phase.__enter__()
+
         @functools.partial(
             pl.run_scoped,
             gu_partial=pltpu.VMEM((sub, half), gu_cfg.out_dtype),
@@ -1463,6 +1483,10 @@ def _routed_experts(
 
             pl.run_scoped(run_pipeline, (padded_gu, *allocations[1:]))
 
+        phase.__exit__(None, None, None)
+        phase = _phase("moe_remaining_columns")
+        phase.__enter__()
+
         @functools.partial(
             pl.run_scoped, subtotal_vmem=pltpu.VMEM((tokens, tn), x.dtype)
         )
@@ -1489,6 +1513,8 @@ def _routed_experts(
                 in_specs=(xs, shifted_ws),
                 out_specs=(),
             )(middle.reshape(-1, sub, half), w, scratches=(metadata,))
+
+        phase.__exit__(None, None, None)
 
     def run(**scratch):
         kernel(
@@ -2163,25 +2189,26 @@ def _layer_kernel(
                 indices.start()
                 probability_copy(probs_v).start()
 
-            _prologue(
-                tables,
-                control,
-                hidden,
-                router,
-                bias,
-                latent_down,
-                shared_gu,
-                shared_down,
-                s["shared"],
-                latent,
-                ids_v,
-                probs_v,
-                s["counts_v"],
-                maximum,
-                counts_ready=counts_ready,
-                metadata_ready=metadata_ready,
-                layout=layout,
-            )
+            with _phase("moe_prologue"):
+                _prologue(
+                    tables,
+                    control,
+                    hidden,
+                    router,
+                    bias,
+                    latent_down,
+                    shared_gu,
+                    shared_down,
+                    s["shared"],
+                    latent,
+                    ids_v,
+                    probs_v,
+                    s["counts_v"],
+                    maximum,
+                    counts_ready=counts_ready,
+                    metadata_ready=metadata_ready,
+                    layout=layout,
+                )
             count_copy().wait()
             if tokens == 8192:
                 maximum_copy().wait()
@@ -2237,9 +2264,10 @@ def _layer_kernel(
                 probabilities_ready=probabilities_ready,
                 layout=layout,
             )
-            _epilogue(
-                control, s["reduced"], s["shared"], norm, latent_up, prefix, output
-            )
+            with _phase("moe_epilogue"):
+                _epilogue(
+                    control, s["reduced"], s["shared"], norm, latent_up, prefix, output
+                )
 
         if tokens < 8192:
             fast()
