@@ -21,6 +21,8 @@ from sglang.test.tpu import run_model_config
 from sglang.test.tpu.utils.launcher_test_case import TPULauncherTestCase
 from sglang.test.tpu.utils.server_test_suite import resolve_tpu_model_path
 
+# While this is disabled, test_tpu_gpt_oss_20b_singlehost_pp4.py (one-device
+# stages) is the gate's pipeline-parallel serving test.
 register_tpu_ci(
     est_time=1800,
     suite="stage-b-test-tpu-4-v7",
