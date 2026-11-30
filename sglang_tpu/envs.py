@@ -889,6 +889,15 @@ class TpuEnvs:
     # Decode indexer: compact selected ids inside select_fp8_indexer_jax, skipping
     # the sort where block top-k already returns ascending -1-padded ids (bitwise).
     SGLANG_TPU_DSV41_IDX_BLOCK_COMPACT = EnvBool(False)
+    # DSV4.1 indexer decode: the dense scorer also reduces block maxima, which
+    # the maxima-based block top-k consumes (and folds for the 1M publishing layer).
+    SGLANG_TPU_DSV41_IDX_MAXIMA = EnvBool(False)
+    # Which IDX_MAXIMA sites engage: "all", "block_topk" (512K plain decode layers)
+    # or "folded_1m" (the 1M publishing layer), for per-site attribution.
+    SGLANG_TPU_DSV41_IDX_MAXIMA_SITES = EnvStr("all")
+    # IDX_MAXIMA engages only for programs of at most this many rows (verify
+    # buckets); extend programs keep the default selection.
+    SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS = EnvInt(384)
     # Decoder SWA bounded replay: start the decoder tail at the last kv_source layer
     # (core's boundary) instead of after it. That layer's compressed KV
     # and index K are written for every row first (write_tail_source_kv); its
