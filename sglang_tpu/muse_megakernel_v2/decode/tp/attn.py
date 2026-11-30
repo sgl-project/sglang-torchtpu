@@ -189,6 +189,15 @@ def attention(k: KernelCtx, l, qkvg_fn, use_rope, is_global, nxt, sm):
         return allreduce(o)
 
 
+def swa_prefetch_slots(window: int, q: int, chunk_tokens: int, kr: int) -> int:
+    """Ring slots per request of the SWA window prefetch, 0 if the ring cannot hold two windows.
+
+    0 keeps the base schedule (next request's prologue after the chunk loop), which needs one.
+    """
+    w = (window + q + chunk_tokens - 3) // chunk_tokens + 1
+    return w if 2 * w <= kr else 0
+
+
 def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
     """Both local KV heads in one MXU op per step: the query rows of all heads are
 
@@ -228,10 +237,9 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
     qg = q * g
     # SWA window prefetch: request j's chunks take ring slots from (j * W) % KR, W slots apart,
     # so request j + 1's window can be in flight during request j's chunk loop
-    swa_pre = is_global is False
+    W = swa_prefetch_slots(c.window, q, cpt_g, KR_g) if is_global is False else 0
+    swa_pre = W > 0
     if swa_pre:
-        W = (c.window + q + cpt_g - 3) // cpt_g + 1
-        assert 2 * W <= KR_g, (W, KR_g)
         sbase = (j * W) % KR_g
 
     def ring_slot(i):
