@@ -2121,6 +2121,34 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         budgets_dirty = False
         window_req_cache: Dict[int, Tuple[Dict[str, int], Dict[str, int]]] = {}
 
+        def _refresh_admission_budgets():
+            nonlocal full_allocatable_tokens, window_allocatable_tokens
+            if window_allocatable_tokens is not None:
+                active_reqs = self._active_req_count(num_device_preallocated)
+                reserved_tokens = self._active_reserved_tokens(active_reqs)
+                full_allocatable_tokens = self._allocatable_token_budgets(
+                    retractable_tokens=retractable_tokens,
+                    count_retracted=True,
+                    extra_reserved_reqs=num_device_preallocated,
+                    reserved_tokens=reserved_tokens,
+                    hicache_reserved_tokens=reserved_restore_tokens,
+                )
+                window_allocatable_tokens = self._window_allocatable_token_budgets(
+                    retractable_tokens=retractable_tokens,
+                    retractable_window_tokens=retractable_window_tokens,
+                    count_retracted=True,
+                    n_active=active_reqs,
+                    reserved_tokens=reserved_tokens,
+                    extra_reserved_reqs=num_device_preallocated,
+                )
+            else:
+                full_allocatable_tokens = self._allocatable_token_budgets(
+                    retractable_tokens=retractable_tokens,
+                    count_retracted=True,
+                    extra_reserved_reqs=num_device_preallocated,
+                    hicache_reserved_tokens=reserved_restore_tokens,
+                )
+
         # Then, preallocate the remaining requests if possible
         for i, decode_req in enumerate(queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
@@ -2175,81 +2203,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # Memory estimation: don't add if the projected memory cannot be met
             # TODO: add new_token ratio
             fill_len = pre_alloc_fill_len(decode_req.req)
-            prefix_match: Optional[DecodePrefixMatch] = None
-            use_decode_radix_cache = (
-                decode_radix_enabled and not decode_req.is_rebootstrap
-            )
-            if use_decode_radix_cache:
-                # Match prefix against decode's radix cache.
-                prefix_match = self._match_prefix_and_lock(decode_req.req)
-                prefix_indices = prefix_match.prefix_indices
-                # prefix_len: tokens already on device (L1 hit).
-                # total_prefix_len: full prefix promised to prefill
-                # (L1 + L2 host hit + L3 storage hit), sent as PD
-                # protocol's `decode_prefix_len`. The [prefix_len, total)
-                # gap is filled by HiCache loadback later.
-                prefix_len = prefix_match.l1_prefix_len
-                total_prefix_len = prefix_match.decode_prefix_len
-
-                # Decode transfers the SWA tail fresh, so retain only the
-                # full-attention prefix lock needed for reuse.
-                if (
-                    uses_swa_tail_prealloc
-                    and prefix_match.l1_prefix_len > 0
-                    and hasattr(self.tree_cache, "release_swa")
-                ):
-                    self.tree_cache.release_swa(decode_req.req.lock)
-
-                required_alloc_tokens = self._required_alloc_tokens(
-                    fill_len=fill_len, prefix_len=prefix_len
-                )
-                prefix_hit_locked = (
-                    prefix_match.l1_prefix_len > 0
-                    or prefix_match.l2_host_hit_length > 0
-                    or prefix_match.l3_storage_hit_length > 0
-                )
-            else:
-                prefix_indices = None
-                prefix_len = 0
-                total_prefix_len = 0
-                required_alloc_tokens = self._required_alloc_tokens(
-                    fill_len=fill_len, prefix_len=0
-                )
-                prefix_hit_locked = False
-
-            # Refresh lazily at most once per admitted candidate (accounting for
-            # prior admissions, rounding, and any newly locked radix pages).
-            if budgets_dirty or prefix_hit_locked:
-                if window_allocatable_tokens is not None:
-                    active_reqs = self._active_req_count(num_device_preallocated)
-                    reserved_tokens = self._active_reserved_tokens(active_reqs)
-                    full_allocatable_tokens = self._allocatable_token_budgets(
-                        retractable_tokens=retractable_tokens,
-                        count_retracted=True,
-                        extra_reserved_reqs=num_device_preallocated,
-                        reserved_tokens=reserved_tokens,
-                        hicache_reserved_tokens=reserved_restore_tokens,
-                    )
-                    window_allocatable_tokens = self._window_allocatable_token_budgets(
-                        retractable_tokens=retractable_tokens,
-                        retractable_window_tokens=retractable_window_tokens,
-                        count_retracted=True,
-                        n_active=active_reqs,
-                        reserved_tokens=reserved_tokens,
-                        extra_reserved_reqs=num_device_preallocated,
-                    )
-                else:
-                    full_allocatable_tokens = self._allocatable_token_budgets(
-                        retractable_tokens=retractable_tokens,
-                        count_retracted=True,
-                        extra_reserved_reqs=num_device_preallocated,
-                        hicache_reserved_tokens=reserved_restore_tokens,
-                    )
-                budgets_dirty = False
-
-            full_required_for_admission = self._required_admission_tokens(
-                decode_req.req, required_alloc_tokens, prefix_len, retractable_tokens
-            )
             window_admission_tokens = None
             window_lens = None
             if uses_swa_tail_prealloc:
@@ -2291,6 +2244,150 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 }
 
             state_slots = self._pending_state_slots(decode_req.req)
+            if budgets_dirty:
+                _refresh_admission_budgets()
+                budgets_dirty = False
+
+            use_decode_radix_cache = (
+                decode_radix_enabled and not decode_req.is_rebootstrap
+            )
+            # Pre-match capacity check before paying for 256K radix match/lock:
+            # SWA tail and decode headroom never benefit from prefix hits, and full
+            # KV admission can never drop below its best-case (max_possible_prefix) delta.
+            if use_decode_radix_cache and uses_swa_tail_prealloc:
+                max_possible_prefix = fill_len - max(
+                    window_lens.values(), default=fill_len
+                )
+                if page_size > 1:
+                    max_possible_prefix = (max_possible_prefix // page_size) * page_size
+                min_alloc_tokens = self._required_alloc_tokens(
+                    fill_len=fill_len, prefix_len=max_possible_prefix
+                )
+                min_full_required = self._required_admission_tokens(
+                    decode_req.req,
+                    min_alloc_tokens,
+                    max_possible_prefix,
+                    retractable_tokens,
+                )
+                min_demand = self._prealloc_demand(
+                    decode_req.req,
+                    min_full_required,
+                    reserved=True,
+                    state_slots=state_slots,
+                    window_tokens=window_admission_tokens,
+                    uses_swa_tail=True,
+                    window_tails=window_lens,
+                    disable_radix_cache=disable_radix_cache,
+                    window_names=window_pool_names,
+                )
+                pre_fits = self._prealloc_reservation_fits(
+                    min_demand,
+                    full_allocatable_tokens=full_allocatable_tokens,
+                    window_allocatable_tokens=window_allocatable_tokens,
+                )
+                while not pre_fits and not preallocated_reqs and self._release_cap_anchor():
+                    _refresh_admission_budgets()
+                    pre_fits = self._prealloc_reservation_fits(
+                        min_demand,
+                        full_allocatable_tokens=full_allocatable_tokens,
+                        window_allocatable_tokens=window_allocatable_tokens,
+                    )
+                if not pre_fits:
+                    break
+
+            prefix_match: Optional[DecodePrefixMatch] = None
+            need_budget_refresh_after_match = False
+            if use_decode_radix_cache:
+                counts_from_zero = (
+                    stats.count_from_zero
+                    if (stats is not None and stats.count_from_zero is not None)
+                    else self._budgets_count_from_zero()
+                )
+                is_swa_ring = (
+                    stats.is_swa_ring
+                    if (stats is not None and stats.is_swa_ring is not None)
+                    else (is_swa_req_ring(allocator) if uses_swa_tail_prealloc else False)
+                )
+                if stats is not None:
+                    stats.count_from_zero = counts_from_zero
+                    stats.is_swa_ring = is_swa_ring
+                check_evict_change = not counts_from_zero
+                if check_evict_change:
+                    pre_full_evict = self._radix_full_evictable()
+                    pre_win_evict = (
+                        sum(
+                            self.tree_cache.window_evictable_size(n)
+                            for n in window_pool_names
+                        )
+                        if (
+                            window_allocatable_tokens is not None
+                            and not is_swa_ring
+                            and window_pool_names
+                        )
+                        else 0
+                    )
+                # Match prefix against decode's radix cache.
+                prefix_match = self._match_prefix_and_lock(decode_req.req)
+                prefix_indices = prefix_match.prefix_indices
+                # prefix_len: tokens already on device (L1 hit).
+                # total_prefix_len: full prefix promised to prefill
+                # (L1 + L2 host hit + L3 storage hit), sent as PD
+                # protocol's `decode_prefix_len`. The [prefix_len, total)
+                # gap is filled by HiCache loadback later.
+                prefix_len = prefix_match.l1_prefix_len
+                total_prefix_len = prefix_match.decode_prefix_len
+
+                # Decode transfers the SWA tail fresh, so retain only the
+                # full-attention prefix lock needed for reuse.
+                if (
+                    uses_swa_tail_prealloc
+                    and prefix_match.l1_prefix_len > 0
+                    and hasattr(self.tree_cache, "release_swa")
+                ):
+                    self.tree_cache.release_swa(decode_req.req.lock)
+
+                required_alloc_tokens = self._required_alloc_tokens(
+                    fill_len=fill_len, prefix_len=prefix_len
+                )
+                if (
+                    prefix_match.l2_host_hit_length > 0
+                    or prefix_match.l3_storage_hit_length > 0
+                    or prefix_match.restore_token_count > 0
+                ):
+                    need_budget_refresh_after_match = True
+                elif check_evict_change and prefix_match.l1_prefix_len > 0:
+                    post_full_evict = self._radix_full_evictable()
+                    post_win_evict = (
+                        sum(
+                            self.tree_cache.window_evictable_size(n)
+                            for n in window_pool_names
+                        )
+                        if (
+                            window_allocatable_tokens is not None
+                            and not is_swa_ring
+                            and window_pool_names
+                        )
+                        else 0
+                    )
+                    need_budget_refresh_after_match = (
+                        post_full_evict != pre_full_evict
+                        or post_win_evict != pre_win_evict
+                    )
+            else:
+                prefix_indices = None
+                prefix_len = 0
+                total_prefix_len = 0
+                required_alloc_tokens = self._required_alloc_tokens(
+                    fill_len=fill_len, prefix_len=0
+                )
+
+            # Refresh only if matching newly moved evictable pages under lock or activated host restore.
+            if need_budget_refresh_after_match:
+                _refresh_admission_budgets()
+
+            full_required_for_admission = self._required_admission_tokens(
+                decode_req.req, required_alloc_tokens, prefix_len, retractable_tokens
+            )
             demand = self._prealloc_demand(
                 decode_req.req,
                 full_required_for_admission,
@@ -2311,19 +2408,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # releases CAP media anchors before it gives up, least recently
             # used first, refreshing the budgets after each release.
             while not fits and not preallocated_reqs and self._release_cap_anchor():
-                full_allocatable_tokens = self._allocatable_token_budgets(
-                    retractable_tokens=retractable_tokens,
-                    count_retracted=True,
-                    extra_reserved_reqs=num_device_preallocated,
-                    hicache_reserved_tokens=reserved_restore_tokens,
-                )
-                if window_allocatable_tokens is not None:
-                    window_allocatable_tokens = self._window_allocatable_token_budgets(
-                        retractable_tokens=retractable_tokens,
-                        retractable_window_tokens=retractable_window_tokens,
-                        count_retracted=True,
-                        extra_reserved_reqs=num_device_preallocated,
-                    )
+                _refresh_admission_budgets()
                 fits = self._prealloc_reservation_fits(
                     demand,
                     full_allocatable_tokens=full_allocatable_tokens,

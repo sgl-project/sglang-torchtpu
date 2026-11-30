@@ -25,6 +25,7 @@ import ctypes
 import logging
 import os
 import socket
+import sys
 import time
 from array import array
 from datetime import timedelta
@@ -44,6 +45,9 @@ _TAG_BITS = 23
 _VAL_BITS = 40
 _TAG_MASK = (1 << _TAG_BITS) - 1
 _VAL_MASK = (1 << _VAL_BITS) - 1
+_PAYLOAD_SHM_FLAG = 1 << (_VAL_BITS - 1)
+_PAYLOAD_SHM_MAX_SIZE = _PAYLOAD_SHM_FLAG - 1
+_PAYLOAD_SHM_SLOT_CAPS = (8 * 1024 * 1024, 4 * 1024 * 1024)
 
 
 class ShmTagExchange:
@@ -86,9 +90,105 @@ class ShmTagExchange:
         self.table = (ctypes.c_int64 * (2 * self.rows * width)).from_buffer(
             self.shm.buf
         )
+        self._payload_shm: Optional[shared_memory.SharedMemory] = None
+        self._payload_mv: Optional[memoryview] = None
+        self._payload_slot_bytes: int = 0
+        self._payload_disabled: bool = False
+        self._payload_name: str = f"{self.shm.name}p"
+        self.supports_payload_shm: bool = True
         dist.barrier(group=group)
 
     supports_checked_allgather = True
+
+    def allgather_leader_value(
+        self, value: int, timeout_s: Optional[float] = None
+    ) -> int:
+        """Allgather one int per rank and return rank 0's value with zero list allocs."""
+        if not 0 <= value <= _VAL_MASK:
+            raise ValueError(f"shm exchange value out of range: {value}")
+        assert self.width >= 1 and self.rows == self.world
+        self.seq += 1
+        tag = self.seq & _TAG_MASK
+        base = (self.seq & 1) * self.rows * self.width
+        t = self.table
+        t[base + self.rank * self.width] = (tag << _VAL_BITS) | value
+        wait_timeout = (
+            timeout_s if timeout_s is not None and timeout_s > 0 else self.timeout_s
+        )
+        deadline = None
+        for r in range(self.rows):
+            _, deadline = self._wait_slot(
+                base + r * self.width, r, tag, wait_timeout, deadline
+            )
+        return t[base] & _VAL_MASK
+
+    def publish_scalar(self, value: int) -> None:
+        """Single writer: store one scalar in row 0 for peer ranks calling read_scalar."""
+        if not 0 <= value <= _VAL_MASK:
+            raise ValueError(f"shm exchange value out of range: {value}")
+        self.seq += 1
+        tag = self.seq & _TAG_MASK
+        base = (self.seq & 1) * self.rows * self.width
+        self.table[base] = (tag << _VAL_BITS) | value
+
+    def read_scalar(self, timeout_s: Optional[float] = None) -> int:
+        """Read row 0's scalar published by publish_scalar."""
+        self.seq += 1
+        tag = self.seq & _TAG_MASK
+        base = (self.seq & 1) * self.rows * self.width
+        wait_timeout = (
+            timeout_s if timeout_s is not None and timeout_s > 0 else self.timeout_s
+        )
+        val, _ = self._wait_slot(base, 0, tag, wait_timeout, None)
+        return val
+
+    def _ensure_payload_shm_sender(self) -> bool:
+        """Lazily create a double-buffered payload SHM segment on creator rank 0."""
+        if self._payload_disabled:
+            return False
+        if self._payload_mv is not None:
+            return True
+        if not self._creator or (
+            sys.platform == "darwin" and len(self._payload_name) >= 30
+        ):
+            self._payload_disabled = True
+            return False
+        for cap in _PAYLOAD_SHM_SLOT_CAPS:
+            total = 2 * cap
+            shm = None
+            try:
+                shm = shared_memory.SharedMemory(
+                    create=True, size=total, name=self._payload_name
+                )
+                if sys.platform == "linux":
+                    os.posix_fallocate(shm._fd, 0, total)  # type: ignore[attr-defined]
+                self._payload_shm = shm
+                self._payload_mv = memoryview(shm.buf)
+                self._payload_slot_bytes = cap
+                return True
+            except OSError:
+                if shm is not None:
+                    try:
+                        shm.close()
+                    except Exception:
+                        pass
+                    try:
+                        shm.unlink()
+                    except Exception:
+                        pass
+        self._payload_disabled = True
+        return False
+
+    def _attach_payload_shm_peer(self) -> bool:
+        """Attach lazily on non-creator peer ranks once rank 0 publishes a SHM payload."""
+        if self._payload_mv is not None:
+            return True
+        with patch("multiprocessing.resource_tracker.register", lambda *a, **k: None):
+            shm = shared_memory.SharedMemory(name=self._payload_name)
+        self._payload_shm = shm
+        self._payload_mv = memoryview(shm.buf)
+        self._payload_slot_bytes = len(self._payload_mv) // 2
+        return True
 
     def allgather(
         self, values: Sequence[int], timeout_s: Optional[float] = None
@@ -225,6 +325,17 @@ class ShmTagExchange:
 
     def close(self):
         try:
+            if getattr(self, "_payload_mv", None) is not None:
+                self._payload_mv.release()
+                self._payload_mv = None
+            if getattr(self, "_payload_shm", None) is not None:
+                self._payload_shm.close()
+                if self._creator:
+                    self._payload_shm.unlink()
+                self._payload_shm = None
+        except Exception:
+            pass
+        try:
             del self.table
             self.shm.close()
             if self._creator:
@@ -332,6 +443,45 @@ class HierTagExchange:
             and envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP.get()
         ):
             self.link = _LeaderLink(self.leaders, host == 0, self.local.timeout_s)
+        self.supports_hier_payload_shm = bool(
+            getattr(self.local, "supports_payload_shm", False)
+        )
+
+    def allgather_leader_value(
+        self, value: int, timeout_s: Optional[float] = None
+    ) -> int:
+        """Hierarchical scalar allgather returning rank 0's value with zero list allocs."""
+        deadline = (
+            time.monotonic() + timeout_s
+            if timeout_s is not None and timeout_s > 0
+            else None
+        )
+        local_leader_val = self.local.allgather_leader_value(value, timeout_s=timeout_s)
+        rem = max(1e-6, deadline - time.monotonic()) if deadline is not None else None
+        if not self.is_leader:
+            return self.full.read_scalar(timeout_s=rem)
+        if self.link is not None:
+            peer_val = int.from_bytes(
+                self.link.swap(
+                    local_leader_val.to_bytes(8, "little"), timeout_s=rem
+                ),
+                "little",
+            )
+            leader0_val = local_leader_val if self.host == 0 else peer_val
+        else:
+            flat = torch.tensor([local_leader_val], dtype=torch.int64)
+            outs = [torch.empty_like(flat) for _ in self.members]
+            if rem is not None:
+                work = dist.all_gather(outs, flat, group=self.leaders, async_op=True)
+                if not work.wait(timeout=timedelta(seconds=rem)):
+                    raise RuntimeError(
+                        f"Hierarchical shm exchange leader all_gather timed out after {timeout_s:.3f}s"
+                    )
+            else:
+                dist.all_gather(outs, flat, group=self.leaders)
+            leader0_val = int(outs[0].item())
+        self.full.publish_scalar(leader0_val)
+        return leader0_val
 
     @property
     def supports_checked_allgather(self) -> bool:
