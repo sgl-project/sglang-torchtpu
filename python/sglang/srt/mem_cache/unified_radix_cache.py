@@ -1769,15 +1769,21 @@ class UnifiedRadixCache(BasePrefixCache):
         radix_key = radix_key.page_aligned(self.page_size)
         page_aligned_len = len(radix_key)
 
-        prompt_key = RadixKey(
-            req.origin_input_ids,
-            req.extra_key,
-            is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
-        ).page_aligned(self.page_size)
-        needs_prompt_split = (
+        is_single_base_component = (
             len(self._components_tuple) == 1
             and self._components_tuple[0].component_type == BASE_COMPONENT_TYPE
+        )
+        prompt_key: Optional[RadixKey] = None
+        if is_single_base_component or self.enable_session_radix_cache:
+            prompt_key = RadixKey(
+                req.origin_input_ids,
+                req.extra_key,
+                is_bigram=self.tree_core.is_eagle,
+                cache_salt=req.cache_salt,
+            ).page_aligned(self.page_size)
+        needs_prompt_split = (
+            is_single_base_component
+            and prompt_key is not None
             and 0 < len(prompt_key) < page_aligned_len
         )
         if (
