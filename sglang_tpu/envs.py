@@ -611,6 +611,9 @@ class TpuEnvs:
     # rows (0 off, 256), shared with the native fused-RS MoE (W4A16); the expert dots push raw
     # e2m1 codes to the MXU (MKConfig.qblock).
     SGLANG_TPU_MUSE_MK_QBLOCK = EnvInt(0)
+    # Experimental: qblock decode steps run two compact experts per arm, so the second's
+    # weight pushes hide the first's MXU drain (MKConfig.ex_pair, 0 off / 1 / 2 / 3; exact).
+    SGLANG_TPU_MUSE_MK_EX_PAIR = EnvInt(0)
     # Kernel-sweep knobs (anvil --env), read here so the compile cache keys them; unset = the
     # tuned default (dev_int). Muse megakernel tile / plan knobs (ops.py).
     SGLANG_TPU_MUSE_MK_DEV_ROW_TILE = EnvInt(None)
@@ -620,6 +623,9 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_MK_DEV_YSEND_PLAN = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_TILED_VY_MIN_SLOTS = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_TILED_VY_MIN_DEPTH = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_EXPERT_DEPTH = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_TILED_VY2_BUDGET_MIB = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_SCRATCH_BUDGET_MIB = EnvInt(None)
     # EP megakernel arm: auto | a2a | gather; auto takes a2a from EP_MIN_ROWS rows up.
     SGLANG_TPU_MUSE_MK_EP_ARM = EnvStr("auto")
     SGLANG_TPU_MUSE_MK_EP_MIN_ROWS = EnvInt(None)

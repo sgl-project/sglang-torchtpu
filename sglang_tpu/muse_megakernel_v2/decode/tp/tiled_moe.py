@@ -151,7 +151,7 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u):
             slab_copy(trefs, toff, 0, slot, j).wait()
 
     issue_experts(0, jnp.minimum(pdepth, n_u))
-    return nslot, W13, W2, S13, S2, start_expert, wait_expert
+    return nslot, W13, W2, S13, S2, start_expert, wait_expert, pairs
 
 
 def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
@@ -372,7 +372,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             for_tiles(lambda rows, t: topk_rows(rows))
     with _scope("unique_experts"):
         n_u = unique_experts(None, l)
-    nslot, W13, W2, S13, S2, start_expert, wait_expert = expert_io_tiled(l, kind, n_u)
+    nslot, W13, W2, S13, S2, start_expert, wait_expert, issue_pairs = expert_io_tiled(
+        l, kind, n_u
+    )
     with _scope("pool_ag"):
         pool_wait()
     pre_w = smr[SMALL["pre_expert_w"] : SMALL["pre_expert_w"] + 1, :He]
@@ -539,6 +541,12 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             yemit(yp, first, n_valid)
 
     split_w = c.ex_opt
+    # ex_pair 2 / 3: the few-row loop keeps one bucket (split_rows), so pair arms add no code
+    few_one_arm = c.ex_pair >= 2 and kind == "fp4" and bool(c.split_rows)
+    if few_one_arm and c.split_rows not in compact_buckets(c):
+        raise ValueError(
+            f"ex_pair={c.ex_pair}: split_rows {c.split_rows} is not a compact bucket"
+        )
     bd_kc = c.blockdiag_kc
     cw13_fp4 = 64 if c.ex_opt and c.fp4_chunk_words == 128 else c.fp4_chunk_words
     cw2_fp4 = min(Il // FP4_PACK, 64 if c.ex_opt else 16)
@@ -973,7 +981,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 arms.append((None, full))
             else:
                 arms[-1] = (None, arms[-1][1])
-            if part == "few":
+            if part == "few" and few_one_arm:
+                arms = [(None, functools.partial(compact, c.split_rows))]
+            elif part == "few":
                 arms = [a for a in arms if a[0] is not None and a[0] <= c.split_rows]
                 arms[-1] = (None, arms[-1][1])
             elif part == "many":
@@ -981,11 +991,15 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             pick_tree(arms, cnt)
         else:
             full()
+        return y_progress(i, 1, carry)
+
+    def y_progress(i, n_new, carry):
+        """Sends the y blocks whose experts all finished (through expert i + n_new - 1)."""
         if stream_pair_y:
 
             def ready_py(nb):
                 end = rget("blk_end", jnp.minimum(nb, 2))
-                return (nb < 3) & (end <= i + 1)
+                return (nb < 3) & (end <= i + n_new)
 
             def send_py(nb):
                 c_o = jnp.bitwise_xor(chip_y, 3 - nb)
@@ -997,7 +1011,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
             def ready(nb):
                 end = rget("blk_end", jnp.minimum(nb, c.tp - 2))
-                return (nb < c.tp - 1) & (end <= i + 1)
+                return (nb < c.tp - 1) & (end <= i + n_new)
 
             def send_block(nb):
                 owner = blk_owner(nb)
@@ -1006,6 +1020,75 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
             return jax.lax.while_loop(ready, send_block, carry)
         return carry
+
+    use_pair = c.ex_pair > 0 and kind == "fp4" and c.compact_rows > 0
+    if use_pair and not (c.qblock and vy >= 1 and issue_pairs):
+        raise ValueError(
+            "MKConfig.ex_pair needs qblock fp4 experts, VMEM y and paired expert DMA issue "
+            f"(qblock={c.qblock}, tiled_vmem_y={vy}, issue_pairs={issue_pairs})"
+        )
+    pair_many = c.ex_pair in (1, 3)
+
+    def pair_buckets(part):
+        bs = compact_buckets(c)
+        if part == "few" and few_one_arm:
+            return [c.split_rows]
+        if part == "few":
+            return [b for b in bs if b <= c.split_rows]
+        if part == "many":
+            return [b for b in bs if b > c.split_rows]
+        return list(bs)
+
+    def pair_body(i, carry, part):
+        """Experts i and i + 1 in one arm; i is even, so its paired DMA issue (experts i + 2
+        and i + 3) overwrites neither slot."""
+        start_expert(i)
+        with _scope("ex_wait"):
+            wait_expert(i % nslot)
+            wait_expert((i + 1) % nslot)
+        offs = [rget("ex_off", i + j) for j in range(2)]
+        cnts = [rget("ex_cnt", i + j) for j in range(2)]
+
+        def arm(nrows):
+            with _scope(f"ex_p{nrows}"):
+                for j in range(2):
+                    run_ffn_and_store(
+                        nrows,
+                        lambda r, off=offs[j], cnt=cnts[j]: perm_at(
+                            off + jnp.minimum(r, cnt - 1)
+                        ),
+                        (i + j) % nslot,
+                        None,
+                        True,
+                        offs[j],
+                        cnts[j],
+                        wait_w2=False,
+                    )
+
+        arms = [(b, functools.partial(arm, b)) for b in pair_buckets(part)]
+        arms[-1] = (None, arms[-1][1])
+        pick_tree(arms, jnp.maximum(cnts[0], cnts[1]))
+        return y_progress(i, 2, carry)
+
+    def expert_run(lo, hi, carry, part=None):
+        if not use_pair or (part == "many" and not pair_many):
+            return jax.lax.fori_loop(lo, hi, functools.partial(ebody, part=part), carry)
+        cap = pair_buckets(part)[-1]
+
+        def body(st):
+            i, cr = st
+            two = (i % 2 == 0) & (i + 1 < hi)
+            if part != "few":
+                nxt_cnt = rget("ex_cnt", jnp.minimum(i + 1, hi - 1))
+                two = two & (jnp.maximum(rget("ex_cnt", i), nxt_cnt) <= cap)
+            cr = jax.lax.cond(
+                two,
+                lambda: pair_body(i, cr, part),
+                lambda: ebody(i, cr, part=part),
+            )
+            return i + 1 + two.astype(jnp.int32), cr
+
+        return jax.lax.while_loop(lambda st: st[0] < hi, body, (lo, carry))[1]
 
     with _scope("experts"):
         if c.split_rows and kind == "fp4":
@@ -1016,12 +1099,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             def group(g_, carry):
                 lo = jnp.where(g_ == 0, 0, rget("blk_end", jnp.maximum(g_ - 1, 0)))
                 mid, hi = rget("blk_mid", g_), rget("blk_end", g_)
-                carry = jax.lax.fori_loop(
-                    lo, mid, functools.partial(ebody, part="few"), carry
-                )
-                carry = jax.lax.fori_loop(
-                    mid, hi, functools.partial(ebody, part="many"), carry
-                )
+                carry = expert_run(lo, mid, carry, part="few")
+                carry = expert_run(mid, hi, carry, part="many")
                 if not group_end_send:
                     return carry
                 # group g_ closes owner block g_ (the last group is this device's own rows)
@@ -1033,7 +1112,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
             nb_sent = jax.lax.fori_loop(0, n_groups, group, jnp.int32(0))
         else:
-            nb_sent = jax.lax.fori_loop(0, n_u, ebody, jnp.int32(0))
+            nb_sent = expert_run(0, n_u, jnp.int32(0))
     if vy == 0:
         ydrain(0)
         ydrain(1)
