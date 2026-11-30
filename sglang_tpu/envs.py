@@ -983,6 +983,13 @@ class TpuEnvs:
     # into the combine, instead of adding the TP1
     # shared expert outside the op. Needs SGLANG_TPU_DSV41_FUSED_EP_DISPATCH=push.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_SHARED_INOP = EnvBool(False)
+    # Fused EP TARGET_VERIFY: route only the live requests' verify rows (an idle
+    # DP rank routes none). set_live_verify_rows runs before ModelRunner.forward
+    # derives the local num_token_non_padded, so without this the count stays at
+    # every bucket row and the padding rows are routed. On: the live count is kept
+    # on the batch and applied to the local count once it is derived; the global
+    # count and every other reader are untouched.
+    SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS = EnvBool(False)
     # Static expert placement for fused EP: path of a per-layer permutation JSON
     # (models/deepseek_v41/expert_layout.py). Unset keeps the contiguous order.
     SGLANG_TPU_DSV41_FUSED_EP_LAYOUT = EnvStr(None)

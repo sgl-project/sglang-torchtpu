@@ -49,6 +49,7 @@ from sglang_tpu.hooks.encoder import (
     reject_encoder_dp,
 )
 from sglang_tpu.hooks.experimental_spec import hook_specs
+from sglang_tpu.hooks.fused_ep_live_rows import hook_specs as fused_ep_live_rows_hooks
 from sglang_tpu.hooks.glm5_next_vision import (
     attach_glm5_next_nextn_multimodal_forward,
     attach_glm5_next_vision_runner,
@@ -503,6 +504,9 @@ HOOKS.extend(server_prompt_ids_hooks())
 HOOKS.extend(attn_work_cap_hooks())
 # Shared-memory DP MLP-sync exchange (pass-through unless SGLANG_TPU_DP_SYNC_SHM).
 HOOKS.extend(dp_sync_shm_hooks())
+# Fused EP verify: route only the live rows (pass-through unless
+# SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS).
+HOOKS.extend(fused_ep_live_rows_hooks())
 # hybrid_arch.mambaish_config cached per model config (only with SGLANG_TPU_MAMBAISH_CONFIG_CACHE).
 HOOKS.extend(config_probe_cache_hooks())
 # After dsv4_hooks: the V4.1 pool hooks must be the outer wrapper.

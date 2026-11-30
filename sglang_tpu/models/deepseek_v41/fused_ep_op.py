@@ -1117,6 +1117,14 @@ def set_live_verify_rows(forward_batch, live_tokens: int) -> None:
     """
     if not is_dsv41_fused_ep_enabled():
         return
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS.get():
+        # The local count does not exist yet here (ModelRunner.forward derives it
+        # from the global one later), so keep the live count on the batch for
+        # apply_live_verify_rows, which sets the local count in that derivation.
+        setattr(forward_batch, LIVE_VERIFY_ROWS_ATTR, int(live_tokens))
+        return
     if getattr(forward_batch, "num_token_non_padded", None) is None:
         return
     from sglang_tpu.host_upload import device_scalar
@@ -1130,6 +1138,72 @@ def set_live_verify_rows(forward_batch, live_tokens: int) -> None:
     if getattr(forward_batch, "global_num_token_non_padded", None) is not None:
         forward_batch.global_num_token_non_padded = count
         forward_batch.global_num_token_non_padded_cpu = int(live_tokens)
+
+
+# Host int on a TARGET_VERIFY ForwardBatch: its live verify rows, left by
+# set_live_verify_rows (SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS) for
+# apply_live_verify_rows, which consumes it. An attribute, not a field: the compiled pytree never
+# carries it; only the device count it sets does.
+LIVE_VERIFY_ROWS_ATTR = "_dsv41_fused_ep_live_verify_rows"
+_LIVE_ROWS_LOGGED = [0]
+
+
+def _num_tokens_per_dp(forward_batch) -> int:
+    """The per-DP padded width ForwardBatch.set_local_num_token_non_padded uses."""
+    from sglang.srt.layers.dp_attention import dp_slot_in, require_mlp_tp_gather
+
+    counts = forward_batch.global_num_tokens_cpu
+    if counts is None:
+        return forward_batch._forward_num_tokens()
+    return counts[dp_slot_in(counts)] if require_mlp_tp_gather() else counts[0]
+
+
+def apply_live_verify_rows(forward_batch, *, sharded: bool) -> bool:
+    """Set the LOCAL num_token_non_padded from the live verify rows, in place of
+    ForwardBatch.set_local_num_token_non_padded's derivation; True if it did.
+
+    Only a TARGET_VERIFY batch tagged by set_live_verify_rows qualifies (the tag is
+    consumed) and only with a global count (dtype, device and shape come from it).
+    The count is the DP GROUP's live rows: core's host-int derivation
+    (compute_local_num_token_non_padded_cpu, same per-DP width) unsharded, because
+    fused EP masks by the group's rows on every member, never an attention-TP
+    sequence shard. At attention TP 1 the shard is the whole width, so this is the
+    same number; under the attention-TP2 token replica both pair members hold the
+    group's rows and the op splits them itself, so a per-rank shard count would mask
+    rank 1's routed rows. Computed on the host, so no eager device op runs. Only the
+    local count is set: fused EP's routing mask is its sole reader on a verify
+    batch; the global count keeps feeding the DP, attention and replay readers.
+    `sharded` (the forward's attn-TP stamp) is accepted and logged, not used.
+    """
+    from sglang.srt.model_executor.forward_batch_info import (
+        compute_local_num_token_non_padded_cpu,
+    )
+
+    live = forward_batch.__dict__.pop(LIVE_VERIFY_ROWS_ATTR, None)
+    count = getattr(forward_batch, "global_num_token_non_padded", None)
+    if live is None or count is None:
+        return False
+    from sglang_tpu.host_upload import device_scalar
+
+    local = compute_local_num_token_non_padded_cpu(
+        int(live), _num_tokens_per_dp(forward_batch), sharded=False
+    )
+    forward_batch.num_token_non_padded = device_scalar(
+        local, count.dtype, count.device
+    ).reshape(count.shape)
+    _LIVE_ROWS_LOGGED[0] += 1
+    n = _LIVE_ROWS_LOGGED[0]
+    if n <= 3 or n % 20000 == 0:
+        logger.info(
+            "fused EP live verify rows: used=True live=%d local=%d total=%s "
+            "sharded=%s (call %d)",
+            int(live),
+            local,
+            getattr(forward_batch, "global_num_token_non_padded_cpu", None),
+            sharded,
+            n,
+        )
+    return True
 
 
 def local_gating_logits(
