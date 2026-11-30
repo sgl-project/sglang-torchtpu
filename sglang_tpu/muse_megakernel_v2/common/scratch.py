@@ -10,6 +10,7 @@ from sglang_tpu.muse_megakernel_v2.common.config import MKConfig
 from sglang_tpu.muse_megakernel_v2.common.consts import (
     FP4_GROUP,
     FP4_PACK,
+    FP8_P_SUB,
     LANE,
     SMALL_ROWS,
 )
@@ -97,7 +98,7 @@ def _can_w2_attn_scratch(c: MKConfig) -> bool:
 
 def _use_attn_p_fp8(c: MKConfig) -> bool:
     return bool(
-        (c.attn_head_fp8 >= 2 and _can_w2_attn_scratch(c))
+        ((c.attn_head_fp8 >= 2 and _can_w2_attn_scratch(c)) or c.attn_fp8_pv > 0)
         and c.attn_pipe
         and c.attn_opt in (3, 4, 5)
         and c.kv_sal
@@ -543,7 +544,7 @@ def _scratch_plan_base(cfg: MKConfig):
             pltpu.VMEM(
                 (
                     2,
-                    c.attn_streams,
+                    c.attn_streams * (cpt // FP8_P_SUB if c.attn_fp8_pv == 2 else 1),
                     -(-(c.kv_heads * c.rows_per_req * c.g) // 8) * 8,
                     LANE,
                 ),
