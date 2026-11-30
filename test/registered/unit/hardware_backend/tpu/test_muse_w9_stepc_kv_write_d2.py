@@ -1664,7 +1664,7 @@ def test_wave11_step_c_rpa_plan_shared_and_large_b():
         max_num_seqs=256,
     )
     assert ok_512_256 is True
-    assert (cfg_512_256.loop_kind, cfg_512_256.num_slots, slot_512_256) == ("ring4k", 3, 8)
+    assert (cfg_512_256.loop_kind, cfg_512_256.num_slots, slot_512_256) == ("ring4k", 4, 8)
 
     _, _, _, _, ok_d2_256 = resolve_step_c_rpa_plan(
         "w8,s4,batchfull,g4k,foldcol",
@@ -4294,7 +4294,7 @@ def test_wave20_w36_b16_ring_grp_and_512b_shared64_vmem_guard():
     )
     assert ok_f16k256_no_lb is True
     assert (cfg_f16k256_no_lb.loop_kind, cfg_f16k256_no_lb.num_slots, slot_f16k256_no_lb) == (
-        "ring4k", 3, 8,
+        "ring4k", 4, 8,
     )
 
     _, _, _, _, ok_d2_swa256_no_lb = mkb.resolve_step_c_rpa_plan(
@@ -4788,7 +4788,7 @@ def test_wave22_w38_b256_3scope_b32_k2_and_512b_full32_aot():
         )
         assert ok_l is True, (layer_id, is_full, cfg_l)
         if is_full:
-            assert (cfg_l.loop_kind, cfg_l.num_slots, slot_l, grp_l) == ("ring4k", 3, 8, False)
+            assert (cfg_l.loop_kind, cfg_l.num_slots, slot_l, grp_l) == ("ring4k", 4, 8, False)
             full_ok += 1
         else:
             assert (cfg_l.loop_kind, cfg_l.num_slots, cfg_l.swabatch_group_size, slot_l, grp_l) == (
@@ -5513,9 +5513,9 @@ def test_wave25_w41_512b_g4s3_short2k_bd4_c8k_and_l61_hook():
     from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as mkk2
     from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
 
-    # 1. 512B Full ring4k slot_pg=8 (s=4 on B=32/64, s=3 on B=128/256) + short_full cap=1024 g=4 (w43 #6772).
+    # 1. 512B Full ring4k slot_pg=8 (s=4 on B=32..256, w43 #6772 + w54) + short_full cap=1024 g=4.
     rm512 = "w8,batchfull,g4k,foldcol,pbf16,batch2"
-    for B, want_s in ((32, 4), (64, 4), (128, 3), (256, 3)):
+    for B, want_s in ((32, 4), (64, 4), (128, 4), (256, 4)):
         cfg_f, one_f, spg_f, grp_f, ok_f = mkb.resolve_step_c_rpa_plan(
             rm512,
             sliding_window=None,
@@ -7312,8 +7312,7 @@ def test_wave32_w48_bd4_sh64_fp8_sub0_and_512b_b16_b8_shfp8_unsplit_aot():
         gc.collect()
 
     _aot_k2_w48(16, 64, True,  520, rm_bd4_fp8, rm_bd4_fp8, False)
-    # Wave-37 (w53): TP=8 B=16 512B sh16 K=2 promotes to c=8192 s=3 (12 MiB) via defer_b2_weights=True.
-    _aot_k2_w48(8,  16, False, 520, rm_512_fp8, rm_512_fp8, True, want_split=True)
+    _aot_k2_w48(8,  16, False, 520, rm_512_fp8, rm_512_fp8, True, want_split=False)
     _aot_k2_w48(8,   8, False, 520, rm_512_fp8, rm_512_fp8, True, want_split=False)
     _aot_k2_w48(8,  16, False, 520, f"{rm_512_bf16},c8192", rm_512_bf16, True, want_split=True)
     _aot_k2_w48(16, 16, False, 520, rm_512_fp8, rm_512_fp8, True, want_split=False)
@@ -8085,8 +8084,8 @@ def test_wave37_w53_defer_b2_weights_512b_sh16_sh64_d2_b128_aot():
     rm_d2_s3 = "w8,c4096,shared64,q256,shsplit,pbf16,batchfull,foldcol,noadapt,shfp8"
     rm_std = "w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4"
 
-    # 1. TP=8 512B B=16 shared16 K=2 (pps>=64) promotes to c=8192 s=3 sub=0 (12 MiB) for both shfp8 & !shfp8;
-    #    K=1, TP=16, pps<64, and explicit shc4096/s2 opt-outs stay c=4096.
+    # 1. TP=8 512B B=16 shared16 K=2 (pps>=64) stays c=4096 s=4 (8 MiB unsplit, defer_b2=False;
+    #    w54 reverted w53 c=8192 s=3 sub=0 after live SHARED_HOISTKV=1 + r8 XProf #8130 regression).
     for rm_m in (rm_512_fp8, rm_512_bf16):
         for pps_lc in (136, 264, 520):
             c16, _, spg16, _, ok16 = mkb.resolve_step_c_rpa_plan(
@@ -8094,8 +8093,8 @@ def test_wave37_w53_defer_b2_weights_512b_sh16_sh64_d2_b128_aot():
                 b_tokens=16, max_num_seqs=16, shared_group_size=16,
                 has_shared_prefix=True, world_size=8, k2_fused=True,
             )
-            assert ok16 and (c16.loop_kind, c16.chunk_sz, c16.num_slots, c16.sh_sub_chunk, spg16) == (
-                "shared16", 8192, 3, 0, 16,
+            assert ok16 and (c16.loop_kind, c16.chunk_sz, c16.num_slots, spg16) == (
+                "shared16", 4096, 4, 8,
             )
         for kw_keep in (
             dict(pages_per_seq=264, world_size=8, k2_fused=False),
@@ -8173,8 +8172,8 @@ def test_wave37_w53_defer_b2_weights_512b_sh16_sh64_d2_b128_aot():
         (64, True,  520, 4, rm_d2_s3,    False, False),
         (128, True, 264, 3, rm_std,      True,  False),
         (128, True,  20, 3, rm_std,      False, False),
-        (16, False, 520, 4, rm_512_fp8,  True,  False),
-        (16, False, 520, 4, rm_512_bf16, True,  False),
+        (16, False, 520, 4, rm_512_fp8,  False, False),
+        (16, False, 520, 4, rm_512_bf16, False, False),
         (8,  False, 520, 4, rm_512_bf16, True,  False),
         (8,  False, 520, 4, rm_512_fp8,  False, False),
     ]
@@ -8243,5 +8242,179 @@ def test_wave37_w53_defer_b2_weights_512b_sh16_sh64_d2_b128_aot():
         pfx = f"muse_w20_k2_rep_rpad_b{B_a}_tp8_" if rep else f"muse_w20_k2_rpad_b{B_a}_tp8_"
         assert pfx in hlo and "conditional(" not in hlo
         assert seen == [(want_def, want_spl)], (B_a, d2_a, pps_a, rm_a, seen, (want_def, want_spl))
+        jax.clear_caches()
+        gc.collect()
+
+
+def test_wave38_w54_512b_b128_b256_s4_and_sh16_revert_aot():
+    """Verify w54: (1) 512B B=128/256 Full ring4k s=3->4 (8 MiB unsplit) + opt-outs,
+    (2) TP=8 512B B=16 shared16 K=2 reverts to c=4096 s=4 (8 MiB unsplit, defer_b2=False)
+        even with SHARED_HOISTKV=1, while D2 B=16 stays unsplit (defer_b2=False),
+    (3) TPU7x <=63.94 MiB AOT + defer_b2_weights/split_b2_rpad spy across TP=8 & TP=16."""
+    import gc
+    import os
+    from unittest import mock
+    import jax
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import numpy as np
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as mkk2
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+
+    rm512 = "w8,batchfull,g4k,foldcol,pbf16,batch2"
+    rm_sh_fp8 = "w8,c4096,shared64,q256,shsplit,pbf16,batchfull,foldcol,noadapt,s4,shfp8"
+    rm_sh_bf16 = "w8,c4096,shared64,q256,shsplit,pbf16,batchfull,foldcol,noadapt,s4"
+    rm_std = "w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4"
+
+    # 1. Uncompressed 512B B=128/256 Full ring4k promotes s=3->4 (8 MiB <= 10 MiB unsplit) across
+    #    TP=8 & TP=16 and K=1 & K=2 while preserving short_full (cap=1024, g=4, s=4) and opt-outs.
+    for B_u in (128, 256):
+        for ws_u in (8, 16):
+            for k2_u in (False, True):
+                for pps_u in (20, 32):
+                    c_u, one_u, spg_u, grp_u, ok_u = mkb.resolve_step_c_rpa_plan(
+                        rm512, sliding_window=None, pages_per_seq=pps_u, phys_page_rows=512,
+                        b_tokens=B_u, max_num_seqs=B_u, allow_large_b=False,
+                        world_size=ws_u, k2_fused=k2_u,
+                    )
+                    assert ok_u and (not one_u) and (not grp_u)
+                    assert (c_u.loop_kind, c_u.num_slots, spg_u) == ("ring4k", 4, 8)
+                    sc_u, scap_u = mkb.resolve_step_c_short_full_plan(
+                        rm512, rpa_cfg=c_u, one_block_per_seq=one_u, bkv_slot_pages=spg_u,
+                        sliding_window=None, pages_per_seq=pps_u, phys_page_rows=512,
+                        b_tokens=B_u, max_num_seqs=B_u,
+                    )
+                    assert sc_u is not None and scap_u == 1024
+                    assert (sc_u.loop_kind, sc_u.num_slots, sc_u.max_ring_pages, sc_u.swabatch_group_size) == (
+                        "swabatch", 4, 2, 4,
+                    )
+        for opt_rm in (
+            f"{rm512},s3",
+            f"{rm512},s2",
+            "w8,batchfull,g4k,foldcol,pbf16,nobatch4",
+            "w8,batchfull,g4k,foldcol,pbf16,b1",
+        ):
+            c_o, _, spg_o, _, ok_o = mkb.resolve_step_c_rpa_plan(
+                opt_rm, sliding_window=None, pages_per_seq=32, phys_page_rows=512,
+                b_tokens=B_u, max_num_seqs=B_u, allow_large_b=False, world_size=8, k2_fused=True,
+            )
+            assert ok_o and (c_o.loop_kind, c_o.num_slots, spg_o) == ("ring4k", 3, 8)
+
+    # 2. TP=8 512B B=16 shared16 K=2 stays c=4096 s=4 (8 MiB unsplit, even with SHARED_HOISTKV=1);
+    #    D2 B=16 non-sh stays c=4096 s=4 (8K/1K) & c=8192 s=2 (LC) unsplit.
+    with mock.patch.dict(os.environ, {"SGLANG_TPU_RPA_V3_SHARED_HOISTKV": "1"}):
+        for rm_m in (rm_sh_fp8, rm_sh_bf16):
+            for pps_lc in (136, 264, 520):
+                c16, _, spg16, _, ok16 = mkb.resolve_step_c_rpa_plan(
+                    rm_m, sliding_window=None, pages_per_seq=pps_lc, phys_page_rows=512,
+                    b_tokens=16, max_num_seqs=16, shared_group_size=16,
+                    has_shared_prefix=True, world_size=8, k2_fused=True,
+                )
+                assert ok16 and (c16.loop_kind, c16.chunk_sz, c16.num_slots, spg16, c16.hoist_new_kv) == (
+                    "shared16", 4096, 4, 8, True,
+                )
+    for pps_k, want in ((20, (4096, 4, 4, 32)), (264, (8192, 2, 4, 64))):
+        ck, _, spgk, gvk, okk = mkb.resolve_step_c_rpa_plan(
+            rm_std, sliding_window=None, pages_per_seq=pps_k, phys_page_rows=256,
+            kv_pack_dense2=True, b_tokens=16, max_num_seqs=16, world_size=8, k2_fused=True,
+        )
+        assert okk and gvk and (ck.chunk_sz, ck.num_slots, ck.ring_group_size, spgk) == want
+
+    # 3. TPU7x <=63.94 MiB AOT + exact (defer_b2_weights, split_b2_rpad) spy across TP=8 & TP=16.
+    tpu8 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    mesh8 = Mesh(np.array(sorted(tpu8, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    tpu16 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh16 = Mesh(np.array(sorted(tpu16, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    s = jax.ShapeDtypeStruct
+    H, nrep = 8192, 8
+    orig_pc = pl.pallas_call
+
+    aot_cases = [
+        # (ws, B, d2, pps_a, dist_a, rm, allow_lb, want_defer, want_split)
+        (8,  16,  False, 540, 4, rm_sh_fp8,  False, False, False),
+        (8,  16,  False, 540, 4, rm_sh_bf16, False, False, False),
+        (8,  128, False,  32, 3, rm512,      False, False, False),
+        (8,  256, False,  32, 3, rm512,      False, False, False),
+        (16, 256, False,  32, 3, rm512,      True,  False, False),
+    ]
+    for ws_a, B_a, d2_a, pps_a, dist_a, rm_a, alb_a, want_def, want_spl in aot_cases:
+        mesh = mesh8 if ws_a == 8 else mesh16
+        rep = B_a <= 16
+        o_in = H // ws_a
+        qkv_c = 1280 if ws_a == 8 else 640
+        pre_c = (4096 // ws_a) if rep else 2048
+        post_c = (8192 // ws_a) if rep else 4096
+        n_loc = 256 // ws_a
+        phys = 256 if d2_a else 512
+        v_cols = 8 * H + pre_c + 4096 + 4096 + post_c + qkv_c + o_in
+        st_rows = B_a if rep else (B_a // (ws_a // 2))
+        n_pg_a = min(B_a * pps_a, 4096)
+
+        def _lay(npg):
+            return [
+                s((o_in, H), jnp.float8_e4m3fn), s((H, pre_c), jnp.float8_e4m3fn),
+                s((H, 256), jnp.bfloat16), s((1, 256), jnp.float32),
+                s((n_loc, 4096, 8192), jnp.float4_e2m1fn), s((n_loc, 8, 8192), jnp.bfloat16),
+                s((n_loc, 4096, 4096), jnp.float4_e2m1fn), s((n_loc, 8, 4096), jnp.bfloat16),
+                s((4096, post_c), jnp.float8_e4m3fn), s((H, qkv_c), jnp.float8_e4m3fn),
+                s((H, o_in), jnp.float8_e4m3fn), s((1, v_cols), jnp.float32),
+                s((npg, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            ]
+
+        rep_t = [
+            s((nrep, 4096, 8192), jnp.float4_e2m1fn), s((nrep, 8, 8192), jnp.bfloat16),
+            s((nrep, 4096, 4096), jnp.float4_e2m1fn), s((nrep, 8, 4096), jnp.bfloat16),
+            s((4, ws_a * nrep), jnp.int32),
+        ]
+        in_s = [
+            s((1,), jnp.int32), s((st_rows, H), jnp.float32), s((B_a, o_in), jnp.bfloat16),
+            s((B_a,), jnp.int32), s((B_a * pps_a,), jnp.int32), s((B_a + 1,), jnp.int32), s((B_a + 1,), jnp.int32),
+            s((dist_a,), jnp.int32), *_lay(n_pg_a), *_lay(B_a * 8),
+            s((B_a, 2, 128), jnp.float32), s((4,), jnp.float32), s((4,), jnp.float32),
+            *rep_t, *rep_t, s((B_a * 8,), jnp.int32), s((3,), jnp.int32),
+        ]
+        seen: list[tuple[bool, bool]] = []
+
+        def _spy_pc(fn, *args, **kwargs):
+            if hasattr(fn, "keywords"):
+                if "defer_b2_weights" in fn.keywords:
+                    seen.append((bool(fn.keywords["defer_b2_weights"]), bool(fn.keywords["split_b2_rpad"])))
+                elif "split_b2_rpad_a" in fn.keywords:
+                    seen.append((False, bool(fn.keywords["split_b2_rpad_a"])))
+            return orig_pc(fn, *args, **kwargs)
+
+        entry = mkk2.b1_moe_b2_rpad_k2_replicated_b16_jax if rep else mkk2.b1_moe_b2_rpad_k2_chip_sharded_jax
+        kw_ex = {} if rep else {"allow_large_b": alb_a}
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "0" if rep else "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "2" if rep else "1",
+                "SGLANG_TPU_RPA_V3_SHARED_HOISTKV": "1",
+                "SGLANG_TPU_KV_PACK_DENSE2": "1" if d2_a else "0",
+                "SGLANG_TPU_KV_PACK_BD4": "0",
+            },
+        ), mock.patch.object(pl, "pallas_call", side_effect=_spy_pc), jax.set_mesh(mesh):
+            sh = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh, P())) for x in in_s)
+            hlo = jax.jit(jax.shard_map(
+                lambda *a, _rm=rm_a, _d2=d2_a, _ws=ws_a, _en=entry, _ke=kw_ex: _en(
+                    *a[:8], *a[8:21], *a[21:34],
+                    cos_sin_step=a[34], page_indices_b=a[47], distribution_b=a[48],
+                    rep_w1_a=a[37], rep_s1_a=a[38], rep_w2_a=a[39], rep_s2_a=a[40], replica_meta_a=a[41],
+                    rep_w1_b=a[42], rep_s1_b=a[43], rep_w2_b=a[44], rep_s2_b=a[45], replica_meta_b=a[46],
+                    free_params_a=a[35], free_params_b=a[36], world_size=_ws,
+                    has_rope_a=False, has_rope_b=True,
+                    rpa_sliding_window_a=None, rpa_sliding_window_b=2049,
+                    rpa_mode_str_a=_rm, rpa_mode_str_b=_rm,
+                    kv_pack_dense2=_d2, kv_pack_bd4=False, replica_cost_mode="tiles",
+                    **_ke,
+                ),
+                mesh=mesh, in_specs=(P(),) * len(in_s), out_specs=(P(),) * 4, check_vma=False,
+            )).lower(*sh).compile().as_text()
+        pfx = f"muse_w20_k2_rep_rpad_b{B_a}_tp{ws_a}_" if rep else f"muse_w20_k2_rpad_b{B_a}_tp{ws_a}_"
+        assert pfx in hlo and "conditional(" not in hlo
+        assert seen == [(want_def, want_spl)], (ws_a, B_a, d2_a, pps_a, rm_a, seen, (want_def, want_spl))
         jax.clear_caches()
         gc.collect()
