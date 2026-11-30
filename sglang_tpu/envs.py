@@ -880,6 +880,12 @@ class TpuEnvs:
     # SGLANG_SHARED_EXPERT_TP1=1 (checked at startup). Read when the plugin
     # hooks are built; False registers nothing.
     SGLANG_TPU_DSV41_FUSED_EP = EnvBool(False)
+    # Indexer candidate publication: the Pallas block-max kernel reads each row tile's
+    # scores only up to its longest row (outputs unchanged) and serves the verify
+    # publishing tiles at the 1M width (PUBLISH_BLOCK_MAX_CLAMPED_CONFIG).
+    SGLANG_TPU_DSV41_PUBLISH_CLAMP = EnvBool(False)
+    # With PUBLISH_CLAMP: also clamp the prefill publishing tiles (the full clamp).
+    SGLANG_TPU_DSV41_PUBLISH_CLAMP_PREFILL = EnvBool(False)
     # Decoder SWA bounded replay: start the decoder tail at the last kv_source layer
     # (core's boundary) instead of after it. That layer's compressed KV
     # and index K are written for every row first (write_tail_source_kv); its
