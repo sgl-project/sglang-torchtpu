@@ -843,6 +843,12 @@ class TpuEnvs:
     # take the chunked combine (TPU microbenchmark: slower than the XLA epilogue at 96 rows,
     # faster at 128 and 240).
     SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED_MIN_ROWS = EnvInt(128)
+    # SparseCore ragged_gather_reduce (the TP fused_moe_op combine, e.g. the DSpark
+    # draft MoE): inputs with size(x)*bytes*2 below this many bytes take the
+    # TensorCore XLA fallback, the rest the SparseCore kernel. Unset keeps the
+    # built-in rule (below 0.6 x VMEM capacity), which also sends 1920-row draft
+    # combines (39 MB) to the fallback, an HBM-bound gather with an f32 intermediate.
+    SGLANG_TPU_RAGGED_GATHER_REDUCE_TC_MAX_BYTES = EnvInt(None)
     # Packed-FP4 MoE GMM2 (down projection, gmm_v2): take gmm_v2's VMEM-budgeted
     # calculate_tiling instead of the tuned-table lookup, which has no float4 entry and
     # falls back to tk512/tn1280. Same outputs; one K x N step per expert at V4.1's shapes.
