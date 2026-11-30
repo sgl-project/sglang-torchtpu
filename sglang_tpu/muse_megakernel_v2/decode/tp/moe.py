@@ -197,8 +197,13 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
             nslot, W13, W2 = c.expert_depth + 1, S["w13"], S["w2"]
         else:
             nslot = (c.expert_depth + 1) // 2
-            W13 = S["w13"].reshape(nslot, He // 4, 2 * Il)
-            W2 = S["w2"].reshape(nslot, Il // 4, He)
+            W13, W2 = S["w13"], S["w2"]
+            if (c.expert_depth + 1) % 2:
+                # an odd fp4 slot count: fp8 slot pairs leave the last slot out
+                W13 = W13.at[pl.ds(0, 2 * nslot)]
+                W2 = W2.at[pl.ds(0, 2 * nslot)]
+            W13 = W13.reshape(nslot, He // 4, 2 * Il)
+            W2 = W2.reshape(nslot, Il // 4, He)
         depth = nslot - 1
         # scale slabs: e4m3 block scales (fp4) or bf16 (fp4 folded, fp8 channel)
         S13 = S["w13s"]
@@ -775,11 +780,29 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                 lambda: pick_arm(arms[mid:], cnt),
             )
 
+        def static_pairs(lo, hi, carry):
+            """Few-row experts [lo, hi): an odd lo runs alone first (pairs start even),
+            then pairs, then a last odd expert."""
+            head = lo % 2
+            p0 = jnp.minimum(lo + head, hi)
+            carry = jax.lax.fori_loop(
+                lo, p0, functools.partial(ebody, part="few"), carry
+            )
+            n_p = (hi - p0) // 2
+            carry = jax.lax.fori_loop(
+                0, n_p, lambda t, cr: pair_body(p0 + 2 * t, cr, "few"), carry
+            )
+            return jax.lax.fori_loop(
+                p0 + 2 * n_p, hi, functools.partial(ebody, part="few"), carry
+            )
+
         def expert_run(lo, hi, carry, part=None):
             if not use_pair or (part == "many" and not pair_many):
                 return jax.lax.fori_loop(
                     lo, hi, functools.partial(ebody, part=part), carry
                 )
+            if part == "few" and c.ex_pair == 4:
+                return static_pairs(lo, hi, carry)
             cap = pair_buckets(part)[-1]
 
             def body(st):

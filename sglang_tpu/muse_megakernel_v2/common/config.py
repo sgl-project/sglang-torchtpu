@@ -109,8 +109,13 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     # qblock fp4: two compact experts per arm (one basic block), so the second's
     # pushes hide the first's MXU drain and y quantization. 1: pairs in both expert loops;
     # 2: few-row loop only, with one bucket (split_rows) so the loop code does not grow;
-    # 3: 2 plus c8 pairs in the many-row loop
+    # 3: 2 plus c8 pairs in the many-row loop; 4: 2 with the few-row pairs in a static loop
+    # (unsplit loops as 2)
     ex_pair: int = 0
+    # pair arms wait for the second expert's slabs between the two experts, not up front
+    ex_pair_late_wait: bool = False
+    # profiling only: fp4 expert arms skip their dots (y = 0), for an HBM-only expert loop
+    ex_nocomp: bool = False
     # in a step of at most few_rows_max rows (n_req * rows_per_req), the o-proj all-reduce is one
     # gather of those rows' partials (one latency phase instead of two) and the ffn-output
     # gather ships only those rows
@@ -347,9 +352,6 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
         )
         assert self.n_req * self.rows_per_req <= self.rows
         assert 1 <= self.stream_depth <= self.ring_slots - 1
-        assert "fp8" not in self.expert_kinds or (self.expert_depth + 1) % 2 == 0, (
-            "fp8 layers pair the expert slots"
-        )
         assert self.compact_rows in (0, 1, 2, 4, 8)
         assert self.expert_split in (0, 1, 2, 4)
         assert not self.expert_split or self.vec_route

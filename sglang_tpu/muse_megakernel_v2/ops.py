@@ -787,6 +787,10 @@ class MuseMegakernel(torch.nn.Module):
             and (rows <= _COMPACT4_MAX_ROWS or (opt and not tiled)),
             ex_bd_all=opt and not tiled,
             ex_pair=tpu_envs.SGLANG_TPU_MUSE_MK_EX_PAIR.get(),
+            ex_pair_late_wait=bool(
+                dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_PAIR_LATE_WAIT, 0)
+            ),
+            ex_nocomp=bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_NOCOMP, 0)),
         )
         if cfg.tiled_fold and tiled:
             do_fold = n_req * q > 2 and not (
