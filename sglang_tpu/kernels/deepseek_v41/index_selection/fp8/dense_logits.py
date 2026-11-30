@@ -60,12 +60,8 @@ class _DenseKernel:
         self.mxu_size, self.sublanes = info.mxu_column_size, info.num_sublanes
         self.q, weights, self.pool, self.table = inputs
         buffers, semaphores = scratch
-        self.queries, keys, self.scores, self.counts, self.pages, self.padding = (
-            buffers[:6]
-        )
-        self.read_sem, self.write_sem, self.q_sem, self.page_sem, self.pad_sem = (
-            semaphores[:5]
-        )
+        self.queries, keys, self.scores, self.counts, self.pages = buffers[:5]
+        self.read_sem, self.write_sem, self.q_sem, self.page_sem = semaphores[:4]
         self.weights = pltpu.annotate(weights, no_store=True)
         self.keys = pltpu.annotate(keys, no_store=True)
         self.tokens, self.heads, self.dim = self.q.shape
@@ -102,15 +98,10 @@ class _DenseKernel:
         _dma_rows(self.q, dst, sem, query.count, wait, src_start=query.start)
 
     def release_outputs(self, pair):
-        # counts: rows pending per score slot [0, 4), [4, 6) unused and
-        # -inf padding row copies [6, 8) per query slot.
+        # counts: rows pending per score slot [0, 4); [4, 8) unused.
         for slot in (2 * pair, 2 * pair + 1)[: self.tiles]:
             src = self.scores.at[slot]
             _dma_rows(src, src, self.write_sem.at[slot], self.counts[slot], wait=True)
-        src = self.padding.at[pl.ds(0, 1)]
-        dst = self.out.at[pl.ds(0, 1), pl.ds(0, self.key_tile)]
-        row = pltpu.make_async_copy(src, dst, self.pad_sem.at[pair])
-        lax.fori_loop(0, self.counts[6 + pair], lambda i, _: row.wait(), None)
 
     def load_page(self, i, page_slot, slot):
         record = self.page_record(i, page_slot)
@@ -173,7 +164,6 @@ class _DenseKernel:
             initial.append(self.next_query(initial[-1]))
         for slot in range(8):
             self.counts[slot] = zero
-        self.padding[...] = jnp.full(self.padding.shape, -jnp.inf, jnp.float32)
         self.copy_queries(initial[0], 0, zero=True)
         tiles = tuple(self.live_tiles(q) for q in initial)
         ready = jnp.int32(-1) if self.reuse_keys else zero
@@ -350,14 +340,6 @@ class _QueryBlock:
             lax.cond(prefetch, partial(score, True), partial(score, False))
         self.publish(tile)
 
-    def pad_tile(self, tile, _):
-        # Unscored tiles copy from a constant -inf buffer, so their writes
-        # need not wait for the scored tiles' writes to drain.
-        k = self.k
-        dst = k.out.at[:, pl.ds(tile * k.key_tile, k.key_tile)]
-        sem = k.pad_sem.at[self.q_slot]
-        _dma_rows(k.padding, dst, sem, self.query.count, dst_start=self.first_row)
-
     def run(self):
         k, query, q_slot = self.k, self.query, self.q_slot
         k.copy_queries(self.following, 1 - q_slot, zero=True)
@@ -396,8 +378,8 @@ class _QueryBlock:
         for local in range(min(k.tiles, 2)):
             live = jnp.where(self.tile_count > local, query.count, 0)
             k.counts[2 * q_slot + local] = live
-        lax.fori_loop(self.tile_count, k.tiles, self.pad_tile, None)
-        k.counts[6 + q_slot] = (k.tiles - self.tile_count) * query.count
+        # Tiles past this query tile's longest row are left unwritten: every
+        # reader bounds its reads by the row lengths.
 
         ready = jnp.minimum(2, self.next_tiles + self.ahead_tiles)
         if k.reuse_keys:
@@ -437,7 +419,12 @@ def fp8_paged_mqa_logits(
     query_count: int | None = None,
     reuse_keys: bool = False,
 ) -> jax.Array:
-    """Return FP32 scores for the query window, with invalid positions set to -inf.
+    """Return FP32 scores for the query window.
+
+    Each row's positions up to the end of the last key tile its query tile
+    scores are valid scores or -inf; whole key tiles past the longest row of a
+    query tile are not written, so output beyond a row's length is undefined
+    (callers must bound reads by context_lens).
 
     Args:
         q: FP8 E4M3FN [T,32,128], in request order.
@@ -491,9 +478,8 @@ def fp8_paged_mqa_logits(
             pltpu.VMEM((4, tile, config.key_tile), jnp.float32),
             pltpu.SMEM((8,), jnp.int32),
             pltpu.SMEM((4 * page_count,), jnp.int32),
-            pltpu.VMEM((tile, config.key_tile), jnp.float32),
         ),
-        tuple(dma(s) for s in ((config.key_buffers,), (4, tile), (2,), (4,), (2,))),
+        tuple(dma(s) for s in ((config.key_buffers,), (4, tile), (2,), (4,))),
     )
     hbm, vmem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM))
     inputs = (q, weights * q_scale, banks, table)

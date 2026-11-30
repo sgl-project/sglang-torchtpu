@@ -23,6 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from sglang_tpu.kernels.deepseek_v41.index_selection import block_topk, streaming_topk
 from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.cache import (
     PAGE_ROWS,
     PackedFP8Layout,
@@ -31,8 +32,15 @@ from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.cache import (
 from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import (
     fp8_paged_mqa_logits,
 )
+from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
+    PACKED_FP8_MQA_CONFIG,
+    paged_mqa_key_tile,
+)
 from sglang_tpu.kernels.deepseek_v41.index_selection.selection import (
+    _publish_candidate_blocks,
     select_fp8_indexer_jax,
+    select_indices_jax,
+    topk_reconstruction_threshold,
 )
 
 
@@ -95,6 +103,9 @@ def test_paged_mqa_logits_matches_reference(page_size, max_model_len):
         cache_layout=layout,
     )
     scores = np.asarray(result)
+    key_tile = paged_mqa_key_tile(
+        max_model_len, page_size, PACKED_FP8_MQA_CONFIG.key_tile
+    )
 
     position = np.arange(max_model_len)
     for request in range(len(counts)):
@@ -112,7 +123,10 @@ def test_paged_mqa_logits_matches_reference(page_size, max_model_len):
         )
         visible = (position[None] < lengths[rows][:, None]) & (pages >= 0)[None]
         actual = scores[rows]
-        np.testing.assert_array_equal(np.isneginf(actual), ~visible)
+        # Whole key tiles past a query tile's longest row are not written; up
+        # to the end of each row's own last key tile the output is defined.
+        defined = position[None] < -(-lengths[rows][:, None] // key_tile) * key_tile
+        np.testing.assert_array_equal(np.isneginf(actual)[defined], ~visible[defined])
         np.testing.assert_allclose(
             actual[visible], expected[visible], rtol=2e-2, atol=2e-2 * expected.max()
         )
@@ -183,6 +197,60 @@ def test_unsorted_requests_select_own_pages():
         kth = np.sort(visible)[-topk]
         tolerance = 2e-2 * np.abs(visible).max()
         assert visible[ids].min() >= kth - tolerance, row
+
+
+# The dense kernel leaves key tiles past a query tile's longest row unwritten
+# (stale HBM, possibly NaN). Every reader of its scores must bound its reads by
+# the row lengths: poisoned positions past each length must not change a result.
+@pytest.mark.parametrize("poison", [np.nan, 3.0e38])
+def test_score_readers_ignore_positions_past_lengths(poison):
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore readers require TPU")
+    rows, width, topk, count, block = 48, 65536, 512, 2048, 8
+    rng = np.random.default_rng(29)
+    clean = rng.normal(size=(rows, width)).astype(np.float32)
+    lengths = rng.integers(topk + 1, width + 1, rows).astype(np.int32)
+    lengths[:4] = width
+    past = np.arange(width)[None] >= lengths[:, None]
+    clean[past] = -np.inf
+    poisoned = np.where(past, np.float32(poison), clean)
+    clean, poisoned = jnp.asarray(clean), jnp.asarray(poisoned)
+    n = jnp.asarray(lengths)
+
+    def same_sets(a, b):
+        a, b = np.asarray(a), np.asarray(b)
+        for row in range(rows):
+            np.testing.assert_array_equal(
+                np.sort(a[row][a[row] >= 0]), np.sort(b[row][b[row] >= 0]), str(row)
+            )
+
+    stream = jax.jit(
+        lambda s, n: streaming_topk.streaming_topk(
+            s,
+            valid_lengths=n.reshape(-1, 1),
+            k=topk,
+            exclude_neg_inf=True,
+            unordered=True,
+            reconstruct_threshold=topk_reconstruction_threshold(topk),
+        )
+    )
+    same_sets(stream(clean, n), stream(poisoned, n))
+    publish = jax.jit(lambda s, n: _publish_candidate_blocks(s, n, count, block, True))
+    same_sets(publish(clean, n), publish(poisoned, n))
+    if block_topk.is_supported(rows, width, topk, block):
+        ranked = jax.jit(
+            lambda s, n: block_topk.block_topk(
+                s, n, k=topk, block_size=block, publish=count
+            )
+        )
+        for a, b in zip(ranked(clean, n), ranked(poisoned, n)):
+            same_sets(a, b)
+    fallback = jax.jit(
+        lambda s, n: select_indices_jax(
+            s, n, jnp.empty((rows, 0), jnp.int32), topk, block, False, False, True
+        )[0]
+    )
+    same_sets(fallback(clean, n), fallback(poisoned, n))
 
 
 if __name__ == "__main__":
