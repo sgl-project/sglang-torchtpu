@@ -51,6 +51,7 @@ from sglang_tpu.compilation.compiled_forward_shim import _REAL_B_KEY
 from sglang_tpu.experimental.speculative.idle_step import in_idle_step
 from sglang_tpu.fused_eager import fused_eager_ops, submit
 from sglang_tpu.models.deepseek_v41.decoder_replay import (
+    DECODER_ROW_BUCKETS,
     DecoderTail,
     TailView,
     tail_gather_scatter_enabled,
@@ -1611,21 +1612,6 @@ class DSV41TPUAttnBackend(AttentionBackend):
         self.last_candidate_consumer = (
             {} if self.is_dspark_draft else self._last_candidate_consumers(config)
         )
-        # layer_id -> (group's first layer, group's last layer) of main-KV gathers.
-        self.gather_groups = (
-            {}
-            if self.is_dspark_draft
-            else main_gather_groups(
-                compress_ratios=config.compress_ratios,
-                index_source_layer_ids=config.index_source_layer_ids,
-                source_layer_of=self.token_to_kv_pool.source_layer_of,
-                layer_ids=[
-                    i
-                    for i, item in enumerate(self.token_to_kv_pool.layer_mapping)
-                    if item is not None
-                ],
-            )
-        )
         from sglang.srt.runtime_context import get_exec
 
         # Decoder SWA bounded replay (decoder_replay.py): target extends only.
@@ -1639,14 +1625,30 @@ class DSV41TPUAttnBackend(AttentionBackend):
             for r in self.low_ratios
             if r in config.compress_ratios[late : config.num_hidden_layers]
         )
-        if self.decoder_replay:
-            # Decoder-replay tails gather per layer (_attend_main), so no gather
-            # group may carry an encoder layer's gather into the decoder layers.
-            self.gather_groups = {
-                layer_id: (first, min(last, late - 1))
-                for layer_id, (first, last) in self.gather_groups.items()
-                if layer_id < late
-            }
+        self.gather_groups = {}
+        self.tail_gather_groups = {}
+        if not self.is_dspark_draft:
+
+            def groups(layer_ids):
+                return main_gather_groups(
+                    compress_ratios=config.compress_ratios,
+                    index_source_layer_ids=config.index_source_layer_ids,
+                    source_layer_of=self.token_to_kv_pool.source_layer_of,
+                    layer_ids=layer_ids,
+                )
+
+            local_layers = [
+                i
+                for i, item in enumerate(self.token_to_kv_pool.layer_mapping)
+                if item is not None
+            ]
+            if self.decoder_replay:
+                # The compact tail has its own selection rows and buffer lifetime.
+                # Split even when the KV source and index selector span the cut.
+                self.gather_groups = groups([i for i in local_layers if i < late])
+                self.tail_gather_groups = groups([i for i in local_layers if i >= late])
+            else:
+                self.gather_groups = groups(local_layers)
         # layer_id -> fp32 [cos | sin] table; forward only sees the RadixAttention.
         # Attention layer id -> the module owning that layer's freqs_cis buffer.
         # The table is read through the owner at call time, so the direct tracer
@@ -2442,12 +2444,17 @@ class DSV41TPUAttnBackend(AttentionBackend):
         """Main-KV attention; a gather group's first layer gathers the selected
         records and keeps them for the group's later layers."""
         layer_id = layer.layer_id
-        first, last = self.gather_groups.get(layer_id, (layer_id, layer_id))
-        # Decoder-replay tails take the extend tiling (ops.csa2.attention), which
-        # keeps no gathered KV, so each tail layer gathers its own records.
         extend_tiling = metadata is self._decoder_tail
+        groups = self.gather_groups
         if extend_tiling:
-            first = last = layer_id
+            # Each retained row holds 512 x 128 int32 words plus scales.
+            # Limit the live buffer to the compact replay buckets (~129 MiB).
+            groups = (
+                self.tail_gather_groups
+                if metadata.positions.shape[0] in DECODER_ROW_BUCKETS
+                else {}
+            )
+        first, last = groups.get(layer_id, (layer_id, layer_id))
         common = dict(
             swa_pages=swa,
             swa_meta=metadata.swa_meta,
@@ -2468,7 +2475,9 @@ class DSV41TPUAttnBackend(AttentionBackend):
             if layer_id >= last:
                 # Released after its last reader; kept, it outlives the forward.
                 metadata.gathered_main.pop(first)
-            return self.csa2_ops.attention_gathered(q, gathered, **common)
+            return self.csa2_ops.attention_gathered(
+                q, gathered, extend_tiling=extend_tiling, **common
+            )
 
         selected = metadata.selected.get(compress_ratio)
         if selected is None:

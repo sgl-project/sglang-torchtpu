@@ -476,6 +476,7 @@ class _Run:
         be.decoder_replay = mode != "full"
         be.decoder_low_ratios = (1,)
         be.gather_groups = {}
+        be.tail_gather_groups = {}
         self.backend = be
 
         model = object.__new__(DeepseekV4Model)

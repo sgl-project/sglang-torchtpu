@@ -302,6 +302,7 @@ def _attend_gathered(
     metadata: jax.Array,
     compress_ratio: int,
     scale: float,
+    extend_tiling: bool = False,
 ) -> jax.Array:
     """Main attention over KV a group's first layer already gathered."""
     return csa2(
@@ -317,7 +318,7 @@ def _attend_gathered(
         main_lengths=counts,
         scale=scale,
         compress_ratio=compress_ratio,
-        bq=_bq(q.shape[0]),
+        bq=16 if extend_tiling else _bq(q.shape[0]),
     )
 
 
@@ -628,8 +629,6 @@ def attention(
         raise ValueError("non-causal SWA bounds serve ratio-0 layers without main KV")
     if keep_gathered and main is None:
         raise ValueError("keep_gathered needs main KV")
-    if keep_gathered and extend_tiling:
-        raise ValueError("keep_gathered runs the default tiling only")
     cos_sin = cos_sin.float()
     common = (_i32(query_start_loc), _i32(positions), sink.float(), cos_sin)
     if swa_bounds is not None:
@@ -658,7 +657,9 @@ def attention(
     )
     if not keep_gathered:
         return _op("attend_main_extend" if extend_tiling else "attend_main")(*args)
-    out, gathered_words, gathered_scales, counts = _op("gather_attend_main")(*args)
+    out, gathered_words, gathered_scales, counts = _op("gather_attend_main")(
+        *args, extend_tiling
+    )
     return out, (gathered_words, gathered_scales, counts)
 
 
@@ -673,6 +674,8 @@ def attention_gathered(
     cos_sin: torch.Tensor,
     compress_ratio: int,
     scale: float,
+    *,
+    extend_tiling: bool = False,
 ) -> torch.Tensor:
     """``attention`` with ``main`` over ``gathered`` = (words [T, 512, 128] i32,
     scales [T, 512] FP32, counts [T] i32) from ``attention(keep_gathered=True)``.
@@ -698,4 +701,5 @@ def attention_gathered(
         _i32(swa_meta),
         int(compress_ratio),
         float(scale),
+        extend_tiling,
     )
