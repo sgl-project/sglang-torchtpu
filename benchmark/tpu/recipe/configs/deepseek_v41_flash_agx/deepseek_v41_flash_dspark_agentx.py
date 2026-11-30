@@ -12,8 +12,8 @@ only what their concurrency needs.
 Global values are divided by attn_dp_size (8) per rank.
 """
 
-from copy import deepcopy
 import importlib
+from copy import deepcopy
 
 from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark import (
     CONFIG as DSPARK_CONFIG,
