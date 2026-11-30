@@ -171,6 +171,20 @@ class KernelConfig:
     # core-0-to-core-0 delivery hold every token owner's output round). The
     # same bits in the same host slots (bit-identical).
     moe_host_round_odd_cores: bool = False
+    # 8-row scheduled steal steps (expert_steal with decode_presorted_routing):
+    # the second expert pair's initial slab copies start in the expert
+    # stream's first iteration, once the first expert's gate/up slabs have
+    # landed, instead of with the first pair's at routing, so the first
+    # pair's slabs do not share the HBM with the second pair's (in traces the
+    # first iteration waits ~0.8 us for its slabs, later ones ~0.2 us). The
+    # same slabs into the same slots (bit-identical).
+    moe_deferred_second_pair: bool = False
+    # Steps with moe_token_parallel_up: the latent-up weight copy starts once
+    # the last expert pair's first gate/up slabs have landed instead of at the
+    # start of that pair's iteration, so it no longer competes with them (in
+    # traces the last iteration waits ~0.8 us for its slabs, middle ones
+    # ~0.2 us). The same bytes (bit-identical).
+    moe_latent_up_after_slabs: bool = False
     # Serving batches beyond the powers of two, by request count: plain
     # decode and three-draft verifies (e.g. "48" / "12"; multiples of 16 rows
     # take the staged MoE paths).

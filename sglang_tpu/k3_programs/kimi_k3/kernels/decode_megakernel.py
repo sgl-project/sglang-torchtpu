@@ -1357,6 +1357,8 @@ def _run_routed_expert_stream(
     progress=None,
     expert_schedule=None,
     stolen=None,
+    defer_second_pair=False,
+    after_gate_up=None,
 ):
     """Execute the next route shared by any ready batch rows.
 
@@ -1382,10 +1384,19 @@ def _run_routed_expert_stream(
     iteration. With ``stolen.timing`` (expert_steal.modelled_moves) they run
     just before the last own pair when that pair starts at position 4 or
     later and the model has their slabs landed in time (SCHEDULE_OWN_COUNT).
+
+    ``defer_second_pair`` (KernelConfig.moe_deferred_second_pair; 8 rows on
+    the schedule, the caller started only the first pair's copies): the
+    first iteration starts the next pair's copies (schedule positions 2 and
+    3, own experts) once its first expert's gate/up slabs have landed.
+    ``after_gate_up(iteration)`` runs at that point of every iteration (in
+    the branch that runs, once).
     """
     batch_size, selected_expert_count = selected_experts.shape
     if stolen is not None and expert_schedule is None:
         raise ValueError("Stolen experts run on the expert schedule")
+    if defer_second_pair and (expert_schedule is None or batch_size != 8):
+        raise ValueError("The deferred second pair needs the 8-row expert schedule")
 
     def accumulator(expert):
         """The FP32 output ``expert``'s weighted rows are added to."""
@@ -2345,6 +2356,52 @@ def _run_routed_expert_stream(
                 def prefetch_fourth():
                     _start_async_copies(fourth_copies)
 
+                # Work run once this pair's first expert's gate/up slabs have
+                # landed (_WaitThen on its gate/up scales, the last of those
+                # waits on every path).
+                gate_up_hooks = []
+                if defer_second_pair:
+                    # The first iteration's next pair (positions 2 and 3,
+                    # before any stolen expert), deferred by the caller.
+                    deferred_third = has_third & (iteration == 0)
+                    deferred_fourth = has_fourth & (iteration == 0)
+                    if stolen is not None:
+                        deferred_third &= third_expert < stolen.first_expert
+                        deferred_fourth &= fourth_expert < stolen.first_expert
+
+                    def start_deferred_pair():
+                        @pl.when(deferred_third)
+                        def deferred_third_copies():
+                            _start_async_copies(third_copies)
+
+                        @pl.when(deferred_fourth)
+                        def deferred_fourth_copies():
+                            _start_async_copies(fourth_copies)
+
+                    gate_up_hooks.append(start_deferred_pair)
+                if after_gate_up is not None:
+                    gate_up_hooks.append(functools.partial(after_gate_up, iteration))
+
+                def with_gate_up_hooks(copies, when=None):
+                    """``copies`` whose gate/up-scales wait then runs the hooks
+                    (``when``: only if it holds)."""
+                    if not gate_up_hooks:
+                        return copies
+
+                    def hooks():
+                        for hook in gate_up_hooks:
+                            hook()
+
+                    then = hooks if when is None else (lambda: pl.when(when)(hooks))
+                    return SimpleNamespace(
+                        **{
+                            **vars(copies),
+                            "gate_up_scales": _WaitThen(copies.gate_up_scales, then),
+                        }
+                    )
+
+                first_copies = with_gate_up_hooks(first_copies)
+
                 if stolen is not None:
                     # Stolen experts in the copy window (this pair and the
                     # next) not copied in yet: from staging, this pair's after
@@ -2713,7 +2770,9 @@ def _run_routed_expert_stream(
                                 run_expert_in_passes(
                                     pick(first, first_rows, second_rows),
                                     pick(first, first_slot_mask, second_slot_mask),
-                                    copy_expert(expert, slot),
+                                    with_gate_up_hooks(
+                                        copy_expert(expert, slot), when=first
+                                    ),
                                     pick(first, first_row_count, second_row_count),
                                     slot,
                                     paired_gate=compact_overflow,
@@ -3031,6 +3090,23 @@ class _ScopedWait:
             self.copy.wait()
 
 
+class _WaitThen:
+    """An async copy whose wait then runs ``then()`` (work that must follow
+    the copy's landing, e.g. starting the next copies)."""
+
+    def __init__(self, copy, then):
+        if copy is None:
+            raise ValueError("_WaitThen needs a copy")
+        self.copy, self.then = copy, then
+
+    def start(self):
+        self.copy.start()
+
+    def wait(self):
+        self.copy.wait()
+        self.then()
+
+
 class _CopyGroup:
     """Several async copies started and waited as one (EP16/TP2 half experts)."""
 
@@ -3131,7 +3207,15 @@ class _ExpertStealStep:
         )
 
     def begin_scheduled(
-        self, planner, tag, *, schedule, copy_expert, slot_count, gate_up_first_pair
+        self,
+        planner,
+        tag,
+        *,
+        schedule,
+        copy_expert,
+        slot_count,
+        gate_up_first_pair,
+        defer_second_pair=False,
     ):
         """``begin``, the initial expert copies and the expert schedule
         (_start_initial_expert_weight_copies, _start_expert_schedule) with
@@ -3149,6 +3233,8 @@ class _ExpertStealStep:
         count move to scalars together (independent moves, no
         vector-scalar-vector chain). Gate/up copies of the first pair go out
         before the packet and the slab pushes when ``gate_up_first_pair``.
+        With ``defer_second_pair`` only the first pair's copies start (the
+        stream starts the next pair's, ``_run_routed_expert_stream``).
         Returns the routes, as ``begin``."""
         first_pair = min(2, slot_count)
         # The first pair's families before the packet, and after it.
@@ -3211,8 +3297,9 @@ class _ExpertStealStep:
         if gate_up_first_pair:
             for slot in range(first_pair):
                 start_copies(slot, slot < own_count, families[1])
-        for slot in range(first_pair, slot_count):
-            start_copies(slot, slot < own_count, {})
+        if not defer_second_pair:
+            for slot in range(first_pair, slot_count):
+                start_copies(slot, slot < own_count, {})
         schedule.staging[...] = table
         schedule.copy.start()
         return routes
@@ -3622,6 +3709,12 @@ TOKEN_PARALLEL_UP = _config().moe_token_parallel_up
 # Its expert stream, steal combine and routed send in one overlay region
 # (KernelConfig.moe_routed_send_in_expert_region).
 ROUTED_SEND_IN_EXPERT_REGION = _config().moe_routed_send_in_expert_region
+# KernelConfig.moe_deferred_second_pair: the 8-row scheduled steal steps start
+# the second expert pair's slab copies in the stream's first iteration.
+DEFERRED_SECOND_PAIR = _config().moe_deferred_second_pair
+# KernelConfig.moe_latent_up_after_slabs: the token-parallel tail's latent-up
+# copy starts once the last pair's first gate/up slabs have landed.
+LATENT_UP_AFTER_SLABS = _config().moe_latent_up_after_slabs
 # Its output round waited in the next layer (KernelConfig.
 # moe_output_round_next_layer; the stack decides per step).
 OUTPUT_ROUND_NEXT_LAYER = _config().moe_output_round_next_layer
@@ -4588,6 +4681,15 @@ def moe(
         and selected_expert_count == 16
         and expert_count == 896
     )
+    # KernelConfig.moe_deferred_second_pair: the scheduled steal's 8-row steps
+    # start the second pair's slabs from the stream (begin_scheduled skips them).
+    defer_second_pair = (
+        DEFERRED_SECOND_PAIR
+        and presorted_routing
+        and steal_step is not None
+        and expert_schedule is not None
+        and batch_size == 8
+    )
     overlap_router_latent = (
         (overlap_router_latent or presorted_routing)
         and overlap_latent_gather
@@ -4854,6 +4956,7 @@ def moe(
                     copy_expert=copy_expert,
                     slot_count=expert_prefetch_slot_count,
                     gate_up_first_pair=late_shared_down,
+                    defer_second_pair=defer_second_pair,
                 )
                 return (*routes, probability_totals)
             # Plan, send the packet and push the given slabs first.
@@ -5534,6 +5637,7 @@ def moe(
                 progress=poll_shared,
                 expert_schedule=expert_schedule,
                 stolen=None if steal_step is None else steal_step.stream_hooks(),
+                defer_second_pair=defer_second_pair,
             )
 
         @pl.when(progress_state[0] == 0)
@@ -5542,7 +5646,7 @@ def moe(
                 finish_shared_reduction(payload)
             progress_state[0] = 1
 
-    def run_expert_stream(progress=None):
+    def run_expert_stream(progress=None, after_gate_up=None):
         with _phase("p4_experts"):
             _run_routed_expert_stream(
                 latent_vmem,
@@ -5568,6 +5672,8 @@ def moe(
                 progress=progress,
                 expert_schedule=expert_schedule,
                 stolen=None if steal_step is None else steal_step.stream_hooks(),
+                defer_second_pair=defer_second_pair,
+                after_gate_up=after_gate_up,
             )
 
     # KernelConfig.moe_routed_send_in_expert_region: the token-parallel tail's
@@ -5599,7 +5705,12 @@ def moe(
                 latent_output_copy.start()
                 started[0] = 1
 
-        run_expert_stream(start_with_last_pair)
+        if LATENT_UP_AFTER_SLABS:
+            # Once the last pair's first gate/up slabs have landed: the copy
+            # then follows them instead of sharing the HBM with them.
+            run_expert_stream(after_gate_up=start_with_last_pair)
+        else:
+            run_expert_stream(start_with_last_pair)
 
         @pl.when(started[0] == 0)
         def start_without_pairs():
