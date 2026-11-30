@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Numerics checks of the K3 programs (``check spec`` / ``check handoff`` /
 ``check packing`` / ``check greedy``; ``check moe``: check_moe; ``check embed``:
-check_embed; ``check mlaproj``: check_mlaproj).
+check_embed; ``check mlaproj``: check_mlaproj; ``check kda``: check_kda).
 
 **spec** drives the decoder (``KimiDecoder``) as the runner does, over stand-in
 unified pools, and checks greedy DSpark against plain greedy decode (the streams
@@ -122,6 +122,11 @@ def add_arguments(parser) -> None:
     )
 
     add_mlaproj_arguments(sub)
+    from sglang_tpu.k3_programs.tools.check_kda import (
+        add_arguments as add_kda_arguments,
+    )
+
+    add_kda_arguments(sub)
     greedy = sub.add_parser(
         "greedy", help="real prompts replayed on the decoder, then greedy tokens"
     )
@@ -165,6 +170,10 @@ def run(args, records: harness.Records) -> None:
         from sglang_tpu.k3_programs.tools.check_mlaproj import run_mlaproj
 
         return run_mlaproj(args, records)
+    if args.check == "kda":
+        from sglang_tpu.k3_programs.tools.check_kda import run_kda
+
+        return run_kda(args, records)
     {
         "spec": run_spec,
         "handoff": run_handoff,

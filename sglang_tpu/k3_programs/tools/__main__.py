@@ -21,6 +21,8 @@ Commands (Kimi-K3; see each module's docstring):
                                 psum_scatter
     check mlaproj               the MLA shared projections on each rank's rows
                                 against every row
+    check kda --variant F=V     the fused KDA layer, installed config vs variant,
+                                bit for bit
     profile decode|prefill ...  the bench's cases with an xprof trace (--trace) and,
                                 with --llo DIR, the compiled LLO of every op (fresh
                                 compile caches, so nothing is skipped)
