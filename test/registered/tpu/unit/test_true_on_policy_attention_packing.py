@@ -7,7 +7,7 @@ from sglang.test.ci.ci_register import register_tpu_ci
 
 # About 55 s of attention kernel compiles; the other kernel cases are in test_true_on_policy_kernels.py.
 register_tpu_ci(
-    est_time=70,
+    est_time=300,
     suite="nightly-tpu-4-v7",
     nightly=True,
     chips=1,

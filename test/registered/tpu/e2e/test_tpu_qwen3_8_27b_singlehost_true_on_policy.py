@@ -9,7 +9,7 @@ from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.tpu.utils.server_test_suite import resolve_tpu_model_path
 
 register_tpu_ci(
-    est_time=600,
+    est_time=190,
     suite="stage-b-test-tpu-4-v7",
     labels=["singlehost", "qwen3.8-27b", "accuracy", "logprob", "seq-along-lane"],
 )
