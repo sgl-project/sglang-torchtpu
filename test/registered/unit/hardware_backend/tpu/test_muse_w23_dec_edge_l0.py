@@ -519,16 +519,18 @@ def test_w28_w8_tp16_r8_ici_pipe_and_edge_aot():
     # 2. Offline TPU7x AOT checks across TP=8 and TP=16 edge shapes (<= 3.3 MB IMEM).
     topo8 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu")
     topo16 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu")
-    for ws, topo, B, is_rep, bd4, qkv_c, gate_c, rmode in (
-        (8, topo8, 64, False, False, 1280, 1024, "w8,c1024,batchfull,dyn4k"),
-        (16, topo16, 16, True, True, 640, 512, "tp16"),
-        (16, topo16, 64, False, False, 640, 512, "tp16"),
-        (16, topo16, 64, False, True, 640, 512, "tp16"),
-        (16, topo16, 128, False, True, 640, 512, "tp16"),
-        (16, topo16, 256, False, True, 640, 512, "tp16"),
+    for ws, topo, B, is_rep, d2, bd4, qkv_c, gate_c, rmode in (
+        (8, topo8, 32, False, False, False, 1280, 1024, "w8,c1024,batchfull,dyn4k"),
+        (8, topo8, 32, False, True, False, 1280, 1024, "w8,c1024,batchfull,dyn4k"),
+        (8, topo8, 64, False, False, False, 1280, 1024, "w8,c1024,batchfull,dyn4k"),
+        (16, topo16, 16, True, False, True, 640, 512, "tp16"),
+        (16, topo16, 64, False, False, False, 640, 512, "tp16"),
+        (16, topo16, 64, False, False, True, 640, 512, "tp16"),
+        (16, topo16, 128, False, False, True, 640, 512, "tp16"),
+        (16, topo16, 256, False, False, True, 640, 512, "tp16"),
     ):
         mesh = Mesh(np.array(topo.devices), ("model",))
-        hidden, v_shard, phys = 8192, 32, (128 if bd4 else 512)
+        hidden, v_shard, phys = 8192, 32, (128 if bd4 else (256 if d2 else 512))
         fn = embed_l0_rpad_replicated_b16_jax if is_rep else embed_l0_rpad_chip_sharded_jax
         out_sp = (P(), P(), P()) if is_rep else (P("model", None), P(), P())
         shapes = (
@@ -553,7 +555,7 @@ def test_w28_w8_tp16_r8_ici_pipe_and_edge_aot():
                     lambda *xs: fn(
                         *xs[:-1], cos_sin_step=xs[-1], world_size=ws,
                         rpa_sliding_window=2049, rpa_mode_str=rmode,
-                        kv_pack_dense2=False, kv_pack_bd4=bd4, skip_kv_write=True,
+                        kv_pack_dense2=d2, kv_pack_bd4=bd4, skip_kv_write=True,
                     ),
                     mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False,
                 )
