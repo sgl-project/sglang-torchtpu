@@ -35,6 +35,7 @@ IMPORTANT: Do NOT add ``from __future__ import annotations``; see
 ``sglang_tpu/dsv4/dsv4_attention_backend.py``.
 """
 
+import collections
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Dict, NamedTuple, Optional, Sequence, Tuple, Union
@@ -853,41 +854,20 @@ def _device_row_metadata(
     """Metadata of a spec forward whose position-dependent rows are built on the
     device from its device positions and cache slots (no read back); the layout
     fields come from the host. None where the SWA table needs host rows."""
-    from sglang_tpu.models.deepseek_v41 import device_rows
-
     if tables.swa_pages is None and request_window is None:
         return None  # SWA table from a device full_to_swa mapping
-    bs = int(forward_batch.batch_size)
-    num_tokens = forward_batch.positions.shape[0]
-    counts = _request_token_counts(forward_batch, req_pool_indices)
-    query_start_loc = F.pad(torch.cumsum(counts, 0), (1, 0))
-    host_rows = torch.full((num_tokens,), -1, dtype=torch.int64)
-    host_rows[: int(query_start_loc[-1])] = torch.repeat_interleave(
-        torch.arange(bs), counts
-    )
-    swa_minimum = torch.zeros(bs, dtype=torch.int64)
-    if swa_ring_valid_from is not None:
-        # Ring rows before valid_from belong to the slot's previous owner.
-        swa_minimum = torch.maximum(swa_minimum, swa_ring_valid_from[req_pool_indices])
-    host = {
-        "query_start_loc": query_start_loc,
-        "swa_minimum": swa_minimum,
-        "host_rows": host_rows,
-        "req_pool_indices": req_pool_indices,
-    }
-    window = tables.swa_pages is None
+    # The step-varying gates first (cached layout or not): a forward that falls back
+    # to the host build builds and uploads nothing here.
     columns = tables.full_pages.shape[1] * (FULL_PAGE_TOKENS // SWA_PAGE_TOKENS)
-    ring_columns = 0
-    if window and _attends_ring(forward_batch):
+    # Host query counts, computed once: the window gate and the layout build share
+    # them (they were computed twice on window forwards).
+    counts = None
+    if tables.swa_pages is None and _attends_ring(forward_batch):
         bound = forward_batch.seq_lens_cpu
         if bound is None or int(bound.max()) > columns * SWA_PAGE_TOKENS:
             return None  # a row may pass the SWA table: the host build checks it
-        if _device_ring_table():
-            ring_columns = columns
-        else:
-            host["swa_pages"] = decode_window_pages(req_pool_indices, columns)
-        window = False
-    if window:
+    elif tables.swa_pages is None:
+        counts = _request_token_counts(forward_batch, req_pool_indices)
         if not _window_fits(
             counts,
             kv_lens_bound=forward_batch.seq_lens_cpu,
@@ -895,12 +875,22 @@ def _device_row_metadata(
             table_tokens=columns * SWA_PAGE_TOKENS,
         ):
             return None
-        host["counts"] = counts
-        host["live"] = device_rows.window_live(req_pool_indices, counts)
-        host["first_row"] = query_start_loc[:-1].clamp(max=max(num_tokens - 1, 0))
     host_input_mirror.release(forward_batch)
     packed = _packed_row_upload()
-    dev = _upload_metadata(host, device=device, pack=packed)
+    layout = _cached_row_layout(
+        forward_batch,
+        req_pool_indices=req_pool_indices,
+        tables=tables,
+        request_window=request_window,
+        swa_ring_valid_from=swa_ring_valid_from,
+        device=device,
+        packed=packed,
+        counts=counts,
+    )
+    window, ring_columns = layout.window, layout.ring_columns
+    dev = layout.dev
+    if dev is None:
+        dev = _upload_metadata(layout.host, device=device, pack=packed)
 
     # One program, not ~60: past PJRT's 32 in-flight executions each small op
     # would block dispatch until the running forward ends (fused_eager.py).
@@ -929,6 +919,209 @@ def _device_row_metadata(
         swa_minimum=dev["swa_minimum"],
         **fields,
     )
+
+
+class _RowLayout(NamedTuple):
+    """The host-only part of a spec forward's device-row metadata: a function of the
+    batch layout (slots, widths, branch), not of the step's positions."""
+
+    counts: torch.Tensor
+    host: Dict[str, torch.Tensor]
+    window: bool  # request-window build (after the ring choice)
+    ring: bool  # the ring branch, whose seq_lens bound is checked per forward
+    columns: int
+    ring_columns: int
+    # Uploaded host fields (SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE, packed upload only).
+    dev: Optional[Dict[str, torch.Tensor]]
+
+
+def _build_row_layout(
+    forward_batch: ForwardBatch,
+    *,
+    req_pool_indices: torch.Tensor,
+    tables: SlotTables,
+    request_window: Optional[DSV41TPURequestWindow],
+    swa_ring_valid_from: Optional[torch.Tensor],
+    counts: Optional[torch.Tensor] = None,
+) -> _RowLayout:
+    from sglang_tpu.models.deepseek_v41 import device_rows
+
+    bs = int(forward_batch.batch_size)
+    num_tokens = forward_batch.positions.shape[0]
+    if counts is None:
+        counts = _request_token_counts(forward_batch, req_pool_indices)
+    query_start_loc = F.pad(torch.cumsum(counts, 0), (1, 0))
+    host_rows = torch.full((num_tokens,), -1, dtype=torch.int64)
+    host_rows[: int(query_start_loc[-1])] = torch.repeat_interleave(
+        torch.arange(bs), counts
+    )
+    swa_minimum = torch.zeros(bs, dtype=torch.int64)
+    if swa_ring_valid_from is not None:
+        # Ring rows before valid_from belong to the slot's previous owner.
+        swa_minimum = torch.maximum(swa_minimum, swa_ring_valid_from[req_pool_indices])
+    host = {
+        "query_start_loc": query_start_loc,
+        "swa_minimum": swa_minimum,
+        "host_rows": host_rows,
+        "req_pool_indices": req_pool_indices,
+    }
+    window = tables.swa_pages is None
+    columns = tables.full_pages.shape[1] * (FULL_PAGE_TOKENS // SWA_PAGE_TOKENS)
+    ring_columns = 0
+    ring = window and _attends_ring(forward_batch)
+    if ring:
+        if _device_ring_table():
+            ring_columns = columns
+        else:
+            host["swa_pages"] = decode_window_pages(req_pool_indices, columns)
+        window = False
+    if window:
+        host["counts"] = counts
+        host["live"] = device_rows.window_live(req_pool_indices, counts)
+        host["first_row"] = query_start_loc[:-1].clamp(max=max(num_tokens - 1, 0))
+    return _RowLayout(counts, host, window, ring, columns, ring_columns, None)
+
+
+def _row_layout_key(
+    forward_batch: ForwardBatch,
+    *,
+    req_pool_indices: torch.Tensor,
+    tables: SlotTables,
+    request_window: Optional[DSV41TPURequestWindow],
+    swa_ring_valid_from: Optional[torch.Tensor],
+    device: torch.device,
+) -> tuple:
+    """Every value _build_row_layout (and _request_token_counts) reads, plus the
+    upload's device and packing: two forwards with equal keys get equal layouts."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    mode = forward_batch.forward_mode
+    bs = int(forward_batch.batch_size)
+    if mode.is_target_verify():
+        width = int(forward_batch.spec_info.draft_token_num)
+    elif mode.is_extend():
+        lens = forward_batch.extend_seq_lens_cpu
+        if lens is None:
+            lens = forward_batch.extend_seq_lens
+        width = tuple(_as_cpu_int64(lens, bs).tolist())
+    else:
+        width = None
+    return (
+        str(device),
+        bs,
+        int(forward_batch.positions.shape[0]),
+        mode.name,
+        int(getattr(forward_batch, _REAL_B_KEY, bs)),
+        width,
+        tuple(req_pool_indices.tolist()),
+        None
+        if swa_ring_valid_from is None
+        else tuple(swa_ring_valid_from[req_pool_indices].tolist()),
+        tables.swa_pages is None,
+        int(tables.full_pages.shape[1]),
+        _attends_ring(forward_batch),
+        _device_ring_table(),
+        tpu_envs.SGLANG_TPU_DSV41_PACKED_METADATA.get(),
+    )
+
+
+# SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE: key -> _RowLayout with its upload; bounded.
+_ROW_LAYOUTS: "collections.OrderedDict[tuple, _RowLayout]" = collections.OrderedDict()
+_ROW_LAYOUT_CAPACITY = 16
+# [hits, misses] for the engagement line; hits since the last check (_CHECK_EVERY).
+_ROW_LAYOUT_STATS = [0, 0]
+_ROW_LAYOUT_UNPACKED_LOGGED: list = []
+_ROW_LAYOUT_SINCE_CHECK = [0]
+
+
+def _cached_row_layout(
+    forward_batch: ForwardBatch,
+    *,
+    req_pool_indices: torch.Tensor,
+    tables: SlotTables,
+    request_window: Optional[DSV41TPURequestWindow],
+    swa_ring_valid_from: Optional[torch.Tensor],
+    device: torch.device,
+    packed: bool,
+    counts: Optional[torch.Tensor] = None,
+) -> _RowLayout:
+    """The forward's _RowLayout; with SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE and the packed
+    upload, reused with its upload while the layout inputs repeat (steady decode).
+    The packed upload's views are cloned per forward (_device_row_metadata), so each
+    forward still gets graph inputs of its own; the cached ones are only read."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    args = dict(
+        req_pool_indices=req_pool_indices,
+        tables=tables,
+        request_window=request_window,
+        swa_ring_valid_from=swa_ring_valid_from,
+    )
+    if not tpu_envs.SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE.get():
+        return _build_row_layout(forward_batch, counts=counts, **args)
+    if not packed:
+        # The cache keeps only the packed upload; say so once in an ablation.
+        if not _ROW_LAYOUT_UNPACKED_LOGGED:
+            _ROW_LAYOUT_UNPACKED_LOGGED.append(True)
+            logger.info(
+                "[dsv41] site=row_layout_cache used=False "
+                "(needs SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD)"
+            )
+        return _build_row_layout(forward_batch, counts=counts, **args)
+    key = _row_layout_key(forward_batch, device=device, **args)
+    layout = _ROW_LAYOUTS.get(key)
+    if layout is not None:
+        _ROW_LAYOUTS.move_to_end(key)
+        _ROW_LAYOUT_STATS[0] += 1
+        every = tpu_envs.SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY.get()
+        if every > 0:
+            _ROW_LAYOUT_SINCE_CHECK[0] += 1
+            if _ROW_LAYOUT_SINCE_CHECK[0] >= every:
+                _ROW_LAYOUT_SINCE_CHECK[0] = 0
+                _check_row_layout(layout, _build_row_layout(forward_batch, **args))
+        _log_row_layout_cache()
+        return layout
+    _ROW_LAYOUT_STATS[1] += 1
+    built = _build_row_layout(forward_batch, counts=counts, **args)
+    # The caller's slots may be reused in place: keep a copy of its own.
+    host = dict(built.host, req_pool_indices=built.host["req_pool_indices"].clone())
+    layout = built._replace(
+        host=host, dev=_upload_metadata(host, device=device, pack=True)
+    )
+    _ROW_LAYOUTS[key] = layout
+    if len(_ROW_LAYOUTS) > _ROW_LAYOUT_CAPACITY:
+        _ROW_LAYOUTS.popitem(last=False)
+    _log_row_layout_cache()
+    return layout
+
+
+def _check_row_layout(cached: _RowLayout, fresh: _RowLayout) -> None:
+    """SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY: a cache hit's layout equals a
+    fresh build of the same forward (key completeness)."""
+    same = (
+        cached.window == fresh.window
+        and cached.ring == fresh.ring
+        and cached.columns == fresh.columns
+        and cached.ring_columns == fresh.ring_columns
+        and torch.equal(cached.counts, fresh.counts)
+        and cached.host.keys() == fresh.host.keys()
+        and all(torch.equal(cached.host[k], fresh.host[k]) for k in fresh.host)
+    )
+    if not same:
+        raise AssertionError(
+            "DSV4.1 row-layout cache hit differs from a fresh build: the key misses an input"
+        )
+
+
+def _log_row_layout_cache() -> None:
+    hits, misses = _ROW_LAYOUT_STATS
+    if hits + misses == 1 or (hits + misses) % 1000 == 0:
+        logger.info(
+            "[dsv41] site=row_layout_cache hits=%d misses=%d used=%s",
+            hits,
+            misses,
+            hits > 0,
+        )
 
 
 def _device_row_fields(

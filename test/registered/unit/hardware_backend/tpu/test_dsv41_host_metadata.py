@@ -1094,3 +1094,263 @@ def test_idle_step_never_reuses_metadata_of_a_forward_with_prompt_rows():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+@pytest.fixture
+def _row_layout_cache():
+    ab._ROW_LAYOUTS.clear()
+    ab._ROW_LAYOUT_STATS[:] = [0, 0]
+    ab._ROW_LAYOUT_SINCE_CHECK[0] = 0
+    yield
+    ab._ROW_LAYOUTS.clear()
+
+
+def _flags(**values):
+    on = SimpleNamespace(get=lambda: True)
+    names = dict(
+        SGLANG_TPU_SPEC_DEVICE_ROWS=on,
+        SGLANG_TPU_DSV41_PACKED_METADATA=on,
+        SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD=on,
+    )
+    names.update({k: SimpleNamespace(get=lambda v=v: v) for k, v in values.items()})
+    return [patch.object(tpu_envs, k, v) for k, v in names.items()]
+
+
+def _spec_kw(layout, valid_from=None):
+    kw = dict(
+        req_to_token=_req_to_token(),
+        full_to_swa_index_mapping=None,
+        request_window=None,
+        swa_ring_valid_from=valid_from,
+        max_context_len=MAX_CONTEXT,
+        low_ratios=ab.LOW_RATIOS,
+        device=torch.device("cpu"),
+    )
+    if layout != "draft_ring":
+        kw["request_window"] = SimpleNamespace(
+            workspace_first_page=4 + 4 * SLOTS, workspace_pages=64
+        )
+    return kw
+
+
+@pytest.mark.parametrize(
+    "layout, ring, device_table",
+    [
+        ("draft_ring", False, False),
+        ("request_window", False, False),
+        ("verify_ring", True, False),
+        ("verify_ring", True, True),
+    ],
+)
+def test_row_layout_cache_matches_the_uncached_build_over_steps(
+    _row_layout_cache, layout, ring, device_table
+):
+    """SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE reuses a spec forward's host row layout and its
+    upload while the batch layout repeats: across steps whose positions move (the
+    step-varying part, never cached), a slot reused by a new request (its ring
+    valid_from changes) and a layout change, every metadata field equals the
+    uncached build, and steady steps hit the cache."""
+    import contextlib
+
+    valid_from = torch.arange(SLOTS, dtype=torch.int64) * 7
+    steps = [([4096, 98310, 17], [1, 2, 3])] * 3
+    steps += [([4100, 98314, 25], [1, 2, 3])] * 2  # positions move: same layout
+    steps += [([30, 98318, 33], [5, 2, 3])]  # slot 1 -> 5
+    steps += [([34, 98322, 41], [5, 2, 3])] * 2
+    for k, (seq_lens, slots) in enumerate(steps):
+        if k == 6:
+            valid_from[2] = (
+                98000  # slot 2 handed to a new request: its rows start later
+            )
+        builds = []
+        for cached in (False, True):
+            fb = _verify_batch(seq_lens, slots)
+            fb.req_pool_indices_cpu = torch.tensor(slots, dtype=torch.int64)
+            flags = _flags(
+                SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE=cached,
+                SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY=1 if cached else 0,
+                SGLANG_TPU_DSV41_VERIFY_SWA_RING=ring,
+                SGLANG_TPU_DSV41_DEVICE_RING_TABLE=device_table,
+            )
+            with contextlib.ExitStack() as stack:
+                for f in flags:
+                    stack.enter_context(f)
+                builds.append(
+                    ab.build_forward_metadata(fb, **_spec_kw(layout, valid_from))
+                )
+        _assert_same(builds[1], builds[0])
+    hits, misses = ab._ROW_LAYOUT_STATS
+    assert misses == 3 and hits == len(steps) - 3  # one miss per distinct layout
+
+
+def test_row_layout_key_moves_with_every_layout_input(_row_layout_cache):
+    """Each input the host row layout reads changes the cache key (key completeness)."""
+    valid_from = torch.arange(SLOTS, dtype=torch.int64)
+    tables = SimpleNamespace(swa_pages=None, full_pages=torch.zeros(3, 8))
+    window = SimpleNamespace(workspace_first_page=36, workspace_pages=64)
+
+    def key(
+        seq_lens=(4096, 17),
+        slots=(1, 2),
+        rows=6,
+        real_b=None,
+        vf=valid_from,
+        t=tables,
+        ring=False,
+        packed=True,
+    ):
+        fb = _verify_batch(list(seq_lens), list(slots), rows=rows)
+        if real_b is not None:
+            setattr(fb, ab._REAL_B_KEY, real_b)
+        flags = _flags(
+            SGLANG_TPU_DSV41_VERIFY_SWA_RING=ring,
+            SGLANG_TPU_DSV41_PACKED_METADATA=packed,
+        )
+        for f in flags:
+            f.start()
+        try:
+            return ab._row_layout_key(
+                fb,
+                req_pool_indices=torch.tensor(list(slots)),
+                tables=t,
+                request_window=window,
+                swa_ring_valid_from=vf,
+                device=torch.device("cpu"),
+            )
+        finally:
+            for f in flags:
+                f.stop()
+
+    base = key()
+    assert key(seq_lens=(5000, 99)) == base  # positions / lengths are not layout inputs
+    moved_vf = valid_from.clone()
+    moved_vf[2] = 50
+    variants = {
+        "slots": key(slots=(1, 3)),
+        "width": key(rows=4),
+        "real_b": key(real_b=1),
+        "valid_from": key(vf=moved_vf),
+        "no_valid_from": key(vf=None),
+        "columns": key(
+            t=SimpleNamespace(swa_pages=None, full_pages=torch.zeros(3, 16))
+        ),
+        "slot_swa_table": key(
+            t=SimpleNamespace(swa_pages=torch.zeros(1), full_pages=torch.zeros(3, 8))
+        ),
+        "verify_ring": key(ring=True),
+        "packing": key(packed=False),
+    }
+    assert all(v != base for v in variants.values()), [
+        k for k, v in variants.items() if v == base
+    ]
+
+
+def test_row_layout_check_raises_on_a_stale_hit(_row_layout_cache):
+    """_CHECK_EVERY rebuilds a hit's layout and raises if it differs from the cache."""
+    import contextlib
+
+    seq_lens, slots = [4096, 17], [1, 2]
+    with contextlib.ExitStack() as stack:
+        for f in _flags(
+            SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE=True,
+            SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY=1,
+        ):
+            stack.enter_context(f)
+        for _ in range(2):
+            fb = _verify_batch(seq_lens, slots)
+            fb.req_pool_indices_cpu = torch.tensor(slots, dtype=torch.int64)
+            ab.build_forward_metadata(fb, **_spec_kw("request_window"))
+        ((key, layout),) = ab._ROW_LAYOUTS.items()
+        stale = dict(layout.host, host_rows=layout.host["host_rows"] + 1)
+        ab._ROW_LAYOUTS[key] = layout._replace(host=stale)
+        fb = _verify_batch(seq_lens, slots)
+        fb.req_pool_indices_cpu = torch.tensor(slots, dtype=torch.int64)
+        with pytest.raises(AssertionError, match="key misses an input"):
+            ab.build_forward_metadata(fb, **_spec_kw("request_window"))
+
+
+def test_row_layout_cache_gates_slot_ownership_eviction_and_bypass(_row_layout_cache):
+    """A cached layout still falls back when the step's lengths pass the SWA table
+    (nothing is built or cached for a rejected forward); a cached entry keeps its own
+    copy of the slots the caller later reuses in place; the cache is bounded; and
+    without the packed row upload nothing is cached."""
+    import contextlib
+
+    def build(seq_lens, slots, **flags):
+        fb = _verify_batch(seq_lens, slots)
+        fb.req_pool_indices_cpu = torch.tensor(slots, dtype=torch.int64)
+        with contextlib.ExitStack() as stack:
+            for f in _flags(
+                SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE=True,
+                SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY=1,
+                SGLANG_TPU_DSV41_VERIFY_SWA_RING=True,
+                **flags,
+            ):
+                stack.enter_context(f)
+            return fb, ab.build_forward_metadata(
+                fb, **dict(_spec_kw("verify_ring"), max_context_len=4096)
+            )
+
+    _, md = build([4000, 17], [1, 2])
+    assert md.valid is not None and len(ab._ROW_LAYOUTS) == 1
+    # Same layout, but a row past the table (4092 + 6 rows > the 4096-token table): the
+    # device-row path declines before building or caching anything and the forward
+    # falls back to the host build (which rejects this test row itself).
+    with patch.object(ab, "_build_row_layout", side_effect=AssertionError("built")):
+        with pytest.raises(RuntimeError, match="past the SWA table"):
+            build([4092, 17], [1, 2])
+    assert ab._ROW_LAYOUT_STATS == [0, 1] and len(ab._ROW_LAYOUTS) == 1
+
+    # The caller reuses its slot tensor in place: the cache keeps its own copy.
+    ab._ROW_LAYOUTS.clear()
+    slots = torch.tensor([1, 2], dtype=torch.int64)
+    fb = _verify_batch([4000, 17], [1, 2])
+    fb.req_pool_indices_cpu = slots
+    with contextlib.ExitStack() as stack:
+        for f in _flags(
+            SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE=True,
+            SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY=1,
+            SGLANG_TPU_DSV41_VERIFY_SWA_RING=True,
+        ):
+            stack.enter_context(f)
+        ab.build_forward_metadata(
+            fb, **dict(_spec_kw("verify_ring"), max_context_len=4096)
+        )
+    slots[0] = 3
+    build([4000, 17], [1, 2])  # a hit on the original layout: the check must pass
+
+    for i in range(ab._ROW_LAYOUT_CAPACITY + 4):
+        build([4000, 17], [1 + i % 7, 2])
+        build([4000, 17], [2, 1 + i % 7])
+    assert len(ab._ROW_LAYOUTS) <= ab._ROW_LAYOUT_CAPACITY
+
+    ab._ROW_LAYOUTS.clear()
+    build([4000, 17], [1, 2], SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD=False)
+    assert not ab._ROW_LAYOUTS
+
+
+@pytest.mark.parametrize("cache", [False, True])
+def test_window_forward_counts_requests_once(_row_layout_cache, cache):
+    """A request-window spec forward computes its host query counts once: the
+    window gate and the row-layout build share them (they were computed twice).
+    With the layout cache the miss and the hit each count once too."""
+    import contextlib
+
+    calls = []
+    real = ab._request_token_counts
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    seq_lens, slots = [4096, 17], [1, 2]
+    with contextlib.ExitStack() as stack:
+        for f in _flags(SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE=cache):
+            stack.enter_context(f)
+        stack.enter_context(patch.object(ab, "_request_token_counts", counted))
+        for _ in range(2):
+            calls.clear()
+            fb = _verify_batch(seq_lens, slots)
+            fb.req_pool_indices_cpu = torch.tensor(slots, dtype=torch.int64)
+            assert ab.build_forward_metadata(fb, **_spec_kw("request_window"))
+            assert len(calls) == 1, calls

@@ -490,6 +490,11 @@ class TpuEnvs:
     SGLANG_TPU_DSV41_QA_KV_ROPE = EnvBool(False)
     # DSV4.1 spec device rows: one host-to-device copy per metadata build.
     SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD = EnvBool(False)
+    # DSV4.1 spec device rows (packed upload): reuse a forward's host row layout and its
+    # upload while the batch layout repeats (steady decode). _CHECK_EVERY > 0 rebuilds
+    # every Nth hit and raises if the cached layout differs (debug).
+    SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE = EnvBool(False)
+    SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY = EnvInt(0)
     # DSV4.1 spec device rows: build the verify SWA ring table on the device
     # instead of on the host plus an upload ([B, context / 64] int32).
     SGLANG_TPU_DSV41_DEVICE_RING_TABLE = EnvBool(False)
