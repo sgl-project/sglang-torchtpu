@@ -265,17 +265,10 @@ RUST_TREE_CORE_RUNTIME_ENV: dict[str, str] = {
 UNIVERSAL_RUNTIME_ENV.update(RUST_TREE_CORE_RUNTIME_ENV)
 
 # Coupled to shortest-prefill-first (SGLANG_PREFILL_SPF=1): set by apply_universal
-# exactly when the recipe runs SPF (set SPF before calling it). Exact host work-skips
-# that only pay off where a request is re-matched across priority passes:
-# - radix match memo for SPF re-matching (round 2 at c256);
-# - radix match reuse: skip the tree walk while every entry it read is unchanged
-#   (round 5, c256 pair j-bc7de026), validated by node identity (round 6;
-#   O(path depth) per check).
-# Under FCFS the cache-agnostic priority pass drops memos and held matches before
-# admission reuses them: an FCFS replay held 902 matches and reused 0, and the
-# c128 (FCFS) stack arm logged tree_match_reuse reused=0 rewalked=4096, so off
-# SPF they are bookkeeping only (couple them to SPF). Inactive
-# under the Rust TreeCore (Python UnifiedTreeCore only).
+# exactly when the recipe runs SPF (set SPF before calling it).
+# The Python TreeCore's radix match memo / reuse (SGLANG_OPT_RADIX_MATCH_MEMO,
+# SGLANG_OPT_TREE_MATCH_REUSE[_IDENTITY_CHECK]) are not set: every SPF recipe serves
+# the Rust TreeCore (REQUIRED), where they do not apply.
 # Not universal (per-c, recorded reasons):
 # - SGLANG_PREFILL_SPF (shortest-prefill-first): c256 only. Core SPF alone measured
 #   -3 % at c64 (c64 tune hol j-7abcb41d, SPF hold-back bug); with the hold-back
@@ -287,9 +280,6 @@ UNIVERSAL_RUNTIME_ENV.update(RUST_TREE_CORE_RUNTIME_ENV)
 #   c64/c128 device-paced, unmeasured.
 # - prefill_decode_interval and the chunk/compile buckets: scheduling knobs.
 SPF_COUPLED_RUNTIME_ENV: dict[str, str] = {
-    "SGLANG_OPT_RADIX_MATCH_MEMO": "1",
-    "SGLANG_OPT_TREE_MATCH_REUSE": "1",
-    "SGLANG_OPT_TREE_MATCH_REUSE_IDENTITY_CHECK": "1",
     # SPF hold-back escape: back off
     # from reservations admission does not use. c64 pair 5 x1.010 (p90 n.s., engaged
     # 8/8; pre-agreed >= 1.00 rule); c256 adopts it (v9). Scheduling-only, exact.

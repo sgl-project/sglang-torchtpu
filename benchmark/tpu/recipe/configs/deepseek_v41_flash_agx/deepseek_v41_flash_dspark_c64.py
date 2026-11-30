@@ -55,7 +55,8 @@ CONFIG["server_args"]["prefill_decode_interval"] = 32
 # SPF arm j-b6b6e35a-37c7-430a-89b0 vs the same stack without them (control
 # j-6f1ff1d5-09f6-4694-b738): p90 TTFT 10.7 -> 3.8 s (paired 0.353 [0.329, 0.381]),
 # product 16.19M -> 16.00M (x0.988, a tie within noise) -> TTFT tie-break (3.8 vs
-# 10.7 s; TTFT <= 10 s is a preference, not a gate: decided 2026-11-29). SPF also turns on the SPF-coupled match lines (universal).
+# 10.7 s; TTFT <= 10 s is a preference, not a gate: decided 2026-11-29).
+# SPF also turns on the SPF-coupled hold-back fix (universal).
 # Final c64 recipe accuracy: GSM8K-1319 0.908 (j-4c4d19bc-a29a-458d-8451; Rust, drafter
 # fused-EP, hold-back, universal set) vs 0.911 with the drafter off (j-11c3309c-f443-4f5c-b73c):
 # paired diff -0.0038 (7 vs 12 discordant, McNemar p=0.359); gate >= 0.90 and >= -0.01 met.

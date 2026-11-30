@@ -52,12 +52,6 @@ CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_LAYOUT_ROUTING"] = "gate"
 # AgentX c128, 96 (j-978d61e1-84dc-4a88-aa99) vs 192 (j-ee9b3ff5-d135-4a6b-8191):
 # paired p90 interactivity ratio 1.006 (95% CI 1.001-1.012), tok/s/chip +0.9%.
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_MHC_GBLITE_MAX_ROWS"] = "96"
-# fused_moe_v2 plan kernel with the tables-only build for t_local 96..192 (the
-# full kernel serves t_local <= 64). AgentX c128 real-draft, only this differs
-# (j-1920a203 vs j-bac5367d): paired p90 interactivity ratio 1.013 (95% CI
-# 1.005-1.021), tok/s/chip +2.6%; product 1.039.
-# (plan kernel: superseded by push dispatch below, which turns it off)
-CONFIG["runtime_env"]["SGLANG_TPU_FUSED_EP_V2_PLAN_KERNEL_TABLES"] = "1"
 # libtpu flags (as at c4/c16/c32/c64/c256): XLA sorts on
 # SparseCore, async all-to-all, no deduplicated calls. Replaces the inherited
 # string: the flags are part of the compile-cache key. AgentX c128, same-slot pair, only this differs
@@ -93,7 +87,7 @@ CONFIG["runtime_env"]["SGLANG_TPU_FUSED_EP_V2_PLAN_KERNEL"] = "0"
 # (deepseek_v41_flash_dspark_universal.py): the adopted arm ran all of it except
 # the keys below, plus SGLANG_TPU_FUSED_MOE_SC_GATHER_MIN_ROWS (adopted later by
 # mechanism; see the universal file). The adopted arm also ran the radix match
-# memo/reuse lines, which are now coupled to SPF (c128 is FCFS; they reused 0 there:
+# memo/reuse lines, which are no longer set (c128 is FCFS; they reused 0 there:
 # tree_match_reuse reused=0 rewalked=4096).
 # Rust TreeCore (universal) is measured at c128: c128 tune same-pod FAST pair
 # j-bdb1a04e-b7ca-4c26-9322 (arm b = Rust): product x1.119, RustTpuTreeCore 8/8. Needs the
