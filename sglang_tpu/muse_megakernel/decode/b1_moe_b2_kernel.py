@@ -3430,36 +3430,6 @@ def resolve_step_c_rpa_plan(
             )
     if (
         (not shared_bad)
-        and k2_fused
-        and (world_size is None or int(world_size) == 8)
-        and sh_grp == 16
-        and eff_b == 16
-        and (not kv_pack_dense2)
-        and (not kv_pack_bd4)
-        and page_size >= 512
-        and pages_per_seq >= 64
-        and cfg_rpa.chunk_sz <= 8192
-        and not (raw_toks & {"shc4096", "shc1024", "c2048", "s2"})
-        and 3 * max(1, 8192 // max(page_size, 1)) * phys_page_rows <= max_bkv_rows
-    ):
-        # Wave-37 (w53): on TP=8 512B B=16 shared16 K=2 (u221/pd221-p64k/128k/256k-b16s, both
-        # shfp8 & !shfp8), defer_b2_weights frees 18 MiB w_b_outer before RPAd while preserving
-        # after_qkv bkv overlap, unlocking c=8192 s=3 sub=0 (12 MiB: -12.5/-14.6/-20.5 us/pair
-        # shfp8 and -14.7/-18.5/-24.9 us/pair !shfp8 across 64K/128K/256K); K=1 stays c=4096 s=4.
-        c_pgs = max(1, 8192 // max(page_size, 1))
-        cfg_rpa = dataclasses.replace(
-            cfg_rpa,
-            chunk_sz=8192,
-            num_slots=3,
-            max_ring_pages=c_pgs,
-            sh_sub_chunk=(
-                cfg_rpa.sh_sub_chunk
-                if (raw_toks & {"shsub1k", "shsub2k", "shsub4k"})
-                else 0
-            ),
-        )
-    if (
-        (not shared_bad)
         and sh_grp in (8, 16)
         and eff_b == sh_grp
         and kv_pack_bd4
@@ -3950,9 +3920,10 @@ def resolve_step_c_rpa_plan(
         cfg_rpa = dataclasses.replace(cfg_rpa, swabatch_group_size=1, ring_group_size=1)
 
     bkv_slot_pages = eff_grp * cfg_rpa.max_ring_pages
-    # Wave-27 (w43): keep uncompressed 512B Full ring4k bkv at 8 pages/slot (g=4 x 2p = 1024
-    # tokens, avoiding w_pg=3/4 +420 KB IMEM & 16 MiB bkv overhead on 1/1K B=64/256) while
-    # preserving s=4 on B<=64 (-18.7 us/pair on 8K/1K, -0.9..-1.2 us/pair on 1/1K).
+    # Wave-27/38 (w43/w54): keep uncompressed 512B Full ring4k bkv at 8 pages/slot (g=4 x 2p = 1024
+    # tokens, avoiding w_pg=3/4 +420 KB IMEM & 16 MiB bkv overhead on 1/1K B=64/256) and promote
+    # s=3->4 (8 MiB <= max_bkv_rows=10 MiB unsplit) across B=32..256 (-18.7 us B<=64; -53.1 us
+    # -5.1% B=128 & -108.8 us -6.3% B=256 on 8K/1K, 0-ULP) unless explicitly opted out (s2/s3/b1).
     if (
         cfg_rpa.loop_kind == "ring4k"
         and sliding_window is None
@@ -3968,7 +3939,10 @@ def resolve_step_c_rpa_plan(
         and ("b1" not in raw_toks)
         and (eff_b % 4) == 0
     ):
-        if eff_b <= 64 and 4 * 8 * phys_page_rows <= _STEP_C_GROUP_MAX_BKV_ROWS:
+        if (
+            not (raw_toks & {"s2", "s3"})
+            and 4 * 8 * phys_page_rows <= max_bkv_rows
+        ):
             cfg_rpa = dataclasses.replace(cfg_rpa, num_slots=max(cfg_rpa.num_slots, 4))
         bkv_slot_pages = max(bkv_slot_pages, 8)
     priv_grp, priv_blk_pg = _priv_group_plan(
