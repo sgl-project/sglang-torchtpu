@@ -505,6 +505,11 @@ class TpuEnvs:
     # Spec step: build the slot-only attention metadata of the draft and verify
     # forwards before the blocking length read / draft-token read (slot_metadata.py).
     SGLANG_TPU_SPEC_PREBUILD_SLOT_METADATA = EnvBool(False)
+    # SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token: run the simulated accept (the
+    # target's token per verify row from its full-vocab logits or top-k ids, forced
+    # accept length, bonus, finalize) as one compiled program warmed per bucket, instead
+    # of eager ops that compile per shape on first use. Same ops, bitwise-identical results.
+    SGLANG_TPU_SPEC_SIM_ACCEPT_COMPILED = EnvBool(False)
     # DSpark: apply the queued Engram verify commits right after the spec step's
     # sequence-length read, when the host has already waited for the previous verify.
     SGLANG_TPU_DSV41_FLUSH_ENGRAM_AT_LENGTH_READ = EnvBool(False)

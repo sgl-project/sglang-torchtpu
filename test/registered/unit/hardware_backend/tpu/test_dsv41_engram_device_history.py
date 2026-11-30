@@ -650,6 +650,7 @@ def test_warmup_compiles_commit_and_row_writes_without_touching_history():
         _bucket_sizes=lambda: (1, 2, 4, 8),
         num_verify_rows=4,
         device=torch.device("cpu"),
+        _sim_accept_compiled_enabled=lambda: False,
     )
     worker._warmup_accept = lambda bs, width: TpuSpecWorker._warmup_accept(
         worker, bs, width

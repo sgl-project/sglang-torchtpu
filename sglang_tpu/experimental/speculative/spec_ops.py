@@ -628,6 +628,7 @@ def simulated_real_draft_accept_inputs(
     Follows the upstream spec_utils rule: the accepted rows commit the draft's own tokens
     and the bonus is the target's token at the first unaccepted row. Eager on purpose: the
     outputs feed finalize_accept, whose programs warmup already builds per bucket.
+    SGLANG_TPU_SPEC_SIM_ACCEPT_COMPILED traces it inside one program instead.
 
     Args:
         target_argmax: [bs, N + 1] the target's greedy token id at each verify row.
@@ -889,6 +890,59 @@ def accept_greedy_top_k_step(
         seq_lens,
         live_mask,
     )
+
+
+@compiled_op()
+def simulated_real_accept_top_k_step(
+    top_ids: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    forced_correct: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+) -> AcceptResult:
+    """SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token on the verify's top-k ids, in one
+    program (SGLANG_TPU_SPEC_SIM_ACCEPT_COMPILED): the eager branch of TpuSpecWorker._accept
+    traced whole. Pure tensors in and out; the owner warms it per bucket.
+
+    Args:
+        top_ids: [pbs * (N + 1), TARGET_CANDIDATES] descending top-k ids per verify row.
+        draft_tokens: [pbs, N] the drafts verified this step.
+        forced_correct: [pbs] forced number of accepted drafts (simulated sampler).
+        num_verify_drafts: [pbs] drafts each request can verify this step.
+        seq_lens: [pbs] lengths before the verify.
+        live_mask: [pbs] live rows.
+    """
+    bs, n = draft_tokens.shape
+    num_correct, bonus = simulated_real_draft_accept_inputs(
+        top_ids[:, 0].reshape(bs, n + 1),
+        draft_tokens,
+        forced_correct,
+        num_verify_drafts,
+    )
+    return _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
+
+
+@compiled_op()
+def simulated_real_accept_logits_step(
+    target_logits: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    forced_correct: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+) -> AcceptResult:
+    """simulated_real_accept_top_k_step on full-vocab verify logits
+    [pbs * (N + 1), V] float32 (the verify without distributed top-k, e.g. attention
+    DP): the target's token per row is their argmax, as the eager branch takes it."""
+    bs, n = draft_tokens.shape
+    num_correct, bonus = simulated_real_draft_accept_inputs(
+        torch.argmax(target_logits, dim=-1).reshape(bs, n + 1),
+        draft_tokens,
+        forced_correct,
+        num_verify_drafts,
+    )
+    return _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
 
 
 @compiled_op()

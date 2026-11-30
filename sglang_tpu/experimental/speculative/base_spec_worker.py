@@ -83,6 +83,7 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import is_pin_memory_available
+from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation import host_input_mirror, slot_metadata
 from sglang_tpu.compilation.bucketer import Bucketer
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
@@ -132,6 +133,8 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     live_result_rows,
     pad_state_rows,
     select_verify_rows,
+    simulated_real_accept_logits_step,
+    simulated_real_accept_top_k_step,
     simulated_real_draft_accept_inputs,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
@@ -161,6 +164,8 @@ from sglang_tpu.top_k import register_tpu_top_k_ops
 
 if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+
+logger = get_logger(__name__)
 
 # apply_dflash_simulated_acceptance's fixed_token_id, so both paths emit the same tokens.
 _SIMULATED_TOKEN = 100
@@ -310,6 +315,7 @@ class TpuSpecWorker(BaseSpecWorker):
         self._simulated_bonus: dict[int, torch.Tensor] = {}
         # Per (batch bucket, forced num_correct_drafts).
         self._simulated_correct: dict[tuple[int, int], torch.Tensor] = {}
+        self._sim_accept_logged: set[tuple[int, bool]] = set()
         register_host_batch_padder(self._pad_bs)
         # Built in init_cuda_graphs: the target KV pool it pages after does not exist yet.
         self._pd_hidden_pool: PdHiddenPool | None = None
@@ -452,6 +458,13 @@ class TpuSpecWorker(BaseSpecWorker):
             )
             for padded_bs in self._b_bucketer().buckets
         }
+        # With SGLANG_TPU_SPEC_SIM_ACCEPT_COMPILED the compiled accept is built first, so
+        # the eager warmups below (via _warmup_accept) consume its outputs, as serving's
+        # eager consumers do. Flag off keeps the original order.
+        sim_accept_first = self._sim_accept_compiled_enabled()
+        if sim_accept_first:
+            self._build_simulated_tensors()
+            self._warmup_sim_accept_compiled()
         self._warmup_logical_bs_ops()
         self._warmup_extend_sampling()
         self._warmup_relay_and_results()
@@ -464,28 +477,29 @@ class TpuSpecWorker(BaseSpecWorker):
             and get_disagg().disaggregation_mode != "prefill"
         ):
             self._warmup_linear_attn_commit()
-        if self._simulate_acc_len > 0:
-            # Uploaded once, so each round only picks one (values stay data,
-            # never baked into a program).
-            buckets = self._b_bucketer().buckets
-            self._simulated_drafts = {
-                pbs: torch.full(
-                    (pbs, self.num_drafts), _SIMULATED_TOKEN, dtype=torch.int64
-                ).to(self.device)
-                for pbs in buckets
-            }
-            self._simulated_bonus = {
-                pbs: torch.full((pbs,), _SIMULATED_TOKEN, dtype=torch.int64).to(
-                    self.device
-                )
-                for pbs in buckets
-            }
-            self._simulated_correct = {
-                (pbs, n): torch.full((pbs,), n, dtype=torch.int64).to(self.device)
-                for pbs in buckets
-                for n in range(self.num_verify_rows)
-            }
+        if self._simulate_acc_len > 0 and not sim_accept_first:
+            self._build_simulated_tensors()
         self._snapshot_warm_baseline()
+
+    def _build_simulated_tensors(self) -> None:
+        # Uploaded once, so each round only picks one (values stay data,
+        # never baked into a program).
+        buckets = self._b_bucketer().buckets
+        self._simulated_drafts = {
+            pbs: torch.full(
+                (pbs, self.num_drafts), _SIMULATED_TOKEN, dtype=torch.int64
+            ).to(self.device)
+            for pbs in buckets
+        }
+        self._simulated_bonus = {
+            pbs: torch.full((pbs,), _SIMULATED_TOKEN, dtype=torch.int64).to(self.device)
+            for pbs in buckets
+        }
+        self._simulated_correct = {
+            (pbs, n): torch.full((pbs,), n, dtype=torch.int64).to(self.device)
+            for pbs in buckets
+            for n in range(self.num_verify_rows)
+        }
 
     @staticmethod
     def _snapshot_warm_baseline() -> None:
@@ -579,6 +593,23 @@ class TpuSpecWorker(BaseSpecWorker):
         def zeros(*shape: int) -> torch.Tensor:
             return torch.zeros(shape, dtype=torch.int64, device=self.device)
 
+        if self._sim_accept_compiled_enabled():
+            # Serving's accept outputs then come from the compiled simulated accept, not
+            # finalize_accept: warm the eager consumers on its outputs (the full-vocab
+            # form, reachable on every server; built and warmed before these warmups).
+            vocab_size = self.target_worker.model_runner.model_config.vocab_size
+            return simulated_real_accept_logits_step(
+                torch.zeros(
+                    (padded_bs * width, vocab_size),
+                    dtype=torch.float32,
+                    device=self.device,
+                ),
+                zeros(padded_bs, width - 1),
+                self._simulated_correct[(padded_bs, 0)],
+                self._all_drafts[padded_bs],
+                zeros(padded_bs),
+                torch.ones((padded_bs,), dtype=torch.bool, device=self.device),
+            )
         return finalize_accept(
             zeros(padded_bs, width - 1),
             zeros(padded_bs),
@@ -807,6 +838,26 @@ class TpuSpecWorker(BaseSpecWorker):
         state = bucket.state
         if self._simulate_acc_len > 0 and self._simulate_real_tokens:
             forced_correct, _, _ = self._simulated_accept(draft_tokens.shape[0])
+            if self._sim_accept_compiled(draft_tokens.shape[0]):
+                bs, n = draft_tokens.shape
+                if logits_output.has_next_token_global_top_k:
+                    top_ids = logits_output.next_token_global_top_k_token_ids
+                    assert top_ids.shape == (bs * (n + 1), TARGET_CANDIDATES), (
+                        top_ids.shape
+                    )
+                    op, target = simulated_real_accept_top_k_step, top_ids
+                else:
+                    op = simulated_real_accept_logits_step
+                    target = logits_output.next_token_logits
+                    assert target.shape[0] == bs * (n + 1), target.shape
+                return op(
+                    target,
+                    draft_tokens,
+                    forced_correct,
+                    draft_result.num_verify_drafts,
+                    state.seq_lens,
+                    bucket.live_mask,
+                )
             if logits_output.has_next_token_global_top_k:
                 target_argmax = logits_output.next_token_global_top_k_token_ids[:, 0]
             else:
@@ -939,6 +990,59 @@ class TpuSpecWorker(BaseSpecWorker):
                 self._rng_step,
             )
         return accept
+
+    def _sim_accept_compiled(self, padded_bs: int) -> bool:
+        """Whether the simulated real-draft-token accept runs as one compiled program;
+        logged once per (bucket, used)."""
+        used = tpu_envs.SGLANG_TPU_SPEC_SIM_ACCEPT_COMPILED.get()
+        key = (int(padded_bs), bool(used))
+        if key not in self._sim_accept_logged:
+            self._sim_accept_logged.add(key)
+            logger.info("[spec] site=sim_accept_compiled bs=%d used=%s", key[0], key[1])
+        return bool(used)
+
+    def _sim_accept_compiled_enabled(self) -> bool:
+        """Serving will run a simulated_real_accept_*_step: simulated real-draft-token
+        accept, a server that verifies, and the flag."""
+        # The flag first: with it off (the default) nothing else is read, so
+        # workers and test doubles without the simulation attributes are unaffected.
+        return bool(
+            tpu_envs.SGLANG_TPU_SPEC_SIM_ACCEPT_COMPILED.get()
+            and self._simulate_acc_len > 0
+            and self._simulate_real_tokens
+            and get_disagg().disaggregation_mode != "prefill"
+        )
+
+    def _warmup_sim_accept_compiled(self) -> None:
+        """The simulated accept ops serving can call, at every bucket and verify width:
+        the full-vocab one (float32 logits, as the other full-vocab accept warmups)
+        always, since a verify without draft candidates (e.g. sampled batches) gathers no
+        top-k; the top-k one (int32 ids) too when the verify can gather top-k."""
+        if not self._sim_accept_compiled_enabled():
+            return
+
+        def zeros(*shape: int, dtype=torch.int64) -> torch.Tensor:
+            return torch.zeros(shape, dtype=dtype, device=self.device)
+
+        vocab_size = self.target_worker.model_runner.model_config.vocab_size
+        forms = [(simulated_real_accept_logits_step, vocab_size, torch.float32)]
+        if self._verify_top_k_width is not None:
+            forms.append(
+                (simulated_real_accept_top_k_step, TARGET_CANDIDATES, torch.int32)
+            )
+        with torch.no_grad():
+            for (op, cols, dtype), width, pbs in itertools.product(
+                forms, self.verify_widths(), self._b_bucketer().buckets
+            ):
+                warmup_compiled_op(
+                    op,
+                    zeros(pbs * width, cols, dtype=dtype),
+                    zeros(pbs, width - 1),
+                    self._simulated_correct[(pbs, 0)],
+                    self._all_drafts[pbs],
+                    zeros(pbs),
+                    torch.ones((pbs,), dtype=torch.bool, device=self.device),
+                )
 
     def _simulated_accept(
         self, padded_bs: int
