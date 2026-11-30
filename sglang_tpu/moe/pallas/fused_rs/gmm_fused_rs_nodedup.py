@@ -563,6 +563,7 @@ def kernel_main_fused_rs(
     pair_send_bucket: bool = False,  # sibling send: one bucket-sized DMA from GMM2
     pair_src_table: bool = False,  # run start rows from a metadata table
     pair_chunk: int = 0,  # owner runs as pair_chunk-row DMAs (see _send_chunked)
+    pair_parity: bool = False,  # tile rows owner-parity major; the ring gets one parity
     gather_in_gmm1: int = 0,  # first rows of tile g + 1's gather issued inside GMM1(g)
     gather_b: int = 0,  # the next rows of that gather, on gather_b_sem_ref
     gather_b_gmm2: bool = False,  # gather_b rows issued in GMM2(g) instead of GMM1(g)
@@ -1187,14 +1188,35 @@ def kernel_main_fused_rs(
             # after the staging stores in program order; the credit was waited before GMM2
             stg = gm_id % staging_slots
             ring_slot = gm_id % pair_ring
-            pltpu.make_async_remote_copy(
-                src_ref=scatter_staging_3x_ref.at[stg, pl.ds(0, m_rows)],
-                dst_ref=pair_ring_ref.at[ring_slot, pl.ds(0, m_rows)],
-                send_sem=send_sems_ref.at[stg],
-                recv_sem=pair_recv_sem_ref.at[ring_slot],
-                device_id={ep_axis_name: sibling},
-                device_id_type=pltpu.DeviceIdType.MESH,
-            ).start()
+            if pair_parity:
+                # only the rows the sibling forwards: its parity's owners
+                seg0, seg_n = _parity_seg(gm_id, 1 - my_id % 2)
+                for b in pair_pieces:
+                    if b > m_rows:
+                        continue
+                    off = seg_n & ~(2 * b - 1)
+
+                    @pl.when((seg_n & b) != 0)
+                    def _(b=b, off=off):
+                        pltpu.make_async_remote_copy(
+                            src_ref=scatter_staging_3x_ref.at[
+                                stg, pl.ds(seg0 + off, b)
+                            ],
+                            dst_ref=pair_ring_ref.at[ring_slot, pl.ds(seg0 + off, b)],
+                            send_sem=send_sems_ref.at[stg],
+                            recv_sem=pair_recv_sem_ref.at[ring_slot],
+                            device_id={ep_axis_name: sibling},
+                            device_id_type=pltpu.DeviceIdType.MESH,
+                        ).start()
+            else:
+                pltpu.make_async_remote_copy(
+                    src_ref=scatter_staging_3x_ref.at[stg, pl.ds(0, m_rows)],
+                    dst_ref=pair_ring_ref.at[ring_slot, pl.ds(0, m_rows)],
+                    send_sem=send_sems_ref.at[stg],
+                    recv_sem=pair_recv_sem_ref.at[ring_slot],
+                    device_id={ep_axis_name: sibling},
+                    device_id_type=pltpu.DeviceIdType.MESH,
+                ).start()
 
     # Initialize per-slot DMA counts to 0.
     for _s in range(staging_slots):
@@ -1431,6 +1453,17 @@ def kernel_main_fused_rs(
 
         return base, lens, row0, src_off
 
+    def _parity_seg(g, p):
+        """(first row, rows) of tile g's owners of parity p (even owners first)."""
+        base, lens, row0, _ = _tile_runs(g)
+        n0 = lens[0]
+        for d in range(2, ep_size, 2):
+            n0 = n0 + lens[d]
+        n1 = lens[1]
+        for d in range(3, ep_size, 2):
+            n1 = n1 + lens[d]
+        return row0 + jnp.where(p == 0, 0, n0), jnp.where(p == 0, n0, n1)
+
     def _q8_runs(g):
         """Tile g's cross-chip runs this core forwards: (owner, length, first row, last block)."""
         my_chip, num_chips, my_core = my_id // 2, ep_size // 2, my_id % 2
@@ -1453,7 +1486,9 @@ def kernel_main_fused_rs(
         n_pieces = _pair_count_pieces(
             metadata_ref.gm_id_to_m_offset[g + 1] - metadata_ref.gm_id_to_m_offset[g]
         )
-        if pair_send_bucket:  # one DMA per tile
+        if pair_parity:  # the sibling sent this core's parity rows
+            n_pieces = _pair_count_pieces(_parity_seg(g, my_id % 2)[1])
+        elif pair_send_bucket:  # one DMA per tile
             n_pieces = jnp.minimum(n_pieces, 1)
 
         @pl.when(jnp.logical_and(n_pieces > 0, not _no_ring))
@@ -2457,7 +2492,11 @@ def kernel_main_fused_rs(
                 # tile g's rows go to the sibling now; tile g-1 completes while they fly
                 if pair_send_bucket:
                     if not _no_ring:
-                        gm_id_ref[1 + stg_id] = gm_id_ref[1 + stg_id] + 1
+                        gm_id_ref[1 + stg_id] = gm_id_ref[1 + stg_id] + (
+                            _pair_count_pieces(_parity_seg(gm_id, 1 - my_id % 2)[1])
+                            if pair_parity
+                            else 1
+                        )
                 else:
                     _pair_send(gm_id, stg_id, _ml, num_valid)
 
@@ -2904,6 +2943,7 @@ def _pair_exchange_metadata(
     src_table: bool = False,
     sls: int = 16,
     chunk: int = 0,
+    parity: bool = False,
 ) -> tuple[jax.Array, int, int]:
     """Append per-(tile, owner) run lengths and ranks to the local-rows metadata.
 
@@ -2955,11 +2995,16 @@ def _pair_exchange_metadata(
         jnp.int32
     )
     if src_table:  # each run's first row in its tile: row0 + rows of the lower owners
-        start = (
-            (m_offset[:num_slots] % sls)[:, None]
-            + jnp.cumsum(run_len, axis=1)
-            - run_len
-        )
+        if parity:  # owners in order 0, 2, ..., 1, 3, ...
+            order = jnp.concatenate(
+                [jnp.arange(0, ep_size, 2), jnp.arange(1, ep_size, 2)]
+            )
+            lens_o = run_len[:, order]
+            start_o = jnp.cumsum(lens_o, axis=1) - lens_o
+            before = jnp.zeros_like(run_len).at[:, order].set(start_o)
+        else:
+            before = jnp.cumsum(run_len, axis=1) - run_len
+        start = (m_offset[:num_slots] % sls)[:, None] + before
         meta = jnp.concatenate([meta, start.reshape(-1).astype(jnp.int32)])
     return meta, base, stride
 
@@ -3676,6 +3721,14 @@ def gmm_v2_fused_rs(
             "pair_fp8_rows needs pair exchange with the tiled, unpadded output"
         )
     pair_chunk = tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_CHUNK.get()
+    pair_parity = tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_PARITY_ORDER.get()
+    if pair_parity and not (
+        pair_exchange and q8_in_gmm1 and pair_send_bucket and pair_src_table
+    ):
+        # the routing already ordered rows by owner parity (fused_moe)
+        raise ValueError(
+            "SGLANG_TPU_FUSED_RS_PAIR_PARITY_ORDER needs PAIR_SEND_BUCKET and PAIR_SRC_TABLE"
+        )
     if pair_chunk and not (pair_exchange and q8_in_gmm1 and pair_mask_offsets):
         raise ValueError("SGLANG_TPU_FUSED_RS_PAIR_CHUNK needs PAIR_MASK_OFFSETS")
     if pair_exchange:
@@ -3694,6 +3747,7 @@ def gmm_v2_fused_rs(
             src_table=pair_src_table,
             sls=pltpu.get_tpu_info().get_sublane_tiling(out_dtype),
             chunk=pair_chunk,
+            parity=pair_parity,
         )
         out_buf_init = jax.ShapeDtypeStruct(
             (num_pair_blocks * chunk_size * (top_k // ep_size), n2_cols, num_lanes),
@@ -3783,6 +3837,8 @@ def gmm_v2_fused_rs(
         kernel_kwargs["pair_src_table"] = pair_src_table
         if pair_chunk:
             kernel_kwargs["pair_chunk"] = pair_chunk
+        if pair_parity:
+            kernel_kwargs["pair_parity"] = True
     if gather_in_gmm1:
         if not expert_tp:
             raise ValueError("gather_in_gmm1 needs expert TP")

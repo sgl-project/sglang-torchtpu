@@ -776,6 +776,10 @@ class TpuEnvs:
     # has N+ rows, else as two overlapping power-of-two pieces, under one branch, instead of
     # a predicated site per set bit (same bytes; 0 = off).
     SGLANG_TPU_FUSED_RS_PAIR_CHUNK = EnvInt(0)
+    # With PAIR_SEND_BUCKET + PAIR_SRC_TABLE: rows of an expert ordered by owner parity, then
+    # token (each owner's rows keep their order), so the sibling ring carries only the rows
+    # of the sibling's parity instead of the whole tile (exact).
+    SGLANG_TPU_FUSED_RS_PAIR_PARITY_ORDER = EnvBool(False)
     # With Q8_IN_GMM1: a tile's partial rows go to the sibling's ring as one DMA of the tile's
     # row bucket, issued at the end of the GMM2 bucket branch (the ring slot is private to
     # the tile; the rows past the tile are never read) instead of power-of-two pieces.
