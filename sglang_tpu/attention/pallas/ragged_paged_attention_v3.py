@@ -2609,6 +2609,71 @@ def _stationary_q_v2_process(
                     (sq_q_heads, acc_ref.shape[1], tq_sz), jnp.float32
                 )
 
+            if (
+                compact_heads
+                and sliding_window is not None
+                and sq_kv_heads > 1
+            ):
+                # Compact TP=8 cold SWA fallback (_sw_512_fb): _unm2 + _unm1 +
+                # dynamic left/right loops saves ~270 KB IMEM while keeping
+                # unmasked bl=4 throughput on unaligned short prefixes.
+                @pl.loop(s_lo, s_unm_lo, unroll=False)
+                def _c_left_dyn(s_cur):
+                    msk = _make_dyn_mask(
+                        q_first, base_kv_pos + s_cur * 256, max_valid_kv
+                    )
+                    _run_ring_chunk(
+                        s_cur,
+                        1,
+                        (base_kv_pos // 256 + s_cur) == global_first_s,
+                        (msk,),
+                        t_sl,
+                        compact_heads=True,
+                    )
+
+                n_u2 = (s_unm_hi - s_unm_lo) // 2
+
+                @pl.loop(0, n_u2, unroll=False)
+                def _c_unm2(i2):
+                    s_cur = s_unm_lo + 2 * i2
+                    _run_ring_chunk(
+                        s_cur,
+                        2,
+                        (base_kv_pos // 256 + s_cur) == global_first_s,
+                        ("none", "none"),
+                        t_sl,
+                        compact_heads=True,
+                    )
+
+                s_rem_u = s_unm_lo + 2 * n_u2
+
+                @pl.when(s_rem_u < s_unm_hi)
+                def _c_unm1():
+                    _run_ring_chunk(
+                        s_rem_u,
+                        1,
+                        (base_kv_pos // 256 + s_rem_u) == global_first_s,
+                        ("none",),
+                        t_sl,
+                        compact_heads=True,
+                    )
+
+                @pl.loop(s_unm_hi, s_hi, unroll=False)
+                def _c_right_dyn(s_cur):
+                    msk = _make_dyn_mask(
+                        q_first, base_kv_pos + s_cur * 256, max_valid_kv
+                    )
+                    _run_ring_chunk(
+                        s_cur,
+                        1,
+                        (base_kv_pos // 256 + s_cur) == global_first_s,
+                        (msk,),
+                        t_sl,
+                        compact_heads=True,
+                    )
+
+                return
+
             # 1. Left-masked boundary slices (SW left edge when not handled by sw9_fast)
             if sliding_window is not None:
 
@@ -3994,6 +4059,22 @@ def _stationary_q_v2_process(
                     if (use_sw_short_fuse and use_sw_short_v2)
                     else jnp.bool_(False)
                 )
+                is_sw_short_tail_w = (
+                    jnp.logical_and(
+                        jnp.logical_and(
+                            valid_bq_rows > 0, valid_bq_rows < 512
+                        ),
+                        jnp.logical_and(
+                            (processed_q_len & 255) == 0,
+                            jnp.logical_and(
+                                processed_q_len + valid_bq_rows <= kv_len,
+                                processed_q_len + valid_bq_rows <= 2048,
+                            ),
+                        ),
+                    )
+                    if (use_sw_short_fuse and use_sw_short_v2)
+                    else jnp.bool_(False)
+                )
                 # Keep TP=8 (sq_kv_heads > 1) SWA far under TPU7x's ~3.3 MB
                 # live 62L IMEM cliff (~3,202 KB 512B / ~3,232 KB D2): roll
                 # both _sw9 and _sw10 across tq_i (handling all valid_bq_rows
@@ -4187,31 +4268,46 @@ def _stationary_q_v2_process(
                         # exact 32/32 VREG saturation, branch-free across strips.
                         h_lo_9_0 = (processed_q_len - 2048) // 128
                         if sq_kv_heads > 1:
-
-                            @pl.loop(0, 2, unroll=False)
-                            def _sw9_tq(tq_g):
-                                for sub_i in range(2):
-                                    tq_i = 2 * tq_g + sub_i
+                            if not kv_pack_dense2:
+                                # TP=8 512B (8k1/p0): branch-free bf4 on hot sw17.
+                                for tq_i in range(4):
                                     tq_off = tq_i * 128
                                     h_lo_i = h_lo_9_0 + tq_i
-                                    r_sl_i = pl.ds(
-                                        pl.multiple_of(tq_off, 128), 128
-                                    )
-                                    q_u32_sub = (
-                                        None
-                                        if interpret
-                                        else bq_x2_ref.bitcast(jnp.uint32)
-                                        .at[bq_sem_idx, 0, r_sl_i]
-                                        .reshape(128 * sq_pairs, 128)
-                                    )
+                                    r_sl_i = pl.ds(tq_off, 128)
                                     _emit_sw512_g2_strip(
-                                        q_u32_sub,
-                                        tq_off if interpret else 0,
+                                        q_u32_512,
+                                        tq_off,
                                         r_sl_i,
                                         h_lo_i,
                                         sw17_specs,
                                         17,
                                     )
+                            else:
+
+                                @pl.loop(0, 2, unroll=False)
+                                def _sw9_tq(tq_g):
+                                    for sub_i in range(2):
+                                        tq_i = 2 * tq_g + sub_i
+                                        tq_off = tq_i * 128
+                                        h_lo_i = h_lo_9_0 + tq_i
+                                        r_sl_i = pl.ds(
+                                            pl.multiple_of(tq_off, 128), 128
+                                        )
+                                        q_u32_sub = (
+                                            None
+                                            if interpret
+                                            else bq_x2_ref.bitcast(jnp.uint32)
+                                            .at[bq_sem_idx, 0, r_sl_i]
+                                            .reshape(128 * sq_pairs, 128)
+                                        )
+                                        _emit_sw512_g2_strip(
+                                            q_u32_sub,
+                                            tq_off if interpret else 0,
+                                            r_sl_i,
+                                            h_lo_i,
+                                            sw17_specs,
+                                            17,
+                                        )
                         else:
                             for tq_i in range(4):
                                 tq_off = tq_i * 128
@@ -4282,31 +4378,46 @@ def _stationary_q_v2_process(
                         # unaligned q_off in 1..127 (incl. SWA 128-contig D2/BD4).
                         h_lo_18_0 = (processed_q_len - 2048) // 128
                         if sq_kv_heads > 1:
-
-                            @pl.loop(0, 2, unroll=False)
-                            def _sw10_tq(tq_g):
-                                for sub_i in range(2):
-                                    tq_i = 2 * tq_g + sub_i
+                            if kv_pack_dense2:
+                                # TP=8 D2 (p64k/128k/256k): branch-free bf4 on hot sw18.
+                                for tq_i in range(4):
                                     tq_off = tq_i * 128
                                     h_lo_i = h_lo_18_0 + tq_i
-                                    r_sl_i = pl.ds(
-                                        pl.multiple_of(tq_off, 128), 128
-                                    )
-                                    q_u32_sub = (
-                                        None
-                                        if interpret
-                                        else bq_x2_ref.bitcast(jnp.uint32)
-                                        .at[bq_sem_idx, 0, r_sl_i]
-                                        .reshape(128 * sq_pairs, 128)
-                                    )
+                                    r_sl_i = pl.ds(tq_off, 128)
                                     _emit_sw512_g2_strip(
-                                        q_u32_sub,
-                                        tq_off if interpret else 0,
+                                        q_u32_512,
+                                        tq_off,
                                         r_sl_i,
                                         h_lo_i,
                                         sw18_specs,
                                         18,
                                     )
+                            else:
+
+                                @pl.loop(0, 2, unroll=False)
+                                def _sw10_tq(tq_g):
+                                    for sub_i in range(2):
+                                        tq_i = 2 * tq_g + sub_i
+                                        tq_off = tq_i * 128
+                                        h_lo_i = h_lo_18_0 + tq_i
+                                        r_sl_i = pl.ds(
+                                            pl.multiple_of(tq_off, 128), 128
+                                        )
+                                        q_u32_sub = (
+                                            None
+                                            if interpret
+                                            else bq_x2_ref.bitcast(jnp.uint32)
+                                            .at[bq_sem_idx, 0, r_sl_i]
+                                            .reshape(128 * sq_pairs, 128)
+                                        )
+                                        _emit_sw512_g2_strip(
+                                            q_u32_sub,
+                                            tq_off if interpret else 0,
+                                            r_sl_i,
+                                            h_lo_i,
+                                            sw18_specs,
+                                            18,
+                                        )
                         else:
                             for tq_i in range(4):
                                 tq_off = tq_i * 128
@@ -4373,11 +4484,13 @@ def _stationary_q_v2_process(
 
                 if use_sw_short_fuse and use_sw_short_v2:
 
-                    @pl.when(is_sw_short_all_w)
+                    @pl.when(
+                        jnp.logical_or(is_sw_short_all_w, is_sw_short_tail_w)
+                    )
                     def _sw_short_512_fast():
                         t_sl0 = pl.ds(0, 256)
 
-                        @pl.loop(0, 2, unroll=False)
+                        @pl.loop(0, cdiv(valid_bq_rows, 256), unroll=False)
                         def _sws_tq_loop(tq_i):
                             tq_off = tq_i * 256
                             r_sl_i = pl.ds(pl.multiple_of(tq_off, 256), 256)
@@ -4420,73 +4533,116 @@ def _stationary_q_v2_process(
 
                             s_a4 = jnp.where(has4_s, jnp.int32(4), jnp.int32(0))
 
-                            @pl.when(jnp.logical_and(has2_s, has1_s))
-                            def _sws_lt4():
-                                _run_ring_chunk(
-                                    s_a4,
-                                    4,
-                                    s_a4 == 0,
-                                    ("none", "none", "none", "lt"),
-                                    t_sl0,
-                                    out_bo_sem=bo_sem_idx,
-                                    out_bo_r_sl=r_sl_i,
+                            if sq_kv_heads > 1:
+                                # TP=8 9-slice binary decomposition (-185 KB IMEM),
+                                # keeping bf4 hot + bf2 cold strictly <= 3,235 KB.
+                                @pl.when(has2_s)
+                                def _sws_2():
+                                    _run_ring_chunk(
+                                        s_a4,
+                                        2,
+                                        s_a4 == 0,
+                                        ("none", "none"),
+                                        t_sl0,
+                                    )
+
+                                s_a2 = s_a4 + jnp.where(
+                                    has2_s, jnp.int32(2), jnp.int32(0)
                                 )
 
-                            @pl.when(
-                                jnp.logical_and(
-                                    has2_s, jnp.logical_not(has1_s)
-                                )
-                            )
-                            def _sws_lt3():
-                                _run_ring_chunk(
-                                    s_a4,
-                                    3,
-                                    s_a4 == 0,
-                                    ("none", "none", "lt"),
-                                    t_sl0,
-                                    out_bo_sem=bo_sem_idx,
-                                    out_bo_r_sl=r_sl_i,
-                                )
+                                @pl.when(has1_s)
+                                def _sws_lt2():
+                                    _run_ring_chunk(
+                                        s_a2,
+                                        2,
+                                        s_a2 == 0,
+                                        ("none", "lt"),
+                                        t_sl0,
+                                        out_bo_sem=bo_sem_idx,
+                                        out_bo_r_sl=r_sl_i,
+                                    )
 
-                            @pl.when(
-                                jnp.logical_and(
-                                    jnp.logical_not(has2_s), has1_s
-                                )
-                            )
-                            def _sws_lt2():
-                                _run_ring_chunk(
-                                    s_a4,
-                                    2,
-                                    s_a4 == 0,
-                                    ("none", "lt"),
-                                    t_sl0,
-                                    out_bo_sem=bo_sem_idx,
-                                    out_bo_r_sl=r_sl_i,
-                                )
+                                @pl.when(jnp.logical_not(has1_s))
+                                def _sws_lt1():
+                                    _run_ring_chunk(
+                                        s_a2,
+                                        1,
+                                        s_a2 == 0,
+                                        ("lt",),
+                                        t_sl0,
+                                        out_bo_sem=bo_sem_idx,
+                                        out_bo_r_sl=r_sl_i,
+                                    )
+                            else:
 
-                            @pl.when(
-                                jnp.logical_and(
-                                    jnp.logical_not(has2_s),
-                                    jnp.logical_not(has1_s),
+                                @pl.when(jnp.logical_and(has2_s, has1_s))
+                                def _sws_lt4():
+                                    _run_ring_chunk(
+                                        s_a4,
+                                        4,
+                                        s_a4 == 0,
+                                        ("none", "none", "none", "lt"),
+                                        t_sl0,
+                                        out_bo_sem=bo_sem_idx,
+                                        out_bo_r_sl=r_sl_i,
+                                    )
+
+                                @pl.when(
+                                    jnp.logical_and(
+                                        has2_s, jnp.logical_not(has1_s)
+                                    )
                                 )
-                            )
-                            def _sws_lt1():
-                                _run_ring_chunk(
-                                    s_a4,
-                                    1,
-                                    s_a4 == 0,
-                                    ("lt",),
-                                    t_sl0,
-                                    out_bo_sem=bo_sem_idx,
-                                    out_bo_r_sl=r_sl_i,
+                                def _sws_lt3():
+                                    _run_ring_chunk(
+                                        s_a4,
+                                        3,
+                                        s_a4 == 0,
+                                        ("none", "none", "lt"),
+                                        t_sl0,
+                                        out_bo_sem=bo_sem_idx,
+                                        out_bo_r_sl=r_sl_i,
+                                    )
+
+                                @pl.when(
+                                    jnp.logical_and(
+                                        jnp.logical_not(has2_s), has1_s
+                                    )
                                 )
+                                def _sws_lt2():
+                                    _run_ring_chunk(
+                                        s_a4,
+                                        2,
+                                        s_a4 == 0,
+                                        ("none", "lt"),
+                                        t_sl0,
+                                        out_bo_sem=bo_sem_idx,
+                                        out_bo_r_sl=r_sl_i,
+                                    )
+
+                                @pl.when(
+                                    jnp.logical_and(
+                                        jnp.logical_not(has2_s),
+                                        jnp.logical_not(has1_s),
+                                    )
+                                )
+                                def _sws_lt1():
+                                    _run_ring_chunk(
+                                        s_a4,
+                                        1,
+                                        s_a4 == 0,
+                                        ("lt",),
+                                        t_sl0,
+                                        out_bo_sem=bo_sem_idx,
+                                        out_bo_r_sl=r_sl_i,
+                                    )
 
                 is_sw_full_fast_w = jnp.logical_or(
                     jnp.logical_or(is_sw9_all_w, is_sw10_all_w),
                     is_sw_short_all_w,
                 )
                 is_sw_tail_fast_w = jnp.logical_or(
-                    is_sw9_tail_wide_w, is_sw10_tail_w
+                    jnp.logical_or(is_sw9_tail_wide_w, is_sw10_tail_w),
+                    is_sw_short_tail_w,
                 )
 
                 @pl.when(is_sw_full_fast_w)
