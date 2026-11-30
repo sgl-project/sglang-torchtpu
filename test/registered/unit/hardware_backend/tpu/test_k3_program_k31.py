@@ -7455,6 +7455,155 @@ class TestSeededWindowMath(CustomTestCase):
                     expect[slots[b], m, b % 4] = new[m * 8 + b]
         np.testing.assert_array_equal(out, expect)  # slot 0 unchanged
 
+    def test_centre_slot_slice(self):
+        # KernelConfig.dsa_centres_slot_slice: one request's rows (B = R, a
+        # verify's rows sharing their slot) read and write the slot's slice,
+        # row-major (row b's layer m at b L + m): the per-row gather's and
+        # scatter's values, slot 0 unchanged.
+        from unittest import mock
+
+        import jax
+        import jax.numpy as jnp
+
+        from sglang_tpu.k3_programs.kimi_k3 import config as kc
+        from sglang_tpu.k3_programs.kimi_k3.kernels import dsa_dcp
+
+        rng = np.random.default_rng(5)
+        L, B = 24, 8
+        centres = rng.integers(-(2**31), 2**31 - 1, (5, L, B), dtype=np.int64)
+        centres = jnp.asarray(centres.astype(np.int32))
+        gather = jax.jit(dsa_dcp.gather_centres_slot)
+        scatter = jax.jit(dsa_dcp.scatter_centres_slot)
+        for slot in range(5):
+            slots = jnp.full((B,), slot, jnp.int32)
+            per_row = dsa_dcp.gather_centres(centres, slots, B)  # m B + b
+            np.testing.assert_array_equal(
+                np.asarray(gather(centres, jnp.int32(slot))),
+                np.asarray(per_row).reshape(L, B).T.reshape(-1),
+            )
+            new = rng.integers(-(2**31), 2**31 - 1, L * B).astype(np.int32)
+            np.testing.assert_array_equal(
+                np.asarray(scatter(centres, jnp.int32(slot), jnp.asarray(new))),
+                np.asarray(
+                    dsa_dcp.scatter_centres(
+                        centres, slots, B, jnp.asarray(new.reshape(B, L).T.reshape(-1))
+                    )
+                ),
+            )
+        for knob, batch, rows, want in (
+            (True, 8, 8, True),
+            (False, 8, 8, False),
+            (True, 16, 8, False),  # two requests
+            (True, 8, 1, False),  # eight one-row requests
+        ):
+            config = kc.KernelConfig(dsa_centres_slot_slice=knob)
+            with mock.patch.object(kc, "active", return_value=config):
+                self.assertEqual(dsa_dcp.centres_slot_slice(batch, rows), want)
+
+
+@kernel_test
+class TestIndexSelectStridedCentres(CustomTestCase):
+    """KernelConfig.dsa_centres_slot_slice's row-major centres in the
+    selection (``IndexSelect`` centres ``(in, out, base, stride)``):
+    ``select_call`` in interpret mode on a 4-rank group, one 8-row sequence
+    (B1 x7), two steps of the seeded window on the same queries, the second
+    seeded with the first's next centres. Read and written at ``base + b *
+    stride`` of longer arrays (garbage elsewhere) they give the contiguous
+    call's thresholds, tie positions, own flags, keys and next centres
+    (window hit bits included) bit for bit."""
+
+    SCRIPT = """
+        import os
+        os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
+        os.environ["JAX_PLATFORMS"] = "cpu"
+        from sglang_tpu.k3_programs.kimi_k3 import config as kc
+        kc.install(kc.KernelConfig(dsa_select_rounds=5, dsa_seeded_window=True))
+        import ml_dtypes, numpy as np, jax, jax.numpy as jnp
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, PartitionSpec as P
+        from sglang_tpu.k3_programs.kimi_k3 import dsa
+        from sglang_tpu.k3_programs.kimi_k3.kernels import dsa_dcp
+
+        G, T, TOPK, S, LAYERS, LAYER = 4, 512, 300, 8, 3, 1
+        rng = np.random.default_rng(11)
+        p0 = 2800
+        pages = -(-(p0 + S + T) // T) // G + 2
+        raw = rng.standard_normal((p0 + S, 128)).astype(np.float32)
+        k8, _ = dsa.quantize_fp8(raw)
+        rec = np.asarray(dsa_dcp.key_records(jnp.asarray(raw)))
+        pools = rng.integers(0, 256, (G, 1 + pages, 132, 4, 128), dtype=np.uint8)
+        tables = np.zeros((G, S, pages), np.int32)
+        tables[:, :] = 1 + np.arange(pages)
+        new_k8 = np.zeros((S, 128), np.float32); new_exp = np.zeros(S, np.int32)
+        for r in range(S):
+            new_k8[r] = k8[p0 + r]; new_exp[r] = rec[p0 + r, 128]
+        t = np.arange(p0)
+        page = t // T
+        blk = tables[page % G, 0, page // G]
+        (row, sub), (srow, lane) = dsa_dcp.record_place(t % T)
+        pools[page % G, blk, row, sub] = rec[t, :128]
+        pools[page % G, blk, srow, 0, lane] = rec[t, 128]
+        positions = (p0 + np.arange(S)).astype(np.int32)
+        mesh = Mesh(np.asarray(jax.devices()), ("tp",))
+
+        def run(seed, centres, layout):
+            r = np.random.default_rng(seed)
+            q8 = np.zeros((S, 32, 128), np.float32); w = np.zeros((S, 32), np.float32)
+            for b in range(S):
+                q8[b], w[b] = dsa.index_query(r.standard_normal(4096).astype(np.float32),
+                                              r.standard_normal(32).astype(np.float32))
+            w_t = np.zeros((32, 128), np.float32); w_t[:, :S] = w.T
+            def body(q8, w_t, pool, tables, positions, new_k8, new_exp, centres):
+                out = dsa_dcp.select_call(q8, w_t, new_k8, pool[0], tables[0], positions, new_exp,
+                                          pages=pages, topk=TOPK, group=G, max_local_pages=pages,
+                                          sequence_rows=S, interpret=pltpu.InterpretParams(),
+                                          centres=centres, centres_layout=layout)
+                return tuple(x[None] for x in out)
+            f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=(P(), P(), P("tp"), P("tp"), P(), P(), P(), P()),
+                                      out_specs=(P("tp"),) * 5, check_vma=False))
+            return [np.asarray(x)[0] for x in f(q8.astype(ml_dtypes.float8_e4m3fn), w_t, pools,
+                                                tables.reshape(G, -1), positions, new_k8, new_exp,
+                                                jnp.asarray(centres, jnp.int32))]
+
+        # The same queries twice: the second step's thresholds are the first's,
+        # so its window (seeded with the first's next centres) hits.
+        first = run(1, np.zeros(S, np.int32), None)
+        seeds = first[4]
+        plain = run(1, seeds, None)
+        long = rng.integers(-(2**31), 2**31 - 1, S * LAYERS, dtype=np.int64).astype(np.int32)
+        long[LAYER + np.arange(S) * LAYERS] = seeds
+        strided = run(1, long, (LAYER, LAYERS))
+        for name, a, b in zip(("tau", "p_tie", "own", "keys"), plain[:4], strided[:4]):
+            np.testing.assert_array_equal(a, b, err_msg=name)
+        np.testing.assert_array_equal(plain[4], strided[4][LAYER + np.arange(S) * LAYERS])
+        hits = int(np.sum(plain[4] & 1))
+        print("hits", hits, "next", plain[4][:3])
+        assert hits > 0, plain[4]  # the seeded step hit: the strided seeds were read
+        print("OK")
+    """
+
+    def test_strided_centres_match_contiguous(self):
+        import os
+        import subprocess
+        import sys
+        import textwrap
+
+        from jax.experimental.pallas import tpu as pltpu
+
+        if not hasattr(pltpu, "InterpretParams"):
+            self.skipTest("Pallas TPU interpret mode unavailable")
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+        result = subprocess.run(
+            [sys.executable, "-c", textwrap.dedent(self.SCRIPT)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=2400,
+        )
+        self.assertIn(
+            "OK", result.stdout, result.stdout[-2000:] + result.stderr[-3000:]
+        )
+
 
 @kernel_test
 class TestIndexSelectSeededWindow(CustomTestCase):

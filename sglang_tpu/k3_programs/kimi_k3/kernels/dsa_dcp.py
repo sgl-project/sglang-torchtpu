@@ -469,6 +469,35 @@ def scatter_centres(centres, slots, sequence_rows, new):
     )
 
 
+def centres_slot_slice(batch: int, sequence_rows: int) -> bool:
+    """``KernelConfig.dsa_centres_slot_slice`` applies: a one-request step (a
+    verify's rows share their slot). Its centres travel row-major: row ``b``'s
+    MLA layer ``m`` at ``b L + m``, as the slot array keeps them."""
+    from sglang_tpu.k3_programs.kimi_k3.config import active
+
+    config = active()
+    return bool(
+        config is not None and config.dsa_centres_slot_slice and sequence_rows == batch
+    )
+
+
+def gather_centres_slot(centres, slot):
+    """``gather_centres`` of one request in slot ``slot`` (its ``R`` rows the
+    slot's), row-major (``centres_slot_slice``): row ``b``'s MLA layer ``m``
+    at ``b L + m``."""
+    return jax.lax.dynamic_index_in_dim(centres, slot, 0, keepdims=False).T.reshape(-1)
+
+
+def scatter_centres_slot(centres, slot, new):
+    """``scatter_centres`` of one request's row-major centres ``new``: its
+    ``[L, R]`` slice rewritten in place, unchanged for the null slot 0."""
+    old = jax.lax.dynamic_index_in_dim(centres, slot, 0, keepdims=True)
+    new = new.reshape(old.shape[2], old.shape[1]).T.reshape(old.shape)
+    return jax.lax.dynamic_update_index_in_dim(
+        centres, jnp.where(slot != 0, new, old), slot, 0
+    )
+
+
 def gather_finish(batch: int) -> bool:
     """Whether a ``batch``-row selection uses the gather finish."""
     from sglang_tpu.k3_programs.kimi_k3.config import active
@@ -603,7 +632,8 @@ class IndexSelect:
     ):
         # KernelConfig.dsa_seeded_window: ``(centres_in, centres_out, base)``,
         # SMEM refs holding row b's window centre at base + b (in: the previous
-        # step's threshold; out: this step's, see _finish_tau).
+        # step's threshold; out: this step's, see _finish_tau); ``(..., base,
+        # stride)``: at base + b * stride (KernelConfig.dsa_centres_slot_slice).
         self.centres = centres
         self.seeded = centres is not None and seeded_window(batch)
         self.pools, self.layer, self.table_ref, self.pages = (
@@ -698,10 +728,11 @@ class IndexSelect:
                 (lane == b) & (sub == _LOWER), INT_MAX, state
             )  # no bin yet
             if self.seeded:
-                centres_in, _, centre_base = self.centres
+                centres_in, _, centre_base, *stride = self.centres
+                stride = stride[0] if stride else 1
                 state = jnp.where(
                     (lane == b) & (sub == _WINDOW),
-                    window_start(centres_in[centre_base + b]),
+                    window_start(centres_in[centre_base + b * stride]),
                     state,
                 )
             # Scoring steps go by sequence (its rows share their pages): its
@@ -2609,15 +2640,16 @@ class IndexSelect:
                 own_key, self.position_ref[b], tau_b, p_tie_b
             ).astype(jnp.int32)
             if self.centres is not None:
-                centres_in, centres_out, centre_base = self.centres
-                centre = centres_in[centre_base + b]
+                centres_in, centres_out, centre_base, *stride = self.centres
+                stride = stride[0] if stride else 1
+                centre = centres_in[centre_base + b * stride]
                 if self.seeded:
                     centre = jnp.where(
                         self.position_ref[b] + 1 > topk,
                         tau_b | refs["window"][0],
                         centre,
                     )
-                centres_out[centre_base + b] = centre
+                centres_out[centre_base + b * stride] = centre
 
 
 def _step_activity(self, span_rows: int, active_ref, steps: int, part="all"):
@@ -2861,6 +2893,7 @@ def dsa_select(
     interpret=None,
     axis: str = "tp",
     centres=None,
+    centres_layout=None,
 ):
     """``IndexSelect`` as its own kernel (per rank, inside ``shard_map`` over
     ``axis``): ``(tau i32 [B], p_tie i32 [B], own i32 [B], keys i32 [B,
@@ -2897,6 +2930,7 @@ def dsa_select(
         interpret=interpret,
         axis=axis,
         centres=centres,
+        centres_layout=centres_layout,
     )
 
 
@@ -2918,10 +2952,14 @@ def select_call(
     interpret=None,
     axis: str = "tp",
     centres=None,
+    centres_layout=None,
 ):
     """``dsa_select``'s kernel on prepared inputs: ``q8`` fp8, ``w_t`` f32
     ``[32, 128]`` (column ``b``: row ``b``'s head weights), ``new_k8`` f32,
-    ``tables`` flat ``[B * pages]``; ``centres``: as ``dsa_select``'s."""
+    ``tables`` flat ``[B * pages]``; ``centres``: as ``dsa_select``'s, or with
+    ``centres_layout`` ``(base, stride)`` row ``b``'s at ``base + b * stride``
+    of a longer array (the decode's row-major centres; the next centres array
+    has its size, other entries unwritten)."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
@@ -2975,7 +3013,11 @@ def select_call(
             topk=topk,
             refs=refs,
             sequence_rows=sequence_rows,
-            centres=(centres_ref, centres_out, 0) if seeded else None,
+            centres=(
+                (centres_ref, centres_out, *(centres_layout or (0,)))
+                if seeded
+                else None
+            ),
         )
         select.plan()
         select.in_flight(lambda row: q8_ref[row], w_t_ref, new_k8_ref)
@@ -2996,7 +3038,7 @@ def select_call(
             jax.ShapeDtypeStruct((batch,), jnp.int32),
             jax.ShapeDtypeStruct((batch,), jnp.int32),
             jax.ShapeDtypeStruct((batch, key_rows, LANES), jnp.int32),
-            *((jax.ShapeDtypeStruct((batch,), jnp.int32),) if seeded else ()),
+            *((jax.ShapeDtypeStruct(jnp.shape(centres), jnp.int32),) if seeded else ()),
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3 + int(seeded),

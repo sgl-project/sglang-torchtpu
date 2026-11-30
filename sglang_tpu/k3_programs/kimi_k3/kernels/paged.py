@@ -1057,12 +1057,18 @@ def decode_paged(
     seeded = bool(dsa_pools) and dsa_dcp.seeded_window(batch_size)
     centres_in = None
     sequence_rows = decode_options.get("sequence_rows", 1)
+    slot_slice = dsa_centres is not None and dsa_dcp.centres_slot_slice(
+        batch_size, sequence_rows
+    )
+    if slot_slice and dsa_centres.shape[2] != batch_size:
+        raise ValueError("dsa_centres_slot_slice: a slot holds the step's rows")
     if seeded:
-        centres_in = (
-            jnp.zeros((dsa_pools * batch_size,), jnp.int32)
-            if dsa_centres is None
-            else dsa_dcp.gather_centres(dsa_centres, slots, sequence_rows)
-        )
+        if dsa_centres is None:
+            centres_in = jnp.zeros((dsa_pools * batch_size,), jnp.int32)
+        elif slot_slice:  # KernelConfig.dsa_centres_slot_slice
+            centres_in = dsa_dcp.gather_centres_slot(dsa_centres, slots[0])
+        else:
+            centres_in = dsa_dcp.gather_centres(dsa_centres, slots, sequence_rows)
     result = decode_local(
         weights,
         (conv, recurrent, *pools),
@@ -1086,7 +1092,11 @@ def decode_paged(
         logits, (conv, recurrent, new_keys, new_values, *records) = result
     if seeded:
         *records, centres_out = records
-        if dsa_centres is not None:
+        if slot_slice:
+            dsa_centres = dsa_dcp.scatter_centres_slot(
+                dsa_centres, slots[0], centres_out
+            )
+        elif dsa_centres is not None:
             dsa_centres = dsa_dcp.scatter_centres(
                 dsa_centres, slots, sequence_rows, centres_out
             )

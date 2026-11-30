@@ -355,6 +355,15 @@ class KernelConfig:
     # keys, the value the masked products give them. Other pages keep one
     # straight-line body. The same keys (bit-identical).
     dsa_skip_empty_subpages: bool = False
+    # Kimi-K3.1 window centres (dsa_seeded_window) of a one-request step (a
+    # verify's rows share their slot): the step reads its centres as the
+    # slot's slice of the slot array and writes the kernel's next centres back
+    # as that slice in place (dsa_dcp.gather_centres_slot /
+    # scatter_centres_slot), row-major in and out of the decode kernel (row
+    # b's MLA layer m at b * 24 + m, the slot array's byte order), instead of
+    # a per-row gather, two transposes and a scatter. The same values
+    # (bit-identical).
+    dsa_centres_slot_slice: bool = False
     # MLA DCP combine of unchunked one-group calls with three heads a rank
     # (B1, B4, B8 and the 8-row verifies) in two stages: the chip's two
     # cores (members 2k, 2k + 1) first merge their partials on-chip, each

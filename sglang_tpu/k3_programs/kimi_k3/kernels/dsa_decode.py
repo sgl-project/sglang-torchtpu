@@ -222,7 +222,8 @@ class DecodeIndexer:
     ``records_out`` the HBM record handoff ``[B, 24, 2, 128]`` int32 (kernel
     outputs); ``persistent`` / ``scoped`` the scratch above. ``centres``
     (``KernelConfig.dsa_seeded_window``): SMEM ``(in, out)`` refs of the
-    rows' window centres, MLA layer ``m``'s row ``b`` at ``m * B + b``."""
+    rows' window centres, MLA layer ``m``'s row ``b`` at ``m * B + b`` (at
+    ``b * 24 + m`` under ``KernelConfig.dsa_centres_slot_slice``)."""
 
     weights: dict
     pools: tuple
@@ -374,9 +375,12 @@ class DecodeIndexer:
             global_pages=cache.global_pages,
             table_row=cache.table_row,
             centres=(
-                (*self.centres, self.layer * batch)
-                if self.centres is not None
-                else None
+                None
+                if self.centres is None
+                # KernelConfig.dsa_centres_slot_slice: row-major (b L + m).
+                else (*self.centres, self.layer, self.centres[0].shape[0] // batch)
+                if dsa_dcp.centres_slot_slice(batch, self.sequence_rows)
+                else (*self.centres, self.layer * batch)
             ),
         )
 
