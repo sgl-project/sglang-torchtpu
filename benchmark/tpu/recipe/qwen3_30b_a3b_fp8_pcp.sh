@@ -4,11 +4,7 @@
 # keeps every expert on every core, so each core routes only its own tokens.
 # ATTN_CP_SIZE=4 runs PCP4 x attention TP 2 (MoE DP 4, MoE TP 2).
 #
-# MOE_DP_SIZE (default ATTN_CP_SIZE) sets the MoE DP size. MOE_DP_SIZE=1 shards
-# the experts over all 8 cores (EP_SIZE defaults to 8): a context-parallel extend
-# gathers the attention-CP group's tokens before each MoE. That needs about a
-# third of the weight memory per core and decodes as fast or faster, but
-# prefills slower.
+# MOE_DP_SIZE=1 shards the experts over all 8 cores (EP 8).
 #
 # Prefill CP runs on the batched RPA backend (page size >= 256) and samples with the
 # pytorch backend. --moe-runner-backend pallas_tpu is the MoE runner this

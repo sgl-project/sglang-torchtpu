@@ -12,9 +12,7 @@
 # ATTN_CP_SIZE=4 is PCP4 x attention TP 2: each core keeps 2 of Qwen3's 4 KV
 # heads (an fp8 cache packs 4 rows per word, so 1 head per core would waste
 # half the pool), and the ring runs along the CP axis of a (4, 2) mesh.
-# MOE_DP_SIZE (default ATTN_CP_SIZE) sets the MoE layout, with EP_SIZE defaulting
-# to 8 / MOE_DP_SIZE, so each core holds whole experts. MOE_DP_SIZE=1 shards the
-# experts over all 8 cores (EP 8); see qwen3_30b_a3b_fp8_pcp.sh.
+# MOE_DP_SIZE=1 shards the experts over all 8 cores (EP 8).
 #
 # MAX_TOTAL_TOKENS is the KV pool of ONE core; with ATTN_CP_SIZE stripes the
 # server holds ATTN_CP_SIZE times as many tokens as one core's pool.
