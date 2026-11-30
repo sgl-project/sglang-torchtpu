@@ -3369,29 +3369,6 @@ def resolve_step_c_rpa_plan(
         )
     if (
         (not shared_bad)
-        and sh_grp == 16
-        and eff_b == 16
-        and (not kv_pack_dense2)
-        and (not kv_pack_bd4)
-        and page_size >= 512
-        and pages_per_seq >= 64
-        and cfg_rpa.shared_fp8_qkpv
-        and cfg_rpa.chunk_sz == 4096
-        and not (raw_toks & {"shc4096", "shc1024", "c2048"})
-        and cfg_rpa.num_slots * max(1, 8192 // max(page_size, 1)) * phys_page_rows <= max_bkv_rows
-    ):
-        # Wave-32 (w48): on uncompressed 512B B=16 shared16 shfp8 (e.g. pd221/u221-p64k/128k/256k-b16s),
-        # promoting c=4096 -> c=8192 s=4 (16 MiB unsplit in replicated_b16_jax) saves
-        # -13.34/-20.43/-20.92 us/pair (-3.19%/-4.53%/-3.94%) across 64K/128K/256K (strictly gated on
-        # shfp8 because non-shfp8 512B c=8192 s=4 sub=0 hits a vector program error on TPU7x silicon).
-        c_pgs = max(1, 8192 // max(page_size, 1))
-        cfg_rpa = dataclasses.replace(
-            cfg_rpa,
-            chunk_sz=8192,
-            max_ring_pages=c_pgs,
-        )
-    if (
-        (not shared_bad)
         and sh_grp in (8, 16)
         and eff_b == sh_grp
         and kv_pack_bd4
@@ -5255,6 +5232,11 @@ def write_decode_kv_multi_layer_jax(
             )
             w0_5d = min(pipe_w_5d, n_wr_layers) if (use_vec8_4d and not is_bundle) else 0
             if use_vec8_4d:
+                pre_r0_lim = (
+                    jnp.where(n_seqs >= seqblk_r, jnp.int32(seqblk_r), jnp.int32(8))
+                    if use_seqblk_5d
+                    else jnp.int32(0)
+                )
 
                 def _prep_packed_seq(seq_idx, acc):
                     r_cnt, all_iota = acc
@@ -5268,8 +5250,9 @@ def write_decode_kv_multi_layer_jax(
                         rmw_seq_smem[r_cnt] = seq_idx
                         rmw_dst_smem[r_cnt] = dst_b
                         if use_seqblk_5d:
-                            # Wave-30 (w46): issue Block-0 (0..seqblk_r) RMW reads inline at t~0.
-                            @pl.when(seq_idx < seqblk_r)
+                            # Wave-30/34 (w46/w50): issue Block-0 (0..16, or 0..8 when n_seqs<16)
+                            # RMW reads inline at t~0.
+                            @pl.when(seq_idx < pre_r0_lim)
                             def _start_b0_sb():
                                 for li in range(n_wr_layers):
                                     pltpu.make_async_copy(
@@ -5293,9 +5276,9 @@ def write_decode_kv_multi_layer_jax(
 
                     r_next = r_cnt + jnp.where(need_rmw, jnp.int32(1), jnp.int32(0))
                     if use_seqblk_5d:
-                        @pl.when(((seq_idx + 1) % seqblk_r) == 0)
+                        @pl.when(((seq_idx + 1) % 8) == 0)
                         def _rec_blk_end():
-                            blk_r_end_smem[seq_idx // seqblk_r] = r_next
+                            blk_r_end_smem[seq_idx // 8] = r_next
 
                     return (
                         r_next,
@@ -5306,21 +5289,34 @@ def write_decode_kv_multi_layer_jax(
                     0, n_seqs, _prep_packed_seq, (jnp.int32(0), jnp.bool_(True))
                 )
                 n_blk8 = n_seqs // 8
+                n_blk8_ceil = (n_seqs + 7) // 8
                 n_sblk = (n_seqs // seqblk_r) if use_seqblk_5d else jnp.int32(0)
-                n_vec = (n_sblk * seqblk_r) if use_seqblk_5d else (n_blk8 * 8)
+                has_rem8_sb = (
+                    (n_blk8 > (n_sblk * 2)) if use_seqblk_5d else jnp.bool_(False)
+                )
+                n_vblk_sb = (
+                    (n_sblk + jnp.where(has_rem8_sb, jnp.int32(1), jnp.int32(0)))
+                    if use_seqblk_5d
+                    else jnp.int32(0)
+                )
+                n_vec = n_blk8 * 8
+                n_tail = n_seqs - n_vec
+                w_stride = n_blk8_ceil * 8
                 n_vb = n_seqs // vb_packed
                 v_end = n_vb * vb_packed
                 n_rem8 = (n_vec - v_end) // 8
-                use_fast_vec = is_iota & ((t_tokens % 8) == 0)
+                use_fast_vec = is_iota & ((t_tokens % 8) == 0) & (n_seqs <= t_tokens)
 
-                @pl.when(use_fast_vec & (n_blk8 > 0))
+                @pl.when(use_fast_vec & (n_blk8_ceil > 0))
                 def _prep_vec_masks():
-                    @pl.loop(0, n_blk8)
+                    @pl.loop(0, n_blk8_ceil)
                     def _mk_blk8(bi):
                         bs = bi * 8
                         sl_b = jnp.zeros((8, 128), jnp.int32)
                         for k in range(8):
-                            sl_k = (meta_ref[bs + k] - 1) & pack_mask
+                            sl_k = (
+                                meta_ref[jnp.minimum(bs + k, max_num_seqs - 1)] - 1
+                            ) & pack_mask
                             sl_b = jnp.where(r_sub8 == k, sl_k, sl_b)
                         if kv_pack_bd4:
                             k_lo = jnp.where(
@@ -5453,7 +5449,7 @@ def write_decode_kv_multi_layer_jax(
 
                 pipe_w = 4 if is_bundle else pipe_w_5d
                 do_wave_pipe = (
-                    (use_fast_vec & (n_vec > 0))
+                    (use_fast_vec & (n_seqs > 0))
                     if use_vec8_4d
                     else jnp.bool_(False)
                 )
@@ -5469,11 +5465,13 @@ def write_decode_kv_multi_layer_jax(
                         _issue_rmw_range(jnp.int32(0), l_cnt, 0)
 
                 elif use_seqblk_5d:
-                    # Block-0 (0..seqblk_r) RMW reads were already started inline in _prep_packed_seq.
+                    # Block-0 (0..pre_r0_lim) RMW reads were already started inline in _prep_packed_seq.
                     @pl.when(~do_wave_pipe)
                     def _start_rmw_5d_sb_rem():
                         r0_done = jnp.where(
-                            n_seqs >= seqblk_r, blk_r_end_smem[0], r_per_layer
+                            n_seqs >= seqblk_r,
+                            blk_r_end_smem[1],
+                            jnp.where(n_seqs >= 8, blk_r_end_smem[0], r_per_layer),
                         )
 
                         @pl.loop(r0_done, r_per_layer)
@@ -5515,7 +5513,9 @@ def write_decode_kv_multi_layer_jax(
                         w_ref = rmw_vmem.at[pl.ds(0, r_tot)]
                         pltpu.make_async_copy(w_ref, w_ref, rmw_sem.at[0]).wait()
 
-                    def _pack_vec_blk(li, dst_out_ref, lid_off, bs, n_r: int, l_lt64):
+                    def _pack_vec_blk(
+                        li, dst_out_ref, lid_off, bs, n_r: int, l_lt64, n_dma=None
+                    ):
                         raw = _read_4d_8rows_u32(
                             kv_chunk_vmem,
                             li * t_pad + bs,
@@ -5559,7 +5559,7 @@ def write_decode_kv_multi_layer_jax(
                             sh = jnp.where(hf, nv << jnp.uint32(16), nv)
                         else:
                             sh = jnp.where(hf, raw << jnp.uint32(16), raw)
-                        w_lbase = li * n_vec + bs
+                        w_lbase = li * w_stride + bs
                         _store_4d_8rows_u32(
                             w_vmem,
                             w_lbase,
@@ -5567,14 +5567,25 @@ def write_decode_kv_multi_layer_jax(
                             interpret_mode=interpret_mode,
                             n_rows=n_r,
                         )
-                        for k in range(n_r):
-                            pltpu.make_async_copy(
-                                src_ref=w_vmem.at[pl.ds(w_lbase + k, 1)],
-                                dst_ref=dst_out_ref.at[
-                                    pl.ds(dst_smem[bs + k] + lid_off, 1)
-                                ],
-                                sem=out_sem.at[0],
-                            ).start()
+                        if n_dma is None:
+                            for k in range(n_r):
+                                pltpu.make_async_copy(
+                                    src_ref=w_vmem.at[pl.ds(w_lbase + k, 1)],
+                                    dst_ref=dst_out_ref.at[
+                                        pl.ds(dst_smem[bs + k] + lid_off, 1)
+                                    ],
+                                    sem=out_sem.at[0],
+                                ).start()
+                        else:
+                            @pl.loop(0, n_dma)
+                            def _dma_vb_t(k):
+                                pltpu.make_async_copy(
+                                    src_ref=w_vmem.at[pl.ds(w_lbase + k, 1)],
+                                    dst_ref=dst_out_ref.at[
+                                        pl.ds(dst_smem[bs + k] + lid_off, 1)
+                                    ],
+                                    sem=out_sem.at[0],
+                                ).start()
 
                     def _emit_vec_layer(li, dst_out_ref, lid_off):
                         @pl.loop(0, n_vb)
@@ -5599,6 +5610,18 @@ def write_decode_kv_multi_layer_jax(
                                     8,
                                     lane_lt_64_8,
                                 )
+
+                        @pl.when(n_tail > 0)
+                        def _bi_t8():
+                            _pack_vec_blk(
+                                li,
+                                dst_out_ref,
+                                lid_off,
+                                n_vec,
+                                8,
+                                lane_lt_64_8,
+                                n_dma=n_tail,
+                            )
 
                     def _wr_seq_scalar(s_idx, _unused):
                         qs, ql, act, pos, pg, rip = _seq_meta(s_idx)
@@ -5685,7 +5708,7 @@ def write_decode_kv_multi_layer_jax(
 
                         return jnp.int32(0)
 
-                    @pl.when(use_fast_vec & (n_vec > 0))
+                    @pl.when(do_wave_pipe)
                     def _fast_path():
                         if is_bundle:
                             # Wave-28 (w44): 2-wave ping-pong RMW read/write pipeline (pw=4 layers,
@@ -5738,51 +5761,34 @@ def write_decode_kv_multi_layer_jax(
                                         _emit_vec_layer(li, cache_out_refs[0], lid_off)
 
                         elif use_seqblk_5d:
-                            # Wave-30 (w46): 5D seq-block ping-pong (blk_r=16, rmw_sem[0/1]) for
-                            # n_wr_layers>=24 & B>=128: loads masks/dst once per block and hides
-                            # next-block RMW reads behind all n_wr_layers pack+DMA (-13.9%..-14.3%
-                            # BD4 & -14.0%/-9.4% D2 m_29 B=256, -3.5%..-4.9% B=128, 0-ULP).
-                            def _do_sb_5d(bi, sc: int, sn: int):
-                                bs = bi * seqblk_r
-                                r0 = jnp.where(
-                                    bi > 0,
-                                    blk_r_end_smem[jnp.maximum(bi - 1, 0)],
-                                    jnp.int32(0),
-                                )
-                                r1 = blk_r_end_smem[bi]
-                                rc = r1 - r0
+                            # Wave-30/34 (w46/w50): 5D seq-block ping-pong (blk_r=16 + vectorized
+                            # 8-row half-block & 1..7 partial-tail with overlapped RMW prefetch,
+                            # rmw_sem[0/1]) for n_wr_layers>=24 & B>=128: keeps full-batch
+                            # -13.9%..-15.0% win while eliminating +23% (n_seqs % 16 != 0) drops.
+                            def _start_sb_rmw(r_lo, r_hi, sn: int):
+                                @pl.loop(r_lo, r_hi)
+                                def _r_n_sb(ri):
+                                    rd = rmw_dst_smem[ri]
+                                    rs = rmw_seq_smem[ri]
+                                    for li in range(n_wr_layers):
+                                        pltpu.make_async_copy(
+                                            src_ref=cache_in_refs[li].at[pl.ds(rd, 1)],
+                                            dst_ref=rmw_vmem.at[
+                                                pl.ds(li * seq_pad + rs, 1)
+                                            ],
+                                            sem=rmw_sem.at[sn],
+                                        ).start()
 
-                                @pl.when((bi + 1) < n_sblk)
-                                def _start_nxt_sb():
-                                    nr1 = blk_r_end_smem[jnp.minimum(bi + 1, n_sblk - 1)]
-
-                                    @pl.loop(r1, nr1)
-                                    def _r_n_sb(ri):
-                                        rd = rmw_dst_smem[ri]
-                                        rs = rmw_seq_smem[ri]
-                                        for li in range(n_wr_layers):
-                                            pltpu.make_async_copy(
-                                                src_ref=cache_in_refs[li].at[pl.ds(rd, 1)],
-                                                dst_ref=rmw_vmem.at[
-                                                    pl.ds(li * seq_pad + rs, 1)
-                                                ],
-                                                sem=rmw_sem.at[sn],
-                                            ).start()
-
-                                @pl.when(rc > 0)
-                                def _wt_sb():
-                                    wr = rmw_vmem.at[pl.ds(0, rc * n_wr_layers)]
-                                    pltpu.make_async_copy(wr, wr, rmw_sem.at[sc]).wait()
-
+                            def _emit_sb_pack_dma(bs, n_rows: int, l_lt64, n_dma=None):
                                 km = _read_4d_8rows_u32(
-                                    km_vmem, bs, interpret_mode=interpret_mode, n_rows=seqblk_r
+                                    km_vmem, bs, interpret_mode=interpret_mode, n_rows=n_rows
                                 )
                                 hf = (
                                     _read_4d_8rows_u32(
                                         hf_vmem,
                                         bs,
                                         interpret_mode=interpret_mode,
-                                        n_rows=seqblk_r,
+                                        n_rows=n_rows,
                                     )
                                     != jnp.uint32(0)
                                 )
@@ -5792,31 +5798,33 @@ def write_decode_kv_multi_layer_jax(
                                             of_vmem,
                                             bs,
                                             interpret_mode=interpret_mode,
-                                            n_rows=seqblk_r,
+                                            n_rows=n_rows,
                                         )
                                         != jnp.uint32(0)
                                     )
                                     if kv_pack_bd4
                                     else None
                                 )
-                                dst_b = [dst_smem[bs + k] for k in range(seqblk_r)]
+                                dst_b = (
+                                    [dst_smem[bs + k] for k in range(n_rows)]
+                                    if n_dma is None
+                                    else None
+                                )
                                 for li in range(n_wr_layers):
                                     raw = _read_4d_8rows_u32(
                                         kv_chunk_vmem,
                                         li * kv_stride + bs,
                                         interpret_mode=interpret_mode,
-                                        n_rows=seqblk_r,
+                                        n_rows=n_rows,
                                     ) & jnp.uint32(0xFFFF)
                                     old = _read_4d_8rows_u32(
                                         rmw_vmem,
                                         li * seq_pad + bs,
                                         interpret_mode=interpret_mode,
-                                        n_rows=seqblk_r,
+                                        n_rows=n_rows,
                                     )
                                     if kv_pack_bd4:
-                                        ev = jnp.where(
-                                            lane_lt_64_sb, raw, jnp.uint32(0)
-                                        )
+                                        ev = jnp.where(l_lt64, raw, jnp.uint32(0))
                                         od = _roll_lanes_fast(
                                             ev, 64, interpret_mode=interpret_mode
                                         )
@@ -5826,22 +5834,58 @@ def write_decode_kv_multi_layer_jax(
                                         sh = jnp.where(
                                             hf, raw << jnp.uint32(16), raw
                                         )
-                                    wb = li * n_vec + bs
+                                    wb = li * w_stride + bs
                                     _store_4d_8rows_u32(
                                         w_vmem,
                                         wb,
                                         (old & km) | sh,
                                         interpret_mode=interpret_mode,
-                                        n_rows=seqblk_r,
+                                        n_rows=n_rows,
                                     )
-                                    for k in range(seqblk_r):
-                                        pltpu.make_async_copy(
-                                            src_ref=w_vmem.at[pl.ds(wb + k, 1)],
-                                            dst_ref=cache_out_refs[li].at[
-                                                pl.ds(dst_b[k], 1)
-                                            ],
-                                            sem=out_sem.at[0],
-                                        ).start()
+                                    if n_dma is None:
+                                        for k in range(n_rows):
+                                            pltpu.make_async_copy(
+                                                src_ref=w_vmem.at[pl.ds(wb + k, 1)],
+                                                dst_ref=cache_out_refs[li].at[
+                                                    pl.ds(dst_b[k], 1)
+                                                ],
+                                                sem=out_sem.at[0],
+                                            ).start()
+                                    else:
+                                        @pl.loop(0, n_dma)
+                                        def _dma_sb_t(k):
+                                            pltpu.make_async_copy(
+                                                src_ref=w_vmem.at[pl.ds(wb + k, 1)],
+                                                dst_ref=cache_out_refs[li].at[
+                                                    pl.ds(dst_smem[bs + k], 1)
+                                                ],
+                                                sem=out_sem.at[0],
+                                            ).start()
+
+                            def _do_sb_5d(bi, sc: int, sn: int):
+                                bs = bi * seqblk_r
+                                r0 = jnp.where(
+                                    bi > 0,
+                                    blk_r_end_smem[jnp.maximum(2 * bi - 1, 0)],
+                                    jnp.int32(0),
+                                )
+                                r1 = blk_r_end_smem[2 * bi + 1]
+                                rc = r1 - r0
+                                nr1 = jnp.where(
+                                    (bi + 1) < n_vblk_sb,
+                                    blk_r_end_smem[
+                                        jnp.minimum(2 * bi + 3, jnp.maximum(n_blk8 - 1, 0))
+                                    ],
+                                    r_per_layer,
+                                )
+                                _start_sb_rmw(r1, nr1, sn)
+
+                                @pl.when(rc > 0)
+                                def _wt_sb():
+                                    wr = rmw_vmem.at[pl.ds(0, rc * n_wr_layers)]
+                                    pltpu.make_async_copy(wr, wr, rmw_sem.at[sc]).wait()
+
+                                _emit_sb_pack_dma(bs, seqblk_r, lane_lt_64_sb)
 
                             @pl.loop(0, (n_sblk + 1) // 2)
                             def _pair_sb_5d(pi):
@@ -5852,10 +5896,63 @@ def write_decode_kv_multi_layer_jax(
                                 def _b1_sb():
                                     _do_sb_5d(b0 + 1, 1, 0)
 
+                            @pl.when(has_rem8_sb)
+                            def _do_rem8_sb_5d():
+                                r0 = jnp.where(
+                                    n_sblk > 0,
+                                    blk_r_end_smem[jnp.maximum(2 * n_sblk - 1, 0)],
+                                    jnp.int32(0),
+                                )
+                                r1 = blk_r_end_smem[jnp.maximum(n_blk8 - 1, 0)]
+                                rc = r1 - r0
+
+                                @pl.when((n_sblk & 1) == 0)
+                                def _r8_s0():
+                                    _start_sb_rmw(r1, r_per_layer, 1)
+
+                                    @pl.when(rc > 0)
+                                    def _w0():
+                                        wr = rmw_vmem.at[pl.ds(0, rc * n_wr_layers)]
+                                        pltpu.make_async_copy(wr, wr, rmw_sem.at[0]).wait()
+
+                                @pl.when((n_sblk & 1) != 0)
+                                def _r8_s1():
+                                    _start_sb_rmw(r1, r_per_layer, 0)
+
+                                    @pl.when(rc > 0)
+                                    def _w1():
+                                        wr = rmw_vmem.at[pl.ds(0, rc * n_wr_layers)]
+                                        pltpu.make_async_copy(wr, wr, rmw_sem.at[1]).wait()
+
+                                _emit_sb_pack_dma(n_sblk * seqblk_r, 8, lane_lt_64_8)
+
+                            @pl.when(n_tail > 0)
+                            def _do_tail_sb_5d():
+                                t_r0 = jnp.where(
+                                    n_blk8 > 0,
+                                    blk_r_end_smem[jnp.maximum(n_blk8 - 1, 0)],
+                                    jnp.int32(0),
+                                )
+                                t_rc = r_per_layer - t_r0
+
+                                @pl.when(t_rc > 0)
+                                def _wt_t_sb():
+                                    wr = rmw_vmem.at[pl.ds(0, t_rc * n_wr_layers)]
+
+                                    @pl.when((n_vblk_sb & 1) == 0)
+                                    def _wt0():
+                                        pltpu.make_async_copy(wr, wr, rmw_sem.at[0]).wait()
+
+                                    @pl.when((n_vblk_sb & 1) != 0)
+                                    def _wt1():
+                                        pltpu.make_async_copy(wr, wr, rmw_sem.at[1]).wait()
+
+                                _emit_sb_pack_dma(n_vec, 8, lane_lt_64_8, n_dma=n_tail)
+
                         else:
-                            # Wave-28/31 (w44/w47): 5D wave ping-pong (pw=8; single-wave for BD4
-                            # m_16/m_17 B>=256) with inline Wave-0 RMW + blk32 VPU batching on BD4
-                            # B=32..64 (-0.67/-0.28 us on B=64 m_29, -0.18/-0.10 us on B=32, 0-ULP).
+                            # Wave-28/31/34 (w44/w47/w50): 5D wave ping-pong (pw=8; single-wave
+                            # for BD4 m_16/m_17 B>=256) with inline Wave-0 RMW, blk32 VPU batching
+                            # on BD4 B=32..64, and vectorized partial-8 tail for n_seqs % 8 != 0.
                             use_blk32_5d = bool(
                                 kv_pack_bd4 and 32 <= t_tokens <= 64 and seq_pad >= 32
                             )
@@ -5868,7 +5965,9 @@ def write_decode_kv_multi_layer_jax(
                             rem8_base_5d = n_blk32_5d * 32
                             n_rem8_5d = (n_vec - rem8_base_5d) // 8 if use_blk32_5d else n_blk8
 
-                            def _emit_5d_wave_blk(bs, n_r: int, l64, _lo: int, _hi: int):
+                            def _emit_5d_wave_blk(
+                                bs, n_r: int, l64, _lo: int, _hi: int, n_dma=None
+                            ):
                                 km = _read_4d_8rows_u32(
                                     km_vmem, bs, interpret_mode=interpret_mode, n_rows=n_r
                                 )
@@ -5894,7 +5993,11 @@ def write_decode_kv_multi_layer_jax(
                                     if kv_pack_bd4
                                     else None
                                 )
-                                dst_b = [dst_smem[bs + k] for k in range(n_r)]
+                                dst_b = (
+                                    [dst_smem[bs + k] for k in range(n_r)]
+                                    if n_dma is None
+                                    else None
+                                )
                                 for li in range(_lo, _hi):
                                     raw = _read_4d_8rows_u32(
                                         kv_chunk_vmem,
@@ -5919,7 +6022,7 @@ def write_decode_kv_multi_layer_jax(
                                         sh = jnp.where(
                                             hf, raw << jnp.uint32(16), raw
                                         )
-                                    wb = li * n_vec + bs
+                                    wb = li * w_stride + bs
                                     _store_4d_8rows_u32(
                                         w_vmem,
                                         wb,
@@ -5927,14 +6030,25 @@ def write_decode_kv_multi_layer_jax(
                                         interpret_mode=interpret_mode,
                                         n_rows=n_r,
                                     )
-                                    for k in range(n_r):
-                                        pltpu.make_async_copy(
-                                            src_ref=w_vmem.at[pl.ds(wb + k, 1)],
-                                            dst_ref=cache_out_refs[li].at[
-                                                pl.ds(dst_b[k], 1)
-                                            ],
-                                            sem=out_sem.at[0],
-                                        ).start()
+                                    if n_dma is None:
+                                        for k in range(n_r):
+                                            pltpu.make_async_copy(
+                                                src_ref=w_vmem.at[pl.ds(wb + k, 1)],
+                                                dst_ref=cache_out_refs[li].at[
+                                                    pl.ds(dst_b[k], 1)
+                                                ],
+                                                sem=out_sem.at[0],
+                                            ).start()
+                                    else:
+                                        @pl.loop(0, n_dma)
+                                        def _dma_w_t(k):
+                                            pltpu.make_async_copy(
+                                                src_ref=w_vmem.at[pl.ds(wb + k, 1)],
+                                                dst_ref=cache_out_refs[li].at[
+                                                    pl.ds(dst_smem[bs + k], 1)
+                                                ],
+                                                sem=out_sem.at[0],
+                                            ).start()
 
                             for w_idx, lo in enumerate(range(0, n_wr_layers, pipe_w)):
                                 hi = min(lo + pipe_w, n_wr_layers)
@@ -5973,40 +6087,14 @@ def write_decode_kv_multi_layer_jax(
                                         _emit_5d_wave_blk(
                                             bi * 8, 8, lane_lt_64_8, _lo, _hi
                                         )
-                        src = w_vmem.at[pl.ds(0, l_cnt * n_vec)]
+
+                                @pl.when(n_tail > 0)
+                                def _bi_5d_t8(_lo=lo, _hi=hi):
+                                    _emit_5d_wave_blk(
+                                        n_vec, 8, lane_lt_64_8, _lo, _hi, n_dma=n_tail
+                                    )
+                        src = w_vmem.at[pl.ds(0, l_cnt * n_seqs)]
                         pltpu.make_async_copy(src, src, out_sem.at[0]).wait()
-
-                    @pl.when(use_fast_vec & (n_vec < n_seqs))
-                    def _tail_path():
-                        if use_seqblk_5d:
-                            @pl.when(do_wave_pipe)
-                            def _tail_rmw_sb():
-                                t_r0 = blk_r_end_smem[jnp.maximum(n_sblk - 1, 0)]
-                                t_rc = r_per_layer - t_r0
-
-                                @pl.when(t_rc > 0)
-                                def _do_tail_rmw_sb():
-                                    @pl.loop(t_r0, r_per_layer)
-                                    def _tr_sb(ri):
-                                        rd = rmw_dst_smem[ri]
-                                        rs = rmw_seq_smem[ri]
-                                        for li in range(n_wr_layers):
-                                            pltpu.make_async_copy(
-                                                src_ref=cache_in_refs[li].at[
-                                                    pl.ds(rd, 1)
-                                                ],
-                                                dst_ref=rmw_vmem.at[
-                                                    pl.ds(li * seq_pad + rs, 1)
-                                                ],
-                                                sem=rmw_sem.at[0],
-                                            ).start()
-
-                                    wr = rmw_vmem.at[pl.ds(0, t_rc * n_wr_layers)]
-                                    pltpu.make_async_copy(
-                                        wr, wr, rmw_sem.at[0]
-                                    ).wait()
-
-                        lax.fori_loop(n_vec, n_seqs, _wr_seq_scalar, jnp.int32(0))
 
                     @pl.when(~use_fast_vec)
                     def _slow_path():
@@ -6108,7 +6196,7 @@ def write_decode_kv_multi_layer_jax(
                 pltpu.SMEM((seq_pad,), jnp.int32),
                 pltpu.SMEM((seq_pad,), jnp.int32),
                 *(
-                    [pltpu.SMEM((max(seq_pad // seqblk_r, 1),), jnp.int32)]
+                    [pltpu.SMEM((max(seq_pad // 8, 1),), jnp.int32)]
                     if use_seqblk_5d
                     else []
                 ),
