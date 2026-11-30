@@ -279,6 +279,10 @@ class TpuEnvs:
     # and a chat's ids come out with the concatenation, which the tokenizer
     # manager sends instead of converting the prompt's id list to an array.
     SGLANG_TPU_KIMI_TOKENIZER_IDS_ARRAY = EnvBool(False)
+    # With that array: the tokenizer manager's prompt-id vocabulary check reads
+    # the array's min and max (numpy) instead of a Python loop over the ids
+    # (same ids, same error).
+    SGLANG_TPU_KIMI_TOKENIZER_OPT_ARRAY_VOCAB_CHECK = EnvBool(False)
     # Radix trees with pages of more than one token key each child by its first
     # page's ids as int64 bytes instead of a tuple of Python ints (equal for
     # the same ids): a 16384-token page's key is built, hashed and compared

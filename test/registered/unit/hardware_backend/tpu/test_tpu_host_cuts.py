@@ -1,15 +1,18 @@
 """Exact host cuts on the request path: radix child keys as bytes
-(SGLANG_TPU_OPT_RADIX_BYTES_CHILD_KEYS)."""
+(SGLANG_TPU_OPT_RADIX_BYTES_CHILD_KEYS) and the vocabulary check on a Kimi
+chat's ids array (SGLANG_TPU_KIMI_TOKENIZER_OPT_ARRAY_VOCAB_CHECK)."""
 
 import random
 import unittest
 from array import array
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InsertParams,
@@ -18,6 +21,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.hooks import kimi_tokenizer as kt
 from sglang_tpu.hooks import radix_child_keys as rck
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
@@ -217,6 +221,50 @@ class TestTreeWithBytesChildKeys(CustomTestCase):
                 self.assertGreater(sum(1 for e in log if e[0] == "match" and e[1]), 5)
                 self.assertEqual(new_log, log)
                 self.assertEqual(new_tree, tree)
+
+
+class TestArrayVocabCheck(CustomTestCase):
+    def _obj(self, ids, with_array=True):
+        lst = kt.IdsWithArray(ids)
+        if with_array:
+            lst.k3_array = array("q", ids)
+        return SimpleNamespace(
+            input_ids=lst, input_embeds=None, positional_embed_overrides=None
+        )
+
+    def _both(self, obj, vocab=100):
+        manager = SimpleNamespace(model_config=SimpleNamespace(vocab_size=vocab))
+        original = TokenizerManager._validate_input_ids_in_vocab
+        outcomes = []
+        for check in (
+            lambda: original(manager, obj),
+            lambda: kt.check_vocab_on_array(original, manager, obj),
+        ):
+            try:
+                outcomes.append(("ok", check()))
+            except ValueError as error:
+                outcomes.append(("error", str(error)))
+        return outcomes
+
+    def test_same_result_and_error_as_the_loop(self):
+        rng = random.Random(1)
+        cases = [[0, 99, 5], [7], [3, 100, 2], [-1, 5, 200], [99] * 1000]
+        cases += [
+            [rng.randrange(-3, 103) for _ in range(rng.randint(1, 50))]
+            for _ in range(200)
+        ]
+        for ids in cases:
+            loop, fast = self._both(self._obj(ids))
+            self.assertEqual(fast, loop, ids)
+
+    def test_falls_back_without_a_matching_array(self):
+        original = mock.Mock(return_value=None)
+        manager = SimpleNamespace(model_config=SimpleNamespace(vocab_size=10))
+        lost = self._obj([1, 2, 3])
+        del lost.input_ids[2:]  # a change drops the array
+        for obj in (self._obj([1, 2], with_array=False), lost):
+            kt.check_vocab_on_array(original, manager, obj)
+        self.assertEqual(original.call_count, 2)
 
 
 if __name__ == "__main__":

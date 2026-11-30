@@ -18,6 +18,11 @@ How: AFTER TokenizerManager.init_tokenizer_and_processor, when
      drops), and AROUND TokenizerManager._create_tokenized_object the array is
      handed over in place of the list, so the manager's ``array("q", ids)``
      copies an array rather than converting a 300k-570k element list.
+     With SGLANG_TPU_KIMI_TOKENIZER_OPT_ARRAY_VOCAB_CHECK as well, AROUND
+     TokenizerManager._validate_input_ids_in_vocab reads that array's min and
+     max (numpy) instead of looping over the list in Python (~16 ms at 377k
+     ids); the ids are the same, so is the check and its error. A list that
+     lost its array (truncated) takes the original loop.
 Upstream seam issue: not filed (the tokenizer is the model's remote code).
 Remove when: the tokenizer caches segment encodings itself, or sglang
      tokenizes only a session's new messages.
@@ -195,6 +200,34 @@ def send_ids_array(
     return original(manager, obj, input_text, input_ids, *args, **kwargs)
 
 
+def check_vocab_on_array(original, manager: Any, obj: Any, *args, **kwargs) -> None:
+    """AROUND TokenizerManager._validate_input_ids_in_vocab: the same check
+    on a chat's ids array (min and max), when the ids carry one."""
+    input_ids = getattr(obj, "input_ids", None)
+    ids_array = getattr(input_ids, "k3_array", None)
+    if (
+        ids_array is None
+        or not len(input_ids)
+        or len(ids_array) != len(input_ids)
+        or ids_array.typecode != "q"
+        or obj.input_embeds is not None
+        or obj.positional_embed_overrides is not None
+    ):
+        return original(manager, obj, *args, **kwargs)
+    import numpy as np
+
+    values = np.frombuffer(ids_array, dtype=np.int64)
+    min_id, max_id = int(values.min()), int(values.max())
+    vocab_size = manager.model_config.vocab_size
+    if min_id < 0 or max_id >= vocab_size:
+        bad_id = min_id if min_id < 0 else max_id
+        raise ValueError(
+            f"input_ids contains out-of-vocabulary token id {bad_id}; "
+            f"valid range is [0, {vocab_size})."
+        )
+    return None
+
+
 def hook_specs() -> list[tuple]:
     from sglang.srt.plugins.hook_registry import HookType
     from sglang_tpu.envs import envs as tpu_envs
@@ -207,4 +240,12 @@ def hook_specs() -> list[tuple]:
         specs.append(
             (f"{manager}._create_tokenized_object", send_ids_array, HookType.AROUND)
         )
+        if tpu_envs.SGLANG_TPU_KIMI_TOKENIZER_OPT_ARRAY_VOCAB_CHECK.get():
+            specs.append(
+                (
+                    f"{manager}._validate_input_ids_in_vocab",
+                    check_vocab_on_array,
+                    HookType.AROUND,
+                )
+            )
     return specs
