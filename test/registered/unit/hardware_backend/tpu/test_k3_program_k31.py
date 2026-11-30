@@ -10007,5 +10007,445 @@ print("OK")
                 )
 
 
+class TestChipFinishedRows(CustomTestCase):
+    """``KernelConfig.chip_finished_rows`` (``decode_megakernel._ChipRows``):
+    the 8-row rank-row decoder's residual rows over 25 layers (layer 0 dense;
+    two block boundaries; aux captures at layers 5 and 12, the second at a
+    boundary as layer 84 is in serving) and the epilogue, in Pallas interpret
+    mode on 32 host devices (TestAttentionHostBf16's harness), once as the
+    stack runs them today (the token-parallel output round, q0, the aux
+    gather, q1 and q2's norm and crossed gather, ``_TokenParallelUp`` and the
+    module helpers) and once with the producer and finishing steps. Attention
+    and MoE are stubs that keep the rounds the knob's ordering rests on, in the
+    stack's buffers and on its semaphores (the output projection's local round
+    into the shared buffer and host round; the routed send, routed host round
+    and shared local round into the shared buffer; the output stores), with
+    random MoE blocks and attention rows; q9 (rank rows) and the MoE input
+    gather are the stack's. The receive slots, the prefix wire and every
+    prefix row the knob rewrites hold NaN until written, as do the normalized
+    rows past the MoE's reads, and the knob's run poisons the snapshot rows a
+    rank does not hold. Every rank's normalized rows (each layer's attention
+    and MoE input), aux rows and final rows, the finished pairs' last prefix
+    rows and every snapshot row a rank holds equal today's bit for bit; with
+    race detection, DMAs executed on wait and eagerly, core 0 or core 1 held
+    back in the producer and finishing steps; no DMA semaphore is left
+    nonzero. (Layer 0's dense all-reduce gets its own buffers here: in the
+    stack it shares the output projection's, and only the work between them
+    orders its exchange after layer 0's host-round reads and, today, its
+    reads before layer 1's rounds; the producer and finishing steps order
+    the latter.)"""
+
+    MAIN = r"""
+import functools
+import sys
+
+from sglang_tpu.k3_programs.common import collectives32
+
+F32, EPS, B = jnp.float32, 1e-5, 8
+LAYERS, AUX = int(sys.argv[1]), tuple(int(a) for a in sys.argv[2].split(",") if a.strip("-"))
+DMA_MODE, LAG = sys.argv[3], int(sys.argv[4])  # LAG: 0 none, 1 core 0 late, 2 core 1 late
+TRIPS = int(sys.argv[5]) if len(sys.argv) > 5 else 40
+FINAL_BLOCKS = (LAYERS - 1) // 12 + 1
+bf16 = jnp.bfloat16
+nan = lambda ref: jnp.full(ref.shape, jnp.nan, ref.dtype)
+
+
+def decoder(chip_rows_on, emb, att, up, tile, dense, res, norms, fin):
+    # The 8-row rank-row decoder's residual rows over LAYERS layers (layer 0 dense), op for op as the stack
+    # runs them: today's (output round, q0, aux gather, q1, q2's norm and crossed gather) or with
+    # KernelConfig.chip_finished_rows (_ChipRows' producer and finishing steps). Attention and MoE are stubs
+    # keeping the rounds the ordering rests on, in the stack's buffers and on its semaphores: the output
+    # projection's local round (into the shared buffer) and host round, the routed send (t1/t3), the routed
+    # host round (t4), the shared local round (t2, into the shared buffer) and the output stores.
+
+    def kernel(emb_ref, att_ref, up_ref, tile_ref, dense_ref, res_ref, norm_ref, fin_ref,
+               out_norm, out_moe, out_final, out_prefix, out_blocks, aux_out,
+               prefix, blocks, normalized, owned, sl, el, shh, eh, attn_out, wires, sends, recvs,
+               outv, osend, orecv, ssend, srecv, crecv, csend, csems, crsems, aux_sem, res_v, norm_v,
+               moe_in, spin, dl, dh, mix):
+        rank = jax.lax.axis_index("tp")
+        lane, chip, core = rank % 8, (rank % 8) // 2, rank % 2
+        for ref in (normalized, owned, sl, el, shh, eh, attn_out, wires, outv, crecv, csend, moe_in, mix):
+            ref[...] = nan(ref)
+        prefix[...] = emb_ref[...]
+        blocks[...] = jnp.zeros(blocks.shape, F32)
+        blocks[:, 0] = emb_ref[...].astype(F32)
+        spin[...] = jnp.zeros(spin.shape, F32)
+        if chip_rows_on:
+            # Rows this rank never reads: neither its pair's (layer 0's q1) nor the two pairs it finishes.
+            for row in range(B):
+                keep = (row // 2 == chip) | (row // 4 == core)
+                blocks[row] = jnp.where(keep, blocks[row], jnp.nan)
+        collectives32.barrier()
+        rank_rows = attn_out.at[pl.ds(0, 1)]  # rank_attention_vmem / rank_mixed_vmem at 8 rows
+        wire = attn_out.at[pl.ds(14, 2)]  # rank_prefix_wire
+        tp = dmk._TokenParallelUp(B, HALF, rank, sl, shh, el, eh, ssend, srecv, sends, recvs, outv,
+                                  osend, orecv)
+        rows = dmk._ChipRows(crecv, csend, csems, crsems, rank) if chip_rows_on else None
+        attn_res, mlp_res = res_v.at[pl.ds(0, 1)], res_v.at[pl.ds(1, 1)]
+        attn_norm, ffn_norm = norm_v.at[pl.ds(0, 1)], norm_v.at[pl.ds(1, 1)]
+
+        def lag():
+            late = (core == 0) if LAG == 1 else (core == 1)
+
+            def trip(i, carry):
+                spin[0:1, :] = spin[0:1, :] + 1.0
+                return carry
+
+            if LAG:
+                jax.lax.fori_loop(0, jnp.where(late, TRIPS, 0), trip, 0)
+
+        def normalize(destination, scale):  # the stack's normalize
+            value = destination[...].astype(F32)
+            destination[...] = (value * jax.lax.rsqrt(jnp.mean(value * value, axis=1, keepdims=True) + EPS)
+                                * scale[...]).astype(bf16)
+
+        def prepare_owned_attention_rows(layer, owner_pair):  # the stack's q1 of a pair (8 rows)
+            row_offset = 2 * owner_pair
+            row_slice = pl.ds(row_offset, 2)
+
+            def mix_row(local_row):
+                global_row = row_offset + local_row
+                return dmk._residual_mixture_row(blocks[global_row], prefix[pl.ds(global_row, 1)], attn_res,
+                                                 (layer - 1) // 12 + 1, epsilon=EPS, relaxed_reduction_order=True)
+
+            owned[...] = jnp.concatenate([mix_row(0), mix_row(1)], axis=0)
+
+            @pl.when(layer % 12 == 0)
+            def start_owned_residual_block():
+                block_mask = jax.lax.broadcasted_iota(jnp.int32, blocks[row_slice].shape, 1) == layer // 12
+                blocks[row_slice] = jnp.where(block_mask, prefix[row_slice][:, None, :].astype(F32),
+                                              blocks[row_slice])
+
+        def finish_owned_decoder_rows(owner_pair):  # the epilogue's final mixture of a pair
+            def mix_row(local_row):
+                global_row = 2 * owner_pair + local_row
+                values = jnp.concatenate((blocks[global_row, :FINAL_BLOCKS], prefix[pl.ds(global_row, 1)]),
+                                         axis=0).astype(F32)
+                scores = jnp.sum(values * attn_res[0], axis=1)
+                scores *= jax.lax.rsqrt(jnp.mean(values * values, axis=1) + EPS)
+                return jnp.sum(jax.nn.softmax(scores)[:, None] * values, axis=0, keepdims=True).astype(bf16)
+
+            owned[...] = jnp.concatenate([mix_row(0), mix_row(1)], axis=0)
+
+        def rank_prefix_copy(source):
+            return pltpu.make_async_remote_copy(source, wire, sends.at[dmk.RANK_ROWS_PREFIX_SEMAPHORE],
+                                                recvs.at[dmk.RANK_ROWS_PREFIX_SEMAPHORE], device_id=(rank ^ 1,),
+                                                device_id_type=pl.DeviceIdType.MESH)
+
+        def wait_rank_prefix_copy():
+            for semaphores in (sends, recvs):
+                pltpu.make_async_copy(wire, wire, semaphores.at[dmk.RANK_ROWS_PREFIX_SEMAPHORE]).wait()
+
+        def local_round(buffer, semaphores, slot):
+            # Eight local ranks, 4 KiB each into slot [source lane] (signals of a round the stack has).
+            buffer[lane, 0:8] = jnp.full((8, 128), 1.0, F32)
+            copies = [pltpu.make_async_remote_copy(buffer.at[lane, pl.ds(0, 8)], buffer.at[lane, pl.ds(0, 8)],
+                                                   semaphores[0].at[slot(offset)], semaphores[1].at[slot(offset)],
+                                                   device_id=(rank ^ offset,), device_id_type=pl.DeviceIdType.MESH)
+                      for offset in range(7, 0, -1)]
+            for copy in copies:
+                copy.start()
+            for copy in copies:
+                copy.wait()
+            buffer[lane, 0:8] = buffer[lane, 0:8] + jnp.sum(buffer[:, 0:8], axis=0)
+
+        def host_round(buffer, base):
+            host = rank // 8
+            buffer[host, 0:8] = jnp.full((8, 128), 1.0, F32)
+            copies = [pltpu.make_async_remote_copy(buffer.at[host, pl.ds(0, 8)], buffer.at[host, pl.ds(0, 8)],
+                                                   sends.at[base + offset], recvs.at[base + offset],
+                                                   device_id=(rank ^ (8 * offset),),
+                                                   device_id_type=pl.DeviceIdType.MESH)
+                      for offset in range(3, 0, -1)]
+            for copy in copies:
+                copy.start()
+            for copy in copies:
+                copy.wait()
+            buffer[host, 0:8] = buffer[host, 0:8] + jnp.sum(buffer[:, 0:8], axis=0)
+
+        def capture(layer):  # chip rows: the rows entering this layer
+            for slot, aux_layer in enumerate(AUX):
+                @pl.when(layer == aux_layer)
+                def start(slot=slot):
+                    pltpu.make_async_copy(mix, aux_out.at[slot], aux_sem.at[0]).start()
+
+        def captured():
+            pltpu.make_async_copy(mix, aux_out.at[0], aux_sem.at[0]).wait()
+
+        def aux_flag(layer):
+            if not AUX:
+                return False
+            flag = layer == AUX[0]
+            for aux_layer in AUX[1:]:
+                flag = flag | (layer == aux_layer)
+            return flag
+
+        def head(layer, dense):
+            res_v[...] = res_ref[layer]
+            norm_v[...] = norm_ref[layer]
+            lag()
+            if chip_rows_on and not dense:
+                aux = aux_flag(layer)
+                rows.finish(prefix, normalized, owned, finish_pair=functools.partial(prepare_owned_attention_rows, layer),
+                            normalize=lambda r: normalize(r, attn_norm), aux=aux, aux_vmem=mix)
+                rows.gather(prefix, normalized, aux=aux, aux_vmem=mix, capture=functools.partial(capture, layer))
+                rows.snapshot_own_row(blocks, prefix, layer)
+                crecv[...] = nan(crecv)  # read: the next layer's blocks land after this rank's p2 send
+            else:
+                for pair in range(4):
+                    pl.when(chip == pair)(functools.partial(prepare_owned_attention_rows, layer, pair))
+                normalize(owned, attn_norm)
+                dmk._gather_local_pair_rows(owned, normalized, sends, recvs, sl, owners=4, cross_cores=True)
+
+        def attention(layer):
+            out_norm[layer] = normalized[...]
+            # The output projection's local round (into the shared buffer, as the stack's) and host round.
+            local_round(sl, (sends, recvs), lambda offset: dmk.RANK_ROWS_LOCAL_SEMAPHORE)
+            host_round(shh, 2)
+            rank_rows[...] = att_ref[layer, pl.ds(lane, 1), :]
+
+        def post_rows(layer, dense):  # q9 (rank rows, 8 rows) and the MoE input gather
+            if chip_rows_on and not dense:
+                rows.drain(normalized, aux=aux_flag(layer), captured=captured)
+                mix[...] = nan(mix)  # copied out; the next capture's rows land past this layer's t1
+            for pair in range(4):
+                @pl.when(chip == pair)
+                def prepare_rank_rows(pair=pair):
+                    pair_slice = pl.ds(2 * pair, 2)
+                    prefix_pair = prefix[pair_slice]
+                    prefix_rows = jnp.where(core == 0, prefix_pair[:1], prefix_pair[1:])
+                    updated = jnp.where(layer % 12 == 0, rank_rows[...], prefix_rows + rank_rows[...]).astype(bf16)
+                    row_indices = jax.lax.broadcasted_iota(jnp.int32, prefix_pair.shape, 0)
+                    prefix[pair_slice] = jnp.where(row_indices == core, jnp.broadcast_to(updated, prefix_pair.shape),
+                                                   prefix_pair)
+                    rank_prefix_copy(prefix.at[pair_slice]).start()
+                    rank_rows[...] = dmk._residual_mixture_row(blocks[2 * pair + core], updated, mlp_res,
+                                                               layer // 12 + 1, epsilon=EPS,
+                                                               relaxed_reduction_order=True)
+
+            normalize(rank_rows, ffn_norm)
+            dmk._gather_local_pair_rows(rank_rows, normalized, sends, recvs, wires, owners=8,
+                                        semaphore=dmk.RANK_ROWS_GATHER_SEMAPHORE, transpose_wires=True)
+            out_moe[layer] = normalized[...]
+
+        def mixture_reads():
+            # The MoE (dense MLP) reads its input rows; they are dead past it.
+            moe_in[...] = normalized[...]
+            normalized[...] = nan(normalized)
+
+        def poison_prefix():
+            # Before the producer step: every prefix row but the pair's is rewritten before its next read.
+            for pair in range(4):
+                @pl.when(chip != pair)
+                def poison(pair=pair):
+                    prefix[2 * pair:2 * pair + 2] = jnp.full((2, H), jnp.nan, bf16)
+
+        def produce(block, wait_sends):
+            lag()
+            if chip_rows_on:
+                poison_prefix()
+            rows.produce(block, prefix, lambda columns: attn_out[:, columns][14:16],
+                         wait_prefix=wait_rank_prefix_copy, wait_sends=wait_sends)
+            wire[...] = nan(wire)
+
+        def q0(layer):  # today's: the peer's rows, the sum, the aux gather
+            wait_rank_prefix_copy()
+            for pair in range(4):
+                @pl.when(chip == pair)
+                def finish_owned_rows(pair=pair):
+                    prefix_rows = prefix[pl.ds(2 * pair, 2)]
+                    row_indices = jax.lax.broadcasted_iota(jnp.int32, prefix_rows.shape, 0)
+                    prefix_rows = jnp.where(row_indices == core, prefix_rows, wire[...])
+                    finished = (prefix_rows + owned[...]).astype(bf16)
+                    owned[:, :H // 2] = finished[:, :H // 2]
+                    owned[:, H // 2:] = finished[:, H // 2:]
+
+            for pair in range(4):
+                @pl.when(chip == pair)
+                def store_owned_prefix_rows(pair=pair):
+                    prefix[pl.ds(2 * pair, 2)] = owned[...]
+
+            for slot, aux_layer in enumerate(AUX):
+                @pl.when(layer == aux_layer - 1)
+                def capture_today(slot=slot):
+                    dmk._gather_local_pair_rows(owned, prefix, sends, recvs, sl, owners=4, cross_cores=True)
+                    copy = pltpu.make_async_copy(prefix, aux_out.at[slot], aux_sem.at[0])
+                    copy.start()
+                    copy.wait()
+
+        def dense_layer():
+            mixture_reads()
+            # Its own buffers: in the stack it shares the output projection's (layer 0's rounds before it,
+            # layer 1's after it), a reuse today's decoder orders by the work between them alone.
+            reduced = dmk._all_reduce_rows(dense_ref[...], dl, dh, sends, recvs)
+            for pair in range(4):
+                @pl.when(chip == pair)
+                def store_owned_dense_rows(pair=pair):
+                    owned[...] = reduced[2 * pair:2 * pair + 2].astype(bf16)
+
+            if chip_rows_on:
+                produce(lambda column: owned[:, pl.ds(column, 1024)], wait_sends=False)
+            else:
+                q0(0)
+
+        def moe_layer(layer):
+            mixture_reads()
+            # t1/t3: the routed send to the local lanes and their sums (expert local buffer, semaphore 3).
+            local_round(el, (sends, recvs), lambda offset: dmk._TOKEN_PARALLEL_ROUTED_SEMAPHORE)
+            # t4: the routed host round (expert host buffer, semaphores 7..9).
+            host_round(eh, 6)
+            # t2: the shared local round (shared buffer: the output projection's local round lands there too).
+            local_round(sl, (ssend, srecv), lambda offset: offset - 1)
+            if chip_rows_on:
+                tp.store_outputs(up_ref[layer], tile_ref.at[layer])
+                produce(lambda column: outv[0].reshape(2, 1024), wait_sends=True)
+            else:
+                lag()
+                tp.send_outputs(up_ref[layer], tile_ref.at[layer], owned)
+                q0(layer)
+
+        head(0, True)
+        attention(0)
+        post_rows(0, True)
+        dense_layer()
+
+        @pl.loop(1, LAYERS)
+        def layer_loop(layer):
+            head(layer, False)
+            attention(layer)
+            post_rows(layer, False)
+            moe_layer(layer)
+
+        res_v[...] = fin_ref[...]
+        norm_v[...] = fin_ref[...]
+        if chip_rows_on:
+            rows.finish(prefix, normalized, owned, finish_pair=finish_owned_decoder_rows,
+                        normalize=lambda r: normalize(r, norm_v.at[pl.ds(1, 1)]))
+            rows.gather(prefix, normalized)
+            rows.wait_sends()
+            rows.drain(normalized)
+        else:
+            for pair in range(4):
+                pl.when(chip == pair)(functools.partial(finish_owned_decoder_rows, pair))
+            normalize(owned, norm_v.at[pl.ds(1, 1)])
+            dmk._gather_local_pair_rows(owned, normalized, sends, recvs, sl, owners=4, cross_cores=True)
+        out_final[...] = normalized[...]
+        out_prefix[...] = prefix[...]
+        out_blocks[...] = blocks[...]
+
+    vmem, dma = pltpu.VMEM, pltpu.SemaphoreType.DMA
+    scratch = [vmem((B, H), bf16), vmem((B, 8, H), F32), vmem((B, H), bf16), vmem((2, H), bf16),
+               *dmk.communication_scratch(B)[:4], vmem((16, H), bf16), vmem((8, 32, 128), F32), dma((16,)),
+               dma((16,)), vmem((12, 16, 128), bf16), dma((7,)), dma((7,)), dma((10,)), dma((10,)),
+               *(spec for _, spec in dmk.chip_rows_scratch()), dma((1,)), vmem((2, H), F32),
+               vmem((2, H), F32), vmem((B, H), bf16), vmem((8, 128), F32), vmem((8, 224, 128), F32),
+               vmem((4, 224, 128), F32), vmem((B, H), bf16)]
+    outs = (jax.ShapeDtypeStruct((LAYERS, B, H), bf16), jax.ShapeDtypeStruct((LAYERS, B, H), bf16),
+            jax.ShapeDtypeStruct((B, H), bf16), jax.ShapeDtypeStruct((B, H), bf16),
+            jax.ShapeDtypeStruct((B, 8, H), F32), jax.ShapeDtypeStruct((max(1, len(AUX)), B, H), bf16))
+
+    def body(*args):
+        out = pl.pallas_call(
+            kernel,
+            out_shape=outs,
+            in_specs=[pl.BlockSpec(memory_space=vmem)] * 8,
+            out_specs=[pl.BlockSpec(memory_space=vmem)] * 5 + [pl.BlockSpec(memory_space=pl.ANY)],
+            scratch_shapes=scratch,
+            compiler_params=pltpu.CompilerParams(has_side_effects=True, collective_id=7),
+            interpret=pltpu.InterpretParams(detect_races=True, dma_execution_mode=DMA_MODE),
+        )(*(a[0] if i in (2, 3, 4) else a for i, a in enumerate(args)))
+        return tuple(x[None] for x in out)
+
+    specs = tuple(P("tp") if i in (2, 3, 4) else P() for i in range(8))
+    f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=specs, out_specs=(P("tp"),) * 6, check_vma=False))
+    return [np.asarray(x) for x in f(emb, att, up, tile, dense, res, norms, fin)]
+
+
+rng = np.random.default_rng(11)
+spread = lambda shape: np.where(rng.random(shape) < 0.25, 2.0 ** rng.integers(-8, 9, shape), 1.0)
+emb = (rng.standard_normal((B, H)) * spread((B, H))).astype(BF16)
+att = (rng.standard_normal((LAYERS, B, H)) * 0.3 * spread((LAYERS, B, H))).astype(BF16)
+# Each rank's latent-up product and shared block: row r holds the pair's token r % 2.
+up = np.tile((rng.standard_normal((32, LAYERS, 2, 1024)) * 0.2).astype(np.float32), (1, 1, 4, 1))
+tile = np.tile((rng.standard_normal((32, LAYERS, 2, 1024)) * 0.1).astype(np.float32), (1, 1, 4, 1))
+dense = (rng.standard_normal((32, B, H)) * 0.05).astype(np.float32)
+res = (rng.standard_normal((LAYERS, 2, H)) * 0.05).astype(np.float32)
+norms = (1 + 0.1 * rng.standard_normal((LAYERS, 2, H))).astype(np.float32)
+fin = np.stack([rng.standard_normal(H) * 0.05, 1 + 0.1 * rng.standard_normal(H)]).astype(np.float32)
+inputs = (emb, att, up, tile, dense, res, norms, fin)
+
+bits = lambda x: np.ascontiguousarray(x).view(np.uint16 if x.dtype.itemsize == 2 else np.uint32)
+today = decoder(False, *inputs)
+today_races = ipc.races.races_found
+print(f"today's path done ({LAYERS} layers, aux {AUX}, {DMA_MODE}, lag {LAG}), races {today_races}", flush=True)
+chip = decoder(True, *inputs)
+print(f"chip rows path done, races {ipc.races.races_found}", flush=True)
+t_norm, t_moe, t_final, t_prefix, t_blocks, t_aux = today
+c_norm, c_moe, c_final, c_prefix, c_blocks, c_aux = chip
+assert np.isfinite(t_norm.astype(np.float32)).all() and np.isfinite(t_final.astype(np.float32)).all()
+for layer in range(1, LAYERS):
+    assert not np.array_equal(bits(t_norm[0, layer]), bits(t_norm[0, layer - 1])), layer
+for r in range(32):  # today's: every rank holds the same rows
+    assert bits(t_norm[r]).tobytes() == bits(t_norm[0]).tobytes(), r
+assert bits(c_norm).tobytes() == bits(t_norm).tobytes(), "attention input rows"
+assert bits(c_moe).tobytes() == bits(t_moe).tobytes(), "MoE input rows (q9)"
+assert bits(c_final).tobytes() == bits(t_final).tobytes(), "final rows"
+if AUX:
+    assert bits(c_aux).tobytes() == bits(t_aux).tobytes(), "aux rows"
+for r in range(32):
+    chip_index, core_index = (r % 8) // 2, r % 2
+    finished = list(range(4 * core_index, 4 * core_index + 4))
+    held = finished + ([] if core_index == chip_index // 2 else [r % 8])
+    for row in finished:  # the last layer's next prefix rows (today: on the row's owners)
+        owner = 8 * (r // 8) + 2 * (row // 2)
+        assert bits(c_prefix[r, row]).tobytes() == bits(t_prefix[owner, row]).tobytes(), (r, row)
+    for row in held:  # every snapshot this rank holds
+        owner = 8 * (r // 8) + 2 * (row // 2)
+        assert bits(c_blocks[r, row]).tobytes() == bits(t_blocks[owner, row]).tobytes(), (r, row)
+print(f"chip rows bit-exact: {LAYERS} layers, aux {AUX}, {DMA_MODE}, lag {LAG}", flush=True)
+assert not today_races and not ipc.races.races_found
+print("OK")
+"""
+
+    def _run(self, layers, aux, dma_mode, lag):
+        import os
+        import subprocess
+        import sys
+
+        from jax.experimental.pallas import tpu as pltpu
+
+        if not hasattr(pltpu, "InterpretParams"):
+            self.skipTest("Pallas TPU interpret mode unavailable")
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), NPROC="128")
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                TestAttentionHostBf16.PRELUDE + self.MAIN,
+                str(layers),
+                aux,
+                dma_mode,
+                str(lag),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=5400,
+        )
+        output = result.stdout[-2000:] + result.stderr[-3000:]
+        self.assertIn("OK", result.stdout, output)
+        self.assertNotIn("non-zero count", result.stdout + result.stderr, output)
+
+    def test_rows_match_today_with_dmas_on_wait(self):
+        self._run(25, "5,12", "on_wait", 0)
+
+    def test_rows_match_today_with_core_0_late(self):
+        self._run(13, "5,12", "eager", 1)
+
+    def test_rows_match_today_with_core_1_late(self):
+        self._run(13, "5,12", "eager", 2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -199,6 +199,18 @@ class KernelConfig:
     # the top-k and plan take ~2.1 us a layer, the product ~0.85 us after
     # them). The same product and activation (bit-identical).
     moe_shared_in_select: bool = False
+    # 8-row steps with moe_token_parallel_up and attention_rank_rows (layer 0
+    # in the stack): the MoE output round sends each rank's block of its pair's
+    # rows with that block of the pair's prefix added (q0's sum) to one core of
+    # every chip, core c finishing pairs 2c and 2c + 1 (the residual mixture,
+    # snapshots and attention norm, as the owners did); the chip's two cores
+    # exchange their four normalized rows, and the core that finished the
+    # chip's own pair copies those prefix rows to the other. The attention
+    # input gather across chips goes away. Replaces
+    # attention_input_gather_in_branches, moe_output_round_next_layer and
+    # aux_capture_in_flight on these steps. The same operations on the same
+    # values (bit-identical).
+    chip_finished_rows: bool = False
     # Serving batches beyond the powers of two, by request count: plain
     # decode and three-draft verifies (e.g. "48" / "12"; multiples of 16 rows
     # take the staged MoE paths).

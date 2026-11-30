@@ -4188,6 +4188,10 @@ class _TokenParallelUp:
             ].reshape(self.piece_rows, 128)
 
 
+# KernelConfig.chip_finished_rows (the stack decides per step; _ChipRows).
+CHIP_FINISHED_ROWS = _config().chip_finished_rows
+
+
 def _token_parallel_output_copy(
     output_vmem, send_semaphores, receive_semaphores, rank, offset
 ):
@@ -4591,6 +4595,7 @@ def moe(
     token_parallel_up: bool = False,
     latent_input_prefetch=None,
     output_round_next_layer: bool = False,
+    chip_fanout=None,
 ) -> None:
     """Execute one mixture-of-experts layer inside a Pallas program.
 
@@ -4630,6 +4635,10 @@ def moe(
     with ``token_parallel_up``) returns once the output round's copies have
     started; the caller finishes it (finish_token_parallel_outputs) and
     advances the reduction phase by 3.
+    ``chip_fanout`` (KernelConfig.chip_finished_rows, with
+    ``token_parallel_up``) replaces the output round: it is called with the
+    send slot holding this rank's BF16 block of its pair's rows ([tokens *
+    1024 / 128, 128]) and ``output_ref`` is not written.
     """
     batch_size, hidden_size = hidden_ref.shape
     expert_count = weights.routing_projection.shape[1]
@@ -4914,6 +4923,8 @@ def moe(
             "output_round_next_layer takes KernelConfig.moe_output_round_next_layer "
             "and the token-parallel latent-up"
         )
+    if chip_fanout is not None and not token_parallel_up:
+        raise ValueError("chip_fanout takes the token-parallel latent-up")
     if token_parallel_up:
         if not (
             TOKEN_PARALLEL_UP
@@ -6168,7 +6179,11 @@ def moe(
             if output_round_next_layer:
                 token_parallel.start_outputs(up, routed_outputs_vmem)
                 return
-            token_parallel.send_outputs(up, routed_outputs_vmem, output_ref)
+            if chip_fanout is None:
+                token_parallel.send_outputs(up, routed_outputs_vmem, output_ref)
+            else:
+                token_parallel.store_outputs(up, routed_outputs_vmem)
+                chip_fanout(output_vmem.at[0])
         # The lane-block tail's three reduction phases.
         reduction_phase[0] += 3
         return
@@ -10986,6 +11001,30 @@ def stack(
     )
     if aux_in_flight:
         tail_scratch += [("aux capture semaphores", tpu.SemaphoreType.DMA((2,)))]
+    # KernelConfig.chip_finished_rows on the 8-row token-parallel rank-row
+    # steps (_ChipRows): the loop's head finishes the previous layer's rows
+    # (layer 0's too: it needs layer 0 in the stack) and captures them.
+    chip_finished_rows = bool(
+        CHIP_FINISHED_ROWS
+        and token_parallel_up
+        and rank_row_wires
+        and include_layer_zero
+        and aux_capture == "layer"
+    )
+    if chip_finished_rows and any(
+        getattr(_config(), name, False)
+        for name in (
+            "attention_input_gather_in_branches",
+            "moe_output_round_next_layer",
+            "aux_capture_in_flight",
+        )
+    ):
+        raise ValueError(
+            "chip_finished_rows replaces attention_input_gather_in_branches, "
+            "moe_output_round_next_layer and aux_capture_in_flight on its steps"
+        )
+    if chip_finished_rows:
+        tail_scratch += chip_rows_scratch()
 
     def body(position_ref, state_row_ref, *refs):
         if tail_scratch:
@@ -11150,6 +11189,11 @@ def stack(
             tail_refs[len(tail_refs) - 1] if aux_in_flight else None
         )
         aux_stage = mixture_vmem.at[pl.ds(0, owned_rows)] if aux_in_flight else None
+        chip_rows = (
+            _ChipRows(*tail_refs, jax.lax.axis_index("tp"))
+            if chip_finished_rows
+            else None
+        )
         if compact_outputs:
             # Attention's whole-batch output argument is shape-checked but
             # unused with token scatter; the normalized input has its shape.
@@ -12136,6 +12180,25 @@ def stack(
                         functools.partial(capture_aux_hidden, index=layer_index - 1)
                     )
 
+            def capture_chip_rows():
+                # KernelConfig.chip_finished_rows: the rows entering this
+                # layer (all eight in the mixture rows) to their aux slot;
+                # the copy is waited at the drain (captured_chip_rows).
+                for aux_slot, aux_layer in enumerate(aux_hidden_layers):
+
+                    @pl.when(layer_index == aux_layer)
+                    def capture(aux_slot=aux_slot):
+                        tpu.make_async_copy(
+                            mixture_vmem,
+                            aux_output_ref.at[aux_slot],
+                            aux_semaphore.at[0],
+                        ).start()
+
+            def captured_chip_rows():
+                tpu.make_async_copy(
+                    mixture_vmem, aux_output_ref.at[0], aux_semaphore.at[0]
+                ).wait()
+
             norm_copies = [
                 tpu.make_async_copy(
                     layer_weights[name].at[layer_index],
@@ -12153,6 +12216,16 @@ def stack(
             ]
             norm_copies[0].wait()
             norm_copies[2].wait()
+            # KernelConfig.chip_finished_rows: the loop's head finishes the
+            # previous layer's rows and captures them (aux layer L: the rows
+            # entering layer L, here).
+            chip_head = chip_rows is not None and not dense_layer
+            chip_aux = False
+            if chip_head and aux_hidden_layers:
+                chip_aux = functools.reduce(
+                    jnp.logical_or,
+                    [layer_index == aux_layer for aux_layer in aux_hidden_layers],
+                )
             layer_scope = [_phase_start("q1_pre_mix")]
             if attention_dp_ownership:
                 mix_dp_rows(
@@ -12164,66 +12237,77 @@ def stack(
             elif sequence_parallel_pre_attention:
                 rank = jax.lax.axis_index("tp")
                 pair = (rank % 8) // (8 // sp_owners)
-                for owner_pair in owner_indices(pair):
 
-                    @owner_when(pair, owner_pair)
-                    def prepare_owned_attention_rows():
-                        row_offset = owner_pair * owned_rows
-                        row_slice = pl.ds(owner_start(row_offset), owned_rows)
+                def prepare_owned_attention_rows(owner_pair):
+                    row_offset = owner_pair * owned_rows
+                    row_slice = pl.ds(owner_start(row_offset), owned_rows)
 
-                        def mix_row(local_row):
+                    def mix_row(local_row):
+                        global_row = row_offset + local_row
+                        return _residual_mixture_row(
+                            block_rows(owner_block_row(global_row, local_row)),
+                            owner_prefix_row(global_row, row_slice, local_row),
+                            attention_residual_vmem,
+                            (layer_index - 1) // 12 + 1,
+                            epsilon=eps,
+                            relaxed_reduction_order=(
+                                residual_reduction_order == "relaxed"
+                            ),
+                        )
+
+                    store_mixed_rows(mix_row, owned_rows_vmem)
+
+                    @pl.when((layer_index % 12 == 0) if blocks_block_major else False)
+                    def start_owned_residual_block_major():
+                        for local_row in range(owned_rows):
                             global_row = row_offset + local_row
-                            return _residual_mixture_row(
-                                block_rows(owner_block_row(global_row, local_row)),
-                                owner_prefix_row(global_row, row_slice, local_row),
-                                attention_residual_vmem,
-                                (layer_index - 1) // 12 + 1,
-                                epsilon=eps,
-                                relaxed_reduction_order=(
-                                    residual_reduction_order == "relaxed"
-                                ),
+                            row = (
+                                owner_block_row(global_row, local_row) % block_rows_held
                             )
-
-                        store_mixed_rows(mix_row, owned_rows_vmem)
-
-                        @pl.when(
-                            (layer_index % 12 == 0) if blocks_block_major else False
-                        )
-                        def start_owned_residual_block_major():
-                            for local_row in range(owned_rows):
-                                global_row = row_offset + local_row
-                                row = (
-                                    owner_block_row(global_row, local_row)
-                                    % block_rows_held
-                                )
-                                half = blocks_vmem.at[row // 2, pl.ds((row % 2) * 8, 8)]
-                                block_mask = (
-                                    jax.lax.broadcasted_iota(jnp.int32, half.shape, 0)
-                                    == layer_index // 12
-                                )
-                                half[...] = jnp.where(
-                                    block_mask,
-                                    owner_prefix_row(global_row, row_slice, local_row),
-                                    half[...],
-                                )
-
-                        @pl.when(
-                            False if blocks_block_major else (layer_index % 12 == 0)
-                        )
-                        def start_owned_residual_block():
+                            half = blocks_vmem.at[row // 2, pl.ds((row % 2) * 8, 8)]
                             block_mask = (
-                                jax.lax.broadcasted_iota(
-                                    jnp.int32,
-                                    blocks_vmem[row_slice].shape,
-                                    1,
-                                )
+                                jax.lax.broadcasted_iota(jnp.int32, half.shape, 0)
                                 == layer_index // 12
                             )
-                            blocks_vmem[row_slice] = jnp.where(
+                            half[...] = jnp.where(
                                 block_mask,
-                                prefix_vmem[row_slice][:, None, :].astype(jnp.float32),
-                                blocks_vmem[row_slice],
+                                owner_prefix_row(global_row, row_slice, local_row),
+                                half[...],
                             )
+
+                    @pl.when(False if blocks_block_major else (layer_index % 12 == 0))
+                    def start_owned_residual_block():
+                        block_mask = (
+                            jax.lax.broadcasted_iota(
+                                jnp.int32,
+                                blocks_vmem[row_slice].shape,
+                                1,
+                            )
+                            == layer_index // 12
+                        )
+                        blocks_vmem[row_slice] = jnp.where(
+                            block_mask,
+                            prefix_vmem[row_slice][:, None, :].astype(jnp.float32),
+                            blocks_vmem[row_slice],
+                        )
+
+                if chip_head:
+                    # q0's sum came with the blocks: q1 and q2's norm of the
+                    # two pairs this core finishes.
+                    chip_rows.finish(
+                        prefix_vmem,
+                        normalized_vmem,
+                        owned_rows_vmem,
+                        finish_pair=prepare_owned_attention_rows,
+                        normalize=lambda rows: normalize(rows, attention_norm_vmem),
+                        aux=chip_aux,
+                        aux_vmem=mixture_vmem,
+                    )
+                else:
+                    for owner_pair in owner_indices(pair):
+                        owner_when(pair, owner_pair)(
+                            functools.partial(prepare_owned_attention_rows, owner_pair)
+                        )
             else:
                 residual(
                     normalized_vmem,
@@ -12319,6 +12403,16 @@ def stack(
                             )
 
                 _phase_end(t0)
+            elif chip_head:
+                # The sibling's rows (at an aux capture all prefix rows too).
+                chip_rows.gather(
+                    prefix_vmem,
+                    normalized_vmem,
+                    aux=chip_aux,
+                    aux_vmem=mixture_vmem,
+                    capture=capture_chip_rows,
+                )
+                chip_rows.snapshot_own_row(blocks_vmem, prefix_vmem, layer_index)
             elif sequence_parallel_pre_attention:
                 normalize(owned_rows_vmem, attention_norm_vmem)
                 finish_input_gather = _gather_local_pair_rows(
@@ -13114,6 +13208,12 @@ def stack(
                 with _phase("t10_moe_input_gather"):
                     gather_dp_rows(normalized_vmem, split=sp8_residual)
             elif attention_rank_rows:
+                if chip_head:
+                    # The finishing step's sends and aux copy, before q9 and
+                    # the MoE input gather write their sources.
+                    chip_rows.drain(
+                        normalized_vmem, aux=chip_aux, captured=captured_chip_rows
+                    )
                 rank = jax.lax.axis_index("tp")
                 pair, parity = (rank % 8) // 2, rank % 2
                 rows = owned_rows // 2
@@ -13551,6 +13651,25 @@ def stack(
                         latent_down_copy(layer_index) if latent_down_prefetch else None
                     ),
                     output_round_next_layer=output_round_next_layer,
+                    chip_fanout=(
+                        None
+                        if chip_rows is None
+                        else lambda slot: produce_chip_rows(
+                            lambda column: slot[...].reshape(2, chip_rows.block)
+                        )
+                    ),
+                )
+
+            def produce_chip_rows(block):
+                # KernelConfig.chip_finished_rows' producer step (layer 0's
+                # sends nothing before it), q0's peer-row wait included.
+                chip_rows.produce(
+                    block,
+                    prefix_vmem,
+                    # rank_prefix_wire's rows of the whole attention output.
+                    lambda columns: attention_output[:, columns][14:16],
+                    wait_prefix=wait_rank_prefix_copy,
+                    wait_sends=not dense_layer,
                 )
 
             def run_dense_mlp():
@@ -13782,6 +13901,18 @@ def stack(
                 with _phase("p0_moe"):
                     if "moe" not in DEBUG_SKIP:
                         pl.run_scoped(run_mixture, *moe_scoped_scratch)
+            if chip_rows is not None:
+                if dense_layer:
+                    # Layer 0's producer step (the MoE's ran in its tail).
+                    with _phase("t8_output_transport"):
+                        produce_chip_rows(
+                            lambda column: owned_rows_vmem[
+                                :, pl.ds(column, chip_rows.block)
+                            ]
+                        )
+                # The next layer's head (the epilogue) finishes and captures
+                # these rows.
+                return
             if not output_round_next_layer or dense_layer:
                 finish_layer(capture_aux_hidden)
 
@@ -13959,49 +14090,61 @@ def stack(
                 rank = jax.lax.axis_index("tp")
                 pair = (rank % 8) // (8 // sp_owners)
                 final_block_count = (layers - 1) // 12 + 1
-                for owner_pair in owner_indices(pair):
 
-                    @owner_when(pair, owner_pair)
-                    def finish_owned_decoder_rows():
-                        row_offset = owner_pair * owned_rows
-                        row_slice = pl.ds(owner_start(row_offset), owned_rows)
+                def finish_owned_decoder_rows(owner_pair):
+                    row_offset = owner_pair * owned_rows
+                    row_slice = pl.ds(owner_start(row_offset), owned_rows)
 
-                        def mix_row(local_row):
-                            global_row = row_offset + local_row
-                            values = jnp.concatenate(
-                                (
-                                    block_rows(
-                                        owner_block_row(global_row, local_row),
-                                        final_block_count,
-                                    ),
-                                    owner_prefix_row(global_row, row_slice, local_row),
+                    def mix_row(local_row):
+                        global_row = row_offset + local_row
+                        values = jnp.concatenate(
+                            (
+                                block_rows(
+                                    owner_block_row(global_row, local_row),
+                                    final_block_count,
                                 ),
-                                axis=0,
-                            ).astype(jnp.float32)
-                            scores = jnp.sum(
-                                values * attention_residual_vmem[0], axis=1
-                            )
-                            scores *= jax.lax.rsqrt(
-                                jnp.mean(values * values, axis=1) + eps
-                            )
-                            return jnp.sum(
-                                jax.nn.softmax(scores)[:, None] * values,
-                                axis=0,
-                                keepdims=True,
-                            ).astype(jnp.bfloat16)
+                                owner_prefix_row(global_row, row_slice, local_row),
+                            ),
+                            axis=0,
+                        ).astype(jnp.float32)
+                        scores = jnp.sum(values * attention_residual_vmem[0], axis=1)
+                        scores *= jax.lax.rsqrt(jnp.mean(values * values, axis=1) + eps)
+                        return jnp.sum(
+                            jax.nn.softmax(scores)[:, None] * values,
+                            axis=0,
+                            keepdims=True,
+                        ).astype(jnp.bfloat16)
 
-                        store_mixed_rows(mix_row, owned_rows_vmem)
+                    store_mixed_rows(mix_row, owned_rows_vmem)
 
-                normalize(owned_rows_vmem, attention_norm_vmem)
-                _gather_local_pair_rows(
-                    owned_rows_vmem,
-                    normalized_vmem,
-                    communication_workspace.send_semaphores,
-                    communication_workspace.receive_semaphores,
-                    communication_workspace.shared_local_reduction_vmem,
-                    owners=sp_owners,
-                    cross_cores=crossed_pair_gathers,
-                )
+                if chip_rows is not None:
+                    # The last layer's rows: the finishing step with the final
+                    # mixture and norm; then the last sends.
+                    chip_rows.finish(
+                        prefix_vmem,
+                        normalized_vmem,
+                        owned_rows_vmem,
+                        finish_pair=finish_owned_decoder_rows,
+                        normalize=lambda rows: normalize(rows, attention_norm_vmem),
+                    )
+                    chip_rows.gather(prefix_vmem, normalized_vmem)
+                    chip_rows.wait_sends()
+                    chip_rows.drain(normalized_vmem)
+                else:
+                    for owner_pair in owner_indices(pair):
+                        owner_when(pair, owner_pair)(
+                            functools.partial(finish_owned_decoder_rows, owner_pair)
+                        )
+                    normalize(owned_rows_vmem, attention_norm_vmem)
+                    _gather_local_pair_rows(
+                        owned_rows_vmem,
+                        normalized_vmem,
+                        communication_workspace.send_semaphores,
+                        communication_workspace.receive_semaphores,
+                        communication_workspace.shared_local_reduction_vmem,
+                        owners=sp_owners,
+                        cross_cores=crossed_pair_gathers,
+                    )
 
             def store_output(semaphore):
                 copy = tpu.make_async_copy(normalized_vmem, output_ref, semaphore)
