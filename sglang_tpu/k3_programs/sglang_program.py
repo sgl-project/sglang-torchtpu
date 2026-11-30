@@ -154,6 +154,9 @@ def server_engine_config(role: str | None = None):
 def build_from_server():
     """Build this worker's program and load its weights."""
     global _program, _config
+    # Kernel modules read the kernel config when first imported (the draft
+    # checks below import some): install it before any of them.
+    install_kernel_config()
     from sglang.srt.runtime_context import get_parallel, get_spec
     from sglang_tpu.envs import envs as tpu_envs
     from sglang_tpu.k3_programs.kimi_k3 import program as k3
@@ -202,7 +205,6 @@ def build_from_server():
             f"K3_PROGRAM: the draft has {layers} layers; the unified pools hold "
             f"{bridge.DSPARK_DRAFT_LAYERS}"
         )
-    install_kernel_config()
     role = server_role()
     roles = sglang_config.ROLES if role == COLOCATED else (role,)
     configs = {r: server_engine_config(r) for r in roles}
