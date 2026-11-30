@@ -1525,6 +1525,16 @@ def _rebind_kv_enabled() -> bool:
     return tpu_envs.SGLANG_TPU_DIRECT_COMPILE_REBIND_KV.get()
 
 
+def _fast_runner_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER.get()
+
+
+# One engagement line per process and outcome.
+_LOGGED_FAST_RUNNER: set = set()
+
+
 _LAUNCH_LABEL_CHARS = 240
 # Zero-element input/output names logged per executable (launch census).
 _EMPTY_NAMES_LOGGED = 16
@@ -1573,6 +1583,11 @@ class _CompiledArtifact:
     launch_label: str = ""
     traced_input_count: int | None = None
     logged_launch: bool = False
+    # Pre-bound C++ runner (SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER) and the
+    # executable it was built for: async and shared compiles resolve it late.
+    use_fast_runner: bool = field(default_factory=_fast_runner_enabled)
+    fast_runner: Any | None = None
+    fast_runner_executable: Any | None = None
 
     def wait_for_compile(self) -> None:
         if self.pending_compile is not None:
@@ -1583,6 +1598,29 @@ class _CompiledArtifact:
                 "[direct_compile] native async resolution %.3fs",
                 time.perf_counter() - start,
             )
+
+    def _fast_runner(self) -> Any | None:
+        """The pre-bound runner for the current executable, built on first use; None
+        when the executable is not a LoadedExecutableWithMetadata (execute then)."""
+        if self.fast_runner_executable is not self.executable:
+            executable = self.executable
+            used = isinstance(
+                executable, tpu_torch_compile.LoadedExecutableWithMetadata
+            )
+            self.fast_runner = (
+                tpu_torch_compile.make_compiled_runner(executable, (), None, False)
+                if used
+                else None
+            )
+            self.fast_runner_executable = executable
+            if used not in _LOGGED_FAST_RUNNER:
+                _LOGGED_FAST_RUNNER.add(used)
+                logger.info(
+                    "[direct_compile] site=fast_runner executable=%s used=%s",
+                    type(executable).__name__,
+                    used,
+                )
+        return self.fast_runner
 
     def _log_launch_inputs(self, bound: int, kv: int) -> None:
         """Once per executable: how many inputs each launch binds. flat counts
@@ -1710,7 +1748,12 @@ class _CompiledArtifact:
             )
 
         if self.rng_device is None:
-            outputs = tpu_torch_compile.execute(self.executable, inputs)
+            runner = self._fast_runner() if self.use_fast_runner else None
+            if runner is not None:
+                # The argument form torch_tpu's own wrapper passes (a tuple).
+                outputs = runner(tuple(inputs))
+            else:
+                outputs = tpu_torch_compile.execute(self.executable, inputs)
         else:
             generator = torch.tpu.default_generators[self.rng_device.index or 0]
             with tpu_torch_compile.MultiGeneratorLocker([generator]):

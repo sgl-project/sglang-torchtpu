@@ -1987,5 +1987,74 @@ class TestDirectCompileDpRanks(unittest.TestCase):
                 self.assertIs(dp_attention._RANK_TENSORS, cache)
 
 
+class TestFastRunner(CustomTestCase):
+    @unittest.skipUnless(_TPU_AVAILABLE, "requires TPU")
+    def test_fast_runner_matches_execute_bitwise(self):
+        """SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER launches through the pre-bound
+        runner, never execute, and every output, KV-pool update and callback value
+        is bitwise identical to the execute path over repeated calls and shapes,
+        including an async-warmed (late-resolved) executable and KV rebinding."""
+        compiler = direct_compile.tpu_torch_compile
+
+        def build():
+            model = _ModelWithObjectTensorState().to("tpu")
+            model.object_state.value = model.object_state.value.to("tpu")
+            model.object_state.weight_alias = model.weight
+            pool = _KVPool(torch.zeros(2, device="tpu"))
+            callbacks = []
+
+            def fn(value):
+                pool.value.add_(value.sum(dim=0))
+                out = value * model.weight + model.object_state.value
+                direct_compile.insert_callback(out[0] * 3, callbacks.append)
+                return out
+
+            compiled = direct_compile.direct_compile(
+                fn,
+                specialization_key=lambda value: tuple(value.shape),
+                model=model,
+                model_extra_tensor_attrs=(
+                    "object_state.value",
+                    "object_state.weight_alias",
+                ),
+                kv_pool=pool,
+            )
+            return compiled, pool, callbacks
+
+        g = torch.Generator().manual_seed(0)
+        values = [torch.randn((bs, 2), generator=g) for bs in (1, 4, 1, 4, 2)]
+        runs = {}
+        for rebind, fast in ((r, f) for r in (False, True) for f in (False, True)):
+            with (
+                torch.no_grad(),
+                tpu_envs.SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER.override(fast),
+                tpu_envs.SGLANG_TPU_DIRECT_COMPILE_REBIND_KV.override(rebind),
+                patch.object(compiler, "execute", wraps=compiler.execute) as execute,
+            ):
+                compiled, pool, callbacks = build()
+                outs, pools = [], []
+                # The first shape is async-warmed: its executable resolves late.
+                outs.append(compiled.warmup_async(values[0].to("tpu")).wait().cpu())
+                pools.append(pool.value.cpu())
+                for value in values[1:]:
+                    outs.append(compiled(value.to("tpu")).cpu())
+                    pools.append(pool.value.cpu())
+                runs[rebind, fast] = (outs, pools, [c.cpu() for c in callbacks])
+                if fast:
+                    execute.assert_not_called()
+                    self.assertTrue(
+                        all(a.fast_runner is not None for a in compiled.cache.values())
+                    )
+                else:
+                    self.assertEqual(execute.call_count, len(values))
+        for rebind in (False, True):
+            for slow, fast in zip(runs[rebind, False], runs[rebind, True]):
+                self.assertEqual(len(slow), len(fast))
+                for a, b in zip(slow, fast):
+                    self.assertTrue(
+                        torch.equal(a.view(torch.int32), b.view(torch.int32))
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

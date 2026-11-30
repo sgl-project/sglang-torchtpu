@@ -41,6 +41,11 @@ class TpuEnvs:
     # output (`.data`, compilation/tensor_rebind.py) instead of copy_ into it.
     # Same values; saves the per-tensor copy_ dispatch on the host.
     SGLANG_TPU_DIRECT_COMPILE_REBIND_KV = EnvBool(False)
+    # direct_compile: launch through torch_tpu's pre-bound C++ runner
+    # (tpu_torch_compile.make_compiled_runner, built once per executable) instead
+    # of tpu_torch_compile.execute. Same executable and outputs; skips the per-call
+    # pybind dispatch. RNG-updating graphs keep execute.
+    SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER = EnvBool(False)
     # Host heap (see host_heap_trim.py)
     SGLANG_TPU_MALLOC_TRIM_AFTER_WARMUP_ENABLED = EnvBool(True)
     # Seconds between periodic trims. 0 turns the periodic trim off.
