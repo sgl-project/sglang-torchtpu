@@ -6474,6 +6474,7 @@ print("OK")
         )
 
 
+@kernel_test
 class TestDensePairRows(CustomTestCase):
     """``KernelConfig.decode_dense_pair_rows`` (``_pair_reduce_rows``): layer
     0's dense TP32 sum of only each rank pair's two rows, in Pallas interpret
