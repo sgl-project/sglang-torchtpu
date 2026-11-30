@@ -291,6 +291,7 @@ class EagerRunner(BaseRunner):
         ):
             if (
                 get_parallel().attn_dcp_size > 1
+                and current_platform.runs_mla_dcp_in_model()
                 and hasattr(
                     model_runner.model, "prepare_context_parallel_metadata_for_dcp"
                 )
