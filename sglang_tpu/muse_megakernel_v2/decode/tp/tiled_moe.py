@@ -1086,6 +1086,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         arms = [(b, functools.partial(arm, b)) for b in pair_buckets(part)]
         arms[-1] = (None, arms[-1][1])
         pick_tree(arms, jnp.maximum(cnts[0], cnts[1]))
+        if c.ex_pair_odd:
+            # an odd pair's even partner issues after the arm: its DMA pair reuses slot i
+            pl.when(i % 2 == 1)(lambda: start_expert(i + 1))
         return y_progress(i, 2, carry)
 
     def expert_run(lo, hi, carry, part=None):
@@ -1111,13 +1114,18 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         return jax.lax.while_loop(lambda st: st[0] < hi, body, (lo, carry))[1]
 
     def static_pairs(lo, hi, carry):
-        """Few-row experts [lo, hi): an odd lo runs alone first (pairs start even), then
-        pairs, then a last odd expert."""
-        head = lo % 2
-        carry = jax.lax.fori_loop(
-            lo, jnp.minimum(lo + head, hi), functools.partial(ebody, part="few"), carry
-        )
-        p0 = jnp.minimum(lo + head, hi)
+        """Few-row experts [lo, hi): an odd lo runs alone first (pairs start even, unless
+        ex_pair_odd), then pairs, then a last odd expert."""
+        p0 = lo
+        if not c.ex_pair_odd:
+            head = lo % 2
+            carry = jax.lax.fori_loop(
+                lo,
+                jnp.minimum(lo + head, hi),
+                functools.partial(ebody, part="few"),
+                carry,
+            )
+            p0 = jnp.minimum(lo + head, hi)
         n_p = (hi - p0) // 2
         carry = jax.lax.fori_loop(
             0, n_p, lambda t, cr: pair_body(p0 + 2 * t, cr, "few"), carry

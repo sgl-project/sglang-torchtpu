@@ -791,6 +791,8 @@ class MuseMegakernel(torch.nn.Module):
                 dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_PAIR_LATE_WAIT, 0)
             ),
             ex_nocomp=bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_NOCOMP, 0)),
+            ex_pair_odd=tiled
+            and bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_PAIR_ODD, 0)),
         )
         if cfg.tiled_fold and tiled:
             do_fold = n_req * q > 2 and not (
@@ -929,7 +931,11 @@ class MuseMegakernel(torch.nn.Module):
                         alias_oy=True,
                         alias_p=True,
                         xfull_packed=True,
-                        vmem_limit_bytes=_OPT_ALIASED_VMEM_LIMIT,
+                        vmem_limit_bytes=dev_int(
+                            tpu_envs.SGLANG_TPU_MUSE_MK_DEV_OPT_VMEM_LIMIT_KIB,
+                            _OPT_ALIASED_VMEM_LIMIT // 2**10,
+                        )
+                        * 2**10,
                     ),
                     dev_int(
                         tpu_envs.SGLANG_TPU_MUSE_MK_DEV_OPT_BASE_BUDGET_MIB,

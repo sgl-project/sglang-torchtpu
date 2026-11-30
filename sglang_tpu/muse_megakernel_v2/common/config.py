@@ -114,6 +114,9 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     ex_pair: int = 0
     # pair arms wait for the second expert's slabs between the two experts, not up front
     ex_pair_late_wait: bool = False
+    # ex_pair 4, row-tiled: few-row pairs may start at an odd expert (its even partner issues
+    # its DMA pair after the arm), so owner-block groups leave no odd-start singles
+    ex_pair_odd: bool = False
     # profiling only: fp4 expert arms skip their dots (y = 0), for an HBM-only expert loop
     ex_nocomp: bool = False
     # in a step of at most few_rows_max rows (n_req * rows_per_req), the o-proj all-reduce is one
