@@ -745,21 +745,23 @@ def _fp4_gmm_chunked(
             and (not k512_chain)
             and n_sub == 2
             and sub_nc == 512
-            and m_rows == 16
+            and m_rows in (8, 16)
         ):
-            # Share each [16, 256] x (and W4A8 scale) load across both 512-col halves.
-            s0_all = (
-                s_ref[pl.ds(0, n_real_sb), pl.ds(n0, sub_nc)]
-                if can_hoist_s
+            # Share each [8/16, 256] x (and W4A8 scale) load across both 512-col halves.
+            s_halves = [
+                (
+                    s_ref[pl.ds(0, n_real_sb), pl.ds(n0 + si * sub_nc, sub_nc)]
+                    if can_hoist_s
+                    else None
+                )
+                for si in range(2)
+            ]
+            accs_h = [
+                init_acc[:, si * sub_nc : (si + 1) * sub_nc]
+                if init_acc is not None
                 else None
-            )
-            s1_all = (
-                s_ref[pl.ds(0, n_real_sb), pl.ds(n0 + sub_nc, sub_nc)]
-                if can_hoist_s
-                else None
-            )
-            acc0 = init_acc[:, :sub_nc] if init_acc is not None else None
-            acc1 = init_acc[:, sub_nc:] if init_acc is not None else None
+                for si in range(2)
+            ]
             for sb_id in range(n_sb):
                 c0 = sb_id * _KC
                 x = x_2d_ref[pl.ds(0, x_read_m_s), pl.ds(k_offset + c0, _KC)]
@@ -772,42 +774,29 @@ def _fp4_gmm_chunked(
                     if use_w4a8
                     else None
                 )
+                if x_sc is not None and m_rows == 8:
+                    x_sc = x_sc[:8, :]
                 real_sb = c0 // scale_block
-                w0 = pltpu.bitcast(
-                    w_ref[
-                        pl.ds(c0 // _FP4_PACK, _KC // _FP4_PACK),
-                        pl.ds(n0, sub_nc),
-                    ],
-                    jnp.float4_e2m1fn,
-                ).astype(jnp.float8_e4m3fn)
-                p0 = jnp.dot(x, w0, preferred_element_type=jnp.float32)
-                if use_w4a8:
-                    p0 = p0 * x_sc[:, 0:1]
-                sv0 = (
-                    s0_all[real_sb : real_sb + 1, :]
-                    if s0_all is not None
-                    else s_ref[pl.ds(real_sb, 1), pl.ds(n0, sub_nc)]
-                ).astype(jnp.float32)
-                sc0 = p0 * sv0
-                acc0 = sc0 if acc0 is None else acc0 + sc0
-                w1 = pltpu.bitcast(
-                    w_ref[
-                        pl.ds(c0 // _FP4_PACK, _KC // _FP4_PACK),
-                        pl.ds(n0 + sub_nc, sub_nc),
-                    ],
-                    jnp.float4_e2m1fn,
-                ).astype(jnp.float8_e4m3fn)
-                p1 = jnp.dot(x, w1, preferred_element_type=jnp.float32)
-                if use_w4a8:
-                    p1 = p1 * x_sc[:, 0:1]
-                sv1 = (
-                    s1_all[real_sb : real_sb + 1, :]
-                    if s1_all is not None
-                    else s_ref[pl.ds(real_sb, 1), pl.ds(n0 + sub_nc, sub_nc)]
-                ).astype(jnp.float32)
-                sc1 = p1 * sv1
-                acc1 = sc1 if acc1 is None else acc1 + sc1
-            return jnp.concatenate([acc0, acc1], axis=1)
+                for si in range(2):
+                    col_i = n0 + si * sub_nc
+                    wi = pltpu.bitcast(
+                        w_ref[
+                            pl.ds(c0 // _FP4_PACK, _KC // _FP4_PACK),
+                            pl.ds(col_i, sub_nc),
+                        ],
+                        jnp.float4_e2m1fn,
+                    ).astype(jnp.float8_e4m3fn)
+                    pi = jnp.dot(x, wi, preferred_element_type=jnp.float32)
+                    if use_w4a8:
+                        pi = pi * x_sc[:, 0:1]
+                    svi = (
+                        s_halves[si][real_sb : real_sb + 1, :]
+                        if s_halves[si] is not None
+                        else s_ref[pl.ds(real_sb, 1), pl.ds(col_i, sub_nc)]
+                    ).astype(jnp.float32)
+                    sci = pi * svi
+                    accs_h[si] = sci if accs_h[si] is None else accs_h[si] + sci
+            return jnp.concatenate(accs_h, axis=1)
         accs: list[jax.Array] = []
         for si in range(n_sub):
             col0 = n0 + si * sub_nc
@@ -2347,6 +2336,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     # and thrashes TPU7x I-cache; on EP=8 at B>=256 unroll m<=32 (4 strips), while preserving compact
     # (4 if tile_m < 64 else 2) unrolling for EP=8 B<=128 and all EP=16 shapes.
     use_hoist_x_m16 = is_k256 and (batch_size >= 128)
+    use_hoist_x_m8 = is_k256
 
     def _strip_unroll_limit(m_rows: int) -> int:
         if not cfg.unroll_strips:
@@ -2434,7 +2424,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 hoist_scales=cfg.hoist_k256_scales,
                 nc_split512=cfg.nc_split512,
                 k512_chain=cfg.k512_chain,
-                hoist_x_m16=use_hoist_x_m16,
+                hoist_x_m16=(use_hoist_x_m8 if m_rows == 8 else use_hoist_x_m16),
             )
             if not is_up:
                 sg_bf = jax.nn.silu(res).astype(jnp.bfloat16)
@@ -2502,7 +2492,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     k_offset=0,
                     nc_split512=cfg.nc_split512,
                     k512_chain=cfg.k512_chain,
-                    hoist_x_m16=use_hoist_x_m16,
+                    hoist_x_m16=(use_hoist_x_m8 if m_rows == 8 else use_hoist_x_m16),
                 )
                 acc_dst[pl.ds(0, m_rows), pl.ds(n0, nc)] = p0
                 return carry
@@ -2535,7 +2525,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 init_acc=acc_dst[pl.ds(0, m_rows), pl.ds(n0, nc)],
                 nc_split512=cfg.nc_split512,
                 k512_chain=cfg.k512_chain,
-                hoist_x_m16=use_hoist_x_m16,
+                hoist_x_m16=(use_hoist_x_m8 if m_rows == 8 else use_hoist_x_m16),
             )
             u = _fp4_gmm_chunked(
                 lhs_eff,
@@ -2554,7 +2544,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 init_acc=acc_dst[pl.ds(0, m_rows), pl.ds(u_n0, nc)],
                 nc_split512=cfg.nc_split512,
                 k512_chain=cfg.k512_chain,
-                hoist_x_m16=use_hoist_x_m16,
+                hoist_x_m16=(use_hoist_x_m8 if m_rows == 8 else use_hoist_x_m16),
             )
             h = (
                 jax.nn.silu(g).astype(jnp.bfloat16).astype(jnp.float32) * u
@@ -2642,7 +2632,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     hoist_scales=cfg.hoist_k256_scales,
                     nc_split512=cfg.nc_split512,
                     k512_chain=cfg.k512_chain,
-                    hoist_x_m16=use_hoist_x_m16,
+                    hoist_x_m16=(use_hoist_x_m8 if m_rows == 8 else use_hoist_x_m16),
                 )
                 sg_bf = jax.nn.silu(g).astype(jnp.bfloat16)
                 act_dst[pl.ds(0, write_m), col_out] = _pad_rows_to(
@@ -2663,7 +2653,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     hoist_scales=cfg.hoist_k256_scales,
                     nc_split512=cfg.nc_split512,
                     k512_chain=cfg.k512_chain,
-                    hoist_x_m16=use_hoist_x_m16,
+                    hoist_x_m16=(use_hoist_x_m8 if m_rows == 8 else use_hoist_x_m16),
                 )
                 sg_read = act_dst[pl.ds(0, write_m), col_out]
                 if m_rows == 8:
@@ -2730,7 +2720,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 hoist_scales=cfg.hoist_k256_scales,
                 nc_split512=cfg.nc_split512,
                 k512_chain=cfg.k512_chain,
-                hoist_x_m16=use_hoist_x_m16,
+                hoist_x_m16=(use_hoist_x_m8 if m_rows == 8 else use_hoist_x_m16),
             ).astype(jnp.bfloat16)
             g_col = gain_f32_buf[0:1, col_out]
             if cfg.norm_f32_stage:
@@ -2971,26 +2961,28 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     [x_3d_buf[pl.ds(t, 1), :, :] for t in ts8], axis=0
                 )
 
-                @pl.when(cur_rows > 8)
-                def _gather_gt8_fgs():
-                    n8 = cur_rows >> 3
+                if batch_size > 8:
 
-                    def _gather_8_hi(q, _):
-                        i0 = pl.multiple_of(q << 3, 8)
-                        p0 = base_pos + i0
-                        ts = [r_scratch.packed_tok_ids[p0 + s] for s in range(8)]
-                        rows = [x_3d_buf[pl.ds(t, 1), :, :] for t in ts]
-                        io_3d_buf[pl.ds(i0, 8), :, :] = jnp.concatenate(rows, axis=0)
-                        return _
+                    @pl.when(cur_rows > 8)
+                    def _gather_gt8_fgs():
+                        n8 = cur_rows >> 3
 
-                    lax.fori_loop(1, n8, _gather_8_hi, jnp.int32(0))
+                        def _gather_8_hi(q, _):
+                            i0 = pl.multiple_of(q << 3, 8)
+                            p0 = base_pos + i0
+                            ts = [r_scratch.packed_tok_ids[p0 + s] for s in range(8)]
+                            rows = [x_3d_buf[pl.ds(t, 1), :, :] for t in ts]
+                            io_3d_buf[pl.ds(i0, 8), :, :] = jnp.concatenate(rows, axis=0)
+                            return _
 
-                    def _gather_tail_hi(i, _):
-                        tok = r_scratch.packed_tok_ids[base_pos + i]
-                        io_3d_buf[pl.ds(i, 1), :, :] = x_3d_buf[pl.ds(tok, 1), :, :]
-                        return _
+                        lax.fori_loop(1, n8, _gather_8_hi, jnp.int32(0))
 
-                    lax.fori_loop(n8 << 3, cur_rows, _gather_tail_hi, jnp.int32(0))
+                        def _gather_tail_hi(i, _):
+                            tok = r_scratch.packed_tok_ids[base_pos + i]
+                            io_3d_buf[pl.ds(i, 1), :, :] = x_3d_buf[pl.ds(tok, 1), :, :]
+                            return _
+
+                        lax.fori_loop(n8 << 3, cur_rows, _gather_tail_hi, jnp.int32(0))
 
                 return
 
@@ -3124,35 +3116,37 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                         accum_3d[pl.ds(tok, 1), :, :] + ys
                     )
 
-                @pl.when(cur_rows > 8)
-                def _acc_gt8_fgs():
-                    n8 = cur_rows >> 3
+                if batch_size > 8:
 
-                    def _acc_8_hi(q, _):
-                        i0 = pl.multiple_of(q << 3, 8)
-                        p0 = base_pos + i0
-                        ts = [r_scratch.packed_tok_ids[p0 + s] for s in range(8)]
-                        ws = [r_scratch.packed_tok_w[p0 + s] for s in range(8)]
-                        y8_hi = io_3d_buf[pl.ds(i0, 8), :, :].astype(jnp.float32)
-                        for s in range(8):
-                            ys_hi = y8_hi[s : s + 1, :, :] * ws[s]
-                            accum_3d[pl.ds(ts[s], 1), :, :] = (
-                                accum_3d[pl.ds(ts[s], 1), :, :] + ys_hi
+                    @pl.when(cur_rows > 8)
+                    def _acc_gt8_fgs():
+                        n8 = cur_rows >> 3
+
+                        def _acc_8_hi(q, _):
+                            i0 = pl.multiple_of(q << 3, 8)
+                            p0 = base_pos + i0
+                            ts = [r_scratch.packed_tok_ids[p0 + s] for s in range(8)]
+                            ws = [r_scratch.packed_tok_w[p0 + s] for s in range(8)]
+                            y8_hi = io_3d_buf[pl.ds(i0, 8), :, :].astype(jnp.float32)
+                            for s in range(8):
+                                ys_hi = y8_hi[s : s + 1, :, :] * ws[s]
+                                accum_3d[pl.ds(ts[s], 1), :, :] = (
+                                    accum_3d[pl.ds(ts[s], 1), :, :] + ys_hi
+                                )
+                            return _
+
+                        lax.fori_loop(1, n8, _acc_8_hi, jnp.int32(0))
+
+                        def _acc_tail_hi(i, _):
+                            tok = r_scratch.packed_tok_ids[base_pos + i]
+                            w = r_scratch.packed_tok_w[base_pos + i]
+                            y_row = io_3d_buf[pl.ds(i, 1), :, :].astype(jnp.float32)
+                            accum_3d[pl.ds(tok, 1), :, :] = (
+                                accum_3d[pl.ds(tok, 1), :, :] + y_row * w
                             )
-                        return _
+                            return _
 
-                    lax.fori_loop(1, n8, _acc_8_hi, jnp.int32(0))
-
-                    def _acc_tail_hi(i, _):
-                        tok = r_scratch.packed_tok_ids[base_pos + i]
-                        w = r_scratch.packed_tok_w[base_pos + i]
-                        y_row = io_3d_buf[pl.ds(i, 1), :, :].astype(jnp.float32)
-                        accum_3d[pl.ds(tok, 1), :, :] = (
-                            accum_3d[pl.ds(tok, 1), :, :] + y_row * w
-                        )
-                        return _
-
-                    lax.fori_loop(n8 << 3, cur_rows, _acc_tail_hi, jnp.int32(0))
+                        lax.fori_loop(n8 << 3, cur_rows, _acc_tail_hi, jnp.int32(0))
 
                 return
 
