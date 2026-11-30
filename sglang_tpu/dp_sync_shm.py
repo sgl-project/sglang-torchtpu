@@ -183,4 +183,14 @@ class ShmExchangeRegistry:
                 group=group, width=local_row.numel(), dtype=local_row.dtype
             )
             self._exchanges[key] = exchange
+            # Engagement line, once per (group, width, dtype): from here every
+            # exchange_sync_rows call on this group goes through shared memory.
+            logger.info(
+                "[dp_sync_shm] site=dp_sync_shm used=True world=%d rank=%d "
+                "width=%d dtype=%s",
+                torch.distributed.get_world_size(group),
+                torch.distributed.get_rank(group),
+                local_row.numel(),
+                local_row.dtype,
+            )
         return exchange
