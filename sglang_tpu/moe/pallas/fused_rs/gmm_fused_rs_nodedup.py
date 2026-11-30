@@ -563,6 +563,8 @@ def kernel_main_fused_rs(
     pair_send_bucket: bool = False,  # sibling send: one bucket-sized DMA from GMM2
     pair_src_table: bool = False,  # run start rows from a metadata table
     pair_chunk: int = 0,  # owner runs as pair_chunk-row DMAs (see _send_chunked)
+    pair_parity: bool = False,  # tile rows owner-parity major; the ring gets one parity
+    staging_rows: int = 0,  # staging as a row ring of this many rows (see _ring_alloc)
     gather_in_gmm1: int = 0,  # first rows of tile g + 1's gather issued inside GMM1(g)
     gather_b: int = 0,  # the next rows of that gather, on gather_b_sem_ref
     gather_b_gmm2: bool = False,  # gather_b rows issued in GMM2(g) instead of GMM1(g)
@@ -1048,6 +1050,57 @@ def kernel_main_fused_rs(
         tpu_envs.SGLANG_TPU_FUSED_RS_GMM1_FP8_LHS.get() if qblock_small_m else 0
     )
 
+    # Staging access by key: the slot (g % staging_slots), or with staging_rows the tile
+    # index g, whose tile_m-row window of the row ring starts at its base row.
+    def _skey(g):
+        return g if staging_rows else g % staging_slots
+
+    def _win(ref, key):
+        return ref.at[0, pl.ds(gm_id_ref[_ring_meta + key % staging_slots], tile_m)]
+
+    def _sref(ref, key, *idx):
+        if not staging_rows:
+            return ref.at[(key, *idx)]
+        return _win(ref, key).at[idx] if idx else _win(ref, key)
+
+    def _sload(ref, key, *idx):
+        return _win(ref, key)[idx] if staging_rows else ref[(key, *idx)]
+
+    def _sstore(ref, key, val, *idx):
+        if staging_rows:
+            _win(ref, key)[idx] = val
+        else:
+            ref[(key, *idx)] = val
+
+    # row ring metadata after the per-slot counts: base row per slot, cursor, oldest live
+    # tile, rows per slot
+    _ring_meta = 1 + 2 * staging_slots
+
+    def _ring_alloc(g, rows):
+        """Place tile g's rows after the previous tile's (back to row 0 when a tile_m
+        window would not fit); first drain the oldest tiles whose rows or slot it reuses."""
+        cursor_i, oldest_i = _ring_meta + staging_slots, _ring_meta + staging_slots + 1
+        rows_i = _ring_meta + staging_slots + 2
+        cur = gm_id_ref[cursor_i]
+        base = jnp.where(cur + tile_m > staging_rows, 0, cur)
+
+        def busy(h):
+            hb = gm_id_ref[_ring_meta + h % staging_slots]
+            hr = gm_id_ref[rows_i + h % staging_slots]
+            overlap = jnp.logical_and(hb < base + rows, base < hb + hr)
+            return jnp.logical_and(
+                h < g, jnp.logical_or(overlap, h <= g - staging_slots)
+            )
+
+        def drain(h):
+            wait_staging_slot_writes(h % staging_slots)
+            return h + 1
+
+        gm_id_ref[oldest_i] = lax.while_loop(busy, drain, gm_id_ref[oldest_i])
+        gm_id_ref[_ring_meta + g % staging_slots] = base
+        gm_id_ref[rows_i + g % staging_slots] = rows
+        gm_id_ref[cursor_i] = base + rows
+
     # --- GMM compute helpers ---
     @jax.named_scope("compute_gmm1_tile")
     def compute_gmm1_tile(buf_id, n_id, k_id, gm_id, m_rows):
@@ -1154,7 +1207,13 @@ def kernel_main_fused_rs(
         w2_tile = w2_buf_ref.at[buf_id]
         w2_sc = w2_scale_buf_ref.at[buf_id] if has_scale else None
         gmm2_dst = (
-            scatter_staging_3x_ref.at[gm_id % staging_slots, pl.ds(0, m_rows), :, :]
+            _sref(
+                scatter_staging_3x_ref,
+                _skey(gm_id),
+                pl.ds(0, m_rows),
+                slice(None),
+                slice(None),
+            )
             if _direct_stage
             else tiled_out_2x_ref.at[
                 sem_id, pl.ds(0, m_rows), pl.ds(n_id * tile_n2, tile_n2)
@@ -1186,20 +1245,48 @@ def kernel_main_fused_rs(
         if pair_send_bucket and n_id == 0 and k_id == 0 and not _no_ring:
             # after the staging stores in program order; the credit was waited before GMM2
             stg = gm_id % staging_slots
+            skey = gm_id if staging_rows else stg
             ring_slot = gm_id % pair_ring
-            pltpu.make_async_remote_copy(
-                src_ref=scatter_staging_3x_ref.at[stg, pl.ds(0, m_rows)],
-                dst_ref=pair_ring_ref.at[ring_slot, pl.ds(0, m_rows)],
-                send_sem=send_sems_ref.at[stg],
-                recv_sem=pair_recv_sem_ref.at[ring_slot],
-                device_id={ep_axis_name: sibling},
-                device_id_type=pltpu.DeviceIdType.MESH,
-            ).start()
+            if pair_parity:
+                # only the rows the sibling forwards: its parity's owners
+                seg0, seg_n = _parity_seg(gm_id, 1 - my_id % 2)
+                for b in pair_pieces:
+                    if b > m_rows:
+                        continue
+                    off = seg_n & ~(2 * b - 1)
+
+                    @pl.when((seg_n & b) != 0)
+                    def _(b=b, off=off):
+                        pltpu.make_async_remote_copy(
+                            src_ref=_sref(
+                                scatter_staging_3x_ref, skey, pl.ds(seg0 + off, b)
+                            ),
+                            dst_ref=pair_ring_ref.at[ring_slot, pl.ds(seg0 + off, b)],
+                            send_sem=send_sems_ref.at[stg],
+                            recv_sem=pair_recv_sem_ref.at[ring_slot],
+                            device_id={ep_axis_name: sibling},
+                            device_id_type=pltpu.DeviceIdType.MESH,
+                        ).start()
+            else:
+                pltpu.make_async_remote_copy(
+                    src_ref=_sref(scatter_staging_3x_ref, skey, pl.ds(0, m_rows)),
+                    dst_ref=pair_ring_ref.at[ring_slot, pl.ds(0, m_rows)],
+                    send_sem=send_sems_ref.at[stg],
+                    recv_sem=pair_recv_sem_ref.at[ring_slot],
+                    device_id={ep_axis_name: sibling},
+                    device_id_type=pltpu.DeviceIdType.MESH,
+                ).start()
 
     # Initialize per-slot DMA counts to 0.
     for _s in range(staging_slots):
         gm_id_ref[1 + _s] = jnp.int32(0)  # send counts
         gm_id_ref[1 + staging_slots + _s] = jnp.int32(0)  # local write counts
+    if staging_rows:
+        for _s in range(staging_slots):
+            gm_id_ref[_ring_meta + _s] = jnp.int32(0)
+            gm_id_ref[_ring_meta + staging_slots + 2 + _s] = jnp.int32(0)
+        gm_id_ref[_ring_meta + staging_slots] = jnp.int32(0)
+        gm_id_ref[_ring_meta + staging_slots + 1] = jnp.int32(0)
 
     # --- Bucketed tile_m (option 1): compute each gm-tile over the smallest
     # static row-bucket >= its real rows, capped at the tuned tile_m. Trims the
@@ -1370,14 +1457,14 @@ def kernel_main_fused_rs(
 
     def _q8_rows16(stg, ring_slot, r):
         rows = pl.ds(r, _Q8_ROWS)
-        x = scatter_staging_3x_ref[stg, rows] + pair_ring_ref[ring_slot, rows]
+        x = _sload(scatter_staging_3x_ref, stg, rows) + pair_ring_ref[ring_slot, rows]
         amax = jnp.max(jnp.max(jnp.abs(x), axis=1), axis=1, keepdims=True)
         return x, amax.astype(jnp.float32)
 
     def _q8_rows8(stg, ring_slot, r):
         """8 rows; row maxima by a sublane tree (row i ends in sublane i), one lane reduce."""
         x = (
-            scatter_staging_3x_ref[stg, pl.ds(r, 8)]
+            _sload(scatter_staging_3x_ref, stg, pl.ds(r, 8))
             + pair_ring_ref[ring_slot, pl.ds(r, 8)]
         )
         a = jnp.abs(x)
@@ -1404,10 +1491,16 @@ def kernel_main_fused_rs(
         n = x.shape[0]
         rows = pl.ds(r, n)
         inv = jnp.where(amax == 0, 0.0, _Q8_TARGET / amax).astype(x.dtype)
-        pair_q8_ref[stg, rows] = (x * inv[:, :, None]).astype(pair_q8_ref.dtype)
+        _sstore(pair_q8_ref, stg, (x * inv[:, :, None]).astype(pair_q8_ref.dtype), rows)
         inv = inv.astype(jnp.float32)
-        pair_qs_ref[stg, rows, :] = jnp.broadcast_to(
-            jnp.where(inv == 0, 0.0, 1.0 / inv), (n, pair_qs_ref.shape[-1])
+        _sstore(
+            pair_qs_ref,
+            stg,
+            jnp.broadcast_to(
+                jnp.where(inv == 0, 0.0, 1.0 / inv), (n, pair_qs_ref.shape[-1])
+            ),
+            rows,
+            slice(None),
         )
 
     def _tile_runs(g):
@@ -1431,6 +1524,17 @@ def kernel_main_fused_rs(
 
         return base, lens, row0, src_off
 
+    def _parity_seg(g, p):
+        """(first row, rows) of tile g's owners of parity p (even owners first)."""
+        base, lens, row0, _ = _tile_runs(g)
+        n0 = lens[0]
+        for d in range(2, ep_size, 2):
+            n0 = n0 + lens[d]
+        n1 = lens[1]
+        for d in range(3, ep_size, 2):
+            n1 = n1 + lens[d]
+        return row0 + jnp.where(p == 0, 0, n0), jnp.where(p == 0, n0, n1)
+
     def _q8_runs(g):
         """Tile g's cross-chip runs this core forwards: (owner, length, first row, last block)."""
         my_chip, num_chips, my_core = my_id // 2, ep_size // 2, my_id % 2
@@ -1444,7 +1548,7 @@ def kernel_main_fused_rs(
         return runs
 
     def _q8_step(g, runs, i):
-        stg, ring = g % staging_slots, g % pair_ring
+        stg, ring = _skey(g), g % pair_ring
         for _, _, _, r_run, last in runs:
             r = r_run + jnp.minimum(i, last) * q8_rows
             _q8_rows(stg, ring, jnp.minimum(r, tile_m - q8_rows))
@@ -1453,7 +1557,9 @@ def kernel_main_fused_rs(
         n_pieces = _pair_count_pieces(
             metadata_ref.gm_id_to_m_offset[g + 1] - metadata_ref.gm_id_to_m_offset[g]
         )
-        if pair_send_bucket:  # one DMA per tile
+        if pair_parity:  # the sibling sent this core's parity rows
+            n_pieces = _pair_count_pieces(_parity_seg(g, my_id % 2)[1])
+        elif pair_send_bucket:  # one DMA per tile
             n_pieces = jnp.minimum(n_pieces, 1)
 
         @pl.when(jnp.logical_and(n_pieces > 0, not _no_ring))
@@ -1570,7 +1676,7 @@ def kernel_main_fused_rs(
                     group_start_ref[base + d],
                     row0 + src_off(d),
                     block * rows_per_block + rank,
-                    [(scatter_staging_3x_ref.at[stg], out_buf_ref)],
+                    [(_sref(scatter_staging_3x_ref, _skey(g)), out_buf_ref)],
                     d,
                 )
                 continue
@@ -1611,8 +1717,8 @@ def kernel_main_fused_rs(
                     r_run,
                     q_dst,
                     [
-                        (pair_q8_ref.at[stg], out_q8_ref),
-                        (pair_qs_ref.at[stg], out_qs_ref),
+                        (_sref(pair_q8_ref, _skey(g)), out_q8_ref),
+                        (_sref(pair_qs_ref, _skey(g)), out_qs_ref),
                     ],
                     d,
                 )
@@ -2390,7 +2496,13 @@ def kernel_main_fused_rs(
                 _dispatch(_interlude)
 
             _seg_on("seg_mid")
-            if _direct_stage and defer_writes:
+            if staging_rows:
+                _bk = jnp.int32(tile_m)
+                if _USE_BUCKETS:
+                    for _i, _b in enumerate(M_BUCKETS):
+                        _bk = jnp.where(bucket_idx == _i, _b, _bk)
+                _ring_alloc(gm_id, _bk)
+            elif _direct_stage and defer_writes:
                 wait_staging_slot_writes(stg_id)
 
             if pair_send_bucket and not _no_ring:
@@ -2457,7 +2569,11 @@ def kernel_main_fused_rs(
                 # tile g's rows go to the sibling now; tile g-1 completes while they fly
                 if pair_send_bucket:
                     if not _no_ring:
-                        gm_id_ref[1 + stg_id] = gm_id_ref[1 + stg_id] + 1
+                        gm_id_ref[1 + stg_id] = gm_id_ref[1 + stg_id] + (
+                            _pair_count_pieces(_parity_seg(gm_id, 1 - my_id % 2)[1])
+                            if pair_parity
+                            else 1
+                        )
                 else:
                     _pair_send(gm_id, stg_id, _ml, num_valid)
 
@@ -2904,6 +3020,7 @@ def _pair_exchange_metadata(
     src_table: bool = False,
     sls: int = 16,
     chunk: int = 0,
+    parity: bool = False,
 ) -> tuple[jax.Array, int, int]:
     """Append per-(tile, owner) run lengths and ranks to the local-rows metadata.
 
@@ -2955,11 +3072,16 @@ def _pair_exchange_metadata(
         jnp.int32
     )
     if src_table:  # each run's first row in its tile: row0 + rows of the lower owners
-        start = (
-            (m_offset[:num_slots] % sls)[:, None]
-            + jnp.cumsum(run_len, axis=1)
-            - run_len
-        )
+        if parity:  # owners in order 0, 2, ..., 1, 3, ...
+            order = jnp.concatenate(
+                [jnp.arange(0, ep_size, 2), jnp.arange(1, ep_size, 2)]
+            )
+            lens_o = run_len[:, order]
+            start_o = jnp.cumsum(lens_o, axis=1) - lens_o
+            before = jnp.zeros_like(run_len).at[:, order].set(start_o)
+        else:
+            before = jnp.cumsum(run_len, axis=1) - run_len
+        start = (m_offset[:num_slots] % sls)[:, None] + before
         meta = jnp.concatenate([meta, start.reshape(-1).astype(jnp.int32)])
     return meta, base, stride
 
@@ -3155,6 +3277,9 @@ def gmm_v2_fused_rs(
             pltpu.get_tpu_info().vmem_capacity_bytes
             * tpu_envs.SGLANG_TPU_FUSED_RS_VMEM_LIMIT_FRAC.get()
         )
+    staging_rows = (
+        tpu_envs.SGLANG_TPU_FUSED_RS_STAGING_ROWS.get() if pair_exchange else 0
+    )
     _q8_bb = bool(q8_in_gmm1) and bool(
         tpu_envs.SGLANG_TPU_FUSED_RS_Q8_BUCKET_BLOCKS.get()
     )
@@ -3482,7 +3607,12 @@ def gmm_v2_fused_rs(
         ),
         # scatter_staging_3x_ref — 4D: first-dim selects the staging slot,
         # avoids dynamic offset that triggers Mosaic VMEM tiling alignment error.
-        pltpu.VMEM((staging_slots, tile_m, n2_cols, num_lanes), out_dtype),
+        pltpu.VMEM(
+            (1, staging_rows, n2_cols, num_lanes)
+            if staging_rows
+            else (staging_slots, tile_m, n2_cols, num_lanes),
+            out_dtype,
+        ),
         # partial_out1_ref
         pltpu.VMEM((size_lhs_sublane, tile_n1 * 2 if act_fn else tile_n1), jnp.float32),
         # partial_out2_ref
@@ -3499,7 +3629,15 @@ def gmm_v2_fused_rs(
         # zero_sem_ref
         pltpu.SemaphoreType.DMA((1,)),
         # gm_id_ref: [0]=gm_id, then per-slot send counts, then per-slot local counts
-        pltpu.SMEM((1 + 2 * staging_slots + (1 if _q8_bb else 0),), jnp.int32),
+        pltpu.SMEM(
+            (
+                1
+                + 2 * staging_slots
+                + (1 if _q8_bb else 0)
+                + (2 * staging_slots + 2 if staging_rows else 0),
+            ),
+            jnp.int32,
+        ),
         # w1_buf_ref
         pltpu.VMEM(
             (
@@ -3676,6 +3814,26 @@ def gmm_v2_fused_rs(
             "pair_fp8_rows needs pair exchange with the tiled, unpadded output"
         )
     pair_chunk = tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_CHUNK.get()
+    pair_parity = tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_PARITY_ORDER.get()
+    if staging_rows:
+        # three live tiles plus a skipped tail must fit: a tile's rows are reused only
+        # after its pair sends were issued (two tiles later)
+        if staging_rows < 5 * tile_m:
+            raise ValueError(f"STAGING_ROWS {staging_rows} < 5 x tile_m {tile_m}")
+        if (
+            not (pair_exchange and pair_fp8_rows and q8_in_gmm1 and pair_send_bucket)
+            or tpu_envs.SGLANG_TPU_FUSED_RS_Q8_BUCKET_BLOCKS.get()
+        ):
+            raise ValueError(
+                "STAGING_ROWS needs the e4m3 pair path with PAIR_SEND_BUCKET"
+            )
+    if pair_parity and not (
+        pair_exchange and q8_in_gmm1 and pair_send_bucket and pair_src_table
+    ):
+        # the routing already ordered rows by owner parity (fused_moe)
+        raise ValueError(
+            "SGLANG_TPU_FUSED_RS_PAIR_PARITY_ORDER needs PAIR_SEND_BUCKET and PAIR_SRC_TABLE"
+        )
     if pair_chunk and not (pair_exchange and q8_in_gmm1 and pair_mask_offsets):
         raise ValueError("SGLANG_TPU_FUSED_RS_PAIR_CHUNK needs PAIR_MASK_OFFSETS")
     if pair_exchange:
@@ -3694,6 +3852,7 @@ def gmm_v2_fused_rs(
             src_table=pair_src_table,
             sls=pltpu.get_tpu_info().get_sublane_tiling(out_dtype),
             chunk=pair_chunk,
+            parity=pair_parity,
         )
         out_buf_init = jax.ShapeDtypeStruct(
             (num_pair_blocks * chunk_size * (top_k // ep_size), n2_cols, num_lanes),
@@ -3783,6 +3942,10 @@ def gmm_v2_fused_rs(
         kernel_kwargs["pair_src_table"] = pair_src_table
         if pair_chunk:
             kernel_kwargs["pair_chunk"] = pair_chunk
+        if pair_parity:
+            kernel_kwargs["pair_parity"] = True
+        if staging_rows:
+            kernel_kwargs["staging_rows"] = staging_rows
     if gather_in_gmm1:
         if not expert_tp:
             raise ValueError("gather_in_gmm1 needs expert TP")
@@ -3900,11 +4063,12 @@ def gmm_v2_fused_rs(
         if self_ablate:
             scratch_shapes = scratch_shapes + [pltpu.SMEM((1,), jnp.int32)]
         if pair_fp8_rows:
+            q8_rows_shape = (
+                (1, staging_rows) if staging_rows else (staging_slots, tile_m)
+            )
             scratch_shapes = scratch_shapes + [
-                pltpu.VMEM(
-                    (staging_slots, tile_m, n2_cols, num_lanes), jnp.float8_e4m3fn
-                ),
-                pltpu.VMEM((staging_slots, tile_m, num_lanes), jnp.float32),
+                pltpu.VMEM((*q8_rows_shape, n2_cols, num_lanes), jnp.float8_e4m3fn),
+                pltpu.VMEM((*q8_rows_shape, num_lanes), jnp.float32),
             ]
 
         if gather_b:

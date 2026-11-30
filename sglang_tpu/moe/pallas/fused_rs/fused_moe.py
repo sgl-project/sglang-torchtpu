@@ -104,7 +104,9 @@ def _stable_argsort_ids(ids: jax.Array, num_ids: int) -> jax.Array:
     return jnp.sort(key) & ((1 << bits) - 1)
 
 
-def _compute_rs_routing(topk_indices, *, num_experts, topk, group_sizes=None):
+def _compute_rs_routing(
+    topk_indices, *, num_experts, topk, group_sizes=None, parity_chunk=0
+):
     """Inline routing for the RS path.
 
     Computes:
@@ -126,7 +128,15 @@ def _compute_rs_routing(topk_indices, *, num_experts, topk, group_sizes=None):
     integers for scalar prefetch refs (``tpu.memref_slice`` constraint).
     """
     topk_indices_flat = topk_indices.flatten()
-    topk_argsort_indices = _stable_argsort_ids(topk_indices_flat, num_experts)
+    if parity_chunk:
+        # within an expert: the rows of even owners, then odd owners, each token-sorted
+        token = jnp.arange(topk_indices_flat.shape[0], dtype=jnp.int32) // topk
+        parity = (token // parity_chunk) % 2
+        topk_argsort_indices = _stable_argsort_ids(
+            topk_indices_flat.astype(jnp.int32) * 2 + parity, 2 * num_experts
+        )
+    else:
+        topk_argsort_indices = _stable_argsort_ids(topk_indices_flat, num_experts)
     if group_sizes is None:
         expert_ids = jnp.arange(num_experts, dtype=jnp.int32)
         group_sizes = jnp.sum(
@@ -146,6 +156,7 @@ def _compute_expert_tp_routing(
     topk: int,
     ep_size: int,
     group_sizes: jax.Array | None = None,
+    parity_order: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Expert-TP routing over virtual experts ``shard * E + expert``.
 
@@ -156,7 +167,11 @@ def _compute_expert_tp_routing(
     rows over ``ep_size`` times as many experts.
     """
     lhs_real, group_sizes_real, _, slot_real = _compute_rs_routing(
-        topk_indices, num_experts=num_experts, topk=topk, group_sizes=group_sizes
+        topk_indices,
+        num_experts=num_experts,
+        topk=topk,
+        group_sizes=group_sizes,
+        parity_chunk=topk_indices.shape[0] // ep_size if parity_order else 0,
     )
     real_order = lhs_real * topk + slot_real  # flat (token, slot), expert-sorted
     shards = jnp.arange(ep_size, dtype=jnp.int32)
@@ -422,6 +437,7 @@ def moe_gmm_local_rs_nodedup(
                 # the caller's per-expert counts of topk_indices (sequence-parallel callers
                 # count their own rows and all-gather the counts)
                 group_sizes=group_sizes,
+                parity_order=tpu_envs.SGLANG_TPU_FUSED_RS_PAIR_PARITY_ORDER.get(),
             )
         )
     else:
