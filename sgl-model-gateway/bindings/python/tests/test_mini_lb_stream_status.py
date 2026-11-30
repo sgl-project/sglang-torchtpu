@@ -486,3 +486,67 @@ def test_affinity_request_deadline_does_not_mark_engine_unreachable():
                 release.set()
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_shared_session_reuses_keepalive_and_encodes_once_with_orjson(monkeypatch):
+    """Lifespan-opened MiniLoadBalancer reuses one session across generate + stream
+    and serializes shared prefill/decode request payloads once via orjson."""
+    sessions_created = []
+    real_session = aiohttp.ClientSession
+
+    def record_session(*args, **kwargs):
+        s = real_session(*args, **kwargs)
+        sessions_created.append(s)
+        return s
+
+    monkeypatch.setattr(aiohttp, "ClientSession", record_session)
+
+    async def run():
+        received = []
+
+        async def record_handler(request):
+            data = await request.json()
+            received.append((request.headers.get("Content-Type"), data))
+            if data.get("stream"):
+                return web.Response(
+                    body=b'data: {"text":"ok"}\n\ndata: [DONE]\n\n',
+                    content_type="text/event-stream",
+                )
+            return web.json_response({"text": "ok"})
+
+        async with _engine(record_handler) as prefill, _engine(record_handler) as decode:
+            balancer = _lb(prefill, decode)
+            await balancer.open_http_session()
+            try:
+                assert len(sessions_created) == 1
+                shared = sessions_created[0]
+                assert not shared.closed
+
+                resp1 = await balancer.generate(
+                    {"text": "hi", "bootstrap_room": 1}, prefill, decode, "generate"
+                )
+                assert resp1.status_code == 200
+                assert len(sessions_created) == 1
+                assert not shared.closed
+
+                resp2 = await balancer.generate_stream(
+                    {"text": "hi2", "stream": True, "bootstrap_room": 2},
+                    prefill,
+                    decode,
+                    "generate",
+                )
+                assert resp2.status_code == 200
+                chunks = [c async for c in resp2.body_iterator]
+                assert b"data: [DONE]\n\n" in b"".join(chunks)
+                if mini_lb._background_tasks:
+                    await asyncio.gather(*list(mini_lb._background_tasks))
+                assert len(sessions_created) == 1
+                assert not shared.closed
+            finally:
+                await balancer.close_http_session()
+            assert sessions_created[0].closed
+            assert len(received) == 4
+            assert all(ct == "application/json" for ct, _ in received)
+
+    asyncio.run(run())

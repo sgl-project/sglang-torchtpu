@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import functools
 import ipaddress
+import json
 import logging
 import math
 import random
@@ -66,6 +67,26 @@ def _spawn_background(coro) -> asyncio.Task:
 async def _read_to_eof(response) -> None:
     async for _ in response.content.iter_chunked(AIOHTTP_STREAM_READ_CHUNK_SIZE):
         pass
+
+
+_JSON_HEADERS = {"Content-Type": "application/json"}
+
+
+def _encode_json_body(payload: object) -> bytes:
+    """Serialize request payload once using fast orjson, falling back to stdlib json."""
+    try:
+        return orjson.dumps(payload)
+    except TypeError:
+        return json.dumps(payload).encode("utf-8")
+
+
+async def _drain_and_release_response(response, timeout_secs: float) -> None:
+    try:
+        await asyncio.wait_for(_read_to_eof(response), timeout=timeout_secs)
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        response.close()
+    else:
+        response.release()
 
 
 def _stream_error_event(message: str) -> bytes:
@@ -180,6 +201,24 @@ class MiniLoadBalancer:
             else None
         )
         self.health_poll_interval_secs = _health_poll_interval_secs(router_args)
+        self._shared_session: Optional[aiohttp.ClientSession] = None
+
+    async def open_http_session(self) -> None:
+        if self._shared_session is None or self._shared_session.closed:
+            self._shared_session = aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(limit=0, keepalive_timeout=60.0),
+            )
+
+    async def close_http_session(self) -> None:
+        if self._shared_session is not None and not self._shared_session.closed:
+            await self._shared_session.close()
+        self._shared_session = None
+
+    def _acquire_http_session(self) -> Tuple[aiohttp.ClientSession, bool]:
+        """Return `(session, owns_session)`; lifespan shares a keep-alive pool."""
+        if self._shared_session is not None and not self._shared_session.closed:
+            return self._shared_session, False
+        return aiohttp.ClientSession(timeout=self._client_timeout()), True
 
     @functools.cached_property
     def _health(self) -> _BackendHealth:
@@ -533,19 +572,33 @@ class MiniLoadBalancer:
             prefill_req = modified_request
             decode_req = modified_request
 
-        async with aiohttp.ClientSession(timeout=self._client_timeout()) as session:
+        prefill_body = _encode_json_body(prefill_req)
+        decode_body = (
+            prefill_body if decode_req is prefill_req else _encode_json_body(decode_req)
+        )
+        session, owns_session = self._acquire_http_session()
+        post_kwargs = {} if owns_session else {"timeout": self._client_timeout()}
+        prefill_response = None
+        decode_response = None
+        drained_prefill = False
+        completed_clean = False
+        try:
             tasks = [
                 self._engine_request(
                     prefill_server,
                     session.post,
                     f"{prefill_server}/{endpoint}",
-                    json=prefill_req,
+                    data=prefill_body,
+                    headers=_JSON_HEADERS,
+                    **post_kwargs,
                 ),
                 self._engine_request(
                     decode_server,
                     session.post,
                     f"{decode_server}/{endpoint}",
-                    json=decode_req,
+                    data=decode_body,
+                    headers=_JSON_HEADERS,
+                    **post_kwargs,
                 ),
             ]
 
@@ -571,7 +624,16 @@ class MiniLoadBalancer:
                 ret_json = await self._engine_request(
                     decode_server, decode_response.json
                 )
+                if not owns_session and prefill_response is not None:
+                    drained_prefill = True
+                    _spawn_background(
+                        _drain_and_release_response(
+                            prefill_response,
+                            min(PREFILL_DRAIN_TIMEOUT_SECS, self.timeout),
+                        )
+                    )
 
+            completed_clean = True
             # Only a successful decode response carries meta_info.dp_rank; an
             # upstream rejection must keep its own status rather than being
             # reported as a DP rank mismatch.
@@ -589,6 +651,19 @@ class MiniLoadBalancer:
                 content=ret_json,
                 status_code=decode_response.status,
             )
+        finally:
+            if prefill_response is not None and not drained_prefill:
+                if completed_clean:
+                    prefill_response.release()
+                else:
+                    prefill_response.close()
+            if decode_response is not None:
+                if completed_clean:
+                    decode_response.release()
+                else:
+                    decode_response.close()
+            if owns_session:
+                await session.close()
 
     async def generate_stream(
         self, modified_request, prefill_server, decode_server, endpoint="generate"
@@ -599,13 +674,19 @@ class MiniLoadBalancer:
 
         assert endpoint[0] != "/", f"Endpoint should not start with '/': {endpoint}"
 
-        session = aiohttp.ClientSession(timeout=self._client_timeout())
+        body = _encode_json_body(modified_request)
+        session, owns_session = self._acquire_http_session()
+        post_kwargs = {} if owns_session else {"timeout": self._client_timeout()}
         responses = []
 
-        async def close_upstreams():
+        async def close_upstreams(*, release_clean: bool = False):
             for response in responses:
-                response.close()
-            await session.close()
+                if release_clean:
+                    response.release()
+                else:
+                    response.close()
+            if owns_session:
+                await session.close()
 
         async def drain_prefill_then_close():
             # The decode has answered in full, but the prefill may not have
@@ -614,18 +695,20 @@ class MiniLoadBalancer:
             # like a client disconnect to it: it aborts the request and counts
             # it as aborted, or as a failed transfer. Read its stream to the end
             # first, bounded so a stuck prefill cannot hold the session forever.
+            prefill_drained = False
             try:
                 await asyncio.wait_for(
                     _read_to_eof(prefill_response),
                     timeout=min(PREFILL_DRAIN_TIMEOUT_SECS, self.timeout),
                 )
+                prefill_drained = True
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 logger.debug(
                     f"[MiniLB] prefill {prefill_server} did not finish after a "
                     f"completed stream: {type(e).__name__}: {e}"
                 )
             finally:
-                await close_upstreams()
+                await close_upstreams(release_clean=prefill_drained and not owns_session)
 
         async def stream_results():
             completed = False
@@ -698,13 +781,17 @@ class MiniLoadBalancer:
                     prefill_server,
                     session.post,
                     f"{prefill_server}/{endpoint}",
-                    json=modified_request,
+                    data=body,
+                    headers=_JSON_HEADERS,
+                    **post_kwargs,
                 ),
                 self._engine_request(
                     decode_server,
                     session.post,
                     f"{decode_server}/{endpoint}",
-                    json=modified_request,
+                    data=body,
+                    headers=_JSON_HEADERS,
+                    **post_kwargs,
                 ),
             )
             responses.extend((prefill_response, decode_response))
@@ -728,6 +815,8 @@ class MiniLoadBalancer:
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app: FastAPI):
+    if lb is not None:
+        await lb.open_http_session()
     pollers = (
         [lb.start_load_polling(), lb.start_health_polling()] if lb is not None else []
     )
@@ -740,6 +829,8 @@ async def _lifespan(_app: FastAPI):
         for poller in pollers:
             with contextlib.suppress(asyncio.CancelledError):
                 await poller
+        if lb is not None:
+            await lb.close_http_session()
 
 
 app = FastAPI(lifespan=_lifespan)
