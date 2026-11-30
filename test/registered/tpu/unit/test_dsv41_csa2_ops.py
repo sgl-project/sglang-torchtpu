@@ -103,7 +103,9 @@ _LONG_PREFILL = ((0, 700, 0), (500, 420, 300), (1200, 30, 0), (60, 0, 0))
 # boundary guard. The second batch has an empty request and two padding rows.
 _VERIFY = ((128, 6, 0), (192, 6, 0), (256, 6, 0), (320, 6, 0))
 _RAGGED_VERIFY = ((128, 7, 0), (192, 0, 0), (256, 9, 0), (320, 6, 0))
+_REPLAY_TAIL = ((900, 111, 0),)
 _PADDED_TOKENS = {
+    _REPLAY_TAIL: 128,
     _PREFILL: 144,
     _DECODE: 8,
     _LONG_PREFILL: 1168,
@@ -366,6 +368,56 @@ def test_attention_matches_dense_reference(tpu_ops, phase, ratio):
     inputs = _inputs(case)
     out, swa_records = _step(case, inputs)
     _check(case, inputs, out, swa_records)
+
+
+@requires_tpu
+def test_compact_tail_reuses_main_with_extend_tiling(tpu_ops):
+    case = _Case(_REPLAY_TAIL, ratio=1)
+    inputs = _inputs(case)
+    meta, _, records = ops.swa_metadata(
+        inputs["swa_table"], inputs["starts"], inputs["positions"], inputs["minimum"]
+    )
+    swa = ops.publish_swa(inputs["swa_pages"], records, inputs["new_kv"])
+    words, scales = ops.publish_main(
+        inputs["words"],
+        inputs["scales"],
+        inputs["publish_records"],
+        inputs["publish_latents"],
+    )
+    main = (words, scales, inputs["selected"], inputs["main_pages"], case.page_records)
+    common = (
+        inputs["starts"],
+        inputs["positions"],
+        inputs["sink"],
+        inputs["cos_sin"],
+        1,
+        SCALE,
+    )
+
+    @functools.partial(torch.compile, backend="tpu", fullgraph=True, dynamic=False)
+    def pair(q, swa, meta, main, common):
+        first, gathered = ops.attention(
+            q,
+            swa,
+            meta,
+            None,
+            *common,
+            main=main,
+            keep_gathered=True,
+            extend_tiling=True,
+        )
+        second = ops.attention_gathered(
+            -q, gathered, swa, meta, *common, extend_tiling=True
+        )
+        return first, second
+
+    for q, actual in zip(
+        (inputs["q"], -inputs["q"]), pair(inputs["q"], swa, meta, main, common)
+    ):
+        expected = ops.attention(
+            q, swa, meta, None, *common, main=main, extend_tiling=True
+        )
+        torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0.02, atol=0.02)
 
 
 @requires_tpu

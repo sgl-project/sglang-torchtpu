@@ -18,7 +18,12 @@ from sglang_tpu.models.deepseek_v41.attention_backend import (
     main_gather_groups,
 )
 
-register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(
+    est_time=10,
+    suite="stage-a-test-tpu-unit",
+    chips=1,
+    labels=["singlehost", "deepseek-v4.1-flash", "accuracy"],
+)
 
 # DeepSeek-V4.1-Flash text config: 40 layers + 3 MTP (ratio 0).
 V41_RATIOS = [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0]
@@ -49,14 +54,17 @@ class _RecordingOps:
     ("kv", layer id) and every reuse records the gather it attended."""
 
     def __init__(self):
+        self.tiling = []
         self.gathers = []  # (layer id, keep_gathered)
         self.reads = {}  # layer id -> gather it attended
 
-    def attention(self, q, *_, main, keep_gathered):
+    def attention(self, q, *_, main, keep_gathered, extend_tiling):
+        self.tiling.append(extend_tiling)
         self.gathers.append((q, keep_gathered))
         return (q, ("kv", q)) if keep_gathered else q
 
-    def attention_gathered(self, q, gathered, **_):
+    def attention_gathered(self, q, gathered, *, extend_tiling, **_):
+        self.tiling.append(extend_tiling)
         self.reads[q] = gathered
         return q
 
@@ -125,6 +133,41 @@ class TestMainGatherGroups(CustomTestCase):
                 if layer_id != first
             },
         )
+        self.assertEqual(metadata.gathered_main, {})
+
+        # Layer 20 produced full-layout KV. A compact tail starts at 21,
+        # then selects fresh records at 24 before sharing them through 27.
+        self.assertFalse(any(ops.tiling))
+        metadata.positions = SimpleNamespace(shape=(128,))
+        backend._decoder_tail = metadata
+        backend.tail_gather_groups = main_gather_groups(
+            compress_ratios=V41_RATIOS,
+            index_source_layer_ids=V41_INDEX_SOURCES,
+            source_layer_of=lambda _: 20,
+            layer_ids=range(21, 40),
+        )
+        backend.csa2_ops = ops = _RecordingOps()
+        groups = [(21, 23), (24, 27), (28, 31), (32, 35), (36, 39)]
+        for first, last in groups:
+            for layer_id in range(first, last + 1):
+                attend(layer_id, 1)
+            self.assertEqual(metadata.gathered_main, {})
+        self.assertEqual(ops.gathers, [(first, True) for first, _ in groups])
+        self.assertEqual(
+            ops.reads,
+            {
+                i: ("kv", first)
+                for first, last in groups
+                for i in range(first + 1, last + 1)
+            },
+        )
+        self.assertEqual(ops.tiling, [True] * 19)
+        metadata.positions = SimpleNamespace(shape=(1024,))
+        backend.csa2_ops = ops = _RecordingOps()
+        for layer_id in range(24, 28):
+            attend(layer_id, 1)
+        self.assertEqual(ops.gathers, [(i, False) for i in range(24, 28)])
+        self.assertEqual(ops.tiling, [True] * 4)
         self.assertEqual(metadata.gathered_main, {})
 
 
