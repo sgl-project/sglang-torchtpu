@@ -641,6 +641,12 @@ class KernelConfig:
     # product (rows past the expert's are masked as before). Each row's
     # products and sums are the same.
     prefill_moe_compact_code: bool = False
+    # The fused prefill MoE's reduce-scatter on half rings: per cycle family,
+    # one direction brings each owner the running sum of the 16 ranks behind
+    # it and the other that of the 15 ahead, 17 ring steps instead of 32; the
+    # owner adds its own partial, then the two sums. FP32 sums in another
+    # order than the full ring's.
+    prefill_moe_half_ring: bool = False
     # Both prefill MoE rings: BF16 halves transfer bytes, rounding every hop.
     moe_reduce_dtype: str = "float32"
     # The prefill embedding's reduce-scatter on the TP32 ring in BF16 instead
