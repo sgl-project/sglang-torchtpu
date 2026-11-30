@@ -5014,6 +5014,8 @@ class SchedulerDisaggregationDecodeMixin:
                 self._record_scheduler_state_for_paused_engine()
                 continue
             prealloc_deferred = self.process_decode_queue(defer_prealloc=defer_prealloc)
+            transfer_deferred = bool(getattr(self, "_transfer_deferred", False))
+            self._transfer_deferred = False
 
             # overlap + spec + grammar is unsupported (would desync DP ranks).
             process_last_batch_early = self.should_process_last_batch_early(
@@ -5042,18 +5044,26 @@ class SchedulerDisaggregationDecodeMixin:
                 batch_result = self.run_batch(batch)
                 # Allocation may read page indices back to the host. Submit it
                 # before the scheduler's WAR wait, after launching this forward.
+                if transfer_deferred and self.kv_free_fence is None:
+                    self._move_transferred_requests()
                 if prealloc_deferred and self.kv_free_fence is None:
                     self._preallocate_new_requests()
                 self._apply_war_barrier()
                 self.result_queue.append((batch.copy(), batch_result))
                 if self.kv_free_fence is not None:
                     self.kv_free_fence.on_forward_launched(batch_result)
-                # With KVFreeFence, run deferred prealloc after on_forward_launched
-                # so the launched forward is recorded in _in_flight before any
-                # prealloc allocation/eviction runs in the overlap shadow.
+                # With KVFreeFence, run deferred transfer completion and prealloc
+                # after on_forward_launched so the launched forward is recorded in
+                # _in_flight before any transfer-failure release or prealloc eviction
+                # runs in the overlap shadow. Running transfer completion first
+                # frees metadata slots for prealloc on the same step.
+                if transfer_deferred and self.kv_free_fence is not None:
+                    self._move_transferred_requests()
                 if prealloc_deferred and self.kv_free_fence is not None:
                     self._preallocate_new_requests()
             else:
+                if transfer_deferred:
+                    self._move_transferred_requests()
                 if prealloc_deferred:
                     self._preallocate_new_requests()
                 batch_result = None
@@ -5348,6 +5358,8 @@ class SchedulerDisaggregationDecodeMixin:
         batch_size = min(self.req_to_token_pool.size, self.max_running_requests)
 
         num_not_used_batch = batch_size - curr_batch_size
+        if num_not_used_batch <= 0 and not host_restore:
+            return None
 
         # pop req from waiting queue
         can_run_list: List[Req] = []
@@ -5477,8 +5489,50 @@ class SchedulerDisaggregationDecodeMixin:
         )
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
+    def _move_transferred_requests(self: Scheduler) -> None:
+        transferred_reqs = self.disagg_decode_transfer_queue.move_transferred(
+            self.waiting_queue
+        )
+        if self.enable_hisparse:
+            for req in transferred_reqs:
+                # Direct-to-host: KV data already in host pool, skip staging
+                self.hisparse_coordinator.admit_request_direct(req)
+
+    def _should_defer_decode_transfer(self: Scheduler) -> bool:
+        """Return whether moving completed KV transfers can wait until after run_batch.
+
+        When the running batch has no free slots (or waiting_queue already covers
+        every free slot), move_transferred() cannot admit a request into this step's
+        batch, so running Raiden drain + dpoll collective + metadata commit inside
+        the post-launch TPU shadow avoids stalling the next decode step launch.
+        """
+        if (
+            not self.disagg_decode_transfer_queue.queue
+            or self.enable_hisparse
+            or self.enable_priority_scheduling
+            or get_disagg().disaggregation_decode_host_receive_threshold != 1
+            or self.should_process_last_batch_early(getattr(self, "last_batch", None))
+            or self.grammar_manager.has_waiting_grammars()
+        ):
+            return False
+        batch_cap = min(self.req_to_token_pool.size, self.max_running_requests)
+        rb = self.running_batch
+        if rb.is_empty():
+            free_slots = batch_cap
+        else:
+            if getattr(rb, "beam_tail", None) is not None or any(
+                getattr(getattr(r, "sampling_params", None), "n", 1) > 1
+                for r in rb.reqs
+            ):
+                return False
+            curr_alive = sum(1 for r in rb.reqs if not r.finished())
+            free_slots = batch_cap - curr_alive
+        return free_slots <= 0 or len(self.waiting_queue) >= free_slots
+
+    @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def process_decode_queue(self: Scheduler, defer_prealloc: bool = False) -> bool:
         """Return whether the overlap loop must preallocate after its launch."""
+        self._transfer_deferred = False
         if self.enable_decode_hicache:
             self.tree_cache.check_hicache_events()
         elif (
@@ -5541,14 +5595,16 @@ class SchedulerDisaggregationDecodeMixin:
                     prealloc_deferred = True
                 else:
                     self._preallocate_new_requests()
-            # The requests whose KV has arrived.
-            transferred_reqs = self.disagg_decode_transfer_queue.move_transferred(
-                self.waiting_queue
-            )
-            if self.enable_hisparse:
-                for req in transferred_reqs:
-                    # Direct-to-host: KV data already in host pool, skip staging
-                    self.hisparse_coordinator.admit_request_direct(req)
+            if defer_prealloc and self._should_defer_decode_transfer():
+                self._transfer_deferred = True
+            else:
+                # The requests whose KV has arrived (fallback supports unbound
+                # mixin calls on SimpleNamespace test stubs).
+                move_fn = getattr(self, "_move_transferred_requests", None)
+                if move_fn is not None:
+                    move_fn()
+                else:
+                    SchedulerDisaggregationDecodeMixin._move_transferred_requests(self)
             if (
                 admit_new_reqs
                 and get_disagg().disaggregation_decode_host_receive_threshold < 1

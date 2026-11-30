@@ -4951,8 +4951,8 @@ class TestTpu1P1DWave42HostOpt(unittest.TestCase):
             delay_sample_func=None,
         )
 
-        # Wait 16 iterations before ready=True, then run_batch returns None & exit.
-        ready_seq = [False] * 16 + [True]
+        # Wait 17 iterations before ready=True, then run_batch returns None & exit.
+        ready_seq = [False] * 17 + [True]
         sched.is_disagg_prefill_batch_result_ready = MagicMock(side_effect=ready_seq)
 
         def _process_batch_result(b, r):
@@ -5004,20 +5004,22 @@ class TestTpu1P1DWave42HostOpt(unittest.TestCase):
         ):
             sched.event_loop_overlap_disagg_prefill()
 
-        # Pass 1 + Pass 2 (not waiting): 2 calls. During 16 wait iters (wait_poll_iter=1..16):
-        # Phase 1 (<8): (iter & 3) == 1 -> iter 1, 5; Phase 2 (>=8): (iter & 7) == 1 -> iter 9.
-        self.assertEqual(sched.ingest_requests.call_count, 2 + 3)
-        # Phase 1 (<8): (iter & 7) == 1 -> iter 1; Phase 2 (>=8): (iter & 15) == 1 -> none in 8..16.
+        # Pass 1 + Pass 2 (not waiting): 2 calls. During 17 wait iters (wait_poll_iter=0..16,
+        # top-of-loop wait_poll_iter=1..17):
+        # Phase 1 (<8): (iter & 3) == 1 -> iter 1, 5; Phase 2 (>=8): (iter & 7) == 1 -> iter 9, 17.
+        self.assertEqual(sched.ingest_requests.call_count, 2 + 4)
+        # Phase 1 (<8): (iter & 7) == 1 -> iter 1; Phase 2 (>=8): (iter & 15) == 1 -> iter 17.
         self.assertEqual(
-            sched.disagg_prefill_bootstrap_queue.move_bootstrapped.call_count, 2 + 1
+            sched.disagg_prefill_bootstrap_queue.move_bootstrapped.call_count, 2 + 2
         )
         # Outer post-forward runs on pass 1 + pass 2 completion = 2;
-        # during 16 wait iters (wait_poll_iter=0..15): iter 0 only (next is iter 16).
+        # during 17 wait iters (wait_poll_iter=0..16): iter 0 is skipped (already
+        # polled at end of previous pass), and iter 16 ((16 & 15) == 0) polls once.
         self.assertEqual(sched.process_disagg_prefill_transfer_queue.call_count, 2 + 1)
-        self.assertEqual(mock_sleep.call_count, 16)
+        self.assertEqual(mock_sleep.call_count, 17)
         sleep_args = [c.args[0] for c in mock_sleep.call_args_list]
         self.assertEqual(sleep_args[:8], [prefill_mod.PREFILL_TPU_WAIT_POLL_FAST_S] * 8)
-        self.assertEqual(sleep_args[8:], [prefill_mod.PREFILL_TPU_WAIT_POLL_LONG_S] * 8)
+        self.assertEqual(sleep_args[8:], [prefill_mod.PREFILL_TPU_WAIT_POLL_LONG_S] * 9)
 
     def test_checkpoint_into_tree_skips_prompt_key_on_multi_component_cache(self):
         import sglang.srt.mem_cache.unified_radix_cache as urc_mod
@@ -5140,6 +5142,356 @@ class TestTpu1P1DWave43HostOpt(unittest.TestCase):
                 self.assertEqual(sched._sched_loop_seq, 0)
                 sched.increment_scheduler_iterations()
                 self.assertEqual(sched._sched_loop_seq, 1)
+
+
+class TestTpu1P1DWave44HostOpt(CustomTestCase):
+    def _make_transfer_defer_sched(
+        self,
+        *,
+        max_running_requests=4,
+        pool_size=8,
+        running_reqs=(),
+        waiting_queue=(),
+        transfer_queue=("tx-1",),
+        enable_hisparse=False,
+        enable_priority_scheduling=False,
+        host_threshold=1.0,
+        process_early=False,
+        waiting_grammars=False,
+    ):
+        rb = SimpleNamespace(
+            is_empty=lambda: len(running_reqs) == 0,
+            reqs=list(running_reqs),
+        )
+        sched = SimpleNamespace(
+            disagg_decode_transfer_queue=SimpleNamespace(queue=list(transfer_queue)),
+            enable_hisparse=enable_hisparse,
+            enable_priority_scheduling=enable_priority_scheduling,
+            last_batch=None,
+            should_process_last_batch_early=lambda lb: process_early,
+            grammar_manager=SimpleNamespace(
+                has_waiting_grammars=lambda: waiting_grammars
+            ),
+            req_to_token_pool=SimpleNamespace(size=pool_size),
+            max_running_requests=max_running_requests,
+            running_batch=rb,
+            waiting_queue=list(waiting_queue),
+        )
+        return sched, SimpleNamespace(
+            disaggregation_decode_host_receive_threshold=host_threshold
+        )
+
+    def test_should_defer_decode_transfer_gates_and_slot_math(self):
+        alive_req = lambda: SimpleNamespace(
+            finished=lambda: False,
+            sampling_params=SimpleNamespace(n=1),
+        )
+        finished_req = lambda: SimpleNamespace(
+            finished=lambda: True,
+            sampling_params=SimpleNamespace(n=1),
+        )
+
+        # Full running batch (4 alive, cap 4) -> defer even with empty waiting_queue.
+        sched, disagg = self._make_transfer_defer_sched(
+            max_running_requests=4,
+            running_reqs=[alive_req() for _ in range(4)],
+            waiting_queue=[],
+        )
+        with patch.object(decode_mod, "get_disagg", return_value=disagg):
+            self.assertTrue(
+                SchedulerDisaggregationDecodeMixin._should_defer_decode_transfer(sched)
+            )
+
+        # 2 alive + 2 finished -> 2 free slots; waiting_queue has 2 -> covered, defer!
+        sched, disagg = self._make_transfer_defer_sched(
+            max_running_requests=4,
+            running_reqs=[alive_req(), finished_req(), alive_req(), finished_req()],
+            waiting_queue=["w1", "w2"],
+        )
+        with patch.object(decode_mod, "get_disagg", return_value=disagg):
+            self.assertTrue(
+                SchedulerDisaggregationDecodeMixin._should_defer_decode_transfer(sched)
+            )
+
+        # 2 free slots, only 1 waiting -> must poll eagerly before run_batch!
+        sched, disagg = self._make_transfer_defer_sched(
+            max_running_requests=4,
+            running_reqs=[alive_req(), finished_req(), alive_req(), finished_req()],
+            waiting_queue=["w1"],
+        )
+        with patch.object(decode_mod, "get_disagg", return_value=disagg):
+            self.assertFalse(
+                SchedulerDisaggregationDecodeMixin._should_defer_decode_transfer(sched)
+            )
+
+        # Empty running_batch + empty waiting_queue -> cold-start TTFT stays eager.
+        sched, disagg = self._make_transfer_defer_sched(
+            max_running_requests=4, running_reqs=[], waiting_queue=[]
+        )
+        with patch.object(decode_mod, "get_disagg", return_value=disagg):
+            self.assertFalse(
+                SchedulerDisaggregationDecodeMixin._should_defer_decode_transfer(sched)
+            )
+
+        # Safety guards force eager poll even when full.
+        for kwargs in (
+            {"transfer_queue": ()},
+            {"enable_hisparse": True},
+            {"enable_priority_scheduling": True},
+            {"host_threshold": 0.5},
+            {"process_early": True},
+            {"waiting_grammars": True},
+        ):
+            sched, disagg = self._make_transfer_defer_sched(
+                max_running_requests=4,
+                running_reqs=[alive_req() for _ in range(4)],
+                **kwargs,
+            )
+            with patch.object(decode_mod, "get_disagg", return_value=disagg):
+                self.assertFalse(
+                    SchedulerDisaggregationDecodeMixin._should_defer_decode_transfer(
+                        sched
+                    ),
+                    msg=f"expected False for {kwargs}",
+                )
+
+    def test_event_loop_overlap_disagg_decode_defers_transfer_behind_launch(self):
+        events = []
+
+        class _FakeBatch:
+            def copy(self):
+                return self
+
+        fake_batch = _FakeBatch()
+        step = [0]
+        alive_req = SimpleNamespace(
+            finished=lambda: False,
+            sampling_params=SimpleNamespace(n=1),
+        )
+        full_reqs = [alive_req, alive_req]
+
+        def _inc():
+            step[0] += 1
+            if step[0] == 2:
+                sched.gracefully_exit = True
+
+        def _move_transferred(dst):
+            events.append("move_transferred")
+            return []
+
+        def _move_preallocated(dst):
+            events.append("move_preallocated")
+            return [], []
+
+        sched = SimpleNamespace(
+            scheduler_stage_metrics=None,
+            gracefully_exit=False,
+            pause_state=SimpleNamespace(paused=False),
+            kv_free_fence=SimpleNamespace(
+                on_batch_formed=lambda: events.append("on_batch_formed"),
+                on_forward_launched=lambda r: events.append("on_forward_launched"),
+            ),
+            use_overlap_streams=False,
+            enable_hisparse=False,
+            enable_priority_scheduling=False,
+            enable_decode_hicache=False,
+            tree_cache=SimpleNamespace(linker=None),
+            req_to_token_pool=SimpleNamespace(size=8, available_size=lambda: 0),
+            token_to_kv_pool_allocator=SimpleNamespace(available_size=lambda: 0),
+            max_running_requests=2,
+            waiting_queue=[],
+            grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
+            disagg_decode_prealloc_queue=SimpleNamespace(
+                queue=["pre-1"],
+                retracted_queue=[],
+                prefetch_prefill_dp_rank_queries=lambda: None,
+                publish_pending_destinations=lambda: None,
+                move_resumed=lambda dst: None,
+                move_preallocated=_move_preallocated,
+                can_preallocate_unheld=lambda *a, **k: False,
+            ),
+            disagg_decode_transfer_queue=SimpleNamespace(
+                queue=["tx-1"],
+                resolve_deferred_releases=lambda: None,
+                publish_pending_metadata=lambda: None,
+                move_transferred=_move_transferred,
+            ),
+            running_batch=SimpleNamespace(is_empty=lambda: False, reqs=full_reqs),
+            ngram_embedding_manager=SimpleNamespace(
+                prepare_for_forward=lambda b, chunked_req=None: b
+            ),
+            chunked_req=None,
+            increment_scheduler_iterations=_inc,
+            ingest_requests=lambda: None,
+            should_process_last_batch_early=lambda lb: False,
+            get_next_disagg_decode_batch_to_run=lambda running_batch: SimpleNamespace(
+                batch_to_run=fake_batch, running_batch=running_batch
+            ),
+            _flush_staging_scatters=lambda: None,
+            run_batch=lambda b: events.append("run_batch") or SimpleNamespace(),
+            _apply_war_barrier=lambda: None,
+            process_batch_result=lambda b, r: events.append("process_batch_result"),
+            launch_batch_sample_if_needed=lambda br, b: None,
+            invariant_checker=SimpleNamespace(run=lambda *a, **k: None),
+        )
+        sched.process_decode_queue = (
+            lambda defer_prealloc=False: SchedulerDisaggregationDecodeMixin.process_decode_queue(
+                sched, defer_prealloc=defer_prealloc
+            )
+        )
+        sched._should_defer_decode_transfer = (
+            lambda: SchedulerDisaggregationDecodeMixin._should_defer_decode_transfer(
+                sched
+            )
+        )
+        sched._move_transferred_requests = (
+            lambda: SchedulerDisaggregationDecodeMixin._move_transferred_requests(sched)
+        )
+        sched._preallocate_new_requests = (
+            lambda: SchedulerDisaggregationDecodeMixin._preallocate_new_requests(sched)
+        )
+
+        disagg = SimpleNamespace(
+            disaggregation_decode_enable_offload_kvcache=False,
+            disaggregation_decode_polling_interval=1,
+            disaggregation_decode_host_receive_threshold=1.0,
+        )
+        with (
+            patch.object(decode_mod, "_is_tpu", True),
+            patch.object(decode_mod, "get_disagg", return_value=disagg),
+        ):
+            SchedulerDisaggregationDecodeMixin.event_loop_overlap_disagg_decode(sched)
+
+        self.assertEqual(
+            events,
+            [
+                "on_batch_formed",
+                "run_batch",
+                "on_forward_launched",
+                "move_transferred",
+                "move_preallocated",
+                "on_batch_formed",
+                "run_batch",
+                "on_forward_launched",
+                "move_transferred",
+                "move_preallocated",
+                "process_batch_result",
+            ],
+        )
+
+        # When a batch slot opens (1 alive req < max 2), move_transferred runs eagerly BEFORE run_batch.
+        events.clear()
+        sched.gracefully_exit = False
+        sched.last_batch = None
+        sched.result_queue.clear()
+        sched.running_batch = SimpleNamespace(
+            is_empty=lambda: False, reqs=[alive_req]
+        )
+        step[0] = 1
+        with (
+            patch.object(decode_mod, "_is_tpu", True),
+            patch.object(decode_mod, "get_disagg", return_value=disagg),
+        ):
+            SchedulerDisaggregationDecodeMixin.event_loop_overlap_disagg_decode(sched)
+
+        self.assertEqual(
+            events,
+            [
+                "move_transferred",
+                "on_batch_formed",
+                "run_batch",
+                "on_forward_launched",
+                "move_preallocated",
+            ],
+        )
+
+    def test_get_new_prebuilt_batch_returns_none_early_when_batch_full(self):
+        sched = SimpleNamespace(
+            grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
+            waiting_queue=["queued-req"],
+            enable_priority_scheduling=False,
+            req_to_token_pool=SimpleNamespace(size=128),
+            max_running_requests=64,
+        )
+        rb = SimpleNamespace(batch_size=lambda: 64)
+        disagg = SimpleNamespace(disaggregation_decode_host_receive_threshold=1.0)
+        with (
+            patch.object(decode_mod, "get_disagg", return_value=disagg),
+            patch.object(decode_mod.ScheduleBatch, "init_new") as init_new,
+        ):
+            out = SchedulerDisaggregationDecodeMixin._get_new_prebuilt_batch(sched, rb)
+        self.assertIsNone(out)
+        init_new.assert_not_called()
+
+    def test_prefill_wait_loop_skips_duplicate_transfer_poll_at_iter_zero(self):
+        import sglang.srt.disaggregation.prefill as prefill_mod
+
+        transfer_polls = []
+        ready_checks = [0]
+
+        def _is_ready(res, buf):
+            ready_checks[0] += 1
+            # Wait through wait_poll_iter 0..16 (17 polls) before completing.
+            return ready_checks[0] >= 18
+
+        def _poll_tx():
+            transfer_polls.append(ready_checks[0])
+
+        sched = SimpleNamespace(
+            _is_continuous_input_polling_enabled=lambda: False,
+            _is_transfer_wait_polling_enabled=lambda: True,
+            _is_hicache_wait_polling_enabled=lambda: False,
+            dp_tp_group=SimpleNamespace(world_size=8),
+            disagg_prefill_transfer_queue=["tx-1"],
+            gracefully_exit=False,
+            increment_scheduler_iterations=lambda: None,
+            ingest_requests=lambda stop_at_pause=False: [],
+            pause_state=SimpleNamespace(paused=False, may_launch=lambda: True),
+            disagg_prefill_bootstrap_queue=SimpleNamespace(
+                move_bootstrapped=lambda dst: []
+            ),
+            waiting_queue=[],
+            get_next_disagg_prefill_batch_to_run=lambda **kw: SimpleNamespace(
+                batch_to_run=None, running_batch=None
+            ),
+            ngram_embedding_manager=SimpleNamespace(
+                prepare_for_forward=lambda b, chunked_req=None: b
+            ),
+            chunked_req=None,
+            is_disagg_prefill_batch_result_ready=_is_ready,
+            process_disagg_prefill_transfer_queue=_poll_tx,
+            _war_barrier_is_coarse=lambda: False,
+            _apply_war_barrier=lambda: None,
+            _yield_gil_if_needed=lambda **kw: None,
+            process_batch_result=lambda b, r: setattr(sched, "gracefully_exit", True),
+            on_idle=lambda: None,
+            launch_batch_sample_if_needed=lambda br, b: None,
+            invariant_checker=SimpleNamespace(run=lambda *a, **k: None),
+            running_batch=None,
+            last_batch=SimpleNamespace(),
+        )
+        orig_deque = prefill_mod.deque
+
+        def _seeded_deque():
+            q = orig_deque()
+            q.append((SimpleNamespace(copy=lambda: SimpleNamespace()), SimpleNamespace()))
+            return q
+
+        with (
+            patch.object(prefill_mod, "_is_tpu", True),
+            patch.object(
+                prefill_mod.envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX,
+                "get",
+                return_value=False,
+            ),
+            patch.object(prefill_mod, "deque", side_effect=_seeded_deque),
+            patch.object(prefill_mod.time, "sleep"),
+        ):
+            prefill_mod.SchedulerDisaggregationPrefillMixin.event_loop_overlap_disagg_prefill(
+                sched
+            )
+        # Wait loop checks 1..17 (wait_poll_iter 0..16): iter 0 skipped, iter 16 polled, plus post-pop poll.
+        self.assertEqual(transfer_polls, [17, 18])
 
 
 if __name__ == "__main__":

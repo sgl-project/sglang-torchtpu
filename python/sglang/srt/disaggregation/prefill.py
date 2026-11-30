@@ -1129,7 +1129,7 @@ class SchedulerDisaggregationPrefillMixin:
                         wait_mask = 7 if wait_poll_iter < 8 else 15
                         if poll_transfers_while_waiting and (
                             not stride_tpu_wait_polls
-                            or (wait_poll_iter & wait_mask) == 0
+                            or (wait_poll_iter > 0 and (wait_poll_iter & wait_mask) == 0)
                         ):
                             self.process_disagg_prefill_transfer_queue()
                         if war_barrier_pending:
