@@ -62,6 +62,7 @@ from sglang_tpu.hooks.glm5_next_vision import (
 from sglang_tpu.hooks.glm_flash_megakernel import route_glm_flash_megakernel
 from sglang_tpu.hooks.hicache_swa_metrics import hook_specs as hicache_swa_metrics_hooks
 from sglang_tpu.hooks.host_padding import hook_specs as host_padding_hooks
+from sglang_tpu.hooks.ingress_shm import hook_specs as ingress_shm_hooks
 from sglang_tpu.hooks.k3_megakernel import (
     attach_k3_megakernel,
     k3_megakernel_forward,
@@ -504,6 +505,9 @@ HOOKS.extend(server_prompt_ids_hooks())
 HOOKS.extend(attn_work_cap_hooks())
 # Shared-memory DP MLP-sync exchange (pass-through unless SGLANG_TPU_DP_SYNC_SHM).
 HOOKS.extend(dp_sync_shm_hooks())
+# Scheduler ingress: control-broadcast handshake via shm + one-poll idle drain check
+# (pass-through unless SGLANG_TPU_INGRESS_SHM).
+HOOKS.extend(ingress_shm_hooks())
 # Fused EP verify: route only the live rows (pass-through unless
 # SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS).
 HOOKS.extend(fused_ep_live_rows_hooks())

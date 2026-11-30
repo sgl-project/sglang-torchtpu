@@ -1035,6 +1035,11 @@ class TpuEnvs:
     # Exchange the per-step DP MLP-sync rows through shared memory instead of
     # gloo when every DP rank runs on one x86 host (dp_sync_shm.py).
     SGLANG_TPU_DP_SYNC_SHM = EnvBool(False)
+    # Scheduler ingress under DP attention (hooks/ingress_shm.py): the control-request
+    # broadcast's empty/non-empty handshake through shared memory (same tp_group, src and
+    # result; NOT dp_attention_local_control_broadcast) and a one-poll idle check before
+    # TP0's zmq drain.
+    SGLANG_TPU_INGRESS_SHM = EnvBool(False)
 
     # Prefill attention-work cap per DP rank (attn_work_cap.py,
     # hooks/attn_work_cap.py), in token pairs: while any DP rank decodes, a
