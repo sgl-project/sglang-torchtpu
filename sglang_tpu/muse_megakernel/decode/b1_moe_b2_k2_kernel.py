@@ -475,6 +475,8 @@ def _k2_chip_sharded_kernel(
     prestart_wo_a: bool,
     b1_core_fn,
     split_b2_rpad: bool = False,
+    defer_b2_weights: bool = False,
+    b2_weight_shapes: tuple = (),
 ) -> None:
     """Pallas TPU kernel body for chip-sharded 2-scope K=2 Step (c)."""
     from jax.experimental import pallas as pl
@@ -576,7 +578,7 @@ def _k2_chip_sharded_kernel(
     need_b1_exp_in = (not use_3d_x) and (interpret_mode or not sharded_moe_in)
 
     moe_outer_refs = [next(it) for _ in range(step_c_n_moe_outer)]
-    w_pre_pair_buf = None if split_b2_rpad else next(it)
+    w_pre_pair_buf = None if (split_b2_rpad or defer_b2_weights) else next(it)
     s_buf = next(it)
     next_in_vmem = next(it)
     mate_recv = None if alias_mate_recv else next(it)
@@ -664,7 +666,7 @@ def _k2_chip_sharded_kernel(
             if (cfg.weight_mode == "stream3_k2" and (_H // scale_block) < 16)
             else cfg.weight_mode
         )
-        if split_b2_rpad:
+        if split_b2_rpad or defer_b2_weights:
             w_pre_core_buf = w_qkv_outer = w_gate_outer = None
             w_post_outer = _alias_w_post_buf(msc_outer["w1_buf"], w_mode=w_mode_eff)
         else:
@@ -836,8 +838,8 @@ def _k2_chip_sharded_kernel(
                 skip_stream_load=True,
                 skip_stream_store=skip_s_store,
                 prestarted_w_post_dma=True,
-                prestarted_w_qkv_dma=True,
-                prestarted_w_gate_dma=True,
+                prestarted_w_qkv_dma=(not defer_b2_weights),
+                prestarted_w_gate_dma=(not defer_b2_weights),
                 gate_dst_ref=rpad_gate_dst,
                 after_qkv_epi_fn=after_qkv_fn,
                 defer_stream_store_wait=(not skip_s_store),
@@ -863,6 +865,9 @@ def _k2_chip_sharded_kernel(
                     qkv_cols=qkv_cols,
                     gate_cols=gate_cols,
                 )
+            elif defer_b2_weights:
+                w_pre_core_s1 = b1_i_s1[-1]
+                w_qkv_s1 = w_gate_s1 = None
             else:
                 w_pre_core_s1 = w_pre_core_buf
                 w_qkv_s1 = w_qkv_outer
@@ -1045,8 +1050,9 @@ def _k2_chip_sharded_kernel(
 
             def _on_experts_done() -> None:
                 pltpu.make_async_copy(lay["w_post_hbm"], w_post_outer, w_post_sem.at[0]).start()
-                pltpu.make_async_copy(lay["w_qkv_hbm"], w_qkv_s1, w_qkv_sem.at[0]).start()
-                pltpu.make_async_copy(lay["w_gate_hbm"], w_gate_s1, w_gate_sem.at[0]).start()
+                if not defer_b2_weights:
+                    pltpu.make_async_copy(lay["w_qkv_hbm"], w_qkv_s1, w_qkv_sem.at[0]).start()
+                    pltpu.make_async_copy(lay["w_gate_hbm"], w_gate_s1, w_gate_sem.at[0]).start()
 
             run_muse_sparse_experts_and_rs_from_vmem(
                 me,
@@ -1114,98 +1120,32 @@ def _k2_chip_sharded_kernel(
 
         pl.run_scoped(_scope1, *step_c_scope1_shapes)
 
-        def _scope2(*s2_refs) -> None:
-            if split_b2_rpad:
-                s2_it = iter(s2_refs)
-                rpad_q_vmem = rpad_q_outer
-                rpad_gate_vmem = rpad_gate_outer
-                bkv_vmem_ref = next(s2_it)
-                state_vmem_ref = next(s2_it)
-                o_vmem_ref = next(s2_it)
-                kv_write_vmem_ref = None
-                init_sv_vmem_ref = (
-                    next(s2_it)
-                    if (
-                        getattr(rpa_cfg, "hoist_new_kv", False)
-                        or rpa_grp_vec
-                        or (rpa_short_cfg is not None)
-                    )
-                    else None
-                )
-            else:
-                (
-                    rpad_q_vmem,
-                    _,
-                    rpad_gate_vmem,
-                    bkv_vmem_ref,
-                    state_vmem_ref,
-                    o_vmem_ref,
-                    kv_write_vmem_ref,
-                    init_sv_vmem_ref,
-                ) = _unpack_rpad_scope_refs(
-                    iter(s2_refs),
-                    rpa_skip_kv_write=True,
-                    rpa_kv_pack_dense2=rpa_kv_pack_dense2,
-                    rpa_kv_pack_bd4=rpa_kv_pack_bd4,
-                    rpa_cfg=rpa_cfg,
-                    rpa_use_grp_vec=rpa_grp_vec,
-                    has_short_full=(rpa_short_cfg is not None),
-                )
-            short_meta_smem = (
-                written_cnt_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
-                if rpa_short_cfg is not None
-                else None
-            )
-            pre_holder = []
+        short_meta_smem = (
+            written_cnt_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
+            if rpa_short_cfg is not None
+            else None
+        )
+        has_init_sv_lay = bool(
+            getattr(rpa_cfg, "hoist_new_kv", False)
+            or rpa_grp_vec
+            or (rpa_short_cfg is not None)
+        )
+        use_bkv_in_ici = (
+            (not rpa_kv_pack_dense2 or rpa_grp_vec)
+            and (world_size != 16 or rpa_cfg.num_slots <= 4)
+            and not (world_size == 8 and r_pair >= 32 and rpa_short_cfg is not None)
+        )
 
-            def _start_bkv() -> None:
-                pre_holder.append(
-                    _prepare_rpad_dmas_maybe_short(
-                        kv_lens_ref=kv_lens_ref,
-                        page_indices_ref=lay["page_indices_ref"],
-                        cu_q_lens_ref=cu_q_lens_ref,
-                        cu_kv_lens_ref=cu_kv_lens_ref,
-                        distribution_ref=lay["distribution_ref"],
-                        kv_cache_hbm_ref=lay["kv_cache_hbm"],
-                        bkv_vmem_ref=bkv_vmem_ref,
-                        bkv_sems=bkv_sems,
-                        sliding_window=rpa_sw,
-                        cfg=rpa_cfg,
-                        one_block_per_seq=rpa_one_blk,
-                        kv_pack_dense2=rpa_kv_pack_dense2,
-                        kv_pack_bd4=rpa_kv_pack_bd4,
-                        interpret_mode=interpret_mode,
-                        b_tokens=rows,
-                        init_sv_vmem_ref=init_sv_vmem_ref,
-                        use_grp_vec=rpa_grp_vec,
-                        short_cfg=rpa_short_cfg,
-                        short_cap_tokens=rpa_short_cap,
-                        short_meta_smem=short_meta_smem,
-                        skip_kv_write=True,
-                    )
-                )
-
-            if split_b2_rpad:
-                _start_bkv()
-            else:
-                # Wave-27 (w43): route _start_bkv via after_qkv_epi_fn on TP=8 B>=128 (r_pair>=32)
-                # when short_cfg (@pl.when(is_short)) is active to avoid _tp8_parallel_xy_ag
-                # during_ici_early=True RPAd corruption while keeping SWA/non-short layers in ICI.
-                use_bkv_in_ici = (
-                    (not rpa_kv_pack_dense2 or rpa_grp_vec)
-                    and (world_size != 16 or rpa_cfg.num_slots <= 4)
-                    and not (world_size == 8 and r_pair >= 32 and rpa_short_cfg is not None)
-                )
-                _run_b2_call(
-                    rpad_q_vmem,
-                    rpad_gate_vmem,
-                    w_qkv_outer,
-                    w_gate_outer,
-                    after_qkv_fn=None if use_bkv_in_ici else _start_bkv,
-                    during_in_ici_fn=_start_bkv if use_bkv_in_ici else None,
-                    during_in_ici_early=(use_bkv_in_ici and world_size == 16 and r_pair >= 16),
-                )
-
+        def _finish_rpad(
+            rpad_q_vmem,
+            rpad_gate_vmem,
+            bkv_vmem_ref,
+            state_vmem_ref,
+            o_vmem_ref,
+            kv_write_vmem_ref,
+            init_sv_vmem_ref,
+            pre_state,
+        ) -> None:
             # Overlap Layer B's critical-path wo (4..8 MiB) & packed vecs (~328 KiB) DMAs with Layer A's RPAd!
             if next_lay_vecs_hbm is not None:
                 pltpu.make_async_copy(next_lay_vecs_hbm, vecs_vmem, s_out_sem.at[0]).start()
@@ -1259,7 +1199,7 @@ def _k2_chip_sharded_kernel(
                 kv_pack_dense2=rpa_kv_pack_dense2,
                 kv_pack_bd4=rpa_kv_pack_bd4,
                 interpret_mode=interpret_mode,
-                prestarted_bkv_state=pre_holder[0],
+                prestarted_bkv_state=pre_state,
                 use_grp_vec=rpa_grp_vec,
                 skip_kv_write=True,
                 short_cfg=rpa_short_cfg,
@@ -1270,7 +1210,156 @@ def _k2_chip_sharded_kernel(
             if not skip_s_store:
                 _dma_wait(out_stream_chip_hbm, s_out_sem.at[0])
 
-        pl.run_scoped(_scope2, *scope2_shapes)
+        if defer_b2_weights:
+            def _scope2_defer(*s2_shared) -> None:
+                rpad_q_vmem, rpad_gate_vmem, bkv_vmem_ref = s2_shared
+
+                def _b2_inner(w_qkv_s2, w_gate_s2):
+                    pre_holder = []
+
+                    def _start_bkv() -> None:
+                        pre_holder.append(
+                            _prepare_rpad_dmas_maybe_short(
+                                kv_lens_ref=kv_lens_ref,
+                                page_indices_ref=lay["page_indices_ref"],
+                                cu_q_lens_ref=cu_q_lens_ref,
+                                cu_kv_lens_ref=cu_kv_lens_ref,
+                                distribution_ref=lay["distribution_ref"],
+                                kv_cache_hbm_ref=lay["kv_cache_hbm"],
+                                bkv_vmem_ref=bkv_vmem_ref,
+                                bkv_sems=bkv_sems,
+                                sliding_window=rpa_sw,
+                                cfg=rpa_cfg,
+                                one_block_per_seq=rpa_one_blk,
+                                kv_pack_dense2=rpa_kv_pack_dense2,
+                                kv_pack_bd4=rpa_kv_pack_bd4,
+                                interpret_mode=interpret_mode,
+                                b_tokens=rows,
+                                init_sv_vmem_ref=(bkv_vmem_ref if has_init_sv_lay else None),
+                                use_grp_vec=rpa_grp_vec,
+                                short_cfg=rpa_short_cfg,
+                                short_cap_tokens=rpa_short_cap,
+                                short_meta_smem=short_meta_smem,
+                                skip_kv_write=True,
+                            )
+                        )
+
+                    _run_b2_call(
+                        rpad_q_vmem,
+                        rpad_gate_vmem,
+                        w_qkv_s2,
+                        w_gate_s2,
+                        after_qkv_fn=None if use_bkv_in_ici else _start_bkv,
+                        during_in_ici_fn=_start_bkv if use_bkv_in_ici else None,
+                        during_in_ici_early=(use_bkv_in_ici and world_size == 16 and r_pair >= 16),
+                    )
+                    return pre_holder[0]
+
+                pre_state = pl.run_scoped(_b2_inner, *b2_weight_shapes)
+
+                def _rpad_inner(*rpad_tail_refs) -> None:
+                    r_it = iter(rpad_tail_refs)
+                    state_vmem_ref = next(r_it)
+                    o_vmem_ref = next(r_it)
+                    init_sv_vmem_ref = next(r_it) if has_init_sv_lay else None
+                    _finish_rpad(
+                        rpad_q_vmem,
+                        rpad_gate_vmem,
+                        bkv_vmem_ref,
+                        state_vmem_ref,
+                        o_vmem_ref,
+                        None,
+                        init_sv_vmem_ref,
+                        pre_state,
+                    )
+
+                pl.run_scoped(_rpad_inner, *scope2_shapes[3:])
+
+            pl.run_scoped(_scope2_defer, *scope2_shapes[:3])
+        else:
+            def _scope2(*s2_refs) -> None:
+                if split_b2_rpad:
+                    s2_it = iter(s2_refs)
+                    rpad_q_vmem = rpad_q_outer
+                    rpad_gate_vmem = rpad_gate_outer
+                    bkv_vmem_ref = next(s2_it)
+                    state_vmem_ref = next(s2_it)
+                    o_vmem_ref = next(s2_it)
+                    kv_write_vmem_ref = None
+                    init_sv_vmem_ref = next(s2_it) if has_init_sv_lay else None
+                else:
+                    (
+                        rpad_q_vmem,
+                        _,
+                        rpad_gate_vmem,
+                        bkv_vmem_ref,
+                        state_vmem_ref,
+                        o_vmem_ref,
+                        kv_write_vmem_ref,
+                        init_sv_vmem_ref,
+                    ) = _unpack_rpad_scope_refs(
+                        iter(s2_refs),
+                        rpa_skip_kv_write=True,
+                        rpa_kv_pack_dense2=rpa_kv_pack_dense2,
+                        rpa_kv_pack_bd4=rpa_kv_pack_bd4,
+                        rpa_cfg=rpa_cfg,
+                        rpa_use_grp_vec=rpa_grp_vec,
+                        has_short_full=(rpa_short_cfg is not None),
+                    )
+                pre_holder = []
+
+                def _start_bkv() -> None:
+                    pre_holder.append(
+                        _prepare_rpad_dmas_maybe_short(
+                            kv_lens_ref=kv_lens_ref,
+                            page_indices_ref=lay["page_indices_ref"],
+                            cu_q_lens_ref=cu_q_lens_ref,
+                            cu_kv_lens_ref=cu_kv_lens_ref,
+                            distribution_ref=lay["distribution_ref"],
+                            kv_cache_hbm_ref=lay["kv_cache_hbm"],
+                            bkv_vmem_ref=bkv_vmem_ref,
+                            bkv_sems=bkv_sems,
+                            sliding_window=rpa_sw,
+                            cfg=rpa_cfg,
+                            one_block_per_seq=rpa_one_blk,
+                            kv_pack_dense2=rpa_kv_pack_dense2,
+                            kv_pack_bd4=rpa_kv_pack_bd4,
+                            interpret_mode=interpret_mode,
+                            b_tokens=rows,
+                            init_sv_vmem_ref=init_sv_vmem_ref,
+                            use_grp_vec=rpa_grp_vec,
+                            short_cfg=rpa_short_cfg,
+                            short_cap_tokens=rpa_short_cap,
+                            short_meta_smem=short_meta_smem,
+                            skip_kv_write=True,
+                        )
+                    )
+
+                if split_b2_rpad:
+                    _start_bkv()
+                else:
+                    _run_b2_call(
+                        rpad_q_vmem,
+                        rpad_gate_vmem,
+                        w_qkv_outer,
+                        w_gate_outer,
+                        after_qkv_fn=None if use_bkv_in_ici else _start_bkv,
+                        during_in_ici_fn=_start_bkv if use_bkv_in_ici else None,
+                        during_in_ici_early=(use_bkv_in_ici and world_size == 16 and r_pair >= 16),
+                    )
+
+                _finish_rpad(
+                    rpad_q_vmem,
+                    rpad_gate_vmem,
+                    bkv_vmem_ref,
+                    state_vmem_ref,
+                    o_vmem_ref,
+                    kv_write_vmem_ref,
+                    init_sv_vmem_ref,
+                    pre_holder[0],
+                )
+
+            pl.run_scoped(_scope2, *scope2_shapes)
 
     use_pre_wo_a = bool(prestart_wo_a and (wo_buf_outer is not None) and (not interpret_mode))
     pltpu.make_async_copy(lay_a["vecs_hbm"], vecs_vmem, s_out_sem.at[0]).start()
@@ -2471,6 +2560,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     prestart_wo_a: bool | None = None,
     short_full_cap: int | None = None,
     b1_core_fn=None,
+    defer_b2_weights: bool | None = None,
 ):
     """Fused K=2 chip-sharded Step (c) superkernel (2-scope ``B<=128``, 3-scope ``B=256``)."""
     from jax.experimental import pallas as pl
@@ -2707,14 +2797,46 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
                 else 0
             ),
         )
-        # Wave-27 (w43): TP=8 D2 shared LC with shared bkv <= 6 MiB (e.g. prod s=3 c=8192 = 6 MiB)
-        # fits cleanly <= 63 MiB unsplit (-5.3..-5.4 us/pair, -1.11%..-1.17%, 0-ULP);
-        # 512B shared LC or explicit s=4 c=8192 (8 MiB bkv) keeps split_b2_rpad=True.
+        bkv_bytes_a = (
+            plan_a["cfg"].num_slots
+            * plan_a["slot_pg"]
+            * phys_a
+            * (4 * 128 * jnp.dtype(kv_flat_a.dtype).itemsize)
+        )
+        bkv_bytes_b = (
+            plan_b["cfg"].num_slots
+            * plan_b["slot_pg"]
+            * phys_b
+            * (4 * 128 * jnp.dtype(kv_flat_b.dtype).itemsize)
+        )
+        bkv_bytes_max = max(bkv_bytes_a, bkv_bytes_b)
+        # Wave-27/37 (w43/w53): on TP=8 2-scope, deferring w_qkv/w_gate into nested _b2_inner
+        # frees 18 MiB w_pre_pair_buf before _rpad_inner while preserving B2 ICI/Gate bkv overlap
+        # (0-ULP vs split_b2_rpad: -7.9..-12.5 us 512B sh64 fp8, -31.1..-61.3 us 512B sh64 bf16
+        # c8k/q1024, -3.8..-8.2 us D2 sh64 s4, -50.8/-104.7 us D2 B=128 LC c8k/s2); keep bkv>20M
+        # on split_b2_rpad fallback and keep D2 sh64 s3 (<=6M) unsplit.
+        auto_defer_b2 = (
+            (world_size == 8)
+            and (bkv_bytes_max <= 20 * 1024**2)
+            and (
+                (has_shared_lc and ((not kv_pack_dense2) or (sh_bkv_bytes > 6 * 1024**2)))
+                or (kv_pack_dense2 and rows == 128 and bkv_bytes_max > 12 * 1024**2)
+            )
+        )
+        eff_defer_b2 = (not st["interpret_mode"]) and (
+            auto_defer_b2 if defer_b2_weights is None else bool(defer_b2_weights)
+        )
         split_b2_rpad = (
-            (not st["interpret_mode"])
+            (not eff_defer_b2)
+            and (not st["interpret_mode"])
             and (world_size == 8)
             and has_shared_lc
             and ((not kv_pack_dense2) or (sh_bkv_bytes > 6 * 1024**2))
+        )
+        b2_weight_shapes = (
+            (vmem((st["hidden"], qkv_cols), w_qkv_a.dtype), vmem((st["hidden"], gate_cols), w_gate_a.dtype))
+            if eff_defer_b2
+            else ()
         )
         if split_b2_rpad:
             wb_idx = st["step_c_n_moe_outer"]
@@ -2732,6 +2854,23 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
                 vmem(v_a_2d.shape, jnp.float32),
                 vmem((rows, 16, 128), jnp.bfloat16),
                 vmem((rows, o_in), jnp.bfloat16),
+            )
+        elif eff_defer_b2:
+            wb_idx = st["step_c_n_moe_outer"]
+            outer_base = (
+                st["step_c_outer_scratch"][:wb_idx]
+                + st["step_c_outer_scratch"][wb_idx + 1 :]
+            )
+            eff_scope1_shapes = (
+                *st["step_c_scope1_shapes"],
+                vmem((st["hidden"], pre_cols), w_pre_a.dtype),
+            )
+            eff_scope2_a = plan_a["scope2_shapes"]
+            eff_scope2_b = plan_b["scope2_shapes"]
+            outer_scratch = (
+                *outer_base,
+                *outer_rpad_meta,
+                vmem(v_a_2d.shape, jnp.float32),
             )
         else:
             eff_scope1_shapes = st["step_c_scope1_shapes"]
@@ -2898,6 +3037,8 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             step_c_n_b1_scope1=st["step_c_n_b1_scope1"],
             step_c_scope1_shapes=eff_scope1_shapes,
             split_b2_rpad=split_b2_rpad,
+            defer_b2_weights=eff_defer_b2,
+            b2_weight_shapes=b2_weight_shapes,
         )
 
     return pl.pallas_call(
@@ -2984,6 +3125,8 @@ def _k2_replicated_b16_kernel(
     prestart_wo: bool,
     prestart_wpre: bool,
     split_b2_rpad: bool = False,
+    defer_b2_weights: bool = False,
+    b2_weight_shapes: tuple = (),
 ) -> None:
     """Pallas TPU kernel body for replicated ``B=8/16`` K=2 Step (c)."""
     from jax.experimental import pallas as pl
@@ -3097,9 +3240,10 @@ def _k2_replicated_b16_kernel(
         wo_buf_outer = None
         w_pre_outer = None
     else:
-        w_b_outer = None if split_b2_rpad else next(it)
-        w_qkv_outer = None if split_b2_rpad else w_b_outer.at[:, pl.ds(0, qkv_cols)]
-        w_gate_outer = None if split_b2_rpad else w_b_outer.at[:, pl.ds(qkv_cols, gate_cols)]
+        no_wb = split_b2_rpad or defer_b2_weights
+        w_b_outer = None if no_wb else next(it)
+        w_qkv_outer = None if no_wb else w_b_outer.at[:, pl.ds(0, qkv_cols)]
+        w_gate_outer = None if no_wb else w_b_outer.at[:, pl.ds(qkv_cols, gate_cols)]
         w_post_outer = (
             msc_outer["w1_buf"]
             .bitcast(jnp.float8_e4m3fn)
@@ -3109,7 +3253,7 @@ def _k2_replicated_b16_kernel(
         wo_buf_outer = _alias_wo_from_w1_outer(
             msc_outer["w1_buf"], o_in=o_in, half=half
         )
-        w_pre_outer = None if split_b2_rpad else w_b_outer.at[:, pl.ds(0, pre_cols)]
+        w_pre_outer = None if no_wb else w_b_outer.at[:, pl.ds(0, pre_cols)]
 
     s_buf = next(it)
     ffn_vmem = next(it)
@@ -3286,8 +3430,8 @@ def _k2_replicated_b16_kernel(
                 skip_stream_load=True,
                 skip_stream_store=skip_s_store,
                 prestarted_w_post_dma=True,
-                prestarted_w_qkv_dma=True,
-                prestarted_w_gate_dma=True,
+                prestarted_w_qkv_dma=(not defer_b2_weights),
+                prestarted_w_gate_dma=(not defer_b2_weights),
                 gate_dst_ref=rpad_gate_dst,
                 after_qkv_epi_fn=after_qkv_fn,
                 defer_stream_store_wait=(not skip_s_store),
@@ -3302,6 +3446,9 @@ def _k2_replicated_b16_kernel(
                 w_pre_s1 = w_b_s1.at[:, pl.ds(0, pre_cols)]
                 w_qkv_s1 = w_b_s1.at[:, pl.ds(0, qkv_cols)]
                 w_gate_s1 = w_b_s1.at[:, pl.ds(qkv_cols, gate_cols)]
+            elif defer_b2_weights:
+                qkv_vmem_s1 = w_qkv_s1 = w_gate_s1 = None
+                w_pre_s1 = b1_i_s1[-1]
             else:
                 qkv_vmem_s1 = None
                 w_pre_s1 = w_pre_outer
@@ -3463,8 +3610,9 @@ def _k2_replicated_b16_kernel(
 
             def _on_experts_done() -> None:
                 pltpu.make_async_copy(lay["w_post_hbm"], w_post_outer, w_post_sem.at[0]).start()
-                pltpu.make_async_copy(lay["w_qkv_hbm"], w_qkv_s1, w_qkv_sem.at[0]).start()
-                pltpu.make_async_copy(lay["w_gate_hbm"], w_gate_s1, w_gate_sem.at[0]).start()
+                if not defer_b2_weights:
+                    pltpu.make_async_copy(lay["w_qkv_hbm"], w_qkv_s1, w_qkv_sem.at[0]).start()
+                    pltpu.make_async_copy(lay["w_gate_hbm"], w_gate_s1, w_gate_sem.at[0]).start()
 
             run_muse_sparse_experts_and_rs_from_vmem(
                 me,
@@ -3531,78 +3679,18 @@ def _k2_replicated_b16_kernel(
 
         pl.run_scoped(_scope1, *step_c_scope1_shapes)
 
-        def _scope2(*s2_refs) -> None:
-            s2_it = iter(s2_refs)
-            if split_b2_rpad:
-                qkv_vmem_slice = None
-                rpad_q_vmem = rpad_q_outer
-                rpad_gate_vmem = rpad_gate_outer
-                bkv_vmem_ref = next(s2_it)
-                state_vmem_ref = next(s2_it)
-                o_vmem_ref = next(s2_it)
-                kv_write_vmem_ref = None
-                init_sv_vmem_ref = (
-                    next(s2_it)
-                    if (getattr(rpa_cfg, "hoist_new_kv", False) or rpa_grp_vec)
-                    else None
-                )
-            else:
-                qkv_vmem_slice = next(s2_it)
-                (
-                    rpad_q_vmem,
-                    _,
-                    rpad_gate_vmem,
-                    bkv_vmem_ref,
-                    state_vmem_ref,
-                    o_vmem_ref,
-                    kv_write_vmem_ref,
-                    init_sv_vmem_ref,
-                ) = _unpack_rpad_scope_refs(
-                    s2_it,
-                    rpa_skip_kv_write=True,
-                    rpa_kv_pack_dense2=rpa_kv_pack_dense2,
-                    rpa_kv_pack_bd4=rpa_kv_pack_bd4,
-                    rpa_cfg=rpa_cfg,
-                    rpa_use_grp_vec=rpa_grp_vec,
-                )
-            pre_holder = []
+        has_init_sv_lay = bool(getattr(rpa_cfg, "hoist_new_kv", False) or rpa_grp_vec)
 
-            def _after_qkv_epi() -> None:
-                pre_holder.append(
-                    prepare_and_start_rpad_dmas(
-                        kv_lens_ref=kv_lens_ref,
-                        page_indices_ref=lay["page_indices_ref"],
-                        cu_q_lens_ref=cu_q_lens_ref,
-                        cu_kv_lens_ref=cu_kv_lens_ref,
-                        distribution_ref=lay["distribution_ref"],
-                        kv_cache_hbm_ref=lay["kv_cache_hbm"],
-                        bkv_vmem_ref=bkv_vmem_ref,
-                        bkv_sems=bkv_sems,
-                        sliding_window=rpa_sw,
-                        cfg=rpa_cfg,
-                        one_block_per_seq=rpa_one_blk,
-                        decode_query_size=1,
-                        kv_pack_dense2=rpa_kv_pack_dense2,
-                        interpret_mode=interpret_mode,
-                        b_tokens=rows,
-                        init_sv_vmem_ref=init_sv_vmem_ref,
-                        use_grp_vec=rpa_grp_vec,
-                        kv_pack_bd4=rpa_kv_pack_bd4,
-                    )
-                )
-
-            if split_b2_rpad:
-                _after_qkv_epi()
-            else:
-                _run_rep_b2_call(
-                    rpad_q_vmem,
-                    rpad_gate_vmem,
-                    qkv_vmem_slice,
-                    w_qkv_outer,
-                    w_gate_outer,
-                    after_qkv_fn=_after_qkv_epi,
-                )
-
+        def _finish_rep_rpad(
+            rpad_q_vmem,
+            rpad_gate_vmem,
+            bkv_vmem_ref,
+            state_vmem_ref,
+            o_vmem_ref,
+            kv_write_vmem_ref,
+            init_sv_vmem_ref,
+            pre_state,
+        ) -> None:
             # Overlap Layer B's wo (4..8 MiB), optional w_pre (2..4 MiB), & packed vecs (~300 KiB) DMAs with Layer A's RPAd!
             if next_lay_vecs_hbm is not None:
                 pltpu.make_async_copy(next_lay_vecs_hbm, vecs_vmem, s_out_sem.at[0]).start()
@@ -3665,7 +3753,7 @@ def _k2_replicated_b16_kernel(
                 out_norm_eps=rpa_out_norm_eps,
                 kv_pack_dense2=rpa_kv_pack_dense2,
                 interpret_mode=interpret_mode,
-                prestarted_bkv_state=pre_holder[0],
+                prestarted_bkv_state=pre_state,
                 use_grp_vec=rpa_grp_vec,
                 skip_kv_write=True,
                 kv_pack_bd4=rpa_kv_pack_bd4,
@@ -3675,7 +3763,149 @@ def _k2_replicated_b16_kernel(
             if not skip_s_store:
                 _dma_wait(out_stream_hbm, s_out_sem.at[0])
 
-        pl.run_scoped(_scope2, *scope2_shapes)
+        if defer_b2_weights:
+            def _scope2_rep_defer(*s2_shared) -> None:
+                rpad_q_vmem, rpad_gate_vmem, bkv_vmem_ref = s2_shared
+
+                def _b2_rep_inner(qkv_vmem_s2, w_qkv_s2, w_gate_s2):
+                    pre_holder = []
+
+                    def _after_qkv_epi() -> None:
+                        pre_holder.append(
+                            prepare_and_start_rpad_dmas(
+                                kv_lens_ref=kv_lens_ref,
+                                page_indices_ref=lay["page_indices_ref"],
+                                cu_q_lens_ref=cu_q_lens_ref,
+                                cu_kv_lens_ref=cu_kv_lens_ref,
+                                distribution_ref=lay["distribution_ref"],
+                                kv_cache_hbm_ref=lay["kv_cache_hbm"],
+                                bkv_vmem_ref=bkv_vmem_ref,
+                                bkv_sems=bkv_sems,
+                                sliding_window=rpa_sw,
+                                cfg=rpa_cfg,
+                                one_block_per_seq=rpa_one_blk,
+                                decode_query_size=1,
+                                kv_pack_dense2=rpa_kv_pack_dense2,
+                                interpret_mode=interpret_mode,
+                                b_tokens=rows,
+                                init_sv_vmem_ref=(bkv_vmem_ref if has_init_sv_lay else None),
+                                use_grp_vec=rpa_grp_vec,
+                                kv_pack_bd4=rpa_kv_pack_bd4,
+                            )
+                        )
+
+                    _run_rep_b2_call(
+                        rpad_q_vmem,
+                        rpad_gate_vmem,
+                        qkv_vmem_s2,
+                        w_qkv_s2,
+                        w_gate_s2,
+                        after_qkv_fn=_after_qkv_epi,
+                    )
+                    return pre_holder[0]
+
+                pre_state = pl.run_scoped(_b2_rep_inner, scope2_shapes[0], *b2_weight_shapes)
+
+                def _rpad_rep_inner(*rpad_tail_refs) -> None:
+                    r_it = iter(rpad_tail_refs)
+                    state_vmem_ref = next(r_it)
+                    o_vmem_ref = next(r_it)
+                    init_sv_vmem_ref = next(r_it) if has_init_sv_lay else None
+                    _finish_rep_rpad(
+                        rpad_q_vmem,
+                        rpad_gate_vmem,
+                        bkv_vmem_ref,
+                        state_vmem_ref,
+                        o_vmem_ref,
+                        None,
+                        init_sv_vmem_ref,
+                        pre_state,
+                    )
+
+                pl.run_scoped(_rpad_rep_inner, *scope2_shapes[4:])
+
+            pl.run_scoped(_scope2_rep_defer, *scope2_shapes[1:4])
+        else:
+            def _scope2(*s2_refs) -> None:
+                s2_it = iter(s2_refs)
+                if split_b2_rpad:
+                    qkv_vmem_slice = None
+                    rpad_q_vmem = rpad_q_outer
+                    rpad_gate_vmem = rpad_gate_outer
+                    bkv_vmem_ref = next(s2_it)
+                    state_vmem_ref = next(s2_it)
+                    o_vmem_ref = next(s2_it)
+                    kv_write_vmem_ref = None
+                    init_sv_vmem_ref = next(s2_it) if has_init_sv_lay else None
+                else:
+                    qkv_vmem_slice = next(s2_it)
+                    (
+                        rpad_q_vmem,
+                        _,
+                        rpad_gate_vmem,
+                        bkv_vmem_ref,
+                        state_vmem_ref,
+                        o_vmem_ref,
+                        kv_write_vmem_ref,
+                        init_sv_vmem_ref,
+                    ) = _unpack_rpad_scope_refs(
+                        s2_it,
+                        rpa_skip_kv_write=True,
+                        rpa_kv_pack_dense2=rpa_kv_pack_dense2,
+                        rpa_kv_pack_bd4=rpa_kv_pack_bd4,
+                        rpa_cfg=rpa_cfg,
+                        rpa_use_grp_vec=rpa_grp_vec,
+                    )
+                pre_holder = []
+
+                def _after_qkv_epi() -> None:
+                    pre_holder.append(
+                        prepare_and_start_rpad_dmas(
+                            kv_lens_ref=kv_lens_ref,
+                            page_indices_ref=lay["page_indices_ref"],
+                            cu_q_lens_ref=cu_q_lens_ref,
+                            cu_kv_lens_ref=cu_kv_lens_ref,
+                            distribution_ref=lay["distribution_ref"],
+                            kv_cache_hbm_ref=lay["kv_cache_hbm"],
+                            bkv_vmem_ref=bkv_vmem_ref,
+                            bkv_sems=bkv_sems,
+                            sliding_window=rpa_sw,
+                            cfg=rpa_cfg,
+                            one_block_per_seq=rpa_one_blk,
+                            decode_query_size=1,
+                            kv_pack_dense2=rpa_kv_pack_dense2,
+                            interpret_mode=interpret_mode,
+                            b_tokens=rows,
+                            init_sv_vmem_ref=init_sv_vmem_ref,
+                            use_grp_vec=rpa_grp_vec,
+                            kv_pack_bd4=rpa_kv_pack_bd4,
+                        )
+                    )
+
+                if split_b2_rpad:
+                    _after_qkv_epi()
+                else:
+                    _run_rep_b2_call(
+                        rpad_q_vmem,
+                        rpad_gate_vmem,
+                        qkv_vmem_slice,
+                        w_qkv_outer,
+                        w_gate_outer,
+                        after_qkv_fn=_after_qkv_epi,
+                    )
+
+                _finish_rep_rpad(
+                    rpad_q_vmem,
+                    rpad_gate_vmem,
+                    bkv_vmem_ref,
+                    state_vmem_ref,
+                    o_vmem_ref,
+                    kv_write_vmem_ref,
+                    init_sv_vmem_ref,
+                    pre_holder[0],
+                )
+
+            pl.run_scoped(_scope2, *scope2_shapes)
 
     pltpu.make_async_copy(lay_a["vecs_hbm"], vecs_vmem, s_out_sem.at[0]).start()
     pltpu.make_async_copy(lay_a["vecs_hbm"], vecs_vmem, s_out_sem.at[0]).wait()
@@ -3829,6 +4059,7 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
     interpret: bool = False,
     prestart_wo: bool = True,
     prestart_wpre: bool = False,
+    defer_b2_weights: bool | None = None,
 ):
     """Fused K=2 replicated ``B=8/16`` Step (c) superkernel."""
     from jax.experimental import pallas as pl
@@ -4013,15 +4244,31 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
         and (sh_grp_a == 0 or bool(plan_a["cfg"].shared_fp8_qkpv))
         and (sh_grp_b == 0 or bool(plan_b["cfg"].shared_fp8_qkpv))
     )
-    # Wave-32/34 (w48/w50): keep 16 MiB unsplit on B<=8 shfp8 (preserves B=8 512B sh8 c=8192 s=4
-    # unsplit win: -2.7..-3.8 us/pair & +127.7/c on pd221-p128k-c8), while keeping the 8 MiB split
-    # safety gate on B>8 (B=16 512B sh16 reverted to c=4096 s=4 8 MiB after +297..+358 us 62L delta).
+    # Wave-32/34/37 (w48/w50/w53): keep 16 MiB unsplit on B<=8 shfp8 (preserves B=8 512B sh8
+    # c=8192 s=4 unsplit win); for TP=8 LC > rep_split_limit_bytes (e.g. 512B B=16 sh16 c=8192
+    # s=3 12M & 512B B=8 sh8 !shfp8 16M), defer_b2_weights frees 18 MiB w_b_outer before RPAd
+    # while keeping after_qkv bkv overlap (-12.5..-24.9 us B=16 sh16, -0.8..-1.4 us B=8 !shfp8).
     rep_split_limit_bytes = (16 if (all_shared_fp8 and rows <= 8) else 8) * 1024**2
+    rep_bkv_max = max(bkv_bytes_a, bkv_bytes_b)
+    auto_defer_b2 = (
+        (world_size == 8)
+        and has_shared_lc
+        and (rep_split_limit_bytes < rep_bkv_max <= 20 * 1024**2)
+    )
+    eff_defer_b2 = (not st["interpret_mode"]) and (
+        auto_defer_b2 if defer_b2_weights is None else bool(defer_b2_weights)
+    )
     split_b2_rpad = (
-        (not st["interpret_mode"])
+        (not eff_defer_b2)
+        and (not st["interpret_mode"])
         and (world_size == 8)
         and has_shared_lc
-        and max(bkv_bytes_a, bkv_bytes_b) > rep_split_limit_bytes
+        and rep_bkv_max > rep_split_limit_bytes
+    )
+    b2_weight_shapes = (
+        (vmem((st["hidden"], qkv_cols), w_qkv_a.dtype), vmem((st["hidden"], gate_cols), w_gate_a.dtype))
+        if eff_defer_b2
+        else ()
     )
     if split_b2_rpad:
         wb_idx = st["step_c_n_moe_outer"]
@@ -4043,6 +4290,23 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
             vmem(v_a_2d.shape, jnp.float32),
             vmem((rows, 16, 128), jnp.bfloat16),
             vmem((rows, o_in), jnp.bfloat16),
+        )
+    elif eff_defer_b2:
+        wb_idx = st["step_c_n_moe_outer"]
+        outer_base = (
+            st["step_c_outer_scratch"][:wb_idx]
+            + st["step_c_outer_scratch"][wb_idx + 1 :]
+        )
+        eff_scope1_shapes = (
+            *st["step_c_scope1_shapes"],
+            vmem((st["hidden"], pre_cols), w_pre_a.dtype),
+        )
+        eff_scope2_a = plan_a["scope2_shapes"]
+        eff_scope2_b = plan_b["scope2_shapes"]
+        outer_scratch = (
+            *outer_base,
+            *outer_rpad_meta,
+            vmem(v_a_2d.shape, jnp.float32),
         )
     else:
         eff_scope1_shapes = st["step_c_scope1_shapes"]
@@ -4181,8 +4445,10 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
             step_c_scope2_shapes_a=eff_scope2_a,
             step_c_scope2_shapes_b=eff_scope2_b,
             prestart_wo=bool(prestart_wo and _REP_B1_SUPPORTS_PRESTARTED_WO),
-            prestart_wpre=(not split_b2_rpad) and bool(prestart_wpre and _REP_B1_SUPPORTS_PRESTARTED_WO),
+            prestart_wpre=(not split_b2_rpad) and (not eff_defer_b2) and bool(prestart_wpre and _REP_B1_SUPPORTS_PRESTARTED_WO),
             split_b2_rpad=split_b2_rpad,
+            defer_b2_weights=eff_defer_b2,
+            b2_weight_shapes=b2_weight_shapes,
         ),
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
