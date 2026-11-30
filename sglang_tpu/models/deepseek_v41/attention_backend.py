@@ -1520,16 +1520,47 @@ def _check_supported(config) -> None:
     _check_index_sources(config)
 
 
+def _decoder_tail_sets(
+    *,
+    low_ratios,
+    compress_ratios,
+    num_hidden_layers,
+    gather_groups,
+    late,
+    decoder_replay,
+):
+    """(decoder_low_ratios, gather_groups) for a decoder tail starting at ``late``
+    (the model's late_layer_start: decoder_replay.decoder_tail_start)."""
+    decoder_low_ratios = tuple(
+        r for r in low_ratios if r in compress_ratios[late:num_hidden_layers]
+    )
+    if decoder_replay:
+        # Decoder-replay tails gather per layer (_attend_main), so no gather
+        # group may carry an encoder layer's gather into the decoder layers.
+        gather_groups = {
+            layer_id: (first, min(last, late - 1))
+            for layer_id, (first, last) in gather_groups.items()
+            if layer_id < late
+        }
+    return decoder_low_ratios, gather_groups
+
+
 def _check_decoder_replay(config) -> None:
     """The decoder layers (past the last kv_source layer) may own no compressor,
-    index keys or Engram: the decoder rows read only the sources' records."""
-    late = max(config.kv_source_layer_ids) + 1
+    index keys or Engram: the decoder rows read only the sources' records. Under
+    SGLANG_TPU_DSV41_TAIL_AT_SOURCE the tail starts at the last kv_source layer,
+    whose records write_tail_source_kv writes for every row before the tail."""
+    from sglang_tpu.models.deepseek_v41.decoder_replay import decoder_tail_start
+
+    late = decoder_tail_start(config)
+    source = max(config.kv_source_layer_ids)
     owners = [
         layer_id
-        for layer_id in (
-            *config.kv_source_layer_ids,
-            *(getattr(config, "engram_layer_ids", None) or ()),
-        )
+        for layer_id in config.kv_source_layer_ids
+        if layer_id >= late and layer_id != source
+    ] + [
+        layer_id
+        for layer_id in (getattr(config, "engram_layer_ids", None) or ())
         if layer_id >= late
     ]
     if owners or set(config.compress_ratios[late : config.num_hidden_layers]) - {0, 1}:
@@ -1538,10 +1569,35 @@ def _check_decoder_replay(config) -> None:
             f"layers {owners} past {late - 1} own state"
         )
     candidate = getattr(config, "candidate_source_layer_id", -1)
-    if candidate >= late:
+    if candidate >= late and candidate != source:
         raise ValueError(
             f"the candidate source layer {candidate} is a decoder layer (>= {late})"
         )
+    if late == source:
+        _check_tail_source_publishes(config, source)
+
+
+def _check_tail_source_publishes(config, source: int) -> None:
+    """SGLANG_TPU_DSV41_TAIL_AT_SOURCE: the first tail layer selects and publishes
+    on the tail rows, so enter_late_layer_tail carries no earlier selection or
+    candidates in. That holds only while it is the candidate source and, for each
+    decoder ratio, the latest index source at or before it."""
+    candidate = getattr(config, "candidate_source_layer_id", -1)
+    if candidate not in (-1, source):
+        raise ValueError(
+            f"SGLANG_TPU_DSV41_TAIL_AT_SOURCE needs the candidate source ({candidate}) "
+            f"to be the first tail layer {source}"
+        )
+    ratios = config.compress_ratios
+    index_sources = list(getattr(config, "index_source_layer_ids", None) or ())
+    for ratio in sorted(set(ratios[source : config.num_hidden_layers]) - {0}):
+        earlier = [i for i in index_sources if i <= source and ratios[i] == ratio]
+        if not earlier or max(earlier) != source:
+            raise ValueError(
+                f"SGLANG_TPU_DSV41_TAIL_AT_SOURCE: ratio-{ratio} decoder layers would "
+                f"read index source {max(earlier, default=None)}'s selection, which the tail does "
+                f"not carry in (first tail layer {source})"
+            )
 
 
 def _check_index_sources(config) -> None:
@@ -1654,20 +1710,17 @@ class DSV41TPUAttnBackend(AttentionBackend):
             get_exec().features.enable_decoder_swa_bounded_replay
             and not self.is_dspark_draft
         )
-        late = max(config.kv_source_layer_ids or (0,)) + 1
-        self.decoder_low_ratios = tuple(
-            r
-            for r in self.low_ratios
-            if r in config.compress_ratios[late : config.num_hidden_layers]
+        from sglang_tpu.models.deepseek_v41.decoder_replay import decoder_tail_start
+
+        # First decoder-tail layer, as the model's late_layer_start.
+        self.decoder_low_ratios, self.gather_groups = _decoder_tail_sets(
+            low_ratios=self.low_ratios,
+            compress_ratios=config.compress_ratios,
+            num_hidden_layers=config.num_hidden_layers,
+            gather_groups=self.gather_groups,
+            late=decoder_tail_start(config),
+            decoder_replay=self.decoder_replay,
         )
-        if self.decoder_replay:
-            # Decoder-replay tails gather per layer (_attend_main), so no gather
-            # group may carry an encoder layer's gather into the decoder layers.
-            self.gather_groups = {
-                layer_id: (first, min(last, late - 1))
-                for layer_id, (first, last) in self.gather_groups.items()
-                if layer_id < late
-            }
         # layer_id -> fp32 [cos | sin] table; forward only sees the RadixAttention.
         # Attention layer id -> the module owning that layer's freqs_cis buffer.
         # The table is read through the owner at call time, so the direct tracer
@@ -1798,6 +1851,8 @@ class DSV41TPUAttnBackend(AttentionBackend):
         )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        self.tail_source_kv_layer_id = None
+        self.final_hc_state = None
         slot_tables, self._slot_tables = self._slot_tables, None
         mode = forward_batch.forward_mode
         if in_idle_step() and (mode.is_target_verify() or mode.is_decode()):
@@ -1882,6 +1937,12 @@ class DSV41TPUAttnBackend(AttentionBackend):
     tail_forward_batch: Optional[ForwardBatch] = None
     # The decoder rows' metadata while the model is on them.
     _decoder_tail: Optional[DSV41TPUForwardMetadata] = None
+    # SGLANG_TPU_DSV41_TAIL_AT_SOURCE: the layer write_tail_source_kv wrote for
+    # every row; its tail pass skips its compressor. Reset per forward.
+    tail_source_kv_layer_id: Optional[int] = None
+    # TAIL_AT_SOURCE bucket-0 fast path: the slot decoder_replay arms around its
+    # truncated layer loop for the final HcState (record_final_hc_state).
+    final_hc_state: Optional[list] = None
 
     @property
     def skips_decoder(self) -> bool:
@@ -1931,15 +1992,19 @@ class DSV41TPUAttnBackend(AttentionBackend):
         self.tail_forward_batch = forward_batch
         gather = full.tail_gather.to(torch.int64)
         keep = tail.valid[:, None]
-        for ratio, selected in full.selected.items():
-            if ratio in self.decoder_low_ratios:
-                tail.selected[ratio] = torch.where(
-                    keep, selected.index_select(0, gather), -1
+        if getattr(self, "tail_source_kv_layer_id", None) is None:
+            for ratio, selected in full.selected.items():
+                if ratio in self.decoder_low_ratios:
+                    tail.selected[ratio] = torch.where(
+                        keep, selected.index_select(0, gather), -1
+                    )
+            if full.candidates is not None:
+                tail.candidates = torch.where(
+                    keep, full.candidates.index_select(0, gather), -1
                 )
-        if full.candidates is not None:
-            tail.candidates = torch.where(
-                keep, full.candidates.index_select(0, gather), -1
-            )
+        # Else (TAIL_AT_SOURCE) the candidate and index source is the first tail
+        # layer: it selects on the tail rows and publishes the candidates there,
+        # over the index K write_tail_source_kv wrote for every row.
         self.forward_metadata = tail
         self._decoder_tail = tail
         if is_dp_attention_enabled():
@@ -2001,6 +2066,7 @@ class DSV41TPUAttnBackend(AttentionBackend):
         self.forward_metadata = full
         self._decoder_tail = None
         self.tail_forward_batch = None
+        self.tail_source_kv_layer_id = None
         if dp is None:
             return
         published, counts, counts_gpu, buffer_len, non_padded = dp
@@ -2108,6 +2174,10 @@ class DSV41TPUAttnBackend(AttentionBackend):
         run_indexer: bool = True,
     ) -> None:
         """Ratio 1/2 kv_source and index_source work, before the layer's attention."""
+        if layer.layer_id == getattr(self, "tail_source_kv_layer_id", None):
+            # write_tail_source_kv already wrote this layer's main KV and index K
+            # (both in the compressor) for every row; the tail pass only selects.
+            run_compressor = False
         if forward_batch.forward_mode.is_idle() or not x.shape[0]:
             return
         metadata = self.get_or_create_metadata(forward_batch)
@@ -2118,6 +2188,25 @@ class DSV41TPUAttnBackend(AttentionBackend):
             self._compress_and_publish(layer=layer, x=x, metadata=metadata)
         if run_indexer and layer.indexer is not None:
             self._select(layer=layer, x=x, q_lora=q_lora, metadata=metadata)
+
+    def write_tail_source_kv(
+        self, *, layer, x, positions, forward_batch: ForwardBatch
+    ) -> None:
+        """SGLANG_TPU_DSV41_TAIL_AT_SOURCE: write the last kv_source layer's
+        compressed main KV and index K for every row, before enter_late_layer_tail
+        (core calls it there; the bucket-0 fast path in decoder_replay too). No
+        selection or attention: the layer's own tail pass selects on the tail rows
+        and skips its compressor, also on a rank with no rows to write."""
+        if x.shape[0] > 0:
+            self.forward_low_ratio_sources(
+                layer=layer,
+                x=x,
+                q_lora=None,
+                positions=positions,
+                forward_batch=forward_batch,
+                run_indexer=False,
+            )
+        self.tail_source_kv_layer_id = layer.layer_id
 
     def _compress_and_publish(self, *, layer, x, metadata) -> None:
         """Core _low_ratio_compress_torch + _low_ratio_write_group, publishing

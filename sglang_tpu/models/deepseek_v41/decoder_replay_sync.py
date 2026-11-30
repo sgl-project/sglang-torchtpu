@@ -240,4 +240,28 @@ def hook_specs():
             scatter_decoder_rows,
             HookType.AROUND,
         ),
+    ] + _tail_at_source_hook_specs()
+
+
+def _tail_at_source_hook_specs():
+    """SGLANG_TPU_DSV41_TAIL_AT_SOURCE only: the bucket-0 fast path's all-row source
+    KV write reads the layer loop's final mHC state (decoder_replay.skip_empty_decoder)."""
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.models.deepseek_v41.decoder_replay import (
+        record_final_hc_state,
+        tail_at_source_enabled,
+    )
+
+    if not tail_at_source_enabled():
+        return []
+    from sglang_tpu.models.deepseek_v41 import decoder_replay
+
+    # Plugin load (outside any forward): model init checks it under the env.
+    decoder_replay._HC_STATE_HOOK_REGISTERED = True
+    return [
+        (
+            "sglang.srt.models.deepseek_v4_mhc.HcState.materialized",
+            record_final_hc_state,
+            HookType.AROUND,
+        )
     ]

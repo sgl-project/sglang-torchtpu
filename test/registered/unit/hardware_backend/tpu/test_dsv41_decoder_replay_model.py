@@ -42,7 +42,7 @@ from sglang.srt.layers.attention.dsv4.dsv41_sparse import (
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.models.deepseek_v4 import DeepseekV4Model
-from sglang.srt.models.deepseek_v4_mhc import HcState
+from sglang.srt.models.deepseek_v4_mhc import HcNormed, HcState
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.models.deepseek_v41 import decoder_replay
 from sglang_tpu.models.deepseek_v41.attention_backend import (
@@ -360,11 +360,27 @@ class _StubLayer(nn.Module):
         # Read when the model materializes its last state; the stub's is plain.
         self.hc_cfg = None
 
+    # SHORTCUT: like the TPU fused mHC post, each layer's post also hands the next
+    # layer its normed attention input (HcState.input), computed in a way the
+    # residual and pre alone do not give back.
+    shortcut = False
+
+    def attn_input(self, state):
+        """The attention input; core's tail-source write reads it through
+        ``mhc.combine(layer.attn_hc, state)`` (patched in _Run.forward)."""
+        if isinstance(state.input, HcNormed):
+            return state.input.rows
+        return self.norm(state.residual.float().mean(1)).to(torch.bfloat16)
+
+    @property
+    def attn_hc(self):
+        return SimpleNamespace(stub_layer=self)
+
     def forward_hc_pre_from_prev(self, *, positions, state, forward_batch, **_):
         hidden_states = state.residual
         backend = self._backend()
         attn = self.self_attn
-        x = self.norm(hidden_states.float().mean(1)).to(torch.bfloat16)
+        x = self.attn_input(state)
         q_lora = _rowwise(x, attn.wqa).to(torch.bfloat16)
         if attn.compressor is not None or attn.indexer is not None:
             backend.forward_low_ratio_sources(
@@ -398,6 +414,11 @@ class _StubLayer(nn.Module):
         )
         h = (h + y[:, None, :]).to(torch.bfloat16)
         pre = torch.softmax(h.float().mean(-1), -1)
+        if _StubLayer.shortcut:
+            # Weighted by a pre the state does not carry: not rebuildable.
+            fused_pre = torch.softmax(-h.float().amax(-1), -1)
+            rows = (h.float() * fused_pre[:, :, None]).sum(1) * 1.25
+            return HcState(h, pre, HcNormed(self.norm(rows).to(torch.bfloat16)))
         return HcState(h, pre)
 
 
@@ -448,7 +469,16 @@ def _loc(slot: int, pos):
 class _Run:
     """One model + backend + pool, fed the same chunked prefill."""
 
-    def __init__(self, testcase, *, mode: str, window: bool, seed: int = 0):
+    def __init__(
+        self,
+        testcase,
+        *,
+        mode: str,
+        window: bool,
+        seed: int = 0,
+        tail_at_source: bool = False,
+        aux_layers=AUX_LAYERS,
+    ):
         self.mode = mode
         torch.manual_seed(seed)
         g = torch.Generator().manual_seed(seed)
@@ -499,13 +529,16 @@ class _Run:
         )
         for layer in model.layers:
             be.rope_owners[layer.self_attn.layer_id] = layer.self_attn
-        model.late_layer_start = None if mode == "full" else LATE
-        # As start_tail_after_last_source leaves them on TPU, without vision.
-        model.tail_writes_source_kv = False
+        # As start_tail_after_last_source leaves them on TPU, without vision:
+        # after the last kv_source layer, or at it (SGLANG_TPU_DSV41_TAIL_AT_SOURCE,
+        # the source's KV and index K written for every row by write_tail_source_kv).
+        late = LATE - 1 if tail_at_source else LATE
+        model.late_layer_start = None if mode == "full" else late
+        model.tail_writes_source_kv = tail_at_source and mode != "full"
         model.late_layer_vl_routing = False
         model.use_fused_mhc_post_pre = False
         model.config = SimpleNamespace(model_type="deepseek_v41", vision_n_layers=0)
-        model.dspark_layers_to_capture = AUX_LAYERS
+        model.dspark_layers_to_capture = list(aux_layers)
         model.hc_pre_from_prev_sublayer = True
         model.norm = RMSNorm(H, EPS)
         model._can_run_tbo = lambda fb: False
@@ -590,6 +623,17 @@ class _Run:
                 "sglang.kernels.ops.layernorm.mhc.mhc_combine",
                 lambda x, pre, hc, dtype: tpu_dsv41_hc_combine(None, x, pre, hc, dtype),
             ),
+            patch("sglang.srt.models.deepseek_v4_mhc.combine", _stub_combine),
+            # The plugin hook TAIL_AT_SOURCE registers (decoder_replay_sync).
+            patch.object(
+                HcState,
+                "materialized",
+                _wrap_fn(
+                    HcState.materialized,
+                    decoder_replay.record_final_hc_state,
+                    HookType.AROUND,
+                ),
+            ),
             torch.no_grad(),
         ):
             if head:
@@ -603,6 +647,22 @@ class _Run:
         self.backend.head_full_layout = None
         self.backend.forward_metadata = None
         return hidden, pre_hc, aux, rows, positions
+
+
+_real_combine = __import__(
+    "sglang.srt.models.deepseek_v4_mhc", fromlist=["combine"]
+).combine
+
+
+def _stub_combine(hc, state, quantized=None):
+    """A stub layer's attention input (what its own forward computes). A state
+    carrying a fused post's normed input goes through the real mhc.combine, whose
+    shortcut branch returns it (the stub layers have no real HcSubLayer, so the
+    recomputing branch is not run here)."""
+    layer = getattr(hc, "stub_layer", None)
+    if layer is None or isinstance(state.input, HcNormed):
+        return _real_combine(hc, state, quantized)
+    return layer.attn_input(state)
 
 
 def _captures(aux):
@@ -691,16 +751,35 @@ class TestDecoderReplayModel(CustomTestCase):
 
     window = False
     rule = "chunk"
+    # SGLANG_TPU_DSV41_TAIL_AT_SOURCE: the tail starts at the last kv_source layer.
+    tail_at_source = False
+    aux_layers = AUX_LAYERS
+
+    @property
+    def late(self):
+        return LATE - 1 if self.tail_at_source else LATE
 
     def setUp(self):
         from sglang_tpu.envs import envs as tpu_envs
 
-        ctx = tpu_envs.SGLANG_TPU_DSV41_DECODER_REPLAY_ROWS.override(self.rule)
-        ctx.__enter__()
-        self.addCleanup(ctx.__exit__, None, None, None)
+        for ctx in (
+            tpu_envs.SGLANG_TPU_DSV41_DECODER_REPLAY_ROWS.override(self.rule),
+            tpu_envs.SGLANG_TPU_DSV41_TAIL_AT_SOURCE.override(self.tail_at_source),
+        ):
+            ctx.__enter__()
+            self.addCleanup(ctx.__exit__, None, None, None)
+
+    def _new_run(self, mode):
+        return _Run(
+            self,
+            mode=mode,
+            window=self.window,
+            tail_at_source=self.tail_at_source,
+            aux_layers=self.aux_layers,
+        )
 
     def _run(self, mode, buckets=(None, None)):
-        run = _Run(self, mode=mode, window=self.window)
+        run = self._new_run(mode)
         outs = [
             run.forward(CHUNK1, bucket=buckets[0]),
             run.forward(CHUNK2, bucket=buckets[1]),
@@ -778,7 +857,7 @@ class TestDecoderReplayModel(CustomTestCase):
                 )
 
         # Decoder layers' SWA state on the decoder rows: REPLAY == FLOORED.
-        for layer in range(LATE, len(RATIOS)):
+        for layer in range(self.late, len(RATIOS)):
             for slot, pos in self._decoder_positions().items():
                 rows = self._swa_rows(slot, pos)
                 a = replay.pool.get_swa_pages(layer).view(-1, 512)[rows]
@@ -799,7 +878,7 @@ class TestDecoderReplayModel(CustomTestCase):
                 for slot, t in _TOKENS.items()
             ]
         )
-        for layer in range(LATE):
+        for layer in range(self.late):
             a = replay.pool.get_swa_pages(layer).view(-1, 512)[written]
             b = full.pool.get_swa_pages(layer).view(-1, 512)[written]
             self.assertTrue(torch.equal(a, b), msg=f"encoder SWA layer {layer}")
@@ -827,7 +906,7 @@ class TestDecoderReplayModel(CustomTestCase):
         from sglang_tpu.envs import envs as tpu_envs
 
         RefCsa2.tilings.clear()
-        run = _Run(self, mode="replay", window=self.window)
+        run = self._new_run("replay")
         with tpu_envs.SGLANG_TPU_DSV41_DECODER_REPLAY_ROWS.override("prompt"):
             hidden, pre_hc, aux, rows, positions = run.forward(
                 [_chunk(1, 0, 300)], bucket=0
@@ -835,18 +914,32 @@ class TestDecoderReplayModel(CustomTestCase):
         self.assertIsNone(rows)
         # No tail: nothing to scatter, but the head still reads the identity.
         self.assertTrue(run.head_full_layout)
-        self.assertEqual(len(RefCsa2.tilings), LATE)  # encoder attention only
+        self.assertEqual(len(RefCsa2.tilings), self.late)  # encoder attention only
         self.assertEqual(tuple(hidden.shape), (303, H))
         self.assertEqual(tuple(pre_hc.shape), (303, HC * H))
         self.assertTrue(bool(torch.isfinite(hidden).all()))
-        self.assertEqual(len(aux), len(AUX_LAYERS))
-        for layer, t in zip(AUX_LAYERS, aux):
+        self.assertEqual(len(aux), len(self.aux_layers))
+        for layer, t in zip(self.aux_layers, aux):
             self.assertEqual(tuple(t.shape), (303, H))
-            if layer >= LATE:
+            if layer >= self.late:
                 self.assertEqual(int(t.abs().sum()), 0)
-        full = _Run(self, mode="full", window=self.window)
+        full = _Run(self, mode="full", window=self.window, aux_layers=self.aux_layers)
         full.forward([_chunk(1, 0, 300)])
-        for layer in range(LATE):
+        # Every kv_source's compressed main KV and index K cover every row, the
+        # tail-source layer's too (written on this fast path under TAIL_AT_SOURCE).
+        for source in KV_SOURCES:
+            for x, y in zip(
+                run.pool.get_main_kv(source), full.pool.get_main_kv(source)
+            ):
+                self.assertTrue(torch.equal(x, y), msg=f"main KV {source}")
+            self.assertTrue(
+                torch.equal(
+                    run.pool.get_index_k(source), full.pool.get_index_k(source)
+                ),
+                msg=f"index K {source}",
+            )
+        self.assertIsNone(run.backend.tail_source_kv_layer_id)
+        for layer in range(self.late):
             rows_ = self._swa_rows(1, torch.arange(300)[-128:])
             self.assertTrue(
                 torch.equal(
@@ -873,12 +966,12 @@ class TestDecoderReplayModel(CustomTestCase):
                 self.subTest(mode=mode, bucket=bucket),
                 tpu_envs.SGLANG_TPU_DSV41_DECODER_REPLAY_ROWS.override("prompt"),
             ):
-                run = _Run(self, mode=mode, window=self.window)
+                run = self._new_run(mode)
                 seen = run.forward(chunk, bucket=bucket, head=True)
                 rows = sum(n for _, _, n, _, _ in chunk) + 3
                 self.assertEqual(seen["input_ids"].shape[0], rows)
                 self.assertEqual(tuple(seen["hidden"].shape), (rows, H))
-                self.assertEqual(len(seen["aux"]), len(AUX_LAYERS))
+                self.assertEqual(len(seen["aux"]), len(self.aux_layers))
                 for t in seen["aux"]:
                     self.assertEqual(t.shape[0], rows)
                 self.assertIsNone(seen["head_full_layout_after"])
@@ -887,7 +980,7 @@ class TestDecoderReplayModel(CustomTestCase):
         """Ratio-1 decoder calls on the tail rows ask for the extend CSA2 tiling;
         full-row calls keep the default."""
         RefCsa2.tilings.clear()
-        run = _Run(self, mode="replay", window=self.window)
+        run = self._new_run("replay")
         _, _, _, _, positions = run.forward(CHUNK1, bucket=512)
         # The rows came back in the full layout: the head reads the identity.
         self.assertTrue(run.head_full_layout)
@@ -912,7 +1005,7 @@ class TestDecoderReplayModel(CustomTestCase):
         which must be defined."""
         from sglang_tpu.envs import envs as tpu_envs
 
-        run = _Run(self, mode="replay", window=self.window)
+        run = self._new_run("replay")
         with tpu_envs.SGLANG_TPU_DSV41_DECODER_REPLAY_ROWS.override("prompt"):
             hidden, pre_hc, *_ = run.forward(
                 [_chunk(1, 0, 300), _chunk(3, 0, 200)], bucket=128
@@ -948,6 +1041,206 @@ class TestDecoderReplayModelPromptRule(TestDecoderReplayModel):
 class TestDecoderReplayModelPromptRuleRequestWindow(TestDecoderReplayModel):
     window = True
     rule = "prompt"
+
+
+class _BucketZeroSequence:
+    """TAIL_AT_SOURCE downstream of bucket-0 steps, on one pool per run: two
+    mid-prompt bucket-0 chunks (no decoder rows: the fast path writes the source
+    layer's KV and index K), the final chunk (decoder rows: the source selects
+    over that index K), then a 1-token and a 6-token extend standing in for
+    decode / verify (the fixture builds EXTEND batches only). After every step
+    every kv_source's main KV and index K equal FULL bit for bit, and the decoder
+    rows of REPLAY equal FLOORED (every row through the tail, same floors)."""
+
+    def test_bucket0_steps_then_tail_then_decode(self):
+        from sglang_tpu.envs import envs as tpu_envs
+
+        def step(start, count):
+            fill = max(_TOKENS[1].shape[0], start + count)
+            ids = torch.randint(
+                0, 4096, (count,), generator=torch.Generator().manual_seed(start)
+            )
+            if start + count <= _TOKENS[1].shape[0]:
+                ids = _TOKENS[1][start : start + count]
+            return [(1, start, count, fill, ids)]
+
+        steps = [
+            (step(0, 200), 0),
+            (step(200, 200), 0),
+            (step(400, 200), None),
+            (step(600, 1), None),
+            (step(601, 6), None),
+        ]
+        with tpu_envs.SGLANG_TPU_DSV41_DECODER_REPLAY_ROWS.override("prompt"):
+            replay, floored, full = (
+                self._new_run(m) for m in ("replay", "floored", "full")
+            )
+            for i, (chunk, bucket) in enumerate(steps):
+                r = replay.forward(chunk, bucket=bucket)
+                f = floored.forward(chunk)
+                full.forward(chunk)
+                mask = self._decoder_row_mask(r[4], chunk)
+                if bucket == 0:
+                    self.assertIsNone(r[3])
+                    self.assertFalse(bool(mask.any()))
+                for a, b in ((r[0], f[0]), (r[1], f[1])):
+                    self.assertTrue(torch.equal(a[mask], b[mask]), msg=f"step {i}")
+                for la, lb in zip(r[2], f[2]):
+                    self.assertTrue(torch.equal(la[mask], lb[mask]), msg=f"step {i}")
+                for source in KV_SOURCES:
+                    for x, y in zip(
+                        replay.pool.get_main_kv(source), full.pool.get_main_kv(source)
+                    ):
+                        self.assertTrue(
+                            torch.equal(x, y), msg=f"step {i} main KV {source}"
+                        )
+                    self.assertTrue(
+                        torch.equal(
+                            replay.pool.get_index_k(source),
+                            full.pool.get_index_k(source),
+                        ),
+                        msg=f"step {i} index K {source}",
+                    )
+
+
+class _BucketZeroExtras:
+    """TAIL_AT_SOURCE bucket-0 extras: a two-request bucket-0 chunk writes every
+    row's source KV, and the fast path writes no module global (Dynamo: no
+    STORE_GLOBAL inside the compiled forward)."""
+
+    def test_multi_request_bucket0_and_no_module_global_writes(self):
+        from sglang_tpu.envs import envs as tpu_envs
+
+        chunk = [_chunk(1, 0, 300), _chunk(3, 0, 200)]
+        run = self._new_run("replay")
+        names = {
+            k: v
+            for k, v in vars(decoder_replay).items()
+            if not (k.startswith("__") or callable(v))
+        }
+        before = {k: id(v) for k, v in names.items()}
+        with tpu_envs.SGLANG_TPU_DSV41_DECODER_REPLAY_ROWS.override("prompt"):
+            _, _, _, rows, _ = run.forward(chunk, bucket=0)
+        after = {
+            k: id(v)
+            for k, v in vars(decoder_replay).items()
+            if not (k.startswith("__") or callable(v))
+        }
+        self.assertEqual(before, after)
+        self.assertIsNone(rows)
+        self.assertIsNone(run.backend.final_hc_state)
+        full = _Run(self, mode="full", window=self.window, aux_layers=self.aux_layers)
+        full.forward(chunk)
+        for source in KV_SOURCES:
+            for x, y in zip(
+                run.pool.get_main_kv(source), full.pool.get_main_kv(source)
+            ):
+                self.assertTrue(torch.equal(x, y), msg=f"main KV {source}")
+            self.assertTrue(
+                torch.equal(run.pool.get_index_k(source), full.pool.get_index_k(source))
+            )
+
+
+class TestDecoderReplayModelTailAtSource(
+    _BucketZeroExtras, _BucketZeroSequence, TestDecoderReplayModel
+):
+    """SGLANG_TPU_DSV41_TAIL_AT_SOURCE: the tail starts at the last kv_source
+    layer (3 here, as layer 20 in V4.1), which is also the index and candidate
+    source. Its compressed main KV and index K are written for every row before
+    the tail (also on the bucket-0 fast path) and equal FULL bit for bit; it
+    selects and publishes candidates on the tail rows; REPLAY equals FLOORED on
+    the decoder rows, its SWA included."""
+
+    tail_at_source = True
+
+
+class TestDecoderReplayModelTailAtSourceRequestWindow(
+    _BucketZeroExtras, _BucketZeroSequence, TestDecoderReplayModel
+):
+    """The default serving configuration: chunk rule with encoder SWA bounded
+    replay (request-window SWA rings)."""
+
+    tail_at_source = True
+    window = True
+
+
+class TestDecoderReplayModelTailAtSourcePromptRuleRequestWindow(TestDecoderReplayModel):
+    tail_at_source = True
+    window = True
+    rule = "prompt"
+
+
+class TestDecoderReplayModelTailAtSourceCapture(TestDecoderReplayModelTailAtSource):
+    """TAIL_AT_SOURCE with a DSpark capture at the source layer itself (the real
+    checkpoint captures 37/38/39, so robustness only): on bucket-0 steps its aux
+    rows are zeros like every decoder layer's, on tail steps its tail rows match
+    FLOORED, across the bucket-0 -> tail transition of the sequence test."""
+
+    aux_layers = [2, 3, 6, 7]
+
+
+class TestDecoderReplayModelTailAtSourceShortcut(
+    _BucketZeroSequence, TestDecoderReplayModel
+):
+    """TAIL_AT_SOURCE with a fused-post mHC shortcut: each layer's post hands the
+    next its normed input (HcState.input) under a pre the state does not keep. The
+    bucket-0 write must read that shortcut (the loop's final state), not rebuild
+    the input from the returned residual and pre."""
+
+    tail_at_source = True
+
+    def setUp(self):
+        super().setUp()
+        _StubLayer.shortcut = True
+        self.addCleanup(setattr, _StubLayer, "shortcut", False)
+
+    def test_bucket0_input_equals_the_tail_entry_input(self):
+        """The source input the bucket-0 fast path writes from (the loop's final
+        state through the real mhc.combine shortcut) equals what core's tail
+        entry passes for the same chunk (a padding-only tail, bucket 128)."""
+        from sglang_tpu.envs import envs as tpu_envs
+
+        seen = {}
+        for bucket in (0, 128):
+            run = self._new_run("replay")
+            real = run.backend.write_tail_source_kv
+
+            def record(*, x, bucket=bucket, real=real, **kw):
+                seen[bucket] = x.clone()
+                return real(x=x, **kw)
+
+            run.backend.write_tail_source_kv = record
+            with tpu_envs.SGLANG_TPU_DSV41_DECODER_REPLAY_ROWS.override("prompt"):
+                run.forward([_chunk(1, 0, 300)], bucket=bucket)
+        self.assertEqual(set(seen), {0, 128})
+        self.assertTrue(torch.equal(seen[0], seen[128]))
+
+    def test_bucket0_write_rebuilt_from_residual_and_pre_is_wrong(self):
+        """Negative control: rebuilding the source input from (residual, pre),
+        what the loop returns, writes a different main KV than FULL."""
+        from sglang_tpu.envs import envs as tpu_envs
+
+        real = decoder_replay._run_capturing_final_state
+
+        def rebuilt(original, captured, model, *args):
+            out = real(original, captured, model, *args)
+            captured[:] = [HcState(captured[0].residual, captured[0].pre)]
+            return out
+
+        run = self._new_run("replay")
+        with (
+            patch.object(decoder_replay, "_run_capturing_final_state", rebuilt),
+            tpu_envs.SGLANG_TPU_DSV41_DECODER_REPLAY_ROWS.override("prompt"),
+        ):
+            run.forward([_chunk(1, 0, 300)], bucket=0)
+        full = _Run(self, mode="full", window=self.window, aux_layers=self.aux_layers)
+        full.forward([_chunk(1, 0, 300)])
+        source = max(KV_SOURCES)
+        same = all(
+            torch.equal(x, y)
+            for x, y in zip(run.pool.get_main_kv(source), full.pool.get_main_kv(source))
+        )
+        self.assertFalse(same)
 
 
 if __name__ == "__main__":

@@ -817,6 +817,13 @@ class TpuEnvs:
     # SGLANG_SHARED_EXPERT_TP1=1 (checked at startup). Read when the plugin
     # hooks are built; False registers nothing.
     SGLANG_TPU_DSV41_FUSED_EP = EnvBool(False)
+    # Decoder SWA bounded replay: start the decoder tail at the last kv_source layer
+    # (core's boundary) instead of after it. That layer's compressed KV
+    # and index K are written for every row first (write_tail_source_kv); its
+    # attention, selection, MoE and mHC then run on the tail rows only. Read at
+    # plugin load (it registers the HcState.materialized hook) and at model init;
+    # set it before the plugin loads (model init refuses it otherwise).
+    SGLANG_TPU_DSV41_TAIL_AT_SOURCE = EnvBool(False)
     # Fused EP MoE v2: build the routing plan in one Pallas kernel
     # (moe/pallas/fused_moe_v2/plan_kernel.py) instead of the XLA plan, where the
     # shape fits it (decode/verify buckets with the sharded plan).

@@ -1352,3 +1352,235 @@ class TestLateLayerDp(CustomTestCase):
             HookRegistry.reset()
             for mod, name, value in bound:
                 setattr(mod, name, value)
+
+
+def _tail_at_source(on: bool):
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_DSV41_TAIL_AT_SOURCE.override(on)
+
+
+_V41 = dict(
+    kv_source_layer_ids=[2, 8, 14, 20],
+    engram_layer_ids=[1, 14],
+    compress_ratios=[0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0],
+    num_hidden_layers=40,
+    candidate_source_layer_id=20,
+    index_source_layer_ids=[2, 8, 14, 20, 24, 28, 32, 36],
+)
+
+
+class TestTailAtSource(CustomTestCase):
+    """SGLANG_TPU_DSV41_TAIL_AT_SOURCE (default off): the decoder tail starts at
+    the last kv_source layer, as core starts it. One test per place
+    that assumed the tail starts after it."""
+
+    def test_hook_keeps_core_boundary_only_when_on(self):
+        from unittest.mock import patch
+
+        from sglang_tpu.models.deepseek_v41 import decoder_replay
+        from sglang_tpu.models.deepseek_v41.decoder_replay import (
+            start_tail_after_last_source,
+        )
+
+        with (
+            _tail_at_source(True),
+            patch.object(decoder_replay, "_HC_STATE_HOOK_REGISTERED", True),
+        ):
+            model = SimpleNamespace(tail_writes_source_kv=True, late_layer_start=20)
+            start_tail_after_last_source(None, model)
+            self.assertEqual(
+                (model.tail_writes_source_kv, model.late_layer_start), (True, 20)
+            )
+        with _tail_at_source(False):
+            model = SimpleNamespace(tail_writes_source_kv=True, late_layer_start=20)
+            start_tail_after_last_source(None, model)
+            self.assertEqual(
+                (model.tail_writes_source_kv, model.late_layer_start), (False, 21)
+            )
+
+    def test_model_init_refuses_the_env_without_the_state_hook(self):
+        """The env is read at plugin load for the HcState.materialized hook; set
+        only later, model init refuses it instead of failing mid-forward."""
+        from unittest.mock import patch
+
+        from sglang_tpu.models.deepseek_v41 import decoder_replay
+
+        with (
+            _tail_at_source(True),
+            patch.object(decoder_replay, "_HC_STATE_HOOK_REGISTERED", False),
+            self.assertRaises(RuntimeError),
+        ):
+            decoder_replay.start_tail_after_last_source(
+                None, SimpleNamespace(tail_writes_source_kv=True, late_layer_start=20)
+            )
+
+    def test_hook_specs_register_the_state_hook_only_under_the_env(self):
+        from unittest.mock import patch
+
+        from sglang_tpu.models.deepseek_v41 import decoder_replay, decoder_replay_sync
+
+        # Registration flips the module flag; keep it local to this test.
+        guard = patch.object(decoder_replay, "_HC_STATE_HOOK_REGISTERED", False)
+        guard.start()
+        self.addCleanup(guard.stop)
+        with _tail_at_source(False):
+            self.assertEqual(decoder_replay_sync._tail_at_source_hook_specs(), [])
+        with _tail_at_source(True):
+            (spec,) = decoder_replay_sync._tail_at_source_hook_specs()
+            self.assertTrue(spec[0].endswith("HcState.materialized"))
+
+    def test_decoder_tail_start_matches_the_model(self):
+        from sglang_tpu.models.deepseek_v41.decoder_replay import decoder_tail_start
+
+        cfg = SimpleNamespace(**_V41)
+        with _tail_at_source(False):
+            self.assertEqual(decoder_tail_start(cfg), 21)
+        with _tail_at_source(True):
+            self.assertEqual(decoder_tail_start(cfg), 20)
+
+    def test_startup_check_admits_the_source_as_first_tail_layer(self):
+        """(1) The last kv_source / candidate source may be the first tail layer
+        under the env; any other stateful decoder layer is still refused."""
+        cfg = SimpleNamespace(**_V41)
+        with _tail_at_source(True):
+            backend._check_decoder_replay(cfg)
+            for bad in (
+                dict(engram_layer_ids=[1, 20]),
+                dict(engram_layer_ids=[1, 30]),
+                dict(candidate_source_layer_id=24),
+                dict(
+                    compress_ratios=[0, 0] + [2] * 18 + [1] * 10 + [2] * 10 + [0, 0, 0]
+                ),
+            ):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    backend._check_decoder_replay(
+                        SimpleNamespace(**{**vars(cfg), **bad})
+                    )
+
+    def test_startup_check_needs_the_source_to_publish(self):
+        """The tail carries no earlier selection in, so the first tail layer must
+        be the candidate source and the latest index source of each decoder
+        ratio; refused otherwise (only under the env)."""
+        cfg = SimpleNamespace(**_V41)
+        bad_candidate = SimpleNamespace(**{**_V41, "candidate_source_layer_id": 14})
+        # A ratio-1 index source before layer 20 that the decoder would read.
+        early_ratio1 = SimpleNamespace(
+            **{
+                **_V41,
+                "compress_ratios": [0, 0] + [2] * 16 + [1] * 22 + [0, 0, 0],
+                "index_source_layer_ids": [2, 8, 14, 18, 24, 28, 32, 36],
+                "kv_source_layer_ids": [2, 8, 14, 20],
+            }
+        )
+        # The source is not an index source at all.
+        not_indexed = SimpleNamespace(
+            **{**_V41, "index_source_layer_ids": [2, 8, 14, 24, 28, 32, 36]}
+        )
+        with _tail_at_source(True):
+            backend._check_decoder_replay(cfg)
+            for bad in (bad_candidate, early_ratio1, not_indexed):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    backend._check_decoder_replay(bad)
+        with _tail_at_source(False):
+            # Off: the candidate at 14 is an ordinary encoder layer.
+            backend._check_decoder_replay(bad_candidate)
+
+    def test_decoder_sets_follow_the_tail_start(self):
+        """(1) decoder_low_ratios and the per-layer gather groups come from the
+        tail start: at 20 the ratio-1 group starting at layer 20 leaves the
+        encoder groups (layer 20 gathers per layer inside the tail)."""
+        groups = {2: (2, 19), 20: (20, 39)}
+        common = dict(
+            low_ratios=(1, 2),
+            compress_ratios=_V41["compress_ratios"],
+            num_hidden_layers=40,
+            gather_groups=groups,
+            decoder_replay=True,
+        )
+        ratios, after = backend._decoder_tail_sets(late=21, **common)
+        self.assertEqual((ratios, after), ((1,), {2: (2, 19), 20: (20, 20)}))
+        ratios, at = backend._decoder_tail_sets(late=20, **common)
+        self.assertEqual((ratios, at), ((1,), {2: (2, 19)}))
+
+    def _tail_backend(self, source_id):
+        be = object.__new__(backend.DSV41TPUAttnBackend)
+        be.decoder_low_ratios = (1,)
+        be.tail_source_kv_layer_id = source_id
+        tail = SimpleNamespace(
+            valid=torch.tensor([True, True]), selected={}, candidates=None
+        )
+        be.forward_metadata = SimpleNamespace(
+            tail=tail,
+            tail_gather=torch.tensor([1, 2], dtype=torch.int32),
+            selected={1: torch.arange(12, dtype=torch.int32).view(3, 4)},
+            candidates=torch.arange(6, dtype=torch.int32).view(3, 2),
+        )
+        return be, tail
+
+    def test_tail_entry_carries_no_source_selection_under_the_env(self):
+        """(2) The source layer selects and publishes on the tail rows itself:
+        entering the tail gathers neither its selection nor its candidates."""
+        from unittest.mock import patch
+
+        from sglang.srt.layers import dp_attention
+
+        with patch.object(dp_attention, "is_dp_attention_enabled", lambda: False):
+            be, tail = self._tail_backend(source_id=20)
+            be.enter_late_layer_tail(SimpleNamespace())
+            self.assertEqual(tail.selected, {})
+            self.assertIsNone(tail.candidates)
+            # Default: the all-row source's selection and candidates carry over.
+            be, tail = self._tail_backend(source_id=None)
+            be.enter_late_layer_tail(SimpleNamespace())
+            self.assertEqual(tail.selected[1].tolist(), [[4, 5, 6, 7], [8, 9, 10, 11]])
+            self.assertEqual(tail.candidates.tolist(), [[2, 3], [4, 5]])
+
+    def _sources_backend(self, source_id):
+        be = object.__new__(backend.DSV41TPUAttnBackend)
+        be.tail_source_kv_layer_id = source_id
+        calls = []
+        metadata = SimpleNamespace(positions=torch.zeros(3))
+        be.get_or_create_metadata = lambda fb: metadata
+        be._compress_and_publish = lambda **kw: calls.append("compress")
+        be._select = lambda **kw: calls.append("select")
+        return be, calls
+
+    def test_source_tail_pass_skips_its_compressor(self):
+        """(4) Inside the tail the source layer only selects: its main KV and
+        index K (both written by the compressor) were written for every row by
+        write_tail_source_kv, so replay rows are not published twice."""
+        layer = SimpleNamespace(layer_id=20, compressor=object(), indexer=object())
+        fb = SimpleNamespace(forward_mode=SimpleNamespace(is_idle=lambda: False))
+        x = torch.zeros(3, 4)
+        be, calls = self._sources_backend(source_id=20)
+        be.forward_low_ratio_sources(
+            layer=layer, x=x, q_lora=x, positions=None, forward_batch=fb
+        )
+        self.assertEqual(calls, ["select"])
+        be, calls = self._sources_backend(source_id=None)
+        be.forward_low_ratio_sources(
+            layer=layer, x=x, q_lora=x, positions=None, forward_batch=fb
+        )
+        self.assertEqual(calls, ["compress", "select"])
+
+    def test_write_tail_source_kv_compresses_every_row_without_selecting(self):
+        layer = SimpleNamespace(layer_id=20, compressor=object(), indexer=object())
+        fb = SimpleNamespace(forward_mode=SimpleNamespace(is_idle=lambda: False))
+        be, calls = self._sources_backend(source_id=None)
+        be.write_tail_source_kv(
+            layer=layer, x=torch.zeros(3, 4), positions=None, forward_batch=fb
+        )
+        self.assertEqual((calls, be.tail_source_kv_layer_id), (["compress"], 20))
+        # A rank with no rows writes nothing but still marks the source.
+        be, calls = self._sources_backend(source_id=None)
+        be.write_tail_source_kv(
+            layer=layer, x=torch.zeros(0, 4), positions=None, forward_batch=fb
+        )
+        self.assertEqual((calls, be.tail_source_kv_layer_id), ([], 20))
+
+    def test_tail_exit_clears_the_source_mark(self):
+        be, _ = self._tail_backend(source_id=20)
+        be._decoder_tail = None
+        be.exit_late_layer_tail((be.forward_metadata, None), SimpleNamespace())
+        self.assertIsNone(be.tail_source_kv_layer_id)

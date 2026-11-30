@@ -385,14 +385,64 @@ class DecoderTail:
         return out.squeeze(-1)
 
 
+def tail_at_source_enabled() -> bool:
+    """SGLANG_TPU_DSV41_TAIL_AT_SOURCE: the decoder tail starts at the last
+    kv_source layer, as core starts it."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_TAIL_AT_SOURCE.get())
+
+
+def decoder_tail_start(config) -> int:
+    """First decoder-tail layer: the last kv_source layer under
+    SGLANG_TPU_DSV41_TAIL_AT_SOURCE, else the layer after it. Matches the model's
+    late_layer_start once start_tail_after_last_source has run."""
+    last = max(config.kv_source_layer_ids or (0,))
+    return last if tail_at_source_enabled() else last + 1
+
+
+_LOGGED_TAIL_AT_SOURCE: set = set()
+
+
+def _log_tail_at_source(late_layer_start: int, write_all_rows: str) -> None:
+    # Once per (layer, site); skipped under Dynamo, where the set update and the
+    # logger call would be traced side effects (as output_projection._log_engagement).
+    is_dynamo_compiling = getattr(torch.compiler, "is_dynamo_compiling", None)
+    if is_dynamo_compiling is not None and is_dynamo_compiling():
+        return
+    key = (late_layer_start, write_all_rows)
+    if key in _LOGGED_TAIL_AT_SOURCE:
+        return
+    _LOGGED_TAIL_AT_SOURCE.add(key)
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[dsv41][tail_at_source] late_layer_start=%d write_all_rows=%s",
+        late_layer_start,
+        write_all_rows,
+    )
+
+
 def start_tail_after_last_source(result, model, *args, **kwargs) -> None:
     """AFTER DeepseekV4Model.__init__: start the decoder tail after the last
-    kv_source layer. Core starts it at that layer and has the CUDA backend write
-    its compressed KV for every row (write_tail_source_kv); this backend runs that
-    layer on every row instead, so its main KV covers all of them."""
-    if model.tail_writes_source_kv:
-        model.tail_writes_source_kv = False
-        model.late_layer_start += 1
+    kv_source layer. Core starts it at that layer and has the backend write its
+    compressed KV for every row (write_tail_source_kv); by default this backend
+    runs that layer on every row instead, so its main KV covers all of them.
+    SGLANG_TPU_DSV41_TAIL_AT_SOURCE keeps core's boundary: the TPU backend's
+    write_tail_source_kv writes the layer's main KV and index K for every row."""
+    if not model.tail_writes_source_kv:
+        return
+    if tail_at_source_enabled():
+        if not _HC_STATE_HOOK_REGISTERED:
+            raise RuntimeError(
+                "SGLANG_TPU_DSV41_TAIL_AT_SOURCE=1 needs the HcState.materialized hook "
+                "(decoder_replay_sync._tail_at_source_hook_specs), registered at plugin "
+                "load; set the env before the plugin loads"
+            )
+        _log_tail_at_source(model.late_layer_start, "core_tail_entry")
+        return
+    model.tail_writes_source_kv = False
+    model.late_layer_start += 1
 
 
 def lockstep_late_layer_dp_counts(
@@ -433,6 +483,9 @@ def skip_empty_decoder(
     from sglang.srt.model_executor.forward_context import get_attn_backend
 
     start = getattr(model, "late_layer_start", None)
+    if start is not None and getattr(model, "tail_writes_source_kv", False):
+        capture = start in (getattr(model, "dspark_layers_to_capture", None) or ())
+        _log_tail_at_source(start, f"dspark_capture_at_source={capture}")
     if start is None or not getattr(get_attn_backend(), "skips_decoder", False):
         return original(
             model,
@@ -446,19 +499,41 @@ def skip_empty_decoder(
         )
     end = model.end_layer
     model.end_layer = min(end, start)
+    write_source = getattr(model, "tail_writes_source_kv", False) and start < end
+    captured = []
     try:
-        out = original(
-            model,
-            positions,
-            hidden_states,
-            forward_batch,
-            input_ids,
-            input_ids_global,
-            capture_dspark,
-            dspark_aux_hidden_states,
-        )
+        if write_source:
+            out = _run_capturing_final_state(
+                original,
+                captured,
+                model,
+                positions,
+                hidden_states,
+                forward_batch,
+                input_ids,
+                input_ids_global,
+                capture_dspark,
+                dspark_aux_hidden_states,
+            )
+        else:
+            out = original(
+                model,
+                positions,
+                hidden_states,
+                forward_batch,
+                input_ids,
+                input_ids_global,
+                capture_dspark,
+                dspark_aux_hidden_states,
+            )
     finally:
         model.end_layer = end
+    if write_source:
+        # The tail starts at the last kv_source layer (TAIL_AT_SOURCE): core
+        # writes that layer's compressed KV and index K for every row at the
+        # tail entry, which this bucket never reaches. Write them here, from the
+        # same combined input core would pass, or later steps read unwritten KV.
+        write_source_kv_all_rows(model, start, captured, positions, forward_batch)
     if capture_dspark:
         rows = hidden_states.shape[0]
         width = hidden_states.shape[-1]
@@ -466,6 +541,74 @@ def skip_empty_decoder(
             if start <= i < end:
                 dspark_aux_hidden_states.append(hidden_states.new_zeros((rows, width)))
     return out
+
+
+# Set when decoder_replay_sync registers record_final_hc_state (plugin load).
+_HC_STATE_HOOK_REGISTERED = False
+
+
+def record_final_hc_state(original, self, cfg):
+    """AROUND deepseek_v4_mhc.HcState.materialized (registered under
+    SGLANG_TPU_DSV41_TAIL_AT_SOURCE): while the active backend's capture slot is
+    armed (skip_empty_decoder), keep the state the call returns. The layer loop's
+    final call returns the state the next layer's attention combine reads,
+    including a fused post's normed input, which the loop's returned residual
+    and pre alone lose. Outside a forward (no context) it only forwards."""
+    from sglang.srt.model_executor import forward_context
+
+    out = original(self, cfg)
+    context = forward_context._current
+    slot = getattr(getattr(context, "attn_backend", None), "final_hc_state", None)
+    if slot is not None:
+        slot[:] = [out]
+    return out
+
+
+def _run_capturing_final_state(original, captured, model, *args):
+    """Run the layer loop with the backend's capture slot armed into ``captured``
+    (a backend attribute, not a module global: no STORE_GLOBAL in the forward)."""
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+
+    backend = get_attn_backend()
+    backend.final_hc_state = captured
+    try:
+        return original(model, *args)
+    finally:
+        backend.final_hc_state = None
+
+
+def write_source_kv_all_rows(model, layer_id, captured, positions, forward_batch):
+    """The last kv_source layer's compressed KV and index K for every row, as core
+    writes them at the tail entry (deepseek_v4 _forward_layers_hc_pre_from_prev)."""
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+    from sglang.srt.models import deepseek_v4_mhc as mhc
+
+    if not captured:
+        raise RuntimeError(
+            f"TAIL_AT_SOURCE: no layer state before layer {layer_id} to write its KV "
+            "(is the HcState.materialized hook registered?)"
+        )
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+        is_in_breakable_cuda_graph,
+    )
+
+    # Core writes the source KV through the bcg_ eager break inside a captured
+    # prefill graph; TPU decoder replay never runs one (check_tpu_dsv41_decoder_replay
+    # refuses the prefill CUDA graph), so the direct backend call is the only path.
+    assert not is_in_breakable_cuda_graph(), (
+        "TAIL_AT_SOURCE bucket-0 write inside a captured prefill graph"
+    )
+    source = model.layers[layer_id]
+    x = mhc.combine(source.attn_hc, captured[0])
+    backend = get_attn_backend()
+    backend.write_tail_source_kv(
+        layer=source.self_attn, x=x, positions=positions, forward_batch=forward_batch
+    )
+    # No tail pass of the layer follows in this bucket.
+    backend.tail_source_kv_layer_id = None
+    # A DSpark capture at this layer now reads zeros on non-tail rows (as for
+    # every decoder layer); logged so the draft's target layers can be checked.
+    _log_tail_at_source(layer_id, "bucket0_fast_path")
 
 
 def tail_gather_scatter_enabled() -> bool:
