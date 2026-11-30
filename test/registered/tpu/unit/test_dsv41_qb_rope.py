@@ -42,6 +42,13 @@ def _module():
 
 
 def test_fallback_formats_and_linear_behavior():
+    from sglang_tpu.envs import envs as tpu_envs
+
+    with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS.override(False):
+        _check_fallbacks()
+
+
+def _check_fallbacks():
     layer = _module()
     x = torch.empty(24, 1280, device="meta", dtype=torch.bfloat16)
     pos = torch.empty(24, device="meta", dtype=torch.int64)
@@ -79,11 +86,62 @@ def test_fallback_formats_and_linear_behavior():
     assert not supports_qb_rope(layer, x, pos, table)
 
 
+def test_small_verify_rows_need_the_flag():
+    from sglang_tpu.envs import envs as tpu_envs
+
+    layer = _module()
+    table = torch.empty(2**19, 128, device="meta")
+
+    def admits(tokens):
+        x = torch.empty(tokens, 1280, device="meta", dtype=torch.bfloat16)
+        pos = torch.empty(tokens, device="meta", dtype=torch.int64)
+        return supports_qb_rope(layer, x, pos, table)
+
+    with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS.override(False):
+        assert not admits(6) and not admits(12) and admits(24)
+    with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS.override(True):
+        assert admits(6) and admits(12) and admits(24)
+        assert not admits(7) and not admits(48)
+
+
+def test_small_rows_engagement_line(caplog):
+    import logging
+
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41.ops import qb_rope
+
+    layer = _module()
+    table = torch.empty(2**19, 128, device="meta")
+    x = torch.empty(12, 1280, device="meta", dtype=torch.bfloat16)
+    pos = torch.empty(12, device="meta", dtype=torch.int64)
+    qb_rope._LOGGED_SMALL_ROWS.clear()
+    with caplog.at_level(logging.INFO, logger=qb_rope.__name__):
+        with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS.override(True):
+            supports_qb_rope(layer, x, pos, table)
+            supports_qb_rope(layer, x, pos, table)  # logged once per bucket
+    lines = [
+        r.getMessage() for r in caplog.records if "qb_rope_small_rows" in r.getMessage()
+    ]
+    assert lines == ["[dsv41] site=qb_rope_small_rows tokens=12 used=True"]
+
+
 @pytest.mark.skipif(
     importlib.util.find_spec("torch_tpu") is None, reason="requires TorchTPU"
 )
-@pytest.mark.parametrize(("tokens", "packed"), [(24, False), (96, True)])
-def test_qb_rope_matches_channelwise_linear_and_rope(tokens, packed):
+@pytest.mark.parametrize(
+    ("tokens", "packed", "seed"),
+    [
+        (6, False, 137),
+        (6, True, 137),
+        (12, False, 137),
+        (12, True, 137),
+        (6, False, 7),
+        (12, True, 7),
+        (24, False, 137),
+        (96, True, 137),
+    ],
+)
+def test_qb_rope_matches_channelwise_linear_and_rope(tokens, packed, seed):
     import torch_tpu  # noqa: F401 - registers the TPU device
 
     from sglang_tpu.dsv4.dsv4_attention_backend import (
@@ -95,7 +153,7 @@ def test_qb_rope_matches_channelwise_linear_and_rope(tokens, packed):
 
     if get_pallas_tpu_device_kind() != "TPU7x":
         pytest.skip("requires TPU7x")
-    generator = torch.Generator().manual_seed(137)
+    generator = torch.Generator().manual_seed(seed)
     x = torch.randn(tokens, 1280, generator=generator).bfloat16()
     x[0] = 0
     x[1] *= 1e-11
