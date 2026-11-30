@@ -201,6 +201,7 @@ def oproj_a2a_call(
     group: tuple = (),
     ogate: bool = False,
     ogate_tok: bool = False,
+    presend: int = 0,
 ):
     """oproj_call with the gated-output a2a inside: (lyr_me [2] i32 (layer, rank), g8 [T, qd]
     e4m3 (this rank's heads of every row, token major), gs [1, T] f32 (their row scales),
@@ -229,7 +230,11 @@ def oproj_a2a_call(
     g8 / gs are the raw batched-RPA output o [Hkv, T * G, 128] bf16 and gate [T, qd] bf16; each
     destination's rows are gated 128 at a time and sent as they are done (own rows first, then
     the send order), with no HBM round trip of the e4m3 rows. ogate_tok: o from
-    SPTP_RPA_OUT_TOK (slot 0 = the token-major [T, Hkv * G * d] rows; only slot 0 is read)."""
+    SPTP_RPA_OUT_TOK (slot 0 = the token-major [T, Hkv * G * d] rows; only slot 0 is read).
+    presend s (row groups, tmaj): at step s this group sends the next group's rows into the
+    peers' HBM landing buffer (extra outputs land8 [tp, qd, Ts], lands [tp, 1, Ts], recv / send
+    sems); the next group (call(..., land=those)) waits for them and needs no barrier or remote
+    sends of its own."""
     Tf, tp, qd = _dims(c)
     gj, ng = group or (0, 1)
     if Tf % ng or (ng > 1 and (Tf // ng) % 128):
@@ -240,6 +245,13 @@ def oproj_a2a_call(
     row0 = gj * Ts
     if ng > 1 and (pool_tn or not tmaj):
         raise ValueError("row groups need the tmaj layout and the separate pool kernel")
+    if presend and (ng < 2 or ogate or la < tp - 1 or not 1 <= presend < tp):
+        raise ValueError(
+            f"presend {presend}: row groups, no o gate stage, LA 7, 1 <= s < tp"
+        )
+    # presend: this group sends the next one's rows / receives its own from the previous group
+    p_send = bool(presend) and gj < ng - 1
+    p_recv = bool(presend) and gj > 0
     H, E = c.hidden, n_router
     if (
         H % tn
@@ -292,9 +304,15 @@ def oproj_a2a_call(
             ) = refs  # fmt: skip
             f8_hbm = None
         else:
+            if p_recv:
+                # the previous group's landing buffers and their semaphores, after wrouter
+                land_in, refs = refs[6:10], refs[:6] + refs[10:]
             if ng > 1 and gj:
                 # the previous group's ids / tw: aliased to this call's outputs, never read
                 refs = refs[:6] + refs[8:]
+            if p_send:
+                # the next group's landing buffers and semaphores, after fs
+                land_out, refs = refs[11:15], refs[:11] + refs[15:]
             if ogate:
                 # the stage's HBM staging output, after fs
                 gst, refs = refs[11], refs[:11] + refs[12:]
@@ -343,6 +361,48 @@ def oproj_a2a_call(
                 pltpu.make_async_copy(gs_hbm.at[:, rows], gsr.at[d], rs.at[d]),
             )
 
+        def landed(d):
+            # p_recv: src d's block, landed in this rank's HBM during the previous group
+            l8, ls = land_in[0], land_in[1]
+            return (
+                pltpu.make_async_copy(l8.at[d], gq.at[d], rg.at[d]),
+                pltpu.make_async_copy(ls.at[d], gsr.at[d], rs.at[d]),
+            )
+
+        def inputs_(d):
+            # src d's block into VMEM by a local copy (p_recv), traced d
+            own = locals_(d)
+            if not p_recv:
+                return own
+            return tuple(
+                _SelCopy(d == me, a, b) for a, b in zip(own, landed(d), strict=True)
+            )
+
+        def next_sends(d):
+            # p_send: the next group's rows of rank d into d's landing buffer slot me
+            l8, ls, rsem, ssem = land_out
+            r1 = src_row(d) + Ts
+            rows = pl.ds(pl.multiple_of(r1, 128), Ts)
+            return (
+                pltpu.make_async_remote_copy(
+                    g8_rows(rows), l8.at[me], ssem, rsem,
+                    device_id=(d,), device_id_type=pl.DeviceIdType.MESH,
+                ),
+                pltpu.make_async_remote_copy(
+                    gs_hbm.at[:, rows], ls.at[me], ssem, rsem,
+                    device_id=(d,), device_id_type=pl.DeviceIdType.MESH,
+                ),
+            )  # fmt: skip
+
+        def land_wait(l8, ls, sem):
+            # byte-count templates: tp - 1 peers' blocks (and scales) on one semaphore
+            pltpu.make_async_copy(
+                l8.at[pl.ds(0, tp - 1)], l8.at[pl.ds(0, tp - 1)], sem
+            ).wait()
+            pltpu.make_async_copy(
+                ls.at[pl.ds(0, tp - 1)], ls.at[pl.ds(0, tp - 1)], sem
+            ).wait()
+
         def wo_cp(step, slot):
             # wo's K block of step's source, by hand: the first one loads under the barrier
             k0 = pl.multiple_of(jnp.bitwise_xor(me, peer_xor(step)) * qd, qd)
@@ -373,7 +433,30 @@ def oproj_a2a_call(
                     )  # fmt: skip
                 wo_cp(1, 1).start()
 
-        if not ogate:
+        if p_recv:
+
+            @pl.when(r == 0)
+            def _():
+                wo_cp(0, 0).start()
+                for cp in locals_(me):
+                    cp.start()
+                with _scope("pa_land_wait"):
+                    land_wait(land_in[0], land_in[1], land_in[2])
+                for k in range(1, tp):
+                    for cp in landed(jnp.bitwise_xor(me, order[k])):
+                        cp.start()
+                wo_cp(1, 1).start()
+                wr_cp.start()
+
+        if p_send:
+
+            @pl.when(r == presend)
+            def _():
+                for k in range(1, tp):
+                    for cp in next_sends(jnp.bitwise_xor(me, order[k])):
+                        cp.start()
+
+        if not ogate and not p_recv:
 
             @pl.when(r == 0)
             def _():
@@ -421,7 +504,7 @@ def oproj_a2a_call(
                         ).wait()
 
                 else:
-                    for cp in locals_(src):
+                    for cp in inputs_(src):
                         cp.wait()
                 wo_cp(r, r % 2).wait()
             wo_ref = wbuf.at[r % 2]
@@ -497,8 +580,13 @@ def oproj_a2a_call(
                         device_id=(d,), device_id_type=pl.DeviceIdType.MESH,
                     ).wait_send()  # fmt: skip
                     continue
+                if p_recv:
+                    continue
                 for cp in sends(d):
                     cp.wait_send()
+            if p_recv:
+                # this rank's sends of this group's rows (started by the previous group) left
+                land_wait(land_in[0], land_in[1], land_in[3])
 
         if fuse:
             # the pool input stays in gq; pooled over big's dead router input
@@ -555,6 +643,16 @@ def oproj_a2a_call(
         # HBM staging of the gated rows the stage sends to peers
         out_specs.append(anyspec)
         out_shape.append(jax.ShapeDtypeStruct((c.rows, qd), _FP8))
+    semspec = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
+    if p_send:
+        out_specs += [anyspec, anyspec, semspec, semspec]
+        out_shape += [
+            jax.ShapeDtypeStruct((tp, qd, Ts), _FP8),
+            jax.ShapeDtypeStruct((tp, 1, Ts), _F32),
+            pltpu.SemaphoreType.DMA(()),
+            pltpu.SemaphoreType.DMA(()),
+        ]
+    land_specs = [anyspec, anyspec, semspec, semspec] if p_recv else []
     vmem, dma = pltpu.VMEM, pltpu.SemaphoreType.DMA
     scratch = [
         vmem(act, _FP8),
@@ -596,7 +694,8 @@ def oproj_a2a_call(
     params = pltpu.CompilerParams(
         dimension_semantics=("arbitrary",),
         vmem_limit_bytes=62 * 2**20,
-        collective_id=collective_id,
+        # p_recv uses no barrier (Mosaic rejects a collective id without one)
+        collective_id=None if p_recv else collective_id,
     )
 
     if ng > 1:
@@ -604,19 +703,28 @@ def oproj_a2a_call(
         grid_spec = pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(tp + nP,),
-            in_specs=in_specs + ([anyspec, anyspec] if gj else []),
+            in_specs=in_specs + land_specs + ([anyspec, anyspec] if gj else []),
             out_specs=tuple(out_specs),
             scratch_shapes=scratch,
         )
         aliases = {3: 0}
         if gj:
-            aliases.update({7: 1, 8: 2})
+            o = 4 if p_recv else 0
+            aliases.update({7 + o: 1, 8 + o: 2})
     else:
         aliases = {}
 
-    def call(layer: int, me, g8, gs, stream, smalls, wo, wrouter, *wpool, prev=()):
+    def call(
+        layer: int, me, g8, gs, stream, smalls, wo, wrouter, *wpool, prev=(), land=()
+    ):
         lm = jnp.stack([jnp.asarray(layer, jnp.int32), me.astype(jnp.int32)])
         tag = f"_g{gj}of{ng}" if ng > 1 else ""
+        if len(land) != (4 if p_recv else 0):
+            raise ValueError(
+                "presend: pass the previous group's land outputs, only to it"
+            )
+        if presend:
+            tag += f"_ps{presend}"
         outs = pl.pallas_call(
             kernel,
             grid_spec=grid_spec,
@@ -624,10 +732,25 @@ def oproj_a2a_call(
             compiler_params=params,
             input_output_aliases=aliases,
             name=f"muse_sptp_pa_oproj_a2a{'_og' if ogate else ''}{'t' if ogate_tok else ''}_t{c.rows}_n{tn}_r{rc}_la{la}_p{pool_tn}_s{ns}_o{''.join(map(str, order))}{'_h' if head else ''}{'_t' if tmaj else ''}{tag}",
-        )(lm, g8, gs, stream, smalls, wo, wrouter, *wpool, *prev)
+        )(lm, g8, gs, stream, smalls, wo, wrouter, *wpool, *land, *prev)
         return outs[:5] if ogate else outs
 
     return call
+
+
+class _SelCopy:
+    """One of two same-shape local copies on the same semaphore, picked by a traced flag."""
+
+    def __init__(self, pick_a, a, b):
+        self.pick_a, self.a, self.b = pick_a, a, b
+
+    def start(self):
+        pl.when(self.pick_a)(self.a.start)
+        pl.when(jnp.logical_not(self.pick_a))(self.b.start)
+
+    def wait(self):
+        # same byte count and semaphore either way
+        self.a.wait()
 
 
 def _kblk(ref, k0, src=None):

@@ -332,9 +332,13 @@ def build_forward(c: PFConfig, axis: str = "model"):
         else None
     )
     # SPTP_OGATE_PK=13 (with SPTP_PA_TMAJ): the same Pallas o gate writing the [qd, T] layout
+    # SPTP_OGATE_PK=14 (with SPTP_RPA_OUT_TOK): that o gate on the RPA's token-major slot 0
+    ogate_pk_v = os.environ.get("SPTP_OGATE_PK", "0")
     ogate_tm = (
-        o_gate_pk_call(c, int(os.environ.get("SPTP_OGATE_PK_TM", "512")), 13)
-        if pa_tmaj and not xag_gate4 and os.environ.get("SPTP_OGATE_PK", "0") == "13"
+        o_gate_pk_call(
+            c, int(os.environ.get("SPTP_OGATE_PK_TM", "512")), int(ogate_pk_v)
+        )
+        if pa_tmaj and not xag_gate4 and ogate_pk_v in ("13", "14")
         else None
     )
     pa_head = pa_head and not pa_gtok and not pa_tmaj
@@ -346,9 +350,19 @@ def build_forward(c: PFConfig, axis: str = "model"):
     pa_ogf_tok = pa_ogf and rpa_out_tok
     # OUT_TOK leaves o's slot 1 unwritten: only the XLA token-major o gate and the fused stage
     # read slot 0 alone
-    if rpa_out_tok and not (q_rpa and pa_gtok and (ogate_pk is None or pa_ogf)):
+    ogate_tok14 = ogate_tm is not None and ogate_pk_v == "14"
+    if ogate_tok14 != (ogate_pk_v == "14") or (
+        ogate_tok14 and not (rpa_out_tok and q_rpa)
+    ):
+        raise ValueError("SPTP_OGATE_PK=14 needs SPTP_PA_TMAJ and SPTP_RPA_OUT_TOK")
+    if (
+        rpa_out_tok
+        and not ogate_tok14
+        and not (q_rpa and pa_gtok and (ogate_pk is None or pa_ogf))
+    ):
         raise ValueError(
-            "SPTP_RPA_OUT_TOK needs SPTP_PA_OGATE_TOK with the XLA o gate or SPTP_PA_OGATE_FUSE"
+            "SPTP_RPA_OUT_TOK needs SPTP_PA_OGATE_TOK with the XLA o gate or "
+            "SPTP_PA_OGATE_FUSE, or SPTP_OGATE_PK=14"
         )
     if pa_ogf and os.environ.get("SPTP_OGATE_PK", "0") != "12":
         raise ValueError("SPTP_PA_OGATE_FUSE reproduces SPTP_OGATE_PK=12: set it")
@@ -384,6 +398,9 @@ def build_forward(c: PFConfig, axis: str = "model"):
             f"SPTP_PA_OGATE_TOK takes rows / tp <= 512, got {T} rows: use SPTP_PA_TMAJ "
             "(SPTP_OGATE_PK=13 for the Pallas o gate)"
         )
+    # SPTP_PA_PRESEND=s (row groups): at o proj step s a group sends the next group's rows to
+    # the peers' HBM, so that group skips its barrier and a2a wait
+    pa_presend = int(os.environ.get("SPTP_PA_PRESEND", "0")) if pa_ng > 1 else 0
     # SPTP_PA_A2A_LA=n: its sends in flight ahead of use (7: all at the start)
     pa_la = int(os.environ.get("SPTP_PA_A2A_LA", "7"))
     # SPTP_PA_FUSE_POOL=n: the pool steps (column tiles of n) inside that kernel; 0 = own kernel
@@ -723,6 +740,7 @@ def build_forward(c: PFConfig, axis: str = "model"):
                                 g8 = g8.transpose(1, 0, 2, 3).reshape(T, qd)
                             # one call per row group of up to 512 own rows (VMEM)
                             ids = tw = xe8 = xs = None
+                            land = ()
                             for gj in range(pa_ng):
                                 grp = (gj, pa_ng) if pa_ng > 1 else ()
                                 pa_o = oproj_a2a_call(
@@ -738,6 +756,7 @@ def build_forward(c: PFConfig, axis: str = "model"):
                                     pa_head,
                                     pa_tmaj,
                                     grp,
+                                    presend=pa_presend,
                                 )
                                 args = (
                                     l,
@@ -753,7 +772,9 @@ def build_forward(c: PFConfig, axis: str = "model"):
                                     stream, ids, tw, xe8, xs = pa_o(*args, wpool)
                                     continue
                                 prev = (ids, tw) if gj else ()
-                                stream, ids, tw, f8, f_s = pa_o(*args, prev=prev)
+                                outs = pa_o(*args, prev=prev, land=land)
+                                stream, ids, tw, f8, f_s = outs[:5]
+                                land = tuple(outs[5:])
                                 pool = (
                                     pool_call(c, pa_tp, pa_rc, pa_head, pa_tmaj, grp)
                                     if grp

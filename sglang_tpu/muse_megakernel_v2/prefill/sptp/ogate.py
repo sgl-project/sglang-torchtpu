@@ -144,6 +144,45 @@ def o_gate_pk_call(c: PFConfig, tm: int = 256, v: int = 1):
                     jnp.float8_e4m3fn
                 )
 
+    def kernel_v14(o_ref, g_ref, x_ref, s_ref, a_ref):
+        # v14: v13 on SPTP_RPA_OUT_TOK's slot 0 ([T, Hkv * G * hd] token-major rows): column
+        # block j is the low (j even) / high (j odd) bf16 of u32 row (t, j // 2), already v13's
+        # head pair (no roll); the [qd, T] output transposes e4m3 tiles, not f32 ones
+        R = 32
+        ou = o_ref.bitcast(jnp.uint32)  # [1, tm * G / 2, 128]
+        blk = (
+            jax.lax.broadcasted_iota(jnp.int32, (128, 128), 0) // hd
+            == jax.lax.broadcasted_iota(jnp.int32, (128, 128), 1) // hd
+        ).astype(jnp.bfloat16)
+        for ci in range(tm // R):
+            r0 = ci * R
+            m = jnp.zeros((R, 128), jnp.float32)
+            for j in range(hkv * npair):
+                w = ou[0, pl.ds(r0 * npair + j // 2, R, stride=npair), :]
+                if j % 2:
+                    x2 = pltpu.bitcast(w & jnp.uint32(0xFFFF0000), jnp.float32)
+                else:
+                    x2 = pltpu.bitcast(w << 16, jnp.float32)
+                q = x2 * x2
+                qh = q.astype(jnp.bfloat16)
+                ql = (q - qh.astype(jnp.float32)).astype(jnp.bfloat16)
+                ss = jnp.dot(qh, blk, preferred_element_type=jnp.float32) + jnp.dot(
+                    ql, blk, preferred_element_type=jnp.float32
+                )
+                col = j * 128
+                gf = g_ref[pl.ds(r0, R), col : col + 128].astype(jnp.float32)
+                a = jax.nn.sigmoid(gf) * x2 * jax.lax.rsqrt(ss / hd + c.rms_eps)
+                a_ref[pl.ds(r0, R), col : col + 128] = a
+                m = jnp.maximum(m, jnp.abs(a))
+            sc = jnp.maximum(jnp.max(m, axis=1, keepdims=True), 1e-30) / 448.0
+            s_ref[pl.ds(r0, R), :] = sc
+        for r0 in range(0, tm, 128):
+            inv = 1.0 / s_ref[pl.ds(r0, 128), :]
+            x8 = jnp.clip(a_ref[pl.ds(r0, 128), :] * inv, -448.0, 448.0).astype(
+                jnp.float8_e4m3fn
+            )
+            x_ref[:, pl.ds(r0, 128)] = x8.T
+
     def kernel_v2(o_ref, g_ref, x_ref, s_ref, a_ref):
         # v2: each lane's head sum of squares by one f32 dot with the 64-lane block-ones matrix
         # (no XLU lane reductions, already broadcast), one lane max per row at the end
@@ -200,25 +239,30 @@ def o_gate_pk_call(c: PFConfig, tm: int = 256, v: int = 1):
         x_ref[...] = jnp.clip(a_ref[...] / s, -448.0, 448.0).astype(jnp.float8_e4m3fn)
         s_ref[...] = s
 
+    tmaj = v in (13, 14)
+
     def call(o, gate):
         o3 = o.reshape(hkv, T * gq, 128)
         return pl.pallas_call(
-            {12: kernel_v12, 13: kernel_v12}.get(v, kernel_v2 if v >= 2 else kernel),
+            {12: kernel_v12, 13: kernel_v12, 14: kernel_v14}.get(
+                v, kernel_v2 if v >= 2 else kernel
+            ),
             grid=(T // tm,),
             in_specs=[
-                pl.BlockSpec((hkv, tm * gq, 128), lambda i: (0, i, 0)),
+                # v14 reads OUT_TOK's slot 0 only (slot 1 is unwritten)
+                pl.BlockSpec(
+                    (1 if v == 14 else hkv, tm * gq, 128), lambda i: (0, i, 0)
+                ),
                 pl.BlockSpec((tm, qd), lambda i: (i, 0)),
             ],
             out_specs=(
                 pl.BlockSpec((qd, tm), lambda i: (0, i))
-                if v == 13
+                if tmaj
                 else pl.BlockSpec((tm, qd), lambda i: (i, 0)),
                 pl.BlockSpec((tm, 1), lambda i: (i, 0)),
             ),
             out_shape=(
-                jax.ShapeDtypeStruct(
-                    (qd, T) if v == 13 else (T, qd), jnp.float8_e4m3fn
-                ),
+                jax.ShapeDtypeStruct((qd, T) if tmaj else (T, qd), jnp.float8_e4m3fn),
                 jax.ShapeDtypeStruct((T, 1), jnp.float32),
             ),
             scratch_shapes=[pltpu.VMEM((tm, qd), jnp.float32)],

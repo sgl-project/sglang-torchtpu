@@ -137,6 +137,14 @@ class ServingConfigs:
     # Unshifted transposed tile (sptp prefill only): full and tri tiles loop over the KV
     # heads instead of unrolling them, for kernel code under the IMEM cliff. Bit-identical.
     transposed_kv_loop: bool = False
+    # Transposed tile (sptp prefill only): q is loaded per KV head inside the Q^T refresh
+    # (else every step loads and spills the whole q block). Bit-identical.
+    transposed_lazy_q: bool = False
+    # With transposed_kv_loop (sptp prefill only): tiles that unroll the KV heads anyway,
+    # bit 1 full tiles, bit 2 tri tiles (IMEM vs the rolled loop's overlap). Bit-identical.
+    transposed_kv_unroll: int = 0
+    # Transposed tile (sptp prefill only): named in-kernel regions for xprof (profiling).
+    transposed_trace: bool = False
 
     @property
     def pages_per_seq(self) -> int:
