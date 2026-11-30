@@ -98,7 +98,7 @@ def _can_w2_attn_scratch(c: MKConfig) -> bool:
 
 def _use_attn_p_fp8(c: MKConfig) -> bool:
     return bool(
-        ((c.attn_head_fp8 >= 2 and _can_w2_attn_scratch(c)) or c.attn_fp8_pv > 0)
+        ((c.attn_head_fp8 >= 2 and _can_w2_attn_scratch(c)) or c.attn_fp8_pv in (1, 2))
         and c.attn_pipe
         and c.attn_opt in (3, 4, 5)
         and c.kv_sal
@@ -551,6 +551,7 @@ def _scratch_plan_base(cfg: MKConfig):
                 jnp.float32,
             )
             if (use_p_fp8 and not (c.attn_head_fp8 >= 2 and _can_w2_attn_scratch(c)))
+            or c.attn_fp8_pv == 3
             else pltpu.VMEM((1, 1, 8, LANE), jnp.float32),
         ),
         (

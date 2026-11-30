@@ -539,7 +539,8 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_MK_ATTN_SKIP_IDLE = EnvBool(False)
     SGLANG_TPU_MUSE_MK_ATTN_COL_MASK = EnvBool(False)
     # Decode global-layer attention (4-token verify step): fp8 x fp8 QK with per-row Q scales;
-    # PV with fp8 P: 1 one scale per row and chunk pair, 2 one per row and 512-key sub-block.
+    # PV with fp8 P: 1 one scale per row and chunk pair, 2 one per row and 512-key sub-block,
+    # 3 P kept bf16 with its pair row max, cast to fp8 (power-of-two scale) at PV time.
     SGLANG_TPU_MUSE_MK_ATTN_FP8_QK = EnvBool(False)
     SGLANG_TPU_MUSE_MK_ATTN_FP8_PV = EnvInt(0)
     # The pipelined global loop also takes the request's last chunks (masked last step) instead
