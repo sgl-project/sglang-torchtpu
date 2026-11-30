@@ -1876,6 +1876,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def prefetch_prefill_dp_rank_queries(self) -> None:
         """Start DP-rank lookups before their normal consume point."""
+        if not self.queue and not self._prefill_dp_rank_queries:
+            return
         pending = self._reqs_awaiting_prefill_dp_rank()
         if not pending:
             return
@@ -2018,6 +2020,52 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         num_device_preallocated = 0
         indices_to_remove = set()
 
+        # Sort by priority before any index-based bookkeeping so that both the
+        # abort-scan loop and the preallocation loop operate on the same order.
+        queue = list(self.queue.items())
+        if self.scheduler.enable_priority_scheduling:
+            priority_sign = (
+                1 if self.scheduler.schedule_low_priority_values_first else -1
+            )
+            queue.sort(key=lambda r: r.req.priority * priority_sign)
+            self.queue.reorder(queue)
+
+        # First, remove all failed requests from the queue
+        for i, decode_req in enumerate(queue):
+            if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
+                continue
+            if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
+                self.scheduler.output_streamer.stream_output(
+                    [decode_req.req],
+                    decode_req.req.return_logprob,
+                )
+                decode_req.kv_receiver.clear()
+                decode_req.kv_receiver = None
+                failed_reqs.append(decode_req)
+                indices_to_remove.add(i)
+
+        disagg = get_disagg()
+        host_recv_threshold = disagg.disaggregation_decode_host_receive_threshold
+        can_admit_slot = (
+            self.req_to_metadata_buffer_idx_allocator.available_size() > 0
+            and (
+                self.req_to_token_pool.available_size() > 0
+                or host_recv_threshold < 1
+            )
+        )
+        has_ready = any(
+            decode_req.waiting_for_input
+            for i, decode_req in enumerate(queue)
+            if i not in indices_to_remove
+            and (rids_to_check is None or decode_req.req.rid in rids_to_check)
+        )
+        if not can_admit_slot or not has_ready:
+            for decode_req in failed_reqs:
+                self.scheduler.request_retirer.release(
+                    decode_req.req, checkpoint=False
+                )
+            return [], failed_reqs
+
         # We need to make sure that the sum of inflight tokens and allocatable tokens is greater than maximum input+output length of each inflight request
         # Otherwise it is possible for one request running decode out of memory, while all other requests are in the transfer queue that cannot be retracted.
         retractable_tokens = sum(
@@ -2026,9 +2074,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
 
         uses_swa_tail_prealloc = self._uses_swa_tail_prealloc()
-        disagg = get_disagg()
         mem_cfg = get_memory()
-        host_recv_threshold = disagg.disaggregation_decode_host_receive_threshold
         decode_radix_enabled = disagg.disaggregation_decode_enable_radix_cache
         disable_radix_cache = mem_cfg.disable_radix_cache
         allocator = self.token_to_kv_pool_allocator
@@ -2062,29 +2108,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
         reserved_restore_tokens = self._hicache_pending_restore_tokens()
         full_allocatable_tokens -= reserved_restore_tokens
-        # Sort by priority before any index-based bookkeeping so that both the
-        # abort-scan loop and the preallocation loop operate on the same order.
-        queue = list(self.queue.items())
-        if self.scheduler.enable_priority_scheduling:
-            priority_sign = (
-                1 if self.scheduler.schedule_low_priority_values_first else -1
-            )
-            queue.sort(key=lambda r: r.req.priority * priority_sign)
-            self.queue.reorder(queue)
-
-        # First, remove all failed requests from the queue
-        for i, decode_req in enumerate(queue):
-            if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
-                continue
-            if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
-                self.scheduler.output_streamer.stream_output(
-                    [decode_req.req],
-                    decode_req.req.return_logprob,
-                )
-                decode_req.kv_receiver.clear()
-                decode_req.kv_receiver = None
-                failed_reqs.append(decode_req)
-                indices_to_remove.add(i)
 
         # HiSparse physical constraint: max requests by device buffer capacity.
         # Each admitted req needs a padded buffer plus its speculative scratch.
@@ -5592,10 +5615,21 @@ class SchedulerDisaggregationDecodeMixin:
                 and get_disagg().disaggregation_decode_host_receive_threshold == 1
             ):
                 if defer_prealloc:
-                    prealloc_deferred = True
+                    if self.disagg_decode_prealloc_queue.queue:
+                        prealloc_deferred = True
                 else:
                     self._preallocate_new_requests()
-            if defer_prealloc and self._should_defer_decode_transfer():
+            if (
+                defer_prealloc
+                and self.disagg_decode_transfer_queue.queue
+                and (
+                    self._should_defer_decode_transfer()
+                    if hasattr(self, "_should_defer_decode_transfer")
+                    else SchedulerDisaggregationDecodeMixin._should_defer_decode_transfer(
+                        self
+                    )
+                )
+            ):
                 self._transfer_deferred = True
             else:
                 # The requests whose KV has arrived (fallback supports unbound
