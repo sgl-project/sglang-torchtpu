@@ -145,6 +145,11 @@ class TpuBlockSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
             list(self.b_bucketer.buckets),
             width,
         )
+        from sglang_tpu.models.deepseek_v41.fused_ep_op import log_draft_programs
+
+        # SGLANG_TPU_DSV41_DRAFT_FUSED_EP: each draft block warmup below
+        # compiles its fused EP op shape; there is no draft extend.
+        log_draft_programs(self.model_runner.model, [n for _, n in shapes])
 
         pending: list[PendingCall] = []
 

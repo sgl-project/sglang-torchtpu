@@ -178,10 +178,26 @@ def tag_target_layers(model: torch.nn.Module, layout: Layout) -> int:
     """Mark the target model's FusedMoE layers listed in ``layout`` with their
     EP rank (``place_expert_ids`` then stores experts in slot order)."""
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+    from sglang_tpu.envs import envs as tpu_envs
 
+    # With the draft fused-EP switch on, draft (NextN) stages that reuse target
+    # layer ids keep logical expert order (prepare_moe_layer_for_fused_ep refuses
+    # a placed one); off, tagging is unchanged. getattr: model.modules() spans
+    # every module type, MoE blocks of any family.
+    draft_experts = (
+        {
+            id(m.experts)
+            for m in model.modules()
+            if getattr(m, "is_nextn", False) and getattr(m, "experts", None) is not None
+        }
+        if tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP.get()
+        else set()
+    )
     tagged = 0
     for m in model.modules():
         if not isinstance(m, FusedMoE) or int(m.layer_id) not in layout:
+            continue
+        if id(m) in draft_experts:
             continue
         ep = int(m.moe_ep_size)
         validate({int(m.layer_id): layout[int(m.layer_id)]}, int(m.num_experts), ep)

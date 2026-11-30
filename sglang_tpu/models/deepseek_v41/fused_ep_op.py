@@ -93,6 +93,14 @@ Either expert format takes either dispatch. Push and auto are in the op's key
 and name (an all-gather op's are the format's plain ones), so their compiled
 programs never mix. The op calls the kernel's fused stage only, and the shared
 expert stays outside the op as above.
+
+DSpark draft stages (NextN MoE layers, built from the drafter's own config:
+its routed-expert count and top-k) keep gmm_v2 unless
+``SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1``, which needs the drafter's TARGET_LAYOUT
+and live-row masking. A draft layer then runs the same op on the draft block's
+rows (padded bs x draft width per rank), routing only the live requests' rows
+(:func:`draft_live_rows`); with push dispatch, forwards above
+``fused_ep.PUSH_MAX_ROWS`` rows take the all-gather op instead.
 """
 
 import contextlib
@@ -113,6 +121,11 @@ logger = logging.getLogger(__name__)
 READY_ATTR = "_tpu_dsv41_fused_ep_ready"
 _KEY_ATTR = "_tpu_dsv41_fused_ep_key"
 _RANK_ATTR = "_tpu_dsv41_fused_ep_ep_rank"
+# True on a prepared DSpark draft (NextN) layer.
+_DRAFT_ATTR = "_tpu_dsv41_fused_ep_draft"
+# A push draft layer's all-gather op key for forwards above fe.PUSH_MAX_ROWS
+# rows per rank (no push probe covers them); None elsewhere.
+_LARGE_KEY_ATTR = "_tpu_dsv41_fused_ep_large_key"
 
 # Buffers registered on the FusedMoE (``moe.experts``).
 W1, W2, W1_SCALE, W2_SCALE, RANK = (
@@ -142,11 +155,18 @@ def is_dsv41_fused_ep_enabled() -> bool:
     return bool(tpu_envs.SGLANG_TPU_DSV41_FUSED_EP.get())
 
 
+def is_dsv41_draft_fused_ep_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP.get())
+
+
 def check_dsv41_fused_ep_env() -> None:
     """Refuse the switches without their prerequisites at startup; the per-layer
     check would refuse every V4.1 MoE layer only once the weights have loaded."""
     from sglang.srt.environ import envs
     from sglang_tpu.dsv4_mxfp4_k32z import check_expert_format_env
+    from sglang_tpu.envs import envs as tpu_envs
 
     if is_dsv41_fused_ep_enabled() and not envs.SGLANG_SHARED_EXPERT_TP1.get():
         raise ValueError(
@@ -154,6 +174,19 @@ def check_dsv41_fused_ep_env() -> None:
             "fused EP layers add a replicated shared expert on each rank's own "
             "rows). Set SGLANG_SHARED_EXPERT_TP1=1."
         )
+    if is_dsv41_draft_fused_ep_enabled():
+        if not is_dsv41_fused_ep_enabled():
+            raise ValueError(
+                "SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1 needs SGLANG_TPU_DSV41_FUSED_EP=1."
+            )
+        # Unmasked, the drafter's padding rows all route to the same top-k
+        # experts (kernel A/B j-1def2a85: +27 us per draft layer at c256).
+        if not tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS.get():
+            raise ValueError(
+                "SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1 needs "
+                "SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS=1 (the draft layers must "
+                "route only the live requests' rows)."
+            )
     check_expert_format_env()
     dispatch = selected_dispatch()
     if dispatch != fe.DISPATCH and not is_dsv41_fused_ep_enabled():
@@ -733,11 +766,27 @@ def is_dsv41_moe(module: torch.nn.Module) -> bool:
     )
 
 
-def layer_skip_reason(moe: torch.nn.Module) -> Optional[str]:
+def check_draft_fused_ep_layout(*, target_layout: bool) -> None:
+    """Refuse SGLANG_TPU_DSV41_DRAFT_FUSED_EP for a drafter that does not keep the
+    target's placement: a SINGLE_GROUP draft runs inside one attention-TP group,
+    where EP == world == attention DP cannot hold."""
+    if is_dsv41_draft_fused_ep_enabled() and not target_layout:
+        raise ValueError(
+            "SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1 needs the drafter's TARGET_LAYOUT "
+            "(a DeepSeek-V4 MoE DSpark draft with compressed-KV attention); this "
+            "drafter runs SINGLE_GROUP."
+        )
+
+
+def layer_skip_reason(moe: torch.nn.Module, *, dspark_draft: bool) -> Optional[str]:
     """Why a V4.1 MoE layer keeps the gmm_v2 path although the switch is on.
-    The decision depends only on the model config, so all ranks agree."""
-    if moe.is_nextn:
-        return "NextN/MTP draft layer"
+    The decision depends only on the model config, so all ranks agree.
+    ``dspark_draft``: the layer belongs to a DeepseekV4ForCausalLMDSpark draft,
+    the only drafter whose MoE forwards the draft switch was built for."""
+    if moe.is_nextn and not is_dsv41_draft_fused_ep_enabled():
+        return "NextN/MTP draft layer (SGLANG_TPU_DSV41_DRAFT_FUSED_EP off)"
+    if moe.is_nextn and not dspark_draft:
+        return "NextN/MTP layer outside a DSpark draft model"
     if moe.is_hash:
         return "hash-routed layer (token-id top-k)"
     return None
@@ -896,28 +945,35 @@ def _resolve_traced_rank() -> Optional[Callable]:
 # --------------------------------------------------------------------------- #
 # Preparation (after weight loading, before precompile).
 # --------------------------------------------------------------------------- #
+def _keep_gmm_v2(moe: torch.nn.Module, reason: str) -> None:
+    logger.info(
+        "SGLANG_TPU_DSV41_FUSED_EP: layer %s keeps gmm_v2 (%s).", moe.layer_id, reason
+    )
+    if moe.is_nextn:
+        _log_draft_engagement(
+            moe, mode="prepare", t_local=0, live=0, used=False, reason=reason
+        )
+    # K32Z selected: gmm_v2 needs the block-512 layout the gmm preparation
+    # left to this step.
+    k32z.finish_deferred_as_k512(moe.experts)
+
+
 def prepare_moe_layer_for_fused_ep(
     moe: torch.nn.Module,
     *,
     ep: int,
     ep_rank: int,
     multimodal_enabled: Optional[bool],
+    dspark_draft: bool = False,
 ) -> bool:
     """Replace one layer's gmm-layout expert tensors by the kernel operands,
     build its op and set ``moe.dp_local_forward``. Returns False for a layer
     that keeps the gmm_v2 path; raises when the switch cannot be honored."""
     if getattr(moe, READY_ATTR, False):
         return True
-    reason = layer_skip_reason(moe)
+    reason = layer_skip_reason(moe, dspark_draft=dspark_draft)
     if reason is not None:
-        logger.info(
-            "SGLANG_TPU_DSV41_FUSED_EP: layer %s keeps gmm_v2 (%s).",
-            getattr(moe, "layer_id", "?"),
-            reason,
-        )
-        # K32Z selected: gmm_v2 needs the block-512 layout the gmm preparation
-        # left to this step.
-        k32z.finish_deferred_as_k512(moe.experts)
+        _keep_gmm_v2(moe, reason)
         return False
     unmet = unmet_layer_requirements(moe, ep=ep, multimodal_enabled=multimodal_enabled)
     if unmet:
@@ -932,6 +988,14 @@ def prepare_moe_layer_for_fused_ep(
     # A layer the loader stored in layout order (expert_layout) runs placed.
     placed_rank = getattr(moe.experts, expert_layout.LAYOUT_RANK_ATTR, None)
     placed = placed_rank is not None
+    if placed and moe.is_nextn:
+        # tag_target_layers never tags a draft layer, so its experts load in
+        # logical order; a placed one would pair permuted weights with logical
+        # router columns.
+        raise ValueError(
+            f"expert layout: draft MoE layer {moe.layer_id} was "
+            "loaded in layout order; draft layers must load in logical order"
+        )
     if placed:
         filled = getattr(moe.experts, expert_layout.FILLED_ATTR, set())
         n_local = int(moe.experts.num_local_experts)
@@ -958,9 +1022,18 @@ def prepare_moe_layer_for_fused_ep(
     to_k32z = k32z.is_deferred(experts)
     gate_up_bits = k32z.SERVING_GATE_UP_BITS if to_k32z else 0
     dispatch, push_max_rows = selected_dispatch(), fe.PUSH_MAX_ROWS
-    shared_limit = 0.0
+    shared_limit, shared_note = 0.0, ""
     if not to_k32z and dispatch == fe.DISPATCH_PUSH and shared_inop_enabled():
-        shared_limit = shared_inop_limit(moe)
+        if moe.is_nextn:
+            # A draft layer whose loaded shared expert is not the in-op FP8
+            # SwiGLU keeps its replicated shared expert outside the op.
+            limit, problems = _shared_inop_check(moe)
+            if problems:
+                shared_note = "; shared expert outside the op: " + "; ".join(problems)
+            else:
+                shared_limit = float(limit)
+        else:
+            shared_limit = shared_inop_limit(moe)
     key = _op_key(
         ep,
         config.num_experts_per_tok,
@@ -976,8 +1049,13 @@ def prepare_moe_layer_for_fused_ep(
         with_load,
         shared_limit,
     )
-    # Build the op first (outside Dynamo): a failure leaves the weights as loaded.
+    large_key = (
+        _all_gather_key(key) if moe.is_nextn and dispatch == fe.DISPATCH_PUSH else None
+    )
+    # Build the ops first (outside Dynamo): a failure leaves the weights as loaded.
     _get_op(*key)
+    if large_key is not None:
+        _get_op(*large_key)
 
     device = experts.w13_weight.data.device
     if to_k32z:
@@ -1003,11 +1081,123 @@ def prepare_moe_layer_for_fused_ep(
 
     setattr(moe, _KEY_ATTR, key)
     setattr(moe, _RANK_ATTR, int(ep_rank))
+    setattr(moe, _DRAFT_ATTR, bool(moe.is_nextn))
+    setattr(moe, _LARGE_KEY_ATTR, large_key)
     # The seam in NonCudaDecoderMixin._run_moe_ffn_dp_sync: from now on this
     # layer runs on local rows only (the gmm_v2 tensors are gone).
     moe.dp_local_forward = functools.partial(forward_fused_ep_moe, moe)
     setattr(moe, READY_ATTR, True)
+    if moe.is_nextn:
+        _log_draft_engagement(
+            moe,
+            mode="prepare",
+            t_local=0,
+            live=0,
+            used=True,
+            reason=_route_reason(key) + shared_note,
+        )
     return True
+
+
+def _all_gather_key(key: tuple) -> tuple:
+    """``key``'s op with the all-gather dispatch: the same converted weights and
+    format, no in-op shared expert (the layer adds its own)."""
+    return _op_key(
+        *key[:6], expert_format=key[6], gate_up_bits=key[7], dispatch=fe.DISPATCH
+    )
+
+
+def _forward_key(moe: torch.nn.Module, t_local: int) -> tuple:
+    """The op a forward of ``t_local`` rows runs: a draft layer's all-gather op
+    when its push op would run above PUSH_MAX_ROWS rows, push padding included."""
+    key = getattr(moe, _KEY_ATTR)
+    large_key = getattr(moe, _LARGE_KEY_ATTR)
+    if (
+        large_key is not None
+        and push_pad_rows(t_local, key, log=False) > fe.PUSH_MAX_ROWS
+    ):
+        return large_key
+    return key
+
+
+def _draft_programs(model: torch.nn.Module, token_counts: list[int]):
+    """(layer, t_local, op key, op rows) of every prepared draft layer's fused EP
+    op inside the draft forwards of ``token_counts`` rows per rank."""
+    drafts = [
+        m
+        for m in model.modules()
+        if getattr(m, READY_ATTR, False) and getattr(m, _DRAFT_ATTR)
+    ]
+    for t_local in token_counts:
+        for moe in drafts:
+            key = _forward_key(moe, t_local)
+            yield moe, t_local, key, push_pad_rows(t_local, key, log=False)
+
+
+def draft_program_inventory(
+    model: torch.nn.Module, token_counts: list[int]
+) -> list[tuple[int, int, str]]:
+    """The distinct (t_local, op rows, op name) fused EP programs inside the
+    draft forwards of ``token_counts`` rows per rank, over every prepared draft
+    layer (their ops differ when only some take the in-op shared expert); empty
+    without one. Each is compiled with its draft forward's warmup."""
+    return sorted(
+        {
+            (t_local, rows, _op_name(*key))
+            for _, t_local, key, rows in _draft_programs(model, token_counts)
+        }
+    )
+
+
+def log_draft_programs(model: torch.nn.Module, token_counts: list[int]) -> None:
+    """Host side, before the draft warmups: the engagement line of every draft
+    layer at every draft forward row count (the traced forward logs nothing)."""
+    for moe, t_local, key, rows in _draft_programs(model, token_counts):
+        reason = _route_reason(key)
+        if key == getattr(moe, _LARGE_KEY_ATTR):
+            reason += f" (push rows > PUSH_MAX_ROWS {fe.PUSH_MAX_ROWS})"
+        logger.info(
+            "[moe] site=dsv41_draft_fused_ep layer=%s mode=decode t_local=%d "
+            "op_rows=%d used=True reason=%s op=%s",
+            moe.layer_id,
+            t_local,
+            rows,
+            reason,
+            _op_name(*key),
+        )
+
+
+def _is_dspark_draft_model(model: torch.nn.Module) -> bool:
+    if not is_dsv41_draft_fused_ep_enabled():
+        return False
+    from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+
+    return isinstance(model, DeepseekV4ForCausalLMDSpark)
+
+
+def check_draft_fused_ep_engaged(draft_model: torch.nn.Module) -> None:
+    """With SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1, fail the drafter's startup when no
+    draft MoE layer took fused EP (e.g. a draft config that is not V4.1)."""
+    if not is_dsv41_draft_fused_ep_enabled():
+        return
+    if any(
+        getattr(m, READY_ATTR, False) and getattr(m, _DRAFT_ATTR)
+        for m in draft_model.modules()
+    ):
+        return
+    name = type(draft_model).__name__
+    if not any(is_dsv41_moe(m) for m in draft_model.modules()):
+        # The preparation logged "<model> has no DeepSeek-V4.1 MoE layer" only.
+        raise ValueError(
+            "SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1, but the draft model "
+            f"{name} has no DeepSeek-V4.1 MoE layer (its config's model_type is "
+            "not deepseek_v41); see the SGLANG_TPU_DSV41_FUSED_EP line saying so."
+        )
+    raise ValueError(
+        "SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1, but no MoE layer of the draft model "
+        f"{name} runs fused EP; the prepare-time [moe] site=dsv41_draft_fused_ep "
+        "lines give each layer's reason."
+    )
 
 
 def prepare_model_for_dsv41_fused_ep(model: torch.nn.Module) -> int:
@@ -1025,9 +1215,26 @@ def prepare_model_for_dsv41_fused_ep(model: torch.nn.Module) -> int:
         k32z.finish_deferred_as_k512(model)
         return 0
 
+    # Skipped layers first: a model with none left (e.g. a drafter with the
+    # draft switch off) never reads the process-wide requirements, which its
+    # scope may not meet.
+    dspark_draft = _is_dspark_draft_model(model)
+    eligible = []
+    for m in layers:
+        reason = layer_skip_reason(m, dspark_draft=dspark_draft)
+        if reason is None:
+            eligible.append(m)
+        else:
+            _keep_gmm_v2(m, reason)
+    if not eligible:
+        k32z.finish_deferred_as_k512(model)
+        return 0
+
     from sglang.srt.layers.moe import get_moe_a2a_backend
     from sglang.srt.runtime_context import get_exec, get_parallel
 
+    # A drafter loads inside TpuDraftWorker.draft_context(), so for draft layers
+    # these read the draft's TP, MoE backend and a2a backend scopes.
     parallel = get_parallel()
     unmet = unmet_global_requirements(parallel, get_exec(), get_moe_a2a_backend())
     if unmet:
@@ -1039,9 +1246,13 @@ def prepare_model_for_dsv41_fused_ep(model: torch.nn.Module) -> int:
 
     prepared = [
         m
-        for m in layers
+        for m in eligible
         if prepare_moe_layer_for_fused_ep(
-            m, ep=ep, ep_rank=ep_rank, multimodal_enabled=multimodal
+            m,
+            ep=ep,
+            ep_rank=ep_rank,
+            multimodal_enabled=multimodal,
+            dspark_draft=dspark_draft,
         )
     ]
     if prepared:
@@ -1103,6 +1314,21 @@ def real_row_count(forward_batch) -> Optional[torch.Tensor]:
     specialize on it.
     """
     return forward_batch.num_token_non_padded
+
+
+def draft_live_rows(forward_batch) -> torch.Tensor:
+    """A draft layer's real rows: the device count forward_draft_rows builds the
+    draft block batch with (live requests x draft width, the head of the
+    [padded bs x width] rows; 0 on an idle DP rank), never derived from a
+    global count, so no verify count reaches it. Required: unmasked, every
+    padding row routes to the same experts."""
+    count = real_row_count(forward_batch)
+    if count is None:
+        raise RuntimeError(
+            "SGLANG_TPU_DSV41_DRAFT_FUSED_EP: the draft forward carries no live "
+            "row count (num_token_non_padded); its padding rows would be routed"
+        )
+    return count
 
 
 def set_live_verify_rows(forward_batch, live_tokens: int) -> None:
@@ -1235,10 +1461,16 @@ def _rank_operand(experts: torch.nn.Module, ep_rank: int, ep: int) -> torch.Tens
 
 
 def apply_fused_ep(
-    moe: torch.nn.Module, hidden_states: torch.Tensor, gating: torch.Tensor
+    moe: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    gating: torch.Tensor,
+    *,
+    key: Optional[tuple] = None,
 ) -> torch.Tensor:
-    """The routed experts of this rank's rows, routed scale included."""
-    key = getattr(moe, _KEY_ATTR)
+    """The routed experts of this rank's rows, routed scale included; ``key``
+    defaults to the layer's own op."""
+    if key is None:
+        key = getattr(moe, _KEY_ATTR)
     experts = moe.experts
     op = _get_op(*key)
     args = [
@@ -1285,6 +1517,17 @@ def shared_inop_limit(moe: torch.nn.Module) -> float:
     """The shared expert's SwiGLU clamp limit, after checking that it runs the
     per-channel FP8 path (apply_tpu_fp8_linear: [K, N] float8_e4m3fn weight,
     [N, 1] float32 scale) the in-op fp8_swiglu_mlp computes op for op."""
+    limit, problems = _shared_inop_check(moe)
+    if problems:
+        raise ValueError(
+            "SGLANG_TPU_DSV41_FUSED_EP_PUSH_SHARED_INOP: the shared expert is not the "
+            "per-channel FP8 SwiGLU the in-op path computes: " + "; ".join(problems)
+        )
+    return float(limit)
+
+
+def _shared_inop_check(moe: torch.nn.Module) -> tuple[Optional[float], list[str]]:
+    """(SwiGLU limit, why the in-op shared expert cannot compute this one)."""
     mlp, gate_up, down = _shared_linears(moe)
     limit = getattr(mlp, "swiglu_limit", None)
     problems = []
@@ -1302,12 +1545,7 @@ def shared_inop_limit(moe: torch.nn.Module) -> float:
         problems.append("gate_up K != down N")
     if not problems and gate_up.weight.shape[1] != 2 * down.weight.shape[0]:
         problems.append("gate_up N != 2 * down K")
-    if problems:
-        raise ValueError(
-            "SGLANG_TPU_DSV41_FUSED_EP_PUSH_SHARED_INOP: the shared expert is not the "
-            "per-channel FP8 SwiGLU the in-op path computes: " + "; ".join(problems)
-        )
-    return float(limit)
+    return limit, problems
 
 
 def shared_inop_operands(moe: torch.nn.Module) -> list:
@@ -1322,11 +1560,12 @@ def shared_inop_operands(moe: torch.nn.Module) -> list:
     ]
 
 
-def push_pad_rows(t_local: int, key: tuple) -> int:
+def push_pad_rows(t_local: int, key: tuple, *, log: bool = True) -> int:
     """The row count a K512 push op runs ``t_local`` local rows at: the
     smallest SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS bucket >= t_local. Else
     t_local: all-gather (or auto above its bound), K32Z, the knob unset, or
-    t_local in the set or above it."""
+    t_local in the set or above it. ``log=False``: a probe whose result may not
+    be run (no pad line)."""
     if len(key) < 10 or key[6] != fe.EXPERT_FORMAT_K512:
         return t_local
     dispatch, bound = key[8], key[9]
@@ -1340,15 +1579,73 @@ def push_pad_rows(t_local: int, key: tuple) -> int:
     rows = bigger[0] if bigger else t_local
     if dispatch == fe.DISPATCH_AUTO and rows > bound:
         return t_local  # auto all-gathers this shape
-    if rows != t_local:
+    if log and rows != t_local:
         _log_pad_once(t_local, rows)
     return rows
 
 
 _PAD_LOGGED: set = set()
+# (layer, t_local) pairs whose draft engagement line was logged (eager forwards).
+_DRAFT_LOGGED: set = set()
+
+
+def _route_reason(key: tuple) -> str:
+    if len(key) < 10 or key[8] == fe.DISPATCH:
+        return "all_gather"
+    return str(key[8]) + ("+shared_inop" if key_has_shared(key) else "")
+
+
+def _log_draft_engagement(
+    moe: torch.nn.Module,
+    *,
+    mode: str,
+    t_local: int,
+    live,
+    used: bool,
+    reason: str,
+) -> None:
+    logger.info(
+        "[moe] site=dsv41_draft_fused_ep layer=%s mode=%s t_local=%d live=%s "
+        "used=%s reason=%s",
+        moe.layer_id,
+        mode,
+        t_local,
+        live,
+        used,
+        reason,
+    )
+
+
+def _log_draft_forward_once(
+    moe: torch.nn.Module, forward_batch, *, t_local: int, key: tuple
+) -> None:
+    """Eager forwards only (log_draft_programs logs the compiled ones): under
+    torch.compile, logging and the module-level set would break the graph or
+    guard on the set."""
+    if torch.compiler.is_compiling():
+        return
+    if (moe.layer_id, t_local) in _DRAFT_LOGGED:
+        return
+    _DRAFT_LOGGED.add((moe.layer_id, t_local))
+    mode = forward_batch.forward_mode
+    reason = _route_reason(key)
+    if key == getattr(moe, _LARGE_KEY_ATTR):
+        reason += f" (push rows > PUSH_MAX_ROWS {fe.PUSH_MAX_ROWS})"
+    logger.info(
+        "[moe] site=dsv41_draft_fused_ep layer=%s mode=%s t_local=%d op_rows=%d "
+        "used=True reason=%s",
+        moe.layer_id,
+        "decode" if mode.is_target_verify() or mode.is_decode_or_idle() else "extend",
+        t_local,
+        push_pad_rows(t_local, key),
+        reason,
+    )
 
 
 def _log_pad_once(t_local: int, rows: int) -> None:
+    # Eager forwards only, as _log_draft_forward_once.
+    if torch.compiler.is_compiling():
+        return
     if t_local not in _PAD_LOGGED:
         _PAD_LOGGED.add(t_local)
         logger.info("push MoE pad rows: t_local=%d -> %d", t_local, rows)
@@ -1373,7 +1670,13 @@ def forward_fused_ep_moe(
     if t_local == 0:
         # Every rank has 0 rows (counts are equal), so no rank enters the op.
         return hidden_states.new_zeros(hidden_states.shape)
-    gating = local_gating_logits(moe, hidden_states, real_row_count(forward_batch))
+    key = _forward_key(moe, t_local)
+    if getattr(moe, _DRAFT_ATTR):
+        num_real = draft_live_rows(forward_batch)
+        _log_draft_forward_once(moe, forward_batch, t_local=t_local, key=key)
+    else:
+        num_real = real_row_count(forward_batch)
+    gating = local_gating_logits(moe, hidden_states, num_real)
     rows = push_pad_rows(t_local, key)
     if rows > t_local:
         # Padding rows: -inf logits route nowhere, so the kernel returns zeros
@@ -1383,9 +1686,10 @@ def forward_fused_ep_moe(
             moe,
             torch.nn.functional.pad(hidden_states, (0, 0, 0, pad)),
             torch.nn.functional.pad(gating, (0, 0, 0, pad), value=float("-inf")),
+            key=key,
         )[:t_local]
     else:
-        out = apply_fused_ep(moe, hidden_states, gating)
+        out = apply_fused_ep(moe, hidden_states, gating, key=key)
     if key_has_shared(key):
         # The op ran the shared expert and added it inside its combine.
         return out

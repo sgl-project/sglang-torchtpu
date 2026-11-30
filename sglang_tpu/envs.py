@@ -1013,6 +1013,11 @@ class TpuEnvs:
     # on the batch and applied to the local count once it is derived; the global
     # count and every other reader are untouched.
     SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS = EnvBool(False)
+    # Fused EP for the DSpark drafter's routed MoE too (its NextN stages, under the
+    # drafter's TARGET_LAYOUT), instead of gmm_v2 on DP-gathered rows plus a TP
+    # all-reduce. Needs SGLANG_TPU_DSV41_FUSED_EP=1 and
+    # SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS=1 (checked at startup).
+    SGLANG_TPU_DSV41_DRAFT_FUSED_EP = EnvBool(False)
     # Static expert placement for fused EP: path of a per-layer permutation JSON
     # (models/deepseek_v41/expert_layout.py). Unset keeps the contiguous order.
     SGLANG_TPU_DSV41_FUSED_EP_LAYOUT = EnvStr(None)
