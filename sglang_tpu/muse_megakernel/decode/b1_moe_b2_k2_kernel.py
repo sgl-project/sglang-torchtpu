@@ -4007,11 +4007,21 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
         * (4 * 128 * jnp.dtype(kv_flat_b.dtype).itemsize)
     )
     has_shared_lc = (sh_grp_a > 0) or (sh_grp_b > 0)
+    all_shared_fp8 = (
+        has_shared_lc
+        and (sh_grp_a == 0 or bool(plan_a["cfg"].shared_fp8_qkpv))
+        and (sh_grp_b == 0 or bool(plan_b["cfg"].shared_fp8_qkpv))
+    )
+    # Wave-32 (w48): when every shared-LC layer uses shfp8 (FP8 QK/PV), unsplit replicated K=2
+    # fits 16 MiB bkv cleanly within <=63 MiB VMEM on TPU7x without VREG spills, unlocking
+    # B=16 512B shared16 c=8192 s=4 (-13.34/-20.43/-20.92 us) and B=8 512B shared8 c=8192 s=4
+    # (-2.33/-3.37/-4.33 us, 0.00e+00); non-shfp8 keeps the 8 MiB split threshold (safety gate).
+    rep_split_limit_bytes = (16 if all_shared_fp8 else 8) * 1024**2
     split_b2_rpad = (
         (not st["interpret_mode"])
         and (world_size == 8)
         and has_shared_lc
-        and max(bkv_bytes_a, bkv_bytes_b) > 8 * 1024**2
+        and max(bkv_bytes_a, bkv_bytes_b) > rep_split_limit_bytes
     )
     if split_b2_rpad:
         wb_idx = st["step_c_n_moe_outer"]
