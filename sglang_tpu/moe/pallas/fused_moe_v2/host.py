@@ -106,6 +106,12 @@ TOKEN_GATHER_DMA_ALIGNMENT = HIDDEN_LANE_BLOCK
 HIDDEN_MAX_BLOCKS = 64
 # The share of the chip's VMEM the kernel may claim.
 VMEM_FRACTION = 0.98
+# SMEM a kernel leaves free beyond the arrays it sizes itself: register spill
+# slots and small-array padding. The same reserve as the batched RPA schedule
+# (attention/pallas/batched_rpa/configs.py); the combine at t_local=16384,
+# topk=10 used 1.1 KiB beyond its two prefetched tables on a 1 MiB v7x core
+# (vllm-project/vllm-torchtpu#3694).
+SMEM_HEADROOM_BYTES = 32 << 10
 # The routing tables pack an arrival position and an alignment slot into
 # one word as position * this + slot, so the slot field is this wide and
 # the alignment slots a mesh needs have to fit under it.
@@ -1281,6 +1287,14 @@ def vmem_limit(info=None):
     if info is None:
         info = pltpu.get_tpu_info()
     return int(info.vmem_capacity_bytes * VMEM_FRACTION)
+
+
+def smem_budget(info=None):
+    """SMEM a kernel may size its own arrays to: this generation's capacity
+    less SMEM_HEADROOM_BYTES. Takes the device record like vmem_limit."""
+    if info is None:
+        info = pltpu.get_tpu_info()
+    return info.smem_capacity_bytes - SMEM_HEADROOM_BYTES
 
 
 # The oldest chip generation this kernel has been built and measured on.
