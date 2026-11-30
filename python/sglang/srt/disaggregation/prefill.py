@@ -132,6 +132,7 @@ logger = logging.getLogger(__name__)
 # threads reliably win the GIL even when the input socket is empty, and far
 # below the duration of any prefill forward, so it adds no visible latency.
 PREFILL_INPUT_POLL_INTERVAL_S = 0.0001
+PREFILL_TPU_WAIT_POLL_INTERVAL_S = 0.0002
 
 _is_npu = is_npu()
 _is_tpu = is_tpu()
@@ -944,12 +945,14 @@ class SchedulerDisaggregationPrefillMixin:
         ev = self.model_worker.last_shared_read_runner.shared_read_done_event
         return ev is None or envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get()
 
-    def _yield_gil_if_needed(self: Scheduler) -> None:
+    def _yield_gil_if_needed(
+        self: Scheduler, *, poll_interval_s: float = PREFILL_INPUT_POLL_INTERVAL_S
+    ) -> None:
         if self.dp_tp_group.world_size == 1 or _is_tpu:
             # No collective parks this thread at shard size 1, and TPU shards
             # may spin on SHM collectives; yield briefly so bootstrap/transfer
             # threads can reacquire the GIL.
-            time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)
+            time.sleep(poll_interval_s)
 
     @torch.no_grad()
     def event_loop_overlap_disagg_prefill(self: Scheduler) -> None:
@@ -965,6 +968,12 @@ class SchedulerDisaggregationPrefillMixin:
         )
         poll_transfers_while_waiting = self._is_transfer_wait_polling_enabled()
         poll_hicache_while_waiting = self._is_hicache_wait_polling_enabled()
+        # Only multi-rank TPU workers hit cross-rank SHM/HierTagExchange and
+        # multi-rank _drain_engine collective contention; keep TP=1 deterministic.
+        tp_world_size = getattr(getattr(self, "dp_tp_group", None), "world_size", 1)
+        stride_tpu_wait_polls = (
+            _is_tpu and isinstance(tp_world_size, int) and tp_world_size > 1
+        )
         self.result_queue = deque()
         if _is_tpu:
             # KV page ids the in-flight forward may write, None when nothing is
@@ -973,6 +982,9 @@ class SchedulerDisaggregationPrefillMixin:
         batch_result_completion_status = torch.empty(1, dtype=torch.int32, device="cpu")
         # True when intake repeats while the oldest batch result is unfinished.
         waiting_for_batch_result = False
+        # Lockstep wait-poll counter (identical across ranks because entry/exit
+        # are gated by the collective completion check).
+        wait_poll_iter = 0
         # Avoid retrying failed batch preparation after every copy poll.
         skip_batch_creation = False
         # Keep the newer forward's sampling context across unfinished-result passes.
@@ -989,19 +1001,39 @@ class SchedulerDisaggregationPrefillMixin:
             should_ingest_requests = (
                 not waiting_for_batch_result or self.enable_continuous_input_polling
             )
+            should_poll_inputs = should_ingest_requests
+            if (
+                waiting_for_batch_result
+                and should_ingest_requests
+                and stride_tpu_wait_polls
+            ):
+                # Stride cross-host intake/bootstrap/transfer collectives while a TPU
+                # forward is in flight so scheduler polling does not saturate Raiden
+                # _drain_lock and HierTagExchange; iter 1 still polls immediately.
+                should_poll_inputs = (
+                    (wait_poll_iter & 7) == 1
+                    if len(self.result_queue) >= 2
+                    else (wait_poll_iter & 3) == 1
+                )
             # Stop dispatching at pause requests while waiting for a batch result.
-            received_inputs = should_ingest_requests and self.ingest_requests(
+            received_inputs = should_poll_inputs and self.ingest_requests(
                 stop_at_pause=waiting_for_batch_result
             )
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 self._yield_gil_if_needed()
                 continue
+            should_poll_bootstrap = should_ingest_requests and (
+                not waiting_for_batch_result
+                or not stride_tpu_wait_polls
+                or bool(received_inputs)
+                or (wait_poll_iter & 7) == 1
+            )
             bootstrapped_reqs = (
                 self.disagg_prefill_bootstrap_queue.move_bootstrapped(
                     self.waiting_queue
                 )
-                if should_ingest_requests
+                if should_poll_bootstrap
                 else []
             )
             # Resume batch creation on completion, new/ready requests, or an idle step.
@@ -1084,7 +1116,9 @@ class SchedulerDisaggregationPrefillMixin:
                         )
                     ):
                         waiting_for_batch_result = True
-                        if poll_transfers_while_waiting:
+                        if poll_transfers_while_waiting and (
+                            not stride_tpu_wait_polls or (wait_poll_iter & 7) == 0
+                        ):
                             self.process_disagg_prefill_transfer_queue()
                         if war_barrier_pending:
                             self._apply_war_barrier()
@@ -1093,7 +1127,14 @@ class SchedulerDisaggregationPrefillMixin:
                             self._process_hicache_events(
                                 should_retry_storage_prefetch=False
                             )
-                        self._yield_gil_if_needed()
+                        self._yield_gil_if_needed(
+                            poll_interval_s=(
+                                PREFILL_TPU_WAIT_POLL_INTERVAL_S
+                                if stride_tpu_wait_polls
+                                else PREFILL_INPUT_POLL_INTERVAL_S
+                            )
+                        )
+                        wait_poll_iter += 1
                         continue
                 # Process the oldest batch result.
                 oldest_batch, oldest_batch_result = self.result_queue.popleft()
@@ -1119,6 +1160,7 @@ class SchedulerDisaggregationPrefillMixin:
             self._sched_idled = batch is None
             self.last_batch = batch
             waiting_for_batch_result = False
+            wait_poll_iter = 0
             self.invariant_checker.run(CheckPhase.BUSY, batch)
 
     def is_disagg_prefill_batch_result_ready(

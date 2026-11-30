@@ -1787,7 +1787,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self._handshake_poll_step = (
                 getattr(self, "_handshake_poll_step", 0) + 1
             ) & 15
-            if len(raw_items) <= 16 or self._handshake_poll_step == 0:
+            if self._handshake_poll_step == 0:
                 items = raw_items
             else:
                 items = [d for d in raw_items if not d.waiting_for_input]

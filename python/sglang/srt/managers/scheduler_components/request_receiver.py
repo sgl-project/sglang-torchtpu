@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import pickle
+import time
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import (
@@ -120,7 +121,16 @@ class SchedulerRequestReceiver:
         return False
 
     def wait_for_progress(self) -> None:
-        pass
+        server_args = getattr(self, "server_args", None)
+        if (
+            server_args is not None
+            and getattr(server_args, "device", None) == "tpu"
+            and get_disagg().disaggregation_mode != "null"
+        ):
+            # Pending PD queues keep scheduler.on_idle() out of maybe_sleep_on_idle.
+            # Yield briefly so tokenizer workers and Raiden threads do not compete
+            # against a hot cross-host collective spin on all ranks.
+            time.sleep(0.0002)
 
     def close(self) -> None:
         pass

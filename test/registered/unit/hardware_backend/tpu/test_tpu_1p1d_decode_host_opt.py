@@ -4811,5 +4811,269 @@ class TestTpu1P1DWave41HostOpt(unittest.TestCase):
         return pq, req_pool, alloc, storage
 
 
+class TestTpu1P1DWave42HostOpt(unittest.TestCase):
+    def test_update_handshake_waiters_throttles_small_queues(self):
+        q = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        q.pp_size = 1
+        q.gloo_group = object()
+        q.tp_rank = 0
+        q.scheduler = SimpleNamespace(
+            metrics_reporter=SimpleNamespace(enable_metrics=False)
+        )
+
+        polled_rids = []
+
+        class _FakeRecv:
+            def __init__(self, rid, status):
+                self.rid = rid
+                self.status = status
+
+            def poll(self):
+                polled_rids.append(self.rid)
+                return self.status
+
+        items = [
+            SimpleNamespace(
+                req=SimpleNamespace(
+                    rid=f"r{i}",
+                    time_stats=SimpleNamespace(set_bootstrap_done_time=lambda: None),
+                ),
+                kv_receiver=_FakeRecv(
+                    f"r{i}",
+                    KVPoll.Bootstrapping if i == 3 else KVPoll.WaitingForInput,
+                ),
+                waiting_for_input=(i < 3),
+            )
+            for i in range(4)
+        ]
+        q.queue = SimpleNamespace(items=lambda: items)
+
+        with patch.object(
+            decode_mod,
+            "poll_and_all_reduce",
+            side_effect=lambda recvs, *a, **kw: [int(r.poll()) for r in recvs],
+        ) as mock_reduce:
+            # Step 1 (len <= 16): only the not-yet-ready item r3 is polled.
+            q._update_handshake_waiters()
+            self.assertEqual(polled_rids, ["r3"])
+            self.assertEqual(mock_reduce.call_count, 1)
+            polled_rids.clear()
+
+            # Once all items are waiting_for_input, steps 2..15 skip collectives.
+            items[3].kv_receiver.status = KVPoll.WaitingForInput
+            items[3].waiting_for_input = True
+            for _ in range(14):
+                q._update_handshake_waiters()
+            self.assertEqual(mock_reduce.call_count, 1)
+            self.assertEqual(polled_rids, [])
+
+            # Step 16: periodic peer-failure sweep polls all 4 items.
+            q._update_handshake_waiters()
+            self.assertEqual(mock_reduce.call_count, 2)
+            self.assertEqual(polled_rids, ["r0", "r1", "r2", "r3"])
+
+    def test_request_receiver_wait_for_progress_yields_only_in_tpu_disagg(self):
+        import sglang.srt.managers.scheduler_components.request_receiver as rr_mod
+
+        with patch.object(rr_mod.time, "sleep") as mock_sleep:
+            object.__new__(rr_mod.SchedulerRequestReceiver).wait_for_progress()
+            mock_sleep.assert_not_called()
+
+        rr = object.__new__(rr_mod.SchedulerRequestReceiver)
+        object.__setattr__(rr, "server_args", SimpleNamespace(device="tpu"))
+        with (
+            patch.object(
+                rr_mod,
+                "get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="prefill"),
+            ),
+            patch.object(rr_mod.time, "sleep") as mock_sleep,
+        ):
+            rr.wait_for_progress()
+            mock_sleep.assert_called_once_with(0.0002)
+
+        with (
+            patch.object(
+                rr_mod,
+                "get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="null"),
+            ),
+            patch.object(rr_mod.time, "sleep") as mock_sleep,
+        ):
+            rr.wait_for_progress()
+            mock_sleep.assert_not_called()
+
+        object.__setattr__(rr, "server_args", SimpleNamespace(device="cpu"))
+        with (
+            patch.object(
+                rr_mod,
+                "get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="decode"),
+            ),
+            patch.object(rr_mod.time, "sleep") as mock_sleep,
+        ):
+            rr.wait_for_progress()
+            mock_sleep.assert_not_called()
+
+    def test_prefill_overlap_wait_loop_strides_tpu_polls(self):
+        from types import MethodType
+        import sglang.srt.disaggregation.prefill as prefill_mod
+
+        Mixin = prefill_mod.SchedulerDisaggregationPrefillMixin
+        sched = SimpleNamespace(
+            gracefully_exit=False,
+            dp_tp_group=SimpleNamespace(world_size=8),
+            enable_hierarchical_cache=False,
+            enable_hicache_storage=False,
+            enable_staging=False,
+            kv_free_fence=None,
+            running_batch=None,
+            last_batch=None,
+            chunked_req=None,
+            waiting_queue=[],
+            pause_state=SimpleNamespace(paused=False, may_launch=lambda: True),
+            dp_attn_adapter=SimpleNamespace(shutdown_vote_pending=lambda: False),
+            ngram_embedding_manager=SimpleNamespace(
+                prepare_for_forward=lambda b, **kw: b
+            ),
+            disagg_prefill_transfer_queue=[object()],
+            invariant_checker=SimpleNamespace(run=lambda *a, **kw: None),
+            tree_cache=None,
+        )
+
+        class _FakeBatch:
+            def copy(self):
+                return self
+
+        batch = _FakeBatch()
+        batch_result = SimpleNamespace(
+            copy_done=SimpleNamespace(query=lambda: False, synchronize=lambda: None),
+            delay_sample_func=None,
+        )
+
+        # Wait 16 iterations before ready=True, then run_batch returns None & exit.
+        ready_seq = [False] * 16 + [True]
+        sched.is_disagg_prefill_batch_result_ready = MagicMock(side_effect=ready_seq)
+
+        def _process_batch_result(b, r):
+            sched.gracefully_exit = True
+
+        sched.process_batch_result = _process_batch_result
+        sched.increment_scheduler_iterations = MagicMock()
+        sched._is_continuous_input_polling_enabled = lambda: True
+        sched._is_transfer_wait_polling_enabled = lambda: True
+        sched._is_hicache_wait_polling_enabled = lambda: False
+        sched._war_barrier_is_coarse = lambda: False
+        sched._apply_war_barrier = MagicMock()
+        sched.launch_batch_sample_if_needed = MagicMock()
+        sched.on_idle = MagicMock()
+
+        ingest_returns = []
+
+        def _ingest(stop_at_pause=False):
+            return ingest_returns.pop(0) if ingest_returns else False
+
+        sched.ingest_requests = MagicMock(side_effect=_ingest)
+        sched.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            move_bootstrapped=MagicMock(return_value=[])
+        )
+        # 1st outer pass launches batch; 2nd pass runs batch=None -> sets last_batch=batch
+        # wait loop enters on 2nd pass ONLY if last_batch was already set!
+        # So launch batch0 on pass 1, then batch1 (Wait: keep len(result_queue)=1 by
+        # launching batch0, retiring nothing because last_batch=None, then on pass 2
+        # returning batch=None so last_batch=batch0 enters the wait loop!).
+        sched.get_next_disagg_prefill_batch_to_run = MagicMock(
+            side_effect=[
+                SimpleNamespace(running_batch=None, batch_to_run=batch),
+                SimpleNamespace(running_batch=None, batch_to_run=None),
+            ]
+        )
+        sched.run_batch = MagicMock(return_value=batch_result)
+        sched.process_disagg_prefill_transfer_queue = MagicMock()
+        sched._yield_gil_if_needed = MethodType(Mixin._yield_gil_if_needed, sched)
+        sched.event_loop_overlap_disagg_prefill = MethodType(
+            Mixin.event_loop_overlap_disagg_prefill, sched
+        )
+
+        with (
+            patch.object(prefill_mod, "_is_tpu", True),
+            patch.object(
+                prefill_mod, "tpu_update_inflight_kv_write_pages", MagicMock()
+            ),
+            patch.object(prefill_mod.time, "sleep") as mock_sleep,
+        ):
+            sched.event_loop_overlap_disagg_prefill()
+
+        # Pass 1 + Pass 2 (not waiting): 2 calls. During 16 wait iters (wait_poll_iter=1..16):
+        # len(result_queue)==1 -> (iter & 3) == 1 matches iter 1, 5, 9, 13 -> 4 calls.
+        self.assertEqual(sched.ingest_requests.call_count, 2 + 4)
+        # During 16 wait iters: (iter & 7) == 1 matches iter 1, 9 -> 2 calls.
+        self.assertEqual(
+            sched.disagg_prefill_bootstrap_queue.move_bootstrapped.call_count, 2 + 2
+        )
+        # Outer post-forward runs on pass 1 + pass 2 completion = 2;
+        # during 16 wait iters (wait_poll_iter=0..15): (iter & 7) == 0 matches iter 0, 8 -> 2 calls.
+        self.assertEqual(sched.process_disagg_prefill_transfer_queue.call_count, 2 + 2)
+        self.assertEqual(mock_sleep.call_count, 16)
+        mock_sleep.assert_called_with(prefill_mod.PREFILL_TPU_WAIT_POLL_INTERVAL_S)
+
+    def test_checkpoint_into_tree_skips_prompt_key_on_multi_component_cache(self):
+        import sglang.srt.mem_cache.unified_radix_cache as urc_mod
+        from sglang.srt.mem_cache.unified_radix_cache import (
+            BASE_COMPONENT_TYPE,
+            UnifiedRadixCache,
+        )
+
+        cache = object.__new__(UnifiedRadixCache)
+        cache.disable = False
+        cache.enable_session_radix_cache = False
+        cache.linker = None
+        cache.tree_core = SimpleNamespace(
+            is_eagle=False, enable_hicache=False, page_size=4
+        )
+        cache.supports_mamba = lambda: False
+
+        cleaned = []
+        comp0 = SimpleNamespace(
+            component_type=BASE_COMPONENT_TYPE,
+            prepare_for_caching_req=lambda *a, **kw: None,
+            floor_cache_len=lambda x: x,
+            cleanup_after_caching_req=lambda *a, **kw: cleaned.append(0),
+        )
+        comp1 = SimpleNamespace(
+            component_type=object(),
+            prepare_for_caching_req=lambda *a, **kw: None,
+            floor_cache_len=lambda x: x,
+            cleanup_after_caching_req=lambda *a, **kw: cleaned.append(1),
+        )
+        cache._components_tuple = (comp0, comp1)
+
+        token_ids = list(range(8))
+        req = SimpleNamespace(
+            finished=lambda: True,
+            full_untruncated_fill_ids=token_ids,
+            origin_input_ids=[1, 2, 3, 4],
+            priority=0,
+            session_id=None,
+            kv_rotation_base=0,
+            extra_key=None,
+            cache_salt=None,
+            last_node=object(),
+            kv=SimpleNamespace(
+                cache_inserted_len=8,
+                cache_protected_len=8,
+                holds_mamba=False,
+            ),
+        )
+
+        with patch.object(
+            urc_mod, "RadixKey", wraps=urc_mod.RadixKey
+        ) as spy_radix_key:
+            cache.checkpoint_into_tree(req, up_to=8)
+        # Only 1 RadixKey constructed (for effective tokens), NOT a second one for prompt_key.
+        self.assertEqual(spy_radix_key.call_count, 1)
+        self.assertEqual(cleaned, [0, 1])
+
+
 if __name__ == "__main__":
     unittest.main()
