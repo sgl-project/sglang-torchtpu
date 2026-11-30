@@ -547,7 +547,11 @@ def inner_kernel(
                             quant_dtype=cfgs.lhs_cfgs.quant_dtype,
                         )
                     else:
-                        block_rhs_for_matmul = block_rhs
+                        block_rhs_for_matmul = (
+                            block_rhs_for_quant
+                            if cfgs.rhs_cfgs.e4m3_codes
+                            else block_rhs
+                        )
                         rhs_online_scale = None
                 elif fp8_activation_quant:
                     block_lhs_for_matmul, lhs_scale = _online_quantize(
@@ -612,8 +616,18 @@ def inner_kernel(
                     )
                     gs_2 = gs_gate_ref[_gid].astype(acc_ref.dtype) if has_gs else None
                     share_lhs = os.environ.get("MUSE_FUSED_RS_DIRECT_STAGE", "2") == "2"
-                    n_grp = cols_per_grp // mxu_size
-                    for g_col in range(0, rhs_tile_n, cols_per_grp):
+                    grp_cols = (
+                        tpu_envs.SGLANG_TPU_FUSED_RS_STAGE_GROUP_COLS.get()
+                        or cols_per_grp
+                    )
+                    if cols_per_grp % grp_cols or grp_cols % mxu_size:
+                        raise ValueError(
+                            f"stage group of {grp_cols} columns must divide {cols_per_grp}"
+                            f" and be a multiple of {mxu_size}"
+                        )
+                    grp_blks = grp_cols // num_lanes
+                    n_grp = grp_cols // mxu_size
+                    for g_col in range(0, rhs_tile_n, grp_cols):
                         if share_lhs:
                             accs = [
                                 jnp.zeros(
@@ -645,7 +659,7 @@ def inner_kernel(
                                 )
                         else:
                             grp_outs = []
-                            for start_n in range(g_col, g_col + cols_per_grp, mxu_size):
+                            for start_n in range(g_col, g_col + grp_cols, mxu_size):
                                 acc_n = jnp.zeros(
                                     (cfgs.tiles.tile_m, mxu_size), dtype=acc_ref.dtype
                                 )
@@ -679,27 +693,62 @@ def inner_kernel(
                             if share_lhs
                             else _frs_scope("frs_epilogue")
                         ):
-                            tiled_out_ref[:, pl.ds(g_blk, sls_out), :] = (
+                            tiled_out_ref[:, pl.ds(g_blk, grp_blks), :] = (
                                 jnp.concatenate(grp_outs, axis=1).reshape(
-                                    cfgs.tiles.tile_m, sls_out, num_lanes
+                                    cfgs.tiles.tile_m, grp_blks, num_lanes
                                 )
                             )
                         if share_lhs:
                             _e_scope.__exit__(None, None, None)
                     return
 
-            for start_n in range(0, rhs_tile_n, mxu_size):
-                end_n = min(rhs_tile_n, start_n + mxu_size)
-                col_size = end_n - start_n
-
-                acc_n = jnp.zeros((cfgs.tiles.tile_m, col_size), dtype=acc_ref.dtype)
-
+            def _col_acc(start_n, end_n):
+                acc_n = jnp.zeros(
+                    (cfgs.tiles.tile_m, end_n - start_n), dtype=acc_ref.dtype
+                )
                 for start_k in range(0, cfgs.tiles.tile_k, q_block_size):
                     end_k = min(cfgs.tiles.tile_k, start_k + q_block_size)
                     block_lhs = lhs_src[:, start_k:end_k]
                     acc_n += _quant_col_step(block_lhs, start_k, end_k, start_n, end_n)
+                return _row_rescale(acc_n)
 
-                acc_list.append(_row_rescale(acc_n))
+            half_n = rhs_tile_n // 2
+            if (
+                tpu_envs.SGLANG_TPU_FUSED_RS_GMM1_PAIR_EPI.get()
+                and cfgs.fuse_act is not None
+                and scatter_mode
+                and is_first_k_step
+                and is_last_k_step
+                and not cfgs.rhs_cfgs.has_bias
+                and len(tiled_out_ref.shape) == 2
+                and half_n % mxu_size == 0
+            ):
+                # A gate block's activation needs its up block: pair them so each pair's
+                # epilogue overlaps the next pair's matmuls instead of all trailing them.
+                has_gs = cfgs.rhs_cfgs.has_scale and gs_gate_ref is not None
+                if has_gs:
+                    _gid = metadata_ref.gm_id_to_group_id[_resolved_gm_id]
+                    gs_g = gs_gate_ref[_gid].astype(acc_ref.dtype)
+                    gs_u = gs_up_ref[_gid].astype(acc_ref.dtype)
+                for c0 in range(0, half_n, mxu_size):
+                    acc_g = _col_acc(c0, c0 + mxu_size)
+                    acc_u = _col_acc(half_n + c0, half_n + c0 + mxu_size)
+                    if has_gs:
+                        acc_g *= gs_g
+                        acc_u *= gs_u
+                    out = apply_act_fn(
+                        jnp.concatenate([acc_g, acc_u], axis=1), cfgs.fuse_act
+                    )
+                    if not skip_row_mask:
+                        out = jnp.where(_valid_m_mask(out.shape), out, 0)
+                    tiled_out_ref[:, c0 : c0 + mxu_size] = out.astype(
+                        tiled_out_ref.dtype
+                    )
+                return
+
+            for start_n in range(0, rhs_tile_n, mxu_size):
+                end_n = min(rhs_tile_n, start_n + mxu_size)
+                acc_list.append(_col_acc(start_n, end_n))
             acc = jnp.concatenate(acc_list, axis=1)
 
         if not is_first_k_step:
