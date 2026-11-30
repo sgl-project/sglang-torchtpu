@@ -561,6 +561,29 @@ def _sort_local_packed_lhs_indices(
             operand=None,
         )
 
+    if (
+        topk == 8
+        and n_flat in (8192, 16384, 32768)
+        and chunk_size > 0
+        and chunk_size * ep_size == num_tokens
+        and 0 < num_local_experts < (1 << (30 - tok_bits))
+    ):
+        from sglang_tpu.pallas_export import get_tpu_info_or_none
+
+        if get_tpu_info_or_none() is not None:
+            from sglang_tpu.kernels.xor1_bridge_all_gather import (
+                pallas_pack_bitonic_sort_decode,
+            )
+
+            return pallas_pack_bitonic_sort_decode(
+                global_topk_ids,
+                go_val,
+                my_id,
+                ep_size=ep_size,
+                num_local_experts=num_local_experts,
+                rotate_rs=rotate_rs,
+            )
+
     return _decode_sorted(jnp.sort(_build_full_packed()))
 
 
