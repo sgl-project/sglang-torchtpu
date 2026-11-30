@@ -23,7 +23,10 @@ MOE_MODE=ep: the same profile on the EP megakernel (sglang_tpu/muse_megakernel_v
 EP8 experts, extend on prefill/spep, decode and verify on decode/spep, 8-token verify.
 EP_ARM picks gather / a2a / mixed (default mixed).
 
-    MOE_MODE=ep python3 -m benchmark.tpu.recipe.configs.muse_spark.agentx --conc 22 --mk-prefill
+    MOE_MODE=ep python3 -m benchmark.tpu.recipe.configs.muse_spark.agentx --conc 22
+
+The megakernel prefill program and block-256 experts are on by default, as the
+submitted AgentX curve ran them; --no-mk-prefill / --mk-qblock 0 turn them off.
 """
 
 import argparse
@@ -201,9 +204,9 @@ def config_for(
     *,
     draft_model_path=None,
     simulate_acceptance=True,
-    mk_prefill=False,
+    mk_prefill=True,
     mk_decode=False,
-    mk_qblock=0,
+    mk_qblock=256,
     moe_mode="tp",
     ep_arm="mixed",
 ):
@@ -440,8 +443,9 @@ def main(argv=None):
     )
     parser.add_argument(
         "--mk-prefill",
-        action="store_true",
-        help="megakernel prefill program and its settings (MK_PREFILL_ENV)",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="megakernel prefill program and its settings (MK_PREFILL_ENV; default on)",
     )
     parser.add_argument(
         "--mk-decode",
@@ -451,8 +455,8 @@ def main(argv=None):
     parser.add_argument(
         "--mk-qblock",
         type=int,
-        default=0,
-        help="fp4 experts requantized to one scale per this many K rows (0 off, 256)",
+        default=256,
+        help="fp4 experts requantized to one scale per this many K rows (default 256, 0 off)",
     )
     args = parser.parse_args(argv)
     config = config_for(

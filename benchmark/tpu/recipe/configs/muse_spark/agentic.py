@@ -202,7 +202,8 @@ _PD_MK_DECODE_ENV: dict[str, str] = {
 def _pd_config(concurrency: int) -> dict:
     """Haolin's ms-v11 AgentX config, run by the experimental worker at the P/D running cap."""
     running = _PD_RUNNING[concurrency]
-    config = agentx.config_for(concurrency)
+    # The PP8 prefill host runs no megakernel prefill program.
+    config = agentx.config_for(concurrency, mk_prefill=False, mk_qblock=0)
     args, env = config["server_args"], config["runtime_env"]
     if args["speculative_num_draft_tokens"] != DRAFT_TOKENS:
         raise ValueError(f"P/D runs {DRAFT_TOKENS}-token verify blocks")

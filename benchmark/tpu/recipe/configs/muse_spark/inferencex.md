@@ -11,15 +11,16 @@ Every point goes through `run_agentx.sh`, which renders `agentx.py --conc N` and
 
 ```bash
 MODEL=/models/meta-models/Muse-Spark-Open-816B-A42B-NVFP4 \
-CONCS=22 MK_PREFILL=1 MK_QBLOCK=256 DURATION=3600 \
+CONCS=22 DURATION=3600 \
     bash benchmark/tpu/recipe/configs/muse_spark/run_agentx.sh
 ```
 
-- `MK_PREFILL=1`: extend steps run the megakernel prefill program (`agentx.py --mk-prefill`).
-- `MK_QBLOCK=256`: block-256 requantized fp4 experts (`--mk-qblock 256`).
+- `MK_PREFILL` (default 1): extend steps run the megakernel prefill program; `MK_PREFILL=0`
+  passes `agentx.py --no-mk-prefill`.
+- `MK_QBLOCK` (default 256): block-256 requantized fp4 experts (`--mk-qblock`); 0 off.
 - `MOE_MODE=ep` (default `tp`): EP8 experts on `muse_megakernel_v2` decode/spep and
   prefill/spep; `EP_ARM` gather | a2a | mixed.
-- Print a point's config without booting: `python3 -m benchmark.tpu.recipe.configs.muse_spark.agentx --conc N --mk-prefill --mk-qblock 256`.
+- Print a point's config without booting: `python3 -m benchmark.tpu.recipe.configs.muse_spark.agentx --conc N`.
 
 ## Per-concurrency config
 

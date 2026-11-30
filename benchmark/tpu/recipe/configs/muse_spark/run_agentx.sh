@@ -28,12 +28,12 @@ export MUSE_WINDOWED_DRAFT_DIR=${MUSE_WINDOWED_DRAFT_DIR:-$HOME/.cache/sglang/mu
 # The server reads weights from the local cache only, as the submitted runs did.
 SERVER_HF_OFFLINE=${SERVER_HF_OFFLINE:-1}
 CHIPS=${CHIPS:-4}
-# MK_PREFILL=1: the megakernel prefill program (agentx.py --mk-prefill).
-MK_PREFILL_FLAG=$([[ "${MK_PREFILL:-0}" == 1 ]] && echo --mk-prefill || true)
+# MK_PREFILL=1 (default): the megakernel prefill program; MK_PREFILL=0 runs agentx.py --no-mk-prefill.
+MK_PREFILL_FLAG=$([[ "${MK_PREFILL:-1}" == 1 ]] && echo --mk-prefill || echo --no-mk-prefill)
 # MK_DECODE=1: only the decode megakernel's Waves 1-4 and expert grouping (agentx.py --mk-decode).
 MK_DECODE_FLAG=$([[ "${MK_DECODE:-0}" == 1 ]] && echo --mk-decode || true)
-# MK_QBLOCK=256: block-256 requantized fp4 experts (agentx.py --mk-qblock).
-MK_QBLOCK_FLAG=$([[ "${MK_QBLOCK:-0}" != 0 ]] && echo "--mk-qblock ${MK_QBLOCK}" || true)
+# MK_QBLOCK=256 (default): block-256 requantized fp4 experts (agentx.py --mk-qblock); 0 off.
+MK_QBLOCK_FLAG="--mk-qblock ${MK_QBLOCK:-256}"
 # AIPerf at the revision the submission's harness pinned, in its own venv: it must
 # not share site-packages with the server.
 AIPERF_REPO=https://github.com/SemiAnalysisAI/aiperf.git
