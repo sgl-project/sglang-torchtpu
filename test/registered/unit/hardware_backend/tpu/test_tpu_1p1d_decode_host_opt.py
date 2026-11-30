@@ -5822,5 +5822,27 @@ class TestTpu1P1DWave46HostOpt(unittest.TestCase):
             )
 
 
+class TestTpu1P1DWave47HostOpt(unittest.TestCase):
+    """Wave-47 unit coverage: publish_pending_metadata empty-queue fast exit."""
+
+    def test_publish_pending_metadata_skips_items_scan_when_queue_empty(self):
+        from sglang.srt.disaggregation.decode import DecodeTransferQueue
+
+        tq = object.__new__(DecodeTransferQueue)
+        called = [0]
+
+        class _EmptyQueue:
+            def __bool__(self):
+                return False
+
+            def items(self):
+                called[0] += 1
+                return []
+
+        tq.queue = _EmptyQueue()
+        DecodeTransferQueue.publish_pending_metadata(tq)
+        self.assertEqual(called[0], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

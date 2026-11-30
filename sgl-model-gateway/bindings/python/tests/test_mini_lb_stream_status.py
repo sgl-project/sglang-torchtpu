@@ -550,3 +550,31 @@ def test_shared_session_reuses_keepalive_and_encodes_once_with_orjson(monkeypatc
             assert all(ct == "application/json" for ct, _ in received)
 
     asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_orjson_route_parses_http_requests_and_caches_ipv6_host(monkeypatch):
+    """_ORJSONRoute decodes HTTP bodies cleanly and _prefill_bootstrap_host wraps IPv6."""
+    from fastapi.testclient import TestClient
+
+    assert isinstance(mini_lb.app.router.route_class, type) and issubclass(
+        mini_lb.app.router.route_class, mini_lb._ORJSONRoute
+    )
+    assert mini_lb._prefill_bootstrap_host("http://[2002:a05::1]:30001") == "[2002:a05::1]"
+    assert mini_lb._prefill_bootstrap_host("http://127.0.0.1:30001") == "127.0.0.1"
+
+    captured = []
+
+    async def fake_generate(self, modified_request, prefill, decode, endpoint):
+        captured.append((endpoint, prefill, decode, modified_request))
+        return mini_lb.ORJSONResponse({"ok": True})
+
+    fake_lb = _lb("http://[2002:a05::1]:30001", "http://[2002:a05::2]:30002")
+    monkeypatch.setattr(mini_lb, "lb", fake_lb)
+    monkeypatch.setattr(MiniLoadBalancer, "generate", fake_generate)
+
+    with TestClient(mini_lb.app) as client:
+        r1 = client.post("/v1/chat/completions", json={"messages": [], "stream": False})
+        assert r1.status_code == 200
+        assert captured[-1][0] == "v1/chat/completions"
+        assert captured[-1][3]["bootstrap_host"] == "[2002:a05::1]"
