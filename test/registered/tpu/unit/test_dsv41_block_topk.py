@@ -59,7 +59,7 @@ def test_block_topk(rows, width, distribution, publish):
         pytest.skip("SparseCore top-k requires TPU")
     if publish and width // BLOCK < publish:
         pytest.skip("Publication needs more blocks than it publishes")
-    if not is_supported(rows, width, K, BLOCK):
+    if not is_supported(rows, width, K, BLOCK, publish=publish):
         pytest.skip("Block maxima of this width do not fit SparseCore VMEM")
     rng = np.random.default_rng(23)
     scores = _scores(distribution, rows, width, rng)
@@ -97,6 +97,44 @@ def test_block_topk(rows, width, distribution, publish):
             expected = np.full(publish, -1, np.int32)
             expected[: order.size] = np.sort(blocks[order])
             np.testing.assert_array_equal(np.asarray(result[1])[row], expected)
+
+
+def test_folded_publication_ignores_unwritten_tails():
+    if jax.default_backend() != "tpu":
+        pytest.skip("Folded 1M publication requires TPU")
+    width = 1 << 20
+    lengths = np.array([0, 7, 513, 41984, 240001, width - 1], np.int32)
+    rows = len(lengths)
+    rng = np.random.default_rng(73)
+    scores = rng.integers(-128, 128, (rows, width)).astype(np.float32)
+    live = np.arange(width)[None, :] < lengths[:, None]
+    maxima = np.where(live, scores, -np.inf).reshape(rows, -1, BLOCK).max(-1)
+    blocks = (lengths + BLOCK - 1) // BLOCK
+    maxima[np.arange(width // BLOCK)[None, :] >= blocks[:, None]] = np.nan
+    scores[~live] = np.inf
+    selected, published = map(
+        np.asarray,
+        block_topk(
+            jnp.asarray(scores),
+            jnp.asarray(lengths),
+            k=K,
+            block_size=2 * BLOCK,
+            maxima=jnp.asarray(maxima),
+            maxima_block=BLOCK,
+            publish=PUBLISH,
+            publish_maxima=True,
+        ),
+    )
+    for row, length in enumerate(lengths):
+        if length:
+            maxima[row, blocks[row] - 1] = np.inf
+        for ids, values in (
+            (selected[row], scores[row, :length]),
+            (published[row], maxima[row, : blocks[row]]),
+        ):
+            winners = np.argsort(-values, kind="stable")[: len(ids)]
+            np.testing.assert_array_equal(ids[: len(winners)], np.sort(winners))
+            assert (ids[len(winners) :] == -1).all()
 
 
 def _export_candidate_source():

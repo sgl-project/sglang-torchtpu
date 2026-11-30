@@ -6,6 +6,8 @@
 
 import os
 import sys
+from functools import partial
+from unittest.mock import patch
 
 from sglang.test.ci.ci_register import register_tpu_ci
 
@@ -183,6 +185,83 @@ def test_unsorted_requests_select_own_pages():
         kth = np.sort(visible)[-topk]
         tolerance = 2e-2 * np.abs(visible).max()
         assert visible[ids].min() >= kth - tolerance, row
+
+
+@pytest.mark.parametrize(
+    "rows,width,publish",
+    [
+        (1024, 1 << 20, True),
+        (24, 1 << 20, True),
+        (288, 1 << 20, True),
+        (288, 1 << 19, False),
+    ],
+)
+def test_agentx_wide_indexer(rows, width, publish):
+    """The model op handles extend and verify, including ragged and invalid rows."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 selection requires TPU")
+    from sglang_tpu.models.deepseek_v41.ops.indexer import _select
+
+    page, k, block, count = 128, 512, 8, 2048
+    layout = PackedFP8Layout(1, page_size=page)
+    pool, _ = _pack(jnp.ones((page, 128), jnp.bfloat16), layout)
+    # Use the same keys on every page so every visible score ties. Publication
+    # must select the first blocks and force the newest (possibly partial) block.
+    owners = np.zeros(rows, np.int32) if rows == 1024 else np.arange(rows) // 6
+    owners[-1] = -1
+    lengths = np.resize([0, 1, 511, 512, 41984, 240001], rows).astype(np.int32)
+    lengths[-2] = width - 1
+    args = (
+        jnp.ones((rows, 32, 128), jnp.bfloat16),
+        jnp.ones((rows, 32), jnp.float32),
+        jnp.asarray(pool),
+        jnp.zeros((int(owners.max()) + 1, width // page), jnp.int32),
+        jnp.asarray(owners, jnp.int32),
+        jnp.asarray(lengths),
+        jnp.full((rows, count), -1, jnp.int32),
+    )
+    select = jax.jit(
+        partial(
+            _select,
+            pages=1,
+            page_stride=layout.page_stride,
+            page_offset=0,
+            page_size=page,
+            topk=k,
+            block_size=block,
+            publish=publish,
+            consume=False,
+        )
+    )
+    if rows == 1024:
+        # The eight runtime tiles share one host trace per kernel body.
+        from sglang_tpu.kernels.deepseek_v41.index_selection import selection
+
+        scorer = selection.score_visible_tiles
+        selector = selection.block_topk
+        with (
+            patch.object(scorer, "__wrapped__", wraps=scorer.__wrapped__) as score,
+            patch.object(selector, "block_topk", wraps=selector.block_topk) as topk,
+        ):
+            lowered = select.lower(*args)
+        assert score.call_count == topk.call_count == 1
+    else:
+        lowered = select.lower(*args)
+    ir = lowered.as_text()
+    assert 'kernel_name = "fp8_paged_mqa_logits_dense_v2"' in ir
+    assert 'kernel_name = "block_topk"' in ir
+    selected, published = map(np.asarray, lowered.compile()(*args))
+    for owner, length, ids, candidates in zip(owners, lengths, selected, published):
+        visible = int(length) if owner >= 0 else 0
+        valid = ids[ids >= 0]
+        assert len(valid) == len(np.unique(valid)) == min(k, visible)
+        assert (valid < visible).all()
+        blocks = -(-visible // block) if publish else 0
+        expected = np.arange(min(count, blocks))
+        if blocks > count:
+            expected[-1] = blocks - 1
+        np.testing.assert_array_equal(candidates[: len(expected)], expected)
+        assert (candidates[len(expected) :] == -1).all()
 
 
 if __name__ == "__main__":
