@@ -47,6 +47,35 @@ embed + PLE -> 48 layers (rolled loop, period = 3 GDN + 1 QSA) -> final mixer
 Ported from vllm-torchtpu's kernels/qwen38 as a pure move (only imports changed). Numerics against a
 plain-JAX reference are checked by the anvil recipes, kept out of tree.
 
+## Decode (decode/spep)
+
+One MTP (k = 3) step of B sequences, one shard_map: verify VERIFY = 4 tokens per sequence, greedy
+acceptance, then 3 drafter passes.
+
+```
+sequence b on device b // (B/8), slot b % (B/8): caches, GDN / conv / PLE states owner-local
+  replay of the n_acc accepted log tokens + 4 verify tokens per sequence
+        |
+  48 layers, all local except MoE:
+    HC combine + mix (one row tile, weights streamed in consumption order)
+    GDN : one WY chunk of 2 * VERIFY tokens per sequence, state read / written once
+    QSA : indexer scoring + SC top-k over the sequence's own slot, sparse attention
+          that DMAs each row's selected groups
+    MoE : own tokens routed, fp8 all-gather, picked experts streamed through a VMEM
+          ring, partial sums pushed to the token owner
+        |
+  lm_head top-1 (vocab-sharded, one HBM pass) -> acceptance -> drafter (QSA + MoE
+  layer, own KV cache, the target's last QSA selection) x 3
+```
+
+| module | what it does |
+|---|---|
+| decode/spep/program.py | the full step (full_step): verify, logits, acceptance, drafter |
+| decode/spep/verify.py | the verify backbone over all layers |
+| decode/spep/layout.py | sequence-owner state / input shapes and the step guards |
+| decode/spep/gdn.py, qsa.py, moe.py, hc.py | the decode GDN, QSA, MoE and HC kernels |
+| decode/spep/lm_head_top1.py | greedy top-1 against one lm_head vocab shard |
+
 ## Serving wiring (not done)
 
 - A model runner hook that owns the weights in weight_specs' layout (experts placed by
@@ -54,3 +83,6 @@ plain-JAX reference are checked by the anvil recipes, kept out of tree.
 - A torch op around the jitted prefill (state donated), like muse_megakernel/ops.py, and the PLE
   table lookup on the host.
 - Chunk scheduling at token_align() granularity, with the request's context as c0.
+- Decode: a slot allocator mapping requests to owner slots (decode_state_specs), the
+  previous step's verify log kept with the state, and the spec-decode worker taking full_step's
+  tokens and accepted counts in place of its own verify and draft passes.
