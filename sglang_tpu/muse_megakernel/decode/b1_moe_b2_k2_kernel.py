@@ -2810,17 +2810,23 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             * (4 * 128 * jnp.dtype(kv_flat_b.dtype).itemsize)
         )
         bkv_bytes_max = max(bkv_bytes_a, bkv_bytes_b)
-        # Wave-27/37 (w43/w53): on TP=8 2-scope, deferring w_qkv/w_gate into nested _b2_inner
-        # frees 18 MiB w_pre_pair_buf before _rpad_inner while preserving B2 ICI/Gate bkv overlap
-        # (0-ULP vs split_b2_rpad: -7.9..-12.5 us 512B sh64 fp8, -31.1..-61.3 us 512B sh64 bf16
-        # c8k/q1024, -3.8..-8.2 us D2 sh64 s4, -50.8/-104.7 us D2 B=128 LC c8k/s2); keep bkv>20M
-        # on split_b2_rpad fallback and keep D2 sh64 s3 (<=6M) unsplit.
+        # Wave-27/37/41 (w43/w53/w57): on TP=8 2-scope, deferring w_qkv/w_gate into nested
+        # _b2_inner frees 18 MiB w_pre_pair_buf before _rpad_inner while preserving B2 ICI/Gate
+        # bkv overlap (0-ULP vs split_b2_rpad: 512B sh64, D2 sh64 s4, D2 B=128 LC c8k/s2, and
+        # 512B B=128 ring8k s4 16M); keep bkv>20M on split_b2_rpad fallback and keep D2 sh64 s3
+        # (<=6M) & 512B B=64 ring8k s4 (16M) unsplit.
         auto_defer_b2 = (
             (world_size == 8)
             and (bkv_bytes_max <= 20 * 1024**2)
             and (
                 (has_shared_lc and ((not kv_pack_dense2) or (sh_bkv_bytes > 6 * 1024**2)))
                 or (kv_pack_dense2 and rows == 128 and bkv_bytes_max > 12 * 1024**2)
+                or (
+                    (not kv_pack_dense2)
+                    and (not kv_pack_bd4)
+                    and rows == 128
+                    and bkv_bytes_max > 15 * 1024**2
+                )
             )
         )
         eff_defer_b2 = (not st["interpret_mode"]) and (
@@ -4244,15 +4250,11 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
         and (sh_grp_a == 0 or bool(plan_a["cfg"].shared_fp8_qkpv))
         and (sh_grp_b == 0 or bool(plan_b["cfg"].shared_fp8_qkpv))
     )
-    # Wave-32/34/37/40 (w48/w50/w53/w56): keep 16 MiB unsplit on B<=8 shfp8 (B=8 512B sh8 c=8192
-    # s=4) and 12 MiB unsplit on B=16 512B (c=8192 s=3 preserves _on_experts_done PAIR_RS=2
-    # overlap for -12.95..-25.82 us shfp8 & -27.07..-39.60 us !shfp8); for TP=8 LC >
-    # rep_split_limit_bytes (e.g. B=8 !shfp8 16M & B=16 >12M), defer_b2_weights frees 18 MiB.
-    rep_split_limit_bytes = (
-        16
-        if (all_shared_fp8 and rows <= 8)
-        else (12 if (rows == 16 and (not kv_pack_dense2) and (not kv_pack_bd4)) else 8)
-    ) * 1024**2
+    # Wave-32/34/37/41 (w48/w50/w53/w57): keep 16 MiB unsplit on B<=8 shfp8 (preserves B=8 512B
+    # sh8 c=8192 s=4 unsplit win) and 8 MiB on B=16 (live XProf #8544 proved TP=8 512B B=16 sh16
+    # c=8192 s=3 regresses K2_full_swa +344..+402 us/step vs c=4096 s=4 8 MiB unsplit); for TP=8
+    # LC > rep_split_limit_bytes, defer_b2_weights frees 18 MiB w_b_outer before RPAd.
+    rep_split_limit_bytes = (16 if (all_shared_fp8 and rows <= 8) else 8) * 1024**2
     rep_bkv_max = max(bkv_bytes_a, bkv_bytes_b)
     auto_defer_b2 = (
         (world_size == 8)
