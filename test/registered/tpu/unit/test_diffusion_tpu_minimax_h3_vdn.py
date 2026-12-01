@@ -43,8 +43,8 @@ from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import
 )
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.multimodal_gen import minimax_h3_vdn as vdn
 from sglang_tpu.multimodal_gen import worker
+from sglang_tpu.multimodal_gen.minimax_h3 import vdn
 from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
 
 register_tpu_ci(
