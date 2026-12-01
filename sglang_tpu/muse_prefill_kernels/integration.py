@@ -1777,15 +1777,25 @@ def _ops(
         def a3_ul_full_body(raw_attn_k, gate_k, wo_in, wo_sc):
             c_tok, q_loc = raw_attn_k.shape
             c_k = c_tok // tp_d_ul
-            use_gate_fuse_wo = (
+            can_gate_fuse_wo = (
                 not ulysses_rev_bf16
-                and 1024 <= c_k <= 2048
-                and c_k % 128 == 0
                 and tp_d_ul * q_loc == wo_in.shape[0]
                 and q_loc % 128 == 0
                 and wo_in.shape[1] % 1024 == 0
             )
-            if (
+            use_async_2c_gw = (
+                can_gate_fuse_wo
+                and ulysses_async_a2a
+                and tp_d_ul >= 8
+                and c_k in (512, 1024, 1536, 2048)
+            )
+            use_gate_fuse_wo = (
+                can_gate_fuse_wo
+                and not use_async_2c_gw
+                and 1024 <= c_k <= 2048
+                and c_k % 128 == 0
+            )
+            if use_async_2c_gw or (
                 not use_gate_fuse_wo
                 and ulysses_async_a2a
                 and not ulysses_rev_bf16
@@ -1815,6 +1825,14 @@ def _ops(
                 a1 = lax.all_to_all(
                     q3_1, _AXIS, split_axis=0, concat_axis=0, tiled=True
                 ).reshape(tp_d_ul, h, q_loc)
+                if use_async_2c_gw:
+                    o0 = kernel_a3.pallas_ulysses_gate_fuse_wo(
+                        a0, gate_k[:h], wo_in, wo_sc
+                    )
+                    o1 = kernel_a3.pallas_ulysses_gate_fuse_wo(
+                        a1, gate_k[h:], wo_in, wo_sc
+                    )
+                    return jnp.concatenate([o0, o1], axis=0)
                 qf0 = a3_ul_gate_fuse_body(a0, gate_k[:h])
                 qf1 = a3_ul_gate_fuse_body(a1, gate_k[h:])
                 return kernel_a3.pallas_ulysses_wo_local((qf0, qf1), wo_in, wo_sc)
