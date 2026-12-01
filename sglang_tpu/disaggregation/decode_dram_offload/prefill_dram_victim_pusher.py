@@ -156,13 +156,15 @@ class PrefillDramVictimPusher:
                 # Not pushed back at the length it was recalled at.
                 self._pushed_len[node] = len(tokens)
 
-    def advance(self, *, serving: bool) -> None:
+    def advance(self, *, serving: bool, selection_agreed: bool = True) -> None:
         """Every bootstrap step, every rank; no tree decision uses a local
         clock. Pushes start only while the engine serves requests: an engine
         left alone settles the pushes in flight and goes idle, so that it can
-        be flushed."""
+        be flushed. ``serving`` comes from replicated scheduler queues;
+        ``selection_agreed`` must be shared, never a rank-local pressure test."""
         self.retire_settled_pushes()
-        self._start_push_if_agreed(serving=serving)
+        if serving and selection_agreed:
+            self._start_push_if_agreed(serving=serving)
         log_offload_stats(self.stats, "push", self._last_log)
 
     def _under_host_pressure(self) -> bool:
@@ -263,6 +265,17 @@ class PrefillDramVictimPusher:
         )
         self._pushes[seq] = push
         self.stats["started"] += 1
+        # Snapshot under the same host pin as the KV read. A metadata owner may
+        # need to resolve an outstanding seal before the page can leave.
+        metadata = swa_metadata = None
+        try:
+            metadata = self._channel.export_host_metadata(pages)
+            swa_metadata = self._channel.export_host_metadata(swa_pages, swa=True)
+        except Exception:  # noqa: BLE001 - all ranks decline before registering
+            logger.exception("Cannot export host metadata for victim push %s", seq)
+        if not self._lockstep.all(metadata is not None and swa_metadata is not None):
+            push.stored = False
+            return
         push.registered = self._register_leaf_pages(push, uuid, pages, swa_pages)
         if not self._lockstep.all(push.registered) or not (
             self._channel.send_victim_push(
@@ -275,6 +288,8 @@ class PrefillDramVictimPusher:
                 uuid=uuid,
                 extra_key=leaf.key.extra_key,
                 cache_salt=leaf.key.cache_salt,
+                page_metadata=metadata,
+                swa_page_metadata=swa_metadata,
             )
         ):
             push.stored = False
