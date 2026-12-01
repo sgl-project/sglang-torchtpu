@@ -99,6 +99,21 @@ from sglang_tpu.multimodal_gen.h3_megakernel import (  # noqa: E402
 
 _HAS_JAX = importlib.util.find_spec("jax") is not None
 _HAS_TORCH_TPU = importlib.util.find_spec("torch_tpu") is not None
+
+# SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN is on by default; the tests that do
+# not set it (with _flags or their own override) run the replicated AdaLN
+# path, the one the single-process tests can vote on.
+_MODULE_FLAGS = contextlib.ExitStack()
+
+
+def setUpModule():
+    _MODULE_FLAGS.enter_context(
+        tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN.override(False)
+    )
+
+
+def tearDownModule():
+    _MODULE_FLAGS.close()
 _HAS_LIBTPU = importlib.util.find_spec("libtpu") is not None
 
 
@@ -598,6 +613,11 @@ def _hook_targets_restored():
             MiniMaxH3DenoisingStage._run_full_loop,
         ),
         patch.object(
+            MiniMaxH3DenoisingStage,
+            "_run_image_loop",
+            MiniMaxH3DenoisingStage._run_image_loop,
+        ),
+        patch.object(
             DenoisingStage,
             "_maybe_enable_cache_dit",
             DenoisingStage._maybe_enable_cache_dit,
@@ -620,16 +640,19 @@ def _hook_targets_restored():
 
 
 @contextlib.contextmanager
-def _hooked(run_full_loop=None):
+def _hooked(run_full_loop=None, run_image_loop=None):
     """The hooks as the plugin entry point registers them and the HookRegistry
     applies them, every target, the registry and the padding restored after;
-    ``run_full_loop`` stands in for the stage's denoise loop."""
+    ``run_full_loop`` and ``run_image_loop`` stand in for the stage's video
+    and image denoise loops."""
     with contextlib.ExitStack() as stack:
         stack.enter_context(_hook_targets_restored())
-        if run_full_loop is not None:
-            stack.enter_context(
-                patch.object(MiniMaxH3DenoisingStage, "_run_full_loop", run_full_loop)
-            )
+        for name, loop in (
+            ("_run_full_loop", run_full_loop),
+            ("_run_image_loop", run_image_loop),
+        ):
+            if loop is not None:
+                stack.enter_context(patch.object(MiniMaxH3DenoisingStage, name, loop))
         with tpu_envs.SGLANG_TPU_ENABLE_H3_MEGAKERNEL.override(True):
             hooks.register()
         HookRegistry.apply_hooks()
@@ -778,23 +801,29 @@ def _flags(
     shard=False,
     structured=True,
 ):
-    """The megakernel option flags: the static structure, ``levers`` (every
-    other lever flag off), the tiling bounds, vouching, rows a device and
-    sharded AdaLN projections."""
+    """The megakernel options: the static structure, exactly ``levers`` (the
+    default ones through ``hook.DEFAULT_LEVERS``, the others by their flags),
+    the tiling bounds, vouching, rows a device and sharded AdaLN projections."""
     from sglang_tpu.multimodal_gen.h3_megakernel import op
 
+    assert set(levers) <= set(op.LEVER_SHAPES), levers
     values = {
         "STATIC_STRUCTURE": structured,
         "TILING": tiling or None,
         "VOUCH": vouch,
         "ROWS": rows,
         "SHARD_ADALN": shard,
-        **{lever.upper(): lever in levers for lever in op.LEVER_SHAPES},
+        **{lever.upper(): lever in levers for lever in hook._LEVER_FLAGS},
     }
     with contextlib.ExitStack() as stack:
         for name, value in values.items():
             flag = getattr(tpu_envs, f"SGLANG_TPU_OPT_H3_MEGAKERNEL_{name}")
             stack.enter_context(flag.override(value))
+        stack.enter_context(
+            patch.object(
+                hook, "DEFAULT_LEVERS", frozenset(levers) - set(hook._LEVER_FLAGS)
+            )
+        )
         yield
 
 
@@ -972,25 +1001,43 @@ class TestMegakernelRefusals(CustomTestCase):
         # sum_vouch without the vouched op and slab_modulate without
         # uniform_adaln change nothing: the options (and so the op, its name
         # and the logs) leave them out.
-        flags = {
-            name: getattr(tpu_envs, f"SGLANG_TPU_OPT_H3_MEGAKERNEL_{name.upper()}")
-            for name in ("sum_vouch", "slab_modulate", "uniform_adaln", "lean_cut")
-        }
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(
-                tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE.override(True)
-            )
-            for name in ("sum_vouch", "slab_modulate", "lean_cut"):
-                stack.enter_context(flags[name].override(True))
+        with _flags({"sum_vouch", "slab_modulate", "lean_cut"}):
             self.assertEqual(hook.read_options().levers, {"lean_cut"})
-            stack.enter_context(
-                tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH.override(True)
-            )
-            stack.enter_context(flags["uniform_adaln"].override(True))
-            self.assertEqual(
-                hook.read_options().levers,
-                {"lean_cut", "sum_vouch", "slab_modulate", "uniform_adaln"},
-            )
+        both = {"lean_cut", "sum_vouch", "slab_modulate", "uniform_adaln"}
+        with _flags(both, vouch=True):
+            self.assertEqual(hook.read_options().levers, both)
+
+    @_needs(_HAS_JAX, "JAX (op.LEVER_SHAPES)")
+    def test_structured_options_take_every_lever_that_keeps_the_bits(self):
+        # Every kernel lever is a default (it keeps the bits) or one of the
+        # three flags: the key grouping, which goes with the tiling, and
+        # sum_vouch, which changes rounding. With the static structure alone,
+        # the options take every default; the flags add theirs. AdaLN
+        # sharding (bit for bit too) is on unless a flag turns it off.
+        from sglang_tpu.multimodal_gen.h3_megakernel import op
+
+        flagged = set(hook._LEVER_FLAGS)
+        self.assertEqual(flagged, {"wide_kv", "wide_kv_online", "sum_vouch"})
+        self.assertEqual(hook.DEFAULT_LEVERS | flagged, set(op.LEVER_SHAPES))
+        self.assertFalse(hook.DEFAULT_LEVERS & flagged)
+        structured = tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE
+        with structured.override(True):
+            self.assertEqual(hook.read_options().levers, hook.DEFAULT_LEVERS)
+            with (
+                tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE.override(True),
+                tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH.override(True),
+                tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH.override(True),
+            ):
+                self.assertEqual(
+                    hook.read_options().levers,
+                    hook.DEFAULT_LEVERS | {"wide_kv_online", "sum_vouch"},
+                )
+        # Without the static structure there are no structured calls.
+        self.assertEqual(hook.read_options().levers, frozenset())
+        shard = tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN
+        with patch.dict(os.environ):
+            shard.clear()
+            self.assertTrue(hook.read_options().shard_adaln)
 
     def test_refusal_or_failing_check_leaves_the_blocks(self):
         # A rank whose check raises still joins the vote, as a refusal.
@@ -1300,6 +1347,46 @@ class TestMegakernelHook(CustomTestCase):
             run(stage, batch("r4", enable_spectrum=True), None)
             self.assertEqual(loop_mock.call_count, 3)
 
+    def test_image_requests_take_the_same_request_checks(self):
+        # MiniMaxH3DenoisingStage sends image requests to _run_image_loop,
+        # which never enters _run_full_loop: the hook wraps it as well, so an
+        # image request on a packed DiT is refused step caching and logs its
+        # op calls, and its plan reaches sglang's loop unchanged.
+        model = _bare_model(packed=True)
+        stack = model.__dict__[hook._STATE]
+
+        def loop(stage, batch, plan, server_args):
+            stack.calls += 49
+
+        loop_mock = MagicMock(side_effect=loop)
+        stage = SimpleNamespace(transformer=model)
+
+        def batch(rid, **fields):
+            params = dict(enable_spectrum=False, enable_teacache=False)
+            params.update(fields)
+            return SimpleNamespace(
+                request_id=rid,
+                is_warmup=False,
+                sampling_params=SimpleNamespace(**params),
+            )
+
+        plan = object()
+        with _hooked(run_image_loop=loop_mock):
+            run = MiniMaxH3DenoisingStage._run_image_loop
+            with self.assertLogs(hook.logger, logging.INFO) as logs:
+                run(stage, batch("i1"), plan, None)
+            self.assertTrue(
+                logs.output[-1].endswith(
+                    "MiniMax H3 megakernel: request i1 ran the block-stack op 49 times"
+                ),
+                logs.output,
+            )
+            self.assertIs(loop_mock.call_args.args[2], plan)
+            for fields in (dict(enable_spectrum=True), dict(enable_teacache=True)):
+                with self.assertRaisesRegex(ValueError, "Spectrum|TeaCache"):
+                    run(stage, batch("i2", **fields), plan, None)
+            self.assertEqual(loop_mock.call_count, 1)
+
     def test_host_waves_fit_free_memory(self):
         # 8 ranks on one host, 65 GB each, 400 GB free: 4 at a time.
         infos = [("host", 65 << 30, 400 << 30)] * 8
@@ -1420,7 +1507,7 @@ class TestMegakernelHook(CustomTestCase):
                     plugins._reset_lifecycle_for_tests()
 
         served = list(hooks.H3_MEGAKERNEL_HOOKS)
-        self.assertEqual(len(served), 7)
+        self.assertEqual(len(served), 8)
         with startup(served):
             plugins.apply_plugin_hooks()
             for target, name, hook_type in served:

@@ -911,7 +911,7 @@ def _lever_kwargs(arch, rows: int, devices: int, used: int, timesteps: int = 2):
 
 @unittest.skipUnless(_HAS_JAX, "needs JAX (pack.config_from_arch, loop_structure)")
 class TestShardWithKernelLevers(CustomTestCase):
-    """The option with the lean cut lever (SGLANG_TPU_OPT_H3_MEGAKERNEL_LEAN_CUT,
+    """The option with the lean cut lever (a default lever, ``hook.DEFAULT_LEVERS``,
     under the static structure it shapes): ``enable`` as rank ``r`` of ``P``
     at a row count the lever covers (``op.LEVER_SHAPES``), against the same
     rank with the option alone. The lever changes only the kernel program:
@@ -941,13 +941,13 @@ class TestShardWithKernelLevers(CustomTestCase):
             (_SHARD, True),
             (tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE, True),
             (tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH, vouch),
-            (tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_LEAN_CUT, lean),
-            (tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SPLIT_ITEMS, False),
-            (tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_EPILOGUE_CHUNKS, False),
         )
         with contextlib.ExitStack() as stack:
             for flag, value in flags:
                 stack.enter_context(flag.override(value))
+            # The lean cut alone of the default levers, or none.
+            levers = frozenset({"lean_cut"} if lean else ())
+            stack.enter_context(patch.object(hook, "DEFAULT_LEVERS", levers))
             stack.enter_context(
                 patch.object(hook, "unsupported_reason", return_value=None)
             )
