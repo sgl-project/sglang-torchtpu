@@ -3,12 +3,15 @@
 
 ``SGLANG_TPU_MOE_FUSED_EP_KERNEL_IMPL`` picks the implementation for every MoE
 layer a model provider admits: ``v2`` runs ``fused_ep_moe_v2`` with all-gather
-dispatch, ``push`` the same kernel with ``dispatch="push"``, whose knobs come
-from the ``SGLANG_TPU_MOE_FUSED_EP_PUSH_*`` envs. Unset, nothing here runs and
-every layer keeps its ``--moe-runner-backend``. The envs are read here only,
-never inside the kernel package.
+dispatch, ``push`` runs the same kernel with ``dispatch="push"``, and ``auto``
+picks ``push`` up to ``DEFAULT_PUSH_MAX_ROWS`` (1024) rows per EP rank and
+``all_gather`` above (per compiled bucket shape). Push knobs come from the
+``SGLANG_TPU_MOE_FUSED_EP_PUSH_*`` envs. Unset, nothing here runs and every
+layer keeps its ``--moe-runner-backend``. The envs are read here only, never
+inside the kernel package.
 
-``push`` also requires two XLA flags in ``LIBTPU_INIT_ARGS`` at libtpu start:
+``push`` and ``auto`` also require two XLA flags in ``LIBTPU_INIT_ARGS`` at
+libtpu start:
 ``--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=0`` and
 ``--xla_mosaic_unsafe_allow_multicore_remote_dma=true`` (see push_fused_moe).
 
@@ -36,8 +39,12 @@ logger = logging.getLogger(__name__)
 IMPL_ENV = "SGLANG_TPU_MOE_FUSED_EP_KERNEL_IMPL"
 _PUSH_ENV_PREFIX = "SGLANG_TPU_MOE_FUSED_EP_PUSH_"
 
-# Implementation name -> fused_ep_moe_v2's dispatch.
-_DISPATCH = {"v2": "all_gather", "push": "push"}
+# Implementation name -> dispatch mode ("all_gather", "push", or "auto").
+_DISPATCH = {"v2": "all_gather", "push": "push", "auto": "auto"}
+
+# Row-per-rank upper bound for push under dispatch="auto" (matches the
+# layer-3 EP8 v7x K512 crossover where push beats all-gather up to 1024 rows).
+DEFAULT_PUSH_MAX_ROWS = 1024
 
 # The push knobs exposed as env overrides.
 PUSH_OPTIONS = ("sc_prepush", "tc_exchange")
@@ -81,9 +88,17 @@ class FusedEpImpl(msgspec.Struct, frozen=True):
 
     name: str
     dispatch: str
-    # Sorted (option, value) pairs of the push envs that are set; () keeps
-    # every kernel default and is the only value under all-gather dispatch.
+    # Sorted (option, value) pairs of the push options; () keeps every kernel
+    # default and is the only value under all-gather dispatch.
     push_options: tuple[tuple[str, Any], ...] = ()
+    # Row-per-rank upper bound for push under dispatch="auto" (0 otherwise).
+    push_max_rows: int = 0
+
+    def resolve_dispatch(self, rows_per_rank: int) -> str:
+        """Dispatch used for a compiled bucket with ``rows_per_rank`` local rows."""
+        if self.dispatch != "auto":
+            return self.dispatch
+        return "push" if rows_per_rank <= self.push_max_rows else "all_gather"
 
 
 def push_option_env(option: str) -> str:
@@ -127,8 +142,15 @@ def resolve_fused_ep_impl() -> Optional[FusedEpImpl]:
             f"{IMPL_ENV}={name!r}: expected one of {sorted(_DISPATCH)}, or unset"
         )
     dispatch = _DISPATCH[name]
-    push_options = _set_push_options() if dispatch == "push" else ()
-    return FusedEpImpl(name=name, dispatch=dispatch, push_options=push_options)
+    uses_push = dispatch in ("push", "auto")
+    push_options = _set_push_options() if uses_push else ()
+    push_max_rows = DEFAULT_PUSH_MAX_ROWS if dispatch == "auto" else 0
+    return FusedEpImpl(
+        name=name,
+        dispatch=dispatch,
+        push_options=push_options,
+        push_max_rows=push_max_rows,
+    )
 
 
 def check_fused_ep_env() -> None:
@@ -143,7 +165,7 @@ def check_fused_ep_env() -> None:
             f"{IMPL_ENV}={impl.name} needs SGLANG_SHARED_EXPERT_TP1=1 (the fused "
             "EP layers add a replicated shared expert on each rank's own rows)."
         )
-    if impl.dispatch != "push":
+    if impl.dispatch not in ("push", "auto"):
         ignored = [
             push_option_env(o) for o in PUSH_OPTIONS if _push_env_field(o).is_set()
         ]
@@ -153,14 +175,24 @@ def check_fused_ep_env() -> None:
             )
 
 
-def unmet_global_requirements(parallel, exec_ctx, a2a_backend) -> list[str]:
+def unmet_global_requirements(
+    parallel,
+    exec_ctx,
+    a2a_backend,
+    *,
+    require_trivial_expert_location: bool = True,
+) -> list[str]:
     """Process-wide conditions every fused EP layer relies on (empty when all
-    hold): each rank brings its own rows and the kernel does the exchange."""
+    hold): each rank brings its own rows and the kernel does the exchange.
+
+    Providers that supply per-layer static expert placement (``expert_slot``)
+    can pass ``require_trivial_expert_location=False``.
+    """
     world = int(parallel.world_group.world_size)
     ep = int(parallel.moe_ep_size)
     moe_args = exec_ctx.moe
     features = exec_ctx.features
-    requirements = (
+    requirements = [
         ("attention TP size 1", int(parallel.attn_tp_size) == 1),
         (f"MoE EP size == world size ({ep} vs {world})", ep == world),
         (
@@ -186,16 +218,21 @@ def unmet_global_requirements(parallel, exec_ctx, a2a_backend) -> list[str]:
             "routing)",
             moe_args.expert_distribution_recorder_mode is None,
         ),
-        # The relayout and the in-kernel gating take physical expert e as
-        # logical expert e.
-        (
-            "--init-expert-location trivial (experts in logical order)",
-            moe_args.init_expert_location == "trivial",
-        ),
+    ]
+    if require_trivial_expert_location:
+        # Without an explicit expert_slot map, the relayout and the in-kernel
+        # gating take physical expert e as logical expert e.
+        requirements.append(
+            (
+                "--init-expert-location trivial (experts in logical order)",
+                moe_args.init_expert_location == "trivial",
+            )
+        )
+    requirements.append(
         (
             "decoder SWA bounded replay off (it drops rows per layer)",
             not features.enable_decoder_swa_bounded_replay,
-        ),
+        )
     )
     return [name for name, met in requirements if not met]
 

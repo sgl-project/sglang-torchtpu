@@ -67,6 +67,13 @@ RHS_QB = 512
 CAPACITY = 128
 ACT_FN = "silu_and_mul_with_clamp"
 DISPATCH = "all_gather"
+# fused_moe_v2's point-to-point dispatch (push_fused_moe), and "auto", which
+# picks one of the two per compiled shape (resolve_dispatch).
+DISPATCH_PUSH = "push"
+DISPATCH_AUTO = "auto"
+DISPATCHES = (DISPATCH, DISPATCH_PUSH, DISPATCH_AUTO)
+# auto's default bound in rows per EP rank (push up to 1024, all-gather above).
+PUSH_MAX_ROWS = 1024
 
 # host.U32_SUBLANE_TILE; repeated so the relayout needs no JAX import.
 _U32_SUBLANE_TILE = 8
@@ -124,6 +131,14 @@ def gmm_scale_to_kernel(
 # --------------------------------------------------------------------------- #
 # The kernel call.
 # --------------------------------------------------------------------------- #
+def resolve_dispatch(dispatch: str, *, rows_per_rank: int, push_max_rows: int) -> str:
+    """The dispatch one compiled shape runs: "auto" pushes while the bucket has
+    at most ``push_max_rows`` rows per EP rank and all-gathers above."""
+    if dispatch != DISPATCH_AUTO:
+        return dispatch
+    return DISPATCH_PUSH if rows_per_rank <= push_max_rows else DISPATCH
+
+
 def make_fused_ep_moe(
     mesh,
     *,
@@ -139,10 +154,11 @@ def make_fused_ep_moe(
     sharded_plan: bool = True,
     dispatch: str = DISPATCH,
     push_options: dict | None = None,
+    push_max_rows: int = PUSH_MAX_ROWS,
     kernel_fn=None,
     jit: bool = True,
 ):
-    """Return ``(x, gating, w1, w2, w1_scale, w2_scale, score_bias[, rank]) -> out``.
+    """Return ``(x, gating, w1, w2, w1_scale, w2_scale, score_bias[, rank, expert_slot]) -> out``.
 
     x bf16 [T, H] and gating f32 [T, E] raw router logits, both sharded on the
     1-D EP mesh with T % ep == 0; padding rows carry all -inf logits and come
@@ -154,18 +170,25 @@ def make_fused_ep_moe(
     Settings mirror vLLM epic/dsv41's V4.1 layer except
     ``preprocess_topology`` (None here; vLLM passes
     ``prepare_moe_preprocessing(mesh)``). Tokens are exchanged with
-    ``dispatch``: :data:`DISPATCH` by default, or ``"push"`` with the push
-    kernel's ``push_options``. ``rank`` is optional: left out (None), the kernel layer
-    builds the rank operand itself under a plain ``jax.jit``; a torch_tpu
-    export must pass it as an int32 ``[ep, 1]`` operand sharded on the mesh
-    axis (see fused_ep_op.py). ``kernel_fn`` replaces ``fused_ep_moe_v2``
-    (tests).
+    ``dispatch``: :data:`DISPATCH` (all-gather) by default, ``"push"``, or
+    ``"auto"`` (:func:`resolve_dispatch` on each traced shape's rows per EP
+    rank against ``push_max_rows``), using ``push_options`` whenever push is
+    chosen. ``rank`` is optional: left out (None), the kernel layer builds the
+    rank operand itself under a plain ``jax.jit``; a torch_tpu export must pass
+    it as an int32 ``[ep, 1]`` operand sharded on the mesh axis (see
+    fused_ep_op.py). ``expert_slot`` is optional static expert placement
+    forwarded to ``fused_ep_moe_v2`` when provided. ``kernel_fn`` replaces
+    ``fused_ep_moe_v2`` (tests).
     """
     import jax
     import jax.numpy as jnp
 
     from sglang_tpu.moe.pallas import fused_moe_v2 as package
 
+    if dispatch not in DISPATCHES:
+        raise ValueError(f"dispatch must be one of {DISPATCHES}, got {dispatch!r}")
+    if dispatch == DISPATCH_AUTO and push_max_rows < 1:
+        raise ValueError(f"push_max_rows must be >= 1, got {push_max_rows}")
     (axis,) = mesh.axis_names
     mesh_ep = mesh.shape[axis]
     if ep is None:
@@ -177,7 +200,25 @@ def make_fused_ep_moe(
     weight_format = package.WeightFormat.FP4
     mesh_ep_ranks = tuple(range(ep))
 
-    def moe(x, gating, w1, w2, w1_scale, w2_scale, score_bias, rank=None):
+    def moe(
+        x,
+        gating,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        score_bias,
+        rank=None,
+        expert_slot=None,
+    ):
+        # Static per traced shape: x holds every rank's rows.
+        shape_dispatch = resolve_dispatch(
+            dispatch, rows_per_rank=int(x.shape[0]) // ep, push_max_rows=push_max_rows
+        )
+        shape_push_options = push_options if shape_dispatch == DISPATCH_PUSH else None
+        placement = {}
+        if expert_slot is not None:
+            placement["expert_slot"] = expert_slot
         return kernel_fn(
             x,
             w1,
@@ -200,8 +241,9 @@ def make_fused_ep_moe(
             routed_scaling_factor=routed_scaling_factor,
             logical_intermediate_size=logical_intermediate_size,
             preprocess_topology=None,
-            dispatch=dispatch,
-            push_options=push_options,
+            dispatch=shape_dispatch,
+            push_options=shape_push_options,
+            **placement,
         )
 
     return jax.jit(moe) if jit else moe

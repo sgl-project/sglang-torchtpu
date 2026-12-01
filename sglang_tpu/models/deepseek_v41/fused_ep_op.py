@@ -6,9 +6,9 @@
 """DeepSeek-V4.1 Flash routed experts on ``fused_ep_moe_v2`` inside SGLang.
 
 The V4.1 provider of ``sglang_tpu.moe.fused_ep``: opt-in with
-``SGLANG_TPU_MOE_FUSED_EP_KERNEL_IMPL=v2|push``. Unset, nothing in this module
-runs: the plugin hook that calls it (``sglang_tpu/hooks/moe_fused_ep.py``) is
-not registered.
+``SGLANG_TPU_MOE_FUSED_EP_KERNEL_IMPL=v2|push|auto``. Unset, nothing in this
+module runs: the plugin hook that calls it (``sglang_tpu/hooks/moe_fused_ep.py``)
+is not registered.
 
 With the switch off, every V4.1 MoE layer under attention DP8 + EP8 gathers
 all ranks' hidden states (``dp_gather_replicate``), runs gate, top-k and
@@ -149,10 +149,15 @@ def _tag(value: float) -> str:
     return f"{value:.6g}".replace(".", "_").replace("-", "m").replace("+", "p")
 
 
-def _dispatch_tag(dispatch: str, push_options: tuple) -> str:
+def _dispatch_tag(dispatch: str, push_options: tuple, push_max_rows: int = 0) -> str:
     if dispatch == fe.DISPATCH:
         return ""
-    tag = f"_{dispatch}"
+    if dispatch == fe.DISPATCH_PUSH:
+        tag = "_push"
+    elif dispatch == fe.DISPATCH_AUTO:
+        tag = f"_auto{int(push_max_rows)}"
+    else:
+        raise ValueError(f"dispatch must be one of {fe.DISPATCHES}, got {dispatch!r}")
     if push_options:
         tag += f"_o{zlib.crc32(repr(push_options).encode()):08x}"
     return tag
@@ -167,6 +172,7 @@ def _op_name(
     axis_name: str = _DEFAULT_MESH_AXIS,
     dispatch: str = fe.DISPATCH,
     push_options: tuple = (),
+    push_max_rows: int = 0,
 ) -> str:
     """One torch custom-op name per closure configuration (the kernel's other
     settings are module constants of fused_ep and part of the name too)."""
@@ -174,7 +180,7 @@ def _op_name(
         f"sglang_tpu_pallas::dsv41_fused_ep_ep{ep}_k{topk}_r{int(renormalize)}"
         f"_s{_tag(routed_scaling_factor)}_i{logical_intermediate_size}"
         f"_c{fe.CAPACITY}_q{fe.RHS_QB}_{axis_name}"
-        f"{_dispatch_tag(dispatch, push_options)}"
+        f"{_dispatch_tag(dispatch, push_options, push_max_rows)}"
     )
 
 
@@ -188,6 +194,7 @@ def _make_jax_fn(
     axis_name: str,
     dispatch: str = fe.DISPATCH,
     push_options: tuple = (),
+    push_max_rows: int = 0,
 ):
     """The exported JAX body, its input and its output partition specs.
 
@@ -208,6 +215,7 @@ def _make_jax_fn(
         logical_intermediate_size=logical_intermediate_size,
         dispatch=dispatch,
         push_options=dict(push_options) or None,
+        push_max_rows=push_max_rows,
         kernel_fn=_KERNEL_FN,
         jit=False,
     )
@@ -245,6 +253,7 @@ def _build_op(
     axis_name: str = _DEFAULT_MESH_AXIS,
     dispatch: str = fe.DISPATCH,
     push_options: tuple = (),
+    push_max_rows: int = 0,
 ) -> Callable:
     mesh = _get_mesh(ep, axis_name)
     fn, in_specs, out_specs = _make_jax_fn(
@@ -257,6 +266,7 @@ def _build_op(
         axis_name,
         dispatch,
         push_options,
+        push_max_rows,
     )
     op = _export_op(
         _op_name(
@@ -268,6 +278,7 @@ def _build_op(
             axis_name,
             dispatch,
             push_options,
+            push_max_rows,
         ),
         fn,
         mesh=mesh,
@@ -288,6 +299,7 @@ def _get_op(
     axis_name: str = _DEFAULT_MESH_AXIS,
     dispatch: str = fe.DISPATCH,
     push_options: tuple = (),
+    push_max_rows: int = 0,
 ) -> Callable:
     key = (
         int(ep),
@@ -298,6 +310,7 @@ def _get_op(
         str(axis_name),
         str(dispatch),
         tuple(push_options),
+        int(push_max_rows),
     )
     op = _OPS.get(key)
     if op is not None:
@@ -592,6 +605,7 @@ def prepare_moe_layer_for_fused_ep(
         _DEFAULT_MESH_AXIS,
         impl.dispatch,
         impl.push_options,
+        impl.push_max_rows,
     )
     # Build the op first (outside Dynamo): a failure leaves the gmm-layout weights.
     _get_op(*key)
