@@ -26,7 +26,11 @@ from sglang_tpu.fp8_linear import (
     record_tpu_fp8_linear_reload_state,
     restore_tpu_fp8_linear_weights_before_loading,
 )
-from sglang_tpu.rl.fp8_reload import hook_specs
+from sglang_tpu.rl.fp8_reload import (
+    check_reload_complete_around_postprocess,
+    hook_specs,
+    record_fp8_linear_before_process,
+)
 
 _FP8 = torch.float8_e4m3fn
 
@@ -468,9 +472,46 @@ class TestTpuFp8Reload(unittest.TestCase):
                     None, moe(serialized=False, block_quant=False), layer
                 )
 
+    def test_reload_fails_loud_when_a_restored_weight_is_not_loaded(self):
+        """A reload session that skips a restored layer must fail instead of
+        quantizing the restored buffer's contents."""
+
+        def make_layer():
+            layer = nn.Module()
+            layer.orig_dtype = torch.bfloat16
+            layer.weight = ModelWeightParameter(
+                data=torch.randn(32, 64, dtype=torch.bfloat16),
+                input_dim=1,
+                output_dim=0,
+                weight_loader=_loader_fn,
+            )
+            prepare_tpu_online_fp8_linear_weights(layer, dtype=_FP8)
+            return layer
+
+        loaded, skipped = make_layer(), make_layer()
+
+        def postprocess():
+            for layer in (loaded, skipped):
+                record_fp8_linear_before_process(None, layer)
+                prepare_tpu_online_fp8_linear_weights(layer, dtype=_FP8)
+
+        def run_session(load_skipped):
+            for layer in (loaded, skipped):
+                restore_tpu_fp8_linear_weights_before_loading(layer)
+            for layer in (loaded, skipped) if load_skipped else (loaded,):
+                layer.weight.weight_loader(
+                    layer.weight, torch.randn(32, 64, dtype=torch.bfloat16)
+                )
+            check_reload_complete_around_postprocess(postprocess)
+
+        with self.assertRaisesRegex(RuntimeError, "did not fully write"):
+            run_session(load_skipped=False)
+        run_session(load_skipped=True)
+        self.assertTrue(torch.isfinite(skipped.weight.float()).all())
+
     def test_rl_fp8_reload_hook_specs(self):
         specs = hook_specs()
-        self.assertEqual(len(specs), 4)
+        self.assertEqual(len(specs), 5)
 
 
 if __name__ == "__main__":

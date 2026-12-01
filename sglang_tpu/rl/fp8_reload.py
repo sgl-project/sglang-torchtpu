@@ -19,7 +19,9 @@ fp8_reload_hooks
        AROUND Fp8MoEMethod.process_weights_after_loading routes online
        (--quantization fp8) channelwise TPU MoE through
        prepare_tpu_online_fp8_moe_weights + finalize_tpu_fp8_moe_after_loading.
-  Upstream PR or issue: sgl-project/sglang-torchtpu#1767 (TPU online FP8 RL support).
+       Restored weights start as NaN; AROUND DefaultModelLoader.postprocess_weights
+       fails the reload if any restored weight reached post-processing unwritten.
+  Upstream PR or issue: sgl-project/sglang-torchtpu#2431 (TPU online FP8 RL weight reload).
   Remove when: QuantizeMethodBase / Fp8LinearMethod / Fp8MoEMethod expose a
        platform weight-reload seam in shared core.
 """
@@ -31,9 +33,23 @@ from sglang.srt.plugins.hook_registry import HookType
 
 def record_fp8_linear_before_process(self, layer):
     from sglang_tpu.fp8_linear import record_tpu_fp8_linear_reload_state
+    from sglang_tpu.fp8_moe import queue_reload_sentinel_checks
 
+    queue_reload_sentinel_checks(layer)
     record_tpu_fp8_linear_reload_state(layer)
     return None
+
+
+def check_reload_complete_around_postprocess(original_fn, *args, **kwargs):
+    from sglang_tpu.fp8_moe import (
+        discard_reload_sentinel_checks,
+        raise_if_reload_left_sentinels,
+    )
+
+    discard_reload_sentinel_checks()
+    result = original_fn(*args, **kwargs)
+    raise_if_reload_left_sentinels()
+    return result
 
 
 _UNSUPPORTED_RELOAD = (
@@ -82,9 +98,11 @@ def process_fp8_moe_after_load(original_fn, self, layer):
     from sglang_tpu.fp8_moe import (
         finalize_tpu_fp8_moe_after_loading,
         prepare_tpu_online_fp8_moe_weights,
+        queue_reload_sentinel_checks,
         record_tpu_fp8_moe_reload_state,
     )
 
+    queue_reload_sentinel_checks(layer)
     if not self.is_fp4_expert and not self.use_mxfp8:
         record_tpu_fp8_moe_reload_state(layer)
     if _is_online_channelwise_moe(self):
@@ -114,6 +132,11 @@ def hook_specs() -> list[tuple]:
         (
             "sglang.srt.layers.quantization.fp8.Fp8MoEMethod.process_weights_after_loading",
             process_fp8_moe_after_load,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
+            check_reload_complete_around_postprocess,
             HookType.AROUND,
         ),
     ]

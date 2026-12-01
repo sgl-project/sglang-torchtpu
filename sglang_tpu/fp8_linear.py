@@ -19,7 +19,11 @@ from sglang.srt.layers.parameter import (
 from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.runtime_context import get_parallel
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.fp8_moe import _clear_replaced_param, _get_tpu_fp8_runtime
+from sglang_tpu.fp8_moe import (
+    _clear_replaced_param,
+    _get_tpu_fp8_runtime,
+    new_reload_weight_buffer,
+)
 from sglang_tpu.kernels import static_fp8_gemv as _static_fp8_gemv
 
 logger = logging.getLogger(__name__)
@@ -234,8 +238,8 @@ def restore_tpu_fp8_linear_weights_before_loading(layer: Module) -> None:
         layer.register_parameter(
             "weight",
             ModelWeightParameter(
-                data=torch.empty(
-                    spec.weight_shape, dtype=spec.weight_dtype, device=device
+                data=new_reload_weight_buffer(
+                    layer, "weight", spec.weight_shape, spec.weight_dtype, device
                 ),
                 input_dim=spec.weight_input_dim,
                 output_dim=spec.weight_output_dim,
@@ -250,7 +254,9 @@ def restore_tpu_fp8_linear_weights_before_loading(layer: Module) -> None:
         copy_or_rebind_param(
             layer,
             "weight",
-            torch.empty(spec.weight_shape, dtype=spec.weight_dtype, device=device),
+            new_reload_weight_buffer(
+                layer, "weight", spec.weight_shape, spec.weight_dtype, device
+            ),
         )
     if spec.has_weight_scale and spec.weight_scale_shape is not None:
         scale_buf = torch.full(
