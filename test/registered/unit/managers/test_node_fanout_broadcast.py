@@ -6,7 +6,8 @@ features arrive inline (the tokenizer's fallback). After the scheduler broadcast
 every rank must hold SHM handles for the first request
 and inline tensors for the fallback. After ``_finalize_shm_features`` every rank
 must see the exact pixels while every segment is unlinked. Also exercise empty
-polls, entirely inline inputs, and a remote node that cannot allocate SHM.
+polls, entirely inline inputs, tensors split across the parallel stream groups,
+and a remote node that cannot allocate SHM.
 """
 
 import datetime
@@ -158,6 +159,14 @@ def _exercise_receiver(rank, receiver):
         max(mmap.ALLOCATIONGRANULARITY, 65536),
     ):
         _check_packed_batch(rank, receiver)
+
+    # Tiny stream pieces put every stream group to work and split tensors across
+    # streams, as large images and videos do at the default piece size.
+    with patch.object(node_fanout, "_MIN_STREAM_BYTES", 1):
+        _check_mixed_requests(rank, receiver, 60)
+        _check_packed_batch(rank, receiver)
+        _check_failure(rank, receiver, "allocation")
+        _check_mixed_requests(rank, receiver, 70)
 
     # No SHM on any node: this must not enter a materialization collective.
     # This tensor is large enough to use broadcast_pyobj's separate buffer path.
@@ -526,6 +535,42 @@ class TestNodeFanoutBroadcast(unittest.TestCase):
                     shm.unlink()
                 except FileNotFoundError:
                     pass
+
+    def test_stream_split_covers_every_byte_in_order(self):
+        mib = 1 << 20
+        cases = (
+            [],
+            [0, 0],
+            [5],
+            [2 * mib],
+            [2 * mib + 1],
+            [3 * mib, 0, 7, 5 * mib + 3],
+            [mib // 3] * 40,
+            [64 * mib],
+        )
+        for sizes in cases:
+            with self.subTest(sizes=sizes):
+                streams = node_fanout._split_streams(sizes, 8)
+                self.assertLessEqual(len(streams), 8)
+                self.assertTrue(all(streams))
+                # Reading the streams in order walks every tensor's bytes in order.
+                runs = []
+                for index, start, end in (p for s in streams for p in s):
+                    self.assertLess(start, end)
+                    if runs and runs[-1][0] == index and runs[-1][2] == start:
+                        runs[-1] = (index, runs[-1][1], end)
+                    else:
+                        runs.append((index, start, end))
+                self.assertEqual(
+                    runs, [(i, 0, size) for i, size in enumerate(sizes) if size]
+                )
+                lengths = [sum(end - start for _, start, end in s) for s in streams]
+                if lengths:
+                    self.assertEqual(len(set(lengths[:-1])), min(1, len(lengths) - 1))
+                    self.assertLessEqual(lengths[-1], lengths[0])
+        self.assertEqual(len(node_fanout._split_streams([5], 8)), 1)
+        self.assertEqual(len(node_fanout._split_streams([3 * mib], 8)), 2)
+        self.assertEqual(len(node_fanout._split_streams([64 * mib], 8)), 8)
 
     def test_pixels_reach_every_rank_through_node_shm(self):
         with TemporaryDirectory() as directory:

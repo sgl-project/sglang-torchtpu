@@ -1,9 +1,10 @@
 """Two-level request broadcast for multi-node TP groups.
 
 The tokenizer puts multimodal tensors in shared memory on the source node.
-Node leaders exchange the request metadata and a packed buffer of tensor bytes.
-Each remote leader receives into a shared-memory segment and repoints the
-handles before broadcasting the small requests to its local ranks.
+Node leaders exchange the request metadata, then the tensor bytes, split across
+parallel Gloo groups. Each remote leader receives into a shared-memory segment
+and repoints the handles before broadcasting the small requests to its local
+ranks.
 Tensors that could not be put in shared memory keep using the existing tensor
 buffer broadcast, including within each node.
 
@@ -14,13 +15,14 @@ by node, with the same number of TP ranks on each node.
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import math
 import mmap
 import os
 import sys
 from multiprocessing import shared_memory
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
@@ -40,6 +42,16 @@ from sglang.srt.utils.stale_shm_cleanup import make_shm_name
 logger = logging.getLogger(__name__)
 
 _BROADCASTERS: dict[tuple[int, ...], NodeFanoutBroadcaster] = {}
+
+# A Gloo broadcast between two leaders runs over one TCP connection, well below
+# the host link's bandwidth, so leaders split the tensor bytes over this many
+# groups, each driven by its own thread.
+_STREAMS = 8
+# Small transfers use fewer streams: about one per this many bytes.
+_MIN_STREAM_BYTES = 2 << 20
+
+# Stream j sends its (tensor index, start byte, end byte) pieces in order.
+_Streams = List[List[Tuple[int, int, int]]]
 
 
 def node_fanout_enabled() -> bool:
@@ -102,12 +114,23 @@ class NodeFanoutBroadcaster:
             for i in range(nnodes)
         ]
         self._leader_group = dist.new_group(ranks[::per_node], backend="gloo")
+        self._stream_groups = [self._leader_group] + [
+            dist.new_group(ranks[::per_node], backend="gloo")
+            for _ in range(_STREAMS - 1)
+        ]
         node = rank_in_group // per_node
         self._node_group = node_groups[node]
         self._rank = ranks[rank_in_group]
         self._src = ranks[0]
         self._node_src = ranks[node * per_node]
         self._is_leader = rank_in_group % per_node == 0
+        self._stream_pool = (
+            concurrent.futures.ThreadPoolExecutor(
+                _STREAMS - 1, thread_name_prefix="node-fanout"
+            )
+            if self._is_leader
+            else None
+        )
 
     def broadcast(self, reqs: Optional[List[Any]]) -> List[Any]:
         if not self._is_leader:
@@ -135,31 +158,29 @@ class NodeFanoutBroadcaster:
             offsets.append(total)
             total += _page_align(size)
         total = max(total, 1)
+        # Every leader derives the same split from the broadcast metadata.
+        streams = _split_streams(sizes, len(self._stream_groups))
         if self._rank == self._src:
-            # Pack the tokenizer's mappings at the receivers' offsets for one
-            # Gloo call per request batch. A segment that failed to open sends
-            # zeros so the leaders stay in step. _finalize_shm_features then
-            # rejects the request on every rank.
-            packed = torch.empty(total, dtype=torch.uint8)
-            for slot, offset, size in zip(slots, offsets, sizes):
+            # Send straight from the tokenizer's mappings. A segment that failed
+            # to open sends zeros so the leaders stay in step.
+            # _finalize_shm_features then rejects the request on every rank.
+            sources = []
+            for slot, size in zip(slots, sizes):
                 tensor = slot.get().tensor
-                dst = packed[offset : offset + size]
-                if tensor is None:
-                    dst.zero_()
-                else:
-                    dst.copy_(tensor.view(torch.uint8).reshape(-1))
-                del tensor, dst
-            dist.broadcast(packed, src=self._src, group=self._leader_group)
+                sources.append(
+                    torch.zeros(size, dtype=torch.uint8)
+                    if tensor is None
+                    else tensor.view(torch.uint8).reshape(-1)
+                )
+                del tensor
+            self._broadcast_streams(streams, lambda i, a, b: sources[i][a:b])
             return
         shm = _allocate_segment(total)
         if shm is None:
             # Stay in step with the other leaders, then leave pointers that fail
             # to open, so _finalize_shm_features rejects the request on all ranks.
-            dist.broadcast(
-                torch.empty(total, dtype=torch.uint8),
-                src=self._src,
-                group=self._leader_group,
-            )
+            scratch = torch.empty(total, dtype=torch.uint8)
+            self._broadcast_streams(streams, _at_offsets(scratch, offsets))
             for slot in slots:
                 pointer = slot.get()
                 slot.set(
@@ -171,7 +192,7 @@ class NodeFanoutBroadcaster:
         try:
             # Receive straight into this node's segment: no extra copy.
             segment = torch.frombuffer(shm.buf, dtype=torch.uint8)
-            dist.broadcast(segment[:total], src=self._src, group=self._leader_group)
+            self._broadcast_streams(streams, _at_offsets(segment, offsets))
             del segment
             for slot, offset in zip(slots, offsets):
                 pointer = slot.get()
@@ -186,6 +207,64 @@ class NodeFanoutBroadcaster:
                 )
         finally:
             shm.close()
+
+    def _broadcast_streams(
+        self, streams: _Streams, piece: Callable[[int, int, int], torch.Tensor]
+    ) -> None:
+        """Broadcast stream j's pieces on stream group j, all streams at once."""
+
+        def run(j: int) -> None:
+            for index, start, end in streams[j]:
+                dist.broadcast(
+                    piece(index, start, end),
+                    src=self._src,
+                    group=self._stream_groups[j],
+                )
+
+        futures = [self._stream_pool.submit(run, j) for j in range(1, len(streams))]
+        try:
+            if streams:
+                run(0)
+        finally:
+            # Pieces view the caller's buffers: return only after every stream.
+            concurrent.futures.wait(futures)
+        for future in futures:
+            future.result()
+
+
+def _split_streams(sizes: List[int], max_streams: int) -> _Streams:
+    """Split the tensors' bytes, in order, into near-equal runs.
+
+    Uses about one run per ``_MIN_STREAM_BYTES`` and at most ``max_streams``.
+    A tensor may span runs; zero-byte tensors send nothing.
+    """
+    total = sum(sizes)
+    count = min(max_streams, -(-total // _MIN_STREAM_BYTES))
+    if count == 0:
+        return []
+    per_stream = -(-total // count)
+    streams: _Streams = [[]]
+    room = per_stream
+    for index, size in enumerate(sizes):
+        start = 0
+        while start < size:
+            if room == 0:
+                streams.append([])
+                room = per_stream
+            end = min(size, start + room)
+            streams[-1].append((index, start, end))
+            room -= end - start
+            start = end
+    return streams
+
+
+def _at_offsets(
+    buffer: torch.Tensor, offsets: List[int]
+) -> Callable[[int, int, int], torch.Tensor]:
+    """Pieces of a receive buffer that holds tensor i at ``offsets[i]``."""
+    return lambda index, start, end: buffer[
+        offsets[index] + start : offsets[index] + end
+    ]
 
 
 def _allocate_segment(size: int) -> Optional[shared_memory.SharedMemory]:
