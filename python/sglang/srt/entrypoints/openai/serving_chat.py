@@ -5,6 +5,7 @@ import json
 import logging
 import time
 import uuid
+from array import array
 from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from enum import Enum
@@ -1280,10 +1281,19 @@ class OpenAIServingChat(OpenAIServingBase):
         )
 
         # Handle single vs multiple requests
-        if request.input_ids is not None or self._can_reuse_text_only_prompt_ids(
-            processed_messages, is_multimodal
-        ):
+        tokenizer_prompt_ids = None
+        if request.input_ids is not None:
             prompt_kwargs = {"input_ids": processed_messages.prompt_ids}
+        elif self._can_reuse_text_only_prompt_ids(processed_messages, is_multimodal):
+            tokenizer_prompt_ids = processed_messages.prompt_ids
+            if (
+                isinstance(tokenizer_prompt_ids, list)
+                and len(tokenizer_prompt_ids) >= 4096
+            ):
+                # Pack off-loop in ServingBase's executor so TokenizerManager skips
+                # a blocking list->array('q') copy on the asyncio loop.
+                tokenizer_prompt_ids = array("q", tokenizer_prompt_ids)
+            prompt_kwargs = {"input_ids": tokenizer_prompt_ids}
         else:
             prompt_key, prompt_value = self._engine_prompt(
                 processed_messages, is_multimodal
@@ -1359,6 +1369,11 @@ class OpenAIServingChat(OpenAIServingBase):
             and envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get()
         ):
             apply_header_overrides(adapted_request, raw_request.headers)
+        if (
+            tokenizer_prompt_ids is not None
+            and adapted_request.input_ids is tokenizer_prompt_ids
+        ):
+            adapted_request._input_ids_from_tokenizer = True
 
         if processed_messages.uses_response_template:
             self._set_response_parser_context(

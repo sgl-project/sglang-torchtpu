@@ -1850,21 +1850,34 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             not input_ids
             or obj.input_embeds is not None
             or obj.positional_embed_overrides is not None
+            or getattr(obj, "_input_ids_from_tokenizer", False)
         ):
             return
-        # Check every id, not just min/max: [1, 2.5, 3] has integer extremes.
-        # bool is an Integral subclass but never a valid token id.
-        min_id = max_id = input_ids[0]
-        for token_id in input_ids:
-            if type(token_id) is not int and (
-                isinstance(token_id, bool) or not isinstance(token_id, numbers.Integral)
-            ):
-                raise ValueError("input_ids must be integers.")
-            if token_id < min_id:
-                min_id = token_id
-            elif token_id > max_id:
-                max_id = token_id
         vocab_size = self.model_config.vocab_size
+        if (
+            isinstance(input_ids, array)
+            and input_ids.typecode in ("q", "i", "l", "Q", "I", "L")
+            and len(input_ids) >= 1024
+        ):
+            # array.array of integer typecode guarantees every element is a machine int
+            # (never bool/float), so zero-copy NumPy reduction is exact and fast.
+            arr = np.asarray(input_ids)
+            min_id = int(arr.min())
+            max_id = int(arr.max())
+        else:
+            # Check every id, not just min/max: [1, 2.5, 3] has integer extremes.
+            # bool is an Integral subclass but never a valid token id.
+            min_id = max_id = input_ids[0]
+            for token_id in input_ids:
+                if type(token_id) is not int and (
+                    isinstance(token_id, bool)
+                    or not isinstance(token_id, numbers.Integral)
+                ):
+                    raise ValueError("input_ids must be integers.")
+                if token_id < min_id:
+                    min_id = token_id
+                elif token_id > max_id:
+                    max_id = token_id
         if min_id < 0 or max_id >= vocab_size:
             bad_id = min_id if min_id < 0 else max_id
             raise ValueError(

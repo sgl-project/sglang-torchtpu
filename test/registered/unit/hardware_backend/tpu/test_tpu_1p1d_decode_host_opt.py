@@ -7386,5 +7386,127 @@ def _run_w32_hier_broadcast_worker(rank: int, init_file: str, out_q):
         dist.destroy_process_group()
 
 
+class TestTpu1P1DWave55HostOpt(unittest.TestCase):
+    def test_validate_input_ids_in_vocab_fast_paths_and_error_parity(self):
+        from array import array
+        from types import SimpleNamespace
+        from sglang.srt.managers.io_struct import GenerateReqInput
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+        tm = object.__new__(TokenizerManager)
+        tm.model_config = SimpleNamespace(vocab_size=32000)
+
+        # 1. ServingChat/tokenizer-produced ids skip the vocab scan altogether.
+        tok_obj = GenerateReqInput(input_ids=[-99, 999999] * 600)
+        tok_obj._input_ids_from_tokenizer = True
+        tm._validate_input_ids_in_vocab(tok_obj)
+
+        # 2. Valid long array('q') passes via zero-copy NumPy fast path; valid list[int] passes.
+        arr_ok = array("q", [1, 2, 31999] * 400)
+        tm._validate_input_ids_in_vocab(GenerateReqInput(input_ids=arr_ok))
+        list_ok = [0, 123, 31999] * 400
+        tm._validate_input_ids_in_vocab(GenerateReqInput(input_ids=list_ok))
+
+        # 3. Out-of-range array('q') and list[int] preserve exact ValueError message.
+        with self.assertRaisesRegex(ValueError, "out-of-vocabulary token id -1"):
+            tm._validate_input_ids_in_vocab(
+                GenerateReqInput(input_ids=array("q", [1] * 1200 + [-1]))
+            )
+        with self.assertRaisesRegex(ValueError, "out-of-vocabulary token id 32000"):
+            tm._validate_input_ids_in_vocab(
+                GenerateReqInput(input_ids=[1] * 1200 + [32000])
+            )
+
+        # 4. Mixed floats / bools in list fall back to exact type rejection.
+        with self.assertRaisesRegex(ValueError, "input_ids must be integers"):
+            tm._validate_input_ids_in_vocab(
+                GenerateReqInput(input_ids=[1] * 1200 + [2.5])
+            )
+        with self.assertRaisesRegex(ValueError, "input_ids must be integers"):
+            tm._validate_input_ids_in_vocab(
+                GenerateReqInput(input_ids=[1] * 1200 + [True])
+            )
+
+    def test_serving_chat_convert_marks_tokenizer_ids_and_packs_long_array_off_loop(self):
+        from array import array
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.entrypoints.openai.serving_chat import (
+            MessageProcessingResult,
+            OpenAIServingChat,
+        )
+
+        chat = object.__new__(OpenAIServingChat)
+        chat.reasoning_parser = None
+        chat.template_manager = SimpleNamespace(reasoning_config=None)
+        chat.is_gpt_oss = False
+        chat.tokenizer_manager = SimpleNamespace(
+            model_config=SimpleNamespace(is_multimodal=False)
+        )
+        chat._encoding_adapter = None
+        chat.default_sampling_params = {}
+        chat._resolve_lora_path = lambda model, lora_path: lora_path
+        chat.extract_custom_labels = lambda raw: None
+        chat.extract_routed_dp_rank_from_header = lambda raw, r: r
+        chat.extract_session_id = lambda req, raw: None
+        chat.extract_routing_key = lambda raw: None
+        chat._should_return_input_ids = lambda req: False
+        chat._can_reuse_text_only_prompt_ids = lambda pm, is_mm: True
+
+        short_ids = [1, 2, 3, 4]
+        long_ids = list(range(5000))
+
+        def _fake_process(req, is_mm):
+            msg0 = req.messages[0]
+            content = msg0["content"] if isinstance(msg0, dict) else msg0.content
+            ids = req.input_ids if req.input_ids is not None else (
+                long_ids if content == "long" else short_ids
+            )
+            return MessageProcessingResult(
+                prompt="hi",
+                prompt_ids=list(ids),
+                image_data=None,
+                video_data=None,
+                audio_data=None,
+                modalities=[],
+                stop=[],
+            )
+
+        chat._process_messages = _fake_process
+
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_chat.envs.SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES.get",
+            return_value=False,
+        ):
+            req_short = ChatCompletionRequest(
+                model="m", messages=[{"role": "user", "content": "short"}]
+            )
+            adapted_short, _ = chat._convert_to_internal_request(req_short)
+            self.assertIsInstance(adapted_short.input_ids, list)
+            self.assertEqual(adapted_short.input_ids, short_ids)
+            self.assertTrue(getattr(adapted_short, "_input_ids_from_tokenizer", False))
+
+            req_long = ChatCompletionRequest(
+                model="m", messages=[{"role": "user", "content": "long"}]
+            )
+            adapted_long, _ = chat._convert_to_internal_request(req_long)
+            self.assertIsInstance(adapted_long.input_ids, array)
+            self.assertEqual(adapted_long.input_ids.typecode, "q")
+            self.assertEqual(len(adapted_long.input_ids), 5000)
+            self.assertTrue(getattr(adapted_long, "_input_ids_from_tokenizer", False))
+            adapted_long.normalize_batch_and_arguments()
+            self.assertTrue(adapted_long.is_single)
+
+            # Client-supplied input_ids must NOT bypass vocab validation.
+            req_client = ChatCompletionRequest(
+                model="m",
+                messages=[{"role": "user", "content": "short"}],
+                input_ids=[1, 2, 999999],
+            )
+            adapted_client, _ = chat._convert_to_internal_request(req_client)
+            self.assertFalse(getattr(adapted_client, "_input_ids_from_tokenizer", False))
+
+
 if __name__ == "__main__":
     unittest.main()
