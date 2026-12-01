@@ -391,6 +391,9 @@ _INCREMENTAL_STREAMING_META_INFO_KEYS = (
     "output_token_sampling_mask",
     "output_token_sampling_logprobs",
 )
+_INCREMENTAL_STREAMING_META_INFO_KEYS_SET = frozenset(
+    _INCREMENTAL_STREAMING_META_INFO_KEYS
+)
 
 
 @dataclasses.dataclass
@@ -455,6 +458,7 @@ class ReqState:
             and (new_request_stats := request_stats[i]) is not None
         ):
             self.request_stats = new_request_stats
+            self.cached_time_stats_meta = None
         return self.request_stats
 
     def get_crash_dump_output(self) -> Dict[Any, Any]:
@@ -515,6 +519,9 @@ class ReqState:
 
     # For return_prompt_token_ids: stores prompt token IDs captured after tokenization
     prompt_token_ids: Optional[List[int]] = None
+    # Cached request-level derived dicts reused across streaming output chunks.
+    cached_time_stats_meta: Optional[Dict[str, float]] = None
+    cached_metrics_labels: Optional[Dict[str, str]] = None
 
 
 def _slice_streaming_output_meta_info(
@@ -523,9 +530,13 @@ def _slice_streaming_output_meta_info(
     customized_info_keys: Optional[Iterable[str]] = None,
 ) -> None:
     """Align output-side metadata with the current incremental streaming chunk."""
-    streaming_meta_info_keys = set(_INCREMENTAL_STREAMING_META_INFO_KEYS)
-    if customized_info_keys is not None:
-        streaming_meta_info_keys.update(customized_info_keys)
+    if not customized_info_keys:
+        for key in _INCREMENTAL_STREAMING_META_INFO_KEYS_SET:
+            if key in meta_info:
+                meta_info[key] = meta_info[key][last_output_offset:]
+        return
+    streaming_meta_info_keys = set(_INCREMENTAL_STREAMING_META_INFO_KEYS_SET)
+    streaming_meta_info_keys.update(customized_info_keys)
     for key in meta_info.keys() & streaming_meta_info_keys:
         meta_info[key] = meta_info[key][last_output_offset:]
 
@@ -3054,13 +3065,27 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             BatchTokenIDOutput,
         ],
     ):
-        if isinstance(recv_obj, (BatchStrOutput, BatchTokenIDOutput)):
+        is_str_output = isinstance(recv_obj, BatchStrOutput)
+        is_token_id_output = not is_str_output and isinstance(
+            recv_obj, BatchTokenIDOutput
+        )
+        is_embedding_output = not is_str_output and not is_token_id_output
+        if is_str_output or is_token_id_output:
             customized_info = unwrap_from_pickle(recv_obj.customized_info)
         else:
             customized_info = None
-        pending_notify: dict[str, ReqState] = {}
+        pending_notify: list[ReqState] = []
         batch_notify_size = get_serving().batch_notify_size
-        for i, rid in enumerate(recv_obj.rids):
+        rids = recv_obj.rids
+        weight_version = self.config_value("weight_version") if rids else None
+        recv_request_stats = getattr(recv_obj, "request_stats", None)
+        finished_reasons = recv_obj.finished_reasons
+        enable_metrics = self.enable_metrics
+        canary_hook = self.canary_info_hook if (is_str_output or is_token_id_output) else None
+        has_beam_search = bool(getattr(recv_obj, "beam_search_output", None))
+        flat_ids = getattr(recv_obj, "output_ids_flat", None)
+        offsets = getattr(recv_obj, "output_ids_offsets", None)
+        for i, rid in enumerate(rids):
             state = self.rid_to_state.get(rid, None)
             if state is None:
                 # A probe's own late output: health is decided by the
@@ -3072,16 +3097,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
                 continue
 
-            request_stats = state.update_request_stats(recv_obj.request_stats, i)
+            request_stats = state.update_request_stats(recv_request_stats, i)
             if request_stats is None:
                 # A late row of an aborted request whose rid was reused.
                 logger.warning(f"Received output for {rid=} before its request stats.")
                 continue
 
-            if (hook := self.canary_info_hook) is not None and isinstance(
-                recv_obj, (BatchStrOutput, BatchTokenIDOutput)
-            ):
-                hook.on_batch_output(
+            if canary_hook is not None:
+                canary_hook.on_batch_output(
                     state=state,
                     recv_obj=recv_obj,
                     customized_info=customized_info,
@@ -3089,16 +3112,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
 
             # Build meta_info and return value
+            finished_reason = finished_reasons[i]
             meta_info = {
                 "id": rid,
-                "finish_reason": recv_obj.finished_reasons[i],
+                "finish_reason": finished_reason,
                 "prompt_tokens": request_stats.prompt_tokens,
-                "weight_version": self.config_value("weight_version"),
+                "weight_version": weight_version,
                 "num_retractions": request_stats.retraction_count,
             }
 
-            if self.enable_metrics:
-                meta_info.update(_scheduler_time_stats(request_stats).to_meta_info())
+            if enable_metrics:
+                ts_meta = state.cached_time_stats_meta
+                if ts_meta is None:
+                    ts_meta = _scheduler_time_stats(request_stats).to_meta_info()
+                    state.cached_time_stats_meta = ts_meta
+                meta_info.update(ts_meta)
 
             if getattr(state.obj, "return_logprob", False):
                 self.convert_logprob_style(
@@ -3109,7 +3137,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     state.obj.return_text_in_logprobs and not self.skip_tokenizer_init,
                     recv_obj,
                     i,
-                    finished=recv_obj.finished_reasons[i] is not None,
+                    finished=finished_reason is not None,
                 )
             if (
                 isinstance(state.obj, GenerateReqInput)
@@ -3132,7 +3160,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         state.output_token_sampling_mask
                     )
 
-            if not isinstance(recv_obj, BatchEmbeddingOutput):
+            if not is_embedding_output:
                 meta_info.update(
                     {
                         "reasoning_tokens": recv_obj.reasoning_tokens[i],
@@ -3162,7 +3190,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         state,
                         customized_info,
                         i,
-                        recv_obj.finished_reasons[i],
+                        finished_reason,
                     )
 
                 # Add multimodal prompt token counts only for requests that
@@ -3195,97 +3223,75 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if getattr(recv_obj, "dp_ranks", None):
                 meta_info["dp_rank"] = recv_obj.dp_ranks[i]
 
-            state.finished = recv_obj.finished_reasons[i] is not None
+            state.finished = finished_reason is not None
 
             # Must run after meta_info is fully populated.
-            beam_out_dict = try_build_beam_search_out_dict(recv_obj, i, meta_info)
+            beam_out_dict = (
+                try_build_beam_search_out_dict(recv_obj, i, meta_info)
+                if has_beam_search
+                else None
+            )
 
             if beam_out_dict is not None:
                 out_dict = beam_out_dict
-            elif isinstance(recv_obj, BatchStrOutput):
+            elif is_str_output or is_token_id_output:
                 # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
                 is_stream = getattr(state.obj, "stream", False)
                 incremental = is_stream and self.incremental_streaming_output
-                delta_text = recv_obj.output_strs[i]
-                delta_output_ids = list(row_output_ids(recv_obj, i))
+                if flat_ids is not None and offsets is not None:
+                    lo = offsets[i]
+                    hi = offsets[i + 1]
+                    delta_output_ids = (
+                        [flat_ids[lo]] if hi - lo == 1 else list(flat_ids[lo:hi])
+                    )
+                else:
+                    delta_output_ids = list(row_output_ids(recv_obj, i))
                 output_offset = state.last_output_offset
-                state.append_text(delta_text)
+                if is_str_output:
+                    delta_text = recv_obj.output_strs[i]
+                    state.append_text(delta_text)
                 state.output_ids.extend(delta_output_ids)
 
                 if is_stream:
                     if incremental:
-                        output_token_ids = delta_output_ids
                         _slice_streaming_output_meta_info(
                             meta_info,
                             output_offset,
-                            state.customized_info_accumulated.keys(),
+                            state.customized_info_accumulated.keys()
+                            if state.customized_info_accumulated
+                            else None,
                         )
                         state.last_output_offset = len(state.output_ids)
                         out_dict = {
-                            "text": delta_text,
-                            "output_ids": output_token_ids,
+                            "output_ids": delta_output_ids,
                             "meta_info": meta_info,
                         }
+                        if is_str_output:
+                            out_dict["text"] = delta_text
                     elif state.finished:
                         out_dict = {
-                            "text": state.get_text(),
                             "output_ids": state.output_ids.copy(),
                             "meta_info": meta_info,
                         }
+                        if is_str_output:
+                            out_dict["text"] = state.get_text()
                     else:
                         # Non-incremental intermediate: pass reference (no
                         # copy) and defer text to _wait_one_response to avoid
                         # O(n) per-step cost that compounds to O(n^2).
                         out_dict = {
-                            "text": None,
                             "output_ids": state.output_ids,
                             "meta_info": meta_info,
                         }
-                elif state.finished:
-                    out_dict = {
-                        "text": state.get_text(),
-                        "output_ids": state.output_ids.copy(),
-                        "meta_info": meta_info,
-                    }
-                else:
-                    out_dict = None
-                if out_dict is not None and state.prompt_token_ids is not None:
-                    out_dict["prompt_token_ids"] = state.prompt_token_ids
-            elif isinstance(recv_obj, BatchTokenIDOutput):
-                is_stream = getattr(state.obj, "stream", False)
-                incremental = is_stream and self.incremental_streaming_output
-                delta_output_ids = list(row_output_ids(recv_obj, i))
-                output_offset = state.last_output_offset
-                state.output_ids.extend(delta_output_ids)
-
-                if is_stream:
-                    if incremental:
-                        output_token_ids = delta_output_ids
-                        _slice_streaming_output_meta_info(
-                            meta_info,
-                            output_offset,
-                            state.customized_info_accumulated.keys(),
-                        )
-                        state.last_output_offset = len(state.output_ids)
-                        out_dict = {
-                            "output_ids": output_token_ids,
-                            "meta_info": meta_info,
-                        }
-                    elif state.finished:
-                        out_dict = {
-                            "output_ids": state.output_ids.copy(),
-                            "meta_info": meta_info,
-                        }
-                    else:
-                        out_dict = {
-                            "output_ids": state.output_ids,
-                            "meta_info": meta_info,
-                        }
+                        if is_str_output:
+                            out_dict["text"] = None
                 elif state.finished:
                     out_dict = {
                         "output_ids": state.output_ids.copy(),
                         "meta_info": meta_info,
                     }
+                    if is_str_output:
+                        out_dict["text"] = state.get_text()
                 else:
                     out_dict = None
                 if out_dict is not None and state.prompt_token_ids is not None:
@@ -3359,15 +3365,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             if out_dict is not None:
                 state.out_list.append(out_dict)
-                pending_notify[rid] = state
+                pending_notify.append(state)
 
                 if len(pending_notify) >= batch_notify_size:
-                    for s in pending_notify.values():
+                    for s in pending_notify:
                         s.event.set()
-                    pending_notify = {}
+                    pending_notify.clear()
                     await asyncio.sleep(0)
+                    weight_version = self.config_value("weight_version")
 
-            if self.enable_metrics and state.obj.log_metrics:
+            if enable_metrics and state.obj.log_metrics:
                 self.collect_metrics(state, recv_obj, i, request_stats)
             if self.dump_requests_folder and state.finished and state.obj.log_metrics:
                 self.dump_requests(state, out_dict)
@@ -3375,7 +3382,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 self.record_request_for_crash_dump(state, out_dict)
 
         # handle_loop awaits next recv immediately
-        for s in pending_notify.values():
+        for s in pending_notify:
             s.event.set()
 
     @staticmethod
@@ -3776,14 +3783,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             else 0
         )
 
-        custom_labels = getattr(state.obj, "custom_labels", None)
-        labels = dict(self.metrics_collector.labels)
-        if custom_labels:
-            labels.update(custom_labels)
-        if self.enable_priority_scheduling:
-            priority = getattr(state.obj, "priority", None)
-            if priority is not None:
-                labels["priority"] = str(priority)
+        labels = state.cached_metrics_labels
+        if labels is None:
+            custom_labels = getattr(state.obj, "custom_labels", None)
+            priority = (
+                getattr(state.obj, "priority", None)
+                if self.enable_priority_scheduling
+                else None
+            )
+            if not custom_labels and priority is None:
+                labels = self.metrics_collector.labels
+            else:
+                labels = dict(self.metrics_collector.labels)
+                if custom_labels:
+                    labels.update(custom_labels)
+                if priority is not None:
+                    labels["priority"] = str(priority)
+            state.cached_metrics_labels = labels
         finish_type = (recv_obj.finished_reasons[i] or {}).get("type")
         if not state.ttft_observed:
             # PD prefill workers never observe TTFT, so they never reach ITL.

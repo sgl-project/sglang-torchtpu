@@ -1928,6 +1928,8 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
         Histogram = self._histogram_cls or _PromHistogram
 
         self.labels = labels or {}
+        self._default_itl_hist_owner = None
+        self._default_itl_hist_child = None
 
         self.startup_time_seconds = Gauge(
             name="sglang:startup_time_seconds",
@@ -2254,7 +2256,15 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
         if num_new_tokens <= 0:
             return
         adjusted_interval = internval / num_new_tokens
-        his = self.histogram_inter_token_latency.labels(**labels)
+        if self._histogram_cls is None and labels is self.labels:
+            if self._default_itl_hist_owner is not self.histogram_inter_token_latency:
+                self._default_itl_hist_child = (
+                    self.histogram_inter_token_latency.labels(**labels)
+                )
+                self._default_itl_hist_owner = self.histogram_inter_token_latency
+            his = self._default_itl_hist_child
+        else:
+            his = self.histogram_inter_token_latency.labels(**labels)
 
         if self._histogram_cls is not None:
             # Injected backend (e.g. Ray): the bucket internals below don't

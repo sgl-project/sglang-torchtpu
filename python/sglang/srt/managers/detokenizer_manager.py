@@ -47,7 +47,6 @@ from sglang.srt.managers.io_struct import (
     ConfigureLoggingReq,
     DetokenizeReleaseReq,
     FreezeGCReq,
-    row_output_ids,
     sock_recv,
     sock_send,
 )
@@ -69,7 +68,48 @@ from sglang.srt.utils.network import get_zmq_socket
 from sglang.srt.utils.patch_tokenizer import decode_without_hf_kwargs
 from sglang.srt.utils.watchdog import Watchdog
 
+try:
+    from tokenizers import Tokenizer as _RUST_TOKENIZER_CLS
+    from transformers import PreTrainedTokenizerFast as _FAST_TOKENIZER_BASE
+except ImportError:
+    _RUST_TOKENIZER_CLS = None
+    _FAST_TOKENIZER_BASE = None
+
 logger = logging.getLogger(__name__)
+
+
+def _rust_decode_batch_backend(tokenizer):
+    """Return ``tokenizer._tokenizer`` when ``decode_batch`` matches HF ``batch_decode``.
+
+    In ``transformers>=5``, ``TokenizersBackend.batch_decode`` loops in Python
+    calling ``to_py_obj`` and ``_tokenizer.decode`` per row. Invoking Rust
+    ``_tokenizer.decode_batch`` directly matches ``_decode`` whenever
+    tokenization-space cleanup is inactive (disabled or standard BPE).
+    """
+    if _FAST_TOKENIZER_BASE is None or _RUST_TOKENIZER_CLS is None:
+        return None
+    tok_cls = type(tokenizer)
+    if (
+        not isinstance(tokenizer, _FAST_TOKENIZER_BASE)
+        or tok_cls.batch_decode is not _FAST_TOKENIZER_BASE.batch_decode
+        or tok_cls.decode is not _FAST_TOKENIZER_BASE.decode
+        or tok_cls._decode is not _FAST_TOKENIZER_BASE._decode
+    ):
+        return None
+    backend = getattr(tokenizer, "_tokenizer", None)
+    if not isinstance(backend, _RUST_TOKENIZER_CLS) or not hasattr(
+        backend, "decode_batch"
+    ):
+        return None
+    if getattr(tokenizer, "clean_up_tokenization_spaces", False):
+        model = getattr(backend, "model", None)
+        if type(model).__name__ != "BPE" or getattr(
+            tokenizer,
+            "clean_up_tokenization_spaces_for_bpe_even_though_it_will_corrupt_output",
+            False,
+        ):
+            return None
+    return backend
 
 
 class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
@@ -233,30 +273,40 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 for ids, skip in zip(ids_list, skip_list)
             ]
         else:
+            rust_backend = _rust_decode_batch_backend(self.tokenizer)
             # fast path: all rows share the same (skip, space) flags.
             first_skip, first_space = skip_list[0], space_list[0]
-            if all(
-                s == first_skip and sp == first_space
-                for s, sp in zip(skip_list, space_list)
-            ):
-                decoded = self.tokenizer.batch_decode(
-                    ids_list,
-                    skip_special_tokens=first_skip,
-                    spaces_between_special_tokens=first_space,
-                )
+            m = len(ids_list)
+            if skip_list.count(first_skip) == m and space_list.count(first_space) == m:
+                if rust_backend is not None:
+                    decoded = rust_backend.decode_batch(
+                        ids_list, skip_special_tokens=first_skip
+                    )
+                else:
+                    decoded = self.tokenizer.batch_decode(
+                        ids_list,
+                        skip_special_tokens=first_skip,
+                        spaces_between_special_tokens=first_space,
+                    )
             else:
                 # Group indices by (skip, space) tuple and decode each group.
                 groups: Dict[Tuple[bool, bool], List[int]] = defaultdict(list)
                 for idx, (skip, space) in enumerate(zip(skip_list, space_list)):
                     groups[(skip, space)].append(idx)
 
-                decoded = [""] * len(ids_list)
+                decoded = [""] * m
                 for (skip, space), indices in groups.items():
-                    group_decoded = self.tokenizer.batch_decode(
-                        [ids_list[idx] for idx in indices],
-                        skip_special_tokens=skip,
-                        spaces_between_special_tokens=space,
-                    )
+                    group_ids = [ids_list[idx] for idx in indices]
+                    if rust_backend is not None:
+                        group_decoded = rust_backend.decode_batch(
+                            group_ids, skip_special_tokens=skip
+                        )
+                    else:
+                        group_decoded = self.tokenizer.batch_decode(
+                            group_ids,
+                            skip_special_tokens=skip,
+                            spaces_between_special_tokens=space,
+                        )
                     for idx, text in zip(indices, group_decoded):
                         decoded[idx] = text
 
@@ -273,14 +323,16 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         vocab_size = self.vocab_size
         headers = recv_obj.detokenize_headers
         beam_outputs = recv_obj.beam_search_output
+        flat_ids = recv_obj.output_ids_flat
+        offsets = recv_obj.output_ids_offsets
+        completion_tokens = recv_obj.completion_tokens
+        state_table = self.detokenize_state_table
         states = []
         for i, rid in enumerate(recv_obj.rids):
             header = None if headers is None else headers[i]
             if header is not None:
-                s = self.detokenize_state_table.start(
-                    rid=rid, header=header, vocab_size=vocab_size
-                )
-            elif (s := self.detokenize_state_table.get(rid)) is None:
+                s = state_table.start(rid=rid, header=header, vocab_size=vocab_size)
+            elif (s := state_table.get(rid)) is None:
                 logger.warning(
                     f"Dropped the text of an output for {rid=}, which has no detokenize "
                     "state: it was evicted, or already released when the request "
@@ -289,13 +341,25 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                     "For more details, see: https://github.com/sgl-project/sglang/issues/2812"
                 )
             if s is not None:
-                s.append_row(
-                    rid=rid,
-                    output_ids=row_output_ids(recv_obj, i),
-                    completion_tokens=recv_obj.completion_tokens[i],
-                    is_beam=beam_outputs is not None and beam_outputs[i] is not None,
-                    vocab_size=vocab_size,
-                )
+                is_beam = beam_outputs is not None and beam_outputs[i] is not None
+                lo = offsets[i]
+                hi = offsets[i + 1]
+                if hi - lo == 1:
+                    s.append_single_row_fast(
+                        rid=rid,
+                        token_id=flat_ids[lo],
+                        completion_tokens=completion_tokens[i],
+                        is_beam=is_beam,
+                        vocab_size=vocab_size,
+                    )
+                else:
+                    s.append_row(
+                        rid=rid,
+                        output_ids=flat_ids[lo:hi],
+                        completion_tokens=completion_tokens[i],
+                        is_beam=is_beam,
+                        vocab_size=vocab_size,
+                    )
             states.append(s)
         return states
 
@@ -303,6 +367,8 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         self, recv_obj: BatchTokenIDOutput, states: List[Optional[DetokenizeState]]
     ):
         bs = len(recv_obj.rids)
+        finished_reasons = recv_obj.finished_reasons
+        trim_matched_stop = self.trim_matched_stop
 
         read_ids, surr_ids, skip_list, space_list = [], [], [], []
         for i, s in enumerate(states):
@@ -314,18 +380,23 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 space_list.append(True)
                 continue
             row_read_ids, row_surr_ids = s.decode_inputs(
-                finished_reason=recv_obj.finished_reasons[i],
-                trim_matched_stop=self.trim_matched_stop,
+                finished_reason=finished_reasons[i],
+                trim_matched_stop=trim_matched_stop,
             )
             read_ids.append(row_read_ids)
             surr_ids.append(row_surr_ids)
             skip_list.append(s.header.skip_special_tokens)
             space_list.append(s.header.spaces_between_special_tokens)
 
-        # Decode token ids to strings
+        # Decode token ids to strings in a single grouped batch when fast-path is enabled.
         if not self.disable_tokenizer_batch_decode:
-            surr_texts = self._grouped_batch_decode(surr_ids, skip_list, space_list)
-            read_texts = self._grouped_batch_decode(read_ids, skip_list, space_list)
+            decoded = self._grouped_batch_decode(
+                surr_ids + read_ids,
+                skip_list + skip_list,
+                space_list + space_list,
+            )
+            surr_texts = decoded[:bs]
+            read_texts = decoded[bs:]
         else:
             # Do not use batch decode to prevent some detokenization edge cases (e.g., gpt-oss).
             surr_texts = [
