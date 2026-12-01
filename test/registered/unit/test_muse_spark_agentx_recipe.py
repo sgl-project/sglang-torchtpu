@@ -127,16 +127,19 @@ class TestAgentxRecipes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 windowed_draft.windowed_config(config)
 
-    def test_runtime_headroom_above_16_running(self):
-        def frac(conc, **kw):
-            cfg = agentx.config_for(conc, draft_model_path="/d", **kw)
-            return cfg["server_args"]["mem_fraction_static"]
+    def test_large_prefill_env_up_to_16_running(self):
+        def cfg(conc):
+            return agentx.config_for(conc, draft_model_path="/d")
 
-        self.assertEqual(frac(32), 0.93)
-        self.assertEqual(frac(26), 0.93)
-        for conc in (10, 16, 22):
-            self.assertEqual(frac(conc), 0.95)
-        self.assertEqual(frac(32, mk_prefill=False), 0.95)
+        for conc in (16, 22):
+            env = cfg(conc)["runtime_env"]
+            for name, value in agentx.MK_PREFILL_LARGE_ENV.items():
+                self.assertEqual(env[name], value)
+        for conc in (26, 32):
+            c = cfg(conc)
+            for name, value in agentx.MK_PREFILL_LARGE_ENV.items():
+                self.assertNotEqual(c["runtime_env"].get(name), value)
+            self.assertEqual(c["server_args"]["mem_fraction_static"], 0.95)
 
     def test_summary_definitions(self):
         def record(start_s, e2e_s, ttft_s, prompt, completion, **extra):
