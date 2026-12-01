@@ -563,6 +563,68 @@ def _reference_sums(config, operands, weights, used) -> tuple[np.ndarray, np.nda
     return sums.max(axis=1), (1.0 / sums).max(axis=1)
 
 
+def _written_end(used: int, structure: int, block_q: int) -> int:
+    """The rows the walk computes: every query tile before the last real one,
+    then that tile's real rows rounded up to 128 (narrow_tail, from the static
+    structure as kernel.stack takes it; the whole tile when that is not
+    narrower)."""
+    start = (used - 1) // block_q * block_q
+    in_last = structure - (structure - 1) // block_q * block_q
+    return start + min(-(-in_last // 128) * 128, block_q)
+
+
+def _kernel_rows_attention(used: int, written_end: int, fixed=None):
+    """``ref.dense_attention`` with the kernel's padding rows: the rows it
+    computes (``written_end``) attend the real keys, as rows of a real query
+    tile do, and the rows it never writes hold zeros."""
+
+    def attend(q, k, v):
+        rows = jnp.arange(q.shape[0])
+        scores = jnp.einsum("qgd,kgd->gqk", q, k, preferred_element_type=jnp.float32)
+        scores = jnp.where((rows < used)[None, None, :], scores, -jnp.inf)
+        offset = scores.max(axis=-1, keepdims=True)
+        if fixed is not None:
+            offset = jnp.where(jnp.asarray(fixed)[:, None, None], ref.FIXED_M, offset)
+        probs = jnp.exp2(scores - offset)
+        out = jnp.einsum(
+            "gqk,kgd->qgd", probs.astype(jnp.bfloat16), v,
+            preferred_element_type=jnp.float32,
+        )  # fmt: skip
+        out = out / jnp.moveaxis(probs.sum(axis=-1), 0, 1)[..., None]
+        return jnp.where((rows < written_end)[:, None, None], out, 0.0).astype(
+            jnp.bfloat16
+        )
+
+    return attend
+
+
+def _row_sum_peaks(config, operands, weights, used, written_end, tried, layer):
+    """Per head, log2 of the largest fixed-max row sum (exp2(s - 17) over the
+    real keys) at ``layer``, over the real rows and over every row the walk
+    computes, from the reference with the kernel's padding rows (f64)."""
+    x, onehot, cos, sin, tables = operands[:5]
+    proven = kt._fixed_heads(weights, config)
+    captured = {}
+    for i in range(layer + 1):
+        fixed = np.asarray(proven[i]) | (np.asarray(tried)[i] > 0)
+        attend = _kernel_rows_attention(used, written_end, fixed)
+        if i == layer:
+
+            def attend(q, k, v, inner=attend):
+                captured["qk"] = (q, k)
+                return inner(q, k, v)
+
+        layer_weights = {name: value[i] for name, value in weights.items()}
+        x = ref.reference_layer(
+            x, layer_weights, tables[i], onehot, cos, sin, used, config, attend
+        )
+    q, k = (np.asarray(a, np.float64) for a in captured["qk"])
+    scores = np.einsum("qgd,kgd->gqk", q, k[:used])
+    peak = scores.max(axis=-1, keepdims=True)
+    sums = np.log2(np.exp2(scores - peak).sum(axis=-1)) + peak[..., 0] - 17.0
+    return sums[:, :used].max(axis=1), sums[:, :written_end].max(axis=1)
+
+
 # sum_vouch's walk: what op.stack_kwargs gives every served cell's structured
 # call besides sum_bounds (split items, zero-ahead state, masked scores and
 # two-tile online key groups), with the kernel levers' case (a static
@@ -683,6 +745,11 @@ def _served_sum_checks(sp: int, races: bool) -> dict:
         return (np.asarray(safe)[:, : config.heads] & unproven).astype(np.int32)
 
     top, inv = _reference_sums(config, operands, weights, used)
+    structure = _served_case(sp)[6]["static_structure"]
+    written_end = _written_end(used, structure, _served_case(sp)[5].block_q)
+    real_peak, written_peak = _row_sum_peaks(
+        config, operands, weights, used, written_end, inside, layer=2
+    )
     n = config.heads
     return {
         "rows_same": kt._same_bits(rows, rows_without),
@@ -691,6 +758,8 @@ def _served_sum_checks(sp: int, races: bool) -> dict:
         "top": peaks[1, 0, 0, :n].tolist(),
         "inv": peaks[1, 1, 0, :n].tolist(),
         "layer2_top": peaks[2, 0, 0, :n].tolist(),
+        "layer2_real_peak": real_peak.tolist(),
+        "layer2_written_peak": written_peak.tolist(),
         "reference_top": top.tolist(),
         "reference_inv": inv.tolist(),
         "inside_same": kt._same_bits(out, rows),
@@ -723,6 +792,20 @@ def _assert_served_sums(test, checks: dict) -> None:
         bool((np.asarray(checks["layer2_top"]) > 2.0**mk._SUM_HI).all()),
         checks["layer2_top"],
     )
+    # The certificate covers every row the walk computes, padding rows too:
+    # their keys and values reach the real rows of the next layer's cut key
+    # tile. Layer 2's head 2 peaks at 2^122 on its real rows, but padding row
+    # 299 (the last tile's 128 computed rows run to 384) passes 2^128, so its
+    # f32 sum is +inf; a certificate over the real rows would read 2^122.
+    top2 = np.asarray(checks["layer2_top"])
+    real, written = (np.asarray(checks[f"layer2_{w}_peak"]) for w in ("real", "written"))
+    test.assertLess(real[2], 127.0, real)
+    test.assertGreater(written[2], 129.0, written)
+    for head in range(checks["heads"]):
+        if written[head] > 129.0:
+            test.assertEqual(top2[head], np.inf, (head, top2))
+        elif written[head] < 127.0:
+            np.testing.assert_allclose(np.log2(top2[head]), written[head], atol=1.0)
     # Tried heads inside the window: the kernel call with them at a fixed
     # max, vouched for again by its own sums; a tried head outside it: the
     # proven-only call, one recomputation counted.
