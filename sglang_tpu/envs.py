@@ -532,8 +532,9 @@ class TpuEnvs:
     # > 0: megakernel sliding-window layers on SEQ_ALONG_LANE pools use KV chunks of this many
     # tokens (a divisor of the 2 * inter_local-token chunk); their 2048-token window gains nothing.
     SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS = EnvInt(0)
-    # Megakernel attention: a softmax stream past the request's last chunk skips its iteration
-    # (MKConfig.attn_skip_idle_streams); and, with SWA chunks set, a full-attention layer's last
+    # Megakernel attention: v1 (sglang_tpu/muse_megakernel) only, a softmax stream past the
+    # request's last chunk skips its iteration (attn_skip_idle_streams; muse_megakernel_v2
+    # always computes it masked); and, with SWA chunks set, a full-attention layer's last
     # chunk is masked by key column only (MKConfig.attn_col_mask).
     SGLANG_TPU_MUSE_MK_ATTN_SKIP_IDLE = EnvBool(False)
     SGLANG_TPU_MUSE_MK_ATTN_COL_MASK = EnvBool(False)
@@ -619,6 +620,15 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_MK_DEV_YSEND_PLAN = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_TILED_VY_MIN_SLOTS = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_TILED_VY_MIN_DEPTH = EnvInt(None)
+    # Expert loop knobs; unset = ops._q4_tuned (on for q4 decode/tp) else off / the base plan.
+    SGLANG_TPU_MUSE_MK_DEV_EX_PAIR = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_EX_PAIR_ODD = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_EXPERT_DEPTH = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_TILED_VY2_BUDGET_MIB = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_OPT_BASE_BUDGET_MIB = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_OPT_VMEM_LIMIT_KIB = EnvInt(None)
+    # Profiling only: fp4 expert arms skip their dots (wrong output), HBM-only expert loop.
+    SGLANG_TPU_MUSE_MK_DEV_EX_NOCOMP = EnvInt(None)
     # EP megakernel arm: auto | a2a | gather; auto takes a2a from EP_MIN_ROWS rows up.
     SGLANG_TPU_MUSE_MK_EP_ARM = EnvStr("auto")
     SGLANG_TPU_MUSE_MK_EP_MIN_ROWS = EnvInt(None)
@@ -669,6 +679,10 @@ class TpuEnvs:
     # across (VMEM: slots x tile_m x hidden x 2 B). Measured on the Muse Spark expert-TP
     # call: 6 slots -1.5% per layer vs 3, 8 slots -2%.
     SGLANG_TPU_FUSED_RS_STAGING_SLOTS = EnvInt(3)
+    # Expert-TP LOCAL_ROWS fp4 calls (4096+ token chunks): tile_m override (0 = tuned table).
+    SGLANG_TPU_FUSED_RS_LOCAL_ROWS_TILE_M = EnvInt(0)
+    # Fused-RS nodedup kernel: scoped VMEM limit as a fraction of VMEM capacity.
+    SGLANG_TPU_FUSED_RS_VMEM_LIMIT_FRAC = EnvFloat(0.95)
     # Fused-RS: when an expert's W1 and W2 each fit one DMA, they alternate between the two
     # weight buffers by expert parity and the next expert's are fetched at the start of a tile,
     # behind its whole compute, instead of one buffer refilled between matmuls (exact).
@@ -697,6 +711,135 @@ class TpuEnvs:
     # of this rank's own (token, slot) pairs instead of argsorting every row and gathering back.
     # Same arrays (bit-identical).
     SGLANG_TPU_FUSED_RS_PAIR_LOCAL_RANKS = EnvBool(False)
+    # Pair exchange: cross-chip pair sums travel as e4m3 with one f32 scale per row
+    # (~0.56x the bf16 ICI bytes; numerics change).
+    SGLANG_TPU_FUSED_RS_PAIR_FP8_ROWS = EnvBool(True)
+    # Expert-TP W4A16 fused-RS: quantize both GMM inputs to e4m3 with one scale per
+    # row, as the EP gmm_v2 path does (W4A8; numerics change).
+    SGLANG_TPU_FUSED_RS_W4A8_ROWS = EnvBool(False)
+    # Fused-RS W4A16 GMM2: dequantize the fp4 weights with their block-256 scales to bf16,
+    # then run K as one dot, instead of applying each block's scale after its own dot (one
+    # more bf16 rounding of the scaled weights). Was SGLANG_TPU_FUSED_RS_GMM2_FOLD.
+    SGLANG_TPU_FUSED_RS_GMM2_DEQUANT_WEIGHTS = EnvBool(True)
+    # The same for GMM1 (K = hidden as one dot instead of one dot per 256-row block).
+    # Was SGLANG_TPU_FUSED_RS_GMM1_FOLD.
+    SGLANG_TPU_FUSED_RS_GMM1_DEQUANT_WEIGHTS = EnvBool(True)
+    # Fused-RS W4A16: row buckets of at most this many rows run both GMMs as one dot per
+    # 256-K block with the fp4 codes pushed as e4m3 and the block scale applied to the f32
+    # partial (half the weight pushes; numerics change). 0 = off; 64 measured best.
+    SGLANG_TPU_FUSED_RS_QBLOCK_SMALL_M = EnvInt(0)
+    # The same for GMM2 only, up to this many rows (K=512: two blocks, so the f32 rescale stays
+    # cheap in large buckets). 0 = QBLOCK_SMALL_M.
+    SGLANG_TPU_FUSED_RS_QBLOCK_GMM2_M = EnvInt(0)
+    # Fused-RS direct stage: GMM2 columns per staging store group (0 = one bf16 sublane tile,
+    # 2048). Smaller groups give the scheduler shorter relayout runs to overlap with matmuls.
+    SGLANG_TPU_FUSED_RS_STAGE_GROUP_COLS = EnvInt(0)
+    # Direct stage: relayout GMM2's f32 rows into the per-row staging layout, then cast to
+    # bf16 (same values), instead of relayouting packed bf16.
+    SGLANG_TPU_FUSED_RS_STAGE_F32_RELAYOUT = EnvBool(False)
+    # Fused-RS GMM1 (fused activation, whole K): matmul gate and up column blocks in pairs and
+    # finish each pair's activation and store while the next pair runs (same ops; exact).
+    SGLANG_TPU_FUSED_RS_GMM1_PAIR_EPI = EnvBool(False)
+    # Program order of the GMM1 bucket branch's side work (a DMA start orders the vector
+    # accesses around it): 0 matmul, gathers, q8; 1 gathers, q8, matmul; 2 matmul, q8,
+    # gathers; 3 q8, matmul, gathers.
+    SGLANG_TPU_FUSED_RS_GMM1_SIDE_ORDER = EnvInt(0)
+    # Fused-RS W4A16 GMM1, row buckets up to this many rows: rows requantized to e4m3 with a
+    # row scale in the kernel, e4m3 x e4m3-code dots per 256-K block (fp8 MXU rate; study).
+    SGLANG_TPU_FUSED_RS_GMM1_FP8_LHS = EnvInt(0)
+    # Fused-RS: extra row buckets (comma list, multiples of the sublane tiling) added
+    # to the power-of-two buckets; exact.
+    SGLANG_TPU_FUSED_RS_EXTRA_M_BUCKETS = EnvStr("160,192")
+    # Pair exchange: add the sibling's partial in bf16, 8 rows per op, instead of
+    # per row in f32.
+    SGLANG_TPU_FUSED_RS_PAIR_SUM_BF16 = EnvBool(False)
+    # Pair exchange metadata: each tile's per-owner row counts as one 0/1 matmul over the
+    # tile boundaries instead of a cumsum over every local row and a gather (same integers).
+    SGLANG_TPU_FUSED_RS_PAIR_MXU_COUNTS = EnvBool(True)
+    # Fused-RS routing: argsort of expert ids as one sort of (id, index) packed in an int32 key
+    # (index in the low bits) instead of a key + iota two-operand sort; the same order.
+    SGLANG_TPU_FUSED_RS_KEY_SORT = EnvBool(False)
+    # e4m3 pair exchange: GMM epilogues skip the x1.0 global scale when the experts have none
+    # and the zeroing of rows outside the tile (never sent); bit-identical sent rows.
+    SGLANG_TPU_FUSED_RS_LEAN_EPILOGUE = EnvBool(True)
+    # e4m3 pair exchange: the first N q8 blocks of each forwarded run of tile g - 2 are summed
+    # and quantized inside tile g's GMM1 (co-issued with its matmul) instead of after GMM2.
+    # Unset: 6 from 8192 tokens per call (longer runs per tile), else 3 (measured).
+    SGLANG_TPU_FUSED_RS_Q8_IN_GMM1 = EnvInt(None)
+    # With Q8_IN_GMM1: q8 blocks of 8 rows whose row maxima come from a sublane tree (same bytes).
+    SGLANG_TPU_FUSED_RS_Q8_TREE = EnvBool(True)
+    # With Q8_IN_GMM1: per GMM1 row bucket q8 block counts, "rows:blocks,..." (a bucket takes
+    # the first entry with rows >= its own; larger buckets keep Q8_IN_GMM1).
+    SGLANG_TPU_FUSED_RS_Q8_BUCKET_BLOCKS = EnvStr(None)
+    # Fused-RS expert TP: the first N row gathers of tile g + 1 are issued inside GMM1(g)'s
+    # straight-line code (co-issued with the matmul) instead of in a scalar loop before it.
+    SGLANG_TPU_FUSED_RS_GATHER_IN_GMM1 = EnvInt(128)
+    # With GATHER_IN_GMM1: the next N row gathers of tile g + 1 as well, on their own semaphore,
+    # waited only when the tile has more rows than the GMM1 prefix (else one tile later).
+    SGLANG_TPU_FUSED_RS_GATHER_B = EnvInt(0)
+    # With GATHER_IN_GMM1: the row indices get tile_m zero entries of slack so the
+    # unconditional gathers past the last row read them unclamped (two scalar ops per DMA).
+    SGLANG_TPU_FUSED_RS_GATHER_NOCLAMP = EnvBool(True)
+    # GATHER_B rows are issued in GMM2(g)'s straight-line code instead of GMM1(g)'s.
+    SGLANG_TPU_FUSED_RS_GATHER_B_GMM2 = EnvBool(False)
+    # e4m3 pair path: piece offsets by masking the run length (no running sum), the q8 and
+    # scale DMAs of a piece under one predicate, pieces >= 64 rows behind one branch.
+    SGLANG_TPU_FUSED_RS_PAIR_MASK_OFFSETS = EnvBool(True)
+    # With PAIR_MASK_OFFSETS: a run goes out as N-row DMAs (the last one overlapping) when it
+    # has N+ rows, else as two overlapping power-of-two pieces, under one branch, instead of
+    # a predicated site per set bit (same bytes; 0 = off).
+    SGLANG_TPU_FUSED_RS_PAIR_CHUNK = EnvInt(0)
+    # With PAIR_SEND_BUCKET + PAIR_SRC_TABLE: rows of an expert ordered by owner parity, then
+    # token (each owner's rows keep their order), so the sibling ring carries only the rows
+    # of the sibling's parity instead of the whole tile (exact).
+    SGLANG_TPU_FUSED_RS_PAIR_PARITY_ORDER = EnvBool(True)
+    # e4m3 pair path: staging as one ring of this many rows; a tile takes its bucket's rows
+    # and its slot (STAGING_SLOTS) only for semaphores (0 = one tile_m slot per tile).
+    SGLANG_TPU_FUSED_RS_STAGING_ROWS = EnvInt(0)
+    # With Q8_IN_GMM1: a tile's partial rows go to the sibling's ring as one DMA of the tile's
+    # row bucket, issued at the end of the GMM2 bucket branch (the ring slot is private to
+    # the tile; the rows past the tile are never read) instead of power-of-two pieces.
+    SGLANG_TPU_FUSED_RS_PAIR_SEND_BUCKET = EnvBool(True)
+    # Fused-RS pair exchange: pass a 1-element dummy for the per-row top-k slots (only the
+    # direct-write path reads them). Frees size_m x 4 B of SMEM, which at 8192 tokens keeps
+    # the fp8-expert call from spilling scalars to HBM.
+    SGLANG_TPU_FUSED_RS_PAIR_NO_TOPK_SMEM = EnvBool(True)
+    # With PAIR_NO_TOPK_SMEM: the per-row token ids go to SMEM as two 16-bit halves per
+    # int32 (needs < 65536 tokens per call); halves the remaining index array, which keeps
+    # the fp8-expert call within SMEM at 16384 tokens.
+    SGLANG_TPU_FUSED_RS_PAIR_IDX16 = EnvBool(False)
+    # Fused-RS expert TP: smallest call (tokens) that uses the sibling pair exchange.
+    SGLANG_TPU_FUSED_RS_PAIR_MIN_TOKENS = EnvInt(2048)
+    # With Q8_IN_GMM1: each (tile, owner) run's first row in the tile comes from a table built
+    # with the routing metadata instead of an in-kernel sum over the lower owners' runs.
+    SGLANG_TPU_FUSED_RS_PAIR_SRC_TABLE = EnvBool(True)
+    # Expert-TP fused-RS with GATHER_IN_GMM1: take the routed rows as e4m3 [T, He] with one f32
+    # scale per row and widen them after the in-kernel row gather (exact: f32 product, then
+    # bf16, as the XLA dequant did) instead of a bf16 [T, He] input.
+    SGLANG_TPU_FUSED_RS_FP8_XE = EnvBool(False)
+    # With FP8_XE: 2 widens tile g + 1's rows into a bf16 buffer during tile g's pair_finish
+    # (scalar-bound, VALU idle) instead of inside GMM1; 3 feeds the e4m3 rows to GMM1 as is
+    # (exact in bf16) and multiplies GMM1's f32 output rows by their scale (numerics change:
+    # no bf16 rounding of the scaled rows); 4 is 3 with the row scales read as vectors (an
+    # XLA-built window per 16 routed rows, transposed in the kernel) instead of SMEM scalars.
+    SGLANG_TPU_FUSED_RS_FP8_XE_STAGE = EnvInt(1)
+    # Expert-TP fused-RS combine above 1024 tokens per rank (where the one-pass VMEM scatter
+    # combine's f32 accumulator no longer fits): 1 = rows kernel, then a scatter-add whose
+    # accumulator is tiled over hidden (same adds, same order, same bytes; any chunk) instead
+    # of the [chunk, rows] 0/1 matmul (quadratic in the chunk); raises rather than fall back.
+    # 2 = take that path at every chunk (checks).
+    SGLANG_TPU_FUSED_RS_COMBINE_TILED = EnvInt(0)
+    # Expert-TP fused-RS scatter combine: top-k weights as SMEM scalars applied in the
+    # scatter-add loop (load-bound, VALU slack) instead of a [rows, 128] f32 broadcast
+    # multiplied in the VALU-bound norm pass; same ops in the same order (bit-identical).
+    SGLANG_TPU_FUSED_RS_COMBINE_W_SCATTER = EnvBool(True)
+    # With COMBINE_W_SCATTER: each step's scatter-add as straight-line code beside the next
+    # step's VALU-bound norm pass (load / store chain under VALU); bit-identical. Calls with
+    # an odd or < 4 step count run the same steps unpaired.
+    SGLANG_TPU_FUSED_RS_COMBINE_PIPE = EnvBool(True)
+    # With COMBINE_PIPE: no bf16 rounding of the block sum, normed and weighted rows (f32
+    # throughout); changes numerics.
+    SGLANG_TPU_FUSED_RS_COMBINE_F32 = EnvBool(False)
     # Batched RPA: run target-verify rows (speculative_num_draft_tokens per request) as MIXED
     # with a q block of that width; the prefill block search otherwise pads each request's
     # rows to a ~2048-row block (16 x 8 rows at 150K context: 42 -> 2.2 ms per layer).
@@ -759,16 +902,13 @@ class TpuEnvs:
     # (e.g. bq=1024, bkv=1536 on Muse Spark global layers and 512:512 on window=2048).
     SGLANG_TPU_FORCE_RPA_PREFILL_BQ = EnvInt(None)
     SGLANG_TPU_FORCE_RPA_PREFILL_BQ_C = EnvInt(None)
-    # Muse EP serving stack (sglang_tpu/muse_megakernel_v2/, ported from PR #2231); the TP
-    # megakernel (sglang_tpu/muse_megakernel/) reads none of these.
-    # Muse expert layout: tp | ep | auto (auto: ep when the server's EP size > 1).
-    SGLANG_TPU_MUSE_MOE_MODE = EnvStr("auto")
-    # fp4 experts requantized at load to one bf16 scale per this many K rows (0 off, 256).
-    SGLANG_TPU_MUSE_MK_QBLOCK = EnvInt(0)
     # Prefill program in the sequence-parallel layout (prefill/spep).
     SGLANG_TPU_MUSE_MK_PREFILL_SP = EnvBool(False)
     # prefill/spep reads decode EP's weight layout (one shared copy).
     SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT = EnvBool(False)
+    # TP experts: extend steps run prefill/sptp (sequence-parallel dense path on replicated
+    # wo / pool / unpool, expert-TP MoE) instead of prefill/tp.
+    SGLANG_TPU_MUSE_MK_PREFILL_SPTP = EnvBool(True)
     # Kernel-sweep knobs; unset = the tuned default (dev_int).
     SGLANG_TPU_MUSE_MK_DEV_ROW_TILE = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_TILED_PAIR_Y = EnvInt(None)
@@ -777,6 +917,15 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_MK_DEV_YSEND_PLAN = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_TILED_VY_MIN_SLOTS = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_TILED_VY_MIN_DEPTH = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_BASE_STEP_MAX_ROWS = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_Y_QUANT = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_PAIR_AG = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_PAIR_O_RS = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_Y_SEND_GROUP_END = EnvInt(None)
+    # Global-layer attention of the stack2 loop; unset = on for q4 decode/tp (ops._q4_tuned):
+    # fp8 x fp8 QK with per-row Q scales; the pipelined loop also takes the last chunks, masked.
+    SGLANG_TPU_MUSE_MK_DEV_ATTN_FP8_QK = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_ATTN_TAIL = EnvInt(None)
     # EP decode paradigm: gather | a2a | mixed (gather up to 128 rows, a2a above).
     SGLANG_TPU_MUSE_MK_EP_ARM = EnvStr("gather")
     # a2a arm: up to this many rows pool / unpool read a 1/tp column slice. 0: off.
@@ -784,8 +933,6 @@ class TpuEnvs:
     # EP static expert placement, JSON inline or a path (muse_megakernel_v2/common/
     # ep_placement.py): per layer, slot -> checkpoint expert. Empty: checkpoint order.
     SGLANG_TPU_MUSE_EXPERT_PLACEMENT = EnvStr("")
-    # EP megakernel without Pallas bounds checks.
-    SGLANG_TPU_EP_NO_BOUNDS = EnvBool(False)
     # Rows up to which global-layer chunk loops are hoisted per global layer (0: shared loop).
     SGLANG_TPU_MUSE_MK_ATTN_HOIST_MAX_ROWS = EnvInt(0)
 

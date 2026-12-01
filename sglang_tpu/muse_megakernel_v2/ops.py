@@ -35,6 +35,7 @@ from sglang_tpu.muse_megakernel_v2.common import trace as mk_trace
 from sglang_tpu.muse_megakernel_v2.common.config import (
     PREFILL_TP,
     ROW_ALIGN,
+    SPTP_ROW_ALIGN,
     MKConfig,
     PFConfig,
 )
@@ -75,6 +76,7 @@ from sglang_tpu.muse_megakernel_v2.decode.spep.kernel import (
 )
 from sglang_tpu.muse_megakernel_v2.decode.tp import kernel as K
 from sglang_tpu.muse_megakernel_v2.prefill import spep as PF_SP
+from sglang_tpu.muse_megakernel_v2.prefill import sptp as PF_SPTP
 from sglang_tpu.muse_megakernel_v2.prefill import tp as PF
 
 logger = logging.getLogger(__name__)
@@ -105,12 +107,18 @@ def _row_tile() -> int:
     return dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ROW_TILE, _ROW_TILE)
 
 
+def _base_step_max_rows() -> int:
+    return dev_int(
+        tpu_envs.SGLANG_TPU_MUSE_MK_DEV_BASE_STEP_MAX_ROWS, BASE_STEP_MAX_ROWS
+    )
+
+
 def step_rows(n_tokens: int, tp: int, moe_mode: MoeMode) -> int:
     """Padded rows of a step: a multiple of the TP size; row-tiled steps (every EP step) also
     of the row tile (each device then owns rows / tp rows of the expert reduce-scatter and u
     all-gather)."""
     rows = _round_up(n_tokens, tp)
-    if rows > BASE_STEP_MAX_ROWS or moe_mode == "ep":
+    if rows > _base_step_max_rows() or moe_mode == "ep":
         rows = _round_up(n_tokens, math.lcm(_row_tile(), tp))
     return rows
 
@@ -270,6 +278,39 @@ def _unpool_weight(weight: torch.Tensor, *, ep: bool) -> torch.Tensor:
     )
 
 
+# prefill/sptp's replicated operands, in place of the TP slices of the same names
+SPTP_WEIGHT_NAMES = ("smalls", "wo", "wpool", "wunpool")
+
+
+def _append_sptp_weights(
+    out: dict[str, list[torch.Tensor]],
+    sm: torch.Tensor,
+    o_proj: torch.Tensor,
+    moe: torch.nn.Module,
+) -> None:
+    """One layer of prefill/sptp's operands: the whole wo [tp * qd, H], pool [H, H_e] and
+    unpool [H_e, H] in fp8, each quantized whole, and a copy of the TP smalls sm with their
+    scales. The decode slices keep their own quantization (wo's K is split over ranks)."""
+    from sglang.srt.distributed import tensor_model_parallel_all_gather
+
+    whole = {
+        "wo": tensor_model_parallel_all_gather(_k_major(o_proj), dim=0),
+        "wpool": _k_major(
+            tensor_model_parallel_all_gather(
+                moe.pre_expert_proj.weight.detach().contiguous(), dim=0
+            )
+        ),
+        "wunpool": _unpool_weight(moe.post_expert_proj.weight, ep=True),
+    }
+    sm = sm.clone()
+    for name, w in whole.items():
+        q, scale = _fp8_channelwise(w)
+        out[name].append(q)
+        sm[SMALL[name + "_s"]] = 0.0
+        sm[SMALL[name + "_s"], : scale.numel()] = scale
+    out["smalls"].append(sm)
+
+
 def w4a16_layers_of(kinds: tuple, qblock: int) -> tuple:
     """Layers whose experts the native fused-RS MoE runs as W4A16: the fp4 ones, once
     requantized to qblock (the fp8 layers keep per-channel scales)."""
@@ -375,12 +416,15 @@ class MuseMegakernel(torch.nn.Module):
         moe_mode: MoeMode,
         prefill: bool = False,
         prefill_fp8_gather: bool = False,
+        prefill_sptp: bool = False,
         w4a16_layers: tuple = (),
     ) -> None:
         super().__init__()
         self.geo = geo
         # extend steps run the prefill program
         self.prefill = prefill
+        # the prefill program is prefill/sptp (weights["sptp_*"]) rather than prefill/tp
+        self.prefill_sptp = prefill_sptp
         self.prefill_fp8_gather = prefill_fp8_gather
         # layers of block-requantized fp4 experts, which the fused-RS MoE runs as W4A16
         self.w4a16_layers = w4a16_layers
@@ -407,6 +451,11 @@ class MuseMegakernel(torch.nn.Module):
         self.prefill_whole_wo = "wo_full" in weights
         if self.prefill_whole_wo:
             self.register_buffer("w_wo_full", weights["wo_full"], persistent=False)
+        if prefill_sptp:
+            for name in SPTP_WEIGHT_NAMES:
+                self.register_buffer(
+                    f"w_sptp_{name}", weights[f"sptp_{name}"], persistent=False
+                )
         for i, t in enumerate(experts):
             self.register_buffer(f"expert_{i}", t, persistent=False)
         self.n_expert_refs = len(experts)
@@ -457,8 +506,9 @@ class MuseMegakernel(torch.nn.Module):
                 f"SGLANG_TPU_MUSE_MK_PREFILL: the Muse prefill program runs at TP "
                 f"{PREFILL_TP}, got {parallel.tp_size}"
             )
+        sptp = prefill and not ep and tpu_envs.SGLANG_TPU_MUSE_MK_PREFILL_SPTP.get()
         if prefill:
-            _check_prefill_setup()
+            _check_prefill_setup(SPTP_ROW_ALIGN if sptp else ROW_ALIGN)
         geo = _ModelSpec(model, ep_ranks=parallel.moe_ep_size if ep else 1)
         decoder = model.model
         L, H = geo.n_layers, geo.hidden
@@ -466,6 +516,8 @@ class MuseMegakernel(torch.nn.Module):
         device = decoder.norm.weight.device
         qkvg, wo, wpool, wunpool, wrouter, smalls = [], [], [], [], [], []
         wo_full: list[torch.Tensor] = []  # EP only: the whole wo prefill/spep reads
+        # prefill/sptp only: replicated wo / pool / unpool and the smalls with their scales
+        sptp_w: dict[str, list[torch.Tensor]] = {n: [] for n in SPTP_WEIGHT_NAMES}
         experts, kinds = [], []
         qblock = tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.get()
         if qblock:
@@ -555,6 +607,8 @@ class MuseMegakernel(torch.nn.Module):
                     mats[-1], scale = _fp8_channelwise(mats[-1])
                 sm[S[name + "_s"], : scale.numel()] = scale
             smalls.append(sm)
+            if sptp:
+                _append_sptp_weights(sptp_w, sm, attn.o_proj.weight, moe)
             kind = _expert_kind(moe.experts)
             kinds.append(kind)
             if ep:
@@ -599,6 +653,8 @@ class MuseMegakernel(torch.nn.Module):
         }
         if wo_full:
             weights["wo_full"] = _stack(wo_full)
+        if sptp:
+            weights.update({f"sptp_{n}": _stack(ts) for n, ts in sptp_w.items()})
         extra = sum(t.numel() * t.element_size() for t in weights.values())
         logger.info(
             "Muse megakernel prepared: %d layers, experts %s, %.2f GiB of K-major copies per device",
@@ -618,7 +674,10 @@ class MuseMegakernel(torch.nn.Module):
             expert_groups=expert_groups,
             moe_mode=moe_mode,
             prefill=prefill,
-            prefill_fp8_gather=tpu_envs.SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER.get(),
+            # prefill/sptp gathers in e4m3 itself; the knob is prefill/tp's
+            prefill_fp8_gather=not sptp
+            and tpu_envs.SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER.get(),
+            prefill_sptp=sptp,
             # under EP no native MoE runs (the experts hold the EP layout)
             w4a16_layers=() if ep else w4a16_layers_of(tuple(kinds), qblock),
         )
@@ -644,8 +703,9 @@ class MuseMegakernel(torch.nn.Module):
         g = self.geo
         opt = tpu_envs.SGLANG_TPU_MUSE_MK_OPT.get()
         fold_env = tpu_envs.SGLANG_TPU_MUSE_MK_FOLD.get()
+        q4 = _q4_tuned(opt=opt, moe_mode=self.moe_mode, rows=rows, q=q)
         # the EP layout runs the row-tiled program at every size
-        tiled = rows > BASE_STEP_MAX_ROWS or self.moe_mode == "ep"
+        tiled = rows > _base_step_max_rows() or self.moe_mode == "ep"
         # few-row steps (decode) gather their rows in one round and have nothing to fold
         fold_base = fold_env and n_req * q > 2 and not tiled
         unshifted = 1.02 * g.scale_query_by * g.head_dim * g.attn_scale <= UNSHIFTED_MAX
@@ -721,8 +781,6 @@ class MuseMegakernel(torch.nn.Module):
             attn_streams=_ATTN_STREAMS[
                 ("sal_fp8" if kv_sal_fp8 else "sal") if kv_sal else "fused"
             ],
-            attn_skip_idle_streams=opt
-            or tpu_envs.SGLANG_TPU_MUSE_MK_ATTN_SKIP_IDLE.get(),
             attn_col_mask=bool(swa_chunk_pages)
             and (opt or tpu_envs.SGLANG_TPU_MUSE_MK_ATTN_COL_MASK.get()),
             fold_attn_scale=(opt or tpu_envs.SGLANG_TPU_MK_FOLD_ATTN_SCALE.get())
@@ -737,7 +795,9 @@ class MuseMegakernel(torch.nn.Module):
             alias_tiled_temps=opt and tiled,
             combine_loop=opt and tiled,
             untiled_max_rows=48 if opt else 128,
-            y_quant=1 if (opt and tiled) else 0,
+            y_quant=dev_int(
+                tpu_envs.SGLANG_TPU_MUSE_MK_DEV_Y_QUANT, 1 if (opt and tiled) else 0
+            ),
             alias_oy=tiled,
             alias_p=tiled,
             xfull_packed=False,
@@ -745,19 +805,31 @@ class MuseMegakernel(torch.nn.Module):
             tiled_vmem_y=2 if (opt and tiled) else 0,
             tiled_o_rot=opt and tiled,
             tiled_fold=opt and tiled and fold_env,
-            pair_ag=1 if (opt and tiled) else 0,
+            pair_ag=dev_int(
+                tpu_envs.SGLANG_TPU_MUSE_MK_DEV_PAIR_AG, 1 if (opt and tiled) else 0
+            ),
+            # q4: the y blocks go out once, unpaired (no second int8 requantization)
             tiled_pair_y=dev_int(
                 tpu_envs.SGLANG_TPU_MUSE_MK_DEV_TILED_PAIR_Y,
-                _default_tiled_pair_y(rows),
+                0 if q4 else _default_tiled_pair_y(rows),
             )
             if (opt and tiled)
             else 0,
-            pair_o_rs=opt and tiled,
+            pair_o_rs=bool(
+                dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_PAIR_O_RS, int(opt and tiled))
+            ),
             alias_oag_f=opt and tiled,
             sal_kv_split=opt and kv_sal and kv_sal_fp8,
             attn_head_fp8=1 if (opt and kv_sal and kv_sal_fp8) else 0,
+            attn_fp8_qk=bool(
+                dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ATTN_FP8_QK, int(q4))
+            ),
+            attn_tail=bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ATTN_TAIL, int(q4))),
             topk_xpose=opt and rows >= 64,
             pair_y_stream=opt and tiled and rows > 64,
+            y_send_group_end=bool(
+                dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_Y_SEND_GROUP_END, int(q4))
+            ),
             ex_w2_stage=opt and tiled,
             # fp8 x fp8 expert LHS loses accuracy at R >= 256 (8K cc=64 verify).
             ex_lhs_fp8=1 if (opt and (tiled or rows >= 32) and rows <= 128) else 0,
@@ -792,6 +864,11 @@ class MuseMegakernel(torch.nn.Module):
             ex_issue_pairs=n_units <= _ARMS5_MAX_UNITS
             and (rows <= _COMPACT4_MAX_ROWS or (opt and not tiled)),
             ex_bd_all=opt and not tiled,
+            ex_pair=bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_PAIR, int(q4))),
+            # odd-start pairs are slower on the untiled b8 program
+            ex_pair_odd=tiled
+            and bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_PAIR_ODD, int(q4))),
+            ex_nocomp=bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_NOCOMP, 0)),
         )
         if cfg.tiled_fold and tiled:
             do_fold = n_req * q > 2 and not (
@@ -818,7 +895,12 @@ class MuseMegakernel(torch.nn.Module):
                     else cfg
                 )
                 b_vy = (
-                    _TILED_VY2_VMEM_BUDGET
+                    dev_int(
+                        tpu_envs.SGLANG_TPU_MUSE_MK_DEV_TILED_VY2_BUDGET_MIB,
+                        (_Q4_TILED_VY2_VMEM_BUDGET if q4 else _TILED_VY2_VMEM_BUDGET)
+                        // 2**20,
+                    )
+                    * 2**20
                     if vy >= 2
                     else (
                         (
@@ -926,20 +1008,42 @@ class MuseMegakernel(torch.nn.Module):
                         alias_oy=True,
                         alias_p=True,
                         xfull_packed=True,
-                        vmem_limit_bytes=_OPT_ALIASED_VMEM_LIMIT,
+                        vmem_limit_bytes=dev_int(
+                            tpu_envs.SGLANG_TPU_MUSE_MK_DEV_OPT_VMEM_LIMIT_KIB,
+                            (
+                                _Q4_OPT_ALIASED_VMEM_LIMIT
+                                if q4
+                                else _OPT_ALIASED_VMEM_LIMIT
+                            )
+                            // 2**10,
+                        )
+                        * 2**10,
                     ),
-                    _OPT_BASE_VMEM_BUDGET,
+                    dev_int(
+                        tpu_envs.SGLANG_TPU_MUSE_MK_DEV_OPT_BASE_BUDGET_MIB,
+                        (_Q4_OPT_BASE_VMEM_BUDGET if q4 else _OPT_BASE_VMEM_BUDGET)
+                        // 2**20,
+                    )
+                    * 2**20,
                     _DEPTH_RING_PREFERENCE,
                     False,
                 ),
             ]
         else:
             plans = [(cfg, _SCRATCH_VMEM_BUDGET, _DEPTH_RING_PREFERENCE, False)]
+        # expert ring depth independent of the KV ring (0: the plan's depth sizes both)
+        ex_depth = dev_int(
+            tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EXPERT_DEPTH, _Q4_EXPERT_DEPTH if q4 else 0
+        )
         for base_cfg, budget, prefs, step_down_vy in plans:
             for depth, cap in prefs:
                 if step_down_vy and (depth < 3 or cap < 5):
                     break
-                cand = msgspec.structs.replace(base_cfg, expert_depth=depth)
+                cand = msgspec.structs.replace(
+                    base_cfg,
+                    expert_depth=ex_depth or depth,
+                    kv_ring_depth=depth if ex_depth else 0,
+                )
                 slots = fit_ring_slots(cand, cap=cap)
                 if (
                     tiled
@@ -1055,6 +1159,7 @@ class MuseMegakernel(torch.nn.Module):
             sp=sp,
             expert_kinds=tuple(self.kinds) if sp else (),
             sp_ep_layout=sp and tpu_envs.SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT.get(),
+            sptp=self.prefill_sptp,
         ).validate()
 
     def prefill_callable_for(self, cfg: PFConfig):
@@ -1069,10 +1174,19 @@ class MuseMegakernel(torch.nn.Module):
             return step_rows(num_tokens, self.tp_size, self.moe_mode) <= self.max_rows
         if self.prefill and mode.is_extend():
             # token buckets (tpu_compile_tokens) must tile the prefill kernels
-            if num_tokens % ROW_ALIGN:
+            align = SPTP_ROW_ALIGN if self.prefill_sptp else ROW_ALIGN
+            if num_tokens % align:
                 raise ValueError(
                     f"{num_tokens}-token extend step: the Muse prefill program needs "
-                    f"multiples of {ROW_ALIGN} tokens (tpu_compile_tokens)"
+                    f"multiples of {align} tokens (tpu_compile_tokens)"
+                )
+            # prefill/sptp's RPA runs no DECODE pass (distribution[0] == 0)
+            if self.prefill_sptp and (
+                mode.is_mixed() or forward_batch.mix_verify_width > 1
+            ):
+                raise NotImplementedError(
+                    f"prefill/sptp runs pure extend batches, got {mode} "
+                    f"(mix_verify_width {forward_batch.mix_verify_width})"
                 )
             return True
         return False
@@ -1168,6 +1282,8 @@ class MuseMegakernel(torch.nn.Module):
         weights = [
             self.w_wo_full
             if n == "wo" and self.prefill_whole_wo
+            else getattr(self, f"w_sptp_{n}")
+            if self.prefill_sptp and n in SPTP_WEIGHT_NAMES
             else getattr(self, f"w_{n}")
             for n in WEIGHT_NAMES
         ]
@@ -1296,9 +1412,17 @@ def _register_prefill_op() -> None:
 # 60 MiB limit at 48.7 MiB (~11.5 MiB of temporaries).
 _SCRATCH_VMEM_BUDGET = 48 * 2**20
 _OPT_BASE_VMEM_BUDGET = 50 * 2**20
+# q4 (_q4_tuned): two pairs in flight need 6 expert slots; the budgets keep the base KV and
+# dense rings next to them (anvil sweep at b4/b8/b16 x 128k-768k).
+_Q4_EXPERT_DEPTH = 5
+_Q4_OPT_BASE_VMEM_BUDGET = 52 * 2**20
+_Q4_TILED_VY2_VMEM_BUDGET = 56 * 2**20
+_Q4_TUNED_ROWS = (16, 32, 64)
 # 32 rows of 8 at that budget needed 60.25 MiB with temporaries; scoped VMEM may go to the
 # 62 MiB v7x limit, so the aliased plan takes it rather than a smaller ring.
 _OPT_ALIASED_VMEM_LIMIT = 62 * 2**20
+# b8 with depth-5 experts and fp8 QK needs 62.06 MiB of scoped VMEM (of 63.94 physical)
+_Q4_OPT_ALIASED_VMEM_LIMIT = 63 * 2**20
 # On libtpu 0.0.50 (2026-10-07), row-tiled LLO temporaries add ~10.5-11.0 MiB on top of
 # declared scratch; capping row-tiled budgets at 50 MiB keeps total scoped VMEM <= 60.5 MiB
 # under the 62 MiB v7x limit across rows=48..128 without LLO retry thrashing.
@@ -1373,6 +1497,19 @@ def _compact_arms(
     if rows > _COMPACT4_MAX_ROWS:
         return ()
     return (1, 2, 3, 4) if rows <= 8 else (1, 2, 3, 5)
+
+
+def _q4_tuned(*, opt: bool, moe_mode: MoeMode, rows: int, q: int) -> bool:
+    """4-token verify TP steps of 4, 8 or 16 requests with qblock fp4 experts: paired expert
+    arms, depth-5 expert ring, group-end y sends, unpaired row-tiled y blocks, fp8 QK and the
+    pipelined attention tail (tuned and measured there only)."""
+    return bool(
+        opt
+        and moe_mode == "tp"
+        and q == 4
+        and rows in _Q4_TUNED_ROWS
+        and tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.get()
+    )
 
 
 def _default_tiled_pair_y(rows: int) -> int:
@@ -1456,7 +1593,7 @@ def _export_program(
     return callable_
 
 
-def _check_prefill_setup() -> None:
+def _check_prefill_setup(align: int) -> None:
     """Refuses at load time what the prefill program would only reject on its first extend
     step (the pool dtype is still checked per step, where the pool is known)."""
     from sglang.srt.runtime_context import get_exec
@@ -1473,11 +1610,11 @@ def _check_prefill_setup() -> None:
             "SGLANG_TPU_MUSE_MK_PREFILL: the prefill program reads SEQ_ALONG_LANE pools "
             "(SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1)"
         )
-    bad = [t for t in get_exec().graph.tpu_compile_tokens or () if t % ROW_ALIGN]
+    bad = [t for t in get_exec().graph.tpu_compile_tokens or () if t % align]
     if bad:
         raise NotImplementedError(
             f"SGLANG_TPU_MUSE_MK_PREFILL: tpu_compile_tokens must be multiples of "
-            f"{ROW_ALIGN}, got {bad}"
+            f"{align}, got {bad}"
         )
 
 
@@ -1527,19 +1664,23 @@ def _build_prefill_callable(cfg: PFConfig):
     """The prefill program (prefill.build_forward) over the TP mesh; batched RPA updates the
     pools in place."""
     L = cfg.n_layers
+    prog = PF_SPTP if cfg.sptp else PF_SP if cfg.sp else PF
     n_experts = PF_SP.n_expert_refs(cfg) if cfg.sp else n_expert_refs(cfg)
     n_args = PF.N_STEP_ARGS + len(WEIGHT_NAMES) + n_experts + L
+    kind = "_sptp" if cfg.sptp else "_sp" if cfg.sp else ""
     callable_ = _export_program(
-        (PF_SP.build_forward if cfg.sp else PF.build_forward)(cfg),
+        prog.build_forward(cfg),
         tp=cfg.tp,
         n_args=n_args,
         kv0=n_args - L,
         n_out=2 + L,
-        tag=f"muse_prefill{'_sp' if cfg.sp else ''}_r{cfg.rows}_c{len(cfg.capture_layers)}",
+        tag=f"muse_prefill{kind}_r{cfg.rows}_c{len(cfg.capture_layers)}",
     )
     logger.info(
-        "Muse prefill program built: sp=%s rows=%d capture=%s fp8_gather=%s w4a16_layers=%d",
+        "Muse prefill program built: sp=%s sptp=%s rows=%d capture=%s fp8_gather=%s "
+        "w4a16_layers=%d",
         cfg.sp,
+        cfg.sptp,
         cfg.rows,
         cfg.capture_layers,
         cfg.fp8_gather,
