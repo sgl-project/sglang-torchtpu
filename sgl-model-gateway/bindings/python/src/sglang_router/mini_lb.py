@@ -14,9 +14,10 @@ import urllib
 import warnings
 from http import HTTPStatus
 from itertools import chain
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import aiohttp
+import msgspec
 import orjson
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -71,23 +72,55 @@ async def _read_to_eof(response) -> None:
 
 
 _JSON_HEADERS = {"Content-Type": "application/json"}
+_CLOSE_JSON_HEADERS = {"Content-Type": "application/json", "Connection": "close"}
+# Below SGLANG_TIMEOUT_KEEP_ALIVE (5s) so client drops idle sockets before Uvicorn.
+_KEEPALIVE_TIMEOUT_SECS = 4.0
+# Keep <64KB decode/short traffic on the persistent pool; close large prompt
+# bodies so OS accept() balances across uvicorn's tokenizer worker PIDs.
+_KEEPALIVE_MAX_BODY_BYTES = 65536
+_RAW_JSON_DICT_DECODER = msgspec.json.Decoder(type=dict[str, msgspec.Raw])
+_RAW_JSON_ENCODER = msgspec.json.Encoder()
+
+
+def _json_post_headers(body: bytes) -> Tuple[Dict[str, str], bool]:
+    if len(body) >= _KEEPALIVE_MAX_BODY_BYTES:
+        return _CLOSE_JSON_HEADERS, False
+    return _JSON_HEADERS, True
+
+
+class _PreparedRequestDict(dict):
+    """Small control dict carrying a pre-serialized upstream JSON body."""
+
+    __slots__ = ("_preencoded_body",)
+
+    def __init__(self, initial: dict, preencoded_body: bytes):
+        super().__init__(initial)
+        self._preencoded_body = preencoded_body
 
 
 def _encode_json_body(payload: object) -> bytes:
-    """Serialize request payload once using fast orjson, falling back to stdlib json."""
+    """Serialize request payload once using fast orjson or pre-encoded bytes."""
+    preencoded = getattr(payload, "_preencoded_body", None)
+    if preencoded is not None:
+        return preencoded
     try:
         return orjson.dumps(payload)
     except TypeError:
         return json.dumps(payload).encode("utf-8")
 
 
-async def _drain_and_release_response(response, timeout_secs: float) -> None:
+async def _drain_and_release_response(
+    response, timeout_secs: float, *, release_clean: bool = True
+) -> None:
     try:
         await asyncio.wait_for(_read_to_eof(response), timeout=timeout_secs)
     except (aiohttp.ClientError, asyncio.TimeoutError):
         response.close()
     else:
-        response.release()
+        if release_clean:
+            response.release()
+        else:
+            response.close()
 
 
 def _stream_error_event(message: str) -> bytes:
@@ -207,7 +240,9 @@ class MiniLoadBalancer:
     async def open_http_session(self) -> None:
         if self._shared_session is None or self._shared_session.closed:
             self._shared_session = aiohttp.ClientSession(
-                connector=aiohttp.TCPConnector(limit=0, keepalive_timeout=60.0),
+                connector=aiohttp.TCPConnector(
+                    limit=0, keepalive_timeout=_KEEPALIVE_TIMEOUT_SECS
+                ),
             )
 
     async def close_http_session(self) -> None:
@@ -577,6 +612,12 @@ class MiniLoadBalancer:
         decode_body = (
             prefill_body if decode_req is prefill_req else _encode_json_body(decode_req)
         )
+        prefill_headers, keepalive_prefill = _json_post_headers(prefill_body)
+        decode_headers, keepalive_decode = (
+            (prefill_headers, keepalive_prefill)
+            if decode_body is prefill_body
+            else _json_post_headers(decode_body)
+        )
         session, owns_session = self._acquire_http_session()
         post_kwargs = {} if owns_session else {"timeout": self._client_timeout()}
         prefill_response = None
@@ -590,7 +631,7 @@ class MiniLoadBalancer:
                     session.post,
                     f"{prefill_server}/{endpoint}",
                     data=prefill_body,
-                    headers=_JSON_HEADERS,
+                    headers=prefill_headers,
                     **post_kwargs,
                 ),
                 self._engine_request(
@@ -598,7 +639,7 @@ class MiniLoadBalancer:
                     session.post,
                     f"{decode_server}/{endpoint}",
                     data=decode_body,
-                    headers=_JSON_HEADERS,
+                    headers=decode_headers,
                     **post_kwargs,
                 ),
             ]
@@ -631,6 +672,7 @@ class MiniLoadBalancer:
                         _drain_and_release_response(
                             prefill_response,
                             min(PREFILL_DRAIN_TIMEOUT_SECS, self.timeout),
+                            release_clean=keepalive_prefill,
                         )
                     )
 
@@ -654,12 +696,12 @@ class MiniLoadBalancer:
             )
         finally:
             if prefill_response is not None and not drained_prefill:
-                if completed_clean:
+                if completed_clean and keepalive_prefill:
                     prefill_response.release()
                 else:
                     prefill_response.close()
             if decode_response is not None:
-                if completed_clean:
+                if completed_clean and keepalive_decode:
                     decode_response.release()
                 else:
                     decode_response.close()
@@ -676,6 +718,7 @@ class MiniLoadBalancer:
         assert endpoint[0] != "/", f"Endpoint should not start with '/': {endpoint}"
 
         body = _encode_json_body(modified_request)
+        req_headers, allow_keepalive = _json_post_headers(body)
         session, owns_session = self._acquire_http_session()
         post_kwargs = {} if owns_session else {"timeout": self._client_timeout()}
         responses = []
@@ -709,7 +752,9 @@ class MiniLoadBalancer:
                     f"completed stream: {type(e).__name__}: {e}"
                 )
             finally:
-                await close_upstreams(release_clean=prefill_drained and not owns_session)
+                await close_upstreams(
+                    release_clean=prefill_drained and not owns_session and allow_keepalive
+                )
 
         async def stream_results():
             completed = False
@@ -783,7 +828,7 @@ class MiniLoadBalancer:
                     session.post,
                     f"{prefill_server}/{endpoint}",
                     data=body,
-                    headers=_JSON_HEADERS,
+                    headers=req_headers,
                     **post_kwargs,
                 ),
                 self._engine_request(
@@ -791,7 +836,7 @@ class MiniLoadBalancer:
                     session.post,
                     f"{decode_server}/{endpoint}",
                     data=body,
-                    headers=_JSON_HEADERS,
+                    headers=req_headers,
                     **post_kwargs,
                 ),
             )
@@ -1080,6 +1125,12 @@ async def get_model_info():
 
 
 @app.post("/generate")
+async def _http_generate_request(
+    request: Request, x_routing_key: Optional[str] = Header(default=None)
+):
+    return await _forward_raw_to_backend(request, "generate", x_routing_key)
+
+
 async def handle_generate_request(
     request_data: dict, x_routing_key: Optional[str] = Header(default=None)
 ):
@@ -1092,44 +1143,48 @@ def _prefill_bootstrap_host(prefill_server: str) -> str:
     return maybe_wrap_ipv6_address(parsed_url.hostname)
 
 
-async def _forward_to_backend(
-    request_data: dict, endpoint_name: str, routing_key: Optional[str]
-):
-    batch_size = _get_request_batch_size(request_data)
-    bootstrap_rooms = [
-        _generate_bootstrap_room()
-        for _ in range(batch_size if batch_size is not None else 1)
-    ]
-    try:
-        prefill_server, bootstrap_port, decode_server = lb.select_pair(
-            routing_key=routing_key,
-            room=bootstrap_rooms[0] if bootstrap_rooms else None,
-        )
-    except EngineOverloaded as error:
-        logger.warning(f"[MiniLB] POST /{endpoint_name} failed: {error}")
-        return ORJSONResponse(
-            content={"error": {"message": str(error)}},
-            status_code=HTTPStatus.TOO_MANY_REQUESTS,
-        )
-
-    hostname = _prefill_bootstrap_host(prefill_server)
-    modified_request = request_data.copy()
-    modified_request.update(
-        {
-            "bootstrap_host": (
-                [hostname] * batch_size if batch_size is not None else hostname
-            ),
-            "bootstrap_port": (
-                [bootstrap_port] * batch_size
-                if batch_size is not None
-                else bootstrap_port
-            ),
-            "bootstrap_room": (
-                bootstrap_rooms if batch_size is not None else bootstrap_rooms[0]
-            ),
-        }
+def _bootstrap_routing_fields(
+    batch_size: Optional[int], endpoint_name: str, routing_key: Optional[str]
+) -> Tuple[str, str, Union[str, List[str]], Union[int, List[int]], Union[int, List[int]]]:
+    n = batch_size if batch_size is not None else 1
+    bootstrap_rooms = [_generate_bootstrap_room() for _ in range(n)]
+    prefill_server, bootstrap_port, decode_server = lb.select_pair(
+        routing_key=routing_key,
+        room=bootstrap_rooms[0] if bootstrap_rooms else None,
     )
-    forward = lb.generate_stream if request_data.get("stream", False) else lb.generate
+    hostname = _prefill_bootstrap_host(prefill_server)
+    return (
+        prefill_server,
+        decode_server,
+        [hostname] * batch_size if batch_size is not None else hostname,
+        [bootstrap_port] * batch_size if batch_size is not None else bootstrap_port,
+        bootstrap_rooms if batch_size is not None else bootstrap_rooms[0],
+    )
+
+
+def _raw_request_batch_size(raw_fields: Dict[str, msgspec.Raw]) -> Optional[int]:
+    if (raw_text := raw_fields.get("text")) is not None:
+        text_bytes = bytes(raw_text).lstrip()
+        if text_bytes.startswith(b"["):
+            return len(orjson.loads(text_bytes))
+        if text_bytes != b"null":
+            return None
+    if (raw_ids := raw_fields.get("input_ids")) is not None:
+        ids_bytes = bytes(raw_ids).lstrip()
+        if ids_bytes.startswith(b"[") and ids_bytes[1:].lstrip().startswith(b"["):
+            return len(orjson.loads(ids_bytes))
+        return None
+    return None
+
+
+async def _dispatch_lb_forward(
+    modified_request: dict,
+    prefill_server: str,
+    decode_server: str,
+    endpoint_name: str,
+    stream: bool,
+):
+    forward = lb.generate_stream if stream else lb.generate
     try:
         return await forward(
             modified_request, prefill_server, decode_server, endpoint=endpoint_name
@@ -1142,7 +1197,103 @@ async def _forward_to_backend(
         )
 
 
+async def _forward_raw_to_backend(
+    request: Request, endpoint_name: str, routing_key: Optional[str]
+):
+    raw_body = await request.body()
+    if getattr(lb, "test_external_dp_routing", False):
+        try:
+            request_data = orjson.loads(raw_body)
+        except orjson.JSONDecodeError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        if not isinstance(request_data, dict):
+            raise HTTPException(
+                status_code=422, detail="Input should be a valid dictionary"
+            )
+        return await _forward_to_backend(request_data, endpoint_name, routing_key)
+
+    try:
+        raw_fields = _RAW_JSON_DICT_DECODER.decode(raw_body)
+    except (msgspec.DecodeError, msgspec.ValidationError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+    batch_size = _raw_request_batch_size(raw_fields)
+    try:
+        prefill_server, decode_server, bhost, bport, broom = _bootstrap_routing_fields(
+            batch_size, endpoint_name, routing_key
+        )
+    except EngineOverloaded as error:
+        logger.warning(f"[MiniLB] POST /{endpoint_name} failed: {error}")
+        return ORJSONResponse(
+            content={"error": {"message": str(error)}},
+            status_code=HTTPStatus.TOO_MANY_REQUESTS,
+        )
+
+    raw_fields["bootstrap_host"] = bhost
+    raw_fields["bootstrap_port"] = bport
+    raw_fields["bootstrap_room"] = broom
+    preencoded_body = _RAW_JSON_ENCODER.encode(raw_fields)
+    stream = bool("stream" in raw_fields and orjson.loads(bytes(raw_fields["stream"])))
+    meta_dict: Dict[str, Any] = {
+        "bootstrap_host": bhost,
+        "bootstrap_port": bport,
+        "bootstrap_room": broom,
+        "stream": stream,
+    }
+    if "return_logprob" in raw_fields:
+        meta_dict["return_logprob"] = bool(
+            orjson.loads(bytes(raw_fields["return_logprob"]))
+        )
+    return await _dispatch_lb_forward(
+        _PreparedRequestDict(meta_dict, preencoded_body),
+        prefill_server,
+        decode_server,
+        endpoint_name,
+        stream,
+    )
+
+
+async def _forward_to_backend(
+    request_data: dict, endpoint_name: str, routing_key: Optional[str]
+):
+    batch_size = _get_request_batch_size(request_data)
+    try:
+        prefill_server, decode_server, bhost, bport, broom = _bootstrap_routing_fields(
+            batch_size, endpoint_name, routing_key
+        )
+    except EngineOverloaded as error:
+        logger.warning(f"[MiniLB] POST /{endpoint_name} failed: {error}")
+        return ORJSONResponse(
+            content={"error": {"message": str(error)}},
+            status_code=HTTPStatus.TOO_MANY_REQUESTS,
+        )
+
+    modified_request = request_data.copy()
+    modified_request.update(
+        {
+            "bootstrap_host": bhost,
+            "bootstrap_port": bport,
+            "bootstrap_room": broom,
+        }
+    )
+    return await _dispatch_lb_forward(
+        modified_request,
+        prefill_server,
+        decode_server,
+        endpoint_name,
+        bool(request_data.get("stream", False)),
+    )
+
+
 @app.post("/v1/chat/completions")
+async def _http_chat_completion_request(
+    request: Request, x_routing_key: Optional[str] = Header(default=None)
+):
+    return await _forward_raw_to_backend(
+        request, "v1/chat/completions", x_routing_key
+    )
+
+
 async def handle_chat_completion_request(
     request_data: dict, x_routing_key: Optional[str] = Header(default=None)
 ):
@@ -1150,6 +1301,12 @@ async def handle_chat_completion_request(
 
 
 @app.post("/v1/completions")
+async def _http_completion_request(
+    request: Request, x_routing_key: Optional[str] = Header(default=None)
+):
+    return await _forward_raw_to_backend(request, "v1/completions", x_routing_key)
+
+
 async def handle_completion_request(
     request_data: dict, x_routing_key: Optional[str] = Header(default=None)
 ):

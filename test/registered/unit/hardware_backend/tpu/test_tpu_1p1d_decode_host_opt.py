@@ -5844,5 +5844,133 @@ class TestTpu1P1DWave47HostOpt(unittest.TestCase):
         self.assertEqual(called[0], 0)
 
 
+class TestTpu1P1DWave48HostOpt(unittest.TestCase):
+    """Wave-48 unit coverage: zero-copy UnifiedTreeCore insert walk and re-entrant batched_poll."""
+
+    def test_unified_tree_core_insert_zero_copy_key_offset(self):
+        import array
+
+        from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.kv.plan import TREE_TOKEN, TreeSlot
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        page = 4
+        full = TpuPagedTokenToKVPoolAllocator(
+            size=512 * page,
+            page_size=page,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        pool = ReqToTokenPool(
+            size=16, max_context_len=512, device="cpu", enable_memory_saver=False
+        )
+        cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=pool,
+                token_to_kv_pool_allocator=full,
+                page_size=page,
+                tree_slots=(TreeSlot(component="FULL", family=TREE_TOKEN),),
+                eviction_policy="lru",
+            )
+        )
+
+        # Build a 6-node chain on the shared prefix by inserting distinct branches.
+        prefix = array.array("q", range(100, 100 + 24))
+        for k in range(6):
+            branch = prefix[: (k + 1) * page] + array.array("q", [9000 + k] * page)
+            pgs = full.alloc_pages_host(len(branch) // page)
+            val = (pgs[:, None] * page + torch.arange(page, dtype=torch.int32)).reshape(-1)
+            cache.insert(
+                InsertParams(
+                    key=RadixKey(branch, None).page_aligned(page),
+                    value=val,
+                    rotation_base=0,
+                )
+            )
+
+        # Insert along the full 6-node prefix + 1 new leaf + limit < len(raw_token_ids).
+        req_toks = prefix + array.array("q", [777, 778, 779, 780, 999])
+        pgs = full.alloc_pages_host(len(prefix) // page + 1)
+        val = (pgs[:, None] * page + torch.arange(page, dtype=torch.int32)).reshape(-1)
+        slice_calls = [0]
+        orig_getitem = RadixKey.__getitem__
+
+        def _counting_getitem(self_key, idx):
+            if self_key is key and isinstance(idx, slice):
+                slice_calls[0] += 1
+            return orig_getitem(self_key, idx)
+
+        key = RadixKey(req_toks, None, limit=len(prefix) + page)
+        with patch.object(RadixKey, "__getitem__", _counting_getitem):
+            res = cache.insert(
+                InsertParams(
+                    key=key,
+                    value=val,
+                    prev_prefix_len=len(prefix),
+                    rotation_base=0,
+                )
+            )
+        # Exactly 1 suffix slice for the single new leaf; never O(depth) walk copies.
+        self.assertEqual(slice_calls[0], 1)
+        self.assertEqual(res.prefix_len, len(prefix))
+
+        match = cache.match_prefix(MatchPrefixParams(key=key))
+        self.assertEqual(match.device_prefix_len, len(prefix) + page)
+
+        # Conflict check in _rotation_conflict also avoids key slicing along the path.
+        conflict_key = RadixKey(prefix + array.array("q", [888] * page), None)
+        slice_calls[0] = 0
+        key = conflict_key
+        with patch.object(RadixKey, "__getitem__", _counting_getitem):
+            declined = cache.insert(
+                InsertParams(
+                    key=conflict_key,
+                    value=val[: len(prefix) + page],
+                    rotation_base=1,
+                )
+            )
+        self.assertEqual(slice_calls[0], 0)
+        self.assertTrue(declined.rotation_tail_declined)
+        self.assertEqual(declined.prefix_len, len(prefix))
+
+    def test_reentrant_batched_raiden_poll_coalesces_drain_once(self):
+        from sglang.srt.disaggregation.utils import batched_raiden_poll
+
+        mgr = RaidenKVManager.__new__(RaidenKVManager)
+        drain_count = [0]
+        mgr._drain_engine = lambda: drain_count.__setitem__(0, drain_count[0] + 1)
+        mgr.is_failed = lambda room: False
+        mgr.check_status = lambda room: KVPoll.Transferring
+        mgr.is_recv_done = lambda room: False
+        mgr.maybe_start_pull = lambda room: False
+
+        r = RaidenKVReceiver.__new__(RaidenKVReceiver)
+        r.kv_mgr = mgr
+        r.bootstrap_room = 7
+        r.conclude_state = None
+        r.init_time = None
+        r._started = False
+        r._check_waiting_timeout = lambda: None
+        r._check_handshake_timeout = lambda status: None
+
+        with batched_raiden_poll(mgr):
+            polls1 = _poll_with_failure_injection([r])
+            with batched_raiden_poll(mgr):
+                polls2 = _poll_with_failure_injection([r])
+            polls3 = _poll_with_failure_injection([r])
+
+        self.assertEqual(polls1, [int(KVPoll.Transferring)])
+        self.assertEqual(polls2, [int(KVPoll.Transferring)])
+        self.assertEqual(polls3, [int(KVPoll.Transferring)])
+        self.assertEqual(drain_count[0], 1)
+        self.assertFalse(getattr(mgr, "_in_batched_poll", False))
+
+
 if __name__ == "__main__":
     unittest.main()
