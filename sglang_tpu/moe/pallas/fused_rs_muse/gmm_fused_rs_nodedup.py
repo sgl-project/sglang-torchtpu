@@ -2639,7 +2639,38 @@ def kernel_main_fused_rs(
         if not M_BUCKETS or M_BUCKETS[-1] != tile_m:
             M_BUCKETS = sorted(set(M_BUCKETS) | {tile_m})
     elif dims.size_m >= 16384 and _prefill_rb_mode == 4:
-        _rb4_set = (32, 64, 128) if tile_m <= 128 else (128, 256)
+        _sn_rb4 = max(
+            256,
+            int(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N.get() or 256),
+        )
+        _use_rb4_192 = (
+            tile_m == 256
+            and act_fn == "silu"
+            and not has_bias
+            and has_w1_gs
+            and not k256_tiles
+            and not eo_pair_enabled
+            and not eo3_enabled
+            and static_fp8_lhs
+            and w4a8_k_chain == 0
+            and jnp.dtype(gmm1_out_ref.dtype) == jnp.float8_e4m3fn
+            and cfgs1.rhs_cfgs.quant_dtype == jnp.float4_e2m1fn
+            and cfgs1.rhs_cfgs.quant_block_size >= 2048
+            and cfgs2.rhs_cfgs.quant_block_size >= 2048
+            and cfgs1.lhs_cfgs.quant_block_size is not None
+            and cfgs1.lhs_cfgs.quant_block_size >= tile_k1
+            and tile_k1 % cfgs1.rhs_cfgs.quant_block_size == 0
+            and tile_n1 % (8 * _sn_rb4) == 0
+            and int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8.get() or 0) == 8
+            and int(envs.SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE.get() or 0) == 3
+            and int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU.get() or 0) >= 1
+            and int(envs.SGLANG_TPU_MUSE_KERNEL_FP4_TWO_LEVEL_POW2.get() or 0) == 0
+        )
+        _rb4_set = (
+            (32, 64, 128)
+            if tile_m <= 128
+            else ((128, 192, 256) if _use_rb4_192 else (128, 256))
+        )
         M_BUCKETS = [b for b in _rb4_set if _sls_b <= b <= tile_m]
         if not M_BUCKETS or M_BUCKETS[-1] != tile_m:
             M_BUCKETS = sorted(set(M_BUCKETS) | {tile_m})
@@ -3677,9 +3708,29 @@ def kernel_main_fused_rs(
                                         jnp.int32(0),
                                     )[1],
                                     lambda: (
-                                        _reshape_gmm2_output(_prev_sem, _prev_stg),
-                                        jnp.int32(0),
-                                    )[1],
+                                        lax.cond(
+                                            _p_val <= 192,
+                                            lambda: (
+                                                _reshape_gmm2_output_rows(
+                                                    _prev_sem, _prev_stg, 192
+                                                ),
+                                                jnp.int32(0),
+                                            )[1],
+                                            lambda: (
+                                                _reshape_gmm2_output(
+                                                    _prev_sem, _prev_stg
+                                                ),
+                                                jnp.int32(0),
+                                            )[1],
+                                        )
+                                        if 192 in M_BUCKETS
+                                        else (
+                                            _reshape_gmm2_output(
+                                                _prev_sem, _prev_stg
+                                            ),
+                                            jnp.int32(0),
+                                        )[1]
+                                    ),
                                 )
                                 if tile_m > 128
                                 else (
