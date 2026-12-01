@@ -4244,11 +4244,15 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
         and (sh_grp_a == 0 or bool(plan_a["cfg"].shared_fp8_qkpv))
         and (sh_grp_b == 0 or bool(plan_b["cfg"].shared_fp8_qkpv))
     )
-    # Wave-32/34/37 (w48/w50/w53): keep 16 MiB unsplit on B<=8 shfp8 (preserves B=8 512B sh8
-    # c=8192 s=4 unsplit win); for TP=8 LC > rep_split_limit_bytes (e.g. 512B B=16 sh16 c=8192
-    # s=3 12M & 512B B=8 sh8 !shfp8 16M), defer_b2_weights frees 18 MiB w_b_outer before RPAd
-    # while keeping after_qkv bkv overlap (-12.5..-24.9 us B=16 sh16, -0.8..-1.4 us B=8 !shfp8).
-    rep_split_limit_bytes = (16 if (all_shared_fp8 and rows <= 8) else 8) * 1024**2
+    # Wave-32/34/37/40 (w48/w50/w53/w56): keep 16 MiB unsplit on B<=8 shfp8 (B=8 512B sh8 c=8192
+    # s=4) and 12 MiB unsplit on B=16 512B (c=8192 s=3 preserves _on_experts_done PAIR_RS=2
+    # overlap for -12.95..-25.82 us shfp8 & -27.07..-39.60 us !shfp8); for TP=8 LC >
+    # rep_split_limit_bytes (e.g. B=8 !shfp8 16M & B=16 >12M), defer_b2_weights frees 18 MiB.
+    rep_split_limit_bytes = (
+        16
+        if (all_shared_fp8 and rows <= 8)
+        else (12 if (rows == 16 and (not kv_pack_dense2) and (not kv_pack_bd4)) else 8)
+    ) * 1024**2
     rep_bkv_max = max(bkv_bytes_a, bkv_bytes_b)
     auto_defer_b2 = (
         (world_size == 8)

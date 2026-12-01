@@ -3430,6 +3430,44 @@ def resolve_step_c_rpa_plan(
             )
     if (
         (not shared_bad)
+        and k2_fused
+        and sh_grp == 16
+        and eff_b == 16
+        and (not kv_pack_dense2)
+        and (not kv_pack_bd4)
+        and (world_size is None or int(world_size) == 8)
+        and page_size >= 512
+        and pages_per_seq >= 64
+        and cfg_rpa.chunk_sz <= 8192
+        and not (raw_toks & {"shc4096", "shc1024", "c2048", "s2"})
+        and 3 * max(1, 8192 // max(page_size, 1)) * phys_page_rows <= max_bkv_rows
+    ):
+        # Wave-40 (w56): on TP=8 512B B=16 shared16 K=2 LC (live u221/pd221-p64k/128k/256k-b16s),
+        # c=8192 s=3 (12 MiB bkv) fits UNSPLIT (defer_b2_weights=False via 12 MiB B=16 limit in
+        # b1_moe_b2_k2_kernel), keeping _on_experts_done PAIR_RS=2 overlap while halving shared
+        # chunks (-2.06/-12.95/-25.82 us shfp8 sub=0; -27.07/-39.60 us !shfp8 sub=2048).
+        c_pgs = max(1, 8192 // max(page_size, 1))
+        if cfg_rpa.shared_fp8_qkpv:
+            eff_sub = (
+                (min(cfg_rpa.sh_sub_chunk, 4096) if cfg_rpa.sh_sub_chunk > 0 else 0)
+                if (raw_toks & {"shsub1k", "shsub2k", "shsub4k", "shsub512"})
+                else 0
+            )
+        else:
+            eff_sub = (
+                (min(cfg_rpa.sh_sub_chunk, 4096) if cfg_rpa.sh_sub_chunk > 0 else 0)
+                if (raw_toks & {"shsub1k", "shsub4k", "shsub512", "noshsub"})
+                else 2048
+            )
+        cfg_rpa = dataclasses.replace(
+            cfg_rpa,
+            chunk_sz=8192,
+            num_slots=3,
+            max_ring_pages=c_pgs,
+            sh_sub_chunk=eff_sub,
+        )
+    if (
+        (not shared_bad)
         and sh_grp in (8, 16)
         and eff_b == sh_grp
         and kv_pack_bd4
@@ -3598,6 +3636,59 @@ def resolve_step_c_rpa_plan(
             fold_col=(cfg_rpa.fold_col or (not no_fold)),
             fold_128=(cfg_rpa.fold_128 or (not no_fold)),
         )
+    if (
+        k2_fused
+        and cfg_rpa.loop_kind == "swabatch"
+        and kv_pack_bd4
+        and one_block_per_seq
+        and (not cfg_rpa.fp8_dots)
+        and eff_b >= 64
+        and eff_b == eff_seqs
+        and sh_grp == 0
+        and cfg_rpa.num_slots >= 3
+        and not (raw_toks & {"nobatch8", "nobatch4", "b1", "b2", "batch2"})
+        and cfg_rpa.swabatch_group_size == 4
+    ):
+        # Wave-40 (w56): live TP=16 BD4 B>=64 LC/p0k specs pass batch4 without batch2, capping
+        # swabatch_group_size=4 (5 MiB) instead of 8 (10 MiB); promoting K=2 BD4 B>=64 to g=8 s=4
+        # saves -4.26..-4.71 us/pair (0-ULP, ~-100 us/step across u222/pd222-p*-c64).
+        no_fold = "nofold" in raw_toks
+        cfg_rpa = dataclasses.replace(
+            cfg_rpa,
+            swabatch_group_size=8,
+            fold_col=(cfg_rpa.fold_col or (not no_fold)),
+            fold_128=(cfg_rpa.fold_128 or (not no_fold)),
+        )
+    if (
+        k2_fused
+        and cfg_rpa.loop_kind == "w7auto"
+        and kv_pack_bd4
+        and sliding_window is None
+        and sh_grp == 0
+        and (not cfg_rpa.fp8_dots)
+        and eff_b == 16
+        and eff_b == eff_seqs
+        and 8 < pages_per_seq < 64
+        and not (raw_toks & {"w7auto", "w7auto2", "b1", "nobatch4", "noringgrp", "dyn2k", "streamdyn"})
+    ):
+        # Wave-40 (w56): live TP=16 BD4 B=16 8k1k specs (tp16,w8,noadapt,hoistkv,g4k,foldcol)
+        # omit batch4/batchfull and fall back to w7auto g=1; promoting K=2 BD4 B=16 non-LC
+        # (8 < pps < 64) to ring4k c=4096 s=4 g=4 (8 MiB) saves -4.90..-5.19 us/pair (0-ULP).
+        no_fold = "nofold" in raw_toks
+        c_pgs = max(1, 4096 // max(page_size, 1))
+        cfg_rpa = dataclasses.replace(
+            cfg_rpa,
+            loop_kind="ring4k",
+            chunk_sz=4096,
+            max_ring_pages=c_pgs,
+            ring_group_size=4,
+            swabatch_group_size=1,
+            lazy_slot_zero=True,
+            coalesce_dma=False,
+            fold_col=(cfg_rpa.fold_col or (not no_fold)),
+            fold_128=(cfg_rpa.fold_128 or (not no_fold)),
+        )
+        one_block_per_seq = False
 
     eff_grp = 1
     use_grp_vec = False
