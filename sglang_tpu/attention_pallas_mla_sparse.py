@@ -363,6 +363,15 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         self._init_index_kv_shard()
         self._init_attention_token_split()
 
+    @staticmethod
+    def _kv_shard_gather(group, x: torch.Tensor, dim: int) -> torch.Tensor:
+        """The shard group's all-gather (SGLANG_TPU_DSA_MLA_KV_SHARD_AR_GATHER)."""
+        if tpu_envs.SGLANG_TPU_DSA_MLA_KV_SHARD_AR_GATHER.get():
+            from sglang_tpu.all_gather_via_all_reduce import gather_dim_via_all_reduce
+
+            return gather_dim_via_all_reduce(group, x, dim)
+        return group.all_gather(x, dim=dim)
+
     def _init_index_kv_shard(self) -> None:
         """SGLANG_TPU_DSA_INDEX_KV_SHARD: the pooled indexer's ops on a key cache
         split like the latent cache (kpool_indexer_local / kpool_merge_rows)."""
@@ -949,7 +958,12 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                     kpool=kpool,
                     split_rows=split_rows,
                 )
-        all_scores = self._mla_group.all_gather(scores, dim=0)
+        # Not the compiled all-gather: it returns wrong scores at decode batch
+        # sizes 8, 16, 24 and 32 (_assemble_split_rows has the
+        # prefill case).
+        from sglang_tpu.all_gather_via_all_reduce import gather_dim_via_all_reduce
+
+        all_scores = gather_dim_via_all_reduce(self._mla_group, scores)
         return self._index_merge_op(
             all_scores,
             picked,
@@ -1243,9 +1257,9 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             tokens, heads, rope = q_pe.shape
             q_pe = q_pe.new_zeros(tokens, heads * group.world_size, rope)
         else:
-            q_pe = group.all_gather(q_pe, dim=1).contiguous()
+            q_pe = self._kv_shard_gather(group, q_pe, 1).contiguous()
         out, lse = op(
-            group.all_gather(ql_nope, dim=1).contiguous(),
+            self._kv_shard_gather(group, ql_nope, 1).contiguous(),
             q_pe,
             new_kv_c,
             new_k_pe,

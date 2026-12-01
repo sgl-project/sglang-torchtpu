@@ -456,14 +456,11 @@ def distributed_argmax(
             local_logits.new_empty((0, 1), dtype=torch.int32),
         )
     pairs = local_argmax_pairs(local_logits)
-    if world_size == 1:
-        gathered = pairs
-    elif torch.compiler.is_dynamo_compiling():
-        from sglang_tpu.all_gather_via_all_reduce import gather_blocks_via_all_reduce
+    # Through the all-reduce under every tracer: the compiled all-gather hands
+    # ranks different pairs in some decode programs.
+    from sglang_tpu.all_gather_via_all_reduce import gather_dim_via_all_reduce
 
-        gathered = gather_blocks_via_all_reduce(group, pairs)
-    else:
-        gathered = group.all_gather(pairs, dim=0)
+    gathered = gather_dim_via_all_reduce(group, pairs)
     return merge_argmax_pairs(gathered.view(world_size, *pairs.shape), shard.width)
 
 

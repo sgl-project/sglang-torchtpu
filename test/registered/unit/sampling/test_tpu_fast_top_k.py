@@ -1517,20 +1517,26 @@ class TestDistributedArgmax(CustomTestCase):
     def test_top_1_gathers_rank_pairs_not_logits(self):
         world_size = 8
         logits, shards = self._shards(world_size, seed=5)
-        gathered_inputs = []
+        reduced_inputs = []
+        pairs = [local_argmax_pairs(s) for s in shards]
 
-        def all_gather(pairs, dim):
-            gathered_inputs.append(pairs.shape)
-            return torch.cat([local_argmax_pairs(s) for s in shards], dim=dim)
+        def all_reduce(blocks):
+            # The pairs travel through the all-reduce: rank 3's in its own slot.
+            reduced_inputs.append(blocks.shape)
+            self.assertTrue(torch.equal(blocks[3], pairs[3]))
+            self.assertFalse(blocks[[r for r in range(world_size) if r != 3]].any())
+            return torch.stack(pairs)
 
         group = SimpleNamespace(
-            world_size=world_size, rank_in_group=3, all_gather=all_gather
+            world_size=world_size, rank_in_group=3, all_reduce=all_reduce
         )
         # k=1 never reaches the Pallas kernel, which rejects CPU tensors.
         values, ids = distributed_tpu_top_k(
             shards[3], _argmax_shard(self.WIDTH, world_size, 3), 1, group=group
         )
-        self.assertEqual(gathered_inputs, [torch.Size([logits.shape[0], 2])])
+        self.assertEqual(
+            reduced_inputs, [torch.Size([world_size, logits.shape[0], 2])]
+        )
         self.assertTrue(torch.equal(ids[:, 0].long(), logits.argmax(-1)))
         self.assertEqual(values.dtype, torch.float32)
 

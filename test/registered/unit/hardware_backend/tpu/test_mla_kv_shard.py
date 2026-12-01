@@ -64,9 +64,12 @@ def _attend(q, keys, rows):
 
 
 class _FakeGroup:
-    """One rank of a merge group: all_gather stacks every rank's lse. The first
-    pass over the ranks records each one's reduce-scatter input, the second
-    returns this rank's chunk summed over them."""
+    """One rank of a merge group. The lse gather goes through the all-reduce
+    (SGLANG_TPU_DSA_MLA_KV_SHARD_AR_GATHER, on by default): this rank's lse sits
+    in its own slot of zeros, and the sum over ranks stacks every rank's lse;
+    all_gather stacks them directly when that is off. The first pass over the
+    ranks records each one's reduce-scatter input, the second returns this
+    rank's chunk summed over them."""
 
     def __init__(self, rank: int, lses: list, fed: list):
         self.world_size, self.rank_in_group = len(lses), rank
@@ -74,6 +77,13 @@ class _FakeGroup:
 
     def all_gather(self, x, dim):
         return torch.cat([s.unsqueeze(0) for s in self.lses], dim=dim)
+
+    def all_reduce(self, blocks):
+        own = self.lses[self.rank_in_group].reshape(blocks.shape[1:])
+        assert torch.equal(blocks[self.rank_in_group], own.to(blocks.dtype))
+        others = [r for r in range(self.world_size) if r != self.rank_in_group]
+        assert not blocks[others].any()
+        return torch.stack([s.reshape(own.shape).to(blocks.dtype) for s in self.lses])
 
     def reduce_scatter_tensor(self, out, inp):
         if len(self.fed) < self.world_size:
@@ -548,9 +558,13 @@ class TestOwnedRowsRouting(CustomTestCase):
         backend._kv_shard_owned_op = (
             mock.MagicMock(name="owned", return_value=(1, 2)) if owned else None
         )
+        # Every rank holds the same query rows: the all-reduce of the per-rank
+        # slots (only this rank's is nonzero) hands every slot this rank's rows.
         backend._mla_group = SimpleNamespace(
             world_size=8,
+            rank_in_group=3,
             all_gather=lambda t, dim: torch.cat([t] * 8, dim=dim),
+            all_reduce=lambda b: b.sum(0, keepdim=True).expand_as(b).clone(),
         )
         return backend
 
