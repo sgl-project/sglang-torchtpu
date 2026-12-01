@@ -35,7 +35,10 @@ from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
 from sglang_tpu.replica_group import ReplicaGroupCoordinator
 from sglang_tpu.tpu_platform import (
+    LOAD_WEIGHT_SYNC_BYTES,
+    LOAD_WEIGHT_SYNC_TENSORS,
     TpuSRTPlatform,
+    WeightSyncBudget,
     _validate_decode_context_parallel,
 )
 
@@ -1567,6 +1570,34 @@ class TestTpuKvPoolBytesPerToken(CustomTestCase):
             self.assertIsNone(platform.get_mha_kv_bytes_per_token(**shape))
         with get_context().override_server_args(attention_backend="pallas_tpu_rpa_v3"):
             self.assertEqual(platform.get_mha_kv_bytes_per_token(**shape), 4096)
+
+
+class TestWeightSyncBudget(CustomTestCase):
+    def test_defaults_to_the_platform_bounds(self):
+        budget = WeightSyncBudget(lambda: None)
+        self.assertEqual(budget.max_bytes, LOAD_WEIGHT_SYNC_BYTES)
+        self.assertEqual(budget.max_tensors, LOAD_WEIGHT_SYNC_TENSORS)
+
+    def test_syncs_when_either_bound_is_reached(self):
+        syncs = []
+        budget = WeightSyncBudget(
+            lambda: syncs.append(None), max_bytes=10, max_tensors=3
+        )
+        for nbytes, expected in ((9, 0), (1, 1), (1, 1), (1, 1), (1, 2)):
+            budget.add(nbytes)
+            self.assertEqual(len(syncs), expected)
+
+    def test_flush_syncs_only_pending_copies(self):
+        syncs = []
+        budget = WeightSyncBudget(
+            lambda: syncs.append(None), max_bytes=10, max_tensors=3
+        )
+        budget.flush()
+        self.assertEqual(len(syncs), 0)
+        budget.add(0)
+        budget.flush()
+        budget.flush()
+        self.assertEqual(len(syncs), 1)
 
 
 if __name__ == "__main__":
