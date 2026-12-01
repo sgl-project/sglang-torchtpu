@@ -10,7 +10,7 @@ def install_runtime_patches() -> None:
     """Patch a worker; call after ``torch_tpu`` is imported."""
     import torch
 
-    from sglang_tpu.multimodal_gen import rope
+    from sglang_tpu.multimodal_gen import noise, qwen_image21, rope, wan_animate_2
     from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
     from sglang_tpu.multimodal_gen.minimax_h3 import (
         ulysses_overlap as minimax_h3_ulysses_overlap,
@@ -28,8 +28,11 @@ def install_runtime_patches() -> None:
     torch.set_float32_matmul_precision("highest")
     rope.install()
     minimax_h3.install()
+    noise.install()
     minimax_h3_qk_norm_rope.install()
     minimax_h3_ulysses_overlap.install()
+    qwen_image21.install()
+    wan_animate_2.install()
 
 
 def _wants_ulysses_overlap_flags() -> bool:

@@ -29,7 +29,7 @@ from sglang.srt.platforms.interface import SRTPlatform
 from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 from sglang_tpu.dp_replicas import ReplicaSession
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
@@ -150,6 +150,7 @@ class TestTpuPlatformIdentity(CustomTestCase):
     def test_decode_context_parallel_shards_every_kv_pool(self):
         self.assertTrue(self.platform.supports_decode_context_parallel())
         self.assertTrue(self.platform.dcp_shards_every_kv_pool())
+        self.assertFalse(self.platform.runs_mla_dcp_in_model())
 
     def test_dispatch_key(self):
         self.assertEqual(self.platform.get_dispatch_key_name(), "tpu")
@@ -757,7 +758,8 @@ class TestPrefillContextParallelValidation(CustomTestCase):
 
     def test_resolves_the_cp_backend_and_turns_off_sparse_core_gathers(self):
         """On the current libtpu the context-parallel forward returns wrong tokens
-        or halts with SparseCore gathers; a user's own libtpu flag value stays."""
+        or halts with the XLA SparseCore offloads; a user's own libtpu flag value
+        stays. The fused MoE's SparseCore gather stays on."""
         user_flag = "--xla_tpu_offload_gather_to_sparsecore=true"
         env = {
             "SGLANG_TPU_REQ_TO_TOKEN_ON_HOST": "0",
@@ -771,7 +773,7 @@ class TestPrefillContextParallelValidation(CustomTestCase):
             )
             self.assertEqual(self._resolved(args, "sampling_backend"), "pytorch")
             self.assertTrue(envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.get())
-            self.assertFalse(tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.get())
+            self.assertTrue(tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.get())
             libtpu_args = os.environ["LIBTPU_INIT_ARGS"].split()
         self.assertIn(user_flag, libtpu_args)
         self.assertNotIn("--xla_tpu_offload_gather_to_sparsecore=false", libtpu_args)
@@ -814,7 +816,7 @@ class TestPrefillContextParallelValidation(CustomTestCase):
             ),
             (dict(speculative_algorithm="EAGLE3"), {}, "speculative decoding"),
             (dict(attn_dp_size=8), {}, "DP attention"),
-            (dict(moe_dp_size=1), {}, "requires --moe-dp-size 8"),
+            (dict(moe_dp_size=2, ep_size=4), {}, "requires --moe-dp-size 8"),
             (dict(enable_torch_compile=False), {}, "requires --enable-torch-compile"),
             (dict(tpu_compile_tracer="direct"), {}, "requires --tpu-compile-tracer"),
             (dict(sampling_backend="tpu"), {}, "requires --sampling-backend pytorch"),
@@ -828,6 +830,10 @@ class TestPrefillContextParallelValidation(CustomTestCase):
             with self.subTest(message=message), patch.dict(os.environ, env):
                 with self.assertRaisesRegex(NotImplementedError, message):
                     self._apply_cp(**overrides)
+
+    def test_moe_dp_one_is_admitted(self):
+        """--moe-dp-size 1 shards the experts over all ranks."""
+        self._apply_cp(attn_cp_size=4, moe_dp_size=1, ep_size=8)
 
     def test_gpt_oss_bf16_kv_runs_at_cp_two(self):
         """The bf16 refusal covers only the CP sizes that fail."""
@@ -1166,11 +1172,38 @@ class TestTpuPlatformDecodeContextParallel(CustomTestCase):
         )
 
     def test_refuses_another_attention_backend(self):
-        for backend in ("pallas_tpu_rpa_v3", "pallas_tpu_flash", "torch_native"):
+        for backend in (
+            "pallas_tpu_rpa_v3",
+            "pallas_tpu_flash",
+            "torch_native",
+            "pallas_tpu_mla",
+        ):
             with self.subTest(backend=backend):
                 self._assert_refused(
                     "(?i)attention[-_ ]backend", attention_backend=backend
                 )
+
+    def test_sparse_mla_admits_only_what_its_dcp_path_implements(self):
+        """The sparse MLA DCP path stripes the latent cache and gathers the query
+        heads itself; a feature that reads the unsharded cache or the heads
+        differently must stop the launch instead of attending the wrong keys."""
+        sparse = dict(
+            attention_backend="pallas_tpu_mla_sparse", kv_cache_dtype="fp8_e4m3"
+        )
+        self._validate(self._args(**sparse))
+        self._assert_refused(
+            "(?i)kv[-_ ]cache[-_ ]dtype", **{**sparse, "kv_cache_dtype": "bfloat16"}
+        )
+        self._assert_refused("(?i)mixed[-_ ]chunk", **sparse, enable_mixed_chunk=True)
+        self._assert_refused(
+            "(?i)replicate[-_ ]q[-_ ]proj", **sparse, dcp_replicate_q_proj=True
+        )
+        for flag in (
+            "SGLANG_TPU_GLM_FLASH_MEGAKERNEL",
+            "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT",
+        ):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, flag):
+                self._validate(self._args(**sparse), env={flag: "1"})
 
     def test_refuses_a_tp_size_the_dcp_group_does_not_divide(self):
         self._assert_refused(
@@ -1221,8 +1254,17 @@ class TestTpuPlatformDecodeContextParallel(CustomTestCase):
     def test_refuses_eager_mode(self):
         self._assert_refused("(?i)torch[-_ ]compile", enable_torch_compile=False)
 
-    def test_refuses_the_direct_tracer(self):
-        self._assert_refused("(?i)tracer", tpu_compile_tracer="direct")
+    def test_direct_tracer_admitted_only_for_sparse_mla(self):
+        self._assert_refused(
+            "(?i)tpu[-_ ]compile[-_ ]tracer", tpu_compile_tracer="direct"
+        )
+        self._validate(
+            self._args(
+                attention_backend="pallas_tpu_mla_sparse",
+                kv_cache_dtype="fp8_e4m3",
+                tpu_compile_tracer="direct",
+            )
+        )
 
     def test_refuses_a_device_resident_req_to_token(self):
         with self.assertRaisesRegex(ValueError, "SGLANG_TPU_REQ_TO_TOKEN_ON_HOST"):
@@ -1340,8 +1382,19 @@ class TestTpuPlatformFactoryMethods(CustomTestCase):
         self.assertEqual(cls.__name__, "TpuFusedMHATokenToKVPool")
 
     def test_dsa_pool_is_the_split_pool(self):
-        cls = self.platform.get_dsa_kv_pool_cls()
-        self.assertEqual(cls.__name__, "TpuSplitMLATokenToKVPool")
+        """Under DCP the index-key buffers span dcp allocator slots per latent
+        slot; a pool sized for one would index past its end."""
+        from sglang_tpu.kv_pool import (
+            TpuDcpSplitMLATokenToKVPool,
+            TpuSplitMLATokenToKVPool,
+        )
+
+        cases = ((1, TpuSplitMLATokenToKVPool), (8, TpuDcpSplitMLATokenToKVPool))
+        for dcp, want in cases:
+            with self.subTest(dcp=dcp), published_topology(tp_size=8, dcp_size=dcp):
+                cls = self.platform.get_dsa_kv_pool_cls()
+                self.assertIs(cls, want)
+                self.assertEqual(cls.index_dcp_size(), dcp)
 
     def test_hybrid_linear_dsa_leaf_is_the_split_pool(self):
         # get_kv_pool_cls(kind="dsa") is None on TPU; the hybrid-linear leaf
