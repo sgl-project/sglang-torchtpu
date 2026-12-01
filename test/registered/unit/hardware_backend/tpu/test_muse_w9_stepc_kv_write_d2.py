@@ -8913,3 +8913,204 @@ def test_wave41_w57_sh16_revert_and_512b_ring8k_s4_aot():
         assert seen == [(want_def, want_spl, want_ca, want_swgb)], (ws_a, B_a, rm_a, seen)
         jax.clear_caches()
         gc.collect()
+
+
+def test_wave42_k2_b8_b16_swa_swabatch_group_and_aot():
+    """Wave-42 (w58): K=2 replicated B=8/16 SWA2047 swabatch_group promotion, opt-outs & TPU7x AOT."""
+    import dataclasses
+    import gc
+    import os
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from sglang_tpu.attention.pallas import rpa_v3_decode_fast as rpa_mod
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as mkk2
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+
+    rm_bd4_16 = "tp16,w8,c4096,shared16,q256,pbf16,batchfull,shfp8,foldcol,batch4"
+    rm_bd4_8 = "tp16,w8,c4096,shared8,q256,pbf16,batchfull,shfp8,foldcol,batch4"
+    rm_bd4_p0 = "tp16,w8,noadapt,hoistkv,g4k,foldcol"
+    rm_tp8_16 = "tp8,w8,c4096,shared16,q256,pbf16,batchfull,shfp8,foldcol,batch4"
+    rm_tp8_8 = "tp8,w8,c4096,shared8,q256,pbf16,batchfull,shfp8,foldcol,batch4"
+    rm_tp8_8_bf16 = "tp8,w8,c4096,shared8,q256,pbf16,batchfull,foldcol,batch4"
+    rm_tp8_p0 = "tp8,w8,noadapt,hoistkv,g4k,foldcol"
+
+    # Detect whether rpa_v3_decode_fast._uses_swabatch_group (dec-rpa-w45) allows b_tokens >= 8.
+    probe_cfg = rpa_mod.parse_decode_fast_config(
+        rm_bd4_8, sliding_window=2047, pages_per_seq=8, page_size=512,
+        decode_query_size=1, shared_group=0, kv_pack_dense2=False, kv_pack_bd4=True, b_tokens=8,
+    )
+    probe_cfg = dataclasses.replace(probe_cfg, swabatch_group_size=4)
+    rpa_supports_b8 = rpa_mod._uses_swabatch_group(
+        probe_cfg, one_block_per_seq=True, decode_query_size=1,
+        kv_pack_dense2=False, probe=None, b_tokens=8, max_num_seqs=8,
+    )
+
+    # 1. Exact plan matrix (unmocked when dec-rpa-w45 is present, or with b_tokens>=8 mock pre-merge).
+    def _check_plan_matrix():
+        want_cases = [
+            # (rm, ws, B, phys, d2, bd4, k2, want_g, want_s, want_gv, want_spg)
+            (rm_bd4_16,     16, 16, 128, False, True,  True,  8, 3, True,  40),
+            (rm_bd4_p0,     16, 16, 128, False, True,  True,  8, 3, True,  40),
+            (rm_bd4_8,      16,  8, 128, False, True,  True,  4, 4, True,  20),
+            (rm_bd4_p0,     16,  8, 128, False, True,  True,  4, 4, True,  20),
+            (rm_tp8_16,      8, 16, 256, True,  False, True,  4, 3, True,  20),
+            (rm_tp8_p0,      8, 16, 256, True,  False, True,  4, 3, True,  20),
+            (rm_tp8_8,       8,  8, 256, True,  False, True,  4, 3, True,  20),
+            (rm_tp8_8,       8,  8, 512, False, False, True,  2, 4, True,  10),
+            (rm_tp8_p0,      8,  8, 512, False, False, True,  2, 4, True,  10),
+            (rm_tp8_8_bf16,  8,  8, 512, False, False, True,  2, 3, True,  10),
+            # 512B B=16 MUST stay g=1 (0 regression on pd221-p256k-b16s)
+            (rm_tp8_16,      8, 16, 512, False, False, True,  1, 4, False,  5),
+            # K=1 (k2_fused=False) stays ungrouped g=1
+            (rm_bd4_16,     16, 16, 128, False, True,  False, 1, 4, False,  5),
+            (rm_tp8_16,      8, 16, 256, True,  False, False, 1, 4, False,  5),
+            # Opt-outs & explicit overrides
+            (rm_bd4_16 + ",b1",       16, 16, 128, False, True,  True, 1, 4, False,  5),
+            (rm_bd4_16 + ",nobatch4", 16, 16, 128, False, True,  True, 1, 4, False,  5),
+            (rm_bd4_16 + ",nobatch8", 16, 16, 128, False, True,  True, 4, 3, True,  20),
+            (rm_bd4_16 + ",b2",       16, 16, 128, False, True,  True, 2, 3, True,  10),
+            (rm_bd4_16 + ",s4",       16, 16, 128, False, True,  True, 8, 4, True,  40),
+            (rm_tp8_16 + ",nod2grp",   8, 16, 256, True,  False, True, 1, 4, False,  5),
+            (rm_tp8_8 + ",s3",         8,  8, 512, False, False, True, 2, 3, True,  10),
+        ]
+        for rm, ws, B, phys, d2, bd4, k2, wg, ws_, wgv, wspg in want_cases:
+            c, one, spg, gv, ok = mkb.resolve_step_c_rpa_plan(
+                rm, sliding_window=2047, pages_per_seq=8, phys_page_rows=phys,
+                kv_pack_dense2=d2, kv_pack_bd4=bd4, b_tokens=B, max_num_seqs=B,
+                world_size=ws, k2_fused=k2,
+            )
+            assert ok and one, (rm, B, d2, bd4, ok, one)
+            got = (c.swabatch_group_size if gv else 1, c.num_slots, gv, spg)
+            assert got == (wg, ws_, wgv, wspg), (rm, ws, B, d2, bd4, k2, got, (wg, ws_, wgv, wspg))
+            if d2 and gv:
+                assert c.dense2_group is True
+
+    if rpa_supports_b8:
+        _check_plan_matrix()
+    else:
+        # Pre-merge graceful fallback: stays g=1 when rpa_v3_decode_fast still enforces b_tokens >= 32.
+        c_fb, _, spg_fb, gv_fb, ok_fb = mkb.resolve_step_c_rpa_plan(
+            rm_bd4_16, sliding_window=2047, pages_per_seq=8, phys_page_rows=128,
+            kv_pack_bd4=True, b_tokens=16, max_num_seqs=16, world_size=16, k2_fused=True,
+        )
+        assert ok_fb and (not gv_fb) and spg_fb == 5
+
+        def _fake_uses_swa(cfg, *, one_block_per_seq, decode_query_size, kv_pack_dense2, probe, b_tokens, max_num_seqs):
+            return (
+                cfg.swabatch_group_size > 1
+                and cfg.loop_kind == "swabatch"
+                and one_block_per_seq
+                and decode_query_size == 1
+                and (not kv_pack_dense2 or cfg.dense2_group)
+                and not cfg.fp8_dots
+                and probe is None
+                and b_tokens >= 8
+                and b_tokens % cfg.swabatch_group_size == 0
+                and max_num_seqs == b_tokens
+            )
+
+        with mock.patch.object(rpa_mod, "_uses_swabatch_group", side_effect=_fake_uses_swa):
+            _check_plan_matrix()
+        return
+
+    # 2. TPU7x <=63.94 MiB AOT + spy for K=2 replicated_b16 (BD4 B=16/8, D2 B=16/8, 512B B=8/16).
+    tpu8 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    mesh8 = Mesh(np.array(sorted(tpu8, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    tpu16 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh16 = Mesh(np.array(sorted(tpu16, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    s = jax.ShapeDtypeStruct
+    H = 8192
+    orig_pc = pl.pallas_call
+
+    aot_cases = [
+        # (ws, B, d2, bd4, nrep, sw_a, pps_a, dist_a, rm, want_def, want_g, want_s, want_gv)
+        (16, 16, False, True,  4, None, 540, 4, rm_bd4_16, False, 8, 3, True),
+        (16,  8, False, True,  4, None, 540, 4, rm_bd4_8,  False, 4, 4, True),
+        ( 8, 16, True,  False, 8, None, 540, 4, rm_tp8_16, False, 4, 3, True),
+        ( 8,  8, True,  False, 8, None, 540, 4, rm_tp8_8,  False, 4, 3, True),
+        ( 8,  8, False, False, 8, None, 540, 4, rm_tp8_8,  False, 2, 4, True),
+        ( 8, 16, False, False, 8, None, 540, 4, rm_tp8_16, False, 1, 4, False),
+    ]
+    for ws_a, B_a, d2_a, bd4_a, nrep, sw_a, pps_a, dist_a, rm_a, want_def, want_g, want_s, want_gv in aot_cases:
+        mesh = mesh8 if ws_a == 8 else mesh16
+        o_in = H // ws_a
+        pre_c = 4096 // ws_a
+        post_c = H // ws_a
+        qkv_c = 1280 if ws_a == 8 else 640
+        n_loc = 256 // ws_a
+        phys = 128 if bd4_a else (256 if d2_a else 512)
+        v_cols = 8 * H + pre_c + 4096 + 4096 + post_c + qkv_c + o_in
+
+        def _lay(npg):
+            return [
+                s((o_in, H), jnp.float8_e4m3fn), s((H, pre_c), jnp.float8_e4m3fn),
+                s((H, 256), jnp.bfloat16), s((1, 256), jnp.float32),
+                s((n_loc, 4096, 8192), jnp.float4_e2m1fn), s((n_loc, 8, 8192), jnp.bfloat16),
+                s((n_loc, 4096, 4096), jnp.float4_e2m1fn), s((n_loc, 8, 4096), jnp.bfloat16),
+                s((4096, post_c), jnp.float8_e4m3fn), s((H, qkv_c), jnp.float8_e4m3fn),
+                s((H, o_in), jnp.float8_e4m3fn), s((1, v_cols), jnp.float32),
+                s((npg, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            ]
+
+        rep_t = [
+            s((nrep, 4096, 8192), jnp.float4_e2m1fn), s((nrep, 8, 8192), jnp.bfloat16),
+            s((nrep, 4096, 4096), jnp.float4_e2m1fn), s((nrep, 8, 4096), jnp.bfloat16),
+            s((4, ws_a * nrep), jnp.int32),
+        ]
+        in_s = [
+            s((1,), jnp.int32), s((B_a, H), jnp.float32), s((B_a, o_in), jnp.bfloat16),
+            s((B_a,), jnp.int32), s((B_a * pps_a,), jnp.int32), s((B_a + 1,), jnp.int32), s((B_a + 1,), jnp.int32),
+            s((dist_a,), jnp.int32), *_lay(4096), *_lay(B_a * 8),
+            s((B_a, 2, 128), jnp.float32), s((4,), jnp.float32), s((4,), jnp.float32),
+            *rep_t, *rep_t, s((B_a * 8,), jnp.int32), s((3,), jnp.int32),
+        ]
+        seen: list[tuple[bool, int, int, bool]] = []
+
+        def _spy_pc(fn, *args, **kwargs):
+            if hasattr(fn, "keywords") and "defer_b2_weights" in fn.keywords:
+                cfg_b = fn.keywords["rpa_cfg_b"]
+                gv_b = bool(fn.keywords["rpa_grp_vec_b"])
+                seen.append((
+                    bool(fn.keywords["defer_b2_weights"]),
+                    int(cfg_b.swabatch_group_size if gv_b else 1),
+                    int(cfg_b.num_slots),
+                    gv_b,
+                ))
+            return orig_pc(fn, *args, **kwargs)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "0",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+                "SGLANG_TPU_RPA_V3_SHARED_HOISTKV": "1",
+                "SGLANG_TPU_KV_PACK_DENSE2": "1" if d2_a else "0",
+                "SGLANG_TPU_KV_PACK_BD4": "1" if bd4_a else "0",
+            },
+        ), mock.patch.object(pl, "pallas_call", side_effect=_spy_pc), jax.set_mesh(mesh):
+            sh = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh, P())) for x in in_s)
+            hlo = jax.jit(jax.shard_map(
+                lambda *a, _rm=rm_a, _ws=ws_a, _d2=d2_a, _bd4=bd4_a, _sw=sw_a: mkk2.b1_moe_b2_rpad_k2_replicated_b16_jax(
+                    *a[:8], *a[8:21], *a[21:34],
+                    cos_sin_step=a[34], page_indices_b=a[47], distribution_b=a[48],
+                    rep_w1_a=a[37], rep_s1_a=a[38], rep_w2_a=a[39], rep_s2_a=a[40], replica_meta_a=a[41],
+                    rep_w1_b=a[42], rep_s1_b=a[43], rep_w2_b=a[44], rep_s2_b=a[45], replica_meta_b=a[46],
+                    free_params_a=a[35], free_params_b=a[36], world_size=_ws,
+                    has_rope_a=(_sw is not None), has_rope_b=True,
+                    rpa_sliding_window_a=_sw, rpa_sliding_window_b=2047,
+                    rpa_mode_str_a=_rm, rpa_mode_str_b=_rm,
+                    kv_pack_dense2=_d2, kv_pack_bd4=_bd4, replica_cost_mode="tiles",
+                ),
+                mesh=mesh, in_specs=(P(),) * len(in_s), out_specs=(P(),) * 4, check_vma=False,
+            )).lower(*sh).compile().as_text()
+        assert f"_b{B_a}_tp{ws_a}_" in hlo and "conditional(" not in hlo
+        assert seen == [(want_def, want_g, want_s, want_gv)], (ws_a, B_a, d2_a, bd4_a, seen)
+        jax.clear_caches()
+        gc.collect()

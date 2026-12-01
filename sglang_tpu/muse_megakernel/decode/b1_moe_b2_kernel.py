@@ -3654,7 +3654,7 @@ def resolve_step_c_rpa_plan(
 
     eff_grp = 1
     use_grp_vec = False
-    if cfg_rpa.swabatch_group_size > 1 and eff_b == eff_seqs and sh_grp == 0:
+    if cfg_rpa.swabatch_group_size > 1 and eff_b >= 32 and eff_b == eff_seqs and sh_grp == 0:
         grp_limit = _step_c_max_bkv_rows(
             eff_b,
             kv_pack_dense2=kv_pack_dense2,
@@ -3788,6 +3788,78 @@ def resolve_step_c_rpa_plan(
                 break
         if eff_b > 64 and not use_grp_vec:
             return cfg_rpa, one_block_per_seq, cfg_rpa.max_ring_pages, False, False
+    elif (
+        k2_fused
+        and cfg_rpa.loop_kind == "swabatch"
+        and sliding_window is not None
+        and one_block_per_seq
+        and (not cfg_rpa.fp8_dots)
+        and eff_b in (8, 16)
+        and eff_b == eff_seqs
+        and sh_grp == 0
+        and cfg_rpa.num_slots >= 3
+        and not (raw_toks & {"nobatch4", "b1"})
+    ):
+        # Wave-42 (w58): silicon-proven (cand_w9_53 2x4 + 2x2) K=2 replicated B=8/16 SWA2047
+        # swabatch_group wins across all 4 topologies (requires rpa_v3_decode_fast >=8 gate;
+        # cleanly falls back to g=1 if unavailable): BD4 B=16 g=8 s=3 (-7.78/-9.53 us iso,
+        # -9.51 us -1.87% alt), BD4 B=8 g=4 s=4 (-3.01/-3.94 us iso, -4.17 us alt, 0-ULP),
+        # D2 B=16/8 g=4 s=3 (7.5M <= 8M unsplit, -8.86/-4.81 us alt, 0-ULP), and 512B B=8
+        # g=2 s=4 (-2.68 us iso, -2.11 us alt; s=3 on !shfp8 LC <=8M); keep 512B B=16 at g=1.
+        if kv_pack_bd4:
+            target_g = (4 if ("nobatch8" in raw_toks) else 8) if eff_b == 16 else 4
+            target_s = 3 if eff_b == 16 else 4
+        elif kv_pack_dense2:
+            target_g = 1 if ("nod2grp" in raw_toks) else 4
+            target_s = 3
+        elif eff_b == 8:
+            target_g = 2
+            target_s = 3 if (("shared8" in raw_toks) and ("shfp8" not in raw_toks)) else 4
+        else:
+            target_g, target_s = 1, cfg_rpa.num_slots
+        if raw_toks & {"b2", "batch2"}:
+            target_g = min(target_g, 2)
+        if "s2" in raw_toks:
+            target_s = 2
+        elif "s3" in raw_toks:
+            target_s = 3
+        elif "s4" in raw_toks:
+            target_s = 4
+        if target_g > 1 and (eff_b % target_g) == 0:
+            grp_limit = _step_c_max_bkv_rows(
+                eff_b,
+                kv_pack_dense2=kv_pack_dense2,
+                kv_pack_bd4=kv_pack_bd4,
+                allow_large_b=bool(allow_large_b),
+                base_rows=_STEP_C_GROUP_MAX_BKV_ROWS,
+            )
+            no_fold = "nofold" in raw_toks
+            cand_cfg = dataclasses.replace(
+                cfg_rpa,
+                num_slots=target_s,
+                swabatch_group_size=target_g,
+                dense2_group=(cfg_rpa.dense2_group or kv_pack_dense2),
+                lazy_slot_zero=False,
+                coalesce_dma=False,
+                hoist_new_kv=False,
+                fold_col=(cfg_rpa.fold_col or (not no_fold)),
+                fold_128=(cfg_rpa.fold_128 or (not no_fold)),
+            )
+            if (
+                _uses_swabatch_group(
+                    cand_cfg,
+                    one_block_per_seq=one_block_per_seq,
+                    decode_query_size=1,
+                    kv_pack_dense2=kv_pack_dense2,
+                    probe=None,
+                    b_tokens=eff_b,
+                    max_num_seqs=eff_seqs,
+                )
+                and target_s * target_g * cand_cfg.max_ring_pages * phys_page_rows <= grp_limit
+            ):
+                cfg_rpa = cand_cfg
+                eff_grp = target_g
+                use_grp_vec = True
     elif (
         cfg_rpa.loop_kind == "ring4k"
         and cfg_rpa.ring_group_size > 1
