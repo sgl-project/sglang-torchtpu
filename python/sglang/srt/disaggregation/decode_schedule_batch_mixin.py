@@ -13,7 +13,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.platforms import current_platform
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.utils import is_tpu
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import is_pin_memory_available
 
 logger = logging.getLogger(__name__)
 
@@ -100,17 +100,21 @@ class ScheduleBatchDisaggregationDecodeMixin:
         # process_prebuilt through FutureMap, so merge/forward-entry rebuilds
         # input_ids from the relay.
         self.input_ids = None
-        self.req_pool_indices = async_h2d(
-            req_pool_indices, dtype=torch.int64, device=self.metadata_device()
-        )
+        # Non-blocking without pinned memory too (TPU), as in prepare_for_extend:
+        # a blocking upload there waits for the decode step running on the device.
+        device = self.metadata_device()
+        pin = is_pin_memory_available(device)
+        self.req_pool_indices = torch.tensor(
+            req_pool_indices, dtype=torch.int64, pin_memory=pin
+        ).to(device, non_blocking=True)
         self.req_pool_indices_cpu = torch.tensor(req_pool_indices, dtype=torch.int64)
-        self.seq_lens = async_h2d(
-            seq_lens, dtype=torch.int64, device=self.metadata_device()
+        self.seq_lens = torch.tensor(seq_lens, dtype=torch.int64, pin_memory=pin).to(
+            device, non_blocking=True
         )
         self.seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
-        self.orig_seq_lens = async_h2d(
-            seq_lens, dtype=torch.int32, device=self.metadata_device()
-        )
+        self.orig_seq_lens = torch.tensor(
+            seq_lens, dtype=torch.int32, pin_memory=pin
+        ).to(device, non_blocking=True)
         self.out_cache_loc = out_cache_loc
         self.seq_lens_sum = sum(seq_lens)
 
@@ -165,9 +169,12 @@ class ScheduleBatchDisaggregationDecodeMixin:
         # Same placement as prefill: None uploads now, a backend may keep the
         # host-built first token on CPU until its relay pads it.
         input_device = current_platform.get_batch_input_device(self) or self.device
-        last_tokens_tensor = async_h2d(
-            last_tokens, dtype=torch.int64, device=input_device
-        )
+        # Non-blocking without pinned memory too, as in prepare_for_prebuilt.
+        last_tokens_tensor = torch.tensor(
+            last_tokens,
+            dtype=torch.int64,
+            pin_memory=is_pin_memory_available(input_device),
+        ).to(input_device, non_blocking=True)
 
         spec_info = self.spec_algorithm.build_disagg_draft_input(
             self,

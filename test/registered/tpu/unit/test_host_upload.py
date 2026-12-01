@@ -17,7 +17,7 @@ import math
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -211,6 +211,83 @@ class TestHostUploadDoesNotWait(CustomTestCase):
             table.req_to_token[req.kv.req_pool_idx, :prompt].tolist(),
             list(range(9 * page, 17 * page)),
         )
+
+    def test_prebuilt_batch(self):
+        """Bug regression: a P/D decode server built the batch of newly landed
+        requests with four blocking uploads (their rows, their lengths twice
+        and their last tokens), so every admission waited for the decode step
+        still queued on the TPU."""
+        from sglang.srt.disaggregation import decode_schedule_batch_mixin as mixin
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        tokens = [11, 22, 33]
+        relayed = []
+        relay = SimpleNamespace(stash=lambda rows, payload: relayed.append(payload))
+
+        def call():
+            batch = ScheduleBatch(
+                reqs=[
+                    SimpleNamespace(
+                        kv=SimpleNamespace(req_pool_idx=row),
+                        prefix_len=0,
+                        extend_len=4,
+                        extend_end=4,
+                        origin_input_ids=[0] * 4,
+                        output_ids=[token],
+                        retracted_stain=True,
+                        is_retracted=False,
+                        multimodal_inputs=None,
+                        beam_group=None,
+                        swa_branching_seqlen=None,
+                        grammar=None,
+                        finished=lambda: False,
+                        skip_radix_cache_insert=True,
+                    )
+                    for row, token in enumerate(tokens, start=1)
+                ],
+                device="tpu",
+                spec_algorithm=SpeculativeAlgorithm.NONE,
+                req_to_token_pool=SimpleNamespace(
+                    req_to_token=torch.zeros((4, 8), dtype=torch.int32)
+                ),
+                model_config=SimpleNamespace(
+                    vocab_size=32,
+                    is_generation=True,
+                    is_multimodal=False,
+                    is_encoder_decoder=False,
+                    use_ngram_embedding=False,
+                    use_engram=False,
+                ),
+            )
+            batch.prepare_for_prebuilt()
+            batch.process_prebuilt(relay)
+            return batch
+
+        with (
+            # An overlap speculative batch keeps its rows and lengths on the
+            # device, and a PD decode server's first tokens upload at once.
+            patch.object(ScheduleBatch, "metadata_device", lambda batch: DEV),
+            patch.object(
+                mixin,
+                "current_platform",
+                SimpleNamespace(get_batch_input_device=lambda batch: None),
+            ),
+            # The speculative worker keeps the sampling parameters on the host.
+            patch.object(
+                mixin.SamplingBatchInfo, "from_schedule_batch", return_value=None
+            ),
+        ):
+            batch = self._assert_no_wait("PREBUILT batch", call)
+        for uploaded, dtype, values in (
+            (batch.req_pool_indices, torch.int64, [1, 2, 3]),
+            (batch.seq_lens, torch.int64, [4, 4, 4]),
+            (batch.orig_seq_lens, torch.int32, [4, 4, 4]),
+            (relayed[-1].bonus_tokens, torch.int64, tokens),
+        ):
+            self.assertEqual(uploaded.device.type, DEV.type)
+            self.assertEqual(uploaded.dtype, dtype)
+            self.assertEqual(uploaded.cpu().tolist(), values)
 
     def test_upload_copies_host_bytes_at_call_time(self):
         from sglang_tpu.host_upload import upload
