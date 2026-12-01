@@ -52,6 +52,63 @@ class StreamChunk(msgspec.Struct, omit_defaults=True):
 _stream_encoder = msgspec.json.Encoder()
 
 
+class CompletionStreamChoice(msgspec.Struct):
+    """A single choice in a /v1/completions streaming response."""
+
+    index: int
+    text: str
+    logprobs: Optional[dict] = None
+    finish_reason: Optional[str] = None
+    matched_stop: Union[None, int, str] = None
+    token_ids: Union[List[int], msgspec.UnsetType] = msgspec.UNSET
+    prompt_token_ids: Union[List[int], msgspec.UnsetType] = msgspec.UNSET
+
+
+class CompletionStreamChunk(msgspec.Struct):
+    """A complete /v1/completions streaming chunk."""
+
+    id: str
+    object: str
+    created: int
+    model: str
+    choices: List[CompletionStreamChoice]
+    usage: Optional[dict] = None
+
+
+def build_completion_sse_content(
+    chunk_id: str,
+    created: int,
+    model: str,
+    index: int,
+    text: str,
+    finish_reason: Optional[str] = None,
+    matched_stop: Union[None, int, str] = None,
+    token_ids: Optional[List[int]] = None,
+    prompt_token_ids: Optional[List[int]] = None,
+    usage: Optional[dict] = None,
+) -> str:
+    """Build an SSE chunk string matching ``CompletionStreamResponse.model_dump_json()``."""
+    choice = CompletionStreamChoice(
+        index=index,
+        text=text,
+        finish_reason=finish_reason,
+        matched_stop=matched_stop,
+        token_ids=token_ids if token_ids is not None else msgspec.UNSET,
+        prompt_token_ids=(
+            prompt_token_ids if prompt_token_ids is not None else msgspec.UNSET
+        ),
+    )
+    chunk = CompletionStreamChunk(
+        id=chunk_id,
+        object="text_completion",
+        created=created,
+        model=model,
+        choices=[choice],
+        usage=usage,
+    )
+    return (_SSE_DATA_B + _stream_encoder.encode(chunk) + _SSE_NL_B).decode()
+
+
 def build_sse_content(
     chunk_id: str,
     created: int,

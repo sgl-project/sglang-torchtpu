@@ -3757,34 +3757,30 @@ class OpenAIServingChat(OpenAIServingBase):
 
         # Yield normal text
         if normal_text:
-            choice_data = ChatCompletionResponseStreamChoice(
-                index=index,
-                delta=DeltaMessage(content=normal_text),
-                internal_content=wire.internal_content(
-                    index, normal_text, kind="content"
-                ),
-                finish_reason=None,
-            )
-            chunk = ChatCompletionStreamResponse(
-                id=wire.response_id(content["meta_info"]["id"]),
-                created=created,
-                choices=[choice_data],
-                model=request.model,
-            )
-
-            # Add usage stats if continuous_usage_stats is enabled
+            usage_dict = None
             if continuous_usage_stats:
                 prompt_tokens = self._reported_prompt_tokens(content["meta_info"])
                 completion_tokens = content["meta_info"].get("completion_tokens", 0)
                 reasoning_tokens = content["meta_info"].get("reasoning_tokens", 0)
-                chunk.usage = UsageProcessor.calculate_token_usage(
+                usage_dict = UsageProcessor.calculate_token_usage(
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
                     reasoning_tokens=reasoning_tokens,
                     cached_tokens=self._continuous_usage_cached_details(content),
-                )
+                ).model_dump()
 
-            yield f"data: {chunk.model_dump_json(context=wire.serialization_context)}\n\n"
+            yield build_sse_content(
+                omit_null_reasoning=wire.omit_null_delta,
+                chunk_id=wire.response_id(content["meta_info"]["id"]),
+                created=created,
+                model=request.model,
+                index=index,
+                content=normal_text,
+                usage=usage_dict,
+                internal_content=wire.internal_content(
+                    index, normal_text, kind="content"
+                ),
+            )
 
         # Yield tool calls
         history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)

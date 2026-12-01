@@ -306,6 +306,15 @@ def _run_fast_encode_batch(encode_fast, tokenizer_input: List[str]) -> List[List
     return [enc.ids for enc in encode_fast(tokenizer_input, add_special_tokens=True)]
 
 
+def _run_fast_encode_batch_array(
+    encode_fast, tokenizer_input: List[str]
+) -> List[array]:
+    return [
+        array("q", enc.ids)
+        for enc in encode_fast(tokenizer_input, add_special_tokens=True)
+    ]
+
+
 _SHM_WRAP_POOL: Optional[ThreadPoolExecutor] = None
 
 
@@ -1247,10 +1256,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         return input_ids, token_type_ids
 
     async def _tokenize_texts(
-        self, texts: Union[str, List[str]], is_cross_encoder: bool = False
+        self,
+        texts: Union[str, List[str]],
+        is_cross_encoder: bool = False,
+        *,
+        return_array: bool = False,
     ) -> Union[
-        Tuple[List[int], Optional[List[int]]],
-        Tuple[List[List[int]], Optional[List[List[int]]]],
+        Tuple[Union[List[int], array], Optional[List[int]]],
+        Tuple[List[Union[List[int], array]], Optional[List[List[int]]]],
     ]:
         if (
             texts is None
@@ -1303,15 +1316,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 is not None
             ):
                 total_chars = sum(len(t) for t in tokenizer_input)
+                use_arr = return_array and not (
+                    self.model_config.is_embedding_gemma
+                    and self.tokenizer.eos_token_id is not None
+                )
+                encode_fn = (
+                    _run_fast_encode_batch_array if use_arr else _run_fast_encode_batch
+                )
                 if total_chars >= _TOKENIZE_OFFLOAD_MIN_CHARS:
                     input_ids = await asyncio.get_running_loop().run_in_executor(
                         _get_tokenize_pool(),
-                        _run_fast_encode_batch,
+                        encode_fn,
                         encode_fast,
                         tokenizer_input,
                     )
                 else:
-                    input_ids = _run_fast_encode_batch(encode_fast, tokenizer_input)
+                    input_ids = encode_fn(encode_fast, tokenizer_input)
                 token_type_ids = None
             else:
                 encoded = self.tokenizer(tokenizer_input, **tokenizer_kwargs)
@@ -1392,8 +1412,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # Use empty placeholder - multimodal processor will override
                 input_ids = []
             else:
+                use_array = (
+                    isinstance(obj, GenerateReqInput)
+                    and not contains_mm_input
+                    and not is_cross_encoder_request
+                    and not self.model_config.is_embedding_gemma
+                    and not (
+                        self.mm_processor is not None
+                        and "MossVLForConditionalGeneration"
+                        in getattr(
+                            getattr(self.model_config, "hf_config", None),
+                            "architectures",
+                            (),
+                        )
+                    )
+                )
                 input_ids, token_type_ids = await self._tokenize_texts(
-                    input_text, is_cross_encoder_request
+                    input_text, is_cross_encoder_request, return_array=use_array
                 )
 
         if contains_mm_input and get_disagg().language_model_only:
@@ -1897,7 +1932,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ) -> Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]:
         """Create a tokenized request object from common parameters."""
         input_ids_arr: Optional[array[int]] = (
-            array("q", input_ids) if input_ids is not None else None
+            input_ids
+            if isinstance(input_ids, array)
+            else (array("q", input_ids) if input_ids is not None else None)
         )
         # Parse sampling parameters
         # Note: if there are preferred sampling params, we use them if they are not
@@ -2072,8 +2109,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
 
         # Batch tokenize all texts using unified method
+        use_array = (
+            all(isinstance(req, GenerateReqInput) for req in requests)
+            and not is_cross_encoder_request
+            and not self.model_config.is_embedding_gemma
+        )
         input_ids_list, token_type_ids_list = await self._tokenize_texts(
-            texts, is_cross_encoder_request
+            texts, is_cross_encoder_request, return_array=use_array
         )
 
         # Process all requests

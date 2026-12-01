@@ -6106,5 +6106,128 @@ class TestTpu1P1DWave49HostOpt(CustomTestCase):
         self.assertEqual(fallback_ids, short_ids)
 
 
+class TestTpu1P1DWave50HostOpt(CustomTestCase):
+    def test_build_completion_sse_content_matches_pydantic_schema(self):
+        import json
+
+        from sglang.srt.entrypoints.openai.protocol import (
+            CompletionResponseStreamChoice,
+            CompletionStreamResponse,
+            UsageInfo,
+        )
+        from sglang.srt.entrypoints.openai.sse_utils import build_completion_sse_content
+
+        cases = [
+            dict(
+                finish_reason=None,
+                matched_stop=None,
+                token_ids=None,
+                prompt_token_ids=None,
+                usage=None,
+            ),
+            dict(
+                finish_reason="stop",
+                matched_stop=128009,
+                token_ids=[42, 43],
+                prompt_token_ids=[1, 2, 3],
+                usage=UsageInfo(prompt_tokens=3, completion_tokens=2, total_tokens=5),
+            ),
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                choice = CompletionResponseStreamChoice(
+                    index=0,
+                    text=" hello",
+                    logprobs=None,
+                    finish_reason=case["finish_reason"],
+                    matched_stop=case["matched_stop"],
+                    token_ids=case["token_ids"],
+                    prompt_token_ids=case["prompt_token_ids"],
+                )
+                ref = CompletionStreamResponse(
+                    id="cmpl-123",
+                    created=1700000000,
+                    model="Muse",
+                    choices=[choice],
+                    usage=case["usage"],
+                ).model_dump_json()
+                fast_sse = build_completion_sse_content(
+                    chunk_id="cmpl-123",
+                    created=1700000000,
+                    model="Muse",
+                    index=0,
+                    text=" hello",
+                    finish_reason=case["finish_reason"],
+                    matched_stop=case["matched_stop"],
+                    token_ids=case["token_ids"],
+                    prompt_token_ids=case["prompt_token_ids"],
+                    usage=case["usage"].model_dump() if case["usage"] is not None else None,
+                )
+                self.assertTrue(fast_sse.startswith("data: ") and fast_sse.endswith("\n\n"))
+                self.assertEqual(
+                    json.loads(fast_sse[len("data: ") :]),
+                    json.loads(ref),
+                )
+
+    def test_tokenizer_manager_return_array_zero_copy_off_loop(self):
+        import array
+        import asyncio
+        from tokenizers import Tokenizer
+        from tokenizers.models import BPE
+        from tokenizers.pre_tokenizers import ByteLevel
+        from tokenizers.trainers import BpeTrainer
+        from transformers import PreTrainedTokenizerFast
+        from sglang.srt.managers.io_struct import GenerateReqInput
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+        from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        tok = Tokenizer(BPE(unk_token="<unk>"))
+        tok.pre_tokenizer = ByteLevel(add_prefix_space=False)
+        tok.train_from_iterator(["The quick brown fox jumps over the lazy dog. " * 20], trainer=BpeTrainer(vocab_size=500, special_tokens=["<unk>"]))
+        fast = PreTrainedTokenizerFast(tokenizer_object=tok)
+
+        tm = TokenizerManager.__new__(TokenizerManager)
+        tm.tokenizer = fast
+        tm.async_dynamic_batch_tokenizer = None
+        tm.mm_processor = None
+        tm.model_config = SimpleNamespace(
+            is_embedding_gemma=False,
+            is_generation=True,
+            context_len=262144,
+            vocab_size=262144,
+            joint_head_config=None,
+            pointer_head=None,
+            is_matryoshka=False,
+        )
+        tm.num_reserved_tokens = 1
+        tm.max_req_input_len = 262144
+        tm.context_len = 262144
+        tm.allow_auto_truncate = False
+        tm.validate_total_tokens = True
+        tm.preferred_sampling_params = None
+        tm.sampling_params_class = SamplingParams
+        tm.enable_lora = False
+        tm.fake_bootstrap_room_counter = 1
+        tm.rid_to_state = {"arr-1": SimpleNamespace(time_stats=APIServerReqTimeStats(True))}
+
+        long_txt = "The quick brown fox jumps over the lazy dog. " * 500
+        with get_context().override_server_args():
+            ids_arr, _ = asyncio.run(tm._tokenize_texts(long_txt, return_array=True))
+            self.assertIsInstance(ids_arr, array.array)
+            self.assertEqual(ids_arr.typecode, "q")
+            self.assertEqual(list(ids_arr), fast(long_txt)["input_ids"])
+
+            gri = GenerateReqInput(
+                rid="arr-1",
+                text=long_txt,
+                sampling_params={"max_new_tokens": 1, "temperature": 0.0},
+            )
+            gri.normalize_batch_and_arguments()
+            tok_obj = tm._create_tokenized_object(gri, long_txt, ids_arr)
+            self.assertIs(tok_obj.input_ids, ids_arr)
+
+
 if __name__ == "__main__":
     unittest.main()

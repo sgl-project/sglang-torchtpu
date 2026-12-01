@@ -20,6 +20,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     convert_json_schema_to_str,
 )
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
+from sglang.srt.entrypoints.openai.sse_utils import build_completion_sse_content
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import (
     cached_tokens_details_from_dict,
@@ -371,36 +372,60 @@ class OpenAIServingCompletion(OpenAIServingBase):
                     yield f"data: {error}\n\n"
                     break
 
-                choice_data = CompletionResponseStreamChoice(
-                    index=index,
-                    text=delta,
-                    logprobs=logprobs,
-                    finish_reason=finish_reason_type,
-                    matched_stop=(
-                        finish_reason["matched"]
-                        if finish_reason and "matched" in finish_reason
+                matched_stop = (
+                    finish_reason["matched"]
+                    if finish_reason and "matched" in finish_reason
+                    else None
+                )
+                if logprobs is None:
+                    usage_dict = (
+                        UsageProcessor.calculate_token_usage(
+                            prompt_tokens=prompt_tokens.get(index, 0),
+                            completion_tokens=completion_tokens.get(index, 0),
+                            reasoning_tokens=reasoning_tokens.get(index, 0),
+                        ).model_dump()
+                        if continuous_usage_stats
                         else None
-                    ),
-                    token_ids=chunk_token_ids,
-                    prompt_token_ids=chunk_prompt_token_ids,
-                )
-                chunk = CompletionStreamResponse(
-                    id=content["meta_info"]["id"],
-                    created=created,
-                    object="text_completion",
-                    choices=[choice_data],
-                    model=request.model,
-                )
-
-                # Add usage stats if continuous_usage_stats is enabled
-                if continuous_usage_stats:
-                    chunk.usage = UsageProcessor.calculate_token_usage(
-                        prompt_tokens=prompt_tokens.get(index, 0),
-                        completion_tokens=completion_tokens.get(index, 0),
-                        reasoning_tokens=reasoning_tokens.get(index, 0),
+                    )
+                    yield build_completion_sse_content(
+                        chunk_id=content["meta_info"]["id"],
+                        created=created,
+                        model=request.model,
+                        index=index,
+                        text=delta,
+                        finish_reason=finish_reason_type,
+                        matched_stop=matched_stop,
+                        token_ids=chunk_token_ids,
+                        prompt_token_ids=chunk_prompt_token_ids,
+                        usage=usage_dict,
+                    )
+                else:
+                    choice_data = CompletionResponseStreamChoice(
+                        index=index,
+                        text=delta,
+                        logprobs=logprobs,
+                        finish_reason=finish_reason_type,
+                        matched_stop=matched_stop,
+                        token_ids=chunk_token_ids,
+                        prompt_token_ids=chunk_prompt_token_ids,
+                    )
+                    chunk = CompletionStreamResponse(
+                        id=content["meta_info"]["id"],
+                        created=created,
+                        object="text_completion",
+                        choices=[choice_data],
+                        model=request.model,
                     )
 
-                yield f"data: {chunk.model_dump_json()}\n\n"
+                    # Add usage stats if continuous_usage_stats is enabled
+                    if continuous_usage_stats:
+                        chunk.usage = UsageProcessor.calculate_token_usage(
+                            prompt_tokens=prompt_tokens.get(index, 0),
+                            completion_tokens=completion_tokens.get(index, 0),
+                            reasoning_tokens=reasoning_tokens.get(index, 0),
+                        )
+
+                    yield f"data: {chunk.model_dump_json()}\n\n"
                 stream_started = True
 
             if request.return_hidden_states and hidden_states:
