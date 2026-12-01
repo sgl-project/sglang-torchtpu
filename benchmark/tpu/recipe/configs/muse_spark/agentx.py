@@ -135,18 +135,6 @@ MK_PREFILL_ENV = {
     "SGLANG_TPU_RPA_TRANSPOSED": "1",
 }
 
-# --mk-prefill from conc 16 (4096/8192 graphs): fused-RS tile_m 320 for local-row calls, 16 rows
-# per DMA loop iteration, f32 pair combine. Prefill at R=8192 ctx 8192: 232.51 -> 229.71 ms;
-# GSM8K c22 0.970 / AL 3.2617 (0.966 / 3.2641 without).
-MK_PREFILL_LARGE_ENV = {
-    "SGLANG_TPU_FUSED_RS_LOCAL_ROWS_TILE_M": "320",
-    "SGLANG_TPU_FUSED_RS_VMEM_LIMIT_FRAC": "0.97",
-    "SGLANG_TPU_FUSED_RS_EXTRA_M_BUCKETS": "192",
-    "SGLANG_TPU_FUSED_RS_ROW_LOOP_UNROLL": "16",
-    "SGLANG_TPU_FUSED_RS_COMBINE_F32": "1",
-}
-
-
 # MOE_MODE=ep: the env PR #2231's _validate_ep_serving requires; KPERM and the e4m3 prefill
 # gathers are TP-layout knobs the EP programs refuse. EP keeps the profile's stacked expert
 # groups (SGLANG_TPU_MUSE_MK_EXPERT_GROUP=15).
@@ -426,10 +414,6 @@ def config_for(
                 max_prefill_tokens=8192,
                 tpu_compile_tokens=[4096, 8192],
             )
-            if moe_mode == "tp" and running <= 16:
-                # TP only (GSM8K c22); EP keeps its measured env. At 20 running (c32) it
-                # leaves 2.65 MB at extend-sampling warmup (RESOURCE_EXHAUSTED).
-                env.update(MK_PREFILL_LARGE_ENV)
     if mk_qblock:
         # Block-256 requantized fp4 experts (main #2131) and the key-column mask.
         env["SGLANG_TPU_MUSE_MK_QBLOCK"] = str(mk_qblock)
