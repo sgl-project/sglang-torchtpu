@@ -426,8 +426,9 @@ def config_for(
                 max_prefill_tokens=8192,
                 tpu_compile_tokens=[4096, 8192],
             )
-            if moe_mode == "tp":
-                # Gated on the TP program only (GSM8K c22); EP keeps its measured env.
+            if moe_mode == "tp" and running <= 16:
+                # TP only (GSM8K c22); EP keeps its measured env. At 20 running (c32) it
+                # leaves 2.65 MB at extend-sampling warmup (RESOURCE_EXHAUSTED).
                 env.update(MK_PREFILL_LARGE_ENV)
     if mk_qblock:
         # Block-256 requantized fp4 experts (main #2131) and the key-column mask.

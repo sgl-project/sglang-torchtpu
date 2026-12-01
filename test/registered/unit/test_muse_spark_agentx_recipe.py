@@ -127,6 +127,20 @@ class TestAgentxRecipes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 windowed_draft.windowed_config(config)
 
+    def test_large_prefill_env_up_to_16_running(self):
+        def cfg(conc):
+            return agentx.config_for(conc, draft_model_path="/d")
+
+        for conc in (16, 22):
+            env = cfg(conc)["runtime_env"]
+            for name, value in agentx.MK_PREFILL_LARGE_ENV.items():
+                self.assertEqual(env[name], value)
+        for conc in (26, 32):
+            c = cfg(conc)
+            for name, value in agentx.MK_PREFILL_LARGE_ENV.items():
+                self.assertNotEqual(c["runtime_env"].get(name), value)
+            self.assertEqual(c["server_args"]["mem_fraction_static"], 0.95)
+
     def test_summary_definitions(self):
         def record(start_s, e2e_s, ttft_s, prompt, completion, **extra):
             itl = (e2e_s - ttft_s) / (completion - 1)
