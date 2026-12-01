@@ -939,6 +939,13 @@ class TestExperimentalEagle3(CustomTestCase):
             self.assertIs(ver.hidden_states, normed)
         self.assertEqual(compiles[1], 1)
         self.assertLessEqual(compiles[0], 1)
+        # Outer torch.compile frames must keep the TARGET_VERIFY skip (updated=()).
+        compiled_verify = torch.compile(
+            lambda x, h, b: proc(x, h, head, b), backend="eager", fullgraph=False
+        )
+        ver = compiled_verify(ids, normed, verify_b)
+        self.assertIsNone(ver.next_token_logits)
+        self.assertIs(ver.hidden_states, normed)
 
     def test_pd_prefill_ships_the_carried_hidden(self):
         """A PD prefill hands core one seed row per request: the carried hidden and DSA

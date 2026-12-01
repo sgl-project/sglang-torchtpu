@@ -562,7 +562,8 @@ def _skip_target_verify_logits(
       and delegating all other modes to logits_forward.
     """
 
-    @functools.wraps(logits_forward)
+    # Skip __dict__ (_torchdynamo_orig_callable) so compiled callers keep the skip.
+    @functools.wraps(logits_forward, updated=())
     def forward(
         input_ids: torch.Tensor,
         hidden_states: torch.Tensor,
