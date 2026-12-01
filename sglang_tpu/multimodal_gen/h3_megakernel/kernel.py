@@ -66,9 +66,9 @@ from sglang_tpu.multimodal_gen.h3_megakernel import tiling as tl
 _F32 = jnp.float32
 _BF16 = jnp.bfloat16
 TABLE_LANES = ref.TABLE_LANES
-# Barrier namespace (main's diffusion_ring_attention also uses 8; the hook
-# refuses ring degree > 1, so the two never run in one server).
-_COLLECTIVE_ID = 8
+# Barrier namespace, distinct from every other sglang_tpu Pallas collective's
+# (diffusion_ring_attention takes 8).
+_COLLECTIVE_ID = 13
 _MASK_VALUE = -0.7 * float(np.finfo(np.dtype("float32")).max)
 # A layer whose q and k norms bound every score, in log2 units, by at most
 # ``_FIXED_BOUND`` takes ``exp2(s - _FIXED_M)`` without a running max: every
@@ -79,7 +79,7 @@ _FIXED_BOUND, _FIXED_M = bounds.FIXED_BOUND, 17.0
 # 2^-8) three times, the normed product, RoPE's bf16 tables and the output,
 # which grows |q| |k| by at most (1 + 2^-8)^6 < 1.024.
 _BOUND_SLACK = bounds.BOUND_SLACK
-# sum_bounds: a fixed-max softmax is the softmax up to rounding when each real
+# sum_bounds: a fixed-max softmax is the softmax up to rounding when each
 # row's sum of weights exp2(s - _FIXED_M) lies in [2^_SUM_LO, 2^_SUM_HI]. No
 # weight then exceeds 2^_SUM_HI (each is at most its row's sum), so with
 # values under 2^20 (as the norm-proven layers assume) neither the sum nor any
@@ -1612,21 +1612,30 @@ def _kernel(
                     pl.when(~proven)(functools.partial(record_sums, item_of(at)))
 
             def record_sums(item):
-                """sum_bounds: the largest and the largest reciprocal of item's
-                real rows' fixed-max sums (``l``; online ``l * 2^(m - _FIXED_M)``,
-                the sum a fixed max would take) into ``peaks`` [0] and [1], row 0,
-                at its head's lane: maxed over the head's items (zeroed each
-                layer). A sum that is not finite reads +inf (its reciprocal 0),
-                a zero sum's reciprocal +inf."""
+                """sum_bounds: the largest and the largest reciprocal of the
+                fixed-max sums (``l``; online ``l * 2^(m - _FIXED_M)``, the sum a
+                fixed max would take) of item's rows into ``peaks`` [0] and [1],
+                row 0, at its head's lane: maxed over the head's items (zeroed
+                each layer). Padding rows count too: the next layer's cut key
+                tile reads their keys and values at weight 0, where a NaN or inf
+                would still reach the real rows. Only the tail tile's rows past
+                ``tail_rows`` are left out: no update writes them (zero_runs'
+                finite 0 / 1), so they hold zeros. A sum that is not finite reads
+                +inf (its reciprocal 0), a zero sum's reciprocal +inf."""
                 head = head_order[item // q_tiles]
-                lanes = lax.broadcasted_iota(jnp.int32, (1, block_q), 1)
-                real = lanes + q_tile_of(item) * block_q < used
                 sums = sums_copy[0:1, :]
                 if not fixed:
                     sums = sums * jnp.exp2(sums_copy[1:2, :] - _FIXED_M)
                 sums = jnp.where(jnp.abs(sums) < jnp.inf, sums, jnp.inf)
-                top = jnp.max(jnp.where(real, sums, 0.0), axis=1, keepdims=True)
-                inv = jnp.max(jnp.where(real, 1.0 / sums, 0.0), axis=1, keepdims=True)
+                recips = 1.0 / sums
+                if tail_rows:
+                    lanes = lax.broadcasted_iota(jnp.int32, (1, block_q), 1)
+                    tail = q_tile_of(item) == (used - 1) // block_q
+                    written = (lanes < tail_rows) | ~tail
+                    sums = jnp.where(written, sums, 0.0)
+                    recips = jnp.where(written, recips, 0.0)
+                top = jnp.max(sums, axis=1, keepdims=True)
+                inv = jnp.max(recips, axis=1, keepdims=True)
                 lane = lax.broadcasted_iota(jnp.int32, (1, TABLE_LANES), 1)
                 hit = lane == computed_head(head)
                 for k, value in ((0, top), (1, inv)):
