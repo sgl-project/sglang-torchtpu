@@ -85,6 +85,7 @@ class SparseDecodeConfig:
     nc1024_small_m: bool | None = None  # None = auto (True standalone/L61-no-B2; False in B1+MoE+B2(+RPA))
     k512_chain: bool = False  # opt-in: chain K256 MXU FP32 dots across scale_block=512 before 1x VPU scale
     unroll_strips: bool = False  # opt-in: Python-unroll n_strips <= 4 to avoid Ghostfish sbr MXU drains
+    strip_unroll_2x: bool = False  # 2x-unroll inside lax.fori_loop for n_strips >= 4 (low IMEM)
     route_rb16_mode: int = 0  # 0 = cand_w8_zi rb=64 routing; 1 = 2-pass rb=16; 2 = 2-pass rb=16 unrolled
     route_fast: bool = False  # opt-in: [256, 128] vertical lane-parallel VPU routing (0 cross-lane butterflies!)
     fast_plan: int = 0  # 0 = stock; 1 = branchless 0-scf.if planner; 2 = 1 + unrolled k_rep<=64
@@ -121,9 +122,14 @@ def _env_bool_fallback(name: str, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
-def _read_sparse_w9_sub_knobs() -> tuple[bool, bool, bool, int, bool, int]:
+def _read_sparse_w9_sub_knobs() -> tuple[bool, bool, bool, int, bool, int, dict[str, bool]]:
     import os
 
+    explicit = {
+        "nc_split512": os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_NC_SPLIT512") is not None,
+        "route_fast": os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST") is not None,
+        "fast_plan": os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_PLAN") is not None,
+    }
     nc_split = _env_bool_fallback("SGLANG_TPU_MUSE_KERNEL_DECODE_NC_SPLIT512", False)
     k512_ch = _env_bool_fallback("SGLANG_TPU_MUSE_KERNEL_DECODE_K512_CHAIN", False)
     unroll_st = _env_bool_fallback("SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS", False)
@@ -151,7 +157,7 @@ def _read_sparse_w9_sub_knobs() -> tuple[bool, bool, bool, int, bool, int]:
     try:
         from sglang_tpu.envs import envs
 
-        if os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_NC_SPLIT512") is None:
+        if not explicit["nc_split512"]:
             e_nc = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_DECODE_NC_SPLIT512", None)
             if e_nc is not None:
                 nc_split = bool(e_nc.get())
@@ -163,30 +169,30 @@ def _read_sparse_w9_sub_knobs() -> tuple[bool, bool, bool, int, bool, int]:
             e_us = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS", None)
             if e_us is not None:
                 unroll_st = bool(e_us.get())
-        if os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST") is None:
+        if not explicit["route_fast"]:
             e_rf = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST", None)
             if e_rf is not None:
                 route_fast = bool(e_rf.get())
-        if os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_PLAN") is None:
+        if not explicit["fast_plan"]:
             e_fp = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_PLAN", None)
             if e_fp is not None:
                 fast_plan = int(e_fp.get())
     except Exception:
         pass
-    return nc_split, k512_ch, unroll_st, rb16, route_fast, int(fast_plan)
+    return nc_split, k512_ch, unroll_st, rb16, route_fast, int(fast_plan), explicit
 
 
-def _read_fast_gs_knob() -> bool:
+def _read_fast_gs_knob(default: bool = False) -> bool:
     import os
 
-    val = _env_bool_fallback("SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS", False)
+    val = _env_bool_fallback("SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS", default)
     if os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS") is None:
         try:
             from sglang_tpu.envs import envs
 
             ev = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS", None)
-            if ev is not None:
-                val = bool(ev.get())
+            if ev is not None and bool(ev.get()):
+                val = True
         except Exception:
             pass
     return val
@@ -401,24 +407,25 @@ def default_sparse_decode_config(
         route_rb16_mode,
         route_fast,
         fast_plan,
+        explicit_w9,
     ) = _read_sparse_w9_sub_knobs()
     if fast_b64 == 4:
-        import os
-
-        if os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_NC_SPLIT512") is None:
+        if not explicit_w9["nc_split512"]:
             nc_split512 = True
-        if os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST") is None:
+        if not explicit_w9["route_fast"]:
             route_fast = True
-        if (
-            os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_PLAN") is None
-            and fast_plan == 0
-        ):
+        if (not explicit_w9["fast_plan"]) and fast_plan == 0:
             fast_plan = 2
+    elif scale_block >= 256 and fast_b64 == 0:
+        if (not explicit_w9["fast_plan"]) and fast_plan == 0:
+            fast_plan = 2 if batch_size in (32, 64) else 1
+        if (not explicit_w9["route_fast"]) and not route_fast:
+            route_fast = (batch_size >= 32) or (ep == 16)
     spec_prime_fast, spec_home_slot = _read_spec_prime_fast_knobs()
-    if route_fast and not spec_prime_fast:
+    if route_fast and (batch_size >= 32) and not spec_prime_fast:
         # Silicon-proven (#2647 / #2767): vertical ROUTE_FAST (~3.5 us) finishes before
         # speculative slot-0 16 MiB DMA (~4.3 us), causing _drain_spec_miss stalls (+4.55 us).
-        # Keep spec_eff=0 unless explicitly opted into SPEC_PRIME_FAST=1 (#3035).
+        # Keep spec_eff=0 at B>=32 unless explicitly opted into SPEC_PRIME_FAST=1 (#3035).
         spec_eff = 0
     spec_home_slots = (
         (spec_home_slot,) * ep
@@ -440,7 +447,9 @@ def default_sparse_decode_config(
         raw_rc, raw_tr, batch_size, e_per_owner=_E_TOTAL // ep
     )
     tw_eff = raw_tw if (rc_eff > 0 and tr_eff > 0) else 0.0
-    fast_gs = _read_fast_gs_knob()
+    fast_gs = _read_fast_gs_knob(
+        default=(scale_block >= 256 and batch_size >= 32 and fast_b64 != 4)
+    )
     use_verify_lhs_fp8, use_verify_tm128 = _read_verify_w4a8_knobs()
     lhs_fp8_min_b = _read_lhs_fp8_min_batch()
     w4a8_eligible = (
@@ -557,13 +566,21 @@ def default_sparse_decode_config(
     use_v_tm128 = use_verify_tm128 and batch_size >= 256
     b128_w4a8 = w4a8_eligible and (batch_size == 128)
     if b128_w4a8 and eff_strip != "adaptive":
-        import os
-
         # Shrink tile_m to 32 (fits <63.94 MiB VMEM on Step-B superkernel) and prefer
         # wide N-strips unless NC_SPLIT512 is explicitly overridden by env.
         # Under "adaptive", keep nc_split512=True so m=16 (nc=1024) stays 512-col spill-free (-6.4 us/L K2).
-        if os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_NC_SPLIT512") is None:
+        if not explicit_w9["nc_split512"]:
             route_kw["nc_split512"] = False
+    use_strip_u2 = False
+    nc1024_small_m_def: bool | None = None
+    if (fast_b64 == 0) and (not w4a8_eligible) and (not use_v_tm128):
+        if not strip_mode_ov:
+            eff_strip = "adaptive"
+        if not explicit_w9["nc_split512"]:
+            route_kw["nc_split512"] = True
+        use_strip_u2 = True
+        if ep == 8 and batch_size >= 256:
+            nc1024_small_m_def = True
     tile_m_large = 128 if use_v_tm128 else (32 if b128_w4a8 else 64)
     m_bkts_large = (
         (16, 32, 64, 128)
@@ -586,6 +603,8 @@ def default_sparse_decode_config(
         k16_blockdiag_rows=(),
         k256_strip_mode=eff_strip,
         k256_dual_mode="hybrid",
+        nc1024_small_m=nc1024_small_m_def,
+        strip_unroll_2x=use_strip_u2,
         lhs_fp8=w4a8_eligible,
         lhs_fp8_min_m=lhs_fp8_min_m_eff,
         rs_wire_bf16=True,
@@ -2352,6 +2371,14 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             for jj in range(n_strips):
                 carry = step_fn(jj, carry)
             return carry
+        if cfg.strip_unroll_2x and n_strips >= 4 and (n_strips % 2 == 0):
+
+            def _pair_step(qi, carry):
+                j0 = pl.multiple_of(qi * 2, 2)
+                carry = step_fn(j0, carry)
+                return step_fn(j0 + 1, carry)
+
+            return lax.fori_loop(0, n_strips // 2, _pair_step, init_carry)
         return lax.fori_loop(0, n_strips, step_fn, init_carry)
 
     start_s3_part = plan_res.dma_ops.start_s3_part
@@ -5561,7 +5588,7 @@ def default_fp8_sparse_decode_config(
         pair_rs_ov,
         _,
     ) = _read_sparse_env_overrides()
-    _, _, _, route_rb16_mode, route_fast, fast_plan = _read_sparse_w9_sub_knobs()
+    _, _, _, route_rb16_mode, route_fast, fast_plan, _ = _read_sparse_w9_sub_knobs()
     spec_prime_fast, spec_home_slot = _read_spec_prime_fast_knobs()
     if route_fast and not spec_prime_fast:
         spec_parts = 0
