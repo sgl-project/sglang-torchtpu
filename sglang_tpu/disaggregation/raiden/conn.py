@@ -963,10 +963,11 @@ class RaidenKVManager(
 
     @contextlib.contextmanager
     def batched_poll(self):
-        """Drain engines once across a batch of RaidenKVReceiver.poll() calls."""
-        self._drain_engine()
+        """Drain engines once across a batch (possibly nested) of poll() calls."""
         prev = getattr(self, "_in_batched_poll", False)
-        self._in_batched_poll = True
+        if not prev:
+            self._drain_engine()
+            self._in_batched_poll = True
         try:
             yield
         finally:

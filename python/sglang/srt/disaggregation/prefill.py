@@ -54,6 +54,7 @@ from sglang.srt.disaggregation.utils import (
     TransferBackend,
     _get_disagg_poll_shm_exchange,
     _shm_all_reduce_uint8_min_list,
+    batched_raiden_poll,
     build_kv_layer_ids,
     build_staging_slot_metadata,
     get_dsa_tail_state_indices,
@@ -840,12 +841,17 @@ class SchedulerDisaggregationPrefillMixin:
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
-            self.disagg_prefill_bootstrap_queue.move_bootstrapped(self.waiting_queue)
+            with batched_raiden_poll(
+                getattr(self.disagg_prefill_bootstrap_queue, "kv_manager", None)
+            ):
+                self.disagg_prefill_bootstrap_queue.move_bootstrapped(
+                    self.waiting_queue
+                )
 
-            # Get the next batch to run
-            plan = self.get_next_disagg_prefill_batch_to_run(
-                running_batch=self.running_batch, last_batch=self.last_batch
-            )
+                # Get the next batch to run
+                plan = self.get_next_disagg_prefill_batch_to_run(
+                    running_batch=self.running_batch, last_batch=self.last_batch
+                )
             self.running_batch = plan.running_batch
             batch = plan.batch_to_run
             batch = self.ngram_embedding_manager.prepare_for_forward(
@@ -1039,21 +1045,7 @@ class SchedulerDisaggregationPrefillMixin:
                 or bool(received_inputs)
                 or (wait_poll_iter & bootstrap_mask) == 1
             )
-            bootstrapped_reqs = (
-                self.disagg_prefill_bootstrap_queue.move_bootstrapped(
-                    self.waiting_queue
-                )
-                if should_poll_bootstrap
-                else []
-            )
-            # Resume batch creation on completion, new/ready requests, or an idle step.
-            if not waiting_for_batch_result or received_inputs or bootstrapped_reqs:
-                skip_batch_creation = False
-
-            # Keep at most two batches in flight. On shutdown, launch nothing new
-            # except the one selection whose MLP-sync gather carries this rank's
-            # ShutdownReq to the other attention-DP ranks.
-            if (
+            can_attempt_batch = (
                 should_ingest_requests
                 and len(self.result_queue) < 2
                 and (
@@ -1061,15 +1053,42 @@ class SchedulerDisaggregationPrefillMixin:
                     or self.dp_attn_adapter.shutdown_vote_pending()
                 )
                 and self.pause_state.may_launch()
-                and not skip_batch_creation
-            ):
-                # Get the next batch to run
-                plan = self.get_next_disagg_prefill_batch_to_run(
-                    running_batch=self.running_batch,
-                    last_batch=self.last_batch,
-                    # Storage retry deadlines count scheduling steps, not copy polls.
-                    should_retry_storage_prefetch=not waiting_for_batch_result,
+            )
+            kv_mgr = (
+                getattr(self.disagg_prefill_bootstrap_queue, "kv_manager", None)
+                if should_poll_bootstrap
+                else None
+            )
+            with batched_raiden_poll(kv_mgr):
+                bootstrapped_reqs = (
+                    self.disagg_prefill_bootstrap_queue.move_bootstrapped(
+                        self.waiting_queue
+                    )
+                    if should_poll_bootstrap
+                    else []
                 )
+                # Resume batch creation on completion, new/ready requests, or an idle step.
+                if (
+                    not waiting_for_batch_result
+                    or received_inputs
+                    or bootstrapped_reqs
+                ):
+                    skip_batch_creation = False
+
+                # Keep at most two batches in flight. On shutdown, launch nothing new
+                # except the one selection whose MLP-sync gather carries this rank's
+                # ShutdownReq to the other attention-DP ranks.
+                if can_attempt_batch and not skip_batch_creation:
+                    # Get the next batch to run
+                    plan = self.get_next_disagg_prefill_batch_to_run(
+                        running_batch=self.running_batch,
+                        last_batch=self.last_batch,
+                        # Storage retry deadlines count scheduling steps, not copy polls.
+                        should_retry_storage_prefetch=not waiting_for_batch_result,
+                    )
+                else:
+                    plan = None
+            if plan is not None:
                 self.running_batch = plan.running_batch
                 batch = plan.batch_to_run
                 batch = self.ngram_embedding_manager.prepare_for_forward(

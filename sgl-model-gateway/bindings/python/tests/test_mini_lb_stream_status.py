@@ -578,3 +578,156 @@ def test_orjson_route_parses_http_requests_and_caches_ipv6_host(monkeypatch):
         assert r1.status_code == 200
         assert captured[-1][0] == "v1/chat/completions"
         assert captured[-1][3]["bootstrap_host"] == "[2002:a05::1]"
+
+
+@pytest.mark.unit
+def test_msgspec_raw_passthrough_preserves_fields_and_skips_int_list_orjson_loads(monkeypatch):
+    """HTTP routes forward 270k-style input_ids via msgspec.Raw without boxing ints in Python."""
+    from fastapi.testclient import TestClient
+
+    fake_lb = _lb("http://127.0.0.1:30001", "http://127.0.0.1:30002")
+    monkeypatch.setattr(mini_lb, "lb", fake_lb)
+
+    forwarded_bodies = []
+
+    orig_orjson_loads = mini_lb.orjson.loads
+    loaded_sizes = []
+
+    async def fake_generate(self, modified_request, prefill, decode, endpoint):
+        body_bytes = mini_lb._encode_json_body(modified_request)
+        forwarded_bodies.append((endpoint, modified_request, orig_orjson_loads(body_bytes)))
+        return mini_lb.ORJSONResponse({"ok": True})
+
+    async def fake_stream(self, modified_request, prefill, decode, endpoint):
+        body_bytes = mini_lb._encode_json_body(modified_request)
+        forwarded_bodies.append((endpoint, modified_request, orig_orjson_loads(body_bytes)))
+        return mini_lb.ORJSONResponse({"stream": True})
+
+    monkeypatch.setattr(MiniLoadBalancer, "generate", fake_generate)
+    monkeypatch.setattr(MiniLoadBalancer, "generate_stream", fake_stream)
+
+    def spy_loads(data):
+        loaded_sizes.append(len(data))
+        return orig_orjson_loads(data)
+
+    monkeypatch.setattr(mini_lb.orjson, "loads", spy_loads)
+
+    big_ids = list(range(2048))
+    with TestClient(mini_lb.app) as client:
+        r1 = client.post(
+            "/generate",
+            json={
+                "input_ids": big_ids,
+                "sampling_params": {"max_new_tokens": 1},
+                "stream": True,
+                "extra_custom": {"k": "v"},
+            },
+        )
+        assert r1.status_code == 200
+        # orjson.loads must never touch the 2048-element input_ids array!
+        assert all(sz < 64 for sz in loaded_sizes), loaded_sizes
+        ep, meta, body_json = forwarded_bodies[-1]
+        assert ep == "generate"
+        assert body_json["input_ids"] == big_ids
+        assert body_json["extra_custom"] == {"k": "v"}
+        assert isinstance(body_json["bootstrap_room"], int)
+        assert meta["bootstrap_host"] == "127.0.0.1"
+        assert meta["bootstrap_port"] == 8998
+
+        # Batched input_ids [[...], [...]] assigns per-item bootstrap lists.
+        r2 = client.post("/generate", json={"input_ids": [[1, 2], [3, 4]], "stream": False})
+        assert r2.status_code == 200
+        _, _, b2 = forwarded_bodies[-1]
+        assert len(b2["bootstrap_room"]) == 2
+
+        # Invalid JSON returns HTTP 422 cleanly.
+        r3 = client.post("/v1/completions", content=b"{bad", headers={"Content-Type": "application/json"})
+        assert r3.status_code == 422
+
+
+@pytest.mark.unit
+def test_large_body_bypasses_keepalive_while_small_body_keeps_pool():
+    """<64KB decode/short payloads reuse the 4s keepalive pool; >=64KB close so uvicorn balances."""
+
+    async def run():
+        seen = []
+
+        async def handler(request):
+            body = await request.read()
+            conn = request.headers.get("Connection", "")
+            seen.append((len(body), conn.lower()))
+            if b'"stream":true' in body or b'"stream": true' in body:
+                return web.Response(
+                    body=b'data: {"text":"ok"}\n\ndata: [DONE]\n\n',
+                    content_type="text/event-stream",
+                )
+            return web.json_response({"text": "ok"})
+
+        async with _engine(handler) as prefill, _engine(handler) as decode:
+            balancer = _lb(prefill, decode)
+            await balancer.open_http_session()
+            try:
+                connector = balancer._shared_session.connector
+                assert connector._keepalive_timeout == mini_lb._KEEPALIVE_TIMEOUT_SECS
+                assert connector._keepalive_timeout == 4.0
+
+                # 1) Small non-stream & stream (<64KB) -> keep-alive reused (no Connection: close).
+                r_small = await balancer.generate(
+                    {"text": "short", "bootstrap_room": 1}, prefill, decode, "generate"
+                )
+                assert r_small.status_code == 200
+                if mini_lb._background_tasks:
+                    await asyncio.gather(*list(mini_lb._background_tasks))
+                assert sum(len(v) for v in connector._conns.values()) > 0
+
+                r_small_s = await balancer.generate_stream(
+                    {"text": "short", "stream": True, "bootstrap_room": 2},
+                    prefill,
+                    decode,
+                    "generate",
+                )
+                assert r_small_s.status_code == 200
+                _ = [c async for c in r_small_s.body_iterator]
+                if mini_lb._background_tasks:
+                    await asyncio.gather(*list(mini_lb._background_tasks))
+                assert sum(len(v) for v in connector._conns.values()) > 0
+
+                small_seen = seen[:]
+                assert len(small_seen) == 4
+                assert all(sz < mini_lb._KEEPALIVE_MAX_BODY_BYTES for sz, _ in small_seen)
+                assert all(conn != "close" for _, conn in small_seen)
+
+                # Clear idle pool so we verify >=64KB neither adds nor returns sockets.
+                await balancer.close_http_session()
+                await balancer.open_http_session()
+                connector = balancer._shared_session.connector
+
+                big_text = "x" * mini_lb._KEEPALIVE_MAX_BODY_BYTES
+                r_big = await balancer.generate(
+                    {"text": big_text, "bootstrap_room": 3}, prefill, decode, "generate"
+                )
+                assert r_big.status_code == 200
+                if mini_lb._background_tasks:
+                    await asyncio.gather(*list(mini_lb._background_tasks))
+                assert sum(len(v) for v in connector._conns.values()) == 0
+
+                r_big_s = await balancer.generate_stream(
+                    {"text": big_text, "stream": True, "bootstrap_room": 4},
+                    prefill,
+                    decode,
+                    "generate",
+                )
+                assert r_big_s.status_code == 200
+                _ = [c async for c in r_big_s.body_iterator]
+                if mini_lb._background_tasks:
+                    await asyncio.gather(*list(mini_lb._background_tasks))
+                assert sum(len(v) for v in connector._conns.values()) == 0
+
+                big_seen = seen[4:]
+                assert len(big_seen) == 4
+                assert all(sz >= mini_lb._KEEPALIVE_MAX_BODY_BYTES for sz, _ in big_seen)
+                assert all(conn == "close" for _, conn in big_seen)
+            finally:
+                await balancer.close_http_session()
+
+    asyncio.run(run())

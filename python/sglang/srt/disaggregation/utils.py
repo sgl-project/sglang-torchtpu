@@ -297,16 +297,22 @@ class NetworkTransferWaiter:
 #########################
 
 
+def batched_raiden_poll(kv_mgr):
+    """Enter kv_mgr.batched_poll() when available, otherwise nullcontext."""
+    if kv_mgr is not None and callable(getattr(type(kv_mgr), "batched_poll", None)):
+        ctx = kv_mgr.batched_poll()
+        if hasattr(ctx, "__enter__") and hasattr(ctx, "__exit__"):
+            return ctx
+    return nullcontext()
+
+
 def _poll_with_failure_injection(pollers) -> List[int]:
     mgr = getattr(pollers[0], "kv_mgr", None) if pollers else None
-    has_batched_poll = (
-        mgr is not None
-        and callable(getattr(type(mgr), "batched_poll", None))
-        and all(getattr(p, "kv_mgr", None) is mgr for p in pollers)
+    ctx = (
+        batched_raiden_poll(mgr)
+        if mgr is not None and all(getattr(p, "kv_mgr", None) is mgr for p in pollers)
+        else nullcontext()
     )
-    ctx = mgr.batched_poll() if has_batched_poll else nullcontext()
-    if not (hasattr(ctx, "__enter__") and hasattr(ctx, "__exit__")):
-        ctx = nullcontext()
     with ctx:
         if (failure_prob := envs.SGLANG_TEST_DISAGG_FAILURE_PROB.get()) > 0:
             return [

@@ -74,6 +74,7 @@ from sglang.srt.disaggregation.utils import (
     TransferBackend,
     _is_fake_transfer,
     all_reduce_flags,
+    batched_raiden_poll,
     build_kv_layer_ids,
     build_staging_slot_metadata,
     end_network_transfer,
@@ -5082,15 +5083,37 @@ class SchedulerDisaggregationDecodeMixin:
                 # _in_flight before any transfer-failure release or prealloc eviction
                 # runs in the overlap shadow. Running transfer completion first
                 # frees metadata slots for prealloc on the same step.
-                if transfer_deferred and self.kv_free_fence is not None:
-                    self._move_transferred_requests()
-                if prealloc_deferred and self.kv_free_fence is not None:
-                    self._preallocate_new_requests()
+                if (transfer_deferred or prealloc_deferred) and self.kv_free_fence is not None:
+                    kv_mgr = (
+                        getattr(
+                            getattr(self, "disagg_decode_prealloc_queue", None),
+                            "kv_manager",
+                            None,
+                        )
+                        if transfer_deferred and prealloc_deferred
+                        else None
+                    )
+                    with batched_raiden_poll(kv_mgr):
+                        if transfer_deferred:
+                            self._move_transferred_requests()
+                        if prealloc_deferred:
+                            self._preallocate_new_requests()
             else:
-                if transfer_deferred:
-                    self._move_transferred_requests()
-                if prealloc_deferred:
-                    self._preallocate_new_requests()
+                if transfer_deferred or prealloc_deferred:
+                    kv_mgr = (
+                        getattr(
+                            getattr(self, "disagg_decode_prealloc_queue", None),
+                            "kv_manager",
+                            None,
+                        )
+                        if transfer_deferred and prealloc_deferred
+                        else None
+                    )
+                    with batched_raiden_poll(kv_mgr):
+                        if transfer_deferred:
+                            self._move_transferred_requests()
+                        if prealloc_deferred:
+                            self._preallocate_new_requests()
                 batch_result = None
                 self._sched_idled = True
 
@@ -5612,39 +5635,62 @@ class SchedulerDisaggregationDecodeMixin:
         ):
             poll_now = True
         if poll_now:
-            if (
-                admit_new_reqs
-                and get_disagg().disaggregation_decode_host_receive_threshold == 1
-            ):
-                if defer_prealloc:
-                    if self.disagg_decode_prealloc_queue.queue:
-                        prealloc_deferred = True
-                else:
-                    self._preallocate_new_requests()
-            if (
-                defer_prealloc
-                and self.disagg_decode_transfer_queue.queue
-                and (
-                    self._should_defer_decode_transfer()
-                    if hasattr(self, "_should_defer_decode_transfer")
-                    else SchedulerDisaggregationDecodeMixin._should_defer_decode_transfer(
-                        self
+            prealloc_mgr = (
+                getattr(
+                    getattr(self, "disagg_decode_prealloc_queue", None),
+                    "kv_manager",
+                    None,
+                )
+                if (
+                    admit_new_reqs
+                    and not defer_prealloc
+                    and (
+                        getattr(self, "disagg_decode_prealloc_queue", None)
+                        and getattr(self.disagg_decode_prealloc_queue, "queue", ())
+                    )
+                    and (
+                        getattr(self, "disagg_decode_transfer_queue", None)
+                        and getattr(self.disagg_decode_transfer_queue, "queue", ())
                     )
                 )
-            ):
-                self._transfer_deferred = True
-            else:
-                # The requests whose KV has arrived (fallback supports unbound
-                # mixin calls on SimpleNamespace test stubs).
-                move_fn = getattr(self, "_move_transferred_requests", None)
-                if move_fn is not None:
-                    move_fn()
+                else None
+            )
+            with batched_raiden_poll(prealloc_mgr):
+                if (
+                    admit_new_reqs
+                    and get_disagg().disaggregation_decode_host_receive_threshold == 1
+                ):
+                    if defer_prealloc:
+                        if self.disagg_decode_prealloc_queue.queue:
+                            prealloc_deferred = True
+                    else:
+                        self._preallocate_new_requests()
+                if (
+                    defer_prealloc
+                    and self.disagg_decode_transfer_queue.queue
+                    and (
+                        self._should_defer_decode_transfer()
+                        if hasattr(self, "_should_defer_decode_transfer")
+                        else SchedulerDisaggregationDecodeMixin._should_defer_decode_transfer(
+                            self
+                        )
+                    )
+                ):
+                    self._transfer_deferred = True
                 else:
-                    SchedulerDisaggregationDecodeMixin._move_transferred_requests(self)
-            if (
-                admit_new_reqs
-                and get_disagg().disaggregation_decode_host_receive_threshold < 1
-            ):
-                # Give completed host transfers device space before new arrivals.
-                self._preallocate_new_requests()
+                    # The requests whose KV has arrived (fallback supports unbound
+                    # mixin calls on SimpleNamespace test stubs).
+                    move_fn = getattr(self, "_move_transferred_requests", None)
+                    if move_fn is not None:
+                        move_fn()
+                    else:
+                        SchedulerDisaggregationDecodeMixin._move_transferred_requests(
+                            self
+                        )
+                if (
+                    admit_new_reqs
+                    and get_disagg().disaggregation_decode_host_receive_threshold < 1
+                ):
+                    # Give completed host transfers device space before new arrivals.
+                    self._preallocate_new_requests()
         return prealloc_deferred
