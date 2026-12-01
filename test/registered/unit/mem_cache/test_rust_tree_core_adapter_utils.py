@@ -1,5 +1,6 @@
 """Unit tests for the device selection shared by native tree adapters."""
 
+import sys
 from types import SimpleNamespace
 from unittest import mock
 
@@ -43,3 +44,7 @@ def test_bare_device_of_another_accelerator_is_rejected():
     with mock.patch.object(torch.accelerator, "current_accelerator", return_value=None):
         with pytest.raises(ValueError, match="must name its device index"):
             tree_device(_params(allocator_device="xpu"))
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
