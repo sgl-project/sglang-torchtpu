@@ -251,10 +251,10 @@ class NodeFanoutBroadcaster:
                 self._stream_pool.submit(workers.run, run, j)
             if streams:
                 run(0)
+            workers.join(max(len(streams) - 1, 0))
         except BaseException:
             workers.cancel()
             raise
-        workers.join(max(len(streams) - 1, 0))
 
 
 class _StreamWorkers:
@@ -290,6 +290,10 @@ class _StreamWorkers:
     def cancel(self) -> None:
         with self._changed:
             self._cancelled = True
+        self._wait_for_running()
+
+    def _wait_for_running(self) -> None:
+        with self._changed:
             self._changed.wait_for(lambda: self._finished == self._started)
 
     def join(self, submitted: int) -> None:

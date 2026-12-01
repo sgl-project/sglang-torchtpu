@@ -596,7 +596,7 @@ class TestNodeFanoutBroadcast(unittest.TestCase):
         release = threading.Event()
         finished, starts = [], []
         start_thread = threading.Thread.start
-        cancel = node_fanout._StreamWorkers.cancel
+        wait_for_running = node_fanout._StreamWorkers._wait_for_running
 
         def start(thread):
             starts.append(thread)
@@ -609,32 +609,38 @@ class TestNodeFanoutBroadcast(unittest.TestCase):
                 release.wait(60)
             finished.append(group)
 
-        def cancel_then_release(workers):
-            # Let stream 1 finish only once the caller waits for it.
+        def release_then_wait(workers):
+            # The cancellation is recorded: only now may stream 1 finish.
             release.set()
-            cancel(workers)
+            wait_for_running(workers)
 
+        pool = concurrent.futures.ThreadPoolExecutor(2)
         broadcaster = object.__new__(node_fanout.NodeFanoutBroadcaster)
         broadcaster._src = 0
         broadcaster._stream_groups = ["group-0", "group-1", "group-2"]
-        broadcaster._stream_pool = concurrent.futures.ThreadPoolExecutor(2)
+        broadcaster._stream_pool = pool
         try:
             with (
                 patch.object(node_fanout.dist, "broadcast", side_effect=broadcast),
-                patch.object(threading.Thread, "start", start),
-                patch.object(node_fanout._StreamWorkers, "cancel", cancel_then_release),
-                self.assertRaisesRegex(RuntimeError, "can't start new thread"),
+                patch.object(
+                    node_fanout._StreamWorkers, "_wait_for_running", release_then_wait
+                ),
             ):
-                broadcaster._broadcast_streams(
-                    [[(0, 0, 1)], [(0, 1, 2)], [(0, 2, 3)]],
-                    lambda index, start, end: torch.zeros(end - start),
-                )
+                with (
+                    patch.object(threading.Thread, "start", start),
+                    self.assertRaisesRegex(RuntimeError, "can't start new thread"),
+                ):
+                    broadcaster._broadcast_streams(
+                        [[(0, 0, 1)], [(0, 1, 2)], [(0, 2, 3)]],
+                        lambda index, start, end: torch.zeros(end - start),
+                    )
+                self.assertEqual(finished, ["group-1"])
+                # Drain the queue, stream 2 included, while broadcasts are observed.
+                pool.shutdown(wait=True)
             self.assertEqual(finished, ["group-1"])
         finally:
             release.set()
-            broadcaster._stream_pool.shutdown(wait=True)
-        # The worker has drained the queue, stream 2 included.
-        self.assertEqual(finished, ["group-1"])
+            pool.shutdown(wait=True)
 
     def test_pixels_reach_every_rank_through_node_shm(self):
         with TemporaryDirectory() as directory:
