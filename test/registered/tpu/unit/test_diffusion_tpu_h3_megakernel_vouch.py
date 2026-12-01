@@ -798,7 +798,9 @@ def _assert_served_sums(test, checks: dict) -> None:
     # 299 (the last tile's 128 computed rows run to 384) passes 2^128, so its
     # f32 sum is +inf; a certificate over the real rows would read 2^122.
     top2 = np.asarray(checks["layer2_top"])
-    real, written = (np.asarray(checks[f"layer2_{w}_peak"]) for w in ("real", "written"))
+    real, written = (
+        np.asarray(checks[f"layer2_{w}_peak"]) for w in ("real", "written")
+    )
     test.assertLess(real[2], 127.0, real)
     test.assertGreater(written[2], 129.0, written)
     for head in range(checks["heads"]):
