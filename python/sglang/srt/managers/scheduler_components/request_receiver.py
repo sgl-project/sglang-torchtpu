@@ -87,20 +87,26 @@ def _decode_ipc_frame(frame: Union[bytes, bytearray, memoryview]) -> Any:
     return io_struct.msgpack_decode(frame)
 
 
-def _pack_raw_frames(frames: List[bytes]) -> bytearray:
-    """Pack raw ZMQ IPC frames into `[tag=1][u32 count][u32 len_i, frame_i]...`."""
+def _pack_raw_frames_into(frames: List[bytes], dst: Union[bytearray, memoryview]) -> int:
+    """Pack raw ZMQ IPC frames directly into ``dst``; return total byte length."""
     n = len(frames)
-    total = 5 + 4 * n + sum(len(f) for f in frames)
-    buf = bytearray(total)
-    buf[0] = _TAG_RAW_FRAMES
-    _RAW_FRAME_U32.pack_into(buf, 1, n)
+    dst[0] = _TAG_RAW_FRAMES
+    _RAW_FRAME_U32.pack_into(dst, 1, n)
     off = 5
     for f in frames:
         flen = len(f)
-        _RAW_FRAME_U32.pack_into(buf, off, flen)
+        _RAW_FRAME_U32.pack_into(dst, off, flen)
         off += 4
-        buf[off : off + flen] = f
+        dst[off : off + flen] = f
         off += flen
+    return off
+
+
+def _pack_raw_frames(frames: List[bytes]) -> bytearray:
+    """Pack raw ZMQ IPC frames into `[tag=1][u32 count][u32 len_i, frame_i]...`."""
+    total = 5 + 4 * len(frames) + sum(len(f) for f in frames)
+    buf = bytearray(total)
+    _pack_raw_frames_into(frames, buf)
     return buf
 
 
@@ -309,6 +315,24 @@ class SchedulerRequestReceiver:
                                 break
                         if frames:
                             src_frames = frames
+                            total_bytes = (
+                                5 + 4 * len(frames) + sum(len(f) for f in frames)
+                            )
+                            if (
+                                getattr(exchange, "supports_payload_shm", False)
+                                and total_bytes <= _PAYLOAD_SHM_MAX_SIZE
+                                and exchange._ensure_payload_shm_sender()
+                                and total_bytes <= exchange._payload_slot_bytes
+                            ):
+                                slot = (exchange.seq + 1) & 1
+                                off = slot * exchange._payload_slot_bytes
+                                _pack_raw_frames_into(
+                                    frames, exchange._payload_mv[off : off + total_bytes]
+                                )
+                                exchange.allgather_leader_value(
+                                    total_bytes | _PAYLOAD_SHM_FLAG
+                                )
+                                return [_decode_ipc_frame(f) for f in frames]
                             payload = _pack_raw_frames(frames)
                         else:
                             src_decoded = []

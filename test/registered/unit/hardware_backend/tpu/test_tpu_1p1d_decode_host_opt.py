@@ -6949,5 +6949,241 @@ class TestTpu1P1DWave52HostOpt(CustomTestCase):
             reset_context()
 
 
+class TestTpu1P1DWave53HostOpt(CustomTestCase):
+    def test_tokenized_req_omits_dead_input_text_except_epd_or_mm(self):
+        import array
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from sglang.srt.managers import tokenizer_manager as tm_mod
+        from sglang.srt.managers.io_struct import (
+            EmbeddingReqInput,
+            GenerateReqInput,
+            TokenizedEmbeddingReqInput,
+            TokenizedGenerateReqInput,
+        )
+        from sglang.srt.managers.tokenizer_manager import ReqState, TokenizerManager
+        from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
+        from sglang.srt.runtime_context import get_disagg, reset_context
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        reset_context()
+        try:
+            tm = TokenizerManager.__new__(TokenizerManager)
+            tm.preferred_sampling_params = None
+            tm.sampling_params_class = SamplingParams
+            tm.tokenized_generate_req_type = TokenizedGenerateReqInput
+            tm.tokenizer = SimpleNamespace(eos_token_id=1)
+            tm.model_config = SimpleNamespace(vocab_size=32000, hidden_size=128)
+            tm.rid_to_state = {}
+
+            prompt = "A" * 4096
+            ids = array.array("q", [10, 11, 12, 13])
+
+            disagg = SimpleNamespace(
+                language_only=False,
+                encoder_transfer_backend="auto",
+                disaggregation_transfer_backend="mooncake",
+            )
+            with (
+                patch.object(tm_mod, "_validate_watermark_request"),
+                patch.object(tm_mod, "get_disagg", return_value=disagg),
+                patch.object(
+                    tm_mod,
+                    "get_context",
+                    return_value=SimpleNamespace(
+                        is_config_namespace_published=lambda _n: True
+                    ),
+                ),
+            ):
+                gen_obj = GenerateReqInput(text=prompt, rid="r-gen")
+                gen_obj.normalize_batch_and_arguments()
+                tm.rid_to_state["r-gen"] = ReqState(
+                    out_list=[],
+                    finished=False,
+                    event=asyncio.Event(),
+                    obj=gen_obj,
+                    time_stats=APIServerReqTimeStats(created_time=1.0),
+                )
+                tok_gen = tm._create_tokenized_object(gen_obj, prompt, ids)
+                self.assertEqual(tok_gen.input_text, "")
+                self.assertEqual(list(tok_gen.input_ids), [10, 11, 12, 13])
+                self.assertEqual(tm.rid_to_state["r-gen"].obj.text, prompt)
+
+                emb_obj = EmbeddingReqInput(text=prompt, rid="r-emb")
+                emb_obj.normalize_batch_and_arguments()
+                tm.rid_to_state["r-emb"] = ReqState(
+                    out_list=[],
+                    finished=False,
+                    event=asyncio.Event(),
+                    obj=emb_obj,
+                    time_stats=APIServerReqTimeStats(created_time=1.0),
+                )
+                tok_emb = tm._create_tokenized_object(emb_obj, prompt, ids)
+                self.assertEqual(tok_emb.input_text, "")
+                self.assertEqual(tm.rid_to_state["r-emb"].obj.text, prompt)
+
+                # Multimodal payloads and EPD zmq_to_scheduler/mooncake preserve input_text.
+                tok_mm = tm._create_tokenized_object(gen_obj, prompt, ids, mm_inputs="mm")
+                self.assertEqual(tok_mm.input_text, prompt)
+
+                disagg.language_only = True
+                disagg.encoder_transfer_backend = "zmq_to_scheduler"
+                tok_epd = tm._create_tokenized_object(gen_obj, prompt, ids)
+                self.assertEqual(tok_epd.input_text, prompt)
+        finally:
+            reset_context()
+
+    def test_request_receiver_direct_shm_pack_and_16mb_cap(self):
+        import pickle
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import zmq
+        from sglang.srt.managers.scheduler_components import (
+            request_receiver,
+            shm_tag_exchange,
+        )
+
+        self.assertEqual(
+            shm_tag_exchange._PAYLOAD_SHM_SLOT_CAPS,
+            (16 * 1024 * 1024, 8 * 1024 * 1024, 4 * 1024 * 1024),
+        )
+
+        cap = 1024
+        buf = bytearray(2 * cap)
+        f0 = pickle.dumps({"rid": "a", "n": 1}, protocol=pickle.HIGHEST_PROTOCOL)
+        f1 = pickle.dumps({"rid": "b", "n": 2}, protocol=pickle.HIGHEST_PROTOCOL)
+
+        class FakeExchange:
+            supports_payload_shm = True
+            supports_hier_payload_shm = False
+            seq = 0
+            _payload_slot_bytes = cap
+            _payload_mv = memoryview(buf)
+
+            def _ensure_payload_shm_sender(self):
+                return True
+
+            def allgather_leader_value(self, val):
+                self.seq += 1
+                self.published_hdr = val
+                return val
+
+        ex = FakeExchange()
+        ctx = zmq.Context()
+        send_sock = ctx.socket(zmq.PAIR)
+        recv_sock = ctx.socket(zmq.PAIR)
+        try:
+            recv_sock.bind("inproc://w31-shm-direct-pack")
+            send_sock.connect("inproc://w31-shm-direct-pack")
+            send_sock.send(f0)
+            send_sock.send(f1)
+
+            tp_group = SimpleNamespace(cpu_group=object(), rank=0, ranks=[0, 1])
+            parallel = SimpleNamespace(
+                pp_rank=0, attn_dp_enabled=False, tp_size=2, tp_group=tp_group
+            )
+            rr = request_receiver.SchedulerRequestReceiver(
+                recv_from_tokenizer=recv_sock,
+                recv_from_rpc=None,
+                recv_skipper=None,
+                input_blocker=None,
+                mm_receiver=None,
+                server_args=None,
+                model_config=SimpleNamespace(is_multimodal=False),
+                max_recv_per_poll=-1,
+                request_retirer=None,
+                get_last_batch=lambda: None,
+                rust_server_mode=False,
+            )
+            with (
+                patch.object(request_receiver, "get_shm_exchange", return_value=ex),
+                patch.object(
+                    request_receiver,
+                    "_pack_raw_frames",
+                    side_effect=AssertionError("should pack directly"),
+                ),
+            ):
+                out = rr._try_shm_recv_and_broadcast(None, parallel=parallel)
+            self.assertEqual(out, [{"rid": "a", "n": 1}, {"rid": "b", "n": 2}])
+            self.assertEqual(ex.seq, 1)
+            size = ex.published_hdr & (shm_tag_exchange._PAYLOAD_SHM_FLAG - 1)
+            decoded = request_receiver._unpack_and_decode_raw_frames(
+                ex._payload_mv[cap : cap + size]
+            )
+            self.assertEqual(decoded, out)
+        finally:
+            send_sock.close(linger=0)
+            recv_sock.close(linger=0)
+            ctx.term()
+
+    def test_unified_tpu_bounded_prefill_yield_and_swa_pressure(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.managers.scheduler import Scheduler
+
+        def _mk_sched(*, free_swa: int, evict_swa: int = 0, size_swa: int = 1000):
+            s = Scheduler.__new__(Scheduler)
+            s.prefill_decode_interval = 0
+            s._prefill_decode_interval_remaining = 0
+            s._tpu_consecutive_prefill_steps = 0
+            s.prefill_decode_interval_min_bs = 0
+            s.require_mlp_sync = False
+            s.disaggregation_mode = DisaggregationMode.NULL
+            s.is_generation = True
+            s.dllm_config = None
+            s.enable_hisparse = False
+            s.is_hybrid_swa = True
+            s.token_to_kv_pool_allocator = SimpleNamespace(
+                swa_req_ring=False,
+                size_swa=size_swa,
+                swa_available_size=lambda: free_swa,
+                window_pool_names=lambda: ("window_2047",),
+            )
+            s.tree_cache = SimpleNamespace(
+                supports_prefix_sharing=lambda: True,
+                window_evictable_size=lambda _n: evict_swa,
+            )
+            s._reqs_finishing_inflight = lambda _rb: []
+            return s
+
+        ext_batch = SimpleNamespace(forward_mode=SimpleNamespace(is_extend=lambda: True))
+        dec_batch = SimpleNamespace(forward_mode=SimpleNamespace(is_extend=lambda: False))
+        rb_active = SimpleNamespace(
+            batch_size=lambda: 8, is_empty=lambda: False, is_prefill_only=False
+        )
+        rb_empty = SimpleNamespace(
+            batch_size=lambda: 0, is_empty=lambda: True, is_prefill_only=False
+        )
+
+        with patch("sglang.srt.managers.scheduler.current_platform.is_tpu", return_value=True):
+            # Normal SWA headroom (>=7%): bounds consecutive prefills to 8.
+            s = _mk_sched(free_swa=300)
+            for _ in range(7):
+                s._arm_prefill_decode_interval(ext_batch)
+                self.assertFalse(s._should_defer_prefill(rb_active))
+            s._arm_prefill_decode_interval(ext_batch)
+            self.assertTrue(s._should_defer_prefill(rb_active))
+            self.assertEqual(s._tpu_consecutive_prefill_steps, 0)
+            # Empty running_batch never yields.
+            for _ in range(10):
+                s._arm_prefill_decode_interval(ext_batch)
+                self.assertFalse(s._should_defer_prefill(rb_empty))
+            self.assertEqual(s._tpu_consecutive_prefill_steps, 0)
+
+            # Pressured SWA (<7% free + evictable): yields after 1 prefill step.
+            s_press = _mk_sched(free_swa=30, evict_swa=30, size_swa=1000)
+            s_press._arm_prefill_decode_interval(ext_batch)
+            self.assertTrue(s_press._should_defer_prefill(rb_active))
+            s_press._arm_prefill_decode_interval(dec_batch)
+            self.assertEqual(s_press._tpu_consecutive_prefill_steps, 0)
+
+            # Guard: if all running requests are finishing inflight, do not yield.
+            s._reqs_finishing_inflight = lambda _rb: [1] * 8
+            s._tpu_consecutive_prefill_steps = 9
+            self.assertFalse(s._should_defer_prefill(rb_active))
+
+
 if __name__ == "__main__":
     unittest.main()

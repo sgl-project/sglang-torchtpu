@@ -1986,6 +1986,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         _validate_watermark_request(sampling_params)
 
         # Build return object
+        ctx = get_context()
+        disagg = get_disagg() if ctx.is_config_namespace_published("disagg") else None
+        # Scheduler discards origin_input_text unless EPD disagg relays raw text.
+        scheduler_input_text = (
+            input_text
+            if (
+                mm_inputs is not None
+                or (
+                    disagg is not None
+                    and disagg.language_only
+                    and disagg.encoder_transfer_backend
+                    in ("zmq_to_scheduler", "mooncake")
+                )
+            )
+            else ""
+        )
         if isinstance(obj, GenerateReqInput):
             session_params = (
                 SessionParams(**obj.session_params) if obj.session_params else None
@@ -1994,7 +2010,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             bootstrap_room = obj.bootstrap_room
             if (
                 bootstrap_room is None
-                and get_disagg().disaggregation_transfer_backend == "fake"
+                and disagg is not None
+                and disagg.disaggregation_transfer_backend == "fake"
             ):
                 bootstrap_room = self.fake_bootstrap_room_counter
                 self.fake_bootstrap_room_counter += 1
@@ -2006,7 +2023,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
 
             tokenized_obj = self.tokenized_generate_req_type(
-                input_text=input_text,
+                input_text=scheduler_input_text,
                 input_ids=input_ids_arr,
                 mm_inputs=mm_inputs,
                 sampling_params=sampling_params,
@@ -2070,7 +2087,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
 
             tokenized_obj = TokenizedEmbeddingReqInput(
-                input_text=input_text,
+                input_text=scheduler_input_text,
                 input_ids=input_ids_arr,
                 mm_inputs=mm_inputs,
                 token_type_ids=token_type_ids,

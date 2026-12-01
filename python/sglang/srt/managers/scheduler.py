@@ -1514,6 +1514,7 @@ class Scheduler(
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
         self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
         self._prefill_decode_interval_remaining = 0
+        self._tpu_consecutive_prefill_steps = 0
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
@@ -1572,9 +1573,70 @@ class Scheduler(
         if sizer.profile_and_fit():
             self.dynamic_chunk_sizer = sizer
 
+    def _tpu_swa_window_pressured(self) -> bool:
+        """Whether paged SWA headroom (free + evictable) is below 7%."""
+        if not getattr(self, "is_hybrid_swa", False):
+            return False
+        alloc = getattr(self, "token_to_kv_pool_allocator", None)
+        if alloc is None or getattr(alloc, "swa_req_ring", False):
+            return False
+        size_swa = getattr(alloc, "size_swa", 0)
+        if not isinstance(size_swa, int) or size_swa <= 0:
+            return False
+        avail_swa_fn = getattr(alloc, "swa_available_size", None)
+        if not callable(avail_swa_fn):
+            return False
+        free_swa = avail_swa_fn()
+        if free_swa * 100 >= size_swa * 7:
+            return False
+        tree_cache = getattr(self, "tree_cache", None)
+        evictable = 0
+        if (
+            tree_cache is not None
+            and tree_cache.supports_prefix_sharing()
+            and hasattr(alloc, "window_pool_names")
+        ):
+            evictable = sum(
+                tree_cache.window_evictable_size(name)
+                for name in alloc.window_pool_names()
+            )
+        return (free_swa + evictable) * 100 < size_swa * 7
+
+    def _should_yield_tpu_prefill_for_decode(
+        self, running_batch: ScheduleBatch
+    ) -> bool:
+        """Bound consecutive unified TPU prefill steps when decode is active.
+
+        Prevents multi-second decode starvation freezes and releases per-request
+        SWA prefix locks (which clear only on decode steps) before window_2047
+        saturates and cuts admission short.
+        """
+        if (
+            self.prefill_decode_interval != 0
+            or not current_platform.is_tpu()
+            or getattr(self, "disaggregation_mode", None) != DisaggregationMode.NULL
+            or not getattr(self, "is_generation", False)
+            or getattr(self, "dllm_config", None) is not None
+            or self.require_mlp_sync
+            or getattr(self, "enable_hisparse", False)
+        ):
+            return False
+        if running_batch.is_empty() or running_batch.is_prefill_only:
+            self._tpu_consecutive_prefill_steps = 0
+            return False
+        limit = 1 if self._tpu_swa_window_pressured() else 8
+        if getattr(self, "_tpu_consecutive_prefill_steps", 0) < limit:
+            return False
+        finishing_fn = getattr(self, "_reqs_finishing_inflight", None)
+        finishing_count = len(finishing_fn(running_batch)) if callable(finishing_fn) else 0
+        if running_batch.batch_size() <= finishing_count:
+            return False
+        self._tpu_consecutive_prefill_steps = 0
+        return True
+
     def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
         if self._prefill_decode_interval_remaining == 0:
-            return False
+            return self._should_yield_tpu_prefill_for_decode(running_batch)
 
         # A small running batch admits prefill every round so it can grow;
         # the interval only protects decode once the batch is large enough.
@@ -1586,6 +1648,7 @@ class Scheduler(
             nothing_decodes and not self.require_mlp_sync
         ):
             self._prefill_decode_interval_remaining = 0
+            self._tpu_consecutive_prefill_steps = 0
             return False
 
         self._prefill_decode_interval_remaining -= 1
@@ -1894,7 +1957,24 @@ class Scheduler(
         return None, running_batch, running_batch
 
     def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
-        if self.prefill_decode_interval == 0 or batch is None:
+        if self.prefill_decode_interval == 0:
+            if (
+                batch is not None
+                and batch.forward_mode.is_extend()
+                and current_platform.is_tpu()
+                and getattr(self, "disaggregation_mode", None)
+                == DisaggregationMode.NULL
+                and getattr(self, "is_generation", False)
+                and getattr(self, "dllm_config", None) is None
+                and not self.require_mlp_sync
+            ):
+                self._tpu_consecutive_prefill_steps = (
+                    getattr(self, "_tpu_consecutive_prefill_steps", 0) + 1
+                )
+            else:
+                self._tpu_consecutive_prefill_steps = 0
+            return
+        if batch is None:
             return
 
         # DP attention synchronizes this flag across ranks. This keeps every
