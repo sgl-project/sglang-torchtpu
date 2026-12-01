@@ -6522,5 +6522,432 @@ class TestTpu1P1DWave51HostOpt(CustomTestCase):
             reset_context()
 
 
+class TestTpu1P1DWave52HostOpt(CustomTestCase):
+    def test_stream_delta_only_avoids_on2_get_text_and_coalesces(self):
+        import asyncio
+        from array import array
+        from sglang.srt.managers.io_struct import (
+            BatchStrOutput,
+            GenerateReqInput,
+            RequestOutputStats,
+        )
+        from sglang.srt.managers.tokenizer_manager import ReqState, TokenizerManager
+        from sglang.srt.observability.req_time_stats import (
+            APIServerReqTimeStats,
+            SchedulerOutputTimeStats,
+        )
+        from sglang.srt.runtime_context import publish, reset_context
+        from sglang.srt.server_args import ServerArgs
+
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                enable_metrics=False,
+                batch_notify_size=16,
+                incremental_streaming_output=False,
+                weight_version="wv1",
+            ),
+            role="tokenizer",
+        )
+        try:
+            tm = TokenizerManager.__new__(TokenizerManager)
+            tm.server_args = ServerArgs(model_path="dummy")
+            tm._config_updates = []
+            tm.disaggregation_mode = "decode"
+            tm.enable_metrics = False
+            tm.enable_priority_scheduling = False
+            tm.enable_trace = False
+            tm.enable_lora = False
+            tm.speculative_algorithm = None
+            tm.crash_dump_folder = ""
+            tm.dump_requests_folder = ""
+            tm.incremental_streaming_output = False
+            tm.canary_info_hook = None
+            tm.skip_tokenizer_init = False
+            tm.grammar_backend = None
+            tm.rid_to_state = {}
+            tm.request_logger = SimpleNamespace(log_finished_request=lambda *a, **kw: None)
+            tm.request_metrics_exporter_manager = SimpleNamespace(exporter_enabled=lambda: False)
+
+            obj = GenerateReqInput(text="hi", rid="r0", stream=True)
+            obj._stream_delta_only = True
+            state = ReqState(
+                out_list=[],
+                finished=False,
+                event=asyncio.Event(),
+                obj=obj,
+                time_stats=APIServerReqTimeStats(created_time=1.0),
+            )
+            tm.rid_to_state["r0"] = state
+
+            stats = RequestOutputStats(
+                prompt_tokens=4,
+                cached_tokens=0,
+                cached_tokens_details=None,
+                retraction_count=0,
+                image_tokens=0,
+                audio_tokens=0,
+                video_tokens=0,
+                time_stats=SchedulerOutputTimeStats(),
+            )
+
+            def _batch(tok_s, idx, fin):
+                return BatchStrOutput(
+                    rids=["r0"],
+                    http_worker_ipcs=None,
+                    finished_reasons=[{"type": "length"} if fin else None],
+                    output_strs=[tok_s],
+                    output_ids_flat=array("q", [10 + idx]),
+                    output_ids_offsets=[0, 1],
+                    completion_tokens=[idx + 1],
+                    reasoning_tokens=[0],
+                    request_stats=[stats] if idx == 0 else None,
+                    input_token_logprobs_val=None,
+                    input_token_logprobs_idx=None,
+                    output_token_logprobs_val=None,
+                    output_token_logprobs_idx=None,
+                    input_top_logprobs_val=None,
+                    input_top_logprobs_idx=None,
+                    output_top_logprobs_val=None,
+                    output_top_logprobs_idx=None,
+                    input_token_ids_logprobs_val=None,
+                    input_token_ids_logprobs_idx=None,
+                    output_token_ids_logprobs_val=None,
+                    output_token_ids_logprobs_idx=None,
+                    output_token_entropy_val=None,
+                    output_token_sampling_mask=None,
+                    output_hidden_states=None,
+                    routed_experts=None,
+                    indexer_topk=None,
+                    placeholder_tokens_idx=None,
+                    placeholder_tokens_val=None,
+                    customized_info=None,
+                )
+
+            get_text_calls = [0]
+            orig_get_text = ReqState.get_text
+
+            def _spy_get_text(self_s):
+                get_text_calls[0] += 1
+                return orig_get_text(self_s)
+
+            async def _drive():
+                gen = tm._stream_one_response(obj, state)
+                # Step 0 + Step 1 queued before consumer wakes -> pop_delta_text coalesces!
+                await tm._handle_batch_output(_batch("Hel", 0, False))
+                await tm._handle_batch_output(_batch("lo", 1, False))
+                c1 = await gen.__anext__()
+                await tm._handle_batch_output(_batch("!", 2, True))
+                c2 = await gen.__anext__()
+                return c1, c2
+
+            with patch.object(ReqState, "get_text", _spy_get_text):
+                c1, c2 = asyncio.run(_drive())
+
+            self.assertEqual(c1["delta_text"], "Hello")
+            self.assertIsNone(c1["text"])
+            self.assertEqual(c2["delta_text"], "!")
+            self.assertEqual(c2["text"], "Hello!")
+            self.assertEqual(get_text_calls[0], 1)
+        finally:
+            reset_context()
+
+    def test_openai_completion_and_chat_stream_consume_delta_and_usage(self):
+        import asyncio
+        import json
+        from sglang.srt.entrypoints.openai.protocol import (
+            ChatCompletionRequest,
+            CompletionRequest,
+            StreamOptions,
+        )
+        from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+        from sglang.srt.entrypoints.openai.serving_completions import OpenAIServingCompletion
+        from sglang.srt.managers.io_struct import GenerateReqInput
+        from sglang.srt.runtime_context import publish, reset_context
+        from sglang.srt.server_args import ServerArgs
+
+        publish(
+            ServerArgs(model_path="dummy", incremental_streaming_output=False),
+            role="tokenizer",
+        )
+        try:
+            # 1) OpenAIServingCompletion streaming with delta_text + deferred usage
+            tm = SimpleNamespace()
+            tm.create_abort_task = lambda _req: None
+            seen_reqs = []
+
+            async def fake_gen_comp(adapted, raw):
+                seen_reqs.append(adapted)
+                yield {
+                    "text": None,
+                    "delta_text": "foo",
+                    "meta_info": {
+                        "id": "cmpl-1",
+                        "prompt_tokens": 5,
+                        "completion_tokens": 1,
+                        "reasoning_tokens": 0,
+                        "cached_tokens": 0,
+                        "finish_reason": None,
+                    },
+                }
+                yield {
+                    "text": "foo bar",
+                    "delta_text": " bar",
+                    "meta_info": {
+                        "id": "cmpl-1",
+                        "prompt_tokens": 5,
+                        "completion_tokens": 2,
+                        "reasoning_tokens": 0,
+                        "cached_tokens": 1,
+                        "finish_reason": {"type": "length"},
+                    },
+                }
+
+            tm.generate_request = fake_gen_comp
+            sc = OpenAIServingCompletion.__new__(OpenAIServingCompletion)
+            sc.tokenizer_manager = tm
+            sc.template_manager = None
+
+            req = CompletionRequest(
+                model="Muse",
+                prompt="hi",
+                stream=True,
+                stream_options=StreamOptions(include_usage=True),
+            )
+            adapted = GenerateReqInput(text="hi", rid="c1", stream=True)
+
+            async def _collect_comp():
+                resp = await sc._handle_streaming_request(adapted, req, None)
+                return [c async for c in resp.body_iterator]
+
+            comp_chunks = asyncio.run(_collect_comp())
+            self.assertTrue(getattr(seen_reqs[0], "_stream_delta_only", False))
+            payloads = [
+                json.loads(c[len("data: ") :])
+                for c in comp_chunks
+                if c.startswith("data: {")
+            ]
+            self.assertEqual([p["choices"][0]["text"] for p in payloads[:-1]], ["foo", " bar"])
+            self.assertEqual(payloads[-1]["usage"]["prompt_tokens"], 5)
+            self.assertEqual(payloads[-1]["usage"]["completion_tokens"], 2)
+
+            # 2) OpenAIServingChat streaming with delta_text + deferred usage
+            chat_reqs = []
+
+            async def fake_gen_chat(adapted_c, raw):
+                chat_reqs.append(adapted_c)
+                yield {
+                    "text": None,
+                    "delta_text": "Hi",
+                    "meta_info": {
+                        "id": "chat-1",
+                        "prompt_tokens": 7,
+                        "completion_tokens": 1,
+                        "reasoning_tokens": 0,
+                        "cached_tokens": 0,
+                        "finish_reason": None,
+                    },
+                }
+                yield {
+                    "text": "Hi!",
+                    "delta_text": "!",
+                    "meta_info": {
+                        "id": "chat-1",
+                        "prompt_tokens": 7,
+                        "completion_tokens": 2,
+                        "reasoning_tokens": 0,
+                        "cached_tokens": 2,
+                        "finish_reason": {"type": "stop"},
+                    },
+                }
+
+            tm.generate_request = fake_gen_chat
+            sc_chat = OpenAIServingChat.__new__(OpenAIServingChat)
+            sc_chat.tokenizer_manager = tm
+            sc_chat.reasoning_parser = None
+            sc_chat.tool_call_parser = None
+            sc_chat.is_minimax_m3 = False
+            sc_chat._encoding_adapter = None
+            sc_chat._encoding_output = lambda: None
+
+            creq = ChatCompletionRequest(
+                model="Muse",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=True,
+                stream_options=StreamOptions(include_usage=True),
+            )
+            creq._response_parser_grammar_start = None
+            creq._response_parser_tool_grammar = False
+            cadapted = GenerateReqInput(text="hi", rid="ch1", stream=True)
+
+            async def _collect_chat():
+                resp = await sc_chat._handle_streaming_request(cadapted, creq, None)
+                return [c async for c in resp.body_iterator]
+
+            chat_chunks = asyncio.run(_collect_chat())
+            self.assertTrue(getattr(chat_reqs[0], "_stream_delta_only", False))
+            cpayloads = [
+                json.loads(c[len("data: ") :])
+                for c in chat_chunks
+                if c.startswith("data: {")
+            ]
+            contents = [
+                p["choices"][0]["delta"].get("content")
+                for p in cpayloads
+                if p["choices"] and p["choices"][0]["delta"].get("content") is not None
+            ]
+            self.assertEqual(contents, ["", "Hi", "!"])
+            self.assertEqual(cpayloads[-1]["usage"]["prompt_tokens"], 7)
+            self.assertEqual(cpayloads[-1]["usage"]["completion_tokens"], 2)
+        finally:
+            reset_context()
+
+    def test_batched_itl_accumulation_matches_unbatched_histogram(self):
+        import asyncio
+        from array import array
+        from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
+        from sglang.srt.managers.io_struct import (
+            BatchStrOutput,
+            GenerateReqInput,
+            RequestOutputStats,
+        )
+        from sglang.srt.managers.tokenizer_manager import ReqState, TokenizerManager
+        from sglang.srt.observability.metrics_collector import TokenizerMetricsCollector
+        from sglang.srt.observability.req_time_stats import (
+            APIServerReqTimeStats,
+            SchedulerOutputTimeStats,
+        )
+        from sglang.srt.runtime_context import publish, reset_context
+        from sglang.srt.server_args import ServerArgs
+
+        reg = CollectorRegistry()
+        class _C(Counter):
+            def __init__(self, *a, **kw):
+                kw["registry"] = reg
+                super().__init__(*a, **kw)
+        class _G(Gauge):
+            def __init__(self, *a, **kw):
+                kw["registry"] = reg
+                super().__init__(*a, **kw)
+        class _H(Histogram):
+            def __init__(self, *a, **kw):
+                kw["registry"] = reg
+                super().__init__(*a, **kw)
+
+        orig = (
+            TokenizerMetricsCollector._counter_cls,
+            TokenizerMetricsCollector._gauge_cls,
+            TokenizerMetricsCollector._histogram_cls,
+        )
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                enable_metrics=True,
+                batch_notify_size=16,
+                incremental_streaming_output=False,
+                weight_version="wv1",
+            ),
+            role="tokenizer",
+        )
+        try:
+            TokenizerMetricsCollector._counter_cls = _C
+            TokenizerMetricsCollector._gauge_cls = _G
+            TokenizerMetricsCollector._histogram_cls = _H
+            collector = TokenizerMetricsCollector(labels={"model_name": "muse"})
+            collector._histogram_cls = None
+        finally:
+            (
+                TokenizerMetricsCollector._counter_cls,
+                TokenizerMetricsCollector._gauge_cls,
+                TokenizerMetricsCollector._histogram_cls,
+            ) = orig
+
+        try:
+            tm = TokenizerManager.__new__(TokenizerManager)
+            tm.server_args = ServerArgs(model_path="dummy")
+            tm._config_updates = []
+            tm.disaggregation_mode = "decode"
+            tm.enable_metrics = True
+            tm.enable_priority_scheduling = False
+            tm.enable_trace = False
+            tm.enable_lora = False
+            tm.speculative_algorithm = None
+            tm.crash_dump_folder = ""
+            tm.dump_requests_folder = ""
+            tm.incremental_streaming_output = False
+            tm.canary_info_hook = None
+            tm.skip_tokenizer_init = False
+            tm.grammar_backend = None
+            tm.metrics_collector = collector
+            tm.rid_to_state = {}
+
+            for rid in ("m0", "m1", "m2"):
+                tm.rid_to_state[rid] = ReqState(
+                    out_list=[],
+                    finished=False,
+                    event=asyncio.Event(),
+                    obj=GenerateReqInput(text="hi", rid=rid, stream=True),
+                    time_stats=APIServerReqTimeStats(created_time=1.0),
+                )
+
+            stats = RequestOutputStats(
+                prompt_tokens=8,
+                cached_tokens=0,
+                cached_tokens_details=None,
+                retraction_count=0,
+                image_tokens=0,
+                audio_tokens=0,
+                video_tokens=0,
+                time_stats=SchedulerOutputTimeStats(),
+            )
+
+            def _mk(step):
+                return BatchStrOutput(
+                    rids=["m0", "m1", "m2"],
+                    http_worker_ipcs=None,
+                    finished_reasons=[None, None, None],
+                    output_strs=["x", "y", "z"],
+                    output_ids_flat=array("q", [1 + step, 2 + step, 3 + step]),
+                    output_ids_offsets=[0, 1, 2, 3],
+                    completion_tokens=[step + 1, step + 1, step + 1],
+                    reasoning_tokens=[0, 0, 0],
+                    request_stats=[stats, stats, stats] if step == 0 else None,
+                    input_token_logprobs_val=None,
+                    input_token_logprobs_idx=None,
+                    output_token_logprobs_val=None,
+                    output_token_logprobs_idx=None,
+                    input_top_logprobs_val=None,
+                    input_top_logprobs_idx=None,
+                    output_top_logprobs_val=None,
+                    output_top_logprobs_idx=None,
+                    input_token_ids_logprobs_val=None,
+                    input_token_ids_logprobs_idx=None,
+                    output_token_ids_logprobs_val=None,
+                    output_token_ids_logprobs_idx=None,
+                    output_token_entropy_val=None,
+                    output_token_sampling_mask=None,
+                    output_hidden_states=None,
+                    routed_experts=None,
+                    indexer_topk=None,
+                    placeholder_tokens_idx=None,
+                    placeholder_tokens_val=None,
+                    customized_info=None,
+                )
+
+            asyncio.run(tm._handle_batch_output(_mk(0)))
+            asyncio.run(tm._handle_batch_output(_mk(1)))
+            asyncio.run(tm._handle_batch_output(_mk(2)))
+            self.assertEqual(
+                reg.get_sample_value("sglang:inter_token_latency_seconds_count", {"model_name": "muse"}),
+                6.0,
+            )
+            self.assertGreater(
+                reg.get_sample_value("sglang:inter_token_latency_seconds_sum", {"model_name": "muse"}),
+                0.0,
+            )
+        finally:
+            reset_context()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2250,20 +2250,29 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
             **labels, is_streaming="true" if stream else "false"
         ).observe(value)
 
+    def default_itl_histogram(self):
+        """Return the cached default-label Prometheus child histogram, or None."""
+        if self._histogram_cls is not None:
+            return None
+        if self._default_itl_hist_owner is not self.histogram_inter_token_latency:
+            self._default_itl_hist_child = self.histogram_inter_token_latency.labels(
+                **self.labels
+            )
+            self._default_itl_hist_owner = self.histogram_inter_token_latency
+        return self._default_itl_hist_child
+
     def observe_inter_token_latency(
         self, labels: Dict[str, str], internval: float, num_new_tokens: int
     ):
         if num_new_tokens <= 0:
             return
         adjusted_interval = internval / num_new_tokens
-        if self._histogram_cls is None and labels is self.labels:
-            if self._default_itl_hist_owner is not self.histogram_inter_token_latency:
-                self._default_itl_hist_child = (
-                    self.histogram_inter_token_latency.labels(**labels)
-                )
-                self._default_itl_hist_owner = self.histogram_inter_token_latency
-            his = self._default_itl_hist_child
-        else:
+        his = (
+            self.default_itl_histogram()
+            if self._histogram_cls is None and labels is self.labels
+            else None
+        )
+        if his is None:
             his = self.histogram_inter_token_latency.labels(**labels)
 
         if self._histogram_cls is not None:
