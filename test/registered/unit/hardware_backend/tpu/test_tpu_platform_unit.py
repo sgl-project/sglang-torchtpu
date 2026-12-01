@@ -817,7 +817,6 @@ class TestPrefillContextParallelValidation(CustomTestCase):
             (dict(attn_dp_size=8), {}, "DP attention"),
             (dict(moe_dp_size=2, ep_size=4), {}, "requires --moe-dp-size 8"),
             (dict(enable_torch_compile=False), {}, "requires --enable-torch-compile"),
-            (dict(tpu_compile_tracer="direct"), {}, "requires --tpu-compile-tracer"),
             (dict(sampling_backend="tpu"), {}, "requires --sampling-backend pytorch"),
             (
                 {},

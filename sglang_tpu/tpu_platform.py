@@ -301,11 +301,6 @@ def _validate_prefill_context_parallel(server_args: ServerArgs) -> None:
         )
     if not cfg.enable_torch_compile:
         raise NotImplementedError(f"{feature} requires --enable-torch-compile.")
-    if cfg.tpu_compile_tracer != "dynamo":
-        raise NotImplementedError(
-            f"{feature} requires --tpu-compile-tracer dynamo, got "
-            f"{cfg.tpu_compile_tracer!r}."
-        )
     if cfg.sampling_backend is None:
         declare_resolution(
             server_args, "tpu.apply_server_args_defaults", sampling_backend="pytorch"
@@ -1054,7 +1049,8 @@ def _validate_decode_context_parallel(server_args) -> None:
             "--enable-torch-compile is required with "
             "--decode-context-parallel-size > 1 on TPU."
         )
-    if cfg.tpu_compile_tracer != "dynamo":
+    # Ring-mode prefill CP decodes on this path under either tracer.
+    if cfg.tpu_compile_tracer != "dynamo" and not pcp_ring:
         raise ValueError(
             "--tpu-compile-tracer must be 'dynamo' with "
             "--decode-context-parallel-size > 1 on TPU (got "

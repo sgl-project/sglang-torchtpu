@@ -110,6 +110,7 @@ class _DcpBackendUnderTest(TpuPallasRpaBatchedAttnBackend):
         # One page spans page_size * dcp logical tokens over page_size slots.
         self._page_stride = page_size * dcp
         self._cp_rank_t = torch.tensor([dcp_rank], dtype=torch.int32)
+        self._cp_rank_mask = self._cp_rank_index = None
         self._get_dcp_lens = get_dcp_lens if dcp > 1 else None
 
 

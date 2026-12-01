@@ -79,6 +79,7 @@ from sglang_tpu.compilation.frame_stack import (
 )
 from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.cp_forward import (
+    get_tpu_cp_layout,
     install_cp_logits_forward,
     prepare_tpu_cp_forward_batch,
     wrap_cp_embedding_forward,
@@ -1124,6 +1125,9 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             input_ids.shape[0],
             logits_output_mode,
         )
+        # A prefill-CP extend runs another program at the plain extend's shapes.
+        if get_tpu_cp_layout(forward_batch) is not None:
+            key += ("cp",)
         return key
 
     def _owns_logits_processor(self) -> bool:

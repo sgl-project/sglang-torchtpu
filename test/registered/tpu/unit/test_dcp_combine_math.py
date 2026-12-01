@@ -449,7 +449,7 @@ class TestAllHeadsLocal(CustomTestCase):
         # Every rank holds the same heads (attention TP 1 or ring mode).
         backend._dcp_head_blocks = 1
         backend._dcp_op = dcp_op
-        backend._cp_rank_mask, backend._cp_rank_index = _rank_tensors(cp, rank)
+        mask, index = _rank_tensors(cp, rank)
         tensor = torch.zeros(1, dtype=torch.int32)
         backend.forward_metadata = PallasForwardMetadata(
             kv_lens=tensor,
@@ -460,6 +460,8 @@ class TestAllHeadsLocal(CustomTestCase):
             active_num_tokens=tensor,
             dcp_kv_lens_global=tensor,
             dcp_cp_rank=tensor,
+            dcp_rank_mask=mask,
+            dcp_rank_index=index,
         )
         return backend
 

@@ -10,6 +10,7 @@ import torch
 
 from sglang.srt.layers.cp.base import get_cp_strategy, init_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.layers.cp.zigzag import ZigzagContextParallelMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -158,7 +159,10 @@ class TestZigzagLayout(CustomTestCase):
                 extend_seq_lens_cpu=[3, 40],
                 extend_prefix_lens_cpu=[7, 0],
                 mm_inputs=None,
-                attn_cp_metadata=SimpleNamespace(),
+                spec_info=None,
+                attn_cp_metadata=ZigzagContextParallelMetadata(
+                    kv_len_prev_tensor=torch.tensor([3, 20])
+                ),
             )
             real = prepare_tpu_cp_forward_batch(
                 batch,
@@ -172,9 +176,11 @@ class TestZigzagLayout(CustomTestCase):
             self.assertEqual(real, (43, 2))
             self.assertEqual(get_tpu_cp_layout(batch).host.local_rows_padded, 16)
             self.assertEqual(batch.attn_cp_metadata.max_rank_len, [16] * CP)
-            # Request fields pad to the request bucket; token fields stay global.
+            # Per-request metadata would be a direct-traced input of the batch's size.
+            self.assertIsNone(batch.attn_cp_metadata.kv_len_prev_tensor)
+            # Request fields pad to the request bucket, token fields to the global rows.
             self.assertEqual(batch.seq_lens.shape[0], 4)
-            self.assertEqual(batch.input_ids.shape[0], 43)
+            self.assertEqual(batch.input_ids.shape[0], CP * 16)
 
     def test_write_runs_break_at_slot_gaps_and_padding(self):
         """A run copying through a padding row would write its K/V into a real

@@ -1298,21 +1298,26 @@ class CompiledForwardShim:
                     out = fn(input_ids, positions, forward_batch, *args, **kwargs)
             else:
                 out = fn(input_ids, positions, forward_batch, *args, **kwargs)
-            if isinstance(out, PendingCall) and "logit_rows" in saved:
-                # A deferred call (direct_compile.warmup_async) reads its tensor
-                # inputs from forward_batch only when it runs, after the finally
-                # below has restored logit_rows; it was traced with the rows, so
-                # the rows go back on the batch for exactly that run.
-                deferred, rows = out, forward_batch.logit_rows
+            # A deferred call (direct_compile.warmup_async) reads its tensor
+            # inputs from forward_batch only when it runs, after the finally
+            # below has restored them, so they go back on the batch for exactly
+            # that run (prefill CP also localizes input_ids/positions).
+            traced = isinstance(out, PendingCall) and {
+                key: getattr(forward_batch, key)
+                for key in ("logit_rows", "input_ids", "positions")
+                if key in saved
+            }
+            if traced:
+                deferred = out
 
-                def run_with_logit_rows() -> Any:
-                    previous = _pin_fields(forward_batch, {"logit_rows": rows})
+                def run_deferred() -> Any:
+                    previous = _pin_fields(forward_batch, traced)
                     try:
                         return deferred.wait()
                     finally:
                         _restore_fields(forward_batch, previous)
 
-                out = PendingCall(run_with_logit_rows)
+                out = PendingCall(run_deferred)
             if isinstance(out, PendingCall):
                 finalize_fields = {key: getattr(forward_batch, key) for key in saved}
                 finalize_fields["is_prefill_only"] = forward_batch.is_prefill_only

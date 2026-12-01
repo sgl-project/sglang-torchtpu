@@ -25,6 +25,7 @@ from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.sync.sync import synchronize
 
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.cp.zigzag import ZigzagContextParallelMetadata
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -37,6 +38,7 @@ from sglang_tpu.attention_flywheel import FlywheelForwardMetadata
 from sglang_tpu.attention_pallas_rpa_base import (
     PallasForwardMetadata,
 )
+from sglang_tpu.attention_pallas_rpa_pcp import PcpRingMetadata
 from sglang_tpu.compilation.graph_identity import digest, graph_name
 from sglang_tpu.compilation.lowered_graph import (
     NO_CALLBACKS,
@@ -164,6 +166,9 @@ class KVPool(Protocol):
 # flatten their tensor fields and reconstruct the same objects for tracing.
 tree_util.register_dataclass(ForwardBatch)
 tree_util.register_dataclass(PallasForwardMetadata)
+# Prefill context parallelism: the batch's CP lists and the ring kernel's inputs.
+tree_util.register_dataclass(ZigzagContextParallelMetadata)
+tree_util.register_dataclass(PcpRingMetadata)
 tree_util.register_dataclass(FlywheelForwardMetadata)
 tree_util.register_dataclass(LogitsProcessorOutput)
 # Pipeline stages exchange PPProxyTensors as the compiled input and output.

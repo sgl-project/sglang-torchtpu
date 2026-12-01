@@ -113,8 +113,9 @@ def prepare_tpu_cp_forward_batch(
     Builds the zigzag layout from the batch's CPU lengths, picks the local
     token bucket from the largest per-rank row count (identical on every
     rank), pads the request-indexed fields to the request bucket, and attaches
-    the layout to the batch. Token-indexed fields keep the global row count;
-    the compiled-forward shim gathers the local rows from them.
+    the layout to the batch. Token-indexed fields are padded to the global
+    rows (``cp_size * local_rows_padded``); the compiled-forward shim gathers
+    the local rows from them.
 
     Ring mode (``SGLANG_TPU_PCP_MODE=ring``) uses the page-aligned layout
     (``build_ring_layout``); its caller passes the ring-mode token bucketer.
@@ -159,17 +160,21 @@ def prepare_tpu_cp_forward_batch(
         device, non_blocking=True
     )
 
+    # Token-indexed fields pad to the global rows the warmup traced, so every
+    # graph input keeps one shape per local bucket (the direct tracer lifts all).
     _pad_batch_fields(
         forward_batch,
-        pad_t=None,
+        pad_t=cp_size * local_rows_padded,
         pad_b=pad_b,
         real_b=real_b,
         is_draft_extend_v2=False,
     )
-    metadata = forward_batch.attn_cp_metadata
-    metadata.per_rank_logical_token = [local_rows_padded] * cp_size
-    metadata.per_rank_actual_token = [local_rows_padded] * cp_size
-    metadata.max_rank_len = [local_rows_padded] * cp_size
+    # The TPU program reads only the per-rank rows; the per-request lists and
+    # tensors would enter a direct-traced graph at each batch's own sizes.
+    rows = [local_rows_padded] * cp_size
+    forward_batch.attn_cp_metadata = type(forward_batch.attn_cp_metadata)(
+        per_rank_logical_token=rows, per_rank_actual_token=rows, max_rank_len=rows
+    )
 
     setattr(
         forward_batch, _LAYOUT_ATTR, TpuCpBatchLayout(host=host, local_rows=local_rows)
