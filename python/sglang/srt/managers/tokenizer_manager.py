@@ -437,6 +437,7 @@ class ReqState:
     # delta directly without rebuilding the full output prefix.
     text: str = ""
     text_chunks: List[str] = dataclasses.field(default_factory=list)
+    stream_chunk_cursor: int = 0
 
     def append_text(self, chunk: str):
         if chunk:
@@ -446,7 +447,20 @@ class ReqState:
         if self.text_chunks:
             self.text += "".join(self.text_chunks)
             self.text_chunks.clear()
+            self.stream_chunk_cursor = 0
         return self.text
+
+    def pop_delta_text(self) -> str:
+        """Return text appended since the last call without rebuilding ``self.text``."""
+        chunks = self.text_chunks
+        cur = self.stream_chunk_cursor
+        n = len(chunks)
+        self.stream_chunk_cursor = n
+        if cur >= n:
+            return ""
+        if n - cur == 1:
+            return chunks[cur]
+        return "".join(chunks[cur:])
 
     def update_request_stats(
         self, request_stats: Optional[List[Optional[RequestOutputStats]]], i: int
@@ -2528,13 +2542,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # Resolve deferred text for non-incremental streaming.
             # _handle_batch_output sets "text": None on intermediate chunks
             # to avoid O(n) string rebuild per step (O(n^2) total).
+            # OpenAI streaming callers consume "delta_text" directly, so skip
+            # prefix concatenation on intermediate chunks and materialize
+            # "text" once on finish.
             if (
                 is_stream
                 and not incremental_stream
                 and "text" in out
                 and out["text"] is None
             ):
-                out["text"] = state.get_text()
+                if getattr(obj, "_stream_delta_only", False):
+                    out["delta_text"] = state.pop_delta_text()
+                    if finished:
+                        out["text"] = state.get_text()
+                else:
+                    out["text"] = state.get_text()
 
             # Flattened so the downstream finished/logging/metrics logic is shared.
             if out.get("beam_results"):
@@ -3085,6 +3107,28 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         has_beam_search = bool(getattr(recv_obj, "beam_search_output", None))
         flat_ids = getattr(recv_obj, "output_ids_flat", None)
         offsets = getattr(recv_obj, "output_ids_offsets", None)
+        metrics_collector = getattr(self, "metrics_collector", None) if enable_metrics else None
+        itl_hist = None
+        itl_bounds = None
+        itl_counts = None
+        itl_sum = 0.0
+        use_fast_collect = (
+            enable_metrics
+            and metrics_collector is not None
+            and type(self).collect_metrics is TokenizerManager.collect_metrics
+            and "collect_metrics" not in self.__dict__
+        )
+        if (
+            use_fast_collect
+            and isinstance(metrics_collector, TokenizerMetricsCollector)
+            and type(metrics_collector).observe_inter_token_latency
+            is TokenizerMetricsCollector.observe_inter_token_latency
+            and "observe_inter_token_latency" not in metrics_collector.__dict__
+        ):
+            itl_hist = metrics_collector.default_itl_histogram()
+            if itl_hist is not None:
+                itl_bounds = itl_hist._upper_bounds
+                itl_counts = [0] * len(itl_bounds)
         for i, rid in enumerate(rids):
             state = self.rid_to_state.get(rid, None)
             if state is None:
@@ -3274,7 +3318,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             "meta_info": meta_info,
                         }
                         if is_str_output:
-                            out_dict["text"] = state.get_text()
+                            out_dict["text"] = (
+                                None
+                                if getattr(state.obj, "_stream_delta_only", False)
+                                else state.get_text()
+                            )
                     else:
                         # Non-incremental intermediate: pass reference (no
                         # copy) and defer text to _wait_one_response to avoid
@@ -3375,7 +3423,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     weight_version = self.config_value("weight_version")
 
             if enable_metrics and state.obj.log_metrics:
-                self.collect_metrics(state, recv_obj, i, request_stats)
+                if use_fast_collect:
+                    itl_sum += self._collect_metrics_step(
+                        state,
+                        recv_obj,
+                        i,
+                        request_stats,
+                        itl_bounds=itl_bounds,
+                        itl_counts=itl_counts,
+                    )
+                else:
+                    self.collect_metrics(state, recv_obj, i, request_stats)
             if self.dump_requests_folder and state.finished and state.obj.log_metrics:
                 self.dump_requests(state, out_dict)
             if self.crash_dump_folder and state.finished and state.obj.log_metrics:
@@ -3384,6 +3442,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # handle_loop awaits next recv immediately
         for s in pending_notify:
             s.event.set()
+        if itl_hist is not None and (itl_sum > 0.0 or any(itl_counts)):
+            itl_hist._sum.inc(itl_sum)
+            buckets = itl_hist._buckets
+            for idx_b, cnt in enumerate(itl_counts):
+                if cnt:
+                    buckets[idx_b].inc(cnt)
 
     @staticmethod
     def _get_scheduler_first_token_time(
@@ -3777,13 +3841,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         i: int,
         request_stats: RequestOutputStats,
     ):
+        TokenizerManager._collect_metrics_step(self, state, recv_obj, i, request_stats)
+
+    def _collect_metrics_step(
+        self,
+        state: ReqState,
+        recv_obj: BatchStrOutput,
+        i: int,
+        request_stats: RequestOutputStats,
+        *,
+        itl_bounds: Optional[List[float]] = None,
+        itl_counts: Optional[List[int]] = None,
+    ) -> float:
+        itl_added = 0.0
         completion_tokens = (
             recv_obj.completion_tokens[i]
             if getattr(recv_obj, "completion_tokens", None)
             else 0
         )
 
-        labels = state.cached_metrics_labels
+        labels = getattr(state, "cached_metrics_labels", None)
         if labels is None:
             custom_labels = getattr(state.obj, "custom_labels", None)
             priority = (
@@ -3816,11 +3893,24 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
         else:
             num_new_tokens = completion_tokens - state.last_completion_tokens
-            self.metrics_collector.observe_inter_token_latency(
-                labels,
-                state.time_stats.get_interval(),
-                num_new_tokens,
-            )
+            if (
+                itl_counts is not None
+                and num_new_tokens > 0
+                and labels is self.metrics_collector.labels
+            ):
+                interval = state.time_stats.get_interval()
+                adjusted_interval = interval / num_new_tokens
+                for idx_b, bound in enumerate(itl_bounds):
+                    if adjusted_interval <= bound:
+                        itl_counts[idx_b] += num_new_tokens
+                        break
+                itl_added = interval
+            else:
+                self.metrics_collector.observe_inter_token_latency(
+                    labels,
+                    state.time_stats.get_interval(),
+                    num_new_tokens,
+                )
             if num_new_tokens != 0:
                 # On a decrease the collector drops the negative delta; restart
                 # the baseline from the new count.
@@ -3857,6 +3947,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 is_streaming=getattr(state.obj, "stream", False),
                 time_per_output_token=time_per_output_token,
             )
+        return itl_added
 
     def dump_requests(self, state: ReqState, out_dict: dict):
         if self.dump_requests_exclude_meta_keys and isinstance(

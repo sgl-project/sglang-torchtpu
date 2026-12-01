@@ -819,6 +819,7 @@ class OpenAIServingChat(OpenAIServingBase):
         wire: chat_encoding_adapters.ChatWireResponse = (
             chat_encoding_adapters.OPENAI_CHAT_WIRE
         ),
+        incremental_streaming: bool | None = None,
     ) -> AsyncGenerator[str, None]:
         """Generate SSE chunks for streaming content."""
         encoding_output = self._encoding_output()
@@ -845,12 +846,16 @@ class OpenAIServingChat(OpenAIServingBase):
                 yield chunk
             return
 
-        offset = stream_offsets.get(index, 0)
-        if get_serving().incremental_streaming_output:
-            delta = content["text"]
-        else:
-            delta = content["text"][offset:]
-            stream_offsets[index] = len(content["text"])
+        delta = content.get("delta_text")
+        if delta is None:
+            if incremental_streaming is None:
+                incremental_streaming = get_serving().incremental_streaming_output
+            if incremental_streaming:
+                delta = content["text"]
+            else:
+                offset = stream_offsets.get(index, 0)
+                delta = content["text"][offset:]
+                stream_offsets[index] = len(content["text"])
 
         # Attach logprobs to the first chunk emitted this step (reasoning,
         # tool-call, or content) so they aren't dropped when a parser is active
@@ -2366,6 +2371,12 @@ class OpenAIServingChat(OpenAIServingBase):
         raw_request: Request,
     ) -> StreamingResponse | ErrorResponse:
         """Handle streaming chat completion request"""
+        if (
+            self._encoding_output() is None
+            and request._response_parser_grammar_start is None
+            and not request._response_parser_tool_grammar
+        ):
+            adapted_request._stream_delta_only = True
         wire_response = self.chat_wire.new_response(request, created=int(time.time()))
         generator = self._generate_chat_stream(
             adapted_request, request, raw_request, wire=wire_response
@@ -2478,11 +2489,23 @@ class OpenAIServingChat(OpenAIServingBase):
 
         stream = self.tokenizer_manager.generate_request(adapted_request, raw_request)
         try:
+            serving_cfg = get_serving()
             include_usage, continuous_usage_stats = should_include_usage(
                 request.stream_options,
-                get_serving().stream_response_default_include_usage,
+                serving_cfg.stream_response_default_include_usage,
             )
             continuous_usage_stats &= wire.continuous_usage
+            incremental_streaming = serving_cfg.incremental_streaming_output
+            has_logprobs = bool(request.logprobs)
+            need_hidden = bool(request.return_hidden_states)
+            need_routed = bool(request.return_routed_experts)
+            need_cached_details = bool(request.return_cached_tokens_details)
+            need_spec_details = bool(request.return_spec_tokens_details)
+            has_response_grammar = (
+                request._response_parser_grammar_start is not None
+                or request._response_parser_tool_grammar
+            )
+            last_meta_by_index: dict[int, dict[str, Any]] = {}
 
             return_input_ids = self._should_return_input_ids(request)
             return_output_ids = self._should_return_output_ids(request)
@@ -2494,32 +2517,35 @@ class OpenAIServingChat(OpenAIServingBase):
 
             async for content in stream:
                 index = content.get("index", 0)
-
-                prompt_tokens[index] = self._reported_prompt_tokens(
-                    content["meta_info"]
-                )
-                completion_tokens[index] = content["meta_info"].get(
-                    "completion_tokens", 0
-                )
-                reasoning_tokens[index] = content["meta_info"].get(
-                    "reasoning_tokens", 0
-                )
-                cached_tokens[index] = content["meta_info"].get("cached_tokens", 0)
-                hidden_states[index] = content["meta_info"].get("hidden_states", None)
-                routed_experts[index] = content["meta_info"].get("routed_experts", None)
-                cached_tokens_details[index] = content["meta_info"].get(
-                    "cached_tokens_details", None
-                )
-                if request.return_spec_tokens_details:
-                    spec_tokens_details[index] = spec_tokens_details_from_meta_info(
-                        content["meta_info"]
-                    )
-                image_tokens[index] = content["meta_info"].get("image_tokens", 0)
-                audio_tokens[index] = content["meta_info"].get("audio_tokens", 0)
-                video_tokens[index] = content["meta_info"].get("video_tokens", 0)
-
-                finish_reason = content["meta_info"].get("finish_reason", None)
+                meta_info = content["meta_info"]
+                finish_reason = meta_info.get("finish_reason", None)
                 finish_reason_type = finish_reason["type"] if finish_reason else None
+
+                if continuous_usage_stats or finish_reason is not None:
+                    prompt_tokens[index] = self._reported_prompt_tokens(meta_info)
+                    completion_tokens[index] = meta_info.get("completion_tokens", 0)
+                    reasoning_tokens[index] = meta_info.get("reasoning_tokens", 0)
+                    cached_tokens[index] = meta_info.get("cached_tokens", 0)
+                    if need_hidden:
+                        hidden_states[index] = meta_info.get("hidden_states", None)
+                    if need_routed:
+                        routed_experts[index] = meta_info.get("routed_experts", None)
+                    if need_cached_details:
+                        cached_tokens_details[index] = meta_info.get(
+                            "cached_tokens_details", None
+                        )
+                    if need_spec_details:
+                        spec_tokens_details[index] = spec_tokens_details_from_meta_info(
+                            meta_info
+                        )
+                    if "image_tokens" in meta_info:
+                        image_tokens[index] = meta_info["image_tokens"]
+                    if "audio_tokens" in meta_info:
+                        audio_tokens[index] = meta_info["audio_tokens"]
+                    if "video_tokens" in meta_info:
+                        video_tokens[index] = meta_info["video_tokens"]
+                else:
+                    last_meta_by_index[index] = meta_info
 
                 if return_input_ids and input_ids is None:
                     # The prompt is the full, shared prompt (same across choices
@@ -2531,12 +2557,14 @@ class OpenAIServingChat(OpenAIServingBase):
                 if return_output_ids:
                     chunk_output_ids = content.get("output_ids")
                     if chunk_output_ids is not None:
-                        if get_serving().incremental_streaming_output:
+                        if incremental_streaming:
                             accumulated = output_ids.setdefault(index, [])
                             if finish_reason_type == "abort":
                                 # The abort chunk re-sends the last token plus any coalesced deltas;
                                 # keep only what brings the total up to completion_tokens.
-                                keep = completion_tokens[index] - len(accumulated)
+                                keep = completion_tokens.get(
+                                    index, meta_info.get("completion_tokens", 0)
+                                ) - len(accumulated)
                                 chunk_output_ids = chunk_output_ids[: max(keep, 0)]
                             accumulated.extend(chunk_output_ids)
                         else:
@@ -2546,9 +2574,9 @@ class OpenAIServingChat(OpenAIServingBase):
 
                 # Handle logprobs
                 choice_logprobs = None
-                if request.logprobs:
+                if has_logprobs:
                     n_prev_token = n_prev_tokens.get(index, 0)
-                    total_output_logprobs = content["meta_info"][
+                    total_output_logprobs = meta_info[
                         "output_token_logprobs_length"
                     ]
                     if n_prev_token < total_output_logprobs:
@@ -2592,7 +2620,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     # K2 templates require preserved thinking, including empty reasoning.
                     yield build_sse_content(
                         omit_null_reasoning=wire.omit_null_delta,
-                        chunk_id=wire.response_id(content["meta_info"]["id"]),
+                        chunk_id=wire.response_id(meta_info["id"]),
                         created=created,
                         model=request.model,
                         index=index,
@@ -2609,17 +2637,13 @@ class OpenAIServingChat(OpenAIServingBase):
 
                 # Settle the stop token here, where the whole generated text is
                 # known even when chunks carry only increments.
-                if (
-                    request._response_parser_grammar_start is not None
-                    or request._response_parser_tool_grammar
-                ):
-                    incremental = get_serving().incremental_streaming_output
-                    if incremental:
+                if has_response_grammar:
+                    if incremental_streaming:
                         generated_parts.setdefault(index, []).append(content["text"])
                     if finish_reason_type is not None:
                         output = (
                             "".join(generated_parts[index])
-                            if incremental
+                            if incremental_streaming
                             else content["text"]
                         )
                         text = self._settle_response_template_stop(
@@ -2644,8 +2668,35 @@ class OpenAIServingChat(OpenAIServingBase):
                     reasoning_tokens=reasoning_tokens,
                     completion_tokens=completion_tokens,
                     wire=wire,
+                    incremental_streaming=incremental_streaming,
                 ):
                     yield chunk
+
+            if not continuous_usage_stats and last_meta_by_index:
+                for idx, last_meta in last_meta_by_index.items():
+                    if idx not in completion_tokens:
+                        prompt_tokens[idx] = self._reported_prompt_tokens(last_meta)
+                        completion_tokens[idx] = last_meta.get("completion_tokens", 0)
+                        reasoning_tokens[idx] = last_meta.get("reasoning_tokens", 0)
+                        cached_tokens[idx] = last_meta.get("cached_tokens", 0)
+                        if need_hidden:
+                            hidden_states[idx] = last_meta.get("hidden_states", None)
+                        if need_routed:
+                            routed_experts[idx] = last_meta.get("routed_experts", None)
+                        if need_cached_details:
+                            cached_tokens_details[idx] = last_meta.get(
+                                "cached_tokens_details", None
+                            )
+                        if need_spec_details:
+                            spec_tokens_details[idx] = spec_tokens_details_from_meta_info(
+                                last_meta
+                            )
+                        if "image_tokens" in last_meta:
+                            image_tokens[idx] = last_meta["image_tokens"]
+                        if "audio_tokens" in last_meta:
+                            audio_tokens[idx] = last_meta["audio_tokens"]
+                        if "video_tokens" in last_meta:
+                            video_tokens[idx] = last_meta["video_tokens"]
 
             # Send finish_reason chunks for each index that completed
             for chunk in end_frames(close_open_choices=interrupted):

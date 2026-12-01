@@ -202,6 +202,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
         raw_request: Request,
     ) -> StreamingResponse | ErrorResponse:
         """Handle streaming completion request"""
+        adapted_request._stream_delta_only = True
         generator = self._generate_completion_stream(
             adapted_request, request, raw_request
         )
@@ -249,76 +250,89 @@ class OpenAIServingCompletion(OpenAIServingBase):
 
         stream_started = False
         try:
+            serving_cfg = get_serving()
             include_usage, continuous_usage_stats = should_include_usage(
                 request.stream_options,
-                get_serving().stream_response_default_include_usage,
+                serving_cfg.stream_response_default_include_usage,
             )
+            incremental_streaming = serving_cfg.incremental_streaming_output
+            has_echo = bool(request.echo)
+            has_logprobs = request.logprobs is not None
+            return_token_ids = bool(request.return_token_ids)
+            need_hidden = bool(request.return_hidden_states)
+            need_routed = bool(request.return_routed_experts)
+            need_cached_details = bool(request.return_cached_tokens_details)
+            need_spec_details = bool(request.return_spec_tokens_details)
+            model = request.model
+            last_meta_by_index: dict[int, dict[str, Any]] = {}
+            seen_indices: set[int] = set()
 
             async for content in self.tokenizer_manager.generate_request(
                 adapted_request, raw_request
             ):
                 index = content.get("index", 0)
-
-                text = content["text"]
-                prompt_tokens[index] = content["meta_info"].get("prompt_tokens", 0)
-                completion_tokens[index] = content["meta_info"].get(
-                    "completion_tokens", 0
-                )
-                reasoning_tokens[index] = content["meta_info"].get(
-                    "reasoning_tokens", 0
-                )
-                cached_tokens[index] = content["meta_info"].get("cached_tokens", 0)
-                hidden_states[index] = content["meta_info"].get("hidden_states", None)
-                routed_experts[index] = content["meta_info"].get("routed_experts", None)
-                cached_tokens_details[index] = content["meta_info"].get(
-                    "cached_tokens_details", None
-                )
-                if request.return_spec_tokens_details:
-                    spec_tokens_details[index] = spec_tokens_details_from_meta_info(
-                        content["meta_info"]
-                    )
-
-                finish_reason = content["meta_info"].get("finish_reason", None)
+                meta_info = content["meta_info"]
+                finish_reason = meta_info.get("finish_reason")
                 finish_reason_type = finish_reason["type"] if finish_reason else None
 
-                is_first_chunk = index not in stream_offsets
-                offset = stream_offsets.get(index, 0)
-                # Handle echo for first chunk
-                if is_first_chunk:  # The first chunk
-                    if request.echo:
-                        echo_text = self._get_echo_text(request, index)
-                        text = echo_text + text
+                if continuous_usage_stats or finish_reason is not None:
+                    prompt_tokens[index] = meta_info.get("prompt_tokens", 0)
+                    completion_tokens[index] = meta_info.get("completion_tokens", 0)
+                    reasoning_tokens[index] = meta_info.get("reasoning_tokens", 0)
+                    cached_tokens[index] = meta_info.get("cached_tokens", 0)
+                    if need_hidden:
+                        hidden_states[index] = meta_info.get("hidden_states", None)
+                    if need_routed:
+                        routed_experts[index] = meta_info.get("routed_experts", None)
+                    if need_cached_details:
+                        cached_tokens_details[index] = meta_info.get(
+                            "cached_tokens_details", None
+                        )
+                    if need_spec_details:
+                        spec_tokens_details[index] = spec_tokens_details_from_meta_info(
+                            meta_info
+                        )
+                else:
+                    last_meta_by_index[index] = meta_info
+
+                is_first_chunk = index not in seen_indices
+                if is_first_chunk:
+                    seen_indices.add(index)
+
+                delta = content.get("delta_text")
+                if delta is None:
+                    text = content["text"]
+                    if is_first_chunk and has_echo:
+                        text = self._get_echo_text(request, index) + text
+                    if incremental_streaming:
+                        delta = text
+                    else:
+                        offset = stream_offsets.get(index, 0)
+                        delta = text[offset:]
+                    stream_offsets[index] = len(content["text"])
+                elif is_first_chunk and has_echo:
+                    delta = self._get_echo_text(request, index) + delta
 
                 # Handle logprobs
                 logprobs = None
-                if request.logprobs is not None:
+                if has_logprobs:
                     # The first chunk and echo is enabled.
-                    if is_first_chunk and request.echo and request.logprobs:
-                        input_token_logprobs = content["meta_info"][
-                            "input_token_logprobs"
-                        ]
-                        input_top_logprobs = content["meta_info"].get(
-                            "input_top_logprobs", None
-                        )
+                    if is_first_chunk and has_echo and request.logprobs:
+                        input_token_logprobs = meta_info["input_token_logprobs"]
+                        input_top_logprobs = meta_info.get("input_top_logprobs", None)
                     else:
                         input_token_logprobs = None
                         input_top_logprobs = None
 
                     n_prev_token = n_prev_tokens.get(index, 0)
-                    total_output_logprobs = content["meta_info"][
-                        "output_token_logprobs_length"
-                    ]
+                    total_output_logprobs = meta_info["output_token_logprobs_length"]
                     if (
                         n_prev_token < total_output_logprobs
                         or input_token_logprobs is not None
                     ):
-                        output_token_logprobs = content["meta_info"][
-                            "output_token_logprobs"
-                        ]
-                        output_top_logprobs = content["meta_info"].get(
-                            "output_top_logprobs", []
-                        )
-                        if not get_serving().incremental_streaming_output:
+                        output_token_logprobs = meta_info["output_token_logprobs"]
+                        output_top_logprobs = meta_info.get("output_top_logprobs", [])
+                        if not incremental_streaming:
                             output_token_logprobs = output_token_logprobs[
                                 n_prev_token:total_output_logprobs
                             ]
@@ -336,9 +350,9 @@ class OpenAIServingCompletion(OpenAIServingBase):
 
                 chunk_token_ids = None
                 chunk_prompt_token_ids = None
-                if request.return_token_ids:
+                if return_token_ids:
                     output_ids = content["output_ids"]
-                    if not get_serving().incremental_streaming_output:
+                    if not incremental_streaming:
                         n_prev_token_id = n_prev_token_ids.get(index, 0)
                         chunk_token_ids = output_ids[n_prev_token_id:]
                         n_prev_token_ids[index] = len(output_ids)
@@ -346,13 +360,6 @@ class OpenAIServingCompletion(OpenAIServingBase):
                         chunk_token_ids = output_ids
                     if is_first_chunk:
                         chunk_prompt_token_ids = content.get("prompt_token_ids")
-
-                # Generate delta
-                if get_serving().incremental_streaming_output:
-                    delta = text
-                else:
-                    delta = text[offset:]
-                stream_offsets[index] = len(content["text"])
 
                 # Abort with an explicit error status_code is a system error
                 # (timeout, OOM, validation): emit a streaming error chunk.
@@ -374,7 +381,7 @@ class OpenAIServingCompletion(OpenAIServingBase):
 
                 matched_stop = (
                     finish_reason["matched"]
-                    if finish_reason and "matched" in finish_reason
+                    if finish_reason is not None and "matched" in finish_reason
                     else None
                 )
                 if logprobs is None:
@@ -388,9 +395,9 @@ class OpenAIServingCompletion(OpenAIServingBase):
                         else None
                     )
                     yield build_completion_sse_content(
-                        chunk_id=content["meta_info"]["id"],
+                        chunk_id=meta_info["id"],
                         created=created,
-                        model=request.model,
+                        model=model,
                         index=index,
                         text=delta,
                         finish_reason=finish_reason_type,
@@ -410,11 +417,11 @@ class OpenAIServingCompletion(OpenAIServingBase):
                         prompt_token_ids=chunk_prompt_token_ids,
                     )
                     chunk = CompletionStreamResponse(
-                        id=content["meta_info"]["id"],
+                        id=meta_info["id"],
                         created=created,
                         object="text_completion",
                         choices=[choice_data],
-                        model=request.model,
+                        model=model,
                     )
 
                     # Add usage stats if continuous_usage_stats is enabled
@@ -427,6 +434,26 @@ class OpenAIServingCompletion(OpenAIServingBase):
 
                     yield f"data: {chunk.model_dump_json()}\n\n"
                 stream_started = True
+
+            if not continuous_usage_stats and last_meta_by_index:
+                for idx, last_meta in last_meta_by_index.items():
+                    if idx not in completion_tokens:
+                        prompt_tokens[idx] = last_meta.get("prompt_tokens", 0)
+                        completion_tokens[idx] = last_meta.get("completion_tokens", 0)
+                        reasoning_tokens[idx] = last_meta.get("reasoning_tokens", 0)
+                        cached_tokens[idx] = last_meta.get("cached_tokens", 0)
+                        if need_hidden:
+                            hidden_states[idx] = last_meta.get("hidden_states", None)
+                        if need_routed:
+                            routed_experts[idx] = last_meta.get("routed_experts", None)
+                        if need_cached_details:
+                            cached_tokens_details[idx] = last_meta.get(
+                                "cached_tokens_details", None
+                            )
+                        if need_spec_details:
+                            spec_tokens_details[idx] = spec_tokens_details_from_meta_info(
+                                last_meta
+                            )
 
             if request.return_hidden_states and hidden_states:
                 for index, choice_hidden_states in hidden_states.items():
