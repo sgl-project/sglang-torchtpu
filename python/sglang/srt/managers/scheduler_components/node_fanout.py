@@ -2,9 +2,9 @@
 
 The tokenizer puts multimodal tensors in shared memory on the source node.
 Node leaders exchange the request metadata, then the tensor bytes, split across
-parallel Gloo groups. Each remote leader receives into a shared-memory segment
-and repoints the handles before broadcasting the small requests to its local
-ranks.
+parallel Gloo groups; a small batch of several tensors goes packed in one call.
+Each remote leader receives into a shared-memory segment and repoints the
+handles before broadcasting the small requests to its local ranks.
 Tensors that could not be put in shared memory keep using the existing tensor
 buffer broadcast, including within each node.
 
@@ -158,12 +158,15 @@ class NodeFanoutBroadcaster:
             offsets.append(total)
             total += _page_align(size)
         total = max(total, 1)
-        # Every leader derives the same split from the broadcast metadata.
+        # Every leader derives the same plan from the broadcast metadata.
         streams = _split_streams(sizes, len(self._stream_groups))
+        # On one stream, each tensor costs a blocking Gloo call; packing a small
+        # batch of several tensors at the receivers' offsets sends one.
+        pack = len(streams) == 1 and len(slots) > 1
         if self._rank == self._src:
-            # Send straight from the tokenizer's mappings. A segment that failed
-            # to open sends zeros so the leaders stay in step.
-            # _finalize_shm_features then rejects the request on every rank.
+            # Send from the tokenizer's mappings. A segment that failed to open
+            # sends zeros so the leaders stay in step. _finalize_shm_features
+            # then rejects the request on every rank.
             sources = []
             for slot, size in zip(slots, sizes):
                 tensor = slot.get().tensor
@@ -173,14 +176,19 @@ class NodeFanoutBroadcaster:
                     else tensor.view(torch.uint8).reshape(-1)
                 )
                 del tensor
-            self._broadcast_streams(streams, lambda i, a, b: sources[i][a:b])
+            if not pack:
+                self._broadcast_streams(streams, lambda i, a, b: sources[i][a:b])
+                return
+            packed = torch.empty(total, dtype=torch.uint8)
+            for source, offset in zip(sources, offsets):
+                packed[offset : offset + source.numel()].copy_(source)
+            dist.broadcast(packed, src=self._src, group=self._leader_group)
             return
         shm = _allocate_segment(total)
         if shm is None:
             # Stay in step with the other leaders, then leave pointers that fail
             # to open, so _finalize_shm_features rejects the request on all ranks.
-            scratch = torch.empty(total, dtype=torch.uint8)
-            self._broadcast_streams(streams, _at_offsets(scratch, offsets))
+            self._receive(torch.empty(total, dtype=torch.uint8), offsets, streams, pack)
             for slot in slots:
                 pointer = slot.get()
                 slot.set(
@@ -192,7 +200,7 @@ class NodeFanoutBroadcaster:
         try:
             # Receive straight into this node's segment: no extra copy.
             segment = torch.frombuffer(shm.buf, dtype=torch.uint8)
-            self._broadcast_streams(streams, _at_offsets(segment, offsets))
+            self._receive(segment[:total], offsets, streams, pack)
             del segment
             for slot, offset in zip(slots, offsets):
                 pointer = slot.get()
@@ -208,6 +216,15 @@ class NodeFanoutBroadcaster:
         finally:
             shm.close()
 
+    def _receive(
+        self, buffer: torch.Tensor, offsets: List[int], streams: _Streams, pack: bool
+    ) -> None:
+        """Receive into ``buffer``, which holds tensor i at ``offsets[i]``."""
+        if pack:
+            dist.broadcast(buffer, src=self._src, group=self._leader_group)
+        else:
+            self._broadcast_streams(streams, _at_offsets(buffer, offsets))
+
     def _broadcast_streams(
         self, streams: _Streams, piece: Callable[[int, int, int], torch.Tensor]
     ) -> None:
@@ -221,8 +238,10 @@ class NodeFanoutBroadcaster:
                     group=self._stream_groups[j],
                 )
 
-        futures = [self._stream_pool.submit(run, j) for j in range(1, len(streams))]
+        futures = []
         try:
+            for j in range(1, len(streams)):
+                futures.append(self._stream_pool.submit(run, j))
             if streams:
                 run(0)
         finally:
