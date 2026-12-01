@@ -328,6 +328,39 @@ class TestVictimMessages(CustomTestCase):
         prefill._dispatch(sent_frames(decode)[-1][1])
         self.assertTrue(prefill.dram_offload_channel.victim_reply(3))
 
+    def test_tail_push_travels_under_its_own_tag_and_its_decline_says_why(self):
+        """A decode from before tail pushes drops their tag instead of reading
+        the pushed pages as the session's first ones."""
+        prefill, decode = prefill_manager(), decode_manager()
+        self.assertTrue(
+            prefill.dram_offload_channel.send_victim_push(
+                decode=("10.0.0.2", 5555),
+                prefill="ab",
+                seq=4,
+                tokens=[1, 2, 3, 4],
+                blocks=[9],
+                uuid=5,
+                extra_key=None,
+                cache_salt=None,
+                first_page=3,
+            )
+        )
+        ((_, frames),) = sent_frames(prefill)
+        self.assertEqual(bytes(frames[0]), MessageTag.VICTIM_TAIL_PUSH)
+        decode._dispatch(frames)
+        push = decode.dram_offload_channel.take_push(("ab", 4))
+        self.assertEqual(
+            (push.tokens, push.blocks, push.first_page), ([1, 2, 3, 4], [9], 3)
+        )
+        decode.dram_offload_channel.send_victim_ack(
+            endpoint=push.ack_endpoint, seq=4, stored=False, prefix_missing=True
+        )
+        prefill._dispatch(sent_frames(decode)[-1][1])
+        self.assertIs(prefill.dram_offload_channel.victim_reply(4), False)
+        self.assertTrue(prefill.dram_offload_channel.victim_prefix_missing(4))
+        prefill.dram_offload_channel.forget_victim(4)
+        self.assertFalse(prefill.dram_offload_channel.victim_prefix_missing(4))
+
     def test_answer_to_a_push_that_is_no_longer_open_is_dropped(self):
         prefill = prefill_manager()
         prefill.dram_offload_channel.forget_victim(3)
