@@ -7,6 +7,9 @@ import torch
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.experimental.speculative.spec_ops import (
+    TARGET_CANDIDATES,
+    accept_simulated_real_step,
+    accept_simulated_real_top_k_step,
     simulated_real_draft_accept_inputs,
 )
 
@@ -53,6 +56,31 @@ class TestSimulatedRealDraftAcceptInputs(CustomTestCase):
         )
         self.assertEqual(num_correct.tolist(), [0])
         self.assertEqual(bonus.tolist(), [7])
+
+    def test_accept_steps_commit_drafts_then_target_bonus(self):
+        # bs=2, N=3: request 0 accepts 2 drafts, request 1 is capped at 1 verifiable draft.
+        draft = torch.tensor([[5, 6, 7], [8, 9, 4]], dtype=torch.int64)
+        target = torch.tensor([[50, 51, 52, 53], [60, 61, 62, 63]], dtype=torch.int64)
+        forced = torch.tensor([2, 3], dtype=torch.int64)
+        caps = torch.tensor([3, 1], dtype=torch.int32)
+        seq_lens = torch.tensor([100, 200], dtype=torch.int64)
+        live = torch.tensor([True, True])
+        vocab = 64
+        logits = torch.nn.functional.one_hot(target.reshape(-1), vocab).float()
+        top_ids = torch.zeros((8, TARGET_CANDIDATES), dtype=torch.int32)
+        top_ids[:, 0] = target.reshape(-1).to(torch.int32)
+        args = (draft, forced, caps, seq_lens, live)
+        for out in (
+            accept_simulated_real_step(logits, *args),
+            accept_simulated_real_top_k_step(top_ids, *args),
+        ):
+            self.assertEqual(out.num_correct_drafts.tolist(), [2, 1])
+            self.assertEqual(out.bonus_tokens.tolist(), [52, 61])
+            self.assertEqual(
+                out.accept_tokens.tolist(), [[5, 6, 52, -1], [8, 61, -1, -1]]
+            )
+            self.assertEqual(out.accept_lens.tolist(), [3, 2])
+            self.assertEqual(out.next_seq_lens.tolist(), [103, 202])
 
 
 if __name__ == "__main__":

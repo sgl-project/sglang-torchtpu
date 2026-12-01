@@ -117,6 +117,8 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     accept_greedy_top_k_step,
     accept_sampled_filtered_step,
     accept_sampled_step,
+    accept_simulated_real_step,
+    accept_simulated_real_top_k_step,
     accept_target_only_step,
     accept_top_k_candidates_step,
     build_verify_tokens,
@@ -124,7 +126,6 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     live_result_rows,
     pad_state_rows,
     select_window_rows,
-    simulated_real_draft_accept_inputs,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
     AcceptResult,
@@ -554,9 +555,36 @@ class TpuSpecWorker(BaseSpecWorker):
                 # The generic spec-op context only knows the active width. The
                 # worker owns the full-capacity candidate shape used in serving.
                 self.warmup_step_rows(pbs, width)
+                if self._simulate_acc_len > 0 and self._simulate_real_tokens:
+                    self._warmup_simulated_real_accept(pbs, width)
                 # Eager ops compile per input layout, so bump finalize_accept's output.
                 next_seq_lens = self._warmup_accept(pbs, width).next_seq_lens
                 materialize((next_seq_lens + width).to(torch.int32))
+
+    def _warmup_simulated_real_accept(self, padded_bs: int, width: int) -> None:
+        """The real-draft-token accept program _accept runs at one bucket and verify width."""
+        draft_tokens = torch.zeros(
+            (padded_bs, width - 1), dtype=torch.int64, device=self.device
+        )
+        args = (
+            draft_tokens,
+            self._device_zeros(padded_bs),
+            torch.full((padded_bs,), width - 1, dtype=torch.int32, device=self.device),
+            self._device_zeros(padded_bs),
+            torch.ones((padded_bs,), dtype=torch.bool, device=self.device),
+        )
+        rows = padded_bs * width
+        if self._verify_top_k_width is not None:
+            top_ids = torch.zeros(
+                (rows, TARGET_CANDIDATES), dtype=torch.int32, device=self.device
+            )
+            warmup_compiled_op(accept_simulated_real_top_k_step, top_ids, *args)
+        else:
+            vocab_size = self.target_worker.model_runner.model_config.vocab_size
+            logits = torch.zeros(
+                (rows, vocab_size), dtype=torch.float32, device=self.device
+            )
+            warmup_compiled_op(accept_simulated_real_step, logits, *args)
 
     def _zero_window(self, padded_bs: int) -> torch.Tensor:
         return torch.zeros(
@@ -778,6 +806,9 @@ class TpuSpecWorker(BaseSpecWorker):
         if self._verify_top_k_width is None:
             return LogitsOutputMode.FULL_VOCAB
         if self._simulate_acc_len > 0:
+            # real-draft-token reads only the target's top-1, which the top-k carries.
+            if self._simulate_real_tokens:
+                return LogitsOutputMode.DISTRIBUTED_TOP_K
             return LogitsOutputMode.FULL_VOCAB
         if bucket.temperatures is None or draft_result.draft_candidates is not None:
             return LogitsOutputMode.DISTRIBUTED_TOP_K
@@ -794,24 +825,18 @@ class TpuSpecWorker(BaseSpecWorker):
         state = bucket.state
         if self._simulate_acc_len > 0 and self._simulate_real_tokens:
             forced_correct, _, _ = self._simulated_accept(draft_tokens.shape[0])
-            if logits_output.has_next_token_global_top_k:
-                target_argmax = logits_output.next_token_global_top_k_token_ids[:, 0]
-            else:
-                target_argmax = torch.argmax(logits_output.next_token_logits, dim=-1)
-            bs, n = draft_tokens.shape
-            num_correct_drafts, bonus_tokens = simulated_real_draft_accept_inputs(
-                target_argmax.reshape(bs, n + 1),
+            args = (
                 draft_tokens,
                 forced_correct,
                 draft_result.num_verify_drafts,
-            )
-            return finalize_accept(
-                draft_tokens,
-                num_correct_drafts,
-                bonus_tokens,
                 state.seq_lens,
                 bucket.live_mask,
             )
+            if logits_output.has_next_token_global_top_k:
+                return accept_simulated_real_top_k_step(
+                    logits_output.next_token_global_top_k_token_ids, *args
+                )
+            return accept_simulated_real_step(logits_output.next_token_logits, *args)
         num_rows = draft_tokens.shape[0] * self.num_verify_rows
         if logits_output.has_next_token_global_top_k:
             top_logits = logits_output.next_token_global_top_k_logits
