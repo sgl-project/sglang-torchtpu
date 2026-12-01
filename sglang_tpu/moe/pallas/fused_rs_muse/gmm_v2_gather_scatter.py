@@ -1049,6 +1049,7 @@ def inner_kernel(
                 quant_otf: bool = False,
                 col_size_override: int | None = None,
                 allow_w_fp8_cache: bool = True,
+                rhs_global_scale: Any = None,
             ) -> jax.Array:
                 col_size = (
                     (end_n - start_n)
@@ -1156,6 +1157,7 @@ def inner_kernel(
                         pair_k512_unpack=(scoped_w4a8_mode == 7),
                         skip_lhs_scale_mul=_skip_lhs_sc,
                         k_chain=w4a8_k_chain,
+                        rhs_global_scale=rhs_global_scale,
                     )
                 if use_scoped_w4a8_refs:
                     if _two_level_pow2 >= 1:
@@ -1686,8 +1688,16 @@ def inner_kernel(
                             and w4a8_k_chain == 0
                             and rhs_qbs >= 256
                             and (cfgs.tiles.tile_k % rhs_qbs == 0)
-                            and (cfgs.tiles.tile_k // rhs_qbs) >= 8
-                            and (cfgs.tiles.tile_k // rhs_qbs) % 8 == 0
+                            and (
+                                (
+                                    (cfgs.tiles.tile_k // rhs_qbs) >= 8
+                                    and (cfgs.tiles.tile_k // rhs_qbs) % 8 == 0
+                                )
+                                or (
+                                    rhs_qbs >= 2048
+                                    and (cfgs.tiles.tile_k // rhs_qbs) >= 1
+                                )
+                            )
                             and cfgs.rhs_cfgs.has_scale
                             and gs_gate_ref is not None
                             and gs_up_ref is not None
@@ -1698,7 +1708,59 @@ def inner_kernel(
                             and _skip_lhs_sc
                             and q_block_size >= cfgs.tiles.tile_k
                         )
-                        for s_n in range(0, half_tile_n, strip_step):
+                        _use_g1_u8_tail = (
+                            _can_fold_g1_bf16_silu
+                            and scoped_w4a8_mode == 8
+                            and cfgs.tiles.tile_m < 256
+                            and rhs_qbs >= 2048
+                            and half_tile_n % (8 * strip_step) == 0
+                            and (has_prequant_lhs or use_fast_lhs_q)
+                        )
+                        if _use_g1_u8_tail:
+                            _n_blk_g1 = half_tile_n // (8 * strip_step)
+
+                            def _g1_u8_fold_fori(bi, _):
+                                for _sub in range(8):
+                                    _sn = (bi * 8 + _sub) * strip_step
+                                    _un = half_tile_n + _sn
+                                    gate_raw = _compute_strip_acc(
+                                        _sn,
+                                        _sn + strip_step,
+                                        col_size_override=strip_step,
+                                        rhs_global_scale=gs_gate_val,
+                                    )
+                                    up_raw = _compute_strip_acc(
+                                        _un,
+                                        _un + strip_step,
+                                        col_size_override=strip_step,
+                                        rhs_global_scale=gs_up_val,
+                                    )
+                                    gate_b16 = gate_raw.astype(jnp.bfloat16)
+                                    up_b16 = up_raw.astype(jnp.bfloat16)
+                                    prod_b16 = (
+                                        gate_b16
+                                        * jax.nn.sigmoid(
+                                            gate_b16.astype(jnp.float32)
+                                        ).astype(jnp.bfloat16)
+                                        * up_b16
+                                    )
+                                    tiled_out_ref[:, pl.ds(_sn, strip_step)] = (
+                                        jnp.clip(
+                                            prod_b16,
+                                            -jnp.bfloat16(448.0),
+                                            jnp.bfloat16(448.0),
+                                        ).astype(tiled_out_ref.dtype)
+                                    )
+                                return _
+
+                            lax.fori_loop(
+                                0, _n_blk_g1, _g1_u8_fold_fori, jnp.int32(0)
+                            )
+                        for s_n in (
+                            ()
+                            if _use_g1_u8_tail
+                            else range(0, half_tile_n, strip_step)
+                        ):
                             e_n = min(half_tile_n, s_n + strip_step)
                             col_w = e_n - s_n
                             if _can_fold_g1_bf16_silu:
