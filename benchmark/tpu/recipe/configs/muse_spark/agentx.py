@@ -396,10 +396,8 @@ def config_for(
             {
                 "SGLANG_SIMULATE_ACC_LEN": GOLDEN_AL[verify - 1],
                 "SGLANG_SIMULATE_ACC_METHOD": "match-expected",
-                # The experimental worker only simulates with fixed draft tokens.
-                "SGLANG_SIMULATE_ACC_TOKEN_MODE": "fixed"
-                if exp_worker
-                else "real-draft-token",
+                # Real draft tokens, as InferenceX's driver sets: fixed ones never close <think>.
+                "SGLANG_SIMULATE_ACC_TOKEN_MODE": "real-draft-token",
             }
         )
     if mk_decode:
