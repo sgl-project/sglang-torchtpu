@@ -90,7 +90,7 @@ def _uses_swabatch_group(
         and (not kv_pack_dense2 or cfg.dense2_group)
         and not cfg.fp8_dots
         and probe is None
-        and b_tokens >= 32
+        and b_tokens >= 8
         and b_tokens % cfg.swabatch_group_size == 0
         and max_num_seqs == b_tokens
     )
@@ -1727,6 +1727,8 @@ def _start_swabatch_group_dmas(
     """Starts fixed-byte (group_sz * w_pg) HBM->VMEM page DMAs for one swabatch group."""
     sem = bkv_sems.at[slot]
     n_phys_pages = kv_cache_hbm_ref.shape[0]
+    safe_pg = jnp.clip(page_indices_ref[num_page_indices - 1], 0, n_phys_pages - 1)
+    sub_info = []
     for sub in range(group_sz):
         seq = group_sz * g_idx + sub
         _, act, _, _, _, npg, pb = _rpad_seq_info(
@@ -1743,12 +1745,16 @@ def _start_swabatch_group_dmas(
         act_seq = (seq < n_active) & act
         pb_safe = jnp.where(act_seq, jnp.clip(pb, 0, num_page_indices - 1), jnp.int32(0))
         pg0 = jnp.clip(page_indices_ref[pb_safe], 0, n_phys_pages - 1)
+        safe_pg = jnp.where(act_seq, pg0, safe_pg)
+        sub_info.append((act_seq, npg, pb_safe, pg0))
+    for sub, (act_seq, npg, pb_safe, pg0) in enumerate(sub_info):
+        sub_fallback = jnp.where(act_seq, pg0, safe_pg)
         for p_i in range(w_pg):
             pg_idx = jnp.clip(pb_safe + p_i, 0, num_page_indices - 1)
             pg = jnp.where(
                 act_seq & (p_i < npg),
                 jnp.clip(page_indices_ref[pg_idx], 0, n_phys_pages - 1),
-                pg0,
+                sub_fallback,
             )
             pltpu.make_async_copy(
                 kv_cache_hbm_ref.at[pl.ds(pg, 1)],
