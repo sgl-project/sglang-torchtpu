@@ -690,6 +690,78 @@ def accept_drafts_target_only(
     )
 
 
+def simulated_real_draft_accept_inputs(
+    target_argmax: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    num_correct_drafts: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token: forced accept length, real tokens.
+
+    Upstream spec_utils rule: accepted rows commit the draft's own tokens and the bonus is
+    the target's token at the first unaccepted row. Traced inside the accept_simulated_real
+    steps, so serving runs no eager op for it.
+
+    Args:
+        target_argmax: [bs, N + 1] the target's greedy token id at each verify row.
+        draft_tokens: [bs, N] the draft tokens verified this step; sets the bonus dtype.
+        num_correct_drafts: [bs] int64 forced accepted drafts, from the accept-length sampler.
+        num_verify_drafts: [bs] drafts each request can verify this step; caps the above.
+
+    Returns:
+        num_correct_drafts clamped to num_verify_drafts (int64), and the [bs] bonus tokens
+        in draft_tokens' dtype.
+    """
+    num_correct = torch.minimum(
+        num_correct_drafts, num_verify_drafts.to(num_correct_drafts.dtype)
+    )
+    # int32 one-hot pick: no advanced-index gather, int64 lanes are emulated on TPU.
+    bonus = pick(target_argmax.to(torch.int32), num_correct.to(torch.int32))
+    return num_correct, bonus.to(draft_tokens.dtype)
+
+
+@compiled_op()
+def accept_simulated_real_top_k_step(
+    top_ids: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    num_correct_drafts: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+    rng_step: torch.Tensor,
+) -> tuple[AcceptResult, torch.Tensor]:
+    """real-draft-token accept on the verify's top-k ids; the worker warms it."""
+    bs, n = draft_tokens.shape
+    target_argmax = top_ids[:, 0].view(bs, n + 1)
+    num_correct, bonus = simulated_real_draft_accept_inputs(
+        target_argmax, draft_tokens, num_correct_drafts, num_verify_drafts
+    )
+    # Committed drafts are sampled off rng_step: advance it as the real accept steps do.
+    accept = _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
+    return accept, rng_step + 1
+
+
+@compiled_op()
+def accept_simulated_real_step(
+    target_logits: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    num_correct_drafts: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+    rng_step: torch.Tensor,
+) -> tuple[AcceptResult, torch.Tensor]:
+    """real-draft-token accept on full-vocab verify logits; the worker warms it."""
+    bs, n = draft_tokens.shape
+    target_argmax = torch.argmax(target_logits, dim=-1).view(bs, n + 1)
+    num_correct, bonus = simulated_real_draft_accept_inputs(
+        target_argmax, draft_tokens, num_correct_drafts, num_verify_drafts
+    )
+    # Committed drafts are sampled off rng_step: advance it as the real accept steps do.
+    accept = _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
+    return accept, rng_step + 1
+
+
 @compiled_op(warmup=lambda ctx: _finalize_warmup_args(ctx))
 def finalize_accept(
     draft_tokens: torch.Tensor,
