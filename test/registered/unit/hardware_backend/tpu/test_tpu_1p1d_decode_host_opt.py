@@ -6229,5 +6229,298 @@ class TestTpu1P1DWave50HostOpt(CustomTestCase):
             self.assertIs(tok_obj.input_ids, ids_arr)
 
 
+class TestTpu1P1DWave51HostOpt(CustomTestCase):
+    def test_detokenizer_rust_decode_batch_matches_hf_and_falls_back(self):
+        from array import array
+        from tokenizers import Tokenizer
+        from tokenizers.decoders import ByteLevel as ByteLevelDecoder
+        from tokenizers.models import BPE, WordLevel
+        from tokenizers.pre_tokenizers import ByteLevel
+        from tokenizers.trainers import BpeTrainer
+        from transformers import PreTrainedTokenizerFast
+        from sglang.srt.managers.detokenizer_manager import (
+            DetokenizerManager,
+            _rust_decode_batch_backend,
+        )
+        from sglang.srt.managers.incremental_detokenize import (
+            DetokenizeHeader,
+            DetokenizeStateTable,
+        )
+        from sglang.srt.managers.io_struct import BatchTokenIDOutput, flatten_output_ids
+        from sglang.srt.runtime_context import get_context
+
+        tok = Tokenizer(BPE(unk_token="<unk>"))
+        tok.pre_tokenizer = ByteLevel(add_prefix_space=False)
+        tok.decoder = ByteLevelDecoder()
+        tok.train_from_iterator(
+            ["The quick brown fox jumps over the lazy dog. " * 20],
+            trainer=BpeTrainer(vocab_size=300, special_tokens=["<unk>", "<eos>"]),
+        )
+        fast_bpe = PreTrainedTokenizerFast(tokenizer_object=tok, eos_token="<eos>")
+        self.assertIs(_rust_decode_batch_backend(fast_bpe), fast_bpe._tokenizer)
+
+        # Subclass overriding decode falls back cleanly.
+        class CustomDecodeFast(PreTrainedTokenizerFast):
+            def decode(self, *args, **kwargs):
+                return super().decode(*args, **kwargs)
+
+        self.assertIsNone(_rust_decode_batch_backend(CustomDecodeFast(tokenizer_object=tok)))
+
+        # Non-BPE with clean_up_tokenization_spaces=True falls back cleanly.
+        wl = Tokenizer(WordLevel(vocab={"<unk>": 0, "hello": 1}, unk_token="<unk>"))
+        fast_wl = PreTrainedTokenizerFast(
+            tokenizer_object=wl, clean_up_tokenization_spaces=True
+        )
+        self.assertIsNone(_rust_decode_batch_backend(fast_wl))
+
+        # Parity across single-token fast path, mixed skip_special_tokens, OOV clamp, and stop trim.
+        sample_ids = fast_bpe("Hello quick brown fox")["input_ids"]
+        eos_id = fast_bpe.eos_token_id
+        with get_context().override_server_args(kv_canary="none"):
+            results = {}
+            for name, disable_batch in (("fast", False), ("ref", True)):
+                dm = DetokenizerManager.__new__(DetokenizerManager)
+                dm.tokenizer = fast_bpe
+                dm.vocab_size = len(fast_bpe)
+                dm.disable_tokenizer_batch_decode = disable_batch
+                dm.is_tool_call_parser_gpt_oss = False
+                dm.tool_close_token_ids = frozenset()
+                dm.detokenize_state_table = DetokenizeStateTable(capacity=32)
+
+                h0 = DetokenizeHeader(
+                    prompt_tail_ids=array("q", [-101, sample_ids[0]]),
+                    skip_special_tokens=True,
+                    spaces_between_special_tokens=True,
+                    no_stop_trim=False,
+                    http_worker_ipc=None,
+                )
+                h1 = DetokenizeHeader(
+                    prompt_tail_ids=array("q", [sample_ids[0]]),
+                    skip_special_tokens=False,
+                    spaces_between_special_tokens=True,
+                    no_stop_trim=False,
+                    http_worker_ipc=None,
+                )
+                step_rows = [
+                    ([sample_ids[1]], h0, None, 1, [eos_id, sample_ids[1]], h1, None, 2),
+                    ([eos_id], None, None, 2, [sample_ids[2]], None, None, 3),
+                    ([sample_ids[2]], None, {"type": "stop", "matched": sample_ids[2]}, 3, [], None, {"type": "length"}, 3),
+                ]
+                out_texts = []
+                for idx_s, row in enumerate(step_rows):
+                    ids0, hdr0, fr0, ct0, ids1, hdr1, fr1, ct1 = row
+                    flat, offs = flatten_output_ids([ids0, ids1])
+                    batch = BatchTokenIDOutput(
+                        rids=["r0", "r1"],
+                        http_worker_ipcs=None,
+                        finished_reasons=[fr0, fr1],
+                        output_ids_flat=flat,
+                        output_ids_offsets=offs,
+                        detokenize_headers=[hdr0, hdr1] if idx_s == 0 else None,
+                        reasoning_tokens=[0, 0],
+                        completion_tokens=[ct0, ct1],
+                        input_token_logprobs_val=None,
+                        input_token_logprobs_idx=None,
+                        output_token_logprobs_val=None,
+                        output_token_logprobs_idx=None,
+                        input_top_logprobs_val=None,
+                        input_top_logprobs_idx=None,
+                        output_top_logprobs_val=None,
+                        output_top_logprobs_idx=None,
+                        input_token_ids_logprobs_val=None,
+                        input_token_ids_logprobs_idx=None,
+                        output_token_ids_logprobs_val=None,
+                        output_token_ids_logprobs_idx=None,
+                        output_token_entropy_val=None,
+                        output_token_sampling_mask=None,
+                        output_hidden_states=None,
+                        routed_experts=None,
+                        indexer_topk=None,
+                        placeholder_tokens_idx=None,
+                        placeholder_tokens_val=None,
+                        customized_info=None,
+                    )
+                    out_texts.append(dm.handle_batch_token_id_out(batch).output_strs)
+                results[name] = out_texts
+            self.assertEqual(results["fast"], results["ref"])
+
+    def test_tokenizer_manager_cached_time_stats_metrics_labels_and_wv_refresh(self):
+        import asyncio
+        from array import array
+        from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
+        from sglang.srt.managers.io_struct import (
+            BatchStrOutput,
+            GenerateReqInput,
+            RequestOutputStats,
+        )
+        from sglang.srt.managers.tokenizer_manager import ReqState, TokenizerManager
+        from sglang.srt.observability.metrics_collector import TokenizerMetricsCollector
+        from sglang.srt.observability.req_time_stats import (
+            APIServerReqTimeStats,
+            SchedulerOutputTimeStats,
+        )
+        from sglang.srt.runtime_context import get_context, publish, reset_context
+        from sglang.srt.server_args import ServerArgs
+
+        # Use an isolated CollectorRegistry via DI class wrappers so default registry stays clean.
+        reg = CollectorRegistry()
+        class _RegCounter(Counter):
+            def __init__(self, *args, **kwargs):
+                kwargs["registry"] = reg
+                super().__init__(*args, **kwargs)
+        class _RegGauge(Gauge):
+            def __init__(self, *args, **kwargs):
+                kwargs["registry"] = reg
+                super().__init__(*args, **kwargs)
+        class _RegHistogram(Histogram):
+            def __init__(self, *args, **kwargs):
+                kwargs["registry"] = reg
+                super().__init__(*args, **kwargs)
+
+        orig = (
+            TokenizerMetricsCollector._counter_cls,
+            TokenizerMetricsCollector._gauge_cls,
+            TokenizerMetricsCollector._histogram_cls,
+        )
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                enable_metrics=True,
+                batch_notify_size=1,
+                incremental_streaming_output=True,
+                weight_version="wv1",
+            ),
+            role="tokenizer",
+        )
+        try:
+            TokenizerMetricsCollector._counter_cls = _RegCounter
+            TokenizerMetricsCollector._gauge_cls = _RegGauge
+            TokenizerMetricsCollector._histogram_cls = _RegHistogram
+            collector = TokenizerMetricsCollector(labels={"model_name": "muse"})
+            # Force _histogram_cls=None path on collector after init to verify default-child caching.
+            collector._histogram_cls = None
+        finally:
+            (
+                TokenizerMetricsCollector._counter_cls,
+                TokenizerMetricsCollector._gauge_cls,
+                TokenizerMetricsCollector._histogram_cls,
+            ) = orig
+
+        try:
+            tm = TokenizerManager.__new__(TokenizerManager)
+            tm.server_args = ServerArgs(model_path="dummy", weight_version="wv1")
+            tm._config_updates = []
+            tm.disaggregation_mode = "decode"
+            tm.enable_metrics = True
+            tm.enable_priority_scheduling = False
+            tm.enable_trace = False
+            tm.enable_lora = False
+            tm.speculative_algorithm = None
+            tm.crash_dump_folder = ""
+            tm.dump_requests_folder = ""
+            tm.incremental_streaming_output = True
+            tm.canary_info_hook = None
+            tm.skip_tokenizer_init = False
+            tm.grammar_backend = None
+            tm.metrics_collector = collector
+            tm.rid_to_state = {}
+
+            for rid in ("r0", "r1"):
+                obj = GenerateReqInput(text="hi", rid=rid, stream=True)
+                tm.rid_to_state[rid] = ReqState(
+                    out_list=[],
+                    finished=False,
+                    event=asyncio.Event(),
+                    obj=obj,
+                    time_stats=APIServerReqTimeStats(created_time=1.0),
+                )
+
+            stats1 = RequestOutputStats(
+                prompt_tokens=10,
+                cached_tokens=0,
+                cached_tokens_details=None,
+                retraction_count=0,
+                image_tokens=0,
+                audio_tokens=0,
+                video_tokens=0,
+                time_stats=SchedulerOutputTimeStats(queue_time=0.25),
+            )
+            stats2 = RequestOutputStats(
+                prompt_tokens=10,
+                cached_tokens=0,
+                cached_tokens_details=None,
+                retraction_count=1,
+                image_tokens=0,
+                audio_tokens=0,
+                video_tokens=0,
+                time_stats=SchedulerOutputTimeStats(queue_time=0.75),
+            )
+
+            def _mk_batch(step_idx, stats_list):
+                return BatchStrOutput(
+                    rids=["r0", "r1"],
+                    http_worker_ipcs=None,
+                    finished_reasons=[None, None],
+                    output_strs=["a", "b"],
+                    output_ids_flat=array("q", [10 + step_idx, 20 + step_idx]),
+                    output_ids_offsets=[0, 1, 2],
+                    completion_tokens=[step_idx + 1, step_idx + 1],
+                    reasoning_tokens=[0, 0],
+                    request_stats=stats_list,
+                    input_token_logprobs_val=None,
+                    input_token_logprobs_idx=None,
+                    output_token_logprobs_val=None,
+                    output_token_logprobs_idx=None,
+                    input_top_logprobs_val=None,
+                    input_top_logprobs_idx=None,
+                    output_top_logprobs_val=None,
+                    output_top_logprobs_idx=None,
+                    input_token_ids_logprobs_val=None,
+                    input_token_ids_logprobs_idx=None,
+                    output_token_ids_logprobs_val=None,
+                    output_token_ids_logprobs_idx=None,
+                    output_token_entropy_val=None,
+                    output_token_sampling_mask=None,
+                    output_hidden_states=None,
+                    routed_experts=None,
+                    indexer_topk=None,
+                    placeholder_tokens_idx=None,
+                    placeholder_tokens_val=None,
+                    customized_info=None,
+                )
+
+            to_meta_calls = [0]
+            orig_to_meta = SchedulerOutputTimeStats.to_meta_info
+
+            def _counting_to_meta(self_stats):
+                to_meta_calls[0] += 1
+                return orig_to_meta(self_stats)
+
+            with patch.object(SchedulerOutputTimeStats, "to_meta_info", _counting_to_meta):
+                asyncio.run(tm._handle_batch_output(_mk_batch(0, [stats1, stats1])))
+                asyncio.run(tm._handle_batch_output(_mk_batch(1, None)))
+                asyncio.run(tm._handle_batch_output(_mk_batch(2, [stats2, None])))
+
+            # 2 initial stats + 1 updated stats on r0 = 3 calls across 6 request-step rows.
+            self.assertEqual(to_meta_calls[0], 3)
+            self.assertEqual(tm.rid_to_state["r0"].out_list[-1]["meta_info"]["queue_time"], 0.75)
+            self.assertEqual(tm.rid_to_state["r1"].out_list[-1]["meta_info"]["queue_time"], 0.25)
+            self.assertIs(tm.rid_to_state["r0"].cached_metrics_labels, collector.labels)
+            self.assertIsNotNone(collector._default_itl_hist_child)
+            # ITL count: 2 intermediate steps * 2 requests = 4 observations.
+            self.assertEqual(
+                reg.get_sample_value("sglang:inter_token_latency_seconds_count", {"model_name": "muse"}),
+                4.0,
+            )
+            # Extra custom label path falls back cleanly without mutating default labels.
+            collector.observe_inter_token_latency({"model_name": "other"}, 0.05, 1)
+            self.assertEqual(
+                reg.get_sample_value("sglang:inter_token_latency_seconds_count", {"model_name": "other"}),
+                1.0,
+            )
+        finally:
+            reset_context()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -163,19 +163,52 @@ class DetokenizeState(msgspec.Struct):
         is_beam: bool,
         vocab_size: Optional[int],
     ) -> None:
+        n_new = len(output_ids)
         if not is_beam:
             self._check_continuity(
                 rid=rid,
                 num_received=self.num_received_ids,
-                num_new=len(output_ids),
+                num_new=n_new,
                 completion_tokens=completion_tokens,
             )
             # Resync to the scheduler's count; the two differ only after an alarm.
             self.num_received_ids = completion_tokens
         else:
             # A beam row's completion_tokens counts its returned sequences.
-            self.num_received_ids += len(output_ids)
-        self.decode_ids.extend(_clamp_decode_ids(output_ids, vocab_size))
+            self.num_received_ids += n_new
+        if n_new == 1:
+            self.append_single_token(output_ids[0], vocab_size)
+        elif n_new:
+            self.decode_ids.extend(_clamp_decode_ids(output_ids, vocab_size))
+
+    def append_single_token(self, token_id: int, vocab_size: Optional[int]) -> None:
+        """Append one token id, clamping out-of-range values to 0."""
+        if token_id < 0 or (vocab_size and token_id >= vocab_size):
+            token_id = 0
+        self.decode_ids.append(token_id)
+
+    def append_single_row_fast(
+        self,
+        *,
+        rid: str,
+        token_id: int,
+        completion_tokens: int,
+        is_beam: bool,
+        vocab_size: Optional[int],
+    ) -> None:
+        """Fast 1-token path for append_row avoiding temporary slice/list work."""
+        if not is_beam:
+            if self.num_received_ids + 1 != completion_tokens:
+                self._check_continuity(
+                    rid=rid,
+                    num_received=self.num_received_ids,
+                    num_new=1,
+                    completion_tokens=completion_tokens,
+                )
+            self.num_received_ids = completion_tokens
+        else:
+            self.num_received_ids += 1
+        self.append_single_token(token_id, vocab_size)
 
     @staticmethod
     def _check_continuity(
@@ -196,10 +229,15 @@ class DetokenizeState(msgspec.Struct):
         self, *, finished_reason: Optional[Dict], trim_matched_stop: Callable
     ) -> Tuple[List[int], List[int]]:
         """The (read_ids, surr_ids) this row decodes."""
-        read_ids = trim_matched_stop(
-            self.decode_ids[self.surr_offset :],
-            finished_reason,
-            self.header.no_stop_trim,
+        tail = self.decode_ids[self.surr_offset :]
+        read_ids = (
+            tail
+            if finished_reason is None
+            else trim_matched_stop(
+                tail,
+                finished_reason,
+                self.header.no_stop_trim,
+            )
         )
         surr_ids = self.decode_ids[self.surr_offset : self.read_offset]
         return read_ids, surr_ids
