@@ -28,25 +28,23 @@ Runtime patch, tracked debt:
   weight updates and LoRA (BEFORE ``validate_weight_update_source``,
   ``validate_lora_layers`` and ``LoRAPipeline._reject_lora_on_packed_weights``),
   Cache-DiT where it mounts (BEFORE ``DenoisingStage._maybe_enable_cache_dit``)
-  and Spectrum and TeaCache (AROUND ``MiniMaxH3DenoisingStage._run_full_loop``,
-  :func:`run_request`).
-- Options (``sglang_tpu/envs.py``, each off by default):
+  and Spectrum and TeaCache (AROUND ``MiniMaxH3DenoisingStage._run_full_loop``
+  and ``_run_image_loop``, :func:`run_request`).
+- Options (``sglang_tpu/envs.py``, each off by default but ``_SHARD_ADALN``):
   ``SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS``: rows a device the packed sequence
   pads to. ``_STATIC_STRUCTURE``: the host live length picks a static loop
   structure (``op.static_structure``, one program per padded row count and
-  structure) at ``op.STRUCTURED_SHAPES``, the generic walk elsewhere; the
-  kernel levers (``_LEAN_CUT``, ``_SPLIT_ITEMS``, ``_EPILOGUE_CHUNKS``,
-  ``_WIDE_KV``, ``_WIDE_KV_ONLINE``, ``_MODULATE_PIECES``, ``_PREFETCH_DOWN``,
-  ``_UNIFORM_ADALN``, ``_ZERO_AHEAD``, ``_MASK_SCORES``, ``_SUM_VOUCH``,
-  ``_CAST_FIRST``, ``_STEP_TABLES``, ``_SLAB_MODULATE``) and the tiling bounds
-  (``_TILING``) shape those structured calls at ``op.LEVER_SHAPES``' row
-  counts. ``_VOUCH``: the op is the vouched variant
+  structure) at ``op.STRUCTURED_SHAPES``, the generic walk elsewhere. Those
+  structured calls take the kernel levers that keep the bits
+  (:data:`DEFAULT_LEVERS`) at ``op.LEVER_SHAPES``' row counts, and the flagged
+  ones (``_WIDE_KV`` or ``_WIDE_KV_ONLINE``, ``_SUM_VOUCH``) and tiling bounds
+  (``_TILING``) there too. ``_VOUCH``: the op is the vouched variant
   (``op.local_vouched_stack``): each step after a request's first also tries
   at a fixed max the heads the request's previous step vouched for and
   checks its own peaks (with ``_SUM_VOUCH``: its softmax row sums) on device,
   recomputing the step with the proven layers only if a tried head left the
   bound; the heads live on the stack from the start to the end of one
-  request's denoise loop. ``_SHARD_ADALN`` on every rank: each rank keeps
+  request's denoise loop. ``_SHARD_ADALN`` (on every rank): each rank keeps
   the ``adaln_proj`` of a contiguous share of the blocks (the other blocks'
   weights are freed before packing); each call projects its share's tables
   and one all-gather over the sequence-parallel group (every rank) puts all
@@ -101,22 +99,29 @@ VOUCH_MARGIN = 1.1
 _HOST_HEADROOM = 0.8
 # The packed builders' padding once a DiT is packed (pad_to_kernel_rows).
 _kernel_padding = None
-# The kernel levers (op.LEVER_SHAPES' names) and their flags.
+# The kernel levers (op.LEVER_SHAPES' names) the static-structure calls always
+# take, each at the shapes op.LEVER_SHAPES lists: they keep the bits. The key
+# grouping (wide_kv or wide_kv_online) goes with the tiling, and sum_vouch
+# changes rounding, so those three are flags.
+DEFAULT_LEVERS = frozenset(
+    {
+        "lean_cut",
+        "split_items",
+        "epilogue_chunks",
+        "modulate_pieces",
+        "prefetch_down",
+        "uniform_adaln",
+        "zero_ahead",
+        "mask_scores",
+        "cast_first",
+        "step_tables",
+        "slab_modulate",
+    }
+)
 _LEVER_FLAGS = {
-    "lean_cut": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_LEAN_CUT,
-    "split_items": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SPLIT_ITEMS,
-    "epilogue_chunks": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_EPILOGUE_CHUNKS,
     "wide_kv": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV,
     "wide_kv_online": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE,
-    "modulate_pieces": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_MODULATE_PIECES,
-    "prefetch_down": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_PREFETCH_DOWN,
-    "uniform_adaln": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_UNIFORM_ADALN,
-    "zero_ahead": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ZERO_AHEAD,
-    "mask_scores": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_MASK_SCORES,
     "sum_vouch": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH,
-    "cast_first": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_CAST_FIRST,
-    "step_tables": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STEP_TABLES,
-    "slab_modulate": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SLAB_MODULATE,
 }
 
 
@@ -160,7 +165,8 @@ def read_options() -> Options:
     if structured:
         from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
 
-        levers = frozenset(name for name, flag in _LEVER_FLAGS.items() if flag.get())
+        flagged = (name for name, flag in _LEVER_FLAGS.items() if flag.get())
+        levers = DEFAULT_LEVERS | frozenset(flagged)
         stack_op.check_levers(levers)
         levers = stack_op.effective_levers(levers, margin is not None)
         overrides = stack_op.parse_tiling(
@@ -1218,12 +1224,13 @@ def refuse_cache_dit(stage, *args, **kwargs) -> None:
         )
 
 
-def run_request(run_full_loop, stage, *args, **kwargs):
-    """AROUND ``MiniMaxH3DenoisingStage._run_full_loop``: a packed DiT's
-    request refusals, vouched heads and log line."""
+def run_request(run_loop, stage, *args, **kwargs):
+    """AROUND ``MiniMaxH3DenoisingStage._run_full_loop`` and
+    ``_run_image_loop`` (each takes the batch first): a packed DiT's request
+    refusals, vouched heads and log line."""
     model = _packed_dit(getattr(stage, "transformer", None))
     if model is None:
-        return run_full_loop(stage, *args, **kwargs)
+        return run_loop(stage, *args, **kwargs)
     batch = kwargs["batch"] if "batch" in kwargs else args[0]
     refusal = request_refusal(batch)
     if refusal is not None:
@@ -1237,7 +1244,7 @@ def run_request(run_full_loop, stage, *args, **kwargs):
     # The vouched heads live from here to the end of this request's loop.
     stack.begin_request(_request_id(batch))
     try:
-        return run_full_loop(stage, *args, **kwargs)
+        return run_loop(stage, *args, **kwargs)
     finally:
         # After the loop: the one host read of the tally comes just before
         # the stage's own output check waits for the device. The tally
