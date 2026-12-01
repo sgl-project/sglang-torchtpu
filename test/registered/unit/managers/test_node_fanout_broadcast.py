@@ -593,7 +593,7 @@ class TestNodeFanoutBroadcast(unittest.TestCase):
         # start, so the caller gets no future for it. Stream 1 is mid-transfer:
         # the error must surface only after stream 1 finishes, and stream 2 must
         # never touch the caller's buffer, even once a worker picks it up.
-        release = threading.Event()
+        entered, release = threading.Event(), threading.Event()
         finished, starts = [], []
         start_thread = threading.Thread.start
         wait_for_running = node_fanout._StreamWorkers._wait_for_running
@@ -601,11 +601,14 @@ class TestNodeFanoutBroadcast(unittest.TestCase):
         def start(thread):
             starts.append(thread)
             if len(starts) == 2:
+                # Fail only once stream 1 is inside its broadcast.
+                entered.wait(60)
                 raise RuntimeError("can't start new thread")
             start_thread(thread)
 
         def broadcast(tensor, src, group):
             if group == "group-1":
+                entered.set()
                 release.wait(60)
             finished.append(group)
 
