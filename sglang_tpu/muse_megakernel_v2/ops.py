@@ -504,11 +504,12 @@ class MuseMegakernel(torch.nn.Module):
                 f"SGLANG_TPU_MUSE_MK_PREFILL: the Muse prefill program runs at TP "
                 f"{PREFILL_TP}, got {parallel.tp_size}"
             )
-        # EP: prefill/sptp's dense path with prefill/spep's EP MoE on the EP weights (decode EP
-        # already holds the whole wo / pool / unpool), SGLANG_TPU_MUSE_MK_PREFILL_SPTP_EP
+        # EP: the fused dense kernels (prefill/sptp) with prefill/spep's EP MoE on the EP weights
+        # (decode EP already holds the whole wo / pool / unpool),
+        # SGLANG_TPU_MUSE_MK_EP_PREFILL_FUSED_DENSE
         sptp = prefill and tpu_envs.SGLANG_TPU_MUSE_MK_PREFILL_SPTP.get()
         if ep:
-            sptp = sptp and tpu_envs.SGLANG_TPU_MUSE_MK_PREFILL_SPTP_EP.get()
+            sptp = sptp and tpu_envs.SGLANG_TPU_MUSE_MK_EP_PREFILL_FUSED_DENSE.get()
         if prefill:
             _check_prefill_setup(SPTP_ROW_ALIGN if sptp else ROW_ALIGN)
         geo = _ModelSpec(model, ep_ranks=parallel.moe_ep_size if ep else 1)
