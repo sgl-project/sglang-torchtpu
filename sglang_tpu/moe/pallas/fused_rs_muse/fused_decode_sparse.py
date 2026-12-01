@@ -129,6 +129,7 @@ def _read_sparse_w9_sub_knobs() -> tuple[bool, bool, bool, int, bool, int, dict[
         "nc_split512": os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_NC_SPLIT512") is not None,
         "route_fast": os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST") is not None,
         "fast_plan": os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_PLAN") is not None,
+        "unroll_strips": True,
     }
     nc_split = _env_bool_fallback("SGLANG_TPU_MUSE_KERNEL_DECODE_NC_SPLIT512", False)
     k512_ch = _env_bool_fallback("SGLANG_TPU_MUSE_KERNEL_DECODE_K512_CHAIN", False)
@@ -166,6 +167,7 @@ def _read_sparse_w9_sub_knobs() -> tuple[bool, bool, bool, int, bool, int, dict[
             if e_k5 is not None:
                 k512_ch = bool(e_k5.get())
         if os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS") is None:
+            explicit["unroll_strips"] = False
             e_us = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS", None)
             if e_us is not None:
                 unroll_st = bool(e_us.get())
@@ -415,7 +417,17 @@ def default_sparse_decode_config(
         if not explicit_w9["route_fast"]:
             route_fast = True
         if (not explicit_w9["fast_plan"]) and fast_plan == 0:
-            fast_plan = 2
+            fast_plan = (
+                1
+                if (
+                    (scale_block >= 256)
+                    and (ep == 16)
+                    and (batch_size == 16 or batch_size >= 128)
+                )
+                else 2
+            )
+        if (not explicit_w9["unroll_strips"]) and (scale_block >= 256) and (batch_size <= 16):
+            unroll_strips = True
     elif scale_block >= 256 and fast_b64 == 0:
         if (not explicit_w9["fast_plan"]) and fast_plan == 0:
             fast_plan = 2 if batch_size in (32, 64) else 1
@@ -581,6 +593,20 @@ def default_sparse_decode_config(
         use_strip_u2 = True
         if ep == 8 and batch_size >= 256:
             nc1024_small_m_def = True
+    elif fast_b64 == 4:
+        if not strip_mode_ov:
+            eff_strip = "adaptive"
+        if (not explicit_w9["nc_split512"]) and (
+            not (b128_w4a8 and eff_strip != "adaptive")
+        ):
+            route_kw["nc_split512"] = True
+        if not unroll_strips:
+            use_strip_u2 = True
+            if batch_size >= 256 or (
+                batch_size == 128
+                and (w4a8_eligible or fast_plan == 1 or ep == 16)
+            ):
+                nc1024_small_m_def = True
     tile_m_large = 128 if use_v_tm128 else (32 if b128_w4a8 else 64)
     m_bkts_large = (
         (16, 32, 64, 128)

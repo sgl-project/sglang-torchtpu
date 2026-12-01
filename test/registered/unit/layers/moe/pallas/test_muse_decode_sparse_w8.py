@@ -4662,18 +4662,34 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
             self.assertFalse(c16.lhs_fp8)
             self.assertFalse(c64_k16.lhs_fp8)
             self.assertTrue(c64.lhs_fp8 and c64.nc_split512)
-            self.assertTrue(c128.lhs_fp8)
-            self.assertFalse(c128.nc_split512)
+            self.assertTrue(c128.lhs_fp8 and c128.nc_split512)
             self.assertEqual(c128.tile_m, 32)
             self.assertEqual(c128.m_buckets, (16, 32))
             self.assertTrue(c256.lhs_fp8 and c256.nc_split512)
 
-        # Explicit NC_SPLIT512=1 overrides the B=128 default-off heuristic.
+        # Wide strip-mode heuristic preserves nc_split512=False on B=128 unless NC_SPLIT512=1.
         with mock.patch.dict(
             os.environ,
             {
                 **clean_env,
                 "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_STRIP_MODE": "wide",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "128",
+            },
+            clear=True,
+        ):
+            c128_wide = v1_mod.default_sparse_decode_config(128, 8, 512)
+            self.assertTrue(c128_wide.lhs_fp8)
+            self.assertFalse(c128_wide.nc_split512)
+
+        # Explicit NC_SPLIT512=1 overrides the B=128 wide-mode default-off heuristic.
+        with mock.patch.dict(
+            os.environ,
+            {
+                **clean_env,
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_STRIP_MODE": "wide",
                 "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
                 "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "128",
                 "SGLANG_TPU_MUSE_KERNEL_DECODE_NC_SPLIT512": "1",
@@ -7122,6 +7138,150 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
                     jax.ShapeDtypeStruct((e_local, 4096 // 256, 8192), jnp.bfloat16),
                     jax.ShapeDtypeStruct((e_local, 4096, 4096), jnp.float4_e2m1fn),
                     jax.ShapeDtypeStruct((e_local, 4096 // 256, 4096), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((1, 4096), jnp.bfloat16),
+                )
+                comp = (
+                    jax.jit(
+                        jax.shard_map(
+                            lambda *args, _cfg=cfg_aot, _ep=ep: v1_mod.fused_decode_sparse_from_logits(
+                                *args, ep=_ep, return_sharded=(b_val >= ep), config=_cfg
+                            ),
+                            mesh=tpu_mesh,
+                            in_specs=(P(),) * len(shapes),
+                            out_specs=P(),
+                            check_vma=False,
+                        )
+                    )
+                    .trace(*shapes)
+                    .lower(lowering_platforms=("tpu",))
+                    .compile()
+                )
+                self.assertIn("tpu_custom_call", comp.as_text())
+
+    def test_w45_live_fast_b64_defaults_and_aot(self):
+        """Verify FAST_B64=4 (SB=512) live defaults: u2+nc1024 at B>=128, EP=16 fp1 at B=16/B>=128, and TPU7x AOT."""
+        from sglang_tpu.moe.pallas.fused_rs_muse import fused_decode_sparse as v1_mod
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("SGLANG_TPU_")
+        }
+        base_fb4 = {
+            **clean_env,
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_SPEC_PRIME": "0",
+        }
+        with mock.patch.dict(os.environ, base_fb4, clear=True):
+            for ep_val in (8, 16):
+                c8 = v1_mod.default_sparse_decode_config(8, ep_val, 512)
+                c16 = v1_mod.default_sparse_decode_config(16, ep_val, 512)
+                c64 = v1_mod.default_sparse_decode_config(64, ep_val, 512)
+                c128 = v1_mod.default_sparse_decode_config(128, ep_val, 512)
+                c256 = v1_mod.default_sparse_decode_config(256, ep_val, 512)
+
+                self.assertEqual(c8.fast_plan, 2)
+                self.assertTrue(c8.unroll_strips and c16.unroll_strips)
+                self.assertEqual(c16.fast_plan, 1 if ep_val == 16 else 2)
+                self.assertEqual(c64.fast_plan, 2)
+                self.assertEqual(c64.k256_strip_mode, "wide")
+                self.assertFalse(c64.unroll_strips or c64.strip_unroll_2x)
+                self.assertEqual(c128.k256_strip_mode, "adaptive")
+                self.assertTrue(c128.strip_unroll_2x and not c128.unroll_strips)
+                self.assertEqual(c128.fast_plan, 1 if ep_val == 16 else 2)
+                self.assertEqual(c128.nc1024_small_m, True if ep_val == 16 else None)
+                self.assertEqual(c256.k256_strip_mode, "adaptive")
+                self.assertTrue(c256.strip_unroll_2x and not c256.unroll_strips)
+                self.assertEqual(c256.fast_plan, 1 if ep_val == 16 else 2)
+                self.assertIs(c256.nc1024_small_m, True)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                **base_fb4,
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "128",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+            },
+            clear=True,
+        ):
+            for ep_val in (8, 16):
+                w128 = v1_mod.default_sparse_decode_config(128, ep_val, 512)
+                w256 = v1_mod.default_sparse_decode_config(256, ep_val, 512)
+                self.assertTrue(w128.lhs_fp8 and w128.strip_unroll_2x and not w128.unroll_strips)
+                self.assertIs(w128.nc1024_small_m, True)
+                self.assertEqual(w128.fast_plan, 1 if ep_val == 16 else 2)
+                self.assertTrue(w256.lhs_fp8 and w256.strip_unroll_2x and not w256.unroll_strips)
+                self.assertIs(w256.nc1024_small_m, True)
+                self.assertEqual(w256.fast_plan, 1 if ep_val == 16 else 2)
+
+        # Explicit legacy UNROLL_STRIPS=1 / FAST_PLAN=2 pins must remain honored.
+        with mock.patch.dict(
+            os.environ,
+            {
+                **base_fb4,
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_PLAN": "2",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "128",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+            },
+            clear=True,
+        ):
+            ov16 = v1_mod.default_sparse_decode_config(16, 16, 512)
+            ov256 = v1_mod.default_sparse_decode_config(256, 16, 512)
+            self.assertEqual(ov16.fast_plan, 2)
+            self.assertEqual(ov256.fast_plan, 2)
+            self.assertTrue(ov256.unroll_strips and not ov256.strip_unroll_2x)
+            self.assertIsNone(ov256.nc1024_small_m)
+
+        try:
+            import dataclasses
+            import jax
+            import jax.numpy as jnp
+            from jax.experimental.topologies import get_topology_desc
+            from jax.sharding import Mesh, PartitionSpec as P
+        except Exception as exc:
+            self.skipTest(f"JAX/Pallas TPU unavailable: {exc}")
+
+        for topo_name, ep in (("tpu7x:2x2x1", 8), ("tpu7x:2x2x2", 16)):
+            tpu_devs = get_topology_desc(topo_name, platform="tpu").devices
+            if len(tpu_devs) < ep:
+                continue
+            key_fn = (
+                (lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))
+                if ep == 16
+                else (lambda d: (d.coords[1], d.coords[0], d.core_on_chip))
+            )
+            tpu_mesh = Mesh(np.array(sorted(tpu_devs, key=key_fn)), ("model",))
+            e_local = 256 // ep
+            for b_val in (16, 128, 256):
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        **base_fb4,
+                        "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1" if b_val >= 128 else "0",
+                        "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "128",
+                        "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1" if b_val == 256 else "0",
+                    },
+                    clear=True,
+                ):
+                    cfg_aot = dataclasses.replace(
+                        v1_mod.default_sparse_decode_config(b_val, ep, 512),
+                        pair_rs=(b_val >= ep),
+                        bridge_ag=(ep == 16 and b_val >= ep),
+                    )
+                shapes = (
+                    jax.ShapeDtypeStruct((1,), jnp.int32),
+                    jax.ShapeDtypeStruct((b_val, 256), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((1, 256), jnp.float32),
+                    jax.ShapeDtypeStruct((b_val, 4096), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((e_local, 4096, 8192), jnp.float4_e2m1fn),
+                    jax.ShapeDtypeStruct((e_local, 4096 // 512, 8192), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((e_local, 4096, 4096), jnp.float4_e2m1fn),
+                    jax.ShapeDtypeStruct((e_local, 4096 // 512, 4096), jnp.bfloat16),
                     jax.ShapeDtypeStruct((1, 4096), jnp.bfloat16),
                 )
                 comp = (
