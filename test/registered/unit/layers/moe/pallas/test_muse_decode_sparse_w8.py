@@ -7184,18 +7184,24 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
 
                 self.assertEqual(c8.fast_plan, 2)
                 self.assertTrue(c8.unroll_strips and c16.unroll_strips)
-                self.assertEqual(c16.fast_plan, 1 if ep_val == 16 else 2)
+                self.assertEqual(c16.fast_plan, 2)
                 self.assertEqual(c64.fast_plan, 2)
                 self.assertEqual(c64.k256_strip_mode, "wide")
                 self.assertFalse(c64.unroll_strips or c64.strip_unroll_2x)
                 self.assertEqual(c128.k256_strip_mode, "adaptive")
-                self.assertTrue(c128.strip_unroll_2x and not c128.unroll_strips)
-                self.assertEqual(c128.fast_plan, 1 if ep_val == 16 else 2)
-                self.assertEqual(c128.nc1024_small_m, True if ep_val == 16 else None)
+                self.assertEqual(c128.fast_plan, 2)
                 self.assertEqual(c256.k256_strip_mode, "adaptive")
-                self.assertTrue(c256.strip_unroll_2x and not c256.unroll_strips)
-                self.assertEqual(c256.fast_plan, 1 if ep_val == 16 else 2)
-                self.assertIs(c256.nc1024_small_m, True)
+                self.assertEqual(c256.fast_plan, 2)
+                if ep_val == 8:
+                    self.assertTrue(c128.strip_unroll_2x and not c128.unroll_strips)
+                    self.assertIsNone(c128.nc1024_small_m)
+                    self.assertTrue(c256.strip_unroll_2x and not c256.unroll_strips)
+                    self.assertIs(c256.nc1024_small_m, True)
+                else:
+                    self.assertTrue(c128.unroll_strips and not c128.strip_unroll_2x)
+                    self.assertIsNone(c128.nc1024_small_m)
+                    self.assertTrue(c256.unroll_strips and not c256.strip_unroll_2x)
+                    self.assertIsNone(c256.nc1024_small_m)
 
         with mock.patch.dict(
             os.environ,
@@ -7210,14 +7216,15 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
             for ep_val in (8, 16):
                 w128 = v1_mod.default_sparse_decode_config(128, ep_val, 512)
                 w256 = v1_mod.default_sparse_decode_config(256, ep_val, 512)
-                self.assertTrue(w128.lhs_fp8 and w128.strip_unroll_2x and not w128.unroll_strips)
-                self.assertIs(w128.nc1024_small_m, True)
-                self.assertEqual(w128.fast_plan, 1 if ep_val == 16 else 2)
-                self.assertTrue(w256.lhs_fp8 and w256.strip_unroll_2x and not w256.unroll_strips)
-                self.assertIs(w256.nc1024_small_m, True)
-                self.assertEqual(w256.fast_plan, 1 if ep_val == 16 else 2)
+                self.assertTrue(w128.lhs_fp8 and w128.unroll_strips and not w128.strip_unroll_2x)
+                self.assertIsNone(w128.nc1024_small_m)
+                self.assertEqual(w128.fast_plan, 2)
+                self.assertTrue(w256.lhs_fp8 and w256.unroll_strips and not w256.strip_unroll_2x)
+                self.assertIsNone(w256.nc1024_small_m)
+                self.assertEqual(w256.fast_plan, 2)
 
-        # Explicit legacy UNROLL_STRIPS=1 / FAST_PLAN=2 pins must remain honored.
+        # Explicit legacy UNROLL_STRIPS=1 / FAST_PLAN=2 pins must remain honored,
+        # and explicit UNROLL_STRIPS=0 on EP=16 / W4A8 must disable unroll_strips cleanly.
         with mock.patch.dict(
             os.environ,
             {
@@ -7236,6 +7243,20 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
             self.assertEqual(ov256.fast_plan, 2)
             self.assertTrue(ov256.unroll_strips and not ov256.strip_unroll_2x)
             self.assertIsNone(ov256.nc1024_small_m)
+        with mock.patch.dict(
+            os.environ,
+            {
+                **base_fb4,
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS": "0",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "128",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+            },
+            clear=True,
+        ):
+            ov_u0 = v1_mod.default_sparse_decode_config(256, 16, 512)
+            self.assertFalse(ov_u0.unroll_strips or ov_u0.strip_unroll_2x)
+            self.assertIsNone(ov_u0.nc1024_small_m)
 
         try:
             import dataclasses
@@ -7301,6 +7322,139 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
                     .compile()
                 )
                 self.assertIn("tpu_custom_call", comp.as_text())
+
+    def test_w46_k2_ep16_imem_gate_aot(self):
+        from unittest import mock
+        from sglang_tpu.moe.pallas.fused_rs_muse import fused_decode_sparse as v1_mod
+        from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as b2_k2
+
+        try:
+            import dataclasses
+            import jax
+            import jax.numpy as jnp
+            from jax.experimental.topologies import get_topology_desc
+            from jax.sharding import Mesh, PartitionSpec as P
+        except Exception as exc:
+            self.skipTest(f"JAX/Pallas TPU unavailable: {exc}")
+
+        tpu_devs = get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+        if len(tpu_devs) < 16:
+            self.skipTest("tpu7x:2x2x2 topology unavailable")
+        mesh16 = Mesh(
+            np.array(sorted(tpu_devs, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))),
+            ("model",),
+        )
+        env_u222_1k = {
+            "SGLANG_TPU_KV_PACK_BD4": "1",
+            "SGLANG_TPU_KV_PACK_DENSE2": "0",
+            "SGLANG_TPU_KV_PACK_HEADS": "0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_REPLICA_SLOTS": "2",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_RB16": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_HOLDER_MASK": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "128",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+            "SGLANG_TPU_MUSE_DECODE_CHIP_B2_TP2_WPOST": "1",
+            "SGLANG_TPU_MUSE_DECODE_TOKEN_SHARDED_BRIDGES": "1",
+            "SGLANG_TPU_MUSE_DECODE_CHIP_SHARDED_BRIDGES": "1",
+            "SGLANG_TPU_MUSE_DECODE_COLLECTIVE_BRIDGES": "3",
+            "SGLANG_TPU_MUSE_DECODE_BRIDGE_QKV_EPI": "1",
+            "SGLANG_TPU_MUSE_DECODE_BRIDGE_FREE_BF16": "1",
+            "SGLANG_TPU_MUSE_DECODE_BRIDGE_ROUTER_BF16": "1",
+            "SGLANG_TPU_MUSE_DECODE_FREE_SCALE_MODE": "b64_all",
+            "SGLANG_TPU_MUSE_DECODE_STEP_C_SUPERKERNEL": "1",
+            "SGLANG_TPU_MUSE_DECODE_TP16_PARALLEL_RS": "1",
+            "SGLANG_TPU_MUSE_DECODE_TP16_QKV_EPI": "1",
+            "SGLANG_TPU_RPA_V3_TP16_SWA_MK128": "1",
+            "SGLANG_TPU_MUSE_MK_STEP_C_LARGE_B": "1",
+            "SGLANG_TPU_RPA_V3_DECODE_FAST": "tp16,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4",
+            "SGLANG_TPU_RPA_V3_DECODE_ADAPTIVE": "1",
+            "SGLANG_TPU_RPA_V3_DECODE_FAST_V2": "1",
+            "SGLANG_TPU_RPA_V3_DECODE_FAST_W8": "1",
+            "SGLANG_TPU_RPA_V3_DECODE_FUSED_OUT": "1",
+            "SGLANG_TPU_RPA_V3_DECODE_SW_WINDOW_ALIGNED": "1",
+            "SGLANG_TPU_RPA_V3_DECODE_ZERO_KV_TAIL": "1",
+        }
+        b_sz, e_loc, o_in, qkv_c, gate_c, num_rep, num_pg = 256, 16, 512, 640, 256, 2, 32 * 256
+
+        def _s(sh, dt=jnp.bfloat16):
+            return jax.ShapeDtypeStruct(sh, dt)
+
+        vecs_w = sum(
+            w
+            for _, _, w in b2_k2.step_c_vecs_f32_layout(
+                pre_cols=2048, post_cols=4096, qkv_cols=qkv_c, gate_cols=gate_c
+            )
+        )
+        lay_sh = [
+            _s((o_in, 8192), jnp.float8_e4m3fn), _s((8192, 2048), jnp.float8_e4m3fn),
+            _s((8192, 256)), _s((1, 256), jnp.float32),
+            _s((e_loc, 4096, 8192), jnp.float4_e2m1fn), _s((e_loc, 8, 8192)),
+            _s((e_loc, 4096, 4096), jnp.float4_e2m1fn), _s((e_loc, 8, 4096)),
+            _s((4096, 4096), jnp.float8_e4m3fn),
+            _s((8192, qkv_c), jnp.float8_e4m3fn), _s((8192, gate_c), jnp.float8_e4m3fn),
+            _s((1, vecs_w), jnp.float32),
+            _s((num_rep, 4096, 8192), jnp.float4_e2m1fn), _s((num_rep, 8, 8192)),
+            _s((num_rep, 4096, 4096), jnp.float4_e2m1fn), _s((num_rep, 8, 4096)),
+        ]
+        k2_shapes = [
+            _s((1,), jnp.int32), _s((2 * b_sz // 16, 8192), jnp.float32), _s((b_sz, o_in)),
+            _s((b_sz,), jnp.int32), _s((num_pg,), jnp.int32), _s((b_sz + 1,), jnp.int32),
+            _s((b_sz + 1,), jnp.int32), _s((3,), jnp.int32),
+            _s((b_sz, 2, 128), jnp.float32), _s((num_pg + 4, 128, 1, 4, 128), jnp.float8_e4m3fn),
+            _s((2, 32), jnp.int32), _s((4,), jnp.float32),
+            *lay_sh, *lay_sh,
+        ]
+        with mock.patch.dict(os.environ, env_u222_1k, clear=True):
+            cfg_w46 = v1_mod.default_sparse_decode_config(b_sz, 16, 512)
+            cfg_w45 = dataclasses.replace(
+                cfg_w46, fast_plan=1, unroll_strips=False, strip_unroll_2x=True, nc1024_small_m=True
+            )
+            with jax.set_mesh(mesh16):
+                sh_a = tuple(
+                    jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=jax.sharding.NamedSharding(mesh16, P()))
+                    for x in k2_shapes
+                )
+                imem = {}
+                for lbl, cfg_k2 in (("w46", cfg_w46), ("w45", cfg_w45)):
+                    def _call_k2(*a, _c=cfg_k2):
+                        la, lb = a[12:28], a[28:44]
+                        return b2_k2.b1_moe_b2_rpad_k2_chip_sharded_jax(
+                            a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                            *la[:12], a[9],
+                            *lb[:12], a[9],
+                            cos_sin_step=a[8], page_indices_b=a[4], distribution_b=a[7],
+                            rep_w1_a=la[12], rep_s1_a=la[13], rep_w2_a=la[14], rep_s2_a=la[15], replica_meta_a=a[10],
+                            rep_w1_b=lb[12], rep_s1_b=lb[13], rep_w2_b=lb[14], rep_s2_b=lb[15], replica_meta_b=a[10],
+                            free_params_a=a[11], free_params_b=a[11], world_size=16, replica_cost_mode="tiles",
+                            rpa_sliding_window_a=2048, rpa_k_scale_a=0.1, rpa_v_scale_a=0.1,
+                            rpa_mode_str_a=env_u222_1k["SGLANG_TPU_RPA_V3_DECODE_FAST"],
+                            rpa_sliding_window_b=None, rpa_k_scale_b=0.1, rpa_v_scale_b=0.1,
+                            rpa_mode_str_b=env_u222_1k["SGLANG_TPU_RPA_V3_DECODE_FAST"],
+                            kv_pack_bd4=True, config=_c,
+                        )[:2]
+
+                    comp = (
+                        jax.jit(
+                            jax.shard_map(
+                                _call_k2,
+                                mesh=mesh16,
+                                in_specs=(P(),) * len(sh_a),
+                                out_specs=(P(), P()),
+                                check_vma=False,
+                            )
+                        )
+                        .trace(*sh_a)
+                        .lower(lowering_platforms=("tpu",))
+                        .compile()
+                    )
+                    self.assertIn("tpu_custom_call", comp.as_text())
+                    imem[lbl] = comp.memory_analysis().generated_code_size_in_bytes
+                self.assertLess(imem["w46"], imem["w45"] - 1024 * 1024)
 
 
 if __name__ == "__main__":
