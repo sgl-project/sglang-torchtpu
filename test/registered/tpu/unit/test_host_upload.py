@@ -17,6 +17,7 @@ import math
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import torch
 
@@ -137,6 +138,79 @@ class TestHostUploadDoesNotWait(CustomTestCase):
         expected = torch.full((8, 4), -1.0, dtype=torch.bfloat16)
         expected[rows] = src.cpu()
         self.assertTrue(torch.equal(dest.cpu(), expected))
+
+    def test_decode_prealloc(self):
+        """Bug regression: a P/D decode server uploaded the page indices of each
+        new request's preallocation and read them straight back into the host
+        request table, so every arrival waited for the decode step still queued
+        on the TPU."""
+        from sglang.srt.disaggregation.decode import (
+            DecodePreallocQueue,
+            DecodeReqToTokenPool,
+        )
+        from sglang.srt.managers.schedule_batch import ReqKvInfo
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+        from sglang_tpu.kv_free_fence import install_kv_free_fence
+
+        page, prompt, window = 128, 1024, 256
+        allocator = SWATokenToKVPoolAllocator(
+            size=4 * prompt,
+            size_swa=4 * prompt,
+            page_size=page,
+            dtype=torch.bfloat16,
+            device="tpu",
+            # The allocator only registers its mapping with the KV pool.
+            kvcache=Mock(
+                spec=BaseSWAKVPool,
+                full_kv_pool=None,
+                swa_kv_pool=None,
+                swa_req_ring_size=None,
+                request_window=None,
+            ),
+            need_sort=False,
+        )
+        # As on a P/D decode server under overlap: without the KV free fence
+        # the preallocation keeps the upload and the wait of its read-back.
+        install_kv_free_fence(
+            allocator,
+            synchronize_device=_sync,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            copies_draft_tail=False,
+        )
+        table = DecodeReqToTokenPool(
+            size=1,
+            max_context_len=prompt,
+            device="tpu",
+            enable_memory_saver=False,
+            pre_alloc_size=1,
+        )
+        kv_storage_of(table, allocator).bind_window_retention(window, None)
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue.req_to_token_pool = table
+        queue.token_to_kv_pool_allocator = allocator
+        queue.tree_cache = SimpleNamespace(maybe_hand_to_session=lambda req: None)
+        queue.scheduler = SimpleNamespace(enable_hisparse=False)
+        queue._uses_swa_tail_prealloc = lambda: True
+
+        def call():
+            req = SimpleNamespace(
+                kv=ReqKvInfo(), rid="r", origin_input_ids=[0] * prompt, output_ids=[]
+            )
+            queue._pre_alloc(req)
+            return req
+
+        # The preallocation reads the server's P/D switches.
+        with get_context().override_server_args():
+            req = self._assert_no_wait("decode preallocation", call)
+        # The warm call took pages 1-8, this one the next eight.
+        self.assertEqual(
+            table.req_to_token[req.kv.req_pool_idx, :prompt].tolist(),
+            list(range(9 * page, 17 * page)),
+        )
 
     def test_upload_copies_host_bytes_at_call_time(self):
         from sglang_tpu.host_upload import upload

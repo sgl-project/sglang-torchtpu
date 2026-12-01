@@ -326,6 +326,98 @@ class TestHostExtendAllocation(CustomTestCase):
         allocator.merge_and_sort_free()
         self.assertEqual(allocator.available_size(), 24)
 
+    def test_decode_prealloc_takes_swa_tail_indices_on_host(self):
+        """A PD decode preallocation writes its page indices to the host request
+        table. Uploaded first, they were read straight back, which on TPU waits
+        for the forward queued on the device at every arrival. Only the KV free
+        fence makes that wait unnecessary, and only for pages: without it, or
+        with recurrent state slots, the indices are still uploaded."""
+        from sglang.srt.disaggregation.decode import (
+            DecodeReqToTokenPool,
+            alloc_for_decode_prealloc,
+        )
+        from sglang.srt.managers.schedule_batch import ReqKvInfo
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+
+        page_size, size, length, tail = 4, 48, 10, 6
+        with (
+            patch.object(swa, "_is_tpu", True),
+            patch.object(swa, "current_platform", TpuSRTPlatform()),
+            patch.object(
+                swa,
+                "TpuPagedTokenToKVPoolAllocator",
+                TpuPagedTokenToKVPoolAllocator,
+                create=True,
+            ),
+        ):
+            kv_pool = SWAKVPool(
+                size=size,
+                size_swa=size,
+                page_size=page_size,
+                dtype=torch.bfloat16,
+                head_num=1,
+                head_dim=8,
+                swa_attention_layer_ids=[1],
+                full_attention_layer_ids=[0],
+                device="cpu",
+            )
+            # "meta" stands in for TPU: an upload works, a read-back raises.
+            allocator = swa.SWATokenToKVPoolAllocator(
+                size=size,
+                size_swa=size,
+                page_size=page_size,
+                dtype=torch.bfloat16,
+                device="meta",
+                kvcache=kv_pool,
+                need_sort=False,
+            )
+            table = DecodeReqToTokenPool(
+                size=1,
+                max_context_len=size,
+                device="cpu",
+                enable_memory_saver=False,
+                pre_alloc_size=0,
+            )
+
+            def prealloc():
+                return alloc_for_decode_prealloc(
+                    kv_storage_of(table, allocator),
+                    allocator,
+                    req=SimpleNamespace(kv=ReqKvInfo()),
+                    fill_len=length,
+                    delta_len=length,
+                    prefix_len=0,
+                    total_prefix_len=0,
+                    prefix_indices=None,
+                    uses_swa_tail=True,
+                    window_tails=dict.fromkeys(allocator.window_pool_names(), tail),
+                )
+
+            # Without the fence the indices are still uploaded: reading them
+            # back is the wait that keeps the peer's KV behind the forward.
+            self.assertEqual(prealloc().device.type, "meta")
+            install_kv_free_fence(
+                allocator,
+                synchronize_device=lambda: None,
+                spec_algorithm=SpeculativeAlgorithm.NONE,
+                copies_draft_tail=False,
+            )
+            kv_loc = prealloc()
+            self.assertEqual(kv_loc.device.type, "cpu")
+            table.write((1, slice(0, length)), kv_loc)
+            # The first call took full pages 1-3 and SWA pages 1-2.
+            self.assertEqual(
+                table.req_to_token[1, :length].tolist(), list(range(16, 26))
+            )
+            # Only the live tail is paired with SWA slots.
+            self.assertEqual(
+                allocator.full_to_swa_index_mapping[kv_loc.long()].tolist(),
+                [0, 0, 0, 0, 12, 13, 14, 15, 16, 17],
+            )
+            # The fence holds pages, not a hybrid model's state slots.
+            allocator.state = object()
+            self.assertEqual(prealloc().device.type, "meta")
+
     def test_swa_host_return_reaches_both_inner_allocators(self):
         """Host-capable SWA wrappers stage tokens and allocation outputs on CPU.
 

@@ -3334,6 +3334,16 @@ def alloc_for_decode_prealloc(
             swa_tail_len=next(iter(window_tails.values()), fill_len),
             req_to_token_pool=req_to_token_pool,
         )
+    # The indices go to the host request table. Uploaded, they would be read
+    # straight back, and that read waits for the forward queued on the device.
+    # That wait also kept the peer's KV from landing before that forward's last
+    # writes. Without it only the KV free fence does, and for pages only, so
+    # keep the upload where there is no fence or the model has state slots.
+    return_host = (
+        allocator.extend_indices_on_host
+        and allocator.kv_free_fence is not None
+        and allocator.state is None
+    )
     kv_loc = storage.take_extend(
         rows=None,
         prefix_lens=async_h2d([total_prefix_len], dtype=torch.int64, device=device),
@@ -3349,6 +3359,7 @@ def alloc_for_decode_prealloc(
         tree_cache=tree_cache,
         # The rows a peer's KV lands in: the receive writes them first.
         receive=True,
+        **({"return_host": True} if return_host else {}),
     )
     if uses_swa_tail and kv_loc is not None:
         for name, tail in window_tails.items():

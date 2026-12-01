@@ -413,8 +413,14 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         last_loc: torch.Tensor,  # last_loc for full layers
         extend_num_tokens: int,
         swa_tail_len: int,
+        return_host: bool = False,
     ):
-        """Allocate full KV for the whole extend and SWA KV only for the tail."""
+        """Allocate full KV for the whole extend and SWA KV only for the tail.
+
+        ``return_host``: return the host-computed indices
+        (``extend_indices_on_host``) as they are, for a caller that keeps
+        them on the host. A per-request SWA ring still uploads them: no
+        fence holds its rows, so a P/D receive keeps the read-back's wait."""
         assert self.page_size > 1
         assert len(seq_lens_cpu) == 1, "SWA tail allocation currently supports bs=1"
         assert len(prefix_lens_cpu) == 1
@@ -457,7 +463,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         )
         assert alloc_full_indices is not None
         alloc_full_indices_host = alloc_full_indices if on_host else None
-        if on_host:
+        if on_host and not return_host:
             alloc_full_indices = alloc_full_indices_host.to(
                 self.device, non_blocking=True
             )
