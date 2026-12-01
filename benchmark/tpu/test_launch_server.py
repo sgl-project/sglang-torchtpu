@@ -283,7 +283,8 @@ class TestDeepSeekV41FlashAgentXRecipes(unittest.TestCase):
                 compile_bs = args["tpu_compile_bs"]
                 self.assertEqual(compile_bs, sorted(set(compile_bs)))
                 self.assertGreaterEqual(compile_bs[-1], 64)
-                self.assertGreater(args["prefill_decode_interval"], 0)
+                # 0 turns the interval off (c4 does).
+                self.assertGreaterEqual(args["prefill_decode_interval"], 0)
                 self.assertEqual(plan.env["SGLANG_TPU_DSV41_EXPERT_FORMAT"], "k512")
         self.assertEqual(load_recipe(agentx_recipe), base_before)
         with self.assertRaises(ValueError):
