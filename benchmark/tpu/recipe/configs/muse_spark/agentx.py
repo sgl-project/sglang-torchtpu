@@ -135,18 +135,6 @@ MK_PREFILL_ENV = {
     "SGLANG_TPU_RPA_TRANSPOSED": "1",
 }
 
-# --mk-prefill from conc 16 (4096/8192 graphs): fused-RS tile_m 320 for local-row calls, 16 rows
-# per DMA loop iteration, f32 pair combine. Prefill at R=8192 ctx 8192: 232.51 -> 229.71 ms;
-# GSM8K c22 0.970 / AL 3.2617 (0.966 / 3.2641 without).
-MK_PREFILL_LARGE_ENV = {
-    "SGLANG_TPU_FUSED_RS_LOCAL_ROWS_TILE_M": "320",
-    "SGLANG_TPU_FUSED_RS_VMEM_LIMIT_FRAC": "0.97",
-    "SGLANG_TPU_FUSED_RS_EXTRA_M_BUCKETS": "192",
-    "SGLANG_TPU_FUSED_RS_ROW_LOOP_UNROLL": "16",
-    "SGLANG_TPU_FUSED_RS_COMBINE_F32": "1",
-}
-
-
 # MOE_MODE=ep: the env PR #2231's _validate_ep_serving requires; KPERM and the e4m3 prefill
 # gathers are TP-layout knobs the EP programs refuse. EP keeps the profile's stacked expert
 # groups (SGLANG_TPU_MUSE_MK_EXPERT_GROUP=15).
@@ -410,10 +398,8 @@ def config_for(
             {
                 "SGLANG_SIMULATE_ACC_LEN": GOLDEN_AL[verify - 1],
                 "SGLANG_SIMULATE_ACC_METHOD": "match-expected",
-                # The experimental worker only simulates with fixed draft tokens.
-                "SGLANG_SIMULATE_ACC_TOKEN_MODE": "fixed"
-                if exp_worker
-                else "real-draft-token",
+                # Real draft tokens, as InferenceX's driver sets: fixed ones never close <think>.
+                "SGLANG_SIMULATE_ACC_TOKEN_MODE": "real-draft-token",
             }
         )
     if mk_decode:
@@ -428,9 +414,6 @@ def config_for(
                 max_prefill_tokens=8192,
                 tpu_compile_tokens=[4096, 8192],
             )
-            if moe_mode == "tp":
-                # Gated on the TP program only (GSM8K c22); EP keeps its measured env.
-                env.update(MK_PREFILL_LARGE_ENV)
     if mk_qblock:
         # Block-256 requantized fp4 experts (main #2131) and the key-column mask.
         env["SGLANG_TPU_MUSE_MK_QBLOCK"] = str(mk_qblock)
