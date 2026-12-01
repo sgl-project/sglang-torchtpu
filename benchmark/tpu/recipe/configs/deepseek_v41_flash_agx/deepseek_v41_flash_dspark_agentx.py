@@ -12,11 +12,14 @@ only what their concurrency needs.
 Global values are divided by attn_dp_size (8) per rank.
 """
 
+import importlib
 from copy import deepcopy
 
 from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark import (
     CONFIG as DSPARK_CONFIG,
 )
+
+CONCURRENCIES = (4, 8, 16, 32, 64, 128, 256)
 
 CONFIG = deepcopy(DSPARK_CONFIG)
 CONFIG["server_args"].update(
@@ -72,3 +75,15 @@ def with_max_running_requests(n: int) -> dict:
     config = deepcopy(CONFIG)
     config["server_args"]["max_running_requests"] = n
     return config
+
+
+def get_config(concurrency: int) -> dict:
+    """Return a copy of the per-concurrency AgentX recipe (c4 .. c256)."""
+    if concurrency not in CONCURRENCIES:
+        raise ValueError(
+            f"Unsupported concurrency {concurrency}; choose from {CONCURRENCIES}"
+        )
+    module = importlib.import_module(
+        f"{__package__}.deepseek_v41_flash_dspark_c{concurrency}"
+    )
+    return deepcopy(module.CONFIG)
