@@ -53,10 +53,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-# Off switch for debugging and bisecting: False keeps the single prompt pass.
-# Outputs never depend on it; the startup log says which way the pass goes.
-KV_ONLY_PROMPT_ENABLED = True
-
 # Smallest padded prompt bucket that takes two passes. Carried from the same
 # split's TPU7x measurements at GLM-5.2 dims in vllm-torchtpu, where two passes
 # won at every measured cell from 1024 tokens. On GLM-5.3-Flash pass 2 runs at
@@ -75,8 +71,6 @@ def kv_only_prompt_unsupported_reason(
     from sglang.srt.runtime_context import get_disagg, get_parallel
     from sglang_tpu.pallas_export import get_pallas_tpu_device_kind
 
-    if not KV_ONLY_PROMPT_ENABLED:
-        return "KV_ONLY_PROMPT_ENABLED is False (kv_only_prompt.py)"
     if not isinstance(draft_model, DeepseekV3ForCausalLMNextN) or not isinstance(
         draft_model.model, DeepseekModelNextN
     ):

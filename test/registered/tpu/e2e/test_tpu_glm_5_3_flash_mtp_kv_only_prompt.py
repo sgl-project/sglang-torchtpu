@@ -16,8 +16,8 @@ the prompt KV pass 1 stored, so a wrong store lowers those prompts' acceptance.
 
 That two passes propose what one pass does is covered by the CPU tests
 (test_experimental_kv_only_prompt.py) and the cache-only store's TPU tests
-(test_dsa_layer_kv_store_op.py). The single pass is only reachable by a code
-edit (KV_ONLY_PROMPT_ENABLED), so this test does not compare against it.
+(test_dsa_layer_kv_store_op.py). The two passes are always on where they
+apply, so this test does not compare against a single-pass server.
 
 Server divergence from the recipe: SGLANG_PLATFORM=tpu (DSA models run in mode
 A only, see sglang_tpu/README.md; this lane runs mode B) and

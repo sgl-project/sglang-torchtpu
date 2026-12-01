@@ -181,13 +181,12 @@ def _draft_model():
 
 class TestGate(CustomTestCase):
     def test_keeps_the_single_pass_wherever_two_passes_are_not_covered(self):
-        """None only with the switch on, a DSA NextN draft the cache-only store
-        serves, without DP attention, on TPU7x; otherwise a reason naming the
-        path, which the drafter logs at startup."""
+        """None only for a DSA NextN draft the cache-only store serves, without
+        DP attention, on TPU7x; otherwise a reason naming the path, which the
+        drafter logs at startup."""
         layout = dict(attn_dp_enabled=False)
         cases = [
             ({}, {}, None),
-            (dict(switch=False), {}, "KV_ONLY_PROMPT_ENABLED is False"),
             (dict(model=SimpleNamespace()), {}, "not a DeepSeek NextN layer"),
             ({}, dict(attn_dp_enabled=True), "DP attention"),
             (dict(disagg="prefill"), {}, "P/D disaggregation"),
@@ -200,13 +199,6 @@ class TestGate(CustomTestCase):
                 self.subTest(change=change, layout=layout_change),
                 ExitStack() as stack,
             ):
-                stack.enter_context(
-                    patch.object(
-                        kv_only_prompt,
-                        "KV_ONLY_PROMPT_ENABLED",
-                        change.get("switch", True),
-                    )
-                )
                 stack.enter_context(
                     tpu_envs.SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT.override(
                         change.get("token_split", False)

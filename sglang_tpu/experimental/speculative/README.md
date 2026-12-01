@@ -154,10 +154,8 @@ latent and index-key caches for every row (`mtp/kv_only_prompt.py`, through
 `dsa_layer_kv_write.py`), pass 2 runs the warmed draft prompt program on each
 request's last row. Outputs cannot change; the proposals match the single
 pass's up to rounding, since pass 2 runs the last rows in a smaller program.
-Always on where it applies; to keep the single pass while debugging, set
-`KV_ONLY_PROMPT_ENABLED = False` in `mtp/kv_only_prompt.py`. The startup log
-says which way it went and why; DP attention, P/D and the DSA attention token
-split keep the single pass.
+Always on where it applies. The startup log says which way it went and why;
+DP attention, P/D and the DSA attention token split keep the single pass.
 
 ## Not supported
 
