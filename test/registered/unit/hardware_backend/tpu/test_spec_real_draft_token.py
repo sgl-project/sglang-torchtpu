@@ -69,11 +69,19 @@ class TestSimulatedRealDraftAcceptInputs(CustomTestCase):
         logits = torch.nn.functional.one_hot(target.reshape(-1), vocab).float()
         top_ids = torch.zeros((8, TARGET_CANDIDATES), dtype=torch.int32)
         top_ids[:, 0] = target.reshape(-1).to(torch.int32)
-        args = (draft, forced, caps, seq_lens, live)
-        for out in (
+        args = (
+            draft,
+            forced,
+            caps,
+            seq_lens,
+            live,
+            torch.zeros((1,), dtype=torch.int64),
+        )
+        for out, rng in (
             accept_simulated_real_step(logits, *args),
             accept_simulated_real_top_k_step(top_ids, *args),
         ):
+            self.assertEqual(rng.tolist(), [1])
             self.assertEqual(out.num_correct_drafts.tolist(), [2, 1])
             self.assertEqual(out.bonus_tokens.tolist(), [52, 61])
             self.assertEqual(

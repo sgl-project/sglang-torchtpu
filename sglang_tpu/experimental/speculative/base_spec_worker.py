@@ -578,13 +578,17 @@ class TpuSpecWorker(BaseSpecWorker):
             top_ids = torch.zeros(
                 (rows, TARGET_CANDIDATES), dtype=torch.int32, device=self.device
             )
-            warmup_compiled_op(accept_simulated_real_top_k_step, top_ids, *args)
+            warmup_compiled_op(
+                accept_simulated_real_top_k_step, top_ids, *args, self._rng_step
+            )
         else:
             vocab_size = self.target_worker.model_runner.model_config.vocab_size
             logits = torch.zeros(
                 (rows, vocab_size), dtype=torch.float32, device=self.device
             )
-            warmup_compiled_op(accept_simulated_real_step, logits, *args)
+            warmup_compiled_op(
+                accept_simulated_real_step, logits, *args, self._rng_step
+            )
 
     def _zero_window(self, padded_bs: int) -> torch.Tensor:
         return torch.zeros(
@@ -833,10 +837,16 @@ class TpuSpecWorker(BaseSpecWorker):
                 bucket.live_mask,
             )
             if logits_output.has_next_token_global_top_k:
-                return accept_simulated_real_top_k_step(
-                    logits_output.next_token_global_top_k_token_ids, *args
+                accept, self._rng_step = accept_simulated_real_top_k_step(
+                    logits_output.next_token_global_top_k_token_ids,
+                    *args,
+                    self._rng_step,
                 )
-            return accept_simulated_real_step(logits_output.next_token_logits, *args)
+            else:
+                accept, self._rng_step = accept_simulated_real_step(
+                    logits_output.next_token_logits, *args, self._rng_step
+                )
+            return accept
         num_rows = draft_tokens.shape[0] * self.num_verify_rows
         if logits_output.has_next_token_global_top_k:
             top_logits = logits_output.next_token_global_top_k_logits
