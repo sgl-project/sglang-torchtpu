@@ -3430,44 +3430,6 @@ def resolve_step_c_rpa_plan(
             )
     if (
         (not shared_bad)
-        and k2_fused
-        and sh_grp == 16
-        and eff_b == 16
-        and (not kv_pack_dense2)
-        and (not kv_pack_bd4)
-        and (world_size is None or int(world_size) == 8)
-        and page_size >= 512
-        and pages_per_seq >= 64
-        and cfg_rpa.chunk_sz <= 8192
-        and not (raw_toks & {"shc4096", "shc1024", "c2048", "s2"})
-        and 3 * max(1, 8192 // max(page_size, 1)) * phys_page_rows <= max_bkv_rows
-    ):
-        # Wave-40 (w56): on TP=8 512B B=16 shared16 K=2 LC (live u221/pd221-p64k/128k/256k-b16s),
-        # c=8192 s=3 (12 MiB bkv) fits UNSPLIT (defer_b2_weights=False via 12 MiB B=16 limit in
-        # b1_moe_b2_k2_kernel), keeping _on_experts_done PAIR_RS=2 overlap while halving shared
-        # chunks (-2.06/-12.95/-25.82 us shfp8 sub=0; -27.07/-39.60 us !shfp8 sub=2048).
-        c_pgs = max(1, 8192 // max(page_size, 1))
-        if cfg_rpa.shared_fp8_qkpv:
-            eff_sub = (
-                (min(cfg_rpa.sh_sub_chunk, 4096) if cfg_rpa.sh_sub_chunk > 0 else 0)
-                if (raw_toks & {"shsub1k", "shsub2k", "shsub4k", "shsub512"})
-                else 0
-            )
-        else:
-            eff_sub = (
-                (min(cfg_rpa.sh_sub_chunk, 4096) if cfg_rpa.sh_sub_chunk > 0 else 0)
-                if (raw_toks & {"shsub1k", "shsub4k", "shsub512", "noshsub"})
-                else 2048
-            )
-        cfg_rpa = dataclasses.replace(
-            cfg_rpa,
-            chunk_sz=8192,
-            num_slots=3,
-            max_ring_pages=c_pgs,
-            sh_sub_chunk=eff_sub,
-        )
-    if (
-        (not shared_bad)
         and sh_grp in (8, 16)
         and eff_b == sh_grp
         and kv_pack_bd4
@@ -4030,8 +3992,32 @@ def resolve_step_c_rpa_plan(
         and ("b1" not in raw_toks)
         and (eff_b % 4) == 0
     ):
+        # Wave-41 (w57): on K=2 uncompressed 512B Full ring4k B in (64, 128) with pps > 16
+        # (live u221/pd221/u222/pd222-11k-f18 & f18rc + B=128 8K+/11K), c=8192 s=4 (16 MiB:
+        # unsplit on B=64 & TP=16 B=128; defer_b2 on TP=8 B=128) saves -13.85..-19.26 us TP=8 B=64,
+        # -12.41..-20.93 us TP=16 B=64, and -25.76..-36.74 us TP=8 B=128 across 8.7K/11K while
+        # keeping 1K (short_cfg) & 4K flat (+0.08..+0.65 us, 0-ULP).
+        use_512_ring8k_s4 = (
+            k2_fused
+            and eff_b in (64, 128)
+            and page_size >= 512
+            and pages_per_seq > 16
+            and not (raw_toks & {"c4096", "c4k", "ring4k", "s2", "s3"})
+        )
+        if use_512_ring8k_s4:
+            c8_pgs = max(1, 8192 // max(page_size, 1))
+            ring8k_lim = (64 * 512) if eff_b == 128 else max_bkv_rows
+            if 4 * c8_pgs * phys_page_rows <= ring8k_lim:
+                cfg_rpa = dataclasses.replace(
+                    cfg_rpa,
+                    chunk_sz=8192,
+                    max_ring_pages=c8_pgs,
+                    num_slots=max(cfg_rpa.num_slots, 4),
+                )
+                bkv_slot_pages = max(bkv_slot_pages, c8_pgs)
         if (
-            not (raw_toks & {"s2", "s3"})
+            not use_512_ring8k_s4
+            and not (raw_toks & {"s2", "s3"})
             and 4 * 8 * phys_page_rows <= max_bkv_rows
         ):
             cfg_rpa = dataclasses.replace(cfg_rpa, num_slots=max(cfg_rpa.num_slots, 4))
