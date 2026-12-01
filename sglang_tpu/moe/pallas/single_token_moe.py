@@ -297,7 +297,8 @@ def single_token_moe(
 # pushing each hit expert's weights through the MXU, not by its row count, so
 # one step per distinct hit expert runs every row and weights each token's
 # output by that token's routing weight (0 when it did not pick the expert).
-FEW_TOKENS_MAX = 64
+# Capped at 32: at 64 tokens it measured slower than the gmm_v2 path.
+FEW_TOKENS_MAX = 32
 
 
 def _few_kernel(
@@ -314,7 +315,6 @@ def _few_kernel(
     seen_ref,
     uniq_ref,
     num_uniq_ref,
-    step_ref,
     *,
     slots: int,
     num_experts: int,
@@ -350,15 +350,13 @@ def _few_kernel(
 
     lax.fori_loop(0, slots, compact, 0)
     acc_ref[...] = jnp.zeros_like(acc_ref)
-    step_ref[0] = 0
     x = x_ref[...]
     ids = ids_ref[...]
     wts = w_ref[...]
 
     def body(w1_gate, w1_up, s1_gate, s1_up, w2, s2):
-        step = step_ref[0]
-        step_ref[0] = step + 1
-        e = uniq_ref[step // num_tiles]
+        # The pipeline's grid index, the same hit the BlockSpecs fetch.
+        e = uniq_ref[pl.program_id(0)]
         # [T, 1]: each token's routing weight for expert e (0 if not picked).
         wt = jnp.sum(jnp.where(ids == e, wts, 0.0), axis=1, keepdims=True)
         gate = jnp.dot(
@@ -451,7 +449,6 @@ def few_token_moe(
                 pltpu.VMEM((rows, h_out), jnp.float32),
                 pltpu.SMEM((num_experts,), jnp.int32),
                 pltpu.SMEM((min(slots, num_experts),), jnp.int32),
-                pltpu.SMEM((1,), jnp.int32),
                 pltpu.SMEM((1,), jnp.int32),
             ],
         ),

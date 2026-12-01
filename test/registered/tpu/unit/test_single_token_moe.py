@@ -213,7 +213,7 @@ class TestSingleTokenMoe(CustomTestCase):
 
 @unittest.skipUnless(_HAS_TPU, "requires a TPU backend")
 class TestFewTokenMoe(CustomTestCase):
-    """few_token_moe (2..64 tokens, speculative verify) against the gmm_v2 path:
+    """few_token_moe (2..32 tokens, speculative verify) against the gmm_v2 path:
     each distinct local expert runs every row once, weighted per token."""
 
     def _run(self, ids, wts, x, weights, offset, num_global, kernel_tokens):
@@ -280,7 +280,7 @@ class TestFewTokenMoe(CustomTestCase):
         x = jnp.asarray(rng.standard_normal((tokens, h)) * x_scale, jnp.bfloat16)
         args = (ids, wts, x, weights, offset, num_global)
         ref, ref_ran = self._run(*args, kernel_tokens=0)
-        got, ran = self._run(*args, kernel_tokens=64)
+        got, ran = self._run(*args, kernel_tokens=32)
         msg = f"{tokens=} {h=} {n=}"
         self.assertFalse(ref_ran, msg)
         self.assertTrue(ran, f"kernel did not run: {msg}")
@@ -291,7 +291,7 @@ class TestFewTokenMoe(CustomTestCase):
             np.testing.assert_array_equal(got[-1], np.zeros(h, np.float32))
 
     def test_matches_gmm_path(self):
-        for tokens in (2, 8, 32, 64):
+        for tokens in (2, 8, 32):
             with self.subTest(tokens=tokens):
                 self._check(
                     tokens, h=H, n=N, local=LOCAL, num_global=GLOBAL, k=K,
@@ -312,6 +312,15 @@ class TestFewTokenMoe(CustomTestCase):
         wts = np.full((4, K), 1.0 / K, np.float32)
         x = jnp.asarray(rng.standard_normal((4, H)), jnp.bfloat16)
         _, ran = self._run(ids, wts, x, _weights(H, N, LOCAL), LOCAL, GLOBAL, 0)
+        self.assertFalse(ran)
+
+    def test_above_cap_keeps_gmm_path(self):
+        # 33 tokens exceed FEW_TOKENS_MAX (32) even when the switch allows more.
+        rng = np.random.default_rng(1)
+        ids = np.stack([rng.choice(GLOBAL, K, replace=False) for _ in range(33)])
+        wts = np.full((33, K), 1.0 / K, np.float32)
+        x = jnp.asarray(rng.standard_normal((33, H)), jnp.bfloat16)
+        _, ran = self._run(ids, wts, x, _weights(H, N, LOCAL), LOCAL, GLOBAL, 64)
         self.assertFalse(ran)
 
 

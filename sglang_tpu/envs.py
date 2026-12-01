@@ -94,7 +94,8 @@ class TpuEnvs:
     SGLANG_TPU_ENABLE_SINGLE_TOKEN_MOE_KERNEL = EnvBool(True)
     # MoE: the same fused packed-MXFP4 kernel for 2..N tokens (speculative verify),
     # one step per distinct local hit expert over every row
-    # (single_token_moe.few_token_moe); 0 keeps the gmm_v2 path. At most 64.
+    # (single_token_moe.few_token_moe); 0 keeps the gmm_v2 path. At most 32
+    # (FEW_TOKENS_MAX; larger batches take gmm_v2, which is faster at 64).
     SGLANG_TPU_FEW_TOKEN_MOE_MAX_TOKENS = EnvInt(0)
     # MoE: one kernel streaming the selected FP8 experts' weights for 1..8 tokens
     # (moe/pallas/moe_stream.py); False keeps the gmm_v2 path.
