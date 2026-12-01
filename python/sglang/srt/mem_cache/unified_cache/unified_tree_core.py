@@ -1233,14 +1233,17 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         node = self.root_node
         matched_len = 0
         pinned_len = 0
-        while len(key) > 0:
-            child = node.children.get(key.child_key(self.page_size))
+        key_len = len(key)
+        while matched_len < key_len:
+            child = node.children.get(key.child_key_at(matched_len, self.page_size))
             if child is None:
                 break
             value = child.component_data[BASE_COMPONENT_TYPE].value
             if value is None:
                 break
-            prefix_len = child.key.match(key, page_size=self.page_size)
+            prefix_len = child.key.match_at(
+                key, matched_len, page_size=self.page_size
+            )
             if prefix_len == 0:
                 break
             matched_len += prefix_len
@@ -1248,7 +1251,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             pinned_len += len(child.key)
             if prefix_len < len(child.key):
                 break
-            key = key[prefix_len:]
         return matched_len, node.id, pinned_len
 
     def _match_post_processor(
@@ -2929,22 +2931,23 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if total_len == 0:
             return InsertResult(prefix_len=0, mamba_exist=True)
 
-        child_key = key.child_key(self.page_size)
+        key_offset = 0
+        child_key = key.child_key_at(0, self.page_size)
         matched_length = 0
         host_prefix_len = 0
         refilled_host_node = None
         cache_actions: list[CacheAction | ComponentAction] = []
-        while len(key) > 0 and child_key in node.children:
+        while key_offset < total_len and child_key in node.children:
             node = node.children[child_key]
             # Under joint_lru an access to only the prefix keeps the suffix's recency.
             suffix_time = node.last_access_time if self.joint_lru is not None else None
             self._touch_node(node)
-            prefix_len = node.key.match(key, page_size=self.page_size)
+            prefix_len = node.key.match_at(key, key_offset, page_size=self.page_size)
 
             matched_host_value = host_value[:prefix_len]
             matched_hash_value = hash_value[: prefix_len // self.page_size]
 
-            key = key[prefix_len:]
+            key_offset += prefix_len
             host_value = host_value[prefix_len:]
             hash_value = hash_value[prefix_len // self.page_size :]
             matched_length += prefix_len
@@ -2976,15 +2979,15 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     )
                     host_prefix_len += prefix_len
 
-            if len(key):
-                child_key = key.child_key(self.page_size)
+            if key_offset < total_len:
+                child_key = key.child_key_at(key_offset, self.page_size)
 
         result = InsertResult(
             prefix_len=(matched_length if self.is_write_back else host_prefix_len),
             total_len=total_len,
             cache_actions=cache_actions,
         )
-        if len(key) == 0:
+        if key_offset == total_len:
             if node is not self.root_node and (
                 refilled_host_node is not None
                 or node.component_data[BASE_COMPONENT_TYPE].host_value is not None
@@ -3004,7 +3007,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         new_node = self._new_node(priority=node.priority)
         new_node.parent = node
-        new_node.key = key
+        new_node.key = key[key_offset:]
         if self.tlru_bookkeeping:
             _set_tlru_lens_and_raise_history(new_node, node)
         new_node.hash_value = hash_value
@@ -3404,12 +3407,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Yield nodes and their matched spans along ``key`` through ``end``."""
         node = self.root_node
         pos = 0
-        remaining = key
-        while pos < end and len(remaining) > 0:
-            child = node.children.get(remaining.child_key(self.page_size))
+        limit = min(end, len(key))
+        while pos < limit:
+            child = node.children.get(key.child_key_at(pos, self.page_size))
             if child is None or (child.evicted and not child.backuped):
                 return
-            prefix_len = child.key.match(remaining, page_size=self.page_size)
+            prefix_len = child.key.match_at(key, pos, page_size=self.page_size)
             if prefix_len == 0:
                 return
             yield child, pos, prefix_len
@@ -3417,7 +3420,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 return
             node = child
             pos += prefix_len
-            remaining = remaining[prefix_len:]
 
     def swa_tombstone_ranges(
         self,

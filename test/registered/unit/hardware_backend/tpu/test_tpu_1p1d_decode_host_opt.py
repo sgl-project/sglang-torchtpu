@@ -5972,5 +5972,139 @@ class TestTpu1P1DWave48HostOpt(unittest.TestCase):
         self.assertFalse(getattr(mgr, "_in_batched_poll", False))
 
 
+class TestTpu1P1DWave49HostOpt(CustomTestCase):
+    def test_unified_tree_core_match_full_device_prefix_and_walk_span_zero_copy(self):
+        import array
+
+        from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.kv.plan import TREE_TOKEN, TreeSlot
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        page = 4
+        full = TpuPagedTokenToKVPoolAllocator(
+            size=512 * page,
+            page_size=page,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        pool = ReqToTokenPool(
+            size=16, max_context_len=512, device="cpu", enable_memory_saver=False
+        )
+        cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=pool,
+                token_to_kv_pool_allocator=full,
+                page_size=page,
+                tree_slots=(TreeSlot(component="FULL", family=TREE_TOKEN),),
+                eviction_policy="lru",
+            )
+        )
+        prefix = array.array("q", range(1, 1 + 4 * page))
+        for split in range(1, 5):
+            branch = prefix[: split * page] + array.array("q", [100 + split] * page)
+            pgs = full.alloc_pages_host(len(branch) // page)
+            val = (pgs[:, None] * page + torch.arange(page, dtype=torch.int32)).reshape(-1)
+            cache.insert(
+                InsertParams(
+                    key=RadixKey(branch, None).page_aligned(page),
+                    value=val,
+                    rotation_base=0,
+                )
+            )
+
+        probe = RadixKey(prefix + array.array("q", [999] * page), None)
+        slice_calls = [0]
+        orig_getitem = RadixKey.__getitem__
+
+        def _counting_getitem(self_key, idx):
+            if self_key is probe and isinstance(idx, slice):
+                slice_calls[0] += 1
+            return orig_getitem(self_key, idx)
+
+        with patch.object(RadixKey, "__getitem__", _counting_getitem):
+            matched_len, node_id, pinned_len = cache.tree_core.match_full_device_prefix(probe)
+            spans = list(cache.tree_core._walk_span(probe, len(probe)))
+            # insert_host across the same 4-node prefix slices key once at tail leaf creation.
+            host_val = torch.arange(len(probe), dtype=torch.int32)
+            hashes = [f"h{i}" for i in range(len(probe) // page)]
+            ih_res = cache.tree_core.insert_host(
+                cache.tree_core.root_node.id, probe, host_val, hashes
+            )
+
+        self.assertEqual(slice_calls[0], 1)
+        self.assertEqual(matched_len, 4 * page)
+        self.assertEqual(pinned_len, 5 * page)
+        self.assertGreater(node_id, 0)
+        self.assertEqual(sum(s[2] for s in spans), 4 * page)
+        self.assertIsNotNone(ih_res.inserted_host_node)
+
+    def test_tokenizer_manager_fast_encode_and_threadpool_offload(self):
+        import asyncio
+        import threading
+        from tokenizers import Tokenizer
+        from tokenizers.models import BPE
+        from tokenizers.pre_tokenizers import ByteLevel
+        from tokenizers.trainers import BpeTrainer
+        from transformers import PreTrainedTokenizerFast
+        from sglang.srt.managers import tokenizer_manager as tm_mod
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+        tok = Tokenizer(BPE(unk_token="<unk>"))
+        tok.pre_tokenizer = ByteLevel(add_prefix_space=False)
+        trainer = BpeTrainer(vocab_size=500, special_tokens=["<unk>"])
+        tok.train_from_iterator(["The quick brown fox jumps over the lazy dog. " * 20], trainer=trainer)
+
+        class SubFastTokenizer(PreTrainedTokenizerFast):
+            pass
+
+        fast = SubFastTokenizer(tokenizer_object=tok)
+        tm = TokenizerManager.__new__(TokenizerManager)
+        tm.tokenizer = fast
+        tm.async_dynamic_batch_tokenizer = None
+        tm.model_config = SimpleNamespace(is_embedding_gemma=False)
+
+        short_txt = "The quick brown fox jumps over the lazy dog."
+        long_txt = (short_txt + " ") * 500
+        self.assertGreater(len(long_txt), tm_mod._TOKENIZE_OFFLOAD_MIN_CHARS)
+
+        seen_threads = []
+        orig_run_fast = tm_mod._run_fast_encode_batch
+
+        def _spy_run_fast(encode_fast, tokenizer_input):
+            seen_threads.append(threading.current_thread().name)
+            return orig_run_fast(encode_fast, tokenizer_input)
+
+        main_thread = threading.current_thread().name
+        with patch.object(tm_mod, "_run_fast_encode_batch", side_effect=_spy_run_fast):
+            short_ids, ttype_s = asyncio.run(tm._tokenize_texts(short_txt))
+            long_ids, ttype_l = asyncio.run(tm._tokenize_texts(long_txt))
+
+        self.assertEqual(seen_threads[0], main_thread)
+        self.assertTrue(seen_threads[1].startswith("tok-enc"), seen_threads)
+        self.assertIsNone(ttype_s)
+        self.assertIsNone(ttype_l)
+        self.assertEqual(short_ids, fast(short_txt)["input_ids"])
+        self.assertEqual(long_ids, fast(long_txt)["input_ids"])
+
+        # Subclass overriding __call__ falls back cleanly to standard __call__ path.
+        class CustomCallFastTokenizer(PreTrainedTokenizerFast):
+            called = 0
+
+            def __call__(self, *args, **kwargs):
+                self.called += 1
+                return super().__call__(*args, **kwargs)
+
+        tm.tokenizer = CustomCallFastTokenizer(tokenizer_object=tok)
+        fallback_ids, _ = asyncio.run(tm._tokenize_texts(short_txt))
+        self.assertEqual(tm.tokenizer.called, 1)
+        self.assertEqual(fallback_ids, short_ids)
+
+
 if __name__ == "__main__":
     unittest.main()

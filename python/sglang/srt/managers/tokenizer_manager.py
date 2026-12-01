@@ -244,6 +244,68 @@ asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 
 _REQUEST_STATE_WAIT_TIMEOUT = envs.SGLANG_REQUEST_STATE_WAIT_TIMEOUT.get()
 
+try:
+    from transformers import PreTrainedTokenizerFast as _FAST_TOKENIZER_BASE
+except ImportError:
+    _FAST_TOKENIZER_BASE = None
+
+_TOKENIZE_OFFLOAD_MIN_CHARS = 16384
+_TOKENIZE_POOL: Optional[Tuple[int, ThreadPoolExecutor]] = None
+
+
+def _get_tokenize_pool() -> ThreadPoolExecutor:
+    """Lazy per-PID thread pool for heavy Rust fast-tokenizer calls."""
+    global _TOKENIZE_POOL
+    pid = os.getpid()
+    if _TOKENIZE_POOL is not None and _TOKENIZE_POOL[0] == pid:
+        return _TOKENIZE_POOL[1]
+    try:
+        tok_workers = max(1, int(get_serving().tokenizer_worker_num))
+    except Exception:
+        tok_workers = 1
+    max_workers = max(2, min(8, (os.cpu_count() or 4) // tok_workers))
+    pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="tok-enc")
+    _TOKENIZE_POOL = (pid, pool)
+    return pool
+
+
+def _get_fast_encode_batch_fn(tokenizer: Any, tokenizer_input: Any):
+    """Return Rust ``encode_batch_fast`` when safe/identical to ``tokenizer(input)``."""
+    backend = getattr(tokenizer, "_tokenizer", None)
+    if backend is None or not getattr(tokenizer, "is_fast", False):
+        return None
+    if _FAST_TOKENIZER_BASE is None:
+        return None
+    tok_cls = type(tokenizer)
+    if (
+        getattr(tok_cls, "__call__", None) is not _FAST_TOKENIZER_BASE.__call__
+        or getattr(tok_cls, "_encode_plus", None)
+        is not _FAST_TOKENIZER_BASE._encode_plus
+    ):
+        return None
+    if (
+        getattr(backend, "truncation", None) is not None
+        or getattr(backend, "padding", None) is not None
+    ):
+        return None
+    if bool(getattr(tokenizer, "split_special_tokens", False)) != bool(
+        getattr(backend, "encode_special_tokens", False)
+    ):
+        return None
+    encode_fast = getattr(backend, "encode_batch_fast", None)
+    if not callable(encode_fast):
+        return None
+    if not isinstance(tokenizer_input, list) or not all(
+        isinstance(t, str) for t in tokenizer_input
+    ):
+        return None
+    return encode_fast
+
+
+def _run_fast_encode_batch(encode_fast, tokenizer_input: List[str]) -> List[List[int]]:
+    return [enc.ids for enc in encode_fast(tokenizer_input, add_special_tokens=True)]
+
+
 _SHM_WRAP_POOL: Optional[ThreadPoolExecutor] = None
 
 
@@ -1230,6 +1292,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             if not is_cross_encoder and (not getattr(self.tokenizer, "is_fast", False)):
                 input_ids = [self.tokenizer.encode(t) for t in tokenizer_input]
+                token_type_ids = None
+            elif (
+                not is_cross_encoder
+                and (
+                    encode_fast := _get_fast_encode_batch_fn(
+                        self.tokenizer, tokenizer_input
+                    )
+                )
+                is not None
+            ):
+                total_chars = sum(len(t) for t in tokenizer_input)
+                if total_chars >= _TOKENIZE_OFFLOAD_MIN_CHARS:
+                    input_ids = await asyncio.get_running_loop().run_in_executor(
+                        _get_tokenize_pool(),
+                        _run_fast_encode_batch,
+                        encode_fast,
+                        tokenizer_input,
+                    )
+                else:
+                    input_ids = _run_fast_encode_batch(encode_fast, tokenizer_input)
                 token_type_ids = None
             else:
                 encoded = self.tokenizer(tokenizer_input, **tokenizer_kwargs)
