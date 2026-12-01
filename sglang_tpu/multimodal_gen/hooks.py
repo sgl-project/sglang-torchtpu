@@ -46,6 +46,11 @@ H3_MEGAKERNEL_HOOKS = [
         HookType.AROUND,
     ),
     (
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising.MiniMaxH3DenoisingStage._run_image_loop",
+        "run_request",
+        HookType.AROUND,
+    ),
+    (
         "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_sequence.minimax_h3_padded_seq_len",
         "pad_to_kernel_rows",
         HookType.AROUND,
