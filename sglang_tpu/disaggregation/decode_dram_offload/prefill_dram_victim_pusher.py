@@ -333,12 +333,16 @@ class PrefillDramVictimPusher:
                 self._cache, node
             ):
                 continue
+            candidates.append((node.last_access_time, fingerprint, peer, node))
+        # Coldest first, and only up to the first whole one: each later check
+        # copies the path's pages and tokens. The sort is stable, so ties pick
+        # what a minimum over every whole candidate would.
+        candidates.sort(key=lambda x: x[:2])
+        for _, _, peer, node in candidates:
             pages = host_pages(self._cache, self._host_pool, node)
             if pages is None:
                 continue
             path = path_tokens(self._cache, node)
-            if pushed_tokens == len(path):
-                continue
             swa_pages = window_host_pages(
                 self._cache,
                 self._swa_host_pool,
@@ -348,10 +352,5 @@ class PrefillDramVictimPusher:
             )
             if swa_pages is None:
                 continue
-            candidates.append(
-                (node.last_access_time, fingerprint, peer, node, path, pages, swa_pages)
-            )
-        if not candidates:
-            return None
-        _, _, peer, node, path, pages, swa_pages = min(candidates, key=lambda x: x[:2])
-        return peer, node, path, pages, swa_pages
+            return peer, node, path, pages, swa_pages
+        return None

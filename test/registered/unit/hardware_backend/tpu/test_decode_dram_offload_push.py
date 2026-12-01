@@ -95,6 +95,31 @@ class TestPrefillPusher(PrefillPusherFixture, CustomTestCase):
         self.assertEqual(radix_host_ops.path_token_count(self.cache, leaf), 6)
         self.assertEqual(radix_host_ops.path_token_count(self.cache, root), 0)
 
+    def test_only_the_coldest_whole_route_copies_its_token_path(self):
+        """Routes are ordered by access time before any page or token work, so
+        warmer routes are never copied; a colder route whose backup is still
+        pending yields to the next one."""
+
+        def pick():
+            with patch.object(
+                prefill_dram_victim_pusher,
+                "path_tokens",
+                wraps=radix_host_ops.path_tokens,
+            ) as copied:
+                result = self.pusher._pick_coldest_host_leaf()
+            self.assertEqual(copied.call_count, 1)
+            return result[1]
+
+        coldest = pick()
+        self.assertIs(
+            coldest, min(self.pusher._routes, key=lambda n: n.last_access_time)
+        )
+        coldest.write_through_pending_id = "pending"
+        try:
+            self.assertIsNot(pick(), coldest)
+        finally:
+            coldest.write_through_pending_id = None
+
     def test_stored_victim_path_evicts_in_the_same_order_on_every_rank(self):
         """A stored victim's path must take unique access stamps, each older
         than every live node. Stamping the whole path with one value tied the
