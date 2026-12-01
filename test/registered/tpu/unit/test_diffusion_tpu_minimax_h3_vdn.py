@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""VDN-H3's TPU hybrid attention (sglang_tpu.multimodal_gen.minimax_h3_vdn) against
+"""VDN-H3's TPU hybrid attention (sglang_tpu.multimodal_gen.minimax_h3.vdn) against
 the core's reference: the window mask on a dense softmax and the eager linear branch."""
 
 import os
