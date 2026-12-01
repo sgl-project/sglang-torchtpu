@@ -962,7 +962,9 @@ def build_forward(c: PFConfig, axis: str = "model"):
                     xe8, xs = rms_q8(pooled, small_row(sm, "pre_expert_w")[:, :He])
             if ep:
                 if pa and pa_xag:
-                    raise NotImplementedError("EP MoE: no SPTP_PA_XE_AG (no expert-input AG)")
+                    raise NotImplementedError(
+                        "EP MoE: no SPTP_PA_XE_AG (no expert-input AG)"
+                    )
                 # own rows only: the EP MoE moves each (row, slot) to its expert's rank
                 ids_o, tw_o = (ids.T, tw.T) if pa else (ids, tw)
                 with _scope("sp_moe"):
