@@ -417,15 +417,7 @@ def default_sparse_decode_config(
         if not explicit_w9["route_fast"]:
             route_fast = True
         if (not explicit_w9["fast_plan"]) and fast_plan == 0:
-            fast_plan = (
-                1
-                if (
-                    (scale_block >= 256)
-                    and (ep == 16)
-                    and (batch_size == 16 or batch_size >= 128)
-                )
-                else 2
-            )
+            fast_plan = 2
         if (not explicit_w9["unroll_strips"]) and (scale_block >= 256) and (batch_size <= 16):
             unroll_strips = True
     elif scale_block >= 256 and fast_b64 == 0:
@@ -600,13 +592,15 @@ def default_sparse_decode_config(
             not (b128_w4a8 and eff_strip != "adaptive")
         ):
             route_kw["nc_split512"] = True
-        if not unroll_strips:
-            use_strip_u2 = True
-            if batch_size >= 256 or (
-                batch_size == 128
-                and (w4a8_eligible or fast_plan == 1 or ep == 16)
-            ):
-                nc1024_small_m_def = True
+        if ep == 8 and (not w4a8_eligible):
+            if not unroll_strips:
+                use_strip_u2 = True
+                if batch_size >= 256:
+                    nc1024_small_m_def = True
+        elif not explicit_w9["unroll_strips"]:
+            # Preserve cand_w9_53 compact unroll_strips=True (nc1024_small_m=None, strip_unroll_2x=False)
+            # on EP=16 and W4A8 B>=128 inside K2 superkernels (dec-moe-w46).
+            route_kw["unroll_strips"] = True
     tile_m_large = 128 if use_v_tm128 else (32 if b128_w4a8 else 64)
     m_bkts_large = (
         (16, 32, 64, 128)
