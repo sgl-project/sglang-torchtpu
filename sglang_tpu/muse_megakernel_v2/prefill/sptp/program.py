@@ -450,8 +450,12 @@ def build_forward(c: PFConfig, axis: str = "model"):
     # default on where it applies: two or more pool row groups and the XLA xe AG
     if xe_pool3d_env is None:
         xe_pool3d = (
-            pa_a2a and pa_ng >= 2 and not (xe_groups or pa_xag or xe_n or xe_pallas)
+            pa_a2a
+            and pa_ng >= 2
+            and not (ep or xe_groups or pa_xag or xe_n or xe_pallas)
         )
+    if ep and xe_pool3d:
+        raise ValueError("EP MoE reads [rows, He] expert inputs: no SPTP_XE_POOL3D")
     if xe_pool3d and pa_ng < 2:
         raise ValueError("SPTP_XE_POOL3D chains row-group pools: rows / tp > 512")
     if pa_a2a and Ts % 128:
