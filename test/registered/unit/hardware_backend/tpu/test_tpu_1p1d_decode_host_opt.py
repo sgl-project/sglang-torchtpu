@@ -7185,5 +7185,206 @@ class TestTpu1P1DWave53HostOpt(CustomTestCase):
             self.assertFalse(s._should_defer_prefill(rb_active))
 
 
+class TestTpu1P1DWave54HostOpt(CustomTestCase):
+    def test_leader_link_raw_send_and_recv_into_memoryview(self):
+        import socket
+        from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
+            _LeaderLink,
+        )
+
+        s_a, s_b = socket.socketpair()
+        try:
+            s_a.settimeout(5.0)
+            s_b.settimeout(5.0)
+            link_a = object.__new__(_LeaderLink)
+            link_a.sock = s_a
+            link_a.default_timeout_s = 5.0
+            link_b = object.__new__(_LeaderLink)
+            link_b.sock = s_b
+            link_b.default_timeout_s = 5.0
+
+            payload = bytes((i * 17) & 0xFF for i in range(131077))
+            src_buf = bytearray(payload)
+            dst_buf = bytearray(len(payload) + 16)
+            dst_mv = memoryview(dst_buf)[8 : 8 + len(payload)]
+
+            import threading
+
+            err = []
+
+            def _sender():
+                try:
+                    link_a.send_raw(memoryview(src_buf))
+                except Exception as exc:
+                    err.append(exc)
+
+            t = threading.Thread(target=_sender)
+            t.start()
+            link_b.recv_raw_into(dst_mv, timeout_s=5.0)
+            t.join(timeout=5.0)
+            self.assertEqual(err, [])
+            self.assertEqual(bytes(dst_mv), payload)
+            # Subsequent swap still aligns on framing.
+            def _swap_peer():
+                got = link_a.swap(b"pong")
+                assert got == b"ping"
+
+            t2 = threading.Thread(target=_swap_peer)
+            t2.start()
+            self.assertEqual(link_b.swap(b"ping"), b"pong")
+            t2.join(timeout=5.0)
+        finally:
+            s_a.close()
+            s_b.close()
+
+    def test_hier_tag_exchange_direct_shm_and_leader_link_broadcast(self):
+        import pickle
+        import socket
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import torch
+        import torch.distributed as dist
+        import zmq
+        with TemporaryDirectory() as tmpdir:
+            init_file = str(Path(tmpdir) / "hier_gloo_init")
+            ctx = torch.multiprocessing.get_context("spawn")
+            q = ctx.Queue()
+            torch.multiprocessing.spawn(
+                _run_w32_hier_broadcast_worker,
+                args=(init_file, q),
+                nprocs=4,
+                join=True,
+            )
+            results = [q.get(timeout=30) for _ in range(4)]
+            self.assertEqual(sorted(r[0] for r in results), [0, 1, 2, 3])
+            for rank, got_list in results:
+                self.assertEqual(got_list, results[0][1], f"rank {rank} mismatch")
+
+
+def _run_w32_hier_broadcast_worker(rank: int, init_file: str, out_q):
+    import gc
+    import pickle
+    import socket
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import torch
+    import torch.distributed as dist
+    import zmq
+    from sglang.srt.environ import envs
+    from sglang.srt.managers.scheduler_components import request_receiver
+    from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
+        HierTagExchange,
+    )
+
+    host_name = "host-a" if rank < 2 else "host-b"
+    dist.init_process_group(
+        backend="gloo",
+        init_method=Path(init_file).as_uri(),
+        rank=rank,
+        world_size=4,
+    )
+    world = dist.group.WORLD
+    try:
+        with (
+            envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP.override(True),
+            patch.object(socket, "gethostname", return_value=host_name),
+        ):
+            ex = HierTagExchange(world, "w32h")
+        assert ex.link is not None or not ex.is_leader
+        ex.local.timeout_s = 30.0
+        ex.full.timeout_s = 30.0
+        if ex.link is not None:
+            ex.link.default_timeout_s = 30.0
+
+        tp_group = SimpleNamespace(cpu_group=world, rank=rank, ranks=[0, 1, 2, 3])
+        parallel = SimpleNamespace(
+            pp_rank=0, attn_dp_enabled=False, tp_size=4, tp_group=tp_group
+        )
+        observed = []
+
+        send_sock = recv_sock = zctx = None
+        if rank == 0:
+            zctx = zmq.Context()
+            recv_sock = zctx.socket(zmq.PAIR)
+            send_sock = zctx.socket(zmq.PAIR)
+            recv_sock.bind("inproc://w32-hier-test")
+            send_sock.connect("inproc://w32-hier-test")
+
+        rr = request_receiver.SchedulerRequestReceiver(
+            recv_from_tokenizer=recv_sock,
+            recv_from_rpc=None,
+            recv_skipper=None,
+            input_blocker=None,
+            mm_receiver=None,
+            server_args=None,
+            model_config=SimpleNamespace(is_multimodal=False),
+            max_recv_per_poll=-1,
+            request_retirer=None,
+            get_last_batch=lambda: None,
+            rust_server_mode=False,
+        )
+
+        # Guard: Gloo broadcast must NOT run on ex.leaders for normal <=16 MiB payloads.
+        orig_bcast = dist.broadcast
+
+        def _checked_bcast(tensor, src=0, group=None, *a, **kw):
+            if group is ex.leaders:
+                raise AssertionError("ex.leaders Gloo broadcast used unexpectedly")
+            return orig_bcast(tensor, src=src, group=group, *a, **kw)
+
+        with (
+            patch.object(request_receiver, "node_fanout_enabled", return_value=True),
+            patch.object(request_receiver, "get_shm_exchange", return_value=ex),
+            patch.object(dist, "broadcast", side_effect=_checked_bcast),
+        ):
+            # Round 1: empty recv -> [].
+            observed.append(rr._try_shm_recv_and_broadcast(None, parallel=parallel))
+
+            # Round 2: direct ZMQ raw-frame fast path (multi-frame).
+            reqs2 = [
+                {"rid": "h1", "ids": list(range(500))},
+                {"rid": "h2", "ids": list(range(300))},
+            ]
+            if rank == 0:
+                for item in reqs2:
+                    send_sock.send(pickle.dumps(item, protocol=pickle.HIGHEST_PROTOCOL))
+            observed.append(rr._try_shm_recv_and_broadcast(None, parallel=parallel))
+
+            # Round 3: second slot parity round via _broadcast_via_exchange.
+            reqs3 = [{"rid": "h3", "buf": "z" * 4096}]
+            observed.append(
+                request_receiver._broadcast_via_exchange(
+                    reqs3 if rank == 0 else None, exchange=ex, tp_group=tp_group
+                )
+            )
+
+            # Round 4: heterogeneous Host-1 local Gloo fallback (host 1 slot cap < size).
+            if ex.host == 1 and ex.is_leader:
+                ex.local._payload_slot_bytes = 64
+            reqs4 = [{"rid": "h4", "buf": "q" * 2048}]
+            observed.append(
+                request_receiver._broadcast_via_exchange(
+                    reqs4 if rank == 0 else None, exchange=ex, tp_group=tp_group
+                )
+            )
+
+        dist.barrier()
+        if send_sock is not None:
+            send_sock.close(linger=0)
+            recv_sock.close(linger=0)
+            zctx.term()
+        gc.collect()
+        for sub in (ex.local, ex.full):
+            sub.close()
+        if ex.link is not None:
+            ex.link.sock.close()
+        out_q.put((rank, observed))
+    finally:
+        dist.destroy_process_group()
+
+
 if __name__ == "__main__":
     unittest.main()

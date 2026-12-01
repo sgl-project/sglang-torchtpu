@@ -392,6 +392,51 @@ class _LeaderLink:
             if use_timeout:
                 self.sock.settimeout(self.default_timeout_s)
 
+    def send_raw(self, data: Union[bytes, bytearray, memoryview]) -> None:
+        """Send raw payload bytes over the persistent leader TCP socket."""
+        try:
+            self.sock.sendall(data)
+        except TimeoutError as e:
+            detail = (
+                f"after {self.default_timeout_s:.3f}s"
+                if self.default_timeout_s is not None
+                else "at default timeout"
+            )
+            raise RuntimeError(
+                f"Shared-memory exchange leader link timed out {detail}"
+            ) from e
+
+    def recv_raw_into(
+        self, dst: memoryview, timeout_s: Optional[float] = None
+    ) -> None:
+        """Receive exact ``len(dst)`` raw payload bytes directly into ``dst``."""
+        use_timeout = timeout_s is not None and timeout_s > 0
+        if use_timeout:
+            self.sock.settimeout(timeout_s)
+        try:
+            n = len(dst)
+            got = 0
+            while got < n:
+                chunk_n = self.sock.recv_into(dst[got:n])
+                if chunk_n == 0:
+                    raise RuntimeError(
+                        "Shared-memory exchange leader link closed by the peer leader"
+                    )
+                got += chunk_n
+        except TimeoutError as e:
+            eff_timeout = timeout_s if use_timeout else self.default_timeout_s
+            detail = (
+                f"after {eff_timeout:.3f}s"
+                if eff_timeout is not None
+                else "at default timeout"
+            )
+            raise RuntimeError(
+                f"Shared-memory exchange leader link timed out {detail}"
+            ) from e
+        finally:
+            if use_timeout:
+                self.sock.settimeout(self.default_timeout_s)
+
     def _recv_exact(self, n: int) -> bytes:
         buf = bytearray()
         while len(buf) < n:

@@ -140,6 +140,7 @@ def _exchange_rounds(rank: int, init_file: str) -> None:
                     reqs if rank == 0 else None, exchange=exchange, tp_group=tp_group
                 )
                 assert got == reqs, (rank, reqs, got)
+            torch.distributed.barrier()
         finally:
             exchange.close()
     finally:

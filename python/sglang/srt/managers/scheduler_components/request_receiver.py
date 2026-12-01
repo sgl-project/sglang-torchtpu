@@ -333,6 +333,23 @@ class SchedulerRequestReceiver:
                                     total_bytes | _PAYLOAD_SHM_FLAG
                                 )
                                 return [_decode_ipc_frame(f) for f in frames]
+                            if (
+                                getattr(exchange, "supports_hier_payload_shm", False)
+                                and getattr(exchange, "link", None) is not None
+                                and total_bytes <= _PAYLOAD_SHM_MAX_SIZE
+                                and exchange.local._ensure_payload_shm_sender()
+                                and total_bytes <= exchange.local._payload_slot_bytes
+                            ):
+                                local = exchange.local
+                                slot = (local.seq + 1) & 1
+                                off = slot * local._payload_slot_bytes
+                                mv = local._payload_mv[off : off + total_bytes]
+                                _pack_raw_frames_into(frames, mv)
+                                exchange.allgather_leader_value(
+                                    total_bytes | _PAYLOAD_SHM_FLAG
+                                )
+                                exchange.link.send_raw(mv)
+                                return [_decode_ipc_frame(f) for f in frames]
                             payload = _pack_raw_frames(frames)
                         else:
                             src_decoded = []
@@ -732,9 +749,67 @@ def _broadcast_raw_bytes_via_exchange(
         return payload if is_src else out
 
     if getattr(exchange, "supports_hier_payload_shm", False):
-        size = exchange.allgather_leader_value(len(payload) if payload is not None else 0)
-        if size == 0:
-            return None
+        link = getattr(exchange, "link", None)
+        local = exchange.local
+        if is_src:
+            if not payload:
+                exchange.allgather_leader_value(0)
+                return None
+            size = len(payload)
+            if (
+                link is not None
+                and size <= _PAYLOAD_SHM_MAX_SIZE
+                and local._ensure_payload_shm_sender()
+                and size <= local._payload_slot_bytes
+            ):
+                slot = (local.seq + 1) & 1
+                off = slot * local._payload_slot_bytes
+                mv = local._payload_mv[off : off + size]
+                mv[:] = payload
+                exchange.allgather_leader_value(size | _PAYLOAD_SHM_FLAG)
+                link.send_raw(mv)
+                return payload
+            hdr = exchange.allgather_leader_value(size)
+        else:
+            hdr = exchange.allgather_leader_value(0)
+            if hdr == 0:
+                return None
+            if hdr & _PAYLOAD_SHM_FLAG:
+                size = hdr & (_PAYLOAD_SHM_FLAG - 1)
+                if exchange.host == 0:
+                    local._attach_payload_shm_peer()
+                    slot = local.seq & 1
+                    off = slot * local._payload_slot_bytes
+                    return local._payload_mv[off : off + size]
+                if exchange.is_leader:
+                    if (
+                        local._ensure_payload_shm_sender()
+                        and size <= local._payload_slot_bytes
+                    ):
+                        slot = (local.seq + 1) & 1
+                        off = slot * local._payload_slot_bytes
+                        mv = local._payload_mv[off : off + size]
+                        link.recv_raw_into(mv)
+                        local.allgather_leader_value(hdr)
+                        return mv
+                    buf = bytearray(size)
+                    link.recv_raw_into(memoryview(buf))
+                    local.allgather_leader_value(size)
+                    local_src = torch.distributed.get_process_group_ranks(local.group)[0]
+                    data = torch.frombuffer(buf, dtype=torch.uint8)
+                    torch.distributed.broadcast(data, src=local_src, group=local.group)
+                    return memoryview(buf)
+                local_hdr = local.allgather_leader_value(0)
+                local_src = torch.distributed.get_process_group_ranks(local.group)[0]
+                if local_hdr & _PAYLOAD_SHM_FLAG:
+                    local._attach_payload_shm_peer()
+                    slot = local.seq & 1
+                    off = slot * local._payload_slot_bytes
+                    return local._payload_mv[off : off + size]
+                data = torch.empty(size, dtype=torch.uint8)
+                torch.distributed.broadcast(data, src=local_src, group=local.group)
+                return memoryview(data.numpy())
+        size = hdr
         if size <= _PAYLOAD_SHM_MAX_SIZE:
             local_payload: Optional[Union[bytes, bytearray, memoryview]] = None
             if exchange.is_leader:
@@ -755,7 +830,6 @@ def _broadcast_raw_bytes_via_exchange(
                         data, src=leader_src, group=exchange.leaders
                     )
                     local_payload = memoryview(data.numpy())
-            local = exchange.local
             local_src = torch.distributed.get_process_group_ranks(local.group)[0]
             out = _broadcast_bytes_via_shm_exchange(
                 local_payload,
