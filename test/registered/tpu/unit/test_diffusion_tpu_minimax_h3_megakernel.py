@@ -114,6 +114,8 @@ def setUpModule():
 
 def tearDownModule():
     _MODULE_FLAGS.close()
+
+
 _HAS_LIBTPU = importlib.util.find_spec("libtpu") is not None
 
 
