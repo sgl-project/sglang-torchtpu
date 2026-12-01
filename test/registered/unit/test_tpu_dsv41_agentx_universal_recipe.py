@@ -18,9 +18,9 @@ from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx import (  # noqa: E402
 )
 
 PACKAGE = "benchmark.tpu.recipe.configs.deepseek_v41_flash_agx"
-RECIPES = ("c4", "c16", "c32", "c64", "c128", "c256")
+RECIPES = ("c4", "c8", "c16", "c32", "c64", "c128", "c256")
 # Per-c recipes outside the universal-set scope (not a sweep point).
-OUT_OF_SCOPE = ("c8",)
+OUT_OF_SCOPE = ()
 
 
 def _recipe(name):
@@ -77,7 +77,7 @@ class TestUniversalRecipes(unittest.TestCase):
         for name in RECIPES:
             with self.subTest(recipe=name):
                 env = _recipe(name).CONFIG["runtime_env"]
-                on = name in ("c4", "c16", "c256")
+                on = name in ("c4", "c8", "c16", "c256")
                 for key in v7:
                     self.assertEqual(env.get(key) == "1", on, key)
 

@@ -1,7 +1,7 @@
 """The DSV4.1 AgentX env set that every per-concurrency recipe runs.
 
 An optimization that helps at every concurrency goes in every per-c recipe
-(deepseek_v41_flash_dspark_c{4,16,32,64,128,256}.py). Each of those calls
+(deepseek_v41_flash_dspark_c{4,8,16,32,64,128,256}.py). Each of those calls
 
     apply_universal(CONFIG, name="c<N>", except_={KEY: "reason", ...})
 
@@ -294,7 +294,7 @@ UNIVERSAL_RUNTIME_ENV.update(RUST_TREE_CORE_RUNTIME_ENV)
 #   escape (SGLANG_TPU_SPF_HOLDBACK_FIX=1) it prices neutral at c4-c64 (+-2-3 pp), so it is not a universal add.
 # - enable_mixed_chunk (Stage A): c128/c256 only (c32 product 0.971, j-f2c7f774).
 # - v7 host cuts SGLANG_TPU_INGRESS_SHM + SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER:
-#   per-c (c4, c16, c256). c32 measured neutral (c32 tune v7lines j-06dacc35: p90
+#   per-c (c4, c8, c16, c256). c32 measured neutral (c32 tune v7lines j-06dacc35: p90
 #   0.995 n.s., steady step -0.24 ms but pre tail-excess 0.41 -> 0.83 ms/cycle);
 #   c64/c128 device-paced, unmeasured.
 # - prefill_decode_interval and the chunk/compile buckets: scheduling knobs.
