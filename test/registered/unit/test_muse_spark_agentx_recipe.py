@@ -76,12 +76,8 @@ class TestAgentxRecipes(unittest.TestCase):
         self.assertEqual(env["SGLANG_TPU_MUSE_MK_PREFILL"], "1")
         self.assertEqual(env["SGLANG_TPU_MUSE_MK_QBLOCK"], "256")
         self.assertEqual(default["server_args"]["chunked_prefill_size"], 8192)
-        for name, value in agentx.MK_PREFILL_LARGE_ENV.items():
-            self.assertEqual(env[name], value)
-        self.assertNotIn(
-            "SGLANG_TPU_FUSED_RS_COMBINE_F32",
-            agentx.config_for(10, draft_model_path="/d")["runtime_env"],
-        )
+        self.assertNotIn("SGLANG_TPU_FUSED_RS_COMBINE_F32", env)
+        self.assertEqual(env["SGLANG_TPU_FUSED_RS_ROW_LOOP_UNROLL"], "8")
         explicit = agentx.config_for(
             22, draft_model_path="/d", mk_prefill=True, mk_qblock=256
         )
@@ -126,20 +122,6 @@ class TestAgentxRecipes(unittest.TestCase):
             config["layer_types"][0] = "full_attention"
             with self.assertRaises(ValueError):
                 windowed_draft.windowed_config(config)
-
-    def test_large_prefill_env_up_to_16_running(self):
-        def cfg(conc):
-            return agentx.config_for(conc, draft_model_path="/d")
-
-        for conc in (16, 22):
-            env = cfg(conc)["runtime_env"]
-            for name, value in agentx.MK_PREFILL_LARGE_ENV.items():
-                self.assertEqual(env[name], value)
-        for conc in (26, 32):
-            c = cfg(conc)
-            for name, value in agentx.MK_PREFILL_LARGE_ENV.items():
-                self.assertNotEqual(c["runtime_env"].get(name), value)
-            self.assertEqual(c["server_args"]["mem_fraction_static"], 0.95)
 
     def test_summary_definitions(self):
         def record(start_s, e2e_s, ttft_s, prompt, completion, **extra):
@@ -298,15 +280,6 @@ COMMON_ENV = {
     "TPU_TELEMETRY_INTERVAL_SECONDS": "86400",
 }
 
-# From conc 16 (4096/8192 prefill graphs): the GSM8K-gated fused-RS prefill switches.
-MK_PREFILL_LARGE_ENV = {
-    "SGLANG_TPU_FUSED_RS_COMBINE_F32": "1",
-    "SGLANG_TPU_FUSED_RS_EXTRA_M_BUCKETS": "192",
-    "SGLANG_TPU_FUSED_RS_LOCAL_ROWS_TILE_M": "320",
-    "SGLANG_TPU_FUSED_RS_ROW_LOOP_UNROLL": "16",
-    "SGLANG_TPU_FUSED_RS_VMEM_LIMIT_FRAC": "0.97",
-}
-
 PER_CONC = {
     1: (
         {
@@ -435,7 +408,6 @@ PER_CONC = {
             "SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE": "16384",
             "SGLANG_TPU_MUSE_MK_EXPERT_SPLIT": "4",
             "SGLANG_TPU_MUSE_MK_MAX_ROWS": "64",
-            **MK_PREFILL_LARGE_ENV,
         },
     ),
     22: (
@@ -476,7 +448,6 @@ PER_CONC = {
             "SGLANG_PREFILL_DECODE_INTERVAL_ADAPTIVE": "6:8",
             "SGLANG_TPU_MUSE_MK_EXPERT_SPLIT": "4",
             "SGLANG_TPU_MUSE_MK_MAX_ROWS": "64",
-            **MK_PREFILL_LARGE_ENV,
         },
     ),
 }
