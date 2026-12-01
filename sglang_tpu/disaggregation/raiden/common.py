@@ -141,7 +141,6 @@ class RaidenKVCacheGroups:
     draft_swa_sidecar: Optional[_DraftSwaSidecar] = None
     # True when the target KV pool uses the 5D token-minor SEQ_ALONG_LANE layout.
     seq_along_lane: bool = False
-    target_seq_along_lane: bool = False
     draft_seq_along_lane: Optional[bool] = None
     # Most heads any pool stores side by side in one row (kv_pack_heads).
     kv_pack_heads: int = 1
@@ -488,7 +487,6 @@ def get_raiden_kv_caches(
         draft_is_swa=draft_is_swa,
         draft_swa_sidecar=draft_swa_sidecar,
         seq_along_lane=target_seq_along_lane,
-        target_seq_along_lane=target_seq_along_lane,
         draft_seq_along_lane=draft_seq_along_lane,
         kv_pack_heads=kv_pack_heads,
     )

@@ -335,19 +335,19 @@ class RaidenReceiverMixin:
                         self._completed_recv.add(self._draft_req_id(room))
                     self._decode.final_seen.add(room)
                 return
-            if local_draft_swa_blocks:
-                self._register_reshard_request(
-                    room,
-                    local_blocks,
-                    local_swa_blocks,
-                    aux_index,
-                    bootstrap_infos,
-                    local_draft_swa_blocks=local_draft_swa_blocks,
-                )
-            else:
-                self._register_reshard_request(
-                    room, local_blocks, local_swa_blocks, aux_index, bootstrap_infos
-                )
+            draft_kw = (
+                {"local_draft_swa_blocks": local_draft_swa_blocks}
+                if local_draft_swa_blocks
+                else {}
+            )
+            self._register_reshard_request(
+                room,
+                local_blocks,
+                local_swa_blocks,
+                aux_index,
+                bootstrap_infos,
+                **draft_kw,
+            )
             self.update_status(room, KVPoll.WaitingForInput)
             return
         with self._state_lock:

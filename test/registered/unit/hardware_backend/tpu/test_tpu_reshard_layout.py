@@ -1382,9 +1382,14 @@ def _fill_unified_sal_pool(
 
 
 def _unified_sal_manager(
-    *, pool: TpuUnifiedSWAKVPool, total_heads: int, tp: int, mode: DisaggregationMode
+    *,
+    pool: TpuUnifiedSWAKVPool,
+    total_heads: int,
+    tp: int,
+    mode: DisaggregationMode,
+    draft_pool=None,
 ) -> RaidenKVManager:
-    groups = get_raiden_kv_caches(pool)
+    groups = get_raiden_kv_caches(pool, draft_pool=draft_pool)
     mgr = object.__new__(RaidenKVManager)
     mgr.attn_tp_size = tp
     mgr.disaggregation_mode = mode
@@ -1393,6 +1398,15 @@ def _unified_sal_manager(
     mgr._swa_kv_caches = groups.swa
     mgr._kv_head_nums = tuple(groups.full_head_nums)
     mgr._swa_kv_head_nums = tuple(groups.swa_head_nums)
+    mgr._draft_kv_caches = list(groups.draft)
+    mgr._draft_is_swa = groups.draft_is_swa
+    mgr._draft_swa_sidecar = groups.draft_swa_sidecar
+    mgr._draft_seq_along_lane = groups.draft_seq_along_lane
+    mgr._draft_kv_head_num = (
+        groups.draft_swa_kv_head_num
+        if groups.draft_is_swa
+        else groups.draft_kv_head_num
+    ) or 0
     mgr._seq_along_lane = groups.seq_along_lane
     mgr._kv_pack_heads = groups.kv_pack_heads
     mgr.kv_args = SimpleNamespace(
@@ -1697,41 +1711,17 @@ def _fill_draft_caches(
     return live_masks
 
 
-def _unified_draft_manager(
+def _alloc_draft_blocks(
+    alloc: TpuUnifiedSWATokenToKVPoolAllocator,
     *,
-    target_pool: TpuUnifiedSWAKVPool,
-    draft_pool,
-    total_target_heads: int,
-    tp: int,
-    mode: DisaggregationMode,
-) -> RaidenKVManager:
-    groups = get_raiden_kv_caches(target_pool, draft_pool=draft_pool)
-    mgr = object.__new__(RaidenKVManager)
-    mgr.attn_tp_size = tp
-    mgr.disaggregation_mode = mode
-    mgr._unified_swa_pool = groups.unified_swa_pool
-    mgr._kv_caches = groups.full
-    mgr._swa_kv_caches = groups.swa
-    mgr._kv_head_nums = tuple(groups.full_head_nums)
-    mgr._swa_kv_head_nums = tuple(groups.swa_head_nums)
-    mgr._draft_kv_caches = list(groups.draft)
-    mgr._draft_is_swa = groups.draft_is_swa
-    mgr._draft_swa_sidecar = groups.draft_swa_sidecar
-    mgr._draft_seq_along_lane = groups.draft_seq_along_lane
-    mgr._draft_kv_head_num = (
-        groups.draft_swa_kv_head_num
-        if groups.draft_is_swa
-        else groups.draft_kv_head_num
-    ) or 0
-    mgr._seq_along_lane = groups.seq_along_lane
-    mgr._kv_pack_heads = groups.kv_pack_heads
-    mgr.kv_args = SimpleNamespace(
-        total_kv_head_num=total_target_heads,
-        total_swa_kv_head_num=total_target_heads,
-        page_size=target_pool.page_size,
-        sliding_window_size=None,
-    )
-    return mgr
+    draft_is_swa: bool,
+    full_blocks: list[int],
+) -> list[int]:
+    if not draft_is_swa:
+        return list(full_blocks)
+    swa_tok = torch.cat([alloc.swa_attn_allocator.alloc(SAL_PAGE) for _ in range(2)])
+    swa_logical = (swa_tok[::SAL_PAGE] // SAL_PAGE).tolist()
+    return alloc.draft_swa_sidecar.translate_pages(torch.tensor(swa_logical)).tolist()
 
 
 def _replay_unified_draft(
@@ -1750,8 +1740,7 @@ def _replay_unified_draft(
     src_d_heads = max(1, total_draft_heads // src_tp)
     dst_d_heads = max(1, total_draft_heads // dst_tp)
     wire_total_draft_heads = dst_d_heads * dst_tp
-    src_full, src_swa = [1, 2], [3, 4]
-    dst_full, dst_swa = [2, 1], [4, 3]
+    src_full, src_swa, dst_full, dst_swa = [1, 2], [3, 4], [2, 1], [4, 3]
     for dst_rank in range(dst_tp):
         want_t, want_a, want_d = _unified_with_draft(
             target_dtype=target_dtype,
@@ -1769,36 +1758,23 @@ def _replay_unified_draft(
             draft_sal=draft_sal,
             draft_is_swa=draft_is_swa,
         )
-        if draft_is_swa:
-            # Allocate logical SWA pages so _DraftSwaSidecar assigns compact IDs.
-            dst_swa_tok = torch.cat(
-                [got_a.swa_attn_allocator.alloc(SAL_PAGE) for _ in range(2)]
-            )
-            dst_swa_logical = (dst_swa_tok[::SAL_PAGE] // SAL_PAGE).tolist()
-            want_swa_tok = torch.cat(
-                [want_a.swa_attn_allocator.alloc(SAL_PAGE) for _ in range(2)]
-            )
-            want_swa_logical = (want_swa_tok[::SAL_PAGE] // SAL_PAGE).tolist()
-            dst_draft_blocks = got_a.draft_swa_sidecar.translate_pages(
-                torch.tensor(dst_swa_logical)
-            ).tolist()
-            want_draft_blocks = want_a.draft_swa_sidecar.translate_pages(
-                torch.tensor(want_swa_logical)
-            ).tolist()
-        else:
-            dst_draft_blocks = list(dst_full)
-            want_draft_blocks = list(dst_full)
-        receiver = _unified_draft_manager(
-            target_pool=got_t,
+        dst_draft_blocks = _alloc_draft_blocks(
+            got_a, draft_is_swa=draft_is_swa, full_blocks=dst_full
+        )
+        want_draft_blocks = _alloc_draft_blocks(
+            want_a, draft_is_swa=draft_is_swa, full_blocks=dst_full
+        )
+        receiver = _unified_sal_manager(
+            pool=got_t,
             draft_pool=got_d,
-            total_target_heads=total_target_heads,
+            total_heads=total_target_heads,
             tp=dst_tp,
             mode=DisaggregationMode.DECODE,
         )
-        want_mgr = _unified_draft_manager(
-            target_pool=want_t,
+        want_mgr = _unified_sal_manager(
+            pool=want_t,
             draft_pool=want_d,
-            total_target_heads=total_target_heads,
+            total_heads=total_target_heads,
             tp=dst_tp,
             mode=DisaggregationMode.DECODE,
         )
@@ -1810,25 +1786,18 @@ def _replay_unified_draft(
             full_pages=dst_full,
             swa_pages=dst_swa,
         )
-        for buf in got_t.kv_pool.page_buffers():
-            buf.view(torch.uint8).fill_(0xFF)
         live_masks = _fill_draft_caches(
             caches=want_mgr._draft_kv_caches,
             heads=_rank_heads(total=total_draft_heads, tp=dst_tp, rank=dst_rank),
             blocks=want_draft_blocks,
             sal=draft_sal,
         )
-        for buf in receiver._draft_kv_caches:
+        for buf in (*got_t.kv_pool.page_buffers(), *receiver._draft_kv_caches):
             buf.view(torch.uint8).fill_(0xFF)
 
-        recv_t_geom = receiver._make_geometry(
-            src_attn_tp=src_tp, dst_attn_tp=dst_tp, group="full"
-        )
+        recv_t_geom = receiver._make_geometry(src_tp, dst_tp, group="full")
         recv_d_geom = receiver._make_geometry(
-            src_attn_tp=src_tp,
-            dst_attn_tp=dst_tp,
-            group="draft",
-            total_kv_heads=wire_total_draft_heads,
+            src_tp, dst_tp, group="draft", total_kv_heads=wire_total_draft_heads
         )
         ratio = recv_d_geom.ratio
         dst_t_blocks = dst_full + got_t.expand_swa_pages(dst_swa)
@@ -1841,20 +1810,13 @@ def _replay_unified_draft(
                 draft_sal=draft_sal,
                 draft_is_swa=draft_is_swa,
             )
-            if draft_is_swa:
-                src_swa_tok = torch.cat(
-                    [src_a.swa_attn_allocator.alloc(SAL_PAGE) for _ in range(2)]
-                )
-                src_swa_logical = (src_swa_tok[::SAL_PAGE] // SAL_PAGE).tolist()
-                src_draft_blocks = src_a.draft_swa_sidecar.translate_pages(
-                    torch.tensor(src_swa_logical)
-                ).tolist()
-            else:
-                src_draft_blocks = list(src_full)
-            sender = _unified_draft_manager(
-                target_pool=src_t,
+            src_draft_blocks = _alloc_draft_blocks(
+                src_a, draft_is_swa=draft_is_swa, full_blocks=src_full
+            )
+            sender = _unified_sal_manager(
+                pool=src_t,
                 draft_pool=src_d,
-                total_target_heads=total_target_heads,
+                total_heads=total_target_heads,
                 tp=src_tp,
                 mode=DisaggregationMode.PREFILL,
             )
@@ -1875,14 +1837,9 @@ def _replay_unified_draft(
                 blocks=src_draft_blocks,
                 sal=draft_sal,
             )
-            send_t_geom = sender._make_geometry(
-                src_attn_tp=src_tp, dst_attn_tp=dst_tp, group="full"
-            )
+            send_t_geom = sender._make_geometry(src_tp, dst_tp, group="full")
             send_d_geom = sender._make_geometry(
-                src_attn_tp=src_tp,
-                dst_attn_tp=dst_tp,
-                group="draft",
-                total_kv_heads=wire_total_draft_heads,
+                src_tp, dst_tp, group="draft", total_kv_heads=wire_total_draft_heads
             )
             if not _copy_unified_contribution(
                 src_caches=sender._kv_caches,
@@ -1893,9 +1850,7 @@ def _replay_unified_draft(
                 dst_rank=dst_rank,
                 src_blocks=src_full + src_t.expand_swa_pages(src_swa),
                 dst_blocks=dst_t_blocks,
-            ):
-                return False
-            if not _copy_unified_contribution(
+            ) or not _copy_unified_contribution(
                 src_caches=sender._draft_kv_caches,
                 dst_caches=receiver._draft_kv_caches,
                 send_geom=send_d_geom,
@@ -1907,9 +1862,7 @@ def _replay_unified_draft(
             ):
                 return False
         for got_buf, want_buf in zip(
-            got_t.kv_pool.page_buffers(),
-            want_t.kv_pool.page_buffers(),
-            strict=True,
+            got_t.kv_pool.page_buffers(), want_t.kv_pool.page_buffers(), strict=True
         ):
             if not torch.equal(got_buf.view(torch.uint8), want_buf.view(torch.uint8)):
                 return False
@@ -1921,50 +1874,16 @@ def _replay_unified_draft(
         ):
             got_raw, want_raw = got_buf.view(torch.uint8), want_buf.view(torch.uint8)
             for g_blk, w_blk in zip(dst_draft_blocks, want_draft_blocks, strict=True):
-                mask = live[w_blk]
-                if not torch.equal(got_raw[g_blk][mask], want_raw[w_blk][mask]):
+                if not torch.equal(
+                    got_raw[g_blk][live[w_blk]], want_raw[w_blk][live[w_blk]]
+                ):
                     return False
     return True
 
 
 class TestUnifiedSpecDraftReshardLayout(unittest.TestCase):
-    def test_sal_all_full_draft_replays_byte_exact(self):
-        for dtype in (torch.bfloat16, _FP8):
-            for src_tp, dst_tp in ((8, 4), (8, 2)):
-                with self.subTest(dtype=dtype, tp=(src_tp, dst_tp)):
-                    self.assertTrue(
-                        _replay_unified_draft(
-                            total_target_heads=8,
-                            total_draft_heads=8,
-                            src_tp=src_tp,
-                            dst_tp=dst_tp,
-                            target_dtype=dtype,
-                            draft_dtype=dtype,
-                            draft_sal=True,
-                            draft_is_swa=False,
-                        )
-                    )
-
-    def test_sal_all_swa_draft_via_sidecar_replays_byte_exact(self):
-        for dtype in (torch.bfloat16, _FP8):
-            for src_tp, dst_tp in ((8, 4), (8, 2)):
-                with self.subTest(dtype=dtype, tp=(src_tp, dst_tp)):
-                    self.assertTrue(
-                        _replay_unified_draft(
-                            total_target_heads=8,
-                            total_draft_heads=8,
-                            src_tp=src_tp,
-                            dst_tp=dst_tp,
-                            target_dtype=dtype,
-                            draft_dtype=dtype,
-                            draft_sal=True,
-                            draft_is_swa=True,
-                        )
-                    )
-
-    def test_heterogeneous_sal_target_and_bf16_token_major_draft_replays_byte_exact(
-        self,
-    ):
+    def test_unified_draft_replays_byte_exact(self):
+        # Covers SAL all-full, SAL all-SWA (sidecar), heterogeneous SAL+bf16, and replicated-head drafts.
         target_pool, _, draft_pool = _unified_with_draft(
             target_dtype=_FP8,
             target_heads=2,
@@ -1974,44 +1893,32 @@ class TestUnifiedSpecDraftReshardLayout(unittest.TestCase):
             draft_is_swa=False,
         )
         groups = get_raiden_kv_caches(target_pool, draft_pool=draft_pool)
-        self.assertTrue(groups.target_seq_along_lane)
         self.assertTrue(groups.seq_along_lane)
         self.assertIs(groups.draft_seq_along_lane, False)
-        for src_tp, dst_tp in ((8, 4), (8, 2)):
-            with self.subTest(tp=(src_tp, dst_tp)):
-                self.assertTrue(
-                    _replay_unified_draft(
-                        total_target_heads=8,
-                        total_draft_heads=8,
-                        src_tp=src_tp,
-                        dst_tp=dst_tp,
-                        target_dtype=_FP8,
-                        draft_dtype=torch.bfloat16,
-                        draft_sal=False,
-                        draft_is_swa=False,
-                    )
-                )
 
-    def test_replicated_head_draft_replays_byte_exact(self):
-        for draft_dtype, draft_sal in (
-            (_FP8, True),
-            (torch.bfloat16, False),
-            (_FP8, False),
-        ):
+        cases = (
+            ("sal_full_bf16", 8, torch.bfloat16, torch.bfloat16, True, False),
+            ("sal_full_fp8", 8, _FP8, _FP8, True, False),
+            ("sal_swa_bf16", 8, torch.bfloat16, torch.bfloat16, True, True),
+            ("sal_swa_fp8", 8, _FP8, _FP8, True, True),
+            ("hetero_sal_bf16_tm", 8, _FP8, torch.bfloat16, False, False),
+            ("replicated_fp8_sal", 1, _FP8, _FP8, True, False),
+            ("replicated_bf16_tm", 1, _FP8, torch.bfloat16, False, False),
+            ("replicated_fp8_tm", 1, _FP8, _FP8, False, False),
+        )
+        for name, d_heads, t_dtype, d_dtype, d_sal, d_swa in cases:
             for src_tp, dst_tp in ((8, 4), (8, 2)):
-                with self.subTest(
-                    draft_dtype=draft_dtype, draft_sal=draft_sal, tp=(src_tp, dst_tp)
-                ):
+                with self.subTest(case=name, tp=(src_tp, dst_tp)):
                     self.assertTrue(
                         _replay_unified_draft(
                             total_target_heads=8,
-                            total_draft_heads=1,
+                            total_draft_heads=d_heads,
                             src_tp=src_tp,
                             dst_tp=dst_tp,
-                            target_dtype=_FP8,
-                            draft_dtype=draft_dtype,
-                            draft_sal=draft_sal,
-                            draft_is_swa=False,
+                            target_dtype=t_dtype,
+                            draft_dtype=d_dtype,
+                            draft_sal=d_sal,
+                            draft_is_swa=d_swa,
                         )
                     )
 

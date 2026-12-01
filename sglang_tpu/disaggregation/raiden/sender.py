@@ -14,7 +14,7 @@ import errno
 import secrets
 import threading
 import time
-from typing import TYPE_CHECKING, Any, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, List, Literal, Optional, Set, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -1462,6 +1462,36 @@ class RaidenSenderMixin:
                 self.record_failure(room, reason)
             return
 
+        self._execute_reshard_group_push(
+            room=room,
+            group="swa",
+            label="SWA",
+            engine=self._swa_engine,
+            req_id=swa_req_id,
+            endpoint=swa_push_endpoint,
+            dst_attn_tp=req_meta["dst_attn_tp"],
+            src_blocks=swa_blocks,
+            dst_blocks=decode_swa_blocks,
+            num_layers=len(self._swa_kv_caches),
+            scratch=scratch,
+        )
+
+    def _execute_reshard_group_push(
+        self,
+        *,
+        room: int,
+        group: Literal["swa", "draft"],
+        label: str,
+        engine: Any,
+        req_id: str,
+        endpoint: str,
+        dst_attn_tp: int,
+        src_blocks: List[int],
+        dst_blocks: List[int],
+        num_layers: int,
+        scratch: Optional[List[int]] = None,
+        total_kv_heads: Optional[int] = None,
+    ) -> None:
         from tpu_sync.rpc import raiden_service_pb2 as pb2
 
         from sglang_tpu.disaggregation.raiden.reshard_schedule import (
@@ -1469,99 +1499,107 @@ class RaidenSenderMixin:
             build_sender_request,
         )
 
-        engine = self._swa_engine
+        is_draft = group == "draft"
+        n = len(dst_blocks)
         fut = None
+        registered = False
         try:
-            geom = self._make_geometry(
-                self.attn_tp_size, req_meta["dst_attn_tp"], group="swa"
-            )
+            geom_kw: dict[str, Any] = {"group": group}
+            if total_kv_heads is not None:
+                geom_kw["total_kv_heads"] = total_kv_heads
+            geom = self._make_geometry(self.attn_tp_size, dst_attn_tp, **geom_kw)
             if scratch is not None:
                 geom = geom.with_land()
             req = build_sender_request(
                 pb2,
                 uuid=room,
-                req_id=swa_req_id,
-                peer=swa_push_endpoint,
+                req_id=req_id,
+                peer=endpoint,
                 prefill_rank=self.attn_tp_rank,
                 decode_rank=self.attn_tp_rank // geom.ratio,
                 geom=geom,
-                src_block_ids=swa_blocks,
-                dst_block_ids=decode_swa_blocks,
+                src_block_ids=src_blocks,
+                dst_block_ids=dst_blocks,
                 live_tokens=[self.kv_args.page_size] * n,
                 scratch_block_ids=scratch,
             )
             if scratch is not None:
-                decode_swa_blocks = list(
+                dst_blocks = list(
                     _target_blocks(
                         entry=geom.entry_bytes(
                             prefill_rank=self.attn_tp_rank % geom.src_tp,
                             decode_rank=self.attn_tp_rank // geom.ratio,
                         ),
-                        dst_block_ids=decode_swa_blocks,
+                        dst_block_ids=dst_blocks,
                         scratch_block_ids=scratch,
                     )
                 )
-            self._check_reshard_bounds(
-                req, self.attn_tp_size, req_meta["dst_attn_tp"], group="swa"
-            )
+            self._check_reshard_bounds(req, self.attn_tp_size, dst_attn_tp, group=group)
             engine.register_active_plan(room, req, is_sender=True)
-            host_blocks = engine.plan_host_blocks(room, swa_blocks)
-            fut = engine.d2h(swa_blocks, host_blocks, [1] * len(swa_blocks))
+            registered = True
+            host_blocks = engine.plan_host_blocks(room, src_blocks)
+            fut = engine.d2h(src_blocks, host_blocks, [1] * n)
             deadline = self._monotonic() + self._timeout_s
             while fut is not None and not fut.is_ready():
                 if self._monotonic() > deadline:
                     raise TimeoutError(
-                        f"raiden reshard SWA D2H stage for room {room} timed out"
+                        f"raiden reshard {label} D2H stage for room {room} timed out"
                     )
                 time.sleep(0.0005)
             if fut is not None and not fut.ok():
                 raise RuntimeError(
-                    f"raiden reshard SWA D2H stage for room {room} failed: "
+                    f"raiden reshard {label} D2H stage for room {room} failed: "
                     f"{fut.error_message()}"
                 )
             with self._reshard_push_lock:
-                for layer_idx in range(len(self._swa_kv_caches)):
+                for layer_idx in range(num_layers):
                     engine.push_registered_plan(
                         room,
-                        swa_push_endpoint,
-                        swa_blocks,
-                        decode_swa_blocks,
+                        endpoint,
+                        src_blocks,
+                        dst_blocks,
                         layer_idx,
                         parallelism=self._transfer_parallelism,
                     )
-            # INFO, not debug: this is the only evidence the window actually
-            # crossed. Everything else about a hybrid reshard looks identical
-            # whether or not it did, and the integration test greps for it.
+            # INFO, not debug: integration tests grep for SWA/draft push evidence.
             logger.info(
-                "raiden reshard SWA pushed room=%s prefill_rank=%d decode_rank=%d "
+                "raiden reshard %s pushed room=%s prefill_rank=%d decode_rank=%d "
                 "pages=%d layers=%d peer=%s",
+                label,
                 room,
                 self.attn_tp_rank,
                 self.attn_tp_rank // geom.ratio,
                 n,
-                len(self._swa_kv_caches),
-                swa_push_endpoint,
+                num_layers,
+                endpoint,
             )
         except Exception as e:
-            reason = f"Raiden reshard SWA push for room {room} failed: {e}"
+            reason = f"Raiden reshard {label} push for room {room} failed: {e}"
             logger.error("RaidenKVManager rank%d %s", self.attn_tp_rank, reason)
             with self._state_lock:
                 self._fail_room_locked(room, reason)
         finally:
             if fut is not None and not fut.is_ready():
+                entry = (room, room, fut, "draft") if is_draft else (room, room, fut)
                 with self._state_lock:
-                    self._stale_plans.append((room, room, fut))
+                    self._stale_plans.append(entry)
                 threading.Thread(
-                    target=self._reap_stale_plan, args=(room, room, fut), daemon=True
+                    target=self._reap_stale_plan,
+                    args=(room, room, fut),
+                    kwargs={"draft": is_draft},
+                    daemon=True,
                 ).start()
-            else:
-                try:
-                    engine.unregister_active_plan(room)
-                except RuntimeError as e:
-                    if "not registered" not in str(e):
-                        raise
+            elif registered:
+                if is_draft:
+                    self._unregister_draft_plan(room)
+                else:
+                    try:
+                        engine.unregister_active_plan(room)
+                    except RuntimeError as e:
+                        if "not registered" not in str(e):
+                            raise
             with self._state_lock:
-                self._completed_send.add(swa_req_id)
+                self._completed_send.add(req_id)
 
     def _run_reshard_draft_push(
         self,
@@ -1599,9 +1637,9 @@ class RaidenSenderMixin:
                 self._completed_send.add(draft_req_id)
             return
         if (
-            not draft_push_endpoint
+            len(src_blocks) < n_draft
+            or not draft_push_endpoint
             or decode_draft_kv_head_num <= 0
-            or len(src_blocks) < n_draft
         ):
             reason = (
                 f"Raiden reshard draft push: room {room} invalid draft transfer "
@@ -1613,95 +1651,19 @@ class RaidenSenderMixin:
                 self._fail_room_locked(room, reason)
                 self._completed_send.add(draft_req_id)
             return
-        src_blocks = src_blocks[-n_draft:]
-
-        from tpu_sync.rpc import raiden_service_pb2 as pb2
-
-        from sglang_tpu.disaggregation.raiden.reshard_schedule import (
-            build_sender_request,
+        self._execute_reshard_group_push(
+            room=room,
+            group="draft",
+            label="draft",
+            engine=self._draft_engine,
+            req_id=draft_req_id,
+            endpoint=draft_push_endpoint,
+            dst_attn_tp=dst_attn_tp,
+            src_blocks=src_blocks[-n_draft:],
+            dst_blocks=dst_blocks,
+            num_layers=len(self._draft_kv_caches),
+            total_kv_heads=decode_draft_kv_head_num * dst_attn_tp,
         )
-
-        engine = self._draft_engine
-        fut = None
-        registered = False
-        try:
-            geom_draft = self._make_geometry(
-                src_attn_tp=self.attn_tp_size,
-                dst_attn_tp=dst_attn_tp,
-                group="draft",
-                total_kv_heads=decode_draft_kv_head_num * dst_attn_tp,
-            )
-            req = build_sender_request(
-                pb2,
-                uuid=room,
-                req_id=draft_req_id,
-                peer=draft_push_endpoint,
-                prefill_rank=self.attn_tp_rank,
-                decode_rank=self.attn_tp_rank // geom_draft.ratio,
-                geom=geom_draft,
-                src_block_ids=src_blocks,
-                dst_block_ids=dst_blocks,
-                live_tokens=[self.kv_args.page_size] * n_draft,
-            )
-            self._check_reshard_bounds(
-                req, self.attn_tp_size, dst_attn_tp, group="draft"
-            )
-            engine.register_active_plan(room, req, is_sender=True)
-            registered = True
-            host_blocks = engine.plan_host_blocks(room, src_blocks)
-            fut = engine.d2h(src_blocks, host_blocks, [1] * n_draft)
-            deadline = self._monotonic() + self._timeout_s
-            while fut is not None and not fut.is_ready():
-                if self._monotonic() > deadline:
-                    raise TimeoutError(
-                        f"raiden reshard draft D2H stage for room {room} timed out"
-                    )
-                time.sleep(0.0005)
-            if fut is not None and not fut.ok():
-                raise RuntimeError(
-                    f"raiden reshard draft D2H stage for room {room} failed: "
-                    f"{fut.error_message()}"
-                )
-            with self._reshard_push_lock:
-                for layer_idx in range(len(self._draft_kv_caches)):
-                    engine.push_registered_plan(
-                        room,
-                        draft_push_endpoint,
-                        src_blocks,
-                        dst_blocks,
-                        layer_idx,
-                        parallelism=self._transfer_parallelism,
-                    )
-            logger.info(
-                "raiden reshard draft pushed room=%s prefill_rank=%d decode_rank=%d "
-                "pages=%d layers=%d swa=%s peer=%s",
-                room,
-                self.attn_tp_rank,
-                self.attn_tp_rank // geom_draft.ratio,
-                n_draft,
-                len(self._draft_kv_caches),
-                self._draft_is_swa,
-                draft_push_endpoint,
-            )
-        except Exception as e:
-            reason = f"Raiden reshard draft push for room {room} failed: {e}"
-            logger.error("RaidenKVManager rank%d %s", self.attn_tp_rank, reason)
-            with self._state_lock:
-                self._fail_room_locked(room, reason)
-        finally:
-            if fut is not None and not fut.is_ready():
-                with self._state_lock:
-                    self._stale_plans.append((room, room, fut, "draft"))
-                threading.Thread(
-                    target=self._reap_stale_plan,
-                    args=(room, room, fut),
-                    kwargs={"draft": True},
-                    daemon=True,
-                ).start()
-            elif registered:
-                self._unregister_draft_plan(room)
-            with self._state_lock:
-                self._completed_send.add(draft_req_id)
 
     def _run_reshard_push(
         self,

@@ -415,6 +415,21 @@ class RaidenKVManager(
 
     # ----- resharding geometry / host-slot helpers --------------------------
 
+    def _group_sal(self, group: Literal["full", "swa", "draft"]) -> bool:
+        return (
+            bool(self._draft_seq_along_lane)
+            if group == "draft"
+            else self._seq_along_lane
+        )
+
+    def _draft_heads(self) -> int:
+        if self._draft_kv_head_num <= 0:
+            raise ValueError(
+                "Raiden push resharding requires a positive per-rank draft "
+                f"kv-head count; got {self._draft_kv_head_num}"
+            )
+        return int(self._draft_kv_head_num)
+
     def _make_geometry(
         self,
         src_attn_tp: int,
@@ -456,12 +471,7 @@ class RaidenKVManager(
                 "Run both at equal attention TP for blocked MXINT8."
             )
         if group == "draft":
-            if self._draft_kv_head_num <= 0:
-                raise ValueError(
-                    "Raiden push resharding requires a positive per-rank draft "
-                    f"kv-head count; got {self._draft_kv_head_num}"
-                )
-            heads = int(self._draft_kv_head_num)
+            heads = self._draft_heads()
             resolved_total = (
                 int(total_kv_heads)
                 if total_kv_heads is not None
@@ -481,11 +491,7 @@ class RaidenKVManager(
             heads = (head_nums[0] if head_nums else 0) or max(
                 1, resolved_total // max(1, self.attn_tp_size)
             )
-        sal = (
-            bool(self._draft_seq_along_lane)
-            if group == "draft"
-            else self._seq_along_lane
-        )
+        sal = self._group_sal(group)
         layout = KVLayoutGeometry.from_tensor(
             tensor.shape,
             tensor.element_size(),
@@ -502,17 +508,13 @@ class RaidenKVManager(
     ) -> List[Tuple[tuple, int, int]]:
         """Distinct (shape, element_size, per-rank kv heads) of a KV group."""
         if group == "draft":
-            if self._draft_kv_head_num <= 0:
-                raise ValueError(
-                    "Raiden push resharding requires a positive per-rank draft "
-                    f"kv-head count; got {self._draft_kv_head_num}"
+            heads = self._draft_heads()
+            return list(
+                dict.fromkeys(
+                    (tuple(t.shape), int(t.element_size()), heads)
+                    for t in (self._draft_kv_caches or ())
                 )
-            heads = int(self._draft_kv_head_num)
-            layers = {}
-            for tensor in self._draft_kv_caches or ():
-                key = (tuple(tensor.shape), int(tensor.element_size()), heads)
-                layers.setdefault(key, None)
-            return list(layers)
+            )
         swa = group == "swa"
         tensors = (self._swa_kv_caches if swa else self._kv_caches) or []
         head_nums = self._swa_kv_head_nums if swa else self._kv_head_nums
@@ -595,11 +597,7 @@ class RaidenKVManager(
                     return f"{push_reshard_where(src_attn_tp, dst_attn_tp)}: {e}"
             # Unified spec draft resharding is direct/head-run only (no landing arena).
             land_ok = False if has_draft else self._land_ok(swa=group == "swa")
-            sal = (
-                bool(self._draft_seq_along_lane)
-                if group == "draft"
-                else self._seq_along_lane
-            )
+            sal = self._group_sal(group)
             for shape, element_size, heads in layers:
                 reasons = []
                 hinted = None
@@ -740,11 +738,7 @@ class RaidenKVManager(
         )
 
         prefill = self.disaggregation_mode == DisaggregationMode.PREFILL
-        sal = (
-            bool(self._draft_seq_along_lane)
-            if group == "draft"
-            else self._seq_along_lane
-        )
+        sal = self._group_sal(group)
         pairs = []
         for shape, element_size, heads in self._reshard_layers(group):
             if len(shape) != 5:
