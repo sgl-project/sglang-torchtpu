@@ -588,38 +588,42 @@ class TestNodeFanoutBroadcast(unittest.TestCase):
         self.assertEqual(len(node_fanout._split_streams([3 * mib], 8)), 2)
         self.assertEqual(len(node_fanout._split_streams([64 * mib], 8)), 8)
 
-    def test_failed_stream_submit_waits_for_started_streams(self):
-        # Stream 1 is mid-transfer when starting stream 2 fails: the error must
-        # surface only after stream 1 finishes with the caller's buffer.
+    def test_failed_thread_start_never_runs_the_queued_stream(self):
+        # ThreadPoolExecutor.submit() queues stream 2 before its thread fails to
+        # start, so the caller gets no future for it. Stream 1 is mid-transfer:
+        # the error must surface only after stream 1 finishes, and stream 2 must
+        # never touch the caller's buffer, even once a worker picks it up.
         release = threading.Event()
-        submitted, finished = [], []
-        pool = concurrent.futures.ThreadPoolExecutor(1)
-        wait_for_futures = concurrent.futures.wait
+        finished, starts = [], []
+        start_thread = threading.Thread.start
+        cancel = node_fanout._StreamWorkers.cancel
+
+        def start(thread):
+            starts.append(thread)
+            if len(starts) == 2:
+                raise RuntimeError("can't start new thread")
+            start_thread(thread)
 
         def broadcast(tensor, src, group):
-            release.wait(60)
+            if group == "group-1":
+                release.wait(60)
             finished.append(group)
 
-        def submit(fn, *args):
-            if submitted:
-                raise RuntimeError("injected thread start failure")
-            submitted.append(pool.submit(fn, *args))
-            return submitted[-1]
-
-        def wait(futures):
+        def cancel_then_release(workers):
             # Let stream 1 finish only once the caller waits for it.
             release.set()
-            return wait_for_futures(futures)
+            cancel(workers)
 
         broadcaster = object.__new__(node_fanout.NodeFanoutBroadcaster)
         broadcaster._src = 0
         broadcaster._stream_groups = ["group-0", "group-1", "group-2"]
-        broadcaster._stream_pool = SimpleNamespace(submit=submit)
+        broadcaster._stream_pool = concurrent.futures.ThreadPoolExecutor(2)
         try:
             with (
                 patch.object(node_fanout.dist, "broadcast", side_effect=broadcast),
-                patch.object(node_fanout.concurrent.futures, "wait", side_effect=wait),
-                self.assertRaisesRegex(RuntimeError, "injected thread start failure"),
+                patch.object(threading.Thread, "start", start),
+                patch.object(node_fanout._StreamWorkers, "cancel", cancel_then_release),
+                self.assertRaisesRegex(RuntimeError, "can't start new thread"),
             ):
                 broadcaster._broadcast_streams(
                     [[(0, 0, 1)], [(0, 1, 2)], [(0, 2, 3)]],
@@ -628,7 +632,9 @@ class TestNodeFanoutBroadcast(unittest.TestCase):
             self.assertEqual(finished, ["group-1"])
         finally:
             release.set()
-            pool.shutdown()
+            broadcaster._stream_pool.shutdown(wait=True)
+        # The worker has drained the queue, stream 2 included.
+        self.assertEqual(finished, ["group-1"])
 
     def test_pixels_reach_every_rank_through_node_shm(self):
         with TemporaryDirectory() as directory:

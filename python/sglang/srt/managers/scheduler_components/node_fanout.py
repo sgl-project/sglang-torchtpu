@@ -21,6 +21,7 @@ import math
 import mmap
 import os
 import sys
+import threading
 from multiprocessing import shared_memory
 from typing import Any, Callable, List, Optional, Tuple
 
@@ -228,7 +229,11 @@ class NodeFanoutBroadcaster:
     def _broadcast_streams(
         self, streams: _Streams, piece: Callable[[int, int, int], torch.Tensor]
     ) -> None:
-        """Broadcast stream j's pieces on stream group j, all streams at once."""
+        """Broadcast stream j's pieces on stream group j, all streams at once.
+
+        Pieces view the caller's buffers, so this returns only once no stream
+        can still touch them.
+        """
 
         def run(j: int) -> None:
             for index, start, end in streams[j]:
@@ -238,17 +243,61 @@ class NodeFanoutBroadcaster:
                     group=self._stream_groups[j],
                 )
 
-        futures = []
+        workers = _StreamWorkers()
         try:
             for j in range(1, len(streams)):
-                futures.append(self._stream_pool.submit(run, j))
+                # submit() queues the stream before starting a thread, so a
+                # failed thread start can leave it queued without a future.
+                self._stream_pool.submit(workers.run, run, j)
             if streams:
                 run(0)
+        except BaseException:
+            workers.cancel()
+            raise
+        workers.join(max(len(streams) - 1, 0))
+
+
+class _StreamWorkers:
+    """The worker streams of one transfer.
+
+    A stream that starts after ``cancel`` returns without running, and
+    ``cancel`` waits for the streams already running. ``join(n)`` waits for
+    ``n`` streams and raises the first worker error.
+    """
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._cancelled = False
+        self._started = 0
+        self._finished = 0
+        self._error: Optional[BaseException] = None
+
+    def run(self, fn: Callable[[int], None], j: int) -> None:
+        with self._changed:
+            if self._cancelled:
+                return
+            self._started += 1
+        try:
+            fn(j)
+        except BaseException as error:
+            with self._changed:
+                self._error = self._error or error
         finally:
-            # Pieces view the caller's buffers: return only after every stream.
-            concurrent.futures.wait(futures)
-        for future in futures:
-            future.result()
+            with self._changed:
+                self._finished += 1
+                self._changed.notify_all()
+
+    def cancel(self) -> None:
+        with self._changed:
+            self._cancelled = True
+            self._changed.wait_for(lambda: self._finished == self._started)
+
+    def join(self, submitted: int) -> None:
+        with self._changed:
+            self._changed.wait_for(lambda: self._finished == submitted)
+            error = self._error
+        if error is not None:
+            raise error
 
 
 def _split_streams(sizes: List[int], max_streams: int) -> _Streams:
