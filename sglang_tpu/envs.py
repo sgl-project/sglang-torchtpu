@@ -129,6 +129,14 @@ class TpuEnvs:
     # Vision: run single-sequence "tpu" vision attention through block-skipping splash
     # (attention/vision_splash.py); False keeps the segment-id flash op.
     SGLANG_TPU_ENABLE_VISION_SPLASH_ATTENTION = EnvBool(False)
+    # MiniMax-H3 (multimodal_gen/minimax_h3.py): each sequence-parallel rank
+    # embeds only its own video and audio rows on each DiT forward, the stock
+    # _embed, instead of projecting every row into one padded-length buffer.
+    # The full-row form keeps prompt lengths on shared compiled shapes; with the
+    # prompt-length warmup (SGLANG_TPU_OPT_H3_TEXT_WARMUP_LENGTHS) those shapes
+    # compile at startup instead: requests run faster, and the server takes
+    # longer to start.
+    SGLANG_TPU_OPT_H3_SHARD_EMBEDDING = EnvBool(False)
     # MiniMax-H3 (multimodal_gen): every DiT block of a denoise step as one
     # Pallas megakernel call over the Ulysses group (multimodal_gen/h3_megakernel/).
     # Needs TPU, Ulysses over the whole world, ring 1, TP 1 and resident bf16
