@@ -20,6 +20,7 @@ Covers `pre-dsa-lc-w2` (`ragged_paged_attention_v3.py`):
 from __future__ import annotations
 
 import ast
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -593,6 +594,82 @@ class TestMuseW24RpaPtkLc(unittest.TestCase):
                             3800 * 1024,
                             f"{tag} {kname} IMEM {code_bytes / 1024.0:.1f} KB >= 3800 KB",
                         )
+
+    def test_w24_auto_kpool4_default_and_optouts(self):
+        from sglang_tpu import attention_pallas_rpa_v3 as attn_v3
+
+        cap = {}
+
+        def _fake_rpa(*_a, **kw):
+            cap.clear()
+            cap.update(kw)
+            return None, None
+
+        def _run_routing(sq_h: int, pps: int, bd4: bool, extra_env: dict[str, str]):
+            phys_pps = 128 if bd4 else 256
+            m_q = type("_Q", (), {"shape": (1, 8192, 4 * sq_h, 2, 128), "dtype": jnp.bfloat16, "ndim": 5})()
+            m_k = type("_K", (), {"shape": (8192, 1, 4, 128), "dtype": jnp.float8_e4m3fn, "ndim": 4})()
+            m_kvc = type("_KVC", (), {"shape": (pps, phys_pps, 1, 4, 128), "dtype": jnp.float8_e4m3fn})()
+            m_pi = type("_PI", (), {"shape": (64 * pps,), "dtype": jnp.int32})()
+            m_kl = type("_KL", (), {"shape": (64,), "dtype": jnp.int32})()
+            m_cq = type("_CQ", (), {"shape": (65,), "dtype": jnp.int32})()
+            m_dist = type("_D", (), {"shape": (3,), "dtype": jnp.int32})()
+            base_env = {
+                "SGLANG_TPU_KV_PACK_DENSE2": "0" if bd4 else "1",
+                "SGLANG_TPU_RPA_V3_PREFILL_KERNEL_MODE": "m0_ring_fuse",
+                "SGLANG_TPU_RPA_V3_PREFILL_W9": "1",
+                "SGLANG_TPU_RPA_V3_TP16_SQ": "1",
+                "SGLANG_TPU_RPA_V3_PREFILL_W7_OPTS": "",
+                "SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "bq4096,bkv32768",
+                "SGLANG_TPU_RPA_V3_PREFILL_TOPK_SLICES": "16",
+                "SGLANG_TPU_RPA_V3_PREFILL_TOPK_QSTRIDE": "16",
+                "SGLANG_TPU_RPA_V3_PREFILL_TOPK_FAST": "1",
+                "SGLANG_TPU_RPA_V3_PREFILL_TOPK_K_PAIR": "0",
+                "SGLANG_TPU_RPA_V3_PREFILL_TOPK_K1_BQ": "0",
+            }
+            base_env.update(extra_env)
+            with patch.dict(os.environ, base_env, clear=False):
+                attn_v3._invoke_v3_kernel(
+                    _fake_rpa,
+                    queries=m_q,
+                    keys=m_k,
+                    values=None,
+                    kv_cache_fused=m_kvc,
+                    kv_lens=m_kl,
+                    page_indices=m_pi,
+                    cu_q_lens=m_cq,
+                    cu_kv_lens=m_cq,
+                    distribution=m_dist,
+                    attention_sink=None,
+                    sm_scale=0.125,
+                    sliding_window=None,
+                    soft_cap=None,
+                    k_scale=1.0,
+                    v_scale=1.0,
+                    prepared_inputs=True,
+                    skip_decode=True,
+                    a3_out_layout=sq_h if sq_h == 2 else 2,
+                    kv_pack_bd4=bd4,
+                )
+
+        cases = (
+            ("tp8_64k_default_kp1", 2, 160, False, {}, None, 8),
+            ("tp8_128k_auto_kp4", 2, 256, False, {}, 4, 32),
+            ("tp8_256k_auto_kp4", 2, 544, False, {}, 4, 32),
+            ("tp16_128k_auto_kp4", 1, 256, True, {}, 4, 32),
+            ("tp16_256k_auto_kp4", 1, 544, True, {}, 4, 32),
+            ("tp8_256k_w9_off_kp1", 2, 544, False, {"SGLANG_TPU_RPA_V3_PREFILL_W9": "0", "SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "bq4096,bkv32768,prefix_fast"}, None, 8),
+            ("tp8_256k_optout_kpool1", 2, 544, False, {"SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "bq4096,bkv32768,kpool1"}, None, 8),
+            ("tp8_256k_optout_nokpool", 2, 544, False, {"SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "bq4096,bkv32768,nokpool"}, None, 8),
+            ("tp8_256k_w7_optout_kpool1", 2, 544, False, {"SGLANG_TPU_RPA_V3_PREFILL_W7_OPTS": "kpool1"}, None, 8),
+            ("tp8_256k_override_kpool2", 2, 544, False, {"SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "bq4096,bkv32768,kpool2"}, 2, 16),
+            ("tp16_256k_override_kpool8", 1, 544, True, {"SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "bq4096,bkv32768,kpool8"}, 8, 64),
+        )
+        for label, sq_h, pps, bd4, extra_env, exp_kp, exp_kpair in cases:
+            with self.subTest(auto_kpool=label):
+                _run_routing(sq_h, pps, bd4, extra_env)
+                self.assertEqual(cap.get("_prefill_topk_kpool"), exp_kp)
+                self.assertEqual(cap["_prefill_topk_k_pair"], exp_kpair)
 
 
 if __name__ == "__main__":

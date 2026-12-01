@@ -4962,7 +4962,7 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
         from sglang_tpu import attention_pallas_rpa_v3 as attn_v3
         from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_mod
 
-        # 1. Wrapper routing: full_nogqa8 disables TP=16 sparse gqa8; kpool2/4/8 scale k_pair cleanly & default omits kpool.
+        # 1. Wrapper routing: full_nogqa8 disables TP=16 sparse gqa8; >=128K auto-promotes kpool4, kpool1 opts out.
         m_q16 = type("_Q16", (), {"shape": (1, 8192, 4, 2, 128), "dtype": jnp.bfloat16, "ndim": 5})()
         m_k16 = type("_KK16", (), {"shape": (8192, 1, 4, 128), "dtype": jnp.float8_e4m3fn, "ndim": 4})()
         m_kvc16 = type("_KVC16", (), {"shape": (262144 // 512, 128, 1, 4, 128), "dtype": jnp.float8_e4m3fn})()
@@ -4978,8 +4978,9 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
             return None, None
 
         for label, extra_env, exp_g8, exp_kpool, exp_kp in (
-            ("default_no_kpool", {"SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "bq8192,bkv32768"}, True, None, 8),
-            ("full_nogqa8_guard", {"SGLANG_TPU_RPA_V3_PREFILL_W7_OPTS": "full_nogqa8", "SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "bq8192,bkv32768"}, False, None, 8),
+            ("default_auto_kpool4", {"SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "bq8192,bkv32768"}, True, 4, 32),
+            ("full_nogqa8_guard", {"SGLANG_TPU_RPA_V3_PREFILL_W7_OPTS": "full_nogqa8", "SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "bq8192,bkv32768"}, False, 4, 32),
+            ("explicit_kpool1_optout", {"SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "bq8192,bkv32768,kpool1"}, True, None, 8),
             ("lc_kpool2", {"SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "bq8192,bkv32768,kpool2"}, True, 2, 16),
             ("lc_kpool4", {"SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "bq8192,bkv32768,kpool4"}, True, 4, 32),
             ("lc_kpool8", {"SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "bq8192,bkv32768,kpool8"}, True, 8, 64),
