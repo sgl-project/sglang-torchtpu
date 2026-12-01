@@ -860,15 +860,23 @@ def _invoke_v3_kernel(
             )
             if topk_tail_local_val > 0:
                 extra["_prefill_topk_tail_local"] = topk_tail_local_val
-            topk_kpool = (
-                8
-                if "kpool8" in eff_lc_toks
-                else (
-                    4
-                    if "kpool4" in eff_lc_toks
-                    else (2 if "kpool2" in eff_lc_toks else 1)
-                )
-            )
+            if "kpool8" in eff_lc_toks:
+                topk_kpool = 8
+            elif "kpool4" in eff_lc_toks:
+                topk_kpool = 4
+            elif "kpool2" in eff_lc_toks:
+                topk_kpool = 2
+            elif (
+                "kpool1" in eff_lc_toks
+                or "nokpool" in eff_lc_toks
+                or "kpool1" in raw_all_toks
+                or "nokpool" in raw_all_toks
+            ):
+                topk_kpool = 1
+            elif use_w9_preset and per_seq_kv_capacity >= 131072:
+                topk_kpool = 4
+            else:
+                topk_kpool = 1
             if topk_kpool > 1:
                 extra["_prefill_topk_kpool"] = topk_kpool
             if topk_fast_env is not None and topk_fast_env.get():
