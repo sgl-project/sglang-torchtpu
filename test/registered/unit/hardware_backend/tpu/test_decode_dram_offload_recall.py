@@ -276,6 +276,9 @@ class TestRecallLifecycle(
         cache, _, puller = self._build(host_capacity=32, mgr=mgr)
         host = cache.cache_controller.host
         req = self._req()
+        # The ranks agreed earlier that the room resumes from no cached page,
+        # so this step's reduces are the offer's alone.
+        puller._covered_pages[ROOM] = 0
         # This rank already holds the first 8 pages in host RAM.
         radix_host_ops.insert_host_prefix(
             cache, RadixKey(array("q", req.origin_input_ids[:8])), host.alloc(8), 1
@@ -311,6 +314,7 @@ class TestRecallLifecycle(
             with self.subTest(agreed=agreed):
                 mgr = self._scripted()
                 cache, _, puller = self._build(host_capacity=32, mgr=mgr)
+                puller._covered_pages[ROOM] = 0
                 with patch.object(
                     puller._lockstep,
                     "reduce",
@@ -372,6 +376,9 @@ class TestRecallLifecycle(
         mgr = self._scripted()
         cache, _, puller = self._build(host_capacity=32, mgr=mgr)
         req = self._req()
+        # The ranks agreed earlier that the room resumes from no cached page,
+        # so this step's reduces are the offer's alone.
+        puller._covered_pages[ROOM] = 0
         with (
             patch.object(
                 puller._lockstep, "reduce", side_effect=lambda rows, op: [[0, 0, 0, 0]]
@@ -407,6 +414,92 @@ class TestRecallLifecycle(
         puller.release_all()
         self.assertEqual(host.available_size(), 32)
         self.assertFalse(puller.holds_host_landing_pages())
+
+
+class TestOffersTheLocalCacheCovers(
+    RecallLifecycleFixture, HostRecallEdgeCasesFixture, CustomTestCase
+):
+    """An offer no longer than the prompt prefix the prefill already resumes
+    from is dropped: no pull match, no range agreement and no PREFIX_PULL."""
+
+    def _holding(self, tokens):
+        mgr = self._scripted()
+        cache, _, puller = self._build(host_capacity=64, mgr=mgr)
+        req = self._req()
+        host = cache.cache_controller.host
+        radix_host_ops.insert_host_prefix(
+            cache,
+            RadixKey(array("q", req.origin_input_ids[:tokens])),
+            host.alloc(tokens),
+            1,
+        )
+        return mgr, puller, req
+
+    def test_offer_the_prefill_already_holds_is_dropped(self):
+        mgr, puller, req = self._holding(20)
+        puller.advance([req], waiting_reqs=[])
+        mgr.note_covered_prefix.assert_called_once_with(ROOM, 20)
+        mgr.resolve_prefix_pull.assert_called_once_with(ROOM)
+        mgr.ask_prefix_pull.assert_not_called()
+        self.assertNotIn(ROOM, puller._plans)
+        self.assertEqual(
+            (puller.stats["filtered_offers"], puller.stats["skipped_local_host"]),
+            (1, 0),
+        )
+
+    def test_offer_longer_than_the_local_prefix_is_still_pulled(self):
+        mgr, puller, req = self._holding(8)
+        puller.advance([req], waiting_reqs=[])
+        mgr.note_covered_prefix.assert_called_once_with(ROOM, 8)
+        mgr.ask_prefix_pull.assert_called_once_with(ROOM, 8, 8)
+        self.assertEqual(puller.stats["filtered_offers"], 0)
+
+    def test_offer_taken_after_the_agreement_is_dropped_before_the_vote(self):
+        """A rank that takes a covered offer once the coverage is agreed drops
+        it before the reduce, so it votes as a rank whose offer has not arrived
+        yet; that rank's listener drops the offer as it arrives."""
+        mgr = self._scripted()
+        _, _, puller = self._build(host_capacity=32, mgr=mgr)
+        req = self._req()
+        puller._covered_pages[ROOM] = 16
+        votes = []
+        with patch.object(
+            puller._lockstep,
+            "reduce",
+            side_effect=lambda rows, op: votes.append(rows) or rows,
+        ):
+            puller.advance([req], waiting_reqs=[])
+        self.assertEqual(votes[0], [[0, 0, 0, 0]])
+        mgr.resolve_prefix_pull.assert_called_once_with(ROOM)
+        mgr.ask_prefix_pull.assert_not_called()
+        self.assertEqual(puller.stats["filtered_offers"], 1)
+
+    def test_ranks_drop_an_offer_only_below_every_ranks_coverage(self):
+        """A rank holding more of the prompt than another keeps the offer the
+        other rank needs: the ranks agree on the smallest coverage."""
+        mgr, puller, req = self._holding(20)
+
+        def another_rank_holds_four_pages(rows, op):
+            # The room's first step: its flags, then this rank's coverage.
+            if len(rows) == 2 and rows[1] == [20, 0, 0, 0]:
+                return [rows[0], [4, 0, 0, 0]]
+            return rows
+
+        with patch.object(
+            puller._lockstep, "reduce", side_effect=another_rank_holds_four_pages
+        ):
+            puller.advance([req], waiting_reqs=[])
+        mgr.note_covered_prefix.assert_called_once_with(ROOM, 4)
+        self.assertEqual(puller.stats["filtered_offers"], 0)
+        # The offer went on to the range agreement, where this rank needs none.
+        self.assertEqual(puller.stats["skipped_local_host"], 1)
+
+    def test_departed_room_forgets_its_coverage(self):
+        mgr, puller, req = self._holding(20)
+        puller.advance([req], waiting_reqs=[])
+        puller.drop_departed([])
+        self.assertNotIn(ROOM, puller._covered_pages)
+        mgr.forget_covered_prefix.assert_called_once_with(ROOM)
 
 
 class TestDecodeQueueHooks(DecodeQueueHooksFixture, CustomTestCase):
