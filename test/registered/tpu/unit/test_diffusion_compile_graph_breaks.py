@@ -14,6 +14,7 @@ from sglang.multimodal_gen.runtime.utils import torch_compile
 from sglang.multimodal_gen.test.unit.test_compile_graph_breaks import (  # noqa: F401
     TestCompileGraphBreaks,
     TestDenoisingStepTimestep,
+    TestFlux2ParallelSelfAttentionCompile,
     TestPlatformCompileGates,
     TestWanStepCounter,
 )
