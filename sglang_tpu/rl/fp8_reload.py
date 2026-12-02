@@ -99,14 +99,14 @@ def restore_fp8_moe_before_load(result, self, layer):
 
 
 def process_fp8_moe_after_load(original_fn, self, layer):
-    from sglang_tpu.fp8_moe import (
-        finalize_tpu_fp8_moe_after_loading,
-        prepare_tpu_online_fp8_moe_weights,
-    )
     from sglang_tpu.rl.fp8_reload_state import (
         MOE_RELOAD_PARAMS,
         queue_reload_sentinel_checks,
         record_reload_shapes,
+    )
+    from sglang_tpu.rl.online_fp8_moe import (
+        finalize_tpu_fp8_moe_after_loading,
+        prepare_tpu_online_fp8_moe_weights,
     )
 
     queue_reload_sentinel_checks(layer)

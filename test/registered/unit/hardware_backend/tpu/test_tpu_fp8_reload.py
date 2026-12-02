@@ -187,6 +187,9 @@ class TestTpuFp8Reload(unittest.TestCase):
             ),
             patch("sglang_tpu.fp8_moe.get_parallel", return_value=fake_parallel),
             patch(
+                "sglang_tpu.rl.online_fp8_moe.get_parallel", return_value=fake_parallel
+            ),
+            patch(
                 "sglang_tpu.fp8_moe._get_tpu_fp8_runtime", return_value="channelwise"
             ),
             patch(
