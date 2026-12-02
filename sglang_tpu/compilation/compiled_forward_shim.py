@@ -29,6 +29,7 @@ from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.log_utils import print_warning_once
 from sglang.srt.utils.triton_utils import next_power_of_2
+from sglang_tpu import pp_wire
 from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation.bucketer import (
     Bucketer,
@@ -212,9 +213,22 @@ def _fit_pp_proxy_rows(proxy: Any, input_ids: Any, forward_batch: Any) -> Any:
         return proxy
     expected = int(reference.shape[0])
     exact = envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get()
+    residual = proxy.tensors.get("residual")
     tensors = {}
     trimmed = False
     for name, tensor in proxy.tensors.items():
+        if (
+            exact
+            and name == "hidden_states"
+            and isinstance(residual, torch.Tensor)
+            and int(residual.shape[0]) == expected
+            and pp_wire.is_wire_tiles(
+                tensor, rows=expected, width=int(residual.shape[1])
+            )
+        ):
+            # The tile-ordered activation; the model decodes it in-graph.
+            tensors[name] = tensor
+            continue
         if isinstance(tensor, torch.Tensor):
             rows = int(tensor.shape[0])
             if exact and rows != expected:
