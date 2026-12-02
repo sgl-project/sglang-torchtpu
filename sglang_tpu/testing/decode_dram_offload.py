@@ -63,6 +63,7 @@ from sglang_tpu.disaggregation.raiden.serde import (
     PullReq,
     ReshardReq,
     RoomFailed,
+    VictimOfferAck,
     VictimPush,
 )
 from sglang_tpu.disaggregation.raiden.state import DecodeState, PrefillState
@@ -344,7 +345,9 @@ def host_hit(cache, tokens) -> int:
 # ---------------------------------------------------------------------------
 
 
-def offload_context(*, cache, channel, page_size: int = 1) -> DramOffloadWorkerContext:
+def offload_context(
+    *, cache, channel, page_size: int = 1, draft_pools=None
+) -> DramOffloadWorkerContext:
     """One engine's worker context on a fixture cache, as a single rank."""
     return DramOffloadWorkerContext(
         cache=cache,
@@ -354,20 +357,33 @@ def offload_context(*, cache, channel, page_size: int = 1) -> DramOffloadWorkerC
         lockstep=RankLockstep(),
         swa_host_pool=radix_host_ops.swa_host_pool(cache),
         window_tokens=radix_host_ops.window_tokens(cache, page_size),
+        draft_pools=(
+            radix_host_ops.draft_sidecar_host_pools(cache)
+            if draft_pools is None
+            else draft_pools
+        ),
     )
 
 
-def push_channel(host, swa_host=None):
+def push_channel(host, swa_host=None, *, draft_host=None, draft_swa_host=None):
     """A channel double for the push: messages are recorded, and native host
     reads go to the fake transfer of ``host`` (of ``swa_host`` for the window
-    of a hybrid model), which the test completes."""
+    of a hybrid model, and ``draft_host`` / ``draft_swa_host`` for draft
+    sidecars), which the test completes."""
     channel = MagicMock()
     # The transfer of each read, by request id.
     transfers = {}
     channel.export_host_metadata.return_value = []
 
-    def register(req_id, uuid, pages, *, swa=False):
-        transfer = (swa_host if swa else host).transfer
+    def _pool(swa: bool, draft: bool):
+        return (
+            (draft_swa_host if swa else draft_host)
+            if draft
+            else (swa_host if swa else host)
+        )
+
+    def register(req_id, uuid, pages, *, swa=False, draft=False):
+        transfer = _pool(swa, draft).transfer
         try:
             transfer.register_read(req_id, uuid, pages)
         except RuntimeError:
@@ -375,8 +391,8 @@ def push_channel(host, swa_host=None):
         transfers[req_id] = transfer
         return True
 
-    def start(req_id, uuid, endpoint, remote, local, *, swa=False):
-        transfer = (swa_host if swa else host).transfer
+    def start(req_id, uuid, endpoint, remote, local, *, swa=False, draft=False):
+        transfer = _pool(swa, draft).transfer
         try:
             transfer.start_read(req_id, uuid, endpoint, remote, local)
         except RuntimeError:
@@ -396,6 +412,15 @@ def push_channel(host, swa_host=None):
     channel.start_host_read.side_effect = start
     channel.poll_host_reads.side_effect = poll
     channel.forget_host_reads.side_effect = forget
+    offer_replies = {}
+    channel.victim_offer_reply.side_effect = offer_replies.get
+
+    def _default_send_offer(**kwargs):
+        offer_replies[kwargs["seq"]] = VictimOfferAck(seq=kwargs["seq"], accepted=True)
+        return True
+
+    channel.send_victim_offer.side_effect = _default_send_offer
+    channel.received_victim_offers.return_value = {}
     return channel
 
 
@@ -415,7 +440,19 @@ class PrefillPusherFixture:
         self.cache, self.allocator = full_cache(host_capacity=32)
         self.host = self.cache.cache_controller.host
         self.mgr = push_channel(self.host)
-        # The decode's answer by seq; None until the test gives one.
+        # The decode's preflight offer answer and final push answer by seq.
+        self.offer_replies = {}
+        self.auto_accept_offers = True
+        self.mgr.victim_offer_reply.side_effect = self.offer_replies.get
+
+        def _send_offer(**kwargs):
+            if self.auto_accept_offers:
+                self.offer_replies[kwargs["seq"]] = VictimOfferAck(
+                    seq=kwargs["seq"], accepted=True
+                )
+            return True
+
+        self.mgr.send_victim_offer.side_effect = _send_offer
         self.replies = {}
         self.mgr.victim_reply.side_effect = self.replies.get
         self.peers = {}
@@ -436,7 +473,11 @@ class PrefillPusherFixture:
         self.cache.evict(EvictParams(num_tokens=16))
 
     def offer_once(self):
+        # Tick 1 sends VictimOffer; tick 2 (serving=False so no 2nd offer starts)
+        # processes VictimOfferAck and sends VictimPush.
         self.pusher.advance(serving=True)
+        if self.auto_accept_offers and not self.mgr.send_victim_push.called:
+            self.pusher.advance(serving=False)
         self.mgr.send_victim_push.assert_called_once()
         return self.mgr.send_victim_push.call_args.kwargs
 
@@ -446,6 +487,9 @@ class DecodeReceiverFixture:
         self.cache, self.allocator = full_cache(host_capacity=64)
         self.host = self.cache.cache_controller.host
         self.mgr = push_channel(self.host)
+        self.offers = {}
+        self.mgr.received_victim_offers.side_effect = lambda: dict(self.offers)
+        self.mgr.take_victim_offer.side_effect = lambda key: self.offers.pop(key, None)
         self.pushes = {}
         self.mgr.received_pushes.side_effect = lambda: dict(self.pushes)
         self.mgr.take_push.side_effect = lambda key: self.pushes.pop(key, None)
@@ -514,8 +558,8 @@ def recall_channel(*, offer_pages: int, refused: bool = False, window_pages: int
     channel.prefix_ready.side_effect = lambda room: channel.ready
     channel.take_prefix_offer.side_effect = take
     channel.ask_prefix_pull.return_value = True
-    channel.prefix_req_id.side_effect = lambda room, swa=False: (
-        f"{room}#pxs" if swa else f"{room}#px"
+    channel.prefix_req_id.side_effect = lambda room, swa=False, draft=False: (
+        f"{room}#px{'s' * swa}{'d' * draft}"
     )
     channel.start_host_read.return_value = True
     channel.poll_host_reads.side_effect = lambda req_ids: channel.read_done
