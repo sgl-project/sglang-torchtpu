@@ -455,7 +455,7 @@ class TestGetNewPrebuiltBatchChecksum(unittest.TestCase):
             patch.object(
                 SchedulerDisaggregationDecodeMixin,
                 "_get_new_prebuilt_batch",
-                lambda s, rb: batch,
+                lambda s, rb, *, health_check_only=False: batch,
             ),
             # Single rank unless a test stands in for the peers.
             patch(
