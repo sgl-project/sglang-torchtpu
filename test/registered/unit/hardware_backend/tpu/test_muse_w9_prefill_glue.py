@@ -5125,3 +5125,197 @@ def test_w47_a3_ulysses_sync_regression_guard_and_aot():
             imem_bytes = int(getattr(compiled.memory_analysis(), "generated_code_size_in_bytes", -1))
             assert 0 < imem_bytes < 7_000_000, f"c_k={ck_aot} IMEM={imem_bytes}"
 
+
+def test_w48_tp8_v10sp_a1_ulysses_full_and_fallback():
+    """Verify integration.py:1739 TP=8 q_size=1024 v10_sp a1_ulysses_full AOT, 0-ULP parity, and v6 fallback."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    torch = pytest.importorskip("torch")
+    from jax.experimental import pallas as pl, topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+    from sglang_tpu.pallas_jax_op import _jax_placeholders
+
+    if len(jax.devices("cpu")) < 8:
+        pytest.skip("Requires >=8 CPU JAX devices")
+
+    topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+    mesh8 = Mesh(np.array(topo8.devices).reshape(8), ("model",))
+
+    def _get_tp8_ops(a1_var: str, async_flag: str):
+        integration._ops.cache_clear()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_A1": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ULYSSES_ASYNC_A2A": async_flag,
+                    "SGLANG_TPU_MUSE_KERNEL_CAUSAL_CHUNK_STREAM": "1",
+                },
+                clear=False,
+            ),
+            mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh8),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+            tpu_info_for_cpu_export(),
+        ):
+            return integration._ops(
+                16,
+                2,
+                a1_var,
+                "v16",
+                True,
+                1e-5,
+                a1_rpa_layout=True,
+                causal_chunk_stream=True,
+                ulysses_async_a2a=(async_flag == "1"),
+            )
+
+    ops_async8 = _get_tp8_ops("v10_sp", "1")
+    ops_sync8 = _get_tp8_ops("v10_sp", "0")
+    ops_v6 = _get_tp8_ops("v6", "1")
+    assert ops_v6.a1_ulysses_full is None
+    integration._ops.cache_clear()
+
+    fn_async8 = ops_async8.a1_ulysses_full._init_fn
+    fn_sync8 = ops_sync8.a1_ulysses_full._init_fn
+    f8 = getattr(torch, "float8_e4m3fn")
+
+    expected_aot = [
+        (512, "pallas_a1_ulysses_qkvg_async_a2a_c512_q1024_kv256_tb512_ns8", 512),
+        (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb512_ns8", 512),
+        (2048, "pallas_a1_ulysses_qkvg_async_a2a_c2048_q1024_kv256_tb512_ns8", 1024),
+        (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q1024_kv256_tb768_ns8", 1024),
+    ]
+    in_specs_8 = fn_async8.input_partition_specs
+    with (
+        mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        tpu_info_for_cpu_export(),
+    ):
+        for c_k_val, exp_a1_name, exp_pack_tm in expected_aot:
+            fake_args = (
+                torch.empty((c_k_val, 8192), dtype=f8),
+                torch.empty((8, 8192, 1280), dtype=f8),
+                torch.empty((8, 1, 1280), dtype=torch.float32),
+                torch.empty((8192, 8192), dtype=f8),
+                torch.empty((1, 8192), dtype=torch.float32),
+                torch.empty((8 * c_k_val, 128), dtype=torch.float32),
+                torch.empty((8 * c_k_val, 128), dtype=torch.float32),
+            )
+            jargs = _jax_placeholders(
+                fake_args, mesh=fn_async8.mesh, partition_specs=in_specs_8
+            )
+            with jax._src.config.export_ignore_forward_compatibility(True):
+                mlir_str = fn_async8.exported(*jargs).mlir_module()
+            assert exp_a1_name in mlir_str
+            assert f"pallas_pack_ulysses_rpa_c{8 * c_k_val}_q1024_kv256_tm{exp_pack_tm}" in mlir_str
+            assert "stablehlo.all_to_all" not in mlir_str
+
+            compiled = fn_async8.jit_fn.trace(*jargs).lower(lowering_platforms=("tpu",)).compile()
+            imem_bytes = int(getattr(compiled.memory_analysis(), "generated_code_size_in_bytes", -1))
+            assert 0 < imem_bytes < 7_000_000, f"c_k={c_k_val} IMEM={imem_bytes}"
+
+    # 8-dev race-detected CPU Interpret 0-ULP parity across HBM fallback (c_k=256),
+    # native_x=True (tb=512, c_k=1024), and tb=768 non-native_x (c_k=1536, matching c_k=3072).
+    devs8 = jax.devices("cpu")[:8]
+    cpu_mesh8 = Mesh(np.array(devs8), ("model",))
+
+    def _get_cpu8_ops(async_flag: str):
+        integration._ops.cache_clear()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_A1": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ULYSSES_ASYNC_A2A": async_flag,
+                    "SGLANG_TPU_MUSE_KERNEL_CAUSAL_CHUNK_STREAM": "1",
+                },
+                clear=False,
+            ),
+            mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=cpu_mesh8),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+            tpu_info_for_cpu_export(),
+        ):
+            return integration._ops(
+                16,
+                2,
+                "v10_sp",
+                "v16",
+                True,
+                1e-5,
+                a1_rpa_layout=True,
+                causal_chunk_stream=True,
+                ulysses_async_a2a=(async_flag == "1"),
+            )
+
+    ops_cpu_async8 = _get_cpu8_ops("1")
+    ops_cpu_sync8 = _get_cpu8_ops("0")
+    integration._ops.cache_clear()
+    fn_cpu_async8 = ops_cpu_async8.a1_ulysses_full._init_fn
+    fn_cpu_sync8 = ops_cpu_sync8.a1_ulysses_full._init_fn
+
+    rng = np.random.default_rng(48)
+    real_pallas = pl.pallas_call
+    interp = pltpu.InterpretParams(
+        dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+    )
+
+    def _interp_pc(*args, **kwargs):
+        if "pallas_pack_ulysses_rpa" in kwargs.get("name", ""):
+            kwargs["interpret"] = True
+        else:
+            kwargs["interpret"] = interp
+        return real_pallas(*args, **kwargs)
+
+    k_dim = 512
+    for c_k_cpu in (256, 1024, 1536):
+        x_np = rng.uniform(-1.5, 1.5, (8 * c_k_cpu, k_dim)).astype(np.float32)
+        wq_np = np.tile(rng.uniform(-0.2, 0.2, (8, k_dim, 1280)).astype(np.float32), (8, 1, 1))
+        wqs_np = np.tile(rng.uniform(0.01, 0.05, (8, 1, 1280)).astype(np.float32), (8, 1, 1))
+        wg_np = np.tile(rng.uniform(-0.2, 0.2, (k_dim, 8192)).astype(np.float32), (8, 1))
+        wgs_np = np.tile(rng.uniform(0.01, 0.05, (1, 8192)).astype(np.float32), (8, 1))
+        cos_np = np.tile(rng.uniform(-1.0, 1.0, (8 * c_k_cpu, 128)).astype(np.float32), (8, 1))
+        sin_np = np.tile(rng.uniform(-1.0, 1.0, (8 * c_k_cpu, 128)).astype(np.float32), (8, 1))
+
+        with (
+            mock.patch.object(pl, "pallas_call", _interp_pc),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+        ):
+            def _place(arr, pspec):
+                return jax.device_put(jnp.asarray(arr), NamedSharding(cpu_mesh8, pspec))
+
+            in_cpu = tuple(
+                _place(arr, spec)
+                for arr, spec in zip(
+                    (
+                        jnp.asarray(x_np, jnp.float8_e4m3fn),
+                        jnp.asarray(wq_np, jnp.float8_e4m3fn),
+                        wqs_np,
+                        jnp.asarray(wg_np, jnp.float8_e4m3fn),
+                        wgs_np,
+                        cos_np,
+                        sin_np,
+                    ),
+                    fn_cpu_async8.input_partition_specs,
+                )
+            )
+            q_ref, kv_ref, g_ref = fn_cpu_sync8.jit_fn(*in_cpu)
+            q_async, kv_async, g_async = fn_cpu_async8.jit_fn(*in_cpu)
+
+            np.testing.assert_array_equal(
+                np.asarray(jax.lax.bitcast_convert_type(q_async, jnp.uint16)),
+                np.asarray(jax.lax.bitcast_convert_type(q_ref, jnp.uint16)),
+            )
+            np.testing.assert_array_equal(
+                np.asarray(jax.lax.bitcast_convert_type(kv_async, jnp.uint8)),
+                np.asarray(jax.lax.bitcast_convert_type(kv_ref, jnp.uint8)),
+            )
+            np.testing.assert_array_equal(
+                np.asarray(jax.lax.bitcast_convert_type(g_async, jnp.uint16)),
+                np.asarray(jax.lax.bitcast_convert_type(g_ref, jnp.uint16)),
+            )
+

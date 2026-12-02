@@ -1736,7 +1736,7 @@ def _ops(
             if (
                 ulysses_async_a2a
                 and tp_d_ul >= 8
-                and h_q_local * 64 <= 512
+                and h_q_local * 64 <= (1024 if tp_d_ul == 8 else 512)
                 and h_kv_local in (1, 2)
                 and c_k >= 128
                 and c_k % 128 == 0
