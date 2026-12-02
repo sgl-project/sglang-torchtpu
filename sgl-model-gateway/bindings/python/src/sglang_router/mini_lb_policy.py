@@ -13,6 +13,7 @@ while engine reachability excludes failing candidates.
 import asyncio
 import collections
 import logging
+import os
 import random
 from typing import (
     Callable,
@@ -80,6 +81,36 @@ DECODE_POOL = PoolConfig(
     guardrails=(("num_waiting_reqs", 24),),
     spillover_gate=None,
 )
+
+
+def _env_pool_config(base: PoolConfig, env_var: str, metric: str) -> PoolConfig:
+    raw = os.environ.get(env_var)
+    if raw is None or raw == "":
+        return base
+    threshold = float(raw)
+    if threshold <= 0:
+        guardrails = tuple(g for g in base.guardrails if g[0] != metric)
+    else:
+        guardrails = tuple(
+            (metric, threshold) if g[0] == metric else g for g in base.guardrails
+        )
+    return base._replace(guardrails=guardrails)
+
+
+def default_prefill_pool() -> PoolConfig:
+    return _env_pool_config(
+        PREFILL_POOL,
+        "SGLANG_MINI_LB_PREFILL_MAX_WAITING_UNCACHED_TOKENS",
+        "num_waiting_uncached_tokens",
+    )
+
+
+def default_decode_pool() -> PoolConfig:
+    return _env_pool_config(
+        DECODE_POOL,
+        "SGLANG_MINI_LB_DECODE_MAX_WAITING_REQS",
+        "num_waiting_reqs",
+    )
 
 
 def _format_load(value: float) -> str:
@@ -287,13 +318,17 @@ class SessionAffinityPolicy:
     def __init__(
         self,
         *,
-        prefill_pool: PoolConfig = PREFILL_POOL,
-        decode_pool: PoolConfig = DECODE_POOL,
+        prefill_pool: Optional[PoolConfig] = None,
+        decode_pool: Optional[PoolConfig] = None,
         # Bound memory when every request supplies a new routing key.
         max_session_keys: int = 1_000_000,
         rng: Optional[random.Random] = None,
         loads: Optional[EngineLoads] = None,
     ):
+        if prefill_pool is None:
+            prefill_pool = default_prefill_pool()
+        if decode_pool is None:
+            decode_pool = default_decode_pool()
         for pool in (prefill_pool, decode_pool):
             if pool.num_reference_engines < 1:
                 raise ValueError(
