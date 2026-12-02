@@ -455,3 +455,11 @@ def test_pair_supported_with_padded_rows():
         )
     finally:
         kp.is_supported = real
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

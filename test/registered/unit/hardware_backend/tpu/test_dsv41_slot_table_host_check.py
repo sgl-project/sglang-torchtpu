@@ -382,3 +382,11 @@ def test_off_is_inert_and_engagement_line(caplog):
             slot_metadata.prepare(be2, torch.tensor([3]), kv_len_bound=500 + ROWS)
     assert s["host_checked"] == 999 and s["hit"] == 999
     assert "site=slot_table_host_check used=True checked=999 fallback=0" in caplog.text
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

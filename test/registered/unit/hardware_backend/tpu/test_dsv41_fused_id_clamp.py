@@ -160,3 +160,11 @@ def test_engagement_line_names_a_region_that_did_not_defer(caplog):
         "[dsv41] site=fused_id_clamp rows=6 used=True",
         "[dsv41] site=fused_id_clamp rows=6 used=False why=no_defer",
     ]
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

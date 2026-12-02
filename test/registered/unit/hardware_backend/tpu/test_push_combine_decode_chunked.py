@@ -412,3 +412,11 @@ def test_hbm_staging_min_rows_gate(caplog):
         "[moe] site=push_hbm_staging t=16 staged=False",
         "[moe] site=push_hbm_staging t=32 staged=False",
     ]
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

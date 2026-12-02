@@ -301,3 +301,11 @@ def test_collective_id_14_is_chip_pair_only():
     assert set(_ids_bound(ROOT, 14)) == {"kernels/chip_pair.py"}
     # Positive control: the scan sees the o-proj pair kernel's 13.
     assert "kernels/dsv41_output_projection_pair.py" in _ids_bound(ROOT, 13)
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

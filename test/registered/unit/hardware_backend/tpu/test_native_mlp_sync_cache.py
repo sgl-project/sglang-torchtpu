@@ -712,3 +712,11 @@ def test_prefill_counts_never_evict_a_recurring_decode_source():
         f(original, [n] * 8, None, False)  # a prefill step's counts
         assert f(original, [6] * 8, None, False) is decode  # the next decode cycle
     assert len(mlp_sync_cache._host_counts) == mlp_sync_cache._MAX_HOST_COUNTS
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

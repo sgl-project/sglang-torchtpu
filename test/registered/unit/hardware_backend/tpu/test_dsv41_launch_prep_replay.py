@@ -1636,3 +1636,11 @@ def test_cut_admission(variant, admitted):
     live = LogitsProcessorOutput(next_token_logits=torch.zeros(3, _VOCAB))
     assert TpuSampler.admits_cut(info, full) is admitted
     assert not TpuSampler.admits_cut(info, live)
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

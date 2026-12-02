@@ -861,3 +861,11 @@ def test_flag_off_never_imports_the_module():
         env=env,
     )
     assert "FLAG_OFF_UNTOUCHED" in proc.stdout, proc.stderr[-3000:]
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

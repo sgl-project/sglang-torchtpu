@@ -868,3 +868,11 @@ def test_log_dedup_includes_the_batch_bucket(caplog):
         "[dsv41] site=engram_stage_in_verify used=True bucket=8 bs=2",
         "[dsv41] site=engram_stage_in_verify used=True bucket=8 bs=4",
     ]
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

@@ -779,3 +779,11 @@ def test_without_direct_compile_the_eager_path_serves(caplog):
     assert any(
         "used=False why=no_direct_compile" in r.getMessage() for r in caplog.records
     )
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

@@ -763,3 +763,11 @@ def test_window_and_ring_floor_values_are_not_table_inputs(draft):
         fresh = ab.build_slot_tables(req_pool_indices=slots, **kw2)
     assert t2 is t1
     _assert_same_tables(t2, fresh)
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

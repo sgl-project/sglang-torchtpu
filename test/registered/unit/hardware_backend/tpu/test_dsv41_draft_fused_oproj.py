@@ -354,3 +354,11 @@ def test_engagement_lines(monkeypatch, ops):
         "[dsv41] site=oproj_pair path=draft used=False rows=10",
         "[dsv41] site=oproj_pair path=draft used=False rows=96",
     ]
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

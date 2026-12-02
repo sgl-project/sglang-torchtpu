@@ -907,3 +907,11 @@ def test_compiled_tail_warmup_takes_the_compiled_commit_at_every_bucket():
             TpuBlockSpecWorker._warmup_engram_commit_ids(worker)
         assert calls == ([(1, 4), (2, 4), (4, 4)] if enabled else [])
         assert torch.equal(engram_host.device_history(hasher).history[:8], live)
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

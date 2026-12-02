@@ -432,3 +432,11 @@ def test_replica_table_by_rows(monkeypatch):
     perm = torch.nn.Module()
     perm.register_buffer(op.EXPERT_SLOT, el.expert_slot_table(LAYOUT, 3, 8))
     assert op._slot_table_name(SimpleNamespace(experts=perm), 16) == op.EXPERT_SLOT
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

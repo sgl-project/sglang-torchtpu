@@ -1087,3 +1087,11 @@ def test_refused_outside_the_served_deployment():
     ]:
         with pytest.raises(ValueError, match=reason):
             check(runner, carries, **over)
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

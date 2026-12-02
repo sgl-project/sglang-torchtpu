@@ -161,3 +161,11 @@ def test_submit_pending_launches_deferred_tensors_only():
     # A host without TorchTPU has no deferred tensors.
     with patch.object(fused_eager, "_is_materializing", lambda: None):
         assert fused_eager.pending([deferred]) == []
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

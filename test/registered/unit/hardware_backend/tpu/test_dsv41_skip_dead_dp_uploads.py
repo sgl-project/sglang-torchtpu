@@ -921,3 +921,11 @@ def test_persistent_mismatch_disables_per_policy(caplog):
     assert hook._counts["mismatch"] == 2 * hook._MAX_MISMATCHES
     assert hook._counts["fallback"] == 2 * (len(steps) - hook._MAX_MISMATCHES)
     assert any("why=disabled_mismatch" in l for l in _lines(caplog))
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

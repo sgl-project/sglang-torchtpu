@@ -326,3 +326,11 @@ def test_reuse_with_decode_trims_on_still_reads_the_routed_absmax(rows):
         if ln.strip().endswith(f"new_dtype=float32 weak_type=False] {r}")
     ]
     assert len(reads) == 2
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

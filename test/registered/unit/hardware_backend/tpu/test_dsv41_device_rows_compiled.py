@@ -949,3 +949,11 @@ def test_a_new_backend_reopens_the_compiled_rows():
     with pytest.raises(Stop):
         ab.DSV41TPUAttnBackend(Runner())
     assert not ab._COMPILED_ROWS_STATE[0]
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

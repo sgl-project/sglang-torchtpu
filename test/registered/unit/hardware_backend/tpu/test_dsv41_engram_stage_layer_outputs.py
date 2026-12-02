@@ -356,3 +356,11 @@ def test_program_cached_per_output_form():
     assert make(op, ("tpu", 0), True) is make(op, ("tpu", 0), True)
     assert make(op, ("tpu", 0), True) is not make(op, ("tpu", 0), False)
     assert make(op, ("tpu", 0), True).layer_outputs
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

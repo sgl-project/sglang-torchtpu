@@ -973,3 +973,11 @@ def test_sampled_row_filters_reads_only_the_memo_key_fields():
     info.vocab_size = 100
     got = _sampled_row_filters(info)
     assert set(got) == {"need_top_k", "need_top_p", "need_min_p", "target_candidates"}
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

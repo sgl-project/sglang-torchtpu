@@ -960,3 +960,11 @@ def test_chain_walk_reads_every_registry_wrapper():
             f"{__name__}._outer_exchange_wrapper",
             "sglang_tpu.hooks.dp_sync_shm.exchange_sync_rows",
         ]
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

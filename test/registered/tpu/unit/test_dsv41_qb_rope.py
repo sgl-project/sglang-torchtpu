@@ -316,3 +316,11 @@ def test_resident_head_pair_half_is_bitwise(tokens, half):
     assert (bits(run(w[:, start : start + 4096])) == bits(streamed)).all()
     other = (1 - half) * 32 * 512
     assert not (bits(run(w[:, other : other + 4096])) == bits(streamed)).all()
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))
