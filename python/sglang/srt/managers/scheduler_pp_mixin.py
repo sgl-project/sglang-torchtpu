@@ -2289,11 +2289,20 @@ class SchedulerPPMixin:
                     "set_run_batch_cpu_start_time",
                     trace_only=True,
                 )
-                if pp_proxy_tensors is not None:
+                if self.use_overlap_streams and pp_proxy_tensors is not None:
                     # Prevent allocator reuse of received tensors while the forward
-                    # stream is still consuming them.
+                    # stream is still consuming them. A single-queue backend
+                    # (Platform.supports_overlap_streams() False) runs the forward
+                    # on the stream that received them, so there is no other
+                    # stream to record, and it may not implement record_stream
+                    # (TPU tensors have none; torch_tpu runs a rank's ops in order).
                     for tensor in pp_proxy_tensors.tensors.values():
-                        if isinstance(tensor, torch.Tensor) and not tensor.is_cpu:
+                        if isinstance(
+                            tensor, torch.Tensor
+                        ) and tensor.device.type not in (
+                            "cpu",
+                            "tpu",
+                        ):
                             tensor.record_stream(self.forward_stream)
                 result = self.run_batch(cur_batch, pp_proxy_tensors)
                 set_time_batch(
