@@ -443,7 +443,9 @@ def _flux2_swiglu(x: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.
     if out is None:
         return _flux2_swiglu_impl(x, None)
     result = _flux2_swiglu_impl(x, out)
-    if result.data_ptr() != out.data_ptr():
+    # Object identity avoids a Dynamo graph break; fused_packed_silu_mul_bitexact
+    # returns `out` directly when written in place.
+    if result is not out:
         out.copy_(result)
     return out
 
@@ -1065,10 +1067,15 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
         hidden_states = hidden_states.flatten(2, 3)
         hidden_states = hidden_states.to(query.dtype)
 
-        # BF16: build the output projection's [attn | mlp] input in place. SwiGLU
-        # writes its columns directly and only the narrower attention output is
-        # copied, instead of a full-width cat; the GEMM input is byte-identical.
-        if not (self._enable_fp8_token_cat or self._enable_nvfp4_token_cat):
+        # Eager BF16 on CUDA/XPU: let the fused SwiGLU kernel write its columns
+        # directly into `gemm_input` instead of materializing a full-width cat.
+        # Under torch.compile or on other devices (e.g. TPU), fall through to
+        # torch.cat so the compiler gets a pure functional graph.
+        if (
+            not (self._enable_fp8_token_cat or self._enable_nvfp4_token_cat)
+            and not torch.compiler.is_compiling()
+            and (hidden_states.is_cuda or hidden_states.is_xpu)
+        ):
             attn_dim = hidden_states.shape[-1]
             gemm_input = hidden_states.new_empty(
                 (*hidden_states.shape[:-1], attn_dim + mlp_hidden_states.shape[-1] // 2)
