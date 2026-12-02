@@ -115,13 +115,14 @@ class _Run:
     _prepare_engram_history behind the TPU hook), staged forwards and verify
     commits (the TPU deferred-commit hook)."""
 
-    def __init__(self, async_upload=False):
+    def __init__(self, async_upload=False, fused_casts=False):
         from sglang_tpu.envs import envs as tpu_envs
 
         self.hasher = _hasher()
         with (
             tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.override(True),
             tpu_envs.SGLANG_TPU_DSV41_ENGRAM_ASYNC_UPLOAD.override(async_upload),
+            tpu_envs.SGLANG_TPU_DSV41_ENGRAM_FUSED_CASTS.override(fused_casts),
         ):
             engram_host._attach_device_history(
                 self.hasher, [(0, None), (1, None)], frozenset({0, 1}), "cpu"
@@ -318,6 +319,70 @@ def test_device_history_steps_match_the_host_hash(async_upload):
     d1 = _Req([4, 0, 1, 2, 5], slot=6)
     run.extend([d1], [1], [4], pad_t=8, pad_b=4)  # prefix shorter than n - 1
     run.check_history()
+
+
+@pytest.mark.parametrize("fused_casts", [False, True])
+def test_fused_casts_one_region_per_staged_forward(fused_casts):
+    """SGLANG_TPU_DSV41_ENGRAM_FUSED_CASTS: a staged forward casts its request
+    slots, token ids and positions inside one fused_eager_ops region and submits
+    the three int32 results; the ids still equal hash_on_host. Off, the region
+    is entered disabled and nothing is submitted."""
+    import contextlib
+
+    from sglang_tpu.models.deepseek_v41 import engram_device_history
+
+    regions, submitted = [], []
+
+    @contextlib.contextmanager
+    def region(enabled=True):
+        regions.append(enabled)
+        yield enabled
+
+    run = _Run(fused_casts=fused_casts)
+    a = _Req([1, 2, IMAGE, 4, 5, 6, 0, 2, 4], slot=0)
+    b = _Req([3, MM, 5, 1, 2, 6], slot=3)
+    # The CPU stand-in device never fuses (test_fused_casts_device_rule); take
+    # the TPU branch here to drive the region.
+    run.owner._can_fuse = lambda sources: True
+    with (
+        patch.object(engram_device_history, "fused_eager_ops", region),
+        patch.object(
+            engram_device_history, "submit", lambda ts: submitted.append(tuple(ts))
+        ),
+    ):
+        run.extend([a, b], [0, 0], [5, 2], pad_t=16, pad_b=4)
+        run.extend([a], [5], [2], pad_t=8, pad_b=4, scheduler_rows=False)
+        run.extend([a, b], [7, 2], [2, 4], pad_t=8, pad_b=4)
+        run.decode([a, b], [6, 5], pad_b=4)
+        blocks = [[1, 4, 6, 2], [MM, 0, 5, 3]]
+        run.verify([a, b], blocks, pad_b=4)
+        run.commit([a, b], blocks, [3, 1], pad_b=4)
+    run.check_history()
+    assert len(regions) == 5 and all(r is fused_casts for r in regions)
+    if not fused_casts:
+        assert submitted == []
+        return
+    assert [len(ts) for ts in submitted] == [3] * 5
+    assert all(t.dtype == torch.int32 for ts in submitted for t in ts)
+    # The token ids are clamped before the narrowing, inside the region.
+    verify_ids = submitted[4][1]
+    assert int(verify_ids.max()) <= _MM_PAD_SHIFT_VALUE
+
+
+def test_fused_casts_device_rule():
+    """Fuse only when the owner is a TPU device and every source sits on that
+    same device ('tpu' and 'tpu:0' alike): never on a CPU owner, a host source
+    or another TPU index."""
+    run = _Run(fused_casts=True)
+    on = lambda d: SimpleNamespace(device=d)  # noqa: E731
+    owner = run.owner
+    assert not owner._can_fuse((on("cpu"),) * 3)  # CPU owner
+    owner.device = "tpu:0"
+    assert owner._can_fuse((on("tpu:0"), on("tpu"), on("tpu:0")))
+    assert not owner._can_fuse((on("tpu:0"), on("cpu"), on("tpu:0")))
+    assert not owner._can_fuse((on("tpu:1"), on("tpu:0"), on("tpu:0")))
+    owner.device = "tpu"
+    assert owner._can_fuse((on("tpu:0"),) * 3)
 
 
 @pytest.mark.parametrize("async_upload", [False, True])
@@ -660,9 +725,101 @@ def test_warmup_compiles_commit_and_row_writes_without_touching_history():
     assert torch.equal(owner.history[:8], live)
 
 
-if __name__ == "__main__":
-    import sys
+def _commit_worker(hasher):
+    """TpuBlockSpecWorker.commit's collaborators, with the draft KV write stubbed out
+    and the ngram manager behind the TPU deferred-commit hook (as served)."""
+    import contextlib
 
-    import pytest
+    manager = SimpleNamespace(engram_hasher=hasher)
+    manager.update_after_verify = lambda **kw: hooks.tpu_dsv41_defer_engram_commit(
+        lambda *a, **k: pytest.fail("core commit ran"), manager, **kw
+    )
+    return SimpleNamespace(
+        target_worker=SimpleNamespace(
+            model_runner=SimpleNamespace(ngram_embedding_manager=manager)
+        ),
+        _draft_swa_candidates=lambda verify_input: None,
+        _block_draft_worker=SimpleNamespace(
+            draft_context=contextlib.nullcontext, write_draft_kv=lambda **kw: None
+        ),
+        # Warmup reads it (SGLANG_TPU_SPEC_SIM_ACCEPT_COMPILED); off here.
+        _sim_accept_compiled_enabled=lambda: False,
+    )
 
-    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))
+
+def _device_owned_hasher():
+    from sglang_tpu.envs import envs as tpu_envs
+
+    hasher = _hasher(num_req_slots=8)
+    hasher.history[:8] = torch.arange(1, 1 + 8 * (NGRAM - 1), dtype=torch.int32).view(
+        8, -1
+    )
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.override(True):
+        engram_host._attach_device_history(
+            hasher, [(0, None), (1, None)], frozenset({0, 1}), "cpu"
+        )
+    return hasher
+
+
+def test_compiled_tail_commit_matches_the_eager_commit_over_steps():
+    """SGLANG_TPU_SPEC_COMPILED_TAIL: commit() feeds the device-owned history from one
+    compiled ids/int32 program; over consecutive verify commits (padded slot-0 rows,
+    -1 tails, multimodal pad ids) the history stays byte-identical to the eager
+    committed_verify_ids -> deferred-commit-hook path."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.experimental.speculative.block_spec_worker import (
+        TpuBlockSpecWorker,
+    )
+    from sglang_tpu.experimental.speculative.spec_types import SpecState
+
+    rng = np.random.default_rng(0)
+    eager_h, compiled_h = _device_owned_hasher(), _device_owned_hasher()
+    eager_w, compiled_w = _commit_worker(eager_h), _commit_worker(compiled_h)
+    n, pbs = 4, 4
+    for step in range(6):
+        live = 3 if step % 2 else 2  # padded rows: slot 0, commit length 0
+        slots = torch.tensor([2, 5, 7][:live] + [0] * (pbs - live), dtype=torch.int64)
+        accepted = rng.integers(0, n + 1, size=live)
+        accepted[0] = 1  # commit length 2: the wide id below stays in the n - 1 history
+        accept_tokens = torch.full((pbs, n + 1), -1, dtype=torch.int64)
+        for i, k in enumerate(accepted):
+            accept_tokens[i, : k + 1] = torch.as_tensor(rng.integers(0, 8, size=k + 1))
+        # A wide multimodal pad id (low 32 bits spell id 3): clamped before the int32 cast.
+        accept_tokens[0, 0] = WIDE
+        bonus = torch.as_tensor(rng.integers(0, 8, size=pbs), dtype=torch.int64)
+        lens = torch.tensor(
+            [k + 1 for k in accepted] + [0] * (pbs - live), dtype=torch.int32
+        )
+        args = dict(
+            batch=None,
+            state=SpecState(
+                bonus_tokens=bonus,
+                seq_lens=torch.zeros(pbs, dtype=torch.int64),
+                req_pool_indices=slots,
+            ),
+            rows=SimpleNamespace(
+                cache_locs=torch.zeros(pbs * (n + 1), dtype=torch.int64),
+                flat_positions=None,
+                flat_cache_locs=None,
+            ),
+            verify_input=None,
+            logits_output=SimpleNamespace(hidden_states=torch.zeros(pbs * (n + 1), 2)),
+            accept=SimpleNamespace(
+                accept_tokens=accept_tokens,
+                accept_lens=lens,
+                bonus_tokens=bonus,
+                next_seq_lens=torch.zeros(pbs, dtype=torch.int64),
+            ),
+        )
+        TpuBlockSpecWorker.commit(eager_w, **args)
+        with tpu_envs.SGLANG_TPU_SPEC_COMPILED_TAIL.override(True):
+            TpuBlockSpecWorker.commit(compiled_w, **args)
+        eager, compiled = (
+            engram_host.device_history(h).history for h in (eager_h, compiled_h)
+        )
+        assert compiled.dtype == eager.dtype == torch.int32
+        assert torch.equal(compiled, eager), step
+    assert not torch.equal(
+        eager, _device_owned_hasher().history
+    )  # the commits did write
+

@@ -404,6 +404,19 @@ prepare_tpu_dsv41_fused_ep
   Upstream PR or issue: not filed.
   Remove when: the loader offers a platform step after quant-method weight
        processing.
+prepare_tpu_dsv41_engram_columns
+  (registered only with SGLANG_TPU_DSV41_ENGRAM_COLUMN_PARALLEL=1, see
+  engram_columns_hook_specs)
+  Why: in a decode step every attention-DP rank streams the whole FP8 Engram
+       wkv weight for a few rows; the chip's two cores can split its columns.
+       The per-channel FP8 weight exists only after the quant methods' weight
+       processing (same timing problem as the fused EP layout).
+  How: AFTER DefaultModelLoader.postprocess_weights copies this rank's column
+       slice of each Engram wkv into buffers and re-classes the layer as
+       ColumnSplitWkv, whose forward runs the chip-pair op for at most 32 rows
+       per rank. Bodies in sglang_tpu.models.deepseek_v41.engram_columns.
+  Upstream PR or issue: not filed.
+  Remove when: core grows a column-parallel seam for replicated linears.
 prepare_tpu_dsv41_fused_oproj, MQALayer._project_wo_a / _project_wo_b
   (registered only with SGLANG_TPU_DSV41_FUSED_OPROJ=1, see fused_oproj_hook_specs)
   Why: the attention output projection runs wo_a (BF16 einsum) and wo_b (FP8
@@ -1336,6 +1349,33 @@ def fused_oproj_hook_specs():
     ]
 
 
+def prepare_tpu_dsv41_engram_columns(result, model, target_device):
+    """AFTER DefaultModelLoader.postprocess_weights: give the eligible Engram
+    wkv projections their per-chip column slices."""
+    if target_device.type == "tpu":
+        from sglang_tpu.models.deepseek_v41.engram_columns import prepare_model
+
+        prepare_model(model)
+    return result
+
+
+def engram_columns_hook_specs():
+    """The chip-pair Engram wkv split, only with
+    SGLANG_TPU_DSV41_ENGRAM_COLUMN_PARALLEL=1."""
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_COLUMN_PARALLEL.get():
+        return []
+    return [
+        (
+            "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
+            prepare_tpu_dsv41_engram_columns,
+            HookType.AFTER,
+        ),
+    ]
+
+
 def dspark_markov_shard_hook_specs():
     """The vocab-split Markov drafts, only with SGLANG_TPU_DSV41_DSPARK_MARKOV_SHARD=1."""
     from sglang.srt.plugins.hook_registry import HookType
@@ -1627,6 +1667,7 @@ def hook_specs():
         *decoder_replay_sync.hook_specs(),
         *engram_flush_hook_specs(),
         *fused_oproj_hook_specs(),
+        *engram_columns_hook_specs(),
         *dspark_markov_shard_hook_specs(),
         *fused_mhc_hook_specs(),
         *engram_hbm_hook_specs(),

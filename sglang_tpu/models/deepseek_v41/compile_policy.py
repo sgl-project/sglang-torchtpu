@@ -239,13 +239,19 @@ class _EngramCompiledForwardShim(CompiledForwardShim):
     ) -> Any:
         """A forward whose Engram ids are hashed (and committed) on the device
         from the device-owned history (engram_device_history), in one op queued
-        ahead of it: no host staging, upload slot or consumer event."""
+        ahead of it: no host staging, upload slot or consumer event. Under
+        SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY a verify stages its hash inputs
+        instead, and the verify forward hashes them in its own program."""
         saved_ids = forward_batch.tpu_engram_local_ids
         saved_staged = forward_batch.tpu_engram_staged
         with torch.no_grad():
-            staged = owner.stage(input_ids, forward_batch)
+            staged = owner.stage_in_verify(input_ids, forward_batch)
+            num_staged = owner.num_layers
+            if staged is None:
+                staged = owner.stage(input_ids, forward_batch)
+                num_staged = len(staged)
         local_ids = engram_host.local_row_ids(
-            int(input_ids.shape[0]), len(staged), owner.num_cols, input_ids.device
+            int(input_ids.shape[0]), num_staged, owner.num_cols, input_ids.device
         )
         forward_batch.tpu_engram_staged = staged
         forward_batch.tpu_engram_local_ids = local_ids
@@ -606,13 +612,26 @@ def _carrying_engram(run):
                 "before the compiled forward to carry the staged Engram rows"
             )
         staged = forward_batch.tpu_engram_staged
-        metadata.engram = (
-            forward_batch.tpu_engram_local_ids,
-            tuple(
+        carried_whole = getattr(staged, "carried_whole", False)
+        if not carried_whole:
+            staged = tuple(
                 item if isinstance(item, torch.Tensor) else tuple(item)
                 for item in staged
-            ),
-        )
-        return run(input_ids, positions, forward_batch, *args, **kwargs)
+            )
+        # else engram_device_history.VerifyStageInputs (STAGE_IN_VERIFY), which
+        # the backend's bind_forward_metadata expands inside the trace.
+        metadata.engram = (forward_batch.tpu_engram_local_ids, staged)
+        if not carried_whole:
+            return run(input_ids, positions, forward_batch, *args, **kwargs)
+        out = None
+        try:
+            out = run(input_ids, positions, forward_batch, *args, **kwargs)
+            return out
+        finally:
+            # The launch holds its inputs: drop the carried stage inputs (the
+            # pre-commit history among them) so they do not outlive it. A deferred
+            # warmup call still reads them at wait().
+            if not isinstance(out, PendingCall):
+                metadata.engram = None
 
     return carried

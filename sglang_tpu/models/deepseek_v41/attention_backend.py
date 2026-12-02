@@ -36,6 +36,7 @@ IMPORTANT: Do NOT add ``from __future__ import annotations``; see
 """
 
 import collections
+import contextlib
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Dict, NamedTuple, Optional, Sequence, Tuple, Union
@@ -2042,6 +2043,22 @@ class DSV41TPUAttnBackend(AttentionBackend):
             device=self.device,
             kv_len_bound=kv_len_bound,
         )
+
+    @contextlib.contextmanager
+    def bind_forward_metadata(self, metadata, forward_mode: ForwardMode):
+        """The base binding; a verify carrying its Engram stage inputs
+        (SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY) has them hashed here, inside
+        the verify forward's trace, into the staged words its layers read."""
+        with super().bind_forward_metadata(metadata, forward_mode):
+            if getattr(metadata, "engram", None) is None:
+                yield
+                return
+            from sglang_tpu.models.deepseek_v41.engram_device_history import (
+                expand_carried_stage,
+            )
+
+            with expand_carried_stage(metadata):
+                yield
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         self.tail_source_kv_layer_id = None

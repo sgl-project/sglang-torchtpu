@@ -585,6 +585,23 @@ class TpuEnvs:
     # slots, token ids and positions to int32 as one fused program
     # (fused_eager_ops) instead of one program per cast. Same ids.
     SGLANG_TPU_DSV41_ENGRAM_FUSED_CASTS = EnvBool(False)
+    # With the device Engram history: a TARGET_VERIFY's Engram stage (the int32
+    # casts of its request slots, token ids and positions, then the hash op) runs
+    # as one compiled program per verify bucket, compiled by the TARGET_VERIFY
+    # warmup, instead of four eager casts and an eager custom-op call. Same ids.
+    SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED = EnvBool(False)
+    # With ENGRAM_STAGE_COMPILED: the program returns each Engram layer's staged
+    # words as its own output buffer instead of one [L, T * C] output unbound
+    # into views after it, which the verify launch materialized with an eager
+    # as_strided program. Same words.
+    SGLANG_TPU_DSV41_ENGRAM_STAGE_LAYER_OUTPUTS = EnvBool(False)
+    # Needs ENGRAM_STAGE_COMPILED: a TARGET_VERIFY's compiled stage is traced into
+    # the verify forward's own program (one launch fewer per verify, every rank)
+    # instead of running as a program before it; the forward carries the stage
+    # inputs on its attention metadata. Chosen once per process and by mode and
+    # bucket, never per call; decode, extend, mixed and declined processes keep
+    # the separate stage (which ENGRAM_STAGE_LAYER_OUTPUTS still shapes). Same ids.
+    SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY = EnvBool(False)
     # With MXFP4 HBM Engram: gather the (packed) shard rows on the SparseCore
     # (ragged_gather_v2) instead of an XLA gather, which the serving flag
     # --xla_tpu_offload_gather_to_sparsecore=false keeps on the TensorCore.
@@ -976,6 +993,12 @@ class TpuEnvs:
     # (sglang_tpu/hooks/metrics_offloop.py). A render slower than this is answered
     # 503 and the helper restarted.
     SGLANG_TPU_METRICS_RENDER_TIMEOUT_S = EnvFloat(10.0)
+    # DeepSeek-V4.1: split each Engram wkv projection's columns between the ranks
+    # that share a chip in forwards of at most 32 rows per rank; the cores exchange
+    # their FP8 rows on the chip (models/deepseek_v41/engram_columns.py). Each rank keeps a copy of its column slice (+78.6 MB per Engram
+    # layer). Needs attention DP over the world at attention TP 1. Read when the
+    # plugin hooks are built; False registers nothing.
+    SGLANG_TPU_DSV41_ENGRAM_COLUMN_PARALLEL = EnvBool(False)
     # DeepSeek-V4.1: the target's attention output projection (wo_a, then wo_b)
     # as one Pallas call (models/deepseek_v41/output_projection.py). wo_a is
     # requantized to per-channel FP8 at load and its BF16 copy released. Read

@@ -32,7 +32,12 @@ def pack_upload(
 
 
 def _is_leaf(x) -> bool:
-    return x is None or isinstance(x, torch.Tensor)
+    # engram_device_history.VerifyStageInputs (duck-typed, no import) stays
+    # whole: its leaves are never lifted, so a view among them changes no
+    # structure under the verify's key (SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY).
+    return (
+        x is None or isinstance(x, torch.Tensor) or getattr(x, "carried_whole", False)
+    )
 
 
 def lift_views(values: Sequence[object]) -> Tuple[list, tuple, tuple]:
