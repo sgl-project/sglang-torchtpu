@@ -12,15 +12,15 @@ shared types are annotations here).
 from __future__ import annotations
 
 import pickle
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from sglang_tpu.compilation.spmd_compiler import ExecutableInterface, InputSpec
 
-# ``ExecutableInterface.callback_factories`` of every stored graph: graphs with
-# inserted callbacks are never stored, and the owner of a shared graph without
-# callbacks pickles the same empty tuple.
+# ``ExecutableInterface.callback_factories`` of a graph without inserted
+# callbacks: the owner of such a shared graph pickles the same empty tuple.
 NO_CALLBACKS = pickle.dumps(())
 
 
@@ -62,19 +62,22 @@ class LoweredGraph:
     """Everything needed to rebuild a compiled artifact without tracing.
 
     ``interface`` is the ``ExecutableInterface`` a shared-compile owner would
-    publish for this graph (``callback_factories`` is always
-    ``NO_CALLBACKS``), and ``direct_compile`` checks it against the live inputs
-    exactly as a consumer checks its owner's. Its arguments are the retained
-    model inputs, the KV-pool state and the explicit tensor inputs, in that
-    order; its results are the output leaves, the updated KV-pool state, then
-    the new values of the explicit inputs it writes in place:
-    ``mutated_inputs`` holds their positions among the explicit tensor inputs,
-    in order. ``executable`` is ``spmd_compiler.serialize_executable`` of the
-    compiled graph, and ``fingerprint`` its ``fingerprint_executable()``; a
-    loaded executable with another fingerprint is not reused.
-    ``subslice_origin`` is its ``subslice_origin()``, the TPU subslice's chip
-    coordinates, which the serialized bytes omit; ``direct_compile`` loads the
-    executable with it.
+    publish for this graph, but for its ``callback_factories``, which
+    ``direct_compile`` publishes from ``callback_factories``; it checks the
+    interface against the live inputs exactly as a consumer checks its owner's.
+    Its arguments are the retained model inputs, the KV-pool state and the
+    explicit tensor inputs, in that order; its results are the output leaves,
+    the updated KV-pool state, the new values of the explicit inputs it writes
+    in place, then one value per inserted callback: ``mutated_inputs`` holds
+    the written inputs' positions among the explicit tensor inputs, in order,
+    and ``callback_factories`` the ``insert_callback`` factory of each callback
+    value, in order; ``direct_compile`` binds them to the local model as a
+    shared-compile consumer does. ``executable`` is
+    ``spmd_compiler.serialize_executable`` of the compiled graph, and
+    ``fingerprint`` its ``fingerprint_executable()``; a loaded executable with
+    another fingerprint is not reused. ``subslice_origin`` is its
+    ``subslice_origin()``, the TPU subslice's chip coordinates, which the
+    serialized bytes omit; ``direct_compile`` loads the executable with it.
     """
 
     interface: ExecutableInterface
@@ -82,3 +85,4 @@ class LoweredGraph:
     fingerprint: str
     subslice_origin: Any
     mutated_inputs: tuple[int, ...]
+    callback_factories: tuple[Callable[[Any], Callable[[Any], None]], ...] = ()
