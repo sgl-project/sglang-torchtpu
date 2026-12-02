@@ -2,12 +2,14 @@
 
 The unified cache constructs its TreeCore through `create_tree_core`, selected
 by its per-cache override or SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND (default
-"rust"). Rust selections use centralized compatibility fallbacks. To plug in a
-custom implementation, register it via `register_tree_core_backend(name, factory)`.
+"rust"). Backends opt into shared Python fallbacks by declaring their supported
+SWA features in `register_tree_core_backend`. Backends without a declaration
+manage their own compatibility.
 """
 
 from __future__ import annotations
 
+import enum
 import importlib.util
 import logging
 import re
@@ -39,6 +41,7 @@ TreeCoreFactory = Callable[
 ]
 
 _TREE_CORE_REGISTRY: dict[str, TreeCoreFactory] = {}
+_TREE_CORE_FEATURES: dict[str, frozenset[TreeCoreFeature]] = {}
 _RUST_TREE_CORE_MODULE = "sglang.srt.mem_cache.rust_tree_core.mem_cache"
 _RUST_TREE_CORE_MANIFEST = (
     Path(__file__).resolve().parents[5] / "rust" / "sglang-radix-tree" / "Cargo.toml"
@@ -65,7 +68,33 @@ def non_native_slots(tree_slots) -> list:
     return [slot for slot in tree_slots if slot.family not in NATIVE_FAMILY_IDS]
 
 
-def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
+class TreeCoreFeature(enum.Enum):
+    """SWA cache options a TreeCore backend implements natively; each is the
+    backing of one environment switch, which the Python TreeCore implements by
+    walking its nodes and LRUs."""
+
+    SWA_STALE_WINDOW_DEMOTION = "SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST"
+    SWA_FINAL_WINDOW_DEMOTION = "SGLANG_OPT_SWA_DEMOTE_FINAL_WINDOWS"
+    SWA_CAP = "SGLANG_OPT_SWA_CAP"
+
+
+_SWA_FEATURE_SWITCHES = (
+    (
+        TreeCoreFeature.SWA_STALE_WINDOW_DEMOTION,
+        envs.SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST,
+    ),
+    (
+        TreeCoreFeature.SWA_FINAL_WINDOW_DEMOTION,
+        envs.SGLANG_OPT_SWA_DEMOTE_FINAL_WINDOWS,
+    ),
+    (TreeCoreFeature.SWA_CAP, envs.SGLANG_OPT_SWA_CAP),
+)
+
+
+def _python_only_reason(params: CacheInitParams, name: str) -> Optional[str]:
+    """Why a configuration needs the Python TreeCore when the ``name`` backend
+    is asked for: features that walk Python tree nodes, and the SWA switches
+    the backend does not declare."""
     if params.enable_session_radix_cache:
         return "session-aware caching requires the Python TreeCore"
     if params.tree_slots is not None and several_window_slots(params.tree_slots):
@@ -74,24 +103,20 @@ def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
         return "the configured components require the Python TreeCore"
     if params.component_registry_override:
         return "custom components require the Python TreeCore"
-    if (
-        envs.SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST.get()
-        and params.tree_components is not None
-        and ComponentType.SWA in params.tree_components
-    ):
-        return "SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST requires the Python TreeCore"
-    if (
-        envs.SGLANG_OPT_SWA_DEMOTE_FINAL_WINDOWS.get()
-        and params.tree_components is not None
-        and ComponentType.SWA in params.tree_components
-    ):
-        return "SGLANG_OPT_SWA_DEMOTE_FINAL_WINDOWS requires the Python TreeCore"
-    if (
-        envs.SGLANG_OPT_SWA_CAP.get()
-        and params.tree_components is not None
-        and ComponentType.SWA in params.tree_components
-    ):
-        return "SGLANG_OPT_SWA_CAP requires the Python TreeCore"
+    if not any(slot.family == TREE_WINDOW for slot in params.tree_slots or ()):
+        return None
+    features = _TREE_CORE_FEATURES.get(name, frozenset())
+    for feature, switch in _SWA_FEATURE_SWITCHES:
+        if switch.get() and feature not in features:
+            return f"{feature.value} requires the Python TreeCore"
+    return None
+
+
+def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
+    """Why the in-tree (OSS) Rust TreeCore cannot serve ``params`` here."""
+    reason = _python_only_reason(params, "rust")
+    if reason is not None:
+        return reason
     if sys.platform != "linux":
         return "the Rust TreeCore supports Linux only"
     from sglang.srt.rust_extensions.torch_build import (
@@ -147,14 +172,17 @@ def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
 
 
 def resolve_tree_core_backend(name: str, params: CacheInitParams) -> str:
-    """Resolve known Rust capability gaps before loading a backend.
+    """Resolve declared capability gaps before loading a backend.
 
-    Explicit Rust selections use the same compatibility policy as the default.
+    Explicit selections use the same compatibility policy as the default.
     Build, import, and runtime failures remain errors when the toolchain is usable.
     """
-    if name != "rust":
+    if name == "rust":
+        reason = _rust_fallback_reason(params)
+    elif name in _TREE_CORE_FEATURES:
+        reason = _python_only_reason(params, name)
+    else:
         return name
-    reason = _rust_fallback_reason(params)
     if reason is not None:
         logger.info("Using the Python TreeCore: %s", reason)
         return "python"
@@ -171,8 +199,16 @@ def select_tree_core_backend(params: CacheInitParams) -> str:
     return resolve_tree_core_backend(name, params)
 
 
-def register_tree_core_backend(name: str, factory: TreeCoreFactory) -> None:
-    """Register a TreeCore factory under `name`."""
+def register_tree_core_backend(
+    name: str,
+    factory: TreeCoreFactory,
+    features: Optional[frozenset[TreeCoreFeature]] = None,
+) -> None:
+    """Register a factory and optionally opt into shared compatibility fallbacks.
+
+    ``features=None`` leaves compatibility to the backend. An explicit feature
+    set, including an empty one, enables Python fallback for unsupported options.
+    """
     if not name.strip():
         raise ValueError(
             f"register_tree_core_backend: name must be non-empty, got {name!r}"
@@ -180,6 +216,8 @@ def register_tree_core_backend(name: str, factory: TreeCoreFactory) -> None:
     if name in _TREE_CORE_REGISTRY:
         raise ValueError(f"register_tree_core_backend: {name!r} is already registered")
     _TREE_CORE_REGISTRY[name] = factory
+    if features is not None:
+        _TREE_CORE_FEATURES[name] = frozenset(features)
 
 
 def get_tree_core_factory(name: str) -> Optional[TreeCoreFactory]:
@@ -209,7 +247,7 @@ def _rust_tree_core_factory(
 
 
 register_tree_core_backend("python", _python_tree_core_factory)
-register_tree_core_backend("rust", _rust_tree_core_factory)
+register_tree_core_backend("rust", _rust_tree_core_factory, features=frozenset())
 
 
 def create_tree_core(
