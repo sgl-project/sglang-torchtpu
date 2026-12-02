@@ -17,7 +17,12 @@ from sglang.test.ci.gate_matrix import full_matrix, sweep
 register_tpu_ci(est_time=260, suite="stage-a-test-tpu-unit", chips=1)
 # Every geometry and tile variant is its own compile. The gate runs a subset
 # that still covers each feature; the nightly runs every case.
-register_tpu_ci(est_time=480, suite="nightly-tpu-4-v7", nightly=True)
+register_tpu_ci(
+    est_time=480,
+    suite="nightly-tpu-4-v7",
+    nightly=True,
+    labels=["singlehost", "infra", "seq-along-lane"],
+)
 
 # This is a standalone raw-JAX kernel test, not a TorchTPU runtime process.
 # SGLang platform discovery selects CPU-only JAX for export, so select the

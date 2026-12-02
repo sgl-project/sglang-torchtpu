@@ -18,7 +18,12 @@ from sglang.test.ci.gate_matrix import sweep
 
 register_tpu_ci(est_time=200, suite="stage-a-test-tpu-unit", chips=1)
 # The gate runs one live-length layout per feature; the nightly runs them all.
-register_tpu_ci(est_time=300, suite="nightly-tpu-4-v7", nightly=True)
+register_tpu_ci(
+    est_time=300,
+    suite="nightly-tpu-4-v7",
+    nightly=True,
+    labels=["singlehost", "infra", "diffusion"],
+)
 
 import importlib.util
 import math
