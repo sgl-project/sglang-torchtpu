@@ -238,7 +238,12 @@ class StateFamily(Family):
     def destination(link, blocks: list[int], count: int, only_tags=None) -> dict:
         """Destination rows of a twin of ``count`` source rows among the
         decode's state rows ``blocks``."""
-        return state_destination(link.pools, blocks[:count])
+        pools = (
+            [pool for pool in link.pools if pool["tag"] in only_tags]
+            if only_tags is not None
+            else link.pools
+        )
+        return state_destination(pools, blocks[:count])
 
 
 SWA = SwaFamily()

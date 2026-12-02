@@ -172,9 +172,15 @@ def state_shard_spans(
     for pool in pools:
         shard = pool["shard"]
         dim, unit, outer = shard["dim"], shard["unit_bytes"], shard["outer"]
+        if (dim * workers) % dst_attn_tp:
+            raise ValueError(
+                f"Raiden pipeline state pool {pool['tag']} has width "
+                f"{dim * workers} (dim={dim}, workers={workers}), which is not "
+                f"divisible by decode attention TP {dst_attn_tp}"
+            )
+        dst_dim = dim * workers // dst_attn_tp
         spans = []
         for dst_rank in range(dst_attn_tp):
-            dst_dim = dim * workers // dst_attn_tp
             blocks = compute_mamba_state_slice_blocks(
                 src_dim=dim,
                 dst_dim=dst_dim,

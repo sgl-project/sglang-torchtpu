@@ -49,4 +49,5 @@ PREFILL_CONFIG["runtime_env"].update(
 )
 for _role in (PREFILL_CONFIG, DECODE_CONFIG):
     _role["server_args"]["context_length"] = CONTEXT_LENGTH
+    _role["server_args"]["max_total_tokens"] = 2 * CONTEXT_LENGTH
     _role["runtime_env"]["SGLANG_RAIDEN_PIPELINE_TRANSFER"] = "1"

@@ -271,11 +271,6 @@ class RaidenReceiverMixin:
                 prefix_len=decode_prefix_len,
             )
             return
-        if decode_prefix_len:
-            raise ValueError(
-                "A decode prefix (decode radix cache) needs the Raiden pool "
-                "transfer (SGLANG_RAIDEN_PIPELINE_TRANSFER)"
-            )
         if len(bootstrap_infos) != 1:
             if self._state_engine is not None:
                 raise NotImplementedError(

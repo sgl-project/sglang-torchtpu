@@ -645,6 +645,87 @@ def test_a_split_prefill_is_refused():
         t._check_pools(None)
 
 
+def test_state_family_destination_filters_only_tags():
+    from sglang_tpu.disaggregation.raiden.pool_side_engine import STATE
+
+    link = SimpleNamespace(
+        pools=[
+            {"tag": "mamba.conv.l0"},
+            {"tag": "mamba.ssm.l0"},
+            {"tag": "mamba.conv.l4"},
+        ]
+    )
+    dst = STATE.destination(link, [7], 1, only_tags={"mamba.conv.l0", "mamba.ssm.l0"})
+    assert dst["transfer_pool_tags"] == ["mamba.conv.l0", "mamba.ssm.l0"]
+    assert dst["dst_device_block_ids"] == [7, 7]
+
+
+def test_state_shard_spans_rejects_non_divisible_width():
+    bad_pools = [
+        {
+            "tag": "mamba.ssm.l0",
+            "shard": {"dim": 6, "unit_bytes": 4, "outer": 1, "groups": None},
+        }
+    ]
+    with pytest.raises(ValueError, match="not divisible by decode attention TP"):
+        ps.state_shard_spans(bad_pools, [0], rank=0, workers=1, dst_attn_tp=4)
+
+
+def test_decode_early_parts_rejected_with_decode_radix_cache():
+    from unittest.mock import patch
+
+    from sglang_tpu.envs import envs as tpu_envs
+
+    t = object.__new__(pl.RaidenPoolTransfer)
+    t.producer = False
+    t.stripe = None
+    with (
+        tpu_envs.SGLANG_RAIDEN_PIPELINE_EARLY_PARTS.override(True),
+        patch.object(
+            pl,
+            "get_disagg",
+            return_value=SimpleNamespace(disaggregation_decode_enable_radix_cache=True),
+        ),
+        pytest.raises(ValueError, match="SGLANG_RAIDEN_PIPELINE_EARLY_PARTS"),
+    ):
+        t._init_overlap_state()
+
+
+def test_producer_notifies_peer_on_prefix_error():
+    import json
+
+    from sglang_tpu.disaggregation.raiden.serde import MessageTag
+
+    w = make_world(False, False)
+    w.stages[0].early_parts = True
+    failed = []
+    w.stages[0].manager._reply_room_failed = lambda **kw: failed.append(kw)
+    msg = [
+        MessageTag.PIPELINE_REQ,
+        str(ROOM).encode(),
+        b"tcp://decode:1234",
+        json.dumps({"prefix_len": PAGE_TOKENS}).encode(),
+    ]
+    with pytest.raises(ValueError, match="prefix"):
+        w.stages[0].on_message(msg)
+    assert len(failed) == 1
+    assert failed[0]["room"] == ROOM
+    assert failed[0]["endpoint"] == "tcp://decode:1234"
+    assert "prefix" in failed[0]["reason"]
+
+
+def test_pd_configs_reject_dp_prefill_to_tp_decode_and_scale_max_tokens():
+    from benchmark.tpu.recipe.configs.glm_5_3_flash import pd, pd_pp8_tp8
+
+    with pytest.raises(ValueError, match="prefill_dp=True with decode_dp=False"):
+        pd.roles(prefill_dp=True, decode_dp=False)
+    for cfg in (pd_pp8_tp8.PREFILL_CONFIG, pd_pp8_tp8.DECODE_CONFIG):
+        assert (
+            cfg["server_args"]["max_total_tokens"]
+            >= cfg["server_args"]["context_length"]
+        )
+
+
 if __name__ == "__main__":
     import sys
 

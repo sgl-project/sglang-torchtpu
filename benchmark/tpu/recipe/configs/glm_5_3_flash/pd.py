@@ -56,6 +56,11 @@ _ATTN_DP = {"dp_size": 8, "enable_dp_attention": True, "enable_dp_lm_head": True
 
 def roles(*, prefill_dp: bool = False, decode_dp: bool = False):
     """(PREFILL_CONFIG, DECODE_CONFIG), each tp8 or with attention DP."""
+    if prefill_dp and not decode_dp:
+        raise ValueError(
+            "prefill_dp=True with decode_dp=False is not supported: Raiden pool "
+            "transfer requires prefill attention TP > 1 or PP > 1"
+        )
     prefill, decode = pd_singlehost_role_configs(_SERVER)
     # The split MLA pools (target and draft) and the KDA state pool have no host
     # copy, so decode retraction cannot back a request up; it aborts it instead.

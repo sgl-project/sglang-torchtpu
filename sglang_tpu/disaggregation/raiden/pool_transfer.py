@@ -20,7 +20,7 @@ import msgspec
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.utils.network import NetworkAddress
 from sglang_tpu.disaggregation.raiden import pool_side_engine
 from sglang_tpu.disaggregation.raiden.host_pool import (
@@ -643,6 +643,17 @@ class RaidenPoolTransfer:
                 "SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE needs --pp-async-batch-depth 1: "
                 "the last stage closes its share on the deferred output send"
             )
+        if not self.producer and self.early_parts:
+            try:
+                decode_radix = get_disagg().disaggregation_decode_enable_radix_cache
+            except ValueError:
+                decode_radix = False
+            if decode_radix:
+                raise ValueError(
+                    "SGLANG_RAIDEN_PIPELINE_EARLY_PARTS does not support "
+                    "--disaggregation-decode-enable-radix-cache; unset "
+                    "SGLANG_RAIDEN_PIPELINE_EARLY_PARTS on decode"
+                )
         # Producer: this stage's final chunks until their KV is handed off.
         self.final_chunks = FinalChunks(self) if self.producer else None
         # A ReshardClient owns one socket, so each coordinating thread has its own.
@@ -1601,11 +1612,23 @@ class RaidenPoolTransfer:
         if msg[0] in (MessageTag.PIPELINE_RELEASE, MessageTag.PIPELINE_REQ):
             # Producer frames call the controller, so they run outside the
             # manager's state lock.
+            error = None
             with self.lock:
                 with mgr._state_lock:
                     failed_reason = mgr._tombstone_reason_locked(room)
                 if failed_reason is None:
-                    self._on_producer_message(room, msg)
+                    try:
+                        self._on_producer_message(room, msg)
+                    except ValueError as exc:
+                        error = exc
+            if error is not None:
+                if msg[0] == MessageTag.PIPELINE_REQ and len(msg) >= 3:
+                    mgr._reply_room_failed(
+                        room=room,
+                        endpoint=msg[2].decode(),
+                        reason=f"Raiden pipeline transfer: {error}",
+                    )
+                raise error
             if failed_reason is not None and msg[0] == MessageTag.PIPELINE_REQ:
                 mgr._require_frames(msg, MessageTag.PIPELINE_REQ, 4)
                 mgr._reply_room_failed(
