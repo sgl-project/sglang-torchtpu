@@ -42,7 +42,7 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | FLUX.2-dev | T2I 2048x2048, 50 steps (tiled VAE decode) | 8 | 21.1 s | 0.390 s | 1.0 s | 81.7 GB |
 | Z-Image-Turbo | T2I 1024x1024, 9 steps | 1 | 0.97 s | 0.094 s | 0.10 s | 29.2 GB |
 | Z-Image-Turbo | T2I 1024x1024, 9 steps | 8 | 0.36 s | 0.026 s | 0.10 s | 22.4 GB |
-| Z-Image | T2I 1024x1024, 50 steps, CFG 5 | 8 | 2.8 s | 0.052 s | 0.09 s | 23.0 GB |
+| Z-Image | T2I 1024x1024, 50 steps, CFG 5 | 8 | 4.7 s | 0.091 s | 0.09 s | 23.0 GB |
 | Wan2.2-T2V-A14B | T2V 1280x720, 81 frames, 20 steps | 8 | 60.3 s | 2.77 s | 4.0 s | 68.8 GB |
 | Wan2.2-T2V-A14B | T2V 1280x720, 81 frames, 40 steps | 8 | 115.6 s | 2.77 s | 4.0 s | 68.8 GB |
 | Wan2.2-I2V-A14B | I2V 624x624, 81 frames, 20 steps | 8 | 18.4 s | 0.730 s | 1.9 s | 64.3 GB |
