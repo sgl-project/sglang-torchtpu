@@ -301,6 +301,124 @@ def test_kernel_lowers_for_tpu(monkeypatch):
         assert exported.out_avals[0].shape == (tokens, N)
 
 
+def _oproj_args(jax, tokens):
+    import jax.numpy as jnp
+
+    return (
+        jax.ShapeDtypeStruct((tokens, H, HD), jnp.bfloat16),
+        jax.ShapeDtypeStruct((D, G * R), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((G * R,), jnp.float32),
+        jax.ShapeDtypeStruct((G * R, N), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((N,), jnp.float32),
+    )
+
+
+def test_decode_vmem_limit_predicate():
+    from sglang_tpu.kernels import dsv41_output_projection as kernel
+
+    mib = 1024**2
+    for tokens in (1, 6, 24, 64):
+        assert kernel.decode_vmem_limit(tokens, 1, True) == 48 * mib
+        assert kernel.decode_vmem_limit(tokens, 1, False) == 64 * mib
+    assert kernel.decode_vmem_limit(65, 1, True) == 64 * mib
+    assert kernel.decode_vmem_limit(32, 2, True) == 64 * mib
+
+
+def test_decode_vmem_seam_sets_the_oproj_vmem_limit(monkeypatch):
+    """SGLANG_TPU_DSV41_DECODE_VMEM_SEAM: one tile of <= 64 rows claims 48 MiB;
+    larger or multi-tile counts, and every count with the env off, keep 64 MiB."""
+    import re
+
+    jax = pytest.importorskip("jax")
+    from jax.experimental.pallas import tpu as pltpu
+
+    try:
+        from jax._src import tpu_info  # noqa: F401
+    except ImportError:
+        tpu_info = None
+    if not hasattr(pltpu, "matmul_push_rhs") or tpu_info is None:
+        pytest.skip(f"jax {jax.__version__}: the kernel targets jax 0.11.2")
+    import sglang_tpu.pallas_export as pallas_export
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.kernels import dsv41_output_projection as kernel
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    monkeypatch.setattr(kernel, "get_tpu_version", lambda: 7)
+    monkeypatch.setattr(pallas_export, "get_torch_tpu_device_kind", lambda: "TPU7x")
+
+    def limits(tokens, on):
+        # A fresh callable per trace: JAX caches traces by function identity.
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_DECODE_VMEM_SEAM.override(on),
+            tpu_info_for_cpu_export(),
+        ):
+            jaxpr = jax.make_jaxpr(lambda *a: oproj.fused_any_tokens(*a))(
+                *_oproj_args(jax, tokens)
+            )
+        return [int(v) >> 20 for v in re.findall(r"vmem_limit_bytes=(\d+)", str(jaxpr))]
+
+    for tokens in (6, 24, 64):
+        assert limits(tokens, True) == [48], tokens
+        assert limits(tokens, False) == [64], tokens
+    for tokens, calls in ((65, 1), (288, 1), (321, 2)):
+        assert limits(tokens, True) == [64] * calls, tokens
+        assert limits(tokens, False) == [64] * calls, tokens
+    with (
+        tpu_envs.SGLANG_TPU_DSV41_DECODE_VMEM_SEAM.override(True),
+        tpu_info_for_cpu_export(),
+    ):
+        exported = jax.export.export(
+            jax.jit(lambda *a: oproj.fused_any_tokens(*a)), platforms=("tpu",)
+        )(*_oproj_args(jax, 64))
+    assert exported.out_avals[0].shape == (64, N)
+
+
+def test_decode_vmem_seam_oproj_engagement_logged_once(monkeypatch):
+    from sglang_tpu.envs import envs as tpu_envs
+
+    monkeypatch.setattr(oproj, "_LOGGED", set())
+    with tpu_envs.SGLANG_TPU_DSV41_DECODE_VMEM_SEAM.override(True):
+        assert oproj._decode_vmem_headroom(count=0, tokens=0, rest=24)
+        assert oproj._decode_vmem_headroom(count=0, tokens=0, rest=24)
+        assert oproj._decode_vmem_headroom(count=0, tokens=0, rest=96)
+    with tpu_envs.SGLANG_TPU_DSV41_DECODE_VMEM_SEAM.override(False):
+        assert not oproj._decode_vmem_headroom(count=0, tokens=0, rest=24)
+    assert oproj._LOGGED == {("decode_vmem_seam", 24)}
+
+
+def _jax_tpu7x():
+    jax = pytest.importorskip("jax")
+    if jax.default_backend() != "tpu" or "7" not in jax.devices()[0].device_kind:
+        pytest.skip("TPU7x JAX backend (TPU CI)")
+    return jax
+
+
+def test_decode_vmem_seam_t64_compiles_and_is_bitwise():
+    """TPU7x: the T64 tile fits the 48 MiB claim (Mosaic would fail the compile
+    otherwise) and returns the same bits as the 64 MiB build."""
+    jax = _jax_tpu7x()
+    import jax.numpy as jnp
+    import numpy as np
+
+    from sglang_tpu.envs import envs as tpu_envs
+
+    keys = jax.random.split(jax.random.key(0), 5)
+    x = (jax.random.normal(keys[0], (64, H, HD), jnp.float32) * 0.5).astype(
+        jnp.bfloat16
+    )
+    wa = (jax.random.normal(keys[1], (D, G * R)) * 8).astype(jnp.float8_e4m3fn)
+    sa = jax.random.uniform(keys[2], (G * R,), minval=1e-4, maxval=1e-3)
+    wb = (jax.random.normal(keys[3], (G * R, N)) * 8).astype(jnp.float8_e4m3fn)
+    sb = jax.random.uniform(keys[4], (N,), minval=1e-4, maxval=1e-3)
+    outs = []
+    for on in (False, True):
+        with tpu_envs.SGLANG_TPU_DSV41_DECODE_VMEM_SEAM.override(on):
+            fn = jax.jit(lambda *a: oproj.fused_any_tokens(*a))
+            outs.append(np.asarray(fn(x, wa, sa, wb, sb)))
+    assert np.isfinite(outs[0].astype(np.float32)).all()
+    np.testing.assert_array_equal(outs[0].view(np.uint8), outs[1].view(np.uint8))
+
+
 def test_hook_specs_only_with_env(monkeypatch):
     from sglang.srt.plugins.hook_registry import HookType
     from sglang_tpu.models.deepseek_v41 import hooks as dsv41_hooks
@@ -657,11 +775,3 @@ def test_backend_reads_the_shared_attribute_name():
 
     src = inspect.getsource(attention_backend.DSV41TPUAttnBackend._attention)
     assert "DEFER_ROW_MASK_ATTR" in src
-
-
-if __name__ == "__main__":
-    import sys
-
-    import pytest
-
-    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

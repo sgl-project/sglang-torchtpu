@@ -72,6 +72,7 @@ from sglang_tpu.models.deepseek_v41.metadata_pack import (
     restore_views,
 )
 from sglang_tpu.models.deepseek_v41.ops.qb_rope import (
+    register_qb_rope_head_op,
     register_qb_rope_op,
     supports_qb_rope,
 )
@@ -223,6 +224,9 @@ class DSV41TPUForwardMetadata:
     # (ratio, index source layer) -> indexer_ops.prepare_candidates result,
     # gathered once and read by every candidate consumer of that source.
     prepared_candidates: Dict[tuple, tuple] = field(default_factory=dict)
+    # SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS: the attention ops' [T, 2, 128]
+    # inverse-RoPE rotation per RoPE table, built once per forward.
+    inverse_rope: Dict[int, torch.Tensor] = field(default_factory=dict)
     # Gather group's first layer -> its gathered main KV (csa2_ops.attention with
     # keep_gathered), read by the group's later layers and dropped at its last.
     gathered_main: Dict[int, tuple] = field(default_factory=dict)
@@ -1929,6 +1933,10 @@ class DSV41TPUAttnBackend(AttentionBackend):
             and get_pallas_tpu_device_kind() == "TPU7x"
             else None
         )
+        # The per-rank op with the resident head (SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD).
+        self.qb_rope_head_op = (
+            register_qb_rope_head_op() if self.qb_rope_op is not None else None
+        )
         # CSA2's fast main-record path reads exactly this many selected ids.
         self.selection_width = self.csa2_ops.MAX_SELECTED
         if self.index_topk > self.selection_width:
@@ -2061,6 +2069,11 @@ class DSV41TPUAttnBackend(AttentionBackend):
                 yield
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        from sglang_tpu.models.deepseek_v41.output_projection import dp_rows_uniform
+
+        # Chip-pair ops (SGLANG_TPU_DSV41_QB_ROPE_CHIP_SPLIT) run only when every
+        # rank has this forward's row count, decided from rank-global info.
+        self.dp_rows_uniform = dp_rows_uniform(forward_batch)
         self.tail_source_kv_layer_id = None
         self.final_hc_state = None
         slot_tables, self._slot_tables = self._slot_tables, None
@@ -2343,13 +2356,36 @@ class DSV41TPUAttnBackend(AttentionBackend):
             and q_lora.device.type == "tpu"
             and supports_qb_rope(layer, q_lora, positions, table)
         ):
-            q = self.qb_rope_op(
+            from sglang_tpu.models.deepseek_v41 import qb_rope_head, qb_rope_pair
+
+            positions32 = positions.to(torch.int32)
+            q = qb_rope_pair.maybe_project(
+                layer,
                 q_lora,
                 layer.wq_b.weight,
                 layer.wq_b.weight_scale,
-                positions.to(torch.int32),
+                positions32,
                 table,
+                getattr(self, "dp_rows_uniform", False),
             )
+            head = getattr(layer, qb_rope_head.HEAD_ATTR, None)
+            if q is None and head is not None and self.qb_rope_head_op is not None:
+                q = self.qb_rope_head_op(
+                    q_lora,
+                    layer.wq_b.weight,
+                    layer.wq_b.weight_scale,
+                    positions32,
+                    table,
+                    head,
+                )
+            if q is None:
+                q = self.qb_rope_op(
+                    q_lora,
+                    layer.wq_b.weight,
+                    layer.wq_b.weight_scale,
+                    positions32,
+                    table,
+                )
         else:
             q, _ = layer.wq_b(q_lora)
             q = apply_rope(
@@ -2659,6 +2695,25 @@ class DSV41TPUAttnBackend(AttentionBackend):
     def forward_decode(self, q, k, v, layer, forward_batch, save_kv_cache=True, **kw):
         return self._attention(q=q, k=k, layer=layer, forward_batch=forward_batch, **kw)
 
+    def _attention_cos_sin(
+        self, table: torch.Tensor, metadata: DSV41TPUForwardMetadata
+    ) -> torch.Tensor:
+        """The attention ops' ``cos_sin``: the RoPE table, or with
+        SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS its inverse rotation at this
+        forward's positions, gathered once per table instead of in every op
+        Same values: the ops build exactly this from the
+        table."""
+        from sglang_tpu.envs import envs as tpu_envs
+
+        if not tpu_envs.SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS.get():
+            return table
+        key = id(table)
+        rows = metadata.inverse_rope.get(key)
+        if rows is None:
+            rows = self.csa2_ops.inverse_rope(table, metadata.positions)
+            metadata.inverse_rope[key] = rows
+        return rows
+
     def _swa_metadata(self, metadata: DSV41TPUForwardMetadata) -> None:
         if metadata.swa_meta is not None:
             return
@@ -2744,7 +2799,9 @@ class DSV41TPUAttnBackend(AttentionBackend):
             sink = torch.zeros(q.shape[1], dtype=torch.float32, device=q.device)
         else:
             sink = attn_sink[: q.shape[1]].float().contiguous()
-        cos_sin = rope_table(self.rope_owners[layer_id].freqs_cis)
+        cos_sin = self._attention_cos_sin(
+            rope_table(self.rope_owners[layer_id].freqs_cis), metadata
+        )
         if compress_ratio:
             out = self._attend_main(
                 q=q.contiguous(),

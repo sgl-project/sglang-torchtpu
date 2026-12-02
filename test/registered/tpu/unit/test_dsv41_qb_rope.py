@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import functools
 import importlib.util
 import os
 from types import SimpleNamespace
@@ -129,19 +130,41 @@ def test_small_rows_engagement_line(caplog):
     importlib.util.find_spec("torch_tpu") is None, reason="requires TorchTPU"
 )
 @pytest.mark.parametrize(
-    ("tokens", "packed", "seed"),
+    ("tokens", "packed", "seed", "any_rows"),
     [
-        (6, False, 137),
-        (6, True, 137),
-        (12, False, 137),
-        (12, True, 137),
-        (6, False, 7),
-        (12, True, 7),
-        (24, False, 137),
-        (96, True, 137),
+        (6, False, 137, False),
+        (6, True, 137, False),
+        (12, False, 137, False),
+        (12, True, 137, False),
+        (6, False, 7, False),
+        (12, True, 7, False),
+        (24, False, 137, False),
+        (96, True, 137, False),
+        # SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS: exact rows for ragged counts, incl.
+        # a partial tile alone (6), whole + partial (12, 13), and over a block (45).
+        (6, False, 137, True),
+        (12, True, 137, True),
+        (13, False, 7, True),
+        (45, True, 7, True),
+        (24, False, 137, True),
+        # Block boundaries (token_block 32 below 64 rows): tails of 1 / 7 / 8 / 9 /
+        # 31 rows after zero or one whole block.
+        (1, False, 7, True),
+        (7, True, 7, True),
+        (9, False, 7, True),
+        (31, True, 7, True),
+        (33, False, 7, True),
+        (39, True, 7, True),
     ],
 )
-def test_qb_rope_matches_channelwise_linear_and_rope(tokens, packed, seed):
+def test_qb_rope_matches_channelwise_linear_and_rope(tokens, packed, seed, any_rows):
+    from sglang_tpu.envs import envs as tpu_envs
+
+    with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS.override(any_rows):
+        _check_qb_rope(tokens, packed, seed)
+
+
+def _check_qb_rope(tokens, packed, seed):
     import torch_tpu  # noqa: F401 - registers the TPU device
 
     from sglang_tpu.dsv4.dsv4_attention_backend import (
@@ -185,9 +208,111 @@ def test_qb_rope_matches_channelwise_linear_and_rope(tokens, packed, seed):
     torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
 
 
-if __name__ == "__main__":
-    import sys
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch_tpu") is None, reason="requires TorchTPU"
+)
+@pytest.mark.parametrize(
+    ("tokens", "any_rows"),
+    [
+        (6, False),
+        (6, True),
+        (12, True),
+        (16, False),
+        (32, False),
+        (48, False),
+        (64, False),
+        (96, False),
+    ],
+)
+def test_resident_head_is_bitwise(tokens, any_rows):
+    """SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD: the head copy gives the streamed
+    result bit for bit; a wrong copy (the next 4 pairs) changes it only where the
+    head is read (<= 64 rows), so the head path is really taken."""
+    import torch_tpu  # noqa: F401 - registers the TPU device
 
-    import pytest
+    from sglang_tpu.models.deepseek_v41.ops.qb_rope import _register_qb_rope_op
+    from sglang_tpu.pallas_export import get_pallas_tpu_device_kind
 
-    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))
+    if get_pallas_tpu_device_kind() != "TPU7x":
+        pytest.skip("requires TPU7x")
+    generator = torch.Generator().manual_seed(11)
+    x = torch.randn(tokens, 1280, generator=generator).bfloat16()
+    weight = (torch.randn(1280, 32768, generator=generator) * 28).to(
+        torch.float8_e4m3fn
+    )
+    scale = torch.rand(32768, 1, generator=generator) * 0.03
+    angles = torch.randn(4096, 32, generator=generator)
+    table = torch.cat((angles.cos(), angles.sin()), dim=-1)
+    positions = torch.randint(4096, (tokens,), generator=generator, dtype=torch.int32)
+    head = weight[:, :4096].contiguous()
+    wrong = weight[:, 4096:8192].contiguous()
+    x, weight, scale, positions, table, head, wrong = (
+        t.to("tpu") for t in (x, weight, scale, positions, table, head, wrong)
+    )
+    args = (x, weight, scale, positions, table)
+    compile_ = functools.partial(
+        torch.compile, backend="tpu", fullgraph=True, dynamic=False
+    )
+    streamed = compile_(_register_qb_rope_op(any_rows))(*args).cpu()
+    with_head = compile_(_register_qb_rope_op(any_rows, head=True))
+    bits = lambda t: t.view(torch.int16)  # noqa: E731
+    assert torch.equal(bits(with_head(*args, head).cpu()), bits(streamed))
+    negative = bits(with_head(*args, wrong).cpu())
+    assert torch.equal(negative, bits(streamed)) == (tokens > 64)
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("jax") is None
+    or importlib.util.find_spec("torch_tpu") is None,
+    reason="requires TorchTPU",
+)
+@pytest.mark.parametrize(("tokens", "half"), [(32, 0), (32, 1), (16, 1)])
+def test_resident_head_pair_half_is_bitwise(tokens, half):
+    """Chip-pair half (32 heads at head_offset 0 / 32) with this half's head copy
+    equals the streamed half bit for bit; the other half's copy does not. 16 rows
+    also takes the in-VMEM row pad."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    from sglang_tpu.dsv4.rope import cos_sin_rows
+    from sglang_tpu.models.deepseek_v41.kernels import qb_rope
+    from sglang_tpu.pallas_export import get_pallas_tpu_device_kind
+
+    if get_pallas_tpu_device_kind() != "TPU7x" or jax.default_backend() != "tpu":
+        pytest.skip("requires a TPU7x JAX backend")
+    rng = np.random.default_rng(5)
+    x = jnp.asarray(rng.standard_normal((tokens, 1280)), jnp.bfloat16)
+    w = jnp.asarray(rng.uniform(-400, 400, (1280, 32768)), jnp.float8_e4m3fn)
+    s = jnp.asarray(rng.uniform(1e-4, 1e-2, (32768,)), jnp.float32)
+    ang = rng.uniform(0, 6.28, (4096, 32))
+    table = jnp.asarray(np.concatenate([np.cos(ang), np.sin(ang)], 1), jnp.float32)
+    pos = jnp.asarray(rng.integers(0, 4096, (tokens,)), jnp.int32)
+    start = half * 32 * 512
+
+    @jax.jit
+    def run(head):
+        return qb_rope.fused_qb_rope(
+            x,
+            w,
+            s,
+            cos_sin_rows(table, pos),
+            exact_rows=True,
+            heads=32,
+            head_offset=jnp.int32(half * 32),
+            head=head,
+        )
+
+    streamed = qb_rope.fused_qb_rope(
+        x,
+        w,
+        s,
+        cos_sin_rows(table, pos),
+        exact_rows=True,
+        heads=32,
+        head_offset=jnp.int32(half * 32),
+    )
+    bits = lambda a: np.asarray(jax.lax.bitcast_convert_type(a, jnp.uint16))  # noqa: E731
+    assert (bits(run(w[:, start : start + 4096])) == bits(streamed)).all()
+    other = (1 - half) * 32 * 512
+    assert not (bits(run(w[:, other : other + 4096])) == bits(streamed)).all()

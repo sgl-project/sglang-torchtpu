@@ -95,6 +95,101 @@ def make_head(mesh, world: int, vocab: int):
     return head
 
 
+_FP8_MAX = 448.0
+
+
+def _quantize_rows_fp8(x):
+    """Per-row FP8 e4m3 with an FP32 scale: x ~= values * scale[:, None]."""
+    import jax.numpy as jnp
+
+    values = x.astype(jnp.float32)
+    scale = jnp.maximum(jnp.max(jnp.abs(values), axis=-1) / _FP8_MAX, 1e-12)
+    return (values / scale[:, None]).astype(jnp.float8_e4m3fn), scale
+
+
+def make_head_fp8(mesh, world: int, vocab: int):
+    """``make_head`` over an FP8 e4m3 vocab slice with one FP32 scale per vocab
+    row (quantized at load): each rank quantizes its own head rows to FP8 with a
+    per-row scale before the exchange, scores FP8 x FP8 into FP32 and applies
+    both scales (SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8).
+    (rows [W*T, D] bf16, weight [V, D] fp8, scale [V] f32) -> [W*T, V] bf16."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import PartitionSpec as P
+
+    assert vocab % world == 0, f"vocab {vocab} is not divisible by {world} ranks"
+    shard = vocab // world
+
+    def local(x, w, w_scale):
+        rows, width = x.shape
+        x8, x_scale = _quantize_rows_fp8(x)
+        copies = jnp.broadcast_to(x8[None], (world, rows, width))
+        every = jax.lax.all_to_all(
+            copies.reshape(world * rows, width), _AXIS, 0, 0, tiled=True
+        )
+        scales = jnp.broadcast_to(x_scale[None], (world, rows)).reshape(-1)
+        every_scale = jax.lax.all_to_all(scales, _AXIS, 0, 0, tiled=True)
+        part = jax.lax.dot_general(
+            every,
+            w,
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        part = (part * every_scale[:, None] * w_scale[None, :]).astype(jnp.bfloat16)
+        mine = jax.lax.all_to_all(
+            part.reshape(world, rows, shard), _AXIS, 0, 0, tiled=True
+        )
+        return jnp.transpose(mine, (1, 0, 2)).reshape(rows, vocab)
+
+    def head(x, w, w_scale):
+        return jax.shard_map(
+            local,
+            mesh=mesh,
+            in_specs=(P(_AXIS, None), P(_AXIS, None), P(_AXIS)),
+            out_specs=P(_AXIS, None),
+            check_vma=False,
+        )(x, w, w_scale)
+
+    return head
+
+
+@functools.cache
+def _build_head_op_fp8(world: int, vocab: int, width: int) -> Callable:
+    """The torch op of ``make_head_fp8``; built at load time like ``_build_head_op``."""
+    import jax
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal.pallas import get_pallas_mesh
+
+    from sglang_tpu.pallas_jax_op import cpu_export_jax_op
+
+    mesh = get_pallas_mesh((_AXIS,), (world,))
+    head = make_head_fp8(mesh, world, vocab)
+
+    def _wrapped(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
+        return head(x, w, w_scale)
+
+    return cpu_export_jax_op(
+        f"sglang_tpu_pallas::dsv41_vocab_parallel_head_fp8_w{world}_v{vocab}_d{width}",
+        _wrapped,
+        mesh=mesh,
+        input_partition_specs=(P(_AXIS, None), P(_AXIS, None), P(_AXIS)),
+        output_partition_specs=(P(_AXIS, None),),
+    )
+
+
+@functools.cache
+def _log_fp8_rows(rows: int) -> None:
+    logger.info("[dsv41] site=vocab_parallel_fp8 rows=%d used=True", rows)
+
+
+def quantize_slice_fp8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """[S, D] BF16 slice -> (FP8 e4m3 [S, D], FP32 per-row scale [S]), computed
+    in FP32 on the slice's device once at load."""
+    values = weight.float()
+    scale = (values.abs().amax(dim=-1) / _FP8_MAX).clamp_min(1e-12)
+    return (values / scale[:, None]).to(torch.float8_e4m3fn), scale
+
+
 @functools.cache
 def _build_head_op(world: int, vocab: int, width: int) -> Callable:
     """The torch op of ``make_head``; builds the mesh, so call it at load time on
@@ -184,6 +279,28 @@ def shard_lm_head(model) -> bool:
     lm_head.weight = torch.nn.Parameter(piece, requires_grad=False)
     lm_head.head_op = op
     lm_head.full_vocab = vocab
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8.get():
+        # The BF16 slice stays: the DSpark Markov head reads it (markov_shard).
+        w8, scale = quantize_slice_fp8(piece)
+        lm_head.register_buffer("weight_fp8", w8, persistent=False)
+        lm_head.register_buffer("weight_fp8_scale", scale, persistent=False)
+        lm_head.head_op_fp8 = _build_head_op_fp8(world, vocab, width)
+        # An in-place update of the BF16 slice would not reach the FP8 copy:
+        # the weight updater refuses up front (every rank alike).
+        lm_head._derived_weight_cache_error = (
+            "Online weight updates are not supported with "
+            "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8: the LM head's FP8 copy would "
+            "keep the old weights. Restart without it to update weights."
+        )
+        logger.info(
+            "DeepSeek-V4.1 LM head vocab-parallel FP8: rank %d slice [%d, %d] fp8 "
+            "with per-row scales",
+            rank,
+            shard,
+            width,
+        )
     logger.info(
         "DeepSeek-V4.1 LM head vocab-parallel: rank %d holds vocab rows [%d, %d) of %d",
         rank,
@@ -198,4 +315,10 @@ def vocab_parallel_logits(
     lm_head: VocabParallelLMHead, hidden: torch.Tensor
 ) -> torch.Tensor:
     """[T, D] rows of this rank -> [T, V] BF16 logits over the whole vocab."""
+    op_fp8 = getattr(lm_head, "head_op_fp8", None)
+    if op_fp8 is not None:
+        _log_fp8_rows(int(hidden.shape[0]))
+        return op_fp8(
+            hidden.to(torch.bfloat16), lm_head.weight_fp8, lm_head.weight_fp8_scale
+        )
     return lm_head.head_op(hidden.to(torch.bfloat16), lm_head.weight)

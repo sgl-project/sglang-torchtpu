@@ -16,7 +16,9 @@ import msgspec
 # (kernels/host_split_gemv.py), 5 one-shot all-gather and 7 two-shot all-reduce (the defaults
 # of kernels/oneshot_all_gather.py and kernels/twoshot_all_reduce.py), 6 Muse megakernel,
 # 3 one-shot all-to-all (kernels/oneshot_all_to_all.py), 9 the megakernel draft's all-reduce
-# (k3_megakernel/server/draft.py).
+# (k3_megakernel/server/draft.py), 13 the DSV4.1 output-projection chip-pair split
+# (kernels/dsv41_output_projection_pair.py), 14 the chip-pair exchange kernels
+# (kernels/chip_pair.py).
 K3MK_COLLECTIVE_ID = 4
 
 

@@ -61,6 +61,14 @@ def _quantize_rows(x):
 # The resident FP8 qr encoding has (32, 128) tiles: every dynamic row offset
 # stored into it (token tiles, quantization fragments) must be a multiple of 32.
 _ROW_ALIGN = 32
+_BF16_ROW_TILE = 16  # rows of one BF16 (16, 128) tile
+# Headroom over the ``vmem_bytes`` estimate when a resident-head call asks only
+# for what it needs.
+_VMEM_MARGIN = 8 * 1024 * 1024
+# Head pairs a resident head holds.
+QB_RESIDENT_HEAD_PAIRS = 4
+# Largest one-tile call that takes the resident head.
+RESIDENT_WEIGHT_MAX_TOKENS = 64
 
 
 def _qb_rope_kernel(
@@ -77,7 +85,16 @@ def _qb_rope_kernel(
     token_offset,
     aliased,
     last_rows,
+    real_rows=None,
+    resident_head=False,
+    head_offset=0,
 ):
+    """``head_offset``: the first output head's column block in ``weight_hbm`` and
+    ``scale_ref`` (the chip-pair split's half; 0 = all heads). ``resident_head``:
+    a VMEM input holds window 0's first head pairs (from ``head_offset``)."""
+    head_ref = None
+    if resident_head:
+        head_ref, *refs = refs
     if aliased:
         refs = refs[1:]  # the aliased input is read and written as the output
     (
@@ -91,6 +108,7 @@ def _qb_rope_kernel(
         sems,
         weight_ref,
         weight_sems,
+        *row_pads,
     ) = refs
     window, tile = pl.program_id(0), pl.program_id(1)
     windows, tiles = pl.num_programs(0), pl.num_programs(1)
@@ -105,7 +123,9 @@ def _qb_rope_kernel(
     def weight_copy(w, pair):
         """Head pair ``pair`` of window ``w`` into half ``w % 2`` of the buffer."""
         columns = pl.ds(
-            pl.multiple_of((w * pairs + pair) * 2 * head_dim, 2 * head_dim),
+            pl.multiple_of(
+                (head_offset + (w * pairs + pair) * 2) * head_dim, 2 * head_dim
+            ),
             2 * head_dim,
         )
         return pltpu.make_async_copy(
@@ -116,42 +136,63 @@ def _qb_rope_kernel(
 
     # Weights stream per head pair on their own DMA priority, so row loads and
     # output copies (priority 0) never queue behind them. Window 0 is issued
-    # up front; window w+1 is issued pair by pair during window w's first tile.
+    # up front (past the pairs the resident head holds); window w+1 is issued
+    # pair by pair during window w's first tile.
+    head_pairs = 0 if head_ref is None else head_ref.shape[1] // (2 * head_dim)
+
     @pl.when(step == 0)
     def prologue():
         def issue(pair, _):
             weight_copy(0, pair).start(priority=1)
 
-        jax.lax.fori_loop(0, pairs, issue, None)
+        jax.lax.fori_loop(head_pairs, pairs, issue, None)
 
     @pl.when(window == 0)
     def prepare_rows():
+        qr_rows, rope_rows = qr_ref, rope_rows_ref
+        if real_rows is not None:
+            # Zero the tile's rows past the real tokens, as the wrapper's pad would.
+            qr_rows, rope_rows = row_pads
+            for pad_ref, src_ref in ((qr_rows, qr_ref), (rope_rows, rope_rows_ref)):
+                pad_ref[:real_rows, :] = src_ref[...]
+                pad_ref[real_rows:, :] = jnp.zeros(
+                    (tb - real_rows, pad_ref.shape[1]), pad_ref.dtype
+                )
+
         def quantize_fragment(fragment, _):
             start = pl.multiple_of(fragment * quant_fragment, quant_fragment)
             rows = pl.ds(start, quant_fragment)
             cached = pl.ds(token_start + start, quant_fragment)
-            encoded, scale = _quantize_rows(qr_ref[rows, :])
+            encoded, scale = _quantize_rows(qr_rows[rows, :])
             encoded_ref[cached, :] = encoded
             row_scale_ref[cached, :] = scale
 
         jax.lax.fori_loop(0, tb // quant_fragment, quantize_fragment, None)
         cos_lanes, sin_lanes = _cos_sin_lanes(
-            rope_rows_ref[...], rotary_dim=64, inverse=False
+            rope_rows[...], rotary_dim=64, inverse=False
         )
         coeff_ref[0, pl.ds(token_start, tb), :] = cos_lanes
         coeff_ref[1, pl.ds(token_start, tb), :] = sin_lanes * jnp.where(
             jnp.arange(_LANE) % 2 == 0, -1.0, 1.0
         )
 
-    def copy(g, size=tb):
-        """Output DMA of global pair g's first ``size`` rows (dst matters for start)."""
+    def copy(g, size=tb, row0=0):
+        """Output DMA of rows [row0, row0 + size) of global pair g (dst matters for start)."""
         t, q = g // pairs, g % pairs
-        start = pl.multiple_of(token_offset + (t % tiles) * tb, _ROW_ALIGN)
+        start = pl.multiple_of(token_offset + (t % tiles) * tb, _ROW_ALIGN) + row0
         return pltpu.make_async_copy(
-            obuf_ref.at[g % slots, pl.ds(0, size)],
+            obuf_ref.at[g % slots, pl.ds(row0, size)],
             out_words.at[pl.ds(start, size), (t // tiles) * pairs + q, :],
             sems.at[g % slots],
         )
+
+    # A ragged last tile copies its whole 8-row tiles, then the remainder from a
+    # tile boundary: a single DMA of more than 8 rows that is not a multiple of 8
+    # does not compile (Mosaic), one of fewer than 8 from a tile start does.
+    whole = last_rows // 8 * 8
+    last_parts = [(0, last_rows)]
+    if last_rows % 8 and whole:
+        last_parts = [(0, whole), (whole, last_rows - whole)]
 
     def dma(g, action):
         """Start or wait pair g's output DMA (a ragged last tile copies fewer rows)."""
@@ -162,7 +203,8 @@ def _qb_rope_kernel(
 
         @pl.when(last)
         def _():
-            getattr(copy(g, last_rows), action)()
+            for row0, size in last_parts:
+                getattr(copy(g, size, row0), action)()
 
         @pl.when(jnp.logical_not(last))
         def _():
@@ -186,15 +228,35 @@ def _qb_rope_kernel(
             def _():
                 weight_copy(window + 1, pair).start(priority=1)
 
-            weight_copy(window, pair).wait()
+            if head_ref is None:
+                weight_copy(window, pair).wait()
+            else:
+                streamed = jnp.logical_or(window > 0, pair >= head_pairs)
+                pl.when(streamed)(weight_copy(window, pair).wait)
 
         tokens = pl.ds(token_start, tb)
-        weights = weight_ref.at[window % 2, pair]
-        for half in range(2):
-            products[parity][half] = jnp.dot(
-                encoded_ref[tokens, :],
-                weights[:, pl.ds(half * head_dim, head_dim)],
-                preferred_element_type=jnp.float32,
+
+        def project(weights):
+            for half in range(2):
+                products[parity][half] = jnp.dot(
+                    encoded_ref[tokens, :],
+                    weights[:, pl.ds(half * head_dim, head_dim)],
+                    preferred_element_type=jnp.float32,
+                )
+
+        if head_ref is None:
+            project(weight_ref.at[window % 2, pair])
+        else:
+            resident = jnp.logical_and(window == 0, pair < head_pairs)
+            columns = pl.ds(
+                pl.multiple_of(
+                    jnp.minimum(pair, head_pairs - 1) * 2 * head_dim, 2 * head_dim
+                ),
+                2 * head_dim,
+            )
+            pl.when(resident)(lambda: project(head_ref.at[:, columns]))
+            pl.when(jnp.logical_not(resident))(
+                lambda: project(weight_ref.at[window % 2, pair])
             )
 
     def post(g, parity):
@@ -212,7 +274,8 @@ def _qb_rope_kernel(
             halves = []
             for half in range(2):
                 columns = pl.ds(
-                    pl.multiple_of((head0 + half) * head_dim, head_dim), head_dim
+                    pl.multiple_of((head_offset + head0 + half) * head_dim, head_dim),
+                    head_dim,
                 )
                 projected = source[half, local, :] * row_scale_ref[tokens, :]
                 projected = (projected * scale_ref[columns][None, :]).astype(
@@ -270,8 +333,17 @@ def _qb_rope_kernel(
             dma(last - back, "wait")
 
 
-def vmem_bytes(config: QBRopeConfig, segment, rank, heads, head_dim=512):
-    """Upper estimate of one segment call's VMEM (lane/sublane padding included)."""
+def vmem_bytes(
+    config: QBRopeConfig,
+    segment,
+    rank,
+    heads,
+    head_dim=512,
+    width=None,
+    row_pads=False,
+):
+    """Upper estimate of one segment call's VMEM (lane/sublane padding included);
+    ``row_pads``: the call zero-pads its rows in VMEM scratch."""
     tb, hb = config.token_block, config.head_block
     resident = segment * (rank + 4 * _LANE + 2 * 4 * _LANE)  # FP8 qr, row scale, coeff
     weights = 2 * rank * hb * head_dim  # FP8 window, double-buffered
@@ -279,8 +351,11 @@ def vmem_bytes(config: QBRopeConfig, segment, rank, heads, head_dim=512):
     products = 2 * 2 * tb * head_dim * 4
     out_slots = config.output_slots * tb * head_dim * 4
     rope_rows = 2 * tb * _LANE * 4  # double-buffered input tile
-    scales = heads * head_dim * 4
-    return resident + weights + qr_tiles + products + out_slots + rope_rows + scales
+    scales = (width or heads * head_dim) * 4
+    pads = tb * (rank * 2 + _LANE * 4) if row_pads else 0
+    return (
+        resident + weights + qr_tiles + products + out_slots + rope_rows + scales + pads
+    )
 
 
 def _largest_divisor(n, cap, multiple):
@@ -333,7 +408,7 @@ def check_config(config: QBRopeConfig, segment: int, heads: int) -> None:
         raise ValueError("Invalid QBRopeConfig: " + "; ".join(problems))
 
 
-def _segment_tokens(config, tokens, rank, heads, head_dim):
+def _segment_tokens(config, tokens, rank, heads, head_dim, width=None):
     if config.segment_tokens is not None:
         if tokens % config.segment_tokens or config.segment_tokens % config.token_block:
             raise ValueError(
@@ -341,7 +416,10 @@ def _segment_tokens(config, tokens, rank, heads, head_dim):
             )
         return config.segment_tokens
     segment = tokens
-    while vmem_bytes(config, segment, rank, heads, head_dim) > config.vmem_limit_bytes:
+    while (
+        vmem_bytes(config, segment, rank, heads, head_dim, width)
+        > config.vmem_limit_bytes
+    ):
         smaller = _largest_divisor(
             tokens, segment - config.token_block, config.token_block
         )
@@ -363,9 +441,15 @@ def _segment_call(
     segment,
     head_dim,
     out_tokens,
+    heads=None,
+    head_offset=None,
+    real_rows=None,
+    head=None,
 ):
+    """``real_rows``: ``qr`` / ``rope_rows`` hold that many rows of one tile, zero-padded
+    to it in VMEM. ``head``: window 0's first weight columns, read from VMEM."""
     tokens, rank = qr.shape
-    heads = weight.shape[1] // head_dim
+    heads = heads or weight.shape[1] // head_dim
     tb, hb = config.token_block, config.head_block
     tiles, first_tile = segment // tb, offset // tb
     last_tile = first_tile + tiles - 1
@@ -377,21 +461,54 @@ def _segment_call(
         return (jnp.where(h == 0, first_tile + t, last_tile), 0)
 
     once = pl.Buffered(buffer_count=1)
+    row_block = tb if real_rows is None else real_rows
     in_specs = [
-        pl.BlockSpec((tb, rank), rows),
+        pl.BlockSpec((row_block, rank), rows),
         pl.BlockSpec(memory_space=pltpu.HBM),  # streamed per head pair
         # The previous step's last pair may belong to the previous window.
         pl.BlockSpec(weight_scale.shape, lambda h, t, *_: (0,), once),
-        pl.BlockSpec((tb, rotary_dim), rows),
+        pl.BlockSpec((row_block, rotary_dim), rows),
     ]
+    row_pads = (
+        ()
+        if real_rows is None
+        else (
+            pltpu.VMEM((tb, rank), qr.dtype),
+            pltpu.VMEM((tb, rotary_dim), rope_rows.dtype),
+        )
+    )
     operands = [qr, weight, weight_scale, rope_rows]
+    vmem_limit = config.vmem_limit_bytes
+    out_shape = jax.ShapeDtypeStruct((out_tokens, heads, head_dim), jnp.bfloat16)
+    if head is not None:
+        in_specs.append(pl.BlockSpec(head.shape, lambda h, t, *_: (0, 0), once))
+        operands.append(head)
+        # XLA stages the head into VMEM ahead of the call only if it fits beside
+        # the call's scoped VMEM, so ask for what the call needs.
+        vmem_limit = min(
+            vmem_limit - head.size * head.dtype.itemsize,
+            vmem_bytes(
+                config,
+                segment,
+                rank,
+                heads,
+                head_dim,
+                weight.shape[1],
+                real_rows is not None,
+            )
+            + _VMEM_MARGIN,
+        )
+        # The output DMAs address a u32 head-pair view of an HBM buffer; with the
+        # smaller scoped VMEM, XLA could otherwise place the output in VMEM.
+        out_shape = pltpu.HBM((out_tokens, heads, head_dim), jnp.bfloat16)
     aliases = {}
+    prefetch = 0 if head_offset is None else 1
     if out is not None:
         in_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))
         operands.append(out)
-        aliases = {len(operands) - 1: 0}
+        aliases = {len(operands) - 1 + prefetch: 0}
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=0,
+        num_scalar_prefetch=prefetch,
         grid=(heads // hb, tiles),
         in_specs=in_specs,
         out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
@@ -405,6 +522,7 @@ def _segment_call(
             pltpu.SemaphoreType.DMA((config.output_slots,)),
             pltpu.VMEM((2, hb // 2, rank, 2 * head_dim), weight.dtype),
             pltpu.SemaphoreType.DMA((2, hb // 2)),
+            *row_pads,
         ),
     )
     last_rows = min(tb, out_tokens - (offset + segment - tb))
@@ -418,15 +536,24 @@ def _segment_call(
         token_offset=offset,
         aliased=out is not None,
         last_rows=last_rows,
+        real_rows=real_rows,
+        resident_head=head is not None,
     )
+    if head_offset is not None:
+        inner = kernel
+
+        def kernel(offset_ref, *refs):
+            inner(*refs, head_offset=offset_ref[0])
+
+        operands = [jnp.asarray(head_offset, jnp.int32).reshape(1)] + operands
     return pl.pallas_call(
         kernel,
         grid_spec=grid_spec,
-        out_shape=jax.ShapeDtypeStruct((out_tokens, heads, head_dim), jnp.bfloat16),
+        out_shape=out_shape,
         input_output_aliases=aliases,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary", "arbitrary"),
-            vmem_limit_bytes=config.vmem_limit_bytes,
+            vmem_limit_bytes=vmem_limit,
         ),
         name=f"qb_rope_t{tb}_h{hb}_s{config.output_slots}",
     )(*operands)
@@ -441,6 +568,10 @@ def fused_qb_rope(
     head_dim: int = 512,
     config: QBRopeConfig | None = None,
     exact_rows: bool = False,
+    any_rows: bool = False,
+    heads: int | None = None,
+    head_offset: jax.Array | None = None,
+    head: jax.Array | None = None,
 ) -> jax.Array:
     """Return BF16 Q[tokens, heads, head_dim] for normalized BF16 ``qr``.
 
@@ -449,7 +580,22 @@ def fused_qb_rope(
     ``[tokens, rotary_dim]`` FP32 rows of the model's
     packed cos/sin cache. Token counts that are not a multiple of 32 are
     zero-padded internally; ``exact_rows`` writes only the real rows instead of
-    slicing a padded result (same values, one copy fewer).
+    slicing a padded result (same values, one copy fewer). Without ``any_rows``
+    that needs a multiple of 8 tokens; with it, a ragged last tile copies its
+    whole 8-row tiles and then the remainder, so every token count is exact.
+
+    ``heads`` / ``head_offset`` (chip-pair split): project only ``heads`` (even)
+    heads starting at the traced head index ``head_offset`` (even: the weight
+    stream moves head pairs) of the full ``weight``
+    and ``weight_scale``, with no copy of either; each output column is the same
+    full-K dot, scale and RoPE as in the whole projection.
+
+    ``head`` (SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD) is a copy of the projected
+    heads' first ``head_columns(...)`` weight columns (from ``head_offset``). A
+    one-tile call of at most ``RESIDENT_WEIGHT_MAX_TOKENS`` rows reads them as a
+    VMEM input, which XLA can stage while earlier ops run, instead of starting
+    with their weight DMAs; such a call also zero-pads 16-row-aligned rows in VMEM
+    instead of an XLA pad. Other calls ignore ``head``. Same values either way.
     """
     _check_projection_shapes(qr, weight, weight_scale)
     if head_dim <= 0 or weight.shape[1] % head_dim or head_dim % _LANE:
@@ -457,18 +603,43 @@ def fused_qb_rope(
     tokens, rank = qr.shape
     if rope_rows.shape != (tokens, 64) or rope_rows.dtype != jnp.float32:
         raise ValueError("Expected one FP32 row of 64 rotary coefficients per token")
-    heads = weight.shape[1] // head_dim
+    width = weight.shape[1]
+    if heads is not None and not (0 < heads <= width // head_dim and heads % 2 == 0):
+        raise ValueError("heads must be an even count within the weight's heads")
+    heads = heads or width // head_dim
+    if (head_offset is None) != (heads == width // head_dim):
+        raise ValueError("a head subset needs head_offset, and head_offset a subset")
     padded = -(-tokens // _ROW_ALIGN) * _ROW_ALIGN
-    if padded != tokens:
-        qr = jnp.pad(qr, ((0, padded - tokens), (0, 0)))
-        rope_rows = jnp.pad(rope_rows, ((0, padded - tokens), (0, 0)))
     if config is None:
-        config = select_config(padded, rank, weight.shape[1], heads)
-    segment = _segment_tokens(config, padded, rank, heads, head_dim)
+        config = select_config(padded, rank, heads * head_dim, heads)
+    segment = _segment_tokens(config, padded, rank, heads, head_dim, width)
     check_config(config, segment, heads)
+    one_tile = config.token_block == segment == padded
+    resident = head is not None
+    if head is not None:
+        _check_head(head, weight, heads * head_dim, head_dim)
+        resident = (
+            one_tile
+            and padded <= RESIDENT_WEIGHT_MAX_TOKENS
+            and config.head_block * head_dim >= head.shape[1]
+        )
+        _log_resident_head(tokens, heads, resident)
+        if not resident:
+            head = None
+    # A resident-head call pads its one tile's rows in VMEM (BF16 tiles: 16 rows).
+    real_rows = None
+    if padded != tokens:
+        if head is not None and tokens % _BF16_ROW_TILE == 0:
+            real_rows = tokens
+        else:
+            qr = jnp.pad(qr, ((0, padded - tokens), (0, 0)))
+            rope_rows = jnp.pad(rope_rows, ((0, padded - tokens), (0, 0)))
     weight_scale = weight_scale.reshape(-1)
-    # Output DMAs move whole (8, 128) tiles of rows.
-    out_tokens = tokens if exact_rows and tokens % 8 == 0 else padded
+    # Output DMAs move whole (8, 128) tiles of rows, unless any_rows
+    # (SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS) lets the last DMA copy a partial tile.
+    out_tokens = tokens if exact_rows and (tokens % 8 == 0 or any_rows) else padded
+    if exact_rows and any_rows and tokens % 8:
+        _log_any_rows(tokens)
     out = None
     for offset in range(0, padded, segment):
         out = _segment_call(
@@ -482,9 +653,58 @@ def fused_qb_rope(
             segment=segment,
             head_dim=head_dim,
             out_tokens=out_tokens,
+            heads=heads,
+            head_offset=head_offset,
+            real_rows=real_rows,
+            head=head,
         )
     assert out is not None
     return out if out_tokens == tokens else out[:tokens]
+
+
+@functools.cache
+def _log_any_rows(tokens: int) -> None:
+    # Engagement, once per traced token count (SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS).
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[dsv41] site=qb_rope_any_rows tokens=%d used=True", tokens
+    )
+
+
+def head_columns(rank: int, heads: int, head_dim: int = 512) -> int:
+    """Width of ``fused_qb_rope``'s ``head`` for ``heads`` projected heads: the
+    first head pairs of the one-tile (decode) configuration's first window."""
+    window = default_config(_ROW_ALIGN, rank, heads).head_block * head_dim
+    return min(window, QB_RESIDENT_HEAD_PAIRS * 2 * head_dim)
+
+
+def _check_head(head, weight, width, head_dim):
+    """``width``: the projected heads' columns (heads * head_dim)."""
+    if (
+        head.ndim != 2
+        or head.shape[0] != weight.shape[0]
+        or head.dtype != weight.dtype
+        or not 0 < head.shape[1] <= width
+        or head.shape[1] % (2 * head_dim)
+    ):
+        raise ValueError(
+            f"head must be a {weight.dtype} [{weight.shape[0]}, k * {2 * head_dim}] "
+            "prefix of the projected heads' weight columns"
+        )
+
+
+@functools.cache
+def _log_resident_head(tokens: int, heads: int, used: bool) -> None:
+    # Engagement, once per traced shape (SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD).
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[dsv41] site=qb_rope_resident_head tokens=%d heads=%d used=%s",
+        tokens,
+        heads,
+        used,
+    )
 
 
 def _check_projection_shapes(qr, weight, scale):
@@ -510,4 +730,63 @@ def project_q(
 ) -> jax.Array:
     return fused_qb_rope(
         x, weight, scale.reshape(-1), cos_sin_rows(table, positions), exact_rows=True
+    )
+
+
+def project_q_any_rows(
+    x: jax.Array,
+    weight: jax.Array,
+    scale: jax.Array,
+    positions: jax.Array,
+    table: jax.Array,
+) -> jax.Array:
+    """``project_q`` with exact rows for any token count
+    (SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS); registered as its own op."""
+    return fused_qb_rope(
+        x,
+        weight,
+        scale.reshape(-1),
+        cos_sin_rows(table, positions),
+        exact_rows=True,
+        any_rows=True,
+    )
+
+
+def project_q_head(
+    x: jax.Array,
+    weight: jax.Array,
+    scale: jax.Array,
+    positions: jax.Array,
+    table: jax.Array,
+    head: jax.Array,
+) -> jax.Array:
+    """``project_q`` reading the first head pairs from ``head``
+    (SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD); registered as its own op."""
+    return fused_qb_rope(
+        x,
+        weight,
+        scale.reshape(-1),
+        cos_sin_rows(table, positions),
+        exact_rows=True,
+        head=head,
+    )
+
+
+def project_q_any_rows_head(
+    x: jax.Array,
+    weight: jax.Array,
+    scale: jax.Array,
+    positions: jax.Array,
+    table: jax.Array,
+    head: jax.Array,
+) -> jax.Array:
+    """``project_q_any_rows`` with the resident head; registered as its own op."""
+    return fused_qb_rope(
+        x,
+        weight,
+        scale.reshape(-1),
+        cos_sin_rows(table, positions),
+        exact_rows=True,
+        any_rows=True,
+        head=head,
     )

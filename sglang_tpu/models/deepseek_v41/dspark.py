@@ -49,6 +49,10 @@ def dspark_attention_forward(attn, positions, hidden_states, forward_batch):
         attn_sink=attn._local_attn_sink(),
     )
     o = o[:, : attn.n_local_heads]
+    from sglang_tpu.models.deepseek_v41 import output_projection
+
+    if output_projection.is_prepared(attn):
+        return output_projection.project_draft(attn, o, forward_batch)
     num_tokens = o.shape[0]
     groups = attn.n_local_groups
     o = o.reshape(num_tokens, groups, -1)

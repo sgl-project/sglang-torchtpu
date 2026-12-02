@@ -280,6 +280,12 @@ class TpuEnvs:
     # the vocab across the ranks (models/deepseek_v41/vocab_parallel_head.py),
     # equal up to BF16 rounding; setups it cannot serve keep the whole head.
     SGLANG_TPU_ENABLE_DSV41_VOCAB_PARALLEL_HEAD = EnvBool(False)
+    # With the vocab-parallel head: hold the slice also in FP8 e4m3 with one FP32
+    # scale per vocab row (quantized at load) and score per-row FP8-quantized head
+    # rows against it (target verify + DSpark draft heads; the Markov head keeps
+    # the BF16 slice). Halves the slice's streamed bytes. Numerics change (FP8):
+    # GSM8K-gated.
+    SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8 = EnvBool(False)
 
     # Speculative decoding
     # Route DFLASH/DSPARK to sglang_tpu.experimental.TpuBlockSpecWorker and MTP
@@ -498,9 +504,29 @@ class TpuEnvs:
     # DeepSeek-V4.1 G-B-lite (SGLANG_TPU_DSV41_MHC_QA_EPILOGUE): apply the kv RoPE in
     # the boundary's qa_chain epilogue instead of a separate RoPE call per layer.
     SGLANG_TPU_DSV41_QA_KV_ROPE = EnvBool(False)
+    # DeepSeek-V4.1 G-B-lite boundary kernel: issue the qa weight after the input
+    # copies, run the qa epilogue (all chunk waits, then its dots) before the gate
+    # projection. Bitwise identical; kernel A/B -1.5..-4.4 us/call at 6..96 rows.
+    SGLANG_TPU_DSV41_MHC_QA_OVERLAP = EnvBool(False)
     # DeepSeek-V4.1 fused Q-B projection + RoPE (qb_rope): also admit the 6- and
     # 12-row verify buckets (bitwise equal to the unfused XLA wq_b + RoPE path).
     SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS = EnvBool(False)
+    # With the fused qb_rope path: in forwards of at most 16 rows per rank, the two
+    # ranks on a chip each run Q-B + RoPE for half the heads over both cores' rows
+    # and swap results (models/deepseek_v41/qb_rope_pair.py, kernels/chip_pair.py).
+    # Bitwise equal to qb_rope. Needs attention DP over the world at attention TP 1,
+    # two ranks per chip; the 6/12-row buckets also need
+    # SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS (they must take the fused path first).
+    # Compiled forwards only. False builds nothing.
+    SGLANG_TPU_DSV41_QB_ROPE_CHIP_SPLIT = EnvBool(False)
+    # With the fused qb_rope path: keep a load-time copy of each layer's first 4 wq_b
+    # head pairs ([1280, 4096] FP8, +0.21 GB per rank) that XLA stages into VMEM
+    # ahead of a decode call (<= 64 rows, one tile), so the kernel does not wait on
+    # their weight DMAs. In chip-pair mode the copy is this rank's half's first
+    # pairs and only the pair op reads it.
+    # The 6/12-row verify buckets also need SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS.
+    # Same values; models/deepseek_v41/qb_rope_head.py.
+    SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD = EnvBool(False)
     # DSV4.1 CSA2: one packed scalar-prefetch operand; sink, RoPE rows and main
     # scales stay in HBM for the kernel to DMA (bitwise identical).
     SGLANG_TPU_DSV41_CSA2_PACKED_OPERANDS = EnvBool(False)
@@ -581,6 +607,29 @@ class TpuEnvs:
     # extend's scheduler rows) without waiting for the queued programs; the
     # blocking copy held the extend's launch behind the in-flight verify. Same ids.
     SGLANG_TPU_DSV41_ENGRAM_ASYNC_UPLOAD = EnvBool(False)
+    # DSV4.1 CSA2 SparseCore KV gather: subcores past the last real query row
+    # skip their gathers and writes, and the gathered words / scales are exactly
+    # T x 512 rows instead of padded to a whole subcore wave (16,384 ids: 81 %
+    # padding at T=6). Same real rows; less SparseCore DMA and HBM writes.
+    SGLANG_TPU_DSV41_CSA2_GATHER_EXACT_ROWS = EnvBool(False)
+    # DSV4.1 fused Q-B + RoPE: write exactly the real token rows for any token
+    # count (the ragged last tile copies its whole 8-row tiles, then the rest),
+    # not only multiples of 8, so T=6/12 skip the [32] -> [T] slice of Q.
+    SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS = EnvBool(False)
+    # DSV4.1 CSA2 kernel: queue the first tiles' DMAs in the order they are
+    # waited for (tile 0's query, SWA pages and metadata, its KV, then tile 1's
+    # SWA pages ahead of tile 1's query and KV), and wait tile 0's KV only before
+    # its unpack (no KV owner). Same outputs, shorter decode-call prologue.
+    SGLANG_TPU_DSV41_CSA2_ORDERED_PROLOGUE = EnvBool(False)
+    # DeepSeek-V4.1 CSA2 attention: padding rows (past the last request) get no
+    # query tile; the kernel zeroes them in the attention output by DMA and leaves
+    # them unspecified in the KV owner. Request rows run the
+    # same tiles, so outputs are bitwise unchanged. Read at trace time.
+    SGLANG_TPU_DSV41_CSA2_PADDING_DMA = EnvBool(False)
+    # DSV4.1 CSA2 attention ops: take the inverse-RoPE rotation built once per
+    # forward and RoPE table instead of gathering the table rows in every op.
+    # Same values.
+    SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS = EnvBool(False)
     # With the device Engram history: cast a forward's device-resident request
     # slots, token ids and positions to int32 as one fused program
     # (fused_eager_ops) instead of one program per cast. Same ids.
@@ -1013,6 +1062,35 @@ class TpuEnvs:
     # projection result instead of the [T, 64, 512] attention output (6.4x fewer
     # bytes; bitwise, since every projection row is computed independently).
     SGLANG_TPU_DSV41_OPROJ_ROW_MASK = EnvBool(False)
+    # With SGLANG_TPU_DSV41_FUSED_OPROJ: in forwards of at most 64 rows per rank, the
+    # two ranks on a chip split the fused output projection (each streams half of
+    # wo_a's groups and half of wo_b's columns for both cores' rows;
+    # kernels/dsv41_output_projection_pair.py). Rows pad to a
+    # multiple of 16. Bitwise equal to the fused kernel. Needs attention DP over the
+    # world at attention TP 1, two ranks per chip. False builds nothing.
+    SGLANG_TPU_DSV41_OPROJ_CHIP_SPLIT = EnvBool(False)
+    # With it: the pair kernel takes the unpadded rows (copies the real rows, zeroes
+    # its padding rows in VMEM) instead of an XLA pad of x [T, 64, 512] to 16 rows
+    # before the call (2.1 us standalone in serving). Bitwise.
+    SGLANG_TPU_DSV41_OPROJ_PAIR_INKERNEL_PAD = EnvBool(False)
+    # With it: the most rows per rank the chip pair runs at (a multiple of 16, up
+    # to 112, the most whose kernel fits the 48 MiB decode VMEM limit). Unset =
+    # 64. c256 decode runs T96: 28.7 -> 20.5 us per call (anvil). Bitwise. Startup
+    # configuration: programs already compiled keep the cap they were traced with.
+    SGLANG_TPU_DSV41_OPROJ_PAIR_MAX_ROWS = EnvInt(None)
+    # DeepSeek-V4.1 DSpark draft: its three stages' attention output projection
+    # runs the fused kernel above (wo_a requantized to per-channel FP8 at load, as
+    # the target's; not bitwise against the BF16 einsum), independently of
+    # SGLANG_TPU_DSV41_FUSED_OPROJ. With SGLANG_TPU_DSV41_OPROJ_CHIP_SPLIT it also
+    # takes the chip-pair op when every rank runs the same rows. Read when the
+    # plugin hooks are built; False leaves the draft unchanged.
+    SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ = EnvBool(False)
+    # Decode-size VMEM seam (the two parts pay only together): a single fused output projection tile of <= 64 rows claims
+    # 48 MiB of scoped VMEM instead of 64, and mHC seams of <= 64 (padded) rows take
+    # x as memory space ANY instead of pinning it to HBM, so XLA can keep the small
+    # live values in VMEM across the o-proj and hand x over without an eviction.
+    # Placement only (bitwise). Off leaves both programs unchanged.
+    SGLANG_TPU_DSV41_DECODE_VMEM_SEAM = EnvBool(False)
     # K512 push dispatch knobs (moe/pallas/fused_moe_v2/push_fused_moe), read once
     # per op build for the shapes that push (SGLANG_TPU_DSV41_FUSED_EP_DISPATCH
     # push, or auto's push shapes); K32Z builds ignore them. Defaults are the
