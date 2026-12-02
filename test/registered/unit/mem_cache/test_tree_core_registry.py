@@ -10,12 +10,14 @@ from unittest import mock
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.kv.plan import TREE_TOKEN, TREE_WINDOW, TreeSlot
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.unified_cache import tree_core_registry
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.base import EvictLayer, TreeComponent
 from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
     _TREE_CORE_REGISTRY,
+    TreeCoreFeature,
     create_tree_core,
     register_tree_core_backend,
     registered_tree_core_backends,
@@ -105,6 +107,9 @@ class TreeCoreRegistryTest(CustomTestCase):
     def tearDown(self):
         _TREE_CORE_REGISTRY.clear()
         _TREE_CORE_REGISTRY.update(self._registry_snapshot)
+        for name in list(tree_core_registry._TREE_CORE_FEATURES):
+            if name not in _TREE_CORE_REGISTRY:
+                del tree_core_registry._TREE_CORE_FEATURES[name]
 
     def test_registry_contains_python(self):
         self.assertIn("python", registered_tree_core_backends())
@@ -161,6 +166,9 @@ class UnifiedRadixCacheTreeCoreSelectionTest(CustomTestCase):
     def tearDown(self):
         _TREE_CORE_REGISTRY.clear()
         _TREE_CORE_REGISTRY.update(self._registry_snapshot)
+        for name in list(tree_core_registry._TREE_CORE_FEATURES):
+            if name not in _TREE_CORE_REGISTRY:
+                del tree_core_registry._TREE_CORE_FEATURES[name]
 
     def _cache_params(
         self,
@@ -522,6 +530,37 @@ class TreeCoreDefaultCompatibilityTest(CustomTestCase):
                 params.tree_slots = tree_slots_of(components)
                 self.assertEqual(select_tree_core_backend(params), expected)
 
+    def test_declared_features_control_backend_fallbacks(self):
+        params = _cache_init_params()
+        params.tree_slots = tree_slots_of((ComponentType.FULL, ComponentType.SWA))
+        with (
+            mock.patch.dict(_TREE_CORE_REGISTRY),
+            mock.patch.dict(tree_core_registry._TREE_CORE_FEATURES),
+            envs.SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST.override(True),
+        ):
+            register_tree_core_backend(
+                "demoting",
+                mock.MagicMock(),
+                features=frozenset({TreeCoreFeature.SWA_STALE_WINDOW_DEMOTION}),
+            )
+            register_tree_core_backend("plain", mock.MagicMock(), features=frozenset())
+            register_tree_core_backend("custom", mock.MagicMock())
+            self.assertEqual(resolve_tree_core_backend("demoting", params), "demoting")
+            self.assertEqual(resolve_tree_core_backend("plain", params), "python")
+            self.assertEqual(resolve_tree_core_backend("python", params), "python")
+            self.assertEqual(resolve_tree_core_backend("custom", params), "custom")
+            for switch in (
+                envs.SGLANG_OPT_SWA_DEMOTE_FINAL_WINDOWS,
+                envs.SGLANG_OPT_SWA_CAP,
+            ):
+                with self.subTest(switch=switch.name), switch.override(True):
+                    self.assertEqual(
+                        resolve_tree_core_backend("demoting", params), "python"
+                    )
+            params.enable_session_radix_cache = True
+            self.assertEqual(resolve_tree_core_backend("demoting", params), "python")
+            self.assertEqual(resolve_tree_core_backend("custom", params), "custom")
+
     def test_final_window_demotion_and_cap_use_python_for_swa_caches(self):
         # Both walk Python tree nodes and LRUs, like the stale-window demotion.
         # With no SWA option set, an SWA cache keeps the Rust TreeCore.
@@ -562,6 +601,25 @@ class TreeCoreDefaultCompatibilityTest(CustomTestCase):
                     self.assertEqual(
                         resolve_tree_core_backend("rust", params), expected
                     )
+
+    def test_swa_options_apply_to_window_slots_of_any_name(self):
+        # A storage-built tree names its window slot after the sub-pool.
+        switches = (
+            envs.SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST,
+            envs.SGLANG_OPT_SWA_DEMOTE_FINAL_WINDOWS,
+            envs.SGLANG_OPT_SWA_CAP,
+        )
+        for switch in switches:
+            switch.clear()
+        params = _cache_init_params()
+        params.tree_slots = (
+            TreeSlot(component="FULL", family=TREE_TOKEN),
+            TreeSlot(component="window_0", family=TREE_WINDOW, window=16),
+        )
+        self.assertEqual(select_tree_core_backend(params), "rust")
+        for switch in switches:
+            with self.subTest(switch=switch.name), switch.override(True):
+                self.assertEqual(select_tree_core_backend(params), "python")
 
     def test_unsupported_platform_and_torch_use_python(self):
         for platform in ("darwin", "win32"):
