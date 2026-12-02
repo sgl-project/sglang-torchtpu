@@ -6009,7 +6009,11 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     q_size = h_q_local * HEAD_DIM
     kv_cols = 2 * h_kv_local * HEAD_DIM
     assert qkv_cols == q_size + kv_cols and n_dim == tp_deg * q_size
-    assert q_size <= 512 and c_k >= 128 and c_k % 128 == 0
+    assert (
+        (q_size <= 512 or (tp_deg == 8 and q_size <= 1024))
+        and c_k >= 128
+        and c_k % 128 == 0
+    )
 
     num_q_slices = q_size // 128
     # Multi-block t_blk=2048 (ns=8) covers c_k=2048 (32K LC) and c_k=4096 (64K LC) within
@@ -6031,15 +6035,18 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         t_blk = 768
         num_q_slots = min(max_q_slots, tp_deg)
     else:
+        max_tb = 512 if q_size > 512 else 1024
         t_blk = next(
-            t for t in range(min(1024, c_k), 0, -64) if c_k % t == 0 and t % 128 == 0
+            t for t in range(min(max_tb, c_k), 0, -64) if c_k % t == 0 and t % 128 == 0
         )
         num_q_slots = min(max_q_slots, tp_deg)
     num_blk = c_k // t_blk
-    tm_eff = 128 if (t_blk == 512 or t_blk % 256 != 0) else next(
+    tm_eff = 128 if ((t_blk == 512 and q_size <= 512) or t_blk % 256 != 0) else next(
         t for t in (256, 128) if t_blk % t == 0
     )
-    tm_gate = next(t for t in (512, 256, 128) if t_blk % t == 0)
+    tm_gate = next(
+        t for t in ((256, 128) if q_size > 512 else (512, 256, 128)) if t_blk % t == 0
+    )
     local_slot = (tp_deg - 1) % num_q_slots
     kv_unit_scale = k_scale == 1.0 and v_scale == 1.0
     # Double-buffer x/cos/sin via native Mosaic BlockSpec on multi-block calls when VMEM permits

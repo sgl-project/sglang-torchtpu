@@ -508,6 +508,157 @@ class TestMuseW24PreShort(unittest.TestCase):
         finally:
             pl.pallas_call = orig_pc
 
+    def test_w61_tp8_ulysses_q1024_aot_and_cpu_interpret_parity(self):
+        """TPU7x 2x2x1 AOT and 8-device race-detected CPU interpret 0-ULP parity for TP=8 q_size=1024."""
+        topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+        mesh8 = Mesh(np.array(topo8.devices).reshape(8), ("model",))
+        k_dim, q_size, kv_cols, n_dim = 8192, 1024, 256, 8192
+        qkv_cols = q_size + kv_cols
+
+        expected_tp8_q1024 = [
+            (512, "pallas_a1_ulysses_qkvg_async_a2a_c512_q1024_kv256_tb512_ns8"),
+            (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb512_ns8"),
+            (1536, "pallas_a1_ulysses_qkvg_async_a2a_c1536_q1024_kv256_tb768_ns8"),
+            (2048, "pallas_a1_ulysses_qkvg_async_a2a_c2048_q1024_kv256_tb512_ns8"),
+            (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q1024_kv256_tb768_ns8"),
+            (4096, "pallas_a1_ulysses_qkvg_async_a2a_c4096_q1024_kv256_tb512_ns8"),
+        ]
+        for c_k, exp_name in expected_tp8_q1024:
+            with self.subTest(tp8_q1024_aot_ck=c_k):
+                with (
+                    mock.patch(
+                        "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                        return_value="TPU v7",
+                    ),
+                    tpu_info_for_cpu_export(),
+                ):
+                    def _fn8(x, wq, wqs, wg, wgs, cs, sn):
+                        q3, kv3, g = kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
+                            x[0],
+                            wq[0],
+                            wqs[0],
+                            wg[0],
+                            wgs[0],
+                            cs[0],
+                            sn[0],
+                            h_q_local=16,
+                            h_kv_local=2,
+                            tp_axis="model",
+                        )
+                        return q3[None], kv3[None], g[None]
+
+                    lowered8 = jax.jit(
+                        jax.shard_map(
+                            _fn8,
+                            mesh=mesh8,
+                            in_specs=(P("model"),) * 7,
+                            out_specs=(P("model"),) * 3,
+                            check_vma=False,
+                        )
+                    ).trace(
+                        jax.ShapeDtypeStruct((8, c_k, k_dim), jnp.float8_e4m3fn),
+                        jax.ShapeDtypeStruct((8, 8, k_dim, qkv_cols), jnp.float8_e4m3fn),
+                        jax.ShapeDtypeStruct((8, 8, 1, qkv_cols), jnp.float32),
+                        jax.ShapeDtypeStruct((8, k_dim, n_dim), jnp.float8_e4m3fn),
+                        jax.ShapeDtypeStruct((8, 1, n_dim), jnp.float32),
+                        jax.ShapeDtypeStruct((8, c_k, 128), jnp.float32),
+                        jax.ShapeDtypeStruct((8, c_k, 128), jnp.float32),
+                    ).lower(lowering_platforms=("tpu",))
+                    self.assertIn(exp_name, lowered8.as_text("stablehlo"))
+                    self.assertIsNotNone(lowered8.compile())
+
+        # Reject q_size=1024 on tp_deg != 8.
+        with self.assertRaises(AssertionError):
+            kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
+                jax.ShapeDtypeStruct((512, 128), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((16, 128, qkv_cols), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((16, 1, qkv_cols), jnp.float32),
+                jax.ShapeDtypeStruct((128, 16 * q_size), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((1, 16 * q_size), jnp.float32),
+                jax.ShapeDtypeStruct((512, 128), jnp.float32),
+                jax.ShapeDtypeStruct((512, 128), jnp.float32),
+                h_q_local=16,
+                h_kv_local=2,
+            )
+
+        # 8-device race-detected CPU interpret 0-ULP parity across multi-block + slot recycling.
+        devs = jax.devices("cpu")
+        self.assertGreaterEqual(len(devs), 8, "Need >=8 host CPU devices for TP=8 interpret test")
+        interp = pltpu.InterpretParams(
+            dma_execution_mode="eager",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        orig_pallas_call = pl.pallas_call
+
+        def _interp_pc(*args, **kwargs):
+            kwargs.setdefault("interpret", interp)
+            return orig_pallas_call(*args, **kwargs)
+
+        mesh_cpu = Mesh(np.array(devs[:8]), ("model",))
+        for c_k, max_q_slots in ((256, 8), (1024, 8), (1536, 4)):
+            with self.subTest(tp8_q1024_cpu_ck=c_k, slots=max_q_slots):
+                k1, k2, k3, k4 = jax.random.split(
+                    jax.random.PRNGKey(6100 + c_k + max_q_slots), 4
+                )
+                x = (jax.random.normal(k1, (8 * c_k, 128), jnp.float32) * 0.4).astype(jnp.float8_e4m3fn)
+                wq = (jax.random.normal(k2, (8, 128, qkv_cols), jnp.float32) * 0.1).astype(jnp.float8_e4m3fn)
+                wqs = jnp.ones((8, 1, qkv_cols), jnp.float32) * 0.05
+                wg = (jax.random.normal(k3, (128, 8 * q_size), jnp.float32) * 0.1).astype(jnp.float8_e4m3fn)
+                wgs = jnp.ones((1, 8 * q_size), jnp.float32) * 0.05
+                ang = jax.random.uniform(k4, (8 * c_k, 128), jnp.float32) * 3.14
+                cs, sn = jnp.cos(ang), jnp.sin(ang)
+
+                in_sp = (
+                    P("model", None),
+                    P(None, None, None),
+                    P(None, None, None),
+                    P(None, None),
+                    P(None, None),
+                    P("model", None),
+                    P("model", None),
+                )
+                out_sp = (P("model", None, None), P("model", None, None), P("model", None))
+
+                def _ref(x_, wq_, wqs_, wg_, wgs_, cs_, sn_):
+                    q_loc, kv_loc = kernel_a1.pallas_a1_ulysses_qkv_local(
+                        x_, wq_, wqs_, cs_, sn_, h_q_local=16, h_kv_local=2
+                    )
+                    q_a2a = lax.all_to_all(q_loc, "model", split_axis=0, concat_axis=0, tiled=False)
+                    kv_a2a = lax.all_to_all(kv_loc, "model", split_axis=0, concat_axis=0, tiled=False)
+                    g_loc = kernel_a1.pallas_ulysses_local_gate(x_, wg_, wgs_)
+                    return q_a2a, kv_a2a, g_loc
+
+                def _cand(x_, wq_, wqs_, wg_, wgs_, cs_, sn_):
+                    return kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
+                        x_,
+                        wq_,
+                        wqs_,
+                        wg_,
+                        wgs_,
+                        cs_,
+                        sn_,
+                        h_q_local=16,
+                        h_kv_local=2,
+                        tp_axis="model",
+                        max_q_slots=max_q_slots,
+                    )
+
+                try:
+                    pl.pallas_call = _interp_pc
+                    q0, kv0, g0 = jax.shard_map(
+                        _ref, mesh=mesh_cpu, in_specs=in_sp, out_specs=out_sp, check_vma=False
+                    )(x, wq, wqs, wg, wgs, cs, sn)
+                    q1, kv1, g1 = jax.shard_map(
+                        _cand, mesh=mesh_cpu, in_specs=in_sp, out_specs=out_sp, check_vma=False
+                    )(x, wq, wqs, wg, wgs, cs, sn)
+                finally:
+                    pl.pallas_call = orig_pallas_call
+
+                self.assertEqual(float(jnp.max(jnp.abs(q0.astype(jnp.float32) - q1.astype(jnp.float32)))), 0.0)
+                self.assertEqual(float(jnp.max(jnp.abs(g0.astype(jnp.float32) - g1.astype(jnp.float32)))), 0.0)
+                self.assertEqual(int(jnp.sum(kv0.view(jnp.uint8) != kv1.view(jnp.uint8))), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
