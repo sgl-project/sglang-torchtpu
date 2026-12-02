@@ -349,6 +349,8 @@ class StaticKVStorage:
         if window_tails is not None:
             # A static pool keeps one window.
             (window_tail,) = window_tails.values()
+            if return_host:
+                extra_alloc_kwargs["return_host"] = True
             with self._write_scope(receive):
                 out = allocator.alloc_extend_swa_tail(
                     prefix_lens=prefix_lens,
