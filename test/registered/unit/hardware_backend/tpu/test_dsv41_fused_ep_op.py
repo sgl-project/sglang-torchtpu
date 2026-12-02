@@ -1313,6 +1313,7 @@ def test_push_options_k512_from_envs_k32z_unchanged(monkeypatch):
         "decode_combine": True,
         "large_schedule_min_rows": 0,
         "split_exchange": False,
+        "decode_trims": False,
     }
     assert k512["dispatch_ahead"] == 25
     monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DISPATCH_AHEAD", "48")

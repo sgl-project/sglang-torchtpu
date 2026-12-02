@@ -3274,7 +3274,16 @@ def decode_combine_applies(t_local):
 
 
 def _build_combine_decode_kernel(
-    *, t_local, topk, mirror_lanes, lane_blocks, wire_dtype, out_dtype
+    *,
+    t_local,
+    topk,
+    mirror_lanes,
+    lane_blocks,
+    wire_dtype,
+    out_dtype,
+    skip_unrouted=False,
+    out_scale=None,
+    interpret=False,
 ):
     """out[i] = sum_k scales[scl[i, k]] * w[i, k] * arrivals[pos[i, k]], for a
     decode step's few tokens.
@@ -3287,25 +3296,35 @@ def _build_combine_decode_kernel(
 
     `sub`/`lane` split the clamped mirror position; the sublane's 128 scales
     land in SMEM and the lane is read there.
+
+    The trims take `keep` (one 0/1 a
+    token, the layer's row_routes) and return exact zero rows where it is 0.
+    `skip_unrouted`: those tokens fetch and sum nothing, so a bucket's padding
+    costs no DMAs. `out_scale` (with `skip_unrouted` only): the call also
+    takes an addend of the output's shape and returns
+    fold_scaled_add(combine, addend, out_scale), as the layer's `_fold` does
+    after it. A kept token's terms are unchanged.
     """
     n = t_local * topk
     gt = COMBINE_GROUP
     hidden = lane_blocks * HIDDEN_LANE_BLOCK
+    fold = out_scale is not None
+    if fold and not skip_unrouted:
+        # Masking every token's row in the full loop instead cost more than the
+        # fold saved (kernel A/B, t48: combine +1.54 us vs the 0.90 us XLA add).
+        raise ValueError("out_scale needs skip_unrouted")
+    has_keep = skip_unrouted
 
-    def kernel(
-        pos_sm,
-        sub_sm,
-        lane_sm,
-        tw_sm,
-        scales_hbm,
-        arr_hbm,
-        out_ref,
-        rows_vm,
-        scl_sm,
-        tile_vm,
-        sems,
-    ):
-        def start(i, carry):
+    def kernel(pos_sm, sub_sm, lane_sm, tw_sm, *refs):
+        refs = list(refs)
+        keep_sm = refs.pop(0) if has_keep else None
+        scales_hbm, arr_hbm = refs.pop(0), refs.pop(0)
+        add_ref = refs.pop(0) if fold else None
+        out_ref, rows_vm, scl_sm, tile_vm = refs[:4]
+        kept_sm, pad_sm = refs[4:6] if skip_unrouted else (None, None)
+        sems = refs[-1]
+
+        def issue(i):
             for k in range(topk):
                 j = i * topk + k
                 # Alternate queues by slot, as the pipelined combine does.
@@ -3317,78 +3336,155 @@ def _build_combine_decode_kernel(
                     scl_sm.at[pl.ds(j, 1)],
                     sems.at[1],
                 ).start()
-            return carry
 
-        lax.fori_loop(0, t_local, start, jnp.int32(0))
-        # DMA semaphores count bytes: one wait the size of each buffer.
-        pltpu.make_async_copy(scl_sm, scl_sm, sems.at[1]).wait()
-        pltpu.make_async_copy(rows_vm, rows_vm, sems.at[0]).wait()
-
-        def reduce_token(i, carry):
+        def reduce(i):
             acc = None
             for k in range(topk):
                 j = i * topk + k
                 c_val = scl_sm[j, lane_sm[j]] * tw_sm[j]
                 term = rows_vm[k * t_local + i].astype(jnp.float32) * c_val
                 acc = term if acc is None else acc + term
-            tile_vm[i] = cast(jax.Array, acc).astype(out_dtype)
-            return carry
+            return cast(jax.Array, acc).astype(out_dtype)
 
-        lax.fori_loop(0, t_local, reduce_token, jnp.int32(0))
+        def zero_row():
+            return jnp.zeros((lane_blocks, HIDDEN_LANE_BLOCK), out_dtype)
+
+        if skip_unrouted:
+
+            def compact(i, kept):
+                # Both written every token; each kept only where its count
+                # advances past it.
+                kept_sm[kept] = i
+                pad_sm[i - kept] = i
+                return kept + keep_sm[i]
+
+            def wait_tokens(tokens):
+                # DMA semaphores count bytes: one wait the size of `tokens`
+                # tokens' topk rows, and one for their sublanes; this holds
+                # while every kept token issues exactly topk of each.
+                w = tokens * topk
+                pltpu.make_async_copy(
+                    scl_sm.at[pl.ds(0, w)], scl_sm.at[pl.ds(0, w)], sems.at[1]
+                ).wait()
+                pltpu.make_async_copy(
+                    rows_vm.at[pl.ds(0, w)], rows_vm.at[pl.ds(0, w)], sems.at[0]
+                ).wait()
+
+            def start(c, carry):
+                issue(kept_sm[c])
+                return carry
+
+            def reduce_token(c, carry):
+                i = kept_sm[c]
+                tile_vm[i] = reduce(i)
+                return carry
+
+            def zero_token(c, carry):
+                tile_vm[pad_sm[c]] = zero_row()
+                return carry
+
+            # Loops over the compacted ids rather than guarded loops over every
+            # token: the compiler predicates a guarded DMA body, which still
+            # issues every token's scalar work.
+            kept = lax.fori_loop(0, t_local, compact, jnp.int32(0))
+            lax.fori_loop(0, kept, start, jnp.int32(0))
+            # The kept count, waited as a sum of static powers of two.
+            for b in reversed(range(t_local.bit_length())):
+                pl.when((kept & (1 << b)) != 0)(
+                    lambda tokens=1 << b: wait_tokens(tokens)
+                )
+            lax.fori_loop(0, kept, reduce_token, jnp.int32(0))
+            lax.fori_loop(0, t_local - kept, zero_token, jnp.int32(0))
+        else:
+
+            def start(i, carry):
+                issue(i)
+                return carry
+
+            def reduce_token(i, carry):
+                tile_vm[i] = reduce(i)
+                return carry
+
+            lax.fori_loop(0, t_local, start, jnp.int32(0))
+            # DMA semaphores count bytes: one wait the size of each buffer.
+            pltpu.make_async_copy(scl_sm, scl_sm, sems.at[1]).wait()
+            pltpu.make_async_copy(rows_vm, rows_vm, sems.at[0]).wait()
+            lax.fori_loop(0, t_local, reduce_token, jnp.int32(0))
         for g in range(t_local // gt):
-            out_ref[pl.ds(g * gt, gt)] = tile_vm[pl.ds(g * gt, gt)].reshape(gt, hidden)
+            rows = tile_vm[pl.ds(g * gt, gt)].reshape(gt, hidden)
+            if fold:
+                rows = fold_scaled_add(rows, add_ref[pl.ds(g * gt, gt)], out_scale)
+            out_ref[pl.ds(g * gt, gt)] = rows
 
     rows_bytes = n * lane_blocks * HIDDEN_LANE_BLOCK * jnp.dtype(wire_dtype).itemsize
     tile_bytes = t_local * hidden * jnp.dtype(out_dtype).itemsize
+    compact_scratch = (pltpu.SMEM((t_local,), jnp.int32),) * 2 * skip_unrouted
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=4,
-            in_specs=[pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)] * 2,
+            num_scalar_prefetch=4 + has_keep,
+            in_specs=[pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)] * 2
+            + [pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)] * fold,
             out_specs=pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM),
             scratch_shapes=(
                 pltpu.VMEM((n, lane_blocks, HIDDEN_LANE_BLOCK), wire_dtype),
                 pltpu.SMEM((n, mirror_lanes), jnp.float32),
                 pltpu.VMEM((t_local, lane_blocks, HIDDEN_LANE_BLOCK), out_dtype),
-                pltpu.SemaphoreType.DMA((2,)),
-            ),
+            )
+            + compact_scratch
+            + (pltpu.SemaphoreType.DMA((2,)),),
             grid=(),
         ),
         out_shape=jax.ShapeDtypeStruct((t_local, hidden), out_dtype),
         # Only what the call holds (plus slack for Mosaic's own scratch), so
         # XLA can keep the layer's neighbouring values in VMEM around it.
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=rows_bytes + 2 * tile_bytes + (2 << 20),
+            vmem_limit_bytes=rows_bytes + (2 + fold) * tile_bytes + (2 << 20),
             disable_bounds_checks=True,
         ),
-        name=f"moe_combine_decode_t{t_local}_k{topk}",
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name=f"moe_combine_decode_t{t_local}_k{topk}"
+        + ("_skip" if skip_unrouted else "")
+        + ("_add" if fold else ""),
     )
+
+    def hbm(a):
+        # Interpret mode (CPU tests) has no memory spaces to pin.
+        return a if interpret else pltpu.with_memory_space_constraint(a, pltpu.HBM)
 
     # One jit around the call: the HBM pins below are only for the pallas_call
     # to read, and an eager shard_map would hand them to other primitives.
     @jax.jit
-    def pinned_call(pos, sub, lane, tw, arrival_scales, arrivals):
+    def pinned_call(pos, sub, lane, tw, *rest):
         # Left in HBM: only t_local * topk rows and sublanes are read, and
         # otherwise XLA stages both whole buffers into VMEM ahead of the call.
+        keep = rest[:has_keep]
+        arrival_scales, arrivals = rest[has_keep : has_keep + 2]
+        addend = rest[has_keep + 2 :]
         return call(
-            pos,
-            sub,
-            lane,
-            tw,
-            pltpu.with_memory_space_constraint(arrival_scales, pltpu.HBM),
-            pltpu.with_memory_space_constraint(arrivals, pltpu.HBM),
+            pos, sub, lane, tw, *keep, hbm(arrival_scales), hbm(arrivals), *addend
         )
 
-    def fn(arrivals, arrival_scales, scl, topk_weights, pos):
+    def fn(arrivals, arrival_scales, scl, topk_weights, pos, keep=None, addend=None):
+        if has_keep != (keep is not None) or fold != (addend is not None):
+            raise ValueError("keep goes with skip_unrouted, the addend with out_scale")
         # Token-major tables, like the fs combine.
         scl = scl.astype(jnp.int32).reshape(-1)
+        # keep must be 0/1: kept counts it and the waits decompose kept by bits.
+        extra = (
+            ()
+            if keep is None
+            else (keep.astype(jnp.bool_).astype(jnp.int32).reshape(-1),)
+        )
         return pinned_call(
             pos.astype(jnp.int32).reshape(-1),
             scl // mirror_lanes,
             scl % mirror_lanes,
             topk_weights.astype(jnp.float32).reshape(-1),
+            *extra,
             arrival_scales.astype(jnp.float32),
             arrivals,
+            *(() if addend is None else (addend,)),
         )
 
     return fn

@@ -170,9 +170,245 @@ def test_env_on_96_rows_traces_the_base_program():
     assert h128 != BASE_JAXPR_SHA[128]
 
 
-if __name__ == "__main__":
-    import sys
+# SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS: the one-pass decode combine's
+# unrouted-row skip and in-kernel shared add, run in Pallas interpret mode
+# through _combine_arrivals_fs; the TPU twin is test_decode_trims_combine_*
+# (test/registered/tpu/kernels/moe/test_fused_ep_moe_push.py).
 
-    import pytest
 
-    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))
+def _trims_case(t, topk, n_valid, seed, lane_blocks=8):
+    """A decode combine whose rows past n_valid (and one before it) route
+    nowhere as a bucket's padding does: weight 0, positions past the arrivals,
+    clamped onto the last arrival row, which is NaN (never written)."""
+    import jax.numpy as jnp
+    import numpy as np
+
+    recv_rows, sublanes = 4 * t * topk + 7, 37
+    rng = np.random.default_rng(seed)
+    rows = rng.normal(0, 4, (recv_rows, lane_blocks, 128))
+    rows[-1] = np.nan
+    arrivals = jnp.asarray(rows, jnp.float32).astype(jnp.float8_e4m3fn)
+    scales = rng.uniform(0.01, 2, (sublanes, 128)).astype(np.float32)
+    scales[rng.random(scales.shape) < 0.3] = np.nan
+    pos = rng.integers(0, recv_rows - 1, (t, topk), dtype=np.int32)
+    mirror_pos = rng.integers(0, sublanes * 128, (t, topk), dtype=np.int32)
+    finite = np.isfinite(scales.reshape(-1)[mirror_pos])
+    mirror_pos = np.where(finite, mirror_pos, mirror_pos[finite][0])
+    weights = rng.uniform(0, 1, (t, topk)).astype(np.float32)
+    routes = np.ones(t, bool)
+    if n_valid is not None:
+        routes[n_valid:] = False
+        if n_valid > 1:
+            routes[n_valid // 2] = False
+        pos[~routes] = recv_rows + 5
+        weights[~routes] = 0
+    addend = rng.normal(0, 1, (t, lane_blocks * 128))
+    addend *= rng.choice([1e-39, 1e-3, 1.0, 40.0], addend.shape)
+    args = (
+        arrivals,
+        jnp.asarray(scales),
+        jnp.asarray(pos),
+        jnp.asarray(mirror_pos),
+        jnp.asarray(weights),
+    )
+    return args, jnp.asarray(routes), jnp.asarray(addend, jnp.bfloat16)
+
+
+@pytest.fixture
+def _interpret_decode_combine(monkeypatch):
+    """layer_k512's one-pass decode combine builds in Pallas interpret mode."""
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import kernel
+
+    seen = []
+
+    def build(**kw):
+        seen.append(kw)
+        return kernel._build_combine_decode_kernel(interpret=True, **kw)
+
+    monkeypatch.setattr(layer_k512, "build_combine_decode_kernel", build)
+    return seen
+
+
+@pytest.mark.parametrize("skip,fold", [(True, False), (True, True)])
+@pytest.mark.parametrize(
+    "t,topk,n_valid",
+    [
+        (16, 6, 6),  # c4: one request of a 16-row bucket
+        (16, 6, 12),
+        (16, 6, 0),  # an idle rank
+        (16, 6, 1),
+        (16, 6, 15),
+        (16, 6, None),  # a full bucket
+        (32, 6, 24),  # c4/c32: 24 rows of a 32-row bucket
+        (48, 6, 37),
+        (16, 3, 5),  # drafter top-k
+    ],
+)
+def test_decode_trims_combine_matches_xla_epilogue(
+    _interpret_decode_combine, t, topk, n_valid, skip, fold
+):
+    """Trims on equal trims off (today's kernel, then the layer's where or
+    _fold) bit for bit: unrouted rows (a NaN arrival row behind each) exactly
+    zero, or exactly the addend with `fold`. The byte-count waits must match
+    the DMAs issued for every kept count, holes included. (Against v2's XLA
+    epilogue, CPU XLA rounds differently; the TPU twin checks that.)"""
+    import jax.numpy as jnp
+    import numpy as np
+
+    args, routes, addend = _trims_case(t, topk, n_valid, seed=t * 100 + topk)
+    fold_args = (routes, addend, 1.5) if fold else None
+
+    def trims(*a):
+        return layer_k512._combine_arrivals_fs(
+            *a,
+            jnp.bfloat16,
+            fold=fold_args,
+            routes=routes,
+            skip_unrouted=skip,
+            fold_decode=fold,
+        )
+
+    def base(*a):
+        out = layer_k512._combine_arrivals_fs(*a, jnp.bfloat16, fold=fold_args)
+        return out if fold else jnp.where(routes[:, None], out, jnp.zeros_like(out))
+
+    as_served = {"xla_allow_excess_precision": False}
+    got = np.asarray(jax.jit(trims, compiler_options=as_served)(*args))
+    want = np.asarray(jax.jit(base, compiler_options=as_served)(*args))
+    built, built_base = _interpret_decode_combine
+    assert set(built_base) == set(built) - {"skip_unrouted", "out_scale"}
+    assert built.get("skip_unrouted", False) == skip
+    assert ("out_scale" in built) == fold
+    assert np.isfinite(got.astype(np.float32)).all()
+    np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+    if not fold:
+        assert not got[~np.asarray(routes)].astype(np.float32).any()
+
+
+def test_decode_trims_off_combine_trace_is_unchanged():
+    """The layer's trims-off call forms trace exactly the default program, with
+    and without a fold: the routes operand alone engages nothing."""
+    import jax.numpy as jnp
+
+    for t in (16, 48, 96):
+        args, routes, addend = _trims_case(t, 6, t // 2, seed=t)
+        for fold in (None, (routes, addend, 1.0)):
+
+            def trace(**kw):
+                return str(
+                    jax.make_jaxpr(
+                        lambda *a: layer_k512._combine_arrivals_fs(
+                            *a, jnp.bfloat16, fold=fold, **kw
+                        )
+                    )(*args)
+                )
+
+            base = trace()
+            assert trace(routes=routes) == base
+            assert trace(routes=routes, skip_unrouted=False, fold_decode=False) == base
+
+
+def test_decode_trims_engage_only_on_the_one_pass_combine():
+    """With the trims the one-pass kernel is the _skip/_add build; the chunked
+    combine (c256's 96+ rows) traces exactly as without them."""
+    import jax.numpy as jnp
+
+    def trace(t, **kw):
+        args, routes, addend = _trims_case(t, 6, t // 2, seed=t)
+        fold = (routes, addend, 1.0)
+        return str(
+            jax.make_jaxpr(
+                lambda *a: layer_k512._combine_arrivals_fs(
+                    *a, jnp.bfloat16, fold=fold, routes=routes, **kw
+                )
+            )(*args)
+        )
+
+    on = dict(skip_unrouted=True, fold_decode=True)
+    assert "moe_combine_decode_t16_k6_skip_add" in trace(16, **on)
+    # The fold rides on the skip: alone it keeps the XLA add.
+    assert trace(48, fold_decode=True) == trace(48)
+    with tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED.override(True):
+        with tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED_MIN_ROWS.override(64):
+            assert trace(96, **on) == trace(96)
+
+
+def test_decode_trims_gate_boundary():
+    """The skip runs only at the padded push buckets (decode_skip_rows) that the
+    one-pass combine serves; a full-size bucket (48, 64) keeps today's loop. The
+    fold rides on the skip and needs the in-op shared add; the payload rows the split exchange feeding
+    the pair kernel; the masked cumsum runs wherever the local sort does."""
+    base = dict(
+        decode_skip_rows=(16, 32),
+        decode_combine=True,
+        has_fold=True,
+        wide_pairs=False,
+        split_shared=True,
+        pair_kernel_runs=True,
+    )
+    trims = layer_k512._decode_trims
+    assert trims(t_local=16, **base) == dict(
+        skip=True, fold=True, cumsum=True, payload_rows=True
+    )
+    assert trims(t_local=32, **base)["skip"]
+    for t in (48, 64):
+        assert trims(t_local=t, **base) == dict(
+            skip=False, fold=False, cumsum=True, payload_rows=True
+        )
+    for t in (96, 240, 1024):
+        got = trims(t_local=t, **base)
+        assert not got["skip"] and not got["fold"]
+    assert not trims(t_local=16, **{**base, "decode_skip_rows": ()})["skip"]
+    assert not trims(t_local=16, **{**base, "decode_combine": False})["skip"]
+    assert not trims(t_local=16, **{**base, "has_fold": False})["fold"]
+    assert not trims(t_local=16, **{**base, "split_shared": False})["payload_rows"]
+    assert not trims(t_local=32, **{**base, "pair_kernel_runs": False})["payload_rows"]
+    assert not trims(t_local=1024, **{**base, "wide_pairs": True})["cumsum"]
+
+
+def test_decode_trims_push_options(monkeypatch):
+    """Env off: the option is False and decode_skip_rows absent, so the layer
+    key is the default build's. On: the skip buckets are PAD_ROWS'."""
+    from sglang_tpu.models.deepseek_v41 import fused_ep as fe
+
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS", "32,16")
+    monkeypatch.delenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS", raising=False)
+    off = fe.push_options(fe.EXPERT_FORMAT_K512, 48)
+    assert off["decode_trims"] is False and "decode_skip_rows" not in off
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS", "1")
+    on = fe.push_options(fe.EXPERT_FORMAT_K512, 48)
+    assert on["decode_trims"] is True and on["decode_skip_rows"] == (16, 32)
+    assert fe.push_options(fe.EXPERT_FORMAT_K32Z, 48) == fe.tuned_push_options(48)
+
+
+def test_hbm_staging_min_rows_gate(caplog):
+    """SGLANG_TPU_DSV41_FUSED_EP_PUSH_HBM_STAGING_MIN_ROWS: 0 keeps every bucket
+    staged; 33 pushes decode buckets (16, 32 rows) from VMEM and keeps 96 staged;
+    an op built without staging stays unstaged."""
+    import logging
+
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import layer_k512 as L5
+
+    resolve = L5._resolve_hbm_staging
+    with tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_PUSH_HBM_STAGING_MIN_ROWS.override(0):
+        assert [resolve(True, t) for t in (16, 32, 96)] == [True, True, True]
+    L5._STAGING_LOGGED.clear()
+    with (
+        tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_PUSH_HBM_STAGING_MIN_ROWS.override(33),
+        caplog.at_level(logging.INFO),
+    ):
+        assert [resolve(True, t) for t in (16, 32, 33, 96)] == [
+            False,
+            False,
+            True,
+            True,
+        ]
+        assert resolve(False, 96) is False
+    lines = [
+        r.getMessage() for r in caplog.records if "push_hbm_staging" in r.getMessage()
+    ]
+    assert [line[line.index("[moe]") :] for line in lines] == [
+        "[moe] site=push_hbm_staging t=16 staged=False",
+        "[moe] site=push_hbm_staging t=32 staged=False",
+    ]

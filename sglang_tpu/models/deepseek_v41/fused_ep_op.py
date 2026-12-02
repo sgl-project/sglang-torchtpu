@@ -1571,11 +1571,7 @@ def push_pad_rows(t_local: int, key: tuple, *, log: bool = True) -> int:
     dispatch, bound = key[8], key[9]
     if dispatch == fe.DISPATCH:
         return t_local
-    from sglang_tpu.envs import envs as tpu_envs
-
-    spec = tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS.get() or ""
-    buckets = sorted(int(b) for b in spec.replace(" ", "").split(",") if b)
-    bigger = [b for b in buckets if b >= t_local]
+    bigger = [b for b in fe.push_pad_buckets() if b >= t_local]
     rows = bigger[0] if bigger else t_local
     if dispatch == fe.DISPATCH_AUTO and rows > bound:
         return t_local  # auto all-gathers this shape

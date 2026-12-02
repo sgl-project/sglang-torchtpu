@@ -3455,3 +3455,13 @@ def build_combine_kernel(**kwargs):
                 fn = _build_combine_kernel(**kwargs)
                 _COMBINE_CACHE[key] = fn
     return fn
+
+
+# Appended last so no source location above moves.
+def rowquant_fp8_with_absmax(x):
+    """rowquant_fp8 op for op, also returning the row absmax it reduced
+    (``jnp.max(jnp.abs(x), axis=-1, keepdims=True)`` in x's dtype), for a
+    second quant of the same rows that would otherwise reduce it again."""
+    amax = jnp.max(jnp.abs(x), axis=-1, keepdims=True)
+    scale, sinv, usable = _row_scale(amax)
+    return _quant_apply(x, sinv.astype(x.dtype), usable), scale, amax

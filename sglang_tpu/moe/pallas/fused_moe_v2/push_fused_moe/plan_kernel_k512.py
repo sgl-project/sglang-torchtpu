@@ -26,6 +26,7 @@ The plan kernel layer_k512.py uses; the K32Z build keeps
 plan_kernel.py."""
 
 import functools
+import logging
 
 import jax
 import jax.numpy as jnp
@@ -42,6 +43,31 @@ from sglang_tpu.moe.pallas.fused_moe_v2.host import (
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import tc_exchange_k512 as tx
 
 LANES = 128
+
+logger = logging.getLogger(__name__)
+_FLAT_SEG_LOGGED: set = set()
+
+
+def flat_seg_tables(ep: int, g: int) -> bool:
+    """SGLANG_TPU_DSV41_PLAN_FLAT_SEG: the table kernels write the dispatch
+    segment table as 3 * g * ep flat words (128-word aligned rows only), so no
+    XLA relayout reshape follows the call. Read at trace time; logs once per
+    (ep, g) while the flag is on."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_PLAN_FLAT_SEG.get():
+        return False
+    used = (g * ep) % LANES == 0
+    if (ep, g) not in _FLAT_SEG_LOGGED:
+        _FLAT_SEG_LOGGED.add((ep, g))
+        logger.info(
+            "[dsv41] site=plan_flat_seg used=%s ep=%d g=%d%s",
+            used,
+            ep,
+            g,
+            "" if used else " why=unaligned",
+        )
+    return used
 
 
 def _lane_excl_cumsum(x):
@@ -294,11 +320,11 @@ def _tables(r3, seg3, me, *, ep, g, n_pre, tile_m, light_prepush=0):
 
 
 @functools.cache
-def _build(ep, g, n_pre, tile_m, interpret, light_prepush=0):
+def _build(ep, g, n_pre, tile_m, interpret, light_prepush=0, flat_seg=False):
     def kernel(me_sm, r3_ref, seg3_ref, *outs):
         t = _tables(r3_ref[...], seg3_ref[...], me_sm[0], ep=ep, g=g, n_pre=n_pre,
                     tile_m=tile_m, light_prepush=light_prepush)  # fmt: skip
-        _store_tables(t, outs, ep=ep, g=g)
+        _store_tables(t, outs, ep=ep, g=g, flat_seg=flat_seg)
 
     vmem = pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)
     return pl.pallas_call(
@@ -309,7 +335,7 @@ def _build(ep, g, n_pre, tile_m, interpret, light_prepush=0):
             out_specs=[vmem] * N_TABLE_OUTS,
             grid=(),
         ),
-        out_shape=_table_out_shapes(ep, g),
+        out_shape=_table_out_shapes(ep, g, flat_seg),
         interpret=interpret,
         name=f"moe_push_tables_ep{ep}_g{g}"
         + (f"_lp{light_prepush}" if light_prepush else ""),
@@ -339,10 +365,11 @@ def build_push_tables(rows_by_dest, seg_start_local, me, *, ep, n_pre, tile_m,
         ((0, 0), (0, 0), (0, LANES - g)),
     )
     me_arr = jnp.asarray(me, jnp.int32).reshape(1)
-    outs = _build(ep, g, int(n_pre), int(tile_m), bool(interpret), int(light_prepush))(
-        me_arr, r3, _seg3(seg_start_local, ep, g)
-    )
-    return _unpack_tables(outs)
+    flat_seg = flat_seg_tables(ep, g)
+    outs = _build(
+        ep, g, int(n_pre), int(tile_m), bool(interpret), int(light_prepush), flat_seg
+    )(me_arr, r3, _seg3(seg_start_local, ep, g))
+    return _unpack_tables(outs, flat_seg)
 
 
 def _small_sizes(g):
@@ -353,10 +380,21 @@ def _small_sizes(g):
 N_TABLE_OUTS = 1 + 5 + 5 + 1 + 3
 
 
-def _store_tables(t, outs, *, ep, g):
+def _store_tables(t, outs, *, ep, g, flat_seg=False):
     seg_o, small_o, kt_o, counts_o = outs[0], outs[1:6], outs[6:11], outs[11]
-    for k, part in enumerate(t["seg"]):
-        seg_o[k] = part[:g, :ep]
+    if flat_seg:
+        # seg[k, e, d] at word (k * g + e) * ep + d: each [e, d] part laid
+        # out row after row, as the [3, g, ep] form's reshape(-1) would.
+        n = g * ep
+        if n % LANES:
+            raise ValueError(f"flat seg needs g * ep % {LANES} == 0, got {n}")
+        for k, part in enumerate(t["seg"]):
+            for r, row in enumerate(_flatten_rows(part[:g], ep, n)):
+                w = min(LANES, n - r * LANES)
+                seg_o[pl.ds(k * n + r * LANES, w)] = row[0, :w]
+    else:
+        for k, part in enumerate(t["seg"]):
+            seg_o[k] = part[:g, :ep]
     for o, part, n in zip(small_o, t["small"], _small_sizes(g)):
         o[...] = part[0, :n]
     for o, part in zip(kt_o, t["kernel_tables"]):
@@ -371,10 +409,12 @@ def _store_tables(t, outs, *, ep, g):
     run_o[...] = t["plan"][2][:ep, :g]
 
 
-def _table_out_shapes(ep, g):
+def _table_out_shapes(ep, g, flat_seg=False):
     i32 = jnp.int32
+    if flat_seg and (g * ep) % LANES:
+        raise ValueError(f"flat seg needs g * ep % {LANES} == 0, got {g * ep}")
     return (
-        jax.ShapeDtypeStruct((3, g, ep), i32),
+        jax.ShapeDtypeStruct((3 * g * ep,) if flat_seg else (3, g, ep), i32),
         *(jax.ShapeDtypeStruct((n,), i32) for n in _small_sizes(g)),
         *(jax.ShapeDtypeStruct((g, ep), i32) for _ in range(5)),
         jax.ShapeDtypeStruct((8, ep), i32),
@@ -384,10 +424,10 @@ def _table_out_shapes(ep, g):
     )
 
 
-def _unpack_tables(outs):
+def _unpack_tables(outs, flat_seg=False):
     seg, meta, visit, counts_sc, expert_rows, slab_base = outs[:6]
     return (
-        seg.reshape(-1),
+        seg if flat_seg else seg.reshape(-1),
         meta,
         visit,
         counts_sc,
@@ -459,8 +499,9 @@ def _issue_row_copies(src_hbm, dst_hbm, idx_sm, gsem, n_rows, scatter=False):
 
 
 def _tables_after_exchange(
-    me, out_hbm, dst_hbm, seg3_vm, outs, csem, gsem, cnt_vm, r3_vm, *, g, **kw
-):
+    me, out_hbm, dst_hbm, seg3_vm, outs, csem, gsem, cnt_vm, r3_vm, *, g,
+    flat_seg=False, **kw
+):  # fmt: skip
     """Every peer's row has landed in out_hbm; the row copies may still be in
     flight, and the tables are built meanwhile from the exchanged counts.
     `kw`: count_at and _tables' ep, n_pre, tile_m, light_prepush."""
@@ -471,7 +512,11 @@ def _tables_after_exchange(
     cp.wait()
     _relane_counts(cnt_vm[...], r3_vm, count_at=count_at - r_lo * LANES, g=g)
     _store_tables(
-        _tables(r3_vm[...], seg3_vm[...], me, g=g, **kw), outs, ep=kw["ep"], g=g
+        _tables(r3_vm[...], seg3_vm[...], me, g=g, **kw),
+        outs,
+        ep=kw["ep"],
+        g=g,
+        flat_seg=flat_seg,
     )
     pltpu.make_async_copy(dst_hbm, dst_hbm, gsem).wait()
 
@@ -496,6 +541,7 @@ def _build_exchange_rows_tables(
     light_prepush=0,
     single_barrier=False,
     scatter_rows=False,
+    flat_seg=False,
 ):
     slab_rows = tx._slab_rows(width)
     n_cnt = _count_rows(count_at, ep, g)[1]
@@ -506,6 +552,7 @@ def _build_exchange_rows_tables(
         n_pre=n_pre,
         tile_m=tile_m,
         light_prepush=light_prepush,
+        flat_seg=flat_seg,
     )
 
     def kernel(rank_sm, idx_sm, x_hbm, src_hbm, seg3_vm, out_hbm, dst_hbm, *rest):
@@ -547,7 +594,7 @@ def _build_exchange_rows_tables(
                 jax.ShapeDtypeStruct((ep, slab_rows, LANES), jnp.int32),
                 jax.ShapeDtypeStruct((n_rows, *rows.shape[1:]), rows.dtype),
             )
-            + _table_out_shapes(ep, g),
+            + _table_out_shapes(ep, g, flat_seg),
             compiler_params=tx._compiler_params(),
             name=_exchange_name(
                 ep,
@@ -559,7 +606,11 @@ def _build_exchange_rows_tables(
             ),
         )(r, idx, slab, rows, _seg3(seg_start_local, ep, g))
         # The raw [ep, rows, 128] payload last, for build_pair_tables.
-        return (tx._unpad(out, ep, width), gathered) + _unpack_tables(tables) + (out,)
+        return (
+            (tx._unpad(out, ep, width), gathered)
+            + _unpack_tables(tables, flat_seg)
+            + (out,)
+        )
 
     return fn
 
@@ -597,6 +648,7 @@ def build_exchange_rows_tables(
         int(light_prepush),
         bool(single_barrier),
         bool(scatter_rows),
+        flat_seg_tables(ep, g),
     )
 
 
@@ -617,6 +669,8 @@ def _build_exchange_rows_tables_split(
     light_prepush=0,
     single_barrier=False,
     scatter_rows=False,
+    pair_rows_out=False,
+    flat_seg=False,
 ):
     slab_rows = tx._slab_rows(width)
     n_cnt = _count_rows(count_at, ep, g)[1]
@@ -627,7 +681,11 @@ def _build_exchange_rows_tables_split(
         n_pre=n_pre,
         tile_m=tile_m,
         light_prepush=light_prepush,
+        flat_seg=flat_seg,
     )
+    # build_pair_tables reads only payload rows 0..1; the wide path's
+    # build_pair_rows reads every row.
+    pair_rows = pair_rows_out and not scatter_rows
 
     def start_kernel(rank_sm, idx_sm, x_hbm, src_hbm, out_hbm, dst_hbm, sems):
         send_sem, recv_sem, lsem, gsem = (sems.at[i] for i in range(_N_SPLIT_SEMS))
@@ -651,13 +709,23 @@ def _build_exchange_rows_tables_split(
         del src_hbm, out_in, dst_in
         out_hbm, dst_hbm = rest[:2]
         outs = rest[2 : 2 + N_TABLE_OUTS]
-        csem, cnt_vm, r3_vm = rest[2 + N_TABLE_OUTS :]
+        rest = rest[2 + N_TABLE_OUTS :]
+        if pair_rows:
+            pay_o, psem, *rest = rest
+        csem, cnt_vm, r3_vm = rest
         send_sem, recv_sem, lsem, gsem = (sems.at[i] for i in range(_N_SPLIT_SEMS))
         me = rank_sm[0]
         tx._exchange_wait(ep, me, x_hbm, out_hbm, send_sem, recv_sem, lsem)
+        if pair_rows:
+            # The pair kernel's rows into VMEM beside the table build: XLA
+            # would otherwise stage the whole HBM payload right before it.
+            pay = pltpu.make_async_copy(out_hbm.at[:, pl.ds(0, 2), :], pay_o, psem)
+            pay.start()
         _tables_after_exchange(
             me, out_hbm, dst_hbm, seg3_vm, outs, csem, gsem, cnt_vm, r3_vm, **table_kw
         )
+        if pair_rows:
+            pay.wait()
 
     def start(packed, rank, rows, idx):
         idx = idx.astype(jnp.int32).reshape(-1)
@@ -696,15 +764,17 @@ def _build_exchange_rows_tables_split(
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=1,
                 in_specs=[tx._HBM, tx._HBM, tx._HBM, tx._HBM, _SEM, vmem],
-                out_specs=(tx._HBM, tx._HBM) + (vmem,) * N_TABLE_OUTS,
-                scratch_shapes=(pltpu.SemaphoreType.DMA,) + _table_scratch(ep, n_cnt),
+                out_specs=(tx._HBM, tx._HBM) + (vmem,) * (N_TABLE_OUTS + pair_rows),
+                scratch_shapes=(pltpu.SemaphoreType.DMA,) * (1 + pair_rows)
+                + _table_scratch(ep, n_cnt),
                 grid=(),
             ),
             out_shape=(
                 jax.ShapeDtypeStruct(out.shape, out.dtype),
                 jax.ShapeDtypeStruct(gathered.shape, gathered.dtype),
             )
-            + _table_out_shapes(ep, g),
+            + _table_out_shapes(ep, g, flat_seg)
+            + ((jax.ShapeDtypeStruct((ep, 2, LANES), jnp.int32),) if pair_rows else ()),
             input_output_aliases={3: 0, 4: 1},
             compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
             name=_exchange_name(
@@ -713,12 +783,18 @@ def _build_exchange_rows_tables_split(
                 n_rows,
                 light_prepush,
                 single_barrier,
-                "_done",
+                "_done_pairrows" if pair_rows else "_done",
                 scatter_rows,
             ),
         )(r, slab, rows, out, gathered, sems, _seg3(seg_start_local, ep, g))
-        # The raw [ep, rows, 128] payload last, for build_pair_tables.
-        return (tx._unpad(out, ep, width), gathered) + _unpack_tables(tables) + (out,)
+        # The payload last: build_pair_tables' [ep, 2, 128] rows with
+        # `pair_rows`, else the raw [ep, rows, 128].
+        pay = tables.pop() if pair_rows else out
+        return (
+            (tx._unpad(out, ep, width), gathered)
+            + _unpack_tables(tables, flat_seg)
+            + (pay,)
+        )
 
     return start, done
 
@@ -735,17 +811,23 @@ def build_exchange_rows_tables_split(
     light_prepush=0,
     single_barrier=False,
     scatter_rows=False,
+    pair_rows_out=False,
 ):
     """build_exchange_rows_tables' kernel as two calls, so independent work
     can run while its rows are in flight: start(packed, rank, rows, idx) ->
     handle (barrier, every push and row copy issued, none waited);
     done(handle, rows, seg_start_local) -> build_exchange_rows_tables'
-    outputs. `rows` goes to both, keeping it live for the copies reading it.
+    outputs, the last one (the raw payload) cut to the [ep, 2, 128] rows
+    build_pair_tables reads with `pair_rows_out` (ignored with `scatter_rows`). `rows` goes to both, keeping it live for the
+    copies reading it.
     The handle holds buffers peers are still writing: it is opaque, and goes
     to done once and to nothing else (a copy of it would read rows mid-flight)."""
     g = e_total // ep
     if g > LANES or ep > LANES or 2 * g + 3 > LANES:
         raise ValueError(f"the table kernel takes g_local, ep <= {LANES}")
+    if pair_rows_out and not scatter_rows and tx._slab_rows(width) < 2:
+        # done DMAs payload rows 0..1 with bounds checks off.
+        raise ValueError("pair_rows_out needs a slab of at least 2 rows")
     return _build_exchange_rows_tables_split(
         ep,
         width,
@@ -757,6 +839,8 @@ def build_exchange_rows_tables_split(
         int(light_prepush),
         bool(single_barrier),
         bool(scatter_rows),
+        bool(pair_rows_out),
+        flat_seg_tables(ep, g),
     )
 
 
@@ -894,8 +978,8 @@ def build_pair_tables(
     """routing_pairs_from_tables' arrival rows and mirror positions for this
     shard's pairs, and the activation scale slab its routed pairs fill, in one
     kernel straight from the exchanged payload (`exchange_out`, the exchange
-    kernel's [ep, rows, 128] HBM output: pairs in row 0, row-scale bits in
-    row 1). `recv_base`/`mirror_base` [e_total] and `run_base` [ep, g] are the
+    kernel's [ep, rows, 128] output or its first two rows: pairs in row 0,
+    row-scale bits in row 1). `recv_base`/`mirror_base` [e_total] and `run_base` [ep, g] are the
     table kernel's plan tables. Same integers as host.routing_pairs_from_tables
     and the scale slab's drop-mode scatter (every routed pair has a slab row
     of its own). Returns (pos [t_local, topk], mirror_pos, scale slab

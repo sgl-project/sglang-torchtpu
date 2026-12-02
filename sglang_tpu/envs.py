@@ -1029,6 +1029,11 @@ class TpuEnvs:
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_ONEHOT_SLOTS = EnvBool(True)
     # Ship result tiles through the HBM contribution slab instead of from VMEM.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_HBM_STAGING = EnvBool(True)
+    # With HBM staging on: stage result tiles only in push buckets of at least this
+    # many rows per rank; smaller buckets push straight from VMEM. 0 = every bucket.
+    # 33 = decode buckets (<= 32 rows): anvil -0.7..-0.8 us per push at T6, bitwise;
+    # it regressed at 96 rows, so keep larger buckets staged.
+    SGLANG_TPU_DSV41_FUSED_EP_PUSH_HBM_STAGING_MIN_ROWS = EnvInt(0)
     # Visit positions the kernel's own dispatch pushes run ahead of its compute.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_DISPATCH_AHEAD = EnvInt(25)
     # Per-pair scale-slab row scales by one-hot matmul instead of jnp.repeat.
@@ -1071,16 +1076,30 @@ class TpuEnvs:
     # K512 push with the in-op shared expert on its unfused path: run the shared
     # gate_up while the routing exchange's rows are in flight (bit-exact).
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_SPLIT_EXCHANGE = EnvBool(False)
+    # Router top-k: run a 1024-row push step in one row tile (bitwise).
+    SGLANG_TPU_DSV41_ROUTER_1024_ROW_TILE = EnvBool(False)
+    # K512 push: the table kernels write the dispatch segment table flat
+    # (3 * g_local * ep words) instead of [3, g_local, ep] plus an XLA relayout
+    # reshape after the call (plan_kernel_k512; bitwise, same words).
+    SGLANG_TPU_DSV41_PLAN_FLAT_SEG = EnvBool(False)
     # K512 push only: comma-separated local row buckets (e.g. "16,32,48"). A layer
     # whose t_local is below the largest bucket and not in the set runs the push op
     # on the smallest bucket >= t_local; the extra rows get -inf logits (routed
     # nowhere, zero output) and are sliced off. Empty keeps today's shapes.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS = EnvStr("")
+    # K512 push decode trims (bit-exact): at PAD_ROWS buckets the one-pass decode combine skips
+    # unrouted rows; it folds the in-op shared add; the local sort's segment ends
+    # are one masked sum; the split exchange copies the pair kernel's payload rows.
+    SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS = EnvBool(False)
     # K512 push only: run the replicated shared expert inside the push op (FP8
     # per-channel gate/up and down, the SwiGLU clamp) and fold the shared add
     # into the combine, instead of adding the TP1
     # shared expert outside the op. Needs SGLANG_TPU_DSV41_FUSED_EP_DISPATCH=push.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_SHARED_INOP = EnvBool(False)
+    # K512 push with the in-op shared expert on its unfused path: its x quant
+    # takes the routed rowquant's bf16 row absmax of the same rows instead of
+    # reducing x again (push option shared_absmax_reuse; bit-exact).
+    SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE = EnvBool(False)
     # Fused EP TARGET_VERIFY: route only the live requests' verify rows (an idle
     # DP rank routes none). set_live_verify_rows runs before ModelRunner.forward
     # derives the local num_token_non_padded, so without this the count stays at
