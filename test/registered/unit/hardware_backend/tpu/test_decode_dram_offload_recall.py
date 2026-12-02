@@ -6,10 +6,14 @@ prefill computing the prompt, with no page leaked and no lock held."""
 
 import unittest
 from array import array
+from datetime import timedelta
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, create_autospec, patch
 
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
@@ -29,6 +33,9 @@ from sglang_tpu.disaggregation.decode_dram_offload.decode_dram_prefix_offerer im
 from sglang_tpu.disaggregation.decode_dram_offload.dram_offload_hooks import (
     DecodeDramOffloadExtension,
     PrefillDramOffloadExtension,
+)
+from sglang_tpu.disaggregation.decode_dram_offload.host_page_metadata import (
+    register_host_page_metadata,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_prefix_puller import (
     PrefillDramPrefixPuller,
@@ -52,6 +59,7 @@ from sglang_tpu.testing.decode_dram_offload import (
     SWITCH,
     DecodeQueueHooksFixture,
     HostRecallEdgeCasesFixture,
+    PrefillPusherFixture,
     RecallLifecycleFixture,
     decode_manager,
     device_hit,
@@ -67,7 +75,147 @@ from sglang_tpu.testing.decode_dram_offload import (
     sender_on,
 )
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+
+
+def _rank_coordination_worker(rank, store_path):
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{store_path}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        fixture = PrefillPusherFixture()
+        fixture.setUp()
+        ctx = DramOffloadWorkerContext(
+            cache=fixture.cache,
+            host_pool=fixture.host,
+            page_size=1,
+            channel=fixture.mgr,
+            lockstep=RankLockstep(dist.group.WORLD),
+        )
+        push = PrefillDramVictimPusher(ctx)
+        for room, tokens in ((1, fixture.a), (2, fixture.b)):
+            push.note_decode_of(pushed_req(room=room, tokens=tokens), recalled=False)
+        recall = PrefillDramPrefixPuller(ctx)
+        extension = PrefillDramOffloadExtension(recall=recall, push=push)
+        scheduler = SimpleNamespace(
+            tree_cache=fixture.cache,
+            waiting_queue=[],
+            running_batch=SimpleNamespace(is_empty=lambda: True),
+        )
+        queue = SimpleNamespace(queue=[], scheduler=scheduler)
+        fixture.mgr.prefix_req_id.side_effect = lambda room, swa=False: f"{room}#px"
+        fixture.mgr.ask_prefix_pull.return_value = True
+        fixture.mgr.prefix_ready.return_value = None
+        fixture.mgr.take_prefix_offer.return_value = None
+        with (
+            patch.object(dram_offload_hooks, "_extension", return_value=extension),
+            patch.object(ctx.lockstep, "reduce", wraps=ctx.lockstep.reduce) as reduce,
+        ):
+
+            def step():
+                return dram_offload_hooks._move_bootstrapped(
+                    lambda q, dst: [], queue, []
+                )
+
+            # Different local pressure cannot send an idle peer into selection.
+            if rank == 1:
+                fixture.host.capacity = 100000
+            step()
+            assert reduce.call_count == 0
+            assert not push.has_pushes_in_flight()
+
+            req = pushed_req(room=ROOM, tokens=list(range(300, 332)))
+            queue.queue = [req]
+            fixture.mgr.take_prefix_offer.return_value = (
+                (list(range(16)), []) if rank == 0 else None
+            )
+            step()
+            assert reduce.call_count == 1
+            assert not recall._plans and not push.has_pushes_in_flight()
+
+            # The first rank retains its offer until the delayed peer has one.
+            fixture.mgr.take_prefix_offer.return_value = (list(range(16)), [])
+            step()
+            assert ROOM in recall._plans
+            ready = PrefixRegistration(uuid=11, endpoint="10.0.0.2:5")
+            fixture.mgr.prefix_ready.return_value = ready if rank == 0 else None
+            step()
+            assert recall._plans[ROOM].new_indices is None
+
+            # READY arrives on both ranks; one listener drops it between the
+            # status vote and read start. The peer's accepted read still owns
+            # its landing, and both ranks abandon the plan in the same step.
+            fixture.mgr.prefix_ready.side_effect = (
+                [ready, None] if rank == 0 else [ready, ready]
+            )
+            step()
+            assert not recall._plans and len(recall._zombies) == 1
+            queue.queue = []
+            step()
+            assert len(recall._zombies) == 1
+            try:
+                recall.release_all()
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("reset released a pending peer read")
+            fixture.host.transfer.complete("received")
+            step()
+            assert not recall.holds_host_landing_pages()
+            assert fixture.host.used == 16
+
+            # Push retirement cannot be suppressed by the shared idle gate:
+            # an ACK on one rank and pending native reads keep both pins alive.
+            fixture.host.capacity = 32
+            scheduler.running_batch.is_empty = lambda: False
+            step()
+            assert push.has_pushes_in_flight()
+            sent = fixture.mgr.send_victim_push.call_args.kwargs
+            fixture.replies[sent["seq"]] = True if rank == 0 else None
+            fixture.host.transfer.complete("sent")
+            scheduler.running_batch.is_empty = lambda: True
+            step()
+            assert push.has_pushes_in_flight()
+            try:
+                push.release_all()
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("reset released an unacknowledged push")
+            fixture.replies[sent["seq"]] = True
+            step()
+            assert not push.has_pushes_in_flight() and push.stats["stored"] == 1
+
+            # A second victim uses the same shared idle/active transitions;
+            # the delayed ACK is now on the other rank.
+            scheduler.running_batch.is_empty = lambda: False
+            step()
+            assert push.has_pushes_in_flight()
+            sent = fixture.mgr.send_victim_push.call_args.kwargs
+            fixture.replies[sent["seq"]] = True if rank == 1 else None
+            fixture.host.transfer.complete("sent")
+            scheduler.running_batch.is_empty = lambda: True
+            step()
+            assert push.has_pushes_in_flight()
+            fixture.replies[sent["seq"]] = True
+            step()
+            assert not push.has_pushes_in_flight() and push.stats["stored"] == 2
+            push.release_all()
+            recall.release_all()
+    finally:
+        dist.destroy_process_group()
+
+
+class TestRankCoordination(CustomTestCase):
+    def test_delayed_offers_cancelled_reads_and_idle_retirement_on_two_ranks(self):
+        """Use actual CPU collectives to expose divergent collective order
+        and premature landing/source release when listener state differs."""
+        with TemporaryDirectory() as root:
+            mp.spawn(_rank_coordination_worker, args=(f"{root}/store",), nprocs=2)
 
 
 class TestRecallLifecycle(
@@ -76,6 +224,21 @@ class TestRecallLifecycle(
     """The scheduler-step lifecycle of one recall on the prefill: offer, plan,
     allocate at READY, read, agree, insert, and the host pin that keeps the
     recalled pages until admission has taken the request."""
+
+    def test_missing_metadata_discards_the_recall_without_leaking_host_pages(self):
+        mgr = self._scripted()
+        cache, _, puller = self._build(host_capacity=32, mgr=mgr)
+        req = self._req()
+        self._advance_to_pulling(puller, mgr, req)
+        mgr.read_done = True
+        puller.advance([req], waiting_reqs=[])
+        mgr.restore_host_metadata.side_effect = RuntimeError("missing page tags")
+        self.assertFalse(puller.insert_recalled_host_prefix(req))
+        puller.free_settled_host_landings()
+        self.assertEqual(cache.cache_controller.host.available_size(), 32)
+        self.assertEqual(host_hit(cache, list(req.origin_input_ids)), 0)
+        self.assertFalse(puller.holds_host_landing_pages())
+        self.assertEqual(puller.stats["failed"], 1)
 
     def test_recall_runs_from_offer_to_a_pinned_host_node(self):
         mgr = self._scripted()
@@ -571,8 +734,14 @@ class TestPushThenRecallBetweenTwoEngines(CustomTestCase):
     @staticmethod
     def _prefill_step(prefill, reqs):
         """What the bootstrap-queue hook runs before core's step."""
-        prefill.recall.advance(reqs, waiting_reqs=[])
-        prefill.push.advance(serving=True)
+        scheduler = SimpleNamespace(
+            tree_cache=None,
+            waiting_queue=[],
+            running_batch=SimpleNamespace(is_empty=lambda: False),
+        )
+        queue = SimpleNamespace(queue=reqs, scheduler=scheduler)
+        with patch.object(dram_offload_hooks, "_extension", return_value=prefill):
+            dram_offload_hooks._move_bootstrapped(lambda q, dst: [], queue, [])
 
     @staticmethod
     def _commit(prefill, req):
@@ -586,6 +755,50 @@ class TestPushThenRecallBetweenTwoEngines(CustomTestCase):
         """What the decode-queue hook runs every decode iteration."""
         decode.source.settle_offers()
         decode.landing.advance()
+
+    def test_export_failure_releases_prefill_bootstrap_without_a_timeout(self):
+        p, d = self._engine(prefill_manager()), self._engine(decode_manager())
+        prefill = PrefillDramOffloadExtension(
+            recall=PrefillDramPrefixPuller(p.ctx), push=PrefillDramVictimPusher(p.ctx)
+        )
+        register_host_page_metadata(
+            d.host,
+            export=MagicMock(side_effect=RuntimeError("unsealed source")),
+            restore=MagicMock(),
+        )
+        req = pushed_req(room=ROOM, tokens=[1, 2, 3, 4, 5])
+        sender = sender_on(p.mgr)
+        d.mgr.dram_offload_channel.offer_resident_prefix(ROOM, [3, 4])
+        d.mgr.register_decode_request(ROOM, [21, 22, 23], [], None, [PREFILL_INFO])
+        with SWITCH.override(True):
+            self._deliver(d, p)
+        self.assertEqual(sender.poll(), KVPoll.Bootstrapping)
+        self._prefill_step(prefill, [req])
+        with self.assertLogs("sglang_tpu.disaggregation.raiden", level="ERROR"):
+            self._deliver(p, d)
+        self._deliver(d, p)
+        self._prefill_step(prefill, [req])
+        self.assertEqual(sender.poll(), KVPoll.WaitingForInput)
+        self.assertEqual(p.host.used, 0)
+        self.assertFalse(d.mgr.room_has_active_io(ROOM))
+        self.assertFalse(p.mgr.is_failed(ROOM))
+
+    def test_host_eviction_and_local_backup_do_not_forward_old_page_tags(self):
+        d = self._engine(decode_manager())
+        old_tokens, new_tokens = list(range(8)), list(range(100, 108))
+        indices = d.host.alloc(8)
+        radix_host_ops.insert_host_prefix(
+            d.cache, RadixKey(array("q", old_tokens)), indices, 1
+        )
+        d.mgr.dram_offload_channel.restore_host_metadata(list(range(8)), [b"old"] * 8)
+        d.cache.evict_host(8, FULL)
+        self.assertEqual(d.host.used, 0)
+        insert_tokens(d.cache, d.allocator, new_tokens)
+        d.cache.evict(EvictParams(num_tokens=8))
+        self.assertEqual(host_hit(d.cache, new_tokens), 8)
+        self.assertEqual(
+            d.mgr.dram_offload_channel.export_host_metadata(list(range(8))), []
+        )
 
     def test_cold_branch_is_pushed_to_the_decode_and_recalled_when_it_returns(self):
         p, d = self._engine(prefill_manager()), self._engine(decode_manager())
@@ -704,6 +917,15 @@ class TestHybridWindowTravelsWithTheBranch(TestPushThenRecallBetweenTwoEngines):
             source=DecodeDramPrefixOfferer(d.ctx, queue),
         )
         session = list(range(4 * page))
+        full_tags = {i: b"full" + bytes([i]) for i in range(4)}
+        swa_tags = {i: b"window" + bytes([i]) for i in range(2)}
+        expected_full, expected_swa = full_tags.copy(), swa_tags.copy()
+        for pool, tags in ((p.host, full_tags), (p.swa_host, swa_tags)):
+            register_host_page_metadata(
+                pool,
+                export=lambda pages, tags=tags: [tags[i] for i in pages],
+                restore=lambda pages, rows, tags=tags: tags.update(zip(pages, rows)),
+            )
 
         # The prefill holds the session and its last window in host RAM only.
         radix_host_ops.insert_host_prefix(
@@ -721,6 +943,8 @@ class TestHybridWindowTravelsWithTheBranch(TestPushThenRecallBetweenTwoEngines):
         self._deliver(p, d)
         (push,) = d.mgr.dram_offload_channel.received_pushes().values()
         self.assertEqual((len(push.blocks), len(push.swa_blocks)), (4, 2))
+        self.assertEqual(push.page_metadata, list(expected_full.values()))
+        self.assertEqual(push.swa_page_metadata, list(expected_swa.values()))
         for _ in range(decode_dram_victim_receiver._CADENCE):
             self._decode_step(decode)
         self.assertEqual((d.host.used, d.swa_host.used), (len(session), window))
@@ -738,6 +962,8 @@ class TestHybridWindowTravelsWithTheBranch(TestPushThenRecallBetweenTwoEngines):
         self.assertEqual(prefill.push.stats["stored"], 1)
         p.cache.evict_host(len(session), FULL)
         self.assertEqual(p.host.used, 0)
+        full_tags.update({i: b"stale" for i in full_tags})
+        swa_tags.update({i: b"stale" for i in swa_tags})
 
         # The session returns one page longer: the decode offers its four
         # pages with the window that ends there, and the prefill takes both.
@@ -767,6 +993,8 @@ class TestHybridWindowTravelsWithTheBranch(TestPushThenRecallBetweenTwoEngines):
         self._commit(prefill, req)
         self.assertEqual(prefill.recall.stats["pulled_tokens"], len(session))
         self.assertEqual((p.host.used, p.swa_host.used), (len(session), window))
+        self.assertEqual(full_tags, expected_full)
+        self.assertEqual(swa_tags, expected_swa)
 
 
 class TestReceivedPagesBackUpDeviceOnlyNodes(CustomTestCase):
