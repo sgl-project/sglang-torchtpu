@@ -67,9 +67,23 @@ def write_swa_pages(
             buckets=prep.SWA_PACK_TOKENS,
         ):
             prepared = prep.swa_pack(banks, records, values)
+    sc_pack = prepared is None and plan is not None and _sc_pack(records.shape[0])
+    # SC pack: the TensorCore only widens each BF16 to one 32-bit word; the
+    # SparseCore writer gathers each pair's two token rows and packs them.
+    wide = None
+    if sc_pack:
+        wide = jax.lax.bitcast_convert_type(values, jnp.uint16).astype(jnp.int32)
+        # Whole (8, 128) tiles for the SC gather source; row indices are < T.
+        wide = jnp.pad(wide, ((0, -wide.shape[0] % 8), (0, 0)))
     result, base = [], 0
     for bank in banks:
         capacity = bank.shape[0] * page_size
+        if sc_pack:
+            result.append(
+                _write_planned_sc(bank, plan[len(result)], wide, mesh, lanes, cores)
+            )
+            base += capacity
+            continue
         if prepared is not None:
             destinations, masks, words = prepared[len(result)]
         elif plan is not None:
@@ -171,6 +185,188 @@ def write_swa_pages(
         result.append(jax.freeze(owner))
         base += capacity
     return (result[0], result[1]) if isinstance(pages, tuple) else result[0]
+
+
+_SC_PACK_LOGGED: set = set()
+
+
+# Decode-sized publishes only: there one writer block of lanes slots holds the
+# records. An extend publish (thousands of consecutive tokens) activates every
+# block and is unmeasured, so it keeps the TensorCore pack.
+SC_PACK_MAX_ROWS = 128
+
+
+def _sc_pack(tokens: int) -> bool:
+    """SGLANG_TPU_DSV41_SWA_SC_PACK (planned publishes of <= SC_PACK_MAX_ROWS
+    rows only); logs once per rows."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    used = (
+        bool(tpu_envs.SGLANG_TPU_DSV41_SWA_SC_PACK.get()) and tokens <= SC_PACK_MAX_ROWS
+    )
+    if (tokens, used) not in _SC_PACK_LOGGED:
+        _SC_PACK_LOGGED.add((tokens, used))
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[dsv41] site=swa_sc_pack used=%s rows=%d", used, tokens
+        )
+    return used
+
+
+def _sc_pack_rows(bank_plan, lanes, cores):
+    """Per sorted slot: (destination pair or -1, BF16-half mask, low and high
+    value rows), padded to whole writer blocks.
+
+    The rows reproduce `_planned_prepare`'s words: an even slot packs its own
+    token low and its partner (the next slot) high when the pair has one; an
+    odd slot packs itself high. A half the mask drops reads the slot's own row,
+    and padding slots read real rows too (an ignored gather lane is not relied
+    on), so every gathered row is in range.
+    """
+    order, even, has_odd, destinations, masks = bank_plan
+    n = order.shape[0]
+    padding = -n % (lanes * cores)
+    next_order = jnp.concatenate((order[1:], order[:1]))
+    low = order
+    high = jnp.where(even & has_odd, next_order, order)
+    spare = jnp.arange(padding, dtype=jnp.int32) % n
+    destinations = jnp.pad(destinations, (0, padding), constant_values=-1)
+    # A writer block (one lane vector) that writes no pair gathers nothing: its
+    # rows are -1 and the kernel skips it. Most blocks are padding at decode
+    # (lanes x cores slots for a handful of records), and gathering their spare
+    # rows would compete for HBM with the TensorCore. Blocks that write keep a
+    # real row in every lane.
+    written = jnp.repeat(jnp.max(destinations.reshape(-1, lanes), axis=1) >= 0, lanes)
+    return (
+        destinations,
+        jnp.pad(masks, (0, padding)),
+        jnp.where(written, jnp.concatenate((low, spare)), -1),
+        jnp.where(written, jnp.concatenate((high, spare)), -1),
+    )
+
+
+def _write_planned_sc(bank, bank_plan, wide, mesh, lanes, cores):
+    """`write_swa_pages`' planned publish of one bank, packing on SparseCore.
+
+    ``wide`` is [T,512] INT32, each BF16 value's bits in the low half. Per
+    writer block the SparseCore gathers the low and high token rows by index,
+    packs ``low | high << 16`` and applies each slot's BF16-half mask while it
+    read-modify-writes the pair's word row, so the TensorCore no longer gathers,
+    packs, pads or broadcasts masks per layer. Bitwise equal to the
+    `_planned_prepare` path: the same word reaches the same row.
+    """
+    destinations, masks, low_rows, high_rows = _sc_pack_rows(bank_plan, lanes, cores)
+    owner = jax.new_ref(bank)
+
+    def kernel(dst_ref, mask_ref, low_ref, high_ref, wide_ref, owner_ref, *scratch):
+        old_ref, low_buf, high_buf, sem = scratch
+        core = jax.lax.axis_index((mesh.core_axis_name, mesh.subcore_axis_name))
+        cache = owner_ref.bitcast(jnp.int32)
+
+        def body(destinations_ref, masks_ref, lows_ref, highs_ref):
+            destinations = destinations_ref[...]
+            masks = masks_ref[...]
+            gathers = [
+                pltpu.make_async_copy(
+                    wide_ref.at[plsc.Indices(rows_ref[...])], buf, sem.at[lanes + k]
+                )
+                for k, (rows_ref, buf) in enumerate(
+                    ((lows_ref, low_buf), (highs_ref, high_buf))
+                )
+            ]
+            active = (
+                lows_ref[...][0] >= 0
+            )  # -1 rows mark a block that writes nothing (_sc_pack_rows)
+
+            @pl.when(active)
+            def start_gathers():
+                for gather in gathers:
+                    gather.start()
+
+            reads, writes = [], []
+            for i in range(lanes):
+                pair = jnp.maximum(destinations[i], 0)
+                cache_row = cache.at[
+                    pair // cache.shape[1], pl.ds(pair % cache.shape[1], 1), :
+                ]
+                partial = (destinations[i] >= 0) & (masks[i] != -1)
+                read = pltpu.make_async_copy(
+                    cache_row, old_ref.at[pl.ds(i, 1), :], sem.at[i]
+                )
+                reads.append((partial, read))
+                writes.append(
+                    (
+                        destinations[i] >= 0,
+                        pltpu.make_async_copy(
+                            old_ref.at[pl.ds(i, 1), :], cache_row, sem.at[i]
+                        ),
+                    )
+                )
+
+                @pl.when(partial)
+                def start_read(read=read):
+                    read.start()
+
+            @pl.when(active)
+            def wait_gathers():
+                for gather in gathers:
+                    gather.wait()
+
+            words = low_buf[...] | (high_buf[...] << 16)
+            for i, (partial, read) in enumerate(reads):
+
+                @pl.when(partial)
+                def wait_read(read=read):
+                    read.wait()
+
+                mask = masks[i]
+                rows = pl.ds(i, 1)
+                old_ref[rows, :] = (old_ref[rows, :] & ~mask) | (
+                    words[i : i + 1] & mask
+                )
+            for valid, write in writes:
+
+                @pl.when(valid)
+                def start_write(write=write):
+                    write.start()
+
+            for valid, write in writes:
+
+                @pl.when(valid)
+                def wait_write(write=write):
+                    write.wait()
+
+        pltpu.emit_pipeline(
+            body,
+            grid=(destinations.shape[0] // (lanes * cores),),
+            tiling=pltpu.Tiling.SPARSE_CORE,
+            in_specs=tuple(
+                pl.BlockSpec((lanes,), lambda b: (b * cores + core,)) for _ in range(4)
+            ),
+        )(dst_ref, mask_ref, low_ref, high_ref)
+
+    cast(
+        Callable[..., tuple[()]],
+        pl.kernel(
+            kernel,
+            mesh=mesh,
+            out_type=(),
+            scratch_types=(
+                pltpu.VMEM((lanes, 512), jnp.int32),
+                pltpu.VMEM((lanes, 512), jnp.int32),
+                pltpu.VMEM((lanes, 512), jnp.int32),
+                pltpu.SemaphoreType.DMA((lanes + 2,)),
+            ),
+            compiler_params=pltpu.CompilerParams(
+                use_tc_tiling_on_sc=True,
+                needs_layout_passes=True,
+                disable_bounds_checks=True,
+            ),
+            name="write_swa_owned_pages_sc_pack",
+        ),
+    )(destinations, masks, low_rows, high_rows, wide, owner)
+    return jax.freeze(owner)
 
 
 def _native_prepare(records, values, *, base, capacity, page_size, lanes_cores):

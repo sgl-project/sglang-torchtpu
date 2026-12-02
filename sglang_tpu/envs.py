@@ -494,6 +494,11 @@ class TpuEnvs:
     # DeepSeek-V4.1 SWA publish: sort and pair a forward's write records once,
     # in its first layer, instead of in every layer.
     SGLANG_TPU_DSV41_SWA_PUBLISH_PLAN = EnvBool(False)
+    # With SWA_PUBLISH_PLAN: the SparseCore writer gathers each token pair's two
+    # value rows and packs them itself (paged_swa._write_planned_sc), so a
+    # layer's publish runs one TensorCore widen instead of the pad / gather /
+    # pack / mask broadcast. Same words in the same rows (bitwise).
+    SGLANG_TPU_DSV41_SWA_SC_PACK = EnvBool(False)
     # DeepSeek-V4.1 request window: size an extend's SWA row moves to the rank's
     # request slots instead of the fixed extend batch (torch_compile_max_bs).
     SGLANG_TPU_DSV41_SWA_PLAN_TRIM = EnvBool(False)
