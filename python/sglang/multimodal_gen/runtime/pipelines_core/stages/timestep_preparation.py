@@ -14,6 +14,7 @@ from typing import Any, Callable, Tuple
 
 import torch
 
+from sglang.multimodal_gen.configs.utils import optional_positive_finite_float
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     get_or_create_request_scheduler,
@@ -34,13 +35,6 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 
-def _takes_keyword(fn: Callable, name: str) -> bool:
-    return any(
-        param.name == name or param.kind is inspect.Parameter.VAR_KEYWORD
-        for param in inspect.signature(fn).parameters.values()
-    )
-
-
 @dataclass(frozen=True)
 class TimestepPreparationFingerprint:
     num_inference_steps: int
@@ -50,6 +44,8 @@ class TimestepPreparationFingerprint:
     height: int | None
     width: int | None
     num_frames: int | None
+    flow_shift: float | None
+    rollout: bool
 
 
 class TimestepPreparationStage(PipelineStage):
@@ -125,14 +121,27 @@ class TimestepPreparationStage(PipelineStage):
         for callee in self.prepare_extra_set_timesteps_kwargs:
             key, value = callee(batch, server_args)
             assert isinstance(key, str)
-            if value is None and not _takes_keyword(scheduler.set_timesteps, key):
-                # None asks for the scheduler's own value, which a scheduler
-                # without the parameter keeps anyway (e.g. the flow-match Euler
-                # scheduler a rollout request maps a shift-taking one to).
-                continue
             extra_set_timesteps_kwargs[key] = value
             if key == "mu":
                 batch.extra["mu"] = value
+
+        # The request's flow shift is set_timesteps' shift, unless the pipeline
+        # passes its own above. A scheduler that takes no shift, or ignores it
+        # for a resolution-dependent one, refuses it; so does the flow-match
+        # Euler scheduler a rollout request maps the serving one to.
+        flow_shift = optional_positive_finite_float(batch.flow_shift, "flow_shift")
+        if flow_shift is not None and "shift" not in extra_set_timesteps_kwargs:
+            if "shift" not in inspect.signature(
+                scheduler.set_timesteps
+            ).parameters or getattr(
+                getattr(scheduler, "config", None), "use_dynamic_shifting", False
+            ):
+                raise ValueError(
+                    f"flow_shift: this pipeline's "
+                    f"{'rollout ' if batch.rollout else ''}scheduler "
+                    f"({type(scheduler).__name__}) takes no per-request shift"
+                )
+            extra_set_timesteps_kwargs["shift"] = flow_shift
 
         # Handle custom timesteps or sigmas
         if timesteps is not None and sigmas is not None:
@@ -196,6 +205,8 @@ class TimestepPreparationStage(PipelineStage):
             height=batch.height,
             width=batch.width,
             num_frames=batch.num_frames,
+            flow_shift=batch.flow_shift,
+            rollout=bool(batch.rollout),
         )
 
     def verify_input(self, batch: Req, server_args: ServerArgs) -> VerificationResult:

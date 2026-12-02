@@ -324,8 +324,19 @@ class Wan2_2_TI2V_5B_SamplingParam(Wan2_2_Base_SamplingParams):
 
 
 @dataclass
+class Wan2_2_A14B_SamplingParams(Wan2_2_Base_SamplingParams):
+    """Wan2.2 A14B: a high-noise and a low-noise expert."""
+
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        # The high-to-low-noise expert switch (a fraction of the train timesteps),
+        # else the checkpoint's model_index.json value.
+        return super().video_request_extra_fields() | {"boundary_ratio"}
+
+
+@dataclass
 class Wan2_2_T2V_A14B_SamplingParam(
-    _WanT2VResolutionAlignment, Wan2_2_Base_SamplingParams
+    _WanT2VResolutionAlignment, Wan2_2_A14B_SamplingParams
 ):
     guidance_scale: float = 4.0  # high_noise
     guidance_scale_2: float = 3.0  # low_noise
@@ -344,15 +355,9 @@ class Wan2_2_T2V_A14B_SamplingParam(
         ]
     )
 
-    @classmethod
-    def video_request_extra_fields(cls) -> frozenset[str]:
-        # The high-to-low-noise expert switch (a fraction of the train timesteps),
-        # else the checkpoint's model_index.json value.
-        return super().video_request_extra_fields() | {"boundary_ratio"}
-
 
 @dataclass
-class Wan2_2_I2V_A14B_SamplingParam(Wan2_2_Base_SamplingParams):
+class Wan2_2_I2V_A14B_SamplingParam(Wan2_2_A14B_SamplingParams):
     guidance_scale: float = 3.5  # high_noise
     guidance_scale_2: float = 3.5  # low_noise
     num_inference_steps: int = 40
@@ -547,7 +552,7 @@ def _synthetic_driving_video_frames(num_frames: int) -> np.ndarray:
 
 
 @dataclass
-class Turbo_Wan2_2_I2V_A14B_SamplingParam(Wan2_2_Base_SamplingParams):
+class Turbo_Wan2_2_I2V_A14B_SamplingParam(Wan2_2_A14B_SamplingParams):
     guidance_scale: float = 3.5  # high_noise
     guidance_scale_2: float = 3.5  # low_noise
     num_inference_steps: int = 4
