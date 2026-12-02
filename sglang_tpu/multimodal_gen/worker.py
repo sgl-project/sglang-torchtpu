@@ -35,6 +35,15 @@ def install_runtime_patches() -> None:
     qwen_image21.install()
     wan_animate_2.install()
 
+    from sglang_tpu.envs import envs
+
+    # The kernel's hooks come from the sglang.multimodal_gen.plugins entry
+    # point; a worker that enables it without them refuses to start.
+    if envs.SGLANG_TPU_ENABLE_WAN_MEGAKERNEL.get():
+        from sglang_tpu.multimodal_gen import hooks
+
+        hooks.require_wan_megakernel_hooks()
+
 
 def _wants_ulysses_overlap_flags() -> bool:
     """Whether this worker serves the MiniMax-H3 head-group pipeline: an H3
@@ -77,15 +86,6 @@ def apply_libtpu_flags() -> None:
     appended = _override_libtpu_flags(LIBTPU_FLAGS)
     if appended:
         logger.info("diffusion worker appended libtpu flags: %s", " ".join(appended))
-
-    from sglang_tpu.envs import envs
-
-    # The kernel's hooks come from the sglang.multimodal_gen.plugins entry
-    # point; a worker that enables it without them refuses to start.
-    if envs.SGLANG_TPU_ENABLE_WAN_MEGAKERNEL.get():
-        from sglang_tpu.multimodal_gen import hooks
-
-        hooks.require_wan_megakernel_hooks()
 
 
 def configure_compile_cache() -> None:
