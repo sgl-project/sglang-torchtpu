@@ -44,6 +44,7 @@ from sglang_tpu.kernels.decode_collective_bridges import (
 
 _W8_CID_BASE = 40
 _W8_LOCK = Lock()
+CHIP_B2_SUPPORTS_NEXT_IN_PACKED_I32: bool = True
 
 _MOE_POST_FINAL_NORM_OPS: dict[tuple[int, bool, bool], Callable] = {}
 _MOE_TO_ATTN_QKV_EPI_OPS: dict[tuple[int, bool, bool, bool], Callable] = {}
@@ -5329,7 +5330,12 @@ def _ag_chip_sharded_half_col_xor1(
     from jax.experimental.pallas import tpu as pltpu
 
     is_3d_out = len(out_full_ref.shape) == 3
-    hidden = out_full_ref.shape[1] * out_full_ref.shape[2] if is_3d_out else out_full_ref.shape[1]
+    is_packed_i32_3d = is_3d_out and out_full_ref.dtype == jnp.int32
+    hidden = (
+        out_full_ref.shape[1] * (512 if is_packed_i32_3d else out_full_ref.shape[2])
+        if is_3d_out
+        else out_full_ref.shape[1]
+    )
     r_pair = int(r_pair_in) if r_pair_in is not None else pair_ref.shape[0]
     half_h = hidden // 2
     half_tiles = out_full_ref.shape[1] // 2 if is_3d_out else 0
@@ -5340,7 +5346,11 @@ def _ag_chip_sharded_half_col_xor1(
     other_side = jnp.int32(1) - side
     chip = me >> jnp.int32(1)
     side_c0 = pl.multiple_of(side * half_h, 128)
-    side_t0 = pl.multiple_of(side * half_tiles, 16) if is_3d_out else 0
+    t3d_align = (
+        16 if (half_tiles % 16 == 0)
+        else (8 if (half_tiles % 8 == 0) else (4 if (half_tiles % 4 == 0) else (2 if (half_tiles % 2 == 0) else 1)))
+    ) if is_3d_out else 1
+    side_t0 = pl.multiple_of(side * half_tiles, t3d_align) if is_3d_out else 0
     ag_w = min(half_h, 1024 if r_pair <= 16 else 512)
 
     if _use_tp16_parallel_xyz_ag(
@@ -5434,7 +5444,7 @@ def _ag_chip_sharded_half_col_xor1(
                     [ag_3d_buf[2 * p, :, c_l], ag_3d_buf[2 * p + 1, :, c_l]], axis=0
                 )
     else:
-        _ag_ral = 32 if out_full_ref.dtype == jnp.float8_e4m3fn else 16
+        _ag_ral = 32 if out_full_ref.dtype == jnp.float8_e4m3fn else (8 if is_packed_i32_3d else 16)
         if out_full_ref.dtype == jnp.float8_e4m3fn and (r_pair < 32 or r_pair % 32 != 0):
             raise ValueError(
                 f"FP8 2D half-col AG requires r_pair >= 32 divisible by 32, got {r_pair}"
@@ -7681,7 +7691,24 @@ def _run_chip_sharded_post_fast_core(
     is_tp2_wpost = pair_cols == hidden
     r_align = 16 if (r_pair % 16 == 0) else 8
 
+    next_in_is_3d_i32 = (
+        out_next_full_ref is not None
+        and len(out_next_full_ref.shape) == 3
+        and out_next_full_ref.dtype == jnp.int32
+    )
     next_in_fp8 = out_next_full_ref is not None and out_next_full_ref.dtype == jnp.float8_e4m3fn
+    if next_in_is_3d_i32 and (
+        r_pair < 8
+        or r_pair % 8 != 0
+        or half_h % 512 != 0
+        or next_in_fp8_act_scale is None
+        or float(next_in_fp8_act_scale) <= 0.0
+    ):
+        raise ValueError(
+            "Packed int32 FP8 3D out_next_full_ref requires r_pair>=8 (%8==0), "
+            f"half_h%512==0, and next_in_fp8_act_scale>0, got r_pair={r_pair}, "
+            f"half_h={half_h}, act_scale={next_in_fp8_act_scale}"
+        )
     if next_in_fp8 and (
         r_pair < 32
         or r_pair % 32 != 0
@@ -7692,13 +7719,19 @@ def _run_chip_sharded_post_fast_core(
             "FP8 out_next_full_ref requires r_pair>=32 (%32==0) and next_in_fp8_act_scale>0, "
             f"got r_pair={r_pair}, act_scale={next_in_fp8_act_scale}"
         )
-    next_in_ral = 32 if next_in_fp8 else 16
-    next_in_inv_mult = jnp.float32(1.0 / float(next_in_fp8_act_scale)) if next_in_fp8 else None
+    next_in_ral = 32 if next_in_fp8 else (8 if next_in_is_3d_i32 else 16)
+    next_in_is_quant = next_in_fp8 or next_in_is_3d_i32
+    next_in_inv_mult = jnp.float32(1.0 / float(next_in_fp8_act_scale)) if next_in_is_quant else None
+    half_i32_tiles = half_h // 512 if next_in_is_3d_i32 else 0
+    t3d_align = (
+        16 if (half_i32_tiles % 16 == 0)
+        else (8 if (half_i32_tiles % 8 == 0) else (4 if (half_i32_tiles % 4 == 0) else (2 if (half_i32_tiles % 2 == 0) else 1)))
+    ) if next_in_is_3d_i32 else 1
 
     def _quant_next_in(nn):
         return (
             jnp.clip(nn, jnp.float32(-448.0), jnp.float32(448.0)).astype(jnp.float8_e4m3fn)
-            if next_in_fp8
+            if next_in_is_quant
             else nn.astype(jnp.bfloat16)
         )
 
@@ -7708,7 +7741,17 @@ def _run_chip_sharded_post_fast_core(
     chip = me >> jnp.int32(1)
     chip_r0 = pl.multiple_of(chip * r_pair, r_align)
     chip_r0_next = pl.multiple_of(chip * r_pair, next_in_ral)
+    next_in_side_t0 = pl.multiple_of(side * half_i32_tiles, t3d_align) if next_in_is_3d_i32 else 0
     is_even = side == jnp.int32(0)
+
+    def _store_next_in_chunk(r_sl, c_g, off: int, cw: int, nn) -> None:
+        if next_in_is_3d_i32:
+            q8 = _quant_next_in(nn)
+            out_next_full_ref[
+                r_sl, pl.ds(next_in_side_t0 + (off // 512), cw // 512), :
+            ] = pltpu.bitcast(q8.reshape(q8.shape[0], cw // 128, 128), jnp.int32)
+        else:
+            out_next_full_ref[r_sl, c_g] = _quant_next_in(nn)
 
     if not skip_barrier_wait:
         _wait_barrier(world_size)
@@ -7823,7 +7866,7 @@ def _run_chip_sharded_post_fast_core(
                     if round_stream_bf16_for_norm:
                         ns = ns.astype(jnp.bfloat16).astype(jnp.float32)
                     s_buf[:, c_oth] = ns
-                    if out_next_full_ref is None or r_pair == 8:
+                    if out_next_full_ref is None or (r_pair == 8 and not next_in_is_3d_i32):
                         ns_oth_list.append(ns)
                     nv = ns * next_in_gain_ref[0:1, c_oth] if next_in_scale_input else ns
                     oth_n_sq = oth_n_sq + _fold_cols_to_128(nv * nv)
@@ -7835,16 +7878,17 @@ def _run_chip_sharded_post_fast_core(
                     * jnp.float32(1.0 / hidden)
                     + jnp.float32(next_in_eps)
                 )
-                if out_next_full_ref is not None and r_pair >= 16:
+                if out_next_full_ref is not None and (r_pair >= 16 or next_in_is_3d_i32):
+                    inv_n_out = inv_n * next_in_inv_mult if next_in_is_quant else inv_n
                     for idx_c, (off, cw) in enumerate(half_spans):
                         c_own = pl.ds(pl.multiple_of(own_c0 + off, 128), cw)
                         ng = next_in_gain_ref[0:1, c_own]
                         nn = (
-                            (ns_own_list[idx_c] * ng) * inv_n
+                            (ns_own_list[idx_c] * ng) * inv_n_out
                             if next_in_scale_input
-                            else (ns_own_list[idx_c] * inv_n) * ng
+                            else (ns_own_list[idx_c] * inv_n_out) * ng
                         )
-                        out_next_full_ref[pl.ds(chip_r0, r_pair), c_own] = nn.astype(jnp.bfloat16)
+                        _store_next_in_chunk(pl.ds(chip_r0_next, r_pair), c_own, off, cw, nn)
                 else:
                     for idx_c, (off, cw) in enumerate(half_spans):
                         c_own = pl.ds(pl.multiple_of(own_c0 + off, 128), cw)
@@ -7926,13 +7970,13 @@ def _run_chip_sharded_post_fast_core(
                     + jnp.float32(next_in_eps)
                 )
                 if out_next_full_ref is not None:
-                    inv_n_out = inv_n * next_in_inv_mult if next_in_fp8 else inv_n
+                    inv_n_out = inv_n * next_in_inv_mult if next_in_is_quant else inv_n
                     for off, cw in half_spans:
                         c_own = pl.ds(pl.multiple_of(own_c0 + off, 128), cw)
                         sv = s_buf[:, c_own]
                         ng = next_in_gain_ref[0:1, c_own]
                         nn = (sv * ng) * inv_n_out if next_in_scale_input else (sv * inv_n_out) * ng
-                        out_next_full_ref[pl.ds(chip_r0_next, r_pair), c_own] = _quant_next_in(nn)
+                        _store_next_in_chunk(pl.ds(chip_r0_next, r_pair), c_own, off, cw, nn)
                 else:
                     for off, cw in _tile_spans(hidden, 512):
                         c_sl = pl.ds(pl.multiple_of(off, 128), cw)
@@ -8245,12 +8289,13 @@ def _run_chip_sharded_post_fast_core(
             + jnp.float32(next_in_eps)
         )
         if out_next_full_ref is not None:
+            inv_n_out = inv_n * next_in_inv_mult if next_in_is_quant else inv_n
             for sub_i, (off, cw) in enumerate(half_spans):
                 c_g = pl.ds(pl.multiple_of(side_c0 + off, 128), cw)
                 sv = lax.select(is_even, ns_chunks[sub_i], ns_chunks[n_half_blks + sub_i])
                 ng = next_in_gain_ref[0:1, c_g]
-                nn = (sv * ng) * inv_n if next_in_scale_input else (sv * inv_n) * ng
-                out_next_full_ref[pl.ds(chip_r0, r_pair), c_g] = nn.astype(jnp.bfloat16)
+                nn = (sv * ng) * inv_n_out if next_in_scale_input else (sv * inv_n_out) * ng
+                _store_next_in_chunk(pl.ds(chip_r0_next, r_pair), c_g, off, cw, nn)
         else:
             for idx_c, (off, cw) in enumerate(half_spans):
                 c_sl = pl.ds(pl.multiple_of(off, 128), cw)
@@ -8317,14 +8362,14 @@ def _run_chip_sharded_post_fast_core(
             jnp.sum(lo_n_sq + hi_n_sq, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
             + jnp.float32(next_in_eps)
         )
-        if out_next_full_ref is not None and r_pair >= 16:
-            inv_n_out = inv_n * next_in_inv_mult if next_in_fp8 else inv_n
+        if out_next_full_ref is not None and (r_pair >= 16 or next_in_is_3d_i32):
+            inv_n_out = inv_n * next_in_inv_mult if next_in_is_quant else inv_n
             for off, cw in half_spans:
                 c_g = pl.ds(pl.multiple_of(side_c0 + off, 128), cw)
                 sv = s_buf[:, c_g]
                 ng = next_in_gain_ref[0:1, c_g]
                 nn = (sv * ng) * inv_n_out if next_in_scale_input else (sv * inv_n_out) * ng
-                out_next_full_ref[pl.ds(chip_r0_next, r_pair), c_g] = _quant_next_in(nn)
+                _store_next_in_chunk(pl.ds(chip_r0_next, r_pair), c_g, off, cw, nn)
         else:
             for off, cw in _tile_spans(hidden, 1024 if r_pair <= 16 else 512):
                 c_sl = pl.ds(pl.multiple_of(off, 128), cw)
@@ -8366,14 +8411,14 @@ def _run_chip_sharded_post_fast_core(
                 + jnp.float32(next_in_eps)
             )
             if out_next_full_ref is not None:
-                inv_n_out = inv_n * next_in_inv_mult if next_in_fp8 else inv_n
+                inv_n_out = inv_n * next_in_inv_mult if next_in_is_quant else inv_n
                 rs_go = pl.ds(pl.multiple_of(chip_r0_next + r0, next_in_ral), bm_p)
                 for c0 in range(0, half_h, col_blk):
                     c_g = pl.ds(pl.multiple_of(side_c0 + c0, 128), col_blk)
                     sv = s_buf[rs, c_g]
                     ng = next_in_gain_ref[0:1, c_g]
                     nn = (sv * ng) * inv_n_out if next_in_scale_input else (sv * inv_n_out) * ng
-                    out_next_full_ref[rs_go, c_g] = _quant_next_in(nn)
+                    _store_next_in_chunk(rs_go, c_g, c0, col_blk, nn)
             else:
                 for c0 in range(0, hidden, col_blk):
                     c_sl = pl.ds(c0, col_blk)
@@ -8580,14 +8625,15 @@ def _run_chip_b2_vmem_core(
         ),
         tok_d2d2_send=tok_d2d2_send,
         tok_d2d2_recv=tok_d2d2_recv,
-        out_next_full_ref=next_in_vmem if r_pair >= 16 else None,
+        out_next_full_ref=next_in_vmem if (r_pair >= 16 or (len(next_in_vmem.shape) == 3 and next_in_vmem.dtype == jnp.int32)) else None,
         skip_barrier_wait=skip_barrier_wait,
         skip_stream_load=skip_stream_load,
         next_in_fp8_act_scale=next_in_fp8_act_scale,
     )
+    next_in_is_packed_3d = len(next_in_vmem.shape) == 3 and next_in_vmem.dtype == jnp.int32
     next_in_fp8_scale = (
         float(next_in_fp8_act_scale)
-        if (next_in_vmem.dtype == jnp.float8_e4m3fn and next_in_fp8_act_scale is not None)
+        if ((next_in_vmem.dtype == jnp.float8_e4m3fn or next_in_is_packed_3d) and next_in_fp8_act_scale is not None)
         else 1.0
     )
 
@@ -8667,14 +8713,15 @@ def _run_chip_b2_vmem_core(
     else:
         d2d2_cb = lambda: _dma_wait(w_qkv_buf, w_qkv_sem.at[0])
 
+    use_pair_copy = r_pair == 8 and not next_in_is_packed_3d
     _ag_chip_sharded_half_col_xor1(
-        next_in_pair if r_pair == 8 else None, next_in_vmem,
+        next_in_pair if use_pair_copy else None, next_in_vmem,
         eff_in_s, eff_in_r, in_d2d2_send, in_d2d2_recv,
         me=me, world_size=world_size, ag_3d_buf=ag_3d_buf,
         during_ici_fn=during_in_ici_fn,
         during_d2d2_fn=d2d2_cb,
         r_pair_in=r_pair,
-        copy_local_from_pair=(r_pair == 8),
+        copy_local_from_pair=use_pair_copy,
         during_ici_early=(during_in_ici_early or (world_size == 8 and r_pair >= 32)),
     )
 
@@ -8808,6 +8855,7 @@ def moe_to_attn_chip_sharded_bridge_jax(
     k_scale: float = 1.0,
     v_scale: float = 1.0,
     next_in_fp8_act_scale: float | None = None,
+    next_in_packed_i32: bool = False,
     collective_id: int = _W8_CID_BASE + 9,
     interpret: bool = False,
 ):
@@ -8842,7 +8890,21 @@ def moe_to_attn_chip_sharded_bridge_jax(
             f"stream={stream_chip.shape}, moe_out={moe_out.shape}, sharded_moe_in={sharded_moe_in}"
         )
     has_rope = bool(fuse_qkv_epi and cos_sin_step is not None)
-    if next_in_fp8_act_scale is not None and (
+    half_h = hidden // 2
+    if next_in_packed_i32:
+        if (
+            r_pair < 8
+            or r_pair % 8 != 0
+            or half_h % 512 != 0
+            or next_in_fp8_act_scale is None
+            or float(next_in_fp8_act_scale) <= 0.0
+        ):
+            raise ValueError(
+                "Packed int32 FP8 next_in Bridge 2b requires r_pair>=8 (%8==0), "
+                f"half_h%512==0, and next_in_fp8_act_scale>0, got r_pair={r_pair}, "
+                f"half_h={half_h}, act_scale={next_in_fp8_act_scale}"
+            )
+    elif next_in_fp8_act_scale is not None and (
         r_pair < 32
         or r_pair % 32 != 0
         or float(next_in_fp8_act_scale) <= 0.0
@@ -8851,12 +8913,16 @@ def moe_to_attn_chip_sharded_bridge_jax(
             "FP8 next_in Bridge 2b requires r_pair>=32 (%32==0) and next_in_fp8_act_scale>0, "
             f"got r_pair={r_pair}, act_scale={next_in_fp8_act_scale}"
         )
-    next_in_dtype = jnp.float8_e4m3fn if next_in_fp8_act_scale is not None else jnp.bfloat16
+    next_in_shape = (rows, hidden // 512, 128) if next_in_packed_i32 else (rows, hidden)
+    next_in_dtype = (
+        jnp.int32
+        if next_in_packed_i32
+        else (jnp.float8_e4m3fn if next_in_fp8_act_scale is not None else jnp.bfloat16)
+    )
     cs_in = cos_sin_step[:rows] if (has_rope and cos_sin_step.shape[0] != rows) else cos_sin_step
     _, qkv_cols = next_w_qkv_w8k.shape
     _, gate_cols = next_w_gate_w8k.shape
     pair_cols = 2 * post_cols
-    half_h = hidden // 2
     vmem, hbm, sem = pltpu.VMEM, pltpu.HBM, pltpu.SemaphoreType.DMA
     v_sp, h_sp = pl.BlockSpec(memory_space=vmem), pl.BlockSpec(memory_space=hbm)
 
@@ -8913,8 +8979,8 @@ def moe_to_attn_chip_sharded_bridge_jax(
             vmem((hidden, qkv_cols), next_w_qkv_w8k.dtype),
             vmem((hidden, gate_cols), next_w_gate_w8k.dtype),
             vmem((r_pair, hidden), jnp.float32),
-            vmem((8, hidden) if r_pair == 8 else (8, 128), jnp.bfloat16),
-            vmem((rows, hidden), next_in_dtype),
+            vmem((8, hidden) if (r_pair == 8 and not next_in_packed_i32) else (8, 128), jnp.bfloat16),
+            vmem(next_in_shape, next_in_dtype),
             vmem((rows, qkv_cols) if fuse_qkv_epi else (8, 128), jnp.bfloat16),
             vmem((in_r, k_in) if sharded_moe_in else (8, 128), jnp.bfloat16),
             vmem(moe_full_sh, jnp.bfloat16),
@@ -8923,7 +8989,7 @@ def moe_to_attn_chip_sharded_bridge_jax(
             vmem((r_pair, half_h) if (is_tp2_wpost or r_pair >= 16) else (rows, pair_cols), jnp.bfloat16),
             vmem((r_pair, hidden), jnp.bfloat16),
             vmem((n_chips, 8, pair_cols) if (r_pair == 8 and not is_tp2_wpost) else (8, 128), jnp.bfloat16),
-            vmem((n_chips, 8, half_h) if r_pair == 8 else (8, 128), jnp.bfloat16),
+            vmem((n_chips, 8, half_h) if (r_pair == 8 and not next_in_packed_i32) else (8, 128), jnp.bfloat16),
             sem((1,)),
             sem((1,)),
             sem((1,)),
