@@ -1120,7 +1120,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         self,
         attention_metadata: Any,
         input_ids: torch.Tensor,
-        _positions: torch.Tensor,
+        positions: torch.Tensor | None,
         forward_batch: Any,
         *_args: Any,
         **_kwargs: Any,
@@ -1135,6 +1135,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             forward_batch.capture_hidden_mode,
             forward_batch.batch_size,
             input_ids.shape[0],
+            tuple(positions.shape[:-1]) if positions is not None else None,
             logits_output_mode,
         )
         return key
@@ -2404,13 +2405,14 @@ class Qwen3VLDecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         self,
         attention_metadata: Any,
         input_ids: torch.Tensor | None,
-        positions: torch.Tensor,
+        positions: torch.Tensor | None,
         forward_batch: Any,
-        *,
         input_embeds: torch.Tensor | None = None,
+        pp_proxy_tensors: Any = None,
         input_deepstack_embeds: torch.Tensor | None = None,
         **_kwargs: Any,
     ) -> tuple[Any, ...]:
+        del pp_proxy_tensors
         logits_output_mode = (
             forward_batch.logits_output_mode
             if self._compiles_logits_processor()
@@ -2421,6 +2423,7 @@ class Qwen3VLDecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             forward_batch.capture_hidden_mode,
             forward_batch.batch_size,
             (input_embeds if input_embeds is not None else input_ids).shape[0],
+            tuple(positions.shape[:-1]) if positions is not None else None,
             input_embeds is not None,
             input_deepstack_embeds is not None,
             logits_output_mode,
@@ -2622,8 +2625,9 @@ class Qwen3VLDecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         # (bs, variant, logits_output_mode): warm the embeds convention VL
         # requests use and the positional one text-only serving actually
         # takes (mirrors the base policy).
-        # In-graph embedding uses "text_only" (input_ids + mrope positions);
-        # "text_ids" would warm unused 1-D positions.
+        # In-graph embedding already warms the positional token-ID call
+        # (input_ids + mrope/1-D positions) under "text_only"; adding
+        # "text_ids" would duplicate the same call shape on every bucket.
         variants = (
             ("text_only",)
             if self._decode_uses_input_ids()
@@ -2680,6 +2684,20 @@ class Qwen3VLDecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 )
         return pending
 
+    def _outer_swaps_mrope_positions(self) -> bool:
+        """Whether the outer wrapper swaps ``positions`` to 2-D ``mrope_positions``
+        before invoking this inner decoder ``owner``."""
+        if not self._model_is_mrope:
+            return False
+        if getattr(self.model_runner, "is_draft_worker", False):
+            return False
+        outer = getattr(self.model_runner, "model", None)
+        return (
+            outer is not None
+            and self.owner is not outer
+            and bool(getattr(outer, "is_mrope_enabled", False))
+        )
+
     def _make_warmup_inputs(
         self,
         *,
@@ -2691,7 +2709,7 @@ class Qwen3VLDecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         spec_info: Any | None = None,
     ) -> tuple[tuple[Any, ...], dict[str, Any]]:
         if variant == "text_ids" or not self._uses_input_embeds(self.owner):
-            return super()._make_warmup_inputs(
+            args, kwargs = super()._make_warmup_inputs(
                 num_tokens=num_tokens,
                 bs=bs,
                 mode=mode,
@@ -2699,6 +2717,11 @@ class Qwen3VLDecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 capture_hidden_mode=capture_hidden_mode,
                 spec_info=spec_info,
             )
+            if self._outer_swaps_mrope_positions():
+                input_ids, _positions, forward_batch = args
+                if forward_batch.mrope_positions is not None:
+                    args = (input_ids, forward_batch.mrope_positions, forward_batch)
+            return args, kwargs
 
         forward_batch = self._make_dummy_forward_batch(
             num_tokens=num_tokens,
