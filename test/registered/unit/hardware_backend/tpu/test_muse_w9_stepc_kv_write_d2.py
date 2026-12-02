@@ -9114,3 +9114,222 @@ def test_wave42_k2_b8_b16_swa_swabatch_group_and_aot():
         assert seen == [(want_def, want_g, want_s, want_gv)], (ws_a, B_a, d2_a, bd4_a, seen)
         jax.clear_caches()
         gc.collect()
+
+
+def test_wave43_w59_b256_l1_l2_fp8_setup_and_aot():
+    """Verify w59: 3-scope (B=256, r_pair>=32) Lever 1 (packed i32 FP8 x_3d) & Lever 2 (FP8 next_in).
+
+    Checks:
+      1. Pure scale/capability/alignment resolution matrix (_resolve_step_b3_fp8_scales):
+         - Auto-enables (1/16, 1/32) on use_3scope & r_pair in {32, 64} when capabilities exist.
+         - Keeps L61 FinalNorm (final_norm_only=True) next_in untouched BF16 (None) and B<=128 BF16.
+         - Supports explicit 0.0 override to force BF16 and validates invalid positive scales.
+      2. TPU7x <=63.00 MiB AOT + spy for TP=16 (BD4) & TP=8 (D2) K=2 B=256 and K=1 L61 FinalNorm:
+         - Verifies x_3d_buf=(256, 8, 128) int32 (-1.0 MiB) & next_in_vmem=(256, 8192) fp8 (-2.0 MiB)
+           whenever bridges-w48 + dec-moe-w47 capabilities are present, and clean BF16 fallback/override.
+    """
+    import gc
+    import os
+    from unittest import mock
+    import numpy as np
+    import pytest
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as mkk2
+
+    # 1. Pure resolution matrix (runs without TPU).
+    assert mkb._resolve_step_b3_fp8_scales(
+        use_3scope=True, r_pair=32, final_norm_only=False,
+        pre_exp_fp8_act_scale=None, next_in_fp8_act_scale=None,
+        b1_supports_fp8=True, b2_supports_fp8=True, moe_supports_fp8=True,
+    ) == (1.0 / 16.0, 1.0 / 32.0)
+    assert mkb._resolve_step_b3_fp8_scales(
+        use_3scope=True, r_pair=64, final_norm_only=True,
+        pre_exp_fp8_act_scale=None, next_in_fp8_act_scale=None,
+        b1_supports_fp8=True, b2_supports_fp8=True, moe_supports_fp8=True,
+    ) == (1.0 / 16.0, None)
+    assert mkb._resolve_step_b3_fp8_scales(
+        use_3scope=False, r_pair=32, final_norm_only=False,
+        pre_exp_fp8_act_scale=None, next_in_fp8_act_scale=None,
+        b1_supports_fp8=True, b2_supports_fp8=True, moe_supports_fp8=True,
+    ) == (None, None)
+    assert mkb._resolve_step_b3_fp8_scales(
+        use_3scope=True, r_pair=32, final_norm_only=False,
+        pre_exp_fp8_act_scale=0.0, next_in_fp8_act_scale=0.0,
+        b1_supports_fp8=True, b2_supports_fp8=True, moe_supports_fp8=True,
+    ) == (None, None)
+    assert mkb._resolve_step_b3_fp8_scales(
+        use_3scope=True, r_pair=32, final_norm_only=False,
+        pre_exp_fp8_act_scale=None, next_in_fp8_act_scale=None,
+        b1_supports_fp8=False, b2_supports_fp8=False, moe_supports_fp8=True,
+    ) == (None, None)
+    with pytest.raises(ValueError, match="final_norm_only"):
+        mkb._resolve_step_b3_fp8_scales(
+            use_3scope=True, r_pair=32, final_norm_only=True,
+            pre_exp_fp8_act_scale=None, next_in_fp8_act_scale=1.0 / 32.0,
+            b1_supports_fp8=True, b2_supports_fp8=True, moe_supports_fp8=True,
+        )
+    with pytest.raises(ValueError, match="pre_exp_fp8_act_scale"):
+        mkb._resolve_step_b3_fp8_scales(
+            use_3scope=False, r_pair=32, final_norm_only=False,
+            pre_exp_fp8_act_scale=1.0 / 16.0, next_in_fp8_act_scale=None,
+            b1_supports_fp8=True, b2_supports_fp8=True, moe_supports_fp8=True,
+        )
+
+    try:
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental import topologies
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        tpu8 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+        tpu16 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    except Exception:
+        return
+
+    mesh8 = Mesh(np.array(sorted(tpu8, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    mesh16 = Mesh(np.array(sorted(tpu16, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    want_l1 = (
+        1.0 / 16.0
+        if (mkb._CHIP_B1_SUPPORTS_PRE_EXP_FP8 and mkb._MOE_SUPPORTS_X3D_FP8)
+        else None
+    )
+    want_l2 = 1.0 / 32.0 if mkb._CHIP_B2_SUPPORTS_NEXT_IN_FP8 else None
+    orig_pc = pl.pallas_call
+    s = jax.ShapeDtypeStruct
+    H, B = 8192, 256
+
+    for ws, d2, bd4, nrep in [(16, False, True, 4), (8, True, False, 8)]:
+        mesh = mesh8 if ws == 8 else mesh16
+        o_in = H // ws
+        r_pair = B // (ws // 2)
+        qkv_c = 1280 if ws == 8 else 640
+        n_loc = 256 // ws
+        phys = 128 if bd4 else 256
+        rm = f"tp{ws},w8,noadapt,hoistkv,g4k,foldcol,batch4"
+        v_cols = 8 * H + 2048 + 4096 + 4096 + 4096 + qkv_c + o_in
+
+        def _lay():
+            return [
+                s((o_in, H), jnp.float8_e4m3fn), s((H, 2048), jnp.float8_e4m3fn),
+                s((H, 256), jnp.bfloat16), s((1, 256), jnp.float32),
+                s((n_loc, 4096, 8192), jnp.float4_e2m1fn), s((n_loc, 8, 8192), jnp.bfloat16),
+                s((n_loc, 4096, 4096), jnp.float4_e2m1fn), s((n_loc, 8, 4096), jnp.bfloat16),
+                s((4096, 4096), jnp.float8_e4m3fn), s((H, qkv_c), jnp.float8_e4m3fn),
+                s((H, o_in), jnp.float8_e4m3fn), s((1, v_cols), jnp.float32),
+                s((2048, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            ]
+
+        rep_t = [
+            s((nrep, 4096, 8192), jnp.float4_e2m1fn), s((nrep, 8, 8192), jnp.bfloat16),
+            s((nrep, 4096, 4096), jnp.float4_e2m1fn), s((nrep, 8, 4096), jnp.bfloat16),
+            s((4, ws * nrep), jnp.int32),
+        ]
+        in_s = [
+            s((1,), jnp.int32), s((r_pair, H), jnp.float32), s((B, o_in), jnp.bfloat16),
+            s((B,), jnp.int32), s((B * 8,), jnp.int32), s((B + 1,), jnp.int32), s((B + 1,), jnp.int32),
+            s((3,), jnp.int32), *_lay(), *_lay(),
+            s((B, 2, 128), jnp.float32), s((4,), jnp.float32), *rep_t,
+        ]
+        env_d = {
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_HOLDER_MASK": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_RB16": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_RETURN_SHARDED": "1",
+            "SGLANG_TPU_MUSE_MK_STEP_C_LARGE_B": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "0",
+            "SGLANG_TPU_RPA_V3_SHARED_HOISTKV": "1",
+            "SGLANG_TPU_KV_PACK_DENSE2": "1" if d2 else "0",
+            "SGLANG_TPU_KV_PACK_BD4": "1" if bd4 else "0",
+        }
+
+        for mode_lbl, l1_arg, l2_arg, exp_l1, exp_l2 in [
+            ("auto", None, None, want_l1, want_l2),
+            ("bf16_override", 0.0, 0.0, None, None),
+        ]:
+            seen = []
+
+            def _spy_pc(fn, *args, **kwargs):
+                if hasattr(fn, "keywords") and "step_b3_scope3_shapes" in fn.keywords:
+                    kw = fn.keywords
+                    s12 = kw["step_b3_s12_shapes"]
+                    s3 = kw["step_b3_scope3_shapes"]
+                    x3d_sp = [sp for sp in s12 if len(sp.shape) == 3 and sp.shape[0] == B][0]
+                    ni_sp = s3[0]
+                    seen.append((
+                        kw["pre_exp_fp8_act_scale"],
+                        kw["next_in_fp8_act_scale"],
+                        (x3d_sp.shape, x3d_sp.dtype),
+                        (ni_sp.shape, ni_sp.dtype),
+                    ))
+                return orig_pc(fn, *args, **kwargs)
+
+            with mock.patch.dict(os.environ, env_d), mock.patch.object(
+                pl, "pallas_call", side_effect=_spy_pc
+            ), jax.set_mesh(mesh):
+                sh = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh, P())) for x in in_s)
+                hlo = jax.jit(jax.shard_map(
+                    lambda *a, _l1=l1_arg, _l2=l2_arg: mkk2.b1_moe_b2_rpad_k2_chip_sharded_jax(
+                        *a[:8], *a[8:21], *a[21:34],
+                        cos_sin_step=a[34], page_indices_b=a[4], distribution_b=a[7],
+                        rep_w1_a=a[36], rep_s1_a=a[37], rep_w2_a=a[38], rep_s2_a=a[39], replica_meta_a=a[40],
+                        rep_w1_b=a[36], rep_s1_b=a[37], rep_w2_b=a[38], rep_s2_b=a[39], replica_meta_b=a[40],
+                        free_params_a=a[35], free_params_b=a[35], world_size=ws,
+                        has_rope_a=True, has_rope_b=True,
+                        rpa_sliding_window_a=2047, rpa_sliding_window_b=2047,
+                        rpa_mode_str_a=rm, rpa_mode_str_b=rm,
+                        kv_pack_dense2=d2, kv_pack_bd4=bd4, allow_large_b=True,
+                        pre_exp_fp8_act_scale=_l1, next_in_fp8_act_scale=_l2,
+                    )[:2],
+                    mesh=mesh, in_specs=(P(),) * len(in_s), out_specs=(P(), P()), check_vma=False,
+                )).lower(*sh).compile().as_text()
+            assert f"_b{B}_tp{ws}_" in hlo and "conditional(" not in hlo
+            want_x3d = ((B, 8, 128), jnp.int32) if exp_l1 is not None else ((B, 32, 128), jnp.bfloat16)
+            want_ni = ((B, H), jnp.float8_e4m3fn) if exp_l2 is not None else ((B, H), jnp.bfloat16)
+            assert seen == [(exp_l1, exp_l2, want_x3d, want_ni)], (ws, mode_lbl, seen)
+            jax.clear_caches()
+            gc.collect()
+
+        # Verify K=1 L61 FinalNorm (final_norm_only=True) keeps next_in untouched BF16 while compiling <=63 MiB.
+        fnorm_in = [
+            s((1,), jnp.int32), s((r_pair, H), jnp.float32), s((B, o_in), jnp.bfloat16),
+            s((o_in, H), jnp.float8_e4m3fn), s((H,), jnp.float32),
+            s((H,), jnp.float32), s((H,), jnp.float32), s((H,), jnp.float32),
+            s((H, 2048), jnp.float8_e4m3fn), s((2048,), jnp.float32),
+            s((H, 256), jnp.bfloat16), s((4096,), jnp.float32),
+            s((256,), jnp.float32),
+            s((n_loc, 4096, 8192), jnp.float4_e2m1fn), s((n_loc, 8, 8192), jnp.bfloat16),
+            s((n_loc, 4096, 4096), jnp.float4_e2m1fn), s((n_loc, 8, 4096), jnp.bfloat16),
+            s((4096,), jnp.float32),
+            s((4096, 4096), jnp.float8_e4m3fn), s((4096,), jnp.float32),
+            s((H,), jnp.float32), s((H,), jnp.float32), s((H,), jnp.float32), s((H,), jnp.float32),
+            *rep_t, s((4,), jnp.float32),
+        ]
+        seen_fn = []
+
+        def _spy_fn(fn, *args, **kwargs):
+            if hasattr(fn, "keywords") and "next_in_fp8_act_scale" in fn.keywords:
+                seen_fn.append((
+                    fn.keywords["pre_exp_fp8_act_scale"],
+                    fn.keywords["next_in_fp8_act_scale"],
+                ))
+            return orig_pc(fn, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, env_d), mock.patch.object(
+            pl, "pallas_call", side_effect=_spy_fn
+        ), jax.set_mesh(mesh):
+            sh_f = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh, P())) for x in fnorm_in)
+            hlo_f = jax.jit(jax.shard_map(
+                lambda *a: mkb.b1_moe_fnorm_chip_sharded_jax(
+                    *a[:24], rep_w1=a[24], rep_s1=a[25], rep_w2=a[26], rep_s2=a[27],
+                    replica_meta=a[28], free_params=a[29], world_size=ws,
+                ),
+                mesh=mesh, in_specs=(P(),) * len(fnorm_in), out_specs=P(), check_vma=False,
+            )).lower(*sh_f).compile().as_text()
+        assert f"_b{B}_tp{ws}_" in hlo_f and "conditional(" not in hlo_f
+        assert seen_fn == [(want_l1, None)], (ws, seen_fn)
+        jax.clear_caches()
+        gc.collect()

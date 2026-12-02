@@ -78,6 +78,11 @@ def fused_rs_smem_rows(size_m: int, ep_size: int, expert_tp: bool) -> int:
     if ep_size >= 8 and pq_lhs_on and u16_env < 0 and size_m >= 65_536:
         skew_mult = 6 if ep_size >= 16 else 4
         target = (size_m // ep_size) * skew_mult
+        if ep_size >= 16 and size_m <= 393_216:
+            # Cap EP>=16 c48k (avg 24,576 rows/rank -> 4.0x skew headroom, matching
+            # TP=8) at 98,304 int32 rows (384 KB + ~79 KB secondary_idx_ref <= 472 KB)
+            # so TPU7x keeps primary_idx_ref in on-chip SMEM (131,072 spills at EP=16).
+            target = min(target, 98_304)
         aligned = (
             (target + _LOCAL_ROWS_ALIGN - 1) // _LOCAL_ROWS_ALIGN
         ) * _LOCAL_ROWS_ALIGN
@@ -5806,13 +5811,27 @@ def gmm_v2_fused_rs(
         or bool(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_FP8_GMM_TILES.get())
     )
     pack_indices = (smem_rows > 120_000) and (not skip_pack_for_bs)
+    # When GMM_PACK_U16_LHS < 0 (opt-out when the int32 window fits in on-chip SMEM),
+    # gate u16 packing on the actual SMEM window (<=98,304 at EP>=16 where secondary_idx_ref
+    # is 2x wider; <=131,072 at EP<=8 — verified spill-free on TPU7x silicon) rather than
+    # global `size_m >= 262_144`, eliminating the `-u16w-` IMEM cliff (>3.385 MB)
+    # and gather-unpack slowdown on TP=16/TP=8 c32k (32K) and TP=16 c48k (48K).
+    _u16_int32_smem_cap = (
+        (73_728 if ep_size >= 16 else 98_304)
+        if has_ext_lhs_scales
+        else (98_304 if ep_size >= 16 else 131_072)
+    )
     pack_u16_lhs = (
         block_scatter
         and not pack_indices
         and not fp8_direct_write
         and hidden_3d.shape[0] <= 65_536
         and (smem_rows % 2 == 0)
-        and (size_m >= 262_144 or force_u16_lhs or auto_ep16_u16)
+        and (
+            (smem_rows > _u16_int32_smem_cap if u16_lhs_env < 0 else size_m >= 262_144)
+            or force_u16_lhs
+            or auto_ep16_u16
+        )
     )
 
     perm_gm_opt = None
@@ -5894,6 +5913,7 @@ def gmm_v2_fused_rs(
         and flatten_bs_meta
         and not pack_indices
         and not pack_u16_lhs
+        and not (u16_lhs_env < 0 and size_m >= 262_144)
         and tile_m in (128, 256)
         and tile_m % ep_size == 0
         and (tile_m // ep_size) in (16, 32)
