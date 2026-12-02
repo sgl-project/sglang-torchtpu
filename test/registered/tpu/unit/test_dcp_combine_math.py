@@ -233,6 +233,51 @@ class TestCpLseAgOutRsMha(CustomTestCase):
                 out, ref_out[:, head_slice], atol=1e-5, rtol=1e-5
             )
 
+    def test_rs_dtype_bfloat16_matches_dense_softmax(self):
+        from sglang_tpu.envs import envs as tpu_envs
+
+        cp, num_tokens, num_keys = 4, 5, 31
+        scores, values = _random_problem(
+            num_tokens, cp * self.HEADS_PER_RANK, num_keys, self.HEAD_DIM, seed=19
+        )
+        key_rank = torch.arange(num_keys) % cp
+        partial_outs, partial_lses = [], []
+        for rank in range(cp):
+            owned = (key_rank == rank).view(1, 1, num_keys).expand_as(scores)
+            out_r, lse_r = _softmax_over(scores, values, owned)
+            partial_outs.append(out_r.to(torch.bfloat16))
+            partial_lses.append(lse_r)
+        ref_out, ref_lse = _softmax_over(scores, values, torch.ones_like(scores).bool())
+        for via_env in (False, True):
+            with (
+                self.subTest(via_env=via_env),
+                tpu_envs.SGLANG_TPU_DCP_BF16_REDUCE_SCATTER.override(via_env),
+            ):
+                results = _simulate_group(
+                    cp,
+                    lambda group: cp_lse_ag_out_rs(
+                        partial_outs[group.rank_in_group].clone(),
+                        partial_lses[group.rank_in_group].clone(),
+                        group,
+                        group.world_size,
+                        _rank_tensor(group.rank_in_group),
+                        rs_dtype=None if via_env else torch.bfloat16,
+                    ),
+                )
+                for rank in range(cp):
+                    head_slice = slice(
+                        rank * self.HEADS_PER_RANK, (rank + 1) * self.HEADS_PER_RANK
+                    )
+                    out, lse = results[rank]
+                    self.assertEqual(out.dtype, torch.bfloat16)
+                    self.assertFalse(torch.isnan(out).any())
+                    torch.testing.assert_close(
+                        out.float(), ref_out[:, head_slice], atol=2e-2, rtol=2e-2
+                    )
+                    torch.testing.assert_close(
+                        lse, ref_lse[:, head_slice], atol=1e-5, rtol=1e-5
+                    )
+
     def test_single_rank_group_is_a_passthrough(self):
         out = torch.randn(2, 3, 4)
         lse = torch.randn(2, 3)
