@@ -330,16 +330,17 @@ class TestHostExtendAllocation(CustomTestCase):
         """A PD decode preallocation writes its page indices to the host request
         table. Uploaded first, they were read straight back, which on TPU waits
         for the forward queued on the device at every arrival. Only the KV free
-        fence makes that wait unnecessary, and only for pages: without it, or
-        with recurrent state slots, the indices are still uploaded."""
+        fence makes that wait unnecessary, and only for pages: without it,
+        with recurrent state slots, or where a peer writes a state entry that
+        is not a window kept in pages, the indices are still uploaded."""
+        from sglang.srt.disaggregation.base.conn import StateType
         from sglang.srt.disaggregation.decode import (
+            DecodePreallocQueue,
             DecodeReqToTokenPool,
-            alloc_for_decode_prealloc,
         )
         from sglang.srt.managers.schedule_batch import ReqKvInfo
-        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
-        page_size, size, length, tail = 4, 48, 10, 6
+        page_size, size, length, tail = 4, 1024, 10, 6
         with (
             patch.object(swa, "_is_tpu", True),
             patch.object(swa, "current_platform", TpuSRTPlatform()),
@@ -378,10 +379,17 @@ class TestHostExtendAllocation(CustomTestCase):
                 enable_memory_saver=False,
                 pre_alloc_size=0,
             )
+            # The state entries the server registered with its peers: its
+            # paged window and nothing else.
+            kv_args = SimpleNamespace(state_types=[StateType.SWA])
+            queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+            queue.req_to_token_pool = table
+            queue.tree_cache = None
+            queue.kv_manager = SimpleNamespace(kv_args=kv_args)
 
-            def prealloc():
-                return alloc_for_decode_prealloc(
-                    kv_storage_of(table, allocator),
+            def prealloc(allocator=allocator):
+                windows = allocator.window_pool_names()
+                return queue._alloc_for_decode_prealloc(
                     allocator,
                     req=SimpleNamespace(kv=ReqKvInfo()),
                     fill_len=length,
@@ -389,8 +397,8 @@ class TestHostExtendAllocation(CustomTestCase):
                     prefix_len=0,
                     total_prefix_len=0,
                     prefix_indices=None,
-                    uses_swa_tail=True,
-                    window_tails=dict.fromkeys(allocator.window_pool_names(), tail),
+                    uses_swa_tail=bool(windows),
+                    window_tails=dict.fromkeys(windows, tail),
                 )
 
             # Without the fence the indices are still uploaded: reading them
@@ -414,9 +422,52 @@ class TestHostExtendAllocation(CustomTestCase):
                 allocator.full_to_swa_index_mapping[kv_loc.long()].tolist(),
                 [0, 0, 0, 0, 12, 13, 14, 15, 16, 17],
             )
+            # No other state entry counts as kept in pages: beside any of
+            # them, one added later included, the indices are still uploaded.
+            for state_type in StateType:
+                if state_type is not StateType.SWA:
+                    with self.subTest(state_type=state_type.value):
+                        kv_args.state_types = [StateType.SWA, state_type]
+                        self.assertEqual(prealloc().device.type, "meta")
+            # Uploaded, they are read back into the host table, which is the
+            # wait on TPU ("meta" raises instead).
+            kv_args.state_types = [StateType.SWA, StateType.DSV4_REQUEST_STATE]
+            with self.assertRaises(NotImplementedError):
+                table.write((1, slice(0, length)), prealloc())
+            # So are they when the pool keeps its window per request, as a
+            # ring or a request window: that travels as SWA too.
+            kv_args.state_types = [StateType.SWA]
+            for per_request in ("swa_req_ring_size", "request_window"):
+                with self.subTest(per_request), patch.object(kv_pool, per_request, 1):
+                    self.assertEqual(prealloc().device.type, "meta")
             # The fence holds pages, not a hybrid model's state slots.
             allocator.state = object()
             self.assertEqual(prealloc().device.type, "meta")
+            # A server without a window pool registers no state entry, so a
+            # peer writes KV pages only: host indices too. Entries the caller
+            # does not name, or a window beside a pool that keeps none, upload.
+            plain = TpuPagedTokenToKVPoolAllocator(
+                size=size,
+                page_size=page_size,
+                dtype=torch.bfloat16,
+                device="meta",
+                kvcache=None,
+                need_sort=False,
+            )
+            install_kv_free_fence(
+                plain,
+                synchronize_device=lambda: None,
+                spec_algorithm=SpeculativeAlgorithm.NONE,
+                copies_draft_tail=False,
+            )
+            for state_types, device in (
+                ([], "cpu"),
+                (None, "meta"),
+                ([StateType.SWA], "meta"),
+            ):
+                with self.subTest(state_types=state_types):
+                    kv_args.state_types = state_types
+                    self.assertEqual(prealloc(plain).device.type, device)
 
     def test_swa_host_return_reaches_both_inner_allocators(self):
         """Host-capable SWA wrappers stage tokens and allocation outputs on CPU.

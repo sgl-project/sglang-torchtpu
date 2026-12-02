@@ -144,6 +144,7 @@ class TestHostUploadDoesNotWait(CustomTestCase):
         new request's preallocation and read them straight back into the host
         request table, so every arrival waited for the decode step still queued
         on the TPU."""
+        from sglang.srt.disaggregation.base.conn import StateType
         from sglang.srt.disaggregation.decode import (
             DecodePreallocQueue,
             DecodeReqToTokenPool,
@@ -195,6 +196,11 @@ class TestHostUploadDoesNotWait(CustomTestCase):
         queue.tree_cache = SimpleNamespace(maybe_hand_to_session=lambda req: None)
         queue.scheduler = SimpleNamespace(enable_hisparse=False)
         queue._uses_swa_tail_prealloc = lambda: True
+        # The state entries the server registered with its peers: its paged
+        # window and nothing else, so the fence holds every page a peer writes.
+        queue.kv_manager = SimpleNamespace(
+            kv_args=SimpleNamespace(state_types=[StateType.SWA])
+        )
 
         def call():
             req = SimpleNamespace(
