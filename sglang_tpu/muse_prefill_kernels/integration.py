@@ -1783,7 +1783,7 @@ def _ops(
             if (
                 not ulysses_rev_bf16
                 and tp_d_ul == 16
-                and c_k in (512, 1024)
+                and c_k in (512, 1024, 1536, 2048)
                 and q_loc == 512
                 and wo_in.shape == (8192, 8192)
             ):
