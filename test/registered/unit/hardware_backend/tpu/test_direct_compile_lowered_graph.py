@@ -1,6 +1,7 @@
 """direct_compile rebuilds artifacts from stored lowered graphs without tracing."""
 
 import dataclasses
+import functools
 import pickle
 import unittest
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -16,7 +17,7 @@ from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.compilation import direct_compile, lowered_graph, spmd_compiler
 from sglang_tpu.compilation.graph_identity import graph_name
 
-register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit")
+register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
 
 _SERIALIZED = b"serialized-executable"
 
@@ -38,6 +39,18 @@ class _Model(torch.nn.Module):
         super().__init__()
         self.weight = torch.nn.Parameter(torch.ones(2))
         self.register_buffer("bias", torch.full((2,), 3.0))
+        self.receipts = []
+
+    def record(self, key, tensor):
+        self.receipts.append((key, tensor.clone()))
+
+
+def _bind_receipt(model, *, key):
+    """A callback factory: binds a receipt to the model it is given."""
+    return functools.partial(model.record, key)
+
+
+_FACTORY = functools.partial(_bind_receipt, key=("DECODE", 2))
 
 
 class _KVPool:
@@ -78,6 +91,7 @@ def _compiled(
     *,
     name="test/fn",
     callback=None,
+    callback_factory=None,
     uses_rng=False,
     spmd_safe=False,
 ):
@@ -85,7 +99,9 @@ def _compiled(
         traces.append(tuple(value.shape))
         pool.value.add_(model.bias)
         if callback is not None:
-            direct_compile.insert_callback(value + 1, callback)
+            direct_compile.insert_callback(
+                value + 1, callback, callback_factory=callback_factory
+            )
         return {"out": value + model.weight}
 
     return direct_compile.direct_compile(
@@ -393,12 +409,80 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
         torch.testing.assert_close(result["out"], torch.full((2,), 2.0))
         self.assertEqual((traces, store.lookups, store.records), ([(2,)], [], []))
 
-    def test_graphs_with_callbacks_are_not_recorded(self):
+    def test_callbacks_without_a_factory_are_not_recorded(self):
         store, traces, seen = _MemoryStore(), [], []
         with self._cpu_compile(store, executable="traced-callback"):
             _compiled(_Model(), _KVPool(), traces, callback=seen.append)(torch.ones(2))
         self.assertEqual(len(seen), 1)
         self.assertEqual(store.records, [])
+
+    def _seed_with_receipt(self, store):
+        """Trace a graph with a factory-backed receipt, as the first boot would."""
+        model, traces = _Model(), []
+        compiled = _compiled(
+            model,
+            _KVPool(),
+            traces,
+            callback=functools.partial(model.record, ("DECODE", 2)),
+            callback_factory=_FACTORY,
+        )
+        with self._cpu_compile(store, executable="traced-callback"):
+            compiled(torch.full((2,), 2.0))
+        self.assertEqual(traces, [(2,)])
+        self.assertEqual(len(model.receipts), 1)
+        (graph,) = store.records
+        self.assertEqual(graph.callback_factories, (_FACTORY,))
+        return graph
+
+    def _receipt_compiled(self, model, traces, **kwargs):
+        # The traced callback must never run for a stored graph: bind it to a
+        # list nobody reads, so only the factory's binding fills receipts.
+        return _compiled(
+            model,
+            _KVPool(),
+            traces,
+            callback=[].append,
+            callback_factory=_FACTORY,
+            **kwargs,
+        )
+
+    def test_stored_graph_rebinds_its_callbacks_without_tracing(self):
+        store = _MemoryStore()
+        self._seed_with_receipt(store)
+        model, traces = _Model(), []
+        compiled = self._receipt_compiled(model, traces)
+        value = torch.full((2,), 5.0)
+        with self._cpu_compile(store) as mocks:
+            mocks.load.return_value = _Executable("reused-callback")
+            result = compiled(value)
+            compiled(value)
+        self.assertEqual(traces, [])
+        self.assertEqual(len(store.records), 1)
+        torch.testing.assert_close(result["out"], torch.full((2,), 6.0))
+        # Each execution reaches the new model's receipt, with the callback value.
+        self.assertEqual([key for key, _ in model.receipts], [("DECODE", 2)] * 2)
+        torch.testing.assert_close(model.receipts[0][1], torch.full((2,), 6.0))
+
+    def test_a_stored_callback_that_cannot_bind_falls_back_to_tracing(self):
+        store = _MemoryStore()
+        graph = self._seed_with_receipt(store)
+
+        def failing(model):
+            raise AttributeError("no receipt counter")
+
+        for request in store.graphs:
+            store.graphs[request] = dataclasses.replace(
+                graph, callback_factories=(failing,)
+            )
+        model, traces = _Model(), []
+        with (
+            self._cpu_compile(store, executable="traced-callback") as mocks,
+            self.assertLogs(direct_compile.logger, "ERROR") as logs,
+        ):
+            self._receipt_compiled(model, traces)(torch.ones(2))
+        self.assertEqual(traces, [(2,)])
+        mocks.load.assert_not_called()
+        self.assertIn("binding the stored callbacks of test/fn", logs.output[0])
 
     def test_unusable_entries_log_an_error_and_fall_back_to_tracing(self):
         def failing_lookup(store):
@@ -522,6 +606,26 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
         self.assertEqual(len(interface.input_specs), 4)
         torch.testing.assert_close(result["out"], torch.full((2,), 2.0))
         self.assertEqual(len(store.records), 1)
+
+    def test_shared_compile_owner_publishes_stored_callback_factories(self):
+        store = _MemoryStore()
+        self._seed_with_receipt(store)
+        compiler = _shared_compiler(rank=0)
+        model, traces = _Model(), []
+        compiled = self._receipt_compiled(model, traces, spmd_safe=True)
+        with self._shared(store, compiler) as mocks:
+            mocks.load.return_value = _Executable("reused-callback")
+            pending = compiled.warmup_async(torch.ones(2))
+            (submission,) = compiler.submissions.values()
+            self.assertEqual(traces, [])
+            submission.executable, _ = spmd_compiler._prepare_executable(
+                submission, serialize=False
+            )
+            pending.wait()
+        (factory,) = pickle.loads(submission.interface.callback_factories)
+        self.assertIs(factory.func, _bind_receipt)
+        self.assertEqual(factory.keywords, {"key": ("DECODE", 2)})
+        self.assertEqual([key for key, _ in model.receipts], [("DECODE", 2)])
 
     def test_shared_compile_owner_records_the_distribution_bytes(self):
         store, traces = _MemoryStore(), []
