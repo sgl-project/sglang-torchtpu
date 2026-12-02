@@ -19,10 +19,10 @@ SGLANG_TPU_MUSE_MK_QBLOCK=256 ... --qblock-ref --served loads the fp4 experts th
 path (checkpoint layout, prepare_tpu_nvfp4_moe_weights, requant_tpu_nvfp4_experts); the
 reference requantizes the natural block-16 slabs independently.
 
---ep runs the EP megakernel (muse_megakernel/ep_mk): each rank gets its 32 whole experts and
-the replicated pool / unpool assembled from every rank's slices, in ep_mk's layout (the pooled
-width permuted as ep_mk.kernel.pooled_perm); fp8 experts then share one w2 column scale across
-slices, as a checkpoint's whole expert does. Its arm is ep_mk.config.ep_arm's
+--ep runs the EP megakernel (muse_megakernel/decode/spep): each rank gets its 32 whole experts and
+the replicated pool / unpool assembled from every rank's slices, in decode/spep's layout (the pooled
+width permuted as common.ep_layout.kperm); fp8 experts then share one w2 column scale across
+slices, as a checkpoint's whole expert does. Its arm is decode.spep.config.ep_arm's
 (SGLANG_TPU_MUSE_MK_EP_ARM=a2a | gather forces one; a2a needs >= 64 rows).
 """
 
@@ -68,8 +68,10 @@ TOL_HID_REL = 1e-2  # final norm, computed from the captured last-layer stream
 NEAR_TIE = 2e-3
 # --ep: the EP megakernel and its weight layout (set once by main, before any weight is built)
 _EP = False
+# where the reference dequantizes and runs the experts (the prefill test: the rank's TPU)
+_REF_DEVICE = torch.device("cpu")
 # --qblock-ref: the reference reads the requantized fp4 experts the kernel reads
-# (SGLANG_TPU_EP_QBLOCK with --ep, else SGLANG_TPU_MUSE_MK_QBLOCK)
+# (SGLANG_TPU_MUSE_MK_QBLOCK blocks, in kperm order with --ep)
 _QBLOCK_REF = False
 # --served: fp4 experts go through the serving weight load (checkpoint layout ->
 # prepare_tpu_nvfp4_moe_weights -> requant_tpu_nvfp4_experts under SGLANG_TPU_MUSE_MK_QBLOCK)
@@ -179,8 +181,11 @@ DEFAULT_EXACT = (
     ("fused_c2q8_s", "o_rs_streamed=False"),
     ("fused_c2q8_s", "o_rs_rotate=False"),
     ("fused_c2q8_s", "expert_group=2"),
+    ("fused_c2q8_s", "unified_kv=True"),
+    ("sal_c2q8_s", "unified_kv=True"),
     ("salfp8_c2q8_s", "y_block_send=False"),
     ("salfp8_c2q8_s", "o_rs_streamed=False"),
+    ("salfp8_c2q8_s", "unified_kv=True"),
 )
 
 
@@ -345,21 +350,23 @@ def _permute_packed_rows(
 def _requant_kperm(
     words: torch.Tensor, scale: torch.Tensor, perm: torch.Tensor, block: int
 ) -> tuple:
-    """ep_mk.experts.requant_fp4_kperm on natural int32 words [K/8, N]: (words in perm order,
+    """decode.spep.experts.requant_fp4_kperm on natural int32 words [K/8, N]: (words in perm order,
     scales [K / block, N], the requantized weights as f32 in natural order)."""
-    k, n = words.shape[0] * 8, words.shape[1]
+    k, n, dev = words.shape[0] * 8, words.shape[1], words.device
+    e2m1, perm = _E2M1[:8].to(dev), perm.to(dev)
     w = _dequant_fp4(words, scale)[perm].reshape(k // block, block, n)
     sb = (w.abs().amax(dim=1) / 6.0).to(torch.bfloat16)
     sbf = sb.float()
     q = (w / torch.where(sbf > 0, sbf, 1.0)[:, None]).clamp(-6.0, 6.0)
-    d = (q.abs()[..., None] - _E2M1[:8]).abs()
+    d = (q.abs()[..., None] - e2m1).abs()
     near = d == d.amin(dim=-1, keepdim=True)
-    idx = torch.where(near, torch.arange(8) % 2, 2).argmin(dim=-1)  # ties to even
-    deq = (torch.where(q < 0, -1.0, 1.0) * _E2M1[:8][idx] * sbf[:, None]).reshape(k, n)
+    parity = torch.arange(8, device=dev) % 2
+    idx = torch.where(near, parity, 2).argmin(dim=-1)  # ties to even
+    deq = (torch.where(q < 0, -1.0, 1.0) * e2m1[idx] * sbf[:, None]).reshape(k, n)
     codes = (idx.to(torch.int32) | torch.where(q < 0, 8, 0).to(torch.int32)).reshape(
         k // 8, 8, n
     )
-    out = torch.zeros(k // 8, n, dtype=torch.int32)
+    out = torch.zeros(k // 8, n, dtype=torch.int32, device=dev)
     for j in range(8):
         out |= codes[:, j] << (4 * j)
     return out, sb, deq[perm]
@@ -398,7 +405,9 @@ def served_expert_refs(l: int, rank: int, device: torch.device) -> list:
 
     from sglang_tpu.fp4_moe import prepare_tpu_nvfp4_moe_weights
     from sglang_tpu.moe.pallas import fused_moe_rs_op
-    from sglang_tpu.muse_megakernel.expert_requant import requant_tpu_nvfp4_experts
+    from sglang_tpu.muse_megakernel.common.expert_requant import (
+        requant_tpu_nvfp4_experts,
+    )
 
     slabs = [expert_slabs(l, rank, e, "fp4") for e in range(N_EXPERTS)]
     layer = torch.nn.Module()
@@ -435,11 +444,10 @@ def served_expert_refs(l: int, rank: int, device: torch.device) -> list:
 
 def ref_expert(l: int, rank: int, e: int, kind: str) -> tuple:
     """decode_expert of one rank's slice; --qblock-ref: the requantized weights the kernel
-    reads (SGLANG_TPU_EP_QBLOCK in kperm order with --ep, else SGLANG_TPU_MUSE_MK_QBLOCK in
-    natural order)."""
-    from sglang_tpu.muse_megakernel.ep_mk.experts import kperm, qblock
+    reads (SGLANG_TPU_MUSE_MK_QBLOCK blocks, in kperm order with --ep, else natural order)."""
+    from sglang_tpu.muse_megakernel.common.ep_layout import kperm, qblock
 
-    slabs = expert_slabs(l, rank, e, kind)
+    slabs = [t.to(_REF_DEVICE) for t in expert_slabs(l, rank, e, kind)]
     if not (_QBLOCK_REF and kind == "fp4"):
         return decode_expert(slabs, kind)
     w13, s13, w2, s2 = slabs
@@ -458,11 +466,11 @@ def ref_expert(l: int, rank: int, e: int, kind: str) -> tuple:
 
 
 def ep_expert_slabs(l: int, rank: int, kind: str) -> list:
-    """One rank's whole experts (w13, w13_scale, w2, w2_scale), stacked, in ep_mk's layout:
+    """One rank's whole experts (w13, w13_scale, w2, w2_scale), stacked, in decode/spep's layout:
     every rank's intermediate slices of each expert side by side, the hidden rows in
-    pooled_perm order and, for fp4, the gate / up columns and w2's rows in kperm order; then
+    kperm order and, for fp4, the gate / up columns and w2's rows in kperm order; then
     w13's columns in chunk_cols order."""
-    from sglang_tpu.muse_megakernel.ep_mk.experts import chunk_cols, kperm, qblock
+    from sglang_tpu.muse_megakernel.common.ep_layout import chunk_cols, kperm, qblock
 
     el, il, he = N_EXPERTS // TP, INTER_LOCAL, EXPERT_HIDDEN
     cc = torch.from_numpy(chunk_cols(2 * TP * il, il))
@@ -507,14 +515,17 @@ def decode_expert(slabs: list, kind: str) -> tuple:
 
 
 def _dequant_fp4(words: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    shifts = torch.arange(0, 32, 4, dtype=torch.int32)[None, :, None]
+    dev = words.device
+    shifts = torch.arange(0, 32, 4, dtype=torch.int32, device=dev)[None, :, None]
     codes = (words[:, None, :] >> shifts) & 0xF  # nibble j of word w is row 8w + j
-    v = _E2M1[codes.long()].reshape(words.shape[0] * 8, words.shape[1])
+    v = _E2M1.to(dev)[codes.long()].reshape(words.shape[0] * 8, words.shape[1])
     return v * scale.float().repeat_interleave(16, dim=0)
 
 
 def _dequant_fp8(words: torch.Tensor) -> torch.Tensor:
-    shifts = torch.arange(0, 32, 8, dtype=torch.int32)[None, :, None]
+    shifts = torch.arange(0, 32, 8, dtype=torch.int32, device=words.device)[
+        None, :, None
+    ]
     b = ((words[:, None, :] >> shifts) & 0xFF).to(torch.uint8)
     return (
         b.view(torch.float8_e4m3fn).float().reshape(words.shape[0] * 4, words.shape[1])
@@ -633,9 +644,9 @@ class _Runner:
     weights of this rank; runs one compiled step per call."""
 
     def __init__(
-        self, K, ops, n_layers: int, global_layers: tuple, rank: int, max_position: int
+        self, ops, n_layers: int, global_layers: tuple, rank: int, max_position: int
     ):
-        self.K, self.ops, self.rank = K, ops, rank
+        self.ops, self.rank = ops, rank
         self.n_layers, self.global_layers = n_layers, global_layers
         self.kinds = _kinds(n_layers)
         self.overrides: dict = {}
@@ -682,14 +693,17 @@ class _Runner:
         ]
 
     def _weights(self, max_position: int) -> list:
-        K, L = self.K, self.n_layers
+        from sglang_tpu.muse_megakernel.common.consts import NEG, SMALL, SMALL_ROWS
+        from sglang_tpu.muse_megakernel.common.scratch import WEIGHT_NAMES
+
+        L = self.n_layers
         dense = [dense_layer(l, self.rank) for l in range(L)]
         if (
             _EP
         ):  # replicated pool / unpool: every rank's slices, the pooled width permuted
-            from sglang_tpu.muse_megakernel.ep_mk.kernel import pooled_perm
+            from sglang_tpu.muse_megakernel.common.ep_layout import kperm
 
-            kp = torch.from_numpy(pooled_perm(EXPERT_HIDDEN))
+            kp = torch.from_numpy(kperm(EXPERT_HIDDEN))
             for l in range(L):
                 ranks = [dense_layer(l, d) for d in range(TP)]
                 for name in ("wpool", "wunpool"):
@@ -698,11 +712,11 @@ class _Runner:
                     if name == "wpool":
                         w, sc = w[:, kp], sc[kp]
                     dense[l][name], dense[l][name + "_s"] = w, sc
-        smalls = torch.zeros(L, K.SMALL_ROWS, HIDDEN)
+        smalls = torch.zeros(L, SMALL_ROWS, HIDDEN)
         for l in range(L):
             rep = replicated_layer(l)
             if _EP:
-                rep["pre_expert_w"] = rep["pre_expert_w"][pooled_perm(EXPERT_HIDDEN)]
+                rep["pre_expert_w"] = rep["pre_expert_w"][kperm(EXPERT_HIDDEN)]
             for name in (
                 "pre_attn_w",
                 "attn_alpha",
@@ -712,14 +726,14 @@ class _Runner:
                 "ffn_alpha",
                 "ffn_beta",
             ):
-                smalls[l, K.SMALL[name]] = rep[name]
+                smalls[l, SMALL[name]] = rep[name]
             for name in ("pre_expert_w", "post_expert_w"):
-                smalls[l, K.SMALL[name], :EXPERT_HIDDEN] = rep[name]
-            smalls[l, K.SMALL["expert_bias"]] = K.NEG
-            smalls[l, K.SMALL["expert_bias"], :N_EXPERTS] = rep["expert_bias"]
+                smalls[l, SMALL[name], :EXPERT_HIDDEN] = rep[name]
+            smalls[l, SMALL["expert_bias"]] = NEG
+            smalls[l, SMALL["expert_bias"], :N_EXPERTS] = rep["expert_bias"]
             for name in _RANK_SCALE_ROWS:
                 s = dense[l][name]
-                smalls[l, K.SMALL[name], : s.numel()] = s
+                smalls[l, SMALL[name], : s.numel()] = s
         final = torch.zeros(8, HIDDEN)
         final[0] = final_gain()
         by_name = {
@@ -730,16 +744,18 @@ class _Runner:
         }
         for name in ("wqkvg", "wo", "wpool", "wunpool"):
             by_name[name] = torch.stack([d[name] for d in dense])
-        return [by_name[n].to(self.device) for n in K.WEIGHT_NAMES]
+        return [by_name[n].to(self.device) for n in WEIGHT_NAMES]
 
     def experts(self, expert_group: int) -> list:
+        from sglang_tpu.muse_megakernel.common.plan import expert_units
+
         groups = self.ops.expert_groups_of(self.kinds, expert_group)
         self.mk.expert_groups = groups
         if not groups:
             return [t for slabs in self.per_layer_experts for t in slabs]
         cfg = SimpleNamespace(n_layers=self.n_layers, expert_groups=groups)
         refs = []
-        for unit in self.K.expert_units(cfg):
+        for unit in expert_units(cfg):
             if unit[0] == "layer":
                 refs += self.per_layer_experts[unit[1]]
             else:
@@ -765,8 +781,42 @@ class _Runner:
             for l in range(self.n_layers)
         ]
 
+    def unified_pools(self, case: Case, st: StepInputs):
+        """Pack the L per-layer pools into B = len(global_layers) unified buffers with disjoint
+        page ranges for Full and each SWA group (matching TpuUnifiedSWAKVPool)."""
+        buf_map, grp_map = self.ops.unified_kv_maps(self.n_layers, self.global_layers)
+        b_cnt, m_swa = max(buf_map) + 1, max(grp_map) + 1
+        nf, ns = case.n_req * st.pps, case.n_req * st.swa_pages
+        proto = pool_layout(kv_logical(case, 0, self.rank, 1), case.kv)
+        bufs = [
+            torch.zeros((1 + nf + m_swa * ns, *proto.shape[1:]), dtype=proto.dtype)
+            for _ in range(b_cnt)
+        ]
+        for l in range(self.n_layers):
+            is_gl = l in self.global_layers
+            pages = (nf if is_gl else ns) + 1
+            src = pool_layout(kv_logical(case, l, self.rank, pages), case.kv)
+            off = 0 if is_gl else nf + grp_map[l] * ns
+            src_u = src.view(torch.uint8) if src.dtype == torch.float8_e4m3fn else src
+            dst_u = (
+                bufs[buf_map[l]].view(torch.uint8)
+                if src.dtype == torch.float8_e4m3fn
+                else bufs[buf_map[l]]
+            )
+            dst_u[1 + off : 1 + off + pages - 1].copy_(src_u[1:])
+        psw_u = torch.cat([st.psw + (nf + sg * ns) for sg in range(m_swa)], dim=0)
+        return [b.to(self.device) for b in bufs], st.pf, psw_u
+
     def step(
-        self, case: Case, st: StepInputs, kv: list, expert_group: int, overrides: dict
+        self,
+        case: Case,
+        st: StepInputs,
+        kv: list,
+        expert_group: int,
+        overrides: dict,
+        *,
+        pf: torch.Tensor | None = None,
+        psw: torch.Tensor | None = None,
     ):
         """(hidden [rows, H] bf16, aux [rows, L * H] bf16, the MKConfig used); kv updated in place."""
         self.overrides = dict(overrides)
@@ -800,8 +850,8 @@ class _Runner:
         hid, aux = compiled(
             meta,
             st.pos.to(d),
-            st.pf.to(d),
-            st.psw.to(d),
+            (st.pf if pf is None else pf).to(d),
+            (st.psw if psw is None else psw).to(d),
             st.emb.to(d),
             self.weights,
             experts,
@@ -813,16 +863,37 @@ class _Runner:
             )
         return hid.cpu(), aux.cpu(), self.last_cfg
 
-    def new_kv(self, case: Case, st: StepInputs, kv: list) -> torch.Tensor:
+    def new_kv(
+        self,
+        case: Case,
+        st: StepInputs,
+        kv: list,
+        *,
+        pf: torch.Tensor | None = None,
+        psw: torch.Tensor | None = None,
+        unified_kv: bool = False,
+    ) -> torch.Tensor:
         """This step's K/V rows read back from the pools: [L, n_live, kv_heads, 2, head_dim]."""
         ps = _PAGES[case.kv]
+        pf_t = st.pf if pf is None else pf
+        psw_t = st.psw if psw is None else psw
+        buf_map, grp_map = (
+            self.ops.unified_kv_maps(self.n_layers, self.global_layers)
+            if unified_kv
+            else (tuple(range(self.n_layers)), (0,) * self.n_layers)
+        )
+        n_ent = case.n_req * st.pps
         out = []
         for l in range(self.n_layers):
-            tab = st.pf if l in self.global_layers else st.psw
             r = torch.arange(st.n_live)
             pos = st.pos[: st.n_live].long()
-            page = tab[(r // case.q) * st.pps + pos // ps].long()
-            pool = kv[l].cpu()
+            ent = (r // case.q) * st.pps + pos // ps
+            page = (
+                pf_t[ent]
+                if l in self.global_layers
+                else psw_t[grp_map[l] * n_ent + ent]
+            ).long()
+            pool = kv[buf_map[l]].cpu()
             if pool.dtype == torch.float8_e4m3fn:  # index the bytes
                 pool = pool.view(torch.uint8)
             if case.kv == "fused":
@@ -859,6 +930,10 @@ def _rope(x: torch.Tensor, n_heads: int, table: torch.Tensor) -> torch.Tensor:
 class _LayerRef:
     """Teacher-forced reference of one decoder layer on the gathered (all-rank) weights,
     mirroring the kernel's documented bf16 rounding points."""
+
+    # The prefill program hands RPA bf16 K/V (rounded to the pool dtype from bf16) and gets
+    # a bf16 attention output back; the decode megakernel rounds from f32 in both places.
+    bf16_attention_io = False
 
     def __init__(
         self,
@@ -897,6 +972,8 @@ class _LayerRef:
         kn = _heads_rms(k, KV_HEADS)
         if not self.is_global:
             qn, kn = _rope(qn, Q_HEADS, self.rope), _rope(kn, KV_HEADS, self.rope)
+        if self.bf16_attention_io:
+            kn, v = _bf(kn), _bf(v)
         kb = kn.to(self.kv_dt).float().to(torch.bfloat16).float()
         vb = v.to(self.kv_dt).float().to(torch.bfloat16).float()
         out = torch.cat(
@@ -905,7 +982,7 @@ class _LayerRef:
                 for j in range(self.case.n_req)
             ]
         )
-        attn = _bf(_heads_rms(out, Q_HEADS))
+        attn = _bf(_heads_rms(_bf(out) if self.bf16_attention_io else out, Q_HEADS))
         gated = _bf(torch.sigmoid(_bf(og)) * attn)
         return self._mv(gated, d, "wo"), kb, vb
 
@@ -983,7 +1060,11 @@ class _LayerRef:
             if (r, e) not in self._y:
                 todo.setdefault(e, []).append(r)
         for e, rs in todo.items():
-            x = xe[rs]
+            # rows padded to a power of two: one compiled shape per bucket off the CPU
+            n = len(rs)
+            x = torch.zeros(max(8, 1 << (n - 1).bit_length()), xe.shape[1])
+            x[:n] = xe[rs]
+            x = x.to(_REF_DEVICE)
             y = 0
             for d in range(TP):
                 w13, w2 = ref_expert(self.l, d, e, self.kind)
@@ -991,7 +1072,7 @@ class _LayerRef:
                 gate, up = gu[:, :INTER_LOCAL], gu[:, INTER_LOCAL:]
                 h = _bf(gate * torch.sigmoid(gate) * up)
                 y = y + _bf(h @ w2)
-            y = _bf(y)
+            y = _bf(y)[:n].cpu()
             for i, r in enumerate(rs):
                 self._y[(r, e)] = y[i]
 
@@ -1119,13 +1200,29 @@ def _debug_row(ref, mid, xe, sc, ids, out, r, biased) -> None:
 
 
 def check_layer(
-    l, case, st, n_layers, global_layers, attn_mode, stream_in, out, new_kv
+    l,
+    case,
+    st,
+    n_layers,
+    global_layers,
+    attn_mode,
+    stream_in,
+    out,
+    new_kv,
+    max_ffn_rows: int | None = None,
 ) -> dict:
-    """Errors of one layer: kernel output stream vs the reference fed the kernel's input."""
+    """Errors of one layer: kernel output stream vs the reference fed the kernel's input.
+
+    max_ffn_rows: check the FFN (route, experts) on that many evenly spaced rows only; the
+    CPU expert reference of a 4096-row chunk takes most of an hour."""
     t0 = time.time()
     n = st.n_live
     ref = _LayerRef(l, case, st, n_layers, global_layers, attn_mode)
     mid, kv_ref = ref.attention_block(stream_in)
+    rows = torch.arange(n)
+    if max_ffn_rows is not None and n > max_ffn_rows:
+        rows = torch.linspace(0, n - 1, max_ffn_rows).long().unique()
+    mid, out = mid[rows], out[rows]
     xe, sc, biased = ref.route(mid)
     ids = torch.topk(biased, TOP_K, dim=1).indices
     want = ref.ffn_block(mid, xe, sc, ids)
@@ -1144,13 +1241,13 @@ def check_layer(
             if best is None or e2 < best[0]:
                 best = (e2, ids2)
         if best is not None and best[0] <= tol_row:
-            flips.append(r)
+            flips.append(int(rows[r]))
             if int((best[1][r] != ids[r]).sum()) == 2:
-                double_flips.append(r)
+                double_flips.append(int(rows[r]))
             rel[r] = best[0]
             want[r] = ref.ffn_block(mid, xe, sc, best[1])[r]
         else:
-            unexplained.append(r)
+            unexplained.append(int(rows[r]))
             if os.environ.get("MK_NUMERICS_DEBUG_ROWS") == "1":
                 _debug_row(ref, mid, xe, sc, ids, out, r, biased)
     kv_rel = _row_rel(new_kv.reshape(TP * n, -1), kv_ref.reshape(TP * n, -1))
@@ -1161,6 +1258,7 @@ def check_layer(
         "attn": "global" if l in global_layers else "swa",
         "experts": _kinds(n_layers)[l],
         "rows": n,
+        "ffn_rows_checked": len(rows),
         "max_row_rel": float(rel.max()),
         "mean_row_rel": float(rel.mean()),
         "max_abs": float(diff.max()),
@@ -1225,6 +1323,28 @@ def run_case(
         elif k == "expert_group":
             hid2, aux2, cfg2 = runner.step(case, st, kv, v, base)
             applied = cfg2.expert_groups == runner.ops.expert_groups_of(runner.kinds, v)
+        elif k == "unified_kv":
+            if not v:
+                raise ValueError("unified_kv exact check expects unified_kv=True")
+            ukv, upf, upsw = runner.unified_pools(case, st)
+            hid2, aux2, cfg2 = runner.step(
+                case,
+                st,
+                ukv,
+                case.expert_group,
+                base,
+                pf=upf,
+                psw=upsw,
+            )
+            new_kv2 = runner.new_kv(case, st, ukv, pf=upf, psw=upsw, unified_kv=True)
+            exp_buf, exp_grp = runner.ops.unified_kv_maps(
+                runner.n_layers, runner.global_layers
+            )
+            applied = (
+                cfg2.kv_buf_map == exp_buf
+                and cfg2.swa_group_map == exp_grp
+                and bool(torch.equal(new_kv, new_kv2))
+            )
         else:
             hid2, aux2, cfg2 = runner.step(
                 case, st, kv, case.expert_group, {**base, k: v}
@@ -1364,7 +1484,6 @@ def main() -> None:
     # The AOTAutograd key misses the kernel config the op picks while tracing: a persistent
     # entry (TORCHINDUCTOR_CACHE_DIR, /tmp/torchinductor_* by default) replays without tracing
     torch.compiler.config.force_disable_caches = True
-    from sglang_tpu.muse_megakernel import kernel as K
     from sglang_tpu.muse_megakernel import ops
 
     cases = [CASES[c] for c in args.cases]
@@ -1380,7 +1499,7 @@ def main() -> None:
             os.makedirs(os.path.join(args.out_dir, c.name))
     max_position = max(step_inputs(c).max_position for c in cases)
     t0 = time.time()
-    runner = _Runner(K, ops, args.layers, global_layers, rank, max_position)
+    runner = _Runner(ops, args.layers, global_layers, rank, max_position)
     if rank == 0:
         print(f"MK_NUMERICS_SETUP weights {time.time() - t0:.1f}s", flush=True)
     dist.barrier()

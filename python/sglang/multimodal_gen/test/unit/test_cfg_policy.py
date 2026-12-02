@@ -1,13 +1,12 @@
-import threading
 import unittest
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import torch
 
-from sglang.multimodal_gen.configs.pipeline_configs.zimage import ZImagePipelineConfig
-from sglang.multimodal_gen.runtime.distributed import parallel_state
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
+from sglang.multimodal_gen.runtime.distributed.cfg_policy import (
+    CFGPolicy,
+    _apply_cfg_normalization,
+)
 
 
 class TestCFGPolicyCombine(unittest.TestCase):
@@ -33,122 +32,136 @@ class TestCFGPolicyCombine(unittest.TestCase):
         self.assertFalse(torch.equal(serial, parallel))
 
 
-class _ThreadSpGroup:
-    """The SP group across one thread per rank: all_reduce sums the ranks'
-    tensors."""
-
-    def __init__(self, world_size):
-        self.world_size = world_size
-        self.barrier = threading.Barrier(world_size, timeout=60)
-        self.inputs = [None] * world_size
-        self.local = threading.local()
-
-    @property
-    def rank_in_group(self):
-        return self.local.rank
-
-    def all_reduce(self, x):
-        self.inputs[self.local.rank] = x
-        self.barrier.wait()
-        total = torch.stack(self.inputs).sum(0)
-        self.barrier.wait()
-        return total
+class TestCFGNormalizationDtype(unittest.TestCase):
+    def test_normalization_preserves_prediction_dtype(self):
+        """Per-sample fp32 scale must not promote a bf16/fp16 prediction to fp32."""
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            for pred_value, cond_value in ((0.25, 1.0), (1.0, 0.25)):
+                with self.subTest(dtype=dtype, pred=pred_value):
+                    pred = torch.full((2, 2, 3), pred_value, dtype=dtype)
+                    cond = torch.full((2, 2, 3), cond_value, dtype=dtype)
+                    out = _apply_cfg_normalization(pred, cond, 0.7)
+                    self.assertEqual(out.dtype, dtype)
 
 
-def _no_host_read(tensor):
-    raise AssertionError("a tensor was read on the host")
+class TestCFGNormalizationPerSample(unittest.TestCase):
+    """CFG normalization clamps each sample by its own norm, not the batch's.
 
+    A batch-flattened norm makes one request's output depend on whichever
+    requests happen to be co-scheduled with it in the same DiT forward pass.
+    """
 
-class TestCfgNormalization(unittest.TestCase):
-    """Z-Image's CFG normalization (on by default) caps the norm of the
-    guided prediction at the conditional one's, over the whole latents."""
+    CFG_NORMALIZATION = 0.7
 
-    def _predictions(self, shape):
-        generator = torch.Generator().manual_seed(0)
-        pos = torch.randn(shape, generator=generator)
-        # Rows of growing magnitude give each SP shard its own norm ratio.
-        ramp = torch.linspace(0.5, 4.0, shape[3]).view(1, 1, 1, -1, 1)
-        neg = torch.randn(shape, generator=generator) * ramp
-        return pos, neg
+    @staticmethod
+    def _batch(seed):
+        generator = torch.Generator().manual_seed(seed)
+        pred = torch.randn(4, 3, 8, 8, generator=generator)
+        cond = torch.randn(4, 3, 8, 8, generator=generator) * 0.3
+        return pred, cond
 
-    def test_sp_shards_scale_by_the_whole_latents_norms(self):
-        world_size, cfg_scale = 3, 5.0
-        config = ZImagePipelineConfig()
-        config.vae_config.post_init()
-        # 1216x832: 76 token rows split 26/25/25.
-        pos, neg = self._predictions((1, 16, 1, 152, 104))
+    @staticmethod
+    def _per_sample_norm(tensor):
+        dims = list(range(1, tensor.ndim))
+        return torch.linalg.vector_norm(tensor.float(), dim=dims)
 
-        def request():
-            return SimpleNamespace(
-                height=1216,
-                width=832,
-                raw_latent_shape=None,
-                did_sp_shard_latents=True,
-                cfg_normalization=1.0,
-                guidance_rescale=0.0,
-            )
+    def test_sample_result_is_independent_of_batch_composition(self):
+        pred, cond = self._batch(seed=0)
+        pred[1] *= 50.0
 
-        group = _ThreadSpGroup(world_size)
-        requests = [request() for _ in range(world_size)]
-        outputs, errors = [None] * world_size, []
+        co_batched = _apply_cfg_normalization(pred, cond, self.CFG_NORMALIZATION)
+        solo = _apply_cfg_normalization(pred[:1], cond[:1], self.CFG_NORMALIZATION)
 
-        def run(rank):
-            group.local.rank = rank
-            try:
-                batch = requests[rank]
-                pos_shard, _ = config.shard_latents_for_sp(batch, pos)
-                neg_shard, _ = config.shard_latents_for_sp(batch, neg)
-                outputs[rank] = CFGPolicy().combine(
-                    [pos_shard, neg_shard], batch, cfg_scale, config
-                )
-            except Exception as error:  # surfaced below
-                errors.append(error)
-                group.barrier.abort()
+        self.assertTrue(torch.equal(solo, co_batched[:1]))
 
-        with patch.object(parallel_state, "_SP", group):
-            workers = [
-                threading.Thread(target=run, args=(r,)) for r in range(world_size)
-            ]
-            for worker in workers:
-                worker.start()
-            for worker in workers:
-                worker.join()
-        if errors:
-            raise errors[0]
+    def test_every_sample_respects_its_own_threshold(self):
+        pred, cond = self._batch(seed=1)
+        pred[0] *= 100.0
 
-        plan = requests[0]._zimage_sp_plan
-        self.assertEqual(plan["shard_axis"], "h")
-        self.assertEqual(plan["shard_sizes_tok"], [26, 25, 25])
-        one_rank = request()
-        one_rank.did_sp_shard_latents = False
-        expected = CFGPolicy().combine([pos, neg], one_rank, cfg_scale, config)
-        # The normalization scales this prediction.
-        self.assertFalse(torch.equal(expected, neg + cfg_scale * (pos - neg)))
-        torch.testing.assert_close(torch.cat(outputs, dim=3), expected)
+        out = _apply_cfg_normalization(pred, cond, self.CFG_NORMALIZATION)
 
-    def test_one_rank_matches_the_reference_without_reading_the_norms(self):
-        config = ZImagePipelineConfig()
-        pos, neg = self._predictions((1, 16, 1, 8, 8))
-        guided = neg + 5.0 * (pos - neg)
-        ori_norm = torch.linalg.vector_norm(pos)
-        new_norm = torch.linalg.vector_norm(guided)
-        # Capped at the conditional norm, and left as is under a high cap.
-        for cfg_normalization in (1.0, 100.0):
-            with self.subTest(cfg_normalization=cfg_normalization):
-                max_norm = ori_norm * cfg_normalization
-                if new_norm > max_norm:
-                    expected = guided * (max_norm / new_norm)
-                else:
-                    expected = guided
-                req = SimpleNamespace(
-                    cfg_normalization=cfg_normalization,
-                    guidance_rescale=0.0,
-                    did_sp_shard_latents=False,
-                )
-                with patch.object(torch.Tensor, "__bool__", _no_host_read):
-                    out = CFGPolicy().combine([pos, neg], req, 5.0, config)
-                self.assertTrue(torch.equal(out, expected))
+        ratio = self._per_sample_norm(out) / self._per_sample_norm(cond)
+        self.assertTrue(
+            torch.all(ratio <= self.CFG_NORMALIZATION + 1e-5),
+            f"per-sample norm ratios exceed threshold: {ratio.tolist()}",
+        )
+
+    def test_batch_size_one_matches_global_norm_reference(self):
+        """At batch size 1 the per-sample norm must stay bit-identical to upstream."""
+        pred, cond = self._batch(seed=2)
+        pred, cond = pred[:1], cond[:1]
+
+        out = _apply_cfg_normalization(pred, cond, self.CFG_NORMALIZATION)
+
+        ori_norm = torch.linalg.vector_norm(cond.float())
+        new_norm = torch.linalg.vector_norm(pred.float())
+        max_norm = ori_norm * self.CFG_NORMALIZATION
+        expected = pred * (max_norm / new_norm) if new_norm > max_norm else pred
+
+        self.assertTrue(torch.equal(out, expected))
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCFGNormalizationUnderSequenceParallel(unittest.TestCase):
+    """Under SP each rank combines only its latent shard; the norm must be the whole latent's."""
+
+    @staticmethod
+    def _request(sp_sharded):
+        req = MagicMock()
+        req.cfg_normalization = True
+        req.guidance_rescale = 0
+        req.did_sp_shard_latents = sp_sharded
+        return req
+
+    @staticmethod
+    def _pipeline_config(gather):
+        pipeline_config = MagicMock()
+        pipeline_config.postprocess_cfg_noise.side_effect = lambda _, noise, __: noise
+        pipeline_config.gather_latents_for_sp.side_effect = gather
+        return pipeline_config
+
+    def test_sp_shards_match_single_rank_bitwise(self):
+        from unittest.mock import patch
+
+        from sglang.multimodal_gen.configs.pipeline_configs.zimage import (
+            ZImageCFGPolicy,
+        )
+
+        generator = torch.Generator().manual_seed(0)
+        # [B, C, F, H, W] as in Z-Image, sharded along H over 2 ranks
+        pos = torch.randn(1, 16, 1, 8, 8, generator=generator)
+        neg = torch.randn(1, 16, 1, 8, 8, generator=generator)
+        neg[..., :4, :] *= 0.1
+        policy = ZImageCFGPolicy()
+
+        single = policy.combine(
+            [pos, neg], self._request(False), 5.0, self._pipeline_config(None)
+        )
+
+        full_pred = pos.float() + 5.0 * (pos.float() - neg.float())
+        shards = []
+        with patch(
+            "sglang.multimodal_gen.runtime.distributed.parallel_state.get_sp_world_size",
+            return_value=2,
+        ):
+            for rank in range(2):
+                rows = slice(4 * rank, 4 * rank + 4)
+                pos_r, neg_r = pos[..., rows, :], neg[..., rows, :]
+                pred_r = pos_r.float() + 5.0 * (pos_r.float() - neg_r.float())
+
+                def gather(tensor, batch, pred_r=pred_r):
+                    return full_pred if torch.equal(tensor, pred_r) else pos.float()
+
+                shards.append(
+                    policy.combine(
+                        [pos_r, neg_r],
+                        self._request(True),
+                        5.0,
+                        self._pipeline_config(gather),
+                    )
+                )
+
+        self.assertTrue(torch.equal(torch.cat(shards, dim=3), single))

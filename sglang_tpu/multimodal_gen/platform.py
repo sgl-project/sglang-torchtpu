@@ -30,6 +30,9 @@ SPLASH_ATTN_BACKEND_NAME = "tpu_splash_attn"
 _SPLASH_ATTN_BACKEND_CLS = (
     "sglang_tpu.multimodal_gen.tpu_splash_attn.TpuSplashAttentionBackend"
 )
+_HYBRID_WINDOW_ATTN_H3_BACKEND_CLS = (
+    "sglang_tpu.multimodal_gen.minimax_h3_vdn.TpuHybridWindowAttentionH3Backend"
+)
 
 
 class TpuOOTPlatform(TpuPlatform):
@@ -99,10 +102,16 @@ class TpuOOTPlatform(TpuPlatform):
                 "per shape, or entirely off TPU v7x)."
             )
             return _SPLASH_ATTN_BACKEND_CLS
+        if selected_backend is AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3:
+            # VDN-H3: the window softmax on the splash kernels, compiled per block.
+            return _HYBRID_WINDOW_ATTN_H3_BACKEND_CLS
         return super().get_attn_backend_cls_str(selected_backend, head_size, dtype)
 
     @classmethod
     def _init_worker_process(cls) -> None:
+        # Before the base class initializes the device, when libtpu reads
+        # LIBTPU_INIT_ARGS (its env dump lists these flags).
+        worker.apply_libtpu_flags()
         super()._init_worker_process()
         # The torch_tpu backend compiles static shapes only. The out-of-tree
         # compile path leaves dynamic=None, so keep a recompile for a new shape
@@ -147,6 +156,11 @@ class TpuOOTPlatform(TpuPlatform):
         return spmd_safe
 
     def apply_server_args_defaults(self, server_args) -> None:
+        # Pipeline configs validate the parallel layout here, in the launcher,
+        # before any worker installs its runtime patches.
+        from sglang_tpu.multimodal_gen import wan_animate_2
+
+        wan_animate_2.install_config()
         # The compile warmup layerwise-offloads the DiT, which TPU cannot run.
         if (
             server_args.is_arg_explicitly_set("offload_during_compile")
@@ -169,6 +183,12 @@ class TpuOOTPlatform(TpuPlatform):
         # AutoencoderKL decoder (torch_tpu 0.2.0rc4, libtpu 0.0.50: view() cannot
         # turn a channels-last [1, 512, 128, 128] activation into [1, 32, 262144]),
         # and the other VAEs are untested under it.
+        return False
+
+    @classmethod
+    def runs_dit_attention_eager_under_compile(cls) -> bool:
+        # The TPU attention path traces, and a compiled DiT block must stay
+        # one program (#1886); an eager attention island splits it.
         return False
 
     @classmethod

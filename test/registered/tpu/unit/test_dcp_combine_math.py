@@ -2,13 +2,19 @@
 
 Four pieces, each checked against a reference built from a plain dense softmax:
 
-* ``merge_across_ranks`` merges one partial (output, LSE) pair per rank into
-  the full-sequence result and hands each rank back its own head block.
+* ``cp_lse_ag_out_rs`` merges one partial (output, LSE) pair per rank into
+  the full-sequence result and hands each rank back its own head block
+  (or keeps every head when ``scatter_heads=False``).
 * ``sink_fold`` applies the attention sink once, after the merge, as
   ``out * sigmoid(lse - sink)``.
 * ``merge_lse`` joins the cached-prefix pass with the chunk-local pass of an
   extend step.
 * ``get_dcp_lens`` gives each rank the count of the positions it owns.
+
+A DCP group whose ranks each compute every head themselves (attention TP 1,
+as in ring-mode prefill context parallelism, where the group is the CP group)
+merges without gathering or cropping heads; ``TestAllHeadsLocal`` checks that
+variant of the merge and of the backend's decode and extend paths.
 
 The collectives are faked: every rank's call runs in-process and the fake group
 serves the other ranks' tensors, so the values crossing the "wire" are the ones
@@ -16,14 +22,21 @@ the function under test produced.
 """
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.attention_pallas_rpa_base import PallasForwardMetadata
+from sglang_tpu.attention_pallas_rpa_batched import (
+    TpuPallasRpaBatchedAttnBackend,
+)
 from sglang_tpu.attention_pallas_rpa_dcp import (
+    cp_lse_ag_out_rs,
     gather_heads,
-    merge_across_ranks,
     merge_lse,
     sink_fold,
 )
@@ -50,9 +63,9 @@ _requires_dcp_helpers = unittest.skipIf(
 class _FakeDcpGroup:
     """GroupCoordinator stand-in for one rank of a DCP group.
 
-    ``all_reduce`` answers the ``i``-th call with the sum of what every rank
-    handed to its own ``i``-th call in the previous simulation pass, and
-    records this pass's operand for the next one.
+    Each collective answers the ``i``-th call from what every rank handed to
+    its own ``i``-th call in the previous simulation pass, and records this
+    pass's operand for the next one.
     """
 
     def __init__(self, world_size, rank, previous, record):
@@ -61,17 +74,38 @@ class _FakeDcpGroup:
         self._previous = previous
         self._record = record
 
-    def all_reduce(self, tensor):
+    def _exchange(self, tensor):
         call = len(self._record)
         self._record.append(tensor.clone())
         if self._previous is None or any(len(r) <= call for r in self._previous):
+            return None
+        return [r[call] for r in self._previous]
+
+    def all_reduce(self, tensor):
+        peers = self._exchange(tensor)
+        if peers is None:
             return tensor
-        return torch.stack([r[call] for r in self._previous]).sum(dim=0)
+        return torch.stack(peers).sum(dim=0)
+
+    def all_gather(self, tensor, dim=-1):
+        peers = self._exchange(tensor)
+        if peers is None:
+            return torch.cat([tensor] * self.world_size, dim=dim)
+        return torch.cat(peers, dim=dim)
+
+    def reduce_scatter_along_dim(self, tensor, dim=-1):
+        peers = self._exchange(tensor)
+        if peers is None:
+            chunk = tensor.shape[dim] // self.world_size
+            return tensor.narrow(dim, self.rank_in_group * chunk, chunk).clone()
+        summed = torch.stack(peers).sum(dim=0)
+        chunk = summed.shape[dim] // self.world_size
+        return summed.narrow(dim, self.rank_in_group * chunk, chunk).clone()
 
 
 def _simulate_group(world, fn, passes=4):
-    """Run ``fn(group)`` on every rank until each collective sees the sum of
-    the operands the ranks computed for it; ``passes`` >= collectives + 1."""
+    """Run ``fn(group)`` on every rank until each collective sees the operands
+    every rank computed for it; ``passes`` >= collectives + 1."""
     previous = None
     results = None
     for _ in range(passes):
@@ -84,22 +118,22 @@ def _simulate_group(world, fn, passes=4):
     return results
 
 
-def _rank_tensors(world_size, rank):
-    """The rank as the device tensors the helpers take: one-hot mask, index."""
-    return torch.arange(world_size) == rank, torch.tensor([rank])
+def _rank_tensor(rank):
+    """The rank as the ``i32[1]`` device tensor the helpers take."""
+    return torch.tensor([rank], dtype=torch.int32)
 
 
 def _run_cp_merge(partial_outs, partial_lses):
-    """Run ``merge_across_ranks`` on every rank; return each rank's result."""
+    """Run ``cp_lse_ag_out_rs`` on every rank; return each rank's result."""
     world = len(partial_lses)
     return _simulate_group(
         world,
-        lambda group: merge_across_ranks(
+        lambda group: cp_lse_ag_out_rs(
             partial_outs[group.rank_in_group].clone(),
             partial_lses[group.rank_in_group].clone(),
             group,
             group.world_size,
-            *_rank_tensors(world, group.rank_in_group),
+            _rank_tensor(group.rank_in_group),
         ),
     )
 
@@ -203,8 +237,8 @@ class TestCpLseAgOutRsMha(CustomTestCase):
         out = torch.randn(2, 3, 4)
         lse = torch.randn(2, 3)
         group = _FakeDcpGroup(1, 0, None, [])
-        merged, merged_lse = merge_across_ranks(
-            out, lse, group, group.world_size, *_rank_tensors(1, 0)
+        merged, merged_lse = cp_lse_ag_out_rs(
+            out, lse, group, group.world_size, _rank_tensor(0)
         )
         self.assertIs(merged, out)
         self.assertIs(merged_lse, lse)
@@ -214,18 +248,45 @@ class TestCpLseAgOutRsMha(CustomTestCase):
         # so rank r's heads must land in block r.
         cp = 2
         queries = [torch.randn(3, 4, 5) for _ in range(cp)]
-        gathered = _simulate_group(
-            cp,
-            lambda group: gather_heads(
-                queries[group.rank_in_group],
-                group,
-                group.world_size,
-                _rank_tensors(cp, group.rank_in_group)[0],
-            ),
-        )
-        expected = torch.cat(queries, dim=1)
+        for dynamo in (False, True):
+            with (
+                self.subTest(dynamo=dynamo),
+                patch("torch.compiler.is_dynamo_compiling", return_value=dynamo),
+            ):
+                gathered = _simulate_group(
+                    cp,
+                    lambda group: gather_heads(
+                        queries[group.rank_in_group],
+                        group,
+                        group.world_size,
+                        _rank_tensor(group.rank_in_group),
+                    ),
+                )
+                expected = torch.cat(queries, dim=1)
+                for rank in range(cp):
+                    torch.testing.assert_close(gathered[rank], expected)
+
+    def test_dynamo_all_reduce_gather_matches_native_ag(self):
+        cp, num_tokens, num_keys = 4, 5, 31
+        heads = self.HEADS_PER_RANK * cp
+        scores, values = _random_problem(num_tokens, heads, num_keys, self.HEAD_DIM, 42)
+        key_rank = torch.arange(num_keys) % cp
+        partial_outs, partial_lses = [], []
         for rank in range(cp):
-            torch.testing.assert_close(gathered[rank], expected)
+            owned = (key_rank == rank).view(1, 1, num_keys).expand_as(scores)
+            out, lse = _softmax_over(scores, values, owned)
+            partial_outs.append(out)
+            partial_lses.append(lse)
+        ag_rs = _run_cp_merge(partial_outs, partial_lses)
+        with patch("torch.compiler.is_dynamo_compiling", return_value=True):
+            dynamo_res = _run_cp_merge(partial_outs, partial_lses)
+        for rank in range(cp):
+            torch.testing.assert_close(
+                ag_rs[rank][0], dynamo_res[rank][0], atol=1e-5, rtol=1e-5
+            )
+            torch.testing.assert_close(
+                ag_rs[rank][1], dynamo_res[rank][1], atol=1e-5, rtol=1e-5
+            )
 
 
 class TestSinkFold(CustomTestCase):
@@ -359,6 +420,142 @@ class TestGlobalWindowRule(CustomTestCase):
                     len(self._owned_positions(L, dcp, rank)) for L in self.LENGTHS
                 ]
                 self.assertEqual(got, expected, f"dcp={dcp} rank={rank}")
+
+
+class TestAllHeadsLocal(CustomTestCase):
+    """Attention TP 1 inside a DCP group: every rank holds all heads."""
+
+    HEADS = 6
+    HEAD_DIM = 8
+
+    def _partials(self, cp, num_tokens, num_keys, seed, keys=None):
+        scores, values = _random_problem(
+            num_tokens, self.HEADS, num_keys, self.HEAD_DIM, seed
+        )
+        keys = torch.ones(num_keys, dtype=torch.bool) if keys is None else keys
+        key_rank = torch.arange(num_keys) % cp
+        partials = []
+        for rank in range(cp):
+            owned = ((key_rank == rank) & keys).view(1, 1, num_keys).expand_as(scores)
+            partials.append(_softmax_over(scores, values, owned))
+        return scores, values, partials
+
+    def test_merge_keeps_every_head_and_matches_dense_softmax(self):
+        for cp in (2, 4, 8):
+            for num_keys in (1, 7, 64):
+                with self.subTest(cp=cp, num_keys=num_keys):
+                    scores, values, partials = self._partials(
+                        cp, 5, num_keys, seed=cp * 100 + num_keys
+                    )
+                    ref_out, ref_lse = _softmax_over(
+                        scores, values, torch.ones_like(scores).bool()
+                    )
+                    results = _simulate_group(
+                        cp,
+                        lambda group: cp_lse_ag_out_rs(
+                            partials[group.rank_in_group][0].clone(),
+                            partials[group.rank_in_group][1].clone(),
+                            group,
+                            group.world_size,
+                            _rank_tensor(group.rank_in_group),
+                            scatter_heads=False,
+                        ),
+                    )
+                    for out, lse in results:
+                        # Every rank ends with the same full-head result.
+                        self.assertEqual(out.shape, ref_out.shape)
+                        self.assertFalse(torch.isnan(out).any())
+                        torch.testing.assert_close(out, ref_out, atol=1e-5, rtol=1e-5)
+                        torch.testing.assert_close(lse, ref_lse, atol=1e-5, rtol=1e-5)
+
+    def test_own_heads_crops_the_merge_to_the_rank_block(self):
+        """Ranks holding different heads keep their own block of the merge."""
+        cp = 2
+        scores, values, partials = self._partials(cp, 3, 9, seed=3)
+        ref_out, _ = _softmax_over(scores, values, torch.ones_like(scores).bool())
+        results = _run_cp_merge([p[0] for p in partials], [p[1] for p in partials])
+        per_rank = self.HEADS // cp
+        for rank, (out, _) in enumerate(results):
+            torch.testing.assert_close(
+                out,
+                ref_out[:, rank * per_rank : (rank + 1) * per_rank],
+                atol=1e-5,
+                rtol=1e-5,
+            )
+
+    def _backend(self, cp, rank, group, dcp_op):
+        backend = object.__new__(TpuPallasRpaBatchedAttnBackend)
+        backend._dcp = cp
+        backend._dcp_group = group
+        # Every rank holds the same heads (attention TP 1 or ring mode).
+        backend._dcp_head_blocks = 1
+        backend._dcp_op = dcp_op
+        tensor = torch.zeros(1, dtype=torch.int32)
+        backend.forward_metadata = PallasForwardMetadata(
+            kv_lens=tensor,
+            cu_q_lens=tensor,
+            cu_kv_lens=tensor,
+            page_indices=tensor,
+            distribution=tensor,
+            active_num_tokens=tensor,
+            dcp_kv_lens_global=tensor,
+            dcp_rank=_rank_tensor(rank),
+        )
+        return backend
+
+    def _run_forward(self, cp, mode, partials, chunk=None):
+        """``_forward_dcp`` on every rank with a kernel stub that returns the
+        rank's stripe partial (STRIPED scope) or the chunk partial."""
+        seen = []
+        num_tokens = partials[0][0].shape[0]
+        q = torch.randn(num_tokens, self.HEADS, self.HEAD_DIM)
+
+        def run(group):
+            rank = group.rank_in_group
+
+            def dcp_op(q_all, *args):
+                seen.append(q_all.shape)
+                scope = args[-2]
+                out, lse = chunk if scope == 2 else partials[rank]
+                return out.clone(), lse.clone()
+
+            backend = self._backend(cp, rank, group, dcp_op)
+            batch = SimpleNamespace(forward_mode=mode)
+            with patch(
+                "sglang_tpu.attention_pallas_rpa_base.gather_heads",
+                side_effect=AssertionError("heads must not be gathered"),
+            ):
+                return backend._forward_dcp(
+                    q, None, None, None, None, batch, None, 1.0, None, None, None,
+                    None, self.HEADS,
+                )  # fmt: skip
+
+        results = _simulate_group(cp, run)
+        # The kernel ran on the rank's own heads, never on cp * heads.
+        self.assertEqual(set(seen), {q.shape})
+        return results
+
+    def test_decode_merges_stripes_without_a_head_gather(self):
+        cp = 4
+        scores, values, partials = self._partials(cp, 3, 21, seed=11)
+        ref_out, _ = _softmax_over(scores, values, torch.ones_like(scores).bool())
+        for out in self._run_forward(cp, ForwardMode.DECODE, partials):
+            self.assertEqual(out.shape, ref_out.shape)
+            torch.testing.assert_close(out, ref_out, atol=1e-5, rtol=1e-5)
+
+    def test_extend_joins_the_striped_prefix_with_the_chunk(self):
+        """Short-only extends in ring mode run this path: the cached prefix is
+        merged across the stripes, the chunk is attended locally on every rank."""
+        cp, num_keys, num_prefix = 4, 21, 13
+        is_prefix = torch.arange(num_keys) < num_prefix
+        scores, values, partials = self._partials(cp, 3, num_keys, 5, keys=is_prefix)
+        chunk = _softmax_over(
+            scores, values, (~is_prefix).view(1, 1, num_keys).expand_as(scores)
+        )
+        ref_out, _ = _softmax_over(scores, values, torch.ones_like(scores).bool())
+        for out in self._run_forward(cp, ForwardMode.EXTEND, partials, chunk=chunk):
+            self.assertEqual(out.shape, ref_out.shape)
+            torch.testing.assert_close(out, ref_out, atol=1e-5, rtol=1e-5)
 
 
 if __name__ == "__main__":

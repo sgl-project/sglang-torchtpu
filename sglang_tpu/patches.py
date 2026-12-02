@@ -13,6 +13,7 @@ import importlib
 import os
 from collections.abc import Sequence
 
+from sglang._lazy_import import LazyImport
 from sglang_tpu._logging import get_logger
 from sglang_tpu.envs import envs
 
@@ -31,7 +32,19 @@ _DYNAMIC_COMPILE_TARGETS: list[tuple[str, str]] = [
     ),
 ]
 
+_XGRAMMAR_DYNAMIC_COMPILE_TARGETS: list[tuple[str, str]] = [
+    (
+        "xgrammar.kernels.apply_token_bitmask_inplace_torch_compile",
+        "apply_token_bitmask_inplace_kernel_no_indices_torch_compile",
+    ),
+    (
+        "xgrammar.kernels.apply_token_bitmask_inplace_torch_compile",
+        "apply_token_bitmask_inplace_kernel_indices_torch_compile",
+    ),
+]
+
 _dynamic_compile_unwrapped = False
+_xgrammar_compile_unwrapped = False
 
 # Important TPU env vars logged at the end of ``_prepare_tpu_env`` so
 # multi-process / multi-host init issues are diagnosable from a single line.
@@ -72,6 +85,9 @@ def _register_tpu_compile_backend() -> None:
 
 
 _tpu_sampler_backend_registered = False
+# This module is also imported before worker bootstrap prepares TorchTPU.
+_output_topk = LazyImport("sglang.kernels.ops.sampling", "output_topk")
+_output_logprob_topk = LazyImport("sglang_tpu.top_k", "output_logprob_topk")
 
 
 def _register_tpu_sampler_backend() -> None:
@@ -86,6 +102,10 @@ def _register_tpu_sampler_backend() -> None:
     from sglang_tpu.sampler import TpuSampler
 
     register_sampler_backend("tpu", TpuSampler)
+    output_topk = _output_topk._load()
+    output_topk.register_oot_forward(
+        type(output_topk), _output_logprob_topk._load(), "tpu"
+    )
     _tpu_sampler_backend_registered = True
 
 
@@ -95,7 +115,26 @@ def _unwrap_dynamic_compile_fns() -> None:
         return
     _dynamic_compile_unwrapped = True
 
-    for module_path, fn_name in _DYNAMIC_COMPILE_TARGETS:
+    _unwrap_compile_targets(_DYNAMIC_COMPILE_TARGETS)
+
+
+def _unwrap_xgrammar_compile_fns() -> None:
+    """Why: XGrammar's dynamic=True mask kernels are rejected by TorchTPU.
+
+    How: unwrap their pure Torch bodies once, from apply_tpu_patches, whichever
+         sampler backend the server builds.
+    Upstream PR or issue: not filed yet (XGrammar TorchTPU mask compatibility).
+    Remove when: XGrammar provides a masking backend compatible with TorchTPU.
+    """
+    global _xgrammar_compile_unwrapped
+    if _xgrammar_compile_unwrapped:
+        return
+    _unwrap_compile_targets(_XGRAMMAR_DYNAMIC_COMPILE_TARGETS)
+    _xgrammar_compile_unwrapped = True
+
+
+def _unwrap_compile_targets(targets: Sequence[tuple[str, str]]) -> None:
+    for module_path, fn_name in targets:
         try:
             mod = importlib.import_module(module_path)
         except (ImportError, ModuleNotFoundError):
@@ -655,6 +694,7 @@ _PALLAS_TPU_BACKENDS = (
     "pallas_tpu_rpa_batched",
     "pallas_tpu_mla",
     "pallas_tpu_mla_sparse",
+    "flywheel",
 )
 
 
@@ -680,16 +720,16 @@ def _patch_support_triton_for_tpu() -> None:
         return
     _support_triton_patched = True
 
-    import sglang.srt.utils.common as _utils_common
+    import sglang.srt.utils.triton_utils as _triton_utils
 
-    orig = _utils_common.support_triton
+    orig = _triton_utils.support_triton
 
     def support_triton(backend: str) -> bool:
         if backend in _PALLAS_TPU_BACKENDS:
             return False
         return orig(backend)
 
-    _utils_common.support_triton = support_triton
+    _triton_utils.support_triton = support_triton
 
     # Rebind the by-value imports (and the package re-export).
     for modname in (
@@ -856,12 +896,12 @@ def _patch_prefill_transfer_finish_from_raiden() -> None:
     # Each polled request's time stats -> its sender, during the poll only.
     polled_senders = {}
     orig_poll = (
-        SchedulerDisaggregationPrefillMixin.process_disagg_prefill_inflight_queue
+        SchedulerDisaggregationPrefillMixin.process_disagg_prefill_transfer_queue
     )
     orig_set_finish = SchedulerReqTimeStats.set_prefill_kv_transfer_finish_time
 
-    def process_disagg_prefill_inflight_queue(self, *args, **kwargs):
-        for req in self.disagg_prefill_inflight_queue:
+    def process_disagg_prefill_transfer_queue(self, *args, **kwargs):
+        for req in self.disagg_prefill_transfer_queue:
             polled_senders[id(req.time_stats)] = req.disagg_kv_sender
         try:
             return orig_poll(self, *args, **kwargs)
@@ -877,8 +917,8 @@ def _patch_prefill_transfer_finish_from_raiden() -> None:
                 ts = max(finish, self.prefill_transfer_queue_entry_time)
         orig_set_finish(self, ts)
 
-    SchedulerDisaggregationPrefillMixin.process_disagg_prefill_inflight_queue = (
-        process_disagg_prefill_inflight_queue
+    SchedulerDisaggregationPrefillMixin.process_disagg_prefill_transfer_queue = (
+        process_disagg_prefill_transfer_queue
     )
     SchedulerReqTimeStats.set_prefill_kv_transfer_finish_time = (
         set_prefill_kv_transfer_finish_time
@@ -1052,6 +1092,8 @@ def apply_tpu_patches() -> None:
     _register_tpu_compile_backend()
     _register_tpu_sampler_backend()
     _unwrap_dynamic_compile_fns()
+    # Every sampling backend (tpu and pytorch) applies XGrammar's masks.
+    _unwrap_xgrammar_compile_fns()
     _patch_set_device_tolerate_mismatch()
     _patch_compute_position_torch()
     _patch_torch_native_attn_backend()

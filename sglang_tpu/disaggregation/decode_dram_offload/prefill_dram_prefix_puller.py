@@ -13,6 +13,7 @@ staging slot on either role.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import msgspec
@@ -45,6 +46,8 @@ from sglang_tpu.disaggregation.raiden.dram_offload_channel import (
 # Arbitrary: the share of the prefill's host pool that landings of in-flight
 # recalls may hold, leaving the rest for the prefill's own backups.
 _MAX_INFLIGHT_POOL_FRACTION = 0.5
+
+logger = logging.getLogger(__name__)
 
 
 class _PullProposal(msgspec.Struct, frozen=True):
@@ -85,6 +88,7 @@ class DramPrefixPullPlan(msgspec.Struct):
     started: bool = False
     # Set once every rank saw the read settle: True only if it succeeded everywhere.
     agreed_done: Optional[bool] = None
+    ready: Optional[PrefixRegistration] = None
 
 
 class _RecalledPrefixPin(msgspec.Struct, frozen=True):
@@ -154,17 +158,29 @@ class PrefillDramPrefixPuller:
 
     # ----- bootstrap-queue hooks (scheduler thread) ----------------------------
 
-    def advance(self, reqs: List[Any], *, waiting_reqs: Sequence[Any]) -> None:
+    def advance(
+        self,
+        reqs: List[Any],
+        *,
+        waiting_reqs: Sequence[Any],
+        push_under_pressure: Optional[bool] = None,
+    ) -> bool:
         """One scheduler step over the bootstrap queue, in queue order on every
-        rank. ``waiting_reqs`` is the scheduler's waiting queue."""
+        rank. ``waiting_reqs`` is the scheduler's waiting queue. With a push
+        pressure vote, also return whether all ranks must check for a victim.
+        READY can reserve pages after the vote, so it requires a fresh check."""
         self.free_settled_host_landings()
         self._unpin_departed(queued_reqs=[*reqs, *waiting_reqs])
         log_offload_stats(self.stats, "recall", self._last_log)
-        if not reqs:
-            return
+        if not reqs and push_under_pressure is None:
+            return False
         rooms = [req.bootstrap_room for req in reqs]
-        agreed = self._lockstep.reduce(
-            [self._local_recall_flags(room) for room in rooms], dist.ReduceOp.MIN
+        rows = [self._local_recall_flags(room) for room in rooms]
+        if push_under_pressure is not None:
+            rows.append([int(push_under_pressure), 0, 0, 0])
+        agreed = self._lockstep.reduce(rows, dist.ReduceOp.MIN)
+        select_push = (
+            bool(agreed.pop()[0]) if push_under_pressure is not None else False
         )
         proposals = {}
         ready = []
@@ -186,6 +202,7 @@ class PrefillDramPrefixPuller:
             self._ask_decode_for_agreed_ranges(proposals)
         if ready:
             self._start_agreed_reads(ready)
+        return select_push or bool(ready)
 
     def _local_recall_flags(self, room: int) -> List[int]:
         """[offer to take, read settled, read done, READY in] on this rank."""
@@ -224,7 +241,7 @@ class PrefillDramPrefixPuller:
         match = self._cache.match_prefix(MatchPrefixParams(key=key))
         # Reuse the part of the prefix this engine already holds in host RAM.
         node, have, have_indices = host_backed_prefix(self._cache, key, tokens, page)
-        covered = len(match.device_indices) + match.host_hit_length >= tokens
+        covered = match.device_prefix_len + match.host_hit_length >= tokens
         if covered or (have >= tokens and not swa_blocks):
             self.stats["skipped_local_host"] += 1
             return None
@@ -330,6 +347,26 @@ class PrefillDramPrefixPuller:
         if plan is None:
             return False
         if not plan.agreed_done:
+            self.stats["failed"] += 1
+            self._discard_plan(plan)
+            return False
+        restored = False
+        try:
+            self._channel.restore_host_metadata(
+                host_page_ids(self._host_pool, plan.new_indices),
+                plan.ready.page_metadata,
+            )
+            self._channel.restore_host_metadata(
+                host_page_ids(self._swa_host_pool, plan.swa_indices)
+                if plan.swa_indices is not None
+                else [],
+                plan.ready.swa_page_metadata,
+                swa=True,
+            )
+            restored = True
+        except Exception:  # noqa: BLE001 - decline on every rank before insertion
+            logger.exception("Cannot restore recalled host page metadata")
+        if not self._lockstep.all(restored):
             self.stats["failed"] += 1
             self._discard_plan(plan)
             return False
@@ -466,6 +503,7 @@ class PrefillDramPrefixPuller:
             return False
         if ready.has_window != bool(plan.swa_remote):
             return False
+        plan.ready = ready
         # A read that started keeps its landing owned also when the other one
         # of the pull does not start.
         if not self._start_full_read(room, plan, ready):
