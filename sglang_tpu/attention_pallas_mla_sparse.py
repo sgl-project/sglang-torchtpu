@@ -48,6 +48,10 @@ from sglang_tpu.dsa_index_dcp import (
     assemble_dense_index_cache,
     build_dsa_index_key_store_gather_dcp_op,
     build_dsa_index_topk_dcp_op,
+    build_dsa_kpool_score_op,
+    build_dsa_kpool_score_split_op,
+    build_dsa_kpool_store_gather_dcp_op,
+    build_dsa_kpool_topk_dcp_op,
     build_dsa_topk_merge_dcp_op,
     build_dsa_topk_threshold_merge_dcp_op,
     dcp_verify_rows,
@@ -436,14 +440,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
 
     def _init_dcp_sharded_index(self) -> None:
         """SGLANG_TPU_DCP_SHARDED_INDEX: the index keys are page-striped like
-        the latents (dsa_index_dcp). The platform refuses the pooled indexer at
-        startup; these checks keep a backend built another way from scoring a
-        cache laid out differently."""
-        if self._kpool > 1:
-            raise RuntimeError(
-                "SGLANG_TPU_DCP_SHARDED_INDEX supports plain DSA only, not the "
-                f"pooled indexer (index_kpool={self._kpool})."
-            )
+        the latents (dsa_index_dcp), for both plain DSA and pooled (kpool)."""
         pool = _split_pool(self.token_to_kv_pool)
         if getattr(pool, "index_dcp", 1) != 1:
             raise RuntimeError(
@@ -454,10 +451,20 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         # Rank r holds the r-th page_size run of every widened page, as the
         # latent stripe does (sparse_mla_attention_dcp).
         interleave = self.page_size
-        self._index_topk_dcp_op = build_dsa_index_topk_dcp_op(self._dcp, interleave)
-        self._index_key_store_gather_op = build_dsa_index_key_store_gather_dcp_op(
-            self._dcp, interleave
-        )
+        if self._kpool > 1:
+            self._kpool_topk_dcp_op = build_dsa_kpool_topk_dcp_op(self._dcp, interleave)
+            self._kpool_store_gather_dcp_op = build_dsa_kpool_store_gather_dcp_op(
+                self._dcp, interleave
+            )
+            self._kpool_score_op = build_dsa_kpool_score_op()
+            self._kpool_score_split_op = build_dsa_kpool_score_split_op()
+            if getattr(self, "_kpool_expand_op", None) is None:
+                self._kpool_expand_op = build_dsa_kpool_expand_op()
+        else:
+            self._index_topk_dcp_op = build_dsa_index_topk_dcp_op(self._dcp, interleave)
+            self._index_key_store_gather_op = build_dsa_index_key_store_gather_dcp_op(
+                self._dcp, interleave
+            )
         self._topk_merge_dcp_op = build_dsa_topk_merge_dcp_op()
         self._topk_threshold_merge_dcp_op = (
             build_dsa_topk_threshold_merge_dcp_op()
@@ -877,10 +884,11 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         )
 
     def _dcp_index_rows(self, forward_batch: ForwardBatch) -> DcpIndexRows:
-        """The sequences dsa_index_topk_dcp scores for this forward: the
-        forward's own, or target verify's rows as one-token sequences
-        (dcp_verify_rows)."""
+        """The sequences dsa_index_topk_dcp / dsa_kpool_topk_dcp scores for
+        this forward: the forward's own, or target verify's rows as one-token
+        sequences (dcp_verify_rows)."""
         md = self.forward_metadata
+        raw_base = md.raw_page_base if getattr(self, "raw_ring_pages_cnt", 0) else None
         if not forward_batch.forward_mode.is_target_verify():
             return DcpIndexRows(
                 seq_lens=md.dcp_kv_lens_global,
@@ -888,6 +896,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 cu_q_lens=md.cu_q_lens,
                 distribution=md.distribution,
                 segments=md.segments,
+                raw_page_base=raw_base,
             )
         assert forward_batch.spec_info is not None
         return dcp_verify_rows(
@@ -895,6 +904,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             page_indices=md.page_indices,
             distribution=md.distribution,
             width=forward_batch.spec_info.num_tokens_per_req,
+            raw_page_base=raw_base,
         )
 
     def _dcp_threshold_merge(self, forward_batch: ForwardBatch, rows: int) -> bool:
@@ -1053,6 +1063,18 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
     ) -> torch.Tensor:
         """Pooled indexer (GLM-5.3-Flash): store raw keys, close pools, return
         ``i32[num_tokens, width]`` rows in the format of index_topk."""
+        if getattr(self, "_dcp_sharded_index", False):
+            return self._index_topk_kpool_dcp(
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+                query=query,
+                key=key,
+                gate=gate,
+                head_weights=head_weights,
+                ape=ape,
+                weight_scale=weight_scale,
+                kpool=kpool,
+            )
         metadata = self.forward_metadata
         pool = self.token_to_kv_pool
         split_rows = self._indexer_split_rows(forward_batch, query.shape[0])
@@ -1160,6 +1182,228 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._topk,
             kpool,
             self._kpool_width,
+        )
+
+    def _index_topk_kpool_dcp(
+        self,
+        *,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        gate: torch.Tensor,
+        head_weights: torch.Tensor,
+        ape: torch.Tensor,
+        weight_scale: float,
+        kpool: int,
+    ) -> torch.Tensor:
+        """index_topk_kpool under DCP with sharded index keys (dsa_index_dcp)."""
+        mode = forward_batch.forward_mode
+        if mode.is_decode() or mode.is_target_verify():
+            return self._index_topk_kpool_dcp_shards(
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+                query=query,
+                key=key,
+                gate=gate,
+                head_weights=head_weights,
+                ape=ape,
+                weight_scale=weight_scale,
+                kpool=kpool,
+            )
+        return self._index_topk_kpool_dcp_gathered(
+            forward_batch=forward_batch,
+            layer_id=layer_id,
+            query=query,
+            key=key,
+            gate=gate,
+            head_weights=head_weights,
+            ape=ape,
+            weight_scale=weight_scale,
+            kpool=kpool,
+        )
+
+    def _index_topk_kpool_dcp_shards(
+        self,
+        *,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        gate: torch.Tensor,
+        head_weights: torch.Tensor,
+        ape: torch.Tensor,
+        weight_scale: float,
+        kpool: int,
+    ) -> torch.Tensor:
+        """Decode / verify: store owned raw keys, compress owned pools, score
+        this rank's pooled shard, merge the group's top ``topk // kpool`` pools
+        and expand them to global token positions plus the open-pool tail."""
+        md = self.forward_metadata
+        pool = self.token_to_kv_pool
+        rows = self._dcp_index_rows(forward_batch)
+        cp_rank = self._dcp_rank_input()
+        raw_ring_pages_cnt = getattr(self, "raw_ring_pages_cnt", 0)
+        raw_page_base = (
+            rows.raw_page_base if rows.raw_page_base is not None else rows.seq_lens
+        )
+        n_pick = self._topk // kpool
+        # Each expanded verify row is a 1-token sequence, so max_query_length=1.
+        max_q = (
+            1
+            if forward_batch.forward_mode.is_target_verify()
+            else _kpool_query_bound(md, num_tokens=query.shape[0])
+        )
+        pool_indices, scores = self._kpool_topk_dcp_op(
+            query.contiguous(),
+            key.contiguous(),
+            gate.contiguous(),
+            head_weights.contiguous(),
+            ape.contiguous(),
+            pool.get_kpool_raw_cache(layer_id),
+            pool.get_index_key_cache(layer_id),
+            rows.seq_lens,
+            rows.page_indices,
+            rows.cu_q_lens,
+            rows.distribution,
+            raw_page_base,
+            cp_rank,
+            weight_scale,
+            self._topk,
+            kpool,
+            rows.segments,
+            max_q,
+            raw_ring_pages_cnt,
+        )
+        scores = torch.where(pool_indices >= 0, scores, _BITS_NEG_INF)
+        if self._dcp_threshold_merge(forward_batch, query.shape[0]):
+            all_scores = _all_reduce_gather(
+                scores.unsqueeze(0), self._dcp_group, self._dcp, cp_rank, dim=0
+            )
+            picked = self._topk_threshold_merge_dcp_op(
+                all_scores, pool_indices, scores, cp_rank, n_pick
+            )
+        else:
+            candidates = _all_reduce_gather(
+                torch.stack([pool_indices, scores]).unsqueeze(0),
+                self._dcp_group,
+                self._dcp,
+                cp_rank,
+                dim=0,
+            )
+            picked = self._topk_merge_dcp_op(
+                candidates[:, 0].contiguous(), candidates[:, 1].contiguous(), n_pick
+            )
+        return self._kpool_expand_op(
+            picked,
+            md.dcp_kv_lens_global,
+            md.cu_q_lens,
+            md.distribution,
+            self._topk,
+            kpool,
+            self._kpool_width,
+        )
+
+    def _index_topk_kpool_dcp_gathered(
+        self,
+        *,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        gate: torch.Tensor,
+        head_weights: torch.Tensor,
+        ape: torch.Tensor,
+        weight_scale: float,
+        kpool: int,
+    ) -> torch.Tensor:
+        """Prefill: store owned raw keys and compress owned closing pools,
+        gather the group's pooled pages into an unsharded pooled cache, and
+        score it without re-storing raw keys."""
+        from sglang.srt.layers.dp_attention import _rank_tensor
+
+        md = self.forward_metadata
+        pool = self.token_to_kv_pool
+        num_seqs = md.cu_q_lens.shape[0] - 1
+        stripe = md.page_indices
+        global_lens = md.dcp_kv_lens_global
+        cp_rank = self._dcp_rank_input()
+        raw_page_base, raw_ring_pages_cnt = self._raw_ring_args()
+        pages = self._kpool_store_gather_dcp_op(
+            key.contiguous(),
+            gate.contiguous(),
+            ape.contiguous(),
+            pool.get_kpool_raw_cache(layer_id),
+            pool.get_index_key_cache(layer_id),
+            global_lens,
+            stripe,
+            md.cu_q_lens,
+            md.distribution,
+            raw_page_base,
+            cp_rank,
+            stripe,
+            kpool,
+            _kpool_query_bound(md, num_tokens=query.shape[0]),
+            raw_ring_pages_cnt,
+        )
+        dense_pooled = assemble_dense_index_cache(
+            pages, self._dcp_group, self._dcp, cp_rank
+        )
+        dense_pages = dense_index_page_indices(
+            num_seqs=num_seqs,
+            pages_per_seq=stripe.shape[0] // num_seqs,
+            dcp=self._dcp,
+            device=stripe.device,
+        )
+        num_tokens = query.shape[0]
+        split_rows = self._indexer_split_rows(forward_batch, num_tokens)
+        if split_rows:
+            rank = _rank_tensor("attn_tp", query.device)
+            row_start = (rank * split_rows).to(torch.int32).reshape(1)
+            local_picked = self._kpool_score_split_op(
+                query.contiguous(),
+                head_weights.contiguous(),
+                dense_pooled,
+                global_lens,
+                dense_pages,
+                md.cu_q_lens,
+                md.distribution,
+                row_start,
+                weight_scale,
+                self._topk,
+                kpool,
+                split_rows,
+            )
+            picked = _assemble_split_rows(
+                local_picked,
+                rank,
+                self._idx_split_size,
+                self._idx_split_group.all_reduce,
+            )
+            if picked.shape[0] != num_tokens:
+                picked = picked[:num_tokens].contiguous()
+            return self._kpool_expand_op(
+                picked,
+                global_lens,
+                md.cu_q_lens,
+                md.distribution,
+                self._topk,
+                kpool,
+                self._kpool_width,
+            )
+        return self._kpool_score_op(
+            query.contiguous(),
+            head_weights.contiguous(),
+            dense_pooled,
+            global_lens,
+            dense_pages,
+            md.cu_q_lens,
+            md.distribution,
+            weight_scale,
+            self._topk,
+            kpool,
+            self._kpool_width,
+            md.decode_query_size,
         )
 
     def _forward_mla_dcp(
