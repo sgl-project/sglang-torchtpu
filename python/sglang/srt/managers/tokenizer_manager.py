@@ -2073,6 +2073,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         prepared_mm_items = []
         prepared_embeds = []
+        shm_mm_inputs = None
+        enqueued = False
         dispatched = False
         try:
             prepared_mm_items = (
@@ -2096,9 +2098,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 tokenized_obj = await _wrap_shm_features_off_loop(tokenized_obj, force)
             else:
                 tokenized_obj = wrap_shm_features(tokenized_obj, force=force)
+            # Under msgpack IPC, wrap_pickle_fields can pickle SHM pointers (in a
+            # tuple, say) into a copy of mm_inputs; keep the wrapped one.
+            shm_mm_inputs = tokenized_obj.mm_inputs
             time_stats = tokenized_obj.time_stats
             tokenized_obj.wrap_pickle_fields()
             self._dispatch_to_scheduler(tokenized_obj)
+            enqueued = True
             self._mark_state_dispatched(tokenized_obj.rid)
             dispatched = True
             dispatch_ready = self.encoder_dispatch_ready.pop(tokenized_obj.rid, None)
@@ -2110,6 +2116,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if not dispatched:
                 self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared_mm_items)
                 self.positional_embeds_transport.cancel_for_dispatch(prepared_embeds)
+            if shm_mm_inputs is not None and not enqueued:
+                # The scheduler never got the request, so nothing else unlinks
+                # its SHM segments; once enqueued, the scheduler owns them.
+                tokenized_obj.mm_inputs = shm_mm_inputs
+                discard_shm_features(tokenized_obj)
 
     def _drop_aborted_before_dispatch(self, tokenized_objs):
         """Return *tokenized_objs* without the requests aborted before dispatch.
