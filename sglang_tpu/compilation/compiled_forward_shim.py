@@ -1298,40 +1298,24 @@ class CompiledForwardShim:
                     out = fn(input_ids, positions, forward_batch, *args, **kwargs)
             else:
                 out = fn(input_ids, positions, forward_batch, *args, **kwargs)
-            # A deferred call (direct_compile.warmup_async) reads its tensor
-            # inputs from forward_batch only when it runs, after the finally
-            # below has restored them, so they go back on the batch for exactly
-            # that run (prefill CP also localizes input_ids/positions).
-            traced = isinstance(out, PendingCall) and {
-                key: getattr(forward_batch, key)
-                for key in ("logit_rows", "input_ids", "positions")
-                if key in saved
-            }
-            if traced:
+            if isinstance(out, PendingCall):
+                # A deferred call (direct_compile.warmup_async) runs after the
+                # finally below restores the batch, so it runs and finalizes on
+                # the batch as this call saw it (e.g. prefill CP's local rows).
+                call_view = {key: getattr(forward_batch, key) for key in saved}
+                call_view["is_prefill_only"] = forward_batch.is_prefill_only
                 deferred = out
 
                 def run_deferred() -> Any:
-                    previous = _pin_fields(forward_batch, traced)
-                    try:
-                        return deferred.wait()
-                    finally:
-                        _restore_fields(forward_batch, previous)
-
-                out = PendingCall(run_deferred)
-            if isinstance(out, PendingCall):
-                finalize_fields = {key: getattr(forward_batch, key) for key in saved}
-                finalize_fields["is_prefill_only"] = forward_batch.is_prefill_only
-
-                def finalize_pending(result: Any) -> Any:
-                    previous = _pin_fields(forward_batch, finalize_fields)
+                    previous = _pin_fields(forward_batch, call_view)
                     try:
                         return self._finalize_forward(
-                            result, forward_batch, keep_padded=keep_padded
+                            deferred.wait(), forward_batch, keep_padded=keep_padded
                         )
                     finally:
                         _restore_fields(forward_batch, previous)
 
-                out = out.then(finalize_pending)
+                out = PendingCall(run_deferred)
             else:
                 out = self._finalize_forward(
                     out, forward_batch, keep_padded=keep_padded
