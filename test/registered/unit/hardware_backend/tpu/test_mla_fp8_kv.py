@@ -265,6 +265,7 @@ class TestSparseForwardMlaCacheBuffers(CustomTestCase):
             kv_cache_quant_dtype=FP8,
             _op=op,
             _prefill_op=None,
+            _dcp=1,
             # A model with rope: the op gets both caches.
             _zero_rope=False,
             # _mla_kernel_args passes these through, so names stand in for them.
@@ -338,6 +339,7 @@ class TestSparseIndexerKvLens(CustomTestCase):
             _index_topk_op=MagicMock(),
             _topk=4,
             _kpool_width=8,
+            _dcp=1,
             raw_ring_pages_cnt=0,
             forward_metadata=SimpleNamespace(
                 kv_lens="kv_lens",

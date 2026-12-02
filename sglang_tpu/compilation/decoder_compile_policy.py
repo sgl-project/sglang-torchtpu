@@ -89,7 +89,7 @@ from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.host_padding import (
     ordinary_compiled_forward,
 )
-from sglang_tpu.pp_wave import num_relayed_aux_slots
+from sglang_tpu.pp_wave import num_relayed_aux_slots, pp_transfer_hidden_size
 
 logger = get_logger(__name__)
 
@@ -180,11 +180,6 @@ class _TopkCaptureKVPool:
         self._kv_pool.set_state(state[:kv_count])
         for cache, buffer in zip(self._device_caches, state[kv_count:], strict=True):
             cache.buffer = buffer
-
-
-def _topk_capture_device_caches() -> tuple[BaseDeviceCache, ...]:
-    capturers = (get_global_experts_capturer(), get_global_indexer_capturer())
-    return tuple(c.device_cache for c in capturers if c is not None)
 
 
 def _module_plain_tensor_attrs(model: torch.nn.Module) -> tuple[str, ...]:
@@ -1041,7 +1036,25 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
 
     def get_direct_compile_kv_pool(self):
         kv_pool = self._get_direct_compile_kv_pool_state()
-        device_caches = _topk_capture_device_caches()
+        capturers = [
+            c
+            for c in (get_global_experts_capturer(), get_global_indexer_capturer())
+            if c is not None
+        ]
+        # Ranks that send no top-k rows keep no device cache and trace no capture write.
+        if (
+            self.spmd_safe
+            and any(c.device_cache is None for c in capturers)
+            and get_exec().graph.use_spmd_compile
+        ):
+            raise ValueError(
+                "--use-spmd-compile shares one executable across ranks, but with "
+                "--enable-return-routed-experts only the ranks that send the routed "
+                "experts trace the capture writes. Disable one of the two flags."
+            )
+        device_caches = tuple(
+            c.device_cache for c in capturers if c.device_cache is not None
+        )
         if not device_caches:
             return kv_pool
         return _TopkCaptureKVPool(kv_pool=kv_pool, device_caches=device_caches)
@@ -1161,6 +1174,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         if pp_group is None or pp_group.is_first_rank:
             return {}
         hidden_size = self.model_runner.model_config.hidden_size
+        transfer_size = pp_transfer_hidden_size(self.model_runner.model_config)
         # Serving trims the wave's max-bucket buffers to the batch's bucket
         # (_fit_pp_proxy_rows), so the program takes row views of them; warm
         # with the same views, or each bucket copies its view on first use.
@@ -1182,8 +1196,8 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             return buffer if buffered else buffer[: shape[0]]
 
         proxy = {
-            "hidden_states": zeros((num_tokens, hidden_size), transfer_dtype),
-            "residual": zeros((num_tokens, hidden_size), transfer_dtype),
+            "hidden_states": zeros((num_tokens, transfer_size), transfer_dtype),
+            "residual": zeros((num_tokens, transfer_size), transfer_dtype),
         }
         # Serving hands the aux capture slots on with the activations, so
         # trace them too or the graph signature differs from the real one.
