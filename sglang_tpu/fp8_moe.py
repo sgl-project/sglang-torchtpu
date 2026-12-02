@@ -270,128 +270,6 @@ def _to_tpu_fp8_moe_block_scale_layout(
     return _own_storage(scale[:, :, None, :].contiguous())
 
 
-_RELOAD_SENTINEL_FP8_BYTE = 0x7F
-_RELOAD_SENTINEL_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
-_RELOAD_SENTINEL_CHECK_CHUNK_BYTES = 256 * 1024**2
-_pending_reload_sentinel_checks: list[tuple[str, torch.Tensor]] = []
-
-
-def new_reload_weight_buffer(
-    layer: torch.nn.Module,
-    name: str,
-    shape: tuple[int, ...],
-    dtype: torch.dtype,
-    device: torch.device,
-) -> torch.Tensor:
-    """Allocate a restored weight filled with NaN, so a reload that never writes it is caught."""
-    if dtype in _RELOAD_SENTINEL_FP8_DTYPES:
-        buf = torch.full(
-            shape, _RELOAD_SENTINEL_FP8_BYTE, dtype=torch.uint8, device=device
-        ).view(dtype)
-    elif dtype.is_floating_point:
-        buf = torch.full(shape, float("nan"), dtype=dtype, device=device)
-    else:
-        return torch.zeros(shape, dtype=dtype, device=device)
-    layer._tpu_fp8_reload_sentinel_names = [
-        *getattr(layer, "_tpu_fp8_reload_sentinel_names", ()),
-        name,
-    ]
-    return buf
-
-
-def _chunk_has_reload_sentinel(chunk: torch.Tensor) -> torch.Tensor:
-    if chunk.dtype in _RELOAD_SENTINEL_FP8_DTYPES:
-        return chunk.view(torch.uint8).eq(_RELOAD_SENTINEL_FP8_BYTE).any()
-    return chunk.isnan().any()
-
-
-def queue_reload_sentinel_checks(layer: torch.nn.Module) -> None:
-    """Before post-processing a restored layer, queue an on-device check for unwritten sentinels."""
-    names = layer.__dict__.pop("_tpu_fp8_reload_sentinel_names", None)
-    if not names:
-        return
-    label = getattr(layer, "prefix", None) or type(layer).__name__
-    for name in names:
-        weight = getattr(layer, name).data
-        row_bytes = max(1, weight[0].numel() * weight.element_size())
-        rows = max(1, _RELOAD_SENTINEL_CHECK_CHUNK_BYTES // row_bytes)
-        flags = [
-            _chunk_has_reload_sentinel(weight[r : r + rows])
-            for r in range(0, weight.shape[0], rows)
-        ]
-        _pending_reload_sentinel_checks.append(
-            (f"{label}.{name}", torch.stack(flags).any())
-        )
-
-
-def discard_reload_sentinel_checks() -> None:
-    _pending_reload_sentinel_checks.clear()
-
-
-def raise_if_reload_left_sentinels() -> None:
-    """Fail the reload when a restored weight was post-processed without being loaded."""
-    checks = list(_pending_reload_sentinel_checks)
-    _pending_reload_sentinel_checks.clear()
-    if not checks:
-        return
-    unwritten = torch.stack([flag for _, flag in checks]).cpu().tolist()
-    missing = [name for (name, _), bad in zip(checks, unwritten) if bad]
-    if missing:
-        raise RuntimeError(
-            f"TPU FP8 weight reload restored {len(missing)} weights that the "
-            f"reload did not fully write, e.g. {missing[:5]}; post-processing "
-            "them would quantize uninitialized memory. Send every weight of "
-            "the restored layers in each weight-update session."
-        )
-
-
-_MOE_RELOAD_PARAMS = (
-    "w13_weight",
-    "w2_weight",
-    "w13_weight_scale",
-    "w2_weight_scale",
-    "w13_weight_scale_inv",
-    "w2_weight_scale_inv",
-)
-
-
-def record_reload_shapes(layer: torch.nn.Module, names: tuple[str, ...]) -> None:
-    """Record the checkpoint shapes of ``names`` once, before post-processing changes them."""
-    if "_tpu_reload_shapes" in layer.__dict__:
-        return
-    layer._tpu_reload_shapes = {
-        name: (tuple(param.shape), param.dtype)
-        for name in names
-        if isinstance(param := getattr(layer, name, None), Parameter)
-    }
-
-
-def restore_reload_params(layer: torch.nn.Module) -> None:
-    """Give each recorded Parameter its checkpoint shape back before an online RL reload.
-
-    The Parameter objects are kept, parked ones re-registered, so their weight
-    loaders and the objects direct_compile bound stay valid.
-    """
-    parked = layer.__dict__.get("_tpu_parked_params", {})
-    for name, (shape, dtype) in layer.__dict__.get("_tpu_reload_shapes", {}).items():
-        param = getattr(layer, name, None)
-        if not isinstance(param, Parameter):
-            param = parked.pop(name)
-            setattr(layer, name, param)
-        if name.endswith("weight"):
-            param.data = new_reload_weight_buffer(
-                layer, name, shape, dtype, param.device
-            )
-        else:
-            # Scales are loaded in full or recomputed by post-processing.
-            fill = torch.zeros if dtype == torch.uint8 else torch.ones
-            param.data = fill(shape, dtype=dtype, device=param.device)
-
-
-def record_tpu_fp8_moe_reload_state(layer: torch.nn.Module) -> None:
-    record_reload_shapes(layer, _MOE_RELOAD_PARAMS)
-
-
 def _transient_chunk_budget_bytes(device: torch.device) -> int:
     if device.type == "cpu":
         return 256 * 1024**2
@@ -408,7 +286,6 @@ def prepare_tpu_online_fp8_moe_weights(
     dtype: torch.dtype = torch.float8_e4m3fn,
 ) -> None:
     """Quantize unquantized MoE weights (``--quantization fp8``) to channelwise FP8 on TPU."""
-    record_tpu_fp8_moe_reload_state(layer)
     device = layer.w13_weight.device
     target_transient_bytes = _transient_chunk_budget_bytes(device)
     for w_name in ("w13_weight", "w2_weight"):
@@ -498,8 +375,6 @@ def prepare_tpu_fp8_moe_weights(
     is_fp4_expert: bool,
 ) -> None:
     """Format FP8 or MXFP4 MoE weights/scales for the TPU Pallas gmm_v2 backend."""
-    if not is_fp4_expert and not use_mxfp8:
-        record_tpu_fp8_moe_reload_state(layer)
     if use_mxfp8:
         raise NotImplementedError(
             "TPU FP8 MoE currently does not support MXFP8 experts."

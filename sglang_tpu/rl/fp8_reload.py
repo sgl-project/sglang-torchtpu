@@ -33,16 +33,19 @@ from sglang.srt.plugins.hook_registry import HookType
 
 
 def record_fp8_linear_before_process(self, layer):
-    from sglang_tpu.fp8_linear import record_tpu_fp8_linear_reload_state
-    from sglang_tpu.fp8_moe import queue_reload_sentinel_checks
+    from sglang_tpu.rl.fp8_reload_state import (
+        LINEAR_RELOAD_PARAMS,
+        queue_reload_sentinel_checks,
+        record_reload_shapes,
+    )
 
     queue_reload_sentinel_checks(layer)
-    record_tpu_fp8_linear_reload_state(layer)
+    record_reload_shapes(layer, LINEAR_RELOAD_PARAMS)
     return None
 
 
 def check_reload_complete_around_postprocess(original_fn, *args, **kwargs):
-    from sglang_tpu.fp8_moe import (
+    from sglang_tpu.rl.fp8_reload_state import (
         discard_reload_sentinel_checks,
         raise_if_reload_left_sentinels,
     )
@@ -61,7 +64,7 @@ _UNSUPPORTED_RELOAD = (
 
 
 def restore_fp8_linear_before_load(result, self, layer):
-    from sglang_tpu.fp8_moe import restore_reload_params
+    from sglang_tpu.rl.fp8_reload_state import restore_reload_params
 
     if self.use_mxfp8 or (self.is_checkpoint_fp8_serialized and not self.block_quant):
         raise NotImplementedError(
@@ -84,7 +87,7 @@ def _is_online_channelwise_moe(method) -> bool:
 
 
 def restore_fp8_moe_before_load(result, self, layer):
-    from sglang_tpu.fp8_moe import restore_reload_params
+    from sglang_tpu.rl.fp8_reload_state import restore_reload_params
 
     is_fp8_expert = not self.is_fp4_expert and not self.use_mxfp8
     if is_fp8_expert and not self.block_quant and not _is_online_channelwise_moe(self):
@@ -99,13 +102,16 @@ def process_fp8_moe_after_load(original_fn, self, layer):
     from sglang_tpu.fp8_moe import (
         finalize_tpu_fp8_moe_after_loading,
         prepare_tpu_online_fp8_moe_weights,
+    )
+    from sglang_tpu.rl.fp8_reload_state import (
+        MOE_RELOAD_PARAMS,
         queue_reload_sentinel_checks,
-        record_tpu_fp8_moe_reload_state,
+        record_reload_shapes,
     )
 
     queue_reload_sentinel_checks(layer)
     if not self.is_fp4_expert and not self.use_mxfp8:
-        record_tpu_fp8_moe_reload_state(layer)
+        record_reload_shapes(layer, MOE_RELOAD_PARAMS)
     if _is_online_channelwise_moe(self):
         prepare_tpu_online_fp8_moe_weights(layer)
         finalize_tpu_fp8_moe_after_loading(self, layer)

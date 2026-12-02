@@ -13,11 +13,7 @@ from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.runtime_context import get_parallel
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.fp8_moe import (
-    _clear_replaced_param,
-    _get_tpu_fp8_runtime,
-    record_reload_shapes,
-)
+from sglang_tpu.fp8_moe import _clear_replaced_param, _get_tpu_fp8_runtime
 from sglang_tpu.kernels import static_fp8_gemv as _static_fp8_gemv
 
 logger = logging.getLogger(__name__)
@@ -158,10 +154,6 @@ def _requantize_tpu_block_fp8_to_channelwise(
     layer.weight_block_size = None
 
 
-def record_tpu_fp8_linear_reload_state(layer: Module) -> None:
-    record_reload_shapes(layer, ("weight", "weight_scale", "weight_scale_inv"))
-
-
 def _set_channelwise_fp8_weight(
     layer: Module, weight: torch.Tensor, dtype: torch.dtype
 ) -> None:
@@ -196,7 +188,6 @@ def prepare_tpu_fp8_linear_weights(
     weight_block_size: list[int] | tuple[int, int],
 ) -> None:
     """Post-load preparation for TPU block-FP8 dense linear layers."""
-    record_tpu_fp8_linear_reload_state(layer)
     block_n, block_k = weight_block_size
     out_size, in_size = layer.weight.shape
     logical_widths = getattr(layer, "logical_widths", None) or [out_size]
@@ -234,7 +225,6 @@ def prepare_tpu_online_fp8_linear_weights(
     per-row scales instead of one per-tensor scale over the rank's shard, so
     TP-replicated kv heads stay byte-identical across ranks (#1767).
     """
-    record_tpu_fp8_linear_reload_state(layer)
     _set_channelwise_fp8_weight(layer, layer.weight.data, dtype)
 
 

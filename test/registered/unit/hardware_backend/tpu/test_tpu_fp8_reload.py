@@ -19,14 +19,13 @@ from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.plugins.hook_registry import HookRegistry
 from sglang_tpu.fp8_linear import (
     prepare_tpu_online_fp8_linear_weights,
-    record_tpu_fp8_linear_reload_state,
 )
-from sglang_tpu.fp8_moe import restore_reload_params
 from sglang_tpu.rl.fp8_reload import (
     check_reload_complete_around_postprocess,
     hook_specs,
     record_fp8_linear_before_process,
 )
+from sglang_tpu.rl.fp8_reload_state import restore_reload_params
 
 _FP8 = torch.float8_e4m3fn
 
@@ -78,7 +77,7 @@ class TestTpuFp8Reload(unittest.TestCase):
             output_dim=0,
             weight_loader=_loader_fn,
         )
-        record_tpu_fp8_linear_reload_state(layer)
+        record_fp8_linear_before_process(None, layer)
         orig_weight_param = layer.weight
 
         prepare_tpu_online_fp8_linear_weights(layer, dtype=_FP8)
@@ -449,6 +448,7 @@ class TestTpuFp8Reload(unittest.TestCase):
                 output_dim=0,
                 weight_loader=_loader_fn,
             )
+            record_fp8_linear_before_process(None, layer)
             prepare_tpu_online_fp8_linear_weights(layer, dtype=_FP8)
             return layer
 
