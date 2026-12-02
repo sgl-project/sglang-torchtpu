@@ -609,6 +609,48 @@ def _score_and_select_candidates(
     )
 
 
+def even_untiled_rows(tokens: int, limit: int, chunk: int) -> int | None:
+    """The largest divisor of ``tokens`` that is at most ``limit`` and a multiple
+    of ``chunk`` (the decode query chunk), or None. With it the rows split evenly,
+    so a decode program above the untiled score cap keeps the pipelined path."""
+    if chunk <= 0 or chunk >= tokens or tokens % chunk:
+        return None
+    fits = [d for d in range(chunk, min(limit, tokens) + 1, chunk) if tokens % d == 0]
+    return fits[-1] if fits else None
+
+
+def _even_untiled_rows(tokens: int, limit: int) -> int | None:
+    """SGLANG_TPU_DSV41_IDX_EVEN_ROWS, read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_IDX_EVEN_ROWS.get():
+        return None
+    # Decode / verify programs only (extend programs keep today's split). An
+    # evened program keeps the decode tile of 6 (validated).
+    if tokens > tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get():
+        _log_even_rows(tokens, limit, 0, None, "extend program")
+        return None
+    chunk = indexer_query_rows(tokens, PACKED_FP8_MQA_CONFIG.query_tile)
+    rows = even_untiled_rows(tokens, limit, chunk)
+    _log_even_rows(tokens, limit, chunk, rows, "")
+    return rows
+
+
+@functools.cache
+def _log_even_rows(tokens: int, limit: int, chunk: int, rows, reason: str) -> None:
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[indexer] site=dsv41_idx_even_rows tokens=%d limit=%d chunk=%d used=%s rows=%s%s",
+        tokens,
+        limit,
+        chunk,
+        rows is not None,
+        rows,
+        f" reason={reason}" if reason else "",
+    )
+
+
 def _query_start_loc(requests: jax.Array, num_requests: int) -> jax.Array:
     """[num_requests + 1] row boundaries; padding (-1) rows join the last request."""
     last = num_requests - 1
@@ -732,6 +774,10 @@ def _select_fp8_indexer_jax(
         max(tokens, query_tile),
         max(query_tile, _INDEX_UNTILED_SCORE_ELEMENTS // capacity),
     )
+    if prefill_chunk_rows is None and rows < tokens:
+        evened = _even_untiled_rows(tokens, rows)
+        if evened is not None:
+            rows = evened
     padded = (tokens + rows - 1) // rows * rows
     # Callers group each request's queries contiguously in ascending request
     # order; padding requests (-1) trail them. Clamping padding to the last
@@ -1193,6 +1239,31 @@ def prepare_fp8_candidates(
     )
 
 
+def _branch_free_consumers(rows: int) -> bool:
+    """SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE_CONSUMERS, read at trace time, for
+    decode / verify programs only (at most IDX_MAXIMA_MAX_ROWS rows): a short
+    extend batch would otherwise pay a whole discarded scoring pass."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE_CONSUMERS.get():
+        return False
+    used = 0 < rows <= tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get()
+    _log_branch_free_consumers(used, rows)
+    return used
+
+
+@functools.cache
+def _log_branch_free_consumers(used: bool, rows: int) -> None:
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[indexer] site=dsv41_indexer_branch_free_consumers used=%s rows=%d%s",
+        used,
+        rows,
+        "" if used else " reason=extend program (rows above IDX_MAXIMA_MAX_ROWS)",
+    )
+
+
 def select_fp8_prepared(
     q: jax.Array,
     weights: jax.Array,
@@ -1212,6 +1283,26 @@ def select_fp8_prepared(
             (q.shape[0], min(topk, context_width)),
         )
         return jnp.where(ids < lengths[:, None], ids, -1)
+
+    if _branch_free_consumers(q.shape[0]):
+        # No conditional: a short batch scores an empty view (zero lengths and
+        # zero block spans, so no candidate window opens; its result is
+        # discarded), a long one exactly today's inputs.
+        is_short = jnp.max(lengths) <= topk
+        view = gathered_candidates._replace(
+            block_spans=jnp.where(is_short, 0, gathered_candidates.block_spans)
+        )
+        scored = _score_and_select_candidates(
+            q,
+            weights,
+            jnp.where(is_short, 0, lengths),
+            view,
+            topk,
+            candidate_block_size,
+            unordered,
+            context_width,
+        )
+        return jnp.where(is_short, short(), scored)
 
     return jax.lax.cond(
         jnp.max(lengths) <= topk,

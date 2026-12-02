@@ -1174,6 +1174,29 @@ class TpuEnvs:
     # IDX_MAXIMA engages only for programs of at most this many rows (verify
     # buckets); extend programs keep the default selection.
     SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS = EnvInt(384)
+    # DeepSeek-V4.1 indexer: a decode/verify program whose rows exceed the untiled
+    # score cap (2^27 elements / width: 128 rows at the 1M publisher, 256 at 512K) keeps
+    # the pipelined (maxima / block top-k) path: rows become the largest divisor of T
+    # that fits the cap and is a multiple of the query chunk, instead of a ragged split
+    # that falls back to the serial (sorting, streaming top-k) path.
+    SGLANG_TPU_DSV41_IDX_EVEN_ROWS = EnvBool(False)
+    # DSV4.1 indexer select (plain and candidate-publishing layers): keep the
+    # short-batch lax.cond off the SparseCore top-k calls, so their waits can
+    # overlap independent TensorCore work (bitwise-identical selections). A
+    # short-batch rank runs the scorer and top-k on zero visible keys instead.
+    SGLANG_TPU_DSV41_INDEXER_SC_OUTSIDE_COND = EnvBool(False)
+    # With INDEXER_SC_OUTSIDE_COND: drop its long-ungrouped fallback lax.cond, so the
+    # select of plain and publishing layers has no conditional at all. Requires
+    # grouped rows (each request contiguous, ascending; padding -1 trailing), which
+    # decode verify batches satisfy; ungrouped rows would select from the wrong
+    # boundaries. Bitwise-identical selections for grouped rows.
+    SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE = EnvBool(False)
+    # DSV4.1 indexer candidate-consumer layers (prepared candidates): select with no
+    # lax.cond: score an all-zero-length view on short batches and pick
+    # where(short, visible ids, scored). Each conditional costs a code-overlay switch
+    # (~7 us inside, ~15.6 us to reload the main program after it, c4 XProf).
+    # Bitwise-identical selections.
+    SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE_CONSUMERS = EnvBool(False)
     # Index-K writer: merge packed FP8 pages per run of consecutive slots
     # (bitwise) instead of one masked page select per record.
     SGLANG_TPU_DSV41_IDX_KWRITE_RUNS = EnvBool(False)
