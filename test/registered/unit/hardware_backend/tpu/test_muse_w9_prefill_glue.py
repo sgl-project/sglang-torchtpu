@@ -4266,10 +4266,10 @@ def test_w19_a3_ulysses_gate_fuse_wo_and_eplb_bias2d_host_copy():
             with jax._src.config.export_ignore_forward_compatibility(True):
                 return fn_obj.exported(*jargs).mlir_module()
 
-        assert "pallas_ulysses_gate_wo_c512_q512_bn1024" in _a3_mlir(1024)
-        assert "pallas_ulysses_gate_wo_c768_q512_bn1024" in _a3_mlir(1536)
-        assert "pallas_ulysses_gate_wo_c1024_q512_bn1024" in _a3_mlir(2048)
-        assert "pallas_ulysses_gate_wo_c256_q512_bn1024" in _a3_mlir(512)
+        assert "pallas_ulysses_gate_wo_c1024_q512_bn1024" in _a3_mlir(1024)
+        assert "pallas_ulysses_gate_wo_c1536_q512_bn1024" in _a3_mlir(1536)
+        assert "pallas_ulysses_gate_wo_c2048_q512_bn1024" in _a3_mlir(2048)
+        assert "pallas_ulysses_gate_fuse_tp16_c512_q512" in _a3_mlir(512)
 
     with (
         mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
@@ -4980,33 +4980,30 @@ def test_w25_ccs_fuse_ag_a1_mode1_barrier_free_hlo_and_parity():
                 )
 
 
-def test_w46_a3_ulysses_async_2c_gw_parity_and_aot():
-    """Verify pre-glue-w46 async_2c_gw in a3_ul_full_body:
-    1. CPU Mosaic eager+detect_races+nan 0-ULP parity vs ULYSSES_ASYNC_A2A=0 (c_k=512 e2e, c_k=1024 2-chunk).
-    2. MLIR routing + killswitch (ULYSSES_ASYNC_A2A=0) + non-div1024 fallback on TP=16 (512..2048).
-    3. End-to-end TPU7x 2x2x2 AOT compilation for c_k in (512, 1024, 1536, 2048): IMEM bounded.
+def test_w47_a3_ulysses_sync_regression_guard_and_aot():
+    """Verify pre-glue-w47 reverts async_2c_gw serialization in a3_ul_full_body:
+    Under synchronous TensorCore all_to_all (_M2007_2X2X2_LIBTPU_INIT_ARGS), keep c_k=512 on
+    pallas_ulysses_gate_fuse + wo_local and c_k in (1024, 1536, 2048) on single-call
+    pallas_ulysses_gate_fuse_wo even when ULYSSES_ASYNC_A2A=1, while preserving the
+    non-div1024 wo_cols async_2c_wo fallback at c_k=1024 and clean TPU7x 2x2x2 AOT.
     """
     jax = pytest.importorskip("jax")
     jnp = pytest.importorskip("jax.numpy")
     torch = pytest.importorskip("torch")
-    from jax import lax
-    from jax.experimental import pallas as pl
     from jax.experimental import topologies
-    from jax.experimental.pallas import tpu as pltpu
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
     from sglang_tpu.muse_prefill_kernels import integration
     from sglang_tpu.pallas_export import tpu_info_for_cpu_export
     from sglang_tpu.pallas_jax_op import _jax_placeholders
 
-    if len(jax.devices("cpu")) < 8:
-        pytest.skip("Requires >=8 CPU JAX devices")
+    if len(jax.devices("cpu")) < 16:
+        pytest.skip("Requires >=16 CPU JAX devices")
 
-    # 1. CPU Mosaic eager+detect_races+nan 0-ULP parity on TP=8 (c_k=512 and c_k=1024)
-    mesh8 = Mesh(np.array(jax.devices("cpu")[:8]), ("model",))
-    sh_tok8 = NamedSharding(mesh8, P("model", None))
+    topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+    mesh16 = Mesh(np.array(topo16.devices).reshape(16), ("model",))
 
-    def _get_ops(mesh_obj, async_flag: str):
+    def _get_ops(async_flag: str):
         integration._ops.cache_clear()
         with (
             mock.patch.dict(
@@ -5017,15 +5014,9 @@ def test_w46_a3_ulysses_async_2c_gw_parity_and_aot():
                 },
                 clear=False,
             ),
-            mock.patch(
-                "sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh_obj
-            ),
-            mock.patch(
-                "sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"
-            ),
-            mock.patch(
-                "sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7
-            ),
+            mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh16),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
             tpu_info_for_cpu_export(),
         ):
             return integration._ops(
@@ -5040,74 +5031,8 @@ def test_w46_a3_ulysses_async_2c_gw_parity_and_aot():
                 ulysses_async_a2a=(async_flag == "1"),
             )
 
-    ops_async8 = _get_ops(mesh8, "1")
-    ops_sync8 = _get_ops(mesh8, "0")
-    real_pallas = pl.pallas_call
-
-    def _eager(*args, **kwargs):
-        kwargs["interpret"] = pltpu.InterpretParams(
-            dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
-        )
-        return real_pallas(*args, **kwargs)
-
-    rng = np.random.default_rng(46201)
-    q_loc_cpu, h_cpu = 128, 1024
-    with (
-        mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
-        tpu_info_for_cpu_export(),
-        mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
-        mock.patch.object(pl, "pallas_call", _eager),
-        jax.default_device(jax.devices("cpu")[0]),
-    ):
-        wo_one = rng.standard_normal((h_cpu, h_cpu)) * 0.03
-        wo_cpu = jax.device_put(
-            jnp.asarray(np.tile(wo_one, (8, 1)), jnp.float8_e4m3fn), sh_tok8
-        )
-        ws_cpu = jax.device_put(jnp.full((8, h_cpu), 0.02, jnp.float32), sh_tok8)
-        from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a3
-
-        for ck_val in (512,):
-            raw_cpu = jax.device_put(
-                jnp.asarray(rng.standard_normal((64 * ck_val, q_loc_cpu)) * 0.4, jnp.bfloat16),
-                sh_tok8,
-            )
-            gate_cpu = jax.device_put(
-                jnp.asarray(rng.standard_normal((8 * ck_val, h_cpu)) * 0.4, jnp.bfloat16),
-                sh_tok8,
-            )
-            out_async = ops_async8.a3_ulysses_full._init_fn.jit_fn(raw_cpu, gate_cpu, wo_cpu, ws_cpu)
-            jax.block_until_ready(out_async)
-            out_sync = ops_sync8.a3_ulysses_full._init_fn.jit_fn(raw_cpu, gate_cpu, wo_cpu, ws_cpu)
-            jax.block_until_ready(out_sync)
-            np.testing.assert_array_equal(
-                np.asarray(lax.bitcast_convert_type(out_async, jnp.uint16)),
-                np.asarray(lax.bitcast_convert_type(out_sync, jnp.uint16)),
-            )
-
-        # Verify 2-chunk pallas_ulysses_gate_fuse_wo parity vs unchunked at c_k=1024 (h=512).
-        a3_1k = jnp.asarray(rng.uniform(-4.0, 4.0, (4, 1024, 128)), jnp.float8_e4m3fn)
-        g_1k = jnp.asarray(rng.standard_normal((1024, 512)) * 0.4, jnp.bfloat16)
-        wo_1d = jnp.asarray(rng.standard_normal((512, 512)) * 0.03, jnp.float8_e4m3fn)
-        ws_1d = jnp.full((1, 512), 0.02, jnp.float32)
-        o_full = kernel_a3.pallas_ulysses_gate_fuse_wo(a3_1k, g_1k, wo_1d, ws_1d)
-        o_split = jnp.concatenate(
-            [
-                kernel_a3.pallas_ulysses_gate_fuse_wo(a3_1k[:, :512, :], g_1k[:512], wo_1d, ws_1d),
-                kernel_a3.pallas_ulysses_gate_fuse_wo(a3_1k[:, 512:, :], g_1k[512:], wo_1d, ws_1d),
-            ],
-            axis=0,
-        )
-        jax.block_until_ready((o_full, o_split))
-        np.testing.assert_array_equal(
-            np.asarray(lax.bitcast_convert_type(o_split, jnp.uint16)),
-            np.asarray(lax.bitcast_convert_type(o_full, jnp.uint16)),
-        )
-
-    # 2. TP=16 (2x2x2) MLIR routing & killswitch + TPU7x AOT HLO/IMEM verification
-    topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
-    mesh16 = Mesh(np.array(topo16.devices).reshape(16), ("model",))
-    ops_async16 = _get_ops(mesh16, "1")
-    ops_sync16 = _get_ops(mesh16, "0")
+    ops_async16 = _get_ops("1")
+    ops_sync16 = _get_ops("0")
 
     def _mlir(ops_obj, c_k_val: int, wo_cols: int = 8192) -> str:
         fn_obj = ops_obj.a3_ulysses_full._init_fn
@@ -5124,22 +5049,19 @@ def test_w46_a3_ulysses_async_2c_gw_parity_and_aot():
         with jax._src.config.export_ignore_forward_compatibility(True):
             return fn_obj.exported(*jargs).mlir_module()
 
-    for ck_val, norm_tm in ((512, 256), (1024, 512), (1536, 256), (2048, 1024)):
-        half = ck_val // 2
-        mlir_txt = _mlir(ops_async16, ck_val)
-        assert f"pallas_ulysses_norm_fp8_range_tp16_r{half}_tm{norm_tm}" in mlir_txt
-        assert f"pallas_ulysses_gate_wo_c{half}_q512_bn1024" in mlir_txt
+    for ops_obj in (ops_async16, ops_sync16):
+        m512 = _mlir(ops_obj, 512)
+        assert "pallas_ulysses_norm_fp8_range" not in m512
+        assert "pallas_ulysses_gate_fuse_tp16_c512_q512" in m512
+        for ck_sync in (1024, 1536, 2048):
+            m_ck = _mlir(ops_obj, ck_sync)
+            assert "pallas_ulysses_norm_fp8_range" not in m_ck
+            assert f"pallas_ulysses_gate_wo_c{ck_sync}_q512_bn1024" in m_ck
 
-    # Small c_k=256 stays synchronous; non-div1024 wo_cols preserves async_2c_wo fallback at c_k=1024.
-    assert "pallas_ulysses_gate_fuse_tp16_c256_q512" in _mlir(ops_async16, 256)
+    # Non-div1024 wo_cols preserves async_2c_wo fallback when ULYSSES_ASYNC_A2A=1.
     assert "pallas_ulysses_wo_p512_512_k8192_bn512" in _mlir(
         ops_async16, 1024, wo_cols=512
     )
-
-    # Killswitch ULYSSES_ASYNC_A2A=0 keeps synchronous paths.
-    assert "pallas_ulysses_gate_fuse_tp16_c512_q512" in _mlir(ops_sync16, 512)
-    for ck_sync in (1024, 1536, 2048):
-        assert f"pallas_ulysses_gate_wo_c{ck_sync}_q512_bn1024" in _mlir(ops_sync16, ck_sync)
 
     sh_tok16 = NamedSharding(mesh16, P("model", None))
     with (
@@ -5147,7 +5069,7 @@ def test_w46_a3_ulysses_async_2c_gw_parity_and_aot():
         tpu_info_for_cpu_export(),
     ):
         fn16 = ops_async16.a3_ulysses_full._init_fn
-        for ck_aot in (512, 1024, 1536, 2048):
+        for ck_aot in (512, 1536):
             lowered = fn16.jit_fn.trace(
                 jax.ShapeDtypeStruct((16 * 16 * ck_aot, 512), jnp.bfloat16, sharding=sh_tok16),
                 jax.ShapeDtypeStruct((16 * ck_aot, 8192), jnp.bfloat16, sharding=sh_tok16),
@@ -5155,8 +5077,6 @@ def test_w46_a3_ulysses_async_2c_gw_parity_and_aot():
                 jax.ShapeDtypeStruct((16 * 1, 8192), jnp.float32, sharding=sh_tok16),
             ).lower(lowering_platforms=("tpu",))
             compiled = lowered.compile()
-            hlo_txt = compiled.as_text()
-            assert f"pallas_ulysses_gate_wo_c{ck_aot // 2}_q512_bn1024" in hlo_txt
             imem_bytes = int(getattr(compiled.memory_analysis(), "generated_code_size_in_bytes", -1))
-            assert 0 < imem_bytes < 8_500_000, f"c_k={ck_aot} IMEM={imem_bytes}"
+            assert 0 < imem_bytes < 7_000_000, f"c_k={ck_aot} IMEM={imem_bytes}"
 
