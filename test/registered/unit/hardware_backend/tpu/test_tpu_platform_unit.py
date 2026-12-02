@@ -1206,10 +1206,10 @@ class TestTpuPlatformDecodeContextParallel(CustomTestCase):
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, flag):
                 self._validate(self._args(**sparse), env={flag: "1"})
 
-    def test_sharded_dsa_index_admits_only_the_plain_indexer(self):
-        """SGLANG_TPU_DCP_SHARDED_INDEX stripes the plain DSA indexer's keys;
-        the pooled indexer (and its raw ring) keeps a layout the sharded ops do
-        not read, and the threshold merge exists only for the sharded index."""
+    def test_sharded_dsa_index_validation(self):
+        """SGLANG_TPU_DCP_SHARDED_INDEX admits both plain and pooled (kpool)
+        indexers including SGLANG_TPU_DSA_KPOOL_RAW_RING, while threshold merge
+        requires the sharded index."""
         sparse = dict(
             attention_backend="pallas_tpu_mla_sparse", kv_cache_dtype="fp8_e4m3"
         )
@@ -1217,16 +1217,10 @@ class TestTpuPlatformDecodeContextParallel(CustomTestCase):
         merge = {"SGLANG_TPU_DCP_TOPK_THRESHOLD_MERGE": "1"}
         self._validate(self._args(**sparse), env=on)
         self._validate(self._args(**sparse), env={**on, **merge})
-        with self.assertRaisesRegex(ValueError, "SGLANG_TPU_DSA_KPOOL_RAW_RING"):
-            self._validate(
-                self._args(**sparse),
-                env={**on, "SGLANG_TPU_DSA_KPOOL_RAW_RING": "1"},
-            )
-        with (
-            patch("sglang_tpu.tpu_platform._dsa_index_kpool", return_value=4),
-            self.assertRaisesRegex(ValueError, "(?i)pooled indexer"),
-        ):
-            self._validate(self._args(**sparse), env=on)
+        self._validate(
+            self._args(**sparse, chunked_prefill_size=4096),
+            env={**on, "SGLANG_TPU_DSA_KPOOL_RAW_RING": "1"},
+        )
         with self.assertRaisesRegex(ValueError, "SGLANG_TPU_DCP_SHARDED_INDEX"):
             self._validate(self._args(**sparse), env=merge)
 

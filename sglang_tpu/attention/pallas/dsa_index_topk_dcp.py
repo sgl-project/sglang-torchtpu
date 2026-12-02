@@ -30,6 +30,18 @@ from sglang_tpu.attention.pallas.dsa_index_topk import (
     key_records,
     scatter_whole_rows,
 )
+from sglang_tpu.attention.pallas.dsa_kpool_topk import (
+    _NUM_POOLS_PER_BLOCK,
+)
+from sglang_tpu.attention.pallas.dsa_kpool_topk import (
+    _NUM_QUERIES_PER_BLOCK as _KPOOL_NUM_QUERIES_PER_BLOCK,
+)
+from sglang_tpu.attention.pallas.dsa_kpool_topk import (
+    _align,
+    hadamard_rotate,
+    quantize_ue8m0,
+    store_pooled_keys,
+)
 from sglang_tpu.attention.pallas.mla_sparse.kv_cache_utils import (
     get_dcp_page_and_slot,
 )
@@ -38,6 +50,7 @@ from sglang_tpu.attention.pallas.util import quantize_fp8_ue8m0
 from sglang_tpu.dsv4.sparsecore_topk import BITS_NEG_INF, sparsecore_topk
 from sglang_tpu.dsv4.streamindex_topk import KVLayout, streamindex_topk
 from sglang_tpu.dsv4.streamindex_topk.metadata import cp_local_to_global
+from sglang_tpu.envs import envs as tpu_envs
 
 
 def store_index_keys_dcp(
@@ -269,3 +282,196 @@ def merge_dcp_topk_threshold(
         num_keys=1,
     )
     return packed
+
+
+def store_pooled_keys_dcp(
+    key: jax.Array,  # bf16[num_tokens, d]
+    gate: jax.Array,  # bf16[num_tokens, d]
+    ape: jax.Array,  # f32[kpool, d]
+    raw_cache: jax.Array,  # bf16[num_raw_pages, page_size, 2 * d]
+    pooled_cache: jax.Array,  # u8[num_pages, page_size // kpool // 4, 4, record_bytes]
+    seq_lens: jax.Array,  # i32[max_num_seqs]; global
+    page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]; stripe pages
+    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
+    distribution: jax.Array,  # i32[3]
+    dcp_rank: jax.Array,  # i32[1]
+    *,
+    kpool: int,
+    dcp_size: int,
+    interleave_size: int,
+    max_query_length: int | None = None,
+    raw_page_base: jax.Array | None = None,
+    raw_ring_pages_cnt: int = 0,
+) -> tuple[jax.Array, jax.Array]:
+    """Store this rank's owned raw key|gate rows and compress its newly closed
+    pools into ``pooled_cache``.
+
+    Requires page-level striping (``interleave_size == page_size``): since
+    ``kpool`` divides ``page_size``, every pool's ``kpool`` tokens live in the
+    same page and on the same DCP rank, so compression is rank-local.
+    """
+    page_size = raw_cache.shape[1]
+    if interleave_size != page_size:
+        raise ValueError(
+            f"kpool DCP sharded index requires interleave_size ({interleave_size}) "
+            f"== page_size ({page_size})."
+        )
+    return store_pooled_keys(
+        key,
+        gate,
+        ape,
+        raw_cache,
+        pooled_cache,
+        seq_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        kpool=kpool,
+        max_query_length=max_query_length,
+        raw_page_base=raw_page_base,
+        raw_ring_pages_cnt=raw_ring_pages_cnt,
+        dcp_size=dcp_size,
+        dcp_rank=dcp_rank.reshape(()),
+    )
+
+
+def store_pooled_keys_dcp_and_gather(
+    key: jax.Array,  # bf16[num_tokens, d]
+    gate: jax.Array,  # bf16[num_tokens, d]
+    ape: jax.Array,  # f32[kpool, d]
+    raw_cache: jax.Array,  # bf16[num_raw_pages, page_size, 2 * d]
+    pooled_cache: jax.Array,  # u8[num_pages, page_size // kpool // 4, 4, record_bytes]
+    seq_lens: jax.Array,  # i32[max_num_seqs]; global
+    page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]; stripe pages
+    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
+    distribution: jax.Array,  # i32[3]
+    dcp_rank: jax.Array,  # i32[1]
+    gather_page_ids: jax.Array,  # i32[G]; shard pooled pages to read back
+    *,
+    kpool: int,
+    dcp_size: int,
+    interleave_size: int,
+    max_query_length: int | None = None,
+    raw_page_base: jax.Array | None = None,
+    raw_ring_pages_cnt: int = 0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``store_pooled_keys_dcp``, then read back this shard's pooled pages
+    ``gather_page_ids``: ``(u8[G, ...], raw_cache, pooled_cache)``."""
+    raw_cache, pooled_cache = store_pooled_keys_dcp(
+        key,
+        gate,
+        ape,
+        raw_cache,
+        pooled_cache,
+        seq_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        dcp_rank,
+        kpool=kpool,
+        dcp_size=dcp_size,
+        interleave_size=interleave_size,
+        max_query_length=max_query_length,
+        raw_page_base=raw_page_base,
+        raw_ring_pages_cnt=raw_ring_pages_cnt,
+    )
+    return gather_pages(pooled_cache, gather_page_ids), raw_cache, pooled_cache
+
+
+def kpool_indexer_step_dcp(
+    query: jax.Array,  # bf16[num_tokens, n_heads, d]; not rotated
+    key: jax.Array,  # bf16[num_tokens, d]
+    gate: jax.Array,  # bf16[num_tokens, d]
+    head_weights: jax.Array,  # f32[num_tokens, n_heads]
+    ape: jax.Array,  # f32[kpool, d]
+    raw_cache: jax.Array,  # bf16[num_raw_pages, page_size, 2 * d]
+    pooled_cache: jax.Array,  # u8[num_pages, page_size // kpool // 4, 4, record_bytes]
+    seq_lens: jax.Array,  # i32[max_num_seqs]; global
+    page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]; stripe pages
+    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
+    distribution: jax.Array,  # i32[3]
+    dcp_rank: jax.Array,  # i32[1]
+    *,
+    weight_scale: float,
+    topk: int,
+    kpool: int,
+    dcp_size: int,
+    interleave_size: int,
+    segments: str = "all",
+    max_query_length: int | None = None,
+    raw_page_base: jax.Array | None = None,
+    raw_ring_pages_cnt: int = 0,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``kpool_indexer_step`` over this rank's shard of the pooled index cache.
+
+    Stores owned raw keys, compresses owned closing pools, and scores this
+    rank's closed pools with ``streamindex_topk(..., compression_ratio=kpool,
+    cp_size=dcp_size, return_scores=True)``.
+
+    Returns ``(pool_indices, scores, raw_cache, pooled_cache)`` where
+    ``pool_indices`` are ``i32[num_tokens, topk // kpool]`` global pool IDs
+    (-1 padded) and ``scores`` are their ``i32`` f32 score bits.
+    """
+    if topk % kpool != 0:
+        raise ValueError(f"topk ({topk}) must be a multiple of kpool ({kpool})")
+    rank = dcp_rank.reshape(())
+    raw_cache, pooled_cache = store_pooled_keys_dcp(
+        key,
+        gate,
+        ape,
+        raw_cache,
+        pooled_cache,
+        seq_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        dcp_rank,
+        kpool=kpool,
+        dcp_size=dcp_size,
+        interleave_size=interleave_size,
+        max_query_length=max_query_length,
+        raw_page_base=raw_page_base,
+        raw_ring_pages_cnt=raw_ring_pages_cnt,
+    )
+    page_size = raw_cache.shape[1]
+    num_seqs = seq_lens.shape[0]
+    pages_per_seq = page_indices.shape[0] // num_seqs
+    pool_page_size = page_size // kpool
+    block_pages = max(1, _NUM_POOLS_PER_BLOCK // pool_page_size)
+    pool_pages = _align(pages_per_seq, block_pages)
+    pool_page_indices = jnp.pad(
+        page_indices.reshape(num_seqs, pages_per_seq),
+        ((0, 0), (0, pool_pages - pages_per_seq)),
+    ).reshape(-1)
+    query = hadamard_rotate(query).astype(jnp.bfloat16)
+    q_fp8, q_scale, _ = quantize_ue8m0(query)
+    weights = head_weights.astype(jnp.float32) * q_scale[..., 0] * weight_scale
+    n_pick = topk // kpool
+    local_pools, scores = streamindex_topk(
+        q_fp8,
+        weights,
+        pooled_cache,
+        seq_lens,
+        pool_page_indices,
+        cu_q_lens,
+        distribution,
+        k=n_pick,
+        compression_ratio=kpool,
+        causal_offset=kpool - 1,
+        num_kv_pages_per_block=(block_pages,) * 3,
+        num_queries_per_block=_KPOOL_NUM_QUERIES_PER_BLOCK,
+        segments=segments,
+        enable_early_exit=False,
+        kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
+        page_table_in_hbm=tpu_envs.SGLANG_TPU_GLM_FLASH_PAGE_TABLE_HBM.get(),
+        cp_size=dcp_size,
+        cp_rank=rank,
+        interleave_size=interleave_size,
+        return_scores=True,
+    )
+    pool_indices = jnp.where(
+        local_pools >= 0,
+        cp_local_to_global(local_pools, rank, dcp_size, interleave_size // kpool),
+        -1,
+    )
+    return pool_indices, scores, raw_cache, pooled_cache
