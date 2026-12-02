@@ -69,7 +69,7 @@ def _installed():
     """Run install() with every patched name restored afterwards."""
     with contextlib.ExitStack() as stack:
         for target, name in (
-            (packed_sequence, "MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT"),
+            (packed_sequence, "minimax_h3_padded_seq_len"),
             (dit, "_minimax_h3_attention_core_bcg"),
             (dit.MiniMaxH3DiTModel, "_compile_conditions"),
             (dit.MiniMaxH3DiTModel, "_embed"),

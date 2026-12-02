@@ -132,10 +132,9 @@ class TpuEnvs:
     # MiniMax-H3 (multimodal_gen/minimax_h3.py): each sequence-parallel rank
     # embeds only its own video and audio rows on each DiT forward, the stock
     # _embed, instead of projecting every row into one padded-length buffer.
-    # The full-row form keeps prompt lengths on shared compiled shapes; with the
-    # prompt-length warmup (SGLANG_TPU_OPT_H3_TEXT_WARMUP_LENGTHS) those shapes
-    # compile at startup instead: requests run faster, and the server takes
-    # longer to start.
+    # The full-row form keeps prompt lengths on shared compiled shapes; for a
+    # deployment that compiles its prompt lengths at startup, the per-shard
+    # form runs requests faster, and the server takes longer to start.
     SGLANG_TPU_OPT_H3_SHARD_EMBEDDING = EnvBool(False)
     # Launch-time xprof capture (see profile_auto.py): each stage once, without
     # /start_profile. Keep the step count small: each chip's trace is hundreds

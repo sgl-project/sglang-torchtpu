@@ -9,11 +9,10 @@ Runtime patch, tracked debt:
   condition and run at the prompt length. Separately, the breakable-CUDA-graph
   break point around H3's attention splits every compiled block into two
   graphs; BCG is CUDA-only.
-- How: :func:`install` (1) sets the alignment that
-  ``packed_sequence.minimax_h3_padded_seq_len``, the one padding function of
-  the packed-sequence builders and the ComfyUI layout, rounds to: 512 rows
-  (padding rows are tagged padding, carry zero RoPE positions and stay in
-  ``cu_seqlens``' trailing segment),
+- How: :func:`install` (1) has ``packed_sequence.minimax_h3_padded_seq_len``,
+  the one padding function of the packed-sequence builders and the ComfyUI
+  layout, round to 512 rows (padding rows are tagged padding, carry zero RoPE
+  positions and stay in ``cu_seqlens``' trailing segment),
   (2) compiles only the 50 DiT blocks: the refiner runs once per request,
   eager, and (3) rebinds ``_minimax_h3_attention_core_bcg`` to the undecorated
   core. The attention backend reads the live length
@@ -90,6 +89,21 @@ def _embed_full_rows(embed):
     return embed_rows
 
 
+def _padded_to_tpu_alignment(padded_seq_len):
+    """``padded_seq_len`` (the packed builders' padding) at the TPU alignment.
+
+    It wraps the function the module holds when installed, so a platform hook
+    applied around it before (HookRegistry) still runs.
+    """
+
+    @functools.wraps(padded_seq_len)
+    def padded(used: int, alignment: int = TPU_PACKED_SEQUENCE_ALIGNMENT) -> int:
+        return padded_seq_len(used, alignment)
+
+    padded.__wrapped_by_sglang_tpu__ = True
+    return padded
+
+
 def _is_dit_block(name: str, module: object) -> bool:
     from sglang.multimodal_gen.configs.models.fsdp import is_block
 
@@ -103,9 +117,9 @@ def install() -> None:
     )
 
     # Every builder pads through packed_sequence.minimax_h3_padded_seq_len,
-    # which reads the alignment when called. Reading it first raises on a
-    # rename; a multiple of it keeps the DiT's sequence-parallel admission,
-    # which checks the core alignment, valid.
+    # looked up on the module when called. Reading the core alignment first
+    # raises on a rename; a multiple of it keeps the row count a multiple of
+    # every SP size the DiT admits (its admission checks the core alignment).
     if (
         TPU_PACKED_SEQUENCE_ALIGNMENT
         % packed_sequence.MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT
@@ -114,7 +128,12 @@ def install() -> None:
             f"{TPU_PACKED_SEQUENCE_ALIGNMENT} rows is not a multiple of "
             "packed_sequence.MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT"
         )
-    packed_sequence.MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT = TPU_PACKED_SEQUENCE_ALIGNMENT
+    if not getattr(
+        packed_sequence.minimax_h3_padded_seq_len, "__wrapped_by_sglang_tpu__", False
+    ):
+        packed_sequence.minimax_h3_padded_seq_len = _padded_to_tpu_alignment(
+            packed_sequence.minimax_h3_padded_seq_len
+        )
     dit.MiniMaxH3DiTModel._compile_conditions = [_is_dit_block]
     dit._minimax_h3_attention_core_bcg = dit._minimax_h3_attention_core_impl
     model = dit.MiniMaxH3DiTModel
