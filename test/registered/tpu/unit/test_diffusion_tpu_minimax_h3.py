@@ -69,7 +69,7 @@ def _installed():
     """Run install() with every patched name restored afterwards."""
     with contextlib.ExitStack() as stack:
         for target, name in (
-            (packed_sequence, "MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT"),
+            (packed_sequence, "minimax_h3_padded_seq_len"),
             (dit, "_minimax_h3_attention_core_bcg"),
             (dit.MiniMaxH3DiTModel, "_compile_conditions"),
             (dit.MiniMaxH3DiTModel, "_embed"),
@@ -199,6 +199,27 @@ class TestMiniMaxH3PackedSequence(CustomTestCase):
             self.assertTrue((packed["token_tags"][used:] == -1).all())
             for key in ("img_pos", "audio_pos", "text_pos", "update_mask"):
                 torch.testing.assert_close(packed[key], ref[key])
+
+    def test_install_keeps_a_function_set_before_it(self):
+        # A hook applied around the padding before the install (the
+        # HookRegistry runs before the worker's runtime patches) still runs,
+        # and gets the TPU alignment.
+        stock = packed_sequence.minimax_h3_padded_seq_len
+        calls = []
+
+        def hooked(used, alignment=64):
+            calls.append((used, alignment))
+            return stock(used, alignment)
+
+        with (
+            patch.object(packed_sequence, "minimax_h3_padded_seq_len", hooked),
+            _installed(),
+        ):
+            packed = _packed(60)
+        used = int(packed["cu_seqlens"][1])
+        self.assertEqual(calls, [(used, 512)])
+        self.assertEqual(packed["seq_len"], 512)
+        self.assertIs(packed_sequence.minimax_h3_padded_seq_len, stock)
 
 
 class TestMiniMaxH3LiveLength(CustomTestCase):

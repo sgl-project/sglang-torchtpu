@@ -115,15 +115,18 @@ def _temporal_position_span(temporal_length: int) -> float:
     return float(spans.sum())
 
 
-def minimax_h3_padded_seq_len(used: int) -> int:
-    """Packed rows for ``used`` live rows: ``used`` rounded up to
-    ``MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT``.
+def minimax_h3_padded_seq_len(
+    used: int, alignment: int = MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT
+) -> int:
+    """Packed rows for ``used`` live rows: ``used`` rounded up to ``alignment``.
 
     The packed-sequence builders and the ComfyUI layout pad through this one
     function (looked up on this module at call time), so a platform whose
-    kernels need another row count can replace it here.
+    kernels need another row count can replace it here. A replacement must
+    return at least ``used`` rows and a multiple of the sequence-parallel size:
+    the DiT splits the rows evenly across the SP ranks (the default alignment
+    is a multiple of every SP size the DiT admits).
     """
-    alignment = MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT
     return (used + alignment - 1) // alignment * alignment
 
 

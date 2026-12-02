@@ -160,7 +160,7 @@ def _tpu_compile_path():
     with contextlib.ExitStack() as stack:
         for target, name in (
             # The ComfyUI layout pads through packed_sequence's function.
-            (packed_sequence, "MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT"),
+            (packed_sequence, "minimax_h3_padded_seq_len"),
             (dit, "_minimax_h3_attention_core_bcg"),
             (dit.MiniMaxH3DiTModel, "_compile_conditions"),
             (dit.MiniMaxH3DiTModel, "_embed"),
