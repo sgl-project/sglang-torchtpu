@@ -22,6 +22,10 @@ import torch
 
 from sglang_tpu.models.deepseek_v41.attention_backend import apply_rope
 
+# Set on the draft model by TpuBlockSpecWorker under
+# SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS (draft_verify_tokens.mark).
+EMITS_VERIFY_TOKENS_ATTR = "_dsv41_draft_emits_verify_tokens"
+
 
 def serves_dspark_draft() -> bool:
     """Whether the forward runs on the CSA2 backend these draft pieces call into."""
@@ -159,7 +163,9 @@ def shifted_draft_forward(model, input_ids, positions, forward_batch, input_embe
 
 def dspark_forward(original, model, input_ids, positions, forward_batch, *args, **kw):
     """``DeepseekV4ForCausalLMDSpark.forward`` plus the in-graph greedy drafts
-    TpuBlockSpecWorker reads from ``next_draft_tokens``."""
+    TpuBlockSpecWorker reads from ``next_draft_tokens``; with
+    SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS (the worker marks the model) a
+    traced block draft also returns the verify tokens (draft_verify_tokens)."""
     out = original(model, input_ids, positions, forward_batch, *args, **kw)
     hidden = out.hidden_states
     if hidden is not None and hidden.numel():
@@ -167,6 +173,16 @@ def dspark_forward(original, model, input_ids, positions, forward_batch, *args, 
         out.next_draft_tokens = greedy_markov_drafts(
             model, hidden, input_ids, width=width
         )
+        if getattr(model, EMITS_VERIFY_TOKENS_ATTR, False):
+            from sglang_tpu.models.deepseek_v41 import draft_verify_tokens
+
+            out = draft_verify_tokens.attach(
+                out,
+                input_ids,
+                out.next_draft_tokens,
+                width=width,
+                forward_batch=forward_batch,
+            )
     return out
 
 

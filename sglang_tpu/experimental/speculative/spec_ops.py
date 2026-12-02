@@ -13,7 +13,10 @@ from typing import Any
 import torch
 
 from sglang.srt.compilation.compiled_op import compiled_op
-from sglang_tpu.dflash_utils_tpu import select_dflash_verify_cache_locs_tpu
+from sglang_tpu.dflash_utils_tpu import (
+    _row_guards,
+    select_dflash_verify_cache_locs_tpu,
+)
 from sglang_tpu.experimental.speculative.spec_types import (
     AcceptResult,
     DraftBlockInputs,
@@ -110,13 +113,58 @@ def select_verify_rows(
     committed_lens: torch.Tensor,
     seq_lens: torch.Tensor,
     num_rows: int | None = None,
+    live_mask: torch.Tensor | None = None,
 ) -> VerifyRows:
-    """Select active rows; the worker warms its capacity/width combinations."""
+    """Select active rows; the worker warms its capacity/width combinations.
+
+    ``live_mask`` (applied only with SGLANG_TPU_SPEC_ROW_GUARDS, for a device-
+    resident chain): rows it marks dead (a slot finished mid-segment, layout
+    unchanged) get cache_loc 0; positions are unchanged, so the fixed per-slot
+    row stride holds. cache_loc 0 alone is not a full no-write contract: the
+    DSV4.1 SWA window copies key on request slots and counts, and commits on
+    commit_lens, so a chain caller must also mask those."""
+    return _verify_rows_of(
+        verify_cache_candidates, committed_lens, seq_lens, num_rows, live_mask
+    )
+
+
+@compiled_op()
+def select_verify_rows_packed(
+    verify_window_packed: torch.Tensor,
+    seq_lens: torch.Tensor,
+    num_rows: int | None = None,
+    live_mask: torch.Tensor | None = None,
+) -> VerifyRows:
+    """select_verify_rows on one [pbs, 2 * capacity + 1] upload: the candidate
+    window then the committed base as the last column
+    (SGLANG_TPU_DSV41_VERIFY_INPUT_PACK). The split is part of this program, so
+    the step launches nothing extra; the rows are select_verify_rows' bitwise."""
+    return _verify_rows_of(
+        verify_window_packed[:, :-1],
+        verify_window_packed[:, -1],
+        seq_lens,
+        num_rows,
+        live_mask,
+    )
+
+
+def _verify_rows_of(
+    verify_cache_candidates: torch.Tensor,
+    committed_lens: torch.Tensor,
+    seq_lens: torch.Tensor,
+    num_rows: int | None,
+    live_mask: torch.Tensor | None,
+) -> VerifyRows:
     if num_rows is None:
         num_rows = verify_cache_candidates.shape[1] // 2
     cache_locs = select_dflash_verify_cache_locs_tpu(
         verify_cache_candidates, seq_lens, committed_lens, num_rows
     )
+    if live_mask is not None and _row_guards():
+        assert live_mask.shape == seq_lens.shape, (live_mask.shape, seq_lens.shape)
+        cache_locs = torch.where(
+            live_mask[:, None], cache_locs, torch.zeros_like(cache_locs)
+        )
     offsets = torch.arange(num_rows, device=seq_lens.device, dtype=seq_lens.dtype)
     positions = seq_lens[:, None] + offsets
     return VerifyRows(

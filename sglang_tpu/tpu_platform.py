@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Optional, Type
 
@@ -1858,6 +1859,13 @@ class TpuSRTPlatform(SRTPlatform):
         )
         from sglang_tpu.envs import envs as tpu_envs
 
+        # DSV4.1 compiled device rows serve only startup-compiled keys from now on
+        # (a no-op unless that backend is loaded).
+        dsv41_backend = sys.modules.get(
+            "sglang_tpu.models.deepseek_v41.attention_backend"
+        )
+        if dsv41_backend is not None:
+            dsv41_backend.freeze_compiled_rows()
         if get_exec().graph.enable_torch_compile:
             arm_recompilation_checker(reset_counters=False, overwrite_baseline=False)
         # Dispatch modes are thread-local; this runs on the scheduler thread.

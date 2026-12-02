@@ -15,6 +15,7 @@ from __future__ import annotations
 import functools
 import itertools
 import logging
+import sys
 
 import torch
 
@@ -65,6 +66,7 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     build_draft_block_inputs,
     draft_ring_rows,
     select_verify_rows,
+    select_verify_rows_packed,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
     AcceptResult,
@@ -78,6 +80,7 @@ from sglang_tpu.experimental.speculative.spec_types import (
 from sglang_tpu.experimental.speculative.spec_utils import (
     pad_rows,
     padded_h2d,
+    padded_h2d_with_column,
     prompt_positions,
 )
 from sglang_tpu.sampler import distributed_top_k_candidate_width_for_model
@@ -91,6 +94,14 @@ _DRAFT_WORKER_CLS: dict[SpeculativeAlgorithm, type[TpuBlockDraftWorker]] = {
 logger = logging.getLogger(__name__)
 
 
+def freeze_dsv41_compiled_rows() -> None:
+    """SGLANG_TPU_DSV41_DEVICE_ROWS_COMPILED: no specialization after startup (a
+    no-op unless the DSV4.1 attention backend is loaded)."""
+    backend = sys.modules.get("sglang_tpu.models.deepseek_v41.attention_backend")
+    if backend is not None:
+        backend.freeze_compiled_rows()
+
+
 def committed_verify_ids(
     bonus_tokens: torch.Tensor, accept_tokens: torch.Tensor
 ) -> torch.Tensor:
@@ -102,7 +113,31 @@ def committed_verify_ids(
     return torch.cat([bonus_tokens.view(-1, 1), accept_tokens.clamp_min(0)], dim=1)
 
 
+def _compiled_tail_engram_owner(hasher, enabled=None):
+    """The DSV4.1 device-owned Engram history that commit() feeds through the
+    compiled commit inputs (SGLANG_TPU_SPEC_COMPILED_TAIL), else None. enabled is
+    the flag as the worker cached it at init; None reads the env (old callers)."""
+    if hasher is None:
+        return None
+    if enabled is None:
+        from sglang_tpu.envs import envs as tpu_envs
+
+        enabled = tpu_envs.SGLANG_TPU_SPEC_COMPILED_TAIL.get()
+    if not enabled:
+        return None
+    from sglang_tpu.models.deepseek_v41.engram_host import device_history
+
+    return device_history(hasher)
+
+
 class TpuBlockSpecWorker(TpuSpecWorker):
+    # step, the idle step and commit's SWA re-select take select_verify_rows_packed.
+    # Not inherited (_verify_input_pack_decision): a subclass opts in itself.
+    _supports_verify_input_pack = True
+    # SGLANG_TPU_DSV41_PACKED_RESULT_D2H: commit's draft KV writer packs the
+    # result. Not inherited (packed_result_d2h_decision): a subclass opts in itself.
+    _supports_packed_result_d2h = True
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -127,7 +162,17 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 f"must equal gamma + 1 = {self.num_verify_rows}."
             )
         self._block_draft_worker = draft_worker
+        # The base __init__ decided self._packed_result_d2h (from _spec_algorithm,
+        # set above). The draft's precompile (init_cuda_graphs) then warms the
+        # verify KV append with commit's pack_tokens, the only form serving calls.
+        draft_worker.pack_result_d2h = self._packed_result_d2h
+        # SGLANG_TPU_SPEC_COMPILED_TAIL is fixed for the process: read once here,
+        # not in every commit() (off-path inertness).
+        from sglang_tpu.envs import envs as tpu_envs
+
+        self._compiled_tail_flag = bool(tpu_envs.SGLANG_TPU_SPEC_COMPILED_TAIL.get())
         self._draft_runner = draft_worker.model_runner
+        self._init_draft_verify_tokens()
         self._mask_token_id = draft_worker.mask_token_id
         self._draft_block_width = draft_worker.block_width
         self._draft_block_spec_info = make_draft_block_spec_info(
@@ -159,6 +204,9 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             self._warmup_mixed_fused()
         # The base snapshot ran before these block-draft warmups.
         snapshot_recompilation_baseline()
+        # Startup compilation (target verify + draft block) is complete: DSV4.1's
+        # compiled device rows serve only the keys compiled so far.
+        freeze_dsv41_compiled_rows()
 
     def draft(
         self,
@@ -170,21 +218,27 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         del batch
         state = bucket.state
         bs = state.seq_lens.shape[0]
-        block_hidden, graph_draft_tokens, draft_lattice = self._forward_draft_block(
-            state=state,
-            live_mask=bucket.live_mask,
-            rows=rows,
-            verify_input=verify_input,
+        block_hidden, graph_draft_tokens, draft_lattice, graph_verify_tokens = (
+            self._forward_draft_block(
+                state=state,
+                live_mask=bucket.live_mask,
+                rows=rows,
+                verify_input=verify_input,
+            )
         )
         # No confidence budget yet: every bucket verifies all gamma drafts.
         num_verify_drafts = self._all_drafts[bs]
         temperatures, top_ks = bucket.temperatures, bucket.top_ks
         if temperatures is None or top_ks is None or not self._sampled_drafts:
             # The draft graph already drafted greedily (sample_draft_tokens_tpu).
+            draft_tokens = self._sync_greedy_drafts(graph_draft_tokens)
             return DraftResult(
-                draft_tokens=self._sync_greedy_drafts(graph_draft_tokens),
+                draft_tokens=draft_tokens,
                 draft_logits=None,
                 num_verify_drafts=num_verify_drafts,
+                verify_tokens=self._greedy_verify_tokens(
+                    graph_verify_tokens, state.bonus_tokens, draft_tokens
+                ),
             )
         sampled = self._sample_draft_block(
             block_hidden,
@@ -233,6 +287,44 @@ class TpuBlockSpecWorker(TpuSpecWorker):
     def _sync_greedy_drafts(self, draft_tokens: torch.Tensor) -> torch.Tensor:
         return self._tp_sync.sync(SpecTpSyncSite.SPEC_DRAFT_GREEDY, draft_tokens)
 
+    def _init_draft_verify_tokens(self) -> None:
+        """Read SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS once, before the draft
+        warmup (init_cuda_graphs): on, mark the draft model so its traced block
+        forward returns the verify tokens; off, nothing is imported or marked."""
+        from sglang_tpu.envs import envs as tpu_envs
+
+        self._draft_verify_tokens_flag = bool(
+            tpu_envs.SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS.get()
+        )
+        if self._draft_verify_tokens_flag:
+            from sglang_tpu.models.deepseek_v41 import draft_verify_tokens
+
+            draft_verify_tokens.mark(self._draft_runner.model)
+
+    def _emits_verify_tokens(self) -> bool:
+        """The flag as _init_draft_verify_tokens read it (the draft model's mark)."""
+        return getattr(self, "_draft_verify_tokens_flag", False)
+
+    def _greedy_verify_tokens(
+        self,
+        graph_verify_tokens: torch.Tensor | None,
+        bonus_tokens: torch.Tensor,
+        draft_tokens: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """The draft program's verify tokens for the greedy drafts, or None:
+        verify() then builds them (build_verify_tokens). Every rank takes the same
+        branch: it depends on the flag, the draft program and the sync sites only."""
+        if not self._emits_verify_tokens():
+            return None
+        from sglang_tpu.models.deepseek_v41 import draft_verify_tokens
+
+        return draft_verify_tokens.pick(
+            graph_verify_tokens,
+            bonus_tokens=bonus_tokens,
+            draft_tokens=draft_tokens,
+            greedy_synced=self._tp_sync.enabled(SpecTpSyncSite.SPEC_DRAFT_GREEDY),
+        )
+
     def commit(
         self,
         batch: ScheduleBatch,
@@ -252,7 +344,21 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             swa_candidates = None
         else:
             swa_candidates = self._draft_swa_candidates(verify_input)
-        if swa_candidates is not None:
+        if swa_candidates is not None and self._verify_input_pack:
+            # The device committed base rides in the packed upload: re-pack it
+            # from its host copy with the SWA window (still one upload). An idle
+            # step packs its 0-row window and 0 lengths: all padding, as before.
+            rows = select_verify_rows_packed(
+                padded_h2d_with_column(
+                    swa_candidates,
+                    verify_input.committed_lens_cpu,
+                    rows.cache_locs.shape[0],
+                    self.device,
+                ),
+                state.seq_lens,
+                self.num_verify_rows,
+            )
+        elif swa_candidates is not None:
             rows = select_verify_rows(
                 padded_h2d(swa_candidates, rows.cache_locs.shape[0], self.device),
                 verify_input.committed_lens,
@@ -267,11 +373,29 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 cache_loc=rows.flat_cache_locs,
                 cache_loc_2d=rows.cache_locs,
                 commit_lens=accept.accept_lens,
+                # The tail is then the packed result (packed_result.py); idle
+                # steps pass them too, so the writer keeps one form per bucket.
+                **(
+                    {"pack_tokens": accept.accept_tokens}
+                    if self._packed_result_d2h
+                    else {}
+                ),
             )
         # As core DSparkWorkerV2: a verify forward commits nothing to the target's
         # per-request Engram history.
         ngram = self.target_worker.model_runner.ngram_embedding_manager
-        if ngram.engram_hasher is not None:
+        owner = _compiled_tail_engram_owner(
+            ngram.engram_hasher, getattr(self, "_compiled_tail_flag", None)
+        )
+        if owner is not None:
+            # The device-owned history is all the deferred-commit hook would touch.
+            owner.commit_accepted(
+                bonus_tokens=state.bonus_tokens,
+                accept_tokens=accept.accept_tokens,
+                req_pool_indices=state.req_pool_indices,
+                commit_lens=accept.accept_lens,
+            )
+        elif ngram.engram_hasher is not None:
             ngram.update_after_verify(
                 verify_ids_2d=committed_verify_ids(
                     state.bonus_tokens, accept.accept_tokens
@@ -542,8 +666,9 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         live_mask: torch.Tensor,
         rows: VerifyRows,
         verify_input: TpuSpecVerifyInput,
-    ) -> tuple[torch.Tensor, torch.Tensor, DraftLattice | None]:
-        """The block's [pbs, width, H] draft hidden, greedy [pbs, gamma] drafts and lattice."""
+    ) -> tuple[torch.Tensor, torch.Tensor, DraftLattice | None, torch.Tensor | None]:
+        """The block's [pbs, width, H] draft hidden, greedy [pbs, gamma] drafts,
+        lattice and the verify tokens the draft program returned (or None)."""
         padded_bs = state.seq_lens.shape[0]
         width = self._draft_block_width
         inputs = build_draft_block_inputs(
@@ -587,10 +712,16 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         draft_tokens = logits_output.next_draft_tokens
         if hidden is None or draft_tokens is None:
             raise RuntimeError("Draft forward returned no hidden or draft tokens.")
+        verify_tokens = None
+        if self._emits_verify_tokens():
+            from sglang_tpu.models.deepseek_v41 import draft_verify_tokens
+
+            verify_tokens = draft_verify_tokens.emitted(logits_output)
         return (
             hidden.view(padded_bs, width, -1),
             draft_tokens,
             logits_output.next_draft_lattice,
+            verify_tokens,
         )
 
     def _bucket_sizes(self) -> tuple[int, ...]:
@@ -702,9 +833,22 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         from sglang_tpu.models.deepseek_v41.engram_host import device_history
 
         owner = device_history(ngram.engram_hasher)
+        compiled_owner = _compiled_tail_engram_owner(
+            ngram.engram_hasher, getattr(self, "_compiled_tail_flag", None)
+        )
         with torch.no_grad():
             for padded_bs in self._bucket_sizes():
                 accept = self._warmup_accept(padded_bs, self.num_verify_rows)
+                if compiled_owner is not None:
+                    compiled_owner.commit_accepted(
+                        bonus_tokens=accept.bonus_tokens,
+                        accept_tokens=accept.accept_tokens,
+                        req_pool_indices=torch.zeros(
+                            padded_bs, dtype=torch.int64, device=self.device
+                        ),
+                        commit_lens=torch.zeros_like(accept.accept_lens),
+                    )
+                    continue
                 verify_ids = committed_verify_ids(
                     accept.bonus_tokens, accept.accept_tokens
                 )
@@ -792,6 +936,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         cases = mixed_step.fused_compile_cases(
             t_bucketer, compile_policy.b_bucketer, get_parallel().attn_tp_size
         )
+        self._warmup_engram_device_history_mixed(cases)
         with torch.no_grad():
             for num_tokens, ext_cap, pbs in cases:
                 num_logit_rows = ext_cap + R * pbs
@@ -832,6 +977,25 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                             positions=upload(torch.zeros((rows,), dtype=torch.int64)),
                             cache_loc=upload(torch.zeros((rows,), dtype=loc_dtype)),
                         )
+
+    def _warmup_engram_device_history_mixed(self, cases) -> None:
+        """The device Engram history's "mixed" op at every fused MIXED shape
+        (SGLANG_TPU_DSV41_ENGRAM_DEVICE_HISTORY_MIXED), so a fused mixed step
+        compiles nothing while serving."""
+        from sglang_tpu.envs import envs as tpu_envs
+
+        if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_DEVICE_HISTORY_MIXED.get():
+            return
+        ngram = self.target_worker.model_runner.ngram_embedding_manager
+        if ngram is None or ngram.engram_hasher is None:
+            return
+        from sglang_tpu.models.deepseek_v41.engram_host import device_history
+
+        owner = device_history(ngram.engram_hasher)
+        if owner is None:
+            return
+        with torch.no_grad():
+            owner.warm_mixed(cases, self.num_verify_rows)
 
     # FIXME(junyanxu): metrics_reporter calls this on every DSPARK decode log;
     # report the block-accept estimate once the confidence budget is ported.

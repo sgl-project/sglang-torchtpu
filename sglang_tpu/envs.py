@@ -542,6 +542,13 @@ class TpuEnvs:
     # every Nth hit and raises if the cached layout differs (debug).
     SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE = EnvBool(False)
     SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY = EnvInt(0)
+    # DSV4.1 spec device rows: build the position-dependent metadata fields of a
+    # draft / verify forward (_device_row_fields; not request-window forwards) as one
+    # compiled op per bucket instead of ~60 deferred eager ops. Same ops, bitwise.
+    # For the block spec worker (DSpark / DFlash) with the startup precompile and
+    # the direct tracer: it freezes the warmed keys before serving; later keys
+    # take the traced build.
+    SGLANG_TPU_DSV41_DEVICE_ROWS_COMPILED = EnvBool(False)
     # DSV4.1: the upstream Rust radix TreeCore with its native core on the host
     # (sglang_tpu/rust_tree_core.py) instead of the Python TreeCore.
     SGLANG_TPU_DSV41_RUST_TREE_CORE = EnvBool(False)
@@ -570,11 +577,36 @@ class TpuEnvs:
     # embedding as one program, not 5, so the eager programs between the verify and
     # the drafter stay under PJRT's 32 in flight. The embedding gather stays apart.
     SGLANG_TPU_DSV41_FUSED_ID_CLAMP = EnvBool(False)
+    # DSV4.1 DSpark greedy draft: the compiled draft block program also returns the
+    # verify tokens [r, d_1..d_N] (its input row 0 is r), so the spec worker skips
+    # the separate build_verify_tokens launch (draft_verify_tokens.py).
+    SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS = EnvBool(False)
     # DSV4.1 spec slot tables: gather page columns only up to the batch's KV-length
     # bound (plus a page); the rest stay the null page. _CHECK raises instead of
     # rebuilding when a forward needs more positions than were gathered.
     SGLANG_TPU_DSV41_BOUNDED_SLOT_TABLES = EnvBool(False)
     SGLANG_TPU_DSV41_BOUNDED_SLOT_TABLES_CHECK = EnvBool(False)
+    # DSV4.1 spec slot tables (prebuilt by slot_metadata.prepare): reuse a backend's
+    # host + uploaded tables across steps while their inputs (slots, gathered page
+    # starts, table shape) hold the same values; rebuild otherwise. Also skips
+    # torch.unique in the table build when the host slots are distinct.
+    SGLANG_TPU_DSV41_SLOT_TABLE_CACHE = EnvBool(False)
+    # With SLOT_TABLE_CACHE: decide a cached entry's hit / stale by comparing its
+    # page starts with NumPy views of the host req_to_token rows instead of a
+    # torch gather + torch.equal (no copy, no torch op dispatch). Same values
+    # compared, same decisions; anything NumPy cannot alias takes the torch check.
+    SGLANG_TPU_DSV41_SLOT_TABLE_HOST_CHECK = EnvBool(False)
+    # DSV4.1 spec draft / verify metadata (init_forward_metadata, "Stage B"): when a
+    # forward takes the compiled device-row build on a cached row layout and its
+    # prebuilt slot tables, keep that per-request plan (the matched tables, the row
+    # layout and its upload, the row op's lifted inputs, layout string and
+    # specialization) per backend; the next forward with the same slots, bucket,
+    # tables object and unchanged guarded inputs only calls the row op on its
+    # positions / cache slots. Host only, same values and launches; any other
+    # forward takes the full build (DSV41TPUAttnBackend._memo_forward_metadata).
+    SGLANG_TPU_DSV41_STAGEB_MEMO = EnvBool(False)
+    # Debug: every N memo hits also run the full build and raise if its plan differs.
+    SGLANG_TPU_DSV41_STAGEB_MEMO_CHECK_EVERY = EnvInt(0)
     # Spec step: build the slot-only attention metadata of the draft and verify
     # forwards before the blocking length read / draft-token read (slot_metadata.py).
     SGLANG_TPU_SPEC_PREBUILD_SLOT_METADATA = EnvBool(False)
@@ -583,6 +615,12 @@ class TpuEnvs:
     # accept length, bonus, finalize) as one compiled program warmed per bucket, instead
     # of eager ops that compile per shape on first use. Same ops, bitwise-identical results.
     SGLANG_TPU_SPEC_SIM_ACCEPT_COMPILED = EnvBool(False)
+    # DIAGNOSTIC only (never a served recipe): with SGLANG_SIMULATE_ACC_TOKEN_MODE=fixed,
+    # the committed simulated tokens follow this comma list of token ids, cycled by
+    # (row, commit position) across each bucket's draft and bonus slots (e.g.
+    # "0,0,0,0,0,0,0,5,5,5" mimics a MASK-heavy placeholder stream). Empty = the
+    # constant id 100 (today's behaviour). The tensors are uploaded data, never baked.
+    SGLANG_TPU_DSV41_SIM_FIXED_TOKEN_IDS = EnvStr("")
     # DSpark: apply the queued Engram verify commits right after the spec step's
     # sequence-length read, when the host has already waited for the previous verify.
     SGLANG_TPU_DSV41_FLUSH_ENGRAM_AT_LENGTH_READ = EnvBool(False)
@@ -690,6 +728,30 @@ class TpuEnvs:
     # Reuse an idle DP rank's all-padding spec step inputs per batch bucket
     # instead of rebuilding and uploading them every step (base_spec_worker.py).
     SGLANG_TPU_SPEC_IDLE_INPUT_CACHE = EnvBool(False)
+    # DSpark block spec worker (DeepSeek-V4.1): upload the verify window and the
+    # committed base as one [pbs, 2 * cap + 1] int64 tensor (the base as its last
+    # column) instead of two, and split it inside the compiled verify-row select
+    # (select_verify_rows_packed). One padded H2D fewer per busy step; same rows.
+    # Other spec workers fall back (logged once).
+    SGLANG_TPU_DSV41_VERIFY_INPUT_PACK = EnvBool(False)
+    # DSpark block spec worker (DeepSeek-V4.1): commit's compiled draft KV writer
+    # also returns the accepted tokens and accept lengths packed into one int64
+    # tensor (the step's kv_fence_tail), and the result-copy worker issues that
+    # one D2H instead of one per field plus the tail, then splits host views
+    # (experimental/speculative/packed_result.py). Same host values. Other
+    # workers, non-DSpark and no async copy worker fall back (logged once).
+    SGLANG_TPU_DSV41_PACKED_RESULT_D2H = EnvBool(False)
+    # Copy the KV-fence draft tail to host synchronously on the result-copy thread
+    # instead of non_blocking. A failed non_blocking D2H is only logged by torch_tpu
+    # and does not fail the copy event, so copy_done could cover a draft KV write that
+    # never confirmed and the KV free fence could free its pages. The tail is a few
+    # int64s and the copy runs off the scheduler thread. Default off until measured.
+    SGLANG_TPU_SYNC_DRAFT_TAIL_D2H = EnvBool(False)
+    # Spec step: read the verify input's host lengths once per step and answer the
+    # KV length bounds / sums / prefix lists from those ints (fresh tensors per
+    # call), and reuse the sampled-row filter flags while the host sampling params
+    # are unchanged (experimental/speculative/host_input_memo.py). Host only.
+    SGLANG_TPU_SPEC_HOST_INPUT_MEMO = EnvBool(False)
     # Cache hybrid_arch.mambaish_config per model config instead of re-probing the
     # hybrid configs on every forward (hooks/config_probe_cache.py).
     SGLANG_TPU_MAMBAISH_CONFIG_CACHE = EnvBool(False)
@@ -1252,6 +1314,11 @@ class TpuEnvs:
     # Exchange the per-step DP MLP-sync rows through shared memory instead of
     # gloo when every DP rank runs on one x86 host (dp_sync_shm.py).
     SGLANG_TPU_DP_SYNC_SHM = EnvBool(False)
+    # TpuSpecWorker decode prep (HostPaddedDraftInput.prepare_for_decode): the
+    # length sums and the KV-window assert from Python ints, and the verify
+    # candidate window from one req_to_token row slice per request instead of an
+    # advanced-index gather. Same tensors and values; host glue only.
+    SGLANG_TPU_DSV41_LEAN_PREPARE_DECODE = EnvBool(False)
     # Scheduler ingress under DP attention (hooks/ingress_shm.py): the control-request
     # broadcast's empty/non-empty handshake through shared memory (same tp_group, src and
     # result; NOT dp_attention_local_control_broadcast) and a one-poll idle check before

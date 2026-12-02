@@ -100,6 +100,7 @@ from sglang_tpu.experimental.sampling.sampling_batch_info import (
     HostPaddedSamplingInfo,
     is_host_padded,
 )
+from sglang_tpu.experimental.speculative import host_input_memo
 from sglang_tpu.experimental.speculative.draft_forward import set_bucket_dp_metadata
 from sglang_tpu.experimental.speculative.draft_info import HostPaddedDraftInput
 from sglang_tpu.experimental.speculative.draft_worker import TpuDraftWorker
@@ -109,6 +110,10 @@ from sglang_tpu.experimental.speculative.host_verify_rows import (
     record_host_rows,
 )
 from sglang_tpu.experimental.speculative.idle_step import idle_step
+from sglang_tpu.experimental.speculative.packed_result import (
+    PackedResult,
+    packed_result_d2h_decision,
+)
 from sglang_tpu.experimental.speculative.pd_draft_prefill import (
     build_pd_hidden_pool,
     prebuilt_extend_groups,
@@ -133,6 +138,7 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     live_result_rows,
     pad_state_rows,
     select_verify_rows,
+    select_verify_rows_packed,
     simulated_real_accept_logits_step,
     simulated_real_accept_top_k_step,
     simulated_real_draft_accept_inputs,
@@ -171,11 +177,53 @@ logger = get_logger(__name__)
 _SIMULATED_TOKEN = 100
 
 
+def simulated_token_ids() -> list[int]:
+    """SGLANG_TPU_DSV41_SIM_FIXED_TOKEN_IDS as a list of token ids (diagnostic); empty or
+    unset -> [_SIMULATED_TOKEN]. Rejects anything that is not a non-negative integer."""
+    raw = (tpu_envs.SGLANG_TPU_DSV41_SIM_FIXED_TOKEN_IDS.get() or "").strip()
+    if not raw:
+        return [_SIMULATED_TOKEN]
+    ids = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not (part.isascii() and part.isdigit()):
+            raise ValueError(
+                f"SGLANG_TPU_DSV41_SIM_FIXED_TOKEN_IDS={raw!r}: {part!r} is not a token id"
+            )
+        ids.append(int(part))
+    return ids
+
+
+def simulated_token_grid(rows: int, slots: int, ids: list[int]) -> list[list[int]]:
+    """Token ids for `rows` x `slots` commit positions, cycling `ids` row-major
+    (slot `slots - 1` is the bonus position)."""
+    n = len(ids)
+    return [[ids[(r * slots + c) % n] for c in range(slots)] for r in range(rows)]
+
+
 # The target sampler compiles one filter program per need_* combination.
 _SAMPLING_WARMUP_VARIANTS = [{"greedy": True}] + [
     {"greedy": False, "top_k": top_k, "top_p": top_p, "min_p": min_p}
     for top_k, top_p, min_p in itertools.product((False, True), repeat=3)
 ]
+
+
+_VERIFY_INPUT_PACK_LOGGED: set[tuple[bool, str]] = set()
+
+
+def _verify_input_pack_decision(worker: TpuSpecWorker) -> bool:
+    """SGLANG_TPU_DSV41_VERIFY_INPUT_PACK for this worker, fixed per process:
+    only a worker class that declares support itself packs (a subclass does not
+    inherit it: it may read the unpacked device fields); the flag is read first
+    (flag off logs nothing) and each outcome is logged once."""
+    if not tpu_envs.SGLANG_TPU_DSV41_VERIFY_INPUT_PACK.get():
+        return False
+    supported = bool(vars(type(worker)).get("_supports_verify_input_pack", False))
+    why = "block_worker" if supported else f"unsupported_worker={type(worker).__name__}"
+    if (supported, why) not in _VERIFY_INPUT_PACK_LOGGED:
+        _VERIFY_INPUT_PACK_LOGGED.add((supported, why))
+        logger.info("[dsv41] site=verify_input_pack used=%s why=%s", supported, why)
+    return supported
 
 
 def _check_draft_lm_head_group(draft_model: nn.Module, *, attn_tp_size: int) -> None:
@@ -225,6 +273,14 @@ class TpuSpecWorker(BaseSpecWorker):
     # Opt in only when verification applies the scheduler's additive snapshot
     # at the padded batch size. Live penalizer state is still unsupported.
     supports_additive_penalties = False
+    # SGLANG_TPU_DSV41_VERIFY_INPUT_PACK: worker classes whose serving path takes
+    # select_verify_rows_packed opt in, each in its own class body (not
+    # inherited); the decision is read once in __init__.
+    _supports_verify_input_pack = False
+    _verify_input_pack = False
+    # SGLANG_TPU_DSV41_PACKED_RESULT_D2H (packed_result.py), decided in __init__:
+    # true only for a worker whose commit returns the packed kv_fence_tail.
+    _packed_result_d2h = False
 
     def __init__(
         self,
@@ -312,13 +368,16 @@ class TpuSpecWorker(BaseSpecWorker):
         self._simulate_real_tokens = SIMULATE_ACC_TOKEN_MODE == "real-draft-token"
         # Filled per batch bucket in init_cuda_graphs when simulating.
         self._simulated_drafts: dict[int, torch.Tensor] = {}
-        self._simulated_bonus: dict[int, torch.Tensor] = {}
+        self._simulated_bonus: dict[tuple[int, int], torch.Tensor] = {}
         # Per (batch bucket, forced num_correct_drafts).
         self._simulated_correct: dict[tuple[int, int], torch.Tensor] = {}
         self._sim_accept_logged: set[tuple[int, bool]] = set()
         register_host_batch_padder(self._pad_bs)
         # Built in init_cuda_graphs: the target KV pool it pages after does not exist yet.
         self._pd_hidden_pool: PdHiddenPool | None = None
+        self._verify_input_pack = _verify_input_pack_decision(self)
+        # Every worker decides (and logs) here; only a class that opts in packs.
+        self._packed_result_d2h = packed_result_d2h_decision(self)
 
     def _init_pd_hidden_pool(self) -> PdHiddenPool | None:
         """The PD hidden pool when the decode runs the draft prompt pass, else None."""
@@ -485,15 +544,29 @@ class TpuSpecWorker(BaseSpecWorker):
         # Uploaded once, so each round only picks one (values stay data,
         # never baked into a program).
         buckets = self._b_bucketer().buckets
+        ids = simulated_token_ids()
+        if ids != [_SIMULATED_TOKEN]:
+            logger.info(
+                "[dsv41] site=sim_fixed_token_ids used=True ids=%s (DIAGNOSTIC)", ids
+            )
+        grids = {
+            pbs: simulated_token_grid(pbs, self.num_drafts + 1, ids) for pbs in buckets
+        }
+        # Built from lists (canonical strides). The bonus lands right after the accepted
+        # drafts, so it takes the id of commit position n for n accepted drafts: the
+        # committed stream is grid[r][:n + 1] whatever the drawn accept length.
         self._simulated_drafts = {
-            pbs: torch.full(
-                (pbs, self.num_drafts), _SIMULATED_TOKEN, dtype=torch.int64
+            pbs: torch.tensor(
+                [row[: self.num_drafts] for row in grids[pbs]], dtype=torch.int64
             ).to(self.device)
             for pbs in buckets
         }
         self._simulated_bonus = {
-            pbs: torch.full((pbs,), _SIMULATED_TOKEN, dtype=torch.int64).to(self.device)
+            (pbs, n): torch.tensor(
+                [row[n] for row in grids[pbs]], dtype=torch.int64
+            ).to(self.device)
             for pbs in buckets
+            for n in range(self.num_verify_rows)
         }
         self._simulated_correct = {
             (pbs, n): torch.full((pbs,), n, dtype=torch.int64).to(self.device)
@@ -546,7 +619,12 @@ class TpuSpecWorker(BaseSpecWorker):
             + [((pbs, 1), torch.float32) for pbs in bucket_sizes]
             + [
                 ((pbs, 2 * self.verify_window_rows), torch.int64)
-                for pbs in bucket_sizes
+                for pbs in (() if self._verify_input_pack else bucket_sizes)
+            ]
+            # SGLANG_TPU_DSV41_VERIFY_INPUT_PACK: the window with the committed base.
+            + [
+                ((pbs, 2 * self.verify_window_rows + 1), torch.int64)
+                for pbs in (bucket_sizes if self._verify_input_pack else ())
             ]
         )
         with torch.no_grad(), eager_warmup() as materialize:
@@ -572,17 +650,29 @@ class TpuSpecWorker(BaseSpecWorker):
             for width, pbs in itertools.product(self.verify_widths(), bucket_sizes):
                 # The generic spec-op context only knows the active width. The
                 # worker owns the full-capacity candidate shape used in serving.
-                warmup_compiled_op(
-                    select_verify_rows,
-                    torch.zeros(
-                        (pbs, 2 * self.verify_window_rows),
-                        dtype=torch.int64,
-                        device=self.device,
-                    ),
-                    torch.zeros((pbs,), dtype=torch.int64, device=self.device),
-                    torch.zeros((pbs,), dtype=torch.int64, device=self.device),
-                    width,
-                )
+                if self._verify_input_pack:
+                    warmup_compiled_op(
+                        select_verify_rows_packed,
+                        torch.zeros(
+                            (pbs, 2 * self.verify_window_rows + 1),
+                            dtype=torch.int64,
+                            device=self.device,
+                        ),
+                        torch.zeros((pbs,), dtype=torch.int64, device=self.device),
+                        width,
+                    )
+                else:
+                    warmup_compiled_op(
+                        select_verify_rows,
+                        torch.zeros(
+                            (pbs, 2 * self.verify_window_rows),
+                            dtype=torch.int64,
+                            device=self.device,
+                        ),
+                        torch.zeros((pbs,), dtype=torch.int64, device=self.device),
+                        torch.zeros((pbs,), dtype=torch.int64, device=self.device),
+                        width,
+                    )
                 # Eager ops compile per input layout, so bump finalize_accept's output.
                 next_seq_lens = self._warmup_accept(pbs, width).next_seq_lens
                 materialize((next_seq_lens + width).to(torch.int32))
@@ -1047,14 +1137,14 @@ class TpuSpecWorker(BaseSpecWorker):
     def _simulated_accept(
         self, padded_bs: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Forced num_correct_drafts, bonus_tokens and draft_tokens, all _SIMULATED_TOKEN."""
+        """Forced num_correct_drafts, bonus_tokens and draft_tokens, the fixed simulated ids (SGLANG_TPU_DSV41_SIM_FIXED_TOKEN_IDS, default _SIMULATED_TOKEN)."""
         # Host CPU RNG, seeded alike on every rank, as in apply_dflash_simulated_acceptance.
         commit_len = sample_simulated_acc_len(
             self._simulate_acc_len, SIMULATE_ACC_METHOD, self.num_verify_rows
         )
         return (
             self._simulated_correct[(padded_bs, commit_len - 1)],
-            self._simulated_bonus[padded_bs],
+            self._simulated_bonus[(padded_bs, commit_len - 1)],
             self._simulated_drafts[padded_bs],
         )
 
@@ -1067,25 +1157,33 @@ class TpuSpecWorker(BaseSpecWorker):
         grammar_barrier: Callable[[], None] | None = None,
     ) -> tuple[CommitResult, LogitsProcessorOutput, AcceptResult]:
         # Algorithms that only need these rows after drafting can fuse their preparation.
-        rows = select_verify_rows(
-            verify_input.verify_cache_candidates,
-            verify_input.committed_lens,
-            bucket.state.seq_lens,
-            self.num_verify_rows,
-        )
+        if self._verify_input_pack and verify_input.verify_window_packed is not None:
+            rows = select_verify_rows_packed(
+                verify_input.verify_window_packed,
+                bucket.state.seq_lens,
+                self.num_verify_rows,
+            )
+        else:
+            rows = select_verify_rows(
+                verify_input.verify_cache_candidates,
+                verify_input.committed_lens,
+                bucket.state.seq_lens,
+                self.num_verify_rows,
+            )
         self._step_host_rows = self._new_step_host_rows(
             seq_lens=bucket.state.seq_lens, verify_input=verify_input
         )
         try:
-            draft_result = self.draft(batch, bucket, rows, verify_input)
-            logits_output, accept = self.verify(
-                batch,
-                bucket,
-                rows,
-                draft_result,
-                verify_input,
-                grammar_barrier=grammar_barrier,
-            )
+            with host_input_memo.step_scope(verify_input):
+                draft_result = self.draft(batch, bucket, rows, verify_input)
+                logits_output, accept = self.verify(
+                    batch,
+                    bucket,
+                    rows,
+                    draft_result,
+                    verify_input,
+                    grammar_barrier=grammar_barrier,
+                )
         finally:
             self._step_host_rows = None
         if self._target_has_linear_attn:
@@ -1103,9 +1201,13 @@ class TpuSpecWorker(BaseSpecWorker):
     def _slot_kv_len_bound(self, verify_input: TpuSpecVerifyInput) -> int:
         # The committed base may trail the device by a commit; the verify writes
         # up to its candidate window past it. An idle DP rank has no requests.
+        window = 2 * self.verify_window_rows
+        memoized = host_input_memo.slot_kv_len_bound(verify_input, window)
+        if memoized is not None:
+            return memoized
         seq = verify_input.seq_lens_cpu
         committed = int(seq.max()) if seq.numel() else 0
-        return committed + 2 * self.verify_window_rows
+        return committed + window
 
     def _commit_linear_attn_states(
         self,
@@ -1574,7 +1676,10 @@ class TpuSpecWorker(BaseSpecWorker):
         bs = batch.seq_lens.shape[0]
         padded_bs = self._decode_bucket(batch, bs)
         verify_input = TpuSpecVerifyInput.from_batch(
-            batch, self.num_verify_rows, padded_bs
+            batch,
+            self.num_verify_rows,
+            padded_bs,
+            pack_window=self._verify_input_pack,
         )
         bucket = self._bucket_state(batch, padded_bs, verify_input)
         committed, logits_output, accept = self.step(
@@ -1591,6 +1696,14 @@ class TpuSpecWorker(BaseSpecWorker):
         next_draft_input = result.next_draft_input
         assert isinstance(next_draft_input, HostPaddedDraftInput)
         next_draft_input.kv_fence_tail = committed.kv_fence_tail
+        if self._packed_result_d2h:
+            # The tail is the packed result: the result-copy worker copies it
+            # alone and splits the scheduler's host fields from it.
+            result._tpu_packed_result = PackedResult(
+                tensor=committed.kv_fence_tail,
+                width=self.num_verify_rows,
+                live_bs=bs,
+            )
         return result
 
     def _decode_buckets_for(self, bs: int) -> list[int]:
@@ -1664,7 +1777,11 @@ class TpuSpecWorker(BaseSpecWorker):
             min_ps=(
                 params["min_ps"].to(self.device, non_blocking=True) if sampled else None
             ),
-            **(_sampled_row_filters(sampling_info) if sampled else {}),
+            **(
+                host_input_memo.sampled_row_filters(sampling_info, _sampled_row_filters)
+                if sampled
+                else {}
+            ),
         )
 
     def _forward_idle_decode(self, batch: ScheduleBatch) -> None:
@@ -1707,14 +1824,20 @@ class TpuSpecWorker(BaseSpecWorker):
             verify_window_rows=self.verify_window_rows,
             padded_bs=padded_bs,
             device=self.device,
+            pack_window=self._verify_input_pack,
         )
         seq_lens = self._device_zeros(padded_bs)
-        rows = select_verify_rows(
-            verify_input.verify_cache_candidates,
-            verify_input.committed_lens,
-            seq_lens,
-            self.num_verify_rows,
-        )
+        if self._verify_input_pack and verify_input.verify_window_packed is not None:
+            rows = select_verify_rows_packed(
+                verify_input.verify_window_packed, seq_lens, self.num_verify_rows
+            )
+        else:
+            rows = select_verify_rows(
+                verify_input.verify_cache_candidates,
+                verify_input.committed_lens,
+                seq_lens,
+                self.num_verify_rows,
+            )
         return _IdleStepInputs(
             verify_input=verify_input,
             bonus_tokens=self._device_zeros(padded_bs),
@@ -1757,7 +1880,7 @@ class TpuSpecWorker(BaseSpecWorker):
             else contextlib.nullcontext()
         )
         try:
-            with scope:
+            with scope, host_input_memo.step_scope(inputs.verify_input):
                 self._forward_idle_draft_verify(
                     batch=batch, state=state, inputs=inputs, idle_bucket=idle_bucket
                 )
@@ -2518,7 +2641,9 @@ class TpuSpecWorker(BaseSpecWorker):
             )
         # The sort-based target filter keeps different boundary ties than the
         # verify filter, so filtered sampling needs the sort-free path on both.
-        filters = _sampled_row_filters(sampling_info)
+        filters = host_input_memo.sampled_row_filters(
+            sampling_info, _sampled_row_filters
+        )
         if not self._bsearch_filtering and (
             filters["need_top_k"] or filters["need_top_p"] or filters["need_min_p"]
         ):

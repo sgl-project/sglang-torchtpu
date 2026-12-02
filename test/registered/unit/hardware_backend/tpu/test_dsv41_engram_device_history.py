@@ -716,6 +716,8 @@ def test_warmup_compiles_commit_and_row_writes_without_touching_history():
         num_verify_rows=4,
         device=torch.device("cpu"),
         _sim_accept_compiled_enabled=lambda: False,
+        # SGLANG_TPU_DSV41_PACKED_RESULT_D2H: commit reads it; off here.
+        _packed_result_d2h=False,
     )
     worker._warmup_accept = lambda bs, width: TpuSpecWorker._warmup_accept(
         worker, bs, width
@@ -744,6 +746,8 @@ def _commit_worker(hasher):
         ),
         # Warmup reads it (SGLANG_TPU_SPEC_SIM_ACCEPT_COMPILED); off here.
         _sim_accept_compiled_enabled=lambda: False,
+        # SGLANG_TPU_DSV41_PACKED_RESULT_D2H: commit reads it; off here.
+        _packed_result_d2h=False,
     )
 
 
@@ -823,3 +827,81 @@ def test_compiled_tail_commit_matches_the_eager_commit_over_steps():
         eager, _device_owned_hasher().history
     )  # the commits did write
 
+
+def test_compiled_tail_flag_cached_at_worker_init_wins_over_the_env():
+    """The block worker reads SGLANG_TPU_SPEC_COMPILED_TAIL once at init
+    (_compiled_tail_flag); commit and warmup use that value, not the env (which is
+    fixed per process in serving): set opposite to the env, the cached flag decides."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
+    from sglang_tpu.experimental.speculative.block_spec_worker import (
+        TpuBlockSpecWorker,
+        _compiled_tail_engram_owner,
+    )
+    from sglang_tpu.models.deepseek_v41 import engram_device_history
+
+    hasher = _device_owned_hasher()
+    with tpu_envs.SGLANG_TPU_SPEC_COMPILED_TAIL.override(True):
+        assert _compiled_tail_engram_owner(hasher, False) is None
+        assert _compiled_tail_engram_owner(None, True) is None
+    with tpu_envs.SGLANG_TPU_SPEC_COMPILED_TAIL.override(False):
+        assert _compiled_tail_engram_owner(hasher, True) is not None
+        assert _compiled_tail_engram_owner(hasher) is None  # None reads the env
+    for enabled in (False, True):
+        hasher = _device_owned_hasher()
+        worker = _commit_worker(hasher)
+        worker._compiled_tail_flag = enabled
+        worker._bucket_sizes = lambda: (1, 2)
+        worker.num_verify_rows = 4
+        worker.device = torch.device("cpu")
+        worker._warmup_accept = lambda bs, width, w=worker: (
+            TpuSpecWorker._warmup_accept(w, bs, width)
+        )
+        calls = []
+        real = engram_device_history.commit_inputs_int32
+        with (
+            patch.object(
+                engram_device_history,
+                "commit_inputs_int32",
+                lambda *a: calls.append(tuple(a[1].shape)) or real(*a),
+            ),
+            tpu_envs.SGLANG_TPU_SPEC_COMPILED_TAIL.override(not enabled),
+        ):
+            TpuBlockSpecWorker._warmup_engram_commit_ids(worker)
+        assert calls == ([(1, 4), (2, 4)] if enabled else [])
+
+
+def test_compiled_tail_warmup_takes_the_compiled_commit_at_every_bucket():
+    """With the env on, the block worker's Engram commit warmup runs the compiled
+    commit inputs (then the commit op) at every batch bucket and leaves every live
+    slot alone; off, it runs the eager path (no compiled region)."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
+    from sglang_tpu.experimental.speculative.block_spec_worker import (
+        TpuBlockSpecWorker,
+    )
+    from sglang_tpu.models.deepseek_v41 import engram_device_history
+
+    for enabled in (False, True):
+        hasher = _device_owned_hasher()
+        live = hasher.history[:8].clone()
+        worker = _commit_worker(hasher)
+        worker._bucket_sizes = lambda: (1, 2, 4)
+        worker.num_verify_rows = 4
+        worker.device = torch.device("cpu")
+        worker._warmup_accept = lambda bs, width, w=worker: (
+            TpuSpecWorker._warmup_accept(w, bs, width)
+        )
+        calls = []
+        real = engram_device_history.commit_inputs_int32
+        with (
+            patch.object(
+                engram_device_history,
+                "commit_inputs_int32",
+                lambda *a: calls.append(tuple(a[1].shape)) or real(*a),
+            ),
+            tpu_envs.SGLANG_TPU_SPEC_COMPILED_TAIL.override(enabled),
+        ):
+            TpuBlockSpecWorker._warmup_engram_commit_ids(worker)
+        assert calls == ([(1, 4), (2, 4), (4, 4)] if enabled else [])
+        assert torch.equal(engram_host.device_history(hasher).history[:8], live)

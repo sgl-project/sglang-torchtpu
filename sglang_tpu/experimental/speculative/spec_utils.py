@@ -45,6 +45,30 @@ def padded_h2d(rows_cpu: torch.Tensor, rows: int, device: str) -> torch.Tensor:
     return padded.to(device, non_blocking=True)
 
 
+def padded_h2d_with_column(
+    rows_cpu: torch.Tensor, column_cpu: torch.Tensor, rows: int, device: str
+) -> torch.Tensor:
+    """padded_h2d of [rows_cpu | column_cpu[:, None]]: [bs, C] and [bs] host rows
+    uploaded as one zero-padded [rows, C + 1] int64 tensor (one H2D instead of
+    two). Both parts are cast to int64 on the host (exact for the int32/int64
+    slot ids and lengths callers pass), the dtype warmup builds the upload at."""
+    bs = rows_cpu.shape[0]
+    assert rows_cpu.dim() == 2 and column_cpu.shape == (bs,), (
+        rows_cpu.shape,
+        column_cpu.shape,
+    )
+    assert bs <= rows, (bs, rows)
+    assert not rows_cpu.is_floating_point() and not column_cpu.is_floating_point()
+    padded = torch.zeros(
+        (rows, rows_cpu.shape[1] + 1),
+        dtype=torch.int64,
+        pin_memory=is_pin_memory_available(device),
+    )
+    padded[:bs, :-1] = rows_cpu
+    padded[:bs, -1] = column_cpu
+    return padded.to(device, non_blocking=True)
+
+
 @contextlib.contextmanager
 def overridden_fields(
     batch: ScheduleBatch, **overrides: Any
