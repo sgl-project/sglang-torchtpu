@@ -79,6 +79,12 @@ def _use_sc_gather(
         and routed_rows >= tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER_MIN_ROWS.get()
     )
     key = (int(routed_rows), bool(used), num_experts, topk)
+    # Under torch.compile (dynamo) a logging.Logger call is an Unsupported
+    # graph break that aborts the trace (Qwen3-MoE --enable-torch-compile,
+    # 2026-12-02). Dynamo only: direct_compile also sets is_compiling() but
+    # traces plain Python, where the line must still print.
+    if torch.compiler.is_dynamo_compiling():
+        return used
     if key not in _LOGGED_SC_GATHER:
         _LOGGED_SC_GATHER.add(key)
         if num_experts is None:
