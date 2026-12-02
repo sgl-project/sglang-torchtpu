@@ -1312,6 +1312,12 @@ class RaidenPoolTransfer:
         if not self.producer:
             raise ValueError("A pipeline request must target a prefill worker")
         self.replies.setdefault(room, {})[msg[2].decode()] = json.loads(msg[3])
+        # The decode's request ends this stage's Bootstrapping. A pipeline
+        # prefill's bootstrap queue never calls RaidenKVSender.poll() (PP0 reads
+        # the stages' consensus, the other stages do not poll), so each stage
+        # moves its own room here; RaidenKVSender.__init__ covers a request
+        # that arrives before the sender exists.
+        mgr.finish_bootstrap_if_decode_requested(room)
         for part in self.early.get(room, {}).get("parts", []):
             self._reply_part(room, part)
         if room in self.stage:

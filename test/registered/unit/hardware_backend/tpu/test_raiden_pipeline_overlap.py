@@ -146,6 +146,11 @@ class Manager:
     def update_status(self, room, status):
         self.status[room] = status
 
+    def finish_bootstrap_if_decode_requested(self, room):
+        # The sender's bootstrap gate (covered in test_raiden_failure_handling);
+        # these tests drive the transfer only.
+        return True
+
     @staticmethod
     def _norm_req_id(rid):
         return rid

@@ -718,6 +718,85 @@ class TestSenderBootstrapGate(unittest.TestCase):
         self.assertEqual(mgr.request_status[ROOM], KVPoll.Bootstrapping)
 
 
+class _ConsensusStatus(dict):
+    """PP0's PPConsensusStore: this stage's statuses, plus what the other stages
+    replicated for ``collect``."""
+
+    def __init__(self, peers):
+        super().__init__()
+        self.peers = peers
+
+    def collect(self, room):
+        return [self.get(room)] + [peer.get(room) for peer in self.peers]
+
+
+class TestPipelinePrefillBootstrap(unittest.TestCase):
+    """A pipeline prefill's bootstrap queue never calls ``poll()``: PP0 polls
+    ``poll_pp_consensus()`` (the minimum over the stages) and the other stages
+    do not poll at all. Each stage's room must still leave Bootstrapping once
+    the decode's PIPELINE_REQ reaches it, or every request times out there."""
+
+    def _pipeline_req(self, mgr):
+        mgr._pipeline.on_message(
+            [
+                MessageTag.PIPELINE_REQ,
+                str(ROOM).encode(),
+                b"tcp://10.0.0.2:31000",
+                b'{"attn_tp_size": 1, "attn_tp_rank": 0}',
+            ]
+        )
+
+    def _stage(self):
+        mgr = _gate_manager()
+        mgr._pipeline = _producer_pipeline(mgr)
+        return mgr
+
+    def test_pipeline_request_moves_the_room_without_a_poll(self):
+        mgr = self._stage()
+        _gate_sender(mgr, ROOM)
+        self._pipeline_req(mgr)
+        self.assertEqual(mgr.request_status[ROOM], KVPoll.WaitingForInput)
+
+    def test_pipeline_request_before_the_sender_moves_the_room_at_creation(self):
+        mgr = self._stage()
+        self._pipeline_req(mgr)
+        self.assertNotIn(ROOM, mgr.request_status)
+        _gate_sender(mgr, ROOM)
+        self.assertEqual(mgr.request_status[ROOM], KVPoll.WaitingForInput)
+
+    def test_no_pipeline_request_stays_bootstrapping(self):
+        mgr = self._stage()
+        sender = _gate_sender(mgr, ROOM)
+        self.assertEqual(mgr.request_status[ROOM], KVPoll.Bootstrapping)
+        self.assertEqual(sender.poll(), KVPoll.Bootstrapping)
+
+    def test_consensus_poll_moves_pp0s_own_room(self):
+        # The request came in while PP0's room could not move yet (here: it
+        # is recorded without the handler); the consensus poll moves it, as
+        # poll() does, and reports the stages' minimum.
+        peer = {}
+        mgr = self._stage()
+        mgr.request_status = _ConsensusStatus([peer])
+        sender = _gate_sender(mgr, ROOM)
+        peer[ROOM] = KVPoll.Bootstrapping
+        self.assertEqual(sender.poll_pp_consensus(), KVPoll.Bootstrapping)
+        mgr._pipeline.replies[ROOM] = {"tcp://10.0.0.2:31000": {}}
+        self.assertEqual(sender.poll_pp_consensus(), KVPoll.Bootstrapping)
+        self.assertEqual(mgr.request_status[ROOM], KVPoll.WaitingForInput)
+        peer[ROOM] = KVPoll.WaitingForInput
+        self.assertEqual(sender.poll_pp_consensus(), KVPoll.WaitingForInput)
+
+    def test_consensus_poll_keeps_a_tombstoned_room(self):
+        mgr = self._stage()
+        mgr.request_status = _ConsensusStatus([])
+        sender = _gate_sender(mgr, ROOM)
+        with mgr._state_lock:
+            mgr._mark_aborted_locked(ROOM)
+        mgr._pipeline.replies[ROOM] = {"tcp://10.0.0.2:31000": {}}
+        sender.poll_pp_consensus()
+        self.assertNotEqual(mgr.request_status[ROOM], KVPoll.WaitingForInput)
+
+
 class TestBootstrapQueueAdmission(unittest.TestCase):
     """The prefill bootstrap queue releases a raiden request only after its
     decode asked for it, whatever the arrival order: an earlier request the
