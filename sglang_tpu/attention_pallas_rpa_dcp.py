@@ -22,6 +22,7 @@ step's K/V itself in every mode; nothing stages K/V outside it.
 
 import torch
 
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
 
@@ -357,6 +358,25 @@ def own_heads(x: torch.Tensor, world_size: int, dcp_rank: torch.Tensor) -> torch
     )
 
 
+_DCP_RS_DTYPES: dict[str, torch.dtype] = {
+    "bf16": torch.bfloat16,
+    "bfloat16": torch.bfloat16,
+    "fp32": torch.float32,
+    "float32": torch.float32,
+}
+
+
+def _resolve_rs_dtype() -> torch.dtype:
+    raw = tpu_envs.SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE.get().strip().lower()
+    dtype = _DCP_RS_DTYPES.get(raw)
+    if dtype is None:
+        raise ValueError(
+            "Unsupported SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE="
+            f"{raw!r}; expected one of {sorted(_DCP_RS_DTYPES)}."
+        )
+    return dtype
+
+
 def cp_lse_ag_out_rs(
     out: torch.Tensor,
     lse: torch.Tensor,
@@ -374,16 +394,13 @@ def cp_lse_ag_out_rs(
     LSEs, rescale the local output to the group-wide softmax in fp32, and
     reduce-scatter across ranks (or all-reduce keeping all heads when
     ``scatter_heads=False``, used by ring-mode PCP where every rank holds every
-    head). When ``rs_dtype`` is set (e.g. ``torch.bfloat16``), the weighted
-    partial is cast before the collective to halve ICI wire bandwidth.
+    head). ``rs_dtype`` defaults to ``SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE``
+    (``"bf16"``) to halve ICI wire bandwidth while keeping LSE math in fp32.
     """
     if world_size == 1:
         return out, lse
     if rs_dtype is None:
-        from sglang_tpu.envs import envs as tpu_envs
-
-        if tpu_envs.SGLANG_TPU_DCP_BF16_REDUCE_SCATTER.get():
-            rs_dtype = torch.bfloat16
+        rs_dtype = _resolve_rs_dtype()
     lse = lse.to(torch.float32).contiguous()
     if _use_native_all_gather():
         lses = group.all_gather(lse.unsqueeze(0), dim=0)
