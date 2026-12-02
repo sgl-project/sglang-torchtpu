@@ -30,6 +30,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     leaf_of,
     lock_host_path,
     mark_next_victim,
+    path_token_count,
     path_tokens,
     unlock_host_path,
     window_host_pages,
@@ -156,13 +157,15 @@ class PrefillDramVictimPusher:
                 # Not pushed back at the length it was recalled at.
                 self._pushed_len[node] = len(tokens)
 
-    def advance(self, *, serving: bool) -> None:
+    def advance(self, *, serving: bool, selection_agreed: bool = True) -> None:
         """Every bootstrap step, every rank; no tree decision uses a local
         clock. Pushes start only while the engine serves requests: an engine
         left alone settles the pushes in flight and goes idle, so that it can
-        be flushed."""
+        be flushed. ``serving`` comes from replicated scheduler queues;
+        ``selection_agreed`` must be shared, never a rank-local pressure test."""
         self.retire_settled_pushes()
-        self._start_push_if_agreed(serving=serving)
+        if serving and selection_agreed:
+            self._start_push_if_agreed(serving=serving)
         log_offload_stats(self.stats, "push", self._last_log)
 
     def _under_host_pressure(self) -> bool:
@@ -323,8 +326,15 @@ class PrefillDramVictimPusher:
                 self._routes.pop(node, None)
             if not pushable or node in busy:
                 continue
+            pushed_tokens = self._pushed_len.get(node)
+            # Revisited routes commonly have no new tokens to push. Check
+            # current ancestor metadata before copying their whole token path.
+            if pushed_tokens is not None and pushed_tokens == path_token_count(
+                self._cache, node
+            ):
+                continue
             path = path_tokens(self._cache, node)
-            if self._pushed_len.get(node) == len(path):
+            if pushed_tokens == len(path):
                 continue
             pages = host_pages(self._cache, self._host_pool, node)
             if pages is None:

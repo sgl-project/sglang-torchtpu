@@ -30,6 +30,9 @@ SPLASH_ATTN_BACKEND_NAME = "tpu_splash_attn"
 _SPLASH_ATTN_BACKEND_CLS = (
     "sglang_tpu.multimodal_gen.tpu_splash_attn.TpuSplashAttentionBackend"
 )
+_HYBRID_WINDOW_ATTN_H3_BACKEND_CLS = (
+    "sglang_tpu.multimodal_gen.minimax_h3_vdn.TpuHybridWindowAttentionH3Backend"
+)
 
 
 class TpuOOTPlatform(TpuPlatform):
@@ -99,6 +102,9 @@ class TpuOOTPlatform(TpuPlatform):
                 "per shape, or entirely off TPU v7x)."
             )
             return _SPLASH_ATTN_BACKEND_CLS
+        if selected_backend is AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3:
+            # VDN-H3: the window softmax on the splash kernels, compiled per block.
+            return _HYBRID_WINDOW_ATTN_H3_BACKEND_CLS
         return super().get_attn_backend_cls_str(selected_backend, head_size, dtype)
 
     @classmethod
@@ -152,6 +158,9 @@ class TpuOOTPlatform(TpuPlatform):
     def apply_server_args_defaults(self, server_args) -> None:
         # Pipeline configs validate the parallel layout here, in the launcher,
         # before any worker installs its runtime patches.
+        from sglang_tpu.multimodal_gen import wan_animate_2
+
+        wan_animate_2.install_config()
         worker.install_config_patches()
         # The compile warmup layerwise-offloads the DiT, which TPU cannot run.
         if (
