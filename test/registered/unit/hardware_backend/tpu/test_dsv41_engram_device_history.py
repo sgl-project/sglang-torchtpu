@@ -716,6 +716,7 @@ def test_warmup_compiles_commit_and_row_writes_without_touching_history():
         num_verify_rows=4,
         device=torch.device("cpu"),
         _sim_accept_compiled_enabled=lambda: False,
+        _relay_pad=False,
         # SGLANG_TPU_DSV41_PACKED_RESULT_D2H: commit reads it; off here.
         _packed_result_d2h=False,
     )
@@ -746,6 +747,7 @@ def _commit_worker(hasher):
         ),
         # Warmup reads it (SGLANG_TPU_SPEC_SIM_ACCEPT_COMPILED); off here.
         _sim_accept_compiled_enabled=lambda: False,
+        _relay_pad=False,
         # SGLANG_TPU_DSV41_PACKED_RESULT_D2H: commit reads it; off here.
         _packed_result_d2h=False,
     )

@@ -197,18 +197,38 @@ class DraftBlockInputs(NamedTuple):
     extend_seq_lens: torch.Tensor
 
 
+class StepStartRows(NamedTuple):
+    """select_step_rows_packed's outputs (SGLANG_TPU_DSV41_STEP_START_ROWS): the
+    three step-start programs' outputs from one; no leaf repeats another
+    group's buffer (on TPU every leaf is its own buffer).
+
+    Attributes:
+      rows: the target verify rows (select_verify_rows_packed's).
+      draft_inputs: the block draft's inputs (build_draft_block_inputs').
+      ring_rows: commit's draft SWA ring rows (draft_ring_rows'), or None when
+        the draft writes no per-request ring.
+    """
+
+    rows: VerifyRows
+    draft_inputs: DraftBlockInputs
+    ring_rows: VerifyRows | None
+
+
 class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
     """Addressing for one verify step; the scheduler's plan already padded it to the bucket.
 
     Attributes:
-      verify_cache_candidates: [pbs, 2 * capacity] device int64 KV slots of
+      verify_cache_candidates: [pbs, 2 * capacity] device KV slots of
         [base, base + 2 * capacity); active verify rows are picked without a D2H sync.
         None when the algorithm does not need token-slot addressing, or when
         verify_window_packed carries it.
       verify_cache_candidates_cpu: [bs, 2 * capacity] host copy of the live rows,
         which a hybrid-SWA draft maps to its SWA slots; None with no token slots.
-      committed_lens: [pbs] device int64 committed base, or None with no token
+      committed_lens: [pbs] device committed base, or None with no token
         slots or when verify_window_packed carries it.
+        The device window fields are window_dtype: int32 under
+        SGLANG_TPU_DSV41_EAGER_INT32_INPUTS (the worker passes it), else int64;
+        int32 uploads are range-checked on host.
       committed_lens_cpu: [bs] host committed base of the live rows (the upload's
         source), or None with no token slots.
       req_pool_indices: [pbs] device pool rows. 0 (reserved) marks padded rows
@@ -218,7 +238,7 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
       host_len_slack: Rows the host lengths may trail the device by.
       future_indices: The scheduler's spec_info.future_indices, None before the
         first overlap relay.
-      verify_window_packed: [pbs, 2 * capacity + 1] device int64, the two
+      verify_window_packed: [pbs, 2 * capacity + 1] device, the two
         fields above in one upload: verify_cache_candidates then committed_lens
         as the last column (SGLANG_TPU_DSV41_VERIFY_INPUT_PACK); both of those
         are None then. select_verify_rows_packed splits it in-program.
@@ -243,6 +263,7 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
         padded_bs: int,
         *,
         pack_window: bool = False,
+        window_dtype: torch.dtype = torch.int64,
     ) -> TpuSpecVerifyInput:
         """Convert the algorithm's batch.spec_info; raise for types without a TPU window.
 
@@ -290,17 +311,23 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
             # First, as the window upload was: the same place in the host loop.
             verify_window_packed=(
                 padded_h2d_with_column(
-                    candidates, committed_lens, padded_bs, batch.device
+                    candidates,
+                    committed_lens,
+                    padded_bs,
+                    batch.device,
+                    dtype=window_dtype,
                 )
                 if draft_input.needs_verify_cache_locs and pack_window
                 else None
             ),
             verify_cache_candidates=(
-                padded_h2d(candidates, padded_bs, batch.device) if upload_two else None
+                padded_h2d(candidates, padded_bs, batch.device, window_dtype)
+                if upload_two
+                else None
             ),
             verify_cache_candidates_cpu=candidates,
             committed_lens=(
-                padded_h2d(committed_lens, padded_bs, batch.device)
+                padded_h2d(committed_lens, padded_bs, batch.device, window_dtype)
                 if upload_two
                 else None
             ),
@@ -330,6 +357,7 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
         padded_bs: int,
         device: str,
         pack_window: bool = False,
+        window_dtype: torch.dtype = torch.int64,
     ) -> TpuSpecVerifyInput:
         """All-padding addressing for a DP-attention rank with no requests.
 
@@ -343,13 +371,17 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
                 None
                 if pack_window
                 else torch.zeros(
-                    (padded_bs, 2 * verify_window_rows), dtype=torch.int64
+                    (padded_bs, 2 * verify_window_rows), dtype=window_dtype
                 ).to(device, non_blocking=True)
             ),
             verify_cache_candidates_cpu=torch.zeros(
                 (0, 2 * verify_window_rows), dtype=torch.int64
             ),
-            committed_lens=None if pack_window else zeros.to(device, non_blocking=True),
+            committed_lens=(
+                None
+                if pack_window
+                else zeros.to(device, dtype=window_dtype, non_blocking=True)
+            ),
             committed_lens_cpu=torch.zeros((0,), dtype=torch.int64),
             req_pool_indices=zeros.to(device, non_blocking=True),
             req_pool_indices_cpu=zeros,
@@ -358,7 +390,7 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
             future_indices=None,
             verify_window_packed=(
                 torch.zeros(
-                    (padded_bs, 2 * verify_window_rows + 1), dtype=torch.int64
+                    (padded_bs, 2 * verify_window_rows + 1), dtype=window_dtype
                 ).to(device, non_blocking=True)
                 if pack_window
                 else None

@@ -488,6 +488,34 @@ class TpuEnvs:
     # and slice the fields inside the graph: TorchTPU re-materializes each view
     # argument on every call.
     SGLANG_TPU_DSV41_LIFT_PACKED_VIEWS = EnvBool(False)
+    # Under a server-wide deferring eager mode (DEFER_AND_FUSE), launch a forward's
+    # prep (local non-padded count, padding, DP counts, id clamp, embedding) as one
+    # program at the end of prepare_forward_batch (only its still-deferred outputs),
+    # instead of whatever else is pending at the forward's execute. Graph precompile
+    # replays it: it launches its dummy batch's source fields (serving's are
+    # buffers, not folded constants), then derives the rest in serving's order, so
+    # startup compiles the prep programs serving runs.
+    SGLANG_TPU_DSV41_LAUNCH_PREP_CUT = EnvBool(False)
+    # A HOST_PADDED (spec worker) extend keeps its prompt tokens on the host and
+    # pads its per-request rows from their host mirrors (orig_seq_lens, which
+    # direct compile ignores, is dropped), so the device sees bucket shapes only,
+    # not programs keyed by the prompt length or request count. Graph precompile
+    # takes the same host path for its extend dummies.
+    SGLANG_TPU_DSV41_HOST_PAD_PREP = EnvBool(False)
+    # On top of LAUNCH_PREP_CUT + HOST_PAD_PREP (refused otherwise), each its own
+    # item: EXTEND_SAMPLE_CUT launches an unseeded temperature-only extend's folded
+    # hidden gather and temperature softmax as bucket-keyed programs warmup builds
+    # (a numerics item: it splits the softmax from the draw's fusion);
+    # EXTEND_STAGE_CUT launches an extend's Engram hash and history commit right
+    # after the stage (bitwise).
+    SGLANG_TPU_DSV41_EXTEND_SAMPLE_CUT = EnvBool(False)
+    # The DSpark spec worker relays its FutureMap rows (new seq lens, bonus tokens)
+    # at the batch bucket, padded rows in private scratch rows, instead of at the
+    # live request count, and launches the relay, its bucket-state gather, the
+    # Engram commit and the live mask as their own programs warmup builds per bucket
+    # (experimental/speculative/relay_pad.py). Refused outside the DSpark DP8 deployment.
+    SGLANG_TPU_DSV41_RELAY_PAD = EnvBool(False)
+    SGLANG_TPU_DSV41_EXTEND_STAGE_CUT = EnvBool(False)
     # A DSpark verify reads and writes the request-window SWA rings directly, as
     # decode does, instead of copying history into extend workspace pages.
     SGLANG_TPU_DSV41_VERIFY_SWA_RING = EnvBool(False)
@@ -725,6 +753,13 @@ class TpuEnvs:
     # position), one compiled op) instead of a host [bs, 2 * cap] ring window built
     # from seq_lens_cpu and uploaded every cycle. Same rows.
     SGLANG_TPU_SPEC_DEVICE_DRAFT_RING_ROWS = EnvBool(False)
+    # Spec decode: keep the spec worker's device integer tensors int32 (verify
+    # window, carried seq lens and bonus tokens, draft and accept tokens, relay
+    # buffers and indices, embedding ids), not int64. XLA on TPU splits every s64
+    # program input into two 32-bit halves and recombines every s64 output, a
+    # custom call each (about 70 us per c4 cycle on the owner rank). Same values;
+    # the worker checks at init that the KV pool and context fit int32.
+    SGLANG_TPU_DSV41_EAGER_INT32_INPUTS = EnvBool(False)
     # Reuse an idle DP rank's all-padding spec step inputs per batch bucket
     # instead of rebuilding and uploading them every step (base_spec_worker.py).
     SGLANG_TPU_SPEC_IDLE_INPUT_CACHE = EnvBool(False)
@@ -734,6 +769,14 @@ class TpuEnvs:
     # (select_verify_rows_packed). One padded H2D fewer per busy step; same rows.
     # Other spec workers fall back (logged once).
     SGLANG_TPU_DSV41_VERIFY_INPUT_PACK = EnvBool(False)
+    # DSpark block spec worker with VERIFY_INPUT_PACK (DeepSeek-V4.1): one compiled
+    # op at step start (select_step_rows_packed) returns the verify rows, the draft
+    # block inputs and, with SPEC_DEVICE_DRAFT_RING_ROWS, commit's draft ring rows,
+    # instead of three programs (select_verify_rows_packed, build_draft_block_inputs,
+    # draft_ring_rows). The idle step builds them once per cached bucket. Same
+    # values; other workers keep the three ops (a block-worker subclass that does
+    # not opt in, or VERIFY_INPUT_PACK off, logs why once).
+    SGLANG_TPU_DSV41_STEP_START_ROWS = EnvBool(False)
     # DSpark block spec worker (DeepSeek-V4.1): commit's compiled draft KV writer
     # also returns the accepted tokens and accept lengths packed into one int64
     # tensor (the step's kv_fence_tail), and the result-copy worker issues that
@@ -764,6 +807,16 @@ class TpuEnvs:
     # Build the attention-DP device token counts of a bucket-padded decode / spec
     # forward inside its padding program (compiled_forward_shim), not as two more.
     SGLANG_TPU_FUSED_DP_COUNTS = EnvBool(False)
+    # DSV4.1 spec forwards: skip prepare_mlp_sync_batch's two DP-count uploads into
+    # the DP_COUNT_CACHE tensors, which already hold those values; a host check falls
+    # back to the upload on any difference (hooks/skip_dead_dp_uploads.py).
+    SGLANG_TPU_DSV41_SKIP_DEAD_DP_UPLOADS = EnvBool(False)
+    # Spec verify forward: skip init_new's two dead DP-count uploads and reuse the
+    # host sources of prepare_mlp_sync_batch's count copies (hooks/mlp_sync_cache.py).
+    SGLANG_TPU_NATIVE_MLP_SYNC_CACHE = EnvBool(False)
+    # With the above: one device copy per verify bucket's global
+    # num_token_non_padded instead of an upload per verify (hooks/mlp_sync_cache.py).
+    SGLANG_TPU_NATIVE_MLP_SYNC_SCALAR_CACHE = EnvBool(False)
     # Debug: also build each device-row forward's metadata on the host from read-back
     # rows and raise if any field differs (adds the reads back).
     SGLANG_TPU_SPEC_DEVICE_ROWS_CHECK = EnvBool(False)
@@ -1314,6 +1367,10 @@ class TpuEnvs:
     # Exchange the per-step DP MLP-sync rows through shared memory instead of
     # gloo when every DP rank runs on one x86 host (dp_sync_shm.py).
     SGLANG_TPU_DP_SYNC_SHM = EnvBool(False)
+    # With SGLANG_TPU_DP_SYNC_SHM: build, exchange and read the scheduler's MLP-sync
+    # rows as Python ints instead of torch tensors (hooks/mlp_sync_pyints.py). The
+    # gathered values and the exchanges are the same; only the host glue changes.
+    SGLANG_TPU_DSV41_MLP_SYNC_PYINTS = EnvBool(False)
     # TpuSpecWorker decode prep (HostPaddedDraftInput.prepare_for_decode): the
     # length sums and the KV-window assert from Python ints, and the verify
     # candidate window from one req_to_token row slice per request instead of an

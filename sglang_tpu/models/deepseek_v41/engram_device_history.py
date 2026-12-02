@@ -539,6 +539,12 @@ class EngramDeviceHistory:
         )
 
     @property
+    def commit_op(self) -> Callable[..., torch.Tensor]:
+        """commit_verify's op on int32 inputs: (history, verify_ids, slots,
+        commit_lens) -> new history; relay pad's decode step calls it."""
+        return self._ops["commit"]
+
+    @property
     def history(self) -> torch.Tensor:
         """The device ``hasher.history``; every op rebinds it to its result."""
         return self._hasher_ref().history

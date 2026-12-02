@@ -86,10 +86,11 @@ def pack_result_device(
         accept_tokens.shape,
         accept_lens.shape,
     )
-    assert accept_tokens.dtype == torch.int64 and accept_lens.dtype == torch.int32, (
-        accept_tokens.dtype,
-        accept_lens.dtype,
-    )
+    # int32 tokens (EAGER_INT32_INPUTS) widen here, in the writer's program: the
+    # packed layout stays int64 words, so unpack_host is unchanged.
+    assert accept_tokens.dtype in (torch.int64, torch.int32), accept_tokens.dtype
+    assert accept_lens.dtype == torch.int32, accept_lens.dtype
+    accept_tokens = accept_tokens.to(torch.int64)
     assert tail.numel() >= 1, tail.shape
     lens = accept_lens.to(torch.int64) & 0xFFFFFFFF
     if rows % 2:

@@ -91,6 +91,8 @@ from sglang_tpu.hooks.mhc import (
     register_mhc_ops,
     wire_hc_ffn_post_pre,
 )
+from sglang_tpu.hooks.mlp_sync_cache import hook_specs as mlp_sync_cache_hooks
+from sglang_tpu.hooks.mlp_sync_pyints import hook_specs as mlp_sync_pyints_hooks
 from sglang_tpu.hooks.moe_topk import (
     biased_grouped_topk,
     biased_topk,
@@ -110,6 +112,9 @@ from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
 from sglang_tpu.hooks.scheduler import initialize_dense_moe_config
 from sglang_tpu.hooks.server_prompt_ids import hook_specs as server_prompt_ids_hooks
+from sglang_tpu.hooks.skip_dead_dp_uploads import (
+    hook_specs as skip_dead_dp_uploads_hooks,
+)
 from sglang_tpu.hooks.spec_tp_sync import broadcast_undeferred
 from sglang_tpu.hooks.spec_worker import select_experimental_spec_worker
 from sglang_tpu.hooks.swa_miss_metrics import hook_specs as swa_miss_metrics_hooks
@@ -513,10 +518,20 @@ HOOKS.extend(ingress_shm_hooks())
 # Fused EP verify: route only the live rows (pass-through unless
 # SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS).
 HOOKS.extend(fused_ep_live_rows_hooks())
+# Spec verify MLP-sync prep without redundant uploads (only with
+# SGLANG_TPU_NATIVE_MLP_SYNC_CACHE).
+HOOKS.extend(mlp_sync_cache_hooks())
+# DSV4.1 spec forwards: skip the same-value DP-count uploads of prepare_mlp_sync_batch
+# (only with SGLANG_TPU_DSV41_SKIP_DEAD_DP_UPLOADS).
+HOOKS.extend(skip_dead_dp_uploads_hooks())
 # hybrid_arch.mambaish_config cached per model config (only with SGLANG_TPU_MAMBAISH_CONFIG_CACHE).
 HOOKS.extend(config_probe_cache_hooks())
 # After dsv4_hooks: the V4.1 pool hooks must be the outer wrapper.
 HOOKS.extend(dsv41_hooks())
+# MLP-sync rows on Python ints (only with SGLANG_TPU_DSV41_MLP_SYNC_PYINTS). After
+# dsv41_hooks: it wraps decoder_replay_sync's AFTER hook on all_gather and sets
+# that hook's field itself.
+HOOKS.extend(mlp_sync_pyints_hooks())
 # DSV4.1 Rust TreeCore on the host (pass-through unless
 # SGLANG_TPU_DSV41_RUST_TREE_CORE).
 HOOKS.extend(rust_tree_core_hooks())

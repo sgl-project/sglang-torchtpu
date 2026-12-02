@@ -13,7 +13,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-register_cpu_ci(est_time=40, suite="base-a-test-cpu")
+register_cpu_ci(est_time=75, suite="base-a-test-cpu")
 
 WORLD = 4
 STEPS = 200
@@ -112,6 +112,62 @@ def _hook_worker(rank: int, init_file: str, out_dir: str) -> None:
         dist.destroy_process_group()
 
 
+def _list_worker(rank: int, init_file: str, out_dir: str, eligible: bool) -> None:
+    # List rows (hooks/mlp_sync_pyints.py) through the hook, interleaved with tensor
+    # rows of the same width on one group: shared memory serves both from one
+    # exchange; where it can't, both run the stock exchange.
+    os.environ["SGLANG_TPU_DP_SYNC_SHM"] = "1"
+    dist.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=WORLD
+    )
+    try:
+        from unittest.mock import patch
+
+        from sglang_tpu import dp_sync_shm as shm_mod
+        from sglang_tpu.hooks import dp_sync_shm as hook_mod
+
+        group = dist.new_group(list(range(WORLD)), backend="gloo")
+        stock_calls = []
+
+        def stock(global_flat, local_row, group):
+            stock_calls.append(1)
+            dist.all_gather(
+                list(global_flat.view(WORLD, -1).unbind(0)), local_row, group=group
+            )
+
+        bad = 0
+        with patch.object(shm_mod, "_group_on_one_x86_host", lambda g: eligible):
+            for step in range(60):
+                row = [int(v) for v in _row(rank, step, torch.int64)]
+                want = [_row(r, step, torch.int64).tolist() for r in range(WORLD)]
+                if step % 3:
+                    got = hook_mod.exchange_sync_rows(stock, None, row, group)
+                else:
+                    flat = torch.full((WORLD * WIDTH,), -1, dtype=torch.int64)
+                    hook_mod.exchange_sync_rows(
+                        stock, flat, torch.tensor(row, dtype=torch.int64), group
+                    )
+                    got = flat.view(WORLD, WIDTH).tolist()
+                bad += int(got != want)
+            exchanges = len(hook_mod._REGISTRY._exchanges)
+        with open(os.path.join(out_dir, f"{rank}.txt"), "w") as f:
+            f.write(
+                f"{bad} {len(stock_calls)} {hook_mod.serves_rows(group)} {exchanges}"
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+def _in_process_exchange(rank, seq, rows):
+    """The real ShmRowExchange over an in-process block (thread ranks)."""
+    from sglang_tpu.dp_sync_shm import ShmRowExchange
+
+    ex = ShmRowExchange.__new__(ShmRowExchange)
+    ex._world, ex._rank, ex._width = seq.shape[1], rank, rows.shape[2]
+    ex._seq, ex._rows, ex._step = seq, rows, 0
+    return ex
+
+
 class TestDpSyncShm(CustomTestCase):
     def _run(self, dtype: torch.dtype) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -143,6 +199,67 @@ class TestDpSyncShm(CustomTestCase):
             for rank in range(WORLD):
                 with open(os.path.join(tmp, f"{rank}.txt")) as f:
                     self.assertEqual(f.read(), "0 1 0", f"rank {rank}")
+
+    def _run_lists(self, eligible: bool) -> list:
+        with tempfile.TemporaryDirectory() as tmp:
+            mp.start_processes(
+                _list_worker,
+                args=(os.path.join(tmp, "init"), tmp, eligible),
+                nprocs=WORLD,
+                join=True,
+                start_method="spawn",
+            )
+            out = []
+            for rank in range(WORLD):
+                with open(os.path.join(tmp, f"{rank}.txt")) as f:
+                    out.append(f.read())
+            return out
+
+    def test_list_rows_share_the_tensor_rows_exchange(self):
+        # Every call on shared memory, one exchange object for both kinds.
+        self.assertEqual(self._run_lists(True), ["0 0 True 1"] * WORLD)
+
+    def test_list_rows_keep_stock_exchange_off_one_host(self):
+        self.assertEqual(self._run_lists(False), ["0 60 False 0"] * WORLD)
+
+    def test_list_and_tensor_calls_interleave_on_one_block(self):
+        """Ranks mixing exchange and exchange_list on one block gather the same
+        rows: same slots, same step sequence."""
+        import threading
+
+        import numpy as np
+
+        dp = 8
+        seq, rows = np.zeros((2, dp), np.int64), np.zeros((2, dp, WIDTH), np.int64)
+        got = {}
+
+        def body(rank):
+            ex = _in_process_exchange(rank, seq, rows)
+            res = []
+            for step in range(50):
+                row = _row(rank, step, torch.int64)
+                if (rank + step) % 2:
+                    res.append(ex.exchange_list(row.tolist()))
+                else:
+                    flat = torch.empty(dp * WIDTH, dtype=torch.int64)
+                    ex.exchange(flat, row)
+                    res.append(flat.view(dp, WIDTH).tolist())
+            got[rank] = res
+
+        threads = [
+            threading.Thread(target=body, args=(r,), daemon=True) for r in range(dp)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+            self.assertFalse(t.is_alive())
+        for step in range(50):
+            want = [_row(r, step, torch.int64).tolist() for r in range(dp)]
+            for rank in range(dp):
+                self.assertEqual(got[rank][step], want, (rank, step))
+        with self.assertRaises(ValueError):
+            _in_process_exchange(0, seq, rows).exchange_list([1, 2])
 
     def test_device_rows_keep_stock_exchange(self):
         from sglang_tpu.dp_sync_shm import ShmExchangeRegistry

@@ -78,11 +78,20 @@ def _scheduled_batch():
     return batch, runner
 
 
-def _fold():
-    """The V4.1 TPU fold of the scheduled batch (the hook around _fold_batch)."""
+def _fold(*, engram_device=None):
+    """The V4.1 TPU fold of the scheduled batch (the hook around _fold_batch).
+    ``engram_device``: the batch carries predecessor rows, and the runner's device
+    is this one (the host prompt stays on the CPU)."""
     batch, runner = _scheduled_batch()
     rows = list(HITS)
     hook_runner = SimpleNamespace(**vars(runner))
+    if engram_device is not None:
+        batch.engram_history = torch.zeros((len(REQS), 2), dtype=torch.int32)
+        hasher = SimpleNamespace(
+            max_ngram_size=3, history_row=lambda ids: ([0, 0] + list(ids))[-2:]
+        )
+        hook_runner.model = SimpleNamespace(model=SimpleNamespace(engram_hasher=hasher))
+        hook_runner.device = engram_device
     tpu_platform = SimpleNamespace(is_tpu=True)
     pool_cls = type("Pool", (), {})
     hook_runner.token_to_kv_pool = pool_cls()
@@ -109,6 +118,23 @@ class TestFoldKeepsHostRowMaps(CustomTestCase):
         self.assertEqual(folded.num_rows, 90 + 128 + 64)
         # Slots came from the host mirror; the folded batch keeps the device ones.
         self.assertIsInstance(folded.batch.req_pool_indices, _DeviceSlots)
+
+
+class TestFoldKeepsHostEngramRows(CustomTestCase):
+    def test_rows_stay_on_the_host_with_host_padding(self):
+        """SGLANG_TPU_DSV41_HOST_PAD_PREP with a host prompt: the folded predecessor
+        rows stay on the host (the device history pads them to the bucket there,
+        as warmup's), instead of uploading at the live request count."""
+        from sglang_tpu.envs import envs as tpu_envs
+
+        for on, device in ((True, "cpu"), (False, "meta")):
+            with (
+                self.subTest(on=on),
+                tpu_envs.SGLANG_TPU_DSV41_HOST_PAD_PREP.override(on),
+            ):
+                folded = _fold(engram_device="meta")
+                self.assertEqual(folded.batch.engram_history.device.type, device)
+                self.assertEqual(tuple(folded.batch.engram_history.shape), (3, 2))
 
 
 class TestDropFoldedRowsAtBucket(CustomTestCase):

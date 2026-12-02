@@ -41,6 +41,7 @@ from sglang_tpu.compilation.spec_decode_compile_policy import (
 )
 from sglang_tpu.dflash_utils_tpu import build_dflash_draft_block
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.experimental.speculative.spec_utils import spec_int_dtype
 
 logger = get_logger(__name__)
 
@@ -854,7 +855,10 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
                 (num_tokens, target_hidden_size), dtype=dtype, device=device
             )
             cache_loc = torch.zeros((num_tokens,), dtype=cache_loc_dtype, device=device)
-            positions = torch.zeros((num_tokens,), dtype=torch.int64, device=device)
+            # The verify rows' positions: spec_int_dtype, as cache_loc_dtype.
+            positions = torch.zeros(
+                (num_tokens,), dtype=spec_int_dtype(), device=device
+            )
             cache_loc_2d = torch.zeros(
                 (bs, draft_token_num), dtype=cache_loc_dtype, device=device
             )
@@ -864,7 +868,7 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             extra = (
                 {
                     "pack_tokens": torch.zeros(
-                        (bs, draft_token_num), dtype=torch.int64, device=device
+                        (bs, draft_token_num), dtype=spec_int_dtype(), device=device
                     )
                 }
                 if self.pack_result_d2h

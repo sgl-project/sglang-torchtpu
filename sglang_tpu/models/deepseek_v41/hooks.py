@@ -627,6 +627,20 @@ class _SlotsOnDevice:
         return self._table[key].to(torch.int64).to(self._device)
 
 
+def _host_pads_rows(batch) -> bool:
+    """SGLANG_TPU_DSV41_HOST_PAD_PREP with the prompt on the host: the folded
+    predecessor rows stay there too, as the unfolded rows do (the host-rows
+    hasher), and the device history pads them on the host to the bucket
+    (engram_device_history._extend_rows) instead of on the device per request
+    count."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return (
+        tpu_envs.SGLANG_TPU_DSV41_HOST_PAD_PREP.get()
+        and batch.input_ids.device.type == "cpu"
+    )
+
+
 def fold_tpu_dsv41_encoder_replay(original, *, batch, runner, rows):
     """AROUND encoder_swa_replay._fold_batch: fold on the scheduled tensors'
     devices and keep out_cache_loc's dtype."""
@@ -664,7 +678,7 @@ def fold_tpu_dsv41_encoder_replay(original, *, batch, runner, rows):
     folded = original(batch=scheduled, runner=view, rows=rows)
     folded.batch.out_cache_loc = folded.batch.out_cache_loc.to(loc.dtype)
     folded.batch.req_pool_indices = batch.req_pool_indices
-    if folded.batch.engram_history is not None:
+    if folded.batch.engram_history is not None and not _host_pads_rows(batch):
         folded.batch.engram_history = folded.batch.engram_history.to(
             runner.device, non_blocking=True
         )

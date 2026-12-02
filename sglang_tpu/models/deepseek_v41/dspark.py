@@ -104,7 +104,8 @@ def tpu_compute_base_logits(
 def greedy_markov_drafts(
     model, hidden_states: torch.Tensor, input_ids: torch.Tensor, *, width: int
 ) -> torch.Tensor:
-    """[bs, gamma] greedy drafts from the [bs * width, H] block hidden.
+    """[bs, gamma] greedy drafts from the [bs * width, H] block hidden: int64,
+    or int32 under SGLANG_TPU_DSV41_EAGER_INT32_INPUTS (the carried dtype).
 
     The Markov embedding is a one-hot matmul instead of a gather: an unsharded
     BF16 table gathered inside the TP1/DP8 compiled graph returns wrong rows,
@@ -118,12 +119,15 @@ def greedy_markov_drafts(
     head = model.markov_head
     vocab = head.vocab_size
     prev = input_ids.view(bs, width)[:, 0].to(torch.int32)
+    from sglang_tpu.experimental.speculative.spec_utils import spec_int_dtype
     from sglang_tpu.models.deepseek_v41 import markov_shard
+
+    out_dtype = spec_int_dtype()
 
     rows = draft_hidden.reshape(bs * gamma, -1)
     if markov_shard.applies(model, bs):
         normed = model.stages[-1].norm(model.collapse_hc_head(rows))
-        return markov_shard.sharded_drafts(model, normed, prev)
+        return markov_shard.sharded_drafts(model, normed, prev, out_dtype=out_dtype)
     base_logits, _ = model.compute_base_logits(rows)
     base_logits = base_logits[..., :vocab].float().view(bs, gamma, vocab)
     w1 = head.markov_w1.weight[:vocab]
@@ -136,7 +140,7 @@ def greedy_markov_drafts(
         bias = (latent.to(w2.dtype) @ w2.T).float()
         prev = torch.argmax(base_logits[:, step] + bias, dim=-1).to(torch.int32)
         drafts.append(prev)
-    return torch.stack(drafts, dim=1).to(torch.int64)
+    return torch.stack(drafts, dim=1).to(out_dtype)
 
 
 def shifted_draft_forward(model, input_ids, positions, forward_batch, input_embeds):

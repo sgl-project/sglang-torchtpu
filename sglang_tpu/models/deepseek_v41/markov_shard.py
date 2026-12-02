@@ -320,9 +320,15 @@ def applies(model, bs: int) -> bool:
     return used
 
 
-def sharded_drafts(model, normed: torch.Tensor, prev: torch.Tensor) -> torch.Tensor:
-    """[bs, gamma] int64 drafts from this rank's normed [bs * gamma, D] rows and
-    [bs] int32 anchor ids; call only where ``applies``."""
+def sharded_drafts(
+    model,
+    normed: torch.Tensor,
+    prev: torch.Tensor,
+    *,
+    out_dtype: "torch.dtype | None" = None,
+) -> torch.Tensor:
+    """[bs, gamma] drafts (out_dtype, default int64) from this rank's normed [bs * gamma, D]
+    rows and [bs] int32 anchor ids; call only where ``applies``."""
     import torch.distributed as dist
 
     head = model.markov_head
@@ -347,7 +353,7 @@ def sharded_drafts(model, normed: torch.Tensor, prev: torch.Tensor) -> torch.Ten
     )
     # The full w1 is the live table itself: weight updates in place reach it.
     out = op(*args, head.markov_w1.weight) if fewer else op(*args)
-    return out.to(torch.int64)
+    return out.to(torch.int64 if out_dtype is None else out_dtype)
 
 
 def refresh_markov_shard(head) -> None:

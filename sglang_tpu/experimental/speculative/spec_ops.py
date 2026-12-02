@@ -20,9 +20,11 @@ from sglang_tpu.dflash_utils_tpu import (
 from sglang_tpu.experimental.speculative.spec_types import (
     AcceptResult,
     DraftBlockInputs,
+    StepStartRows,
     VerifyRows,
     map_carry,
 )
+from sglang_tpu.experimental.speculative.spec_utils import eager_int32, spec_int_dtype
 from sglang_tpu.sampling_mask import tpu_filter_probs
 from sglang_tpu.spec_op_warmup import SpecOpWarmupContext
 from sglang_tpu.top_k import tpu_top_k
@@ -92,17 +94,21 @@ def pad_state_rows(
 ) -> tuple[torch.Tensor, torch.Tensor, Any]:
     """Live [bs] decode state zero-padded to the [padded_bs] bucket in one program.
 
-    seq_lens become int64; draft_carry is a NamedTuple of row-aligned tensors or
-    None. The owning worker warms each (bs, padded_bs) pair it can serve.
+    seq_lens become int64 (both become int32 with EAGER_INT32_INPUTS, the carried
+    state dtype); draft_carry is a NamedTuple of row-aligned tensors or None. The
+    owning worker warms each (bs, padded_bs) pair it can serve.
     """
 
     def pad(rows: torch.Tensor) -> torch.Tensor:
         pad_rows = padded_bs - rows.shape[0]
         return torch.nn.functional.pad(rows, [0, 0] * (rows.dim() - 1) + [0, pad_rows])
 
+    if eager_int32():
+        bonus_tokens = bonus_tokens.to(torch.int32)
+        seq_lens = seq_lens.to(torch.int32)
     return (
         pad(bonus_tokens),
-        pad(seq_lens.to(torch.int64)),
+        pad(seq_lens.to(spec_int_dtype())),
         map_carry(draft_carry, pad),
     )
 
@@ -146,6 +152,65 @@ def select_verify_rows_packed(
         num_rows,
         live_mask,
     )
+
+
+@compiled_op()
+def select_step_rows_packed(
+    verify_window_packed: torch.Tensor,
+    seq_lens: torch.Tensor,
+    num_rows: int,
+    bonus_tokens: torch.Tensor,
+    live_mask: torch.Tensor,
+    mask_token_id: int,
+    width: int,
+    req_pool_indices: torch.Tensor | None = None,
+    ring: tuple[int, int, int] | None = None,
+) -> StepStartRows:
+    """The step-start programs as one (SGLANG_TPU_DSV41_STEP_START_ROWS): all
+    their inputs exist when the step starts.
+
+    - rows: select_verify_rows_packed(verify_window_packed, seq_lens, num_rows)
+      (no live mask, as step() selects);
+    - draft_inputs: build_draft_block_inputs(bonus_tokens, rows, seq_lens,
+      live_mask, mask_token_id, width);
+    - ring_rows: draft_ring_rows(rows, req_pool_indices, *ring) when ring
+      (the draft ring constants) is given, else None.
+
+    Each value is its separate op's bitwise: the same functions on the same
+    values. The target and ring locations stay separate leaves, and a leaf that
+    would repeat another output (ring positions, the block's row slices) is its
+    own copy, so no two outputs share a buffer. The owning worker warms it per
+    bucket x width (_warmup_logical_bs_ops)."""
+    rows = _verify_rows_of(
+        verify_window_packed[:, :-1],
+        verify_window_packed[:, -1],
+        seq_lens,
+        num_rows,
+        None,
+    )
+    block = _draft_block_inputs_of(
+        bonus_tokens, rows, seq_lens, live_mask, mask_token_id, width
+    )
+    # Built anew rather than with _replace, which Dynamo cannot trace.
+    block = DraftBlockInputs(
+        input_ids=block.input_ids,
+        positions=block.positions.clone(),
+        cache_locs=block.cache_locs.clone(),
+        seq_lens=block.seq_lens,
+        extend_prefix_lens=block.extend_prefix_lens,
+        extend_seq_lens=block.extend_seq_lens,
+    )
+    ring_rows = None
+    if ring is not None:
+        assert req_pool_indices is not None
+        locs = _ring_rows_of(rows, req_pool_indices, *ring)
+        ring_rows = VerifyRows(
+            positions=locs.positions.clone(),
+            cache_locs=locs.cache_locs,
+            flat_positions=locs.flat_positions.clone(),
+            flat_cache_locs=locs.flat_cache_locs,
+        )
+    return StepStartRows(rows=rows, draft_inputs=block, ring_rows=ring_rows)
 
 
 def _verify_rows_of(
@@ -202,6 +267,19 @@ def build_draft_block_inputs(
 
     Model config sets width and mask_token_id, so the owning worker warms this op.
     """
+    return _draft_block_inputs_of(
+        bonus_tokens, rows, seq_lens, live_mask, mask_token_id, width
+    )
+
+
+def _draft_block_inputs_of(
+    bonus_tokens: torch.Tensor,
+    rows: VerifyRows,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+    mask_token_id: int,
+    width: int,
+) -> DraftBlockInputs:
     pbs = bonus_tokens.shape[0]
     mask_tokens = torch.full(
         (pbs, width - 1),
@@ -724,6 +802,13 @@ def _finalize(
     live_mask: torch.Tensor,
 ) -> AcceptResult:
     """Accepted tokens and new lengths; padded rows commit nothing so their positions stay 0."""
+    last_steps_dtype = torch.int64
+    if eager_int32():
+        # Every output keeps the carried dtypes (int32): seq_lens' for the
+        # lengths, draft_tokens' for the tokens, so no output is an s64 buffer.
+        num_correct_drafts = num_correct_drafts.to(seq_lens.dtype)
+        bonus_tokens = bonus_tokens.to(draft_tokens.dtype)
+        last_steps_dtype = seq_lens.dtype
     n = draft_tokens.shape[1]
     rows_idx = torch.arange(n + 1, device=draft_tokens.device)[None, :]
     num_correct_col = num_correct_drafts[:, None]
@@ -745,7 +830,7 @@ def _finalize(
         window_tokens=accept_tokens.clamp_min(0).reshape(-1),
         window_seq_lens=seq_lens + (n + 1),
         live_mask=live_mask,
-        last_steps=accept_lens.to(torch.int64) - 1,
+        last_steps=accept_lens.to(last_steps_dtype) - 1,
     )
 
 
@@ -1008,12 +1093,27 @@ def draft_ring_rows(
     A row whose target cache loc is 0 (dead: guarded or masked by the selector)
     writes nothing either. Address math in int32 (ring rows stay far below 2**31);
     the locations return int64, as VerifyRows carries them."""
+    return _ring_rows_of(
+        rows, req_pool_indices, reserved_pages, ring_pages, page_tokens
+    )
+
+
+def _ring_rows_of(
+    rows: VerifyRows,
+    req_pool_indices: torch.Tensor,
+    reserved_pages: int,
+    ring_pages: int,
+    page_tokens: int,
+) -> VerifyRows:
     slots = req_pool_indices.to(torch.int32)[:, None]
     positions = rows.positions.to(torch.int32)
     page = reserved_pages + slots * ring_pages + (positions // page_tokens) % ring_pages
     locs = page * page_tokens + positions % page_tokens
     live = (slots != 0) & (rows.cache_locs != 0)
-    locs = torch.where(live, locs, torch.zeros_like(locs)).to(torch.int64)
+    # The cache-loc dtype of the rows: int64, or int32 with EAGER_INT32_INPUTS.
+    locs = torch.where(live, locs, torch.zeros_like(locs)).to(
+        torch.int32 if eager_int32() else torch.int64
+    )
     return VerifyRows(
         positions=rows.positions,
         cache_locs=locs,
@@ -1044,14 +1144,15 @@ def _verify_mask(num_verify_drafts: torch.Tensor, n: int) -> torch.Tensor:
 def _accept_warmup_args(
     ctx: SpecOpWarmupContext, *, sampled: bool
 ) -> tuple[torch.Tensor, ...]:
-    # Must match the serving call: float32 logits, int64 drafts, int32 caps.
+    # Must match the serving call: float32 logits, spec_int_dtype drafts (int64,
+    # or int32 with EAGER_INT32_INPUTS), int32 caps.
     bs, rows = ctx.physical_bs, ctx.num_verify_tokens
     n = rows - 1
     args = (
         torch.zeros(
             (bs * rows, ctx.vocab_size), dtype=torch.float32, device=ctx.device
         ),
-        torch.zeros((bs, n), dtype=torch.int64, device=ctx.device),
+        torch.zeros((bs, n), dtype=spec_int_dtype(), device=ctx.device),
         torch.full((bs,), n, dtype=torch.int32, device=ctx.device),
     )
     if not sampled:
@@ -1068,7 +1169,7 @@ def _accept_step_warmup_args(
 ) -> tuple[torch.Tensor, ...]:
     bs = ctx.physical_bs
     tail = (
-        torch.zeros((bs,), dtype=torch.int64, device=ctx.device),
+        torch.zeros((bs,), dtype=spec_int_dtype(), device=ctx.device),
         torch.ones((bs,), dtype=torch.bool, device=ctx.device),
     )
     if not sampled:
@@ -1090,19 +1191,21 @@ def _verify_tokens_warmup_args(
     ctx: SpecOpWarmupContext,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     bs, n = ctx.physical_bs, ctx.num_verify_tokens - 1
+    int_dtype = spec_int_dtype()
     return (
-        torch.zeros((bs,), dtype=torch.int64, device=ctx.device),
-        torch.zeros((bs, n), dtype=torch.int64, device=ctx.device),
+        torch.zeros((bs,), dtype=int_dtype, device=ctx.device),
+        torch.zeros((bs, n), dtype=int_dtype, device=ctx.device),
     )
 
 
 def _finalize_warmup_args(ctx: SpecOpWarmupContext) -> tuple[torch.Tensor, ...]:
     bs, n = ctx.physical_bs, ctx.num_verify_tokens - 1
+    int_dtype = spec_int_dtype()
     return (
-        torch.zeros((bs, n), dtype=torch.int64, device=ctx.device),
-        torch.zeros((bs,), dtype=torch.int64, device=ctx.device),
-        torch.zeros((bs,), dtype=torch.int64, device=ctx.device),
-        torch.zeros((bs,), dtype=torch.int64, device=ctx.device),
+        torch.zeros((bs, n), dtype=int_dtype, device=ctx.device),
+        torch.zeros((bs,), dtype=int_dtype, device=ctx.device),
+        torch.zeros((bs,), dtype=int_dtype, device=ctx.device),
+        torch.zeros((bs,), dtype=int_dtype, device=ctx.device),
         torch.ones((bs,), dtype=torch.bool, device=ctx.device),
     )
 

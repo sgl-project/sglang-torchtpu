@@ -326,6 +326,24 @@ def _validate_prefill_context_parallel(server_args: ServerArgs) -> None:
     _pin_fused_moe_tensorcore_gather("prefill context parallelism")
 
 
+def _dsv41_host_pads_prompt(batch) -> bool:
+    """SGLANG_TPU_DSV41_HOST_PAD_PREP: a DeepSeek-V4.1 spec-worker (HOST_PADDED)
+    extend keeps its prompt tokens on the host until the decoder pads them, as a
+    fused mixed step's prompt does (mixed_step.build_mixed_layout)."""
+    from sglang.srt.layers.cp.base import get_cp_strategy
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.experimental import uses_host_batch
+
+    return (
+        tpu_envs.SGLANG_TPU_DSV41_HOST_PAD_PREP.get()
+        and batch.forward_mode == ForwardMode.EXTEND
+        and uses_host_batch(batch)
+        and batch.model_config.hf_config.model_type == "deepseek_v41"
+        and get_cp_strategy() is None
+    )
+
+
 def _pin_req_to_token_on_host(reason: str) -> None:
     """Force SGLANG_TPU_REQ_TO_TOKEN_ON_HOST on, warning if it was turned off."""
     if not envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.get():
@@ -1591,6 +1609,8 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang_tpu.allocator_tpu import host_return_allocators
         from sglang_tpu.host_padding import _can_stage_forward_metadata
 
+        if _dsv41_host_pads_prompt(batch):
+            return "cpu"
         # TBO, hisparse and beam search have no TPU path, so they need no opt-out.
         allocator = batch.token_to_kv_pool_allocator
         # Pipeline stages pad prefill to the same buckets, so host-pad it too. A
