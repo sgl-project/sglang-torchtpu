@@ -27,7 +27,7 @@ Runtime patch, tracked debt; an opt-in stopgap, off unless
 - Remove when: the bucketed per-stage warmup lands for MiniMax-H3 (text
   encoder, token refiner and DiT embedding padded to buckets, each stage's
   buckets warmed after load); its model-defaults step retires this module.
-  Tracking issue: TODO: link the tracking issue
+  Tracking issue: https://github.com/sgl-project/sglang-torchtpu/issues/2564
 """
 
 from __future__ import annotations
