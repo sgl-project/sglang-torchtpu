@@ -53,9 +53,17 @@ from sglang_tpu.attention.pallas.dsa_index_topk import (
 )
 from sglang_tpu.attention.pallas.dsa_index_topk_dcp import (
     dsa_indexer_step_dcp,
+    kpool_indexer_step_dcp,
     merge_dcp_topk,
     merge_dcp_topk_threshold,
     store_index_keys_dcp_and_gather,
+    store_pooled_keys_dcp_and_gather,
+)
+from sglang_tpu.attention.pallas.dsa_kpool_topk import (
+    kpool_expand_rows,
+    kpool_indexer_step,
+    kpool_score_step,
+    pooled_record_bytes,
 )
 from sglang_tpu.attention.pallas.mla_sparse_dcp import sparse_mla_attention_dcp
 from sglang_tpu.attention.pallas.mla_sparse_fused import (
@@ -641,6 +649,259 @@ class TestGatherPages(CustomTestCase):
             cache = rng.integers(0, 256, size=shape, dtype=np.uint8)
             got = np.asarray(gather_pages(jnp.asarray(cache), jnp.asarray(ids)))
             np.testing.assert_array_equal(got, cache[ids])
+
+
+class TestKpoolShardedIndex(CustomTestCase):
+    """Pooled (kpool=4) DCP sharded index against unsharded kpool_indexer_step:
+    * prefill stores owned raw keys, compresses owned closing pools (fused
+      K4/D128 kernel), gathers pooled pages page-major, and kpool_score_step
+      matches unsharded kpool_indexer_step (both paged raw cache and raw ring);
+    * decode scores each rank's pooled shard with streamindex_topk(
+      compression_ratio=4, cp_size=dcp), merges n_pick = topk // 4 pools
+      (standard merge and threshold merge), and expands to global token rows."""
+
+    _KPOOL = 4
+
+    def _run_kpool(self, *, use_raw_ring: bool):
+        kpool = self._KPOOL
+        rng = np.random.default_rng(100 + int(use_raw_ring))
+        layout = _Layout(_SEQ_LENS, rng)
+        n_seqs = len(_SEQ_LENS)
+        rec_bytes = pooled_record_bytes(_INDEX_DIM)
+        pooled_rows = _PAGE // kpool // 4
+
+        ape = jnp.asarray(rng.standard_normal((kpool, _INDEX_DIM)).astype(np.float32))
+        ring_cnt = _cdiv(_TOKENS + kpool - 1, _PAGE) + 1 if use_raw_ring else 0
+        raw_base = (
+            jnp.arange(n_seqs, dtype=jnp.int32) * ring_cnt
+            if use_raw_ring
+            else jnp.zeros((n_seqs,), dtype=jnp.int32)
+        )
+
+        # Unsharded reference caches
+        ref_raw_pages = n_seqs * ring_cnt if use_raw_ring else layout.ref_num_pages
+        ref_raw = jnp.zeros((ref_raw_pages, _PAGE, 2 * _INDEX_DIM), jnp.bfloat16)
+        ref_pooled = jnp.zeros(
+            (layout.ref_num_pages, pooled_rows, 4, rec_bytes), jnp.uint8
+        )
+
+        # DCP sharded caches (one per rank)
+        shard_raw_pages = n_seqs * ring_cnt if use_raw_ring else _SHARD_PAGES
+        shard_raws = [
+            jnp.zeros((shard_raw_pages, _PAGE, 2 * _INDEX_DIM), jnp.bfloat16)
+            for _ in range(_DCP)
+        ]
+        shard_pooleds = [
+            jnp.zeros((_SHARD_PAGES, pooled_rows, 4, rec_bytes), jnp.uint8)
+            for _ in range(_DCP)
+        ]
+
+        # 1. Prefill
+        q_pf = jnp.asarray(
+            rng.standard_normal((_TOKENS, _INDEX_HEADS, _INDEX_DIM)).astype(np.float32)
+        ).astype(jnp.bfloat16)
+        k_pf = jnp.asarray(
+            rng.standard_normal((_TOKENS, _INDEX_DIM)).astype(np.float32)
+        ).astype(jnp.bfloat16)
+        g_pf = jnp.asarray(
+            rng.standard_normal((_TOKENS, _INDEX_DIM)).astype(np.float32)
+        ).astype(jnp.bfloat16)
+        hw_pf = jnp.asarray(
+            rng.standard_normal((_TOKENS, _INDEX_HEADS)).astype(np.float32)
+        )
+        cu_pf = jnp.asarray([0, *np.cumsum(_SEQ_LENS)], jnp.int32)
+        lens_pf = jnp.asarray(_SEQ_LENS, jnp.int32)
+        dist_pf = jnp.asarray([0, 0, n_seqs], jnp.int32)
+        out_width = _TOPK + kpool - 1
+
+        ref_pf_rows, ref_raw, ref_pooled = kpool_indexer_step(
+            q_pf,
+            k_pf,
+            g_pf,
+            hw_pf,
+            ape,
+            ref_raw,
+            ref_pooled,
+            lens_pf,
+            jnp.asarray(layout.ref_pages),
+            cu_pf,
+            dist_pf,
+            weight_scale=_WEIGHT_SCALE,
+            topk=_TOPK,
+            kpool=kpool,
+            out_width=out_width,
+            raw_page_base=raw_base,
+            raw_ring_pages_cnt=ring_cnt,
+        )
+
+        stripe_flat = jnp.asarray(layout.dcp_pages)
+        gathered = []
+        for r in range(_DCP):
+            pages, shard_raws[r], shard_pooleds[r] = store_pooled_keys_dcp_and_gather(
+                k_pf,
+                g_pf,
+                ape,
+                shard_raws[r],
+                shard_pooleds[r],
+                lens_pf,
+                stripe_flat,
+                cu_pf,
+                dist_pf,
+                _rank(r),
+                stripe_flat,
+                kpool=kpool,
+                dcp_size=_DCP,
+                interleave_size=_PAGE,
+                raw_page_base=raw_base,
+                raw_ring_pages_cnt=ring_cnt,
+            )
+            gathered.append(pages)
+        # Page-major assembly: dense[g * dcp + r] = rank r's pages[g]
+        dense_pooled = jnp.stack(gathered, axis=1).reshape(
+            -1, pooled_rows, 4, rec_bytes
+        )
+        dense_pages = jnp.arange(n_seqs * _PAGES_PER_SEQ * _DCP, dtype=jnp.int32)
+        got_pf_rows = kpool_score_step(
+            q_pf,
+            hw_pf,
+            dense_pooled,
+            lens_pf,
+            dense_pages,
+            cu_pf,
+            dist_pf,
+            weight_scale=_WEIGHT_SCALE,
+            topk=_TOPK,
+            kpool=kpool,
+            out_width=out_width,
+        )
+        # Check sample tokens across all sequences (including short seq < widened page).
+        check_toks = [
+            int(cu_pf[s]) + offset
+            for s, L in enumerate(_SEQ_LENS)
+            for offset in (0, 3, L // 2, L - 1)
+        ]
+        self.assertEqual(
+            _row_sets(got_pf_rows, check_toks), _row_sets(ref_pf_rows, check_toks)
+        )
+
+        # 2. Decode step (1 token per sequence)
+        q_dec = jnp.asarray(
+            rng.standard_normal((_DECODE_BUCKET, _INDEX_HEADS, _INDEX_DIM)).astype(
+                np.float32
+            )
+        ).astype(jnp.bfloat16)
+        k_dec = jnp.asarray(
+            rng.standard_normal((_DECODE_BUCKET, _INDEX_DIM)).astype(np.float32)
+        ).astype(jnp.bfloat16)
+        g_dec = jnp.asarray(
+            rng.standard_normal((_DECODE_BUCKET, _INDEX_DIM)).astype(np.float32)
+        ).astype(jnp.bfloat16)
+        hw_dec = jnp.asarray(
+            rng.standard_normal((_DECODE_BUCKET, _INDEX_HEADS)).astype(np.float32)
+        )
+        lens_dec = jnp.asarray([L + 1 for L in _SEQ_LENS], jnp.int32)
+        cu_dec = jnp.arange(n_seqs + 1, dtype=jnp.int32)
+        dist_dec = jnp.asarray([n_seqs, n_seqs, n_seqs], jnp.int32)
+
+        ref_dec_rows, ref_raw, ref_pooled = kpool_indexer_step(
+            q_dec,
+            k_dec,
+            g_dec,
+            hw_dec,
+            ape,
+            ref_raw,
+            ref_pooled,
+            lens_dec,
+            jnp.asarray(layout.ref_pages),
+            cu_dec,
+            dist_dec,
+            weight_scale=_WEIGHT_SCALE,
+            topk=_TOPK,
+            kpool=kpool,
+            out_width=out_width,
+            max_query_length=1,
+            raw_page_base=raw_base,
+            raw_ring_pages_cnt=ring_cnt,
+        )
+
+        n_pick = _TOPK // kpool
+        cand_idx, cand_scores = [], []
+        for r in range(_DCP):
+            p_idx, sc, shard_raws[r], shard_pooleds[r] = kpool_indexer_step_dcp(
+                q_dec,
+                k_dec,
+                g_dec,
+                hw_dec,
+                ape,
+                shard_raws[r],
+                shard_pooleds[r],
+                lens_dec,
+                stripe_flat,
+                cu_dec,
+                dist_dec,
+                _rank(r),
+                weight_scale=_WEIGHT_SCALE,
+                topk=_TOPK,
+                kpool=kpool,
+                dcp_size=_DCP,
+                interleave_size=_PAGE,
+                segments="decode",
+                max_query_length=1,
+                raw_page_base=raw_base,
+                raw_ring_pages_cnt=ring_cnt,
+            )
+            sc = jnp.where(p_idx >= 0, sc, jnp.int32(BITS_NEG_INF))
+            cand_idx.append(p_idx)
+            cand_scores.append(sc)
+
+        all_idx = jnp.stack(cand_idx, axis=0)
+        all_scores = jnp.stack(cand_scores, axis=0)
+        merged_pools = merge_dcp_topk(all_idx, all_scores, topk=n_pick)
+        got_dec_rows = kpool_expand_rows(
+            merged_pools,
+            lens_dec,
+            cu_dec,
+            dist_dec,
+            topk=_TOPK,
+            kpool=kpool,
+            out_width=out_width,
+        )
+        dec_toks = list(range(n_seqs))
+        self.assertEqual(
+            _row_sets(got_dec_rows, dec_toks), _row_sets(ref_dec_rows, dec_toks)
+        )
+
+        # 3. Threshold merge: each rank keeps its own winning pools + open tail
+        own_union = [set() for _ in dec_toks]
+        for r in range(_DCP):
+            own_pools = merge_dcp_topk_threshold(
+                all_scores, cand_idx[r], cand_scores[r], _rank(r), topk=n_pick
+            )
+            own_rows = np.asarray(
+                kpool_expand_rows(
+                    own_pools,
+                    lens_dec,
+                    cu_dec,
+                    dist_dec,
+                    topk=_TOPK,
+                    kpool=kpool,
+                    out_width=out_width,
+                )
+            )
+            for i, t in enumerate(dec_toks):
+                # Attention keeps only positions owned by rank r.
+                valid = own_rows[t][own_rows[t] >= 0]
+                owned = valid[(valid // _PAGE) % _DCP == r]
+                own_union[i].update(owned.tolist())
+        want_dec = _row_sets(ref_dec_rows, dec_toks)
+        for i, t in enumerate(dec_toks):
+            self.assertEqual(own_union[i], want_dec[i], f"decode row {t}")
+
+    def test_kpool4_paged_raw(self):
+        self._run_kpool(use_raw_ring=False)
+
+    def test_kpool4_raw_ring(self):
+        self._run_kpool(use_raw_ring=True)
 
 
 if __name__ == "__main__":

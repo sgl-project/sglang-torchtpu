@@ -736,5 +736,138 @@ class TestShardedIndexDecodeMerge(CustomTestCase):
                     self.assertEqual(set(got), want)
 
 
+class TestKpoolShardedIndexBackend(CustomTestCase):
+    """Backend wiring for pooled (kpool=4) DCP sharded index:
+    * prefill gathers only the pooled pages, assembles page-major, and calls
+      the read-only score op over global_lens + dense_pages;
+    * decode scores each rank's pooled shard, merges n_pick = topk // kpool
+      pools across the DCP group, and expands picked pools to global token rows;
+    * verify expands raw_page_base alongside seq_lens and page_indices."""
+
+    def test_prefill_gathers_pooled_pages_and_scores_dense(self):
+        kpool = 4
+        case = _ShardedIndexCase()
+        world = case.world
+        num_seqs = len(case.lens)
+        group = _SumGroup(world)
+        lens = torch.tensor(case.lens, dtype=torch.int32)
+        cu_q_lens = torch.tensor([0, 5, 6, 6], dtype=torch.int32)
+        num_tokens = 8
+        g = torch.Generator().manual_seed(7)
+        pooled_shards = [
+            torch.randint(
+                0,
+                256,
+                (case.shard_pages, 1, 4, _REC),
+                dtype=torch.uint8,
+                generator=g,
+            )
+            for _ in range(world)
+        ]
+
+        def rank_main(rank):
+            seen = {}
+            stripe = case.stripe.reshape(-1)
+
+            def store_gather(
+                key, gate, ape, raw_cache, pooled_cache, seq_lens, pages, cu,
+                dist, raw_base, rank_t, ids, kp, max_q, ring_cnt,
+            ):  # fmt: skip
+                assert pages is stripe and ids is stripe
+                assert int(rank_t) == rank and kp == kpool
+                return pooled_cache[ids.long()]
+
+            def score_op(
+                query, hw, dense_pooled, kv_lens, pages, cu, dist, ws, topk,
+                kp, width, dqs,
+            ):  # fmt: skip
+                seen.update(
+                    cache=dense_pooled, kv_lens=kv_lens, pages=pages, kp=kp, topk=topk
+                )
+                return torch.full((query.shape[0], width), -1, dtype=torch.int32)
+
+            md = SimpleNamespace(
+                cu_q_lens=cu_q_lens,
+                page_indices=stripe,
+                dcp_kv_lens_global=lens,
+                kv_lens=lens,
+                distribution=torch.tensor([0, 0, 2], dtype=torch.int32),
+                decode_query_size=1,
+                segments="mixed",
+                dcp_rank=torch.tensor([rank], dtype=torch.int32),
+            )
+            backend = SimpleNamespace(
+                forward_metadata=md,
+                _dcp=world,
+                _dcp_group=group,
+                _topk=8,
+                _kpool=kpool,
+                _kpool_width=11,
+                raw_ring_pages_cnt=0,
+                token_to_kv_pool=SimpleNamespace(
+                    get_index_key_cache=lambda i: pooled_shards[rank],
+                    get_kpool_raw_cache=lambda i: None,
+                ),
+                _kpool_store_gather_dcp_op=store_gather,
+                _kpool_score_op=score_op,
+                _indexer_split_rows=lambda forward_batch, n: 0,
+            )
+            backend._dcp_rank_input = lambda: (
+                TpuPallasSparseMlaAttnBackend._dcp_rank_input(backend)
+            )
+            backend._raw_ring_args = lambda: (
+                TpuPallasSparseMlaAttnBackend._raw_ring_args(backend)
+            )
+            TpuPallasSparseMlaAttnBackend._index_topk_kpool_dcp_gathered(
+                backend,
+                forward_batch=SimpleNamespace(forward_mode=ForwardMode.EXTEND),
+                layer_id=0,
+                query=torch.zeros(num_tokens, 2, 4),
+                key=torch.zeros(num_tokens, 4),
+                gate=torch.zeros(num_tokens, 4),
+                head_weights=torch.zeros(num_tokens, 2),
+                ape=torch.zeros(kpool, 4),
+                weight_scale=1.0,
+                kpool=kpool,
+            )
+            return seen
+
+        results = group.run(rank_main)
+        table = dense_index_page_indices(
+            num_seqs=num_seqs,
+            pages_per_seq=case.pages_per_seq,
+            dcp=world,
+            device="cpu",
+        ).view(num_seqs, -1)
+        for rank, seen in enumerate(results):
+            with self.subTest(rank=rank):
+                self.assertIs(seen["kv_lens"], lens)
+                torch.testing.assert_close(seen["pages"], table.reshape(-1))
+                dense = seen["cache"]
+                self.assertEqual(dense.shape[0], num_seqs * case.pages_per_seq * world)
+                for seq in range(num_seqs):
+                    for w in range(case.pages_per_seq):
+                        p = int(case.stripe[seq, w])
+                        for owner in range(world):
+                            g_page = int(table[seq, w * world + owner])
+                            torch.testing.assert_close(
+                                dense[g_page], pooled_shards[owner][p]
+                            )
+
+    def test_verify_rows_expands_raw_page_base(self):
+        raw_base = torch.tensor([0, 4, 8], dtype=torch.int32)
+        rows = dcp_verify_rows(
+            global_lens=torch.tensor([10, 20, 0], dtype=torch.int32),
+            page_indices=torch.arange(6, dtype=torch.int32),
+            distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
+            width=3,
+            raw_page_base=raw_base,
+        )
+        torch.testing.assert_close(
+            rows.raw_page_base,
+            torch.tensor([0, 0, 0, 4, 4, 4, 8, 8, 8], dtype=torch.int32),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

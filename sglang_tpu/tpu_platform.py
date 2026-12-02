@@ -1197,8 +1197,8 @@ def _validate_sparse_mla_decode_context_parallel(cfg) -> None:
 
 
 def _validate_dcp_sharded_index(cfg) -> None:
-    """SGLANG_TPU_DCP_SHARDED_INDEX stripes the plain DSA indexer's keys
-    (dsa_index_dcp); refuse what it does not implement before the weight load."""
+    """SGLANG_TPU_DCP_SHARDED_INDEX stripes the DSA index keys (plain or
+    pooled/kpool) over the DCP group (dsa_index_dcp)."""
     from sglang_tpu.envs import envs as tpu_envs
 
     if not tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.get():
@@ -1208,37 +1208,6 @@ def _validate_dcp_sharded_index(cfg) -> None:
                 "index's top-k and needs SGLANG_TPU_DCP_SHARDED_INDEX=1."
             )
         return
-    if tpu_envs.SGLANG_TPU_DSA_KPOOL_RAW_RING.get():
-        raise ValueError(
-            "SGLANG_TPU_DSA_KPOOL_RAW_RING is not supported with "
-            "SGLANG_TPU_DCP_SHARDED_INDEX: the sharded index serves the plain "
-            "DSA indexer only."
-        )
-    kpool = _dsa_index_kpool(cfg)
-    if kpool > 1:
-        raise ValueError(
-            "SGLANG_TPU_DCP_SHARDED_INDEX supports the plain DSA indexer only, "
-            f"not the pooled indexer (index_kpool={kpool})."
-        )
-
-
-def _dsa_index_kpool(cfg) -> int:
-    """The model's DSA index_kpool, or 1 when its config does not load here
-    (it fails later with its real error)."""
-    from sglang.srt.configs.model_config import get_dsa_index_kpool
-    from sglang.srt.hf_transformers.config import get_config
-
-    try:
-        hf_config = get_config(
-            cfg.model_path,
-            trust_remote_code=cfg.trust_remote_code,
-            revision=cfg.revision,
-            model_override_args=json.loads(cfg.json_model_override_args or "{}"),
-        )
-    except Exception:
-        return 1
-    text_config = getattr(hf_config, "text_config", None) or hf_config
-    return max(get_dsa_index_kpool(hf_config), get_dsa_index_kpool(text_config))
 
 
 def _experimental_spec_enabled() -> bool:
