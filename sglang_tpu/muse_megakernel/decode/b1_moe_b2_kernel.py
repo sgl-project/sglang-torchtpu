@@ -30,6 +30,7 @@ in a single ``pallas_call`` across ``TP = EP in (8, 16)`` and ``B in (32, 64, 12
 
 import dataclasses
 import functools
+import inspect
 import math
 import jax
 import jax.numpy as jnp
@@ -61,6 +62,82 @@ from sglang_tpu.muse_megakernel.decode.b1_moe_kernel import (
     _alias_wo_buf,
     _unpack_muse_sparse_scratch,
 )
+
+# Wave-59 3-scope (B>=256, r_pair>=32) static FP8 bridge scales:
+# - Lever 1 (pre_exp_norm -> packed (B, 8, 128) i32 FP8 ag_exp): 1/16 gives 6.12 sigma headroom
+#   even on the single largest pre_expert_norm gain channel across all 62 Muse-Spark layers.
+# - Lever 2 (next_in_norm -> FP8 in_AG + W8A8 QKV/Gate): 1/32 matches kernel_a1.STATIC_A1_ACT_SCALE.
+_STEP_B3_PRE_EXP_FP8_ACT_SCALE = 1.0 / 16.0
+_STEP_B3_NEXT_IN_FP8_ACT_SCALE = 1.0 / 32.0
+
+_CHIP_B1_SUPPORTS_PRE_EXP_FP8 = (
+    "pre_exp_fp8_act_scale" in inspect.signature(_run_chip_b1_vmem_core).parameters
+)
+_CHIP_B2_SUPPORTS_NEXT_IN_FP8 = (
+    "next_in_fp8_act_scale" in inspect.signature(_run_chip_b2_vmem_core).parameters
+)
+_MOE_SUPPORTS_X3D_FP8 = (
+    "x_3d_fp8_scale" in inspect.signature(run_muse_sparse_experts_and_rs_from_vmem).parameters
+)
+
+
+def _resolve_step_b3_fp8_scales(
+    *,
+    use_3scope: bool,
+    r_pair: int,
+    final_norm_only: bool,
+    pre_exp_fp8_act_scale: float | None,
+    next_in_fp8_act_scale: float | None,
+    b1_supports_fp8: bool = _CHIP_B1_SUPPORTS_PRE_EXP_FP8,
+    b2_supports_fp8: bool = _CHIP_B2_SUPPORTS_NEXT_IN_FP8,
+    moe_supports_fp8: bool = _MOE_SUPPORTS_X3D_FP8,
+) -> tuple[float | None, float | None]:
+    """Resolve 3-scope (B>=256, r_pair>=32) Lever 1 & Lever 2 FP8 dequant scales.
+
+    ``None`` auto-enables when ``use_3scope``, ``r_pair >= 32`` (``% 32 == 0``), and
+    bridge/MoE support are available; ``<= 0.0`` explicitly forces BF16; positive floats
+    request an explicit custom dequant scale (validated against alignment and support).
+    ``L61 FinalNorm`` (``final_norm_only=True``) always keeps ``next_in`` untouched BF16.
+    """
+    aligned_b3 = use_3scope and r_pair >= 32 and (r_pair % 32 == 0)
+
+    if pre_exp_fp8_act_scale is None:
+        eff_l1 = (
+            _STEP_B3_PRE_EXP_FP8_ACT_SCALE
+            if (aligned_b3 and b1_supports_fp8 and moe_supports_fp8)
+            else None
+        )
+    elif float(pre_exp_fp8_act_scale) <= 0.0:
+        eff_l1 = None
+    else:
+        if not (aligned_b3 and b1_supports_fp8 and moe_supports_fp8):
+            raise ValueError(
+                "pre_exp_fp8_act_scale requires 3-scope (B>128, r_pair>=32 %32==0) and "
+                f"bridge/MoE FP8 support, got use_3scope={use_3scope}, r_pair={r_pair}, "
+                f"b1={b1_supports_fp8}, moe={moe_supports_fp8}"
+            )
+        eff_l1 = float(pre_exp_fp8_act_scale)
+
+    if final_norm_only:
+        if next_in_fp8_act_scale is not None and float(next_in_fp8_act_scale) > 0.0:
+            raise ValueError("next_in_fp8_act_scale is not supported when final_norm_only=True")
+        eff_l2 = None
+    elif next_in_fp8_act_scale is None:
+        eff_l2 = (
+            _STEP_B3_NEXT_IN_FP8_ACT_SCALE if (aligned_b3 and b2_supports_fp8) else None
+        )
+    elif float(next_in_fp8_act_scale) <= 0.0:
+        eff_l2 = None
+    else:
+        if not (aligned_b3 and b2_supports_fp8):
+            raise ValueError(
+                "next_in_fp8_act_scale requires 3-scope (B>128, r_pair>=32 %32==0) and "
+                f"bridge B2 FP8 support, got use_3scope={use_3scope}, r_pair={r_pair}, "
+                f"b2={b2_supports_fp8}"
+            )
+        eff_l2 = float(next_in_fp8_act_scale)
+
+    return eff_l1, eff_l2
 
 
 def _alias_w_post_buf(w1_buf, *, w_mode: str):
@@ -514,6 +591,8 @@ def _b1_moe_b2_chip_sharded_impl(
     use_3scope: bool = False,
     split_b2_rpad: bool = False,
     final_norm_only: bool = False,
+    pre_exp_fp8_act_scale: float | None = None,
+    next_in_fp8_act_scale: float | None = None,
 ) -> None:
     """Shared Pallas kernel body for Step (b), Step (c) (``+ RPAd``), and fused L61 Final Norm."""
     from jax.experimental import pallas as pl
@@ -1213,6 +1292,11 @@ def _b1_moe_b2_chip_sharded_impl(
             defer_stream_store_wait=defer_store_wait,
             during_in_ici_fn=b2_during_in_ici_fn,
             during_in_ici_early=b2_during_in_ici_early,
+            **(
+                {"next_in_fp8_act_scale": next_in_fp8_act_scale}
+                if next_in_fp8_act_scale is not None
+                else {}
+            ),
         )
 
         if rpad_refs is not None:
@@ -1652,6 +1736,11 @@ def _b1_moe_b2_chip_sharded_impl(
                     during_ag_exp_ici_fn=_during_ag_exp_ici_b3,
                     during_ag_exp_d2d2_fn=None,
                     out_expert_3d_ref=msc_s12["x_3d_buf"],
+                    **(
+                        {"pre_exp_fp8_act_scale": pre_exp_fp8_act_scale}
+                        if pre_exp_fp8_act_scale is not None
+                        else {}
+                    ),
                 )
                 p_b3 = plan_holder_b3[0]
                 return (
@@ -1763,6 +1852,11 @@ def _b1_moe_b2_chip_sharded_impl(
                     wait_entry_barrier=False,
                     write_output_ref=True,
                     on_experts_done_fn=_on_experts_done_b3,
+                    **(
+                        {"x_3d_fp8_scale": pre_exp_fp8_act_scale}
+                        if pre_exp_fp8_act_scale is not None
+                        else {}
+                    ),
                 )
 
             pl.run_scoped(_run_b3_scope2, *step_b3_scope2_shapes)
@@ -1939,6 +2033,11 @@ def _b1_moe_b2_chip_sharded_impl(
                         defer_stream_store_wait=True,
                         during_in_ici_fn=None,
                         during_in_ici_early=False,
+                        **(
+                            {"next_in_fp8_act_scale": next_in_fp8_act_scale}
+                            if next_in_fp8_act_scale is not None
+                            else {}
+                        ),
                     )
 
                 pl.run_scoped(_run_b3_b2_only, *step_b3_scope3_shapes)
@@ -2293,6 +2392,9 @@ def _prepare_chip_b1_moe_b2_setup(
     interpret,
     has_rpad: bool = False,
     final_norm_only: bool = False,
+    pre_exp_fp8_act_scale: float | None = None,
+    next_in_fp8_act_scale: float | None = None,
+    b1_supports_fp8: bool = _CHIP_B1_SUPPORTS_PRE_EXP_FP8,
 ) -> dict:
     """Validate shapes and construct shared specs/scratches for Step (b), Step (c), and L61."""
     from jax.experimental import pallas as pl
@@ -2578,11 +2680,26 @@ def _prepare_chip_b1_moe_b2_setup(
         else (1 if idx in b3_s12_vmem else 2)
         for idx, sp in enumerate(moe_scratch)
     )
+    eff_pre_exp_fp8_scale, eff_next_in_fp8_scale = _resolve_step_b3_fp8_scales(
+        use_3scope=use_3scope,
+        r_pair=r_pair,
+        final_norm_only=final_norm_only,
+        pre_exp_fp8_act_scale=pre_exp_fp8_act_scale,
+        next_in_fp8_act_scale=next_in_fp8_act_scale,
+        b1_supports_fp8=b1_supports_fp8,
+    )
+    x_3d_idx = b3_idx_map["x_3d_buf"]
     step_b3_moe_outer = [
         sp for sp, tier in zip(moe_scratch, step_b3_moe_scope_tier) if tier == 0
     ]
     step_b3_s12_shapes = tuple(
-        sp for sp, tier in zip(moe_scratch, step_b3_moe_scope_tier) if tier == 1
+        (
+            vmem((rows, h_pre // 512, 128), jnp.int32)
+            if (eff_pre_exp_fp8_scale is not None and idx == x_3d_idx)
+            else sp
+        )
+        for idx, (sp, tier) in enumerate(zip(moe_scratch, step_b3_moe_scope_tier))
+        if tier == 1
     )
     step_b3_moe_scope2 = tuple(
         sp for sp, tier in zip(moe_scratch, step_b3_moe_scope_tier) if tier == 2
@@ -2649,7 +2766,10 @@ def _prepare_chip_b1_moe_b2_setup(
         )
         if final_norm_only
         else (
-            vmem((rows, hidden), jnp.bfloat16),
+            vmem(
+                (rows, hidden),
+                jnp.float8_e4m3fn if eff_next_in_fp8_scale is not None else jnp.bfloat16,
+            ),
             vmem((rows, qkv_cols), jnp.bfloat16),
             vmem((r_pair, _H), jnp.bfloat16),
             vmem((rows_per_rank, _H), jnp.bfloat16),
@@ -2815,6 +2935,8 @@ def _prepare_chip_b1_moe_b2_setup(
         step_b3_scope3_shapes=step_b3_scope3_shapes,
         step_b3_hoist_w_pre=step_b3_hoist_w_pre,
         step_b3_hoist_w_gate=step_b3_hoist_w_gate,
+        pre_exp_fp8_act_scale=eff_pre_exp_fp8_scale,
+        next_in_fp8_act_scale=eff_next_in_fp8_scale,
         step_c_outer_scratch=moe_outer + outer_shared_vmem + outer_sems + v_interp_b2,
         step_c_moe_is_scope1=moe_is_scope1,
         step_c_n_moe_outer=len(moe_outer),
@@ -2883,6 +3005,8 @@ def b1_moe_b2_chip_sharded_jax(
     config: SparseDecodeConfig | None = None,
     collective_id: int = _W8_CID_BASE + 20,
     interpret: bool = False,
+    pre_exp_fp8_act_scale: float | None = None,
+    next_in_fp8_act_scale: float | None = None,
 ):
     """Fused Step (b) superkernel: ``attn_{L} -> MoE_{L} -> attn_{L+1}``."""
     from jax.experimental import pallas as pl
@@ -2897,6 +3021,8 @@ def b1_moe_b2_chip_sharded_jax(
         cos_sin_step, rep_w1, rep_s1, rep_w2, rep_s2, replica_meta,
         spec_home_slot, free_params,
         world_size=world_size, fuse_qkv_epi=fuse_qkv_epi, config=config, interpret=interpret,
+        pre_exp_fp8_act_scale=pre_exp_fp8_act_scale,
+        next_in_fp8_act_scale=next_in_fp8_act_scale,
     )
     rows = st["rows"]
     r_pair = st["r_pair"]
@@ -2961,6 +3087,8 @@ def b1_moe_b2_chip_sharded_jax(
         step_b3_scope3_shapes=st["step_b3_scope3_shapes"],
         step_b3_hoist_w_pre=st["step_b3_hoist_w_pre"],
         step_b3_hoist_w_gate=st["step_b3_hoist_w_gate"],
+        pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
+        next_in_fp8_act_scale=st["next_in_fp8_act_scale"],
     )
 
     res = pl.pallas_call(
@@ -3043,6 +3171,7 @@ def b1_moe_fnorm_chip_sharded_jax(
     config: SparseDecodeConfig | None = None,
     collective_id: int = _W8_CID_BASE + 28,
     interpret: bool | object = False,
+    pre_exp_fp8_act_scale: float | None = None,
 ) -> jax.Array:
     """Fused L61 superkernel: ``attn_{L61} -> MoE_{L61} -> post_ff_norm -> final_norm``."""
     from jax.experimental import pallas as pl
@@ -3058,6 +3187,7 @@ def b1_moe_fnorm_chip_sharded_jax(
         spec_home_slot, free_params,
         world_size=world_size, fuse_qkv_epi=False, config=config, interpret=interpret,
         final_norm_only=True,
+        pre_exp_fp8_act_scale=pre_exp_fp8_act_scale,
     )
     rows = st["rows"]
     hidden = st["hidden"]
@@ -3101,6 +3231,8 @@ def b1_moe_fnorm_chip_sharded_jax(
         step_b3_scope3_shapes=st["step_b3_scope3_shapes"],
         step_b3_hoist_w_pre=st["step_b3_hoist_w_pre"],
         step_b3_hoist_w_gate=st["step_b3_hoist_w_gate"],
+        pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
+        next_in_fp8_act_scale=st["next_in_fp8_act_scale"],
     )
     return pl.pallas_call(
         kernel_fn,
@@ -4231,6 +4363,8 @@ def b1_moe_b2_rpad_chip_sharded_jax(
     allow_large_b: bool | None = None,
     allow_adaptive_1k: bool | None = None,
     short_full_cap: int | None = None,
+    pre_exp_fp8_act_scale: float | None = None,
+    next_in_fp8_act_scale: float | None = None,
 ):
     """Fused Step (c) superkernel: ``[chip_b1 + muse_sparse(3d) + chip_b2 + RPAd]``."""
     from jax.experimental import pallas as pl
@@ -4252,6 +4386,8 @@ def b1_moe_b2_rpad_chip_sharded_jax(
         spec_home_slot, free_params,
         world_size=world_size, fuse_qkv_epi=True, config=config, interpret=interpret,
         has_rpad=True,
+        pre_exp_fp8_act_scale=pre_exp_fp8_act_scale,
+        next_in_fp8_act_scale=next_in_fp8_act_scale,
     )
     rows = st["rows"]
     r_pair = st["r_pair"]
@@ -4495,6 +4631,8 @@ def b1_moe_b2_rpad_chip_sharded_jax(
             step_b3_scope3_shapes=st["step_b3_scope3_shapes"],
             step_b3_hoist_w_pre=st["step_b3_hoist_w_pre"],
             step_b3_hoist_w_gate=st["step_b3_hoist_w_gate"],
+            pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
+            next_in_fp8_act_scale=st["next_in_fp8_act_scale"],
             step_c_moe_is_scope1=st["step_c_moe_is_scope1"],
             step_c_n_moe_outer=st["step_c_n_moe_outer"],
             step_c_n_moe_scope1=st["step_c_n_moe_scope1"],

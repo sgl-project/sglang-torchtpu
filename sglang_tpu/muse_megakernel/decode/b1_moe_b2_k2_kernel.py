@@ -1498,6 +1498,8 @@ def _k2_chip_sharded_3scope_kernel(
     prestart_wo: bool,
     prestart_wo_a: bool,
     b1_core_fn,
+    pre_exp_fp8_act_scale: float | None = None,
+    next_in_fp8_act_scale: float | None = None,
 ) -> None:
     """Pallas TPU kernel body for chip-sharded 3-scope K=2 Step (c) (``B = 256``)."""
     from jax.experimental import pallas as pl
@@ -1940,6 +1942,11 @@ def _k2_chip_sharded_3scope_kernel(
                     during_ag_exp_ici_fn=_during_ag_exp_ici_b3,
                     during_ag_exp_d2d2_fn=None,
                     out_expert_3d_ref=msc_s12["x_3d_buf"],
+                    **(
+                        {"pre_exp_fp8_act_scale": pre_exp_fp8_act_scale}
+                        if pre_exp_fp8_act_scale is not None
+                        else {}
+                    ),
                     **b1_extra,
                 )
                 p_b3 = plan_holder_b3[0]
@@ -2048,6 +2055,11 @@ def _k2_chip_sharded_3scope_kernel(
                     wait_entry_barrier=False,
                     write_output_ref=True,
                     on_experts_done_fn=_on_experts_done_b3,
+                    **(
+                        {"x_3d_fp8_scale": pre_exp_fp8_act_scale}
+                        if pre_exp_fp8_act_scale is not None
+                        else {}
+                    ),
                 )
 
             pl.run_scoped(_run_b3_scope2, *step_b3_scope2_shapes)
@@ -2152,6 +2164,11 @@ def _k2_chip_sharded_3scope_kernel(
                 defer_stream_store_wait=(not skip_s_store),
                 during_in_ici_fn=during_in_ici_fn,
                 during_in_ici_early=during_in_ici_early,
+                **(
+                    {"next_in_fp8_act_scale": next_in_fp8_act_scale}
+                    if next_in_fp8_act_scale is not None
+                    else {}
+                ),
             )
 
         def _finish_rpad_and_prestarts(
@@ -2561,6 +2578,8 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     short_full_cap: int | None = None,
     b1_core_fn=None,
     defer_b2_weights: bool | None = None,
+    pre_exp_fp8_act_scale: float | None = None,
+    next_in_fp8_act_scale: float | None = None,
 ):
     """Fused K=2 chip-sharded Step (c) superkernel (2-scope ``B<=128``, 3-scope ``B=256``)."""
     from jax.experimental import pallas as pl
@@ -2573,11 +2592,13 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     rows, o_in = gated_attn.shape
 
     eff_b1_core = _run_chip_b1_vmem_core if b1_core_fn is None else b1_core_fn
+    b1_sig_params = inspect.signature(eff_b1_core).parameters
     b1_supports_wo = (
         _CHIP_B1_SUPPORTS_PRESTARTED_WO
         if b1_core_fn is None
-        else ("prestarted_wo_dma" in inspect.signature(eff_b1_core).parameters)
+        else ("prestarted_wo_dma" in b1_sig_params)
     )
+    b1_supports_fp8 = "pre_exp_fp8_act_scale" in b1_sig_params
     eff_prestart_wo = b1_supports_wo if prestart_wo is None else (bool(prestart_wo) and b1_supports_wo)
     eff_prestart_wo_a = (
         b1_supports_wo if prestart_wo_a is None else (bool(prestart_wo_a) and b1_supports_wo)
@@ -2672,6 +2693,9 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         config=config,
         interpret=interpret,
         has_rpad=True,
+        pre_exp_fp8_act_scale=pre_exp_fp8_act_scale,
+        next_in_fp8_act_scale=next_in_fp8_act_scale,
+        b1_supports_fp8=b1_supports_fp8,
     )
 
     if rpa_mode_str_a is None:
@@ -3031,6 +3055,8 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             step_b3_hoist_w_gate=st["step_b3_hoist_w_gate"],
             split_b2_rpad_a=split_b2_rpad_a,
             split_b2_rpad_b=split_b2_rpad_b,
+            pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
+            next_in_fp8_act_scale=st["next_in_fp8_act_scale"],
         )
     else:
         kernel_fn = functools.partial(
