@@ -23,16 +23,6 @@ from sglang_tpu.fp8_moe import (
 logger = logging.getLogger(__name__)
 
 
-def _transient_chunk_budget_bytes(device: torch.device) -> int:
-    if device.type == "cpu":
-        return 256 * 1024**2
-    try:
-        free_bytes = current_platform.get_available_memory()[0]
-    except Exception:
-        free_bytes = 1024**3
-    return int(min(2 * 1024**3, max(256 * 1024**2, free_bytes // 4)))
-
-
 def prepare_tpu_online_fp8_moe_weights(
     layer: torch.nn.Module,
     *,
@@ -40,7 +30,9 @@ def prepare_tpu_online_fp8_moe_weights(
 ) -> None:
     """Quantize unquantized MoE weights (``--quantization fp8``) to channelwise FP8 on TPU."""
     device = layer.w13_weight.device
-    target_transient_bytes = _transient_chunk_budget_bytes(device)
+    # The float32 chunk budget of _requantize_tpu_fp8_moe_block_to_channelwise.
+    free_bytes = current_platform.get_available_memory()[0]
+    target_transient_bytes = int(min(2 * 1024**3, max(256 * 1024**2, free_bytes // 4)))
     for w_name in ("w13_weight", "w2_weight"):
         w_param = getattr(layer, w_name)
         num_experts, n, k = w_param.shape
@@ -55,8 +47,8 @@ def prepare_tpu_online_fp8_moe_weights(
             q_weight[c0:c1].copy_(q_chunk)
             del q_chunk
             scales.append(s_chunk)
-            if device.type != "cpu":
-                torch.accelerator.synchronize()
+            # Drain so this chunk's float32 transient frees before the next.
+            torch.accelerator.synchronize()
         copy_or_rebind_param(layer, w_name, q_weight)
         copy_or_rebind_param(layer, f"{w_name}_scale", torch.cat(scales, dim=0))
 
@@ -70,7 +62,11 @@ def prepare_tpu_online_fp8_moe_weights(
 
 
 def finalize_tpu_fp8_moe_after_loading(method: Any, layer: torch.nn.Module) -> None:
-    """Run fused-RS selection and dispatcher quant config setup after online TPU FP8 MoE."""
+    """Run fused-RS selection and dispatcher quant config setup after online TPU FP8 MoE.
+
+    Mirrors the TPU tail of core Fp8MoEMethod.process_weights_after_loading, which
+    this path replaces; keep the two in sync.
+    """
     from sglang.srt.layers.moe import get_moe_runner_backend
 
     moe_runner_backend = get_moe_runner_backend()

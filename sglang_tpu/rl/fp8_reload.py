@@ -2,26 +2,18 @@
 """Online RL weight reload hooks for TPU FP8 linear and MoE quantization methods.
 
 fp8_reload_hooks
-  Why: TPU FP8 linear and MoE post-load preparation transposes weights to K-major
-       layouts ([K, N] and [E, K, N]) and replaces checkpoint scale tensors with
-       runtime channelwise/4D scale buffers. Online RL weight updates call
-       QuantizeMethodBase.restore_weights_before_loading -> load_weights ->
-       process_weights_after_loading; without restoring canonical [N, K] and
-       [E, N, K] shapes first, SGLang weight loaders fail on shape/scale mismatch.
-       In addition, online --quantization fp8 MoE in core falls through to a host
-       per-tensor loop that strips Parameter.weight_loader instead of running on-TPU
-       channelwise quantization.
-  How: BEFORE Fp8LinearMethod.process_weights_after_loading and AROUND
-       Fp8MoEMethod.process_weights_after_loading record the checkpoint weight/scale
-       shapes before any post-load mutation runs; post-processing keeps every
-       Parameter object (scales it drops are parked), so AFTER
-       restore_weights_before_loading gives the same objects, weight loaders
-       included, their checkpoint shapes back for the loaders and direct_compile;
-       AROUND Fp8MoEMethod.process_weights_after_loading routes online
-       (--quantization fp8) channelwise TPU MoE through
-       prepare_tpu_online_fp8_moe_weights + finalize_tpu_fp8_moe_after_loading.
-       Restored weights start as NaN; AROUND DefaultModelLoader.postprocess_weights
-       fails the reload if any restored weight reached post-processing unwritten.
+  Why: An RL weight update runs restore_weights_before_loading -> load_weights ->
+       process_weights_after_loading on a live engine. TPU FP8 post-processing
+       transposes weights to K-major ([K, N], [E, K, N]) and swaps checkpoint scales
+       for runtime ones, so the loaders cannot write a second load. Core's online
+       --quantization fp8 MoE path also runs a host per-tensor loop instead of
+       TPU channelwise quantization.
+  How: Before post-processing, record each weight/scale's checkpoint shape. Since
+       post-processing keeps every Parameter object (dropped scales are parked),
+       restore gives those same objects, loaders included, their checkpoint shapes
+       back. Online channelwise MoE post-processing runs rl.online_fp8_moe. Restored
+       weights start as NaN, and postprocess_weights fails the reload if one stays
+       unwritten.
   Upstream PR or issue: sgl-project/sglang-torchtpu#2431 (TPU online FP8 RL weight reload).
   Remove when: QuantizeMethodBase / Fp8LinearMethod / Fp8MoEMethod expose a
        platform weight-reload seam in shared core.

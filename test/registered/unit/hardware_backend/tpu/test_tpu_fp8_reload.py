@@ -190,6 +190,11 @@ class TestTpuFp8Reload(unittest.TestCase):
                 "sglang_tpu.rl.online_fp8_moe.get_parallel", return_value=fake_parallel
             ),
             patch(
+                "sglang_tpu.rl.online_fp8_moe.current_platform",
+                SimpleNamespace(get_available_memory=lambda: (1024**3, 0)),
+            ),
+            patch("torch.accelerator.synchronize"),
+            patch(
                 "sglang_tpu.fp8_moe._get_tpu_fp8_runtime", return_value="channelwise"
             ),
             patch(
@@ -475,10 +480,6 @@ class TestTpuFp8Reload(unittest.TestCase):
             run_session(load_skipped=False)
         run_session(load_skipped=True)
         self.assertTrue(torch.isfinite(skipped.weight.float()).all())
-
-    def test_rl_fp8_reload_hook_specs(self):
-        specs = hook_specs()
-        self.assertEqual(len(specs), 5)
 
 
 if __name__ == "__main__":

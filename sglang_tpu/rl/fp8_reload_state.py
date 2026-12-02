@@ -22,7 +22,7 @@ _RELOAD_SENTINEL_CHECK_CHUNK_BYTES = 256 * 1024**2
 _pending_reload_sentinel_checks: list[tuple[str, torch.Tensor]] = []
 
 
-def new_reload_weight_buffer(
+def _new_reload_weight_buffer(
     layer: torch.nn.Module,
     name: str,
     shape: tuple[int, ...],
@@ -38,10 +38,7 @@ def new_reload_weight_buffer(
         buf = torch.full(shape, float("nan"), dtype=dtype, device=device)
     else:
         return torch.zeros(shape, dtype=dtype, device=device)
-    layer._tpu_fp8_reload_sentinel_names = [
-        *getattr(layer, "_tpu_fp8_reload_sentinel_names", ()),
-        name,
-    ]
+    layer.__dict__.setdefault("_tpu_fp8_reload_sentinel_names", []).append(name)
     return buf
 
 
@@ -115,7 +112,7 @@ def restore_reload_params(layer: torch.nn.Module) -> None:
             param = parked.pop(name)
             setattr(layer, name, param)
         if name.endswith("weight"):
-            param.data = new_reload_weight_buffer(
+            param.data = _new_reload_weight_buffer(
                 layer, name, shape, dtype, param.device
             )
         else:
