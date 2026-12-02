@@ -1131,3 +1131,143 @@ def test_prefill_disagg_runs_compact_block256_expert_scales():
     assert ("boundary", -256) in calls
     assert not any(isinstance(c, tuple) and c[0] == "replica" for c in calls)
     assert model.model.prefill_kernels == "ok"
+
+
+def test_pack_prefill_snaps_ceiling_target_tokens():
+    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.sampling.sampling_params import SamplingParams
+
+    def _make_req(rid: str, tok_len: int) -> Req:
+        r = Req(
+            rid=rid,
+            origin_input_text="x",
+            origin_input_ids=list(range(tok_len)),
+            sampling_params=SamplingParams(max_new_tokens=4),
+        )
+        r.num_matched_prefix_tokens = 0
+        return r
+
+    sched = object.__new__(Scheduler)
+    sched.chunked_prefill_size = 16384
+    sched.page_size = 512
+    sched.is_mixed_chunk = False
+    sched.require_mlp_sync = False
+    sched.max_running_requests = 256
+    sched.chunked_reqs = []
+    sched._tpu_prefill_delay_steps = 0
+    sched._tpu_prefill_drain_grace_steps = 0
+    sched._tpu_pack_mem_ceiling_bs = None
+
+    running_batch = SimpleNamespace(
+        reqs=[_make_req(f"r{i}", 8) for i in range(254)],
+        is_empty=lambda: False,
+        is_prefill_only=False,
+    )
+
+    with (
+        patch(
+            "sglang.srt.managers.scheduler.current_platform",
+            SimpleNamespace(is_tpu=lambda: True),
+        ),
+        _temp_env(
+            SGLANG_TPU_PACK_PREFILL_TO_BUCKET="1",
+            SGLANG_TPU_PACK_PREFILL_TARGET_TOKENS="16384",
+            SGLANG_TPU_PACK_PREFILL_MAX_DELAY_STEPS="4",
+        ),
+    ):
+        assert sched._tpu_pack_prefill_target_tokens() == 8704
+        # 1 prompt (7400 < 8704) defers; 2 prompts (14800 >= 8704) fire without stalling.
+        sched.waiting_queue = [_make_req("q0", 7400)]
+        assert sched._should_defer_underfilled_prefill(running_batch) is True
+        sched.waiting_queue = [_make_req("q0", 7400), _make_req("q1", 7400)]
+        assert sched._should_defer_underfilled_prefill(running_batch) is False
+
+        # Explicit target below chunk ceiling (e.g., 16384 on 24576, 24576 on 32768) is preserved.
+        sched.chunked_prefill_size = 24576
+        assert sched._tpu_pack_prefill_target_tokens() == 16384
+        with _temp_env(SGLANG_TPU_PACK_PREFILL_TARGET_TOKENS="24576"):
+            sched.chunked_prefill_size = 32768
+            assert sched._tpu_pack_prefill_target_tokens() == 24576
+
+
+def test_pack_prefill_swa_memory_ceiling_slot_wait():
+    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.sampling.sampling_params import SamplingParams
+
+    def _make_req(rid: str, tok_len: int) -> Req:
+        r = Req(
+            rid=rid,
+            origin_input_text="x",
+            origin_input_ids=list(range(tok_len)),
+            sampling_params=SamplingParams(max_new_tokens=4),
+        )
+        r.num_matched_prefix_tokens = 0
+        return r
+
+    sched = object.__new__(Scheduler)
+    sched.chunked_prefill_size = 16384
+    sched.page_size = 512
+    sched.is_mixed_chunk = False
+    sched.require_mlp_sync = False
+    sched.max_running_requests = 256
+    sched.chunked_reqs = []
+    sched._tpu_prefill_delay_steps = 0
+    sched._tpu_prefill_drain_grace_steps = 0
+    sched._tpu_pack_mem_ceiling_bs = 128
+
+    sched.waiting_queue = [_make_req(f"q{i}", 7400) for i in range(128)]
+    run_127 = SimpleNamespace(
+        reqs=[_make_req(f"r{i}", 8) for i in range(127)],
+        is_empty=lambda: False,
+        is_prefill_only=False,
+    )
+    run_126 = SimpleNamespace(
+        reqs=[_make_req(f"r{i}", 8) for i in range(126)],
+        is_empty=lambda: False,
+        is_prefill_only=False,
+    )
+
+    with (
+        patch(
+            "sglang.srt.managers.scheduler.current_platform",
+            SimpleNamespace(is_tpu=lambda: True),
+        ),
+        _temp_env(
+            SGLANG_TPU_PACK_PREFILL_TO_BUCKET="1",
+            SGLANG_TPU_PACK_PREFILL_TARGET_TOKENS="16384",
+            SGLANG_TPU_PACK_PREFILL_MAX_DELAY_STEPS="3",
+        ),
+    ):
+        # 1 slot free below observed SWA ceiling=128: defers up to 3 steps for a 2nd slot.
+        for _ in range(3):
+            assert sched._should_defer_underfilled_prefill(run_127) is True
+        # Timeout flushes cleanly.
+        assert sched._should_defer_underfilled_prefill(run_127) is False
+        # 2nd completion opens 2 slots (126 <= 128 - 2) -> fires immediately.
+        assert sched._should_defer_underfilled_prefill(run_126) is False
+        # Single long prompt >= target_tokens fires immediately even at 127.
+        sched.waiting_queue[0] = _make_req("q_big", 12000)
+        assert sched._should_defer_underfilled_prefill(run_127) is False
+
+        # When max_running_requests itself is 128 (no NO_TOKEN mem_ceiling),
+        # full=128 does not burn delay, 127 waits for 126 on 7400-tok prompts,
+        # and short 1024-tok prompts fire with 0 delay.
+        sched._tpu_pack_mem_ceiling_bs = None
+        sched.max_running_requests = 128
+        sched.waiting_queue = [_make_req(f"q{i}", 7400) for i in range(128)]
+        run_128 = SimpleNamespace(
+            reqs=[_make_req(f"r{i}", 8) for i in range(128)],
+            is_empty=lambda: False,
+            is_prefill_only=False,
+        )
+        for _ in range(5):
+            assert sched._should_defer_underfilled_prefill(run_128) is False
+        for _ in range(3):
+            assert sched._should_defer_underfilled_prefill(run_127) is True
+        assert sched._should_defer_underfilled_prefill(run_127) is False
+        assert sched._should_defer_underfilled_prefill(run_126) is False
+
+        sched.waiting_queue = [_make_req(f"q1k_{i}", 1024) for i in range(128)]
+        assert sched._should_defer_underfilled_prefill(run_127) is False
