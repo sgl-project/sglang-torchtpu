@@ -556,6 +556,13 @@ class TpuEnvs:
     # startup fails instead of falling back to the Python TreeCore.
     # For benchmark recipes that measure Rust.
     SGLANG_TPU_DSV41_RUST_TREE_CORE_REQUIRED = EnvBool(False)
+    # Rust TreeCore: a waiting request's SchedulePolicy.calc_priority match is
+    # reused in the next pass while no tree change since can alter it; the native
+    # core applies only the match's side effects (sglang_tpu/calc_priority_held_match.py).
+    # Exact. Needs an extension with touch_match_path (else inactive, logged).
+    SGLANG_TPU_CALC_PRIORITY_HELD_MATCH = EnvBool(False)
+    # Debug: check every held reuse against a read-only native walk; raise on a mismatch.
+    SGLANG_TPU_CALC_PRIORITY_HELD_MATCH_VERIFY = EnvBool(False)
     # DSV4.1 spec device rows: build the verify SWA ring table on the device
     # instead of on the host plus an upload ([B, context / 64] int32).
     SGLANG_TPU_DSV41_DEVICE_RING_TABLE = EnvBool(False)
