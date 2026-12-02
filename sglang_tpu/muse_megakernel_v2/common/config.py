@@ -205,6 +205,9 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     pair_ag: int = 0
     pair_o_rs: bool = False
     swa_chunk_pages: int = 0
+    # global-layer SAL chunks may take their own page-shaped fp8 ring (kv_ring_fp8); the EP
+    # decode program keeps them on the expert w13 view (the 4 MiB ring overflows its VMEM)
+    allow_kv_ring_fp8: bool = True
     # pages_swa stays in HBM and each step DMAs every request's window of it into SMEM: at
     # 1M context and cc >= 28 the two page tables would crowd the 1 MiB SMEM out
     swa_window_table: bool = False
@@ -305,7 +308,7 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
 
         Needs the global geometry split from SWA; SWA stays on the w13 view (no gain there).
         """
-        return self.kv_sal and self.swa_chunk_pages > 0
+        return self.allow_kv_ring_fp8 and self.kv_sal and self.swa_chunk_pages > 0
 
     @property
     def swa_kv_group(self):
@@ -484,7 +487,8 @@ class PFConfig(MuseGeometry, frozen=True, kw_only=True):
     expert_kinds: tuple = ()
     # SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT: experts / pool / unpool in decode EP's layout
     sp_ep_layout: bool = False
-    # prefill/sptp: prefill/spep's sequence-parallel dense path, prefill/tp's expert-TP MoE
+    # prefill/sptp: prefill/spep's sequence-parallel dense path, prefill/tp's expert-TP MoE;
+    # with sp, prefill/sptp's dense path and prefill/spep's EP MoE
     sptp: bool = False
 
     def validate(self) -> "PFConfig":
@@ -492,10 +496,8 @@ class PFConfig(MuseGeometry, frozen=True, kw_only=True):
             raise ValueError(
                 f"the Muse prefill program runs at TP {PREFILL_TP}, got {self.tp}"
             )
-        if self.sptp and (self.sp or self.fp8_gather):
-            raise ValueError(
-                "prefill/sptp takes prefill/tp's config without sp / fp8_gather"
-            )
+        if self.sptp and self.fp8_gather:
+            raise ValueError("prefill/sptp takes no fp8_gather")
         align = SPTP_ROW_ALIGN if self.sptp else SP_ROW_ALIGN if self.sp else ROW_ALIGN
         if self.rows % align:
             raise ValueError(

@@ -144,6 +144,8 @@ EP_ENV = {
     "SGLANG_TPU_MUSE_MK_PREFILL": "1",
     "SGLANG_TPU_MUSE_MK_PREFILL_SP": "1",
     "SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT": "1",
+    # the fused dense kernels (prefill/sptp) with prefill/spep's EP MoE (+1.5-1.9% at c16 / c22)
+    "SGLANG_TPU_MUSE_MK_EP_PREFILL_FUSED_DENSE": "1",
 }
 EP_DROPPED_ENV = ("SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER", "SGLANG_TPU_MUSE_MK_KPERM")
 EP_VERIFY = 8
