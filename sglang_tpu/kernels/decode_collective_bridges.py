@@ -179,6 +179,7 @@ def _dot_fp8_scaled_to_ref(
     rows: int,
     n_cols: int,
     w8a8_scale_ref=None,
+    act_scale: float = 1.0,
 ) -> None:
     """Zero-spill ``(x_ref @ w_buf) * scale -> dst_ref[:, dst_c0:dst_c0+n_cols]``.
 
@@ -226,6 +227,8 @@ def _dot_fp8_scaled_to_ref(
                 if scale_ref.ndim == 1
                 else scale_ref[0:1, pl.ds(scale_c0 + cn, tn)]
             )
+            if act_scale != 1.0:
+                sc = sc * jnp.float32(act_scale)
             out = acc * sc
             if row_s is not None:
                 out = out * row_s
