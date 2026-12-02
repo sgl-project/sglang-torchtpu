@@ -28,12 +28,12 @@ import numpy as np
 import pytest
 
 from sglang_tpu.kernels.index_selection.streaming_topk import (
+    streaming_topk,
     topk_reconstruction_threshold,
 )
 from sglang_tpu.models.deepseek_v41.kernels.index_candidates.selection import (
     compact_ids,
 )
-from sglang_tpu.kernels.index_selection.streaming_topk import streaming_topk
 
 K = 512
 

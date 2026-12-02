@@ -9,7 +9,6 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.sampler import sampling_from_probs_torch
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.envs import envs as tpu_envs
-
 from sglang_tpu.sampler import TpuSampler, sample_exponential_race
 
 register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
@@ -127,6 +126,8 @@ class TestDrawRowBuckets(unittest.TestCase):
         ):
             self.assertEqual(sample_exponential_race(probs), "compiled")
             self.assertEqual(sample_exponential_race(torch.rand(3, 200)), "eager")
+
+
 class TestTokenSynchronizationContract(unittest.TestCase):
     def test_grammar_broadcast_preserves_input_alias_and_dtype(self):
         from torch_tpu._internal import execution_mode

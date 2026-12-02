@@ -153,7 +153,6 @@ class DSV41RunaiModelStreamerLoader(EPLocalRunaiModelStreamerLoader):
     def _split_kept(
         self, *, kept: frozenset[str], shard_of: Mapping[str, str]
     ) -> tuple[frozenset[str], Iterator[tuple[str, torch.Tensor]]]:
-        from sglang.srt.layers.engram import EngramLayout
         from sglang.srt.runtime_context import get_parallel
 
         tables = frozenset(name for name in kept if is_engram_table(name))

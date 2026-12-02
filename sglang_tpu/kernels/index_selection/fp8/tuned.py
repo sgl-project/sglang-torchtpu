@@ -9,7 +9,6 @@ from dataclasses import astuple, dataclass
 
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.pallas_export import get_tpu_info_or_none
 
 from .cache import PAGE_RECORDS, PAGE_ROWS
 

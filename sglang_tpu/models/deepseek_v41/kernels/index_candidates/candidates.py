@@ -14,7 +14,6 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
-from sglang_tpu.pallas_export import get_tpu_info_or_none
 from sglang_tpu.kernels.index_selection.fp8.cache import (
     PAGE_RECORDS,
     PAGE_ROWS,
@@ -24,6 +23,7 @@ from sglang_tpu.models.deepseek_v41.kernels.index_candidates.tuned import (
     PAGED_MQA_FRAGMENT_GATHER_CONFIG,
     PAGED_MQA_GATHER_CONFIG,
 )
+from sglang_tpu.pallas_export import get_tpu_info_or_none
 
 
 class PreparedCandidates(NamedTuple):

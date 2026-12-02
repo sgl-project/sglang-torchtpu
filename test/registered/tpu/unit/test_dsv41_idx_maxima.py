@@ -25,7 +25,6 @@ import pytest
 
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kernels.index_selection import block_topk, block_topk_maxima
-from sglang_tpu.models.deepseek_v41.kernels.index_candidates import publication
 from sglang_tpu.kernels.index_selection.fp8.cache import (
     PAGE_ROWS,
     PackedFP8Layout,
@@ -36,6 +35,7 @@ from sglang_tpu.kernels.index_selection.fp8.tuned import (
     PACKED_FP8_MQA_CONFIG,
     paged_mqa_key_tile,
 )
+from sglang_tpu.models.deepseek_v41.kernels.index_candidates import publication
 from sglang_tpu.models.deepseek_v41.kernels.index_candidates.selection import (
     select_fp8_indexer_jax,
 )

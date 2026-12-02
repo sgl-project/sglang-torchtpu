@@ -758,7 +758,6 @@ def build_tpu_dsv41_kv_pool(original, kvc, *args, **kwargs):
     for a V4.1 model and reset ratio-2 pair state whenever a request slot is
     (re)allocated, after the core row reset. Other DeepSeek-V4 models fall through to ``original``."""
     import sglang.srt.mem_cache.kv_cache_configurator as kvc_mod
-    from sglang_tpu.hooks.dsv4 import chain_on_alloc_rows
 
     # Keyed on the target's ratios, so a V4.1 draft worker gets this pool too.
     if not uses_dsv41_pool(kvc.model_config.compress_ratios):
