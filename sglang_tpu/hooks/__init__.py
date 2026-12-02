@@ -85,6 +85,7 @@ from sglang_tpu.hooks.mhc import (
     register_mhc_ops,
     wire_hc_ffn_post_pre,
 )
+from sglang_tpu.hooks.moe_fused_ep import hook_specs as moe_fused_ep_hooks
 from sglang_tpu.hooks.moe_topk import (
     biased_grouped_topk,
     biased_topk,
@@ -102,7 +103,7 @@ from sglang_tpu.hooks.pp_buffered_kv_budget import reserve_pp_buffered_handoff
 from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
 from sglang_tpu.hooks.scheduler import initialize_dense_moe_config
-from sglang_tpu.hooks.spec_tp_sync import broadcast_undeferred
+from sglang_tpu.hooks.spec_tp_sync import broadcast_undeferred, sampler_sync_undeferred
 from sglang_tpu.hooks.spec_worker import select_experimental_spec_worker
 from sglang_tpu.hooks.swa_miss_metrics import hook_specs as swa_miss_metrics_hooks
 from sglang_tpu.hooks.twolevel_allreduce import all_reduce as twolevel_all_reduce
@@ -455,6 +456,11 @@ HOOKS: list[tuple] = [
         HookType.AROUND,
     ),
     (
+        "sglang.srt.layers.sampler.Sampler._sync_token_ids_across_tp",
+        sampler_sync_undeferred,
+        HookType.AROUND,
+    ),
+    (
         "sglang.srt.model_loader.loader.get_model_loader",
         _select_tpu_ep_local_runai_loader,
         HookType.AFTER,
@@ -493,6 +499,8 @@ if envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get():
 
 # After dsv4_hooks: the V4.1 pool hooks must be the outer wrapper.
 HOOKS.extend(dsv41_hooks())
+
+HOOKS.extend(moe_fused_ep_hooks())
 
 _registered = False
 
