@@ -58,6 +58,9 @@ def streamed_video_output_path(
 class EncodeWhileDecoding:
     """Feed each run of finished frames to the MP4 encoder while the VAE decodes the rest."""
 
+    # __call__ takes a run of any number of frames: it splits the run itself.
+    takes_multi_frame_chunks = True
+
     def __init__(
         self,
         save_file_path: str,

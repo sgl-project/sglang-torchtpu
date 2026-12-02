@@ -1798,10 +1798,31 @@ class AutoencoderKLWan(ParallelTiledVAE):
         return enc
 
     def decode(self, z: torch.Tensor, on_frames=None) -> torch.Tensor:
-        """``on_frames`` receives every returned frame once, in order, as soon as it is final."""
+        """``on_frames`` receives every returned frame once, in order, as soon as it is final.
+
+        With the feature cache, each decoder call hands over its frames as one
+        ``[B, C, t, H, W]`` run: one frame for latent frame 0, then the temporal
+        upsampling's frames (4 for Wan) for each latent frame of the call. With
+        ``SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES`` above 1 a call covers
+        several latent frames; a consumer that has not declared it takes such
+        runs (``on_frames.takes_multi_frame_chunks``) is refused.
+        """
         if self.use_feature_cache:
-            self.clear_cache()
             iter_ = z.shape[2]
+            chunk_frames = envs.SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES
+            chunks = decode_chunk_bounds(iter_, chunk_frames)
+            if (
+                on_frames is not None
+                and len(chunks) < iter_
+                and not getattr(on_frames, "takes_multi_frame_chunks", False)
+            ):
+                raise ValueError(
+                    f"on_frames {on_frames!r} does not declare that it takes runs of "
+                    "several latent frames (takes_multi_frame_chunks), which "
+                    f"SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES={chunk_frames} "
+                    "hands out"
+                )
+            self.clear_cache()
             x = self.post_quant_conv(z)
             spatial_context = (
                 nullcontext()
@@ -1813,9 +1834,6 @@ class AutoencoderKLWan(ParallelTiledVAE):
                     feat_cache_arg=self._feat_map, feat_idx_arg=self._conv_idx
                 ):
                     out_chunks = []
-                    chunks = decode_chunk_bounds(
-                        iter_, envs.SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES
-                    )
                     for i, (start, end) in enumerate(chunks):
                         feat_idx.set(0)
                         first_chunk.set(i == 0)

@@ -33,6 +33,7 @@ from sglang.multimodal_gen.configs.models.vaes.wanvae import (
     WanVAEArchConfig,
     WanVAEConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.wan import WanT2V480PConfig
 from sglang.multimodal_gen.configs.utils import update_config_from_args
 from sglang.multimodal_gen.runtime.distributed import parallel_state
 from sglang.multimodal_gen.runtime.distributed.utils import RankGenerator
@@ -78,6 +79,10 @@ from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
     first_chunk,
     forward_context,
     split_for_parallel_encode,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import DecodingStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.encode_while_decoding import (
+    EncodeWhileDecoding,
 )
 from sglang.multimodal_gen.runtime.utils.argparse import FlexibleArgumentParser
 
@@ -309,6 +314,35 @@ def _tiny_wan_decoder(is_residual):
     ).eval()
 
 
+_CHUNK_ENV = "SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES"
+
+
+class _FrameRuns(list):
+    """An on_frames consumer that keeps each run it gets."""
+
+    takes_multi_frame_chunks = True
+
+    def __call__(self, frames):
+        self.append(frames)
+
+
+def _tiny_wan_vae_with_stats():
+    """A tiny Wan VAE (4 frames a latent frame) whose latent stats match z_dim."""
+    config = WanVAEConfig(
+        arch_config=WanVAEArchConfig(
+            base_dim=8,
+            z_dim=4,
+            dim_mult=(1, 2, 2, 2),
+            num_res_blocks=1,
+            latents_mean=(0.0,) * 4,
+            latents_std=(0.5,) * 4,
+        ),
+        load_encoder=False,
+    )
+    torch.manual_seed(0)
+    return AutoencoderKLWan(config).eval()
+
+
 class TestWanChunkedDecode(unittest.TestCase):
     def test_chunk_bounds_keep_frame_zero_alone(self):
         self.assertEqual(decode_chunk_bounds(4, 1), [(0, 1), (1, 2), (2, 3), (3, 4)])
@@ -359,6 +393,66 @@ class TestWanChunkedDecode(unittest.TestCase):
         # One temporal and two spatial 2x upsamples: 1 + 5 * 2 frames.
         self.assertEqual(outputs["5"].shape, (1, 3, 11, 16, 16))
         torch.testing.assert_close(outputs["5"], outputs["1"])
+
+    def test_on_frames_gets_each_decoder_call_as_one_run(self):
+        vae = _tiny_wan_vae_with_stats()
+        z = torch.randn(1, 4, 6, 2, 3, generator=torch.Generator().manual_seed(5))
+        for chunk, run_frames in (("1", [1, 4, 4, 4, 4, 4]), ("3", [1, 12, 8])):
+            runs = _FrameRuns()
+            with patch.dict(os.environ, {_CHUNK_ENV: chunk}), torch.no_grad():
+                video = vae.decode(z, on_frames=runs)
+            with self.subTest(chunk=chunk):
+                self.assertEqual([run.shape[2] for run in runs], run_frames)
+                self.assertTrue(torch.equal(torch.cat(runs, dim=2), video))
+
+    def test_on_frames_must_declare_multi_frame_chunks(self):
+        # A consumer that has not declared it takes runs of several latent
+        # frames is refused before the decode, once a call covers several.
+        vae = _tiny_wan_vae_with_stats()
+        z = torch.randn(1, 4, 6, 2, 3, generator=torch.Generator().manual_seed(6))
+        frames = []
+        with (
+            patch.dict(os.environ, {_CHUNK_ENV: "3"}),
+            torch.no_grad(),
+            self.assertRaisesRegex(ValueError, "takes_multi_frame_chunks"),
+        ):
+            vae.decode(z, on_frames=frames.append)
+        self.assertEqual(frames, [])
+        # Calls of one latent frame each, as without the option, still take it.
+        with patch.dict(os.environ, {_CHUNK_ENV: "1"}), torch.no_grad():
+            vae.decode(z, on_frames=frames.append)
+        self.assertEqual([run.shape[2] for run in frames], [1, 4, 4, 4, 4, 4])
+        self.assertTrue(EncodeWhileDecoding.takes_multi_frame_chunks)
+
+    def test_decoding_stage_passes_the_consumer_declaration_on(self):
+        # DecodingStage.decode maps each run to [0, 1] before the consumer; the
+        # VAE checks the consumer's declaration through that step.
+        vae = _tiny_wan_vae_with_stats()
+        server_args = SimpleNamespace(
+            pipeline_config=WanT2V480PConfig(vae_config=vae.config),
+            disable_autocast=False,
+            enable_torch_compile=False,
+        )
+        with patch(
+            "sglang.multimodal_gen.runtime.pipelines_core.stages.base.get_global_server_args",
+            return_value=server_args,
+        ):
+            stage = DecodingStage(vae)
+        latents = torch.randn(1, 4, 6, 2, 3, generator=torch.Generator().manual_seed(7))
+        runs = _FrameRuns()
+        with patch.dict(os.environ, {_CHUNK_ENV: "3"}), torch.no_grad():
+            video = stage.decode(
+                latents, server_args, vae_dtype=torch.float32, on_frames=runs
+            )
+            self.assertEqual([run.shape[2] for run in runs], [1, 12, 8])
+            self.assertTrue(torch.equal(torch.cat(runs, dim=2), video))
+            with self.assertRaisesRegex(ValueError, "takes_multi_frame_chunks"):
+                stage.decode(
+                    latents,
+                    server_args,
+                    vae_dtype=torch.float32,
+                    on_frames=lambda frames: None,
+                )
 
 
 class TestVAESpatialParallelDecode(unittest.TestCase):
