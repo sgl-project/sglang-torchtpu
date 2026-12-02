@@ -20,6 +20,9 @@ from sglang_tpu.hooks.all_gather_via_all_reduce import (
 from sglang_tpu.hooks.attn_residual import register_attn_residual_ops
 from sglang_tpu.hooks.attn_tp import device_supports_input_scattered
 from sglang_tpu.hooks.attn_work_cap import hook_specs as attn_work_cap_hooks
+from sglang_tpu.hooks.compiled_op_fast_call import (
+    hook_specs as compiled_op_fast_call_hooks,
+)
 from sglang_tpu.hooks.config_probe_cache import hook_specs as config_probe_cache_hooks
 from sglang_tpu.hooks.cpu_pinning import bind_rank_cpu_set, pin_scheduler_main_thread
 from sglang_tpu.hooks.dflash_mla import (
@@ -524,6 +527,8 @@ HOOKS.extend(mlp_sync_cache_hooks())
 # DSV4.1 spec forwards: skip the same-value DP-count uploads of prepare_mlp_sync_batch
 # (only with SGLANG_TPU_DSV41_SKIP_DEAD_DP_UPLOADS).
 HOOKS.extend(skip_dead_dp_uploads_hooks())
+# compiled_op serving-call fast path (only with SGLANG_TPU_DSV41_COMPILED_OP_FAST_CALL).
+HOOKS.extend(compiled_op_fast_call_hooks())
 # hybrid_arch.mambaish_config cached per model config (only with SGLANG_TPU_MAMBAISH_CONFIG_CACHE).
 HOOKS.extend(config_probe_cache_hooks())
 # After dsv4_hooks: the V4.1 pool hooks must be the outer wrapper.

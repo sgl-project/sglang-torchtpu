@@ -577,6 +577,8 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
     # Drop model tensors a specialization never reads from its direct_compile
     # inputs (e.g. host-resident tables read only outside the graph).
     direct_compile_prune_unused_inputs = False
+    # direct_compile(bake_constants=...): model tensors held as graph constants.
+    direct_compile_bake_constants = None
 
     model_runner: ModelRunner
     platform = "tpu"
@@ -1023,6 +1025,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             kv_pool=self.get_direct_compile_kv_pool(),
             ignored_argnames=self._ignored_argnames(),
             prune_unused_inputs=self.direct_compile_prune_unused_inputs,
+            bake_constants=self.direct_compile_bake_constants,
         )
 
         @functools.wraps(fn)

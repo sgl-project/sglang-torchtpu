@@ -453,6 +453,20 @@ cache_fn_parts, post_fusion
   Upstream PR or issue: not filed.
   Remove when: the mHC post fusion dispatches through a backend registry that
        sglang_tpu fills from init_backend().
+
+mark_weights_loaded, refuse_direct_load, refuse_weight_reset
+  (registered only with SGLANG_TPU_DSV41_BAKE_SMALL_CONSTANTS=1, see
+  bake_small_constants_hook_specs)
+  Why: baked graphs hold small model tensors' trace-time values, so baking must
+       wait for the real weights, and the writes that skip the
+       _derived_weight_cache_error check must be refused.
+  How: AFTER ModelRunner.load_model marks the model loaded; BEFORE
+       weight_updater._model_load_weights_direct and
+       WeightChecker._reset_tensors raise for a model with baked tensors.
+       Bodies in sglang_tpu.models.deepseek_v41.bake_small_constants.
+  Upstream PR or issue: not filed (DSV4.1 TPU launch-arity work, L2).
+  Remove when: ModelRunner exposes a weights-loaded state and both writers
+       check _unsupported_derived_weight_cache_error.
 """
 
 from __future__ import annotations
@@ -1503,6 +1517,14 @@ def fused_mhc_hook_specs():
     ]
 
 
+def bake_small_constants_hook_specs():
+    """SGLANG_TPU_DSV41_BAKE_SMALL_CONSTANTS: the weights-loaded mark and the
+    refusals of the writes that bypass the online-update check."""
+    from sglang_tpu.models.deepseek_v41 import bake_small_constants
+
+    return bake_small_constants.hook_specs()
+
+
 def engram_hbm_hook_specs():
     """The HBM Engram layers, only with SGLANG_TPU_DSV41_ENGRAM_HBM other than "off"."""
     from sglang.srt.plugins.hook_registry import HookType
@@ -1747,4 +1769,5 @@ def hook_specs():
         *dspark_markov_shard_hook_specs(),
         *fused_mhc_hook_specs(),
         *engram_hbm_hook_specs(),
+        *bake_small_constants_hook_specs(),
     ] + fused_ep_hook_specs()

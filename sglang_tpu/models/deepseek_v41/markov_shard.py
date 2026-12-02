@@ -45,10 +45,13 @@ _W1 = "_tpu_markov_w1_slice"
 _W2 = "_tpu_markov_w2_slice"
 _RANK = "_tpu_markov_rank"
 _FEWER = "_tpu_markov_fewer"
+_DROP = "_tpu_markov_drop_w1_slice"
 _LOGGED: set = set()
 
 
-def make_markov(mesh, world: int, vocab: int, gamma: int, fewer: bool = False):
+def make_markov(
+    mesh, world: int, vocab: int, gamma: int, fewer: bool = False, drop: bool = False
+):
     """The SPMD drafts over ``mesh``: (normed rows [W*bs*gamma, D] bf16, anchor
     ids [W*bs] int32, rank [W] int32, head [V, D], w1 [V, R], w2 [V, R]), all
     sharded on axis 0, -> drafts [W*bs, gamma] int32 sharded on axis 0.
@@ -60,7 +63,14 @@ def make_markov(mesh, world: int, vocab: int, gamma: int, fewer: bool = False):
     identical: the psum adds zeros to the owner's row, so the latent equals the row
     up to the sign of zero entries (-0.0 + 0.0 = +0.0), which no product or sum
     downstream can tell apart. A non-finite w1 would not be (0 * inf is NaN in the
-    one-hot dot); prepare_markov_shard keeps the psum path then."""
+    one-hot dot); prepare_markov_shard keeps the psum path then.
+
+    ``drop`` (with ``fewer``; SGLANG_TPU_DSV41_MARKOV_DROP_UNUSED_W1_SLICE): the
+    w1 slice, which the fewer drafts never read, is not an input (x, prev, rank,
+    head, w2, w1_full). Kept as an operand, lowering discards its uses while the
+    deferred traversal still references it, so every DSpark draft block compile
+    took direct_compile's retain-on-missing-input fallback. Same body, one
+    argument fewer: the drafts are identical."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
@@ -95,8 +105,15 @@ def make_markov(mesh, world: int, vocab: int, gamma: int, fewer: bool = False):
         drafts = []
         for step in range(gamma):
             if w1_full is not None:
-                assert w1_full.shape[0] >= vocab and w1_full.shape[1] == w1.shape[1]
-                assert w1_full.dtype == w1.dtype, (w1_full.dtype, w1.dtype)
+                assert w1_full.shape[0] >= vocab
+                if w1 is not None:
+                    assert w1_full.shape[1] == w1.shape[1]
+                    assert w1_full.dtype == w1.dtype, (w1_full.dtype, w1.dtype)
+                else:
+                    # drop: no slice to check against; w2 has the latent width
+                    # (its dtype may be FP32), and fewer requires a BF16 w1.
+                    assert w1_full.shape[1] == w2.shape[1], (w1_full.shape, w2.shape)
+                    assert w1_full.dtype == jnp.bfloat16, w1_full.dtype
                 # The owner's row, read locally; ids outside the vocabulary get zeros,
                 # as no owner matches them in the psum below.
                 valid = (prev >= 0) & (prev < vocab)
@@ -150,6 +167,22 @@ def make_markov(mesh, world: int, vocab: int, gamma: int, fewer: bool = False):
         P(_AXIS, None),
     )
 
+    if fewer and drop:
+
+        def local_dropped(x, prev, rank, w, w2, w1_full):
+            return local(x, prev, rank, w, None, w2, w1_full)
+
+        def drafts(x, prev, rank, w, w2, w1_full):
+            return jax.shard_map(
+                local_dropped,
+                mesh=mesh,
+                in_specs=specs[:4] + specs[5:] + (P(),),
+                out_specs=P(_AXIS, None),
+                check_vma=False,
+            )(x, prev, rank, w, w2, w1_full)
+
+        return drafts
+
     if fewer:
 
         def drafts(x, prev, rank, w, w1, w2, w1_full):
@@ -193,11 +226,32 @@ def _fewer_collectives(w1: torch.Tensor) -> bool:
     return False
 
 
+def _drop_w1_slice(fewer: bool) -> bool:
+    """Whether the fewer op drops its unread w1 slice operand (decided once at
+    load, logged once)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    flag = tpu_envs.SGLANG_TPU_DSV41_MARKOV_DROP_UNUSED_W1_SLICE.get()
+    used = bool(flag and fewer)
+    why = "flag_off" if not flag else ("fewer_collectives" if fewer else "no_fewer")
+    if ("drop", used, why) not in _LOGGED:
+        _LOGGED.add(("drop", used, why))
+        logger.info("[dsv41] site=markov_drop_w1_slice used=%s why=%s", used, why)
+    return used
+
+
 @functools.cache
 def _build_op(
-    world: int, vocab: int, width: int, rank_dim: int, gamma: int, fewer: bool
+    world: int,
+    vocab: int,
+    width: int,
+    rank_dim: int,
+    gamma: int,
+    fewer: bool,
+    drop: bool,
 ) -> Callable:
-    """The torch op of ``make_markov``; builds the mesh, so call it at load."""
+    """The torch op of ``make_markov``; builds the mesh, so call it at load.
+    Each form has its own op name: ``_fc`` (7 operands), ``_fc6`` (``drop``)."""
     import jax
     from jax.sharding import PartitionSpec as P
     from torch_tpu._internal.pallas import get_pallas_mesh
@@ -205,7 +259,7 @@ def _build_op(
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
     mesh = get_pallas_mesh((_AXIS,), (world,))
-    fn = make_markov(mesh, world, vocab, gamma, fewer)
+    fn = make_markov(mesh, world, vocab, gamma, fewer, drop and fewer)
     specs = (
         P(_AXIS, None),
         P(_AXIS),
@@ -215,6 +269,25 @@ def _build_op(
         P(_AXIS, None),
     )
     name = f"sglang_tpu_pallas::dsv41_dspark_markov_w{world}_v{vocab}_d{width}_r{rank_dim}_g{gamma}"
+    if fewer and drop:
+
+        def _wrapped_dropped(
+            x: jax.Array,
+            prev: jax.Array,
+            rank: jax.Array,
+            w: jax.Array,
+            w2: jax.Array,
+            w1_full: jax.Array,
+        ) -> jax.Array:
+            return fn(x, prev, rank, w, w2, w1_full)
+
+        return cpu_export_jax_op(
+            name + "_fc6",
+            _wrapped_dropped,
+            mesh=mesh,
+            input_partition_specs=specs[:4] + specs[5:] + (P(),),
+            output_partition_specs=(P(_AXIS, None),),
+        )
     if fewer:
 
         def _wrapped_fewer(
@@ -289,8 +362,10 @@ def prepare_markov_shard(model) -> bool:
     )
     fewer = _fewer_collectives(w1.data)
     setattr(head, _FEWER, fewer)
+    drop = _drop_w1_slice(fewer)
+    setattr(head, _DROP, drop)
     lm_width = int(model.config.hidden_size)
-    _build_op(world, vocab, lm_width, int(w1.shape[1]), int(model.gamma), fewer)
+    _build_op(world, vocab, lm_width, int(w1.shape[1]), int(model.gamma), fewer, drop)
     logger.info(
         "DSpark Markov shard: rank %d holds vocab rows [%d, %d) of w1/w2",
         rank,
@@ -333,8 +408,10 @@ def sharded_drafts(
 
     head = model.markov_head
     lm_head = model.lm_head
-    w1 = getattr(head, _W1)
     fewer = bool(getattr(head, _FEWER, False))
+    drop = fewer and bool(getattr(head, _DROP, False))
+    # drop: the fewer op never reads the slice, so it is not even touched here.
+    w1 = head.markov_w1.weight if drop else getattr(head, _W1)
     op = _build_op(
         dist.get_world_size(),
         int(head.vocab_size),
@@ -342,17 +419,22 @@ def sharded_drafts(
         int(w1.shape[1]),
         int(model.gamma),
         fewer,
+        drop,
     )
-    args = (
+    x, prev, rank = (
         normed.to(torch.bfloat16),
         prev.to(torch.int32),
         getattr(head, _RANK),
-        lm_head.weight,
-        w1,
-        getattr(head, _W2),
     )
     # The full w1 is the live table itself: weight updates in place reach it.
-    out = op(*args, head.markov_w1.weight) if fewer else op(*args)
+    if drop:
+        out = op(x, prev, rank, lm_head.weight, getattr(head, _W2), w1)
+    elif fewer:
+        out = op(
+            x, prev, rank, lm_head.weight, w1, getattr(head, _W2), head.markov_w1.weight
+        )
+    else:
+        out = op(x, prev, rank, lm_head.weight, w1, getattr(head, _W2))
     return out.to(torch.int64 if out_dtype is None else out_dtype)
 
 

@@ -65,7 +65,7 @@ from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.fused_eager import fused_eager_ops, submit, submit_pending
-from sglang_tpu.models.deepseek_v41 import engram_host
+from sglang_tpu.models.deepseek_v41 import embed_rows_in_graph, engram_host
 
 logger = logging.getLogger(__name__)
 
@@ -640,6 +640,15 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             else None
         )
         self._embeds_outside_graph = get_parallel().attn_dp_size > 1
+        # SGLANG_TPU_DSV41_EMBED_ROWS: decode / verify-sized graphs (at most
+        # SGLANG_TPU_DSV41_EMBED_ROWS_MAX_TOKENS padded tokens) embed with the
+        # exact row-DMA gather instead (embed_rows_in_graph); extends keep the
+        # eager lookup, where the per-row kernel is slower than XLA's gather.
+        self._embed_rows_max_tokens = 0
+        self._embed_rows_pending = (
+            self._embeds_outside_graph and tpu_envs.SGLANG_TPU_DSV41_EMBED_ROWS.get()
+        )
+        self._install_embed_rows()
         _refuse_relay_pad_off_spec_worker(self.model_runner.spec_algorithm)
         self._launch_prep_cut = tpu_envs.SGLANG_TPU_DSV41_LAUNCH_PREP_CUT.get()
         self._host_pad_prep = tpu_envs.SGLANG_TPU_DSV41_HOST_PAD_PREP.get()
@@ -725,6 +734,14 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         return largest
 
     def _embed_outside_graph(self, forward_batch: ForwardBatch) -> None:
+        self._install_embed_rows()
+        ids = forward_batch.input_ids
+        if (
+            forward_batch.input_embeds is None
+            and isinstance(ids, torch.Tensor)
+            and 0 < ids.shape[0] <= self._embed_rows_max_tokens
+        ):
+            embed_rows_in_graph.log_in_graph(int(ids.shape[0]))
         model = self.model_runner.model
         has_mm_inputs = (
             not self.model_runner.is_draft_worker
@@ -737,22 +754,16 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         if (
             not self._embeds_outside_graph
             or forward_batch.input_embeds is not None
+            or (
+                isinstance(forward_batch.input_ids, torch.Tensor)
+                and 0 < forward_batch.input_ids.shape[0] <= self._embed_rows_max_tokens
+            )
             or has_mm_inputs
             or not isinstance(forward_batch.input_ids, torch.Tensor)
             or forward_batch.input_ids.is_cuda
         ):
             return
-        config = self.model_runner.model_config.hf_config
-        image_token_id = (
-            config.image_token_id
-            if config.model_type == "deepseek_v41" and config.vision_n_layers > 0
-            else None
-        )
-        fallback_id = (
-            image_token_id
-            if image_token_id is not None and 0 <= image_token_id < config.vocab_size
-            else config.engram_pad_token_id
-        )
+        fallback_id, _ = self._embed_clamp()
         ids = forward_batch.input_ids
         with torch.no_grad():
             # The gather stays a program of its own: only the integer clamp fuses.
@@ -1028,6 +1039,42 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         if sampling_info is not None and is_host_padded(sampling_info):
             return torch.device("cpu")
         return super()._dp_idle_extend_device(forward_batch)
+
+    def _install_embed_rows(self) -> None:
+        """SGLANG_TPU_DSV41_EMBED_ROWS, once the embedding module exists (a DSpark
+        draft shares the target's, bound after construction): retried before
+        each forward until installed."""
+        if not self._embed_rows_pending:
+            return
+        model = self.model_runner.model
+        embedding = (
+            model.embed_tokens
+            if isinstance(model, DeepseekV4ForCausalLMDSpark)
+            else model.get_input_embeddings()
+        )
+        if embedding is None:
+            return
+        self._embed_rows_pending = False
+        fallback_id, sentinel_from = self._embed_clamp()
+        if embed_rows_in_graph.install(embedding, fallback_id, sentinel_from):
+            self._embed_rows_max_tokens = (
+                tpu_envs.SGLANG_TPU_DSV41_EMBED_ROWS_MAX_TOKENS.get()
+            )
+
+    def _embed_clamp(self) -> tuple[int, int]:
+        """(fallback id, first sentinel id) of the token-id clamp before embedding."""
+        config = self.model_runner.model_config.hf_config
+        image_token_id = (
+            config.image_token_id
+            if config.model_type == "deepseek_v41" and config.vision_n_layers > 0
+            else None
+        )
+        fallback_id = (
+            image_token_id
+            if image_token_id is not None and 0 <= image_token_id < config.vocab_size
+            else config.engram_pad_token_id
+        )
+        return fallback_id, engram_host._MM_PAD_SHIFT_VALUE
 
     def _embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         model = self.model_runner.model

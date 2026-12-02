@@ -46,6 +46,28 @@ class TpuEnvs:
     # of tpu_torch_compile.execute. Same executable and outputs; skips the per-call
     # pybind dispatch. RNG-updating graphs keep execute.
     SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER = EnvBool(False)
+    # direct_compile: hand KV outputs back by replacing the pool's references
+    # (set_state) for every tensor nothing but the pool holds; others still take
+    # the REBIND_KV / copy_ path. Same pool contents; no per-tensor TPU dispatch.
+    SGLANG_TPU_DIRECT_COMPILE_KV_SWAP = EnvBool(False)
+    # With SGLANG_TPU_DIRECT_COMPILE_KV_SWAP: a leaner per-call handback (one timing
+    # pair per call, weak references without callbacks) and, for pools that support
+    # it, a cached list of state slots instead of rebuilding it in every
+    # get_state/set_state. Same swap decisions and pool contents.
+    SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN = EnvBool(False)
+    # direct_compile launch plan (the DSV4.1 c4 verify binds 1309 inputs): use the
+    # artifact's model-input tuple as the launch's static prefix instead of copying
+    # it into a fresh list each call, and resolve the per-call tensor leaves with
+    # getters prebuilt from their key paths (same type and shape checks). Keyed on
+    # the identity of that tuple, which release/refresh/bind replace. KV state is
+    # re-read from the pool every call. The same tensors reach the executable in
+    # the same order; RNG-updating graphs keep the list path.
+    SGLANG_TPU_DSV41_DIRECT_PREFIX_CACHE = EnvBool(False)
+    # DSV4.1 direct tracer: bake the allow-listed small (< 64 KB) static model
+    # tensors (mHC base/scale, norm weights, attention sinks, per-channel scales,
+    # router bias) into every compiled graph as constants, so launches stop
+    # binding them (bake_small_constants.py). Refuses online weight updates.
+    SGLANG_TPU_DSV41_BAKE_SMALL_CONSTANTS = EnvBool(False)
     # DFlash draft KV appender (direct tracer): drop draft-model tensors the
     # appender's graph never reads from its launch inputs. It lifts the whole
     # draft model but reads only the KV projections; released weight
@@ -55,6 +77,11 @@ class TpuEnvs:
     SGLANG_TPU_MALLOC_TRIM_AFTER_WARMUP_ENABLED = EnvBool(True)
     # Seconds between periodic trims. 0 turns the periodic trim off.
     SGLANG_TPU_MALLOC_TRIM_INTERVAL_SEC = EnvFloat(0.0)
+    # After the scheduler's post-warmup freeze (handle_freeze_gc), serve EnvField
+    # reads of every plugin field and the hot compiled-op core fields from a memo
+    # validated against the os.environ value object on each read; any Python
+    # write to os.environ re-parses (env_freeze.py). Same values; read once.
+    SGLANG_TPU_DSV41_FREEZE_ENV_READS = EnvBool(False)
     # DSV4.1 host Engram: gathers of at least MIN_ROWS table rows (extend-size
     # chunks) run torch.index_select on this many intra-op threads, capped at the
     # rank's CPU affinity set (engram_host.pack_rows). 0 keeps single-threaded NumPy.
@@ -112,6 +139,13 @@ class TpuEnvs:
     # it the f32 summation order (13L Kimi-K3 greedy differs; Kimi-K3.1 is
     # bit-identical), so it is off by default and set by the Kimi-K3.1 recipe.
     SGLANG_TPU_PALLAS_VMEM_RIGHTSIZE = EnvBool(False)
+    # Pallas lowering: a dynamic-bound fori_loop with unroll=1 lowers without
+    # its zero-trip remainder scf.for, a second copy of the loop body that JAX
+    # 0.11 emits next to a main loop that already covers every trip
+    # (env_override.apply_pallas_fori_no_remainder). Same results bit for bit;
+    # smaller kernels (MoE push decode -1.1 % per call on anvil). Kernels
+    # recompile once since their Mosaic bodies change.
+    SGLANG_TPU_PALLAS_FORI_NO_REMAINDER = EnvBool(False)
     # MoE: one fused kernel for single-token packed-MXFP4 decode
     # (moe/pallas/single_token_moe.py); False keeps the gmm_v2 path.
     SGLANG_TPU_ENABLE_SINGLE_TOKEN_MOE_KERNEL = EnvBool(True)
@@ -704,6 +738,16 @@ class TpuEnvs:
     # them unspecified in the KV owner. Request rows run the
     # same tiles, so outputs are bitwise unchanged. Read at trace time.
     SGLANG_TPU_DSV41_CSA2_PADDING_DMA = EnvBool(False)
+    # DeepSeek-V4.1 under attention DP: gather token embeddings inside the compiled
+    # target and draft forwards with an exact row-DMA kernel instead of an eager
+    # embedding program before each forward. Bitwise. Read at policy init.
+    SGLANG_TPU_DSV41_EMBED_ROWS = EnvBool(False)
+    # Validation: at install, compare the row-gather kernel with an eager gather on
+    # the real table on every rank and log mismatching rows.
+    SGLANG_TPU_DSV41_EMBED_ROWS_CHECK = EnvBool(False)
+    # EMBED_ROWS applies to graphs of at most this many (padded) tokens: decode /
+    # verify buckets; larger extends keep the eager lookup.
+    SGLANG_TPU_DSV41_EMBED_ROWS_MAX_TOKENS = EnvInt(384)
     # DSV4.1 CSA2 attention ops: take the inverse-RoPE rotation built once per
     # forward and RoPE table instead of gathering the table rows in every op.
     # Same values.
@@ -869,6 +913,10 @@ class TpuEnvs:
     # row comes from the replicated w1 the head already holds (a local gather replaces the
     # one-owner psum), and the step's (max, argmax) exchange is one all-to-all, not two.
     SGLANG_TPU_DSV41_DSPARK_MARKOV_FEWER_COLLECTIVES = EnvBool(False)
+    # With FEWER_COLLECTIVES, do not pass the Markov op the w1 slice it never reads
+    # (markov_shard._drop_w1_slice): the slice operand made every DSpark draft block
+    # compile take direct_compile's retain-on-missing-input fallback.
+    SGLANG_TPU_DSV41_MARKOV_DROP_UNUSED_W1_SLICE = EnvBool(False)
     # Cut the eager input-logprob chunks of a forward holding one request at every
     # multiple of this many rows from the request's first row (hooks/logprob_grid.py),
     # so a prefill chunk larger than the grid hands the epilogue the same row sets as
@@ -1371,6 +1419,11 @@ class TpuEnvs:
     # rows as Python ints instead of torch tensors (hooks/mlp_sync_pyints.py). The
     # gathered values and the exchanges are the same; only the host glue changes.
     SGLANG_TPU_DSV41_MLP_SYNC_PYINTS = EnvBool(False)
+    # compiled_op serving calls: a learned fingerprint of the raw arguments skips
+    # the bind / canonicalise / specialization-key / cache lookup and calls the
+    # same artifact with the same arguments (hooks/compiled_op_fast_call.py).
+    # Same artifacts, keys, launches and compile counts; read once at plugin load.
+    SGLANG_TPU_DSV41_COMPILED_OP_FAST_CALL = EnvBool(False)
     # TpuSpecWorker decode prep (HostPaddedDraftInput.prepare_for_decode): the
     # length sums and the KV-window assert from Python ints, and the verify
     # candidate window from one req_to_token row slice per request instead of an

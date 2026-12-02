@@ -1886,6 +1886,10 @@ class TpuSRTPlatform(SRTPlatform):
         )
         if dsv41_backend is not None:
             dsv41_backend.freeze_compiled_rows()
+        # Executables holding baked model tensors serve their trace-time values.
+        baked = sys.modules.get("sglang_tpu.compilation.baked_constants")
+        if baked is not None:
+            baked.check_frozen()
         if get_exec().graph.enable_torch_compile:
             arm_recompilation_checker(reset_counters=False, overwrite_baseline=False)
         # Dispatch modes are thread-local; this runs on the scheduler thread.
