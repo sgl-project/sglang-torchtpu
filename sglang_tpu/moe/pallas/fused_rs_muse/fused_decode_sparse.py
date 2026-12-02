@@ -581,7 +581,7 @@ def default_sparse_decode_config(
             fast_b64_epi_pro=(fast_b64 >= 1),
             **route_kw,
         )
-    use_v_tm128 = w4a8_eligible and use_verify_tm128 and batch_size >= 256
+    use_v_tm128 = (w4a8_eligible or ep == 8) and use_verify_tm128 and batch_size >= 256
     lhs_fp8_mode_eff = _read_lhs_fp8_mode()
     b128_w4a8 = w4a8_eligible and (batch_size == 128)
     if b128_w4a8 and eff_strip != "adaptive":

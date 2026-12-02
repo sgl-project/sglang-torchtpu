@@ -7481,6 +7481,24 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
             self.assertIs(c128.nc1024_small_m, True)
             self.assertIs(c256.nc1024_small_m, True)
             self.assertEqual(c256.lhs_fp8_mode, "")
+            # dec-moe-w47b: TM128 guard applies to EP=16 BF16 only; EP=8 B>=256 preserves TM128.
+            c128_ep8 = v1_mod.default_sparse_decode_config(128, 8, 512)
+            c256_ep8 = v1_mod.default_sparse_decode_config(256, 8, 512)
+            self.assertEqual(c128_ep8.tile_m, 64)
+            self.assertEqual(c256_ep8.tile_m, 128)
+            self.assertEqual(c256_ep8.m_buckets, (16, 32, 64, 128))
+            self.assertTrue(c256_ep8.strip_unroll_2x)
+            self.assertIs(c256_ep8.nc1024_small_m, True)
+            self.assertEqual(c256_ep8.lhs_fp8_mode, "")
+
+        with mock.patch.dict(
+            os.environ,
+            {**base_bf16, "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "0"},
+            clear=True,
+        ):
+            c256_ep8_tm0 = v1_mod.default_sparse_decode_config(256, 8, 512)
+            self.assertEqual(c256_ep8_tm0.tile_m, 64)
+            self.assertEqual(c256_ep8_tm0.m_buckets, (16, 32, 64))
 
         with mock.patch.dict(
             os.environ,
