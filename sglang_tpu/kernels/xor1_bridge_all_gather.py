@@ -1224,7 +1224,7 @@ def pallas_ulysses_xor_a2a_gate_wo(
             "gate_2d=(c_k, tp_deg*q_local), wo_fp8=(tp_deg*q_local, n_dim); got "
             f"q_3d={q_3d.shape}, gate_2d={gate_2d.shape}, wo_fp8={wo_fp8.shape}"
         )
-    max_ck = 3072 if tp_deg == 8 else 2048
+    max_ck = 3072
     if c_k <= 1024:
         m_passes = 1
         if c_k < 128 or c_k % 128 != 0:
@@ -1235,7 +1235,7 @@ def pallas_ulysses_xor_a2a_gate_wo(
             raise ValueError(f"Expected 128 <= c_k <= {max_ck} aligned, got {c_k}")
     else:
         m_passes = 3
-        if tp_deg != 8 or c_k > 3072 or c_k % 384 != 0:
+        if c_k > 3072 or c_k % 384 != 0:
             raise ValueError(f"Expected 128 <= c_k <= {max_ck} aligned, got {c_k}")
     m_chunk = c_k // m_passes
     if g_ck != c_k or tuple(map(int, wo_scale_2d.shape)) != (1, n_dim):
@@ -1455,7 +1455,7 @@ def pallas_ulysses_xor_a2a_gate_wo(
                 ).wait()
             return None
 
-        if tp_deg == 8 and m_passes >= 2:
+        if (tp_deg == 8 and m_passes >= 2) or m_passes > 2:
             lax.fori_loop(0, m_passes, _pass_body, None)
         else:
             for m_p in range(m_passes):

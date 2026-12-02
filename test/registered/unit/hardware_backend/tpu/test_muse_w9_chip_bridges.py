@@ -6864,14 +6864,14 @@ def test_w45_pallas_ulysses_xor_a2a_gate_wo_0ulp_race_and_aot():
                 jnp.zeros((2048, 8192), jnp.float8_e4m3fn),
                 jnp.ones((1, 8192), jnp.float32),
             )
-        with pytest.raises(ValueError, match="Expected 128 <= c_k <= 2048"):
+        with pytest.raises(ValueError, match="Expected 128 <= c_k <= 3072"):
             pallas_ulysses_xor_a2a_gate_wo(
                 jnp.zeros((16, 64, 512), jnp.float8_e4m3fn),
                 jnp.zeros((64, 8192), jnp.bfloat16),
                 jnp.zeros((8192, 8192), jnp.float8_e4m3fn),
                 jnp.ones((1, 8192), jnp.float32),
             )
-        with pytest.raises(ValueError, match="Expected 128 <= c_k <= 2048"):
+        with pytest.raises(ValueError, match="Expected 128 <= c_k <= 3072"):
             pallas_ulysses_xor_a2a_gate_wo(
                 jnp.zeros((16, 1664, 512), jnp.float8_e4m3fn),
                 jnp.zeros((1664, 8192), jnp.bfloat16),
@@ -6881,6 +6881,13 @@ def test_w45_pallas_ulysses_xor_a2a_gate_wo_0ulp_race_and_aot():
         with pytest.raises(ValueError, match="Expected 128 <= c_k <= 3072"):
             pallas_ulysses_xor_a2a_gate_wo(
                 jnp.zeros((8, 3584, 1024), jnp.float8_e4m3fn),
+                jnp.zeros((3584, 8192), jnp.bfloat16),
+                jnp.zeros((8192, 8192), jnp.float8_e4m3fn),
+                jnp.ones((1, 8192), jnp.float32),
+            )
+        with pytest.raises(ValueError, match="Expected 128 <= c_k <= 3072"):
+            pallas_ulysses_xor_a2a_gate_wo(
+                jnp.zeros((16, 3584, 512), jnp.float8_e4m3fn),
                 jnp.zeros((3584, 8192), jnp.bfloat16),
                 jnp.zeros((8192, 8192), jnp.float8_e4m3fn),
                 jnp.ones((1, 8192), jnp.float32),
@@ -6908,6 +6915,7 @@ def test_w45_pallas_ulysses_xor_a2a_gate_wo_0ulp_race_and_aot():
     for tp_i, ck_int, q_loc_i, n_dim_i in (
         (16, 128, 128, 1024),
         (16, 1536, 128, 512),
+        (16, 2688, 128, 512),
         (8, 128, 1024, 512),
         (8, 1536, 128, 512),
         (8, 2688, 128, 512),
@@ -7064,6 +7072,36 @@ def test_w45_pallas_ulysses_xor_a2a_gate_wo_0ulp_race_and_aot():
                 mlir_n512 = fn_aot.exported(*jn512).mlir_module()
             assert "pallas_ulysses_xor_a2a_gate_wo_ck" not in mlir_n512
             assert "stablehlo.all_to_all" in mlir_n512
+
+    # Verify TP=16 c_k=3072 (48K, 3-pass sliding-window A2A + fori_loop) compiles under 2.2 MB IMEM on 2x2x2.
+    topo16_48k = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+    mesh16_48k = Mesh(np.array(topo16_48k.devices).reshape(16), ("model",))
+    sh_tok16 = NamedSharding(mesh16_48k, P("model", None))
+    sh_3d16 = NamedSharding(mesh16_48k, P("model", None, None))
+    sh_rep16 = NamedSharding(mesh16_48k, P())
+    comp_16_3072 = (
+        jax.jit(
+            jax.shard_map(
+                lambda q, g, w, s: pallas_ulysses_xor_a2a_gate_wo(q, g, w, s, tp_axis="model"),
+                mesh=mesh16_48k,
+                in_specs=(P("model", None, None), P("model", None), P("model", None), P("model", None)),
+                out_specs=P("model", None),
+                check_vma=False,
+            )
+        )
+        .trace(
+            jax.ShapeDtypeStruct((16 * 16, 3072, 512), jnp.float8_e4m3fn, sharding=sh_3d16),
+            jax.ShapeDtypeStruct((16 * 3072, 8192), jnp.bfloat16, sharding=sh_tok16),
+            jax.ShapeDtypeStruct((16 * 8192, 8192), jnp.float8_e4m3fn, sharding=sh_tok16),
+            jax.ShapeDtypeStruct((16, 8192), jnp.float32, sharding=sh_rep16),
+        )
+        .lower(lowering_platforms=("tpu",))
+        .compile()
+    )
+    hlo_16_3072 = comp_16_3072.as_text()
+    assert "all-to-all" not in hlo_16_3072
+    imem_16_3072 = int(getattr(comp_16_3072.memory_analysis(), "generated_code_size_in_bytes", -1))
+    assert 0 < imem_16_3072 < 2_200_000, f"tp=16 ck=3072 imem={imem_16_3072} >= 2_200_000"
 
 
 def test_w48_lever1_packed_fp8_and_lever2_next_in_fp8_parity_and_aot():
