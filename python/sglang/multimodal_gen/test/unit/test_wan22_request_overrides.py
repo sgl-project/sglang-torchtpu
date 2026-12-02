@@ -115,9 +115,10 @@ class TestWan22RequestOverrides(CustomTestCase):
             Wan2_2_T2V_A14B_SamplingParam(**kwargs)
 
     def test_denoising_switches_experts_at_the_request_boundary(self):
+        # _handle_boundary_ratio reads only the server's boundary, the
+        # request's and the scheduler: no transformer or attention backend.
+        stage = DenoisingStage.__new__(DenoisingStage)
         scheduler = FlowUniPCMultistepScheduler(shift=_SERVER_SHIFT)
-        with patch.object(base, "get_global_server_args", return_value=_ARGS):
-            stage = DenoisingStage(transformer=None, scheduler=scheduler)
         for boundary_ratio, timestep in ((0.9, 900.0), (None, 875.0)):
             with self.subTest(boundary_ratio=boundary_ratio):
                 batch = _request(boundary_ratio=boundary_ratio)
