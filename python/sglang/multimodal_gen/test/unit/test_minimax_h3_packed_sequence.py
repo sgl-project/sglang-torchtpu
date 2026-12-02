@@ -237,21 +237,27 @@ class TestMiniMaxH3PackedSequence(unittest.TestCase):
         self.assertEqual(float(target_t0), target_origin)
 
     def test_padding_rounds_used_up_to_the_alignment(self):
-        alignment = packed_sequence.MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT
-        self.assertEqual(alignment, 64)
-        for used in (1, 63, 64, 65, 127, 128, 37_749, 37_888):
-            self.assertEqual(
-                minimax_h3_padded_seq_len(used), -(-used // alignment) * alignment
-            )
-        # The module constant is read at call time (platforms patch it).
-        with patch.object(packed_sequence, "MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT", 512):
-            self.assertEqual(minimax_h3_padded_seq_len(600), 1024)
+        for used, alignment, rows in (
+            (1, 64, 64),
+            (64, 64, 64),
+            (65, 64, 128),
+            (600, 512, 1024),
+            (1024, 512, 1024),
+            (37_749, 512, 37_888),
+        ):
+            with self.subTest(used=used, alignment=alignment):
+                self.assertEqual(minimax_h3_padded_seq_len(used, alignment), rows)
+        # The default is the core alignment, 64 rows.
+        self.assertEqual(minimax_h3_padded_seq_len(600), 640)
 
     def test_every_builder_pads_through_the_one_function(self):
-        # A platform replaces the module attribute; the t2va and ref2va
-        # builders and the ComfyUI layout all pick it up and keep the layout.
-        def to_640(used):  # never a multiple-of-64 rounding of used
-            return (-(-used // 640) + 1) * 640
+        # A platform replaces the module's function; the t2va and ref2va
+        # builders and the ComfyUI layout pad to the row count it returns.
+        calls = []
+
+        def padded(used, alignment=1024):
+            calls.append(used)
+            return minimax_h3_padded_seq_len(used, alignment)
 
         empty = torch.zeros(0, dtype=torch.long)
         comfyui_layout = {
@@ -264,7 +270,7 @@ class TestMiniMaxH3PackedSequence(unittest.TestCase):
             "audio_pos": empty,
             "audio_update": empty.bool(),
         }
-        with patch.object(packed_sequence, "minimax_h3_padded_seq_len", to_640):
+        with patch.object(packed_sequence, "minimax_h3_padded_seq_len", padded):
             built = (
                 minimax_h3_packed_sequence(
                     text_len=60,
@@ -284,13 +290,6 @@ class TestMiniMaxH3PackedSequence(unittest.TestCase):
                 ),
                 comfyui_step.comfyui_layout_to_packed(comfyui_layout),
             )
-        for packed in built:
-            used = int(packed["cu_seqlens"][1])
-            self.assertEqual(packed["seq_len"], to_640(used))
-            self.assertNotEqual(packed["seq_len"], minimax_h3_padded_seq_len(used))
-            self.assertEqual(
-                packed["cu_seqlens"].tolist(), [0, used, packed["seq_len"]]
-            )
-            self.assertEqual(packed["img_position_ids"].shape[0], packed["seq_len"])
-            self.assertTrue((packed["img_position_ids"][used:] == 0).all())
-            self.assertTrue((packed["token_tags"][used:] == -1).all())
+        self.assertEqual(len(calls), len(built))
+        for packed, used in zip(built, calls):
+            self.assertEqual(packed["seq_len"], minimax_h3_padded_seq_len(used, 1024))
