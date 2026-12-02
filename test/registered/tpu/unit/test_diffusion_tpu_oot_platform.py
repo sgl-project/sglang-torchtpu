@@ -301,7 +301,10 @@ class TestWorkerRuntimePatches(CustomTestCase):
             hunyuan_video,
             hunyuan_video_vae,
             minimax_h3,
+            noise,
+            qwen_image21,
             rope,
+            wan_animate_2,
             worker,
         )
 
@@ -309,6 +312,9 @@ class TestWorkerRuntimePatches(CustomTestCase):
             patch.object(patches, "_register_aten_fallbacks") as aten_fallbacks,
             patch.object(rope, "install") as rope_install,
             patch.object(minimax_h3, "install") as minimax_h3_install,
+            patch.object(noise, "install") as noise_install,
+            patch.object(qwen_image21, "install") as qwen_image21_install,
+            patch.object(wan_animate_2, "install") as wan_animate_2_install,
             patch.object(hunyuan_video, "install") as hunyuan_video_install,
             patch.object(hunyuan_video_vae, "install") as hunyuan_video_vae_install,
         ):
@@ -316,6 +322,9 @@ class TestWorkerRuntimePatches(CustomTestCase):
         aten_fallbacks.assert_called_once_with()
         rope_install.assert_called_once_with()
         minimax_h3_install.assert_called_once_with()
+        noise_install.assert_called_once_with()
+        qwen_image21_install.assert_called_once_with()
+        wan_animate_2_install.assert_called_once_with()
         hunyuan_video_install.assert_called_once_with()
         hunyuan_video_vae_install.assert_called_once_with()
 
