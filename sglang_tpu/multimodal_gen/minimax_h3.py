@@ -26,7 +26,8 @@ Runtime patch, tracked debt:
   prompt-length shape. Each row's projection and placement are unchanged.
   ``SGLANG_TPU_OPT_H3_SHARD_EMBEDDING`` keeps the stock per-shard ``_embed``
   for deployments that compile their prompt lengths at startup.
-- Upstream PR or issue: none.
+- Upstream PR or issue: https://github.com/sgl-project/sglang/pull/54700
+  (``minimax_h3_padded_seq_len``, the padding function the install wraps).
 - Remove when: the H3 packed builder takes a platform-provided alignment, the
   refiner pads to a bucket, the embedding takes shard-independent shapes, and
   the attention break point is skipped where BCG cannot run.
