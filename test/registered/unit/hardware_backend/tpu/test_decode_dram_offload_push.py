@@ -120,6 +120,39 @@ class TestPrefillPusher(PrefillPusherFixture, CustomTestCase):
         finally:
             coldest.write_through_pending_id = None
 
+    def test_a_route_without_its_window_costs_no_page_list_or_token_copy(self):
+        """Once the SWA host pool is full, cold leaves keep their full pages
+        but lose their window and stay candidates every step: the window is
+        checked first, so only the returned leaf's pages and path are built."""
+        coldest = min(self.pusher._routes, key=lambda n: n.last_access_time)
+        real_window = radix_host_ops.window_host_pages
+
+        def window(cache, pool, node, *, tokens, window_tokens):
+            if node is coldest:
+                return None
+            return real_window(
+                cache, pool, node, tokens=tokens, window_tokens=window_tokens
+            )
+
+        with (
+            patch.object(
+                prefill_dram_victim_pusher, "window_host_pages", side_effect=window
+            ),
+            patch.object(
+                prefill_dram_victim_pusher,
+                "host_pages",
+                wraps=radix_host_ops.host_pages,
+            ) as paged,
+            patch.object(
+                prefill_dram_victim_pusher,
+                "path_tokens",
+                wraps=radix_host_ops.path_tokens,
+            ) as copied,
+        ):
+            result = self.pusher._pick_coldest_host_leaf()
+        self.assertIsNot(result[1], coldest)
+        self.assertEqual((paged.call_count, copied.call_count), (1, 1))
+
     def test_stored_victim_path_evicts_in_the_same_order_on_every_rank(self):
         """A stored victim's path must take unique access stamps, each older
         than every live node. Stamping the whole path with one value tied the

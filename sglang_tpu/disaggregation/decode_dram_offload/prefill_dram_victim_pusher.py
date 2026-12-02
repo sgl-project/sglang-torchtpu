@@ -339,18 +339,20 @@ class PrefillDramVictimPusher:
         # what a minimum over every whole candidate would.
         candidates.sort(key=lambda x: x[:2])
         for _, _, peer, node in candidates:
-            pages = host_pages(self._cache, self._host_pool, node)
-            if pages is None:
-                continue
-            path = path_tokens(self._cache, node)
+            # Cheapest check first: once the SWA host pool is full, many cold
+            # leaves keep their full pages but lose their window, and stay
+            # candidates every step. Only the returned leaf's path is copied.
             swa_pages = window_host_pages(
                 self._cache,
                 self._swa_host_pool,
                 node,
-                tokens=len(path),
+                tokens=path_token_count(self._cache, node),
                 window_tokens=self._window_tokens,
             )
             if swa_pages is None:
                 continue
-            return peer, node, path, pages, swa_pages
+            pages = host_pages(self._cache, self._host_pool, node)
+            if pages is None:
+                continue
+            return peer, node, path_tokens(self._cache, node), pages, swa_pages
         return None
