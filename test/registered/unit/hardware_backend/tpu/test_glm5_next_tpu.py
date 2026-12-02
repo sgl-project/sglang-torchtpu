@@ -53,6 +53,35 @@ class TestGlm5NextTpu(unittest.TestCase):
         self.assertEqual(config.qk_rope_head_dim, 64)
         self.assertEqual(config.qk_head_dim, 256)
 
+    def test_pipeline_stage_hands_on_every_mhc_stream(self):
+        from sglang_tpu.pp_wave import pp_transfer_hidden_size
+
+        mhc = SimpleNamespace(hidden_size=4096, hc_hidden_size=4 * 4096)
+        self.assertEqual(pp_transfer_hidden_size(mhc), 4 * 4096)
+        # ModelConfig leaves hc_hidden_size None for a model that runs no mHC.
+        plain = SimpleNamespace(hidden_size=4096, hc_hidden_size=None)
+        self.assertEqual(pp_transfer_hidden_size(plain), 4096)
+        self.assertEqual(pp_transfer_hidden_size(SimpleNamespace(hidden_size=64)), 64)
+
+    def test_server_pp8_recipe_validates_under_launch_server(self):
+        import sys
+
+        repo_root = str(Path(__file__).resolve().parents[5])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+
+        from benchmark.tpu.launch_server import load_recipe, plan_launch
+
+        plan = plan_launch(
+            load_recipe("recipe/configs/glm_5_3_flash/server_pp8.py"), inherited={}
+        )
+        args = plan.config.server_args
+        self.assertEqual((args["tp_size"], args["pp_size"], args["ep_size"]), (1, 8, 1))
+        self.assertFalse(args["enable_attn_tp_input_scattered"])
+        self.assertNotIn("enable_hierarchical_cache", args)
+        partition = [int(n) for n in plan.env["SGLANG_PP_LAYER_PARTITION"].split(",")]
+        self.assertEqual((len(partition), sum(partition)), (8, 45))
+
     def test_mhc_envs_off_select_the_traceable_torch_path(self):
         with ExitStack() as stack:
             for env in _MHC_ENVS:

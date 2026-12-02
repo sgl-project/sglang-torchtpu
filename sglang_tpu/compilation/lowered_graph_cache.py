@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import functools
 import hashlib
 import importlib
 import importlib.metadata
@@ -27,6 +28,7 @@ import json
 import os
 import threading
 import time
+import types
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -62,7 +64,7 @@ SAVE_FLAG = "unsafe_save_torch_compile_bundle"
 LOAD_FLAG = "unsafe_load_torch_compile_bundle"
 
 # Bump on any change to the key composition or the on-disk format.
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4
 
 _LOG = "[lowered-graph-cache]"
 
@@ -220,6 +222,10 @@ class Mode(enum.Enum):
 
 class UnsupportedTreedef(ValueError):
     """The output pytree cannot be stored without pickle."""
+
+
+class UnsupportedCallback(ValueError):
+    """A callback factory cannot be stored without pickle."""
 
 
 # --- Keys -------------------------------------------------------------------
@@ -533,6 +539,86 @@ def decode_treedef(encoded: Mapping[str, Any]) -> Any:
     )
 
 
+# --- Callback factory codec --------------------------------------------------
+#
+# A stored graph's callback factories are references, never pickles: a
+# ``functools.partial`` of a module-level function in a keyed module (the same
+# modules that may supply output pytree node types), whose arguments are
+# scalars, enums of keyed modules, tuples and lists. Anything else is not
+# stored, so its graph is traced at every boot as before.
+
+
+def _resolve_function(name: str) -> types.FunctionType:
+    module_name, _, qualname = name.partition(":")
+    if not module_name.startswith(_treedef_modules()):
+        raise UnsupportedCallback(f"function {name} is outside the keyed modules")
+    value: Any = importlib.import_module(module_name)
+    for part in qualname.split("."):
+        value = getattr(value, part)
+    if not isinstance(value, types.FunctionType):
+        raise UnsupportedCallback(f"{name} is not a function")
+    return value
+
+
+def decode_callback_factory(encoded: Mapping[str, Any]) -> functools.partial:
+    return functools.partial(
+        _resolve_function(encoded["function"]),
+        *(_decode_aux(item) for item in encoded["args"]),
+        **{name: _decode_aux(item) for name, item in encoded["kwargs"].items()},
+    )
+
+
+def _same_value(decoded: Any, original: Any) -> bool:
+    """Equal and of the same type at every level: ``==`` alone would accept an
+    IntEnum decoded as int or a NamedTuple decoded as tuple."""
+    if type(decoded) is not type(original):
+        return False
+    if isinstance(original, (tuple, list)):
+        return len(decoded) == len(original) and all(
+            _same_value(d, o) for d, o in zip(decoded, original)
+        )
+    return decoded == original
+
+
+def encode_callback_factory(factory: Any) -> dict[str, Any]:
+    """Encode an ``insert_callback`` factory as a JSON reference, or raise
+    ``UnsupportedCallback``; the encoding must round-trip to an equal partial
+    whose arguments keep their exact types (a tuple stays a tuple; an IntEnum,
+    StrEnum or NamedTuple argument, which would decode as int, str or tuple, is
+    refused)."""
+    if type(factory) is not functools.partial or factory.__dict__:
+        raise UnsupportedCallback(f"{factory!r} is not a plain functools.partial")
+    function = factory.func
+    if not isinstance(function, types.FunctionType):
+        raise UnsupportedCallback(f"{function!r} is not a function")
+    name = f"{function.__module__}:{function.__qualname__}"
+    try:
+        if _resolve_function(name) is not function:
+            raise UnsupportedCallback(f"{name} does not import as itself")
+        encoded = {
+            "function": name,
+            "args": [_encode_aux(item) for item in factory.args],
+            "kwargs": {
+                key: _encode_aux(item) for key, item in sorted(factory.keywords.items())
+            },
+        }
+        decoded = decode_callback_factory(json.loads(json.dumps(encoded)))
+    except UnsupportedCallback:
+        raise
+    except (UnsupportedTreedef, ImportError, AttributeError) as error:
+        raise UnsupportedCallback(f"{name}: {error}") from error
+    if not (
+        _same_value(decoded.args, factory.args)
+        and decoded.keywords.keys() == factory.keywords.keys()
+        and all(
+            _same_value(decoded.keywords[key], value)
+            for key, value in factory.keywords.items()
+        )
+    ):
+        raise UnsupportedCallback(f"{factory!r} does not round-trip")
+    return encoded
+
+
 # --- Store ------------------------------------------------------------------
 
 
@@ -695,6 +781,10 @@ class FileLoweredGraphStore:
         treedef = decode_treedef(meta["output_treespec"])
         if str(treedef) != meta["output_treespec_str"]:
             raise ValueError("output treespec does not round-trip")
+        # An unimportable function (renamed, moved) raises: the entry is a miss.
+        callback_factories = tuple(
+            decode_callback_factory(encoded) for encoded in meta["callbacks"]
+        )
         return LoweredGraph(
             interface=ExecutableInterface(
                 input_digest=str(meta["input_digest"]),
@@ -708,19 +798,27 @@ class FileLoweredGraphStore:
                 ],
                 model_indices=tuple(int(index) for index in meta["model_indices"]),
                 output_treespec=treedef,
+                # direct_compile publishes callback_factories itself.
                 callback_factories=NO_CALLBACKS,
             ),
             executable=executable,
             fingerprint=meta["fingerprint"],
             subslice_origin=_decode_aux(meta["subslice_origin"]),
             mutated_inputs=tuple(int(index) for index in meta["mutated_inputs"]),
+            callback_factories=callback_factories,
         )
 
     def _write(
         self, key: str, request: LoweredGraphRequest, graph: LoweredGraph
     ) -> None:
-        # direct_compile records only graphs without callbacks.
         interface = graph.interface
+        try:
+            callbacks = [
+                encode_callback_factory(factory) for factory in graph.callback_factories
+            ]
+        except UnsupportedCallback as error:
+            logger.info("%s not storing %s: callback %s", _LOG, request.graph, error)
+            return
         try:
             encoded = encode_treedef(interface.output_treespec)
             if decode_treedef(encoded) != interface.output_treespec:
@@ -748,6 +846,7 @@ class FileLoweredGraphStore:
             "fingerprint": graph.fingerprint,
             "subslice_origin": subslice_origin,
             "mutated_inputs": graph.mutated_inputs,
+            "callbacks": callbacks,
             "input_digest": interface.input_digest,
             "input_specs": interface.input_specs,
             "argument_layouts": interface.argument_layouts,
