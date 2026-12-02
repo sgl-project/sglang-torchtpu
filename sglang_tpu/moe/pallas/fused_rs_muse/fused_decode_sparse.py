@@ -3212,7 +3212,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     cat_i[:, 4:8, :], jnp.float8_e4m3fn
                 ).reshape(32, 2048)
 
-            _gather_fp8_blk(jnp.int32(0), min(32, m_rows))
+            _gather_fp8_blk(0, min(32, m_rows))
             if m_rows > 32:
 
                 @pl.when(cur_rows > 32)
