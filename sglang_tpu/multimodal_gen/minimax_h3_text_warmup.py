@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """MiniMax H3 on TPU workers: compile the listed prompt lengths at startup.
 
-Runtime patch, tracked debt:
+Runtime patch, tracked debt; an opt-in stopgap, off unless
+``SGLANG_TPU_OPT_H3_TEXT_WARMUP_LENGTHS`` lists lengths:
 - Why: torch_tpu compiles an eager op once per input signature and caches the
   executable. H3 runs its text path at the exact prompt token count: the
   Qwen3-VL encoder, the DiT's token refiner, and in every denoise step the
@@ -20,9 +21,13 @@ Runtime patch, tracked debt:
   it dispatches the programs a real prompt of that length dispatches, and
   torch_tpu's compile cache keeps them, keyed on shapes. The requests' tensors
   are dropped; nothing is saved, returned or kept, and no client text is used.
+  This runs while each worker builds its pipeline, so before the server's own
+  warmup (``--warmup-mode server``), which starts once the workers are ready.
 - Upstream PR or issue: none.
-- Remove when: torch_tpu runs these ops at a bounded dynamic text length, or
-  H3's text path pads to a bucket bit-exactly.
+- Remove when: the bucketed per-stage warmup lands for MiniMax-H3 (text
+  encoder, token refiner and DiT embedding padded to buckets, each stage's
+  buckets warmed after load); its model-defaults step retires this module.
+  Tracking issue: TODO: link the tracking issue
 """
 
 from __future__ import annotations
