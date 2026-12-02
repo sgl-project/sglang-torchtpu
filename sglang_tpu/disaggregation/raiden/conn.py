@@ -205,6 +205,7 @@ class RaidenKVManager(
     _draft_seq_along_lane: Optional[bool] = None
     _draft_engine_max_blocks = 0
     draft_raiden_endpoint: Optional[str] = None
+    _stale_draft_plans: Sequence[Tuple[int, int, Any]] = ()
     # State engine: one row per request for GDN, or multi-page request rings for DSV4.
     _state_engine: Optional[Any] = None
     _state_kv_caches: Tuple[Any, ...] = ()
@@ -364,6 +365,7 @@ class RaidenKVManager(
         # staging under the copy -- and the room's pages are what the copy
         # reads -- so both are kept until the future settles.
         self._stale_plans: List[Tuple[int, int, Any]] = []
+        self._stale_draft_plans: List[Tuple[int, int, Any]] = []
         # Engine name ("full" / "swa") -> monotonic time its poll_stats began
         # raising on every poll; an engine is absent while its polls succeed.
         self._engine_poll_failing_since: Dict[str, float] = {}
@@ -1418,6 +1420,10 @@ class RaidenKVManager(
         return f"draft:{room}"
 
     @classmethod
+    def _is_draft_req_id(cls, req_id: str) -> bool:
+        return cls._norm_req_id(req_id).startswith("draft:")
+
+    @classmethod
     def _room_of(cls, rid: str) -> Optional[int]:
         """The room of a whole ("<room>"), sliding-window ("swa:<room>"), GDN
         state ("state:<room>"), draft ("draft:<room>") or chunk ("<room>#<k>")
@@ -1573,11 +1579,15 @@ class RaidenKVManager(
             settled_stale = [e for e in self._stale_plans if e[2].is_ready()]
             for entry in settled_stale:
                 self._stale_plans.remove(entry)
-        for entry in settled_stale:
-            if len(entry) >= 4 and entry[3] == "draft":
-                self._unregister_draft_plan(entry[0])
-            else:
-                self._unregister_plan(entry[0])
+            settled_draft_stale = [
+                e for e in self._stale_draft_plans if e[2].is_ready()
+            ]
+            for entry in settled_draft_stale:
+                self._stale_draft_plans.remove(entry)
+        for uuid, _room, _fut in settled_stale:
+            self._unregister_plan(uuid)
+        for uuid, _room, _fut in settled_draft_stale:
+            self._unregister_draft_plan(uuid)
 
     def _record_native_failures_locked(
         self, failed: Iterable[SettledTransfer]
@@ -1682,8 +1692,8 @@ class RaidenKVManager(
         times = [self._send_done_at.get(rid) for rid in rids]
         return None if None in times else max(times)
 
-    def _unregister_draft_plan(self, uuid: int) -> None:
-        engine = self._draft_engine
+    @staticmethod
+    def _unregister_engine_plan(engine: Any, uuid: int) -> None:
         if engine is None:
             return
         try:
@@ -1692,6 +1702,9 @@ class RaidenKVManager(
             if "not registered" not in str(e):
                 raise
 
+    def _unregister_draft_plan(self, uuid: int) -> None:
+        self._unregister_engine_plan(self._draft_engine, uuid)
+
     def _unregister_plan(self, uuid: int, *, req_id: Optional[str] = None) -> None:
         """Drops a receiver plan whose push has settled.
 
@@ -1699,17 +1712,15 @@ class RaidenKVManager(
         only for ``draft:`` req IDs so settling ``str(room)`` never tears down
         an in-flight draft transfer.
         """
-        if req_id is not None and req_id.startswith("draft:"):
+        if req_id is not None and self._is_draft_req_id(req_id):
             self._unregister_draft_plan(uuid)
             return
         first_error: Optional[RuntimeError] = None
         for engine in (self._engine, self._swa_engine):
-            if engine is None:
-                continue
             try:
-                engine.unregister_active_plan(uuid)
+                self._unregister_engine_plan(engine, uuid)
             except RuntimeError as e:
-                if "not registered" not in str(e) and first_error is None:
+                if first_error is None:
                     first_error = e
         if first_error is not None:
             raise first_error
@@ -1722,13 +1733,14 @@ class RaidenKVManager(
         The request that parked it is already failed and may be the last one
         served, so reclaiming cannot ride on another request's poll.
         """
-        entry = (uuid, room, fut, "draft") if draft else (uuid, room, fut)
+        stale = self._stale_draft_plans if draft else self._stale_plans
+        entry = (uuid, room, fut)
         while True:
             with self._state_lock:
-                if entry not in self._stale_plans:
+                if entry not in stale:
                     return  # a completion sweep already reclaimed it
                 if fut.is_ready():
-                    self._stale_plans.remove(entry)
+                    stale.remove(entry)
                     break
             time.sleep(0.05)
         if draft:

@@ -638,10 +638,14 @@ class RaidenSenderMixin:
                 return True
             if getattr(self, "_reshard_pushes_pending", {}).get(room, 0) > 0:
                 return True
-            for entry in getattr(self, "_stale_plans", []):
-                # A parked staging copy still reads the room's pages.
-                if len(entry) >= 3 and entry[1] == room:
-                    return True
+            for stale in (
+                getattr(self, "_stale_plans", ()),
+                self._stale_draft_plans,
+            ):
+                for _uuid, stale_room, _fut in stale:
+                    # A parked staging copy still reads the room's pages.
+                    if stale_room == room:
+                        return True
         return False
 
     def _maybe_reply(self, room: int) -> None:
@@ -1580,9 +1584,9 @@ class RaidenSenderMixin:
                 self._fail_room_locked(room, reason)
         finally:
             if fut is not None and not fut.is_ready():
-                entry = (room, room, fut, "draft") if is_draft else (room, room, fut)
+                stale = self._stale_draft_plans if is_draft else self._stale_plans
                 with self._state_lock:
-                    self._stale_plans.append(entry)
+                    stale.append((room, room, fut))
                 threading.Thread(
                     target=self._reap_stale_plan,
                     args=(room, room, fut),
@@ -1590,14 +1594,7 @@ class RaidenSenderMixin:
                     daemon=True,
                 ).start()
             elif registered:
-                if is_draft:
-                    self._unregister_draft_plan(room)
-                else:
-                    try:
-                        engine.unregister_active_plan(room)
-                    except RuntimeError as e:
-                        if "not registered" not in str(e):
-                            raise
+                self._unregister_engine_plan(engine, room)
             with self._state_lock:
                 self._completed_send.add(req_id)
 
