@@ -750,6 +750,43 @@ class TestEagle3DirectCompile(_SpecPolicyTestCase):
         self.assertIs(captured["kwargs"]["kv_pool"], kv_pool)
 
 
+class TestTopkCaptureWithoutDeviceCache(_PolicyTestCase):
+    def _get_kv_pool(self, *, experts, indexer, spmd_safe=False):
+        model_runner = _model_runner()
+        model_runner.token_to_kv_pool = self.full_kv_pool = _FullKVPool(2)
+        policy = DecoderTpuCompilePolicy(
+            model_runner=model_runner, owner=model_runner.model
+        )
+        policy.spmd_safe = spmd_safe
+        module = "sglang_tpu.compilation.decoder_compile_policy"
+        with (
+            patch(f"{module}.get_global_experts_capturer", return_value=experts),
+            patch(f"{module}.get_global_indexer_capturer", return_value=indexer),
+        ):
+            return policy.get_direct_compile_kv_pool()
+
+    def test_rank_without_experts_device_cache_lifts_only_existing_buffers(self):
+        """Under TP > 1 only the rank that sends routed-expert rows keeps a device
+        cache; the other ranks must still precompile and lift the other buffers."""
+        indexer = SimpleNamespace(device_cache=SimpleNamespace(buffer=torch.zeros(4)))
+        kv_pool = self._get_kv_pool(
+            experts=SimpleNamespace(device_cache=None), indexer=indexer
+        )
+        expected = [*self.full_kv_pool.get_state(), indexer.device_cache.buffer]
+        self.assertEqual(
+            [id(t) for t in kv_pool.get_state()], [id(t) for t in expected]
+        )
+
+    def test_spmd_compile_refuses_a_rank_without_the_capture_buffer(self):
+        """Shared compilation hands every rank one executable, so ranks that trace
+        different capture writes must fail at startup instead of running it."""
+        self.publish_config(use_spmd_compile=True)
+        with self.assertRaisesRegex(ValueError, "--use-spmd-compile"):
+            self._get_kv_pool(
+                experts=SimpleNamespace(device_cache=None), indexer=None, spmd_safe=True
+            )
+
+
 class TestLogitsOutputMode(_PolicyTestCase):
     def test_compiled_logits_ignore_logical_mode_after_tpu_dp_padding(self):
         policy = _make_distributed_top_k_policy()
