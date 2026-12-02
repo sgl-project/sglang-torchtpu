@@ -1130,7 +1130,10 @@ def _ops(
             output_partition_specs=(P(_AXIS),) * n_out,
         )
 
-    from sglang_tpu.kernels.xor1_bridge_all_gather import xor1_bridge_all_gather
+    from sglang_tpu.kernels.xor1_bridge_all_gather import (
+        pallas_ulysses_xor_a2a_gate_wo,
+        xor1_bridge_all_gather,
+    )
 
     xor1_ag_mode = tpu_envs.SGLANG_TPU_MUSE_KERNEL_XOR1_BRIDGE_AG.get()
     xor1_moe_mode = tpu_envs.SGLANG_TPU_MUSE_KERNEL_XOR1_AG_MOE.get()
@@ -1777,6 +1780,25 @@ def _ops(
         def a3_ul_full_body(raw_attn_k, gate_k, wo_in, wo_sc):
             c_tok, q_loc = raw_attn_k.shape
             c_k = c_tok // tp_d_ul
+            if (
+                not ulysses_rev_bf16
+                and tp_d_ul == 16
+                and c_k in (512, 1024)
+                and q_loc == 512
+                and wo_in.shape == (8192, 8192)
+            ):
+                q_3d = kernel_a3.pallas_ulysses_norm_fp8_for_rev_a2a(
+                    raw_attn_k,
+                    head_norm_eps=head_norm_eps,
+                    quantize_fp8=True,
+                ).reshape(tp_d_ul, c_k, q_loc)
+                return pallas_ulysses_xor_a2a_gate_wo(
+                    q_3d,
+                    gate_k,
+                    wo_in,
+                    wo_sc,
+                    tp_axis=_AXIS,
+                )
             use_gate_fuse_wo = (
                 not ulysses_rev_bf16
                 and 1024 <= c_k <= 2048

@@ -4266,10 +4266,10 @@ def test_w19_a3_ulysses_gate_fuse_wo_and_eplb_bias2d_host_copy():
             with jax._src.config.export_ignore_forward_compatibility(True):
                 return fn_obj.exported(*jargs).mlir_module()
 
-        assert "pallas_ulysses_gate_wo_c1024_q512_bn1024" in _a3_mlir(1024)
+        assert "pallas_ulysses_xor_a2a_gate_wo_ck1024_bn8192" in _a3_mlir(1024)
         assert "pallas_ulysses_gate_wo_c1536_q512_bn1024" in _a3_mlir(1536)
         assert "pallas_ulysses_gate_wo_c2048_q512_bn1024" in _a3_mlir(2048)
-        assert "pallas_ulysses_gate_fuse_tp16_c512_q512" in _a3_mlir(512)
+        assert "pallas_ulysses_xor_a2a_gate_wo_ck512_bn8192" in _a3_mlir(512)
 
     with (
         mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
@@ -5050,10 +5050,11 @@ def test_w47_a3_ulysses_sync_regression_guard_and_aot():
             return fn_obj.exported(*jargs).mlir_module()
 
     for ops_obj in (ops_async16, ops_sync16):
-        m512 = _mlir(ops_obj, 512)
-        assert "pallas_ulysses_norm_fp8_range" not in m512
-        assert "pallas_ulysses_gate_fuse_tp16_c512_q512" in m512
-        for ck_sync in (1024, 1536, 2048):
+        for ck_xor in (512, 1024):
+            m_xor = _mlir(ops_obj, ck_xor)
+            assert "pallas_ulysses_norm_fp8_range" not in m_xor
+            assert f"pallas_ulysses_xor_a2a_gate_wo_ck{ck_xor}_bn8192" in m_xor
+        for ck_sync in (1536, 2048):
             m_ck = _mlir(ops_obj, ck_sync)
             assert "pallas_ulysses_norm_fp8_range" not in m_ck
             assert f"pallas_ulysses_gate_wo_c{ck_sync}_q512_bn1024" in m_ck
