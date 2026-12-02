@@ -12,10 +12,11 @@ fp8_reload_hooks
        per-tensor loop that strips Parameter.weight_loader instead of running on-TPU
        channelwise quantization.
   How: BEFORE Fp8LinearMethod.process_weights_after_loading and AROUND
-       Fp8MoEMethod.process_weights_after_loading record the final post-__init__
-       weight/scale layout (including packed weight_loader wrappers) before any
-       post-load mutation runs; AFTER restore_weights_before_loading restores
-       canonical shapes while keeping Parameter identities intact for direct_compile;
+       Fp8MoEMethod.process_weights_after_loading record the checkpoint weight/scale
+       shapes before any post-load mutation runs; post-processing keeps every
+       Parameter object (scales it drops are parked), so AFTER
+       restore_weights_before_loading gives the same objects, weight loaders
+       included, their checkpoint shapes back for the loaders and direct_compile;
        AROUND Fp8MoEMethod.process_weights_after_loading routes online
        (--quantization fp8) channelwise TPU MoE through
        prepare_tpu_online_fp8_moe_weights + finalize_tpu_fp8_moe_after_loading.
@@ -60,13 +61,13 @@ _UNSUPPORTED_RELOAD = (
 
 
 def restore_fp8_linear_before_load(result, self, layer):
-    from sglang_tpu.fp8_linear import restore_tpu_fp8_linear_weights_before_loading
+    from sglang_tpu.fp8_moe import restore_reload_params
 
     if self.use_mxfp8 or (self.is_checkpoint_fp8_serialized and not self.block_quant):
         raise NotImplementedError(
             _UNSUPPORTED_RELOAD.format("per-tensor or MXFP8 linear layers")
         )
-    restore_tpu_fp8_linear_weights_before_loading(layer)
+    restore_reload_params(layer)
     return result
 
 
@@ -83,14 +84,14 @@ def _is_online_channelwise_moe(method) -> bool:
 
 
 def restore_fp8_moe_before_load(result, self, layer):
-    from sglang_tpu.fp8_moe import restore_tpu_fp8_moe_weights_before_loading
+    from sglang_tpu.fp8_moe import restore_reload_params
 
     is_fp8_expert = not self.is_fp4_expert and not self.use_mxfp8
     if is_fp8_expert and not self.block_quant and not _is_online_channelwise_moe(self):
         raise NotImplementedError(
             _UNSUPPORTED_RELOAD.format("per-tensor or non-channelwise MoE layers")
         )
-    restore_tpu_fp8_moe_weights_before_loading(layer)
+    restore_reload_params(layer)
     return result
 
 

@@ -11,11 +11,7 @@ from unittest.mock import MagicMock, patch
 import torch
 from torch import nn
 
-from sglang.srt.layers.parameter import (
-    BlockQuantScaleParameter,
-    ModelWeightParameter,
-    PerTensorScaleParameter,
-)
+from sglang.srt.layers.parameter import BlockQuantScaleParameter, ModelWeightParameter
 from sglang.srt.layers.quantization import fp8 as fp8_mod
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
@@ -24,8 +20,8 @@ from sglang.srt.plugins.hook_registry import HookRegistry
 from sglang_tpu.fp8_linear import (
     prepare_tpu_online_fp8_linear_weights,
     record_tpu_fp8_linear_reload_state,
-    restore_tpu_fp8_linear_weights_before_loading,
 )
+from sglang_tpu.fp8_moe import restore_reload_params
 from sglang_tpu.rl.fp8_reload import (
     check_reload_complete_around_postprocess,
     hook_specs,
@@ -91,7 +87,7 @@ class TestTpuFp8Reload(unittest.TestCase):
         self.assertIs(layer.weight.weight_loader, _loader_fn)
         self.assertEqual(tuple(layer.weight.shape), (64, 32))
 
-        restore_tpu_fp8_linear_weights_before_loading(layer)
+        restore_reload_params(layer)
         self.assertIs(layer.weight, orig_weight_param)
         self.assertEqual(tuple(layer.weight.shape), (32, 64))
         self.assertEqual(layer.weight.dtype, torch.bfloat16)
@@ -174,38 +170,6 @@ class TestTpuFp8Reload(unittest.TestCase):
         self.assertEqual(wrapped_calls, ["scale_inv"])
         dequant = layer.weight.t().float() * layer.weight_scale
         self.assertTrue(torch.allclose(dequant, torch.full((128, 128), 8.0), atol=0.5))
-
-    def test_pertensor_fp8_linear_restores_vllm_parameters_after_core_replaces_them(
-        self,
-    ):
-        layer = nn.Module()
-        layer.weight = ModelWeightParameter(
-            data=torch.ones(32, 64, dtype=_FP8),
-            input_dim=1,
-            output_dim=0,
-            weight_loader=_loader_fn,
-        )
-        layer.weight_scale = PerTensorScaleParameter(
-            data=torch.tensor([0.5], dtype=torch.float32),
-            weight_loader=_loader_fn,
-        )
-        record_tpu_fp8_linear_reload_state(layer)
-
-        # Simulate core per-tensor FP8 post-processing replacing wrappers with plain Parameters.
-        layer.weight = nn.Parameter(
-            layer.weight.data.t().contiguous(), requires_grad=False
-        )
-        layer.weight_scale = nn.Parameter(
-            torch.full((32,), 0.5, dtype=torch.float32), requires_grad=False
-        )
-
-        restore_tpu_fp8_linear_weights_before_loading(layer)
-        self.assertIsInstance(layer.weight, ModelWeightParameter)
-        self.assertIsInstance(layer.weight_scale, PerTensorScaleParameter)
-        self.assertIs(layer.weight.weight_loader, _loader_fn)
-        self.assertIs(layer.weight_scale.weight_loader, _loader_fn)
-        self.assertEqual(tuple(layer.weight.shape), (32, 64))
-        self.assertEqual(tuple(layer.weight_scale.shape), (1,))
 
     def test_online_fp8_moe_hook_runs_channelwise_quant_fused_rs_and_dispatcher_update(
         self,
@@ -497,7 +461,7 @@ class TestTpuFp8Reload(unittest.TestCase):
 
         def run_session(load_skipped):
             for layer in (loaded, skipped):
-                restore_tpu_fp8_linear_weights_before_loading(layer)
+                restore_reload_params(layer)
             for layer in (loaded, skipped) if load_skipped else (loaded,):
                 layer.weight.weight_loader(
                     layer.weight, torch.randn(32, 64, dtype=torch.bfloat16)

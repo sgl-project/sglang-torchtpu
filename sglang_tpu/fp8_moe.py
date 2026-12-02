@@ -13,7 +13,6 @@ native torch here without touching the generic FP8 quantization method.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -44,6 +43,8 @@ def _clear_replaced_param(module: torch.nn.Module, name: str) -> None:
     old = param.data
     param.data = torch.empty(0, dtype=old.dtype, device=old.device)
     _free_replaced_storage(old, param.data)
+    # Kept off the module so a weight reload re-registers this object, loader included.
+    module.__dict__.setdefault("_tpu_parked_params", {})[name] = param
     setattr(module, name, None)
 
 
@@ -269,23 +270,6 @@ def _to_tpu_fp8_moe_block_scale_layout(
     return _own_storage(scale[:, :, None, :].contiguous())
 
 
-@dataclass(frozen=True)
-class _MoeParamReloadSpec:
-    shape: tuple[int, ...]
-    dtype: torch.dtype
-    attrs: dict[str, Any]
-
-
-@dataclass(frozen=True)
-class _TpuFp8MoeReloadSpec:
-    w13_weight: _MoeParamReloadSpec
-    w2_weight: _MoeParamReloadSpec
-    w13_weight_scale: _MoeParamReloadSpec | None
-    w2_weight_scale: _MoeParamReloadSpec | None
-    w13_weight_scale_inv: _MoeParamReloadSpec | None
-    w2_weight_scale_inv: _MoeParamReloadSpec | None
-
-
 _RELOAD_SENTINEL_FP8_BYTE = 0x7F
 _RELOAD_SENTINEL_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 _RELOAD_SENTINEL_CHECK_CHUNK_BYTES = 256 * 1024**2
@@ -361,107 +345,51 @@ def raise_if_reload_left_sentinels() -> None:
         )
 
 
-def _snapshot_moe_param(
-    layer: torch.nn.Module, name: str
-) -> _MoeParamReloadSpec | None:
-    param = getattr(layer, name, None)
-    if not isinstance(param, Parameter):
-        return None
-    return _MoeParamReloadSpec(
-        shape=tuple(param.shape),
-        dtype=param.dtype,
-        attrs={
-            k: v for k, v in param.__dict__.items() if not isinstance(v, torch.Tensor)
-        },
-    )
+_MOE_RELOAD_PARAMS = (
+    "w13_weight",
+    "w2_weight",
+    "w13_weight_scale",
+    "w2_weight_scale",
+    "w13_weight_scale_inv",
+    "w2_weight_scale_inv",
+)
+
+
+def record_reload_shapes(layer: torch.nn.Module, names: tuple[str, ...]) -> None:
+    """Record the checkpoint shapes of ``names`` once, before post-processing changes them."""
+    if "_tpu_reload_shapes" in layer.__dict__:
+        return
+    layer._tpu_reload_shapes = {
+        name: (tuple(param.shape), param.dtype)
+        for name in names
+        if isinstance(param := getattr(layer, name, None), Parameter)
+    }
+
+
+def restore_reload_params(layer: torch.nn.Module) -> None:
+    """Give each recorded Parameter its checkpoint shape back before an online RL reload.
+
+    The Parameter objects are kept, parked ones re-registered, so their weight
+    loaders and the objects direct_compile bound stay valid.
+    """
+    parked = layer.__dict__.get("_tpu_parked_params", {})
+    for name, (shape, dtype) in layer.__dict__.get("_tpu_reload_shapes", {}).items():
+        param = getattr(layer, name, None)
+        if not isinstance(param, Parameter):
+            param = parked.pop(name)
+            setattr(layer, name, param)
+        if name.endswith("weight"):
+            param.data = new_reload_weight_buffer(
+                layer, name, shape, dtype, param.device
+            )
+        else:
+            # Scales are loaded in full or recomputed by post-processing.
+            fill = torch.zeros if dtype == torch.uint8 else torch.ones
+            param.data = fill(shape, dtype=dtype, device=param.device)
 
 
 def record_tpu_fp8_moe_reload_state(layer: torch.nn.Module) -> None:
-    """Record canonical [E, N, K] shapes and scale metadata before TPU layout conversion."""
-    if getattr(layer, "_tpu_fp8_moe_reload_spec", None) is not None:
-        return
-    w13 = _snapshot_moe_param(layer, "w13_weight")
-    w2 = _snapshot_moe_param(layer, "w2_weight")
-    if w13 is None or w2 is None:
-        return
-    layer._tpu_fp8_moe_reload_spec = _TpuFp8MoeReloadSpec(
-        w13_weight=w13,
-        w2_weight=w2,
-        w13_weight_scale=_snapshot_moe_param(layer, "w13_weight_scale"),
-        w2_weight_scale=_snapshot_moe_param(layer, "w2_weight_scale"),
-        w13_weight_scale_inv=_snapshot_moe_param(layer, "w13_weight_scale_inv"),
-        w2_weight_scale_inv=_snapshot_moe_param(layer, "w2_weight_scale_inv"),
-    )
-
-
-def _restore_moe_param(
-    layer: torch.nn.Module,
-    name: str,
-    spec: _MoeParamReloadSpec | None,
-    *,
-    device: torch.device,
-    fill_ones: bool,
-) -> None:
-    if spec is None:
-        return
-    if fill_ones:
-        init_fn = torch.zeros if spec.dtype == torch.uint8 else torch.ones
-    else:
-
-        def init_fn(shape, *, dtype, device):
-            return new_reload_weight_buffer(layer, name, shape, dtype, device)
-
-    existing = getattr(layer, name, None)
-    if isinstance(existing, Parameter):
-        if tuple(existing.shape) != spec.shape or existing.dtype != spec.dtype:
-            copy_or_rebind_param(
-                layer, name, init_fn(spec.shape, dtype=spec.dtype, device=device)
-            )
-        elif fill_ones:
-            existing.data.fill_(0 if spec.dtype == torch.uint8 else 1)
-        param = getattr(layer, name)
-    else:
-        param = Parameter(
-            init_fn(spec.shape, dtype=spec.dtype, device=device),
-            requires_grad=False,
-        )
-        layer.register_parameter(name, param)
-    for attr_key, attr_val in spec.attrs.items():
-        setattr(param, attr_key, attr_val)
-
-
-def restore_tpu_fp8_moe_weights_before_loading(layer: torch.nn.Module) -> None:
-    """Restore canonical [E, N, K] shapes and scale buffers before an online RL reload."""
-    spec: _TpuFp8MoeReloadSpec | None = getattr(layer, "_tpu_fp8_moe_reload_spec", None)
-    if spec is None:
-        return
-    device = layer.w13_weight.device
-    _restore_moe_param(
-        layer, "w13_weight", spec.w13_weight, device=device, fill_ones=False
-    )
-    _restore_moe_param(
-        layer, "w2_weight", spec.w2_weight, device=device, fill_ones=False
-    )
-    _restore_moe_param(
-        layer, "w13_weight_scale", spec.w13_weight_scale, device=device, fill_ones=True
-    )
-    _restore_moe_param(
-        layer, "w2_weight_scale", spec.w2_weight_scale, device=device, fill_ones=True
-    )
-    _restore_moe_param(
-        layer,
-        "w13_weight_scale_inv",
-        spec.w13_weight_scale_inv,
-        device=device,
-        fill_ones=True,
-    )
-    _restore_moe_param(
-        layer,
-        "w2_weight_scale_inv",
-        spec.w2_weight_scale_inv,
-        device=device,
-        fill_ones=True,
-    )
+    record_reload_shapes(layer, _MOE_RELOAD_PARAMS)
 
 
 def _transient_chunk_budget_bytes(device: torch.device) -> int:
