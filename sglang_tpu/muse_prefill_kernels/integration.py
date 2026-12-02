@@ -1782,10 +1782,11 @@ def _ops(
             c_k = c_tok // tp_d_ul
             if (
                 not ulysses_rev_bf16
-                and tp_d_ul == 16
-                and c_k in (512, 1024, 1536, 2048)
-                and q_loc == 512
                 and wo_in.shape == (8192, 8192)
+                and (
+                    (tp_d_ul == 16 and c_k in (512, 1024, 1536, 2048) and q_loc == 512)
+                    or (tp_d_ul == 8 and c_k in (512, 1024, 1536, 2048, 3072) and q_loc == 1024)
+                )
             ):
                 q_3d = kernel_a3.pallas_ulysses_norm_fp8_for_rev_a2a(
                     raw_attn_k,

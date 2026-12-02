@@ -6857,11 +6857,11 @@ def test_w45_pallas_ulysses_xor_a2a_gate_wo_0ulp_race_and_aot():
         pytest.skip("Requires >=16 CPU JAX devices")
 
     with jax.default_device(jax.devices("cpu")[0]):
-        with pytest.raises(ValueError, match="Expected TP=16"):
+        with pytest.raises(ValueError, match="Expected TP in \\(8, 16\\)"):
             pallas_ulysses_xor_a2a_gate_wo(
-                jnp.zeros((8, 512, 512), jnp.float8_e4m3fn),
-                jnp.zeros((512, 8192), jnp.bfloat16),
-                jnp.zeros((8192, 8192), jnp.float8_e4m3fn),
+                jnp.zeros((4, 512, 512), jnp.float8_e4m3fn),
+                jnp.zeros((512, 2048), jnp.bfloat16),
+                jnp.zeros((2048, 8192), jnp.float8_e4m3fn),
                 jnp.ones((1, 8192), jnp.float32),
             )
         with pytest.raises(ValueError, match="Expected 128 <= c_k <= 2048"):
@@ -6878,6 +6878,13 @@ def test_w45_pallas_ulysses_xor_a2a_gate_wo_0ulp_race_and_aot():
                 jnp.zeros((8192, 8192), jnp.float8_e4m3fn),
                 jnp.ones((1, 8192), jnp.float32),
             )
+        with pytest.raises(ValueError, match="Expected 128 <= c_k <= 3072"):
+            pallas_ulysses_xor_a2a_gate_wo(
+                jnp.zeros((8, 3584, 1024), jnp.float8_e4m3fn),
+                jnp.zeros((3584, 8192), jnp.bfloat16),
+                jnp.zeros((8192, 8192), jnp.float8_e4m3fn),
+                jnp.ones((1, 8192), jnp.float32),
+            )
         with pytest.raises(ValueError, match="Shape mismatch"):
             pallas_ulysses_xor_a2a_gate_wo(
                 jnp.zeros((16, 512, 512), jnp.float8_e4m3fn),
@@ -6887,7 +6894,6 @@ def test_w45_pallas_ulysses_xor_a2a_gate_wo_0ulp_race_and_aot():
             )
 
     rng = np.random.default_rng(20261202)
-    mesh16_cpu = Mesh(np.array(jax.devices("cpu")[:16]), ("model",))
     eager_interp = pltpu.InterpretParams(
         dma_execution_mode="eager",
         detect_races=True,
@@ -6899,38 +6905,59 @@ def test_w45_pallas_ulysses_xor_a2a_gate_wo_0ulp_race_and_aot():
         kw["interpret"] = eager_interp
         return real_pallas(*a, **kw)
 
-    for ck_int, q_loc_i, n_dim_i in ((128, 128, 1024), (1536, 128, 512)):
-        raw_i = jnp.asarray(rng.standard_normal((16, 16 * ck_int, q_loc_i)) * 0.5, jnp.bfloat16)
-        gate_i = jnp.asarray(rng.standard_normal((16, ck_int, 16 * q_loc_i)), jnp.bfloat16)
-        wo_i = jnp.asarray(rng.standard_normal((16, 16 * q_loc_i, n_dim_i)) * 0.1, jnp.float8_e4m3fn)
-        wsc_i = jnp.asarray(rng.uniform(0.5, 1.5, (16, 1, n_dim_i)), jnp.float32)
+    for tp_i, ck_int, q_loc_i, n_dim_i in (
+        (16, 128, 128, 1024),
+        (16, 1536, 128, 512),
+        (8, 128, 1024, 512),
+        (8, 1536, 128, 512),
+        (8, 2688, 128, 512),
+    ):
+        mesh_cpu = Mesh(np.array(jax.devices("cpu")[:tp_i]), ("model",))
+        raw_i = jnp.asarray(rng.standard_normal((tp_i, tp_i * ck_int, q_loc_i)) * 0.5, jnp.bfloat16)
+        gate_i = jnp.asarray(rng.standard_normal((tp_i, ck_int, tp_i * q_loc_i)), jnp.bfloat16)
+        wo_i = jnp.asarray(rng.standard_normal((tp_i, tp_i * q_loc_i, n_dim_i)) * 0.1, jnp.float8_e4m3fn)
+        wsc_i = jnp.asarray(rng.uniform(0.5, 1.5, (tp_i, 1, n_dim_i)), jnp.float32)
 
-        def _cmp_a3(raw_b, gate_b, wo_b, wsc_b, _ck=ck_int, _ql=q_loc_i, _nd=n_dim_i):
+        def _cmp_a3(raw_b, gate_b, wo_b, wsc_b, _tp=tp_i, _ck=ck_int, _ql=q_loc_i, _nd=n_dim_i):
             raw_k, gate_k, wo_fp8, wo_sc = raw_b[0], gate_b[0], wo_b[0], wsc_b[0]
             q_3d = kernel_a3.pallas_ulysses_norm_fp8_for_rev_a2a(
                 raw_k, head_norm_eps=1e-6, quantize_fp8=True
-            ).reshape(16, _ck, _ql)
+            ).reshape(_tp, _ck, _ql)
             attn_3d = lax.all_to_all(
                 q_3d, "model", split_axis=0, concat_axis=0, tiled=True
-            ).reshape(16, _ck, _ql)
+            ).reshape(_tp, _ck, _ql)
             q_fp8 = kernel_a3.pallas_ulysses_gate_fuse(attn_3d, gate_k)
             ref = kernel_a3.pallas_ulysses_wo_local(q_fp8, wo_fp8, wo_sc)
             got = pallas_ulysses_xor_a2a_gate_wo(
                 q_3d, gate_k, wo_fp8, wo_sc, tp_axis="model"
             )
             me = lax.axis_index("model").astype(jnp.int32)
-            d_ord = jnp.asarray((0, 1, 2, 4, 8, 3, 5, 6, 9, 10, 12, 7, 11, 13, 14, 15), jnp.int32)
+            d_ord = jnp.asarray(
+                (0, 1, 2, 4, 8, 3, 5, 6, 9, 10, 12, 7, 11, 13, 14, 15)
+                if _tp == 16
+                else (0, 1, 2, 4, 3, 5, 6, 7),
+                jnp.int32,
+            )
 
             def _hop_body(s, acc):
                 peer = lax.bitwise_xor(me, d_ord[s])
-                g_slice = lax.dynamic_slice(gate_k, (0, peer * _ql), (_ck, _ql))
-                a_slice = lax.dynamic_index_in_dim(attn_3d, peer, axis=0, keepdims=False)
-                w_slice = lax.dynamic_slice(wo_fp8, (peer * _ql, 0), (_ql, _nd))
-                gs = jax.nn.sigmoid(g_slice.astype(jnp.float32)).astype(jnp.bfloat16)
-                qp = jnp.clip((gs * a_slice.astype(jnp.bfloat16)).astype(jnp.float32), -448.0, 448.0).astype(jnp.float8_e4m3fn)
-                return acc + jnp.dot(qp, w_slice, preferred_element_type=jnp.float32)
+                k_sub_i = 512 if _ql > 512 else _ql
+                n_sub_i = _ql // k_sub_i
+                for sub_i in range(n_sub_i):
+                    k_off = peer * _ql + sub_i * k_sub_i
+                    g_slice = lax.dynamic_slice(gate_k, (0, k_off), (_ck, k_sub_i))
+                    a_slice = lax.dynamic_slice(
+                        lax.dynamic_index_in_dim(attn_3d, peer, axis=0, keepdims=False),
+                        (0, sub_i * k_sub_i),
+                        (_ck, k_sub_i),
+                    )
+                    w_slice = lax.dynamic_slice(wo_fp8, (k_off, 0), (k_sub_i, _nd))
+                    gs = jax.nn.sigmoid(g_slice.astype(jnp.float32)).astype(jnp.bfloat16)
+                    qp = jnp.clip((gs * a_slice.astype(jnp.bfloat16)).astype(jnp.float32), -448.0, 448.0).astype(jnp.float8_e4m3fn)
+                    acc = acc + jnp.dot(qp, w_slice, preferred_element_type=jnp.float32)
+                return acc
 
-            acc_hop = lax.fori_loop(0, 16, _hop_body, jnp.zeros((_ck, _nd), jnp.float32))
+            acc_hop = lax.fori_loop(0, _tp, _hop_body, jnp.zeros((_ck, _nd), jnp.float32))
             ref_hop = (acc_hop * (wo_sc * kernel_a3.STATIC_A3_ACT_SCALE)).astype(jnp.bfloat16)
             return ref[None], ref_hop[None], got[None]
 
@@ -6944,7 +6971,7 @@ def test_w45_pallas_ulysses_xor_a2a_gate_wo_0ulp_race_and_aot():
             ref_out, ref_hop_out, got_out = jax.block_until_ready(
                 jax.shard_map(
                     _cmp_a3,
-                    mesh=mesh16_cpu,
+                    mesh=mesh_cpu,
                     in_specs=(P("model"),) * 4,
                     out_specs=(P("model"),) * 3,
                     check_vma=False,
@@ -6961,70 +6988,79 @@ def test_w45_pallas_ulysses_xor_a2a_gate_wo_0ulp_race_and_aot():
                 atol=2e-2,
             )
 
-    topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
-    mesh16_tpu = Mesh(np.array(topo16.devices).reshape(16), ("model",))
-    sh_tok16 = NamedSharding(mesh16_tpu, P("model", None))
-    integration._ops.cache_clear()
-    with (
-        mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh16_tpu),
-        mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
-        mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
-        tpu_info_for_cpu_export(),
-    ):
-        ops16 = integration._ops(
+    f8 = getattr(torch, "float8_e4m3fn")
+    for topo_name, tp_aot, q_loc_aot, ck_caps in (
+        (
+            "tpu7x=2x2x2",
+            16,
+            512,
+            ((512, 1_100_000), (1024, 1_900_000), (1536, 2_200_000), (2048, 2_800_000)),
+        ),
+        (
+            "tpu7x=2x2x1",
             8,
-            1,
-            "v10_sp",
-            "v16",
-            True,
-            1e-5,
-            a1_rpa_layout=True,
-            causal_chunk_stream=True,
-        )
-        fn16 = ops16.a3_ulysses_full._init_fn
-        f8 = getattr(torch, "float8_e4m3fn")
-        for ck_val, imem_cap in (
-            (512, 1_100_000),
-            (1024, 1_900_000),
-            (1536, 2_200_000),
-            (2048, 2_800_000),
+            1024,
+            ((512, 1_900_000), (1024, 2_200_000), (1536, 2_200_000), (2048, 2_200_000), (3072, 2_200_000)),
+        ),
+    ):
+        topo_aot = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+        mesh_aot = Mesh(np.array(topo_aot.devices).reshape(tp_aot), ("model",))
+        sh_tok_aot = NamedSharding(mesh_aot, P("model", None))
+        integration._ops.cache_clear()
+        with (
+            mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh_aot),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+            tpu_info_for_cpu_export(),
         ):
-            fake_args = (
-                torch.empty((16 * ck_val, 512), dtype=torch.bfloat16),
-                torch.empty((ck_val, 8192), dtype=torch.bfloat16),
-                torch.empty((8192, 8192), dtype=f8),
-                torch.empty((1, 8192), dtype=torch.float32),
+            ops_aot = integration._ops(
+                8,
+                1,
+                "v10_sp",
+                "v16",
+                True,
+                1e-5,
+                a1_rpa_layout=True,
+                causal_chunk_stream=True,
             )
-            jargs = _jax_placeholders(
-                fake_args, mesh=fn16.mesh, partition_specs=fn16.input_partition_specs
+            fn_aot = ops_aot.a3_ulysses_full._init_fn
+            for ck_val, imem_cap in ck_caps:
+                fake_args = (
+                    torch.empty((tp_aot * ck_val, q_loc_aot), dtype=torch.bfloat16),
+                    torch.empty((ck_val, 8192), dtype=torch.bfloat16),
+                    torch.empty((8192, 8192), dtype=f8),
+                    torch.empty((1, 8192), dtype=torch.float32),
+                )
+                jargs = _jax_placeholders(
+                    fake_args, mesh=fn_aot.mesh, partition_specs=fn_aot.input_partition_specs
+                )
+                with jax._src.config.export_ignore_forward_compatibility(True):
+                    mlir = fn_aot.exported(*jargs).mlir_module()
+                assert f"pallas_ulysses_xor_a2a_gate_wo_ck{ck_val}_bn8192" in mlir
+                assert "stablehlo.all_to_all" not in mlir
+
+                comp = fn_aot.jit_fn.trace(
+                    jax.ShapeDtypeStruct((tp_aot * tp_aot * ck_val, q_loc_aot), jnp.bfloat16, sharding=sh_tok_aot),
+                    jax.ShapeDtypeStruct((tp_aot * ck_val, 8192), jnp.bfloat16, sharding=sh_tok_aot),
+                    jax.ShapeDtypeStruct((tp_aot * 8192, 8192), jnp.float8_e4m3fn, sharding=sh_tok_aot),
+                    jax.ShapeDtypeStruct((tp_aot * 1, 8192), jnp.float32, sharding=sh_tok_aot),
+                ).lower(lowering_platforms=("tpu",)).compile()
+                hlo_txt = comp.as_text()
+                assert "all-to-all" not in hlo_txt
+                imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
+                assert 0 < imem < imem_cap, f"tp={tp_aot} ck={ck_val} imem={imem} >= {imem_cap}"
+
+            # Verify non-8192 wo shapes remain on existing paths.
+            fake_n512 = (
+                torch.empty((tp_aot * 512, q_loc_aot), dtype=torch.bfloat16),
+                torch.empty((512, 8192), dtype=torch.bfloat16),
+                torch.empty((8192, 512), dtype=f8),
+                torch.empty((1, 512), dtype=torch.float32),
+            )
+            jn512 = _jax_placeholders(
+                fake_n512, mesh=fn_aot.mesh, partition_specs=fn_aot.input_partition_specs
             )
             with jax._src.config.export_ignore_forward_compatibility(True):
-                mlir = fn16.exported(*jargs).mlir_module()
-            assert f"pallas_ulysses_xor_a2a_gate_wo_ck{ck_val}_bn8192" in mlir
-            assert "stablehlo.all_to_all" not in mlir
-
-            comp = fn16.jit_fn.trace(
-                jax.ShapeDtypeStruct((16 * 16 * ck_val, 512), jnp.bfloat16, sharding=sh_tok16),
-                jax.ShapeDtypeStruct((16 * ck_val, 8192), jnp.bfloat16, sharding=sh_tok16),
-                jax.ShapeDtypeStruct((16 * 8192, 8192), jnp.float8_e4m3fn, sharding=sh_tok16),
-                jax.ShapeDtypeStruct((16 * 1, 8192), jnp.float32, sharding=sh_tok16),
-            ).lower(lowering_platforms=("tpu",)).compile()
-            hlo_txt = comp.as_text()
-            assert "all-to-all" not in hlo_txt
-            imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
-            assert 0 < imem < imem_cap, f"ck={ck_val} imem={imem} >= {imem_cap}"
-
-        # Verify non-8192 wo shapes remain on existing paths.
-        fake_n512 = (
-            torch.empty((16 * 512, 512), dtype=torch.bfloat16),
-            torch.empty((512, 8192), dtype=torch.bfloat16),
-            torch.empty((8192, 512), dtype=f8),
-            torch.empty((1, 512), dtype=torch.float32),
-        )
-        jn512 = _jax_placeholders(
-            fake_n512, mesh=fn16.mesh, partition_specs=fn16.input_partition_specs
-        )
-        with jax._src.config.export_ignore_forward_compatibility(True):
-            mlir_n512 = fn16.exported(*jn512).mlir_module()
-        assert "pallas_ulysses_xor_a2a_gate_wo_ck" not in mlir_n512
-        assert "stablehlo.all_to_all" in mlir_n512
+                mlir_n512 = fn_aot.exported(*jn512).mlir_module()
+            assert "pallas_ulysses_xor_a2a_gate_wo_ck" not in mlir_n512
+            assert "stablehlo.all_to_all" in mlir_n512
