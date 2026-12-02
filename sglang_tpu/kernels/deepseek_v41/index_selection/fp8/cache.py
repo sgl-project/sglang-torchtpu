@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from vllm-project/vllm-torchtpu (Apache-2.0): src/vllm_torchtpu/kernels/deepseek_v41/index_selection/fp8/cache.py
-# (the run-merging writer: vllm-torchtpu 603ac068e3)
 """Feature-major FP8 pages with an in-page FP32 scale per key.
 
 For token t and feature d, byte d%4 of word [d//4,t] contains K[t,d].

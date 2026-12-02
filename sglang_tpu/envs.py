@@ -46,6 +46,11 @@ class TpuEnvs:
     # of tpu_torch_compile.execute. Same executable and outputs; skips the per-call
     # pybind dispatch. RNG-updating graphs keep execute.
     SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER = EnvBool(False)
+    # DFlash draft KV appender (direct tracer): drop draft-model tensors the
+    # appender's graph never reads from its launch inputs. It lifts the whole
+    # draft model but reads only the KV projections; released weight
+    # placeholders (0-size) otherwise cost an eager view per launch.
+    SGLANG_TPU_DFLASH_KV_APPENDER_PRUNE_INPUTS = EnvBool(False)
     # Host heap (see host_heap_trim.py)
     SGLANG_TPU_MALLOC_TRIM_AFTER_WARMUP_ENABLED = EnvBool(True)
     # Seconds between periodic trims. 0 turns the periodic trim off.
@@ -566,10 +571,20 @@ class TpuEnvs:
     # verify hash and commit there, with no host history, flush or upload. Needs
     # SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS at or above the largest token bucket.
     SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY = EnvBool(False)
+    # With ENGRAM_HBM_DEVICE_HISTORY: serve the fused mixed prefill + verify forward
+    # (SGLANG_TPU_MIXED_VERIFY_FUSED) from the device history. Prompt rows hash from
+    # their host token windows and commit their tails; verify rows hash against the
+    # unchanged history and commit only their accepted tokens (commit_verify), as
+    # the host stage_mixed does. Same hash ids and history as the host path.
+    SGLANG_TPU_DSV41_ENGRAM_DEVICE_HISTORY_MIXED = EnvBool(False)
     # With the device Engram history: upload host inputs of a staged forward (an
     # extend's scheduler rows) without waiting for the queued programs; the
     # blocking copy held the extend's launch behind the in-flight verify. Same ids.
     SGLANG_TPU_DSV41_ENGRAM_ASYNC_UPLOAD = EnvBool(False)
+    # With the device Engram history: cast a forward's device-resident request
+    # slots, token ids and positions to int32 as one fused program
+    # (fused_eager_ops) instead of one program per cast. Same ids.
+    SGLANG_TPU_DSV41_ENGRAM_FUSED_CASTS = EnvBool(False)
     # With MXFP4 HBM Engram: gather the (packed) shard rows on the SparseCore
     # (ragged_gather_v2) instead of an XLA gather, which the serving flag
     # --xla_tpu_offload_gather_to_sparsecore=false keeps on the TensorCore.
@@ -581,6 +596,14 @@ class TpuEnvs:
     # Spec step: skip the step's sequence-length read; the DSV4.1 draft and verify
     # metadata build their position-dependent rows on the device (device_rows.py).
     SGLANG_TPU_SPEC_DEVICE_ROWS = EnvBool(False)
+    # Verify-row selection guards for a multi-cycle device-resident chain:
+    # a row whose offset into its candidate window is negative or would pass the
+    # window end gets cache_loc 0 (a dead write) instead of being clamped onto an
+    # earlier slot, the clamp bound is the window minus the block (not half the
+    # window), and select_verify_rows zeroes the cache_locs of rows a live_mask
+    # marks dead. Identical results whenever every live row is inside its window,
+    # which today's one-commit lag guarantees.
+    SGLANG_TPU_SPEC_ROW_GUARDS = EnvBool(False)
     # DSpark with a per-request draft SWA ring (DeepSeek-V4.1): commit's draft SWA
     # write rows come from the verify rows' device positions (ring_rows(slot,
     # position), one compiled op) instead of a host [bs, 2 * cap] ring window built
@@ -592,6 +615,9 @@ class TpuEnvs:
     # Cache hybrid_arch.mambaish_config per model config instead of re-probing the
     # hybrid configs on every forward (hooks/config_probe_cache.py).
     SGLANG_TPU_MAMBAISH_CONFIG_CACHE = EnvBool(False)
+    # Spec step: run the post-verify tail's eager glue as bucket-keyed compiled programs
+    # (compiled-tail regions; the DSV4.1 device-owned Engram commit inputs first).
+    SGLANG_TPU_SPEC_COMPILED_TAIL = EnvBool(False)
     # Keep one device copy per DP token-count row of the bucket-padded spec
     # forwards instead of uploading two per forward (decoder_compile_policy.py).
     SGLANG_TPU_DP_COUNT_CACHE = EnvBool(False)
