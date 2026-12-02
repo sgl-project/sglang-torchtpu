@@ -246,9 +246,9 @@ capacity, so few requests get small steps and later chunks of a long prompt
 shrink with their attention cost. `SGLANG_TPU_PP_DYNAMIC_CHUNKS=0` keeps
 fixed token budgets; `SGLANG_TPU_PP_CHUNK_SLACK` (default `0.1`) is the slack
 above the profiled full-step time. Per profiled point the fit keeps the
-fastest device of each stage, then the slowest stage.
-`SGLANG_TPU_PP_CHUNK_TARGET_MS` sets the step target in ms instead, raised to
-the modeled prefix-free top-bucket step when that is slower, and ignores the slack. While the value covers that step,
+fastest device of each stage, then the slowest stage. `SGLANG_TPU_PP_CHUNK_TARGET_MS`
+sets the step target in ms instead, raised to the modeled prefix-free top-bucket
+step when that is slower, and ignores the slack. While the value covers that step,
 the profile cannot move the target, so a kernel speedup that lowers the fitted
 costs never shrinks the chunks behind long prefixes. The value is set per
 deployment from its startup profile, above the modeled top-bucket step that the

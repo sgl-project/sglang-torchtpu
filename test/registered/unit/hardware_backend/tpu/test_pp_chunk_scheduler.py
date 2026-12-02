@@ -491,6 +491,8 @@ def _install_profiled_models(monkeypatch, *, ms, target_views=None, profiles=Tru
             assert obj == reports[current["rank"]]
             out[:] = reports
         else:
+            # The rank's own view of the step target, then every rank's.
+            assert obj == target_views[current["rank"]]
             out[:] = target_views
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
@@ -576,7 +578,7 @@ def test_a_slow_stage_still_sets_the_cost(monkeypatch):
 def test_a_step_target_set_on_every_rank_reaches_the_fit(monkeypatch, caplog):
     """The agreed step target reaches every rank's stage-min fit; one below the
     modeled top-bucket step is raised to it with a warning, and a target that
-    the ranks disagree on fails every rank before profiling."""
+    the ranks disagree on fails before profiling."""
     monkeypatch.setenv("SGLANG_TPU_PP_CHUNK_TARGET_MS", "5000")
     models = _install_profiled_models(
         monkeypatch, ms=_profile_ms, target_views=[(5000.0, None)] * 4
@@ -593,14 +595,15 @@ def test_a_step_target_set_on_every_rank_reaches_the_fit(monkeypatch, caplog):
         _install_profiled_models(
             monkeypatch,
             ms=_profile_ms,
-            target_views=[(None, None)] + [(1.0, None)] * 3,
+            target_views=[(1.0, None), (None, None), (1.0, None), (1.0, None)],
             profiles=False,
         )
     with pytest.raises(ValueError, match="not a positive number of ms"):
         _install_profiled_models(
             monkeypatch,
             ms=_profile_ms,
-            target_views=[(None, "not a positive number of ms")] + [(1.0, None)] * 3,
+            target_views=[(1.0, None), (None, "not a positive number of ms")]
+            + [(1.0, None)] * 2,
             profiles=False,
         )
 
