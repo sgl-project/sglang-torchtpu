@@ -612,6 +612,10 @@ class TpuEnvs:
     # Per-expert m_rows threshold where W4A8 LHS FP8 activates when LHS_FP8=1
     # (-1 = auto: 128 when tile_m>=128 so m<=64 uses BF16+dual, else 0; set 0 for all-bucket W4A8).
     SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_M = EnvInt(-1)
+    # Opt-in W4A8 activation scaling mode when LHS_FP8=1 inside fused_decode_sparse:
+    # "" = K256 per-block; "perrow" = 1 scale/row on x + 0-sc_h with exact eff_eps RMSNorm;
+    # "statx" = static 4.0/448 x scale (or x_3d_fp8_scale) + 0-sc_h with exact eff_eps.
+    SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE = EnvStr("")
     # Muse Wave-7B: allow DECODE_REPLICA_SLOTS > 0 alongside PREFILL_EPLB_STATS_PATH when
     # PrefillEplbManager._refresh_decode_replicas keeps _fused_decode_rep_* synchronized.
     SGLANG_TPU_MUSE_KERNEL_DECODE_SYNC_PREFILL_EPLB = EnvBool(False)
