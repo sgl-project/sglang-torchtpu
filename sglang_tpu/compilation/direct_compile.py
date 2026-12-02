@@ -1981,6 +1981,44 @@ class _CompiledArtifact:
         names.extend(f"extra[{index}]" for index in range(len(inputs) - len(names)))
         return names
 
+    def _log_view_inputs(
+        self, inputs: Sequence[Any], kv_pool_inputs: Sequence[torch.Tensor]
+    ) -> None:
+        """SGLANG_TPU_DIRECT_COMPILE_LOG_VIEW_INPUTS, once per executable: the
+        bound inputs that are views, non-contiguous or offset. Each one can cost
+        an eager as_strided materialization before the launch; this names them."""
+        from sglang_tpu.envs import envs as tpu_envs
+
+        if not tpu_envs.SGLANG_TPU_DIRECT_COMPILE_LOG_VIEW_INPUTS.get():
+            return
+        views = [
+            (index, tensor)
+            for index, tensor in enumerate(inputs)
+            if isinstance(tensor, torch.Tensor)
+            and (
+                tensor._base is not None
+                or tensor.storage_offset() != 0
+                or not tensor.is_contiguous()
+            )
+        ]
+        names = self._input_names(inputs, kv_pool_inputs) if views else ()
+        logger.info(
+            "[direct_compile] view inputs graph=%s count=%d/%d %s",
+            self.launch_label or "?",
+            len(views),
+            len(inputs),
+            [
+                (
+                    names[index] if index < len(names) else f"#{index}",
+                    tuple(tensor.shape),
+                    tuple(tensor.stride()),
+                    int(tensor.storage_offset()),
+                    tensor._base is not None,
+                )
+                for index, tensor in views[:_EMPTY_NAMES_LOGGED]
+            ],
+        )
+
     def _log_empty_tensors(
         self,
         kind: str,
@@ -2147,6 +2185,7 @@ class _CompiledArtifact:
             self._log_empty_tensors(
                 "inputs", inputs, lambda: self._input_names(inputs, kv_pool_inputs)
             )
+            self._log_view_inputs(inputs, kv_pool_inputs)
 
         if self.rng_device is None:
             runner = self._fast_runner() if self.use_fast_runner else None

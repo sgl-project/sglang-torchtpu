@@ -110,6 +110,13 @@ from sglang_tpu.hooks.pipeline_parallel import (
     skip_spec_op_precompile_without_draft,
 )
 from sglang_tpu.hooks.pp_buffered_kv_budget import reserve_pp_buffered_handoff
+from sglang_tpu.hooks.prefill_refusal_counter import (
+    hook_specs as prefill_refusal_counter_hooks,
+)
+from sglang_tpu.hooks.prefill_refusal_counter import (
+    inner_hook_specs as prefill_refusal_counter_inner_hooks,
+)
+from sglang_tpu.hooks.pysample import hook_specs as pysample_hooks
 from sglang_tpu.hooks.replay_chunk_fit import hook_specs as replay_chunk_fit_hooks
 from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
@@ -512,7 +519,11 @@ HOOKS.extend(dp_prompt_backlog_hooks())
 HOOKS.extend(server_prompt_ids_hooks())
 # Prefill attention-work cap while any DP rank decodes, and shortest-prefill-first
 # (pass-through unless SGLANG_DP_ATTN_WORK_CAP > 0 / SGLANG_PREFILL_SPF=1).
+# Before attn_work_cap: core's SPF hold-back limit, before the cap clips it.
+HOOKS.extend(prefill_refusal_counter_inner_hooks())
 HOOKS.extend(attn_work_cap_hooks())
+# After attn_work_cap: the refusal counter wraps it, so it sees the cap's refusals.
+HOOKS.extend(prefill_refusal_counter_hooks())
 # Shared-memory DP MLP-sync exchange (pass-through unless SGLANG_TPU_DP_SYNC_SHM).
 HOOKS.extend(dp_sync_shm_hooks())
 # Scheduler ingress: control-broadcast handshake via shm + one-poll idle drain check
@@ -540,6 +551,8 @@ HOOKS.extend(mlp_sync_pyints_hooks())
 # DSV4.1 Rust TreeCore on the host (pass-through unless
 # SGLANG_TPU_DSV41_RUST_TREE_CORE).
 HOOKS.extend(rust_tree_core_hooks())
+# Run_batch stack sampler (opt-in diagnostic, SGLANG_TPU_DSV41_PYSAMPLE_HZ).
+HOOKS.extend(pysample_hooks())
 
 _registered = False
 

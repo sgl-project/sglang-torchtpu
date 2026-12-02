@@ -55,6 +55,10 @@ class TpuEnvs:
     # it, a cached list of state slots instead of rebuilding it in every
     # get_state/set_state. Same swap decisions and pool contents.
     SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN = EnvBool(False)
+    # Debug: once per direct_compile executable, log the bound inputs that are
+    # views, non-contiguous or offset (name, shape, stride, offset, is-view): each
+    # can cost an eager as_strided before the launch. Log only.
+    SGLANG_TPU_DIRECT_COMPILE_LOG_VIEW_INPUTS = EnvBool(False)
     # direct_compile launch plan (the DSV4.1 c4 verify binds 1309 inputs): use the
     # artifact's model-input tuple as the launch's static prefix instead of copying
     # it into a fresh list each call, and resolve the per-call tensor leaves with
@@ -1434,6 +1438,17 @@ class TpuEnvs:
     # result; NOT dp_attention_local_control_broadcast) and a one-poll idle check before
     # TP0's zmq drain.
     SGLANG_TPU_INGRESS_SHM = EnvBool(False)
+    # In-process Python stack sampler of the scheduler thread inside run_batch
+    # (hooks/pysample.py); diagnostic. 0 off (nothing registered); else samples per second.
+    SGLANG_TPU_DSV41_PYSAMPLE_HZ = EnvInt(0)
+    # "on_s,off_s": sample only in on phases (measures the sampler's own cost); "0,0" always.
+    SGLANG_TPU_DSV41_PYSAMPLE_DUTY = EnvStr("0,0")
+    # Output directory for pysample-<pid>.jsonl; default $CDK_OUTPUT_DIR/pysample.
+    SGLANG_TPU_DSV41_PYSAMPLE_OUT = EnvStr(None)
+    # With HZ > 0: also sample the rest of the scheduler loop (ingest_requests 60+L,
+    # get_next_batch_to_run 40+L, glue 80+L, exchange_sync_rows records 100+L; see
+    # hooks/pysample.py). Off: unchanged.
+    SGLANG_TPU_DSV41_PYSAMPLE_LOOP = EnvBool(False)
 
     # Prefill attention-work cap per DP rank (attn_work_cap.py,
     # hooks/attn_work_cap.py), in token pairs: while any DP rank decodes, a
@@ -1453,6 +1468,10 @@ class TpuEnvs:
     # 0 turns the fix off.
     SGLANG_TPU_SPF_HOLDBACK_FIX = EnvBool(False)
     SGLANG_TPU_SPF_HOLDBACK_MAX_IDLE_PASSES = EnvInt(4)
+    # Count why prefill passes end with chunk rows unused while requests wait: the
+    # admission rule that refused the pass's last candidate, split by whether the
+    # pass resumed a chunked request (hooks/prefill_refusal_counter.py). Read-only.
+    SGLANG_TPU_PREFILL_REFUSAL_COUNTER = EnvBool(False)
 
     @classmethod
     def names(cls) -> list[str]:
