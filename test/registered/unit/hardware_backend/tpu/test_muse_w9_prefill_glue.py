@@ -5055,6 +5055,54 @@ def test_w47_a3_ulysses_sync_regression_guard_and_aot():
             assert "pallas_ulysses_norm_fp8_range" not in m_xor
             assert f"pallas_ulysses_xor_a2a_gate_wo_ck{ck_xor}_bn8192" in m_xor
 
+    topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+    mesh8 = Mesh(np.array(topo8.devices).reshape(8), ("model",))
+    integration._ops.cache_clear()
+    with (
+        mock.patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_MUSE_KERNEL_A1": "1",
+                "SGLANG_TPU_MUSE_ULYSSES_ASYNC_A2A": "1",
+                "SGLANG_TPU_MUSE_CAUSAL_CHUNK_STREAM": "1",
+            },
+            clear=False,
+        ),
+        mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh8),
+        mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+        tpu_info_for_cpu_export(),
+    ):
+        ops_async8 = integration._ops(
+            16,
+            2,
+            "v10_sp",
+            "v16",
+            True,
+            1e-5,
+            a1_rpa_layout=True,
+            causal_chunk_stream=True,
+            ulysses_async_a2a=True,
+        )
+    integration._ops.cache_clear()
+    fn8 = ops_async8.a3_ulysses_full._init_fn
+    f8 = getattr(torch, "float8_e4m3fn")
+    for ck_xor8 in (512, 1024, 1536, 2048, 3072):
+        jargs8 = _jax_placeholders(
+            (
+                torch.empty((8 * ck_xor8, 1024), dtype=torch.bfloat16),
+                torch.empty((ck_xor8, 8192), dtype=torch.bfloat16),
+                torch.empty((8192, 8192), dtype=f8),
+                torch.empty((1, 8192), dtype=torch.float32),
+            ),
+            mesh=fn8.mesh,
+            partition_specs=fn8.input_partition_specs,
+        )
+        with jax._src.config.export_ignore_forward_compatibility(True):
+            m_xor8 = fn8.exported(*jargs8).mlir_module()
+        assert "pallas_ulysses_norm_fp8_range" not in m_xor8
+        assert f"pallas_ulysses_xor_a2a_gate_wo_ck{ck_xor8}_bn8192" in m_xor8
+
     # Non-div1024 wo_cols preserves async_2c_wo fallback when ULYSSES_ASYNC_A2A=1.
     assert "pallas_ulysses_wo_p512_512_k8192_bn512" in _mlir(
         ops_async16, 1024, wo_cols=512
