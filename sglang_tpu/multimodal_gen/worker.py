@@ -14,7 +14,10 @@ def install_runtime_patches() -> None:
         minimax_h3,
         minimax_h3_qk_norm_rope,
         minimax_h3_ulysses_overlap,
+        noise,
+        qwen_image21,
         rope,
+        wan_animate_2,
         wan_vae,
     )
     from sglang_tpu.patches import _register_aten_fallbacks
@@ -27,8 +30,11 @@ def install_runtime_patches() -> None:
     torch.set_float32_matmul_precision("highest")
     rope.install()
     minimax_h3.install()
+    noise.install()
     minimax_h3_qk_norm_rope.install()
     minimax_h3_ulysses_overlap.install()
+    qwen_image21.install()
+    wan_animate_2.install()
     # Wan VAE decode (wan_vae.py): full-frame mid-block attention; opt-in
     # conv_out padding and decode-scoped XLA options.
     wan_vae.install()
