@@ -112,6 +112,17 @@ tpu_dsv4_hc_split_sinkhorn
   Upstream PR or issue: not filed.
   Remove when: _mix_stats_impl takes hc_split_sinkhorn from get_mhc_ops on
        every platform.
+allow_tpu_dsv4_kv_pool
+  Why: sglang#35594 rejects an out-of-tree platform before
+       KVCacheConfigurator._build_dsv4_kv_pool, since get_kv_pool_cls has no
+       DeepSeek-V4 kind. TPU registers as out-of-tree and builds that pool in
+       build_tpu_dsv4_kv_pool, which the check never lets run.
+  How: AROUND KVCacheConfigurator._build_token_to_kv_pool lifts only the
+       "the DeepSeek-V4 KV pool" check for the call; every other subsystem the
+       builder guards still raises.
+  Upstream PR or issue: not filed.
+  Remove when: get_kv_pool_cls takes a DeepSeek-V4 kind and the TPU platform
+       supplies its pool through it.
 """
 
 from __future__ import annotations
@@ -120,6 +131,22 @@ from typing import Any, Callable, List, Optional
 from unittest.mock import patch
 
 import torch
+
+# Must match the subsystem KVCacheConfigurator._build_token_to_kv_pool passes.
+_DSV4_POOL_SUBSYSTEM = "the DeepSeek-V4 KV pool"
+
+
+def allow_tpu_dsv4_kv_pool(original, kvc, *args, **kwargs):
+    import sglang.srt.mem_cache.kv_cache_configurator as kvc_mod
+
+    reject = kvc_mod.reject_out_of_tree_path
+
+    def reject_except_dsv4_pool(platform, *, subsystem):
+        if subsystem != _DSV4_POOL_SUBSYSTEM:
+            reject(platform, subsystem=subsystem)
+
+    with patch.object(kvc_mod, "reject_out_of_tree_path", reject_except_dsv4_pool):
+        return original(kvc, *args, **kwargs)
 
 
 def build_with_row_reset(
@@ -165,6 +192,22 @@ def build_tpu_dsv4_kv_pool(original, kvc, *args, **kwargs):
             req_to_token_pool=kwargs["req_to_token_pool"],
             tpu_reset=c4_reset,
         )
+
+
+def chain_on_alloc_rows(req_to_token_pool, hook) -> None:
+    """Run ``hook`` after the row-allocation hook the core pool build registered
+    (its C4 ring and request-window resets), if any: the pool takes one hook."""
+    core = req_to_token_pool._on_alloc_rows
+    if core is None:
+        req_to_token_pool.register_on_alloc_rows(hook)
+        return
+
+    def both(rows):
+        core(rows)
+        hook(rows)
+
+    req_to_token_pool._on_alloc_rows = None
+    req_to_token_pool.register_on_alloc_rows(both)
 
 
 def get_tpu_dsv4_bytes_per_swa_token(original, configurator) -> float:
@@ -485,6 +528,11 @@ def hook_specs():
     htk = "sglang.srt.layers.moe.hash_topk.HashTopK"
     dsv4 = "sglang.srt.models.deepseek_v4"
     return [
+        (
+            f"{kvc}._build_token_to_kv_pool",
+            allow_tpu_dsv4_kv_pool,
+            HookType.AROUND,
+        ),
         (
             f"{kvc}._build_dsv4_kv_pool",
             build_tpu_dsv4_kv_pool,

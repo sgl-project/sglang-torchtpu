@@ -10,12 +10,14 @@ the raiden manager is a fake.
 
 import heapq
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -49,6 +51,50 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestPrefillPusher(PrefillPusherFixture, CustomTestCase):
+    def test_metadata_export_failure_declines_before_native_registration(self):
+        self.mgr.export_host_metadata.side_effect = RuntimeError("unsealed source")
+        self.pusher.advance(serving=True)
+        self.mgr.send_victim_push.assert_not_called()
+        self.assertFalse(self.host.transfer.registrations)
+        self.pusher.retire_settled_pushes()
+        self.assertFalse(self.pusher.has_pushes_in_flight())
+        self.assertEqual(self.pusher.stats["declined"], 1)
+
+    def test_pushed_length_uses_current_path_and_preserves_other_candidates(self):
+        """A completed push excludes only that length; a longer current path
+        must remain eligible, and other routes must still be considered."""
+        _, first, tokens, pages, swa = self.pusher._pick_coldest_host_leaf()
+        self.pusher._pushed_len[first] = len(tokens)
+        _, second, second_tokens, _, _ = self.pusher._pick_coldest_host_leaf()
+        self.assertIsNot(first, second)
+        self.pusher._pushed_len[second] = len(second_tokens)
+        self.assertIsNone(self.pusher._pick_coldest_host_leaf())
+        # The remembered push was shorter than the current path. The length
+        # guard must not exclude it solely because this route was pushed before.
+        self.pusher._pushed_len[first] = len(tokens) - 4
+        result = self.pusher._pick_coldest_host_leaf()
+        self.assertIs(result[1], first)
+        self.assertEqual(result[2:], (tokens, pages, swa))
+
+    def test_path_count_matches_raw_tokens_for_capped_and_bigram_keys(self):
+        """Using logical RadixKey lengths would misclassify already-pushed
+        paths when a key has a limit or encodes bigrams."""
+        root = self.cache.tree_core.root_node
+        parent = SimpleNamespace(
+            parent=root,
+            key=RadixKey(token_ids=array("q", [10, 11, 12]), is_bigram=True),
+        )
+        leaf = SimpleNamespace(
+            parent=parent,
+            key=RadixKey(token_ids=array("q", [13, 14, 15]), limit=2),
+        )
+        self.assertNotEqual(len(parent.key) + len(leaf.key), 6)
+        self.assertEqual(
+            radix_host_ops.path_tokens(self.cache, leaf), [10, 11, 12, 13, 14, 15]
+        )
+        self.assertEqual(radix_host_ops.path_token_count(self.cache, leaf), 6)
+        self.assertEqual(radix_host_ops.path_token_count(self.cache, root), 0)
+
     def test_stored_victim_path_evicts_in_the_same_order_on_every_rank(self):
         """A stored victim's path must take unique access stamps, each older
         than every live node. Stamping the whole path with one value tied the
@@ -244,6 +290,16 @@ class TestDecodeReceiver(DecodeReceiverFixture, CustomTestCase):
         self.assertEqual(evictions, [(8, FULL), (3, ComponentType.SWA)])
         self.assertEqual(swa_host.available_size(), 5)
 
+    def test_metadata_restore_failure_frees_settled_landing_without_inserting(self):
+        self.granted()
+        self.mgr.restore_host_metadata.side_effect = ValueError("wrong page count")
+        self.host.transfer.complete("received")
+        self.round()
+        self.assertFalse(self.answered())
+        self.assertEqual(self.host.used, 0)
+        self.assertEqual(host_hit(self.cache, self.c), 0)
+        self.assertEqual(self.receiver.stats["failed"], 1)
+
     def test_push_is_inserted_and_answered_once_its_read_has_landed(self):
         self.granted()
         self.round()
@@ -307,7 +363,10 @@ class TestPrefillQueueHooks(CustomTestCase):
     def test_queue_step_is_driven_before_and_settled_after(self):
         calls = []
         extension = _prefill_end()
-        extension.recall.advance.side_effect = lambda *a, **k: calls.append("recall")
+        extension.recall.advance.side_effect = lambda *a, **k: (
+            calls.append("recall") or True
+        )
+        extension.push._under_host_pressure.return_value = True
         extension.push.advance.side_effect = lambda **k: calls.append("push")
         extension.recall.insert_recalled_host_prefix.side_effect = lambda req: (
             calls.append("insert") or True
@@ -321,9 +380,11 @@ class TestPrefillQueueHooks(CustomTestCase):
         self.assertEqual(result, ["a"])
         self.assertEqual(calls, ["recall", "push", "pop", "insert", "note", "drop"])
         extension.recall.advance.assert_called_once_with(
-            queue.queue, waiting_reqs=["waiting"]
+            queue.queue, waiting_reqs=["waiting"], push_under_pressure=True
         )
-        extension.push.advance.assert_called_once_with(serving=True)
+        extension.push.advance.assert_called_once_with(
+            serving=True, selection_agreed=True
+        )
         extension.recall.insert_recalled_host_prefix.assert_called_once_with("a")
         extension.push.note_decode_of.assert_called_once_with("a", recalled=True)
         extension.recall.drop_departed.assert_called_once_with(queue.queue)
@@ -338,7 +399,9 @@ class TestPrefillQueueHooks(CustomTestCase):
                     dram_offload_hooks._move_bootstrapped(
                         MagicMock(return_value=[]), queue, []
                     )
-                extension.push.advance.assert_called_once_with(serving=running)
+                extension.push.advance.assert_called_once_with(
+                    serving=running, selection_agreed=True
+                )
 
     def test_memory_release_first_lets_go_of_the_pages_of_the_prefill_end(self):
         calls = []

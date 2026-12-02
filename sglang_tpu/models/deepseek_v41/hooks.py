@@ -134,11 +134,11 @@ tpu_dsv41_hasher_forward
        device for its host read order, and the core lookup reads the table
        from a GPU.
   How: AROUND EngramEmbedding.__init__ rejects any other placement on TPU and
-       builds the table with cudaHostRegister and the CUDA device query
-       stubbed out. The V4 compile policy and its forward shim
-       (deepseek_v41/compile_policy.py) hash on the host and stage packed rows
-       via double-buffered async raw DMA; inside the graph
-       EngramHasher.forward returns the staged row ids and
+       builds the table with cudaHostRegister and the GPU row-order probe
+       (sglang#45879) stubbed out. The V4 compile
+       policy and its forward shim (deepseek_v41/compile_policy.py) hash on the
+       host and stage packed rows via double-buffered async raw DMA; inside the
+       graph EngramHasher.forward returns the staged row ids and
        EngramEmbedding.forward unpacks and dequantizes the staged rows.
   Upstream PR or issue: not filed (V4.1 TPU bring-up, PR1).
   Remove when: the device can read host tables, or the in-graph HBM lookup
@@ -489,7 +489,7 @@ def allow_tpu_dsv41_encoder_replay(original, server_args):
         # TPU serves it only when asked for.
         declare_resolution(
             server_args,
-            "allow_tpu_dsv41_encoder_replay",
+            "tpu.allow_tpu_dsv41_encoder_replay",
             enable_decoder_swa_bounded_replay=False,
         )
     with contextlib.ExitStack() as stack:
