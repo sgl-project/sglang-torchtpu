@@ -1126,7 +1126,11 @@ class PlacedExperts(FakeExperts):
         self.quant_method = SimpleNamespace(is_fp4_expert=True)
         self.layer_id = 3
         setattr(self, expert_layout.LAYOUT_RANK_ATTR, rank)
-        setattr(self, expert_layout.FILLED_ATTR, set(range(len(experts))))
+        setattr(
+            self,
+            expert_layout.FILLED_ATTR,
+            {name: dict.fromkeys(range(len(experts)), 1) for name in gmm},
+        )
 
 
 _LAYOUT = {3: [[3, 0], [1, 2]]}  # rank 0 holds experts 3, 0; rank 1 holds 1, 2
@@ -1196,10 +1200,10 @@ def test_placed_layer_refuses_incomplete_load(cpu_op, monkeypatch):
     gmm = _gmm_prepared(E, H, I)
     gate, shared = _parts(torch.bfloat16, seed=4)
     experts = PlacedExperts(gmm, _LAYOUT[3][0], 0)
-    getattr(experts, expert_layout.FILLED_ATTR).discard(1)
+    getattr(experts, expert_layout.FILLED_ATTR)["w2_weight"].pop(1)
     moe = FakeMoE(_config(), gate, experts, shared)
     with op_mod.kernel_override(PlacedReferenceKernel()):
-        with pytest.raises(ValueError, match="1 of 2 layout slots"):
+        with pytest.raises(ValueError, match="'w2_weight': '1 unwritten"):
             op_mod.prepare_moe_layer_for_fused_ep(
                 moe, ep=2, ep_rank=0, multimodal_enabled=False
             )
@@ -1351,6 +1355,28 @@ def test_push_pad_rows_buckets(monkeypatch):
     assert op_mod.push_pad_rows(6, _pad_key(k512, fe.DISPATCH_AUTO, 8)) == 6
     monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS", "")
     assert op_mod.push_pad_rows(6, push) == 6
+
+
+def test_pad_rows_line_prints_under_the_direct_tracer(monkeypatch):
+    """direct_compile sets torch.compiler's is_compiling flag while it traces the
+    served forward: the pad line must still print there (only Dynamo skips it),
+    once per t_local, with used=False when no larger bucket pads."""
+    import torch
+
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS", "16,32")
+    monkeypatch.setattr(op_mod, "_PAD_LOGGED", set())
+    lines = []
+    monkeypatch.setattr(op_mod.logger, "info", lambda fmt, *a: lines.append(fmt % a))
+    monkeypatch.setattr(torch.compiler, "_is_compiling_flag", True)
+    assert torch.compiler.is_compiling() and not torch.compiler.is_dynamo_compiling()
+    push = _pad_key(fe.EXPERT_FORMAT_K512, fe.DISPATCH_PUSH)
+    for t in (6, 6, 48):
+        op_mod.push_pad_rows(t, push)
+    assert lines == [
+        "[moe] site=push_pad_rows used=True t_local=6 rows=16",
+        "[moe] site=push_pad_rows used=False t_local=48 rows=48 "
+        "reason=no larger PAD_ROWS bucket or t_local in the set",
+    ]
 
 
 def test_push_pad_rows_pads_the_op_and_slices(monkeypatch):
@@ -1610,6 +1636,27 @@ def test_layout_tagging_unchanged_with_the_draft_switch_off(monkeypatch):
         assert el.tag_target_layers(model, layout) == 3
     for m in (target, draft, other):
         assert getattr(m.experts, el.LAYOUT_RANK_ATTR) == 1
+
+
+def test_replica_layout_refused_before_load(monkeypatch):
+    """Replica slots only on fused EP layers with slot routing, refused at
+    tagging (before any slot is grown or loaded): a NextN block keeps gmm_v2,
+    and gate routing can't hold an expert twice."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41 import expert_layout as el
+
+    target, draft, other, model = _layout_model(monkeypatch)
+    replica = {0: [[5, 0, 7, 2, 6], [1, 6, 3, 4, 5]]}
+    with tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP.override(False):
+        with pytest.raises(ValueError, match="hash-routed or NextN"):
+            el.tag_target_layers(torch.nn.ModuleList([draft]), replica)
+    with (
+        tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP.override(True),
+        tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_LAYOUT_ROUTING.override("gate"),
+    ):
+        with pytest.raises(ValueError, match="LAYOUT_ROUTING=slot"):
+            el.tag_target_layers(model, replica)
+    assert not hasattr(target.experts, el.LAYOUT_RANK_ATTR)
 
 
 def _draft_block_batch(monkeypatch, *, live_bs, padded_bs, width, dp):
@@ -1988,7 +2035,11 @@ def test_placed_draft_stage_is_refused(monkeypatch):
     gate, shared = _parts(torch.bfloat16)
     stage = _draft_stage(_gmm_prepared(E, H, I), gate, shared, layer_id=0)
     setattr(stage.experts, el.LAYOUT_RANK_ATTR, 0)
-    setattr(stage.experts, el.FILLED_ATTR, {0, 1})
+    setattr(
+        stage.experts,
+        el.FILLED_ATTR,
+        {"w13_weight": {0: 1, 1: 1}, "w2_weight": {0: 1, 1: 1}},
+    )
     with pytest.raises(ValueError, match="logical order"):
         op_mod.prepare_moe_layer_for_fused_ep(
             stage, ep=2, ep_rank=0, multimodal_enabled=False, dspark_draft=True

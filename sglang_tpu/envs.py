@@ -1120,6 +1120,11 @@ class TpuEnvs:
     # the router weight rows and score bias to slot order at load (the kernel
     # sees physical ids, default route; same experts except on exact score ties).
     SGLANG_TPU_DSV41_FUSED_EP_LAYOUT_ROUTING = EnvStr("slot")
+    # A replica layout (a FUSED_EP_LAYOUT shard listing more than experts / EP):
+    # push buckets with at least this many rows a rank route over every copy,
+    # smaller ones over home copies only (a split decode expert costs both
+    # owners a visit). 0: home copies everywhere. No replicas without such a file.
+    SGLANG_TPU_DSV41_FUSED_EP_REPLICA_MIN_ROWS = EnvInt(1024)
     # DeepSeek-V4.1 fused EP expert format: "k512" (default) requantizes the
     # checkpoint's block-32 MXFP4 experts to block 512 (dsv4_mxfp4_moe.py);
     # "k32z" converts them losslessly to K32Z operands (dsv4_mxfp4_k32z.py) in
