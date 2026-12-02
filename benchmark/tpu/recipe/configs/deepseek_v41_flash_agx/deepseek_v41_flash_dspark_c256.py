@@ -171,3 +171,27 @@ apply_universal(
         ),
     },
 )
+
+# Combined c256 set (c256 only): held-match calc_priority on the Rust TreeCore (needs the
+# extension the universal pin names) + the device kernels that engage at c256 + host
+# riders. c256 pair #2
+# (j-f4f55040-ccd1-4f5d-a862, same pod, FAST): product 1.083, paired p90 interactivity
+# 1.036 [1.027, 1.046], median 1.040; boundary device idle 16.9 -> 3.5 ms, T96 decode
+# device -0.52 ms (CSA2 prologue + padding DMA -0.45 ms); 0 failed. Pair #2 also ran
+# IDX_TOPK_PREFETCH, which is not enabled (est. +0.014 ms/step at c256). GSM8K-1319
+# with real acceptance on this set (j-3edfb09d-8040-4a4e-872f): 0.913, accepted length 3.551.
+CONFIG["runtime_env"].update(
+    {
+        "SGLANG_TPU_CALC_PRIORITY_HELD_MATCH": "1",
+        "SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS": "1",
+        "SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE": "1",
+        "SGLANG_TPU_DSV41_CSA2_ORDERED_PROLOGUE": "1",
+        "SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS": "1",
+        "SGLANG_TPU_DSV41_CSA2_PADDING_DMA": "1",
+        "SGLANG_TPU_DIRECT_COMPILE_KV_SWAP": "1",
+        "SGLANG_OPT_COMPILED_OP_STRIDE_CACHE": "1",
+        "SGLANG_TPU_SPEC_HOST_INPUT_MEMO": "1",
+        "SGLANG_TPU_DFLASH_KV_APPENDER_PRUNE_INPUTS": "1",
+        "SGLANG_TPU_DSV41_ENGRAM_FUSED_CASTS": "1",
+    }
+)

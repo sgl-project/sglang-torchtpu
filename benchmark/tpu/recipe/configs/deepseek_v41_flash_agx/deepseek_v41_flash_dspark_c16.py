@@ -139,3 +139,46 @@ apply_universal(
         "SGLANG_TPU_DSV41_SWA_PUBLISH_PLAN": _C16_ENGAGED,
     },
 )
+
+# Combined c16 set (c16 only): device kernels, absmax reuse, router tile, host riders
+# + the launch-prep cut / extend stage and sample cuts +
+# native launch path (MLP-sync caches, compiled tail, slot table, compiled device rows,
+# compiled Engram stage) + KV handback lean / direct prefix cache + skip dead DP uploads /
+# draft emits verify tokens / Engram stage in verify. Single canonical arm
+# j-cb4da87a-2c0b-4e32-b769 vs the published v10 c16 baseline j-ab2d4039-c6e2-4ed1-981a: product 1.135
+# (8.88M vs 7.82M), paired p90 interactivity 1.105 [1.097, 1.114], live1 cycle -2.2 ms.
+# GSM8K-1319 with real acceptance on this set (j-bcbaf46e-cd27-4a9e-99b1): 0.911, accepted
+# length 3.555.
+CONFIG["runtime_env"].update(
+    {
+        "SGLANG_OPT_COMPILED_OP_STRIDE_CACHE": "1",
+        "SGLANG_TPU_DFLASH_KV_APPENDER_PRUNE_INPUTS": "1",
+        "SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN": "1",
+        "SGLANG_TPU_DIRECT_COMPILE_KV_SWAP": "1",
+        "SGLANG_TPU_DSV41_CSA2_GATHER_EXACT_ROWS": "1",
+        "SGLANG_TPU_DSV41_CSA2_ORDERED_PROLOGUE": "1",
+        "SGLANG_TPU_DSV41_CSA2_PADDING_DMA": "1",
+        "SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS": "1",
+        "SGLANG_TPU_DSV41_DECODE_VMEM_SEAM": "1",
+        "SGLANG_TPU_DSV41_DEVICE_ROWS_COMPILED": "1",
+        "SGLANG_TPU_DSV41_DIRECT_PREFIX_CACHE": "1",
+        "SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS": "1",
+        "SGLANG_TPU_DSV41_ENGRAM_FUSED_CASTS": "1",
+        "SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED": "1",
+        "SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY": "1",
+        "SGLANG_TPU_DSV41_EXTEND_SAMPLE_CUT": "1",
+        "SGLANG_TPU_DSV41_EXTEND_STAGE_CUT": "1",
+        "SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS": "1",
+        "SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE": "1",
+        "SGLANG_TPU_DSV41_HOST_PAD_PREP": "1",
+        "SGLANG_TPU_DSV41_LAUNCH_PREP_CUT": "1",
+        "SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS": "1",
+        "SGLANG_TPU_DSV41_ROUTER_1024_ROW_TILE": "1",
+        "SGLANG_TPU_DSV41_SKIP_DEAD_DP_UPLOADS": "1",
+        "SGLANG_TPU_DSV41_SLOT_TABLE_CACHE": "1",
+        "SGLANG_TPU_NATIVE_MLP_SYNC_CACHE": "1",
+        "SGLANG_TPU_NATIVE_MLP_SYNC_SCALAR_CACHE": "1",
+        "SGLANG_TPU_SPEC_COMPILED_TAIL": "1",
+        "SGLANG_TPU_SPEC_HOST_INPUT_MEMO": "1",
+    }
+)

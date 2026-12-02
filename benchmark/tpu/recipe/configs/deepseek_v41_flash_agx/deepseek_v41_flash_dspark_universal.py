@@ -215,7 +215,7 @@ UNIVERSAL_RUNTIME_ENV: dict[str, str] = {
     # bucket; 1920+ stays on SC). Row-gated per bucket (the same TC/SC decision for
     # a given routed-row count at every c); c128 adopted 2026-11-29 by mechanism.
     "SGLANG_TPU_FUSED_MOE_SC_GATHER_MIN_ROWS": "1024",
-    # DSpark draft MoE on fused EP (mk; default-off switch, live rows only, dispatch
+    # DSpark draft MoE on fused EP (default-off switch, live rows only, dispatch
     # from the padded push size; startup fails if no draft layer engages; DSpark
     # drafters only). c128 pair x1.058, paired p90 1.030 [1.028, 1.032]; GSM8K-1319
     # 0.908 (j-8c3f0711) vs 0.914 base (j-ca410cc6), paired diff -0.0061 (5 vs 13
@@ -266,13 +266,19 @@ RUST_TREE_CORE_RUNTIME_ENV: dict[str, str] = {
     # job payload and _EXTENSION overridden to /payload/<file>. _REQUIRED fails
     # startup instead of serving on the Python TreeCore (trees before the flag
     # ignore it: check "Tree Core: RustTpuTreeCore" on all 8 ranks there).
+    # Pin moved 2026-11-30 to the build with the held-match touch API that
+    # SGLANG_TPU_CALC_PRIORITY_HELD_MATCH uses (other calls unchanged), shipped at
+    # /opt/sglang-rust-tree-core-fixa/ in image sha256:
+    # aa6666cf87efb020850d8a9f5397e0bca82fa3f5077f960d15115df367ba1e61 (= b87b6272 + this
+    # file; the previous 001f9b4a build stays at /opt/sglang-rust-tree-core/ for rollback).
+    # c256 pairs j-8788634f / j-f4f55040 ran this file in both lanes.
     "SGLANG_TPU_DSV41_RUST_TREE_CORE": "1",
     "SGLANG_TPU_DSV41_RUST_TREE_CORE_REQUIRED": "1",
     "SGLANG_TPU_DSV41_RUST_TREE_CORE_EXTENSION": (
-        "/opt/sglang-rust-tree-core/mem_cache.cpython-312-x86_64-linux-gnu.so"
+        "/opt/sglang-rust-tree-core-fixa/mem_cache.cpython-312-x86_64-linux-gnu.so"
     ),
     "SGLANG_TPU_DSV41_RUST_TREE_CORE_EXTENSION_SHA256": (
-        "001f9b4a96dc7f12407ce76c2641fd0262630649556e62c6cd848cc4467e0600"
+        "277016365ec6bcec60ea133faf1ff31cc392e6015173246b7bcdd732815a043d"
     ),
 }
 UNIVERSAL_RUNTIME_ENV.update(RUST_TREE_CORE_RUNTIME_ENV)
