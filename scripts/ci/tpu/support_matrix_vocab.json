@@ -49,6 +49,12 @@
     "qwen3-8b": {
       "name": "Qwen3-8B"
     },
+    "qwen3.5-35b-a3b": {
+      "name": "Qwen3.5-35B-A3B"
+    },
+    "qwen3.6-27b": {
+      "name": "Qwen3.6-27B"
+    },
     "qwen3.8-27b": {
       "name": "Qwen3.8-27B"
     },
@@ -60,6 +66,9 @@
       "aliases": [
         "deepseek-r1"
       ]
+    },
+    "deepseek-v4.1-flash": {
+      "name": "DeepSeek-V4.1 Flash"
     },
     "deepseek-v3-1": {
       "name": "DeepSeek-V3.1"
@@ -97,6 +106,7 @@
     "hybrid": "DP attention hybrid (attn-TP>1)",
     "tp": "Tensor parallel",
     "pcp": "Prefill context parallel",
+    "pcp-ring": "Prefill context parallel, ring mode (striped KV cache)",
     "pp": "Pipeline parallel",
     "pd": "PD disaggregation",
     "epd": "EPD (standalone vision encode server)",
@@ -114,6 +124,7 @@
         "hicache"
       ]
     },
+    "unified-kv": "Unified Full/SWA KV pool",
     "l3-file": "HiCache L3 storage (file backend)",
     "logprob": "Prompt logprobs",
     "compile": "torch.compile",
@@ -127,6 +138,7 @@
     "tpu-oot": "Out-of-tree plugin (mode B)",
     "rpa-v3": "RPA v3 attention backend",
     "seq-along-lane": "Batched RPA seq-along-lane layout",
+    "flywheel": "FlyWheel attention backend",
     "normalization": "Multi-host node normalization"
   }
 }

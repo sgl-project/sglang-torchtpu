@@ -79,6 +79,25 @@ class TestSingleTokenMoe(CustomTestCase):
         k = len(ids)
         w = np.random.default_rng(k).random(k).astype(np.float32)
         w /= w.sum()
+
+        # Arrays go in as arguments, not closed-over constants, so cases that
+        # share a shape share one executable (and the compile cache sees the
+        # same HLO across runs). The jit is per call: the spy fires at trace.
+        def moe(x, weights, topk_weights, topk_ids):
+            return _fused_moe_jax(
+                hidden_states=x,
+                **weights,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                w1_bias=None,
+                w2_bias=None,
+                topk=k,
+                activation_name=ACT,
+                global_num_experts=num_global,
+                expert_group_offset=offset,
+                permute_dense_threshold=threshold,
+            )
+
         with (
             tpu_envs.SGLANG_TPU_ENABLE_SINGLE_TOKEN_MOE_KERNEL.override(kernel_on),
             mock.patch.object(
@@ -92,21 +111,12 @@ class TestSingleTokenMoe(CustomTestCase):
                 (lambda *a: True) if force_validated else single_token_moe.validated,
             ),
         ):
-            out = jax.jit(
-                lambda: _fused_moe_jax(
-                    hidden_states=x,
-                    **weights,
-                    topk_weights=jnp.asarray(w[None], jnp.bfloat16),
-                    topk_ids=jnp.asarray(np.asarray(ids)[None], jnp.int32),
-                    w1_bias=None,
-                    w2_bias=None,
-                    topk=k,
-                    activation_name=ACT,
-                    global_num_experts=num_global,
-                    expert_group_offset=offset,
-                    permute_dense_threshold=threshold,
-                )
-            )()
+            out = jax.jit(moe)(
+                x,
+                weights,
+                jnp.asarray(w[None], jnp.bfloat16),
+                jnp.asarray(np.asarray(ids)[None], jnp.int32),
+            )
         return np.asarray(out.astype(jnp.float32)), spy.called
 
     def _check(self, ids, offset, msg, **kw):
@@ -199,6 +209,119 @@ class TestSingleTokenMoe(CustomTestCase):
             x=_x(3584, scale=4.0),
             num_global=4,
         )
+
+
+@unittest.skipUnless(_HAS_TPU, "requires a TPU backend")
+class TestFewTokenMoe(CustomTestCase):
+    """few_token_moe (2..32 tokens, speculative verify) against the gmm_v2 path:
+    each distinct local expert runs every row once, weighted per token."""
+
+    def _run(self, ids, wts, x, weights, offset, num_global, kernel_tokens):
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.moe.pallas import single_token_moe
+        from sglang_tpu.moe.pallas.fused_moe_op import _fused_moe_jax
+
+        k = ids.shape[1]
+
+        def moe(x, weights, topk_weights, topk_ids):
+            return _fused_moe_jax(
+                hidden_states=x,
+                **weights,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                w1_bias=None,
+                w2_bias=None,
+                topk=k,
+                activation_name=ACT,
+                global_num_experts=num_global,
+                expert_group_offset=offset,
+                permute_dense_threshold=512,
+            )
+
+        with (
+            tpu_envs.SGLANG_TPU_FEW_TOKEN_MOE_MAX_TOKENS.override(kernel_tokens),
+            mock.patch.object(
+                single_token_moe,
+                "few_token_moe",
+                wraps=single_token_moe.few_token_moe,
+            ) as spy,
+            mock.patch.object(single_token_moe, "validated", lambda *a: True),
+        ):
+            out = jax.jit(moe)(
+                x,
+                weights,
+                jnp.asarray(wts, jnp.bfloat16),
+                jnp.asarray(ids, jnp.int32),
+            )
+        return np.asarray(out.astype(jnp.float32)), spy.called
+
+    def _check(self, tokens, *, h, n, local, num_global, k, offset, seed, x_scale=0.5):
+        rng = np.random.default_rng(seed)
+        weights = _weights(h, n, local, seed=seed)
+        # Every token mixes local experts (shared across tokens, so experts are
+        # hit by several rows) with other ranks' experts; the last token is a
+        # padding row (TopK's -1) when there are at least 3 tokens.
+        remote = np.setdiff1d(np.arange(num_global), np.arange(offset, offset + local))
+        ids = np.stack(
+            [
+                rng.permutation(
+                    np.r_[
+                        offset + rng.choice(local, k // 2, replace=False),
+                        rng.choice(remote, k - k // 2, replace=False),
+                    ]
+                )
+                for _ in range(tokens)
+            ]
+        )
+        if tokens >= 3:
+            ids[-1] = -1
+        wts = rng.random((tokens, k)).astype(np.float32)
+        wts /= wts.sum(-1, keepdims=True)
+        x = jnp.asarray(rng.standard_normal((tokens, h)) * x_scale, jnp.bfloat16)
+        args = (ids, wts, x, weights, offset, num_global)
+        ref, ref_ran = self._run(*args, kernel_tokens=0)
+        got, ran = self._run(*args, kernel_tokens=32)
+        msg = f"{tokens=} {h=} {n=}"
+        self.assertFalse(ref_ran, msg)
+        self.assertTrue(ran, f"kernel did not run: {msg}")
+        self.assertEqual(got.shape, ref.shape, msg)
+        rel = np.linalg.norm(got - ref) / np.linalg.norm(ref)
+        self.assertLess(float(rel), 1e-2, msg)
+        if tokens >= 3:
+            np.testing.assert_array_equal(got[-1], np.zeros(h, np.float32))
+
+    def test_matches_gmm_path(self):
+        for tokens in (2, 8, 32):
+            with self.subTest(tokens=tokens):
+                self._check(
+                    tokens, h=H, n=N, local=LOCAL, num_global=GLOBAL, k=K,
+                    offset=LOCAL, seed=tokens,
+                )  # fmt: skip
+
+    def test_kimi_k3_shard_shape(self):
+        """K=3584 latent, N=768 shard, top-16 of 896 (TP32 / EP8 offsets), with
+        a larger activation so SiTU saturates; 8 tokens = one bs1 verify."""
+        self._check(
+            8, h=K3_H, n=K3_N, local=K3_LOCAL, num_global=K3_GLOBAL, k=K3_K,
+            offset=K3_LOCAL * 2, seed=3, x_scale=4.0,
+        )  # fmt: skip
+
+    def test_off_keeps_gmm_path(self):
+        rng = np.random.default_rng(0)
+        ids = np.stack([rng.choice(GLOBAL, K, replace=False) for _ in range(4)])
+        wts = np.full((4, K), 1.0 / K, np.float32)
+        x = jnp.asarray(rng.standard_normal((4, H)), jnp.bfloat16)
+        _, ran = self._run(ids, wts, x, _weights(H, N, LOCAL), LOCAL, GLOBAL, 0)
+        self.assertFalse(ran)
+
+    def test_above_cap_keeps_gmm_path(self):
+        # 33 tokens exceed FEW_TOKENS_MAX (32) even when the switch allows more.
+        rng = np.random.default_rng(1)
+        ids = np.stack([rng.choice(GLOBAL, K, replace=False) for _ in range(33)])
+        wts = np.full((33, K), 1.0 / K, np.float32)
+        x = jnp.asarray(rng.standard_normal((33, H)), jnp.bfloat16)
+        _, ran = self._run(ids, wts, x, _weights(H, N, LOCAL), LOCAL, GLOBAL, 64)
+        self.assertFalse(ran)
 
 
 if __name__ == "__main__":

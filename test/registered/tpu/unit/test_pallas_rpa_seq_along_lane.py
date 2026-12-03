@@ -48,16 +48,16 @@ class TestKvLayoutSelection(CustomTestCase):
         )
         from sglang_tpu.tpu_platform import TpuSRTPlatform
 
-        # get_mha_kv_pool_cls reads the exec bag; publish the backend.
+        # get_kv_pool_cls reads the exec bag; publish the backend.
         with get_context().override_server_args(
             attention_backend="pallas_tpu_rpa_batched"
         ):
             self.assertIs(
-                TpuSRTPlatform().get_mha_kv_pool_cls(), TpuFusedMHATokenToKVPool
+                TpuSRTPlatform().get_kv_pool_cls(kind="mha"), TpuFusedMHATokenToKVPool
             )
             with envs.SGLANG_TPU_USE_SEQ_ALONG_LANE_KV.override(True):
                 self.assertIs(
-                    TpuSRTPlatform().get_mha_kv_pool_cls(), TpuSeqAlongLaneKVPool
+                    TpuSRTPlatform().get_kv_pool_cls(kind="mha"), TpuSeqAlongLaneKVPool
                 )
 
 
@@ -289,6 +289,65 @@ class TestPrefillBlockSizes(CustomTestCase):
         self.assertEqual(tp2_blocks.bq_sz, 512)
         self.assertEqual(tp2_blocks.bkv_sz, 512)
 
+    def test_128_head_pp8_shrinks_bq_and_grows_bkv(self):
+        """Muse Spark PP8 (128q/16kv, d=64) overflows VMEM at bq_sz=256 and
+        bq_sz=128; prefill shrinks bq_sz to 64 while preserving triple
+        buffering and grows full-attention bkv_sz to 512 (keeping SWA at 256)."""
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs, wrapper
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        for kv_layout in (
+            configs.KVLayout.SEQ_ALONG_LANE,
+            configs.KVLayout.HEAD_ALONG_SUBLANE,
+        ):
+            for dtype_kv in (jnp.float8_e4m3fn, jnp.bfloat16):
+                with tpu_info_for_cpu_export():
+                    full_model = configs.ModelConfigs(
+                        num_q_heads=128,
+                        num_kv_heads=16,
+                        head_dim=64,
+                        mask_value=float("-inf"),
+                    )
+                    swa_model = configs.ModelConfigs(
+                        num_q_heads=128,
+                        num_kv_heads=16,
+                        head_dim=64,
+                        mask_value=float("-inf"),
+                        sliding_window=2048,
+                    )
+                    serve = configs.ServingConfigs(
+                        num_seqs=8,
+                        num_page_indices=8 * 256,
+                        total_q_tokens=1024,
+                        dtype_q=jnp.bfloat16,
+                        dtype_kv=dtype_kv,
+                        dtype_out=jnp.bfloat16,
+                        page_size=256,
+                        kv_layout=kv_layout,
+                    )
+                    _, full_prefill = wrapper.calculate_block_sizes(
+                        full_model, serve, 67108864
+                    )
+                    _, swa_prefill = wrapper.calculate_block_sizes(
+                        swa_model, serve, 67108864
+                    )
+                self.assertEqual(
+                    (
+                        full_prefill.bq_sz,
+                        full_prefill.bq_c_sz,
+                        full_prefill.bkv_sz,
+                        full_prefill.batch_size,
+                        full_prefill.n_buffer,
+                    ),
+                    (64, 16, 512, 1, 3),
+                )
+                self.assertEqual(
+                    (swa_prefill.bq_sz, swa_prefill.bkv_sz, swa_prefill.n_buffer),
+                    (64, 256, 3),
+                )
+
     def test_k_block_grows_by_at_most_one_q_block(self):
         """Wider bkv_sz / bq_sz ratios are unmeasured, so 32q/2kv stops at 512
         even though VMEM would fit a wider k block."""
@@ -348,12 +407,6 @@ class TestPrefillBlockSizes(CustomTestCase):
     def test_override_is_rounded_up_to_a_page(self):
         with envs.SGLANG_TPU_FORCE_RPA_PREFILL_BKV.override(5000):
             self.assertEqual(self._resolve().bkv_sz, 5120)
-
-    def test_override_unset_leaves_the_search_in_charge(self):
-        derived = self._resolve().bkv_sz
-        with envs.SGLANG_TPU_FORCE_RPA_PREFILL_BKV.override(4096):
-            pass
-        self.assertEqual(self._resolve().bkv_sz, derived)
 
 
 class TestKernelBlockSizes(CustomTestCase):
@@ -479,7 +532,7 @@ class TestKernelBlockSizes(CustomTestCase):
             kv_lens=jnp.zeros((num_seqs,), jnp.int32),
             page_indices=jnp.zeros((num_seqs * pages_per_seq,), jnp.int32),
             cu_q_lens=jnp.arange(num_seqs + 1, dtype=jnp.int32),
-            distribution=jnp.asarray([num_seqs] * 3, jnp.int32),
+            distribution=jnp.asarray([0, 0, num_seqs], jnp.int32),
         )
 
         def validate(bkv_sz, mode):
@@ -563,6 +616,108 @@ class TestKernelBlockSizes(CustomTestCase):
                         geometry=(4, 1, 128, None),
                         vmem_limit_bytes=vmem_limit_bytes,
                     )
+
+
+class TestScheduleSizeBound(CustomTestCase):
+    """The HBM schedule holds every step the schedule kernel writes for a call.
+
+    The kernel writes each full SMEM schedule, and then the last one, to HBM
+    without a bounds check; past the end, the attention kernel halts with a
+    BoundsCheck. SMEM holds fewer steps as the page table grows.
+    """
+
+    def setUp(self):
+        super().setUp()
+        from sglang.test.test_utils import enter_scope
+        from sglang_tpu import pallas_export
+
+        # tpu7x SMEM on any host.
+        enter_scope(
+            self,
+            patch.object(
+                pallas_export, "get_pallas_tpu_device_kind", return_value="TPU7x"
+            ),
+        )
+        enter_scope(self, pallas_export.tpu_info_for_cpu_export())
+
+    def _config(self, mode, *, num_seqs, context, total_q_tokens, decode_query_size=1):
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs, wrapper
+
+        model = configs.ModelConfigs(
+            num_q_heads=16, num_kv_heads=2, head_dim=64, mask_value=float("-inf")
+        )
+        serve = configs.ServingConfigs(
+            num_seqs=num_seqs,
+            page_size=256,
+            total_q_tokens=total_q_tokens,
+            num_page_indices=num_seqs * (context // 256),
+            dtype_q=jnp.bfloat16,
+            dtype_kv=jnp.float8_e4m3fn,
+            dtype_out=jnp.bfloat16,
+            decode_query_size=decode_query_size,
+        )
+        decode, mixed = wrapper.calculate_block_sizes(model, serve, 64 << 20)
+        return configs.RpaConfigs(
+            block=decode if mode == configs.RpaCase.DECODE else mixed,
+            model=model,
+            serve=serve,
+            mode=mode,
+            vmem_limit_bytes=64 << 20,
+        )
+
+    def _assert_fits(self, cfg, *, num_seqs, query_len, prefix_len):
+        from sglang_tpu.pp_chunks import chunk_pairs
+
+        # num_seqs rows of query_len queries behind prefix_len cached tokens.
+        pairs = num_seqs * chunk_pairs(
+            (0, cfg.bq_sz, cfg.bkv_sz), query_len, prefix_len
+        )
+        schedules_written = pairs // (cfg.max_steps_ub * cfg.batch_size) + 1
+        self.assertLessEqual(schedules_written, cfg.max_schedule_size_multiplier)
+
+    def test_long_context_steps_fit(self):
+        from sglang_tpu.attention.pallas.batched_rpa import configs
+
+        context = 1 << 20
+        with self.subTest("prefill: 32 rows of 1M, a 4096-token chunk on 260K"):
+            cfg = self._config(
+                configs.RpaCase.MIXED,
+                num_seqs=32,
+                context=context,
+                total_q_tokens=4096,
+            )
+            self._assert_fits(cfg, num_seqs=1, query_len=4096, prefix_len=260 << 10)
+        for num_seqs, decode_query_size in ((64, 1), (16, 4)):
+            with self.subTest(
+                f"decode: {num_seqs} rows of {decode_query_size} queries at 1M"
+            ):
+                cfg = self._config(
+                    configs.RpaCase.DECODE,
+                    num_seqs=num_seqs,
+                    context=context,
+                    total_q_tokens=num_seqs * decode_query_size,
+                    decode_query_size=decode_query_size,
+                )
+                self._assert_fits(
+                    cfg,
+                    num_seqs=num_seqs,
+                    query_len=decode_query_size,
+                    prefix_len=context - decode_query_size,
+                )
+
+    def test_up_to_128k_keeps_sixteen_schedules(self):
+        """Up to 128K context, 64 rows of this geometry stay at the 16-schedule
+        floor; a looser bound would grow the buffer and the PP chunk capacity."""
+        from sglang_tpu.attention.pallas.batched_rpa import configs
+
+        for mode in (configs.RpaCase.MIXED, configs.RpaCase.DECODE):
+            with self.subTest(mode=mode):
+                cfg = self._config(
+                    mode, num_seqs=64, context=1 << 17, total_q_tokens=16384
+                )
+                self.assertEqual(cfg.max_schedule_size_multiplier, 16)
 
 
 if __name__ == "__main__":

@@ -52,6 +52,53 @@ class ModelConfigs:
         return self.num_q_heads // self.num_kv_heads
 
 
+class AttentionScope(enum.StrEnum):
+    """Which KV positions to attend to.
+
+    FULL:            attend all positions (default).
+    CACHE_ONLY:      attend only cached tokens, skip new tokens.
+    NEW_TOKENS_ONLY: attend only new tokens, skip cached tokens. The KV index
+                     space is the sequence's global positions (``kv_lens`` is
+                     the full length, the last ``q_len`` of it new), the cached
+                     pages are not attended, and the new tokens are written
+                     back as in FULL. HEAD_ALONG_SUBLANE fetches none of the
+                     cached pages; SEQ_ALONG_LANE writes back whole pages, so
+                     it fetches the cached head of the page the first new
+                     token shares (and nothing else) to write it back intact.
+                     With ``cp_group_size`` the cache is page-striped, so the
+                     write of each new token goes to its owner rank's stripe
+                     slot (``page // cp`` on rank ``page % cp``) and only the
+                     owner issues it (and, under SEQ_ALONG_LANE, fetches the
+                     shared page's head); a single-token row is left
+                     unprocessed (output untouched, LSE -inf), its token being
+                     the STRIPED launch's to attend and write.
+    STRIPED:         decode under decode context parallelism in one launch:
+                     attend this rank's page stripe of the cache plus the
+                     sequence's new token when this rank owns its page. The
+                     caller passes kv_new_lens / update_kv_cache as 1
+                     on the owner and 0 elsewhere; the new token is stitched
+                     and written at the end of the stripe, which is exactly
+                     its slot because the owner's stripe ends on that page.
+                     Decode-only (one query per sequence); the mask attends
+                     every key of the stripe, so no causal offset is needed.
+    """
+
+    FULL = enum.auto()
+    CACHE_ONLY = enum.auto()
+    NEW_TOKENS_ONLY = enum.auto()
+    STRIPED = enum.auto()
+
+    @property
+    def walks_cache_stripe(self) -> bool:
+        """Whether the KV index space of this call is one rank's page stripe."""
+        return self in (AttentionScope.CACHE_ONLY, AttentionScope.STRIPED)
+
+    @property
+    def skips_cached_keys(self) -> bool:
+        """Whether cached keys are left unfetched and masked out."""
+        return self == AttentionScope.NEW_TOKENS_ONLY
+
+
 class KVLayout(enum.StrEnum):
     """Represents the different layouts for KV cache.
 
@@ -79,12 +126,31 @@ class ServingConfigs:
     scale_v: int | None = None
     kv_layout: KVLayout = KVLayout.HEAD_ALONG_SUBLANE
     smem_fraction_limit_for_schedule_generation: float = 0.33
+    # A floor: RpaConfigs.max_schedule_size_multiplier grows it to fit every step.
     max_schedule_size_multiplier: int = 16
+    decode_query_size: int = 1
     # Context-parallel modes; see `wrapper.ragged_paged_attention`.
     cache_only: bool = False
     skip_kv_write: bool = False
     return_lse: bool = False
     cp_group_size: int | None = None
+    attention_scope: AttentionScope = AttentionScope.FULL
+    # Prefill tiles, env-gated in the wrapper. Exact: tiles whose every key
+    # precedes every query (and lies inside the sliding window) skip the mask,
+    # a power-of-two sm_scale folded into q.
+    skip_full_tile_mask: bool = False
+    # exp2 with log2e folded into the q scale.
+    exp2_softmax: bool = False
+    # Row sums from ones rows appended to V (l rides in the accumulator).
+    ones_v: bool = False
+    # Transposed scores with split fp8 q (see transposed.py), where use_transposed holds.
+    transposed: bool = False
+
+    def __post_init__(self):
+        if self.cache_only and self.attention_scope == AttentionScope.FULL:
+            object.__setattr__(self, "attention_scope", AttentionScope.CACHE_ONLY)
+        elif self.attention_scope == AttentionScope.CACHE_ONLY and not self.cache_only:
+            object.__setattr__(self, "cache_only", True)
 
     @property
     def pages_per_seq(self) -> int:
@@ -113,6 +179,12 @@ class RpaCase(enum.StrEnum):
     - DECODE: Sequences are in decode-only mode (q_len = 1).
     - PREFILL: Sequences are in prefill-only mode (q_len > 1, static).
     - MIXED: Sequences can be a mix of prefill and decode (q_len > 1, dynamic).
+
+    A batch lists its MIXED sequences first, then PREFILL, then DECODE, and
+    ``distribution`` holds the cumulative counts in that order:
+    ``[n_mixed, n_mixed + n_prefill, total]``. This is the order SGLang's
+    scheduler produces (prefill chunks first, running decode rows appended
+    after them), so a mixed batch needs no permutation of its rows.
     """
 
     DECODE = enum.auto()
@@ -132,11 +204,11 @@ class RpaCase(enum.StrEnum):
     ) -> tuple[jax.typing.ArrayLike, jax.typing.ArrayLike]:
         assert distribution.shape == (3,)
         match self:
-            case RpaCase.DECODE:
+            case RpaCase.MIXED:
                 return 0, distribution[0]
             case RpaCase.PREFILL:
                 return distribution[0], distribution[1]
-            case RpaCase.MIXED:
+            case RpaCase.DECODE:
                 return distribution[1], distribution[2]
 
 
@@ -212,6 +284,24 @@ class RpaConfigs:
         num_lanes = pltpu.get_tpu_info().num_lanes
         max_steps_ub = max(1, max_steps_ub // num_lanes) * num_lanes
         return int(max_steps_ub)
+
+    def local_kv_cache_len(self, global_kv_cache_len, rank):
+        """This call's cache length in its own KV index space. CP only.
+
+        The cache is page-striped across the CP group, so a cache-phase call walks
+        only one rank's stripe.
+        """
+        if (
+            self.serve.cp_group_size is None
+            or not self.serve.attention_scope.walks_cache_stripe
+        ):
+            return global_kv_cache_len
+        return utils.cp_local_cache_len(
+            global_kv_cache_len,
+            self.serve.cp_group_size,
+            rank,
+            self.serve.page_size,
+        )
 
     @property
     def bkv_p(self) -> int:
@@ -365,16 +455,95 @@ class RpaConfigs:
 
     @property
     def acc_scratch_shape(self):
+        # ones_v: the head in the low lanes, the row sum l in the lanes above it.
+        width = self.acc_width if self.serve.ones_v else self.aligned_kv_head_dim
         return (
             self.model.num_kv_heads,
             self.block.bq_sz * self.aligned_num_q_heads_per_kv_head,
-            self.aligned_kv_head_dim,
+            width,
+        )
+
+    @property
+    def acc_width(self) -> int:
+        return pltpu.get_tpu_info().num_lanes
+
+    @property
+    def use_transposed(self) -> bool:
+        # One sequence per tile, compute blocks of whole lane vregs, the head
+        # inside half a vreg so O^T pads to one lane tile at the store.
+        num_lanes = pltpu.get_tpu_info().num_lanes
+        return (
+            self.serve.transposed
+            and self.mode != RpaCase.DECODE
+            and self.batch_size == 1
+            and self.bq_sz > 1
+            and self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE
+            and (self.bq_c_sz * self.aligned_num_q_heads_per_kv_head) % num_lanes == 0
+            and self.aligned_kv_head_dim * 2 <= num_lanes
+        )
+
+    @property
+    def mt_scratch_shape(self):
+        return (
+            self.model.num_kv_heads,
+            1,
+            self.block.bq_sz * self.aligned_num_q_heads_per_kv_head,
+        )
+
+    @property
+    def acct_scratch_shape(self):
+        # O^T rows, then one bf16 sublane tile of row sums (ones rows in V^T).
+        num_sublanes = pltpu.get_tpu_info().num_sublanes
+        return (
+            self.model.num_kv_heads,
+            self.aligned_kv_head_dim + 2 * num_sublanes,
+            self.block.bq_sz * self.aligned_num_q_heads_per_kv_head,
+        )
+
+    @property
+    def qt_scratch_shape(self):
+        # Q^T as fp8 hi and lo terms stacked along the contraction.
+        return (
+            self.model.num_kv_heads,
+            2 * self.aligned_kv_head_dim,
+            self.block.bq_sz * self.aligned_num_q_heads_per_kv_head,
         )
 
     @property
     def max_schedule_size_multiplier(self) -> int:
-        # By default, setting an upper bound of ~5x the SMEM capacity on schedule.
-        return self.serve.max_schedule_size_multiplier
+        """HBM schedule length, in SMEM schedules of ``max_steps_ub`` steps."""
+        # The schedule kernel writes a whole SMEM schedule to HBM each time it
+        # fills and once more at the end, with no bounds check.
+        return max(
+            self.serve.max_schedule_size_multiplier,
+            self.max_schedule_steps // self.max_steps_ub + 1,
+        )
+
+    @property
+    def max_schedule_steps(self) -> int:
+        """Most schedule steps an input of these static shapes can produce."""
+        kv_len = self.serve.pages_per_seq * self.serve.page_size
+        if self.serve.attention_scope.skips_cached_keys:
+            # Only the k blocks holding new tokens, a span that may start mid-block.
+            # Under CP its positions are global, past this rank's stripe table.
+            kv_len = self.serve.total_q_tokens + self.bkv_sz - 1
+        elif (
+            self.serve.skip_kv_write
+            and self.serve.attention_scope == AttentionScope.FULL
+        ):
+            # New keys that are not written come from k/v, after the cached ones.
+            kv_len += self.serve.total_q_tokens
+        # Each q block visits a k block at most once.
+        num_k = pl.cdiv(kv_len, self.bkv_sz)
+        if self.mode == RpaCase.DECODE:
+            # A decode sequence carries at most decode_query_size queries.
+            num_q = self.serve.num_seqs * pl.cdiv(
+                self.serve.decode_query_size, self.bq_sz
+            )
+        else:
+            # Every sequence ends in at most one partial q block.
+            num_q = pl.cdiv(self.serve.total_q_tokens, self.bq_sz) + self.serve.num_seqs
+        return pl.cdiv(num_q * num_k, self.batch_size)
 
     def validate_inputs(
         self,
@@ -481,13 +650,6 @@ class RpaConfigs:
                 f" {self.serve.page_size=} when the kernel reads cached pages."
             )
 
-        if (
-            self.serve.cache_only
-            and self.serve.kv_layout != KVLayout.HEAD_ALONG_SUBLANE
-        ):
-            # SEQ_ALONG_LANE fetches whole pages, so the stale tail of a shard's
-            # last page would reach p * v unmasked.
-            raise NotImplementedError("cache_only requires HEAD_ALONG_SUBLANE.")
         num_lanes = pltpu.get_tpu_info().num_lanes
         if self.serve.return_lse and self.aligned_num_q_heads_per_kv_head > num_lanes:
             raise ValueError(
@@ -497,8 +659,11 @@ class RpaConfigs:
         if self.serve.cp_group_size is not None:
             if self.serve.cp_group_size < 1:
                 raise ValueError(f"Expected {self.serve.cp_group_size=} >= 1.")
-            if not self.serve.cache_only:
-                raise ValueError("cp_group_size requires cache_only.")
+            if self.serve.attention_scope == AttentionScope.FULL:
+                raise ValueError(
+                    "Context Parallel does not support AttentionScope.FULL"
+                    " where cache is sharded."
+                )
             if cp_rank is None or kv_lens_global is None:
                 raise ValueError("cp_group_size requires cp_rank and kv_lens_global.")
             if cp_rank.shape != (1,) or cp_rank.dtype != jnp.int32:
@@ -509,5 +674,15 @@ class RpaConfigs:
                 raise ValueError(
                     f"Expected int32 {kv_lens_global.shape=} to be {kv_lens.shape}."
                 )
+        elif self.serve.attention_scope == AttentionScope.STRIPED:
+            raise ValueError("AttentionScope.STRIPED requires cp_group_size.")
         elif cp_rank is not None or kv_lens_global is not None:
             raise ValueError("cp_rank and kv_lens_global require cp_group_size.")
+
+        if self.serve.attention_scope == AttentionScope.STRIPED:
+            if self.serve.decode_query_size != 1:
+                raise ValueError(
+                    "AttentionScope.STRIPED requires decode_query_size == 1, got"
+                    f" {self.serve.decode_query_size=}; use the CACHE_ONLY +"
+                    " NEW_TOKENS_ONLY pair for multi-token decode."
+                )

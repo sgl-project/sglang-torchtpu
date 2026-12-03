@@ -306,6 +306,11 @@ class PPWave:
             )
         return self.unpack(self._launch(self._take_pending()))
 
+    def receive_batch(self, batch: Any) -> dict[str, torch.Tensor] | None:
+        """receive() for the scheduler, which hands every hand-off the batch;
+        the wave's buffer does not depend on it."""
+        return self.receive()
+
     def unpack(self, x: Payload) -> dict[str, torch.Tensor]:
         """The forward's inputs from one received buffer."""
         return {self.KEYS[0]: x, self.KEYS[1]: self.zero}
@@ -463,6 +468,15 @@ class PPAuxWave(PPWave):
 
     def probe_blocks(self, got: dict[str, torch.Tensor]) -> list[torch.Tensor]:
         return super().probe_blocks(got) + [got[AUX_HIDDEN_STATES_PROXY_KEY]]
+
+
+def pp_transfer_hidden_size(model_config: Any) -> int:
+    """Width of the activations a pipeline stage hands on: every mHC stream
+    (``ModelConfig.hc_hidden_size``) for a model that runs mHC, which only its
+    last layer contracts, else the hidden size."""
+    return int(
+        getattr(model_config, "hc_hidden_size", None) or model_config.hidden_size
+    )
 
 
 def num_relayed_aux_slots(config: SpecAuxHiddenStateConfig, model: nn.Module) -> int:

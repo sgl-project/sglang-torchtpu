@@ -100,8 +100,10 @@ go on a third engine with `max_blocks=1`. Each side maps its request's
 decode may use different checkpoint widths. The state row rides the `BLOCKS`
 reply and is read as `state:<room>` alongside the whole read (or the closing
 read of a chunked transfer); a full prefix hit still moves it, since state
-cannot be rebuilt from cached KV. Push-resharding and pipeline transfer raise
-`NotImplementedError` for these models.
+cannot be rebuilt from cached KV. Push-resharding raises `NotImplementedError`
+for these models; the pipeline transfer moves their state from a
+tensor-parallel prefill to an attention-DP decode only (see
+"Tensor-parallel prefill to attention-DP decode").
 
 ## Scope (v1)
 
@@ -112,22 +114,23 @@ chunk-cache mode.
 Symmetric attn TP uses the pull path; `dst_tp < src_tp` uses the
 push-resharding path above. Needs `tpu_sync` built against the same `torch_tpu`
 as this fork (tpu-sync `build.sh`). Not covered: MLA under push-resharding,
-NSA, Mamba/GDN/KDA under push-resharding or pipeline transfer, speculative draft
-KV, decode prefix-cache reuse, `dst_tp > src_tp`.
+NSA, Mamba/GDN/KDA under push-resharding or between pipeline stages, speculative
+draft KV, decode prefix-cache reuse, `dst_tp > src_tp`.
 
 ## Tunables (env)
 
 | Env | Default | Meaning |
 |-----|---------|---------|
-| `SGLANG_RAIDEN_PIPELINE_TRANSFER` | `0` | named layer pools for a PP producer and a DP, TP, or matching-PP consumer; set to `1` on a decode that is not itself a pipeline |
+| `SGLANG_RAIDEN_PIPELINE_TRANSFER` | `0` | named layer pools for a PP producer and a DP, TP, or matching-PP consumer; set to `1` on a decode that is not itself a pipeline. Set to `1` on both a tensor-parallel prefill and its attention-DP decode to move a split sparse-MLA pool and KDA state between them |
 | `SGLANG_RAIDEN_KV_PORT` | `31000` | base control port, kept clear of the default serving ports; local rank uses `base + 6*node_worker_rank` over every PP/CP/DP replica's TP ranks (data = `+1`, SWA engine control/data = `+2`/`+3`, GDN state engine control/data = `+4`/`+5`) |
-| `SGLANG_RAIDEN_HOST_POOL_GB` | `24` | host staging budget in GiB per node, split across local ranks. Each rank sizes all of its engines together (see below). Each engine gets at least one slot; when one max-length transfer does not fit, it still gets one slot, over the budget, and logs a warning with both sizes |
+| `SGLANG_RAIDEN_HOST_POOL_GB` | `64` | host staging budget in GiB per node, split across local ranks. Each rank sizes all of its engines together (see below). Each engine gets at least one slot; when one max-length transfer does not fit, it still gets one slot, over the budget, and logs a warning with both sizes |
 | `SGLANG_TPU_RAIDEN_STAGING_LAYERS` | `8` | host layer buffers across the full-attention and SWA engines, split by their layer counts with at least one each (`8` gives Muse Spark 2 + 6). `0` keeps full mirrors, which asymmetric TP needs on prefill and decode |
 | `SGLANG_RAIDEN_MAX_BLOCKS` | `0` (auto) | full-attention max pages/request; auto = `ceil(context_len/page_size)` |
 | `SGLANG_RAIDEN_SWA_MAX_BLOCKS` | `0` (auto) | SWA max pages/request; auto includes one page for an unaligned window start |
 | `SGLANG_RAIDEN_MAX_MODEL_LEN` | `8192` | fallback when `--context-length` is unset |
 | `SGLANG_RAIDEN_CHUNK_TRANSFER_TIMEOUT_S` | `60` | raiden deadline of each KV chunk transfer (the closing read counts as a chunk; not the whole request; `SGLANG_RAIDEN_TIMEOUT_S` is a deprecated alias), set the same on prefill and decode: the prefill keeps a read registered for this long after announcing it and then releases its pages; a decode read that waited longer than this for a staging slot is failed instead of pulled |
 | `SGLANG_RAIDEN_LISTENER_START_READ` | `1` | decode only: the listener thread starts a request's next read as soon as the prefill announces it, instead of waiting for the next scheduler poll; `0` starts reads only on the poll. Admission is unchanged and completion is still detected by the poll. Pipeline and resharded transfers are unaffected |
+| `SGLANG_RAIDEN_LISTENER_SWEEP_INTERVAL_S` | `1` | decode only, with `SGLANG_RAIDEN_LISTENER_START_READ`: seconds between listener sweeps that settle finished reads and start queued chunks once the scheduler has gone that long without draining, so a stalled scheduler does not let queued chunks outwait the transfer deadline. Must be > 0 and below `SGLANG_RAIDEN_CHUNK_TRANSFER_TIMEOUT_S` |
 | `SGLANG_RAIDEN_DYNAMIC_HOST_STAGING` | `1` | raiden seats each transfer in its own pages of the pool pinned at startup; resharding stages each plan in its own host blocks instead of shadowing the device KV pool. Setting `0` keeps fixed slots, where every transfer takes a whole max-length slot, and rejects asymmetric resharding, which needs per-transfer staging. Passed to raiden as `TPU_RAIDEN_DYNAMIC_HOST_STAGING`; that old name still works but is deprecated |
 | `TPU_PREMAPPED_BUFFER_SIZE` | `4 GiB` (set by the TPU platform) | libtpu's premapped DMA buffer. Raiden builds that stage through libtpu's host allocator (full-mirror staging; tpu-sync before [49d29c0f](https://github.com/google/tpu-sync/commit/49d29c0fc07046bcda8640c3841c579665e93e24), including builds with PP pool resharding) carve each rank's host staging out of it, and staging past the buffer is DMA-mapped as each copy lands, which stalls the decode steps. Set it per rank above the rank's staging (`mirror_peak_bytes` in the `Raiden pipeline ready` line, about the rank's share of `SGLANG_RAIDEN_HOST_POOL_GB`; the pipeline warns when the buffer is smaller). Builds from 49d29c0f on DMA-map their staging when allocating it and do not draw on this buffer |
 
@@ -145,11 +148,11 @@ Each rank's budget sizes all of its engines together:
   `--disaggregation-decode-extra-slots`, since a rank cannot claim more, so
   staging RAM can stay below the budget.
 - The `host staging` log line reports the plan, for example
-  `slots=[9, 72] layers=[2, 6] of [16, 46]` for Muse Spark at TP16 on two
-  hosts with the 24 GiB default budget, 8 layers, and at least 72 requests.
+  `slots=[24, 192] layers=[2, 6] of [16, 46]` for Muse Spark at TP16 on two
+  hosts with the 64 GiB default budget, 8 layers, and at least 192 requests.
 
 Pipeline and block-major transfers and `SGLANG_TPU_RAIDEN_STAGING_LAYERS=0`
-keep full mirrors under the same 24 GiB default, so they get far fewer slots;
+keep full mirrors under the same 64 GiB default, so they get far fewer slots;
 raise `SGLANG_RAIDEN_HOST_POOL_GB` for more concurrent transfers. Asymmetric TP
 requires dynamic staging and `SGLANG_TPU_RAIDEN_STAGING_LAYERS=0` on prefill and
 decode. The prefill learns the decode's TP only from its first request, so with
@@ -225,6 +228,37 @@ the closing transfer and of each stage group move as a twin native transfer
 only once its twin has. By default the closing transfer and its twin move after
 the prefill finishes. Full-attention and window page lists remain independent,
 and a cached decode prefix is clipped from each layer's transfer.
+
+### Tensor-parallel prefill to attention-DP decode
+
+The same transfer serves a tensor-parallel prefill of a model whose KV pages
+have no kv-head axis, so that every attention-TP rank holds each page whole:
+the split sparse-MLA pool of GLM-5.3-Flash (`TpuSplitMLATokenToKVPool`), with
+its KDA state. Set `SGLANG_RAIDEN_PIPELINE_TRANSFER=1` on both engines; the
+prefill uses `--tp-size 8` and the decode
+`--tp-size 8 --dp-size 8 --enable-dp-attention --enable-dp-lm-head`. Without
+the variable a tensor-parallel prefill keeps the pull and push paths above.
+
+- Pools are named by what the pool calls its buffers and by model layer:
+  `mla.nope.lN`, `mla.rope.lN`, `dsa.idx.lN`, `dsa.raw.lN`, and `draft.` before
+  those of a separate draft pool. Pages move whole. The prefill's ranks stripe
+  them: page `i` of a request moves from rank `i % tp`, so the ranks' spans
+  cover each page once and a decode worker receives one transfer from all of
+  them. A rank with no page of a short request registers nothing in the store
+  and settles with its state.
+- The KDA state tensors go on the second engine as `gdn.conv.lN` and
+  `gdn.ssm.lN` (control port `+4`, as on the pull path) and move as the twin
+  transfer `state:<id>`. A prefill rank holds its heads' share of a request's
+  state row and the decode worker the full-width row, so each rank's spans
+  place its share of each independently sharded sub-block (query, key and
+  value of a conv row, repeated per tap; the heads of a recurrent row) where
+  `compute_mamba_state_slice_blocks` puts it. The bytes move by offset between
+  tensors of different widths, so a worker refuses at startup a state tensor
+  whose device layout does not keep a row's bytes in row-major order.
+- A tensor-parallel decode, per-head KV on a tensor-parallel prefill, and the
+  three overlap modes below are refused at startup. A decode that already
+  holds every page of a request (a prefix cache) fails the request, since the
+  state does not move without the pages.
 
 With `SGLANG_TPU_USE_BLOCK_MAJOR_KV=1` a worker holds one bundle per attention
 group, every layer of a page in one row, and registers it as a single pool

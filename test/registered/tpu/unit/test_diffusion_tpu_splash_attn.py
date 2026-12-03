@@ -7,14 +7,23 @@ sequence-parallel query shard), stock ``make_splash_mha`` for causal shapes,
 short query shards and fewer than 512 aligned keys (including zero-padded KV,
 whose padded keys must not take softmax weight), and the SDPA fallback.
 
-The numeric tests need the Pallas kernels (TPU v7x, torch_tpu, jax) and are
-skipped otherwise; each asserts which path ran, so a lane without the kernels
-cannot pass by comparing SDPA with SDPA.
+The numeric tests skip on chips other than TPU7x, as torch_tpu names the chip
+from PCI; on TPU7x the Pallas kernels must be available. Each asserts which
+path ran, so a lane without the kernels cannot pass by comparing SDPA with
+SDPA.
 """
 
 from sglang.test.ci.ci_register import register_tpu_ci
+from sglang.test.ci.gate_matrix import sweep
 
-register_tpu_ci(est_time=150, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=200, suite="stage-a-test-tpu-unit", chips=1)
+# The gate runs one live-length layout per feature; the nightly runs them all.
+register_tpu_ci(
+    est_time=300,
+    suite="nightly-tpu-4-v7",
+    nightly=True,
+    labels=["singlehost", "infra", "diffusion"],
+)
 
 import importlib.util
 import math
@@ -115,11 +124,25 @@ _PATH_CALLS = {"flash": (1, 0), "splash": (0, 1), "sdpa": (0, 0)}
 @unittest.skipIf(_skip_if_no_tpu(), "torch_tpu not available")
 class TestTpuSplashAttentionNumerics(CustomTestCase):
     def _kernels(self):
-        """The backend module with its ops registered; skips without them."""
+        """The backend module with its ops registered; skips off TPU7x.
+
+        The chip is torch_tpu's PCI name ("TPU v7"; "7" also matches a
+        respelling such as "TPU v7x"), the raw name the backend maps to a
+        Pallas device kind. Read without the backend's jax imports and mapping,
+        a broken detection on TPU7x fails, not skips.
+        """
+        from torch_tpu._internal.utils.hardware import get_tpu_device_name
+
         from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
 
-        if not tsa._check_splash_available():
-            self.skipTest("Pallas kernels unavailable (needs TPU v7x and jax)")
+        chip = get_tpu_device_name()
+        if "7" not in chip:
+            self.skipTest(f"Pallas kernels are TPU7x-only, this chip is {chip!r}")
+        self.assertTrue(
+            tsa._check_splash_available(),
+            f"{chip}: Pallas kernels unavailable, tpu_splash_attn would run SDPA "
+            "(cause in the logged warning)",
+        )
         tsa._register_ops()
         return tsa
 
@@ -158,7 +181,11 @@ class TestTpuSplashAttentionNumerics(CustomTestCase):
         self._assert_accurate(got.to("cpu"), q, k, v, scale, is_causal)
 
     def _assert_accurate(self, got, q, k, v, scale, is_causal):
-        """``got`` against float32 attention, within twice bf16 SDPA's error."""
+        """``got`` against float32 attention: rel-L2 < 1e-2, max abs < 2e-2.
+
+        The bounds are fixed, so only the kernel decides the verdict; torch_tpu
+        bf16 SDPA's error on the same inputs is reported for comparison.
+        """
         if k.shape[1] != q.shape[1]:
             k = k.repeat_interleave(q.shape[1] // k.shape[1], dim=1)
             v = v.repeat_interleave(q.shape[1] // v.shape[1], dim=1)
@@ -177,10 +204,9 @@ class TestTpuSplashAttentionNumerics(CustomTestCase):
             f"max abs {err:.3e} (sdpa {sdpa_err:.3e})"
         )
         # Relative L2 over the whole output: a padded key taking softmax weight
-        # stays under a max-abs bound but moves rel-L2 by ~1e-1. bf16 inputs
-        # bound the achievable accuracy, so allow twice bf16 SDPA's error.
-        self.assertLess(rel, max(1e-2, 2 * sdpa_rel), "rel-L2")
-        self.assertLess(err, max(2e-2, 2 * sdpa_err), "max abs")
+        # stays under a max-abs bound but moves rel-L2 by ~1e-1.
+        self.assertLess(rel, 1e-2, f"rel-L2 (bf16 SDPA {sdpa_rel:.3e})")
+        self.assertLess(err, 2e-2, f"max abs (bf16 SDPA {sdpa_err:.3e})")
 
     # Custom kernel: non-causal, q_seq >= 256, kv_seq >= 512.
     def test_custom_two_blocks_and_a_ragged_tail(self):
@@ -577,6 +603,191 @@ class TestTpuSplashAttentionNumerics(CustomTestCase):
         self.assertEqual(_kernel_calls(counter.graphs, ring_op), (2,))
         self.assertLess((got.float() - want).abs().max().item(), 2e-2)
 
+    def _live_length_impl(self):
+        tsa = self._kernels()
+        impl = tsa.TpuSplashAttentionImpl(
+            num_heads=7,
+            head_size=128,
+            causal=False,
+            softmax_scale=128**-0.5,
+            packed_trailing_padding=True,
+        )
+        self.assertTrue(impl.trailing_padding_on_device)
+        return tsa, impl
+
+    def test_live_length_varlen(self):
+        # MiniMax H3's packed [0, used, total] layout, read on device: one
+        # kernel call, padding rows zero, live rows attend live keys only.
+        tsa, impl = self._live_length_impl()
+        for total, used in ((512, 300), (2560, 1500), (2560, 2048), (4608, 4100)):
+            q, k, v = (
+                torch.randn(total, 7, 128, dtype=torch.bfloat16) for _ in range(3)
+            )
+            cu = torch.tensor([0, used, total], dtype=torch.int32)
+            with patch.object(
+                tsa, "_FLASH_LIVE_LENGTH_OP", wraps=tsa._FLASH_LIVE_LENGTH_OP
+            ) as kernel:
+                got = impl.forward_varlen(
+                    q.to("tpu"),
+                    k.to("tpu"),
+                    v.to("tpu"),
+                    cu_seqlens=cu.to("tpu"),
+                    max_seqlen=total,
+                ).to("cpu")
+            self.assertEqual(kernel.call_count, 1, (total, used))
+            self.assertEqual(got.shape, q.shape)
+            self.assertTrue((got[used:] == 0).all(), (total, used))
+            live = slice(0, used)
+            want = _reference(
+                q[None, live].transpose(1, 2),
+                k[None, live].transpose(1, 2),
+                v[None, live].transpose(1, 2),
+                128**-0.5,
+                False,
+            ).transpose(1, 2)[0]
+            err = (got[live].float() - want).abs().max().item()
+            self.assertLess(err, 2e-2, (total, used))
+
+    def _live_length_run(self, tsa, impl, q, k, v, used):
+        """``forward_varlen`` over ``[S, 7, 128]`` rows with ``used`` live
+        rows; asserts one live-length kernel call."""
+        total = q.shape[0]
+        cu = torch.tensor([0, used, total], dtype=torch.int32)
+        with patch.object(
+            tsa, "_FLASH_LIVE_LENGTH_OP", wraps=tsa._FLASH_LIVE_LENGTH_OP
+        ) as kernel:
+            got = impl.forward_varlen(
+                q.to("tpu"),
+                k.to("tpu"),
+                v.to("tpu"),
+                cu_seqlens=cu.to("tpu"),
+                max_seqlen=total,
+            ).to("cpu")
+        self.assertEqual(kernel.call_count, 1, (total, used))
+        self.assertEqual(got.shape, q.shape)
+        return got
+
+    def _check_live_length(
+        self, total, used, *, nan_padding=False, large_logits=False, max_abs=2e-2
+    ):
+        """Live rows against float32 attention over the live rows; padding
+        rows exactly zero."""
+        tsa, impl = self._live_length_impl()
+        gen = torch.Generator().manual_seed(total * 7919 + used)
+        q, k, v = (torch.randn(total, 7, 128, generator=gen) for _ in range(3))
+        if large_logits:
+            # MiniMax-H3's q_norm / k_norm weights reach ~37: query rows scaled
+            # log-uniformly in [1.25, 10] and keys ramped 4 -> 8 over the rows
+            # put the row max of the scaled logits at ~50-400 (log2 units),
+            # still growing in the block that holds the last live key.
+            gain = torch.empty(total, 1, 1).uniform_(
+                math.log(1.25), math.log(10.0), generator=gen
+            )
+            q = q * gain.exp()
+            k = k * torch.linspace(4.0, 8.0, total)[:, None, None]
+        q, k, v = (t.bfloat16() for t in (q, k, v))
+        if nan_padding:
+            for t in (q, k, v):
+                t[used:] = float("nan")
+        got = self._live_length_run(tsa, impl, q, k, v, used)
+        self.assertTrue((got[used:] == 0).all(), (total, used))
+        live = got[:used]
+        self.assertFalse(torch.isnan(live).any().item(), (total, used))
+        q_live, k_live, v_live = (t[None, :used].transpose(1, 2) for t in (q, k, v))
+        want = _reference(q_live, k_live, v_live, 128**-0.5, False).transpose(1, 2)[0]
+        rel, err = _rel_l2(live, want), (live.float() - want).abs().max().item()
+        # The running-max flash kernel on the live rows, for comparison.
+        flash = tsa.tpu_attention(q_live.to("tpu"), k_live.to("tpu"), v_live.to("tpu"))
+        flash_err = (flash.to("cpu").transpose(1, 2)[0].float() - want).abs().max()
+        print(
+            f"live length {total}/{used}: rel-L2 {rel:.3e}, max abs {err:.3e} "
+            f"(running-max flash kernel {flash_err.item():.3e})"
+        )
+        self.assertLess(rel, 1e-2, (total, used))
+        self.assertLess(err, max_abs, (total, used))
+
+    def test_live_length_block_layouts(self):
+        # (rows, live rows): the last live key in a full KV block and at a
+        # block end, a ragged last query block (5120 at 1792-row blocks),
+        # S % 2048 = 1536 with the last live key in the ragged last KV block,
+        # a sequence zero-padded to whole blocks (9728), one live row, and
+        # sequences up to one 2048 block.
+        for total, used in sweep(
+            full=(
+                (4608, 4388),
+                (4608, 4096),
+                (5120, 4900),
+                (5120, 5120),
+                (5632, 5412),
+                (5632, 4932),
+                (6144, 6144),
+                (9728, 9508),
+                (4608, 1),
+                (2048, 1828),
+                (1536, 1400),
+                (1024, 1024),
+            ),
+            gate=(
+                (4608, 4388),
+                (4608, 4096),
+                (5120, 4900),
+                (5632, 5412),
+                (4608, 1),
+                (1536, 1400),
+            ),
+        ):
+            with self.subTest(total=total, used=used):
+                self._check_live_length(total, used)
+
+    def test_live_length_nan_padding(self):
+        # Padding rows of q, k and v hold NaN, including the rest of the
+        # block that holds the last live key.
+        for total, used in ((5120, 4609), (5632, 5121), (512, 389)):
+            with self.subTest(total=total, used=used):
+                self._check_live_length(total, used, nan_padding=True)
+
+    def test_live_length_large_logits(self):
+        # Outputs reach ~4 here and a peaked softmax amplifies the bf16
+        # rounding of the probabilities: the running-max kernel lands at
+        # max abs 1.5e-2 on these inputs, this kernel at up to 2.4e-2.
+        for total, used in ((4608, 4500), (5632, 5412), (6144, 6144)):
+            with self.subTest(total=total, used=used):
+                self._check_live_length(total, used, large_logits=True, max_abs=5e-2)
+
+    def test_live_length_ragged_query_block_ignores_rows_past_the_sequence(self):
+        # 5120 rows run as three 1792-row query blocks; the last one holds
+        # 1536 rows, and the VMEM rows past them still hold an earlier block's
+        # query rows. Those rows must not change the real rows' result: here
+        # they are huge, against keys whose scale ramps up over the sequence,
+        # so their probability sums overflow chunk after chunk.
+        tsa, impl = self._live_length_impl()
+        total, block_q, tail = 5120, 1792, 1536
+        gen = torch.Generator().manual_seed(5120)
+        q, k, v = (torch.randn(total, 7, 128, generator=gen) for _ in range(3))
+        k = k * torch.linspace(1.0, 8.0, total)[:, None, None]
+        q_huge = q.clone()
+        for start in range(0, total - tail, block_q):
+            q_huge[start + tail : start + block_q] *= 40.0
+        q, q_huge, k, v = (t.bfloat16() for t in (q, q_huge, k, v))
+        last = slice(total - tail, total)
+        got = self._live_length_run(tsa, impl, q, k, v, total)
+        got_huge = self._live_length_run(tsa, impl, q_huge, k, v, total)
+        self.assertTrue(torch.equal(got[last], got_huge[last]))
+
+    def test_live_length_varlen_with_host_bounds_uses_sdpa(self):
+        # A caller that passes host bounds (H3's token refiner) keeps SDPA.
+        tsa, impl = self._live_length_impl()
+        q, k, v = (
+            torch.randn(1024, 7, 128, dtype=torch.bfloat16).to("tpu") for _ in range(3)
+        )
+        cu = torch.tensor([0, 1024, 1024], dtype=torch.int32).to("tpu")
+        with patch.object(
+            tsa, "_FLASH_LIVE_LENGTH_OP", side_effect=AssertionError("kernel")
+        ):
+            impl.forward_varlen(
+                q, k, v, cu_seqlens=cu, max_seqlen=1024, cu_seqlens_host=(0, 1024, 1024)
+            )
+
     def test_backend_impl_layout(self):
         # The attention layer calls the impl with [B, S, H, D] tensors.
         tsa = self._kernels()
@@ -694,6 +905,64 @@ class TestTpuSplashDispatch(CustomTestCase):
         self.assertLess(
             tsa._autotune_block_sizes(75600, 75600, 128, 32 * 2**20)[0], 6400
         )
+
+    def test_measured_block_sizes_override_one_ring_step(self):
+        from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
+
+        # The Wan2.2-TI2V-5B 1280x704x121 ring resume step, where a sweep on
+        # device beat the model's (4608, 2048, 2048). The same shard on the
+        # first ring step or outside a ring keeps the model's pick.
+        self.assertEqual(
+            tsa._autotune_block_sizes(13640, 13640, 128, carry_bytes_per_q_row=2176),
+            (6912, 1024, 1024),
+        )
+        for carry_bytes_per_q_row in (0, 1088):
+            self.assertEqual(
+                tsa._autotune_block_sizes(
+                    13640, 13640, 128, carry_bytes_per_q_row=carry_bytes_per_q_row
+                ),
+                (4608, 2048, 2048),
+            )
+
+    def test_live_length_kernel_selection(self):
+        from sglang_tpu.multimodal_gen.tpu_splash_attn import _live_length_kernel
+
+        # (S, block_q, block_kv, rows run): the lazy-offset kernel above 2048
+        # rows, query blocks of at most 2048 rows split evenly. The last KV
+        # block holds at most one 512-key edge chunk past whole blocks:
+        # S % 2048 = 512 keeps 2048-key blocks; S % 2048 in (1024, 1536) takes
+        # 1024-key blocks up to 8192 rows and is zero-padded to whole 2048
+        # blocks above; up to 4096 rows the blocks are 1024 keys.
+        for seq, block_q, block_kv, rows in (
+            (32768, 2048, 2048, 32768),
+            (33280, 2048, 2048, 33280),
+            (16896, 1920, 2048, 16896),
+            (109056, 2048, 2048, 109056),
+            (8192, 2048, 2048, 8192),
+            (6656, 1664, 2048, 6656),
+            (37888, 2048, 2048, 38912),
+            (17920, 2048, 2048, 18432),
+            (9728, 2048, 2048, 10240),
+            (7680, 1920, 1024, 7680),
+            (5632, 1920, 1024, 5632),
+            (5120, 1792, 1024, 5120),
+            (4608, 1536, 2048, 4608),
+            (4096, 2048, 1024, 4096),
+            (2560, 1280, 1024, 2560),
+        ):
+            blocks, lazy, got_rows = _live_length_kernel(seq, seq)
+            self.assertEqual(
+                (blocks, lazy, got_rows),
+                ((block_q, block_kv, block_kv), True, rows),
+                seq,
+            )
+            self.assertLessEqual(rows % block_kv, 512, seq)
+        # Up to one 2048-row block the running-max kernel keeps its blocks.
+        self.assertEqual(
+            _live_length_kernel(2048, 2048), ((2048, 1024, 1024), False, 2048)
+        )
+        for seq in (512, 1024, 1536):
+            self.assertEqual(_live_length_kernel(seq, seq), (None, False, seq))
 
     def test_rejects_non_positive_scale_and_ragged_causal(self):
         from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa

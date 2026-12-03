@@ -20,7 +20,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.disaggregation.raiden import common as raiden_common
-from sglang_tpu.disaggregation.raiden import pipeline as raiden_pipeline
+from sglang_tpu.disaggregation.raiden import pool_transfer as raiden_pipeline
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental import runs_draft_prompt_pass
 from sglang_tpu.experimental.speculative import pd_draft_prefill, pd_hidden_pool
@@ -295,6 +295,7 @@ class TestOverlongPromptAbort(CustomTestCase):
         req = SimpleNamespace(
             rid="r", origin_input_ids=[0] * prompt_len, return_logprob=False
         )
+        req.finish_outside_step = lambda reason: setattr(req, "finished_reason", reason)
         prompt_cap = None if cap is None else (lambda: cap)
         with patch.object(pd_draft_prefill, "_pd_draft_prompt_cap", prompt_cap):
             rejected = reject_overlong_pd_draft_prompt(

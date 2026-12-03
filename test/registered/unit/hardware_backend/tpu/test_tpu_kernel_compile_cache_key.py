@@ -68,7 +68,7 @@ class TestKernelInputsDigest(CustomTestCase):
         enter_scope(self, tpu_envs.SGLANG_TPU_FP8_MOE_FP32_SCALES.override(False))
         enter_scope(self, envs.SGLANG_TPU_INT4_MOE_MODE.override(None))
         enter_scope(self, tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False))
-        self.versions = {"jax": "0.10.2", "jaxlib": "0.10.2", "libtpu": "0.0.47"}
+        self.versions = {"jax": "0.11.2", "jaxlib": "0.11.2", "libtpu": "0.0.50"}
         enter_scope(
             self,
             patch.object(
@@ -170,6 +170,9 @@ class TestKernelInputsDigest(CustomTestCase):
     def test_env_knobs_that_change_no_program_stay_out_of_the_digest(self):
         # The recompile monitor is read in a hashed file but is not keyed.
         with tpu_envs.SGLANG_TPU_CHECK_RECOMPILATION.override(True):
+            self.assertEqual(self.digest(), self.base)
+        # The buffered PP hand-off's send queue depth is read in pp_scheduler.py.
+        with tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.override(5):
             self.assertEqual(self.digest(), self.base)
 
     def test_unkeyed_env_knobs_are_all_read_by_the_kernel_sources(self):
@@ -381,6 +384,12 @@ def _is_kernel_source(path: Path) -> bool:
 
 
 class TestKernelSourcesAreHashed(CustomTestCase):
+    def test_source_roots_resolve_when_sglang_is_a_namespace_package(self):
+        """A namespace `sglang` has no `__file__`; the srt root must still resolve."""
+        with patch.object(sglang, "__file__", None):
+            roots = compile_cache.kernel_source_roots()
+        self.assertEqual(roots[1][1], _SRT_ROOT)
+
     def test_kernel_api_detector(self):
         for source, expected in (
             ("from jax.experimental import pallas as pl", True),

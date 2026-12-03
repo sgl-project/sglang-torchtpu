@@ -41,7 +41,7 @@ CI pools today:
 
 | Node pool | `ci-tpu-pool` | Shape | Hosts |
 |---|---|---|---|
-| `ci-tpu7x-2x2x1` | `pr-gate` | 2x2x1 | 5 |
+| `ci-tpu7x-2x2x1` | `pr-gate` | 2x2x1 | 5 (autoscaled; at least 3 kept warm) |
 | `ci-tpu7x-2x2x1-nightly` | `nightly-1h` | 2x2x1 | 3 |
 | `ci-tpu7x-2x2x2` | `nightly` | 2x2x2 | 2 (one slice) |
 
@@ -135,7 +135,7 @@ Runs at 10:00 and 17:00 PT. A `plan` job maps the cron that fired to a selection
 
 | Slot | 1-host lane | 2-host lane |
 |---|---|---|
-| `day-10am` | GPT-OSS-120B AIME / GPQA / GSM8K / MMLU-Pro; GPT-OSS-20B; Gemma 4 AIME / GPQA; Qwen3.8 AIME / GPQA | Kimi-K2.6 MMMU shards |
+| `day-10am` | GPT-OSS-120B AIME / GPQA / GSM8K / MMLU-Pro; Gemma 4 AIME / GPQA; Qwen3.8 AIME / GPQA | Kimi-K2.6 MMMU shards |
 | `day-5pm` | Gemma 4 / Qwen3.5 / Qwen3.8 MMMU-Pro | DeepSeek R1 / V3.1 accuracy |
 
 - **Single-host:** one job per benchmark (one suite, one file), each written out in the
@@ -191,6 +191,19 @@ and the admission budget. `weekly-update-tpu-est-time.yml` keeps it (and a
 `timeout_per_file` that mirrors it) at p90 × 1.25 of the nightlies' passing runs; the
 upstream est_time bot has no TPU data.
 
+PR unit and E2E suites also check actual execution against a 40-minute budget
+after their tests finish. This fails the gate when a suite is too slow, without
+interrupting tests. One monotonic timer covers the suite's parallel and serial
+phases, including model loading and precompilation. Queueing and pod startup
+happen before this timer starts.
+
+Set the repository Actions variable `TPU_PR_GATE_BUDGET_MINUTES` to override
+the default 40-minute budget for both PR lanes. Other callers keep this check
+disabled unless they pass the reusable workflow's `execution_budget_minutes`
+input. Locally, use `test/run_suite.py --execution-budget-minutes 40`; `0` keeps
+the existing behavior without an execution-budget check. Per-file timeouts and
+the JobSet deadlines above remain separate safeguards.
+
 **Weights.** Jobs that need models mount a read-only PVC at `/weights`. The key
 `model-weights` maps to the claim named in `weights.yaml` (today the Filestore claim
 `model-weights-filestore`). JAX's compile cache is a gcsfuse mount of
@@ -201,8 +214,14 @@ upstream est_time bot has no TPU data.
 - **Admission:** a JobSet waits suspended until its ClusterQueue has quota for every pod.
   A PodSet gets exactly one flavor, which is what keeps a multi-host job on one slice.
   Queues are `BestEffortFIFO`.
-- **Gangs:** `waitForPodsReady` (5 min, `blockAdmission: true`) evicts and requeues a job
-  whose pods cannot all start. While it waits, Kueue admits nothing else cluster-wide.
+- **Gangs:** `waitForPodsReady` (15 min, `blockAdmission: false`) evicts and requeues a job
+  whose pods cannot all start. Other jobs keep being admitted meanwhile. Two multi-host jobs
+  never share a slice because of quota, not blocking: each multi-host shape's cohort holds
+  exactly one slice of quota per pool. Keep it that way; more quota than slices on a
+  multi-host pool lets two gangs split one slice and hang until the timeout.
+  - The 15 min covers a cold host: scale-up p90 is ~7 min and ~14 min when the reservation is full.
+  - `blockAdmission: true` froze all admission behind every job waiting for its node, which
+    caused most of the PR queue time.
 - **Quota follows the pools** through `reconcile_quota.py`, before every CI job. Quota for
   chips that do not exist admits jobs that hang; missing quota leaves live hosts idle.
 - **Sharing:** every shape's queues form one cohort, `ci-<shape>`, and may use each
@@ -436,8 +455,8 @@ integrations:
     - "jobset.x-k8s.io/jobset"      # only jobset -- nothing else is ever managed
 waitForPodsReady:                   # evict + requeue a gang that cannot fully place
   enable: true
-  timeout: 5m
-  blockAdmission: true
+  timeout: 15m                      # > cold-host scale-up (p90 ~7 min, ~14 min at full reservation)
+  blockAdmission: false             # gangs are kept apart by one-slice quota (see Gangs)
 managedJobsNamespaceSelector:       # inert today; scopes the setting below if ever enabled
   matchLabels:
     kubernetes.io/metadata.name: tpu-ci

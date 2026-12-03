@@ -16,9 +16,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from sglang.srt.disaggregation.utils import DisaggregationMode, TransferBackend
+from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.utils import TransferBackend
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang_tpu.disaggregation.raiden import pipeline as pl
+from sglang_tpu.disaggregation.raiden import pool_transfer as pl
 from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
 from sglang_tpu.disaggregation.raiden.host_pool import StagingAdmission
 from sglang_tpu.disaggregation.raiden.sender import RaidenKVSender
@@ -154,7 +159,7 @@ class Manager:
 
 
 def make(mode, pp_rank, pp_size, controller, bus, name, heads, stage_parts=False):
-    t = object.__new__(pl.PipelineTransfer)
+    t = object.__new__(pl.RaidenPoolTransfer)
     mgr = Manager(mode, pp_rank, pp_size, bus, name)
     groups = SimpleNamespace(
         full=[Tensor(32, 2 * heads, 8, 4)],
@@ -404,7 +409,8 @@ def launch(stage, slots, *, hicache_load_page_ids=None, hicache_consumer_index=-
         token_to_kv_pool_allocator=SimpleNamespace(page_size=4),
     )
     req = SimpleNamespace(
-        extend_range=SimpleNamespace(start=0, end=len(slots)),
+        prefix_len=0,
+        extend_end=len(slots),
         kv=SimpleNamespace(req_pool_idx=0),
     )
     batch = SimpleNamespace(
@@ -1118,7 +1124,7 @@ def test_early_close_refuses_stage_groups_and_a_loop_without_deferred_sends(
 ):
     """Stage groups replace the closing transfer, and without the deferred
     output send the last stage would silently close at its result point."""
-    t = object.__new__(pl.PipelineTransfer)
+    t = object.__new__(pl.RaidenPoolTransfer)
     t.producer = True
 
     def depth(value):
@@ -1149,6 +1155,8 @@ def test_result_point_abort_keeps_pages_a_claimed_stage_group_transfer_reads(
     in-flight queue's release consensus, which needs every stage drained."""
     from sglang.srt.disaggregation import prefill
     from sglang.srt.managers import scheduler
+    from sglang.srt.managers.scheduler_components import request_retirer
+    from sglang.test.scheduler_test_utils import release_only_retirer
 
     w = staged
     claim_without_landing(w)
@@ -1167,7 +1175,7 @@ def test_result_point_abort_keeps_pages_a_claimed_stage_group_transfer_reads(
     sender.abort = lambda: s.manager._aborted.update({ROOM: time.time()})
     sender.clear = lambda: None
     released = []
-    for module in (prefill, scheduler):
+    for module in (prefill, request_retirer):
         monkeypatch.setattr(
             module, "release_kv_cache", lambda req, *a, **k: released.append(req)
         )
@@ -1178,7 +1186,13 @@ def test_result_point_abort_keeps_pages_a_claimed_stage_group_transfer_reads(
     sched.req_to_metadata_buffer_idx_allocator = None
     sched.tree_cache = SimpleNamespace(finish=lambda *args: None)
     sched._deferred_chunked_sender_aborts = []
-    sched.disagg_prefill_inflight_queue = []
+    sched.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
+    sched.hisparse_coordinator = None
+    # Releases with defer_kv_release keep the pages for the drain to free.
+    sched.request_retirer = SimpleNamespace(
+        release=lambda req, **kwargs: None,
+        release_deferred_kv=release_only_retirer(sched.tree_cache).release_deferred_kv,
+    )
     sched.scheduler_stage_metrics = None
     req = SimpleNamespace(
         rid="r",
@@ -1197,9 +1211,9 @@ def test_result_point_abort_keeps_pages_a_claimed_stage_group_transfer_reads(
     poll(s)
     assert sender.drained()
     sched._drain_deferred_chunked_sender_aborts()
-    sched.process_disagg_prefill_inflight_queue([])
+    sched.process_disagg_prefill_transfer_queue({})
     assert released == []
-    sched.process_disagg_prefill_inflight_queue([req.rid])
+    sched.process_disagg_prefill_transfer_queue({req.rid: False})
     assert released == [req] and not sched._deferred_chunked_sender_aborts
 
 

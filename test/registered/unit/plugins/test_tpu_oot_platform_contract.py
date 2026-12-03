@@ -111,13 +111,22 @@ class TestTpuOOTPlatformContract(CustomTestCase):
                 calls.prepare,
             ),
             patch("sglang_tpu.kimi_k3.static_fp8.bind_static_fp8", calls.bind),
+            patch(
+                "sglang_tpu.kimi_k3.logits_gather.bind_logits_allreduce_gather",
+                calls.logits,
+            ),
+            patch("sglang_tpu.kimi_k3.param_layout.store_decode_params", calls.store),
         ):
             self.platform.process_model_after_loading(torch.nn.Linear(1, 1))
             self.assertEqual(calls.mock_calls, [])
             model = KimiK3LinearForCausalLM.__new__(KimiK3LinearForCausalLM)
             self.platform.process_model_after_loading(model)
-        # The fp8 binder releases weights, so it runs last.
-        self.assertEqual([c[0] for c in calls.mock_calls], ["prepare", "bind"])
+        # The fp8 binder releases weights, so it runs after the attn-res prep;
+        # store_decode_params only touches the KDA o_norm weights it keeps; the
+        # logits gather binder only wraps the logits processor.
+        self.assertEqual(
+            [c[0] for c in calls.mock_calls], ["prepare", "bind", "logits", "store"]
+        )
         self.assertTrue(all(c.args == (model,) for c in calls.mock_calls))
         self.assertFalse(self.platform.is_cuda())
         self.assertFalse(self.platform.is_cpu())
@@ -298,17 +307,17 @@ class TestTpuOOTPlatformContract(CustomTestCase):
     def test_device_memory_capacity_matches_mode_a(self):
         """Mode B reported HBM here; above 60 GiB that floors the mamba/GDN
         pre-capture activation reserve at 10 GiB, shrinking the KV pool."""
-        from sglang.srt.utils import common
+        from sglang.srt.utils import device
 
         for platform in (self.TpuSRTPlatform(), self.platform):
             with (
                 self.subTest(platform=type(platform).__name__),
-                patch.object(common, "current_platform", platform),
+                patch.object(device, "current_platform", platform),
                 patch.object(
                     type(platform), "get_device_total_memory", return_value=96 << 30
                 ),
             ):
-                self.assertIsNone(common.get_device_memory_capacity("tpu"))
+                self.assertIsNone(device.get_device_memory_capacity("tpu"))
 
     # -- profiler ----------------------------------------------------------
 
@@ -571,7 +580,7 @@ class TestTpuPluginHooksLoad(CustomTestCase):
         from sglang.srt.plugins.hook_registry import HookRegistry, HookType
         from sglang_tpu import hooks
 
-        target = "sglang.srt.utils.common.get_device_name"
+        target = "sglang.srt.utils.device.get_device_name"
         fake_hook = (target, lambda result, *a, **k: result, HookType.AFTER)
         for is_tpu, expected in ((True, 1), (False, 0)):
             with self.subTest(is_tpu=is_tpu):

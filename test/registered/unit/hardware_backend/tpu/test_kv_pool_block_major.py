@@ -14,6 +14,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.mem_cache.memory_pool import BLOCK_MAJOR
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.attention_pallas_rpa_base import _fused_kv_operands
@@ -289,7 +290,7 @@ class TestBlockMajorRaidenGroups(CustomTestCase):
         self.assertEqual((groups.full_layer_ids, groups.swa_layer_ids), ([1], [0]))
 
     def test_pipeline_manifest_names_each_bundle_by_its_layers(self):
-        from sglang_tpu.disaggregation.raiden.pipeline import pool_manifest
+        from sglang_tpu.disaggregation.raiden.pool_transfer import pool_manifest
 
         stage = get_raiden_kv_caches(_swa_pool(TpuBlockMajorMHATokenToKVPool))
         self.assertEqual(
@@ -301,6 +302,28 @@ class TestBlockMajorRaidenGroups(CustomTestCase):
         self.assertEqual(
             [pool["tag"] for pool in pool_manifest(later)], ["fa.l9+2", "swa.l8+2"]
         )
+
+    def test_any_block_major_pool_registers_its_page_buffers(self):
+        class OneTensorPool(TpuFusedMHATokenToKVPool):
+            def kv_pool_layout(self):
+                return BLOCK_MAJOR
+
+            def _create_buffers(self):
+                super()._create_buffers()
+                self.pages = torch.stack(self.kv_buffer, dim=1)
+
+            def page_buffers(self):
+                return [self.pages]
+
+        pool = _make_pool(OneTensorPool)
+        groups = get_raiden_kv_caches(pool)
+        self.assertEqual(len(groups.full), 1)
+        self.assertIs(groups.full[0], pool.pages)
+        # A block-major sub-pool next to a layer-major one is refused.
+        mixed = _swa_pool(TpuFusedMHATokenToKVPool)
+        mixed.swa_kv_pool.kv_pool_layout = lambda: BLOCK_MAJOR
+        with self.assertRaisesRegex(ValueError, "must both be block-major"):
+            get_raiden_kv_caches(mixed)
 
     def test_layer_major_pool_is_unchanged(self):
         fused = _make_pool(TpuFusedMHATokenToKVPool)
@@ -337,6 +360,7 @@ class TestBlockMajorStartupCheck(CustomTestCase):
         disaggregation_transfer_backend="mooncake",
         enable_hierarchical_cache=False,
         hicache_io_backend="kernel",
+        enable_unified_memory=False,
     )
 
     def _check(self, **overrides):
@@ -397,6 +421,7 @@ class TestBlockMajorStartupCheck(CustomTestCase):
             enable_prefill_cp=False,
             tpu_compile_tracer="dynamo",
             json_model_override_args=None,
+            enable_page_major_kv_layout=False,
             **{k: v for k, v in self._SUPPORTED.items() if k != "attention_backend"},
             attention_backend=None,
         )
@@ -441,6 +466,10 @@ class TestBlockMajorStartupCheck(CustomTestCase):
     def test_torch_tpu_hicache_is_refused(self):
         with self.assertRaisesRegex(ValueError, "hicache-io-backend"):
             self._check(enable_hierarchical_cache=True, hicache_io_backend="torch_tpu")
+
+    def test_unified_memory_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "enable-unified-memory"):
+            self._check(enable_unified_memory=True)
 
     def test_hybrid_linear_model_is_refused(self):
         self.mambaish_config.return_value = object()

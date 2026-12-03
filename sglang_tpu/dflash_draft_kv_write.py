@@ -14,6 +14,7 @@ import torch
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.models.dflash import DFlashDraftModel
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
+from sglang_tpu.models.dflash_mla import DFlashMLAAttention
 
 
 def dflash_write_draft_kv(
@@ -61,11 +62,18 @@ def dflash_write_draft_kv(
         commit_lens=commit_lens,
         max_num_reqs=max_num_reqs,
     )
-    cos, sin = _rope_tables(
-        draft_model=draft_model, positions=ctx_positions, dtype=ctx_hidden.dtype
-    )
-
     attn0 = draft_model.layers[0].self_attn
+    # MLA drafts rope only their k_pe slice, which the fused kernel's neox
+    # rotation over the whole head cannot express: rotate in the projection
+    # and hand the kernel an identity rotation (cos 1, sin 0 is exact).
+    prerotated = isinstance(attn0, DFlashMLAAttention)
+    if prerotated:
+        cos = ctx_hidden.new_ones((int(ctx_hidden.shape[0]), attn0.head_dim // 2))
+        sin = torch.zeros_like(cos)
+    else:
+        cos, sin = _rope_tables(
+            draft_model=draft_model, positions=ctx_positions, dtype=ctx_hidden.dtype
+        )
     k = ctx_hidden.new_empty(
         (
             len(draft_model.layers),
@@ -78,6 +86,16 @@ def dflash_write_draft_kv(
     for layer_idx, layer in enumerate(draft_model.layers):
         attn = layer.self_attn
         layer_ctx_hidden = draft_model.prepare_context_hidden_for_kv(layer, ctx_hidden)
+        if prerotated:
+            layer_k, layer_v = attn.project_context_kv_rotated(
+                ctx_positions, layer_ctx_hidden
+            )
+            k[layer_idx] = layer_k
+            # V shares K's slot width in the fused pool.
+            v[layer_idx] = torch.nn.functional.pad(
+                layer_v, (0, attn.head_dim - attn.v_head_dim)
+            )
+            continue
         layer_k, layer_v = attn.kv_proj_only(layer_ctx_hidden)
         k[layer_idx] = attn.apply_k_norm(layer_k).view_as(k[layer_idx])
         v[layer_idx] = layer_v.view_as(v[layer_idx])
@@ -289,29 +307,33 @@ def _extend_spans(
     # Stay in int32 end to end: the TPU backend fails to lower a dynamic gather
     # over int64, and both slots and token counts fit comfortably.
     loc = cache_loc.to(torch.int32)
-    # Pages handed out back to back are address-adjacent, so a page start ends a
-    # run even where the addresses continue -- otherwise a span could outrun
-    # max_span_len.
-    breaks = (loc[1:] != loc[:-1] + 1) | (loc[1:] % page_size == 0)
-    run_ids = torch.cat(
+    # Page 0 is the pool's dummy page, so slot 0 marks a token not to write:
+    # padding at the tail, or a row the draft KV ring drops, anywhere.
+    valid = loc != 0
+    # A run starts at a written token after a skipped one, after a jump, or at
+    # a page start: pages handed out back to back are address-adjacent, and a
+    # span must not outrun max_span_len.
+    starts = torch.cat(
         [
-            torch.zeros(1, dtype=torch.int32, device=device),
-            torch.cumsum(breaks.to(torch.int32), dim=0, dtype=torch.int32),
+            valid[:1],
+            valid[1:]
+            & (~valid[:-1] | (loc[1:] != loc[:-1] + 1) | (loc[1:] % page_size == 0)),
         ]
     )
+    # Skipped tokens take the id of the run before them, so ids are
+    # non-decreasing over all tokens and counting the tokens below each edge
+    # gives every run's source offset; only written tokens count toward lengths.
+    run_ids = torch.cumsum(starts.to(torch.int32), dim=0, dtype=torch.int32) - 1
     num_spans = num_tokens // page_size + min(max_num_reqs, num_tokens) + 1
-    # Page 0 is the pool's dummy page, so slot 0 only ever marks a token the
-    # caller padded in. Park those past the last span rather than writing them.
-    run_ids = torch.where(loc != 0, run_ids, num_spans)
-    edges = torch.arange(num_spans + 1, device=device, dtype=torch.int32)
-    # run_ids is non-decreasing over the real tokens, so counting the tokens
-    # below each edge gives every run's source offset.
-    bounds = (run_ids[None, :] < edges[:, None]).sum(dim=1, dtype=torch.int32)
-    src_starts = bounds[:-1]
+    edges = torch.arange(num_spans, device=device, dtype=torch.int32)
+    src_starts = (run_ids[None, :] < edges[:, None]).sum(dim=1, dtype=torch.int32)
+    span_lens = ((run_ids[None, :] == edges[:, None]) & valid[None, :]).sum(
+        dim=1, dtype=torch.int32
+    )
     return (
         torch.index_select(loc, 0, src_starts.clamp(max=num_tokens - 1)),
         src_starts,
-        bounds[1:] - src_starts,
+        span_lens,
         page_size,
     )
 

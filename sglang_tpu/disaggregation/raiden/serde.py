@@ -9,7 +9,7 @@ from __future__ import annotations
 import ctypes
 import enum
 import struct
-from typing import ClassVar, List
+from typing import ClassVar, List, Optional
 
 import msgspec
 
@@ -45,6 +45,19 @@ class MessageTag(bytes, enum.Enum):
 
     ROOM_FAILED = b"RAIDEN_ROOM_FAILED"  # prefill -> decode: room already failed
 
+    # Decode-held prefix pull: the prefill reuses KV the decode already holds
+    # in RAM. PULL_REQ names the pages the decode offers.
+    PREFIX_PULL = b"RAIDEN_PREFIX_PULL"  # prefill -> decode: register this page range
+    PREFIX_READY = b"RAIDEN_PREFIX_READY"  # decode -> prefill: registered, pull now
+
+    # Victim push: the prefill hands a session it is about to evict to the decode
+    # that served it (decode_dram_offload/prefill_dram_victim_pusher.py).
+    VICTIM_PUSH = b"RAIDEN_VICTIM_PUSH"  # prefill -> decode: host pages offered
+    VICTIM_ACK = b"RAIDEN_VICTIM_ACK"  # decode -> prefill: stored, or declined
+    # prefill -> decode: only the pages after a prefix the decode holds. A
+    # decode from before it drops the unknown tag; the push times out there.
+    VICTIM_TAIL_PUSH = b"RAIDEN_VICTIM_TAIL_PUSH"
+
     # CommonKVReceiver owns this backend-independent positional message.
     ABORT = b"ABORT"  # decode -> prefill: room, decode ip, decode port
 
@@ -53,6 +66,7 @@ class MessageTag(bytes, enum.Enum):
 # so a decode refuses a prefill whose tag differs from its own.
 PER_LAYER_KV_LAYOUT = "per-layer"
 BLOCK_MAJOR_KV_LAYOUT = "block-major"
+UNIFIED_SWA_KV_LAYOUT = "unified-swa"
 
 
 def _require_port(port: int) -> None:
@@ -60,7 +74,7 @@ def _require_port(port: int) -> None:
         raise ValueError(f"invalid decode_port: expected 1..65535, got {port}")
 
 
-class PullReq(WireMessage):
+class PullReq(WireMessage, omit_defaults=True):
     """Ask a prefill rank to publish one room's KV blocks."""
 
     TAG: ClassVar[bytes] = MessageTag.PULL_REQ
@@ -71,6 +85,17 @@ class PullReq(WireMessage):
     # Window pages the decode allocated for the room; the sender registers
     # only the window blocks it will read.
     decode_swa_pages: int = 0
+    # Host page ids of the prompt prefix the decode holds in RAM and offers
+    # the prefill for recall, in prompt order; empty offers nothing.
+    prefix_blocks: list[int] = msgspec.field(default_factory=list)
+    # Hybrid sliding-window models: the decode's host pages of the sliding
+    # window that ends where prefix_blocks end; empty on full-only models.
+    prefix_swa_blocks: list[int] = msgspec.field(default_factory=list)
+    # Whether the decode runs with the KV offload to decode DRAM switched on.
+    # The prefill fails the room when its own switch differs. Defaults are
+    # omitted on the wire, so a prefill from before these fields accepts a
+    # decode with the switch off.
+    kv_offload: bool = False
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
@@ -79,7 +104,107 @@ class PullReq(WireMessage):
         _require_port(self.decode_port)
 
 
-class Blocks(WireMessage):
+class PrefixPull(WireMessage):
+    """Ask the decode to register offered pages [first_page, first_page + num_pages),
+    and with them the whole offered window of a hybrid model."""
+
+    TAG: ClassVar[bytes] = MessageTag.PREFIX_PULL
+    room: int
+    first_page: int
+    num_pages: int
+
+    def __post_init__(self) -> None:
+        require_non_negative(self.room, "room")
+        require_non_negative(self.first_page, "first_page")
+        if self.num_pages < 1:
+            raise ValueError(f"invalid num_pages: expected >= 1, got {self.num_pages}")
+
+
+class PrefixReady(WireMessage, omit_defaults=True):
+    """Confirm the requested prefix pages are registered for the prefill's read.
+    Defaults stay off the wire: a full-only model's reply reads on a prefill
+    from before the window fields."""
+
+    TAG: ClassVar[bytes] = MessageTag.PREFIX_READY
+    room: int
+    # uuid 0 is a refusal: the prefill computes the prompt.
+    uuid: int
+    endpoint: str
+    # The window pages' registration on the decode's SWA host pool; uuid 0 on
+    # full-only models and on a refusal.
+    swa_uuid: int = 0
+    swa_endpoint: str = ""
+    page_metadata: list[bytes] = msgspec.field(default_factory=list)
+    swa_page_metadata: list[bytes] = msgspec.field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        require_non_negative(self.room, "room")
+        require_non_negative(self.uuid, "uuid")
+        require_non_negative(self.swa_uuid, "swa_uuid")
+
+
+class VictimPush(WireMessage, omit_defaults=True):
+    """A host-resident session the prefill is about to evict. Defaults stay off
+    the wire: a full-only model's push reads on a decode from before the
+    window fields.
+
+    ``tokens`` are the session's first ``(first_page + len(blocks)) *
+    page_size`` token ids and ``blocks`` the host page ids holding the full KV
+    of all but their first ``first_page`` pages on this rank; ``prefill`` and
+    ``seq`` are the same on every rank of the prefill engine. A push with
+    ``first_page`` is sent as a VictimTailPush only.
+    """
+
+    TAG: ClassVar[bytes] = MessageTag.VICTIM_PUSH
+    prefill: str
+    seq: int
+    ack_endpoint: str
+    tokens: list[int]
+    blocks: list[int]
+    # The registered producer UUID and the control endpoint of its host pool.
+    uuid: int = 0
+    address: str = ""
+    # Hybrid sliding-window models: the page-aligned trailing SWA window in
+    # the producer's SWA host pool, registered under the same UUID there.
+    swa_blocks: list[int] = msgspec.field(default_factory=list)
+    swa_address: str = ""
+    extra_key: Optional[str] = None
+    cache_salt: Optional[str] = None
+    page_metadata: list[bytes] = msgspec.field(default_factory=list)
+    swa_page_metadata: list[bytes] = msgspec.field(default_factory=list)
+    # Pages of ``tokens`` the decode already holds and ``blocks`` leave out.
+    first_page: int = 0
+
+    def __post_init__(self) -> None:
+        require_non_negative(self.first_page, "first_page")
+
+
+class VictimTailPush(VictimPush, omit_defaults=True):
+    """A VictimPush that leaves out a prefix the decode is known to hold
+    (``first_page`` > 0); its own tag keeps it off decodes from before it."""
+
+    TAG: ClassVar[bytes] = MessageTag.VICTIM_TAIL_PUSH
+
+    def __post_init__(self) -> None:
+        if self.first_page < 1:
+            raise ValueError(
+                f"invalid first_page: expected >= 1, got {self.first_page}"
+            )
+
+
+class VictimAck(WireMessage, omit_defaults=True):
+    """Whether every decode rank read the pushed pages and inserted the
+    session (``stored``), sent once the push is settled or declined.
+    ``prefix_missing``: a tail push was declined because some decode rank no
+    longer holds the prefix it leaves out. Defaults stay off the wire."""
+
+    TAG: ClassVar[bytes] = MessageTag.VICTIM_ACK
+    seq: int
+    stored: bool
+    prefix_missing: bool = False
+
+
+class Blocks(WireMessage, omit_defaults=True):
     """Return symmetric-TP KV block locations and auxiliary data."""
 
     TAG: ClassVar[bytes] = MessageTag.BLOCKS
@@ -95,9 +220,21 @@ class Blocks(WireMessage):
     # Optional opaque host state metadata (e.g., DSV4 ring shifts).
     state_meta: bytes = b""
     kv_layout: str = PER_LAYER_KV_LAYOUT
+    # Optional unified-target speculative draft endpoint and compact SWA page ids.
+    draft_endpoint: str = ""
+    draft_swa_blocks: list[int] = msgspec.field(default_factory=list)
+    # Optional per-page tags from a registered page tag source (e.g. a KV checker):
+    # one fixed-size record per page of ``blocks``, then per page of
+    # ``swa_blocks``, which start at request page ``swa_page_tags_first``.
+    # omit_defaults leaves them off the wire when empty, so an older decode
+    # still reads a message without tags.
+    page_tags: bytes = b""
+    swa_page_tags: bytes = b""
+    swa_page_tags_first: int = 0
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
+        require_non_negative(self.swa_page_tags_first, "swa_page_tags_first")
 
 
 class Chunk(WireMessage):
@@ -120,7 +257,7 @@ class Chunk(WireMessage):
         require_non_negative(self.total_pages, "total_pages")
 
 
-class ReshardReq(WireMessage):
+class ReshardReq(WireMessage, omit_defaults=True):
     """Request a push transfer into an asymmetric-TP decode layout."""
 
     TAG: ClassVar[bytes] = MessageTag.RESHARD_REQ
@@ -132,6 +269,9 @@ class ReshardReq(WireMessage):
     dst_attn_tp: int
     decode_swa_blocks: list[int]
     swa_push_endpoint: str
+    # Whether the decode runs with the KV offload to decode DRAM switched on;
+    # the prefill fails the room when the switch is on on either side.
+    kv_offload: bool = False
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
@@ -151,6 +291,7 @@ class ReshardBlocks(WireMessage):
     src_rank: int
     aux_blob: bytes
     prefill_swa_blocks: list[int]
+    kv_layout: str = PER_LAYER_KV_LAYOUT
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
@@ -178,6 +319,7 @@ class ReshardChunk(WireMessage):
     total_pages: int
     blocks: list[int]
     src_rank: int
+    kv_layout: str = PER_LAYER_KV_LAYOUT
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")

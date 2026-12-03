@@ -16,11 +16,10 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.model_executor.forward_batch_info import (
-    CaptureHiddenMode,
-    ForwardMode,
     LogitsOutputMode,
     PPProxyTensors,
 )
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.test_utils import CustomTestCase
@@ -196,6 +195,26 @@ class TestWarmupProxy(CustomTestCase):
         self.assertEqual(proxy[AUX_HIDDEN_STATES_PROXY_KEY].dtype, torch.bfloat16)
         self.assertEqual(proxy[AUX_HIDDEN_STATES_PROXY_KEY].shape, (64, 3 * _HIDDEN))
 
+    def test_warmup_proxy_hands_on_every_mhc_stream(self):
+        from sglang.srt.layers.aux_hidden_states import AUX_HIDDEN_STATES_PROXY_KEY
+
+        runner = _model_runner(_pp_group(first=False, last=False))
+        # mHC hands on every stream; the aux capture slots stay one hidden wide.
+        runner.model_config.hc_hidden_size = 4 * _HIDDEN
+        runner.model.relays_pp_aux_hidden_states = True
+        runner.spec_aux_config = SimpleNamespace(
+            eagle_use_aux_hidden_state=False,
+            dflash_use_aux_hidden_state=True,
+            dflash_target_layer_ids=[1, 16],
+        )
+        _, kwargs = _policy(runner)._make_warmup_inputs(
+            num_tokens=64, bs=4, mode=ForwardMode.EXTEND
+        )
+        proxy = kwargs["pp_proxy_tensors"]
+        self.assertEqual(tuple(proxy["hidden_states"].shape), (64, 4 * _HIDDEN))
+        self.assertEqual(tuple(proxy["residual"].shape), (64, 4 * _HIDDEN))
+        self.assertEqual(proxy[AUX_HIDDEN_STATES_PROXY_KEY].shape, (64, 2 * _HIDDEN))
+
 
 class TestLogitsProcessorGating(CustomTestCase):
     def test_only_the_last_stage_compiles_the_logits_processor(self):
@@ -223,6 +242,34 @@ class TestLogitsProcessorGating(CustomTestCase):
         self.assertTrue(policy._compiles_logits_processor())
 
         runner.model.language_model = SimpleNamespace()
+        policy.owner = runner.model.language_model
+        self.assertFalse(policy._compiles_logits_processor())
+
+    def test_a_model_mounted_owner_is_classified_by_its_own_logits_stack(self):
+        # Bailing/Ling-3 VL mounts a full ForCausalLM (logits stack inside)
+        # on `.model`; Qwen3-VL mounts a bare LLM there and keeps the stack
+        # on the wrapper. With both attributes present, the bare
+        # `.language_model` owner stays eager even though the sibling
+        # `.model` carries its own stack — the gate checks the owner
+        # itself, not any mounted model.
+        runner = _model_runner()
+        runner.model = SimpleNamespace(model=SimpleNamespace(logits_processor=object()))
+        policy = _policy(runner)
+        policy.owner = runner.model.model
+        self.assertTrue(policy._compiles_logits_processor())
+
+        runner.model = SimpleNamespace(
+            model=SimpleNamespace(), logits_processor=object()
+        )
+        policy = _policy(runner)
+        policy.owner = runner.model.model
+        self.assertFalse(policy._compiles_logits_processor())
+
+        runner.model = SimpleNamespace(
+            model=SimpleNamespace(logits_processor=object()),
+            language_model=SimpleNamespace(),
+        )
+        policy = _policy(runner)
         policy.owner = runner.model.language_model
         self.assertFalse(policy._compiles_logits_processor())
 

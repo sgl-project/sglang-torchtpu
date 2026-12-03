@@ -34,8 +34,8 @@ resolves to P=8 with 16640-word slices and 16384 candidates.
 Two properties of the kernel shape these tests, and both rule out the obvious
 assertion:
 
-* **Compare selected SCORES as a multiset, never the indices.** The kernel
-  returns indices *unsorted* and its own docstring concedes that equal boundary
+* **Compare selected SCORES as a multiset, never the indices.** The kernel's
+  docstring concedes that equal boundary
   scores "may be broken differently". Real score rows carry hundreds of exact
   ties, so asserting on the index set asserts something the kernel never
   promised, and would fail on a correct implementation.
@@ -84,6 +84,7 @@ pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 # `align_to(pages_per_seq, bkv_p) * page_size // 128 * 128` with page_size=1024
 # and bkv_p=2 on the GLM path.
 N_SHORT = 10240  # --max-model-len 9216
+N_64K = 65536  # --max-model-len 1048576 over DCP 16, one rank's share
 N_128K = 133120  # --max-model-len 132096
 N_1M = 1048576  # --max-model-len 1048576, the GLM-5.2 DCP=16 shape
 
@@ -203,21 +204,23 @@ def _run(scores: np.ndarray, k: int, row_lengths: np.ndarray) -> np.ndarray:
 # production can reach. The expected `P` is asserted separately, not assumed --
 # see
 # `test_partition_factor_is_what_these_tests_assume`. `P` at the 128K shape is
-# 8 rather than 4 because `MAX_SLICE_WORDS` is the *single-buffer* budget and
-# the resident slice is now double-buffered by `emit_pipeline`, so `p_min`
-# doubled.
+# 4: rows are split by their own length into parts of up to two
+# `MAX_SLICE_WORDS`, which a subcore holds single-buffered.
 SHAPES = [
     pytest.param(64, N_SHORT, 2048, 1, id="p1-b64-n10240"),
-    pytest.param(16, N_SHORT, 2048, 2, id="p2-b16-n10240"),
-    pytest.param(16, N_128K, 2048, 8, id="p8-b16-n133120"),
-    pytest.param(64, N_128K, 2048, 8, id="p8-b64-n133120"),
-    pytest.param(16, N_128K, 512, 8, id="p8-b16-n133120-k512"),
+    # GLM-5.2 at --max-model-len 1M over DCP 16: one subcore per row, whose
+    # parts past MAX_SLICE_WORDS fill the whole slice buffer.
+    pytest.param(64, N_64K, 2048, 1, id="p1-b64-n65536"),
+    pytest.param(16, N_SHORT, 2048, 1, id="p1-b16-n10240"),
+    pytest.param(16, N_128K, 2048, 4, id="p4-b16-n133120"),
+    pytest.param(64, N_128K, 2048, 4, id="p4-b64-n133120"),
+    pytest.param(16, N_128K, 512, 4, id="p4-b16-n133120-k512"),
     # The other end of the production bucket ladder. `_dp_coordinated_step`
     # all-reduce-MAXes the token count across the 16 DP ranks, so a step in
     # which any one rank prefills drags every rank to the top bucket -- 1024 at
     # `--max-num-batched-tokens=1024`. It is as much a production shape as 16
     # is, and it is the one that needs 64x as many stage-1 waves as `b=16`.
-    pytest.param(1024, N_128K, 2048, 8, id="p8-b1024-n133120"),
+    pytest.param(1024, N_128K, 2048, 4, id="p4-b1024-n133120"),
 ]
 
 
@@ -228,19 +231,22 @@ def test_shape_derivation_matches_max_model_len():
     assert _topk_n(1048576, page_size=256) == N_1M
 
 
-@pytest.mark.parametrize("b,k", [(64, 2048), (128, 2048)])
-def test_exact_topk_when_stage_two_needs_its_own_partition(b, k):
-    """`p * k_p` past one slice must recurse, not overflow SparseCore.
+@pytest.mark.parametrize("b,k", [(16, 2048), (64, 2048), (128, 2048)])
+def test_exact_topk_at_1m_with_single_buffered_slices(b, k):
+    """1M rows must stay on one SparseCore by single-buffering 64K slices.
 
-    At 1M context `p` reaches 32, so stage 2 sees 65536 candidates. Feeding
-    that straight to `_sc_topk_direct` fails to compile with E3000
-    CompileTimeSparseCoreAllocationFailure in tile_spmem. Below `b=32` the
-    single stage-1 wave keeps the same width inside budget, so the batch sizes
-    here are the ones that actually reproduce it.
+    At 1M context the double-buffered budget needs `p=32`, but a cooperative
+    group shares its histogram in one SparseCore's VMEM_SHARED, so it holds at
+    most 16 subcores. Past that the group spans two SparseCores and the core
+    halts at runtime (E0200 RuntimeUnexpectedCoreHalt), poisoning every later
+    test in the process. `_pick_partition` instead returns `p=16` with slices
+    twice `MAX_SLICE_WORDS`, which only fit in tile memory single-buffered;
+    double-buffered they fail to compile with E3000. `b=16` is a single wave,
+    the others pipeline several.
     """
     p = _pick_partition(b, N_1M, k)
-    assert p * min(k, N_1M // p) > MAX_SLICE_WORDS, (
-        f"{b=} {k=} no longer reaches the recursive stage-2 path (p={p})"
+    assert p == 16 and N_1M // p > MAX_SLICE_WORDS, (
+        f"{b=} {k=} no longer reaches the single-buffered path (p={p})"
     )
     rng = np.random.default_rng(SEED)
     scores = _scores("random", b, N_1M, rng)
@@ -303,6 +309,39 @@ def test_exact_topk_ragged_rows_straddle_partition_boundaries(b, n, k, expected_
     assert _mismatch(scores, _run(scores, k, row_lengths), k, row_lengths) is None
 
 
+def test_every_slice_buffer_handoff_between_waves():
+    """Each subcore's parts move through its slice buffer by length.
+
+    A subcore fetches only its row's first `row_length` words. While a wave
+    is selected, the next wave's part lands in the other half of the buffer
+    if both fit a half (MAX_SLICE_WORDS); otherwise the next part waits and
+    starts at 0. Row `f + 32 * w` is subcore f's wave w, so the pattern below
+    walks every handoff: short then exactly half (flip halves), half then
+    long (wait), long then short, short then empty (flip with no fetch),
+    empty then long (wait). A part read from the wrong half, or fetched over
+    one still being selected, selects the wrong scores.
+    """
+    n, k = N_64K, 2048
+    pattern = [
+        lambda f: 5000 + 16 * f,
+        lambda f: MAX_SLICE_WORDS,
+        lambda f: 40000 + 16 * f,
+        lambda f: 7 + f,
+        lambda f: 0,
+        lambda f: n - f,
+    ]
+    b = 32 * len(pattern)
+    assert _pick_partition(b, n, k) == 1
+    row_lengths = np.array(
+        [pattern[w](f) for w in range(len(pattern)) for f in range(32)], np.int32
+    )
+    rng = np.random.default_rng(SEED)
+    for kind in ("random", "heavy_ties"):
+        scores = _scores(kind, b, n, rng)
+        idx = _run(scores, k, row_lengths)
+        assert _mismatch(scores, idx, k, row_lengths) is None, kind
+
+
 @pytest.mark.parametrize("b,n,k,expected_p", SHAPES)
 def test_all_neg_inf_rows_return_no_selection(b, n, k, expected_p):
     """`-inf` is never eligible, so every output slot must be `-1`."""
@@ -321,7 +360,7 @@ def test_topk_concentrated_in_the_last_partition():
     candidate blocks are pure padding and stage 2 has to discard them without
     letting a padded entry outrank a real one.
     """
-    b, n, k, p = 16, N_128K, 2048, 8
+    b, n, k, p = 16, N_128K, 2048, 4
     assert _pick_partition(b, n, k) == p
     rng = np.random.default_rng(SEED)
     scores = np.full((b, n), -1e30, np.float32)
@@ -409,21 +448,19 @@ def test_return_scores(b: int, n: int, k: int):
 # --------------------------------------------------------------------------- #
 # Scheduling groups.
 # --------------------------------------------------------------------------- #
-# `scheduling_group_id` puts stage 1 in an XLA scheduling group and
-# `stage2_scheduling_group_id` puts stage 2 in a *different* one, so a caller
-# pipelining several chunks can overlap each stage with a different chunk's
-# TensorCore work. Stage 2 only exists on the two-stage path.
+# `scheduling_group_id` puts the SparseCore call in an XLA scheduling group, so a
+# caller pipelining several chunks can overlap it with a different chunk's
+# TensorCore work. Every partition factor is now one cooperative call, so there
+# is no second stage and no stage-2 id.
 #
-# Both ids are scheduling hints, so there are exactly two ways they can be
-# wrong: the annotation lands on the wrong stage (or leaks onto a stage the
-# caller left unannotated, which would pin two stages into one group and
-# serialise the overlap it was added to create), or it perturbs the selection.
-# One test each. Which stage gets which id is decided before any kernel is
-# built, so that half is a `cpu_test` and only the other two need a TPU.
+# The id is a scheduling hint, so there are exactly two ways it can be wrong:
+# the annotation is lost (or appears when not asked for), or it perturbs the
+# selection. One test each. Which call gets the id is decided before any kernel
+# is built, so that half runs on CPU and only the other two need a TPU.
 
-# `b=16, n=N_128K` is the two-stage shape; `b=64, n=N_SHORT` is single-stage.
-TWO_STAGE = (16, N_128K, 2048)
+# `b=64, n=N_SHORT` is P=1; `b=16, n=N_128K` is one cooperative call at P=8.
 SINGLE_STAGE = (64, N_SHORT, 2048)
+COOPERATIVE = (16, N_128K, 2048)
 
 
 def _stage_group_ids(monkeypatch, b, n, k, **kwargs) -> list[int | None]:
@@ -435,67 +472,57 @@ def _stage_group_ids(monkeypatch, b, n, k, **kwargs) -> list[int | None]:
     """
     seen: list[int | None] = []
 
-    def _stub(scores, k_, row_lengths, *, write_empty=True, scheduling_group_id=None):
+    def _stub(scores, k_, row_lengths, *, scheduling_group_id=None, **_):
         seen.append(scheduling_group_id)
         out = jnp.zeros((scores.shape[0], k_), jnp.int32)
         return out, out
 
     monkeypatch.setattr(sc_module, "_sc_topk_direct", _stub)
+    # Only the partitioned path: the short-row branches would add their own calls.
+    monkeypatch.setattr(sc_module, "_short_rows_fast_path", lambda: False)
     sc_module.sparsecore_topk.__wrapped__(jnp.zeros((b, n), jnp.float32), k, **kwargs)
     return seen
 
 
 @pytest.mark.parametrize(
-    "shape,kwargs,expected",
+    "shape,expected_p,kwargs,expected",
     [
-        # Each stage gets its own group, and stage 2 gets the stage-2 one.
-        (TWO_STAGE, dict(scheduling_group_id=3, stage2_scheduling_group_id=4), [3, 4]),
-        # Stage 2 unannotated: it must NOT inherit stage 1's group.
-        (TWO_STAGE, dict(scheduling_group_id=3), [3, None]),
-        # Stage 1 unannotated, stage 2 annotated: the two are independent.
-        (TWO_STAGE, dict(stage2_scheduling_group_id=4), [None, 4]),
-        (TWO_STAGE, {}, [None, None]),
-        # One stage exists, so the stage-2 id is accepted and unused.
-        (SINGLE_STAGE, dict(scheduling_group_id=3, stage2_scheduling_group_id=4), [3]),
-        (SINGLE_STAGE, dict(stage2_scheduling_group_id=4), [None]),
+        (SINGLE_STAGE, 1, dict(scheduling_group_id=3), [3]),
+        (SINGLE_STAGE, 1, {}, [None]),
+        (COOPERATIVE, 4, dict(scheduling_group_id=3), [3]),
+        (COOPERATIVE, 4, {}, [None]),
     ],
-    ids=["both", "stage1_only", "stage2_only", "neither", "p1_both", "p1_stage2_only"],
+    ids=["p1", "p1_none", "p4", "p4_none"],
 )
 def test_each_stage_gets_the_group_id_it_was_given(
-    monkeypatch, shape, kwargs, expected
+    monkeypatch, shape, expected_p, kwargs, expected
 ):
     b, n, k = shape
-    assert _pick_partition(b, n, k) == (8 if len(expected) == 2 else 1)
+    assert _pick_partition(b, n, k) == expected_p
     assert _stage_group_ids(monkeypatch, b, n, k, **kwargs) == expected
 
 
 def test_scheduling_group_ids_reach_the_lowered_hlo():
     """The stub test above proves the plumbing; this proves the plumbing does
-    something. Both ids have to survive as frontend attributes, or the stages
-    are annotated only in the source."""
-    b, n, k = TWO_STAGE
-    assert _pick_partition(b, n, k) == 8
+    something. The id has to survive as a frontend attribute, or the call is
+    annotated only in the source."""
+    b, n, k = COOPERATIVE
+    assert _pick_partition(b, n, k) == 4
     scores = jnp.zeros((b, n), jnp.float32)
     row_lengths = jnp.full((b,), n, jnp.int32)
 
     def _text(**kwargs):
         return sparsecore_topk.lower(scores, k, row_lengths, **kwargs).as_text()
 
-    both = _text(scheduling_group_id=3, stage2_scheduling_group_id=4)
-    assert '_scheduling_group_id = "3"' in both
-    assert '_scheduling_group_id = "4"' in both
-
+    assert '_scheduling_group_id = "3"' in _text(scheduling_group_id=3)
     # Nothing is annotated unless it was asked for.
-    stage1_only = _text(scheduling_group_id=3)
-    assert '_scheduling_group_id = "3"' in stage1_only
-    assert '_scheduling_group_id = "4"' not in stage1_only
     assert "_scheduling_group_id" not in _text()
 
 
 @pytest.mark.parametrize("kind", ["random", "heavy_ties"])
 def test_scheduling_group_ids_do_not_change_the_selection(kind):
     """A scheduling hint that changed the answer would be a correctness bug."""
-    b, n, k = TWO_STAGE
+    b, n, k = COOPERATIVE
     rng = np.random.default_rng(SEED)
     scores = _scores(kind, b, n, rng)
     row_lengths = np.full(b, n, np.int32)
@@ -508,7 +535,6 @@ def test_scheduling_group_ids_do_not_change_the_selection(kind):
                 k,
                 jnp.asarray(row_lengths),
                 scheduling_group_id=3,
-                stage2_scheduling_group_id=4,
             )
         )
     )
@@ -519,3 +545,56 @@ def test_scheduling_group_ids_do_not_change_the_selection(kind):
         np.sort(np.take_along_axis(scores, np.maximum(plain, 0), axis=1), axis=1),
         np.sort(np.take_along_axis(scores, np.maximum(grouped, 0), axis=1), axis=1),
     )
+
+
+# --------------------------------------------------------------------------- #
+# Long-context pools (Kimi-K3.1 DSA, b=1 decode / short prefill chunks).
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("n", [65536, 163840])
+def test_partition_count_keeps_stage_two_in_one_slice_at_b1(n):
+    """At b=1 the doubling loop used to grow P until stage 2's P * k candidates
+    passed one slice; stage 2 then recursed into the jitted function, which JAX
+    rejects (compile crash at context >= 64K)."""
+    k = 2048
+    p = _pick_partition(1, n, k)
+    assert p * min(k, n // p) <= MAX_SLICE_WORDS, p
+    rng = np.random.default_rng(SEED)
+    scores = _scores("random", 1, n, rng)
+    for length in (n, n // 3):
+        row_lengths = np.full(1, length, np.int32)
+        assert _mismatch(scores, _run(scores, k, row_lengths), k, row_lengths) is None
+
+
+def _run_short_rows(scores, k, row_lengths, enabled: bool) -> np.ndarray:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    # A fresh jit: the env is read at trace time.
+    fn = jax.jit(sc_module.sparsecore_topk.__wrapped__, static_argnames=("k",))
+    with tpu_envs.SGLANG_TPU_SCTOPK_SHORT_ROWS.override(enabled):
+        return np.asarray(
+            jax.block_until_ready(
+                fn(jnp.asarray(scores), k=k, row_lengths=jnp.asarray(row_lengths))
+            )
+        )
+
+
+@pytest.mark.parametrize("max_len", [4096, 32768, 40000])
+def test_short_rows_take_one_slice_with_the_same_selection(max_len):
+    """Rows whose valid prefix fits one slice run one pass over the narrowest
+    4096-wide bucket; the selection equals the partitioned path's. 4096 is a
+    bucket boundary, 32768 the slice boundary; a row past one slice (40000)
+    keeps the partitioned path."""
+    b, n, k = 16, N_128K, 2048
+    assert _pick_partition(b, n, k) > 1
+    rng = np.random.default_rng(SEED)
+    scores = _scores("random", b, n, rng)
+    row_lengths = np.array(
+        [max_len - (i * 997) % max(1, max_len // 2) for i in range(b)], np.int32
+    )
+    row_lengths[0] = max_len
+    fast = _run_short_rows(scores, k, row_lengths, True)
+    slow = _run_short_rows(scores, k, row_lengths, False)
+    assert _mismatch(scores, fast, k, row_lengths) is None
+    np.testing.assert_array_equal(np.sort(fast, axis=1), np.sort(slow, axis=1))

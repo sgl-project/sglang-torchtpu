@@ -31,11 +31,13 @@ register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
 def _graph_config(
     *,
     tpu_compile_tracer: str,
+    use_spmd_compile: bool = False,
     unsafe_save_torch_compile_bundle: str | None = None,
     unsafe_load_torch_compile_bundle: str | None = None,
 ):
     graph = SimpleNamespace(
         tpu_compile_tracer=tpu_compile_tracer,
+        use_spmd_compile=use_spmd_compile,
         unsafe_save_torch_compile_bundle=unsafe_save_torch_compile_bundle,
         unsafe_load_torch_compile_bundle=unsafe_load_torch_compile_bundle,
     )
@@ -218,6 +220,34 @@ class TestViTTpuCompileRunner(unittest.TestCase):
             self.assertEqual(policy.run(torch.arange(4)).tolist(), [0, 2])
             self.assertEqual(len(policy.compiled_fn.cache), 2)
 
+    def test_direct_subgroups_require_shared_compilation(self):
+        policy = _DirectVisionPolicy(nn.Identity())
+        for initialized, tp_size, world_size, shared, expected in (
+            (False, 1, 1, False, False),
+            (True, 2, 16, False, False),
+            (True, 1, 16, False, False),
+            (True, 4, 8, False, False),
+            (True, 4, 8, True, True),
+            (True, 16, 16, False, True),
+        ):
+            with (
+                self.subTest(tp_size=tp_size, world_size=world_size, shared=shared),
+                envs.SGLANG_DIRECT_COMPILE_ASYNC.override(True),
+                patch("torch.distributed.is_initialized", return_value=initialized),
+                patch("torch.distributed.get_world_size", return_value=world_size),
+                patch.object(
+                    vit_runner,
+                    "get_parallel",
+                    return_value=SimpleNamespace(
+                        tp_group=SimpleNamespace(world_size=tp_size)
+                    ),
+                ),
+                _graph_config(tpu_compile_tracer="direct", use_spmd_compile=shared),
+                patch.object(direct_compile, "direct_compile") as compile_mock,
+            ):
+                policy._compile_method(lambda x: x, use_bundle=False)
+                self.assertIs(compile_mock.call_args.kwargs["lift_rank"], expected)
+
     def test_default_policy_keeps_dynamo_with_async_enabled(self):
         policy = _FakeVisionPolicy()
         with (
@@ -226,6 +256,25 @@ class TestViTTpuCompileRunner(unittest.TestCase):
         ):
             compiled = policy._compile_method(lambda x: x, use_bundle=False)
         self.assertNotIsInstance(compiled, direct_compile.CompiledFunction)
+
+    def test_direct_install_with_a_bundle_flag_compiles_directly(self):
+        # Under the direct tracer the flags select the direct_compile
+        # executable store, not torch.compile bundles.
+        for flag in (
+            "unsafe_save_torch_compile_bundle",
+            "unsafe_load_torch_compile_bundle",
+        ):
+            with self.subTest(flag=flag):
+                owner = SimpleNamespace(forward=lambda x, extra=None: x * 2)
+                policy = _DirectVisionPolicy(nn.Identity(), owner=owner)
+                with (
+                    envs.SGLANG_DIRECT_COMPILE_ASYNC.override(True),
+                    _graph_config(tpu_compile_tracer="direct", **{flag: "/tmp/bundle"}),
+                ):
+                    self.assertTrue(policy.install())
+                self.assertIsInstance(
+                    policy.compiled_fn, direct_compile.CompiledFunction
+                )
 
     def test_policy_declares_tpu_platform(self):
         self.assertEqual(VisionTpuCompilePolicy.platform, "tpu")

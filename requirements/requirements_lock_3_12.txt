@@ -233,9 +233,9 @@ ipython==9.17.1
     # via sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
 ipython-pygments-lexers==1.1.1
     # via ipython
-jax==0.10.2
+jax==0.11.2
     # via sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
-jaxlib==0.10.2
+jaxlib==0.11.2
     # via
     #   sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
     #   jax
@@ -659,9 +659,12 @@ torch==2.11.0+cpu
     #   peft
     #   sentence-transformers
     #   timm
+    #   torchaudio
     #   torchvision
     #   xgrammar
 torchao==0.9.0+cpu
+    # via sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
+torchaudio==2.11.0+cpu
     # via sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
 torchvision==0.26.0+cpu
     # via
