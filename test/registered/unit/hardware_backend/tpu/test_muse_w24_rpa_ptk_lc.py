@@ -940,11 +940,10 @@ class TestMuseW24RpaPtkLc(unittest.TestCase):
                 )
 
         routing_cases = (
-            ("tp16_w9_default_bq8k", 1, 24576, True, "bkv32768", "", (8192, 32768, 256, 512), 49152),
-            ("tp16_w9_upgrades_bq4k_to_bq8k", 1, 24576, True, "bq4096,bkv32768", "", (8192, 32768, 256, 512), 49152),
-            ("tp16_explicit_bq8k_48k", 1, 49152, True, "bq8192,bkv32768", "", (8192, 32768, 256, 512), 49152),
-            ("tp16_optout_nobq8k", 1, 24576, True, "bkv32768,nobq8192", "", (4096, 32768, 256, 512), 49152),
-            ("tp16_bq4k_optout_nobq8k", 1, 24576, True, "bq4096,bkv32768,nobq8192", "", (4096, 32768, 256, 512), 49152),
+            ("tp16_w9_default_bq4k", 1, 24576, True, "bkv32768", "", (4096, 32768, 256, 512), 49152),
+            ("tp16_bq4k_bkv32k", 1, 24576, True, "bq4096,bkv32768", "", (4096, 32768, 256, 512), 49152),
+            ("tp16_bq8k_bkv32k_clamped", 1, 49152, True, "bq8192,bkv32768", "", (4096, 32768, 256, 512), 49152),
+            ("tp16_explicit_bq8k_bkv16k", 1, 49152, True, "bq8192,bkv16384", "", (8192, 16384, 256, 512), 49152),
             ("tp16_explicit_bq2k_preserved", 1, 24576, True, "bq2048,bkv32768", "", (2048, 32768, 256, 512), 49152),
             ("tp8_bq8k_still_clamped", 2, 16384, False, "bq8192,bkv32768", "", (4096, 32768, 256, 512), 24576),
         )
@@ -1050,7 +1049,7 @@ class TestMuseW24RpaPtkLc(unittest.TestCase):
             patch.object(rpa_v3_mod.pl, "pallas_call", side_effect=_cap_w61),
             tpu_info_for_cpu_export(),
         ):
-            for tag, q_l in (("tp16_24k_bq8k", 24576), ("tp16_48k_bq8k_k1b49k", 49152)):
+            for tag, q_l in (("tp16_24k_bq4k", 24576), ("tp16_48k_bq4k_k1b49k", 49152)):
                 with self.subTest(aot_w61=tag):
                     specs = [
                         jax.ShapeDtypeStruct((q_l, 512), jnp.bfloat16, sharding=sh),
@@ -1068,7 +1067,7 @@ class TestMuseW24RpaPtkLc(unittest.TestCase):
                         return rpa_v3_mod.ragged_paged_attention(
                             q_i, kv_i, None, kvc_i, kl_i, pg_i, cq_i, ckv_i, d_i, None, None,
                             sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
-                            m_block_sizes=(8192, 32768, 256, 512), _prefill_opts=opts_tp16,
+                            m_block_sizes=(4096, 32768, 256, 512), _prefill_opts=opts_tp16,
                             _fused_out_pack=1, _prepared_inputs=True, _skip_decode=True,
                             _a3_out_layout=True, _a3_out_norm_eps=1e-5, _a3_out_fp8_mult=32.0,
                             _kv_pack_dense2=False, _kv_pack_bd4=True,
@@ -1081,7 +1080,7 @@ class TestMuseW24RpaPtkLc(unittest.TestCase):
 
                     lowered = jax.jit(_run_w61, in_shardings=(sh,) * 8, out_shardings=sh).lower(*specs)
                     hlo_txt = lowered.as_text()
-                    self.assertIn("-bq_8192_256-bkv_32768_512", hlo_txt)
+                    self.assertIn("-bq_4096_256-bkv_32768_512", hlo_txt)
                     self.assertIn("-ptk16_qs16", hlo_txt)
                     self.assertEqual(len(cap_pcs), 2)
                     for kname, cfn, s_args in cap_pcs:
@@ -1266,8 +1265,8 @@ class TestMuseW24RpaPtkLc(unittest.TestCase):
             tpu_info_for_cpu_export(),
         ):
             aot_cases = (
-                ("tp16_24k_bq8k_qs32", 1, 24576, 8192, 49152, False, True, 4, 32, "-ptk16_qs32"),
-                ("tp16_48k_bq8k_qs32", 1, 49152, 8192, 49152, False, True, 4, 32, "-ptk16_qs32"),
+                ("tp16_32k_bq4k_qs32", 1, 32768, 4096, 49152, False, True, 4, 32, "-ptk16_qs32"),
+                ("tp16_48k_bq4k_qs32", 1, 49152, 4096, 49152, False, True, 4, 32, "-ptk16_qs32"),
                 ("tp8_16k_bq4k_kp4_qs32", 2, 16384, 4096, 24576, True, False, 4, 32, "-ptk16_qs32"),
                 ("tp8_16k_bq4k_kp1_qs32", 2, 16384, 4096, 24576, True, False, 1, 8, "-ptk16_qs16"),
                 ("tp8_24k_bq4k_kp4_qs32", 2, 24576, 4096, 24576, True, False, 4, 32, "-ptk16_qs32"),
