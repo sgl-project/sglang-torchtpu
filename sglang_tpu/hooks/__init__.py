@@ -46,6 +46,7 @@ from sglang_tpu.hooks.encoder import (
     reject_encoder_dp,
 )
 from sglang_tpu.hooks.experimental_spec import hook_specs
+from sglang_tpu.hooks.fused_moe_v2 import hook_specs as fused_moe_v2_hooks
 from sglang_tpu.hooks.glm5_next_vision import (
     attach_glm5_next_nextn_multimodal_forward,
     attach_glm5_next_vision_runner,
@@ -480,6 +481,8 @@ HOOKS.extend(hicache_swa_metrics_hooks())
 HOOKS.extend(swa_miss_metrics_hooks())
 
 HOOKS.extend(hook_specs())
+
+HOOKS.extend(fused_moe_v2_hooks())
 
 HOOKS.extend(padded_logits_sampling_hooks())
 

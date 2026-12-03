@@ -519,6 +519,22 @@ class TpuEnvs:
     # Set at startup by SGLANG_TPU_K3_STATIC_FP8 moe_front or latent_up: there a
     # one-hot permute feeding the SparseCore combine gave wrong tokens.
     SGLANG_TPU_FORCE_MOE_GATHER_PERMUTE_WITH_SC_COMBINE = EnvBool(False)
+    # Opt-in: route eligible channelwise FP8 Qwen MoE layers (Qwen3.5/Qwen3.8,
+    # Qwen3-Next, Qwen2-MoE) through the vendored `fused_ep_moe_v2` Pallas
+    # kernel (replaces standalone top-k, permute, gmm_v2, combine, and the
+    # post-MoE all-reduce). Currently targets DP=1 (TP == EP == world, incl.
+    # DCP). Off by default: hooks are not registered unless enabled.
+    SGLANG_TPU_USE_FUSED_EP_MOE_V2 = EnvBool(False)
+    # Decompose `fused_ep_moe_v2` routing-table construction per EP shard
+    # (mirrors vllm-torchtpu's MOE_FUSED_EP_V2_SHARDED_PLAN).
+    SGLANG_TPU_FUSED_EP_MOE_V2_SHARDED_PLAN = EnvBool(False)
+    # Token exchange mode for `fused_ep_moe_v2`: "all_gather" or "push".
+    SGLANG_TPU_FUSED_EP_MOE_V2_DISPATCH = EnvStr("all_gather")
+    # Slab tile height (`capacity`) for `fused_ep_moe_v2` (default 128).
+    SGLANG_TPU_FUSED_EP_MOE_V2_CAPACITY = EnvInt(128)
+    # Minimum local tokens per EP shard to hoist the FP8 activation all-gather
+    # ahead of slab scatters in `fused_ep_moe_v2` all-gather dispatch.
+    SGLANG_TPU_FUSED_EP_MOE_V2_AGQ_MIN_LOCAL_TOKENS = EnvInt(1024)
     # Turn off EP-local expert reads (models that opt in read only their EP
     # rank's routed experts with --weight-loader-disable-mmap or Run:AI).
     SGLANG_TPU_DISABLE_EP_LOCAL_EXPERT_READS = EnvBool(False)
