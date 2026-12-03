@@ -195,7 +195,7 @@ def test_entry_fused_vmem_interpret_and_aot() -> None:
                 return nrm.astype(jnp.float32).reshape(i_full.shape[0], h_col)
             return jax.lax.all_gather(nrm, axis_name="model", axis=0, tiled=True).astype(jnp.float32)
 
-        t_cases = (tp_n * 64, tp_n * 128, tp_n * 256) if tp_n == 16 else (512, 1024, 2048, 3072)
+        t_cases = (tp_n * 64, tp_n * 128, tp_n * 256) if tp_n == 16 else (512, 1024, 2048, 3072, 4096)
         for t_tot in t_cases:
             ids_np = rng.integers(0, vocab, size=(t_tot,), dtype=np.int32)
             ids_np[0] = -1
@@ -260,6 +260,6 @@ def test_entry_fused_vmem_interpret_and_aot() -> None:
                     assert "pallas_embed_rmsnorm_bf16_a2a_tm128" in hlo
                     comp = low.compile()
                     imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
-                    assert 0 < imem <= 9_000_000, f"{topo_name} T={t_tot} h_col={h_col} imem={imem}"
+                    assert 0 < imem <= 2_500_000, f"{topo_name} T={t_tot} h_col={h_col} imem={imem}"
     finally:
         jax.clear_caches()
