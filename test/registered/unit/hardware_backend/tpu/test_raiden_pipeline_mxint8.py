@@ -210,6 +210,26 @@ def test_whole_page_slice_moves_exponents_and_padding_in_one_run():
     assert per_rank == [2 * num_pages] * (heads - 1) + [3 * num_pages]
 
 
+def test_transfer_page_cap_counts_each_mxint8_span():
+    """A long closing transfer is cut so its native copies stay within
+    tpu-sync's limit; an MXINT8 slice takes up to 3 copies per page and rank
+    here (the last rank's padding run), not 1."""
+    fmt = pp_mxint8.Mxint8PageFormat(
+        layout="blocked", head_dim=64, group_size=32, page_size=512
+    )
+    heads, pools = 16, 10
+    t = object.__new__(pl.RaidenPoolTransfer)
+    t.max_transfer_pages = 0
+    t.page_formats = {"fa": fmt}
+    t._spans_per_page = {}
+    t.pools = [{"tag": "fa.l0"}]
+    t.tensors = [torch.zeros((4, fmt.rows(heads), fmt.width), dtype=torch.int8)]
+    t.replies = {1: {"d": dict(attn_tp_size=heads, pool_count=pools)}}
+    assert t._transfer_page_cap(1) == (1 << 20) // (pools * heads * 3)
+    t.replies = {2: {"d": dict(attn_tp_size=1, pool_count=pools)}}
+    assert t._transfer_page_cap(2) == (1 << 20) // pools  # whole pages
+
+
 def _fingerprint(heads, *, layout="blocked", group_size=32, page_size=512):
     fmt = pp_mxint8.Mxint8PageFormat(
         layout=layout, head_dim=128, group_size=group_size, page_size=page_size

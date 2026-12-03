@@ -109,13 +109,9 @@ class StateShard(NamedTuple):
     groups: Optional[list[int]] = None
 
 
-def _producer_tensor_kv_heads(
-    tensor: Any, fmt: pp_mxint8.Mxint8PageFormat | None
-) -> int:
+def _producer_tensor_kv_heads(tensor: Any) -> int:
     """KV head count of a TP=1 producer page tensor when the pool omitted head_num."""
     rank = _kv_rank(tensor)
-    if rank == _MXINT8_KV_RANK:
-        return fmt.heads(tensor)
     if rank == _HEAD_MAJOR_KV_RANK:
         return int(tensor.shape[1]) // 2
     if rank == _FUSED_KV_RANK:
@@ -369,22 +365,6 @@ def head_slice_spans(
                 "A block-major KV bundle moves whole page rows; a "
                 "tensor-parallel consumer needs per-layer KV pools"
             )
-        # A separate draft model can have fewer or more KV heads than the target
-        # (e.g. Muse Spark 16 KV heads with DFlash2 8 KV heads), while pdhid.*
-        # rows are sharded by the target's total_kv_heads.
-        if is_draft_pool(tag):
-            draft_heads = (
-                draft_swa_total_kv_heads
-                if is_swa_pool(tag) and draft_swa_total_kv_heads is not None
-                else draft_total_kv_heads
-            )
-            pool_kv_heads = (
-                int(draft_heads)
-                if draft_heads is not None
-                else _producer_tensor_kv_heads(tensor, fmt)
-            )
-        else:
-            pool_kv_heads = total_kv_heads
         if fmt is not None:
             # A TP=1 producer's page holds every kv-head of its pool; a hybrid
             # model's sliding-window layers can have a count of their own.
@@ -399,6 +379,22 @@ def head_slice_spans(
                 )
             )
             continue
+        # A separate draft model can have fewer or more KV heads than the target
+        # (e.g. Muse Spark 16 KV heads with DFlash2 8 KV heads), while pdhid.*
+        # rows are sharded by the target's total_kv_heads.
+        if is_draft_pool(tag):
+            draft_heads = (
+                draft_swa_total_kv_heads
+                if is_swa_pool(tag) and draft_swa_total_kv_heads is not None
+                else draft_total_kv_heads
+            )
+            pool_kv_heads = (
+                int(draft_heads)
+                if draft_heads is not None
+                else _producer_tensor_kv_heads(tensor)
+            )
+        else:
+            pool_kv_heads = total_kv_heads
         if kv_rank == _HEAD_MAJOR_KV_RANK:
             result.append(
                 _head_major_slice_spans(
