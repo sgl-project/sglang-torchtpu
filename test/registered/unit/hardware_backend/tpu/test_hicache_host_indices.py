@@ -42,8 +42,8 @@ def _allocator(device="meta", size=32, page_size=4):
     )
 
 
-def _controller(allocator, cls=TpuDMAHybridCacheController):
-    controller = object.__new__(cls)
+def _controller(allocator):
+    controller = object.__new__(TpuDMAHybridCacheController)
     controller.mem_pool_device_allocator = allocator
     controller.device = allocator.device
     controller.kv_storage = None
@@ -155,45 +155,25 @@ class TestHiCacheHostIndices(CustomTestCase):
         self.assertEqual(len(controller.load_queue), 1)
 
     def test_empty_load_retains_dtype(self):
-        indices = _controller(_allocator()).load(torch.empty(0, dtype=torch.int64))
-        self.assertEqual(
-            (indices.numel(), indices.dtype, indices.device.type),
-            (0, torch.int64, "cpu"),
-        )
-
-    def test_generic_hook_keeps_default_device(self):
-        allocator = _allocator()
-        indices = HybridCacheController._alloc_load_kv_indices(
-            _controller(allocator), allocator, 4, None
-        )
-        self.assertEqual(indices.device.type, "meta")
-
-    def test_generic_load_accepts_allocator_without_host_option(self):
-        class DeviceAllocator:
-            device = "meta"
-
-            def alloc(self, need_size):
-                return torch.empty(need_size, dtype=torch.int32, device=self.device)
-
-        controller = _controller(DeviceAllocator(), HybridCacheController)
-        indices = controller.load(torch.arange(4), node_id=19)
-        self.assertEqual(indices.device.type, "meta")
-        self.assertIs(controller.load_queue[0].device_indices, indices)
-        self.assertEqual(controller.load_queue[0].node_ids, [19])
-
-    def test_generic_empty_load_does_not_call_allocator(self):
-        allocator = SimpleNamespace(device="meta", alloc=Mock())
-        controller = _controller(allocator, HybridCacheController)
-        indices = controller.load(torch.empty(0, dtype=torch.int64))
-        allocator.alloc.assert_not_called()
-        self.assertEqual(
-            (indices.numel(), indices.dtype, indices.device.type),
-            (0, torch.int64, "meta"),
-        )
+        for storage_owned in (False, True):
+            with self.subTest(storage_owned=storage_owned):
+                controller = _controller(_allocator())
+                controller.mem_pool_device_allocator.alloc = Mock(
+                    side_effect=AssertionError
+                )
+                if storage_owned:
+                    controller.kv_storage = SimpleNamespace(
+                        owner_load_alloc=Mock(side_effect=AssertionError)
+                    )
+                indices = controller.load(torch.empty(0, dtype=torch.int64))
+                self.assertEqual(
+                    (indices.numel(), indices.dtype, indices.device.type),
+                    (0, torch.int64, "cpu"),
+                )
 
     def test_caller_owned_destinations_and_anchor_are_preserved(self):
         controller = _controller(_allocator())
-        controller._alloc_load_kv_indices = Mock(side_effect=AssertionError)
+        controller.mem_pool_device_allocator.alloc = Mock(side_effect=AssertionError)
         controller.mem_pool_device_allocator.free = Mock(side_effect=AssertionError)
         owned = torch.arange(4, 8, dtype=torch.int32)
         anchor = torch.arange(12, 16, dtype=torch.int32)
@@ -218,9 +198,10 @@ class TestHiCacheHostIndices(CustomTestCase):
         )
         self.assertIs(controller.load_queue[0].device_indices, owned)
 
-    def test_storage_owner_allocation_and_rollback_bypass_plain_hook(self):
+    def test_storage_owner_allocation_and_rollback_bypass_plain_allocator(self):
         controller = _controller(_allocator())
-        controller._alloc_load_kv_indices = Mock(side_effect=AssertionError)
+        controller.mem_pool_device_allocator.alloc = Mock(side_effect=AssertionError)
+        controller.mem_pool_device_allocator.free = Mock(side_effect=AssertionError)
         owned = torch.arange(4, 8, dtype=torch.int32)
         failed = torch.arange(8, 12, dtype=torch.int32)
         take, give_back = Mock(side_effect=[owned, failed, None]), Mock()
@@ -243,29 +224,44 @@ class TestHiCacheHostIndices(CustomTestCase):
 
     def test_page_interleave_keeps_cyclic_placement(self):
         allocator = object.__new__(PageInterleavePoolAllocator)
-        allocator.device, allocator.page_size = "meta", 4
-        expected = torch.empty(8, dtype=torch.int32, device="meta")
+        allocator.device, allocator.page_size = "cpu", 4
+        expected = torch.arange(20, 28, dtype=torch.int32)
         allocator.alloc_cyclic = Mock(return_value=expected)
-        controller = _controller(allocator, HybridCacheController)
-        controller._alloc_load_kv_indices = Mock(side_effect=AssertionError)
+        allocator.alloc = Mock(side_effect=AssertionError)
+        controller = _controller(allocator)
         self.assertIs(controller.load(torch.arange(20, 28)), expected)
         allocator.alloc_cyclic.assert_called_once_with(start_class=5, need_size=8)
 
     def test_wrapped_full_allocator_and_derived_sidecar_stay_on_host(self):
-        allocator = _allocator()
-        controller = _controller(allocator)
-        extra = [PoolTransfer(name=PoolName.DRAFT_SWA, indices_from_pool=PoolName.KV)]
-        self.assertEqual(
-            controller._alloc_load_kv_indices(allocator, 4, extra).device.type,
-            "cpu",
-        )
-        controller.mem_pool_device_allocator = SimpleNamespace(
-            full_attn_allocator=allocator
-        )
-        self.assertEqual(
-            controller._alloc_load_kv_indices(allocator, 4, extra).device.type,
-            "cpu",
-        )
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped):
+                allocator = _allocator()
+                controller = _controller(allocator)
+                if wrapped:
+                    controller.mem_pool_device_allocator = SimpleNamespace(
+                        full_attn_allocator=allocator, kv_free_fence=None
+                    )
+                draft = PoolTransfer(
+                    name=PoolName.DRAFT_SWA, indices_from_pool=PoolName.KV
+                )
+                full = controller.load(torch.arange(4), extra_pools=[draft])
+                self.assertEqual(full.device.type, "cpu")
+                self.assertIs(draft.device_indices, full)
+
+    def test_load_exception_preserves_allocation_ownership(self):
+        for caller_owned in (False, True):
+            with self.subTest(caller_owned=caller_owned):
+                allocator = _allocator()
+                indices = allocator.alloc(4, return_host=True) if caller_owned else None
+                available = allocator.available_size()
+                controller = _controller(allocator)
+                controller._resolve_device_transfers = Mock(
+                    side_effect=RuntimeError("resolve failed")
+                )
+                with self.assertRaisesRegex(RuntimeError, "resolve failed"):
+                    controller.load(torch.arange(4), device_indices=indices)
+                self.assertEqual(allocator.available_size(), available)
+                self.assertFalse(controller.load_queue)
 
     def test_unified_full_swa_and_derived_indices_stay_on_host(self):
         controller = _hybrid_controller()
@@ -405,16 +401,14 @@ class TestHiCacheHostIndices(CustomTestCase):
             size=32,
             page_size=4,
             dtype=torch.bfloat16,
-            device="meta",
+            device="cpu",
             kvcache=None,
             need_sort=False,
         )
-        self.assertEqual(
-            _controller(allocator)
-            ._alloc_load_kv_indices(allocator, 4, None)
-            .device.type,
-            "meta",
-        )
+        with patch.object(allocator, "alloc", wraps=allocator.alloc) as allocate:
+            indices = _controller(allocator).load(torch.arange(4))
+        allocate.assert_called_once_with(4)
+        torch.testing.assert_close(indices, torch.arange(4, 8, dtype=torch.int32))
 
     def test_load_refuses_forward_write_target(self):
         allocator = _allocator()

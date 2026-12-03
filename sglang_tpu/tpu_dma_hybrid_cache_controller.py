@@ -158,23 +158,6 @@ class TpuDMAHybridCacheController(HybridCacheController):
 
     # ----- index handling -----------------------------------------------------
 
-    def _alloc_load_kv_indices(self, allocator, need_size, extra_pools):
-        # Full/SWA wrappers allocate the anchor through their full sub-allocator.
-        # Derived sidecars reuse those indices; none require an upload for DMA.
-        full_allocator = getattr(
-            self.mem_pool_device_allocator,
-            "full_attn_allocator",
-            self.mem_pool_device_allocator,
-        )
-        if allocator is full_allocator and type(allocator) in (
-            TpuPagedTokenToKVPoolAllocator,
-            _SharedPagesAllocator,
-        ):
-            if need_size == 0:
-                return torch.empty((0,), dtype=torch.int64, device="cpu")
-            return allocator.alloc(need_size, return_host=True)
-        return super()._alloc_load_kv_indices(allocator, need_size, extra_pools)
-
     def move_indices(self, host_indices, device_indices):
         # Engines address whole pages; the token->page conversion happens in
         # each host pool. Keep index tensors as-is: no stream moves, no
@@ -192,15 +175,46 @@ class TpuDMAHybridCacheController(HybridCacheController):
         anchor_indices: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         assert_not_forward_write_target(self.mem_pool_device_allocator)
-        device_indices = super().load(
-            host_indices=host_indices,
-            priority=priority,
-            node_id=node_id,
-            extra_pools=extra_pools,
-            device_indices=device_indices,
-            anchor_indices=anchor_indices,
+        full_allocator = getattr(
+            self.mem_pool_device_allocator,
+            "full_attn_allocator",
+            self.mem_pool_device_allocator,
         )
-        if device_indices is None:
+        allocated_indices = None
+        if (
+            device_indices is None
+            and type(full_allocator)
+            in (TpuPagedTokenToKVPoolAllocator, _SharedPagesAllocator)
+            and (host_indices.numel() == 0 or self.kv_storage is None)
+        ):
+            # Use core's preallocated-destination interface. DMA and derived
+            # sidecars consume these CPU indices without an upload/readback.
+            if host_indices.numel() == 0:
+                device_indices = torch.empty((0,), dtype=torch.int64, device="cpu")
+            else:
+                allocated_indices = full_allocator.alloc(
+                    len(host_indices), return_host=True
+                )
+                if allocated_indices is None:
+                    return None
+                device_indices = allocated_indices
+
+        loaded_indices = None
+        try:
+            loaded_indices = super().load(
+                host_indices=host_indices,
+                priority=priority,
+                node_id=node_id,
+                extra_pools=extra_pools,
+                device_indices=device_indices,
+                anchor_indices=anchor_indices,
+            )
+        finally:
+            # Core treats supplied destinations as caller-owned, so it leaves
+            # their rollback to us. Never free indices supplied by our caller.
+            if loaded_indices is None and allocated_indices is not None:
+                full_allocator.free(allocated_indices)
+        if loaded_indices is None:
             return None
         # Keep every index tensor host-resident (node.value / prefix_indices
         # stay on CPU under the host-resident req_to_token). The tree-owned
@@ -208,7 +222,7 @@ class TpuDMAHybridCacheController(HybridCacheController):
         # _resolve_pool_transfers_allocation, so their device indices are
         # rewritten in place too — the SWA component's commit slices these
         # same tensors.
-        device_indices = device_indices.cpu()
+        device_indices = loaded_indices.cpu()
         queued = self.load_queue[-1]
         queued.device_indices = device_indices
         for transfer in queued.pool_transfers or []:
