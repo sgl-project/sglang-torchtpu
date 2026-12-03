@@ -35,6 +35,7 @@ import math
 import jax
 import jax.numpy as jnp
 
+from sglang_tpu.kernels import decode_collective_bridges_w8 as _bridges_w8
 from sglang_tpu.kernels.decode_collective_bridges_w8 import (
     SUPPORTED_WORLD_SIZES,
     _W8_CID_BASE,
@@ -76,9 +77,113 @@ _CHIP_B1_SUPPORTS_PRE_EXP_FP8 = (
 _CHIP_B2_SUPPORTS_NEXT_IN_FP8 = (
     "next_in_fp8_act_scale" in inspect.signature(_run_chip_b2_vmem_core).parameters
 )
+_CHIP_B2_SUPPORTS_NEXT_IN_PACKED_I32 = bool(
+    getattr(_bridges_w8, "CHIP_B2_SUPPORTS_NEXT_IN_PACKED_I32", False)
+)
 _MOE_SUPPORTS_X3D_FP8 = (
     "x_3d_fp8_scale" in inspect.signature(run_muse_sparse_experts_and_rs_from_vmem).parameters
 )
+
+
+def _resolve_decode_fp8_bridge_plan(
+    *,
+    use_3scope: bool,
+    has_rpad: bool,
+    use_3d_x: bool,
+    rows: int = 64,
+    r_pair: int,
+    hidden: int,
+    final_norm_only: bool,
+    lhs_fp8_direct_gather: bool = False,
+    pre_exp_fp8_act_scale: float | None = None,
+    next_in_fp8_act_scale: float | None = None,
+    b1_supports_fp8: bool = _CHIP_B1_SUPPORTS_PRE_EXP_FP8,
+    b2_supports_fp8: bool = _CHIP_B2_SUPPORTS_NEXT_IN_FP8,
+    b2_supports_packed_i32: bool = _CHIP_B2_SUPPORTS_NEXT_IN_PACKED_I32,
+    moe_supports_fp8: bool = _MOE_SUPPORTS_X3D_FP8,
+) -> tuple[float | None, float | None, bool]:
+    """Resolve Lever 1 (``x_3d_buf``) & Lever 2 (``next_in_vmem``) FP8 scales and L2 layout.
+
+    Returns ``(eff_l1, eff_l2, l2_packed_i32)``:
+      - **3-scope (``B >= 256``, ``r_pair >= 32``)**: auto-enables L1 (``1/16``) and native
+        2D FP8 L2 (``1/32``) when bridge/MoE support is available.
+      - **2-scope Step (c) (``has_rpad=True``, ``use_3d_x=True``)**:
+        - L1 (``1/16``): auto-enabled for ``r_pair >= 32`` (``% 32 == 0``) only when MoE uses
+          direct FP8 gather (``lhs_fp8_direct_gather=True``, avoiding BF16 dequant overhead);
+          explicit positive scales are allowed whenever ``r_pair >= 32`` + support exist.
+        - L2 (``1/32``): native 2D ``(B, H) fp8`` for ``r_pair >= 32`` (``% 32 == 0``, keeping
+          2-slab XY + ``d2d2_qkv`` overlap), or 3D packed ``(B, H // 512, 128) int32`` for
+          ``B >= 64`` & ``r_pair in (8, 16)`` (``% 8 == 0``, ``H % 512 == 0``) when
+          ``b2_supports_packed_i32`` (``B <= 32`` stays BF16 since ``TP=8 B=32`` is latency-bound).
+      - ``<= 0.0`` explicitly forces BF16; ``L61 FinalNorm`` (``final_norm_only=True``) always
+        keeps ``next_in`` untouched BF16.
+    """
+    l1_supported = (
+        use_3d_x
+        and r_pair >= 32
+        and (r_pair % 32 == 0)
+        and b1_supports_fp8
+        and moe_supports_fp8
+        and (use_3scope or has_rpad)
+    )
+    if pre_exp_fp8_act_scale is None:
+        eff_l1 = (
+            _STEP_B3_PRE_EXP_FP8_ACT_SCALE
+            if (l1_supported and (use_3scope or lhs_fp8_direct_gather))
+            else None
+        )
+    elif float(pre_exp_fp8_act_scale) <= 0.0:
+        eff_l1 = None
+    else:
+        if not l1_supported:
+            raise ValueError(
+                "pre_exp_fp8_act_scale requires 3-scope or 2-scope Step (c) with "
+                f"use_3d_x=True, r_pair>=32 (%32==0), and bridge/MoE FP8 support, got "
+                f"use_3scope={use_3scope}, has_rpad={has_rpad}, use_3d_x={use_3d_x}, "
+                f"r_pair={r_pair}, b1={b1_supports_fp8}, moe={moe_supports_fp8}"
+            )
+        eff_l1 = float(pre_exp_fp8_act_scale)
+
+    if final_norm_only:
+        if next_in_fp8_act_scale is not None and float(next_in_fp8_act_scale) > 0.0:
+            raise ValueError("next_in_fp8_act_scale is not supported when final_norm_only=True")
+        return eff_l1, None, False
+
+    l2_native_ok = (
+        r_pair >= 32
+        and (r_pair % 32 == 0)
+        and b2_supports_fp8
+        and (use_3scope or (has_rpad and use_3d_x))
+    )
+    l2_packed_ok = (
+        (not l2_native_ok)
+        and (not use_3scope)
+        and has_rpad
+        and use_3d_x
+        and rows >= 64
+        and r_pair >= 8
+        and (r_pair % 8 == 0)
+        and (hidden % 512 == 0)
+        and b2_supports_fp8
+        and b2_supports_packed_i32
+    )
+    l2_supported = l2_native_ok or l2_packed_ok
+
+    if next_in_fp8_act_scale is None:
+        eff_l2 = _STEP_B3_NEXT_IN_FP8_ACT_SCALE if l2_supported else None
+    elif float(next_in_fp8_act_scale) <= 0.0:
+        eff_l2 = None
+    else:
+        if not l2_supported:
+            raise ValueError(
+                "next_in_fp8_act_scale requires 3-scope (r_pair>=32 %32==0) or 2-scope Step (c) "
+                f"(r_pair>=32 native FP8, or r_pair>=8 %8==0 with packed i32 bridge support), got "
+                f"use_3scope={use_3scope}, has_rpad={has_rpad}, use_3d_x={use_3d_x}, "
+                f"r_pair={r_pair}, b2={b2_supports_fp8}, b2_i32={b2_supports_packed_i32}"
+            )
+        eff_l2 = float(next_in_fp8_act_scale)
+
+    return eff_l1, eff_l2, bool(eff_l2 is not None and l2_packed_ok)
 
 
 def _resolve_step_b3_fp8_scales(
@@ -92,51 +197,21 @@ def _resolve_step_b3_fp8_scales(
     b2_supports_fp8: bool = _CHIP_B2_SUPPORTS_NEXT_IN_FP8,
     moe_supports_fp8: bool = _MOE_SUPPORTS_X3D_FP8,
 ) -> tuple[float | None, float | None]:
-    """Resolve 3-scope (B>=256, r_pair>=32) Lever 1 & Lever 2 FP8 dequant scales.
-
-    ``None`` auto-enables when ``use_3scope``, ``r_pair >= 32`` (``% 32 == 0``), and
-    bridge/MoE support are available; ``<= 0.0`` explicitly forces BF16; positive floats
-    request an explicit custom dequant scale (validated against alignment and support).
-    ``L61 FinalNorm`` (``final_norm_only=True``) always keeps ``next_in`` untouched BF16.
-    """
-    aligned_b3 = use_3scope and r_pair >= 32 and (r_pair % 32 == 0)
-
-    if pre_exp_fp8_act_scale is None:
-        eff_l1 = (
-            _STEP_B3_PRE_EXP_FP8_ACT_SCALE
-            if (aligned_b3 and b1_supports_fp8 and moe_supports_fp8)
-            else None
-        )
-    elif float(pre_exp_fp8_act_scale) <= 0.0:
-        eff_l1 = None
-    else:
-        if not (aligned_b3 and b1_supports_fp8 and moe_supports_fp8):
-            raise ValueError(
-                "pre_exp_fp8_act_scale requires 3-scope (B>128, r_pair>=32 %32==0) and "
-                f"bridge/MoE FP8 support, got use_3scope={use_3scope}, r_pair={r_pair}, "
-                f"b1={b1_supports_fp8}, moe={moe_supports_fp8}"
-            )
-        eff_l1 = float(pre_exp_fp8_act_scale)
-
-    if final_norm_only:
-        if next_in_fp8_act_scale is not None and float(next_in_fp8_act_scale) > 0.0:
-            raise ValueError("next_in_fp8_act_scale is not supported when final_norm_only=True")
-        eff_l2 = None
-    elif next_in_fp8_act_scale is None:
-        eff_l2 = (
-            _STEP_B3_NEXT_IN_FP8_ACT_SCALE if (aligned_b3 and b2_supports_fp8) else None
-        )
-    elif float(next_in_fp8_act_scale) <= 0.0:
-        eff_l2 = None
-    else:
-        if not (aligned_b3 and b2_supports_fp8):
-            raise ValueError(
-                "next_in_fp8_act_scale requires 3-scope (B>128, r_pair>=32 %32==0) and "
-                f"bridge B2 FP8 support, got use_3scope={use_3scope}, r_pair={r_pair}, "
-                f"b2={b2_supports_fp8}"
-            )
-        eff_l2 = float(next_in_fp8_act_scale)
-
+    """Resolve 3-scope (B>=256, r_pair>=32) Lever 1 & Lever 2 FP8 dequant scales."""
+    eff_l1, eff_l2, _ = _resolve_decode_fp8_bridge_plan(
+        use_3scope=use_3scope,
+        has_rpad=False,
+        use_3d_x=True,
+        r_pair=r_pair,
+        hidden=2 * _H,
+        final_norm_only=final_norm_only,
+        pre_exp_fp8_act_scale=pre_exp_fp8_act_scale,
+        next_in_fp8_act_scale=next_in_fp8_act_scale,
+        b1_supports_fp8=b1_supports_fp8,
+        b2_supports_fp8=b2_supports_fp8,
+        b2_supports_packed_i32=False,
+        moe_supports_fp8=moe_supports_fp8,
+    )
     return eff_l1, eff_l2
 
 
@@ -593,6 +668,7 @@ def _b1_moe_b2_chip_sharded_impl(
     final_norm_only: bool = False,
     pre_exp_fp8_act_scale: float | None = None,
     next_in_fp8_act_scale: float | None = None,
+    scoped_2s_l2: bool = False,
 ) -> None:
     """Shared Pallas kernel body for Step (b), Step (c) (``+ RPAd``), and fused L61 Final Norm."""
     from jax.experimental import pallas as pl
@@ -931,6 +1007,11 @@ def _b1_moe_b2_chip_sharded_impl(
             during_ag_exp_ici_fn=_during_ag_exp_ici,
             during_ag_exp_d2d2_fn=None if r_pair == 8 else _during_ag_exp_d2d2,
             out_expert_3d_ref=msc["x_3d_buf"] if use_3d_x else None,
+            **(
+                {"pre_exp_fp8_act_scale": pre_exp_fp8_act_scale}
+                if pre_exp_fp8_act_scale is not None
+                else {}
+            ),
         )
 
         def _on_experts_done() -> None:
@@ -991,6 +1072,11 @@ def _b1_moe_b2_chip_sharded_impl(
             wait_entry_barrier=False,
             write_output_ref=True,
             on_experts_done_fn=_on_experts_done,
+            **(
+                {"x_3d_fp8_scale": pre_exp_fp8_act_scale}
+                if pre_exp_fp8_act_scale is not None
+                else {}
+            ),
         )
 
     def _run_stage5_6_b2_rpad(
@@ -1127,9 +1213,11 @@ def _b1_moe_b2_chip_sharded_impl(
             if qkv_vmem_override is not None
             else mate_recv.at[:, pl.ds(0, qkv_cols)]
         )
-        # Keep 2-scope ts1 mate_tok_slice off next_in_vmem (remote ICI target in _ag has no pre-AG barrier).
+        # Keep 2-scope ts1 mate_tok_slice off next_in_vmem (in_AG ICI target) and off my_pair_bf16
+        # (mate_post_shard op_pd2d target); mate_recv[r_pair : r_pair + rows_per_rank] is disjoint
+        # from moe_full_slice (mate_recv[:r_pair]) and 16-row aligned whenever sharded_moe_in=True.
         mate_tok_slice = (
-            my_pair_bf16.at[pl.ds(0, rows_per_rank), :]
+            mate_recv.at[pl.ds(r_pair, rows_per_rank), :]
             if (sharded_moe_in and not use_3scope)
             else (
                 send_half.at[pl.ds(0, rows_per_rank), :]
@@ -2159,11 +2247,13 @@ def _b1_moe_b2_chip_sharded_impl(
     moe_outer_refs = [next(it) for _ in range(step_c_n_moe_outer)]
     w_pre_pair_buf = next(it)
     s_buf = next(it)
-    next_in_vmem = next(it)
+    next_in_vmem = None if scoped_2s_l2 else next(it)
     mate_recv = next(it)
     if interpret_mode:
         send_half = next(it)
         own_half = next(it)
+    elif scoped_2s_l2:
+        send_half = own_half = None
     else:
         own_half = next_in_vmem.at[:, pl.ds(0, 4096)]
         send_half = next_in_vmem.at[:, pl.ds(4096, 4096)]
@@ -2173,7 +2263,9 @@ def _b1_moe_b2_chip_sharded_impl(
     exp_3d_buf = next(it)
     moe_sh_vmem = next(it) if sharded_moe_in else None
     moe_rep_vmem = (
-        next(it) if ((not sharded_moe_in) and use_3d_x and interpret_mode) else None
+        next(it)
+        if ((not sharded_moe_in) and use_3d_x and (interpret_mode or scoped_2s_l2))
+        else None
     )
     b2_scalar_dummy_post = next(it)
     b2_scalar_dummy_cols = next(it)
@@ -2231,7 +2323,9 @@ def _b1_moe_b2_chip_sharded_impl(
     if sharded_moe_in:
         moe_dst_vmem = moe_sh_vmem
     elif use_3d_x:
-        moe_dst_vmem = moe_rep_vmem if interpret_mode else next_in_vmem.at[:, pl.ds(0, 4096)]
+        moe_dst_vmem = (
+            moe_rep_vmem if (interpret_mode or scoped_2s_l2) else next_in_vmem.at[:, pl.ds(0, 4096)]
+        )
     else:
         moe_dst_vmem = None
 
@@ -2239,6 +2333,16 @@ def _b1_moe_b2_chip_sharded_impl(
         moe_s1 = list(s1_refs[:step_c_n_moe_scope1])
         b1_s1 = s1_refs[step_c_n_moe_scope1 : step_c_n_moe_scope1 + step_c_n_b1_scope1]
         b1_i_s1 = s1_refs[step_c_n_moe_scope1 + step_c_n_b1_scope1 :]
+
+        if scoped_2s_l2 and (not interpret_mode):
+            b1_ni_s1 = b1_s1[-1]
+            b1_s1_core = b1_s1[:-1]
+            s1_own_half = b1_ni_s1.at[:, pl.ds(0, 4096)]
+            s1_send_half = b1_ni_s1.at[:, pl.ds(4096, 4096)]
+        else:
+            b1_s1_core = b1_s1
+            s1_own_half = own_half
+            s1_send_half = send_half
 
         o_it = iter(moe_outer_refs)
         s1_it = iter(moe_s1)
@@ -2252,7 +2356,7 @@ def _b1_moe_b2_chip_sharded_impl(
             cfg=cfg,
         )
         w_router_buf, b1_ephem, exp_in_s1 = _unpack_scope1_b1_refs(
-            b1_s1,
+            b1_s1_core,
             msc["w1_buf"],
             world_size=world_size,
             r_pair=r_pair,
@@ -2280,9 +2384,9 @@ def _b1_moe_b2_chip_sharded_impl(
             wo_buf=wo_buf,
             w_router_buf=w_router_buf,
             s_buf=s_buf,
-            send_half=send_half,
+            send_half=s1_send_half,
             mate_recv=mate_recv,
-            own_half=own_half,
+            own_half=s1_own_half,
             b1_ephem=b1_ephem,
             my_pair_bf16=my_pair_bf16,
             recv_pair_bf16=recv_pair_bf16,
@@ -2299,8 +2403,10 @@ def _b1_moe_b2_chip_sharded_impl(
     pl.run_scoped(_run_scope1, *step_c_scope1_shapes)
 
     def _run_scope2(*s2_refs) -> None:
+        ni_s2 = s2_refs[-1] if scoped_2s_l2 else next_in_vmem
+        s2_core = s2_refs[:-1] if scoped_2s_l2 else s2_refs
         rpad_refs_s2 = _unpack_rpad_scope_refs(
-            iter(s2_refs),
+            iter(s2_core),
             rpa_skip_kv_write=rpa_skip_kv_write,
             rpa_kv_pack_dense2=rpa_kv_pack_dense2,
             rpa_kv_pack_bd4=rpa_kv_pack_bd4,
@@ -2314,7 +2420,7 @@ def _b1_moe_b2_chip_sharded_impl(
             w_qkv_buf=w_qkv_outer,
             w_gate_buf=w_gate_outer,
             s_buf=s_buf,
-            next_in_vmem=next_in_vmem,
+            next_in_vmem=ni_s2,
             send_half=send_half,
             mate_recv=mate_recv,
             my_pair_bf16=my_pair_bf16,
@@ -2328,6 +2434,7 @@ def _b1_moe_b2_chip_sharded_impl(
             written_cnt_smem_ref=written_cnt_smem_ref,
             rpad_bkv_sems=rpad_bkv_sems,
             rpad_cache_write_sem=rpad_cache_write_sem,
+            sync_entry_barrier=scoped_2s_l2,
         )
 
     pl.run_scoped(_run_scope2, *step_c_scope2_shapes)
@@ -2516,6 +2623,32 @@ def _prepare_chip_b1_moe_b2_setup(
         raise ValueError(
             f"3-scope decode superkernel requires sharded_moe_in=True, got B={rows}, world_size={world_size}"
         )
+    lhs_fp8_direct_gather = (
+        (scale_block >= 256)
+        and bool(getattr(config, "lhs_fp8", False))
+        and (getattr(config, "lhs_fp8_mode", "") != "perrow")
+    )
+    eff_pre_exp_fp8_scale, eff_next_in_fp8_scale, l2_packed_i32 = _resolve_decode_fp8_bridge_plan(
+        use_3scope=use_3scope,
+        has_rpad=has_rpad,
+        use_3d_x=use_3d_x,
+        rows=rows,
+        r_pair=r_pair,
+        hidden=hidden,
+        final_norm_only=final_norm_only,
+        lhs_fp8_direct_gather=lhs_fp8_direct_gather,
+        pre_exp_fp8_act_scale=pre_exp_fp8_act_scale,
+        next_in_fp8_act_scale=next_in_fp8_act_scale,
+        b1_supports_fp8=b1_supports_fp8,
+        b2_supports_packed_i32=_CHIP_B2_SUPPORTS_NEXT_IN_PACKED_I32,
+    )
+    scoped_2s_l2 = (not use_3scope) and (eff_next_in_fp8_scale is not None)
+    scoped_2s_l2_i32 = scoped_2s_l2 and l2_packed_i32
+    scoped_2s_l2_next_in_shape = (
+        (vmem((rows, hidden // 512, 128), jnp.int32),)
+        if scoped_2s_l2_i32
+        else ((vmem((rows, hidden), jnp.float8_e4m3fn),) if scoped_2s_l2 else ())
+    )
     w_pre_cols_buf = pre_pair_cols if interpret_mode else max(pre_pair_cols, qkv_cols + gate_cols)
     alias_mate_recv = (
         (not has_rpad)
@@ -2570,7 +2703,7 @@ def _prepare_chip_b1_moe_b2_setup(
     v_moe_sh = [vmem((rows_per_rank, h_pre), jnp.bfloat16)] if sharded_moe_in else []
     v_moe_rep = (
         [vmem((rows, h_pre), jnp.bfloat16)]
-        if ((not sharded_moe_in) and use_3d_x and interpret_mode)
+        if ((not sharded_moe_in) and use_3d_x and (interpret_mode or scoped_2s_l2))
         else []
     )
     v_b2_dummy_post = vmem((8, 128), jnp.bfloat16)
@@ -2679,14 +2812,6 @@ def _prepare_chip_b1_moe_b2_setup(
         if (getattr(sp, "memory_space", None) != vmem or idx in b3_outer_vmem)
         else (1 if idx in b3_s12_vmem else 2)
         for idx, sp in enumerate(moe_scratch)
-    )
-    eff_pre_exp_fp8_scale, eff_next_in_fp8_scale = _resolve_step_b3_fp8_scales(
-        use_3scope=use_3scope,
-        r_pair=r_pair,
-        final_norm_only=final_norm_only,
-        pre_exp_fp8_act_scale=pre_exp_fp8_act_scale,
-        next_in_fp8_act_scale=next_in_fp8_act_scale,
-        b1_supports_fp8=b1_supports_fp8,
     )
     x_3d_idx = b3_idx_map["x_3d_buf"]
     step_b3_moe_outer = [
@@ -2802,11 +2927,19 @@ def _prepare_chip_b1_moe_b2_setup(
         for idx, sp in enumerate(moe_scratch)
     )
     moe_outer = [sp for sp, flg in zip(moe_scratch, moe_is_scope1) if not flg]
-    moe_scope1 = [sp for sp, flg in zip(moe_scratch, moe_is_scope1) if flg]
+    moe_scope1 = [
+        (
+            vmem((rows, h_pre // 512, 128), jnp.int32)
+            if ((not use_3scope) and eff_pre_exp_fp8_scale is not None and idx == x_3d_idx)
+            else sp
+        )
+        for idx, (sp, flg) in enumerate(zip(moe_scratch, moe_is_scope1))
+        if flg
+    ]
     outer_shared_vmem = [
         v_w_pre_pair_buf,
         v_s_buf,
-        v_next_in_vmem,
+        *([] if scoped_2s_l2 else [v_next_in_vmem]),
         *v_mate_recv,
         *v_interp_halves,
         v_my_pair_bf16,
@@ -2831,6 +2964,7 @@ def _prepare_chip_b1_moe_b2_setup(
         v_sq_pair_pre,
         v_logits,
         *v_exp_in,
+        *([v_next_in_vmem] if (scoped_2s_l2 and not interpret_mode) else []),
     ]
 
     bias_2d = bias.reshape(1, _E_TOTAL)
@@ -2937,6 +3071,9 @@ def _prepare_chip_b1_moe_b2_setup(
         step_b3_hoist_w_gate=step_b3_hoist_w_gate,
         pre_exp_fp8_act_scale=eff_pre_exp_fp8_scale,
         next_in_fp8_act_scale=eff_next_in_fp8_scale,
+        scoped_2s_l2=scoped_2s_l2,
+        scoped_2s_l2_i32=scoped_2s_l2_i32,
+        scoped_2s_l2_next_in_shape=scoped_2s_l2_next_in_shape,
         step_c_outer_scratch=moe_outer + outer_shared_vmem + outer_sems + v_interp_b2,
         step_c_moe_is_scope1=moe_is_scope1,
         step_c_n_moe_outer=len(moe_outer),
@@ -4633,12 +4770,17 @@ def b1_moe_b2_rpad_chip_sharded_jax(
             step_b3_hoist_w_gate=st["step_b3_hoist_w_gate"],
             pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
             next_in_fp8_act_scale=st["next_in_fp8_act_scale"],
+            scoped_2s_l2=st["scoped_2s_l2"],
             step_c_moe_is_scope1=st["step_c_moe_is_scope1"],
             step_c_n_moe_outer=st["step_c_n_moe_outer"],
             step_c_n_moe_scope1=st["step_c_n_moe_scope1"],
             step_c_n_b1_scope1=st["step_c_n_b1_scope1"],
             step_c_scope1_shapes=st["step_c_scope1_shapes"],
-            step_c_scope2_shapes=scope2_rpad_vmem,
+            step_c_scope2_shapes=(
+                scope2_rpad_vmem
+                if st["use_3scope"]
+                else (*scope2_rpad_vmem, *st["scoped_2s_l2_next_in_shape"])
+            ),
         )
         outer_scratch = (
             st["step_b3_outer_scratch"] if st["use_3scope"] else st["step_c_outer_scratch"]
