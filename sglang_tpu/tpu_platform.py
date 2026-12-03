@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import os
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from typing import TYPE_CHECKING, Any, Optional, Type
+from typing import TYPE_CHECKING, Any, Callable, Optional, Type
 
 import torch
 
@@ -75,8 +75,35 @@ def _validate_startup_cleanup_control(server_args, previous):
 _DEFAULT_TPU_PREMAPPED_BUFFER_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 # Flush torch_tpu's lazy host->device weight-copy graph once this much work accumulates,
 # so it materializes in chunks rather than all at once, which may cause HBM OOMs.
-_LOAD_WEIGHT_SYNC_BYTES = 2 << 30  # 2 GiB
-_LOAD_WEIGHT_SYNC_TENSORS = 64
+LOAD_WEIGHT_SYNC_BYTES = 2 << 30  # 2 GiB
+LOAD_WEIGHT_SYNC_TENSORS = 64
+
+
+class WeightSyncBudget:
+    """Calls ``sync_func`` once ``max_bytes`` or ``max_tensors`` of copies
+    have been issued since the last call."""
+
+    def __init__(
+        self,
+        sync_func: Callable[[], None],
+        max_bytes: int = LOAD_WEIGHT_SYNC_BYTES,
+        max_tensors: int = LOAD_WEIGHT_SYNC_TENSORS,
+    ) -> None:
+        self.max_bytes = max_bytes
+        self.max_tensors = max_tensors
+        self.sync_func = sync_func
+        self._bytes = self._tensors = 0
+
+    def add(self, nbytes: int) -> None:
+        self._bytes += nbytes
+        self._tensors += 1
+        if self._bytes >= self.max_bytes or self._tensors >= self.max_tensors:
+            self.flush()
+
+    def flush(self) -> None:
+        if self._tensors:
+            self.sync_func()
+            self._bytes = self._tensors = 0
 
 
 def _sync_weight_stream(weights):
@@ -92,19 +119,10 @@ def _sync_weight_stream(weights):
     before any real parameter copy happens, so the periodic syncs cannot bound the
     HBM peak.
     """
-    pending_bytes = 0
-    pending_tensors = 0
+    budget = WeightSyncBudget(torch.accelerator.synchronize)
     for name, tensor in weights:
         yield name, tensor
-        pending_tensors += 1
-        pending_bytes += tensor.numel() * tensor.element_size()
-        if (
-            pending_bytes >= _LOAD_WEIGHT_SYNC_BYTES
-            or pending_tensors >= _LOAD_WEIGHT_SYNC_TENSORS
-        ):
-            torch.accelerator.synchronize()
-            pending_bytes = 0
-            pending_tensors = 0
+        budget.add(tensor.numel() * tensor.element_size())
 
 
 # Page size used when the user does not pick one and the attention backend has
@@ -1190,6 +1208,7 @@ class TpuSRTPlatform(SRTPlatform):
         )
         from sglang_tpu.hooks.dsv4 import register_tpu_dsv4_resolution_hooks
         from sglang_tpu.kimi_k3 import static_fp8_parts
+        from sglang_tpu.moe.fused_ep import check_fused_ep_env
         from sglang_tpu.patches import _prepare_tpu_env
 
         register_tpu_dsv4_resolution_hooks()
@@ -1197,6 +1216,7 @@ class TpuSRTPlatform(SRTPlatform):
         # Fail on a mistyped SGLANG_TPU_K3_STATIC_FP8 now, not after the
         # weights have loaded (its binder runs post-load).
         _pin_moe_gather_permute_for_static_fp8(static_fp8_parts())
+        check_fused_ep_env()
         cfg = resolving_view(server_args)
         if cfg.enable_page_major_kv_layout:
             raise ValueError(
