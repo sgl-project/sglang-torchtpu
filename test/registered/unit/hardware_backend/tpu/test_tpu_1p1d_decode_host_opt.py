@@ -7508,5 +7508,88 @@ class TestTpu1P1DWave55HostOpt(unittest.TestCase):
             self.assertFalse(getattr(adapted_client, "_input_ids_from_tokenizer", False))
 
 
+class TestTpu1P1DWave36HostOpt(CustomTestCase):
+    def test_decode_publish_pending_metadata_uses_batched_raiden_poll(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        import torch.distributed as dist
+        import sglang.srt.disaggregation.decode as decode_mod
+        from sglang.srt.disaggregation.decode import DecodeTransferQueue
+
+        events = []
+
+        class _FakeMgr:
+            def batched_poll(self):
+                class _Ctx:
+                    def __enter__(_s):
+                        events.append("enter")
+
+                    def __exit__(_s, *a):
+                        events.append("exit")
+
+                return _Ctx()
+
+        class _FakeReceiver:
+            def poll(self):
+                events.append("poll")
+                return 2  # KVPoll.WaitingForInput (not Failed)
+
+            def send_metadata(self, *args, **kwargs):
+                events.append(("send_metadata", args, kwargs))
+
+        class _FakeQueue:
+            def __init__(self, items):
+                self._items = items
+
+            def __bool__(self):
+                return bool(self._items)
+
+            def items(self):
+                return list(self._items)
+
+        mgr = _FakeMgr()
+        # 1. No pending_metadata -> must skip batched_poll to avoid double-draining.
+        q_empty = SimpleNamespace(
+            kv_manager=mgr,
+            gloo_group=object(),
+            queue=_FakeQueue(
+                [SimpleNamespace(pending_metadata=None, kv_receiver=_FakeReceiver())]
+            ),
+            scheduler=SimpleNamespace(),
+        )
+        DecodeTransferQueue.publish_pending_metadata(q_empty)
+        self.assertEqual(events, [])
+
+        # 2. Pending metadata present -> enters batched_poll once for all poll()s.
+        req_ready = SimpleNamespace(
+            pending_metadata=(SimpleNamespace(query=lambda: True), ("a",), {"k": 1}),
+            pending_receive=None,
+            is_rebootstrap=False,
+            kv_receiver=_FakeReceiver(),
+        )
+        req_wait = SimpleNamespace(
+            pending_metadata=(SimpleNamespace(query=lambda: False), ("b",), {}),
+            pending_receive=None,
+            is_rebootstrap=False,
+            kv_receiver=_FakeReceiver(),
+        )
+        q_pending = SimpleNamespace(
+            kv_manager=mgr,
+            gloo_group=object(),
+            queue=_FakeQueue([req_ready, req_wait]),
+            scheduler=SimpleNamespace(),
+        )
+        with patch.object(
+            decode_mod, "all_reduce_flags", return_value=[1, 0]
+        ) as mock_ar:
+            DecodeTransferQueue.publish_pending_metadata(q_pending)
+        self.assertEqual(
+            events,
+            ["enter", "poll", "poll", "exit", ("send_metadata", ("a",), {"k": 1})],
+        )
+        mock_ar.assert_called_once()
+        self.assertEqual(mock_ar.call_args.kwargs["op"], dist.ReduceOp.MIN)
+
+
 if __name__ == "__main__":
     unittest.main()
