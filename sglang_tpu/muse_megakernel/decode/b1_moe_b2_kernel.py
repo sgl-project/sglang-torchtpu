@@ -3439,10 +3439,11 @@ def resolve_step_c_short_full_plan(
     Reuses the exact ``(rpa_cfg.num_slots, bkv_slot_pages, ...)`` VMEM buffer and
     ``bkv_sems`` of the outer ``ring4k``/``w7auto`` Full-Attn plan so short batches
     branch in-kernel via ``@pl.when`` with zero outer ``lax.cond`` overhead.
-    Defaults to ``2048`` tokens for ``BD4`` (``g=8, 4p=32<=slot_pg``) and
+    Defaults to ``2048`` tokens for ``BD4`` (``g=8, 4p=32<=slot_pg``),
     ``1024`` tokens for uncompressed ``512B`` (``g=4, 2p=8<=slot_pg``, avoiding
-    ``w_pg=3/4`` IMEM & ``16 MiB`` bkv overhead on ``1/1K``); disabled for ``D2``
-    (8K/1K & LC only) so ``D2`` Full8K pays zero IMEM overhead.
+    ``w_pg=3/4`` IMEM & ``16 MiB`` bkv overhead on ``1/1K``), and ``1024`` tokens
+    for ``D2`` ``1/1K`` (``pages_per_seq <= 4``); disabled for ``D2`` ``8K/LC``
+    (``pages_per_seq > 4``) so ``D2`` Full8K pays zero IMEM overhead.
     """
     import dataclasses
 
@@ -3461,7 +3462,7 @@ def resolve_step_c_short_full_plan(
     )
     if (
         eff_cap <= 0
-        or kv_pack_dense2
+        or (kv_pack_dense2 and pages_per_seq > 4)
         or sliding_window is not None
         or (one_block_per_seq and rpa_cfg.loop_kind != "w7auto")
         or shared_group_size != 0
@@ -3495,7 +3496,7 @@ def resolve_step_c_short_full_plan(
         page_size=page_size,
         decode_query_size=1,
         shared_group=0,
-        kv_pack_dense2=False,
+        kv_pack_dense2=kv_pack_dense2,
         kv_pack_bd4=kv_pack_bd4,
         b_tokens=b_tokens,
     )
@@ -3509,11 +3510,11 @@ def resolve_step_c_short_full_plan(
         num_slots=rpa_cfg.num_slots,
         max_ring_pages=short_pages,
         chunk_sz=max(short_pages * page_size, page_size),
-        lazy_slot_zero=False,
+        lazy_slot_zero=(rpa_cfg.lazy_slot_zero if kv_pack_dense2 else False),
         coalesce_dma=False,
         hoist_new_kv=False,
         swabatch_group_size=short_grp,
-        dense2_group=False,
+        dense2_group=kv_pack_dense2,
         ring_group_size=1,
         u4_flat=False,
         pv_bf16=rpa_cfg.pv_bf16,
@@ -3525,7 +3526,7 @@ def resolve_step_c_short_full_plan(
         short_cfg,
         one_block_per_seq=True,
         decode_query_size=1,
-        kv_pack_dense2=False,
+        kv_pack_dense2=kv_pack_dense2,
         probe=None,
         b_tokens=b_tokens,
         max_num_seqs=max_num_seqs,
@@ -4702,7 +4703,8 @@ def b1_moe_b2_rpad_chip_sharded_jax(
             if (run_grp_vec and run_cfg.loop_kind == "ring4k")
             else 1
         )
-        state_rows = q_heads * max(sh_grp, rg_grp)
+        short_grp = run_short_cfg.swabatch_group_size if run_short_cfg is not None else 1
+        state_rows = q_heads * max(sh_grp, rg_grp, short_grp)
         has_init_sv = bool(run_cfg.hoist_new_kv or run_grp_vec or has_short)
         scope2_rpad_vmem = (
             vmem((rows, 16, 128), jnp.bfloat16),  # rpad_q_vmem

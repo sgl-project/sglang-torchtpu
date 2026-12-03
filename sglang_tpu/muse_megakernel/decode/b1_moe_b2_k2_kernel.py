@@ -76,6 +76,17 @@ _CHIP_B1_SUPPORTS_PRESTARTED_WO = (
 _REP_B1_SUPPORTS_PRESTARTED_WO = (
     "prestarted_wo_dma" in inspect.signature(_run_rep_b1_vmem_core).parameters
 )
+_HAS_PLAN_VALID_TOKENS = (
+    "valid_tokens" in inspect.signature(plan_and_prime_muse_sparse_from_vmem).parameters
+)
+
+
+def _plan_valid_tokens_kw(lay: dict, rows: int) -> dict:
+    """Return ``valid_tokens`` kwarg for ``pad_mask`` when ``dec-moe-w52+`` is present."""
+    if not _HAS_PLAN_VALID_TOKENS:
+        return {}
+    n_act = lay["distribution_ref"][0]
+    return {"valid_tokens": jnp.where(n_act > 0, n_act, jnp.int32(rows))}
 
 
 def step_c_vecs_f32_layout(
@@ -252,7 +263,6 @@ def _build_rpad_scope_plan(
     rg_grp = (
         cfg_rpa.ring_group_size if (grp_vec and cfg_rpa.loop_kind == "ring4k") else 1
     )
-    state_rows = q_heads * max(sh_grp, rg_grp)
     short_cfg, short_cap = (
         (None, 0)
         if (replicated or (short_full_cap is not None and short_full_cap <= 0))
@@ -272,6 +282,8 @@ def _build_rpad_scope_plan(
             cap_tokens=short_full_cap,
         )
     )
+    short_grp = short_cfg.swabatch_group_size if short_cfg is not None else 1
+    state_rows = q_heads * max(sh_grp, rg_grp, short_grp)
     has_init_sv = bool(cfg_rpa.hoist_new_kv or grp_vec or (short_cfg is not None))
     b_pad32 = align_to(rows, 32)
     rpad_vmem = (
@@ -988,6 +1000,7 @@ def _k2_chip_sharded_kernel(
                         replica_cost_mode=replica_cost_mode,
                         cfg=cfg,
                         zero_and_pack=(r_pair == 8),
+                        **_plan_valid_tokens_kw(lay, rows),
                     )
                 )
 
@@ -1748,6 +1761,16 @@ def _k2_chip_sharded_3scope_kernel(
     else:
         rpad_bkv_sems_max = next(it)
     vecs_vmem = next(it)
+    outer_b2_nobar_tp16 = (
+        (world_size == 16)
+        and (not interpret_mode)
+        and (cfg.tile_m < 128)
+    )
+    outer_b2_next_in = next(it) if outer_b2_nobar_tp16 else None
+    outer_b2_moe_full = next(it) if outer_b2_nobar_tp16 else None
+    outer_b2_mate_tok = next(it) if outer_b2_nobar_tp16 else None
+    outer_b2_recv_pair = next(it) if outer_b2_nobar_tp16 else None
+    outer_b2_ffn_pair = next(it) if outer_b2_nobar_tp16 else None
     v_shared = _slice_step_c_vecs_f32(
         vecs_vmem,
         pre_cols=pre_pair_cols,
@@ -1763,13 +1786,22 @@ def _k2_chip_sharded_3scope_kernel(
     other_c0 = pl.multiple_of(other_side * half, 128)
 
     def _unpack_b3_s3_base(s3_it):
-        next_in_vmem = next(s3_it)
-        qkv_vmem_b2 = next(s3_it)
-        moe_full_b2 = next(s3_it)
-        mate_tok_b2 = next(s3_it)
-        my_pair_bf16 = next(s3_it)
-        recv_pair_bf16 = next(s3_it)
-        ffn_pair_buf = next(s3_it)
+        if outer_b2_nobar_tp16:
+            next_in_vmem = outer_b2_next_in
+            qkv_vmem_b2 = next(s3_it)
+            moe_full_b2 = outer_b2_moe_full
+            mate_tok_b2 = outer_b2_mate_tok
+            my_pair_bf16 = next(s3_it)
+            recv_pair_bf16 = outer_b2_recv_pair
+            ffn_pair_buf = outer_b2_ffn_pair
+        else:
+            next_in_vmem = next(s3_it)
+            qkv_vmem_b2 = next(s3_it)
+            moe_full_b2 = next(s3_it)
+            mate_tok_b2 = next(s3_it)
+            my_pair_bf16 = next(s3_it)
+            recv_pair_bf16 = next(s3_it)
+            ffn_pair_buf = next(s3_it)
         w_qkv_buf = w_qkv_outer if step_b3_hoist_w_pre else next(s3_it)
         w_gate_buf = w_gate_outer if step_b3_hoist_w_gate else next(s3_it)
         return (
@@ -1927,6 +1959,7 @@ def _k2_chip_sharded_3scope_kernel(
                             replica_cost_mode=replica_cost_mode,
                             cfg=cfg,
                             zero_and_pack=False,
+                            **_plan_valid_tokens_kw(lay, rows),
                         )
                     )
 
@@ -2214,8 +2247,8 @@ def _k2_chip_sharded_3scope_kernel(
                 v_scale=v_scale,
                 has_rope=has_rope,
                 interpret_mode=interpret_mode,
-                skip_barrier_signal=False,
-                skip_barrier_wait=False,
+                skip_barrier_signal=outer_b2_nobar_tp16,
+                skip_barrier_wait=outer_b2_nobar_tp16,
                 skip_stream_load=True,
                 skip_stream_store=skip_s_store,
                 prestarted_w_post_dma=True,
@@ -2896,6 +2929,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             (not st["step_b3_hoist_w_pre"])
             and (not split_b2_rpad_a)
             and (not split_b2_rpad_b)
+            and (st["config"].tile_m < 128)
             and (
                 w_pre_a.dtype
                 == w_qkv_a.dtype
@@ -2926,10 +2960,32 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         eff_scope1_shapes = ()
         eff_scope2_a = plan_a["scope2_shapes"]
         eff_scope2_b = plan_b["scope2_shapes"]
+        # Wave-64: on TP=16 3-scope (tile_m < 128), move B2's 5 ICI recv buffers into outer_scratch
+        # so Scope 3 skips both B2 barriers (-3.55..-4.82 us/pair, 5/5, 0-ULP) with 0 VMEM OOM.
+        outer_b2_nobar_tp16 = (
+            (world_size == 16)
+            and (not st["interpret_mode"])
+            and (st["config"].tile_m < 128)
+        )
+        b3_s3_outer_ici = ()
+        if outer_b2_nobar_tp16:
+            b3_s3_outer_ici = (
+                eff_b3_scope3_shapes[0],
+                eff_b3_scope3_shapes[2],
+                eff_b3_scope3_shapes[3],
+                eff_b3_scope3_shapes[5],
+                eff_b3_scope3_shapes[6],
+            )
+            eff_b3_scope3_shapes = (
+                eff_b3_scope3_shapes[1],
+                eff_b3_scope3_shapes[4],
+                *eff_b3_scope3_shapes[7:],
+            )
         outer_scratch = (
             *b3_outer_base,
             *outer_rpad_meta,
             vmem(v_a_2d.shape, jnp.float32),
+            *b3_s3_outer_ici,
         )
         split_b2_rpad = False
         outer_2s_l2 = False
@@ -3724,6 +3780,7 @@ def _k2_replicated_b16_kernel(
                         replica_cost_mode=replica_cost_mode,
                         cfg=cfg,
                         zero_and_pack=True,
+                        **_plan_valid_tokens_kw(lay, rows),
                     )
                 )
 
