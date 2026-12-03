@@ -750,6 +750,54 @@ class TestSplitDsaAndStateOffload(CustomTestCase):
             ),
         )
 
+    def test_host_pages_skip_raw_rows_under_env(self):
+        """SGLANG_TPU_HICACHE_SKIP_RAW_ROWS: a host page leaves out the raw
+        key|gate rows (target and packed draft), so the host pool is sized
+        without them, while the device pool and the P/D transfer keep them."""
+        import os
+
+        from sglang_tpu.kv_pool import TpuSplitMLATokenToKVPool
+        from sglang_tpu.kv_pool_host import TpuDMAHostKVPool
+        from sglang_tpu.tpu_dma_hicache import page_major_tensors
+
+        split, draft = self._split_pool(), self._split_pool()
+        raw = {id(b) for b in split.kpool_raw_buffer if b is not None}
+        self.assertEqual(len(raw), 2)
+        host = object.__new__(TpuDMAHostKVPool)
+        host.device_pool, host.page_size, host.draft_pools = split, split.page_size, ()
+        without_raw = TpuSplitMLATokenToKVPool.bytes_per_token(
+            index_head_dim=128,
+            index_key_layers=[True, False, True],
+            index_kpool=4,
+            raw_ring=True,
+        )
+        with patch.dict(os.environ, {"SGLANG_TPU_HICACHE_SKIP_RAW_ROWS": "1"}):
+            tensors = page_major_tensors(split)
+            per_token = host.get_size_per_token()
+            host.draft_pools = (draft,)
+            with_draft = host.get_size_per_token()
+            host.draft_pools = ()
+        # NoPE + RoPE on every layer; index keys on two; no raw rows.
+        self.assertEqual(len(tensors), 3 * 2 + 2)
+        self.assertFalse(raw & {id(t) for t in tensors})
+        self.assertEqual({t.shape[0] for t in tensors}, {split.num_pages})
+        self.assertEqual(per_token, without_raw)
+        self.assertEqual(with_draft, 2 * without_raw)
+        # Raw rows: 2 indexer layers x 2 * 128 bf16 = 512 B per token each.
+        self.assertEqual(host.get_size_per_token() - per_token, 2 * 2 * 128 * 2)
+        # The device pool and the P/D transfer still hold the raw rows.
+        self.assertEqual(len(split.get_page_buffers(split.start_layer)), 4)
+        self.assertEqual(
+            raw,
+            {
+                id(b)
+                for kind, _, b in split.transfer_page_entries()
+                if kind == "dsa.raw"
+            },
+        )
+        # Off by default.
+        self.assertEqual(len(page_major_tensors(split)), 3 * 2 + 2 * 2)
+
     def test_mla_offload_needs_a_hybrid_model_dma_engine_and_split_pool(self):
         from sglang_tpu import tpu_platform
 

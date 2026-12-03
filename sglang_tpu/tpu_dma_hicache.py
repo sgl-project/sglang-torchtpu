@@ -63,8 +63,13 @@ def page_major_tensors(device_pool) -> list:
     A fused pool registers its ``page_buffers()`` (one per layer, or one bundle in
     the block-major layout), the split sparse-MLA pool several buffers per layer,
     and a recurrent-state pool one tensor per layer and state kind, whose "pages"
-    are state slots.
+    are state slots. Under SGLANG_TPU_HICACHE_SKIP_RAW_ROWS the split pool leaves
+    out its pooled indexer's raw key|gate rows: the host tier holds only whole
+    pages that are cached, whose raw rows are never read again (only the open
+    pool on a request's last, recomputed page is), so they are neither backed
+    up nor loaded and the host pool is sized without them.
     """
+    from sglang_tpu.envs import envs as tpu_envs
     from sglang_tpu.kv_pool import TpuSplitMLATokenToKVPool
     from sglang_tpu.mamba_pool import TpuMambaPool
 
@@ -74,7 +79,12 @@ def page_major_tensors(device_pool) -> list:
         layers = range(
             device_pool.start_layer, device_pool.start_layer + device_pool.layer_num
         )
-        return [buf for layer in layers for buf in device_pool.get_page_buffers(layer)]
+        include_raw = not tpu_envs.SGLANG_TPU_HICACHE_SKIP_RAW_ROWS.get()
+        return [
+            buf
+            for layer in layers
+            for buf in device_pool.get_page_buffers(layer, include_raw=include_raw)
+        ]
     return device_pool.page_buffers()
 
 

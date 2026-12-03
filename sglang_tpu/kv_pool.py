@@ -1633,14 +1633,21 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         self.index_key_buffer = take(self.index_key_buffer)
         self.kpool_raw_buffer = take(self.kpool_raw_buffer)
 
-    def get_page_buffers(self, layer_id: int) -> list[torch.Tensor]:
+    def get_page_buffers(
+        self, layer_id: int, *, include_raw: bool = True
+    ) -> list[torch.Tensor]:
         """Layer ``layer_id``'s buffers in a fixed order: NoPE, RoPE, then the
         index keys and raw key|gate when it has them. Each leads with
         ``num_pages``, so a request's page ids address it in all of them; a
-        split latent cache's page is this rank's share of it."""
+        split latent cache's page is this rank's share of it.
+
+        ``include_raw=False`` leaves the raw key|gate rows out: only the open
+        pool (fewer than ``kpool`` tokens, never past a page) reads them, so a
+        copy of whole cached pages (the host tier) does not need them."""
         i = layer_id - self.start_layer
         rope = (self.rope_buffer[i],) if self.qk_rope_head_dim > 0 else ()
-        optional = (self.index_key_buffer[i], self._paged_raw_buffers()[i])
+        raw = self._paged_raw_buffers()[i] if include_raw else None
+        optional = (self.index_key_buffer[i], raw)
         return [self.nope_buffer[i], *rope] + [
             buf for buf in optional if buf is not None
         ]
