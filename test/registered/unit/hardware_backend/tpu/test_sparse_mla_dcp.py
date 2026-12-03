@@ -738,60 +738,90 @@ class TestShardedIndexDecodeMerge(CustomTestCase):
 
 class TestKpoolShardedIndexBackend(CustomTestCase):
     """Backend wiring for pooled (kpool=4) DCP sharded index:
-    * prefill gathers only the pooled pages, assembles page-major, and calls
-      the read-only score op over global_lens + dense_pages;
-    * decode scores each rank's pooled shard, merges n_pick = topk // kpool
-      pools across the DCP group, and expands picked pools to global token rows;
+    * prefill scores each rank's shard directly and exchanges local scores by
+      row slice via oneshot_all_to_all (never gathering pooled pages), padding
+      when num_tokens % dcp != 0;
+    * when topk rows leave the layer, falls back to candidate all-gather merge;
     * verify expands raw_page_base alongside seq_lens and page_indices."""
 
-    def test_prefill_gathers_pooled_pages_and_scores_dense(self):
+    def test_prefill_row_slice_exchange_wiring(self):
+        from unittest import mock
+
         kpool = 4
-        case = _ShardedIndexCase()
-        world = case.world
-        num_seqs = len(case.lens)
-        group = _SumGroup(world)
-        lens = torch.tensor(case.lens, dtype=torch.int32)
-        cu_q_lens = torch.tensor([0, 5, 6, 6], dtype=torch.int32)
-        num_tokens = 8
-        g = torch.Generator().manual_seed(7)
-        pooled_shards = [
-            torch.randint(
-                0,
-                256,
-                (case.shard_pages, 1, 4, _REC),
-                dtype=torch.uint8,
-                generator=g,
-            )
-            for _ in range(world)
+        world = 4
+        num_tokens = 130  # not divisible by world=4 -> split_rows = 33, padded = 132
+        split_rows = -(-num_tokens // world)
+        topk = 32
+        n_pick = topk // kpool
+        width = topk + kpool - 1
+
+        # Distinct per-rank scores/indices so we verify all-to-all routing.
+        rank_scores = [
+            torch.full((num_tokens, n_pick), r * 100 + 1, dtype=torch.int32)
+            for r in range(world)
         ]
+        rank_indices = [
+            torch.full((num_tokens, n_pick), r * 10, dtype=torch.int32)
+            for r in range(world)
+        ]
+        # Store each rank's all-to-all inputs to simulate the two exchanges.
+        import threading
 
-        def rank_main(rank):
+        a2a_stage = [0] * world
+        a2a_buf: dict[int, list[torch.Tensor | None]] = {
+            0: [None] * world,
+            1: [None] * world,
+        }
+        barrier = threading.Barrier(world, timeout=10)
+        tls = threading.local()
+
+        def fake_a2a(x: torch.Tensor, *, world_size: int) -> torch.Tensor:
+            assert world_size == world
+            rank = tls.rank
+            st = a2a_stage[rank]
+            a2a_stage[rank] += 1
+            a2a_buf[st][rank] = x.clone()
+            barrier.wait()
+            out = torch.stack([a2a_buf[st][i][rank] for i in range(world)], dim=0)
+            barrier.wait()
+            return out
+
+        lens = torch.tensor([130], dtype=torch.int32)
+        cu_q_lens = torch.tensor([0, 130], dtype=torch.int32)
+        dist_t = torch.tensor([0, 0, 1], dtype=torch.int32)
+        stripe = torch.arange(4, dtype=torch.int32)
+
+        def run_rank(rank):
+            tls.rank = rank
             seen = {}
-            stripe = case.stripe.reshape(-1)
 
-            def store_gather(
-                key, gate, ape, raw_cache, pooled_cache, seq_lens, pages, cu,
-                dist, raw_base, rank_t, ids, kp, max_q, ring_cnt,
-            ):  # fmt: skip
-                assert pages is stripe and ids is stripe
-                assert int(rank_t) == rank and kp == kpool
-                return pooled_cache[ids.long()]
+            def topk_dcp_op(*_args):
+                return rank_indices[rank], rank_scores[rank]
 
-            def score_op(
-                query, hw, dense_pooled, kv_lens, pages, cu, dist, ws, topk,
-                kp, width, dqs,
-            ):  # fmt: skip
-                seen.update(
-                    cache=dense_pooled, kv_lens=kv_lens, pages=pages, kp=kp, topk=topk
-                )
-                return torch.full((query.shape[0], width), -1, dtype=torch.int32)
+            def cuts_op(slices: torch.Tensor, npick: int) -> torch.Tensor:
+                assert npick == n_pick
+                assert slices.shape == (world, split_rows * n_pick)
+                seen["slices"] = slices.clone()
+                # Encode (owner_rank, dest_rank) into cuts so we verify round-trip.
+                out = torch.empty((world, split_rows, 2), dtype=torch.int32)
+                for dest in range(world):
+                    out[dest, :, 0] = rank
+                    out[dest, :, 1] = dest
+                return out.reshape(world, split_rows * 2)
+
+            def cut_rows_op(
+                picked, scores, cuts, kv_lens, cu, dist, tk, kp, out_w
+            ) -> torch.Tensor:
+                seen["cuts"] = cuts.reshape(-1, 2).clone()
+                assert tk == topk and kp == kpool and out_w == width
+                return torch.full((picked.shape[0], out_w), rank, dtype=torch.int32)
 
             md = SimpleNamespace(
                 cu_q_lens=cu_q_lens,
                 page_indices=stripe,
                 dcp_kv_lens_global=lens,
                 kv_lens=lens,
-                distribution=torch.tensor([0, 0, 2], dtype=torch.int32),
+                distribution=dist_t,
                 decode_query_size=1,
                 segments="mixed",
                 dcp_rank=torch.tensor([rank], dtype=torch.int32),
@@ -799,28 +829,38 @@ class TestKpoolShardedIndexBackend(CustomTestCase):
             backend = SimpleNamespace(
                 forward_metadata=md,
                 _dcp=world,
-                _dcp_group=group,
-                _topk=8,
+                _dcp_rank=rank,
+                _dcp_kpool_row_split=True,
+                _topk=topk,
                 _kpool=kpool,
-                _kpool_width=11,
+                _kpool_width=width,
                 raw_ring_pages_cnt=0,
                 token_to_kv_pool=SimpleNamespace(
-                    get_index_key_cache=lambda i: pooled_shards[rank],
+                    get_index_key_cache=lambda i: None,
                     get_kpool_raw_cache=lambda i: None,
                 ),
-                _kpool_store_gather_dcp_op=store_gather,
-                _kpool_score_op=score_op,
-                _indexer_split_rows=lambda forward_batch, n: 0,
+                _kpool_topk_dcp_op=topk_dcp_op,
+                _kpool_cuts_op=cuts_op,
+                _kpool_cut_rows_op=cut_rows_op,
+            )
+            backend._dcp_index_rows = lambda fb: (
+                TpuPallasSparseMlaAttnBackend._dcp_index_rows(backend, fb)
             )
             backend._dcp_rank_input = lambda: (
                 TpuPallasSparseMlaAttnBackend._dcp_rank_input(backend)
             )
-            backend._raw_ring_args = lambda: (
-                TpuPallasSparseMlaAttnBackend._raw_ring_args(backend)
+            backend._dcp_kpool_split_rows = lambda fb, n: (
+                TpuPallasSparseMlaAttnBackend._dcp_kpool_split_rows(backend, fb, n)
             )
-            TpuPallasSparseMlaAttnBackend._index_topk_kpool_dcp_gathered(
+            backend._index_topk_kpool_dcp_row_slice = lambda **kw: (
+                TpuPallasSparseMlaAttnBackend._index_topk_kpool_dcp_row_slice(
+                    backend, **kw
+                )
+            )
+            fb = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+            out = TpuPallasSparseMlaAttnBackend._index_topk_kpool_dcp(
                 backend,
-                forward_batch=SimpleNamespace(forward_mode=ForwardMode.EXTEND),
+                forward_batch=fb,
                 layer_id=0,
                 query=torch.zeros(num_tokens, 2, 4),
                 key=torch.zeros(num_tokens, 4),
@@ -830,29 +870,44 @@ class TestKpoolShardedIndexBackend(CustomTestCase):
                 weight_scale=1.0,
                 kpool=kpool,
             )
+            seen["out"] = out
             return seen
 
-        results = group.run(rank_main)
-        table = dense_index_page_indices(
-            num_seqs=num_seqs,
-            pages_per_seq=case.pages_per_seq,
-            dcp=world,
-            device="cpu",
-        ).view(num_seqs, -1)
+        results = [None] * world
+
+        def _worker(r):
+            results[r] = run_rank(r)
+
+        with mock.patch(
+            "sglang_tpu.oneshot_collectives.oneshot_all_to_all",
+            side_effect=fake_a2a,
+        ):
+            threads = [
+                threading.Thread(target=_worker, args=(r,)) for r in range(world)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
         for rank, seen in enumerate(results):
-            with self.subTest(rank=rank):
-                self.assertIs(seen["kv_lens"], lens)
-                torch.testing.assert_close(seen["pages"], table.reshape(-1))
-                dense = seen["cache"]
-                self.assertEqual(dense.shape[0], num_seqs * case.pages_per_seq * world)
-                for seq in range(num_seqs):
-                    for w in range(case.pages_per_seq):
-                        p = int(case.stripe[seq, w])
-                        for owner in range(world):
-                            g_page = int(table[seq, w * world + owner])
-                            torch.testing.assert_close(
-                                dense[g_page], pooled_shards[owner][p]
-                            )
+            # Rank received each peer's scores for its row slice.
+            sl = seen["slices"].reshape(world, split_rows, n_pick)
+            for src in range(world):
+                # Non-padded rows of this slice equal src's score value.
+                live = max(0, min(split_rows, num_tokens - rank * split_rows))
+                if live > 0:
+                    self.assertTrue(torch.all(sl[src, :live] == src * 100 + 1))
+            # Rank received cuts from every owner for its own dest=rank.
+            cuts = seen["cuts"]
+            self.assertEqual(cuts.shape, (world * split_rows, 2))
+            self.assertTrue(torch.all(cuts[:, 1] == rank))
+            for owner in range(world):
+                self.assertTrue(
+                    torch.all(
+                        cuts[owner * split_rows : (owner + 1) * split_rows, 0] == owner
+                    )
+                )
 
     def test_verify_rows_expands_raw_page_base(self):
         raw_base = torch.tensor([0, 4, 8], dtype=torch.int32)
