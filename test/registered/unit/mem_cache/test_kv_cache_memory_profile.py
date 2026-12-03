@@ -99,6 +99,87 @@ class TestKVCacheMemoryProfile(unittest.TestCase):
 
         self.available_memory.assert_not_called()
 
+    def test_pp_profiles_free_memory_within_stage_tp_group(self):
+        tp_group = SimpleNamespace(cpu_group=object())
+        self.configurator.pp_size = 2
+        with patch.object(
+            kv_cache_configurator,
+            "get_parallel",
+            return_value=SimpleNamespace(
+                launch_world_size=8,
+                tp_size=4,
+                tp_group=tp_group,
+                world_group=self.world_group,
+            ),
+        ):
+            budget = self.configurator._profile_available_bytes(
+                pre_model_load_memory=128
+            )
+        self.assertEqual(budget, 28 * (1 << 30))
+        self.available_memory.assert_called_once_with(
+            "tpu", 0, distributed=True, cpu_group=tp_group.cpu_group
+        )
+
+    def test_pp_tp1_profiles_free_memory_locally(self):
+        self.configurator.pp_size = 8
+        with patch.object(
+            kv_cache_configurator,
+            "get_parallel",
+            return_value=SimpleNamespace(
+                launch_world_size=8,
+                tp_size=1,
+                tp_group=SimpleNamespace(cpu_group=object()),
+                world_group=self.world_group,
+            ),
+        ):
+            budget = self.configurator._profile_available_bytes(
+                pre_model_load_memory=128
+            )
+        self.assertEqual(budget, 28 * (1 << 30))
+        self.available_memory.assert_called_once_with(
+            "tpu", 0, distributed=False, cpu_group=None
+        )
+
+    def test_pp_mamba_budget_charges_each_stage_its_own_layers(self):
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        # 8 layers total, 4 mamba layers: [0, 1, 2, 4] -> stage 0 gets 3, stage 1 gets 1.
+        mamba_params = SimpleNamespace(layers=[0, 1, 2, 4])
+        per_req_all = 4 * (1 << 30)  # 4 GiB across all 4 layers (1 GiB/layer)
+        fake_pool_cls = SimpleNamespace(
+            cache_bytes_per_request=lambda params: per_req_all
+        )
+        self.platform.get_mamba_pool_cls.return_value = fake_pool_cls
+
+        def run_stage(pp_rank: int, rest_gb: float) -> float:
+            cfg = kv_cache_configurator.KVCacheConfigurator.__new__(
+                kv_cache_configurator.KVCacheConfigurator
+            )
+            cfg.pp_size = 2
+            cfg.pp_group = SimpleNamespace(rank_in_group=pp_rank)
+            cfg.attn_dp_size = 1
+            cfg.model_config = SimpleNamespace(num_hidden_layers=8)
+            cfg.mambaish_config = SimpleNamespace(mamba2_cache_params=mamba_params)
+            cfg.hybrid_gdn_config = None
+            cfg.hybrid_kda_config = object()
+            cfg.spec_algorithm = SpeculativeAlgorithm.NONE
+            cfg.allocate_intermediate_ssm = False
+            cfg.extra_mamba_cache_bytes_per_req = 0
+            cfg.extra_mamba_cache_bytes_per_request_row = 0
+            with (
+                patch.object(
+                    kv_cache_configurator.KVCacheConfigurator,
+                    "fused_entry_bytes",
+                    return_value=None,
+                ),
+                get_context().override_server_args(max_mamba_cache_size=3),
+            ):
+                return cfg._handle_max_mamba_cache(rest_gb)
+
+        # Stage 0 (3 layers, 3+1=4 slots -> 12 GiB); stage 1 (1 layer, 4 slots -> 4 GiB).
+        self.assertAlmostEqual(run_stage(0, 20.0), 8.0)
+        self.assertAlmostEqual(run_stage(1, 10.0), 6.0)
+
 
 if __name__ == "__main__":
     unittest.main()

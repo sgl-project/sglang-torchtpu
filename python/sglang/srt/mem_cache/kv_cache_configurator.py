@@ -3549,11 +3549,23 @@ class KVCacheConfigurator:
         # measured against an understated free-memory figure and the pool can be
         # sized orders of magnitude too small while GPU memory sits idle.
         gc.collect()
+        parallel = get_parallel()
+        if getattr(self, "pp_size", 1) > 1:
+            # Each PP stage holds its own weights and layer mix; take min free
+            # memory within the stage's TP group so a tight stage does not
+            # shrink another stage's budget before per-stage state subtraction.
+            # Final token / state capacities sync across world_group below.
+            stage_tp_size = getattr(parallel, "tp_size", 1)
+            mem_distributed = stage_tp_size > 1
+            mem_group = parallel.tp_group.cpu_group if mem_distributed else None
+        else:
+            mem_distributed = parallel.launch_world_size > 1
+            mem_group = parallel.world_group.cpu_group
         available_gpu_memory = get_available_gpu_memory(
             self.device,
             self.gpu_id,
-            distributed=get_parallel().launch_world_size > 1,
-            cpu_group=get_parallel().world_group.cpu_group,
+            distributed=mem_distributed,
+            cpu_group=mem_group,
         )
 
         slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
@@ -3939,25 +3951,31 @@ class KVCacheConfigurator:
         config = self.mambaish_config
         assert config is not None
 
-        # mamba_cache_per_req covers every mamba layer, but under PP a rank only
-        # allocates its own [start_layer, end_layer) slice. Charge the largest
-        # per-stage share so every rank derives the same pool without a collective.
+        # mamba_cache_per_req covers every mamba layer, but under PP a stage only
+        # allocates its own [start_layer, end_layer) slice. Charge this stage's
+        # actual mamba layers against its own free memory; auto-sized slot counts
+        # take the min across PP stages below so every stage allocates the same
+        # max_mamba_cache_size.
         all_mamba_layers = config.mamba2_cache_params.layers
         if self.pp_size > 1 and all_mamba_layers:
-            max_stage_mamba_layers = max(
-                sum(1 for i in all_mamba_layers if start <= i < end)
-                for start, end in (
-                    get_pp_indices(
-                        self.model_config.num_hidden_layers,
-                        rank,
-                        self.pp_size,
-                    )
-                    for rank in range(self.pp_size)
+            layer_info = getattr(self, "layer_info", None)
+            if layer_info is not None:
+                start, end = layer_info.start_layer, layer_info.end_layer
+            else:
+                pp_rank = (
+                    self.pp_group.rank_in_group
+                    if getattr(self, "pp_group", None) is not None
+                    else 0
                 )
-            )
+                start, end = get_pp_indices(
+                    self.model_config.num_hidden_layers,
+                    pp_rank,
+                    self.pp_size,
+                )
+            stage_mamba_layers = sum(1 for i in all_mamba_layers if start <= i < end)
         else:
-            max_stage_mamba_layers = len(all_mamba_layers)
-        pp_layer_scale = max_stage_mamba_layers / max(len(all_mamba_layers), 1)
+            stage_mamba_layers = len(all_mamba_layers)
+        pp_layer_scale = stage_mamba_layers / max(len(all_mamba_layers), 1)
         # A fused draft state block widens every state slot: price the entry
         # the unified factory carves out (host + draft + pad), not the host's.
         fused_state_entry = self.fused_entry_bytes("mamba")
@@ -4068,7 +4086,7 @@ class KVCacheConfigurator:
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
         else:
             # Use ratio-based calculation to auto-fit available memory
-            assert stage_per_req > 0
+            assert self.pp_size > 1 or stage_per_req > 0
             per_req = stage_per_req
 
             # Solve jointly for max_mamba_cache_size (K), including the pool's
@@ -4083,13 +4101,25 @@ class KVCacheConfigurator:
             if reserves_spec_state:
                 ratio = self._calculate_mamba_ratio()
                 D = get_spec().speculative_num_draft_tokens
-                # Joint solve: main_state + intermediate = mamba_budget
-                get_context().override(
-                    "mamba_pool.memory_budget_spec",
-                    max_mamba_cache_size=int(
+                if per_req == 0 and extra_per_slot == 0:
+                    local_size = (1 << 62) - 1
+                else:
+                    # Joint solve: main_state + intermediate = mamba_budget
+                    local_size = int(
                         (mamba_budget_bytes - per_req * (1 + D) - extra_per_slot)
                         // (per_req * (1 + D / ratio) + extra_per_slot)
-                    ),
+                    )
+                if self.pp_size > 1 and torch.distributed.is_initialized():
+                    size_tensor = torch.tensor(local_size, dtype=torch.int64)
+                    torch.distributed.all_reduce(
+                        size_tensor,
+                        op=torch.distributed.ReduceOp.MIN,
+                        group=get_parallel().world_group.cpu_group,
+                    )
+                    local_size = size_tensor.item()
+                get_context().override(
+                    "mamba_pool.memory_budget_spec",
+                    max_mamba_cache_size=local_size,
                 )
                 # Intermediate memory is included in mamba_budget, subtract it
                 # so the return value only has main_state subtracted from total
@@ -4101,11 +4131,23 @@ class KVCacheConfigurator:
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
             else:
                 per_slot = per_req + extra_per_slot
+                if per_slot == 0:
+                    local_size = (1 << 62) - 1
+                else:
+                    local_size = int(
+                        (mamba_budget_bytes - fixed_state_bytes - per_slot) // per_slot
+                    )
+                if self.pp_size > 1 and torch.distributed.is_initialized():
+                    size_tensor = torch.tensor(local_size, dtype=torch.int64)
+                    torch.distributed.all_reduce(
+                        size_tensor,
+                        op=torch.distributed.ReduceOp.MIN,
+                        group=get_parallel().world_group.cpu_group,
+                    )
+                    local_size = size_tensor.item()
                 get_context().override(
                     "mamba_pool.memory_budget",
-                    max_mamba_cache_size=int(
-                        (mamba_budget_bytes - fixed_state_bytes - per_slot) // per_slot
-                    ),
+                    max_mamba_cache_size=local_size,
                 )
 
         # Validate: max_mamba_cache_size must be positive after memory allocation.
