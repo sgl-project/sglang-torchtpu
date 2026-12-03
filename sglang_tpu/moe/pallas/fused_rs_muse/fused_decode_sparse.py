@@ -128,6 +128,7 @@ def _read_sparse_w9_sub_knobs() -> tuple[bool, bool, bool, int, bool, int, dict[
 
     explicit = {
         "nc_split512": os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_NC_SPLIT512") is not None,
+        "k512_chain": os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_K512_CHAIN") is not None,
         "route_fast": os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST") is not None,
         "fast_plan": os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_PLAN") is not None,
         "unroll_strips": True,
@@ -428,6 +429,8 @@ def default_sparse_decode_config(
     if fast_b64 == 4:
         if not explicit_w9["nc_split512"]:
             nc_split512 = True
+        if (not explicit_w9["k512_chain"]) and (scale_block == 512) and (batch_size >= 64):
+            k512_chain = True
         if not explicit_w9["route_fast"]:
             route_fast = True
         if (not explicit_w9["fast_plan"]) and fast_plan == 0:
@@ -551,15 +554,24 @@ def default_sparse_decode_config(
             if (fast_b64 == 2 and not is_b16)
             else ("stream3_k2" if (contig_parts and scale_block <= 256) else "stream3")
         )
+        is_ep16_b64_fast = (
+            (batch_size == 64)
+            and (ep == 16)
+            and (fast_b64 == 4)
+            and (scale_block >= 256)
+            and (not w4a8_eligible)
+        )
         m_bkts = (
             ((8,) if batch_size <= 8 else (8, 16))
             if is_b16
             else (
                 (8, 16, 32)
                 if fast_b64 in (1, 2)
-                else ((8, 32) if decode_m8 else (16, 32))
+                else ((8, 32) if decode_m8 else ((8, 16, 32) if is_ep16_b64_fast else (16, 32)))
             )
         )
+        if is_ep16_b64_fast and (not explicit_w9["unroll_strips"]):
+            route_kw["unroll_strips"] = True
         return SparseDecodeConfig(
             row_mode="sparse",
             weight_mode=w_m,
@@ -607,13 +619,18 @@ def default_sparse_decode_config(
             not (b128_w4a8 and eff_strip != "adaptive")
         ):
             route_kw["nc_split512"] = True
-        if (not w4a8_eligible) and (not unroll_strips):
+        use_statx_u2 = (
+            w4a8_eligible
+            and (not b128_w4a8)
+            and (lhs_fp8_mode_eff == "statx")
+        )
+        if ((not w4a8_eligible) or use_statx_u2) and (not unroll_strips):
             use_strip_u2 = True
-            if batch_size >= 256 or ep == 16:
+            if (batch_size >= 256) or (ep == 16) or ((ep == 8) and (batch_size >= 128)):
                 nc1024_small_m_def = True
         elif not explicit_w9["unroll_strips"]:
             # Preserve cand_w9_53 compact unroll_strips=True (nc1024_small_m=None, strip_unroll_2x=False)
-            # on W4A8 B>=128 inside K2 superkernels (dec-moe-w46).
+            # on legacy non-statx W4A8 B>=128 inside K2 superkernels (dec-moe-w46).
             route_kw["unroll_strips"] = True
     tile_m_large = 128 if use_v_tm128 else (32 if b128_w4a8 else 64)
     m_bkts_large = (
