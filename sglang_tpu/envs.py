@@ -698,6 +698,14 @@ class TpuEnvs:
     # Minimum per-rank token count to route a compiled bucket through
     # `fused_ep_moe_v2` instead of falling back to `gmm_v2` (0 = all buckets).
     SGLANG_TPU_FUSED_EP_MOE_V2_MIN_TOKENS = EnvInt(0)
+    # Replicate `Qwen2MoeSparseMoeBlock.shared_expert` (`parallel_group="replicated"`,
+    # TP=1) when `SGLANG_TPU_USE_FUSED_EP_MOE_V2=1` to eliminate the standalone
+    # post-shared-expert TP all-reduce (~8.6 GiB BF16 delta on Qwen3.8). With
+    # `MIN_TOKENS > 0`, the `gmm_v2` fallback uses per-rank 1/EP weight shards
+    # (for unquantized shared experts when `inter % ep == 0`, ~0.27 GiB on
+    # Qwen3.8) or a direct-compile-safe rank-0 mask so the outer TP all-reduce
+    # never double-counts the replicated output.
+    SGLANG_TPU_FUSED_EP_MOE_V2_REPLICATE_SHARED_EXPERT = EnvBool(False)
     # Turn off EP-local expert reads (models that opt in read only their EP
     # rank's routed experts with --weight-loader-disable-mmap or Run:AI).
     SGLANG_TPU_DISABLE_EP_LOCAL_EXPERT_READS = EnvBool(False)
