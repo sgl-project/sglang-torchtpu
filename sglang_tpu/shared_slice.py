@@ -183,12 +183,20 @@ def joined() -> bool:
 
 
 def receiver(tp_rank: int) -> SharedSliceReceiver:
-    """The trainer's rank i (slice rank i) sends to TP rank i."""
+    """Receives from the slice rank the trainer posted for this rank, else from slice rank tp_rank.
+
+    The trainer picks each engine rank's sender, so trainer and engine sizes need not match; it
+    posts them before it opens the weight-update group.
+    """
     assert _state.backend is not None, f"{ENV_VAR} is unset or the slice was not joined"
+    key = source_rank_key(_state.slice_rank)
+    src_slice_rank = (
+        int(_state.store.get(key)) if _state.store.check([key]) else tp_rank
+    )
     return SharedSliceReceiver(
         _state.backend,
         _state.store,
-        src_slice_rank=tp_rank,
+        src_slice_rank=src_slice_rank,
         slice_rank=_state.slice_rank,
     )
 
@@ -196,3 +204,8 @@ def receiver(tp_rank: int) -> SharedSliceReceiver:
 def bucket_names_key(src_slice_rank: int, dst_slice_rank: int, tag: int) -> str:
     """Store key under which the trainer posts a bucket's names."""
     return f"bucket_names:{src_slice_rank}:{dst_slice_rank}:{tag}"
+
+
+def source_rank_key(dst_slice_rank: int) -> str:
+    """Store key under which the trainer posts the slice rank that sends to dst_slice_rank."""
+    return f"source_rank:{dst_slice_rank}"
