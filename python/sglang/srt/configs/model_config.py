@@ -240,8 +240,8 @@ def mla_attention_dcp_size(config, *, dcp_size: int, is_nextn: bool) -> int:
 
     KV planning must use this same width before the attention module is built.
     """
-    # Ascend draft backends use allocator-global slots and non-DCP attention.
-    if is_nextn and is_npu():
+    # Ascend and TPU draft backends use allocator-global slots and non-DCP attention.
+    if is_nextn and (is_npu() or current_platform.dcp_draft_pool_uses_token_pages()):
         return 1
     if (
         is_nextn
