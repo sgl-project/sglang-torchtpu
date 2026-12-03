@@ -26,7 +26,8 @@ Terms used here and at the call sites in pool_transfer.py:
 - half: either transfer of such a pair, the full-attention one or its twin.
 - book (TwinBook): reports a transfer settled only once both of its halves
   settled natively, and as failed if either failed, so neither side releases
-  pages the other half may still move.
+  pages the other half may still move. A transfer into a decode with a raw
+  ring has a third half, its ring half (pool_ring_engine), paired the same way.
 - declare: a decode rank telling the book whether a transfer it accepted has
   a twin. Rank 0 coordinates for every attention-TP rank, so a half can land
   on another rank before that rank has read the READYs that say whether a
@@ -54,6 +55,7 @@ from typing import Any, Optional
 
 from sglang_tpu.disaggregation.raiden.host_pool import slot_host_bytes
 from sglang_tpu.disaggregation.raiden.pool_spans import (
+    RING_HALF,
     _derived_uuid,
     _new_transfer_state,
     is_state_pool,
@@ -61,6 +63,8 @@ from sglang_tpu.disaggregation.raiden.pool_spans import (
     parse_req_id,
     part_destination_blocks,
     part_spans,
+    ring_req_id,
+    ring_uuid,
     stage_req_id,
     state_destination,
     state_shard_spans,
@@ -314,23 +318,30 @@ def _may_have_twin(req_id: str) -> bool:
 
 
 class TwinBook:
-    """Pairs each transfer with its twin before either is reported.
+    """Pairs each transfer with its twin, and with its ring half if it has
+    one, before any of them is reported.
 
-    ``half`` is "fa" or the family's name, and ``kind`` the native list the
-    half settled in: "sent", "received" or "failed". A transfer without a twin
-    passes straight through, except that a decode (``hold_undeclared``) holds
-    a closing or stage-group half until expect() says whether a twin follows.
+    ``half`` is "fa", the family's name or "ring" (pool_spans.RING_HALF), and
+    ``kind`` the native list the half settled in: "sent", "received" or
+    "failed". A transfer without a twin or a ring half passes straight
+    through, except that a decode (``hold_undeclared``) holds a closing or
+    stage-group half until expect() says which halves follow.
     """
 
     def __init__(self, *, hold_undeclared: bool):
         self._hold_undeclared = hold_undeclared
-        # req_id -> dict(twin=bool | None, fa=kind | None, side=kind | None)
+        # req_id -> dict(twin=bool | None, ring=bool, fa=kind | None,
+        # side=kind | None, ring_kind=kind | None)
         self._halves: dict[str, dict] = {}
         self._ready: list[tuple[str, str]] = []
 
-    def expect(self, req_id: str, twin: bool) -> None:
+    def expect(self, req_id: str, twin: bool, ring: bool | None = None) -> None:
+        """Whether ``req_id`` has a twin and, unless ``ring`` is None, which
+        leaves that as it is (no ring half), whether it has a ring half."""
         entry = self._entry(req_id)
         entry["twin"] = twin
+        if ring is not None:
+            entry["ring"] = ring
         self._settle(req_id, entry)
 
     def feed(self, req_id: str, half: str, kind: str) -> None:
@@ -339,7 +350,7 @@ class TwinBook:
                 self._ready.append((req_id, kind))
                 return
         entry = self._entry(req_id)
-        half = "fa" if half == "fa" else "side"
+        half = {"fa": "fa", RING_HALF: "ring_kind"}.get(half, "side")
         if entry[half] is None:
             entry[half] = kind
         self._settle(req_id, entry)
@@ -357,15 +368,19 @@ class TwinBook:
             del self._halves[req_id]
 
     def _entry(self, req_id: str) -> dict:
-        return self._halves.setdefault(req_id, dict(twin=None, fa=None, side=None))
+        return self._halves.setdefault(
+            req_id, dict(twin=None, ring=False, fa=None, side=None, ring_kind=None)
+        )
 
     def _settle(self, req_id: str, entry: dict) -> None:
         if entry["twin"] is None or entry["fa"] is None:
             return
         if entry["twin"] and entry["side"] is None:
             return
+        if entry["ring"] and entry["ring_kind"] is None:
+            return
         del self._halves[req_id]
-        failed = entry["fa"] == "failed" or entry["side"] == "failed"
+        failed = "failed" in (entry["fa"], entry["side"], entry["ring_kind"])
         self._ready.append((req_id, "failed" if failed else entry["fa"]))
 
 
@@ -398,6 +413,10 @@ class SideLink:
         # Producer: req ids whose twin is registered and neither completed nor
         # cancelled yet.
         self.registered: set[str] = set()
+        # Producer: req ids whose ring half (pool_ring_engine) is registered,
+        # with the worker's full-attention engine, and neither completed nor
+        # cancelled yet.
+        self.ring_registered: set[str] = set()
         # Decode: req ids whose twin settled natively on this rank, landed or
         # failed, until the room is forgotten; a twin can settle here before
         # this rank registers the room or reaches the transfer.
@@ -617,12 +636,12 @@ def complete_twin(transfer, req_id: str) -> None:
 
 
 def cancel_unclaimed(transfer, req_id: str, uuid: int, *, registered: bool) -> bool:
-    """cancel_request_blocks_if_unclaimed over a transfer and its twin: True
-    once neither can be claimed any more. Each unclaimed half is cancelled
-    even when the other is claimed; a claimed half settles natively, and the
-    pair then settles as failed."""
+    """cancel_request_blocks_if_unclaimed over a transfer, its twin and its
+    ring half: True once none can be claimed any more. Each unclaimed half is
+    cancelled even when another is claimed; a claimed half settles natively,
+    and the transfer then settles as failed."""
     link = transfer.side
-    twin_claimed = False
+    claimed = False
     if link is not None and req_id in link.registered:
         family = link.family
         if link.client.cancel_request_blocks_if_unclaimed(
@@ -631,13 +650,21 @@ def cancel_unclaimed(transfer, req_id: str, uuid: int, *, registered: bool) -> b
             link.registered.discard(req_id)
             link.book.feed(req_id, family.name, "failed")
         else:
-            twin_claimed = True
+            claimed = True
+    if link is not None and req_id in link.ring_registered:
+        if transfer.client.cancel_request_blocks_if_unclaimed(
+            ring_req_id(req_id), ring_uuid(req_id)
+        ):
+            link.ring_registered.discard(req_id)
+            link.book.feed(req_id, RING_HALF, "failed")
+        else:
+            claimed = True
     cancelled = not registered or transfer.client.cancel_request_blocks_if_unclaimed(
         req_id, uuid
     )
-    if cancelled and twin_claimed:
+    if cancelled and claimed:
         link.book.feed(req_id, "fa", "failed")
-    return cancelled and not twin_claimed
+    return cancelled and not claimed
 
 
 # ----- native completion -------------------------------------------------
@@ -728,9 +755,11 @@ def start_twin(
     twin: dict | None,
     metas: list[dict],
     ranks: list[int],
+    ring: bool = False,
 ) -> None:
-    """Declare whether the transfer ``key`` of the room has a twin and start
-    it: rank 0 coordinates it on the link's threads; another attention-TP
+    """Declare whether the transfer ``key`` of the room has a twin, and with
+    ``ring`` a ring half (pool_ring_engine starts that one), and start the
+    twin: rank 0 coordinates it on the link's threads; another attention-TP
     rank waits for its engine to report the landing. ``metas`` are the READY
     metadata of the transfer's stages by rank, ``ranks`` the source transfer
     ranks it names, as for its full-attention transfer."""
@@ -738,7 +767,7 @@ def start_twin(
     if link is None:
         return
     family = link.family
-    link.book.expect(_key_req_id(room, key), twin is not None)
+    link.book.expect(_key_req_id(room, key), twin is not None, ring)
     if twin is None:
         return
     state = request.twins.get(key)
@@ -807,4 +836,7 @@ def forget(transfer, room: int) -> None:
         return
     link.book.forget(room)
     link.registered = {r for r in link.registered if parse_req_id(r)[0] != room}
+    link.ring_registered = {
+        r for r in link.ring_registered if parse_req_id(r)[0] != room
+    }
     link.settled = {r for r in link.settled if parse_req_id(r)[0] != room}

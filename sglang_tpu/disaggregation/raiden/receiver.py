@@ -1630,8 +1630,7 @@ class RaidenKVReceiver(CommonKVReceiver):
     # See RaidenKVSender: a group Failed waits for every rank's transfers.
     group_failure_requires_drain = True
     # The raw ring page the request's last page lands in, for a decode with a
-    # raw ring. Nothing sets it yet: a raw ring refuses P/D
-    # (tpu_platform._validate_kpool_raw_ring).
+    # raw ring (set by raw_ring_hooks._send_kv_metadata).
     raw_ring_page: Optional[int] = None
 
     def __init__(
