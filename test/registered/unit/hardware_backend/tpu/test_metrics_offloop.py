@@ -59,6 +59,19 @@ sys.stdout.buffer.write(b)
     ).stdout
 
 
+def _process_running(pid: int) -> bool:
+    """True while pid runs. An exited child that nobody reaped yet stays a zombie,
+    and os.kill(pid, 0) still succeeds on it: once the helper's parent dies it is
+    reparented to init or to a subreaper (e.g. the CI test runner), which may not
+    reap it promptly. Count a zombie as exited."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            state = f.read().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return state != "Z"
+
+
 class TestMetricsOffloop(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
@@ -173,9 +186,7 @@ print(p.pid, flush=True); time.sleep(60)
         parent.kill()
         parent.wait()
         for _ in range(50):
-            try:
-                os.kill(helper, 0)
-            except ProcessLookupError:
+            if not _process_running(helper):
                 break
             time.sleep(0.1)
         else:
