@@ -621,7 +621,6 @@ def default_sparse_decode_config(
             route_kw["nc_split512"] = True
         use_fp8_u2 = (
             w4a8_eligible
-            and (not b128_w4a8)
             and (lhs_fp8_mode_eff in ("statx", "perrow"))
         )
         if ((not w4a8_eligible) or use_fp8_u2) and (not unroll_strips):
@@ -632,15 +631,28 @@ def default_sparse_decode_config(
             # Preserve cand_w9_53 compact unroll_strips=True (nc1024_small_m=None, strip_unroll_2x=False)
             # on legacy non-statx/non-perrow W4A8 B>=128 inside K2 superkernels (dec-moe-w46).
             route_kw["unroll_strips"] = True
-    tile_m_large = 128 if use_v_tm128 else (32 if b128_w4a8 else 64)
+    b128_ep16_tm64 = (
+        b128_w4a8
+        and (ep == 16)
+        and (lhs_fp8_mode_eff in ("statx", "perrow"))
+    )
+    tile_m_large = (
+        128
+        if use_v_tm128
+        else (32 if (b128_w4a8 and not b128_ep16_tm64) else 64)
+    )
     m_bkts_large = (
         (
             (16, 64, 128)
-            if (ep == 16 and lhs_fp8_mode_eff == "statx")
+            if (ep == 16 and lhs_fp8_mode_eff in ("statx", "perrow"))
             else (16, 32, 64, 128)
         )
         if use_v_tm128
-        else ((16, 32) if b128_w4a8 else (16, 32, 64))
+        else (
+            (16, 32)
+            if (b128_w4a8 and not b128_ep16_tm64)
+            else (16, 32, 64)
+        )
     )
     lhs_fp8_min_m_eff = (
         (128 if (w4a8_eligible and tile_m_large >= 128) else 0)
