@@ -56,7 +56,7 @@ from sglang.srt.mem_cache.pool_host.base import (
 )
 from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
-from sglang.srt.runtime_context import get_memory
+from sglang.srt.runtime_context import get_memory, get_schedule
 from sglang.srt.utils import next_power_of_2
 from sglang_tpu.disaggregation.decode_dram_offload.host_page_metadata import (
     discard_host_page_metadata,
@@ -708,6 +708,22 @@ def tpu_dma_mamba_pool_host_cls(io_backend: str) -> type[TpuDMAMambaPoolHost]:
     )
 
 
+def unified_hicache_swa_share(num_swa_groups: int) -> float:
+    """SWA's share of the unified host arena: the env override, or the share that
+    keeps the device's window-to-full token ratio.
+
+    An SWA logical page takes ``num_swa_groups`` physical pages and a full one
+    takes one, so holding ``r`` window tokens per full token needs the byte share
+    ``g * r / (1 + g * r)``; the split native host pools keep ``r`` by sizing
+    each pool from its device bytes.
+    """
+    share = tpu_envs.SGLANG_TPU_UNIFIED_HICACHE_SWA_SHARE.get()
+    if share is not None:
+        return share
+    ratio = get_schedule().swa_full_tokens_ratio
+    return num_swa_groups * ratio / (1 + num_swa_groups * ratio)
+
+
 @dataclass
 class _UnifiedHostSide:
     pages_per_logical: int
@@ -986,7 +1002,7 @@ class TpuDMAUnifiedHostKVPool(TpuDMAHostKVPool):
         self.end_layer = self.layer_num
 
         swa_share = (
-            tpu_envs.SGLANG_TPU_UNIFIED_HICACHE_SWA_SHARE.get() if is_swa else 0.0
+            unified_hicache_swa_share(self._pages_per_logical) if is_swa else 0.0
         )
         state.register_side(
             pool_label,
