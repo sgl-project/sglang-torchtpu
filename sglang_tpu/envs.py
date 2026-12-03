@@ -1520,6 +1520,10 @@ class TpuEnvs:
     # Opt-in HBM saver for decode collective bridges: release replaced BF16 dense weights after
     # MusePrefillKernels captures prefill weights (falls back to FP8 buffers on short EXTEND).
     SGLANG_TPU_MUSE_DECODE_BRIDGE_FREE_BF16 = EnvBool(False)
+    # Release idle BF16 dense attention/MoE weights on 1P disagg-prefill workers once
+    # MusePrefillKernels captures FP8 copies (reclaims ~4.24 GiB on TP=8; small-batch
+    # fallback reads the captured FP8 layer buffers directly).
+    SGLANG_TPU_MUSE_PREFILL_FREE_BF16 = EnvBool(True)
     # Wave-8 prefill gmm_v2_gather_scatter inner_kernel scoped W4A8 VMEM slice & zero-spill sub-tile:
     # 0 = off; 1 = slice [rk0:rk1, start_n:end_n] directly from VMEM + explicit fp8 cast (avoids
     # monolithic 8 MiB uint32 SSA load); 2 = 1 + m_sub=128 sub-tiling at tile_m>=256;
