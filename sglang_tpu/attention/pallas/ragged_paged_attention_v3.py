@@ -7025,7 +7025,7 @@ def _prefix_score_kernel(
                         wait,
                     )
 
-                if qstride in (4, 8, 16):
+                if qstride in (4, 8, 16, 32):
                     stage_q_rows = 128 * qstride
                     n_stages = cdiv(valid_bq_rows, stage_q_rows)
                     stages_per_qgrp = max(1, q_grp_sz // stage_q_rows)
@@ -13856,27 +13856,34 @@ def ragged_paged_attention(
         num_h_per_bkv = 2 * (bkv_sz // 256)
         eff_qs_topk = _prefill_topk_qstride
         if (
-            _prefill_topk_qstride in (1, 2, 4, 8, 16)
+            eff_qs_topk == 32
+            and sq_kv_heads >= 2
+            and num_h_per_bkv >= 256
+            and int(_prefill_topk_kpool) <= 1
+        ):
+            eff_qs_topk = 16
+        if (
+            eff_qs_topk in (1, 2, 4, 8, 16, 32)
             and eff_bq_topk >= 256
             and eff_bq_topk % 256 == 0
-            and (eff_bq_topk // _prefill_topk_qstride) < 128
+            and (eff_bq_topk // eff_qs_topk) < 128
         ):
-            for _qc in (16, 8, 4, 2, 1):
+            for _qc in (32, 16, 8, 4, 2, 1):
                 if (
-                    _qc <= _prefill_topk_qstride
+                    _qc <= eff_qs_topk
                     and eff_bq_topk % (_qc * 128) == 0
                 ):
                     eff_qs_topk = _qc
                     break
         w_q_cap = (
             128
-            if eff_qs_topk == 16
+            if eff_qs_topk in (16, 32)
             else (256 if eff_qs_topk in (4, 8) else 512)
         )
         w_q_topk = (
             min(w_q_cap, eff_bq_topk // eff_qs_topk)
             if (
-                eff_qs_topk in (1, 2, 4, 8, 16)
+                eff_qs_topk in (1, 2, 4, 8, 16, 32)
                 and eff_bq_topk >= 256
                 and eff_bq_topk % 256 == 0
             )
@@ -13915,7 +13922,7 @@ def ragged_paged_attention(
             and _prefill_topk_slices > 0
             and _prefill_topk_slices < num_h_per_bkv
             and _prefill_topk_slices % 4 == 0
-            and eff_qs_topk in (1, 2, 4, 8, 16)
+            and eff_qs_topk in (1, 2, 4, 8, 16, 32)
             and w_q_topk in (128, 256, 512)
             and probe is None
             and smem_ints_topk <= 131072
@@ -13968,11 +13975,11 @@ def ragged_paged_attention(
             sc_out_dtype_k1 = jnp.int32 if topk_in_kernel_eff else jnp.float32
             k1_q_stage_rows = (
                 128 * eff_qs_topk
-                if eff_qs_topk in (4, 8, 16)
+                if eff_qs_topk in (4, 8, 16, 32)
                 else 256
             )
             q_k1_bf16_n = (
-                1 if eff_qs_topk in (4, 8, 16) else k1_n_qgrps_per_bq
+                1 if eff_qs_topk in (4, 8, 16, 32) else k1_n_qgrps_per_bq
             )
             k1_scratches = [
                 (
