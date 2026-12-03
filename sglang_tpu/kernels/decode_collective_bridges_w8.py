@@ -8450,25 +8450,28 @@ def _select_b2_qkv_d2d2_overlap(
 ):
     """Select half-K ``W_qkv`` overlap under ``op_d2d2`` -> ``(vmem_cols, bm, tn)``.
 
-    On ``TP=8 B in {128, 256}`` (``world_size == 8`` and ``r_pair in (32, 64)``), overlaps the
-    first half-K (``side_k0 : side_k0 + H/2``) of ``W_qkv`` (`1024` cols) on the MXU underneath
-    ``op_d2d2`` (``next_in_vmem[:, side_k0:+H/2]`` is read-only while ``op_d2d2`` receives
-    mate's disjoint ``other_k0`` half), staging ``f32`` partial accumulators into causally dead
-    ``post_pair_full.bitcast(f32)`` (``(r_pair // 2, H) f32`` = exact ``(rows, 1024)`` capacity
-    with ``bm = 64`` at ``r_pair == 32`` / ``bm = 128`` at ``r_pair == 64``, ``n_sub = 4``
-    slices per strip, ``0`` extra VMEM). ``B <= 64`` and ``TP=16`` stay on the untouched
-    ``_dot_fp8_scaled_to_ref`` path. Callers must pass a non-aliased root ``post_pair_full`` ref
-    (the ``is`` guards below do not inspect ``.at[]`` views).
+    On ``TP=8 B in {128, 256}`` (``world_size == 8`` and ``r_pair in (32, 64)``) and
+    ``TP=16 B=256`` (``world_size == 16`` and ``r_pair == 32``), overlaps the first half-K
+    (``side_k0 : side_k0 + H/2``) of ``W_qkv`` (`1024` cols on ``TP=8``, `512` of `640` cols on
+    ``TP=16``) on the MXU underneath ``op_d2d2`` (``next_in_vmem[:, side_k0:+H/2]`` is read-only
+    while ``op_d2d2`` receives mate's disjoint ``other_k0`` half), staging ``f32`` partial
+    accumulators into causally dead ``post_pair_full.bitcast(f32)`` (``(r_pair // 2, H) f32`` =
+    exact ``(rows, 1024)`` on ``TP=8`` / ``(256, 512)`` on ``TP=16`` capacity with ``bm = 64`` at
+    ``r_pair == 32`` / ``bm = 128`` at ``r_pair == 64``, ``n_sub = 4`` slices per strip, ``0``
+    extra VMEM). ``B <= 64`` and ``TP=16 B=128`` stay on ``_dot_fp8_scaled_to_ref``. Callers
+    must pass a non-aliased root ``post_pair_full`` ref (the ``is`` guards below do not inspect
+    ``.at[]`` views).
     """
     import jax.numpy as jnp
 
     if (
         interpret_mode
-        or world_size != 8
-        or r_pair not in (32, 64)
+        or world_size not in (8, 16)
+        or (world_size == 8 and r_pair not in (32, 64))
+        or (world_size == 16 and r_pair != 32)
         or hidden % 256 != 0
         or qkv_cols < 256
-        or qkv_cols % 256 != 0
+        or qkv_cols % 128 != 0
         or next_in_vmem.shape != (rows, hidden)
         or w_qkv_buf.shape != (hidden, qkv_cols)
     ):
@@ -8726,9 +8729,9 @@ def _run_chip_b2_vmem_core(
     )
 
     if vmem_ov_cols > 0:
-        def _qkv_scale(c_sl):
+        def _qkv_scale(c_sl, cw: int = tn_qkv_b2):
             sc = (
-                next_s_qkv_ref[c_sl].reshape(1, tn_qkv_b2)
+                next_s_qkv_ref[c_sl].reshape(1, cw)
                 if next_s_qkv_ref.ndim == 1
                 else next_s_qkv_ref[0:1, c_sl]
             )
@@ -8758,10 +8761,13 @@ def _run_chip_b2_vmem_core(
                 qkv_dst[rs, c_sl] = (acc * _qkv_scale(c_sl)).astype(qkv_dst.dtype)
             if vmem_ov_cols < qkv_cols:
                 x_full = next_in_vmem[rs, :]
-                for cn in range(vmem_ov_cols, qkv_cols, tn_qkv_b2):
-                    c_sl = pl.ds(cn, tn_qkv_b2)
+                cn = vmem_ov_cols
+                while cn < qkv_cols:
+                    cw = min(tn_qkv_b2, qkv_cols - cn)
+                    c_sl = pl.ds(cn, cw)
                     acc = jnp.dot(x_full, w_qkv_buf[:, c_sl], preferred_element_type=jnp.float32)
-                    qkv_dst[rs, c_sl] = (acc * _qkv_scale(c_sl)).astype(qkv_dst.dtype)
+                    qkv_dst[rs, c_sl] = (acc * _qkv_scale(c_sl, cw)).astype(qkv_dst.dtype)
+                    cn += cw
     else:
         _dot_fp8_scaled_to_ref(
             next_in_vmem, w_qkv_buf, next_s_qkv_ref, 0, qkv_dst, 0,
