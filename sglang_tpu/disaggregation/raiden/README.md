@@ -316,9 +316,11 @@ mirrors (`RAIDEN_SHM_KEY`) are unsupported. Both modes limit concurrent
 transfers before calling the coordinator. With bounded leases, a transfer is
 charged its own pages on each storage, so short requests share a max-length
 slot, and each sliding-window slot is priced with an eighth of a
-full-attention slot, as dynamic staging does. Producers announce their arena
-in their READY metadata, and the decode admits no more pages than the
-smallest one holds. Full mirrors charge a whole slot per transfer, and so does
+full-attention slot, as dynamic staging does. A last-page pool stages one
+page per slot, so at most that many transfers carrying a request's last page
+run at once. Producers announce their arena in their READY metadata, and the
+decode admits no more pages (and last-page transfers) than the smallest one
+holds. Full mirrors charge a whole slot per transfer, and so does
 a decode once any producer announces no arena.
 A failed or aborted request retains its pages until native transfer completion
 or atomic cancellation of an unclaimed source registration. A transfer the

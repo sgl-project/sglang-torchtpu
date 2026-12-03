@@ -455,6 +455,51 @@ def test_a_long_request_moves_as_capped_transfers():
     assert not any(t.manager._failed for t in (*w.stages, *w.decodes))
 
 
+def test_last_page_pool_slots_bound_concurrent_closing_transfers():
+    """A last-page pool stages one page per slot, so two short closing
+    transfers that fit the page arena together still run one at a time when
+    the smallest arena (here a stage's) has one last-page slot."""
+    w = make_world(False, False)
+    rooms = [ROOM, ROOM + 1]
+    for t in w.stages:
+        t.admission = StagingAdmission(4 * PAGES, 4, last_page_capacity=1)
+    started = []
+
+    def deferred(**kwargs):
+        if not kwargs["req_id"].startswith("state:"):  # the twin's
+            started.append(kwargs["req_id"])
+        return True  # accepted; landing is reported later
+
+    for t in w.decodes:
+        t.admission = StagingAdmission(4 * PAGES, 4, last_page_capacity=4)
+        t.client_type = lambda address: SimpleNamespace(coordinate_transfer=deferred)
+        for room in rooms:
+            t.register_decode(room, [30, 21], [3], None, w.infos)
+    w.pump()
+    for t in w.stages:
+        for room in rooms:
+            with t.manager._state_lock:
+                t.manager._prefill.send_blocks[room] = [5, 6]
+                t.manager._prefill.send_state_rows[room] = [2]
+            assert t.finalize_send(room, None)
+    w.pump()
+    d = w.decodes[0]
+    assert d.admission.last_page_capacity == 1
+    assert d.maybe_start_pull(ROOM)
+    assert not d.maybe_start_pull(ROOM + 1)
+    assert started == [str(ROOM)]
+    assert (d.admission.pages(), d.admission.last_pages()) == (2, 1)
+    d.admission.release(ROOM)  # the first transfer landed
+    assert d.maybe_start_pull(ROOM + 1)
+    assert started == [str(ROOM), str(ROOM + 1)]
+
+
+def test_a_transfer_without_a_last_page_pool_takes_no_last_page_slot():
+    assert pl._last_pages(None) == 0
+    assert pl._last_pages({"transfer_pool_tags": ["fa.l0", "mla.nope.l3"]}) == 0
+    assert pl._last_pages({"transfer_pool_tags": ["fa.l0", "dsa.raw.l3"]}) == 1
+
+
 @pytest.mark.parametrize("decode_asks_first", [True, False])
 def test_a_decode_prefix_stays_and_the_rest_moves(decode_asks_first):
     """A decode that holds the request's first two pages (its radix cache)

@@ -497,6 +497,14 @@ def _storage_pages(destination: dict | None) -> int:
     return max(destination["dst_block_counts"], default=0)
 
 
+def _last_pages(destination: dict | None) -> int:
+    """Last-page pool pages a transfer leases: one, when it moves the request's
+    last page of any last-page pool, whose storages stage one page per slot."""
+    if destination is None:
+        return 0
+    return int(any(is_last_page_pool(tag) for tag in destination["transfer_pool_tags"]))
+
+
 class StagingPlan(msgspec.Struct, frozen=True):
     slots: int
     mode: str
@@ -590,12 +598,17 @@ class RaidenPoolTransfer:
         staging = self._plan_staging(reserved_bytes=reserved)
         # Bounded leases seat a transfer in its own pages; full mirrors in a slot.
         self.page_admission = staging.mode == "leases"
-        # A twin's blocks are admitted with its full-attention transfer.
+        # A twin's blocks are admitted with its full-attention transfer. A
+        # last-page pool stages one page per slot (_plan_staging), so at most
+        # that many transfers carrying a last page run at once.
+        last_page = any(is_last_page_pool(pool["tag"]) for pool in self.pools)
         self.admission = StagingAdmission(
             staging.slots * self.max_blocks,
             side_slots * side_blocks if family is not None else None,
+            last_page_capacity=staging.slots if last_page else None,
         )
-        # (pages, window pages) arenas producers announced, for one log each.
+        # (pages, window pages, last pages) arenas producers announced, for one
+        # log each.
         self.producer_arenas: set[tuple] = set()
         self.engine = self._start_engine(
             tensors=self.tensors,
@@ -1218,6 +1231,7 @@ class RaidenPoolTransfer:
         return dict(
             staging_pages=self.admission.capacity,
             side_staging_pages=self.admission.swa_capacity,
+            last_page_slots=self.admission.last_page_capacity,
         )
 
     def _fit_producer_staging(self, meta: dict) -> None:
@@ -1230,6 +1244,7 @@ class RaidenPoolTransfer:
         admission = self.admission
         pages = meta.get("staging_pages")
         side = meta.get("side_staging_pages")
+        last = meta.get("last_page_slots")
         if pages is None:
             self.page_admission = False
         else:
@@ -1238,15 +1253,20 @@ class RaidenPoolTransfer:
             admission.capacity = min(admission.capacity, int(pages))
             if side is not None and admission.swa_capacity is not None:
                 admission.swa_capacity = min(admission.swa_capacity, int(side))
-        if (pages, side) not in self.producer_arenas:
-            self.producer_arenas.add((pages, side))
+        if last is not None and admission.last_page_capacity is not None:
+            admission.last_page_capacity = min(admission.last_page_capacity, int(last))
+        if (pages, side, last) not in self.producer_arenas:
+            self.producer_arenas.add((pages, side, last))
             logger.info(
-                "Raiden pipeline staging: producer arena %s pages (window %s); "
-                "admitting %d pages (window %s), page admission %s",
+                "Raiden pipeline staging: producer arena %s pages (window %s, "
+                "last pages %s); admitting %d pages (window %s, last pages %s), "
+                "page admission %s",
                 pages,
                 side,
+                last,
                 admission.capacity,
                 admission.swa_capacity,
+                admission.last_page_capacity,
                 self.page_admission,
             )
 
@@ -1841,6 +1861,7 @@ class RaidenPoolTransfer:
                 request,
                 pages=_storage_pages(args),
                 twin_pages=_storage_pages(twin),
+                last_pages=_last_pages(args),
             ):
                 return False
             mgr.update_status(room, KVPoll.Transferring)
@@ -1926,15 +1947,23 @@ class RaidenPoolTransfer:
         )
 
     def _admit(
-        self, room, request, key: tuple = (), *, pages: int, twin_pages: int = 0
+        self,
+        room,
+        request,
+        key: tuple = (),
+        *,
+        pages: int,
+        twin_pages: int = 0,
+        last_pages: int = 0,
     ) -> bool:
         """Reserve host staging for one native transfer of the room: ``pages``
         per full-attention storage and, for a twin, ``twin_pages`` per storage
         of the second engine. Bounded leases seat a transfer in exactly its
         pages; full mirrors seat it in a whole slot. A second engine always
-        stages through bounded leases, so a twin is charged its pages. A room
-        moving early parts or several stage groups holds one reservation per
-        transfer."""
+        stages through bounded leases, so a twin is charged its pages.
+        ``last_pages`` (0 or 1) counts against the last-page pools' slots. A
+        room moving early parts or several stage groups holds one reservation
+        per transfer."""
         key = (room, *key) if key else room
         if key in request.admitted_keys:
             return True
@@ -1946,7 +1975,9 @@ class RaidenPoolTransfer:
         )
         if admission.swa_capacity is not None:
             twin_pages = min(twin_pages, admission.swa_capacity)
-        if not admission.admit(key, full_pages, twin_pages):
+        if admission.last_page_capacity is None:
+            last_pages = 0
+        if not admission.admit(key, full_pages, twin_pages, last_pages=last_pages):
             return False
         request.admitted_keys.add(key)
         return True
@@ -2076,6 +2107,7 @@ class RaidenPoolTransfer:
                 ("g", group),
                 pages=_storage_pages(args),
                 twin_pages=_storage_pages(twin),
+                last_pages=_last_pages(args),
             ):
                 return False
             metas = sorted(metas, key=lambda m: int(m["rank"]))
