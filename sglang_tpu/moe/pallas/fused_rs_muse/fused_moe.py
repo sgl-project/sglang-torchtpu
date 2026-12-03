@@ -518,7 +518,7 @@ def moe_gmm_local_rs_nodedup(
                             [(r, r ^ _rx) for r in range(ep_size)],
                         )
                         _sr = _cm_all[my_id, 3 * _ci + 2]
-                        _cat1.append(_pgs1[_sr : _sr + 1])
+                        _cat1.append(jax.lax.dynamic_slice_in_dim(_pgs1, _sr, 1, axis=0))
                     w1_global_scale = jnp.concatenate(_cat1, axis=0)
                 if w2_global_scale is not None:
                     _cat2 = [w2_global_scale]
@@ -529,7 +529,7 @@ def moe_gmm_local_rs_nodedup(
                             [(r, r ^ _rx) for r in range(ep_size)],
                         )
                         _sr = _cm_all[my_id, 3 * _ci + 2]
-                        _cat2.append(_pgs2[_sr : _sr + 1])
+                        _cat2.append(jax.lax.dynamic_slice_in_dim(_pgs2, _sr, 1, axis=0))
                     w2_global_scale = jnp.concatenate(_cat2, axis=0)
             else:
                 my_cm_plan = _cm_all[my_id, :2]
@@ -537,13 +537,23 @@ def moe_gmm_local_rs_nodedup(
                 if w1_global_scale is not None:
                     _pgs1 = jax.lax.ppermute(w1_global_scale, ep_axis_name, _perm_pairs)
                     w1_global_scale = jnp.concatenate(
-                        [w1_global_scale, _pgs1[_recv_src_slot : _recv_src_slot + 1]],
+                        [
+                            w1_global_scale,
+                            jax.lax.dynamic_slice_in_dim(
+                                _pgs1, _recv_src_slot, 1, axis=0
+                            ),
+                        ],
                         axis=0,
                     )
                 if w2_global_scale is not None:
                     _pgs2 = jax.lax.ppermute(w2_global_scale, ep_axis_name, _perm_pairs)
                     w2_global_scale = jnp.concatenate(
-                        [w2_global_scale, _pgs2[_recv_src_slot : _recv_src_slot + 1]],
+                        [
+                            w2_global_scale,
+                            jax.lax.dynamic_slice_in_dim(
+                                _pgs2, _recv_src_slot, 1, axis=0
+                            ),
+                        ],
                         axis=0,
                     )
             num_local_experts = num_local_experts + _n_cm_slots

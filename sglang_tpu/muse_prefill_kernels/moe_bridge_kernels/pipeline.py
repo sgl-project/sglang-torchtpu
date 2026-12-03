@@ -1980,7 +1980,11 @@ def fused_moe_full_bridge_and_ffn(
         )
         eff_cm_slots_pipe = (
             3
-            if (_req_cm_slots_pipe >= 3 and ep_size == 8)
+            if (
+                _req_cm_slots_pipe >= 3
+                and ep_size >= 8
+                and (ep_size & (ep_size - 1)) == 0
+            )
             else (
                 2
                 if _req_cm_slots_pipe >= 2
