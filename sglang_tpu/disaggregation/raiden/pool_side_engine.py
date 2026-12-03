@@ -436,6 +436,8 @@ def plan_slots(
     tensors: list[Any],
     full_tensors: list[Any],
     full_max_blocks: int,
+    *,
+    whole_pairs: bool = False,
 ) -> tuple[int, int, int]:
     """(slots, max_blocks, host bytes) of a worker's second engine. Both
     engines lease staging pages per transfer and admission charges each
@@ -444,10 +446,19 @@ def plan_slots(
     share of a full-attention slot, and the full-attention engine plans with
     the rest of the rank's budget. Beyond its own first slot, the second
     engine never takes the budget one full-attention slot needs, since that
-    engine always gets one."""
+    engine always gets one.
+
+    With ``whole_pairs`` (the full-attention engine has last-page pools, which
+    stage one page per slot), every transfer carrying a twin also takes a
+    whole full-attention slot, so a second-engine slot is paired with one."""
     max_blocks = family.max_blocks(manager)
     slot_bytes = slot_host_bytes(tensors, max_blocks)
     full_slot_bytes = slot_host_bytes(full_tensors, full_max_blocks)
+    if whole_pairs:
+        slots = manager._num_slots(
+            tensors, max_blocks, paired_slot_bytes=full_slot_bytes
+        )
+        return slots, max_blocks, slots * slot_bytes
     slots = manager._num_slots(
         tensors,
         max_blocks,

@@ -318,7 +318,8 @@ charged its own pages on each storage, so short requests share a max-length
 slot, and each sliding-window slot is priced with an eighth of a
 full-attention slot, as dynamic staging does. A last-page pool stages one
 page per slot, so at most that many transfers carrying a request's last page
-run at once. Producers announce their arena in their READY metadata, and the
+run at once, and a second-engine slot is then priced with a whole
+full-attention slot. Producers announce their arena in their READY metadata, and the
 decode admits no more pages (and last-page transfers) than the smallest one
 holds. Full mirrors charge a whole slot per transfer, and so does
 a decode once any producer announces no arena.

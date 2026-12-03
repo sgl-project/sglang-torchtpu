@@ -590,18 +590,23 @@ class RaidenPoolTransfer:
         ]
         self.max_blocks = manager._max_request_blocks()
         side_slots = side_blocks = reserved = 0
+        # A last-page pool stages one page per slot (_plan_staging), so at most
+        # that many transfers carrying a last page run at once.
+        last_page = any(is_last_page_pool(pool["tag"]) for pool in self.pools)
         if family is not None:
             # The second engine stages its family's blocks; this one, full pages.
             side_slots, side_blocks, reserved = pool_side_engine.plan_slots(
-                manager, family, family.tensors(groups), self.tensors, self.max_blocks
+                manager,
+                family,
+                family.tensors(groups),
+                self.tensors,
+                self.max_blocks,
+                whole_pairs=last_page,
             )
         staging = self._plan_staging(reserved_bytes=reserved)
         # Bounded leases seat a transfer in its own pages; full mirrors in a slot.
         self.page_admission = staging.mode == "leases"
-        # A twin's blocks are admitted with its full-attention transfer. A
-        # last-page pool stages one page per slot (_plan_staging), so at most
-        # that many transfers carrying a last page run at once.
-        last_page = any(is_last_page_pool(pool["tag"]) for pool in self.pools)
+        # A twin's blocks are admitted with its full-attention transfer.
         self.admission = StagingAdmission(
             staging.slots * self.max_blocks,
             side_slots * side_blocks if family is not None else None,
