@@ -278,6 +278,16 @@ class UnifiedRadixCache(BasePrefixCache):
                 "--enable-session-radix-cache"
             )
         if (
+            self.evicts_by_joint_lru
+            and envs.SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST.get()
+        ):
+            # Joint eviction ranks windows by access time, not by their place in
+            # the SWA LRU list, so demoting a stale window would not evict it first.
+            raise ValueError(
+                "--radix-eviction-policy joint_lru does not support "
+                "SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST"
+            )
+        if (
             params.eviction_policy.lower() == "state_cost"
             and TREE_STATE in families
             and params.enable_session_radix_cache

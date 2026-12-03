@@ -856,8 +856,9 @@ class Envs:
     # - Session-aware caching.
     # - C128 or other unsupported components.
     # - Custom component overrides.
-    # - SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST,
-    #   SGLANG_OPT_SWA_DEMOTE_FINAL_WINDOWS or SGLANG_OPT_SWA_CAP on an SWA cache.
+    # - SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST, SGLANG_OPT_SWA_DEMOTE_FINAL_WINDOWS
+    #   or SGLANG_OPT_SWA_CAP on an SWA cache, unless the selected backend declares
+    #   the switch (tree_core_registry.TreeCoreFeature).
     # - Non-Linux platforms.
     # - Unsupported PyTorch versions.
     # - Devices other than CPU or CUDA.
