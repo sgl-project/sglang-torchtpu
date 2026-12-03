@@ -194,6 +194,9 @@ class TestNpuSegmentCapture(CustomTestCase):
             mock.patch.object(
                 bcg, "_device_graph_cls", return_value=_make_fake_graph_cls(made)
             ),
+            mock.patch.object(
+                torch.accelerator, "current_stream", return_value=mock.Mock()
+            ),
         ):
             with bcg.BreakableCUDAGraphCapture(cuda_graph=graph, pool=(0, 0)):
                 order.append("seg1")
