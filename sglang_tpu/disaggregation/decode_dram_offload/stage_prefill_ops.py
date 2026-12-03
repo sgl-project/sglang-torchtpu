@@ -5,9 +5,8 @@ Kept thin: every decision is in stage_prefill_workers.py, which runs without
 torch. A method named there as "from the tree alone" must read nothing that
 differs between stages at the same micro-batch slot.
 
-Simpler than the tensor-parallel workers in two places, each a follow-up:
-a recall reads the whole offered prefix even when the stage holds part of it;
-a pair with the switch on for one role only is not failed by name.
+Simpler than the tensor-parallel workers in one place, a follow-up: a pair
+with the switch on for one role only is not failed by name.
 """
 
 from __future__ import annotations
@@ -21,6 +20,7 @@ from array import array
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import msgspec
+import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -30,6 +30,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_victim_pusher im
     victim_transfer_id,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
+    host_backed_prefix,
     host_page_ids,
     host_pages,
     insert_host_prefix,
@@ -442,8 +443,14 @@ class StagePushOps:
 
 class _Pull(msgspec.Struct):
     req: Any
+    # The decode's ids of offered pages [first_page, end): the pages read.
     blocks: List[int]
     swa_blocks: List[int]
+    first_page: int = 0
+    # Host KV indices of this stage's own prefix [0, first_page) the read
+    # pages join; ``locks`` host-lock that path until the pull ends.
+    have_indices: Any = None
+    locks: List[Any] = msgspec.field(default_factory=list)
     indices: Any = None
     swa_indices: Any = None
     asked_at: float = 0.0
@@ -477,7 +484,14 @@ class StageRecallOps:
         self._pins: Dict[int, Tuple[Any, Any, Any]] = {}
         self.recalled: set = set()
         self.stats = dict.fromkeys(
-            ("adopted_backup_tokens", "no_memory", "refused", "ready_timeout"), 0
+            (
+                "adopted_backup_tokens",
+                "no_memory",
+                "refused",
+                "ready_timeout",
+                "held_lost",
+            ),
+            0,
         )
 
     def max_inflight_pages(self) -> int:
@@ -520,17 +534,56 @@ class StageRecallOps:
         match = self._ctx.cache.match_prefix(MatchPrefixParams(key=key))
         return len(match.device_indices) + match.host_hit_length < tokens
 
-    def start(self, room: int, pages: int) -> bool:
+    def held(self, room: int, pages: int, lacks: bool) -> int:
+        """Pages of the offered prefix this stage holds as a contiguous host
+        copy from the start, which a pull can leave where they are. For a
+        stage that lacks the prefix although its full KV is whole in host RAM,
+        only the window is missing: zero, the full pages are read again with
+        it and the insert frees the duplicates. After ``lacks``, whose match
+        split the nodes."""
+        req = self._req(room)
+        if req is None:
+            return 0
+        page = self._ctx.page_size
+        tokens = pages * page
+        key = prefix_radix_key(req=req, num_tokens=tokens)
+        _, have, _ = host_backed_prefix(self._ctx.cache, key, tokens, page)
+        if have >= tokens:
+            return 0 if lacks else pages
+        return have // page
+
+    def start(self, room: int, pages: int, first_page: int = 0) -> bool:
         ctx = self._ctx
         req = self._req(room)
         offered = self._offered.pop(room, None)
         if req is None or offered is None or len(offered[0]) != pages:
             return False
-        pull = _Pull(req=req, blocks=offered[0], swa_blocks=offered[1])
-        self._pulls[room] = pull
+        if not 0 <= first_page < pages:
+            return False
         page = ctx.page_size
+        have_indices, locks = torch.empty(0, dtype=torch.int64), []
+        if first_page:
+            # The tree as it is now: the prefix this stage voted may have been
+            # evicted since, and then no stage pulls.
+            key = prefix_radix_key(req=req, num_tokens=pages * page)
+            node, have, parts = host_backed_prefix(ctx.cache, key, pages * page, page)
+            if have < first_page * page:
+                self.stats["held_lost"] += 1
+                return False
+            have_indices = torch.cat(parts)[: first_page * page]
+            # Before any eviction below makes room: the kept prefix stays.
+            locks = lock_host_path(ctx.cache, node)
+        pull = _Pull(
+            req=req,
+            blocks=offered[0][first_page:],
+            swa_blocks=offered[1],
+            first_page=first_page,
+            have_indices=have_indices,
+            locks=locks,
+        )
+        self._pulls[room] = pull
         for pool, tokens, component in (
-            (ctx.host_pool, pages * page, ComponentType.FULL),
+            (ctx.host_pool, (pages - first_page) * page, ComponentType.FULL),
             (ctx.swa_host_pool, len(pull.swa_blocks) * page, ComponentType.SWA),
         ):
             if not tokens:
@@ -547,7 +600,9 @@ class StageRecallOps:
             else:
                 pull.swa_indices = indices
         pull.asked_at = time.monotonic()
-        return ctx.channel.ask_stage_prefix_pull(room, 0, pages, stage=self._stage)
+        return ctx.channel.ask_stage_prefix_pull(
+            room, first_page, pages - first_page, stage=self._stage
+        )
 
     def outcome(self, room: int) -> Optional[bool]:
         pull = self._pulls[room]
@@ -625,6 +680,8 @@ class StageRecallOps:
         return True
 
     def _free(self, pull: _Pull) -> None:
+        unlock_host_path(self._ctx.cache, pull.locks)
+        pull.locks = []
         if pull.indices is not None:
             self._ctx.host_pool.free(pull.indices)
         if pull.swa_indices is not None:
@@ -639,7 +696,11 @@ class StageRecallOps:
             self._free(pull)
             return
         if self._byte_check is not None:
-            tokens = list(pull.req.origin_input_ids[: len(pull.blocks) * ctx.page_size])
+            tokens = list(
+                pull.req.origin_input_ids[
+                    : (pull.first_page + len(pull.blocks)) * ctx.page_size
+                ]
+            )
             scope = (pull.req.extra_key, pull.req.cache_salt)
             self._byte_check.verify(
                 scope,
@@ -674,12 +735,18 @@ class StageRecallOps:
                 )
         node, _ = insert_host_prefix(
             ctx.cache,
-            prefix_radix_key(req=pull.req, num_tokens=len(pull.blocks) * ctx.page_size),
-            pull.indices,
+            prefix_radix_key(
+                req=pull.req,
+                num_tokens=(pull.first_page + len(pull.blocks)) * ctx.page_size,
+            ),
+            torch.cat([pull.have_indices, pull.indices]),
             ctx.page_size,
             swa_indices=pull.swa_indices,
+            reused_tokens=len(pull.have_indices),
             stats=self.stats,
         )
+        unlock_host_path(ctx.cache, pull.locks)
+        pull.locks = []
         if node is not None:
             receipt = ctx.cache.inc_host_lock_ref(node).to_dec_params()
             self._pins[room] = (pull.req, node, receipt)
