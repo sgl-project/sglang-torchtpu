@@ -161,8 +161,8 @@ def resolve_forward_inputs(
         if batch.mix_running_indices is not None:
             # Keep mix_running_indices (= the mixed-in running batch's req_pool_indices, freed
             # after merge_batch) alive on the forward stream until this gather completes.
-            # CPU has no cross-stream reuse hazard (and record_stream rejects CPU tensors).
-            if batch.mix_running_indices.device.type != "cpu":
+            # CPU has no cross-stream reuse hazard (and record_stream rejects CPU/TPU tensors).
+            if not _is_tpu and batch.mix_running_indices.device.type != "cpu":
                 batch.mix_running_indices.record_stream(
                     torch.get_device_module(batch.device).current_stream()
                 )
