@@ -9093,5 +9093,243 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             gc.collect()
 
 
+    def test_w49_m1_pow2_ring_carry_and_m2_pack2_parity_and_aot(self):
+        """Verify dec-rpa-w49 M1 (pow2 bitshifts + non-pow2 slot carry) & M2 (@pl.loop pack2 + hoist)."""
+        import gc
+        import jax.experimental.pallas.tpu as pltpu
+        from jax.experimental import topologies
+        from jax.sharding import Mesh, PartitionSpec as P
+        from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
+            _is_pow2,
+            _pow2_cdiv,
+            _pow2_div,
+            _pow2_mod,
+            run_decode_fast_rpa,
+        )
+
+        # 1. Pow2 math helper boundary & non-pow2 fallback checks.
+        for p2 in (1, 2, 128, 256, 512, 1024):
+            self.assertTrue(_is_pow2(p2))
+        for np2 in (0, 3, 5, 6, 384):
+            self.assertFalse(_is_pow2(np2))
+        for v in (0, 1, 127, 128, 129, 511, 512, 513, 2048, 2049, 8192):
+            x = jnp.int32(v)
+            for ps_i in (128, 256, 512, 3):
+                self.assertEqual(int(_pow2_div(x, ps_i)), v // ps_i, (v, ps_i))
+                self.assertEqual(
+                    int(_pow2_cdiv(x, ps_i)), (v + ps_i - 1) // ps_i, (v, ps_i)
+                )
+                self.assertEqual(int(_pow2_mod(x, ps_i)), v % ps_i, (v, ps_i))
+        self.assertEqual(int(_pow2_div(jnp.int32(-3), 512)), 0)
+        self.assertEqual(int(_pow2_cdiv(jnp.int32(-3), 512)), 0)
+
+        # 2. Race-detected & NaN-poisoned Interpret parity for B=32 (exercises M2 @pl.loop + M1 s=3/s=4).
+        rng = np.random.default_rng(20264901)
+        ip = pltpu.InterpretParams(
+            dma_execution_mode="eager",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        for lbl, bs_i, n_act, pps_i, d2_i, bd4_i, sw_i, m_new, m_ref in (
+            (
+                "w49_bd4_swa_s3",
+                32,
+                27,
+                8,
+                False,
+                True,
+                2048,
+                "tp16,w8,noadapt,hoistkv,g4k,foldcol,pbf16,batch4,s3",
+                "tp16,w8,noadapt,g4k,foldcol,pbf16",
+            ),
+            (
+                "w49_bd4_ring4k_s3",
+                32,
+                25,
+                12,
+                False,
+                True,
+                None,
+                "tp16,w8,noadapt,hoistkv,g4k,foldcol,pbf16,batch4,s3",
+                "tp16,w8,noadapt,g4k,foldcol,pbf16",
+            ),
+            (
+                "w49_512b_swa_s3",
+                32,
+                29,
+                6,
+                False,
+                False,
+                2049,
+                "w8,noadapt,hoistkv,g4k,foldcol,pbf16,batch4,s3",
+                "w8,noadapt,g4k,foldcol,pbf16,s4",
+            ),
+            (
+                "w49_d2_swa_s4",
+                32,
+                26,
+                10,
+                True,
+                False,
+                2049,
+                "w8,noadapt,hoistkv,g4k,foldcol,pbf16,batch4,s4",
+                "w8,noadapt,g4k,foldcol,pbf16,s4",
+            ),
+        ):
+            with self.subTest(case=lbl):
+                phys_r = 128 if bd4_i else (256 if d2_i else 512)
+                cols = 512 if bd4_i else 1024
+                qh = 8 if bd4_i else 16
+                pg_mat = np.arange(bs_i * pps_i, dtype=np.int32).reshape(bs_i, pps_i)
+                kvc_u8 = np.full(
+                    (bs_i * pps_i + 8, phys_r, 1, 4, 128), 0x7F, dtype=np.uint8
+                )
+                for pg_id in range(bs_i * pps_i):
+                    kvc_u8[pg_id] = rng.integers(
+                        0x30, 0x3D, size=(phys_r, 1, 4, 128), dtype=np.uint8
+                    )
+                kvl_np = np.full((bs_i,), 1024, dtype=np.int32)
+                kvl_np[:n_act] = rng.integers(
+                    520, pps_i * 512 - 2, size=(n_act,), dtype=np.int32
+                )
+                kvl_np[0] = 300
+                kvc_j = jax.lax.bitcast_convert_type(
+                    jnp.asarray(kvc_u8, jnp.uint8), jnp.float8_e4m3fn
+                )
+                q_j = jnp.asarray(
+                    rng.standard_normal((1, bs_i, qh, 2, 128)) * 0.1, jnp.bfloat16
+                )
+                km_j = jax.lax.bitcast_convert_type(
+                    jnp.asarray(
+                        rng.integers(0x30, 0x3D, size=(bs_i, 1, 4, 128), dtype=np.uint8),
+                        jnp.uint8,
+                    ),
+                    jnp.float8_e4m3fn,
+                )
+                gt_j = jnp.asarray(
+                    rng.standard_normal((bs_i, cols)) * 0.1, jnp.bfloat16
+                )
+                kl_j = jnp.asarray(kvl_np, jnp.int32)
+                pi_j = jnp.asarray(pg_mat.reshape(-1), jnp.int32)
+                cq_j = jnp.arange(bs_i + 1, dtype=np.int32)
+                ckv_j = jnp.arange(bs_i + 1, dtype=np.int32) * (pps_i * 512)
+                dt_j = jnp.asarray([n_act, n_act, n_act], jnp.int32)
+                with patch(
+                    "sglang_tpu.attention.pallas.util.get_torch_tpu_device_kind",
+                    return_value="TPU v7",
+                ):
+                    o_new, kv_new = run_decode_fast_rpa(
+                        q_j, km_j, None, kvc_j, kl_j, pi_j, cq_j, ckv_j, dt_j,
+                        sm_scale=64.0 ** -0.5, sliding_window=sw_i,
+                        k_scale=1.0, v_scale=1.0, mode_str=m_new,
+                        decode_query_size=1, fused_out_pack=2, prepared_inputs=True,
+                        gate=gt_j, out_norm_eps=1e-5,
+                        kv_pack_dense2=d2_i, kv_pack_bd4=bd4_i, interpret=ip,
+                    )
+                    o_ref, kv_ref = run_decode_fast_rpa(
+                        q_j, km_j, None, kvc_j, kl_j, pi_j, cq_j, ckv_j, dt_j,
+                        sm_scale=64.0 ** -0.5, sliding_window=sw_i,
+                        k_scale=1.0, v_scale=1.0, mode_str=m_ref,
+                        decode_query_size=1, fused_out_pack=2, prepared_inputs=True,
+                        gate=gt_j, out_norm_eps=1e-5,
+                        kv_pack_dense2=d2_i, kv_pack_bd4=bd4_i, interpret=ip,
+                    )
+                o_np = np.asarray(o_new, np.float64)[:n_act].ravel()
+                o_ref_np = np.asarray(o_ref, np.float64)[:n_act].ravel()
+                self.assertTrue(np.all(np.isfinite(o_np)), lbl)
+                self.assertTrue(np.all(np.asarray(o_new)[n_act:] == 0), lbl)
+                cos = float(
+                    np.dot(o_np, o_ref_np)
+                    / (np.linalg.norm(o_np) * np.linalg.norm(o_ref_np) + 1e-12)
+                )
+                self.assertGreater(cos, 0.999999, f"{lbl} cos={cos}")
+                self.assertTrue(
+                    np.array_equal(
+                        np.asarray(kv_new).view(np.uint8),
+                        np.asarray(kv_ref).view(np.uint8),
+                    ),
+                    lbl,
+                )
+
+        # 3. TPU7x AOT compile & HLO scope checks for B=256 (s=3 ring4k & swabatch + M2 pack2).
+        try:
+            from jax._src import tpu_info  # noqa: F401
+        except ImportError:
+            self.skipTest("jax._src.tpu_info not available")
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        s = lambda sh, dt_: jax.ShapeDtypeStruct(sh, dt_)
+        for topo, lbl, bs_a, d2_a, bd4_a, sw_a, pps_a, m_a, want_sub in (
+            (
+                "tpu7x:2x2x2",
+                "w49_aot_bd4_ring4k_s3",
+                256,
+                False,
+                True,
+                None,
+                12,
+                "tp16,w8,noadapt,hoistkv,g4k,foldcol,pbf16,batch4,s3",
+                "RPAd_fast-s3-c8192-ring4k-mp16",
+            ),
+            (
+                "tpu7x:2x2x1",
+                "w49_aot_512b_swa_s3",
+                256,
+                False,
+                False,
+                2049,
+                5,
+                "w8,noadapt,hoistkv,g4k,foldcol,pbf16,batch4,s3",
+                "RPAd_fast-s3-c2048-swabatch-mp5",
+            ),
+        ):
+            phys_r = 128 if bd4_a else (256 if d2_a else 512)
+            cols = 512 if bd4_a else 1024
+            qh = 8 if bd4_a else 16
+            tpu_devs = topologies.get_topology_desc(topo, platform="tpu").devices
+            mesh = Mesh(np.array(tpu_devs[:1]), ("x",))
+            abs_in = [
+                s((1, bs_a, qh, 2, 128), jnp.bfloat16),
+                s((bs_a, 1, 4, 128), jnp.float8_e4m3fn),
+                s((bs_a, cols), jnp.bfloat16),
+                s((bs_a * pps_a + 16, phys_r, 1, 4, 128), jnp.float8_e4m3fn),
+                s((bs_a,), jnp.int32),
+                s((bs_a * pps_a,), jnp.int32),
+                s((bs_a + 1,), jnp.int32),
+                s((bs_a + 1,), jnp.int32),
+                s((3,), jnp.int32),
+            ]
+            with (
+                patch(
+                    "sglang_tpu.attention.pallas.util.get_torch_tpu_device_kind",
+                    return_value="TPU v7",
+                ),
+                tpu_info_for_cpu_export(),
+            ):
+                def _fn_w49(q_, km_, gt_, c_, kl_, pi_, cq_, ckv_, dt_, m_=m_a, sw_=sw_a, d2_=d2_a, b4_=bd4_a):
+                    return run_decode_fast_rpa(
+                        q_, km_, None, c_, kl_, pi_, cq_, ckv_, dt_,
+                        sm_scale=64.0 ** -0.5, sliding_window=sw_,
+                        k_scale=1.0, v_scale=1.0, mode_str=m_,
+                        decode_query_size=1, fused_out_pack=2, prepared_inputs=True,
+                        gate=gt_, out_norm_eps=1e-5,
+                        kv_pack_dense2=d2_, kv_pack_bd4=b4_,
+                    )
+
+                comp = jax.jit(
+                    jax.shard_map(
+                        _fn_w49,
+                        mesh=mesh,
+                        in_specs=(P(),) * len(abs_in),
+                        out_specs=(P(), P()),
+                        check_vma=False,
+                    )
+                ).lower(*abs_in).compile()
+            self.assertIn(want_sub, comp.as_text(), lbl)
+            del comp
+            jax.clear_caches()
+            gc.collect()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1463,6 +1463,55 @@ def _roll_lanes_fast(x: jax.Array, shift: int, *, interpret_mode: bool) -> jax.A
     return pltpu.roll(x, shift=shift, axis=1)
 
 
+def _is_pow2(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def _pow2_div(x, denom: int):
+    if _is_pow2(denom) and not isinstance(x, int):
+        return lax.shift_right_logical(jnp.maximum(x, 0), denom.bit_length() - 1)
+    return x // denom
+
+
+def _pow2_cdiv(x, denom: int):
+    if _is_pow2(denom) and not isinstance(x, int):
+        return _pow2_div(jnp.maximum(x, 0) + (denom - 1), denom)
+    return cdiv(x, denom)
+
+
+def _pow2_mod(x, denom: int):
+    if _is_pow2(denom) and not isinstance(x, int):
+        return x & jnp.int32(denom - 1)
+    return x % denom
+
+
+def _run_ring_slots(n_iters, num_slots: int, ahead: int, step_fn) -> None:
+    """Dispatches ring-slot iteration with bitmask on power-of-2 slots or branchless carry otherwise."""
+    if _is_pow2(num_slots):
+        mask = num_slots - 1
+
+        @pl.loop(0, n_iters)
+        def _pow2_loop(st_i):
+            step_fn(st_i, st_i & mask, (st_i + ahead) & mask)
+
+        return
+
+    def _carry_loop(st_i, sl_pair):
+        slot, fut_slot = sl_pair
+        step_fn(st_i, slot, fut_slot)
+        return (
+            jnp.where(slot == num_slots - 1, jnp.int32(0), slot + 1),
+            jnp.where(fut_slot == num_slots - 1, jnp.int32(0), fut_slot + 1),
+        )
+
+    lax.fori_loop(
+        0,
+        n_iters,
+        _carry_loop,
+        (jnp.int32(0), jnp.int32(ahead % num_slots)),
+    )
+
+
 def _rpad_seq_info(
     seq,
     *,
@@ -1484,18 +1533,24 @@ def _rpad_seq_info(
     cache_kv = jnp.maximum(kv_len - dq, 0)
     if sliding_window is not None:
         first_key = jnp.maximum(cache_kv - (sliding_window - 1), 0)
-        base = (first_key // page_size) * page_size
+        base_pg = _pow2_div(first_key, page_size)
+        base = (
+            first_key & jnp.int32(~(page_size - 1))
+            if _is_pow2(page_size)
+            else base_pg * page_size
+        )
     else:
         first_key = jnp.int32(0)
+        base_pg = jnp.int32(0)
         base = jnp.int32(0)
     rel_first = first_key - base
     rel_end = jnp.where(active, jnp.maximum(cache_kv - base, 0), 0)
-    n_pages = (rel_end + page_size - 1) // page_size
+    n_pages = _pow2_cdiv(rel_end, page_size)
     if probe == "dense_kv":
-        n_pages = (n_pages + 1) // 2
+        n_pages = _pow2_cdiv(n_pages, 2)
         rel_end = jnp.minimum(rel_end, n_pages * page_size)
         rel_first = jnp.minimum(rel_first, rel_end)
-    seq_pg_base = cdiv(cu_kv_lens_ref[seq], page_size) + (base // page_size)
+    seq_pg_base = _pow2_cdiv(cu_kv_lens_ref[seq], page_size) + base_pg
     return q_start, active, kv_len, rel_first, rel_end, n_pages, seq_pg_base
 
 
@@ -2180,7 +2235,7 @@ def _run_rpad_vmem_core(
 
         @pl.when(active)
         def _():
-            seq_base = cdiv(cu_kv_lens_ref[seq], page_size)
+            seq_base = _pow2_cdiv(cu_kv_lens_ref[seq], page_size)
             if kv_pack_bd4:
                 lane_lt_64 = lax.broadcasted_iota(jnp.int32, (1, 128), 1) < 64
                 u16_ev = [
@@ -2205,11 +2260,11 @@ def _run_rpad_vmem_core(
                 ]
                 if dq == 1:
                     pos = kv_len - 1
-                    pg_off = seq_base + (pos // page_size)
+                    pg_off = seq_base + _pow2_div(pos, page_size)
                     dst_pg = page_indices_ref[
                         jnp.minimum(pg_off, num_page_indices - 1)
                     ]
-                    phys_r = (pos % page_size) // 4
+                    phys_r = _pow2_div(_pow2_mod(pos, page_size), 4)
                     slot4 = pos & 3
                     w_cur = written_cnt_smem_ref[0]
 
@@ -2221,7 +2276,7 @@ def _run_rpad_vmem_core(
                     def _w_bd4_rmw():
                         loc_clamped = jnp.maximum(prev_loc_tok, 0)
                         slot_pg = slot_pg_off + jnp.clip(
-                            loc_clamped // page_size, 0, eff_pg_cap - 1
+                            _pow2_div(loc_clamped, page_size), 0, eff_pg_cap - 1
                         )
                         old_u32 = _read_bkv_row_u32(slot, slot_pg, phys_r)
                         keep_lo = jnp.where(
@@ -2251,9 +2306,9 @@ def _run_rpad_vmem_core(
                 s0 = cache_kv & 3
                 loc_clamped = jnp.maximum(prev_loc_tok, 0)
                 slot_pg = slot_pg_off + jnp.clip(
-                    loc_clamped // page_size, 0, eff_pg_cap - 1
+                    _pow2_div(loc_clamped, page_size), 0, eff_pg_cap - 1
                 )
-                phys_r0 = ((jnp.maximum(cache_kv - 1, 0)) % page_size) // 4
+                phys_r0 = _pow2_div(_pow2_mod(jnp.maximum(cache_kv - 1, 0), page_size), 4)
                 old_u32_0 = jnp.where(
                     s0 != 0,
                     _read_bkv_row_u32(slot, slot_pg, phys_r0),
@@ -2298,11 +2353,11 @@ def _run_rpad_vmem_core(
                                 acc_u32 | (u16_od[j] << jnp.uint32(16)),
                                 acc_u32,
                             )
-                        pg_off = seq_base + (row_tok_base // page_size)
+                        pg_off = seq_base + _pow2_div(row_tok_base, page_size)
                         dst_pg = page_indices_ref[
                             jnp.minimum(pg_off, num_page_indices - 1)
                         ]
-                        phys_r = (row_tok_base % page_size) // 4
+                        phys_r = _pow2_div(_pow2_mod(row_tok_base, page_size), 4)
                         w_cur = written_cnt_smem_ref[0]
                         _store_kv_write_pair(w_cur, dst_pg, phys_r, acc_u32)
                         written_cnt_smem_ref[0] = w_cur + 1
@@ -2312,13 +2367,13 @@ def _run_rpad_vmem_core(
             if not kv_pack_dense2:
                 for j in range(dq):
                     pos = kv_len - dq + j
-                    pg_off = seq_base + (pos // page_size)
+                    pg_off = seq_base + _pow2_div(pos, page_size)
                     dst_pg = page_indices_ref[
                         jnp.minimum(pg_off, num_page_indices - 1)
                     ]
                     pltpu.make_async_copy(
                         kv_merged_vmem_ref.at[pl.ds(q_row + j, 1)],
-                        updated_kv_cache_hbm_ref.at[dst_pg, pl.ds(pos % page_size, 1)],
+                        updated_kv_cache_hbm_ref.at[dst_pg, pl.ds(_pow2_mod(pos, page_size), 1)],
                         cache_write_sem.at[0],
                     ).start()
                 written_cnt_smem_ref[0] = written_cnt_smem_ref[0] + dq
@@ -2340,11 +2395,11 @@ def _run_rpad_vmem_core(
                 for p_i in range(n_pairs):
                     j_e = 2 * p_i
                     pos_e = cache_kv + j_e
-                    pg_off = seq_base + (pos_e // page_size)
+                    pg_off = seq_base + _pow2_div(pos_e, page_size)
                     dst_pg = page_indices_ref[
                         jnp.minimum(pg_off, num_page_indices - 1)
                     ]
-                    pair_r = (pos_e % page_size) // 2
+                    pair_r = _pow2_div(_pow2_mod(pos_e, page_size), 2)
                     packed = (
                         u16_list[j_e] | (u16_list[j_e + 1] << jnp.uint32(16))
                         if (j_e + 1 < dq)
@@ -2357,14 +2412,14 @@ def _run_rpad_vmem_core(
             def _write_odd_start():
                 w_cur = written_cnt_smem_ref[0]
                 pos_prev = cache_kv - 1
-                pg_off0 = seq_base + (pos_prev // page_size)
+                pg_off0 = seq_base + _pow2_div(pos_prev, page_size)
                 dst_pg0 = page_indices_ref[jnp.minimum(pg_off0, num_page_indices - 1)]
-                pair_r0 = (pos_prev % page_size) // 2
+                pair_r0 = _pow2_div(_pow2_mod(pos_prev, page_size), 2)
                 if probe == "nodma":
                     prev_u16 = jnp.zeros((1, 128), jnp.uint32)
                 elif interpret_mode:
                     loc_clamped = jnp.maximum(prev_loc_tok, 0)
-                    slot_pg = slot_pg_off + jnp.clip(loc_clamped // page_size, 0, eff_pg_cap - 1)
+                    slot_pg = slot_pg_off + jnp.clip(_pow2_div(loc_clamped, page_size), 0, eff_pg_cap - 1)
                     pg_u32 = _get_page_u32(slot, slot_pg)
                     r_io = lax.broadcasted_iota(jnp.int32, (phys_page_rows, 128), 0)
                     prev_u16 = jnp.sum(
@@ -2378,8 +2433,8 @@ def _run_rpad_vmem_core(
                     ).astype(jnp.uint32)
                 else:
                     loc_clamped = jnp.maximum(prev_loc_tok, 0)
-                    slot_pg = slot_pg_off + jnp.clip(loc_clamped // page_size, 0, eff_pg_cap - 1)
-                    sub_base = (pair_r0 // 8) * 8
+                    slot_pg = slot_pg_off + jnp.clip(_pow2_div(loc_clamped, page_size), 0, eff_pg_cap - 1)
+                    sub_base = pair_r0 & jnp.int32(~7)
                     sub_off = pair_r0 & 7
                     u32_ref = (
                         bkv_vmem_ref.bitcast(jnp.uint32)
@@ -2405,11 +2460,11 @@ def _run_rpad_vmem_core(
                 for t_i in range(n_tail):
                     j_e = 1 + 2 * t_i
                     pos_e = cache_kv + j_e
-                    pg_off = seq_base + (pos_e // page_size)
+                    pg_off = seq_base + _pow2_div(pos_e, page_size)
                     dst_pg = page_indices_ref[
                         jnp.minimum(pg_off, num_page_indices - 1)
                     ]
-                    pair_r = (pos_e % page_size) // 2
+                    pair_r = _pow2_div(_pow2_mod(pos_e, page_size), 2)
                     packed = (
                         u16_list[j_e] | (u16_list[j_e + 1] << jnp.uint32(16))
                         if (j_e + 1 < dq)
@@ -2422,11 +2477,8 @@ def _run_rpad_vmem_core(
         """Vectorized whole-batch (s_new, acc0) precompute overlapped under initial page DMAs."""
         b_pad = kv_merged_vmem_ref.shape[0]
         step_b = min(32, b_pad)
-        for b0 in range(0, b_pad, step_b):
-            cur_b = min(step_b, max_num_tokens - b0)
-            read_b = min(step_b, b_pad - b0)
-            if cur_b <= 0:
-                break
+
+        def _hoist_chunk(b0, cur_b: int, read_b: int):
             if interpret_mode:
                 blk = kv_merged_vmem_ref[pl.ds(b0, read_b)].reshape(read_b, 4, 128)
                 u8 = lax.bitcast_convert_type(blk, jnp.uint8)
@@ -2463,6 +2515,19 @@ def _run_rpad_vmem_core(
             )
             init_sv_vmem_ref[0, pl.ds(b0, cur_b)] = s_blk
             init_sv_vmem_ref[1, pl.ds(b0, cur_b)] = v_blk
+
+        if step_b > 0 and b_pad >= max_num_tokens and (max_num_tokens % step_b) == 0:
+            @pl.loop(0, max_num_tokens // step_b)
+            def _hoist_loop(c_i):
+                _hoist_chunk(c_i * step_b, step_b, step_b)
+            return
+
+        for b0 in range(0, b_pad, step_b):
+            cur_b = min(step_b, max_num_tokens - b0)
+            read_b = min(step_b, b_pad - b0)
+            if cur_b <= 0:
+                break
+            _hoist_chunk(b0, cur_b, read_b)
 
     def init_new_token_state(q_bf16, q_row):
         if dq == 1:
@@ -4485,9 +4550,7 @@ def _run_rpad_vmem_core(
                     o_vmem_ref[q_r] = jnp.zeros((q_out_rows, 128), jnp.bfloat16)
         l0_g = jnp.full((grp_sz * q_grp_out_rows, 128), 1.0 / 128.0, jnp.float32)
 
-        @pl.loop(0, total_grp_steps)
-        def _exec_grp_ring(st_i):
-            sl = st_i % num_slots
+        def _exec_grp_ring(st_i, sl, fut_sl):
             fut_st = st_i + ahead_rg
             @pl.when(fut_st < total_grp_steps)
             def _pf_grp():
@@ -4496,7 +4559,7 @@ def _run_rpad_vmem_core(
                 _start_grp_dmas(
                     fgb >> 16,
                     fgb & jnp.int32(0xFFFF),
-                    fut_st % num_slots,
+                    fut_sl,
                     written_cnt_smem_ref[fom + 1],
                 )
 
@@ -4698,6 +4761,8 @@ def _run_rpad_vmem_core(
                     _run_full_blk()
             else:
                 _run_full_blk()
+
+        _run_ring_slots(total_grp_steps, num_slots, ahead_rg, _exec_grp_ring)
 
     if cfg.shared_group_size > 0 or cfg.loop_kind == "shared16":
         group = cfg.shared_group_size or 16
@@ -5485,11 +5550,8 @@ def _run_rpad_vmem_core(
                             si,
                         )
 
-                @pl.loop(0, total_priv_steps)
-                def _exec_priv(st_i):
-                    slot = st_i % num_slots
+                def _exec_priv(st_i, slot, fut_slot):
                     fut_st = st_i + ahead_sh
-                    fut_slot = (slot + ahead_sh) % num_slots
 
                     @pl.when(fut_st < total_priv_steps)
                     def _pf_priv():
@@ -5537,6 +5599,8 @@ def _run_rpad_vmem_core(
                             slot,
                             loc_end - 1,
                         )
+
+                _run_ring_slots(total_priv_steps, num_slots, ahead_sh, _exec_priv)
             else:
                 if kv_pack_bd4 or kv_pack_dense2:
                     sh_n_b = cdiv(shared, max_ring_pages)
@@ -5652,11 +5716,8 @@ def _run_rpad_vmem_core(
         if use_hoist_kv:
             precompute_hoisted_new_kv()
 
-        @pl.loop(0, total_4k_steps)
-        def _exec_ring4k(st_i):
-            slot = st_i % num_slots
+        def _exec_ring4k(st_i, slot, fut_slot):
             fut_st = st_i + ahead_4k
-            fut_slot = (slot + ahead_4k) % num_slots
 
             @pl.when(fut_st < total_4k_steps)
             def _pf_4k():
@@ -5810,6 +5871,8 @@ def _run_rpad_vmem_core(
                 enqueue_kv_write(
                     seq_id, q_r, jnp.bool_(True), kv_lens_ref[seq_id], slot, loc_end - 1
                 )
+
+        _run_ring_slots(total_4k_steps, num_slots, ahead_4k, _exec_ring4k)
     elif cfg.loop_kind == "swabatch" and one_block_per_seq and dq == 1:
         def _scan_swa_b(s_i, acc):
             mx_re, mn_pg, all_a = acc
@@ -5830,6 +5893,9 @@ def _run_rpad_vmem_core(
                 0, n_active, _scan_swa_b, (jnp.int32(0), jnp.int32(max_ring_pages), jnp.bool_(True))
             )
             bkv_prestarted = False
+        hoist_done_pre_wpg = bkv_prestarted and use_hoist_kv
+        if hoist_done_pre_wpg:
+            precompute_hoisted_new_kv()
 
         def _run_swa_fixed_pages(w_pg: int):
             if (
@@ -5863,19 +5929,19 @@ def _run_rpad_vmem_core(
                     for s_init in range(n_ring):
                         _, _, _, _, _, _, pg_base_i = seq_info(jnp.int32(s_init))
                         _start_s(pg_base_i, s_init)
-                    if use_hoist_kv:
+                    if use_hoist_kv and not hoist_done_pre_wpg:
                         precompute_hoisted_new_kv()
 
                     def _one_u4(seq, sl: int):
                         q_r, _, kvl, rf, re, _, _ = seq_info(seq)
                         _wait_s(sl)
                         if not skip_kv_write and probe != "nokvwrite":
-                            seq_base = cdiv(cu_kv_lens_ref[seq], page_size)
+                            seq_base = _pow2_cdiv(cu_kv_lens_ref[seq], page_size)
                             pos = kvl - 1
-                            dst_pg = page_indices_ref[jnp.minimum(seq_base + (pos // page_size), num_page_indices - 1)]
+                            dst_pg = page_indices_ref[jnp.minimum(seq_base + _pow2_div(pos, page_size), num_page_indices - 1)]
                             pltpu.make_async_copy(
                                 kv_merged_vmem_ref.at[pl.ds(q_r, 1)],
-                                updated_kv_cache_hbm_ref.at[dst_pg, pl.ds(pos % page_size, 1)],
+                                updated_kv_cache_hbm_ref.at[dst_pg, pl.ds(_pow2_mod(pos, page_size), 1)],
                                 cache_write_sem.at[0],
                             ).start()
                             written_cnt_smem_ref[0] = written_cnt_smem_ref[0] + 1
@@ -5934,14 +6000,11 @@ def _run_rpad_vmem_core(
                         def _(si=s_init):
                             _, _, _, _, _, n_pg, pg_base = seq_info(si)
                             start_fetch_pages(pg_base, n_pg, si)
-                    if use_hoist_kv:
+                    if use_hoist_kv and not hoist_done_pre_wpg:
                         precompute_hoisted_new_kv()
 
-                    @pl.loop(0, n_active)
-                    def _seq_fb(seq):
-                        slot = seq % num_slots
+                    def _seq_fb(seq, slot, fut_slot):
                         fut_seq = seq + num_ahead_fb
-                        fut_slot = (slot + num_ahead_fb) % num_slots
 
                         @pl.when(fut_seq < n_active)
                         def _():
@@ -5962,6 +6025,8 @@ def _run_rpad_vmem_core(
                         def _():
                             o_vmem_ref[q_r] = jnp.zeros((q_out_rows, 128), jnp.bfloat16)
 
+                    _run_ring_slots(n_active, num_slots, num_ahead_fb, _seq_fb)
+
                 return
             def _run_swa_single():
                 if not bkv_prestarted:
@@ -5979,14 +6044,11 @@ def _run_rpad_vmem_core(
                         def _(si=s_init):
                             _, _, _, _, _, n_pg, pg_base = seq_info(si)
                             start_fetch_pages(pg_base, n_pg, si)
-                if use_hoist_kv:
+                if use_hoist_kv and not hoist_done_pre_wpg:
                     precompute_hoisted_new_kv()
 
-                @pl.loop(0, n_active)
-                def _seq_step_b(seq):
-                    slot = seq % num_slots
+                def _seq_step_b(seq, slot, fut_slot):
                     fut_seq = seq + num_ahead_b
-                    fut_slot = (slot + num_ahead_b) % num_slots
 
                     @pl.when(fut_seq < n_active)
                     def _():
@@ -6006,6 +6068,8 @@ def _run_rpad_vmem_core(
                     @pl.when(~act)
                     def _():
                         o_vmem_ref[q_r] = jnp.zeros((q_out_rows, 128), jnp.bfloat16)
+
+                _run_ring_slots(n_active, num_slots, num_ahead_b, _seq_step_b)
 
             def _run_swa_grp_vec():
                 grp_sz = cfg.swabatch_group_size
@@ -6033,7 +6097,8 @@ def _run_rpad_vmem_core(
                                 page_size=page_size,
                                 sliding_window=sliding_window,
                             )
-                precompute_hoisted_new_kv()
+                if not hoist_done_pre_wpg:
+                    precompute_hoisted_new_kv()
 
                 col_sub = lax.broadcasted_iota(jnp.int32, (q_out_rows, w_tok), 1)
                 z_out_sub = jnp.zeros((q_out_rows, 128), jnp.bfloat16)
@@ -6088,14 +6153,13 @@ def _run_rpad_vmem_core(
                     def _zero_grp_pg(sl, pg_idx_sl):
                         _zero_pages_u32(sl, pg_idx_sl, pg_idx_sl + 1)
 
-                def _grp_body(g_i, wr_cnt):
-                    sl = g_i % num_slots
+                def _grp_body_impl(g_i, wr_cnt, sl, fut_sl):
                     fut_g = g_i + ahead_g
                     @pl.when(fut_g < n_grp)
                     def _pf_grp():
                         _start_swabatch_group_dmas(
                             fut_g,
-                            fut_g % num_slots,
+                            fut_sl,
                             w_pg,
                             group_sz=grp_sz,
                             n_active=n_active,
@@ -6142,12 +6206,12 @@ def _run_rpad_vmem_core(
 
                                 @pl.when(act)
                                 def _(s=seq, qr=q_r, kv=kvl):
-                                    sb = cdiv(cu_kv_lens_ref[s], page_size)
+                                    sb = _pow2_cdiv(cu_kv_lens_ref[s], page_size)
                                     pos = kv - 1
-                                    dp = page_indices_ref[jnp.minimum(sb + (pos // page_size), num_page_indices - 1)]
+                                    dp = page_indices_ref[jnp.minimum(sb + _pow2_div(pos, page_size), num_page_indices - 1)]
                                     pltpu.make_async_copy(
                                         kv_merged_vmem_ref.at[pl.ds(qr, 1)],
-                                        updated_kv_cache_hbm_ref.at[dp, pl.ds(pos % page_size, 1)],
+                                        updated_kv_cache_hbm_ref.at[dp, pl.ds(_pow2_mod(pos, page_size), 1)],
                                         cache_write_sem.at[0],
                                     ).start()
 
@@ -6422,7 +6486,26 @@ def _run_rpad_vmem_core(
                     _finish_grp_out(pv_g, l_flat, m_flat)
                     return wr_cnt
 
-                wr_res = lax.fori_loop(0, n_grp, _grp_body, jnp.int32(0))
+                if not _is_pow2(num_slots):
+                    def _grp_body(g_i, st):
+                        wr_c, sl, fut_sl = st
+                        wr_n = _grp_body_impl(g_i, wr_c, sl, fut_sl)
+                        return (
+                            wr_n,
+                            jnp.where(sl == num_slots - 1, jnp.int32(0), sl + 1),
+                            jnp.where(fut_sl == num_slots - 1, jnp.int32(0), fut_sl + 1),
+                        )
+
+                    wr_res, _, _ = lax.fori_loop(
+                        0, n_grp, _grp_body, (jnp.int32(0), jnp.int32(0), jnp.int32(ahead_g % num_slots))
+                    )
+                else:
+                    slot_mask_g = num_slots - 1
+
+                    def _grp_body(g_i, wr_c):
+                        return _grp_body_impl(g_i, wr_c, g_i & slot_mask_g, (g_i + ahead_g) & slot_mask_g)
+
+                    wr_res = lax.fori_loop(0, n_grp, _grp_body, jnp.int32(0))
                 if not (kv_pack_bd4 or kv_pack_dense2):
                     written_cnt_smem_ref[0] = wr_res
 
@@ -6449,11 +6532,8 @@ def _run_rpad_vmem_core(
         if use_hoist_kv:
             precompute_hoisted_new_kv()
 
-        @pl.loop(0, n_active)
-        def _seq_step(seq):
-            slot = seq % num_slots
+        def _seq_step(seq, slot, fut_slot):
             fut_seq = seq + num_ahead
-            fut_slot = (slot + num_ahead) % num_slots
 
             @pl.when(fut_seq < n_active)
             def _():
@@ -6464,6 +6544,8 @@ def _run_rpad_vmem_core(
             wait_fetch_pages(n_pg, slot)
             enqueue_kv_write(seq, q_r, act, kvl, slot, re - 1)
             run_single_seq_compute(slot, q_r, act, rf, re, n_pg)
+
+        _run_ring_slots(n_active, num_slots, num_ahead, _seq_step)
     else:
         # Multi-block Full Attention (>16K pool capacity) via state_vmem_ref
         if use_hoist_kv:
@@ -6523,7 +6605,7 @@ def _run_rpad_vmem_core(
 
     if in_kernel_pack2:
         tile_r = max_num_tokens
-        for cand_r in (64, 32, 16, 8):
+        for cand_r in (32, 16, 8):
             if max_num_tokens >= cand_r and max_num_tokens % cand_r == 0:
                 tile_r = cand_r
                 break
@@ -6558,36 +6640,66 @@ def _run_rpad_vmem_core(
             else:
                 o_out_vmem_ref[row_sl, pl.ds(col_off, 128)] = out_p
 
-        use_full_axis = tile_r == max_num_tokens
         pack2_pairs_hi = o_out_vmem_ref.shape[1] > 512
-        for r0 in range(0, max_num_tokens, tile_r):
-            r_sl = None if use_full_axis else pl.ds(r0, tile_r)
-            for p in range(4):
-                if r_sl is None:
-                    e_lo = o_vmem_ref[:, 2 * p, :]
-                    d_lo = o_vmem_ref[:, 2 * p + 1, :]
-                else:
-                    e_lo = o_vmem_ref[r_sl, 2 * p, :]
-                    d_lo = o_vmem_ref[r_sl, 2 * p + 1, :]
-                pair_lo = jnp.where(
-                    lane_lt_64,
-                    e_lo,
-                    _roll_lanes_fast(d_lo, 64, interpret_mode=interpret_mode),
-                )
-                _finish_pair_tile(pair_lo, r_sl, p * 128)
-                if pack2_pairs_hi:
-                    if r_sl is None:
-                        e_hi = o_vmem_ref[:, 8 + 2 * p, :]
-                        d_hi = o_vmem_ref[:, 8 + 2 * p + 1, :]
-                    else:
-                        e_hi = o_vmem_ref[r_sl, 8 + 2 * p, :]
-                        d_hi = o_vmem_ref[r_sl, 8 + 2 * p + 1, :]
-                    pair_hi = jnp.where(
+        if (
+            (tile_r >= 8)
+            and (max_num_tokens % tile_r == 0)
+            and (o_vmem_ref.shape[1] >= (16 if pack2_pairs_hi else 8))
+        ):
+            @pl.loop(0, max_num_tokens // tile_r)
+            def _pk2_loop(t_i):
+                r_sl = pl.ds(t_i * tile_r, tile_r)
+                o_lo = jnp.swapaxes(o_vmem_ref[r_sl, :8, :], 0, 1)
+                for p in range(4):
+                    pair_lo = jnp.where(
                         lane_lt_64,
-                        _roll_lanes_fast(e_hi, 64, interpret_mode=interpret_mode),
-                        d_hi,
+                        o_lo[2 * p],
+                        _roll_lanes_fast(
+                            o_lo[2 * p + 1], 64, interpret_mode=interpret_mode
+                        ),
                     )
-                    _finish_pair_tile(pair_hi, r_sl, 512 + p * 128)
+                    _finish_pair_tile(pair_lo, r_sl, p * 128)
+                if pack2_pairs_hi:
+                    o_hi = jnp.swapaxes(o_vmem_ref[r_sl, 8:, :], 0, 1)
+                    for p in range(4):
+                        pair_hi = jnp.where(
+                            lane_lt_64,
+                            _roll_lanes_fast(
+                                o_hi[2 * p], 64, interpret_mode=interpret_mode
+                            ),
+                            o_hi[2 * p + 1],
+                        )
+                        _finish_pair_tile(pair_hi, r_sl, 512 + p * 128)
+        else:
+            use_full_axis = tile_r == max_num_tokens
+            for r0 in range(0, max_num_tokens, tile_r):
+                r_sl = None if use_full_axis else pl.ds(r0, tile_r)
+                for p in range(4):
+                    if r_sl is None:
+                        e_lo = o_vmem_ref[:, 2 * p, :]
+                        d_lo = o_vmem_ref[:, 2 * p + 1, :]
+                    else:
+                        e_lo = o_vmem_ref[r_sl, 2 * p, :]
+                        d_lo = o_vmem_ref[r_sl, 2 * p + 1, :]
+                    pair_lo = jnp.where(
+                        lane_lt_64,
+                        e_lo,
+                        _roll_lanes_fast(d_lo, 64, interpret_mode=interpret_mode),
+                    )
+                    _finish_pair_tile(pair_lo, r_sl, p * 128)
+                    if pack2_pairs_hi:
+                        if r_sl is None:
+                            e_hi = o_vmem_ref[:, 8 + 2 * p, :]
+                            d_hi = o_vmem_ref[:, 8 + 2 * p + 1, :]
+                        else:
+                            e_hi = o_vmem_ref[r_sl, 8 + 2 * p, :]
+                            d_hi = o_vmem_ref[r_sl, 8 + 2 * p + 1, :]
+                        pair_hi = jnp.where(
+                            lane_lt_64,
+                            _roll_lanes_fast(e_hi, 64, interpret_mode=interpret_mode),
+                            d_hi,
+                        )
+                        _finish_pair_tile(pair_hi, r_sl, 512 + p * 128)
 
     if not skip_kv_write and probe != "nokvwrite":
         w_cnt = written_cnt_smem_ref[0]
