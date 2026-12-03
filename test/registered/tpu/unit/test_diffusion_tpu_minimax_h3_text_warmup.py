@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests for sglang_tpu's MiniMax H3 text-length warmup (minimax_h3_text_warmup)."""
+"""CPU tests for sglang_tpu's MiniMax H3 text-length warmup (minimax_h3.text_warmup)."""
 
 import contextlib
 import gc
