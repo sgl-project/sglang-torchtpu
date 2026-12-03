@@ -939,6 +939,13 @@ def _register_attention_backends() -> None:
 
     @register_attention_backend("flywheel")
     def create_flywheel_backend(runner):
+        if runner.use_mla_backend:
+            from sglang_tpu.attention_flywheel import check_flywheel_model
+            from sglang_tpu.attention_flywheel_mla import TpuFlywheelMlaAttnBackend
+
+            check_flywheel_model(runner)
+            return TpuFlywheelMlaAttnBackend(runner)
+
         from sglang_tpu.attention_flywheel import TpuFlywheelAttnBackend
 
         return TpuFlywheelAttnBackend(runner)
@@ -1586,7 +1593,8 @@ class TpuSRTPlatform(SRTPlatform):
         # upstream pool.
         from sglang.srt.runtime_context import get_exec
 
-        if get_exec().kernel.attention_backend == "pallas_tpu_mla":
+        # flywheel's MLA kernels address the same layout.
+        if get_exec().kernel.attention_backend in ("pallas_tpu_mla", "flywheel"):
             from sglang_tpu.kv_pool import (
                 TpuFusedMLATokenToKVPool,
             )
