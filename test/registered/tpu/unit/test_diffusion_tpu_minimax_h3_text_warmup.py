@@ -44,7 +44,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.append(_REPO_ROOT)
 
 from sglang_tpu.envs import envs as tpu_envs  # noqa: E402
-from sglang_tpu.multimodal_gen import minimax_h3_text_warmup as tw  # noqa: E402
+from sglang_tpu.multimodal_gen.minimax_h3 import text_warmup as tw  # noqa: E402
 
 
 class _Tokenizer:

@@ -34,7 +34,9 @@ def install_runtime_patches() -> None:
     qwen_image21.install()
     wan_animate_2.install()
 
-    from sglang_tpu.multimodal_gen import minimax_h3_text_warmup
+    from sglang_tpu.multimodal_gen.minimax_h3 import (
+        text_warmup as minimax_h3_text_warmup,
+    )
 
     if minimax_h3_text_warmup.requested():
         minimax_h3_text_warmup.install()
