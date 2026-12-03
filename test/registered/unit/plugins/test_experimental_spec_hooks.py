@@ -253,7 +253,8 @@ class TestExperimentalSpecHooks(CustomTestCase):
         )
         metadata = SimpleNamespace()
         accepted = object()
-        batch, rows, addressing = object(), object(), object()
+        batch = SimpleNamespace(has_grammar=False)
+        rows, addressing = object(), object()
         with (
             patch.object(worker, "make_verify_input", return_value=metadata) as make,
             patch.object(
@@ -1704,10 +1705,10 @@ class TestExperimentalSpecHooks(CustomTestCase):
 
             batch.return_logprob = False
             batch.has_grammar = True
-            with self.assertRaisesRegex(NotImplementedError, "grammar"):
-                worker._check_supported(batch=batch, pp_proxy_tensors=None)
+            # Grammar requests verify against masked logits, so the window stays.
+            worker._check_supported(batch=batch, pp_proxy_tensors=None)
             draft.prepare_for_decode(batch)
-            self.assertIsNone(draft.tpu_verify_cache_candidates)
+            self.assertEqual(draft.tpu_verify_cache_candidates.shape, (2, 6))
             worker_factory.return_value = _GrammarBlockSpecWorker
             worker = object.__new__(_GrammarBlockSpecWorker)
             worker._bsearch_filtering = True

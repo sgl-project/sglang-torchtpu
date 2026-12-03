@@ -63,6 +63,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
     get_schedule,
+    get_server_args,
     get_spec,
     mamba_track_grid,
     max_speculative_num_draft_tokens,
@@ -119,6 +120,7 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     accept_sampled_step,
     accept_target_only_step,
     accept_top_k_candidates_step,
+    apply_grammar_bitmask,
     build_verify_tokens,
     finalize_accept,
     live_result_rows,
@@ -137,6 +139,7 @@ from sglang_tpu.experimental.speculative.spec_types import (
     map_carry,
 )
 from sglang_tpu.experimental.speculative.spec_utils import (
+    grammar_verify_bitmask,
     overridden_fields,
     pad_rows,
     padded_h2d,
@@ -194,7 +197,8 @@ class TpuSpecWorker(BaseSpecWorker):
     """
 
     supports_logprobs = False
-    supports_grammar = False
+    # verify masks the target logits with xgrammar's bitmask (_grammar_masked_logits).
+    supports_grammar = True
     # Opt in only when verification applies the scheduler's additive snapshot
     # at the padded batch size. Live penalizer state is still unsupported.
     supports_additive_penalties = False
@@ -254,6 +258,7 @@ class TpuSpecWorker(BaseSpecWorker):
         self._target_has_linear_attn = (
             mambaish_config(target_worker.model_runner.model_config) is not None
         )
+        self._grammar_enabled = _grammar_mask_enabled(get_server_args().grammar_backend)
         self._bucket: BucketState | None = None
         # hash_uniforms counter; every TP rank advances it identically, once per sampled step.
         self._rng_step = torch.zeros((1,), dtype=torch.int64).to(self.device)
@@ -427,6 +432,8 @@ class TpuSpecWorker(BaseSpecWorker):
         self._warmup_pd_hidden()
         if not self._sampled_drafts and get_disagg().disaggregation_mode != "prefill":
             self._warmup_target_only_accept()
+        if self._grammar_enabled and get_disagg().disaggregation_mode != "prefill":
+            self._warmup_grammar_mask()
         # A PD prefill server never verifies, so its mamba pool has no checkpoints.
         if (
             self._target_has_linear_attn
@@ -692,7 +699,8 @@ class TpuSpecWorker(BaseSpecWorker):
 
         The returned LogitsProcessorOutput holds [pbs * (N + 1), ...] verify rows:
         next_token_logits is p (or its distributed top-k when the accept reads only
-        that), hidden_states is the target feature phi.
+        that), hidden_states is the target feature phi. Acceptance reads p masked
+        by each request's grammar, if any.
         """
         verify_tokens = draft_result.verify_tokens
         if verify_tokens is None:
@@ -711,9 +719,22 @@ class TpuSpecWorker(BaseSpecWorker):
             rows=rows,
             verify_input=verify_input,
             spec_info=spec_info,
-            logits_output_mode=self._verify_logits_output_mode(bucket, draft_result),
+            logits_output_mode=self._verify_logits_output_mode(
+                bucket, draft_result, has_grammar=batch.has_grammar
+            ),
         )
-        accept = self._accept(bucket, draft_result, logits_output)
+        target_logits = None
+        if batch.has_grammar:
+            target_logits = self._grammar_masked_logits(
+                batch,
+                verify_tokens,
+                logits_output.next_token_logits,
+                draft_result.draft_tokens.shape[0],
+                grammar_barrier,
+            )
+        accept = self._accept(
+            bucket, draft_result, logits_output, target_logits=target_logits
+        )
         self._check_rank_agreement(accept)
         return logits_output, accept
 
@@ -741,10 +762,11 @@ class TpuSpecWorker(BaseSpecWorker):
             )
 
     def _verify_logits_output_mode(
-        self, bucket: BucketState, draft_result: DraftResult
+        self, bucket: BucketState, draft_result: DraftResult, *, has_grammar: bool
     ) -> LogitsOutputMode:
         """DISTRIBUTED_TOP_K when the accept reads only the target's top-k (greedy or candidates)."""
-        if self._verify_top_k_width is None:
+        # The grammar mask needs every logit.
+        if self._verify_top_k_width is None or has_grammar:
             return LogitsOutputMode.FULL_VOCAB
         # A simulated accept reads no logits; keep serving's mode so the benchmark
         # pays the same logits traffic as production.
@@ -757,8 +779,13 @@ class TpuSpecWorker(BaseSpecWorker):
         bucket: BucketState,
         draft_result: DraftResult,
         logits_output: LogitsProcessorOutput,
+        *,
+        target_logits: torch.Tensor | None = None,
     ) -> AcceptResult:
-        """Accept and finalize in one program; ranks agree without a broadcast (hash_uniforms)."""
+        """Accept and finalize in one program; ranks agree without a broadcast (hash_uniforms).
+
+        target_logits overrides the output's full-vocabulary p (grammar-masked rows).
+        """
         draft_tokens = draft_result.draft_tokens
         state = bucket.state
         if self._simulate_acc_len > 0 and self._simulate_real_tokens:
@@ -793,7 +820,7 @@ class TpuSpecWorker(BaseSpecWorker):
                 bucket.live_mask,
             )
         num_rows = draft_tokens.shape[0] * self.num_verify_rows
-        if logits_output.has_next_token_global_top_k:
+        if target_logits is None and logits_output.has_next_token_global_top_k:
             top_logits = logits_output.next_token_global_top_k_logits
             top_ids = logits_output.next_token_global_top_k_token_ids
             assert top_ids.shape == (num_rows, TARGET_CANDIDATES), top_ids.shape
@@ -823,7 +850,8 @@ class TpuSpecWorker(BaseSpecWorker):
                 self._block_verification,
             )
             return accept
-        target_logits = logits_output.next_token_logits
+        if target_logits is None:
+            target_logits = logits_output.next_token_logits
         assert target_logits.shape[0] == num_rows, (
             "verify logits must keep the bucket rows"
         )
@@ -908,6 +936,33 @@ class TpuSpecWorker(BaseSpecWorker):
             self._simulated_correct[(padded_bs, commit_len - 1)],
             self._simulated_bonus[padded_bs],
             self._simulated_drafts[padded_bs],
+        )
+
+    def _grammar_masked_logits(
+        self,
+        batch: ScheduleBatch,
+        verify_tokens: torch.Tensor,
+        target_logits: torch.Tensor,
+        padded_bs: int,
+        grammar_barrier: Callable[[], None] | None,
+    ) -> torch.Tensor:
+        """target_logits [pbs * W, V] with each verify row's grammar-disallowed tokens at -inf.
+
+        Host work issued after the verify launch; only the D2H of the drafts waits on device.
+        """
+        # Advances the FSM over the previous batch's tokens, which the walk reads.
+        if grammar_barrier is not None:
+            grammar_barrier()
+        bitmask = grammar_verify_bitmask(
+            batch.reqs,
+            verify_tokens.to("cpu").view(padded_bs, -1),
+            target_logits.shape[-1],
+            self.device,
+        )
+        if bitmask is None:
+            return target_logits
+        return apply_grammar_bitmask(
+            target_logits, bitmask.to(self.device, non_blocking=True)
         )
 
     def step(
@@ -1245,6 +1300,27 @@ class TpuSpecWorker(BaseSpecWorker):
                     self._device_zeros(padded_bs),
                     torch.ones((padded_bs,), dtype=torch.bool, device=self.device),
                     self._rng_step,
+                )
+
+    def _warmup_grammar_mask(self) -> None:
+        """Grammar masking of the verify logits, per batch bucket and verify width."""
+        vocab_size = self.target_worker.model_runner.model_config.vocab_size
+        with torch.no_grad():
+            for width, padded_bs in itertools.product(
+                self.verify_widths(), self._b_bucketer().buckets
+            ):
+                rows = padded_bs * width
+                warmup_compiled_op(
+                    apply_grammar_bitmask,
+                    torch.zeros(
+                        (rows, vocab_size), dtype=torch.float32, device=self.device
+                    ),
+                    torch.full(
+                        (rows, (vocab_size + 31) // 32),
+                        -1,
+                        dtype=torch.int32,
+                        pin_memory=is_pin_memory_available(self.device),
+                    ).to(self.device, non_blocking=True),
                 )
 
     def sync_target_tokens(self, next_token_ids: torch.Tensor) -> torch.Tensor:
@@ -1863,6 +1939,16 @@ class TpuSpecWorker(BaseSpecWorker):
             raise NotImplementedError(
                 "TpuSpecWorker does not support deterministic sampling."
             )
+
+
+def _grammar_mask_enabled(grammar_backend: str | None) -> bool:
+    """Whether verify masks grammar requests; only xgrammar's packed int32 bitmask is supported."""
+    if grammar_backend not in (None, "none", "xgrammar"):
+        raise NotImplementedError(
+            "TpuSpecWorker supports --grammar-backend xgrammar or none, "
+            f"got {grammar_backend!r}."
+        )
+    return grammar_backend not in (None, "none")
 
 
 def _sampled_row_filters(sampling_info: SamplingBatchInfo) -> dict[str, bool]:
