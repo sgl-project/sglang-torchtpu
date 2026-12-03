@@ -320,10 +320,14 @@ class TestEagle3PipelineParallelCompat(CustomTestCase):
             envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
             envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
         ):
-            # Core's DFlash worker builds its draft on every stage.
-            with self.assertRaisesRegex(AssertionError, "only supports EAGLE"):
+            # Core now admits DFLASH PP prefill directly and rejects non-prefill.
+            check_pipeline_parallel_compat(
+                core_check_pipeline_parallel_compat, _compat_cfg(**cfg)
+            )
+            with self.assertRaisesRegex(AssertionError, "disaggregation-mode=prefill"):
                 check_pipeline_parallel_compat(
-                    core_check_pipeline_parallel_compat, _compat_cfg(**cfg)
+                    core_check_pipeline_parallel_compat,
+                    _compat_cfg(**{**cfg, "disaggregation_mode": "null"}),
                 )
 
     def test_stage_without_draft_skips_spec_op_precompile(self):
