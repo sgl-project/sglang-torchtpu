@@ -83,3 +83,42 @@ CONFIG["runtime_env"]["SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER"] = "1"
 # later): on an older image this recipe fails at startup unless the .so is staged
 # in the payload and _EXTENSION overridden to /payload/<file>.
 apply_universal(CONFIG, name="c8")
+
+# Combined c16 set at c8 (the 29 keys of the c16 recipe's combined set; none is a
+# universal key). AgentX canonical c8, only this differs, same image (v11 + this recipe):
+# j-3257b833-bfbd-4b36-a555 and repeat j-6bfffaee-bac2-4eeb-a497 vs control
+# j-d5c56dda-e794-46b8-aa58: tok/s/chip 14,740 -> 15,633 / 15,360, p90 interactivity
+# 309.3 -> 366.5 / 373.3, product x1.257 / x1.258; TTFT p90 1.9 -> 1.7 / 1.4 s.
+# GSM8K-200 with real acceptance on this set (j-559b950b-ce60-4365-9d0b): 0.985.
+_C8_SET = {
+    "SGLANG_OPT_COMPILED_OP_STRIDE_CACHE": "1",
+    "SGLANG_TPU_DFLASH_KV_APPENDER_PRUNE_INPUTS": "1",
+    "SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN": "1",
+    "SGLANG_TPU_DIRECT_COMPILE_KV_SWAP": "1",
+    "SGLANG_TPU_DSV41_CSA2_GATHER_EXACT_ROWS": "1",
+    "SGLANG_TPU_DSV41_CSA2_ORDERED_PROLOGUE": "1",
+    "SGLANG_TPU_DSV41_CSA2_PADDING_DMA": "1",
+    "SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS": "1",
+    "SGLANG_TPU_DSV41_DECODE_VMEM_SEAM": "1",
+    "SGLANG_TPU_DSV41_DEVICE_ROWS_COMPILED": "1",
+    "SGLANG_TPU_DSV41_DIRECT_PREFIX_CACHE": "1",
+    "SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS": "1",
+    "SGLANG_TPU_DSV41_ENGRAM_FUSED_CASTS": "1",
+    "SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED": "1",
+    "SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY": "1",
+    "SGLANG_TPU_DSV41_EXTEND_SAMPLE_CUT": "1",
+    "SGLANG_TPU_DSV41_EXTEND_STAGE_CUT": "1",
+    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS": "1",
+    "SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE": "1",
+    "SGLANG_TPU_DSV41_HOST_PAD_PREP": "1",
+    "SGLANG_TPU_DSV41_LAUNCH_PREP_CUT": "1",
+    "SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS": "1",
+    "SGLANG_TPU_DSV41_ROUTER_1024_ROW_TILE": "1",
+    "SGLANG_TPU_DSV41_SKIP_DEAD_DP_UPLOADS": "1",
+    "SGLANG_TPU_DSV41_SLOT_TABLE_CACHE": "1",
+    "SGLANG_TPU_NATIVE_MLP_SYNC_CACHE": "1",
+    "SGLANG_TPU_NATIVE_MLP_SYNC_SCALAR_CACHE": "1",
+    "SGLANG_TPU_SPEC_COMPILED_TAIL": "1",
+    "SGLANG_TPU_SPEC_HOST_INPUT_MEMO": "1",
+}
+CONFIG["runtime_env"].update(_C8_SET)
