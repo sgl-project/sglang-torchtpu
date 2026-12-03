@@ -460,6 +460,12 @@ class TpuEnvs:
     # state slots, so host RAM can go to states or KV pages; unset: --hicache-ratio.
     # Ignored under --hicache-size, which splits by device bytes.
     SGLANG_TPU_HICACHE_STATE_RATIO = EnvFloat(None)
+    # HiCache host pages of a pooled-DSA split MLA pool (GLM-5.3-Flash) leave out the
+    # indexer's raw key|gate rows: only a request's open pool (< kpool tokens, inside
+    # its last, recomputed page) reads them, so a cached page never needs them back.
+    # The host pool then costs 576 instead of 1088 B per token per indexer layer.
+    # Host tokens still follow --hicache-ratio (or --hicache-size, in bytes).
+    SGLANG_TPU_HICACHE_SKIP_RAW_ROWS = EnvBool(False)
 
     # TPU PD KV transfer (disaggregation/tpu/conn.py)
     # Transfers between logged latency summaries; 0 disables.
