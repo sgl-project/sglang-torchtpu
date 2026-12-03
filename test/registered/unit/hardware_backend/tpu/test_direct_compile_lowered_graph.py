@@ -342,12 +342,18 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
         with (
             patch.object(compiler, "get_default_layout", return_value=default),
             patch.object(
-                compiler, "get_device_layout_if_materialized", return_value=None
+                torch.tpu,
+                "get_device_layout_if_materialized",
+                return_value=None,
+                create=True,
             ),
         ):
             unmaterialized = direct_compile._keyed_layout(tensor)
         with patch.object(
-            compiler, "get_device_layout_if_materialized", return_value=default
+            torch.tpu,
+            "get_device_layout_if_materialized",
+            return_value=default,
+            create=True,
         ):
             materialized = direct_compile._keyed_layout(tensor)
         self.assertEqual(unmaterialized, materialized)
@@ -726,9 +732,10 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
                 (([0, 1], [], 0), [1, 0], False),
             ):
                 with patch.object(
-                    compiler,
+                    torch.tpu,
                     "get_device_layout_if_materialized",
                     return_value=materialized,
+                    create=True,
                 ):
                     self.assertEqual(
                         direct_compile._layouts_match([expected], [tensor]), matches

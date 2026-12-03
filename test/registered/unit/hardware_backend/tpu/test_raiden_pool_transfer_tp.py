@@ -455,11 +455,6 @@ def test_a_prefill_rank_builds_a_state_engine_beside_the_page_engine():
             pass  # signature only: the instance attribute records the calls
 
     native = {
-        "torch_tpu._internal.compile": SimpleNamespace(
-            tpu_torch_compile=SimpleNamespace(
-                get_device_layout_if_materialized=natural_layout
-            )
-        ),
         "tpu_sync.api.torch.kv_cache_manager": SimpleNamespace(KVCacheManager=Engine),
         "tpu_sync.api.torch.reshard_client": SimpleNamespace(
             ReshardClient=lambda address: SimpleNamespace(
@@ -480,8 +475,11 @@ def test_a_prefill_rank_builds_a_state_engine_beside_the_page_engine():
     }
     rank0 = ("kv:1", "kv:2", "state:1", "state:2")
     tp_group = SimpleNamespace(broadcast_object=lambda obj, src: rank0)
+    # CPU CI has no torch_tpu, so torch.tpu may not exist; create it.
+    fake_tpu = SimpleNamespace(get_device_layout_if_materialized=natural_layout)
     with (
         patch.dict(sys.modules, native),
+        patch.object(torch, "tpu", fake_tpu, create=True),
         patch.object(
             pl, "get_parallel", lambda: SimpleNamespace(attn_tp_group=tp_group)
         ),
