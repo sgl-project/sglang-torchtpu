@@ -91,8 +91,10 @@ class FinalChunks:
         last_stage = mgr.pp_rank == mgr.pp_size - 1
         fence = None
         if transfer.early_parts:
-            fence = transfer.make_fence(_forward_output(result, last_stage))
-            transfer.record_writes(fence, _write_pages(scheduler, batch))
+            page_ids = _write_pages(scheduler, batch)
+            if page_ids is None or page_ids.numel():
+                fence = transfer.make_fence(_forward_output(result, last_stage))
+                transfer.record_writes(fence, page_ids)
             transfer.advance_parts()
         if not (transfer.stage_parts or transfer.early_close):
             return

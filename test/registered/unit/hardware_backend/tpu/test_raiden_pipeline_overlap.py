@@ -574,6 +574,61 @@ def test_capped_parts_of_an_early_close_wait_for_their_writers(world):
     assert all(part["fence"] is writer for part in parts)
 
 
+def test_parts_announce_in_index_order(world):
+    """The decode starts a room's parts in index order, so a part whose writer
+    finished first still waits for the part before it."""
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    first = [Fence() for _ in world.stages]
+    second = [Fence() for _ in world.stages]
+    for s, fence in zip(world.stages, first):
+        s.record_writes(fence, pages(range(10, 14)))
+    offer_on_every_stage(world, list(range(10, 14)))
+    for s, fence in zip(world.stages, second):
+        s.record_writes(fence, pages(range(14, 18)))
+    offer_on_every_stage(world, list(range(14, 18)))
+    for s, fence in zip(world.stages, second):
+        fence.ready = True
+        s.advance_parts()
+    assert part_transfers(world, 0) == [] and part_transfers(world, 1) == []
+    for s, fence in zip(world.stages, first):
+        fence.ready = True
+        s.advance_parts()
+    assert len(part_transfers(world, 0)) == 1
+    assert len(part_transfers(world, 1)) == 1
+
+
+def test_a_held_early_closed_share_that_fails_is_never_completed(world):
+    """A share closed early but still held behind a fenced part has no
+    registration; failing the room must not complete one."""
+    s = world.stages[0]
+    s.early_close = True
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    s.record_writes(Fence(), pages(range(10, 18)))
+    start = prefill_pages(s, list(range(10, 18)))
+    s.offer_part(ROOM, start, list(range(10, 18)))
+    s.close_early(ROOM, list(range(10, 21)), [30])
+    assert not s.sent[ROOM]["registered"]
+    s.failed.add(ROOM)
+    poll(s)
+    assert str(ROOM) not in world.controller.completed
+
+
+def test_aborted_room_announces_no_more_parts(world):
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    fences = [Fence() for _ in world.stages]
+    for s, fence in zip(world.stages, fences):
+        s.record_writes(fence, pages(range(10, 18)))
+    offer_on_every_stage(world, list(range(10, 18)))
+    for s, fence in zip(world.stages, fences):
+        s.manager._aborted[ROOM] = time.time()
+        fence.ready = True
+        s.advance_parts()
+    assert f"{ROOM}.p0" not in world.controller.registered
+
+
 def test_early_parts_alone_start_the_fence_worker(world, monkeypatch):
     monkeypatch.setenv("SGLANG_RAIDEN_PIPELINE_EARLY_PARTS", "1")
     monkeypatch.delenv("SGLANG_RAIDEN_PIPELINE_STAGE_PARTS", raising=False)
