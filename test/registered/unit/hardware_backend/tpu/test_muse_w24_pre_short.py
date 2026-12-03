@@ -874,6 +874,21 @@ class TestMuseW24PreShort(unittest.TestCase):
         self.assertEqual(int(jnp.sum(ref[0].view(jnp.uint8) != cand[0].view(jnp.uint8))), 0)
         self.assertEqual(int(jnp.sum(ref[3] != cand[3])), 0)
 
+    def test_w11_release_prefill_bf16_dense_weights_skips_mocked_prefill_kernels(self):
+        """Guard _release_prefill_bf16_dense_weights when prefill_kernels is mocked (e.g. 'ok')."""
+        from sglang_tpu.models.muse_spark import MuseSparkForConditionalGeneration
+
+        dummy_self = type("_DummyMuse", (), {"model": type("_M", (), {"prefill_kernels": "ok"})()})()
+        self.assertEqual(
+            MuseSparkForConditionalGeneration._release_prefill_bf16_dense_weights(dummy_self),
+            0,
+        )
+        dummy_self.model.prefill_kernels = None
+        self.assertEqual(
+            MuseSparkForConditionalGeneration._release_prefill_bf16_dense_weights(dummy_self),
+            0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
