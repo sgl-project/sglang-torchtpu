@@ -126,10 +126,10 @@ more than one kv head per decode rank. `SEQ_ALONG_LANE` pools, regular or
 unified, reshard by whole head runs, and both sides must match. Pools with
 hybrid model state (GDN/Mamba linear-attention rows or DSV4 compressor state)
 are refused too: push-resharding does not move them. Unified speculative draft
-KV push-reshards on the closing push via `_draft_engine` for direct/head-run
-schedules (`SEQ_ALONG_LANE`, `bf16`, or direct `fp8`), while landing-target +
-draft or landing-draft pairs are refused at `init()`. The prefill re-checks
-the push geometry (including draft metadata) on `RESHARD_REQ`,
+KV transfers on the closing push via `_draft_engine` when neither target nor
+draft needs a landing arena (`SEQ_ALONG_LANE`, `bf16`, or 1-head `fp8`);
+combinations that require a landing arena are refused at `init()`. The prefill
+re-checks the push geometry (including draft metadata) on `RESHARD_REQ`,
 and every push plan is bounds-checked per block before registration.
 
 ## Tunables (env)
