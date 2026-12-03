@@ -129,6 +129,13 @@ class TpuEnvs:
     # Vision: run single-sequence "tpu" vision attention through block-skipping splash
     # (attention/vision_splash.py); False keeps the segment-id flash op.
     SGLANG_TPU_ENABLE_VISION_SPLASH_ATTENTION = EnvBool(False)
+    # MiniMax-H3 (multimodal_gen/minimax_h3.py): each sequence-parallel rank
+    # embeds only its own video and audio rows on each DiT forward, the stock
+    # _embed, instead of projecting every row into one padded-length buffer.
+    # The full-row form keeps prompt lengths on shared compiled shapes; for a
+    # deployment that compiles its prompt lengths at startup, the per-shard
+    # form runs requests faster, and the server takes longer to start.
+    SGLANG_TPU_OPT_H3_SHARD_EMBEDDING = EnvBool(False)
     # Launch-time xprof capture (see profile_auto.py): each stage once, without
     # /start_profile. Keep the step count small: each chip's trace is hundreds
     # of MB.
