@@ -23,6 +23,7 @@ Adapted from the sparse MLA DCP stack of sglang-torchtpu (s/2243).
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from sglang_tpu.attention.pallas.dsa_index_topk import (
     _NUM_KV_PAGES_PER_BLOCK,
@@ -31,6 +32,8 @@ from sglang_tpu.attention.pallas.dsa_index_topk import (
     scatter_whole_rows,
 )
 from sglang_tpu.attention.pallas.dsa_kpool_topk import (
+    _CHUNK_TOKENS,
+    _MAX_UNCHUNKED_SCORE_BYTES,
     _NUM_POOLS_PER_BLOCK,
 )
 from sglang_tpu.attention.pallas.dsa_kpool_topk import (
@@ -38,6 +41,8 @@ from sglang_tpu.attention.pallas.dsa_kpool_topk import (
 )
 from sglang_tpu.attention.pallas.dsa_kpool_topk import (
     _align,
+    _token_rows,
+    expand_picked,
     hadamard_rotate,
     quantize_ue8m0,
     store_pooled_keys,
@@ -335,49 +340,6 @@ def store_pooled_keys_dcp(
     )
 
 
-def store_pooled_keys_dcp_and_gather(
-    key: jax.Array,  # bf16[num_tokens, d]
-    gate: jax.Array,  # bf16[num_tokens, d]
-    ape: jax.Array,  # f32[kpool, d]
-    raw_cache: jax.Array,  # bf16[num_raw_pages, page_size, 2 * d]
-    pooled_cache: jax.Array,  # u8[num_pages, page_size // kpool // 4, 4, record_bytes]
-    seq_lens: jax.Array,  # i32[max_num_seqs]; global
-    page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]; stripe pages
-    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
-    distribution: jax.Array,  # i32[3]
-    dcp_rank: jax.Array,  # i32[1]
-    gather_page_ids: jax.Array,  # i32[G]; shard pooled pages to read back
-    *,
-    kpool: int,
-    dcp_size: int,
-    interleave_size: int,
-    max_query_length: int | None = None,
-    raw_page_base: jax.Array | None = None,
-    raw_ring_pages_cnt: int = 0,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """``store_pooled_keys_dcp``, then read back this shard's pooled pages
-    ``gather_page_ids``: ``(u8[G, ...], raw_cache, pooled_cache)``."""
-    raw_cache, pooled_cache = store_pooled_keys_dcp(
-        key,
-        gate,
-        ape,
-        raw_cache,
-        pooled_cache,
-        seq_lens,
-        page_indices,
-        cu_q_lens,
-        distribution,
-        dcp_rank,
-        kpool=kpool,
-        dcp_size=dcp_size,
-        interleave_size=interleave_size,
-        max_query_length=max_query_length,
-        raw_page_base=raw_page_base,
-        raw_ring_pages_cnt=raw_ring_pages_cnt,
-    )
-    return gather_pages(pooled_cache, gather_page_ids), raw_cache, pooled_cache
-
-
 def kpool_indexer_step_dcp(
     query: jax.Array,  # bf16[num_tokens, n_heads, d]; not rotated
     key: jax.Array,  # bf16[num_tokens, d]
@@ -433,6 +395,7 @@ def kpool_indexer_step_dcp(
         raw_page_base=raw_page_base,
         raw_ring_pages_cnt=raw_ring_pages_cnt,
     )
+    num_tokens = query.shape[0]
     page_size = raw_cache.shape[1]
     num_seqs = seq_lens.shape[0]
     pages_per_seq = page_indices.shape[0] // num_seqs
@@ -447,6 +410,11 @@ def kpool_indexer_step_dcp(
     q_fp8, q_scale, _ = quantize_ue8m0(query)
     weights = head_weights.astype(jnp.float32) * q_scale[..., 0] * weight_scale
     n_pick = topk // kpool
+    chunked = (
+        num_tokens > _CHUNK_TOKENS
+        and num_tokens % _CHUNK_TOKENS == 0
+        and num_tokens * pool_pages * pool_page_size * 4 > _MAX_UNCHUNKED_SCORE_BYTES
+    )
     local_pools, scores = streamindex_topk(
         q_fp8,
         weights,
@@ -464,6 +432,8 @@ def kpool_indexer_step_dcp(
         enable_early_exit=False,
         kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
         page_table_in_hbm=tpu_envs.SGLANG_TPU_GLM_FLASH_PAGE_TABLE_HBM.get(),
+        chunk_tokens=_CHUNK_TOKENS if chunked else None,
+        overlap_chunks=False,
         cp_size=dcp_size,
         cp_rank=rank,
         interleave_size=interleave_size,
@@ -475,3 +445,97 @@ def kpool_indexer_step_dcp(
         -1,
     )
     return pool_indices, scores, raw_cache, pooled_cache
+
+
+# Threshold key of a row with no candidate: above every score's key.
+_NO_CUT_KEY = np.iinfo(np.int32).max
+
+# Widths up to this take the matmul prefix count (a [G, G] bf16 triangle).
+_MATMUL_COUNT_MAX_WIDTH = 2048
+
+
+def _score_key(bits: jax.Array) -> jax.Array:
+    """f32 score bits -> i32 keys in the SparseCore top-k's order (its
+    ``monotone_key``): -0.0 sorts below +0.0, which f32 compares equal."""
+    return bits ^ ((bits >> 31) & 0x7FFFFFFF)
+
+
+def _inclusive_count(flags: jax.Array) -> jax.Array:
+    """``jnp.cumsum(flags, axis=1)`` for bool ``[N, G]`` as i32. On TPU XLA
+    lowers cumsum to a reduce-window; a 0/1 bf16 matmul with an upper triangle
+    accumulates in f32 and is exact for counts below 2**24."""
+    width = flags.shape[1]
+    if width > _MATMUL_COUNT_MAX_WIDTH:
+        return jnp.cumsum(flags, axis=1, dtype=jnp.int32)
+    row = jax.lax.broadcasted_iota(jnp.int32, (width, width), 0)
+    col = jax.lax.broadcasted_iota(jnp.int32, (width, width), 1)
+    upper = (row <= col).astype(jnp.bfloat16)
+    count = jnp.dot(
+        flags.astype(jnp.bfloat16), upper, preferred_element_type=jnp.float32
+    )
+    return count.astype(jnp.int32)
+
+
+def kpool_slice_cuts(
+    slice_scores: jax.Array,  # i32[dcp_size, rows, n_pick]; rank i's local top scores
+) -> jax.Array:
+    """The exact global top ``n_pick`` of each row of this rank's slice over
+    every rank's local candidates (``kpool_indexer_step_dcp`` scores of the
+    same rows), as a cut per destination rank: ``i32[dcp_size, rows, 2]`` of
+    ``(threshold_key, last_tied_slot)``. Rank ``s`` keeps its candidates above
+    the threshold and those equal to it at local slots ``<= last_tied_slot``.
+
+    Ties at the threshold go to the lower rank, then the lower local slot: the
+    SparseCore top-k's column order on rank-major rows, as ``merge_dcp_topk``
+    breaks them, so each rank keeps exactly the pools ``merge_dcp_topk`` keeps.
+    """
+    dcp_size, rows, n_pick = slice_scores.shape
+    scores = slice_scores.transpose(1, 0, 2).reshape(rows, dcp_size * n_pick)
+    won, won_bits = sparsecore_topk(scores, n_pick, return_scores=True)
+    won_key = jnp.where(won >= 0, _score_key(won_bits), _NO_CUT_KEY)
+    cut = jnp.min(won_key, axis=1)  # [rows]; _NO_CUT_KEY without a winner
+    n_tied = jnp.sum((won >= 0) & (won_key == cut[:, None]), axis=1)
+    tied = _score_key(slice_scores) == cut[None, :, None]  # [dcp, rows, n_pick]
+    per_rank = jnp.sum(tied, axis=2, dtype=jnp.int32)
+    before = jnp.cumsum(per_rank, axis=0) - per_rank  # lower ranks' tied entries
+    quota = n_tied[None, :] - before  # tied entries rank s keeps, if positive
+    rank_in = _inclusive_count(tied.reshape(dcp_size * rows, n_pick))
+    kept = tied & (rank_in.reshape(dcp_size, rows, n_pick) <= quota[..., None])
+    slot = jnp.arange(n_pick, dtype=jnp.int32)
+    last = jnp.max(jnp.where(kept, slot, -1), axis=2)  # [dcp, rows]
+    return jnp.stack([jnp.broadcast_to(cut, last.shape), last], axis=-1)
+
+
+def kpool_cut_pools(
+    picked: jax.Array,  # i32[T, n_pick]; this rank's global pool ids, -1 padded
+    scores: jax.Array,  # i32[T, n_pick]; their f32 score bits (-inf where -1)
+    cuts: jax.Array,  # i32[>= T, 2]; each row's cut for this rank (kpool_slice_cuts)
+) -> jax.Array:
+    """This rank's global top pools of each row, ``i32[T, n_pick]`` global pool
+    ids in local order, -1 elsewhere: the exact set ``merge_dcp_topk`` keeps
+    for this rank. Rank-independent (SPMD-compile safe)."""
+    num_tokens, n_pick = picked.shape
+    cut, last = cuts[:num_tokens, 0:1], cuts[:num_tokens, 1:2]
+    key = _score_key(scores)
+    slot = jnp.arange(n_pick, dtype=jnp.int32)[None, :]
+    keep = (picked >= 0) & ((key > cut) | ((key == cut) & (slot <= last)))
+    return jnp.where(keep, picked, -1)
+
+
+def kpool_cut_rows(
+    picked: jax.Array,  # i32[T, n_pick]; this rank's global pool ids, -1 padded
+    scores: jax.Array,  # i32[T, n_pick]; their f32 score bits (-inf where -1)
+    cuts: jax.Array,  # i32[>= T, 2]; each row's cut for this rank
+    kv_lens: jax.Array,  # i32[max_num_seqs]; global
+    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
+    distribution: jax.Array,  # i32[3]
+    *,
+    topk: int,
+    kpool: int,
+    out_width: int = 0,
+) -> jax.Array:
+    """This rank's winning token rows from the row-slice cuts, expanded with
+    the open-pool tail like ``expand_picked``. Rank-independent (SPMD-safe)."""
+    pools = kpool_cut_pools(picked, scores, cuts)
+    _, pos, valid = _token_rows(kv_lens, cu_q_lens, distribution, picked.shape[0])
+    return expand_picked(pools, pos, valid, topk=topk, kpool=kpool, out_width=out_width)
