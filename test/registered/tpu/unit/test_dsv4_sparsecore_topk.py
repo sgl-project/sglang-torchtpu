@@ -598,3 +598,75 @@ def test_short_rows_take_one_slice_with_the_same_selection(max_len):
     slow = _run_short_rows(scores, k, row_lengths, False)
     assert _mismatch(scores, fast, k, row_lengths) is None
     np.testing.assert_array_equal(np.sort(fast, axis=1), np.sort(slow, axis=1))
+
+
+def _map_logical_reference(
+    logical: np.ndarray,
+    page_table: np.ndarray,
+    row_seq_ids: np.ndarray,
+    page_size: int,
+) -> np.ndarray:
+    seqs = np.clip(row_seq_ids, 0, page_table.shape[0] - 1)[:, None]
+    safe = np.maximum(logical, 0)
+    pages = page_table[seqs, np.minimum(safe // page_size, page_table.shape[1] - 1)]
+    phys = pages * page_size + (safe % page_size)
+    return np.where((logical >= 0) & (pages >= 0), phys, -1).astype(np.int32)
+
+
+@pytest.mark.parametrize(
+    "b,n,k,page_size,max_len",
+    [
+        # Unpartitioned P=1 with short/empty/full rows across multiple sequences.
+        (8, N_SHORT, 256, 128, 3000),
+        (8, N_SHORT, 256, 64, 3000),
+        # Cooperative P>1 on the short-row switch branch (max_len <= 32K).
+        (8, N_128K, 2048, 128, 8192),
+        # Cooperative P>1 on the full multi-subcore VMEM_SHARED branch.
+        (8, N_128K, 2048, 128, 100000),
+    ],
+)
+def test_physical_page_table_mapping_matches_logical_selection(
+    b, n, k, page_size, max_len
+):
+    rng = np.random.default_rng(SEED + page_size + max_len)
+    scores = _scores("random", b, n, rng)
+    row_lengths = np.array(
+        [0, k // 3, k, max_len] + [max(1, max_len - 700 * i) for i in range(b - 4)],
+        np.int32,
+    )
+    num_seqs = 4
+    pages_per_seq = _align_to(n // page_size, 1) + 2
+    total_pages = 1 + num_seqs * pages_per_seq + 16
+    perm = 1 + rng.permutation(total_pages - 1).astype(np.int32)
+    page_table = perm[: num_seqs * pages_per_seq].reshape(num_seqs, pages_per_seq)
+    row_seq_ids = np.array([0, 2, 1, 3, 2, 0, 3, 1], np.int32)[:b]
+
+    logical = np.asarray(
+        jax.block_until_ready(
+            sparsecore_topk(jnp.asarray(scores), k, jnp.asarray(row_lengths))
+        )
+    )
+    physical = np.asarray(
+        jax.block_until_ready(
+            sparsecore_topk(
+                jnp.asarray(scores),
+                k,
+                jnp.asarray(row_lengths),
+                page_table=jnp.asarray(page_table),
+                row_seq_ids=jnp.asarray(row_seq_ids),
+                page_size=page_size,
+            )
+        )
+    )
+    expected = _map_logical_reference(logical, page_table, row_seq_ids, page_size)
+    np.testing.assert_array_equal(physical, expected)
+
+
+def test_physical_page_table_validation():
+    scores = jnp.zeros((4, 256), jnp.float32)
+    table = jnp.ones((2, 4), jnp.int32)
+    seqs = jnp.zeros((4,), jnp.int32)
+    with pytest.raises(ValueError, match="row_seq_ids"):
+        sparsecore_topk(scores, 16, page_table=table, page_size=64)
+    with pytest.raises(ValueError, match="power of two"):
+        sparsecore_topk(scores, 16, page_table=table, row_seq_ids=seqs, page_size=48)

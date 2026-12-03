@@ -811,6 +811,20 @@ def convert_cache_to_seq_along_lane(
     )
 
 
+def _token_seq_ids(
+    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
+    distribution: jax.Array,  # i32[3]
+    max_num_seqs: int,
+    num_tokens: int,
+) -> jax.Array:  # i32[num_tokens]
+    """Sequence index ``[0, max_num_seqs)`` owning each row of the token axis."""
+    num_seqs = distribution[2]
+    token_ids = jnp.arange(num_tokens, dtype=jnp.int32)
+    seq_mask = token_ids[:, None] >= cu_q_lens[None, 1 : max_num_seqs + 1]
+    seq_mask = jnp.where(jnp.arange(max_num_seqs)[None, :] < num_seqs, seq_mask, False)
+    return jnp.minimum(jnp.sum(seq_mask, axis=1), max_num_seqs - 1)
+
+
 def _effective_row_lengths(
     seq_lens: jax.Array,  # i32[max_num_seqs]
     cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
@@ -832,9 +846,7 @@ def _effective_row_lengths(
     max_num_seqs = seq_lens.shape[0]
     num_seqs = distribution[2]
     token_ids = jnp.arange(num_tokens, dtype=jnp.int32)
-    seq_mask = token_ids[:, None] >= cu_q_lens[None, 1 : max_num_seqs + 1]
-    seq_mask = jnp.where(jnp.arange(max_num_seqs)[None, :] < num_seqs, seq_mask, False)
-    seq_ids = jnp.sum(seq_mask, axis=1)
+    seq_ids = _token_seq_ids(cu_q_lens, distribution, max_num_seqs, num_tokens)
 
     q_start = cu_q_lens[seq_ids]
     q_len = cu_q_lens[seq_ids + 1] - q_start
@@ -875,6 +887,7 @@ def _effective_row_lengths(
         "segments",
         "row_count",
         "page_table_in_hbm",
+        "output_physical_slots",
     ),
 )
 def streamindex_topk(
@@ -908,6 +921,7 @@ def streamindex_topk(
     row_start: jax.Array | None = None,
     row_count: int | None = None,
     page_table_in_hbm: bool = False,
+    output_physical_slots: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """StreamIndex Top-K retrieval.
 
@@ -1077,6 +1091,15 @@ def streamindex_topk(
         _, page_size_per_kv_packing, kv_packing, _ = cache_kv.shape
         page_size = page_size_per_kv_packing * kv_packing
     pages_per_seq = page_indices.shape[0] // max_num_seqs
+    if output_physical_slots:
+        if compression_ratio != 1 or cp_size > 1:
+            raise NotImplementedError(
+                "output_physical_slots requires compression_ratio == 1 and cp_size == 1."
+            )
+        if page_size <= 0 or (page_size & (page_size - 1)) != 0:
+            raise ValueError(
+                f"output_physical_slots requires a power-of-two page_size, got {page_size}."
+            )
     for bkv_p in num_kv_pages_per_blocks:
         bkv_sz = page_size * bkv_p
         if bkv_sz % 128 != 0:
@@ -1395,6 +1418,15 @@ def streamindex_topk(
 
         need_scores = cp_size > 1 or return_scores
 
+        if output_physical_slots:
+            page_table_2d = page_indices.reshape(max_num_seqs, pages_per_seq)
+            all_seq_ids = _token_seq_ids(
+                cu_q_lens, distribution, max_num_seqs, max_num_tokens
+            )
+        else:
+            page_table_2d = None
+            all_seq_ids = None
+
         if windowed:
             # One chunk at a run-time start: the kernel and its schedule read
             # the chunk start as data (scalar prefetch), so one compiled
@@ -1414,6 +1446,15 @@ def streamindex_topk(
                 jnp.clip(window_start, 0, max_num_tokens),
                 row_count,
             )
+            if output_physical_slots:
+                padded_seq_ids = jnp.pad(all_seq_ids, (0, row_count))
+                window_seq_ids = lax.dynamic_slice_in_dim(
+                    padded_seq_ids,
+                    jnp.clip(window_start, 0, max_num_tokens),
+                    row_count,
+                )
+            else:
+                window_seq_ids = None
             # The SparseCore top-k picks a width branch from the longest row;
             # take it over the whole batch, as an unsplit call does.
             branch_max_len = jnp.max(eff_row_lengths)
@@ -1424,6 +1465,7 @@ def streamindex_topk(
                 else tuple(m * chunk_len for m in range(num_chunks))
             )
             branch_max_len = None
+            window_seq_ids = None
         passes = tuple(
             (spec, _pass_metadata(spec, chunk_starts, chunk_len)) for spec in specs
         )
@@ -1458,6 +1500,18 @@ def streamindex_topk(
                 if windowed
                 else eff_row_lengths[start : start + chunk_len]
             )
+            if output_physical_slots:
+                map_kwargs = dict(
+                    page_table=page_table_2d,
+                    row_seq_ids=(
+                        window_seq_ids
+                        if windowed
+                        else all_seq_ids[start : start + chunk_len]
+                    ),
+                    page_size=page_size,
+                )
+            else:
+                map_kwargs = {}
             if need_scores:
                 chunk_topk_idxs, chunk_topk_scores = sparsecore_topk(
                     scores,
@@ -1468,6 +1522,7 @@ def streamindex_topk(
                     stage2_scheduling_group_id=sc2_group,
                     return_scores=True,
                     branch_max_len=branch_max_len,
+                    **map_kwargs,
                 )
                 topk_scores_list.append(chunk_topk_scores)
             else:
@@ -1480,6 +1535,7 @@ def streamindex_topk(
                     stage2_scheduling_group_id=sc2_group,
                     return_scores=False,
                     branch_max_len=branch_max_len,
+                    **map_kwargs,
                 )
             topk_idxs.append(chunk_topk_idxs)
 
@@ -1508,7 +1564,15 @@ def streamindex_topk(
             causal_offset=causal_offset,
         )
         s_idx = jnp.arange(k, dtype=jnp.int32)[None, :]
-        return jnp.where(s_idx < row_lengths[:, None], s_idx, -1)
+        if not output_physical_slots:
+            return jnp.where(s_idx < row_lengths[:, None], s_idx, -1)
+        seq_ids = _token_seq_ids(cu_q_lens, distribution, max_num_seqs, q.shape[0])
+        table_2d = page_indices.reshape(max_num_seqs, pages_per_seq)
+        pages = table_2d[
+            seq_ids[:, None], jnp.minimum(s_idx // page_size, pages_per_seq - 1)
+        ]
+        phys = pages * page_size + (s_idx % page_size)
+        return jnp.where((s_idx < row_lengths[:, None]) & (pages >= 0), phys, -1)
 
     if not enable_early_exit:
         return _common_path(None)
