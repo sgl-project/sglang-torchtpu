@@ -4558,7 +4558,7 @@ def _stationary_q_v2_process(
                                         17,
                                     )
                             else:
-                                grp_n = 4 if not kv_pack_dense2 else 2
+                                grp_n = 4
 
                                 @pl.loop(
                                     0,
@@ -4708,7 +4708,7 @@ def _stationary_q_v2_process(
                                         18,
                                     )
                             else:
-                                grp_n10 = 4 if kv_pack_dense2 else 2
+                                grp_n10 = 1 if kv_pack_dense2 else 2
 
                                 @pl.loop(
                                     0,
