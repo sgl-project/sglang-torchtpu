@@ -407,199 +407,7 @@ def _bitonic_top64(values, indices, *, exact_tie_break: bool = False):
     )
 
 
-def _start_and_wait(copies) -> None:
-    for copy in copies:
-        copy.start()
-    for copy in copies:
-        copy.wait()
-
-
-def _distributed_topk_kernel(
-    logits_ref,
-    candidate_values_ref,
-    candidate_indices_ref,
-    send_semaphores,
-    receive_semaphores,
-    value_buffer_0,
-    index_buffer_0,
-    value_buffer_1,
-    index_buffer_1,
-    value_buffer_2,
-    index_buffer_2,
-    *,
-    world_size: int,
-    local_width: int,
-    org_vocab_size: int,
-    global_vocab_size: int,
-    org_vocab_padded_count: int,
-    exact_tie_break: bool = False,
-) -> None:
-    import jax.numpy as jnp
-    from jax import lax
-    from jax.experimental import pallas as pl
-    from jax.experimental.pallas import tpu as pltpu
-
-    token_start = pl.program_id(0) * _TOKEN_BLOCK
-    # The native mesh follows logical ranks for both routing and vocabulary shards.
-    mesh_rank = lax.axis_index("model").astype(jnp.int32)
-    aligned_width = logits_ref.shape[-1]
-    added_width = local_width - org_vocab_padded_count
-
-    positions = lax.broadcasted_iota(jnp.int32, logits_ref.shape, 1)
-    org_count = jnp.clip(
-        org_vocab_size - mesh_rank * org_vocab_padded_count,
-        0,
-        org_vocab_padded_count,
-    )
-    added_start = org_vocab_size + mesh_rank * added_width
-    added_count = jnp.clip(global_vocab_size - added_start, 0, added_width)
-    added_positions = positions - org_vocab_padded_count
-    valid = (positions < org_count) | (
-        (added_positions >= 0) & (added_positions < added_count)
-    )
-    logits = jnp.where(valid, logits_ref[...], -jnp.inf)
-    local_indices = positions
-    local_values, local_indices = _bitonic_top64(
-        logits.astype(jnp.float32),
-        local_indices,
-        exact_tie_break=exact_tie_break,
-    )
-    local_values = jnp.pad(
-        local_values.astype(logits_ref.dtype),
-        ((0, 0), (0, _DMA_WIDTH - MAX_DISTRIBUTED_TOP_K)),
-        constant_values=-jnp.inf,
-    )
-    local_indices = jnp.pad(
-        local_indices + mesh_rank * aligned_width,
-        ((0, 0), (0, _DMA_WIDTH - MAX_DISTRIBUTED_TOP_K)),
-    )
-
-    value_buffers = (value_buffer_0, value_buffer_1, value_buffer_2)
-    index_buffers = (index_buffer_0, index_buffer_1, index_buffer_2)
-    for value_buffer, index_buffer in zip(value_buffers, index_buffers, strict=True):
-        value_buffer[...] = local_values
-        index_buffer[...] = local_indices
-
-    clockwise_peer = jnp.mod(mesh_rank + 1, world_size)
-    counterclockwise_peer = jnp.mod(mesh_rank - 1, world_size)
-    peers = (mesh_rank, clockwise_peer, counterclockwise_peer)
-    seed_copies = []
-    for copy_index, (value_buffer, index_buffer, peer) in enumerate(
-        zip(value_buffers, index_buffers, peers, strict=True)
-    ):
-        seed_copies.extend(
-            (
-                pltpu.make_async_remote_copy(
-                    value_buffer,
-                    candidate_values_ref.at[
-                        mesh_rank, pl.ds(token_start, _TOKEN_BLOCK), :
-                    ],
-                    send_semaphores.at[2 * copy_index],
-                    receive_semaphores.at[2 * copy_index],
-                    device_id=(peer,),
-                    device_id_type=pl.DeviceIdType.MESH,
-                ),
-                pltpu.make_async_remote_copy(
-                    index_buffer,
-                    candidate_indices_ref.at[
-                        mesh_rank, pl.ds(token_start, _TOKEN_BLOCK), :
-                    ],
-                    send_semaphores.at[2 * copy_index + 1],
-                    receive_semaphores.at[2 * copy_index + 1],
-                    device_id=(peer,),
-                    device_id_type=pl.DeviceIdType.MESH,
-                ),
-            )
-        )
-    _start_and_wait(seed_copies)
-
-    half_world = world_size // 2
-    for step in range(half_world - 2):
-        clockwise_source = jnp.mod(mesh_rank - step - 1, world_size)
-        counterclockwise_source = jnp.mod(mesh_rank + step + 1, world_size)
-        forward_copies = (
-            pltpu.make_async_remote_copy(
-                candidate_values_ref.at[
-                    clockwise_source, pl.ds(token_start, _TOKEN_BLOCK), :
-                ],
-                candidate_values_ref.at[
-                    clockwise_source, pl.ds(token_start, _TOKEN_BLOCK), :
-                ],
-                send_semaphores.at[6],
-                receive_semaphores.at[6],
-                device_id=(clockwise_peer,),
-                device_id_type=pl.DeviceIdType.MESH,
-            ),
-            pltpu.make_async_remote_copy(
-                candidate_indices_ref.at[
-                    clockwise_source, pl.ds(token_start, _TOKEN_BLOCK), :
-                ],
-                candidate_indices_ref.at[
-                    clockwise_source, pl.ds(token_start, _TOKEN_BLOCK), :
-                ],
-                send_semaphores.at[7],
-                receive_semaphores.at[7],
-                device_id=(clockwise_peer,),
-                device_id_type=pl.DeviceIdType.MESH,
-            ),
-            pltpu.make_async_remote_copy(
-                candidate_values_ref.at[
-                    counterclockwise_source, pl.ds(token_start, _TOKEN_BLOCK), :
-                ],
-                candidate_values_ref.at[
-                    counterclockwise_source, pl.ds(token_start, _TOKEN_BLOCK), :
-                ],
-                send_semaphores.at[8],
-                receive_semaphores.at[8],
-                device_id=(counterclockwise_peer,),
-                device_id_type=pl.DeviceIdType.MESH,
-            ),
-            pltpu.make_async_remote_copy(
-                candidate_indices_ref.at[
-                    counterclockwise_source, pl.ds(token_start, _TOKEN_BLOCK), :
-                ],
-                candidate_indices_ref.at[
-                    counterclockwise_source, pl.ds(token_start, _TOKEN_BLOCK), :
-                ],
-                send_semaphores.at[9],
-                receive_semaphores.at[9],
-                device_id=(counterclockwise_peer,),
-                device_id_type=pl.DeviceIdType.MESH,
-            ),
-        )
-        _start_and_wait(forward_copies)
-
-    opposite_source = jnp.mod(mesh_rank - half_world + 1, world_size)
-    final_copies = (
-        pltpu.make_async_remote_copy(
-            candidate_values_ref.at[
-                opposite_source, pl.ds(token_start, _TOKEN_BLOCK), :
-            ],
-            candidate_values_ref.at[
-                opposite_source, pl.ds(token_start, _TOKEN_BLOCK), :
-            ],
-            send_semaphores.at[10],
-            receive_semaphores.at[10],
-            device_id=(clockwise_peer,),
-            device_id_type=pl.DeviceIdType.MESH,
-        ),
-        pltpu.make_async_remote_copy(
-            candidate_indices_ref.at[
-                opposite_source, pl.ds(token_start, _TOKEN_BLOCK), :
-            ],
-            candidate_indices_ref.at[
-                opposite_source, pl.ds(token_start, _TOKEN_BLOCK), :
-            ],
-            send_semaphores.at[11],
-            receive_semaphores.at[11],
-            device_id=(clockwise_peer,),
-            device_id_type=pl.DeviceIdType.MESH,
-        ),
-    )
-    _start_and_wait(final_copies)
-
-
-def _ring_candidates(
+def _xor_candidates(
     local_logits,
     *,
     world_size: int,
@@ -610,62 +418,236 @@ def _ring_candidates(
 ):
     import jax
     import jax.numpy as jnp
+    from jax import lax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
     tokens, local_width = local_logits.shape
     padded_tokens = _ceil_multiple(tokens, _TOKEN_BLOCK)
     aligned_width = _ceil_multiple(local_width, _VOCAB_ALIGNMENT)
-    local_logits = jnp.pad(
+    logits_in = jnp.pad(
         local_logits,
         ((0, padded_tokens - tokens), (0, aligned_width - local_width)),
         constant_values=-jnp.inf,
     )
-    kernel = functools.partial(
-        _distributed_topk_kernel,
-        world_size=world_size,
-        local_width=local_width,
-        org_vocab_size=org_vocab_size,
-        global_vocab_size=global_vocab_size,
-        org_vocab_padded_count=org_vocab_padded_count,
-        exact_tie_break=exact_tie_break,
-    )
+    n_tiles = padded_tokens // _TOKEN_BLOCK
+    hop_ds = tuple(range(world_size - 1, 0, -1))
+    added_width = local_width - org_vocab_padded_count
+    dbl_bytes = 2 * _TOKEN_BLOCK * aligned_width * jnp.dtype(local_logits.dtype).itemsize
+    use_dbl = n_tiles >= 2 and dbl_bytes <= 32 * (1 << 20)
+    nsl = 2 if use_dbl else 1
+
+    def _xor_topk_kernel(
+        logits_ref,
+        cand_vals_ref,
+        cand_ids_ref,
+        send_sems,
+        recv_sems,
+        in_sems,
+        in_buf,
+        v_buf,
+        i_buf,
+    ) -> None:
+        # The native mesh follows logical ranks for both routing and vocabulary shards.
+        me = lax.axis_index("model").astype(jnp.int32)
+        if world_size > 1:
+            barrier = pltpu.get_barrier_semaphore()
+            for d in range(1, world_size):
+                peer = lax.bitwise_xor(me, jnp.int32(d))
+                pl.semaphore_signal(
+                    barrier,
+                    device_id=(peer,),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+            pl.semaphore_wait(barrier, world_size - 1)
+
+        pos_tile = lax.broadcasted_iota(jnp.int32, (_TOKEN_BLOCK, aligned_width), 1)
+        org_count = jnp.clip(
+            org_vocab_size - me * org_vocab_padded_count,
+            0,
+            org_vocab_padded_count,
+        )
+        added_start = org_vocab_size + me * added_width
+        added_count = jnp.clip(global_vocab_size - added_start, 0, added_width)
+        added_pos = pos_tile - org_vocab_padded_count
+        valid = (pos_tile < org_count) | (
+            (added_pos >= 0) & (added_pos < added_count)
+        )
+        rank_base = me * aligned_width
+
+        def _start_in(ti, isl: int) -> None:
+            pltpu.make_async_copy(
+                logits_ref.at[pl.ds(ti * _TOKEN_BLOCK, _TOKEN_BLOCK), :],
+                in_buf.at[isl],
+                in_sems.at[isl],
+            ).start()
+
+        def _wait_in(ti, isl: int) -> None:
+            pltpu.make_async_copy(
+                logits_ref.at[pl.ds(ti * _TOKEN_BLOCK, _TOKEN_BLOCK), :],
+                in_buf.at[isl],
+                in_sems.at[isl],
+            ).wait()
+
+        def _push_slot(t0, v_pad, i_pad, isl: int) -> None:
+            v_buf[isl] = v_pad
+            i_buf[isl] = i_pad
+            sv_idx = 2 * isl
+            si_idx = 2 * isl + 1
+            pltpu.make_async_copy(
+                v_buf.at[isl],
+                cand_vals_ref.at[me, pl.ds(t0, _TOKEN_BLOCK), :],
+                recv_sems.at[0],
+            ).start()
+            pltpu.make_async_copy(
+                i_buf.at[isl],
+                cand_ids_ref.at[me, pl.ds(t0, _TOKEN_BLOCK), :],
+                recv_sems.at[1],
+            ).start()
+            for d in hop_ds:
+                peer = lax.bitwise_xor(me, jnp.int32(d))
+                pltpu.make_async_remote_copy(
+                    v_buf.at[isl],
+                    cand_vals_ref.at[me, pl.ds(t0, _TOKEN_BLOCK), :],
+                    send_sem=send_sems.at[sv_idx],
+                    recv_sem=recv_sems.at[0],
+                    device_id=(peer,),
+                    device_id_type=pl.DeviceIdType.MESH,
+                ).start()
+                pltpu.make_async_remote_copy(
+                    i_buf.at[isl],
+                    cand_ids_ref.at[me, pl.ds(t0, _TOKEN_BLOCK), :],
+                    send_sem=send_sems.at[si_idx],
+                    recv_sem=recv_sems.at[1],
+                    device_id=(peer,),
+                    device_id_type=pl.DeviceIdType.MESH,
+                ).start()
+
+        def _wait_sends(isl: int) -> None:
+            if world_size <= 1:
+                return
+            sv = pltpu.make_async_copy(
+                v_buf.at[isl], v_buf.at[isl], send_sems.at[2 * isl]
+            )
+            si = pltpu.make_async_copy(
+                i_buf.at[isl], i_buf.at[isl], send_sems.at[2 * isl + 1]
+            )
+            for _ in range(world_size - 1):
+                sv.wait()
+                si.wait()
+
+        def _compute_tile(tile_vals):
+            masked = jnp.where(valid, tile_vals, -jnp.inf)
+            lv, li = _bitonic_top64(
+                masked.astype(jnp.float32),
+                pos_tile,
+                exact_tie_break=exact_tie_break,
+            )
+            v_pad = jnp.pad(
+                lv.astype(logits_ref.dtype),
+                ((0, 0), (0, _DMA_WIDTH - MAX_DISTRIBUTED_TOP_K)),
+                constant_values=-jnp.inf,
+            )
+            i_pad = jnp.pad(
+                li + rank_base,
+                ((0, 0), (0, _DMA_WIDTH - MAX_DISTRIBUTED_TOP_K)),
+            )
+            return v_pad, i_pad
+
+        if use_dbl:
+            _start_in(0, 0)
+
+            def _dbl_step(ti, _):
+                t0 = ti * _TOKEN_BLOCK
+                isl = lax.bitwise_and(ti, jnp.int32(1))
+                nxt = jnp.int32(1) - isl
+
+                @pl.when(ti + 1 < n_tiles)
+                def _pf():
+                    lax.cond(
+                        nxt == 0,
+                        lambda: _start_in(ti + 1, 0),
+                        lambda: _start_in(ti + 1, 1),
+                    )
+
+                lax.cond(
+                    isl == 0,
+                    lambda: _wait_in(ti, 0),
+                    lambda: _wait_in(ti, 1),
+                )
+                v_pad, i_pad = _compute_tile(in_buf[isl])
+
+                @pl.when(ti >= 2)
+                def _ws():
+                    lax.cond(isl == 0, lambda: _wait_sends(0), lambda: _wait_sends(1))
+
+                lax.cond(
+                    isl == 0,
+                    lambda: _push_slot(t0, v_pad, i_pad, 0),
+                    lambda: _push_slot(t0, v_pad, i_pad, 1),
+                )
+                return None
+
+            lax.fori_loop(0, n_tiles, _dbl_step, None)
+            _wait_sends(0)
+            _wait_sends(1)
+        else:
+
+            def _single_step(ti, _):
+                t0 = ti * _TOKEN_BLOCK
+                _start_in(ti, 0)
+                _wait_in(ti, 0)
+                v_pad, i_pad = _compute_tile(in_buf[0])
+                _push_slot(t0, v_pad, i_pad, 0)
+                _wait_sends(0)
+                return None
+
+            lax.fori_loop(0, n_tiles, _single_step, None)
+
+        tv = pltpu.make_async_copy(
+            cand_vals_ref.at[0, pl.ds(0, _TOKEN_BLOCK), :],
+            cand_vals_ref.at[0, pl.ds(0, _TOKEN_BLOCK), :],
+            recv_sems.at[0],
+        )
+        ti_r = pltpu.make_async_copy(
+            cand_ids_ref.at[0, pl.ds(0, _TOKEN_BLOCK), :],
+            cand_ids_ref.at[0, pl.ds(0, _TOKEN_BLOCK), :],
+            recv_sems.at[1],
+        )
+        for _ in range(n_tiles * world_size):
+            tv.wait()
+            ti_r.wait()
+
     candidate_shape = (world_size, padded_tokens, _DMA_WIDTH)
-    output_specs = (
-        pl.BlockSpec(memory_space=pltpu.HBM),
-        pl.BlockSpec(memory_space=pltpu.HBM),
-    )
-    scratch_shapes = (
-        pltpu.SemaphoreType.DMA((12,)),
-        pltpu.SemaphoreType.DMA((12,)),
-        pltpu.VMEM((_TOKEN_BLOCK, _DMA_WIDTH), local_logits.dtype),
-        pltpu.VMEM((_TOKEN_BLOCK, _DMA_WIDTH), jnp.int32),
-        pltpu.VMEM((_TOKEN_BLOCK, _DMA_WIDTH), local_logits.dtype),
-        pltpu.VMEM((_TOKEN_BLOCK, _DMA_WIDTH), jnp.int32),
-        pltpu.VMEM((_TOKEN_BLOCK, _DMA_WIDTH), local_logits.dtype),
-        pltpu.VMEM((_TOKEN_BLOCK, _DMA_WIDTH), jnp.int32),
-    )
+    vmem_mb = 48 if dbl_bytes > 20 * (1 << 20) else 32
     return pl.pallas_call(
-        kernel,
+        _xor_topk_kernel,
+        grid=(1,),
         out_shape=(
             jax.ShapeDtypeStruct(candidate_shape, local_logits.dtype),
             jax.ShapeDtypeStruct(candidate_shape, jnp.int32),
         ),
-        grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=0,
-            grid=(padded_tokens // _TOKEN_BLOCK,),
-            in_specs=(
-                pl.BlockSpec(
-                    (_TOKEN_BLOCK, aligned_width),
-                    lambda tile: (tile, 0),
-                    memory_space=pltpu.VMEM,
-                ),
-            ),
-            out_specs=output_specs,
-            scratch_shapes=scratch_shapes,
+        in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+        out_specs=[
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+        ],
+        scratch_shapes=[
+            pltpu.SemaphoreType.DMA((2 * nsl,)),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((nsl,)),
+            pltpu.VMEM((nsl, _TOKEN_BLOCK, aligned_width), local_logits.dtype),
+            pltpu.VMEM((nsl, _TOKEN_BLOCK, _DMA_WIDTH), local_logits.dtype),
+            pltpu.VMEM((nsl, _TOKEN_BLOCK, _DMA_WIDTH), jnp.int32),
+        ],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            collective_id=23 if world_size > 1 else None,
+            vmem_limit_bytes=vmem_mb * (1 << 20),
+            disable_bounds_checks=True,
         ),
-        name=f"distributed_topk_ring_tp{world_size}",
-    )(local_logits)
+        name=f"distributed_topk_xor_tp{world_size}",
+    )(logits_in)
 
 
 def distributed_top_k(
@@ -687,7 +669,7 @@ def distributed_top_k(
     exact_tie_break = (k == 1) or envs.SGLANG_TPU_DISTRIBUTED_GREEDY_TOPK.get()
     tokens, local_width = local_logits.shape
     aligned_width = _ceil_multiple(local_width, _VOCAB_ALIGNMENT)
-    candidate_values, candidate_indices = _ring_candidates(
+    candidate_values, candidate_indices = _xor_candidates(
         local_logits,
         world_size=world_size,
         org_vocab_size=org_vocab_size,
