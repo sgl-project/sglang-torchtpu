@@ -1015,10 +1015,12 @@ class RaidenPoolTransfer:
         copies_per_page = max(1, pool_count * dst_attn_tp)
         return max(1, _TPU_SYNC_MAX_TRANSFER_COPIES // copies_per_page)
 
-    def _cap_closing(self, room, full: list[int]) -> None:
+    def _cap_closing(self, room, full: list[int], *, at_result: bool) -> None:
         """Offer what a closing transfer would hold beyond the per-transfer
-        page cap as sequential parts of that many pages. Hold the manager's
-        state lock."""
+        page cap as sequential parts of that many pages. Past the room's
+        result point (``at_result``) its forwards have completed, so the parts
+        take no writer fence; before it (closed early) they wait for writers
+        of their pages. Hold the manager's state lock."""
         cap = self._transfer_page_cap(room)
         offered = self.early.get(room, {}).get("offered", 0)
         if not cap or self.stripe is not None or len(full) - offered <= cap:
@@ -1028,7 +1030,9 @@ class RaidenPoolTransfer:
         state["pending"] = None
         while len(full) - state["offered"] > cap:
             start = state["offered"]
-            self._add_part(state, start, full[start : start + cap])
+            pages = full[start : start + cap]
+            fence = None if at_result else self._writer_fence(pages)
+            self._add_part(state, start, pages, fence=fence)
 
     def _prefix_pages(self, room) -> int:
         """Pages of the request the decode already holds (its radix cache).
@@ -1064,7 +1068,9 @@ class RaidenPoolTransfer:
             )
         return prefix_len // page_tokens
 
-    def _close(self, room, full: list[int], side: list[int], aux: bytes) -> None:
+    def _close(
+        self, room, full: list[int], side: list[int], aux: bytes, *, at_result: bool
+    ) -> None:
         """Make the room's closing transfer, and the parts a long one is cut
         into, from the pages after the decode's prefix. Hold the manager's
         state lock."""
@@ -1075,8 +1081,9 @@ class RaidenPoolTransfer:
                 f"covers the request's {len(full)}"
             )
         full = full[skip:]
-        self._cap_closing(room, full)
+        self._cap_closing(room, full, at_result=at_result)
         self.sent[room] = self._closing_entry(room, full, side, aux)
+        self.sent[room]["at_result"] = at_result
 
     def _close_again(self, room) -> None:
         """Close the room again once its first consumer names a prefix: a
@@ -1092,6 +1099,7 @@ class RaidenPoolTransfer:
             list(self.manager._prefill.send_blocks.get(room, [])),
             item["side"],
             item["aux"],
+            at_result=item.get("at_result", False),
         )
 
     def _dst_attn_tp(self, room) -> int:
@@ -1551,6 +1559,7 @@ class RaidenPoolTransfer:
                     # Closed early: check its pages, and give a last-stage share
                     # sent without first-token metadata the result point's.
                     item = self.sent[room]
+                    item["at_result"] = True
                     if item["full"] != full[item["start"] :] or item["side"] != side:
                         mismatch = (
                             f"the pages registered before the result point "
@@ -1564,7 +1573,7 @@ class RaidenPoolTransfer:
                         late_aux = True
                 else:
                     try:
-                        self._close(room, full, side, aux)
+                        self._close(room, full, side, aux, at_result=True)
                     except ValueError as error:
                         mismatch = str(error)
                         self._abort_room(room, mismatch)

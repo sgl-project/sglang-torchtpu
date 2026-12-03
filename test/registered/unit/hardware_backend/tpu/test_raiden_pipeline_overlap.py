@@ -541,18 +541,37 @@ def test_early_close_waits_for_a_fenced_early_part(world):
     assert not world.decode.manager._failed
 
 
-def test_capped_closing_parts_take_no_writer_fence(world):
-    """Parts cut from a long closing transfer come after the result point, when
-    the room's forwards have completed; a later forward that may write any page
-    does not hold them."""
+def test_capped_closing_parts_past_the_result_point_take_no_writer_fence(world):
+    """Parts cut from a long closing transfer at the result point come after
+    the room's forwards have completed; a later forward that may write any
+    page does not hold them."""
     s = world.stages[0]
     s.max_transfer_pages = 4
     s.record_writes(Fence(), None)
     with s.lock:
-        s._cap_closing(ROOM, list(range(10, 21)))
+        s._cap_closing(ROOM, list(range(10, 21)), at_result=True)
     parts = s.early[ROOM]["parts"]
     assert [part["start"] for part in parts] == [0, 4]
     assert all(part["fence"] is None for part in parts)
+
+
+def test_capped_parts_of_an_early_close_wait_for_their_writers(world):
+    """A share closed early is cut again when the first consumer request
+    arrives, before the result point: those parts wait for the forwards that
+    may still write their pages."""
+    s = world.stages[0]
+    s.early_close = True
+    blocks = list(range(10, 21))
+    prefill_pages(s, blocks)
+    s.close_early(ROOM, blocks, [30])
+    s.max_transfer_pages = 4
+    writer = Fence()
+    s.record_writes(writer, None)
+    with s.lock, s.manager._state_lock:
+        s._close_again(ROOM)
+    parts = s.early[ROOM]["parts"]
+    assert [part["start"] for part in parts] == [0, 4]
+    assert all(part["fence"] is writer for part in parts)
 
 
 def test_early_parts_alone_start_the_fence_worker(world, monkeypatch):
