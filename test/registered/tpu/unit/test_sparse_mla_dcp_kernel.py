@@ -33,7 +33,13 @@ import ml_dtypes
 import numpy as np
 
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.attention.pallas.mla_sparse_dcp import sparse_mla_attention_dcp
+from sglang_tpu.attention.pallas.mla_sparse.owned_rows_kernel_dcp import (
+    owned_rows_kernel_dcp,
+)
+from sglang_tpu.attention.pallas.mla_sparse_dcp import (
+    localize_topk,
+    sparse_mla_attention_dcp,
+)
 from sglang_tpu.attention.pallas.mla_sparse_fused import (
     NOPE_DIM,
     ROPE_DIM,
@@ -138,7 +144,16 @@ class TestSparseMlaDcpKernel(CustomTestCase):
         }
 
     def _step(
-        self, layout, caches, q_lens, kv_lens, *, is_decode, seed, zero_rope=True
+        self,
+        layout,
+        caches,
+        q_lens,
+        kv_lens,
+        *,
+        is_decode,
+        seed,
+        zero_rope=True,
+        owned_width=0,
     ):
         rng = np.random.default_rng(seed)
         bucket = sum(q_lens)
@@ -202,6 +217,7 @@ class TestSparseMlaDcpKernel(CustomTestCase):
                 k_scale=1.0,
                 dcp_size=_DCP,
                 zero_rope=zero_rope,
+                owned_width=owned_width,
             )
             caches[rank] = (nope, rope)
             outs.append(np.asarray(out, np.float32))
@@ -229,7 +245,7 @@ class TestSparseMlaDcpKernel(CustomTestCase):
                         stripes[rank][page, slot], full[full_page, pos % _PAGE]
                     )
 
-    def _run_sequence(self, *, zero_rope: bool):
+    def _run_sequence(self, *, zero_rope: bool, owned_width: int = 0):
         # First extend fills 2+ widened pages for seq 0 and <1 widened page for
         # seq 1 (so ranks 1-3 own none of seq 1's first keys). A second extend
         # over the cached prefix exercises reading history across stripes,
@@ -241,7 +257,14 @@ class TestSparseMlaDcpKernel(CustomTestCase):
         layout = _Layout(dec_kv)
         caches = self._make_caches(layout, zero_rope=zero_rope)
         self._step(
-            layout, caches, ext1_q, ext1_q, is_decode=False, seed=0, zero_rope=zero_rope
+            layout,
+            caches,
+            ext1_q,
+            ext1_q,
+            is_decode=False,
+            seed=0,
+            zero_rope=zero_rope,
+            owned_width=owned_width,
         )
         self._step(
             layout,
@@ -251,6 +274,7 @@ class TestSparseMlaDcpKernel(CustomTestCase):
             is_decode=False,
             seed=1,
             zero_rope=zero_rope,
+            owned_width=owned_width,
         )
         self._step(
             layout,
@@ -260,6 +284,7 @@ class TestSparseMlaDcpKernel(CustomTestCase):
             is_decode=True,
             seed=2,
             zero_rope=zero_rope,
+            owned_width=owned_width,
         )
 
     def test_extend_then_decode(self):
@@ -267,6 +292,70 @@ class TestSparseMlaDcpKernel(CustomTestCase):
 
     def test_extend_then_decode_with_rope(self):
         self._run_sequence(zero_rope=False)
+
+    def test_extend_then_decode_owned_width(self):
+        # 64-aligned extend bucket so sparse_attention_owned_rows_dcp triggers.
+        ext1_q = [128, 64]
+        ext2_q = [64, 64]
+        ext2_kv = [a + b for a, b in zip(ext1_q, ext2_q)]
+        layout = _Layout(ext2_kv)
+        caches = self._make_caches(layout, zero_rope=True)
+        self._step(
+            layout,
+            caches,
+            ext1_q,
+            ext1_q,
+            is_decode=False,
+            seed=10,
+            zero_rope=True,
+            owned_width=128,
+        )
+        self._step(
+            layout,
+            caches,
+            ext2_q,
+            ext2_kv,
+            is_decode=False,
+            seed=11,
+            zero_rope=True,
+            owned_width=128,
+        )
+
+    def test_owned_rows_kernel_dcp_matches_localize_topk(self):
+        rng = np.random.default_rng(77)
+        num_tokens, width, kpool, dcp_size = 16, 256, 4, 4
+        # Build realistic kpool=4 rows: full 4-token pools + open-pool tail (0..3).
+        rows = np.full((num_tokens, width), -1, dtype=np.int32)
+        for t in range(num_tokens):
+            if t == 0:
+                continue  # all-padding row
+            n_pools = int(rng.integers(1, width // kpool - 1))
+            pools = rng.choice(256, size=n_pools, replace=False)
+            for j, p in enumerate(pools):
+                rows[t, j * kpool : (j + 1) * kpool] = p * kpool + np.arange(kpool)
+            tail_len = t % kpool
+            if tail_len:
+                base = 300 * kpool
+                rows[t, n_pools * kpool : n_pools * kpool + tail_len] = (
+                    base + np.arange(tail_len)
+                )
+        for rank in range(dcp_size):
+            want, want_owns = localize_topk(
+                jnp.asarray(rows),
+                jnp.asarray(rank, jnp.int32),
+                dcp_size=dcp_size,
+                interleave_size=_PAGE,
+            )
+            got, got_owns = owned_rows_kernel_dcp(
+                jnp.asarray(rows),
+                jnp.asarray([rank], jnp.int32),
+                page_size=_PAGE,
+                dcp_size=dcp_size,
+                group=kpool,
+                out_width=width,
+            )
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+            np.testing.assert_array_equal(np.asarray(got_owns), np.asarray(want_owns))
 
 
 if __name__ == "__main__":
