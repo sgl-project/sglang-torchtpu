@@ -2401,9 +2401,22 @@ def _k2_chip_sharded_3scope_kernel(
 
             def _run_b3_scope3(*shared_bkv_refs) -> None:
                 rpad_q_vmem, rpad_gate_vmem, bkv_vmem_ref = shared_bkv_refs
+                # Wave-46 (w62): on TP=8 3-scope (r_pair>=32), enable during_in_ici_fn=_start_bkv
+                # when rpa_short_cfg is None (zero @pl.when hazard) for all 512B pairs (-8.02/-7.93
+                # us SWA+SWA, -4.10..-4.44 us FUL+SWA, 6/6, 0-ULP) and D2 hetero Full+SWA pairs
+                # (-3.98..-4.17 us, 6/6, 0-ULP), keeping D2 SWA+SWA & short_full on after_qkv_fn.
+                is_hetero_pair = (rpa_sliding_window_a is None) != (rpa_sliding_window_b is None)
+                tp8_b3_after_qkv = (
+                    world_size == 8
+                    and r_pair >= 32
+                    and (
+                        (rpa_short_cfg is not None)
+                        or (rpa_kv_pack_dense2 and not is_hetero_pair)
+                    )
+                )
                 use_bkv_in_ici = (
                     (world_size != 16 or rpa_cfg.num_slots <= 4)
-                    and not (world_size == 8 and r_pair >= 32)
+                    and not tp8_b3_after_qkv
                 )
 
                 def _run_b2_inner(*b2_refs):
@@ -2442,7 +2455,12 @@ def _k2_chip_sharded_3scope_kernel(
                         rpad_gate_vmem,
                         after_qkv_fn=None if use_bkv_in_ici else _start_bkv,
                         during_in_ici_fn=_start_bkv if use_bkv_in_ici else None,
-                        during_in_ici_early=(use_bkv_in_ici and world_size == 16 and r_pair >= 16),
+                        # Wave-46 (w62): on TP=16 B=256 (r_pair>=32, paired with w59 L2 FP8 &
+                        # bridges-w51 d2d2_qkv), keeping during_in_ici_early=False avoids starving
+                        # B2 w_qkv/w_gate DMAs (-9.84 us 1k, -4.04 us 8k, -7.10 us SWA+SWA, 0-ULP).
+                        during_in_ici_early=(
+                            use_bkv_in_ici and world_size == 16 and r_pair >= 16 and rows < 256
+                        ),
                     )
                     return pre_holder[0]
 
