@@ -528,11 +528,29 @@ def _sort_local_packed_lhs_indices(
                 return jnp.pad(raw_tok, (0, n_flat - raw_tok.shape[0]))
             return raw_tok
 
+        def _sort_o_mid(_):
+            if int(o_mid.shape[0]) not in (65536, 131072):
+                return _decode_sorted(jnp.sort(o_mid))
+            from .routing_pallas import pallas_bitonic_sort_decode_large_keys
+
+            raw_tok = pallas_bitonic_sort_decode_large_keys(
+                o_mid,
+                my_id,
+                num_tokens=num_tokens,
+                chunk_size=chunk_size,
+                ep_size=ep_size,
+                num_local_experts=num_local_experts,
+                rotate_rs=rotate_rs,
+            )
+            if raw_tok.shape[0] < n_flat:
+                return jnp.pad(raw_tok, (0, n_flat - raw_tok.shape[0]))
+            return raw_tok
+
         return jax.lax.switch(
             tier,
             (
                 _sort_o32,
-                lambda _: _decode_sorted(jnp.sort(o_mid)),
+                _sort_o_mid,
                 lambda _: _decode_sorted(jnp.sort(_build_full_packed())),
             ),
             operand=None,
