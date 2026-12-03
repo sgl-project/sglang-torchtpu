@@ -985,7 +985,10 @@ class RaidenPoolTransfer:
         replies = self.replies.get(room)
         if not replies:
             return 0
-        dst_attn_tp = self._dst_attn_tp(room)
+        dst_attn_tp = max(
+            (int(meta.get("attn_tp_size") or 1) for meta in replies.values()),
+            default=1,
+        )
         pool_count = max(
             (int(meta.get("pool_count") or 0) for meta in replies.values()),
             default=0,
