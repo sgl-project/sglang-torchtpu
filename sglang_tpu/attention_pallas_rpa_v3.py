@@ -618,7 +618,11 @@ def _invoke_v3_kernel(
                 and num_q_tokens >= 512
             ):
                 bkv_sz = 32768
-                if bq_sz > 4096:
+                if bq_sz > 4096 and not (
+                    is_tp16_sq_target
+                    and queries is not None
+                    and "float8_e4m3fn" in str(queries.dtype)
+                ):
                     bq_sz = 4096
             elif (
                 is_lc_full

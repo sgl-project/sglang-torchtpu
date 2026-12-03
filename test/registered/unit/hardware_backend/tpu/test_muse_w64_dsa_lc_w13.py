@@ -94,6 +94,55 @@ class MuseW64DsaLcW13Test(unittest.TestCase):
                 self.assertEqual(cap["_prefill_topk_k_pair"], 32)
                 self.assertEqual(cap["_prefill_topk_k1_bq"], exp_k1b)
 
+        for r_tag, q_dt, exp_bq in (
+            ("tp16_bf16_bq8k_clamped", jnp.bfloat16, 4096),
+            ("tp16_fp8q_bq8k_allowed", jnp.float8_e4m3fn, 8192),
+        ):
+            with self.subTest(bq8k_gate=r_tag):
+                m_q = type("_Q", (), {"shape": (1, 24576, 4, 2, 128), "dtype": q_dt, "ndim": 5})()
+                m_k = type("_K", (), {"shape": (24576, 1, 4, 128), "dtype": jnp.float8_e4m3fn, "ndim": 4})()
+                m_kvc = type("_KVC", (), {"shape": (544, 128, 1, 4, 128), "dtype": jnp.float8_e4m3fn})()
+                m_pi = type("_PI", (), {"shape": (64 * 544,), "dtype": jnp.int32})()
+                m_kl = type("_KL", (), {"shape": (64,), "dtype": jnp.int32})()
+                m_cq = type("_CQ", (), {"shape": (65,), "dtype": jnp.int32})()
+                m_dist = type("_D", (), {"shape": (3,), "dtype": jnp.int32})()
+                with patch.dict(
+                    os.environ,
+                    {
+                        "SGLANG_TPU_KV_PACK_DENSE2": "0",
+                        "SGLANG_TPU_RPA_V3_PREFILL_KERNEL_MODE": "m0_ring_fuse",
+                        "SGLANG_TPU_RPA_V3_PREFILL_W9": "1",
+                        "SGLANG_TPU_RPA_V3_TP16_SQ": "1",
+                        "SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "bq8192,bkv32768",
+                        "SGLANG_TPU_RPA_V3_PREFILL_TOPK_SLICES": "16",
+                        "SGLANG_TPU_RPA_V3_PREFILL_TOPK_QSTRIDE": "64",
+                    },
+                    clear=False,
+                ):
+                    attn_v3._invoke_v3_kernel(
+                        _fake_rpa,
+                        queries=m_q,
+                        keys=m_k,
+                        values=None,
+                        kv_cache_fused=m_kvc,
+                        kv_lens=m_kl,
+                        page_indices=m_pi,
+                        cu_q_lens=m_cq,
+                        cu_kv_lens=m_cq,
+                        distribution=m_dist,
+                        attention_sink=None,
+                        sm_scale=0.125,
+                        sliding_window=None,
+                        soft_cap=None,
+                        k_scale=1.0,
+                        v_scale=1.0,
+                        prepared_inputs=True,
+                        skip_decode=True,
+                        a3_out_layout=2,
+                        kv_pack_bd4=True,
+                    )
+                self.assertEqual(cap["m_block_sizes"], (exp_bq, 32768, 256, 512))
+
         interp = pltpu.InterpretParams(detect_races=True, uninitialized_memory="nan")
         rng = np.random.default_rng(6413)
         opts_base = frozenset({
