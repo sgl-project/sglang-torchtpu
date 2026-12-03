@@ -5417,7 +5417,8 @@ def test_w49_pipeline_b1_b2_in_kernel_xor1_ag_routing_and_fallback():
             ).lower(lowering_platforms=("tpu",)).compile()
             return c_aot.as_text()
 
-    for t_loc_16, exp_nw in ((1536, 5), (2048, 6), (3072, 6)):
+    for t_loc_16 in (1536, 2048, 3072):
+        exp_nw = len(pipeline.resolve_b2_ag_wave_schedule(t_loc_16 // 128, 16))
         hlo16 = _compile_pipe("tpu7x=2x2x2", 16, t_loc_16, "auto")
         assert (
             f"pallas_fused_b1_b2_bf16_hilo_pre_fp8_full_bm128_f256_dbl_outfp8_s8_ag16_nw{exp_nw}"
@@ -5433,7 +5434,19 @@ def test_w49_pipeline_b1_b2_in_kernel_xor1_ag_routing_and_fallback():
     assert "_r0_256_" in hlo16_leg and "_r1280_1536_" in hlo16_leg and "_ag16_nw" not in hlo16_leg
 
     hlo8_auto = _compile_pipe("tpu7x=2x2x1", 8, 2048, "auto")
-    assert "_r0_512_" in hlo8_auto and "_ag8_nw" not in hlo8_auto
+    exp_nw8 = len(pipeline.resolve_b2_ag_wave_schedule(2048 // 128, 8))
+    assert (
+        f"pallas_fused_b1_b2_bf16_hilo_pre_fp8_full_bm128_f256_dbl_outfp8_s8_ag8_nw{exp_nw8}"
+        in hlo8_auto
+    )
+    entry8 = re.search(r"ENTRY .*?\{(.*?)\n\}", hlo8_auto, re.S)
+    eb8 = entry8.group(1) if entry8 else hlo8_auto
+    assert sum(1 for l in eb8.splitlines() if "f8e4m3fn" in l and "dynamic-update-slice" in l) == 0
+    assert sum(1 for l in eb8.splitlines() if "f8e4m3fn" in l and "all-gather" in l) == 0
+    assert sum(1 for l in eb8.splitlines() if "f8e4m3fn" in l and "reshape(" in l) == 0
+
+    hlo8_leg = _compile_pipe("tpu7x=2x2x1", 8, 2048, "legacy")
+    assert "_r0_512_" in hlo8_leg and "_ag8_nw" not in hlo8_leg
 
     # 3. 16-dev race-detected CPU Interpret 0-ULP parity: 'auto' (fused XOR1_AG) vs 'legacy' (multi-chunk)
     # across both FUSED_B1_B2=4 (fp8_wpool=True, bf16_hilo_pre) and FUSED_B1_B2=3 (fp8_wpool=False, bf16_hilo).

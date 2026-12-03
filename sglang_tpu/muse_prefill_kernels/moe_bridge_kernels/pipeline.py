@@ -2419,7 +2419,7 @@ def fused_moe_full_bridge_and_ffn(
             and (
                 _pipe_chunks_spec == "fused"
                 or (
-                    ep_size == 16
+                    ep_size in (8, 16)
                     and (
                         _pipe_chunks_spec == "auto"
                         or (
