@@ -3551,6 +3551,7 @@ def resolve_step_c_rpa_plan(
     allow_large_b: bool | None = None,
     world_size: int | None = None,
     k2_fused: bool = False,
+    k2_hetero_full_swa: bool = False,
 ):
     """Resolve Step (c) RPAd config, ``one_block_per_seq``, ``bkv_slot_pages``, and ``use_grp_vec``."""
     from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
@@ -3963,11 +3964,41 @@ def resolve_step_c_rpa_plan(
             and ("s3" not in raw_toks)
             and ("s2" not in raw_toks)
         )
+        # Wave-45 (w61): on TP=16 BD4 B=256 heterogeneous Full(ring4k)+SWA K=2 pairs, promoting
+        # the SWA layer to g=16 s=3 (15 MiB <= wide_grp_limit, unsplit) saves -10.30..-12.53
+        # us/pair (-1.41%..-2.21%, 6/6, 0-ULP) across kv_len={1024, 2048, 8704}; keep SWA+SWA
+        # pairs and B<=128 at g=8 s=4 (avoiding +5.1..+6.4 us/pair 2k/8k SWA+SWA regressions).
+        bd4_ful_swa_g16 = (
+            k2_fused
+            and k2_hetero_full_swa
+            and kv_pack_bd4
+            and (sliding_window is not None)
+            and one_block_per_seq
+            and (not cfg_rpa.fp8_dots)
+            and eff_b == 256
+            and int(world_size or 0) == 16
+            and bool(allow_large_b)
+            and cfg_rpa.num_slots >= 3
+            and cfg_rpa.swabatch_group_size >= 4
+            and not (
+                raw_toks
+                & {"nobatch16", "nobatch8", "nobatch4", "b1", "b2", "batch8", "b8", "s4", "s2"}
+            )
+        )
+        if bd4_ful_swa_g16 and cfg_rpa.swabatch_group_size < 16:
+            cfg_rpa = dataclasses.replace(cfg_rpa, swabatch_group_size=16)
         grp_cands = []
-        for g in ((4, 2) if d2_prefer_g4_s4 else (8, 4, 2)):
+        grp_order = (
+            (4, 2)
+            if d2_prefer_g4_s4
+            else ((16, 8, 4, 2) if bd4_ful_swa_g16 else (8, 4, 2))
+        )
+        for g in grp_order:
             if g > cfg_rpa.swabatch_group_size:
                 continue
-            if g == 8:
+            if g == 16:
+                slot_opts = (3,)
+            elif g == 8:
                 slot_opts = (
                     (4, 3)
                     if bd4_swa_s4
@@ -3995,18 +4026,26 @@ def resolve_step_c_rpa_plan(
             else:
                 slot_opts = (cfg_rpa.num_slots,)
             max_g_slots = (
-                4
-                if ((bd4_swa_s4 and g == 8) or (u512_b256_s4 and g == 4))
-                else cfg_rpa.num_slots
+                3
+                if (bd4_ful_swa_g16 and g == 16)
+                else (
+                    4
+                    if ((bd4_swa_s4 and g == 8) or (u512_b256_s4 and g == 4))
+                    else cfg_rpa.num_slots
+                )
             )
             for s in slot_opts:
                 if s <= max_g_slots and (s, g) not in grp_cands:
                     grp_cands.append((s, g))
         for cand_slots, cand_grp in grp_cands:
             max_c_slots = (
-                4
-                if ((bd4_swa_s4 and cand_grp == 8) or (u512_b256_s4 and cand_grp == 4))
-                else cfg_rpa.num_slots
+                3
+                if (bd4_ful_swa_g16 and cand_grp == 16)
+                else (
+                    4
+                    if ((bd4_swa_s4 and cand_grp == 8) or (u512_b256_s4 and cand_grp == 4))
+                    else cfg_rpa.num_slots
+                )
             )
             if (
                 cand_slots > max_c_slots
