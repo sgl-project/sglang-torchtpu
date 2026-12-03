@@ -1819,8 +1819,13 @@ def _moe_b2_all_gather(arr, *, axis_name: str, allow_auto: bool = True):
     if use_xor:
         from sglang_tpu.kernels.xor1_bridge_all_gather import xor1_bridge_all_gather
 
+        arr_2d = arr.reshape(-1, arr.shape[-1]) if arr.ndim > 2 else arr
         return xor1_bridge_all_gather(
-            arr, axis_name=axis_name, tiled=False, xy_torus=xy_torus
+            arr_2d, axis_name=axis_name, tiled=False, xy_torus=xy_torus
+        )
+    if arr.ndim == 3:
+        return jax.lax.all_gather(
+            arr, axis_name=axis_name, axis=0, tiled=True
         )
     return jax.lax.all_gather(
         arr[None, ...], axis_name=axis_name, axis=0, tiled=True
@@ -2549,7 +2554,11 @@ def fused_moe_full_bridge_and_ffn(
                         )
                     )
                     smid = smid_out
-                    i8_c = fp8_c.reshape(ck * k_grp, 128)
+                    i8_c = (
+                        fp8_c
+                        if (sc_c is None and fp8_c.ndim == 3)
+                        else fp8_c.reshape(ck * k_grp, 128)
+                    )
                     if sc_c is not None:
                         i8_c, smid, tk_u8_c, tk_w_c, sc_c = jax.lax.optimization_barrier(
                             (i8_c, smid, tk_u8_c, tk_w_c, sc_c)
