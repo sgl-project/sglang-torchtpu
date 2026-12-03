@@ -328,86 +328,96 @@ def test_compact_local_sort_all_tiers_and_100pct_skew_parity(
     all_one = np.full((t_global, 8), go_py, dtype=np.int32)
     cases.append(("all_single_expert_100pct", all_one, {2}))
 
-    seen_tiers: set[int] = set()
-    for name, arr_np, expected_tiers in cases:
-        g_ids = jnp.asarray(arr_np)
-        rel = arr_np.reshape(-1) - go_py
-        loc_total = int(np.sum((rel >= 0) & (rel < num_local_experts)))
-
-        with (
-            _tpu7x_cpu_context(interpret=True),
-            mock.patch.dict(
-                os.environ,
-                {
-                    "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
-                    "SGLANG_TPU_MUSE_KERNEL_SORTFREE_SCATTER": "1",
-                    "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": rot_env,
-                    "SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT": "0",
-                },
-            ),
-        ):
-            lhs_ref, *_ = compute_block_scatter_routing(
-                g_ids,
+    # Pre-compile each (compact_mode, use_precomp) CPU Interpret callable once across all 5
+    # distributions so Tier-1 64K Pallas Interpret compiles once per config instead of 5x.
+    with (
+        _tpu7x_cpu_context(interpret=True),
+        mock.patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+                "SGLANG_TPU_MUSE_KERNEL_SORTFREE_SCATTER": "1",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": rot_env,
+                "SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT": "0",
+            },
+        ),
+    ):
+        ref_fn = jax.jit(
+            lambda g: compute_block_scatter_routing(
+                g,
                 go_val,
                 me_val,
                 ep_size=ep_size,
                 num_local_experts=num_local_experts,
                 topk=8,
                 precomputed_counts=(dummy_gs, dummy_hdr, dummy_tr),
-            )
-            _, _, tier_val = pallas_compact_local_packed_keys(
-                g_ids,
+            )[0]
+        )
+        tier_fn = jax.jit(
+            lambda g: pallas_compact_local_packed_keys(
+                g,
                 go_val,
                 me_val,
                 num_local_experts=num_local_experts,
                 ep_size=ep_size,
                 rotate_rs=rotate_rs,
-            )
-
-        tier_int = int(tier_val)
-        assert tier_int in expected_tiers, (
-            f"{name} tg={t_global}: expected tier in {expected_tiers}, got {tier_int} "
-            f"(loc_total={loc_total})"
+            )[2]
         )
-        seen_tiers.add(tier_int)
-        lhs_ref_np = np.asarray(lhs_ref)
+        ref_results: list[tuple[str, jnp.ndarray, int, np.ndarray]] = []
+        seen_tiers: set[int] = set()
+        for name, arr_np, expected_tiers in cases:
+            g_ids = jnp.asarray(arr_np)
+            rel = arr_np.reshape(-1) - go_py
+            loc_total = int(np.sum((rel >= 0) & (rel < num_local_experts)))
+            lhs_ref = ref_fn(g_ids)
+            tier_val = tier_fn(g_ids)
+            tier_int = int(tier_val)
+            assert tier_int in expected_tiers, (
+                f"{name} tg={t_global}: expected tier in {expected_tiers}, got {tier_int} "
+                f"(loc_total={loc_total})"
+            )
+            seen_tiers.add(tier_int)
+            ref_results.append((name, g_ids, loc_total, np.asarray(lhs_ref)))
 
-        for compact_mode in (1, 2):
-            for counts_arg in ((dummy_gs, dummy_hdr, dummy_tr), None):
-                if rotate_rs and counts_arg is None:
-                    continue
-                with (
-                    _tpu7x_cpu_context(interpret=True),
-                    mock.patch.dict(
-                        os.environ,
-                        {
-                            "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
-                            "SGLANG_TPU_MUSE_KERNEL_SORTFREE_SCATTER": "1",
-                            "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": rot_env,
-                            "SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT": str(compact_mode),
-                        },
-                    ),
-                ):
-                    lhs_got, *_ = compute_block_scatter_routing(
-                        g_ids,
+    for compact_mode in (1, 2):
+        for counts_arg in ((dummy_gs, dummy_hdr, dummy_tr), None):
+            if rotate_rs and counts_arg is None:
+                continue
+            with (
+                _tpu7x_cpu_context(interpret=True),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+                        "SGLANG_TPU_MUSE_KERNEL_SORTFREE_SCATTER": "1",
+                        "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": rot_env,
+                        "SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT": str(compact_mode),
+                    },
+                ),
+            ):
+                got_fn = jax.jit(
+                    lambda g, _ca=counts_arg: compute_block_scatter_routing(
+                        g,
                         go_val,
                         me_val,
                         ep_size=ep_size,
                         num_local_experts=num_local_experts,
                         topk=8,
-                        precomputed_counts=counts_arg,
-                    )
-                lhs_got_np = np.asarray(lhs_got)
-                assert lhs_got_np.shape == lhs_ref_np.shape
-                # Every single index (including padded tail [loc_total:]) must be strictly in-bounds [0, t_global)!
-                assert int(lhs_got_np.min()) >= 0
-                assert int(lhs_got_np.max()) < t_global
-                assert np.array_equal(
-                    lhs_ref_np[:loc_total], lhs_got_np[:loc_total]
-                ), (
-                    f"Active lhs_indices mismatch on {name} tg={t_global} "
-                    f"mode={compact_mode} rot={rotate_rs} loc_total={loc_total}"
+                        precomputed_counts=_ca,
+                    )[0]
                 )
+                for name, g_ids, loc_total, lhs_ref_np in ref_results:
+                    lhs_got_np = np.asarray(got_fn(g_ids))
+                    assert lhs_got_np.shape == lhs_ref_np.shape
+                    # Every single index (including padded tail [loc_total:]) must be strictly in-bounds [0, t_global)!
+                    assert int(lhs_got_np.min()) >= 0
+                    assert int(lhs_got_np.max()) < t_global
+                    assert np.array_equal(
+                        lhs_ref_np[:loc_total], lhs_got_np[:loc_total]
+                    ), (
+                        f"Active lhs_indices mismatch on {name} tg={t_global} "
+                        f"mode={compact_mode} rot={rotate_rs} loc_total={loc_total}"
+                    )
 
     assert seen_tiers == {0, 1, 2}
 
@@ -2732,6 +2742,149 @@ def test_w43_kernel_d_step0_gfirst_and_m64_p34_parity_and_aot() -> None:
                     f"w43 kernel_d {topo_name} cs={cs_aot} imem={imem_d} > {imem_cap}"
                 )
                 del comp_d
+                jax.clear_caches()
+                py_gc.collect()
+    finally:
+        jax.clear_caches()
+        py_gc.collect()
+
+
+def test_w49_bitonic_sort_decode_large_keys_parity_and_aot() -> None:
+    """Verify pre-gmm-w49 Tier-1 64K/128K Pallas VMEM bitonic sort + decode:
+    1. Exact 0-ULP parity vs jnp.sort+decode for n in (65536, 131072), rotate_rs in (False, True),
+       and both pow2 (2048/4096) and div3 (3072) chunk_size under race-detect Interpret.
+    2. TPU7x AOT HLO on 2x2x1 (24K/32K) and 2x2x2 (24K/32K/48K): emits
+       pallas_bitonic_sort_decode_{65536,131072}, 0 stablehlo.scatter, compact IMEM.
+    """
+    jax = pytest.importorskip("jax")
+    import gc as py_gc
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.pipeline import (
+        compute_block_scatter_routing,
+    )
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.routing_pallas import (
+        pallas_bitonic_sort_decode_large_keys,
+    )
+
+    interp_params = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    rng = np.random.default_rng(20261249)
+
+    # 1. Direct 64K & 128K bitonic sort + decode 0-ULP parity under race-detect Interpret.
+    with _tpu7x_cpu_context(interpret=False):
+        with pytest.raises(ValueError, match="65536 or 131072"):
+            pallas_bitonic_sort_decode_large_keys(
+                jnp.zeros((32768,), dtype=jnp.int32),
+                jnp.int32(0),
+                num_tokens=16384,
+                chunk_size=2048,
+                ep_size=8,
+                num_local_experts=32,
+                rotate_rs=True,
+            )
+
+        for n_keys, ep_sz, t_loc, n_loc_e, rot_rs, my_id_i in (
+            (65536, 8, 3072, 32, True, 3),
+            (65536, 16, 1536, 16, False, 5),
+            (131072, 8, 4096, 32, True, 7),
+            (131072, 16, 3072, 16, True, 11),
+        ):
+            tot_tok = ep_sz * t_loc
+            tok_bits = max(1, (tot_tok - 1).bit_length())
+            tok_mask = (1 << tok_bits) - 1
+            sentinel = n_loc_e << tok_bits
+            n_active = int(n_keys * 0.65)
+            bkts = rng.integers(0, n_loc_e, size=n_active, dtype=np.int32)
+            toks = rng.integers(0, tot_tok, size=n_active, dtype=np.int32)
+            active_keys = (bkts << tok_bits) | toks
+            keys_np = np.concatenate(
+                [active_keys, np.full(n_keys - n_active, sentinel, dtype=np.int32)]
+            )
+            rng.shuffle(keys_np)
+
+            got = np.asarray(
+                pallas_bitonic_sort_decode_large_keys(
+                    jnp.asarray(keys_np),
+                    jnp.int32(my_id_i),
+                    num_tokens=tot_tok,
+                    chunk_size=t_loc,
+                    ep_size=ep_sz,
+                    num_local_experts=n_loc_e,
+                    rotate_rs=rot_rs,
+                    interpret=interp_params,
+                )
+            )
+            sk = np.sort(keys_np)
+            is_valid = sk < sentinel
+            raw_tok = sk & tok_mask
+            if rot_rs:
+                orig_c = (raw_tok // t_loc + my_id_i + 1) % ep_sz
+                ref = np.where(is_valid, orig_c * t_loc + (raw_tok % t_loc), 0).astype(np.int32)
+            else:
+                ref = np.where(is_valid, raw_tok, 0).astype(np.int32)
+            np.testing.assert_array_equal(got, ref)
+            jax.clear_caches()
+            py_gc.collect()
+
+    # 2. Full compute_block_scatter_routing TPU7x AOT HLO & IMEM checks (2x2x1 & 2x2x2).
+    try:
+        topo_4c = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+        topo_8c = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+    except Exception as exc:
+        pytest.skip(f"tpu7x AOT topology unavailable: {exc}")
+
+    rt_env = {
+        "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+        "SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": "2",
+    }
+    sd = jax.ShapeDtypeStruct
+    try:
+        with _tpu7x_cpu_context(interpret=False), mock.patch.dict(os.environ, rt_env):
+            for topo, ep_sz, tot_tok, n_loc_e, exp_tag, imem_cap in (
+                (topo_4c, 8, 24576, 32, "pallas_bitonic_sort_decode_65536_rot", 5_800_000),
+                (topo_4c, 8, 32768, 32, "pallas_bitonic_sort_decode_131072_rot", 6_200_000),
+                (topo_8c, 16, 24576, 16, "pallas_bitonic_sort_decode_65536_rot", 5_500_000),
+                (topo_8c, 16, 32768, 16, "pallas_bitonic_sort_decode_131072_rot", 6_200_000),
+                (topo_8c, 16, 49152, 16, "pallas_bitonic_sort_decode_131072_rot", 7_100_000),
+            ):
+                shd0 = jax.sharding.SingleDeviceSharding(topo.devices[0])
+                hdr_len = 2 + ep_sz + n_loc_e * ep_sz
+                comp = (
+                    jax.jit(
+                        lambda g, go, me, gs, hdr, tr, _ep=ep_sz, _el=n_loc_e: compute_block_scatter_routing(
+                            g,
+                            go,
+                            me,
+                            ep_size=_ep,
+                            num_local_experts=_el,
+                            topk=8,
+                            precomputed_counts=(gs, hdr, tr),
+                        )
+                    )
+                    .trace(
+                        sd((tot_tok, 8), jnp.int32, sharding=shd0),
+                        sd((), jnp.int32, sharding=shd0),
+                        sd((), jnp.int32, sharding=shd0),
+                        sd((ep_sz * n_loc_e,), jnp.int32, sharding=shd0),
+                        sd((hdr_len,), jnp.int32, sharding=shd0),
+                        sd((), jnp.int32, sharding=shd0),
+                    )
+                    .lower(lowering_platforms=("tpu",))
+                    .compile()
+                )
+                hlo = comp.as_text()
+                assert exp_tag in hlo, f"Missing {exp_tag} for EP={ep_sz} T={tot_tok}"
+                assert "stablehlo.scatter" not in hlo
+                imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
+                assert 0 < imem <= imem_cap, f"EP={ep_sz} T={tot_tok} imem={imem} > {imem_cap}"
+                del comp
                 jax.clear_caches()
                 py_gc.collect()
     finally:

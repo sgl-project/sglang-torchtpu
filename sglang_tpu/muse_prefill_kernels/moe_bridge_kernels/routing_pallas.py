@@ -1744,3 +1744,135 @@ def pallas_compact_local_packed_keys(
     else:
         out32, out_mid, flag_pad = res
     return out32.reshape(-1), out_mid.reshape(-1), flag_pad[0, 0]
+
+
+def pallas_bitonic_sort_decode_large_keys(
+    x_1d: jax.Array,
+    my_id: jax.Array,
+    *,
+    num_tokens: int,
+    chunk_size: int,
+    ep_size: int,
+    num_local_experts: int,
+    rotate_rs: bool,
+    interpret: bool | object = False,
+) -> jax.Array:
+    """Pallas VMEM bitonic sort + fused token decode for Tier-1 compacted keys (`64K`/`128K`).
+
+    Sorts `M in {4, 8}` contiguous `16,384`-key (`128x128`) blocks inside VMEM (`256-512 KB`)
+    using `lax.fori_loop` over block pairs to keep IMEM compact while eliminating XLA's
+    `70-112 us/L` `jnp.sort(o_mid)` fallback on skewed Muse Spark MoE layers (0-ULP).
+    """
+    from sglang_tpu.kernels.xor1_bridge_all_gather import (
+        _bitonic_n_tiles,
+        _make_bitonic_pack_decode_fns,
+    )
+
+    n = int(x_1d.shape[0])
+    if n not in (65536, 131072):
+        raise ValueError(f"Expected 65536 or 131072 compacted keys, got {n}")
+    n_blks = n // 16384  # 4 for 64K, 8 for 128K
+    log2_m = n_blks.bit_length() - 1
+    x_2d = x_1d.reshape(n // LANE, LANE)
+    me_sp = my_id.reshape(-1)[0:1].astype(jnp.int32)
+    _, _decode_tile = _make_bitonic_pack_decode_fns(
+        num_tokens=num_tokens,
+        chunk_size=chunk_size,
+        ep_size=ep_size,
+        num_local_experts=num_local_experts,
+        rotate_rs=rotate_rs,
+        mask_sentinel=True,
+    )
+
+    def _kern(me_ref, in_ref, out_ref):
+        me_val = me_ref[0]
+
+        def _phase1_pair(p, _):
+            r_asc = pl.multiple_of(p * 256, 8)
+            r_dsc = pl.multiple_of(p * 256 + 128, 8)
+            t_asc = _bitonic_n_tiles(
+                [in_ref[pl.ds(r_asc + b * 8, 8), :] for b in range(16)], 16, True
+            )
+            for b in range(16):
+                out_ref[pl.ds(r_asc + b * 8, 8), :] = t_asc[b]
+            t_dsc = _bitonic_n_tiles(
+                [in_ref[pl.ds(r_dsc + b * 8, 8), :] for b in range(16)], 16, False
+            )
+            for b in range(16):
+                out_ref[pl.ds(r_dsc + b * 8, 8), :] = t_dsc[b]
+            return _
+
+        lax.fori_loop(0, n_blks // 2, _phase1_pair, 0)
+
+        def _cmp_xchg_blocks(b0_idx: int, b1_idx: int, asc_dir: bool):
+            r0 = pl.multiple_of(b0_idx * 128, 8)
+            r1 = pl.multiple_of(b1_idx * 128, 8)
+
+            def _tile_cx(t, _):
+                off = pl.multiple_of(t * 8, 8)
+                a = out_ref[pl.ds(r0 + off, 8), :]
+                c = out_ref[pl.ds(r1 + off, 8), :]
+                if asc_dir:
+                    out_ref[pl.ds(r0 + off, 8), :] = jnp.minimum(a, c)
+                    out_ref[pl.ds(r1 + off, 8), :] = jnp.maximum(a, c)
+                else:
+                    out_ref[pl.ds(r0 + off, 8), :] = jnp.maximum(a, c)
+                    out_ref[pl.ds(r1 + off, 8), :] = jnp.minimum(a, c)
+                return _
+
+            lax.fori_loop(0, 16, _tile_cx, 0)
+
+        def _merge_blk(b_idx, asc_dir: bool, do_decode: bool):
+            rb = pl.multiple_of(b_idx * 128, 8)
+            tiles = [out_ref[pl.ds(rb + b * 8, 8), :] for b in range(16)]
+            merged = _bitonic_n_tiles(tiles, 16, asc_dir, start_k=13, end_k=14)
+            for b in range(16):
+                out_ref[pl.ds(rb + b * 8, 8), :] = (
+                    _decode_tile(merged[b], me_val) if do_decode else merged[b]
+                )
+
+        for k_blk in range(1, log2_m + 1):
+            is_final = k_blk == log2_m
+            grp = 1 << k_blk
+            for step_blk in range(k_blk - 1, -1, -1):
+                dist = 1 << step_blk
+                for b0 in range(n_blks):
+                    if (b0 & dist) == 0:
+                        b1 = b0 | dist
+                        asc_dir = True if is_final else ((b0 & grp) == 0)
+                        _cmp_xchg_blocks(b0, b1, asc_dir)
+            if is_final:
+                lax.fori_loop(
+                    0, n_blks, lambda m, u: (_merge_blk(m, True, True), u)[1], 0
+                )
+            else:
+                n_pairs_g = n_blks // (2 * grp)
+                for pg in range(n_pairs_g):
+                    base_even = pg * 2 * grp
+                    base_odd = base_even + grp
+                    lax.fori_loop(
+                        0,
+                        grp,
+                        lambda j, u, be=base_even, bo=base_odd: (
+                            _merge_blk(be + j, True, False),
+                            _merge_blk(bo + j, False, False),
+                            u,
+                        )[2],
+                        0,
+                    )
+
+    call_kw = dict(
+        out_shape=jax.ShapeDtypeStruct((n // LANE, LANE), jnp.int32),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(1,),
+            in_specs=(pl.BlockSpec(memory_space=pltpu.VMEM),),
+            out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+            scratch_shapes=(),
+        ),
+        compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
+        name=f"pallas_bitonic_sort_decode_{n}{'_rot' if rotate_rs else ''}",
+    )
+    if interpret is not False:
+        call_kw["interpret"] = interpret
+    return pl.pallas_call(_kern, **call_kw)(me_sp, x_2d).reshape(-1)
