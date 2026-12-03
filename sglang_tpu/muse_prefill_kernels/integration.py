@@ -86,6 +86,9 @@ class _Ops(NamedTuple):
     # Wave-11 fused single-chunk Ulysses ops (`7 -> 3` TorchTPU ops/layer on 1-chunk buckets).
     a1_ulysses_full: object = None
     a3_ulysses_full: object = None
+    # Wave-60 compact 2D Q/KV Ulysses ops (`pre-rpa-w51` / `dsa-lc-w10`, skipping pack kernel).
+    a1_ulysses_a2a_pack_chunk_2d: object = None
+    a1_ulysses_full_2d: object = None
     # Wave-16 rank-symmetric L61-pruned MoE entry/exit (prevents per-rank XLA DCE when chunks_128=(128,)).
     l61_moe_in: object = None
     l61_moe_out: object = None
@@ -1640,6 +1643,8 @@ def _ops(
     a3_ulysses_wo_2chunk_op = None
     a1_ulysses_full_op = None
     a3_ulysses_full_op = None
+    a1_ulysses_a2a_pack_chunk_2d_op = None
+    a1_ulysses_full_2d_op = None
     if causal_chunk_stream and a1_variant == "v10_sp":
         import jax.numpy as jnp
         from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1, kernel_a3
@@ -1681,7 +1686,7 @@ def _ops(
             )
             return q_3d, kv_3d, x_fp8_k
 
-        def a1_ul_a2a_pack_body(q_3d, kv_3d):
+        def _a1_ul_a2a_pack(q_3d, kv_3d, *, compact_2d: bool):
             tp_d_p, c_k, q_cols = q_3d.shape
             c_tok = tp_d_p * c_k
             q_2d = lax.all_to_all(
@@ -1690,6 +1695,8 @@ def _ops(
             kv_2d = lax.all_to_all(
                 kv_3d, _AXIS, split_axis=0, concat_axis=0, tiled=True
             ).reshape(c_tok, kv_3d.shape[-1])
+            if compact_2d:
+                return q_2d, kv_2d
             return kernel_a1.pallas_pack_ulysses_qkv_for_rpa(
                 q_2d,
                 kv_2d,
@@ -1697,6 +1704,12 @@ def _ops(
                 h_kv_local=h_kv_local,
                 tm=1024 if c_tok >= 16384 else 512,
             )
+
+        def a1_ul_a2a_pack_body(q_3d, kv_3d):
+            return _a1_ul_a2a_pack(q_3d, kv_3d, compact_2d=False)
+
+        def a1_ul_a2a_pack_2d_body(q_3d, kv_3d):
+            return _a1_ul_a2a_pack(q_3d, kv_3d, compact_2d=True)
 
         def a1_ul_gate_body(x_k, w_gate, w_gate_sc):
             x_fp8_k = _prep_ul_fp8_slice(x_k)
@@ -1709,10 +1722,14 @@ def _ops(
         def a3_ul_rev_a2a_body(raw_attn_k):
             c_tok, q_loc = raw_attn_k.shape
             c_k = c_tok // tp_d_ul
-            q_3d = kernel_a3.pallas_ulysses_norm_fp8_for_rev_a2a(
-                raw_attn_k,
-                head_norm_eps=head_norm_eps,
-                quantize_fp8=not ulysses_rev_bf16,
+            q_3d = (
+                raw_attn_k
+                if raw_attn_k.dtype == jnp.float8_e4m3fn
+                else kernel_a3.pallas_ulysses_norm_fp8_for_rev_a2a(
+                    raw_attn_k,
+                    head_norm_eps=head_norm_eps,
+                    quantize_fp8=not ulysses_rev_bf16,
+                )
             ).reshape(tp_d_ul, c_k, q_loc)
             return lax.all_to_all(
                 q_3d, _AXIS, split_axis=0, concat_axis=0, tiled=True
@@ -1729,8 +1746,16 @@ def _ops(
         def a3_ul_wo_2chunk_body(q0_fp8, q1_fp8, wo_in, wo_sc):
             return kernel_a3.pallas_ulysses_wo_local((q0_fp8, q1_fp8), wo_in, wo_sc)
 
-        def a1_ul_full_body(
-            attn_in_k, wqkvg, wqkvg_sc3d, w_gate, w_gate_sc, cos_k, sin_k
+        def _a1_ul_full(
+            attn_in_k,
+            wqkvg,
+            wqkvg_sc3d,
+            w_gate,
+            w_gate_sc,
+            cos_k,
+            sin_k,
+            *,
+            compact_2d: bool,
         ):
             c_k = attn_in_k.shape[0]
             if (
@@ -1762,6 +1787,12 @@ def _ops(
                     tp_axis=_AXIS,
                 )
                 c_tok = tp_d_ul * c_k
+                if compact_2d:
+                    return (
+                        q_3d.reshape(c_tok, q_3d.shape[-1]),
+                        kv_3d.reshape(c_tok, kv_3d.shape[-1]),
+                        gate_k,
+                    )
                 q_k, kv_k = kernel_a1.pallas_pack_ulysses_qkv_for_rpa(
                     q_3d.reshape(c_tok, q_3d.shape[-1]),
                     kv_3d.reshape(c_tok, kv_3d.shape[-1]),
@@ -1773,25 +1804,58 @@ def _ops(
             q_3d, kv_3d, x_fp8_k = a1_ul_qkv_body(
                 attn_in_k, wqkvg, wqkvg_sc3d, cos_k, sin_k
             )
-            q_k, kv_k = a1_ul_a2a_pack_body(q_3d, kv_3d)
+            q_k, kv_k = _a1_ul_a2a_pack(q_3d, kv_3d, compact_2d=compact_2d)
             gate_k = a1_ul_gate_body(x_fp8_k, w_gate, w_gate_sc)
             return q_k, kv_k, gate_k
+
+        def a1_ul_full_body(
+            attn_in_k, wqkvg, wqkvg_sc3d, w_gate, w_gate_sc, cos_k, sin_k
+        ):
+            return _a1_ul_full(
+                attn_in_k,
+                wqkvg,
+                wqkvg_sc3d,
+                w_gate,
+                w_gate_sc,
+                cos_k,
+                sin_k,
+                compact_2d=False,
+            )
+
+        def a1_ul_full_2d_body(
+            attn_in_k, wqkvg, wqkvg_sc3d, w_gate, w_gate_sc, cos_k, sin_k
+        ):
+            return _a1_ul_full(
+                attn_in_k,
+                wqkvg,
+                wqkvg_sc3d,
+                w_gate,
+                w_gate_sc,
+                cos_k,
+                sin_k,
+                compact_2d=True,
+            )
 
         def a3_ul_full_body(raw_attn_k, gate_k, wo_in, wo_sc):
             c_tok, q_loc = raw_attn_k.shape
             c_k = c_tok // tp_d_ul
+            already_fp8 = raw_attn_k.dtype == jnp.float8_e4m3fn
             if (
                 not ulysses_rev_bf16
                 and wo_in.shape == (8192, 8192)
                 and (
-                    (tp_d_ul == 16 and c_k in (512, 1024, 1536, 2048) and q_loc == 512)
+                    (tp_d_ul == 16 and c_k in (512, 1024, 1536, 2048, 3072) and q_loc == 512)
                     or (tp_d_ul == 8 and c_k in (512, 1024, 1536, 2048, 3072) and q_loc == 1024)
                 )
             ):
-                q_3d = kernel_a3.pallas_ulysses_norm_fp8_for_rev_a2a(
-                    raw_attn_k,
-                    head_norm_eps=head_norm_eps,
-                    quantize_fp8=True,
+                q_3d = (
+                    raw_attn_k
+                    if already_fp8
+                    else kernel_a3.pallas_ulysses_norm_fp8_for_rev_a2a(
+                        raw_attn_k,
+                        head_norm_eps=head_norm_eps,
+                        quantize_fp8=True,
+                    )
                 ).reshape(tp_d_ul, c_k, q_loc)
                 return pallas_ulysses_xor_a2a_gate_wo(
                     q_3d,
@@ -1817,23 +1881,31 @@ def _ops(
             ):
                 h = c_k // 2
                 ar_3d = raw_attn_k.reshape(tp_d_ul, c_k, q_loc)
-                q3_0 = kernel_a3.pallas_ulysses_norm_fp8_range(
-                    ar_3d,
-                    0,
-                    h,
-                    head_norm_eps=head_norm_eps,
-                    quantize_fp8=True,
+                q3_0 = (
+                    ar_3d[:, :h, :]
+                    if already_fp8
+                    else kernel_a3.pallas_ulysses_norm_fp8_range(
+                        ar_3d,
+                        0,
+                        h,
+                        head_norm_eps=head_norm_eps,
+                        quantize_fp8=True,
+                    )
                 )
                 a0 = lax.all_to_all(
                     q3_0, _AXIS, split_axis=0, concat_axis=0, tiled=True
                 ).reshape(tp_d_ul, h, q_loc)
                 a0, ar_3d = lax.optimization_barrier((a0, ar_3d))
-                q3_1 = kernel_a3.pallas_ulysses_norm_fp8_range(
-                    ar_3d,
-                    h,
-                    h,
-                    head_norm_eps=head_norm_eps,
-                    quantize_fp8=True,
+                q3_1 = (
+                    ar_3d[:, h:, :]
+                    if already_fp8
+                    else kernel_a3.pallas_ulysses_norm_fp8_range(
+                        ar_3d,
+                        h,
+                        h,
+                        head_norm_eps=head_norm_eps,
+                        quantize_fp8=True,
+                    )
                 )
                 a1 = lax.all_to_all(
                     q3_1, _AXIS, split_axis=0, concat_axis=0, tiled=True
@@ -1851,12 +1923,14 @@ def _ops(
 
         a1_ul_qkv_sm = shard(a1_ul_qkv_body, 5, 3)
         a1_ul_a2a_pack_sm = shard(a1_ul_a2a_pack_body, 2, 2)
+        a1_ul_a2a_pack_2d_sm = shard(a1_ul_a2a_pack_2d_body, 2, 2)
         a1_ul_gate_sm = shard(a1_ul_gate_body, 3, 1)
         a3_ul_rev_a2a_sm = shard(a3_ul_rev_a2a_body, 1, 1)
         a3_ul_gate_fuse_sm = shard(a3_ul_gate_fuse_body, 2, 1)
         a3_ul_wo_sm = shard(a3_ul_wo_body, 3, 1)
         a3_ul_wo_2c_sm = shard(a3_ul_wo_2chunk_body, 4, 1)
         a1_ul_full_sm = shard(a1_ul_full_body, 7, 3)
+        a1_ul_full_2d_sm = shard(a1_ul_full_2d_body, 7, 3)
         a3_ul_full_sm = shard(a3_ul_full_body, 4, 1)
 
         def a1_ul_qkv(
@@ -1872,6 +1946,11 @@ def _ops(
             q_3d: jax.Array, kv_3d: jax.Array
         ) -> tuple[jax.Array, jax.Array]:
             return a1_ul_a2a_pack_sm(q_3d, kv_3d)
+
+        def a1_ul_a2a_pack_2d(
+            q_3d: jax.Array, kv_3d: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            return a1_ul_a2a_pack_2d_sm(q_3d, kv_3d)
 
         def a1_ul_gate(
             x_k: jax.Array, w_gate: jax.Array, w_gate_sc: jax.Array
@@ -1910,6 +1989,19 @@ def _ops(
                 attn_in_k, wqkvg, wqkvg_sc3d, w_gate, w_gate_sc, cos_k, sin_k
             )
 
+        def a1_ul_full_2d(
+            attn_in_k: jax.Array,
+            wqkvg: jax.Array,
+            wqkvg_sc3d: jax.Array,
+            w_gate: jax.Array,
+            w_gate_sc: jax.Array,
+            cos_k: jax.Array,
+            sin_k: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return a1_ul_full_2d_sm(
+                attn_in_k, wqkvg, wqkvg_sc3d, w_gate, w_gate_sc, cos_k, sin_k
+            )
+
         def a3_ul_full(
             raw_attn_k: jax.Array,
             gate_k: jax.Array,
@@ -1923,6 +2015,9 @@ def _ops(
         )
         a1_ulysses_a2a_pack_chunk_op = export(
             "a1_ulysses_a2a_pack_2op", a1_ul_a2a_pack, 2, 2
+        )
+        a1_ulysses_a2a_pack_chunk_2d_op = export(
+            "a1_ulysses_a2a_pack_2d_2op", a1_ul_a2a_pack_2d, 2, 2
         )
         a1_ulysses_gate_chunk_op = export("a1_ulysses_gate", a1_ul_gate, 3, 1)
         rev_bf16_sfx = "_bf16" if ulysses_rev_bf16 else ""
@@ -1945,6 +2040,14 @@ def _ops(
             + a1_w8_tag
             + ("_aa2a" if ulysses_async_a2a else ""),
             a1_ul_full,
+            7,
+            3,
+        )
+        a1_ulysses_full_2d_op = export(
+            "a1_ulysses_full_2d"
+            + a1_w8_tag
+            + ("_aa2a" if ulysses_async_a2a else ""),
+            a1_ul_full_2d,
             7,
             3,
         )
@@ -2508,6 +2611,8 @@ def _ops(
         a3_ulysses_wo_2chunk=a3_ulysses_wo_2chunk_op,
         a1_ulysses_full=a1_ulysses_full_op,
         a3_ulysses_full=a3_ulysses_full_op,
+        a1_ulysses_a2a_pack_chunk_2d=a1_ulysses_a2a_pack_chunk_2d_op,
+        a1_ulysses_full_2d=a1_ulysses_full_2d_op,
         l61_moe_in=l61_moe_in_op,
         l61_moe_out=l61_moe_out_op,
         **agd_ops,
@@ -3009,6 +3114,11 @@ class MusePrefillKernels(torch.nn.Module):
                 "CAUSAL_CHUNK_STREAM requires A1_VARIANT in ('v6', 'v10_sp'), "
                 "(A1_RPA_LAYOUT=1 or TP=16), pure EP, and SKIP_PAD_ATTN_TOKENS=0"
             )
+        from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a3
+
+        self.head_norm_eps = float(attn.norm_eps)
+        self.ulysses_rev_bf16 = tpu_envs.SGLANG_TPU_MUSE_KERNEL_ULYSSES_REV_BF16.get()
+        self._a3_fp8_mult = float(kernel_a3.STATIC_A3_ACT_MULT)
         self.ulysses_async_a2a = tpu_envs.SGLANG_TPU_MUSE_KERNEL_ULYSSES_ASYNC_A2A.get()
         self.ops = _ops(
             attn.num_heads,
@@ -4617,6 +4727,24 @@ class MusePrefillKernels(torch.nn.Module):
             return False
         return all(c_k >= 128 and c_k % 128 == 0 for c_k in eff_chunks)
 
+    def _can_use_compact_2d_v10(
+        self, be, c_tok: int, attn_layer, forward_batch, chunk_meta
+    ) -> bool:
+        if getattr(self, "ulysses_rev_bf16", False):
+            return False
+        can_2d = getattr(be, "can_forward_prepared_compact_2d", None)
+        return bool(
+            can_2d is not None
+            and can_2d(
+                c_tok,
+                attn_layer,
+                forward_batch,
+                chunk_meta=chunk_meta,
+                a3_out_norm_eps=self.head_norm_eps,
+                a3_out_fp8_mult=self._a3_fp8_mult,
+            )
+        )
+
     def _forward_ulysses_v10(
         self,
         *,
@@ -4653,7 +4781,12 @@ class MusePrefillKernels(torch.nn.Module):
             and self.ops.a3_ulysses_full is not None
             and trap_ctx is None
         ):
-            q_k, kv_k, gate_k = self.ops.a1_ulysses_full(
+            a1_2d_op = getattr(self.ops, "a1_ulysses_full_2d", None)
+            use_2d = a1_2d_op is not None and self._can_use_compact_2d_v10(
+                be, self.tp_size * eff_chunks[0], attn.attn, forward_batch, eff_metas[0]
+            )
+            a1_op = a1_2d_op if use_2d else self.ops.a1_ulysses_full
+            q_k, kv_k, gate_k = a1_op(
                 in_slices[0],
                 weights.wqkvg,
                 wqkvg_sc3d,
@@ -4662,8 +4795,16 @@ class MusePrefillKernels(torch.nn.Module):
                 eff_rope_chunks[0][0],
                 eff_rope_chunks[0][1],
             )
+            fp8_kw = (
+                {
+                    "a3_out_norm_eps": self.head_norm_eps,
+                    "a3_out_fp8_mult": self._a3_fp8_mult,
+                }
+                if use_2d
+                else {}
+            )
             out_k = be.forward_prepared(
-                q_k, kv_k, attn.attn, forward_batch, chunk_meta=eff_metas[0]
+                q_k, kv_k, attn.attn, forward_batch, chunk_meta=eff_metas[0], **fp8_kw
             )
             out_tok = (
                 out_k.squeeze(0)
@@ -4674,8 +4815,13 @@ class MusePrefillKernels(torch.nn.Module):
 
         if self._can_use_a1_ulysses_full_chunks(eff_chunks, trap_ctx):
             q_parts = []
-            for k, _ in enumerate(eff_chunks):
-                q_k, kv_k, gate_k = self.ops.a1_ulysses_full(
+            a1_2d_op = getattr(self.ops, "a1_ulysses_full_2d", None)
+            for k, c_k in enumerate(eff_chunks):
+                use_2d = a1_2d_op is not None and self._can_use_compact_2d_v10(
+                    be, self.tp_size * c_k, attn.attn, forward_batch, eff_metas[k]
+                )
+                a1_op = a1_2d_op if use_2d else self.ops.a1_ulysses_full
+                q_k, kv_k, gate_k = a1_op(
                     in_slices[k],
                     weights.wqkvg,
                     wqkvg_sc3d,
@@ -4684,8 +4830,16 @@ class MusePrefillKernels(torch.nn.Module):
                     eff_rope_chunks[k][0],
                     eff_rope_chunks[k][1],
                 )
+                fp8_kw = (
+                    {
+                        "a3_out_norm_eps": self.head_norm_eps,
+                        "a3_out_fp8_mult": self._a3_fp8_mult,
+                    }
+                    if use_2d
+                    else {}
+                )
                 out_k = be.forward_prepared(
-                    q_k, kv_k, attn.attn, forward_batch, chunk_meta=eff_metas[k]
+                    q_k, kv_k, attn.attn, forward_batch, chunk_meta=eff_metas[k], **fp8_kw
                 )
                 out_tok = (
                     out_k.squeeze(0)
@@ -4708,9 +4862,16 @@ class MusePrefillKernels(torch.nn.Module):
             attn_fp8_prev = None
             gate_prev = None
             c_off = 0
+            a2a_pack_2d_op = getattr(self.ops, "a1_ulysses_a2a_pack_chunk_2d", None)
             for k, c_k in enumerate(eff_chunks):
                 has_next = k + 1 < len(eff_chunks)
-                q_k, kv_k = self.ops.a1_ulysses_a2a_pack_chunk(q3_cur, kv3_cur)
+                use_2d = a2a_pack_2d_op is not None and self._can_use_compact_2d_v10(
+                    be, self.tp_size * c_k, attn.attn, forward_batch, eff_metas[k]
+                )
+                pack_op = (
+                    a2a_pack_2d_op if use_2d else self.ops.a1_ulysses_a2a_pack_chunk
+                )
+                q_k, kv_k = pack_op(q3_cur, kv3_cur)
                 gate_k = self.ops.a1_ulysses_gate_chunk(x_fp8_cur, w_gate, w_gate_sc)
                 if attn_fp8_prev is not None:
                     q_parts.append(
@@ -4725,8 +4886,16 @@ class MusePrefillKernels(torch.nn.Module):
                         eff_rope_chunks[k + 1][0],
                         eff_rope_chunks[k + 1][1],
                     )
+                fp8_kw = (
+                    {
+                        "a3_out_norm_eps": self.head_norm_eps,
+                        "a3_out_fp8_mult": self._a3_fp8_mult,
+                    }
+                    if use_2d
+                    else {}
+                )
                 out_k = be.forward_prepared(
-                    q_k, kv_k, attn.attn, forward_batch, chunk_meta=eff_metas[k]
+                    q_k, kv_k, attn.attn, forward_batch, chunk_meta=eff_metas[k], **fp8_kw
                 )
                 out_tok = (
                     out_k.squeeze(0)
@@ -4738,7 +4907,12 @@ class MusePrefillKernels(torch.nn.Module):
                     c_real = trap_ctx["full_real"][c_off : c_off + c_tok]
                     c_orig = trap_ctx["orig_full"][c_off : c_off + c_tok]
                     _record_nan_trap(
-                        trap_ctx, layer_idx, 1, ((q_k, 1), (kv_k, 0)), c_real, c_orig
+                        trap_ctx,
+                        layer_idx,
+                        1,
+                        ((q_k, 0 if q_k.ndim == 2 else 1), (kv_k, 0)),
+                        c_real,
+                        c_orig,
                     )
                     _record_nan_trap(
                         trap_ctx, layer_idx, 2, ((out_tok, 0),), c_real, c_orig

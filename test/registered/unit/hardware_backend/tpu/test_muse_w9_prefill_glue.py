@@ -5568,3 +5568,581 @@ def test_w49_pipeline_b1_b2_in_kernel_xor1_ag_routing_and_fallback():
             for k in ("hs", "g_ids", "lhs_idx", "gs"):
                 np.testing.assert_array_equal(cap_fus[r][k], cap_leg[r][k])
 
+
+def test_w50_v10sp_compact_2d_a3_norm_fp8_and_ck3072_wiring():
+    """Wave-60 pre-glue-w50: verify pre-rpa-w51 + bridges-w49 (`c_k=3072`) v10_sp caller wiring,
+    attention_pallas_rpa_{v3,base} 2D/FP8 specs + backend gates, TPU7x AOT MLIR, L61 5D safety,
+    and 8/16-dev CPU Interpret end-to-end parity."""
+    import types
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    torch = pytest.importorskip("torch")
+    from jax.experimental import pallas as pl, topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu import attention_pallas_rpa_base as rpa_base
+    from sglang_tpu import attention_pallas_rpa_v3 as rpa_v3
+    from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_kern
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1, kernel_a3
+    from sglang_tpu.pallas_jax_op import _jax_placeholders
+
+    if len(jax.devices("cpu")) < 16:
+        pytest.skip("Requires >=16 CPU JAX devices")
+
+    f8_t = getattr(torch, "float8_e4m3fn")
+
+    # 1. RpaKernelSpec + actual _fake_impl registration/execution for 2D & 5D bf16/fp8.
+    spec_fp8 = rpa_v3._prepared_a3_norm_fp8_spec(-2, 1e-5, 32.0)
+    assert spec_fp8.prepared_out_dtype == f8_t
+    q2_tp16 = torch.empty((256, 512), dtype=torch.bfloat16)
+    k2_tp16 = torch.empty((256, 128), dtype=f8_t)
+    q2_tp8 = torch.empty((256, 1024), dtype=torch.bfloat16)
+    k2_tp8 = torch.empty((256, 256), dtype=f8_t)
+    q5_tp16 = torch.empty((1, 256, 4, 2, 128), dtype=torch.bfloat16)
+    k4_stub = torch.empty((256, 1, 4, 128), dtype=f8_t)
+    kvc_stub = torch.empty((4, 128, 1, 4, 128), dtype=f8_t)
+    spec_bf16 = rpa_v3._prepared_a3_layout_spec(-2)
+    assert spec_bf16.prepared_out_dtype is None
+    for idx, (sp, q_in, k_in, exp_dt, exp_sh) in enumerate(
+        (
+            (spec_bf16, q2_tp16, k2_tp16, torch.bfloat16, (256, 512)),
+            (spec_fp8, q2_tp16, k2_tp16, f8_t, (256, 512)),
+            (spec_fp8, q2_tp8, k2_tp8, f8_t, (256, 1024)),
+            (spec_fp8, q5_tp16, k4_stub, f8_t, (256, 512)),
+        )
+    ):
+        sp_u = types.SimpleNamespace(**{**vars(sp), "op_name": f"{sp.op_name}_ut_{idx}"})
+        fake_fns = []
+
+        def _fake_custom_op(*_a, **_kw):
+            def _dec(fn):
+                fn.register_fake = lambda ff: fake_fns.append(ff)
+                return fn
+            return _dec
+
+        with mock.patch.object(torch.library, "custom_op", side_effect=_fake_custom_op):
+            rpa_base._build_pallas_kernel_op(sp_u)
+        rpa_base._OP_CACHE.pop(sp_u.op_name, None)
+        assert len(fake_fns) == 1
+        out_t = fake_fns[0](q_in, k_in, None, kvc_stub)
+        assert out_t.dtype == exp_dt and tuple(out_t.shape) == exp_sh
+
+    # 2. _invoke_v3_kernel 2D handling: use_bd4, num_q_tokens, a3_out_norm_eps/fp8_mult, short pad.
+    cap_rpa = {}
+
+    def _rec_rpa(*a, **kw):
+        cap_rpa.clear()
+        cap_rpa["args"] = a
+        cap_rpa.update(kw)
+        q_a = a[0]
+        return np.zeros((q_a.shape[0], q_a.shape[1]), dtype=np.int8), a[3]
+
+    with mock.patch.dict(
+        os.environ,
+        {
+            "SGLANG_TPU_RPA_V3_PREFILL_KERNEL_MODE": "m0_ring_fuse",
+            "SGLANG_TPU_RPA_V3_PREFILL_W9": "1",
+            "SGLANG_TPU_RPA_V3_SKIP_EMPTY_DECODE": "1",
+            "SGLANG_TPU_KV_PACK_BD4": "1",
+            "SGLANG_TPU_MUSE_KERNEL_A1_RPA_LAYOUT": "1",
+        },
+        clear=False,
+    ):
+        q128 = jnp.zeros((128, 512), dtype=jnp.bfloat16)
+        k128 = jnp.zeros((128, 128), dtype=jnp.float8_e4m3fn)
+        kvc_bd4 = jax.ShapeDtypeStruct((8, 128, 1, 4, 128), jnp.float8_e4m3fn)
+        kl = jax.ShapeDtypeStruct((4,), jnp.int32)
+        pi = jax.ShapeDtypeStruct((32,), jnp.int32)
+        cq = jax.ShapeDtypeStruct((5,), jnp.int32)
+        ckv = jax.ShapeDtypeStruct((5,), jnp.int32)
+        dist = jax.ShapeDtypeStruct((3,), jnp.int32)
+        out_128, _ = rpa_v3._invoke_v3_kernel(
+            _rec_rpa,
+            queries=q128,
+            keys=k128,
+            values=None,
+            kv_cache_fused=kvc_bd4,
+            kv_lens=kl,
+            page_indices=pi,
+            cu_q_lens=cq,
+            cu_kv_lens=ckv,
+            distribution=dist,
+            attention_sink=None,
+            sm_scale=0.125,
+            sliding_window=2048,
+            soft_cap=None,
+            k_scale=1.0,
+            v_scale=1.0,
+            prepared_inputs=True,
+            skip_decode=True,
+            a3_out_layout=-2,
+            a3_out_norm_eps=1e-5,
+            a3_out_fp8_mult=32.0,
+        )
+        assert tuple(out_128.shape) == (128, 512)
+        assert tuple(cap_rpa["args"][0].shape) == (256, 512)
+        assert cap_rpa["_kv_pack_bd4"] is True
+        assert cap_rpa["_a3_out_layout"] is True
+        assert cap_rpa["_a3_out_norm_eps"] == pytest.approx(1e-5)
+        assert cap_rpa["_a3_out_fp8_mult"] == pytest.approx(32.0)
+
+        # Verify TP=8 2D (T=512, 1024) + (512, 256) keeps num_q_tokens=512 and a3_out flags.
+        q512_tp8 = jax.ShapeDtypeStruct((512, 1024), jnp.bfloat16)
+        k512_tp8 = jax.ShapeDtypeStruct((512, 256), jnp.float8_e4m3fn)
+        kvc_d2 = jax.ShapeDtypeStruct((8, 256, 1, 4, 128), jnp.float8_e4m3fn)
+        rpa_v3._invoke_v3_kernel(
+            _rec_rpa,
+            queries=q512_tp8,
+            keys=k512_tp8,
+            values=None,
+            kv_cache_fused=kvc_d2,
+            kv_lens=kl,
+            page_indices=pi,
+            cu_q_lens=cq,
+            cu_kv_lens=ckv,
+            distribution=dist,
+            attention_sink=None,
+            sm_scale=0.125,
+            sliding_window=2048,
+            soft_cap=None,
+            k_scale=1.0,
+            v_scale=1.0,
+            prepared_inputs=True,
+            skip_decode=True,
+            a3_out_layout=2,
+            a3_out_norm_eps=1e-5,
+            a3_out_fp8_mult=32.0,
+            kv_pack_dense2=True,
+        )
+        assert tuple(cap_rpa["args"][0].shape) == (512, 1024)
+        assert cap_rpa["_a3_out_layout"] is True
+        assert cap_rpa["_a3_out_norm_eps"] == pytest.approx(1e-5)
+        assert cap_rpa["_a3_out_fp8_mult"] == pytest.approx(32.0)
+
+    # 3. Backend gating + forward_prepared routing.
+    be = object.__new__(rpa_v3.TpuPallasRpaV3AttnBackend)
+    be._prepared_op = mock.MagicMock(name="prepared_op", return_value=torch.empty((256, 512), dtype=torch.bfloat16))
+    be._prepared_a3_norm_fp8_ops = {(1e-5, 32.0): mock.MagicMock(name="fp8_op", return_value=torch.empty((256, 512), dtype=f8_t))}
+    be._use_rpa_a3_layout_v2 = True
+    be._allow_compact_2d_tp16 = True
+    be.kv_cache_quant_dtype = f8_t
+    be.forward_metadata = types.SimpleNamespace(cp_write_segments=None, decode_query_size=1)
+    layer16 = types.SimpleNamespace(
+        k_scale_float=1.0,
+        v_scale_float=1.0,
+        logit_cap=0,
+        is_cross_attention=False,
+        tp_q_head_num=8,
+        tp_k_head_num=1,
+        qk_head_dim=64,
+        v_head_dim=64,
+    )
+    assert be.can_forward_prepared_compact_2d(
+        256, layer16, a3_out_norm_eps=1e-5, a3_out_fp8_mult=32.0
+    )
+    assert not be.can_forward_prepared_compact_2d(
+        240, layer16, a3_out_norm_eps=1e-5, a3_out_fp8_mult=32.0
+    )
+    assert not be.can_forward_prepared_compact_2d(
+        256, layer16, a3_out_norm_eps=1e-6, a3_out_fp8_mult=32.0
+    )
+    layer16_cap = types.SimpleNamespace(**{**vars(layer16), "logit_cap": 30.0})
+    assert not be.can_forward_prepared_compact_2d(
+        256, layer16_cap, a3_out_norm_eps=1e-5, a3_out_fp8_mult=32.0
+    )
+
+    # 4. TPU7x AOT MLIR checks: TP=16 (incl. c_k=3072!) & TP=8 drop pack + norm_fp8.
+    for tp_sz, topo_name, sq_h, q_cols, kv_cols, cks in (
+        (16, "tpu7x=2x2x2", 1, 512, 128, (512, 1024, 2048, 3072)),
+        (8, "tpu7x=2x2x1", 2, 1024, 256, (512, 1024, 2048, 3072)),
+    ):
+        topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+        mesh_t = Mesh(np.array(topo.devices).reshape(tp_sz), ("model",))
+        integration._ops.cache_clear()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_A1": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ULYSSES_ASYNC_A2A": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ULYSSES_REV_BF16": "0",
+                    "SGLANG_TPU_MUSE_KERNEL_CAUSAL_CHUNK_STREAM": "1",
+                },
+                clear=False,
+            ),
+            mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh_t),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+            tpu_info_for_cpu_export(),
+        ):
+            ops_t = integration._ops(
+                8 * sq_h,
+                sq_h,
+                "v10_sp",
+                "v16",
+                True,
+                1e-5,
+                a1_rpa_layout=True,
+                causal_chunk_stream=True,
+            )
+            fn_a1_2d = ops_t.a1_ulysses_full_2d._init_fn
+            fn_a3 = ops_t.a3_ulysses_full._init_fn
+            fn_rev = ops_t.a3_ulysses_rev_a2a_chunk._init_fn
+            for ck_v in cks:
+                a1_args = (
+                    torch.empty((ck_v, 8192), dtype=f8_t),
+                    torch.empty((tp_sz, 8192, (8 * sq_h + 2 * sq_h) * 64), dtype=f8_t),
+                    torch.empty((tp_sz, 1, (8 * sq_h + 2 * sq_h) * 64), dtype=torch.float32),
+                    torch.empty((8192, 8192), dtype=f8_t),
+                    torch.empty((1, 8192), dtype=torch.float32),
+                    torch.empty((tp_sz * ck_v, 128), dtype=torch.float32),
+                    torch.empty((tp_sz * ck_v, 128), dtype=torch.float32),
+                )
+                ja1 = _jax_placeholders(
+                    a1_args, mesh=fn_a1_2d.mesh, partition_specs=fn_a1_2d.input_partition_specs
+                )
+                with jax._src.config.export_ignore_forward_compatibility(True):
+                    m_a1 = fn_a1_2d.exported(*ja1).mlir_module()
+                assert "pallas_pack_ulysses_rpa" not in m_a1
+                assert "stablehlo.all_to_all" not in m_a1
+
+                a3_args = (
+                    torch.empty((tp_sz * ck_v, q_cols), dtype=f8_t),
+                    torch.empty((ck_v, 8192), dtype=torch.bfloat16),
+                    torch.empty((8192, 8192), dtype=f8_t),
+                    torch.empty((1, 8192), dtype=torch.float32),
+                )
+                ja3 = _jax_placeholders(
+                    a3_args, mesh=fn_a3.mesh, partition_specs=fn_a3.input_partition_specs
+                )
+                try:
+                    with jax._src.config.export_ignore_forward_compatibility(True):
+                        m_a3 = fn_a3.exported(*ja3).mlir_module()
+                    assert "pallas_ulysses_norm_fp8" not in m_a3
+                    assert f"pallas_ulysses_xor_a2a_gate_wo_ck{ck_v}_bn8192" in m_a3
+                except ValueError as exc:
+                    # pre-glue-w50 sits atop cand_w9_61 (bridges-w48 max_ck=2048); bridges-w49+ unlocks TP=16 c_k=3072.
+                    if not (tp_sz == 16 and ck_v == 3072 and "got 3072" in str(exc)):
+                        raise
+                    cap_3072 = {}
+
+                    def _fake_xor_3072(q_3d, gate_k, wo_in, wo_sc, **_kw):
+                        cap_3072["q_shape"] = tuple(q_3d.shape)
+                        cap_3072["q_dtype"] = q_3d.dtype
+                        return jnp.zeros_like(gate_k, dtype=jnp.bfloat16)
+
+                    integration._ops.cache_clear()
+                    with mock.patch(
+                        "sglang_tpu.kernels.xor1_bridge_all_gather.pallas_ulysses_xor_a2a_gate_wo",
+                        side_effect=_fake_xor_3072,
+                    ):
+                        ops_3072 = integration._ops(
+                            8 * sq_h,
+                            sq_h,
+                            "v10_sp",
+                            "v16",
+                            True,
+                            1e-5,
+                            a1_rpa_layout=True,
+                            causal_chunk_stream=True,
+                        )
+                        fn_a3_3072 = ops_3072.a3_ulysses_full._init_fn
+                        ja3_3072 = _jax_placeholders(
+                            a3_args,
+                            mesh=fn_a3_3072.mesh,
+                            partition_specs=fn_a3_3072.input_partition_specs,
+                        )
+                        with jax._src.config.export_ignore_forward_compatibility(True):
+                            m_a3 = fn_a3_3072.exported(*ja3_3072).mlir_module()
+                        assert "pallas_ulysses_norm_fp8" not in m_a3
+                        assert cap_3072 == {
+                            "q_shape": (16, 3072, 512),
+                            "q_dtype": jnp.float8_e4m3fn,
+                        }
+                        # Restore outer fn_rev handle so ck_v == 3072 check still uses real ops.
+                        fn_rev = ops_3072.a3_ulysses_rev_a2a_chunk._init_fn
+                    integration._ops.cache_clear()
+
+                if ck_v == cks[-1]:
+                    jrev = _jax_placeholders(
+                        (a3_args[0],), mesh=fn_rev.mesh, partition_specs=fn_rev.input_partition_specs
+                    )
+                    with jax._src.config.export_ignore_forward_compatibility(True):
+                        m_rev = fn_rev.exported(*jrev).mlir_module()
+                    assert "pallas_ulysses_norm_fp8" not in m_rev
+            integration._ops.cache_clear()
+
+    # 5. _forward_ulysses_v10 + L61 dispatch wiring checks.
+    pk_mock = object.__new__(integration.MusePrefillKernels)
+    pk_mock.tp_size = 16
+    pk_mock.tp_rank = 0
+    pk_mock.head_norm_eps = 1e-5
+    pk_mock._a3_fp8_mult = 32.0
+    pk_mock.ulysses_rev_bf16 = False
+    pk_mock.ulysses_async_a2a = True
+    pk_mock.causal_chunk_stream = True
+    pk_mock.ops = types.SimpleNamespace(
+        a1_ulysses_full=mock.MagicMock(
+            name="a1_5d",
+            return_value=(
+                torch.empty((1, 2048, 4, 2, 128), dtype=torch.bfloat16),
+                torch.empty((2048, 1, 4, 128), dtype=f8_t),
+                torch.empty((128, 8192), dtype=torch.bfloat16),
+            ),
+        ),
+        a1_ulysses_full_2d=mock.MagicMock(
+            name="a1_2d",
+            return_value=(
+                torch.empty((2048, 512), dtype=torch.bfloat16),
+                torch.empty((2048, 128), dtype=f8_t),
+                torch.empty((128, 8192), dtype=torch.bfloat16),
+            ),
+        ),
+        a3_ulysses_full=mock.MagicMock(
+            name="a3_full",
+            return_value=torch.empty((128, 8192), dtype=torch.bfloat16),
+        ),
+        a3_ulysses_rev_a2a_chunk=mock.MagicMock(name="a3_rev"),
+        a3_ulysses_gate_fuse_chunk=mock.MagicMock(name="a3_gf"),
+        a3_ulysses_wo=mock.MagicMock(name="a3_wo"),
+        a3_ulysses_wo_2chunk=None,
+        sum_stream=lambda x: x.repeat(16, 1)[:128],
+    )
+    be_2d = types.SimpleNamespace(
+        can_forward_prepared_compact_2d=lambda c_tok, *_a, **_kw: c_tok % 32 == 0,
+        forward_prepared=mock.MagicMock(
+            return_value=torch.empty((2048, 512), dtype=f8_t)
+        ),
+        write_kv_only=mock.MagicMock(),
+    )
+    attn_wrap = types.SimpleNamespace(attn=layer16)
+    w_stub = types.SimpleNamespace(
+        wqkvg=torch.empty((16, 8192, 640), dtype=f8_t),
+        wqkvg_scale_3d=torch.ones((16, 1, 640)),
+        w_gate=torch.empty((8192, 8192), dtype=f8_t),
+        w_gate_scale_2d=torch.ones((1, 8192)),
+    )
+    with mock.patch.object(integration, "get_attn_backend", return_value=be_2d):
+        pk_mock._forward_ulysses_v10(
+            attn=attn_wrap,
+            weights=w_stub,
+            wo=torch.empty((8192, 8192), dtype=f8_t),
+            wo_scale=torch.ones((1, 8192)),
+            attn_in=torch.empty((128, 8192), dtype=f8_t),
+            rope=(torch.empty((2048, 128)), torch.empty((2048, 128))),
+            chunks=None,
+            rope_chunks=None,
+            chunk_metas=None,
+            forward_batch=None,
+        )
+    assert pk_mock.ops.a1_ulysses_full_2d.call_count == 1
+    assert pk_mock.ops.a1_ulysses_full.call_count == 0
+    assert be_2d.forward_prepared.call_args.kwargs["a3_out_fp8_mult"] == pytest.approx(32.0)
+
+    # Verify L61 pruned Ulysses still uses 5D a1_ulysses_full + write_kv_only (never 2D).
+    q_p, _g_p, kv_p = pk_mock._l61_pruned_ulysses_v10_attn_inputs(
+        weights=w_stub,
+        attn_in=torch.empty((128, 8192), dtype=f8_t),
+        rope=(torch.empty((2048, 128)), torch.empty((2048, 128))),
+        chunks=None,
+        rope_chunks=None,
+        chunk_metas=None,
+        forward_batch=None,
+        attn=attn_wrap,
+        be=be_2d,
+        idx_128=torch.zeros((128,), dtype=torch.long),
+        eff_idx=torch.zeros((1,), dtype=torch.long),
+        active=torch.ones((1,), dtype=torch.bool),
+        bs=1,
+        q_size=512,
+        t_shard=128,
+        inv_cm_perm=None,
+    )
+    assert pk_mock.ops.a1_ulysses_full.call_count == 1
+    assert q_p.ndim == 5 and kv_p.ndim == 4
+    assert be_2d.write_kv_only.call_count == 1
+
+    # 6. CPU Interpret end-to-end parity across TP=16 (BD4) and TP=8 (D2):
+    # A1(2D) -> RPAm(compact_2d_qkv + a3_out_norm_fp8) -> A3(fp8) vs legacy A1(5D) -> RPAm(bf16) -> A3(bf16).
+    rng = np.random.default_rng(20261203)
+    cpu_devs = jax.devices("cpu")
+    real_pallas_call = pl.pallas_call
+    race_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+    )
+
+    def _pallas_wrap(fn, *args, **kwargs):
+        kwargs["interpret"] = (
+            True
+            if "pallas_pack_ulysses_rpa" in str(kwargs.get("name", ""))
+            else race_interp
+        )
+        return real_pallas_call(fn, *args, **kwargs)
+
+    for tp_sz, sq_h, bd4_flag, d2_flag, c_k_val in (
+        (16, 1, True, False, 128),
+        (8, 2, False, True, 128),
+    ):
+        c_tok = tp_sz * c_k_val
+        q_h_loc = 8 * sq_h
+        kv_h_loc = sq_h
+        qkvg_cols = (q_h_loc + 2 * kv_h_loc) * 64
+        k_dim = 512
+        n_dim = 512
+        mesh_c = Mesh(np.array(cpu_devs[:tp_sz]), ("model",))
+        sh_m = NamedSharding(mesh_c, P("model"))
+
+        attn_in = jax.device_put(
+            jnp.asarray(rng.normal(0.0, 0.25, (c_tok, k_dim)).astype(np.float32), jnp.bfloat16).astype(jnp.float8_e4m3fn),
+            sh_m,
+        )
+        wqkvg = jax.device_put(
+            jnp.asarray(
+                np.tile(rng.normal(0.0, 0.2, (tp_sz, k_dim, qkvg_cols)).astype(np.float32), (tp_sz, 1, 1)),
+                jnp.float8_e4m3fn,
+            ),
+            sh_m,
+        )
+        wqkvg_sc = jax.device_put(
+            jnp.asarray(
+                np.tile(rng.uniform(0.01, 0.05, (tp_sz, 1, qkvg_cols)).astype(np.float32), (tp_sz, 1, 1))
+            ),
+            sh_m,
+        )
+        w_gate = jax.device_put(
+            jnp.asarray(
+                np.tile(rng.normal(0.0, 0.2, (k_dim, 8192)).astype(np.float32), (tp_sz, 1)),
+                jnp.float8_e4m3fn,
+            ),
+            sh_m,
+        )
+        w_gate_sc = jax.device_put(
+            jnp.asarray(np.tile(rng.uniform(0.01, 0.05, (1, 8192)).astype(np.float32), (tp_sz, 1))),
+            sh_m,
+        )
+        wo = jax.device_put(
+            jnp.asarray(
+                np.tile(rng.normal(0.0, 0.2, (8192, n_dim)).astype(np.float32), (tp_sz, 1)),
+                jnp.float8_e4m3fn,
+            ),
+            sh_m,
+        )
+        wo_sc = jax.device_put(
+            jnp.asarray(np.tile(rng.uniform(0.01, 0.05, (1, n_dim)).astype(np.float32), (tp_sz, 1))),
+            sh_m,
+        )
+        cos_a = jax.device_put(
+            jnp.asarray(np.tile(rng.normal(0.0, 0.8, (c_tok, 128)).astype(np.float32), (tp_sz, 1))),
+            sh_m,
+        )
+        sin_a = jax.device_put(
+            jnp.asarray(np.tile(rng.normal(0.0, 0.8, (c_tok, 128)).astype(np.float32), (tp_sz, 1))),
+            sh_m,
+        )
+        phys_pps = 128 if bd4_flag else 256
+        pages_per_seq = c_tok // 512
+        kvc_init = jnp.zeros((tp_sz, pages_per_seq, phys_pps, 1, 4, 128), dtype=jnp.float8_e4m3fn)
+        kvc_sh = jax.device_put(kvc_init, sh_m)
+        kl_sh = jax.device_put(jnp.asarray(np.tile(np.array([c_tok, 0], dtype=np.int32), (tp_sz, 1))), sh_m)
+        pi_sh = jax.device_put(
+            jnp.asarray(np.tile(np.concatenate([np.arange(pages_per_seq, dtype=np.int32), np.zeros((pages_per_seq,), dtype=np.int32)]), (tp_sz, 1))),
+            sh_m,
+        )
+        cq_sh = jax.device_put(jnp.asarray(np.tile(np.array([0, c_tok, c_tok], dtype=np.int32), (tp_sz, 1))), sh_m)
+        ckv_sh = jax.device_put(jnp.asarray(np.tile(np.array([0, c_tok, c_tok], dtype=np.int32), (tp_sz, 1))), sh_m)
+        dist_sh = jax.device_put(jnp.asarray(np.tile(np.array([0, 0, 1], dtype=np.int32), (tp_sz, 1))), sh_m)
+
+        opts_rpa = frozenset(
+            ("stationary_q_m0_ring_fuse", "skip_empty_cdma", "mixed_s3", "fp8_qk", "bf16_pop", "sub8_l", "mk128", "la2", "unroll_up", "sw2048_fuse", "sw_short_v2", "mrb3", "poison_vmem_nan")
+        ) | ({"tp16_sq"} if tp_sz == 16 else frozenset())
+
+        def _run_e2e_v10(use_compact_fp8: bool):
+            integration._ops.cache_clear()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "SGLANG_TPU_MUSE_KERNEL_A1": "1",
+                        "SGLANG_TPU_MUSE_KERNEL_ULYSSES_ASYNC_A2A": "1",
+                        "SGLANG_TPU_MUSE_KERNEL_ULYSSES_REV_BF16": "0",
+                        "SGLANG_TPU_MUSE_KERNEL_CAUSAL_CHUNK_STREAM": "1",
+                    },
+                    clear=False,
+                ),
+                mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh_c),
+                mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+                mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+                tpu_info_for_cpu_export(),
+                mock.patch.object(pl, "pallas_call", _pallas_wrap),
+            ):
+                ops_c = integration._ops(
+                    q_h_loc, kv_h_loc, "v10_sp", "v16", True, 1e-5, a1_rpa_layout=True, causal_chunk_stream=True
+                )
+                a1_fn = (
+                    ops_c.a1_ulysses_full_2d._init_fn.jit_fn
+                    if use_compact_fp8
+                    else ops_c.a1_ulysses_full._init_fn.jit_fn
+                )
+                a3_fn = ops_c.a3_ulysses_full._init_fn.jit_fn
+                q_r, kv_r, g_r = a1_fn(attn_in, wqkvg, wqkvg_sc, w_gate, w_gate_sc, cos_a, sin_a)
+
+                def _rpa_rank(q_i, kv_i, kvc_i, kl_i, pi_i, cq_i, ckv_i, d_i):
+                    extra_fp8 = (
+                        {"_a3_out_norm_eps": 1e-5, "_a3_out_fp8_mult": 32.0}
+                        if use_compact_fp8
+                        else {}
+                    )
+                    o_i, kvc_new = rpa_v3_kern.ragged_paged_attention(
+                        q_i,
+                        kv_i,
+                        None,
+                        kvc_i[0],
+                        kl_i[0],
+                        pi_i[0],
+                        cq_i[0],
+                        ckv_i[0],
+                        d_i[0],
+                        None,
+                        None,
+                        sm_scale=0.125,
+                        sliding_window=2048,
+                        m_block_sizes=(256, 2048, 256, max(256, 512)),
+                        _prefill_opts=opts_rpa,
+                        _fused_out_pack=sq_h,
+                        _prepared_inputs=True,
+                        _skip_decode=True,
+                        _a3_out_layout=True,
+                        _kv_pack_bd4=bd4_flag,
+                        _kv_pack_dense2=d2_flag,
+                        _interpret=race_interp,
+                        **extra_fp8,
+                    )
+                    return o_i, kvc_new[None]
+
+                o_r, kvc_out = jax.jit(
+                    jax.shard_map(
+                        _rpa_rank,
+                        mesh=mesh_c,
+                        in_specs=(P("model"),) * 8,
+                        out_specs=(P("model"), P("model")),
+                        check_vma=False,
+                    )
+                )(q_r, kv_r, kvc_sh, kl_sh, pi_sh, cq_sh, ckv_sh, dist_sh)
+                out_final = a3_fn(o_r, g_r, wo, wo_sc)
+                jax.block_until_ready((out_final, kvc_out))
+                integration._ops.cache_clear()
+                return np.asarray(out_final, dtype=np.float32), np.asarray(
+                    jax.lax.bitcast_convert_type(kvc_out, jnp.uint8)
+                )
+
+        y_ref, kvc_ref = _run_e2e_v10(False)
+        y_cand, kvc_cand = _run_e2e_v10(True)
+        np.testing.assert_array_equal(kvc_cand, kvc_ref)
+        cos = float(
+            np.dot(y_ref.ravel(), y_cand.ravel())
+            / (np.linalg.norm(y_ref) * np.linalg.norm(y_cand) + 1e-12)
+        )
+        assert cos >= 0.999, f"TP={tp_sz} v10_sp compact_2d+a3_norm_fp8 cos={cos}"
+
