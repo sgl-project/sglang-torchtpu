@@ -5,10 +5,11 @@ state of one native transfer."""
 from __future__ import annotations
 
 import hashlib
-from types import SimpleNamespace
-from typing import Any, NamedTuple, Optional, Sequence
+from types import MappingProxyType, SimpleNamespace
+from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from sglang.srt.disaggregation.utils import compute_mamba_state_slice_blocks
+from sglang_tpu.disaggregation.raiden import pp_mxint8
 from sglang_tpu.disaggregation.raiden.reshard_schedule import (
     ReshardGeometry,
     head_bytes,
@@ -22,19 +23,40 @@ from sglang_tpu.disaggregation.raiden.reshard_schedule import (
 # index on the lane axis, so one kv-head is a single contiguous run of a page.
 # A block-major bundle (rank 6) holds every layer of a page in one row:
 #   [num_blocks, layer_num, page_size, kv_heads_packed, kv_packing, head_dim]
+# An MXINT8 pool (rank 3) folds kv-heads and exponents into int8 rows (pp_mxint8):
+#   [num_blocks, rows, page_size or 128]
 _FUSED_KV_RANK = 5
 _HEAD_MAJOR_KV_RANK = 4
 _BLOCK_MAJOR_KV_RANK = 6
+_MXINT8_KV_RANK = 3
+_NO_PAGE_FORMATS: Mapping[str, pp_mxint8.Mxint8PageFormat] = MappingProxyType({})
 
 
 def _kv_rank(tensor) -> int:
     rank = len(tensor.shape)
-    if rank not in (_FUSED_KV_RANK, _HEAD_MAJOR_KV_RANK, _BLOCK_MAJOR_KV_RANK):
+    if rank not in (
+        _FUSED_KV_RANK,
+        _HEAD_MAJOR_KV_RANK,
+        _BLOCK_MAJOR_KV_RANK,
+        _MXINT8_KV_RANK,
+    ):
         raise ValueError(
-            "Raiden pipeline transfer requires rank-5 fused or rank-4 RPA-seq KV, "
-            "or a rank-6 block-major bundle"
+            "Raiden pipeline transfer requires rank-5 fused, rank-4 head-major or "
+            "rank-3 MXINT8 KV, or a rank-6 block-major bundle"
         )
     return rank
+
+
+def mxint8_format(
+    page_formats: Mapping[str, pp_mxint8.Mxint8PageFormat], tag: str
+) -> pp_mxint8.Mxint8PageFormat:
+    """The MXINT8 page format of a rank-3 pool, by its pool kind."""
+    fmt = page_formats.get(pool_kind(tag))
+    if fmt is None:
+        raise ValueError(
+            f"Raiden pipeline rank-3 KV pool {tag} needs an MXINT8 page format"
+        )
+    return fmt
 
 
 # Pool kinds whose pages have no kv-head axis, so every attention-TP rank holds
@@ -328,6 +350,7 @@ def head_slice_spans(
     *,
     draft_total_kv_heads: int | None = None,
     draft_swa_total_kv_heads: int | None = None,
+    page_formats: Mapping[str, pp_mxint8.Mxint8PageFormat] = _NO_PAGE_FORMATS,
 ) -> list[Any]:
     """Describe each destination rank's kv-head slice of every locally owned
     page: one strided span per page and rank, routed to that rank only."""
@@ -335,11 +358,27 @@ def head_slice_spans(
     for pool, tensor in zip(pools, tensors):
         tag = pool["tag"]
         blocks = swa if is_swa_pool(tag) else full
-        if _kv_rank(tensor) == _BLOCK_MAJOR_KV_RANK:
+        kv_rank = _kv_rank(tensor)
+        fmt = mxint8_format(page_formats, tag) if kv_rank == _MXINT8_KV_RANK else None
+        if kv_rank == _BLOCK_MAJOR_KV_RANK:
             raise ValueError(
                 "A block-major KV bundle moves whole page rows; a "
                 "tensor-parallel consumer needs per-layer KV pools"
             )
+        if fmt is not None:
+            # A TP=1 producer's page holds every kv-head of its pool; a hybrid
+            # model's sliding-window layers can have a count of their own.
+            result.append(
+                pp_mxint8.head_slice_part(
+                    fmt,
+                    tag=tag,
+                    tensor=tensor,
+                    blocks=blocks,
+                    dst_attn_tp=dst_attn_tp,
+                    total_kv_heads=fmt.heads(tensor),
+                )
+            )
+            continue
         # A separate draft model can have fewer or more KV heads than the target
         # (e.g. Muse Spark 16 KV heads with DFlash2 8 KV heads), while pdhid.*
         # rows are sharded by the target's total_kv_heads.
@@ -356,7 +395,7 @@ def head_slice_spans(
             )
         else:
             pool_kv_heads = total_kv_heads
-        if _kv_rank(tensor) == _HEAD_MAJOR_KV_RANK:
+        if kv_rank == _HEAD_MAJOR_KV_RANK:
             result.append(
                 _head_major_slice_spans(
                     pool=pool,
@@ -508,6 +547,7 @@ def part_spans(
     *,
     draft_total_kv_heads: int | None = None,
     draft_swa_total_kv_heads: int | None = None,
+    page_formats: Mapping[str, pp_mxint8.Mxint8PageFormat] = _NO_PAGE_FORMATS,
     with_swa: bool,
     stripe: tuple[int, int] | None = None,
     page_shards: dict | None = None,
@@ -553,6 +593,7 @@ def part_spans(
                 total_kv_heads,
                 draft_total_kv_heads=draft_total_kv_heads,
                 draft_swa_total_kv_heads=draft_swa_total_kv_heads,
+                page_formats=page_formats,
             )
             if per_head
             else []

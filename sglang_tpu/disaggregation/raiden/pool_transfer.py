@@ -5,6 +5,7 @@ every KV page (a split sparse-MLA pool) to an attention-DP decode."""
 from __future__ import annotations
 
 import concurrent.futures
+import functools
 import hashlib
 import inspect
 import json
@@ -14,7 +15,7 @@ import os
 import threading
 import time
 from types import SimpleNamespace
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import msgspec
 
@@ -22,7 +23,7 @@ from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.utils.network import NetworkAddress
-from sglang_tpu.disaggregation.raiden import pool_side_engine
+from sglang_tpu.disaggregation.raiden import pool_side_engine, pp_mxint8
 from sglang_tpu.disaggregation.raiden.host_pool import (
     StagingAdmission,
     ranks_per_node,
@@ -31,6 +32,8 @@ from sglang_tpu.disaggregation.raiden.pipeline_final_chunks import FinalChunks
 from sglang_tpu.disaggregation.raiden.pool_spans import (
     _BLOCK_MAJOR_KV_RANK,
     _HEAD_MAJOR_KV_RANK,
+    _MXINT8_KV_RANK,
+    _NO_PAGE_FORMATS,
     _kv_rank,
     _new_transfer_state,
     group_ranks,
@@ -38,6 +41,7 @@ from sglang_tpu.disaggregation.raiden.pool_spans import (
     is_replicated_pool,
     is_state_pool,
     is_swa_pool,
+    mxint8_format,
     parse_req_id,
     part_destination_blocks,
     part_req_id,
@@ -130,6 +134,8 @@ def pool_manifest(groups: Any, attn_tp_size: int = 1) -> list[dict]:
                 per_head.append(tensor)
                 if _kv_rank(tensor) == _BLOCK_MAJOR_KV_RANK:
                     tag += f"+{int(tensor.shape[1])}"
+                if _kv_rank(tensor) == _MXINT8_KV_RANK:
+                    pp_mxint8.check_page_shape(tensor)
             pools.append(_pool(tag, tensor, index=len(pools), region="kv"))
             if kind == "fa" and full_shards and full_shards[index] > 1:
                 # This rank holds its 1/shards of every page (a split latent or
@@ -222,7 +228,12 @@ def materialized_storage_layout(tensor, getter):
 
 
 def layout_fingerprint(
-    pools: Sequence[dict], tensors: Sequence[Any], getter, *, ships_pd_hidden: bool
+    pools: Sequence[dict],
+    tensors: Sequence[Any],
+    getter,
+    *,
+    ships_pd_hidden: bool,
+    page_formats: Mapping[str, pp_mxint8.Mxint8PageFormat] = _NO_PAGE_FORMATS,
 ) -> str:
     """Compare per-class page geometry and materialized layout across layer
     subsets; the per-rank head count is left out so a tensor-parallel consumer
@@ -241,6 +252,7 @@ def layout_fingerprint(
         if layout is None:
             raise ValueError("Raiden pipeline KV must have a materialized TPU layout")
         major, tiles, bits = layout
+        mxint8 = None
         if is_state_pool(pool["tag"]):
             schema = "sglang-gdn-state-v1"
             kind = pool_kind(pool["tag"])
@@ -263,6 +275,14 @@ def layout_fingerprint(
                         "rank's share of a page in one byte range"
                     )
                 page_shape[0] *= shards
+        elif _kv_rank(tensor) == _MXINT8_KV_RANK:
+            # Axis 1, the rows of this rank's kv-heads, is left out; the format
+            # fixes the rest of the page.
+            fmt = mxint8_format(page_formats, pool["tag"])
+            pp_mxint8.check_tiling(layout)
+            schema = "sglang-mxint8-kv-v1"
+            page_shape = [int(tensor.shape[2])]
+            mxint8 = msgspec.structs.asdict(fmt)
         elif _kv_rank(tensor) == _HEAD_MAJOR_KV_RANK:
             # Axis 1, the per-rank 2 * kv_heads, is left out.
             schema = "sglang-rpa-seq-kv-v1"
@@ -284,6 +304,8 @@ def layout_fingerprint(
             tiles=[[int(n) for n in tile] for tile in tiles],
             element_bits=int(bits or tensor.element_size() * 8),
         )
+        if mxint8 is not None:
+            signature["mxint8"] = mxint8
         # A draft page matches its target class, so a stage without the draft
         # fingerprints like one with it.
         kind = pool_kind(pool["tag"]).removeprefix("draft.")
@@ -508,6 +530,8 @@ class RaidenPoolTransfer:
     stripe: tuple[int, int] | None = None
     draft_kv_heads: int | None = None
     draft_swa_kv_heads: int | None = None
+    # MXINT8 page formats by pool kind (fa, swa, draft.fa, draft.swa).
+    page_formats: Mapping[str, pp_mxint8.Mxint8PageFormat] = _NO_PAGE_FORMATS
 
     def __init__(self, manager, groups):
         from tpu_sync.api.torch.reshard_client import ReshardClient
@@ -515,11 +539,12 @@ class RaidenPoolTransfer:
 
         self.manager = manager
         self.producer = manager.disaggregation_mode == DisaggregationMode.PREFILL
-        self._check_support(raiden_service_pb2)
+        self._check_support(raiden_service_pb2, page_formats=groups.page_formats)
         self.hbm_mem_type = raiden_service_pb2.MEMORY_TYPE_HBM
         self.lock = threading.RLock()
         self.draft_kv_heads = getattr(groups, "draft_kv_head_num", None)
         self.draft_swa_kv_heads = getattr(groups, "draft_swa_kv_head_num", None)
+        self.page_formats = groups.page_formats
         # A pool family with another block count gets an engine of its own.
         self.pools, side_pools = pool_side_engine.split_manifest(
             pool_manifest(groups, manager.attn_tp_size)
@@ -669,7 +694,12 @@ class RaidenPoolTransfer:
             else None
         )
 
-    def _check_support(self, raiden_service_pb2) -> None:
+    def _check_support(
+        self,
+        raiden_service_pb2,
+        *,
+        page_formats: Mapping[str, pp_mxint8.Mxint8PageFormat],
+    ) -> None:
         """Reject topologies and native builds the pipeline transfer cannot serve."""
         manager = self.manager
         if manager.attn_cp_size != 1:
@@ -684,6 +714,10 @@ class RaidenPoolTransfer:
                 "Raiden pipeline transfer takes attention TP>1 only without "
                 "pipeline stages"
             )
+        if not self.producer and manager.attn_tp_size > 1:
+            # The producer slices every page's kv-heads for this decode.
+            for fmt in page_formats.values():
+                fmt.check_head_slices()
         if (
             "wire_pool_indices"
             not in raiden_service_pb2.StartTransferRequest.DESCRIPTOR.fields_by_name
@@ -881,6 +915,7 @@ class RaidenPoolTransfer:
             tensors,
             tpu_torch_compile.get_device_layout_if_materialized,
             ships_pd_hidden=_ships_pd_hidden(),
+            page_formats=self.page_formats,
         )
         client.register_work_unit(
             unit=unit,
@@ -993,8 +1028,37 @@ class RaidenPoolTransfer:
             (int(meta.get("pool_count") or 0) for meta in replies.values()),
             default=0,
         ) or (len(getattr(self, "pools", ())) * self.manager.pp_size)
-        copies_per_page = max(1, pool_count * dst_attn_tp)
-        return max(1, _TPU_SYNC_MAX_TRANSFER_COPIES // copies_per_page)
+        # MXINT8 slices take several spans per page and rank; every stage reads
+        # the same counts from the decode, so all cut a request at the same pages.
+        spans = max(int(meta.get("slice_spans") or 1) for meta in replies.values())
+        repeats = max(int(meta.get("slice_repeats") or 1) for meta in replies.values())
+        copies_per_page = max(1, pool_count * dst_attn_tp * spans)
+        return max(
+            1,
+            min(
+                _TPU_SYNC_MAX_TRANSFER_COPIES // copies_per_page,
+                # tpu-sync also bounds each pool's summed span counts.
+                _TPU_SYNC_MAX_TRANSFER_COPIES // (dst_attn_tp * repeats),
+            ),
+        )
+
+    @functools.cached_property
+    def _slice_copies(self) -> tuple[int, int]:
+        """(spans, repeats) per page and rank of the producers' MXINT8 kv-head
+        slices into this decode's pools; (1, 1) for whole pages and other KV."""
+        mgr = self.manager
+        spans = repeats = 1
+        if mgr.attn_tp_size == 1:
+            return spans, repeats
+        for pool, tensor in zip(self.pools, self.tensors):
+            if is_replicated_pool(pool["tag"]) or _kv_rank(tensor) != _MXINT8_KV_RANK:
+                continue
+            fmt = mxint8_format(self.page_formats, pool["tag"])
+            pool_spans, pool_repeats = pp_mxint8.slice_copies_per_page_rank(
+                fmt, dst_attn_tp=mgr.attn_tp_size, dst_heads=fmt.heads(tensor)
+            )
+            spans, repeats = max(spans, pool_spans), max(repeats, pool_repeats)
+        return spans, repeats
 
     def _cap_closing(self, room, full: list[int]) -> None:
         """Offer what a closing transfer would hold beyond the per-transfer
@@ -1132,6 +1196,7 @@ class RaidenPoolTransfer:
                 self._total_kv_heads(),
                 draft_total_kv_heads=self.draft_kv_heads,
                 draft_swa_total_kv_heads=self.draft_swa_kv_heads,
+                page_formats=self.page_formats,
                 with_swa=with_side,
                 stripe=self.stripe,
                 page_shards=self._dst_page_shards(room),
@@ -1613,6 +1678,8 @@ class RaidenPoolTransfer:
                 page_shards=self._page_shards(),
                 prefix_len=int(prefix_len),
                 pool_count=len(self.pools),
+                slice_spans=self._slice_copies[0],
+                slice_repeats=self._slice_copies[1],
             )
         ).encode()
         for info in infos:
