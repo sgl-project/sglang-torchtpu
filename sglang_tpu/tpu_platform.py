@@ -1153,11 +1153,6 @@ def _validate_sparse_mla_decode_context_parallel(cfg) -> None:
             "--enable-mixed-chunk is not supported with "
             "--decode-context-parallel-size > 1 and pallas_tpu_mla_sparse."
         )
-    if cfg.dcp_replicate_q_proj:
-        raise ValueError(
-            "--dcp-replicate-q-proj is not supported with pallas_tpu_mla_sparse: "
-            "the backend gathers the DCP group's query heads itself."
-        )
     if cfg.kv_cache_dtype not in ("fp8", "fp8_e4m3"):
         raise ValueError(
             "pallas_tpu_mla_sparse needs --kv-cache-dtype fp8_e4m3 with "
