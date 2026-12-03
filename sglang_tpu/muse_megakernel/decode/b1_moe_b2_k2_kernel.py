@@ -200,6 +200,7 @@ def _build_rpad_scope_plan(
     allow_large_b: bool | None,
     replicated: bool,
     short_full_cap: int | None = 0,
+    k2_hetero_full_swa: bool = False,
 ) -> dict:
     """Resolve one layer's Step (c) RPAd plan and Scope-2 VMEM/SMEM shapes."""
     from jax.experimental.pallas import tpu as pltpu
@@ -219,6 +220,7 @@ def _build_rpad_scope_plan(
         allow_large_b=allow_large_b,
         world_size=world_size,
         k2_fused=True,
+        k2_hetero_full_swa=k2_hetero_full_swa,
     )
     if not is_ok:
         raise ValueError(
@@ -2781,6 +2783,16 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     sh_grp_a = max_num_seqs // (dist_len_a - 3) if (dist_len_a > 3 and max_num_seqs % (dist_len_a - 3) == 0) else 0
     sh_grp_b = max_num_seqs // (dist_len_b - 3) if (dist_len_b > 3 and max_num_seqs % (dist_len_b - 3) == 0) else 0
 
+    k2_hetero_full_swa = (
+        (sh_grp_a == 0)
+        and (sh_grp_b == 0)
+        and (dist_len_a <= 3)
+        and (dist_len_b <= 3)
+        and (
+            ((eff_sw_a is None) and (pps_a > 8) and (eff_sw_b is not None))
+            or ((eff_sw_b is None) and (pps_b > 8) and (eff_sw_a is not None))
+        )
+    )
     plan_a = _build_rpad_scope_plan(
         world_size=world_size,
         rows=rows,
@@ -2798,6 +2810,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         allow_large_b=allow_large_b,
         replicated=False,
         short_full_cap=short_full_cap,
+        k2_hetero_full_swa=k2_hetero_full_swa,
     )
     plan_b = _build_rpad_scope_plan(
         world_size=world_size,
@@ -2816,6 +2829,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         allow_large_b=allow_large_b,
         replicated=False,
         short_full_cap=short_full_cap,
+        k2_hetero_full_swa=k2_hetero_full_swa,
     )
 
     vmem, hbm, smem, sem = pltpu.VMEM, pltpu.HBM, pltpu.SMEM, pltpu.SemaphoreType.DMA
@@ -2839,11 +2853,22 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
                 * phys_rows
                 * (4 * 128 * jnp.dtype(kv_dtype).itemsize)
             )
-            # Wave-30 (w46): deferring state+o+init_sv into sibling _run_rpad_inner removes
-            # init_sv (4 MiB TP=8, 2 MiB TP=16) from _run_b2_inner peak VMEM, raising unsplit
-            # bkv headroom to 20 MiB on TP=16 (512B SWA s4_g4 20M: -2.18 us/pair, 0-ULP) and
-            # 12 MiB on TP=8 (D2 SWA s4_g4 10M via after_qkv_fn: -11.4..-12.0 us/pair, 0-ULP).
-            limit_b = (20 if world_size == 16 else 12) * 1024**2
+            # Wave-30 (w46) / Wave-45 (w61): deferring state+o+init_sv into sibling _run_rpad_inner
+            # gives 20 MiB unsplit bkv headroom on TP=16 and 12 MiB on TP=8 (BF16 L2); w59 L2 FP8
+            # (-2 MiB next_in_vmem) raises TP=8 unsplit headroom to 15 MiB (512B B=256 SWA g4_s3
+            # 15 MiB: -1.12..-3.09 us/pair SWA+SWA, -0.46..-1.10 us/pair FUL+SWA, 6/6, 0-ULP).
+            tp8_limit_mib = (
+                15
+                if (
+                    st["next_in_fp8_act_scale"] is not None
+                    and w_qkv_a.dtype == jnp.float8_e4m3fn
+                    and w_gate_a.dtype == jnp.float8_e4m3fn
+                    and w_qkv_b.dtype == jnp.float8_e4m3fn
+                    and w_gate_b.dtype == jnp.float8_e4m3fn
+                )
+                else 12
+            )
+            limit_b = (20 if world_size == 16 else tp8_limit_mib) * 1024**2
             return bkv_b > limit_b
 
         split_b2_rpad_a = _need_b3_split(plan_a, phys_a, kv_flat_a.dtype)
