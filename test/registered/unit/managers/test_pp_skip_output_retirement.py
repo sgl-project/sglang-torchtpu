@@ -157,6 +157,59 @@ class TestSkippedOutputRetirement(CustomTestCase):
         self.assertEqual(stage.device_module.current.waited, [])
 
 
+class _QueueStream(_Stream):
+    """A stream of a single-queue backend: waits order nothing, and an event
+    covers only the work launched on the stream it is recorded on."""
+
+    def __init__(self, name):
+        super().__init__(name)
+        self.launched = []
+
+    def wait_event(self, event):
+        pass
+
+
+class _QueueEvent:
+    def __init__(self):
+        self.covers = None
+
+    def record(self, stream=None):
+        self.covers = list(stream.launched)
+
+
+class _QueueDevice(_Device):
+    def __init__(self):
+        super().__init__()
+        self.current = _QueueStream("current")
+
+    def Event(self):
+        return _QueueEvent()
+
+    def Stream(self):
+        stream = _QueueStream(f"side{len(self.made)}")
+        self.made.append(stream)
+        return stream
+
+
+class TestSkippedOutputRetirementOnOneQueue(CustomTestCase):
+    def setUp(self):
+        _route_accelerator_stream(self)
+
+    def test_completion_covers_the_local_forward(self):
+        stage = _Stage()
+        stage.device_module = _QueueDevice()
+        stage.use_overlap_streams = False
+        forward = object()
+        stage.device_module.current.launched.append(forward)
+        forward_done = stage.device_module.Event()
+        forward_done.record(stage.device_module.current)
+        meta = PPBatchMetadata(can_run_cuda_graph=False, forward_done=forward_done)
+        _, _, completion = stage._pp_make_skip_output_result(_batch(), meta)
+        self.assertIn(forward, completion.covers)
+        self.assertIs(completion, forward_done)
+        self.assertEqual(stage.device_module.current.waited, [])
+
+
 class TestReceivedOutputRetirement(CustomTestCase):
     def setUp(self):
         _route_accelerator_stream(self)
