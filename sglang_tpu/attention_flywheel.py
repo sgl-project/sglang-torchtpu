@@ -347,7 +347,7 @@ class TpuFlywheelAttnBackend(BaseTpuPallasRpaAttnBackend):
     def __init__(
         self, model_runner: "ModelRunner", speculative_step_id: int = 0
     ) -> None:
-        _check_model(model_runner)
+        check_flywheel_model(model_runner)
         super().__init__(model_runner, speculative_step_id)
         if _pool_kv_pack_heads(self.token_to_kv_pool) > 1:
             raise ValueError(
@@ -484,13 +484,15 @@ class TpuFlywheelAttnBackend(BaseTpuPallasRpaAttnBackend):
         return (slots // self.page_size).to(torch.int32).numpy()
 
 
-def _check_model(model_runner: "ModelRunner") -> None:
+def check_flywheel_model(model_runner: "ModelRunner") -> None:
     """Reject the model features the flywheel kernels lack, in one error."""
     model_config = model_runner.model_config
     problems = []
     if model_runner.use_mla_backend:
-        problems.append("MLA models are not supported")
-    if model_config.head_dim not in FLYWHEEL_HEAD_DIMS:
+        from sglang_tpu.attention_flywheel_mla import check_flywheel_mla_model
+
+        problems += check_flywheel_mla_model(model_runner)
+    elif model_config.head_dim not in FLYWHEEL_HEAD_DIMS:
         problems.append(
             f"head_dim {model_config.head_dim} is not one of {FLYWHEEL_HEAD_DIMS}"
         )
