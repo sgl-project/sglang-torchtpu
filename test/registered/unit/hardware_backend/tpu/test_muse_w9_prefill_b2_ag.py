@@ -229,3 +229,250 @@ def test_w47_b1_b2_in_kernel_xor1_ag_tpu7x_aot_zero_dus_reshape() -> None:
         finally:
             jax.clear_caches()
             gc.collect()
+
+
+def test_w51_pipe4_3d_dus_interpret_parity() -> None:
+    """Verify pre-gmm-w51 3D direct B2 + 3D AG + 3D DUS (and XOR1 3D flatten) 0-ULP parity."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, PartitionSpec as P
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline
+
+    real_pc = pl.pallas_call
+
+    def _nan_interp(*args, **kwargs):
+        kwargs["interpret"] = pltpu.InterpretParams(
+            detect_races=True, uninitialized_memory="nan"
+        )
+        return real_pc(*args, **kwargs)
+
+    cpu_devs = jax.devices("cpu")
+    ep_sz = 8
+    if len(cpu_devs) < ep_sz:
+        pytest.skip(f"need {ep_sz} CPU devices for TP=8 interpret, got {len(cpu_devs)}")
+
+    rng = np.random.default_rng(20261251)
+    t_loc, h_dim, he_dim, n_exp = 512, 8192, 4096, 288
+    tot_tok = ep_sz * t_loc
+    mesh = Mesh(np.array(cpu_devs[:ep_sz]), ("model",))
+    attn = jnp.array(
+        (rng.standard_normal((tot_tok, h_dim)) * 0.25).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    stream = jnp.array((rng.standard_normal((tot_tok, h_dim)) * 0.3).astype(np.float32))
+    a_attn = jnp.array(rng.uniform(0.5, 1.5, (h_dim,)).astype(np.float32))
+    b_attn = jnp.array(rng.uniform(0.5, 1.5, (h_dim,)).astype(np.float32))
+    pffn_w = jnp.array(rng.uniform(0.5, 1.5, (h_dim,)).astype(np.float32))
+    w_r = jnp.array((rng.standard_normal((h_dim, n_exp)) * 0.05).astype(np.float32)).astype(
+        jnp.bfloat16
+    )
+    bias = jnp.array((rng.standard_normal((n_exp,)) * 0.1).astype(np.float32))
+    wp_fp8 = jnp.array(
+        (rng.standard_normal((h_dim, he_dim)) * 0.15).astype(np.float32)
+    ).astype(jnp.float8_e4m3fn)
+    wp_sc = jnp.array(rng.uniform(0.5, 1.5, (he_dim,)).astype(np.float32))
+    pe_w = jnp.array(rng.uniform(0.5, 1.5, (he_dim,)).astype(np.float32)).astype(jnp.bfloat16)
+
+    in_sp = (P("model", None), P("model", None)) + (P(),) * 8
+    out_sp = (P(), P("model", None), P("model", None), P("model", None))
+
+    def _ref_bm256(att_s, st_s, aa, ba, pf, wr, bi, wp, wps, pe):
+        fp8_l, sc_l, smid, tk_u, tk_w = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+            att_s, st_s, aa, ba, pf, wr, bi, wp, wps, pe,
+            router_mode="bf16_hilo_pre", fp8_wpool=True, half_idx=None,
+            topk=8, emit_fp8_gmm=True, static_fp8_scale=8.0,
+        )
+        assert sc_l is None and fp8_l.shape == (t_loc, 32, 128)
+        hs_ag = jax.lax.all_gather(
+            fp8_l.reshape(t_loc * 32, 128)[None, ...],
+            axis_name="model", axis=0, tiled=True,
+        ).reshape(tot_tok, 32, 128)
+        return hs_ag, smid, tk_u, tk_w
+
+    def _pipe_3d_dus(att_s, st_s, aa, ba, pf, wr, bi, wp, wps, pe):
+        ag_chunks = []
+        tk_u_l, tk_w_l = [], []
+        smid = None
+        off = 0
+        for idx, ck in enumerate((256, 256)):
+            fp8_c, sc_c, smid, tk_u, tk_w = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                att_s, st_s, aa, ba, pf, wr, bi, wp, wps, pe,
+                router_mode="bf16_hilo_pre", fp8_wpool=True, half_idx=None,
+                row_range=(off, off + ck), full_stream_mid=(idx == 0),
+                stream_mid_prev=smid, topk=8, emit_fp8_gmm=True, static_fp8_scale=8.0,
+            )
+            assert sc_c is None and fp8_c.shape == (ck, 32, 128)
+            ag_c = pipeline._moe_b2_all_gather(fp8_c, axis_name="model", allow_auto=False)
+            ag_chunks.append((off, ck, ag_c))
+            tk_u_l.append(tk_u)
+            tk_w_l.append(tk_w)
+            off += ck
+        hs_buf = jnp.empty((ep_sz, t_loc * 32, 128), dtype=jnp.float8_e4m3fn)
+        for off_c, ck_c, ag_c in ag_chunks:
+            hs_buf = jax.lax.dynamic_update_slice(
+                hs_buf, ag_c.reshape(ep_sz, ck_c * 32, 128), (0, off_c * 32, 0)
+            )
+        return (
+            hs_buf.reshape(tot_tok, 32, 128),
+            smid,
+            jnp.concatenate(tk_u_l, axis=0),
+            jnp.concatenate(tk_w_l, axis=0),
+        )
+
+    base_args = (attn, stream, a_attn, b_attn, pffn_w, w_r, bias, wp_fp8, wp_sc, pe_w)
+    with (
+        patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        tpu_info_for_cpu_export(),
+        patch.object(pl, "pallas_call", _nan_interp),
+    ):
+        ref_env = dict(_B2_AG_ENV, SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM="0")
+        with patch.dict(os.environ, ref_env):
+            r_hs, r_sm, r_id, r_tw = jax.jit(
+                jax.shard_map(_ref_bm256, mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False)
+            )(*base_args)
+        r_u8 = np.asarray(jax.lax.bitcast_convert_type(r_hs, jnp.uint8))
+
+        for xor_mode in ("0", "1"):
+            cand_env = dict(
+                _B2_AG_ENV,
+                SGLANG_TPU_MUSE_KERNEL_XOR1_AG_MOE=xor_mode,
+                SGLANG_TPU_MUSE_KERNEL_XOR1_BRIDGE_AG="0",
+            )
+            with patch.dict(os.environ, cand_env):
+                c_hs, c_sm, c_id, c_tw = jax.jit(
+                    jax.shard_map(
+                        _pipe_3d_dus, mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False
+                    )
+                )(*base_args)
+            for s_i, sh in enumerate(c_hs.addressable_shards):
+                c_u8 = np.asarray(jax.lax.bitcast_convert_type(sh.data, jnp.uint8))
+                assert int(np.sum(r_u8 != c_u8)) == 0, f"xor={xor_mode} shard {s_i} hs mismatch"
+            assert float(np.max(np.abs(np.asarray(r_sm) - np.asarray(c_sm)))) == 0.0
+            assert int(np.sum(np.asarray(r_id) != np.asarray(c_id))) == 0
+            assert float(np.max(np.abs(np.asarray(r_tw, np.float32) - np.asarray(c_tw, np.float32)))) == 0.0
+            jax.clear_caches()
+            gc.collect()
+
+
+def test_w51_pipe4_3d_dus_tpu7x_aot_zero_pre_ag_reshape() -> None:
+    """Verify pre-gmm-w51 TPU7x AOT emits 0 pre-AG fp8 reshapes on 4-chunk 3D B2 + 3D AG."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline
+
+    sd = jax.ShapeDtypeStruct
+    aot_env = dict(
+        _B2_AG_ENV,
+        SGLANG_TPU_MUSE_KERNEL_XOR1_AG_MOE="0",
+        SGLANG_TPU_MUSE_KERNEL_XOR1_BRIDGE_AG="0",
+    )
+    with (
+        patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        tpu_info_for_cpu_export(),
+        jax.default_device(jax.devices("cpu")[0]),
+        patch.dict(os.environ, aot_env),
+    ):
+        try:
+            for topo_name, ep_sz, chunks in (
+                ("tpu7x=2x2x2", 16, (256, 512, 512, 256)),
+                ("tpu7x=2x2x1", 8, (512, 512, 512, 512)),
+            ):
+                t_loc = sum(chunks)
+                topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+                mesh = Mesh(np.array(topo.devices).reshape(ep_sz), ("model",))
+                sh_r = NamedSharding(mesh, P())
+                sh_m2 = NamedSharding(mesh, P("model", None))
+                in_sp = (P("model", None), P("model", None)) + (P(),) * 8
+                out_sp = (P(), P("model", None), P("model", None), P("model", None))
+
+                def _body(att_s, st_s, aa, ba, pf, wr, bi, wp, wps, pe, _cks=chunks, _ep=ep_sz, _tl=t_loc):
+                    ag_chunks = []
+                    tk_u_l, tk_w_l = [], []
+                    smid = None
+                    prev_i8 = None
+                    off = 0
+                    for idx, ck in enumerate(_cks):
+                        if idx == 0:
+                            a_in, s_in = att_s, st_s
+                        else:
+                            a_in, s_in, smid, _ = jax.lax.optimization_barrier(
+                                (att_s, st_s, smid, prev_i8)
+                            )
+                        fp8_c, sc_c, smid, tk_u, tk_w = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                            a_in, s_in, aa, ba, pf, wr, bi, wp, wps, pe,
+                            router_mode="bf16_hilo_pre", fp8_wpool=True, half_idx=None,
+                            row_range=(off, off + ck), full_stream_mid=(idx == 0),
+                            stream_mid_prev=smid, topk=8, emit_fp8_gmm=True,
+                            static_fp8_scale=8.0,
+                        )
+                        assert sc_c is None and fp8_c.ndim == 3
+                        fp8_c, smid, tk_u, tk_w = jax.lax.optimization_barrier(
+                            (fp8_c, smid, tk_u, tk_w)
+                        )
+                        prev_i8 = fp8_c
+                        ag_c = pipeline._moe_b2_all_gather(
+                            fp8_c, axis_name="model", allow_auto=False
+                        )
+                        ag_chunks.append((off, ck, ag_c))
+                        tk_u_l.append(tk_u)
+                        tk_w_l.append(tk_w)
+                        off += ck
+                    hs_buf = jnp.empty((_ep, _tl * 32, 128), dtype=jnp.float8_e4m3fn)
+                    for off_c, ck_c, ag_c in ag_chunks:
+                        hs_buf = jax.lax.dynamic_update_slice(
+                            hs_buf, ag_c.reshape(_ep, ck_c * 32, 128), (0, off_c * 32, 0)
+                        )
+                    return (
+                        hs_buf.reshape(_ep * _tl, 32, 128),
+                        smid,
+                        jnp.concatenate(tk_u_l, axis=0),
+                        jnp.concatenate(tk_w_l, axis=0),
+                    )
+
+                args = (
+                    sd((ep_sz * t_loc, 8192), jnp.bfloat16, sharding=sh_m2),
+                    sd((ep_sz * t_loc, 8192), jnp.float32, sharding=sh_m2),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192, 288), jnp.bfloat16, sharding=sh_r),
+                    sd((288,), jnp.float32, sharding=sh_r),
+                    sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                    sd((4096,), jnp.float32, sharding=sh_r),
+                    sd((4096,), jnp.bfloat16, sharding=sh_r),
+                )
+                comp = (
+                    jax.jit(
+                        jax.shard_map(_body, mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False)
+                    )
+                    .trace(*args)
+                    .lower()
+                    .compile()
+                )
+                imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
+                assert 0 < imem <= 5_500_000, f"TP={ep_sz} imem={imem}"
+                hlo = comp.as_text()
+                entry_m = re.search(r"ENTRY .*?\{(.*?)\n\}", hlo, re.S)
+                eb = entry_m.group(1) if entry_m else hlo
+                ag_lines = [
+                    l for l in hlo.splitlines()
+                    if "f8e4m3fn" in l and ("all-gather-start(" in l or "all-gather(" in l)
+                ]
+                assert len(ag_lines) == 4, f"TP={ep_sz} expected 4 fp8 AGs, got {len(ag_lines)}"
+                # Every fp8 all-gather receives a direct 3D [ck,32,128] operand (0 physical pre-AG reshapes).
+                for al in ag_lines:
+                    assert ",32,128]" in al, f"TP={ep_sz} non-3D fp8 AG line: {al}"
+                pre_ag_reshapes = [
+                    l for l in eb.splitlines()
+                    if "f8e4m3fn" in l and ("reshape(" in l or " copy(" in l) and "all-gather" not in l
+                ]
+                assert len(pre_ag_reshapes) == 0, f"TP={ep_sz} unexpected fp8 reshape/copy: {pre_ag_reshapes}"
+                del comp
+                jax.clear_caches()
+                gc.collect()
+        finally:
+            jax.clear_caches()
+            gc.collect()

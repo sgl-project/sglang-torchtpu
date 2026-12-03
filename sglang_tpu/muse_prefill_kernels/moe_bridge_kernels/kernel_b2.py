@@ -1849,7 +1849,7 @@ def pallas_fused_b1_b2_wpool_quant(
     bm = 256 if use_bm256 else LANE
     m_offset = row_start_eff // bm
     use_hbm_out = use_bm256
-    use_2d_out = bool((not use_in_kernel_ag) and use_b12_fast and use_static_fp8)
+    use_2d_out = use_hbm_out
 
     b2_vecs = (
         wpool_scale.swapaxes(0, 1).reshape(8, he_dim)
@@ -2429,36 +2429,29 @@ def pallas_fused_b1_b2_wpool_quant(
                     448.0,
                 ).astype(jnp.float8_e4m3fn)
         elif use_static_fp8:
-            if use_dbl_stream:
-                for k_c in range(he_dim // LANE):
-                    nc0, nc1 = k_c * LANE, (k_c + 1) * LANE
-                    u_f32 = u_scratch_ref[:, nc0:nc1].astype(jnp.float32)
-                    x_q = u_f32 * inv_rms_pe * b2_vecs_ref[1:2, nc0:nc1]
-                    x_moe_fp8_out_ref[:, k_c, :] = jnp.clip(
-                        x_q, -448.0, 448.0
-                    ).astype(jnp.float8_e4m3fn)
-            else:
-                for m0 in range(0, bm, 32):
-                    inv_m = inv_rms_pe[m0 : m0 + 32, :]
-                    q_parts = [
-                        jnp.clip(
-                            u_scratch_ref[
-                                m0 : m0 + 32, kh * 2048 : (kh + 1) * 2048
-                            ].astype(jnp.float32)
-                            * inv_m
-                            * b2_vecs_ref[1:2, kh * 2048 : (kh + 1) * 2048],
-                            -448.0,
-                            448.0,
-                        )
-                        .astype(jnp.float8_e4m3fn)
-                        .reshape(32, 16, LANE)
-                        for kh in range(he_dim // 2048)
-                    ]
-                    x_moe_fp8_out_ref[pl.ds(m0, 32), :, :] = (
-                        q_parts[0]
-                        if len(q_parts) == 1
-                        else jnp.concatenate(q_parts, axis=1)
+            # Direct 3D [bm, 32, 128] FP8 output using 32-row x 2048-col tiles:
+            # eliminates 4/L physical fp8 reshapes on chunked B2 while cutting IMEM (0-ULP).
+            for m0 in range(0, bm, 32):
+                inv_m = inv_rms_pe[m0 : m0 + 32, :]
+                q_parts = [
+                    jnp.clip(
+                        u_scratch_ref[
+                            m0 : m0 + 32, kh * 2048 : (kh + 1) * 2048
+                        ].astype(jnp.float32)
+                        * inv_m
+                        * b2_vecs_ref[1:2, kh * 2048 : (kh + 1) * 2048],
+                        -448.0,
+                        448.0,
                     )
+                    .astype(jnp.float8_e4m3fn)
+                    .reshape(32, 16, LANE)
+                    for kh in range(he_dim // 2048)
+                ]
+                x_moe_fp8_out_ref[pl.ds(m0, 32), :, :] = (
+                    q_parts[0]
+                    if len(q_parts) == 1
+                    else jnp.concatenate(q_parts, axis=1)
+                )
         else:
             amax_128 = jnp.zeros((bm, LANE), dtype=jnp.float32)
             for ns in range(he_dim // ep_sub_n):
