@@ -3866,9 +3866,9 @@ def test_w18_pack_ulysses_qkv_u32_bit_exact_and_tm1024_aot():
 
             mlir_1536 = _mlir_for_ck(1536)
             assert "pallas_pack_ulysses_rpa_c24576_q512_kv128_tm1024" in mlir_1536
-            assert "pallas_a1_ulysses_qkvg_async_a2a_c1536_q512_kv128_tb1536_ns8" in mlir_1536
+            assert "pallas_a1_ulysses_qkvg_async_a2a_c1536_q512_kv128_tb512_ns16" in mlir_1536
             mlir_1024 = _mlir_for_ck(1024)
-            assert "pallas_a1_ulysses_qkvg_async_a2a_c1024_q512_kv128_tb1024_ns16" in mlir_1024
+            assert "pallas_a1_ulysses_qkvg_async_a2a_c1024_q512_kv128_tb512_ns16" in mlir_1024
             assert "pallas_pack_ulysses_rpa_c8192_q512_kv128_tm512" in _mlir_for_ck(512)
 
     from jax.sharding import PartitionSpec as P

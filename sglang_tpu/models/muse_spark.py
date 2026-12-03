@@ -8146,7 +8146,12 @@ class MuseSparkForConditionalGeneration(nn.Module):
     def _release_prefill_bf16_dense_weights(self) -> int:
         """Drop idle BF16 dense weights already captured as FP8 in ``prefill_kernels`` on 1P."""
         pk = self.model.prefill_kernels
-        if pk is None or getattr(pk, "ep_tp2_mode", False):
+        if (
+            pk is None
+            or getattr(pk, "ep_tp2_mode", False)
+            or not hasattr(pk, "tp_rank")
+            or not hasattr(pk, "weights")
+        ):
             return 0
         from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a3
         from sglang_tpu.muse_prefill_kernels.integration import _HYBRID_A1_VARIANTS
