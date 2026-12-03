@@ -108,6 +108,19 @@ def _env_get(name: str, default):
     return default if field is None else field.get()
 
 
+def _free_param_storage(module: nn.Module, attr: str = "weight") -> None:
+    """Replace ``module.<attr>`` with a zero-row parameter and drop its storage."""
+    param = getattr(module, attr, None)
+    if not isinstance(param, nn.Parameter):
+        return
+    old = param.data
+    if old.shape[0] == 0 or old.device.type == "meta":
+        return
+    empty = torch.empty((0, *old.shape[1:]), dtype=old.dtype, device=old.device)
+    setattr(module, attr, nn.Parameter(empty, requires_grad=False))
+    _free_replaced_storage(old, getattr(module, attr).data)
+
+
 def _decode_max_tokens() -> int:
     """Return max decode/verify token rows eligible for fused decode paths (256 or 384)."""
     if bool(_env_get("SGLANG_TPU_MUSE_DECODE_B384", False)) or bool(
@@ -1105,6 +1118,35 @@ class MuseSparkAttention(nn.Module):
         elif self._qkvg_weight is not None:
             qkvg = F.linear(hidden_states, self._qkvg_weight)
             qkv, gate = qkvg.split([qkv_dim, self.q_size], dim=-1)
+        elif (
+            w7_wq is None
+            and self.qkv_proj.weight.shape[0] == 0
+            and (pk_qkvg := self.__dict__.get("_pk_qkvg_ctx")) is not None
+        ):
+            assert hidden_states is not None
+            pk_w, a1_var, pk_rank, tp16_own = pk_qkvg
+            xf = hidden_states
+            if a1_var == "v10_sp":
+                c0 = pk_rank * self.q_size
+                c1 = c0 + self.q_size
+                qkv = (
+                    torch.matmul(xf, pk_w.wqkvg[pk_rank].to(xf.dtype)).float()
+                    * pk_w.wqkvg_scale[pk_rank]
+                ).to(xf.dtype)
+                gate = (
+                    torch.matmul(xf, pk_w.w_gate[:, c0:c1].to(xf.dtype)).float()
+                    * pk_w.w_gate_scale[c0:c1]
+                ).to(xf.dtype)
+            else:
+                wq_w = pk_w.wqkvg[pk_rank] if tp16_own else pk_w.wqkvg
+                wq_s = pk_w.wqkvg_scale[pk_rank] if tp16_own else pk_w.wqkvg_scale
+                qkvg = (torch.matmul(xf, wq_w.to(xf.dtype)).float() * wq_s).to(
+                    xf.dtype
+                )
+                qkv = torch.cat(
+                    (qkvg[:, : self.q_size], qkvg[:, 2 * self.q_size :]), dim=-1
+                )
+                gate = qkvg[:, self.q_size : 2 * self.q_size]
         else:
             qkv, _ = self.qkv_proj(hidden_states)
         post_fused = False
@@ -1232,6 +1274,29 @@ class MuseSparkAttention(nn.Module):
             o_part = (
                 torch.matmul(gated, self._o_proj_w8k.to(gated.dtype)).float()
                 * self._o_proj_scale
+            ).to(gated.dtype)
+            if (
+                skip_o_proj_all_reduce
+                or not self.o_proj.reduce_results
+                or _layer_tp_size(self.o_proj) <= 1
+            ):
+                return o_part
+            return tensor_model_parallel_all_reduce(o_part)
+        if (
+            self._o_proj_w8k is None
+            and self.o_proj.weight.shape[0] == 0
+            and (pk_wo := self.__dict__.get("_pk_wo_ctx")) is not None
+        ):
+            pk_w, a1_var, a3_var, pk_rank, wo_step_idx = pk_wo
+            if a3_var == "v3":
+                wo_r = pk_w.wo
+            elif a3_var == "v16" and a1_var == "v10_sp":
+                k_loc = gated.shape[1]
+                wo_r = pk_w.wo[pk_rank * k_loc : (pk_rank + 1) * k_loc, :]
+            else:
+                wo_r = pk_w.wo[wo_step_idx]
+            o_part = (
+                torch.matmul(gated, wo_r.to(gated.dtype)).float() * pk_w.wo_scale
             ).to(gated.dtype)
             if (
                 skip_o_proj_all_reduce
@@ -3112,6 +3177,34 @@ class MuseSparkMoE(nn.Module):
                     expert_input = tensor_model_parallel_all_gather(
                         expert_input.contiguous()
                     )
+            elif (
+                w7_wpre is None
+                and self.pre_expert_proj.weight.shape[0] == 0
+                and (pk_pre := self.__dict__.get("_pk_pre_ctx")) is not None
+            ):
+                pk_w, pk_tp, pk_rank = pk_pre
+                need_gather = (
+                    getattr(self.pre_expert_proj, "gather_output", False)
+                    and self.tp_size > 1
+                )
+                if need_gather and not self.oneshot_gather:
+                    expert_input = (
+                        torch.matmul(
+                            hidden_states, pk_w.wpool.to(hidden_states.dtype)
+                        ).float()
+                        * pk_w.wpool_scale
+                    ).to(hidden_states.dtype)
+                else:
+                    pre_loc = pk_w.wpool.shape[1] // pk_tp
+                    c0 = pk_rank * pre_loc
+                    c1 = c0 + pre_loc
+                    expert_input = (
+                        torch.matmul(
+                            hidden_states,
+                            pk_w.wpool[:, c0:c1].to(hidden_states.dtype),
+                        ).float()
+                        * pk_w.wpool_scale[c0:c1]
+                    ).to(hidden_states.dtype)
             else:
                 expert_input, _ = self.pre_expert_proj(hidden_states)
             if self.oneshot_gather:
@@ -3434,6 +3527,36 @@ class MuseSparkMoE(nn.Module):
                 and self.tp_size > 1
             ):
                 output = tensor_model_parallel_all_gather(output.contiguous())
+        elif (
+            w7_wpost is None
+            and self.post_expert_proj.weight.shape[0] == 0
+            and (pk_post := self.__dict__.get("_pk_post_ctx")) is not None
+        ):
+            pk_w, pk_tp, pk_rank = pk_post
+            wun_sc = (
+                pk_w.wunpool_scale[0]
+                if pk_w.wunpool_scale.ndim == 2
+                else pk_w.wunpool_scale
+            )
+            need_gather = (
+                getattr(self.post_expert_proj, "gather_output", False)
+                and self.tp_size > 1
+            )
+            if need_gather and not self._manual_post_gather:
+                output = (
+                    torch.matmul(output, pk_w.wunpool.to(output.dtype)).float()
+                    * wun_sc
+                ).to(output.dtype)
+            else:
+                post_loc = pk_w.wunpool.shape[1] // pk_tp
+                c0 = pk_rank * post_loc
+                c1 = c0 + post_loc
+                output = (
+                    torch.matmul(
+                        output, pk_w.wunpool[:, c0:c1].to(output.dtype)
+                    ).float()
+                    * wun_sc[c0:c1]
+                ).to(output.dtype)
         else:
             output, _ = self.post_expert_proj(output)
         if self._manual_post_gather:
@@ -7908,6 +8031,13 @@ class MuseSparkForConditionalGeneration(nn.Module):
             from sglang_tpu.muse_prefill_kernels.integration import MusePrefillKernels
 
             self.model.prefill_kernels = MusePrefillKernels.from_model(self)
+            if (
+                self.model.prefill_kernels is not None
+                and get_disagg().disaggregation_mode == "prefill"
+                and not self._megakernel_enabled
+                and tpu_envs.SGLANG_TPU_MUSE_PREFILL_FREE_BF16.get()
+            ):
+                self._release_prefill_bf16_dense_weights()
         if not self._megakernel_enabled and is_non_prefill:
             col_bridges = int(_env_get("SGLANG_TPU_MUSE_DECODE_COLLECTIVE_BRIDGES", 0))
             combo_qkv_tpar = bool(
@@ -8012,6 +8142,122 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 len(errs),
                 sum(errs) / len(errs),
             )
+
+    def _release_prefill_bf16_dense_weights(self) -> int:
+        """Drop idle BF16 dense weights already captured as FP8 in ``prefill_kernels`` on 1P."""
+        pk = self.model.prefill_kernels
+        if pk is None or getattr(pk, "ep_tp2_mode", False):
+            return 0
+        from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a3
+        from sglang_tpu.muse_prefill_kernels.integration import _HYBRID_A1_VARIANTS
+
+        wo_step_idx = pk.tp_rank
+        if pk.a3_variant == "v16" and pk.a1_variant != "v10_sp":
+            ss_mode = tpu_envs.SGLANG_TPU_MUSE_KERNEL_A3_STAGE_SENDS.get()
+            parity_stagger = pk.tp_size == 8 and ss_mode in (1, 2)
+            order = [
+                kernel_a3.a3_v16_step_peer(
+                    pk.tp_rank, d, pk.tp_size, parity_stagger=parity_stagger
+                )
+                for d in range(pk.tp_size)
+            ]
+            wo_step_idx = order.index(pk.tp_rank)
+
+        freed_bytes = 0
+        fp8_dt = torch.float8_e4m3fn
+        for layer_idx in range(pk.start, pk.end):
+            layer = self.model.layers[layer_idx]
+            pk_w = pk.weights[layer_idx - pk.start]
+            attn = layer.self_attn
+            if (
+                pk.a1_variant not in _HYBRID_A1_VARIANTS
+                and attn.qkv_proj.bias is None
+                and attn.gate_proj.bias is None
+                and attn.qkv_proj.weight.dtype == torch.bfloat16
+                and attn.gate_proj.weight.dtype == torch.bfloat16
+                and attn.qkv_proj.weight.shape[0] > 0
+                and attn.gate_proj.weight.shape[0] > 0
+                and attn.qkv_proj.weight.device.type != "meta"
+                and attn._buffers.get("_w7_wqkv_w8k") is None
+            ):
+                freed_bytes += (
+                    attn.qkv_proj.weight.numel() * attn.qkv_proj.weight.element_size()
+                    + attn.gate_proj.weight.numel() * attn.gate_proj.weight.element_size()
+                )
+                attn.__dict__["_pk_qkvg_ctx"] = (
+                    pk_w,
+                    pk.a1_variant,
+                    pk.tp_rank,
+                    pk.tp16_owner_a1,
+                )
+                _free_param_storage(attn.qkv_proj)
+                _free_param_storage(attn.gate_proj)
+
+            if (
+                pk_w.wo.dtype == fp8_dt
+                and attn.o_proj.bias is None
+                and attn.o_proj.weight.dtype == torch.bfloat16
+                and attn.o_proj.weight.shape[0] > 0
+                and attn.o_proj.weight.device.type != "meta"
+                and attn._o_proj_w8k is None
+            ):
+                freed_bytes += (
+                    attn.o_proj.weight.numel() * attn.o_proj.weight.element_size()
+                )
+                attn.__dict__["_pk_wo_ctx"] = (
+                    pk_w,
+                    pk.a1_variant,
+                    pk.a3_variant,
+                    pk.tp_rank,
+                    wo_step_idx,
+                )
+                _free_param_storage(attn.o_proj)
+
+            mlp = layer.mlp
+            if (
+                pk_w.wpool.dtype == fp8_dt
+                and mlp.pre_expert_proj.bias is None
+                and mlp.pre_expert_proj.weight.dtype == torch.bfloat16
+                and mlp.pre_expert_proj.weight.shape[0] > 0
+                and mlp.pre_expert_proj.weight.device.type != "meta"
+                and mlp.tp_size == pk.tp_size
+                and mlp._buffers.get("_w7_wpre_w8k") is None
+                and mlp.__dict__.get("_fused_w_pre_km") is None
+            ):
+                freed_bytes += (
+                    mlp.pre_expert_proj.weight.numel()
+                    * mlp.pre_expert_proj.weight.element_size()
+                )
+                mlp.__dict__["_pk_pre_ctx"] = (pk_w, pk.tp_size, pk.tp_rank)
+                _free_param_storage(mlp.pre_expert_proj)
+
+            if (
+                pk_w.wunpool.dtype == fp8_dt
+                and mlp.post_expert_proj.bias is None
+                and mlp.post_expert_proj.weight.dtype == torch.bfloat16
+                and mlp.post_expert_proj.weight.shape[0] > 0
+                and mlp.post_expert_proj.weight.device.type != "meta"
+                and mlp.tp_size == pk.tp_size
+                and mlp._buffers.get("_w7_wpost_w8k") is None
+                and mlp.__dict__.get("_fused_w_post_km") is None
+            ):
+                freed_bytes += (
+                    mlp.post_expert_proj.weight.numel()
+                    * mlp.post_expert_proj.weight.element_size()
+                )
+                mlp.__dict__["_pk_post_ctx"] = (pk_w, pk.tp_size, pk.tp_rank)
+                _free_param_storage(mlp.post_expert_proj)
+
+        if freed_bytes > 0:
+            if torch.accelerator.is_available():
+                torch.accelerator.synchronize()
+            logger.info(
+                "Muse 1P prefill BF16 dense-weight release: freed %.2f GiB per device across layers [%d, %d)",
+                freed_bytes / 2**30,
+                pk.start,
+                pk.end,
+            )
+        return freed_bytes
 
     def _prepare_decode_collective_bridges(self, mode: int) -> None:
         """Prepare K-major FP8 bridge buffers and eagerly register custom ops outside compile."""

@@ -4180,7 +4180,7 @@ def test_w19_a1_ulysses_qkvg_c1536_tb1536_ns8_interpret_and_aot():
             lowered.compile()
 
     _compile_tp16(1536, "pallas_a1_ulysses_qkvg_async_a2a_c1536_q512_kv128_tb1536_ns8")
-    _compile_tp16(3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q512_kv128_tb768_ns16")
+    _compile_tp16(3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q512_kv128_tb512_ns16")
 
 
 def test_w19_a3_ulysses_gate_fuse_wo_and_eplb_bias2d_host_copy():
@@ -4761,7 +4761,7 @@ def test_w23_a1_outspec_parallel_and_ulysses_hop_order_interpret_and_aot():
         (512, "pallas_a1_ulysses_qkvg_async_a2a_c512_q512_kv128_tb512_ns16"),
         (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q512_kv128_tb1024_ns16"),
         (1536, "pallas_a1_ulysses_qkvg_async_a2a_c1536_q512_kv128_tb1536_ns8"),
-        (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q512_kv128_tb768_ns16"),
+        (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q512_kv128_tb512_ns16"),
     ):
         with (
             mock.patch(
@@ -5185,9 +5185,9 @@ def test_w48_tp8_v10sp_a1_ulysses_full_and_fallback():
 
     expected_aot = [
         (512, "pallas_a1_ulysses_qkvg_async_a2a_c512_q1024_kv256_tb512_ns8", 512),
-        (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb512_ns8", 512),
-        (2048, "pallas_a1_ulysses_qkvg_async_a2a_c2048_q1024_kv256_tb512_ns8", 1024),
-        (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q1024_kv256_tb768_ns8", 1024),
+        (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb512_ns12", 512),
+        (2048, "pallas_a1_ulysses_qkvg_async_a2a_c2048_q1024_kv256_tb512_ns12", 1024),
+        (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q1024_kv256_tb512_ns12", 1024),
     ]
     in_specs_8 = fn_async8.input_partition_specs
     with (
@@ -5303,8 +5303,8 @@ def test_w48_tp8_v10sp_a1_ulysses_full_and_fallback():
                     fn_cpu_async8.input_partition_specs,
                 )
             )
-            q_ref, kv_ref, g_ref = fn_cpu_sync8.jit_fn(*in_cpu)
-            q_async, kv_async, g_async = fn_cpu_async8.jit_fn(*in_cpu)
+            q_ref, kv_ref, g_ref = jax.block_until_ready(fn_cpu_sync8.jit_fn(*in_cpu))
+            q_async, kv_async, g_async = jax.block_until_ready(fn_cpu_async8.jit_fn(*in_cpu))
 
             np.testing.assert_array_equal(
                 np.asarray(jax.lax.bitcast_convert_type(q_async, jnp.uint16)),
