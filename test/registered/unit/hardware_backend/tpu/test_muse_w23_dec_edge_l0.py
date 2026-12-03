@@ -442,10 +442,13 @@ def test_w28_w8_tp16_r8_ici_pipe_and_edge_aot():
         P(), P(), P(), P(), P(), P(), P(),
     )
 
-    # 1. Eager Interpret parity for TP=8 B=32 (r_pair=8) and TP=16 B=64 BD4 (r_pair=8).
+    # 1. Eager Interpret parity for r_pair=8, r_pair=16 (cpre_split), and replicated_b16.
     for ws, B, is_rep, bd4, qkv_c, gate_c, rmode in (
         (8, 32, False, False, 1280, 1024, "w8,c1024,batchfull,dyn4k"),
+        (8, 64, False, False, 1280, 1024, "w8,c1024,batchfull,dyn4k"),
+        (16, 16, True, True, 640, 512, "tp16"),
         (16, 64, False, True, 640, 512, "tp16"),
+        (16, 128, False, True, 640, 512, "tp16"),
     ):
         mesh_cpu = Mesh(np.array(devs[:ws]), ("model",))
         hidden, v_shard = 1024, 20
