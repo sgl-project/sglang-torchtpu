@@ -97,6 +97,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
     assert he_dim == w_k == 4096 and h_dim == 8192
     in_buf_dtype = out_buf_3d.dtype
     in_buf_is_fp8 = jnp.dtype(in_buf_dtype) == jnp.float8_e4m3fn
+    inv_abs_sfp8_py = 1.0
     if in_buf_is_fp8:
         from sglang_tpu.moe.pallas.fused_rs_muse.prefill_gmm_opts import (
             resolve_static_fp8_rs_scale,
@@ -106,9 +107,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS.get()
         )
         if _abs_sfp8 > 0.0:
-            local_topk_weights = (
-                local_topk_weights.astype(jnp.float32) * jnp.float32(1.0 / _abs_sfp8)
-            ).astype(local_topk_weights.dtype)
+            inv_abs_sfp8_py = 1.0 / float(_abs_sfp8)
     env_tok_tile = envs.SGLANG_TPU_MUSE_KERNEL_D_TOK_TILE.get()
     d_t128_fast_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_D_T128_FAST", None)
     use_d_t128_fast = bool(d_t128_fast_env is not None and d_t128_fast_env.get())
@@ -198,7 +197,28 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         and num_rows % 16 == 0
         and not (use_zero_spill and kmajor_buf)
     )
-    if eff_mxu_combine:
+    fuse_mxu_blk512_q16 = bool(
+        eff_mxu_combine
+        and use_blk_fp8_unpool
+        and eff_fp8_qbs == 512
+        and tok_tile_eff % 32 == 0
+        and n2_cols == 32
+    )
+    use_wpack = bool(
+        eff_mxu_combine and not fuse_mxu_blk512_q16 and tok_tile_eff >= 128
+    )
+    if not use_wpack and inv_abs_sfp8_py != 1.0:
+        local_topk_weights = (
+            local_topk_weights.astype(jnp.float32) * jnp.float32(inv_abs_sfp8_py)
+        ).astype(local_topk_weights.dtype)
+    if use_wpack:
+        # Pack 16 tokens x 8 weights into (chunk_size // 16, 128) f32 to fold
+        # static-FP8 scaling and eye16 expansion inside VMEM, eliminating external
+        # XLA mul+reshape+copy ops and cutting w_pad HBM bandwidth 8x.
+        w_pad = local_topk_weights.astype(jnp.float32).reshape(
+            chunk_size // 16, LANE
+        )
+    elif eff_mxu_combine:
         eye16 = jnp.eye(16, dtype=jnp.bfloat16)[None, :, :, None]
         w_pad = (
             local_topk_weights.astype(jnp.bfloat16).reshape(
@@ -216,13 +236,6 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
 
     slab_w = 2048
     num_slabs = h_dim // slab_w
-    fuse_mxu_blk512_q16 = bool(
-        eff_mxu_combine
-        and use_blk_fp8_unpool
-        and eff_fp8_qbs == 512
-        and tok_tile_eff % 32 == 0
-        and n2_cols == 32
-    )
     inv_h = 1.0 / float(h_dim)
     next_in_cols = (h_dim + LANE) if emit_fp8_attn_in else h_dim
     next_in_dtype = (
@@ -285,10 +298,38 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         """Combine top-k expert outputs via MXU dot at 4096-col strips (c_grp=32)."""
         c_grp = 32 if n2_cols % 32 == 0 else (16 if n2_cols % 16 == 0 else 8)
         amax_groups = []
+        if use_wpack:
+            w_all_f32 = w_vmem_ref[...]
+            if inv_abs_sfp8_py != 1.0:
+                w_all_f32 = (
+                    (w_all_f32 * jnp.float32(inv_abs_sfp8_py))
+                    .astype(jnp.bfloat16)
+                    .astype(jnp.float32)
+                )
+            else:
+                w_all_f32 = w_all_f32.astype(jnp.bfloat16).astype(jnp.float32)
+            w_rows_iota = jax.lax.broadcasted_iota(
+                jnp.int32, (tok_tile_eff // 16, LANE), 0
+            )
+            eye_m16 = (
+                jax.lax.broadcasted_iota(jnp.int32, (16, LANE), 1) >> jnp.int32(3)
+            ) == jax.lax.broadcasted_iota(jnp.int32, (16, LANE), 0)
         for b_16 in range(tok_tile_eff // 16):
             r0, r1 = b_16 * 16, (b_16 + 1) * 16
             m0, m1 = r0 * topk, r1 * topk
-            w_16x128 = w_vmem_ref[r0:r1, :]
+            if use_wpack:
+                w_row_1 = jnp.sum(
+                    jnp.where(w_rows_iota == b_16, w_all_f32, jnp.float32(0.0)),
+                    axis=0,
+                    keepdims=True,
+                ).astype(jnp.bfloat16)
+                w_16x128 = jnp.where(
+                    eye_m16,
+                    jnp.broadcast_to(w_row_1, (16, LANE)),
+                    jnp.bfloat16(0.0),
+                )
+            else:
+                w_16x128 = w_vmem_ref[r0:r1, :]
             amax_b = None
             for c_blk in range(n2_cols // c_grp):
                 c0, c1 = c_blk * c_grp, (c_blk + 1) * c_grp
@@ -745,7 +786,9 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             pl.BlockSpec(memory_space=pltpu.HBM),
             pl.BlockSpec(memory_space=pltpu.HBM),
             pl.BlockSpec(memory_space=pltpu.HBM),
-            pl.BlockSpec((tok_tile_eff, LANE), tok_map),
+            pl.BlockSpec(
+                (tok_tile_eff // 16 if use_wpack else tok_tile_eff, LANE), tok_map
+            ),
             pl.BlockSpec((num_slabs, 8, slab_w), lambda i, *_: (0, 0, 0)),
         ]
         zs_call_args = [
@@ -1200,11 +1243,13 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         ).astype(jnp.float8_e4m3fn)
             elif emit_static_fp8_attn_in:
                 inv_rms_next_s32 = inv_rms_next * jnp.float32(32.0)
-                for rb0 in range(0, tok_tile_eff, p34_r_blk):
-                    rb1 = rb0 + p34_r_blk
+                p4_r_blk = 32 if (tok_tile_eff == 128 and d_fast_dma) else p34_r_blk
+                p4_step = 1024 if (tok_tile_eff == 128 and d_fast_dma) else p_step
+                for rb0 in range(0, tok_tile_eff, p4_r_blk):
+                    rb1 = rb0 + p4_r_blk
                     ir_n = inv_rms_next_s32[rb0:rb1, :]
-                    for c0 in range(0, h_dim, p_step):
-                        c1 = c0 + p_step
+                    for c0 in range(0, h_dim, p4_step):
+                        c1 = c0 + p4_step
                         new_s = new_stream_out_ref[rb0:rb1, c0:c1]
                         next_in_out_ref[rb0:rb1, c0:c1] = jnp.clip(
                             new_s * ir_n * vecs_ref[4:5, c0:c1],
@@ -1244,7 +1289,9 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             in_specs=[
                 pl.BlockSpec(memory_space=pltpu.HBM),
                 pl.BlockSpec(memory_space=pltpu.HBM),
-                pl.BlockSpec((tok_tile_eff, LANE), tok_map),
+                pl.BlockSpec(
+                    (tok_tile_eff // 16 if use_wpack else tok_tile_eff, LANE), tok_map
+                ),
                 pl.BlockSpec((tok_tile_eff, h_dim), tok_map),
                 pl.BlockSpec((8, h_dim), lambda i, *_: (0, 0)),
                 *extra_spec,
