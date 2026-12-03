@@ -11,7 +11,7 @@ from collections import deque
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams, MatchPrefixParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -428,6 +428,54 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
             self.assertEqual(stage.extension.workers.push.stats["stored"], 1)
         self.assertEqual(pair.decode.extension.landing.store.used_pages, 16)
         self.assertEqual(pair.holds(), ([False, False], False))
+
+    @staticmethod
+    def _path_stamps(stage):
+        """Access stamps of the stage's one cached path, root side first."""
+        stamps, node = [], stage.cache.tree_core.root_node
+        while node.children:
+            (node,) = node.children.values()
+            stamps.append(node.last_access_time)
+        return stamps
+
+    def test_a_stored_branch_is_the_next_eviction_victim_on_every_stage(self):
+        """Once the decode holds a branch, the stage's own copy must leave
+        first. Kept at its live stamp it stayed as long as any other session,
+        and the decode's store repeated the prefill's pool instead of
+        extending it (seen live: 79% of the decode's offers were for prefixes
+        the prefill still held)."""
+        pair = _Pair(self)
+        self._serve_and_push(pair)
+        live = [self._path_stamps(stage) for stage in pair.stages]
+        self.assertTrue(all(stamp >= 0 for stamps in live for stamp in stamps))
+        pair.decode_transfers("received")
+        pair.stage_transfers("sent")
+        pair.decode_step()
+        pair.ring_step(LAG + 2)
+        marked = [self._path_stamps(stage) for stage in pair.stages]
+        # Older than any live node, no ties, and the same on every stage.
+        self.assertTrue(all(stamp < 0 for stamp in marked[0]))
+        self.assertEqual(len(set(marked[0])), len(marked[0]))
+        self.assertEqual(marked[0], marked[1])
+        # The session returns: its request stamps the branch live again.
+        tokens = self.SESSION + [1, 2, 3, 4]
+        for stage in pair.stages:
+            stage.cache.match_prefix(
+                MatchPrefixParams(
+                    key=RadixKey(array("q", tokens), extra_key=None)
+                )
+            )
+            self.assertTrue(all(stamp >= 0 for stamp in self._path_stamps(stage)))
+
+    def test_a_declined_branch_keeps_its_place_in_the_eviction_order(self):
+        pair = _Pair(self)
+        self._serve_and_push(pair)
+        live = [self._path_stamps(stage) for stage in pair.stages]
+        pair.decode_transfers("failed")
+        pair.stage_transfers("failed")
+        pair.decode_step()
+        pair.ring_step(LAG + 2)
+        self.assertEqual([self._path_stamps(stage) for stage in pair.stages], live)
 
     def test_a_push_the_decode_cannot_store_is_declined_on_every_stage(self):
         pair = _Pair(self)

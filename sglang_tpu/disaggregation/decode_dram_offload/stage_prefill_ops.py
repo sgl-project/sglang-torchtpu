@@ -5,10 +5,9 @@ Kept thin: every decision is in stage_prefill_workers.py, which runs without
 torch. A method named there as "from the tree alone" must read nothing that
 differs between stages at the same micro-batch slot.
 
-Simpler than the tensor-parallel workers in three places, each a follow-up:
+Simpler than the tensor-parallel workers in two places, each a follow-up:
 a recall reads the whole offered prefix even when the stage holds part of it;
-a stored branch is not made the next eviction victim; a pair with the switch
-on for one role only is not failed by name.
+a pair with the switch on for one role only is not failed by name.
 """
 
 from __future__ import annotations
@@ -37,6 +36,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     is_live_host_backed_leaf,
     leaf_of,
     lock_host_path,
+    mark_next_victim,
     offer_limit,
     path_tokens,
     prefix_radix_key,
@@ -157,6 +157,8 @@ class _Candidate(msgspec.Struct):
 
 class _PushState(msgspec.Struct):
     leaf: Any
+    # Path length the push sent: what the decode holds once it is stored.
+    num_tokens: int
     locks: List[Any]
     sent_at: float
     read_ids: List[str]
@@ -211,6 +213,10 @@ class StagePushOps:
         self._routes = weakref.WeakKeyDictionary()
         self._pushed_len = weakref.WeakKeyDictionary()
         self._pushes: Dict[int, _PushState] = {}
+        # Stored branches take access stamps counting up from here: older than
+        # any live node, never tied, and the same on every stage, since every
+        # stage finishes the same pushes in the same order.
+        self._victim_stamp = prefill_dram_victim_pusher._VICTIM_STAMP_BASE
 
     # ----- tracking, from the hooks ------------------------------------------------
 
@@ -332,6 +338,7 @@ class StagePushOps:
         self._pushed_len[node] = len(path)
         push = _PushState(
             leaf=node,
+            num_tokens=len(path),
             locks=lock_host_path(ctx.cache, node),
             sent_at=time.monotonic(),
             read_ids=[],
@@ -413,6 +420,24 @@ class StagePushOps:
         channel.forget_host_reads(push.read_ids)
         channel.forget_victim(seq)
         unlock_host_path(self._ctx.cache, push.locks)
+        if stored and self._still_the_stored_branch(push):
+            # The decode holds the branch now: this stage's copy goes first in
+            # every eviction order, so the two pools hold different sessions
+            # instead of the decode's store repeating this one. A request that
+            # matches the branch again stamps it live again.
+            self._victim_stamp = mark_next_victim(
+                self._ctx.cache, push.leaf.id, self._victim_stamp
+            )
+
+    def _still_the_stored_branch(self, push: _PushState) -> bool:
+        """From the tree alone: the leaf is still a leaf of the length that was
+        pushed. A session that grew meanwhile is in use, and the decode does
+        not hold its new tokens."""
+        cache, node = self._ctx.cache, push.leaf
+        return (
+            bool(is_live_host_backed_leaf(cache, node))
+            and len(path_tokens(cache, node)) == push.num_tokens
+        )
 
 
 class _Pull(msgspec.Struct):
