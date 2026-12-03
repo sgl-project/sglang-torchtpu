@@ -402,7 +402,7 @@ def test_every_decode_rank_gets_each_stage_s_pages_and_its_state_shard(world):
 
 
 def test_a_long_request_moves_as_capped_transfers():
-    """SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES 2: five pages move as two
+    """Per-transfer page cap 2: five pages move as two
     parts of two pages and a closing transfer of the last one, which also
     carries the raw rows and the state."""
     # TODO(#2441): also with a split decode cache, make_world(True, False).
@@ -714,7 +714,10 @@ def test_producer_notifies_peer_on_prefix_error():
     assert "prefix" in failed[0]["reason"]
 
 
-def test_pd_configs_reject_dp_prefill_to_tp_decode_and_scale_max_tokens():
+def test_pd_configs_reject_dp_prefill_to_tp_decode_and_scale_max_tokens(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[5]))
     from benchmark.tpu.recipe.configs.glm_5_3_flash import pd, pd_pp8_tp8
 
     with pytest.raises(ValueError, match="prefill_dp=True with decode_dp=False"):
@@ -723,6 +726,82 @@ def test_pd_configs_reject_dp_prefill_to_tp_decode_and_scale_max_tokens():
         assert (
             cfg["server_args"]["max_total_tokens"]
             >= cfg["server_args"]["context_length"]
+        )
+
+
+@pytest.mark.parametrize("decode_asks_first", [True, False])
+def test_auto_split_caps_closing_transfer_at_copy_limit(monkeypatch, decode_asks_first):
+    """Without any manual env var, closing transfers automatically split into
+    parts that stay under _TPU_SYNC_MAX_TRANSFER_COPIES."""
+    w = make_world(False, False)
+    total_pools = len(w.decodes[0].pools)
+    dst_tp = len(w.decodes)
+    # Cap at exactly 2 pages per transfer part.
+    monkeypatch.setattr(pl, "_TPU_SYNC_MAX_TRANSFER_COPIES", 2 * total_pools * dst_tp)
+    src_pages = [5, 6, 7, 8, 9]
+    dst_pages = [12, 3, 17, 1, 8]
+
+    def ask():
+        for t in w.decodes:
+            t.register_decode(ROOM, list(dst_pages), [3], None, w.infos)
+        w.pump()
+
+    def close():
+        for t in w.stages:
+            with t.manager._state_lock:
+                t.manager._prefill.send_blocks[ROOM] = list(src_pages)
+                t.manager._prefill.send_state_rows[ROOM] = [2]
+            assert t.finalize_send(ROOM, None)
+        w.pump()
+
+    (ask(), close()) if decode_asks_first else (close(), ask())
+    for t in w.stages:
+        assert [part["start"] for part in t.early[ROOM]["parts"]] == [0, 2]
+        assert t.sent[ROOM]["full"] == src_pages[4:]
+
+
+def test_full_decode_prefix_hit_allowed_without_state():
+    """skip == len(full) is rejected for state models (moves_state=True) but
+    allowed for non-state PP->TP models."""
+    w = make_world(False, False)
+    stage = w.stages[0]
+    stage.side = None  # non-state PP->TP model
+    assert not stage.moves_state
+    page = stage.manager.kv_args.page_size
+    stage.replies[ROOM] = {"tcp://d0:1": {"attn_tp_size": 2, "prefix_len": 2 * page}}
+    with stage.manager._state_lock:
+        stage._close(ROOM, [5, 6], [], b"")
+    assert stage.sent[ROOM]["full"] == []
+    with pytest.raises(ValueError, match="prefix"):
+        with stage.manager._state_lock:
+            stage._close(ROOM, [5], [], b"")
+
+
+def test_later_decode_rank_prefix_disagreement_rejected():
+    import json
+
+    from sglang_tpu.disaggregation.raiden.serde import MessageTag
+
+    w = make_world(False, False)
+    stage = w.stages[0]
+    failed = []
+    stage.manager._reply_room_failed = lambda **kw: failed.append(kw)
+    stage.on_message(
+        [
+            MessageTag.PIPELINE_REQ,
+            str(ROOM).encode(),
+            b"tcp://decode0:1234",
+            json.dumps({"attn_tp_size": 2, "prefix_len": 0}).encode(),
+        ]
+    )
+    with pytest.raises(ValueError, match="disagree on their prefix"):
+        stage.on_message(
+            [
+                MessageTag.PIPELINE_REQ,
+                str(ROOM).encode(),
+                b"tcp://decode1:1234",
+                json.dumps({"attn_tp_size": 2, "prefix_len": PAGE_TOKENS}).encode(),
+            ]
         )
 
 

@@ -61,6 +61,8 @@ logger = logging.getLogger(__name__)
 _REGISTRATION_CANCELLED = "Request block registration was cancelled"
 _MISSING_REGISTRATION = "Missing producer block registration"
 _EARLY_COMPLETION = "Only an empty producer registration may complete before"
+# tpu-sync plans at most 2**20 copies per transfer (pages x pools x consumer ranks).
+_TPU_SYNC_MAX_TRANSFER_COPIES = 1 << 20
 
 
 def _pool(tag: str, tensor, *, index: int, region: str) -> dict:
@@ -612,9 +614,7 @@ class RaidenPoolTransfer:
         """Early-part and stage-group configuration and state, both off by default."""
         self.early_parts = envs.SGLANG_RAIDEN_PIPELINE_EARLY_PARTS.get()
         self.part_min_pages = max(1, envs.SGLANG_RAIDEN_PIPELINE_PART_PAGES.get())
-        self.max_transfer_pages = max(
-            0, envs.SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES.get()
-        )
+        self.max_transfer_pages = 0
         self.stage_parts = (
             envs.SGLANG_RAIDEN_PIPELINE_STAGE_PARTS.get() and self.producer
         )
@@ -976,11 +976,28 @@ class RaidenPoolTransfer:
         state["offered"] = start + len(pages)
         return part
 
+    def _transfer_page_cap(self, room) -> int:
+        """Maximum pages per transfer part so one transfer stays within
+        tpu-sync's 2**20 copy-plan limit (pages x pools x consumer ranks).
+        Returns 0 if consumer metadata has not arrived yet."""
+        if self.max_transfer_pages > 0:
+            return self.max_transfer_pages
+        replies = self.replies.get(room)
+        if not replies:
+            return 0
+        dst_attn_tp = self._dst_attn_tp(room)
+        pool_count = max(
+            (int(meta.get("pool_count") or 0) for meta in replies.values()),
+            default=0,
+        ) or (len(getattr(self, "pools", ())) * self.manager.pp_size)
+        copies_per_page = max(1, pool_count * dst_attn_tp)
+        return max(1, _TPU_SYNC_MAX_TRANSFER_COPIES // copies_per_page)
+
     def _cap_closing(self, room, full: list[int]) -> None:
-        """Offer what a closing transfer would hold beyond max_transfer_pages
-        as parts of that many pages (SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES).
-        Hold the manager's state lock."""
-        cap = self.max_transfer_pages
+        """Offer what a closing transfer would hold beyond the per-transfer
+        page cap as sequential parts of that many pages. Hold the manager's
+        state lock."""
+        cap = self._transfer_page_cap(room)
         offered = self.early.get(room, {}).get("offered", 0)
         if not cap or self.stripe is not None or len(full) - offered <= cap:
             return
@@ -1030,7 +1047,7 @@ class RaidenPoolTransfer:
         into, from the pages after the decode's prefix. Hold the manager's
         state lock."""
         skip = self._prefix_pages(room)
-        if skip >= len(full) > 0:
+        if skip > len(full) or (skip == len(full) > 0 and self.moves_state):
             raise ValueError(
                 f"Raiden pipeline room {room}: the decode's prefix of {skip} pages "
                 f"covers the request's {len(full)}"
@@ -1592,6 +1609,7 @@ class RaidenPoolTransfer:
                 attn_tp_rank=mgr.attn_tp_rank,
                 page_shards=self._page_shards(),
                 prefix_len=int(prefix_len),
+                pool_count=len(self.pools),
             )
         ).encode()
         for info in infos:
@@ -1706,9 +1724,17 @@ class RaidenPoolTransfer:
             raise ValueError("A pipeline request must target a prefill worker")
         is_first = not self.replies.get(room)
         self.replies.setdefault(room, {})[msg[2].decode()] = json.loads(msg[3])
-        if is_first and self._prefix_pages(room):
+        skip = self._prefix_pages(room)
+        if is_first:
             with mgr._state_lock:
-                self._close_again(room)
+                item = self.sent.get(room)
+                needs_cap = (
+                    item is not None
+                    and self.stripe is None
+                    and 0 < self._transfer_page_cap(room) < len(item["full"])
+                )
+                if skip or needs_cap:
+                    self._close_again(room)
         for part in self.early.get(room, {}).get("parts", []):
             self._reply_part(room, part)
         if room in self.stage:
