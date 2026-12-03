@@ -6312,6 +6312,8 @@ def _run_chip_b1_vmem_core(
     parallel_rs: bool | None = None,
     bug_c_oneshot: bool | None = None,
     pre_exp_fp8_act_scale: float | None = None,
+    tp2_wo_fp8_a2a: bool = False,
+    interpret_mode: bool = False,
 ) -> None:
     """Reusable VMEM-resident Wave-9 chip-sharded Bridge 1b core (`standalone` & `b1+MoE(+b2)`).
 
@@ -6329,8 +6331,9 @@ def _run_chip_b1_vmem_core(
     r_pair = s_buf.shape[0]
     two_pair = 2 * r_pair
     four_pair = 4 * r_pair
-    hidden = wo_hbm.shape[1]
+    hidden = s_buf.shape[1]
     half = hidden // 2
+    is_tp2_wo = (2 * wo_hbm.shape[1]) == hidden
     q_cols = half // 2
     pre_pair_cols = w_pre_pair_hbm.shape[1]
     h_pre = 2 * pre_pair_cols
@@ -6390,274 +6393,418 @@ def _run_chip_b1_vmem_core(
     other_pre_c0 = pl.multiple_of(other_side * pre_pair_cols, 128)
     side_t0 = pl.multiple_of(side * half_tiles, 16)
 
-    if not skip_barrier_signal:
-        _signal_barrier(me, world_size)
-    if not prestarted_wo_dma:
-        pltpu.make_async_copy(
-            wo_hbm.at[:, pl.ds(other_c0, half)], wo_buf.at[0], wo_sem.at[0]
-        ).start()
-        pltpu.make_async_copy(
-            wo_hbm.at[:, pl.ds(own_c0, half)], wo_buf.at[1], wo_sem.at[1]
-        ).start()
-    if not skip_stream_load:
-        pltpu.make_async_copy(stream_chip_hbm, s_buf, s_in_sem.at[0]).start()
-    pltpu.make_async_copy(w_pre_pair_hbm, w_pre_pair_buf, w_pre_sem.at[0]).start()
-    pltpu.make_async_copy(w_router_hbm, w_router_buf, w_router_sem.at[0]).start()
+    if is_tp2_wo:
+        use_prs = False
+        o_in = hidden // world_size
+        r_al_a2a = 32 if tp2_wo_fp8_a2a else 16
+        w_tp2_buf = (
+            wo_buf.bitcast(wo_hbm.dtype)
+            if (wo_buf.dtype != wo_hbm.dtype and not interpret_mode)
+            else wo_buf
+        )
+        if (
+            wo_hbm.shape != (hidden, half)
+            or hidden % 256 != 0
+            or half % 256 != 0
+            or o_in % 128 != 0
+            or rows < two_pair
+            or r_pair < r_al_a2a
+            or r_pair % r_al_a2a != 0
+            or gated_ref.shape != (rows, o_in)
+            or send_half is own_half
+            or send_half is mate_recv
+            or int(ag_log_send.shape[0]) < n_chips - 1
+            or int(ag_log_recv.shape[0]) < n_chips - 1
+            or w_tp2_buf.ndim != 3
+            or w_tp2_buf.shape[0] != 2
+            or w_tp2_buf.shape[2] != half
+            or hidden % w_tp2_buf.shape[1] != 0
+            or (w_tp2_buf.shape[1] // o_in) % 2 != 0
+        ):
+            raise ValueError(
+                f"TP2_WO Bridge 1b incompatible shapes: ws={world_size}, rows={rows}, "
+                f"r_pair={r_pair}, hidden={hidden}, wo_hbm={wo_hbm.shape}, wo_buf={wo_buf.shape}, "
+                f"gated={gated_ref.shape}, fp8_a2a={tp2_wo_fp8_a2a}"
+            )
+        k_blk = int(w_tp2_buf.shape[1])
+        n_chunks = hidden // k_blk
+        chips_per_chunk = (k_blk // o_in) // 2
+        is_even = side == jnp.int32(0)
 
-    _dma_wait(wo_buf.at[0], wo_sem.at[0])
-    _dot_fp8_scaled_to_ref(
-        gated_ref, wo_buf.at[0], wo_scale_ref, other_c0, send_half, 0,
-        rows=rows, n_cols=half,
-    )
+        if not skip_barrier_signal:
+            _signal_barrier(me, world_size)
+        if not prestarted_wo_dma:
+            pltpu.make_async_copy(
+                wo_hbm.at[pl.ds(0, k_blk), :], w_tp2_buf.at[0], wo_sem.at[0]
+            ).start()
+        if n_chunks >= 2:
+            pltpu.make_async_copy(
+                wo_hbm.at[pl.ds(k_blk, k_blk), :], w_tp2_buf.at[1], wo_sem.at[1]
+            ).start()
+        if not skip_stream_load:
+            pltpu.make_async_copy(stream_chip_hbm, s_buf, s_in_sem.at[0]).start()
+        pltpu.make_async_copy(w_pre_pair_hbm, w_pre_pair_buf, w_pre_sem.at[0]).start()
+        pltpu.make_async_copy(w_router_hbm, w_router_buf, w_router_sem.at[0]).start()
 
-    if not skip_barrier_wait:
-        _wait_barrier(world_size)
-    op_c1a = pltpu.make_async_remote_copy(
-        send_half, mate_recv, c1a_send.at[0], c1a_recv.at[0],
-        device_id=(mate,), device_id_type=pl.DeviceIdType.MESH,
-    )
-    op_c1a.start()
-
-    _dma_wait(wo_buf.at[1], wo_sem.at[1])
-    _dot_fp8_scaled_to_ref(
-        gated_ref, wo_buf.at[1], wo_scale_ref, own_c0, own_half, 0,
-        rows=rows, n_cols=half,
-    )
-    op_c1a.wait()
-
-    use_prs = (
-        world_size == 16
-        and (r_pair == 8 or (r_pair >= 16 and r_pair % 16 == 0))
-        and half >= 384
-        and send_half is not own_half
-        and send_half is not mate_recv
-        and (_tp16_parallel_rs_enabled(r_pair=r_pair) if parallel_rs is None else bool(parallel_rs))
-    )
-
-    if not use_prs:
-        if rows <= 128:
-            for r0 in range(0, rows, 32):
-                rs = pl.ds(r0, 32)
-                for c0 in range(0, half, 512):
-                    c_sl = pl.ds(c0, 512)
-                    v = own_half[rs, c_sl].astype(jnp.float32) + mate_recv[rs, c_sl].astype(jnp.float32)
-                    own_half[rs, c_sl] = v.astype(own_half.dtype)
+        if tp2_wo_fp8_a2a and not interpret_mode:
+            s_fp8 = send_half.bitcast(jnp.float8_e4m3fn)
+            m_fp8 = mate_recv.bitcast(jnp.float8_e4m3fn)
+            g_q_buf = s_fp8.at[pl.ds(0, rows), pl.ds(0, o_in)]
+            a2a_mine = s_fp8.at[pl.ds(0, rows), pl.ds(o_in, o_in)]
+            a2a_mate = m_fp8.at[pl.ds(0, rows), pl.ds(0, o_in)]
         else:
-
-            def _sum_c1a(r0):
-                rs = pl.ds(r0, bm_full)
-                for c0 in range(0, half, c_blk_half):
-                    c_sl = pl.ds(c0, c_blk_half)
-                    v = own_half[rs, c_sl].astype(jnp.float32) + mate_recv[rs, c_sl].astype(jnp.float32)
-                    own_half[rs, c_sl] = v.astype(own_half.dtype)
-
-            _fori_strips(rows, bm_full, _sum_c1a)
-
-    # Stage 2: Race-free Inter-Chip Token Reduce-Scatter own_half [rows, half] -> my_pair_bf16 [r_pair, half].
-    if use_prs:
-        _tp16_parallel_xyz_rs(
-            own_half,
-            mate_recv,
-            send_half,
-            rs1_a_or_z_recv,
-            rs1_b_or_y_recv,
-            rs2_a_or_x_recv,
-            my_pair_bf16,
-            ag_exp_send,
-            ag_exp_recv,
-            cx=cx,
-            cy=cy,
-            cz=cz,
-            peer_x=peer_x,
-            peer_y=peer_y,
-            peer_z=peer_z,
-            r_pair=r_pair,
-            half=half,
+            g_q_buf = send_half.at[:, pl.ds(0, o_in)]
+            a2a_mine = send_half.at[:, pl.ds(o_in, o_in)]
+            a2a_mate = mate_recv.at[:, pl.ds(0, o_in)]
+        acc_buf = (
+            router_pair_buf.at[:, pl.ds(0, half)]
+            if interpret_mode
+            else own_half.at[pl.ds(0, two_pair), :].bitcast(jnp.float32)
         )
-    elif world_size == 8 and r_pair >= 16:
-        a_send_r1 = pl.multiple_of((jnp.int32(1) - cy) * two_pair, 32)
-        a_keep_r1 = pl.multiple_of(cy * two_pair, 32)
-        b_send_r1_0 = pl.multiple_of((jnp.int32(1) - cx) * r_pair, 16)
-        b_send_r1_1 = pl.multiple_of(two_pair + (jnp.int32(1) - cx) * r_pair, 16)
-        b_keep_r1_0 = pl.multiple_of(cx * r_pair, 16)
-        b_keep_r1_1 = pl.multiple_of(two_pair + cx * r_pair, 16)
 
-        op_rs1_a = pltpu.make_async_remote_copy(
-            own_half.at[pl.ds(a_send_r1, two_pair), pl.ds(0, q_cols)],
-            rs1_a_or_z_recv,
-            rs1_send.at[0],
-            rs1_recv.at[0],
-            device_id=(peer_y,),
+        for c_id in range(n_chips):
+            rs_c = pl.ds(pl.multiple_of(c_id * r_pair, r_al_a2a), r_pair)
+            sl = gated_ref[pl.ds(pl.multiple_of(c_id * r_pair, 16), r_pair), :]
+            if tp2_wo_fp8_a2a:
+                sl = jnp.clip(sl.astype(jnp.float32), -448.0, 448.0).astype(jnp.float8_e4m3fn)
+                if interpret_mode:
+                    sl = sl.astype(jnp.bfloat16)
+            g_q_buf[rs_c, :] = sl
+        my_sl = pl.ds(pl.multiple_of(chip * r_pair, r_al_a2a), r_pair)
+        a2a_mine[my_sl, :] = g_q_buf[my_sl, :]
+
+        if not skip_barrier_wait:
+            _wait_barrier(world_size)
+        a2a_ops = []
+        for d in range(1, n_chips):
+            dst_chip = chip ^ jnp.int32(d)
+            peer = me ^ jnp.int32(d << 1)
+            op = pltpu.make_async_remote_copy(
+                g_q_buf.at[pl.ds(pl.multiple_of(dst_chip * r_pair, r_al_a2a), r_pair), :],
+                a2a_mine.at[my_sl, :],
+                ag_log_send.at[d - 1],
+                ag_log_recv.at[d - 1],
+                device_id=(peer,),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            op.start()
+            a2a_ops.append(op)
+        for op in a2a_ops:
+            op.wait()
+        op_c1a = pltpu.make_async_remote_copy(
+            a2a_mine,
+            a2a_mate,
+            c1a_send.at[0],
+            c1a_recv.at[0],
+            device_id=(mate,),
             device_id_type=pl.DeviceIdType.MESH,
         )
-        op_rs1_b0 = pltpu.make_async_remote_copy(
-            own_half.at[pl.ds(b_send_r1_0, r_pair), pl.ds(q_cols, q_cols)],
-            rs1_b_or_y_recv.at[pl.ds(0, r_pair), :],
-            rs1_send.at[1],
-            rs1_recv.at[1],
-            device_id=(peer_x,),
-            device_id_type=pl.DeviceIdType.MESH,
-        )
-        op_rs1_b1 = pltpu.make_async_remote_copy(
-            own_half.at[pl.ds(b_send_r1_1, r_pair), pl.ds(q_cols, q_cols)],
-            rs1_b_or_y_recv.at[pl.ds(r_pair, r_pair), :],
-            rs1_send.at[2],
-            rs1_recv.at[2],
-            device_id=(peer_x,),
-            device_id_type=pl.DeviceIdType.MESH,
-        )
-        op_rs1_a.start()
-        op_rs1_b0.start()
-        op_rs1_b1.start()
-        op_rs1_a.wait()
-        op_rs1_b0.wait()
-        op_rs1_b1.wait()
+        op_c1a.start()
+        op_c1a.wait()
 
-        for sub in range(2):
-            r_loc = sub * r_pair
-            ra = pl.ds(pl.multiple_of(a_keep_r1 + r_loc, 16), r_pair)
-            rb = pl.ds(b_keep_r1_0 if sub == 0 else b_keep_r1_1, r_pair)
-            rl = pl.ds(r_loc, r_pair)
-            for off in range(0, q_cols, q_step):
-                ca = pl.ds(off, q_step)
-                cb = pl.ds(q_cols + off, q_step)
-                va = own_half[ra, ca].astype(jnp.float32) + rs1_a_or_z_recv[rl, ca].astype(jnp.float32)
-                vb = own_half[rb, cb].astype(jnp.float32) + rs1_b_or_y_recv[rl, ca].astype(jnp.float32)
-                own_half[ra, ca] = va.astype(own_half.dtype)
-                own_half[rb, cb] = vb.astype(own_half.dtype)
-
-        a_send_r2 = pl.multiple_of(a_keep_r1 + (jnp.int32(1) - cx) * r_pair, 16)
-        b_send_r2 = pl.multiple_of((jnp.int32(1) - cy) * two_pair + cx * r_pair, 16)
-
-        op_rs2_a = pltpu.make_async_remote_copy(
-            own_half.at[pl.ds(a_send_r2, r_pair), pl.ds(0, q_cols)],
-            rs2_a_or_x_recv,
-            rs2_send.at[0],
-            rs2_recv.at[0],
-            device_id=(peer_x,),
-            device_id_type=pl.DeviceIdType.MESH,
-        )
-        op_rs2_b = pltpu.make_async_remote_copy(
-            own_half.at[pl.ds(b_send_r2, r_pair), pl.ds(q_cols, q_cols)],
-            rs2_b_recv,
-            rs2_send.at[1],
-            rs2_recv.at[1],
-            device_id=(peer_y,),
-            device_id_type=pl.DeviceIdType.MESH,
-        )
-        op_rs2_a.start()
-        op_rs2_b.start()
-        op_rs2_a.wait()
-        op_rs2_b.wait()
-
-        rc_chip = pl.ds(pl.multiple_of(chip * r_pair, 16), r_pair)
-        for off in range(0, q_cols, q_step):
-            ca = pl.ds(off, q_step)
-            cb = pl.ds(q_cols + off, q_step)
-            my_pair_bf16[:, ca] = (
-                own_half[rc_chip, ca].astype(jnp.float32) + rs2_a_or_x_recv[:, ca].astype(jnp.float32)
-            ).astype(jnp.bfloat16)
-            my_pair_bf16[:, cb] = (
-                own_half[rc_chip, cb].astype(jnp.float32) + rs2_b_recv[:, ca].astype(jnp.float32)
-            ).astype(jnp.bfloat16)
+        z_acc = jnp.zeros((r_pair, 256), jnp.float32)
+        for ch in range(n_chunks):
+            cur = ch % 2
+            _dma_wait(w_tp2_buf.at[cur], wo_sem.at[cur])
+            c_base = ch * chips_per_chunk
+            for cn in range(0, half, 256):
+                c_sl = pl.ds(cn, 256)
+                acc = z_acc if ch == 0 else acc_buf[:, c_sl]
+                for lc in range(chips_per_chunk):
+                    c_id = c_base + lc
+                    rs_l = pl.ds(pl.multiple_of(c_id * r_pair, r_al_a2a), r_pair)
+                    k0_e = pl.multiple_of((2 * lc) * o_in, 128)
+                    w_even = w_tp2_buf[cur, pl.ds(k0_e, o_in), c_sl]
+                    w_odd = w_tp2_buf[cur, pl.ds(k0_e + o_in, o_in), c_sl]
+                    w_m = lax.select(is_even, w_even, w_odd)
+                    w_o = lax.select(is_even, w_odd, w_even)
+                    acc = acc + jnp.dot(a2a_mine[rs_l, :], w_m, preferred_element_type=jnp.float32)
+                    acc = acc + jnp.dot(a2a_mate[rs_l, :], w_o, preferred_element_type=jnp.float32)
+                if ch < n_chunks - 1:
+                    acc_buf[:, c_sl] = acc
+                else:
+                    sc = (
+                        wo_scale_ref[pl.ds(own_c0 + cn, 256)].reshape(1, 256)
+                        if wo_scale_ref.ndim == 1
+                        else wo_scale_ref[0:1, pl.ds(own_c0 + cn, 256)]
+                    )
+                    my_pair_bf16[:, c_sl] = (acc * sc).astype(my_pair_bf16.dtype)
+            if ch + 2 < n_chunks:
+                nxt_ch = ch + 2
+                pltpu.make_async_copy(
+                    wo_hbm.at[pl.ds(nxt_ch * k_blk, k_blk), :],
+                    w_tp2_buf.at[nxt_ch % 2],
+                    wo_sem.at[nxt_ch % 2],
+                ).start()
     else:
-        if world_size == 16:
-            z_send_r = pl.multiple_of((jnp.int32(1) - cz) * four_pair, 16)
-            z_keep_r = pl.multiple_of(cz * four_pair, 16)
-            op_rs_z = pltpu.make_async_remote_copy(
-                own_half.at[pl.ds(z_send_r, four_pair), :],
+        if not skip_barrier_signal:
+            _signal_barrier(me, world_size)
+        if not prestarted_wo_dma:
+            pltpu.make_async_copy(
+                wo_hbm.at[:, pl.ds(other_c0, half)], wo_buf.at[0], wo_sem.at[0]
+            ).start()
+            pltpu.make_async_copy(
+                wo_hbm.at[:, pl.ds(own_c0, half)], wo_buf.at[1], wo_sem.at[1]
+            ).start()
+        if not skip_stream_load:
+            pltpu.make_async_copy(stream_chip_hbm, s_buf, s_in_sem.at[0]).start()
+        pltpu.make_async_copy(w_pre_pair_hbm, w_pre_pair_buf, w_pre_sem.at[0]).start()
+        pltpu.make_async_copy(w_router_hbm, w_router_buf, w_router_sem.at[0]).start()
+
+        _dma_wait(wo_buf.at[0], wo_sem.at[0])
+        _dot_fp8_scaled_to_ref(
+            gated_ref, wo_buf.at[0], wo_scale_ref, other_c0, send_half, 0,
+            rows=rows, n_cols=half,
+        )
+
+        if not skip_barrier_wait:
+            _wait_barrier(world_size)
+        op_c1a = pltpu.make_async_remote_copy(
+            send_half, mate_recv, c1a_send.at[0], c1a_recv.at[0],
+            device_id=(mate,), device_id_type=pl.DeviceIdType.MESH,
+        )
+        op_c1a.start()
+
+        _dma_wait(wo_buf.at[1], wo_sem.at[1])
+        _dot_fp8_scaled_to_ref(
+            gated_ref, wo_buf.at[1], wo_scale_ref, own_c0, own_half, 0,
+            rows=rows, n_cols=half,
+        )
+        op_c1a.wait()
+
+        use_prs = (
+            world_size == 16
+            and (r_pair == 8 or (r_pair >= 16 and r_pair % 16 == 0))
+            and half >= 384
+            and send_half is not own_half
+            and send_half is not mate_recv
+            and (_tp16_parallel_rs_enabled(r_pair=r_pair) if parallel_rs is None else bool(parallel_rs))
+        )
+
+        if not use_prs:
+            if rows <= 128:
+                for r0 in range(0, rows, 32):
+                    rs = pl.ds(r0, 32)
+                    for c0 in range(0, half, 512):
+                        c_sl = pl.ds(c0, 512)
+                        v = own_half[rs, c_sl].astype(jnp.float32) + mate_recv[rs, c_sl].astype(jnp.float32)
+                        own_half[rs, c_sl] = v.astype(own_half.dtype)
+            else:
+
+                def _sum_c1a(r0):
+                    rs = pl.ds(r0, bm_full)
+                    for c0 in range(0, half, c_blk_half):
+                        c_sl = pl.ds(c0, c_blk_half)
+                        v = own_half[rs, c_sl].astype(jnp.float32) + mate_recv[rs, c_sl].astype(jnp.float32)
+                        own_half[rs, c_sl] = v.astype(own_half.dtype)
+
+                _fori_strips(rows, bm_full, _sum_c1a)
+
+        # Stage 2: Race-free Inter-Chip Token Reduce-Scatter own_half [rows, half] -> my_pair_bf16 [r_pair, half].
+        if use_prs:
+            _tp16_parallel_xyz_rs(
+                own_half,
+                mate_recv,
+                send_half,
+                rs1_a_or_z_recv,
+                rs1_b_or_y_recv,
+                rs2_a_or_x_recv,
+                my_pair_bf16,
+                ag_exp_send,
+                ag_exp_recv,
+                cx=cx,
+                cy=cy,
+                cz=cz,
+                peer_x=peer_x,
+                peer_y=peer_y,
+                peer_z=peer_z,
+                r_pair=r_pair,
+                half=half,
+            )
+        elif world_size == 8 and r_pair >= 16:
+            a_send_r1 = pl.multiple_of((jnp.int32(1) - cy) * two_pair, 32)
+            a_keep_r1 = pl.multiple_of(cy * two_pair, 32)
+            b_send_r1_0 = pl.multiple_of((jnp.int32(1) - cx) * r_pair, 16)
+            b_send_r1_1 = pl.multiple_of(two_pair + (jnp.int32(1) - cx) * r_pair, 16)
+            b_keep_r1_0 = pl.multiple_of(cx * r_pair, 16)
+            b_keep_r1_1 = pl.multiple_of(two_pair + cx * r_pair, 16)
+
+            op_rs1_a = pltpu.make_async_remote_copy(
+                own_half.at[pl.ds(a_send_r1, two_pair), pl.ds(0, q_cols)],
                 rs1_a_or_z_recv,
                 rs1_send.at[0],
                 rs1_recv.at[0],
-                device_id=(peer_z,),
+                device_id=(peer_y,),
                 device_id_type=pl.DeviceIdType.MESH,
             )
-            op_rs_z.start()
-            op_rs_z.wait()
-            bm_z = _pick_strip(four_pair, 32)
-            if four_pair <= 64:
-                for r0 in range(0, four_pair, bm_z):
-                    rk = pl.ds(pl.multiple_of(z_keep_r + r0, 16), bm_z)
-                    rl = pl.ds(r0, bm_z)
-                    for c0 in range(0, half, 512):
-                        cs = pl.ds(c0, 512)
-                        v = own_half[rk, cs].astype(jnp.float32) + rs1_a_or_z_recv[rl, cs].astype(jnp.float32)
-                        own_half[rl, cs] = v.astype(own_half.dtype)
-            else:
-
-                def _sum_z(r0):
-                    rk = pl.ds(pl.multiple_of(z_keep_r + r0, 16), bm_z)
-                    rl = pl.ds(r0, bm_z)
-                    for c0 in range(0, half, c_blk_half):
-                        cs = pl.ds(c0, c_blk_half)
-                        v = own_half[rk, cs].astype(jnp.float32) + rs1_a_or_z_recv[rl, cs].astype(jnp.float32)
-                        own_half[rl, cs] = v.astype(own_half.dtype)
-
-                _fori_strips(four_pair, bm_z, _sum_z)
-
-        y_send_r = pl.multiple_of((jnp.int32(1) - cy) * two_pair, 16)
-        y_keep_r = pl.multiple_of(cy * two_pair, 16)
-        op_rs_y = pltpu.make_async_remote_copy(
-            own_half.at[pl.ds(y_send_r, two_pair), :],
-            rs1_b_or_y_recv,
-            rs2_send.at[0],
-            rs2_recv.at[0],
-            device_id=(peer_y,),
-            device_id_type=pl.DeviceIdType.MESH,
-        )
-        op_rs_y.start()
-        op_rs_y.wait()
-        bm_y = _pick_strip(two_pair, 32)
-        for r0 in range(0, two_pair, bm_y):
-            rk = pl.ds(pl.multiple_of(y_keep_r + r0, 16), bm_y)
-            rl = pl.ds(r0, bm_y)
-            for c0 in range(0, half, 512):
-                cs = pl.ds(c0, 512)
-                v = own_half[rk, cs].astype(jnp.float32) + rs1_b_or_y_recv[rl, cs].astype(jnp.float32)
-                own_half[rl, cs] = v.astype(own_half.dtype)
-
-        c_step_x = min(half, 1024 if r_pair <= 16 else 512)
-        if r_pair == 8:
-            is_cx0 = cx == jnp.int32(0)
-            for c0 in range(0, half, c_step_x):
-                cs = pl.ds(c0, c_step_x)
-                v16 = own_half[pl.ds(0, 16), cs]
-                my_pair_bf16[:, cs] = lax.select(is_cx0, v16[0:8, :], v16[8:16, :])
-                rs2_b_recv[:, cs] = lax.select(is_cx0, v16[8:16, :], v16[0:8, :])
-            op_rs_x = pltpu.make_async_remote_copy(
-                rs2_b_recv,
-                rs2_a_or_x_recv,
-                rs3_send.at[0],
-                rs3_recv.at[0],
+            op_rs1_b0 = pltpu.make_async_remote_copy(
+                own_half.at[pl.ds(b_send_r1_0, r_pair), pl.ds(q_cols, q_cols)],
+                rs1_b_or_y_recv.at[pl.ds(0, r_pair), :],
+                rs1_send.at[1],
+                rs1_recv.at[1],
                 device_id=(peer_x,),
                 device_id_type=pl.DeviceIdType.MESH,
             )
-            op_rs_x.start()
-            op_rs_x.wait()
-            for c0 in range(0, half, c_step_x):
-                cs = pl.ds(c0, c_step_x)
-                my_pair_bf16[:, cs] = (
-                    my_pair_bf16[:, cs].astype(jnp.float32) + rs2_a_or_x_recv[:, cs].astype(jnp.float32)
+            op_rs1_b1 = pltpu.make_async_remote_copy(
+                own_half.at[pl.ds(b_send_r1_1, r_pair), pl.ds(q_cols, q_cols)],
+                rs1_b_or_y_recv.at[pl.ds(r_pair, r_pair), :],
+                rs1_send.at[2],
+                rs1_recv.at[2],
+                device_id=(peer_x,),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            op_rs1_a.start()
+            op_rs1_b0.start()
+            op_rs1_b1.start()
+            op_rs1_a.wait()
+            op_rs1_b0.wait()
+            op_rs1_b1.wait()
+
+            for sub in range(2):
+                r_loc = sub * r_pair
+                ra = pl.ds(pl.multiple_of(a_keep_r1 + r_loc, 16), r_pair)
+                rb = pl.ds(b_keep_r1_0 if sub == 0 else b_keep_r1_1, r_pair)
+                rl = pl.ds(r_loc, r_pair)
+                for off in range(0, q_cols, q_step):
+                    ca = pl.ds(off, q_step)
+                    cb = pl.ds(q_cols + off, q_step)
+                    va = own_half[ra, ca].astype(jnp.float32) + rs1_a_or_z_recv[rl, ca].astype(jnp.float32)
+                    vb = own_half[rb, cb].astype(jnp.float32) + rs1_b_or_y_recv[rl, ca].astype(jnp.float32)
+                    own_half[ra, ca] = va.astype(own_half.dtype)
+                    own_half[rb, cb] = vb.astype(own_half.dtype)
+
+            a_send_r2 = pl.multiple_of(a_keep_r1 + (jnp.int32(1) - cx) * r_pair, 16)
+            b_send_r2 = pl.multiple_of((jnp.int32(1) - cy) * two_pair + cx * r_pair, 16)
+
+            op_rs2_a = pltpu.make_async_remote_copy(
+                own_half.at[pl.ds(a_send_r2, r_pair), pl.ds(0, q_cols)],
+                rs2_a_or_x_recv,
+                rs2_send.at[0],
+                rs2_recv.at[0],
+                device_id=(peer_x,),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            op_rs2_b = pltpu.make_async_remote_copy(
+                own_half.at[pl.ds(b_send_r2, r_pair), pl.ds(q_cols, q_cols)],
+                rs2_b_recv,
+                rs2_send.at[1],
+                rs2_recv.at[1],
+                device_id=(peer_y,),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            op_rs2_a.start()
+            op_rs2_b.start()
+            op_rs2_a.wait()
+            op_rs2_b.wait()
+
+            rc_chip = pl.ds(pl.multiple_of(chip * r_pair, 16), r_pair)
+            for off in range(0, q_cols, q_step):
+                ca = pl.ds(off, q_step)
+                cb = pl.ds(q_cols + off, q_step)
+                my_pair_bf16[:, ca] = (
+                    own_half[rc_chip, ca].astype(jnp.float32) + rs2_a_or_x_recv[:, ca].astype(jnp.float32)
+                ).astype(jnp.bfloat16)
+                my_pair_bf16[:, cb] = (
+                    own_half[rc_chip, cb].astype(jnp.float32) + rs2_b_recv[:, ca].astype(jnp.float32)
                 ).astype(jnp.bfloat16)
         else:
-            x_send_r = pl.multiple_of((jnp.int32(1) - cx) * r_pair, 16)
-            x_keep_r = pl.multiple_of(cx * r_pair, 16)
-            op_rs_x = pltpu.make_async_remote_copy(
-                own_half.at[pl.ds(x_send_r, r_pair), :],
-                rs2_a_or_x_recv,
-                rs3_send.at[0],
-                rs3_recv.at[0],
-                device_id=(peer_x,),
+            if world_size == 16:
+                z_send_r = pl.multiple_of((jnp.int32(1) - cz) * four_pair, 16)
+                z_keep_r = pl.multiple_of(cz * four_pair, 16)
+                op_rs_z = pltpu.make_async_remote_copy(
+                    own_half.at[pl.ds(z_send_r, four_pair), :],
+                    rs1_a_or_z_recv,
+                    rs1_send.at[0],
+                    rs1_recv.at[0],
+                    device_id=(peer_z,),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+                op_rs_z.start()
+                op_rs_z.wait()
+                bm_z = _pick_strip(four_pair, 32)
+                if four_pair <= 64:
+                    for r0 in range(0, four_pair, bm_z):
+                        rk = pl.ds(pl.multiple_of(z_keep_r + r0, 16), bm_z)
+                        rl = pl.ds(r0, bm_z)
+                        for c0 in range(0, half, 512):
+                            cs = pl.ds(c0, 512)
+                            v = own_half[rk, cs].astype(jnp.float32) + rs1_a_or_z_recv[rl, cs].astype(jnp.float32)
+                            own_half[rl, cs] = v.astype(own_half.dtype)
+                else:
+
+                    def _sum_z(r0):
+                        rk = pl.ds(pl.multiple_of(z_keep_r + r0, 16), bm_z)
+                        rl = pl.ds(r0, bm_z)
+                        for c0 in range(0, half, c_blk_half):
+                            cs = pl.ds(c0, c_blk_half)
+                            v = own_half[rk, cs].astype(jnp.float32) + rs1_a_or_z_recv[rl, cs].astype(jnp.float32)
+                            own_half[rl, cs] = v.astype(own_half.dtype)
+
+                    _fori_strips(four_pair, bm_z, _sum_z)
+
+            y_send_r = pl.multiple_of((jnp.int32(1) - cy) * two_pair, 16)
+            y_keep_r = pl.multiple_of(cy * two_pair, 16)
+            op_rs_y = pltpu.make_async_remote_copy(
+                own_half.at[pl.ds(y_send_r, two_pair), :],
+                rs1_b_or_y_recv,
+                rs2_send.at[0],
+                rs2_recv.at[0],
+                device_id=(peer_y,),
                 device_id_type=pl.DeviceIdType.MESH,
             )
-            op_rs_x.start()
-            op_rs_x.wait()
-            rk_x = pl.ds(x_keep_r, r_pair)
-            for c0 in range(0, half, c_step_x):
-                cs = pl.ds(c0, c_step_x)
-                my_pair_bf16[:, cs] = (
-                    own_half[rk_x, cs].astype(jnp.float32) + rs2_a_or_x_recv[:, cs].astype(jnp.float32)
-                ).astype(jnp.bfloat16)
+            op_rs_y.start()
+            op_rs_y.wait()
+            bm_y = _pick_strip(two_pair, 32)
+            for r0 in range(0, two_pair, bm_y):
+                rk = pl.ds(pl.multiple_of(y_keep_r + r0, 16), bm_y)
+                rl = pl.ds(r0, bm_y)
+                for c0 in range(0, half, 512):
+                    cs = pl.ds(c0, 512)
+                    v = own_half[rk, cs].astype(jnp.float32) + rs1_b_or_y_recv[rl, cs].astype(jnp.float32)
+                    own_half[rl, cs] = v.astype(own_half.dtype)
+
+            c_step_x = min(half, 1024 if r_pair <= 16 else 512)
+            if r_pair == 8:
+                is_cx0 = cx == jnp.int32(0)
+                for c0 in range(0, half, c_step_x):
+                    cs = pl.ds(c0, c_step_x)
+                    v16 = own_half[pl.ds(0, 16), cs]
+                    my_pair_bf16[:, cs] = lax.select(is_cx0, v16[0:8, :], v16[8:16, :])
+                    rs2_b_recv[:, cs] = lax.select(is_cx0, v16[8:16, :], v16[0:8, :])
+                op_rs_x = pltpu.make_async_remote_copy(
+                    rs2_b_recv,
+                    rs2_a_or_x_recv,
+                    rs3_send.at[0],
+                    rs3_recv.at[0],
+                    device_id=(peer_x,),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+                op_rs_x.start()
+                op_rs_x.wait()
+                for c0 in range(0, half, c_step_x):
+                    cs = pl.ds(c0, c_step_x)
+                    my_pair_bf16[:, cs] = (
+                        my_pair_bf16[:, cs].astype(jnp.float32) + rs2_a_or_x_recv[:, cs].astype(jnp.float32)
+                    ).astype(jnp.bfloat16)
+            else:
+                x_send_r = pl.multiple_of((jnp.int32(1) - cx) * r_pair, 16)
+                x_keep_r = pl.multiple_of(cx * r_pair, 16)
+                op_rs_x = pltpu.make_async_remote_copy(
+                    own_half.at[pl.ds(x_send_r, r_pair), :],
+                    rs2_a_or_x_recv,
+                    rs3_send.at[0],
+                    rs3_recv.at[0],
+                    device_id=(peer_x,),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+                op_rs_x.start()
+                op_rs_x.wait()
+                rk_x = pl.ds(x_keep_r, r_pair)
+                for c0 in range(0, half, c_step_x):
+                    cs = pl.ds(c0, c_step_x)
+                    my_pair_bf16[:, cs] = (
+                        own_half[rk_x, cs].astype(jnp.float32) + rs2_a_or_x_recv[:, cs].astype(jnp.float32)
+                    ).astype(jnp.bfloat16)
 
     # Stage 3: Single `[r_pair, 4096]` intra-chip D2D swap overlapped with own-half `pa_sq`!
     op_c1c = pltpu.make_async_remote_copy(
@@ -7446,6 +7593,8 @@ def _attn_to_moe_chip_sharded_bridge_kernel(
     parallel_rs: bool | None = None,
     bug_c_oneshot: bool | None = None,
     pre_exp_fp8_act_scale: float | None = None,
+    tp2_wo_fp8_a2a: bool = False,
+    interpret_mode: bool = False,
 ) -> None:
     """Wave-9 Chip-Sharded Bridge 1b (`TP=8` & `TP=16`): 0 `op_pair`/`op_rpair`, 0 concat, 0 `scf.for`!"""
     if pre_exp_fp8_act_scale is not None:
@@ -7467,6 +7616,8 @@ def _attn_to_moe_chip_sharded_bridge_kernel(
         parallel_rs=parallel_rs,
         bug_c_oneshot=bug_c_oneshot,
         pre_exp_fp8_act_scale=pre_exp_fp8_act_scale,
+        tp2_wo_fp8_a2a=tp2_wo_fp8_a2a,
+        interpret_mode=interpret_mode,
     )
 
 
@@ -7493,6 +7644,7 @@ def attn_to_moe_chip_sharded_bridge_jax(
     parallel_rs: bool | None = None,
     bug_c_oneshot: bool | None = None,
     pre_exp_fp8_act_scale: float | None = None,
+    tp2_wo_fp8_a2a: bool = False,
     collective_id: int = _W8_CID_BASE + 8,
     interpret: bool = False,
 ):
@@ -7524,6 +7676,25 @@ def attn_to_moe_chip_sharded_bridge_jax(
             f"stream={stream_chip.shape}, gated={gated_attn.shape}"
         )
     half = hidden // 2
+    is_tp2_wo = (2 * wo_w8k.shape[1]) == hidden
+    if is_tp2_wo:
+        k_blk_tp2 = min(2048, half)
+        r_al_a2a = 32 if tp2_wo_fp8_a2a else 16
+        if (
+            wo_w8k.shape != (hidden, half)
+            or hidden % 2048 != 0
+            or o_in != hidden // world_size
+            or o_in % 128 != 0
+            or (k_blk_tp2 // o_in) % 2 != 0
+            or rows < two_pair
+            or r_pair < r_al_a2a
+            or r_pair % r_al_a2a != 0
+        ):
+            raise ValueError(
+                f"TP2_WO Bridge 1b incompatible shapes world_size={world_size}, "
+                f"stream={stream_chip.shape}, gated={gated_attn.shape}, wo={wo_w8k.shape}, "
+                f"fp8_a2a={tp2_wo_fp8_a2a}"
+            )
     if pre_exp_fp8_act_scale is not None and (
         r_pair < 16
         or r_pair % 16 != 0
@@ -7562,6 +7733,8 @@ def attn_to_moe_chip_sharded_bridge_jax(
             pre_exp_fp8_act_scale=(
                 None if pre_exp_fp8_act_scale is None else float(pre_exp_fp8_act_scale)
             ),
+            tp2_wo_fp8_a2a=bool(tp2_wo_fp8_a2a),
+            interpret_mode=bool(interpret),
         ),
         interpret=interpret,
         out_shape=(
@@ -7572,7 +7745,7 @@ def attn_to_moe_chip_sharded_bridge_jax(
         in_specs=[h_sp, v_sp, h_sp, v_sp, v_sp, v_sp, v_sp, h_sp, v_sp, h_sp, v_sp],
         out_specs=(h_sp, v_sp, v_sp),
         scratch_shapes=[
-            vmem((2, o_in, half), wo_w8k.dtype),
+            vmem((2, k_blk_tp2, half) if is_tp2_wo else (2, o_in, half), wo_w8k.dtype),
             vmem((hidden, pre_pair_cols), w_pre_pair_w8k.dtype),
             vmem((hidden, n_exp), w_router_km.dtype),
             vmem((r_pair, hidden), jnp.float32),
@@ -7597,7 +7770,7 @@ def attn_to_moe_chip_sharded_bridge_jax(
             vmem((r_pair, half), jnp.bfloat16),
             vmem((r_pair, 128), jnp.float32),
             vmem((r_pair, hidden), jnp.bfloat16),
-            vmem((8, 128) if is_r16 else (r_pair, hidden), jnp.float32),
+            vmem((8, 128) if (is_r16 and not (bool(interpret) and is_tp2_wo)) else (r_pair, hidden), jnp.float32),
             vmem((r_pair, pre_pair_cols), jnp.bfloat16),
             (
                 vmem((r_pair, pre_pair_cols), jnp.bfloat16)
