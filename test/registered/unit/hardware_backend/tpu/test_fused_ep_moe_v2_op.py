@@ -20,8 +20,9 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class _FakeGroup:
-    def __init__(self, world_size: int = 4):
+    def __init__(self, world_size: int = 4, rank_in_group: int = 0):
         self.world_size = world_size
+        self.rank_in_group = rank_in_group
         self.calls = 0
 
     def all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
@@ -133,10 +134,15 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
         )
         if with_shared:
+            # Match real RowParallelLinear: retains `tp_group` (None when
+            # replicated), `input_size`, and `input_size_per_partition`, with
+            # NO `tp_size` attribute.
+            tp_group = None if shared_tp_size <= 1 else _FakeGroup(shared_tp_size)
             down_proj = SimpleNamespace(
                 reduce_results=shared_reduce_results,
-                tp_size=shared_tp_size,
-                tp_group=_FakeGroup(shared_tp_size),
+                tp_group=tp_group,
+                input_size=inter,
+                input_size_per_partition=inter // max(shared_tp_size, 1),
             )
             self.shared_expert = SimpleNamespace(down_proj=down_proj)
         else:
@@ -233,6 +239,7 @@ class TestFusedEpMoeV2Op(CustomTestCase):
     def test_hook_specs_gated_on_env(self):
         self.assertEqual(fused_hooks._READY_ATTR, op_mod.READY_ATTR)
         self.assertEqual(fused_hooks._SUMMED_ATTR, op_mod.SUMMED_ATTR)
+        self.assertEqual(fused_hooks._MIN_TOKENS_ATTR, op_mod.MIN_TOKENS_ATTR)
         with tpu_envs.SGLANG_TPU_USE_FUSED_EP_MOE_V2.override(False):
             self.assertEqual(fused_hooks.hook_specs(), [])
         with tpu_envs.SGLANG_TPU_USE_FUSED_EP_MOE_V2.override(True):
@@ -364,6 +371,34 @@ class TestFusedEpMoeV2Op(CustomTestCase):
                 )
             )
         )
+        # Partitioned shared_expert.down_proj with missing/singleton tp_group rejected.
+        bad_shared = Qwen2MoeSparseMoeBlock(shared_tp_size=4)
+        bad_shared.shared_expert.down_proj.tp_group = None
+        self.assertTrue(
+            any(
+                "partitioned input" in r
+                for r in op_mod.unmet_layer_requirements(
+                    bad_shared,
+                    ep=4,
+                    boundary=boundary,
+                    capacity=128,
+                    dispatch="all_gather",
+                )
+            )
+        )
+        bad_shared.shared_expert.down_proj.tp_group = _FakeGroup(world_size=1)
+        self.assertTrue(
+            any(
+                "partitioned input" in r
+                for r in op_mod.unmet_layer_requirements(
+                    bad_shared,
+                    ep=4,
+                    boundary=boundary,
+                    capacity=128,
+                    dispatch="all_gather",
+                )
+            )
+        )
 
     def test_prepare_and_forward_reuses_op_masks_padding_and_reduces_shared(self):
         b0, b1, b_unarmed = _FakeBoundary(), _FakeBoundary(), _FakeBoundary()
@@ -480,14 +515,93 @@ class TestFusedEpMoeV2Op(CustomTestCase):
             with patch.object(op_mod, "_TRACED_RANK", return_value=lifted):
                 x = torch.zeros((2, 128), dtype=torch.bfloat16)
                 out = op_mod.forward_fused_ep_moe_v2(moe, x)
-            # routed = 1, shared = 3 (no *2 all_reduce) -> 4.
+            # routed = 1, shared = 3 (no *2 all_reduce when tp_group is None) -> 4.
             self.assertTrue(torch.allclose(out, torch.full_like(x, 4.0)))
-            self.assertEqual(moe.shared_expert.down_proj.tp_group.calls, 0)
+            self.assertIsNone(moe.shared_expert.down_proj.tp_group)
+            self.assertFalse(hasattr(moe.shared_expert.down_proj, "tp_size"))
             rank_passed = calls[0][7]
             self.assertEqual(
                 (rank_passed.dtype, tuple(rank_passed.shape)), (torch.int32, (1, 1))
             )
             self.assertEqual(int(rank_passed.item()), 1)
+
+    def test_min_tokens_keeps_forward_and_boundary_in_lockstep(self):
+        boundary = _FakeBoundary()
+        moe = Qwen2MoeSparseMoeBlock(reduce_results=False, shared_tp_size=4)
+        self.assertFalse(hasattr(moe.shared_expert.down_proj, "tp_size"))
+        with _mock_op_builder() as (_, calls):
+            op_mod.prepare_moe_layer_for_fused_ep_v2(
+                moe, ep=4, ep_rank=0, attn_tp_size=4, boundary=boundary, min_tokens=16
+            )
+            # Hybrid mode keeps an independent 4-D scale buffer for gmm_v2 fallback.
+            s1 = getattr(moe.experts, op_mod.W1_SCALE_BUF)
+            self.assertNotEqual(moe.experts.w13_weight_scale.data_ptr(), s1.data_ptr())
+
+            orig_calls = []
+
+            def fake_orig(
+                _moe, hidden_states, forward_batch=None, defer_finalize=False
+            ):
+                del _moe, forward_batch, defer_finalize
+                orig_calls.append(hidden_states.shape[0])
+                return hidden_states + 10.0
+
+            # Below threshold (8 < 16): falls back to original and keeps summed_by_compute=False.
+            x_small = torch.zeros((8, 128), dtype=torch.bfloat16)
+            fb_small = SimpleNamespace(input_ids=torch.zeros((8,), dtype=torch.int32))
+            self.assertFalse(
+                fused_hooks.mark_fused_ep_moe_v2_summed(
+                    _FakeBoundary.exit, boundary, fb_small
+                )
+            )
+            self.assertFalse(
+                fused_hooks.mark_fused_ep_moe_v2_summed(
+                    _FakeBoundary.complete_now, boundary, x_small, fb_small
+                )
+            )
+            out_small = fused_hooks.forward_qwen_fused_ep_moe_v2(
+                fake_orig, moe, x_small, fb_small
+            )
+            self.assertEqual(orig_calls, [8])
+            self.assertEqual(len(calls), 0)
+            self.assertTrue(torch.allclose(out_small, torch.full_like(x_small, 10.0)))
+
+            # At threshold (16 >= 16): uses fused_ep_moe_v2 and sets summed_by_compute=True.
+            x_big = torch.zeros((16, 128), dtype=torch.bfloat16)
+            fb_big = SimpleNamespace(input_ids=torch.zeros((16,), dtype=torch.int32))
+            self.assertTrue(
+                fused_hooks.mark_fused_ep_moe_v2_summed(
+                    _FakeBoundary.exit, boundary, fb_big
+                )
+            )
+            self.assertTrue(
+                fused_hooks.mark_fused_ep_moe_v2_summed(
+                    _FakeBoundary.complete_now, boundary, x_big, fb_big
+                )
+            )
+            out_big = fused_hooks.forward_qwen_fused_ep_moe_v2(
+                fake_orig, moe, x_big, fb_big
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(moe.shared_expert.down_proj.tp_group.calls, 1)
+            # routed = 0 + 1 = 1; shared = 3 * 2 (all_reduce) = 6 -> 7.
+            self.assertTrue(torch.allclose(out_big, torch.full_like(x_big, 7.0)))
+
+            # Row mismatch fails loudly rather than disagreeing with StageBoundary.exit.
+            with self.assertRaisesRegex(RuntimeError, "summed_by_compute"):
+                fused_hooks.forward_qwen_fused_ep_moe_v2(
+                    fake_orig, moe, x_big, fb_small
+                )
+
+    def test_hook_registry_resolves_and_wraps_all_targets(self):
+        import pkgutil
+
+        with tpu_envs.SGLANG_TPU_USE_FUSED_EP_MOE_V2.override(True):
+            specs = fused_hooks.hook_specs()
+        self.assertEqual(len(specs), 4)
+        for target, _hook, _kind in specs:
+            resolved = pkgutil.resolve_name(target)
+            self.assertTrue(callable(resolved), f"{target} is not callable")
 
     def test_op_names_distinct_across_knobs(self):
         rg = op_mod.replica_groups_for_tp_dp(32, 32)
