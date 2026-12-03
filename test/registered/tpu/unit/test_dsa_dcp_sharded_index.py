@@ -53,16 +53,17 @@ from sglang_tpu.attention.pallas.dsa_index_topk import (
 )
 from sglang_tpu.attention.pallas.dsa_index_topk_dcp import (
     dsa_indexer_step_dcp,
+    kpool_cut_pools,
+    kpool_cut_rows,
     kpool_indexer_step_dcp,
+    kpool_slice_cuts,
     merge_dcp_topk,
     merge_dcp_topk_threshold,
     store_index_keys_dcp_and_gather,
-    store_pooled_keys_dcp_and_gather,
 )
 from sglang_tpu.attention.pallas.dsa_kpool_topk import (
     kpool_expand_rows,
     kpool_indexer_step,
-    kpool_score_step,
     pooled_record_bytes,
 )
 from sglang_tpu.attention.pallas.mla_sparse_dcp import sparse_mla_attention_dcp
@@ -653,12 +654,14 @@ class TestGatherPages(CustomTestCase):
 
 class TestKpoolShardedIndex(CustomTestCase):
     """Pooled (kpool=4) DCP sharded index against unsharded kpool_indexer_step:
-    * prefill stores owned raw keys, compresses owned closing pools (fused
-      K4/D128 kernel), gathers pooled pages page-major, and kpool_score_step
-      matches unsharded kpool_indexer_step (both paged raw cache and raw ring);
-    * decode scores each rank's pooled shard with streamindex_topk(
-      compression_ratio=4, cp_size=dcp), merges n_pick = topk // 4 pools
-      (standard merge and threshold merge), and expands to global token rows."""
+    * prefill scores each rank's pooled shard with kpool_indexer_step_dcp and
+      runs the row-slice score-cut exchange (kpool_slice_cuts + kpool_cut_rows)
+      without gathering any pooled pages (both paged raw cache and raw ring);
+    * decode scores each rank's pooled shard with kpool_indexer_step_dcp, merges
+      n_pick = topk // 4 pools (standard merge and threshold merge), and
+      expands to global token rows;
+    * slice cuts match merge_dcp_topk rank-for-rank on heavy ties (-0.0 vs +0.0)
+      and short/empty rows."""
 
     _KPOOL = 4
 
@@ -696,7 +699,7 @@ class TestKpoolShardedIndex(CustomTestCase):
             for _ in range(_DCP)
         ]
 
-        # 1. Prefill
+        # 1. Prefill via per-rank shard scoring + row-slice score-cut exchange
         q_pf = jnp.asarray(
             rng.standard_normal((_TOKENS, _INDEX_HEADS, _INDEX_DIM)).astype(np.float32)
         ).astype(jnp.bfloat16)
@@ -735,11 +738,14 @@ class TestKpoolShardedIndex(CustomTestCase):
         )
 
         stripe_flat = jnp.asarray(layout.dcp_pages)
-        gathered = []
+        n_pick = _TOPK // kpool
+        pf_idx, pf_scores = [], []
         for r in range(_DCP):
-            pages, shard_raws[r], shard_pooleds[r] = store_pooled_keys_dcp_and_gather(
+            p_idx, sc, shard_raws[r], shard_pooleds[r] = kpool_indexer_step_dcp(
+                q_pf,
                 k_pf,
                 g_pf,
+                hw_pf,
                 ape,
                 shard_raws[r],
                 shard_pooleds[r],
@@ -748,41 +754,72 @@ class TestKpoolShardedIndex(CustomTestCase):
                 cu_pf,
                 dist_pf,
                 _rank(r),
-                stripe_flat,
+                weight_scale=_WEIGHT_SCALE,
+                topk=_TOPK,
                 kpool=kpool,
                 dcp_size=_DCP,
                 interleave_size=_PAGE,
+                segments="mixed",
                 raw_page_base=raw_base,
                 raw_ring_pages_cnt=ring_cnt,
             )
-            gathered.append(pages)
-        # Page-major assembly: dense[g * dcp + r] = rank r's pages[g]
-        dense_pooled = jnp.stack(gathered, axis=1).reshape(
-            -1, pooled_rows, 4, rec_bytes
-        )
-        dense_pages = jnp.arange(n_seqs * _PAGES_PER_SEQ * _DCP, dtype=jnp.int32)
-        got_pf_rows = kpool_score_step(
-            q_pf,
-            hw_pf,
-            dense_pooled,
-            lens_pf,
-            dense_pages,
-            cu_pf,
-            dist_pf,
-            weight_scale=_WEIGHT_SCALE,
-            topk=_TOPK,
-            kpool=kpool,
-            out_width=out_width,
-        )
-        # Check sample tokens across all sequences (including short seq < widened page).
+            sc = jnp.where(p_idx >= 0, sc, jnp.int32(BITS_NEG_INF))
+            pf_idx.append(p_idx)
+            pf_scores.append(sc)
+
+        # Simulate the two all-to-alls: rank owner gets every rank's scores for
+        # rows [owner * split, (owner + 1) * split), computes cuts, sends back.
+        split = _cdiv(_TOKENS, _DCP)
+        padded_scores = [
+            jnp.pad(
+                s,
+                ((0, _DCP * split - _TOKENS), (0, 0)),
+                constant_values=jnp.int32(BITS_NEG_INF),
+            )
+            for s in pf_scores
+        ]
+        # slice_cuts[owner]: i32[dcp, split, 2]
+        slice_cuts = [
+            kpool_slice_cuts(
+                jnp.stack(
+                    [s[owner * split : (owner + 1) * split] for s in padded_scores],
+                    axis=0,
+                )
+            )
+            for owner in range(_DCP)
+        ]
+
+        # Check sample tokens across all sequences (including short seq < 1 page).
         check_toks = [
             int(cu_pf[s]) + offset
             for s, L in enumerate(_SEQ_LENS)
-            for offset in (0, 3, L // 2, L - 1)
+            for offset in (0, 1, 3, 4, L // 2, L - 1)
         ]
-        self.assertEqual(
-            _row_sets(got_pf_rows, check_toks), _row_sets(ref_pf_rows, check_toks)
-        )
+        pf_union = [set() for _ in check_toks]
+        for r in range(_DCP):
+            rank_cuts = jnp.concatenate(
+                [slice_cuts[owner][r] for owner in range(_DCP)], axis=0
+            )
+            own_rows = np.asarray(
+                kpool_cut_rows(
+                    pf_idx[r],
+                    pf_scores[r],
+                    rank_cuts,
+                    lens_pf,
+                    cu_pf,
+                    dist_pf,
+                    topk=_TOPK,
+                    kpool=kpool,
+                    out_width=out_width,
+                )
+            )
+            for i, t in enumerate(check_toks):
+                valid = own_rows[t][own_rows[t] >= 0]
+                owned = valid[(valid // _PAGE) % _DCP == r]
+                pf_union[i].update(owned.tolist())
+        want_pf = _row_sets(ref_pf_rows, check_toks)
+        for i, t in enumerate(check_toks):
+            self.assertEqual(pf_union[i], want_pf[i], f"prefill row {t}")
 
         # 2. Decode step (1 token per sequence)
         q_dec = jnp.asarray(
@@ -824,7 +861,6 @@ class TestKpoolShardedIndex(CustomTestCase):
             raw_ring_pages_cnt=ring_cnt,
         )
 
-        n_pick = _TOPK // kpool
         cand_idx, cand_scores = [], []
         for r in range(_DCP):
             p_idx, sc, shard_raws[r], shard_pooleds[r] = kpool_indexer_step_dcp(
@@ -902,6 +938,47 @@ class TestKpoolShardedIndex(CustomTestCase):
 
     def test_kpool4_raw_ring(self):
         self._run_kpool(use_raw_ring=True)
+
+    def test_kpool_slice_cuts_ties_and_short_rows(self):
+        """kpool_slice_cuts + kpool_cut_pools matches merge_dcp_topk rank-for-rank
+        on heavy ties (including -0.0 vs +0.0), short rows (< n_pick valid),
+        and empty rows (0 valid candidates)."""
+        rng = np.random.default_rng(77)
+        dcp, rows, n_pick = 4, 64, 64
+        values = np.array([2.0, 1.0, 0.0, -0.0, -1.0], np.float32)
+        probs = [0.05, 0.15, 0.30, 0.30, 0.20]
+        raw_scores = rng.choice(values, size=(dcp, rows, n_pick), p=probs)
+        score_bits = raw_scores.view(np.int32)
+        # Distinct global pool IDs per (rank, slot): rank * 1000 + slot.
+        ids = (
+            np.arange(dcp, dtype=np.int32)[:, None, None] * 1000
+            + np.arange(n_pick, dtype=np.int32)[None, None, :]
+        )
+        ids = np.broadcast_to(ids, (dcp, rows, n_pick)).copy()
+        # Make row 0 empty (no rank owns any pools), row 1 short (only rank 0
+        # owns 5 pools), row 2 partial across ranks.
+        ids[:, 0, :] = -1
+        ids[1:, 1, :] = -1
+        ids[0, 1, 5:] = -1
+        ids[:, 2, 10:] = -1
+        score_bits = np.where(ids >= 0, score_bits, np.int32(BITS_NEG_INF))
+
+        cand_idx = jnp.asarray(ids)
+        cand_scores = jnp.asarray(score_bits)
+        merged = np.asarray(merge_dcp_topk(cand_idx, cand_scores, topk=n_pick))
+
+        cuts = kpool_slice_cuts(cand_scores)  # [dcp, rows, 2]
+        for r in range(dcp):
+            got = np.asarray(kpool_cut_pools(cand_idx[r], cand_scores[r], cuts[r]))
+            for t in range(rows):
+                got_set = set(got[t][got[t] >= 0].tolist())
+                want_row = merged[t][merged[t] >= 0]
+                want_set = set(
+                    want_row[
+                        (want_row >= r * 1000) & (want_row < (r + 1) * 1000)
+                    ].tolist()
+                )
+                self.assertEqual(got_set, want_set, f"rank={r} row={t}")
 
 
 if __name__ == "__main__":

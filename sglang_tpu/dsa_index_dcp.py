@@ -36,9 +36,8 @@ __all__ = [
     "assemble_dense_index_cache",
     "build_dsa_index_key_store_gather_dcp_op",
     "build_dsa_index_topk_dcp_op",
-    "build_dsa_kpool_score_op",
-    "build_dsa_kpool_score_split_op",
-    "build_dsa_kpool_store_gather_dcp_op",
+    "build_dsa_kpool_cut_rows_dcp_op",
+    "build_dsa_kpool_slice_cuts_dcp_op",
     "build_dsa_kpool_topk_dcp_op",
     "build_dsa_topk_merge_dcp_op",
     "build_dsa_topk_threshold_merge_dcp_op",
@@ -601,313 +600,133 @@ def build_dsa_kpool_topk_dcp_op(dcp_size: int, interleave_size: int):
     return custom_op
 
 
-def build_dsa_kpool_store_gather_dcp_op(dcp_size: int, interleave_size: int):
-    """Register ``store_pooled_keys_dcp_and_gather`` as a torch custom op
-    mutating ``raw_cache`` and ``pooled_cache``, once per layout."""
-    key = ("kpool_store_gather", dcp_size, interleave_size)
+def build_dsa_kpool_slice_cuts_dcp_op(dcp_size: int):
+    """Register ``kpool_slice_cuts`` as a torch custom op, once per ``dcp_size``.
+
+    Turns every rank's local scores of this rank's row slice
+    (``i32[dcp_size, rows * n_pick]``) into each destination rank's cuts
+    (``i32[dcp_size, rows * 2]``). Rank-independent (SPMD-compile safe)."""
+    key = ("kpool_slice_cuts", dcp_size)
     if key in _OPS:
         return _OPS[key]
 
     import jax
     from torch_tpu._internal import pallas as _torch_pallas
 
-    from sglang_tpu.attention.pallas.dsa_index_topk_dcp import (
-        store_pooled_keys_dcp_and_gather,
-    )
+    from sglang_tpu.attention.pallas.dsa_index_topk_dcp import kpool_slice_cuts
 
-    op_name = (
-        f"sglang_tpu_pallas::dsa_kpool_store_gather_dcp{dcp_size}_i{interleave_size}"
-    )
+    op_name = f"sglang_tpu_pallas::dsa_kpool_cuts_dcp{dcp_size}"
 
-    def _wrapped(
-        key: jax.Array,
-        gate: jax.Array,
-        ape: jax.Array,
-        raw_cache: jax.Array,
-        pooled_cache: jax.Array,
-        seq_lens: jax.Array,
-        page_indices: jax.Array,
-        cu_q_lens: jax.Array,
-        distribution: jax.Array,
-        raw_page_base: jax.Array,
-        dcp_rank: jax.Array,
-        gather_page_ids: jax.Array,
-        kpool: int,
-        max_query_length: int,
-        raw_ring_pages_cnt: int,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        return store_pooled_keys_dcp_and_gather(
-            key,
-            gate,
-            ape,
-            raw_cache,
-            pooled_cache,
-            seq_lens,
-            page_indices,
-            cu_q_lens,
-            distribution,
-            dcp_rank,
-            gather_page_ids,
-            kpool=kpool,
-            dcp_size=dcp_size,
-            interleave_size=interleave_size,
-            max_query_length=max_query_length or None,
-            raw_page_base=raw_page_base,
-            raw_ring_pages_cnt=raw_ring_pages_cnt,
-        )
+    def _wrapped(slice_scores: jax.Array, n_pick: int) -> jax.Array:
+        cuts = kpool_slice_cuts(slice_scores.reshape(dcp_size, -1, n_pick))
+        return cuts.reshape(dcp_size, -1)
 
-    raw_argnum, pooled_argnum = argnums(_wrapped, "raw_cache", "pooled_cache")
     jax_kernel = _torch_pallas.custom_jax_kernel(
         _wrapped,
         name=f"jax_{op_name}",
-        static_argnums=argnums(
-            _wrapped,
-            "kpool",
-            "max_query_length",
-            "raw_ring_pages_cnt",
-        ),
-        donate_argnums=(raw_argnum, pooled_argnum),
-        input_output_aliases={raw_argnum: 1, pooled_argnum: 2},
+        static_argnums=argnums(_wrapped, "n_pick"),
         warn_deprecated=False,
     )
 
-    @torch.library.custom_op(
-        op_name, mutates_args=("raw_cache", "pooled_cache"), device_types=["tpu"]
-    )
-    def custom_op(
-        key: torch.Tensor,
-        gate: torch.Tensor,
-        ape: torch.Tensor,
-        raw_cache: torch.Tensor,
-        pooled_cache: torch.Tensor,
-        seq_lens: torch.Tensor,
-        page_indices: torch.Tensor,
-        cu_q_lens: torch.Tensor,
-        distribution: torch.Tensor,
-        raw_page_base: torch.Tensor,
-        dcp_rank: torch.Tensor,
-        gather_page_ids: torch.Tensor,
-        kpool: int,
-        max_query_length: int = 0,
-        raw_ring_pages_cnt: int = 0,
-    ) -> torch.Tensor:
+    @torch.library.custom_op(op_name, mutates_args=(), device_types=["tpu"])
+    def custom_op(slice_scores: torch.Tensor, n_pick: int) -> torch.Tensor:
         with tpu_info_for_cpu_export():
-            pages, _raw, _pooled = jax_kernel(
-                key,
-                gate,
-                ape,
-                raw_cache,
-                pooled_cache,
-                seq_lens,
-                page_indices,
-                cu_q_lens,
-                distribution,
-                raw_page_base,
-                dcp_rank,
-                gather_page_ids,
-                kpool,
-                max_query_length,
-                raw_ring_pages_cnt,
-            )
-        return pages
+            return jax_kernel(slice_scores, n_pick)
 
-    def _fake_impl(
-        key, gate, ape, raw_cache, pooled_cache, seq_lens, page_indices,
-        cu_q_lens, distribution, raw_page_base, dcp_rank, gather_page_ids,
-        kpool, max_query_length=0, raw_ring_pages_cnt=0,
-    ):  # fmt: skip
-        return pooled_cache.new_empty(
-            (gather_page_ids.shape[0], *pooled_cache.shape[1:])
-        )
+    def _fake_impl(slice_scores: torch.Tensor, n_pick: int):
+        rows = slice_scores.shape[1] // n_pick
+        return slice_scores.new_empty((dcp_size, rows * 2))
 
     custom_op.register_fake(_fake_impl)
     _OPS[key] = custom_op
     return custom_op
 
 
-def build_dsa_kpool_score_op():
-    """Register ``kpool_score_step`` (unsplit, read-only) as a torch custom op."""
-    key = ("kpool_score",)
+def build_dsa_kpool_cut_rows_dcp_op():
+    """Register ``kpool_cut_rows`` as a torch custom op, once per process.
+
+    Turns this rank's global pool candidates, scores, and received per-row cuts
+    into its winning token rows (with open-pool tail). Rank-independent
+    (SPMD-compile safe)."""
+    key = ("kpool_cut_rows",)
     if key in _OPS:
         return _OPS[key]
 
     import jax
     from torch_tpu._internal import pallas as _torch_pallas
 
-    from sglang_tpu.attention.pallas.dsa_kpool_topk import kpool_score_step
+    from sglang_tpu.attention.pallas.dsa_index_topk_dcp import kpool_cut_rows
 
-    op_name = "sglang_tpu_pallas::dsa_kpool_score"
+    op_name = "sglang_tpu_pallas::dsa_kpool_cut_rows_dcp"
 
     def _wrapped(
-        query: jax.Array,
-        head_weights: jax.Array,
-        pooled_cache: jax.Array,
+        picked: jax.Array,
+        scores: jax.Array,
+        cuts: jax.Array,
         kv_lens: jax.Array,
-        page_indices: jax.Array,
         cu_q_lens: jax.Array,
         distribution: jax.Array,
-        weight_scale: float,
         topk: int,
         kpool: int,
         out_width: int,
-        decode_query_size: int,
     ) -> jax.Array:
-        return kpool_score_step(
-            query,
-            head_weights,
-            pooled_cache,
+        return kpool_cut_rows(
+            picked,
+            scores,
+            cuts.reshape(-1, 2),
             kv_lens,
-            page_indices,
             cu_q_lens,
             distribution,
-            weight_scale=weight_scale,
             topk=topk,
             kpool=kpool,
             out_width=out_width,
-            decode_query_size=decode_query_size,
         )
 
     jax_kernel = _torch_pallas.custom_jax_kernel(
         _wrapped,
         name=f"jax_{op_name}",
-        static_argnums=argnums(
-            _wrapped, "weight_scale", "topk", "kpool", "out_width", "decode_query_size"
-        ),
+        static_argnums=argnums(_wrapped, "topk", "kpool", "out_width"),
         warn_deprecated=False,
     )
 
     @torch.library.custom_op(op_name, mutates_args=(), device_types=["tpu"])
     def custom_op(
-        query: torch.Tensor,
-        head_weights: torch.Tensor,
-        pooled_cache: torch.Tensor,
+        picked: torch.Tensor,
+        scores: torch.Tensor,
+        cuts: torch.Tensor,
         kv_lens: torch.Tensor,
-        page_indices: torch.Tensor,
         cu_q_lens: torch.Tensor,
         distribution: torch.Tensor,
-        weight_scale: float,
         topk: int,
         kpool: int,
         out_width: int,
-        decode_query_size: int = 1,
     ) -> torch.Tensor:
         with tpu_info_for_cpu_export():
             return jax_kernel(
-                query,
-                head_weights,
-                pooled_cache,
+                picked,
+                scores,
+                cuts,
                 kv_lens,
-                page_indices,
                 cu_q_lens,
                 distribution,
-                weight_scale,
                 topk,
                 kpool,
                 out_width,
-                decode_query_size,
             )
 
     def _fake_impl(
-        query, head_weights, pooled_cache, kv_lens, page_indices, cu_q_lens,
-        distribution, weight_scale, topk, kpool, out_width, decode_query_size=1,
-    ):  # fmt: skip
-        width = max(out_width, topk + kpool - 1)
-        return torch.empty(
-            (query.shape[0], width), dtype=torch.int32, device=query.device
-        )
-
-    custom_op.register_fake(_fake_impl)
-    _OPS[key] = custom_op
-    return custom_op
-
-
-def build_dsa_kpool_score_split_op():
-    """Register ``kpool_score_step`` (token-split, read-only) as a torch custom op."""
-    key = ("kpool_score_split",)
-    if key in _OPS:
-        return _OPS[key]
-
-    import jax
-    from torch_tpu._internal import pallas as _torch_pallas
-
-    from sglang_tpu.attention.pallas.dsa_kpool_topk import kpool_score_step
-
-    op_name = "sglang_tpu_pallas::dsa_kpool_score_split"
-
-    def _wrapped(
-        query: jax.Array,
-        head_weights: jax.Array,
-        pooled_cache: jax.Array,
-        kv_lens: jax.Array,
-        page_indices: jax.Array,
-        cu_q_lens: jax.Array,
-        distribution: jax.Array,
-        row_start: jax.Array,
-        weight_scale: float,
-        topk: int,
-        kpool: int,
-        row_count: int,
-    ) -> jax.Array:
-        return kpool_score_step(
-            query,
-            head_weights,
-            pooled_cache,
-            kv_lens,
-            page_indices,
-            cu_q_lens,
-            distribution,
-            weight_scale=weight_scale,
-            topk=topk,
-            kpool=kpool,
-            row_start=row_start,
-            row_count=row_count,
-        )
-
-    jax_kernel = _torch_pallas.custom_jax_kernel(
-        _wrapped,
-        name=f"jax_{op_name}",
-        static_argnums=argnums(_wrapped, "weight_scale", "topk", "kpool", "row_count"),
-        warn_deprecated=False,
-    )
-
-    @torch.library.custom_op(op_name, mutates_args=(), device_types=["tpu"])
-    def custom_op(
-        query: torch.Tensor,
-        head_weights: torch.Tensor,
-        pooled_cache: torch.Tensor,
+        picked: torch.Tensor,
+        scores: torch.Tensor,
+        cuts: torch.Tensor,
         kv_lens: torch.Tensor,
-        page_indices: torch.Tensor,
         cu_q_lens: torch.Tensor,
         distribution: torch.Tensor,
-        row_start: torch.Tensor,
-        weight_scale: float,
         topk: int,
         kpool: int,
-        row_count: int,
-    ) -> torch.Tensor:
-        with tpu_info_for_cpu_export():
-            return jax_kernel(
-                query,
-                head_weights,
-                pooled_cache,
-                kv_lens,
-                page_indices,
-                cu_q_lens,
-                distribution,
-                row_start,
-                weight_scale,
-                topk,
-                kpool,
-                row_count,
-            )
-
-    def _fake_impl(
-        query, head_weights, pooled_cache, kv_lens, page_indices, cu_q_lens,
-        distribution, row_start, weight_scale, topk, kpool, row_count,
-    ):  # fmt: skip
-        return torch.empty(
-            (row_count, topk // kpool), dtype=torch.int32, device=query.device
-        )
+        out_width: int,
+    ):
+        width = max(out_width, topk + kpool - 1)
+        return picked.new_empty((picked.shape[0], width))
 
     custom_op.register_fake(_fake_impl)
     _OPS[key] = custom_op
