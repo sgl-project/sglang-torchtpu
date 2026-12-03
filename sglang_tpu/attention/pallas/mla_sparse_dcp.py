@@ -13,9 +13,16 @@ import jax
 import jax.numpy as jnp
 
 from sglang_tpu.attention.pallas.mla_sparse import kv_cache_utils
+from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_tc import (
+    dcp_topk_compact_tc,
+)
+from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_tc import (
+    supported as dcp_topk_compact_tc_supported,
+)
 from sglang_tpu.attention.pallas.mla_sparse.kernel import (
     DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE,
     TENSORCORE_CACHE_LAYOUT,
+    sparse_attention_owned_rows_dcp,
     sparse_ragged_paged_attention,
 )
 from sglang_tpu.attention.pallas.mla_sparse_fused import (
@@ -122,6 +129,8 @@ def sparse_mla_attention_dcp(
     dcp_size: int,
     gather_chunk_tokens: int = DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE,
     zero_rope: bool = False,
+    kpool: int = 1,
+    owned_width: int = 0,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Store the step's owned tokens, then attend this rank's share of the top-k.
 
@@ -157,27 +166,64 @@ def sparse_mla_attention_dcp(
         write_rope=not zero_rope,
     )
 
-    local, owns = localize_topk(
-        topk_indices, rank, dcp_size=dcp_size, interleave_size=page_size
-    )
+    num_tokens, width = topk_indices.shape
+    group = max(kpool, 1)
+    chunk = min(gather_chunk_tokens, max(64, num_tokens))
+    use_trimmed = 0 < owned_width < width and num_tokens % chunk == 0
+    out_width = -(-width // owned_width) * owned_width if use_trimmed else width
+    if dcp_topk_compact_tc_supported(
+        (num_tokens, width),
+        page_size=page_size,
+        dcp_size=dcp_size,
+        group=group,
+    ):
+        local, owns = dcp_topk_compact_tc(
+            topk_indices,
+            dcp_rank,
+            page_size=page_size,
+            dcp_size=dcp_size,
+            group=group,
+            out_width=out_width,
+        )
+    else:
+        local, owns = localize_topk(
+            topk_indices, rank, dcp_size=dcp_size, interleave_size=page_size
+        )
+        if out_width > width:
+            local = jnp.pad(local, ((0, 0), (0, out_width - width)), constant_values=-1)
 
-    local = local.at[:, 0].set(jnp.where(owns, local[:, 0], 0))
-    out, lse = sparse_ragged_paged_attention(
-        jnp.concatenate([ql_nope, q_pe], axis=-1),
-        cache_nope,
-        cache_rope,
-        local,
-        page_indices,
-        cu_q_lens,
-        distribution,
-        sm_scale=sm_scale,
-        k_scale=k_scale,
-        cache_layout=TENSORCORE_CACHE_LAYOUT,
-        gather_and_attention_chunk_size=min(
-            gather_chunk_tokens, max(64, ql_nope.shape[0])
-        ),
-        gather_rope=not zero_rope,
-        return_lse=True,
-    )
+    if use_trimmed:
+        out, lse = sparse_attention_owned_rows_dcp(
+            ql_nope,
+            q_pe,
+            cache_nope,
+            cache_rope,
+            local,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            width=owned_width,
+            chunk=chunk,
+            gather_rope=not zero_rope,
+        )
+    else:
+        local = local.at[:, 0].set(jnp.where(owns, local[:, 0], 0))
+        out, lse = sparse_ragged_paged_attention(
+            jnp.concatenate([ql_nope, q_pe], axis=-1),
+            cache_nope,
+            cache_rope,
+            local,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            cache_layout=TENSORCORE_CACHE_LAYOUT,
+            gather_and_attention_chunk_size=chunk,
+            gather_rope=not zero_rope,
+            return_lse=True,
+        )
     lse = jnp.where(owns[:, None], lse, -jnp.inf)
     return out[..., :NOPE_DIM], lse, cache_nope, cache_rope
