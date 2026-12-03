@@ -253,6 +253,24 @@ class TestPrefillWaitsForTheRecall(CustomTestCase):
 class TestPrefillRecallsIntoItsHostPages(
     PrefillRecallsIntoItsHostPagesFixture, CustomTestCase
 ):
+    def test_offer_within_the_agreed_coverage_opens_no_recall(self):
+        """The listener drops an offer no longer than the room's agreed
+        coverage, so it never holds the room in Bootstrapping."""
+        for covered, kept in ((4, False), (3, True)):
+            with self.subTest(covered=covered):
+                mgr = prefill_manager()
+                sender_on(mgr)
+                channel = mgr.dram_offload_channel
+                channel.note_covered_prefix(ROOM, covered)
+                mgr._dispatch(pull_req())
+                with mgr._state_lock:
+                    self.assertEqual(channel.prefix_pull_open_locked(ROOM), kept)
+                self.assertEqual(channel.take_prefix_offer(ROOM) is not None, kept)
+                self.assertEqual(channel.filtered_offers, int(not kept))
+                with mgr._state_lock:
+                    channel.forget_room_locked(ROOM)
+                self.assertNotIn(ROOM, channel._covered_pages)
+
     def test_ask_sends_prefix_pull_to_the_decode(self):
         mgr = self._armed()
         self.assertTrue(mgr.dram_offload_channel.ask_prefix_pull(ROOM, 1, 2))
