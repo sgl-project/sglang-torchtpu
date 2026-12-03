@@ -212,7 +212,15 @@ def _run_in_vmem_qkv_epilogue(
     fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
     fp8_min = float(jnp.finfo(jnp.float8_e4m3fn).min)
     b_rows = qkv_2d_ref.shape[0]
-    tile_r = 32 if (b_rows >= 32 and b_rows % 32 == 0) else (16 if b_rows % 16 == 0 else 8)
+    # Use tile_r=16 + lax.fori_loop only on large RoPE-enabled TP=8 batches (B>=256):
+    # cuts K2 IMEM (-956.5 KB SWA+SWA / -484.5 KB FUL+SWA) and spills while protecting
+    # B<=128 (+4.84 us K2 / +2.42 us B2 unrolled win) and has_rope=False (+10.65 us).
+    use_fori_tr16 = bool(has_rope) and (b_rows >= 256) and (b_rows % 16 == 0)
+    tile_r = (
+        16
+        if use_fori_tr16
+        else (32 if (b_rows >= 32 and b_rows % 32 == 0) else (16 if b_rows % 16 == 0 else 8))
+    )
     n_tiles = b_rows // tile_r
     lane_iota = lax.broadcasted_iota(jnp.int32, (tile_r, 128), 1)
     mask_lo = lane_iota < 64
@@ -257,8 +265,12 @@ def _run_in_vmem_qkv_epilogue(
         return pltpu.bitcast(f8, jnp.uint8)
 
     z_bf16 = jnp.zeros((tile_r, 128), jnp.bfloat16)
-    for t_i in range(n_tiles):
-        b0 = t_i * tile_r
+    kv_out_u32_ref = (
+        None if interpret_mode else kv_out_vmem_ref.bitcast(jnp.uint32).reshape(b_rows, 128)
+    )
+
+    def _tile_step(t_i, _):
+        b0 = pl.multiple_of(t_i * tile_r, tile_r) if use_fori_tr16 else (t_i * tile_r)
         rs = pl.ds(b0, tile_r)
         if has_rope:
             cos_128 = cos_sin_vmem_ref[rs, 0, :]
@@ -282,7 +294,7 @@ def _run_in_vmem_qkv_epilogue(
                 h_odd = jnp.where(mask_lo, z_bf16, qp)
             q_heads.append(h_even)
             q_heads.append(h_odd)
-        # Full 16-head T(16, 128) store at tile_r=32 (32 VREGs, 0 sublane RMWs!).
+        # Full 16-head T(16, 128) store at tile_r in {16, 32} (0 sublane RMWs).
         q_out_vmem_ref[rs] = jnp.stack(q_heads, axis=1)
 
         kp = qkv_2d_ref[rs, pl.ds(8 * 128, 128)]
@@ -300,8 +312,14 @@ def _run_in_vmem_qkv_epilogue(
             )
         else:
             kv_u32 = k_u8.astype(jnp.uint32) | (v_u8.astype(jnp.uint32) << 8)
-            kv_out_u32_ref = kv_out_vmem_ref.bitcast(jnp.uint32).reshape(b_rows, 128)
             kv_out_u32_ref[rs] = kv_u32
+        return jnp.int32(0)
+
+    if use_fori_tr16:
+        lax.fori_loop(0, n_tiles, _tile_step, jnp.int32(0))
+    else:
+        for t_i in range(n_tiles):
+            _tile_step(t_i, jnp.int32(0))
 
 
 def _run_in_vmem_qkv_epilogue_dispatch(
