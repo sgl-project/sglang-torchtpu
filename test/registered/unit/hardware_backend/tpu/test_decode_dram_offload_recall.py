@@ -800,6 +800,50 @@ class TestPushThenRecallBetweenTwoEngines(CustomTestCase):
             d.mgr.dram_offload_channel.export_host_metadata(list(range(8))), []
         )
 
+    def test_shared_prefix_the_decode_holds_is_not_pushed_again(self):
+        """Two sessions share a prefix and their decode: once one is stored,
+        the other is pushed as a tail, and the decode splits the stored node
+        to land it on the shared prefix it holds."""
+        p, d = self._engine(prefill_manager()), self._engine(decode_manager())
+        prefill = PrefillDramOffloadExtension(
+            recall=PrefillDramPrefixPuller(p.ctx), push=PrefillDramVictimPusher(p.ctx)
+        )
+        queue = SimpleNamespace(queue=[], _deferred_releases=[])
+        decode = DecodeDramOffloadExtension(
+            landing=decode_dram_victim_receiver.DecodeDramVictimReceiver(d.ctx),
+            source=DecodeDramPrefixOfferer(d.ctx, queue),
+        )
+        shared = list(range(100, 108))
+        sessions = (shared + list(range(200, 208)), shared + list(range(300, 308)))
+        for room, session in enumerate(sessions, start=1):
+            insert_tokens(p.cache, p.allocator, session)
+            p.mgr._prefill.decode_addr[room] = ("10.0.0.2", 5555)
+            self._commit(prefill, pushed_req(room=room, tokens=session))
+        p.cache.evict(EvictParams(num_tokens=24))
+
+        def land_pushes():
+            self._deliver(p, d)
+            for _ in range(decode_dram_victim_receiver._CADENCE):
+                self._decode_step(decode)
+            d.host.transfer.complete("received")
+            p.host.transfer.complete("sent")
+            for _ in range(decode_dram_victim_receiver._CADENCE):
+                self._decode_step(decode)
+            self._deliver(d, p)
+            self._prefill_step(prefill, [])
+
+        # The first push is whole; its answer starts the second as a tail.
+        self._prefill_step(prefill, [])
+        land_pushes()
+        land_pushes()
+        self.assertEqual(prefill.push.stats["stored"], 2)
+        self.assertEqual(prefill.push.stats["tail_pushes"], 1)
+        self.assertEqual(prefill.push.stats["tail_pages_skipped"], 8)
+        for session in sessions:
+            self.assertEqual(host_hit(d.cache, session), 16)
+        self.assertEqual(decode.landing.stats["reused_tokens"], 8)
+        self.assertEqual(d.host.used, 24)
+
     def test_cold_branch_is_pushed_to_the_decode_and_recalled_when_it_returns(self):
         p, d = self._engine(prefill_manager()), self._engine(decode_manager())
         prefill = PrefillDramOffloadExtension(

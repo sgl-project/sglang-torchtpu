@@ -31,7 +31,11 @@ from sglang_tpu.disaggregation.decode_dram_offload.dram_offload_hooks import (
     DecodeDramOffloadExtension,
     PrefillDramOffloadExtension,
 )
-from sglang_tpu.disaggregation.raiden.serde import VictimAck, VictimPush
+from sglang_tpu.disaggregation.raiden.serde import (
+    VictimAck,
+    VictimPush,
+    VictimTailPush,
+)
 from sglang_tpu.testing.decode_dram_offload import (
     FULL,
     DecodeReceiverFixture,
@@ -864,6 +868,196 @@ class TestEvictionWalkSkipsDeletedLeaves(CustomTestCase):
             ),
             dram_offload_hooks._patch_targets(),
         )
+
+
+class TestPrefillTailPushes(CustomTestCase):
+    """A session whose prefix its decode holds is pushed without that prefix."""
+
+    def setUp(self):
+        self.cache, self.allocator = full_cache(host_capacity=32)
+        self.host = self.cache.cache_controller.host
+        self.mgr = push_channel(self.host)
+        self.replies, self.missing = {}, set()
+        self.mgr.victim_reply.side_effect = self.replies.get
+        self.mgr.victim_prefix_missing.side_effect = lambda seq: seq in self.missing
+        self.decode = ("10.0.0.1", 5001)
+        self.mgr.decode_peer.side_effect = lambda room: self.decode
+        self.pusher = prefill_dram_victim_pusher.PrefillDramVictimPusher(
+            offload_context(cache=self.cache, channel=self.mgr)
+        )
+        self.a = list(range(100, 108))
+        self.a2 = self.a + list(range(108, 112))
+        insert_tokens(self.cache, self.allocator, self.a)
+        self.pusher.note_decode_of(pushed_req(room=1, tokens=self.a), recalled=False)
+        self.cache.evict(EvictParams(num_tokens=16))
+
+    def _push(self):
+        self.mgr.send_victim_push.reset_mock()
+        self.pusher.advance(serving=True)
+        self.mgr.send_victim_push.assert_called_once()
+        return self.mgr.send_victim_push.call_args.kwargs
+
+    def _settle(self, sent, *, stored, native="sent"):
+        self.replies[sent["seq"]] = stored
+        self.host.transfer.complete(native)
+        self.pusher.retire_settled_pushes()
+        self.assertFalse(self.pusher.has_pushes_in_flight())
+
+    def _grow(self):
+        """The session returns and grows by four tokens."""
+        insert_tokens(self.cache, self.allocator, self.a2)
+        self.pusher.note_decode_of(pushed_req(room=2, tokens=self.a2), recalled=False)
+        self.cache.evict(EvictParams(num_tokens=16))
+
+    def test_grown_session_is_pushed_without_the_prefix_its_decode_stored(self):
+        first = self._push()
+        self.assertEqual(first["first_page"], 0)
+        self.assertEqual(len(first["blocks"]), 8)
+        self._settle(first, stored=True)
+        self._grow()
+        sent = self._push()
+        self.assertEqual(sent["first_page"], 8)
+        self.assertEqual(sent["tokens"], self.a2)
+        self.assertEqual(len(sent["blocks"]), 4)
+        # Only the pushed pages are registered for the decode's read.
+        self.assertIn(
+            (sent["uuid"], sent["blocks"]), self.host.transfer.registrations.values()
+        )
+        self.assertEqual(self.pusher.stats["tail_pushes"], 1)
+        self.assertEqual(self.pusher.stats["tail_pages_skipped"], 8)
+
+    def test_prefix_the_decode_lost_is_forgotten_and_the_next_push_is_whole(self):
+        self._settle(self._push(), stored=True)
+        self._grow()
+        sent = self._push()
+        self.missing.add(sent["seq"])
+        self._settle(sent, stored=False, native="failed")
+        self.assertEqual(self.pusher.stats["prefix_missing"], 1)
+        again = self._push()
+        self.assertEqual(again["first_page"], 0)
+        self.assertEqual(len(again["blocks"]), 12)
+
+    def test_decode_that_leaves_a_tail_push_unanswered_gets_whole_pushes(self):
+        """A decode from before tail pushes drops their tag; the prefill stops
+        sending it tail pushes after the first one times out."""
+        self._settle(self._push(), stored=True)
+        self._grow()
+        sent = self._push()
+        self.assertEqual(sent["first_page"], 8)
+        self.host.transfer.complete("failed")
+        with patch.object(
+            prefill_dram_victim_pusher.time,
+            "monotonic",
+            return_value=self.pusher._pushes[sent["seq"]].sent_at
+            + prefill_dram_victim_pusher._ACK_TIMEOUT_S
+            + 1,
+        ):
+            self.pusher.retire_settled_pushes()
+        self.assertIn(self.decode, self.pusher._no_tail_pushes)
+        leaf = root_node(self.cache, self.a[0])
+        while leaf.children:
+            leaf = next(iter(leaf.children.values()))
+        self.assertEqual(self.pusher._held_prefix_pages(leaf, self.decode, 12), 0)
+
+
+class TestDecodeTailLandings(DecodeReceiverFixture, CustomTestCase):
+    """A tail push is read without the prefix the decode holds."""
+
+    def _land_whole(self):
+        self.granted()
+        self.host.transfer.complete("received")
+        self.round()
+        self.assertTrue(self.answered())
+        self.assertEqual(host_hit(self.cache, self.c), 8)
+        self.mgr.send_victim_ack.reset_mock()
+        self.host.transfer.reads.clear()
+        self.host.transfer.results.clear()
+
+    def _tail(self, tokens, *, first_page, seq=2):
+        key = ("ab12", seq)
+        self.pushes[key] = VictimTailPush(
+            prefill="ab12",
+            seq=seq,
+            ack_endpoint="tcp://p",
+            tokens=tokens,
+            blocks=list(range(20, 20 + len(tokens) - first_page)),
+            uuid=11,
+            address="producer:9000",
+            first_page=first_page,
+        )
+        return key
+
+    def test_tail_is_read_alone_and_inserted_on_the_prefix_it_holds(self):
+        self._land_whole()
+        used = self.host.used
+        c2 = self.c + [308, 309, 310, 311]
+        self._tail(c2, first_page=8)
+        self.round()
+        (read,) = self.host.transfer.reads.values()
+        self.assertEqual(read["remote_block_ids"], [20, 21, 22, 23])
+        self.assertEqual(len(read["local_block_ids"]), 4)
+        self.assertEqual(self.host.used, used + 4)
+        self.host.transfer.complete("received")
+        self.round()
+        self.assertTrue(self.answered())
+        self.assertEqual(host_hit(self.cache, c2), 12)
+        self.assertEqual(self.receiver.stats["reused_tokens"], 8)
+        self.assertEqual(self.receiver.stats["landed_tokens"], 8 + 4)
+        self.assertEqual(self.host.used, used + 4)
+
+    def test_prefix_that_ends_inside_a_held_node_is_split_and_reused(self):
+        self._land_whole()
+        d = self.c[:5] + [400, 401, 402]
+        self._tail(d, first_page=5)
+        self.round()
+        (read,) = self.host.transfer.reads.values()
+        self.assertEqual(len(read["remote_block_ids"]), 3)
+        self.host.transfer.complete("received")
+        self.round()
+        self.assertTrue(self.answered())
+        self.assertEqual(host_hit(self.cache, d), 8)
+        self.assertEqual(host_hit(self.cache, self.c), 8)
+
+    def test_prefix_the_decode_does_not_hold_declines_without_a_read(self):
+        self.pushes.clear()
+        self._tail(list(range(500, 512)), first_page=8)
+        self.round()
+        self.assertFalse(self.host.transfer.reads)
+        self.assertFalse(self.receiver.has_host_landings())
+        self.mgr.send_victim_ack.assert_called_once()
+        ack = self.mgr.send_victim_ack.call_args.kwargs
+        self.assertEqual((ack["stored"], ack["prefix_missing"]), (False, True))
+        self.assertEqual(self.receiver.stats["prefix_missing"], 1)
+
+
+class TestTailPushWire(CustomTestCase):
+    def test_tail_push_and_ack_round_trip_and_defaults_stay_off_the_wire(self):
+        tail = VictimTailPush(
+            prefill="ab12",
+            seq=3,
+            ack_endpoint="tcp://10.0.0.9:7000",
+            tokens=[1, 2, 3],
+            blocks=[5],
+            uuid=9,
+            first_page=2,
+        )
+        self.assertEqual(VictimTailPush.from_frames(tail.to_frames()), tail)
+        ack = VictimAck(seq=3, stored=False, prefix_missing=True)
+        self.assertEqual(VictimAck.from_frames(ack.to_frames()), ack)
+        # Peers from before these fields decode what they are sent today.
+        self.assertNotIn(
+            b"prefix_missing", VictimAck(seq=3, stored=True).to_frames()[1]
+        )
+        whole = VictimPush(
+            prefill="ab12", seq=3, ack_endpoint="e", tokens=[1], blocks=[5]
+        )
+        self.assertNotIn(b"first_page", whole.to_frames()[1])
+
+    def test_tail_push_without_a_left_out_prefix_is_refused(self):
+        with self.assertRaises(Exception):
+            VictimTailPush(
+                prefill="ab12", seq=3, ack_endpoint="e", tokens=[1], blocks=[5]
+            )
 
 
 if __name__ == "__main__":
