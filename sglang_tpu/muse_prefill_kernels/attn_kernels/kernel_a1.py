@@ -6017,14 +6017,17 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
 
     num_q_slices = q_size // 128
     # Multi-block native-X + deferred-drain blocking:
-    # - TP=16 (q<=512, h_kv=1): c_k=1536 keeps single-block tb=1536 (ns=8); c_k>=2048 & %2048==0
-    #   uses tb=1024 (ns=16, use_native_x=True); c_k=3072 uses tb=512 (ns=16, use_native_x=True).
+    # - TP=16 (q<=512, h_kv=1): c_k>=2048 & %1024==0 uses tb=1024 (ns=16, use_native_x=True);
+    #   c_k>=1024 & %512==0 (1024, 1536) uses tb=512 (ns=16, use_native_x=True).
     # - TP=8 (q=1024, h_kv=2): c_k>=1024 & %512==0 uses tb=512 (ns=12, use_native_x=True);
-    #   c_k=1536 uses tb=768 (ns=8).
+    #   c_k=512 uses tb=256 (ns=16, use_native_x=True); c_k=1536%512==0 uses tb=512.
     if q_size > 512:
         if c_k >= 1024 and c_k % 512 == 0 and vmem_limit_mb >= 62:
             t_blk = 512
             num_q_slots = min(max_q_slots, 12)
+        elif c_k == 512 and tp_deg <= 8 and vmem_limit_mb >= 62:
+            t_blk = 256
+            num_q_slots = min(max_q_slots, 16)
         elif c_k >= 1536 and c_k % 768 == 0:
             t_blk = 768
             num_q_slots = min(max_q_slots, tp_deg)
@@ -6035,13 +6038,23 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             num_q_slots = min(max_q_slots, tp_deg)
     elif (
         c_k >= 2048
-        and c_k % 2048 == 0
+        and c_k % 1024 == 0
         and h_kv_local == 1
-        and tp_deg <= 16
+        and tp_deg == 16
         and k_dim <= 8192
         and vmem_limit_mb >= 62
     ):
         t_blk = 1024
+        num_q_slots = min(max_q_slots, tp_deg)
+    elif (
+        c_k >= 1024
+        and c_k % 512 == 0
+        and h_kv_local == 1
+        and tp_deg == 16
+        and k_dim <= 8192
+        and vmem_limit_mb >= 62
+    ):
+        t_blk = 512
         num_q_slots = min(max_q_slots, tp_deg)
     elif c_k == 1536 and h_kv_local == 1 and tp_deg <= 16:
         t_blk = 1536

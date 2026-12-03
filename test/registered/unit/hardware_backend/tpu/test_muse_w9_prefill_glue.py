@@ -4179,8 +4179,8 @@ def test_w19_a1_ulysses_qkvg_c1536_tb1536_ns8_interpret_and_aot():
             assert expect_sub in lowered.as_text("stablehlo")
             lowered.compile()
 
-    _compile_tp16(1536, "pallas_a1_ulysses_qkvg_async_a2a_c1536_q512_kv128_tb1536_ns8")
-    _compile_tp16(3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q512_kv128_tb512_ns16")
+    _compile_tp16(1536, "pallas_a1_ulysses_qkvg_async_a2a_c1536_q512_kv128_tb512_ns16")
+    _compile_tp16(3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q512_kv128_tb1024_ns16")
 
 
 def test_w19_a3_ulysses_gate_fuse_wo_and_eplb_bias2d_host_copy():
@@ -4759,9 +4759,9 @@ def test_w23_a1_outspec_parallel_and_ulysses_hop_order_interpret_and_aot():
     # 3. TPU7x 2x2x2 AOT compile for Ulysses hop-descending + tm_gate=512 across c_k={512,1024,1536,3072}
     for c_k_val, exp_name in (
         (512, "pallas_a1_ulysses_qkvg_async_a2a_c512_q512_kv128_tb512_ns16"),
-        (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q512_kv128_tb1024_ns16"),
-        (1536, "pallas_a1_ulysses_qkvg_async_a2a_c1536_q512_kv128_tb1536_ns8"),
-        (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q512_kv128_tb512_ns16"),
+        (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q512_kv128_tb512_ns16"),
+        (1536, "pallas_a1_ulysses_qkvg_async_a2a_c1536_q512_kv128_tb512_ns16"),
+        (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q512_kv128_tb1024_ns16"),
     ):
         with (
             mock.patch(
@@ -5184,7 +5184,7 @@ def test_w48_tp8_v10sp_a1_ulysses_full_and_fallback():
     f8 = getattr(torch, "float8_e4m3fn")
 
     expected_aot = [
-        (512, "pallas_a1_ulysses_qkvg_async_a2a_c512_q1024_kv256_tb512_ns8", 512),
+        (512, "pallas_a1_ulysses_qkvg_async_a2a_c512_q1024_kv256_tb256_ns16", 512),
         (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb512_ns12", 512),
         (2048, "pallas_a1_ulysses_qkvg_async_a2a_c2048_q1024_kv256_tb512_ns12", 1024),
         (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q1024_kv256_tb512_ns12", 1024),

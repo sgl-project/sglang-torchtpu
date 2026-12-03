@@ -29,10 +29,10 @@ class TestMuseW24PreShort(unittest.TestCase):
 
         expected_tp16 = [
             (512, "pallas_a1_ulysses_qkvg_async_a2a_c512_q512_kv128_tb512_ns16"),
-            (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q512_kv128_tb1024_ns16"),
-            (1536, "pallas_a1_ulysses_qkvg_async_a2a_c1536_q512_kv128_tb1536_ns8"),
+            (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q512_kv128_tb512_ns16"),
+            (1536, "pallas_a1_ulysses_qkvg_async_a2a_c1536_q512_kv128_tb512_ns16"),
             (2048, "pallas_a1_ulysses_qkvg_async_a2a_c2048_q512_kv128_tb1024_ns16"),
-            (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q512_kv128_tb512_ns16"),
+            (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q512_kv128_tb1024_ns16"),
             (4096, "pallas_a1_ulysses_qkvg_async_a2a_c4096_q512_kv128_tb1024_ns16"),
         ]
         for c_k, exp_name in expected_tp16:
@@ -516,7 +516,7 @@ class TestMuseW24PreShort(unittest.TestCase):
         qkv_cols = q_size + kv_cols
 
         expected_tp8_q1024 = [
-            (512, "pallas_a1_ulysses_qkvg_async_a2a_c512_q1024_kv256_tb512_ns8"),
+            (512, "pallas_a1_ulysses_qkvg_async_a2a_c512_q1024_kv256_tb256_ns16"),
             (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb512_ns12"),
             (1536, "pallas_a1_ulysses_qkvg_async_a2a_c1536_q1024_kv256_tb512_ns12"),
             (2048, "pallas_a1_ulysses_qkvg_async_a2a_c2048_q1024_kv256_tb512_ns12"),
