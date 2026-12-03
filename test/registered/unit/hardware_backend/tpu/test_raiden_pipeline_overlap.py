@@ -615,6 +615,58 @@ def test_a_held_early_closed_share_that_fails_is_never_completed(world):
     assert str(ROOM) not in world.controller.completed
 
 
+def test_result_point_releases_a_share_held_behind_a_failed_probe(world):
+    """A part whose probe copy failed holds the early-closed share; the result
+    point proves the room's writes completed and announces both, in order."""
+    for s in world.stages:
+        s.early_close = True
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    for s in world.stages:
+        failed = Fence()
+        failed.set_exception(RuntimeError("probe copy failed"))
+        s.record_writes(failed, pages(range(10, 18)))
+        start = prefill_pages(s, list(range(10, 18)))
+        s.offer_part(ROOM, start, list(range(10, 18)))
+        s.close_early(ROOM, list(range(10, 21)), [30])
+        s.advance_parts()
+    world.pump()
+    assert world.decode.maybe_start_pull(ROOM) is False
+    for s in world.stages:
+        prefill_pages(s, list(range(18, 21)), swa=[30])
+        assert s.finalize_send(ROOM, None)
+    world.pump()
+    assert world.decode.maybe_start_pull(ROOM) is True
+    assert not world.decode.manager._failed
+
+
+def test_result_point_does_not_wait_for_a_pending_probe(world):
+    """At the result point the room's writes have completed, so a part whose
+    probe copy is still queued goes out without waiting for it."""
+
+    waited = []
+
+    class Pending(Fence):
+        def result(self, timeout=None):
+            waited.append(self)  # a real pending probe would block here
+
+    world.decode.register_decode(
+        ROOM, list(range(100, 112)), [200, 201], None, world.infos
+    )
+    world.pump()
+    for s in world.stages:
+        s.record_writes(Pending(), pages(range(10, 18)))
+    offer_on_every_stage(world, list(range(10, 18)))
+    assert part_transfers(world) == []
+    for s in world.stages:
+        prefill_pages(s, [18, 19, 20], swa=[30, 31])
+        assert s.finalize_send(ROOM, None)
+    world.pump()
+    assert len(part_transfers(world)) == 1
+    assert world.decode.maybe_start_pull(ROOM) is True
+    assert waited == []
+
+
 def test_aborted_room_announces_no_more_parts(world):
     world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
     world.pump()

@@ -1080,8 +1080,9 @@ class RaidenPoolTransfer:
             )
         full = full[skip:]
         self._cap_closing(room, full, at_result=at_result)
-        self.sent[room] = self._closing_entry(room, full, side, aux)
-        self.sent[room]["at_result"] = at_result
+        self.sent[room] = self._closing_entry(
+            room, full, side, aux, at_result=at_result
+        )
 
     def _close_again(self, room) -> None:
         """Close the room again once its first consumer names a prefix: a
@@ -1097,7 +1098,7 @@ class RaidenPoolTransfer:
             list(self.manager._prefill.send_blocks.get(room, [])),
             item["side"],
             item["aux"],
-            at_result=item.get("at_result", False),
+            at_result=item["at_result"],
         )
 
     def _dst_attn_tp(self, room) -> int:
@@ -1281,7 +1282,10 @@ class RaidenPoolTransfer:
         later part announced first could take the staging an earlier one needs."""
         if room in self.manager._aborted:
             return False
+        endpoints = self.replies.get(room, {}).keys()
         for part in self.early.get(room, {}).get("parts", []):
+            if part["registered"] and part["replied"] >= endpoints:
+                continue  # every current consumer has it
             self._reply_part(room, part)
             if part.get("fence") is not None:
                 return False
@@ -1289,15 +1293,10 @@ class RaidenPoolTransfer:
 
     def _flush_parts(self, room) -> None:
         """Announce a room's early parts before its closing transfer. At the result
-        point every forward of the request has completed, so their fences resolve."""
+        point every forward writing the room's pages has completed, so their
+        fences are retired without waiting for the probe copies."""
         for part in self.early.get(room, {}).get("parts", []):
-            fence = part.get("fence")
-            if fence is not None:
-                try:
-                    fence.result()
-                except Exception:
-                    pass
-                part["fence"] = None
+            part["fence"] = None
         self._announce_parts(room)
 
     def record_writes(
@@ -1488,10 +1487,19 @@ class RaidenPoolTransfer:
 
     # ----- producer: closing transfer --------------------------------------
 
-    def _closing_entry(self, room, full: list[int], side: list[int], aux: bytes):
+    def _closing_entry(
+        self,
+        room,
+        full: list[int],
+        side: list[int],
+        aux: bytes,
+        *,
+        at_result: bool = False,
+    ):
         """The room's closing transfer: the pages its early parts left, the
-        second engine's blocks (``side``) and the first-token metadata. Hold
-        the manager's state lock."""
+        second engine's blocks (``side``) and the first-token metadata;
+        ``at_result`` once the room's result point has passed. Hold the
+        manager's state lock."""
         state = self.early.get(room)
         start = state["offered"] if state else 0
         if full and start >= len(full):
@@ -1509,6 +1517,7 @@ class RaidenPoolTransfer:
             expires=time.monotonic() + self.manager._timeout_s,
             registered=False,
             replied=set(),
+            at_result=at_result,
         )
 
     def close_early(
@@ -1644,6 +1653,8 @@ class RaidenPoolTransfer:
     def _reply(self, room):
         item = self.sent.get(room)
         if item is None or not self.replies.get(room) or room in self.failed:
+            return
+        if room in self.manager._aborted:
             return
         if any(
             part.get("fence") is not None
