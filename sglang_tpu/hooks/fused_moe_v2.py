@@ -37,10 +37,36 @@ mark_fused_ep_moe_v2_summed
   Upstream PR or issue: not filed.
   Remove when: Qwen3.5 / Qwen3-Next decoder layers forward
        ``summed_by_compute`` from their MLP like ``qwen3_moe.py``.
+
+scope_qwen_replicated_shared_expert
+  Why: ``Qwen2MoeSparseMoeBlock`` constructs ``shared_expert`` as TP-sharded
+       when no MoE A2A backend is active, forcing an exposed standalone TP
+       all-reduce per layer alongside ``fused_ep_moe_v2``. Opt-in via
+       ``SGLANG_TPU_FUSED_EP_MOE_V2_REPLICATE_SHARED_EXPERT=1``.
+  How: AROUND ``Qwen2MoeSparseMoeBlock.__init__`` opens a per-thread context
+       for non-NextN layers so ``replicate_qwen_shared_expert_mlp`` only
+       applies to ``shared_expert`` inside eligible MoE blocks, and tags the
+       block for double-count-safe ``gmm_v2`` fallback.
+  Upstream PR or issue: not filed.
+  Remove when: ``Qwen2MoeSparseMoeBlock`` honors replicated ``shared_expert``
+       (e.g. ``SGLANG_SHARED_EXPERT_TP1``) natively with rank-safe fallback.
+
+replicate_qwen_shared_expert_mlp
+  Why: Same as ``scope_qwen_replicated_shared_expert``; injects
+       ``parallel_group="replicated"`` (TP=1) into ``shared_expert``'s
+       ``Qwen2MoeMLP`` construction so every rank loads full weights with no
+       post-shared-expert all-reduce.
+  How: AROUND ``Qwen2MoeMLP.__init__`` sets ``parallel_group="replicated"``
+       only while inside ``scope_qwen_replicated_shared_expert`` and when
+       ``prefix`` ends with ``shared_expert``.
+  Upstream PR or issue: not filed.
+  Remove when: ``Qwen2MoeSparseMoeBlock`` honors replicated ``shared_expert``
+       natively.
 """
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import Any
 
 from sglang_tpu.envs import envs as tpu_envs
@@ -50,6 +76,11 @@ from sglang_tpu.envs import envs as tpu_envs
 _READY_ATTR = "_tpu_fused_ep_v2_ready"
 _SUMMED_ATTR = "_tpu_fused_ep_v2_summed"
 _MIN_TOKENS_ATTR = "_tpu_fused_ep_v2_min_tokens"
+_REPLICATED_SHARED_ATTR = "_tpu_fused_ep_v2_replicated_shared"
+
+_REPLICATE_SHARED_STATE: ContextVar[list[bool] | None] = ContextVar(
+    "tpu_fused_ep_v2_replicate_shared", default=None
+)
 
 
 def _tensor_row_count(tensor: Any) -> int | None:
@@ -68,6 +99,60 @@ def _batch_row_count(forward_batch: Any) -> int | None:
     if shape is not None and len(shape) >= 1:
         return int(shape[0])
     return None
+
+
+def scope_qwen_replicated_shared_expert(
+    original: Any, moe: Any, *args: Any, **kwargs: Any
+) -> Any:
+    """AROUND ``Qwen2MoeSparseMoeBlock.__init__``."""
+    is_nextn = bool(
+        kwargs["is_nextn"]
+        if "is_nextn" in kwargs
+        else (args[5] if len(args) > 5 else False)
+    )
+    if is_nextn:
+        token = _REPLICATE_SHARED_STATE.set(None)
+        try:
+            return original(moe, *args, **kwargs)
+        finally:
+            _REPLICATE_SHARED_STATE.reset(token)
+
+    state = [False]
+    token = _REPLICATE_SHARED_STATE.set(state)
+    try:
+        result = original(moe, *args, **kwargs)
+    finally:
+        _REPLICATE_SHARED_STATE.reset(token)
+    if state[0]:
+        if getattr(moe, "is_nextn", False):
+            raise RuntimeError(
+                "SGLANG_TPU_FUSED_EP_MOE_V2_REPLICATE_SHARED_EXPERT replicated "
+                "shared_expert on a NextN draft layer; update positional is_nextn "
+                "inspection in scope_qwen_replicated_shared_expert"
+            )
+        setattr(moe, _REPLICATED_SHARED_ATTR, True)
+    return result
+
+
+def replicate_qwen_shared_expert_mlp(
+    original: Any, mlp: Any, *args: Any, **kwargs: Any
+) -> Any:
+    """AROUND ``Qwen2MoeMLP.__init__``."""
+    state = _REPLICATE_SHARED_STATE.get()
+    if state is not None:
+        prefix = kwargs.get("prefix", args[5] if len(args) > 5 else "")
+        prefix_str = "" if prefix is None else str(prefix)
+        if prefix_str == "shared_expert" or prefix_str.endswith(".shared_expert"):
+            existing = kwargs.get("parallel_group")
+            if existing not in (None, "tp", "replicated"):
+                raise ValueError(
+                    "SGLANG_TPU_FUSED_EP_MOE_V2_REPLICATE_SHARED_EXPERT expected "
+                    f"shared_expert parallel_group in (None, 'tp', 'replicated'), "
+                    f"got {existing!r}"
+                )
+            kwargs["parallel_group"] = "replicated"
+            state[0] = True
+    return original(mlp, *args, **kwargs)
 
 
 def prepare_tpu_fused_ep_moe_v2(result: Any, model: Any, target_device: Any) -> Any:
@@ -96,6 +181,7 @@ def forward_qwen_fused_ep_moe_v2(
     if getattr(moe, _READY_ATTR, False):
         min_tokens = int(getattr(moe, _MIN_TOKENS_ATTR, 0))
         use_fused = True
+        rows: int | None = None
         if min_tokens > 0:
             rows = _tensor_row_count(hidden_states)
             if rows is None:
@@ -122,6 +208,27 @@ def forward_qwen_fused_ep_moe_v2(
                 forward_batch=forward_batch,
                 defer_finalize=defer_finalize,
             )
+        if getattr(moe, _REPLICATED_SHARED_ATTR, False) and (rows is None or rows > 0):
+            from sglang_tpu.moe.pallas.fused_moe_v2_op import (
+                forward_replicated_shared_fallback,
+            )
+
+            return forward_replicated_shared_fallback(
+                moe,
+                hidden_states,
+                forward_batch=forward_batch,
+                defer_finalize=defer_finalize,
+            )
+    elif (
+        getattr(moe, _REPLICATED_SHARED_ATTR, False)
+        and int(getattr(moe, "tp_size", 1)) > 1
+    ):
+        raise RuntimeError(
+            "Qwen2MoeSparseMoeBlock has replicated shared_expert "
+            "(SGLANG_TPU_FUSED_EP_MOE_V2_REPLICATE_SHARED_EXPERT=1) but was never "
+            "prepared for fused_ep_moe_v2; running the stock forward would "
+            "multiply shared_expert by tp_size in the outer all-reduce"
+        )
     return original(
         moe,
         hidden_states,
@@ -162,7 +269,7 @@ def hook_specs() -> list[tuple]:
         return []
     from sglang.srt.plugins.hook_registry import HookType
 
-    return [
+    specs = [
         (
             "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
             prepare_tpu_fused_ep_moe_v2,
@@ -184,3 +291,19 @@ def hook_specs() -> list[tuple]:
             HookType.AROUND,
         ),
     ]
+    if tpu_envs.SGLANG_TPU_FUSED_EP_MOE_V2_REPLICATE_SHARED_EXPERT.get():
+        specs.extend(
+            [
+                (
+                    "sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock.__init__",
+                    scope_qwen_replicated_shared_expert,
+                    HookType.AROUND,
+                ),
+                (
+                    "sglang.srt.models.qwen2_moe.Qwen2MoeMLP.__init__",
+                    replicate_qwen_shared_expert_mlp,
+                    HookType.AROUND,
+                ),
+            ]
+        )
+    return specs

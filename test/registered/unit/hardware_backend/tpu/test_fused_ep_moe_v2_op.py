@@ -597,11 +597,438 @@ class TestFusedEpMoeV2Op(CustomTestCase):
         import pkgutil
 
         with tpu_envs.SGLANG_TPU_USE_FUSED_EP_MOE_V2.override(True):
-            specs = fused_hooks.hook_specs()
-        self.assertEqual(len(specs), 4)
-        for target, _hook, _kind in specs:
+            with tpu_envs.SGLANG_TPU_FUSED_EP_MOE_V2_REPLICATE_SHARED_EXPERT.override(
+                False
+            ):
+                specs = fused_hooks.hook_specs()
+            self.assertEqual(len(specs), 4)
+            with tpu_envs.SGLANG_TPU_FUSED_EP_MOE_V2_REPLICATE_SHARED_EXPERT.override(
+                True
+            ):
+                rep_specs = fused_hooks.hook_specs()
+            self.assertEqual(len(rep_specs), 6)
+        for target, _hook, _kind in rep_specs:
             resolved = pkgutil.resolve_name(target)
             self.assertTrue(callable(resolved), f"{target} is not callable")
+
+    def test_replicate_shared_expert_init_hooks_scope_and_guards(self):
+        recorded: list[tuple[str, object]] = []
+
+        def fake_mlp_init(
+            _mlp,
+            hidden_size,
+            intermediate_size,
+            hidden_act,
+            quant_config=None,
+            reduce_results=True,
+            prefix="",
+            *,
+            parallel_group="tp",
+        ):
+            del hidden_size, intermediate_size, hidden_act, quant_config, reduce_results
+            recorded.append((prefix, parallel_group))
+
+        def fake_moe_init(
+            moe,
+            layer_id,
+            config,
+            quant_config=None,
+            alt_stream=None,
+            prefix="",
+            is_nextn=False,
+        ):
+            del layer_id, config, quant_config, alt_stream
+            moe.is_nextn = is_nextn
+            shared_prefix = f"{prefix}.shared_expert" if prefix else "shared_expert"
+            fused_hooks.replicate_qwen_shared_expert_mlp(
+                fake_mlp_init, object(), 128, 128, "silu", prefix=shared_prefix
+            )
+            fused_hooks.replicate_qwen_shared_expert_mlp(
+                fake_mlp_init, object(), 128, 128, "silu", prefix=f"{prefix}.other"
+            )
+
+        # Dense MLP outside Qwen2MoeSparseMoeBlock.__init__ stays TP-sharded.
+        fused_hooks.replicate_qwen_shared_expert_mlp(
+            fake_mlp_init, object(), 128, 128, "silu", prefix="model.layers.0.mlp"
+        )
+        self.assertEqual(recorded[-1], ("model.layers.0.mlp", "tp"))
+
+        # Target MoE layer with dotted prefix replicates shared_expert only.
+        moe_dotted = SimpleNamespace()
+        fused_hooks.scope_qwen_replicated_shared_expert(
+            fake_moe_init, moe_dotted, 0, None, prefix="model.layers.0.mlp"
+        )
+        self.assertTrue(getattr(moe_dotted, op_mod.REPLICATED_SHARED_ATTR, False))
+        self.assertEqual(
+            recorded[-2:],
+            [
+                ("model.layers.0.mlp.shared_expert", "replicated"),
+                ("model.layers.0.mlp.other", "tp"),
+            ],
+        )
+
+        # Target MoE layer with empty prefix replicates bare "shared_expert".
+        moe_bare = SimpleNamespace()
+        fused_hooks.scope_qwen_replicated_shared_expert(
+            fake_moe_init, moe_bare, 0, None
+        )
+        self.assertTrue(getattr(moe_bare, op_mod.REPLICATED_SHARED_ATTR, False))
+        self.assertEqual(recorded[-2], ("shared_expert", "replicated"))
+
+        # NextN draft layers stay TP-sharded (keyword and positional forms).
+        moe_nextn_kw = SimpleNamespace()
+        fused_hooks.scope_qwen_replicated_shared_expert(
+            fake_moe_init,
+            moe_nextn_kw,
+            0,
+            None,
+            prefix="mtp.mlp",
+            is_nextn=True,
+        )
+        self.assertFalse(getattr(moe_nextn_kw, op_mod.REPLICATED_SHARED_ATTR, False))
+        self.assertEqual(recorded[-2], ("mtp.mlp.shared_expert", "tp"))
+
+        moe_nextn_pos = SimpleNamespace()
+        fused_hooks.scope_qwen_replicated_shared_expert(
+            fake_moe_init, moe_nextn_pos, 0, None, None, None, "mtp.mlp", True
+        )
+        self.assertFalse(getattr(moe_nextn_pos, op_mod.REPLICATED_SHARED_ATTR, False))
+        self.assertEqual(recorded[-2], ("mtp.mlp.shared_expert", "tp"))
+
+        # Unexpected explicit parallel_group inside scope fails loudly.
+        def bad_parallel_moe_init(moe, *_args, **_kwargs):
+            moe.is_nextn = False
+            fused_hooks.replicate_qwen_shared_expert_mlp(
+                fake_mlp_init,
+                object(),
+                128,
+                128,
+                "silu",
+                prefix="shared_expert",
+                parallel_group="attn_tp",
+            )
+
+        with self.assertRaisesRegex(ValueError, "parallel_group"):
+            fused_hooks.scope_qwen_replicated_shared_expert(
+                bad_parallel_moe_init, SimpleNamespace(), 0, None
+            )
+
+        # Unarmed layer with replicated shared_expert fails loudly at TP > 1.
+        unarmed = SimpleNamespace(tp_size=4)
+        setattr(unarmed, op_mod.REPLICATED_SHARED_ATTR, True)
+        with self.assertRaisesRegex(RuntimeError, "never prepared"):
+            fused_hooks.forward_qwen_fused_ep_moe_v2(
+                lambda *_a, **_kw: None,
+                unarmed,
+                torch.zeros((2, 128), dtype=torch.bfloat16),
+            )
+
+    def test_replicate_shared_expert_requirement_rejects_sharded(self):
+        boundary = _FakeBoundary()
+        sharded_false = Qwen2MoeSparseMoeBlock(
+            reduce_results=False, shared_tp_size=4, shared_reduce_results=False
+        )
+        sharded_true = Qwen2MoeSparseMoeBlock(
+            reduce_results=False, shared_tp_size=4, shared_reduce_results=True
+        )
+        replicated = Qwen2MoeSparseMoeBlock(
+            reduce_results=False, shared_tp_size=1, shared_reduce_results=False
+        )
+        no_shared = Qwen2MoeSparseMoeBlock(reduce_results=False, with_shared=False)
+
+        for moe in (sharded_false, sharded_true):
+            reasons = op_mod.unmet_layer_requirements(
+                moe,
+                ep=4,
+                boundary=boundary,
+                capacity=128,
+                dispatch="all_gather",
+                smem_bytes=1024 * 1024,
+                replicate_shared_expert=True,
+            )
+            self.assertTrue(
+                any("replicated shared_expert" in r for r in reasons), reasons
+            )
+
+        for moe in (replicated, no_shared):
+            reasons = op_mod.unmet_layer_requirements(
+                moe,
+                ep=4,
+                boundary=boundary,
+                capacity=128,
+                dispatch="all_gather",
+                smem_bytes=1024 * 1024,
+                replicate_shared_expert=True,
+            )
+            self.assertEqual(reasons, [])
+
+    def test_replicated_shared_expert_min_tokens_decode_shards_exact_sum(self):
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        torch.manual_seed(0)
+        ep, hidden, inter = 4, 128, 128
+        w_gu = torch.randn((2 * inter, hidden), dtype=torch.float32) * 0.1
+        w_dn = torch.randn((hidden, inter), dtype=torch.float32) * 0.1
+        w_gate = torch.randn((1, hidden), dtype=torch.float32) * 0.1
+        x_small = torch.randn((8, hidden), dtype=torch.float32)
+        fb_small = SimpleNamespace(input_ids=torch.zeros((8,), dtype=torch.int32))
+        routed_partials = [
+            torch.randn((8, hidden), dtype=torch.float32) for _ in range(ep)
+        ]
+
+        def _silu_and_mul(t: torch.Tensor) -> torch.Tensor:
+            d = t.shape[-1] // 2
+            return torch.nn.functional.silu(t[..., :d]) * t[..., d:]
+
+        def _make_rank_moe(rank: int):
+            moe = Qwen2MoeSparseMoeBlock(
+                ep=ep,
+                hidden=hidden,
+                inter=inter,
+                reduce_results=False,
+                shared_tp_size=1,
+                shared_reduce_results=False,
+            )
+            mlp = nn.Module()
+            gu = nn.Module()
+            gu.weight = nn.Parameter(w_gu.clone(), requires_grad=False)
+            gu.bias = None
+            gu.quant_method = UnquantizedLinearMethod()
+            gu.output_sizes = [inter, inter]
+            dn = nn.Module()
+            dn.weight = nn.Parameter(w_dn.clone(), requires_grad=False)
+            dn.bias = None
+            dn.quant_method = UnquantizedLinearMethod()
+            dn.reduce_results = False
+            dn.tp_group = None
+            dn.input_size = inter
+            dn.input_size_per_partition = inter
+            mlp.gate_up_proj = gu
+            mlp.down_proj = dn
+            mlp.act_fn = _silu_and_mul
+            moe.shared_expert = mlp
+
+            gate = nn.Linear(hidden, 1, bias=False, dtype=torch.float32)
+            gate.weight.data.copy_(w_gate)
+            moe.shared_expert_gate = gate
+
+            def _fwd_shared(inp, apply_gate: bool = True):
+                out = torch.nn.functional.linear(
+                    _silu_and_mul(torch.nn.functional.linear(inp, gu.weight)), dn.weight
+                )
+                if apply_gate:
+                    out = torch.sigmoid(gate(inp)) * out
+                return out
+
+            moe._forward_shared_experts = _fwd_shared
+            moe._forward_router_experts = lambda inp, defer_finalize=False, r=rank: (
+                routed_partials[r]
+            )
+            return moe
+
+        ref_shared = torch.sigmoid(torch.nn.functional.linear(x_small, w_gate)) * (
+            torch.nn.functional.linear(
+                _silu_and_mul(torch.nn.functional.linear(x_small, w_gu)), w_dn
+            )
+        )
+        expected_sum = sum(routed_partials) + ref_shared
+
+        with _mock_op_builder() as (_, calls):
+            # min_tokens=0 allocates no decode shards.
+            moe_no_hybrid = _make_rank_moe(0)
+            op_mod.prepare_moe_layer_for_fused_ep_v2(
+                moe_no_hybrid,
+                ep=ep,
+                ep_rank=0,
+                attn_tp_size=ep,
+                boundary=_FakeBoundary(),
+                min_tokens=0,
+                replicate_shared_expert=True,
+            )
+            self.assertFalse(
+                hasattr(moe_no_hybrid.shared_expert, op_mod.SHARED_GATE_UP_SHARD_BUF)
+            )
+
+            # min_tokens=16 stages owned 1/EP shards; summing ranks matches ref once.
+            rank_outputs = []
+            for r in range(ep):
+                moe = _make_rank_moe(r)
+                op_mod.prepare_moe_layer_for_fused_ep_v2(
+                    moe,
+                    ep=ep,
+                    ep_rank=r,
+                    attn_tp_size=ep,
+                    boundary=_FakeBoundary(),
+                    min_tokens=16,
+                    replicate_shared_expert=True,
+                )
+                gu_buf = getattr(moe.shared_expert, op_mod.SHARED_GATE_UP_SHARD_BUF)
+                dn_buf = getattr(moe.shared_expert, op_mod.SHARED_DOWN_SHARD_BUF)
+                self.assertEqual(tuple(gu_buf.shape), (2 * (inter // ep), hidden))
+                self.assertEqual(tuple(dn_buf.shape), (hidden, inter // ep))
+                self.assertNotEqual(
+                    gu_buf.data_ptr(), moe.shared_expert.gate_up_proj.weight.data_ptr()
+                )
+                self.assertNotEqual(
+                    dn_buf.data_ptr(), moe.shared_expert.down_proj.weight.data_ptr()
+                )
+                out = fused_hooks.forward_qwen_fused_ep_moe_v2(
+                    lambda *_a, **_kw: self.fail("stock forward must not run"),
+                    moe,
+                    x_small,
+                    fb_small,
+                )
+                rank_outputs.append(out)
+            self.assertEqual(len(calls), 0)
+            self.assertTrue(
+                torch.allclose(sum(rank_outputs), expected_sum, atol=1e-5, rtol=1e-5)
+            )
+
+            # Empty input delegates to original (matching stock M=0 handling).
+            orig_empty = []
+            empty_x = torch.empty((0, hidden), dtype=torch.float32)
+            empty_fb = SimpleNamespace(input_ids=torch.empty((0,), dtype=torch.int32))
+            fused_hooks.forward_qwen_fused_ep_moe_v2(
+                lambda _m, inp, **_kw: orig_empty.append(inp.shape[0]) or inp,
+                moe,
+                empty_x,
+                empty_fb,
+            )
+            self.assertEqual(orig_empty, [0])
+
+            # Above threshold (>= 16): fused path runs with full shared_expert, no AR.
+            x_big = torch.randn((16, hidden), dtype=torch.float32)
+            fb_big = SimpleNamespace(input_ids=torch.zeros((16,), dtype=torch.int32))
+            out_big = fused_hooks.forward_qwen_fused_ep_moe_v2(
+                lambda *_a, **_kw: self.fail("stock forward must not run"),
+                moe,
+                x_big,
+                fb_big,
+            )
+            ref_big_shared = moe._forward_shared_experts(x_big, apply_gate=True)
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(
+                torch.allclose(
+                    out_big, (x_big + 1.0) + ref_big_shared, atol=1e-5, rtol=1e-5
+                )
+            )
+
+    def test_replicated_shared_expert_min_tokens_rank0_mask_and_traced_rank(self):
+        ep, hidden = 4, 128
+        x_small = torch.zeros((8, hidden), dtype=torch.bfloat16)
+        fb_small = SimpleNamespace(input_ids=torch.zeros((8,), dtype=torch.int32))
+        routed_partials = [
+            torch.full((8, hidden), float(r + 1), dtype=torch.bfloat16)
+            for r in range(ep)
+        ]
+
+        with _mock_op_builder():
+            # SimpleNamespace shared_expert has no UnquantizedLinearMethod weights,
+            # so prepare falls back to the direct-compile-safe rank-0 mask.
+            moes = []
+            for r in range(ep):
+                moe = Qwen2MoeSparseMoeBlock(
+                    ep=ep,
+                    hidden=hidden,
+                    reduce_results=False,
+                    shared_tp_size=1,
+                    shared_reduce_results=False,
+                )
+                moe._forward_router_experts = lambda _inp, defer_finalize=False, r=r: (
+                    routed_partials[r]
+                )
+                op_mod.prepare_moe_layer_for_fused_ep_v2(
+                    moe,
+                    ep=ep,
+                    ep_rank=r,
+                    attn_tp_size=ep,
+                    boundary=_FakeBoundary(),
+                    min_tokens=16,
+                    replicate_shared_expert=True,
+                )
+                self.assertFalse(
+                    hasattr(moe.shared_expert, op_mod.SHARED_GATE_UP_SHARD_BUF)
+                )
+                moes.append(moe)
+
+            # Sum across ranks: routed (1+2+3+4=10) + shared (3, added ONCE) = 13.
+            outs = [
+                fused_hooks.forward_qwen_fused_ep_moe_v2(
+                    lambda *_a, **_kw: self.fail("stock forward must not run"),
+                    m,
+                    x_small,
+                    fb_small,
+                )
+                for m in moes
+            ]
+            self.assertTrue(torch.allclose(outs[0], torch.full_like(x_small, 4.0)))
+            self.assertTrue(torch.allclose(outs[1], torch.full_like(x_small, 2.0)))
+            self.assertTrue(torch.allclose(sum(outs), torch.full_like(x_small, 13.0)))
+
+            # Under direct compile, traced_rank overrides static ep_rank buffer.
+            with patch.object(
+                op_mod,
+                "_TRACED_RANK",
+                return_value=torch.tensor([2], dtype=torch.int64),
+            ):
+                out_r0_as_r2 = fused_hooks.forward_qwen_fused_ep_moe_v2(
+                    lambda *_a, **_kw: self.fail("stock forward must not run"),
+                    moes[0],
+                    x_small,
+                    fb_small,
+                )
+            self.assertTrue(torch.allclose(out_r0_as_r2, torch.full_like(x_small, 1.0)))
+
+            with patch.object(
+                op_mod,
+                "_TRACED_RANK",
+                return_value=torch.tensor([0], dtype=torch.int64),
+            ):
+                out_r2_as_r0 = fused_hooks.forward_qwen_fused_ep_moe_v2(
+                    lambda *_a, **_kw: self.fail("stock forward must not run"),
+                    moes[2],
+                    x_small,
+                    fb_small,
+                )
+            self.assertTrue(torch.allclose(out_r2_as_r0, torch.full_like(x_small, 6.0)))
+
+            with self.assertRaisesRegex(RuntimeError, "defer_finalize"):
+                fused_hooks.forward_qwen_fused_ep_moe_v2(
+                    lambda *_a, **_kw: None,
+                    moes[0],
+                    x_small,
+                    fb_small,
+                    defer_finalize=True,
+                )
+
+            # reduce_results=True runs reduce_moe_output once after masking.
+            moe_red = Qwen2MoeSparseMoeBlock(
+                ep=ep,
+                hidden=hidden,
+                reduce_results=True,
+                shared_tp_size=1,
+                shared_reduce_results=False,
+            )
+            moe_red._forward_router_experts = lambda _inp, defer_finalize=False: (
+                torch.full((8, hidden), 2.0, dtype=torch.bfloat16)
+            )
+            op_mod.prepare_moe_layer_for_fused_ep_v2(
+                moe_red,
+                ep=ep,
+                ep_rank=0,
+                attn_tp_size=ep,
+                min_tokens=16,
+                replicate_shared_expert=True,
+            )
+            with patch(
+                "sglang.srt.layers.moe.utils.reduce_moe_output",
+                side_effect=lambda t: t * 10.0,
+            ) as mock_red:
+                out_red = fused_hooks.forward_qwen_fused_ep_moe_v2(
+                    lambda *_a, **_kw: None, moe_red, x_small, fb_small
+                )
+            mock_red.assert_called_once()
+            self.assertTrue(torch.allclose(out_red, torch.full_like(x_small, 50.0)))
 
     def test_op_names_distinct_across_knobs(self):
         rg = op_mod.replica_groups_for_tp_dp(32, 32)

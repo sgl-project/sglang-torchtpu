@@ -25,11 +25,16 @@ Scope (initial v7x/v8i serving bridge):
   2-D ``float32`` base buffers ``[E_local, N]`` (required by ``w1s_vm`` /
   ``w2s_vm`` DMA tiles) so ``torch_tpu`` never re-materializes view inputs or
   casts ``bf16 -> f32`` per step.
-* Shared expert: remains TP-sharded as constructed; its partial output is
+* Shared expert: remains TP-sharded by default, with its partial output
   all-reduced over ``shared_expert.down_proj.tp_group`` *before* invoking
-  ``fused_ep_moe_v2`` (with no data dependency on the routed output) so XLA's
-  latency-hiding scheduler can overlap it, and the layer's ``StageBoundary`` is
-  marked ``summed_by_compute=True`` to skip the outer post-FFN all-reduce.
+  ``fused_ep_moe_v2`` (no data dependency on routed output). When
+  ``SGLANG_TPU_FUSED_EP_MOE_V2_REPLICATE_SHARED_EXPERT=1``, non-NextN layers
+  construct ``shared_expert`` with ``parallel_group="replicated"`` (TP=1) to
+  skip that all-reduce completely; for hybrid ``MIN_TOKENS > 0`` fallback to
+  ``gmm_v2``, owned ``1/EP`` weight shards (unquantized, ``inter % ep == 0``)
+  or a ``traced_rank`` rank-0 mask keep the outer TP all-reduce exact. The
+  layer's ``StageBoundary`` is marked ``summed_by_compute=True`` on fused calls
+  to skip the outer post-FFN all-reduce.
 """
 
 import contextlib
@@ -66,13 +71,16 @@ _SCORING_FNS = ("softmax", "sigmoid", "sqrtsoftplus")
 READY_ATTR = "_tpu_fused_ep_v2_ready"
 SUMMED_ATTR = "_tpu_fused_ep_v2_summed"
 MIN_TOKENS_ATTR = "_tpu_fused_ep_v2_min_tokens"
+REPLICATED_SHARED_ATTR = "_tpu_fused_ep_v2_replicated_shared"
 _KEY_ATTR = "_tpu_fused_ep_v2_key"
 _RANK_ATTR = "_tpu_fused_ep_v2_ep_rank"
 
-# Buffers registered on `moe.experts`.
+# Buffers registered on `moe.experts` and `moe.shared_expert`.
 W1_SCALE_BUF = "_tpu_fused_ep_v2_w1_scale"
 W2_SCALE_BUF = "_tpu_fused_ep_v2_w2_scale"
 RANK_BUF = "_tpu_fused_ep_v2_rank"
+SHARED_GATE_UP_SHARD_BUF = "_tpu_fused_ep_v2_shared_gate_up_shard"
+SHARED_DOWN_SHARD_BUF = "_tpu_fused_ep_v2_shared_down_shard"
 
 # Process-wide op cache keyed by static closure configuration so all MoE layers
 # sharing one config reuse a single exported custom op instead of lowering once
@@ -129,6 +137,10 @@ def selected_min_tokens() -> int:
             f"SGLANG_TPU_FUSED_EP_MOE_V2_MIN_TOKENS must be >= 0, got {val}"
         )
     return val
+
+
+def replicate_shared_expert_enabled() -> bool:
+    return bool(tpu_envs.SGLANG_TPU_FUSED_EP_MOE_V2_REPLICATE_SHARED_EXPERT.get())
 
 
 def replica_groups_for_tp_dp(ep: int, attn_tp_size: int) -> tuple[tuple[int, ...], ...]:
@@ -532,6 +544,7 @@ def unmet_layer_requirements(
     capacity: int,
     dispatch: str,
     smem_bytes: Optional[int] = None,
+    replicate_shared_expert: Optional[bool] = None,
 ) -> list[str]:
     """Per-layer requirements (empty when every contract holds)."""
     reasons: list[str] = []
@@ -674,6 +687,16 @@ def unmet_layer_requirements(
             _, _, shared_err = _shared_expert_needs_all_reduce(down_proj)
             if shared_err is not None:
                 reasons.append(shared_err)
+            elif (
+                replicate_shared_expert_enabled()
+                if replicate_shared_expert is None
+                else bool(replicate_shared_expert)
+            ) and not _is_down_proj_replicated(down_proj):
+                reasons.append(
+                    "replicated shared_expert "
+                    "(SGLANG_TPU_FUSED_EP_MOE_V2_REPLICATE_SHARED_EXPERT=1 "
+                    "requires parallel_group='replicated' at model construction)"
+                )
 
     if dispatch == "all_gather":
         cap_smem = _smem_capacity_bytes() if smem_bytes is None else int(smem_bytes)
@@ -699,6 +722,7 @@ def prepare_moe_layer_for_fused_ep_v2(
     dispatch: Optional[str] = None,
     agq_min_local_tokens: Optional[int] = None,
     min_tokens: Optional[int] = None,
+    replicate_shared_expert: Optional[bool] = None,
     axis_name: str = DEFAULT_MESH_AXIS,
     smem_bytes: Optional[int] = None,
 ) -> bool:
@@ -730,6 +754,11 @@ def prepare_moe_layer_for_fused_ep_v2(
     min_tok = selected_min_tokens() if min_tokens is None else int(min_tokens)
     if min_tok < 0:
         raise ValueError(f"min_tokens must be >= 0, got {min_tok}")
+    rep_shared = (
+        replicate_shared_expert_enabled()
+        if replicate_shared_expert is None
+        else bool(replicate_shared_expert)
+    )
 
     unmet = unmet_layer_requirements(
         moe,
@@ -738,6 +767,7 @@ def prepare_moe_layer_for_fused_ep_v2(
         capacity=cap,
         dispatch=disp,
         smem_bytes=smem_bytes,
+        replicate_shared_expert=rep_shared,
     )
     if unmet:
         raise ValueError(
@@ -793,9 +823,20 @@ def prepare_moe_layer_for_fused_ep_v2(
     rank_tensor = torch.tensor([[int(ep_rank)]], dtype=torch.int32).to(device)
     experts.register_buffer(RANK_BUF, rank_tensor, persistent=False)
 
+    shared = getattr(moe, "shared_expert", None)
+    shared_replicated = False
+    if shared is not None and ep > 1:
+        needs_ar, _, _ = _shared_expert_needs_all_reduce(shared.down_proj)
+        shared_replicated = not needs_ar
+    if shared_replicated and min_tok > 0:
+        _maybe_materialize_shared_expert_decode_shards(
+            shared, ep=ep, ep_rank=int(ep_rank)
+        )
+
     setattr(moe, _KEY_ATTR, key)
     setattr(moe, _RANK_ATTR, int(ep_rank))
     setattr(moe, MIN_TOKENS_ATTR, min_tok)
+    setattr(moe, REPLICATED_SHARED_ATTR, shared_replicated)
     setattr(moe, READY_ATTR, True)
     if not getattr(moe, "reduce_results", False) and boundary is not None:
         setattr(boundary, MIN_TOKENS_ATTR, min_tok)
@@ -843,10 +884,12 @@ def prepare_model_for_fused_ep_moe_v2(model: torch.nn.Module) -> int:
     disp = selected_dispatch()
     agq = selected_agq_min_local_tokens()
     min_tok = selected_min_tokens()
+    rep_shared = replicate_shared_expert_enabled()
     _TRACED_RANK = _resolve_traced_rank()
     boundaries = _map_mlp_to_ffn_boundary(model)
 
     armed = 0
+    sharded_shared_fallbacks = 0
     sample_key = None
     for moe in layers:
         if prepare_moe_layer_for_fused_ep_v2(
@@ -860,15 +903,20 @@ def prepare_model_for_fused_ep_moe_v2(model: torch.nn.Module) -> int:
             dispatch=disp,
             agq_min_local_tokens=agq,
             min_tokens=min_tok,
+            replicate_shared_expert=rep_shared,
         ):
             armed += 1
             sample_key = getattr(moe, _KEY_ATTR)
+            shared = getattr(moe, "shared_expert", None)
+            if shared is not None and hasattr(shared, SHARED_GATE_UP_SHARD_BUF):
+                sharded_shared_fallbacks += 1
 
     if armed:
         logger.info(
             "SGLANG_TPU_USE_FUSED_EP_MOE_V2: armed %d/%d MoE layers "
             "(op=%s, ep_rank=%d, capacity=%d, sharded_plan=%s, dispatch=%s, "
-            "agq_min_local_tokens=%d, min_tokens=%d).",
+            "agq_min_local_tokens=%d, min_tokens=%d, replicate_shared_expert=%s, "
+            "shared_decode_shards=%d).",
             armed,
             len(layers),
             _op_name(*sample_key),
@@ -878,6 +926,8 @@ def prepare_model_for_fused_ep_moe_v2(model: torch.nn.Module) -> int:
             disp,
             agq,
             min_tok,
+            rep_shared,
+            sharded_shared_fallbacks,
         )
     return armed
 
@@ -913,6 +963,95 @@ def _rank_operand(experts: torch.nn.Module, ep_rank: int, ep: int) -> torch.Tens
         if traced is not None:
             return traced.to(dtype=torch.int32).reshape(1, 1)
     return getattr(experts, RANK_BUF)
+
+
+def _is_down_proj_replicated(down_proj: Any) -> bool:
+    """True when ``down_proj`` stores unsharded weights with no multi-rank TP group."""
+    _, tp_size = get_group_rank_size(getattr(down_proj, "tp_group", None))
+    if int(tp_size) > 1:
+        return False
+    in_size = getattr(down_proj, "input_size", None)
+    in_part = getattr(down_proj, "input_size_per_partition", None)
+    if in_size is not None and in_part is not None and int(in_part) != int(in_size):
+        return False
+    return True
+
+
+def _maybe_materialize_shared_expert_decode_shards(
+    shared_expert: Any, *, ep: int, ep_rank: int
+) -> bool:
+    """Stage owned contiguous ``1/ep`` slices of an unquantized replicated shared expert.
+
+    Used only when ``MIN_TOKENS > 0`` falls back to ``gmm_v2`` so decode reads
+    ``1/ep`` of the shared-expert weights (~0.27 GiB vs ~8.6 GiB on Qwen3.8)
+    and produces partial sums that combine cleanly in the outer TP all-reduce.
+    Returns ``False`` when the layer is quantized, biased, or not evenly
+    divisible by ``ep``; callers then fall back to a ``traced_rank`` rank-0 mask.
+    """
+    if ep <= 1 or not isinstance(shared_expert, torch.nn.Module):
+        return False
+    if getattr(shared_expert, "_enable_silu_fp4_quant_fusion", False):
+        return False
+    gate_up = getattr(shared_expert, "gate_up_proj", None)
+    down = getattr(shared_expert, "down_proj", None)
+    act_fn = getattr(shared_expert, "act_fn", None)
+    if gate_up is None or down is None or act_fn is None:
+        return False
+    if not _is_down_proj_replicated(down):
+        return False
+    if (
+        getattr(gate_up, "bias", None) is not None
+        or getattr(down, "bias", None) is not None
+    ):
+        return False
+
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    if (
+        type(getattr(gate_up, "quant_method", None)) is not UnquantizedLinearMethod
+        or type(getattr(down, "quant_method", None)) is not UnquantizedLinearMethod
+    ):
+        return False
+
+    w_gu = getattr(gate_up, "weight", None)
+    w_dn = getattr(down, "weight", None)
+    float_dtypes = (torch.bfloat16, torch.float16, torch.float32)
+    if (
+        not isinstance(w_gu, torch.Tensor)
+        or not isinstance(w_dn, torch.Tensor)
+        or w_gu.ndim != 2
+        or w_dn.ndim != 2
+        or w_gu.dtype not in float_dtypes
+        or w_dn.dtype not in float_dtypes
+    ):
+        return False
+
+    two_inter, hidden = (int(d) for d in w_gu.shape)
+    if two_inter % 2 != 0:
+        return False
+    inter = two_inter // 2
+    if inter <= 0 or inter % ep != 0 or tuple(w_dn.shape) != (hidden, inter):
+        return False
+    out_sizes = getattr(gate_up, "output_sizes", None)
+    if out_sizes is not None and tuple(int(s) for s in out_sizes) != (inter, inter):
+        return False
+
+    shard = inter // ep
+    start = int(ep_rank) * shard
+    device = w_gu.device
+    gate_cpu = w_gu.detach().narrow(0, start, shard).to(device="cpu", copy=True)
+    up_cpu = w_gu.detach().narrow(0, inter + start, shard).to(device="cpu", copy=True)
+    gu_shard = torch.cat((gate_cpu, up_cpu), dim=0).contiguous().to(device)
+    dn_shard = (
+        w_dn.detach()
+        .narrow(1, start, shard)
+        .to(device="cpu", copy=True)
+        .contiguous()
+        .to(device)
+    )
+    shared_expert.register_buffer(SHARED_GATE_UP_SHARD_BUF, gu_shard, persistent=False)
+    shared_expert.register_buffer(SHARED_DOWN_SHARD_BUF, dn_shard, persistent=False)
+    return True
 
 
 def _shared_expert_needs_all_reduce(
@@ -1003,3 +1142,82 @@ def forward_fused_ep_moe_v2(
     if shared_out is not None:
         out = out + shared_out
     return out.view(orig_shape)
+
+
+def _forward_sharded_shared_expert_partial(
+    moe: torch.nn.Module, x: torch.Tensor
+) -> torch.Tensor:
+    shared = moe.shared_expert
+    gate_up = torch.nn.functional.linear(x, getattr(shared, SHARED_GATE_UP_SHARD_BUF))
+    shared_out = torch.nn.functional.linear(
+        shared.act_fn(gate_up), getattr(shared, SHARED_DOWN_SHARD_BUF)
+    )
+    shared_gate = getattr(moe, "shared_expert_gate", None)
+    if shared_gate is not None:
+        gate_logits = shared_gate(x)
+        if isinstance(gate_logits, tuple):
+            gate_logits = gate_logits[0]
+        shared_out = torch.sigmoid(gate_logits) * shared_out
+    return shared_out
+
+
+def forward_replicated_shared_fallback(
+    moe: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    forward_batch: Any = None,
+    defer_finalize: bool = False,
+) -> torch.Tensor:
+    """``gmm_v2`` fallback when ``rows < min_tokens`` and ``shared_expert`` is full.
+
+    The outer ``StageBoundary`` (or ``reduce_moe_output`` when
+    ``moe.reduce_results=True``) sums all ``EP == TP`` ranks, so adding a full
+    replicated ``shared_expert`` output on every rank would multiply it by
+    ``TP``. Uses pre-sliced ``1/EP`` weight buffers when staged (zero extra
+    decode HBM traffic) and otherwise gates the addition to rank 0 via
+    ``_rank_operand`` (identical graph across ranks under direct compilation).
+    """
+    del forward_batch
+    if defer_finalize:
+        raise RuntimeError(
+            "SGLANG_TPU_FUSED_EP_MOE_V2_REPLICATE_SHARED_EXPERT fallback does not "
+            "support defer_finalize=True"
+        )
+    orig_shape = hidden_states.shape
+    hidden_dim = orig_shape[-1]
+    x = hidden_states.view(-1, hidden_dim)
+    if x.shape[0] == 0:
+        return hidden_states.new_zeros(orig_shape)
+
+    shared = getattr(moe, "shared_expert", None)
+    use_decode_shards = (
+        shared is not None
+        and hasattr(shared, SHARED_GATE_UP_SHARD_BUF)
+        and hasattr(shared, SHARED_DOWN_SHARD_BUF)
+    )
+    if shared is None:
+        shared_out = None
+    elif use_decode_shards:
+        shared_out = _forward_sharded_shared_expert_partial(moe, x)
+    else:
+        shared_out = moe._forward_shared_experts(x, apply_gate=True)
+
+    final_hidden_states = moe._forward_router_experts(x, defer_finalize=False)
+    if shared_out is not None:
+        if use_decode_shards:
+            final_hidden_states = final_hidden_states + shared_out
+        else:
+            key = getattr(moe, _KEY_ATTR)
+            rank_op = _rank_operand(
+                moe.experts, int(getattr(moe, _RANK_ATTR)), int(key[0])
+            )
+            final_hidden_states = torch.where(
+                rank_op == 0,
+                final_hidden_states + shared_out,
+                final_hidden_states,
+            )
+
+    if getattr(moe, "reduce_results", False):
+        from sglang.srt.layers.moe.utils import reduce_moe_output
+
+        final_hidden_states = reduce_moe_output(final_hidden_states)
+    return final_hidden_states.view(orig_shape)
