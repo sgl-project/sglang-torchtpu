@@ -517,6 +517,44 @@ def test_a_later_completed_forward_clears_an_earlier_failed_probe(world):
     assert not stage.pending_writes
 
 
+def test_early_close_waits_for_a_fenced_early_part(world):
+    """A closing share closed early is announced only after the room's fenced
+    parts: the decode plans the closing transfer with every part it counts."""
+    for s in world.stages:
+        s.early_close = True
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    fences = [Fence() for _ in world.stages]
+    for s, fence in zip(world.stages, fences):
+        s.record_writes(fence, pages(range(10, 18)))
+        start = prefill_pages(s, list(range(10, 18)))
+        s.offer_part(ROOM, start, list(range(10, 18)))
+        s.close_early(ROOM, list(range(10, 21)), [30])
+    world.pump()
+    assert world.decode.maybe_start_pull(ROOM) is False
+    assert not world.decode.manager._failed
+    for s, fence in zip(world.stages, fences):
+        fence.ready = True
+        s.advance_parts()
+    world.pump()
+    assert world.decode.maybe_start_pull(ROOM) is True
+    assert not world.decode.manager._failed
+
+
+def test_capped_closing_parts_take_no_writer_fence(world):
+    """Parts cut from a long closing transfer come after the result point, when
+    the room's forwards have completed; a later forward that may write any page
+    does not hold them."""
+    s = world.stages[0]
+    s.max_transfer_pages = 4
+    s.record_writes(Fence(), None)
+    with s.lock:
+        s._cap_closing(ROOM, list(range(10, 21)))
+    parts = s.early[ROOM]["parts"]
+    assert [part["start"] for part in parts] == [0, 4]
+    assert all(part["fence"] is None for part in parts)
+
+
 def test_early_parts_alone_start_the_fence_worker(world, monkeypatch):
     monkeypatch.setenv("SGLANG_RAIDEN_PIPELINE_EARLY_PARTS", "1")
     monkeypatch.delenv("SGLANG_RAIDEN_PIPELINE_STAGE_PARTS", raising=False)

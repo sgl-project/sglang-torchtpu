@@ -969,10 +969,18 @@ class RaidenPoolTransfer:
                 state["pending"] = (p_start, p_blocks)
                 return
             state["pending"] = None
-            self._reply_part(room, self._add_part(state, p_start, p_blocks))
+            # Only a forward still writing one of these pages holds the part; a
+            # prefix cached by a finished request goes out at once.
+            part = self._add_part(
+                state, p_start, p_blocks, fence=self._writer_fence(p_blocks)
+            )
+            self._reply_part(room, part)
 
-    def _add_part(self, state: dict, start: int, pages: list[int]) -> dict:
-        """Append the part of ``pages``, the room's pages from ``start`` on."""
+    def _add_part(
+        self, state: dict, start: int, pages: list[int], *, fence=None
+    ) -> dict:
+        """Append the part of ``pages``, the room's pages from ``start`` on,
+        announced once ``fence`` (a forward writing them) completes."""
         part = dict(
             index=len(state["parts"]),
             start=start,
@@ -981,9 +989,7 @@ class RaidenPoolTransfer:
             replied=set(),
             done=False,
             expires=time.monotonic() + self.manager._timeout_s,
-            # Only a forward still writing one of these pages holds the part;
-            # a prefix cached by a finished request goes out at once.
-            fence=self._writer_fence(pages),
+            fence=fence,
         )
         state["parts"].append(part)
         state["offered"] = start + len(pages)
@@ -1252,14 +1258,21 @@ class RaidenPoolTransfer:
         self._announce(room, part, payload, b"", "replied")
 
     def advance_parts(self) -> None:
-        """Announce every early part whose fence has completed since it was offered."""
+        """Announce every early part whose fence has completed since it was
+        offered, and a closing share closed early that waited for them."""
         if not self.early_parts:
             return
         with self.lock:
             for room, state in list(self.early.items()):
-                for part in state["parts"]:
-                    if part.get("fence") is not None:
-                        self._reply_part(room, part)
+                held = [p for p in state["parts"] if p.get("fence") is not None]
+                if not held:
+                    continue
+                for part in held:
+                    self._reply_part(room, part)
+                if room in self.sent and all(
+                    part.get("fence") is None for part in state["parts"]
+                ):
+                    self._reply(room)
 
     def _flush_parts(self, room) -> None:
         """Announce a room's early parts before its closing transfer. At the result
@@ -1502,8 +1515,8 @@ class RaidenPoolTransfer:
                 self.sent[room] = self._closing_entry(
                     room, [int(b) for b in full], [int(b) for b in side], aux
                 )
-            # Parts whose forward is done go out ahead of the closing share; the
-            # decode waits for the rest (it expects the closing share's count).
+            # Parts whose forward is done go out now; the closing share waits
+            # for the rest (_reply), since the decode needs every part it counts.
             self.advance_parts()
             self._reply(room)
 
@@ -1618,6 +1631,13 @@ class RaidenPoolTransfer:
     def _reply(self, room):
         item = self.sent.get(room)
         if item is None or not self.replies.get(room) or room in self.failed:
+            return
+        if any(
+            part.get("fence") is not None
+            for part in self.early.get(room, {}).get("parts", [])
+        ):
+            # The decode plans the closing transfer only with every part it
+            # counts announced; advance_parts or _flush_parts replies again.
             return
         if not item["registered"]:
             if not self._register_blocks(
