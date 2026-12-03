@@ -41,6 +41,7 @@ from typing import Any, Callable, Optional
 
 import torch
 
+from sglang.srt.distributed.utils import get_group_rank_size
 from sglang_tpu.envs import envs as tpu_envs
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,7 @@ _SCORING_FNS = ("softmax", "sigmoid", "sqrtsoftplus")
 # Attributes attached once at weight post-processing time (outside Dynamo).
 READY_ATTR = "_tpu_fused_ep_v2_ready"
 SUMMED_ATTR = "_tpu_fused_ep_v2_summed"
+MIN_TOKENS_ATTR = "_tpu_fused_ep_v2_min_tokens"
 _KEY_ATTR = "_tpu_fused_ep_v2_key"
 _RANK_ATTR = "_tpu_fused_ep_v2_ep_rank"
 
@@ -120,6 +122,15 @@ def selected_agq_min_local_tokens() -> int:
     return val
 
 
+def selected_min_tokens() -> int:
+    val = int(tpu_envs.SGLANG_TPU_FUSED_EP_MOE_V2_MIN_TOKENS.get())
+    if val < 0:
+        raise ValueError(
+            f"SGLANG_TPU_FUSED_EP_MOE_V2_MIN_TOKENS must be >= 0, got {val}"
+        )
+    return val
+
+
 def replica_groups_for_tp_dp(ep: int, attn_tp_size: int) -> tuple[tuple[int, ...], ...]:
     """Contiguous rank-ordered token replica groups partitioning ``range(ep)``."""
     if ep < 1 or attn_tp_size < 1 or ep % attn_tp_size != 0:
@@ -165,11 +176,17 @@ def _materialize_fp32_scale(
     buf_name: str,
     num_local_experts: int,
     channels: int,
+    *,
+    keep_param_storage: bool = False,
 ) -> torch.Tensor:
     """Stage a per-channel scale as an owned 2-D ``float32`` base buffer.
 
-    The original 4-D parameter is rebound to a view of the new buffer so no
+    When ``keep_param_storage=False`` (all buckets take ``fused_ep_moe_v2``),
+    the original 4-D parameter is rebound to a view of the new buffer so no
     duplicate device allocation is retained and ``param.shape`` remains intact.
+    When ``keep_param_storage=True`` (hybrid ``MIN_TOKENS > 0`` fallback to
+    ``gmm_v2``), the 4-D parameter keeps its own unaliased device buffer so
+    ``torch_tpu`` does not run a view relayout on small-batch ``gmm_v2`` calls.
     """
     param = getattr(experts, param_name)
     old = param.data
@@ -185,17 +202,18 @@ def _materialize_fp32_scale(
     # buffer that torch_tpu will not re-materialize before every compiled call.
     host_f32 = squeezed.detach().to(device="cpu", dtype=torch.float32, copy=True)
     host_f32 = host_f32.contiguous()
-    if old.device.type != "cpu":
+    if not keep_param_storage and old.device.type != "cpu":
         param.data = torch.empty(0, dtype=torch.float32, device=device)
         _release_storage(old)
     del old, squeezed
     table = host_f32.to(device)
     experts.register_buffer(buf_name, table, persistent=False)
-    setattr(
-        experts,
-        param_name,
-        torch.nn.Parameter(table.unsqueeze(1).unsqueeze(2), requires_grad=False),
-    )
+    if not keep_param_storage:
+        setattr(
+            experts,
+            param_name,
+            torch.nn.Parameter(table.unsqueeze(1).unsqueeze(2), requires_grad=False),
+        )
     return table
 
 
@@ -652,13 +670,10 @@ def unmet_layer_requirements(
         down_proj = getattr(shared, "down_proj", None)
         if down_proj is None:
             reasons.append("shared_expert.down_proj present")
-        elif (
-            not getattr(down_proj, "reduce_results", True)
-            and int(getattr(down_proj, "tp_size", 1)) > 1
-        ):
-            tp_group = getattr(down_proj, "tp_group", None)
-            if tp_group is None or not hasattr(tp_group, "all_reduce"):
-                reasons.append("shared_expert.down_proj.tp_group.all_reduce available")
+        else:
+            _, _, shared_err = _shared_expert_needs_all_reduce(down_proj)
+            if shared_err is not None:
+                reasons.append(shared_err)
 
     if dispatch == "all_gather":
         cap_smem = _smem_capacity_bytes() if smem_bytes is None else int(smem_bytes)
@@ -683,6 +698,7 @@ def prepare_moe_layer_for_fused_ep_v2(
     sharded_plan: Optional[bool] = None,
     dispatch: Optional[str] = None,
     agq_min_local_tokens: Optional[int] = None,
+    min_tokens: Optional[int] = None,
     axis_name: str = DEFAULT_MESH_AXIS,
     smem_bytes: Optional[int] = None,
 ) -> bool:
@@ -711,6 +727,9 @@ def prepare_moe_layer_for_fused_ep_v2(
         if agq_min_local_tokens is None
         else int(agq_min_local_tokens)
     )
+    min_tok = selected_min_tokens() if min_tokens is None else int(min_tokens)
+    if min_tok < 0:
+        raise ValueError(f"min_tokens must be >= 0, got {min_tok}")
 
     unmet = unmet_layer_requirements(
         moe,
@@ -753,18 +772,33 @@ def prepare_moe_layer_for_fused_ep_v2(
     _get_op(*key)
 
     e_local, hidden, two_inter = (int(d) for d in experts.w13_weight.shape)
+    keep_4d = min_tok > 0
     _materialize_fp32_scale(
-        experts, "w13_weight_scale", W1_SCALE_BUF, e_local, two_inter
+        experts,
+        "w13_weight_scale",
+        W1_SCALE_BUF,
+        e_local,
+        two_inter,
+        keep_param_storage=keep_4d,
     )
-    _materialize_fp32_scale(experts, "w2_weight_scale", W2_SCALE_BUF, e_local, hidden)
+    _materialize_fp32_scale(
+        experts,
+        "w2_weight_scale",
+        W2_SCALE_BUF,
+        e_local,
+        hidden,
+        keep_param_storage=keep_4d,
+    )
     device = experts.w13_weight.device
     rank_tensor = torch.tensor([[int(ep_rank)]], dtype=torch.int32).to(device)
     experts.register_buffer(RANK_BUF, rank_tensor, persistent=False)
 
     setattr(moe, _KEY_ATTR, key)
     setattr(moe, _RANK_ATTR, int(ep_rank))
+    setattr(moe, MIN_TOKENS_ATTR, min_tok)
     setattr(moe, READY_ATTR, True)
     if not getattr(moe, "reduce_results", False) and boundary is not None:
+        setattr(boundary, MIN_TOKENS_ATTR, min_tok)
         setattr(boundary, SUMMED_ATTR, True)
     return True
 
@@ -808,6 +842,7 @@ def prepare_model_for_fused_ep_moe_v2(model: torch.nn.Module) -> int:
     sp = selected_sharded_plan()
     disp = selected_dispatch()
     agq = selected_agq_min_local_tokens()
+    min_tok = selected_min_tokens()
     _TRACED_RANK = _resolve_traced_rank()
     boundaries = _map_mlp_to_ffn_boundary(model)
 
@@ -824,6 +859,7 @@ def prepare_model_for_fused_ep_moe_v2(model: torch.nn.Module) -> int:
             sharded_plan=sp,
             dispatch=disp,
             agq_min_local_tokens=agq,
+            min_tokens=min_tok,
         ):
             armed += 1
             sample_key = getattr(moe, _KEY_ATTR)
@@ -832,7 +868,7 @@ def prepare_model_for_fused_ep_moe_v2(model: torch.nn.Module) -> int:
         logger.info(
             "SGLANG_TPU_USE_FUSED_EP_MOE_V2: armed %d/%d MoE layers "
             "(op=%s, ep_rank=%d, capacity=%d, sharded_plan=%s, dispatch=%s, "
-            "agq_min_local_tokens=%d).",
+            "agq_min_local_tokens=%d, min_tokens=%d).",
             armed,
             len(layers),
             _op_name(*sample_key),
@@ -841,6 +877,7 @@ def prepare_model_for_fused_ep_moe_v2(model: torch.nn.Module) -> int:
             sp,
             disp,
             agq,
+            min_tok,
         )
     return armed
 
@@ -878,6 +915,35 @@ def _rank_operand(experts: torch.nn.Module, ep_rank: int, ep: int) -> torch.Tens
     return getattr(experts, RANK_BUF)
 
 
+def _shared_expert_needs_all_reduce(
+    down_proj: Any,
+) -> tuple[bool, Any, Optional[str]]:
+    """Return ``(needs_all_reduce, tp_group, error_reason)`` for ``down_proj``.
+
+    ``RowParallelLinear`` does not expose a ``tp_size`` attribute; it retains
+    ``tp_group`` (``None`` when replicated) and reads the group width through
+    ``get_group_rank_size(down_proj.tp_group)``.
+    """
+    if getattr(down_proj, "reduce_results", True):
+        return False, None, None
+    tp_group = getattr(down_proj, "tp_group", None)
+    _, tp_size = get_group_rank_size(tp_group)
+    if int(tp_size) <= 1:
+        in_size = getattr(down_proj, "input_size", None)
+        in_part = getattr(down_proj, "input_size_per_partition", None)
+        if in_size is not None and in_part is not None and int(in_part) < int(in_size):
+            return (
+                False,
+                None,
+                "shared_expert.down_proj.tp_group with world_size > 1 for "
+                f"partitioned input ({in_part} < {in_size})",
+            )
+        return False, None, None
+    if not hasattr(tp_group, "all_reduce"):
+        return False, None, "shared_expert.down_proj.tp_group.all_reduce available"
+    return True, tp_group, None
+
+
 def _forward_reduced_shared_expert(
     moe: torch.nn.Module, hidden_states: torch.Tensor
 ) -> Optional[torch.Tensor]:
@@ -888,11 +954,11 @@ def _forward_reduced_shared_expert(
     if shared_out is None:
         return None
     down_proj = shared_expert.down_proj
-    if (
-        not getattr(down_proj, "reduce_results", True)
-        and int(getattr(down_proj, "tp_size", 1)) > 1
-    ):
-        shared_out = down_proj.tp_group.all_reduce(shared_out)
+    needs_ar, tp_group, err = _shared_expert_needs_all_reduce(down_proj)
+    if err is not None:
+        raise RuntimeError(f"SGLANG_TPU_USE_FUSED_EP_MOE_V2: {err}")
+    if needs_ar:
+        shared_out = tp_group.all_reduce(shared_out)
     return shared_out
 
 

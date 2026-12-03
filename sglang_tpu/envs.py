@@ -535,6 +535,9 @@ class TpuEnvs:
     # Minimum local tokens per EP shard to hoist the FP8 activation all-gather
     # ahead of slab scatters in `fused_ep_moe_v2` all-gather dispatch.
     SGLANG_TPU_FUSED_EP_MOE_V2_AGQ_MIN_LOCAL_TOKENS = EnvInt(1024)
+    # Minimum per-rank token count to route a compiled bucket through
+    # `fused_ep_moe_v2` instead of falling back to `gmm_v2` (0 = all buckets).
+    SGLANG_TPU_FUSED_EP_MOE_V2_MIN_TOKENS = EnvInt(0)
     # Turn off EP-local expert reads (models that opt in read only their EP
     # rank's routed experts with --weight-loader-disable-mmap or Run:AI).
     SGLANG_TPU_DISABLE_EP_LOCAL_EXPERT_READS = EnvBool(False)

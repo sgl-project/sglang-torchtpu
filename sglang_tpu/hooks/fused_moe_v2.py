@@ -49,6 +49,25 @@ from sglang_tpu.envs import envs as tpu_envs
 # `sglang_tpu.hooks` stays lightweight and does not eagerly import `torch`.
 _READY_ATTR = "_tpu_fused_ep_v2_ready"
 _SUMMED_ATTR = "_tpu_fused_ep_v2_summed"
+_MIN_TOKENS_ATTR = "_tpu_fused_ep_v2_min_tokens"
+
+
+def _tensor_row_count(tensor: Any) -> int | None:
+    shape = getattr(tensor, "shape", None)
+    if shape is None or len(shape) == 0:
+        return None
+    rows = 1
+    for dim in shape[:-1]:
+        rows *= int(dim)
+    return rows
+
+
+def _batch_row_count(forward_batch: Any) -> int | None:
+    input_ids = getattr(forward_batch, "input_ids", None)
+    shape = getattr(input_ids, "shape", None)
+    if shape is not None and len(shape) >= 1:
+        return int(shape[0])
+    return None
 
 
 def prepare_tpu_fused_ep_moe_v2(result: Any, model: Any, target_device: Any) -> Any:
@@ -75,14 +94,34 @@ def forward_qwen_fused_ep_moe_v2(
 ) -> Any:
     """AROUND ``Qwen2MoeSparseMoeBlock.forward``."""
     if getattr(moe, _READY_ATTR, False):
-        from sglang_tpu.moe.pallas.fused_moe_v2_op import forward_fused_ep_moe_v2
+        min_tokens = int(getattr(moe, _MIN_TOKENS_ATTR, 0))
+        use_fused = True
+        if min_tokens > 0:
+            rows = _tensor_row_count(hidden_states)
+            if rows is None:
+                raise RuntimeError(
+                    "SGLANG_TPU_FUSED_EP_MOE_V2_MIN_TOKENS requires tensor hidden_states"
+                )
+            batch_rows = (
+                _batch_row_count(forward_batch) if forward_batch is not None else None
+            )
+            if batch_rows is not None and batch_rows != rows:
+                raise RuntimeError(
+                    "SGLANG_TPU_FUSED_EP_MOE_V2_MIN_TOKENS requires hidden_states rows "
+                    f"({rows}) == forward_batch.input_ids rows ({batch_rows}) so "
+                    "StageBoundary.exit and Qwen2MoeSparseMoeBlock.forward agree on "
+                    "summed_by_compute"
+                )
+            use_fused = rows >= min_tokens
+        if use_fused:
+            from sglang_tpu.moe.pallas.fused_moe_v2_op import forward_fused_ep_moe_v2
 
-        return forward_fused_ep_moe_v2(
-            moe,
-            hidden_states,
-            forward_batch=forward_batch,
-            defer_finalize=defer_finalize,
-        )
+            return forward_fused_ep_moe_v2(
+                moe,
+                hidden_states,
+                forward_batch=forward_batch,
+                defer_finalize=defer_finalize,
+            )
     return original(
         moe,
         hidden_states,
@@ -96,7 +135,24 @@ def mark_fused_ep_moe_v2_summed(
 ) -> Any:
     """AROUND ``StageBoundary.exit`` / ``StageBoundary.complete_now``."""
     if getattr(boundary, _SUMMED_ATTR, False):
-        kwargs["summed_by_compute"] = True
+        min_tokens = int(getattr(boundary, _MIN_TOKENS_ATTR, 0))
+        if min_tokens <= 0:
+            kwargs["summed_by_compute"] = True
+        else:
+            if "hidden_states" in kwargs:
+                rows = _tensor_row_count(kwargs["hidden_states"])
+            elif args and hasattr(args[0], "shape"):
+                rows = _tensor_row_count(args[0])
+            else:
+                fb = kwargs.get("forward_batch", args[0] if args else None)
+                rows = _batch_row_count(fb)
+            if rows is None:
+                raise RuntimeError(
+                    "SGLANG_TPU_FUSED_EP_MOE_V2_MIN_TOKENS could not determine token "
+                    "count at StageBoundary exit"
+                )
+            if rows >= min_tokens:
+                kwargs["summed_by_compute"] = True
     return original(boundary, *args, **kwargs)
 
 
