@@ -525,15 +525,7 @@ def _invoke_v3_kernel(
         is_tp16_sq_target = bool(allow_tp16_sq and is_tp16_sq_shape)
         eff_lc_toks = set(lc_prefill_toks)
         if use_w9_preset and is_lc_full:
-            if (
-                is_tp16_sq_target
-                and "nobq8192" not in raw_all_toks
-                and "nobq8192" not in eff_lc_toks
-                and not (eff_lc_toks & {"bq1024", "bq2048"})
-            ):
-                eff_lc_toks.discard("bq4096")
-                eff_lc_toks.add("bq8192")
-            elif not (eff_lc_toks & {"bq1024", "bq2048", "bq4096", "bq8192"}):
+            if not (eff_lc_toks & {"bq1024", "bq2048", "bq4096", "bq8192"}):
                 eff_lc_toks.add("bq4096")
             tp8_bq8k = (
                 not is_tp16_sq_target
@@ -626,7 +618,7 @@ def _invoke_v3_kernel(
                 and num_q_tokens >= 512
             ):
                 bkv_sz = 32768
-                if not is_tp16_sq_target and bq_sz > 4096:
+                if bq_sz > 4096:
                     bq_sz = 4096
             elif (
                 is_lc_full
