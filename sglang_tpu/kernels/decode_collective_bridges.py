@@ -187,7 +187,6 @@ def _dot_fp8_scaled_to_ref(
     most ``(64, 256) float32`` = 16 VREGs -> guaranteed ``0 / 0`` hardware LLO spills!
     """
     import jax.numpy as jnp
-    from jax import lax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
@@ -222,21 +221,19 @@ def _dot_fp8_scaled_to_ref(
         def _dot_tile(cn, tn: int):
             if x_is_packed_3d:
                 n_t = x_ref.shape[1]
-
-                def _k_step(t0, cur_acc):
+                kt = 2 if (n_t % 2 == 0) else 1
+                k_step = kt * 512
+                acc = jnp.zeros((bm, tn), dtype=jnp.float32)
+                for t0 in range(0, n_t, kt):
                     k0 = t0 * 512
                     x_k = pltpu.bitcast(
-                        x_ref[rs, pl.ds(t0, 1), :], jnp.float8_e4m3fn
-                    ).reshape(bm, 512)
-                    return cur_acc + jnp.dot(
+                        x_ref[rs, pl.ds(t0, kt), :], jnp.float8_e4m3fn
+                    ).reshape(bm, k_step)
+                    acc = acc + jnp.dot(
                         x_k,
-                        w_buf[pl.ds(k0, 512), pl.ds(cn, tn)],
+                        w_buf[pl.ds(k0, k_step), pl.ds(cn, tn)],
                         preferred_element_type=jnp.float32,
                     )
-
-                acc = lax.fori_loop(
-                    0, n_t, _k_step, jnp.zeros((bm, tn), dtype=jnp.float32)
-                )
             else:
                 acc = jnp.dot(
                     x_ref[rs, :],
