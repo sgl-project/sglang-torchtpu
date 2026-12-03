@@ -6339,8 +6339,10 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
         def _ref_pair_rs_and_bag(
             acc_np: np.ndarray, ep: int, return_sharded: bool, rs_wire_bf16: bool
         ) -> np.ndarray:
-            rpr = acc_np.shape[1] // ep
+            b_sz = acc_np.shape[1]
+            rpr = b_sz // ep
             num_chips = ep // 2
+            use_stagger = (b_sz >= 128) or (ep == 16 and b_sz >= 64)
 
             def _wire(arr: jax.Array) -> jax.Array:
                 return arr.astype(jnp.bfloat16) if rs_wire_bf16 else arr
@@ -6353,7 +6355,12 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
                 partner_rs = me ^ 1
                 sl = slice(me * rpr, (me + 1) * rpr)
                 acc_me = acc_j[me, sl]
-                for c in range(num_chips):
+                chip_order = (
+                    [chip_rs] + [(chip_rs + s) % num_chips for s in range(1, num_chips)]
+                    if use_stagger
+                    else range(num_chips)
+                )
+                for c in chip_order:
                     if c == chip_rs:
                         part_c = _wire(acc_j[partner_rs, sl]).astype(jnp.float32)
                     else:
@@ -8517,6 +8524,181 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
         with mock.patch.dict(os.environ, {**base_fp8, "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "perrow"}, clear=True):
             _compile_k2(16, v1_mod.default_sparse_decode_config(256, 16, 512), rm16, True, "tpu7x:2x2x2")
             _compile_k2(8, v1_mod.default_sparse_decode_config(256, 8, 512), rm8, False, "tpu7x:2x2x1")
+
+    def test_w52_pad_mask_and_aot(self):
+        """Verify dec-moe-w52: hoisted valid_tokens pad_mask (Interpret 0-ULP + TPU7x AOT)."""
+        import ast
+        from sglang_tpu.moe.pallas.fused_rs_muse import (
+            fused_decode_routing as rt_mod,
+            fused_decode_sparse as v1_mod,
+        )
+        from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as b2_k2
+
+        for mod in (rt_mod, v1_mod):
+            src = open(mod.__file__).read()
+            tree = ast.parse(src)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                    self.assertFalse(any(a.name == "annotations" for a in node.names))
+
+        try:
+            import jax
+            import jax.numpy as jnp
+            from jax.experimental import pallas as pl
+            from jax.experimental.pallas import tpu as pltpu
+            from jax.experimental.topologies import get_topology_desc
+            from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        except Exception as exc:
+            self.skipTest(f"JAX/Pallas TPU unavailable: {exc}")
+
+        rng = np.random.default_rng(20265201)
+
+        def _run_route(b_sz: int, nv: int | None, free_max: int, r_fast: bool):
+            lg = jnp.asarray(rng.normal(0.0, 1.0, (b_sz, 256)).astype(np.float32))
+            bi = jnp.asarray(rng.normal(0.0, 0.25, (1, 256)).astype(np.float32))
+            if nv is not None and nv < b_sz:
+                lg = lg.at[nv:].set(0.0)
+            nv_arr = None if nv is None else jnp.asarray([nv], jnp.int32)
+            shapes = rt_mod.routing_scratch_shapes(b_sz, 16, topk=8, num_experts=256) + (
+                pltpu.SemaphoreType.DMA,
+            )
+
+            def _kern(*args):
+                if nv_arr is not None:
+                    nv_r, lg_r, bi_r, out_cnt, out_pk, *sc = args
+                    vt = nv_r[0]
+                else:
+                    lg_r, bi_r, out_cnt, out_pk, *sc = args
+                    vt = None
+                rs = rt_mod.RoutingScratch(*sc[: len(rt_mod.RoutingScratch._fields)])
+                sem = sc[-1]
+                rt_mod.route_topk_and_counts_in_kernel(
+                    lg_r,
+                    bi_r,
+                    rs,
+                    sem,
+                    my_owner=jnp.int32(0),
+                    e_per_owner=16,
+                    route_fast=r_fast,
+                    route_chunk_rows=min(b_sz, 32),
+                    min_p_topk=0.84 if free_max > 0 else 0.0,
+                    free_max_rows=free_max,
+                    free_max_w=0.20,
+                    free_min_slot=1,
+                    valid_tokens=vt,
+                )
+                out_cnt[...] = rs.counts_vmem[0:1, :]
+                out_pk[...] = rs.route_pack_vmem[...]
+
+            def _call(l_in, b_in, n_in):
+                return pl.pallas_call(
+                    _kern,
+                    out_shape=(
+                        jax.ShapeDtypeStruct((1, 256), jnp.int32),
+                        jax.ShapeDtypeStruct((b_sz, 128), jnp.int32),
+                    ),
+                    grid_spec=pltpu.PrefetchScalarGridSpec(
+                        num_scalar_prefetch=1 if nv_arr is not None else 0,
+                        grid=(1,),
+                        scratch_shapes=shapes,
+                    ),
+                    interpret=pltpu.InterpretParams(
+                        detect_races=True, uninitialized_memory="nan"
+                    ),
+                )(*(([n_in] if nv_arr is not None else []) + [l_in, b_in]))
+
+            c_o, pk_o = _call(lg, bi, nv_arr)
+            return np.asarray(c_o[0]), np.asarray(pk_o)
+
+        # Deterministic rng reset per pair so unmasked & masked see identical inputs.
+        for b_sz, nv, r_fast in ((64, 40, True), (128, 80, True), (256, 149, True), (256, 149, False)):
+            rng = np.random.default_rng(20265200 + b_sz)
+            c_un, pk_un = _run_route(b_sz, None, 0, r_fast)
+            rng = np.random.default_rng(20265200 + b_sz)
+            c_mk, pk_mk = _run_route(b_sz, nv, 0, r_fast)
+            self.assertEqual(int(c_un.sum()), b_sz * 8)
+            self.assertEqual(int(c_mk.sum()), nv * 8)
+            np.testing.assert_array_equal(pk_mk[:nv], pk_un[:nv])
+            np.testing.assert_array_equal(pk_mk[nv:, :24], 0)
+            # Also verify FREE=ON masks pad rows cleanly without race/NaN.
+            rng = np.random.default_rng(20265200 + b_sz)
+            c_fr, pk_fr = _run_route(b_sz, nv, 10, r_fast)
+            self.assertLessEqual(int(c_fr.sum()), nv * 8)
+            np.testing.assert_array_equal(pk_fr[nv:, :24], 0)
+
+        # TPU7x AOT compile verification (TP=8 B=128 + TP=16 B=256) with valid_tokens wired.
+        for topo, ws, b_val, rmode, bd4 in (
+            ("tpu7x:2x2x1", 8, 128, "w8,g4k,foldcol,batch2", False),
+            ("tpu7x:2x2x2", 16, 256, "tp16,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4", True),
+        ):
+            devs = get_topology_desc(topo, platform="tpu").devices
+            if len(devs) < ws:
+                continue
+            mesh = Mesh(
+                np.array(sorted(devs, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))[:ws]),
+                ("model",),
+            )
+            cfg = v1_mod.default_sparse_decode_config(b_val, ws, 512)
+            _s = jax.ShapeDtypeStruct
+            e_loc = 256 // ws
+            sc = v1_mod.build_muse_sparse_scratch_shapes(
+                ep=ws, batch_size=b_val, scale_block=512,
+                s1_dtype=jnp.bfloat16, s2_dtype=jnp.bfloat16,
+                num_replicas=0, return_sharded=False, config=cfg,
+            )
+            with jax.set_mesh(mesh):
+                in_sh = (
+                    _s((b_val, 256), jnp.float32, sharding=NamedSharding(mesh, P())),
+                    _s((1, 256), jnp.float32, sharding=NamedSharding(mesh, P())),
+                    _s((1, 4096), jnp.bfloat16, sharding=NamedSharding(mesh, P())),
+                    _s((e_loc, 4096 // 8, 8192), jnp.uint32, sharding=NamedSharding(mesh, P())),
+                    _s((e_loc, 8, 8192), jnp.bfloat16, sharding=NamedSharding(mesh, P())),
+                    _s((e_loc, 4096 // 8, 4096), jnp.uint32, sharding=NamedSharding(mesh, P())),
+                    _s((e_loc, 8, 4096), jnp.bfloat16, sharding=NamedSharding(mesh, P())),
+                    _s((1,), jnp.int32, sharding=NamedSharding(mesh, P())),
+                )
+
+                def _aot_k(nv_r, l_r, b_r, n_r, w1_r, s1_r, w2_r, s2_r, out_r, *rest):
+                    r_sc = rt_mod.RoutingScratch(*rest[: len(rt_mod.RoutingScratch._fields)])
+                    idx = len(rt_mod.RoutingScratch._fields)
+                    w1_b, s1_b, w2_b, s2_b, w1_s, w2_s, m_s = rest[idx : idx + 7]
+                    g_b = rest[idx + 12]
+                    ac3 = rest[idx + 13]
+                    v1_mod.plan_and_prime_muse_sparse_from_vmem(
+                        jnp.int32(0), l_r, b_r, n_r, w1_r, s1_r, w2_r, s2_r,
+                        d_scratch=None, r_scratch=r_sc,
+                        w1_buf=w1_b, s1_buf=s1_b, w2_buf=w2_b, s2_buf=s2_b,
+                        w1_sem=w1_s, w2_sem=w2_s, misc_sem=m_s,
+                        gain_f32_buf=g_b, accum_3d=ac3, io_3d_buf=rest[idx + 8],
+                        ep=ws, batch_size=b_val, scale_block=512, num_replicas=0,
+                        replica_cost_mode="tiles", cfg=cfg, zero_and_pack=False,
+                        valid_tokens=nv_r[0],
+                    )
+                    out_r[...] = r_sc.counts_vmem[0:1, :]
+
+                def _run_aot(l_a, b_a, n_a, w1_a, s1_a, w2_a, s2_a, nv_a):
+                    return pl.pallas_call(
+                        _aot_k,
+                        out_shape=_s((1, 256), jnp.int32),
+                        grid_spec=pltpu.PrefetchScalarGridSpec(
+                            num_scalar_prefetch=1,
+                            grid=(1,),
+                            in_specs=[
+                                pl.BlockSpec(memory_space=pltpu.VMEM),
+                                pl.BlockSpec(memory_space=pltpu.VMEM),
+                                pl.BlockSpec(memory_space=pltpu.VMEM),
+                                pl.BlockSpec(memory_space=pltpu.HBM),
+                                pl.BlockSpec(memory_space=pltpu.HBM),
+                                pl.BlockSpec(memory_space=pltpu.HBM),
+                                pl.BlockSpec(memory_space=pltpu.HBM),
+                            ],
+                            out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+                            scratch_shapes=sc,
+                        ),
+                    )(nv_a, l_a, b_a, n_a, w1_a, s1_a, w2_a, s2_a)
+
+                comp = jax.jit(jax.shard_map(_run_aot, mesh=mesh, in_specs=(P(),) * len(in_sh), out_specs=P(), check_vma=False)).trace(*in_sh).lower(lowering_platforms=("tpu",)).compile()
+                self.assertIn("tpu_custom_call", comp.as_text())
 
 
 if __name__ == "__main__":

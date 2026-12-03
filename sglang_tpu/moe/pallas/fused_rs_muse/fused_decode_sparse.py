@@ -2124,6 +2124,7 @@ def plan_and_prime_muse_sparse_from_vmem(
     x_in_ref=None,
     x_3d_buf=None,
     free_params_ref=None,
+    valid_tokens: jax.Array | int | None = None,
 ) -> MuseSparsePlanResult | None:
     """Phase 1 of VMEM-resident Muse sparse decode: route, plan, prime Expert-0, & optional zero/pack.
 
@@ -2274,6 +2275,7 @@ def plan_and_prime_muse_sparse_from_vmem(
             free_rank_cap=cfg.free_rank_cap,
             free_tail_rows=cfg.free_tail_rows,
             free_tail_w=cfg.free_tail_w,
+            valid_tokens=valid_tokens,
         )
         counts_smem = r_scratch.counts_smem
 
