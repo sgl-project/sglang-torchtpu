@@ -21,6 +21,7 @@ class TestKVCacheMemoryProfile(unittest.TestCase):
         )
         self.configurator.device = "tpu"
         self.configurator.gpu_id = 0
+        self.configurator.pp_size = 1
         self.configurator.mambaish_config = None
         self.configurator.is_draft_worker = False
         self.configurator.model_config = SimpleNamespace(is_multimodal=False)
@@ -156,7 +157,9 @@ class TestKVCacheMemoryProfile(unittest.TestCase):
                 kv_cache_configurator.KVCacheConfigurator
             )
             cfg.pp_size = 2
-            cfg.pp_group = SimpleNamespace(rank_in_group=pp_rank)
+            cfg.layer_info = SimpleNamespace(
+                start_layer=pp_rank * 4, end_layer=(pp_rank + 1) * 4
+            )
             cfg.attn_dp_size = 1
             cfg.model_config = SimpleNamespace(num_hidden_layers=8)
             cfg.mambaish_config = SimpleNamespace(mamba2_cache_params=mamba_params)

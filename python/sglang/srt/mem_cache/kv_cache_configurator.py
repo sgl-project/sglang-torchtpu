@@ -39,7 +39,6 @@ from sglang.srt.configs.model_config import (
     mla_attention_dcp_size,
     uses_compressed_kv_attention,
 )
-from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     get_kv_cache_quant_method,
@@ -3550,13 +3549,12 @@ class KVCacheConfigurator:
         # sized orders of magnitude too small while GPU memory sits idle.
         gc.collect()
         parallel = get_parallel()
-        if getattr(self, "pp_size", 1) > 1:
+        if self.pp_size > 1:
             # Each PP stage holds its own weights and layer mix; take min free
             # memory within the stage's TP group so a tight stage does not
             # shrink another stage's budget before per-stage state subtraction.
             # Final token / state capacities sync across world_group below.
-            stage_tp_size = getattr(parallel, "tp_size", 1)
-            mem_distributed = stage_tp_size > 1
+            mem_distributed = parallel.tp_size > 1
             mem_group = parallel.tp_group.cpu_group if mem_distributed else None
         else:
             mem_distributed = parallel.launch_world_size > 1
@@ -3958,20 +3956,7 @@ class KVCacheConfigurator:
         # max_mamba_cache_size.
         all_mamba_layers = config.mamba2_cache_params.layers
         if self.pp_size > 1 and all_mamba_layers:
-            layer_info = getattr(self, "layer_info", None)
-            if layer_info is not None:
-                start, end = layer_info.start_layer, layer_info.end_layer
-            else:
-                pp_rank = (
-                    self.pp_group.rank_in_group
-                    if getattr(self, "pp_group", None) is not None
-                    else 0
-                )
-                start, end = get_pp_indices(
-                    self.model_config.num_hidden_layers,
-                    pp_rank,
-                    self.pp_size,
-                )
+            start, end = self.layer_info.start_layer, self.layer_info.end_layer
             stage_mamba_layers = sum(1 for i in all_mamba_layers if start <= i < end)
         else:
             stage_mamba_layers = len(all_mamba_layers)

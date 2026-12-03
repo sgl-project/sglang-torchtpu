@@ -662,6 +662,7 @@ class TestExtraMambaCacheSizing(CustomTestCase):
             spec_algorithm=SimpleNamespace(is_none=lambda: draft_tokens is None),
             attn_dp_size=dp_size,
             pp_size=pp_size,
+            layer_info=SimpleNamespace(start_layer=0, end_layer=4 // pp_size),
             model_config=SimpleNamespace(num_hidden_layers=4),
             _calculate_mamba_ratio=lambda: 2,
         )
