@@ -326,12 +326,31 @@ def test_w51_pipe4_3d_dus_interpret_parity() -> None:
         tpu_info_for_cpu_export(),
         patch.object(pl, "pallas_call", _nan_interp),
     ):
-        ref_env = dict(_B2_AG_ENV, SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM="0")
-        with patch.dict(os.environ, ref_env):
+        # Strict 0-byte bit-exact reference: unchunked single-call DBL_STREAM="1"
+        # (same m0=32 GEMM blocking as _pipe_3d_dus, avoiding CPU AVX-512 vs AVX2
+        # midpoint rounding ties between bm=256 and m0=32 reductions).
+        ref_dbl_env = dict(_B2_AG_ENV, SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM="1")
+        with patch.dict(os.environ, ref_dbl_env):
             r_hs, r_sm, r_id, r_tw = jax.jit(
                 jax.shard_map(_ref_bm256, mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False)
             )(*base_args)
         r_u8 = np.asarray(jax.lax.bitcast_convert_type(r_hs, jnp.uint8))
+
+        # Cross-check against bm=256 (DBL_STREAM="0"): identical except <= 1 E4M3 ULP at
+        # rare FP8 midpoint ties across CPU ISA reduction orders.
+        ref_bm256_env = dict(_B2_AG_ENV, SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM="0")
+        with patch.dict(os.environ, ref_bm256_env):
+            r0_hs, r0_sm, r0_id, r0_tw = jax.jit(
+                jax.shard_map(_ref_bm256, mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False)
+            )(*base_args)
+        r0_u8 = np.asarray(jax.lax.bitcast_convert_type(r0_hs, jnp.uint8))
+        diff0 = r0_u8 != r_u8
+        assert int(np.sum(diff0)) <= 4, f"bm256 vs dbl_stream diff count={int(np.sum(diff0))}"
+        if np.any(diff0):
+            assert int(np.max(np.abs(r0_u8[diff0].astype(np.int32) - r_u8[diff0].astype(np.int32)))) <= 1
+        assert float(np.max(np.abs(np.asarray(r0_sm) - np.asarray(r_sm)))) <= 1e-5
+        assert int(np.sum(np.asarray(r0_id) != np.asarray(r_id))) == 0
+        assert float(np.max(np.abs(np.asarray(r0_tw, np.float32) - np.asarray(r_tw, np.float32)))) <= 1e-5
 
         for xor_mode in ("0", "1"):
             cand_env = dict(
