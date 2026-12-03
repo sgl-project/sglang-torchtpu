@@ -174,9 +174,24 @@ class TestPipelineParallelValidation(CustomTestCase):
                 )
                 prepare_tpu_env.assert_called_once_with(16, setup_slicebuilder=True)
 
+    def test_accepts_tensor_parallel_quad_stages(self):
+        for ep_size in (1, 4):
+            with self.subTest(ep_size=ep_size):
+                prepare_tpu_env = _apply(
+                    _args(
+                        pp_size=2,
+                        tp_size=4,
+                        ep_size=ep_size,
+                        enable_torch_compile=True,
+                    )
+                )
+                prepare_tpu_env.assert_called_once_with(8, setup_slicebuilder=True)
+
     def test_rejects_unsupported_tensor_parallel_stages(self):
         for overrides in (
-            dict(tp_size=4),
+            dict(tp_size=8),
+            dict(tp_size=4, ep_size=2),
+            dict(tp_size=4, attn_dp_size=2),
             dict(tp_size=2, attn_dp_size=2),
             dict(tp_size=2, ep_size=4),
         ):

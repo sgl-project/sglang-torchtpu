@@ -7,10 +7,20 @@ holds every page whole, or with a split cache its share of each latent and
 index-key page, and its heads' share of every state row, so each stage sends
 each page or share to every decode rank and cuts each state row into the
 ranks' shares. Of the indexer's raw rows only the last page moves, into the
-request's last page or, on a decode with a raw ring, its ring page. The pools are the real ones, small; the workers exchange their real
-control messages through the in-memory bus of test_raiden_pipeline_overlap.py,
-and a fake reshard store per engine executes each coordinated transfer byte for
-byte from the registered spans, into every destination rank. No TPU or tpu-sync.
+request's last page or, on a decode with a raw ring, its ring page: the ring
+is in a third engine of the decode with a store of its own, and the page moves
+as a transfer of its own from the stage's full-attention engine. The pools are
+the real ones, small; the workers exchange their real control messages through
+the in-memory bus of test_raiden_pipeline_overlap.py, and a fake reshard store
+per engine executes each coordinated transfer byte for byte from the registered
+spans, into every destination rank. A fake engine refuses, as tpu-sync does,
+tensors that differ in block count. No TPU or tpu-sync.
+
+A stage may also be several attention-TP ranks (P: PP4 x TP2 or PP2 x TP4 ->
+D: TP8). Each rank of a stage holds every page of the stage's layers whole and
+its heads' share of the stage's state rows: rank 0 of the stage sends the
+pages, the other ranks register none, and every rank cuts its share of a state
+row into the shares of the decode ranks whose heads it holds.
 """
 
 import importlib.util
@@ -76,13 +86,25 @@ needs_ring_transfer = pytest.mark.skip(
 )
 
 
-def pools(layers, tp, *, draft, seed=None, shard_rank=None, ring=False):
+def pools(
+    layers,
+    tp,
+    *,
+    draft,
+    seed=None,
+    shard_rank=None,
+    ring=False,
+    dsa_layers=None,
+    page_tokens=PAGE_TOKENS,
+):
     """What a worker registers for ``layers`` at attention TP ``tp``: their
     split pool, the MTP draft's with ``draft``, and their KDA state; with
     ``shard_rank``, the pools of that rank of a cache split ``tp`` ways, and
-    with ``ring`` raw rows in a ring."""
-    dsa = [layer for layer in layers if layer in DSA_LAYERS]
-    kda = [layer for layer in layers if layer not in DSA_LAYERS]
+    with ``ring`` raw rows in a ring. ``dsa_layers`` are the model's DSA
+    layers, DSA_LAYERS unless given."""
+    dsa_layers = DSA_LAYERS if dsa_layers is None else dsa_layers
+    dsa = [layer for layer in layers if layer in dsa_layers]
+    kda = [layer for layer in layers if layer not in dsa_layers]
 
     def split(count):
         with patch.object(
@@ -102,8 +124,8 @@ def pools(layers, tp, *, draft, seed=None, shard_rank=None, ring=False):
 
     def unsplit(count):
         return TpuSplitMLATokenToKVPool(
-            size=PAGES * PAGE_TOKENS,
-            page_size=PAGE_TOKENS,
+            size=PAGES * page_tokens,
+            page_size=page_tokens,
             dtype=torch.float8_e4m3fn,
             kv_lora_rank=512,
             qk_rope_head_dim=0,
@@ -202,20 +224,87 @@ class TpStore(Store):
         return True
 
 
-def make(w, mode, rank, name, *, split=False, ring=False):
+def stage_rank_pools(
+    reference, layers, stage_tp, tp_rank, *, draft, dsa_layers, page_tokens
+):
+    """What attention-TP rank ``tp_rank`` of a stage of ``stage_tp`` ranks
+    holds of the stage's full-width pools ``reference``: every page whole, and
+    its heads' share of every state row."""
+    groups = pools(
+        layers, stage_tp, draft=draft, dsa_layers=dsa_layers, page_tokens=page_tokens
+    )
+    for mine, whole in zip(groups.full, reference.full, strict=True):
+        blocks_of(mine).copy_(blocks_of(whole))
+    for mine, whole, shard in zip(
+        groups.state, reference.state, reference.state_shards, strict=True
+    ):
+        # A state tensor is [rows, *row]: the row's axes follow the row axis.
+        rows = SimpleNamespace(
+            axis=1 + shard.axis,
+            groups=shard.groups,
+        )
+        mine.copy_(shard_of(whole, rows, tp_rank, stage_tp))
+    return groups
+
+
+def make(
+    w,
+    mode,
+    rank,
+    name,
+    *,
+    split=False,
+    ring=False,
+    stages=STAGES,
+    stage_tp=1,
+    tp_rank=0,
+    tp=TP,
+    dsa_layers=None,
+    page_tokens=PAGE_TOKENS,
+):
     """A RaidenPoolTransfer with its state link: stage ``rank`` of the prefill,
     or attention-TP rank ``rank`` of the decode, with ``split`` on a split
-    cache and ``ring`` with a raw ring."""
+    cache and ``ring`` with a raw ring, in a ring engine of its own. With
+    ``stage_tp`` > 1 the prefill worker is attention-TP rank ``tp_rank`` of
+    stage ``rank``; ``tp`` is the decode's attention TP."""
     producer = mode == PREFILL
     t = object.__new__(pl.RaidenPoolTransfer)
     if producer:
-        mgr = harness.Manager(mode, rank, len(STAGES), w.bus, name)
-        groups = pools(STAGES[rank], 1, draft=rank == len(STAGES) - 1, seed=100 + rank)
+        mgr = harness.Manager(mode, rank, len(stages), w.bus, name)
+        draft = rank == len(stages) - 1
+        groups = pools(
+            stages[rank],
+            1,
+            draft=draft,
+            seed=100 + rank,
+            dsa_layers=dsa_layers,
+            page_tokens=page_tokens,
+        )
+        if stage_tp > 1:
+            # The stage's pools at full width, which its ranks hold shares of.
+            t.reference = groups
+            mgr.attn_tp_size, mgr.attn_tp_rank = stage_tp, tp_rank
+            t.stage_tp = stage_tp
+            groups = stage_rank_pools(
+                groups,
+                stages[rank],
+                stage_tp,
+                tp_rank,
+                draft=draft,
+                dsa_layers=dsa_layers,
+                page_tokens=page_tokens,
+            )
     else:
         mgr = harness.Manager(mode, 0, 1, w.bus, name)
-        mgr.attn_tp_size, mgr.attn_tp_rank = TP, rank
+        mgr.attn_tp_size, mgr.attn_tp_rank = tp, rank
         groups = pools(
-            range(8), TP, draft=True, shard_rank=rank if split else None, ring=ring
+            range(8),
+            tp,
+            draft=True,
+            shard_rank=rank if split else None,
+            ring=ring,
+            dsa_layers=dsa_layers,
+            page_tokens=page_tokens,
         )
     mgr._prefill.send_state_rows = {}
     t.groups = groups
@@ -247,7 +336,7 @@ def make(w, mode, rank, name, *, split=False, ring=False):
     t.unit_fields = fields(t.rank, t.controller)
     t.unit = SimpleNamespace(**t.unit_fields)
     t.client = w.client_type(t.controller)
-    ranks = [t.rank] if producer else range(TP)
+    ranks = [t.rank] if producer else range(tp)
     t.dst_units = [SimpleNamespace(**fields(r, t.controller)) for r in ranks]
     t.max_blocks = PAGES
     t.admission = StagingAdmission(4 * PAGES, 4)
@@ -310,13 +399,14 @@ def make_world(split, ring):
     return w
 
 
-def shard_of(row, shard, rank):
-    """Attention-TP rank ``rank``'s share of the full-width state ``row``."""
+def shard_of(row, shard, rank, tp=TP):
+    """Attention-TP rank ``rank``'s share, of ``tp``, of the full-width state
+    ``row``."""
     axis = shard.axis
     if shard.groups is None:
-        return row.chunk(TP, dim=axis)[rank]
+        return row.chunk(tp, dim=axis)[rank]
     return torch.cat(
-        [g.chunk(TP, dim=axis)[rank] for g in row.split(shard.groups, dim=axis)],
+        [g.chunk(tp, dim=axis)[rank] for g in row.split(shard.groups, dim=axis)],
         dim=axis,
     )
 
@@ -803,6 +893,474 @@ def test_later_decode_rank_prefix_disagreement_rejected():
                 json.dumps({"attn_tp_size": 2, "prefix_len": PAGE_TOKENS}).encode(),
             ]
         )
+
+
+# ----- pipeline stages of several attention-TP ranks ----------------------
+
+DECODE_TP = 8
+# 128 tokens: eight ranks' shares each hold whole indexer pools.
+TP_STAGE_PAGE_TOKENS = 128
+# (stage layers, attention-TP ranks per stage, the model's DSA layers): every
+# stage ends on a DSA layer, so each holds pages and state.
+TP_STAGE_LAYOUTS = {
+    "pp4-tp2": ([range(0, 2), range(2, 4), range(4, 6), range(6, 8)], 2, [1, 3, 5, 7]),
+    "pp2-tp4": (STAGES, 4, DSA_LAYERS),
+}
+
+
+def make_tp_stage_world(layout, split, ring):
+    """A prefill of tensor-parallel stages and a TP8 decode. ``w.stages`` are
+    the prefill's workers by transfer rank, stage by stage."""
+    stages, stage_tp, dsa_layers = TP_STAGE_LAYOUTS[layout]
+    w = SimpleNamespace(
+        bus={"queue": []}, kv=TpStore(), state=TpStore(), ringkv=TpStore()
+    )
+    w.split, w.ring, w.stage_tp, w.dsa_layers = split, ring, stage_tp, dsa_layers
+    w.layers = stages
+    TpStore.stores = w.stores = dict(
+        pkv=w.kv, dkv=w.kv, pstate=w.state, dstate=w.state, dring=w.ringkv
+    )
+    w.client_type = lambda address: w.stores[address].client()
+    w.stages = [
+        make(
+            w,
+            PREFILL,
+            stage,
+            f"p{stage}.{tp_rank}",
+            stages=stages,
+            stage_tp=stage_tp,
+            tp_rank=tp_rank,
+            dsa_layers=dsa_layers,
+            page_tokens=TP_STAGE_PAGE_TOKENS,
+        )
+        for stage in range(len(stages))
+        for tp_rank in range(stage_tp)
+    ]
+    assert [t.rank for t in w.stages] == list(range(len(stages) * stage_tp))
+    w.decodes = [
+        make(
+            w,
+            DECODE,
+            rank,
+            f"d{rank}",
+            split=split,
+            ring=ring,
+            tp=DECODE_TP,
+            dsa_layers=dsa_layers,
+            page_tokens=TP_STAGE_PAGE_TOKENS,
+        )
+        for rank in range(DECODE_TP)
+    ]
+    actors = {t.manager.bus[_endpoint(t)]: t for t in (*w.stages, *w.decodes)}
+
+    def pump():
+        while w.bus["queue"]:
+            name, frames = w.bus["queue"].pop(0)
+            actors[name].on_message(frames)
+
+    w.pump = pump
+    # As the bootstrap lists such a prefill for a pipeline-transfer decode
+    # (RaidenKVManager._resolve_rank_mapping): every rank of every stage,
+    # attention-TP rank by rank, the later stages first.
+    w.infos = [
+        dict(
+            pp_rank=t.manager.pp_rank,
+            rank_ip=t.manager.local_ip,
+            rank_port=t.manager.rank_port,
+        )
+        for tp_rank in range(stage_tp)
+        for t in reversed(w.stages)
+        if t.manager.attn_tp_rank == tp_rank
+    ]
+    return w
+
+
+def _endpoint(t):
+    return f"tcp://{t.manager.local_ip}:{t.manager.rank_port}"
+
+
+def bytes_of(tensor):
+    return tensor.contiguous().view(torch.uint8)
+
+
+def sends_pages(t):
+    return t.manager.attn_tp_rank == 0
+
+
+def tp_stage_request(w, src_pages, dst_pages, *, ring_page=None, prefix_len=0):
+    """One request up to the polls, with each prefill rank's state in row 2
+    and the decode's in row 3."""
+    for t in w.decodes:
+        t.register_decode(
+            ROOM,
+            list(dst_pages),
+            [3],
+            None,
+            w.infos,
+            ring_page=ring_page,
+            prefix_len=prefix_len,
+        )
+    w.pump()
+    for t in w.stages:
+        with t.manager._state_lock:
+            t.manager._prefill.send_blocks[ROOM] = list(src_pages)
+            t.manager._prefill.send_state_rows[ROOM] = [2]
+        assert t.finalize_send(ROOM, None)
+    w.pump()
+    for t in w.decodes:
+        t.maybe_start_pull(ROOM)
+
+
+def settle(w, rounds=3):
+    for _ in range(rounds):
+        for t in (*w.stages, *w.decodes):
+            harness.poll(t)
+        w.pump()
+        for t in w.decodes:
+            t.maybe_start_pull(ROOM)
+
+
+def paged(t):
+    """Every page pool of ``t`` with its backing tensor (plus any ring pool)."""
+    return list(zip(t.pools, t.tensors))
+
+
+def assert_decode_holds(w, moved, *, last, ring_page, src_row=2, dst_row=3):
+    """Every decode rank holds, of every stage: the pages ``moved`` (source
+    page, decode page) whole or its share of a split one, the raw rows of the
+    source page ``last[0]`` at its ring page or at decode page ``last[1]``, and
+    its own heads of the stage's full-width state row."""
+    ratio = DECODE_TP // w.stage_tp
+    for d in w.decodes:
+        d_rank = d.manager.attn_tp_rank
+        for pool, landed in paged(d):
+            tag = pool["tag"]
+            owners = [t for t in w.stages if tag in t._pool_tags()]
+            # Every rank of the owning stage holds the pool; they hold the same.
+            assert len(owners) == w.stage_tp, tag
+            assert len({t.manager.pp_rank for t in owners}) == 1, tag
+            src = owners[0].reference.full[
+                [p["tag"] for p in pl.pool_manifest(owners[0].reference, 1)].index(tag)
+            ]
+            expected = torch.zeros_like(landed)
+            if pl.is_last_page_pool(tag):
+                assert bool(pool.get("ring_pages")) == w.ring, tag
+                expected[ring_page if w.ring else last[1]] = src[last[0]]
+            else:
+                share = int(landed.shape[1])
+                role = d_rank % pool.get("shards", 1)
+                for s, dst in moved:
+                    expected[dst] = src[s, role * share : (role + 1) * share]
+            assert torch.equal(blocks_of(landed), blocks_of(expected)), (d_rank, tag)
+        for tag, landed, shard in zip(
+            d.side.tags, d.groups.state, d.groups.state_shards, strict=True
+        ):
+            owners = [t for t in w.stages if tag in t.side.tags]
+            assert len(owners) == w.stage_tp, tag
+            reference = owners[0].reference
+            whole = reference.state[owners[0].side.tags.index(tag)]
+            expected = torch.zeros_like(landed)
+            # Byte for byte the rank's heads of the full-width row, which the
+            # stage's ranks hold in shares.
+            expected[dst_row] = shard_of(whole[src_row], shard, d_rank, DECODE_TP)
+            assert torch.equal(blocks_of(landed), blocks_of(expected)), (d_rank, tag)
+            # It came from the one stage rank that holds this rank's heads.
+            holder = owners[d_rank // ratio]
+            assert holder.manager.attn_tp_rank == d_rank // ratio
+            row = holder.groups.state[holder.side.tags.index(tag)][src_row]
+            local = SimpleNamespace(
+                axis=shard.axis,
+                groups=shard.groups and [g // w.stage_tp for g in shard.groups],
+            )
+            piece = shard_of(row, local, d_rank % ratio, ratio)
+            assert torch.equal(bytes_of(landed[dst_row]), bytes_of(piece)), (
+                d_rank,
+                tag,
+            )
+
+
+@pytest.fixture(params=sorted(TP_STAGE_LAYOUTS))
+def layout(request):
+    return request.param
+
+
+@pytest.mark.parametrize(
+    "split,ring",
+    [
+        (False, False),
+        pytest.param(True, False, marks=needs_split_cache),
+        pytest.param(True, True, marks=needs_ring_transfer),
+    ],
+    ids=["whole-pages", "split-cache", "split-cache-raw-ring"],
+)
+def test_tensor_parallel_stages_feed_every_decode_rank(layout, split, ring):
+    """P: PP4 x TP2 or PP2 x TP4 -> D: TP8. Rank 0 of each stage sends the
+    stage's pages to all eight decode ranks and its last page of raw rows, to
+    the ring if the decode has one; the stage's other ranks register nothing
+    of them; every rank sends its heads' share of the stage's state rows to
+    the decode ranks that hold those heads."""
+    w = make_tp_stage_world(layout, split, ring)
+    src_pages, dst_pages = [5, 6, 7], [30, 21, 12]
+    ring_page = 1 * RING_PAGES + 2 % RING_PAGES
+    tp_stage_request(w, src_pages, dst_pages, ring_page=ring_page if ring else None)
+    for t in (*w.stages, *w.decodes):
+        harness.poll(t)
+    assert_decode_holds(
+        w,
+        list(zip(src_pages, dst_pages)),
+        last=(src_pages[-1], dst_pages[-1]),
+        ring_page=ring_page,
+    )
+    # The stages together carry every pool of the decode, each stage's ranks
+    # the same pools.
+    by_stage = {}
+    for t in w.stages:
+        by_stage.setdefault(t.manager.pp_rank, []).append(sorted(t._pool_tags()))
+    assert all(len({tuple(tags) for tags in ranks}) == 1 for ranks in by_stage.values())
+    assert sorted(tag for ranks in by_stage.values() for tag in ranks[0]) == sorted(
+        w.decodes[0]._pool_tags()
+    )
+    senders = {t.rank for t in w.stages if sends_pages(t)}
+    assert senders == set(range(0, len(w.stages), w.stage_tp))
+    # Every byte of every page came from a stage's rank 0, and every stage
+    # rank sent state.
+    page_sources = set().union(
+        *(ranks for blocks in w.kv.sources.values() for ranks in blocks.values())
+    )
+    assert page_sources == senders
+    state_sources = set().union(
+        *(ranks for blocks in w.state.sources.values() for ranks in blocks.values())
+    )
+    assert state_sources == {t.rank for t in w.stages}
+    ring_id = f"ring:{ROOM}"
+    for t in w.stages:
+        block_ids, entries = w.kv.registered[str(ROOM)][("pkv", t.rank)]
+        if sends_pages(t):
+            last = [p["tag"] for p in t.pools if pl.is_last_page_pool(p["tag"])]
+            own = [p["tag"] for p in t.pools if ring <= (p["tag"] not in last)]
+            assert block_ids == src_pages
+            assert sorted(entry.tag for entry in entries) == sorted(own)
+        else:
+            # Named as a source of the transfer, with nothing to send.
+            assert (block_ids, entries) == ([], [])
+            # An empty registration is left to the controller.
+            assert (str(ROOM), t.rank) not in w.kv.completed
+        assert (("pkv", t.rank) in w.kv.registered.get(ring_id, {})) == (
+            ring and sends_pages(t)
+        )
+        assert ((ring_id, t.rank) in w.kv.completed) == (ring and sends_pages(t))
+        # Each rank registered its own share of the state rows, and completed it.
+        rows, entries = w.state.registered[f"state:{ROOM}"][("pstate", t.rank)]
+        assert rows == [2] and sorted(e.tag for e in entries) == sorted(t.side.tags)
+        ratio = DECODE_TP // w.stage_tp
+        first = t.manager.attn_tp_rank * ratio
+        assert {
+            span.dst_unit_ordinal for entry in entries for span in entry.spans
+        } == set(range(first, first + ratio))
+        assert (f"state:{ROOM}", t.rank) in w.state.completed
+        assert not t.side.registered
+        assert str(ROOM) in t.manager._completed_send and not t.active(ROOM)
+    for t in w.decodes:
+        assert str(ROOM) in t.manager._completed_recv and not t.active(ROOM)
+    assert not any(t.manager._failed for t in (*w.stages, *w.decodes))
+
+
+def test_tensor_parallel_stages_announce_their_stage_width(layout):
+    """A stage rank's READY says how many ranks its stage holds; the decode
+    names every rank as a source of the transfer and of its state twin, and
+    only the ranks that send pages as sources of the ring half."""
+    # TODO(#2441): also test split=True, ring=True once unified DCP + raw ring land.
+    w = make_tp_stage_world(layout, False, False)
+    calls = []
+    for store in (w.kv, w.state):
+        inner = store.coordinate
+
+        def coordinate(inner=inner, **kw):
+            calls.append((kw["req_id"], [u.data_replica_idx for u in kw["src_units"]]))
+            return inner(**kw)
+
+        store.coordinate = coordinate
+    tp_stage_request(w, [5, 6, 7], [30, 21, 12])
+    workers = list(range(len(w.stages)))
+    assert dict(calls) == {
+        str(ROOM): workers,
+        f"state:{ROOM}": workers,
+    }
+    for d in w.decodes:
+        assert sorted(d.receives[ROOM].sources) == workers
+        assert {m["stage_tp"] for m in d.receives[ROOM].sources.values()} == {
+            w.stage_tp
+        }
+        assert {m["workers"] for m in d.receives[ROOM].sources.values()} == {
+            len(workers)
+        }
+
+
+def test_tensor_parallel_stages_move_a_capped_request_past_a_decode_prefix(layout):
+    """The decode holds the request's first two pages; each stage moves the
+    other three as a part of two pages and a closing transfer with the raw
+    rows' ring page and the state. A rank that sends no page settles its part
+    and its closing transfer itself."""
+    # TODO(#2441): also test split=True, ring=True once unified DCP + raw ring land.
+    w = make_tp_stage_world(layout, False, False)
+    src_pages, dst_pages = [5, 6, 7, 8, 9], [12, 3, 17]
+    for t in w.stages:
+        t.max_transfer_pages = 2
+    tp_stage_request(
+        w,
+        src_pages,
+        dst_pages,
+        prefix_len=2 * w.stages[0].manager.kv_args.page_size,
+    )
+    settle(w)
+    for t in w.stages:
+        assert [part["full"] for part in t.early[ROOM]["parts"]] == [src_pages[2:4]]
+        assert all(part["done"] for part in t.early[ROOM]["parts"])
+    assert_decode_holds(
+        w,
+        list(zip(src_pages[2:], dst_pages)),
+        last=(src_pages[-1], dst_pages[-1]),
+        ring_page=None,
+    )
+    for t in w.stages:
+        assert str(ROOM) in t.manager._completed_send and not t.active(ROOM)
+    for t in w.decodes:
+        assert str(ROOM) in t.manager._completed_recv and not t.active(ROOM)
+    assert not any(t.manager._failed for t in (*w.stages, *w.decodes))
+
+
+def test_a_stage_rank_without_pages_waits_for_its_state_to_land(layout):
+    """A rank that sends no page reports the room as sent only once its share
+    of the state landed."""
+    w = make_tp_stage_world(layout, False, False)
+    tp_stage_request(w, [5, 6, 7], [30, 21, 12])
+    idle = next(t for t in w.stages if not sends_pages(t))
+    held, idle.side.engine.sent = idle.side.engine.sent, []
+    assert held == [f"state:{ROOM}"] and not idle.engine.sent
+    harness.poll(idle)
+    assert not idle.manager._completed_send and idle.active(ROOM)
+    idle.side.engine.sent = held
+    harness.poll(idle)
+    assert idle.manager._completed_send == {str(ROOM)} and not idle.active(ROOM)
+
+
+def test_tensor_parallel_stage_and_decode_fingerprints_agree(layout):
+    stages, stage_tp, dsa_layers = TP_STAGE_LAYOUTS[layout]
+    natural = tp_test.natural_layout
+    prints = set()
+
+    def stage_pools(layers, tp, **kwargs):
+        return pools(
+            layers,
+            tp,
+            dsa_layers=dsa_layers,
+            page_tokens=TP_STAGE_PAGE_TOKENS,
+            **kwargs,
+        )
+
+    for groups, tp in (
+        (stage_pools(stages[0], stage_tp, draft=False), stage_tp),
+        (stage_pools(stages[-1], stage_tp, draft=True), stage_tp),
+        # TODO(#2441): also check shard_rank=1, ring=True once unified DCP + raw ring land.
+        (stage_pools(range(8), DECODE_TP, draft=True), DECODE_TP),
+    ):
+        kv, state = ps.split_manifest(pl.pool_manifest(groups, tp))
+        prints.add(
+            tuple(
+                pl.layout_fingerprint(pools_, tensors, natural, ships_pd_hidden=False)
+                for pools_, tensors in ((kv, groups.full), (state, groups.state))
+            )
+        )
+    assert len(prints) == 1
+
+
+def test_state_shares_reach_only_a_multiple_of_the_stage_width():
+    groups = pools(STAGES[0], 4, draft=False)
+    _, state = ps.split_manifest(pl.pool_manifest(groups, 4))
+    for rank in range(4):
+        entries = pl.pool_side_engine.state_shard_spans(
+            state, [2], rank=rank, workers=4, dst_attn_tp=8
+        )
+        assert {s.dst_unit_ordinal for e in entries for s in e.spans} == {
+            2 * rank,
+            2 * rank + 1,
+        }
+    with pytest.raises(ValueError, match="multiple of the producer's"):
+        pl.pool_side_engine.state_shard_spans(
+            state, [2], rank=0, workers=4, dst_attn_tp=6
+        )
+    # Sixteen ranks would split the eight key heads of a conv row.
+    with pytest.raises(ValueError, match="does not shard evenly"):
+        pl.pool_side_engine.state_shard_spans(
+            state, [2], rank=0, workers=4, dst_attn_tp=32
+        )
+
+
+def _support_checked(mode, *, pp_size, attn_tp_size):
+    t = object.__new__(pl.RaidenPoolTransfer)
+    t.manager = SimpleNamespace(
+        attn_cp_size=1, attn_tp_size=attn_tp_size, pp_size=pp_size
+    )
+    t.producer = mode == PREFILL
+    fields = SimpleNamespace(fields_by_name={"wire_pool_indices": None})
+    t._check_support(
+        SimpleNamespace(StartTransferRequest=SimpleNamespace(DESCRIPTOR=fields))
+    )
+
+
+def test_only_a_prefill_has_tensor_parallel_stages():
+    _support_checked(PREFILL, pp_size=4, attn_tp_size=2)
+    _support_checked(PREFILL, pp_size=2, attn_tp_size=4)
+    with pytest.raises(ValueError, match="on the prefill only"):
+        _support_checked(DECODE, pp_size=4, attn_tp_size=2)
+
+
+def test_tensor_parallel_stages_refuse_overlapped_transfers_and_other_cargo():
+    from sglang_tpu.envs import envs as tpu_envs
+
+    w = make_tp_stage_world("pp4-tp2", False, False)
+    t = w.stages[1]
+    for switch in (
+        tpu_envs.SGLANG_RAIDEN_PIPELINE_EARLY_PARTS,
+        tpu_envs.SGLANG_RAIDEN_PIPELINE_STAGE_PARTS,
+    ):
+        with switch.override(True):
+            with pytest.raises(NotImplementedError, match="one attention-TP rank"):
+                t._init_overlap_state()
+    t._init_overlap_state()
+    with pytest.raises(NotImplementedError, match="sliding-window KV"):
+        t._check_pools(ps.SWA)
+    t._check_pools(ps.STATE)
+
+
+def test_a_pipeline_decode_hears_every_rank_of_every_tensor_parallel_stage():
+    """The bootstrap mapping of a decode on the pipeline transfer: the common
+    mapping names one attention-TP rank of a narrower prefill; of a pipeline
+    of tensor-parallel stages the decode needs them all."""
+    from sglang.srt.disaggregation.common.conn import CommonKVManager
+    from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
+
+    def common(self, info):
+        info.target_tp_ranks = [0]
+
+    def mapped(*, mode=DECODE, pipeline=True, pp_size=1, src_pp=4, src_tp=2, src_cp=1):
+        mgr = object.__new__(RaidenKVManager)
+        mgr._pipeline_enabled, mgr.disaggregation_mode = pipeline, mode
+        mgr.pp_size = pp_size
+        info = SimpleNamespace(pp_size=src_pp, attn_tp_size=src_tp, attn_cp_size=src_cp)
+        with patch.object(CommonKVManager, "_resolve_rank_mapping", common):
+            mgr._resolve_rank_mapping(info)
+        return info.target_tp_ranks
+
+    assert mapped() == [0, 1]
+    assert mapped(src_pp=2, src_tp=4) == [0, 1, 2, 3]
+    # Everything else keeps the common mapping.
+    assert mapped(pipeline=False) == [0]
+    assert mapped(src_pp=1, src_tp=8) == [0]
+    assert mapped(src_pp=8, src_tp=1) == [0]
+    assert mapped(pp_size=4) == [0]
+    assert mapped(mode=PREFILL) == [0]
+    assert mapped(src_cp=2) == [0]
 
 
 if __name__ == "__main__":

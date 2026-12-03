@@ -224,7 +224,8 @@ class StateFamily(Family):
     def spans(transfer, link, blocks: list[int], dst_attn_tp: int) -> list[Any]:
         """Spans of ``blocks``, the request's state row on the producer: this
         rank's head shard of the full-width row, or a pipeline stage's whole
-        row cut into the consumer's shards."""
+        row cut into the consumer's shards, or this rank's head shard of a
+        stage's row cut into the shards of the consumer ranks it covers."""
         manager = transfer.manager
         return state_shard_spans(
             link.pools,
