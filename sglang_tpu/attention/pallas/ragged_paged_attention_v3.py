@@ -5595,26 +5595,26 @@ def _stationary_q_v2_process(
                         pair_u32 = _bkv_slice_u32(
                             kv_u32_all_od, cur_sem_idx, s_loc * 64, 64
                         )
-                        lo = pair_u32 & jnp.uint32(0xFFFF)
-                        hi = pair_u32 >> jnp.uint32(16)
-                        kv_u32 = jnp.where(
-                            is_hi,
-                            jnp.concatenate([_roll64(lo), _roll64(hi)], axis=0),
-                            jnp.concatenate([lo, hi], axis=0),
+                        even_u32 = jnp.concatenate(
+                            [pair_u32 & jnp.uint32(0xFFFF), pair_u32 >> jnp.uint32(16)],
+                            axis=0,
                         )
+                        kv_u32 = jnp.where(is_hi, _roll64(even_u32), even_u32)
                     else:
                         kv_u32 = _bkv_slice_u32(
                             kv_u32_all_od, cur_sem_idx, src_h * 128, 128
                         )
                     col_sl = slice(0, 64) if kv_h_i == 0 else slice(64, 128)
+                    ku = kv_u32[:, col_sl]
                     k_sub_ref[kv_h_i, dst_h] = pltpu.bitcast(
-                        kv_u32[:, col_sl].astype(jnp.uint8), kv_dtype
+                        ku.astype(jnp.uint8), kv_dtype
                     )
-                    v_bf16 = pltpu.bitcast(
-                        (kv_u32[:, col_sl] >> jnp.uint32(8)).astype(jnp.uint8),
-                        kv_dtype,
-                    ).astype(jnp.bfloat16)
-                    vt_sub_ref[kv_h_i, dst_h] = jnp.swapaxes(v_bf16, 0, 1)
+                    v_f8_t = jnp.swapaxes(
+                        pltpu.bitcast((ku >> jnp.uint32(8)).astype(jnp.uint8), kv_dtype),
+                        0,
+                        1,
+                    )
+                    vt_sub_ref[kv_h_i, dst_h] = v_f8_t.astype(jnp.bfloat16)
 
                 return _unpack_one_h
 

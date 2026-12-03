@@ -907,10 +907,19 @@ def _invoke_v3_kernel(
                     if topk_qstride in (8, 16, 32)
                     else (4 if topk_qstride == 4 else 2)
                 )
+                k_pair_cap = (
+                    16
+                    if (
+                        is_tp16_sq_target
+                        and topk_qstride in (16, 32)
+                        and topk_kpool == 4
+                    )
+                    else 64
+                )
                 extra["_prefill_topk_k_pair"] = (
                     k_pair_val
                     if k_pair_val > 0
-                    else min(64, base_k_pair * topk_kpool)
+                    else min(k_pair_cap, base_k_pair * topk_kpool)
                 )
                 if k1_bq_val > 0:
                     extra["_prefill_topk_k1_bq"] = k1_bq_val
