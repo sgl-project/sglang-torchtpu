@@ -281,10 +281,31 @@ def _dp_attn_select_bucket_shape(
         or forward_batch.forward_mode.is_draft_extend_v2()
     )
 
+    mixed_verify = getattr(forward_batch, "mixed_verify", None)
     group_is_decode = is_decode or (
         is_idle and not getattr(forward_batch, "is_extend_in_batch", False)
     )
-    if group_is_decode:
+    if mixed_verify is not None:
+        # A mixed prefill + verify step (sglang.srt.speculative.mixed_verify),
+        # checked first because a verify-only or idle rank joins it too: the
+        # extend cap of prompt requests plus the verify request bucket every
+        # rank derives from the gathered counts. The plan is an attribute the
+        # spec worker sets on the batch, not a dataclass field, so the compiled
+        # pytree never carries it.
+        from sglang_tpu.experimental.speculative.mixed_step import (
+            mixed_min_token_rows,
+        )
+
+        pad_b = _mixed_verify_batch_rows(mixed_verify, t_bucketer, b_bucketer)
+        pad_t = t_bucketer.next_bucket(
+            max(
+                real_q,
+                max_tokens_per_rank,
+                pad_b,
+                min(mixed_min_token_rows(), t_bucketer.max_val),
+            )
+        )
+    elif group_is_decode:
         # Decode runs one query token per sequence, so the token axis equals
         # the batch axis and both pad with the bs bucketer (decode graphs are
         # precompiled at (bs, bs) shapes). pad_b also uses max_tokens_per_rank
@@ -314,25 +335,44 @@ def _dp_attn_select_bucket_shape(
     return pad_t, pad_b
 
 
-def _dp_attn_apply_bucket_metadata(forward_batch, pad_t: int, pad_b: int) -> None:
-    """Update the DP-attention state on forward_batch for the chosen bucket."""
+def mixed_verify_caps(
+    plan, t_bucketer: Bucketer, b_bucketer: Bucketer
+) -> tuple[int, int]:
+    """(prompt request cap, verify request bucket) of a mixed prefill + verify
+    forward under attention DP, the same on every rank. The prompt cap is the
+    DP-attention extend cap (no --prefill-max-requests cap, as DP extends pad)."""
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.speculative.mixed_verify import verify_bucket
+
+    pad_bv = verify_bucket(
+        plan.global_verify_bs,
+        attn_tp_size=get_parallel().attn_tp_size,
+        b_bucket=b_bucketer.next_bucket,
+    )
+    return _extend_batch_cap(t_bucketer, b_bucketer), pad_bv
+
+
+def _mixed_verify_batch_rows(plan, t_bucketer: Bucketer, b_bucketer: Bucketer) -> int:
+    """Batch rows of a mixed prefill + verify forward: the prompt cap, then the
+    verify request bucket."""
+    ext_cap, pad_bv = mixed_verify_caps(plan, t_bucketer, b_bucketer)
+    return ext_cap + pad_bv
+
+
+def _dp_attn_apply_bucket_metadata(
+    forward_batch, pad_t: int, pad_b: int, *, device_counts: bool = True
+) -> None:
+    """Update the DP-attention state on forward_batch for the chosen bucket.
+
+    ``device_counts`` False leaves the device counts to the caller
+    (``_dp_attn_device_counts``), which builds them in its padding program."""
     from sglang.srt.layers.dp_attention import (
         set_dp_buffer_len,
         set_is_extend_in_batch,
     )
 
     dp_size = len(forward_batch.global_num_tokens_cpu)
-    input_ids = getattr(forward_batch, "input_ids", None)
-    device = (
-        input_ids.device
-        if isinstance(input_ids, torch.Tensor)
-        else forward_batch.seq_lens.device
-    )
-
     forward_batch.global_num_tokens_cpu = [pad_t] * dp_size
-    forward_batch.global_num_tokens_gpu = torch.full(
-        (dp_size,), pad_t, dtype=torch.int64, device=device
-    )
     if forward_batch.global_num_tokens_for_logprob_cpu is not None:
         # Verify gathers one logit row per token; other modes gather per request.
         padded_logprob_rows = (
@@ -341,9 +381,8 @@ def _dp_attn_apply_bucket_metadata(forward_batch, pad_t: int, pad_b: int) -> Non
         forward_batch.global_num_tokens_for_logprob_cpu = [
             padded_logprob_rows
         ] * dp_size
-        forward_batch.global_num_tokens_for_logprob_gpu = torch.full(
-            (dp_size,), padded_logprob_rows, dtype=torch.int64, device=device
-        )
+    if device_counts:
+        _dp_attn_device_counts(forward_batch)
     # Clear cached local offsets so they recompute from the padded counts.
     forward_batch.dp_local_start_pos = None
     forward_batch.dp_local_num_tokens = None
@@ -358,6 +397,26 @@ def _dp_attn_apply_bucket_metadata(forward_batch, pad_t: int, pad_b: int) -> Non
             forward_batch.forward_mode.is_extend(),
         )
     )
+
+
+def _dp_attn_device_counts(forward_batch) -> None:
+    """The device copies of the padded per-rank counts (global_num_tokens_cpu and,
+    if set, global_num_tokens_for_logprob_cpu): two tensors, never one shared."""
+    input_ids = getattr(forward_batch, "input_ids", None)
+    device = (
+        input_ids.device
+        if isinstance(input_ids, torch.Tensor)
+        else forward_batch.seq_lens.device
+    )
+    counts = forward_batch.global_num_tokens_cpu
+    forward_batch.global_num_tokens_gpu = torch.full(
+        (len(counts),), counts[0], dtype=torch.int64, device=device
+    )
+    rows = forward_batch.global_num_tokens_for_logprob_cpu
+    if rows is not None:
+        forward_batch.global_num_tokens_for_logprob_gpu = torch.full(
+            (len(rows),), rows[0], dtype=torch.int64, device=device
+        )
 
 
 def _dp_attn_compute_padding(
@@ -418,6 +477,8 @@ def _dp_attn_prepare_padding(
     b_bucketer: Bucketer,
     real_q: int,
     real_b: int,
+    *,
+    device_counts: bool = True,
 ) -> tuple[int, int, int, int]:
     """Compute the DP-attention padding and apply the DP-specific batch state.
 
@@ -427,7 +488,9 @@ def _dp_attn_prepare_padding(
     pad_t, pad_b, real_q_out, real_b_out = _dp_attn_compute_padding(
         forward_batch, t_bucketer, b_bucketer, real_q, real_b
     )
-    _dp_attn_apply_bucket_metadata(forward_batch, pad_t, pad_b)
+    _dp_attn_apply_bucket_metadata(
+        forward_batch, pad_t, pad_b, device_counts=device_counts
+    )
     return pad_t, pad_b, real_q_out, real_b_out
 
 
@@ -657,10 +720,21 @@ def _pad_forward_batch_inputs(
 
     from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 
+    # SGLANG_TPU_FUSED_DP_COUNTS: the DP device counts join the padding program.
+    fused_counts = (
+        is_dp_attention_enabled()
+        and envs.SGLANG_TPU_FUSED_DP_COUNTS.get()
+        and _fuses_padding(forward_batch.forward_mode)
+    )
     if is_dp_attention_enabled():
         # DP Attention needs all ranks to pad to the same bucket.
         pad_t, pad_b, real_q_out, real_b_out = _dp_attn_prepare_padding(
-            forward_batch, t_bucketer, b_bucketer, real_q, real_b
+            forward_batch,
+            t_bucketer,
+            b_bucketer,
+            real_q,
+            real_b,
+            device_counts=not fused_counts,
         )
     else:
         pad_t, pad_b = forward_pad_shape(
@@ -682,8 +756,38 @@ def _pad_forward_batch_inputs(
         pad_b=pad_b,
         real_b=real_b,
         is_draft_extend_v2=is_draft_extend_v2,
+        dp_device_counts=fused_counts,
     )
     return real_q_out, real_b_out
+
+
+_DP_COUNT_FIELDS = ("global_num_tokens_gpu", "global_num_tokens_for_logprob_gpu")
+_DP_COUNTS_LOGGED: set = set()
+
+
+def _log_fused_dp_counts(rows: int, used: bool) -> None:
+    """Once per (rows, used): the region yields no program where the eager mode
+    already defers (a recipe's global DEFER_AND_FUSE) or while a graph traces."""
+    key = (rows, used)
+    if key not in _DP_COUNTS_LOGGED:
+        _DP_COUNTS_LOGGED.add(key)
+        logger.info(
+            "site=fused_dp_counts rows=%d used=%s%s",
+            rows,
+            used,
+            "" if used else " why=no_defer",
+        )
+
+
+def _fuses_padding(mode: ForwardMode) -> bool:
+    """Whether the padding runs as one program: only modes with a fixed token count
+    per request, as a fused program is keyed by every field's live shape."""
+    return (
+        mode.is_decode()
+        or mode.is_idle()
+        or mode.is_target_verify()
+        or mode.is_draft_extend_v2()
+    )
 
 
 def _pad_batch_fields(
@@ -693,8 +797,11 @@ def _pad_batch_fields(
     pad_b: int,
     real_b: int,
     is_draft_extend_v2: bool,
+    dp_device_counts: bool = False,
 ) -> None:
     """Pad the batch's tensors and lists in place to ``(pad_t, pad_b)``.
+
+    ``dp_device_counts``: also build the DP device counts, in the same program.
 
     ``pad_t`` None leaves every token-indexed field at its live row count
     (context-parallel batches present their local rows to the graph instead);
@@ -707,14 +814,11 @@ def _pad_batch_fields(
     # under PJRT's 32 executions in flight). Only modes with a fixed token count
     # per request fuse: a fused program is keyed by every field's live shape, and
     # prompt lengths would make one per combination, which warm-up cannot cover.
-    mode = forward_batch.forward_mode
-    fuse = (
-        mode.is_decode()
-        or mode.is_idle()
-        or mode.is_target_verify()
-        or mode.is_draft_extend_v2()
-    )
+    fuse = _fuses_padding(forward_batch.forward_mode)
+    assert fuse or not dp_device_counts
     with fused_eager_ops(fuse) as fused:
+        if dp_device_counts:
+            _dp_attn_device_counts(forward_batch)
         if pad_t is not None:
             _pad_token_fields(forward_batch, pad_t, is_draft_extend_v2)
         for field in _BS_FIELDS:
@@ -730,8 +834,11 @@ def _pad_batch_fields(
                 *(getattr(forward_batch, field, None) for field in _TOKEN_FIELDS),
                 *(getattr(forward_batch, field, None) for field in _BS_FIELDS),
                 getattr(spec_info, "hidden_states", None),
+                *(getattr(forward_batch, field, None) for field in _DP_COUNT_FIELDS),
             )
         )
+    if dp_device_counts:
+        _log_fused_dp_counts(pad_b, fused)
 
     # Normalize tensor/None values to padded lists so every extend batch
     # presents the same type to the compiled graph (the precompile dummy uses
@@ -1495,4 +1602,23 @@ def build_bucketers(
             name="BatchSizeBucketer", min_val=1, max_val=max_b, power=2
         )
 
+    from sglang.srt.speculative.mixed_verify import mixed_verify_enabled
+
+    if mixed_verify_enabled():
+        check_mixed_verify_grid(token_bucketer, bs_bucketer)
     return token_bucketer, bs_bucketer
+
+
+def check_mixed_verify_grid(t_bucketer: Bucketer, b_bucketer: Bucketer) -> None:
+    """A mixed prefill + verify forward pads its batch dim to the prompt cap plus
+    up to the largest batch bucket of verify requests, and its token dim to at
+    least that; the token grid must reach it."""
+    ext_cap = _extend_batch_cap(t_bucketer, b_bucketer)
+    rows = ext_cap + b_bucketer.max_val
+    if rows > t_bucketer.max_val:
+        raise ValueError(
+            f"Mixed prefill + verify DP steps pad the batch to {rows} rows "
+            f"(extend cap {ext_cap} + batch bucket {b_bucketer.max_val}), above "
+            f"the largest token bucket {t_bucketer.max_val}; raise the prefill "
+            "token ceiling or lower the batch buckets"
+        )

@@ -9,6 +9,21 @@ import torch
 # different query values. Admit only the independently compared verify/prefill
 # buckets; small decode shapes also see little benefit.
 _VALIDATED_TOKENS = frozenset({24, 96, 192, 288, 384, 1024, 2048})
+# c4 verify buckets, admitted with SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS (compared
+# bitwise with the unfused XLA path in test_dsv41_qb_rope, not with the
+# SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL path).
+_SMALL_ROW_TOKENS = frozenset({6, 12})
+
+
+def _admits_tokens(tokens: int) -> bool:
+    if tokens in _VALIDATED_TOKENS:
+        return True
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return (
+        tokens in _SMALL_ROW_TOKENS
+        and tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS.get()
+    )
 
 
 @functools.cache
@@ -47,10 +62,10 @@ def supports_qb_rope(layer, x, positions, table) -> bool:
 
     scale = linear.weight_scale
     weight = linear.weight
-    return (
+    ok = (
         weight.device == scale.device == positions.device == table.device == x.device
         and x.ndim == 2
-        and x.shape[0] in _VALIDATED_TOKENS
+        and _admits_tokens(x.shape[0])
         and x.shape[1] == 1280
         and x.dtype == torch.bfloat16
         and layer.n_local_heads == 64
@@ -67,3 +82,21 @@ def supports_qb_rope(layer, x, positions, table) -> bool:
         and table.shape[1] in (64, 128)
         and table.dtype == torch.float32
     )
+    if x.ndim == 2 and x.shape[0] in _SMALL_ROW_TOKENS:
+        _log_small_rows(int(x.shape[0]), bool(ok))
+    return ok
+
+
+_LOGGED_SMALL_ROWS: set = set()
+
+
+def _log_small_rows(tokens: int, used: bool) -> None:
+    # Once per traced bucket: whether a 6/12-row verify bucket took the fused path.
+    key = (tokens, used)
+    if key not in _LOGGED_SMALL_ROWS:
+        _LOGGED_SMALL_ROWS.add(key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[dsv41] site=qb_rope_small_rows tokens=%d used=%s", *key
+        )

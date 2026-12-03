@@ -63,6 +63,11 @@ class TpuDsparkDraftWorker(TpuBlockDraftWorker):
         )
         self.mask_token_id = runtime_config.mask_token_id
         self._dspark_model = draft_model
+        from sglang_tpu.models.deepseek_v41.fused_ep_op import (
+            check_draft_fused_ep_engaged,
+        )
+
+        check_draft_fused_ep_engaged(draft_model)
         _attach_target_vocab(
             draft_model=draft_model,
             target_model=cast(nn.Module, target_runner.model),
@@ -72,9 +77,19 @@ class TpuDsparkDraftWorker(TpuBlockDraftWorker):
     def _draft_tp_execution(self) -> DraftTPExecution:
         # As core DSparkWorkerV2: the MoE draft's stages gather over DP and run
         # the target's EP MoE, so it keeps the target placement.
-        if draft_uses_compressed_kv_attention():
-            return DraftTPExecution.TARGET_LAYOUT
-        return super()._draft_tp_execution()
+        from sglang_tpu.models.deepseek_v41.fused_ep_op import (
+            check_draft_fused_ep_layout,
+        )
+
+        execution = (
+            DraftTPExecution.TARGET_LAYOUT
+            if draft_uses_compressed_kv_attention()
+            else super()._draft_tp_execution()
+        )
+        check_draft_fused_ep_layout(
+            target_layout=execution is DraftTPExecution.TARGET_LAYOUT
+        )
+        return execution
 
     def sample_drafts(
         self,
@@ -121,11 +136,5 @@ def _attach_target_vocab(
     embedding = target_input_embedding(target_model)
     if embedding is None:
         draft_model.lm_head = lm_head
-    else:
-        draft_model.attach_shared_modules(embed_tokens=embedding, lm_head=lm_head)
-    if getattr(getattr(draft_model, "config", None), "model_type", None) == "deepseek_v41":
-        from sglang_tpu.models.deepseek_v41.ops.dspark_markov import (
-            prepare_model_for_dsv41_sharded_markov,
-        )
-
-        prepare_model_for_dsv41_sharded_markov(draft_model)
+        return
+    draft_model.attach_shared_modules(embed_tokens=embedding, lm_head=lm_head)

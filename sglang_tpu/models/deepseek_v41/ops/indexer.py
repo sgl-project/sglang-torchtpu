@@ -20,12 +20,14 @@ the Q scale is folded into the FP32 head weights once, inside ``select``.
 
 # PEP 563 must stay off so cpu_export_jax_op sees real jax.Array annotations.
 
+import functools
 from threading import Lock
 
 import jax
 import jax.numpy as jnp
 import torch
 
+from sglang_tpu._logging import get_logger
 from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.cache import (
     PAGE_RECORDS,
     PAGE_ROWS,
@@ -38,6 +40,8 @@ from sglang_tpu.kernels.deepseek_v41.index_selection.selection import (
     select_fp8_indexer_jax,
     select_fp8_prepared,
 )
+
+logger = get_logger(__name__)
 
 INDEX_TOPK = 512
 CANDIDATE_BLOCK_SIZE = 8
@@ -63,6 +67,22 @@ def _write_index_k(
 ) -> jax.Array:
     layout = PackedFP8Layout(pages, page_stride, page_offset, page_size)
     return write_fp8_records((index_k,), records, keys.astype(jnp.bfloat16), layout)[0]
+
+
+def _block_compact() -> bool:
+    """SGLANG_TPU_DSV41_IDX_BLOCK_COMPACT: compact selected ids inside the
+    selection, skipping the redundant sort on the block top-k path."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    on = bool(tpu_envs.SGLANG_TPU_DSV41_IDX_BLOCK_COMPACT.get())
+    if on:
+        _log_block_compact()
+    return on
+
+
+@functools.cache
+def _log_block_compact() -> None:
+    logger.info("[dsv41][idx_block_compact] on: block top-k ids skip the _compact sort")
 
 
 def _compact(ids: jax.Array) -> jax.Array:
@@ -155,7 +175,11 @@ def _select(
             consume,
             True,
             width,
+            compact=_block_compact(),
         )
+        if _block_compact():
+            # Compacted inside the selection; the block top-k path skips the sort.
+            return selected[:, :k], published
         return _compact(selected[:, :k]), published
 
     # A source whose buffer cannot hold every block of a top-k-long context

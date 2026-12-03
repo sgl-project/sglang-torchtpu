@@ -20,6 +20,28 @@ class _UniformTiles:
         self.bq = bq
 
 
+class _ScalarView:
+    """One scalar-prefetch array as a slice of the packed SMEM operand."""
+
+    def __init__(self, ref, offset, shape):
+        self.ref, self.offset, self.shape = ref, offset, shape
+
+    def __getitem__(self, index):
+        if isinstance(index, tuple):
+            row, column = index
+            index = row * self.shape[1] + column
+        return self.ref[self.offset + index]
+
+
+def _scalar_layout(shapes):
+    """Static (offset, shape) of each scalar array inside the packed operand."""
+    layout, offset = [], 0
+    for shape in shapes:
+        layout.append((offset, shape))
+        offset += math.prod(shape)
+    return tuple(layout)
+
+
 def _fill_query_tiles(starts, tiles, total_tokens, bq):
     batch = starts.shape[0] - 1
 
@@ -177,6 +199,10 @@ def _csa2_kernel_impl(
         output_sems,
         kv_sem,
         tile_scratch,
+        staged_sink,
+        staged_rope,
+        staged_scales,
+        staged_sems,
     ) = scratch
     tokens, heads = positions_ref.shape[0], q_hbm.shape[1]
     bq = q_buf.shape[1]
@@ -637,12 +663,33 @@ def _csa2_kernel_impl(
         if not first_tile:
             output_copy(tile - 1, 1 - bank).start()
 
+    # Staged operands arrive in HBM and are copied into VMEM once, overlapping
+    # the first tiles' input DMAs; the kernel then reads them as if resident.
+    staged = []
+    if staged_sink is not None:
+        staged.append((sink_ref, staged_sink))
+        sink_ref = staged_sink
+    if staged_rope is not None:
+        staged.append((rope_hbm, staged_rope))
+        rope_hbm = staged_rope
+    if staged_scales is not None:
+        staged.append((scales_hbm, staged_scales))
+        scales_hbm = staged_scales
+    staged = [
+        pltpu.make_async_copy(source, target, staged_sems.at[i])
+        for i, (source, target) in enumerate(staged)
+    ]
+    for copy in staged:
+        copy.start()
+
     for i in range(4):
 
         @pl.when(i < count)
         def _(*, i=i):
             start(i, i)
 
+    for copy in staged:
+        copy.wait()
     for copy in (*input_copies(0, 0), *swa_copies(0, 0)):
         copy.wait()
     prepare(0, 0, 0)
@@ -743,24 +790,25 @@ def _csa2_kernel_impl(
 
 
 def _csa2_kernel(
-    plan_ref,
-    positions_ref,
-    lengths_ref,
-    pages_ref,
-    bounds_ref,
-    q_hbm,
-    kv_hbm,
-    scales_hbm,
-    swa_hbm,
-    sink_ref,
-    rope_hbm,
     *refs,
     scale: float,
     non_causal: bool,
     query_offset: int,
     owners: str,
+    scalar_layout,
 ) -> None:
     """Use the uniform tile pipeline only after checking every request boundary."""
+    if scalar_layout is None:
+        (plan_ref, positions_ref, lengths_ref, pages_ref, bounds_ref), refs = (
+            refs[:5],
+            refs[5:],
+        )
+    else:
+        plan_ref, positions_ref, lengths_ref, pages_ref, bounds_ref = (
+            _ScalarView(refs[0], offset, shape) for offset, shape in scalar_layout
+        )
+        refs = refs[1:]
+    q_hbm, kv_hbm, scales_hbm, swa_hbm, sink_ref, rope_hbm, *refs = refs
     q_buf = refs[4 if owners == "aliased" else 2 if owners == "new" else 1]
     bq, heads = q_buf.shape[1], q_hbm.shape[1]
     batch, tokens = pages_ref.shape[1], positions_ref.shape[0]
@@ -813,7 +861,14 @@ def _csa2_kernel(
 
 @functools.partial(
     jax.jit,
-    static_argnames=("scale", "compress_ratio", "bq", "query_offset", "new_owners"),
+    static_argnames=(
+        "scale",
+        "compress_ratio",
+        "bq",
+        "query_offset",
+        "new_owners",
+        "packed_operands",
+    ),
 )
 def csa2(
     q: jax.Array,
@@ -835,6 +890,7 @@ def csa2(
     out: jax.Array | None = None,
     kv_out: jax.Array | None = None,
     new_owners: bool = False,
+    packed_operands: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Ragged CSA2 attention with FP32 scales and independent SWA visibility.
 
@@ -854,6 +910,11 @@ def csa2(
     ``main_kv=None`` (with ``main_kv_scale=None``) is SWA-only attention, the
     layers whose compress ratio is 0: the window is the whole key set and the
     kernel moves and computes no main KV.
+
+    ``packed_operands`` passes the five scalar arrays as one SMEM operand, and
+    the sink, RoPE rows and main scales in HBM; the kernel copies them into
+    VMEM itself, so XLA stages one operand before the call instead of seven.
+    Results are bitwise identical.
     """
     has_main = main_kv is not None
     if has_main != (main_kv_scale is not None):
@@ -961,20 +1022,28 @@ def csa2(
         swa_metadata.T,
         bounds.reshape(-1),
     )
+    scalar_layout = None
+    scalar_operands = scalars
+    if packed_operands:
+        scalar_layout = _scalar_layout(tuple(value.shape for value in scalars))
+        scalar_operands = (jnp.concatenate([value.reshape(-1) for value in scalars]),)
     # Reserve three quarters of VMEM for four Q/KV buffers, decoded KV,
     # probabilities and compiler temporaries. Large batches stream metadata.
     metadata_bytes = rope_cache.nbytes + (main_kv_scale.nbytes if has_main else 0)
     resident_metadata = metadata_bytes <= pltpu.get_tpu_info().vmem_capacity_bytes // 4
+    staged_metadata = packed_operands and resident_metadata
     page_size = min(cache_page_size, 64)
     num_pages = 256 // page_size
 
-    metadata_space = pltpu.VMEM if resident_metadata else pltpu.HBM
+    metadata_space = (
+        pltpu.VMEM if resident_metadata and not packed_operands else pltpu.HBM
+    )
     spaces = (
         pltpu.HBM,
         pltpu.HBM if has_main else None,
         metadata_space if has_main else None,
         tuple(pltpu.HBM for _ in banks),
-        pltpu.VMEM,
+        pltpu.HBM if packed_operands else pltpu.VMEM,
         metadata_space,
     )
     inputs = (
@@ -1000,8 +1069,8 @@ def csa2(
     if destinations:
         spaces += (pltpu.HBM, pltpu.HBM)
         inputs += (out, kv_out)
-        # Operand indices count the five scalar-prefetch operands.
-        first = len(scalars) + len(jax.tree.leaves(inputs)) - 2
+        # Operand indices count the scalar-prefetch operands.
+        first = len(scalar_operands) + len(jax.tree.leaves(inputs)) - 2
         aliases = {first: 0, first + 1: 1}
     # BlockSpec alone does not prevent an upstream whole-owner memory-space copy.
     inputs = jax.tree.map(pltpu.with_memory_space_constraint, inputs, spaces)
@@ -1013,11 +1082,12 @@ def csa2(
             non_causal=non_causal,
             query_offset=query_offset,
             owners=owners,
+            scalar_layout=scalar_layout,
         ),
         out_shape=out_shape,
         input_output_aliases=aliases,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=5,
+            num_scalar_prefetch=len(scalar_operands),
             grid=(),
             in_specs=jax.tree.map(
                 lambda space: pl.BlockSpec(memory_space=space), spaces
@@ -1045,6 +1115,14 @@ def csa2(
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.SemaphoreType.DMA((4,)),
                 pltpu.SMEM((tile_capacity * 3,), jnp.int32),
+                pltpu.VMEM((heads, 1), jnp.float32) if packed_operands else None,
+                pltpu.VMEM(rope_cache.shape, jnp.float32) if staged_metadata else None,
+                (
+                    pltpu.VMEM((tokens, 1, 512), jnp.float32)
+                    if staged_metadata and has_main
+                    else None
+                ),
+                pltpu.SemaphoreType.DMA((3,)) if packed_operands else None,
             ),
         ),
         compiler_params=pltpu.CompilerParams(
@@ -1053,6 +1131,6 @@ def csa2(
         ),
         name="csa2",
     )(
-        *scalars,
+        *scalar_operands,
         *inputs,
     )

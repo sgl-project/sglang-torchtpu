@@ -15,6 +15,8 @@ torch_tpu would, and the kernel by dsv41_fused_ep_reference.reference_moe
 """
 
 import ast
+import copy
+import functools
 import inspect
 import os
 import re
@@ -325,8 +327,12 @@ class _Exported:
         self.calls.append(args)
         if self.mesh.shape["ep"] != 1:
             # Several emulated ranks: collect, run the body once afterwards.
+            if len(self.out_specs) == 2:
+                return torch.zeros_like(args[0]), torch.zeros_like(args[-1])
             return torch.zeros_like(args[0])
-        (out,) = [self.fn(*_global_args([args], self.in_specs, self.mesh))]
+        out = self.fn(*_global_args([args], self.in_specs, self.mesh))
+        if isinstance(out, tuple):
+            return tuple(_to_torch(o) for o in out)
         return _to_torch(out)
 
 
@@ -380,6 +386,40 @@ class ReferenceKernel:
             logical_intermediate_size=kw["logical_intermediate_size"],
         )
         return out.astype(x.dtype)
+
+
+class PlacedReferenceKernel(ReferenceKernel):
+    """The static-placement contract: weights in physical-slot order,
+    ``expert_slot[e, 0]`` the slot of logical expert e; ``expert_load`` returns
+    ``(out, load + routed rows per slot)``. Computed by undoing the placement
+    and running the logical-order reference."""
+
+    def __call__(self, x, w1, w2, w1_scale, w2_scale, gating, **kw):
+        slot = kw.pop("expert_slot", None)
+        load = kw.pop("expert_load", None)
+        assert slot is not None and slot.shape == (gating.shape[1], 1)
+        phys_of = slot[:, 0]  # logical expert -> physical slot
+        self.calls.append(dict(kw, w1=w1, w2=w2, expert_slot=slot))
+        # Dequantize in slot order, then gather (no gather on float4 arrays).
+        out = ref.reference_moe(
+            x,
+            gating,
+            ref.dequantize_kernel_layout(w1, w1_scale)[phys_of],
+            ref.dequantize_kernel_layout(w2, w2_scale)[phys_of],
+            kw["score_bias"],
+            topk=kw["topk"],
+            renormalize=kw["renormalize"],
+            routed_scaling_factor=kw["routed_scaling_factor"],
+            logical_intermediate_size=kw["logical_intermediate_size"],
+        ).astype(x.dtype)
+        if load is None:
+            return out
+        scores = jnp.sqrt(jax.nn.softplus(gating)) + kw["score_bias"]
+        ids = jax.lax.top_k(scores, kw["topk"])[1]
+        real = jnp.isfinite(gating).any(axis=-1)
+        phys = phys_of[ids]
+        hits = (phys[..., None] == jnp.arange(gating.shape[1])) & real[:, None, None]
+        return out, load + hits.sum(axis=(0, 1)).astype(load.dtype)
 
 
 class MaxLen:
@@ -733,7 +773,7 @@ def test_global_requirements():
     ]
 
 
-def test_layer_requirements_and_skips(monkeypatch):
+def test_layer_requirements_and_skips():
     gate, shared = _parts(torch.bfloat16)
     gmm = _gmm_prepared(E, H, I)
     check = op_mod.unmet_layer_requirements
@@ -766,14 +806,15 @@ def test_layer_requirements_and_skips(monkeypatch):
         "fp32 correction bias over every routed expert"
     ]
 
-    # Hash layers always keep gmm_v2; a refused layer raises.
-    moe = _moe(gmm, gate, shared)
-    moe.is_hash = True
-    assert not op_mod.prepare_moe_layer_for_fused_ep(
-        moe, ep=1, ep_rank=0, multimodal_enabled=False
-    )
-    assert moe.experts.w13_weight.numel() > 0
-    assert moe.dp_local_forward is None
+    # Hash and draft layers keep gmm_v2; a refused layer raises.
+    for attr in ("is_hash", "is_nextn"):
+        moe = _moe(gmm, gate, shared)
+        setattr(moe, attr, True)
+        assert not op_mod.prepare_moe_layer_for_fused_ep(
+            moe, ep=1, ep_rank=0, multimodal_enabled=False
+        )
+        assert moe.experts.w13_weight.numel() > 0
+        assert moe.dp_local_forward is None
     with pytest.raises(ValueError, match="SGLANG_SHARED_EXPERT_TP1"):
         op_mod.prepare_moe_layer_for_fused_ep(
             _moe(gmm, gate, shared, tp1=False),
@@ -827,19 +868,19 @@ def test_prepare_model_checks_and_counts(monkeypatch):
 
     monkeypatch.setattr(rc, "get_exec", lambda: _exec())
     with op_mod.kernel_override(None):
-        assert op_mod.prepare_model_for_dsv41_fused_ep(model) == 3
+        assert op_mod.prepare_model_for_dsv41_fused_ep(model) == 2
     assert [getattr(m, op_mod.READY_ATTR, False) for m in layers] == [
         False,
         True,
         True,
-        True,
+        False,
     ]
     # Only prepared layers take the seam in _run_moe_ffn_dp_sync; hash-routed
-    # layers keep their gmm_v2 experts while DSpark draft layers (is_nextn)
-    # are prepared alongside target layers.
-    assert hashed.experts.w13_weight.numel() > 0
-    assert hashed.dp_local_forward is None
-    for m in layers[1:]:
+    # and draft layers keep their gmm_v2 experts.
+    for m in (hashed, draft):
+        assert m.experts.w13_weight.numel() > 0
+        assert m.dp_local_forward is None
+    for m in layers[1:3]:
         assert m.dp_local_forward.func is op_mod.forward_fused_ep_moe
         assert m.dp_local_forward.args == (m,)
     # A model without V4.1 MoE layers (e.g. a draft) is left alone.
@@ -1065,6 +1106,127 @@ def test_two_ranks_against_gathered_current_path(cpu_op):
         )
 
 
+# --------------------------------------------------------------------------- #
+# Static expert placement (expert_layout): a permuted layer gives the same
+# output as the contiguous one.
+# --------------------------------------------------------------------------- #
+class PlacedExperts(FakeExperts):
+    """A rank's experts in layout slot order, as the placed loader stores them."""
+
+    def __init__(self, gmm, experts, rank):
+        torch.nn.Module.__init__(self)
+        from sglang_tpu.models.deepseek_v41 import expert_layout
+
+        for name, value in gmm.items():
+            local = torch.from_numpy(np.ascontiguousarray(value[list(experts)]))
+            self.register_parameter(
+                name, torch.nn.Parameter(local.clone(), requires_grad=False)
+            )
+        self.num_local_experts = len(experts)
+        self.quant_method = SimpleNamespace(is_fp4_expert=True)
+        self.layer_id = 3
+        setattr(self, expert_layout.LAYOUT_RANK_ATTR, rank)
+        setattr(self, expert_layout.FILLED_ATTR, set(range(len(experts))))
+
+
+_LAYOUT = {3: [[3, 0], [1, 2]]}  # rank 0 holds experts 3, 0; rank 1 holds 1, 2
+
+
+def _two_rank_routed(cpu_op, kernel, make_experts, *, real=(5, 3)):
+    dtype = torch.bfloat16
+    gmm = _gmm_prepared(E, H, I)
+    gate, shared = _parts(dtype, seed=4)
+    g = torch.Generator().manual_seed(11)
+    t_local = 8
+    xs = [torch.randn(t_local, H, generator=g).to(dtype) for _ in range(2)]
+    with op_mod.kernel_override(kernel):
+        for rank in range(2):
+            # Each rank owns its router (gate routing permutes it in place).
+            moe = FakeMoE(
+                _config(), copy.deepcopy(gate), make_experts(gmm, rank), shared
+            )
+            assert op_mod.prepare_moe_layer_for_fused_ep(
+                moe, ep=2, ep_rank=rank, multimodal_enabled=False
+            )
+            fb = SimpleNamespace(
+                num_token_non_padded=torch.tensor(real[rank], dtype=torch.int32),
+                global_num_tokens_cpu=[t_local, t_local],
+                dp_padding_mode=MaxLen(),
+            )
+            moe.dp_local_forward(xs[rank], fb, input_ids=None)
+        exported = cpu_op[-1]
+        routed = exported.fn(
+            *_global_args(exported.calls, exported.in_specs, exported.mesh)
+        )
+    return exported, routed
+
+
+def test_placed_layer_matches_contiguous(cpu_op, monkeypatch):
+    from sglang_tpu.models.deepseek_v41 import expert_layout
+
+    monkeypatch.setattr(expert_layout, "active_layout", lambda: _LAYOUT)
+    _, want = _two_rank_routed(
+        cpu_op,
+        ReferenceKernel(),
+        lambda gmm, rank: FakeExperts(gmm, 2 * rank, 2),
+    )
+    kernel = PlacedReferenceKernel()
+    exported, got = _two_rank_routed(
+        cpu_op,
+        kernel,
+        lambda gmm, rank: PlacedExperts(gmm, _LAYOUT[3][rank], rank),
+    )
+    assert exported.name.endswith("_placed")
+    assert inspect.signature(exported.fn).return_annotation is jax.Array
+    assert exported.in_specs == (P("ep"),) * 6 + (P(), P("ep"), P())
+    # Both ranks pass the same replicated table: logical e -> physical slot.
+    for args in exported.calls:
+        assert args[8].tolist() == [[1], [2], [3], [0]]
+    np.testing.assert_array_equal(
+        np.asarray(kernel.calls[0]["expert_slot"]), [[1], [2], [3], [0]]
+    )
+    got, want = np.asarray(got, np.float32), np.asarray(want, np.float32)
+    np.testing.assert_array_equal(_bits(got), _bits(want))
+
+
+def test_placed_layer_refuses_incomplete_load(cpu_op, monkeypatch):
+    from sglang_tpu.models.deepseek_v41 import expert_layout
+
+    monkeypatch.setattr(expert_layout, "active_layout", lambda: _LAYOUT)
+    gmm = _gmm_prepared(E, H, I)
+    gate, shared = _parts(torch.bfloat16, seed=4)
+    experts = PlacedExperts(gmm, _LAYOUT[3][0], 0)
+    getattr(experts, expert_layout.FILLED_ATTR).discard(1)
+    moe = FakeMoE(_config(), gate, experts, shared)
+    with op_mod.kernel_override(PlacedReferenceKernel()):
+        with pytest.raises(ValueError, match="1 of 2 layout slots"):
+            op_mod.prepare_moe_layer_for_fused_ep(
+                moe, ep=2, ep_rank=0, multimodal_enabled=False
+            )
+
+
+def test_gate_routing_layout_matches_contiguous(cpu_op, monkeypatch):
+    """ "gate" routing: the router rows and score bias move to slot order and
+    the default (unplaced) op runs; outputs equal the contiguous layer's."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41 import expert_layout
+
+    monkeypatch.setattr(expert_layout, "active_layout", lambda: _LAYOUT)
+    _, want = _two_rank_routed(
+        cpu_op, ReferenceKernel(), lambda gmm, rank: FakeExperts(gmm, 2 * rank, 2)
+    )
+    with tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_LAYOUT_ROUTING.override("gate"):
+        exported, got = _two_rank_routed(
+            cpu_op,
+            ReferenceKernel(),
+            lambda gmm, rank: PlacedExperts(gmm, _LAYOUT[3][rank], rank),
+        )
+    assert not exported.name.endswith("_placed")
+    assert exported.in_specs == (P("ep"),) * 6 + (P(), P("ep"))
+    got, want = np.asarray(got, np.float32), np.asarray(want, np.float32)
+    np.testing.assert_array_equal(_bits(got), _bits(want))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
 
@@ -1127,3 +1289,796 @@ def test_set_live_verify_rows(monkeypatch):
     none = SimpleNamespace(num_token_non_padded=None)
     op_mod.set_live_verify_rows(none, 6)
     assert none.num_token_non_padded is None
+
+
+def test_push_options_k512_from_envs_k32z_unchanged(monkeypatch):
+    for name in fe.PUSH_ENV_OPTIONS:
+        monkeypatch.delenv(
+            f"SGLANG_TPU_DSV41_FUSED_EP_PUSH_{name.upper()}", raising=False
+        )
+    tuned = fe.tuned_push_options(48)
+    # K32Z: upstream's options, byte for byte (its program is upstream's).
+    assert fe.push_options(fe.EXPERT_FORMAT_K32Z, 48) == tuned
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_COMBINE", "0")
+    assert fe.push_options(fe.EXPERT_FORMAT_K32Z, 48) == tuned
+    monkeypatch.delenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_COMBINE")
+    # K512: the same keys plus the fast paths; dispatch_ahead 25.
+    k512 = fe.push_options(fe.EXPERT_FORMAT_K512, 48)
+    assert set(k512) == set(tuned) | set(fe.PUSH_ENV_OPTIONS)
+    assert {k: v for k, v in k512.items() if k != "dispatch_ahead"} == {
+        **{k: v for k, v in tuned.items() if k != "dispatch_ahead"},
+        "onehot_scale_slab": True,
+        "pair_kernel": True,
+        "wide_pair_kernel": True,
+        "decode_combine": True,
+        "large_schedule_min_rows": 0,
+        "split_exchange": False,
+    }
+    assert k512["dispatch_ahead"] == 25
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DISPATCH_AHEAD", "48")
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAIR_KERNEL", "0")
+    k512 = fe.push_options(fe.EXPERT_FORMAT_K512, 48)
+    assert k512["dispatch_ahead"] == 48 and k512["pair_kernel"] is False
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_SPLIT_EXCHANGE", "1")
+    assert fe.push_options(fe.EXPERT_FORMAT_K512, 48)["split_exchange"] is True
+    assert "split_exchange" not in fe.push_options(fe.EXPERT_FORMAT_K32Z, 48)
+
+
+def _pad_key(fmt, dispatch, bound=0):
+    return op_mod._op_key(
+        2, TOPK, True, SCALE, I, "ep", fmt, 4, dispatch, bound or fe.PUSH_MAX_ROWS
+    )
+
+
+def test_push_pad_rows_buckets(monkeypatch):
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS", "16,32,48")
+    k512, k32z = fe.EXPERT_FORMAT_K512, fe.EXPERT_FORMAT_K32Z
+    push = _pad_key(k512, fe.DISPATCH_PUSH)
+    assert [op_mod.push_pad_rows(t, push) for t in (6, 12, 16, 24, 48, 96, 512)] == [
+        16,
+        16,
+        16,
+        32,
+        48,
+        96,
+        512,
+    ]
+    assert op_mod.push_pad_rows(6, _pad_key(k512, fe.DISPATCH)) == 6
+    assert op_mod.push_pad_rows(6, (2, TOPK, True, SCALE, I, "ep")) == 6
+    assert op_mod.push_pad_rows(6, _pad_key(k32z, fe.DISPATCH_PUSH)) == 6
+    assert op_mod.push_pad_rows(6, _pad_key(k512, fe.DISPATCH_AUTO, 1024)) == 16
+    assert op_mod.push_pad_rows(6, _pad_key(k512, fe.DISPATCH_AUTO, 8)) == 6
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS", "")
+    assert op_mod.push_pad_rows(6, push) == 6
+
+
+def test_push_pad_rows_pads_the_op_and_slices(monkeypatch):
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS", "16")
+    t, e = 6, 8
+    moe = SimpleNamespace(
+        **{
+            op_mod._KEY_ATTR: _pad_key(fe.EXPERT_FORMAT_K512, fe.DISPATCH_PUSH),
+            op_mod._DRAFT_ATTR: False,
+            op_mod._LARGE_KEY_ATTR: None,
+        },
+        _forward_shared_experts=lambda h: torch.ones_like(h),
+    )
+    fb = SimpleNamespace(dp_padding_mode=MaxLen(), global_num_tokens_cpu=[t, t])
+    gating = torch.randn(t, e)
+    gating[5] = float("-inf")  # a padding row of the batch itself
+    monkeypatch.setattr(op_mod, "local_gating_logits", lambda m, h, n: gating)
+    monkeypatch.setattr(op_mod, "real_row_count", lambda fb: None)
+    seen = {}
+
+    def fake_apply(m, h, g, *, key):
+        seen["shape"] = (tuple(h.shape), tuple(g.shape))
+        seen["pad_inf"] = bool(torch.isneginf(g[t:]).all())
+        return h * 2 * torch.isfinite(g[:, :1])
+
+    monkeypatch.setattr(op_mod, "apply_fused_ep", fake_apply)
+    h = torch.randn(t, H)
+    out = op_mod.forward_fused_ep_moe(moe, h, fb)
+    assert seen["shape"] == ((16, H), (16, e)) and seen["pad_inf"]
+    ref = h * 2 * torch.isfinite(gating[:, :1]) + 1
+    assert out.shape == (t, H) and torch.equal(out, ref)
+
+
+def test_push_large_schedule_options():
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import layer_k512 as L
+
+    assert L.large_schedule_options(2048, 0) == {}
+    assert L.large_schedule_options(512, 1024) == {}
+    assert L.large_schedule_options(1024, 1024) == L.LARGE_SCHEDULE
+    assert L.large_schedule_options(2048, 1024) == dict(
+        early_ship=2, defer_push=True, run_sems=8, self_direct=True
+    )
+
+
+def test_push_options_accept_every_env_forwarded_option():
+    """Every push option fused_ep forwards from an env passes fused_ep_moe_v2's
+    push_options check (large_schedule_min_rows once failed it and halted every
+    rank at boot)."""
+    from sglang_tpu.models.deepseek_v41 import fused_ep
+    from sglang_tpu.moe.pallas.fused_moe_v2 import layer as v2
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import PUSH_OPTIONS
+
+    forwarded = set(fused_ep.PUSH_ENV_OPTIONS)
+    assert "large_schedule_min_rows" in forwarded
+    assert forwarded <= set(PUSH_OPTIONS), sorted(forwarded - set(PUSH_OPTIONS))
+    options = {name: 0 for name in forwarded}
+    assert (
+        v2._check_dispatch(
+            "push",
+            push_options=options,
+            shared_expert=None,
+            shared_limit=None,
+            stage="fused",
+            routed=None,
+            gather_positions=None,
+        )
+        == options
+    )
+
+
+def test_shared_inop_key_and_name():
+    base = (8, TOPK, True, SCALE, I, "ep")
+    plain = op_mod._op_key(*base, dispatch=fe.DISPATCH_PUSH)
+    shared = op_mod._op_key(*base, dispatch=fe.DISPATCH_PUSH, shared_limit=10.0)
+    assert not op_mod.key_has_shared(plain) and len(plain) == 10
+    assert op_mod.key_has_shared(shared) and len(shared) == 13
+    assert shared[10:] == (False, False, 10.0)
+    name = op_mod._op_name(*base, dispatch=fe.DISPATCH_PUSH, shared_limit=10.0)
+    assert name.endswith("_sh10") and name != op_mod._op_name(
+        *base, dispatch=fe.DISPATCH_PUSH
+    )
+    placed = op_mod._op_key(
+        *base, dispatch=fe.DISPATCH_PUSH, placed=True, shared_limit=10.0
+    )
+    assert placed[10:] == (True, False, 10.0)
+
+
+def test_shared_inop_forward_skips_the_outside_add(monkeypatch):
+    t = 6
+    key = op_mod._op_key(
+        2, TOPK, True, SCALE, I, "ep", dispatch=fe.DISPATCH_PUSH, shared_limit=10.0
+    )
+    moe = SimpleNamespace(
+        **{
+            op_mod._KEY_ATTR: key,
+            op_mod._DRAFT_ATTR: False,
+            op_mod._LARGE_KEY_ATTR: None,
+        },
+        _forward_shared_experts=lambda h: pytest.fail("outside shared add ran"),
+    )
+    fb = SimpleNamespace(dp_padding_mode=MaxLen(), global_num_tokens_cpu=[t, t])
+    monkeypatch.setattr(
+        op_mod, "local_gating_logits", lambda m, h, n: torch.zeros(t, 8)
+    )
+    monkeypatch.setattr(op_mod, "real_row_count", lambda fb: None)
+    monkeypatch.setattr(op_mod, "apply_fused_ep", lambda m, h, g, *, key: h * 3)
+    h = torch.randn(t, H)
+    assert torch.equal(op_mod.forward_fused_ep_moe(moe, h, fb), h * 3)
+
+
+def test_shared_inop_operands_and_limit_checks():
+    k, n_inter = 64, 32
+
+    def lin(kk, nn, block=None):
+        return SimpleNamespace(
+            weight=torch.zeros(kk, nn, dtype=torch.float8_e4m3fn),
+            weight_scale=torch.ones(nn, 1, dtype=torch.float32),
+            weight_block_size=block,
+        )
+
+    mlp = SimpleNamespace(
+        swiglu_limit=10.0, gate_up_proj=lin(k, 2 * n_inter), down_proj=lin(n_inter, k)
+    )
+    moe = SimpleNamespace(shared_experts=mlp)
+    assert op_mod.shared_inop_limit(moe) == 10.0
+    w13, s13, w2, s2 = op_mod.shared_inop_operands(moe)
+    assert w13.shape == (k, 2 * n_inter) and s13.shape == (2 * n_inter,)
+    assert w2.shape == (n_inter, k) and s2.shape == (k,)
+    mlp.down_proj = lin(n_inter, k, block=[128, 128])
+    with pytest.raises(ValueError, match="block-FP8"):
+        op_mod.shared_inop_limit(moe)
+    mlp.down_proj = lin(n_inter, k)
+    mlp.swiglu_limit = None
+    with pytest.raises(ValueError, match="swiglu_limit"):
+        op_mod.shared_inop_limit(moe)
+
+
+# --------------------------------------------------------------------------- #
+# The DSpark drafter on fused EP (SGLANG_TPU_DSV41_DRAFT_FUSED_EP).
+# --------------------------------------------------------------------------- #
+def test_draft_switch_prerequisites_fail_at_startup(monkeypatch):
+    """The draft switch without fused EP or without live-row masking fails at
+    startup; off, it adds no requirement."""
+    monkeypatch.setenv("SGLANG_SHARED_EXPERT_TP1", "1")
+    monkeypatch.delenv("SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS", raising=False)
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP", "1")
+    monkeypatch.delenv("SGLANG_TPU_DSV41_FUSED_EP", raising=False)
+    with pytest.raises(ValueError, match="needs SGLANG_TPU_DSV41_FUSED_EP=1"):
+        op_mod.check_dsv41_fused_ep_env()
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP", "1")
+    with pytest.raises(ValueError, match="FUSED_EP_LIVE_ROWS=1"):
+        op_mod.check_dsv41_fused_ep_env()
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS", "1")
+    op_mod.check_dsv41_fused_ep_env()
+    monkeypatch.delenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP")
+    monkeypatch.delenv("SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS")
+    op_mod.check_dsv41_fused_ep_env()
+
+
+def test_draft_switch_needs_target_layout(monkeypatch):
+    """TpuDsparkDraftWorker refuses the switch for a SINGLE_GROUP drafter before
+    any draft weight loads."""
+    from sglang.srt.configs.draft_parallel import DraftTPExecution
+    from sglang_tpu.experimental.speculative.dspark import dspark_draft_worker
+
+    worker = object.__new__(dspark_draft_worker.TpuDsparkDraftWorker)
+    for compressed_kv, switch, want in (
+        (False, "0", DraftTPExecution.SINGLE_GROUP),
+        (True, "1", DraftTPExecution.TARGET_LAYOUT),
+        (False, "1", None),
+    ):
+        monkeypatch.setattr(
+            dspark_draft_worker,
+            "draft_uses_compressed_kv_attention",
+            lambda value=compressed_kv: value,
+        )
+        monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP", switch)
+        if want is None:
+            with pytest.raises(ValueError, match="TARGET_LAYOUT"):
+                worker._draft_tp_execution()
+        else:
+            assert worker._draft_tp_execution() is want
+
+
+def test_draft_only_model_skips_global_requirements(monkeypatch):
+    """With the draft switch off, a drafter whose every MoE layer is skipped
+    must load under any draft scope: its SINGLE_GROUP parallel state (attention
+    TP 8, DP 1) fails the global requirements, which must not be read."""
+    import sglang.srt.runtime_context as rc
+
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP", "1")
+    monkeypatch.delenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP", raising=False)
+    monkeypatch.setattr(op_mod, "_build_op", lambda *key: pytest.fail("op built"))
+    single_group = _parallel(attn_tp_size=8, attn_dp_size=1)
+    monkeypatch.setattr(rc, "get_parallel", lambda: single_group)
+    monkeypatch.setattr(rc, "get_exec", lambda: _exec())
+    gate, shared = _parts(torch.bfloat16)
+    gmm = _gmm_prepared(E, H, I)
+    stages = [_moe(gmm, gate, shared, layer_id=i) for i in range(3)]
+    for stage in stages:
+        stage.is_nextn = True
+    assert op_mod.prepare_model_for_dsv41_fused_ep(torch.nn.ModuleList(stages)) == 0
+    for stage in stages:
+        assert stage.dp_local_forward is None
+        assert stage.experts.w13_weight.numel() > 0
+
+
+def _layout_model(monkeypatch):
+    import sglang.srt.layers.moe.fused_moe_triton.layer as layer_mod
+
+    class FakeFusedMoE(torch.nn.Module):
+        def __init__(self, layer_id):
+            super().__init__()
+            self.layer_id = layer_id
+            self.moe_ep_size, self.moe_ep_rank = 2, 1
+            self.num_experts = 8
+            self.num_fused_shared_experts = 0
+
+    monkeypatch.setattr(layer_mod, "FusedMoE", FakeFusedMoE)
+    gate, shared = _parts(torch.bfloat16)
+    target = FakeMoE(_config(), gate, FakeFusedMoE(0), shared, layer_id=0)
+    draft = FakeMoE(_config(), gate, FakeFusedMoE(0), shared, layer_id=0)
+    draft.is_nextn = True
+    # Any family's NextN MoE, not only V4.1's.
+    other = FakeMoE(
+        _config(model_type="glm4_moe"), gate, FakeFusedMoE(0), shared, layer_id=0
+    )
+    other.is_nextn = True
+    return target, draft, other, torch.nn.ModuleList([target, draft, other])
+
+
+def test_layout_tags_target_layers_only(monkeypatch):
+    """With the draft fused-EP switch on, draft stages reuse target layer ids
+    (stage i is layer i) and a listed id must not place the draft's experts,
+    which load in logical order."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41 import expert_layout as el
+
+    target, draft, other, model = _layout_model(monkeypatch)
+    layout = {0: [[5, 0, 7, 2], [1, 6, 3, 4]]}
+    with tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP.override(True):
+        assert el.tag_target_layers(model, layout) == 1
+    assert getattr(target.experts, el.LAYOUT_RANK_ATTR) == 1
+    assert not hasattr(draft.experts, el.LAYOUT_RANK_ATTR)
+    assert not hasattr(other.experts, el.LAYOUT_RANK_ATTR)
+
+
+def test_layout_tagging_unchanged_with_the_draft_switch_off(monkeypatch):
+    """Default off must keep the base tagging byte-identical: every listed
+    FusedMoE is tagged, NextN or not."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41 import expert_layout as el
+
+    target, draft, other, model = _layout_model(monkeypatch)
+    layout = {0: [[5, 0, 7, 2], [1, 6, 3, 4]]}
+    with tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP.override(False):
+        assert el.tag_target_layers(model, layout) == 3
+    for m in (target, draft, other):
+        assert getattr(m.experts, el.LAYOUT_RANK_ATTR) == 1
+
+
+def _draft_block_batch(monkeypatch, *, live_bs, padded_bs, width, dp):
+    """The ForwardBatch TpuBlockSpecWorker._forward_draft_block hands the draft
+    runner (forward_draft_rows), with the DP metadata the compile policy sets
+    under attention DP."""
+    import sglang_tpu.compilation.decoder_compile_policy as dcp
+    from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
+    from sglang_tpu.experimental.speculative import draft_forward
+    from sglang_tpu.experimental.speculative.spec_types import (
+        DraftBlockInputs,
+        TpuSpecVerifyInput,
+    )
+
+    policy = SimpleNamespace(
+        _dp_count_tensor=lambda field, counts: torch.tensor(counts)
+    )
+
+    def set_bucket_dp_metadata(fb, *, runner, num_tokens, bs, mode):
+        DecoderTpuCompilePolicy.set_dp_attention_metadata(
+            policy, fb, num_tokens, bs, mode
+        )
+
+    monkeypatch.setattr(draft_forward, "set_bucket_dp_metadata", set_bucket_dp_metadata)
+    monkeypatch.setattr(draft_forward, "enable_num_token_non_padded", lambda: True)
+    monkeypatch.setattr(dcp, "dp_gather_width", lambda: dp)
+    rows = padded_bs * width
+    zeros = functools.partial(torch.zeros, dtype=torch.int64)
+    verify_input = TpuSpecVerifyInput(
+        verify_cache_candidates=None,
+        verify_cache_candidates_cpu=None,
+        committed_lens=None,
+        committed_lens_cpu=None,
+        req_pool_indices=zeros(padded_bs),
+        req_pool_indices_cpu=zeros(padded_bs),
+        seq_lens_cpu=torch.full((live_bs,), 10, dtype=torch.int64),
+        host_len_slack=0,
+        future_indices=None,
+    )
+    inputs = DraftBlockInputs(
+        input_ids=zeros(rows),
+        positions=zeros(rows),
+        cache_locs=zeros(rows),
+        seq_lens=zeros(padded_bs),
+        extend_prefix_lens=torch.zeros(padded_bs, dtype=torch.int32),
+        extend_seq_lens=torch.zeros(padded_bs, dtype=torch.int32),
+    )
+    seen = []
+    runner = SimpleNamespace(
+        forward=lambda fb: seen.append(fb) or SimpleNamespace(logits_output=None)
+    )
+    draft_forward.forward_draft_rows(
+        draft_runner=runner,
+        spec_algorithm=None,
+        inputs=inputs,
+        req_pool_indices=zeros(padded_bs),
+        verify_input=verify_input,
+        offset=0,
+        width=width,
+        spec_info=None,
+        capture_hidden_mode=None,
+    )
+    return seen[0]
+
+
+@pytest.mark.parametrize("live_bs", [3, 0], ids=["live", "idle_rank"])
+def test_draft_block_batch_masks_all_but_live_rows(monkeypatch, live_bs):
+    """A draft layer routes only live requests x draft width rows (0 on an idle
+    rank) of its [padded bs x width] rows, and every rank runs that row count;
+    no verify count is carried onto the draft batch."""
+    padded_bs, width, dp = 8, 5, 4
+    fb = _draft_block_batch(
+        monkeypatch, live_bs=live_bs, padded_bs=padded_bs, width=width, dp=dp
+    )
+    t_local = padded_bs * width
+    op_mod.check_equal_dp_rows(t_local, fb, dp)
+    assert op_mod.LIVE_VERIFY_ROWS_ATTR not in fb.__dict__
+    assert fb.global_num_token_non_padded is None  # never re-derived
+    live = op_mod.draft_live_rows(fb)
+    assert int(live) == live_bs * width
+    gate, shared = _parts(torch.bfloat16)
+    moe = _moe(_gmm_prepared(E, H, I), gate, shared)
+    logits = op_mod.local_gating_logits(
+        moe, torch.randn(t_local, H, dtype=torch.bfloat16), live
+    )
+    finite_rows = torch.isfinite(logits).all(-1)
+    assert finite_rows[: live_bs * width].all()
+    assert torch.isneginf(logits[live_bs * width :]).all()
+
+
+def test_draft_layer_refuses_unmasked_forward(monkeypatch):
+    t = 6
+    moe = SimpleNamespace(
+        **{
+            op_mod._KEY_ATTR: (2, TOPK, True, SCALE, I, "ep"),
+            op_mod._DRAFT_ATTR: True,
+            op_mod._LARGE_KEY_ATTR: None,
+        }
+    )
+    fb = SimpleNamespace(
+        dp_padding_mode=MaxLen(),
+        global_num_tokens_cpu=[t, t],
+        num_token_non_padded=None,
+    )
+    monkeypatch.setattr(op_mod, "_get_op", lambda *k: pytest.fail("op called"))
+    with pytest.raises(RuntimeError, match="no live row count"):
+        op_mod.forward_fused_ep_moe(moe, torch.randn(t, H), fb)
+
+
+def _draft_push_moe(monkeypatch, shared_limit):
+    key = op_mod._op_key(
+        2, 3, True, SCALE, I, "ep", dispatch=fe.DISPATCH_PUSH, shared_limit=shared_limit
+    )
+    moe = SimpleNamespace(
+        **{
+            op_mod.READY_ATTR: True,
+            op_mod._KEY_ATTR: key,
+            op_mod._DRAFT_ATTR: True,
+            op_mod._LARGE_KEY_ATTR: op_mod._all_gather_key(key),
+        },
+        layer_id=1,
+        _forward_shared_experts=lambda h: torch.ones_like(h),
+    )
+    return moe, key
+
+
+def test_draft_rows_above_push_max_take_the_all_gather_op(monkeypatch, caplog):
+    """Draft forwards above PUSH_MAX_ROWS rows per rank run the all-gather op on
+    the same weights and add the shared expert outside; at or below, the push
+    op with its in-op shared expert. A target push layer pushes every size."""
+    monkeypatch.setattr(fe, "PUSH_MAX_ROWS", 8)
+    moe, push_key = _draft_push_moe(monkeypatch, shared_limit=10.0)
+    monkeypatch.setattr(op_mod, "draft_live_rows", lambda fb: None)
+    monkeypatch.setattr(
+        op_mod, "local_gating_logits", lambda m, h, n: torch.zeros(h.shape[0], 8)
+    )
+    keys = []
+
+    def fake_apply(m, h, g, *, key):
+        keys.append(key)
+        return h * 3
+
+    monkeypatch.setattr(op_mod, "apply_fused_ep", fake_apply)
+    monkeypatch.setattr(op_mod, "_DRAFT_LOGGED", set())
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    caplog.set_level("INFO", op_mod.logger.name)
+    for t, want_key, want_add in ((8, push_key, 0), (16, None, 1)):
+        fb = SimpleNamespace(
+            dp_padding_mode=MaxLen(),
+            global_num_tokens_cpu=[t, t],
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            global_num_token_non_padded_cpu=t,
+        )
+        h = torch.randn(t, H)
+        out = op_mod.forward_fused_ep_moe(moe, h, fb)
+        assert torch.equal(out, h * 3 + want_add)
+    all_gather = op_mod._all_gather_key(push_key)
+    assert keys == [push_key, all_gather]
+    # Trace-time engagement: the op's row count, no traced live count.
+    assert [
+        r.getMessage() for r in caplog.records if "draft_fused_ep" in r.message
+    ] == [
+        "[moe] site=dsv41_draft_fused_ep layer=1 mode=decode t_local=8 op_rows=8 "
+        "used=True reason=push+shared_inop",
+        "[moe] site=dsv41_draft_fused_ep layer=1 mode=decode t_local=16 op_rows=16 "
+        "used=True reason=all_gather (push rows > PUSH_MAX_ROWS 8)",
+    ]
+    assert len(all_gather) == 6 and not op_mod.key_has_shared(all_gather)
+    assert all_gather[:6] == push_key[:6]  # same op geometry and weights
+    # Push padding counts: 4 rows padded past the limit take the all-gather op.
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS", "12")
+    assert op_mod._forward_key(moe, 4) == all_gather
+    # A target push layer (no all-gather key) pushes every size.
+    target = SimpleNamespace(
+        **{op_mod._KEY_ATTR: push_key, op_mod._LARGE_KEY_ATTR: None}
+    )
+    assert op_mod._forward_key(target, 16) == push_key
+
+
+def test_draft_program_inventory(monkeypatch, caplog):
+    """One fused EP op shape per draft block warmup (padded bs x draft width),
+    so the draft warmups compile every draft program; above PUSH_MAX_ROWS the
+    all-gather op."""
+    moe, push_key = _draft_push_moe(monkeypatch, shared_limit=10.0)
+    model = torch.nn.Module()
+    model.modules = lambda: iter([model, moe])
+    width = 5
+    counts = [bs * width for bs in (8, 16, 24, 32, 40, 48, 64)]
+    inventory = op_mod.draft_program_inventory(model, counts + [fe.PUSH_MAX_ROWS + 8])
+    push_name = op_mod._op_name(*push_key)
+    # The host-side engagement line (the compiled forward logs nothing).
+    with caplog.at_level("INFO", op_mod.logger.name):
+        op_mod.log_draft_programs(model, [40])
+    assert [
+        r.getMessage() for r in caplog.records if "draft_fused_ep" in r.message
+    ] == [
+        "[moe] site=dsv41_draft_fused_ep layer=1 mode=decode t_local=40 op_rows=40 "
+        f"used=True reason=push+shared_inop op={push_name}"
+    ]
+    assert inventory[:-1] == [(t, t, push_name) for t in counts]
+    assert inventory[-1] == (
+        fe.PUSH_MAX_ROWS + 8,
+        fe.PUSH_MAX_ROWS + 8,
+        op_mod._op_name(*op_mod._all_gather_key(push_key)),
+    )
+    # Push pad buckets apply to draft row counts too.
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS", "48,96")
+    assert [r for _, r, _ in op_mod.draft_program_inventory(model, [40, 80])] == [
+        48,
+        96,
+    ]
+    # A pad bucket above PUSH_MAX_ROWS sends the draft forward to all-gather.
+    monkeypatch.setenv(
+        "SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS", str(fe.PUSH_MAX_ROWS + 1024)
+    )
+    ((t, rows, name),) = op_mod.draft_program_inventory(model, [320])
+    assert (t, rows) == (320, 320)
+    assert name == op_mod._op_name(*op_mod._all_gather_key(push_key))
+    monkeypatch.delenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS")
+    # Every draft layer counts: one keeping its shared expert outside the op
+    # runs a different push program at the same row count.
+    outside, outside_key = _draft_push_moe(monkeypatch, shared_limit=0.0)
+    model.modules = lambda: iter([model, moe, outside])
+    assert [n for _, _, n in op_mod.draft_program_inventory(model, [40])] == sorted(
+        [push_name, op_mod._op_name(*outside_key)]
+    )
+    target = torch.nn.Module()
+    target.modules = lambda: iter(
+        [SimpleNamespace(**{op_mod.READY_ATTR: True, op_mod._DRAFT_ATTR: False})]
+    )
+    assert op_mod.draft_program_inventory(target, counts) == []
+
+
+def _draft_stage(gmm, gate, shared, *, layer_id, topk=3, count=2):
+    """A DSpark stage's MoE: is_nextn, built from the drafter's own config
+    (_dspark_stage_config: its routed-expert count and top-k)."""
+    stage = FakeMoE(
+        _config(num_experts_per_tok=topk),
+        gate,
+        FakeExperts(gmm, 0, count),
+        shared,
+        layer_id=layer_id,
+    )
+    stage.is_nextn = True
+    return stage
+
+
+def _prepare_env(monkeypatch, *, ep=2):
+    import sglang.srt.layers.moe as moe_pkg
+    import sglang.srt.runtime_context as rc
+
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP", "1")
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP", "1")
+    monkeypatch.setattr(op_mod, "_build_op", lambda *key: "op")
+    monkeypatch.setattr(op_mod, "_multimodal_enabled", lambda: False)
+    monkeypatch.setattr(rc, "get_exec", lambda: _exec())
+    monkeypatch.setattr(moe_pkg, "get_moe_a2a_backend", lambda: A2A_NONE)
+    parallel = _parallel(
+        attn_dp_size=ep,
+        moe_ep_size=ep,
+        moe_ep_rank=1,
+        world_group=SimpleNamespace(world_size=ep),
+    )
+    monkeypatch.setattr(rc, "get_parallel", lambda: parallel)
+
+
+def _dspark_model(stages):
+    """A DeepseekV4ForCausalLMDSpark holding ``stages`` (no other state)."""
+    from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+
+    model = DeepseekV4ForCausalLMDSpark.__new__(DeepseekV4ForCausalLMDSpark)
+    torch.nn.Module.__init__(model)
+    model.stages = torch.nn.ModuleList(stages)
+    return model
+
+
+def test_draft_switch_engages_only_dspark_draft_stages(monkeypatch):
+    """NextN layers of any other model (MTP / EAGLE drafts, whose forwards the
+    draft switch was not built for) keep gmm_v2; a DSpark drafter with no layer
+    on fused EP fails its startup."""
+    _prepare_env(monkeypatch)
+    monkeypatch.setattr(op_mod, "_build_op", lambda *key: pytest.fail("op built"))
+    gate, shared = _parts(torch.bfloat16)
+    gmm = _gmm_prepared(E, H, I)
+    stages = [_draft_stage(gmm, gate, shared, layer_id=i) for i in range(2)]
+    assert op_mod.prepare_model_for_dsv41_fused_ep(torch.nn.ModuleList(stages)) == 0
+    assert all(stage.dp_local_forward is None for stage in stages)
+    with pytest.raises(ValueError, match="no MoE layer of the draft"):
+        op_mod.check_draft_fused_ep_engaged(_dspark_model(stages))
+    # A draft config that is not V4.1 matches no layer at all: the error points
+    # at the preparation's "has no DeepSeek-V4.1 MoE layer" line instead.
+    for stage in stages:
+        stage.config = copy.copy(stage.config)
+        stage.config.model_type = "deepseek_v4"
+    with pytest.raises(ValueError, match="has no DeepSeek-V4.1 MoE layer"):
+        op_mod.check_draft_fused_ep_engaged(_dspark_model(stages))
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP", "0")
+    op_mod.check_draft_fused_ep_engaged(_dspark_model(stages))
+
+
+def test_draft_switch_prepares_draft_stages_with_their_own_config(monkeypatch, caplog):
+    """On, each draft stage takes fused EP with the drafter's top-k (its op is
+    not the target's) and logs its engagement; the target layers' ops are the
+    same as with the switch off."""
+    _prepare_env(monkeypatch)
+    gate, shared = _parts(torch.bfloat16)
+    gmm = _gmm_prepared(E, H, I)
+    target = _moe(gmm, gate, shared, count=2, layer_id=0)
+    stages = [_draft_stage(gmm, gate, shared, layer_id=i) for i in range(3)]
+    with op_mod.kernel_override(None), caplog.at_level("INFO", op_mod.logger.name):
+        assert op_mod.prepare_model_for_dsv41_fused_ep(target) == 1
+        target_key = getattr(target, op_mod._KEY_ATTR)
+        assert op_mod.prepare_model_for_dsv41_fused_ep(_dspark_model(stages)) == 3
+    assert target_key[1] == TOPK and not getattr(target, op_mod._DRAFT_ATTR)
+    for stage in stages:
+        key = getattr(stage, op_mod._KEY_ATTR)
+        assert key == target_key[:1] + (3,) + target_key[2:]
+        assert getattr(stage, op_mod._DRAFT_ATTR)
+        assert stage.dp_local_forward.func is op_mod.forward_fused_ep_moe
+        assert stage.experts.w13_weight.numel() == 0  # gmm_v2 tensors released
+    lines = [
+        r.getMessage() for r in caplog.records if "dsv41_draft_fused_ep" in r.message
+    ]
+    assert lines == [
+        f"[moe] site=dsv41_draft_fused_ep layer={i} mode=prepare t_local=0 live=0 "
+        "used=True reason=all_gather"
+        for i in range(3)
+    ]
+    op_mod.check_draft_fused_ep_engaged(_dspark_model(stages))
+
+
+@pytest.mark.parametrize(
+    "breakage, unmet",
+    [
+        (lambda m: setattr(m, "_shared_expert_tp1", False), "SHARED_EXPERT_TP1"),
+        (
+            lambda m: setattr(m.experts.quant_method, "is_fp4_expert", False),
+            "FP4 experts",
+        ),
+        (lambda m: setattr(m.config, "scoring_func", "sigmoid"), "sqrtsoftplus"),
+        (
+            lambda m: setattr(
+                m.gate,
+                "e_score_correction_bias",
+                torch.nn.Parameter(torch.zeros(E, dtype=torch.bfloat16)),
+            ),
+            "fp32 correction bias",
+        ),
+        (lambda m: setattr(m.experts, "num_local_experts", 3), "split evenly"),
+    ],
+    ids=["shared_tp1", "fp4", "scoring", "bias", "ep_split"],
+)
+def test_draft_stage_layer_requirements(monkeypatch, breakage, unmet):
+    """Switch on, a draft stage is held to every per-layer requirement (its own
+    config, loaded experts and shared expert): a refused one fails the load."""
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP", "1")
+    monkeypatch.setattr(op_mod, "_build_op", lambda *key: pytest.fail("op built"))
+    gate, shared = _parts(torch.bfloat16)
+    stage = _draft_stage(
+        _gmm_prepared(E, H, I), copy.deepcopy(gate), shared, layer_id=0
+    )
+    stage.config = copy.copy(stage.config)
+    breakage(stage)
+    with pytest.raises(ValueError, match=unmet):
+        op_mod.prepare_moe_layer_for_fused_ep(
+            stage, ep=2, ep_rank=0, multimodal_enabled=False, dspark_draft=True
+        )
+    assert stage.dp_local_forward is None
+
+
+def test_placed_draft_stage_is_refused(monkeypatch):
+    from sglang_tpu.models.deepseek_v41 import expert_layout as el
+
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP", "1")
+    gate, shared = _parts(torch.bfloat16)
+    stage = _draft_stage(_gmm_prepared(E, H, I), gate, shared, layer_id=0)
+    setattr(stage.experts, el.LAYOUT_RANK_ATTR, 0)
+    setattr(stage.experts, el.FILLED_ATTR, {0, 1})
+    with pytest.raises(ValueError, match="logical order"):
+        op_mod.prepare_moe_layer_for_fused_ep(
+            stage, ep=2, ep_rank=0, multimodal_enabled=False, dspark_draft=True
+        )
+    assert stage.experts.w13_weight.numel() > 0
+
+
+def test_draft_shared_expert_outside_op_when_not_inop_fp8(monkeypatch, caplog):
+    """With the in-op shared expert selected, a draft stage whose loaded shared
+    expert is not the per-channel FP8 SwiGLU adds it outside the push op (the
+    target refuses such a layer)."""
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP", "1")
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_DISPATCH", "push")
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_SHARED_INOP", "1")
+    monkeypatch.setattr(op_mod, "_build_op", lambda *key: "op")
+    gate, _ = _parts(torch.bfloat16)
+    bf16_linear = SimpleNamespace(
+        weight=torch.zeros(H, 2 * SHARED_I, dtype=torch.bfloat16),
+        weight_scale=None,
+        weight_block_size=None,
+    )
+    mlp = SimpleNamespace(
+        swiglu_limit=10.0, gate_up_proj=bf16_linear, down_proj=bf16_linear
+    )
+    gmm = _gmm_prepared(E, H, I)
+    target = _moe(gmm, gate, mlp, count=2, layer_id=0)
+    with op_mod.kernel_override(None):
+        with pytest.raises(ValueError, match="not a 2-D float8_e4m3fn"):
+            op_mod.prepare_moe_layer_for_fused_ep(
+                target, ep=2, ep_rank=0, multimodal_enabled=False
+            )
+        stage = _draft_stage(gmm, gate, mlp, layer_id=0)
+        with caplog.at_level("INFO", op_mod.logger.name):
+            assert op_mod.prepare_moe_layer_for_fused_ep(
+                stage, ep=2, ep_rank=0, multimodal_enabled=False, dspark_draft=True
+            )
+    key = getattr(stage, op_mod._KEY_ATTR)
+    assert key[8] == fe.DISPATCH_PUSH and not op_mod.key_has_shared(key)
+    assert getattr(stage, op_mod._LARGE_KEY_ATTR) == op_mod._all_gather_key(key)
+    (line,) = [r.getMessage() for r in caplog.records if "draft_fused_ep" in r.message]
+    assert "used=True reason=push; shared expert outside the op: gate_up weight" in line
+
+
+def test_draft_forward_compiles_once_without_graph_breaks(monkeypatch):
+    """Under torch.compile (fullgraph, no graph break allowed on TPU) the draft
+    forward must trace once per shape: an engagement log or a module-level
+    logged-set inside it would break the graph or guard on the set, so the
+    first served forward after warmup would recompile."""
+    from torch._dynamo.testing import CompileCounter
+
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    torch._dynamo.reset()
+    t = 8
+    key = op_mod._op_key(
+        2, 3, True, SCALE, I, "ep", dispatch=fe.DISPATCH_PUSH, shared_limit=10.0
+    )
+    gate = torch.nn.Linear(H, E, bias=False)
+    moe = SimpleNamespace(
+        **{
+            op_mod._KEY_ATTR: key,
+            op_mod._DRAFT_ATTR: True,
+            op_mod._LARGE_KEY_ATTR: op_mod._all_gather_key(key),
+        },
+        layer_id=0,
+        gate=gate,
+        _forward_shared_experts=lambda h: h,
+    )
+    monkeypatch.setattr(op_mod, "_DRAFT_LOGGED", set())
+    monkeypatch.setattr(op_mod, "_PAD_LOGGED", set())
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS", "16")
+    monkeypatch.setattr(op_mod, "apply_fused_ep", lambda m, h, g, *, key: h * 2)
+
+    def batch(live):
+        return SimpleNamespace(
+            dp_padding_mode=MaxLen(),
+            global_num_tokens_cpu=[t, t],
+            num_token_non_padded=torch.tensor(live),
+            forward_mode=ForwardMode.TARGET_VERIFY,
+        )
+
+    counter = CompileCounter()
+    compiled = torch.compile(
+        lambda h, fb: op_mod.forward_fused_ep_moe(moe, h, fb),
+        backend=counter,
+        fullgraph=True,
+    )
+    with torch.no_grad():
+        for live in (5, 3):
+            h = torch.randn(t, H)
+            out = compiled(h, batch(live))
+            assert torch.equal(out, h * 2)
+    assert counter.frame_count == 1
+    torch._dynamo.reset()

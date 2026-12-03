@@ -26,7 +26,10 @@ from sglang_tpu.models.deepseek_v41.decoder_replay import (
     scheduled_decoder_plan,
     scheduled_decoder_rows,
 )
-from sglang_tpu.models.deepseek_v41.hooks import check_tpu_dsv41_decoder_replay
+from sglang_tpu.models.deepseek_v41.hooks import (
+    allow_tpu_dsv41_encoder_replay,
+    check_tpu_dsv41_decoder_replay,
+)
 
 W = 128
 
@@ -993,6 +996,118 @@ class TestWindowRecordsUnique(CustomTestCase):
                 self.assertEqual(n, commits)
 
 
+class TestStageBGates(CustomTestCase):
+    """Mixed prefill + verify steps: decoder replay on the prompt half's extend; a
+    fused forward replays its prompt rows and keeps every verify row."""
+
+    def test_mixed_step_decoder_rows(self):
+        from sglang_tpu.envs import envs as tpu_envs
+
+        batch = _scheduled([0, 0], [200, 50], [True, True], [200, 50])
+        plain = scheduled_decoder_rows(batch, folds=True)
+        self.assertGreater(plain, 0)
+        batch.mixed_verify = SimpleNamespace(n_verify=3, num_verify_rows=6)
+        batch.mixed_verify_batch = None
+        decode = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=lambda: 4,
+            mixed_verify=SimpleNamespace(n_verify=4, num_verify_rows=6),
+        )
+        # Run as halves: the prompt part replays as any extend; a verify-only
+        # rank's extend half is idle.
+        self.assertEqual(scheduled_decoder_rows(batch, folds=True), plain)
+        self.assertEqual(scheduled_decoder_rows(decode, folds=True), 0)
+        # One fused forward: the prompt's replay rows plus every verify row.
+        with tpu_envs.SGLANG_TPU_MIXED_VERIFY_FUSED.override(True):
+            self.assertEqual(scheduled_decoder_rows(batch, folds=True), plain + 18)
+            self.assertEqual(scheduled_decoder_rows(decode, folds=True), 24)
+
+    def test_fused_tail_keeps_whole_verify_requests(self):
+        """Prompt requests plan as an extend; verify requests (from ``whole_from``)
+        keep every valid row, floored at their own floor, never at fill - 128."""
+        # Prompt: 200 rows of a 200-token fill; verify: 2 requests x 6 rows at
+        # positions 500.. and 900..; then a padding request.
+        counts = torch.tensor([200, 6, 6, 0])
+        qsl = torch.nn.functional.pad(torch.cumsum(counts, 0), (1, 0))
+        positions = torch.cat(
+            [torch.arange(0, 200), torch.arange(500, 506), torch.arange(900, 906)]
+        )
+        valid = torch.ones(212, dtype=torch.bool)
+        valid[-1] = False  # a verify row without a slot is not a decoder row
+        from sglang_tpu.envs import envs as tpu_envs
+
+        with tpu_envs.SGLANG_TPU_DSV41_DECODER_REPLAY_ROWS.override("prompt"):
+            plan = plan_tail_rows(
+                fill_lens=[200, 506, 906, 0],
+                query_start_loc=qsl,
+                positions=positions,
+                valid=valid,
+                floors=torch.tensor([0, 0, 3, 0]),
+                bucket=256,
+                whole_from=1,
+            )
+        self.assertEqual(plan.counts.tolist(), [128, 6, 5, 0])
+        self.assertEqual(plan.replay_starts.tolist(), [72, 0, 3, 0])
+        self.assertEqual(plan.num_real, 139)
+        self.assertEqual(
+            plan.gather[: plan.num_real].tolist(),
+            list(range(72, 200)) + list(range(200, 206)) + list(range(206, 211)),
+        )
+
+    def test_mixed_decoder_buckets(self):
+        from sglang_tpu.models.deepseek_v41.decoder_replay import (
+            mixed_decoder_buckets,
+            mixed_decoder_rows_bucket,
+        )
+
+        # Two decoder buckets per fused MIXED shape: 256 or the token bucket.
+        self.assertEqual(mixed_decoder_rows_bucket(6, 1024), 256)
+        self.assertEqual(mixed_decoder_rows_bucket(256, 1024), 256)
+        self.assertEqual(mixed_decoder_rows_bucket(257, 1024), 1024)
+        with self.assertRaises(ValueError):
+            mixed_decoder_rows_bucket(1025, 1024)
+        self.assertEqual(mixed_decoder_buckets(6, 1024), [256, 1024])
+        self.assertEqual(mixed_decoder_buckets(300, 1024), [1024])
+        self.assertEqual(mixed_decoder_buckets(6, 128), [128])
+        # Exactly the buckets the rule picks over that row range.
+        for lo, t in ((6, 1024), (198, 1024), (102, 1152), (6, 256)):
+            self.assertEqual(
+                mixed_decoder_buckets(lo, t),
+                sorted({mixed_decoder_rows_bucket(r, t) for r in range(lo, t + 1)}),
+            )
+
+    def test_draft_ring_mask_on_mixed_prompt(self):
+        from sglang_tpu.experimental.speculative.block_spec_worker import (
+            TpuBlockSpecWorker,
+        )
+
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                attn_backend=SimpleNamespace(decoder_replay=True)
+            )
+        )
+        batch = _scheduled([0], [200], [True], [200])
+        pos, rows = torch.arange(200), torch.arange(200) + 1000
+
+        from sglang_tpu.envs import envs as tpu_envs
+
+        with tpu_envs.SGLANG_TPU_DSV41_DECODER_REPLAY_ROWS.override("prompt"):
+            masked = worker._skip_rows_below_decoder_replay(batch, pos, rows)
+        self.assertEqual(int((masked < 0).sum()), 72)  # below the prompt's last 128
+        batch.mixed_verify = object()
+        with tpu_envs.SGLANG_TPU_DSV41_DECODER_REPLAY_ROWS.override("prompt"):
+            halves = worker._skip_rows_below_decoder_replay(batch, pos, rows)
+            self.assertEqual(int((halves < 0).sum()), 72)
+            # The fused forward replays the prompt part as its extend would.
+            with tpu_envs.SGLANG_TPU_MIXED_VERIFY_FUSED.override(True):
+                fused = worker._skip_rows_below_decoder_replay(batch, pos, rows)
+                self.assertEqual(int((fused < 0).sum()), 72)
+        batch.mixed_verify = None
+        batch.forward_mode = ForwardMode.MIXED
+        self.assertIs(worker._skip_rows_below_decoder_replay(batch, pos, rows), rows)
+
+
 class TestTpuStartupRules(CustomTestCase):
     def _cfg(self, prefill_backend=None, **kw):
         from sglang.srt.model_executor.cuda_graph_config import Backend
@@ -1004,6 +1119,7 @@ class TestTpuStartupRules(CustomTestCase):
             cuda_graph_config=SimpleNamespace(
                 prefill=SimpleNamespace(backend=prefill_backend or Backend.DISABLED)
             ),
+            speculative_algorithm=None,
         )
         base.update(kw)
         return SimpleNamespace(**base)
@@ -1057,6 +1173,84 @@ class TestTpuStartupRules(CustomTestCase):
             check_tpu_dsv41_decoder_replay(
                 self._cfg(enable_encoder_swa_bounded_replay=False)
             )
+
+    def test_mixed_chunk_allowed_for_stage_b_only(self):
+        """Mixed prefill + verify under DSpark and attention DP (Stage B)."""
+        from unittest.mock import patch
+
+        from sglang.srt.platforms import current_platform
+
+        stage_b = self._cfg(enable_mixed_chunk=True, speculative_algorithm="DSPARK")
+        for dp, worker, allowed in (
+            (True, True, True),
+            (False, True, False),
+            # DSpark on the non-experimental worker keeps core's mixed chunks.
+            (True, False, False),
+        ):
+            with (
+                self.subTest(dp=dp, worker=worker),
+                patch("sglang.srt.runtime_context.attn_dp_enabled_of", return_value=dp),
+                patch.object(
+                    current_platform,
+                    "supports_spec_mixed_verify_dp",
+                    return_value=worker,
+                ),
+            ):
+                if allowed:
+                    check_tpu_dsv41_decoder_replay(stage_b)
+                else:
+                    with self.assertRaises(ValueError):
+                        check_tpu_dsv41_decoder_replay(stage_b)
+
+    def _encoder_replay_view(self, **kw):
+        """What validate_deepseek_v41_features sees through the TPU hook."""
+        from unittest.mock import patch
+
+        from sglang.srt.arg_groups import deepseek_v4_hook as validator
+        from sglang.srt.platforms import current_platform
+
+        cfg = self._cfg(
+            **{
+                "enable_decoder_swa_bounded_replay": False,
+                **kw,
+            }
+        )
+        seen = {}
+
+        def original(args):
+            seen["mixed"] = validator.resolving_view(args).enable_mixed_chunk
+            seen["cuda"] = validator.get_platform().is_cuda
+
+        with (
+            patch.object(validator, "resolving_view", lambda args: cfg),
+            patch.object(
+                validator,
+                "model_config_of",
+                lambda args: SimpleNamespace(
+                    hf_config=SimpleNamespace(model_type="deepseek_v41")
+                ),
+            ),
+            patch(
+                "sglang.srt.runtime_context.get_platform",
+                return_value=SimpleNamespace(is_tpu=True),
+            ),
+            patch("sglang.srt.runtime_context.attn_dp_enabled_of", return_value=True),
+            patch.object(
+                current_platform, "supports_spec_mixed_verify_dp", return_value=True
+            ),
+        ):
+            allow_tpu_dsv41_encoder_replay(original, object())
+        return seen
+
+    def test_encoder_replay_admits_mixed_verify_steps(self):
+        # Stage B: the validator's view hides the mixed chunk flag.
+        seen = self._encoder_replay_view(
+            enable_mixed_chunk=True, speculative_algorithm="DSPARK"
+        )
+        self.assertEqual(seen, {"mixed": False, "cuda": True})
+        # Other mixed chunks still reach core's rejection.
+        seen = self._encoder_replay_view(enable_mixed_chunk=True)
+        self.assertEqual(seen, {"mixed": True, "cuda": True})
 
     def test_stateful_decoder_layers_are_refused(self):
         cfg = SimpleNamespace(
@@ -1158,3 +1352,235 @@ class TestLateLayerDp(CustomTestCase):
             HookRegistry.reset()
             for mod, name, value in bound:
                 setattr(mod, name, value)
+
+
+def _tail_at_source(on: bool):
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_DSV41_TAIL_AT_SOURCE.override(on)
+
+
+_V41 = dict(
+    kv_source_layer_ids=[2, 8, 14, 20],
+    engram_layer_ids=[1, 14],
+    compress_ratios=[0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0],
+    num_hidden_layers=40,
+    candidate_source_layer_id=20,
+    index_source_layer_ids=[2, 8, 14, 20, 24, 28, 32, 36],
+)
+
+
+class TestTailAtSource(CustomTestCase):
+    """SGLANG_TPU_DSV41_TAIL_AT_SOURCE (default off): the decoder tail starts at
+    the last kv_source layer, as core starts it. One test per place
+    that assumed the tail starts after it."""
+
+    def test_hook_keeps_core_boundary_only_when_on(self):
+        from unittest.mock import patch
+
+        from sglang_tpu.models.deepseek_v41 import decoder_replay
+        from sglang_tpu.models.deepseek_v41.decoder_replay import (
+            start_tail_after_last_source,
+        )
+
+        with (
+            _tail_at_source(True),
+            patch.object(decoder_replay, "_HC_STATE_HOOK_REGISTERED", True),
+        ):
+            model = SimpleNamespace(tail_writes_source_kv=True, late_layer_start=20)
+            start_tail_after_last_source(None, model)
+            self.assertEqual(
+                (model.tail_writes_source_kv, model.late_layer_start), (True, 20)
+            )
+        with _tail_at_source(False):
+            model = SimpleNamespace(tail_writes_source_kv=True, late_layer_start=20)
+            start_tail_after_last_source(None, model)
+            self.assertEqual(
+                (model.tail_writes_source_kv, model.late_layer_start), (False, 21)
+            )
+
+    def test_model_init_refuses_the_env_without_the_state_hook(self):
+        """The env is read at plugin load for the HcState.materialized hook; set
+        only later, model init refuses it instead of failing mid-forward."""
+        from unittest.mock import patch
+
+        from sglang_tpu.models.deepseek_v41 import decoder_replay
+
+        with (
+            _tail_at_source(True),
+            patch.object(decoder_replay, "_HC_STATE_HOOK_REGISTERED", False),
+            self.assertRaises(RuntimeError),
+        ):
+            decoder_replay.start_tail_after_last_source(
+                None, SimpleNamespace(tail_writes_source_kv=True, late_layer_start=20)
+            )
+
+    def test_hook_specs_register_the_state_hook_only_under_the_env(self):
+        from unittest.mock import patch
+
+        from sglang_tpu.models.deepseek_v41 import decoder_replay, decoder_replay_sync
+
+        # Registration flips the module flag; keep it local to this test.
+        guard = patch.object(decoder_replay, "_HC_STATE_HOOK_REGISTERED", False)
+        guard.start()
+        self.addCleanup(guard.stop)
+        with _tail_at_source(False):
+            self.assertEqual(decoder_replay_sync._tail_at_source_hook_specs(), [])
+        with _tail_at_source(True):
+            (spec,) = decoder_replay_sync._tail_at_source_hook_specs()
+            self.assertTrue(spec[0].endswith("HcState.materialized"))
+
+    def test_decoder_tail_start_matches_the_model(self):
+        from sglang_tpu.models.deepseek_v41.decoder_replay import decoder_tail_start
+
+        cfg = SimpleNamespace(**_V41)
+        with _tail_at_source(False):
+            self.assertEqual(decoder_tail_start(cfg), 21)
+        with _tail_at_source(True):
+            self.assertEqual(decoder_tail_start(cfg), 20)
+
+    def test_startup_check_admits_the_source_as_first_tail_layer(self):
+        """(1) The last kv_source / candidate source may be the first tail layer
+        under the env; any other stateful decoder layer is still refused."""
+        cfg = SimpleNamespace(**_V41)
+        with _tail_at_source(True):
+            backend._check_decoder_replay(cfg)
+            for bad in (
+                dict(engram_layer_ids=[1, 20]),
+                dict(engram_layer_ids=[1, 30]),
+                dict(candidate_source_layer_id=24),
+                dict(
+                    compress_ratios=[0, 0] + [2] * 18 + [1] * 10 + [2] * 10 + [0, 0, 0]
+                ),
+            ):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    backend._check_decoder_replay(
+                        SimpleNamespace(**{**vars(cfg), **bad})
+                    )
+
+    def test_startup_check_needs_the_source_to_publish(self):
+        """The tail carries no earlier selection in, so the first tail layer must
+        be the candidate source and the latest index source of each decoder
+        ratio; refused otherwise (only under the env)."""
+        cfg = SimpleNamespace(**_V41)
+        bad_candidate = SimpleNamespace(**{**_V41, "candidate_source_layer_id": 14})
+        # A ratio-1 index source before layer 20 that the decoder would read.
+        early_ratio1 = SimpleNamespace(
+            **{
+                **_V41,
+                "compress_ratios": [0, 0] + [2] * 16 + [1] * 22 + [0, 0, 0],
+                "index_source_layer_ids": [2, 8, 14, 18, 24, 28, 32, 36],
+                "kv_source_layer_ids": [2, 8, 14, 20],
+            }
+        )
+        # The source is not an index source at all.
+        not_indexed = SimpleNamespace(
+            **{**_V41, "index_source_layer_ids": [2, 8, 14, 24, 28, 32, 36]}
+        )
+        with _tail_at_source(True):
+            backend._check_decoder_replay(cfg)
+            for bad in (bad_candidate, early_ratio1, not_indexed):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    backend._check_decoder_replay(bad)
+        with _tail_at_source(False):
+            # Off: the candidate at 14 is an ordinary encoder layer.
+            backend._check_decoder_replay(bad_candidate)
+
+    def test_decoder_sets_follow_the_tail_start(self):
+        """(1) decoder_low_ratios and the per-layer gather groups come from the
+        tail start: at 20 the ratio-1 group starting at layer 20 leaves the
+        encoder groups (layer 20 gathers per layer inside the tail)."""
+        groups = {2: (2, 19), 20: (20, 39)}
+        common = dict(
+            low_ratios=(1, 2),
+            compress_ratios=_V41["compress_ratios"],
+            num_hidden_layers=40,
+            gather_groups=groups,
+            decoder_replay=True,
+        )
+        ratios, after = backend._decoder_tail_sets(late=21, **common)
+        self.assertEqual((ratios, after), ((1,), {2: (2, 19), 20: (20, 20)}))
+        ratios, at = backend._decoder_tail_sets(late=20, **common)
+        self.assertEqual((ratios, at), ((1,), {2: (2, 19)}))
+
+    def _tail_backend(self, source_id):
+        be = object.__new__(backend.DSV41TPUAttnBackend)
+        be.decoder_low_ratios = (1,)
+        be.tail_source_kv_layer_id = source_id
+        tail = SimpleNamespace(
+            valid=torch.tensor([True, True]), selected={}, candidates=None
+        )
+        be.forward_metadata = SimpleNamespace(
+            tail=tail,
+            tail_gather=torch.tensor([1, 2], dtype=torch.int32),
+            selected={1: torch.arange(12, dtype=torch.int32).view(3, 4)},
+            candidates=torch.arange(6, dtype=torch.int32).view(3, 2),
+        )
+        return be, tail
+
+    def test_tail_entry_carries_no_source_selection_under_the_env(self):
+        """(2) The source layer selects and publishes on the tail rows itself:
+        entering the tail gathers neither its selection nor its candidates."""
+        from unittest.mock import patch
+
+        from sglang.srt.layers import dp_attention
+
+        with patch.object(dp_attention, "is_dp_attention_enabled", lambda: False):
+            be, tail = self._tail_backend(source_id=20)
+            be.enter_late_layer_tail(SimpleNamespace())
+            self.assertEqual(tail.selected, {})
+            self.assertIsNone(tail.candidates)
+            # Default: the all-row source's selection and candidates carry over.
+            be, tail = self._tail_backend(source_id=None)
+            be.enter_late_layer_tail(SimpleNamespace())
+            self.assertEqual(tail.selected[1].tolist(), [[4, 5, 6, 7], [8, 9, 10, 11]])
+            self.assertEqual(tail.candidates.tolist(), [[2, 3], [4, 5]])
+
+    def _sources_backend(self, source_id):
+        be = object.__new__(backend.DSV41TPUAttnBackend)
+        be.tail_source_kv_layer_id = source_id
+        calls = []
+        metadata = SimpleNamespace(positions=torch.zeros(3))
+        be.get_or_create_metadata = lambda fb: metadata
+        be._compress_and_publish = lambda **kw: calls.append("compress")
+        be._select = lambda **kw: calls.append("select")
+        return be, calls
+
+    def test_source_tail_pass_skips_its_compressor(self):
+        """(4) Inside the tail the source layer only selects: its main KV and
+        index K (both written by the compressor) were written for every row by
+        write_tail_source_kv, so replay rows are not published twice."""
+        layer = SimpleNamespace(layer_id=20, compressor=object(), indexer=object())
+        fb = SimpleNamespace(forward_mode=SimpleNamespace(is_idle=lambda: False))
+        x = torch.zeros(3, 4)
+        be, calls = self._sources_backend(source_id=20)
+        be.forward_low_ratio_sources(
+            layer=layer, x=x, q_lora=x, positions=None, forward_batch=fb
+        )
+        self.assertEqual(calls, ["select"])
+        be, calls = self._sources_backend(source_id=None)
+        be.forward_low_ratio_sources(
+            layer=layer, x=x, q_lora=x, positions=None, forward_batch=fb
+        )
+        self.assertEqual(calls, ["compress", "select"])
+
+    def test_write_tail_source_kv_compresses_every_row_without_selecting(self):
+        layer = SimpleNamespace(layer_id=20, compressor=object(), indexer=object())
+        fb = SimpleNamespace(forward_mode=SimpleNamespace(is_idle=lambda: False))
+        be, calls = self._sources_backend(source_id=None)
+        be.write_tail_source_kv(
+            layer=layer, x=torch.zeros(3, 4), positions=None, forward_batch=fb
+        )
+        self.assertEqual((calls, be.tail_source_kv_layer_id), (["compress"], 20))
+        # A rank with no rows writes nothing but still marks the source.
+        be, calls = self._sources_backend(source_id=None)
+        be.write_tail_source_kv(
+            layer=layer, x=torch.zeros(0, 4), positions=None, forward_batch=fb
+        )
+        self.assertEqual((calls, be.tail_source_kv_layer_id), ([], 20))
+
+    def test_tail_exit_clears_the_source_mark(self):
+        be, _ = self._tail_backend(source_id=20)
+        be._decoder_tail = None
+        be.exit_late_layer_tail((be.forward_metadata, None), SimpleNamespace())
+        self.assertIsNone(be.tail_source_kv_layer_id)

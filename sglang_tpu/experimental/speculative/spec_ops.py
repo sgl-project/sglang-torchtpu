@@ -628,6 +628,7 @@ def simulated_real_draft_accept_inputs(
     Follows the upstream spec_utils rule: the accepted rows commit the draft's own tokens
     and the bonus is the target's token at the first unaccepted row. Eager on purpose: the
     outputs feed finalize_accept, whose programs warmup already builds per bucket.
+    SGLANG_TPU_SPEC_SIM_ACCEPT_COMPILED traces it inside one program instead.
 
     Args:
         target_argmax: [bs, N + 1] the target's greedy token id at each verify row.
@@ -888,6 +889,88 @@ def accept_greedy_top_k_step(
         bonus.to(draft_tokens.dtype),
         seq_lens,
         live_mask,
+    )
+
+
+@compiled_op()
+def simulated_real_accept_top_k_step(
+    top_ids: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    forced_correct: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+) -> AcceptResult:
+    """SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token on the verify's top-k ids, in one
+    program (SGLANG_TPU_SPEC_SIM_ACCEPT_COMPILED): the eager branch of TpuSpecWorker._accept
+    traced whole. Pure tensors in and out; the owner warms it per bucket.
+
+    Args:
+        top_ids: [pbs * (N + 1), TARGET_CANDIDATES] descending top-k ids per verify row.
+        draft_tokens: [pbs, N] the drafts verified this step.
+        forced_correct: [pbs] forced number of accepted drafts (simulated sampler).
+        num_verify_drafts: [pbs] drafts each request can verify this step.
+        seq_lens: [pbs] lengths before the verify.
+        live_mask: [pbs] live rows.
+    """
+    bs, n = draft_tokens.shape
+    num_correct, bonus = simulated_real_draft_accept_inputs(
+        top_ids[:, 0].reshape(bs, n + 1),
+        draft_tokens,
+        forced_correct,
+        num_verify_drafts,
+    )
+    return _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
+
+
+@compiled_op()
+def simulated_real_accept_logits_step(
+    target_logits: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    forced_correct: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+) -> AcceptResult:
+    """simulated_real_accept_top_k_step on full-vocab verify logits
+    [pbs * (N + 1), V] float32 (the verify without distributed top-k, e.g. attention
+    DP): the target's token per row is their argmax, as the eager branch takes it."""
+    bs, n = draft_tokens.shape
+    num_correct, bonus = simulated_real_draft_accept_inputs(
+        torch.argmax(target_logits, dim=-1).reshape(bs, n + 1),
+        draft_tokens,
+        forced_correct,
+        num_verify_drafts,
+    )
+    return _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
+
+
+@compiled_op()
+def draft_ring_rows(
+    rows: VerifyRows,
+    req_pool_indices: torch.Tensor,
+    reserved_pages: int,
+    ring_pages: int,
+    page_tokens: int,
+) -> VerifyRows:
+    """``rows`` with cache_locs the draft SWA ring rows of each verify position
+    (request_window.ring_rows: page reserved + slot * ring_pages + (position //
+    page_tokens) % ring_pages); slot 0 (bucket padding) writes nothing (0), as the
+    zero-padded host ring window gave (SGLANG_TPU_SPEC_DEVICE_DRAFT_RING_ROWS).
+    A row whose target cache loc is 0 (dead: guarded or masked by the selector)
+    writes nothing either. Address math in int32 (ring rows stay far below 2**31);
+    the locations return int64, as VerifyRows carries them."""
+    slots = req_pool_indices.to(torch.int32)[:, None]
+    positions = rows.positions.to(torch.int32)
+    page = reserved_pages + slots * ring_pages + (positions // page_tokens) % ring_pages
+    locs = page * page_tokens + positions % page_tokens
+    live = (slots != 0) & (rows.cache_locs != 0)
+    locs = torch.where(live, locs, torch.zeros_like(locs)).to(torch.int64)
+    return VerifyRows(
+        positions=rows.positions,
+        cache_locs=locs,
+        flat_positions=rows.flat_positions,
+        flat_cache_locs=locs.reshape(-1),
     )
 
 

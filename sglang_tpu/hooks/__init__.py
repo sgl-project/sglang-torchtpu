@@ -19,12 +19,15 @@ from sglang_tpu.hooks.all_gather_via_all_reduce import (
 )
 from sglang_tpu.hooks.attn_residual import register_attn_residual_ops
 from sglang_tpu.hooks.attn_tp import device_supports_input_scattered
+from sglang_tpu.hooks.attn_work_cap import hook_specs as attn_work_cap_hooks
+from sglang_tpu.hooks.config_probe_cache import hook_specs as config_probe_cache_hooks
 from sglang_tpu.hooks.cpu_pinning import bind_rank_cpu_set, pin_scheduler_main_thread
 from sglang_tpu.hooks.dflash_mla import (
     dflash_mla_head_dims,
     select_dflash_mla_attention,
 )
 from sglang_tpu.hooks.dp_prompt_backlog import hook_specs as dp_prompt_backlog_hooks
+from sglang_tpu.hooks.dp_sync_shm import hook_specs as dp_sync_shm_hooks
 from sglang_tpu.hooks.draft_kv_pool import (
     attach_unified_draft_kv_pool,
     bind_unified_swa_draft_host_pool,
@@ -46,6 +49,7 @@ from sglang_tpu.hooks.encoder import (
     reject_encoder_dp,
 )
 from sglang_tpu.hooks.experimental_spec import hook_specs
+from sglang_tpu.hooks.fused_ep_live_rows import hook_specs as fused_ep_live_rows_hooks
 from sglang_tpu.hooks.glm5_next_vision import (
     attach_glm5_next_nextn_multimodal_forward,
     attach_glm5_next_vision_runner,
@@ -58,6 +62,7 @@ from sglang_tpu.hooks.glm5_next_vision import (
 from sglang_tpu.hooks.glm_flash_megakernel import route_glm_flash_megakernel
 from sglang_tpu.hooks.hicache_swa_metrics import hook_specs as hicache_swa_metrics_hooks
 from sglang_tpu.hooks.host_padding import hook_specs as host_padding_hooks
+from sglang_tpu.hooks.ingress_shm import hook_specs as ingress_shm_hooks
 from sglang_tpu.hooks.k3_megakernel import (
     attach_k3_megakernel,
     k3_megakernel_forward,
@@ -78,6 +83,7 @@ from sglang_tpu.hooks.kimi_k3_vision import (
     pass_through_projected_features,
 )
 from sglang_tpu.hooks.logprob_grid import hook_specs as logprob_grid_hooks
+from sglang_tpu.hooks.metrics_offloop import hook_specs as metrics_offloop_hooks
 from sglang_tpu.hooks.mhc import (
     hc_ffn_post_pre,
     hc_post,
@@ -103,6 +109,7 @@ from sglang_tpu.hooks.replay_chunk_fit import hook_specs as replay_chunk_fit_hoo
 from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
 from sglang_tpu.hooks.scheduler import initialize_dense_moe_config
+from sglang_tpu.hooks.server_prompt_ids import hook_specs as server_prompt_ids_hooks
 from sglang_tpu.hooks.spec_tp_sync import broadcast_undeferred
 from sglang_tpu.hooks.spec_worker import select_experimental_spec_worker
 from sglang_tpu.hooks.swa_miss_metrics import hook_specs as swa_miss_metrics_hooks
@@ -115,6 +122,8 @@ from sglang_tpu.hooks.twolevel_allreduce import (
 )
 from sglang_tpu.kv_pool_host import register_unified_hicache_strategy
 from sglang_tpu.models.deepseek_v41.hooks import hook_specs as dsv41_hooks
+from sglang_tpu.rust_tree_core import hook_specs as rust_tree_core_hooks
+from sglang_tpu.rust_tree_core import register_rust_tpu_tree_cores
 
 logger = logging.getLogger(__name__)
 
@@ -480,6 +489,8 @@ HOOKS.extend(hicache_swa_metrics_hooks())
 
 HOOKS.extend(swa_miss_metrics_hooks())
 
+HOOKS.extend(metrics_offloop_hooks())
+
 HOOKS.extend(hook_specs())
 
 HOOKS.extend(padded_logits_sampling_hooks())
@@ -490,8 +501,25 @@ HOOKS.extend(replay_chunk_fit_hooks())
 # DP routing by pending uncached prompt tokens (pass-through unless
 # SGLANG_TPU_DP_PROMPT_BACKLOG_MARGIN > 0).
 HOOKS.extend(dp_prompt_backlog_hooks())
+HOOKS.extend(server_prompt_ids_hooks())
+# Prefill attention-work cap while any DP rank decodes, and shortest-prefill-first
+# (pass-through unless SGLANG_DP_ATTN_WORK_CAP > 0 / SGLANG_PREFILL_SPF=1).
+HOOKS.extend(attn_work_cap_hooks())
+# Shared-memory DP MLP-sync exchange (pass-through unless SGLANG_TPU_DP_SYNC_SHM).
+HOOKS.extend(dp_sync_shm_hooks())
+# Scheduler ingress: control-broadcast handshake via shm + one-poll idle drain check
+# (pass-through unless SGLANG_TPU_INGRESS_SHM).
+HOOKS.extend(ingress_shm_hooks())
+# Fused EP verify: route only the live rows (pass-through unless
+# SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS).
+HOOKS.extend(fused_ep_live_rows_hooks())
+# hybrid_arch.mambaish_config cached per model config (only with SGLANG_TPU_MAMBAISH_CONFIG_CACHE).
+HOOKS.extend(config_probe_cache_hooks())
 # After dsv4_hooks: the V4.1 pool hooks must be the outer wrapper.
 HOOKS.extend(dsv41_hooks())
+# DSV4.1 Rust TreeCore on the host (pass-through unless
+# SGLANG_TPU_DSV41_RUST_TREE_CORE).
+HOOKS.extend(rust_tree_core_hooks())
 
 _registered = False
 
@@ -525,6 +553,7 @@ def register() -> None:
     add_attention_backend_choices(["flywheel"])
     register_tpu_dsv4_resolution_hooks()
     register_unified_hicache_strategy()
+    register_rust_tpu_tree_cores()
 
     from sglang.srt.plugins.hook_registry import HookRegistry
 

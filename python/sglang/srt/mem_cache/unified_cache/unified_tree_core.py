@@ -498,6 +498,9 @@ class _InsertWalkState(msgspec.Struct):
     priority: int
     result: InsertResult
     total_prefix_length: int = 0
+    # Logical units of ``key`` already walked (SGLANG_OPT_RADIX_INSERT_KEY_OFFSET);
+    # 0 when the walk slices ``key`` instead.
+    key_offset: int = 0
     is_new_leaf: bool = False
     target_node: Optional[UnifiedTreeNode] = None
     overlap_node: Optional[UnifiedTreeNode] = None
@@ -540,6 +543,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         components: dict[ComponentType, TreeComponent],
     ):
         self.page_size = params.page_size
+        # SGLANG_OPT_TREE_MATCH_REUSE is fixed for the process: read it once here,
+        # not on every match_prefix call (off-path inertness).
+        self._match_reuse = envs.SGLANG_OPT_TREE_MATCH_REUSE.get()
         # Each family's slot id: the tree names a slot by its family, never by
         # a kind (one slot per family; several windows would list more).
         self._family_slot_ids: dict[str, ComponentType] = {}
@@ -1076,11 +1082,42 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         key, _ = key.maybe_to_bigram_view(self.is_eagle)
         if len(key) == 0:
             return self._empty_match_result
-        key = key.page_aligned(self.page_size)
+        # The walk reads the key only through len / child_key_at / match_at,
+        # which honor RadixKey.limit; the view skips a whole-key copy per match.
+        key = (
+            key.page_aligned_view(self.page_size)
+            if envs.SGLANG_OPT_PREFIX_MATCH_NO_COPY.get()
+            else key.page_aligned(self.page_size)
+        )
         if len(key) == 0:
             return self._empty_match_result
 
-        return self._match_prefix_helper(key, params)
+        if (
+            params.req is None
+            or not self._match_reuse
+            # A finished request's late matches (checkpoint publication) are not
+            # held: nothing would drop the hold after them.
+            or params.req.finished()
+        ):
+            return self._match_prefix_helper(key, params)
+        # One held match per key shape: priority time and admission cap the key
+        # differently (admission leaves the last token), so both are kept.
+        held_by_sig = getattr(params.req, "_tree_match_reuse", None)
+        if held_by_sig is None:
+            held_by_sig = params.req._tree_match_reuse = {}
+        sig = _match_sig(params, key)
+        held = held_by_sig.get(sig)
+        if held is not None and held.still_valid(self, params, key):
+            self._touch_match_path(held.best_match_node)
+            _count_reuse(reused=True)
+            return held.result
+        _count_reuse(reused=False)
+        trail: list = []
+        result = self._match_prefix_helper(key, params, trail=trail)
+        if held is None and len(held_by_sig) >= _HELD_MATCHES_PER_REQ:
+            held_by_sig.pop(next(iter(held_by_sig)))
+        held_by_sig[sig] = _HeldMatch.record(self, params, key, result, trail)
+        return result
 
     def _create_match_validators(
         self, params: MatchPrefixParams, match_device_only: bool
@@ -1097,7 +1134,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         )
 
     def _match_prefix_helper(
-        self, key: RadixKey, params: MatchPrefixParams
+        self,
+        key: RadixKey,
+        params: MatchPrefixParams,
+        trail: Optional[list] = None,
     ) -> MatchResult:
         # Non-HiCache mode has only device-resident matches, so the scheduler
         # device anchor follows the best match. In HiCache mode, host-backed
@@ -1105,7 +1145,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # match for scheduler prefix indices and locking.
         node = self.root_node
         key_offset = 0
-        child_key = key.child_key_at(key_offset, self.page_size)
+        memo = params.match_memo
+        child_key = (
+            memo.child_key_at(key, key_offset, self.page_size)
+            if memo is not None
+            else key.child_key_at(key_offset, self.page_size)
+        )
         value: list[torch.Tensor] = []
         best_match_node = node
         best_match_device_node = node
@@ -1150,22 +1195,35 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             if child.evicted and not child.backuped:
                 break
 
-            prefix_len = child.key.match_at(key, key_offset, page_size=self.page_size)
+            prefix_len = (
+                memo.match_at(child.id, child.key, key, key_offset, self.page_size)
+                if memo is not None
+                else child.key.match_at(key, key_offset, page_size=self.page_size)
+            )
             full_kv_hit_length += prefix_len
             if prefix_len < len(child.key):
+                parent = node
                 node, action = self._split_node(child.key, child, prefix_len)
+                if trail is not None:
+                    trail.append((parent, child_key, node))
                 if not node.evicted:
                     value.append(node.component_data[BASE_COMPONENT_TYPE].value)
                 _update_best_if_valid(node)
                 break
 
+            if trail is not None:
+                trail.append((node, child_key, child))
             if not child.evicted:
                 value.append(child.component_data[BASE_COMPONENT_TYPE].value)
             node = child
             _update_best_if_valid(node)
             key_offset += prefix_len
             if key_offset < len(key):
-                child_key = key.child_key_at(key_offset, self.page_size)
+                child_key = (
+                    memo.child_key_at(key, key_offset, self.page_size)
+                    if memo is not None
+                    else key.child_key_at(key_offset, self.page_size)
+                )
 
         return self._match_post_processor(
             params,
@@ -1246,6 +1304,21 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             key = key[prefix_len:]
         return matched_len, node.id, pinned_len
 
+    def _touch_match_path(self, best_match_node: UnifiedTreeNode) -> None:
+        """A match's side effects on the tree: component LRUs, the access-time
+        counter and the access times along the matched path."""
+        node_update = best_match_node
+        for comp in self.components:
+            if comp.component_type == BASE_COMPONENT_TYPE:
+                continue  # Full uses last_access_time, not LRU
+            comp.refresh_lru(LRURefreshPhase.MATCH_END, node_update, self.root_node)
+
+        cur_time = get_and_increase_time_counter()
+        while node_update:
+            node_update.last_access_time = cur_time
+            cur_time -= 0.00001
+            node_update = node_update.parent
+
     def _match_post_processor(
         self,
         params: MatchPrefixParams,
@@ -1258,17 +1331,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         last_visited_node_id: Optional[NodeId],
         device_validators: tuple[Callable[[UnifiedTreeNode], bool], ...],
     ) -> MatchResult:
-        node_update = best_match_node
-        for comp in self.components:
-            if comp.component_type == BASE_COMPONENT_TYPE:
-                continue  # Full uses last_access_time, not LRU
-            comp.refresh_lru(LRURefreshPhase.MATCH_END, node_update, self.root_node)
-
-        cur_time = get_and_increase_time_counter()
-        while node_update:
-            node_update.last_access_time = cur_time
-            cur_time -= 0.00001
-            node_update = node_update.parent
+        self._touch_match_path(best_match_node)
 
         # last_host_node will be used as the starting node for the subsequent
         # `prefetch_from_storage` flow. We directly use best_match_node here,
@@ -1528,7 +1591,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def _insert_walk_step(self, state: _InsertWalkState) -> None:
         """Process one walked node, appending its barrier actions to the state."""
         key = state.key
-        child_key = key.child_key(self.page_size) if len(key) else None
+        offset = state.key_offset
+        child_key = (
+            key.child_key_at(offset, self.page_size) if len(key) > offset else None
+        )
         if child_key not in state.node.children:
             state.phase = _InsertPhase.COMMIT
             return
@@ -1537,7 +1603,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # Under joint_lru an access to only the prefix keeps the suffix's recency.
         suffix_time = node.last_access_time if self.joint_lru is not None else None
         self._touch_node(node)
-        prefix_len = node.key.match(key, page_size=self.page_size)
+        prefix_len = node.key.match_at(key, offset, page_size=self.page_size)
         if prefix_len < len(node.key):
             suffix = node
             node, action = self._split_node(node.key, node, prefix_len)
@@ -1646,7 +1712,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             state.pending_actions.append(self._insert_backup_action(state, node))
         state.node = node
         state.total_prefix_length += prefix_len
-        state.key = state.key[prefix_len:]
+        if envs.SGLANG_OPT_RADIX_INSERT_KEY_OFFSET.get():
+            state.key_offset += prefix_len
+        else:
+            state.key = state.key[prefix_len:]
         state.value = state.value[prefix_len:]
         state.overlap_node = None
         state.overlap_prefix_len = 0
@@ -1658,6 +1727,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # value alone; auxiliary components (SWA, Mamba) may legitimately hold
         # only a tombstone for this span (e.g. the whole leaf is outside the SWA
         # window). Materialize it anyway so the Full KV stays cacheable.
+        if state.key_offset:
+            # The one slice of the walk: the new leaf's own key.
+            state.key = state.key[state.key_offset :]
+            state.key_offset = 0
         if len(state.key):
             state.result.record_adopted_range(
                 BASE_COMPONENT_TYPE,
@@ -3977,3 +4050,153 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def all_mamba_values_flatten(self) -> torch.Tensor:
         return self._all_component_values_flatten(self.slot_id(TREE_STATE))
+
+
+# ===== Match reuse (SGLANG_OPT_TREE_MATCH_REUSE) =====
+# The scheduler matches a waiting request at priority time every round and again at
+# admission. The walk reads, per visited node: the parent's child entry for the next
+# page of the key, the node's key, and its component records (value, host value);
+# at the last node, the child entry for the following page. While all of those are
+# the same objects, the walk gives the same result, so a request's last match is
+# reused: only its side effects (_touch_match_path) run again. Like the match memo,
+# this assumes a request's token ids are never rewritten in place at the same length.
+
+
+_HELD_MATCHES_PER_REQ = 2
+# Engagement line every this many reuse-eligible matches (arbitrary).
+_REUSE_LOG_EVERY = 4096
+_reuse_counts = [0, 0]  # reused, re-walked
+
+
+def _count_reuse(*, reused: bool) -> None:
+    _reuse_counts[0 if reused else 1] += 1
+    if sum(_reuse_counts) % _REUSE_LOG_EVERY == 0:
+        logger.info(
+            "[Scheduler] site=tree_match_reuse reused=%d rewalked=%d used=True",
+            *_reuse_counts,
+        )
+
+
+_identity_counts = [0, 0]  # held trails checked by identity, of which invalid
+
+
+def _count_identity_check(*, valid: bool) -> None:
+    _identity_counts[0] += 1
+    _identity_counts[1] += not valid
+    if _identity_counts[0] % _REUSE_LOG_EVERY == 0:
+        logger.info(
+            "[Scheduler] site=tree_match_reuse_identity checks=%d invalid=%d used=True",
+            *_identity_counts,
+        )
+
+
+def _component_state(node: UnifiedTreeNode) -> tuple:
+    return tuple((cd.value, cd.host_value) for cd in node.component_data)
+
+
+def _same_state(a: tuple, b: tuple) -> bool:
+    return len(a) == len(b) and all(x[0] is y[0] and x[1] is y[1] for x, y in zip(a, b))
+
+
+class _HeldMatch:
+    __slots__ = (
+        "core",
+        "root",
+        "sig",
+        "key",
+        "steps",
+        "last",
+        "next_child_key",
+        "next_child",
+        "next_child_state",
+        "result",
+        "best_match_node",
+    )
+
+    @classmethod
+    def record(cls, core, params, key, result, trail) -> _HeldMatch:
+        held = cls()
+        held.core = core
+        held.root = core.root_node
+        held.sig = _match_sig(params, key)
+        held.key = key
+        held.steps = [
+            (parent, child_key, child, child.key, _component_state(child))
+            for parent, child_key, child in trail
+        ]
+        last = trail[-1][2] if trail else core.root_node
+        held.last = last
+        offset = sum(len(child.key) for _, _, child in trail)
+        held.next_child_key = (
+            key.child_key_at(offset, core.page_size) if offset < len(key) else None
+        )
+        held.next_child = (
+            None
+            if held.next_child_key is None
+            else last.children.get(held.next_child_key)
+        )
+        held.next_child_state = (
+            None if held.next_child is None else _component_state(held.next_child)
+        )
+        held.result = result._replace(cache_actions=[])
+        held.best_match_node = core.node_by_id(result.best_match_node)
+        return held
+
+    def still_valid(self, core, params, key) -> bool:
+        if (
+            self.core is not core
+            or self.root is not core.root_node  # reset() rebuilds the tree
+            or self.sig != _match_sig(params, key)
+            or not _same_tokens(self.key, key)
+        ):
+            return False
+        if envs.SGLANG_OPT_TREE_MATCH_REUSE_IDENTITY_CHECK.get():
+            # A child entry is replaced only by _split_node (the old child gets the new
+            # node as parent) and removed only by _remove_leaf_from_parent (which also
+            # unregisters the node); inserts add at absent keys. Page keys are tuples
+            # of page_size ints, so this skips one hash of each per step.
+            arena = core._node_arena
+            valid = all(
+                child.parent is parent
+                and arena.get(child.id) is child
+                and child.key is child_key_obj
+                and _same_state(_component_state(child), state)
+                for parent, _, child, child_key_obj, state in self.steps
+            )
+            _count_identity_check(valid=valid)
+            if not valid:
+                return False
+        else:
+            for parent, child_key, child, child_key_obj, state in self.steps:
+                if (
+                    parent.children.get(child_key) is not child
+                    or child.key is not child_key_obj
+                    or not _same_state(_component_state(child), state)
+                ):
+                    return False
+        if self.next_child_key is not None:
+            now = self.last.children.get(self.next_child_key)
+            if now is not self.next_child:
+                return False
+            if now is not None and not _same_state(
+                _component_state(now), self.next_child_state
+            ):
+                return False
+        return True
+
+
+def _match_sig(params: MatchPrefixParams, key: RadixKey) -> tuple:
+    return (
+        len(key),
+        key.extra_key,
+        key.cache_salt,
+        key.is_bigram,
+        bool(params.ignore_swa_kv_miss),
+    )
+
+
+def _same_tokens(a: RadixKey, b: RadixKey) -> bool:
+    n = a._raw_len()
+    if n != b._raw_len():
+        return False
+    return a.token_ids is b.token_ids or a.token_ids[:n] == b.token_ids[:n]

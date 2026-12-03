@@ -135,6 +135,14 @@ def free_kv_row_segments(
         allocator.free_segments(swa_alive)
 
 
+def req_prefix_token_ids(req: Req) -> array[int]:
+    """origin_input_ids + output_ids, without the copy when there is no output
+    (SGLANG_OPT_PREFIX_MATCH_NO_COPY). The result is read, never mutated."""
+    if not req.output_ids and envs.SGLANG_OPT_PREFIX_MATCH_NO_COPY.get():
+        return req.origin_input_ids
+    return req.origin_input_ids + req.output_ids
+
+
 def _req_radix_key(
     tree_cache: BasePrefixCache,
     req: Req,
@@ -178,9 +186,7 @@ def storage_prefetch_end(
 
 
 def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
-    tree_cache.touch_prefix(
-        _req_radix_key(tree_cache, req, req.origin_input_ids + req.output_ids)
-    )
+    tree_cache.touch_prefix(_req_radix_key(tree_cache, req, req_prefix_token_ids(req)))
 
 
 def match_kv_cache(
@@ -192,12 +198,13 @@ def match_kv_cache(
     defer_cow_slot: bool = False,
     max_prefix_len: Optional[int] = None,
     ignore_swa_kv_miss: bool = False,
+    match_memo=None,
 ) -> MatchResult:
     """Match token_ids against tree_cache and adopt the hit as req's prefix.
     ``ignore_swa_kv_miss`` matches past SWA misses (PD decode, which receives
     the request's SWA window fresh from prefill)."""
     if token_ids is None:
-        token_ids = req.origin_input_ids + req.output_ids
+        token_ids = req_prefix_token_ids(req)
 
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(
@@ -206,6 +213,7 @@ def match_kv_cache(
             defer_cow_slot=defer_cow_slot,
             req=req,
             ignore_swa_kv_miss=ignore_swa_kv_miss,
+            match_memo=match_memo,
         )
     )
     if envs.SGLANG_RADIX_FORCE_MISS.get():
@@ -407,6 +415,9 @@ def discard_kv_cache_backup(req: Req, tree_cache: BasePrefixCache) -> None:
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
     """Give the request's kv row back; with ``checkpoint`` the tree first keeps
     what it can key."""
+    # A held radix match (SGLANG_OPT_TREE_MATCH_REUSE) pins tree nodes and their
+    # index tensors; a request that gives its row back matches no more.
+    req._tree_match_reuse = None
     assert (not req.kv.holds_kv) == req.kv.is_kv_released
     # A mamba-capable cache may alloc mamba state before alloc KV cache
     if not req.kv.holds_kv:

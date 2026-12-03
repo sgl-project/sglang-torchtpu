@@ -50,8 +50,13 @@ from sglang_tpu.models.deepseek_v41.kernels.csa2.pipeline import (
     csa2_pipeline,
 )
 from sglang_tpu.models.deepseek_v41.kernels.paged_swa import (
+    swa_publish_plan as _jax_swa_publish_plan,
+)
+from sglang_tpu.models.deepseek_v41.kernels.paged_swa import (
     write_swa_pages,
-    write_swa_pages_with_window,
+)
+from sglang_tpu.models.deepseek_v41.kernels.swa_page_copy import (
+    copy_swa_pages as _jax_copy_swa_pages,
 )
 from sglang_tpu.models.deepseek_v41.memory_pool import SWA_PAGE_TOKENS as SWA_PAGE_SIZE
 
@@ -107,17 +112,31 @@ def _publish_swa(pages: jax.Array, records: jax.Array, kv: jax.Array) -> jax.Arr
     return write_swa_pages(pages, records, kv)
 
 
-def _publish_swa_window(
+def _swa_plan(
+    pages: jax.Array, records: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    (plan,) = _jax_swa_publish_plan(pages, records)
+    return plan
+
+
+def _copy_swa_pages(pages: jax.Array, src: jax.Array, dst: jax.Array) -> jax.Array:
+    return _jax_copy_swa_pages(pages, src, dst)
+
+
+def _publish_swa_planned(
     pages: jax.Array,
-    records: jax.Array,
     kv: jax.Array,
-    history_src: jax.Array,
-    history_dst: jax.Array,
-    commit_token: jax.Array,
-    commit_dst: jax.Array,
+    order: jax.Array,
+    even: jax.Array,
+    has_odd: jax.Array,
+    destinations: jax.Array,
+    masks: jax.Array,
 ) -> jax.Array:
-    return write_swa_pages_with_window(
-        pages, records, kv, history_src, history_dst, commit_token, commit_dst
+    return write_swa_pages(
+        pages,
+        jnp.zeros(order.shape, jnp.int32),
+        kv,
+        plan=((order, even, has_odd, destinations, masks),),
     )
 
 
@@ -163,6 +182,25 @@ def _bq(tokens: int) -> int:
     return 6 if tokens <= 384 else 16
 
 
+_PACKED_LOGGED: set = set()
+
+
+def _packed_operands(call: str, rows: int) -> bool:
+    """SGLANG_TPU_DSV41_CSA2_PACKED_OPERANDS, read when the bridges trace the kernel;
+    logs site=csa2_packed_operands once per (call, rows, used)."""
+    from sglang_tpu._logging import get_logger
+    from sglang_tpu.envs import envs
+
+    used = bool(envs.SGLANG_TPU_DSV41_CSA2_PACKED_OPERANDS.get())
+    key = (call, int(rows), used)
+    if key not in _PACKED_LOGGED:
+        _PACKED_LOGGED.add(key)
+        get_logger(__name__).info(
+            "[dsv41] site=csa2_packed_operands call=%s rows=%d used=%s", *key
+        )
+    return used
+
+
 def _attend_swa(
     q: jax.Array,
     swa: jax.Array,
@@ -186,6 +224,7 @@ def _attend_swa(
         swa_metadata=metadata,
         scale=scale,
         bq=_bq(q.shape[0]),
+        packed_operands=_packed_operands("swa", q.shape[0]),
     )
 
 
@@ -214,6 +253,7 @@ def _attend_swa_non_causal(
         swa_bounds=bounds,
         scale=scale,
         bq=_bq(q.shape[0]),
+        packed_operands=_packed_operands("swa_non_causal", q.shape[0]),
     )
 
 
@@ -273,6 +313,7 @@ def _gather_attend_main(
         scale=scale,
         compress_ratio=compress_ratio,
         deep_gather=True,
+        packed_operands=_packed_operands("gather_main", q.shape[0]),
     )
     return output, gathered_words, gathered_scales, counts
 
@@ -306,6 +347,7 @@ def _attend_gathered(
         scale=scale,
         compress_ratio=compress_ratio,
         bq=_bq(q.shape[0]),
+        packed_operands=_packed_operands("gathered", q.shape[0]),
     )
 
 
@@ -403,7 +445,22 @@ def _fake_publish_swa(pages, records, kv):
     return torch.empty_like(pages)
 
 
-def _fake_publish_swa_window(pages, *args):
+def _fake_swa_plan(pages, records):
+    n = records.shape[0]
+    return (
+        records.new_empty((n,)),
+        records.new_empty((n,), dtype=torch.bool),
+        records.new_empty((n,), dtype=torch.bool),
+        records.new_empty((n,)),
+        records.new_empty((n,)),
+    )
+
+
+def _fake_copy_swa_pages(pages, src, dst):
+    return torch.empty_like(pages)
+
+
+def _fake_publish_swa_planned(pages, *args):
     return torch.empty_like(pages)
 
 
@@ -434,7 +491,9 @@ _DEFINITIONS = {
     "swa_metadata": (_swa_metadata, _fake_swa_metadata, ()),
     "swa_metadata_non_causal": (_swa_metadata_non_causal, _fake_swa_metadata, ()),
     "publish_swa": (_publish_swa, _fake_publish_swa, (0,)),
-    "publish_swa_window": (_publish_swa_window, _fake_publish_swa_window, (0,)),
+    "swa_plan": (_swa_plan, _fake_swa_plan, ()),
+    "publish_swa_planned": (_publish_swa_planned, _fake_publish_swa_planned, (0,)),
+    "copy_swa_pages": (_copy_swa_pages, _fake_copy_swa_pages, (0,)),
     "publish_main": (_publish_main, _fake_publish_main, (0, 1)),
     "write_rows": (_write_rows, _fake_write_rows, (0,)),
     "attend_swa": (_attend_swa, _fake_attend, ()),
@@ -514,25 +573,28 @@ def publish_swa(
     return _op("publish_swa")(pages, _i32(records), kv.reshape(-1, HEAD_DIM))
 
 
-def publish_swa_window(
-    pages: torch.Tensor,
-    records: torch.Tensor,
-    kv: torch.Tensor,
-    history_src: torch.Tensor,
-    history_dst: torch.Tensor,
-    commit_token: torch.Tensor,
-    commit_dst: torch.Tensor,
+def swa_plan(pages: torch.Tensor, records: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """The value-independent part of ``publish_swa(pages, records, ...)``.
+
+    Only ``pages``' shape is read. Valid for every same-shaped pages buffer the
+    same ``records`` are published into (the layers of one forward)."""
+    return tuple(_op("swa_plan")(pages, _i32(records)))
+
+
+def publish_swa_planned(
+    pages: torch.Tensor, plan: tuple[torch.Tensor, ...], kv: torch.Tensor
 ) -> torch.Tensor:
-    """Publish extend chunk ``kv`` plus request-window history & commit copies."""
-    return _op("publish_swa_window")(
-        pages,
-        _i32(records),
-        kv.reshape(-1, HEAD_DIM),
-        _i32(history_src),
-        _i32(history_dst),
-        _i32(commit_token),
-        _i32(commit_dst),
-    )
+    """``publish_swa`` with the records' ``swa_plan``; writes the same pool."""
+    return _op("publish_swa_planned")(pages, kv.reshape(-1, HEAD_DIM), *plan)
+
+
+def copy_swa_pages(
+    pages: torch.Tensor, src: torch.Tensor, dst: torch.Tensor
+) -> torch.Tensor:
+    """``pages[dst[i]] = pages[src[i]]`` for ``src[i] >= 0``, whole 64-token pages
+    (request-window page moves). Valid sources and destinations are disjoint.
+    Returns the new ``pages``; the caller does ``pages.copy_(...)``."""
+    return _op("copy_swa_pages")(pages, _i32(src), _i32(dst))
 
 
 def publish_main(

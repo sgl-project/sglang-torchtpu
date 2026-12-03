@@ -27,10 +27,11 @@ when the batch composition changes; only the scheduler-facing result is live bs.
 from __future__ import annotations
 
 import contextlib
+import copy
 import itertools
 from abc import abstractmethod
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 from torch import nn
@@ -82,6 +83,7 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import is_pin_memory_available
+from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation import host_input_mirror, slot_metadata
 from sglang_tpu.compilation.bucketer import Bucketer
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
@@ -106,6 +108,7 @@ from sglang_tpu.experimental.speculative.host_verify_rows import (
     StepHostRows,
     record_host_rows,
 )
+from sglang_tpu.experimental.speculative.idle_step import idle_step
 from sglang_tpu.experimental.speculative.pd_draft_prefill import (
     build_pd_hidden_pool,
     prebuilt_extend_groups,
@@ -130,6 +133,8 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     live_result_rows,
     pad_state_rows,
     select_verify_rows,
+    simulated_real_accept_logits_step,
+    simulated_real_accept_top_k_step,
     simulated_real_draft_accept_inputs,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
@@ -147,17 +152,20 @@ from sglang_tpu.experimental.speculative.spec_utils import (
     pad_rows,
     padded_h2d,
 )
+from sglang_tpu.fused_eager import fused_eager_ops, submit
 from sglang_tpu.mamba_pool import (
     TpuMambaPool,
     committed_read_offsets,
     verify_track_steps,
 )
 from sglang_tpu.overlap_utils_tpu import flush_direct_handoff_tpu
-from sglang_tpu.sampler import TpuSampler
+from sglang_tpu.sampler import TpuSampler, warmup_sample_draw_rows
 from sglang_tpu.top_k import register_tpu_top_k_ops
 
 if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+
+logger = get_logger(__name__)
 
 # apply_dflash_simulated_acceptance's fixed_token_id, so both paths emit the same tokens.
 _SIMULATED_TOKEN = 100
@@ -189,6 +197,19 @@ def _check_draft_lm_head_group(draft_model: nn.Module, *, attn_tp_size: int) -> 
             "full TP group; pass --enable-dp-lm-head to shard it over the "
             "attention-TP group the draft runs in."
         )
+
+
+class _IdleStepInputs(NamedTuple):
+    """An idle DP rank's all-padding step inputs at one batch bucket; read only
+    downstream, so SGLANG_TPU_SPEC_IDLE_INPUT_CACHE reuses them across steps."""
+
+    verify_input: TpuSpecVerifyInput
+    # Distinct tensors: the dynamo tracer guards on aliased inputs.
+    bonus_tokens: torch.Tensor
+    seq_lens: torch.Tensor
+    accept_lens: torch.Tensor
+    rows: VerifyRows
+    live_mask: torch.Tensor
 
 
 class TpuSpecWorker(BaseSpecWorker):
@@ -237,6 +258,12 @@ class TpuSpecWorker(BaseSpecWorker):
         # Ranks that share one batch: the attention-TP group under DP attention.
         self._tp_group = get_dp_tp_group()
         self._tp_sync = SpecTpSync(self._tp_group)
+        from sglang_tpu.experimental.speculative import mixed_step
+
+        self._mixed_steps = 0
+        # A fused mixed step's prompt part while its verify half runs; the verify
+        # forward then runs as the step's one MIXED forward (_forward_target_verify).
+        self._mixed_prompt: mixed_step.MixedPromptPart | None = None
         self._rank_check_interval = tpu_envs.SGLANG_TPU_SPEC_RANK_CHECK_INTERVAL.get()
         self._block_verification = tpu_envs.SGLANG_TPU_SPEC_BLOCK_VERIFICATION.get()
         self._verify_ct = 0
@@ -269,6 +296,7 @@ class TpuSpecWorker(BaseSpecWorker):
         self._accept_threshold_acc = get_spec().speculative_accept_threshold_acc
         # Filled per batch bucket once the target compile policy exists.
         self._all_drafts: dict[int, torch.Tensor] = {}
+        self._idle_inputs: dict[tuple[int, int], _IdleStepInputs] = {}
         # Benchmark knob: force the accept length (SGLANG_SIMULATE_ACC_LEN), as core DFlash does.
         self._simulate_acc_len = SIMULATE_ACC_LEN
         if self._simulate_acc_len > 0 and SIMULATE_ACC_TOKEN_MODE not in (
@@ -287,6 +315,7 @@ class TpuSpecWorker(BaseSpecWorker):
         self._simulated_bonus: dict[int, torch.Tensor] = {}
         # Per (batch bucket, forced num_correct_drafts).
         self._simulated_correct: dict[tuple[int, int], torch.Tensor] = {}
+        self._sim_accept_logged: set[tuple[int, bool]] = set()
         register_host_batch_padder(self._pad_bs)
         # Built in init_cuda_graphs: the target KV pool it pages after does not exist yet.
         self._pd_hidden_pool: PdHiddenPool | None = None
@@ -429,6 +458,13 @@ class TpuSpecWorker(BaseSpecWorker):
             )
             for padded_bs in self._b_bucketer().buckets
         }
+        # With SGLANG_TPU_SPEC_SIM_ACCEPT_COMPILED the compiled accept is built first, so
+        # the eager warmups below (via _warmup_accept) consume its outputs, as serving's
+        # eager consumers do. Flag off keeps the original order.
+        sim_accept_first = self._sim_accept_compiled_enabled()
+        if sim_accept_first:
+            self._build_simulated_tensors()
+            self._warmup_sim_accept_compiled()
         self._warmup_logical_bs_ops()
         self._warmup_extend_sampling()
         self._warmup_relay_and_results()
@@ -441,28 +477,29 @@ class TpuSpecWorker(BaseSpecWorker):
             and get_disagg().disaggregation_mode != "prefill"
         ):
             self._warmup_linear_attn_commit()
-        if self._simulate_acc_len > 0:
-            # Uploaded once, so each round only picks one (values stay data,
-            # never baked into a program).
-            buckets = self._b_bucketer().buckets
-            self._simulated_drafts = {
-                pbs: torch.full(
-                    (pbs, self.num_drafts), _SIMULATED_TOKEN, dtype=torch.int64
-                ).to(self.device)
-                for pbs in buckets
-            }
-            self._simulated_bonus = {
-                pbs: torch.full((pbs,), _SIMULATED_TOKEN, dtype=torch.int64).to(
-                    self.device
-                )
-                for pbs in buckets
-            }
-            self._simulated_correct = {
-                (pbs, n): torch.full((pbs,), n, dtype=torch.int64).to(self.device)
-                for pbs in buckets
-                for n in range(self.num_verify_rows)
-            }
+        if self._simulate_acc_len > 0 and not sim_accept_first:
+            self._build_simulated_tensors()
         self._snapshot_warm_baseline()
+
+    def _build_simulated_tensors(self) -> None:
+        # Uploaded once, so each round only picks one (values stay data,
+        # never baked into a program).
+        buckets = self._b_bucketer().buckets
+        self._simulated_drafts = {
+            pbs: torch.full(
+                (pbs, self.num_drafts), _SIMULATED_TOKEN, dtype=torch.int64
+            ).to(self.device)
+            for pbs in buckets
+        }
+        self._simulated_bonus = {
+            pbs: torch.full((pbs,), _SIMULATED_TOKEN, dtype=torch.int64).to(self.device)
+            for pbs in buckets
+        }
+        self._simulated_correct = {
+            (pbs, n): torch.full((pbs,), n, dtype=torch.int64).to(self.device)
+            for pbs in buckets
+            for n in range(self.num_verify_rows)
+        }
 
     @staticmethod
     def _snapshot_warm_baseline() -> None:
@@ -556,6 +593,23 @@ class TpuSpecWorker(BaseSpecWorker):
         def zeros(*shape: int) -> torch.Tensor:
             return torch.zeros(shape, dtype=torch.int64, device=self.device)
 
+        if self._sim_accept_compiled_enabled():
+            # Serving's accept outputs then come from the compiled simulated accept, not
+            # finalize_accept: warm the eager consumers on its outputs (the full-vocab
+            # form, reachable on every server; built and warmed before these warmups).
+            vocab_size = self.target_worker.model_runner.model_config.vocab_size
+            return simulated_real_accept_logits_step(
+                torch.zeros(
+                    (padded_bs * width, vocab_size),
+                    dtype=torch.float32,
+                    device=self.device,
+                ),
+                zeros(padded_bs, width - 1),
+                self._simulated_correct[(padded_bs, 0)],
+                self._all_drafts[padded_bs],
+                zeros(padded_bs),
+                torch.ones((padded_bs,), dtype=torch.bool, device=self.device),
+            )
         return finalize_accept(
             zeros(padded_bs, width - 1),
             zeros(padded_bs),
@@ -708,6 +762,7 @@ class TpuSpecWorker(BaseSpecWorker):
             self.target_worker.model_runner.attn_backend,
             verify_input.req_pool_indices_cpu,
             reuse=True,
+            kv_len_bound=self._slot_kv_len_bound(verify_input),
         )
         verify_tokens = draft_result.verify_tokens
         if verify_tokens is None:
@@ -783,6 +838,26 @@ class TpuSpecWorker(BaseSpecWorker):
         state = bucket.state
         if self._simulate_acc_len > 0 and self._simulate_real_tokens:
             forced_correct, _, _ = self._simulated_accept(draft_tokens.shape[0])
+            if self._sim_accept_compiled(draft_tokens.shape[0]):
+                bs, n = draft_tokens.shape
+                if logits_output.has_next_token_global_top_k:
+                    top_ids = logits_output.next_token_global_top_k_token_ids
+                    assert top_ids.shape == (bs * (n + 1), TARGET_CANDIDATES), (
+                        top_ids.shape
+                    )
+                    op, target = simulated_real_accept_top_k_step, top_ids
+                else:
+                    op = simulated_real_accept_logits_step
+                    target = logits_output.next_token_logits
+                    assert target.shape[0] == bs * (n + 1), target.shape
+                return op(
+                    target,
+                    draft_tokens,
+                    forced_correct,
+                    draft_result.num_verify_drafts,
+                    state.seq_lens,
+                    bucket.live_mask,
+                )
             if logits_output.has_next_token_global_top_k:
                 target_argmax = logits_output.next_token_global_top_k_token_ids[:, 0]
             else:
@@ -916,6 +991,59 @@ class TpuSpecWorker(BaseSpecWorker):
             )
         return accept
 
+    def _sim_accept_compiled(self, padded_bs: int) -> bool:
+        """Whether the simulated real-draft-token accept runs as one compiled program;
+        logged once per (bucket, used)."""
+        used = tpu_envs.SGLANG_TPU_SPEC_SIM_ACCEPT_COMPILED.get()
+        key = (int(padded_bs), bool(used))
+        if key not in self._sim_accept_logged:
+            self._sim_accept_logged.add(key)
+            logger.info("[spec] site=sim_accept_compiled bs=%d used=%s", key[0], key[1])
+        return bool(used)
+
+    def _sim_accept_compiled_enabled(self) -> bool:
+        """Serving will run a simulated_real_accept_*_step: simulated real-draft-token
+        accept, a server that verifies, and the flag."""
+        # The flag first: with it off (the default) nothing else is read, so
+        # workers and test doubles without the simulation attributes are unaffected.
+        return bool(
+            tpu_envs.SGLANG_TPU_SPEC_SIM_ACCEPT_COMPILED.get()
+            and self._simulate_acc_len > 0
+            and self._simulate_real_tokens
+            and get_disagg().disaggregation_mode != "prefill"
+        )
+
+    def _warmup_sim_accept_compiled(self) -> None:
+        """The simulated accept ops serving can call, at every bucket and verify width:
+        the full-vocab one (float32 logits, as the other full-vocab accept warmups)
+        always, since a verify without draft candidates (e.g. sampled batches) gathers no
+        top-k; the top-k one (int32 ids) too when the verify can gather top-k."""
+        if not self._sim_accept_compiled_enabled():
+            return
+
+        def zeros(*shape: int, dtype=torch.int64) -> torch.Tensor:
+            return torch.zeros(shape, dtype=dtype, device=self.device)
+
+        vocab_size = self.target_worker.model_runner.model_config.vocab_size
+        forms = [(simulated_real_accept_logits_step, vocab_size, torch.float32)]
+        if self._verify_top_k_width is not None:
+            forms.append(
+                (simulated_real_accept_top_k_step, TARGET_CANDIDATES, torch.int32)
+            )
+        with torch.no_grad():
+            for (op, cols, dtype), width, pbs in itertools.product(
+                forms, self.verify_widths(), self._b_bucketer().buckets
+            ):
+                warmup_compiled_op(
+                    op,
+                    zeros(pbs * width, cols, dtype=dtype),
+                    zeros(pbs, width - 1),
+                    self._simulated_correct[(pbs, 0)],
+                    self._all_drafts[pbs],
+                    zeros(pbs),
+                    torch.ones((pbs,), dtype=torch.bool, device=self.device),
+                )
+
     def _simulated_accept(
         self, padded_bs: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -972,6 +1100,13 @@ class TpuSpecWorker(BaseSpecWorker):
         )
         return committed, logits_output, accept
 
+    def _slot_kv_len_bound(self, verify_input: TpuSpecVerifyInput) -> int:
+        # The committed base may trail the device by a commit; the verify writes
+        # up to its candidate window past it. An idle DP rank has no requests.
+        seq = verify_input.seq_lens_cpu
+        committed = int(seq.max()) if seq.numel() else 0
+        return committed + 2 * self.verify_window_rows
+
     def _commit_linear_attn_states(
         self,
         *,
@@ -1020,9 +1155,18 @@ class TpuSpecWorker(BaseSpecWorker):
         grammar_barrier: Callable[[], None] | None = None,
         *,
         pp_proxy_tensors: PPProxyTensors | None = None,
+        on_publish_verify: Callable[[torch.Tensor], None] | None = None,
     ) -> GenerationBatchResult:
         self._check_supported(batch=batch, pp_proxy_tensors=pp_proxy_tensors)
-        if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+        if getattr(batch, "mixed_verify", None) is not None:
+            # A mixed prefill + verify DP step (sglang.srt.speculative.mixed_verify);
+            # checked first: its verify-only and idle ranks see is_extend_in_batch.
+            result = self._forward_mixed(
+                batch,
+                grammar_barrier=grammar_barrier,
+                on_publish_verify=on_publish_verify,
+            )
+        elif batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             # Mixed prefill samples another token for its running requests.
             if batch.has_grammar and grammar_barrier is not None:
                 grammar_barrier()
@@ -1041,6 +1185,388 @@ class TpuSpecWorker(BaseSpecWorker):
         if on_publish is not None:
             on_publish(result.new_seq_lens)
         return result
+
+    def _forward_mixed(
+        self,
+        batch: ScheduleBatch,
+        *,
+        grammar_barrier: Callable[[], None] | None,
+        on_publish_verify: Callable[[torch.Tensor], None] | None,
+    ) -> GenerationBatchResult:
+        """A mixed prefill + verify DP step, run as its verify half then its prompt
+        half (two forwards). Every rank runs both halves in this order at the
+        plan's shapes; a rank without a part runs that half idle.
+
+        - Verify half: the decode step of the running requests at the plan's
+          verify bucket (``global_num_tokens`` = every rank's verify count).
+        - Prompt half: the extend of the prompt batch at the step's MLP-synced
+          token counts.
+
+        Returns the prompt part's result with the verify part's result as
+        ``mixed_verify_result`` (scheduler: process_batch_result_prefill /
+        _decode), or the verify-only rank's decode result, or an idle result.
+        """
+        from sglang.srt.speculative.mixed_verify import mixed_parts
+        from sglang_tpu.experimental.speculative.mixed_step import (
+            idle_like,
+            verify_sync_fields,
+        )
+
+        plan = batch.mixed_verify
+        prompt, verify = mixed_parts(batch)
+        self._mixed_steps += 1
+        if verify is not None and verify is not batch:
+            self._check_supported(batch=verify, pp_proxy_tensors=None)
+        from sglang_tpu.experimental.speculative.mixed_step import fused_mixed_forward
+
+        if fused_mixed_forward():
+            return self._forward_mixed_fused(
+                batch,
+                prompt=prompt,
+                verify=verify,
+                grammar_barrier=grammar_barrier,
+                on_publish_verify=on_publish_verify,
+            )
+        sync = verify_sync_fields(plan)
+        if verify is not None:
+            with overridden_fields(verify, **sync):
+                verify_result = self._forward_decode(
+                    verify, grammar_barrier=grammar_barrier
+                )
+        else:
+            verify_result = None
+            # MIXED needs a verifying rank, so the verify bucket is never empty.
+            self._forward_idle_decode(idle_like(batch, **sync))
+
+        if prompt is not None:
+            if prompt.has_grammar and grammar_barrier is not None:
+                grammar_barrier()
+            result = self.extend(prompt, pp_proxy_tensors=None)
+        else:
+            self.extend(
+                batch if batch.forward_mode.is_idle() else idle_like(batch),
+                pp_proxy_tensors=None,
+            )
+            result = None
+
+        if verify_result is None:
+            return result if result is not None else self._idle_result()
+        if result is None:
+            # Verify-only rank: the batch is the running decode batch itself.
+            return verify_result
+        if on_publish_verify is not None:
+            on_publish_verify(verify_result.new_seq_lens)
+        result.mixed_verify_result = verify_result
+        return result
+
+    def _forward_mixed_fused(
+        self,
+        batch: ScheduleBatch,
+        *,
+        prompt: ScheduleBatch | None,
+        verify: ScheduleBatch | None,
+        grammar_barrier: Callable[[], None] | None,
+        on_publish_verify: Callable[[torch.Tensor], None] | None,
+    ) -> GenerationBatchResult:
+        """A mixed prefill + verify DP step as one fused MIXED forward.
+
+        The prompt part is stashed on the worker and the verify half runs as
+        today (draft at the plan's verify bucket, accept, commit); its target
+        forward (_forward_target_verify, on real and idle ranks alike) runs the
+        MIXED forward holding the prompt rows too and hands verify() only the
+        verify rows. Then every rank syncs the prompt's sampled tokens and
+        writes the prompt's draft KV (zero rows / padding rows without a
+        prompt), as the extend of a Stage A step would. Every rank issues: the
+        draft's collectives at pad_bv, one MIXED target forward, the accept,
+        the SPEC_TARGET sync, the draft KV writes.
+
+        Returns as _forward_mixed: the prompt part's extend result with the
+        verify part's decode result as ``mixed_verify_result``, the verify-only
+        rank's decode result, or an idle result.
+        """
+        from sglang_tpu.experimental.speculative import mixed_step
+
+        plan = batch.mixed_verify
+        if prompt is not None and prompt.has_grammar and grammar_barrier is not None:
+            grammar_barrier()
+        part = mixed_step.MixedPromptPart(
+            plan=plan, prompt=prompt, sync_fields=mixed_step.mixed_sync_fields(batch)
+        )
+        sync = mixed_step.verify_sync_fields(plan)
+        self._mixed_prompt = part
+        try:
+            if verify is not None:
+                with overridden_fields(verify, **sync):
+                    verify_result = self._forward_decode(
+                        verify, grammar_barrier=grammar_barrier
+                    )
+            else:
+                verify_result = None
+                # MIXED needs a verifying rank, so the verify bucket is never empty.
+                self._forward_idle_decode(mixed_step.idle_like(batch, **sync))
+        finally:
+            self._mixed_prompt = None
+        if not part.ran:
+            raise RuntimeError("A fused mixed step ran no MIXED target forward.")
+        result = self._finish_mixed_prompt(part)
+        if verify_result is None:
+            return result if result is not None else self._idle_result()
+        if result is None:
+            # Verify-only rank: the batch is the running decode batch itself.
+            return verify_result
+        if on_publish_verify is not None:
+            on_publish_verify(verify_result.new_seq_lens)
+        result.mixed_verify_result = verify_result
+        return result
+
+    def _forward_mixed_target(
+        self,
+        part,
+        *,
+        batch: ScheduleBatch,
+        bucket_state: SpecState,
+        verify_tokens: torch.Tensor,
+        rows: VerifyRows,
+        verify_input: TpuSpecVerifyInput,
+        spec_info: SpecInput,
+        logits_output_mode: LogitsOutputMode,
+        host_rows: HostVerifyRows | None,
+    ) -> LogitsProcessorOutput:
+        """The fused step's one MIXED target forward, in place of its verify forward.
+
+        ``batch`` is the verify part (or the idle stand-in), with the bucket
+        state and rows the verify forward would take. Returns the verify rows'
+        outputs in the TARGET_VERIFY layout verify() expects:
+        next_token_logits [pbs * R, V] (logits rows [ext_cap, L)) and
+        hidden_states [pbs * R, H] (rows after the folded prompt rows); keeps
+        the prompt's logits rows [0, ext_cap) and draft-inject hidden on ``part``.
+        """
+        from sglang.srt.model_executor.encoder_swa_replay import (
+            fold_encoder_swa_replay,
+        )
+        from sglang.srt.runtime_context import get_exec
+        from sglang_tpu.compilation.compiled_forward_shim import mixed_verify_caps
+        from sglang_tpu.experimental.speculative import mixed_step
+
+        if logits_output_mode is not LogitsOutputMode.FULL_VOCAB:
+            # DP attention gathers full logits (_forward_idle_verify).
+            raise NotImplementedError("A fused mixed step verifies on full logits.")
+        if self._target_has_linear_attn:
+            raise NotImplementedError(
+                "A fused mixed step does not track linear-attention checkpoints."
+            )
+        if part.ran:
+            raise RuntimeError("A fused mixed step ran a second target forward.")
+        runner = self.target_worker.model_runner
+        policy = self._compile_policy()
+        plan = part.plan
+        R = self.num_verify_rows
+        ext_cap, pad_bv = mixed_verify_caps(plan, policy.t_bucketer, policy.b_bucketer)
+        pbs = int(bucket_state.seq_lens.shape[0])
+        if pbs != pad_bv:
+            raise RuntimeError(
+                f"Fused mixed step: verify bucket {pbs} differs from the plan's {pad_bv}."
+            )
+        if host_rows is None:
+            # No host-mirror consumer: read the device rows (a sync).
+            host_rows = HostVerifyRows(
+                positions=rows.flat_positions.to("cpu", torch.int64),
+                out_cache_loc=rows.flat_cache_locs.to("cpu", torch.int64),
+                req_pool_indices=verify_input.req_pool_indices_cpu.to(torch.int64),
+            )
+        prompt = part.prompt
+        folded = None
+        if prompt is not None and get_exec().features.enable_encoder_swa_bounded_replay:
+            if not runner.attn_backend.folds_encoder_swa_replay:
+                raise NotImplementedError(
+                    "A fused mixed step needs the folded encoder SWA replay."
+                )
+            # As tp_worker's extend: fold the prompt part once (it resets the
+            # placed requests' windows). The host Engram path hashes the folded
+            # rows itself, so the fold skips the history upload.
+            scheduled = copy.copy(prompt)
+            scheduled.engram_history = None
+            folded = fold_encoder_swa_replay(self.target_worker, scheduled)
+        part.folded = folded
+        n_verify = len(batch.reqs)
+        mixed_spec = mixed_step.make_mixed_verify_input(
+            positions=torch.zeros((0,), dtype=torch.int64), num_verify_rows=R
+        )
+        layout = mixed_step.build_mixed_layout(
+            base=batch,
+            prompt=prompt,
+            folded=folded,
+            host_rows=mixed_step.HostRows(*host_rows),
+            n_verify=n_verify,
+            verify_reqs=batch.reqs,
+            verify_tokens=verify_tokens,
+            num_verify_rows=R,
+            ext_cap=ext_cap,
+            pad_bv=pad_bv,
+            out_cache_loc_dtype=policy.live_cache_loc_dtype(),
+            spec_info=mixed_spec,
+        )
+        mixed_spec.positions = layout.positions
+        mixed_spec.verify_tokens = verify_tokens
+        mixed_spec.verify_row_start = layout.prompt_rows
+        mixed_spec.num_verify_tokens = layout.verify_rows
+        merged = layout.batch
+        # The step's MLP-synced counts (prompt + replay + verify rows per rank):
+        # the shim picks the token bucket from them and the batch rows from the plan.
+        for name, value in part.sync_fields.items():
+            setattr(merged, name, value)
+        forward_batch = ForwardBatch.init_new(
+            merged,
+            runner,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+            return_hidden_states_before_norm=False,
+        )
+        # Attributes, not fields: the compiled pytree never carries them.
+        forward_batch.mixed_verify = plan
+        forward_batch.mixed_host_rows = layout.host_rows
+        if layout.row_floor is not None:
+            forward_batch.encoder_swa_row_floor = layout.row_floor
+            forward_batch.encoder_swa_compress_rows = layout.compress_rows
+        index = layout.logits_index.to(self.device, non_blocking=True)
+        # A ForwardBatch field, so the direct tracer lifts it as a graph input.
+        forward_batch.logit_rows = index
+        mixed_spec.logits_select_index = index
+        mixed_spec.keep_outputs_padded = True
+        forward_batch.logits_output_mode = LogitsOutputMode.FULL_VOCAB
+        if layout.real_rows != forward_batch.global_num_token_non_padded_cpu:
+            # The idle rank's dummy verify request: its rows are padding.
+            if forward_batch.global_num_token_non_padded is not None:
+                forward_batch.global_num_token_non_padded = torch.tensor(
+                    layout.real_rows, dtype=torch.int32
+                ).to(self.device, non_blocking=True)
+            forward_batch.global_num_token_non_padded_cpu = layout.real_rows
+        mixed_spec.bind(forward_batch, self.device)
+        target_out = self.target_worker.forward_batch_generation(
+            batch=None,
+            forward_batch=forward_batch,
+            is_verify=True,
+            skip_attn_backend_init=False,
+        )
+        part.ran = True
+        if not mixed_spec.finished:
+            # The policy never handed the padded batch back (record_padding): the
+            # verify rows would have run on placeholder tokens.
+            raise RuntimeError("Fused mixed step: the verify tokens were not spliced.")
+        logits_output = target_out.logits_output
+        logits = logits_output.next_token_logits
+        hidden = logits_output.hidden_states
+        num_logit_rows = ext_cap + R * pad_bv
+        if logits is None or logits.shape[0] != num_logit_rows:
+            raise RuntimeError(
+                f"Fused mixed step: {None if logits is None else logits.shape[0]} "
+                f"logits rows, expected {num_logit_rows} (keep the L rows unpadded)."
+            )
+        if hidden is None:
+            raise RuntimeError("Fused mixed step requires full target hidden capture.")
+        forward_rows = int(hidden.shape[0])
+        # Fresh tensors in the layout the accept and the sampler were warmed with:
+        # the prompt rows at the extend cap (_warmup_extend_sampling), the verify
+        # rows at the verify bucket.
+        n_prompt = 0 if prompt is None else int(prompt.extend_num_tokens)
+        # Uploads first: they stay out of the fused split program below.
+        verify_index = mixed_step.verify_hidden_index(
+            layout.prompt_rows, pbs, R, forward_rows
+        ).to(self.device, non_blocking=True)
+        prompt_index = mixed_step.prompt_hidden_index(
+            folded,
+            n_prompt,
+            mixed_step.inject_rows(plan, policy.t_bucketer, ext_cap),
+            forward_rows,
+        ).to(self.device, non_blocking=True)
+        # The output split as one program, not one per op (fused_eager.py): its
+        # shapes are bucketed (ext_cap, pad_bv, forward rows, inject rows).
+        with fused_eager_ops(logits.device.type == "tpu") as fused:
+            part.prompt_logits = logits[: policy._extend_compile_cap()].clone()
+            verify_logits = logits[ext_cap:].clone()
+            verify_hidden = hidden[verify_index]
+            part.prompt_hidden = hidden[prompt_index]
+        if fused:
+            submit(
+                (part.prompt_logits, verify_logits, verify_hidden, part.prompt_hidden)
+            )
+        # The verify forward's batch state, as _prepare_verify_forward_batch leaves it.
+        batch.out_cache_loc = rows.flat_cache_locs
+        batch.input_ids = verify_tokens
+        batch.spec_info = spec_info
+        batch.forward_mode = (
+            ForwardMode.IDLE
+            if batch.forward_mode.is_idle()
+            else ForwardMode.TARGET_VERIFY
+        )
+        return LogitsProcessorOutput(
+            next_token_logits=verify_logits, hidden_states=verify_hidden
+        )
+
+    def _finish_mixed_prompt(self, part) -> GenerationBatchResult | None:
+        """The prompt half of a fused step after its MIXED forward, on every rank:
+        sample the prompt's last rows and sync them (SPEC_TARGET), write the
+        prompt rows' draft KV, and build the prompt's extend result (None
+        without a prompt)."""
+        prompt = part.prompt
+        if prompt is None:
+            # Enter the peers' sync and draft KV write at the same shapes.
+            self.sync_target_tokens(self._device_zeros(0))
+            self.inject_mixed_prompt(None, part.prompt_hidden)
+            return None
+        bs = len(prompt.reqs)
+        logits_output, next_token_ids = self._sample_mixed_prompt(part)
+        next_token_ids = self.sync_target_tokens(next_token_ids)[:bs]
+        kv_fence_tail = self.inject_mixed_prompt(prompt, part.prompt_hidden)
+        result = GenerationBatchResult(
+            logits_output=logits_output,
+            next_token_ids=next_token_ids,
+            can_run_cuda_graph=False,
+        )
+        return self.mixed_prompt_result(prompt, result, kv_fence_tail)
+
+    def _sample_mixed_prompt(self, part) -> tuple[LogitsProcessorOutput, torch.Tensor]:
+        """The prompt requests' sampled tokens from their logits rows, as extend
+        samples them (ModelRunner.sample at the batch bucket off the cap rows)."""
+        prompt = part.prompt
+        logits = part.prompt_logits
+        rows = self._pad_bs(len(prompt.reqs))
+        logits_output = LogitsProcessorOutput(
+            next_token_logits=logits if rows == logits.shape[0] else logits[:rows]
+        )
+        sample_view = _PromptSampleView(
+            sampling_info=prompt.sampling_info,
+            seq_lens=prompt.seq_lens,
+            req_pool_indices=prompt.req_pool_indices,
+            forward_mode=ForwardMode.EXTEND,
+        )
+        next_token_ids = self.target_worker.model_runner.sample(
+            logits_output, sample_view
+        )
+        return logits_output, next_token_ids
+
+    def inject_mixed_prompt(
+        self, prompt: ScheduleBatch | None, target_hidden: torch.Tensor
+    ) -> torch.Tensor:
+        """Seed the draft context with a fused step's prompt rows, as extend does
+        (padding rows only without a prompt); returns the kv_fence_tail.
+
+        Why: the fused step's MIXED forward replaces the prompt's extend forward,
+        whose draft seeding the algorithm owns.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not run fused mixed prefill + verify steps."
+        )
+
+    def mixed_prompt_result(
+        self,
+        prompt: ScheduleBatch,
+        result: GenerationBatchResult,
+        kv_fence_tail: torch.Tensor,
+    ) -> GenerationBatchResult:
+        """The prompt part's extend result (next_draft_input, new_seq_lens)."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not run fused mixed prefill + verify steps."
+        )
 
     def _forward_decode(
         self, batch: ScheduleBatch, *, grammar_barrier: Callable[[], None] | None = None
@@ -1148,24 +1674,12 @@ class TpuSpecWorker(BaseSpecWorker):
         own TP group included; the active code at the shared bucket does.
         """
         padded_bs = self._decode_bucket(batch, 0)
-        verify_input = TpuSpecVerifyInput.idle(
-            verify_window_rows=self.verify_window_rows,
-            padded_bs=padded_bs,
-            device=self.device,
-        )
-        # Distinct tensors: the dynamo tracer guards on aliased inputs, and the
-        # active step never passes one tensor for two of these fields.
+        inputs = self._idle_step_inputs(padded_bs)
         state = SpecState(
-            bonus_tokens=self._device_zeros(padded_bs),
-            seq_lens=self._device_zeros(padded_bs),
-            req_pool_indices=verify_input.req_pool_indices,
+            bonus_tokens=inputs.bonus_tokens,
+            seq_lens=inputs.seq_lens,
+            req_pool_indices=inputs.verify_input.req_pool_indices,
             draft_carry=self.make_dummy_carry(padded_bs),
-        )
-        rows = select_verify_rows(
-            verify_input.verify_cache_candidates,
-            verify_input.committed_lens,
-            state.seq_lens,
-            self.num_verify_rows,
         )
         # The forwards' preparation writes these; the idle batch must stay idle.
         with overridden_fields(
@@ -1175,25 +1689,55 @@ class TpuSpecWorker(BaseSpecWorker):
             input_ids=batch.input_ids,
             out_cache_loc=batch.out_cache_loc,
         ):
-            self._forward_idle_step(
-                batch=batch, state=state, rows=rows, verify_input=verify_input
-            )
+            self._forward_idle_step(batch=batch, state=state, inputs=inputs)
+
+    def _idle_step_inputs(self, padded_bs: int) -> _IdleStepInputs:
+        if not tpu_envs.SGLANG_TPU_SPEC_IDLE_INPUT_CACHE.get():
+            return self._build_idle_step_inputs(padded_bs)
+        # The verify width is part of the rows' shape (adaptive workers change it).
+        key = (padded_bs, self.num_verify_rows)
+        inputs = self._idle_inputs.get(key)
+        if inputs is None:
+            inputs = self._build_idle_step_inputs(padded_bs)
+            self._idle_inputs[key] = inputs
+        return inputs
+
+    def _build_idle_step_inputs(self, padded_bs: int) -> _IdleStepInputs:
+        verify_input = TpuSpecVerifyInput.idle(
+            verify_window_rows=self.verify_window_rows,
+            padded_bs=padded_bs,
+            device=self.device,
+        )
+        seq_lens = self._device_zeros(padded_bs)
+        rows = select_verify_rows(
+            verify_input.verify_cache_candidates,
+            verify_input.committed_lens,
+            seq_lens,
+            self.num_verify_rows,
+        )
+        return _IdleStepInputs(
+            verify_input=verify_input,
+            bonus_tokens=self._device_zeros(padded_bs),
+            seq_lens=seq_lens,
+            accept_lens=self._device_zeros(padded_bs),
+            rows=rows,
+            # Padded rows have req_pool_indices 0.
+            live_mask=verify_input.req_pool_indices != 0,
+        )
 
     def _forward_idle_step(
         self,
         *,
         batch: ScheduleBatch,
         state: SpecState,
-        rows: VerifyRows,
-        verify_input: TpuSpecVerifyInput,
+        inputs: _IdleStepInputs,
     ) -> None:
         """The active step's forwards and syncs in order on idle rows: draft, verify, commit."""
-        # Padded rows have req_pool_indices 0; no temperatures means the greedy draft.
-        live_mask = state.req_pool_indices != 0
+        # No temperatures means the greedy draft.
         idle_bucket = BucketState(
             key=state.req_pool_indices,
             state=state,
-            live_mask=live_mask,
+            live_mask=inputs.live_mask,
             temperatures=None,
             top_ks=None,
         )
@@ -1201,18 +1745,22 @@ class TpuSpecWorker(BaseSpecWorker):
         # wait on this rank's forwards.
         self._step_host_rows = self._new_step_host_rows(
             seq_lens=state.seq_lens,
-            verify_input=verify_input,
+            verify_input=inputs.verify_input,
             seq_lens_cpu=torch.zeros(state.seq_lens.shape, dtype=torch.int64),
         )
+        # A fused mixed step's target forward carries this rank's prompt rows, so
+        # its forwards are not all padding.
+        scope = (
+            idle_step()
+            if tpu_envs.SGLANG_TPU_SPEC_IDLE_INPUT_CACHE.get()
+            and self._mixed_prompt is None
+            else contextlib.nullcontext()
+        )
         try:
-            self._forward_idle_draft_verify(
-                batch=batch,
-                state=state,
-                rows=rows,
-                verify_input=verify_input,
-                idle_bucket=idle_bucket,
-                live_mask=live_mask,
-            )
+            with scope:
+                self._forward_idle_draft_verify(
+                    batch=batch, state=state, inputs=inputs, idle_bucket=idle_bucket
+                )
         finally:
             self._step_host_rows = None
 
@@ -1243,11 +1791,10 @@ class TpuSpecWorker(BaseSpecWorker):
         *,
         batch: ScheduleBatch,
         state: SpecState,
-        rows: VerifyRows,
-        verify_input: TpuSpecVerifyInput,
+        inputs: _IdleStepInputs,
         idle_bucket: BucketState,
-        live_mask: torch.Tensor,
     ) -> None:
+        rows, verify_input = inputs.rows, inputs.verify_input
         draft_result = self.draft(batch, idle_bucket, rows, verify_input)
         verify_tokens = draft_result.verify_tokens
         if verify_tokens is None:
@@ -1263,10 +1810,10 @@ class TpuSpecWorker(BaseSpecWorker):
         )
         accept = finalize_accept(
             draft_result.draft_tokens,
-            self._device_zeros(state.seq_lens.shape[0]),
+            inputs.accept_lens,
             state.bonus_tokens,
             state.seq_lens,
-            live_mask,
+            inputs.live_mask,
         )
         self.commit(batch, state, rows, verify_input, logits_output, accept)
 
@@ -1362,6 +1909,12 @@ class TpuSpecWorker(BaseSpecWorker):
         # A multimodal wrapper's eager outer logits processor emits live rows,
         # which TpuSampler pads to the batch bucket (whatever the input modality).
         eager_logits = not self._compile_policy()._compiles_logits_processor()
+        # First, so the eager warmup below runs the draw boundaries serving runs.
+        warmup_sample_draw_rows(
+            device=self.device,
+            row_buckets={self._pad_bs(bs) for bs in extend_sizes} | {cap},
+            vocab_size=vocab_size,
+        )
         with torch.no_grad(), eager_warmup() as materialize:
             for pbs in sorted({self._pad_bs(bs) for bs in extend_sizes}):
                 for variant in _SAMPLING_WARMUP_VARIANTS:
@@ -1826,6 +2379,20 @@ class TpuSpecWorker(BaseSpecWorker):
         logits_output_mode: LogitsOutputMode,
         host_rows: HostVerifyRows | None = None,
     ) -> LogitsProcessorOutput:
+        mixed_prompt = getattr(self, "_mixed_prompt", None)
+        if mixed_prompt is not None:
+            # A fused mixed step: this verify runs as the step's MIXED forward.
+            return self._forward_mixed_target(
+                mixed_prompt,
+                batch=batch,
+                bucket_state=bucket_state,
+                verify_tokens=verify_tokens,
+                rows=rows,
+                verify_input=verify_input,
+                spec_info=spec_info,
+                logits_output_mode=logits_output_mode,
+                host_rows=host_rows,
+            )
         verify_forward_batch = self._build_verify_batch(
             batch=batch,
             bucket_state=bucket_state,
@@ -1993,3 +2560,22 @@ def _sampled_row_filters(sampling_info: SamplingBatchInfo) -> dict[str, bool]:
         and not need_min_p
         and bool((top_ks[sampled] <= TARGET_CANDIDATES).all()),
     }
+
+
+class _PromptSampleView:
+    """The fields ModelRunner.sample reads, for a fused step's prompt sampling
+    (no ForwardBatch of the prompt alone exists)."""
+
+    return_logprob = False
+    top_logprobs_nums = None
+    token_ids_logprobs = None
+    positions = None
+    ngram_embedding_info = None
+    watermark_prompt_tail_ids = None
+    watermark_context_hash_history = None
+
+    def __init__(self, *, sampling_info, seq_lens, req_pool_indices, forward_mode):
+        self.sampling_info = sampling_info
+        self.seq_lens = seq_lens
+        self.req_pool_indices = req_pool_indices
+        self.forward_mode = forward_mode

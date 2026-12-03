@@ -4,8 +4,9 @@
 
 import functools
 import math
+from collections.abc import Callable
 from enum import StrEnum
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -18,6 +19,28 @@ class PostPreTuning(NamedTuple):
     mix_group: int
     collapse_columns: int
     vmem_limit_bytes: int
+
+
+class PostPreEpilogue(NamedTuple):
+    """Work fused into the same call after the boundary's single token tile.
+
+    ``start(in_refs, out_refs, scratch_refs)`` runs at kernel entry (issue the
+    epilogue's DMAs so they overlap the boundary); ``run(value_ref, in_refs,
+    out_refs, scratch_refs)`` runs after the tile, with ``value_ref`` the VMEM
+    [T, D] bf16 collapsed value, RMS-normed only when ``norm_weight`` is given.
+    The ``*_refs`` are tuples in the order of ``inputs`` / ``out_shapes`` /
+    ``scratch_shapes``. ``start`` may touch only the epilogue's own refs, never
+    the boundary's buffers. Single tile means T <= 128 (``_token_tile``); larger
+    batches (extend chunks, replay tails) must call without an epilogue.
+    """
+
+    inputs: tuple
+    in_specs: tuple
+    out_shapes: tuple
+    out_specs: tuple
+    scratch_shapes: tuple
+    start: Callable[..., Any]
+    run: Callable[..., Any]
 
 
 class GateInputMode(StrEnum):
@@ -75,7 +98,9 @@ def shifted_post_pre_rms(
     norm_eps: float = 1e-06,
     unpadded_gates: bool = False,
     early_prep: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    epilogue: PostPreEpilogue | None = None,
+    logical_rows: int | None = None,
+) -> tuple[jax.Array, ...]:
     """Update residuals and collapse with incoming pre; predict gates separately.
 
     TPU7x: M=4, D=5120, positive local T divisible by 16 (by 32 uses 32-token
@@ -93,14 +118,29 @@ def shifted_post_pre_rms(
         are transposes of the next call's [M,T] gate inputs, not slices.
         ``early_prep`` builds tile 0's gate coefficients while the first
         activation tiles are still in flight instead of after they land.
+        ``epilogue`` (single-tile T only) fuses more work after the tile; its
+        outputs follow the five above.
+        ``logical_rows`` (SGLANG_TPU_DSV41_MHC_SIX_ROWS): the activations and
+        gates hold that many (even, not a multiple of 16) unpadded rows. The
+        kernel DMAs them whole into VMEM staging and runs the same padded
+        single tile on zero-filled rows, so residual, value and gates come back
+        ``logical_rows`` tall without wrapper pads or slices. Epilogue outputs
+        stay at the padded tile.
     """
-    t, d = x.shape
+    rows_in, d = x.shape
+    logical = logical_rows is not None
+    if logical:
+        assert logical_rows == rows_in and rows_in % 2 == 0 and rows_in % 16
+        t = -(-rows_in // 16) * 16
+    else:
+        t = rows_in
     token_tile = _token_tile(t)
     num_tiles = t // token_tile
     input_buffers = min(3, num_tiles)
     output_buffers = min(2, num_tiles)
     # Early stores shorten the drain for batches that fit in the input buffers.
     early_output = num_tiles <= input_buffers
+    assert not logical or num_tiles == 1, "logical_rows needs a single tile"
     m = pre.shape[-1]
     width = m * d
     parts = 3
@@ -117,8 +157,9 @@ def shifted_post_pre_rms(
         tuning.mix_group,
         tuning.collapse_columns,
     )
-    assert flat.shape == (t, width) and pre.shape == (t, m)
-    assert post.shape in ((t, m), (t, m, 1)) and comb.shape == (t, m, m)
+    assert flat.shape == (rows_in, width) and pre.shape == (rows_in, m)
+    assert post.shape in ((rows_in, m), (rows_in, m, 1))
+    assert comb.shape == (rows_in, m, m)
     assert x.dtype == flat.dtype == jnp.bfloat16
     assert post.dtype == comb.dtype == pre.dtype == jnp.float32
     assert weight.shape == (width, 128) and weight.dtype == jnp.bfloat16
@@ -126,6 +167,7 @@ def shifted_post_pre_rms(
     assert scale.dtype == base.dtype == jnp.float32
     gate_input_mode = GateInputMode(gate_input_mode)
     norm_args = () if norm_weight is None else (norm_weight,)
+    assert epilogue is None or num_tiles == 1, "an epilogue needs a single tile"
     if norm_weight is not None:
         assert norm_weight.shape == (d,)
         assert norm_weight.dtype in (jnp.bfloat16, jnp.float32)
@@ -138,10 +180,12 @@ def shifted_post_pre_rms(
         ph,
         wh,
         norm_refs,
+        epilogue_in,
         yh,
         vh,
         mh,
         sh,
+        epilogue_out,
         output_y,
         output_v,
         output_sems,
@@ -157,7 +201,11 @@ def shifted_post_pre_rms(
         norm_square,
         sems,
         projection_buf,
+        epilogue_scratch,
+        stage,
     ):
+        if epilogue is not None:
+            epilogue.start(epilogue_in, epilogue_out, epilogue_scratch)
         if gate_input_mode == GateInputMode.HBM:
             por, cr, pr = gate_scratch
             copy_pairs = [(poh, por), (ch, cr), (ph, pr), (wh, wr)]
@@ -176,6 +224,13 @@ def shifted_post_pre_rms(
             copy.start()
 
         def load_gate(ref, tile_index):
+            if logical:
+                # Unpadded gates: zero tokens past logical_rows, as the padded
+                # path's zero rows.
+                gate = ref[...]
+                return jnp.pad(
+                    gate, ((0, 0),) * (gate.ndim - 1) + ((0, tile - rows_in),)
+                )
             if tile % 128 == 0:
                 return ref[..., pl.ds(tile_index * tile, tile)]
             # A 96-token tile may cross two 128-lane windows.
@@ -254,6 +309,11 @@ def shifted_post_pre_rms(
         def input_copies(tile_index):
             slot = tile_index % input_buffers
             rows = pl.ds(tile_index * tile, tile)
+            if logical:
+                return (
+                    pltpu.make_async_copy(xh, stage[0], input_sems.at[slot, 0]),
+                    pltpu.make_async_copy(rh, stage[1], input_sems.at[slot, 1]),
+                )
             return (
                 pltpu.make_async_copy(
                     xh.at[rows, :], input_x.at[slot], input_sems.at[slot, 0]
@@ -268,9 +328,28 @@ def shifted_post_pre_rms(
             rows = pl.ds(tile_index * tile, tile)
             source = (output_y, output_v)[component]
             target = (yh, vh)[component]
+            if logical:
+                return pltpu.make_async_copy(
+                    stage[2 + component], target, output_sems.at[slot, component]
+                )
             return pltpu.make_async_copy(
                 source.at[slot], target.at[rows, :], output_sems.at[slot, component]
             )
+
+        def start_output(tile_index, component):
+            if logical:
+                # Keep the logical rows of the finished tile for the output DMA.
+                source = (output_y, output_v)[component].at[tile_index % output_buffers]
+                stage[2 + component][...] = source[pl.ds(0, rows_in), :]
+            output_copy(tile_index, component).start()
+
+        def fill_logical_inputs(slot):
+            for staged, buffer in ((stage[0], input_x), (stage[1], input_residual)):
+                target = buffer.at[slot]
+                target[pl.ds(0, rows_in), :] = staged[...]
+                target[pl.ds(rows_in, tile - rows_in), :] = jnp.zeros(
+                    (tile - rows_in, target.shape[1]), target.dtype
+                )
 
         def output_copies(tile_index):
             return tuple(output_copy(tile_index, component) for component in range(2))
@@ -344,8 +423,8 @@ def shifted_post_pre_rms(
                         eps=norm_eps,
                     )
             if early_output:
-                output_copy(tile_index, 0).start()
-                output_copy(tile_index, 1).start()
+                start_output(tile_index, 0)
+                start_output(tile_index, 1)
             prepare(
                 jnp.minimum(tile_index + 1, num_tiles - 1),
                 (tile_index + 1) % 2,
@@ -374,6 +453,8 @@ def shifted_post_pre_rms(
         def body(tile_index, unused):
             for copy in input_copies(tile_index):
                 copy.wait()
+            if logical:
+                fill_logical_inputs(tile_index % input_buffers)
             if num_tiles > output_buffers:
 
                 @pl.when(tile_index >= output_buffers)
@@ -391,8 +472,8 @@ def shifted_post_pre_rms(
                 output_v.at[output_slot],
             )
             if not early_output:
-                for copy in output_copies(tile_index):
-                    copy.start()
+                for component in range(2):
+                    start_output(tile_index, component)
             if num_tiles > input_buffers:
 
                 @pl.when(tile_index + input_buffers < num_tiles)
@@ -403,14 +484,16 @@ def shifted_post_pre_rms(
             return unused
 
         jax.lax.fori_loop(0, num_tiles, body, None)
+        if epilogue is not None:
+            epilogue.run(output_v.at[0], epilogue_in, epilogue_out, epilogue_scratch)
         for index in range(num_tiles - output_buffers, num_tiles):
             for copy in output_copies(index):
                 copy.wait()
         store_projection(projection_buf[...], num_tiles - 1)
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    gate_args = (post.reshape(t, m).T, comb.transpose(1, 2, 0), pre.T)
-    if gate_tokens != t:
+    gate_args = (post.reshape(rows_in, m).T, comb.transpose(1, 2, 0), pre.T)
+    if gate_tokens != t and not logical:
         # load_gate reads whole 128-lane windows, including the final
         # partial window. Make those reads valid on the logical VMEM shape.
         gate_args = tuple(
@@ -428,13 +511,18 @@ def shifted_post_pre_rms(
     else:
         gate_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
         gate_scratch_shapes = ()
-    residual, value, mix_values, square = pl.pallas_call(
+    epilogue_in = () if epilogue is None else tuple(epilogue.inputs)
+    residual, value, mix_values, square, epilogue_results = pl.pallas_call(
         kernel,
         in_specs=[hbm, hbm, gate_spec, gate_spec, gate_spec, hbm]
-        + [tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in norm_args)],
-        out_specs=[hbm, hbm] + [pl.BlockSpec(memory_space=pltpu.VMEM)] * 2,
-        out_shape=[jax.ShapeDtypeStruct((t, k), flat.dtype) for k in (width, d)]
-        + [jax.ShapeDtypeStruct((k, gate_tokens), jnp.float32) for k in (mixes, 1)],
+        + [tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in norm_args)]
+        + [() if epilogue is None else tuple(epilogue.in_specs)],
+        out_specs=[hbm, hbm]
+        + [pl.BlockSpec(memory_space=pltpu.VMEM)] * 2
+        + [() if epilogue is None else tuple(epilogue.out_specs)],
+        out_shape=[jax.ShapeDtypeStruct((rows_in, k), flat.dtype) for k in (width, d)]
+        + [jax.ShapeDtypeStruct((k, gate_tokens), jnp.float32) for k in (mixes, 1)]
+        + [() if epilogue is None else tuple(epilogue.out_shapes)],
         scratch_shapes=[
             pltpu.VMEM((output_buffers, tile, width), jnp.bfloat16),
             pltpu.VMEM((output_buffers, tile, d), jnp.bfloat16),
@@ -455,11 +543,20 @@ def shifted_post_pre_rms(
                 (len(gate_scratch_shapes) + 1 + int(norm_weight is not None),)
             ),
             pltpu.VMEM((tile, 128), jnp.float32),
+            () if epilogue is None else tuple(epilogue.scratch_shapes),
+            (
+                tuple(
+                    pltpu.VMEM((rows_in, k), jnp.bfloat16) for k in (d, width, width, d)
+                )
+                if logical
+                else ()
+            ),
         ],
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=tuning.vmem_limit_bytes,
             allow_input_fusion=(False, False, False, False, False, False)
-            + (False,) * len(norm_args),
+            + (False,) * len(norm_args)
+            + (False,) * len(epilogue_in),
         ),
     )(
         pltpu.with_memory_space_constraint(x, pltpu.HBM)
@@ -471,6 +568,7 @@ def shifted_post_pre_rms(
         *gate_args,
         pltpu.with_memory_space_constraint(weight, pltpu.HBM),
         tuple(pltpu.with_memory_space_constraint(arg, pltpu.HBM) for arg in norm_args),
+        epilogue_in,
     )
     new_pre, new_post, new_comb = _pre_gates(
         mix_values,
@@ -483,9 +581,16 @@ def shifted_post_pre_rms(
         hc_sinkhorn_eps=hc_sinkhorn_eps,
         hc_post_mult_value=hc_post_mult_value,
         sinkhorn_repeat=sinkhorn_repeat,
-        tokens=t if unpadded_gates and gate_tokens <= 1024 else None,
+        tokens=rows_in if unpadded_gates and gate_tokens <= 1024 else None,
     )
-    return (residual, new_post[:t, :, None], new_comb[:t], value, new_pre[:t])
+    return (
+        residual,
+        new_post[:rows_in, :, None],
+        new_comb[:rows_in],
+        value,
+        new_pre[:rows_in],
+        *epilogue_results,
+    )
 
 
 def _rms_norm_inplace(value_ref, weight_ref, square, *, columns: int, eps: float):
@@ -581,6 +686,42 @@ def _pre_gates(
     return (pre.T, post.T, comb.transpose(2, 0, 1))
 
 
+# Row counts served unpadded under SGLANG_TPU_DSV41_MHC_SIX_ROWS: the ones
+# validated bitwise on device (2026-11-26) -- the c4 verify
+# buckets 6/12/24 (1/2/4 requests x 6 rows) and 18. Every other count keeps the
+# padded path until it is validated too.
+SIX_ROWS_VALIDATED = frozenset({6, 12, 18, 24})
+_SIX_ROWS_LOGGED: set = set()
+
+
+def six_rows_mode(rows: int, path: str = "shifted") -> bool:
+    """SGLANG_TPU_DSV41_MHC_SIX_ROWS: serve a seam of ``rows`` unpadded
+    (logical_rows) when ``rows`` is in SIX_ROWS_VALIDATED (each even, not a
+    multiple of 16, and one kernel tile once padded). Logs the decision once
+    per (path, rows) while the flag is on."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_MHC_SIX_ROWS.get():
+        return False
+    padded = -(-rows // 16) * 16
+    used = (
+        rows in SIX_ROWS_VALIDATED
+        and rows % 2 == 0
+        and rows % 16 != 0
+        and padded <= 128
+        and _token_tile(padded) == padded
+    )
+    key = (path, rows, used)
+    if key not in _SIX_ROWS_LOGGED:
+        _SIX_ROWS_LOGGED.add(key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[dsv41][mhc_six_rows] path=%s rows=%d used=%s", path, rows, used
+        )
+    return used
+
+
 def _shifted_jax(
     y: jax.Array,
     residual: jax.Array,
@@ -596,7 +737,16 @@ def _shifted_jax(
     sinkhorn_iters: int,
     norm_eps: float,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    return shifted_post_pre_rms(
+    t = residual.shape[0]
+    rows = -(-t // 16) * 16
+    six_rows = six_rows_mode(t, "shifted")
+    if rows != t and not six_rows:
+        # Zero rows stay finite (rsqrt(0 + eps) * 0) and are sliced off.
+        y, residual, post, comb, pre = (
+            jnp.pad(a, ((0, rows - t),) + ((0, 0),) * (a.ndim - 1))
+            for a in (y, residual, post, comb, pre)
+        )
+    outs = shifted_post_pre_rms(
         y,
         residual,
         post,
@@ -614,4 +764,6 @@ def _shifted_jax(
         gate_input_mode=GateInputMode.COMPILER,
         unpadded_gates=True,
         early_prep=True,
+        logical_rows=t if six_rows else None,
     )
+    return outs if rows == t or six_rows else tuple(o[:t] for o in outs)

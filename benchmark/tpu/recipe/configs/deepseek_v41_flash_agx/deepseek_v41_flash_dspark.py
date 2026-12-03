@@ -78,24 +78,33 @@ CONFIG["runtime_env"].update(
         "SGLANG_TPU_DP_PROMPT_BACKLOG_ROUTED": "1",
         # Routed experts on fused EP MoE v2 (#2267): local routing, no DP gather
         # or all-reduce of the padded batch. It needs the shared expert on TP1.
-        # K32Z experts keep the checkpoint's FP4 codes and per-32 scales
-        # (lossless). "auto" pushes (with overlapped FP8 shared expert) up to
-        # PUSH_MAX_ROWS=1024 rows per rank and all-gathers above; rows without
-        # a tuned push recipe run the plain K32Z program.
         "SGLANG_TPU_DSV41_FUSED_EP": "1",
         "SGLANG_SHARED_EXPERT_TP1": "1",
+        # K32Z experts keep the checkpoint's FP4 codes and per-32 scales
+        # (lossless). "auto" pushes up to 1024 rows per rank and all-gathers
+        # above; rows without a tuned push recipe run the plain K32Z program.
         "SGLANG_TPU_DSV41_EXPERT_FORMAT": "k32z",
         "SGLANG_TPU_DSV41_FUSED_EP_DISPATCH": "auto",
-        # Per-channel FP8 grouped wo_a contraction (opt-in; ~1.44 GB/rank HBM
-        # saved and 2.5-3.4x faster wo_a at decode).
-        "SGLANG_TPU_DSV41_WO_A_FP8": "1",
         # Spec-step host pipelining: upload the DSV4.1 metadata fields in one
         # packed transfer, build the slot-only draft/verify attention metadata
         # ahead of the blocking reads, and build the position-dependent rows on
-        # the device.
+        # the device so the step skips its sequence-length read.
         "SGLANG_TPU_DSV41_PACKED_METADATA": "1",
         "SGLANG_TPU_SPEC_PREBUILD_SLOT_METADATA": "1",
         "SGLANG_TPU_SPEC_DEVICE_ROWS": "1",
+        # direct_compile: rebind the live KV-pool tensors to the forward's donated
+        # outputs instead of copying them back (host saving; bit-identical).
+        "SGLANG_TPU_DIRECT_COMPILE_REBIND_KV": "1",
+        # Skip re-validating prompt ids the server itself rendered (host ingest; exact).
+        "SGLANG_TPU_SKIP_SERVER_PROMPT_VOCAB_CHECK": "1",
+        # DSpark verify attends the request-window SWA rings directly (exact):
+        # products c4 1.032, c32 1.093, c256 1.182.
+        "SGLANG_TPU_DSV41_VERIFY_SWA_RING": "1",
+        # mHC flat stream collapse: sum the four column slices instead of an FP32
+        # [T, 4, D] reduce (bitwise).
+        "SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE": "1",
+        # Spec device rows: one packed host-to-device copy per metadata build (exact).
+        "SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD": "1",
     }
 )
 

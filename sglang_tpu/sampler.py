@@ -373,6 +373,34 @@ def sample_exponential_race(probs: torch.Tensor, *, _warmup_async=False):
     return _compiled_sample_exponential_race(probs)
 
 
+def warmup_sample_draw_rows(
+    *, device: torch.device, row_buckets, vocab_size: int
+) -> None:
+    """SGLANG_TPU_SAMPLE_DRAW_ROW_BUCKETS: precompile the compiled draw at every
+    row bucket, for the full vocabulary and the gathered top-k width, so those
+    draws take the compiled program instead of the eager one, whose fused
+    program key differs between warmup and serving. Call it before the eager
+    sampler warmup, which then runs the same draw boundaries serving runs."""
+    from sglang.srt.compilation.compiled_op import warmup_compiled_op
+    from sglang_tpu.compilation.warmup_queue import current_warmup_queue
+
+    if not envs.SGLANG_TPU_SAMPLE_DRAW_ROW_BUCKETS.get():
+        return
+    queue = current_warmup_queue()
+    if queue is not None and queue.verify:
+        # The verify pass compiles no rng helper: marking its shapes warmed
+        # would send serving to a draw that was never compiled.
+        return
+    widths = sorted({vocab_size, min(MAX_DISTRIBUTED_TOP_K, vocab_size)})
+    with torch.no_grad():
+        for rows in sorted(row_buckets):
+            for width in widths:
+                warmup_compiled_op(
+                    sample_exponential_race,
+                    torch.zeros((rows, width), dtype=torch.float32, device=device),
+                )
+
+
 def _capture_sampling_mask(
     weights: torch.Tensor,
     batch_next_token_ids: torch.Tensor,

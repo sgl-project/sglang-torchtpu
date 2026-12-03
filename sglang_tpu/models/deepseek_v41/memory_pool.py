@@ -46,8 +46,10 @@ from sglang_tpu.models.deepseek_v41.request_window import (
     RING_PAGES,
     RING_TOKENS,
     DSV41TPURequestWindow,
+    extend_batch_rows,
     ring_rows,
     window_buffer_pages,
+    window_chunk_tokens,
 )
 
 try:
@@ -810,7 +812,9 @@ def get_tpu_dsv41_bytes_per_full_token(original, configurator) -> float:
 
 def window_bytes(*, num_slots: int, chunk_tokens: int, num_layers: int) -> int:
     """SWA bytes of the TPU request window (reserved pages, rings, workspace)."""
-    pages = window_buffer_pages(num_slots=num_slots, chunk_tokens=chunk_tokens)
+    pages = window_buffer_pages(
+        num_slots=num_slots, chunk_tokens=chunk_tokens, batch_rows=extend_batch_rows()
+    )
     return pages * SWA_PAGE_TOKENS * SWA_BYTES_PER_TOKEN * num_layers
 
 
@@ -841,7 +845,7 @@ def get_tpu_dsv41_swa_fixed_bytes(original, configurator) -> float:
         return fixed
     tpu_window = window_bytes(
         num_slots=configurator.requested_max_running_requests_per_worker + 1,
-        chunk_tokens=get_schedule().chunked_prefill_size,
+        chunk_tokens=window_chunk_tokens(get_schedule().chunked_prefill_size),
         num_layers=configurator.num_layers_total,
     )
     slots = configurator.requested_max_running_requests_per_worker + 1

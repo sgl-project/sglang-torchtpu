@@ -10,6 +10,7 @@ streams only its ``mtp.*`` tensors (``_draft_weights``).
 from __future__ import annotations
 
 import json
+import posixpath
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from sglang_tpu.models.deepseek_v41.engram_row_reader import (
     engram_row_ranges,
     is_engram_table,
     iter_row_tables,
+    shared_table_rows,
 )
 
 logger = get_logger(__name__)
@@ -29,6 +31,39 @@ logger = get_logger(__name__)
 # DeepseekV4ForCausalLM.load_weights skips every MTP tensor of the target model.
 _MTP_PREFIX = "mtp."
 _DSPARK_DRAFT_ARCH = "DeepseekV4ForCausalLMDSpark"
+
+
+# Prefix of a recipe placeholder for SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR.
+ENGRAM_TABLE_DIR_REQUIRED_PREFIX = "REQUIRED:"
+
+
+def engram_shard_of(
+    shard_of: Mapping[str, str], tables: frozenset[str]
+) -> Mapping[str, str]:
+    """``shard_of`` with each Engram table moved to SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR
+    (same file name as its checkpoint shard), e.g. converted MXFP4 tables; the
+    rest of the checkpoint is read from where it is."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    table_dir = tpu_envs.SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR.get()
+    if not table_dir:
+        return shard_of
+    if table_dir.startswith(ENGRAM_TABLE_DIR_REQUIRED_PREFIX):
+        # A recipe placeholder: the recipe needs the table export and the
+        # environment did not provide it.
+        raise RuntimeError(
+            "SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR is not set; the recipe needs it: "
+            + table_dir[len(ENGRAM_TABLE_DIR_REQUIRED_PREFIX) :].strip()
+        )
+    moved = dict(shard_of)
+    for name in tables:
+        moved[name] = posixpath.join(table_dir, posixpath.basename(shard_of[name]))
+    logger.info(
+        "V4.1 Engram tables read from %s: %s",
+        table_dir,
+        sorted({moved[name] for name in tables}),
+    )
+    return moved
 
 
 def is_bundled_dspark_draft(model_config) -> bool:
@@ -45,6 +80,55 @@ class DSV41RunaiModelStreamerLoader(EPLocalRunaiModelStreamerLoader):
     _plans_without_expert_range = True
     # The model being loaded; its Engram layout sets each table's row ranges.
     _hf_config = None
+    # This EP rank while the target loads under SGLANG_TPU_DSV41_FUSED_EP_LAYOUT.
+    _layout_rank = None
+    # The model being loaded; its shared Engram host tables take rows in place.
+    _model = None
+
+    def _get_all_weights(self, model_config, model):
+        from sglang_tpu.models.deepseek_v41 import expert_layout
+
+        layout = expert_layout.active_layout()
+        target = (
+            self.load_config.draft_model_idx is None and not model_config.is_draft_model
+        )
+        self._model = model
+        if layout is not None and target:
+            from sglang.srt.runtime_context import get_parallel
+
+            tagged = expert_layout.tag_target_layers(model, layout)
+            self._layout_rank = int(get_parallel().moe_ep_rank)
+            logger.info(
+                "V4.1 expert layout %s: %d MoE layers placed (ep rank %d)",
+                expert_layout.layout_path(),
+                tagged,
+                self._layout_rank,
+            )
+        yield from super()._get_all_weights(model_config, model)
+
+    def _plan_expert_fetch(self, shard_of):
+        if self._layout_rank is None:
+            return super()._plan_expert_fetch(shard_of)
+        from sglang_tpu.ep_weight_shard import ExpertFetchPlan
+        from sglang_tpu.models.deepseek_v41 import expert_layout
+
+        layout = expert_layout.active_layout()
+        kept, skipped, local = set(), set(), set()
+        for name in shard_of:
+            keep = expert_layout.keep_expert(
+                name, layout, self._layout_rank, self._expert_range
+            )
+            if keep is False:
+                skipped.add(name)
+                continue
+            kept.add(name)
+            if keep:
+                local.add(name)
+        return ExpertFetchPlan(
+            kept=frozenset(kept),
+            skipped=frozenset(skipped),
+            local_experts=frozenset(local),
+        )
 
     def _get_weights_iterator(self, source):
         self._hf_config = source.model_config.hf_config
@@ -84,7 +168,9 @@ class DSV41RunaiModelStreamerLoader(EPLocalRunaiModelStreamerLoader):
             tp_rank=parallel.tp_rank,
             tp_size=parallel.tp_size,
         )
-        rows = iter_row_tables(shard_of=shard_of, ranges=ranges)
+        shard_of = engram_shard_of(shard_of, tables)
+        shared = None if self._model is None else shared_table_rows(self._model, ranges)
+        rows = iter_row_tables(shard_of=shard_of, ranges=ranges, shared=shared)
         return streamed, rows
 
     def _draft_weights(self, source):

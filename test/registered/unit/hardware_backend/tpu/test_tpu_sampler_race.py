@@ -1,11 +1,14 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
+import sglang_tpu.sampler as tpu_sampler
 from sglang.srt.environ import envs
 from sglang.srt.layers.sampler import sampling_from_probs_torch
 from sglang.test.ci.ci_register import register_tpu_ci
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.sampler import sample_exponential_race
 
 register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
@@ -71,6 +74,58 @@ class TestExponentialRaceSampler(unittest.TestCase):
         draws = sample_exponential_race(torch.zeros(2, 8))
         self.assertEqual(tuple(draws.shape), (2,))
         self.assertTrue(bool(((draws >= 0) & (draws < 8)).all()))
+
+
+class TestDrawRowBuckets(unittest.TestCase):
+    """SGLANG_TPU_SAMPLE_DRAW_ROW_BUCKETS: the spec-op precompile warms the compiled
+    draw at every row bucket for the full vocabulary and the gathered top-k width,
+    and those draws then take the compiled program."""
+
+    def _warm(self, *, enabled, vocab_size=200):
+        warmed = set()
+        with (
+            patch.object(tpu_sampler, "_warmed_sampling_draws", warmed),
+            tpu_envs.SGLANG_TPU_SAMPLE_DRAW_ROW_BUCKETS.override(enabled),
+        ):
+            tpu_sampler.warmup_sample_draw_rows(
+                device=torch.device("cpu"), row_buckets=(4, 1, 2), vocab_size=vocab_size
+            )
+        return warmed
+
+    def test_warms_every_bucket_and_width(self):
+        cpu = torch.device("cpu")
+        expected = {
+            (torch.Size([rows, width]), torch.float32, cpu)
+            for rows in (1, 2, 4)
+            for width in (200, tpu_sampler.MAX_DISTRIBUTED_TOP_K)
+        }
+        self.assertEqual(self._warm(enabled=True), expected)
+        # A vocabulary below the top-k width warms one width.
+        self.assertEqual(
+            {k[0][1] for k in self._warm(enabled=True, vocab_size=32)}, {32}
+        )
+        self.assertEqual(self._warm(enabled=False), set())
+        # The SPMD verify pass compiles no rng helper: nothing is marked warmed.
+        with patch(
+            "sglang_tpu.compilation.warmup_queue.current_warmup_queue",
+            return_value=SimpleNamespace(verify=True),
+        ):
+            self.assertEqual(self._warm(enabled=True), set())
+
+    def test_warmed_shape_takes_the_compiled_draw(self):
+        probs = torch.rand(2, 200)
+        warmed = {(probs.shape, probs.dtype, probs.device)}
+        with (
+            patch.object(tpu_sampler, "_warmed_sampling_draws", warmed),
+            patch.object(
+                tpu_sampler,
+                "_compiled_sample_exponential_race",
+                return_value="compiled",
+            ),
+            patch.object(tpu_sampler, "_sample_exponential_race", return_value="eager"),
+        ):
+            self.assertEqual(sample_exponential_race(probs), "compiled")
+            self.assertEqual(sample_exponential_race(torch.rand(3, 200)), "eager")
 
 
 if __name__ == "__main__":

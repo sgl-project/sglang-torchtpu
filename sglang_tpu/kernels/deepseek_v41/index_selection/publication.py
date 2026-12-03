@@ -156,17 +156,44 @@ def candidate_block_scores(
     rows, width = scores.shape
     blocks = pl.cdiv(width, block_size)
     lengths = jnp.clip(lengths, 0, width)
+    from sglang_tpu.envs import envs as tpu_envs
+
+    clamp = tpu_envs.SGLANG_TPU_DSV41_PUBLISH_CLAMP.get()
+    table = dict(tuned_block_sizes.PUBLISH_BLOCK_MAX_CONFIG)
+    if clamp:
+        table.update(tuned_block_sizes.PUBLISH_BLOCK_MAX_CLAMPED_CONFIG)
     config = None
     if (
         scores.dtype == jnp.float32
         and lengths.dtype == jnp.int32
+        and any(key[1:] == (rows, width, block_size) for key in table)
         and jax.default_backend() == "tpu"
     ):
-        config = tuned_block_sizes.publish_block_max_config(
-            pltpu.get_tpu_info().generation, rows, width, block_size
-        )
+        config = table.get((pltpu.get_tpu_info().generation, rows, width, block_size))
+    _log_block_max_path(
+        rows,
+        width,
+        config,
+        clamp
+        and (
+            tpu_envs.SGLANG_TPU_DSV41_PUBLISH_CLAMP_PREFILL.get()
+            or any(
+                key[1:] == (rows, width, block_size)
+                for key in tuned_block_sizes.PUBLISH_BLOCK_MAX_CLAMPED_CONFIG
+            )
+        ),
+    )
     if config is not None:
-        return _candidate_block_scores(scores, lengths, block_size, config)
+        # The clamp serves the verify tiles; prefill tiles keep the full read unless
+        # SGLANG_TPU_DSV41_PUBLISH_CLAMP_PREFILL also clamps them.
+        verify_tile = any(
+            key[1:] == (rows, width, block_size)
+            for key in tuned_block_sizes.PUBLISH_BLOCK_MAX_CLAMPED_CONFIG
+        )
+        prefill = tpu_envs.SGLANG_TPU_DSV41_PUBLISH_CLAMP_PREFILL.get()
+        return _candidate_block_scores(
+            scores, lengths, block_size, config, clamp and (verify_tile or prefill)
+        )
     masked = jnp.where(jnp.arange(width)[None, :] < lengths[:, None], scores, -jnp.inf)
     reduced = (
         jnp.pad(
@@ -181,21 +208,69 @@ def candidate_block_scores(
     return jnp.where(jnp.arange(blocks)[None, :] == last[:, None], jnp.inf, reduced)
 
 
-def _candidate_block_scores(scores, lengths, block_size, config):
+def visible_block_scores(
+    maxima: jax.Array, lengths: jax.Array, *, block_size: int
+) -> jax.Array:
+    """`candidate_block_scores` from the scores' block maxima.
+
+    Blocks at or past each row's length may hold anything; they become -inf,
+    and the newest visible block is forced to win.
+    """
+    lengths = jnp.clip(lengths, 0, maxima.shape[1] * block_size)
+    blocks = jnp.arange(maxima.shape[1])[None, :]
+    live = pl.cdiv(lengths, block_size)[:, None]
+    visible = jnp.where(blocks < live, maxima, -jnp.inf)
+    return jnp.where(blocks == live - 1, jnp.inf, visible)
+
+
+_LOGGED_BLOCK_MAX = set()
+
+
+def _log_block_max_path(rows, width, config, clamp):
+    # Debug: once per traced bucket, which block-max path the publication uses.
+    key = (int(rows), int(width), config, bool(clamp))
+    if key not in _LOGGED_BLOCK_MAX:
+        _LOGGED_BLOCK_MAX.add(key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[publish_block_max] rows=%d width=%d path=%s clamp=%s",
+            rows,
+            width,
+            "pallas%s" % (config,) if config else "jnp",
+            clamp,
+        )
+
+
+def _candidate_block_scores(scores, lengths, block_size, config, clamp=False):
     rows, width = scores.shape
     row_tile, block_tile = config
     lanes = pltpu.get_tpu_info().num_lanes
     blocks = pl.cdiv(width, block_size)
-    padded_rows = pl.cdiv(rows, row_tile) * row_tile
-    if padded_rows > rows:
-        # Pad only the tiny 1D lengths vector with 0; the final row tile of
-        # `scores` is a partial BlockSpec window whose invisible rows are masked
-        # via `columns < limits`, avoiding a full [rows, width] scores copy.
-        lengths = jnp.pad(lengths, (0, padded_rows - rows), constant_values=0)
     padded_blocks = pl.cdiv(blocks, block_tile) * block_tile
     token_tile = block_tile * block_size
+    # Live-length clamp: the score window of a row tile stops at the tile holding
+    # its longest row; later grid steps re-reference that window (no new DMA) and
+    # the column mask below makes their outputs -inf, as reading them would.
+    tile_max = jnp.max(lengths.reshape(rows // row_tile, row_tile), axis=1)
+    last_tile = jnp.maximum(tile_max - 1, 0) // token_tile
+    if not clamp:
+        last_tile = jnp.full_like(last_tile, padded_blocks // block_tile - 1)
 
-    def kernel(length_ref, score_ref, out_ref):
+    def kernel(length_ref, last_ref, score_ref, out_ref):
+        if clamp:
+            live = pl.program_id(1) <= last_ref[pl.program_id(0)]
+
+            @pl.when(jnp.logical_not(live))
+            def _():
+                # Past every row of the tile: every block is invisible.
+                out_ref[...] = jnp.full(out_ref.shape, -jnp.inf, out_ref.dtype)
+
+            pl.when(live)(lambda: _reduce(length_ref, score_ref, out_ref))
+        else:
+            _reduce(length_ref, score_ref, out_ref)
+
+    def _reduce(length_ref, score_ref, out_ref):
         start = pl.program_id(1) * block_tile
         limits = jnp.stack(
             [length_ref[pl.program_id(0) * row_tile + i] for i in range(row_tile)]
@@ -221,16 +296,21 @@ def _candidate_block_scores(scores, lengths, block_size, config):
     # in the kernel, avoiding a full score-buffer copy to pad the DMA tile.
     result = pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct((padded_rows, padded_blocks), scores.dtype),
+        out_shape=jax.ShapeDtypeStruct((rows, padded_blocks), scores.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1,
-            grid=(padded_rows // row_tile, padded_blocks // block_tile),
-            in_specs=(pl.BlockSpec((row_tile, token_tile), lambda i, j, _: (i, j)),),
-            out_specs=pl.BlockSpec((row_tile, block_tile), lambda i, j, _: (i, j)),
+            num_scalar_prefetch=2,
+            grid=(rows // row_tile, padded_blocks // block_tile),
+            in_specs=(
+                pl.BlockSpec(
+                    (row_tile, token_tile),
+                    lambda i, j, _, last: (i, jnp.minimum(j, last[i])),
+                ),
+            ),
+            out_specs=pl.BlockSpec((row_tile, block_tile), lambda i, j, *_: (i, j)),
         ),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "parallel")
         ),
         name="indexer_candidate_block_max",
-    )(lengths, scores)
-    return result[:rows, :blocks]
+    )(lengths, last_tile.astype(jnp.int32), scores)
+    return result[:, :blocks]

@@ -11,7 +11,7 @@ import types
 from collections.abc import Callable, Hashable, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Iterator, NamedTuple, Protocol
 
@@ -54,6 +54,7 @@ from sglang_tpu.compilation.spmd_compiler import (
     load_serialized_executable,
     serialize_executable,
 )
+from sglang_tpu.compilation.tensor_rebind import rebind_tensor
 from sglang_tpu.compilation.warmup_queue import (
     current_lowered_graph_store,
     current_warmup_queue,
@@ -370,6 +371,9 @@ class CompiledFunction:
         if spmd_safe and name is None:
             raise ValueError("spmd_safe=True requires passing name= to direct_compile")
         self._name = name
+        # Launch-census label: the caller's name, else the traced function's
+        # qualified name (most callers pass no name=, which printed graph=None).
+        self._label_name = name or _fn_label(fn, model)
         self._spmd_safe = spmd_safe
         self._lift_rank = lift_rank
         self._rank_input: torch.Tensor | None = None
@@ -562,6 +566,7 @@ class CompiledFunction:
                 and spmd_compiler.submissions[graph].owner == spmd_compiler.rank
             ):
                 spmd_compiler.record_trace(graph, time.perf_counter() - trace_start)
+            artifact.launch_label = f"{self._label_name} {key!r}"[:_LAUNCH_LABEL_CHARS]
             self.cache[key] = artifact
         return artifact
 
@@ -673,6 +678,8 @@ class CompiledFunction:
         kv_pool_input_start = model_input_count
         kv_pool_input_stop = kv_pool_input_start + len(kv_pool_inputs)
         flat_inputs = [*model_inputs, *kv_pool_inputs, *tensor_leaves]
+        # Launch census: traced inputs before prune_unused_inputs.
+        traced_input_count = len(flat_inputs)
         if spmd_compiler is not None:
             sync.synchronize(flat_inputs)
         bindings = _InputBindings(
@@ -761,6 +768,7 @@ class CompiledFunction:
                     )
 
                 submission.bind = bind
+                artifact.traced_input_count = traced_input_count
                 return artifact
 
         # Reuse a stored executable instead of tracing (only the owner of a
@@ -776,6 +784,7 @@ class CompiledFunction:
                 input_digest=binding_input_digest,
             )
             if artifact is not None:
+                artifact.traced_input_count = traced_input_count
                 return artifact
 
         # Step 2: We've figured out all of our args. Now, we can create
@@ -948,7 +957,14 @@ class CompiledFunction:
             # Compute liveness after collecting all three kinds of graph roots.
             with dynamo_timed("direct_compile_prune_model_inputs"):
                 live_model_indices = _live_model_input_indices(
-                    result_tensors, graph_inputs, model_input_count, model_inputs
+                    result_tensors,
+                    graph_inputs,
+                    model_input_count,
+                    device_resident=tuple(
+                        index
+                        for index, tensor in enumerate(model_inputs[:model_input_count])
+                        if not _host_resident(tensor)
+                    ),
                 )
             retained_indices = (
                 *live_model_indices,
@@ -1075,6 +1091,7 @@ class CompiledFunction:
             callbacks=callbacks,
             pending_compile=pending_compile,
             rng_device=rng_device,
+            traced_input_count=traced_input_count,
         )
 
     def _store_identity(self, key: Hashable) -> str | None:
@@ -1502,6 +1519,41 @@ def _tensor_specs(tensors: Sequence[torch.Tensor]) -> tuple[InputSpec, ...]:
     )
 
 
+def _rebind_kv_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_DIRECT_COMPILE_REBIND_KV.get()
+
+
+def _fast_runner_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER.get()
+
+
+# One engagement line per process and outcome.
+_LOGGED_FAST_RUNNER: set = set()
+
+
+_LAUNCH_LABEL_CHARS = 240
+# Zero-element input/output names logged per executable (launch census).
+_EMPTY_NAMES_LOGGED = 16
+
+
+def _fn_label(fn: Callable[..., Any], model: torch.nn.Module | None) -> str:
+    """A readable label for a direct_compile function passed without name=:
+    the model class (when bound) plus the function's qualified name."""
+    target = fn
+    while isinstance(target, functools.partial):
+        target = target.func
+    target = getattr(target, "__func__", target)
+    qual = getattr(target, "__qualname__", None) or type(target).__name__
+    owner = type(model).__name__ if model is not None else None
+    if owner and qual != owner and not qual.startswith(owner + "."):
+        return f"{owner}.{qual}"
+    return qual
+
+
 @dataclass
 class _CompiledArtifact:
     """Wrap a TorchTPU PJRT executable with input/output/mutation handling."""
@@ -1524,6 +1576,18 @@ class _CompiledArtifact:
     # SPMD consumer before bind(): (model_inputs, flat_inputs) lists its bind
     # closure reads; their model-input entries are released/refreshed in place.
     unbound_inputs: tuple | None = None
+    # Rebind the live KV-pool tensors to their donated outputs instead of copy_.
+    rebind_kv: bool = field(default_factory=_rebind_kv_enabled)
+    logged_rebind: bool = False
+    # Launch census, logged once at first execute (see _log_launch_inputs).
+    launch_label: str = ""
+    traced_input_count: int | None = None
+    logged_launch: bool = False
+    # Pre-bound C++ runner (SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER) and the
+    # executable it was built for: async and shared compiles resolve it late.
+    use_fast_runner: bool = field(default_factory=_fast_runner_enabled)
+    fast_runner: Any | None = None
+    fast_runner_executable: Any | None = None
 
     def wait_for_compile(self) -> None:
         if self.pending_compile is not None:
@@ -1534,6 +1598,107 @@ class _CompiledArtifact:
                 "[direct_compile] native async resolution %.3fs",
                 time.perf_counter() - start,
             )
+
+    def _fast_runner(self) -> Any | None:
+        """The pre-bound runner for the current executable, built on first use; None
+        when the executable is not a LoadedExecutableWithMetadata (execute then)."""
+        if self.fast_runner_executable is not self.executable:
+            executable = self.executable
+            used = isinstance(
+                executable, tpu_torch_compile.LoadedExecutableWithMetadata
+            )
+            self.fast_runner = (
+                tpu_torch_compile.make_compiled_runner(executable, (), None, False)
+                if used
+                else None
+            )
+            self.fast_runner_executable = executable
+            if used not in _LOGGED_FAST_RUNNER:
+                _LOGGED_FAST_RUNNER.add(used)
+                logger.info(
+                    "[direct_compile] site=fast_runner executable=%s used=%s",
+                    type(executable).__name__,
+                    used,
+                )
+        return self.fast_runner
+
+    def _log_launch_inputs(self, bound: int, kv: int) -> None:
+        """Once per executable: how many inputs each launch binds. flat counts
+        the traced inputs (model + KV pool + tensor leaves) before
+        prune_unused_inputs; bound is what execute() receives (RNG state
+        excluded); dead = flat - bound = model inputs pruned as unused."""
+        self.logged_launch = True
+        flat = self.traced_input_count
+        logger.info(
+            "[direct_compile] launch inputs graph=%s flat=%s model=%d kv=%d "
+            "tensors=%d bound=%d dead=%s (dead = pruned unused model inputs)",
+            self.launch_label or "?",
+            "unknown" if flat is None else flat,
+            len(self.model_inputs),
+            kv,
+            len(self.tensor_inputs_key_paths),
+            bound,
+            "unknown" if flat is None else flat - bound,
+        )
+
+    def _input_names(
+        self, inputs: Sequence[torch.Tensor], kv_pool_inputs: Sequence[torch.Tensor]
+    ) -> list[str]:
+        """A label per bound input: model source name, kv[i], or the leaf path."""
+        names: list[str] = []
+        for index in range(len(self.model_inputs)):
+            source = (
+                self.model_input_sources[index]
+                if index < len(self.model_input_sources)
+                else ()
+            )
+            if source[:1] == ("module",):
+                names.append(f"model:{source[1]}")
+            elif source[:1] == ("attr",):
+                names.append(f"attr:{type(source[1]).__name__}.{source[2]}")
+            else:
+                names.append(f"model[{index}]")
+        names.extend(f"kv[{index}]" for index in range(len(kv_pool_inputs)))
+        names.extend(
+            "leaf:" + tree_util.keystr(path) for path in self.tensor_inputs_key_paths
+        )
+        names.extend(f"extra[{index}]" for index in range(len(inputs) - len(names)))
+        return names
+
+    def _log_empty_tensors(
+        self,
+        kind: str,
+        tensors: Sequence[Any],
+        names_fn: Callable[[], Sequence[str]] | None = None,
+    ) -> None:
+        """Once per executable: the zero-element tensors a launch binds or
+        returns, by dtype, with the first names. Each one the runner wraps is a
+        per-launch eager view; this names which ones they are."""
+        empty = [
+            (index, tensor)
+            for index, tensor in enumerate(tensors)
+            if isinstance(tensor, torch.Tensor) and tensor.numel() == 0
+        ]
+        if not empty:
+            return
+        by_dtype: dict[str, int] = {}
+        for _, tensor in empty:
+            key = str(tensor.dtype).removeprefix("torch.")
+            by_dtype[key] = by_dtype.get(key, 0) + 1
+        names = names_fn() if names_fn is not None else ()
+        labels = [
+            names[index] if index < len(names) else f"#{index}"
+            for index, _ in empty[:_EMPTY_NAMES_LOGGED]
+        ]
+        logger.info(
+            "[direct_compile] empty %s graph=%s count=%d/%d dtypes=%s first=%s",
+            kind,
+            self.launch_label or "?",
+            len(empty),
+            len(tensors),
+            by_dtype,
+            labels,
+        )
 
     def __call__(self, call: tuple[tuple[Any, ...], dict[str, Any]]) -> Any:
         self.wait_for_compile()
@@ -1575,8 +1740,20 @@ class _CompiledArtifact:
                 )
             inputs.append(value)
 
+        log_census = not self.logged_launch
+        if log_census:
+            self._log_launch_inputs(len(inputs), len(kv_pool_inputs))
+            self._log_empty_tensors(
+                "inputs", inputs, lambda: self._input_names(inputs, kv_pool_inputs)
+            )
+
         if self.rng_device is None:
-            outputs = tpu_torch_compile.execute(self.executable, inputs)
+            runner = self._fast_runner() if self.use_fast_runner else None
+            if runner is not None:
+                # The argument form torch_tpu's own wrapper passes (a tuple).
+                outputs = runner(tuple(inputs))
+            else:
+                outputs = tpu_torch_compile.execute(self.executable, inputs)
         else:
             generator = torch.tpu.default_generators[self.rng_device.index or 0]
             with tpu_torch_compile.MultiGeneratorLocker([generator]):
@@ -1585,6 +1762,8 @@ class _CompiledArtifact:
                 tpu_torch_compile.set_device_state_tensor(generator, outputs[-1])
                 outputs = outputs[:-1]
 
+        if log_census:
+            self._log_empty_tensors("outputs", outputs)
         # A short output list would otherwise skip KV copy-backs silently; the
         # executable may come from a store rather than this trace.
         expected = (
@@ -1602,12 +1781,24 @@ class _CompiledArtifact:
                 f"callbacks={len(self.callbacks)}) actual={len(outputs)}"
             )
 
-        # Copy updated KV state back into the live pool tensors.
+        # Hand the updated KV state back to the live pool tensors.
         with torch.no_grad():
-            for tensor, replacement in zip(
-                kv_pool_inputs, outputs[self.output_count :]
-            ):
-                tensor.copy_(replacement)
+            kv_outputs = outputs[self.output_count :]
+            if self.rebind_kv:
+                rebound = sum(
+                    rebind_tensor(tensor, replacement)
+                    for tensor, replacement in zip(kv_pool_inputs, kv_outputs)
+                )
+                if not self.logged_rebind:
+                    self.logged_rebind = True
+                    logger.info(
+                        "[direct_compile] rebound %d of %d KV-pool tensors",
+                        rebound,
+                        len(kv_pool_inputs),
+                    )
+            else:
+                for tensor, replacement in zip(kv_pool_inputs, kv_outputs):
+                    tensor.copy_(replacement)
             mutated_start = self.output_count + len(kv_pool_inputs)
             for path, replacement in zip(
                 self.mutated_input_paths,
@@ -1627,11 +1818,18 @@ class _CompiledArtifact:
         )
 
 
+def _host_resident(tensor: Any) -> bool:
+    """A registered tensor that lives in host memory (e.g. the DSV4.1 host Engram tables, ~92 GB each): no device
+    graph can read it, and lifting it as a graph argument makes XLA place it in HBM."""
+    device = getattr(tensor, "device", None)
+    return device is not None and device.type == "cpu"
+
+
 def _live_model_input_indices(
     result_tensors: list[torch.Tensor],
     graph_inputs: list[torch.Tensor],
     model_input_count: int,
-    model_inputs: Sequence[torch.Tensor] | None = None,
+    device_resident: tuple[int, ...] | None = None,
 ) -> tuple[int, ...]:
     """Find model arguments used by the deferred graph, once per specialization.
 
@@ -1682,24 +1880,66 @@ def _live_model_input_indices(
     except RuntimeError as error:
         if "identified an argument that was not provided" not in str(error):
             raise
-        fallback = (
-            tuple(
-                index
-                for index in range(model_input_count)
-                if _is_tpu_tensor(model_inputs[index])
-            )
-            if model_inputs is not None
-            else tuple(range(model_input_count))
-        )
-        logger.info(
-            "[direct_compile] retaining %d/%d TPU model inputs: deferred traversal "
-            "requires an input discarded by MLIR lowering",
-            len(fallback),
+        return _retain_on_missing_input(
+            result_tensors,
+            graph_inputs,
             model_input_count,
+            live_model_indices,
+            device_resident,
+            error,
         )
-        return fallback
     del lowered
     return live_model_indices
+
+
+def _retain_on_missing_input(
+    result_tensors: list[torch.Tensor],
+    graph_inputs: list[torch.Tensor],
+    model_input_count: int,
+    live_model_indices: tuple[int, ...],
+    device_resident: tuple[int, ...] | None,
+    error: Exception,
+) -> tuple[int, ...]:
+    """The model inputs to retain when the live-only input list fails validation.
+
+    Deferred traversal needs an input that lowering discarded. Before retaining
+    every model input, retain every DEVICE-resident one and drop only the
+    host-resident tensors: retaining those put the DSV4.1 host Engram tables
+    (2 x 91.6 GB) into the MK in-graph decode program (in-graph A/B
+    j-2f53d616-de96-470d-99b3: CompileTimeHbmOom, 432 GB of HLO temporaries;
+    the same signature as the direct-r6c 430 GB OOM).
+    """
+    reason = str(error).splitlines()[0][:300] if str(error) else type(error).__name__
+    if device_resident is not None and len(device_resident) < model_input_count:
+        keep = tuple(sorted(set(live_model_indices) | set(device_resident)))
+        compact_inputs = [graph_inputs[index] for index in keep]
+        compact_inputs.extend(graph_inputs[model_input_count:])
+        try:
+            lowered = tpu_torch_compile.build_mlir(result_tensors, compact_inputs)
+        except RuntimeError as retry_error:
+            if "identified an argument that was not provided" not in str(retry_error):
+                raise
+        else:
+            del lowered
+            logger.info(
+                "[direct_compile] retaining %d/%d model inputs: deferred traversal requires "
+                "an input discarded by MLIR lowering (%s); every device-resident input kept, "
+                "%d host-resident dropped",
+                len(keep),
+                model_input_count,
+                reason,
+                model_input_count - len(device_resident),
+            )
+            return keep
+    host = 0 if device_resident is None else model_input_count - len(device_resident)
+    logger.warning(
+        "[direct_compile] retaining all %d model inputs: deferred traversal "
+        "requires an input discarded by MLIR lowering (%s)%s",
+        model_input_count,
+        reason,
+        f"; {host} of them are host-resident" if host else "",
+    )
+    return tuple(range(model_input_count))
 
 
 def _get_path(value: Any, path: tree_util.KeyPath) -> Any:

@@ -1,7 +1,7 @@
-# Adapted from vllm-project/vllm-torchtpu (Apache-2.0).
-# Source: src/vllm_torchtpu/kernels/deepseek_v41/index_selection/fp8/cache.py
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Adapted from vllm-project/vllm-torchtpu (Apache-2.0): src/vllm_torchtpu/kernels/deepseek_v41/index_selection/fp8/cache.py
+# (the run-merging writer: vllm-torchtpu 603ac068e3)
 """Feature-major FP8 pages with an in-page FP32 scale per key.
 
 For token t and feature d, byte d%4 of word [d//4,t] contains K[t,d].
@@ -256,6 +256,229 @@ def write_packed_pages(
 
 
 def _write_sorted_packed_pages(
+    banks,
+    bases,
+    columns,
+    values,
+    *,
+    count: int,
+    fields: int,
+    page_size: int,
+    interpret: bool,
+):
+    """SGLANG_TPU_DSV41_IDX_KWRITE_RUNS picks the run-merging writer (bitwise); off keeps the per-record merge and its program."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_DSV41_IDX_KWRITE_RUNS.get():
+        return _write_sorted_packed_pages_runs(
+            banks,
+            bases,
+            columns,
+            values,
+            count=count,
+            fields=fields,
+            page_size=page_size,
+            interpret=interpret,
+        )
+    return _write_sorted_packed_pages_records(
+        banks,
+        bases,
+        columns,
+        values,
+        count=count,
+        fields=fields,
+        page_size=page_size,
+        interpret=interpret,
+    )
+
+
+def _write_sorted_packed_pages_runs(
+    banks,
+    bases,
+    columns,
+    values,
+    *,
+    count: int,
+    fields: int,
+    page_size: int,
+    interpret: bool,
+):
+    page_tokens = banks[0].shape[1]
+    page_rows = pl.cdiv(fields * page_size, page_tokens)
+    padded_fields = page_rows * page_tokens // page_size
+    first_rows = banks[0].shape[0]
+    total_rows = sum(bank.shape[0] for bank in banks)
+    batch = min(count, PACKED_FP8_WRITE_BATCH)
+
+    # A run of consecutive columns spans one page of values lanes; its first
+    # record need not be lane-aligned, hence one more source chunk.
+    out_chunks = max(1, page_size // page_tokens)
+    value_chunks = values.shape[1] // page_tokens
+
+    def kernel(base_ref, column_ref, value_ref, *refs):
+        outputs = refs[len(banks) : 2 * len(banks)]
+        pages, firsts, sem = refs[2 * len(banks) :]
+        offset = pl.program_id(0) * batch
+
+        def first(record):
+            base = base_ref[record]
+            return (base < total_rows) & (
+                (record == 0) | (base != base_ref[jnp.maximum(record - 1, 0)])
+            )
+
+        # Index the pages whose first record falls in this batch. Sorting puts
+        # invalid records last; decode writes only compressed token
+        # boundaries, so most input rows need no page work.
+        def find(carry):
+            slot, found = carry
+            record = offset + slot
+            is_first = first(record)
+
+            @pl.when(is_first)
+            def _():
+                firsts[found] = record
+
+            return slot + 1, found + is_first.astype(jnp.int32)
+
+        _, page_count = jax.lax.while_loop(
+            lambda carry: (
+                (carry[0] < batch) & (base_ref[offset + carry[0]] < total_rows)
+            ),
+            find,
+            (jnp.int32(0), jnp.int32(0)),
+        )
+
+        def copies(*, write, wait):
+            @pl.loop(0, page_count)
+            def _(page):
+                base = base_ref[firsts[page]]
+
+                def move(bank, offset):
+                    hbm = outputs[bank].at[pl.ds(base - offset, page_rows), :]
+                    vmem = pages.at[page]
+                    src, dst = (vmem, hbm) if write else (hbm, vmem)
+                    copy = pltpu.make_async_copy(src, dst, sem)
+                    if wait:
+                        copy.wait()
+                    else:
+                        copy.start()
+
+                if len(banks) == 1:
+                    move(0, 0)
+                else:
+                    jax.lax.cond(
+                        base < first_rows,
+                        lambda: move(0, 0),
+                        lambda: move(1, first_rows),
+                    )
+
+        copies(write=False, wait=False)
+        copies(write=False, wait=True)
+
+        positions = jnp.arange(page_rows * page_tokens).reshape(page_rows, page_tokens)
+        in_fields = positions < fields * page_size
+
+        def to_page(word):
+            """[padded_fields, max(page_size, page_tokens)] words -> page rows."""
+            if page_size < page_tokens:
+                word = word[:, :page_size]
+            return word.reshape(page_rows, page_tokens)
+
+        def merge_record(page, record):
+            word = jnp.take_along_axis(
+                value_ref[:, pl.ds(record // page_tokens * page_tokens, page_tokens)],
+                jnp.full((padded_fields, page_tokens), record % page_tokens),
+                axis=1,
+                mode="fill",
+            )
+            if page_size > page_tokens:
+                word = jnp.tile(word, (1, page_size // page_tokens))
+            pages[page] = jnp.where(
+                (positions % page_size == column_ref[record]) & in_fields,
+                to_page(word),
+                pages[page],
+            )
+
+        def merge_run(page, start, size, column):
+            """Records [start, start + size) fill columns [column, column + size)."""
+            lane = jax.lax.broadcasted_iota(jnp.int32, (padded_fields, page_tokens), 1)
+            chunk = start // page_tokens
+            words = []
+            for out in range(out_chunks):
+                source = start + out * page_tokens + lane - column
+                source = jnp.clip(source, start, start + size - 1)
+                word = jnp.zeros((padded_fields, page_tokens), jnp.int32)
+                for step in range(out_chunks + 1):
+                    lanes = jnp.minimum(chunk + step, value_chunks - 1) * page_tokens
+                    part = jnp.take_along_axis(
+                        value_ref[:, pl.ds(lanes, page_tokens)],
+                        source % page_tokens,
+                        axis=1,
+                        mode="fill",
+                    )
+                    word = jnp.where(source // page_tokens == chunk + step, part, word)
+                words.append(word)
+            page_column = positions % page_size
+            pages[page] = jnp.where(
+                (page_column >= column) & (page_column < column + size) & in_fields,
+                to_page(jnp.concatenate(words, axis=1)),
+                pages[page],
+            )
+
+        @pl.loop(0, page_count)
+        def _(page):
+            start = firsts[page]
+            base, column = base_ref[start], column_ref[start]
+
+            def scan(carry):
+                record, contiguous = carry
+                step = (column_ref[record] - column == record - start).astype(jnp.int32)
+                return record + 1, contiguous * step
+
+            # The final sentinel base terminates the last page's scan.
+            end, contiguous = jax.lax.while_loop(
+                lambda carry: base_ref[carry[0]] == base,
+                scan,
+                (start, jnp.int32(1)),
+            )
+
+            @pl.when(contiguous == 1)
+            def _():
+                merge_run(page, start, end - start, column)
+
+            @pl.when(contiguous == 0)
+            def _():
+                @pl.loop(start, end)
+                def _(record):
+                    merge_record(page, record)
+
+        copies(write=True, wait=False)
+        copies(write=True, wait=True)
+
+    return pl.pallas_call(
+        kernel,
+        out_shape=tuple(jax.ShapeDtypeStruct(bank.shape, bank.dtype) for bank in banks),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(pl.cdiv(count, batch),),
+            in_specs=(
+                pl.BlockSpec(memory_space=pltpu.VMEM),
+                *(pl.BlockSpec(memory_space=pltpu.HBM) for _ in banks),
+            ),
+            out_specs=tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in banks),
+            scratch_shapes=(
+                pltpu.VMEM((batch, page_rows, page_tokens), jnp.int32),
+                pltpu.SMEM((batch,), jnp.int32),
+                pltpu.SemaphoreType.DMA,
+            ),
+        ),
+        input_output_aliases={3 + i: i for i in range(len(banks))},
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="write_packed_fp8_pages",
+    )(bases, columns, values, *banks)
+
+
+def _write_sorted_packed_pages_records(
     banks,
     bases,
     columns,

@@ -35,9 +35,10 @@ IMPORTANT: Do NOT add ``from __future__ import annotations``; see
 ``sglang_tpu/dsv4/dsv4_attention_backend.py``.
 """
 
+import collections
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Dict, NamedTuple, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, NamedTuple, Optional, Sequence, Tuple, Union
 
 import msgspec
 import torch
@@ -48,6 +49,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMo
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang_tpu.compilation import host_input_mirror, slot_metadata
 from sglang_tpu.compilation.compiled_forward_shim import _REAL_B_KEY
+from sglang_tpu.experimental.speculative.idle_step import in_idle_step
 from sglang_tpu.fused_eager import fused_eager_ops, submit
 from sglang_tpu.models.deepseek_v41.decoder_replay import (
     DecoderTail,
@@ -63,14 +65,20 @@ from sglang_tpu.models.deepseek_v41.memory_pool import (
     PAGE_RECORDS,
     SWA_PAGE_TOKENS,
 )
-from sglang_tpu.models.deepseek_v41.metadata_pack import pack_upload
+from sglang_tpu.models.deepseek_v41.metadata_pack import (
+    lift_views,
+    pack_upload,
+    restore_views,
+)
 from sglang_tpu.models.deepseek_v41.ops.qb_rope import (
     register_qb_rope_op,
     supports_qb_rope,
 )
+from sglang_tpu.models.deepseek_v41.qa_chain_op import take_precomputed
 from sglang_tpu.models.deepseek_v41.request_window import (
     WINDOW_TOKENS,
     DSV41TPURequestWindow,
+    WindowPageMoves,
     WindowPlan,
     decode_window_pages,
     extend_window_pages,
@@ -182,8 +190,9 @@ class DSV41TPUForwardMetadata:
     # lookup (engram_host), carried here as graph inputs because the tracer
     # rebuilds ForwardBatch from its dataclass fields only. None otherwise.
     engram: Optional[tuple] = None
-    # Request-window row moves of an extend forward (history in, window out).
-    swa_window_plan: Optional[WindowPlan] = None
+    # Request-window row moves of an extend forward (history in, window out), or
+    # the same moves as whole pages under SGLANG_TPU_DSV41_SWA_PAGE_MOVES.
+    swa_window_plan: Optional[Union[WindowPlan, WindowPageMoves]] = None
     # Decoder SWA bounded replay (decoder_replay.py): the decoder rows' own
     # metadata, and [D] int32 full-batch rows to gather them from (padding rows:
     # a row the decoder does not keep). None outside a decoder-replay extend.
@@ -201,6 +210,10 @@ class DSV41TPUForwardMetadata:
     swa_meta: Optional[torch.Tensor] = None
     swa_bounds: Optional[torch.Tensor] = None
     swa_write_records: Optional[torch.Tensor] = None
+    # csa2.swa_plan of this forward's SWA publish records and the pages shape it
+    # was built for; every layer writes the same records into same-shaped pages.
+    swa_publish_plan: Optional[tuple] = None
+    swa_publish_plan_shape: Optional[tuple] = None
     # Latest index_source selection per ratio, read by every later layer of that
     # ratio (core sparse_page_indices(ratio)); [T, 512] int32, valid prefix.
     selected: Dict[int, torch.Tensor] = field(default_factory=dict)
@@ -212,6 +225,11 @@ class DSV41TPUForwardMetadata:
     # Gather group's first layer -> its gathered main KV (csa2_ops.attention with
     # keep_gathered), read by the group's later layers and dropped at its last.
     gathered_main: Dict[int, tuple] = field(default_factory=dict)
+
+    @property
+    def packed_bases(self) -> tuple:
+        """The upload buffers the packed input fields view (see ``lift_views``)."""
+        return _lifted_inputs(self)[1]
 
 
 # Host-built fields: the direct tracer's graph inputs. The rest is per-forward
@@ -243,25 +261,49 @@ def _fused_ep_enabled() -> bool:
     return is_dsv41_fused_ep_enabled()
 
 
+def _lifted_inputs(m: "DSV41TPUForwardMetadata") -> tuple:
+    """``lift_views`` of the input fields (``tail`` keeps its own), cached per
+    field identity: the reader of a replay resolves ``packed_bases`` by path."""
+    values = tuple(getattr(m, f) for f in _METADATA_INPUT_FIELDS if f != "tail")
+    key = tuple(map(id, values))
+    cached = m.__dict__.get("_lifted")
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_DSV41_LIFT_PACKED_VIEWS.get():
+        lifted = lift_views(values)
+    else:
+        lifted = (list(values), (), ())
+    m.__dict__["_lifted"] = (key, lifted)
+    return lifted
+
+
 def _register_metadata_pytree() -> None:
     try:
         from jax import tree_util
     except ModuleNotFoundError:  # CPU unit tests without JAX
         return
+    lifted_fields = tuple(f for f in _METADATA_INPUT_FIELDS if f != "tail")
+
+    def flatten(m):
+        values, bases, specs = _lifted_inputs(m)
+        children = [(tree_util.GetAttrKey(f), v) for f, v in zip(lifted_fields, values)]
+        children.append((tree_util.GetAttrKey("tail"), m.tail))
+        children.append((tree_util.GetAttrKey("packed_bases"), bases))
+        return tuple(children), (m.tail_rows, specs)
+
+    def unflatten(aux, children):
+        tail_rows, specs = aux
+        *values, tail, bases = children
+        values = restore_views(values, bases, specs)
+        return DSV41TPUForwardMetadata(
+            **dict(zip(lifted_fields, values)), tail=tail, tail_rows=tail_rows
+        )
+
     # Keyed by attribute: direct_compile resolves every leaf of a deferred call
     # through its key path and accepts only GetAttr / Dict / Sequence keys.
-    tree_util.register_pytree_with_keys(
-        DSV41TPUForwardMetadata,
-        lambda m: (
-            tuple(
-                (tree_util.GetAttrKey(f), getattr(m, f)) for f in _METADATA_INPUT_FIELDS
-            ),
-            m.tail_rows,
-        ),
-        lambda tail_rows, children: DSV41TPUForwardMetadata(
-            **dict(zip(_METADATA_INPUT_FIELDS, children)), tail_rows=tail_rows
-        ),
-    )
+    tree_util.register_pytree_with_keys(DSV41TPUForwardMetadata, flatten, unflatten)
 
 
 _register_metadata_pytree()
@@ -406,12 +448,29 @@ def _request_token_counts(
     return counts.masked_fill_(req_pool_indices == 0, 0)
 
 
+def _unique_rows(req_pool_indices: torch.Tensor):
+    """(unique slots, inverse) when padding repeats a slot (an extend's batch cap
+    pads with slot 0), so row-wise tables are built once per distinct slot and
+    expanded: exact, as each row depends on its slot only. None if all distinct."""
+    unique, inverse = torch.unique(req_pool_indices, return_inverse=True)
+    if unique.numel() == req_pool_indices.numel():
+        return None
+    return unique, inverse
+
+
 def _full_page_table(
     req_to_token: torch.Tensor, req_pool_indices: torch.Tensor, columns: int
 ) -> torch.Tensor:
     """[B, columns] int64: page p of a request is req_to_token[req, 256 p] // 256."""
-    starts = req_to_token[req_pool_indices.to(req_to_token.device), ::FULL_PAGE_TOKENS]
-    starts = _host_int64(starts[:, :columns])
+    rows = _unique_rows(req_pool_indices)
+    if rows is not None:
+        unique, inverse = rows
+        return _full_page_table(req_to_token, unique, columns)[inverse]
+    starts = req_to_token[
+        req_pool_indices.to(req_to_token.device),
+        : columns * FULL_PAGE_TOKENS : FULL_PAGE_TOKENS,
+    ]
+    starts = _host_int64(starts)
     if starts.shape[1] < columns:
         starts = F.pad(starts, (0, columns - starts.shape[1]))
     return starts // FULL_PAGE_TOKENS
@@ -504,6 +563,13 @@ def _window_swa_table(
     """[B, columns] int64 SWA table of a request-window forward and its row moves."""
     if not forward_batch.forward_mode.is_extend():
         return decode_window_pages(req_pool_indices, columns), None
+    # A row past the table would alias the ring page of an earlier position;
+    # the workspace build raises on it instead.
+    if (
+        _attends_ring(forward_batch)
+        and int(positions.max()) < columns * SWA_PAGE_TOKENS
+    ):
+        return decode_window_pages(req_pool_indices, columns), None
     counts = query_start_loc[1:] - query_start_loc[:-1]
     last = max(positions.shape[0] - 1, 0)
     first = torch.where(counts > 0, positions[query_start_loc[:-1].clamp(max=last)], 0)
@@ -515,7 +581,74 @@ def _window_swa_table(
         columns=columns,
         base_page=window.workspace_first_page,
         capacity_pages=window.workspace_pages,
+        requests=getattr(window, "plan_requests", None),
     )
+
+
+_LOGGED_PAGE_MOVES = set()
+
+
+def _log_page_moves(rows: int, moves: int) -> None:
+    """Once per traced bucket: the engagement proof of SGLANG_TPU_DSV41_SWA_PAGE_MOVES."""
+    if (rows, moves) in _LOGGED_PAGE_MOVES:
+        return
+    _LOGGED_PAGE_MOVES.add((rows, moves))
+    logger.info(
+        "[swa_page_moves] used=True rows=%d page_moves=%d (window records removed "
+        "from the SWA publish: %d)",
+        rows,
+        moves,
+        2 * moves // 3 * WINDOW_TOKENS,
+    )
+
+
+def _attends_ring(forward_batch: ForwardBatch) -> bool:
+    """Whether a request-window forward reads and writes the slot rings directly.
+
+    Decode does. A verify does too under SGLANG_TPU_DSV41_VERIFY_SWA_RING: its
+    rows sit at most gamma + 1 past the window and the ring holds 256 positions,
+    so it needs no workspace copy of the history."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    mode = forward_batch.forward_mode
+    if not mode.is_extend():
+        return True
+    return mode.is_target_verify() and tpu_envs.SGLANG_TPU_DSV41_VERIFY_SWA_RING.get()
+
+
+def _device_ring_table() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_DSV41_DEVICE_RING_TABLE.get()
+
+
+def _bounded_slot_tables() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_DSV41_BOUNDED_SLOT_TABLES.get()
+
+
+def _forward_kv_len_bound(
+    forward_batch: ForwardBatch,
+    slot_tables: Optional["SlotTables"],
+    positions: Optional[torch.Tensor] = None,
+) -> Optional[int]:
+    """Host upper bound on the forward's KV lengths after its rows, needed only to
+    check bounded slot tables; None when there is none."""
+    if slot_tables is None or slot_tables.bound_tokens is None:
+        return None
+    bound = forward_batch.seq_lens_cpu
+    if not isinstance(bound, torch.Tensor) or bound.numel() == 0:
+        return None
+    if positions is not None and positions.numel():
+        return max(int(bound.max()), int(positions.max()) + 1)
+    return int(bound.max())
+
+
+def _packed_row_upload() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD.get()
 
 
 class SlotTables(msgspec.Struct, frozen=True):
@@ -535,6 +668,9 @@ class SlotTables(msgspec.Struct, frozen=True):
     swa_pages: Optional[torch.Tensor]
     # Uploaded LowRatioMetadata.index_pages per ratio.
     index_pages: Dict[int, torch.Tensor]
+    # Positions the page columns were gathered for (SGLANG_TPU_DSV41_BOUNDED_SLOT_TABLES);
+    # columns past it hold the null page 0. None: every column.
+    bound_tokens: Optional[int] = None
 
 
 def build_slot_tables(
@@ -547,11 +683,24 @@ def build_slot_tables(
     max_context_len: int,
     low_ratios: Sequence[int],
     device: torch.device,
+    kv_len_bound: Optional[int] = None,
 ) -> SlotTables:
-    """The slot-only tables of a forward over host ``req_pool_indices``; reads no device."""
+    """The slot-only tables of a forward over host ``req_pool_indices``; reads no device.
+
+    ``kv_len_bound``: with SGLANG_TPU_DSV41_BOUNDED_SLOT_TABLES, an upper bound on
+    every row's KV length; only the page columns below it (plus one page) are
+    gathered, the rest stay the null page. The table shape is unchanged."""
     columns = _full_page_columns(max_context_len)
-    full_pages = _full_page_table(req_to_token, req_pool_indices, columns)
-    return _slot_tables(
+    bound_tokens = None
+    gathered = columns
+    if kv_len_bound is not None and _bounded_slot_tables():
+        gathered = min(columns, _full_page_columns(kv_len_bound) + 1)
+        # Every column gathered: the table is the full one and carries no bound.
+        bound_tokens = gathered * FULL_PAGE_TOKENS if gathered < columns else None
+    full_pages = _full_page_table(req_to_token, req_pool_indices, gathered)
+    if gathered < columns:
+        full_pages = F.pad(full_pages, (0, columns - gathered))
+    tables = _slot_tables(
         req_pool_indices=req_pool_indices,
         full_pages=full_pages,
         full_pages_device=None,
@@ -560,6 +709,20 @@ def build_slot_tables(
         ring=swa_ring_valid_from is not None,
         low_ratios=low_ratios,
         device=device,
+    )
+    if bound_tokens is None:
+        return tables
+    return msgspec.structs.replace(tables, bound_tokens=bound_tokens)
+
+
+def _bounded_reference_tables(tables: SlotTables, **kwargs) -> Optional[SlotTables]:
+    """Host tables gathered to the same bound as ``tables`` (None if unbounded)."""
+    if tables.bound_tokens is None:
+        return None
+    return build_slot_tables(
+        req_pool_indices=tables.req_pool_indices,
+        kv_len_bound=tables.bound_tokens - FULL_PAGE_TOKENS,
+        **kwargs,
     )
 
 
@@ -588,8 +751,20 @@ def _slot_tables(
         host["swa_pages"] = decode_window_pages(req_pool_indices, swa_columns)
     elif not uses_window and full_to_swa_index_mapping is None:
         host["swa_pages"] = _swa_page_table(full_pages, None)
+    rows = _unique_rows(req_pool_indices)
     for ratio in low_ratios:
-        host[f"index_pages.{ratio}"] = _index_pages(full_pages, ratio)
+        if rows is None:
+            host[f"index_pages.{ratio}"] = _index_pages(full_pages, ratio)
+        else:
+            # Row-wise in full_pages, whose rows repeat with the slots.
+            unique, inverse = rows
+            first = torch.zeros(unique.numel(), dtype=torch.int64)
+            first.scatter_(
+                0, inverse.flip(0), torch.arange(inverse.numel() - 1, -1, -1)
+            )
+            host[f"index_pages.{ratio}"] = _index_pages(full_pages[first], ratio)[
+                inverse
+            ]
     dev = _upload_metadata(host, device=device)
     return SlotTables(
         req_pool_indices=req_pool_indices,
@@ -606,8 +781,12 @@ def _matching_slot_tables(
     req_pool_indices: torch.Tensor,
     columns: int,
     low_ratios: Sequence[int],
+    kv_len_bound: Optional[int] = None,
 ) -> Optional[SlotTables]:
-    """``slot_tables`` if built for these slots and this table shape, else None."""
+    """``slot_tables`` if built for these slots and this table shape, else None.
+
+    Tables gathered for fewer positions than the forward's ``kv_len_bound`` (or
+    with no bound to compare) are rebuilt in full."""
     if slot_tables is None:
         return None
     ok = (
@@ -615,6 +794,17 @@ def _matching_slot_tables(
         and tuple(slot_tables.index_pages) == tuple(low_ratios)
         and torch.equal(slot_tables.req_pool_indices, req_pool_indices)
     )
+    bound = slot_tables.bound_tokens
+    if ok and bound is not None and (kv_len_bound is None or kv_len_bound > bound):
+        from sglang_tpu.envs import envs as tpu_envs
+
+        if tpu_envs.SGLANG_TPU_DSV41_BOUNDED_SLOT_TABLES_CHECK.get():
+            raise AssertionError(
+                f"slot tables gathered for {bound} positions, the forward needs "
+                f"{kv_len_bound}"
+            )
+        _SLOT_TABLE_USE["short"] += 1
+        ok = False
     _SLOT_TABLE_USE["hit" if ok else "miss"] += 1
     total = _SLOT_TABLE_USE["hit"] + _SLOT_TABLE_USE["miss"]
     if total == 1 or total % 1000 == 0 or (not ok and _SLOT_TABLE_USE["miss"] == 1):
@@ -623,7 +813,7 @@ def _matching_slot_tables(
 
 
 # Prebuilt slot tables used / rebuilt (slots changed between prebuild and forward).
-_SLOT_TABLE_USE: Dict[str, int] = {"hit": 0, "miss": 0}
+_SLOT_TABLE_USE: Dict[str, int] = {"hit": 0, "miss": 0, "short": 0}
 
 
 def _device_rows_req_pool(
@@ -664,13 +854,110 @@ def _device_row_metadata(
     """Metadata of a spec forward whose position-dependent rows are built on the
     device from its device positions and cache slots (no read back); the layout
     fields come from the host. None where the SWA table needs host rows."""
-    from sglang_tpu.models.deepseek_v41 import device_rows
-
     if tables.swa_pages is None and request_window is None:
         return None  # SWA table from a device full_to_swa mapping
+    # The step-varying gates first (cached layout or not): a forward that falls back
+    # to the host build builds and uploads nothing here.
+    columns = tables.full_pages.shape[1] * (FULL_PAGE_TOKENS // SWA_PAGE_TOKENS)
+    # Host query counts, computed once: the window gate and the layout build share
+    # them (they were computed twice on window forwards).
+    counts = None
+    if tables.swa_pages is None and _attends_ring(forward_batch):
+        bound = forward_batch.seq_lens_cpu
+        if bound is None or int(bound.max()) > columns * SWA_PAGE_TOKENS:
+            return None  # a row may pass the SWA table: the host build checks it
+    elif tables.swa_pages is None:
+        counts = _request_token_counts(forward_batch, req_pool_indices)
+        if not _window_fits(
+            counts,
+            kv_lens_bound=forward_batch.seq_lens_cpu,
+            capacity_pages=request_window.workspace_pages,
+            table_tokens=columns * SWA_PAGE_TOKENS,
+        ):
+            return None
+    host_input_mirror.release(forward_batch)
+    packed = _packed_row_upload()
+    layout = _cached_row_layout(
+        forward_batch,
+        req_pool_indices=req_pool_indices,
+        tables=tables,
+        request_window=request_window,
+        swa_ring_valid_from=swa_ring_valid_from,
+        device=device,
+        packed=packed,
+        counts=counts,
+    )
+    window, ring_columns = layout.window, layout.ring_columns
+    dev = layout.dev
+    if dev is None:
+        dev = _upload_metadata(layout.host, device=device, pack=packed)
+
+    # One program, not ~60: past PJRT's 32 in-flight executions each small op
+    # would block dispatch until the running forward ends (fused_eager.py).
+    with fused_eager_ops(forward_batch.positions.device.type == "tpu") as fused:
+        if packed:
+            # One upload; the fields stay graph inputs of their own, as the host
+            # build (idle ranks) gives them, and the copies join this program.
+            dev = {k: v.clone() for k, v in dev.items()}
+        from sglang_tpu.envs import envs as tpu_envs
+
+        build = (
+            _fused_device_row_fields
+            if tpu_envs.SGLANG_TPU_DSV41_FUSED_DEVICE_ROWS.get()
+            and forward_batch.positions.device.type == "tpu"
+            else _device_row_fields
+        )
+        fields = build(
+            forward_batch,
+            dev=dev,
+            tables=tables,
+            window=window,
+            columns=columns if window else 0,
+            base_page=request_window.workspace_first_page if window else 0,
+            plan_requests=(
+                getattr(request_window, "plan_requests", None) if window else None
+            ),
+            ring_columns=ring_columns,
+        )
+    if fused:
+        submit([*_metadata_leaves(fields), dev["query_start_loc"], dev["swa_minimum"]])
+    return DSV41TPUForwardMetadata(
+        query_start_loc=dev["query_start_loc"],
+        full_pages=tables.full_pages_device,
+        swa_minimum=dev["swa_minimum"],
+        **fields,
+    )
+
+
+class _RowLayout(NamedTuple):
+    """The host-only part of a spec forward's device-row metadata: a function of the
+    batch layout (slots, widths, branch), not of the step's positions."""
+
+    counts: torch.Tensor
+    host: Dict[str, torch.Tensor]
+    window: bool  # request-window build (after the ring choice)
+    ring: bool  # the ring branch, whose seq_lens bound is checked per forward
+    columns: int
+    ring_columns: int
+    # Uploaded host fields (SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE, packed upload only).
+    dev: Optional[Dict[str, torch.Tensor]]
+
+
+def _build_row_layout(
+    forward_batch: ForwardBatch,
+    *,
+    req_pool_indices: torch.Tensor,
+    tables: SlotTables,
+    request_window: Optional[DSV41TPURequestWindow],
+    swa_ring_valid_from: Optional[torch.Tensor],
+    counts: Optional[torch.Tensor] = None,
+) -> _RowLayout:
+    from sglang_tpu.models.deepseek_v41 import device_rows
+
     bs = int(forward_batch.batch_size)
     num_tokens = forward_batch.positions.shape[0]
-    counts = _request_token_counts(forward_batch, req_pool_indices)
+    if counts is None:
+        counts = _request_token_counts(forward_batch, req_pool_indices)
     query_start_loc = F.pad(torch.cumsum(counts, 0), (1, 0))
     host_rows = torch.full((num_tokens,), -1, dtype=torch.int64)
     host_rows[: int(query_start_loc[-1])] = torch.repeat_interleave(
@@ -687,112 +974,162 @@ def _device_row_metadata(
         "req_pool_indices": req_pool_indices,
     }
     window = tables.swa_pages is None
+    columns = tables.full_pages.shape[1] * (FULL_PAGE_TOKENS // SWA_PAGE_TOKENS)
+    ring_columns = 0
+    ring = window and _attends_ring(forward_batch)
+    if ring:
+        if _device_ring_table():
+            ring_columns = columns
+        else:
+            host["swa_pages"] = decode_window_pages(req_pool_indices, columns)
+        window = False
     if window:
-        columns = tables.full_pages.shape[1] * (FULL_PAGE_TOKENS // SWA_PAGE_TOKENS)
-        if not _window_fits(
-            counts,
-            kv_lens_bound=forward_batch.seq_lens_cpu,
-            capacity_pages=request_window.workspace_pages,
-            table_tokens=columns * SWA_PAGE_TOKENS,
-        ):
-            return None
         host["counts"] = counts
         host["live"] = device_rows.window_live(req_pool_indices, counts)
         host["first_row"] = query_start_loc[:-1].clamp(max=max(num_tokens - 1, 0))
-    host_input_mirror.release(forward_batch)
-    dev = _upload_metadata(host, device=device, pack=False)
-
-    # One program, not ~25+: TorchTPU's DEFER_AND_FUSE does not fuse masked_fill
-    # / index / arange, so on TPU use the single compiled JAX op instead.
-    if forward_batch.positions.device.type == "tpu":
-        fields = _device_row_fields_tpu(
-            forward_batch,
-            dev=dev,
-            tables=tables,
-            window=window,
-            columns=columns if window else 0,
-            base_page=request_window.workspace_first_page if window else 0,
-        )
-    else:
-        with fused_eager_ops(False) as fused:
-            fields = _device_row_fields(
-                forward_batch,
-                dev=dev,
-                tables=tables,
-                window=window,
-                columns=columns if window else 0,
-                base_page=request_window.workspace_first_page if window else 0,
-            )
-        if fused:
-            submit(_metadata_leaves(fields))
-    return DSV41TPUForwardMetadata(
-        query_start_loc=dev["query_start_loc"],
-        full_pages=tables.full_pages_device,
-        swa_minimum=dev["swa_minimum"],
-        **fields,
-    )
+    return _RowLayout(counts, host, window, ring, columns, ring_columns, None)
 
 
-def _device_row_fields_tpu(
+def _row_layout_key(
     forward_batch: ForwardBatch,
     *,
-    dev: Dict[str, torch.Tensor],
+    req_pool_indices: torch.Tensor,
     tables: SlotTables,
-    window: bool,
-    columns: int,
-    base_page: int,
-) -> Dict[str, object]:
-    """Fused TPU version of ``_device_row_fields`` (replaces ~55 eager ops with 1 op
-    plus 3 distinct-buffer copies so graph inputs never alias ``forward_batch`` or ``valid``)."""
-    from sglang_tpu.models.deepseek_v41 import device_rows
+    request_window: Optional[DSV41TPURequestWindow],
+    swa_ring_valid_from: Optional[torch.Tensor],
+    device: torch.device,
+) -> tuple:
+    """Every value _build_row_layout (and _request_token_counts) reads, plus the
+    upload's device and packing: two forwards with equal keys get equal layouts."""
+    from sglang_tpu.envs import envs as tpu_envs
 
-    ratio_items = tuple(tables.index_pages.items())
-    ratios = tuple(r for r, _ in ratio_items)
-    # Distinct-buffer copies: the host build's fields are separate graph inputs,
-    # not aliases of forward_batch.positions / out_cache_loc or valid.
-    positions = forward_batch.positions.to(torch.int32, copy=True)
-    out_cache_loc = forward_batch.out_cache_loc.to(torch.int32, copy=True)
-    outs = device_rows.fused_device_row_fields(
-        positions=positions,
-        out_cache_loc=out_cache_loc,
-        host_rows=dev["host_rows"],
-        req_pool_indices=dev["req_pool_indices"],
-        window=window,
-        counts=dev.get("counts"),
-        live=dev.get("live"),
-        first_row=dev.get("first_row"),
-        swa_minimum=dev.get("swa_minimum"),
-        columns=columns,
-        base_page=base_page,
-        ratios=ratios,
-    )
-    token_rows, valid, token_req_pool = outs[:3]
-    compress_valid = valid.clone()
-    idx = 3
-    if window:
-        swa_pages = outs[idx]
-        window_plan = WindowPlan(*outs[idx + 1 : idx + 5])
-        idx += 5
+    mode = forward_batch.forward_mode
+    bs = int(forward_batch.batch_size)
+    if mode.is_target_verify():
+        width = int(forward_batch.spec_info.draft_token_num)
+    elif mode.is_extend():
+        lens = forward_batch.extend_seq_lens_cpu
+        if lens is None:
+            lens = forward_batch.extend_seq_lens
+        width = tuple(_as_cpu_int64(lens, bs).tolist())
     else:
-        swa_pages = tables.swa_pages
-        window_plan = None
-    low_ratio = {}
-    for ratio, index_pages in ratio_items:
-        low_ratio[ratio] = LowRatioMetadata(
-            out_loc=outs[idx], lengths=outs[idx + 1], index_pages=index_pages
-        )
-        idx += 2
-    return dict(
-        positions=positions,
-        token_rows=token_rows,
-        token_req_pool=token_req_pool,
-        valid=valid,
-        compress_valid=compress_valid,
-        out_cache_loc=out_cache_loc,
-        swa_pages=swa_pages,
-        low_ratio=low_ratio,
-        swa_window_plan=window_plan,
+        width = None
+    return (
+        str(device),
+        bs,
+        int(forward_batch.positions.shape[0]),
+        mode.name,
+        int(getattr(forward_batch, _REAL_B_KEY, bs)),
+        width,
+        tuple(req_pool_indices.tolist()),
+        None
+        if swa_ring_valid_from is None
+        else tuple(swa_ring_valid_from[req_pool_indices].tolist()),
+        tables.swa_pages is None,
+        int(tables.full_pages.shape[1]),
+        _attends_ring(forward_batch),
+        _device_ring_table(),
+        tpu_envs.SGLANG_TPU_DSV41_PACKED_METADATA.get(),
     )
+
+
+# SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE: key -> _RowLayout with its upload; bounded.
+_ROW_LAYOUTS: "collections.OrderedDict[tuple, _RowLayout]" = collections.OrderedDict()
+_ROW_LAYOUT_CAPACITY = 16
+# [hits, misses] for the engagement line; hits since the last check (_CHECK_EVERY).
+_ROW_LAYOUT_STATS = [0, 0]
+_ROW_LAYOUT_UNPACKED_LOGGED: list = []
+_ROW_LAYOUT_SINCE_CHECK = [0]
+
+
+def _cached_row_layout(
+    forward_batch: ForwardBatch,
+    *,
+    req_pool_indices: torch.Tensor,
+    tables: SlotTables,
+    request_window: Optional[DSV41TPURequestWindow],
+    swa_ring_valid_from: Optional[torch.Tensor],
+    device: torch.device,
+    packed: bool,
+    counts: Optional[torch.Tensor] = None,
+) -> _RowLayout:
+    """The forward's _RowLayout; with SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE and the packed
+    upload, reused with its upload while the layout inputs repeat (steady decode).
+    The packed upload's views are cloned per forward (_device_row_metadata), so each
+    forward still gets graph inputs of its own; the cached ones are only read."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    args = dict(
+        req_pool_indices=req_pool_indices,
+        tables=tables,
+        request_window=request_window,
+        swa_ring_valid_from=swa_ring_valid_from,
+    )
+    if not tpu_envs.SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE.get():
+        return _build_row_layout(forward_batch, counts=counts, **args)
+    if not packed:
+        # The cache keeps only the packed upload; say so once in an ablation.
+        if not _ROW_LAYOUT_UNPACKED_LOGGED:
+            _ROW_LAYOUT_UNPACKED_LOGGED.append(True)
+            logger.info(
+                "[dsv41] site=row_layout_cache used=False "
+                "(needs SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD)"
+            )
+        return _build_row_layout(forward_batch, counts=counts, **args)
+    key = _row_layout_key(forward_batch, device=device, **args)
+    layout = _ROW_LAYOUTS.get(key)
+    if layout is not None:
+        _ROW_LAYOUTS.move_to_end(key)
+        _ROW_LAYOUT_STATS[0] += 1
+        every = tpu_envs.SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY.get()
+        if every > 0:
+            _ROW_LAYOUT_SINCE_CHECK[0] += 1
+            if _ROW_LAYOUT_SINCE_CHECK[0] >= every:
+                _ROW_LAYOUT_SINCE_CHECK[0] = 0
+                _check_row_layout(layout, _build_row_layout(forward_batch, **args))
+        _log_row_layout_cache()
+        return layout
+    _ROW_LAYOUT_STATS[1] += 1
+    built = _build_row_layout(forward_batch, counts=counts, **args)
+    # The caller's slots may be reused in place: keep a copy of its own.
+    host = dict(built.host, req_pool_indices=built.host["req_pool_indices"].clone())
+    layout = built._replace(
+        host=host, dev=_upload_metadata(host, device=device, pack=True)
+    )
+    _ROW_LAYOUTS[key] = layout
+    if len(_ROW_LAYOUTS) > _ROW_LAYOUT_CAPACITY:
+        _ROW_LAYOUTS.popitem(last=False)
+    _log_row_layout_cache()
+    return layout
+
+
+def _check_row_layout(cached: _RowLayout, fresh: _RowLayout) -> None:
+    """SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY: a cache hit's layout equals a
+    fresh build of the same forward (key completeness)."""
+    same = (
+        cached.window == fresh.window
+        and cached.ring == fresh.ring
+        and cached.columns == fresh.columns
+        and cached.ring_columns == fresh.ring_columns
+        and torch.equal(cached.counts, fresh.counts)
+        and cached.host.keys() == fresh.host.keys()
+        and all(torch.equal(cached.host[k], fresh.host[k]) for k in fresh.host)
+    )
+    if not same:
+        raise AssertionError(
+            "DSV4.1 row-layout cache hit differs from a fresh build: the key misses an input"
+        )
+
+
+def _log_row_layout_cache() -> None:
+    hits, misses = _ROW_LAYOUT_STATS
+    if hits + misses == 1 or (hits + misses) % 1000 == 0:
+        logger.info(
+            "[dsv41] site=row_layout_cache hits=%d misses=%d used=%s",
+            hits,
+            misses,
+            hits > 0,
+        )
 
 
 def _device_row_fields(
@@ -803,9 +1140,12 @@ def _device_row_fields(
     window: bool,
     columns: int,
     base_page: int,
+    plan_requests: Optional[int] = None,
+    ring_columns: int = 0,
 ) -> Dict[str, object]:
     """The position-dependent metadata fields, as device ops only (no upload,
-    no read), each a tensor of its own like the host build's."""
+    no read), each a tensor of its own like the host build's. ``ring_columns``:
+    build the verify ring SWA table of that width on the device."""
     from sglang_tpu.models.deepseek_v41 import device_rows
 
     # Copies: the host build's fields are graph inputs of their own, not the
@@ -817,7 +1157,9 @@ def _device_row_fields(
         out_cache_loc=out_cache_loc,
         req_pool_indices=dev["req_pool_indices"],
     )
-    swa_pages, window_plan = tables.swa_pages, None
+    swa_pages, window_plan = dev.get("swa_pages", tables.swa_pages), None
+    if ring_columns:
+        swa_pages = device_rows.ring_window_pages(dev["req_pool_indices"], ring_columns)
     if window:
         swa_pages, window_plan = device_rows.window_pages(
             first=positions.index_select(0, dev["first_row"]),
@@ -827,6 +1169,7 @@ def _device_row_fields(
             minimum=dev["swa_minimum"],
             columns=columns,
             base_page=base_page,
+            requests=plan_requests,
         )
         swa_pages = swa_pages.to(torch.int32)
     low_ratio = {}
@@ -856,6 +1199,69 @@ def _device_row_fields(
     )
 
 
+def _fused_device_row_fields(
+    forward_batch: ForwardBatch,
+    *,
+    dev: Dict[str, torch.Tensor],
+    tables: SlotTables,
+    window: bool,
+    columns: int,
+    base_page: int,
+    plan_requests: Optional[int] = None,
+    ring_columns: int = 0,
+) -> Dict[str, object]:
+    """_device_row_fields as one compiled program (SGLANG_TPU_DSV41_FUSED_DEVICE_ROWS)."""
+    from sglang_tpu.models.deepseek_v41 import device_rows
+
+    positions = forward_batch.positions.to(torch.int32, copy=True)
+    out_cache_loc = forward_batch.out_cache_loc.to(torch.int32, copy=True)
+    ratio_items = tuple(tables.index_pages.items())
+    outs = iter(
+        device_rows.fused_device_row_fields(
+            positions=positions,
+            out_cache_loc=out_cache_loc,
+            host_rows=dev["host_rows"],
+            req_pool_indices=dev["req_pool_indices"],
+            window=(
+                (dev["counts"], dev["live"], dev["first_row"], dev["swa_minimum"])
+                if window
+                else None
+            ),
+            columns=columns,
+            base_page=base_page,
+            requests=plan_requests,
+            ring_columns=ring_columns,
+            ratios=tuple(ratio for ratio, _ in ratio_items),
+        )
+    )
+    token_rows, valid, token_req_pool = next(outs), next(outs), next(outs)
+    swa_pages, window_plan = dev.get("swa_pages", tables.swa_pages), None
+    if window:
+        swa_pages = next(outs)
+        moves = tuple(next(outs) for _ in range(4))
+        page_moves = device_rows.page_moves_enabled()
+        window_plan = WindowPageMoves(*moves) if page_moves else WindowPlan(*moves)
+    elif ring_columns:
+        swa_pages = next(outs)
+    low_ratio = {
+        ratio: LowRatioMetadata(
+            out_loc=next(outs), lengths=next(outs), index_pages=index_pages
+        )
+        for ratio, index_pages in ratio_items
+    }
+    return dict(
+        positions=positions,
+        token_rows=token_rows,
+        token_req_pool=token_req_pool,
+        valid=valid,
+        compress_valid=valid.clone(),
+        out_cache_loc=out_cache_loc,
+        swa_pages=swa_pages,
+        low_ratio=low_ratio,
+        swa_window_plan=window_plan,
+    )
+
+
 def _metadata_leaves(fields: Dict[str, object]):
     """Every tensor in ``fields`` (through LowRatioMetadata / WindowPlan)."""
     for value in fields.values():
@@ -864,7 +1270,7 @@ def _metadata_leaves(fields: Dict[str, object]):
         elif isinstance(value, dict):
             for meta in value.values():
                 yield from meta
-        elif isinstance(value, WindowPlan):
+        elif isinstance(value, (WindowPlan, WindowPageMoves)):
             yield from value
 
 
@@ -905,7 +1311,7 @@ def _metadata_tensors(a: DSV41TPUForwardMetadata, b: DSV41TPUForwardMetadata):
             for ratio, meta in x.items():
                 for field_name, t, u in zip(meta._fields, meta, y[ratio]):
                     yield f"{name}.{ratio}.{field_name}", t, u
-        elif isinstance(x, WindowPlan):
+        elif isinstance(x, (WindowPlan, WindowPageMoves)):
             for field_name, t, u in zip(x._fields, x, y):
                 yield f"{name}.{field_name}", t, u
 
@@ -959,34 +1365,47 @@ def build_forward_metadata(
     bs = int(forward_batch.batch_size)
     device_slots = None if decoder_replay else _device_rows_req_pool(forward_batch, bs)
     if device_slots is not None:
+        tables = _matching_slot_tables(
+            slot_tables,
+            req_pool_indices=device_slots,
+            columns=_full_page_columns(max_context_len),
+            low_ratios=low_ratios,
+            kv_len_bound=_forward_kv_len_bound(forward_batch, slot_tables),
+        ) or build_slot_tables(
+            req_to_token=req_to_token,
+            req_pool_indices=device_slots,
+            full_to_swa_index_mapping=full_to_swa_index_mapping,
+            request_window=request_window,
+            swa_ring_valid_from=swa_ring_valid_from,
+            max_context_len=max_context_len,
+            low_ratios=low_ratios,
+            device=device,
+        )
         metadata = _device_row_metadata(
             forward_batch,
             req_pool_indices=device_slots,
-            tables=_matching_slot_tables(
-                slot_tables,
-                req_pool_indices=device_slots,
-                columns=_full_page_columns(max_context_len),
-                low_ratios=low_ratios,
-            )
-            or build_slot_tables(
-                req_to_token=req_to_token,
-                req_pool_indices=device_slots,
-                full_to_swa_index_mapping=full_to_swa_index_mapping,
-                request_window=request_window,
-                swa_ring_valid_from=swa_ring_valid_from,
-                max_context_len=max_context_len,
-                low_ratios=low_ratios,
-                device=device,
-            ),
+            tables=tables,
             request_window=request_window,
             swa_ring_valid_from=swa_ring_valid_from,
             device=device,
         )
         if metadata is not None:
             if tpu_envs.SGLANG_TPU_SPEC_DEVICE_ROWS_CHECK.get():
+                # Bounded tables hold the null page past their bound (never read),
+                # so the host reference is built on equally bounded tables.
                 _check_device_rows(
                     metadata,
                     forward_batch,
+                    slot_tables=_bounded_reference_tables(
+                        tables,
+                        req_to_token=req_to_token,
+                        full_to_swa_index_mapping=full_to_swa_index_mapping,
+                        request_window=request_window,
+                        swa_ring_valid_from=swa_ring_valid_from,
+                        max_context_len=max_context_len,
+                        low_ratios=low_ratios,
+                        device=device,
+                    ),
                     req_to_token=req_to_token,
                     full_to_swa_index_mapping=full_to_swa_index_mapping,
                     request_window=request_window,
@@ -1022,6 +1441,7 @@ def build_forward_metadata(
         req_pool_indices=req_pool_indices,
         columns=_full_page_columns(max_context_len),
         low_ratios=low_ratios,
+        kv_len_bound=_forward_kv_len_bound(forward_batch, slot_tables, positions),
     ) or build_slot_tables(
         req_to_token=req_to_token,
         req_pool_indices=req_pool_indices,
@@ -1100,6 +1520,7 @@ def _attach_tail_metadata(
         floors=swa_minimum,
         bucket=getattr(forward_batch, "decoder_rows_bucket", None),
         warmup=getattr(forward_batch, "decoder_replay_warmup", False),
+        whole_from=_mixed_verify_first_request(forward_batch),
     )
     req_pool_indices = tables.req_pool_indices
     tail_positions = positions[plan.gather]
@@ -1145,6 +1566,28 @@ def _attach_tail_metadata(
         )
     for name, t in _upload_metadata(put, device=device).items():
         setattr(metadata, name, t)
+
+
+def _fused_mixed() -> bool:
+    from sglang_tpu.experimental.speculative.mixed_step import fused_mixed_forward
+
+    return fused_mixed_forward()
+
+
+def _mixed_verify_first_request(forward_batch: ForwardBatch) -> Optional[int]:
+    """A fused mixed forward's first verify request (its prompt requests come
+    first, mixed_step.build_mixed_layout), else None."""
+    if not forward_batch.forward_mode.is_mixed() or getattr(
+        forward_batch, "decoder_replay_warmup", False
+    ):
+        return None
+    host = getattr(forward_batch, "mixed_host_rows", None)
+    if host is None:
+        raise RuntimeError(
+            "Decoder replay of a MIXED forward needs its mixed host rows "
+            "(carry_mixed_fields)."
+        )
+    return len(host.prompt_reqs)
 
 
 def _token_rows(
@@ -1243,14 +1686,16 @@ def _assemble_metadata(
     )
 
 
-def _upload_window_plan(plan: WindowPlan, device: torch.device) -> WindowPlan:
+def _upload_window_plan(plan, device: torch.device):
     """The host plan on ``device``: as built (int64 source rows), or all int32 with
-    SGLANG_TPU_SPEC_DEVICE_ROWS, matching the device-built plan's graph inputs."""
+    SGLANG_TPU_SPEC_DEVICE_ROWS, matching the device-built plan's graph inputs.
+    WindowPageMoves are int32 already."""
     from sglang_tpu.envs import envs as tpu_envs
 
-    if tpu_envs.SGLANG_TPU_SPEC_DEVICE_ROWS.get():
+    kind = type(plan)
+    if kind is WindowPlan and tpu_envs.SGLANG_TPU_SPEC_DEVICE_ROWS.get():
         plan = WindowPlan(*(t.to(torch.int32) for t in plan))
-    return WindowPlan(*(t.to(device=device, non_blocking=True) for t in plan))
+    return kind(*(t.to(device=device, non_blocking=True) for t in plan))
 
 
 def _packs_rows(forward_batch: ForwardBatch) -> bool:
@@ -1281,7 +1726,18 @@ def _upload_metadata(
     }
     if not pack or not tpu_envs.SGLANG_TPU_DSV41_PACKED_METADATA.get():
         return {k: t.to(device=device, non_blocking=True) for k, t in host.items()}
-    return dict(zip(host, pack_upload(list(host.values()), device=device)))
+    # Pack the small fields only: a multi-MB table (an extend's [B, 4 * max_context
+    # / 256] SWA table) costs more to copy into the pack than its own upload saves.
+    small = [k for k, t in host.items() if t.numel() <= _PACK_MAX_NUMEL]
+    out = dict(zip(small, pack_upload([host[k] for k in small], device=device)))
+    for k, t in host.items():
+        if k not in out:
+            out[k] = t.to(device=device, non_blocking=True)
+    return {k: out[k] for k in host}
+
+
+# Fields above this many elements upload on their own (_upload_metadata).
+_PACK_MAX_NUMEL = 1 << 16
 
 
 # =============================================================================
@@ -1328,16 +1784,47 @@ def _check_supported(config) -> None:
     _check_index_sources(config)
 
 
+def _decoder_tail_sets(
+    *,
+    low_ratios,
+    compress_ratios,
+    num_hidden_layers,
+    gather_groups,
+    late,
+    decoder_replay,
+):
+    """(decoder_low_ratios, gather_groups) for a decoder tail starting at ``late``
+    (the model's late_layer_start: decoder_replay.decoder_tail_start)."""
+    decoder_low_ratios = tuple(
+        r for r in low_ratios if r in compress_ratios[late:num_hidden_layers]
+    )
+    if decoder_replay:
+        # Decoder-replay tails gather per layer (_attend_main), so no gather
+        # group may carry an encoder layer's gather into the decoder layers.
+        gather_groups = {
+            layer_id: (first, min(last, late - 1))
+            for layer_id, (first, last) in gather_groups.items()
+            if layer_id < late
+        }
+    return decoder_low_ratios, gather_groups
+
+
 def _check_decoder_replay(config) -> None:
     """The decoder layers (past the last kv_source layer) may own no compressor,
-    index keys or Engram: the decoder rows read only the sources' records."""
-    late = max(config.kv_source_layer_ids) + 1
+    index keys or Engram: the decoder rows read only the sources' records. Under
+    SGLANG_TPU_DSV41_TAIL_AT_SOURCE the tail starts at the last kv_source layer,
+    whose records write_tail_source_kv writes for every row before the tail."""
+    from sglang_tpu.models.deepseek_v41.decoder_replay import decoder_tail_start
+
+    late = decoder_tail_start(config)
+    source = max(config.kv_source_layer_ids)
     owners = [
         layer_id
-        for layer_id in (
-            *config.kv_source_layer_ids,
-            *(getattr(config, "engram_layer_ids", None) or ()),
-        )
+        for layer_id in config.kv_source_layer_ids
+        if layer_id >= late and layer_id != source
+    ] + [
+        layer_id
+        for layer_id in (getattr(config, "engram_layer_ids", None) or ())
         if layer_id >= late
     ]
     if owners or set(config.compress_ratios[late : config.num_hidden_layers]) - {0, 1}:
@@ -1346,10 +1833,35 @@ def _check_decoder_replay(config) -> None:
             f"layers {owners} past {late - 1} own state"
         )
     candidate = getattr(config, "candidate_source_layer_id", -1)
-    if candidate >= late:
+    if candidate >= late and candidate != source:
         raise ValueError(
             f"the candidate source layer {candidate} is a decoder layer (>= {late})"
         )
+    if late == source:
+        _check_tail_source_publishes(config, source)
+
+
+def _check_tail_source_publishes(config, source: int) -> None:
+    """SGLANG_TPU_DSV41_TAIL_AT_SOURCE: the first tail layer selects and publishes
+    on the tail rows, so enter_late_layer_tail carries no earlier selection or
+    candidates in. That holds only while it is the candidate source and, for each
+    decoder ratio, the latest index source at or before it."""
+    candidate = getattr(config, "candidate_source_layer_id", -1)
+    if candidate not in (-1, source):
+        raise ValueError(
+            f"SGLANG_TPU_DSV41_TAIL_AT_SOURCE needs the candidate source ({candidate}) "
+            f"to be the first tail layer {source}"
+        )
+    ratios = config.compress_ratios
+    index_sources = list(getattr(config, "index_source_layer_ids", None) or ())
+    for ratio in sorted(set(ratios[source : config.num_hidden_layers]) - {0}):
+        earlier = [i for i in index_sources if i <= source and ratios[i] == ratio]
+        if not earlier or max(earlier) != source:
+            raise ValueError(
+                f"SGLANG_TPU_DSV41_TAIL_AT_SOURCE: ratio-{ratio} decoder layers would "
+                f"read index source {max(earlier, default=None)}'s selection, which the tail does "
+                f"not carry in (first tail layer {source})"
+            )
 
 
 def _check_index_sources(config) -> None:
@@ -1424,6 +1936,8 @@ class DSV41TPUAttnBackend(AttentionBackend):
         self.forward_metadata: Optional[DSV41TPUForwardMetadata] = None
         # Set by prepare_slot_tables, consumed by the next metadata build.
         self._slot_tables: Optional[SlotTables] = None
+        # (forward mode, batch rows, token rows) -> an idle step's metadata inputs.
+        self._idle_metadata_inputs: Dict[tuple, Dict[str, object]] = {}
         # The DSpark draft runs TARGET_VERIFY as one non-causal block per request.
         self.is_dspark_draft = (
             model_runner.is_draft_worker and model_runner.spec_algorithm.is_dspark()
@@ -1460,20 +1974,17 @@ class DSV41TPUAttnBackend(AttentionBackend):
             get_exec().features.enable_decoder_swa_bounded_replay
             and not self.is_dspark_draft
         )
-        late = max(config.kv_source_layer_ids or (0,)) + 1
-        self.decoder_low_ratios = tuple(
-            r
-            for r in self.low_ratios
-            if r in config.compress_ratios[late : config.num_hidden_layers]
+        from sglang_tpu.models.deepseek_v41.decoder_replay import decoder_tail_start
+
+        # First decoder-tail layer, as the model's late_layer_start.
+        self.decoder_low_ratios, self.gather_groups = _decoder_tail_sets(
+            low_ratios=self.low_ratios,
+            compress_ratios=config.compress_ratios,
+            num_hidden_layers=config.num_hidden_layers,
+            gather_groups=self.gather_groups,
+            late=decoder_tail_start(config),
+            decoder_replay=self.decoder_replay,
         )
-        if self.decoder_replay:
-            # Decoder-replay tails gather per layer (_attend_main), so no gather
-            # group may carry an encoder layer's gather into the decoder layers.
-            self.gather_groups = {
-                layer_id: (first, min(last, late - 1))
-                for layer_id, (first, last) in self.gather_groups.items()
-                if layer_id < late
-            }
         # layer_id -> fp32 [cos | sin] table; forward only sees the RadixAttention.
         # Attention layer id -> the module owning that layer's freqs_cis buffer.
         # The table is read through the owner at call time, so the direct tracer
@@ -1524,18 +2035,14 @@ class DSV41TPUAttnBackend(AttentionBackend):
     def _register_ops():
         # Registration must precede torch.compile tracing.
         from sglang_tpu.dsv4.dsv4_attention_backend import _register_rope_op
-        from sglang_tpu.models.deepseek_v41.ops import (
-            csa2,
-            dspark_markov,
-            indexer,
-            wo_a_fp8,
-        )
+        from sglang_tpu.models.deepseek_v41.ops import csa2, indexer
 
         _register_rope_op()  # apply_rope's Pallas RoPE op
         csa2.register_csa2_ops()
         indexer.register_indexer_ops()
-        dspark_markov.register_dspark_markov_op()
-        wo_a_fp8.register_wo_a_fp8_op()
+        from sglang_tpu.models.deepseek_v41.qa_chain_op import register_boundary_qa_op
+
+        register_boundary_qa_op()
         return csa2, indexer
 
     def _prewarm_model_caches(self) -> None:
@@ -1570,18 +2077,29 @@ class DSV41TPUAttnBackend(AttentionBackend):
         return self.forward_metadata
 
     def prepare_slot_tables(
-        self, req_pool_indices: torch.Tensor, *, reuse: bool = False
+        self,
+        req_pool_indices: torch.Tensor,
+        *,
+        reuse: bool = False,
+        kv_len_bound: Optional[int] = None,
     ) -> None:
         """Build the next forward's slot tables now, ahead of its rows.
 
         ``reuse``: keep tables already held for the same slots (built earlier in
         the same step); the page table may have grown since an older build."""
+        if in_idle_step():
+            # An idle step's metadata is reused or built whole (init_forward_metadata).
+            return
         req_pool_indices = req_pool_indices.to(torch.int64)
         held = self._slot_tables
         if (
             reuse
             and held is not None
             and torch.equal(held.req_pool_indices, req_pool_indices)
+            and (
+                held.bound_tokens is None
+                or (kv_len_bound is not None and kv_len_bound <= held.bound_tokens)
+            )
         ):
             return
         self._slot_tables = build_slot_tables(
@@ -1593,11 +2111,51 @@ class DSV41TPUAttnBackend(AttentionBackend):
             max_context_len=self.max_context_len,
             low_ratios=self.low_ratios,
             device=self.device,
+            kv_len_bound=kv_len_bound,
         )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        self.tail_source_kv_layer_id = None
+        self.final_hc_state = None
         slot_tables, self._slot_tables = self._slot_tables, None
-        self.forward_metadata = build_forward_metadata(
+        mode = forward_batch.forward_mode
+        if in_idle_step() and (mode.is_target_verify() or mode.is_decode()):
+            self.forward_metadata = self._idle_forward_metadata(forward_batch)
+            return
+        self.forward_metadata = self._build_forward_metadata(
+            forward_batch, slot_tables=slot_tables
+        )
+
+    def _idle_forward_metadata(
+        self, forward_batch: ForwardBatch
+    ) -> DSV41TPUForwardMetadata:
+        """An idle DP rank's all-padding rows (slot 0, length 0) give the same
+        metadata at one shape every step: reuse its host-built input leaves in a
+        fresh object, since layers fill per-forward scratch fields on it."""
+        key = (
+            forward_batch.forward_mode,
+            int(forward_batch.batch_size),
+            int(forward_batch.positions.shape[0]),
+        )
+        inputs = self._idle_metadata_inputs.get(key)
+        if inputs is not None:
+            host_input_mirror.release(forward_batch)
+            return DSV41TPUForwardMetadata(**inputs)
+        metadata = self._build_forward_metadata(forward_batch, slot_tables=None)
+        if (
+            metadata.tail is None
+            and metadata.swa_window_plan is None
+            and metadata.engram is None
+        ):
+            self._idle_metadata_inputs[key] = {
+                name: getattr(metadata, name) for name in _METADATA_INPUT_FIELDS
+            }
+        return metadata
+
+    def _build_forward_metadata(
+        self, forward_batch: ForwardBatch, *, slot_tables: Optional[SlotTables]
+    ) -> DSV41TPUForwardMetadata:
+        return build_forward_metadata(
             forward_batch,
             req_to_token=self.req_to_token,
             full_to_swa_index_mapping=self.token_to_kv_pool.full_to_swa_index_mapping,
@@ -1621,10 +2179,12 @@ class DSV41TPUAttnBackend(AttentionBackend):
         return scheduled_decoder_rows(batch, folds=folds)
 
     def _uses_decoder_replay(self, forward_batch: ForwardBatch) -> bool:
-        # MIXED (prefill + decode rows) is not served (validated at startup).
+        # MIXED only as a fused prefill + verify forward (its verify requests
+        # keep every row); unfused MIXED is not served (validated at startup).
+        mode = forward_batch.forward_mode
         return (
             self.decoder_replay
-            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and (mode == ForwardMode.EXTEND or (mode.is_mixed() and _fused_mixed()))
             and not getattr(forward_batch, "encoder_swa_replay", False)
         )
 
@@ -1641,6 +2201,12 @@ class DSV41TPUAttnBackend(AttentionBackend):
     tail_forward_batch: Optional[ForwardBatch] = None
     # The decoder rows' metadata while the model is on them.
     _decoder_tail: Optional[DSV41TPUForwardMetadata] = None
+    # SGLANG_TPU_DSV41_TAIL_AT_SOURCE: the layer write_tail_source_kv wrote for
+    # every row; its tail pass skips its compressor. Reset per forward.
+    tail_source_kv_layer_id: Optional[int] = None
+    # TAIL_AT_SOURCE bucket-0 fast path: the slot decoder_replay arms around its
+    # truncated layer loop for the final HcState (record_final_hc_state).
+    final_hc_state: Optional[list] = None
 
     @property
     def skips_decoder(self) -> bool:
@@ -1690,15 +2256,19 @@ class DSV41TPUAttnBackend(AttentionBackend):
         self.tail_forward_batch = forward_batch
         gather = full.tail_gather.to(torch.int64)
         keep = tail.valid[:, None]
-        for ratio, selected in full.selected.items():
-            if ratio in self.decoder_low_ratios:
-                tail.selected[ratio] = torch.where(
-                    keep, selected.index_select(0, gather), -1
+        if getattr(self, "tail_source_kv_layer_id", None) is None:
+            for ratio, selected in full.selected.items():
+                if ratio in self.decoder_low_ratios:
+                    tail.selected[ratio] = torch.where(
+                        keep, selected.index_select(0, gather), -1
+                    )
+            if full.candidates is not None:
+                tail.candidates = torch.where(
+                    keep, full.candidates.index_select(0, gather), -1
                 )
-        if full.candidates is not None:
-            tail.candidates = torch.where(
-                keep, full.candidates.index_select(0, gather), -1
-            )
+        # Else (TAIL_AT_SOURCE) the candidate and index source is the first tail
+        # layer: it selects on the tail rows and publishes the candidates there,
+        # over the index K write_tail_source_kv wrote for every row.
         self.forward_metadata = tail
         self._decoder_tail = tail
         if is_dp_attention_enabled():
@@ -1760,6 +2330,7 @@ class DSV41TPUAttnBackend(AttentionBackend):
         self.forward_metadata = full
         self._decoder_tail = None
         self.tail_forward_batch = None
+        self.tail_source_kv_layer_id = None
         if dp is None:
             return
         published, counts, counts_gpu, buffer_len, non_padded = dp
@@ -1813,7 +2384,13 @@ class DSV41TPUAttnBackend(AttentionBackend):
         assert not layer.q_head_norm, "DeepSeek-V4.1 has no per-head q norm"
         # A module reference, never a tensor: safe to keep across traces.
         self.rope_owners.setdefault(layer.layer_id, layer)
-        q_lora = layer.q_norm(q_lora)
+        # G-B-lite: the mHC boundary already ran this layer's wqkv_a and norms.
+        precomputed = take_precomputed(x_linear, with_rope=True)
+        kv_roped = False
+        if precomputed is not None:
+            q_lora, kv, kv_roped = precomputed
+        else:
+            q_lora = layer.q_norm(q_lora)
         table = rope_table(layer.freqs_cis)
         if (
             self.qb_rope_op is not None
@@ -1832,11 +2409,14 @@ class DSV41TPUAttnBackend(AttentionBackend):
             q = apply_rope(
                 q.view(-1, layer.n_local_heads, layer.head_dim), positions, table
             )
-        if qkv_a is not None:
-            kv = qkv_a[..., layer.q_lora_rank :]
-        else:
-            kv, _ = layer.wkv(x_linear)
-        kv = apply_rope(layer.kv_norm(kv), positions, layer.freqs_cis)
+        if precomputed is None:
+            if qkv_a is not None:
+                kv = qkv_a[..., layer.q_lora_rank :]
+            else:
+                kv, _ = layer.wkv(x_linear)
+            kv = layer.kv_norm(kv)
+        if not kv_roped:
+            kv = apply_rope(kv, positions, layer.freqs_cis)
         if q_out is not None:
             q_out.copy_(q)
             q = q_out
@@ -1858,6 +2438,10 @@ class DSV41TPUAttnBackend(AttentionBackend):
         run_indexer: bool = True,
     ) -> None:
         """Ratio 1/2 kv_source and index_source work, before the layer's attention."""
+        if layer.layer_id == getattr(self, "tail_source_kv_layer_id", None):
+            # write_tail_source_kv already wrote this layer's main KV and index K
+            # (both in the compressor) for every row; the tail pass only selects.
+            run_compressor = False
         if forward_batch.forward_mode.is_idle() or not x.shape[0]:
             return
         metadata = self.get_or_create_metadata(forward_batch)
@@ -1868,6 +2452,25 @@ class DSV41TPUAttnBackend(AttentionBackend):
             self._compress_and_publish(layer=layer, x=x, metadata=metadata)
         if run_indexer and layer.indexer is not None:
             self._select(layer=layer, x=x, q_lora=q_lora, metadata=metadata)
+
+    def write_tail_source_kv(
+        self, *, layer, x, positions, forward_batch: ForwardBatch
+    ) -> None:
+        """SGLANG_TPU_DSV41_TAIL_AT_SOURCE: write the last kv_source layer's
+        compressed main KV and index K for every row, before enter_late_layer_tail
+        (core calls it there; the bucket-0 fast path in decoder_replay too). No
+        selection or attention: the layer's own tail pass selects on the tail rows
+        and skips its compressor, also on a rank with no rows to write."""
+        if x.shape[0] > 0:
+            self.forward_low_ratio_sources(
+                layer=layer,
+                x=x,
+                q_lora=None,
+                positions=positions,
+                forward_batch=forward_batch,
+                run_indexer=False,
+            )
+        self.tail_source_kv_layer_id = layer.layer_id
 
     def _compress_and_publish(self, *, layer, x, metadata) -> None:
         """Core _low_ratio_compress_torch + _low_ratio_write_group, publishing
@@ -2125,6 +2728,25 @@ class DSV41TPUAttnBackend(AttentionBackend):
         metadata.swa_bounds = bounds if self.is_dspark_draft else None
         metadata.swa_write_records = records.masked_fill(~metadata.valid, -1)
 
+    def _publish_swa(self, metadata, swa, records, kv):
+        """csa2 publish_swa; under SGLANG_TPU_DSV41_SWA_PUBLISH_PLAN the records'
+        sort and pairing are planned by the forward's first layer and reused."""
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.models.deepseek_v41.kernels.decode_preparation import (
+            SWA_PACK_TOKENS,
+        )
+
+        if (
+            not tpu_envs.SGLANG_TPU_DSV41_SWA_PUBLISH_PLAN.get()
+            or records.shape[0] in SWA_PACK_TOKENS
+        ):
+            return self.csa2_ops.publish_swa(swa, records, kv)
+        shape = tuple(swa.shape)
+        if metadata.swa_publish_plan_shape != shape:
+            metadata.swa_publish_plan = self.csa2_ops.swa_plan(swa, records)
+            metadata.swa_publish_plan_shape = shape
+        return self.csa2_ops.publish_swa_planned(swa, metadata.swa_publish_plan, kv)
+
     def _attention(
         self,
         *,
@@ -2152,20 +2774,25 @@ class DSV41TPUAttnBackend(AttentionBackend):
         kv = k.reshape(k.shape[0], -1).contiguous()
         records = metadata.swa_write_records
         plan = metadata.swa_window_plan
-        if plan is not None:
+        if isinstance(plan, WindowPageMoves):
+            # Ring history pages into the workspace, the chunk's rows, then the
+            # pages of the chunk's last window back into the ring.
+            _log_page_moves(records.shape[0], plan.history_src.shape[0])
             swa.copy_(
-                self.csa2_ops.publish_swa_window(
-                    swa,
-                    records,
-                    kv,
-                    plan.history_src,
-                    plan.history_dst,
-                    plan.commit_token,
-                    plan.commit_dst,
-                )
+                self.csa2_ops.copy_swa_pages(swa, plan.history_src, plan.history_dst)
+            )
+            swa.copy_(self._publish_swa(metadata, swa, records, kv))
+            swa.copy_(
+                self.csa2_ops.copy_swa_pages(swa, plan.commit_src, plan.commit_dst)
             )
         else:
-            swa.copy_(self.csa2_ops.publish_swa(swa, records, kv))
+            if plan is not None:
+                # One publish also copies ring history into the workspace pages
+                # the chunk attends and the chunk's last window back into the ring.
+                history = swa.reshape(-1, kv.shape[1])[plan.history_src]
+                kv = torch.cat((kv, history, kv[plan.commit_token]))
+                records = torch.cat((records, plan.history_dst, plan.commit_dst))
+            swa.copy_(self._publish_swa(metadata, swa, records, kv))
 
         if attn_sink is None:
             sink = torch.zeros(q.shape[1], dtype=torch.float32, device=q.device)
@@ -2195,6 +2822,13 @@ class DSV41TPUAttnBackend(AttentionBackend):
                 0,
                 float(layer.scaling),
             )
+        from sglang_tpu.models.deepseek_v41.output_projection import (
+            DEFER_ROW_MASK_ATTR,
+        )
+
+        if getattr(layer, DEFER_ROW_MASK_ATTR, False):
+            # output_projection masks the padded rows after the projection.
+            return out
         return out.masked_fill(~metadata.valid[:, None, None], 0)
 
     def _attend_main(

@@ -482,3 +482,84 @@ def test_make_fused_ep_moe_passes_production_settings():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_make_fused_ep_moe_reads_push_envs_once(monkeypatch):
+    """K512 push knobs are read when the op is built, so every shape it traces
+    uses the same options even if the env changes afterwards."""
+    _isolated_kernel_package()
+    seen = []
+
+    def fake_kernel(x, w1, w2, w1_scale, w2_scale, gating, **kwargs):
+        seen.append((x.shape[0], kwargs["push_options"]["dispatch_ahead"]))
+        return jnp.zeros_like(x)
+
+    mesh = _cpu_mesh(8)
+    ep = mesh.shape["ep"]
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DISPATCH_AHEAD", "25")
+    moe = fe.make_fused_ep_moe(mesh, kernel_fn=fake_kernel, dispatch="push")
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DISPATCH_AHEAD", "48")
+
+    def call(rows):
+        tokens = rows * ep
+        moe(
+            jnp.zeros((tokens, 512), jnp.bfloat16),
+            jnp.zeros((tokens, 8), jnp.bfloat16),
+            jnp.zeros((8, 512, 1024), jnp.float4_e2m1fn),
+            jnp.zeros((8, 512, 512), jnp.float4_e2m1fn),
+            jnp.zeros((8 * 8, 1024), jnp.float32),
+            jnp.zeros((8 * 8, 512), jnp.float32),
+            jnp.zeros((8,), jnp.bfloat16),
+        )
+
+    call(6)
+    call(7)
+    assert [a for _, a in seen] == [25, 25]
+
+
+def test_make_fused_ep_moe_shared_inop_passes_the_shared_expert(monkeypatch):
+    """With shared_limit, a push build hands the shared operands, the clamp
+    limit and the fold scale 1.0 (the routed scale is inside the kernel)."""
+    _isolated_kernel_package()
+    seen = {}
+
+    def fake_kernel(x, w1, w2, w1_scale, w2_scale, gating, **kwargs):
+        seen.update(kwargs)
+        return jnp.zeros_like(x)
+
+    mesh = _cpu_mesh(8)
+    ep = mesh.shape["ep"]
+    moe = fe.make_fused_ep_moe(
+        mesh, kernel_fn=fake_kernel, dispatch="push", shared_limit=10.0
+    )
+    tokens = 8 * ep
+    shared = (
+        jnp.zeros((512, 2048), jnp.float8_e4m3fn),
+        jnp.ones((2048,), jnp.float32),
+        jnp.zeros((1024, 512), jnp.float8_e4m3fn),
+        jnp.ones((512,), jnp.float32),
+    )
+    moe(
+        jnp.zeros((tokens, 512), jnp.bfloat16),
+        jnp.zeros((tokens, 8), jnp.bfloat16),
+        jnp.zeros((8, 512, 1024), jnp.float4_e2m1fn),
+        jnp.zeros((8, 512, 512), jnp.float4_e2m1fn),
+        jnp.zeros((8 * 8, 1024), jnp.float32),
+        jnp.zeros((8 * 8, 512), jnp.float32),
+        jnp.zeros((8,), jnp.bfloat16),
+        shared=shared,
+    )
+    assert len(seen["shared_expert"]) == 4
+    assert seen["shared_limit"] == 10.0 and seen["shared_output_scale"] == 1.0
+    assert seen["dispatch"] == "push"
+
+
+def test_make_fused_ep_moe_shared_inop_needs_k512_push():
+    mesh = _cpu_mesh(8)
+    for kw in (
+        dict(dispatch="all_gather"),
+        dict(dispatch="auto"),
+        dict(dispatch="push", expert_format="k32z"),
+    ):
+        with pytest.raises(ValueError, match="in-op shared expert"):
+            fe.make_fused_ep_moe(mesh, shared_limit=10.0, **kw)

@@ -26,6 +26,7 @@ from jax.experimental import xla_metadata
 
 from sglang_tpu.kernels.deepseek_v41.index_selection import (
     block_topk,
+    block_topk_maxima,
     publication,
     streaming_topk,
 )
@@ -167,6 +168,56 @@ _INDEX_UNTILED_SCORE_ELEMENTS = 1 << 27
 # Keys per block maximum that block top-k reduces on SparseCore for layers
 # without candidate publication: one maximum per half 16-lane vector.
 _BLOCK_TOPK_BLOCK = 8
+
+
+_LOGGED_MAXIMA = set()
+
+
+def stream_skips_compact(
+    compact: bool,
+    stream_select: bool,
+    block_compact: bool,
+    enabled: bool,
+    prefill: bool,
+) -> bool:
+    """SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT: the pipelined path's ids skip
+    compact_ids when they come from streaming top-k (a valid prefix: winners, then
+    -1). Only with ``compact`` (IDX_BLOCK_COMPACT), where the caller does not sort
+    again; only for extend-sized programs (``prefill``: at least
+    STREAM_NO_COMPACT_MIN_ROWS rows, the smallest extend token bucket; decode and
+    verify programs are at most 64 x 6 = 384 rows and keep their order); never on
+    the block top-k paths (already ascending)."""
+    return bool(enabled and compact and prefill and stream_select and not block_compact)
+
+
+# The smallest extend token bucket; decode / verify programs stay below it.
+STREAM_NO_COMPACT_MIN_ROWS = 512
+
+_LOGGED_STREAM_NO_COMPACT = set()
+
+
+def _log_stream_no_compact(tokens: int, width: int, used: bool) -> None:
+    # Debug (flag on only): once per traced bucket, whether the ids skipped the sort.
+    key = (int(tokens), int(width), bool(used))
+    if key not in _LOGGED_STREAM_NO_COMPACT:
+        _LOGGED_STREAM_NO_COMPACT.add(key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[dsv41] site=idx_stream_no_compact tokens=%d width=%d used=%s", *key
+        )
+
+
+def _log_maxima(site: str, rows: int, width: int, used: bool) -> None:
+    # Debug: once per traced bucket, whether the scorer-maxima path engaged.
+    key = (site, int(rows), int(width), bool(used))
+    if key not in _LOGGED_MAXIMA:
+        _LOGGED_MAXIMA.add(key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[idx_maxima] site=%s rows=%d width=%d used=%s", *key
+        )
 
 
 def _compact_selected(records: jax.Array) -> jax.Array:
@@ -585,7 +636,16 @@ def _select_fp8_indexer_jax(
     *,
     query_start_loc: jax.Array | None = None,
     prefill_chunk_rows: int | None = None,
+    compact: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
+    """``compact``: return selected ids valid-ascending then -1 (``compact_ids``).
+    The pipelined block top-k path already returns that order and skips the sort."""
+
+    def done(result, already_compact=False):
+        if not compact or already_compact:
+            return result
+        return compact_ids(result[0]), result[1]
+
     layout = PackedFP8Layout(*layout_args)
     tokens, width = q.shape[0], score_width
     if tokens == 0:
@@ -632,27 +692,29 @@ def _select_fp8_indexer_jax(
                 candidates,
             )
 
-        return jax.lax.cond(
-            jnp.minimum(batch_max.max(), width) <= topk,
-            lambda: select_fp8_indexer_jax(
-                q,
-                banks,
-                page_table,
-                weights,
-                lengths,
-                candidates,
-                requests,
-                batch_max,
-                layout_args,
-                topk,
-                block_size,
-                False,
-                False,
-                unordered,
-                width,
-                query_start_loc=query_start_loc,
-            ),
-            sparse,
+        return done(
+            jax.lax.cond(
+                jnp.minimum(batch_max.max(), width) <= topk,
+                lambda: select_fp8_indexer_jax(
+                    q,
+                    banks,
+                    page_table,
+                    weights,
+                    lengths,
+                    candidates,
+                    requests,
+                    batch_max,
+                    layout_args,
+                    topk,
+                    block_size,
+                    False,
+                    False,
+                    unordered,
+                    width,
+                    query_start_loc=query_start_loc,
+                ),
+                sparse,
+            )
         )
     key_tile = paged_mqa_key_tile(
         width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile
@@ -732,16 +794,62 @@ def _select_fp8_indexer_jax(
     # Decode top-k scans only the blocks that can hold a winner. Publishing
     # layers rank the same SparseCore block maxima for their candidates.
     select_block = block_size if publish_rows else _BLOCK_TOPK_BLOCK
+    decode_tiles = (
+        stream_select and prefill_chunk_rows is None and chunk_rows is not None
+    )
+    from sglang_tpu.envs import envs as tpu_envs
+
+    # SGLANG_TPU_DSV41_IDX_MAXIMA: the dense scorer also reduces the
+    # block maxima, which block top-k reads instead of a SparseCore pass over the
+    # whole visible row. Publishing layers whose 8-key maxima overflow SparseCore
+    # VMEM (1M contexts) select over 16-key blocks folded from them and publish
+    # from the scorer's maxima directly, replacing streaming top-k and the
+    # TensorCore block-max kernel.
+    maxima_env = decode_tiles and maxima_rows_allowed(tokens)
+    # SGLANG_TPU_DSV41_IDX_MAXIMA_SITES: "all", "block_topk" (plain layers only)
+    # or "folded_1m" (the 1M publishing layer only), to attribute each site.
+    sites = tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_SITES.get()
+    if sites not in ("all", "block_topk", "folded_1m"):
+        raise ValueError(f"SGLANG_TPU_DSV41_IDX_MAXIMA_SITES={sites!r}")
+    given_select = (
+        maxima_env
+        and sites != "folded_1m"
+        and block_topk_maxima.is_supported(
+            chunk_rows, capacity, topk, select_block, given_maxima=True
+        )
+    )
+    folded_select = (
+        maxima_env
+        and sites != "block_topk"
+        and publish_rows
+        and not given_select
+        and block_topk_maxima.is_supported(
+            chunk_rows,
+            capacity,
+            topk,
+            2 * select_block,
+            given_maxima=True,
+            maxima_block=select_block,
+        )
+    )
+    if maxima_env:
+        _log_maxima("block_topk", chunk_rows, capacity, given_select)
+        if publish_rows:
+            _log_maxima("folded_1m", chunk_rows, capacity, folded_select)
     block_select = (
         (stream_select or (export_source and chunk_rows <= rows))
         and prefill_chunk_rows is None
         and chunk_rows is not None
+        and not (given_select or folded_select)
         and block_topk.is_supported(chunk_rows, capacity, topk, select_block)
     )
     pool = banks[0] if len(banks) == 1 else banks
 
-    def score(start, rows, inputs, *, pipelined, group=None):
-        """Scores of `rows` queries from `start`; decode tiles share the inputs."""
+    def score(start, rows, inputs, *, pipelined, group=None, maxima=False):
+        """Scores of `rows` queries from `start`; decode tiles share the inputs.
+
+        `maxima` also returns the scores' block maxima for block top-k.
+        """
         shared = pipelined and prefill_chunk_rows is None
         queries, row_weights, row_lengths = (
             inputs[:3]
@@ -769,6 +877,7 @@ def _select_fp8_indexer_jax(
             query_start=start if shared else 0,
             query_count=rows,
             reuse_keys=prefill_chunk_rows is not None and capacity == key_tile,
+            **({"block_maxima": select_block} if maxima else {}),
         )
         if group is None:
             return scores
@@ -823,12 +932,46 @@ def _select_fp8_indexer_jax(
         or chunk_rows > rows
         or padded != tokens
     ):
-        return select_serial()
+        return done(select_serial())
 
     def select(tile, scores, group):
         row_lengths = jax.lax.dynamic_slice_in_dim(
             inputs[2], tile * chunk_rows, chunk_rows
         )
+        if folded_select:
+            scores, maxima = scores
+            selected = block_topk_maxima.block_topk(
+                scores,
+                row_lengths,
+                k=topk,
+                block_size=2 * select_block,
+                maxima=maxima,
+                maxima_block=select_block,
+                scheduling_group_id=group,
+            )
+            return selected, _publish_candidate_blocks(
+                scores,
+                row_lengths,
+                candidates.shape[1],
+                block_size,
+                unordered,
+                block_scores=publication.visible_block_scores(
+                    maxima, row_lengths, block_size=block_size
+                ),
+                scheduling_group_id=group,
+            )
+        if given_select:
+            scores, maxima = scores
+            # One SparseCore pass ranks the scorer's maxima for both outputs.
+            return block_topk_maxima.block_topk(
+                scores,
+                row_lengths,
+                k=topk,
+                block_size=select_block,
+                publish=candidates.shape[1] if publish_rows else 0,
+                maxima=maxima,
+                scheduling_group_id=group,
+            )
         if block_select:
             # One SparseCore pass ranks the block maxima for both outputs.
             return block_topk.block_topk(
@@ -875,7 +1018,12 @@ def _select_fp8_indexer_jax(
             padded // chunk_rows,
             lambda tile: tile * chunk_rows,
             lambda start, group: score(
-                start, chunk_rows, inputs, pipelined=True, group=group
+                start,
+                chunk_rows,
+                inputs,
+                pipelined=True,
+                group=group,
+                maxima=given_select or folded_select,
             ),
             select,
             write,
@@ -894,10 +1042,46 @@ def _select_fp8_indexer_jax(
 
     # A caller-supplied query_start_loc asserts grouped rows, as upstream: no
     # runtime branch. Derived boundaries fall back to the sorting serial path.
+    # Pipelined block top-k ids (and the short-context bypass) are already
+    # valid-ascending then -1; the serial path sorts its own ids by request only.
+    ascending = block_select or given_select or folded_select
+    skip_stream = stream_skips_compact(
+        compact,
+        stream_select,
+        ascending,
+        tpu_envs.SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT.get(),
+        tokens >= STREAM_NO_COMPACT_MIN_ROWS,
+    )
+    if tpu_envs.SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT.get() and compact:
+        _log_stream_no_compact(tokens, capacity, skip_stream)
+    pipelined_compact = ascending or skip_stream
     if not derived_offsets:
-        return select_pipelined()
+        return done(select_pipelined(), pipelined_compact)
     grouped = jnp.all(inputs[-1][1:] >= inputs[-1][:-1])
-    return jax.lax.cond(grouped, select_pipelined, select_serial)
+    return jax.lax.cond(
+        grouped,
+        lambda: done(select_pipelined(), pipelined_compact),
+        lambda: done(select_serial()),
+    )
+
+
+def maxima_rows_allowed(tokens: int) -> bool:
+    """SGLANG_TPU_DSV41_IDX_MAXIMA engages only for verify-sized programs: rows at
+    most SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS (default 384 = 64 requests x 6).
+    Extend programs (>= 512 rows) keep today's selection: there the scorer's
+    maxima store costs more than block top-k saves (c256 pair j-467e9414)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA.get():
+        return False
+    return 0 < tokens <= tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get()
+
+
+def compact_ids(ids: jax.Array) -> jax.Array:
+    """Valid (>= 0) ids ascending, then -1."""
+    limit = jnp.iinfo(jnp.int32).max
+    ids = jnp.sort(jnp.where(ids >= 0, ids, limit), axis=-1)
+    return jnp.where(ids == limit, -1, ids)
 
 
 def select_fp8_indexer_jax(
@@ -918,8 +1102,11 @@ def select_fp8_indexer_jax(
     score_width: int,
     *,
     query_start_loc: jax.Array | None = None,
+    compact: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    """Select exact FP8 scores with a bounded, overlapped prefill working set."""
+    """Select exact FP8 scores with a bounded, overlapped prefill working set.
+
+    ``compact``: selected ids come back valid-ascending then -1."""
     arguments = (
         q,
         banks,
@@ -956,7 +1143,7 @@ def select_fp8_indexer_jax(
         or jax.default_backend() != "tpu"
     ):
         return _select_fp8_indexer_jax(
-            *arguments, score_width, query_start_loc=query_start_loc
+            *arguments, score_width, query_start_loc=query_start_loc, compact=compact
         )
 
     # Preserve score-buffer row boundaries for both widths. Only contexts
@@ -970,12 +1157,14 @@ def select_fp8_indexer_jax(
             *arguments,
             width,
             query_start_loc=query_start_loc,
+            compact=compact,
             prefill_chunk_rows=chunk,
         ),
         lambda: _select_fp8_indexer_jax(
             *arguments,
             score_width,
             query_start_loc=query_start_loc,
+            compact=compact,
             prefill_chunk_rows=chunk,
         ),
     )

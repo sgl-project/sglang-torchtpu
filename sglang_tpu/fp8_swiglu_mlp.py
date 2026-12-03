@@ -55,8 +55,10 @@ def _get_max_min(target_dtype):
         return jnp.iinfo(target_dtype).max, jnp.iinfo(target_dtype).min
 
 
-def _quantize_block(data, axis, target_dtype):
-    """Calculates scale and quantizes a block of data."""
+def _quantize_block(data, axis, target_dtype, scale_floor=None):
+    """Calculates scale and quantizes a block of data. With `scale_floor` the
+    scale is max(amax / dtype_max, scale_floor), the serving dense FP8 linear's
+    per-row activation scale (fp8_linear._quantize_activation_per_row)."""
     abs_max = jnp.max(
         jnp.abs(data),
         axis=axis,
@@ -64,7 +66,10 @@ def _quantize_block(data, axis, target_dtype):
     )
     dtype_max, dtype_min = _get_max_min(target_dtype)
     scale = abs_max / dtype_max
-    scale = jnp.where(scale == 0, 1.0, scale)
+    if scale_floor is None:
+        scale = jnp.where(scale == 0, 1.0, scale)
+    else:
+        scale = jnp.maximum(scale, jnp.float32(scale_floor))
 
     if jnp.issubdtype(target_dtype, jnp.floating):
         data_q = (data / scale).clip(dtype_min, dtype_max).astype(target_dtype)
@@ -73,7 +78,9 @@ def _quantize_block(data, axis, target_dtype):
     return data_q, scale
 
 
-def xla_quantized_matmul(x: jax.Array, w_q: jax.Array, w_scale: jax.Array):
+def xla_quantized_matmul(
+    x: jax.Array, w_q: jax.Array, w_scale: jax.Array, scale_floor=None
+):
     """The unfused reference: full-row activation quantization to w_q's dtype,
     an (m, k) @ (k, n) contraction, then the row and column scales.
 
@@ -83,7 +90,9 @@ def xla_quantized_matmul(x: jax.Array, w_q: jax.Array, w_scale: jax.Array):
     acc_dtype = jnp.float32
     if jnp.issubdtype(w_q.dtype, jnp.integer):
         acc_dtype = jnp.int32
-    x_q, x_scale = _quantize_block(x, axis=-1, target_dtype=w_q.dtype)
+    x_q, x_scale = _quantize_block(
+        x, axis=-1, target_dtype=w_q.dtype, scale_floor=scale_floor
+    )
     out = jax.lax.dot_general(
         x_q,
         w_q,
@@ -121,15 +130,18 @@ def is_supported(
     )
 
 
-def _row_scale(maximum):
+def _row_scale(maximum, scale_floor=None):
+    if scale_floor is not None:
+        # The serving dense FP8 linear's scale: amax / 448, floored.
+        return jnp.maximum(maximum / jnp.float32(_FP8_MAX), jnp.float32(scale_floor))
     s = maximum * jnp.float32(1.0 / _FP8_MAX)
     return jnp.where(s == 0, 1.0, s)
 
 
-def _quantize_rows(x, q, scale, *, rows):
+def _quantize_rows(x, q, scale, *, rows, scale_floor=None):
     def block(start, size):
         a = x[pl.ds(start, size), :].astype(jnp.float32)
-        s = _row_scale(jnp.max(jnp.abs(a), axis=1, keepdims=True))
+        s = _row_scale(jnp.max(jnp.abs(a), axis=1, keepdims=True), scale_floor)
         q[pl.ds(start, size), :] = jnp.clip(a / s, -_FP8_MAX, _FP8_MAX).astype(q.dtype)
         scale[pl.ds(start, size), :] = s
 
@@ -184,6 +196,7 @@ def _kernel(
     split,
     quant_rows,
     limit,
+    scale_floor=None,
 ):
     inter = w2.shape[0]
     n_up = inter // width
@@ -242,7 +255,7 @@ def _kernel(
     with jax.named_scope("se_input_wait"):
         pltpu.make_async_copy(x, xb, xsem).wait()
     with jax.named_scope("se_quant_x"):
-        _quantize_rows(xb, q, xs, rows=quant_rows)
+        _quantize_rows(xb, q, xs, rows=quant_rows, scale_floor=scale_floor)
     for c in scales:
         c.wait()
 
@@ -292,7 +305,7 @@ def _kernel(
             gate_up_epilogue(i)
 
     with jax.named_scope("se_quant_h"):
-        s = _row_scale(hmax[...])
+        s = _row_scale(hmax[...], scale_floor)
         hs[...] = s
         hq[...] = jnp.clip(h[...].astype(jnp.float32) / s, -_FP8_MAX, _FP8_MAX).astype(
             hq.dtype
@@ -319,8 +332,13 @@ def fused_shared_expert(
     *,
     limit: float,
     tuning: tuple[int, int, int, int, int, int] | None = None,
+    scale_floor: float | None = None,
 ) -> jax.Array:
     """``down(silu_and_mul_with_clamp(gate_up(x)))`` for per-channel FP8 weights.
+
+    `scale_floor` (default None: today's program) switches both activation
+    quantizations to the serving dense FP8 linear's scale,
+    max(amax / 448, scale_floor).
 
     `w13` is the merged gate/up weight `[k, 2 * inter]` (gate columns first),
     `w2` the down weight `[inter, k]`, both (k, n) with per-output-channel f32
@@ -351,6 +369,7 @@ def fused_shared_expert(
             split=split,
             quant_rows=quant_rows,
             limit=limit,
+            **({} if scale_floor is None else {"scale_floor": scale_floor}),
         ),
         out_shape=jax.ShapeDtypeStruct((t, k), x.dtype),
         in_specs=(pl.BlockSpec(memory_space=pl.ANY),)
@@ -394,7 +413,7 @@ def fused_shared_expert(
                 + 4 * (s13.size + s2.size)
             ),
         ),
-        name="fused_shared_expert_fp8",
+        name="fused_shared_expert_fp8" + ("" if scale_floor is None else "_sf"),
     )(x, w13, s13, w2, s2)
 
 
@@ -406,13 +425,44 @@ def fp8_swiglu_mlp(
     s2: jax.Array,
     *,
     limit: float,
+    scale_floor: float | None = None,
 ) -> jax.Array:
     """``down(silu_and_mul_with_clamp(gate_up(x)))``; one kernel when qualified.
+    `scale_floor`: see fused_shared_expert.
 
     The token count is concrete only during JAX lowering, so the shape
     dispatch lives here; other shapes run the same ops unfused.
     """
     if is_supported(x, w13, s13, w2, s2):
-        return fused_shared_expert(x, w13, s13, w2, s2, limit=limit)
-    gate, up = jnp.split(xla_quantized_matmul(x, w13, s13), 2, axis=-1)
-    return xla_quantized_matmul(silu_and_mul_with_clamp(gate, up, limit), w2, s2)
+        return fused_shared_expert(
+            x, w13, s13, w2, s2, limit=limit, scale_floor=scale_floor
+        )
+    return fp8_swiglu_down(
+        fp8_swiglu_gate_up(x, w13, s13, limit=limit, scale_floor=scale_floor),
+        w2,
+        s2,
+        scale_floor=scale_floor,
+    )
+
+
+def fp8_swiglu_gate_up(
+    x: jax.Array,
+    w13: jax.Array,
+    s13: jax.Array,
+    *,
+    limit: float,
+    scale_floor: float | None = None,
+) -> jax.Array:
+    """The first half of fp8_swiglu_mlp's unfused form: the activated
+    gate_up projection, for callers that run work between the halves."""
+    gate, up = jnp.split(
+        xla_quantized_matmul(x, w13, s13, scale_floor=scale_floor), 2, axis=-1
+    )
+    return silu_and_mul_with_clamp(gate, up, limit)
+
+
+def fp8_swiglu_down(
+    h: jax.Array, w2: jax.Array, s2: jax.Array, *, scale_floor: float | None = None
+) -> jax.Array:
+    """The second half of fp8_swiglu_mlp's unfused form."""
+    return xla_quantized_matmul(h, w2, s2, scale_floor=scale_floor)

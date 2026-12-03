@@ -37,6 +37,7 @@ def csa2_gather_chunk_size(num_tokens: int, num_heads: int | None = None) -> int
         "scale",
         "compress_ratio",
         "deep_gather",
+        "packed_operands",
     ),
 )
 def csa2_pipeline(
@@ -58,6 +59,7 @@ def csa2_pipeline(
     scale: float,
     compress_ratio: int,
     deep_gather: bool = False,
+    packed_operands: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Return attention and contiguous gathered KV for subsequent layer reuse.
 
@@ -86,6 +88,7 @@ def csa2_pipeline(
         scale=scale,
         compress_ratio=compress_ratio,
         bq=bq,
+        packed_operands=packed_operands,
     )
     if q.shape[0] <= chunk_size:
         gathered_words, gathered_scales = gather_csa2_kv_sc(
