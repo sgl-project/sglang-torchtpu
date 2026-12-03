@@ -6009,24 +6009,59 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     q_size = h_q_local * HEAD_DIM
     kv_cols = 2 * h_kv_local * HEAD_DIM
     assert qkv_cols == q_size + kv_cols and n_dim == tp_deg * q_size
-    assert q_size <= 512 and c_k >= 128 and c_k % 128 == 0
+    assert (
+        (q_size <= 512 or (tp_deg == 8 and q_size <= 1024))
+        and c_k >= 128
+        and c_k % 128 == 0
+    )
 
     num_q_slices = q_size // 128
-    # Multi-block t_blk=2048 (ns=8) covers c_k=2048 (32K LC) and c_k=4096 (64K LC) within
-    # 62 MiB VMEM, cutting entry barriers and 136 MiB weight reloads in half vs 1024.
-    if (
-        c_k % 2048 == 0
-        and q_size <= 512
+    # Multi-block native-X + deferred-drain blocking:
+    # - TP=16 (q<=512, h_kv=1): c_k>=2048 & %1024==0 uses tb=1024 (ns=16, use_native_x=True);
+    #   c_k>=1024 & %512==0 (1024, 1536) uses tb=512 (ns=16, use_native_x=True).
+    # - TP=8 (q=1024, h_kv=2): c_k>=1024 & %512==0 uses tb=512 (ns=12, use_native_x=True);
+    #   c_k=512 uses tb=256 (ns=16, use_native_x=True); c_k=1536%512==0 uses tb=512.
+    if q_size > 512:
+        if c_k >= 1024 and c_k % 512 == 0 and vmem_limit_mb >= 62:
+            t_blk = 512
+            num_q_slots = min(max_q_slots, 12)
+        elif c_k == 512 and tp_deg <= 8 and vmem_limit_mb >= 62:
+            t_blk = 256
+            num_q_slots = min(max_q_slots, 16)
+        elif c_k >= 1536 and c_k % 768 == 0:
+            t_blk = 768
+            num_q_slots = min(max_q_slots, tp_deg)
+        else:
+            t_blk = next(
+                t for t in range(min(512, c_k), 0, -64) if c_k % t == 0 and t % 128 == 0
+            )
+            num_q_slots = min(max_q_slots, tp_deg)
+    elif (
+        c_k >= 2048
+        and c_k % 1024 == 0
         and h_kv_local == 1
-        and tp_deg <= 16
+        and tp_deg == 16
         and k_dim <= 8192
         and vmem_limit_mb >= 62
     ):
-        t_blk = 2048
-        num_q_slots = min(max_q_slots, 8, tp_deg)
-    elif c_k == 1536 and q_size <= 512 and h_kv_local == 1 and tp_deg <= 16:
+        t_blk = 1024
+        num_q_slots = min(max_q_slots, tp_deg)
+    elif (
+        c_k >= 1024
+        and c_k % 512 == 0
+        and h_kv_local == 1
+        and tp_deg == 16
+        and k_dim <= 8192
+        and vmem_limit_mb >= 62
+    ):
+        t_blk = 512
+        num_q_slots = min(max_q_slots, tp_deg)
+    elif c_k == 1536 and h_kv_local == 1 and tp_deg <= 16:
         t_blk = 1536
         num_q_slots = min(max_q_slots, 8, tp_deg)
+    elif c_k >= 1536 and c_k % 768 == 0 and c_k % 512 == 0:
+        t_blk = 512
+        num_q_slots = min(max_q_slots, tp_deg)
     elif c_k >= 1536 and c_k % 768 == 0:
         t_blk = 768
         num_q_slots = min(max_q_slots, tp_deg)
@@ -6036,14 +6071,15 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         )
         num_q_slots = min(max_q_slots, tp_deg)
     num_blk = c_k // t_blk
-    tm_eff = 128 if (t_blk == 512 or t_blk % 256 != 0) else next(
+    tm_eff = 128 if ((t_blk == 512 and q_size <= 512) or t_blk % 256 != 0) else next(
         t for t in (256, 128) if t_blk % t == 0
     )
-    tm_gate = next(t for t in (512, 256, 128) if t_blk % t == 0)
-    local_slot = (tp_deg - 1) % num_q_slots
+    tm_gate = next(
+        t for t in ((256, 128) if q_size > 512 else (512, 256, 128)) if t_blk % t == 0
+    )
     kv_unit_scale = k_scale == 1.0 and v_scale == 1.0
     # Double-buffer x/cos/sin via native Mosaic BlockSpec on multi-block calls when VMEM permits
-    # (e.g. c_k=3072 -> t_blk=768, num_blk=4), hiding inter-block HBM->VMEM reloads.
+    # (e.g. TP=8 tb=512 ns=12 -> 60.5 MiB <= 61 MiB; TP=16 tb=1024 ns=16 -> 56 MiB <= 61 MiB).
     est_native_x_vmem = (
         2 * t_blk * (k_dim + 128 * 8)
         + num_q_slots * t_blk * (q_size * 2 + kv_cols)
@@ -6053,7 +6089,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     use_native_x = (
         num_blk >= 2
         and t_blk <= 1024
-        and est_native_x_vmem <= int((vmem_limit_mb - 2) * (1 << 20))
+        and est_native_x_vmem <= int((vmem_limit_mb - 1) * (1 << 20))
     )
 
     # Per-core orthogonal torus peer schedules (SMEM-prefetched for 2D-grid native
@@ -6122,7 +6158,8 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         me = peers_ref[tp_deg - 1]
         peer = peers_ref[idx]
         row0 = blk * t_blk
-        qslot = lax.rem(idx, num_q_slots)
+        step_id = blk * tp_deg + idx
+        qslot = lax.rem(step_id, num_q_slots)
         barrier = pltpu.get_barrier_semaphore() if tp_deg > 1 else None
 
         @pl.when(idx == 0)
@@ -6138,10 +6175,13 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
                     sin_arg.at[pl.ds(row0, t_blk), :], sin_vmem, x_sem.at[2]
                 ).start()
             if barrier is not None:
-                for d in range(1, tp_deg):
-                    pl.semaphore_signal(
-                        barrier, device_id={tp_axis: lax.rem(me + d, tp_deg)}
-                    )
+
+                @pl.when(blk == 0)
+                def _sig_barrier():
+                    for d in range(1, tp_deg):
+                        pl.semaphore_signal(
+                            barrier, device_id={tp_axis: lax.rem(me + d, tp_deg)}
+                        )
             if not use_native_x:
                 pltpu.make_async_copy(
                     x_vmem, x_arg.at[pl.ds(0, t_blk), :], x_sem.at[0]
@@ -6153,20 +6193,39 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
                     sin_vmem, sin_arg.at[pl.ds(0, t_blk), :], x_sem.at[2]
                 ).wait()
 
-        if num_q_slots < tp_deg:
+        if num_q_slots < num_blk * tp_deg:
 
-            @pl.when(idx >= num_q_slots)
+            @pl.when(step_id >= num_q_slots)
             def _wait_reuse():
-                pltpu.make_async_copy(
-                    q_send_vmem.at[pl.ds(qslot, 1), :, :],
-                    q_send_vmem.at[pl.ds(qslot, 1), :, :],
-                    q_ssems.at[qslot],
-                ).wait()
-                pltpu.make_async_copy(
-                    kv_send_vmem.at[pl.ds(qslot, 1), :, :],
-                    kv_send_vmem.at[pl.ds(qslot, 1), :, :],
-                    kv_ssems.at[qslot],
-                ).wait()
+                prev_step = step_id - num_q_slots
+                prev_idx = lax.rem(prev_step, tp_deg)
+                prev_blk = lax.div(prev_step, tp_deg)
+
+                @pl.when(prev_idx < tp_deg - 1)
+                def _wait_remote_reuse():
+                    pltpu.make_async_copy(
+                        q_send_vmem.at[pl.ds(qslot, 1), :, :],
+                        q_send_vmem.at[pl.ds(qslot, 1), :, :],
+                        q_ssems.at[qslot],
+                    ).wait()
+                    pltpu.make_async_copy(
+                        kv_send_vmem.at[pl.ds(qslot, 1), :, :],
+                        kv_send_vmem.at[pl.ds(qslot, 1), :, :],
+                        kv_ssems.at[qslot],
+                    ).wait()
+
+                @pl.when(prev_idx == tp_deg - 1)
+                def _wait_local_reuse():
+                    pltpu.make_async_copy(
+                        q_send_vmem.at[pl.ds(qslot, 1), :, :],
+                        q_out_hbm.at[pl.ds(0, 1), pl.ds(0, t_blk), :],
+                        q_local_sem.at[prev_blk],
+                    ).wait()
+                    pltpu.make_async_copy(
+                        kv_send_vmem.at[pl.ds(qslot, 1), :, :],
+                        kv_out_hbm.at[pl.ds(0, 1), pl.ds(0, t_blk), :],
+                        kv_local_sem.at[prev_blk],
+                    ).wait()
 
         lane = lax.broadcasted_iota(jnp.int32, (tm_eff, 128), 1)
         is_lo = lane < 64
@@ -6245,7 +6304,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
 
         if barrier is not None:
 
-            @pl.when(idx == 0)
+            @pl.when((blk == 0) & (idx == 0))
             def _wait_barrier():
                 pl.semaphore_wait(barrier, tp_deg - 1)
 
@@ -6254,12 +6313,12 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             pltpu.make_async_copy(
                 q_send_vmem.at[pl.ds(qslot, 1), :, :],
                 q_out_hbm.at[pl.ds(me, 1), pl.ds(row0, t_blk), :],
-                q_local_sem.at[0],
+                q_local_sem.at[blk],
             ).start()
             pltpu.make_async_copy(
                 kv_send_vmem.at[pl.ds(qslot, 1), :, :],
                 kv_out_hbm.at[pl.ds(me, 1), pl.ds(row0, t_blk), :],
-                kv_local_sem.at[0],
+                kv_local_sem.at[blk],
             ).start()
 
         if tp_deg > 1:
@@ -6270,14 +6329,14 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
                     src_ref=q_send_vmem.at[pl.ds(qslot, 1), :, :],
                     dst_ref=q_out_hbm.at[pl.ds(me, 1), pl.ds(row0, t_blk), :],
                     send_sem=q_ssems.at[qslot],
-                    recv_sem=q_rsems.at[me],
+                    recv_sem=q_rsems.at[me, blk],
                     device_id={tp_axis: peer},
                 ).start()
                 pltpu.make_async_remote_copy(
                     src_ref=kv_send_vmem.at[pl.ds(qslot, 1), :, :],
                     dst_ref=kv_out_hbm.at[pl.ds(me, 1), pl.ds(row0, t_blk), :],
                     send_sem=kv_ssems.at[qslot],
-                    recv_sem=kv_rsems.at[me],
+                    recv_sem=kv_rsems.at[me, blk],
                     device_id={tp_axis: peer},
                 ).start()
 
@@ -6295,45 +6354,52 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             )
             g_out_ref[m0:m1, :] = g_acc.astype(jnp.bfloat16)
 
-        @pl.when(idx == tp_deg - 1)
+        @pl.when((blk == num_blk - 1) & (idx == tp_deg - 1))
         def _drain_all():
-            pltpu.make_async_copy(
-                q_send_vmem.at[pl.ds(local_slot, 1), :, :],
-                q_out_hbm.at[pl.ds(0, 1), pl.ds(0, t_blk), :],
-                q_local_sem.at[0],
-            ).wait()
-            pltpu.make_async_copy(
-                kv_send_vmem.at[pl.ds(local_slot, 1), :, :],
-                kv_out_hbm.at[pl.ds(0, 1), pl.ds(0, t_blk), :],
-                kv_local_sem.at[0],
-            ).wait()
-            for s in range(min(tp_deg, num_q_slots)):
-                if s != local_slot:
+            total_steps = num_blk * tp_deg
+            rem = min(num_q_slots, total_steps)
+            for tail_step in range(total_steps - rem, total_steps):
+                tslot = tail_step % num_q_slots
+                tidx = tail_step % tp_deg
+                tblk = tail_step // tp_deg
+                if tidx < tp_deg - 1:
                     pltpu.make_async_copy(
-                        q_send_vmem.at[pl.ds(s, 1), :, :],
-                        q_send_vmem.at[pl.ds(s, 1), :, :],
-                        q_ssems.at[s],
+                        q_send_vmem.at[pl.ds(tslot, 1), :, :],
+                        q_send_vmem.at[pl.ds(tslot, 1), :, :],
+                        q_ssems.at[tslot],
                     ).wait()
                     pltpu.make_async_copy(
-                        kv_send_vmem.at[pl.ds(s, 1), :, :],
-                        kv_send_vmem.at[pl.ds(s, 1), :, :],
-                        kv_ssems.at[s],
+                        kv_send_vmem.at[pl.ds(tslot, 1), :, :],
+                        kv_send_vmem.at[pl.ds(tslot, 1), :, :],
+                        kv_ssems.at[tslot],
+                    ).wait()
+                else:
+                    pltpu.make_async_copy(
+                        q_send_vmem.at[pl.ds(tslot, 1), :, :],
+                        q_out_hbm.at[pl.ds(0, 1), pl.ds(0, t_blk), :],
+                        q_local_sem.at[tblk],
+                    ).wait()
+                    pltpu.make_async_copy(
+                        kv_send_vmem.at[pl.ds(tslot, 1), :, :],
+                        kv_out_hbm.at[pl.ds(0, 1), pl.ds(0, t_blk), :],
+                        kv_local_sem.at[tblk],
                     ).wait()
             if tp_deg > 1:
-                for r in range(tp_deg):
+                for b in range(num_blk):
+                    for r in range(tp_deg):
 
-                    @pl.when(r != me)
-                    def _(r=r):
-                        pltpu.make_async_copy(
-                            q_out_hbm.at[pl.ds(r, 1), pl.ds(row0, t_blk), :],
-                            q_out_hbm.at[pl.ds(r, 1), pl.ds(row0, t_blk), :],
-                            q_rsems.at[r],
-                        ).wait()
-                        pltpu.make_async_copy(
-                            kv_out_hbm.at[pl.ds(r, 1), pl.ds(row0, t_blk), :],
-                            kv_out_hbm.at[pl.ds(r, 1), pl.ds(row0, t_blk), :],
-                            kv_rsems.at[r],
-                        ).wait()
+                        @pl.when(r != me)
+                        def _(r=r, b=b):
+                            pltpu.make_async_copy(
+                                q_out_hbm.at[pl.ds(r, 1), pl.ds(b * t_blk, t_blk), :],
+                                q_out_hbm.at[pl.ds(r, 1), pl.ds(b * t_blk, t_blk), :],
+                                q_rsems.at[r, b],
+                            ).wait()
+                            pltpu.make_async_copy(
+                                kv_out_hbm.at[pl.ds(r, 1), pl.ds(b * t_blk, t_blk), :],
+                                kv_out_hbm.at[pl.ds(r, 1), pl.ds(b * t_blk, t_blk), :],
+                                kv_rsems.at[r, b],
+                            ).wait()
 
     any_spec = pl.BlockSpec(memory_space=getattr(pltpu, "ANY", pltpu.HBM))
     in_specs = [
@@ -6360,10 +6426,10 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         scratches = [
             pltpu.VMEM((num_q_slots, t_blk, q_size), jnp.bfloat16),
             pltpu.VMEM((num_q_slots, t_blk, kv_cols), jnp.float8_e4m3fn),
-            pltpu.SemaphoreType.DMA((tp_deg,)),
-            pltpu.SemaphoreType.DMA((tp_deg,)),
-            pltpu.SemaphoreType.DMA((1,)),
-            pltpu.SemaphoreType.DMA((1,)),
+            pltpu.SemaphoreType.DMA((tp_deg, num_blk)),
+            pltpu.SemaphoreType.DMA((tp_deg, num_blk)),
+            pltpu.SemaphoreType.DMA((num_blk,)),
+            pltpu.SemaphoreType.DMA((num_blk,)),
             pltpu.SemaphoreType.DMA((num_q_slots,)),
             pltpu.SemaphoreType.DMA((num_q_slots,)),
         ]
@@ -6375,10 +6441,10 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             pltpu.VMEM((num_q_slots, t_blk, q_size), jnp.bfloat16),
             pltpu.VMEM((num_q_slots, t_blk, kv_cols), jnp.float8_e4m3fn),
             pltpu.SemaphoreType.DMA((3,)),
-            pltpu.SemaphoreType.DMA((tp_deg,)),
-            pltpu.SemaphoreType.DMA((tp_deg,)),
-            pltpu.SemaphoreType.DMA((1,)),
-            pltpu.SemaphoreType.DMA((1,)),
+            pltpu.SemaphoreType.DMA((tp_deg, num_blk)),
+            pltpu.SemaphoreType.DMA((tp_deg, num_blk)),
+            pltpu.SemaphoreType.DMA((num_blk,)),
+            pltpu.SemaphoreType.DMA((num_blk,)),
             pltpu.SemaphoreType.DMA((num_q_slots,)),
             pltpu.SemaphoreType.DMA((num_q_slots,)),
         ]

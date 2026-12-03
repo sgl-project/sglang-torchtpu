@@ -200,6 +200,7 @@ def _build_rpad_scope_plan(
     allow_large_b: bool | None,
     replicated: bool,
     short_full_cap: int | None = 0,
+    k2_hetero_full_swa: bool = False,
 ) -> dict:
     """Resolve one layer's Step (c) RPAd plan and Scope-2 VMEM/SMEM shapes."""
     from jax.experimental.pallas import tpu as pltpu
@@ -219,6 +220,7 @@ def _build_rpad_scope_plan(
         allow_large_b=allow_large_b,
         world_size=world_size,
         k2_fused=True,
+        k2_hetero_full_swa=k2_hetero_full_swa,
     )
     if not is_ok:
         raise ValueError(
@@ -477,6 +479,10 @@ def _k2_chip_sharded_kernel(
     split_b2_rpad: bool = False,
     defer_b2_weights: bool = False,
     b2_weight_shapes: tuple = (),
+    pre_exp_fp8_act_scale: float | None = None,
+    next_in_fp8_act_scale: float | None = None,
+    scoped_2s_l2: bool = False,
+    b2_next_in_shape: tuple = (),
 ) -> None:
     """Pallas TPU kernel body for chip-sharded 2-scope K=2 Step (c)."""
     from jax.experimental import pallas as pl
@@ -580,11 +586,13 @@ def _k2_chip_sharded_kernel(
     moe_outer_refs = [next(it) for _ in range(step_c_n_moe_outer)]
     w_pre_pair_buf = None if (split_b2_rpad or defer_b2_weights) else next(it)
     s_buf = next(it)
-    next_in_vmem = next(it)
+    next_in_vmem = None if scoped_2s_l2 else next(it)
     mate_recv = None if alias_mate_recv else next(it)
     if interpret_mode:
         send_half = next(it)
         own_half = next(it)
+    elif scoped_2s_l2:
+        send_half = own_half = None
     else:
         send_half = next_in_vmem.at[:, pl.ds(0, half)]
         own_half = next_in_vmem.at[:, pl.ds(half, half)]
@@ -594,7 +602,9 @@ def _k2_chip_sharded_kernel(
     exp_3d_buf = next(it)
     moe_sh_vmem = next(it) if sharded_moe_in else None
     moe_rep_vmem = (
-        next(it) if ((not sharded_moe_in) and use_3d_x and interpret_mode) else None
+        next(it)
+        if ((not sharded_moe_in) and use_3d_x and (interpret_mode or scoped_2s_l2))
+        else None
     )
     b2_scalar_dummy_post = next(it)
     b2_scalar_dummy_cols = next(it)
@@ -712,14 +722,17 @@ def _k2_chip_sharded_kernel(
     if sharded_moe_in:
         moe_dst_vmem = moe_sh_vmem
     elif use_3d_x:
-        moe_dst_vmem = moe_rep_vmem if interpret_mode else next_in_vmem.at[:, pl.ds(0, 4096)]
+        moe_dst_vmem = (
+            moe_rep_vmem if (interpret_mode or scoped_2s_l2) else next_in_vmem.at[:, pl.ds(0, 4096)]
+        )
     else:
         moe_dst_vmem = None
 
     qkv_vmem_slice = mate_recv.at[:, pl.ds(0, qkv_cols)]
-    # Keep ts1 mate_tok_slice off next_in_vmem (op1_x/op1_y ICI target on chips 1..3 has no pre-AG barrier).
+    # Keep ts1 mate_tok_slice disjoint from both next_in_vmem (in_AG target) and my_pair_bf16
+    # (mate_post_shard op_pd2d target) as well as moe_full_slice (mate_recv[:r_pair]).
     mate_tok_slice = (
-        my_pair_bf16.at[pl.ds(0, rows_per_rank), :]
+        mate_recv.at[pl.ds(r_pair, rows_per_rank), :]
         if sharded_moe_in
         else b2_scalar_dummy_post
     )
@@ -767,7 +780,9 @@ def _k2_chip_sharded_kernel(
             after_qkv_fn,
             during_in_ici_fn,
             during_in_ici_early: bool,
+            next_in_ref=None,
         ) -> None:
+            eff_next_in = next_in_vmem if next_in_ref is None else next_in_ref
             _run_chip_b2_vmem_core(
                 stream_chip_hbm,
                 moe_dst_vmem,
@@ -791,7 +806,7 @@ def _k2_chip_sharded_kernel(
                 w_gate_buf,
                 s_buf,
                 ffn_pair_buf,
-                next_in_vmem,
+                eff_next_in,
                 qkv_vmem_slice,
                 mate_tok_slice,
                 moe_full_slice,
@@ -833,8 +848,8 @@ def _k2_chip_sharded_kernel(
                 v_scale=v_scale,
                 has_rope=has_rope,
                 interpret_mode=interpret_mode,
-                skip_barrier_signal=True,
-                skip_barrier_wait=True,
+                skip_barrier_signal=(not scoped_2s_l2),
+                skip_barrier_wait=(not scoped_2s_l2),
                 skip_stream_load=True,
                 skip_stream_store=skip_s_store,
                 prestarted_w_post_dma=True,
@@ -845,6 +860,11 @@ def _k2_chip_sharded_kernel(
                 defer_stream_store_wait=(not skip_s_store),
                 during_in_ici_fn=during_in_ici_fn,
                 during_in_ici_early=during_in_ici_early,
+                **(
+                    {"next_in_fp8_act_scale": next_in_fp8_act_scale}
+                    if next_in_fp8_act_scale is not None
+                    else {}
+                ),
             )
 
         def _scope1(*s1_refs) -> None:
@@ -884,8 +904,17 @@ def _k2_chip_sharded_kernel(
                 return_sharded=sharded_moe_in,
                 cfg=cfg,
             )
+            if scoped_2s_l2 and (not interpret_mode):
+                b1_ni_s1 = b1_s1[-1]
+                b1_s1_core = b1_s1[:-1]
+                s1_send_half = b1_ni_s1.at[:, pl.ds(0, half)]
+                s1_own_half = b1_ni_s1.at[:, pl.ds(half, half)]
+            else:
+                b1_s1_core = b1_s1
+                s1_send_half = send_half
+                s1_own_half = own_half
             w_router_buf, b1_ephem, exp_in_s1 = _unpack_scope1_b1_refs(
-                b1_s1,
+                b1_s1_core,
                 msc["w1_buf"],
                 world_size=world_size,
                 r_pair=r_pair,
@@ -991,9 +1020,9 @@ def _k2_chip_sharded_kernel(
                 w_pre_core_s1,
                 w_router_buf,
                 s_buf,
-                send_half,
+                s1_send_half,
                 mate_recv,
-                own_half,
+                s1_own_half,
                 rs1_a,
                 rs1_b,
                 rs2_a,
@@ -1045,6 +1074,11 @@ def _k2_chip_sharded_kernel(
                 during_ag_exp_ici_fn=_during_ag_exp_ici,
                 during_ag_exp_d2d2_fn=None if r_pair == 8 else _during_ag_exp_d2d2,
                 out_expert_3d_ref=msc["x_3d_buf"] if use_3d_x else None,
+                **(
+                    {"pre_exp_fp8_act_scale": pre_exp_fp8_act_scale}
+                    if pre_exp_fp8_act_scale is not None
+                    else {}
+                ),
                 **b1_extra,
             )
 
@@ -1106,17 +1140,37 @@ def _k2_chip_sharded_kernel(
                 wait_entry_barrier=False,
                 write_output_ref=True,
                 on_experts_done_fn=_on_experts_done,
+                **(
+                    {"x_3d_fp8_scale": pre_exp_fp8_act_scale}
+                    if pre_exp_fp8_act_scale is not None
+                    else {}
+                ),
             )
             if split_b2_rpad:
-                _run_b2_call(
-                    rpad_q_outer,
-                    rpad_gate_outer,
-                    w_qkv_s1,
-                    w_gate_s1,
-                    after_qkv_fn=None,
-                    during_in_ici_fn=None,
-                    during_in_ici_early=False,
-                )
+                if scoped_2s_l2:
+                    pl.run_scoped(
+                        lambda ni_s1: _run_b2_call(
+                            rpad_q_outer,
+                            rpad_gate_outer,
+                            w_qkv_s1,
+                            w_gate_s1,
+                            after_qkv_fn=None,
+                            during_in_ici_fn=None,
+                            during_in_ici_early=False,
+                            next_in_ref=ni_s1,
+                        ),
+                        *b2_next_in_shape,
+                    )
+                else:
+                    _run_b2_call(
+                        rpad_q_outer,
+                        rpad_gate_outer,
+                        w_qkv_s1,
+                        w_gate_s1,
+                        after_qkv_fn=None,
+                        during_in_ici_fn=None,
+                        during_in_ici_early=False,
+                    )
 
         pl.run_scoped(_scope1, *step_c_scope1_shapes)
 
@@ -1214,7 +1268,9 @@ def _k2_chip_sharded_kernel(
             def _scope2_defer(*s2_shared) -> None:
                 rpad_q_vmem, rpad_gate_vmem, bkv_vmem_ref = s2_shared
 
-                def _b2_inner(w_qkv_s2, w_gate_s2):
+                def _b2_inner(*b2w_refs):
+                    w_qkv_s2, w_gate_s2 = b2w_refs[0], b2w_refs[1]
+                    ni_s2 = b2w_refs[2] if scoped_2s_l2 else None
                     pre_holder = []
 
                     def _start_bkv() -> None:
@@ -1252,6 +1308,7 @@ def _k2_chip_sharded_kernel(
                         after_qkv_fn=None if use_bkv_in_ici else _start_bkv,
                         during_in_ici_fn=_start_bkv if use_bkv_in_ici else None,
                         during_in_ici_early=(use_bkv_in_ici and world_size == 16 and r_pair >= 16),
+                        next_in_ref=ni_s2,
                     )
                     return pre_holder[0]
 
@@ -1288,6 +1345,8 @@ def _k2_chip_sharded_kernel(
                     kv_write_vmem_ref = None
                     init_sv_vmem_ref = next(s2_it) if has_init_sv_lay else None
                 else:
+                    ni_s2 = s2_refs[-1] if scoped_2s_l2 else None
+                    s2_core = s2_refs[:-1] if scoped_2s_l2 else s2_refs
                     (
                         rpad_q_vmem,
                         _,
@@ -1298,7 +1357,7 @@ def _k2_chip_sharded_kernel(
                         kv_write_vmem_ref,
                         init_sv_vmem_ref,
                     ) = _unpack_rpad_scope_refs(
-                        iter(s2_refs),
+                        iter(s2_core),
                         rpa_skip_kv_write=True,
                         rpa_kv_pack_dense2=rpa_kv_pack_dense2,
                         rpa_kv_pack_bd4=rpa_kv_pack_bd4,
@@ -1346,6 +1405,7 @@ def _k2_chip_sharded_kernel(
                         after_qkv_fn=None if use_bkv_in_ici else _start_bkv,
                         during_in_ici_fn=_start_bkv if use_bkv_in_ici else None,
                         during_in_ici_early=(use_bkv_in_ici and world_size == 16 and r_pair >= 16),
+                        next_in_ref=ni_s2,
                     )
 
                 _finish_rpad(
@@ -1498,6 +1558,8 @@ def _k2_chip_sharded_3scope_kernel(
     prestart_wo: bool,
     prestart_wo_a: bool,
     b1_core_fn,
+    pre_exp_fp8_act_scale: float | None = None,
+    next_in_fp8_act_scale: float | None = None,
 ) -> None:
     """Pallas TPU kernel body for chip-sharded 3-scope K=2 Step (c) (``B = 256``)."""
     from jax.experimental import pallas as pl
@@ -1940,6 +2002,11 @@ def _k2_chip_sharded_3scope_kernel(
                     during_ag_exp_ici_fn=_during_ag_exp_ici_b3,
                     during_ag_exp_d2d2_fn=None,
                     out_expert_3d_ref=msc_s12["x_3d_buf"],
+                    **(
+                        {"pre_exp_fp8_act_scale": pre_exp_fp8_act_scale}
+                        if pre_exp_fp8_act_scale is not None
+                        else {}
+                    ),
                     **b1_extra,
                 )
                 p_b3 = plan_holder_b3[0]
@@ -2048,6 +2115,11 @@ def _k2_chip_sharded_3scope_kernel(
                     wait_entry_barrier=False,
                     write_output_ref=True,
                     on_experts_done_fn=_on_experts_done_b3,
+                    **(
+                        {"x_3d_fp8_scale": pre_exp_fp8_act_scale}
+                        if pre_exp_fp8_act_scale is not None
+                        else {}
+                    ),
                 )
 
             pl.run_scoped(_run_b3_scope2, *step_b3_scope2_shapes)
@@ -2152,6 +2224,11 @@ def _k2_chip_sharded_3scope_kernel(
                 defer_stream_store_wait=(not skip_s_store),
                 during_in_ici_fn=during_in_ici_fn,
                 during_in_ici_early=during_in_ici_early,
+                **(
+                    {"next_in_fp8_act_scale": next_in_fp8_act_scale}
+                    if next_in_fp8_act_scale is not None
+                    else {}
+                ),
             )
 
         def _finish_rpad_and_prestarts(
@@ -2324,9 +2401,22 @@ def _k2_chip_sharded_3scope_kernel(
 
             def _run_b3_scope3(*shared_bkv_refs) -> None:
                 rpad_q_vmem, rpad_gate_vmem, bkv_vmem_ref = shared_bkv_refs
+                # Wave-46 (w62): on TP=8 3-scope (r_pair>=32), enable during_in_ici_fn=_start_bkv
+                # when rpa_short_cfg is None (zero @pl.when hazard) for all 512B pairs (-8.02/-7.93
+                # us SWA+SWA, -4.10..-4.44 us FUL+SWA, 6/6, 0-ULP) and D2 hetero Full+SWA pairs
+                # (-3.98..-4.17 us, 6/6, 0-ULP), keeping D2 SWA+SWA & short_full on after_qkv_fn.
+                is_hetero_pair = (rpa_sliding_window_a is None) != (rpa_sliding_window_b is None)
+                tp8_b3_after_qkv = (
+                    world_size == 8
+                    and r_pair >= 32
+                    and (
+                        (rpa_short_cfg is not None)
+                        or (rpa_kv_pack_dense2 and not is_hetero_pair)
+                    )
+                )
                 use_bkv_in_ici = (
                     (world_size != 16 or rpa_cfg.num_slots <= 4)
-                    and not (world_size == 8 and r_pair >= 32)
+                    and not tp8_b3_after_qkv
                 )
 
                 def _run_b2_inner(*b2_refs):
@@ -2365,7 +2455,12 @@ def _k2_chip_sharded_3scope_kernel(
                         rpad_gate_vmem,
                         after_qkv_fn=None if use_bkv_in_ici else _start_bkv,
                         during_in_ici_fn=_start_bkv if use_bkv_in_ici else None,
-                        during_in_ici_early=(use_bkv_in_ici and world_size == 16 and r_pair >= 16),
+                        # Wave-46 (w62): on TP=16 B=256 (r_pair>=32, paired with w59 L2 FP8 &
+                        # bridges-w51 d2d2_qkv), keeping during_in_ici_early=False avoids starving
+                        # B2 w_qkv/w_gate DMAs (-9.84 us 1k, -4.04 us 8k, -7.10 us SWA+SWA, 0-ULP).
+                        during_in_ici_early=(
+                            use_bkv_in_ici and world_size == 16 and r_pair >= 16 and rows < 256
+                        ),
                     )
                     return pre_holder[0]
 
@@ -2561,6 +2656,8 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     short_full_cap: int | None = None,
     b1_core_fn=None,
     defer_b2_weights: bool | None = None,
+    pre_exp_fp8_act_scale: float | None = None,
+    next_in_fp8_act_scale: float | None = None,
 ):
     """Fused K=2 chip-sharded Step (c) superkernel (2-scope ``B<=128``, 3-scope ``B=256``)."""
     from jax.experimental import pallas as pl
@@ -2573,11 +2670,13 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     rows, o_in = gated_attn.shape
 
     eff_b1_core = _run_chip_b1_vmem_core if b1_core_fn is None else b1_core_fn
+    b1_sig_params = inspect.signature(eff_b1_core).parameters
     b1_supports_wo = (
         _CHIP_B1_SUPPORTS_PRESTARTED_WO
         if b1_core_fn is None
-        else ("prestarted_wo_dma" in inspect.signature(eff_b1_core).parameters)
+        else ("prestarted_wo_dma" in b1_sig_params)
     )
+    b1_supports_fp8 = "pre_exp_fp8_act_scale" in b1_sig_params
     eff_prestart_wo = b1_supports_wo if prestart_wo is None else (bool(prestart_wo) and b1_supports_wo)
     eff_prestart_wo_a = (
         b1_supports_wo if prestart_wo_a is None else (bool(prestart_wo_a) and b1_supports_wo)
@@ -2672,6 +2771,9 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         config=config,
         interpret=interpret,
         has_rpad=True,
+        pre_exp_fp8_act_scale=pre_exp_fp8_act_scale,
+        next_in_fp8_act_scale=next_in_fp8_act_scale,
+        b1_supports_fp8=b1_supports_fp8,
     )
 
     if rpa_mode_str_a is None:
@@ -2699,6 +2801,16 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     sh_grp_a = max_num_seqs // (dist_len_a - 3) if (dist_len_a > 3 and max_num_seqs % (dist_len_a - 3) == 0) else 0
     sh_grp_b = max_num_seqs // (dist_len_b - 3) if (dist_len_b > 3 and max_num_seqs % (dist_len_b - 3) == 0) else 0
 
+    k2_hetero_full_swa = (
+        (sh_grp_a == 0)
+        and (sh_grp_b == 0)
+        and (dist_len_a <= 3)
+        and (dist_len_b <= 3)
+        and (
+            ((eff_sw_a is None) and (pps_a > 8) and (eff_sw_b is not None))
+            or ((eff_sw_b is None) and (pps_b > 8) and (eff_sw_a is not None))
+        )
+    )
     plan_a = _build_rpad_scope_plan(
         world_size=world_size,
         rows=rows,
@@ -2716,6 +2828,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         allow_large_b=allow_large_b,
         replicated=False,
         short_full_cap=short_full_cap,
+        k2_hetero_full_swa=k2_hetero_full_swa,
     )
     plan_b = _build_rpad_scope_plan(
         world_size=world_size,
@@ -2734,6 +2847,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         allow_large_b=allow_large_b,
         replicated=False,
         short_full_cap=short_full_cap,
+        k2_hetero_full_swa=k2_hetero_full_swa,
     )
 
     vmem, hbm, smem, sem = pltpu.VMEM, pltpu.HBM, pltpu.SMEM, pltpu.SemaphoreType.DMA
@@ -2757,11 +2871,22 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
                 * phys_rows
                 * (4 * 128 * jnp.dtype(kv_dtype).itemsize)
             )
-            # Wave-30 (w46): deferring state+o+init_sv into sibling _run_rpad_inner removes
-            # init_sv (4 MiB TP=8, 2 MiB TP=16) from _run_b2_inner peak VMEM, raising unsplit
-            # bkv headroom to 20 MiB on TP=16 (512B SWA s4_g4 20M: -2.18 us/pair, 0-ULP) and
-            # 12 MiB on TP=8 (D2 SWA s4_g4 10M via after_qkv_fn: -11.4..-12.0 us/pair, 0-ULP).
-            limit_b = (20 if world_size == 16 else 12) * 1024**2
+            # Wave-30 (w46) / Wave-45 (w61): deferring state+o+init_sv into sibling _run_rpad_inner
+            # gives 20 MiB unsplit bkv headroom on TP=16 and 12 MiB on TP=8 (BF16 L2); w59 L2 FP8
+            # (-2 MiB next_in_vmem) raises TP=8 unsplit headroom to 15 MiB (512B B=256 SWA g4_s3
+            # 15 MiB: -1.12..-3.09 us/pair SWA+SWA, -0.46..-1.10 us/pair FUL+SWA, 6/6, 0-ULP).
+            tp8_limit_mib = (
+                15
+                if (
+                    st["next_in_fp8_act_scale"] is not None
+                    and w_qkv_a.dtype == jnp.float8_e4m3fn
+                    and w_gate_a.dtype == jnp.float8_e4m3fn
+                    and w_qkv_b.dtype == jnp.float8_e4m3fn
+                    and w_gate_b.dtype == jnp.float8_e4m3fn
+                )
+                else 12
+            )
+            limit_b = (20 if world_size == 16 else tp8_limit_mib) * 1024**2
             return bkv_b > limit_b
 
         split_b2_rpad_a = _need_b3_split(plan_a, phys_a, kv_flat_a.dtype)
@@ -2839,8 +2964,14 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             and has_shared_lc
             and ((not kv_pack_dense2) or (sh_bkv_bytes > 6 * 1024**2))
         )
+        scoped_2s_l2 = bool(st["scoped_2s_l2"])
+        b2_ni_shape = st["scoped_2s_l2_next_in_shape"]
         b2_weight_shapes = (
-            (vmem((st["hidden"], qkv_cols), w_qkv_a.dtype), vmem((st["hidden"], gate_cols), w_gate_a.dtype))
+            (
+                vmem((st["hidden"], qkv_cols), w_qkv_a.dtype),
+                vmem((st["hidden"], gate_cols), w_gate_a.dtype),
+                *b2_ni_shape,
+            )
             if eff_defer_b2
             else ()
         )
@@ -2880,8 +3011,8 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             )
         else:
             eff_scope1_shapes = st["step_c_scope1_shapes"]
-            eff_scope2_a = plan_a["scope2_shapes"]
-            eff_scope2_b = plan_b["scope2_shapes"]
+            eff_scope2_a = (*plan_a["scope2_shapes"], *b2_ni_shape)
+            eff_scope2_b = (*plan_b["scope2_shapes"], *b2_ni_shape)
             outer_scratch = (
                 *st["step_c_outer_scratch"],
                 *outer_rpad_meta,
@@ -3031,6 +3162,8 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             step_b3_hoist_w_gate=st["step_b3_hoist_w_gate"],
             split_b2_rpad_a=split_b2_rpad_a,
             split_b2_rpad_b=split_b2_rpad_b,
+            pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
+            next_in_fp8_act_scale=st["next_in_fp8_act_scale"],
         )
     else:
         kernel_fn = functools.partial(
@@ -3045,6 +3178,10 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             split_b2_rpad=split_b2_rpad,
             defer_b2_weights=eff_defer_b2,
             b2_weight_shapes=b2_weight_shapes,
+            pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
+            next_in_fp8_act_scale=st["next_in_fp8_act_scale"],
+            scoped_2s_l2=scoped_2s_l2,
+            b2_next_in_shape=b2_ni_shape,
         )
 
     return pl.pallas_call(

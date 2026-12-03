@@ -155,6 +155,8 @@ def _invoke_v3_kernel(
     prepared_inputs=False,
     skip_decode=False,
     a3_out_layout=False,
+    a3_out_norm_eps=None,
+    a3_out_fp8_mult=None,
     skip_mixed=False,
     decode_out_norm_eps=None,
     decode_gate_in_values=False,
@@ -166,11 +168,15 @@ def _invoke_v3_kernel(
     long_prefill_tiles = False
     q_shape = getattr(queries, "shape", ()) if queries is not None else ()
     is_tp16_q = (
-        len(q_shape) == 5
-        and q_shape[0] == 1
-        and (q_shape[2] * q_shape[3]) == 8
-        and q_shape[4] == 128
-    ) or (len(q_shape) == 3 and q_shape[1] == 8 and q_shape[2] == 64)
+        (
+            len(q_shape) == 5
+            and q_shape[0] == 1
+            and (q_shape[2] * q_shape[3]) == 8
+            and q_shape[4] == 128
+        )
+        or (len(q_shape) == 3 and q_shape[1] == 8 and q_shape[2] == 64)
+        or (prepared_inputs and len(q_shape) == 2 and q_shape[1] == 512)
+    )
     bd4_env = getattr(envs, "SGLANG_TPU_KV_PACK_BD4", None)
     use_bd4 = bool(
         kv_pack_bd4
@@ -301,12 +307,16 @@ def _invoke_v3_kernel(
     )
     prefill_mode = envs.SGLANG_TPU_RPA_V3_PREFILL_KERNEL_MODE.get().strip().lower()
     is_prepared = prepared_inputs or (
-        queries is not None and getattr(queries, "ndim", 0) == 5
+        queries is not None and getattr(queries, "ndim", 0) in (2, 5)
     )
     num_q_tokens = (
         0
         if queries is None
-        else (queries.shape[1] if is_prepared else queries.shape[0])
+        else (
+            queries.shape[1]
+            if (is_prepared and getattr(queries, "ndim", 0) == 5)
+            else queries.shape[0]
+        )
     )
     w7_prefill_env = getattr(envs, "SGLANG_TPU_RPA_V3_PREFILL_W7_OPTS", None)
     w7_prefill_toks = (
@@ -363,17 +373,27 @@ def _invoke_v3_kernel(
     is_tp16_legacy_native = False
     if queries is not None:
         if is_prepared:
-            is_tp8_sq_shape = (
-                queries.ndim == 5
-                and queries.shape[0] == 1
-                and (queries.shape[2] * queries.shape[3]) == 16
-            )
-            is_tp16_sq_shape = (
-                queries.ndim == 5
-                and queries.shape[0] == 1
-                and (queries.shape[2] * queries.shape[3]) == 8
-                and queries.shape[4] == 128
-            )
+            q_ndim = getattr(queries, "ndim", len(queries.shape))
+            if q_ndim == 2:
+                k_ndim = getattr(keys, "ndim", len(keys.shape)) if keys is not None else 0
+                is_tp8_sq_shape = (
+                    k_ndim == 2 and queries.shape[1] == 1024 and keys.shape[1] == 256
+                )
+                is_tp16_sq_shape = (
+                    k_ndim == 2 and queries.shape[1] == 512 and keys.shape[1] == 128
+                )
+            else:
+                is_tp8_sq_shape = (
+                    q_ndim == 5
+                    and queries.shape[0] == 1
+                    and (queries.shape[2] * queries.shape[3]) == 16
+                )
+                is_tp16_sq_shape = (
+                    q_ndim == 5
+                    and queries.shape[0] == 1
+                    and (queries.shape[2] * queries.shape[3]) == 8
+                    and queries.shape[4] == 128
+                )
         else:
             q_ndim = len(queries.shape)
             k_ndim = len(keys.shape) if keys is not None else 0
@@ -433,7 +453,7 @@ def _invoke_v3_kernel(
         if is_mock_stub:
             q_sh = (
                 (queries.shape[0], 256, *queries.shape[2:])
-                if is_prepared
+                if (is_prepared and len(queries.shape) == 5)
                 else (256, *queries.shape[1:])
             )
             queries = types.SimpleNamespace(**{**vars(queries), "shape": q_sh})
@@ -448,11 +468,12 @@ def _invoke_v3_kernel(
         else:
             import jax.numpy as jnp
 
-            if is_prepared:
-                assert queries.ndim == 5, f"Expected 5D prepared queries, got {queries.shape}"
+            if is_prepared and queries.ndim == 5:
                 queries = jnp.pad(
                     queries, ((0, 0), (0, pad_tok), (0, 0), (0, 0), (0, 0))
                 )
+            elif is_prepared and queries.ndim == 2:
+                queries = jnp.pad(queries, ((0, pad_tok), (0, 0)))
             else:
                 assert queries.ndim == 3, f"Expected 3D unprepared queries, got {queries.shape}"
                 queries = jnp.pad(queries, ((0, pad_tok), (0, 0), (0, 0)))
@@ -934,6 +955,10 @@ def _invoke_v3_kernel(
     if a3_out_layout != 0:
         if use_stationary_q_prefill and extra.get("_skip_decode", False):
             extra["_a3_out_layout"] = True
+            if a3_out_norm_eps is not None:
+                extra["_a3_out_norm_eps"] = float(a3_out_norm_eps)
+                if a3_out_fp8_mult is not None:
+                    extra["_a3_out_fp8_mult"] = float(a3_out_fp8_mult)
         else:
             fused_out_pack = a3_out_layout
     if (
@@ -1088,6 +1113,32 @@ def _prepared_a3_layout_spec(pack: int) -> RpaKernelSpec:
         ),
         out_head_pack=abs(pack),
         prepared_inputs=True,
+    )
+
+
+def _prepared_a3_norm_fp8_spec(
+    pack: int, norm_eps: float, fp8_mult: float
+) -> RpaKernelSpec:
+    """Prepared Stationary-Q RPA_V3_SPEC emitting RMSNorm + static-FP8 [T, Hq * d]."""
+    tag = f"pad{-pack}" if pack < 0 else str(pack)
+    eps_tag = f"{norm_eps:g}".replace("-", "m").replace(".", "p")
+    mult_tag = f"{fp8_mult:g}".replace("-", "m").replace(".", "p")
+    return dataclasses.replace(
+        RPA_V3_SPEC,
+        op_name=(
+            f"{RPA_V3_SPEC.op_name}_prepared_a3_layout{tag}_norm{eps_tag}_fp8m{mult_tag}"
+        ),
+        invoke_kernel=functools.partial(
+            _invoke_v3_kernel,
+            prepared_inputs=True,
+            skip_decode=True,
+            a3_out_layout=pack,
+            a3_out_norm_eps=float(norm_eps),
+            a3_out_fp8_mult=float(fp8_mult),
+        ),
+        out_head_pack=abs(pack),
+        prepared_inputs=True,
+        prepared_out_dtype=torch.float8_e4m3fn,
     )
 
 
@@ -1360,6 +1411,25 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
             and self._dcp == 1
             else None
         )
+        self._use_rpa_a3_layout_v2 = bool(
+            use_rpa_a3_layout and prefill_mode in _STATIONARY_Q_V2_MODES
+        )
+        self._allow_compact_2d_tp16 = bool(is_tp16_sq_pool)
+        self._prepared_a3_norm_fp8_ops = {}
+        if self._prepared_op is not None and self._use_rpa_a3_layout_v2:
+            norm_eps = float(
+                getattr(
+                    model_runner.model_config.hf_text_config, "rms_norm_eps", 1e-5
+                )
+            )
+            for eps_val in dict.fromkeys((norm_eps, 1e-5)):
+                self._prepared_a3_norm_fp8_ops[(eps_val, 32.0)] = (
+                    _build_pallas_kernel_op(
+                        _wrap_bd4(
+                            _prepared_a3_norm_fp8_spec(prep_pack, eps_val, 32.0)
+                        )
+                    )
+                )
         # Prewarm custom_op outside torch.compile so Dynamo never traces custom_jax_kernel (#1454).
         try:
             self._write_kv_only_op = (
@@ -1482,9 +1552,66 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
             kv_layer_idx,
         )
 
-    def forward_prepared(self, q, kv, layer, forward_batch, chunk_meta=None):
-        """Causal extend on q ``[1, T, Hq / 2, 2, 2 * d]`` and merged fp8 kv ``[T, 1, 4, 2 * d]``
-        (A1's RPA layout, scale-1 fp8); returns ``[T, Hq * d]`` like ``_forward``."""
+    def can_forward_prepared_compact_2d(
+        self,
+        num_tokens: int,
+        layer,
+        forward_batch=None,
+        chunk_meta=None,
+        *,
+        a3_out_norm_eps: float | None = None,
+        a3_out_fp8_mult: float | None = None,
+    ) -> bool:
+        """True when prepared extend supports compact 2D q/kv and optional norm/FP8."""
+        del forward_batch
+        md = chunk_meta if chunk_meta is not None else self.forward_metadata
+        if (
+            self._prepared_op is None
+            or not getattr(self, "_use_rpa_a3_layout_v2", False)
+            or self.kv_cache_quant_dtype != torch.float8_e4m3fn
+            or md is None
+            or (chunk_meta is None and md.cp_write_segments is not None)
+            or (chunk_meta is None and md.decode_query_size != 1)
+            or num_tokens <= 0
+            or num_tokens % 32 != 0
+            or getattr(layer, "k_scale_float", None) not in (None, 1.0)
+            or getattr(layer, "v_scale_float", None) not in (None, 1.0)
+            or getattr(layer, "logit_cap", 0)
+            or getattr(layer, "is_cross_attention", False)
+        ):
+            return False
+        head_sig = (
+            getattr(layer, "tp_q_head_num", 0),
+            getattr(layer, "tp_k_head_num", 0),
+            getattr(layer, "qk_head_dim", 0),
+            getattr(layer, "v_head_dim", 0),
+        )
+        if head_sig == (8, 1, 64, 64):
+            if not getattr(self, "_allow_compact_2d_tp16", False):
+                return False
+        elif head_sig != (16, 2, 64, 64):
+            return False
+        if a3_out_norm_eps is not None or a3_out_fp8_mult is not None:
+            if a3_out_norm_eps is None or a3_out_fp8_mult is None:
+                return False
+            if (float(a3_out_norm_eps), float(a3_out_fp8_mult)) not in getattr(
+                self, "_prepared_a3_norm_fp8_ops", {}
+            ):
+                return False
+        return True
+
+    def forward_prepared(
+        self,
+        q,
+        kv,
+        layer,
+        forward_batch,
+        chunk_meta=None,
+        *,
+        a3_out_norm_eps: float | None = None,
+        a3_out_fp8_mult: float | None = None,
+    ):
+        """Causal extend on prepared 5D/2D q and merged fp8 kv; returns ``[T, Hq * d]``."""
         md = chunk_meta if chunk_meta is not None else self.forward_metadata
         if (
             self._prepared_op is None
@@ -1494,7 +1621,28 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
             or layer.v_scale_float not in (None, 1.0)
         ):
             raise NotImplementedError("prepared RPA inputs need a packed fp8 pool")
-        num_tokens = q.shape[1]
+        num_tokens = q.shape[0] if q.ndim == 2 else q.shape[1]
+        if a3_out_norm_eps is not None or a3_out_fp8_mult is not None:
+            if (
+                a3_out_norm_eps is None
+                or a3_out_fp8_mult is None
+                or not getattr(self, "_use_rpa_a3_layout_v2", False)
+                or num_tokens <= 0
+                or num_tokens % 32 != 0
+            ):
+                raise NotImplementedError(
+                    "fused a3_out_norm_eps/fp8_mult requires stationary_q_v2 "
+                    "a3_out_layout with num_tokens % 32 == 0"
+                )
+            op = getattr(self, "_prepared_a3_norm_fp8_ops", {}).get(
+                (float(a3_out_norm_eps), float(a3_out_fp8_mult))
+            )
+            if op is None:
+                raise NotImplementedError(
+                    f"no prewarmed a3_norm_fp8 op for {(a3_out_norm_eps, a3_out_fp8_mult)}"
+                )
+        else:
+            op = self._prepared_op
         kv_cache, kv_layer_idx = _fused_kv_operands(
             self.token_to_kv_pool, layer.layer_id
         )
@@ -1523,7 +1671,7 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
             page_indices = self._layer_page_indices(layer.layer_id, is_swa_layer=is_swa)
             kv_lens = self._kv_lens(forward_batch)
             decode_query_size = md.decode_query_size
-        out = self._prepared_op(
+        out = op(
             q,
             kv,
             kv,  # unused (values)

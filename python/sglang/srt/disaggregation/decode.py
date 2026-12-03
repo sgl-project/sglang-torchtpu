@@ -4490,13 +4490,15 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return
         pending = []
         ready = []
-        for i, decode_req in enumerate(self.queue.items()):
-            metadata = decode_req.pending_metadata
-            if metadata is None:
-                continue
-            poll = polls[i] if polls is not None else decode_req.kv_receiver.poll()
-            pending.append(decode_req)
-            ready.append(int(poll != KVPoll.Failed and metadata[0].query()))
+        poll_mgr = getattr(self, "kv_manager", None) if polls is None else None
+        with batched_raiden_poll(poll_mgr):
+            for i, decode_req in enumerate(self.queue.items()):
+                metadata = decode_req.pending_metadata
+                if metadata is None:
+                    continue
+                poll = polls[i] if polls is not None else decode_req.kv_receiver.poll()
+                pending.append(decode_req)
+                ready.append(int(poll != KVPoll.Failed and metadata[0].query()))
         # Publish on every rank together so an abort cannot leave only some
         # ranks waiting for acknowledgements from a published destination.
         ready = all_reduce_flags(

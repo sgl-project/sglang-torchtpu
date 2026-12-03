@@ -309,6 +309,7 @@ class RpaKernelSpec:
     # unless ``keep_values_when_prepared`` forwards an auxiliary tensor (e.g. gate).
     prepared_inputs: bool = False
     keep_values_when_prepared: bool = False
+    prepared_out_dtype: torch.dtype | None = None
     supports_shared_decode: bool = False
 
 
@@ -550,12 +551,21 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
         if spec.keep_values_when_prepared and values is not None and values.ndim == 2:
             return torch.empty_like(values)
         if spec.prepared_inputs:
+            if queries.ndim == 2:
+                return queries.new_empty(
+                    queries.shape,
+                    dtype=spec.prepared_out_dtype or queries.dtype,
+                )
             kv_heads, num_tokens, rows, packing, head_dim = queries.shape
             queries = queries.new_empty(num_tokens, kv_heads * rows * packing, head_dim)
         if spec.out_head_pack == 1:
             return torch.empty_like(queries)
         num_tokens, num_heads, head_dim = queries.shape
-        return queries.new_empty(num_tokens, num_heads * head_dim // spec.out_head_pack)
+        return queries.new_empty(
+            num_tokens,
+            num_heads * head_dim // spec.out_head_pack,
+            dtype=spec.prepared_out_dtype or queries.dtype,
+        )
 
     custom_op.register_fake(_fake_impl)
 

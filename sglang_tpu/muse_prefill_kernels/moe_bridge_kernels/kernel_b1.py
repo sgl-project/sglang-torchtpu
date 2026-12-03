@@ -369,7 +369,7 @@ def pallas_postattn_res_prenorm_router_topk_fp8(
     wrouter: jax.Array,
     e_score_bias: jax.Array,
     *,
-    bm: int = 128,
+    bm: int | None = None,
     router_mode: str = "bf16_hilo",
     post_norm_eps: float = 1e-8,
     rms_eps: float = 1e-5,
@@ -395,7 +395,9 @@ def pallas_postattn_res_prenorm_router_topk_fp8(
     prep_mode = "bf16_hilo_pre" if hilo_pre else router_mode
     router_mode = "bf16_hilo" if hilo_pre else router_mode
     skip_zero_wlo = hilo_pre and (use_b1_fast or wrouter.shape[0] == h_dim)
-    assert t_local % bm == 0 and bm == LANE
+    if bm is None:
+        bm = 256 if (t_local >= 2048 and t_local % 256 == 0) else LANE
+    assert t_local % bm == 0 and bm in (LANE, 256)
     assert h_dim == 8192 and num_experts % 8 == 0
 
     vecs_8x8192, bias_t_256x128, w_hi, w_lo = prepare_b1_static_inputs(
@@ -516,7 +518,12 @@ def pallas_postattn_res_prenorm_router_topk_fp8(
 
         sc = jax.nn.sigmoid(logits * jnp.float32(router_multiplier))
         sc_t = jnp.swapaxes(sc, 0, 1)
-        cur = sc_t + bias_t_ref[:, :]
+        bias_bm = (
+            bias_t_ref[:, :]
+            if bm == LANE
+            else jnp.broadcast_to(bias_t_ref[:, 0:1], (num_experts, bm))
+        )
+        cur = sc_t + bias_bm
         iota = jax.lax.broadcasted_iota(jnp.int32, (num_experts, bm), 0)
 
         ids_list = []
@@ -587,7 +594,7 @@ def pallas_postattn_res_prenorm_router_topk_fp8(
             ),
             compiler_params=pltpu.CompilerParams(
                 disable_bounds_checks=True,
-                vmem_limit_bytes=60 * 1024 * 1024,
+                vmem_limit_bytes=(62 if bm == 256 else 60) * 1024 * 1024,
             ),
             name=f"pallas_b1_fp8_postattn_router_{kernel_name}_bm{bm}{fast_sfx}",
         )(

@@ -29,11 +29,11 @@ class TestMuseW24PreShort(unittest.TestCase):
 
         expected_tp16 = [
             (512, "pallas_a1_ulysses_qkvg_async_a2a_c512_q512_kv128_tb512_ns16"),
-            (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q512_kv128_tb1024_ns16"),
-            (1536, "pallas_a1_ulysses_qkvg_async_a2a_c1536_q512_kv128_tb1536_ns8"),
-            (2048, "pallas_a1_ulysses_qkvg_async_a2a_c2048_q512_kv128_tb2048_ns8"),
-            (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q512_kv128_tb768_ns16"),
-            (4096, "pallas_a1_ulysses_qkvg_async_a2a_c4096_q512_kv128_tb2048_ns8"),
+            (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q512_kv128_tb512_ns16"),
+            (1536, "pallas_a1_ulysses_qkvg_async_a2a_c1536_q512_kv128_tb512_ns16"),
+            (2048, "pallas_a1_ulysses_qkvg_async_a2a_c2048_q512_kv128_tb1024_ns16"),
+            (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q512_kv128_tb1024_ns16"),
+            (4096, "pallas_a1_ulysses_qkvg_async_a2a_c4096_q512_kv128_tb1024_ns16"),
         ]
         for c_k, exp_name in expected_tp16:
             with self.subTest(tp=16, c_k=c_k):
@@ -507,6 +507,387 @@ class TestMuseW24PreShort(unittest.TestCase):
                 self.assertEqual(float(jnp.max(jnp.abs(o_2c.astype(jnp.float32) - o_ref.astype(jnp.float32)))), 0.0)
         finally:
             pl.pallas_call = orig_pc
+
+    def test_w61_tp8_ulysses_q1024_aot_and_cpu_interpret_parity(self):
+        """TPU7x 2x2x1 AOT and 8-device race-detected CPU interpret 0-ULP parity for TP=8 q_size=1024."""
+        topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+        mesh8 = Mesh(np.array(topo8.devices).reshape(8), ("model",))
+        k_dim, q_size, kv_cols, n_dim = 8192, 1024, 256, 8192
+        qkv_cols = q_size + kv_cols
+
+        expected_tp8_q1024 = [
+            (512, "pallas_a1_ulysses_qkvg_async_a2a_c512_q1024_kv256_tb256_ns16"),
+            (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb512_ns12"),
+            (1536, "pallas_a1_ulysses_qkvg_async_a2a_c1536_q1024_kv256_tb512_ns12"),
+            (2048, "pallas_a1_ulysses_qkvg_async_a2a_c2048_q1024_kv256_tb512_ns12"),
+            (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q1024_kv256_tb512_ns12"),
+            (4096, "pallas_a1_ulysses_qkvg_async_a2a_c4096_q1024_kv256_tb512_ns12"),
+        ]
+        for c_k, exp_name in expected_tp8_q1024:
+            with self.subTest(tp8_q1024_aot_ck=c_k):
+                with (
+                    mock.patch(
+                        "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                        return_value="TPU v7",
+                    ),
+                    tpu_info_for_cpu_export(),
+                ):
+                    def _fn8(x, wq, wqs, wg, wgs, cs, sn):
+                        q3, kv3, g = kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
+                            x[0],
+                            wq[0],
+                            wqs[0],
+                            wg[0],
+                            wgs[0],
+                            cs[0],
+                            sn[0],
+                            h_q_local=16,
+                            h_kv_local=2,
+                            tp_axis="model",
+                        )
+                        return q3[None], kv3[None], g[None]
+
+                    lowered8 = jax.jit(
+                        jax.shard_map(
+                            _fn8,
+                            mesh=mesh8,
+                            in_specs=(P("model"),) * 7,
+                            out_specs=(P("model"),) * 3,
+                            check_vma=False,
+                        )
+                    ).trace(
+                        jax.ShapeDtypeStruct((8, c_k, k_dim), jnp.float8_e4m3fn),
+                        jax.ShapeDtypeStruct((8, 8, k_dim, qkv_cols), jnp.float8_e4m3fn),
+                        jax.ShapeDtypeStruct((8, 8, 1, qkv_cols), jnp.float32),
+                        jax.ShapeDtypeStruct((8, k_dim, n_dim), jnp.float8_e4m3fn),
+                        jax.ShapeDtypeStruct((8, 1, n_dim), jnp.float32),
+                        jax.ShapeDtypeStruct((8, c_k, 128), jnp.float32),
+                        jax.ShapeDtypeStruct((8, c_k, 128), jnp.float32),
+                    ).lower(lowering_platforms=("tpu",))
+                    self.assertIn(exp_name, lowered8.as_text("stablehlo"))
+                    self.assertIsNotNone(lowered8.compile())
+
+        # Reject q_size=1024 on tp_deg != 8.
+        with self.assertRaises(AssertionError):
+            kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
+                jax.ShapeDtypeStruct((512, 128), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((16, 128, qkv_cols), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((16, 1, qkv_cols), jnp.float32),
+                jax.ShapeDtypeStruct((128, 16 * q_size), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((1, 16 * q_size), jnp.float32),
+                jax.ShapeDtypeStruct((512, 128), jnp.float32),
+                jax.ShapeDtypeStruct((512, 128), jnp.float32),
+                h_q_local=16,
+                h_kv_local=2,
+            )
+
+        # 8-device race-detected CPU interpret 0-ULP parity across multi-block + slot recycling.
+        devs = jax.devices("cpu")
+        self.assertGreaterEqual(len(devs), 8, "Need >=8 host CPU devices for TP=8 interpret test")
+        interp = pltpu.InterpretParams(
+            dma_execution_mode="eager",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        orig_pallas_call = pl.pallas_call
+
+        def _interp_pc(*args, **kwargs):
+            kwargs.setdefault("interpret", interp)
+            return orig_pallas_call(*args, **kwargs)
+
+        mesh_cpu = Mesh(np.array(devs[:8]), ("model",))
+        for c_k, max_q_slots in ((256, 8), (1024, 12), (1536, 4)):
+            with self.subTest(tp8_q1024_cpu_ck=c_k, slots=max_q_slots):
+                k1, k2, k3, k4 = jax.random.split(
+                    jax.random.PRNGKey(6100 + c_k + max_q_slots), 4
+                )
+                x = (jax.random.normal(k1, (8 * c_k, 128), jnp.float32) * 0.4).astype(jnp.float8_e4m3fn)
+                wq = (jax.random.normal(k2, (8, 128, qkv_cols), jnp.float32) * 0.1).astype(jnp.float8_e4m3fn)
+                wqs = jnp.ones((8, 1, qkv_cols), jnp.float32) * 0.05
+                wg = (jax.random.normal(k3, (128, 8 * q_size), jnp.float32) * 0.1).astype(jnp.float8_e4m3fn)
+                wgs = jnp.ones((1, 8 * q_size), jnp.float32) * 0.05
+                ang = jax.random.uniform(k4, (8 * c_k, 128), jnp.float32) * 3.14
+                cs, sn = jnp.cos(ang), jnp.sin(ang)
+
+                in_sp = (
+                    P("model", None),
+                    P(None, None, None),
+                    P(None, None, None),
+                    P(None, None),
+                    P(None, None),
+                    P("model", None),
+                    P("model", None),
+                )
+                out_sp = (P("model", None, None), P("model", None, None), P("model", None))
+
+                def _ref(x_, wq_, wqs_, wg_, wgs_, cs_, sn_):
+                    q_loc, kv_loc = kernel_a1.pallas_a1_ulysses_qkv_local(
+                        x_, wq_, wqs_, cs_, sn_, h_q_local=16, h_kv_local=2
+                    )
+                    q_a2a = lax.all_to_all(q_loc, "model", split_axis=0, concat_axis=0, tiled=False)
+                    kv_a2a = lax.all_to_all(kv_loc, "model", split_axis=0, concat_axis=0, tiled=False)
+                    g_loc = kernel_a1.pallas_ulysses_local_gate(x_, wg_, wgs_)
+                    return q_a2a, kv_a2a, g_loc
+
+                def _cand(x_, wq_, wqs_, wg_, wgs_, cs_, sn_):
+                    return kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
+                        x_,
+                        wq_,
+                        wqs_,
+                        wg_,
+                        wgs_,
+                        cs_,
+                        sn_,
+                        h_q_local=16,
+                        h_kv_local=2,
+                        tp_axis="model",
+                        max_q_slots=max_q_slots,
+                    )
+
+                try:
+                    pl.pallas_call = _interp_pc
+                    q0, kv0, g0 = jax.shard_map(
+                        _ref, mesh=mesh_cpu, in_specs=in_sp, out_specs=out_sp, check_vma=False
+                    )(x, wq, wqs, wg, wgs, cs, sn)
+                    q1, kv1, g1 = jax.shard_map(
+                        _cand, mesh=mesh_cpu, in_specs=in_sp, out_specs=out_sp, check_vma=False
+                    )(x, wq, wqs, wg, wgs, cs, sn)
+                finally:
+                    pl.pallas_call = orig_pallas_call
+
+                self.assertEqual(float(jnp.max(jnp.abs(q0.astype(jnp.float32) - q1.astype(jnp.float32)))), 0.0)
+                self.assertEqual(float(jnp.max(jnp.abs(g0.astype(jnp.float32) - g1.astype(jnp.float32)))), 0.0)
+                self.assertEqual(int(jnp.sum(kv0.view(jnp.uint8) != kv1.view(jnp.uint8))), 0)
+
+    def test_w10_1p_prefill_free_bf16_and_fp8_fallback(self):
+        """1P idle BF16 dense-weight release frees all 5 weights and preserves FP8 fallback."""
+        import torch
+        import types
+        from sglang_tpu.models.muse_spark import (
+            MuseSparkAttention,
+            MuseSparkForConditionalGeneration,
+            MuseSparkMoE,
+        )
+        from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a3
+        from sglang_tpu.muse_prefill_kernels.integration import _fp8_k_major
+
+        torch.manual_seed(9684)
+        tp_size, tp_rank = 2, 1
+        h_dim, q_loc, kv_loc, pre_tot = 128, 64, 64, 96
+        pre_loc, post_loc = pre_tot // tp_size, h_dim // tp_size
+
+        def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
+            af, bf = a.float().reshape(-1), b.float().reshape(-1)
+            return float((af * bf).sum() / (af.norm() * bf.norm() + 1e-12))
+
+        for a1_var in ("v10_sp", "v6"):
+            with self.subTest(a1_variant=a1_var):
+                # Build synthetic BF16 sharded weights + matching FP8 _LayerWeights
+                wqkv_all = torch.randn(tp_size, q_loc + 2 * kv_loc, h_dim, dtype=torch.bfloat16) * 0.2
+                wgate_all = torch.randn(tp_size, q_loc, h_dim, dtype=torch.bfloat16) * 0.2
+                wo_all = torch.randn(h_dim, tp_size * q_loc, dtype=torch.bfloat16) * 0.2
+                wpre_all = torch.randn(tp_size, pre_loc, h_dim, dtype=torch.bfloat16) * 0.2
+                wpost_all = torch.randn(tp_size, post_loc, pre_tot, dtype=torch.bfloat16) * 0.2
+
+                qkv_w = wqkv_all[tp_rank]
+                gate_w = wgate_all[tp_rank]
+                o_w = wo_all[:, tp_rank * q_loc : (tp_rank + 1) * q_loc]
+                pre_w = wpre_all[tp_rank]
+                post_w = wpost_all[tp_rank]
+
+                if a1_var == "v10_sp":
+                    wq_list, sq_list = zip(*[_fp8_k_major(wqkv_all[r]) for r in range(tp_size)])
+                    wg_list, sg_list = zip(*[_fp8_k_major(wgate_all[r]) for r in range(tp_size)])
+                    wqkvg = torch.stack(wq_list, dim=0)
+                    wqkvg_scale = torch.stack(sq_list, dim=0)
+                    w_gate = torch.cat(wg_list, dim=1)
+                    w_gate_scale = torch.cat(sg_list, dim=0)
+                    wo, wo_scale = _fp8_k_major(wo_all)
+                else:
+                    q_l, k_l, v_l = qkv_w.split([q_loc, kv_loc, kv_loc], dim=0)
+                    wqkvg, wqkvg_scale = _fp8_k_major(torch.cat([q_l, gate_w, k_l, v_l], dim=0))
+                    w_gate = w_gate_scale = None
+                    order = [kernel_a3.a3_v16_step_peer(tp_rank, d, tp_size) for d in range(tp_size)]
+                    w_kn = wo_all.t().view(tp_size, q_loc, h_dim).index_select(0, torch.tensor(order))
+                    wo, wo_scale = _fp8_k_major(w_kn.reshape(-1, h_dim).t())
+                    wo = wo.view(tp_size, q_loc, h_dim)
+
+                wpool, wpool_scale = _fp8_k_major(wpre_all.reshape(-1, h_dim))
+                wunpool, wunpool_scale = _fp8_k_major(wpost_all.reshape(-1, pre_tot))
+
+                def _lin(w_t: torch.Tensor, **extra):
+                    m = torch.nn.Module()
+                    m.weight = torch.nn.Parameter(w_t.clone(), requires_grad=False)
+                    m.bias = None
+                    for k, v in extra.items():
+                        setattr(m, k, v)
+                    return m
+
+                attn = MuseSparkAttention.__new__(MuseSparkAttention)
+                torch.nn.Module.__init__(attn)
+                attn.head_dim = 64
+                attn.num_heads = 1
+                attn.num_kv_heads = 1
+                attn.q_size = q_loc
+                attn.kv_size = kv_loc
+                attn.norm_eps = 1e-5
+                attn.query_scale = 1.0
+                attn.decode_qkv_epilogue = False
+                attn.decode_attn_gate_fuse = False
+                attn.rotary_emb = None
+                attn.qkv_proj = _lin(qkv_w)
+                attn.gate_proj = _lin(gate_w)
+                attn.o_proj = _lin(o_w, reduce_results=False)
+                attn.register_buffer("_qkvg_weight", None, persistent=False)
+                attn.register_buffer("_qkvg_w8k", None, persistent=False)
+                attn.register_buffer("_qkvg_scale", None, persistent=False)
+                attn.register_buffer("_o_proj_wk", None, persistent=False)
+                attn.register_buffer("_o_proj_w8k", None, persistent=False)
+                attn.register_buffer("_o_proj_scale", None, persistent=False)
+                attn.attn = lambda q, k, v, fb: q
+                attn.forward = types.MethodType(MuseSparkAttention.forward, attn)
+
+                mlp = MuseSparkMoE.__new__(MuseSparkMoE)
+                torch.nn.Module.__init__(mlp)
+                mlp.tp_size = tp_size
+                mlp.oneshot_gather = False
+                mlp._manual_post_gather = False
+                mlp.pre_expert_proj = _lin(pre_w, gather_output=False)
+                mlp.post_expert_proj = _lin(post_w, gather_output=False)
+
+                pk_w = types.SimpleNamespace(
+                    wqkvg=wqkvg, wqkvg_scale=wqkvg_scale, w_gate=w_gate, w_gate_scale=w_gate_scale,
+                    wo=wo, wo_scale=wo_scale, wpool=wpool, wpool_scale=wpool_scale,
+                    wunpool=wunpool, wunpool_scale=wunpool_scale,
+                )
+                layer = types.SimpleNamespace(self_attn=attn, mlp=mlp)
+                pk = types.SimpleNamespace(
+                    start=0, end=1, a1_variant=a1_var, a3_variant="v16",
+                    tp_size=tp_size, tp_rank=tp_rank, tp16_owner_a1=False,
+                    ep_tp2_mode=False, weights=[pk_w],
+                )
+                model_obj = types.SimpleNamespace(
+                    model=types.SimpleNamespace(prefill_kernels=pk, layers=[layer])
+                )
+
+                x = torch.randn(4, h_dim, dtype=torch.bfloat16)
+                ref_qkv = x @ qkv_w.t()
+                ref_gate = x @ gate_w.t()
+                g_in = torch.randn(4, q_loc, dtype=torch.bfloat16)
+                ref_o = g_in @ o_w.t()
+                ref_pre = x @ pre_w.t()
+                po_in = torch.randn(4, pre_tot, dtype=torch.bfloat16)
+                ref_post = po_in @ post_w.t()
+
+                expected_freed = sum(t.numel() * t.element_size() for t in (qkv_w, gate_w, o_w, pre_w, post_w))
+                with mock.patch("sglang_tpu.muse_prefill_kernels.attn_kernels.kernel_a3.a3_v16_step_peer", side_effect=kernel_a3.a3_v16_step_peer):
+                    freed = MuseSparkForConditionalGeneration._release_prefill_bf16_dense_weights(model_obj)
+                self.assertEqual(freed, expected_freed)
+                for p in (attn.qkv_proj.weight, attn.gate_proj.weight, attn.o_proj.weight, mlp.pre_expert_proj.weight, mlp.post_expert_proj.weight):
+                    self.assertEqual(p.shape[0], 0)
+
+                # Verify fallback FP8 paths produce high-cosine outputs via MuseSparkAttention methods.
+                fb = types.SimpleNamespace(forward_mode=types.SimpleNamespace(is_decode=lambda: False, is_target_verify=lambda: False))
+                with mock.patch("sglang_tpu.models.muse_spark._layer_tp_size", return_value=1):
+                    out_attn, out_gate = attn(None, x, fb, return_attn_and_gate=True)
+                    out_o = attn._forward_o_proj(g_in, fb, skip_o_proj_all_reduce=True)
+                self.assertGreater(_cos(out_attn, attn._per_head_normalize(ref_qkv[:, :q_loc])), 0.998)
+                self.assertGreater(_cos(out_gate, ref_gate), 0.998)
+                self.assertGreater(_cos(out_o, ref_o), 0.998)
+
+                # Verify MoE pre/post FP8 fallback slice parity against BF16.
+                pk_w_ctx = mlp.__dict__["_pk_pre_ctx"]
+                c0 = pk_w_ctx[2] * pre_loc
+                out_pre = (torch.matmul(x, pk_w_ctx[0].wpool[:, c0 : c0 + pre_loc].to(x.dtype)).float() * pk_w_ctx[0].wpool_scale[c0 : c0 + pre_loc]).to(x.dtype)
+                pk_po_ctx = mlp.__dict__["_pk_post_ctx"]
+                p0 = pk_po_ctx[2] * post_loc
+                out_post = (torch.matmul(po_in, pk_po_ctx[0].wunpool[:, p0 : p0 + post_loc].to(po_in.dtype)).float() * pk_po_ctx[0].wunpool_scale[p0 : p0 + post_loc]).to(po_in.dtype)
+                self.assertGreater(_cos(out_pre, ref_pre), 0.998)
+                self.assertGreater(_cos(out_post, ref_post), 0.998)
+
+    def test_w10_kernel_b1_fp8_bm256_aot_and_cpu_interpret_parity(self):
+        """Kernel B1 fp8 bm=256 auto-selection compiles on TPU7x and matches bm=128 at 0-ULP."""
+        from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import kernel_b1
+
+        topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+        mesh8 = Mesh(np.array(topo8.devices).reshape(8), ("model",))
+        with (
+            mock.patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            def _b1_aot(a, s, aa, ba, pw, wr, bs):
+                return tuple(
+                    o[None]
+                    for o in kernel_b1.pallas_postattn_res_prenorm_router_topk_fp8(
+                        a[0], s[0], aa[0], ba[0], pw[0], wr[0], bs[0]
+                    )
+                )
+
+            lowered = jax.jit(
+                jax.shard_map(
+                    _b1_aot,
+                    mesh=mesh8,
+                    in_specs=(P("model"),) * 7,
+                    out_specs=(P("model"),) * 5,
+                    check_vma=False,
+                )
+            ).trace(
+                jax.ShapeDtypeStruct((8, 2048, 8192), jnp.bfloat16),
+                jax.ShapeDtypeStruct((8, 2048, 8192), jnp.float32),
+                jax.ShapeDtypeStruct((8, 8192), jnp.float32),
+                jax.ShapeDtypeStruct((8, 8192), jnp.float32),
+                jax.ShapeDtypeStruct((8, 8192), jnp.float32),
+                jax.ShapeDtypeStruct((8, 8192, 256), jnp.float32),
+                jax.ShapeDtypeStruct((8, 256), jnp.float32),
+            ).lower(lowering_platforms=("tpu",))
+            self.assertIn("pallas_b1_fp8_postattn_router_bf16_hilo_bm256", lowered.as_text("stablehlo"))
+            self.assertIsNotNone(lowered.compile())
+
+        # CPU race-detect interpret 0-ULP parity between explicit bm=128 and bm=256 (t_local=2048).
+        interp = pltpu.InterpretParams(
+            dma_execution_mode="eager",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        orig_pc = pl.pallas_call
+        k1, k2, k3 = jax.random.split(jax.random.PRNGKey(1010), 3)
+        a_in = (jax.random.normal(k1, (2048, 8192), jnp.float32) * 0.4).astype(jnp.bfloat16)
+        s_in = jax.random.normal(k2, (2048, 8192), jnp.float32) * 0.4
+        aa_in = jax.random.uniform(k1, (8192,), jnp.float32, 0.8, 1.2)
+        ba_in = jax.random.uniform(k2, (8192,), jnp.float32, 0.8, 1.2)
+        pw_in = jax.random.normal(k3, (8192,), jnp.float32) * 0.1
+        wr_in = jax.random.normal(k1, (8192, 256), jnp.float32) * 0.05
+        bs_in = jax.random.normal(k2, (256,), jnp.float32) * 0.05
+        try:
+            pl.pallas_call = lambda *a, **kw: orig_pc(*a, **{**kw, "interpret": interp})
+            ref = kernel_b1.pallas_postattn_res_prenorm_router_topk_fp8(
+                a_in, s_in, aa_in, ba_in, pw_in, wr_in, bs_in, bm=128
+            )
+            cand = kernel_b1.pallas_postattn_res_prenorm_router_topk_fp8(
+                a_in, s_in, aa_in, ba_in, pw_in, wr_in, bs_in
+            )
+        finally:
+            pl.pallas_call = orig_pc
+        self.assertEqual(int(jnp.sum(ref[0].view(jnp.uint8) != cand[0].view(jnp.uint8))), 0)
+        self.assertEqual(int(jnp.sum(ref[3] != cand[3])), 0)
+
+    def test_w11_release_prefill_bf16_dense_weights_skips_mocked_prefill_kernels(self):
+        """Guard _release_prefill_bf16_dense_weights when prefill_kernels is mocked (e.g. 'ok')."""
+        from sglang_tpu.models.muse_spark import MuseSparkForConditionalGeneration
+
+        dummy_self = type("_DummyMuse", (), {"model": type("_M", (), {"prefill_kernels": "ok"})()})()
+        self.assertEqual(
+            MuseSparkForConditionalGeneration._release_prefill_bf16_dense_weights(dummy_self),
+            0,
+        )
+        dummy_self.model.prefill_kernels = None
+        self.assertEqual(
+            MuseSparkForConditionalGeneration._release_prefill_bf16_dense_weights(dummy_self),
+            0,
+        )
 
 
 if __name__ == "__main__":
