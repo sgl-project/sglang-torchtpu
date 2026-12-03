@@ -2890,3 +2890,93 @@ def test_w49_bitonic_sort_decode_large_keys_parity_and_aot() -> None:
     finally:
         jax.clear_caches()
         py_gc.collect()
+
+
+def test_w13_compact_swar_pack_parity_and_aot():
+    """Verify pre-short-w13 SWAR-packed _compact_axis0 + live-range compression parity & AOT IMEM."""
+    import gc as py_gc
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.experimental import topologies
+
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.routing_pallas import (
+        pallas_compact_local_packed_keys,
+    )
+
+    rng = np.random.default_rng(20261203)
+    with _tpu7x_cpu_context(interpret=True):
+        for ep_sz, t_glob, n_loc_e, rot_rs, skew in (
+            (8, 24576, 36, True, "uniform"),
+            (8, 24576, 36, True, "burst"),
+            (16, 32768, 22, False, "burst"),
+            # sentinel_py = 120 << 16 = 7,864,320 < 2^24 boundary at max T=65536 (n_macro=32)
+            (8, 65536, 120, True, "burst"),
+        ):
+            tok_bits = max(1, (t_glob - 1).bit_length())
+            sentinel = n_loc_e << tok_bits
+            g_np = rng.integers(0, ep_sz * n_loc_e, size=(t_glob, 8), dtype=np.int32)
+            if skew == "burst":
+                g_np[: t_glob // 4, :] = g_np[: t_glob // 4, :] % n_loc_e
+            me_i = 2
+            o32, omid, tier = pallas_compact_local_packed_keys(
+                jnp.asarray(g_np),
+                jnp.int32(0),
+                jnp.int32(me_i),
+                num_local_experts=n_loc_e,
+                ep_size=ep_sz,
+                rotate_rs=rot_rs,
+            )
+            t_v = int(tier)
+            arr = np.asarray(o32) if t_v == 0 else (np.asarray(omid) if t_v == 1 else None)
+            if arr is not None:
+                cs = t_glob // ep_sz
+                toks = np.arange(t_glob, dtype=np.int32)[:, None] * np.ones((1, 8), dtype=np.int32)
+                is_loc = (g_np >= 0) & (g_np < n_loc_e)
+                st = (
+                    ((toks // cs + ep_sz - 1 - me_i) % ep_sz) * cs + (toks % cs)
+                    if rot_rs
+                    else toks
+                )
+                ref = np.sort(np.where(is_loc, (g_np << tok_bits) | st, sentinel).reshape(-1))
+                got = np.sort(arr)
+                np.testing.assert_array_equal(got[got < sentinel], ref[ref < sentinel])
+            jax.clear_caches()
+            py_gc.collect()
+
+    try:
+        topo_4c = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+        topo_8c = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+    except Exception as exc:
+        pytest.skip(f"tpu7x AOT topology unavailable: {exc}")
+
+    sd = jax.ShapeDtypeStruct
+    try:
+        with _tpu7x_cpu_context(interpret=False):
+            for topo, ep_sz, t_glob, n_loc_e in (
+                (topo_4c, 8, 24576, 36),
+                (topo_8c, 16, 32768, 22),
+            ):
+                shd0 = jax.sharding.SingleDeviceSharding(topo.devices[0])
+                comp = (
+                    jax.jit(
+                        lambda g, go, me, _ep=ep_sz, _el=n_loc_e: pallas_compact_local_packed_keys(
+                            g, go, me, num_local_experts=_el, ep_size=_ep, rotate_rs=True
+                        )
+                    )
+                    .trace(
+                        sd((t_glob, 8), jnp.int32, sharding=shd0),
+                        sd((), jnp.int32, sharding=shd0),
+                        sd((), jnp.int32, sharding=shd0),
+                    )
+                    .lower(lowering_platforms=("tpu",))
+                    .compile()
+                )
+                imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
+                assert 0 < imem <= 350_000, f"w13 compact EP={ep_sz} T={t_glob} imem={imem} > 350_000"
+                del comp
+                jax.clear_caches()
+                py_gc.collect()
+    finally:
+        jax.clear_caches()
+        py_gc.collect()
