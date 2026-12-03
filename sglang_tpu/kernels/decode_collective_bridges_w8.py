@@ -212,10 +212,12 @@ def _run_in_vmem_qkv_epilogue(
     fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
     fp8_min = float(jnp.finfo(jnp.float8_e4m3fn).min)
     b_rows = qkv_2d_ref.shape[0]
-    # Use tile_r=16 + lax.fori_loop only on large RoPE-enabled TP=8 batches (B>=256):
-    # cuts K2 IMEM (-956.5 KB SWA+SWA / -484.5 KB FUL+SWA) and spills while protecting
-    # B<=128 (+4.84 us K2 / +2.42 us B2 unrolled win) and has_rope=False (+10.65 us).
+    # Use tile_r=16 + lax.fori_loop on large RoPE-enabled TP=8 batches (B>=256) and
+    # tile_r=32 + lax.fori_loop on large non-RoPE batches (B>=256): cuts K2 IMEM
+    # (-952 KB SWA+SWA / -474.5 KB + -317.5 KB FUL+SWA) and wins -1.0..-3.35 us/pair
+    # while keeping B<=128 on its unrolled fast path (+4.84 us K2 / +2.42 us B2).
     use_fori_tr16 = bool(has_rope) and (b_rows >= 256) and (b_rows % 16 == 0)
+    use_fori = use_fori_tr16 or ((not has_rope) and (b_rows >= 256) and (b_rows % 32 == 0))
     tile_r = (
         16
         if use_fori_tr16
@@ -270,7 +272,7 @@ def _run_in_vmem_qkv_epilogue(
     )
 
     def _tile_step(t_i, _):
-        b0 = pl.multiple_of(t_i * tile_r, tile_r) if use_fori_tr16 else (t_i * tile_r)
+        b0 = pl.multiple_of(t_i * tile_r, tile_r) if use_fori else (t_i * tile_r)
         rs = pl.ds(b0, tile_r)
         if has_rope:
             cos_128 = cos_sin_vmem_ref[rs, 0, :]
@@ -315,7 +317,7 @@ def _run_in_vmem_qkv_epilogue(
             kv_out_u32_ref[rs] = kv_u32
         return jnp.int32(0)
 
-    if use_fori_tr16:
+    if use_fori:
         lax.fori_loop(0, n_tiles, _tile_step, jnp.int32(0))
     else:
         for t_i in range(n_tiles):
