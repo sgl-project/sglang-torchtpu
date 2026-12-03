@@ -26,7 +26,8 @@ from sglang_tpu.disaggregation.raiden.serde import (
     ReshardBlocks,
     ReshardChunk,
 )
-from sglang_tpu.kv_pool import TpuSeqAlongLaneKVPool
+from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool, TpuSeqAlongLaneKVPool
 from sglang_tpu.unified_kv_pool import AttnLayerSpec, TpuUnifiedSWAKVPool
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -510,17 +511,15 @@ class TestUnifiedRaidenPD(RaidenRendezvousTestCase):
                 self.assertIn("KV layout mismatch", dec.failure_records[room])
                 abort.assert_called_once()
 
-    def test_unified_spec_draft_reshard_refused_at_init(self):
-        sal = _pool(head_num=2, sal=True, page_size=256)
-        room = 8310
-        dec = self._unified(mgr=self._decode(attn_tp_size=4, page_size=256), pool=sal)
-        dec._draft_kv_caches = (sal.kv_pool.page_buffers()[0],)
-        dec.kv_args.kv_layout = get_kv_layout(sal)
+    def _run_draft_init(self, dec, *, room: int, src_tp: int = 8):
         dec.addr_to_rooms_tracker = defaultdict(set)
-        infos = [{"rank_ip": "127.0.0.1", "rank_port": 44010 + i} for i in range(2)]
+        ratio = src_tp // dec.attn_tp_size
+        infos = [{"rank_ip": "127.0.0.1", "rank_port": 44010 + i} for i in range(ratio)]
 
         def common_init(recv_self, _dp_rank, *, layout=dec.kv_args.kv_layout, bs=infos):
-            recv_self.prefill_info = SimpleNamespace(kv_layout=layout, attn_tp_size=8)
+            recv_self.prefill_info = SimpleNamespace(
+                kv_layout=layout, attn_tp_size=src_tp
+            )
             recv_self.target_pp_ranks = [0]
             recv_self.target_cp_ranks = [0]
             recv_self.bootstrap_infos = bs
@@ -540,12 +539,83 @@ class TestUnifiedRaidenPD(RaidenRendezvousTestCase):
             patch.object(RaidenKVReceiver, "_send_abort_notification") as abort,
         ):
             recv.init(0)
-        self.assertEqual(recv.conclude_state, KVPoll.Failed)
-        self.assertEqual(dec.check_status(room), KVPoll.Failed)
-        self.assertIn(
-            "speculative draft KV over TpuUnifiedSWAKVPool", dec.failure_records[room]
+        return recv, abort
+
+    def test_unified_spec_draft_reshard_refused_at_init(self):
+        def tm_buf(dtype, page_size):
+            return TpuFusedMHATokenToKVPool(
+                size=4 * page_size,
+                page_size=page_size,
+                dtype=dtype,
+                head_num=2,
+                head_dim=128,
+                layer_num=1,
+                device="cpu",
+                enable_memory_saver=False,
+            ).get_fused_kv_buffer(0)
+
+        def make_dec(target_pool, draft_buf, *, draft_sal: bool, page_size: int = 256):
+            dec = self._unified(
+                mgr=self._decode(attn_tp_size=4, page_size=page_size), pool=target_pool
+            )
+            dec.kv_args.total_kv_head_num = dec.kv_args.total_swa_kv_head_num = 8
+            dec._draft_kv_caches = (draft_buf,)
+            dec._draft_kv_head_num = 2
+            dec._draft_seq_along_lane = draft_sal
+            dec.kv_args.kv_layout = get_kv_layout(target_pool)
+            return dec
+
+        sal = _pool(head_num=2, dtype=torch.float8_e4m3fn, sal=True, page_size=256)
+        tm_fp8_target = _pool(
+            head_num=2, dtype=torch.float8_e4m3fn, sal=False, page_size=64
         )
-        abort.assert_called_once()
+        # Direct/head-run drafts (SAL+SAL, SAL+bf16 token-major) succeed at init().
+        for idx, (buf, d_sal) in enumerate(
+            (
+                (sal.kv_pool.page_buffers()[0], True),
+                (tm_buf(torch.bfloat16, 256), False),
+            )
+        ):
+            with self.subTest(case="direct", idx=idx):
+                dec = make_dec(sal, buf, draft_sal=d_sal)
+                recv, abort = self._run_draft_init(dec, room=8310 + idx)
+                self.assertIsNone(recv.conclude_state)
+                self.assertEqual(dec.check_status(8310 + idx), KVPoll.WaitingForInput)
+                abort.assert_not_called()
+
+        # Landing-draft and landing-target+draft are both refused without landing-arena hint.
+        refused_cases = (
+            (
+                "landing_draft",
+                8320,
+                make_dec(sal, tm_buf(torch.float8_e4m3fn, 256), draft_sal=False),
+                False,
+            ),
+            (
+                "landing_target",
+                8321,
+                make_dec(
+                    tm_fp8_target,
+                    tm_buf(torch.bfloat16, 64),
+                    draft_sal=False,
+                    page_size=64,
+                ),
+                True,
+            ),
+        )
+        for name, room, dec, with_land in refused_cases:
+            with self.subTest(case=name):
+                if with_land:
+                    dec._land = SimpleNamespace(arena=SimpleNamespace(capacity=1024))
+                with tpu_envs.SGLANG_RAIDEN_RESHARD_LAND_ARENA.override(with_land):
+                    recv, abort = self._run_draft_init(dec, room=room)
+                self.assertEqual(recv.conclude_state, KVPoll.Failed)
+                self.assertEqual(dec.check_status(room), KVPoll.Failed)
+                self.assertIn("SEQ_ALONG_LANE", dec.failure_records[room])
+                self.assertNotIn(
+                    "SGLANG_RAIDEN_RESHARD_LAND_ARENA=1", dec.failure_records[room]
+                )
+                abort.assert_called_once()
 
 
 if __name__ == "__main__":
