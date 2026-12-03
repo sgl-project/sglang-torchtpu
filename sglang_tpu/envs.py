@@ -213,6 +213,9 @@ class TpuEnvs:
     # Pooled DSA indexer: keep each request's raw key|gate rows in a ring of pages per
     # request slot instead of one row per pool token; only the open pool is read back.
     SGLANG_TPU_DSA_KPOOL_RAW_RING = EnvBool(False)
+    # Wire dtype for DCP LSE-weighted attention reduce-scatter ("bf16" or "fp32").
+    # LSE all-gather and weighting always stay in fp32.
+    SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE = EnvStr("bf16")
     # Pin each scheduler's main thread to one CPU of its rank's set and keep its
     # other threads off that physical core (hooks/cpu_pinning.py).
     SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING = EnvBool(False)
