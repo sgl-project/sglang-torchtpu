@@ -6,13 +6,13 @@ import pytest
 import torch
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.models.deepseek_v41 import compile_policy
 from sglang_tpu.models.deepseek_v41.engram_host import _MM_PAD_SHIFT_VALUE
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
 
 _VOCAB, _HIDDEN, _PAD = 16, 4, 3
 # A real id, a negative pad id and an MM-shifted id (both map to the pad id).

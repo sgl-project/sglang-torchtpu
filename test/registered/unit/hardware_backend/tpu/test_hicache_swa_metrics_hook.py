@@ -11,7 +11,7 @@ from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
     build_test_unified_pools,
@@ -19,7 +19,7 @@ from sglang.test.unified_allocator_fixtures import (
 )
 from sglang_tpu.hooks import HOOKS, hicache_swa_metrics
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_tpu_ci(est_time=3, suite="stage-a-test-tpu-unit", chips=1)
 
 
 def _build_host_pair(page_size: int = 4):

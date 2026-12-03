@@ -30,7 +30,7 @@ from sglang.srt.environ import envs as sglang_envs
 from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.srt.utils import is_tpu
-from sglang.test.ci.ci_register import register_cpu_ci, register_tpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.graph_runner import vit_tpu_compile_runner
@@ -42,7 +42,6 @@ from sglang_tpu.graph_runner.glm5_next_vit_tpu_compile_runner import (
 )
 from sglang_tpu.hooks.glm5_next_vision import encode_with_glm5_next_vision_runner
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
 
 HEADS, HEAD_DIM, HIDDEN, OUT_HIDDEN, INTERMEDIATE, PATCH = 2, 16, 32, 24, 48, 4

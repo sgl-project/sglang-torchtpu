@@ -6,9 +6,9 @@ hooks registered from hook_specs() and applied by HookRegistry. Every rank must 
 work + control lists with the flag on and off; with the flag on, empty control broadcasts use no
 gloo collective. One-poll drain: real zmq PUSH/PULL sockets through _pull_raw_reqs."""
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
 
 import datetime
 import os

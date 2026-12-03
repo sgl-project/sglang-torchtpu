@@ -6,11 +6,11 @@ import logging
 from transformers import LlamaConfig
 
 from sglang.srt.configs import hybrid_arch
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.hooks import config_probe_cache
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
 
 
 class _ModelConfig:

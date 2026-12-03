@@ -1,8 +1,8 @@
 """/metrics rendered in a helper process, off the serving event loop (sglang_tpu/hooks/metrics_offloop.py)."""
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
 
 import ast
 import asyncio

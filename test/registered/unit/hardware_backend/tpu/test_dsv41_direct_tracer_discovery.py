@@ -8,9 +8,9 @@ of plain and of registered tensors), and that the V4.1 policy opts into pruning
 so the host-resident Engram tables are not lifted. Discovery tests follow the attention-TP port of this package.
 """
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_tpu_ci(est_time=15, suite="stage-a-test-tpu-unit", chips=1)
 
 import dataclasses
 import unittest

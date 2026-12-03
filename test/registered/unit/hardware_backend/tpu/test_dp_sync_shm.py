@@ -8,12 +8,12 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-register_cpu_ci(est_time=40, suite="base-a-test-cpu")
+register_tpu_ci(est_time=40, suite="stage-a-test-tpu-unit", chips=1)
 
 WORLD = 4
 STEPS = 200

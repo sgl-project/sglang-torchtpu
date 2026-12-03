@@ -14,9 +14,9 @@ import textwrap
 import unittest
 from unittest import mock
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
 
 _CHECK = textwrap.dedent(
     """

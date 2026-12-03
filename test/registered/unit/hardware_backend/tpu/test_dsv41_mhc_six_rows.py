@@ -5,11 +5,11 @@ logical output shapes (device bitwise checks are TPU tests)."""
 import importlib.util
 import unittest
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.envs import envs as tpu_envs
 
-register_cpu_ci(est_time=120, suite="base-a-test-cpu")
+register_tpu_ci(est_time=120, suite="stage-a-test-tpu-unit", chips=1)
 
 _HAS_JAX = importlib.util.find_spec("jax") is not None
 

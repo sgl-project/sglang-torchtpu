@@ -12,11 +12,11 @@ from sglang.srt.compilation.support_torch_compile import (
     get_torch_compile_policy,
     support_torch_compile,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.compilation import core_compile_annotations
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
 
 QWEN3_VL_MOE = "sglang.srt.models.qwen3_vl_moe"
 GLM5_NEXT = "sglang.srt.models.glm5_next"
