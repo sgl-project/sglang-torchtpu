@@ -39,8 +39,12 @@ from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import
 from sglang.multimodal_gen.test.unit.test_minimax_h3_encoder_device import (  # noqa: F401
     TestMiniMaxH3EncoderTextPositions,
 )
+from sglang.multimodal_gen.test.unit.test_minimax_h3_packed_sequence import (  # noqa: F401
+    TestMiniMaxH3PackedSequence as TestMiniMaxH3PackedSequenceLayouts,
+)
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.multimodal_gen import minimax_h3, worker
 from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
 from sglang_tpu.multimodal_gen.tpu_splash_attn import TpuSplashAttentionImpl
@@ -65,15 +69,28 @@ def _installed():
     """Run install() with every patched name restored afterwards."""
     with contextlib.ExitStack() as stack:
         for target, name in (
-            (packed_sequence, "MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT"),
-            (comfyui_step, "MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT"),
+            (packed_sequence, "minimax_h3_padded_seq_len"),
             (dit, "_minimax_h3_attention_core_bcg"),
             (dit.MiniMaxH3DiTModel, "_compile_conditions"),
+            (dit.MiniMaxH3DiTModel, "_embed"),
         ):
             stack.enter_context(patch.object(target, name, getattr(target, name)))
         minimax_h3.install()
         minimax_h3.install()  # idempotent
         yield
+
+
+class TestShardEmbedding(CustomTestCase):
+    def test_full_row_embedding_unless_each_rank_embeds_its_shard(self):
+        stock = dit.MiniMaxH3DiTModel.__dict__["_embed"]
+        for shard in (False, True):
+            with (
+                tpu_envs.SGLANG_TPU_OPT_H3_SHARD_EMBEDDING.override(shard),
+                _installed(),
+            ):
+                embed = dit.MiniMaxH3DiTModel.__dict__["_embed"]
+                self.assertEqual(embed is stock, shard)
+        self.assertIs(dit.MiniMaxH3DiTModel.__dict__["_embed"], stock)
 
 
 def _packed(text_len):
@@ -182,6 +199,27 @@ class TestMiniMaxH3PackedSequence(CustomTestCase):
             self.assertTrue((packed["token_tags"][used:] == -1).all())
             for key in ("img_pos", "audio_pos", "text_pos", "update_mask"):
                 torch.testing.assert_close(packed[key], ref[key])
+
+    def test_install_keeps_a_function_set_before_it(self):
+        # A hook applied around the padding before the install (the
+        # HookRegistry runs before the worker's runtime patches) still runs,
+        # and gets the TPU alignment.
+        stock = packed_sequence.minimax_h3_padded_seq_len
+        calls = []
+
+        def hooked(used, alignment=64):
+            calls.append((used, alignment))
+            return stock(used, alignment)
+
+        with (
+            patch.object(packed_sequence, "minimax_h3_padded_seq_len", hooked),
+            _installed(),
+        ):
+            packed = _packed(60)
+        used = int(packed["cu_seqlens"][1])
+        self.assertEqual(calls, [(used, 512)])
+        self.assertEqual(packed["seq_len"], 512)
+        self.assertIs(packed_sequence.minimax_h3_padded_seq_len, stock)
 
 
 class TestMiniMaxH3LiveLength(CustomTestCase):

@@ -136,6 +136,10 @@ class PrefillDramPrefixPuller:
         # Offers taken off the channel, until every rank holds the room's:
         # the listener thread can drop a room's channel state at any time.
         self._offered: Dict[int, Tuple[List[int], List[int]]] = {}
+        # The prompt pages each queued room resumes from without a recall, as
+        # the ranks agreed when the room first appeared.
+        self._covered_pages: Dict[int, int] = {}
+        self._filtered_here = 0
         self._pins: Dict[int, _RecalledPrefixPin] = {}
         # Plans of dropped requests, in the same order on every rank: their
         # landings are freed once no rank's read can still write them.
@@ -147,6 +151,7 @@ class PrefillDramPrefixPuller:
                 "pulled_tokens",
                 "pulled_swa_tokens",
                 "skipped_local_host",
+                "filtered_offers",
                 "no_memory",
                 "over_budget",
                 "adopted_backup_tokens",
@@ -158,24 +163,50 @@ class PrefillDramPrefixPuller:
 
     # ----- bootstrap-queue hooks (scheduler thread) ----------------------------
 
-    def advance(self, reqs: List[Any], *, waiting_reqs: Sequence[Any]) -> None:
+    def advance(
+        self,
+        reqs: List[Any],
+        *,
+        waiting_reqs: Sequence[Any],
+        push_under_pressure: Optional[bool] = None,
+    ) -> bool:
         """One scheduler step over the bootstrap queue, in queue order on every
-        rank. ``waiting_reqs`` is the scheduler's waiting queue."""
+        rank. ``waiting_reqs`` is the scheduler's waiting queue. With a push
+        pressure vote, also return whether all ranks must check for a victim.
+        READY can reserve pages after the vote, so it requires a fresh check."""
         self.free_settled_host_landings()
         self._unpin_departed(queued_reqs=[*reqs, *waiting_reqs])
+        filtered = getattr(self._channel, "filtered_offers", 0)
+        if isinstance(filtered, int):
+            # Dropped as they arrived; this engine's own drops are added there.
+            self.stats["filtered_offers"] = filtered + self._filtered_here
         log_offload_stats(self.stats, "recall", self._last_log)
-        if not reqs:
-            return
+        if not reqs and push_under_pressure is None:
+            return False
         rooms = [req.bootstrap_room for req in reqs]
-        agreed = self._lockstep.reduce(
-            [self._local_recall_flags(room) for room in rooms], dist.ReduceOp.MIN
+        rows = [self._local_recall_flags(room) for room in rooms]
+        # A room's coverage is matched once, when it first appears. The queue is
+        # the same on every rank, so every rank matches the same rooms in step.
+        fresh = [req for req in reqs if req.bootstrap_room not in self._covered_pages]
+        rows += [[self._local_covered_pages(req), 0, 0, 0] for req in fresh]
+        if push_under_pressure is not None:
+            rows.append([int(push_under_pressure), 0, 0, 0])
+        agreed = self._lockstep.reduce(rows, dist.ReduceOp.MIN)
+        select_push = (
+            bool(agreed.pop()[0]) if push_under_pressure is not None else False
         )
+        for req, (pages, _, _, _) in zip(fresh, agreed[len(rooms) :]):
+            self._covered_pages[req.bootstrap_room] = pages
+            self._channel.note_covered_prefix(req.bootstrap_room, pages)
+        del agreed[len(rooms) :]
         proposals = {}
         ready = []
         for req, room, (offered, settled, done, ready_in) in zip(reqs, rooms, agreed):
             plan = self._plans.get(room)
             if offered:
-                proposals[room] = self._propose_pull(req)
+                # Every rank holds the offer and the agreed coverage.
+                if not self._drop_covered_offer(room):
+                    proposals[room] = self._propose_pull(req)
             elif settled and not plan.started:
                 # A refused READY: given up before any landing page is
                 # reserved, so a refusal evicts nothing from host RAM.
@@ -190,6 +221,7 @@ class PrefillDramPrefixPuller:
             self._ask_decode_for_agreed_ranges(proposals)
         if ready:
             self._start_agreed_reads(ready)
+        return select_push or bool(ready)
 
     def _local_recall_flags(self, room: int) -> List[int]:
         """[offer to take, read settled, read done, READY in] on this rank."""
@@ -199,6 +231,10 @@ class PrefillDramPrefixPuller:
                 offer = self._channel.take_prefix_offer(room)
                 if offer is not None:
                     self._offered[room] = offer
+            # An offer taken before the ranks agreed on the room's coverage.
+            # Coverage and offer length are the same on every rank, so a rank
+            # still waiting for the offer drops it as it arrives.
+            self._drop_covered_offer(room)
             return [int(room in self._offered), 0, 0, 0]
         if not plan.started:
             ready = self._channel.prefix_ready(room)
@@ -211,6 +247,30 @@ class PrefillDramPrefixPuller:
         # A hybrid pull is settled once both its reads are, done if both are.
         done = self._channel.poll_host_reads(plan.read_ids)
         return [0, int(done is not None), int(done is True), 0]
+
+    def _local_covered_pages(self, req: Any) -> int:
+        """The prompt pages this rank resumes from without a recall: its device
+        and host match up to the longest prefix a decode can offer."""
+        page = self._page_size
+        tokens = offer_limit(req=req, page_size=page)
+        if tokens <= 0:
+            return 0
+        key = prefix_radix_key(req=req, num_tokens=tokens)
+        match = self._cache.match_prefix(MatchPrefixParams(key=key))
+        return (match.device_prefix_len + match.host_hit_length) // page
+
+    def _drop_covered_offer(self, room: int) -> bool:
+        """Drop a taken offer no longer than the room's agreed coverage: the
+        request resumes at least as deep from this engine's own cache."""
+        covered = self._covered_pages.get(room)
+        offer = self._offered.get(room)
+        if covered is None or offer is None or len(offer[0]) > covered:
+            return False
+        del self._offered[room]
+        self._filtered_here += 1
+        self.stats["filtered_offers"] += 1
+        self._channel.resolve_prefix_pull(room)
+        return True
 
     def _propose_pull(self, req: Any) -> Optional[_PullProposal]:
         """What this rank could pull of the offer every rank holds; None when
@@ -394,6 +454,9 @@ class PrefillDramPrefixPuller:
             self._discard_plan(self._plans.pop(room))
         for room in [room for room in self._offered if room not in queued]:
             del self._offered[room]
+        for room in [room for room in self._covered_pages if room not in queued]:
+            del self._covered_pages[room]
+            self._channel.forget_covered_prefix(room)
 
     def release_all(self) -> None:
         """Before a cache reset or memory release, which core issues only on
@@ -402,6 +465,9 @@ class PrefillDramPrefixPuller:
         if self._plans or self._zombies:
             raise RuntimeError("prefix recalls are in flight; the engine is not idle")
         self._offered.clear()
+        for room in list(self._covered_pages):
+            self._channel.forget_covered_prefix(room)
+        self._covered_pages.clear()
         for room in list(self._pins):
             self._unpin(room)
 
