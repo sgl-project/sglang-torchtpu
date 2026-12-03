@@ -9,11 +9,15 @@ batch layout (row counts, slots) still comes from the host. Every function gives
 the same values as its host counterpart in attention_backend / request_window.
 """
 
+import functools
 from typing import Optional, Tuple
 
 import torch
 
 from sglang_tpu.models.deepseek_v41.request_window import (
+    PAGE_MOVES,
+    RESERVED_PAGES,
+    RING_PAGES,
     SWA_PAGE_TOKENS,
     WINDOW_TOKENS,
     WindowPlan,
@@ -156,11 +160,6 @@ def _workspace_pages(
 
 def ring_window_pages(slots: torch.Tensor, columns: int) -> torch.Tensor:
     """request_window.decode_window_pages as int32 device ops, from device slots."""
-    from sglang_tpu.models.deepseek_v41.request_window import (
-        RESERVED_PAGES,
-        RING_PAGES,
-    )
-
     logical = torch.arange(columns, dtype=torch.int32, device=slots.device)
     ring = slots.to(torch.int32)[:, None] * RING_PAGES + RESERVED_PAGES
     return ring + logical[None, :] % RING_PAGES
@@ -185,7 +184,7 @@ def fused_device_row_fields(
     """``(rows, valid, req, [swa_pages, 4 window tensors], [out_loc, lengths]
     per ratio)``; ``window`` is ``(counts, live, first_row, swa_minimum)`` or None.
     ``swa_pages`` is the ring table (ring_columns) or the workspace table (window)."""
-    op = _fused_fields_op(
+    op = _build_fused_fields_op(
         window is not None,
         page_moves_enabled(),
         int(columns),
@@ -202,39 +201,17 @@ def fused_device_row_fields(
         counts, live, first_row, minimum = window
         args += [
             counts.to(torch.int32).contiguous(),
-            live.to(torch.int32).contiguous(),
+            live.to(torch.bool).contiguous(),
             first_row.to(torch.int32).contiguous(),
             minimum.to(torch.int32).contiguous(),
         ]
     return op(*args)
 
 
-_FUSED_FIELDS_OPS: dict = {}
-
-
-def _fused_fields_op(window, page_moves, columns, base_page, requests, ring, ratios):
-    key = (window, page_moves, columns, base_page, requests, ring, ratios)
-    op = _FUSED_FIELDS_OPS.get(key)
-    if op is None:
-        op = _build_fused_fields_op(*key)
-        _FUSED_FIELDS_OPS[key] = op
-    return op
-
-
-def _plan_rows(batch: int, requests: Optional[int]) -> int:
-    return batch if requests is None or requests >= batch else requests
-
-
 def _fused_fields_fn(window, page_moves, columns, base_page, requests, ring, ratios):
-    """The exported JAX body and its output count."""
+    """The exported JAX body."""
     import jax
     import jax.numpy as jnp
-
-    from sglang_tpu.models.deepseek_v41.request_window import (
-        PAGE_MOVES,
-        RESERVED_PAGES,
-        RING_PAGES,
-    )
 
     i32 = jnp.int32
 
@@ -251,37 +228,38 @@ def _fused_fields_fn(window, page_moves, columns, base_page, requests, ring, rat
             live,
             jnp.cumsum(on) - 1,
             on.sum() + jnp.cumsum(1 - on) - 1,
-        ).astype(i32)
+        )
         rows = jnp.arange(batch, dtype=i32)
         return jnp.zeros_like(rows).at[rank].set(rows)[:requests]
 
     def window_fields(pos, slots, counts, live, first_row, minimum):
         first = pos[first_row]
         has_rows = counts > 0
-        low = jnp.maximum(first - WINDOW_TOKENS, 0) // SWA_PAGE_TOKENS
-        high = (first + counts - 1) // SWA_PAGE_TOKENS
+        hlow = jnp.maximum(first - WINDOW_TOKENS, 0)
+        end = first + counts
+        low = hlow // SWA_PAGE_TOKENS
+        high = (end - 1) // SWA_PAGE_TOKENS
         width = jnp.where(has_rows, high - low + 1, 0)
         offset = jnp.cumsum(width) - width
         col = jnp.arange(columns, dtype=i32)[None, :]
         inside = has_rows[:, None] & (col >= low[:, None]) & (col <= high[:, None])
-        pages = jnp.where(
-            inside, base_page + offset[:, None] + col - low[:, None], 0
-        ).astype(i32)
+        pages = jnp.where(inside, base_page + offset[:, None] + col - low[:, None], 0)
         keep = keep_rows(live)
         live2 = live[:, None]
         if page_moves:
             lane = jnp.arange(PAGE_MOVES, dtype=i32)[None, :]
 
             def ring_page(column):
-                return RESERVED_PAGES + slots[:, None] * RING_PAGES + column % RING_PAGES
+                return (
+                    RESERVED_PAGES + slots[:, None] * RING_PAGES + column % RING_PAGES
+                )
 
             def workspace_page(column):
                 return jnp.take_along_axis(
                     pages, jnp.clip(column, 0, columns - 1), axis=1
                 )
 
-            hlow = jnp.maximum(first - WINDOW_TOKENS, 0)
-            column = (hlow // SWA_PAGE_TOKENS)[:, None] + lane
+            column = low[:, None] + lane
             history_ok = (
                 live2
                 & (hlow < first)[:, None]
@@ -291,14 +269,9 @@ def _fused_fields_fn(window, page_moves, columns, base_page, requests, ring, rat
                 jnp.where(history_ok, ring_page(column), -1),
                 jnp.where(history_ok, workspace_page(column), -1),
             ]
-            end = first + counts
             clow = jnp.maximum(first, end - WINDOW_TOKENS)
             column = (clow // SWA_PAGE_TOKENS)[:, None] + lane
-            commit_ok = (
-                live2
-                & has_rows[:, None]
-                & (column <= ((end - 1) // SWA_PAGE_TOKENS)[:, None])
-            )
+            commit_ok = live2 & has_rows[:, None] & (column <= high[:, None])
             moves += [
                 jnp.where(commit_ok, workspace_page(column), -1),
                 jnp.where(commit_ok, ring_page(column), -1),
@@ -312,7 +285,7 @@ def _fused_fields_fn(window, page_moves, columns, base_page, requests, ring, rat
             page = jnp.take_along_axis(
                 pages, jnp.minimum(safe // SWA_PAGE_TOKENS, columns - 1), axis=1
             )
-            kept = (first + counts)[:, None] - WINDOW_TOKENS + lane
+            kept = end[:, None] - WINDOW_TOKENS + lane
             kept_ok = live2 & (kept >= first[:, None])
             row_start = (jnp.cumsum(counts) - counts)[:, None]
             moves = [
@@ -325,7 +298,7 @@ def _fused_fields_fn(window, page_moves, columns, base_page, requests, ring, rat
             ]
         if keep is not None:
             moves = [m[keep] for m in moves]
-        return [pages] + [m.astype(i32).reshape(-1) for m in moves]
+        return [pages] + [m.reshape(-1) for m in moves]
 
     def common(pos, loc, hrows, slots):
         valid = (hrows >= 0) & (loc > 0)
@@ -338,17 +311,19 @@ def _fused_fields_fn(window, page_moves, columns, base_page, requests, ring, rat
         outs = []
         for ratio in ratios:
             completes = (seq % ratio == 0) & valid
-            outs.append(jnp.where(completes, loc // ratio, -1).astype(i32))
-            outs.append(jnp.where(valid, seq // ratio, 0).astype(i32))
+            outs.append(jnp.where(completes, loc // ratio, -1))
+            outs.append(jnp.where(valid, seq // ratio, 0))
         return outs
 
     def ring_fields(slots):
-        if not ring or window:
+        if not ring:
             return []
         logical = jnp.arange(ring, dtype=i32)
-        return [slots[:, None] * RING_PAGES + RESERVED_PAGES + logical[None, :] % RING_PAGES]
+        return [
+            slots[:, None] * RING_PAGES + RESERVED_PAGES + logical[None, :] % RING_PAGES
+        ]
 
-    n_out = 3 + (0 if window or not ring else 1) + (5 if window else 0) + 2 * len(ratios)
+    n_out = 3 + (5 if window else int(bool(ring))) + 2 * len(ratios)
 
     if window:
 
@@ -364,7 +339,7 @@ def _fused_fields_fn(window, page_moves, columns, base_page, requests, ring, rat
         ):
             base = common(positions, out_cache_loc, host_rows, req_pool_indices)
             win = window_fields(
-                positions, req_pool_indices, counts, live != 0, first_row, swa_minimum
+                positions, req_pool_indices, counts, live, first_row, swa_minimum
             )
             return tuple(base + win + ratio_fields(positions, out_cache_loc, base[1]))
 
@@ -384,14 +359,16 @@ def _fused_fields_fn(window, page_moves, columns, base_page, requests, ring, rat
             )
 
     fn.__annotations__["return"] = tuple[(jax.Array,) * n_out]
-    return fn, n_out
+    return fn
 
 
-def _build_fused_fields_op(window, page_moves, columns, base_page, requests, ring, ratios):
-    from sglang_tpu.models.deepseek_v41.request_window import PAGE_MOVES
+@functools.lru_cache(maxsize=None)
+def _build_fused_fields_op(
+    window, page_moves, columns, base_page, requests, ring, ratios
+):
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
-    fn, _ = _fused_fields_fn(
+    fn = _fused_fields_fn(
         window, page_moves, columns, base_page, requests, ring, ratios
     )
     tag = (
@@ -399,24 +376,4 @@ def _build_fused_fields_op(window, page_moves, columns, base_page, requests, rin
         f"_q{-1 if requests is None else requests}_g{ring}"
         f"_r{'_'.join(map(str, ratios)) or 'none'}"
     )
-    op = cpu_export_jax_op(f"sglang_tpu_pallas::dsv41_fused_device_rows_{tag}", fn)
-
-    def fake(positions, out_cache_loc, host_rows, req_pool_indices, *rest):
-        tokens, batch = positions.shape[0], req_pool_indices.shape[0]
-
-        def empty(*shape, dtype=torch.int32):
-            return positions.new_empty(shape, dtype=dtype)
-
-        res = [empty(tokens), empty(tokens, dtype=torch.bool), empty(tokens)]
-        if window:
-            per = PAGE_MOVES if page_moves else WINDOW_TOKENS
-            plan = _plan_rows(batch, requests) * per
-            res += [empty(batch, columns)] + [empty(plan) for _ in range(4)]
-        elif ring:
-            res.append(empty(batch, ring))
-        for _ in ratios:
-            res += [empty(tokens), empty(tokens)]
-        return tuple(res)
-
-    op.register_fake(fake)
-    return op
+    return cpu_export_jax_op(f"sglang_tpu_pallas::dsv41_fused_device_rows_{tag}", fn)

@@ -42,9 +42,11 @@ def _inputs(gen):
         s = int(first_row[row])
         positions[s : s + count] = positions[s] + torch.arange(count, dtype=torch.int32)
     out_cache_loc = torch.randint(0, 5000, (T,), generator=gen, dtype=torch.int32)
-    minimum = (positions[first_row] - torch.randint(0, 200, (B,), generator=gen)).clamp(
-        min=0
-    ).to(torch.int32)
+    minimum = (
+        (positions[first_row] - torch.randint(0, 200, (B,), generator=gen))
+        .clamp(min=0)
+        .to(torch.int32)
+    )
     live = device_rows.window_live(slots, counts)
     return positions, out_cache_loc, host_rows, slots, counts, live, first_row, minimum
 
@@ -90,19 +92,21 @@ class TestFusedDeviceRows(CustomTestCase):
         for seed, (window, moves, requests, ring) in itertools.product(
             range(4), variants
         ):
-            with self.subTest(
-                seed=seed, window=window, moves=moves, requests=requests, ring=ring
-            ), tpu_envs.SGLANG_TPU_DSV41_SWA_PAGE_MOVES.override(moves):
+            with (
+                self.subTest(
+                    seed=seed, window=window, moves=moves, requests=requests, ring=ring
+                ),
+                tpu_envs.SGLANG_TPU_DSV41_SWA_PAGE_MOVES.override(moves),
+            ):
                 inp = _inputs(torch.Generator().manual_seed(seed))
                 want = _reference(inp, window=window, requests=requests, ring=ring)
-                fn, n_out = device_rows._fused_fields_fn(
+                fn = device_rows._fused_fields_fn(
                     window, moves, COLUMNS, BASE_PAGE, requests, ring, RATIOS
                 )
-                args = [jnp.asarray(t.to(torch.int32).numpy()) for t in inp[:4]]
-                if window:
-                    args += [jnp.asarray(t.to(torch.int32).numpy()) for t in inp[4:]]
-                got = fn(*args)
-                self.assertEqual(len(got), n_out)
+                got = fn(
+                    *(jnp.asarray(t.numpy()) for t in (inp if window else inp[:4]))
+                )
+                self.assertEqual(len(got), len(fn.__annotations__["return"].__args__))
                 self.assertEqual(len(got), len(want))
                 for i, (g, w) in enumerate(zip(got, want)):
                     np.testing.assert_array_equal(
