@@ -669,19 +669,18 @@ def _embed_l0_rpad_chip_sharded_kernel(
             oth_h0_s1 = pl.multiple_of(other_side_s1 * half_h_s1, 128)
 
             # Half-col XOR=1 pre-D2D -> Half-col ICI RS (-50% ICI bytes) -> Half-col post-D2D.
-            c_pre = pltpu.make_async_remote_copy(
-                partial_emb_buf.at[:, pl.ds(oth_h0_s1, half_h_s1)],
-                attn_in_vmem.at[:, pl.ds(0, half_h_s1)],
-                ag_d2d2_send.at[0],
-                ag_d2d2_recv.at[0],
-                device_id=(mate,),
-                device_id_type=pl.DeviceIdType.MESH,
-            )
-            c_pre.start()
-            c_pre.wait()
-
             col_s1_blk = 1024 if (r_pair <= 16 and half_h_s1 % 1024 == 0) else 512
             if r_pair == 8:
+                c_pre = pltpu.make_async_remote_copy(
+                    partial_emb_buf.at[:, pl.ds(oth_h0_s1, half_h_s1)],
+                    attn_in_vmem.at[:, pl.ds(0, half_h_s1)],
+                    ag_d2d2_send.at[0],
+                    ag_d2d2_recv.at[0],
+                    device_id=(mate,),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+                c_pre.start()
+                c_pre.wait()
                 c_ici = [None] * (n_chips - 1)
                 my_pair = chip >> jnp.int32(1)
 
@@ -728,6 +727,33 @@ def _embed_l0_rpad_chip_sharded_kernel(
                         tot_pair = tot_pair + ici_pair_recv[slot, :, c_l].astype(jnp.float32)
                     my_pair_bf16[:, c_l] = tot_pair.astype(jnp.bfloat16)
             else:
+                # Split pre-D2D into far/near halves so far-half ICI starts behind near-half D2D.
+                half_rows_s1 = rows // 2
+                far_bit = jnp.int32(1) - (
+                    (chip >> jnp.int32(2 if n_chips == 8 else 1)) & jnp.int32(1)
+                )
+                far_r0 = pl.multiple_of(far_bit * half_rows_s1, 16)
+                near_r0 = pl.multiple_of((jnp.int32(1) - far_bit) * half_rows_s1, 16)
+                c_pre_far = pltpu.make_async_remote_copy(
+                    partial_emb_buf.at[pl.ds(far_r0, half_rows_s1), pl.ds(oth_h0_s1, half_h_s1)],
+                    attn_in_vmem.at[pl.ds(far_r0, half_rows_s1), pl.ds(0, half_h_s1)],
+                    ag_d2d2_send.at[0],
+                    ag_d2d2_recv.at[0],
+                    device_id=(mate,),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+                c_pre_near = pltpu.make_async_remote_copy(
+                    partial_emb_buf.at[pl.ds(near_r0, half_rows_s1), pl.ds(oth_h0_s1, half_h_s1)],
+                    attn_in_vmem.at[pl.ds(near_r0, half_rows_s1), pl.ds(0, half_h_s1)],
+                    d2d1_send.at[0],
+                    d2d1_recv.at[0],
+                    device_id=(mate,),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+                c_pre_far.start()
+                c_pre_near.start()
+                c_pre_far.wait()
+
                 chip_r0 = pl.multiple_of(chip * r_pair, 16)
                 bm_sum = _pick_strip(r_pair, 32)
 
@@ -742,8 +768,9 @@ def _embed_l0_rpad_chip_sharded_kernel(
                                 + attn_in_vmem[rs_s, c_l].astype(jnp.float32)
                             ).astype(jnp.bfloat16)
 
-                c_ici = []
-                for d in range(1, n_chips):
+                c_ici = [None] * (n_chips - 1)
+
+                def _launch_ici(d: int) -> None:
                     peer = me ^ jnp.int32(d << 1)
                     peer_r0 = pl.multiple_of((chip ^ jnp.int32(d)) * r_pair, 16)
                     _sum_chip_rows(peer_r0)
@@ -756,7 +783,15 @@ def _embed_l0_rpad_chip_sharded_kernel(
                         device_id_type=pl.DeviceIdType.MESH,
                     )
                     op.start()
-                    c_ici.append(op)
+                    c_ici[d - 1] = op
+
+                far_ds = (7, 6, 5, 4) if n_chips == 8 else (3, 2)
+                near_ds = (3, 2, 1) if n_chips == 8 else (1,)
+                for d in far_ds:
+                    _launch_ici(d)
+                c_pre_near.wait()
+                for d in near_ds:
+                    _launch_ici(d)
                 _sum_chip_rows(chip_r0)
                 for op in c_ici:
                     op.wait()
@@ -1226,8 +1261,9 @@ def _embed_l0_rpad_replicated_b16_kernel(
         )
         mate_buf[:, c_l] = v.astype(jnp.bfloat16)
 
-    c2 = []
-    for d in range(1, n_chips):
+    c2 = [None] * (n_chips - 1)
+    hop_order = (7, 6, 5, 3, 4, 2, 1) if n_chips == 8 else (3, 2, 1)
+    for d in hop_order:
         peer = me ^ jnp.int32(d << 1)
         op = pltpu.make_async_remote_copy(
             mate_buf.at[:, pl.ds(0, half_h)],
@@ -1238,7 +1274,7 @@ def _embed_l0_rpad_replicated_b16_kernel(
             device_id_type=pl.DeviceIdType.MESH,
         )
         op.start()
-        c2.append(op)
+        c2[d - 1] = op
     # Overlap L0 RPAd bkv DMAs behind the 1-shot half-col ICI all-reduce!
     pre_state = prepare_and_start_rpad_dmas(
         kv_lens_ref=kv_lens_ref,
