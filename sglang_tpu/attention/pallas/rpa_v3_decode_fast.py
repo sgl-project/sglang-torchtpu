@@ -70,6 +70,7 @@ class DecodeFastConfig:
     priv_group_size: int = 1
     priv_blk_pages: int = 0
     sh_sub_chunk: int = 0
+    no_tail_san: bool = False
 
 
 def _uses_swabatch_group(
@@ -593,7 +594,11 @@ def parse_decode_fast_config(
                 loop_kind = "swabatch" if (use_w7 or use_w8) else "stream0b"
         else:
             loop_kind = "streamdyn" if decode_query_size > 1 else "clean2k"
-        if loop_kind in ("stream0b", "swabatch") and "noz" not in toks_cfg:
+        if (
+            loop_kind in ("stream0b", "swabatch")
+            and "noz" not in toks_cfg
+            and "swanoz" not in toks_cfg
+        ):
             lazy_slot_zero = False
     else:
         win_pages = pages_per_seq
@@ -791,6 +796,7 @@ def parse_decode_fast_config(
                 "shsub2k",
                 "shsub4k",
                 "shsub8k",
+                "swanoz",
             ):
                 continue
             if tok.startswith("s") and tok[1:].isdigit():
@@ -836,7 +842,7 @@ def parse_decode_fast_config(
                 coalesce_dma = True
             elif tok == "nocoal":
                 coalesce_dma = False
-            elif tok == "noz":
+            elif tok in ("noz", "swanoz"):
                 lazy_slot_zero = True
             elif tok == "nonoz":
                 lazy_slot_zero = False
@@ -1098,6 +1104,9 @@ def parse_decode_fast_config(
             else 0
         ),
         sh_sub_chunk=sh_sub_chunk,
+        no_tail_san=(
+            ("noz" in toks_cfg or "swanoz" in toks_cfg) and ("nonoz" not in toks_cfg)
+        ),
     )
 
 
@@ -4603,7 +4612,7 @@ def _run_rpad_vmem_core(
                     kvl_list.append(kvl)
                     sq_list.append(seq)
 
-                    if mask_bounds:
+                    if mask_bounds and not cfg.no_tail_san:
                         @pl.when(loc_end < blk_tok)
                         def _san_tail_sub(le=loc_end, cp=cur_pg, sb=sub, wp=w_pg):
                             pbs = sb * wp
@@ -6103,8 +6112,11 @@ def _run_rpad_vmem_core(
                 col_sub = lax.broadcasted_iota(jnp.int32, (q_out_rows, w_tok), 1)
                 z_out_sub = jnp.zeros((q_out_rows, 128), jnp.bfloat16)
                 fast_u32_san = (not interpret_mode) and (phys_page_rows > 128)
+                fast_bd4_san = (not interpret_mode) and kv_pack_bd4 and (phys_page_rows == 128)
                 if fast_u32_san:
                     iota_128 = lax.broadcasted_iota(jnp.int32, (128, 128), 0)
+                    e_base_hoist = 2 * iota_128
+                    o_base_hoist = e_base_hoist + 1
                     z_128 = jnp.zeros((128, 128), jnp.uint32)
                     flat_u32 = bkv_vmem_ref.bitcast(jnp.uint32).reshape(
                         num_slots * bkv_slot_pages * phys_page_rows, 128
@@ -6114,8 +6126,6 @@ def _run_rpad_vmem_core(
                     def _san_grp_pg(sl, pg_idx_sl, lo, hi):
                         br = (sl * bkv_slot_pages + pg_idx_sl) * phys_page_rows
                         if kv_pack_dense2:
-                            e_base = 2 * iota_128
-                            o_base = e_base + 1
                             for si_sub in range(n_san_subs):
                                 ro = si_sub * 128
                                 tok_off = 2 * ro
@@ -6124,12 +6134,12 @@ def _run_rpad_vmem_core(
                                 lo_loc = lo - tok_off
                                 hi_loc = hi - tok_off
                                 e_m = jnp.where(
-                                    (e_base >= lo_loc) & (e_base < hi_loc),
+                                    (e_base_hoist >= lo_loc) & (e_base_hoist < hi_loc),
                                     jnp.uint32(0x0000FFFF),
                                     jnp.uint32(0),
                                 )
                                 o_m = jnp.where(
-                                    (o_base >= lo_loc) & (o_base < hi_loc),
+                                    (o_base_hoist >= lo_loc) & (o_base_hoist < hi_loc),
                                     jnp.uint32(0xFFFF0000),
                                     jnp.uint32(0),
                                 )
@@ -6146,6 +6156,32 @@ def _run_rpad_vmem_core(
                         br = (sl * bkv_slot_pages + pg_idx_sl) * phys_page_rows
                         for si_sub in range(n_san_subs):
                             flat_u32[pl.ds(pl.multiple_of(br + si_sub * 128, 128), 128)] = z_128
+                elif fast_bd4_san:
+                    _r_bd4_san = lax.broadcasted_iota(jnp.int32, (128, 128), 0)
+                    _loh_bd4_san = lax.broadcasted_iota(jnp.int32, (128, 128), 1) < 64
+                    _t0_bd4_san = 4 * _r_bd4_san + jnp.where(_loh_bd4_san, 0, 1)
+                    _t1_bd4_san = 4 * _r_bd4_san + jnp.where(_loh_bd4_san, 2, 3)
+                    _u32_bd4_san_ref = bkv_vmem_ref.bitcast(jnp.uint32).reshape(
+                        num_slots, bkv_slot_pages, 128, 128
+                    )
+                    _z_128_bd4 = jnp.zeros((128, 128), jnp.uint32)
+
+                    def _san_grp_pg(sl, pg_idx_sl, lo, hi):
+                        blk = _u32_bd4_san_ref[sl, pg_idx_sl]
+                        m0 = jnp.where(
+                            (_t0_bd4_san >= lo) & (_t0_bd4_san < hi),
+                            jnp.uint32(0x0000FFFF),
+                            jnp.uint32(0),
+                        )
+                        m1 = jnp.where(
+                            (_t1_bd4_san >= lo) & (_t1_bd4_san < hi),
+                            jnp.uint32(0xFFFF0000),
+                            jnp.uint32(0),
+                        )
+                        _u32_bd4_san_ref[sl, pg_idx_sl] = blk & (m0 | m1)
+
+                    def _zero_grp_pg(sl, pg_idx_sl):
+                        _u32_bd4_san_ref[sl, pg_idx_sl] = _z_128_bd4
                 else:
                     def _san_grp_pg(sl, pg_idx_sl, lo, hi):
                         _sanitize_page_u32(sl, pg_idx_sl, lo, hi)
@@ -6215,27 +6251,34 @@ def _run_rpad_vmem_core(
                                         cache_write_sem.at[0],
                                     ).start()
 
-                        @pl.when((rf_seq > 0) | (re < page_size))
-                        def _sp0(rfs=rf_seq, re_v=re, pbs=pg_base_sl):
-                            _san_grp_pg(sl, pbs, rfs, re_v)
+                        if not cfg.lazy_slot_zero:
+                            if fast_u32_san or fast_bd4_san:
+                                for p_i in range(w_pg):
+                                    lo_p = rf_seq if p_i == 0 else jnp.int32(0)
+                                    hi_p = jnp.clip(re - p_i * page_size, 0, page_size)
+                                    _san_grp_pg(sl, pg_base_sl + p_i, lo_p, hi_p)
+                            else:
+                                @pl.when((rf_seq > 0) | (re < page_size))
+                                def _sp0(rfs=rf_seq, re_v=re, pbs=pg_base_sl):
+                                    _san_grp_pg(sl, pbs, rfs, re_v)
 
-                        if w_pg == 2:
-                            @pl.when(re < w_tok)
-                            def _sp1(re_v=re, pbs=pg_base_sl):
-                                _san_grp_pg(sl, pbs + 1, 0, jnp.clip(re_v - page_size, 0, page_size))
-                        elif w_pg > 2:
-                            @pl.when(re < w_tok)
-                            def _stail(np=npg, re_v=re, pbs=pg_base_sl):
-                                last_p = jnp.clip(np - 1, 0, w_pg - 1)
-                                @pl.when((last_p > 0) & (re_v < (last_p + 1) * page_size))
-                                def _slp():
-                                    _san_grp_pg(
-                                        sl, pbs + last_p, 0, jnp.clip(re_v - last_p * page_size, 0, page_size)
-                                    )
-                                for p_i in range(1, w_pg):
-                                    @pl.when(p_i >= np)
-                                    def _zpi(pi_=p_i):
-                                        _zero_grp_pg(sl, pbs + pi_)
+                                if w_pg == 2:
+                                    @pl.when(re < w_tok)
+                                    def _sp1(re_v=re, pbs=pg_base_sl):
+                                        _san_grp_pg(sl, pbs + 1, 0, jnp.clip(re_v - page_size, 0, page_size))
+                                elif w_pg > 2:
+                                    @pl.when(re < w_tok)
+                                    def _stail(np=npg, re_v=re, pbs=pg_base_sl):
+                                        last_p = jnp.clip(np - 1, 0, w_pg - 1)
+                                        @pl.when((last_p > 0) & (re_v < (last_p + 1) * page_size))
+                                        def _slp():
+                                            _san_grp_pg(
+                                                sl, pbs + last_p, 0, jnp.clip(re_v - last_p * page_size, 0, page_size)
+                                            )
+                                        for p_i in range(1, w_pg):
+                                            @pl.when(p_i >= np)
+                                            def _zpi(pi_=p_i):
+                                                _zero_grp_pg(sl, pbs + pi_)
 
                     q_g = q_vmem_ref[pl.ds(grp_sz * g_i, grp_sz)]
                     s_new_g = jnp.concatenate(
@@ -7007,6 +7050,8 @@ def run_decode_fast_rpa(
             scope_name += "-coal"
         if run_cfg.lazy_slot_zero:
             scope_name += "-noz"
+        if run_cfg.no_tail_san:
+            scope_name += "-nosan"
         if run_cfg.pv_bf16:
             scope_name += "-pbf16"
         if run_cfg.page_reduce:
