@@ -81,6 +81,7 @@ def _transfer(calls, *, pp_rank=0, stage_parts=False, early_close=False, swa=Fal
     return SimpleNamespace(
         stage_parts=stage_parts,
         early_close=early_close,
+        early_parts=False,
         manager=SimpleNamespace(
             pp_rank=pp_rank,
             pp_size=2,

@@ -340,6 +340,357 @@ def test_early_part_then_closing_transfer(world):
     assert f"{ROOM}.p0" in world.controller.completed
 
 
+def part_transfers(world, index=0):
+    """Transfers of early part ``index`` the decode has coordinated so far (it
+    starts announced parts from maybe_start_pull)."""
+    world.pump()
+    world.decode.maybe_start_pull(ROOM)
+    return [t for t in world.controller.transfers if t["req_id"] == f"{ROOM}.p{index}"]
+
+
+def pages(*ranges):
+    return torch.tensor([p for r in ranges for p in r], dtype=torch.int64)
+
+
+def offer_on_every_stage(world, blocks):
+    for s in world.stages:
+        s.offer_part(ROOM, prefill_pages(s, blocks), blocks)
+    world.pump()
+
+
+def test_early_part_waits_for_the_forward_that_wrote_it(world):
+    """A part offered while its forward may still be running is announced only
+    once that stage's launch fence completes, on every stage."""
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    fences = [Fence() for _ in world.stages]
+    for s, fence in zip(world.stages, fences):
+        s.record_writes(fence, pages(range(10, 18)))
+    offer_on_every_stage(world, list(range(10, 18)))
+    assert part_transfers(world) == []
+    assert f"{ROOM}.p0" not in world.controller.registered
+    fences[0].ready = True
+    world.stages[0].advance_parts()
+    world.pump()
+    assert part_transfers(world) == []  # stage 1's forward has not completed
+    fences[1].ready = True
+    world.stages[1].advance_parts()
+    world.pump()
+    assert len(part_transfers(world)) == 1
+
+
+def test_finalize_announces_fenced_parts_before_the_closing_transfer(world):
+    world.decode.register_decode(
+        ROOM, list(range(100, 112)), [200, 201], None, world.infos
+    )
+    world.pump()
+    fences = [Fence() for _ in world.stages]
+    for s, fence in zip(world.stages, fences):
+        s.record_writes(fence, pages(range(10, 18)))
+    offer_on_every_stage(world, list(range(10, 18)))
+    assert part_transfers(world) == []
+    # At the result point every forward of the request has completed.
+    for s, fence in zip(world.stages, fences):
+        fence.ready = True
+        prefill_pages(s, [18, 19, 20], swa=[30, 31])
+        assert s.finalize_send(ROOM, None)
+    world.pump()
+    assert len(part_transfers(world)) == 1
+    assert world.decode.maybe_start_pull(ROOM) is True
+
+
+def launch(stage, slots, *, hicache_load_page_ids=None, hicache_consumer_index=-1):
+    """``stage`` launches a forward computing one request into token ``slots``
+    (page size 4); returns the fence make_fence handed out, if any."""
+    fences = []
+    stage.make_fence = lambda output: fences.append(Fence()) or fences[-1]
+    scheduler = SimpleNamespace(
+        req_to_token_pool=SimpleNamespace(req_to_token=torch.tensor([slots])),
+        token_to_kv_pool_allocator=SimpleNamespace(page_size=4),
+    )
+    req = SimpleNamespace(
+        prefix_len=0,
+        extend_end=len(slots),
+        kv=SimpleNamespace(req_pool_idx=0),
+    )
+    batch = SimpleNamespace(
+        reqs=[req],
+        hicache_load_page_ids=hicache_load_page_ids,
+        hicache_consumer_index=hicache_consumer_index,
+    )
+    result = SimpleNamespace(
+        next_token_ids=torch.zeros(1, dtype=torch.int64),
+        pp_hidden_states_proxy_tensors=SimpleNamespace(tensors={"h": Tensor(2, 4)}),
+    )
+    stage.final_chunks.launched(scheduler, 0, batch, result)
+    return fences[0] if fences else None
+
+
+def test_launch_records_the_pages_its_forward_writes(world):
+    stage = world.stages[0]
+    fence = launch(stage, list(range(40, 48)))
+    [(recorded, page_ids)] = stage.pending_writes
+    assert recorded is fence and page_ids.tolist() == [10, 11]
+    # HiCache loads queued with the forward write their pages too.
+    launch(
+        stage,
+        list(range(48, 52)),
+        hicache_load_page_ids=pages([3]),
+        hicache_consumer_index=0,
+    )
+    assert stage.pending_writes[-1][1].tolist() == [12, 3]
+    # Loads whose pages the scheduler did not record may write any page.
+    fence = launch(stage, list(range(52, 56)), hicache_consumer_index=0)
+    assert stage.pending_writes[-1] == (fence, None)
+    assert stage._writer_fence([99]) is fence
+
+
+def test_launch_records_no_writes_without_early_parts(world):
+    stage = world.stages[0]
+    stage.early_parts = False
+    assert launch(stage, list(range(40, 48))) is None
+    assert not stage.pending_writes
+
+
+def test_a_part_no_pending_forward_writes_goes_out_at_once(world):
+    """A cached prefix written by a finished forward does not wait for the
+    forwards still running, and every stage offers the same pages."""
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    for s in world.stages:
+        s.record_writes(Fence(), pages(range(50, 54)))
+    offer_on_every_stage(world, list(range(10, 18)))
+    [transfer] = part_transfers(world)
+    for s in world.stages:
+        [part] = s.early[ROOM]["parts"]
+        assert (part["start"], part["full"]) == (0, list(range(10, 18)))
+
+
+def test_a_part_waits_for_its_newest_writer_only(world):
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    older, newer, unrelated = Fence(), Fence(), Fence()
+    for s in world.stages:
+        s.record_writes(older, pages(range(10, 14)))
+        s.record_writes(newer, pages(range(14, 18)))
+        s.record_writes(unrelated, pages(range(60, 64)))
+    offer_on_every_stage(world, list(range(10, 18)))
+    assert part_transfers(world) == []
+    # One device stream: the newer writer completing implies the older one did.
+    newer.ready = True
+    for s in world.stages:
+        s.advance_parts()
+    world.pump()
+    assert len(part_transfers(world)) == 1
+
+
+def test_a_failed_probe_holds_its_part_until_finalize(world):
+    world.decode.register_decode(
+        ROOM, list(range(100, 112)), [200, 201], None, world.infos
+    )
+    world.pump()
+    for s in world.stages:
+        fence = Fence()
+        fence.set_exception(RuntimeError("probe copy failed"))
+        s.record_writes(fence, pages(range(10, 18)))
+    offer_on_every_stage(world, list(range(10, 18)))
+    for s in world.stages:
+        s.advance_parts()
+    world.pump()
+    assert part_transfers(world) == []
+    for s in world.stages:
+        prefill_pages(s, [18, 19, 20], swa=[30, 31])
+        assert s.finalize_send(ROOM, None)
+    world.pump()
+    assert len(part_transfers(world)) == 1
+
+
+def test_a_later_completed_forward_clears_an_earlier_failed_probe(world):
+    stage = world.stages[0]
+    failed, done = Fence(), Fence()
+    failed.set_exception(RuntimeError("probe copy failed"))
+    done.ready = True
+    stage.record_writes(failed, pages(range(10, 18)))
+    assert stage._writer_fence([10]) is failed
+    stage.record_writes(done, pages([60]))
+    assert stage._writer_fence([10]) is None
+    assert not stage.pending_writes
+
+
+def test_early_close_waits_for_a_fenced_early_part(world):
+    """A closing share closed early is announced only after the room's fenced
+    parts: the decode plans the closing transfer with every part it counts."""
+    for s in world.stages:
+        s.early_close = True
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    fences = [Fence() for _ in world.stages]
+    for s, fence in zip(world.stages, fences):
+        s.record_writes(fence, pages(range(10, 18)))
+        start = prefill_pages(s, list(range(10, 18)))
+        s.offer_part(ROOM, start, list(range(10, 18)))
+        s.close_early(ROOM, list(range(10, 21)), [30])
+    world.pump()
+    assert world.decode.maybe_start_pull(ROOM) is False
+    assert not world.decode.manager._failed
+    for s, fence in zip(world.stages, fences):
+        fence.ready = True
+        s.advance_parts()
+    world.pump()
+    assert world.decode.maybe_start_pull(ROOM) is True
+    assert not world.decode.manager._failed
+
+
+def test_capped_closing_parts_past_the_result_point_take_no_writer_fence(world):
+    """Parts cut from a long closing transfer at the result point come after
+    the room's forwards have completed; a later forward that may write any
+    page does not hold them."""
+    s = world.stages[0]
+    s.max_transfer_pages = 4
+    s.record_writes(Fence(), None)
+    with s.lock:
+        s._cap_closing(ROOM, list(range(10, 21)), at_result=True)
+    parts = s.early[ROOM]["parts"]
+    assert [part["start"] for part in parts] == [0, 4]
+    assert all(part["fence"] is None for part in parts)
+
+
+def test_capped_parts_of_an_early_close_wait_for_their_writers(world):
+    """A share closed early is cut again when the first consumer request
+    arrives, before the result point: those parts wait for the forwards that
+    may still write their pages."""
+    s = world.stages[0]
+    s.early_close = True
+    blocks = list(range(10, 21))
+    prefill_pages(s, blocks)
+    s.close_early(ROOM, blocks, [30])
+    s.max_transfer_pages = 4
+    writer = Fence()
+    s.record_writes(writer, None)
+    with s.lock, s.manager._state_lock:
+        s._close_again(ROOM)
+    parts = s.early[ROOM]["parts"]
+    assert [part["start"] for part in parts] == [0, 4]
+    assert all(part["fence"] is writer for part in parts)
+
+
+def test_parts_announce_in_index_order(world):
+    """The decode starts a room's parts in index order, so a part whose writer
+    finished first still waits for the part before it."""
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    first = [Fence() for _ in world.stages]
+    second = [Fence() for _ in world.stages]
+    for s, fence in zip(world.stages, first):
+        s.record_writes(fence, pages(range(10, 14)))
+    offer_on_every_stage(world, list(range(10, 14)))
+    for s, fence in zip(world.stages, second):
+        s.record_writes(fence, pages(range(14, 18)))
+    offer_on_every_stage(world, list(range(14, 18)))
+    for s, fence in zip(world.stages, second):
+        fence.ready = True
+        s.advance_parts()
+    assert part_transfers(world, 0) == [] and part_transfers(world, 1) == []
+    for s, fence in zip(world.stages, first):
+        fence.ready = True
+        s.advance_parts()
+    assert len(part_transfers(world, 0)) == 1
+    assert len(part_transfers(world, 1)) == 1
+
+
+def test_a_held_early_closed_share_that_fails_is_never_completed(world):
+    """A share closed early but still held behind a fenced part has no
+    registration; failing the room must not complete one."""
+    s = world.stages[0]
+    s.early_close = True
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    s.record_writes(Fence(), pages(range(10, 18)))
+    start = prefill_pages(s, list(range(10, 18)))
+    s.offer_part(ROOM, start, list(range(10, 18)))
+    s.close_early(ROOM, list(range(10, 21)), [30])
+    assert not s.sent[ROOM]["registered"]
+    s.failed.add(ROOM)
+    poll(s)
+    assert str(ROOM) not in world.controller.completed
+
+
+def test_result_point_releases_a_share_held_behind_a_failed_probe(world):
+    """A part whose probe copy failed holds the early-closed share; the result
+    point proves the room's writes completed and announces both, in order."""
+    for s in world.stages:
+        s.early_close = True
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    for s in world.stages:
+        failed = Fence()
+        failed.set_exception(RuntimeError("probe copy failed"))
+        s.record_writes(failed, pages(range(10, 18)))
+        start = prefill_pages(s, list(range(10, 18)))
+        s.offer_part(ROOM, start, list(range(10, 18)))
+        s.close_early(ROOM, list(range(10, 21)), [30])
+        s.advance_parts()
+    world.pump()
+    assert world.decode.maybe_start_pull(ROOM) is False
+    for s in world.stages:
+        prefill_pages(s, list(range(18, 21)), swa=[30])
+        assert s.finalize_send(ROOM, None)
+    world.pump()
+    assert world.decode.maybe_start_pull(ROOM) is True
+    assert not world.decode.manager._failed
+
+
+def test_result_point_does_not_wait_for_a_pending_probe(world):
+    """At the result point the room's writes have completed, so a part whose
+    probe copy is still queued goes out without waiting for it."""
+
+    waited = []
+
+    class Pending(Fence):
+        def result(self, timeout=None):
+            waited.append(self)  # a real pending probe would block here
+
+    world.decode.register_decode(
+        ROOM, list(range(100, 112)), [200, 201], None, world.infos
+    )
+    world.pump()
+    for s in world.stages:
+        s.record_writes(Pending(), pages(range(10, 18)))
+    offer_on_every_stage(world, list(range(10, 18)))
+    assert part_transfers(world) == []
+    for s in world.stages:
+        prefill_pages(s, [18, 19, 20], swa=[30, 31])
+        assert s.finalize_send(ROOM, None)
+    world.pump()
+    assert len(part_transfers(world)) == 1
+    assert world.decode.maybe_start_pull(ROOM) is True
+    assert waited == []
+
+
+def test_aborted_room_announces_no_more_parts(world):
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    fences = [Fence() for _ in world.stages]
+    for s, fence in zip(world.stages, fences):
+        s.record_writes(fence, pages(range(10, 18)))
+    offer_on_every_stage(world, list(range(10, 18)))
+    for s, fence in zip(world.stages, fences):
+        s.manager._aborted[ROOM] = time.time()
+        fence.ready = True
+        s.advance_parts()
+    assert f"{ROOM}.p0" not in world.controller.registered
+
+
+def test_early_parts_alone_start_the_fence_worker(world, monkeypatch):
+    monkeypatch.setenv("SGLANG_RAIDEN_PIPELINE_EARLY_PARTS", "1")
+    monkeypatch.delenv("SGLANG_RAIDEN_PIPELINE_STAGE_PARTS", raising=False)
+    producer, consumer = world.stages[0], world.decode
+    producer._init_overlap_state()
+    consumer._init_overlap_state()
+    assert producer.fence_executor is not None
+    assert consumer.fence_executor is None
+
+
 def test_room_waits_for_its_early_parts(world):
     world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
     world.pump()

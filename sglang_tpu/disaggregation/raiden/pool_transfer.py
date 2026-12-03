@@ -4,6 +4,7 @@ every KV page (a split sparse-MLA pool) to an attention-DP decode."""
 
 from __future__ import annotations
 
+import collections
 import concurrent.futures
 import hashlib
 import inspect
@@ -17,6 +18,7 @@ from types import SimpleNamespace
 from typing import Any, Sequence
 
 import msgspec
+import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -665,9 +667,17 @@ class RaidenPoolTransfer:
             concurrent.futures.ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="raiden-stage-fence"
             )
-            if self.stage_parts
+            if self.stage_parts or (self.early_parts and self.producer)
             else None
         )
+        # Producer: (completion fence, page ids written or None for any page) of
+        # each forward this stage launched that may not have completed, oldest
+        # first. The host offers a chunk's pages before the device has
+        # necessarily run the forward that writes them; early parts wait for the
+        # newest such writer.
+        self.pending_writes: collections.deque[
+            tuple[concurrent.futures.Future, torch.Tensor | None]
+        ] = collections.deque()
 
     def _check_support(self, raiden_service_pb2) -> None:
         """Reject topologies and native builds the pipeline transfer cannot serve."""
@@ -959,10 +969,16 @@ class RaidenPoolTransfer:
                 state["pending"] = (p_start, p_blocks)
                 return
             state["pending"] = None
-            self._reply_part(room, self._add_part(state, p_start, p_blocks))
+            # Only a forward still writing one of these pages holds the part; a
+            # prefix cached by a finished request goes out at once.
+            self._add_part(state, p_start, p_blocks, fence=self._writer_fence(p_blocks))
+            self._announce_parts(room)
 
-    def _add_part(self, state: dict, start: int, pages: list[int]) -> dict:
-        """Append the part of ``pages``, the room's pages from ``start`` on."""
+    def _add_part(
+        self, state: dict, start: int, pages: list[int], *, fence=None
+    ) -> dict:
+        """Append the part of ``pages``, the room's pages from ``start`` on,
+        announced once ``fence`` (a forward writing them) completes."""
         part = dict(
             index=len(state["parts"]),
             start=start,
@@ -971,6 +987,7 @@ class RaidenPoolTransfer:
             replied=set(),
             done=False,
             expires=time.monotonic() + self.manager._timeout_s,
+            fence=fence,
         )
         state["parts"].append(part)
         state["offered"] = start + len(pages)
@@ -996,10 +1013,12 @@ class RaidenPoolTransfer:
         copies_per_page = max(1, pool_count * dst_attn_tp)
         return max(1, _TPU_SYNC_MAX_TRANSFER_COPIES // copies_per_page)
 
-    def _cap_closing(self, room, full: list[int]) -> None:
+    def _cap_closing(self, room, full: list[int], *, at_result: bool) -> None:
         """Offer what a closing transfer would hold beyond the per-transfer
-        page cap as sequential parts of that many pages. Hold the manager's
-        state lock."""
+        page cap as sequential parts of that many pages. Past the room's
+        result point (``at_result``) its forwards have completed, so the parts
+        take no writer fence; before it (closed early) they wait for writers
+        of their pages. Hold the manager's state lock."""
         cap = self._transfer_page_cap(room)
         offered = self.early.get(room, {}).get("offered", 0)
         if not cap or self.stripe is not None or len(full) - offered <= cap:
@@ -1009,7 +1028,9 @@ class RaidenPoolTransfer:
         state["pending"] = None
         while len(full) - state["offered"] > cap:
             start = state["offered"]
-            self._add_part(state, start, full[start : start + cap])
+            pages = full[start : start + cap]
+            fence = None if at_result else self._writer_fence(pages)
+            self._add_part(state, start, pages, fence=fence)
 
     def _prefix_pages(self, room) -> int:
         """Pages of the request the decode already holds (its radix cache).
@@ -1045,7 +1066,9 @@ class RaidenPoolTransfer:
             )
         return prefix_len // page_tokens
 
-    def _close(self, room, full: list[int], side: list[int], aux: bytes) -> None:
+    def _close(
+        self, room, full: list[int], side: list[int], aux: bytes, *, at_result: bool
+    ) -> None:
         """Make the room's closing transfer, and the parts a long one is cut
         into, from the pages after the decode's prefix. Hold the manager's
         state lock."""
@@ -1056,8 +1079,10 @@ class RaidenPoolTransfer:
                 f"covers the request's {len(full)}"
             )
         full = full[skip:]
-        self._cap_closing(room, full)
-        self.sent[room] = self._closing_entry(room, full, side, aux)
+        self._cap_closing(room, full, at_result=at_result)
+        self.sent[room] = self._closing_entry(
+            room, full, side, aux, at_result=at_result
+        )
 
     def _close_again(self, room) -> None:
         """Close the room again once its first consumer names a prefix: a
@@ -1073,6 +1098,7 @@ class RaidenPoolTransfer:
             list(self.manager._prefill.send_blocks.get(room, [])),
             item["side"],
             item["aux"],
+            at_result=item["at_result"],
         )
 
     def _dst_attn_tp(self, room) -> int:
@@ -1214,6 +1240,14 @@ class RaidenPoolTransfer:
     def _reply_part(self, room, part) -> None:
         if not self.replies.get(room) or room in self.failed:
             return
+        fence = part.get("fence")
+        if fence is not None:
+            # Raiden reads the pages straight from HBM: announce them only once
+            # the forward that wrote them has completed (advance_parts retries).
+            # A failed probe proves nothing; the part waits for _flush_parts.
+            if not fence.done() or fence.exception() is not None:
+                return
+            part["fence"] = None
         if not part["registered"]:
             if not self._register_blocks(
                 room,
@@ -1229,6 +1263,74 @@ class RaidenPoolTransfer:
             part=part["index"], start=part["start"], full=len(part["full"])
         )
         self._announce(room, part, payload, b"", "replied")
+
+    def advance_parts(self) -> None:
+        """Announce every early part whose fence has completed since it was
+        offered, and a closing share closed early that waited for them."""
+        if not self.early_parts:
+            return
+        with self.lock:
+            for room, state in list(self.early.items()):
+                if not any(p.get("fence") is not None for p in state["parts"]):
+                    continue
+                if self._announce_parts(room) and room in self.sent:
+                    self._reply(room)
+
+    def _announce_parts(self, room) -> bool:
+        """Announce the room's parts in index order, each once its fence clears;
+        True once none is held. The decode starts parts in index order, so a
+        later part announced first could take the staging an earlier one needs."""
+        if room in self.manager._aborted:
+            return False
+        endpoints = self.replies.get(room, {}).keys()
+        for part in self.early.get(room, {}).get("parts", []):
+            if part["registered"] and part["replied"] >= endpoints:
+                continue  # every current consumer has it
+            self._reply_part(room, part)
+            if part.get("fence") is not None:
+                return False
+        return True
+
+    def _flush_parts(self, room) -> None:
+        """Announce a room's early parts before its closing transfer. At the result
+        point every forward writing the room's pages has completed, so their
+        fences are retired without waiting for the probe copies."""
+        for part in self.early.get(room, {}).get("parts", []):
+            part["fence"] = None
+        self._announce_parts(room)
+
+    def record_writes(
+        self, fence: concurrent.futures.Future, page_ids: torch.Tensor | None
+    ) -> None:
+        """This stage launched a forward that writes ``page_ids`` (None: any
+        page) and whose completion ``fence`` reports."""
+        with self.lock:
+            self._drain_writes()
+            if page_ids is None or page_ids.numel():
+                self.pending_writes.append((fence, page_ids))
+
+    def _drain_writes(self) -> None:
+        # One device stream per stage: a forward that completed proves every
+        # earlier one did, even one whose own probe failed.
+        done = [
+            i
+            for i, (fence, _) in enumerate(self.pending_writes)
+            if fence.done() and fence.exception() is None
+        ]
+        for _ in range(done[-1] + 1 if done else 0):
+            self.pending_writes.popleft()
+
+    def _writer_fence(self, block_ids: list[int]):
+        """The fence of the newest launched forward that may still be writing one
+        of ``block_ids``, or None. Device order makes it cover older writers."""
+        self._drain_writes()
+        if not self.pending_writes:
+            return None
+        ids = torch.tensor(block_ids, dtype=torch.int64)
+        for fence, page_ids in reversed(self.pending_writes):
+            if page_ids is None or bool(torch.isin(ids, page_ids).any()):
+                return fence
+        return None
 
     # ----- producer: stage groups ------------------------------------------
 
@@ -1385,10 +1487,19 @@ class RaidenPoolTransfer:
 
     # ----- producer: closing transfer --------------------------------------
 
-    def _closing_entry(self, room, full: list[int], side: list[int], aux: bytes):
+    def _closing_entry(
+        self,
+        room,
+        full: list[int],
+        side: list[int],
+        aux: bytes,
+        *,
+        at_result: bool = False,
+    ):
         """The room's closing transfer: the pages its early parts left, the
-        second engine's blocks (``side``) and the first-token metadata. Hold
-        the manager's state lock."""
+        second engine's blocks (``side``) and the first-token metadata;
+        ``at_result`` once the room's result point has passed. Hold the
+        manager's state lock."""
         state = self.early.get(room)
         start = state["offered"] if state else 0
         if full and start >= len(full):
@@ -1406,6 +1517,7 @@ class RaidenPoolTransfer:
             expires=time.monotonic() + self.manager._timeout_s,
             registered=False,
             replied=set(),
+            at_result=at_result,
         )
 
     def close_early(
@@ -1425,6 +1537,9 @@ class RaidenPoolTransfer:
                 self.sent[room] = self._closing_entry(
                     room, [int(b) for b in full], [int(b) for b in side], aux
                 )
+            # Parts whose forward is done go out now; the closing share waits
+            # for the rest (_reply), since the decode needs every part it counts.
+            self.advance_parts()
             self._reply(room)
 
     def finalize_send(self, room: int, aux_index: int | None) -> bool:
@@ -1458,6 +1573,7 @@ class RaidenPoolTransfer:
                     # Closed early: check its pages, and give a last-stage share
                     # sent without first-token metadata the result point's.
                     item = self.sent[room]
+                    item["at_result"] = True
                     if item["full"] != full[item["start"] :] or item["side"] != side:
                         mismatch = (
                             f"the pages registered before the result point "
@@ -1471,7 +1587,7 @@ class RaidenPoolTransfer:
                         late_aux = True
                 else:
                     try:
-                        self._close(room, full, side, aux)
+                        self._close(room, full, side, aux, at_result=True)
                     except ValueError as error:
                         mismatch = str(error)
                         self._abort_room(room, mismatch)
@@ -1483,15 +1599,15 @@ class RaidenPoolTransfer:
                     )
                 return False
             # Registration calls the controller, so it runs outside the
-            # manager's state lock.
+            # manager's state lock. Parts announce before the closing transfer.
+            self._flush_parts(room)
             if self.stage_parts:
                 self._advance_stage(room)
             else:
                 if late_aux:
                     self._announce_aux(room)
                 # Parts cut from a long closing transfer (_cap_closing) go first.
-                for part in self.early.get(room, {}).get("parts", []):
-                    self._reply_part(room, part)
+                self._announce_parts(room)
                 self._reply(room)
             return room not in self.failed
 
@@ -1537,6 +1653,15 @@ class RaidenPoolTransfer:
     def _reply(self, room):
         item = self.sent.get(room)
         if item is None or not self.replies.get(room) or room in self.failed:
+            return
+        if room in self.manager._aborted:
+            return
+        if any(
+            part.get("fence") is not None
+            for part in self.early.get(room, {}).get("parts", [])
+        ):
+            # The decode plans the closing transfer only with every part it
+            # counts announced; advance_parts or _flush_parts replies again.
             return
         if not item["registered"]:
             if not self._register_blocks(
@@ -1738,8 +1863,7 @@ class RaidenPoolTransfer:
                 )
                 if skip or needs_cap:
                     self._close_again(room)
-        for part in self.early.get(room, {}).get("parts", []):
-            self._reply_part(room, part)
+        self._announce_parts(room)
         if room in self.stage:
             self._reply_stage(room)
         self._reply(room)
@@ -2283,13 +2407,14 @@ class RaidenPoolTransfer:
     def _poll_producer(self) -> None:
         mgr = self.manager
         self._expire_parts()
+        self.advance_parts()
         for room, entry in list(self.stage.items()):
             if not entry["ready"] and room not in self.failed:
                 self._advance_stage(room)
             if entry["done"] and entry["aux"] is not None:
                 self.done_send.add(room)
         for room in (self.done_send | self.failed) - self.retired:
-            if room in self.sent:
+            if room in self.sent and self.sent[room]["registered"]:
                 # An empty registration is left to the controller: completing
                 # it could come before the decode claims the transfer.
                 if self._owns_pages(self.sent[room]["full"]):
