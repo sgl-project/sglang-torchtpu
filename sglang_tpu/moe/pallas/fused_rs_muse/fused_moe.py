@@ -721,6 +721,11 @@ def moe_gmm_local_rs_nodedup(
         and (-_probe_qbs_f) % _caller_qbs == 0
     ):
         _caller_qbs = -_probe_qbs_f
+    _out_dtype = (
+        jnp.dtype(jnp.bfloat16)
+        if jnp.dtype(hidden_states_local.dtype) == jnp.float8_e4m3fn
+        else hidden_states_local.dtype
+    )
     block_sizes = _select_fused_rs_block_sizes(
         size_m=size_m,
         size_k1=w1_shape[1],
@@ -730,11 +735,7 @@ def moe_gmm_local_rs_nodedup(
         size_group=num_local_experts,
         size_lhs_group=group_sizes.shape[0],
         ep_size=ep_size,
-        out_dtype=(
-            jnp.dtype(jnp.bfloat16)
-            if jnp.dtype(hidden_states_local.dtype) == jnp.float8_e4m3fn
-            else hidden_states_local.dtype
-        ),
+        out_dtype=_out_dtype,
         w1_dtype=w1.dtype,
         w2_dtype=w2.dtype,
         is_quantized=w1_scale is not None,
@@ -820,8 +821,8 @@ def moe_gmm_local_rs_nodedup(
             envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS.get()
         )
         if _abs_sfp8 > 0.0:
-            out_buf = out_buf.astype(hidden_states_local.dtype) * jnp.asarray(
-                1.0 / _abs_sfp8, dtype=hidden_states_local.dtype
+            out_buf = out_buf.astype(_out_dtype) * jnp.asarray(
+                1.0 / _abs_sfp8, dtype=_out_dtype
             )
 
     local_topk_weights = (

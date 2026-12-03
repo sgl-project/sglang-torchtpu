@@ -7125,3 +7125,100 @@ def test_w46_c32k_c48k_smem_u16_imem_and_default_preservation():
         finally:
             jax.clear_caches()
             gc.collect()
+
+
+def test_w52_cp2048_prequant_static_fp8_rs_dequants_to_bf16_for_tc_combine() -> None:
+    """Verify w52: mixed-chunk cp>=2048 (size_m>=16384) prequants bf16 LHS to fp8, yet
+    dequants static-FP8 RS output to bfloat16 (not fp8) before _tc_combine_bf16."""
+    import gc
+    import os
+    from unittest.mock import patch
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import numpy as np
+
+    from sglang_tpu.moe.pallas.fused_rs_muse.fused_moe import moe_gmm_local_rs_nodedup
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    env_w52 = {
+        "SGLANG_TPU_MUSE_KERNEL_FLATTEN_BS_META": "1",
+        "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "3",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N": "256",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": "8",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_W4A8_K_CHAIN": "0",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_W2_FP8_CACHE": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_EXPERT_OUTER_FP8": "0",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_GATHER_2AHEAD": "6",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS": "4",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": "2",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_INTERLEAVE_RS": "12",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_WEIGHT_LOOKAHEAD": "2",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES": "256,4096,4096,4096,4096,2,1",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+        "SGLANG_TPU_MUSE_KERNEL_COMPACT_FP4_QBLOCK": "2048",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_SMEM_WINDOW_ROWS": "0",
+    }
+
+    with (
+        patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        tpu_info_for_cpu_export(),
+        jax.default_device(jax.devices("cpu")[0]),
+        patch.dict(os.environ, env_w52),
+    ):
+        try:
+            topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+            ep_sz, e_loc, num_tok = 8, 32, 2048
+            chunk_tok = num_tok // ep_sz
+            e_glob = ep_sz * e_loc
+            mesh = Mesh(np.array(topo.devices), ("model",))
+            sh_r, sh_m = NamedSharding(mesh, P()), NamedSharding(mesh, P("model"))
+            sd = jax.ShapeDtypeStruct
+
+            def _fn(h, w1, w1s, w2, w2s, w1gs, w2gs, go, tw, ti, pnw):
+                return moe_gmm_local_rs_nodedup(
+                    h, w1, w1s, None, w2, w2s, None, w1gs, w2gs, go, tw, ti, pnw,
+                    activation="silu", topk=8, ep_size=ep_sz, ep_axis_name="model",
+                    has_post_norm=True, sp_enabled=True, block_scatter=True,
+                    return_raw_out_buf=False,
+                )
+
+            specs = [
+                sd((num_tok, 4096), jnp.bfloat16, sharding=sh_r),
+                sd((e_glob, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((e_glob, 2, 8192), jnp.bfloat16, sharding=sh_m),
+                sd((e_glob, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((e_glob, 2, 4096), jnp.bfloat16, sharding=sh_m),
+                sd((e_glob, 2), jnp.float32, sharding=sh_m),
+                sd((e_glob,), jnp.float32, sharding=sh_m),
+                sd((ep_sz,), jnp.int32, sharding=sh_m),
+                sd((chunk_tok, 8), jnp.bfloat16, sharding=sh_r),
+                sd((num_tok, 8), jnp.int32, sharding=sh_r),
+                sd((4096,), jnp.bfloat16, sharding=sh_r),
+            ]
+            in_sp = (P(), *(P("model"),) * 7, P(), P(), P())
+            compiled = (
+                jax.jit(
+                    jax.shard_map(
+                        _fn, mesh=mesh, in_specs=in_sp, out_specs=P("model", None), check_vma=False
+                    )
+                )
+                .trace(*specs)
+                .lower()
+                .compile()
+            )
+            hlo = compiled.as_text()
+            assert "tc_combine_bf16" in hlo
+        finally:
+            jax.clear_caches()
+            gc.collect()
