@@ -25,6 +25,8 @@ class StagingAdmission:
     not admitted stay pending and are retried. A hybrid model's sliding-window
     pages and GDN state rows are seated by their own engines with their own
     pools, so a read that carries them is charged against each of those pools.
+    A pool staged one page per slot (a last-page pool) bounds the reads that
+    touch it to that many at once, whatever their other pages.
     Keys are whatever identifies one read -- a room, or a room's chunk.
 
     Reads are admitted in the order they ask: a read that did not fit holds
@@ -38,6 +40,7 @@ class StagingAdmission:
         swa_capacity: Optional[int] = None,
         state_capacity: Optional[int] = None,
         draft_capacity: Optional[int] = None,
+        last_page_capacity: Optional[int] = None,
     ):
         self.capacity = max(1, int(capacity))
         self.swa_capacity = None if swa_capacity is None else max(1, int(swa_capacity))
@@ -47,7 +50,11 @@ class StagingAdmission:
         self.draft_capacity = (
             None if draft_capacity is None else max(1, int(draft_capacity))
         )
-        self._in_flight: Dict[Any, Tuple[int, int, int, int]] = {}
+        self.last_page_capacity = (
+            None if last_page_capacity is None else max(1, int(last_page_capacity))
+        )
+        # pages, swa_pages, state_pages, draft_pages and last_pages per read.
+        self._in_flight: Dict[Any, Tuple[int, int, int, int, int]] = {}
         self._waiting: Optional[Any] = None
 
     def __len__(self) -> int:
@@ -61,17 +68,23 @@ class StagingAdmission:
         """The read holding the head of the line, if any."""
         return self._waiting
 
+    def _sum(self, index: int) -> int:
+        return sum(charge[index] for charge in self._in_flight.values())
+
     def pages(self) -> int:
-        return sum(pages for pages, _, _, _ in self._in_flight.values())
+        return self._sum(0)
 
     def swa_pages(self) -> int:
-        return sum(swa_pages for _, swa_pages, _, _ in self._in_flight.values())
+        return self._sum(1)
 
     def state_pages(self) -> int:
-        return sum(state_pages for _, _, state_pages, _ in self._in_flight.values())
+        return self._sum(2)
 
     def draft_pages(self) -> int:
-        return sum(draft_pages for _, _, _, draft_pages in self._in_flight.values())
+        return self._sum(3)
+
+    def last_pages(self) -> int:
+        return self._sum(4)
 
     def admit(
         self,
@@ -80,27 +93,32 @@ class StagingAdmission:
         swa_pages: int = 0,
         state_pages: int = 0,
         draft_pages: int = 0,
+        last_pages: int = 0,
     ) -> bool:
         """Reserves ``pages`` of the pool (``swa_pages`` of the sliding-window
-        pool, ``state_pages`` of the GDN state pool, plus any draft pool) for
-        ``key``. False means try again later."""
+        pool, ``state_pages`` of the GDN state pool, plus any draft pool, and
+        ``last_pages`` of the last-page pools) for ``key``. False means try
+        again later."""
         if key in self._in_flight:
             return True
         pages = int(pages)
         swa_pages = int(swa_pages)
         state_pages = int(state_pages)
         draft_pages = int(draft_pages)
+        last_pages = int(last_pages)
         if (
             pages > self.capacity
             or _exceeds(swa_pages, self.swa_capacity)
             or _exceeds(state_pages, self.state_capacity)
             or _exceeds(draft_pages, self.draft_capacity)
+            or _exceeds(last_pages, self.last_page_capacity)
         ):
             raise ValueError(
                 f"read {key!r} needs {pages} pages, {swa_pages} sliding-window "
-                f"pages, {state_pages} state rows and {draft_pages} draft pages, "
-                f"more than the pool holds ({self.capacity}, {self.swa_capacity}, "
-                f"{self.state_capacity} and {self.draft_capacity})"
+                f"pages, {state_pages} state rows, {draft_pages} draft pages and "
+                f"{last_pages} last pages, more than the pool holds "
+                f"({self.capacity}, {self.swa_capacity}, {self.state_capacity}, "
+                f"{self.draft_capacity} and {self.last_page_capacity})"
             )
         if self._waiting is not None and self._waiting != key:
             return False
@@ -115,11 +133,21 @@ class StagingAdmission:
                 draft_pages > 0
                 and self.draft_pages() + draft_pages > self.draft_capacity
             )
+            or (
+                last_pages > 0
+                and self.last_pages() + last_pages > self.last_page_capacity
+            )
         ):
             self._waiting = key
             return False
         self._waiting = None
-        self._in_flight[key] = (pages, swa_pages, state_pages, draft_pages)
+        self._in_flight[key] = (
+            pages,
+            swa_pages,
+            state_pages,
+            draft_pages,
+            last_pages,
+        )
         return True
 
     def release(self, key: Any) -> None:

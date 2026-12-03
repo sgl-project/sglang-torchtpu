@@ -251,6 +251,8 @@ def make(w, mode, rank, name, *, split=False, ring=False):
     t.dst_units = [SimpleNamespace(**fields(r, t.controller)) for r in ranks]
     t.max_blocks = PAGES
     t.admission = StagingAdmission(4 * PAGES, 4)
+    t.page_admission = True
+    t.producer_arenas = set()
     t.engine = harness.Engine()
     link = ps.SideLink(
         family=ps.STATE,
@@ -451,6 +453,72 @@ def test_a_long_request_moves_as_capped_transfers():
     for t in w.decodes:
         assert str(ROOM) in t.manager._completed_recv
     assert not any(t.manager._failed for t in (*w.stages, *w.decodes))
+
+
+def test_last_page_pool_slots_bound_concurrent_closing_transfers():
+    """A last-page pool stages one page per slot, so two short closing
+    transfers that fit the page arena together still run one at a time when
+    the smallest arena (here a stage's) has one last-page slot."""
+    w = make_world(False, False)
+    rooms = [ROOM, ROOM + 1]
+    for t in w.stages:
+        t.admission = StagingAdmission(4 * PAGES, 4, last_page_capacity=1)
+    started = []
+
+    def deferred(**kwargs):
+        if not kwargs["req_id"].startswith("state:"):  # the twin's
+            started.append(kwargs["req_id"])
+        return True  # accepted; landing is reported later
+
+    for t in w.decodes:
+        t.admission = StagingAdmission(4 * PAGES, 4, last_page_capacity=4)
+        t.client_type = lambda address: SimpleNamespace(coordinate_transfer=deferred)
+        for room in rooms:
+            t.register_decode(room, [30, 21], [3], None, w.infos)
+    w.pump()
+    for t in w.stages:
+        for room in rooms:
+            with t.manager._state_lock:
+                t.manager._prefill.send_blocks[room] = [5, 6]
+                t.manager._prefill.send_state_rows[room] = [2]
+            assert t.finalize_send(room, None)
+    w.pump()
+    d = w.decodes[0]
+    assert d.admission.last_page_capacity == 1
+    assert d.maybe_start_pull(ROOM)
+    assert not d.maybe_start_pull(ROOM + 1)
+    assert started == [str(ROOM)]
+    assert (d.admission.pages(), d.admission.last_pages()) == (2, 1)
+    d.admission.release(ROOM)  # the first transfer landed
+    assert d.maybe_start_pull(ROOM + 1)
+    assert started == [str(ROOM), str(ROOM + 1)]
+
+
+def test_second_engine_slots_pair_whole_full_slots_with_last_page_pools():
+    """With last-page pools every transfer carrying a twin also takes a whole
+    full-attention slot, so second-engine slots are priced in whole pairs."""
+    calls = []
+    manager = SimpleNamespace(
+        _num_slots=lambda tensors, max_blocks, **budget: calls.append(budget) or 7,
+        _rank_budget_bytes=lambda: 1 << 40,
+    )
+    family = SimpleNamespace(max_blocks=lambda manager: 1)
+    state = [torch.zeros(4, 8, dtype=torch.uint8)]  # 8-byte rows
+    full = [torch.zeros(4, 16, dtype=torch.uint8)]  # 16-byte pages
+    assert ps.plan_slots(manager, family, state, full, 32, whole_pairs=True) == (
+        7,
+        1,
+        7 * 8,
+    )
+    assert calls[-1] == dict(paired_slot_bytes=16 * 32)
+    ps.plan_slots(manager, family, state, full, 32)
+    assert calls[-1] == dict(paired_slot_bytes=16 * 32 // ps.WINDOW_SLOTS_PER_FULL_SLOT)
+
+
+def test_a_transfer_without_a_last_page_pool_takes_no_last_page_slot():
+    assert pl._last_pages(None) == 0
+    assert pl._last_pages({"transfer_pool_tags": ["fa.l0", "mla.nope.l3"]}) == 0
+    assert pl._last_pages({"transfer_pool_tags": ["fa.l0", "dsa.raw.l3"]}) == 1
 
 
 @pytest.mark.parametrize("decode_asks_first", [True, False])
