@@ -300,9 +300,30 @@ def _unpack_scope1_b1_refs(
             r2b_r = r_pair if r_pair == 8 else 8
             r2b_c = half if r_pair == 8 else 128
             rs2_b = w1_rs.at[pl.ds(r1a_r + two_pair + r_pair, r2b_r), pl.ds(0, r2b_c)]
-        b1_ephem = (rs1_a, rs1_b, rs2_a, rs2_b, *b1_s1[1:7])
-        exp_in_s1 = b1_s1[7] if need_b1_exp_in else None
+        b1_ephem = (
+            (
+                rs1_a,
+                rs1_b,
+                rs2_a,
+                rs2_b,
+                b1_s1[1],
+                b1_s1[2],
+                b1_s1[3],
+                b1_s1[4],
+                b1_s1[1],
+                b1_s1[5],
+            )
+            if not interpret_mode
+            else (rs1_a, rs1_b, rs2_a, rs2_b, *b1_s1[1:7])
+        )
+        exp_in_s1 = (b1_s1[6] if not interpret_mode else b1_s1[7]) if need_b1_exp_in else None
         return w_router_buf, b1_ephem, exp_in_s1
+    if not interpret_mode:
+        return (
+            w_router_buf,
+            (*b1_s1[1:9], b1_s1[5], b1_s1[9]),
+            (b1_s1[10] if need_b1_exp_in else None),
+        )
     return w_router_buf, b1_s1[1:11], (b1_s1[11] if need_b1_exp_in else None)
 
 
@@ -2267,8 +2288,11 @@ def _b1_moe_b2_chip_sharded_impl(
         if ((not sharded_moe_in) and use_3d_x and (interpret_mode or scoped_2s_l2))
         else None
     )
-    b2_scalar_dummy_post = next(it)
-    b2_scalar_dummy_cols = next(it)
+    if (not interpret_mode) and sharded_moe_in and (r_pair != 8):
+        b2_scalar_dummy_post = b2_scalar_dummy_cols = exp_3d_buf
+    else:
+        b2_scalar_dummy_post = next(it)
+        b2_scalar_dummy_cols = next(it)
 
     o_it_init = iter(moe_outer_refs)
     stitched_outer_only = [
@@ -2936,6 +2960,7 @@ def _prepare_chip_b1_moe_b2_setup(
         for idx, (sp, flg) in enumerate(zip(moe_scratch, moe_is_scope1))
         if flg
     ]
+    reuse_2s_b2_dummy = (not interpret_mode) and sharded_moe_in and (r_pair != 8)
     outer_shared_vmem = [
         v_w_pre_pair_buf,
         v_s_buf,
@@ -2948,8 +2973,7 @@ def _prepare_chip_b1_moe_b2_setup(
         v_exp_3d,
         *v_moe_sh,
         *v_moe_rep,
-        v_b2_dummy_post,
-        v_b2_dummy_cols,
+        *([] if reuse_2s_b2_dummy else [v_b2_dummy_post, v_b2_dummy_cols]),
     ]
     alias_rs_in_w1 = _can_alias_scope1_rs_in_w1(
         moe_scratch[w1_idx].shape, r_pair=r_pair, interpret_mode=interpret_mode
@@ -2961,7 +2985,7 @@ def _prepare_chip_b1_moe_b2_setup(
         v_router_pair,
         v_pre_my,
         v_pre_mate,
-        v_sq_pair_pre,
+        *([v_sq_pair_pre] if interpret_mode else []),
         v_logits,
         *v_exp_in,
         *([v_next_in_vmem] if (scoped_2s_l2 and not interpret_mode) else []),
@@ -4703,8 +4727,7 @@ def b1_moe_b2_rpad_chip_sharded_jax(
             if (run_grp_vec and run_cfg.loop_kind == "ring4k")
             else 1
         )
-        short_grp = run_short_cfg.swabatch_group_size if run_short_cfg is not None else 1
-        state_rows = q_heads * max(sh_grp, rg_grp, short_grp)
+        state_rows = q_heads * max(sh_grp, rg_grp)
         has_init_sv = bool(run_cfg.hoist_new_kv or run_grp_vec or has_short)
         scope2_rpad_vmem = (
             vmem((rows, 16, 128), jnp.bfloat16),  # rpad_q_vmem

@@ -263,6 +263,7 @@ def _build_rpad_scope_plan(
     rg_grp = (
         cfg_rpa.ring_group_size if (grp_vec and cfg_rpa.loop_kind == "ring4k") else 1
     )
+    state_rows = q_heads * max(sh_grp, rg_grp)
     short_cfg, short_cap = (
         (None, 0)
         if (replicated or (short_full_cap is not None and short_full_cap <= 0))
@@ -282,8 +283,6 @@ def _build_rpad_scope_plan(
             cap_tokens=short_full_cap,
         )
     )
-    short_grp = short_cfg.swabatch_group_size if short_cfg is not None else 1
-    state_rows = q_heads * max(sh_grp, rg_grp, short_grp)
     has_init_sv = bool(cfg_rpa.hoist_new_kv or grp_vec or (short_cfg is not None))
     b_pad32 = align_to(rows, 32)
     rpad_vmem = (
@@ -617,8 +616,11 @@ def _k2_chip_sharded_kernel(
         if ((not sharded_moe_in) and use_3d_x and (interpret_mode or scoped_2s_l2))
         else None
     )
-    b2_scalar_dummy_post = next(it)
-    b2_scalar_dummy_cols = next(it)
+    if (not interpret_mode) and sharded_moe_in and (r_pair != 8):
+        b2_scalar_dummy_post = b2_scalar_dummy_cols = exp_3d_buf
+    else:
+        b2_scalar_dummy_post = next(it)
+        b2_scalar_dummy_cols = next(it)
 
     o_it_init = iter(moe_outer_refs)
     stitched_outer = [
@@ -3024,23 +3026,18 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             * (4 * 128 * jnp.dtype(kv_flat_b.dtype).itemsize)
         )
         bkv_bytes_max = max(bkv_bytes_a, bkv_bytes_b)
-        # Wave-27/37/41 (w43/w53/w57): on TP=8 2-scope, deferring w_qkv/w_gate into nested
+        # Wave-27/37/41/49 (w43/w53/w57/w65): on TP=8 2-scope, deferring w_qkv/w_gate into nested
         # _b2_inner frees 18 MiB w_pre_pair_buf before _rpad_inner while preserving B2 ICI/Gate
         # bkv overlap (0-ULP vs split_b2_rpad: 512B sh64, D2 sh64 s4, D2 B=128 LC c8k/s2, and
-        # 512B B=128 ring8k s4 16M); keep bkv>20M on split_b2_rpad fallback and keep D2 sh64 s3
-        # (<=6M) & 512B B=64 ring8k s4 (16M) unsplit.
+        # all TP=8 B=128 512B/D2 configs <=20M incl. SWA+SWA under STATIC_HOLDER_MASK=1, saving
+        # 2 MiB Scope-1/outer VMEM so outer_2s_l2 stays ON <=16M); keep bkv>20M on split_b2_rpad
+        # fallback and keep D2 sh64 s3 (<=6M) & 512B B=64 ring8k s4 (16M) unsplit.
         auto_defer_b2 = (
             (world_size == 8)
             and (bkv_bytes_max <= 20 * 1024**2)
             and (
                 (has_shared_lc and ((not kv_pack_dense2) or (sh_bkv_bytes > 6 * 1024**2)))
-                or (kv_pack_dense2 and rows == 128 and bkv_bytes_max > 12 * 1024**2)
-                or (
-                    (not kv_pack_dense2)
-                    and (not kv_pack_bd4)
-                    and rows == 128
-                    and bkv_bytes_max > 15 * 1024**2
-                )
+                or (rows == 128 and (not kv_pack_bd4))
             )
         )
         eff_defer_b2 = (not st["interpret_mode"]) and (
