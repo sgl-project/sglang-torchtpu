@@ -32,6 +32,7 @@ it reads a valid exponent rather than payload.
 
 from __future__ import annotations
 
+import functools
 from types import SimpleNamespace
 from typing import Any, Protocol, runtime_checkable
 
@@ -361,3 +362,32 @@ def head_slice_part(
         dst_space_version=1,
         spans=spans,
     )
+
+
+@functools.cache
+def slice_copies_per_page_rank(
+    fmt: Mxint8PageFormat, *, dst_attn_tp: int, dst_heads: int
+) -> tuple[int, int]:
+    """(spans, repeats) a TP=1 producer's kv-head slices of one page take per
+    consumer rank, at most over the producer head counts that give a rank
+    ``dst_heads`` (head_slice_params: max(1, heads // dst_attn_tp)). tpu-sync
+    bounds a transfer's spans and each pool's summed span counts."""
+    fmt.check_head_slices()
+    lowest = dst_heads * dst_attn_tp if dst_heads > 1 else 1
+    spans = repeats = 1
+    for heads in range(lowest, (dst_heads + 1) * dst_attn_tp):
+        page = SimpleNamespace(shape=(1, fmt.rows(heads), fmt.width))
+        try:
+            part = head_slice_part(
+                fmt,
+                tag="",
+                tensor=page,
+                blocks=[0],
+                dst_attn_tp=dst_attn_tp,
+                total_kv_heads=heads,
+            )
+        except ValueError:  # a head count this format cannot slice
+            continue
+        spans = max(spans, -(-len(part.spans) // dst_attn_tp))
+        repeats = max(repeats, -(-sum(s.count for s in part.spans) // dst_attn_tp))
+    return spans, repeats

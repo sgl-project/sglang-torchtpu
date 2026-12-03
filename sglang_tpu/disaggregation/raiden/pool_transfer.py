@@ -5,6 +5,7 @@ every KV page (a split sparse-MLA pool) to an attention-DP decode."""
 from __future__ import annotations
 
 import concurrent.futures
+import functools
 import hashlib
 import inspect
 import json
@@ -543,9 +544,7 @@ class RaidenPoolTransfer:
         self.lock = threading.RLock()
         self.draft_kv_heads = getattr(groups, "draft_kv_head_num", None)
         self.draft_swa_kv_heads = getattr(groups, "draft_swa_kv_head_num", None)
-        self.page_formats = getattr(groups, "page_formats", _NO_PAGE_FORMATS)
-        # Native copies per page, pool and rank of MXINT8 slices, by consumer TP.
-        self._spans_per_page: dict[int, int] = {}
+        self.page_formats = groups.page_formats
         # A pool family with another block count gets an engine of its own.
         self.pools, side_pools = pool_side_engine.split_manifest(
             pool_manifest(groups, manager.attn_tp_size)
@@ -1029,36 +1028,37 @@ class RaidenPoolTransfer:
             (int(meta.get("pool_count") or 0) for meta in replies.values()),
             default=0,
         ) or (len(getattr(self, "pools", ())) * self.manager.pp_size)
-        copies_per_page = max(
-            1, pool_count * dst_attn_tp * self._spans_per_page_rank(dst_attn_tp)
+        # MXINT8 slices take several spans per page and rank; every stage reads
+        # the same counts from the decode, so all cut a request at the same pages.
+        spans = max(int(meta.get("slice_spans") or 1) for meta in replies.values())
+        repeats = max(int(meta.get("slice_repeats") or 1) for meta in replies.values())
+        copies_per_page = max(1, pool_count * dst_attn_tp * spans)
+        return max(
+            1,
+            min(
+                _TPU_SYNC_MAX_TRANSFER_COPIES // copies_per_page,
+                # tpu-sync also bounds each pool's summed span counts.
+                _TPU_SYNC_MAX_TRANSFER_COPIES // (dst_attn_tp * repeats),
+            ),
         )
-        return max(1, _TPU_SYNC_MAX_TRANSFER_COPIES // copies_per_page)
 
-    def _spans_per_page_rank(self, dst_attn_tp: int) -> int:
-        """Native copies per page, pool and consumer rank: one for whole pages
-        and per-head slices, more for an MXINT8 kv-head slice, which moves its
-        payload, exponent rows and padding as separate byte runs."""
-        if dst_attn_tp == 1 or not self.page_formats:
-            return 1
-        cached = self._spans_per_page.get(dst_attn_tp)
-        if cached is not None:
-            return cached
-        most = 1
+    @functools.cached_property
+    def _slice_copies(self) -> tuple[int, int]:
+        """(spans, repeats) per page and rank of the producers' MXINT8 kv-head
+        slices into this decode's pools; (1, 1) for whole pages and other KV."""
+        mgr = self.manager
+        spans = repeats = 1
+        if mgr.attn_tp_size == 1:
+            return spans, repeats
         for pool, tensor in zip(self.pools, self.tensors):
-            if _kv_rank(tensor) != _MXINT8_KV_RANK or is_replicated_pool(pool["tag"]):
+            if is_replicated_pool(pool["tag"]) or _kv_rank(tensor) != _MXINT8_KV_RANK:
                 continue
             fmt = mxint8_format(self.page_formats, pool["tag"])
-            part = pp_mxint8.head_slice_part(
-                fmt,
-                tag=pool["tag"],
-                tensor=tensor,
-                blocks=[0],
-                dst_attn_tp=dst_attn_tp,
-                total_kv_heads=fmt.heads(tensor),
+            pool_spans, pool_repeats = pp_mxint8.slice_copies_per_page_rank(
+                fmt, dst_attn_tp=mgr.attn_tp_size, dst_heads=fmt.heads(tensor)
             )
-            most = max(most, -(-len(part.spans) // dst_attn_tp))
-        self._spans_per_page[dst_attn_tp] = most
-        return most
+            spans, repeats = max(spans, pool_spans), max(repeats, pool_repeats)
+        return spans, repeats
 
     def _cap_closing(self, room, full: list[int]) -> None:
         """Offer what a closing transfer would hold beyond the per-transfer
@@ -1678,6 +1678,8 @@ class RaidenPoolTransfer:
                 page_shards=self._page_shards(),
                 prefix_len=int(prefix_len),
                 pool_count=len(self.pools),
+                slice_spans=self._slice_copies[0],
+                slice_repeats=self._slice_copies[1],
             )
         ).encode()
         for info in infos:

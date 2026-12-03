@@ -212,22 +212,66 @@ def test_whole_page_slice_moves_exponents_and_padding_in_one_run():
 
 def test_transfer_page_cap_counts_each_mxint8_span():
     """A long closing transfer is cut so its native copies stay within
-    tpu-sync's limit; an MXINT8 slice takes up to 3 copies per page and rank
-    here (the last rank's padding run), not 1."""
+    tpu-sync's limit; the decode counts an MXINT8 slice's spans per page and
+    rank (3 for the last rank's padding run here, not 1), and every stage reads
+    that count, so all cut a request at the same pages."""
     fmt = pp_mxint8.Mxint8PageFormat(
         layout="blocked", head_dim=64, group_size=32, page_size=512
     )
     heads, pools = 16, 10
-    t = object.__new__(pl.RaidenPoolTransfer)
-    t.max_transfer_pages = 0
-    t.page_formats = {"fa": fmt}
-    t._spans_per_page = {}
-    t.pools = [{"tag": "fa.l0"}]
-    t.tensors = [torch.zeros((4, fmt.rows(heads), fmt.width), dtype=torch.int8)]
-    t.replies = {1: {"d": dict(attn_tp_size=heads, pool_count=pools)}}
-    assert t._transfer_page_cap(1) == (1 << 20) // (pools * heads * 3)
-    t.replies = {2: {"d": dict(attn_tp_size=1, pool_count=pools)}}
-    assert t._transfer_page_cap(2) == (1 << 20) // pools  # whole pages
+    decode = object.__new__(pl.RaidenPoolTransfer)
+    decode.manager = SimpleNamespace(attn_tp_size=heads)
+    decode.page_formats = {"fa": fmt}
+    decode.pools = [{"tag": "fa.l0"}, {"tag": "mla.nope.l1"}]
+    decode.tensors = [
+        torch.zeros((4, fmt.rows(1), fmt.width), dtype=torch.int8),
+        torch.zeros((4, 64, 576), dtype=torch.bfloat16),
+    ]
+    spans, repeats = decode._slice_copies
+    assert (spans, repeats) == (3, 6)
+    stage = object.__new__(pl.RaidenPoolTransfer)
+    stage.max_transfer_pages = 0
+    meta = dict(
+        attn_tp_size=heads, pool_count=pools, slice_spans=spans, slice_repeats=repeats
+    )
+    stage.replies = {1: {"d": meta}}
+    assert stage._transfer_page_cap(1) == min(
+        (1 << 20) // (pools * heads * spans), (1 << 20) // (heads * repeats)
+    )
+    # With one pool, each pool's summed span counts bind instead.
+    stage.replies = {3: {"d": dict(meta, pool_count=1)}}
+    assert stage._transfer_page_cap(3) == (1 << 20) // (heads * repeats)
+    # An older decode announces no count: one span per page, pool and rank.
+    stage.replies = {2: {"d": dict(attn_tp_size=heads, pool_count=pools)}}
+    assert stage._transfer_page_cap(2) == (1 << 20) // (pools * heads)
+
+
+def test_slice_spans_cover_every_head_count_a_rank_width_can_mean():
+    """A decode rank holding one kv-head may hold it whole or as a replica, or
+    one of an uneven split; the count takes the largest over those."""
+    fmt = pp_mxint8.Mxint8PageFormat(
+        layout="merged", head_dim=64, group_size=32, page_size=128
+    )
+    tp = 8
+    got = pp_mxint8.slice_copies_per_page_rank(fmt, dst_attn_tp=tp, dst_heads=1)
+    counts = []
+    for h in range(1, 2 * tp):
+        try:
+            part = pp_mxint8.head_slice_part(
+                fmt,
+                tag="",
+                tensor=SimpleNamespace(shape=(1, fmt.rows(h), fmt.width)),
+                blocks=[0],
+                dst_attn_tp=tp,
+                total_kv_heads=h,
+            )
+        except ValueError:
+            continue
+        counts.append(
+            (-(-len(part.spans) // tp), -(-sum(s.count for s in part.spans) // tp))
+        )
+    assert counts
+    assert got == (max(c[0] for c in counts), max(c[1] for c in counts))
 
 
 def _fingerprint(heads, *, layout="blocked", group_size=32, page_size=512):
