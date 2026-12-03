@@ -9,7 +9,6 @@ from dataclasses import astuple, dataclass
 
 from jax.experimental.pallas import tpu as pltpu
 
-
 from .cache import PAGE_RECORDS, PAGE_ROWS
 
 
