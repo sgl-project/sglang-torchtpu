@@ -12,8 +12,17 @@ import unittest.mock
 import numpy as np
 
 from sglang.test.ci.ci_register import register_tpu_ci
+from sglang.test.ci.gate_matrix import full_matrix, sweep
 
-register_tpu_ci(est_time=480, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=260, suite="stage-a-test-tpu-unit", chips=1)
+# Every geometry and tile variant is its own compile. The gate runs a subset
+# that still covers each feature; the nightly runs every case.
+register_tpu_ci(
+    est_time=480,
+    suite="nightly-tpu-4-v7",
+    nightly=True,
+    labels=["singlehost", "infra", "seq-along-lane"],
+)
 
 # This is a standalone raw-JAX kernel test, not a TorchTPU runtime process.
 # SGLang platform discovery selects CPU-only JAX for export, so select the
@@ -414,15 +423,18 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
         np.testing.assert_array_equal(updated[~free_slots], expected_cache[~free_slots])
 
     def test_packed_extend_every_sequence(self):
-        for use_sink in (False, True):
-            for sliding_window in (None, 128):
-                with self.subTest(use_sink=use_sink, sliding_window=sliding_window):
-                    self._check(
-                        seqs=self.EXTEND_SEQS,
-                        padded_tokens=self.EXTEND_TOKENS,
-                        use_sink=use_sink,
-                        sliding_window=sliding_window,
-                    )
+        # The gate walks the diagonal of sink x window, which covers both on and off.
+        for use_sink, sliding_window in sweep(
+            full=((False, None), (False, 128), (True, None), (True, 128)),
+            gate=((False, None), (True, 128)),
+        ):
+            with self.subTest(use_sink=use_sink, sliding_window=sliding_window):
+                self._check(
+                    seqs=self.EXTEND_SEQS,
+                    padded_tokens=self.EXTEND_TOKENS,
+                    use_sink=use_sink,
+                    sliding_window=sliding_window,
+                )
 
     def test_packed_extend_sink_uses_final_max_across_lanes(self):
         """Small blocks over two lanes: a q block's running max moves between
@@ -462,18 +474,28 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
             # 4 q heads fill only part of a sink row period.
             ("decode_sinks", decode_seqs, 8, True, True),
         )
-        for num_q_heads, head_dim in ((4, 128), (8, 64)):
-            for name, seqs, padded_tokens, decode, use_sink in cases:
-                with self.subTest(q_heads=num_q_heads, head_dim=head_dim, case=name):
-                    self._check(
-                        seqs=seqs,
-                        padded_tokens=padded_tokens,
-                        num_q_heads=num_q_heads,
-                        num_kv_heads=1,
-                        head_dim=head_dim,
-                        decode=decode,
-                        use_sink=use_sink,
-                    )
+        geometries = ((4, 128), (8, 64))
+        # The gate runs each case on one geometry, alternating, and each geometry twice.
+        runs = sweep(
+            full=[(geometry, case) for geometry in geometries for case in cases],
+            gate=[
+                (geometry, case)
+                for i, geometry in enumerate(geometries)
+                for case in cases[i::2]
+            ],
+        )
+        for (num_q_heads, head_dim), case in runs:
+            name, seqs, padded_tokens, decode, use_sink = case
+            with self.subTest(q_heads=num_q_heads, head_dim=head_dim, case=name):
+                self._check(
+                    seqs=seqs,
+                    padded_tokens=padded_tokens,
+                    num_q_heads=num_q_heads,
+                    num_kv_heads=1,
+                    head_dim=head_dim,
+                    decode=decode,
+                    use_sink=use_sink,
+                )
 
     def test_decode_batch_with_sinks_and_window(self):
         kv_lens = (1, 2, 127, 128, 129, 255, 256, 257, 511, 600, 1024, 1300, 2049)
@@ -583,10 +605,9 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
         )
 
     def test_fp8_packed_extend_with_sinks(self):
-        for sliding_window, seq_along_lane in (
-            (None, False),
-            (128, False),
-            (128, True),
+        for sliding_window, seq_along_lane in sweep(
+            full=((None, False), (128, False), (128, True)),
+            gate=((None, False), (128, True)),
         ):
             with self.subTest(
                 sliding_window=sliding_window, seq_along_lane=seq_along_lane
@@ -633,6 +654,9 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
                     )
         jax.clear_caches()
 
+    @unittest.skipUnless(
+        full_matrix(), "nightly only; the gate runs the tiles combined, below"
+    )
     def test_seq_along_lane_softmax_variants(self):
         """exp2 softmax, ones-in-V row sums and the full-tile mask skip, each alone.
 
@@ -658,11 +682,16 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
             "SGLANG_TPU_RPA_EXP2_SOFTMAX": "1",
             "SGLANG_TPU_RPA_ONES_V": "1",
         }
+        scaled_all_tiles = (all_tiles, (None,), (0.5, 0.25))
+        # The tiles are opt-in flags; the gate runs them all at once with scales.
         self._check_prefill_tiles(
-            (
-                ({"SGLANG_TPU_RPA_TRANSPOSED": "1"}, (None,), (1.0, 1.0)),
-                (all_tiles, (None, 128), (1.0, 1.0)),
-                (all_tiles, (None,), (0.5, 0.25)),
+            sweep(
+                full=(
+                    ({"SGLANG_TPU_RPA_TRANSPOSED": "1"}, (None,), (1.0, 1.0)),
+                    (all_tiles, (None, 128), (1.0, 1.0)),
+                    scaled_all_tiles,
+                ),
+                gate=(scaled_all_tiles,),
             )
         )
 

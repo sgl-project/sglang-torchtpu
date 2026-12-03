@@ -7,6 +7,12 @@ it and offers its host pages (VICTIM_PUSH), with the window pages that end
 where they end on a hybrid sliding-window model. The decode pulls them into
 its host pages, inserts the session and answers (VICTIM_ACK). On a stored
 session the prefill makes its own copy the next eviction victim.
+
+The prefill remembers, on each node of a stored or recalled path, which decode
+holds the path up to it. A later push to that decode leaves out the longest
+such prefix (VICTIM_TAIL_PUSH): shared prefixes and grown sessions are not
+sent again. A decode that no longer holds the prefix declines; the prefill
+forgets it there, so the session's next push is whole.
 """
 
 from __future__ import annotations
@@ -86,6 +92,11 @@ class _PushInFlight(msgspec.Struct):
     # The decode's answer; False also once the offer could not be sent, timed
     # out or failed. The registration still drains before the push settles.
     stored: Optional[bool] = None
+    # The decode peer, and the pages of the path it holds and the push leaves out.
+    decode: Any = None
+    first_page: int = 0
+    # The decode did not answer before the timeout.
+    no_reply: bool = False
 
 
 def victim_transfer_id(prefill: str, seq: int, *, swa: bool = False) -> str:
@@ -120,7 +131,24 @@ class PrefillDramVictimPusher:
         self._pushed_len = weakref.WeakKeyDictionary()
         self._next_seq = 1
         self._victim_stamp = _VICTIM_STAMP_BASE
-        self.stats = dict.fromkeys(("started", "stored", "declined"), 0)
+        # Node -> {decode peer: tokens of the path up to the node it holds}.
+        # Set from agreed outcomes only (a stored push, a recall), so it is the
+        # same on every rank.
+        self._held_by = weakref.WeakKeyDictionary()
+        # Decode peers that left a tail push unanswered: a decode from before
+        # tail pushes drops their tag. They get whole pushes only.
+        self._no_tail_pushes = set()
+        self.stats = dict.fromkeys(
+            (
+                "started",
+                "stored",
+                "declined",
+                "tail_pushes",
+                "tail_pages_skipped",
+                "prefix_missing",
+            ),
+            0,
+        )
         self._last_log = [0.0]
 
     def note_decode_of(self, req: Any, *, recalled: bool) -> None:
@@ -156,6 +184,7 @@ class PrefillDramVictimPusher:
             if on_decode:
                 # Not pushed back at the length it was recalled at.
                 self._pushed_len[node] = len(tokens)
+                self._record_held(node, peer)
 
     def advance(self, *, serving: bool, selection_agreed: bool = True) -> None:
         """Every bootstrap step, every rank; no tree decision uses a local
@@ -200,6 +229,7 @@ class PrefillDramVictimPusher:
                 push.stored = self._channel.victim_reply(push.seq)
                 if push.stored is None and now - push.sent_at > _ACK_TIMEOUT_S:
                     push.stored = False
+                    push.no_reply = True
             # Accepted registrations drain even when another one was refused.
             sent = self._channel.poll_host_reads(push.read_ids)
             if sent is not None and not push.registered:
@@ -207,26 +237,94 @@ class PrefillDramVictimPusher:
             if sent is False:
                 push.stored = False
             settled = push.stored is not None and sent is not None
-            rows.append([int(settled), int(settled and push.stored and sent)])
+            missing = bool(push.first_page) and self._channel.victim_prefix_missing(
+                push.seq
+            )
+            rows.append(
+                [
+                    int(settled),
+                    int(settled and push.stored and sent),
+                    int(missing),
+                    int(push.no_reply),
+                ]
+            )
         # A rank that failed makes every rank treat the push as declined, so
-        # no tree diverges.
+        # no tree diverges; the tail-push outcomes also count only on all ranks.
         agreed = self._lockstep.reduce(rows, dist.ReduceOp.MIN)
-        for push, (settled, ok) in zip(pushes, agreed):
+        for push, (settled, ok, missing, no_reply) in zip(pushes, agreed):
             if settled:
                 self.stats["stored" if ok else "declined"] += 1
-                self._finish_push(push, stored=bool(ok))
+                self._finish_push(
+                    push,
+                    stored=bool(ok),
+                    prefix_missing=bool(missing),
+                    no_reply=bool(no_reply),
+                )
 
-    def _finish_push(self, push: _PushInFlight, *, stored: bool) -> None:
+    def _finish_push(
+        self,
+        push: _PushInFlight,
+        *,
+        stored: bool,
+        prefix_missing: bool = False,
+        no_reply: bool = False,
+    ) -> None:
         self._channel.forget_host_reads(push.read_ids)
         del self._pushes[push.seq]
         unlock_host_path(self._cache, push.locks)
         self._channel.forget_victim(push.seq)
         if stored:
+            self._record_held(push.leaf, push.decode)
             # The decode holds the session now: its path here goes first in
             # every eviction order.
             self._victim_stamp = mark_next_victim(
                 self._cache, push.leaf.id, self._victim_stamp
             )
+        elif push.first_page and prefix_missing:
+            # The decode dropped the prefix: push the session whole next time.
+            self.stats["prefix_missing"] += 1
+            self._forget_held(push.leaf, push.decode)
+            self._pushed_len.pop(push.leaf, None)
+        elif push.first_page and no_reply:
+            self._no_tail_pushes.add(push.decode)
+
+    def _path_nodes(self, node: Any) -> List[Any]:
+        """The nodes from the root's child down to ``node``."""
+        root = self._cache.tree_core.root_node
+        nodes = []
+        while node is not None and node is not root:
+            nodes.append(node)
+            node = node.parent
+        return nodes[::-1]
+
+    def _record_held(self, leaf: Any, peer: Any) -> None:
+        """``peer`` holds the path to ``leaf``, and so the path to each node of it."""
+        if peer is None:
+            return
+        tokens = 0
+        for node in self._path_nodes(leaf):
+            tokens += len(node.key.token_ids)
+            self._held_by.setdefault(node, {})[peer] = tokens
+
+    def _forget_held(self, leaf: Any, peer: Any) -> None:
+        for node in self._path_nodes(leaf):
+            held = self._held_by.get(node)
+            if held is not None:
+                held.pop(peer, None)
+
+    def _held_prefix_pages(self, leaf: Any, peer: Any, num_pages: int) -> int:
+        """Whole pages of the path to ``leaf`` that ``peer`` is known to hold,
+        leaving at least one page to push."""
+        if peer in self._no_tail_pushes:
+            return 0
+        root = self._cache.tree_core.root_node
+        node = leaf
+        while node is not None and node is not root:
+            tokens = self._held_by.get(node, {}).get(peer)
+            if tokens is not None:
+                return max(0, min(tokens // self._page_size, num_pages - 1))
+            node = node.parent
+        return 0
 
     def _start_push_if_agreed(self, *, serving: bool) -> None:
         """Start a push in a step where every rank serves requests, is under
@@ -239,8 +337,8 @@ class PrefillDramVictimPusher:
             else None
         )
         # [picked, the leaf's fingerprint (2 values), its tokens, its host
-        # pages, its window pages]
-        row = [0, 0, 0, 0, 0, 0]
+        # pages, its window pages, the pages the decode holds]
+        row = [0, 0, 0, 0, 0, 0, 0]
         if picked is not None:
             decode, leaf, path, pages, swa_pages = picked
             row = [
@@ -249,10 +347,14 @@ class PrefillDramVictimPusher:
                 len(path),
                 len(pages),
                 len(swa_pages),
+                self._held_prefix_pages(leaf, decode, len(pages)),
             ]
         low, high = self._lockstep.min_max(row)
-        if not low[0] or low != high:
+        # Every rank leaves out the shortest held prefix of any rank.
+        if not low[0] or low[:-1] != high[:-1]:
             return
+        first_page = low[-1]
+        pages = pages[first_page:]
         # Not again at this length, stored or not.
         self._pushed_len[leaf] = len(path)
         seq = self._next_seq
@@ -263,9 +365,14 @@ class PrefillDramVictimPusher:
             leaf=leaf,
             locks=lock_host_path(self._cache, leaf),
             sent_at=time.monotonic(),
+            decode=decode,
+            first_page=first_page,
         )
         self._pushes[seq] = push
         self.stats["started"] += 1
+        if first_page:
+            self.stats["tail_pushes"] += 1
+            self.stats["tail_pages_skipped"] += first_page
         # Snapshot under the same host pin as the KV read. A metadata owner may
         # need to resolve an outstanding seal before the page can leave.
         metadata = swa_metadata = None
@@ -291,6 +398,7 @@ class PrefillDramVictimPusher:
                 cache_salt=leaf.key.cache_salt,
                 page_metadata=metadata,
                 swa_page_metadata=swa_metadata,
+                first_page=first_page,
             )
         ):
             push.stored = False
@@ -333,25 +441,26 @@ class PrefillDramVictimPusher:
                 self._cache, node
             ):
                 continue
-            pages = host_pages(self._cache, self._host_pool, node)
-            if pages is None:
-                continue
-            path = path_tokens(self._cache, node)
-            if pushed_tokens == len(path):
-                continue
+            candidates.append((node.last_access_time, fingerprint, peer, node))
+        # Coldest first, and only up to the first whole one: each later check
+        # copies the path's pages and tokens. The sort is stable, so ties pick
+        # what a minimum over every whole candidate would.
+        candidates.sort(key=lambda x: x[:2])
+        for _, _, peer, node in candidates:
+            # Cheapest check first: once the SWA host pool is full, many cold
+            # leaves keep their full pages but lose their window, and stay
+            # candidates every step. Only the returned leaf's path is copied.
             swa_pages = window_host_pages(
                 self._cache,
                 self._swa_host_pool,
                 node,
-                tokens=len(path),
+                tokens=path_token_count(self._cache, node),
                 window_tokens=self._window_tokens,
             )
             if swa_pages is None:
                 continue
-            candidates.append(
-                (node.last_access_time, fingerprint, peer, node, path, pages, swa_pages)
-            )
-        if not candidates:
-            return None
-        _, _, peer, node, path, pages, swa_pages = min(candidates, key=lambda x: x[:2])
-        return peer, node, path, pages, swa_pages
+            pages = host_pages(self._cache, self._host_pool, node)
+            if pages is None:
+                continue
+            return peer, node, path_tokens(self._cache, node), pages, swa_pages
+        return None
