@@ -24,6 +24,7 @@ from jax import lax
 from jax import numpy as jnp
 from jax.experimental.pallas import tpu as pltpu
 
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.moe.pallas.fused_rs.gmm_v2_gather_scatter import (
     Dimensions,
     FusedDims,
@@ -50,7 +51,6 @@ from sglang_tpu.moe.pallas.gmm_v2 import recover_quant_block_size
 # Ring slots for the sibling's partial tiles in the two-level reduce-scatter; a sender
 # waits for a credit before reusing a slot, so 2 is enough for the cores' lockstep tiles.
 _TWOLEVEL_RING = 2
-
 # =============================================================================
 # Phase 1: Pre-kernel metadata computation (JAX level)
 # =============================================================================
@@ -549,6 +549,9 @@ def kernel_main_fused_rs(
     row_loop_unroll: int = 1,
     staging_slots: int = 3,
     twolevel_rs: bool = False,
+    # EP mode: one DMA run per (tile, owner) instead of one per row; the run metadata
+    # (twolevel_meta_*) is _ep_run_write_metadata's layout, the destination the owner rank.
+    ep_run_write: bool = False,
     twolevel_meta_base: int = 0,  # group_start offset of per-(tile, owner) run lengths [S * ep]
     twolevel_meta_stride: int = 0,  # run ranks follow the lengths at this offset
     twolevel_ring_ref=None,  # VMEM (_TWOLEVEL_RING, tile_m, N2//NL, NL): the sibling's partial tiles
@@ -569,7 +572,6 @@ def kernel_main_fused_rs(
 
     `gmm2_row_out`: GMM2 stores each 256-column block straight into the row-DMA
     staging layout, overlapping the relayout with the next block's matmul.
-
     `pack_indices`: when True (default), `lhs_indices_ref` holds packed values
     `combined = lhs_idx * top_k + topk_slot`; `topk_indices_ref` is a dummy.
     When False, the two refs hold raw values separately. Packing saves
@@ -678,8 +680,8 @@ def kernel_main_fused_rs(
         zero_size = zero_out_start_3d(out_buf_ref, zero_src, zero_sem_ref)
         zero_out_end_3d(out_buf_ref, zero_sem_ref, zero_size)
 
-    # Entry barrier: synchronize across all cores after output buffer zeroing
-    sync_barrier()
+    # The entry barrier moves to just before the gm loop: everything in between (metadata
+    # build, first-tile weight DMA) is local, and remote writes only start inside the loop.
 
     # Build metadata.
     meta_dims = Dimensions(
@@ -966,9 +968,14 @@ def kernel_main_fused_rs(
         )
         k_cols = tile_k1 // num_lanes
         k_offset = k_id * k_cols
-        lhs_data = gathered_lhs_2x_ref[
+        lhs_rows = gathered_lhs_2x_ref[
             sem_id, pl.ds(0, m_rows), pl.ds(k_offset, k_cols), :
-        ].reshape(-1, dims.size_lhs_sublane, tile_k1)
+        ]
+        if m_rows < dims.size_lhs_sublane:
+            # sub-sublane bucket: a 2D [rows, K] value, no sublane grouping
+            lhs_data = lhs_rows.reshape(m_rows, tile_k1)
+        else:
+            lhs_data = lhs_rows.reshape(-1, dims.size_lhs_sublane, tile_k1)
         w1_tile = w1_buf_ref.at[buf_id]
         w1_sc = w1_scale_buf_ref.at[buf_id] if has_scale else None
         w1_bias_tile = w1_bias_buf_ref if has_bias else None
@@ -1010,9 +1017,16 @@ def kernel_main_fused_rs(
         _cfgs2 = dataclasses.replace(
             cfgs2, tiles=dataclasses.replace(cfgs2.tiles, tile_m=m_rows)
         )
-        lhs_data = intermediate_ref[
-            pl.ds(0, m_rows // dims.size_lhs_sublane), :, pl.ds(k_id * tile_k2, tile_k2)
-        ]
+        if m_rows < dims.size_lhs_sublane:
+            lhs_data = intermediate_ref[
+                0, pl.ds(0, m_rows), pl.ds(k_id * tile_k2, tile_k2)
+            ]
+        else:
+            lhs_data = intermediate_ref[
+                pl.ds(0, m_rows // dims.size_lhs_sublane),
+                :,
+                pl.ds(k_id * tile_k2, tile_k2),
+            ]
         w2_tile = w2_buf_ref.at[buf_id]
         w2_sc = w2_scale_buf_ref.at[buf_id] if has_scale else None
         inner_kernel(
@@ -1067,17 +1081,31 @@ def kernel_main_fused_rs(
     # Cost: extra loop body + scratch + metadata partitioning; a tail re-streams
     # its expert's weights once. Marginal vs the ~8% weight-streaming ceiling.
     _sls_b = dims.size_lhs_sublane
-    M_BUCKETS = [b for b in (8, 16, 32, 64, 128, 256, 512) if _sls_b <= b <= tile_m]
-    if not M_BUCKETS or M_BUCKETS[-1] != tile_m:
-        M_BUCKETS = sorted(set(M_BUCKETS) | {tile_m})
+    _w_qdt = cfgs1.rhs_cfgs.quant_dtype
+    _weight_is_fp4 = _w_qdt is not None and jax.dtypes.itemsize_bits(_w_qdt) <= 4
+    # Buckets below the sublane tiling exist for the block-diagonal fp8 dot only: its
+    # cost scales with the rows, and a decode tile holds 1-8 of them.
+    _blockdiag_rows = (
+        tpu_envs.SGLANG_TPU_FUSED_RS_BLOCKDIAG_ROWS.get() if _weight_is_fp4 else 0
+    )
+    # Every bucket is a full copy of the GMM code behind a lax.switch; more than a few of
+    # them slow every tile (NVFP4 EP8 microbench: buckets 16/32/64/128 -> 16/128 took the
+    # 8192-token call from 7.7 to 5.5 ms and 64 tokens from 1.8 to 0.7 ms). Default: the
+    # sublane bucket, the block-diagonal bucket when enabled, and the full tile.
+    M_BUCKETS = sorted(
+        {b for b in (_blockdiag_rows, _sls_b, tile_m) if 0 < b <= tile_m}
+    )
     # fp4-only gate. Bucketing materializes a separate f32 matmul accumulator
     # (~0.7MB) per lax.switch branch. That headroom only exists with fp4 weights
     # (0.5 B/param); fp8 (1 B) / bf16 (2 B) weight buffers are 2-4x larger and, on
     # tight configs (e.g. EP8 E_32 M_256), leave less than the bucket transient of
     # VMEM free -> scoped-VMEM OOM. All measured bucketing gains are on fp4 (the
     # usual decode dtype) anyway, so only bucket when the weights are fp4.
-    _w_qdt = cfgs1.rhs_cfgs.quant_dtype
-    _weight_is_fp4 = _w_qdt is not None and jax.dtypes.itemsize_bits(_w_qdt) <= 4
+    if (only := tpu_envs.SGLANG_TPU_FUSED_RS_M_BUCKETS.get()) is not None:
+        # every bucket variant is a full copy of the GMM code; fewer keeps it in
+        # instruction memory
+        keep = {int(b) for b in only.split(",") if b}
+        M_BUCKETS = [b for b in M_BUCKETS if b in keep or b == tile_m]
     _USE_BUCKETS = len(M_BUCKETS) > 1 and _weight_is_fp4
 
     # --- Main padded gm loop ---
@@ -1273,6 +1301,76 @@ def kernel_main_fused_rs(
         )
         _twolevel_issue(g, stg, row0, range(2, n_targets))
 
+    @jax.named_scope("ep_run_write")
+    def _ep_run_write(g, stg, row0):
+        """Tile g: one DMA run per owner (power-of-two pieces); returns (remote, local) piece counts.
+
+        Rows of a tile are token-sorted, so each owner's rows form one run. In EP mode every
+        (token, slot) row has exactly one source, and its destination in the owner's out_buf is
+        its rank among the owner's rows in the expert-sorted order (the pair metadata rank).
+        """
+
+        def _owner(d, carry):
+            src_off, sent, local = carry
+            run_len = group_start_ref[twolevel_meta_base + g * ep_size + d]
+            dst0 = group_start_ref[
+                twolevel_meta_base + twolevel_meta_stride + g * ep_size + d
+            ]
+            is_local = d == my_id
+            off = jnp.int32(0)
+            for b in twolevel_pieces:
+                has = (run_len & b) != 0
+
+                @pl.when(jnp.logical_and(has, jnp.logical_not(is_local)))
+                def _(b=b, off=off):
+                    pltpu.make_async_remote_copy(
+                        src_ref=scatter_staging_3x_ref.at[
+                            stg, pl.ds(row0 + src_off + off, b), :, :
+                        ],
+                        dst_ref=out_buf_ref.at[pl.ds(dst0 + off, b), :, :],
+                        send_sem=send_sems_ref.at[stg],
+                        recv_sem=recv_sem_ref.at[0],
+                        device_id={ep_axis_name: d},
+                        device_id_type=pl.DeviceIdType.MESH,
+                    ).start()
+
+                @pl.when(jnp.logical_and(has, is_local))
+                def _(b=b, off=off):
+                    pltpu.make_async_copy(
+                        src_ref=scatter_staging_3x_ref.at[
+                            stg, pl.ds(row0 + src_off + off, b), :, :
+                        ],
+                        dst_ref=out_buf_ref.at[pl.ds(dst0 + off, b), :, :],
+                        sem=local_write_sems_ref.at[stg],
+                    ).start()
+
+                off = off + jnp.where(has, b, 0)
+                sent = sent + jnp.logical_and(has, jnp.logical_not(is_local)).astype(
+                    jnp.int32
+                )
+                local = local + jnp.logical_and(has, is_local).astype(jnp.int32)
+            return src_off + run_len, sent, local
+
+        _, sent, local = lax.fori_loop(
+            0, ep_size, _owner, (jnp.int32(0), jnp.int32(0), jnp.int32(0))
+        )
+        return sent, local
+
+    _total_w1_steps = num_n1 * num_k1
+    _total_w2_steps = num_n2 * num_k2
+    _pingpong = (
+        weight_pingpong
+        and not cfgs1.rhs_cfgs.has_bias
+        and not cfgs2.rhs_cfgs.has_bias
+        and _total_w1_steps == 1
+        and _total_w2_steps == 1
+        and num_w1_bufs >= 2
+        and num_w2_bufs >= 2
+    )
+    early_weights = (
+        tpu_envs.SGLANG_TPU_FUSED_RS_EARLY_WEIGHT_DMA.get() and not _pingpong
+    )
+
     @jax.named_scope("gm_loop_body")
     def gm_loop_body(gm_id, _):
         is_active = gm_id < local_num_gm
@@ -1400,14 +1498,20 @@ def kernel_main_fused_rs(
 
                 _next_expert_fetch(_fetch_both, same_parity=False)
             else:
+                if not early_weights:
 
-                @pl.when(gm_id == 0)
-                def _():
-                    for _i in range(min(num_w1_bufs, total_w1_steps)):
-                        start_w1_dma(_i, expert_id, _i // num_k1, _i % num_k1)
+                    @pl.when(gm_id == 0)
+                    def _():
+                        for _i in range(min(num_w1_bufs, total_w1_steps)):
+                            start_w1_dma(_i, expert_id, _i // num_k1, _i % num_k1)
 
-                # Early w2 prefetch — skip if cache hit (same expert as prev gm).
-                @pl.when(jnp.logical_not(is_same_w2))
+                # Early w2 prefetch — skip if cache hit (same expert as prev gm), and at
+                # gm 0 when the weights were already issued before the barrier.
+                _w2_now = jnp.logical_not(is_same_w2)
+                if early_weights:
+                    _w2_now = jnp.logical_and(_w2_now, gm_id > 0)
+
+                @pl.when(_w2_now)
                 def _():
                     for _i in range(min(num_w2_bufs, total_w2_steps)):
                         start_w2_dma(_i, expert_id, _i // num_k2, _i % num_k2)
@@ -1511,6 +1615,9 @@ def kernel_main_fused_rs(
                 # Copy gmm1_out (f32) to intermediate_ref (bf16, scatter layout).
                 # Activation was already applied inside inner_kernel via fuse_act.
                 def _interlude(m_rows):
+                    # sub-sublane buckets copy the whole first sublane group; the rows past
+                    # the bucket are stale and never written out
+                    m_rows = max(m_rows, dims.size_lhs_sublane)
                     gmm1_result = gmm1_out_ref[pl.ds(0, m_rows)]
                     k2_pad = dims.size_k2 - gmm1_result.shape[1]
                     if k2_pad > 0:
@@ -1565,6 +1672,7 @@ def kernel_main_fused_rs(
                 # Only the bucket's rows: the rows sent below all lie under it, and the
                 # packed-row relayout costs ~1 us per 256 rows.
                 def _relayout(m_rows):
+                    m_rows = max(m_rows, _sls)
                     scatter_staging_3x_ref[stg_id, pl.ds(0, m_rows)] = tiled_out_2x_ref[
                         sem_id, pl.ds(0, m_rows)
                     ].reshape(
@@ -1724,7 +1832,9 @@ def kernel_main_fused_rs(
                         local_sz + lax.select(is_local, jnp.int32(1), jnp.int32(0)),
                     )
 
-                if row_loop_unroll == 1:
+                if ep_run_write:
+                    send_sz, local_sz = _ep_run_write(gm_id, stg_id, _ml)
+                elif row_loop_unroll == 1:
                     send_sz, local_sz = lax.fori_loop(
                         0, num_valid, _write_row, (jnp.int32(0), jnp.int32(0))
                     )
@@ -1771,6 +1881,19 @@ def kernel_main_fused_rs(
 
         return _
 
+    if early_weights:
+        # The first tile's weights do not depend on peers: stream them under the barrier.
+        @pl.when(local_num_gm > 0)
+        def _():
+            _e0 = metadata_ref.gm_id_to_group_id[0]
+            for _i in range(min(num_w1_bufs, _total_w1_steps)):
+                start_w1_dma(_i, _e0, _i // num_k1, _i % num_k1)
+            for _i in range(min(num_w2_bufs, _total_w2_steps)):
+                start_w2_dma(_i, _e0, _i // num_k2, _i % num_k2)
+
+    # Entry barrier: every rank has zeroed its out_buf (awaited above) before any remote write.
+    sync_barrier()
+
     lax.fori_loop(0, max_num_gm, gm_loop_body, None)
     if twolevel_rs:
 
@@ -1790,8 +1913,11 @@ def kernel_main_fused_rs(
                 twolevel_credit_ref.at[0], jnp.minimum(local_num_gm, _TWOLEVEL_RING)
             )
 
-    # Post-Scatter Cross-Rank Optical Barrier
-    sync_barrier()
+    # Post-scatter barrier. Each rank already waits for its own sends and for total_recv
+    # incoming pieces, so this only orders kernel exit across ranks; measured at 50 us per
+    # call at decode sizes (two barriers = 70% of the M=8 kernel).
+    if not tpu_envs.SGLANG_TPU_FUSED_RS_SKIP_EXIT_BARRIER.get():
+        sync_barrier()
 
     # Drain incoming receive semaphores using in-kernel computed total_recv
     @pl.when(total_recv > 0)
@@ -2014,6 +2140,56 @@ def _twolevel_targets(my_id, ep_size: int):
     ).astype(jnp.int32)
 
 
+def _ep_run_write_metadata(
+    group_start: jax.Array,
+    lhs_indices: jax.Array,
+    *,
+    group_offset: jax.Array,
+    size_group: int,
+    pack_indices: bool,
+    top_k: int,
+    chunk_size: int,
+    ep_size: int,
+    ep_axis_name: str,
+    num_slots: int,
+    tile_m: int,
+) -> tuple[jax.Array, int, int]:
+    """Append per-(tile, owner) run lengths and destination ranks for EP run writes.
+
+    The destination of a run is the owner's count of its rows before the tile in the
+    expert-sorted order, so every owner row is written exactly once by one source. The
+    receive count is the number of DMA pieces the other ranks send here, exchanged as a
+    psum of each rank's per-owner piece counts.
+    """
+    tokens = lhs_indices // top_k if pack_indices else lhs_indices
+    owner = tokens // chunk_size
+    onehot = (owner[:, None] == jnp.arange(ep_size, dtype=jnp.int32)[None, :]).astype(
+        jnp.int32
+    )
+    counts = jnp.concatenate(
+        [jnp.zeros((1, ep_size), jnp.int32), jnp.cumsum(onehot, axis=0)]
+    )
+    m_offset = group_start[4 + num_slots : 4 + 2 * num_slots + 1]
+    run_rank = counts[m_offset[:num_slots]]
+    run_len = counts[m_offset[1:]] - run_rank
+    pieces = sum(
+        ((run_len & b) != 0).astype(jnp.int32)
+        for b in (512, 256, 128, 64, 32, 16, 8, 4, 2, 1)
+        if b <= tile_m
+    )
+    sent_to = jnp.sum(pieces, axis=0)  # [ep]: pieces this rank sends to each owner
+    my_rank = group_offset[0] // size_group
+    arriving = jax.lax.psum(sent_to, axis_name=ep_axis_name)
+    total_recv = arriving[my_rank] - sent_to[my_rank]
+    head = group_start.at[2].set(total_recv.astype(jnp.int32))
+    base = head.shape[0]
+    stride = num_slots * ep_size
+    meta = jnp.concatenate([head, run_len.reshape(-1), run_rank.reshape(-1)]).astype(
+        jnp.int32
+    )
+    return meta, base, stride
+
+
 # =============================================================================
 # Phase 3: gmm_v2_fused_rs — Public API
 # =============================================================================
@@ -2030,6 +2206,7 @@ def _twolevel_targets(my_id, ep_size: int):
         "fp8_direct_write",
         "caller_tile_m",
         "expert_tp",
+        "ep_run_write",
         "fp4_w4a16",
         "twolevel_rs",
     ],
@@ -2061,13 +2238,16 @@ def gmm_v2_fused_rs(
     top_k: int,
     fp8_direct_write: bool = False,
     expert_tp: bool = False,
+    ep_run_write: bool = False,
     fp4_w4a16: bool = False,
     twolevel_rs: bool = False,
 ) -> jax.Array:
     """Fused gather + GMM1 + act + GMM2 + ICI direct-write.
 
-    fp4_w4a16: block-256 fp4 experts take bf16 rows, each block's scale applied after its
-    dot (requantized NVFP4), instead of fp8-quantized rows.
+    ``ep_run_write`` (EP mode, bf16 output): one DMA run per (tile, owner) instead of
+    one per row, into the owner's rank order (``_ep_run_write_metadata``).
+    ``fp4_w4a16``: block-256 fp4 experts take bf16 rows, each block's scale applied
+    after its dot (requantized NVFP4), instead of fp8-quantized rows.
 
     ``twolevel_rs`` (expert TP, logical ranks 2c and 2c+1 on one chip): for a row
     owned on another chip, the core of the owner's parity adds its sibling's partial
@@ -2106,7 +2286,7 @@ def gmm_v2_fused_rs(
         # every expert's scales on each call (group-16 scales are large).
         scale_dtype = (
             w1_scale.dtype
-            if w1_scale.dtype in (jnp.bfloat16, jnp.float32)
+            if w1_scale.dtype in (jnp.bfloat16, jnp.float32, jnp.float8_e4m3fn)
             else jnp.dtype(jnp.float32)
         )
         w1_scale = w1_scale.astype(scale_dtype)
@@ -2323,6 +2503,14 @@ def gmm_v2_fused_rs(
     rhs2_packing = (32 // jax.dtypes.itemsize_bits(w2.dtype)) if is_quantized else 1
     lhs1_quant_block_size = min(256 if rhs1_quant_block_size < 512 else 512, size_k1)
     lhs2_quant_block_size = min(256 if rhs2_quant_block_size < 512 else 512, size_k2)
+    # fp4 with scale blocks below the activation block runs W4A16 unless forced to W4A8:
+    # the inner kernel then folds the block scales into the weights and requantizes each
+    # activation block to e4m3, so the matmul runs at the fp8 MXU rate.
+    _force_w4a8 = (
+        is_quantized
+        and jnp.dtype(w1.dtype) == jnp.float4_e2m1fn
+        and tpu_envs.SGLANG_TPU_FUSED_RS_FP4_W4A8.get()
+    )
     if fp4_w4a16 and not (
         is_quantized
         and jnp.dtype(w1.dtype) == jnp.dtype(w2.dtype) == jnp.float4_e2m1fn
@@ -2351,8 +2539,11 @@ def gmm_v2_fused_rs(
                 jnp.float8_e4m3fn.dtype
                 if is_quantized
                 and not fp4_w4a16
-                and get_maybe_quantize_lhs(
-                    w1.dtype, rhs1_quant_block_size, lhs1_quant_block_size
+                and (
+                    _force_w4a8
+                    or get_maybe_quantize_lhs(
+                        w1.dtype, rhs1_quant_block_size, lhs1_quant_block_size
+                    )
                 )
                 else None
             ),
@@ -2389,8 +2580,11 @@ def gmm_v2_fused_rs(
                 jnp.float8_e4m3fn.dtype
                 if is_quantized
                 and not fp4_w4a16
-                and get_maybe_quantize_lhs(
-                    w2.dtype, rhs2_quant_block_size, lhs2_quant_block_size
+                and (
+                    _force_w4a8
+                    or get_maybe_quantize_lhs(
+                        w2.dtype, rhs2_quant_block_size, lhs2_quant_block_size
+                    )
                 )
                 else None
             ),
@@ -2606,6 +2800,51 @@ def gmm_v2_fused_rs(
             (num_twolevel_blocks * chunk_size * (top_k // ep_size), n2_cols, num_lanes),
             payload_dtype,
         )
+    if (
+        not expert_tp
+        and not ep_run_write
+        and tpu_envs.SGLANG_TPU_FUSED_RS_EP_PRECOMPUTE_META.get()
+    ):
+        # The kernel's scalar prologue otherwise walks all size_m rows (~0.9 ms per call
+        # at 65536 rows); the vectorized XLA version is the one expert-TP always uses.
+        group_start = _precompute_fused_rs_metadata(
+            group_sizes,
+            group_offset,
+            group_start,
+            lhs_indices,
+            size_group=size_group,
+            tile_m=tile_m,
+            sublane=size_lhs_sublane,
+            chunk_size=chunk_size,
+            num_slots=max_num_gm_static,
+        )
+    if ep_run_write:
+        if expert_tp or fp8_direct_write or twolevel_rs:
+            raise ValueError("ep_run_write is the EP-mode bf16 output path only")
+        group_start = _precompute_fused_rs_metadata(
+            group_sizes,
+            group_offset,
+            group_start,
+            lhs_indices,
+            size_group=size_group,
+            tile_m=tile_m,
+            sublane=size_lhs_sublane,
+            chunk_size=chunk_size,
+            num_slots=max_num_gm_static,
+        )
+        group_start, twolevel_meta_base, twolevel_meta_stride = _ep_run_write_metadata(
+            group_start,
+            primary_idx_ref,
+            group_offset=group_offset,
+            size_group=size_group,
+            pack_indices=pack_indices,
+            top_k=top_k,
+            chunk_size=chunk_size,
+            ep_size=ep_size,
+            ep_axis_name=ep_axis_name,
+            num_slots=max_num_gm_static,
+            tile_m=tile_m,
+        )
 
     pallas_inputs = (
         group_sizes,
@@ -2649,14 +2888,22 @@ def gmm_v2_fused_rs(
         ep_axis_name=ep_axis_name,
         top_k=top_k,
         pack_indices=pack_indices,
-        defer_writes=expert_tp,
+        defer_writes=expert_tp or tpu_envs.SGLANG_TPU_FUSED_RS_EP_DEFER_WRITES.get(),
         # Expert TP's per-row writes (two-level ones too) cover every out_buf row once.
-        skip_out_zero=expert_tp and not fp8_direct_write,
+        # EP run writes and EP per-row writes also cover every out_buf row once.
+        skip_out_zero=(expert_tp and not fp8_direct_write)
+        or ep_run_write
+        or (
+            not expert_tp
+            and not fp8_direct_write
+            and tpu_envs.SGLANG_TPU_FUSED_RS_EP_SKIP_OUT_ZERO.get()
+        ),
         weight_pingpong=expert_tp,
         gmm2_row_out=expert_tp,
         row_loop_unroll=row_loop_unroll,
         staging_slots=staging_slots,
         twolevel_rs=twolevel_rs,
+        ep_run_write=ep_run_write,
         twolevel_meta_base=twolevel_meta_base,
         twolevel_meta_stride=twolevel_meta_stride,
     )
@@ -2689,6 +2936,7 @@ def gmm_v2_fused_rs(
                         "weight_pingpong",
                         "gmm2_row_out",
                         "twolevel_rs",
+                        "ep_run_write",
                         "twolevel_meta_base",
                         "twolevel_meta_stride",
                     )
