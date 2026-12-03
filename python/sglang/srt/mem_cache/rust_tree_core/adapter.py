@@ -36,6 +36,7 @@ from sglang.srt.mem_cache.evict_policy import StateCostStrategy
 from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
 from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_WINDOW
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.rust_tree_core.adapter_utils import tree_device
 from sglang.srt.mem_cache.rust_tree_core.extension import bindings
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
@@ -566,14 +567,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         # The cache owns allocation; keep its allocator for resolving current
         # unified SWA addresses when building a host backup.
         self._allocator = params.token_to_kv_pool_allocator
-        if params.token_to_kv_pool_allocator:
-            device = torch.device(params.token_to_kv_pool_allocator.device)
-            # A bare "cuda" means the process's current device, not cuda:0.
-            if device.type == "cuda" and device.index is None:
-                device = torch.device("cuda", torch.cuda.current_device())
-            self.device = device
-        else:
-            self.device = torch.device("cpu")
+        self.device = tree_device(params)
 
         self.enable_kv_cache_events = params.enable_kv_cache_events
         has_mamba = TREE_STATE in families

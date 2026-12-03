@@ -65,7 +65,9 @@ if __name__ == "__main__":
 
 def test_compact_ids_matches_ops_compact():
     """selection.compact_ids (IDX_BLOCK_COMPACT) is the ops-level _compact."""
-    from sglang_tpu.kernels.deepseek_v41.index_selection.selection import compact_ids
+    from sglang_tpu.models.deepseek_v41.kernels.index_candidates.selection import (
+        compact_ids,
+    )
 
     rng = np.random.default_rng(0)
     ids = rng.integers(-1, 1 << 20, size=(37, 512)).astype(np.int32)
@@ -84,7 +86,7 @@ def test_compact_ids_matches_ops_compact():
 @pytest.mark.parametrize("tokens", [512, 1024, 2048, 4096])
 def test_maxima_never_engages_on_extend_programs(monkeypatch, tokens):
     from sglang_tpu.envs import envs as tpu_envs
-    from sglang_tpu.kernels.deepseek_v41.index_selection import selection
+    from sglang_tpu.models.deepseek_v41.kernels.index_candidates import selection
 
     monkeypatch.setattr(tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA, "get", lambda: True)
     assert not selection.maxima_rows_allowed(tokens)
@@ -93,7 +95,7 @@ def test_maxima_never_engages_on_extend_programs(monkeypatch, tokens):
 @pytest.mark.parametrize("tokens", [6, 12, 48, 96, 192, 384])
 def test_maxima_engages_on_verify_programs(monkeypatch, tokens):
     from sglang_tpu.envs import envs as tpu_envs
-    from sglang_tpu.kernels.deepseek_v41.index_selection import selection
+    from sglang_tpu.models.deepseek_v41.kernels.index_candidates import selection
 
     monkeypatch.setattr(tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA, "get", lambda: True)
     assert selection.maxima_rows_allowed(tokens)
@@ -104,7 +106,7 @@ def test_maxima_engages_on_verify_programs(monkeypatch, tokens):
 def test_maxima_gate_is_wired_into_selection():
     import inspect
 
-    from sglang_tpu.kernels.deepseek_v41.index_selection import selection
+    from sglang_tpu.models.deepseek_v41.kernels.index_candidates import selection
 
     src = inspect.getsource(selection._select_fp8_indexer_jax)
     assert "maxima_env = decode_tiles and maxima_rows_allowed(tokens)" in src
@@ -124,7 +126,7 @@ def test_maxima_gate_is_wired_into_selection():
 def test_maxima_rows_boundary_and_override(monkeypatch, tokens, limit, expected):
     """The cap is inclusive, zero rows never engage, and MAX_ROWS overrides the default."""
     from sglang_tpu.envs import envs as tpu_envs
-    from sglang_tpu.kernels.deepseek_v41.index_selection import selection
+    from sglang_tpu.models.deepseek_v41.kernels.index_candidates import selection
 
     monkeypatch.setattr(tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA, "get", lambda: True)
     monkeypatch.setattr(

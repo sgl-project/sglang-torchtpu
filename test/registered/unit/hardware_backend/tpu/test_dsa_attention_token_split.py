@@ -54,6 +54,7 @@ def _backend(tp, *, pages_per_seq=1089, qblock_op=True, split=True, dqs=1):
     backend._idx_split_min_tokens = max(1024, 32 * tp)
     backend._attn_split_world = tp if split else 0
     backend._prefill_op = object() if qblock_op else None
+    backend._dcp = 1
     backend.page_size = 128
     backend.forward_metadata = SimpleNamespace(
         decode_query_size=dqs,

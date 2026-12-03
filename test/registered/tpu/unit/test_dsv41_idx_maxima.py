@@ -24,24 +24,19 @@ import numpy as np
 import pytest
 
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.kernels.deepseek_v41.index_selection import (
-    block_topk,
-    block_topk_maxima,
-    publication,
-)
-from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.cache import (
+from sglang_tpu.kernels.index_selection import block_topk, block_topk_maxima
+from sglang_tpu.kernels.index_selection.fp8.cache import (
     PAGE_ROWS,
     PackedFP8Layout,
     quantize_index_rows,
 )
-from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import (
-    fp8_paged_mqa_logits,
-)
-from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
+from sglang_tpu.kernels.index_selection.fp8.mqa_logits.dense import fp8_paged_mqa_logits
+from sglang_tpu.kernels.index_selection.fp8.tuned import (
     PACKED_FP8_MQA_CONFIG,
     paged_mqa_key_tile,
 )
-from sglang_tpu.kernels.deepseek_v41.index_selection.selection import (
+from sglang_tpu.models.deepseek_v41.kernels.index_candidates import publication
+from sglang_tpu.models.deepseek_v41.kernels.index_candidates.selection import (
     select_fp8_indexer_jax,
 )
 

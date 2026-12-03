@@ -24,11 +24,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from sglang_tpu.kernels.deepseek_v41.index_selection.fp8 import candidates
-from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.cache import (
-    PackedFP8Layout,
-)
-from sglang_tpu.kernels.deepseek_v41.index_selection.selection import (
+from sglang_tpu.kernels.index_selection.fp8.cache import PackedFP8Layout
+from sglang_tpu.models.deepseek_v41.kernels.index_candidates import candidates
+from sglang_tpu.models.deepseek_v41.kernels.index_candidates.selection import (
     _publish_candidate_blocks,
 )
 

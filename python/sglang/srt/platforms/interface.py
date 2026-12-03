@@ -524,9 +524,20 @@ class SRTPlatform(DeviceMixin):
         attn_tp_size // attn_dcp_size, not only the full-attention paged pool."""
         return False
 
+    def pcp_ring_enabled(self) -> bool:
+        """Whether prefill context parallelism runs in ring mode: the KV cache
+        is striped like DCP over the attention cp group."""
+        return False
+
     def dcp_replicates_q_heads(self) -> bool:
         """Whether ``--dcp-replicate-q-proj`` applies to GQA/MHA attention."""
         return False
+
+    def runs_mla_dcp_in_model(self) -> bool:
+        """Whether the MLA model forward runs decode context parallelism itself
+        (query all-gather, extend KV gather, log-sum-exp merge). False when the
+        attention backend does all three inside its own forward."""
+        return True
 
     # TODO(yinlin09): needs an upstream seam issue; carry it as a sglang_tpu/hooks/
     # entry until the seam PR merges upstream.
