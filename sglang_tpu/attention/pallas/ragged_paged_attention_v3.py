@@ -398,7 +398,16 @@ def _stationary_q_v2_process(
     use_mk128 = k_sub_ref.shape[2] == 128
     use_k64 = k_sub_ref.shape[3] == 64
     is_compact_2d_qkv = len(bq_x2_ref.shape) == 3
-    q_zero_val = jnp.bfloat16(0.0) if is_compact_2d_qkv else jnp.uint32(0)
+    bq_row_align = (
+        32
+        if (is_compact_2d_qkv and bq_x2_ref.dtype == jnp.float8_e4m3fn)
+        else 16
+    )
+    q_zero_val = (
+        jnp.zeros((), dtype=bq_x2_ref.dtype)
+        if is_compact_2d_qkv
+        else jnp.uint32(0)
+    )
     use_a3_out = bo_carry_ref is not None and "a3_out_layout" in prefill_opts
     use_a3_out_norm = bool(use_a3_out and a3_out_norm_eps is not None)
     use_a3_out_fp8 = bool(use_a3_out_norm and a3_out_fp8_mult is not None)
@@ -478,7 +487,7 @@ def _stationary_q_v2_process(
     use_staged_qo = (
         "staged_qo" in prefill_opts
         and (
-            (bq_x2_ref.shape[1] - 16 == tq_sz)
+            (bq_x2_ref.shape[1] - bq_row_align == tq_sz)
             if is_compact_2d_qkv
             else (bq_x2_ref.shape[2] == tq_sz)
         )
@@ -1719,6 +1728,11 @@ def _stationary_q_v2_process(
 
         def _decode_q_pair(u_s, s, lane_is_lo):
             if is_compact_2d_qkv:
+                if u_s.dtype == jnp.float8_e4m3fn:
+                    if use_fp8_qk and not use_fp8_qk_dyn:
+                        return jnp.swapaxes(u_s, 0, 1)
+                    if not use_fp8_qk:
+                        return jnp.swapaxes(u_s.astype(jnp.bfloat16), 0, 1)
                 if use_fp8_qk and not use_fp8_qk_dyn:
                     q_enc_sc = float(1.0 if use_f32_exp else exp_scale)
                     pair_q_f8 = jnp.clip(
@@ -8486,10 +8500,10 @@ def _ragged_paged_attention_kernel_loop(
     expected_o_dtype = (
         jnp.float8_e4m3fn
         if (use_a3_out and a3_out_norm_eps is not None and a3_out_fp8_mult is not None)
-        else q_dtype
+        else (jnp.bfloat16 if is_compact_2d_qkv else q_dtype)
     )
     assert o_hbm_ref.dtype == expected_o_dtype
-    assert get_dtype_packing(q_dtype) == q_packing
+    assert is_compact_2d_qkv or get_dtype_packing(q_dtype) == q_packing
     assert get_dtype_packing(kv_dtype) == kv_packing
     assert head_dim % 128 == 0
     assert bkv_sz % page_size == 0
@@ -10494,23 +10508,31 @@ def _ragged_paged_attention_kernel_loop(
                     wait=True,
                 )
 
+    bq_row_align = (
+        32
+        if (is_compact_2d_qkv and bq_x2_ref.dtype == jnp.float8_e4m3fn)
+        else 16
+    )
+
     def _align_bq_2d_rows(vmem_slot_ref, lead_q, n_rows_target):
         @pl.when(lead_q > 0)
         def _do_shift_bq_2d():
             sq_p = vmem_slot_ref.shape[1] // 128
             n_chunks_q = n_rows_target // 256
+            win_r = 256 + bq_row_align
+            shifts = (1, 2, 4, 8, 16) if bq_row_align == 32 else (1, 2, 4, 8)
 
             @pl.loop(0, sq_p, unroll=False)
             def _sh_q_s(s_i):
                 c_sl = pl.ds(pl.multiple_of(s_i * 128, 128), 128)
                 for h_i in range(n_chunks_q):
                     r_base = h_i * 256
-                    blk = vmem_slot_ref[pl.ds(r_base, 272), c_sl]
-                    for sh in (1, 2, 4, 8):
+                    blk = vmem_slot_ref[pl.ds(r_base, win_r), c_sl]
+                    for sh in shifts:
                         r_blk = (
                             jnp.roll(blk, shift=-sh, axis=0)
                             if interpret
-                            else pltpu.roll(blk, shift=272 - sh, axis=0)
+                            else pltpu.roll(blk, shift=win_r - sh, axis=0)
                         )
                         blk = jnp.where((lead_q & sh) != 0, r_blk, blk)
                     vmem_slot_ref[pl.ds(r_base, 256), c_sl] = blk[:256]
@@ -10523,9 +10545,9 @@ def _ragged_paged_attention_kernel_loop(
         sz = jnp.minimum(bq_sz, q_end - q_len_start)
 
         if is_compact_2d_qkv:
-            al_st = pl.multiple_of((q_len_start // 16) * 16, 16)
-            al_en = pl.multiple_of(cdiv(q_len_start + sz, 16) * 16, 16)
-            al_sz = pl.multiple_of(al_en - al_st, 16)
+            al_st = pl.multiple_of((q_len_start // bq_row_align) * bq_row_align, bq_row_align)
+            al_en = pl.multiple_of(cdiv(q_len_start + sz, bq_row_align) * bq_row_align, bq_row_align)
+            al_sz = pl.multiple_of(al_en - al_st, bq_row_align)
             _async_copy(
                 q_hbm_ref.at[pl.ds(al_st, al_sz), :],
                 vmem_ref.at[pl.ds(0, al_sz), :],
@@ -10580,7 +10602,7 @@ def _ragged_paged_attention_kernel_loop(
         and (prefill_opts & _STATIONARY_Q_V2_OPTS)
         and "staged_qo" in prefill_opts
         and (
-            (bq_x2_ref.shape[1] - 16 == 256)
+            (bq_x2_ref.shape[1] - bq_row_align == 256)
             if is_compact_2d_qkv
             else (bq_x2_ref.shape[2] == 256)
         )
@@ -10590,9 +10612,9 @@ def _ragged_paged_attention_kernel_loop(
 
     def start_fetch_bq_stage(q_row_start, sz, bq_sem_idx):
         if is_compact_2d_qkv:
-            al_st = pl.multiple_of((q_row_start // 16) * 16, 16)
-            al_en = pl.multiple_of(cdiv(q_row_start + sz, 16) * 16, 16)
-            al_sz = pl.multiple_of(al_en - al_st, 16)
+            al_st = pl.multiple_of((q_row_start // bq_row_align) * bq_row_align, bq_row_align)
+            al_en = pl.multiple_of(cdiv(q_row_start + sz, bq_row_align) * bq_row_align, bq_row_align)
+            al_sz = pl.multiple_of(al_en - al_st, bq_row_align)
             _async_copy(
                 q_hbm_ref.at[pl.ds(al_st, al_sz), :],
                 bq_x2_ref.at[bq_sem_idx, pl.ds(0, al_sz), :],
@@ -10609,9 +10631,9 @@ def _ragged_paged_attention_kernel_loop(
 
     def wait_fetch_bq_stage(q_row_start, sz, bq_sem_idx):
         if is_compact_2d_qkv:
-            al_st = pl.multiple_of((q_row_start // 16) * 16, 16)
-            al_en = pl.multiple_of(cdiv(q_row_start + sz, 16) * 16, 16)
-            al_sz = pl.multiple_of(al_en - al_st, 16)
+            al_st = pl.multiple_of((q_row_start // bq_row_align) * bq_row_align, bq_row_align)
+            al_en = pl.multiple_of(cdiv(q_row_start + sz, bq_row_align) * bq_row_align, bq_row_align)
+            al_sz = pl.multiple_of(al_en - al_st, bq_row_align)
             _async_copy(
                 q_hbm_ref.at[pl.ds(al_st, al_sz), :],
                 bq_x2_ref.at[bq_sem_idx, pl.ds(0, al_sz), :],
@@ -13432,7 +13454,10 @@ def ragged_paged_attention(
             assert (
                 v is None
                 and k.ndim == 2
-                and q.dtype == jnp.bfloat16
+                and (
+                    q.dtype == jnp.bfloat16
+                    or (q.dtype == jnp.float8_e4m3fn and _prefill_topk_slices <= 0)
+                )
                 and k.dtype == jnp.float8_e4m3fn
                 and q.shape[0] == k.shape[0]
                 and (q.shape[1], k.shape[1]) in ((512, 128), (1024, 256))
@@ -13708,7 +13733,14 @@ def ragged_paged_attention(
             and (num_q_heads_per_kv_head == 16 or is_tp16_sq)
             and q_packing == 2
             and head_dim == 128
-            and q.dtype == jnp.bfloat16
+            and (
+                q.dtype == jnp.bfloat16
+                or (
+                    is_compact_2d_qkv
+                    and q.dtype == jnp.float8_e4m3fn
+                    and _prefill_topk_slices <= 0
+                )
+            )
             and kv_cache.dtype == jnp.float8_e4m3fn
             and out_dtype == jnp.bfloat16
             and custom_mask is None
@@ -13733,7 +13765,9 @@ def ragged_paged_attention(
             and max_num_tokens % a3_row_align == 0
         )
         o_out_dtype = (
-            jnp.float8_e4m3fn if (use_a3_out and use_a3_out_fp8) else q.dtype
+            jnp.float8_e4m3fn
+            if (use_a3_out and use_a3_out_fp8)
+            else (out_dtype if is_compact_2d_qkv else q.dtype)
         )
         if use_stationary_q:
             prefill_opts -= {"fold_scale", "mask_skip"}
@@ -13885,8 +13919,13 @@ def ragged_paged_attention(
             and not use_custom_mask
         )
         qo_stage_sz = 256 if use_staged_qo else bq_sz
+        bq_row_align = (
+            32 if (is_compact_2d_qkv and q.dtype == jnp.float8_e4m3fn) else 16
+        )
         bq_double_buf = (
-            pltpu.VMEM((num_slots, qo_stage_sz + 16, a3_out_cols), q.dtype)
+            pltpu.VMEM(
+                (num_slots, qo_stage_sz + bq_row_align, a3_out_cols), q.dtype
+            )
             if is_compact_2d_qkv
             else pltpu.VMEM(
                 (num_slots, actual_num_kv_heads, qo_stage_sz, *q.shape[2:]),
@@ -14142,7 +14181,7 @@ def ragged_paged_attention(
         elif _kv_pack_dense2:
             scope_name += "-d2"
         if is_compact_2d_qkv:
-            scope_name += "-c2d"
+            scope_name += "-c2df8" if q.dtype == jnp.float8_e4m3fn else "-c2d"
         if use_a3_out and use_a3_out_fp8:
             scope_name += "-a3nf8"
         elif use_a3_out and use_a3_out_norm:
