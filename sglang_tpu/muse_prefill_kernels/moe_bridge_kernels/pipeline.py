@@ -43,6 +43,7 @@ from .kernel_b2 import (
     pallas_wpool_prenorm_int8_quant_fp8_rowtile,
     pallas_wpool_prenorm_int8_quant_nstream,
     pallas_wpool_prenorm_int8_quant_rowtile,
+    resolve_b2_ag_wave_schedule,
 )
 from .kernel_d import (
     _tc_combine_bf16_4chunk,
@@ -1748,9 +1749,10 @@ def _resolve_b2_pipe_chunks(
 ) -> tuple[int, ...] | None:
     """Resolve opt-in B2 multi-chunk pipelining schedule for ``t_local``, or None for fallback."""
     clean = spec.strip()
-    if not clean:
+    clean_l = clean.lower()
+    if not clean or clean_l == "fused":
         return None
-    if clean.lower() == "auto":
+    if clean_l in ("auto", "legacy"):
         if t_local == 256:
             return (128, 128)
         if t_local == 512:
@@ -2403,19 +2405,94 @@ def fused_moe_full_bridge_and_ffn(
             )
 
         _pipe_chunks_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS", None)
+        _pipe_chunks_raw = (
+            str(_pipe_chunks_env.get() or "").strip()
+            if _pipe_chunks_env is not None
+            else ""
+        )
+        _pipe_chunks_spec = _pipe_chunks_raw.lower()
+        _use_fused_b2_ag = bool(
+            _use_static_fp8_lhs
+            and fused_b1_b2_mode in (3, 4)
+            and not _b2_direct_fp8_1pass
+            and (t_local % 128 == 0)
+            and (
+                _pipe_chunks_spec == "fused"
+                or (
+                    ep_size == 16
+                    and (
+                        _pipe_chunks_spec == "auto"
+                        or (
+                            not _pipe_chunks_spec
+                            and envs.SGLANG_TPU_MUSE_KERNEL_XOR1_AG_MOE.get() >= 2
+                        )
+                    )
+                )
+            )
+            and len(resolve_b2_ag_wave_schedule(t_local // 128, ep_size)) > 0
+        )
         _pipe_chunks = (
-            _resolve_b2_pipe_chunks(
-                str(_pipe_chunks_env.get() or ""), t_local, ep_size=ep_size
+            None
+            if _use_fused_b2_ag
+            else (
+                _resolve_b2_pipe_chunks(_pipe_chunks_raw, t_local, ep_size=ep_size)
+                if (
+                    (_use_pq_lhs_fp8 and _pq_lhs_mode >= 5 and not _b2_direct_fp8_1pass)
+                    and fused_b1_b2_mode in (3, 4)
+                    and _pipe_chunks_env is not None
+                )
+                else None
             )
-            if (
-                (_use_pq_lhs_fp8 and _pq_lhs_mode >= 5 and not _b2_direct_fp8_1pass)
-                and fused_b1_b2_mode in (3, 4)
-                and _pipe_chunks_env is not None
-            )
-            else None
         )
         with jax.named_scope("stage1_2_kernel_b1_b2_and_overlapped_ag_routing"):
-            if _pipe_chunks is not None:
+            if _use_fused_b2_ag:
+                fp8_wp = fused_b1_b2_mode == 4
+                (
+                    hidden_states,
+                    _,
+                    stream_shard_mid,
+                    local_topk_ids_u8,
+                    local_topk_weights,
+                ) = pallas_fused_b1_b2_wpool_quant(
+                    attn_s,
+                    stream_s,
+                    a_attn,
+                    b_attn,
+                    pffn_w,
+                    w_r,
+                    bias,
+                    wp_fp8,
+                    wp_sc,
+                    pe_w,
+                    router_mode=router_mode,
+                    fp8_wpool=fp8_wp,
+                    half_idx=None,
+                    topk=topk,
+                    emit_fp8_gmm=True,
+                    static_fp8_scale=_static_fp8_lhs_scale,
+                    ag_axis_name=expert_axis,
+                )
+                global_topk_u8 = jax.lax.all_gather(
+                    local_topk_ids_u8, axis_name=expert_axis, axis=0, tiled=True
+                )
+                local_topk_ids_u8_b, global_topk_u8_b, _ = jax.lax.optimization_barrier(
+                    (local_topk_ids_u8, global_topk_u8, hidden_states)
+                )
+                (
+                    raw_local_topk_ids,
+                    local_topk_ids,
+                    global_topk_ids,
+                    inv_perm_c,
+                    local_topk_weights,
+                    active_cnt_local,
+                    pipe_cm_plan,
+                    local_t_recv,
+                    precomputed_routing,
+                    hs_4d,
+                ) = _finish_stage2_routing(
+                    local_topk_ids_u8_b, global_topk_u8_b, local_topk_weights, None
+                )
+            elif _pipe_chunks is not None:
                 k_grp = he_dim // 128
                 fp8_wp = fused_b1_b2_mode == 4
                 ag_chunks = []
@@ -3415,7 +3492,7 @@ def fused_moe_full_bridge_and_ffn(
                     hidden_states_scale=hidden_states_scale,
                     static_fp8_lhs_scale=(
                         _static_fp8_lhs_scale
-                        if (_b2_direct_fp8_1pass or _b2_direct_fp8_2half)
+                        if (_b2_direct_fp8_1pass or _b2_direct_fp8_2half or _use_fused_b2_ag)
                         else 0.0
                     ),
                 )

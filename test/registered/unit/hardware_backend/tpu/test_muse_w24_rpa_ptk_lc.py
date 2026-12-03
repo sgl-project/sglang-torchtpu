@@ -671,6 +671,215 @@ class TestMuseW24RpaPtkLc(unittest.TestCase):
                 self.assertEqual(cap.get("_prefill_topk_kpool"), exp_kp)
                 self.assertEqual(cap["_prefill_topk_k_pair"], exp_kpair)
 
+    def test_w52_ptk_compact_2d_qkv_parity_and_aot_imem(self):
+        """Wave-60 dsa-lc-w10: K1 q_2d + S2 bkv_sz>4096 compact_2d_qkv 0-ULP parity and TPU7x IMEM."""
+        from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_mod
+
+        interp = pltpu.InterpretParams(uninitialized_memory="nan", detect_races=True)
+
+        def _pack_qkv_ref(q_2d_np, kv_2d_u8, sq_h):
+            t_b, q_cols = q_2d_np.shape
+            n_sl = q_cols // 128
+            q_5d = np.zeros((1, t_b, n_sl, 2, 128), dtype=jnp.bfloat16)
+            q_f32 = q_2d_np.astype(np.float32)
+            for s_i in range(n_sl):
+                kv_h0 = (sq_h == 1) or (s_i < n_sl // 2)
+                pair = q_f32[:, s_i * 128 : (s_i + 1) * 128]
+                if kv_h0:
+                    q_5d[0, :, s_i, 0, :64] = pair[:, :64].astype(jnp.bfloat16)
+                    q_5d[0, :, s_i, 1, :64] = pair[:, 64:].astype(jnp.bfloat16)
+                else:
+                    q_5d[0, :, s_i, 0, 64:] = pair[:, :64].astype(jnp.bfloat16)
+                    q_5d[0, :, s_i, 1, 64:] = pair[:, 64:].astype(jnp.bfloat16)
+            kv_4d_u8 = np.zeros((t_b, 1, 4, 128), dtype=np.uint8)
+            if sq_h == 1:
+                kv_4d_u8[:, 0, 0, :64] = kv_2d_u8[:, :64]
+                kv_4d_u8[:, 0, 1, :64] = kv_2d_u8[:, 64:128]
+            else:
+                kv_4d_u8[:, 0, 0, :] = kv_2d_u8[:, :128]
+                kv_4d_u8[:, 0, 1, :] = kv_2d_u8[:, 128:256]
+            return jnp.asarray(q_5d), jax.lax.bitcast_convert_type(
+                jnp.asarray(kv_4d_u8), jnp.float8_e4m3fn
+            )
+
+        opts_base = frozenset({
+            "stationary_q_m0_ring_fuse", "skip_empty_cdma", "prefix_fast", "staged_qo",
+            "fp8_qk", "bf16_pop", "sub8_l", "mk128", "la2", "unroll_up", "bkv_full_unroll",
+        })
+        rng = np.random.default_rng(123)
+        interp_cases = (
+            ("tp16_bd4_qs4_kp1_rag", 1, False, True, [517, 509], [2819, 3311], 1056, 4, 1, 4, False),
+            ("tp16_bd4_qs4_kp4_rag", 1, False, True, [517, 509], [2819, 3311], 1056, 4, 4, 4, True),
+            ("tp16_d2_qs2_kp1_rag", 1, True, False, [291, 253], [2601, 2915], 576, 2, 1, 4, False),
+            ("tp16_512b_qs1_kp4_rag", 1, False, False, [263, 251], [2701, 2803], 544, 1, 4, 4, False),
+            ("tp8_512b_qs4_kp4_rag", 2, False, False, [515, 511], [2799, 3299], 1056, 4, 4, 4, True),
+            ("tp8_d2_qs2_kp4_rag", 2, True, False, [277, 265], [2711, 2899], 576, 2, 4, 4, False),
+        )
+        for tag, sq_h, d2, bd4, ql, kvl, tb, qs, kp, ptk, a3f in interp_cases:
+            with self.subTest(w52_interp=tag):
+                phys_pps = 128 if bd4 else (256 if d2 else 512)
+                pps = 16
+                q2 = jnp.asarray(rng.normal(0, 0.4, (tb, 512 * sq_h)), jnp.bfloat16)
+                kv2 = jnp.asarray(rng.normal(0, 0.35, (tb, 128 * sq_h)), jnp.float8_e4m3fn)
+                q5, kv4 = _pack_qkv_ref(
+                    np.asarray(q2),
+                    np.asarray(jax.lax.bitcast_convert_type(kv2, jnp.uint8)),
+                    sq_h,
+                )
+                n_slots = 8
+                tot_pgs = n_slots * pps
+                kvc = jnp.asarray(
+                    rng.normal(0, 0.3, (tot_pgs + 2, phys_pps, 1, 4, 128)), jnp.float8_e4m3fn
+                )
+                kl = np.zeros((n_slots,), np.int32)
+                pg = np.full((n_slots * pps,), tot_pgs + 1, np.int32)
+                cq = np.full((n_slots + 1,), sum(ql), np.int32)
+                cq[0] = 0
+                ckv = np.arange(n_slots + 1, dtype=np.int32) * (pps * 512)
+                p_off, q_off = 0, 0
+                for si, (q_v, kv_v) in enumerate(zip(ql, kvl)):
+                    kl[si] = kv_v
+                    np_s = (kv_v + 511) // 512
+                    pg[si * pps : si * pps + np_s] = np.arange(p_off, p_off + np_s, dtype=np.int32)
+                    p_off += np_s
+                    q_off += q_v
+                    cq[si + 1] = q_off
+                opts = opts_base | ({"tp16_sq"} if sq_h == 1 else set())
+                common_kw = dict(
+                    sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                    m_block_sizes=(512, 1024, 256, 512), _prefill_opts=opts,
+                    _fused_out_pack=sq_h, _prepared_inputs=True, _skip_decode=True,
+                    _a3_out_layout=True, _kv_pack_dense2=d2, _kv_pack_bd4=bd4,
+                    _prefill_topk_slices=ptk, _prefill_topk_qstride=qs,
+                    _prefill_topk_in_kernel=True, _prefill_topk_gqa_batch=4,
+                    _prefill_topk_k_pair=4, _prefill_topk_sink_slices=2,
+                    _prefill_topk_tail_local=512, _prefill_topk_kpool=kp,
+                    _interpret=interp,
+                )
+                o5, kvc5 = rpa_v3_mod.ragged_paged_attention(
+                    q5, kv4, None, kvc.copy(), jnp.asarray(kl), jnp.asarray(pg),
+                    jnp.asarray(cq), jnp.asarray(ckv), jnp.array([0, 0, len(ql)], np.int32),
+                    None, None, **common_kw,
+                )
+                o2, kvc2 = rpa_v3_mod.ragged_paged_attention(
+                    q2, kv2, None, kvc.copy(), jnp.asarray(kl), jnp.asarray(pg),
+                    jnp.asarray(cq), jnp.asarray(ckv), jnp.array([0, 0, len(ql)], np.int32),
+                    None, None, **common_kw,
+                )
+                tot_q = sum(ql)
+                self.assertEqual(
+                    float(np.max(np.abs(np.asarray(o5[:tot_q], jnp.float32) - np.asarray(o2[:tot_q], jnp.float32)))),
+                    0.0,
+                )
+                self.assertEqual(
+                    int(np.sum(np.asarray(jax.lax.bitcast_convert_type(kvc5, jnp.uint8)) != np.asarray(jax.lax.bitcast_convert_type(kvc2, jnp.uint8)))),
+                    0,
+                )
+                if a3f:
+                    o5n, kvc5n = rpa_v3_mod.ragged_paged_attention(
+                        q5.copy(), kv4.copy(), None, kvc.copy(), jnp.asarray(kl), jnp.asarray(pg),
+                        jnp.asarray(cq), jnp.asarray(ckv), jnp.array([0, 0, len(ql)], np.int32),
+                        None, None, _a3_out_norm_eps=1e-5, _a3_out_fp8_mult=32.0, **common_kw,
+                    )
+                    o2n, kvc2n = rpa_v3_mod.ragged_paged_attention(
+                        q2.copy(), kv2.copy(), None, kvc.copy(), jnp.asarray(kl), jnp.asarray(pg),
+                        jnp.asarray(cq), jnp.asarray(ckv), jnp.array([0, 0, len(ql)], np.int32),
+                        None, None, _a3_out_norm_eps=1e-5, _a3_out_fp8_mult=32.0, **common_kw,
+                    )
+                    self.assertEqual(
+                        int(np.sum(np.asarray(jax.lax.bitcast_convert_type(o5n[:tot_q], jnp.uint8)) != np.asarray(jax.lax.bitcast_convert_type(o2n[:tot_q], jnp.uint8)))),
+                        0,
+                    )
+                    self.assertEqual(
+                        int(np.sum(np.asarray(jax.lax.bitcast_convert_type(kvc5n, jnp.uint8)) != np.asarray(jax.lax.bitcast_convert_type(kvc2n, jnp.uint8)))),
+                        0,
+                    )
+
+        try:
+            from jax._src import tpu_info as _tpu_info  # noqa: F401
+            from jax.experimental import topologies
+            from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+            topo = topologies.get_topology_desc(topology_name="tpu7x=2x2x1", platform="tpu")
+        except Exception as exc:
+            self.skipTest(f"TPU7x topology AOT IMEM check unavailable: {exc}")
+
+        sh = jax.sharding.SingleDeviceSharding(topo.devices[0])
+        orig_pc = rpa_v3_mod.pl.pallas_call
+        cap_pcs = []
+
+        def _cap_w52(fn, *args, **kwargs):
+            c = orig_pc(fn, *args, **kwargs)
+            kname = str(kwargs.get("name", "unknown"))
+
+            def _w(*ca):
+                s_args = jax.tree_util.tree_map(
+                    lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sh) if hasattr(x, "shape") else x,
+                    ca,
+                )
+                cap_pcs.append((kname, c, s_args))
+                return c(*ca)
+
+            return _w
+
+        with (
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            patch.object(rpa_v3_mod.pl, "pallas_call", side_effect=_cap_w52),
+            tpu_info_for_cpu_export(),
+        ):
+            for tag, sq_h, q_l, d2_a, bd4_a, phys_pps in (
+                ("tp16_24k_bd4_c2d_a3nf8", 1, 24576, False, True, 128),
+                ("tp16_32k_bd4_c2d_a3nf8", 1, 32768, False, True, 128),
+                ("tp8_16k_d2_c2d_a3nf8", 2, 16384, True, False, 256),
+            ):
+                with self.subTest(w52_imem=tag):
+                    opts_i = opts_base | {"gqa8"} | ({"tp16_sq"} if sq_h == 1 else set())
+                    specs = [
+                        jax.ShapeDtypeStruct((q_l, 512 * sq_h), jnp.bfloat16, sharding=sh),
+                        jax.ShapeDtypeStruct((q_l, 128 * sq_h), jnp.float8_e4m3fn, sharding=sh),
+                        jax.ShapeDtypeStruct((2048, phys_pps, 1, 4, 128), jnp.float8_e4m3fn, sharding=sh),
+                        jax.ShapeDtypeStruct((64,), jnp.int32, sharding=sh),
+                        jax.ShapeDtypeStruct((64 * 544,), jnp.int32, sharding=sh),
+                        jax.ShapeDtypeStruct((65,), jnp.int32, sharding=sh),
+                        jax.ShapeDtypeStruct((65,), jnp.int32, sharding=sh),
+                        jax.ShapeDtypeStruct((3,), jnp.int32, sharding=sh),
+                    ]
+                    cap_pcs.clear()
+
+                    def _run_w52(q_i, kv_i, kvc_i, kl_i, pg_i, cq_i, ckv_i, d_i,
+                                 sq_h=sq_h, d2_a=d2_a, bd4_a=bd4_a, opts_i=opts_i):
+                        return rpa_v3_mod.ragged_paged_attention(
+                            q_i, kv_i, None, kvc_i, kl_i, pg_i, cq_i, ckv_i, d_i, None, None,
+                            sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                            m_block_sizes=(4096, 32768, 256, 512), _prefill_opts=opts_i,
+                            _fused_out_pack=sq_h, _prepared_inputs=True, _skip_decode=True,
+                            _a3_out_layout=True, _a3_out_norm_eps=1e-5, _a3_out_fp8_mult=32.0,
+                            _kv_pack_dense2=d2_a, _kv_pack_bd4=bd4_a,
+                            _prefill_topk_slices=16, _prefill_topk_qstride=16,
+                            _prefill_topk_in_kernel=True, _prefill_topk_gqa_batch=8,
+                            _prefill_topk_k_pair=32, _prefill_topk_k1_bq=24576,
+                            _prefill_topk_sink_slices=6, _prefill_topk_tail_local=2048,
+                            _prefill_topk_kpool=4,
+                        )
+
+                    lowered = jax.jit(_run_w52, in_shardings=(sh,) * 8, out_shardings=sh).lower(*specs)
+                    hlo_txt = lowered.as_text()
+                    self.assertIn("-ptk16_qs16", hlo_txt)
+                    self.assertIn("-c2d", hlo_txt)
+                    self.assertIn("-a3nf8", hlo_txt)
+                    self.assertEqual(len(cap_pcs), 2)
+                    for kname, cfn, s_args in cap_pcs:
+                        kc = jax.jit(
+                            lambda *a, f=cfn: f(*a),
+                            in_shardings=(sh,) * len(s_args),
+                            out_shardings=sh,
+                        ).lower(*s_args).compile()
+                        code_bytes = int(kc.memory_analysis().generated_code_size_in_bytes)
+                        self.assertLess(
+                            code_bytes,
+                            3266 * 1024,
+                            f"{tag} {kname} IMEM {code_bytes / 1024.0:.1f} KB >= 3266 KB",
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

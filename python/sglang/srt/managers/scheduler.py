@@ -1671,6 +1671,25 @@ class Scheduler(
         self._tpu_prefill_delay_steps = 0
         self._tpu_prefill_drain_grace_steps = 0
 
+    def _tpu_pack_prefill_target_tokens(self) -> int:
+        from sglang_tpu.envs import envs as tpu_envs
+
+        explicit_target = tpu_envs.SGLANG_TPU_PACK_PREFILL_TARGET_TOKENS.get()
+        if explicit_target > 0:
+            if (
+                self.chunked_prefill_size >= 16384
+                and explicit_target >= self.chunked_prefill_size
+            ):
+                # Waiting all the way to the top bucket ceiling delays pairs and
+                # causes chunked_req overshoot fragments on 3rd arrivals.
+                return self.chunked_prefill_size // 2 + self.page_size
+            return explicit_target
+        if self.chunked_prefill_size >= 16384:
+            # Pair-pack two ~8k prompts (sum in [13.1k..16.4k]) into one T=16384
+            # forward with zero leftover chunked_req fragments.
+            return self.chunked_prefill_size // 2 + self.page_size
+        return max(self.page_size, self.chunked_prefill_size - self.page_size)
+
     def _should_defer_underfilled_prefill(self, running_batch: ScheduleBatch) -> bool:
         if not current_platform.is_tpu():
             return False
@@ -1739,37 +1758,59 @@ class Scheduler(
             self._reset_tpu_prefill_pack_counters()
             return False
 
-        explicit_target = tpu_envs.SGLANG_TPU_PACK_PREFILL_TARGET_TOKENS.get()
-        if explicit_target > 0:
-            target_tokens = explicit_target
-        elif self.chunked_prefill_size >= 16384:
-            # Pair-pack two ~8k prompts (sum in [13.1k..16.4k]) into one T=16384
-            # forward with zero leftover chunked_req fragments.
-            target_tokens = self.chunked_prefill_size // 2 + self.page_size
-        else:
-            target_tokens = max(
-                self.page_size, self.chunked_prefill_size - self.page_size
-            )
-        if pending_tokens >= target_tokens:
+        target_tokens = self._tpu_pack_prefill_target_tokens()
+        max_reqs = self.max_running_requests or 0
+        running_bs = len(running_batch.reqs)
+        mem_ceiling = getattr(self, "_tpu_pack_mem_ceiling_bs", None)
+        eff_max_reqs = (
+            min(max_reqs, mem_ceiling)
+            if (mem_ceiling is not None and mem_ceiling > 2)
+            else max_reqs
+        )
+        if (
+            eff_max_reqs > 2
+            and self.chunked_req is None
+            and running_bs >= eff_max_reqs
+        ):
+            # Batch has zero open request slots: do not burn pack delay budget
+            # before a completion frees at least one admission slot.
             self._reset_tpu_prefill_pack_counters()
             return False
 
-        max_reqs = self.max_running_requests or 0
-        running_bs = len(running_batch.reqs)
+        min_slot_wait_tokens = max(2048, self.chunked_prefill_size // 4)
+        single_slot_wait = False
+        if (
+            eff_max_reqs > 2
+            and self.chunked_req is None
+            and running_bs == eff_max_reqs - 1
+            and self.waiting_queue
+        ):
+            head_req = self.waiting_queue[0]
+            head_rem = max(
+                1,
+                len(head_req.origin_input_ids)
+                + len(head_req.output_ids)
+                - head_req.num_matched_prefix_tokens,
+            )
+            single_slot_wait = min_slot_wait_tokens <= head_rem < target_tokens
+        if pending_tokens >= target_tokens and not single_slot_wait:
+            self._reset_tpu_prefill_pack_counters()
+            return False
+
         active_plus_pending = (
             running_bs
             + (1 if self.chunked_req is not None else 0)
             + len(self.waiting_queue)
         )
         if (
-            max_reqs <= 2
-            or running_bs < max(1, max_reqs // 2)
-            or active_plus_pending < max_reqs - 1
+            eff_max_reqs <= 2
+            or running_bs < max(1, eff_max_reqs // 2)
+            or active_plus_pending < eff_max_reqs - 1
         ):
             self._reset_tpu_prefill_pack_counters()
             return False
 
-        if active_plus_pending == max_reqs - 1:
+        if active_plus_pending == eff_max_reqs - 1:
             self._tpu_prefill_drain_grace_steps = (
                 getattr(self, "_tpu_prefill_drain_grace_steps", 0) + 1
             )
@@ -5810,6 +5851,10 @@ class Scheduler(
             self._maybe_log_schedule_decision(
                 can_run_list=can_run_list, running_batch=running_batch, adder=adder
             )
+            if memory_blocked and self.waiting_queue and not running_batch.is_empty():
+                self._tpu_pack_mem_ceiling_bs = len(running_batch.reqs)
+            elif not self.waiting_queue or not memory_blocked:
+                self._tpu_pack_mem_ceiling_bs = None
             return None, running_batch
 
         can_run_set = set(can_run_list)
@@ -5832,6 +5877,18 @@ class Scheduler(
         if adder.preempt_list:
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
+
+        if (
+            memory_blocked
+            and self.waiting_queue
+            and not running_batch.is_empty()
+            and self.chunked_prefill_size is not None
+            and self.chunked_prefill_size > 0
+            and adder.log_input_tokens < self._tpu_pack_prefill_target_tokens()
+        ):
+            self._tpu_pack_mem_ceiling_bs = len(running_batch.reqs) + len(can_run_list)
+        elif not self.waiting_queue or not memory_blocked:
+            self._tpu_pack_mem_ceiling_bs = None
 
         # After the re-queue, so #left-in-queue is what the next pass sees.
         self._maybe_log_schedule_decision(
