@@ -900,11 +900,11 @@ def _invoke_v3_kernel(
                 )
                 extra["_prefill_topk_in_kernel"] = True
                 extra["_prefill_topk_gqa_batch"] = (
-                    8 if topk_qstride in (16, 32) else 4
+                    8 if topk_qstride in (16, 32, 64) else 4
                 )
                 base_k_pair = (
                     8
-                    if topk_qstride in (8, 16, 32)
+                    if topk_qstride in (8, 16, 32, 64)
                     else (4 if topk_qstride == 4 else 2)
                 )
                 extra["_prefill_topk_k_pair"] = (
@@ -914,7 +914,7 @@ def _invoke_v3_kernel(
                 )
                 if k1_bq_val > 0:
                     extra["_prefill_topk_k1_bq"] = k1_bq_val
-                elif topk_qstride in (16, 32):
+                elif topk_qstride in (16, 32, 64):
                     extra["_prefill_topk_k1_bq"] = (
                         49152 if is_tp16_sq_target else 24576
                     )

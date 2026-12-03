@@ -6098,7 +6098,7 @@ def _stationary_q_v2_process(
                                             jnp.logical_or(
                                                 jnp.logical_not(is_tail_blk),
                                                 dlo_qg_p
-                                                >= (2 * prefix_topk_slices),
+                                                >= prefix_topk_slices,
                                             )
                                             if use_tail_g8_sparse
                                             else jnp.bool_(True)
@@ -6650,7 +6650,7 @@ def _stationary_q_v2_process(
                         s_up_lo = jnp.where(
                             jnp.logical_and(
                                 already_waited_t0,
-                                dlo_min_up >= (2 * prefix_topk_slices),
+                                dlo_min_up >= prefix_topk_slices,
                             ),
                             dlo_min_up,
                             jnp.int32(0),
@@ -6711,13 +6711,13 @@ def _stationary_q_v2_process(
                                     )
                                     do_tail_tk = jnp.logical_and(
                                         bkv_idx > start_bkv_idx,
-                                        dense_unm_lo >= (2 * prefix_topk_slices),
+                                        dense_unm_lo >= prefix_topk_slices,
                                     )
 
                                     can_need_tail_tk_fallback = not (
                                         use_tail_g8_sparse
                                         and (bq_sz - prefix_q_grp_sz - prefix_topk_tail_local)
-                                        < (512 * prefix_topk_slices)
+                                        < (256 * prefix_topk_slices)
                                     )
                                     if can_need_tail_tk_fallback:
 
@@ -7184,11 +7184,11 @@ def _prefix_score_kernel(
             last_qgrp_start = (
                 processed_q_len + jnp.maximum(valid_qgrps - 1, 0) * q_grp_sz
             )
-            # Stage-2 sparse tail triggers only when dlo_qg >= 2 * topk_slices
-            # (clipping at num_s), i.e., qg_abs - bkv_base >= topk_tail_local + 512 * topk_slices.
+            # Stage-2 sparse tail triggers only when dlo_qg >= topk_slices
+            # (clipping at num_s), i.e., qg_abs - bkv_base >= topk_tail_local + 256 * topk_slices.
             tail_thresh = (
-                topk_tail_local + 512 * topk_slices
-                if (topk_tail_local > 0 and 2 * topk_slices <= num_s)
+                topk_tail_local + 256 * topk_slices
+                if (topk_tail_local > 0 and topk_slices <= num_s)
                 else 0
             )
             tail_bkv_start = (
@@ -7209,18 +7209,21 @@ def _prefix_score_kernel(
                 q_row_base = q_start + bq_idx * actual_bq_sz
 
                 def _align_bq_2d_rows_k1(vmem_slot_ref, lead_q, n_rows_target):
+                    q_al = 32 if vmem_slot_ref.dtype == jnp.float8_e4m3fn else 16
+                    q_blk = 256 + q_al
+                    q_shifts = (1, 2, 4, 8, 16) if q_al == 32 else (1, 2, 4, 8)
                     @pl.when(lead_q > 0)
                     def _do_shift_k1():
                         n_chunks_q = n_rows_target // 256
                         for s_i in range(sq_pairs):
                             for h_i in range(n_chunks_q):
                                 r_base = h_i * 256
-                                blk = vmem_slot_ref[s_i, pl.ds(r_base, 272), :]
-                                for sh in (1, 2, 4, 8):
+                                blk = vmem_slot_ref[s_i, pl.ds(r_base, q_blk), :]
+                                for sh in q_shifts:
                                     r_blk = (
                                         jnp.roll(blk, shift=-sh, axis=0)
                                         if interpret
-                                        else pltpu.roll(blk, shift=272 - sh, axis=0)
+                                        else pltpu.roll(blk, shift=q_blk - sh, axis=0)
                                     )
                                     blk = jnp.where((lead_q & sh) != 0, r_blk, blk)
                                 vmem_slot_ref[s_i, pl.ds(r_base, 256), :] = blk[:256]
@@ -7229,9 +7232,10 @@ def _prefix_score_kernel(
                     q_abs_row, sz, slot, n_rows_target, *, wait: bool
                 ):
                     if is_compact_2d_qkv:
-                        al_st = pl.multiple_of((q_abs_row // 16) * 16, 16)
-                        al_en = pl.multiple_of(cdiv(q_abs_row + sz, 16) * 16, 16)
-                        al_sz = pl.multiple_of(al_en - al_st, 16)
+                        q_al = 32 if bq_stage_ref.dtype == jnp.float8_e4m3fn else 16
+                        al_st = pl.multiple_of((q_abs_row // q_al) * q_al, q_al)
+                        al_en = pl.multiple_of(cdiv(q_abs_row + sz, q_al) * q_al, q_al)
+                        al_sz = pl.multiple_of(al_en - al_st, q_al)
                         if not wait:
                             for s_i in range(sq_pairs):
                                 _async_copy(
@@ -7267,7 +7271,7 @@ def _prefix_score_kernel(
                         wait,
                     )
 
-                if qstride in (4, 8, 16, 32):
+                if qstride in (4, 8, 16, 32, 64):
                     stage_q_rows = 128 * qstride
                     n_stages = cdiv(valid_bq_rows, stage_q_rows)
                     stages_per_qgrp = max(1, q_grp_sz // stage_q_rows)
@@ -7381,6 +7385,84 @@ def _prefix_score_kernel(
                                                         jnp.float32(0.0),
                                                     )
                                                 acc_pq = acc_pq + q_f32
+                                        elif bq_stage_ref.dtype == jnp.float8_e4m3fn:
+                                            qtr_qs = qstride // 4
+                                            for k_p in range(qtr_qs):
+                                                u_q = q_u32_stage[
+                                                    st_slot,
+                                                    s_p,
+                                                    pl.ds(
+                                                        k_p,
+                                                        128,
+                                                        qtr_qs,
+                                                    ),
+                                                    :,
+                                                ]
+                                                f0 = pltpu.bitcast(
+                                                    u_q.astype(jnp.uint8),
+                                                    jnp.float8_e4m3fn,
+                                                ).astype(jnp.float32)
+                                                f1 = pltpu.bitcast(
+                                                    (u_q >> jnp.uint32(8)).astype(
+                                                        jnp.uint8
+                                                    ),
+                                                    jnp.float8_e4m3fn,
+                                                ).astype(jnp.float32)
+                                                f2 = pltpu.bitcast(
+                                                    (u_q >> jnp.uint32(16)).astype(
+                                                        jnp.uint8
+                                                    ),
+                                                    jnp.float8_e4m3fn,
+                                                ).astype(jnp.float32)
+                                                f3 = pltpu.bitcast(
+                                                    (u_q >> jnp.uint32(24)).astype(
+                                                        jnp.uint8
+                                                    ),
+                                                    jnp.float8_e4m3fn,
+                                                ).astype(jnp.float32)
+                                                if not is_full_st:
+                                                    f0 = jnp.where(
+                                                        (
+                                                            qstride * r_128_io
+                                                            + 4 * k_p
+                                                        )
+                                                        < st_sz,
+                                                        f0,
+                                                        jnp.float32(0.0),
+                                                    )
+                                                    f1 = jnp.where(
+                                                        (
+                                                            qstride * r_128_io
+                                                            + 4 * k_p
+                                                            + 1
+                                                        )
+                                                        < st_sz,
+                                                        f1,
+                                                        jnp.float32(0.0),
+                                                    )
+                                                    f2 = jnp.where(
+                                                        (
+                                                            qstride * r_128_io
+                                                            + 4 * k_p
+                                                            + 2
+                                                        )
+                                                        < st_sz,
+                                                        f2,
+                                                        jnp.float32(0.0),
+                                                    )
+                                                    f3 = jnp.where(
+                                                        (
+                                                            qstride * r_128_io
+                                                            + 4 * k_p
+                                                            + 3
+                                                        )
+                                                        < st_sz,
+                                                        f3,
+                                                        jnp.float32(0.0),
+                                                    )
+                                                acc_pq = (
+                                                    (acc_pq + f0) + (f1 + f2)
+                                                ) + f3
                                         else:
                                             half_qs = qstride // 2
                                             for k_p in range(half_qs):
@@ -7489,7 +7571,15 @@ def _prefix_score_kernel(
                                             sc_rows[kv_h_p][qh_base + half_i] = (
                                                 jnp.broadcast_to(
                                                     amax
-                                                    * jnp.float32(exp_scale / 448.0),
+                                                    * jnp.float32(
+                                                        (
+                                                            1.0
+                                                            if bq_stage_ref.dtype
+                                                            == jnp.float8_e4m3fn
+                                                            else exp_scale
+                                                        )
+                                                        / 448.0
+                                                    ),
                                                     (128,),
                                                 )
                                             )
@@ -7559,7 +7649,16 @@ def _prefix_score_kernel(
                                         )
                                         return jnp.where(
                                             q_h_iota == q_h,
-                                            amax * jnp.float32(exp_scale / 448.0),
+                                            amax
+                                            * jnp.float32(
+                                                (
+                                                    1.0
+                                                    if bq_stage_ref.dtype
+                                                    == jnp.float8_e4m3fn
+                                                    else exp_scale
+                                                )
+                                                / 448.0
+                                            ),
                                             sc_acc,
                                         )
 
@@ -7743,7 +7842,7 @@ def _prefix_score_kernel(
                                             r_ok,
                                             bq_stage_ref[
                                                 st_slot, s_p, pl.ds(0, 256), :
-                                            ],
+                                            ].astype(jnp.bfloat16),
                                             jnp.bfloat16(0.0),
                                         )
                                     else:
@@ -7807,7 +7906,15 @@ def _prefix_score_kernel(
                                     q_k1_f8_ref[g_idx, kv_h * 8 + q_h] = jnp.clip(
                                         qf * q_inv, -448.0, 448.0
                                     ).astype(jnp.float8_e4m3fn)
-                                    h_sc = amax * jnp.float32(exp_scale / 448.0)
+                                    h_sc = amax * jnp.float32(
+                                        (
+                                            1.0
+                                            if bq_stage_ref.dtype
+                                            == jnp.float8_e4m3fn
+                                            else exp_scale
+                                        )
+                                        / 448.0
+                                    )
                                     return jnp.where(q_h_iota == q_h, h_sc, sc_acc)
 
                                 q_sc_k1_ref[g_idx, kv_h] = lax.fori_loop(
@@ -13455,8 +13562,7 @@ def ragged_paged_attention(
                 v is None
                 and k.ndim == 2
                 and (
-                    q.dtype == jnp.bfloat16
-                    or (q.dtype == jnp.float8_e4m3fn and _prefill_topk_slices <= 0)
+                    q.dtype in (jnp.bfloat16, jnp.float8_e4m3fn)
                 )
                 and k.dtype == jnp.float8_e4m3fn
                 and q.shape[0] == k.shape[0]
@@ -13738,7 +13844,6 @@ def ragged_paged_attention(
                 or (
                     is_compact_2d_qkv
                     and q.dtype == jnp.float8_e4m3fn
-                    and _prefill_topk_slices <= 0
                 )
             )
             and kv_cache.dtype == jnp.float8_e4m3fn
@@ -14191,6 +14296,11 @@ def ragged_paged_attention(
         num_h_per_bkv = 2 * (bkv_sz // 256)
         eff_qs_topk = _prefill_topk_qstride
         if (
+            eff_qs_topk == 64
+            and sq_kv_heads >= 2
+        ):
+            eff_qs_topk = 32
+        if (
             eff_qs_topk == 32
             and sq_kv_heads >= 2
             and num_h_per_bkv >= 256
@@ -14198,12 +14308,24 @@ def ragged_paged_attention(
         ):
             eff_qs_topk = 16
         if (
-            eff_qs_topk in (1, 2, 4, 8, 16, 32)
+            eff_qs_topk in (1, 2, 4, 8, 16, 32, 64)
             and eff_bq_topk >= 256
             and eff_bq_topk % 256 == 0
-            and (eff_bq_topk // eff_qs_topk) < 128
+            and (
+                (eff_bq_topk // eff_qs_topk) < 128
+                or (
+                    eff_qs_topk == 2
+                    and is_compact_2d_qkv
+                    and q.dtype == jnp.float8_e4m3fn
+                )
+            )
         ):
-            for _qc in (32, 16, 8, 4, 2, 1):
+            _qc_list = (
+                (64, 32, 16, 8, 4, 1)
+                if (is_compact_2d_qkv and q.dtype == jnp.float8_e4m3fn)
+                else (64, 32, 16, 8, 4, 2, 1)
+            )
+            for _qc in _qc_list:
                 if (
                     _qc <= eff_qs_topk
                     and eff_bq_topk % (_qc * 128) == 0
@@ -14212,13 +14334,13 @@ def ragged_paged_attention(
                     break
         w_q_cap = (
             128
-            if eff_qs_topk in (16, 32)
+            if eff_qs_topk in (16, 32, 64)
             else (256 if eff_qs_topk in (4, 8) else 512)
         )
         w_q_topk = (
             min(w_q_cap, eff_bq_topk // eff_qs_topk)
             if (
-                eff_qs_topk in (1, 2, 4, 8, 16, 32)
+                eff_qs_topk in (1, 2, 4, 8, 16, 32, 64)
                 and eff_bq_topk >= 256
                 and eff_bq_topk % 256 == 0
             )
@@ -14257,7 +14379,7 @@ def ragged_paged_attention(
             and _prefill_topk_slices > 0
             and _prefill_topk_slices < num_h_per_bkv
             and _prefill_topk_slices % 4 == 0
-            and eff_qs_topk in (1, 2, 4, 8, 16, 32)
+            and eff_qs_topk in (1, 2, 4, 8, 16, 32, 64)
             and w_q_topk in (128, 256, 512)
             and probe is None
             and smem_ints_topk <= 131072
@@ -14310,16 +14432,22 @@ def ragged_paged_attention(
             sc_out_dtype_k1 = jnp.int32 if topk_in_kernel_eff else jnp.float32
             k1_q_stage_rows = (
                 128 * eff_qs_topk
-                if eff_qs_topk in (4, 8, 16, 32)
+                if eff_qs_topk in (4, 8, 16, 32, 64)
                 else 256
             )
             q_k1_bf16_n = (
-                1 if eff_qs_topk in (4, 8, 16, 32) else k1_n_qgrps_per_bq
+                1 if eff_qs_topk in (4, 8, 16, 32, 64) else k1_n_qgrps_per_bq
             )
             k1_scratches = [
                 (
                     pltpu.VMEM(
-                        (2, 4 * sq_kv_heads, k1_q_stage_rows + 16, 128),
+                        (
+                            2,
+                            4 * sq_kv_heads,
+                            k1_q_stage_rows
+                            + (32 if q.dtype == jnp.float8_e4m3fn else 16),
+                            128,
+                        ),
                         q.dtype,
                     )
                     if is_compact_2d_qkv
