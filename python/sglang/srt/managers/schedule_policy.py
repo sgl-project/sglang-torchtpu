@@ -56,6 +56,9 @@ from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
     split_cached_prefix_by_tier,
 )
+from sglang.srt.managers.scheduler_components.prefill_chunk_sharer import (
+    PrefillChunkSharer,
+)
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -218,6 +221,7 @@ class SchedulePolicy:
         enable_priority_scheduling: bool,
         schedule_low_priority_values_first: bool,
         shortest_prefill_aging_factor: float = 0.0,
+        prefill_chunk_share_min_tokens: int = 0,
         bounded_lpm_enabled: bool = True,
     ):
         self._lpm_gate_calls = 0
@@ -242,6 +246,28 @@ class SchedulePolicy:
             raise ValueError(
                 "shortest_prefill_aging_factor requires schedule_policy=shortest-prefill-first"
             )
+        if prefill_chunk_share_min_tokens < 0:
+            raise ValueError(
+                f"prefill_chunk_share_min_tokens must be >= 0, got {prefill_chunk_share_min_tokens}"
+            )
+        if (
+            prefill_chunk_share_min_tokens
+            and self.policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+        ):
+            raise ValueError(
+                "prefill_chunk_share_min_tokens does not apply to schedule_policy=shortest-prefill-first, "
+                "which reserves room for shorter prefills itself"
+            )
+        self._chunk_sharer = (
+            PrefillChunkSharer(
+                min_tokens=prefill_chunk_share_min_tokens,
+                tree_cache=tree_cache,
+                prefill_work=self._shortest_prefill_work,
+                scan_limit=WAITING_QUEUE_PREFIX_MATCH_MAX,
+            )
+            if prefill_chunk_share_min_tokens
+            else None
+        )
         self.tree_cache = tree_cache
         self.enable_hierarchical_cache = enable_hierarchical_cache
         self.enable_priority_scheduling = enable_priority_scheduling
@@ -563,50 +589,55 @@ class SchedulePolicy:
         temporary_deprioritized: Set[int] = set()
         self.waiting_queue_radix_tree.reset()
 
+        # In-batch prefix caching: of the requests with almost nothing cached that
+        # share a prefix, only one runs, so the shared prefix is computed once.
+        candidates = []
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
+            match_kv_cache(r, self.tree_cache, prefix_ids)
+            if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+                # Only the first DEPRIORITIZE_THRESHOLD tokens can decide a match.
+                key_ids = prefix_ids[:IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD]
+                candidates.append((r, key_ids))
+
+        if policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
+            # The first of a shared-prefix group runs: make it the shortest, or a
+            # short request waits behind a long one that SPF defers.
+            candidates.sort(key=lambda c: self._shortest_prefill_work(c[0]))
+
+        for r, key_ids in candidates:
             extra_key = r.extra_key
             cache_salt = r.cache_salt
-            match_result = match_kv_cache(r, self.tree_cache, prefix_ids)
-
-            # NOTE(sang): This logic is for in-batch prefix caching;
-            # If there are more than 1 request that have small matching prefix from
-            # existing cache, but all those requests share the same prefix, we prefer
-            # to schedule only one of them so that we can increase the cache hit rate.
-            # We prefer to set IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD > 0 because too small
-            # threshold means we cannot use in-batch prefix caching for short prefixes.
-            # It is kind of common when the engine is long running (e.g., imagine the prefix "the").
-            if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
-                match_result = self.waiting_queue_radix_tree.match_prefix(
-                    MatchPrefixParams(
-                        key=RadixKey(
-                            token_ids=prefix_ids,
-                            extra_key=extra_key,
-                            cache_salt=cache_salt,
-                        )
+            match_result = self.waiting_queue_radix_tree.match_prefix(
+                MatchPrefixParams(
+                    key=RadixKey(
+                        token_ids=key_ids,
+                        extra_key=extra_key,
+                        cache_salt=cache_salt,
                     )
                 )
-                if envs.SGLANG_RADIX_FORCE_MISS.get():
-                    match_result = zero_match_result(
-                        self.waiting_queue_radix_tree, match_result, extra_key=extra_key
+            )
+            if envs.SGLANG_RADIX_FORCE_MISS.get():
+                match_result = zero_match_result(
+                    self.waiting_queue_radix_tree, match_result, extra_key=extra_key
+                )
+            if (
+                match_result.device_prefix_len
+                >= IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+            ):
+                temporary_deprioritized.add(r.rid)
+            else:
+                # Insert with a dummy key
+                self.waiting_queue_radix_tree.insert(
+                    InsertParams(
+                        key=RadixKey(
+                            token_ids=key_ids,
+                            extra_key=extra_key,
+                            cache_salt=cache_salt,
+                        ),
+                        value=torch.empty(len(key_ids), dtype=torch.bool),
                     )
-                if (
-                    match_result.device_prefix_len
-                    >= IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
-                ):
-                    temporary_deprioritized.add(r.rid)
-                else:
-                    # Insert with a dummy key
-                    self.waiting_queue_radix_tree.insert(
-                        InsertParams(
-                            key=RadixKey(
-                                token_ids=prefix_ids,
-                                extra_key=extra_key,
-                                cache_salt=cache_salt,
-                            ),
-                            value=torch.empty(len(prefix_ids), dtype=torch.bool),
-                        )
-                    )
+                )
         return temporary_deprioritized
 
     def poll_storage_prefetches(self, waiting_queue: Iterable[Req]) -> None:
@@ -676,6 +707,11 @@ class SchedulePolicy:
         for req in waiting_queue:
             work = self._shortest_prefill_work(req)
             charge = _ceil_div(work, page_size) * page_size
+            # Admission also charges the chunk a hit's encoder replay rows. It
+            # re-matches the prefix, but a longer page-aligned match adds at most
+            # as many replay rows as it drops extend tokens, so this still fits.
+            cached = len(req.origin_input_ids) + len(req.output_ids) - work
+            charge += PrefillAdder._replay_len(req, cached)
             if (
                 self._shortest_prefill_rank(req, processed_tokens) >= chunked_rank
                 or reserved + charge > budget - page_size
@@ -686,6 +722,39 @@ class SchedulePolicy:
             return None
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size
+
+    def continuing_chunk_limit(
+        self,
+        chunked_req: Req,
+        waiting_queue: List[Req],
+        budget: int,
+        page_size: int,
+        *,
+        processed_tokens: int,
+    ) -> Optional[int]:
+        """Cap the continuing chunk to leave room for waiting requests, or None."""
+        if self._chunk_sharer is not None:
+            return self._chunk_sharer.chunk_limit(
+                chunked_req=chunked_req,
+                waiting_queue=waiting_queue,
+                budget=budget,
+                page_size=page_size,
+                prefix_matched=self.waiting_queue_prefix_matched(waiting_queue),
+            )
+        return self.shortest_prefill_chunk_limit(
+            chunked_req,
+            waiting_queue,
+            budget,
+            page_size,
+            processed_tokens=processed_tokens,
+        )
+
+    def fits_shared_chunk(self, req: Req, rem_chunk_tokens: Optional[int]) -> bool:
+        """Whether req may try to join a pass beside a continuing chunk; always
+        true without chunk sharing."""
+        return self._chunk_sharer is None or self._chunk_sharer.can_join(
+            req=req, rem_chunk_tokens=rem_chunk_tokens
+        )
 
     @staticmethod
     def _sort_by_longest_prefix(
@@ -1277,7 +1346,8 @@ class PrefillAdder:
             self.reprocessed_log_hit_tokens += prefix_len
             self.reprocessed_log_input_tokens += raw_extend_input_len
 
-    def _replay_len(self, req: Req, prefix_len: int) -> int:
+    @staticmethod
+    def _replay_len(req: Req, prefix_len: int) -> int:
         if (
             get_exec().features.enable_encoder_swa_bounded_replay
             and encoder_swa_replay.resets_swa_window(req)

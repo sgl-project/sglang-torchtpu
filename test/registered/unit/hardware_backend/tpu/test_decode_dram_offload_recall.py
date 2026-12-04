@@ -6,10 +6,14 @@ prefill computing the prompt, with no page leaked and no lock held."""
 
 import unittest
 from array import array
+from datetime import timedelta
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, create_autospec, patch
 
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
@@ -55,6 +59,7 @@ from sglang_tpu.testing.decode_dram_offload import (
     SWITCH,
     DecodeQueueHooksFixture,
     HostRecallEdgeCasesFixture,
+    PrefillPusherFixture,
     RecallLifecycleFixture,
     decode_manager,
     device_hit,
@@ -70,7 +75,147 @@ from sglang_tpu.testing.decode_dram_offload import (
     sender_on,
 )
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+
+
+def _rank_coordination_worker(rank, store_path):
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{store_path}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        fixture = PrefillPusherFixture()
+        fixture.setUp()
+        ctx = DramOffloadWorkerContext(
+            cache=fixture.cache,
+            host_pool=fixture.host,
+            page_size=1,
+            channel=fixture.mgr,
+            lockstep=RankLockstep(dist.group.WORLD),
+        )
+        push = PrefillDramVictimPusher(ctx)
+        for room, tokens in ((1, fixture.a), (2, fixture.b)):
+            push.note_decode_of(pushed_req(room=room, tokens=tokens), recalled=False)
+        recall = PrefillDramPrefixPuller(ctx)
+        extension = PrefillDramOffloadExtension(recall=recall, push=push)
+        scheduler = SimpleNamespace(
+            tree_cache=fixture.cache,
+            waiting_queue=[],
+            running_batch=SimpleNamespace(is_empty=lambda: True),
+        )
+        queue = SimpleNamespace(queue=[], scheduler=scheduler)
+        fixture.mgr.prefix_req_id.side_effect = lambda room, swa=False: f"{room}#px"
+        fixture.mgr.ask_prefix_pull.return_value = True
+        fixture.mgr.prefix_ready.return_value = None
+        fixture.mgr.take_prefix_offer.return_value = None
+        with (
+            patch.object(dram_offload_hooks, "_extension", return_value=extension),
+            patch.object(ctx.lockstep, "reduce", wraps=ctx.lockstep.reduce) as reduce,
+        ):
+
+            def step():
+                return dram_offload_hooks._move_bootstrapped(
+                    lambda q, dst: [], queue, []
+                )
+
+            # Different local pressure cannot send an idle peer into selection.
+            if rank == 1:
+                fixture.host.capacity = 100000
+            step()
+            assert reduce.call_count == 0
+            assert not push.has_pushes_in_flight()
+
+            req = pushed_req(room=ROOM, tokens=list(range(300, 332)))
+            queue.queue = [req]
+            fixture.mgr.take_prefix_offer.return_value = (
+                (list(range(16)), []) if rank == 0 else None
+            )
+            step()
+            assert reduce.call_count == 1
+            assert not recall._plans and not push.has_pushes_in_flight()
+
+            # The first rank retains its offer until the delayed peer has one.
+            fixture.mgr.take_prefix_offer.return_value = (list(range(16)), [])
+            step()
+            assert ROOM in recall._plans
+            ready = PrefixRegistration(uuid=11, endpoint="10.0.0.2:5")
+            fixture.mgr.prefix_ready.return_value = ready if rank == 0 else None
+            step()
+            assert recall._plans[ROOM].new_indices is None
+
+            # READY arrives on both ranks; one listener drops it between the
+            # status vote and read start. The peer's accepted read still owns
+            # its landing, and both ranks abandon the plan in the same step.
+            fixture.mgr.prefix_ready.side_effect = (
+                [ready, None] if rank == 0 else [ready, ready]
+            )
+            step()
+            assert not recall._plans and len(recall._zombies) == 1
+            queue.queue = []
+            step()
+            assert len(recall._zombies) == 1
+            try:
+                recall.release_all()
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("reset released a pending peer read")
+            fixture.host.transfer.complete("received")
+            step()
+            assert not recall.holds_host_landing_pages()
+            assert fixture.host.used == 16
+
+            # Push retirement cannot be suppressed by the shared idle gate:
+            # an ACK on one rank and pending native reads keep both pins alive.
+            fixture.host.capacity = 32
+            scheduler.running_batch.is_empty = lambda: False
+            step()
+            assert push.has_pushes_in_flight()
+            sent = fixture.mgr.send_victim_push.call_args.kwargs
+            fixture.replies[sent["seq"]] = True if rank == 0 else None
+            fixture.host.transfer.complete("sent")
+            scheduler.running_batch.is_empty = lambda: True
+            step()
+            assert push.has_pushes_in_flight()
+            try:
+                push.release_all()
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("reset released an unacknowledged push")
+            fixture.replies[sent["seq"]] = True
+            step()
+            assert not push.has_pushes_in_flight() and push.stats["stored"] == 1
+
+            # A second victim uses the same shared idle/active transitions;
+            # the delayed ACK is now on the other rank.
+            scheduler.running_batch.is_empty = lambda: False
+            step()
+            assert push.has_pushes_in_flight()
+            sent = fixture.mgr.send_victim_push.call_args.kwargs
+            fixture.replies[sent["seq"]] = True if rank == 1 else None
+            fixture.host.transfer.complete("sent")
+            scheduler.running_batch.is_empty = lambda: True
+            step()
+            assert push.has_pushes_in_flight()
+            fixture.replies[sent["seq"]] = True
+            step()
+            assert not push.has_pushes_in_flight() and push.stats["stored"] == 2
+            push.release_all()
+            recall.release_all()
+    finally:
+        dist.destroy_process_group()
+
+
+class TestRankCoordination(CustomTestCase):
+    def test_delayed_offers_cancelled_reads_and_idle_retirement_on_two_ranks(self):
+        """Use actual CPU collectives to expose divergent collective order
+        and premature landing/source release when listener state differs."""
+        with TemporaryDirectory() as root:
+            mp.spawn(_rank_coordination_worker, args=(f"{root}/store",), nprocs=2)
 
 
 class TestRecallLifecycle(
@@ -131,6 +276,9 @@ class TestRecallLifecycle(
         cache, _, puller = self._build(host_capacity=32, mgr=mgr)
         host = cache.cache_controller.host
         req = self._req()
+        # The ranks agreed earlier that the room resumes from no cached page,
+        # so this step's reduces are the offer's alone.
+        puller._covered_pages[ROOM] = 0
         # This rank already holds the first 8 pages in host RAM.
         radix_host_ops.insert_host_prefix(
             cache, RadixKey(array("q", req.origin_input_ids[:8])), host.alloc(8), 1
@@ -166,6 +314,7 @@ class TestRecallLifecycle(
             with self.subTest(agreed=agreed):
                 mgr = self._scripted()
                 cache, _, puller = self._build(host_capacity=32, mgr=mgr)
+                puller._covered_pages[ROOM] = 0
                 with patch.object(
                     puller._lockstep,
                     "reduce",
@@ -227,6 +376,9 @@ class TestRecallLifecycle(
         mgr = self._scripted()
         cache, _, puller = self._build(host_capacity=32, mgr=mgr)
         req = self._req()
+        # The ranks agreed earlier that the room resumes from no cached page,
+        # so this step's reduces are the offer's alone.
+        puller._covered_pages[ROOM] = 0
         with (
             patch.object(
                 puller._lockstep, "reduce", side_effect=lambda rows, op: [[0, 0, 0, 0]]
@@ -262,6 +414,92 @@ class TestRecallLifecycle(
         puller.release_all()
         self.assertEqual(host.available_size(), 32)
         self.assertFalse(puller.holds_host_landing_pages())
+
+
+class TestOffersTheLocalCacheCovers(
+    RecallLifecycleFixture, HostRecallEdgeCasesFixture, CustomTestCase
+):
+    """An offer no longer than the prompt prefix the prefill already resumes
+    from is dropped: no pull match, no range agreement and no PREFIX_PULL."""
+
+    def _holding(self, tokens):
+        mgr = self._scripted()
+        cache, _, puller = self._build(host_capacity=64, mgr=mgr)
+        req = self._req()
+        host = cache.cache_controller.host
+        radix_host_ops.insert_host_prefix(
+            cache,
+            RadixKey(array("q", req.origin_input_ids[:tokens])),
+            host.alloc(tokens),
+            1,
+        )
+        return mgr, puller, req
+
+    def test_offer_the_prefill_already_holds_is_dropped(self):
+        mgr, puller, req = self._holding(20)
+        puller.advance([req], waiting_reqs=[])
+        mgr.note_covered_prefix.assert_called_once_with(ROOM, 20)
+        mgr.resolve_prefix_pull.assert_called_once_with(ROOM)
+        mgr.ask_prefix_pull.assert_not_called()
+        self.assertNotIn(ROOM, puller._plans)
+        self.assertEqual(
+            (puller.stats["filtered_offers"], puller.stats["skipped_local_host"]),
+            (1, 0),
+        )
+
+    def test_offer_longer_than_the_local_prefix_is_still_pulled(self):
+        mgr, puller, req = self._holding(8)
+        puller.advance([req], waiting_reqs=[])
+        mgr.note_covered_prefix.assert_called_once_with(ROOM, 8)
+        mgr.ask_prefix_pull.assert_called_once_with(ROOM, 8, 8)
+        self.assertEqual(puller.stats["filtered_offers"], 0)
+
+    def test_offer_taken_after_the_agreement_is_dropped_before_the_vote(self):
+        """A rank that takes a covered offer once the coverage is agreed drops
+        it before the reduce, so it votes as a rank whose offer has not arrived
+        yet; that rank's listener drops the offer as it arrives."""
+        mgr = self._scripted()
+        _, _, puller = self._build(host_capacity=32, mgr=mgr)
+        req = self._req()
+        puller._covered_pages[ROOM] = 16
+        votes = []
+        with patch.object(
+            puller._lockstep,
+            "reduce",
+            side_effect=lambda rows, op: votes.append(rows) or rows,
+        ):
+            puller.advance([req], waiting_reqs=[])
+        self.assertEqual(votes[0], [[0, 0, 0, 0]])
+        mgr.resolve_prefix_pull.assert_called_once_with(ROOM)
+        mgr.ask_prefix_pull.assert_not_called()
+        self.assertEqual(puller.stats["filtered_offers"], 1)
+
+    def test_ranks_drop_an_offer_only_below_every_ranks_coverage(self):
+        """A rank holding more of the prompt than another keeps the offer the
+        other rank needs: the ranks agree on the smallest coverage."""
+        mgr, puller, req = self._holding(20)
+
+        def another_rank_holds_four_pages(rows, op):
+            # The room's first step: its flags, then this rank's coverage.
+            if len(rows) == 2 and rows[1] == [20, 0, 0, 0]:
+                return [rows[0], [4, 0, 0, 0]]
+            return rows
+
+        with patch.object(
+            puller._lockstep, "reduce", side_effect=another_rank_holds_four_pages
+        ):
+            puller.advance([req], waiting_reqs=[])
+        mgr.note_covered_prefix.assert_called_once_with(ROOM, 4)
+        self.assertEqual(puller.stats["filtered_offers"], 0)
+        # The offer went on to the range agreement, where this rank needs none.
+        self.assertEqual(puller.stats["skipped_local_host"], 1)
+
+    def test_departed_room_forgets_its_coverage(self):
+        mgr, puller, req = self._holding(20)
+        puller.advance([req], waiting_reqs=[])
+        puller.drop_departed([])
+        self.assertNotIn(ROOM, puller._covered_pages)
+        mgr.forget_covered_prefix.assert_called_once_with(ROOM)
 
 
 class TestDecodeQueueHooks(DecodeQueueHooksFixture, CustomTestCase):
@@ -589,8 +827,14 @@ class TestPushThenRecallBetweenTwoEngines(CustomTestCase):
     @staticmethod
     def _prefill_step(prefill, reqs):
         """What the bootstrap-queue hook runs before core's step."""
-        prefill.recall.advance(reqs, waiting_reqs=[])
-        prefill.push.advance(serving=True)
+        scheduler = SimpleNamespace(
+            tree_cache=None,
+            waiting_queue=[],
+            running_batch=SimpleNamespace(is_empty=lambda: False),
+        )
+        queue = SimpleNamespace(queue=reqs, scheduler=scheduler)
+        with patch.object(dram_offload_hooks, "_extension", return_value=prefill):
+            dram_offload_hooks._move_bootstrapped(lambda q, dst: [], queue, [])
 
     @staticmethod
     def _commit(prefill, req):
@@ -648,6 +892,50 @@ class TestPushThenRecallBetweenTwoEngines(CustomTestCase):
         self.assertEqual(
             d.mgr.dram_offload_channel.export_host_metadata(list(range(8))), []
         )
+
+    def test_shared_prefix_the_decode_holds_is_not_pushed_again(self):
+        """Two sessions share a prefix and their decode: once one is stored,
+        the other is pushed as a tail, and the decode splits the stored node
+        to land it on the shared prefix it holds."""
+        p, d = self._engine(prefill_manager()), self._engine(decode_manager())
+        prefill = PrefillDramOffloadExtension(
+            recall=PrefillDramPrefixPuller(p.ctx), push=PrefillDramVictimPusher(p.ctx)
+        )
+        queue = SimpleNamespace(queue=[], _deferred_releases=[])
+        decode = DecodeDramOffloadExtension(
+            landing=decode_dram_victim_receiver.DecodeDramVictimReceiver(d.ctx),
+            source=DecodeDramPrefixOfferer(d.ctx, queue),
+        )
+        shared = list(range(100, 108))
+        sessions = (shared + list(range(200, 208)), shared + list(range(300, 308)))
+        for room, session in enumerate(sessions, start=1):
+            insert_tokens(p.cache, p.allocator, session)
+            p.mgr._prefill.decode_addr[room] = ("10.0.0.2", 5555)
+            self._commit(prefill, pushed_req(room=room, tokens=session))
+        p.cache.evict(EvictParams(num_tokens=24))
+
+        def land_pushes():
+            self._deliver(p, d)
+            for _ in range(decode_dram_victim_receiver._CADENCE):
+                self._decode_step(decode)
+            d.host.transfer.complete("received")
+            p.host.transfer.complete("sent")
+            for _ in range(decode_dram_victim_receiver._CADENCE):
+                self._decode_step(decode)
+            self._deliver(d, p)
+            self._prefill_step(prefill, [])
+
+        # The first push is whole; its answer starts the second as a tail.
+        self._prefill_step(prefill, [])
+        land_pushes()
+        land_pushes()
+        self.assertEqual(prefill.push.stats["stored"], 2)
+        self.assertEqual(prefill.push.stats["tail_pushes"], 1)
+        self.assertEqual(prefill.push.stats["tail_pages_skipped"], 8)
+        for session in sessions:
+            self.assertEqual(host_hit(d.cache, session), 16)
+        self.assertEqual(decode.landing.stats["reused_tokens"], 8)
+        self.assertEqual(d.host.used, 24)
 
     def test_cold_branch_is_pushed_to_the_decode_and_recalled_when_it_returns(self):
         p, d = self._engine(prefill_manager()), self._engine(decode_manager())
