@@ -23,7 +23,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.test_utils import published_topology
 from sglang_tpu import pp_chunk_scheduler, pp_profile
 from sglang_tpu.envs import envs
@@ -466,27 +466,34 @@ def test_a_malformed_step_target_fails_startup(monkeypatch):
         assert pp_chunk_scheduler._agreed_target_ms(world_group=group) is None
 
 
-def test_devices_of_a_stage_fit_one_cost_model(monkeypatch, caplog):
-    """The devices of a multi-device stage must size chunks alike even when
-    they time the profile differently; diverging sizes deadlock the stage."""
+def _profile_ms(rank, tokens, prefix):
+    # Ranks 0, 1 form stage 0 and ranks 2, 3 stage 1; odd ranks time slower.
+    return (1 + rank % 2) * (tokens / 100 + tokens * prefix * 1e-6)
+
+
+def _install_profiled_models(monkeypatch, *, ms, target_views=None, profiles=True):
+    """Run profile_and_install_cost_model once per rank of a PP2 x TP2 world
+    whose gathers return every rank's precomputed report and step-target view;
+    with ``profiles=False`` any profiled forward fails the test."""
     points = [(2048, 0), (2048, 2048), (4096, 0), (4096, 4096)]
-
-    def ms(rank, tokens, prefix):
-        # Ranks 0, 1 form stage 0 and ranks 2, 3 stage 1; odd ranks time slower.
-        return (1 + rank % 2) * (tokens / 100 + tokens * prefix * 1e-6)
-
-    reports = {
-        rank: ([(t, p, ms(rank, t, p)) for t, p in points], None) for rank in range(4)
-    }
-    target_views = dict.fromkeys(range(4), (None, None))
+    reports = [
+        (rank // 2, [(t, p, ms(rank, t, p)) for t, p in points], None)
+        for rank in range(4)
+    ]
+    if target_views is None:
+        monkeypatch.delenv("SGLANG_TPU_PP_CHUNK_TARGET_MS", raising=False)
+        target_views = [(None, None)] * 4
+    current = {"rank": 0}
 
     def all_gather_object(out, obj, group):
-        if isinstance(obj[0], list):
-            out[:] = [reports[rank] for rank in group]
+        if len(obj) == 3:
+            # The rank reports its own stage and the times it measured.
+            assert obj == reports[current["rank"]]
+            out[:] = reports
         else:
-            out[:] = [target_views[rank] for rank in group]
-
-    monkeypatch.delenv("SGLANG_TPU_PP_CHUNK_TARGET_MS", raising=False)
+            # The rank's own view of the step target, then every rank's.
+            assert obj == target_views[current["rank"]]
+            out[:] = target_views
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
     monkeypatch.setattr(pp_chunk_scheduler, "uses_dynamic_chunks", lambda: True)
@@ -500,13 +507,17 @@ def test_devices_of_a_stage_fit_one_cost_model(monkeypatch, caplog):
     monkeypatch.setattr(
         pp_profile, "profile_cache", lambda policy, max_tokens: contextlib.nullcontext()
     )
+
+    def run_one(rank, num_tokens, profile_prefix, **kw):
+        assert profiles, "profiled before the step target was agreed"
+        return ms(rank, num_tokens, profile_prefix)
+
     models = []
     for rank in range(4):
+        current["rank"] = rank
         policy = NS(
             t_bucketer=NS(buckets=[2048, 4096]),
-            _run_one=lambda rank=rank, **kw: ms(
-                rank, kw["num_tokens"], kw["profile_prefix"]
-            ),
+            _run_one=lambda rank=rank, **kw: run_one(rank, **kw),
         )
         runner = NS(compile_policy=policy, model_config=NS(context_len=32768))
         scheduler = NS(
@@ -516,31 +527,85 @@ def test_devices_of_a_stage_fit_one_cost_model(monkeypatch, caplog):
             pp_group=NS(cpu_group=(rank % 2, rank % 2 + 2)),
             world_group=NS(world_size=4, cpu_group=(0, 1, 2, 3)),
         )
-        profile_and_install_cost_model(scheduler)
+        tp_rank = rank % 2
+        with get_parallel().override(
+            pp_size=2,
+            pp_rank=rank // 2,
+            tp_size=2,
+            tp_rank=tp_rank,
+            attn_tp_size=2,
+            attn_tp_rank=tp_rank,
+            moe_tp_size=2,
+            moe_tp_rank=tp_rank,
+        ):
+            profile_and_install_cost_model(scheduler)
         models.append(scheduler._tpu_pp_chunk_cost)
+    return models
+
+
+def test_devices_of_a_stage_fit_one_cost_model(monkeypatch):
+    """The devices of a multi-device stage must size chunks alike even when
+    they time the profile differently; diverging sizes deadlock the stage."""
+    models = _install_profiled_models(monkeypatch, ms=_profile_ms)
     assert all(model == models[0] for model in models)
-    # A step target set on every rank reaches the fit.
+
+
+def test_a_delayed_device_does_not_inflate_its_stage(monkeypatch):
+    """A device of a stage timed slow on the host must not set the stage's
+    cost: the devices of a stage run each step together."""
+
+    def even(rank, tokens, prefix):
+        return _profile_ms(rank - rank % 2, tokens, prefix)
+
+    models = _install_profiled_models(monkeypatch, ms=_profile_ms)
+    assert models[0] == _install_profiled_models(monkeypatch, ms=even)[0]
+
+
+def test_a_slow_stage_still_sets_the_cost(monkeypatch):
+    """Both devices of a slow stage time it slow, so that stage bounds the
+    shared cost curve."""
+
+    def slow_stage(rank, tokens, prefix):
+        return (2 if rank >= 2 else 1) * _profile_ms(0, tokens, prefix)
+
+    def stage_one(rank, tokens, prefix):
+        return 2 * _profile_ms(0, tokens, prefix)
+
+    models = _install_profiled_models(monkeypatch, ms=slow_stage)
+    assert models[0] == _install_profiled_models(monkeypatch, ms=stage_one)[0]
+
+
+def test_a_step_target_set_on_every_rank_reaches_the_fit(monkeypatch, caplog):
+    """The agreed step target reaches every rank's stage-min fit; one below the
+    modeled top-bucket step is raised to it with a warning, and a target that
+    the ranks disagree on fails before profiling."""
     monkeypatch.setenv("SGLANG_TPU_PP_CHUNK_TARGET_MS", "5000")
-    target_views.update(dict.fromkeys(range(4), (5000.0, None)))
-    profile_and_install_cost_model(scheduler)
-    assert scheduler._tpu_pp_chunk_cost.target_ms == 5000.0
-    # A step target below the modeled top-bucket step is raised to it, and said so.
+    models = _install_profiled_models(
+        monkeypatch, ms=_profile_ms, target_views=[(5000.0, None)] * 4
+    )
+    assert all(model.target_ms == 5000.0 for model in models)
     monkeypatch.setenv("SGLANG_TPU_PP_CHUNK_TARGET_MS", "1")
-    target_views.update(dict.fromkeys(range(4), (1.0, None)))
     with caplog.at_level(logging.WARNING, logger=pp_chunk_scheduler.logger.name):
-        profile_and_install_cost_model(scheduler)
-    assert scheduler._tpu_pp_chunk_cost.target_ms > 1.0
+        models = _install_profiled_models(
+            monkeypatch, ms=_profile_ms, target_views=[(1.0, None)] * 4
+        )
+    assert all(model == models[0] and model.target_ms > 1.0 for model in models)
     assert "TARGET_MS=1.0 is below the modeled" in caplog.text
-    # A step target set on one rank only would size that rank's chunks apart;
-    # every rank rejects it before profiling.
-    target_views[0] = (None, None)
-    policy.__dict__.pop("_run_one")
     with pytest.raises(ValueError, match="TARGET_MS differs"):
-        profile_and_install_cost_model(scheduler)
-    # So does a value that another rank could not use.
-    target_views[0] = (None, "not a positive number of ms")
+        _install_profiled_models(
+            monkeypatch,
+            ms=_profile_ms,
+            target_views=[(1.0, None), (None, None), (1.0, None), (1.0, None)],
+            profiles=False,
+        )
     with pytest.raises(ValueError, match="not a positive number of ms"):
-        profile_and_install_cost_model(scheduler)
+        _install_profiled_models(
+            monkeypatch,
+            ms=_profile_ms,
+            target_views=[(1.0, None), (None, "not a positive number of ms")]
+            + [(1.0, None)] * 2,
+            profiles=False,
+        )
 
 
 if __name__ == "__main__":
