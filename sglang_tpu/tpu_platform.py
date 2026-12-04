@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import os
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from typing import TYPE_CHECKING, Any, Optional, Type
+from typing import TYPE_CHECKING, Any, Callable, Optional, Type
 
 import torch
 
@@ -75,8 +75,35 @@ def _validate_startup_cleanup_control(server_args, previous):
 _DEFAULT_TPU_PREMAPPED_BUFFER_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 # Flush torch_tpu's lazy host->device weight-copy graph once this much work accumulates,
 # so it materializes in chunks rather than all at once, which may cause HBM OOMs.
-_LOAD_WEIGHT_SYNC_BYTES = 2 << 30  # 2 GiB
-_LOAD_WEIGHT_SYNC_TENSORS = 64
+LOAD_WEIGHT_SYNC_BYTES = 2 << 30  # 2 GiB
+LOAD_WEIGHT_SYNC_TENSORS = 64
+
+
+class WeightSyncBudget:
+    """Calls ``sync_func`` once ``max_bytes`` or ``max_tensors`` of copies
+    have been issued since the last call."""
+
+    def __init__(
+        self,
+        sync_func: Callable[[], None],
+        max_bytes: int = LOAD_WEIGHT_SYNC_BYTES,
+        max_tensors: int = LOAD_WEIGHT_SYNC_TENSORS,
+    ) -> None:
+        self.max_bytes = max_bytes
+        self.max_tensors = max_tensors
+        self.sync_func = sync_func
+        self._bytes = self._tensors = 0
+
+    def add(self, nbytes: int) -> None:
+        self._bytes += nbytes
+        self._tensors += 1
+        if self._bytes >= self.max_bytes or self._tensors >= self.max_tensors:
+            self.flush()
+
+    def flush(self) -> None:
+        if self._tensors:
+            self.sync_func()
+            self._bytes = self._tensors = 0
 
 
 def _sync_weight_stream(weights):
@@ -92,19 +119,10 @@ def _sync_weight_stream(weights):
     before any real parameter copy happens, so the periodic syncs cannot bound the
     HBM peak.
     """
-    pending_bytes = 0
-    pending_tensors = 0
+    budget = WeightSyncBudget(torch.accelerator.synchronize)
     for name, tensor in weights:
         yield name, tensor
-        pending_tensors += 1
-        pending_bytes += tensor.numel() * tensor.element_size()
-        if (
-            pending_bytes >= _LOAD_WEIGHT_SYNC_BYTES
-            or pending_tensors >= _LOAD_WEIGHT_SYNC_TENSORS
-        ):
-            torch.accelerator.synchronize()
-            pending_bytes = 0
-            pending_tensors = 0
+        budget.add(tensor.numel() * tensor.element_size())
 
 
 # Page size used when the user does not pick one and the attention backend has
@@ -125,6 +143,8 @@ def _rpa_kernel_spec(backend: str | None):
         from sglang_tpu.attention_pallas_rpa_batched import RPA_BATCHED_SPEC as spec
     elif backend == "pallas_tpu_rpa_v3":
         from sglang_tpu.attention_pallas_rpa_v3 import RPA_V3_SPEC as spec
+    elif backend == "flywheel":
+        from sglang_tpu.attention_flywheel import FLYWHEEL_SPEC as spec
     else:
         return None
     return spec
@@ -232,6 +252,11 @@ def _validate_prefill_context_parallel(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     attn_cp_size = cfg.attn_cp_size
     if attn_cp_size <= 1:
+        if TpuSRTPlatform.pcp_ring_enabled():
+            raise NotImplementedError(
+                "SGLANG_TPU_PCP_MODE=ring needs prefill context parallelism "
+                "(--attn-cp-size > 1 --enable-prefill-cp)."
+            )
         return
     feature = f"Prefill context parallelism on TPU (--attn-cp-size {attn_cp_size})"
     if not cfg.enable_prefill_cp:
@@ -286,11 +311,11 @@ def _validate_prefill_context_parallel(server_args: ServerArgs) -> None:
         raise NotImplementedError(f"{feature} does not support speculative decoding.")
     if cfg.attn_dp_size > 1:
         raise NotImplementedError(f"{feature} does not support DP attention.")
-    if cfg.moe_dp_size != attn_cp_size:
+    # MoE DP 1: experts sharded over all ranks, run on the CP group's gathered tokens.
+    if cfg.moe_dp_size not in (1, attn_cp_size):
         raise NotImplementedError(
-            f"{feature} requires --moe-dp-size {attn_cp_size} (replicated experts "
-            "on each rank's own tokens); expert-parallel MoE over the gathered "
-            f"tokens (--ep-size) is not supported, got {cfg.moe_dp_size}."
+            f"{feature} requires --moe-dp-size {attn_cp_size} or 1, got "
+            f"{cfg.moe_dp_size}."
         )
     if not cfg.enable_torch_compile:
         raise NotImplementedError(f"{feature} requires --enable-torch-compile.")
@@ -317,10 +342,77 @@ def _validate_prefill_context_parallel(server_args: ServerArgs) -> None:
         )
     # The layout and the KV slot table are built from the host req_to_token.
     _pin_req_to_token_on_host("prefill context parallelism")
-    # TODO(yinlin09): drop once libtpu is fixed. Next to the per-layer K/V
-    # all-gathers, the fused MoE's SparseCore gather gives wrong tokens (seen on
-    # libtpu 0.0.47; this forward's SparseCore regressions start with 0.0.46).
-    _pin_fused_moe_tensorcore_gather("prefill context parallelism")
+    if TpuSRTPlatform.pcp_ring_enabled():
+        _validate_prefill_context_parallel_ring(server_args, architectures)
+
+
+# The ring kernel has no attention sink and no sliding window, which gpt-oss
+# needs; Qwen3-MoE is the architecture it is validated for.
+_PREFILL_CP_RING_ARCHITECTURES = ("Qwen3MoeForCausalLM",)
+
+
+def _validate_prefill_context_parallel_ring(
+    server_args: ServerArgs, architectures: list[str]
+) -> None:
+    """Extra checks for ``SGLANG_TPU_PCP_MODE=ring`` on top of the prefill-CP
+    ones.
+
+    Ring mode stripes the KV cache across the CP ranks by page, like decode
+    context parallelism, so it sets ``--dcp-size`` to ``--attn-cp-size`` and
+    inherits the DCP checks (``_validate_decode_context_parallel``). Attention
+    TP may exceed 1. ``--dp-size`` replicas are already refused with any CP
+    by ``validate_dp_replicas``.
+    """
+    from sglang.srt.arg_groups.overrides import (
+        declare_resolution,
+        resolving_view,
+    )
+
+    cfg = resolving_view(server_args)
+    cp = cfg.attn_cp_size
+    feature = (
+        f"Ring-mode prefill context parallelism on TPU (SGLANG_TPU_PCP_MODE=ring, "
+        f"--attn-cp-size {cp})"
+    )
+    if not set(architectures) & set(_PREFILL_CP_RING_ARCHITECTURES):
+        raise NotImplementedError(
+            f"{feature} supports {' and '.join(_PREFILL_CP_RING_ARCHITECTURES)} "
+            f"models, got {architectures}: the ring kernel has no attention sink "
+            "and no sliding window (gpt-oss); use SGLANG_TPU_PCP_MODE=gather."
+        )
+    if cp & (cp - 1):
+        raise NotImplementedError(
+            f"{feature} requires a power-of-two --attn-cp-size (2, 4 or 8): the "
+            "ring's schedule ends on a rotation boundary only then."
+        )
+    if cfg.nnodes > 1:
+        raise NotImplementedError(
+            f"{feature} runs on one host (got --nnodes {cfg.nnodes})."
+        )
+    if cfg.enable_mixed_chunk:
+        raise NotImplementedError(
+            f"{feature} does not support --enable-mixed-chunk: a mixed batch "
+            "runs neither the zigzag ring program nor a warmed striped one."
+        )
+    if cfg.dcp_replicate_q_proj:
+        raise NotImplementedError(
+            f"{feature} does not take --dcp-replicate-q-proj: every rank of an "
+            "attention-CP group already projects the same query heads."
+        )
+    if cfg.dcp_size == 1:
+        logger.info(
+            "%s stripes the KV cache like decode context parallelism; setting "
+            "--dcp-size %d.",
+            feature,
+            cp,
+        )
+        declare_resolution(server_args, "tpu.apply_server_args_defaults", dcp_size=cp)
+    elif cfg.dcp_size != cp:
+        raise NotImplementedError(
+            f"{feature} requires --dcp-size {cp} (or unset): decode runs the "
+            "decode-context-parallel path over the same page stripes, got "
+            f"--dcp-size {cfg.dcp_size}."
+        )
 
 
 def _pin_req_to_token_on_host(reason: str) -> None:
@@ -331,21 +423,6 @@ def _pin_req_to_token_on_host(reason: str) -> None:
             f"{reason} requires host-resident req_to_token."
         )
     envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.set(True)
-
-
-def _pin_fused_moe_tensorcore_gather(reason: str) -> None:
-    """Force SGLANG_TPU_FUSED_MOE_SC_GATHER off, warning if it was turned on."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    if (
-        tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.is_set()
-        and tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.get()
-    ):
-        logger.warning(
-            "Overriding SGLANG_TPU_FUSED_MOE_SC_GATHER=1 -> 0: "
-            f"{reason} gathers the fused-MoE rows on the TensorCore."
-        )
-    tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.set(False)
 
 
 def _pin_moe_gather_permute_for_static_fp8(parts: frozenset[str]) -> None:
@@ -379,12 +456,14 @@ def _mha_kv_pool_cls(backend: str | None) -> type:
 
         return TpuSeqAlongLaneKVPool
 
+    if backend == "flywheel":
+        from sglang_tpu.kv_pool import TpuFlywheelKVPool
+
+        return TpuFlywheelKVPool
+
     # RPA v3 and batched use the fused 5D KV layout; pallas_tpu_flash and
     # torch_native read the generic MHA pool.
-    if backend in (
-        "pallas_tpu_rpa_v3",
-        "pallas_tpu_rpa_batched",
-    ):
+    if backend in ("pallas_tpu_rpa_v3", "pallas_tpu_rpa_batched"):
         from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
 
         return TpuFusedMHATokenToKVPool
@@ -860,6 +939,12 @@ def _register_attention_backends() -> None:
 
         return DSV4TPUAttnBackend(runner)
 
+    @register_attention_backend("flywheel")
+    def create_flywheel_backend(runner):
+        from sglang_tpu.attention_flywheel import TpuFlywheelAttnBackend
+
+        return TpuFlywheelAttnBackend(runner)
+
     # Vision: opt in to block-skipping splash for the "tpu" backend.
     from sglang_tpu.envs import envs as tpu_envs
 
@@ -895,8 +980,11 @@ def _resolve_num_hidden_layers(server_args) -> int:
         return 0
 
 
-# The attention backend TPU decode context parallelism runs on.
+# The attention backend TPU decode context parallelism defaults to, and the
+# backends that implement it (the sparse MLA one for DSA models).
 _DCP_ATTENTION_BACKEND = "pallas_tpu_rpa_batched"
+_DCP_SPARSE_MLA_BACKEND = "pallas_tpu_mla_sparse"
+_DCP_ATTENTION_BACKENDS = (_DCP_ATTENTION_BACKEND, _DCP_SPARSE_MLA_BACKEND)
 
 # The chunk handle_gpu_memory_settings declares later for an unset
 # --chunked-prefill-size on TPU, whose device memory capacity it does not know.
@@ -921,12 +1009,14 @@ def _validate_decode_context_parallel(server_args) -> None:
     if dcp_size <= 1:
         return
 
-    if cfg.attention_backend != _DCP_ATTENTION_BACKEND:
+    if cfg.attention_backend not in _DCP_ATTENTION_BACKENDS:
         raise ValueError(
             "--decode-context-parallel-size > 1 on TPU requires "
-            f"--attention-backend {_DCP_ATTENTION_BACKEND}, got "
+            f"--attention-backend {' or '.join(_DCP_ATTENTION_BACKENDS)}, got "
             f"{cfg.attention_backend!r}."
         )
+    if cfg.attention_backend == _DCP_SPARSE_MLA_BACKEND:
+        _validate_sparse_mla_decode_context_parallel(cfg)
     if cfg.tp_size % dcp_size != 0:
         raise ValueError(
             f"--tensor-parallel-size ({cfg.tp_size}) must be divisible by "
@@ -948,16 +1038,26 @@ def _validate_decode_context_parallel(server_args) -> None:
             "DP attention (--attn-dp-size > 1) is not supported with "
             "--decode-context-parallel-size > 1 on TPU."
         )
-    if cfg.attn_cp_size > 1:
+    # Ring-mode prefill context parallelism is the one prefill-CP configuration
+    # that runs with DCP: it stripes the KV cache the same way and decodes on
+    # this path (see _validate_prefill_context_parallel_ring).
+    # _validate_prefill_context_parallel ran first: in ring mode prefill CP is
+    # on and --dcp-size == --attn-cp-size.
+    pcp_ring = TpuSRTPlatform.pcp_ring_enabled()
+    if cfg.attn_cp_size > 1 and not pcp_ring:
         raise ValueError(
             "--attention-context-parallel-size > 1 is not supported with "
             "--decode-context-parallel-size > 1 on TPU (got "
-            f"attn_cp_size={cfg.attn_cp_size})."
+            f"attn_cp_size={cfg.attn_cp_size}), except as ring-mode prefill "
+            "context parallelism (SGLANG_TPU_PCP_MODE=ring with --dcp-size == "
+            "--attn-cp-size)."
         )
-    if cfg.enable_prefill_cp:
+    if cfg.enable_prefill_cp and not pcp_ring:
         raise ValueError(
             "--enable-prefill-cp is not supported with "
-            "--decode-context-parallel-size > 1 on TPU."
+            "--decode-context-parallel-size > 1 on TPU, except as ring-mode "
+            "prefill context parallelism (SGLANG_TPU_PCP_MODE=ring with "
+            "--dcp-size == --attn-cp-size)."
         )
     if cfg.disaggregation_mode != "null":
         raise ValueError(
@@ -982,11 +1082,17 @@ def _validate_decode_context_parallel(server_args) -> None:
             "--enable-torch-compile is required with "
             "--decode-context-parallel-size > 1 on TPU."
         )
-    if cfg.tpu_compile_tracer != "dynamo":
+    allowed_tracers = (
+        ("dynamo", "direct")
+        if cfg.attention_backend == _DCP_SPARSE_MLA_BACKEND
+        else ("dynamo",)
+    )
+    if cfg.tpu_compile_tracer not in allowed_tracers:
         raise ValueError(
-            "--tpu-compile-tracer must be 'dynamo' with "
-            "--decode-context-parallel-size > 1 on TPU (got "
-            f"{cfg.tpu_compile_tracer!r})."
+            "--tpu-compile-tracer must be "
+            f"{' or '.join(repr(t) for t in allowed_tracers)} with "
+            "--decode-context-parallel-size > 1 on TPU "
+            f"(backend={cfg.attention_backend!r}, got {cfg.tpu_compile_tracer!r})."
         )
     if not envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.get():
         raise ValueError(
@@ -1025,6 +1131,41 @@ def _validate_decode_context_parallel(server_args) -> None:
             f"{dcp_size}: with more ranks the forward stalls in warmup with the "
             "SparseCore gather offloads off and returns wrong first tokens with "
             "them on."
+        )
+
+
+def _validate_sparse_mla_decode_context_parallel(cfg) -> None:
+    """The sparse MLA backend's DCP path (attention_pallas_mla_sparse_dcp)
+    stripes the latent cache by page and keeps the indexer replicated; refuse
+    what it does not implement on top of the checks shared with batched RPA."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_GLM_FLASH_MEGAKERNEL.get():
+        raise ValueError(
+            "SGLANG_TPU_GLM_FLASH_MEGAKERNEL is not supported with "
+            "--decode-context-parallel-size > 1: the decode megakernel reads an "
+            "unsharded latent cache."
+        )
+    if tpu_envs.SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT.get():
+        raise ValueError(
+            "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT is not supported with "
+            "--decode-context-parallel-size > 1: each rank holds a different "
+            "stripe of the latent cache."
+        )
+    if cfg.enable_mixed_chunk:
+        raise ValueError(
+            "--enable-mixed-chunk is not supported with "
+            "--decode-context-parallel-size > 1 and pallas_tpu_mla_sparse."
+        )
+    if cfg.dcp_replicate_q_proj:
+        raise ValueError(
+            "--dcp-replicate-q-proj is not supported with pallas_tpu_mla_sparse: "
+            "the backend gathers the DCP group's query heads itself."
+        )
+    if cfg.kv_cache_dtype not in ("fp8", "fp8_e4m3"):
+        raise ValueError(
+            "pallas_tpu_mla_sparse needs --kv-cache-dtype fp8_e4m3 with "
+            f"--decode-context-parallel-size > 1, got {cfg.kv_cache_dtype!r}."
         )
 
 
@@ -1079,6 +1220,7 @@ class TpuSRTPlatform(SRTPlatform):
         )
         from sglang_tpu.hooks.dsv4 import register_tpu_dsv4_resolution_hooks
         from sglang_tpu.kimi_k3 import static_fp8_parts
+        from sglang_tpu.moe.fused_ep import check_fused_ep_env
         from sglang_tpu.patches import _prepare_tpu_env
 
         register_tpu_dsv4_resolution_hooks()
@@ -1086,6 +1228,7 @@ class TpuSRTPlatform(SRTPlatform):
         # Fail on a mistyped SGLANG_TPU_K3_STATIC_FP8 now, not after the
         # weights have loaded (its binder runs post-load).
         _pin_moe_gather_permute_for_static_fp8(static_fp8_parts())
+        check_fused_ep_env()
         cfg = resolving_view(server_args)
         if cfg.enable_page_major_kv_layout:
             raise ValueError(
@@ -1158,7 +1301,13 @@ class TpuSRTPlatform(SRTPlatform):
             )
         # Decode context parallelism supports only a bf16 KV cache, so an unset
         # KV dtype resolves to it instead of the RPA backends' fp8 default.
-        if cfg.dcp_size > 1 and cfg.kv_cache_dtype == "auto":
+        # Ring-mode prefill CP keeps the RPA backends' fp8 default: its chunk
+        # K/V are gathered in bf16 and quantized afterwards, as in gather mode.
+        if (
+            cfg.dcp_size > 1
+            and cfg.kv_cache_dtype == "auto"
+            and not TpuSRTPlatform.pcp_ring_enabled()
+        ):
             declare_resolution(
                 server_args,
                 "tpu.apply_server_args_defaults",
@@ -1282,6 +1431,12 @@ class TpuSRTPlatform(SRTPlatform):
         # After the page-size default: the DCP chunk check reads the page size.
         _validate_decode_context_parallel(server_args)
         _apply_kv_cache_dtype_default(server_args)
+        if cfg.attention_backend == "flywheel":
+            from sglang_tpu.attention_flywheel import validate_flywheel_server_args
+
+            validate_flywheel_server_args(cfg)
+            # The host plans each step's KV writes from the page table.
+            _pin_req_to_token_on_host("--attention-backend flywheel")
         if _uses_block_major_kv():
             _check_block_major_supported(server_args)
         _resolve_unified_kv_pool(server_args)
@@ -1518,8 +1673,14 @@ class TpuSRTPlatform(SRTPlatform):
             from sglang_tpu.k3_programs.sglang_pools import K3UnifiedKVPool
 
             return K3UnifiedKVPool
-        from sglang_tpu.kv_pool import TpuSplitMLATokenToKVPool
+        from sglang.srt.runtime_context import get_parallel
+        from sglang_tpu.kv_pool import (
+            TpuDcpSplitMLATokenToKVPool,
+            TpuSplitMLATokenToKVPool,
+        )
 
+        if get_parallel().attn_dcp_size > 1:
+            return TpuDcpSplitMLATokenToKVPool
         return TpuSplitMLATokenToKVPool
 
     def get_kv_pool_cls(self, *, kind):
@@ -1670,6 +1831,19 @@ class TpuSRTPlatform(SRTPlatform):
 
     def dcp_replicates_q_heads(self) -> bool:
         return True
+
+    @staticmethod
+    def pcp_ring_enabled() -> bool:
+        # Validation refuses ring mode without prefill context parallelism.
+        from sglang_tpu.envs import envs as tpu_envs
+
+        return tpu_envs.SGLANG_TPU_PCP_MODE.get().lower() == "ring"
+
+    def runs_mla_dcp_in_model(self) -> bool:
+        # The sparse MLA backend gathers the group's query heads, attends its
+        # own KV shard and merges by LSE itself; the core path's Triton merge
+        # and compiled cross-chip all_gather do not run on TPU.
+        return False
 
     def supports_moe_dp_pipeline_stages(self) -> bool:
         return True

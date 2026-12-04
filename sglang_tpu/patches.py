@@ -32,7 +32,19 @@ _DYNAMIC_COMPILE_TARGETS: list[tuple[str, str]] = [
     ),
 ]
 
+_XGRAMMAR_DYNAMIC_COMPILE_TARGETS: list[tuple[str, str]] = [
+    (
+        "xgrammar.kernels.apply_token_bitmask_inplace_torch_compile",
+        "apply_token_bitmask_inplace_kernel_no_indices_torch_compile",
+    ),
+    (
+        "xgrammar.kernels.apply_token_bitmask_inplace_torch_compile",
+        "apply_token_bitmask_inplace_kernel_indices_torch_compile",
+    ),
+]
+
 _dynamic_compile_unwrapped = False
+_xgrammar_compile_unwrapped = False
 
 # Important TPU env vars logged at the end of ``_prepare_tpu_env`` so
 # multi-process / multi-host init issues are diagnosable from a single line.
@@ -103,7 +115,26 @@ def _unwrap_dynamic_compile_fns() -> None:
         return
     _dynamic_compile_unwrapped = True
 
-    for module_path, fn_name in _DYNAMIC_COMPILE_TARGETS:
+    _unwrap_compile_targets(_DYNAMIC_COMPILE_TARGETS)
+
+
+def _unwrap_xgrammar_compile_fns() -> None:
+    """Why: XGrammar's dynamic=True mask kernels are rejected by TorchTPU.
+
+    How: unwrap their pure Torch bodies once, from apply_tpu_patches, whichever
+         sampler backend the server builds.
+    Upstream PR or issue: not filed yet (XGrammar TorchTPU mask compatibility).
+    Remove when: XGrammar provides a masking backend compatible with TorchTPU.
+    """
+    global _xgrammar_compile_unwrapped
+    if _xgrammar_compile_unwrapped:
+        return
+    _unwrap_compile_targets(_XGRAMMAR_DYNAMIC_COMPILE_TARGETS)
+    _xgrammar_compile_unwrapped = True
+
+
+def _unwrap_compile_targets(targets: Sequence[tuple[str, str]]) -> None:
+    for module_path, fn_name in targets:
         try:
             mod = importlib.import_module(module_path)
         except (ImportError, ModuleNotFoundError):
@@ -663,6 +694,7 @@ _PALLAS_TPU_BACKENDS = (
     "pallas_tpu_rpa_batched",
     "pallas_tpu_mla",
     "pallas_tpu_mla_sparse",
+    "flywheel",
 )
 
 
@@ -1060,6 +1092,8 @@ def apply_tpu_patches() -> None:
     _register_tpu_compile_backend()
     _register_tpu_sampler_backend()
     _unwrap_dynamic_compile_fns()
+    # Every sampling backend (tpu and pytorch) applies XGrammar's masks.
+    _unwrap_xgrammar_compile_fns()
     _patch_set_device_tolerate_mismatch()
     _patch_compute_position_torch()
     _patch_torch_native_attn_backend()
