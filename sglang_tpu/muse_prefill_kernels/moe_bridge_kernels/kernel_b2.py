@@ -1748,6 +1748,7 @@ def pallas_fused_b1_b2_wpool_quant(
     static_fp8_scale: float | None = None,
     ag_axis_name: str | None = None,
     ag_collective_id: int = 14,
+    b2_vecs_prescaled: bool = False,
 ) -> tuple[jax.Array, ...]:
     """Single-launch fused Kernel B1 + VMEM-cached 32 MiB wpool_fp8 B2 + packed-bf16-scale quant.
 
@@ -1856,7 +1857,7 @@ def pallas_fused_b1_b2_wpool_quant(
         if wpool_scale.ndim == 3
         else prepare_b2_static_inputs(wpool_scale, pre_expert_norm_w)
     )
-    if use_static_fp8:
+    if use_static_fp8 and not b2_vecs_prescaled:
         b2_vecs = b2_vecs.at[1].set(
             (b2_vecs[1].astype(jnp.float32) * jnp.float32(static_fp8_val)).astype(
                 b2_vecs.dtype

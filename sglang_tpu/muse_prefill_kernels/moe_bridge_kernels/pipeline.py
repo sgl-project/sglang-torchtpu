@@ -39,6 +39,8 @@ from .kernel_b2 import (
     dequant_into_half_packed_1way,
     dequant_single_gmm_layout,
     pallas_fused_b1_b2_wpool_quant,
+    prepare_b1_static_inputs,
+    prepare_b2_static_inputs,
     pallas_wpool_prenorm_int8_quant_fp8_nstream,
     pallas_wpool_prenorm_int8_quant_fp8_rowtile,
     pallas_wpool_prenorm_int8_quant_nstream,
@@ -453,6 +455,7 @@ def _sort_local_packed_lhs_indices(
     topk: int,
     rotate_rs: bool,
     compact_mode: int,
+    precomputed_compact_keys: tuple[jax.Array, jax.Array, jax.Array] | None = None,
 ) -> jax.Array:
     """Sort local-expert `(bucket, token)` keys with optional VMEM/chunked compaction."""
     n_flat = topk_indices_flat.shape[0]
@@ -499,14 +502,17 @@ def _sort_local_packed_lhs_indices(
         and n_flat % (128 * 128) == 0
         and 0 < num_local_experts <= 120
     ):
-        o32, o_mid, tier = pallas_compact_local_packed_keys(
-            global_topk_ids,
-            go_val,
-            my_id,
-            num_local_experts=num_local_experts,
-            ep_size=ep_size,
-            rotate_rs=rotate_rs,
-        )
+        if precomputed_compact_keys is not None:
+            o32, o_mid, tier = precomputed_compact_keys
+        else:
+            o32, o_mid, tier = pallas_compact_local_packed_keys(
+                global_topk_ids,
+                go_val,
+                my_id,
+                num_local_experts=num_local_experts,
+                ep_size=ep_size,
+                rotate_rs=rotate_rs,
+            )
 
         def _sort_o32(_):
             if int(o32.shape[0]) not in (16384, 32768):
@@ -598,7 +604,7 @@ def compute_block_scatter_routing(
     topk: int = 8,
     stable_sort: bool = False,
     has_pad_sentinel: bool = False,
-    precomputed_counts: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+    precomputed_counts: tuple | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Compute block-scatter routing metadata (lhs_indices, group_sizes, group_start_arg, local_t_recv)."""
     num_experts = ep_size * num_local_experts
@@ -687,8 +693,11 @@ def compute_block_scatter_routing(
                 topk=topk,
                 rotate_rs=rotate_rs,
                 compact_mode=compact_mode,
+                precomputed_compact_keys=(
+                    precomputed_counts[3] if len(precomputed_counts) >= 4 else None
+                ),
             )
-        return (lhs_indices, *precomputed_counts)
+        return (lhs_indices, *precomputed_counts[:3])
     if (
         (envs.SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL.get() or use_zero_sort_rt)
         and (topk & (topk - 1)) == 0
@@ -2266,9 +2275,7 @@ def fused_moe_full_bridge_and_ffn(
         pallas_sf_rt = int(
             envs.SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING.get() or 0
         )
-        _pallas_counts_slot: list[tuple[jax.Array, jax.Array, jax.Array] | None] = [
-            None
-        ]
+        _pallas_counts_slot: list[tuple | None] = [None]
 
         def _can_use_pallas_sf(n_loc_eff: int) -> bool:
             return _allow_pallas_sortfree_routing(
@@ -2282,6 +2289,53 @@ def fused_moe_full_bridge_and_ffn(
                 eff_hoist_routing=eff_hoist_routing,
                 eff_cm_pipe=eff_cm_pipe,
             )
+
+        def _run_pallas_local_inv_perm(
+            l_ids: jax.Array,
+            g_ids: jax.Array,
+            eff_go_here: jax.Array,
+            eff_n_loc: int,
+            *,
+            total_id_buckets: int,
+            has_pad_sentinel_in: bool,
+        ) -> jax.Array:
+            _rot_ck = bool(
+                int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS.get() or 0) >= 2
+                and (ep_size * t_local) > (4096 // max(1, topk))
+            )
+            _sf_scat = envs.SGLANG_TPU_MUSE_KERNEL_SORTFREE_SCATTER.get()
+            _emit_ck = bool(
+                pallas_sf_rt == 1
+                and int(envs.SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT.get() or 0) == 1
+                and topk == 8
+                and (ep_size * t_local * topk) >= 65536
+                and (ep_size * t_local * topk) % (128 * 128) == 0
+                and not (
+                    _sf_scat == 2
+                    and (ep_size * t_local) % 256 == 0
+                    and not _rot_ck
+                )
+            )
+            _rt_out = pallas_local_inv_perm_and_counts(
+                l_ids,
+                g_ids,
+                eff_go_here,
+                my_id,
+                ep_size=ep_size,
+                num_local_experts=eff_n_loc,
+                total_id_buckets=total_id_buckets,
+                has_pad_sentinel=has_pad_sentinel_in,
+                zero_local_start=True,
+                emit_compact_keys=_emit_ck,
+                compact_rotate_rs=_rot_ck,
+            )
+            if _emit_ck:
+                inv_p_out, _gs_p, _gstart_p, _trecv_p, _ck_t = _rt_out
+                _pallas_counts_slot[0] = (_gs_p, _gstart_p, _trecv_p, _ck_t)
+            else:
+                inv_p_out, _gs_p, _gstart_p, _trecv_p = _rt_out
+                _pallas_counts_slot[0] = (_gs_p, _gstart_p, _trecv_p)
+            return inv_p_out
 
         def _route_ids(u8_local, u8_global, tw_local):
             cm_plan_local = None
@@ -2334,18 +2388,14 @@ def fused_moe_full_bridge_and_ffn(
                         g_ids, my_id * t_local, t_local, axis=0
                     )
                 if _can_use_pallas_sf(eff_n_loc):
-                    inv_p, _gs_p, _gstart_p, _trecv_p = pallas_local_inv_perm_and_counts(
+                    inv_p = _run_pallas_local_inv_perm(
                         l_ids,
                         g_ids,
                         eff_go_here,
-                        my_id,
-                        ep_size=ep_size,
-                        num_local_experts=eff_n_loc,
+                        eff_n_loc,
                         total_id_buckets=ep_size * eff_n_loc,
-                        has_pad_sentinel=False,
-                        zero_local_start=True,
+                        has_pad_sentinel_in=False,
                     )
-                    _pallas_counts_slot[0] = (_gs_p, _gstart_p, _trecv_p)
                 else:
                     inv_p = _compute_local_inv_perm(l_ids, ep_size * eff_n_loc)
                 return raw_local, l_ids, g_ids, inv_p, tw_local, None, cm_plan_local
@@ -2461,18 +2511,14 @@ def fused_moe_full_bridge_and_ffn(
                     g_ids, my_id * t_local, t_local, axis=0
                 )
             if _can_use_pallas_sf(eff_n_loc):
-                inv_p, _gs_p, _gstart_p, _trecv_p = pallas_local_inv_perm_and_counts(
+                inv_p = _run_pallas_local_inv_perm(
                     l_ids,
                     g_ids,
                     eff_go_here,
-                    my_id,
-                    ep_size=ep_size,
-                    num_local_experts=eff_n_loc,
+                    eff_n_loc,
                     total_id_buckets=ep_size * eff_n_loc + 1,
-                    has_pad_sentinel=True,
-                    zero_local_start=True,
+                    has_pad_sentinel_in=True,
                 )
-                _pallas_counts_slot[0] = (_gs_p, _gstart_p, _trecv_p)
             else:
                 inv_p = _compute_local_inv_perm(l_ids, ep_size * eff_n_loc + 1)
             safe_rows = min(1024, t_local * topk)
@@ -2775,6 +2821,28 @@ def fused_moe_full_bridge_and_ffn(
                     local_topk_ids_u8_b, global_topk_u8_b, local_topk_weights, None
                 )
             elif _pipe_chunks is not None:
+                _prep_rm = (
+                    "bf16_hilo_pre"
+                    if router_mode == "bf16_hilo_pre"
+                    else router_mode
+                )
+                _b1_vecs_p, _bias_p, _w_hi_p, _ = prepare_b1_static_inputs(
+                    a_attn, b_attn, pffn_w, bias, w_r, router_mode=_prep_rm
+                )
+                _b2_vecs_p = (
+                    wp_sc.swapaxes(0, 1).reshape(8, he_dim)
+                    if wp_sc.ndim == 3
+                    else prepare_b2_static_inputs(wp_sc, pe_w)
+                )
+                _b2_prescaled_p = False
+                if _static_fp8_lhs_scale > 0.0:
+                    _b2_vecs_p = _b2_vecs_p.at[1].set(
+                        (
+                            _b2_vecs_p[1].astype(jnp.float32)
+                            * jnp.float32(_static_fp8_lhs_scale)
+                        ).astype(_b2_vecs_p.dtype)
+                    )
+                    _b2_prescaled_p = True
                 k_grp = he_dim // 128
                 fp8_wp = fused_b1_b2_mode == 4
                 ag_chunks = []
@@ -2795,13 +2863,13 @@ def fused_moe_full_bridge_and_ffn(
                         pallas_fused_b1_b2_wpool_quant(
                             att_in,
                             st_in,
-                            a_attn,
+                            _b1_vecs_p,
                             b_attn,
                             pffn_w,
-                            w_r,
-                            bias,
+                            _w_hi_p,
+                            _bias_p,
                             wp_fp8,
-                            wp_sc,
+                            _b2_vecs_p,
                             pe_w,
                             router_mode=router_mode,
                             fp8_wpool=fp8_wp,
@@ -2811,6 +2879,7 @@ def fused_moe_full_bridge_and_ffn(
                             stream_mid_prev=smid,
                             topk=topk,
                             emit_fp8_gmm=True,
+                            b2_vecs_prescaled=_b2_prescaled_p,
                         )
                     )
                     smid = smid_out

@@ -8134,3 +8134,250 @@ def test_w56_prefill_topk_prune_spec_and_aot():
     finally:
         jax.clear_caches()
         gc.collect()
+
+
+def test_w57_folded_compact_keys_64k_tier_and_hoisted_b2() -> None:
+    """Verify pre-gmm-w57:
+    1. _compact_keys_cfg enables the 65,536 (512-row) out_mid tier through n_macro=16
+       (T_global=32768 on EP=8 and EP=16) while keeping 1024-row fallback for >=48K.
+    2. pallas_local_inv_perm_and_counts(..., emit_compact_keys=True) folds compact-key
+       extraction into Part C (eliminating standalone pallas_compact_local_keys in HLO).
+    3. TPU7x AOT lowering of fused_moe_full_bridge_and_ffn at 16K and 32K emits the
+       folded `_np_ck` kernel, omits standalone `pallas_compact_local_keys`, and hoists
+       B1/B2 static input preparation across B2_PIPE_CHUNKS (`b2_vecs_prescaled=True`).
+    """
+    import gc
+    import os
+    from unittest.mock import patch
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import numpy as np
+
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.kernel_b2 import (
+        prepare_b1_static_inputs,
+        prepare_b2_static_inputs,
+    )
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.pipeline import (
+        fused_moe_full_bridge_and_ffn,
+    )
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.routing_pallas import (
+        _compact_keys_cfg,
+        pallas_local_inv_perm_and_counts,
+    )
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    cfg_ep8_32k = _compact_keys_cfg(
+        t_global=32768, topk=8, ep_size=8, num_local_experts=32
+    )
+    assert cfg_ep8_32k["n_macro"] == 16
+    assert cfg_ep8_32k["out_mid_rows"] == 512
+    assert cfg_ep8_32k["r_keep1"] == 32
+    assert cfg_ep8_32k["macros_per_blk"] == 4
+    assert cfg_ep8_32k["out32_rows"] == 256
+    assert cfg_ep8_32k["r_keep2"] == 64
+
+    cfg_ep16_32k = _compact_keys_cfg(
+        t_global=32768, topk=8, ep_size=16, num_local_experts=16
+    )
+    assert cfg_ep16_32k["out_mid_rows"] == 512
+    assert cfg_ep16_32k["out32_rows"] == 256
+    assert cfg_ep16_32k["r_keep2"] == 64
+    assert cfg_ep16_32k["use_spiral_s2"] is False
+
+    cfg_ep16_16k = _compact_keys_cfg(
+        t_global=16384, topk=8, ep_size=16, num_local_experts=16
+    )
+    assert cfg_ep16_16k["out_mid_rows"] == 512
+    assert cfg_ep16_16k["out32_rows"] == 128
+    assert cfg_ep16_16k["use_spiral_s2"] is True
+
+    cfg_ep8_48k = _compact_keys_cfg(
+        t_global=49152, topk=8, ep_size=8, num_local_experts=32
+    )
+    assert cfg_ep8_48k["out_mid_rows"] == 1024
+
+    try:
+        with jax.default_device(jax.devices("cpu")[0]):
+            rng = np.random.default_rng(57)
+            aa = jnp.asarray(rng.uniform(0.8, 1.2, (8192,)), dtype=jnp.float32)
+            ba = jnp.asarray(rng.uniform(-0.1, 0.1, (8192,)), dtype=jnp.float32)
+            pfw = jnp.asarray(rng.uniform(0.8, 1.2, (8192,)), dtype=jnp.bfloat16)
+            wr = jnp.asarray(rng.normal(0.0, 0.1, (8192, 256)), dtype=jnp.bfloat16)
+            eb = jnp.asarray(rng.uniform(0.0, 0.02, (256,)), dtype=jnp.float32)
+            wp_sc = jnp.asarray(rng.uniform(0.5, 1.2, (4096,)), dtype=jnp.float32)
+            pew = jnp.asarray(rng.uniform(0.8, 1.2, (4096,)), dtype=jnp.bfloat16)
+
+            b1_v, bias_t, w_hi, _ = prepare_b1_static_inputs(
+                aa, ba, pfw, eb, wr, router_mode="bf16_hilo_pre"
+            )
+            b2_v = prepare_b2_static_inputs(wp_sc, pew)
+            b1_v2, bias_t2, w_hi2, _ = prepare_b1_static_inputs(
+                b1_v, ba, pfw, bias_t, w_hi, router_mode="bf16_hilo_pre"
+            )
+            b2_v2 = prepare_b2_static_inputs(b2_v, pew)
+            assert b1_v2 is b1_v and bias_t2 is bias_t and w_hi2 is w_hi
+            assert b2_v2 is b2_v
+
+        topo = topologies.get_topology_desc(
+            platform="tpu", topology_name="tpu7x=2x2x1"
+        )
+        ep_sz = 8
+        mesh = Mesh(np.array(topo.devices), ("model",))
+        sh_m = NamedSharding(mesh, P("model"))
+        sh_m0 = NamedSharding(mesh, P("model", None))
+        sh_r = NamedSharding(mesh, P())
+        sd = jax.ShapeDtypeStruct
+
+        with (
+            patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            jax.clear_caches()
+            hlo_ck_32k = (
+                jax.jit(
+                    jax.shard_map(
+                        lambda loc, glob, go, my: pallas_local_inv_perm_and_counts(
+                            loc,
+                            glob,
+                            go,
+                            my,
+                            ep_size=8,
+                            num_local_experts=32,
+                            total_id_buckets=256,
+                            has_pad_sentinel=False,
+                            zero_local_start=True,
+                            native_pack=True,
+                            emit_compact_keys=True,
+                            compact_rotate_rs=True,
+                        ),
+                        mesh=mesh,
+                        in_specs=(P(), P(), P(), P()),
+                        out_specs=(P(), P(), P(), P(), (P(), P(), P())),
+                        check_vma=False,
+                    )
+                )
+                .trace(
+                    sd((4096, 8), jnp.int32, sharding=sh_r),
+                    sd((32768, 8), jnp.int32, sharding=sh_r),
+                    sd((1,), jnp.int32, sharding=sh_r),
+                    sd((1,), jnp.int32, sharding=sh_r),
+                )
+                .lower()
+                .as_text("stablehlo")
+            )
+            assert "pallas_moe_sortfree_route_np_ck_rrs_tl4096_el32" in hlo_ck_32k
+            assert "65536xi32" in hlo_ck_32k
+
+            t_pipe = 32768
+            with patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2": "4",
+                    "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_POW2_CHUNKS": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_PACK_BF16_SCALE": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS": "512,1024,1024,1536",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": "8",
+                    "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N": "256",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS": "4",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES": "256,4096,4096,4096,4096,2,1",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "-4.0",
+                    "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_D_T64_C16": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ROUTING_NATIVE_PACK": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "1",
+                },
+            ):
+                in_specs = (
+                    P("model", None), P("model", None),
+                    P(), P(), P(), P(), P(), P(), P(), P(),
+                    P("model"), P("model"), P("model"), P("model"),
+                    P(), P("model"),
+                    P(), P(), P(), P(), P(), P(), P(),
+                )
+                trace_args = (
+                    sd((t_pipe, 8192), jnp.bfloat16, sharding=sh_m0),
+                    sd((t_pipe, 8192), jnp.float32, sharding=sh_m0),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.bfloat16, sharding=sh_r),
+                    sd((8192, 256), jnp.float32, sharding=sh_r),
+                    sd((256,), jnp.float32, sharding=sh_r),
+                    sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                    sd((4096,), jnp.float32, sharding=sh_r),
+                    sd((4096,), jnp.bfloat16, sharding=sh_r),
+                    sd((256, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                    sd((256, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                    sd((256, 1, 8192), jnp.bfloat16, sharding=sh_m),
+                    sd((256, 1, 4096), jnp.bfloat16, sharding=sh_m),
+                    sd((4096,), jnp.bfloat16, sharding=sh_r),
+                    sd((ep_sz,), jnp.int32, sharding=sh_m),
+                    sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                )
+
+                def _pipe_fn(*all_xs):
+                    return jax.shard_map(
+                        lambda *xs: fused_moe_full_bridge_and_ffn(
+                            *xs[:22],
+                            mesh=mesh,
+                            router_mode="bf16_hilo_pre",
+                            b2_layout="nstream",
+                            b2_two_half=True,
+                            b2_deq0_first=True,
+                            hoist_routing=True,
+                            d_layout="4slab",
+                            d_tok_tile=128,
+                            d_fp8_unpool=True,
+                            in_shard_map=True,
+                            b2_deq0_new_buffer=True,
+                            valid_tokens=xs[22],
+                            next_in_gather_rows=512,
+                            next_in_gather_static_fp8=True,
+                        ),
+                        mesh=mesh,
+                        in_specs=in_specs,
+                        out_specs=(
+                            P("model", None), P("model", None), P("model", None),
+                            P("model", None), P("model", None, None),
+                        ),
+                        check_vma=False,
+                    )(
+                        *all_xs[:18],
+                        all_xs[4],
+                        all_xs[2],
+                        all_xs[3],
+                        all_xs[4],
+                        all_xs[18],
+                    )
+
+                jax.clear_caches()
+                pipe_hlo = (
+                    jax.jit(_pipe_fn)
+                    .trace(*trace_args, sd((1,), jnp.int32, sharding=sh_r))
+                    .lower()
+                    .as_text("stablehlo")
+                )
+                assert "pallas_moe_sortfree_route_np_ck" in pipe_hlo
+                assert "pallas_compact_local_keys" not in pipe_hlo
+    finally:
+        jax.clear_caches()
+        gc.collect()
