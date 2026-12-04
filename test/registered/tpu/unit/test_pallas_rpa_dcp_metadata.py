@@ -446,7 +446,9 @@ class TestPallasRpaDcpTargetVerify(CustomTestCase):
     SEQ_LENS = [100, 33, 8]
     WIDTH = 4
 
-    def _meta(self, backend_cls, rank: int = 0) -> PallasForwardMetadata:
+    def _meta(
+        self, backend_cls, rank: int = 0, host_extra: int | None = None
+    ) -> PallasForwardMetadata:
         backend = backend_cls(
             self.PAGE_SIZE,
             _build_req_to_token(8, self.MAX_CONTEXT_LEN + 32),
@@ -459,8 +461,19 @@ class TestPallasRpaDcpTargetVerify(CustomTestCase):
             req_pool_indices=torch.tensor([5, 2, 7], dtype=torch.int64),
             forward_mode=ForwardMode.TARGET_VERIFY,
         )
+        if host_extra is not None:
+            fb.seq_lens_cpu = torch.tensor(self.SEQ_LENS) + host_extra
         fb.spec_info = types.SimpleNamespace(num_tokens_per_req=self.WIDTH)
         return _build_meta(backend, fb, self.DCP, rank)
+
+    def test_global_lengths_ignore_the_host_length_bound(self):
+        """The spec worker's verify batch carries host lengths of committed +
+        rows + slack; the global lengths must still be committed + rows."""
+        meta = self._meta(_VerifyingDcpBackend, host_extra=self.WIDTH + 8)
+        self.assertEqual(
+            meta.dcp_kv_lens_global.tolist(),
+            [n + self.WIDTH for n in self.SEQ_LENS],
+        )
 
     def test_batched_rpa_refuses_target_verify(self):
         with self.assertRaisesRegex(ValueError, "TARGET_VERIFY"):

@@ -1263,6 +1263,9 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         seq_lens_host: torch.Tensor | None = None
         ext_host: torch.Tensor | None = None
         if self._dcp > 1:
+            # Device lengths of a verify batch (committed + verify rows), as the
+            # unsharded path uses them; kv_lens is rebound to the stripe below.
+            verify_kv_lens = kv_lens
             # The kernel derives the global query position of a local key from
             # the unsharded lengths, so it needs them alongside the shard.
             # seq_lens_cpu holds the live rows only; the bucket's padding rows
@@ -1321,7 +1324,16 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 return out.to(device, non_blocking=True)
 
             kv_lens = _padded(self._dcp_lens(target_host))
-            dcp_kv_lens_global = _padded(target_global)
+            if forward_batch.forward_mode.is_target_verify():
+                # A verify batch's host seq_lens are a bound, not the committed
+                # lengths: they already count the verify rows and, under overlap
+                # scheduling, may run ahead by host_len_slack. Writes and causal
+                # extents need the exact lengths, so take the device ones.
+                dcp_kv_lens_global = torch.where(
+                    forward_batch.seq_lens > 0, verify_kv_lens, 0
+                ).to(torch.int32)
+            else:
+                dcp_kv_lens_global = _padded(target_global)
             dcp_rank = self._dcp_rank_tensor
 
         req_pool_indices = forward_batch.req_pool_indices_cpu
