@@ -914,7 +914,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             md.dcp_rank,
         )
         out, _ = cp_lse_ag_out_rs(
-            out.float(),
+            out,
             lse,
             self._dcp_group,
             self._dcp,

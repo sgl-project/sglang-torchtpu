@@ -137,6 +137,7 @@ class TestPdEagleRetractionDraftState(CustomTestCase):
         draft_worker = object.__new__(EagleDraftWorker)
         draft_worker.draft_worker = draft_tp_worker
         draft_worker.draft_runner = draft_tp_worker.model_runner
+        draft_worker.topk = 1
         # init_token_map is patched out: full draft vocabulary, no hot-token map.
         draft_worker.hot_token_id = None
         draft_worker.target_worker = SimpleNamespace(
@@ -224,6 +225,8 @@ class TestPdMultiLayerEagleRetractionDraftState(TestPdEagleRetractionDraftState)
         draft_worker.draft_runner_list = [
             SimpleNamespace(token_to_kv_pool=draft) for draft in self.drafts
         ]
+        draft_worker.draft_runner = draft_worker.draft_runner_list[0]
+        draft_worker.topk = 1
         worker = object.__new__(MultiLayerEagleWorkerV2)
         worker._draft_worker = draft_worker
         with (
