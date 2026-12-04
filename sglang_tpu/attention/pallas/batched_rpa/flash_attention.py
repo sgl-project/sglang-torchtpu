@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Adapted for SGLang-TorchTPU from vllm-project/vllm-torchtpu (Apache-2.0).
+# Source: src/vllm_torchtpu/kernels/experimental/batched_rpa/flash_attention.py
 
 import math
 
@@ -21,6 +23,82 @@ from jax import lax
 from sglang_tpu.attention.pallas.batched_rpa import configs, utils
 
 LOG2E = 1.0 / math.log(2.0)
+
+
+def generate_mask(
+    shape: tuple[int, int, int],  # (k_heads, tq, s)
+    *,
+    processed_q_len: list[jax.Array],
+    processed_kv_len: list[jax.Array],
+    cfgs: configs.RpaConfigs,
+    bq_start: int,
+    kv_len_left: list[jax.Array] | None = None,
+    global_q_k_gap: list[jax.Array] | None = None,
+    kv_new_start_left: list[jax.Array] | None = None,
+) -> list[jax.Array]:
+    """Generates per-batch-lane QK masks.
+
+    Causal attention combines causal, sliding-window, and attention-scope masks.
+    Non-causal attention bounds keys by the sequence's remaining valid KV length
+    (``kv_len_left``) and, with a sliding window, by the window's left edge only.
+    """
+    k_heads, tq, s = shape
+    sliding_window = cfgs.model.sliding_window
+    is_pure_prefix = (
+        cfgs.serve.attention_scope == configs.AttentionScope.CACHE_ONLY
+        or (
+            cfgs.serve.attention_scope == configs.AttentionScope.STRIPED
+            and cfgs.serve.decode_query_size == 1
+        )
+    )
+    if (
+        (is_pure_prefix or not cfgs.model.causal)
+        and sliding_window is None
+        and kv_new_start_left is None
+    ):
+        assert kv_len_left is not None
+        # In pure prefix or non-causal attention without sliding window, every
+        # query sees all valid keys up to kv_len_left, so broadcast [1, 1, s].
+        kv_iota = lax.broadcasted_iota(jnp.int32, (1, 1, s), 2)
+        return [kv_iota < kv_len_left[b_idx] for b_idx in range(cfgs.block.batch_size)]
+
+    kv_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 2)
+    q_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 1)
+    q_iota //= cfgs.aligned_num_q_heads_per_kv_head
+    q_kv_diff = q_iota - kv_iota
+    if global_q_k_gap is not None:
+        # Page-striped cache: local key j holds global position
+        # j + (j // page_size) * (cp_group_size - 1) * page_size + rank * page_size.
+        # The rank term is scalar and lives in global_q_k_gap; the local-index
+        # part is computed per batch element below from the block's first key.
+        lp = cfgs.serve.page_size_log2
+        stripe_gap = (cfgs.serve.cp_group_size - 1) << lp
+
+    masks = []
+    for b_idx in range(cfgs.block.batch_size):
+        # Separate scalar offset from vector q_iota - kv_iota:
+        # q_pos >= kv_pos  <=>  q_iota - kv_iota >= k_id - (bq_start + q_base).
+        offset = processed_kv_len[b_idx] - (bq_start + processed_q_len[b_idx])
+        if kv_len_left is None:
+            mask_b = q_kv_diff >= offset
+        else:
+            # Prefix scopes and non-causal mode attend all valid keys up to kv_len.
+            mask_b = kv_iota < kv_len_left[b_idx]
+        if kv_new_start_left is not None:
+            mask_b = jnp.logical_and(mask_b, kv_iota >= kv_new_start_left[b_idx])
+
+        if sliding_window is not None:
+            # q_pos - kv_pos < sliding_window  <=>  q_kv_diff < sliding_window + offset.
+            if global_q_k_gap is None:
+                mask_b = jnp.logical_and(mask_b, q_kv_diff < sliding_window + offset)
+            else:
+                local_key = kv_iota + processed_kv_len[b_idx]
+                q_kv_diff_global = q_kv_diff - (local_key >> lp) * stripe_gap
+                window_offset = sliding_window - (bq_start + global_q_k_gap[b_idx])
+                mask_b = jnp.logical_and(mask_b, q_kv_diff_global < window_offset)
+
+        masks.append(mask_b)
+    return masks
 
 
 def flash_attention_qk_softmax(
@@ -92,98 +170,25 @@ def flash_attention_qk_softmax(
     if cfgs.model.soft_cap is not None:
         qk = cfgs.model.soft_cap * jnp.tanh(qk / cfgs.model.soft_cap)
 
-    qk_masked = []
     masks = []
-
-    sliding_window = cfgs.model.sliding_window
-    is_pure_prefix = (
-        cfgs.serve.attention_scope == configs.AttentionScope.CACHE_ONLY
-        or (
-            cfgs.serve.attention_scope == configs.AttentionScope.STRIPED
-            and cfgs.serve.decode_query_size == 1
-        )
-    )
-    if not apply_mask:
-        pass  # a fully visible tile: no masks
-    elif is_pure_prefix and sliding_window is None and kv_new_start_left is None:
-        assert kv_len_left is not None
-        # In pure prefix cache attention without sliding window (CACHE_ONLY or
-        # single-token STRIPED), all queries attend to all prior cached tokens,
-        # making causal masking (q_kv_diff >= offset) always True. We only need
-        # to mask keys that exceed the local valid length (g3 cl/1005950290).
-        kv_iota = lax.broadcasted_iota(jnp.int32, (1, 1, s), 2)
-        masks = [kv_iota < kv_len_left[b_idx] for b_idx in range(cfgs.block.batch_size)]
-    else:
-        kv_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 2)
-        q_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 1)
-        q_iota //= cfgs.aligned_num_q_heads_per_kv_head
-        q_kv_diff = q_iota - kv_iota
-        if global_q_k_gap is not None:
-            # Page-striped cache: local key j holds global position
-            # j + (j // page_size) * (cp_group_size - 1) * page_size + rank * page_size.
-            # The rank term is scalar and lives in global_q_k_gap; the local-index
-            # part is computed per batch element below from the block's first key.
-            lp = cfgs.serve.page_size_log2
-            stripe_gap = (cfgs.serve.cp_group_size - 1) << lp
-
-        for b_idx in range(cfgs.block.batch_size):
-            # NOTE: Goal is to compute q_len >= kv_len. But we want to utilize scalar
-            # compute as much as possible before involving vector compute. Therefore, we
-            # break down a computational steps into following equations to separate out
-            # scalar and vector compute.
-            # q_len = q_iota + (bq_start + processed_q_len)
-            # kv_len = kv_iota + processed_kv_len
-            # Step 1: q_len >= kv_len:
-            # Step 2:
-            #   q_iota + (bq_start + processed_q_len)
-            #   >= kv_iota + processed_kv_len
-            # Step 3:
-            #   q_iota - kv_iota
-            #   >= processed_kv_len - (bq_start + processed_q_len)
-            # Step 4:
-            #   q_kv_delta = q_iota - kv_iota
-            #   offset = processed_kv_len - (bq_start + processed_q_len)
-            offset = processed_kv_len[b_idx] - (bq_start + processed_q_len[b_idx])
-            if kv_len_left is None:
-                mask_b = q_kv_diff >= offset
-            else:
-                # Every cached key precedes every query; keys past kv_len are stale.
-                mask_b = kv_iota < kv_len_left[b_idx]
-            if kv_new_start_left is not None:
-                mask_b = jnp.logical_and(mask_b, kv_iota >= kv_new_start_left[b_idx])
-
-            if sliding_window is not None:
-                # NOTE: Goal is to compute q_len < sliding_window + kv_len. And similar
-                # to above, we want to minimize vector compute. Therefore, we break
-                # down computes into following steps.
-                # Step 1: q_len < sliding_window + kv_len
-                # Step 2:
-                #   q_iota + (bq_start + processed_q_len)
-                #   < sliding_window + kv_iota + processed_kv_len
-                # Step 3:
-                #   q_iota - kv_iota
-                #   < sliding_window + processed_kv_len - (bq_start + processed_q_len)
-                # Step 4:
-                #   q_kv_diff < sliding_window + offset
-                if global_q_k_gap is None:
-                    mask_b = jnp.logical_and(
-                        mask_b, q_kv_diff < sliding_window + offset
-                    )
-                else:
-                    # Same in global positions: gap = q_global - (k_id + rank * page)
-                    # at q_iota = kv_iota = 0 of the block; the stripe term adds
-                    # (cp - 1) pages per local page of the key's local index.
-                    local_key = kv_iota + processed_kv_len[b_idx]
-                    q_kv_diff_global = q_kv_diff - (local_key >> lp) * stripe_gap
-                    window_offset = sliding_window - (bq_start + global_q_k_gap[b_idx])
-                    mask_b = jnp.logical_and(mask_b, q_kv_diff_global < window_offset)
-
-            masks.append(mask_b)
-
     if apply_mask:
-        for b_idx in range(cfgs.block.batch_size):
-            qk_masked.append(jnp.where(masks[b_idx], qk[b_idx], cfgs.model.mask_value))
-        qk = jnp.stack(qk_masked, axis=0)
+        masks = generate_mask(
+            (k_heads, tq, s),
+            processed_q_len=processed_q_len,
+            processed_kv_len=processed_kv_len,
+            cfgs=cfgs,
+            bq_start=bq_start,
+            kv_len_left=kv_len_left,
+            global_q_k_gap=global_q_k_gap,
+            kv_new_start_left=kv_new_start_left,
+        )
+        qk = jnp.stack(
+            [
+                jnp.where(masks[b_idx], qk[b_idx], cfgs.model.mask_value)
+                for b_idx in range(cfgs.block.batch_size)
+            ],
+            axis=0,
+        )
     return _softmax_stats(
         step,
         qk,
@@ -191,7 +196,7 @@ def flash_attention_qk_softmax(
         m_prev,
         l_prev,
         is_last_k,
-        zero_masked=kv_len_left is not None,
+        zero_masked=apply_mask and kv_len_left is not None,
         cfgs=cfgs,
     )
 
