@@ -38,7 +38,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from sglang_tpu.multimodal_gen.h3_megakernel import layout
+from sglang_tpu.multimodal_gen.minimax_h3.megakernel import layout
 
 _F32 = jnp.float32
 _BF16 = jnp.bfloat16

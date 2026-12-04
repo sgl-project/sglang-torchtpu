@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests for the MiniMax-H3 megakernel's weight-only fixed-max proof
-(sglang_tpu.multimodal_gen.h3_megakernel.bounds): it is the kernel's own
+(sglang_tpu.multimodal_gen.minimax_h3.megakernel.bounds): it is the kernel's own
 ``fixed_max_layers``, on the bf16 weights the kernel packs. The comparisons
 with the kernel need JAX; the rest runs on NumPy (and torch where installed).
 """
@@ -33,7 +33,7 @@ _REPO_ROOT = os.path.abspath(
 if _REPO_ROOT not in sys.path:
     sys.path.append(_REPO_ROOT)
 
-from sglang_tpu.multimodal_gen.h3_megakernel import bounds  # noqa: E402
+from sglang_tpu.multimodal_gen.minimax_h3.megakernel import bounds  # noqa: E402
 
 try:
     import jax
@@ -47,8 +47,8 @@ except ImportError:  # pragma: no cover - depends on JAX availability
 
 if _HAS_JAX:
     # Outside the guard: an error in the kernel package fails the tests.
-    from sglang_tpu.multimodal_gen.h3_megakernel import kernel as mk
-    from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import kernel as mk
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import reference as ref
 
 try:
     import torch

@@ -134,7 +134,7 @@ class TpuEnvs:
     # Vision: run single-sequence "tpu" vision attention through block-skipping splash
     # (attention/vision_splash.py); False keeps the segment-id flash op.
     SGLANG_TPU_ENABLE_VISION_SPLASH_ATTENTION = EnvBool(False)
-    # MiniMax-H3 (multimodal_gen/minimax_h3.py): each sequence-parallel rank
+    # MiniMax-H3 (multimodal_gen/minimax_h3/patches.py): each sequence-parallel rank
     # embeds only its own video and audio rows on each DiT forward, the stock
     # _embed, instead of projecting every row into one padded-length buffer.
     # The full-row form keeps prompt lengths on shared compiled shapes; for a
@@ -220,7 +220,7 @@ class TpuEnvs:
     SGLANG_TPU_ENABLE_PROFILE_AUTO = EnvBool(False)
     SGLANG_TPU_PROFILE_AUTO_STEPS = EnvInt(5)
     # MiniMax-H3: prompt token counts whose length-shaped programs every rank
-    # compiles at startup (multimodal_gen/minimax_h3_text_warmup.py), e.g.
+    # compiles at startup (multimodal_gen/minimax_h3/text_warmup.py), e.g.
     # "24-64" or "36-47,64": one synthetic t2va warmup request a length (a
     # generated prompt of that many tokens, the synthetic-warmup canvas, the
     # stages before decoding, one denoise step), results dropped. Unset: off.

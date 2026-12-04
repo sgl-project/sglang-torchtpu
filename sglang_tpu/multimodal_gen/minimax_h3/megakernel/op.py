@@ -36,9 +36,9 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from sglang_tpu.multimodal_gen.h3_megakernel import kernel, pack
-from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
-from sglang_tpu.multimodal_gen.h3_megakernel import tiling as tl
+from sglang_tpu.multimodal_gen.minimax_h3.megakernel import kernel, pack
+from sglang_tpu.multimodal_gen.minimax_h3.megakernel import reference as ref
+from sglang_tpu.multimodal_gen.minimax_h3.megakernel import tiling as tl
 
 AXIS = "sp"
 # The kernel's tiling bounds for padding: padded_rows picks the packed row
