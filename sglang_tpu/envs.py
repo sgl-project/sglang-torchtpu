@@ -1186,6 +1186,10 @@ class TpuEnvs:
     # Optional dense local window (in tokens, e.g. 2048) for sparse tail pruning in Stage-2
     # (0 = disabled, legacy dense tail; >0 = apply top-k to unmasked tail slices older than N).
     SGLANG_TPU_RPA_V3_PREFILL_TOPK_TAIL_LOCAL = EnvInt(0)
+    # Opt-in global cross-bkv top-K slice budget across cached prefix blocks (0 = disabled,
+    # e.g. 8/12/16 selects the top K_global 128-token half-slices globally across all prefix
+    # bkv blocks in a single on-demand Stage-2 pass).
+    SGLANG_TPU_RPA_V3_PREFILL_TOPK_GLOBAL_K = EnvInt(0)
     # Muse prefill kernel path with SGLANG_TPU_KV_PACK_HEADS: A1 (two-half bf16 variants)
     # writes q and kv in RPA v3's packed layout, dropping the XLA expand/repack glue.
     SGLANG_TPU_MUSE_KERNEL_A1_RPA_LAYOUT = EnvBool(False)

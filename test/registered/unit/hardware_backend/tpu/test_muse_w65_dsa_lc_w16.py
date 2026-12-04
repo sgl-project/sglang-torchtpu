@@ -260,63 +260,86 @@ class MuseW65DsaLcW16Test(unittest.TestCase):
                 self.assertGreater(s1_q01_cos, 0.99999)
                 np.testing.assert_allclose(o_nan_np[1536:2560], o_dense_np[1536:2560], atol=0.02, rtol=0.02)
 
-                # Verify seq1[2048:2816) (`bq=4` + `bq=5 tq=0`, where s_tail_lo=0 -> `[0:sk*128) U [2048:q]`)
-                # matches dense attention on a packed sequence containing ONLY `[0:sk*128) U [2048:3072)`.
-                keep_n = sk * 128 + 1024
-                q_chk = raw_q_np[1536 + 2048 : 1536 + 3072]
+                # Verify seq1[2048:2816) against packed [0:sk*128) U [tail_start:q_end)
+                # per #11470 Bug 1 fix (w17): bq=4 tq=0 reaches 1536, bq=4 tq=1 reaches 1792,
+                # and bq=5 tq=0 starts at 2048 under tail_local=512.
                 kv_chk_sink = raw_kv_np[1536 : 1536 + sk * 128]
-                kv_chk_tail = raw_kv_np[1536 + 2048 : 1536 + 3072]
-                kv_chk_cat = np.concatenate([kv_chk_sink, kv_chk_tail], axis=0)
-                kl_chk = jnp.array([keep_n, 0, 0, 0], np.int32)
-                pg_chk = np.full((n_slots * pps,), tot_pgs + 1, np.int32)
-                pg_chk[: (keep_n + 511) // 512] = np.arange((keep_n + 511) // 512, dtype=np.int32)
-                cq_chk = jnp.array([0, keep_n, keep_n, keep_n, keep_n], np.int32)
-                out_chk, _ = rpa_v3_mod.ragged_paged_attention(
-                    jnp.asarray(np.concatenate([np.zeros((sk * 128, 512 * sq_h), raw_q_np.dtype), q_chk], axis=0)),
-                    jnp.asarray(kv_chk_cat),
-                    None,
-                    jnp.array(kvc_nan_np, copy=True),
-                    kl_chk,
-                    jnp.asarray(pg_chk),
-                    cq_chk,
-                    ckv_j,
-                    jnp.array([0, 0, 1], np.int32),
-                    None,
-                    None,
-                    sm_scale=0.125,
-                    sliding_window=None,
-                    m_block_sizes=(bq_sz, bkv_sz, 256, 512),
-                    _prefill_opts=opts_i,
-                    _fused_out_pack=sq_h,
-                    _prepared_inputs=True,
-                    _skip_decode=True,
-                    _a3_out_layout=True,
-                    _kv_pack_dense2=True,
-                    _kv_pack_bd4=False,
-                    _interpret=interp,
-                )
-                ref_s1_mid = _to_f32(out_chk[sk * 128 : sk * 128 + 768])
-                got_s1_mid = o_nan_np[1536 + 2048 : 1536 + 2816]
-                cos_mid = float(
-                    np.dot(got_s1_mid.ravel(), ref_s1_mid.ravel())
-                    / (np.linalg.norm(got_s1_mid) * np.linalg.norm(ref_s1_mid) + 1e-12)
-                )
-                self.assertGreater(cos_mid, 0.99999, f"Chunk 0 static-sink mid cos={cos_mid} for sk={sk}")
-                np.testing.assert_allclose(got_s1_mid, ref_s1_mid, atol=0.02, rtol=0.02)
+                for q_lo, q_hi, tail_lo in (
+                    (2048, 2304, 1536),
+                    (2304, 2560, 1792),
+                    (2560, 2816, 2048),
+                ):
+                    tail_cnt = q_hi - tail_lo
+                    keep_n = sk * 128 + tail_cnt
+                    q_chk = np.concatenate(
+                        [
+                            np.zeros((sk * 128 + (q_lo - tail_lo), 512 * sq_h), raw_q_np.dtype),
+                            raw_q_np[1536 + q_lo : 1536 + q_hi],
+                        ],
+                        axis=0,
+                    )
+                    kv_chk_cat = np.concatenate(
+                        [kv_chk_sink, raw_kv_np[1536 + tail_lo : 1536 + q_hi]],
+                        axis=0,
+                    )
+                    kl_chk = jnp.array([keep_n, 0, 0, 0], np.int32)
+                    pg_chk = np.full((n_slots * pps,), tot_pgs + 1, np.int32)
+                    pg_chk[: (keep_n + 511) // 512] = np.arange(
+                        (keep_n + 511) // 512, dtype=np.int32
+                    )
+                    cq_chk = jnp.array([0, keep_n, keep_n, keep_n, keep_n], np.int32)
+                    out_chk, _ = rpa_v3_mod.ragged_paged_attention(
+                        jnp.asarray(q_chk),
+                        jnp.asarray(kv_chk_cat),
+                        None,
+                        jnp.array(kvc_nan_np, copy=True),
+                        kl_chk,
+                        jnp.asarray(pg_chk),
+                        cq_chk,
+                        ckv_j,
+                        jnp.array([0, 0, 1], np.int32),
+                        None,
+                        None,
+                        sm_scale=0.125,
+                        sliding_window=None,
+                        m_block_sizes=(bq_sz, bkv_sz, 256, 512),
+                        _prefill_opts=opts_i,
+                        _fused_out_pack=sq_h,
+                        _prepared_inputs=True,
+                        _skip_decode=True,
+                        _a3_out_layout=True,
+                        _kv_pack_dense2=True,
+                        _kv_pack_bd4=False,
+                        _interpret=interp,
+                    )
+                    ref_s1_mid = _to_f32(out_chk[sk * 128 + (q_lo - tail_lo) : keep_n])
+                    got_s1_mid = o_nan_np[1536 + q_lo : 1536 + q_hi]
+                    cos_mid = float(
+                        np.dot(got_s1_mid.ravel(), ref_s1_mid.ravel())
+                        / (np.linalg.norm(got_s1_mid) * np.linalg.norm(ref_s1_mid) + 1e-12)
+                    )
+                    self.assertGreater(
+                        cos_mid,
+                        0.99999,
+                        f"Chunk 0 static-sink mid [{q_lo}:{q_hi}) cos={cos_mid} for sk={sk}",
+                    )
+                    np.testing.assert_allclose(got_s1_mid, ref_s1_mid, atol=0.02, rtol=0.02)
 
                 # Verify seq1[2816:3072) (`bq=5 tq=1`, q_first=2816 -> s_tail_lo=1 drops [2048:2304) via tail_local=512).
                 keep_n2 = sk * 128 + 768
+                q_chk_end = raw_q_np[1536 + 2816 : 1536 + 3072]
+                kv_chk_tail_end = raw_kv_np[1536 + 2304 : 1536 + 3072]
                 pg_chk2 = np.full((n_slots * pps,), tot_pgs + 1, np.int32)
                 pg_chk2[: (keep_n2 + 511) // 512] = np.arange((keep_n2 + 511) // 512, dtype=np.int32)
                 cq_chk2 = jnp.array([0, keep_n2, keep_n2, keep_n2, keep_n2], np.int32)
                 out_chk2, _ = rpa_v3_mod.ragged_paged_attention(
                     jnp.asarray(
                         np.concatenate(
-                            [np.zeros((sk * 128 + 512, 512 * sq_h), raw_q_np.dtype), q_chk[768:1024]],
+                            [np.zeros((sk * 128 + 512, 512 * sq_h), raw_q_np.dtype), q_chk_end],
                             axis=0,
                         )
                     ),
-                    jnp.asarray(np.concatenate([kv_chk_sink, kv_chk_tail[256:1024]], axis=0)),
+                    jnp.asarray(np.concatenate([kv_chk_sink, kv_chk_tail_end], axis=0)),
                     None,
                     jnp.array(kvc_nan_np, copy=True),
                     jnp.array([keep_n2, 0, 0, 0], np.int32),

@@ -733,6 +733,8 @@ def _invoke_v3_kernel(
             prefill_opts.add("staged_qo")
         if is_lc_full and "gqa8" in eff_lc_toks:
             prefill_opts.add("gqa8")
+        if is_lc_full and "sb_od" in all_prefill_toks:
+            prefill_opts.add("sb_od")
         if use_w7_preset and sliding_window is not None:
             prefill_opts.update(("fp8_qk", "mrb3"))
         if use_w8_preset and sliding_window is not None:
@@ -898,6 +900,9 @@ def _invoke_v3_kernel(
         topk_tail_local_env = getattr(
             envs, "SGLANG_TPU_RPA_V3_PREFILL_TOPK_TAIL_LOCAL", None
         )
+        topk_global_k_env = getattr(
+            envs, "SGLANG_TPU_RPA_V3_PREFILL_TOPK_GLOBAL_K", None
+        )
         if (
             topk_slices > 0
             and is_lc_full
@@ -926,6 +931,13 @@ def _invoke_v3_kernel(
             )
             if topk_tail_local_val > 0:
                 extra["_prefill_topk_tail_local"] = topk_tail_local_val
+            topk_global_k_val = (
+                int(topk_global_k_env.get())
+                if topk_global_k_env is not None
+                else 0
+            )
+            if topk_global_k_val > 0:
+                extra["_prefill_topk_global_k"] = topk_global_k_val
             if "kpool8" in eff_lc_toks:
                 topk_kpool = 8
             elif "kpool4" in eff_lc_toks:
