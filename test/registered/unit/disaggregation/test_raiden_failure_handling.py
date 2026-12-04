@@ -769,9 +769,7 @@ class TestSenderBootstrapGate(unittest.TestCase):
         # PP0 ingests the request first; downstream stages have not received
         # recv_reqs yet.
         _gate_sender(mgrs[0], ROOM)
-        self.assertEqual(
-            mgrs[0].check_status_pp_consensus(ROOM), KVPoll.Bootstrapping
-        )
+        self.assertEqual(mgrs[0].check_status_pp_consensus(ROOM), KVPoll.Bootstrapping)
 
         # Decode broadcasts PIPELINE_REQ to all PP stages.
         for mgr in mgrs:
