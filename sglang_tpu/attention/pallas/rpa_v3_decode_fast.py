@@ -2916,6 +2916,7 @@ def _run_rpad_vmem_core(
         rows: int,
         *,
         use_page_reduce: bool = True,
+        pre_scaled_q: bool = False,
     ):
         s_max = jnp.maximum(s_e, s_o)
         use_f128 = cfg.fold_128 and (half_w >= 128) and (half_w % 128 == 0)
@@ -2927,15 +2928,27 @@ def _run_rpad_vmem_core(
                     jnp.max(_fold128_op(s_max, jnp.maximum), axis=1, keepdims=True)
                 ),
             )
-            alpha = jnp.exp2((m_prev - m_new) * eff_sc)
+            alpha = (
+                jnp.exp2(m_prev - m_new)
+                if pre_scaled_q
+                else jnp.exp2((m_prev - m_new) * eff_sc)
+            )
             if use_fcol:
-                p_e, l_e = _exp2_fold_col(s_e, m_new, eff_sc)
-                p_o, l_o = _exp2_fold_col(s_o, m_new, eff_sc)
+                p_e, l_e = _exp2_fold_col(s_e, m_new, eff_sc, pre_scaled_q=pre_scaled_q)
+                p_o, l_o = _exp2_fold_col(s_o, m_new, eff_sc, pre_scaled_q=pre_scaled_q)
                 l_add = l_e + l_o
             else:
                 m_1 = m_new[:, :1]
-                p_e = jnp.exp2((s_e - m_1) * eff_sc)
-                p_o = jnp.exp2((s_o - m_1) * eff_sc)
+                p_e = (
+                    jnp.exp2(s_e - m_1)
+                    if pre_scaled_q
+                    else jnp.exp2((s_e - m_1) * eff_sc)
+                )
+                p_o = (
+                    jnp.exp2(s_o - m_1)
+                    if pre_scaled_q
+                    else jnp.exp2((s_o - m_1) * eff_sc)
+                )
                 l_add = _fold128_op(p_e + p_o, jnp.add)
         elif use_page_reduce and (half_w >= 128) and (half_w % 128 == 0):
             n_hb = half_w // 128
@@ -2943,19 +2956,43 @@ def _run_rpad_vmem_core(
             m_new = jnp.maximum(
                 m_prev, _broadcast_minor_128(jnp.max(s_pgs, axis=1, keepdims=True))
             )
-            alpha = jnp.exp2((m_prev - m_new) * eff_sc)
+            alpha = (
+                jnp.exp2(m_prev - m_new)
+                if pre_scaled_q
+                else jnp.exp2((m_prev - m_new) * eff_sc)
+            )
             m_hw = _broadcast_minor_128_any(m_new, half_w)
-            p_e = jnp.exp2((s_e - m_hw) * eff_sc)
-            p_o = jnp.exp2((s_o - m_hw) * eff_sc)
+            p_e = (
+                jnp.exp2(s_e - m_hw)
+                if pre_scaled_q
+                else jnp.exp2((s_e - m_hw) * eff_sc)
+            )
+            p_o = (
+                jnp.exp2(s_o - m_hw)
+                if pre_scaled_q
+                else jnp.exp2((s_o - m_hw) * eff_sc)
+            )
             l_add = jnp.sum((p_e + p_o).reshape(rows, n_hb, 128), axis=1)
         else:
             m_new = jnp.maximum(
                 m_prev, _broadcast_minor_128(jnp.max(s_max, axis=1, keepdims=True))
             )
-            alpha = jnp.exp2((m_prev - m_new) * eff_sc)
+            alpha = (
+                jnp.exp2(m_prev - m_new)
+                if pre_scaled_q
+                else jnp.exp2((m_prev - m_new) * eff_sc)
+            )
             m_hw = _broadcast_minor_128_any(m_new, half_w)
-            p_e = jnp.exp2((s_e - m_hw) * eff_sc)
-            p_o = jnp.exp2((s_o - m_hw) * eff_sc)
+            p_e = (
+                jnp.exp2(s_e - m_hw)
+                if pre_scaled_q
+                else jnp.exp2((s_e - m_hw) * eff_sc)
+            )
+            p_o = (
+                jnp.exp2(s_o - m_hw)
+                if pre_scaled_q
+                else jnp.exp2((s_o - m_hw) * eff_sc)
+            )
             l_add = (
                 _broadcast_minor_128(jnp.sum(p_e + p_o, axis=1, keepdims=True))
                 * jnp.float32(1.0 / 128.0)
@@ -4451,11 +4488,16 @@ def _run_rpad_vmem_core(
         meta_base_off: int = 0,
     ):
         """Grouped-sequence blocked ring attention for ``ring4k`` and ``shared*`` private tails."""
+        _is_lc_32k = (num_page_indices * page_size) >= (max_num_seqs * 32768)
         short_pg = 2 if (blk_pg > 2 and page_size == 512) else 0
         mid_pg = (
-            16
-            if (short_pg > 0 and blk_pg == 32)
-            else (8 if (short_pg > 0 and blk_pg == 16) else (4 if (short_pg > 0 and blk_pg == 8) else 0))
+            0
+            if (init_from_hoist and (kv_pack_bd4 or (kv_pack_dense2 and _is_lc_32k)))
+            else (
+                16
+                if (short_pg > 0 and blk_pg == 32)
+                else (8 if (short_pg > 0 and blk_pg == 16) else (4 if (short_pg > 0 and blk_pg == 8) else 0))
+            )
         )
         ahead_rg = num_slots - 1
         q_grp_out_rows = q_out_head_rows * dq
@@ -4682,11 +4724,16 @@ def _run_rpad_vmem_core(
                     if init_from_hoist
                     else pl.ds(grp_sz * g_i * q_grp_out_rows, grp_sz * q_grp_out_rows)
                 )
+                _rg_qsc = bool(init_from_hoist and kv_pack_dense2 and _is_lc_32k)
                 q_g = q_vmem_ref[pl.ds(base_q_row + grp_sz * g_i, grp_sz)]
+                if _rg_qsc:
+                    q_g = (q_g.astype(jnp.float32) * jnp.float32(exp2_scale)).astype(jnp.bfloat16)
                 if init_from_hoist:
                     @pl.when(is_first)
                     def _init_rg():
                         s_new_g = jnp.concatenate([init_sv_vmem_ref[0, grp_sz * g_i + sub] for sub in range(grp_sz)], axis=0)
+                        if _rg_qsc:
+                            s_new_g = s_new_g * jnp.float32(exp2_scale)
                         acc0_g = jnp.concatenate([init_sv_vmem_ref[1, grp_sz * g_i + sub] for sub in range(grp_sz)], axis=0)
                         state_vmem_ref[0, lanes_g, :] = s_new_g
                         state_vmem_ref[1, lanes_g, :] = l0_g
@@ -4713,6 +4760,7 @@ def _run_rpad_vmem_core(
                     m_new_g, alpha_g, pe_flat, po_flat, l_add_g = _bd4_softmax_reduce(
                         jnp.concatenate(se_list, axis=0), jnp.concatenate(so_list, axis=0),
                         m_prev_g, exp2_scale, half_w, grp_sz * q_grp_out_rows, use_page_reduce=True,
+                        pre_scaled_q=_rg_qsc,
                     )
                     v0_g, v1_g = _load_bkv_bd4_pair_parts(
                         bkv_vmem_ref, sl, 0, grp_sz * blk_tok, kind="v", page_size=page_size, interpret_mode=interpret_mode
@@ -4746,6 +4794,7 @@ def _run_rpad_vmem_core(
                     m_new_g, alpha_g, pe_flat, po_flat, l_add_g = _bd4_softmax_reduce(
                         jnp.concatenate(se_list, axis=0), jnp.concatenate(so_list, axis=0),
                         m_prev_g, exp2_scale, half_w, grp_sz * q_grp_out_rows, use_page_reduce=True,
+                        pre_scaled_q=_rg_qsc,
                     )
                     v_e_g, v_o_g = _load_bkv_fp8_split(
                         bkv_vmem_ref, sl, 0, grp_sz * blk_tok, kind="v", page_size=page_size, interpret_mode=interpret_mode
