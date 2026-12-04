@@ -20,10 +20,10 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
-from sglang_tpu.multimodal_gen.h3_megakernel import layout
+from sglang_tpu.multimodal_gen.minimax_h3.megakernel import layout
 
 if TYPE_CHECKING:
-    from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import reference as ref
 
 # A token's AdaLN row is a one-hot of this many lanes times a table, so the
 # lookup is one exact bf16 matmul; table rows are stored padded to a bf16
@@ -38,7 +38,7 @@ _NORMS = ("norm1", "norm2", "q_norm", "k_norm")
 
 def config_from_arch(arch, layers: int) -> ref.Config:
     """The kernel's ``Config`` for sglang's ``MiniMaxH3DiTArchConfig``."""
-    from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import reference as ref
 
     return ref.Config(
         hidden=arch.hidden_size,
@@ -55,7 +55,7 @@ def config_from_arch(arch, layers: int) -> ref.Config:
 def tile_widths(config: ref.Config) -> dict[str, int]:
     """``reference.pack_weights``'s tile widths, cut down to divide ``config``
     (H3's own widths keep the defaults: 2 heads, 768, 256 and 256 columns)."""
-    from sglang_tpu.multimodal_gen.h3_megakernel import tiling as tl
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import tiling as tl
 
     return {
         "qkv_heads": 2 if config.heads % 2 == 0 else 1,

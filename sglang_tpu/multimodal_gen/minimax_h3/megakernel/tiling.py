@@ -23,7 +23,7 @@ from __future__ import annotations
 import dataclasses
 import math
 
-from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
+from sglang_tpu.multimodal_gen.minimax_h3.megakernel import reference as ref
 
 
 @dataclasses.dataclass(frozen=True)

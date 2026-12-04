@@ -59,9 +59,9 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.multimodal_gen.h3_megakernel import bounds, layout
-from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
-from sglang_tpu.multimodal_gen.h3_megakernel import tiling as tl
+from sglang_tpu.multimodal_gen.minimax_h3.megakernel import bounds, layout
+from sglang_tpu.multimodal_gen.minimax_h3.megakernel import reference as ref
+from sglang_tpu.multimodal_gen.minimax_h3.megakernel import tiling as tl
 
 _F32 = jnp.float32
 _BF16 = jnp.bfloat16

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests for the MiniMax-H3 megakernel
-(sglang_tpu.multimodal_gen.h3_megakernel: kernel, reference, tiling, op).
+(sglang_tpu.multimodal_gen.minimax_h3.megakernel: kernel, reference, tiling, op).
 
 The kernel runs in Pallas TPU interpret mode, which simulates its DMAs,
 semaphores and remote copies, against ``reference`` at a small size, in the
@@ -45,7 +45,7 @@ _REPO_ROOT = os.path.abspath(
 if _REPO_ROOT not in sys.path:
     sys.path.append(_REPO_ROOT)
 
-from sglang_tpu.multimodal_gen.h3_megakernel import bounds  # noqa: E402
+from sglang_tpu.multimodal_gen.minimax_h3.megakernel import bounds  # noqa: E402
 
 try:
     import jax
@@ -61,9 +61,9 @@ except ImportError:  # pragma: no cover - depends on JAX availability
 
 if _HAS_JAX:
     # Outside the guard: an error in the kernel package fails the tests.
-    from sglang_tpu.multimodal_gen.h3_megakernel import kernel as mk
-    from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
-    from sglang_tpu.multimodal_gen.h3_megakernel import tiling as tl
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import kernel as mk
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import reference as ref
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import tiling as tl
 
 try:
     import torch
@@ -591,7 +591,7 @@ class TestTiling(CustomTestCase):
         # in place of STRUCTURED_TILINGS' 2,048); the sub-blocks of each
         # softmax, the chunk and epilogue rows. Each cell pads a 1344x768x124
         # request (up to 37,757 live rows) to its rows.
-        from sglang_tpu.multimodal_gen.h3_megakernel import op
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
         want = {
             ("g4", "base"): (608, 608, 2432, 2048, (2048, 1024), 32, 32),
@@ -640,7 +640,7 @@ class TestTiling(CustomTestCase):
         # query tiles whose 1,920-row halves sit on two devices; without it the
         # largest 128-row divisor under the bound (3,200). A device's rows off
         # 128-row multiples are refused, split or not.
-        from sglang_tpu.multimodal_gen.h3_megakernel import op
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
         config = ref.Config()
         split = op.call_plan(
@@ -668,7 +668,7 @@ class TestTiling(CustomTestCase):
         # pass at its device count, and so does every lever the hook reads
         # (but wide_kv_online, exclusive with wide_kv) with a 4,864-row query
         # tile at 4 chips and 160-row epilogue passes at 2 and 1.
-        from sglang_tpu.multimodal_gen.h3_megakernel import op
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
         config = ref.Config()
         for cell, (devices, _, levers, bounds) in _CELLS.items():
@@ -1536,7 +1536,7 @@ class TestOp(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
-        from sglang_tpu.multimodal_gen.h3_megakernel import op, pack
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op, pack
 
         cls.op, cls.pack, cls.config = op, pack, ref.Config()
 
@@ -1821,8 +1821,8 @@ _SERVED_COMPILE = r"""
     from jax.sharding import NamedSharding, PartitionSpec as P
     import jax.numpy as jnp
     import numpy as np
-    from sglang_tpu.multimodal_gen.h3_megakernel import op, pack
-    from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op, pack
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import reference as ref
     devices, rows, levers, bounds = t._CELLS[SERVED_CELL]
     topology = {8: "tpu7x:2x2x1", 4: "tpu7x:2x1x1", 2: "tpu7x:1x1x1"}[devices]
     mesh = jax.sharding.Mesh(
@@ -1923,9 +1923,9 @@ _LOWER_STRUCTURE = r"""
     from jax.sharding import NamedSharding, PartitionSpec as P
     import jax.numpy as jnp
     import numpy as np
-    from sglang_tpu.multimodal_gen.h3_megakernel import kernel as mk
-    from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
-    from sglang_tpu.multimodal_gen.h3_megakernel import tiling as tl
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import kernel as mk
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import reference as ref
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import tiling as tl
     import importlib.util
     if importlib.util.find_spec("libtpu") is None:
         print("SKIP no libtpu")

@@ -84,9 +84,9 @@ if _HAS_JAX:
     # The kernel tests' small model, request and tiling.
     import test_diffusion_tpu_h3_megakernel_kernel as kt
 
-    from sglang_tpu.multimodal_gen.h3_megakernel import kernel as mk
-    from sglang_tpu.multimodal_gen.h3_megakernel import op
-    from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import kernel as mk
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import reference as ref
 
 _SKIP = "Requires JAX with Pallas TPU interpret mode"
 
@@ -845,8 +845,8 @@ _LOWER = r"""
     from jax.sharding import NamedSharding, PartitionSpec as P
     import jax.numpy as jnp
     import numpy as np
-    from sglang_tpu.multimodal_gen.h3_megakernel import op
-    from sglang_tpu.multimodal_gen.h3_megakernel import reference as ref
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import reference as ref
     import importlib.util
     if importlib.util.find_spec("libtpu") is None:
         print("SKIP no libtpu")
