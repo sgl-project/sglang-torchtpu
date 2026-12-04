@@ -2546,8 +2546,6 @@ class USPAttention(nn.Module):
         """
         if num_rep <= 0:
             raise ValueError("num_rep must be positive for replicated suffix.")
-        u_rank = get_ulysses_parallel_rank()
-
         q_shard, q_rep = q[:, :-num_rep], q[:, -num_rep:]
         k_shard, k_rep = k[:, :-num_rep], k[:, -num_rep:]
         v_shard, v_rep = v[:, :-num_rep], v[:, -num_rep:]
@@ -2560,13 +2558,14 @@ class USPAttention(nn.Module):
                 q_shard, k_shard, v_shard
             )
 
-            h_local = q_gathered.shape[2]
-            kv_h_local = k_gathered.shape[2]
-            h_start = u_rank * h_local
-            kv_h_start = u_rank * kv_h_local
-            q_local = q_rep[:, :, h_start : h_start + h_local, :].contiguous()
-            k_local = k_rep[:, :, kv_h_start : kv_h_start + kv_h_local, :].contiguous()
-            v_local = v_rep[:, :, kv_h_start : kv_h_start + kv_h_local, :].contiguous()
+            # This rank's heads of the replicated tokens, taken from the head
+            # all-to-all (every rank sends the same rows) rather than sliced at
+            # rank * heads: a rank-dependent slice compiles into a different
+            # program on each rank, and spmd-safe regions need one program.
+            q_local, k_local, v_local = (
+                _usp_input_all_to_all(t, head_dim=2)[:, :num_rep]
+                for t in (q_rep, k_rep, v_rep)
+            )
 
             out = self._replicated_kv_attention(
                 torch.cat([q_gathered, q_local], dim=1),
