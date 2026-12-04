@@ -7,6 +7,7 @@ import contextlib
 import copy
 import os
 import sys
+import threading
 import types
 import unittest
 from types import SimpleNamespace
@@ -21,11 +22,12 @@ import torch
 import torch.nn.functional as F
 
 from sglang.multimodal_gen.runtime.models.vaes import fast_path_gate
+from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import MiniMaxH3VideoVAE
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_tpu_ci(
-    est_time=120,
+    est_time=180,
     suite="nightly-tpu-4-v7",
     nightly=True,
     labels=["singlehost", "diffusion"],
@@ -413,6 +415,411 @@ class TestStageHook(_Case):
             targets = [c.args[0] for c in register.call_args_list]
             self.assertEqual(len(targets), len(hooks.H3_STREAM_HOOKS) + extra)
         self.assertTrue(targets[-1].endswith("MiniMaxH3DecodingStage.forward"))
+
+
+def _compiling(backend="aot_eager"):
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    return patch.object(current_platform, "get_compile_backend", return_value=backend)
+
+
+class TestBlockCompile(_Case):
+    def setUp(self):
+        super().setUp()
+        torch._dynamo.reset()
+
+    def tearDown(self):
+        torch._dynamo.reset()
+        super().tearDown()
+
+    def test_decoder_block_traces_as_one_graph(self):
+        import torch._dynamo as dynamo
+
+        vae = dec._tiny_video_vae(num_layers=2)
+        block = vae.decoder.transformer_blocks[0]
+        hidden = torch.randn(1, 64 + 5, 32)
+        rope = vae.decoder.pos_embed(torch.zeros(1, 69, 3))
+        for autocast in (False, True):
+            dynamo.reset()
+            with (
+                torch.no_grad(),
+                torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast),
+            ):
+                explained = dynamo.explain(block)(hidden, rope)
+            self.assertEqual(explained.graph_count, 1, explained.break_reasons)
+            self.assertEqual(explained.graph_break_count, 0)
+
+    def test_gated_decodes_run_the_compiled_blocks(self):
+        torch.manual_seed(9)
+        z = torch.randn(1, 24, 7, 16, 16)
+        vae = _vae(**FUSED)
+        eager = _vae(**FUSED)
+        compiled = _vae(**FUSED, SGLANG_TPU_ENABLE_H3_VAE_BLOCK_COMPILE=True)
+        with _reference_ops(), _compiling():
+            want = _decode(eager, z)
+            got = _decode(compiled, z)
+            path = compiled._sgl_tpu_fast_path
+            self.assertEqual(len(path.compiled_blocks), 2)
+            # The compiled blocks hold the fused path: the same frames.
+            self.assertTrue(torch.equal(got, want))
+            # "exact" requests keep the eager module path.
+            calls = [
+                unittest.mock.MagicMock(side_effect=AssertionError("compiled"))
+            ] * 2
+            with patch.object(path, "compiled_blocks", calls):
+                exact = _decode(compiled, z, gate=False)
+            self.assertTrue(torch.equal(exact, _decode(vae, z, gate=False)))
+
+    def test_failed_compiled_call_reruns_eagerly(self):
+        torch.manual_seed(10)
+        z = torch.randn(1, 24, 7, 16, 16)
+        eager = _decode(_vae(SGLANG_TPU_ENABLE_H3_VAE_FP32_PROJECTIONS=True), z)
+
+        def broken(gm, example_inputs):
+            raise RuntimeError("planted compile failure")
+
+        vae = _vae(
+            SGLANG_TPU_ENABLE_H3_VAE_FP32_PROJECTIONS=True,
+            SGLANG_TPU_ENABLE_H3_VAE_BLOCK_COMPILE=True,
+        )
+        with _compiling(broken), patch.object(vo.logger, "warning") as warning:
+            self.assertTrue(torch.equal(_decode(vae, z), eager))
+        self.assertIsNone(vae._sgl_tpu_fast_path.compiled_blocks)
+        self.assertIn("decoding eagerly", warning.call_args.args[0])
+        # An error the eager blocks raise too keeps the compiles.
+        path = vae._sgl_tpu_fast_path
+        failing = [lambda h, rope: (_ for _ in ()).throw(RuntimeError("compiled"))] * 2
+        path.compiled_blocks = failing
+        with patch.object(
+            type(vae.decoder),
+            "forward_transformer_blocks",
+            side_effect=RuntimeError("eager too"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "eager too"):
+                _gated_blocks(vae)
+        self.assertIs(path.compiled_blocks, failing)
+
+    def test_compiled_block_holds_only_the_kernels(self):
+        """The fused calls take held weights and each other's outputs: no dtype
+        view, cast, copy or pad between them in a compiled block."""
+        import torch._dynamo as dynamo
+
+        _, block, h, rope = _fused_block(tokens=304)
+        ops = tuple(dynamo.allow_in_graph(lambda *a, f=f: f(*a)) for f in ref.OPS)
+        graphs = []
+
+        def backend(gm, inputs):
+            graphs.append(gm)
+            return gm.forward
+
+        rope = (*rope, vo.fused_tables(rope, 304))  # made once a decoder call
+        for in_graph in (False, True):
+            for m in (block.attn.to_qkv, block.ff.w1, block.ff.w2):
+                if in_graph:  # int16 weights split in the block program
+                    m.register_buffer(
+                        "h3_weight_bits", vo._bits(m.weight), persistent=False
+                    )
+                m._h3_split_in_graph = in_graph
+            with (
+                patch.object(vo, "_fused_ops", ops),
+                patch.object(vo, "_fused_active", True),
+            ):
+                dynamo.reset()
+                with torch.no_grad(), torch.autocast("cpu", dtype=torch.float16):
+                    torch.compile(block, backend=backend, fullgraph=True)(h, rope)
+            dynamo.reset()
+            nodes = [n for n in graphs[-1].graph.nodes if n.op.startswith("call_")]
+            splits = 3 if in_graph else 0
+            self.assertEqual(sum(n.target is ops[4] for n in nodes), splits)
+            self.assertEqual(sum(n.target in ops for n in nodes), 5 + splits)
+            others = [n for n in nodes if n.target not in ops]
+            names = {getattr(n.target, "__name__", n.target) for n in others}
+            self.assertLessEqual(names, {"getitem"}, names)
+            for node in others:  # views of shape only, never of dtype
+                self.assertFalse(any(isinstance(a, torch.dtype) for a in node.args))
+
+    def test_layerwise_offloaded_vae_is_not_compiled(self):
+        vae = _vae(SGLANG_TPU_ENABLE_H3_VAE_BLOCK_COMPILE=True)
+        with patch(
+            "sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload.is_layerwise_offloaded_module",
+            return_value=True,
+        ):
+            vo._compile_blocks(vae, vae._sgl_tpu_fast_path)
+        self.assertIsNone(vae._sgl_tpu_fast_path.compiled_blocks)
+        self.assertTrue(vae._sgl_tpu_fast_path.compile_tried)
+
+
+def _gated_blocks(vae):
+    with fast_path_gate.use_vae_fast_path(vae, True):
+        return vo._run_blocks(vae.decoder, torch.zeros(1), None)
+
+
+def _stub_decode(vae, z):
+    """vae.decode's output shape from elementwise mul/add only: batch-invariant
+    (bit-identical in any batch), so batched decodes must match exactly."""
+    x = z[:, :3] * 0.7 + z[:, 3:6] * z[:, 6:9]
+    return (
+        x.repeat_interleave(4, dim=2)
+        .repeat_interleave(16, dim=3)
+        .repeat_interleave(16, dim=4)
+    )
+
+
+class _CallLog:
+    """The stock vae.decode replaced by :func:`_stub_decode`, recording each
+    call's units; ``fail_batched`` raises on calls of several units."""
+
+    def __init__(self, fail_batched=False):
+        self.sizes: list[int] = []
+        self.fail_batched = fail_batched
+        self.lock = threading.Lock()
+
+    def __call__(self, vae, z):
+        with self.lock:
+            if self.fail_batched and z.shape[0] > 1:
+                raise RuntimeError("planted batched failure")
+            self.sizes.append(int(z.shape[0]))
+        return _stub_decode(vae, z)
+
+    def patch(self):
+        return patch.object(MiniMaxH3VideoVAE, "decode", lambda vae, z: self(vae, z))
+
+
+class _BatchCase(_Case):
+    def setUp(self):
+        super().setUp()
+        vo._batch_failed.clear()
+
+    def tearDown(self):
+        vo._batch_failed.clear()
+        super().tearDown()
+
+
+class TestUnitCalls(_BatchCase):
+    def test_call_sizes_are_near_equal_and_capped(self):
+        self.assertEqual(vo.call_sizes(14, 4), [4, 4, 3, 3])
+        self.assertEqual(vo.call_sizes(7, 4), [4, 3])
+        self.assertEqual(vo.call_sizes(3, 4), [3])
+        self.assertEqual(vo.call_sizes(0, 4), [])
+        for count in range(1, 40):
+            for cap in range(1, 9):
+                sizes = vo.call_sizes(count, cap)
+                self.assertEqual(sum(sizes), count)
+                self.assertLessEqual(max(sizes), cap)
+                self.assertLessEqual(max(sizes) - min(sizes), 1)
+
+    def _calls(self, count, cap, fail_batched=False, first_alone=False):
+        vae = dec._tiny_video_vae()
+        torch.manual_seed(11)
+        latents = [torch.randn(1, 24, 7, 16, 16) for _ in range(count)]
+        log = _CallLog(fail_batched)
+        with log.patch(), torch.no_grad():
+            calls = list(vo.unit_calls(vae, latents, cap, first_alone=first_alone))
+        starts = [start for start, _ in calls]
+        lengths = [int(out.shape[0]) for _, out in calls]
+        self.assertEqual(starts, [sum(lengths[:i]) for i in range(len(starts))])
+        singles = torch.cat([_stub_decode(vae, latent) for latent in latents])
+        self.assertTrue(torch.equal(torch.cat([out for _, out in calls]), singles))
+        return log.sizes
+
+    def test_units_decode_in_order_in_capped_calls(self):
+        self.assertEqual(self._calls(14, 4), [4, 4, 3, 3])
+        self.assertEqual(self._calls(3, 1), [1, 1, 1])
+        self.assertEqual(self._calls(5, 4, first_alone=True), [1, 4])
+
+    def test_free_memory_caps_a_call(self):
+        vae = dec._tiny_video_vae()
+        per_unit = vo.unit_call_bytes(vae, torch.zeros(1, 24, 7, 16, 16))
+        reserve = vo.DECODE_CALL_RESERVE_BYTES
+        for free, sizes in (
+            (None, [4, 4, 3, 3]),
+            (reserve + 4 * per_unit, [4, 4, 3, 3]),
+            (reserve + 2 * per_unit + per_unit // 2, [2] * 7),
+            (reserve + per_unit, [1] * 14),
+        ):
+            vo._warned.clear()
+            with (
+                patch.object(vo, "free_device_bytes", return_value=free),
+                patch.object(vo.logger, "warning") as warning,
+            ):
+                self.assertEqual(self._calls(14, 4), sizes, free)
+            self.assertEqual(warning.call_count, int(max(sizes) < 4), free)
+
+    def test_failed_batched_call_redoes_units_and_ends_batching(self):
+        vae = _vae(SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH=4)
+        with fast_path_gate.use_vae_fast_path(vae, True):
+            self.assertEqual(vo.decode_batch_units(vae), 4)
+            with patch.object(vo.logger, "warning") as warning:
+                sizes = self._calls(7, 4, fail_batched=True)
+            # The failed call of 4 raised before it ran; then unit by unit.
+            self.assertEqual(sizes, [1] * 7)
+            self.assertEqual(vo.decode_batch_units(vae), 1)
+        self.assertIn("unit by unit", warning.call_args.args[0])
+        vo._batch_failed.clear()
+        # "exact" requests decode one unit a call.
+        self.assertEqual(vo.decode_batch_units(vae), 1)
+
+    def test_unit_bytes_at_the_1344x768_unit(self):
+        # The released decoder: 36 blocks, 32 heads x 64, gated FFN 2 x 8192.
+        decoder = SimpleNamespace(
+            num_register_tokens=4,
+            config=SimpleNamespace(out_channels=3, patch_size_t=4, patch_size=16),
+            transformer_blocks=[
+                SimpleNamespace(
+                    attn=SimpleNamespace(heads=32, attn_inner_dim=2048),
+                    ff=SimpleNamespace(w1=SimpleNamespace(out_features=16384)),
+                )
+            ],
+        )
+        tokens = 7 * 16 * 16 + 5
+        expected = 2 * 32 * tokens**2 * 4 + tokens * (26 * 2048 + 3 * 16384)
+        expected += 2 * 3 * 28 * 256 * 256 * 4
+        vae, latent = SimpleNamespace(decoder=decoder), torch.zeros(1, 24, 7, 16, 16)
+        self.assertEqual(vo.unit_call_bytes(vae, latent), expected)
+        self.assertAlmostEqual(expected / 1e9, 1.055, places=2)
+        # The fused blocks write no attention scores.
+        vae._sgl_tpu_fast_path = SimpleNamespace(fused=True)
+        with patch.dict(vo._fused_decoders, {id(vae): True}):
+            got = vo.unit_call_bytes(vae, latent)
+        self.assertAlmostEqual(got / 1e9, 0.228, places=2)
+
+
+class TestBatchedFlatDecode(_BatchCase):
+    """Batched unit decodes in the flat waves, against the stock decode, on
+    the batch-invariant stand-in decoder (so the frames must match)."""
+
+    def test_waves_batch_and_match_the_stock_decode(self):
+        from sglang_tpu.multimodal_gen.minimax_h3 import decode as hd
+
+        vae = dec._tiny_video_vae()
+        torch.manual_seed(12)
+        for shape, world in (
+            ((1, 24, 12, 16, 40), 2),
+            ((1, 24, 12, 32, 40), 3),
+            ((1, 24, 37, 16, 24), 4),
+        ):
+            z = torch.randn(shape)
+            log = _CallLog()
+            with log.patch(), torch.no_grad():
+                reference = dec.STOCK_DECODE_TEMPORAL(vae, z)
+                del log.sizes[:]
+                plan = hd.plan_units(vae, z, world)
+                waves = hd.plan_waves(len(plan.units), plan.tiles_per_clip, world)
+                copies = [copy.deepcopy(vae) for _ in range(world)]
+                world_ = dec._World(world)
+                outputs, errors = world_.run(
+                    lambda rank: hd.run_flat_decode(
+                        copies[rank],
+                        z,
+                        plan,
+                        waves,
+                        dec.STOCK_DECODE_TEMPORAL,
+                        rank,
+                        lambda t: world_.group.all_gather(t, separate_tensors=True),
+                        batch=3,
+                    )
+                )
+            for error in errors:
+                if error is not None:
+                    raise error
+            for rank, output in enumerate(outputs):
+                self.assertTrue(torch.equal(output, reference), (shape, world, rank))
+            self.assertLessEqual(max(log.sizes), 3, shape)
+            self.assertGreater(max(log.sizes), 1, shape)
+            self.assertEqual(sum(log.sizes), len(plan.units))
+
+    def test_lighter_first_wave_decodes_its_first_unit_alone(self):
+        from sglang_tpu.multimodal_gen.minimax_h3 import decode as hd
+
+        vae = dec._tiny_video_vae()
+        torch.manual_seed(14)
+        z = torch.randn(1, 24, 12, 32, 40)  # 2 clips x 3x3 tiles
+        with _CallLog().patch(), torch.no_grad():
+            reference = dec.STOCK_DECODE_TEMPORAL(vae, z)
+        plan = hd.plan_units(vae, z, 4)
+        waves = hd.plan_waves(18, 9, 4, lead_rank=0, lead_units=2)
+        self.assertEqual(waves[0].counts, (2, 3, 3, 3))
+        copies = [copy.deepcopy(vae) for _ in range(4)]
+        world_ = dec._World(4)
+        sizes = {rank: [] for rank in range(4)}
+        started = []
+
+        def decode(vae, z):
+            sizes[world_.rank].append(int(z.shape[0]))
+            return _stub_decode(vae, z)
+
+        def rank_decode(rank):
+            return hd.run_flat_decode(
+                copies[rank],
+                z,
+                plan,
+                waves,
+                dec.STOCK_DECODE_TEMPORAL,
+                rank,
+                lambda t: world_.group.all_gather(t, separate_tensors=True),
+                batch=3,
+                after_first_unit=(
+                    (lambda: started.append(len(sizes[0]))) if rank == 0 else None
+                ),
+            )
+
+        with patch.object(MiniMaxH3VideoVAE, "decode", decode), torch.no_grad():
+            outputs, errors = world_.run(rank_decode)
+        for error in errors:
+            if error is not None:
+                raise error
+        for output in outputs:
+            self.assertTrue(torch.equal(output, reference))
+        # The lead rank's first unit alone, then the save starts; the other
+        # ranks decode their first wave in one call.
+        self.assertEqual(sizes[0][:2], [1, 1])
+        self.assertEqual([sizes[rank][0] for rank in (1, 2, 3)], [3, 3, 3])
+        self.assertEqual(started, [1])
+
+    def test_installed_decode_batches_only_gated_requests(self):
+        from sglang_tpu.multimodal_gen.minimax_h3 import decode as hd
+
+        torch.manual_seed(13)
+        z = torch.randn(1, 24, 12, 32, 40)  # 2 clips x 3x3 tiles
+        base = dec._tiny_video_vae()
+        with _CallLog().patch(), torch.no_grad():
+            reference = dec.STOCK_DECODE_TEMPORAL(base, z)
+        for gate, biggest in ((True, 3), (False, 1)):
+            copies = [copy.deepcopy(base) for _ in range(3)]
+            for vae in copies:
+                hd.install(vae)
+                _install(vae, SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH=4)
+            log = _CallLog()
+            world_ = dec._World(3)
+
+            def rank_decode(rank):
+                with fast_path_gate.use_vae_fast_path(copies[rank], gate):
+                    return copies[rank].decode_temporal(z)
+
+            with world_.installed(), log.patch(), torch.no_grad():
+                outputs, errors = world_.run(rank_decode)
+            for error in errors:
+                if error is not None:
+                    raise error
+            for output in outputs:
+                self.assertTrue(torch.equal(output, reference), gate)
+            # 18 units over 3 ranks in waves of 9: 3 a rank a wave.
+            self.assertEqual(max(log.sizes), biggest, gate)
+
+    def test_real_decoder_batched_matches_per_unit_within_rounding(self):
+        vae = dec._tiny_video_vae(num_layers=2)
+        torch.manual_seed(15)
+        units = [torch.randn(1, 24, 7, 16, 16) for _ in range(3)]
+        for dtype, tolerance in ((None, 1e-5), (torch.bfloat16, 0.1)):
+            with (
+                torch.no_grad(),
+                torch.autocast(
+                    "cpu", dtype=dtype or torch.bfloat16, enabled=dtype is not None
+                ),
+            ):
+                singles = torch.cat([vae.decode(u) for u in units])
+                batched = vae.decode(torch.cat(units))
+            self.assertLess(float((batched - singles).abs().max()), tolerance)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,10 @@ Runtime patch, tracked debt:
   each clip from the gathered units: slicing, assembly, blending and
   ``on_frames`` are the stock code, and every tile it slices is checked against
   the unit decoded for it, value for value. Each unit is one ``vae.decode``
-  call, as in the stock tiled decode, so the frames are bit-identical.
+  call, as in the stock tiled decode, so the frames are bit-identical; with
+  SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH, on requests whose quality tier allows
+  the VAE fast path (minimax_h3/vae_opt.py), a rank decodes its units of a wave in
+  calls of several units, which moves rounding.
 - Upstream PR or issue: none.
 - Remove when: the H3 VAE's tiled decode schedules its units across clips.
 """
@@ -195,6 +198,7 @@ def run_flat_decode(
     rank: int,
     all_gather: Callable[[torch.Tensor], Sequence[torch.Tensor]],
     *,
+    batch: int = 1,
     after_first_unit: Callable[[], None] | None = None,
 ) -> torch.Tensor:
     """Decode this rank's units wave by wave and run the stock decode on them.
@@ -204,45 +208,90 @@ def run_flat_decode(
     the gathered units, so the tiled decode's slicing, assembly and blend are
     the stock ones. Each unit runs alone through ``vae.decode`` as in the stock
     tiled decode, and every rank's outputs come from equal-shape all-gathers,
-    so the result is bit-identical to the stock path. The tiles the stock code
-    slices must equal the decoded units: shapes are checked at once, values on
-    the device and read once after the decode. ``after_first_unit`` runs once,
-    after this rank's first unit of the first wave.
+    so the result is bit-identical to the stock path; a larger ``batch``
+    decodes a rank's units of a wave in calls of up to that many
+    (minimax_h3/vae_opt.py unit_calls), which moves only rounding. The tiles the
+    stock code slices must equal the decoded units: shapes are checked at
+    once, values on the device and read once after the decode.
+    ``after_first_unit`` runs once, after this rank's first unit (or call) of
+    the first wave.
     """
     results: dict[int, torch.Tensor] = {}
     template: list[torch.Tensor] = []
     mismatches: list[torch.Tensor] = []
     state: dict = {"wave": 0, "clip": 0, "tiles": None}
     count = plan.tiles_per_clip
+    # Batched decode: (shape, dtype, device) of one unit's output, to pad a
+    # wave in which this rank has no unit.
+    unit_meta: list[tuple] = []
+
+    def decode_wave_batched(index: int, wave: Wave, mine: list[int], hook):
+        from sglang_tpu.multimodal_gen.minimax_h3.vae_opt import unit_calls
+
+        width = max(wave.counts)
+        # A lighter first wave (the output rank's, plan_waves) decodes its
+        # first unit alone: the stream starts after it.
+        alone = index == 0 and wave.counts[rank] < width
+        latents = [plan.units[unit] for unit in mine]
+        stacked = None
+        for start, out in unit_calls(vae, latents, batch, first_alone=alone):
+            if hook is not None:
+                hook()
+                hook = None
+            if stacked is None and out.shape[0] == width:
+                # One call holds the rank's whole wave: gather its output as is.
+                stacked = out.unsqueeze(1)
+                continue
+            if stacked is None:
+                stacked = out.new_empty((width, 1, *out.shape[1:]))
+            stacked[start : start + out.shape[0]].copy_(out.unsqueeze(1))
+        if hook is not None:
+            hook()
+        if stacked is None:
+            if not unit_meta:
+                raise RuntimeError(
+                    f"MiniMax H3 flat decode: rank {rank} has no unit to pad wave {index}"
+                )
+            shape, dtype, device = unit_meta[0]
+            return torch.zeros((width, *shape), dtype=dtype, device=device)
+        unit_meta[:] = [(tuple(stacked.shape[1:]), stacked.dtype, stacked.device)]
+        if len(mine) < width:
+            stacked[len(mine) :].zero_()
+        return stacked
 
     def decode_wave(index: int, wave: Wave) -> None:
         owners = wave.owners()
         mine = [wave.start + i for i, owner in enumerate(owners) if owner == rank]
         width = max(wave.counts)
         hook = after_first_unit if index == 0 else None
-        local = []
-        for unit in mine:
-            local.append(vae.decode(plan.units[unit]))
+        if batch > 1:
+            stacked = decode_wave_batched(index, wave, mine, hook)
+            gathered = all_gather(stacked)
+            del stacked
+        else:
+            local = []
+            for unit in mine:
+                local.append(vae.decode(plan.units[unit]))
+                if hook is not None:
+                    hook()
+                    hook = None
             if hook is not None:
                 hook()
-                hook = None
-        if hook is not None:
-            hook()
-        if local:
-            template[:] = local[:1]
-        if not template:
-            raise RuntimeError(
-                f"MiniMax H3 flat decode: rank {rank} has no unit to pad wave {index}"
-            )
-        if len(local) == width:
-            stacked = torch.stack(local, dim=0)
-        else:
-            stacked = template[0].new_empty((width, *template[0].shape))
             if local:
-                torch.stack(local, dim=0, out=stacked[: len(local)])
-            stacked[len(local) :].zero_()
-        del local
-        gathered = all_gather(stacked)
+                template[:] = local[:1]
+            if not template:
+                raise RuntimeError(
+                    f"MiniMax H3 flat decode: rank {rank} has no unit to pad wave {index}"
+                )
+            if len(local) == width:
+                stacked = torch.stack(local, dim=0)
+            else:
+                stacked = template[0].new_empty((width, *template[0].shape))
+                if local:
+                    torch.stack(local, dim=0, out=stacked[: len(local)])
+                stacked[len(local) :].zero_()
+            del local
+            gathered = all_gather(stacked)
         for src, tensors in enumerate(gathered):
             src_units = [
                 wave.start + i for i, owner in enumerate(owners) if owner == src
@@ -323,8 +372,10 @@ def flat_decode_temporal(vae, z, on_frames=None):
         get_decode_parallel_group_coordinator,
     )
     from sglang_tpu.multimodal_gen.minimax_h3 import stream as minimax_h3_stream
+    from sglang_tpu.multimodal_gen.minimax_h3.vae_opt import decode_batch_units
 
     group = get_decode_parallel_group_coordinator()
+    batch = decode_batch_units(vae)
     output_rank = minimax_h3_stream.output_rank(group)
     writer = None
     if output_rank == rank and on_frames is None:
@@ -335,6 +386,8 @@ def flat_decode_temporal(vae, z, on_frames=None):
         plan.tiles_per_clip,
         world,
         lead_rank=minimax_h3_stream.lead_rank(group, output_rank),
+        # The output rank's first unit alone, then one call.
+        lead_units=1 + batch if batch > 1 else 1,
     )
     output = run_flat_decode(
         vae,
@@ -348,6 +401,7 @@ def flat_decode_temporal(vae, z, on_frames=None):
         rank,
         lambda tensor: group.all_gather(tensor, separate_tensors=True),
         after_first_unit=writer.start if writer is not None else None,
+        batch=batch,
     )
     if writer is not None:
         writer.finish()

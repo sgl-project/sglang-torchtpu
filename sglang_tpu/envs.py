@@ -231,6 +231,15 @@ class TpuEnvs:
     # with one fp16 rounding where the stock block has 13; holds int16 (and,
     # where memory allows, exact bf16 hi + lo) copies of the block weights.
     SGLANG_TPU_OPT_H3_VAE_FUSED_LINEARS = EnvBool(False)
+    # torch.compile each ViT decoder block (static shapes, one graph; eager
+    # again if a compiled call raises).
+    SGLANG_TPU_ENABLE_H3_VAE_BLOCK_COMPILE = EnvBool(False)
+    # Units (a latent tile of a clip) a rank decodes in one decoder call: its
+    # units of a gather wave (minimax_h3/decode.py) in near-equal calls of at
+    # most this many, as far as free device memory covers; a call that raises
+    # is redone unit by unit and ends batching for the process. 0 or 1: one
+    # unit a call.
+    SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH = EnvInt(0)
     # MiniMax-H3: prompt token counts whose length-shaped programs every rank
     # compiles at startup (multimodal_gen/minimax_h3/text_warmup.py), e.g.
     # "24-64" or "36-47,64": one synthetic t2va warmup request a length (a
