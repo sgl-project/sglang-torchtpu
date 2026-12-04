@@ -6059,8 +6059,22 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     #   c_k>=1024 & %512==0 (1024, 1536) uses tb=512 (ns=16, use_native_x=True).
     # - TP=8 (q=1024, h_kv=2): fp8 Q halves Q-slot VMEM so c_k=1024 uses tb=1024 (ns=8)
     #   and c_k>=1536 uses tb=512 (ns=16); bf16 Q uses tb=512 (ns=12) or c_k=512 tb=256 (ns=16).
+    wg_one_buf = False
     if q_size > 512:
-        if is_fp8_q and c_k == 1024 and tp_deg <= 8 and vmem_limit_mb >= 62:
+        if (
+            is_fp8_q
+            and tp_deg == 8
+            and c_k >= 2048
+            and c_k % 1024 == 0
+            and k_dim <= 8192
+            and k_dim % 8 == 0
+            and q_size % 128 == 0
+            and vmem_limit_mb >= 62
+        ):
+            t_blk = 1024
+            num_q_slots = min(max_q_slots, 8)
+            wg_one_buf = True
+        elif is_fp8_q and c_k == 1024 and tp_deg <= 8 and vmem_limit_mb >= 62:
             t_blk = 1024
             num_q_slots = min(max_q_slots, 8)
         elif c_k >= 1024 and c_k % 512 == 0 and vmem_limit_mb >= 62:
@@ -6137,10 +6151,12 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     # (e.g. TP=8 tb=512 ns=12 -> 60.5 MiB <= 61 MiB; TP=16 tb=1024 ns=16 -> 56 MiB <= 61 MiB;
     # TP=8/16 fp8 Q ck=1024 tb=1024 single-block -> <= 59 MiB; TP=16 fp8 Q ck=3072 tb=1536 ns=8 -> 55.5 MiB).
     x_buf_lvls = 1 if (is_fp8_q and num_blk == 1) else 2
+    wg_buf_lvls = 1 if wg_one_buf else 2
     est_native_x_vmem = (
         x_buf_lvls * t_blk * (k_dim + 128 * 8)
         + num_q_slots * t_blk * (q_size * q_elem_bytes + kv_cols)
-        + 2 * k_dim * (qkv_cols + q_size)
+        + 2 * k_dim * qkv_cols
+        + wg_buf_lvls * k_dim * q_size
         + 2 * t_blk * q_size * 2
     )
     max_native_tblk = 1536 if (is_fp8_q and tp_deg == 16) else 1024
@@ -6149,19 +6165,30 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         and t_blk <= max_native_tblk
         and est_native_x_vmem <= int((vmem_limit_mb - 1) * (1 << 20))
     )
+    if not use_native_x:
+        wg_one_buf = False
     grid_idx_outer = bool(
-        is_fp8_q and tp_deg == 8 and q_size > 512 and num_blk >= 3 and use_native_x
+        is_fp8_q
+        and tp_deg == 8
+        and q_size > 512
+        and use_native_x
+        and (wg_one_buf or num_blk >= 3)
     )
-    sub_n_256 = bool(
+    sub_n_tp16_256 = bool(
         is_fp8_q
         and tp_deg == 16
         and c_k >= 1024
         and q_size >= 256
         and q_size % 256 == 0
     )
-    sub_n_qkv = 256 if sub_n_256 else 0
+    sub_n_tp8_512 = bool(
+        wg_one_buf
+        and q_size >= 512
+        and q_size % 512 == 0
+    )
+    sub_n_qkv = 256 if sub_n_tp16_256 else (512 if sub_n_tp8_512 else 0)
     sub_n_gate = sub_n_qkv
-    if sub_n_qkv > 0:
+    if sub_n_qkv == 256:
         tm_eff = 128
     else:
         tm_eff = (
@@ -6175,6 +6202,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         and q_size > 512
         and c_k >= 1024
         and use_native_x
+        and not wg_one_buf
         and t_blk % tm_eff == 0
     )
     if inline_gate:
@@ -6262,6 +6290,14 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         step_id = (idx * num_blk + blk) if grid_idx_outer else (blk * tp_deg + idx)
         qslot = lax.rem(step_id, num_q_slots)
         barrier = pltpu.get_barrier_semaphore() if tp_deg > 1 else None
+        if wg_one_buf:
+            w_g_vmem, wg_sem = rest[-2], rest[-1]
+
+            @pl.when(blk == 0)
+            def _start_wg():
+                pltpu.make_async_copy(
+                    wg_ref.at[:, pl.ds(idx * q_size, q_size)], w_g_vmem, wg_sem
+                ).start()
 
         @pl.when(idx == 0)
         def _load_x_and_signal():
@@ -6505,7 +6541,17 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
                 ).start()
 
         if not inline_gate:
-            w_g_tile = wg_ref[:, :]
+            if wg_one_buf:
+
+                @pl.when(blk == 0)
+                def _wait_wg():
+                    pltpu.make_async_copy(
+                        wg_ref.at[:, pl.ds(0, q_size)], w_g_vmem, wg_sem
+                    ).wait()
+
+                w_g_tile = w_g_vmem[:, :]
+            else:
+                w_g_tile = wg_ref[:, :]
             wg_sc_vec = wg_sc_ref[:, :]
             for m0 in range(0, t_blk, tm_gate):
                 m1 = m0 + tm_gate
@@ -6602,7 +6648,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         else any_spec,
         pl.BlockSpec((1, k_dim, qkv_cols), wq_map),
         pl.BlockSpec((1, 1, qkv_cols), wq_map),
-        pl.BlockSpec((k_dim, q_size), wg_map),
+        any_spec if wg_one_buf else pl.BlockSpec((k_dim, q_size), wg_map),
         pl.BlockSpec((1, q_size), wg_map),
         pl.BlockSpec((t_blk, 128), x_map)
         if use_native_x
@@ -6642,6 +6688,13 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             pltpu.SemaphoreType.DMA((num_q_slots,)),
             pltpu.SemaphoreType.DMA((num_q_slots,)),
         ]
+    if wg_one_buf:
+        scratches.extend(
+            [
+                pltpu.VMEM((k_dim, q_size), w_gate_fp8.dtype),
+                pltpu.SemaphoreType.DMA,
+            ]
+        )
     return pl.pallas_call(
         _kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -6666,7 +6719,8 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         + ("_fq8" if is_fp8_q else "")
         + ("_io" if grid_idx_outer else "")
         + (f"_snq{sub_n_qkv}_sng{sub_n_gate}" if sub_n_qkv or sub_n_gate else "")
-        + ("_ig" if inline_gate else ""),
+        + ("_ig" if inline_gate else "")
+        + ("_wg1" if wg_one_buf else ""),
     )(
         peers_1d,
         x_fp8_shard,
