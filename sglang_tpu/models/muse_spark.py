@@ -2765,6 +2765,7 @@ class MuseSparkMoE(nn.Module):
         tok_sharded: bool = False,
         chip_sharded: bool = False,
         tp2_wpost: bool = False,
+        pk_wrouter_km: Optional[torch.Tensor] = None,
     ) -> Tuple[bool, bool]:
         """Prepare K-major FP8 weights for Wave-7/Wave-8/Wave-9 decode collective bridges 1 & 2."""
         from sglang_tpu.kernels.decode_collective_bridges import (
@@ -2796,8 +2797,12 @@ class MuseSparkMoE(nn.Module):
                 wpre_q, wpre_s_2d = quantize_weight_fp8_k_major(wp_mod.weight)
                 wpre_s = _as_1d_fp8_scale(wpre_s_2d)
                 r_dt = torch.bfloat16 if router_bf16 else torch.float32
-                wrouter_km = gt_mod.weight.detach().to(r_dt).t().contiguous()
-                _wait_for(wpre_q, wpre_s_2d, wpre_s, wrouter_km)
+                if pk_wrouter_km is not None:
+                    wrouter_km = pk_wrouter_km
+                    _wait_for(wpre_q, wpre_s_2d, wpre_s)
+                else:
+                    wrouter_km = gt_mod.weight.detach().to(r_dt).t().contiguous()
+                    _wait_for(wpre_q, wpre_s_2d, wpre_s, wrouter_km)
                 self.register_buffer("_w7_wpre_w8k", wpre_q, persistent=False)
                 self.register_buffer("_w7_spre", wpre_s, persistent=False)
                 self.register_buffer("_w7_wrouter_km", wrouter_km, persistent=False)
@@ -8600,6 +8605,41 @@ class MuseSparkForConditionalGeneration(nn.Module):
         for layer_idx in range(self.start_layer, self.end_layer):
             layer = self.model.layers[layer_idx]
             can_free = free_bf16 and (pk is None or (pk.start <= layer_idx < pk.end))
+            pk_w = (
+                pk.weights[layer_idx - pk.start]
+                if pk is not None and pk.start <= layer_idx < pk.end
+                else None
+            )
+            pk_wrouter_km = None
+            if pk_w is not None and do_b1:
+                if (
+                    pk.a1_variant == "v10_sp"
+                    and layer.self_attn._o_proj_w8k is None
+                    and pk_w.wo.dtype == torch.float8_e4m3fn
+                    and pk_w.wo.ndim == 2
+                    and pk.tp_size > 0
+                    and pk_w.wo.shape[0] % pk.tp_size == 0
+                ):
+                    k_local = pk_w.wo.shape[0] // pk.tp_size
+                    layer.self_attn._o_proj_w8k = pk_w.wo.view(
+                        pk.tp_size, k_local, pk_w.wo.shape[1]
+                    )[pk.tp_rank]
+                    layer.self_attn._o_proj_scale = _as_1d_fp8_scale(pk_w.wo_scale)
+                h_dim = int(self.config.hidden_size)
+                if (
+                    router_bf16
+                    and pk_w.wrouter.dtype == torch.bfloat16
+                    and pk_w.wrouter.ndim == 2
+                    and pk_w.wrouter.shape[0] == 2 * h_dim
+                ):
+                    pk_wrouter_km = pk_w.wrouter[:h_dim]
+                elif (
+                    not router_bf16
+                    and pk_w.wrouter.dtype == torch.float32
+                    and pk_w.wrouter.ndim == 2
+                    and pk_w.wrouter.shape[0] == h_dim
+                ):
+                    pk_wrouter_km = pk_w.wrouter
             if do_b1:
                 layer.self_attn.prepare_w7_o_proj_fp8(
                     free_bf16=can_free, tp2_wo=chip_b1_tp2_wo
@@ -8615,6 +8655,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                     tok_sharded=tok_sharded,
                     chip_sharded=chip_sharded,
                     tp2_wpost=chip_b2_tp2_wpost,
+                    pk_wrouter_km=pk_wrouter_km,
                 )
             want_ret_sh = bool(
                 tok_sharded

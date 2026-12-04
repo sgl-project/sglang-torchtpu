@@ -3531,15 +3531,25 @@ class MusePrefillKernels(torch.nn.Module):
         self._topk_prune_tensors: dict[int, torch.Tensor] = {}
         self._topk_prune_default_t: Optional[torch.Tensor] = None
         if self.topk_prune_enabled:
-            from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.pipeline import (
-                parse_prefill_topk_prune_spec,
+            from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import (
+                pipeline as _mb_pipeline,
             )
 
-            cfgs = parse_prefill_topk_prune_spec(
+            _parse_prune = getattr(
+                _mb_pipeline,
+                "parse_prefill_topk_prune_strag_spec",
+                _mb_pipeline.parse_prefill_topk_prune_spec,
+            )
+            cfgs = _parse_prune(
                 self.topk_prune_spec, num_layers=max(end, 62)
             )
+            default_cfg = (
+                (1.0, 0.0, 8.0, 8.0, 1.0, 0.0, 1.0, 0.0, 8.0, 8.0)
+                if cfgs and len(cfgs[0]) == 10
+                else (1.0, 0.0, 8.0, 8.0, 1.0)
+            )
             self._topk_prune_default_t = torch.tensor(
-                (1.0, 0.0, 8.0, 8.0, 1.0), dtype=torch.float32, device=device
+                default_cfg, dtype=torch.float32, device=device
             )
             for l_idx in range(start, end):
                 self._topk_prune_tensors[l_idx] = torch.tensor(

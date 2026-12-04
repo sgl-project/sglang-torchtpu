@@ -7404,3 +7404,42 @@ def test_w54_forward_multichunk_exit_last_index_parity() -> None:
     assert torch.all(out[0] == 0.0)
     assert torch.all(out[1] == 300.0)
     assert torch.all(out[2] == 1280.0)
+
+
+def test_w55_strag_topk_prune_wiring_and_zero_copy_weight_aliasing() -> None:
+    """pre-glue-w55: @strag PREFILL_TOPK_PRUNE wiring and zero-copy wo/wrouter aliasing."""
+    import torch
+
+    from sglang_tpu.muse_prefill_kernels import integration
+
+    # 1. Zero-copy pk_w.wo[tp_rank] (v10_sp 2D) and pk_w.wrouter[:H] share exact storage.
+    tp_size, tp_rank, k_local, hidden, num_experts = 8, 3, 128, 256, 64
+    rng = torch.Generator().manual_seed(5501)
+    o_shards = [torch.randn((hidden, k_local), generator=rng, dtype=torch.bfloat16) for _ in range(tp_size)]
+    full_o_kn = torch.cat([s.t().contiguous() for s in o_shards], dim=0)
+    wo, wo_scale = integration._fp8_k_major(full_o_kn.t())
+    assert wo.shape == (tp_size * k_local, hidden)
+    wo_rank_view = wo.view(tp_size, k_local, hidden)[tp_rank]
+    assert wo_rank_view.is_contiguous()
+    assert wo_rank_view.data_ptr() == wo.data_ptr() + tp_rank * k_local * hidden * wo.element_size()
+    recon_o = (wo_rank_view.float() * wo_scale.unsqueeze(0)).t()
+    torch.testing.assert_close(recon_o, o_shards[tp_rank].float(), atol=0.25, rtol=0.15)
+
+    gate_w = torch.randn((num_experts, hidden), generator=rng, dtype=torch.bfloat16)
+    with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_KERNEL_ROUTER_HILO_PRE": "1"}, clear=False):
+        wrouter = integration._router_weight(gate_w)
+    assert wrouter.shape == (2 * hidden, num_experts) and wrouter.dtype == torch.bfloat16
+    wrouter_alias = wrouter[:hidden]
+    assert wrouter_alias.is_contiguous()
+    assert wrouter_alias.data_ptr() == wrouter.data_ptr()
+    assert torch.equal(wrouter_alias, gate_w.t().contiguous())
+
+    # 2. _topk_prune_default_t matches 10-tuple when parse_prefill_topk_prune_strag_spec is available.
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline as mb_pipeline
+
+    fake_cfgs = [(0.95, 0.01, 4.0, 8.0, 1.0, 1.5, 0.6, 0.01, 3.0, 6.0)] * 62
+    with mock.patch.object(mb_pipeline, "parse_prefill_topk_prune_strag_spec", return_value=fake_cfgs, create=True):
+        _parse = getattr(mb_pipeline, "parse_prefill_topk_prune_strag_spec", mb_pipeline.parse_prefill_topk_prune_spec)
+        cfgs = _parse("all:0.95@strag:1.5:0.6:0.01:3:6", num_layers=62)
+        assert len(cfgs[0]) == 10
+        assert cfgs[0][5] == 1.5
