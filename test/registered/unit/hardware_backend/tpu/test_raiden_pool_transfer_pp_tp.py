@@ -196,6 +196,7 @@ class TpStore(Store):
 
     def coordinate(self, **kw):
         req_id = kw["req_id"]
+        tp_test.check_source_ranks(kw["src_units"])
         registered = self.registered.get(req_id, {})
         if any(tp_test.unit_key(unit) not in registered for unit in kw["src_units"]):
             raise RuntimeError(f"Missing producer block registration for {req_id}")
@@ -1339,10 +1340,16 @@ def layout(request):
     "split,ring",
     [
         (False, False),
+        (False, True),
         pytest.param(True, False, marks=needs_split_cache),
         pytest.param(True, True, marks=needs_split_cache),
     ],
-    ids=["whole-pages", "split-cache", "split-cache-raw-ring"],
+    ids=[
+        "whole-pages",
+        "whole-pages-raw-ring",
+        "split-cache",
+        "split-cache-raw-ring",
+    ],
 )
 def test_tensor_parallel_stages_feed_every_decode_rank(layout, split, ring):
     """P: PP4 x TP2 or PP2 x TP4 -> D: TP8. Rank 0 of each stage sends the
@@ -1396,9 +1403,16 @@ def test_tensor_parallel_stages_feed_every_decode_rank(layout, split, ring):
             assert (block_ids, entries) == ([], [])
             # An empty registration is left to the controller.
             assert (str(ROOM), t.rank) not in w.kv.completed
-        assert (("pkv", t.rank) in w.kv.registered.get(ring_id, {})) == (
-            ring and sends_pages(t)
-        )
+        # Every rank is a source of the ring half; only a stage's rank 0 has
+        # the last page of raw rows to send, the others register no block.
+        assert (("pkv", t.rank) in w.kv.registered.get(ring_id, {})) == ring
+        if ring:
+            block_ids, entries = w.kv.registered[ring_id][("pkv", t.rank)]
+            if sends_pages(t):
+                assert block_ids == src_pages[-1:]
+                assert sorted(e.tag for e in entries) == sorted(last)
+            else:
+                assert (block_ids, entries) == ([], [])
         assert ((ring_id, t.rank) in w.kv.completed) == (ring and sends_pages(t))
         # Each rank registered its own share of the state rows, and completed it.
         rows, entries = w.state.registered[f"state:{ROOM}"][("pstate", t.rank)]
@@ -1409,19 +1423,60 @@ def test_tensor_parallel_stages_feed_every_decode_rank(layout, split, ring):
             span.dst_unit_ordinal for entry in entries for span in entry.spans
         } == set(range(first, first + ratio))
         assert (f"state:{ROOM}", t.rank) in w.state.completed
-        assert not t.side.registered
+        assert not t.side.ring_registered and not t.side.registered
+        assert not t.side.ring_empty
         assert str(ROOM) in t.manager._completed_send and not t.active(ROOM)
     for t in w.decodes:
         assert str(ROOM) in t.manager._completed_recv and not t.active(ROOM)
     assert not any(t.manager._failed for t in (*w.stages, *w.decodes))
 
 
+def test_a_ring_half_from_some_of_the_workers_is_refused(layout):
+    """What tpu-sync refused on TPU: a ring half whose sources are only the
+    ranks that send pages (transfer ranks 0, 2, 4, 6 of PP4 x TP2)."""
+    w = make_tp_stage_world(layout, False, True)
+    senders = lambda metas, tags: [
+        m for m in metas if int(m["rank"]) % int(m["stage_tp"]) == 0
+    ]
+    with patch.object(pr, "_sources", senders):
+        tp_stage_request(w, [5, 6, 7], [30, 21, 12], ring_page=3)
+        for t in (*w.stages, *w.decodes):
+            harness.poll(t)
+    # Rank 0 coordinates for every rank: it fails the room, and no rank
+    # reports the room as received.
+    assert w.decodes[0].manager._failed == {str(ROOM)}
+    assert not any(t.manager._completed_recv for t in w.decodes)
+    assert all(not blocks_of(ring).any() for t in w.decodes for ring in t.ring.tensors)
+
+
+def test_an_unclaimed_empty_ring_half_is_cancelled_with_its_transfer(layout):
+    """A room that expires before the decode claims it: a rank that sends no
+    page cancels its empty transfer, its state twin and its empty ring half."""
+    w = make_tp_stage_world(layout, False, True)
+    for t in w.decodes:
+        t.register_decode(ROOM, [30, 21, 12], [3], None, w.infos, ring_page=3)
+    w.pump()
+    idle = next(t for t in w.stages if not sends_pages(t))
+    with idle.manager._state_lock:
+        idle.manager._prefill.send_blocks[ROOM] = [5, 6, 7]
+        idle.manager._prefill.send_state_rows[ROOM] = [2]
+    assert idle.finalize_send(ROOM, None)
+    assert idle.side.ring_registered == idle.side.ring_empty == {str(ROOM)}
+    assert w.kv.registered[f"ring:{ROOM}"] == {("pkv", idle.rank): ([], [])}
+    idle.sent[ROOM]["expires"] = 0.0
+    harness.poll(idle)
+    assert not {str(ROOM), f"ring:{ROOM}"} & set(w.kv.registered)
+    assert f"state:{ROOM}" not in w.state.registered
+    assert not idle.side.ring_registered and not idle.side.ring_empty
+    assert not idle.active(ROOM) and idle.manager._failed == {str(ROOM)}
+
+
 def test_tensor_parallel_stages_announce_their_stage_width(layout):
     """A stage rank's READY says how many ranks its stage holds; the decode
-    names every rank as a source of the transfer and of its state twin, and
-    only the ranks that send pages as sources of the ring half."""
-    # TODO(#2441): also test split=True, ring=True once unified DCP + raw ring land.
-    w = make_tp_stage_world(layout, False, False)
+    names every rank as a source of the transfer, of its state twin and of
+    its ring half: tpu-sync takes source transfer ranks contiguous from zero
+    only (TpStore.coordinate refuses others, as it does)."""
+    w = make_tp_stage_world(layout, False, True)
     calls = []
     for store in (w.kv, w.state):
         inner = store.coordinate
@@ -1431,11 +1486,12 @@ def test_tensor_parallel_stages_announce_their_stage_width(layout):
             return inner(**kw)
 
         store.coordinate = coordinate
-    tp_stage_request(w, [5, 6, 7], [30, 21, 12])
+    tp_stage_request(w, [5, 6, 7], [30, 21, 12], ring_page=3)
     workers = list(range(len(w.stages)))
     assert dict(calls) == {
         str(ROOM): workers,
         f"state:{ROOM}": workers,
+        f"ring:{ROOM}": workers,
     }
     for d in w.decodes:
         assert sorted(d.receives[ROOM].sources) == workers

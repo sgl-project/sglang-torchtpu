@@ -417,6 +417,9 @@ class SideLink:
         # with the worker's full-attention engine, and neither completed nor
         # cancelled yet.
         self.ring_registered: set[str] = set()
+        # Producer: those of them registered with no block
+        # (pool_ring_engine.register), which are not completed.
+        self.ring_empty: set[str] = set()
         # Decode: req ids whose twin settled natively on this rank, landed or
         # failed, until the room is forgotten; a twin can settle here before
         # this rank registers the room or reaches the transfer.
@@ -656,8 +659,10 @@ def cancel_unclaimed(transfer, req_id: str, uuid: int, *, registered: bool) -> b
             ring_req_id(req_id), ring_uuid(req_id)
         ):
             link.ring_registered.discard(req_id)
+            link.ring_empty.discard(req_id)
             link.book.feed(req_id, RING_HALF, "failed")
-        else:
+        elif req_id not in link.ring_empty:
+            # A claimed half settles natively; an empty one has settled.
             claimed = True
     cancelled = not registered or transfer.client.cancel_request_blocks_if_unclaimed(
         req_id, uuid

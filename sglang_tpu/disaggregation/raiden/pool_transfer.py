@@ -1254,12 +1254,14 @@ class RaidenPoolTransfer:
                 stripe=self.stripe,
                 page_shards=self._dst_page_shards(room),
             )
+            has_pages = bool(full)
             if not self._owns_pages(full):
                 # A share without a page registers nothing: the controller
                 # then plans no transfer from this worker.
                 full, spans = [], []
             ring = []
-            if with_side and self._dst_ring(room):
+            to_ring = with_side and self._dst_ring(room)
+            if to_ring:
                 # The last page lands in another engine of the decode.
                 ring = [entry for entry in spans if is_last_page_pool(entry.tag)]
                 spans = [entry for entry in spans if not is_last_page_pool(entry.tag)]
@@ -1274,7 +1276,14 @@ class RaidenPoolTransfer:
                 pool_side_engine.register_twin(
                     self, req_id=req_id, uuid=uuid, blocks=side, dst_attn_tp=dst_attn_tp
                 )
-            pool_ring_engine.register(self, req_id=req_id, uuid=uuid, spans=ring)
+            pool_ring_engine.register(
+                self,
+                req_id=req_id,
+                uuid=uuid,
+                spans=ring,
+                # The decode names every worker of tensor-parallel stages.
+                empty=to_ring and self.stage_tp > 1 and has_pages,
+            )
         except Exception as error:
             self._fail_room(
                 room, f"Raiden pipeline registration of {req_id} failed: {error}"

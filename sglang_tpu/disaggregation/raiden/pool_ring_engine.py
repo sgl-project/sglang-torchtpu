@@ -205,20 +205,33 @@ def consumer_fields(transfer) -> dict:
 # ----- producer ----------------------------------------------------------
 
 
-def register(transfer, *, req_id: str, uuid: int, spans: list[Any]) -> None:
+def register(
+    transfer, *, req_id: str, uuid: int, spans: list[Any], empty: bool = False
+) -> None:
     """Register ``spans``, the last-page spans of ``req_id``, as its ring
     half, on the worker's own engine. A stage without a last-page pool, or a
     transfer without a page, has none. One that cannot register cancels the
-    transfer and its twin, which nothing has claimed yet, and raises."""
-    if not any(entry.spans for entry in spans):
-        return
+    transfer and its twin, which nothing has claimed yet, and raises.
+
+    With ``empty`` a worker without such spans registers the half all the
+    same, with no block: tpu-sync takes a transfer only from source transfer
+    ranks contiguous from zero, so the decode names every worker of a
+    pipeline of tensor-parallel stages (start), of which only the ranks that
+    send pages have the last page to send. No engine reports an empty half,
+    so it settles here, and it is left to the controller as the empty share
+    of a transfer is (RaidenPoolTransfer._poll_producer)."""
     link = transfer.side
+    sends = any(entry.spans for entry in spans)
+    if not sends:
+        if not empty:
+            return
+        spans = []
     try:
         transfer.client.register_request_blocks(
             req_id=ring_req_id(req_id),
             uuid=ring_uuid(req_id),
             unit=transfer.unit,
-            block_ids=list(spans[0].block_ids),
+            block_ids=list(spans[0].block_ids) if sends else [],
             pool_spans=spans,
         )
     except Exception:
@@ -235,6 +248,9 @@ def register(transfer, *, req_id: str, uuid: int, spans: list[Any]) -> None:
         raise
     link.ring_registered.add(req_id)
     link.book.expect(req_id, req_id in link.registered, ring=True)
+    if not sends:
+        link.ring_empty.add(req_id)
+        link.book.feed(req_id, RING_HALF, "sent")
 
 
 def complete(transfer, req_id: str) -> None:
@@ -243,9 +259,14 @@ def complete(transfer, req_id: str) -> None:
     link = transfer.side
     if link is None or req_id not in link.ring_registered:
         return
-    transfer.client.complete_request_blocks(
-        ring_req_id(req_id), ring_uuid(req_id), transfer.unit
-    )
+    if req_id in link.ring_empty:
+        # An empty half is left to the controller: completing it could come
+        # before the decode claims the ring transfer.
+        link.ring_empty.discard(req_id)
+    else:
+        transfer.client.complete_request_blocks(
+            ring_req_id(req_id), ring_uuid(req_id), transfer.unit
+        )
     link.ring_registered.discard(req_id)
 
 
@@ -355,13 +376,7 @@ def start(
         return
     tags = set(ring["transfer_pool_tags"])
     state["kwargs"] = dict(
-        # The stages that hold a ring pool registered the half, each with the
-        # unit and controller of its own engine.
-        src_units=[
-            SimpleNamespace(**meta["unit"])
-            for meta in metas
-            if tags & set(meta["pool_tags"])
-        ],
+        src_units=[SimpleNamespace(**meta["unit"]) for meta in _sources(metas, tags)],
         dst_units=link.dst_units,
         req_id=ring_req_id(req_id),
         uuid=ring_uuid(req_id),
@@ -373,6 +388,18 @@ def start(
         **ring,
     )
     _submit(transfer, state)
+
+
+def _sources(metas: list[dict], tags: set) -> list[dict]:
+    """The workers, of those that sent the READY metadata ``metas``, that
+    registered the ring half of pools ``tags``, each with the unit and
+    controller of its own engine: the stages that hold a ring pool. Of a
+    pipeline of tensor-parallel stages every worker did, most of them with no
+    block (register): tpu-sync takes source transfer ranks contiguous from
+    zero only, and only rank 0 of each stage sends pages."""
+    if any(int(meta.get("stage_tp", 1)) > 1 for meta in metas):
+        return list(metas)
+    return [meta for meta in metas if tags & set(meta["pool_tags"])]
 
 
 def resume(transfer, request, *, key: tuple) -> None:
@@ -405,3 +432,6 @@ def forget(transfer, room: int) -> None:
     link = transfer.ring
     if link is not None:
         link.settled = {r for r in link.settled if parse_req_id(r)[0] != room}
+    side = transfer.side
+    if side is not None:
+        side.ring_empty = {r for r in side.ring_empty if parse_req_id(r)[0] != room}
