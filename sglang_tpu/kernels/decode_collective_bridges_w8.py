@@ -6345,13 +6345,13 @@ def _run_chip_b1_vmem_core(
         r_pair < 16
         or r_pair % 16 != 0
         or pre_pair_cols % 512 != 0
-        or pre_pair_cols // 2 > half
+        or pre_pair_cols > half
         or pre_exp_fp8_act_scale is None
         or float(pre_exp_fp8_act_scale) <= 0.0
     ):
         raise ValueError(
             "Packed int32 FP8 out_expert_3d_ref requires r_pair>=16 (%16==0), "
-            f"pre_pair_cols%512==0 (<=2*half), and pre_exp_fp8_act_scale>0, got r_pair={r_pair}, "
+            f"pre_pair_cols%512==0 (<=half), and pre_exp_fp8_act_scale>0, got r_pair={r_pair}, "
             f"pre_pair_cols={pre_pair_cols}, act_scale={pre_exp_fp8_act_scale}"
         )
     exp_dtype = (
@@ -7281,7 +7281,10 @@ def _run_chip_b1_vmem_core(
             # Stage bit-packed fp8 via bf16 slices on my_pair_bf16 / recv_pair_bf16 (avoids Ref.bitcast in Interpret
             # and preserves ffn_pair_buf for r_lhs when not run_early_router).
             keep_bf = my_pair_bf16.at[pl.ds(0, half_r), pl.ds(0, half_bf16_cols)]
-            send_bf = my_pair_bf16.at[pl.ds(pl.multiple_of(half_r, 8), half_r), pl.ds(0, half_bf16_cols)]
+            send_bf = my_pair_bf16.at[
+                pl.ds(0, half_r),
+                pl.ds(pl.multiple_of(half_bf16_cols, 128), half_bf16_cols),
+            ]
             mate_bf = recv_pair_bf16.at[pl.ds(0, half_r), pl.ds(0, half_bf16_cols)]
             is_even_side = side == jnp.int32(0)
 
@@ -7331,7 +7334,7 @@ def _run_chip_b1_vmem_core(
                 keep_bf[...] = lax.select(is_even_side, top_bf, bot_bf)
                 send_bf[...] = lax.select(is_even_side, bot_bf, top_bf)
             else:
-                bm_pre = 32 if (half_r % 32 == 0) else (16 if (half_r % 16 == 0) else 8)
+                bm_pre = 32 if (half_r % 32 == 0) else (16 if (r_pair % 16 == 0) else 8)
 
                 def _own_pre_sq_p(r0):
                     rs = pl.ds(r0, bm_pre)
@@ -7388,7 +7391,54 @@ def _run_chip_b1_vmem_core(
                     def _store_send():
                         send_bf[r_sub, :] = packed
 
-                _fori_strips(r_pair, bm_pre, _own_pre_exp_norm_p)
+                if half_r % 16 == 0:
+                    _fori_strips(r_pair, bm_pre, _own_pre_exp_norm_p)
+                else:
+                    # half_r % 16 != 0 (e.g. r_pair == 48 -> half_r == 24): emit static 16-aligned stores (0, 16)
+                    for h_base, is_top_h in ((0, True), (half_r, False)):
+                        to_keep = is_even_side if is_top_h else (~is_even_side)
+                        r_off = 0
+                        while r_off < half_r:
+                            cur_bm = min(16, half_r - r_off)
+                            rs_l = pl.ds(h_base + r_off, cur_bm)
+                            inv = (
+                                lax.rsqrt(
+                                    jnp.sum(
+                                        sq_pair_pre_buf[rs_l, :] + pre_mate_half[rs_l, :],
+                                        axis=-1,
+                                        keepdims=True,
+                                    )
+                                    * jnp.float32(1.0 / h_pre)
+                                    + jnp.float32(pre_exp_eps)
+                                )
+                                * inv_exp_mult
+                            )
+                            y_chunks_3d = []
+                            for c0 in range(0, pre_pair_cols, c_blk_pre):
+                                c_l = pl.ds(c0, c_blk_pre)
+                                c_own = pl.ds(pl.multiple_of(own_pre_c0 + c0, 128), c_blk_pre)
+                                x_own = pre_my_half[rs_l, c_l].astype(jnp.float32)
+                                g_own = pre_exp_gain_ref[0:1, c_own]
+                                y_chunks_3d.append(
+                                    (x_own * g_own) * inv
+                                    if pre_exp_scale_input
+                                    else (x_own * inv) * g_own
+                                )
+                            packed = _to_packed_bf16(
+                                jnp.concatenate(y_chunks_3d, axis=1).reshape(cur_bm, half_tiles, 128),
+                                cur_bm,
+                            )
+                            r_sub = pl.ds(r_off, cur_bm)
+
+                            @pl.when(to_keep)
+                            def _store_keep_static(r_sub=r_sub, packed=packed):
+                                keep_bf[r_sub, :] = packed
+
+                            @pl.when(~to_keep)
+                            def _store_send_static(r_sub=r_sub, packed=packed):
+                                send_bf[r_sub, :] = packed
+
+                            r_off += cur_bm
 
             # op_sq.wait() drains both pre_send[0] and pre_recv[0]; reuse safely for half-token mate swap.
             op_d2d1 = pltpu.make_async_remote_copy(
@@ -7701,12 +7751,12 @@ def attn_to_moe_chip_sharded_bridge_jax(
         r_pair < 16
         or r_pair % 16 != 0
         or pre_pair_cols % 512 != 0
-        or pre_pair_cols // 2 > half
+        or pre_pair_cols > half
         or float(pre_exp_fp8_act_scale) <= 0.0
     ):
         raise ValueError(
             "Packed int32 FP8 Bridge 1b requires r_pair>=16 (%16==0), "
-            f"pre_pair_cols%512==0 (<=2*half), and pre_exp_fp8_act_scale>0, got r_pair={r_pair}, "
+            f"pre_pair_cols%512==0 (<=half), and pre_exp_fp8_act_scale>0, got r_pair={r_pair}, "
             f"pre_pair_cols={pre_pair_cols}, act_scale={pre_exp_fp8_act_scale}"
         )
     q_cols = half // 2
