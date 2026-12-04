@@ -5193,7 +5193,10 @@ def _packed_kv_write_fallback_eligible(
 ) -> bool:
     """Return True when packed VMEM fast KV writer constraints are NOT met."""
     is_packed_vmem = kv_pack_bd4 or kv_pack_dense2
-    if t_tokens > 256 or max_num_seqs > 256:
+    # Packed (BD4/D2) writers are verified up to B=384 (vb_packed=64 / seqblk_r=16 divide 384);
+    # unpacked 512B stays capped at 256 tokens/seqs.
+    max_rows = 384 if is_packed_vmem else 256
+    if t_tokens > max_rows or max_num_seqs > max_rows:
         return True
     if is_packed_vmem and (
         t_tokens < 8
@@ -5680,7 +5683,7 @@ def write_decode_kv_multi_layer_jax(
     assume_decode_q1: bool = False,
     interpret: bool | object = False,
 ) -> jax.Array | tuple[jax.Array, ...]:
-    """Batched multi-layer Step (c) KV append for 6D bundles or <=32 5D layer buffers."""
+    """Batched multi-layer Step (c) KV append for 6D bundles or <=48 5D layer buffers."""
     from jax import lax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
@@ -5813,10 +5816,10 @@ def write_decode_kv_multi_layer_jax(
             )
         return tuple(out_list)
 
-    if not is_bundle and n_wr_layers > 32:
+    if not is_bundle and n_wr_layers > 48:
         out_chunks: list[jax.Array] = []
-        for lo in range(0, n_wr_layers, 32):
-            hi = min(lo + 32, n_wr_layers)
+        for lo in range(0, n_wr_layers, 48):
+            hi = min(lo + 48, n_wr_layers)
             res = write_decode_kv_multi_layer_jax(
                 kv_payload[lo:hi],
                 caches_seq[lo:hi],
@@ -7050,9 +7053,16 @@ def write_decode_kv_multi_layer_jax(
                 else interpret
             )
         else:
+            # B>256 x 46 layers needs ~28 MiB of RMW/kv VMEM scratch: raise the scoped limit.
+            vmem_kw = (
+                {"vmem_limit_bytes": 48 * 1024 * 1024}
+                if (t_pad > 256 or seq_pad > 256)
+                else {}
+            )
             pallas_kwargs["compiler_params"] = pltpu.CompilerParams(
                 dimension_semantics=("arbitrary",),
                 disable_bounds_checks=True,
+                **vmem_kw,
             )
         kernel = pl.pallas_call(_multi_kernel, **pallas_kwargs)
         kv_hbm_args = tuple(

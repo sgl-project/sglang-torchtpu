@@ -1605,6 +1605,9 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_DECODE_FUSE_L61 = EnvBool(True)
     # Wave-18 kill-switch for fused L0 [embed + norms + QKV/RoPE/gate + L0 RPAd] megakernel.
     SGLANG_TPU_MUSE_DECODE_FUSE_L0 = EnvBool(True)
+    # Wave-66 opt-in Step (c) 5D KV flush via Tensor[] list writer: 30..48-layer runs (46 SWA
+    # layers) go out in one pallas_call instead of [29, 17] (0-ULP, -15 us/step device at B=256).
+    SGLANG_TPU_MUSE_DECODE_STEP_C_KV_LIST48 = EnvBool(False)
     # Wave-20 kill-switch for fused K=2 two-layer Step (c) decode superkernel
     # (pairs consecutive eligible Step (c) layers in one pallas_call with VMEM carry +
     # Layer-B wo DMA prestart overlapped under Layer-A RPAd). Requires STEP_C_SUPERKERNEL.
