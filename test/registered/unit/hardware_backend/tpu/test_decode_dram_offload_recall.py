@@ -924,6 +924,8 @@ class TestPushThenRecallBetweenTwoEngines(CustomTestCase):
                 self._decode_step(decode)
             self._deliver(d, p)
             self._prefill_step(prefill, [])
+            # The step that settles a push does not vote; the next one does.
+            self._prefill_step(prefill, [])
 
         # The first push is whole; its answer starts the second as a tail.
         self._prefill_step(prefill, [])
