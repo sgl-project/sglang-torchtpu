@@ -5,9 +5,9 @@ Against sglang's own Wan model (a tiny one on CPU with the TPU platform's ops,
 from test_diffusion_tpu_wan_megakernel): the RoPE rows, the head and the whole
 forward with the kernel in interpret mode. Then the support check through the
 real server arguments, enable, the HookRegistry hooks and the worker's check,
-and the per-request state (text K/V, op-call log, step constants, row
-embedding). Skipped where JAX is unavailable, except in CI, where a missing
-JAX fails the file.
+the per-request state (text K/V, op-call log, step constants, row embedding)
+and the refusal of frame-sharded latents. Skipped where JAX is unavailable,
+except in CI, where a missing JAX fails the file.
 """
 
 import collections
@@ -274,11 +274,16 @@ class TestSupportCheck(CustomTestCase):
     def setUp(self):
         self.server_args = self.enterContext(kt.sglang_on_cpu())
 
-    def reason(self, model=None, ranks=None, tpu=None, args=None, env=None):
+    def reason(
+        self, model=None, ranks=None, tpu=None, args=None, env=None, cache_dit=False
+    ):
         model = model if model is not None else _meta_model()
         with contextlib.ExitStack() as stack:
             stack.enter_context(_ranks(**(ranks or {})))
             stack.enter_context(_tpu(**(tpu or {})))
+            stack.enter_context(
+                patch("sglang.multimodal_gen.envs.SGLANG_CACHE_DIT_ENABLED", cache_dit)
+            )
             for name, value in (args or {}).items():
                 stack.enter_context(patch.object(self.server_args, name, value))
             for field, value in (env or {}).items():
@@ -332,6 +337,7 @@ class TestSupportCheck(CustomTestCase):
             ("--dit-layerwise-offload", dict(args=dict(dit_layerwise_offload=True))),
             ("not resident", dict(args=dict(layerwise_offload_components=["dit"]))),
             ("LoRA", dict(args=dict(lora_path="/adapter"))),
+            ("Cache-DiT on every request", dict(cache_dit=True)),
             ("whole-model torch.compile", dict(args=dict(enable_torch_compile=True))),
             (
                 "unsupported block Subclass",
@@ -421,13 +427,12 @@ class TestEnable(CustomTestCase):
             for field, value in (
                 ("SGLANG_TPU_OPT_WAN_MEGAKERNEL_PIPELINED_EPILOGUES", True),
                 ("SGLANG_TPU_OPT_WAN_MEGAKERNEL_UP_ROW_CHUNKS", 8),
-                ("SGLANG_TPU_OPT_WAN_MEGAKERNEL_STEP_CONSTANTS", True),
             ):
                 stack.enter_context(getattr(envs, field).override(value))
             with self.assertLogs(hook.logger, "INFO") as logs:
                 self.assertTrue(hook.enable(self.model))
         self.assertIn("Wan megakernel on: 2 blocks, CFG 1 x Ulysses 1", logs.output[-1])
-        self.assertIn("layout _pe_up8, host step_constants.", logs.output[-1])
+        self.assertIn("layout _pe_up8.", logs.output[-1])
         self.assertTrue(all(w.numel() == 0 for w in self.projections()))
         state = self.model.__dict__[hook._STATE]
         self.assertEqual(state.tiling.up_chunks, 8)
@@ -527,7 +532,7 @@ class TestHooks(CustomTestCase):
             forward.assert_called_once_with(model, 1, k=2)
             self.assertEqual(torch_forward.call_count, 1)
 
-    def test_packed_models_refuse_updates_lora_and_cache_dit(self):
+    def test_packed_models_refuse_updates_lora_and_step_caching(self):
         from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import (
             LoRAPipeline,
         )
@@ -565,25 +570,26 @@ class TestHooks(CustomTestCase):
                             self.assertRaisesRegex(ValueError, "packed", call)
                         else:
                             self.assertIsNone(call())
-                    without = types.SimpleNamespace(cache_dit=False)
-                    DenoisingStage._maybe_enable_cache_dit(stage, 40, without)
-                    with_cache_dit = types.SimpleNamespace(cache_dit=True)
-                    if packed:
-                        with self.assertRaisesRegex(ValueError, "Cache-DiT"):
-                            DenoisingStage._maybe_enable_cache_dit(
-                                stage, 40, with_cache_dit
-                            )
-                    else:
-                        DenoisingStage._maybe_enable_cache_dit(
-                            stage, 40, with_cache_dit
+                    for caching in (None, "Cache-DiT", "Spectrum", "TeaCache"):
+                        request = types.SimpleNamespace(
+                            cache_dit=caching == "Cache-DiT",
+                            enable_spectrum=caching == "Spectrum",
+                            enable_teacache=caching == "TeaCache",
                         )
+                        call = functools.partial(
+                            DenoisingStage._maybe_enable_cache_dit, stage, 40, request
+                        )
+                        if packed and caching:
+                            self.assertRaisesRegex(ValueError, caching, call)
+                        else:
+                            self.assertIsNone(call())
         self.assertEqual(reject.call_count, 1)  # the unpacked call reached sglang
-        self.assertEqual(cache_dit.call_count, 3)  # all but the refused request
+        self.assertEqual(cache_dit.call_count, 5)  # all but the refused requests
 
     def test_host_path_flags_stay_out_of_the_compile_cache_key(self):
-        """Flipping the kernel's enable or a host-side option keeps every persisted
-        torch.compile executable: the kernel-inputs digest is unchanged (a layout
-        option, carried by the op name, still changes it)."""
+        """Flipping the kernel's enable keeps every persisted torch.compile
+        executable: the kernel-inputs digest is unchanged (a layout option,
+        carried by the op name, still changes it)."""
         from sglang_tpu import compile_cache
 
         with (
@@ -591,32 +597,41 @@ class TestHooks(CustomTestCase):
             patch.object(compile_cache, "_tpu_pci_device_ids", return_value=["0x0076"]),
         ):
             base = compile_cache.tpu_kernel_inputs_digest()
-            for field in (
-                "SGLANG_TPU_ENABLE_WAN_MEGAKERNEL",
-                "SGLANG_TPU_OPT_WAN_MEGAKERNEL_STEP_CONSTANTS",
-                "SGLANG_TPU_OPT_WAN_MEGAKERNEL_ROW_EMBED",
-                "SGLANG_TPU_OPT_WAN_MEGAKERNEL_NONBLOCKING_KEYS",
-            ):
-                with self.subTest(field), getattr(envs, field).override(True):
-                    self.assertEqual(compile_cache.tpu_kernel_inputs_digest(), base)
+            with envs.SGLANG_TPU_ENABLE_WAN_MEGAKERNEL.override(True):
+                self.assertEqual(compile_cache.tpu_kernel_inputs_digest(), base)
             with envs.SGLANG_TPU_OPT_WAN_MEGAKERNEL_MASK_SCORES.override(True):
                 self.assertNotEqual(compile_cache.tpu_kernel_inputs_digest(), base)
 
     def test_worker_requires_the_hooks_when_enabled(self):
+        import inspect
+
         from sglang_tpu import patches
         from sglang_tpu.multimodal_gen import worker
+
+        # Every install the worker makes, stubbed: a real one patches sglang for
+        # the rest of the process.
+        installs = (
+            "rope",
+            "noise",
+            "qwen_image",
+            "qwen_image21",
+            "wan_animate_2",
+            "minimax_h3.patches",
+            "minimax_h3.text_warmup",
+            "minimax_h3.ulysses_overlap",
+            "minimax_h3.kernels.qk_norm_rope",
+        )
+        source = inspect.getsource(worker.install_runtime_patches)
+        self.assertEqual(source.count(".install()"), len(installs))
 
         def install(wan_on: bool) -> None:
             with contextlib.ExitStack() as stack:
                 stack.enter_context(patch.object(patches, "_register_aten_fallbacks"))
                 stack.enter_context(patch.object(torch, "set_float32_matmul_precision"))
-                for name in ("rope", "minimax_h3.patches", "wan_vae"):
-                    try:
-                        module = importlib.import_module(
-                            f"sglang_tpu.multimodal_gen.{name}"
-                        )
-                    except ImportError:
-                        continue
+                for name in installs:
+                    module = importlib.import_module(
+                        f"sglang_tpu.multimodal_gen.{name}"
+                    )
                     stack.enter_context(patch.object(module, "install"))
                 stack.enter_context(
                     envs.SGLANG_TPU_ENABLE_WAN_MEGAKERNEL.override(wan_on)
@@ -652,17 +667,11 @@ class TestCrossKv(CustomTestCase):
             )
             for _ in range(2)
         ]
-        self.state = types.SimpleNamespace(
-            config=None, tiling=Tiling(), nonblocking_keys=False
-        )
+        self.state = types.SimpleNamespace(config=None, tiling=Tiling())
         cross_kv = patch.object(
             pack, "cross_kv", lambda m, ctx, cfg: (ctx.float().sum(), ctx.shape)
         )
-        cross_keys = patch.object(
-            pack,
-            "cross_keys",
-            lambda k2, v2, counts, nonblocking: (counts, nonblocking),
-        )
+        cross_keys = patch.object(pack, "cross_keys", lambda k2, v2, c: (c, None))
         for p in (cross_kv, cross_keys):
             p.start()
             self.addCleanup(p.stop)
@@ -676,7 +685,7 @@ class TestCrossKv(CustomTestCase):
             self.assertEqual(float(self.kv(pos, loop)[0]), 32.0)
             self.assertEqual(float(self.kv(neg, loop)[0]), 0.0)
         self.assertEqual(len(self.calls), 2)
-        self.assertEqual(self.kv(pos, loop)[2:], ((64, 128, 256), False))
+        self.assertEqual(self.kv(pos, loop)[2:], ((64, 128, 256), None))
         # The entry holds its tensor: an equal new one is another tensor.
         self.assertEqual(float(self.kv(torch.ones(1, 4, 8), loop)[0]), 32.0)
         self.assertEqual(len(self.calls), 3)
@@ -697,10 +706,6 @@ class TestCrossKv(CustomTestCase):
         self.kv(text, None)
         self.kv(text, None)  # no request: nothing kept
         self.assertEqual(len(self.calls), 6)
-
-    def test_nonblocking_keys_option(self):
-        self.state.nonblocking_keys = True
-        self.assertEqual(self.kv(torch.ones(1, 4, 8), {})[3], True)
 
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)
@@ -753,6 +758,8 @@ class _ForwardFixture(CustomTestCase):
     def setUp(self):
         from torch import nn
 
+        from sglang.multimodal_gen.runtime.layers.visual_embedding import PatchEmbed
+
         H, C = self.H, self.C
         g = torch.Generator().manual_seed(0)
 
@@ -760,9 +767,11 @@ class _ForwardFixture(CustomTestCase):
             return torch.randn(*shape, generator=g)
 
         bf = torch.bfloat16
-        conv = nn.Conv3d(C, H, kernel_size=(1, 2, 2), stride=(1, 2, 2)).to(bf)
+        # sglang's PatchEmbed as Wan builds it (flatten off)
+        pe = PatchEmbed(patch_size=(1, 2, 2), in_chans=C, embed_dim=H, flatten=False)
+        pe = pe.to(bf)
         lin_t, lin_m, proj = (nn.Linear(H, n).to(bf) for n in (H, 6 * H, 4 * C))
-        for m in (conv, lin_t, lin_m, proj):
+        for m in (pe, lin_t, lin_m, proj):
             for prm in m.parameters():
                 prm.data.copy_(rand(*prm.shape) * 0.05)
         freqs = torch.arange(H, dtype=torch.float32) * 0.01
@@ -778,7 +787,7 @@ class _ForwardFixture(CustomTestCase):
 
         self.model = types.SimpleNamespace(
             patch_size=(1, 2, 2),
-            patch_embedding=conv,
+            patch_embedding=pe,
             condition_embedder=types.SimpleNamespace(
                 time_embedder=lambda t, _: lin_t(
                     torch.sin(t[:, None].float() * freqs).to(bf)
@@ -809,7 +818,7 @@ class _ForwardFixture(CustomTestCase):
             patch.object(
                 pack,
                 "cross_keys",
-                lambda a, b, counts, nonblocking: (
+                lambda a, b, counts: (
                     torch.full((1,), 8, dtype=torch.int32),
                     torch.ones(8, 1),
                 ),
@@ -829,27 +838,22 @@ class _ForwardFixture(CustomTestCase):
         mix = e[0, 0] + cos[:, :1] - sin[:, :1] + valid.float() * 1e-3
         return (xs.float() * 0.5 + mix).to(torch.bfloat16)
 
-    def state(self, sp=1, **flags):
-        with contextlib.ExitStack() as stack:
-            for field, value in flags.items():
-                stack.enter_context(getattr(envs, field).override(value))
-            weights = {name: torch.zeros(1) for name in pack.WEIGHT_ORDER}
-            return hook._Megakernel(self.cfg, Tiling(), weights, self.tables, 1)
+    def state(self):
+        weights = {name: torch.zeros(1) for name in pack.WEIGHT_ORDER}
+        return hook._Megakernel(self.cfg, Tiling(), weights, self.tables, 1)
 
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)
 class TestStepConstants(_ForwardFixture):
-    """SGLANG_TPU_OPT_WAN_MEGAKERNEL_STEP_CONSTANTS: the op gets the same inputs
-    bit for bit and the model the same output, while each shape's tiling and op
-    come once from ``for_tokens`` and its real-row count goes up once through
-    ``sglang_tpu.host_upload.upload`` (without waiting) instead of by a blocking
-    copy every step."""
+    """Each shape's tiling and op come once from ``for_tokens``, and its real-row
+    count goes up once through ``sglang_tpu.host_upload.upload`` (without
+    waiting for queued work): a step makes no blocking copy."""
 
-    def run_steps(self, enabled):
+    def test_once_a_shape(self):
         from sglang_tpu import host_upload
 
-        state = self.state(SGLANG_TPU_OPT_WAN_MEGAKERNEL_STEP_CONSTANTS=enabled)
-        self.seen, self.tilings, outs, uploads, blocking = [], [], [], [], []
+        state = self.state()
+        self.seen, self.tilings, uploads, blocking = [], [], [], []
         real = torch.tensor
 
         def tensor(*args, **kwargs):
@@ -871,79 +875,41 @@ class TestStepConstants(_ForwardFixture):
                 for step in range(3):
                     lat = torch.randn(1, self.C, frames, h, w, generator=g)
                     t = torch.full((1,), 999.0 - 10 * step)
-                    outs.append(
-                        hook._forward_one(
-                            self.model,
-                            state,
-                            lat.to(torch.bfloat16),
-                            text,
-                            0,
-                            1,
-                            t,
-                            ctx,
-                            1,
-                            0,
-                        )
-                    )
-        return outs, self.seen, self.tilings, uploads, blocking
-
-    def test_same_inputs_and_outputs(self):
-        outs0, seen0, tilings0, uploads0, blocking0 = self.run_steps(False)
-        outs1, seen1, tilings1, uploads1, blocking1 = self.run_steps(True)
-        self.assertEqual(len(seen0), 6)
-        for a, b in zip(outs0, outs1):
-            self.assertTrue(torch.equal(a, b))
-        for step0, step1 in zip(seen0, seen1):
-            for a, b in zip(step0, step1):
-                self.assertEqual((a.dtype, a.shape), (b.dtype, b.shape))
-                self.assertTrue(torch.equal(a, b))
-        # Off: one blocking upload and one op lookup a step. On: one upload and
-        # one op a shape, each shape's for_tokens tiling.
-        self.assertEqual((blocking0, uploads0), ([True] * 6, []))
-        self.assertEqual(blocking1, [False, False])
+                    args = (lat.to(torch.bfloat16), text, 0, 1, t, ctx, 1, 0)
+                    hook._forward_one(self.model, state, *args)
+        self.assertEqual(len(self.seen), 6)
+        self.assertEqual(blocking, [False, False])
         self.assertEqual(
-            uploads1,
-            [(torch.int32, [72], "cpu"), (torch.int32, [64], "cpu")],
+            uploads, [(torch.int32, [72], "cpu"), (torch.int32, [64], "cpu")]
         )
         self.assertEqual(
-            tilings1,
+            self.tilings,
             [(1, for_tokens(72, 1, Tiling())[0]), (1, for_tokens(64, 1, Tiling())[0])],
         )
-        self.assertEqual(tilings0, [tilings1[0]] * 3 + [tilings1[1]] * 3)
+        valid = [step[8] for step in self.seen]
+        self.assertTrue(all(v is valid[0] for v in valid[:3]))
+        self.assertEqual([int(v) for v in valid], [72] * 3 + [64] * 3)
 
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)
 class TestRowEmbed(_ForwardFixture):
-    """SGLANG_TPU_OPT_WAN_MEGAKERNEL_ROW_EMBED: sglang's PatchEmbed (flatten off,
-    as Wan builds it) gives its rows as the linear makes them and each rank pads
-    only its own: the op gets the same rows bit for bit on every rank, whether
-    its rows are all real, partly past the sequence's end or all padding."""
+    """sglang's PatchEmbed (flatten off, as Wan builds it) gives its rows as the
+    linear makes them and each rank pads only its own: the op's rows are the
+    channels-first embedding's, flattened, bit for bit on every rank, whether
+    they are all real, partly past the sequence's end or all padding."""
 
-    def setUp(self):
-        super().setUp()
-        from sglang.multimodal_gen.runtime.layers.visual_embedding import PatchEmbed
-
-        conv = self.model.patch_embedding
-        pe = PatchEmbed(
-            patch_size=(1, 2, 2), in_chans=self.C, embed_dim=self.H, flatten=False
-        ).to(torch.bfloat16)
-        pe.proj.weight.data.copy_(conv.weight.data)
-        pe.proj.bias.data.copy_(conv.bias.data)
-        self.model.patch_embedding = pe
-
-    def forward(self, row_embed, sp, rank, lat):
+    def rows(self, sp, rank, lat):
         import sglang.multimodal_gen.runtime.distributed as sgl_dist
 
-        state = self.state(SGLANG_TPU_OPT_WAN_MEGAKERNEL_ROW_EMBED=row_embed)
         self.seen = []
         with patch.object(
             sgl_dist,
             "sequence_model_parallel_all_gather",
             lambda x, dim: torch.cat([x] * sp, dim=dim),
         ):
-            out = hook._forward_one(
+            hook._forward_one(
                 self.model,
-                state,
+                self.state(),
                 lat,
                 torch.ones(1, 8, self.H, dtype=torch.bfloat16),
                 0,
@@ -953,26 +919,44 @@ class TestRowEmbed(_ForwardFixture):
                 sp,
                 rank,
             )
-        return out, self.seen[0]
+        return self.seen[0][0]
 
     def test_same_rows_every_rank(self):
         g = torch.Generator().manual_seed(2)
         # 3 x 10 x 50 = 1,500 tokens: 1,024 rows a device at 2 and 4 devices (rank
         # 1 holds 476 real rows, ranks 2-3 none), 2,048 at 1 device.
         lat = torch.randn(1, self.C, 3, 20, 100, generator=g).to(torch.bfloat16)
+        stock = self.model.patch_embedding(lat).flatten(2).transpose(1, 2)[0]
         for sp in (1, 2, 4):
             for rank in range(sp):
-                out0, seen0 = self.forward(False, sp, rank, lat)
-                out1, seen1 = self.forward(True, sp, rank, lat)
+                got = self.rows(sp, rank, lat)
+                n = got.shape[0]
+                want = torch.nn.functional.pad(stock, (0, 0, 0, n * sp - 1500))
                 with self.subTest(sp=sp, rank=rank):
-                    self.assertTrue(torch.equal(out0, out1))
-                    for a, b in zip(seen0, seen1):
-                        self.assertEqual((a.dtype, a.shape), (b.dtype, b.shape))
-                        self.assertTrue(torch.equal(a, b))
-                    real = max(
-                        0, min(1500 - rank * seen1[0].shape[0], seen1[0].shape[0])
-                    )
-                    self.assertFalse(seen1[0][real:].any())
+                    self.assertTrue(torch.equal(got, want[rank * n : (rank + 1) * n]))
+
+
+@unittest.skipUnless(_HAS_JAX, _SKIP)
+class TestFrameShardedLatents(CustomTestCase):
+    """sglang shards a latent by frames only for a request with
+    ``enable_sequence_shard`` false; the forward refuses it."""
+
+    def test_refused(self):
+        from sglang.multimodal_gen.runtime.managers.forward_context import (
+            set_forward_context,
+        )
+
+        ctx = _batch()
+        ctx.did_sp_shard_latents = True
+        model = types.SimpleNamespace(**{hook._STATE: object()})
+        with (
+            _ranks(sp=2, rank=1),
+            set_forward_context(0, None, ctx),
+            self.assertRaisesRegex(RuntimeError, "frame-sharded latents"),
+        ):
+            hook.forward(
+                model, torch.zeros(1, 16, 2, 6, 8), torch.zeros(1, 8, 4), torch.zeros(1)
+            )
 
 
 if __name__ == "__main__":

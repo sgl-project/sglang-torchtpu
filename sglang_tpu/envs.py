@@ -217,15 +217,6 @@ class TpuEnvs:
     # Wan2.2-A14B: every transformer block of a DiT forward in one Pallas kernel
     # (multimodal_gen/wan_megakernel); False keeps sglang's blocks.
     SGLANG_TPU_ENABLE_WAN_MEGAKERNEL = EnvBool(False)
-    # Wan megakernel forward around the kernel, the same kernel inputs:
-    # STEP_CONSTANTS builds each shape's tiling, op and real-row count once (the
-    # count uploaded without waiting, sglang_tpu/host_upload.py), so a denoising
-    # step makes no blocking host-to-device copy; ROW_EMBED takes the patch
-    # embedding's rows as the linear makes them and pads only this rank's rows;
-    # NONBLOCKING_KEYS uploads the cross-attention key counts without waiting.
-    SGLANG_TPU_OPT_WAN_MEGAKERNEL_STEP_CONSTANTS = EnvBool(False)
-    SGLANG_TPU_OPT_WAN_MEGAKERNEL_ROW_EMBED = EnvBool(False)
-    SGLANG_TPU_OPT_WAN_MEGAKERNEL_NONBLOCKING_KEYS = EnvBool(False)
     # Wan megakernel code layout, each the same bits (wan_megakernel/tiling.py):
     # PIPELINED_EPILOGUES runs each phase C projection tile's and MLP up tile's
     # epilogue in the next tile's step; SKIP_BOUNDS_CHECKS and

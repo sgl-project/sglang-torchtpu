@@ -22,8 +22,9 @@ Runtime patch, tracked debt:
   rank's own rows before a narrow all-gather instead of gathering the hidden
   states. Packed models refuse weight updates and LoRA (BEFORE
   ``validate_weight_update_source``, ``validate_lora_layers`` and
-  ``LoRAPipeline._reject_lora_on_packed_weights``) and requests with Cache-DiT
-  (BEFORE ``DenoisingStage._maybe_enable_cache_dit``).
+  ``LoRAPipeline._reject_lora_on_packed_weights``) and requests with step
+  caching: Cache-DiT, Spectrum or TeaCache (BEFORE
+  ``DenoisingStage._maybe_enable_cache_dit``).
 - Upstream PR or issue: the target seam is a shared DiT megakernel
   (block-stack) integration seam in multimodal_gen: a kernel declares its
   requirements and the features it accepts, every other feature is refused, and
@@ -73,14 +74,7 @@ class _Megakernel:
         self.config, self.tiling, self.weights = config, tiling, weights
         self.tables = tables  # [L, 6, H] f32
         self.cfg_ranks = cfg_ranks
-        # (tiling, rows, op, valid) a shape, or None: every step builds them.
-        self.step_constants: dict | None = (
-            {} if envs.SGLANG_TPU_OPT_WAN_MEGAKERNEL_STEP_CONSTANTS.get() else None
-        )
-        self.row_embed = envs.SGLANG_TPU_OPT_WAN_MEGAKERNEL_ROW_EMBED.get()
-        self.nonblocking_keys = (
-            envs.SGLANG_TPU_OPT_WAN_MEGAKERNEL_NONBLOCKING_KEYS.get()
-        )
+        self.step_constants: dict = {}  # (rows, op, valid) a shape
 
 
 def is_packed(model) -> bool:
@@ -172,6 +166,7 @@ def unsupported_reason(model) -> str | None:
     """Why this rank cannot run ``model``'s blocks through the kernel, or None."""
     from torch.distributed.tensor import DTensor
 
+    from sglang.multimodal_gen import envs as gen_envs
     from sglang.multimodal_gen.runtime.distributed.parallel_state import (
         get_classifier_free_guidance_world_size,
         get_ring_ctx,
@@ -211,6 +206,8 @@ def unsupported_reason(model) -> str | None:
         return "the DiT is not resident on the device"
     if sa.lora_path:
         return "LoRA"
+    if gen_envs.SGLANG_CACHE_DIT_ENABLED:  # every request would mount it on the blocks
+        return "Cache-DiT on every request (SGLANG_CACHE_DIT_ENABLED)"
     if getattr(sa.pipeline_config, "expand_timesteps", False):
         return "per-token timesteps (TI2V)"
     if sa.enable_torch_compile and not sa.regional_compile:
@@ -281,26 +278,15 @@ def enable(model) -> bool:
     if failed is not None:
         # Ranks that packed have freed their blocks: no torch path to fall back to.
         raise RuntimeError(f"Wan megakernel: packing failed ({failed})")
-    state = _Megakernel(config, tiling, weights, tables, cfg_ranks)
-    model.__dict__[_STATE] = state
-    host = [
-        name
-        for name, on in (
-            ("step_constants", state.step_constants is not None),
-            ("row_embed", state.row_embed),
-            ("nonblocking_keys", state.nonblocking_keys),
-        )
-        if on
-    ]
+    model.__dict__[_STATE] = _Megakernel(config, tiling, weights, tables, cfg_ranks)
     logger.info(
         "Wan megakernel on: %d blocks, CFG %d x Ulysses %d, %.1f GiB packed weights "
-        "a device; layout %s, host %s.",
+        "a device; layout %s.",
         config.layers,
         cfg_ranks,
         sp,
         sum(w.numel() * w.element_size() for w in weights.values()) / 2**30,
         tiling.opt_suffix() or "default",
-        ",".join(host) or "default",
     )
     return True
 
@@ -351,8 +337,8 @@ def _rope_rows(
 
 
 def _step_constants(state, tokens: int, sp: int, device):
-    """``(tiling, rows, op, valid)`` for ``tokens`` real rows over ``sp`` devices:
-    ``for_tokens``' tiling and rows a device, its op, and ``valid``, the ``[1]``
+    """``(rows, op, valid)`` for ``tokens`` real rows over ``sp`` devices:
+    ``for_tokens``' rows a device, the op of its tiling, and ``valid``, the ``[1]``
     int32 real-row count on ``device``. Built once a shape and shared by every
     step and request of it (the kernel only reads ``valid``); the count goes up
     through ``sglang_tpu.host_upload.upload``, without waiting for queued work."""
@@ -365,7 +351,7 @@ def _step_constants(state, tokens: int, sp: int, device):
         tiling, rows = for_tokens(tokens, sp, state.tiling)
         valid = upload(torch.tensor([tokens], dtype=torch.int32), device)
         op = _op_for(state.config, state.cfg_ranks, sp, tiling)
-        hit = state.step_constants[key] = (tiling, rows, op, valid)
+        hit = state.step_constants[key] = (rows, op, valid)
     return hit
 
 
@@ -385,10 +371,7 @@ def _cross_kv(model, state, text, b, batch, loop):
     sample = text[b : b + 1] if text.shape[0] == batch else text
     ctx = model.condition_embedder.text_embedder(sample)
     k2, v2 = pack.cross_kv(model, ctx[0].to(torch.bfloat16), state.config)
-    keys = pack.cross_keys(
-        k2, v2, state.tiling.cross_keys, nonblocking=state.nonblocking_keys
-    )
-    kv = (k2, v2, *keys)
+    kv = (k2, v2, *pack.cross_keys(k2, v2, state.tiling.cross_keys))
     if cache is not None:
         for stale in [k for k in cache if k[0] != id(model)]:
             del cache[stale]
@@ -441,39 +424,24 @@ def _forward_one(
     """Sample ``b`` (``hidden_states [1, C, F, H, W]``, its text in the batch's
     ``text``, a ``[1]`` timestep) through the embeddings, the kernel and the head;
     returns the model's output."""
-    from sglang_tpu.multimodal_gen.wan_megakernel.tiling import for_tokens
-
     loop = None if batch_ctx is None else _loop_state(batch_ctx)
     _, _, frames, height, width = hidden_states.shape
     pt, ph, pw = model.patch_size
     f_, h_, w_ = frames // pt, height // ph, width // pw
-    if state.row_embed:  # the linear's rows as made, no channels-first round trip
-        x = model.patch_embedding(hidden_states, tokens=True)  # [1, S, H]
-    else:
-        x = model.patch_embedding(hidden_states).flatten(2).transpose(1, 2)  # [1, S, H]
+    # The linear's rows as it makes them (sglang's forward takes them so too).
+    x = model.patch_embedding(hidden_states, tokens=True)  # [1, S, H]
     tokens = x.shape[1]
     emb = model.condition_embedder
     temb = emb.time_embedder(timestep, None)
     timestep_proj = emb.time_modulation(temb).unflatten(1, (6, -1))
     e = pack.modulation(state.tables, timestep_proj)
     k2, v2, keys, key_weights = _cross_kv(model, state, text, b, batch, loop)
-    if state.step_constants is not None:
-        tiling, rows, op, valid = _step_constants(state, tokens, sp, x.device)
-    else:
-        tiling, rows = for_tokens(tokens, sp, state.tiling)
-        op = _op_for(state.config, state.cfg_ranks, sp, tiling)
-        valid = torch.tensor([tokens], dtype=torch.int32, device=x.device)
-    total = rows * sp
-    if state.row_embed:  # my rows of the sequence, zero rows past its end
-        start = min(rank * rows, tokens)
-        stop = min(start + rows, tokens)
-        xs = x[0, start:stop]
-        if stop - start < rows:
-            xs = torch.nn.functional.pad(xs, (0, 0, 0, rows - (stop - start)))
-    else:
-        xs = torch.nn.functional.pad(x[0], (0, 0, 0, total - tokens))[
-            rank * rows : (rank + 1) * rows
-        ]
+    rows, op, valid = _step_constants(state, tokens, sp, x.device)
+    start = min(rank * rows, tokens)  # my rows of the sequence, zero rows past its end
+    stop = min(start + rows, tokens)
+    xs = x[0, start:stop]
+    if stop - start < rows:
+        xs = torch.nn.functional.pad(xs, (0, 0, 0, rows - (stop - start)))
     cos, sin = _rope_rows(model, f_, h_, w_, rows, rank, x.device, loop)
     out = op(
         xs.to(torch.bfloat16).contiguous(),
@@ -502,10 +470,8 @@ def forward(
     **kwargs,
 ):
     """``WanTransformer3DModel.forward`` with the block stack in one kernel call a
-    sample (one CFG branch a rank or both in turn, T2V, scalar timesteps)."""
-    from sglang.multimodal_gen.runtime.distributed import (
-        sequence_model_parallel_all_gather,
-    )
+    sample (one CFG branch a rank or both in turn, no image embeddings, scalar
+    timesteps)."""
     from sglang.multimodal_gen.runtime.distributed.parallel_state import get_ulysses_ctx
     from sglang.multimodal_gen.runtime.managers.forward_context import (
         get_forward_context,
@@ -520,16 +486,14 @@ def forward(
     ):
         raise RuntimeError("Wan megakernel: image embeddings are not supported")
     batch_ctx = get_forward_context().forward_batch
-    sp, rank = get_ulysses_ctx()
-    # A video request whose latent frames divide the SP degree arrives frame-sharded
-    # (``shard_latents_for_sp``): this rank holds frames [rank F_l, (rank+1) F_l).
-    # Gather the (small) latent, run the whole sequence, return this rank's frames.
-    frame_sharded = sp > 1 and bool(getattr(batch_ctx, "did_sp_shard_latents", False))
-    if frame_sharded:
-        local_frames = hidden_states.shape[2]
-        hidden_states = sequence_model_parallel_all_gather(
-            hidden_states.contiguous(), dim=2
+    if getattr(batch_ctx, "did_sp_shard_latents", False):
+        # sglang shards a latent by frames only for a request with
+        # enable_sequence_shard false; the kernel takes the whole sequence.
+        raise RuntimeError(
+            "Wan megakernel: frame-sharded latents (enable_sequence_shard false) "
+            "are not supported"
         )
+    sp, rank = get_ulysses_ctx()
     batch = hidden_states.shape[0]
     if timestep.dim() != 1 or timestep.shape[0] not in (1, batch):
         raise RuntimeError(
@@ -554,10 +518,7 @@ def forward(
         )
         for b in range(batch)
     ]
-    out = outs[0] if batch == 1 else torch.cat(outs, dim=0)
-    if frame_sharded:
-        out = out[:, :, rank * local_frames : (rank + 1) * local_frames]
-    return out
+    return outs[0] if batch == 1 else torch.cat(outs, dim=0)
 
 
 # The hooks; sglang_tpu.multimodal_gen.hooks registers them.
@@ -608,13 +569,21 @@ def refuse_lora_on_packed_dit(pipeline) -> None:
         raise _packed_error("LoRA")
 
 
-def refuse_cache_dit(stage, num_inference_steps, batch) -> None:
-    """BEFORE ``DenoisingStage._maybe_enable_cache_dit``: Cache-DiT would mount on
-    the blocks, which a packed model never calls."""
-    if stage._cache_dit_requested_for_batch(batch) and _packed(
-        (stage.transformer, getattr(stage, "transformer_2", None))
+def refuse_step_caching(stage, num_inference_steps, batch) -> None:
+    """BEFORE ``DenoisingStage._maybe_enable_cache_dit``, which every request
+    reaches before its loop: step caching needs the blocks, which a packed model
+    never calls (Cache-DiT mounts on them; Spectrum and TeaCache skip them inside
+    sglang's forward)."""
+    if not _packed((stage.transformer, getattr(stage, "transformer_2", None))):
+        return
+    for name, requested in (
+        ("Cache-DiT", stage._cache_dit_requested_for_batch(batch)),
+        ("Spectrum", getattr(batch, "enable_spectrum", False)),
+        ("TeaCache", getattr(batch, "enable_teacache", False)),
     ):
-        raise ValueError(
-            "Wan megakernel: a request with Cache-DiT cannot run on the packed DiT "
-            "blocks; send it without, or restart without SGLANG_TPU_ENABLE_WAN_MEGAKERNEL"
-        )
+        if requested:
+            raise ValueError(
+                f"Wan megakernel: a request with {name} cannot run on the packed "
+                "DiT blocks; send it without, or restart without "
+                "SGLANG_TPU_ENABLE_WAN_MEGAKERNEL"
+            )

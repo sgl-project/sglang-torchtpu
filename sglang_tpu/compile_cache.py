@@ -121,9 +121,6 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         # Wan megakernel: the eager forward around the kernel (whose layout the
         # op name carries).
         "SGLANG_TPU_ENABLE_WAN_MEGAKERNEL",
-        "SGLANG_TPU_OPT_WAN_MEGAKERNEL_NONBLOCKING_KEYS",
-        "SGLANG_TPU_OPT_WAN_MEGAKERNEL_ROW_EMBED",
-        "SGLANG_TPU_OPT_WAN_MEGAKERNEL_STEP_CONSTANTS",
     }
 )
 

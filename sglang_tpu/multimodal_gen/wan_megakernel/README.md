@@ -18,9 +18,9 @@ the kernel's output is the same bits with or without it.
 | `dma_bounds_checks=False` | Compiled without Mosaic's DMA bounds checks. |
 | `semaphore_checks=False` | Compiled without Mosaic's semaphore checks. |
 
-The measurements below set all six, with `up_chunks` 8 at 1,024-row tiles. The torch
-integration that runs the kernel inside sglang (`hook.py`, with its environment switches)
-is a separate change.
+The measurements below set all six, with `up_chunks` 8 at 1,024-row tiles. Each has its
+`SGLANG_TPU_OPT_WAN_MEGAKERNEL_*` switch (`sglang_tpu/envs.py`); the recipe
+`benchmark/tpu/diffusion/wan22_a14b_megakernel.sh` sets them.
 
 ## Layout
 
@@ -30,6 +30,7 @@ is a separate change.
 | `kernel.py` | The megakernel, with four phases per layer. |
 | `tiling.py` | Tile sizes. `for_tokens` picks a request's rows per device (padding) and attention tiles. |
 | `pack.py`, `op.py` | Packing from sglang's modules, and the torch op (`cpu_export_jax_op` over a `("cfg", "sp")` mesh). |
+| `hook.py` | The sglang integration, on with `SGLANG_TPU_ENABLE_WAN_MEGAKERNEL=1`: the support check at load, packing, the forward around one op call a sample, and the refusals of weight updates, LoRA and step caching. |
 
 The four phases of a layer in `kernel.py`:
 

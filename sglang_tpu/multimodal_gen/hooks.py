@@ -76,7 +76,7 @@ WAN_MEGAKERNEL_HOOKS = [
     ),
     (
         "sglang.multimodal_gen.runtime.pipelines_core.stages.denoising.DenoisingStage._maybe_enable_cache_dit",
-        "refuse_cache_dit",
+        "refuse_step_caching",
         HookType.BEFORE,
     ),
 ]
