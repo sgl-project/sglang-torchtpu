@@ -1138,44 +1138,86 @@ def _device_row_fields(
     """The position-dependent metadata fields, as device ops only (no upload,
     no read), each a tensor of its own like the host build's. ``ring_columns``:
     build the verify ring SWA table of that width on the device."""
+    from sglang_tpu.envs import envs as tpu_envs
     from sglang_tpu.models.deepseek_v41 import device_rows
 
     # Copies: the host build's fields are graph inputs of their own, not the
     # batch's positions / cache slots.
     positions = forward_batch.positions.to(torch.int32, copy=True)
     out_cache_loc = forward_batch.out_cache_loc.to(torch.int32, copy=True)
-    token_rows, valid, token_req_pool = device_rows.token_rows(
-        host_rows=dev["host_rows"],
-        out_cache_loc=out_cache_loc,
-        req_pool_indices=dev["req_pool_indices"],
-    )
     swa_pages, window_plan = dev.get("swa_pages", tables.swa_pages), None
-    if ring_columns:
-        swa_pages = device_rows.ring_window_pages(dev["req_pool_indices"], ring_columns)
-    if window:
-        swa_pages, window_plan = device_rows.window_pages(
-            first=positions.index_select(0, dev["first_row"]),
-            counts=dev["counts"],
-            live=dev["live"],
-            slots=dev["req_pool_indices"],
-            minimum=dev["swa_minimum"],
-            columns=columns,
-            base_page=base_page,
-            requests=plan_requests,
+    if (
+        tpu_envs.SGLANG_TPU_DSV41_FUSED_DEVICE_ROWS.get()
+        and positions.device.type == "tpu"
+    ):
+        ratio_items = tuple(tables.index_pages.items())
+        outs = iter(
+            device_rows.fused_device_row_fields(
+                positions=positions,
+                out_cache_loc=out_cache_loc,
+                host_rows=dev["host_rows"],
+                req_pool_indices=dev["req_pool_indices"],
+                window=(
+                    (dev["counts"], dev["live"], dev["first_row"], dev["swa_minimum"])
+                    if window
+                    else None
+                ),
+                columns=columns,
+                base_page=base_page,
+                requests=plan_requests,
+                ring_columns=ring_columns,
+                ratios=tuple(ratio for ratio, _ in ratio_items),
+            )
         )
-        swa_pages = swa_pages.to(torch.int32)
-    low_ratio = {}
-    for ratio, index_pages in tables.index_pages.items():
-        out_loc, lengths = device_rows.low_ratio_rows(
-            ratio=ratio,
-            positions=positions,
+        token_rows, valid, token_req_pool = next(outs), next(outs), next(outs)
+        if window:
+            swa_pages = next(outs)
+            plan_type = (
+                WindowPageMoves if device_rows.page_moves_enabled() else WindowPlan
+            )
+            window_plan = plan_type(*(next(outs) for _ in range(4)))
+        elif ring_columns:
+            swa_pages = next(outs)
+        low_ratio = {
+            ratio: LowRatioMetadata(
+                out_loc=next(outs), lengths=next(outs), index_pages=index_pages
+            )
+            for ratio, index_pages in ratio_items
+        }
+    else:
+        token_rows, valid, token_req_pool = device_rows.token_rows(
+            host_rows=dev["host_rows"],
             out_cache_loc=out_cache_loc,
-            valid=valid,
-            compress_valid=valid,
+            req_pool_indices=dev["req_pool_indices"],
         )
-        low_ratio[ratio] = LowRatioMetadata(
-            out_loc=out_loc, lengths=lengths, index_pages=index_pages
-        )
+        if ring_columns:
+            swa_pages = device_rows.ring_window_pages(
+                dev["req_pool_indices"], ring_columns
+            )
+        if window:
+            swa_pages, window_plan = device_rows.window_pages(
+                first=positions.index_select(0, dev["first_row"]),
+                counts=dev["counts"],
+                live=dev["live"],
+                slots=dev["req_pool_indices"],
+                minimum=dev["swa_minimum"],
+                columns=columns,
+                base_page=base_page,
+                requests=plan_requests,
+            )
+            swa_pages = swa_pages.to(torch.int32)
+        low_ratio = {}
+        for ratio, index_pages in tables.index_pages.items():
+            out_loc, lengths = device_rows.low_ratio_rows(
+                ratio=ratio,
+                positions=positions,
+                out_cache_loc=out_cache_loc,
+                valid=valid,
+                compress_valid=valid,
+            )
+            low_ratio[ratio] = LowRatioMetadata(
+                out_loc=out_loc, lengths=lengths, index_pages=index_pages
+            )
     return dict(
         positions=positions,
         token_rows=token_rows,

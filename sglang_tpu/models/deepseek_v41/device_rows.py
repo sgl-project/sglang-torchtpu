@@ -9,11 +9,15 @@ batch layout (row counts, slots) still comes from the host. Every function gives
 the same values as its host counterpart in attention_backend / request_window.
 """
 
+import functools
 from typing import Optional, Tuple
 
 import torch
 
 from sglang_tpu.models.deepseek_v41.request_window import (
+    PAGE_MOVES,
+    RESERVED_PAGES,
+    RING_PAGES,
     SWA_PAGE_TOKENS,
     WINDOW_TOKENS,
     WindowPlan,
@@ -156,11 +160,220 @@ def _workspace_pages(
 
 def ring_window_pages(slots: torch.Tensor, columns: int) -> torch.Tensor:
     """request_window.decode_window_pages as int32 device ops, from device slots."""
-    from sglang_tpu.models.deepseek_v41.request_window import (
-        RESERVED_PAGES,
-        RING_PAGES,
-    )
-
     logical = torch.arange(columns, dtype=torch.int32, device=slots.device)
     ring = slots.to(torch.int32)[:, None] * RING_PAGES + RESERVED_PAGES
     return ring + logical[None, :] % RING_PAGES
+
+
+# SGLANG_TPU_DSV41_FUSED_DEVICE_ROWS: _device_row_fields' position-dependent math as
+# one exported JAX program. Mirrors token_rows, ring_window_pages, window_pages,
+# window_page_moves, live_plan_rows and low_ratio_rows above; keep them in step.
+def fused_device_row_fields(
+    *,
+    positions: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    host_rows: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    window: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+    columns: int,
+    base_page: int,
+    requests: Optional[int],
+    ring_columns: int,
+    ratios: Tuple[int, ...],
+) -> Tuple[torch.Tensor, ...]:
+    """``(rows, valid, req, [swa_pages, 4 window tensors], [out_loc, lengths]
+    per ratio)``; ``window`` is ``(counts, live, first_row, swa_minimum)`` or None.
+    ``swa_pages`` is the ring table (ring_columns) or the workspace table (window)."""
+    op = _build_fused_fields_op(
+        window is not None,
+        page_moves_enabled(),
+        int(columns),
+        int(base_page),
+        requests,
+        int(ring_columns),
+        tuple(ratios),
+    )
+    args = [
+        t.to(torch.int32).contiguous()
+        for t in (positions, out_cache_loc, host_rows, req_pool_indices)
+    ]
+    if window is not None:
+        counts, live, first_row, minimum = window
+        args += [
+            counts.to(torch.int32).contiguous(),
+            live.to(torch.bool).contiguous(),
+            first_row.to(torch.int32).contiguous(),
+            minimum.to(torch.int32).contiguous(),
+        ]
+    return op(*args)
+
+
+def _fused_fields_fn(window, page_moves, columns, base_page, requests, ring, ratios):
+    """The exported JAX body."""
+    import jax
+    import jax.numpy as jnp
+
+    i32 = jnp.int32
+
+    def ring_rows_j(slot, pos):
+        page = RESERVED_PAGES + slot * RING_PAGES + pos // SWA_PAGE_TOKENS % RING_PAGES
+        return page * SWA_PAGE_TOKENS + pos % SWA_PAGE_TOKENS
+
+    def keep_rows(live):
+        batch = live.shape[0]
+        if requests is None or requests >= batch:
+            return None
+        on = live.astype(i32)
+        rank = jnp.where(
+            live,
+            jnp.cumsum(on) - 1,
+            on.sum() + jnp.cumsum(1 - on) - 1,
+        )
+        rows = jnp.arange(batch, dtype=i32)
+        return jnp.zeros_like(rows).at[rank].set(rows)[:requests]
+
+    def window_fields(pos, slots, counts, live, first_row, minimum):
+        first = pos[first_row]
+        has_rows = counts > 0
+        hlow = jnp.maximum(first - WINDOW_TOKENS, 0)
+        end = first + counts
+        low = hlow // SWA_PAGE_TOKENS
+        high = (end - 1) // SWA_PAGE_TOKENS
+        width = jnp.where(has_rows, high - low + 1, 0)
+        offset = jnp.cumsum(width) - width
+        col = jnp.arange(columns, dtype=i32)[None, :]
+        inside = has_rows[:, None] & (col >= low[:, None]) & (col <= high[:, None])
+        pages = jnp.where(inside, base_page + offset[:, None] + col - low[:, None], 0)
+        keep = keep_rows(live)
+        live2 = live[:, None]
+        if page_moves:
+            lane = jnp.arange(PAGE_MOVES, dtype=i32)[None, :]
+
+            def ring_page(column):
+                return (
+                    RESERVED_PAGES + slots[:, None] * RING_PAGES + column % RING_PAGES
+                )
+
+            def workspace_page(column):
+                return jnp.take_along_axis(
+                    pages, jnp.clip(column, 0, columns - 1), axis=1
+                )
+
+            column = low[:, None] + lane
+            history_ok = (
+                live2
+                & (hlow < first)[:, None]
+                & (column <= ((first - 1) // SWA_PAGE_TOKENS)[:, None])
+            )
+            moves = [
+                jnp.where(history_ok, ring_page(column), -1),
+                jnp.where(history_ok, workspace_page(column), -1),
+            ]
+            clow = jnp.maximum(first, end - WINDOW_TOKENS)
+            column = (clow // SWA_PAGE_TOKENS)[:, None] + lane
+            commit_ok = live2 & has_rows[:, None] & (column <= high[:, None])
+            moves += [
+                jnp.where(commit_ok, workspace_page(column), -1),
+                jnp.where(commit_ok, ring_page(column), -1),
+            ]
+        else:
+            lane = jnp.arange(WINDOW_TOKENS, dtype=i32)[None, :]
+            slot = slots[:, None]
+            history = first[:, None] - WINDOW_TOKENS + lane
+            history_ok = live2 & (history >= 0) & (history >= minimum[:, None])
+            safe = jnp.maximum(history, 0)
+            page = jnp.take_along_axis(
+                pages, jnp.minimum(safe // SWA_PAGE_TOKENS, columns - 1), axis=1
+            )
+            kept = end[:, None] - WINDOW_TOKENS + lane
+            kept_ok = live2 & (kept >= first[:, None])
+            row_start = (jnp.cumsum(counts) - counts)[:, None]
+            moves = [
+                jnp.where(history_ok, ring_rows_j(slot, safe), 0),
+                jnp.where(
+                    history_ok, page * SWA_PAGE_TOKENS + safe % SWA_PAGE_TOKENS, -1
+                ),
+                jnp.where(kept_ok, row_start + kept - first[:, None], 0),
+                jnp.where(kept_ok, ring_rows_j(slot, jnp.maximum(kept, 0)), -1),
+            ]
+        if keep is not None:
+            moves = [m[keep] for m in moves]
+        return [pages] + [m.reshape(-1) for m in moves]
+
+    def common(pos, loc, hrows, slots):
+        valid = (hrows >= 0) & (loc > 0)
+        rows = jnp.where(valid, hrows, -1)
+        req = jnp.where(valid, slots[jnp.maximum(rows, 0)], 0)
+        return [rows, valid, req]
+
+    def ratio_fields(pos, loc, valid):
+        seq = pos + 1
+        outs = []
+        for ratio in ratios:
+            completes = (seq % ratio == 0) & valid
+            outs.append(jnp.where(completes, loc // ratio, -1))
+            outs.append(jnp.where(valid, seq // ratio, 0))
+        return outs
+
+    def ring_fields(slots):
+        if not ring:
+            return []
+        logical = jnp.arange(ring, dtype=i32)
+        return [
+            slots[:, None] * RING_PAGES + RESERVED_PAGES + logical[None, :] % RING_PAGES
+        ]
+
+    n_out = 3 + (5 if window else int(bool(ring))) + 2 * len(ratios)
+
+    if window:
+
+        def fn(
+            positions: jax.Array,
+            out_cache_loc: jax.Array,
+            host_rows: jax.Array,
+            req_pool_indices: jax.Array,
+            counts: jax.Array,
+            live: jax.Array,
+            first_row: jax.Array,
+            swa_minimum: jax.Array,
+        ):
+            base = common(positions, out_cache_loc, host_rows, req_pool_indices)
+            win = window_fields(
+                positions, req_pool_indices, counts, live, first_row, swa_minimum
+            )
+            return tuple(base + win + ratio_fields(positions, out_cache_loc, base[1]))
+
+    else:
+
+        def fn(
+            positions: jax.Array,
+            out_cache_loc: jax.Array,
+            host_rows: jax.Array,
+            req_pool_indices: jax.Array,
+        ):
+            base = common(positions, out_cache_loc, host_rows, req_pool_indices)
+            return tuple(
+                base
+                + ring_fields(req_pool_indices)
+                + ratio_fields(positions, out_cache_loc, base[1])
+            )
+
+    fn.__annotations__["return"] = tuple[(jax.Array,) * n_out]
+    return fn
+
+
+@functools.lru_cache(maxsize=None)
+def _build_fused_fields_op(
+    window, page_moves, columns, base_page, requests, ring, ratios
+):
+    from sglang_tpu.pallas_jax_op import cpu_export_jax_op
+
+    fn = _fused_fields_fn(
+        window, page_moves, columns, base_page, requests, ring, ratios
+    )
+    tag = (
+        f"w{int(window)}m{int(page_moves)}_c{columns}_b{base_page}"
+        f"_q{'all' if requests is None else requests}_g{ring}"
+        f"_r{'_'.join(map(str, ratios)) or 'none'}"
+    )
+    return cpu_export_jax_op(f"sglang_tpu_pallas::dsv41_fused_device_rows_{tag}", fn)

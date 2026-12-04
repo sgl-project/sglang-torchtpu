@@ -506,6 +506,9 @@ class TpuEnvs:
     # every Nth hit and raises if the cached layout differs (debug).
     SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE = EnvBool(False)
     SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY = EnvInt(0)
+    # DSV4.1 spec device rows: build the position-dependent fields as one exported JAX
+    # program (device_rows.fused_device_row_fields) instead of ~55 deferred eager ops.
+    SGLANG_TPU_DSV41_FUSED_DEVICE_ROWS = EnvBool(False)
     # DSV4.1: the upstream Rust radix TreeCore with its native core on the host
     # (sglang_tpu/rust_tree_core.py) instead of the Python TreeCore.
     SGLANG_TPU_DSV41_RUST_TREE_CORE = EnvBool(False)
