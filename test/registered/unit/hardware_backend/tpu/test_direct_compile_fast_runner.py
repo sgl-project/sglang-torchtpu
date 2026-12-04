@@ -50,6 +50,15 @@ _CHILD = textwrap.dedent(
         sys.modules["zstandard"] = mock.MagicMock(name="zstandard")
 
     import torch
+    import torch._dynamo
+
+    # The real torch_tpu registers the "tpu" torch.compile backend; the stub does not.
+    # On a TPU host sglang still selects the TPU platform and names that backend in
+    # import-time @torch.compile decorators (disabled on TPU, but looked up anyway),
+    # so register a placeholder for those lookups.
+    if "tpu" not in torch._dynamo.list_backends(exclude_tags=()):
+        torch._dynamo.register_backend(name="tpu")(lambda gm, example_inputs: gm.forward)
+
     from jax import tree_util
     from sglang_tpu.compilation import direct_compile as dc
     from sglang_tpu.envs import envs as tpu_envs
