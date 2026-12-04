@@ -825,6 +825,9 @@ def _get_b1_moe_b2_rpad_k2_op(
     rpa_sliding_window_a: int | None = None,
     rpa_sliding_window_b: int | None = None,
     scalar_cfg: tuple = _K2_DEFAULT_SCALARS,
+    final_norm_only_b: bool = False,
+    final_eps_b: float = 1e-5,
+    final_scale_input_b: bool = False,
 ) -> Callable:
     """Shared cached custom-op factory for K=2 fused two-layer Step (c) superkernels (<= 57 args)."""
     if world_size not in SUPPORTED_WORLD_SIZES:
@@ -833,6 +836,9 @@ def _get_b1_moe_b2_rpad_k2_op(
         )
     if kv_pack_bd4:
         kv_pack_dense2 = False
+    eff_fn_b = bool(final_norm_only_b)
+    eff_feps_b = float(final_eps_b) if eff_fn_b else 1e-5
+    eff_fsc_b = bool(final_scale_input_b) if eff_fn_b else False
     eff_sw_a = (
         int(rpa_sliding_window_a)
         if (rpa_sliding_window_a is not None and int(rpa_sliding_window_a) > 0)
@@ -886,6 +892,9 @@ def _get_b1_moe_b2_rpad_k2_op(
         eff_sw_a,
         eff_sw_b,
         sc_norm,
+        eff_fn_b,
+        eff_feps_b,
+        eff_fsc_b,
     )
     op = cache.get(key)
     if op is not None:
@@ -1021,6 +1030,15 @@ def _get_b1_moe_b2_rpad_k2_op(
                     kv_pack_dense2=bool(kv_pack_dense2),
                     kv_pack_bd4=bool(kv_pack_bd4),
                     replica_cost_mode=str(replica_cost_mode),
+                    **(
+                        {
+                            "final_norm_only_b": True,
+                            "final_eps_b": eff_feps_b,
+                            "final_scale_input_b": eff_fsc_b,
+                        }
+                        if eff_fn_b
+                        else {}
+                    ),
                 )
 
             rtag = "r16" if bf16_router else "r32"
@@ -1033,23 +1051,26 @@ def _get_b1_moe_b2_rpad_k2_op(
                 f"{'_db' if has_distribution_b else ''}"
             )
             rpatag = f"_r{int(bool(has_rope_a))}{int(bool(has_rope_b))}"
+            fntag = "_fn" if eff_fn_b else ""
             swtag = (
                 f"_{f'sw{eff_sw_a}' if eff_sw_a > 0 else 'full'}"
-                f"_{f'sw{eff_sw_b}' if eff_sw_b > 0 else 'full'}"
+                f"_{'fnorm' if eff_fn_b else (f'sw{eff_sw_b}' if eff_sw_b > 0 else 'full')}"
             )
             cfg_sig = hashlib.sha1(
-                repr((eff_rmode_a, eff_rmode_b, sc_norm)).encode("utf-8")
+                repr(
+                    (eff_rmode_a, eff_rmode_b, sc_norm, eff_fn_b, eff_feps_b, eff_fsc_b)
+                ).encode("utf-8")
             ).hexdigest()[:8]
             op_name = (
                 f"sglang_tpu_pallas::{op_prefix}_tp{world_size}_{rtag}_rep{num_replicas}"
-                f"_{replica_cost_mode}{stag}{ftag}{ltag}{d2tag}{htag}{rpatag}{swtag}_{cfg_sig}"
+                f"_{replica_cost_mode}{stag}{ftag}{ltag}{d2tag}{htag}{rpatag}{fntag}{swtag}_{cfg_sig}"
             )
             op = _export_superkernel_op(
                 op_name,
                 world_size,
                 tensor_names,
                 _K2_STATIC_SPECS,
-                4,
+                2 if eff_fn_b else 4,
                 _local_step_c_k2,
             )
             cache[key] = op
@@ -1076,6 +1097,9 @@ def get_b1_moe_b2_rpad_k2_chip_sharded_op(
     rpa_sliding_window_a: int | None = None,
     rpa_sliding_window_b: int | None = None,
     scalar_cfg: tuple = _K2_DEFAULT_SCALARS,
+    final_norm_only_b: bool = False,
+    final_eps_b: float = 1e-5,
+    final_scale_input_b: bool = False,
 ) -> Callable:
     """Return cached TorchTPU custom op for K=2 chip-sharded 2-scope Step (c) superkernel."""
     return _get_b1_moe_b2_rpad_k2_op(
@@ -1100,6 +1124,9 @@ def get_b1_moe_b2_rpad_k2_chip_sharded_op(
         rpa_sliding_window_a=rpa_sliding_window_a,
         rpa_sliding_window_b=rpa_sliding_window_b,
         scalar_cfg=scalar_cfg,
+        final_norm_only_b=final_norm_only_b,
+        final_eps_b=final_eps_b,
+        final_scale_input_b=final_scale_input_b,
     )
 
 

@@ -12255,3 +12255,273 @@ def test_wave55_w71_b384_aot_race_and_dispatch(capsys):
             replicated=False,
             pending_step_c_kv_writes=[],
         ) is None
+
+
+def test_wave56_w72_k2_fnorm_ops_and_br_cap():
+    """Verify Wave-56 (w72) K2_fnorm L60+L61 op/model wiring, br_cap B=384 sharded bridge lift, and R<=16 slab cap."""
+    from types import SimpleNamespace
+    from unittest import mock
+
+    import torch
+
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models import muse_spark as ms_mod
+    from sglang_tpu.models.muse_spark import (
+        MuseSparkDecoderLayer,
+        MuseSparkTextModel,
+        RowParallelLinear,
+    )
+    from sglang_tpu.muse_megakernel.decode import b1_moe_ops
+
+    # 1. b1_moe_ops K2_fnorm export: 2 outputs, <= 57 args, distinct _fn op name & cache key
+    captured: list[tuple[str, int, int, int]] = []
+
+    def _fake_export(op_name, ws, t_names, s_specs, n_out, _fn):
+        assert len(t_names) + len(s_specs) <= 64
+        captured.append((op_name, len(t_names), len(s_specs), n_out))
+        return lambda *a: a
+
+    with (
+        mock.patch.dict(b1_moe_ops._B1_MOE_B2_K2_RPAD_OPS, {}, clear=True),
+        mock.patch.object(b1_moe_ops, "_export_superkernel_op", side_effect=_fake_export),
+    ):
+        op_std = b1_moe_ops.get_b1_moe_b2_rpad_k2_chip_sharded_op(
+            16,
+            num_replicas=4,
+            has_spec_slot=True,
+            has_rope_a=True,
+            has_rope_b=False,
+            has_free_params=True,
+            has_layer_idx=True,
+            kv_pack_bd4=True,
+            rpa_mode_str_a="tp16,w8",
+            rpa_mode_str_b="tp16,w8",
+            rpa_sliding_window_a=2047,
+            rpa_sliding_window_b=None,
+            final_norm_only_b=False,
+        )
+        op_fn1 = b1_moe_ops.get_b1_moe_b2_rpad_k2_chip_sharded_op(
+            16,
+            num_replicas=4,
+            has_spec_slot=True,
+            has_rope_a=True,
+            has_rope_b=False,
+            has_free_params=True,
+            has_layer_idx=True,
+            kv_pack_bd4=True,
+            rpa_mode_str_a="tp16,w8",
+            rpa_mode_str_b="tp16,w8",
+            rpa_sliding_window_a=2047,
+            rpa_sliding_window_b=None,
+            final_norm_only_b=True,
+            final_eps_b=1e-6,
+            final_scale_input_b=True,
+        )
+        op_fn2 = b1_moe_ops.get_b1_moe_b2_rpad_k2_chip_sharded_op(
+            16,
+            num_replicas=4,
+            has_spec_slot=True,
+            has_rope_a=True,
+            has_rope_b=False,
+            has_free_params=True,
+            has_layer_idx=True,
+            kv_pack_bd4=True,
+            rpa_mode_str_a="tp16,w8",
+            rpa_mode_str_b="tp16,w8",
+            rpa_sliding_window_a=2047,
+            rpa_sliding_window_b=None,
+            final_norm_only_b=True,
+            final_eps_b=1e-6,
+            final_scale_input_b=True,
+        )
+        assert op_fn1 is op_fn2 and op_fn1 is not op_std
+        assert len(captured) == 2
+        assert captured[0][3] == 4 and "_fn_" not in captured[0][0]
+        assert captured[1][3] == 2 and "_fn_" in captured[1][0] and captured[1][1] + captured[1][2] <= 64
+
+    # 2. _maybe_forward_step_c_k2 L60+L61 K2_fnorm dispatch (B=256 only; B=128 declined)
+    def _mk_layer(lid: int):
+        lyr = object.__new__(MuseSparkDecoderLayer)
+        lyr.__dict__["_modules"] = {}
+        lyr.__dict__["_buffers"] = {}
+        lyr.__dict__["_w9_b1_moe_b2_superkernel"] = True
+        lyr.__dict__["_w8_bridge_qkv_epi"] = True
+        o_proj = object.__new__(RowParallelLinear)
+        o_proj.tp_size = 8
+        o_proj.reduce_results = True
+        o_proj.bias = None
+        sa = SimpleNamespace(
+            o_proj=o_proj,
+            _o_proj_w8k=torch.zeros((1024, 8192), dtype=torch.int8),
+            _w9_wo_tp2_w8k=torch.zeros((8192, 4096), dtype=torch.int8),
+            _o_proj_scale=torch.ones((8192,), dtype=torch.float32),
+            rotary_emb=object(),
+            decode_attn_gate_fuse=True,
+            norm_eps=1e-5,
+            query_scale=1.0,
+            attn=SimpleNamespace(layer_id=lid, sliding_window_size=2047, scaling=0.0625),
+            _buffers={
+                "_w7_wqkv_w8k": torch.zeros((8192, 1280), dtype=torch.int8),
+                "_w7_wgate_w8k": torch.zeros((8192, 1024), dtype=torch.int8),
+                "_w7_sqkv": torch.ones((1280,), dtype=torch.float32),
+                "_w7_sgate": torch.ones((1024,), dtype=torch.float32),
+            },
+        )
+        bias_buf = torch.zeros((1, 256), dtype=torch.float32)
+        norm_buf = torch.ones((1, 4096), dtype=torch.float32)
+        mlp = SimpleNamespace(
+            tp_size=8,
+            router_multiplier=1.0,
+            pre_expert_norm=SimpleNamespace(eps=1e-5, scale_input=False, gain=lambda: torch.ones((4096,), dtype=torch.float32)),
+            experts=SimpleNamespace(
+                w13_weight=SimpleNamespace(dtype=torch.float4_e2m1fn_x2, ndim=3, shape=(32, 4096, 4096)),
+                w13_weight_scale=SimpleNamespace(dtype=torch.bfloat16, ndim=3, shape=(32, 8, 8192)),
+                w2_weight=SimpleNamespace(dtype=torch.float4_e2m1fn_x2, ndim=3, shape=(32, 4096, 2048)),
+                w2_weight_scale=SimpleNamespace(dtype=torch.bfloat16, ndim=3, shape=(32, 8, 4096)),
+            ),
+            _fused_decode_mode="sparse",
+            _fused_decode_op=object(),
+            _fused_decode_batches=(64, 128, 256, 384),
+            _fused_decode_rank=torch.tensor([0], dtype=torch.int32),
+            _fused_decode_num_replicas=0,
+            _fused_decode_has_spec_slot=False,
+            _fused_decode_replica_cost_mode="tiles",
+            _fused_decode_block=512,
+            _free_params_for_batch=lambda _b: None,
+            _bias_2d=lambda b=bias_buf: b,
+            _norm_2d=lambda n=norm_buf: n,
+            fuses_pre_gather=lambda _b, decode=False: False,
+            fuses_post_gather=lambda _b, decode=False: False,
+            _buffers={
+                "_w8_wpre_pair_w8k": torch.zeros((8192, 2048), dtype=torch.int8),
+                "_w8_spre_pair": torch.full((2048,), 0.02, dtype=torch.float32),
+                "_w7_wpre_w8k": torch.zeros((8192, 2048), dtype=torch.int8),
+                "_w7_spre": torch.full((2048,), 0.02, dtype=torch.float32),
+                "_w7_wrouter_km": torch.zeros((8192, 256), dtype=torch.bfloat16),
+                "_w9_wpost_pair_w8k": torch.zeros((4096, 4096), dtype=torch.int8),
+                "_w9_spost_pair": torch.full((4096,), 0.02, dtype=torch.float32),
+                "_w7_wpost_w8k": torch.zeros((4096, 4096), dtype=torch.int8),
+                "_w7_spost": torch.full((4096,), 0.02, dtype=torch.float32),
+                "_decode_fp4_w1": SimpleNamespace(dtype=torch.float4_e2m1fn_x2, ndim=3, shape=(48, 4096, 4096)),
+                "_decode_fp4_s1": SimpleNamespace(dtype=torch.bfloat16, ndim=3, shape=(48, 8, 8192)),
+                "_decode_fp4_w2": SimpleNamespace(dtype=torch.float4_e2m1fn_x2, ndim=3, shape=(48, 4096, 2048)),
+                "_decode_fp4_s2": SimpleNamespace(dtype=torch.bfloat16, ndim=3, shape=(48, 8, 4096)),
+            },
+        )
+        lyr.__dict__["_decode_col_bridges"] = 3
+        lyr.__dict__["_modules"] = {
+            "self_attn": sa,
+            "mlp": mlp,
+            "input_layernorm": SimpleNamespace(eps=1e-5, scale_input=False, gain=lambda: torch.ones((8192,), dtype=torch.float32)),
+            "post_attention_layernorm": SimpleNamespace(eps=1e-8),
+            "post_attention_residual_gate": SimpleNamespace(alpha=torch.ones((8192,), dtype=torch.float32), beta=torch.ones((8192,), dtype=torch.float32)),
+            "pre_feedforward_layernorm": SimpleNamespace(eps=1e-5, scale_input=False, gain=lambda: torch.ones((8192,), dtype=torch.float32)),
+            "post_feedforward_layernorm": SimpleNamespace(eps=1e-8, scale_input=True, gain=lambda: torch.ones((8192,), dtype=torch.float32)),
+            "post_feedforward_residual_gate": SimpleNamespace(alpha=torch.ones((8192,), dtype=torch.float32), beta=torch.ones((8192,), dtype=torch.float32)),
+        }
+        return lyr
+
+    l60, l61 = _mk_layer(60), _mk_layer(61)
+    model_norm = SimpleNamespace(eps=1e-6, scale_input=True, gain=lambda: torch.ones((8192,), dtype=torch.float32))
+    for lyr, nln in ((l60, l61.input_layernorm), (l61, model_norm)):
+        lyr._buffers["_w9_step_c_vecs_f32_chip"] = MuseSparkTextModel._pack_step_c_vecs_f32_torch(
+            lyr, nln, l61.self_attn, replicated=False
+        )
+    assert l61._buffers["_w9_step_c_vecs_f32_chip"] is not None
+
+    # R <= 16 (+16 groups) accepted cleanly under allow_eplb=True
+    with mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_ALLOW_PREFILL_EPLB, "get", return_value=True):
+        assert l60._can_run_b1_moe_superkernel(256, tp=8, is_dec_step=True, replicated=False) is True
+
+    m = object.__new__(MuseSparkTextModel)
+    m.start_layer = 0
+    m.end_layer = 62
+    m.layers = [None] * 60 + [l60, l61]
+    m.norm = model_norm
+    m.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    m._capture_slots_by_layer = {}
+    m.__dict__["_w20_step_c_k2_chip_ready"] = True
+
+    fb = SimpleNamespace(forward_mode=SimpleNamespace(is_decode=lambda: True), capture_hidden_mode=None)
+    ctx_seen = []
+
+    def _fake_ctx(next_attn, _fb, *, n_tok, tp, allow_large_b=None):
+        ctx_seen.append(next_attn.attn.layer_id)
+        return dict(
+            backend=SimpleNamespace(_swa_layer_groups=None),
+            md=SimpleNamespace(swa_page_indices=None),
+            rpa_mode_str="tp8,w8",
+            sw=2049,
+            kv_cache=torch.zeros((8, 256, 1, 4, 128), dtype=torch.int8),
+            kv_layer_idx=None,
+            kv_lens=torch.full((n_tok,), 100, dtype=torch.int32),
+            page_indices=torch.arange(8, dtype=torch.int32),
+            cu_q_lens=torch.arange(n_tok + 1, dtype=torch.int32),
+            cu_kv_lens=torch.arange(n_tok + 1, dtype=torch.int32) * 100,
+            distribution=torch.tensor([n_tok, n_tok, n_tok], dtype=torch.int32),
+            dense2=True,
+            bd4=False,
+        )
+
+    op_kwargs_seen = []
+
+    def _fake_get_op(*_a, **kw):
+        op_kwargs_seen.append(kw)
+        def _run(*args):
+            return torch.full((256, 8192), 3.0, dtype=torch.bfloat16), torch.zeros((256, 1, 4, 128), dtype=torch.int8)
+        return _run
+
+    pending: list = []
+    with (
+        mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_SUPERKERNEL, "get", return_value=True),
+        mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_K2, "get", return_value=True),
+        mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_ALLOW_PREFILL_EPLB, "get", return_value=True),
+        mock.patch("sglang_tpu.models.muse_spark._can_use_bridge_qkv_epi", return_value=True),
+        mock.patch.object(MuseSparkDecoderLayer, "_resolve_step_c_rpa_context", side_effect=_fake_ctx),
+        mock.patch.object(b1_moe_ops, "get_b1_moe_b2_rpad_k2_chip_sharded_op", side_effect=_fake_get_op),
+    ):
+        # B=128 K2_fnorm declined cleanly (3-scope required)
+        assert m._maybe_forward_step_c_k2(
+            layer_idx=60,
+            stream=torch.zeros((32, 8192), dtype=torch.float32),
+            carried_gated=torch.zeros((128, 1024), dtype=torch.bfloat16),
+            forward_batch=fb,
+            cos_sin_step=torch.zeros((128, 2, 128), dtype=torch.float32),
+            n_tok=128,
+            replicated=False,
+            pending_step_c_kv_writes=pending,
+        ) is None
+        # B=256 L60+L61 dispatches K2_fnorm with model.norm eps/scale_input & enqueues ONLY L61 KV write
+        out_hid, out_g = m._maybe_forward_step_c_k2(
+            layer_idx=60,
+            stream=torch.zeros((64, 8192), dtype=torch.float32),
+            carried_gated=torch.zeros((256, 1024), dtype=torch.bfloat16),
+            forward_batch=fb,
+            cos_sin_step=torch.zeros((256, 2, 128), dtype=torch.float32),
+            n_tok=256,
+            replicated=False,
+            pending_step_c_kv_writes=pending,
+        )
+        assert out_hid.shape == (256, 8192) and out_g is None
+        assert len(pending) == 1 and ctx_seen == [61]
+        assert op_kwargs_seen[-1]["final_norm_only_b"] is True
+        assert op_kwargs_seen[-1]["final_eps_b"] == 1e-6 and op_kwargs_seen[-1]["final_scale_input_b"] is True
+        assert op_kwargs_seen[-1]["has_rope_b"] is False
+
+    # 3. _active_w7_bridges automatically lifts br_cap=384 for sharded_stream under DECODE_B384=1
+    fb_w7 = SimpleNamespace(forward_mode=ms_mod.ForwardMode.DECODE)
+    with (
+        mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_B384, "get", return_value=True),
+        mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_VERIFY_BRIDGE_LIFT, "get", return_value=False),
+        mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_BRIDGE_MAX_TOKENS, "get", return_value=0),
+        mock.patch.dict("os.environ", {"WORLD_SIZE": "8"}),
+        mock.patch("sglang.srt.runtime_context.get_forward", return_value=SimpleNamespace(sp_active=False)),
+    ):
+        assert l60._active_w7_bridges(
+            384, fb_w7, is_dec_step=True, next_input_layernorm=l61.input_layernorm,
+            next_layer_attn=l61.self_attn, sharded_stream=True,
+        ) == (2, 3)
+        assert l60._active_w7_bridges(
+            384, fb_w7, is_dec_step=True, next_input_layernorm=l61.input_layernorm,
+            next_layer_attn=l61.self_attn, sharded_stream=False,
+        ) == (0, 0)
