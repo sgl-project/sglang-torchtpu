@@ -6306,13 +6306,18 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         and q_size % 256 == 0
     )
     sub_n_tp8_512 = bool(
-        (wg_one_buf or (is_fp8_q and tp_deg == 8 and c_k == 512))
+        (wg_one_buf or (is_fp8_q and tp_deg == 8 and c_k in (512, 1024)))
         and q_size >= 512
         and q_size % 512 == 0
     )
     sub_n_qkv = 256 if sub_n_tp16_256 else (512 if sub_n_tp8_512 else 0)
     qkv_col_outer = bool(sub_n_qkv > 0 and t_blk % 256 == 0)
-    sub_n_gate = 0 if qkv_col_outer else sub_n_qkv
+    sub_n_gate = (
+        sub_n_qkv
+        if (qkv_col_outer and tp_deg == 8 and q_size > 512)
+        else (0 if qkv_col_outer else sub_n_qkv)
+    )
+    gate_col_outer = bool(qkv_col_outer and sub_n_gate > 0)
     if qkv_col_outer:
         tm_eff = 256
     elif sub_n_qkv == 256:
@@ -6330,12 +6335,13 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         and c_k >= 1024
         and use_native_x
         and not wg_one_buf
+        and not qkv_col_outer
         and t_blk % tm_eff == 0
     )
     if inline_gate:
         tm_gate = tm_eff
     elif qkv_col_outer:
-        tm_gate = 512 if t_blk % 512 == 0 else 256
+        tm_gate = 1024 if t_blk % 1024 == 0 else (512 if t_blk % 512 == 0 else 256)
     elif sub_n_gate == 512 and t_blk == 512:
         tm_gate = 512
     elif sub_n_gate > 0:
@@ -6748,30 +6754,46 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             else:
                 w_g_tile = wg_ref[:, :]
             wg_sc_vec = wg_sc_ref[:, :]
-            for m0 in range(0, t_blk, tm_gate):
-                m1 = m0 + tm_gate
-                if sub_n_gate > 0:
-                    for c0 in range(0, q_size, sub_n_gate):
-                        c1 = c0 + sub_n_gate
+            if gate_col_outer:
+                for c0 in range(0, q_size, sub_n_gate):
+                    c1 = c0 + sub_n_gate
+                    w_g_sub = w_g_tile[:, c0:c1]
+                    wg_sc_sub = wg_sc_vec[:, c0:c1]
+                    for m0 in range(0, t_blk, tm_gate):
+                        m1 = m0 + tm_gate
+                        g_out_ref[m0:m1, c0:c1] = (
+                            jnp.dot(
+                                x_vmem[m0:m1, :],
+                                w_g_sub,
+                                preferred_element_type=jnp.float32,
+                            )
+                            * wg_sc_sub
+                        ).astype(jnp.bfloat16)
+            else:
+                for m0 in range(0, t_blk, tm_gate):
+                    m1 = m0 + tm_gate
+                    if sub_n_gate > 0:
+                        for c0 in range(0, q_size, sub_n_gate):
+                            c1 = c0 + sub_n_gate
+                            g_acc = (
+                                jnp.dot(
+                                    x_vmem[m0:m1, :],
+                                    w_g_tile[:, c0:c1],
+                                    preferred_element_type=jnp.float32,
+                                )
+                                * wg_sc_vec[:, c0:c1]
+                            )
+                            g_out_ref[m0:m1, c0:c1] = g_acc.astype(jnp.bfloat16)
+                    else:
                         g_acc = (
                             jnp.dot(
                                 x_vmem[m0:m1, :],
-                                w_g_tile[:, c0:c1],
+                                w_g_tile,
                                 preferred_element_type=jnp.float32,
                             )
-                            * wg_sc_vec[:, c0:c1]
+                            * wg_sc_vec
                         )
-                        g_out_ref[m0:m1, c0:c1] = g_acc.astype(jnp.bfloat16)
-                else:
-                    g_acc = (
-                        jnp.dot(
-                            x_vmem[m0:m1, :],
-                            w_g_tile,
-                            preferred_element_type=jnp.float32,
-                        )
-                        * wg_sc_vec
-                    )
-                    g_out_ref[m0:m1, :] = g_acc.astype(jnp.bfloat16)
+                        g_out_ref[m0:m1, :] = g_acc.astype(jnp.bfloat16)
 
         @pl.when((blk == num_blk - 1) & (idx == tp_deg - 1))
         def _drain_all():
@@ -6938,6 +6960,8 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         + ("_io" if grid_idx_outer else "")
         + (f"_snq{sub_n_qkv}_sng{sub_n_gate}" if sub_n_qkv or sub_n_gate else "")
         + ("_co" if qkv_col_outer else "")
+        + ("_gco" if gate_col_outer else "")
+        + (f"_tg{tm_gate}" if tm_gate >= 1024 else "")
         + ("_ig" if inline_gate else "")
         + ("_wg1" if wg_one_buf else "")
         + ("" if use_rope else "_nope"),
