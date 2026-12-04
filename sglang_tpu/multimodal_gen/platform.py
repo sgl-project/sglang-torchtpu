@@ -140,13 +140,13 @@ class TpuOOTPlatform(TpuPlatform):
         # collectives in one program. A whole-DiT program needs too much
         # scratch, so only regions. The ranks must run identical programs: the
         # fused collectives otherwise hang or exchange the wrong data.
-        try:
-            from torch_tpu._internal.distributed.spmd_util import spmd_safe
-        except ImportError:
-            # A private API: without it, regions keep split collectives.
+        tpu_dist = getattr(getattr(torch, "tpu", None), "distributed", None)
+        spmd_safe = getattr(tpu_dist, "spmd_safe", None)
+        if spmd_safe is None:
+            # Older torch_tpu without spmd_safe: regions keep split collectives.
             logger.warning_once(
-                "torch_tpu has no spmd_safe; regional-compile programs keep "
-                "their collectives split."
+                "torch.tpu.distributed has no spmd_safe; regional-compile "
+                "programs keep their collectives split."
             )
             return None
 
