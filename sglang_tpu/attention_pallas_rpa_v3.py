@@ -841,11 +841,13 @@ def _invoke_v3_kernel(
             and sw2048_fuse_env.get()
         ):
             prefill_opts.add("sw2048_fuse")
-        topk_slices = (
+        raw_ptk = (
             int(topk_slices_override)
             if topk_slices_override is not None
             else int(envs.SGLANG_TPU_RPA_V3_PREFILL_TOPK_SLICES.get())
         )
+        static_sink_only_slices = -raw_ptk if raw_ptk < 0 else 0
+        topk_slices = 0 if raw_ptk < 0 else raw_ptk
         topk_qstride = int(envs.SGLANG_TPU_RPA_V3_PREFILL_TOPK_QSTRIDE.get())
         topk_fast_env = getattr(
             envs, "SGLANG_TPU_RPA_V3_PREFILL_TOPK_FAST", None
@@ -942,6 +944,28 @@ def _invoke_v3_kernel(
                     )
                 elif topk_qstride in (4, 8):
                     extra["_prefill_topk_k1_bq"] = 16384
+        elif (
+            static_sink_only_slices > 0
+            and is_lc_full
+            and "prefix_fast" in prefill_opts
+        ):
+            if (
+                is_tp16_sq_target
+                and use_w9_preset
+                and "nogqa8" not in eff_lc_toks
+                and "nogqa8" not in raw_all_toks
+                and "nogqa8" not in all_prefill_toks
+                and "full_nogqa8" not in raw_all_toks
+            ):
+                prefill_opts.add("gqa8")
+            extra["_prefill_topk_static_sink_slices"] = static_sink_only_slices
+            topk_tail_local_val = (
+                int(topk_tail_local_env.get())
+                if topk_tail_local_env is not None
+                else 0
+            )
+            if topk_tail_local_val > 0:
+                extra["_prefill_topk_tail_local"] = topk_tail_local_val
     else:
         if mixed_blocks:
             extra["m_block_sizes"] = mixed_blocks
@@ -1157,28 +1181,35 @@ def _skip_decode_spec(spec: RpaKernelSpec) -> RpaKernelSpec:
 
 
 def _with_topk_slices(spec: RpaKernelSpec, ptk: int) -> RpaKernelSpec:
-    """``spec`` overriding ``_prefill_topk_slices`` for one per-layer setting."""
+    """``spec`` overriding ``_prefill_topk_slices`` (or static sink ``< 0``) for one per-layer setting."""
+    ptk_i = int(ptk)
+    ptk_tag = f"ssink{-ptk_i}" if ptk_i < 0 else f"ptk{ptk_i}"
     return dataclasses.replace(
         spec,
-        op_name=f"{spec.op_name}_ptk{int(ptk)}",
+        op_name=f"{spec.op_name}_{ptk_tag}",
         invoke_kernel=functools.partial(
-            spec.invoke_kernel, topk_slices_override=int(ptk)
+            spec.invoke_kernel, topk_slices_override=ptk_i
         ),
     )
 
 
 def _parse_prefill_topk_per_layer() -> tuple[int, ...]:
-    """Parse ``SGLANG_TPU_RPA_V3_PREFILL_TOPK_PER_LAYER`` into validated ints."""
+    """Parse ``SGLANG_TPU_RPA_V3_PREFILL_TOPK_PER_LAYER`` into validated ints.
+
+    Positive values must be multiples of 4 (dynamic K1+S2 top-k slices), 0 runs
+    dense, and negative values ``-sk`` select K1-free static-sink + tail-local
+    (first ``sk`` 128-token sink half-slices in block 0 plus ``tail_local``).
+    """
     raw_env = getattr(envs, "SGLANG_TPU_RPA_V3_PREFILL_TOPK_PER_LAYER", None)
     raw = raw_env.get().strip() if raw_env is not None else ""
     if not raw:
         return ()
     vals = tuple(int(tok.strip()) for tok in raw.split(",") if tok.strip())
     for val in vals:
-        if val < 0 or (val > 0 and val % 4 != 0):
+        if val > 0 and val % 4 != 0:
             raise ValueError(
-                "SGLANG_TPU_RPA_V3_PREFILL_TOPK_PER_LAYER values must be 0 or "
-                f"positive multiples of 4; got {vals}"
+                "SGLANG_TPU_RPA_V3_PREFILL_TOPK_PER_LAYER positive values must "
+                f"be multiples of 4 (0=dense, <0=-sink_slices); got {vals}"
             )
     return vals
 
