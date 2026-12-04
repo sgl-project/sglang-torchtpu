@@ -49,6 +49,9 @@ from sglang_tpu.kernels.decode_collective_bridges_w8 import (
     _signal_barrier,
     _wait_barrier,
 )
+from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_routing import (
+    pack_active_tokens_smem,
+)
 from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_sparse import (
     SparseDecodeConfig,
     build_muse_sparse_scratch_shapes,
@@ -63,6 +66,64 @@ from sglang_tpu.muse_megakernel.decode.b1_moe_kernel import (
     _alias_wo_buf,
     _unpack_muse_sparse_scratch,
 )
+
+def _zero_muse_sparse_buffers_only(
+    plan_res,
+    *,
+    accum_3d,
+    io_3d_buf,
+    accum_2d,
+    batch_size: int,
+    cfg: SparseDecodeConfig,
+) -> None:
+    """Zero MoE accumulators/staging buffers when SMEM bucket packing already ran in B1 D2D2."""
+    from jax import lax
+    from jax.experimental import pallas as pl
+
+    if plan_res.is_dense:
+        for s_col in range(0, _H, 1024):
+            accum_2d[:, pl.ds(s_col, 1024)] = jnp.zeros(
+                (batch_size, 1024), dtype=jnp.float32
+            )
+        return
+
+    tile_m = cfg.tile_m
+    if (cfg.fast_b64_epi_pro and batch_size <= 64) or (
+        cfg.fast_gs and batch_size <= 256
+    ):
+        z_chunk = min(batch_size, 32)
+        z_acc = jnp.zeros((z_chunk, 32, 128), dtype=jnp.float32)
+        for r0 in range(0, batch_size, z_chunk):
+            accum_3d[pl.ds(r0, z_chunk), :, :] = z_acc
+        if cfg.fast_gs:
+            accum_3d[pl.ds(batch_size, 1), :, :] = jnp.zeros(
+                (1, 32, 128), dtype=jnp.float32
+            )
+        z_io_chunk = min(tile_m, 32)
+        z_io = jnp.zeros((z_io_chunk, 32, 128), dtype=jnp.bfloat16)
+        for r0 in range(0, tile_m, z_io_chunk):
+            io_3d_buf[pl.ds(r0, z_io_chunk), :, :] = z_io
+    else:
+        zero_rc = min(batch_size, 8)
+        zeros_acc = jnp.zeros((zero_rc, 32, 128), dtype=jnp.float32)
+
+        def _zero_acc_chunk(ci, _):
+            accum_3d[pl.ds(ci * zero_rc, zero_rc), :, :] = zeros_acc
+            return _
+
+        lax.fori_loop(0, batch_size // zero_rc, _zero_acc_chunk, jnp.int32(0))
+        if cfg.fast_gs:
+            accum_3d[pl.ds(batch_size, 1), :, :] = jnp.zeros(
+                (1, 32, 128), dtype=jnp.float32
+            )
+        zeros_io = jnp.zeros((8, 32, 128), dtype=jnp.bfloat16)
+
+        def _zero_io_chunk(ci, _):
+            io_3d_buf[pl.ds(ci * 8, 8), :, :] = zeros_io
+            return _
+
+        lax.fori_loop(0, tile_m // 8, _zero_io_chunk, jnp.int32(0))
+
 
 # Wave-59 3-scope (B>=256, r_pair>=32) static FP8 bridge scales:
 # - Lever 1 (pre_exp_norm -> packed (B, 8, 128) i32 FP8 ag_exp): 1/16 gives 6.12 sigma headroom
@@ -1844,7 +1905,18 @@ def _b1_moe_b2_chip_sharded_impl(
                     skip_stream_store=True,
                     early_router_and_log_ag=True,
                     during_ag_exp_ici_fn=_during_ag_exp_ici_b3,
-                    during_ag_exp_d2d2_fn=None,
+                    during_ag_exp_d2d2_fn=(
+                        lambda: (
+                            None
+                            if plan_holder_b3[0].is_dense
+                            else pack_active_tokens_smem(
+                                rows,
+                                msc_s12["r_scratch"],
+                                has_replicas=plan_holder_b3[0].has_replicas,
+                                fast_gs=cfg.fast_gs,
+                            )
+                        )
+                    ),
                     out_expert_3d_ref=msc_s12["x_3d_buf"],
                     **(
                         {"pre_exp_fp8_act_scale": pre_exp_fp8_act_scale}
@@ -1873,6 +1945,7 @@ def _b1_moe_b2_chip_sharded_impl(
                     pltpu.make_async_copy(
                         next_w_gate_hbm, w_gate_outer, sems["w_gate_sem"].at[0]
                     ).start()
+                _wait_barrier(world_size)
 
             def _run_b3_scope2(*s2_refs) -> None:
                 o_it_s2 = iter(moe_outer_refs)
@@ -1900,16 +1973,14 @@ def _b1_moe_b2_chip_sharded_impl(
                     spec_enabled=b3_spec_en,
                 )
                 _signal_barrier(me, world_size)
-                zero_and_pack_muse_sparse_from_vmem(
+                _zero_muse_sparse_buffers_only(
                     plan_s2,
-                    r_scratch=msc_s2["r_scratch"],
                     accum_3d=msc_s2["accum_3d"],
                     io_3d_buf=msc_s2["io_3d_buf"],
                     accum_2d=msc_s2["accum_2d"],
                     batch_size=rows,
                     cfg=cfg,
                 )
-                _wait_barrier(world_size)
                 run_muse_sparse_experts_and_rs_from_vmem(
                     me,
                     None,
@@ -4155,18 +4226,21 @@ def resolve_step_c_rpa_plan(
         and cfg_rpa.num_slots >= 3
         and not (raw_toks & {"nobatch4", "b1"})
     ):
-        # Wave-42 (w58): silicon-proven (cand_w9_53 2x4 + 2x2) K=2 replicated B=8/16 SWA2047
-        # swabatch_group wins across all 4 topologies (requires rpa_v3_decode_fast >=8 gate;
-        # cleanly falls back to g=1 if unavailable): BD4 B=16 g=8 s=3 (-7.78/-9.53 us iso,
-        # -9.51 us -1.87% alt), BD4 B=8 g=4 s=4 (-3.01/-3.94 us iso, -4.17 us alt, 0-ULP),
-        # D2 B=16/8 g=4 s=3 (7.5M <= 8M unsplit, -8.86/-4.81 us alt, 0-ULP), and 512B B=8
-        # g=2 s=4 (-2.68 us iso, -2.11 us alt; s=3 on !shfp8 LC <=8M); keep 512B B=16 at g=1.
+        # Wave-42/53 (w58/w69): silicon-proven K=2 replicated B=8/16 SWA2047 swabatch_group wins
+        # across all 4 topologies: BD4 B=16 g=4 s=4 beats g=8 s=3 by -11.11 us/pair (-3.91%, 6/6,
+        # 0-ULP, -405 KB IMEM, -2.25 MiB VMEM), BD4 B=8 g=4 s=4 (-4.17 us alt, 0-ULP), D2 B=16
+        # g=4 s=4 beats g=4 s=3 by -0.98 us/pair (6/6, 0-ULP, 10 MiB unsplit; B=8 stays s=3),
+        # and 512B B=8 g=2 s=4 (-2.11 us alt; s=3 on !shfp8 LC <=8M); keep 512B B=16 at g=1.
         if kv_pack_bd4:
-            target_g = (4 if ("nobatch8" in raw_toks) else 8) if eff_b == 16 else 4
-            target_s = 3 if eff_b == 16 else 4
+            target_g = 4
+            target_s = 4
         elif kv_pack_dense2:
             target_g = 1 if ("nod2grp" in raw_toks) else 4
-            target_s = 3
+            target_s = (
+                4
+                if (eff_b == 16 and not (raw_toks & {"shared", "shared8", "shared16", "shared32", "shared64"}))
+                else 3
+            )
         elif eff_b == 8:
             target_g = 2
             target_s = 3 if (("shared8" in raw_toks) and ("shfp8" not in raw_toks)) else 4

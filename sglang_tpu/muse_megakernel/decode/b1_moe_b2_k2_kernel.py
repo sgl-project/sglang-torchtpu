@@ -42,6 +42,9 @@ from sglang_tpu.kernels.decode_collective_bridges_w8 import (
     _signal_barrier,
     _wait_barrier,
 )
+from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_routing import (
+    pack_active_tokens_smem,
+)
 from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_sparse import (
     SparseDecodeConfig,
     plan_and_prime_muse_sparse_from_vmem,
@@ -60,6 +63,7 @@ from sglang_tpu.muse_megakernel.decode.b1_moe_b2_kernel import (
     _unpack_rpad_outer_meta,
     _unpack_rpad_scope_refs,
     _unpack_scope1_b1_refs,
+    _zero_muse_sparse_buffers_only,
     resolve_step_c_rpa_plan,
     resolve_step_c_short_full_plan,
 )
@@ -2099,7 +2103,18 @@ def _k2_chip_sharded_3scope_kernel(
                     skip_stream_store=True,
                     early_router_and_log_ag=True,
                     during_ag_exp_ici_fn=_during_ag_exp_ici_b3,
-                    during_ag_exp_d2d2_fn=None,
+                    during_ag_exp_d2d2_fn=(
+                        lambda: (
+                            None
+                            if plan_holder_b3[0].is_dense
+                            else pack_active_tokens_smem(
+                                rows,
+                                msc_s12["r_scratch"],
+                                has_replicas=plan_holder_b3[0].has_replicas,
+                                fast_gs=cfg.fast_gs,
+                            )
+                        )
+                    ),
                     out_expert_3d_ref=msc_s12["x_3d_buf"],
                     **(
                         {"pre_exp_fp8_act_scale": pre_exp_fp8_act_scale}
@@ -2156,9 +2171,8 @@ def _k2_chip_sharded_3scope_kernel(
                     spec_enabled=b3_spec_en,
                 )
                 _signal_barrier(me, world_size)
-                zero_and_pack_muse_sparse_from_vmem(
+                _zero_muse_sparse_buffers_only(
                     plan_s2,
-                    r_scratch=msc_s2["r_scratch"],
                     accum_3d=msc_s2["accum_3d"],
                     io_3d_buf=msc_s2["io_3d_buf"],
                     accum_2d=msc_s2["accum_2d"],

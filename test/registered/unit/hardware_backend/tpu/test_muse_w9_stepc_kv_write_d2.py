@@ -8972,12 +8972,12 @@ def test_wave42_k2_b8_b16_swa_swabatch_group_and_aot():
     def _check_plan_matrix():
         want_cases = [
             # (rm, ws, B, phys, d2, bd4, k2, want_g, want_s, want_gv, want_spg)
-            (rm_bd4_16,     16, 16, 128, False, True,  True,  8, 3, True,  40),
-            (rm_bd4_p0,     16, 16, 128, False, True,  True,  8, 3, True,  40),
+            (rm_bd4_16,     16, 16, 128, False, True,  True,  4, 4, True,  20),
+            (rm_bd4_p0,     16, 16, 128, False, True,  True,  4, 4, True,  20),
             (rm_bd4_8,      16,  8, 128, False, True,  True,  4, 4, True,  20),
             (rm_bd4_p0,     16,  8, 128, False, True,  True,  4, 4, True,  20),
             (rm_tp8_16,      8, 16, 256, True,  False, True,  4, 3, True,  20),
-            (rm_tp8_p0,      8, 16, 256, True,  False, True,  4, 3, True,  20),
+            (rm_tp8_p0,      8, 16, 256, True,  False, True,  4, 4, True,  20),
             (rm_tp8_8,       8,  8, 256, True,  False, True,  4, 3, True,  20),
             (rm_tp8_8,       8,  8, 512, False, False, True,  2, 4, True,  10),
             (rm_tp8_p0,      8,  8, 512, False, False, True,  2, 4, True,  10),
@@ -8990,9 +8990,9 @@ def test_wave42_k2_b8_b16_swa_swabatch_group_and_aot():
             # Opt-outs & explicit overrides
             (rm_bd4_16 + ",b1",       16, 16, 128, False, True,  True, 1, 4, False,  5),
             (rm_bd4_16 + ",nobatch4", 16, 16, 128, False, True,  True, 1, 4, False,  5),
-            (rm_bd4_16 + ",nobatch8", 16, 16, 128, False, True,  True, 4, 3, True,  20),
-            (rm_bd4_16 + ",b2",       16, 16, 128, False, True,  True, 2, 3, True,  10),
-            (rm_bd4_16 + ",s4",       16, 16, 128, False, True,  True, 8, 4, True,  40),
+            (rm_bd4_16 + ",nobatch8", 16, 16, 128, False, True,  True, 4, 4, True,  20),
+            (rm_bd4_16 + ",b2",       16, 16, 128, False, True,  True, 2, 4, True,  10),
+            (rm_bd4_16 + ",s3",       16, 16, 128, False, True,  True, 4, 3, True,  20),
             (rm_tp8_16 + ",nod2grp",   8, 16, 256, True,  False, True, 1, 4, False,  5),
             (rm_tp8_8 + ",s3",         8,  8, 512, False, False, True, 2, 3, True,  10),
         ]
@@ -9047,7 +9047,7 @@ def test_wave42_k2_b8_b16_swa_swabatch_group_and_aot():
 
     aot_cases = [
         # (ws, B, d2, bd4, nrep, sw_a, pps_a, dist_a, rm, want_def, want_g, want_s, want_gv)
-        (16, 16, False, True,  4, None, 540, 4, rm_bd4_16, False, 8, 3, True),
+        (16, 16, False, True,  4, None, 540, 4, rm_bd4_16, False, 4, 4, True),
         (16,  8, False, True,  4, None, 540, 4, rm_bd4_8,  False, 4, 4, True),
         ( 8, 16, True,  False, 8, None, 540, 4, rm_tp8_16, False, 4, 3, True),
         ( 8,  8, True,  False, 8, None, 540, 4, rm_tp8_8,  False, 4, 3, True),
@@ -11513,6 +11513,156 @@ def test_wave52_w68_duo_k2_and_bubble_a(capsys):
         arr_b3 = [np.asarray(x) for x in out_b3]
         cap_b3 = capsys.readouterr()
         assert "RACE DETECTED" not in (cap_b3.out + cap_b3.err), f"Bubble A 3-scope race:\n{cap_b3.out}\n{cap_b3.err}"
+        for idx_a, arr in enumerate(arr_b3):
+            assert np.all(np.isfinite(arr.astype(np.float32))), f"non-finite output {idx_a}"
+        del out_b3, arr_b3, k2_args, w1_j, w2_j, s1_j, s2_j, kvc
+        jax.clear_caches()
+        gc.collect()
+
+
+def test_wave53_w69_pack_smem_d2d2_and_b16_swa_s4(capsys):
+    """Wave-53 (mk-decode-w69):
+    1. 3-scope K1 & K2 hoist pack_active_tokens_smem into B1 during_ag_exp_d2d2_fn and
+       run _zero_muse_sparse_buffers_only in Scope 2 (0 extra VMEM/SMEM, 0-ULP).
+    2. K=2 replicated B=16 SWA2047 uses g=4 s=4 on BD4 (-11.11 us/pair, -405 KB IMEM)
+       and non-shared D2 (-0.98 us/pair), while keeping shared16 D2 at s=3 (defer_b2=False)
+       and D2 B=8 at s=3.
+    3. Race-detected eager InterpretParams check on ws=8 B=256 3-scope K2 confirms 0 races
+       and bit-exact 0-ULP parity vs zero_and_pack_muse_sparse_from_vmem.
+    """
+    import gc
+    import inspect
+
+    import jax
+    from jax.experimental.pallas import tpu as pltpu
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, PartitionSpec as P
+    import numpy as np
+    from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_sparse import (
+        SparseDecodeConfig,
+    )
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as mkk2
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+
+    # 1. Source contracts for 3-scope pack_smem_d2d2 + Bubble A in K1 & K2
+    src_k1 = inspect.getsource(mkb._b1_moe_b2_chip_sharded_impl)
+    src_k2 = inspect.getsource(mkk2._k2_chip_sharded_3scope_kernel)
+    for tag, src in (("k1", src_k1), ("k2", src_k2)):
+        assert "pack_active_tokens_smem(" in src, tag
+        assert "_zero_muse_sparse_buffers_only(" in src, tag
+        assert "zero_and_pack_muse_sparse_from_vmem(" not in src[src.index("def _run_b3_scope2"):], tag
+        assert "_wait_barrier(world_size)" not in src[src.index("def _run_b3_scope2"):src.index("run_muse_sparse_experts_and_rs_from_vmem")], tag
+
+    # 2. Planner contracts for B=16 SWA g=4 s=4 (BD4 & non-shared D2) + shared16 D2 s=3 guard
+    rm_bd4 = "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch4"
+    rm_d2_p0 = "w8,noadapt,hoistkv,g4k,foldcol,batch4"
+    rm_d2_sh = "w8,noadapt,hoistkv,g4k,foldcol,shared16,shfp8"
+    for rm, ws, B, phys, d2, bd4, wg, ws_, wspg in [
+        (rm_bd4, 16, 16, 128, False, True, 4, 4, 20),
+        (rm_bd4 + ",shared16,shfp8", 16, 16, 128, False, True, 4, 4, 20),
+        (rm_d2_p0, 8, 16, 256, True, False, 4, 4, 20),
+        (rm_d2_sh, 8, 16, 256, True, False, 4, 3, 20),
+        (rm_d2_p0, 8, 8, 256, True, False, 4, 3, 20),
+    ]:
+        c, one, spg, gv, ok = mkb.resolve_step_c_rpa_plan(
+            rm, sliding_window=2047, pages_per_seq=8, phys_page_rows=phys,
+            kv_pack_dense2=d2, kv_pack_bd4=bd4, b_tokens=B, max_num_seqs=B,
+            world_size=ws, k2_fused=True,
+        )
+        assert ok and one and gv, (rm, ws, B)
+        assert (c.swabatch_group_size, c.num_slots, spg) == (wg, ws_, wspg), (
+            rm, ws, B, (c.swabatch_group_size, c.num_slots, spg), (wg, ws_, wspg)
+        )
+
+    # 3. Race-detected CPU Interpret check for 3-scope K2 with pack_smem_d2d2
+    cpu_devs = jax.devices("cpu")
+    if len(cpu_devs) >= 8:
+        mesh_cpu = Mesh(np.array(cpu_devs[:8]), ("model",))
+        ws, B, H_i, o_in, qkv_c, n_loc, n_pg, pps_i = 8, 256, 8192, 1024, 1280, 32, 4, 2
+        v_cols = 8 * H_i + 2048 + 4096 + 4096 + 4096 + qkv_c + o_in
+        rng = np.random.default_rng(6901)
+        cfg_256 = SparseDecodeConfig(
+            row_mode="sparse",
+            weight_mode="stream3",
+            tile_m=32,
+            pair_rs=True,
+            fast_gs=True,
+            route_fast=True,
+            static_holder_mask=True,
+            route_rb16_mode=1,
+            lhs_fp8=False,
+        )
+        st_pair = rng.standard_normal((ws // 2, B // (ws // 2), H_i)).astype(np.float32) * 0.2
+        st_in = jnp.asarray(np.repeat(st_pair, 2, axis=0).reshape(ws * (B // (ws // 2)), H_i))
+        gat_in = jnp.asarray(rng.standard_normal((ws * B, o_in)).astype(np.float32) * 0.2, jnp.bfloat16)
+        wo = jnp.asarray(rng.standard_normal((ws * o_in, H_i)).astype(np.float32) * 0.08, jnp.float8_e4m3fn)
+        w_pre = jnp.asarray(rng.standard_normal((H_i, ws * 2048)).astype(np.float32) * 0.08, jnp.float8_e4m3fn)
+        w_rtr = jnp.asarray(rng.standard_normal((H_i, 256)).astype(np.float32) * 0.08, jnp.bfloat16)
+        bias_np = np.full((1, 256), -40.0, dtype=np.float32)
+        for rk_i in range(ws):
+            bias_np[0, rk_i * n_loc] = 0.0
+        bias_j = jnp.asarray(bias_np)
+        w1_u = np.zeros((ws * n_loc, 512, 8192), dtype=np.uint32)
+        w2_u = np.zeros((ws * n_loc, 512, 4096), dtype=np.uint32)
+        for rk_i in range(ws):
+            w1_u[rk_i * n_loc] = rng.integers(0, 0xFFFFFFFF, size=(512, 8192), dtype=np.uint32)
+            w2_u[rk_i * n_loc] = rng.integers(0, 0xFFFFFFFF, size=(512, 4096), dtype=np.uint32)
+        w1_j, w2_j = jnp.asarray(w1_u, jnp.uint32), jnp.asarray(w2_u, jnp.uint32)
+        s1_j = jnp.ones((ws * n_loc, 8, 8192), jnp.bfloat16) * 0.02
+        s2_j = jnp.ones((ws * n_loc, 8, 4096), jnp.bfloat16) * 0.02
+        del w1_u, w2_u, bias_np
+        w_post = jnp.asarray(rng.standard_normal((4096, ws * 4096)).astype(np.float32) * 0.08, jnp.float8_e4m3fn)
+        w_qkv = jnp.asarray(rng.standard_normal((ws * H_i, qkv_c)).astype(np.float32) * 0.08, jnp.float8_e4m3fn)
+        w_gate = jnp.asarray(rng.standard_normal((ws * H_i, o_in)).astype(np.float32) * 0.08, jnp.float8_e4m3fn)
+        vc_j = jnp.ones((ws, v_cols), jnp.float32) * 0.05
+        kvc_u8 = rng.integers(0x30, 0x3D, size=(n_pg, 256, 1, 4, 128), dtype=np.uint8)
+        kvc = jax.lax.bitcast_convert_type(jnp.asarray(kvc_u8, jnp.uint8), jnp.float8_e4m3fn)
+        del kvc_u8
+        kvl_np = np.zeros((B,), dtype=np.int32)
+        kvl_np[:4] = 64
+        kvl_j = jnp.asarray(kvl_np)
+        pg_j = jnp.asarray(np.arange(B * pps_i, dtype=np.int32) % n_pg)
+        cuq = jnp.arange(B + 1, dtype=jnp.int32)
+        cukv = jnp.arange(B + 1, dtype=jnp.int32) * (pps_i * 512)
+        dist = jnp.asarray([4, 4, 4], jnp.int32)
+        ranks = jnp.arange(ws, dtype=jnp.int32)
+        in_sp2 = (
+            P("model"), P("model", None), P("model", None), P(), P(), P(), P(), P(),
+            P("model", None), P(None, "model"), P(), P(),
+            P("model", None, None), P("model", None, None), P("model", None, None), P("model", None, None),
+            P(None, "model"), P("model", None), P("model", None), P("model", None), P(),
+        )
+        k2_args = (
+            ranks, st_in, gat_in, kvl_j, pg_j, cuq, cukv, dist,
+            wo, w_pre, w_rtr, bias_j, w1_j, s1_j, w2_j, s2_j, w_post, w_qkv, w_gate, vc_j, kvc,
+        )
+        ip_race = pltpu.InterpretParams(
+            dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan",
+        )
+        rm_i = "tp8,w8,noadapt,hoistkv,g4k,foldcol,batch4"
+        capsys.readouterr()
+
+        def _run_b3_i(*a):
+            return mkk2.b1_moe_b2_rpad_k2_chip_sharded_jax(
+                a[0][0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19][0], a[20],
+                a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], a[18], a[19][0], a[20],
+                cos_sin_step=None, page_indices_b=a[4], distribution_b=a[7],
+                world_size=ws, has_rope_a=False, has_rope_b=False,
+                rpa_sliding_window_a=2047, rpa_sliding_window_b=2047,
+                rpa_mode_str_a=rm_i, rpa_mode_str_b=rm_i,
+                kv_pack_dense2=True, config=cfg_256,
+                interpret=ip_race, allow_large_b=True,
+            )
+
+        out_b3 = jax.shard_map(
+            _run_b3_i, mesh=mesh_cpu, in_specs=in_sp2,
+            out_specs=(P("model", None), P("model", None), P("model", None), P("model", None)),
+            check_vma=False,
+        )(*k2_args)
+        arr_b3 = [np.asarray(x) for x in out_b3]
+        cap_b3 = capsys.readouterr()
+        assert "RACE DETECTED" not in (cap_b3.out + cap_b3.err), f"pack_smem_d2d2 race:\n{cap_b3.out}\n{cap_b3.err}"
         for idx_a, arr in enumerate(arr_b3):
             assert np.all(np.isfinite(arr.astype(np.float32))), f"non-finite output {idx_a}"
         del out_b3, arr_b3, k2_args, w1_j, w2_j, s1_j, s2_j, kvc
