@@ -9640,3 +9640,103 @@ def test_w59_b384_bridge_d2d2_overlap_and_aot():
             comp = jax.jit(jax.shard_map(_aot_b384, mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False)).trace(*specs).lower(lowering_platforms=("tpu",)).compile()
         b384_imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
         assert 0 < b384_imem < 2_500_000, f"ws={ws} b384 b2 aot imem={b384_imem}"
+
+
+def test_w61_xor1_ag_zerocopy_dst_hbm_interpret_and_aot():
+    """Verify bridges-w61 zero-copy dst_hbm + dst_row_offset across xy/xyz/flat, race-free Interpret, & TPU7x AOT."""
+    import jax
+    from jax import lax
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import jax.numpy as jnp
+
+    from sglang_tpu.kernels import xor1_bridge_all_gather as xmod
+
+    assert len(jax.devices()) >= 16
+
+    # 1. Input guard checks (with trace-free validation)
+    mesh8_i = Mesh(np.array(jax.devices()[:8]), ("model",))
+    with jax.set_mesh(mesh8_i):
+        def _bad_tiled(x, buf):
+            return xmod.xor1_bridge_all_gather(x[0], "model", tiled=True, dst_hbm=buf, dst_row_offset=0)
+        with pytest.raises(ValueError, match="tiled=False"):
+            jax.jit(jax.shard_map(_bad_tiled, mesh=mesh8_i, in_specs=(P("model", None, None), P()), out_specs=P(), check_vma=False)).lower(
+                jnp.zeros((8, 64, 128), jnp.int8), jnp.zeros((8, 128, 128), jnp.int8)
+            )
+        def _bad_off(x, buf):
+            return xmod.xor1_bridge_all_gather(x[0], "model", dst_hbm=buf, dst_row_offset=96)
+        with pytest.raises(ValueError, match="out of bounds"):
+            jax.jit(jax.shard_map(_bad_off, mesh=mesh8_i, in_specs=(P("model", None, None), P()), out_specs=P(), check_vma=False)).lower(
+                jnp.zeros((8, 64, 128), jnp.int8), jnp.zeros((8, 128, 128), jnp.int8)
+            )
+
+    # 2. Race-detected Pallas Interpret parity (TP=8 xy/flat & TP=16 xyz/flat + unaligned fallback)
+    rng = np.random.default_rng(6101)
+    ip_race = pltpu.InterpretParams(detect_races=True, uninitialized_memory="nan")
+    orig_pc = pl.pallas_call
+
+    def _race_pc(*args, **kwargs):
+        kwargs.setdefault("interpret", ip_race)
+        return orig_pc(*args, **kwargs)
+
+    with mock.patch.object(pl, "pallas_call", side_effect=_race_pc):
+        for tp, xy_t in ((8, True), (8, False), (16, True), (16, False)):
+            mesh = Mesh(np.array(jax.devices()[:tp]), ("model",))
+            c0 = jnp.asarray(rng.integers(-64, 64, (tp, 64, 128), np.int8))
+            c1 = jnp.asarray(rng.integers(-64, 64, (tp, 128, 128), np.int8))
+            c2 = jnp.asarray(rng.integers(-64, 64, (tp, 96, 128), np.int8))
+            c_unaligned = jnp.asarray(rng.integers(-64, 64, (tp, 8, 128), np.int8))
+            tot_r = 64 + 128 + 96 + 8
+            with jax.set_mesh(mesh):
+                def _ref(a, b, c, d):
+                    buf = jnp.zeros((tp, tot_r, 128), jnp.int8)
+                    buf = lax.dynamic_update_slice(buf, lax.all_gather(a[0], "model", axis=0, tiled=False), (0, 0, 0))
+                    buf = lax.dynamic_update_slice(buf, lax.all_gather(b[0], "model", axis=0, tiled=False), (0, 64, 0))
+                    buf = lax.dynamic_update_slice(buf, lax.all_gather(c[0], "model", axis=0, tiled=False), (0, 192, 0))
+                    return lax.dynamic_update_slice(buf, lax.all_gather(d[0], "model", axis=0, tiled=False), (0, 288, 0))
+
+                def _cand(a, b, c, d):
+                    buf = jnp.zeros((tp, tot_r, 128), jnp.int8)
+                    buf = xmod.xor1_bridge_all_gather(a[0], "model", xy_torus=xy_t, collective_id=21, dst_hbm=buf, dst_row_offset=0)
+                    buf = xmod.xor1_bridge_all_gather(b[0], "model", xy_torus=xy_t, collective_id=22, dst_hbm=buf, dst_row_offset=64)
+                    buf = xmod.xor1_bridge_all_gather(c[0], "model", xy_torus=xy_t, collective_id=23, dst_hbm=buf, dst_row_offset=192)
+                    return xmod.xor1_bridge_all_gather(d[0], "model", xy_torus=xy_t, collective_id=24, dst_hbm=buf, dst_row_offset=288)
+
+                sp = (P("model", None, None),) * 4
+                r_ref = jax.shard_map(_ref, mesh=mesh, in_specs=sp, out_specs=P(), check_vma=False)(c0, c1, c2, c_unaligned)
+                r_got = jax.shard_map(_cand, mesh=mesh, in_specs=sp, out_specs=P(), check_vma=False)(c0, c1, c2, c_unaligned)
+                np.testing.assert_array_equal(np.asarray(r_got), np.asarray(r_ref))
+
+    # 3. Full-scale TPU7x AOT compile: 4-chunk [256, 512, 1024, 256] x 8 int8 zero-copy dst_hbm -> 0 DUS
+    for topo_name, tp in (("tpu7x=2x2x1", 8), ("tpu7x=2x2x2", 16)):
+        topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+        mesh = Mesh(
+            np.array(sorted(topo.devices, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))),
+            ("model",),
+        )
+        chunks = (256 * 8, 512 * 8, 1024 * 8, 256 * 8)
+        tot_r = sum(chunks)
+        sh_mn = NamedSharding(mesh, P("model", None, None))
+        specs = tuple(jax.ShapeDtypeStruct((tp, ck, 128), jnp.int8, sharding=sh_mn) for ck in chunks)
+        with jax.set_mesh(mesh):
+            def _aot_zc(*cs):
+                buf = jnp.empty((tp, tot_r, 128), jnp.int8)
+                off = 0
+                for idx, c in enumerate(cs):
+                    buf = xmod.xor1_bridge_all_gather(c[0], "model", xy_torus=True, collective_id=30 + idx, dst_hbm=buf, dst_row_offset=off)
+                    off += int(c.shape[1])
+                return buf
+
+            comp = (
+                jax.jit(jax.shard_map(_aot_zc, mesh=mesh, in_specs=(P("model", None, None),) * 4, out_specs=P(), check_vma=False))
+                .trace(*specs)
+                .lower(lowering_platforms=("tpu",))
+                .compile()
+            )
+        txt = comp.as_text()
+        assert "tpu_custom_call" in txt
+        assert "dynamic-update-slice" not in txt
+        imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
+        assert 0 < imem < 1_000_000, f"tp={tp} xor1 zc aot imem={imem}"
