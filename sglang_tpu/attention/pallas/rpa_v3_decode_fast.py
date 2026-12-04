@@ -4967,7 +4967,7 @@ def _run_rpad_vmem_core(
                 def _():
                     o_vmem_ref[q_r] = jnp.zeros((q_out_rows, 128), jnp.bfloat16)
         l0_g = jnp.full((grp_sz * q_grp_out_rows, 128), 1.0 / 128.0, jnp.float32)
-        _rg_qsc = bool(init_from_hoist and (kv_pack_dense2 or kv_pack_bd4) and _is_lc_32k)
+        _rg_qsc = bool(init_from_hoist and (kv_pack_dense2 or kv_pack_bd4))
         # Keep (m, l, a, q_g) in registers across contiguous blocks of group g_i when
         # init_from_hoist=True so state_vmem_ref[0..2] needs zero per-block VMEM RMW and
         # Q scaling / BD4 packing runs once per group instead of once per KV block.

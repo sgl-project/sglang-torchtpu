@@ -10345,6 +10345,113 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             jax.clear_caches()
             gc.collect()
 
+    def test_w56_ring4k_rg_qsc_non_lc_8k_parity_and_aot(self):
+        """Verify dec-rpa-w56: non-LC (<32K) ring4k _rg_qsc parity (BD4 + D2, InterpretParams) & TPU7x 8K AOT."""
+        import gc
+        from unittest.mock import patch
+
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, PartitionSpec as P
+        from sglang_tpu.attention.pallas.rpa_v3_decode_fast import run_decode_fast_rpa
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        rng = np.random.default_rng(20265601)
+        ip = pltpu.InterpretParams(
+            dma_execution_mode="eager",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        for bd4, phys_r, ps_tok, cols, m_grp, m_ref in (
+            (True, 128, 512, 512, "tp16,w8,c4096,ring4k,batch4,swanoz", "tp16,w8,c4096,ring4k,b1,swanoz"),
+            (False, 256, 512, 1024, "w8,c4096,ring4k,batch4,swanoz", "w8,c4096,ring4k,b1,swanoz"),
+        ):
+            bs, pps = 8, 16  # 8K capacity (< 32K, non-LC)
+            nb = bs * pps + 8
+            kv_f32 = rng.standard_normal((nb, phys_r, 1, 4, 128)).astype(np.float32) * 0.5
+            kvc_j = jnp.asarray(kv_f32, jnp.float8_e4m3fn)
+            pi_np = rng.permutation(bs * pps).astype(np.int32).reshape(bs, pps)
+            kvl_np = np.array([7900, 5120, 4096, 2800, 1500, 513, 200, 0], dtype=np.int32)
+            q_j = jnp.asarray(rng.standard_normal((1, bs, 8, 2, 128)) * 0.5, jnp.bfloat16)
+            km_j = jnp.asarray(rng.standard_normal((bs, 1, 4, 128)) * 0.5, jnp.float8_e4m3fn)
+            gt_j = jnp.asarray(rng.standard_normal((bs, cols)) * 0.2, jnp.bfloat16)
+            kl_j = jnp.asarray(kvl_np, jnp.int32)
+            pi_j = jnp.asarray(pi_np.reshape(-1), jnp.int32)
+            cq_j = jnp.arange(bs + 1, dtype=np.int32)
+            ckv_j = jnp.arange(bs + 1, dtype=np.int32) * (pps * ps_tok)
+            dt_j = jnp.asarray([bs - 1, bs, bs], jnp.int32)
+
+            out_56, kv_56 = run_decode_fast_rpa(
+                q_j, km_j, None, kvc_j, kl_j, pi_j, cq_j, ckv_j, dt_j,
+                sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                mode_str=m_grp, decode_query_size=1, fused_out_pack=2,
+                prepared_inputs=True, gate=gt_j, out_norm_eps=1e-5,
+                kv_pack_dense2=(not bd4), kv_pack_bd4=bd4, interpret=ip,
+            )
+            out_ref, kv_ref = run_decode_fast_rpa(
+                q_j, km_j, None, kvc_j, kl_j, pi_j, cq_j, ckv_j, dt_j,
+                sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                mode_str=m_ref, decode_query_size=1, fused_out_pack=2,
+                prepared_inputs=True, gate=gt_j, out_norm_eps=1e-5,
+                kv_pack_dense2=(not bd4), kv_pack_bd4=bd4, interpret=ip,
+            )
+            o_56 = np.asarray(out_56, np.float64)[: bs - 1].ravel()
+            o_rf = np.asarray(out_ref, np.float64)[: bs - 1].ravel()
+            self.assertTrue(np.all(np.isfinite(o_56)), m_grp)
+            self.assertTrue(np.all(np.asarray(out_56)[bs - 1 :] == 0), m_grp)
+            maxd = float(np.max(np.abs(o_56 - o_rf)))
+            cos = float(np.dot(o_56, o_rf) / (np.linalg.norm(o_56) * np.linalg.norm(o_rf) + 1e-12))
+            self.assertLessEqual(maxd, 0.03, (m_grp, maxd))
+            self.assertGreater(cos, 0.9999, (m_grp, cos))
+            self.assertTrue(np.array_equal(np.asarray(kv_56).view(np.uint8), np.asarray(kv_ref).view(np.uint8)))
+
+        s = lambda sh, dt_: jax.ShapeDtypeStruct(sh, dt_)
+        for topo, lbl, bs_a, pps_a, phys_r, d2_a, bd4_a, m_a, want_sub in (
+            ("tpu7x:2x2x2", "w56_bd4_b256_8k", 256, 16, 128, False, True, "tp16,w8,c1024,batchfull,dyn4k,swanoz", "RPAd_fast-s3-c8192-ring4k"),
+            ("tpu7x:2x2x1", "w56_d2_b256_8k", 256, 16, 256, True, False, "w8,c1024,batchfull,dyn4k,swanoz", "RPAd_fast-s4-c4096-ring4k"),
+        ):
+            cols = 512 if bd4_a else 1024
+            tpu_devs = topologies.get_topology_desc(topo, platform="tpu").devices
+            mesh = Mesh(np.array(tpu_devs[:1]), ("x",))
+            abs_in = [
+                s((1, bs_a, 8, 2, 128), jnp.bfloat16),
+                s((bs_a, 1, 4, 128), jnp.float8_e4m3fn),
+                s((bs_a, cols), jnp.bfloat16),
+                s((bs_a * pps_a + 16, phys_r, 1, 4, 128), jnp.float8_e4m3fn),
+                s((bs_a,), jnp.int32),
+                s((bs_a * pps_a,), jnp.int32),
+                s((bs_a + 1,), jnp.int32),
+                s((bs_a + 1,), jnp.int32),
+                s((3,), jnp.int32),
+            ]
+            with (
+                patch("sglang_tpu.attention.pallas.util.get_torch_tpu_device_kind", return_value="TPU v7"),
+                tpu_info_for_cpu_export(),
+            ):
+                def _fn_w56(q_, km_, gt_, c_, kl_, pi_, cq_, ckv_, dt_, m_=m_a, d2_=d2_a, b4_=bd4_a):
+                    return run_decode_fast_rpa(
+                        q_, km_, None, c_, kl_, pi_, cq_, ckv_, dt_,
+                        sm_scale=64.0 ** -0.5, sliding_window=None,
+                        k_scale=1.0, v_scale=1.0, mode_str=m_,
+                        decode_query_size=1, fused_out_pack=2, prepared_inputs=True,
+                        gate=gt_, out_norm_eps=1e-5,
+                        kv_pack_dense2=d2_, kv_pack_bd4=b4_,
+                    )
+
+                comp = jax.jit(
+                    jax.shard_map(
+                        _fn_w56,
+                        mesh=mesh,
+                        in_specs=(P(),) * len(abs_in),
+                        out_specs=(P(), P()),
+                        check_vma=False,
+                    )
+                ).lower(*abs_in).compile()
+            self.assertIn(want_sub, comp.as_text(), (lbl, want_sub))
+            del comp
+            jax.clear_caches()
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()
