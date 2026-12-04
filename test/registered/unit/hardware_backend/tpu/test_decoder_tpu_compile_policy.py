@@ -853,6 +853,29 @@ class TestLogitsOutputMode(_PolicyTestCase):
             ),
         )
 
+    def test_specialization_key_distinguishes_position_rank(self):
+        """1-D ``[N]`` and 2-D mRoPE ``[3, N]`` positions must not share a key."""
+        policy = _make_policy()
+        forward_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            batch_size=2,
+            logits_output_mode=LogitsOutputMode.FULL_VOCAB,
+        )
+        input_ids = torch.ones(8, dtype=torch.int64)
+        key_1d = policy._direct_compile_specialization_key(
+            None, input_ids, torch.arange(8, dtype=torch.int64), forward_batch
+        )
+        key_mrope = policy._direct_compile_specialization_key(
+            None, input_ids, torch.zeros(3, 8, dtype=torch.int64), forward_batch
+        )
+        key_none = policy._direct_compile_specialization_key(
+            None, input_ids, None, forward_batch
+        )
+        self.assertNotEqual(key_1d, key_mrope)
+        self.assertNotEqual(key_1d, key_none)
+        self.assertNotEqual(key_mrope, key_none)
+
     def test_mode_selection_uses_the_padded_physical_batch(self):
         policy = _make_distributed_top_k_policy()
         forward_batch = policy._make_dummy_forward_batch(
@@ -1524,6 +1547,216 @@ class TestQwen3VLDecoderPolicy(_PolicyTestCase):
             None, None, args[1], forward_batch, input_embeds=torch.zeros(8, 4)
         )
         self.assertNotEqual(ids_key, embeds_key)
+
+    def test_text_only_mrope_inner_decoder_warms_mrope_positions_by_owner(self):
+        """Text-only mRoPE wrappers (e.g. Qwen3_5MoeForCausalLM) share the inner
+        Qwen3_5ForCausalLM decoder and swap ``positions`` to ``mrope_positions``
+        before calling ``self.model``; non-mRoPE wrappers or whole-model owners
+        must stay on 1-D ``positions``."""
+        cases = (
+            # (model_is_mrope, outer_is_mrope, owner_is_inner, expect_mrope)
+            (True, True, True, True),
+            (True, False, True, False),
+            (True, True, False, False),
+            (False, True, True, False),
+        )
+        for model_is_mrope, outer_is_mrope, owner_is_inner, expect_mrope in cases:
+            with self.subTest(
+                model_is_mrope=model_is_mrope,
+                outer_is_mrope=outer_is_mrope,
+                owner_is_inner=owner_is_inner,
+            ):
+                model_runner = _model_runner()
+                model_runner.model_config.model_is_mrope = model_is_mrope
+                model_runner.model.is_mrope_enabled = outer_is_mrope
+                inner = _FakeModel(
+                    forward=MagicMock(),
+                    get_input_embeddings=model_runner.model.get_input_embeddings,
+                )
+                model_runner.model.model = inner
+                owner = inner if owner_is_inner else model_runner.model
+
+                forward_batch = SimpleNamespace(
+                    input_ids=torch.ones(8, dtype=torch.int64),
+                    positions=torch.arange(8, dtype=torch.int64),
+                    mrope_positions=torch.arange(24, dtype=torch.int64).reshape(3, 8),
+                    forward_mode=ForwardMode.EXTEND,
+                    capture_hidden_mode=CaptureHiddenMode.NULL,
+                    batch_size=2,
+                    logits_output_mode=LogitsOutputMode.FULL_VOCAB,
+                )
+                policy = Qwen3VLDecoderTpuCompilePolicy(
+                    model_runner=model_runner, owner=owner
+                )
+                self.assertFalse(policy._uses_input_embeds(policy.owner))
+                policy._make_dummy_forward_batch = MagicMock(return_value=forward_batch)
+
+                args, kwargs = policy._make_warmup_inputs(
+                    num_tokens=8,
+                    bs=2,
+                    mode=ForwardMode.EXTEND,
+                )
+
+                expected_pos = (
+                    forward_batch.mrope_positions
+                    if expect_mrope
+                    else forward_batch.positions
+                )
+                self.assertEqual(kwargs, {})
+                self.assertEqual(len(args), 3)
+                self.assertIs(args[0], forward_batch.input_ids)
+                self.assertIs(args[1], expected_pos)
+                self.assertIs(args[2], forward_batch)
+
+    def test_multimodal_text_ids_warms_mrope_positions_when_outer_swaps(self):
+        """For multimodal VL wrappers with ``is_mrope_enabled=True``, the
+        ``text_ids`` variant warms 2-D ``[3, N]`` mRoPE positions to match what
+        ``outer.forward`` passes to the inner decoder."""
+        for is_mrope in (True, False):
+            with self.subTest(is_mrope=is_mrope):
+                model_runner = _model_runner()
+                model_runner.model_config.model_is_mrope = is_mrope
+                model_runner.model.is_mrope_enabled = is_mrope
+                model_runner.model.get_image_feature = MagicMock()
+                inner = _FakeModel(
+                    forward=MagicMock(),
+                    get_input_embeddings=lambda: torch.nn.Embedding(2, 4),
+                )
+                model_runner.model.model = inner
+                forward_batch = SimpleNamespace(
+                    input_ids=torch.ones(8, dtype=torch.int64),
+                    positions=torch.arange(8, dtype=torch.int64),
+                    mrope_positions=(
+                        torch.zeros(3, 8, dtype=torch.int64) if is_mrope else None
+                    ),
+                    forward_mode=ForwardMode.EXTEND,
+                    capture_hidden_mode=CaptureHiddenMode.NULL,
+                    batch_size=2,
+                    logits_output_mode=LogitsOutputMode.FULL_VOCAB,
+                )
+                policy = Qwen3VLDecoderTpuCompilePolicy(
+                    model_runner=model_runner, owner=inner
+                )
+                self.assertTrue(policy._uses_input_embeds(policy.owner))
+                policy._make_dummy_forward_batch = MagicMock(return_value=forward_batch)
+
+                args, kwargs = policy._make_warmup_inputs(
+                    num_tokens=8,
+                    bs=2,
+                    mode=ForwardMode.EXTEND,
+                    variant="text_ids",
+                )
+                expected_pos = (
+                    forward_batch.mrope_positions
+                    if is_mrope
+                    else forward_batch.positions
+                )
+                self.assertEqual(kwargs, {})
+                self.assertEqual(len(args), 3)
+                self.assertIs(args[0], forward_batch.input_ids)
+                self.assertIs(args[1], expected_pos)
+                self.assertIs(args[2], forward_batch)
+
+    def test_draft_worker_over_mrope_config_warms_1d_positions(self):
+        """A spec-decode draft policy over an mRoPE config (e.g. Qwen3.5 MTP)
+        must still warm 1-D ``[N]`` positions because its runner serves ``[N]``."""
+        self.publish_config(**_EAGLE3_CONFIG)
+        model_runner = _spec_model_runner(is_draft_worker=True)
+        model_runner.model_config.model_is_mrope = True
+        forward_batch = SimpleNamespace(
+            input_ids=torch.ones(8, dtype=torch.int64),
+            positions=torch.arange(8, dtype=torch.int64),
+            mrope_positions=torch.zeros(3, 8, dtype=torch.int64),
+            forward_mode=ForwardMode.DECODE,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            batch_size=8,
+            logits_output_mode=LogitsOutputMode.FULL_VOCAB,
+        )
+        with _target_model_config():
+            policy = SpecDecoderTpuCompilePolicy(
+                model_runner=model_runner, owner=model_runner.model
+            )
+        policy._make_dummy_forward_batch = MagicMock(return_value=forward_batch)
+
+        args, kwargs = policy._make_warmup_inputs(
+            num_tokens=8,
+            bs=8,
+            mode=ForwardMode.DECODE,
+        )
+        self.assertEqual(kwargs, {})
+        self.assertEqual(len(args), 3)
+        self.assertIs(args[0], forward_batch.input_ids)
+        self.assertIs(args[1], forward_batch.positions)
+        self.assertEqual(args[1].ndim, 1)
+        self.assertIs(args[2], forward_batch)
+
+    def test_direct_specialization_key_positional_order_and_position_rank(self):
+        """Qwen3-VL direct key mirrors ``owner.forward`` positional order
+        ``(input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors,
+        input_deepstack_embeds)`` and distinguishes 1-D vs 2-D positions."""
+        policy = Qwen3VLDecoderTpuCompilePolicy(model_runner=_model_runner())
+        input_ids = torch.ones(8, dtype=torch.int64)
+        positions_1d = torch.arange(8, dtype=torch.int64)
+        positions_mrope = torch.zeros(3, 8, dtype=torch.int64)
+        embeds = torch.zeros(8, 4)
+        proxy = PPProxyTensors({"hidden_states": torch.zeros(8, 4)})
+        deepstack = torch.zeros(8, 8)
+        forward_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            batch_size=2,
+            logits_output_mode=LogitsOutputMode.FULL_VOCAB,
+        )
+
+        # Rank / leading shape of positions differentiates specialization keys.
+        key_1d = policy._direct_compile_specialization_key(
+            None, input_ids, positions_1d, forward_batch
+        )
+        key_3arg = policy._direct_compile_specialization_key(
+            None, input_ids, positions_mrope, forward_batch
+        )
+        self.assertNotEqual(key_1d, key_3arg)
+
+        # Positional input_embeds=None matches omitted optional args.
+        key_pos_none = policy._direct_compile_specialization_key(
+            None, input_ids, positions_mrope, forward_batch, None, pp_proxy_tensors=None
+        )
+        self.assertEqual(key_3arg, key_pos_none)
+
+        # 5th positional argument is pp_proxy_tensors, NOT input_deepstack_embeds.
+        key_pos_proxy = policy._direct_compile_specialization_key(
+            None, input_ids, positions_mrope, forward_batch, None, proxy
+        )
+        key_kw_proxy = policy._direct_compile_specialization_key(
+            None, input_ids, positions_mrope, forward_batch, pp_proxy_tensors=proxy
+        )
+        self.assertEqual(key_pos_proxy, key_kw_proxy)
+        self.assertEqual(key_pos_proxy, key_3arg)
+
+        # 4th positional argument is input_embeds.
+        key_pos_embeds = policy._direct_compile_specialization_key(
+            None, None, positions_mrope, forward_batch, embeds
+        )
+        key_kw_embeds = policy._direct_compile_specialization_key(
+            None, None, positions_mrope, forward_batch, input_embeds=embeds
+        )
+        self.assertEqual(key_pos_embeds, key_kw_embeds)
+        self.assertNotEqual(key_3arg, key_pos_embeds)
+
+        # 6th positional argument is input_deepstack_embeds.
+        key_pos_deepstack = policy._direct_compile_specialization_key(
+            None, None, positions_mrope, forward_batch, embeds, None, deepstack
+        )
+        key_kw_deepstack = policy._direct_compile_specialization_key(
+            None,
+            None,
+            positions_mrope,
+            forward_batch,
+            input_embeds=embeds,
+            input_deepstack_embeds=deepstack,
+        )
+        self.assertEqual(key_pos_deepstack, key_kw_deepstack)
+        self.assertNotEqual(key_pos_embeds, key_pos_deepstack)
 
     def test_slices_hidden_and_aux_tuple(self):
         policy = Qwen3VLDecoderTpuCompilePolicy()
@@ -2221,9 +2454,9 @@ class TestPrecompileLoops(_PolicyTestCase):
         )
 
     def test_qwen3_vl_decode_embedding_in_graph_warms_one_convention(self):
-        """With the embedding in the language model, "text_only" already is the
-        serving call (input_ids + mrope positions). "text_ids" would warm 1-D
-        positions an mrope decode never passes: one unused graph per bucket."""
+        """With the embedding in the language model, "text_only" already warms
+        the positional serving call (input_ids + mrope/1-D positions); adding
+        "text_ids" would duplicate the same call shape on every bucket."""
         warmed = self._warmed_decode_variants(decode_embeds_in_language_model=True)
         self.assertEqual(warmed, {(64, "text_only"), (128, "text_only")})
 

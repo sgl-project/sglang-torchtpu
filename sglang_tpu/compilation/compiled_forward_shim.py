@@ -106,6 +106,7 @@ _BS_CPU_LIST_FIELDS = (
 _REAL_Q_KEY = "_tpu_real_q"
 _REAL_B_KEY = "_tpu_real_b"
 _DEFAULT_KWARG_TYPES = (type(None), bool, int, float, str)
+_NO_STATIC_DEFAULT = object()
 
 
 def _extend_batch_cap(
@@ -131,6 +132,31 @@ def _static_default_kwargs(fn: Callable[..., Any]) -> dict[str, Any]:
         if param.default is not inspect.Parameter.empty
         and isinstance(param.default, _DEFAULT_KWARG_TYPES)
     }
+
+
+def _static_default_positional_args(fn: Callable[..., Any]) -> tuple[Any, ...]:
+    """Static defaults for positional params past (input_ids, positions, forward_batch)."""
+    signature = getattr(fn, "__signature__", None)
+    if signature is None:
+        return ()
+    positional = [
+        param
+        for param in signature.parameters.values()
+        if param.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    return tuple(
+        (
+            param.default
+            if param.default is not inspect.Parameter.empty
+            and isinstance(param.default, _DEFAULT_KWARG_TYPES)
+            else _NO_STATIC_DEFAULT
+        )
+        for param in positional[3:]
+    )
 
 
 def _matches_default(value: Any, default: Any) -> bool:
@@ -998,6 +1024,7 @@ class CompiledForwardShim:
         if signature is not None:
             self.__signature__ = signature
         self._default_kwargs = _static_default_kwargs(compiled_fn)
+        self._default_positional_args = _static_default_positional_args(compiled_fn)
         from sglang_tpu.envs import envs as tpu_envs
 
         self._skip_guard_stance = (
@@ -1106,6 +1133,21 @@ class CompiledForwardShim:
                     and _matches_default(v, self._default_kwargs[k])
                 )
             }
+        if self._default_positional_args and args:
+            # Dynamo also distinguishes omitted optional positional args from
+            # explicit trailing defaults (e.g. wrappers passing input_embeds=None
+            # positionally); strip matching trailing defaults.
+            end = len(args)
+            if end <= len(self._default_positional_args):
+                while end > 0:
+                    default = self._default_positional_args[end - 1]
+                    if default is _NO_STATIC_DEFAULT or not _matches_default(
+                        args[end - 1], default
+                    ):
+                        break
+                    end -= 1
+                if end < len(args):
+                    args = args[:end]
         # The fused draft loop inlines this call into its own Dynamo graph.
         # Reading the checker there would put it in that graph's guards, so
         # attaching it later would recompile the graph this very tool exists to
