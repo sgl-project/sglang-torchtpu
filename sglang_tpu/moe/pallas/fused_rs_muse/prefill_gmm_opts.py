@@ -74,7 +74,7 @@ def resolve_static_fp8_lhs_scale(
         )
     if val > 0.0:
         return val
-    return _DEFAULT_STATIC_FP8_LHS_SCALE if int(pq_lhs_mode or 0) == 6 else 0.0
+    return _DEFAULT_STATIC_FP8_LHS_SCALE if int(pq_lhs_mode or 0) >= 6 else 0.0
 
 
 def resolve_static_fp8_gmm2_scale(raw_scale: float | int | None) -> float:

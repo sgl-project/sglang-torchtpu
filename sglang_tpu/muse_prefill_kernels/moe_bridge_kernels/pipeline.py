@@ -1867,7 +1867,7 @@ def parse_prefill_topk_prune_spec(
 
     def _parse_layers(raw_sel: str) -> list[int]:
         sel = raw_sel.strip().lower()
-        if sel in ("all", "*"):
+        if sel in ("all", "*", "default"):
             return list(range(num_layers))
         if not sel:
             raise ValueError(f"Empty layer selector in PREFILL_TOPK_PRUNE={spec!r}")
@@ -2638,10 +2638,11 @@ def fused_moe_full_bridge_and_ffn(
             if _static_fp8_lhs_scale > 0.0
             else _pq_lhs_raw
         )
+        _min_pq_m = 8192 if _pq_lhs_mode >= 7 else 16384
         _use_pq_lhs_fp8 = (
             _pq_lhs_mode >= 1
             and not ep_tp2_mode
-            and (ep_size * t_local * topk) >= 16384
+            and (ep_size * t_local * topk) >= _min_pq_m
             and (
                 (
                     jnp.dtype(w1_l.dtype) == jnp.float4_e2m1fn
@@ -2671,7 +2672,7 @@ def fused_moe_full_bridge_and_ffn(
         _b2_direct_fp8_2half = (
             _use_pq_lhs_fp8
             and not _b2_direct_fp8_1pass
-            and _pq_lhs_mode in (5, 6)
+            and _pq_lhs_mode >= 5
         )
         _b2_pow2_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_B2_POW2_CHUNKS", None)
         _use_b2_pow2 = bool(
@@ -2946,6 +2947,18 @@ def fused_moe_full_bridge_and_ffn(
                     ).reshape(-1)
                 else:
                     hidden_states_scale = None
+                hs_buf = None
+                if len(ag_chunks) > 1:
+                    hs_buf = jnp.empty(
+                        (ep_size, t_local * k_grp, 128),
+                        dtype=ag_chunks[0][2].dtype,
+                    )
+                    for off_c, ck_c, ag_c, _ in ag_chunks[:-1]:
+                        hs_buf = jax.lax.dynamic_update_slice(
+                            hs_buf,
+                            ag_c.reshape(ep_size, ck_c * k_grp, 128),
+                            (0, off_c * k_grp, 0),
+                        )
                 local_topk_ids_u8_b, global_topk_u8_b, _ = jax.lax.optimization_barrier(
                     (local_topk_ids_u8, global_topk_u8, prev_i8)
                 )
@@ -2968,16 +2981,12 @@ def fused_moe_full_bridge_and_ffn(
                         ep_size * t_local, k_grp, 128
                     )
                 else:
-                    hs_buf = jnp.empty(
-                        (ep_size, t_local * k_grp, 128),
-                        dtype=ag_chunks[0][2].dtype,
+                    off_c, ck_c, ag_c, _ = ag_chunks[-1]
+                    hs_buf = jax.lax.dynamic_update_slice(
+                        hs_buf,
+                        ag_c.reshape(ep_size, ck_c * k_grp, 128),
+                        (0, off_c * k_grp, 0),
                     )
-                    for off_c, ck_c, ag_c, _ in ag_chunks:
-                        hs_buf = jax.lax.dynamic_update_slice(
-                            hs_buf,
-                            ag_c.reshape(ep_size, ck_c * k_grp, 128),
-                            (0, off_c * k_grp, 0),
-                        )
                     hidden_states = hs_buf.reshape(ep_size * t_local, k_grp, 128)
             elif (
                 (fused_b1_b2_mode in (1, 2) and (t_local % 128 == 0))

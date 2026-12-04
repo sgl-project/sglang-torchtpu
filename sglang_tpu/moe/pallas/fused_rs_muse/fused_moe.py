@@ -675,11 +675,12 @@ def moe_gmm_local_rs_nodedup(
     size_m = lhs_indices.shape[0]
     _smem_rows = fused_rs_smem_rows(size_m, ep_size, expert_tp)
     _assert_fused_rs_smem_safe(size_m if not expert_tp else _smem_rows)
+    _pq_lhs_mode_fm = int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8.get() or 0)
     if (
         hidden_states_scale is None
-        and int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8.get() or 0) >= 1
+        and _pq_lhs_mode_fm >= 1
         and jnp.dtype(hidden_states_local.dtype) == jnp.bfloat16
-        and size_m >= 16384
+        and size_m >= (8192 if _pq_lhs_mode_fm >= 7 else 16384)
         and w1_scale is not None
         and not fp8_direct_write
         and not fp4_w4a16

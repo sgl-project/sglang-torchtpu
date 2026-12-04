@@ -1058,7 +1058,7 @@ def build_eplb_moe_op(
         my_rank = lax.axis_index(axis_name)
         t_loc = raw_local_ids.shape[0]
         if causal_chunk_stream:
-            from sglang_tpu.moe.pallas.fused_moe_rs_op import get_mesh_shape_product
+            from sglang_tpu.moe.pallas.fused_rs.utils import get_mesh_shape_product
             from sglang_tpu.muse_prefill_kernels.causal_chunk_stream import (
                 chunk_major_global_token_ids_jax,
                 resolve_causal_chunks,

@@ -8550,3 +8550,253 @@ def test_w58_kernel_d_fused_p1_q512_vmem_and_multi_b2_chunks():
     finally:
         jax.clear_caches()
         gc.collect()
+
+
+def test_w59_b2_subn1024_dus_eplb_import_and_pq7() -> None:
+    """Verify w59 kernel_b2 sub_n=1024, dus_pre_rt, eplb import fix, default alias, and pq>=7."""
+    import gc
+    import inspect
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.moe.pallas.fused_rs.utils import get_mesh_shape_product
+    from sglang_tpu.moe.pallas.fused_rs_muse import fused_moe as fm_mod
+    from sglang_tpu.moe.pallas.fused_rs_muse.prefill_gmm_opts import (
+        resolve_static_fp8_lhs_scale,
+    )
+    from sglang_tpu.muse_prefill_kernels import eplb as eplb_mod
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import (
+        kernel_b2 as b2_mod,
+        pipeline as pl_mod,
+    )
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    # 1) #11858 §1: "default=" alias in parse_prefill_topk_prune_spec
+    cfg_default = pl_mod.parse_prefill_topk_prune_spec(
+        "default=1.0:0:8:8:1;6-55=0.84:0:2:8:1", num_layers=62
+    )
+    cfg_all = pl_mod.parse_prefill_topk_prune_spec(
+        "all=1.0:0:8:8:1;6-55=0.84:0:2:8:1", num_layers=62
+    )
+    cfg_omit = pl_mod.parse_prefill_topk_prune_spec(
+        "6-55=0.84:0:2:8:1", num_layers=62
+    )
+    cfg_upper = pl_mod.parse_prefill_topk_prune_spec(
+        "DEFAULT=1.0:0:8:8:1;6-55=0.84:0:2:8:1", num_layers=62
+    )
+    assert cfg_default == cfg_all == cfg_omit == cfg_upper
+    assert cfg_default[0] == (1.0, 0.0, 8.0, 8.0, 1.0)
+    assert cfg_default[6] == (0.84, 0.0, 2.0, 8.0, 1.0)
+    assert cfg_default[56] == (1.0, 0.0, 8.0, 8.0, 1.0)
+
+    # 2) #11840: eplb.py broken get_mesh_shape_product import cured
+    eplb_src = inspect.getsource(eplb_mod)
+    assert "from sglang_tpu.moe.pallas.fused_moe_rs_op import get_mesh_shape_product" not in eplb_src
+    assert "from sglang_tpu.moe.pallas.fused_rs.utils import get_mesh_shape_product" in eplb_src
+    assert callable(get_mesh_shape_product)
+
+    # 3) Opt-in PQ>=7 threshold & static scale shorthand
+    assert resolve_static_fp8_lhs_scale(7, 0.0) == 8.0
+    assert resolve_static_fp8_lhs_scale(7, 4.0) == 4.0
+    assert resolve_static_fp8_lhs_scale(5, 0.0) == 0.0
+    fm_src = inspect.getsource(fm_mod.moe_gmm_local_rs_nodedup)
+    assert "8192 if _pq_lhs_mode_fm >= 7 else 16384" in fm_src
+    pl_src = inspect.getsource(pl_mod.fused_moe_full_bridge_and_ffn)
+    assert "_min_pq_m = 8192 if _pq_lhs_mode >= 7 else 16384" in pl_src
+    assert "for off_c, ck_c, ag_c, _ in ag_chunks[:-1]:" in pl_src
+    b2_src = inspect.getsource(b2_mod.pallas_fused_b1_b2_wpool_quant)
+    assert "sub_n = 2048 if use_bm256 else 1024" in b2_src
+    assert "for k2 in range(0, sub_n, 256):" in b2_src
+    assert "for kh in range(0, he_dim, 1024):" in b2_src
+
+    # 4) TPU7x AOT lowering for kernel_b2 sub_n=1024 + pipeline PQ=7 vs PQ=6 at M=8192
+    try:
+        topo = topologies.get_topology_desc(
+            platform="tpu", topology_name="tpu7x=2x2x1"
+        )
+        mesh = Mesh(np.array(topo.devices), ("model",))
+        assert get_mesh_shape_product(mesh, "model") == 8
+        sh_r = NamedSharding(mesh, P())
+        sh_m = NamedSharding(mesh, P("model"))
+        sh_m0 = NamedSharding(mesh, P("model", None))
+        sd = jax.ShapeDtypeStruct
+
+        with (
+            patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            b2_env = {
+                "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST": "1",
+                "SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM": "1",
+            }
+            b2_args = (
+                sd((256, 8192), jnp.bfloat16, sharding=sh_r),
+                sd((256, 8192), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+                sd((8192, 256), jnp.bfloat16, sharding=sh_r),
+                sd((256,), jnp.float32, sharding=sh_r),
+                sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((4096,), jnp.float32, sharding=sh_r),
+                sd((4096,), jnp.bfloat16, sharding=sh_r),
+            )
+            with patch.dict(os.environ, b2_env):
+                jax.clear_caches()
+                hlo_b2 = (
+                    jax.jit(
+                        jax.shard_map(
+                            lambda *xs: b2_mod.pallas_fused_b1_b2_wpool_quant(
+                                *xs,
+                                router_mode="bf16_hilo_pre",
+                                fp8_wpool=True,
+                                emit_fp8_gmm=True,
+                                static_fp8_scale=8.0,
+                            )[:1],
+                            mesh=mesh,
+                            in_specs=(P(),) * 10,
+                            out_specs=(P(),),
+                            check_vma=False,
+                        )
+                    )
+                    .trace(*b2_args)
+                    .lower()
+                    .as_text("stablehlo")
+                )
+            assert "pallas_fused_b1_b2_bf16_hilo_pre_fp8_full_bm128_f256_dbl_outfp8_s8" in hlo_b2
+
+            pipe_base_env = {
+                "SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2": "4",
+                "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST": "1",
+                "SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM": "1",
+                "SGLANG_TPU_MUSE_KERNEL_B2_POW2_CHUNKS": "1",
+                "SGLANG_TPU_MUSE_KERNEL_B2_PACK_BF16_SCALE": "1",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_LAYOUT_DEQUANT": "1",
+                "SGLANG_TPU_MUSE_KERNEL_D_T64_C16": "1",
+                "SGLANG_TPU_MUSE_KERNEL_D_T128_FAST": "1",
+                "SGLANG_TPU_MUSE_KERNEL_D_OPT": "3",
+                "SGLANG_TPU_MUSE_KERNEL_D_TOK_TILE": "64",
+                "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "4096",
+                "SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP": "1",
+                "SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE": "0",
+                "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+                "SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS": "4096",
+                "SGLANG_TPU_MUSE_KERNEL_COMPACT_FP4_QBLOCK": "512",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": "8",
+                "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "3",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N": "256",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_W2_FP8_CACHE": "1",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU": "1",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_GATHER_2AHEAD": "6",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS": "4",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": "2",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_INTERLEAVE_RS": "12",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+                "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+                "SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "1",
+                "SGLANG_TPU_MUSE_KERNEL_ROUTING_NATIVE_PACK": "1",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_CHIPMATE_REBALANCE": "0",
+            }
+            pipe_args = (
+                sd((1024, 8192), jnp.bfloat16, sharding=sh_m0),
+                sd((1024, 8192), jnp.float32, sharding=sh_m0),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+                sd((8192, 256), jnp.bfloat16, sharding=sh_r),
+                sd((256,), jnp.float32, sharding=sh_r),
+                sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((4096,), jnp.float32, sharding=sh_r),
+                sd((4096,), jnp.bfloat16, sharding=sh_r),
+                sd((256, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((256, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((256, 8, 8192), jnp.bfloat16, sharding=sh_m),
+                sd((256, 8, 4096), jnp.bfloat16, sharding=sh_m),
+                sd((4096,), jnp.bfloat16, sharding=sh_r),
+                sd((8,), jnp.int32, sharding=sh_m),
+                sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+            )
+            in_sp = (
+                P("model", None),
+                P("model", None),
+                P(),
+                P(),
+                P(),
+                P(),
+                P(),
+                P(),
+                P(),
+                P(),
+                P("model"),
+                P("model"),
+                P("model"),
+                P("model"),
+                P(),
+                P("model"),
+                P(),
+                P(),
+                P(),
+                P(),
+                P(),
+                P(),
+            )
+            out_sp = (P("model", None),) * 4
+
+            def _lower_pipe(pq_mode: str) -> str:
+                with patch.dict(
+                    os.environ,
+                    {
+                        **pipe_base_env,
+                        "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": pq_mode,
+                    },
+                ):
+                    jax.clear_caches()
+                    return (
+                        jax.jit(
+                            jax.shard_map(
+                                lambda *xs: pl_mod.fused_moe_full_bridge_and_ffn(
+                                    *xs,
+                                    mesh=mesh,
+                                    router_mode="bf16_hilo_pre",
+                                    b2_layout="nstream",
+                                    b2_two_half=True,
+                                    b2_deq0_first=True,
+                                    hoist_routing=True,
+                                    d_layout="4slab",
+                                    d_tok_tile=64,
+                                    d_fp8_unpool=True,
+                                    in_shard_map=True,
+                                    b2_deq0_new_buffer=True,
+                                ),
+                                mesh=mesh,
+                                in_specs=in_sp,
+                                out_specs=out_sp,
+                                check_vma=False,
+                            )
+                        )
+                        .trace(*pipe_args)
+                        .lower()
+                        .as_text("stablehlo")
+                    )
+
+            hlo_pq6 = _lower_pipe("6")
+            hlo_pq7 = _lower_pipe("7")
+            assert "_outfp8_s8" not in hlo_pq6
+            assert "_outfp8_s8" in hlo_pq7
+    finally:
+        jax.clear_caches()
+        gc.collect()
