@@ -334,6 +334,14 @@ class TpuEnvs:
     # one Pallas kernel (attention/pallas/dsa_key_store.py, same bytes as the
     # XLA path); False keeps the XLA whole-row scatter for every batch.
     SGLANG_TPU_DSA_PALLAS_KEY_STORE = EnvBool(True)
+    # DSA sparse MLA KV cache in the SparseCore layout (uint32 rows): the split pool
+    # allocates NoPE and RoPE in the shapes of kv_cache_utils.SparseMLAKVCacheSpec
+    # (bytes_per_token follows them) and the per-query kernel uses the native
+    # SparseCore gather (mla_sparse_fused.SPARSECORE_*). The query-blocked prefill is
+    # not taken. Applies only to plain DSA (index kpool 1, GLM-5.2) at page size 64
+    # without DCP or SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT; anything else keeps
+    # the TensorCore layout (TpuSplitMLATokenToKVPool.sparsecore_kv_layout).
+    SGLANG_TPU_DSA_SPARSECORE_KV_CACHE = EnvBool(True)
     # Plain DSA indexer (index kpool 1): emit flat physical KV cache slots
     # (page * page_size + offset) on SparseCore and skip the TensorCore
     # page-table lookup in sparse MLA attention; False keeps sequence-local

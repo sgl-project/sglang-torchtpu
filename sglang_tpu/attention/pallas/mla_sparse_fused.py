@@ -12,14 +12,11 @@ runs.
 
 The kernels keep a layer's cache in two buffers of raw FP8 bytes:
 
-* NoPE, ``uint8[num_pages, page_size, 4, 128]``: 512 bytes per token.
-* RoPE, ``uint8[num_pages, page_size // 4, 4, 128]``: 64 bytes per token,
-  padded to 128.
-
-``TpuSplitMLATokenToKVPool`` allocates them. The kernels call this the
-TensorCore layout; it keeps all of a token's bytes together.
-TODO(sglang-torchtpu#1072): measure the kernels' other layout (SparseCore),
-which is meant to gather keys faster.
+* TensorCore layout: ``uint8[num_pages, page_size, 4, 128]`` NoPE and
+  ``uint8[num_pages, page_size // 4, 4, 128]`` RoPE.
+* SparseCore layout (``SGLANG_TPU_DSA_SPARSECORE_KV_CACHE``): ``uint32`` word-
+  banded rows (``[num_pages, 64, 128]`` NoPE and ``[num_pages, 8, 128]`` packed
+  RoPE at page size 64), read directly by the native SparseCore gather.
 """
 
 import jax
@@ -28,13 +25,12 @@ import jax.numpy as jnp
 from sglang_tpu.attention.pallas.mla_sparse import kv_cache_utils
 from sglang_tpu.attention.pallas.mla_sparse.kernel import (
     DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE,
+    SPARSECORE_CACHE_LAYOUT,
     TENSORCORE_CACHE_LAYOUT,
     sparse_ragged_paged_attention,
 )
 from sglang_tpu.attention.pallas.mla_sparse.kv_cache_utils import (
     KVCacheLayout,
-    KVCacheType,
-    SparseMLAKVCacheSpec,
 )
 from sglang_tpu.attention.pallas.mla_sparse_qblock import (
     MIN_QUERY_BLOCK,
@@ -78,6 +74,16 @@ QBLOCK_TOKENS_MAX_PAGES_PER_SEQ = 256
 NOPE_DIM = 512
 ROPE_DIM = 64
 
+# SparseCore cache layout (uint32 rows, native SparseCore gather): 128-query
+# chunks with paired adjacent-atom steps (32 64-row atoms = 16 paired 128-row
+# steps), 64-row indirect DMAs, compact RoPE output, vperm.slane NoPE unpack,
+# split-q VMEM join, and narrow 512-wide output.
+SPARSECORE_GATHER_CHUNK_TOKENS = 128
+SPARSECORE_ATOMS_PER_BATCH = 32
+SPARSECORE_PAIRED_ROWS_PER_DMA = 64
+SPARSECORE_UNPAIRED_ROWS_PER_DMA = 32
+SPARSECORE_NOPE_UNPACK = "vperm"
+
 
 def qblock_query_block(
     num_heads: int,
@@ -108,49 +114,76 @@ def qblock_query_block(
     )
 
 
-def _split_specs(
-    num_pages: int, page_size: int
-) -> tuple[SparseMLAKVCacheSpec, SparseMLAKVCacheSpec]:
-    """Describe one layer's NoPE and RoPE buffers.
+def _sparsecore_atoms(num_tokens: int, chunk_tokens: int, topk: int) -> int:
+    """Largest power of two <= SPARSECORE_ATOMS_PER_BATCH the native gather can
+    take for every chunk: each chunk's ``tokens * topk`` rows must split into
+    whole owner batches of ``num_owners * 64 * atoms`` (verify's 24 tokens x
+    2048 picks take 8, not 16)."""
+    from sglang_tpu.attention.pallas.mla_sparse import native_sc_gather as nsc
 
-    A spec gives a buffer's shape and dtype. The kernels' cache writer checks
-    the buffers it is given against these specs.
-    """
-    return (
-        SparseMLAKVCacheSpec.create(
-            KVCacheType.NOPE, KVCacheLayout.TENSORCORE, num_pages, page_size, NOPE_DIM
+    owners = nsc.NUM_CORES * nsc.NUM_SUBCORES
+    sizes = {min(chunk_tokens, num_tokens)}
+    if num_tokens % chunk_tokens:
+        sizes.add(num_tokens % chunk_tokens)
+    atoms = SPARSECORE_ATOMS_PER_BATCH
+    while atoms > 1 and any(
+        (n * topk) % (owners * nsc.OCCURRENCES_PER_ATOM * atoms) for n in sizes
+    ):
+        atoms //= 2
+    return atoms
+
+
+def _sparsecore_gather_kwargs(
+    cache_nope: jax.Array, cache_rope: jax.Array, topk: int, atoms: int
+) -> dict:
+    """Native SparseCore gather schedule for the SparseCore cache layout."""
+    from sglang_tpu.attention.pallas.mla_sparse import native_sc_gather as nsc
+
+    rope_words = cache_rope.size // (cache_nope.size // 128)
+    compact = rope_words == 16 and topk % nsc.OCCURRENCES_PER_ATOM == 0
+    pair_atoms = compact and atoms >= 2 and topk % nsc.PAIRED_OCCURRENCES_PER_ATOM == 0
+    kwargs = dict(
+        sparsecore_rows_per_dma=(
+            SPARSECORE_PAIRED_ROWS_PER_DMA
+            if pair_atoms
+            else SPARSECORE_UNPAIRED_ROWS_PER_DMA
         ),
-        SparseMLAKVCacheSpec.create(
-            KVCacheType.ROPE, KVCacheLayout.TENSORCORE, num_pages, page_size, ROPE_DIM
-        ),
+        nope_unpack=SPARSECORE_NOPE_UNPACK,
     )
+    if compact:
+        kwargs["compact_rope_output"] = True
+    if pair_atoms:
+        kwargs["sparsecore_pair_atoms"] = True
+    return kwargs
+
+
+def cache_layout_of(cache_nope: jax.Array) -> KVCacheLayout:
+    """The layout a NoPE buffer was allocated in: uint32 is SparseCore, uint8
+    TensorCore (``TpuSplitMLATokenToKVPool``, SGLANG_TPU_DSA_SPARSECORE_KV_CACHE)."""
+    if cache_nope.dtype == jnp.uint32:
+        return KVCacheLayout.SPARSECORE
+    return KVCacheLayout.TENSORCORE
+
+
+from sglang_tpu.mla_sparse_kv_spec import split_mla_kv_specs as _split_specs
 
 
 def _store_step(
     cache_nope: jax.Array,
     cache_rope: jax.Array,
-    new_kv_c: jax.Array,  # fp8[max_num_tokens, 512]
-    new_k_pe: jax.Array,  # fp8[max_num_tokens, 64]
+    new_kv_c: jax.Array,
+    new_k_pe: jax.Array,
     kv_lens: jax.Array,
     page_indices: jax.Array,
     cu_q_lens: jax.Array,
     distribution: jax.Array,
     write_rope: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
-    """Store this step's tokens in the layer's two cache buffers.
-
-    ``write_rope=False`` leaves the rope buffer untouched (see
-    ``update_sparse_mla_kv_cache``).
-    """
-    # The pool allocates the buffers without importing the kernels. The writer
-    # below checks them against these specs, so a buffer with the wrong shape
-    # or dtype fails here instead of being written with a wrong layout.
+    """Store this step's tokens in the layer's two cache buffers."""
     num_pages, page_size = cache_nope.shape[:2]
-    nope_spec, rope_spec = _split_specs(num_pages, page_size)
-    # A batch is padded to a fixed number of rows. A padded row still carries
-    # one query token, but it is not a real request, so its token must not be
-    # stored. distribution[2] is the number of real requests; clipping
-    # cu_q_lens there makes the writer skip every token after them.
+    nope_spec, rope_spec = _split_specs(
+        num_pages, page_size, cache_layout_of(cache_nope)
+    )
     active_cu_q_lens = jnp.minimum(cu_q_lens, cu_q_lens[distribution[2]])
     return kv_cache_utils.update_sparse_mla_kv_cache(
         cache_nope,
@@ -171,8 +204,8 @@ def sparse_mla_attention_fused(
     q_pe: jax.Array,  # bf16[max_num_tokens, num_q_heads, 64]
     new_kv_c: jax.Array,  # fp8[max_num_tokens, 512]
     new_k_pe: jax.Array,  # fp8[max_num_tokens, 64]
-    cache_nope: jax.Array,  # u8[num_pages, page_size, 4, 128]
-    cache_rope: jax.Array,  # u8[num_pages, page_size // 4, 4, 128]
+    cache_nope: jax.Array,  # u8[num_pages, page_size, 4, 128] or u32[num_pages, page_size, 128]
+    cache_rope: jax.Array,  # u8[num_pages, page_size // 4, 4, 128] or u32[num_pages, rope_rows, 128]
     kv_lens: jax.Array,  # i32[max_num_seqs]; already counts this step's tokens
     page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
     cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
@@ -188,22 +221,10 @@ def sparse_mla_attention_fused(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Run one step: store the new tokens in the cache, then attend.
 
-    Each row of ``topk_indices`` lists the key positions one query token may
-    attend to, counted from the start of its own sequence. The valid positions
-    come first and the rest of the row is ``-1``.
-
     ``topk_is_physical``: the rows are flat cache slots (``page * page_size +
     offset``) instead, as a physical-slot indexer emits them. Attention then
     skips the page-table lookup (``gather_page_ids``). Same layout otherwise:
     valid slots first, ``-1`` padded. The query-blocked prefill is not taken.
-
-    ``zero_rope`` is for a model without rope, whose rope lane (``q_pe`` and
-    ``new_k_pe``) is identically zero. The rope cache is allocated zeroed, so
-    the step neither writes nor reads it: the rope score term is 0 either way,
-    and the output does not change.
-
-    Returns ``(output, cache_nope, cache_rope)``: the attention output
-    ``[max_num_tokens, num_q_heads, 512]`` and the two updated buffers.
     """
     if new_kv_c.shape[-1] != NOPE_DIM or new_k_pe.shape[-1] != ROPE_DIM:
         raise ValueError(
@@ -230,18 +251,17 @@ def sparse_mla_attention_fused(
         pages_per_seq=pages_per_seq,
         dtype=ql_nope.dtype,
     )
+    sparsecore = cache_layout_of(cache_nope) is KVCacheLayout.SPARSECORE
     if (
         qblock_kpool
         and not topk_is_physical
+        and not sparsecore
         and query_block is not None
         and ql_nope.shape[0] >= QBLOCK_MIN_TOKENS
         and pages_per_seq <= QBLOCK_MAX_PAGES_PER_SEQ
-        # One 32-bit selection word per page: page_size // kpool pools.
         and cache_nope.shape[1] // qblock_kpool == 32
         and topk_indices.shape[1] % qblock_kpool == 0
     ):
-        # Rows from the pooled indexer (pool size qblock_kpool): one program per
-        # block of queries reads the union of their pages once.
         out = sparse_mla_prefill_qblock(
             ql_nope,
             q_pe,
@@ -260,6 +280,30 @@ def sparse_mla_attention_fused(
         )
         return out, cache_nope, cache_rope
 
+    if sparsecore:
+        chunk_tokens = min(SPARSECORE_GATHER_CHUNK_TOKENS, max(64, ql_nope.shape[0]))
+        atoms = _sparsecore_atoms(ql_nope.shape[0], chunk_tokens, topk_indices.shape[1])
+        out = sparse_ragged_paged_attention(
+            ql_nope,
+            cache_nope,
+            cache_rope,
+            topk_indices,
+            None if topk_is_physical else page_indices,
+            cu_q_lens,
+            distribution,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            cache_layout=SPARSECORE_CACHE_LAYOUT,
+            gather_and_attention_chunk_size=chunk_tokens,
+            sparsecore_atoms_per_batch=atoms,
+            narrow_output=True,
+            q_rope=q_pe,
+            **_sparsecore_gather_kwargs(
+                cache_nope, cache_rope, topk_indices.shape[1], atoms
+            ),
+        )
+        return out, cache_nope, cache_rope
+
     # out: bf16[max_num_tokens, num_q_heads, 576].
     out = sparse_ragged_paged_attention(
         jnp.concatenate([ql_nope, q_pe], axis=-1),
@@ -271,14 +315,12 @@ def sparse_mla_attention_fused(
         distribution,
         sm_scale=sm_scale,
         k_scale=k_scale,
+        gather_rope=not zero_rope,
         cache_layout=TENSORCORE_CACHE_LAYOUT,
         gather_and_attention_chunk_size=min(
             gather_chunk_tokens, max(64, ql_nope.shape[0])
         ),
-        gather_rope=not zero_rope,
     )
-    # The kernel returns 512 NoPE + 64 RoPE values per head. Only the NoPE part
-    # is the attention output.
     return out[..., :NOPE_DIM], cache_nope, cache_rope
 
 
@@ -313,19 +355,12 @@ def sparse_mla_prefill_window(
     k_scale: float,
     topk_is_physical: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Store every token of the step, then attend one window of it.
-
-    SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT: each attention-TP rank passes
-    its window's queries for every head and the indexer rows it selected for
-    them. ``window_cu_q_lens`` is ``clip(cu_q_lens - window_start, 0,
-    window)``: each request keeps its slot, with its tokens inside the window.
-    Each (token, head) then goes through the per-query path of
-    ``sparse_mla_attention_fused`` as it does there: the same gathered cache
-    rows, mask and softmax.
-
-    Returns ``(output, cache_nope, cache_rope)``: ``[window, all heads, 512]``
-    and the two updated buffers.
-    """
+    """Store every token of the step, then attend one window of it."""
+    if cache_layout_of(cache_nope) is not KVCacheLayout.TENSORCORE:
+        raise ValueError(
+            "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT needs the TensorCore KV "
+            "layout; unset SGLANG_TPU_DSA_SPARSECORE_KV_CACHE."
+        )
     cache_nope, cache_rope = _store_step(
         cache_nope,
         cache_rope,
@@ -370,20 +405,14 @@ def sparse_mla_prefill_fused_tokens(
     sm_scale: float,
     k_scale: float,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """``sparse_mla_attention_fused`` for plain-DSA prefill, head-major queries.
-
-    Rows are exact token top-k lists (``index_kpool == 1``). Batches of
-    ``QBLOCK_MIN_TOKENS``+ tokens, a multiple of 128, with contexts up
-    to ``QBLOCK_TOKENS_MAX_PAGES_PER_SEQ`` pages, take the query-blocked kernel
-    (``mla_sparse_qblock_tokens``); the others the per-query kernel.
-
-    Returns ``(output, cache_nope, cache_rope)`` with the output head-major,
-    ``[num_q_heads, max_num_tokens, 512]``.
-    """
+    """``sparse_mla_attention_fused`` for plain-DSA prefill, head-major queries."""
     num_tokens = ql_nope.shape[1]
     page_size = cache_nope.shape[1]
     pages_per_seq = page_indices.shape[0] // (cu_q_lens.shape[0] - 1)
-    if qblock_tokens_supported(num_tokens, pages_per_seq, page_size):
+    if (
+        qblock_tokens_supported(num_tokens, pages_per_seq, page_size)
+        and cache_layout_of(cache_nope) is KVCacheLayout.TENSORCORE
+    ):
         cache_nope, cache_rope = _store_step(
             cache_nope,
             cache_rope,

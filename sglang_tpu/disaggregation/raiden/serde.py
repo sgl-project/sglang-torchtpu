@@ -65,6 +65,7 @@ class MessageTag(bytes, enum.Enum):
 # KV layout tags. A peer of the other layout registers rows of another size,
 # so a decode refuses a prefill whose tag differs from its own.
 PER_LAYER_KV_LAYOUT = "per-layer"
+SPARSECORE_MLA_KV_LAYOUT = "sparsecore-mla"
 BLOCK_MAJOR_KV_LAYOUT = "block-major"
 UNIFIED_SWA_KV_LAYOUT = "unified-swa"
 

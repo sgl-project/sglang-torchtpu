@@ -79,8 +79,9 @@ class RaidenReceiverMixin:
         reason = (
             f"Raiden P/D peers disagree on the KV layout: the prefill registers "
             f"{remote_layout} KV and this decode {self.kv_layout} KV; set "
-            "SGLANG_TPU_USE_BLOCK_MAJOR_KV and --enable-unified-memory the same "
-            "on prefill and decode"
+            "SGLANG_TPU_USE_BLOCK_MAJOR_KV, SGLANG_TPU_DSA_SPARSECORE_KV_CACHE, "
+            "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT, and "
+            "--enable-unified-memory so both peers select the same KV layout"
         )
         logger.error(
             "RaidenKVManager rank%d room %s: %s", self.attn_tp_rank, room, reason
