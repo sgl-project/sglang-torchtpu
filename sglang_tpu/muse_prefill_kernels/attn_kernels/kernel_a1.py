@@ -6311,8 +6311,11 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         and q_size % 512 == 0
     )
     sub_n_qkv = 256 if sub_n_tp16_256 else (512 if sub_n_tp8_512 else 0)
-    sub_n_gate = sub_n_qkv
-    if sub_n_qkv == 256:
+    qkv_col_outer = bool(sub_n_qkv > 0 and t_blk % 256 == 0)
+    sub_n_gate = 0 if qkv_col_outer else sub_n_qkv
+    if qkv_col_outer:
+        tm_eff = 256
+    elif sub_n_qkv == 256:
         tm_eff = 128
     else:
         tm_eff = (
@@ -6331,6 +6334,8 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     )
     if inline_gate:
         tm_gate = tm_eff
+    elif qkv_col_outer:
+        tm_gate = 512 if t_blk % 512 == 0 else 256
     elif sub_n_gate == 512 and t_blk == 512:
         tm_gate = 512
     elif sub_n_gate > 0:
@@ -6536,66 +6541,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
                     else q_norm.astype(jnp.bfloat16)
                 )
 
-        for m0 in range(0, t_blk, tm_eff):
-            m1 = m0 + tm_eff
-            x_m = x_vmem[m0:m1, :]
-            cos_m = cos_vmem[m0:m1, :] if use_rope else None
-            sin_m = sin_vmem[m0:m1, :] if use_rope else None
-            if sub_n_qkv > 0:
-                step_slices = sub_n_qkv // 128
-                for s0 in range(0, num_q_slices, step_slices):
-                    c0 = s0 * 128
-                    c1 = c0 + sub_n_qkv
-                    acc_q = (
-                        jnp.dot(
-                            x_m,
-                            w_qkv_tile[:, c0:c1],
-                            preferred_element_type=jnp.float32,
-                        )
-                        * w_sc_vec[:, c0:c1]
-                    )
-                    for ds in range(step_slices):
-                        s = s0 + ds
-                        _emit_q_slice(
-                            acc_q[:, ds * 128 : (ds + 1) * 128],
-                            s * 128,
-                            (s + 1) * 128,
-                            m0,
-                            m1,
-                            cos_m,
-                            sin_m,
-                        )
-                acc_kv = (
-                    jnp.dot(
-                        x_m,
-                        w_qkv_tile[:, q_size : q_size + kv_cols],
-                        preferred_element_type=jnp.float32,
-                    )
-                    * w_sc_vec[:, q_size : q_size + kv_cols]
-                )
-            else:
-                acc = (
-                    jnp.dot(
-                        x_m,
-                        w_qkv_tile,
-                        preferred_element_type=jnp.float32,
-                    )
-                    * w_sc_vec
-                )
-                if inline_gate:
-                    g_acc = (
-                        jnp.dot(
-                            x_m,
-                            w_g_tile,
-                            preferred_element_type=jnp.float32,
-                        )
-                        * wg_sc_vec
-                    )
-                    g_out_ref[m0:m1, :] = g_acc.astype(jnp.bfloat16)
-                for s in range(num_q_slices):
-                    c0, c1 = s * 128, (s + 1) * 128
-                    _emit_q_slice(acc[:, c0:c1], c0, c1, m0, m1, cos_m, sin_m)
-                acc_kv = acc[:, q_size : q_size + kv_cols]
+        def _emit_kv_slice(acc_kv, m0: int, m1: int, cos_m, sin_m):
             if h_kv_local == 1:
                 sq_lo = jnp.sum(acc_kv * acc_kv * mask_lo, axis=1, keepdims=True) * (
                     1.0 / 64.0
@@ -6642,6 +6588,114 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
                 kv_send_vmem[qslot, m0:m1, 128:256] = jnp.clip(
                     v_pair.astype(jnp.float32) * inv_v_scale, -FP8_MAX, FP8_MAX
                 ).astype(jnp.float8_e4m3fn)
+
+        if qkv_col_outer:
+            step_slices = sub_n_qkv // 128
+            for s0 in range(0, num_q_slices, step_slices):
+                c0 = s0 * 128
+                c1 = c0 + sub_n_qkv
+                w_sub = w_qkv_tile[:, c0:c1]
+                sc_sub = w_sc_vec[:, c0:c1]
+                for m0 in range(0, t_blk, tm_eff):
+                    m1 = m0 + tm_eff
+                    cos_m = cos_vmem[m0:m1, :] if use_rope else None
+                    sin_m = sin_vmem[m0:m1, :] if use_rope else None
+                    acc_q = (
+                        jnp.dot(
+                            x_vmem[m0:m1, :],
+                            w_sub,
+                            preferred_element_type=jnp.float32,
+                        )
+                        * sc_sub
+                    )
+                    for ds in range(step_slices):
+                        s = s0 + ds
+                        _emit_q_slice(
+                            acc_q[:, ds * 128 : (ds + 1) * 128],
+                            s * 128,
+                            (s + 1) * 128,
+                            m0,
+                            m1,
+                            cos_m,
+                            sin_m,
+                        )
+            w_kv = w_qkv_tile[:, q_size : q_size + kv_cols]
+            sc_kv = w_sc_vec[:, q_size : q_size + kv_cols]
+            for m0 in range(0, t_blk, tm_eff):
+                m1 = m0 + tm_eff
+                cos_m = cos_vmem[m0:m1, :] if use_rope else None
+                sin_m = sin_vmem[m0:m1, :] if use_rope else None
+                acc_kv = (
+                    jnp.dot(
+                        x_vmem[m0:m1, :],
+                        w_kv,
+                        preferred_element_type=jnp.float32,
+                    )
+                    * sc_kv
+                )
+                _emit_kv_slice(acc_kv, m0, m1, cos_m, sin_m)
+        else:
+            for m0 in range(0, t_blk, tm_eff):
+                m1 = m0 + tm_eff
+                x_m = x_vmem[m0:m1, :]
+                cos_m = cos_vmem[m0:m1, :] if use_rope else None
+                sin_m = sin_vmem[m0:m1, :] if use_rope else None
+                if sub_n_qkv > 0:
+                    step_slices = sub_n_qkv // 128
+                    for s0 in range(0, num_q_slices, step_slices):
+                        c0 = s0 * 128
+                        c1 = c0 + sub_n_qkv
+                        acc_q = (
+                            jnp.dot(
+                                x_m,
+                                w_qkv_tile[:, c0:c1],
+                                preferred_element_type=jnp.float32,
+                            )
+                            * w_sc_vec[:, c0:c1]
+                        )
+                        for ds in range(step_slices):
+                            s = s0 + ds
+                            _emit_q_slice(
+                                acc_q[:, ds * 128 : (ds + 1) * 128],
+                                s * 128,
+                                (s + 1) * 128,
+                                m0,
+                                m1,
+                                cos_m,
+                                sin_m,
+                            )
+                    acc_kv = (
+                        jnp.dot(
+                            x_m,
+                            w_qkv_tile[:, q_size : q_size + kv_cols],
+                            preferred_element_type=jnp.float32,
+                        )
+                        * w_sc_vec[:, q_size : q_size + kv_cols]
+                    )
+                else:
+                    acc = (
+                        jnp.dot(
+                            x_m,
+                            w_qkv_tile,
+                            preferred_element_type=jnp.float32,
+                        )
+                        * w_sc_vec
+                    )
+                    if inline_gate:
+                        g_acc = (
+                            jnp.dot(
+                                x_m,
+                                w_g_tile,
+                                preferred_element_type=jnp.float32,
+                            )
+                            * wg_sc_vec
+                        )
+                        g_out_ref[m0:m1, :] = g_acc.astype(jnp.bfloat16)
+                    for s in range(num_q_slices):
+                        c0, c1 = s * 128, (s + 1) * 128
+                        _emit_q_slice(acc[:, c0:c1], c0, c1, m0, m1, cos_m, sin_m)
+                    acc_kv = acc[:, q_size : q_size + kv_cols]
+                _emit_kv_slice(acc_kv, m0, m1, cos_m, sin_m)
 
         if barrier is not None:
 
@@ -6883,6 +6937,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         + ("_fq8" if is_fp8_q else "")
         + ("_io" if grid_idx_outer else "")
         + (f"_snq{sub_n_qkv}_sng{sub_n_gate}" if sub_n_qkv or sub_n_gate else "")
+        + ("_co" if qkv_col_outer else "")
         + ("_ig" if inline_gate else "")
         + ("_wg1" if wg_one_buf else "")
         + ("" if use_rope else "_nope"),
