@@ -4,9 +4,11 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+import ast
 import sys
 import types
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -15,6 +17,7 @@ import torch
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.attention_pallas_mla_sparse import (
     _PALLAS_SPARSE_MLA_OPS,
+    _PLAIN_QBLOCK_MAX_PAGES_PER_SEQ,
     TpuPallasSparseMlaAttnBackend,
     _assemble_split_rows,
     _build_pallas_sparse_mla_kernel_op,
@@ -41,6 +44,7 @@ def _runner(
     *,
     kpool: int = 1,
     page_size: int = 128,
+    context_len: int = 32640,
     return_topk: bool = False,
     disagg_mode: str = "null",
     spec_enabled: bool = False,
@@ -50,7 +54,7 @@ def _runner(
         qk_rope_head_dim=64,
     )
     return SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=hf_config),
+        model_config=SimpleNamespace(hf_config=hf_config, context_len=context_len),
         page_size=page_size,
         server_args=SimpleNamespace(
             enable_return_indexer_topk=return_topk,
@@ -61,13 +65,19 @@ def _runner(
 
 
 class TestPhysicalTopkGate(CustomTestCase):
-    def _resolve(self, runner=None, *, dcp_size: int = 1):
+    def _resolve(self, runner=None, *, dcp_size: int = 1, extra_ctx: int = 4):
         runner = _runner() if runner is None else runner
         backend = TpuPallasSparseMlaAttnBackend.__new__(TpuPallasSparseMlaAttnBackend)
         backend._kpool = runner.model_config.hf_config.index_kpool
-        with mock.patch(
-            "sglang.srt.runtime_context.get_parallel",
-            return_value=SimpleNamespace(attn_dcp_size=dcp_size),
+        with (
+            mock.patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(attn_dcp_size=dcp_size),
+            ),
+            mock.patch(
+                "sglang.srt.mem_cache.allocation_sizing.get_req_to_token_extra_context_len",
+                return_value=extra_ctx,
+            ),
         ):
             return backend._resolve_physical_topk(runner)
 
@@ -82,11 +92,40 @@ class TestPhysicalTopkGate(CustomTestCase):
             self._resolve(_runner(disagg_mode="prefill", spec_enabled=False))
         )
 
+    def test_qblock_flag_only_disables_when_reachable(self):
+        with tpu_envs.SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL.override(True):
+            # Reachable q-block: page_size 128 and 256 pages (32640 + 4 tokens).
+            self.assertFalse(self._resolve(_runner(page_size=128, context_len=32640)))
+            # Kimi-K3.1 128K recipe (139264 + 4 -> 1089 > 256 pages): q-block
+            # never triggers, so physical top-k stays enabled.
+            self.assertTrue(self._resolve(_runner(page_size=128, context_len=139264)))
+            # Exact boundary above 256 pages (32768 + 4 -> 257 pages).
+            self.assertTrue(self._resolve(_runner(page_size=128, context_len=32768)))
+            # page_size 64 is not a multiple of 128: plain-DSA q-block never runs.
+            self.assertTrue(self._resolve(_runner(page_size=64, context_len=8192)))
+            # When physical top-k stays enabled under the q-block flag,
+            # _build_kernel_op keeps _prefill_op unset and builds the _phys op.
+            backend = TpuPallasSparseMlaAttnBackend.__new__(
+                TpuPallasSparseMlaAttnBackend
+            )
+            backend._kpool = 1
+            backend._zero_rope = False
+            backend._physical_topk = True
+            with mock.patch(
+                "sglang_tpu.attention_pallas_mla_sparse._build_pallas_sparse_mla_kernel_op",
+                side_effect=lambda *a, **kw: ("op", a, kw),
+            ):
+                op = backend._build_kernel_op()
+            self.assertIsNone(backend._prefill_op)
+            self.assertEqual(
+                op, ("op", (), {"zero_rope": False, "topk_is_physical": True})
+            )
+
     def test_disabled_for_incompatible_configurations(self):
         with tpu_envs.SGLANG_TPU_DSA_PHYSICAL_TOPK.override(False):
             self.assertFalse(self._resolve())
         with tpu_envs.SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL.override(True):
-            self.assertFalse(self._resolve())
+            self.assertFalse(self._resolve(_runner(page_size=128, context_len=32640)))
         self.assertFalse(self._resolve(_runner(kpool=4)))
         self.assertFalse(self._resolve(dcp_size=2))
         self.assertFalse(self._resolve(_runner(page_size=96)))
@@ -115,12 +154,23 @@ class TestPhysicalTopkGate(CustomTestCase):
             enabled=True,
             kpool=1,
             dcp_size=1,
-            page_size=64,
+            page_size=128,
+            pages_per_seq=256,
             qblock_prefill=False,
             return_indexer_topk=False,
             disagg_speculative=False,
         )
         self.assertTrue(_physical_topk_supported(**base))
+        self.assertTrue(
+            _physical_topk_supported(
+                **{**base, "pages_per_seq": 257, "qblock_prefill": True}
+            )
+        )
+        self.assertTrue(
+            _physical_topk_supported(
+                **{**base, "page_size": 64, "qblock_prefill": True}
+            )
+        )
         for field, bad_val in (
             ("enabled", False),
             ("kpool", 4),
@@ -132,6 +182,26 @@ class TestPhysicalTopkGate(CustomTestCase):
         ):
             with self.subTest(field=field):
                 self.assertFalse(_physical_topk_supported(**{**base, field: bad_val}))
+
+    def test_plain_qblock_page_bound_matches_fused_kernel_constant(self):
+        fused_path = (
+            Path(__file__).resolve().parents[5]
+            / "sglang_tpu"
+            / "attention"
+            / "pallas"
+            / "mla_sparse_fused.py"
+        )
+        tree = ast.parse(fused_path.read_text(encoding="utf-8"))
+        found = None
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if (
+                        isinstance(target, ast.Name)
+                        and target.id == "QBLOCK_TOKENS_MAX_PAGES_PER_SEQ"
+                    ):
+                        found = ast.literal_eval(node.value)
+        self.assertEqual(found, _PLAIN_QBLOCK_MAX_PAGES_PER_SEQ)
 
 
 class TestDistinctPhysicalOpRegistration(CustomTestCase):

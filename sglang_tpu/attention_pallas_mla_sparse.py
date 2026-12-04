@@ -38,6 +38,7 @@ from sglang_tpu.attention_pallas_mla_sparse_dcp import (
     build_sparse_mla_dcp_op,
     index_page_indices,
 )
+from sglang_tpu.attention_pallas_rpa_base import _get_pages_per_seq
 from sglang_tpu.attention_pallas_rpa_dcp import cp_lse_ag_out_rs, gather_heads
 from sglang_tpu.dsa_indexer_tpu import (
     build_dsa_index_topk_op,
@@ -352,12 +353,28 @@ def _assemble_split_rows(
     return (buf - 1).reshape(world * local_rows.shape[0], local_rows.shape[1])
 
 
+# Mirrors QBLOCK_TOKENS_MAX_PAGES_PER_SEQ in mla_sparse_fused.py without
+# importing JAX / torch_tpu on CPU-only hosts.
+_PLAIN_QBLOCK_MAX_PAGES_PER_SEQ = 256
+
+
+def _plain_qblock_reachable(page_size: int, pages_per_seq: int) -> bool:
+    """Whether any prefill batch can take ``sparse_mla_prefill_qblock_tokens``."""
+    return (
+        page_size > 0
+        and page_size % 128 == 0
+        and (page_size & (page_size - 1)) == 0
+        and 0 < pages_per_seq <= _PLAIN_QBLOCK_MAX_PAGES_PER_SEQ
+    )
+
+
 def _physical_topk_supported(
     *,
     enabled: bool,
     kpool: int,
     dcp_size: int,
     page_size: int,
+    pages_per_seq: int,
     qblock_prefill: bool,
     return_indexer_topk: bool,
     disagg_speculative: bool,
@@ -365,16 +382,20 @@ def _physical_topk_supported(
     """Whether the plain DSA indexer can emit flat physical KV cache slots.
 
     Disabled when a consumer requires sequence-local positions: the pooled
-    indexer (kpool > 1), decode context parallelism, query-blocked prefill,
-    RL top-k capture, or disaggregated P/D speculative top-k seeding.
+    indexer (kpool > 1), decode context parallelism, reachable query-blocked
+    prefill (pages_per_seq <= 256 and page_size % 128 == 0), RL top-k capture,
+    or disaggregated P/D speculative top-k seeding.
     """
+    qblock_blocks_physical = qblock_prefill and (
+        kpool > 1 or _plain_qblock_reachable(page_size, pages_per_seq)
+    )
     return (
         enabled
         and kpool == 1
         and dcp_size == 1
         and page_size > 0
         and (page_size & (page_size - 1)) == 0
-        and not qblock_prefill
+        and not qblock_blocks_physical
         and not return_indexer_topk
         and not disagg_speculative
     )
@@ -421,17 +442,30 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         self._init_dcp()
 
     def _resolve_physical_topk(self, model_runner: "ModelRunner") -> bool:
+        from sglang.srt.mem_cache.allocation_sizing import (
+            get_req_to_token_extra_context_len,
+        )
         from sglang.srt.runtime_context import get_parallel
         from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 
         server_args = getattr(model_runner, "server_args", None)
         spec_algo = getattr(model_runner, "spec_algorithm", None)
         disagg_mode = getattr(server_args, "disaggregation_mode", "null") or "null"
+        dcp_size = get_parallel().attn_dcp_size
+        page_size = model_runner.page_size
+        page_stride = page_size * max(1, dcp_size)
+        max_context_len = (
+            model_runner.model_config.context_len + get_req_to_token_extra_context_len()
+        )
+        pages_per_seq = (
+            _get_pages_per_seq(max_context_len, page_stride) if page_stride > 0 else 0
+        )
         return _physical_topk_supported(
             enabled=tpu_envs.SGLANG_TPU_DSA_PHYSICAL_TOPK.get(),
             kpool=self._kpool,
-            dcp_size=get_parallel().attn_dcp_size,
-            page_size=model_runner.page_size,
+            dcp_size=dcp_size,
+            page_size=page_size,
+            pages_per_seq=pages_per_seq,
             qblock_prefill=tpu_envs.SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL.get(),
             return_indexer_topk=(
                 bool(getattr(server_args, "enable_return_indexer_topk", False))
@@ -657,12 +691,21 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         # per-query kernel.
         self._prefill_op = None
         zero_rope = self._zero_rope
+        physical_topk = getattr(self, "_physical_topk", False)
         if not tpu_envs.SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL.get():
             return _build_pallas_sparse_mla_kernel_op(
                 zero_rope=zero_rope,
-                topk_is_physical=getattr(self, "_physical_topk", False),
+                topk_is_physical=physical_topk,
             )
         if self._kpool == 1:
+            if physical_topk:
+                # Plain-DSA q-block prefill is statically unreachable here
+                # (pages_per_seq > 256 or page_size not a multiple of 128), so
+                # prefill stays on the physical-slot per-query kernel.
+                return _build_pallas_sparse_mla_kernel_op(
+                    zero_rope=zero_rope,
+                    topk_is_physical=True,
+                )
             # Plain DSA: token-bitmap q-block prefill. Its fallback (short or
             # long-context batches) and the decode op keep the default chunk.
             self._prefill_op = _build_pallas_sparse_mla_kernel_op(1)
