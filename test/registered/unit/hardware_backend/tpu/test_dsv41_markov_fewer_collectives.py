@@ -22,6 +22,7 @@ _CHECK = textwrap.dedent(
     """
     import os, re, sys
     os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    os.environ["JAX_PLATFORMS"] = "cpu"  # the 8 fake devices are host CPU devices
     import importlib.util
     import jax, jax.numpy as jnp, numpy as np
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
