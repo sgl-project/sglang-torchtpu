@@ -90,6 +90,8 @@ _OPS: dict = {}
 _SHARD_VOTE = (
     "asks for sharded AdaLN projections (SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN)"
 )
+# kernel.head_words packs a layer's fixed-max head flags in two 32-bit words.
+MAX_HEADS = 64
 # Margin on a request's previous step's q/k bound for the heads a vouched
 # step tries at a fixed max (SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH). Any value
 # >= 0 keeps every step exact; a lower one only adds recomputed steps.
@@ -290,9 +292,15 @@ def unsupported_reason(model, options: Options) -> str | None:
                 )
     from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
 
-    config = pack.config_from_arch(model.arch, len(model.blocks))
+    config = pack.config_from_arch(model.arch, len(model.blocks), ulysses)
+    if config.heads > MAX_HEADS:
+        return (
+            f"{model.arch.num_attention_heads} heads pad to {config.heads} at "
+            f"Ulysses {ulysses}, over the kernel's {MAX_HEADS}"
+        )
     try:
-        # The heads split over the ranks and the widths tile (any 128 rows).
+        # The (padded) heads split over the ranks and the widths tile (any
+        # 128 rows).
         stack_op.STACK_TILING.fit(config, 128, ulysses)
     except ValueError as error:
         return str(error)
@@ -711,6 +719,7 @@ class H3MegakernelStack(nn.Module):
         devices: int,
         options: Options,
         adaln_shard: AdalnShard | None = None,
+        real_heads: int | None = None,
     ) -> None:
         super().__init__()
         self.adaln = nn.ModuleList(adaln_projs)
@@ -719,6 +728,8 @@ class H3MegakernelStack(nn.Module):
             self.register_buffer(name, weights[name], persistent=False)
         self.head_dim = config.head_dim
         self.heads = config.heads
+        # The model's own heads (pack.padded_heads may add zero ones).
+        self.real_heads = real_heads or config.heads
         self.layers = config.layers
         # Plain attributes, not submodules: the op is a torch custom op and
         # the model owns this module.
@@ -1008,11 +1019,20 @@ def enable(model) -> bool:
     devices, config, stack_op = None, None, None
     if reason is None:
         devices = _world_size()
-        config = pack.config_from_arch(model.arch, len(model.blocks))
+        config = pack.config_from_arch(model.arch, len(model.blocks), devices)
         # Register the op first: packing frees the blocks' projections.
         stack_op, error = _try("registering the op", _op_for, config, devices, options)
         reason = _ranks_agree(error)
     if reason is not None:
+        unsplit = _unsplit_heads(model)
+        if unsplit is not None:
+            # allow_padded_heads let the DiT build without Ulysses splitting its
+            # heads; its torch blocks cannot run.
+            raise RuntimeError(
+                f"MiniMax H3 megakernel off ({reason}), but {unsplit[0]} heads do "
+                f"not split over {unsplit[1]} Ulysses ranks: only the megakernel "
+                "(which pads the heads) runs that layout"
+            )
         logger.warning("MiniMax H3 megakernel off (%s); blocks run in torch.", reason)
         model.__dict__[_STATE] = None
         return False
@@ -1034,6 +1054,7 @@ def enable(model) -> bool:
         devices=devices,
         options=options,
         adaln_shard=adaln_shard,
+        real_heads=model.arch.num_attention_heads,
     )
     model.blocks = nn.ModuleList([stack])
     model.__dict__[_STATE] = stack
@@ -1083,6 +1104,26 @@ def _log_enabled(stack: H3MegakernelStack, devices: int, options: Options) -> No
         proof.summary(),
         vouched,
     )
+    heads = stack.real_heads
+    if heads != config.heads:
+        logger.info(
+            "MiniMax H3 megakernel: %d heads do not split %d ways; the kernel "
+            "runs %d (%d a device), the %d added heads with zero q, k, v and "
+            "output-projection weights (exactly zero; %.2f GiB of the packed "
+            "weights)",
+            heads,
+            devices,
+            config.heads,
+            config.heads // devices,
+            config.heads - heads,
+            (config.heads - heads)
+            * config.head_dim
+            * 4
+            * config.hidden
+            * config.layers
+            * 2
+            / 2**30,
+        )
     if options.structured:
         _log_structured(devices, options)
 
@@ -1190,6 +1231,39 @@ def _refuse_when_packed(what: str):
 
 # The hooks; sglang_tpu.multimodal_gen.hooks registers them. Each forwards
 # whatever its target takes, so a refused kernel leaves every call as it was.
+
+
+def _heads_need_kernel(heads: int, ulysses: int) -> bool:
+    """Whether Ulysses ``ulysses`` cannot split ``heads`` but the kernel can
+    run them padded (``pack.padded_heads``, at most ``MAX_HEADS``)."""
+    return (
+        ulysses > 1
+        and heads % ulysses != 0
+        and pack.padded_heads(heads, ulysses) <= MAX_HEADS
+    )
+
+
+def _unsplit_heads(model) -> tuple[int, int] | None:
+    """``(heads, world)`` when ``model``'s heads need the kernel at this world
+    size (:func:`_heads_need_kernel`), else None."""
+    try:
+        heads, world = model.arch.num_attention_heads, _world_size()
+    except Exception:  # noqa: BLE001 - no arch or no world: nothing to pad
+        return None
+    return (heads, world) if _heads_need_kernel(heads, world) else None
+
+
+def allow_padded_heads(validate, *args, **kwargs) -> None:
+    """AROUND ``MiniMaxH3DiTModel._validate_ulysses_heads``: at TP 1, heads
+    Ulysses cannot split pass when the megakernel can pad them (H3's 56 at
+    Ulysses 16: 64, four a rank). :func:`enable` then raises unless the
+    kernel replaces the blocks: their torch attention needs whole heads a
+    rank."""
+    if kwargs.get("tp_size") == 1 and _heads_need_kernel(
+        kwargs["num_heads"], kwargs["ulysses_size"]
+    ):
+        return None
+    return validate(*args, **kwargs)
 
 
 def pack_after_load(result, model, *args, **kwargs) -> None:
