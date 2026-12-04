@@ -236,9 +236,14 @@ def compute_single_host_tpu_env(world_size: int) -> dict:
 
 def _resolve_single_host_tpu_topology(world_size: int) -> str | None:
     """Resolve topology inside a worker, where importing TorchTPU is allowed."""
-    from torch_tpu._internal.utils import hardware
+    import torch
+    import torch_tpu  # noqa: F401
 
-    return hardware.get_tpu_topology(world_size)
+    try:
+        props = torch.tpu.get_device_properties()
+    except RuntimeError:
+        return None
+    return ",".join(map(str, props.topology(world_size)))
 
 
 def _set_torch_tpu_topology_env_single(world_size: int) -> None:

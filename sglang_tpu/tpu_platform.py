@@ -2091,9 +2091,9 @@ class TpuSRTPlatform(SRTPlatform):
 
     def get_device_name(self, device_id: int = 0) -> str:
         try:
-            from torch_tpu._internal.utils import hardware
+            import torch_tpu  # noqa: F401
 
-            return hardware.get_tpu_device_name()
+            return torch.tpu.get_device_properties().name
         except Exception:
             return "tpu"
 

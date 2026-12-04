@@ -116,9 +116,10 @@ def _device_count() -> int:
     try:
         if not _has_module("torch_tpu"):
             return 0
-        from torch_tpu._internal.utils import hardware
+        import torch
+        import torch_tpu  # noqa: F401
 
-        return hardware.get_tpu_device_count()
+        return torch.accelerator.device_count()
     except Exception:
         return 0
 
