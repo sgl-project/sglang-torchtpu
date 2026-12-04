@@ -62,20 +62,26 @@ def _cfg2_sp2_rank(rank, world_size, init_file):
         distributed_init_method=f"file://{init_file}",
     )
     stage = SimpleNamespace(
-        parallelism_type=StageParallelismType.MAIN_RANK_ONLY_AND_SEND_TO_OTHERS
+        parallelism_type_for=lambda batch: (
+            StageParallelismType.MAIN_RANK_ONLY_AND_SEND_TO_OTHERS
+        )
     )
-    # Each running rank's result has its own size (as two decodes' metadata
-    # can); world rank 0's is the longest.
+    ran = []
+
+    def run_stage(stage, batch):
+        # The other rank of CFG rank 0 raises: its payload has another size
+        # than world rank 0's, and its own batch never got the stage's result.
+        ran.append(rank)
+        if rank != 0:
+            raise ValueError(f"stage failed on world rank {rank}")
+        return "x" * world_size
+
     batch = _Executor()._execute_stages(
-        [stage],
-        "request",
-        SimpleNamespace(enable_cfg_parallel=True),
-        lambda stage, batch: "x" * (world_size - rank),
+        [stage], "request", SimpleNamespace(enable_cfg_parallel=True), run_stage
     )
-    if parallel_state.get_classifier_free_guidance_rank() == 0:
-        assert batch == "x" * (world_size - rank), batch  # ran the stage
-    else:
-        assert batch == "x" * world_size, batch  # world rank 0's result
+    running = parallel_state.get_classifier_free_guidance_rank() == 0
+    assert ran == ([rank] if running else []), ran
+    assert batch == "x" * world_size, batch  # world rank 0's result everywhere
     parallel_state.cleanup_dist_env_and_memory()
 
 
