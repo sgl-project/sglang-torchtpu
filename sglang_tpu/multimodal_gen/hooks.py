@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from sglang.multimodal_gen.runtime.platforms.plugins import HookRegistry, HookType
 
-# (target, function of h3_megakernel/hook.py, hook type): the MiniMax H3 DiT
+# (target, function of minimax_h3/megakernel/hook.py, hook type): the MiniMax H3 DiT
 # megakernel, with SGLANG_TPU_ENABLE_H3_MEGAKERNEL.
 H3_MEGAKERNEL_HOOKS = [
     (
@@ -59,16 +59,16 @@ H3_MEGAKERNEL_HOOKS = [
 
 
 def _h3_megakernel(name: str):
-    """``h3_megakernel.hook.<name>``, imported at its first call: only a worker
+    """``minimax_h3.megakernel.hook.<name>``, imported at its first call: only a worker
     that runs the hooks loads the megakernel package."""
 
     def call(*args, **kwargs):
-        from sglang_tpu.multimodal_gen.h3_megakernel import hook
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import hook
 
         return getattr(hook, name)(*args, **kwargs)
 
     # Tracebacks and HookRegistry's logs name the hook, not "call".
-    call.__name__ = call.__qualname__ = f"h3_megakernel.hook.{name}"
+    call.__name__ = call.__qualname__ = f"minimax_h3.megakernel.hook.{name}"
     return call
 
 

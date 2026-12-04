@@ -77,7 +77,7 @@ from torch import nn
 
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang_tpu.envs import envs
-from sglang_tpu.multimodal_gen.h3_megakernel import bounds, layout, pack
+from sglang_tpu.multimodal_gen.minimax_h3.megakernel import bounds, layout, pack
 
 logger = init_logger(__name__)
 
@@ -163,7 +163,7 @@ def read_options() -> Options:
     margin = VOUCH_MARGIN if envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH.get() else None
     levers, overrides = frozenset(), ()
     if structured:
-        from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
 
         flagged = (name for name, flag in _LEVER_FLAGS.items() if flag.get())
         levers = DEFAULT_LEVERS | frozenset(flagged)
@@ -288,7 +288,7 @@ def unsupported_reason(model, options: Options) -> str | None:
                     "projections are not plain bf16 device tensors "
                     "(FSDP, offload, quantization)"
                 )
-    from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
 
     config = pack.config_from_arch(model.arch, len(model.blocks))
     try:
@@ -455,8 +455,8 @@ def padded_seq_len(
     grow by 128 until its tiles are large enough). ``structured`` (the
     static-structure option): ``op.STRUCTURED_ROWS`` replaces some of
     ``padded_rows``' row counts."""
-    from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
-    from sglang_tpu.multimodal_gen.h3_megakernel import tiling as tl
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import tiling as tl
 
     if rows is not None:
         if used <= rows * devices:
@@ -817,7 +817,7 @@ class H3MegakernelStack(nn.Module):
         host live length (``op.static_structure``, from the op's own call
         plan, kept per live length and row count); 0, the generic walk, where
         the op takes none or the host bounds give no live length."""
-        from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
 
         total = rows * self.devices
         bounds = tuple(int(bound) for bound in cu_seqlens_host or ())
@@ -978,7 +978,7 @@ def _op_for(config, devices: int, options: Options):
         options.trace,
     )
     if key not in _OPS:
-        from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
 
         _OPS[key] = stack_op.build_stack_op(
             config,
@@ -1055,7 +1055,7 @@ def _log_enabled(stack: H3MegakernelStack, devices: int, options: Options) -> No
         vouched = ""
     elif "sum_vouch" in options.levers:
         # Levers come with the static-structure option, which imports op.
-        from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
 
         vouched = (
             "; from each request's second step, also at a fixed max the online "
@@ -1088,7 +1088,7 @@ def _log_enabled(stack: H3MegakernelStack, devices: int, options: Options) -> No
 
 
 def _log_structured(devices: int, options: Options) -> None:
-    from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
 
     shapes = sorted(
         rows for count, rows in stack_op.STRUCTURED_SHAPES if count == devices

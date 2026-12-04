@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests for the MiniMax-H3 megakernel integration (sglang_tpu.multimodal_gen.h3_megakernel).
+"""CPU tests for the MiniMax-H3 megakernel integration (sglang_tpu.multimodal_gen.minimax_h3.megakernel).
 
 The hook, its refusals, the plugin lifecycle, the padding seam and the
 per-step input builders run in torch; the op's JAX function runs in Pallas
@@ -90,7 +90,7 @@ if _REPO_ROOT not in sys.path:
 
 from sglang_tpu.envs import envs as tpu_envs  # noqa: E402
 from sglang_tpu.multimodal_gen import hooks  # noqa: E402
-from sglang_tpu.multimodal_gen.h3_megakernel import (  # noqa: E402
+from sglang_tpu.multimodal_gen.minimax_h3.megakernel import (  # noqa: E402
     bounds,
     hook,
     layout,
@@ -806,7 +806,7 @@ def _flags(
     """The megakernel options: the static structure, exactly ``levers`` (the
     default ones through ``hook.DEFAULT_LEVERS``, the others by their flags),
     the tiling bounds, vouching, rows a device and sharded AdaLN projections."""
-    from sglang_tpu.multimodal_gen.h3_megakernel import op
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
     assert set(levers) <= set(op.LEVER_SHAPES), levers
     values = {
@@ -1016,7 +1016,7 @@ class TestMegakernelRefusals(CustomTestCase):
         # sum_vouch, which changes rounding. With the static structure alone,
         # the options take every default; the flags add theirs. AdaLN
         # sharding (bit for bit too) is on unless a flag turns it off.
-        from sglang_tpu.multimodal_gen.h3_megakernel import op
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
         flagged = set(hook._LEVER_FLAGS)
         self.assertEqual(flagged, {"wide_kv", "wide_kv_online", "sum_vouch"})
@@ -1446,7 +1446,7 @@ class TestMegakernelHook(CustomTestCase):
         ):
             hooks.register()
             self.assertEqual(dict(HookRegistry._hooks), {})
-        megakernel = ("sglang_tpu.multimodal_gen.h3_megakernel", hook.__name__)
+        megakernel = ("sglang_tpu.multimodal_gen.minimax_h3.megakernel", hook.__name__)
         with patch.dict(sys.modules, dict.fromkeys(megakernel)), _hooked():
             pass
         for _, name, _ in hooks.H3_MEGAKERNEL_HOOKS:
@@ -1517,7 +1517,9 @@ class TestMegakernelHook(CustomTestCase):
                     self.assertIn(target, HookRegistry._patched)
                     ((registered, function, source),) = HookRegistry._hooks[target]
                     self.assertEqual(registered, hook_type)
-                    self.assertEqual(function.__name__, f"h3_megakernel.hook.{name}")
+                    self.assertEqual(
+                        function.__name__, f"minimax_h3.megakernel.hook.{name}"
+                    )
                     self.assertEqual(
                         (source.plugin_name, source.dist_name),
                         ("tpu_oot_hooks", "sglang-tpu"),
@@ -1582,7 +1584,8 @@ class TestMegakernelHook(CustomTestCase):
 
     def test_worker_requires_the_h3_hooks_when_enabled(self):
         from sglang_tpu import patches
-        from sglang_tpu.multimodal_gen import minimax_h3, rope, worker
+        from sglang_tpu.multimodal_gen import rope, worker
+        from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
 
         def install(h3_on: bool) -> None:
             with (
@@ -1836,7 +1839,7 @@ def _loops(config, devices: int, rows: int, options):
     """``kernel.loop_structure`` of a live length under the structured call's
     own plan at ``rows`` a device (``op.call_plan``: its tiling and lean cut,
     from ``options``' levers and tiling bounds)."""
-    from sglang_tpu.multimodal_gen.h3_megakernel import kernel, op
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import kernel, op
 
     plan = op.call_plan(
         devices,
@@ -1887,7 +1890,7 @@ class TestStaticStructureOption(CustomTestCase):
         # static structure that runs the loops of the call's own live length
         # (kernel.loop_structure under the op's call plan) and the live
         # length as a tensor; each structure logs once.
-        from sglang_tpu.multimodal_gen.h3_megakernel import op
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
         for name, (devices, rows, _, _) in _SERVED.items():
             options = _served_options(name)
@@ -1933,7 +1936,7 @@ class TestStaticStructureOption(CustomTestCase):
             with self.subTest(rows=rows, host=host):
                 self.assertEqual(_structured_call(stack, rows, host)[-1], 0)
         # Structure 0 is the generic walk: no static structure in the call.
-        from sglang_tpu.multimodal_gen.h3_megakernel import op
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
         self.assertIsNone(op.stack_kwargs(8, 0)["static_structure"])
 
@@ -1944,7 +1947,7 @@ class TestStaticStructureOption(CustomTestCase):
         # rows, 3,200-row query tiles); shorter requests take the generic
         # walk. The served 1-chip bounds (key_tile=0) keep every live length
         # structured.
-        from sglang_tpu.multimodal_gen.h3_megakernel import op
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
         tiling = op.structured_tiling(2, 19_200).fit(self.config, 19_200, 2)
         self.assertEqual((tiling.block_q, tiling.block_kv), (3200, 2048))
@@ -2104,7 +2107,7 @@ class TestMegakernelOptions(CustomTestCase):
 
 
 def op_module():
-    from sglang_tpu.multimodal_gen.h3_megakernel import op
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
     return op
 
@@ -2155,7 +2158,7 @@ def _run_op(mesh, config, tiling, args, races: bool):
     import jax
     from jax.experimental.pallas import tpu as pltpu
 
-    from sglang_tpu.multimodal_gen.h3_megakernel import op
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
     interpret = pltpu.InterpretParams(
         detect_races=races, dma_execution_mode="eager" if races else "on_wait"
@@ -2171,8 +2174,8 @@ def _small_stack_errors(devices: int, races: bool, bugs: list[str]) -> dict:
     import jax
     from jax.sharding import Mesh
 
-    from sglang_tpu.multimodal_gen.h3_megakernel import kernel
-    from sglang_tpu.multimodal_gen.h3_megakernel import tiling as tl
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import kernel
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import tiling as tl
 
     arch = _arch(heads=devices)
     blocks = _blocks(arch, 2, norm_scales=(1.0, 3.0))
@@ -2333,8 +2336,8 @@ def _served_small_errors() -> dict:
     from sglang.multimodal_gen.runtime.managers.forward_context import (
         set_forward_context,
     )
-    from sglang_tpu.multimodal_gen.h3_megakernel import op
-    from sglang_tpu.multimodal_gen.h3_megakernel import tiling as tl
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import tiling as tl
 
     devices, rows, used = _SERVED_DEVICES, _SERVED_ROWS, _SERVED_USED
     tokens, shape = devices * rows, (devices, _SERVED_ROWS)
@@ -2559,7 +2562,7 @@ class TestServedOptionsSmall(CustomTestCase):
 def _capture_op(config, devices: int, mesh, **options):
     """``op.build_stack_op``'s exported function and its export arguments."""
     from sglang_tpu import pallas_jax_op
-    from sglang_tpu.multimodal_gen.h3_megakernel import op
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
     captured = {}
 
@@ -2639,7 +2642,7 @@ def _export_for_tpu7x(config, devices: int, rows: int, structure=None):
     from jax.sharding import PartitionSpec as P
 
     from sglang_tpu import pallas_export
-    from sglang_tpu.multimodal_gen.h3_megakernel import op
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
     topology = {8: "tpu7x:2x2x1", 4: "tpu7x:2x1x1", 2: "tpu7x:1x1x1"}[devices]
     mesh = Mesh(

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests for SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN (h3_megakernel).
+"""CPU tests for SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN (minimax_h3/megakernel).
 
 With the option every rank keeps the AdaLN projections of a contiguous share
 of the blocks, frees the others' weights at load, and each step all-gathers
@@ -95,7 +95,11 @@ if _REPO_ROOT not in sys.path:
     sys.path.append(_REPO_ROOT)
 
 from sglang_tpu.envs import envs as tpu_envs  # noqa: E402
-from sglang_tpu.multimodal_gen.h3_megakernel import hook, layout, pack  # noqa: E402
+from sglang_tpu.multimodal_gen.minimax_h3.megakernel import (  # noqa: E402
+    hook,
+    layout,
+    pack,
+)
 
 _HAS_JAX = importlib.util.find_spec("jax") is not None
 if is_in_ci() and not _HAS_JAX:
@@ -928,7 +932,7 @@ class TestShardWithKernelLevers(CustomTestCase):
     def _enable(self, arch, devices: int, rank: int, *, vouch: bool, lean: bool):
         """``enable`` with the flags; the real ``_op_for``, its op build
         recorded (``build_stack_op``'s keyword arguments) and stubbed."""
-        from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
 
         builds = []
 
@@ -978,7 +982,7 @@ class TestShardWithKernelLevers(CustomTestCase):
         structure was found with (once a live length), the gathers (this
         rank's share each time) and the replicated tables each call must
         see."""
-        from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
 
         layers = len(projs)
         cuts, gathers, wants = [], [], []
@@ -1011,7 +1015,7 @@ class TestShardWithKernelLevers(CustomTestCase):
         return SimpleNamespace(cuts=cuts, gathers=gathers, wants=wants)
 
     def test_lean_cut_changes_only_the_program(self):
-        from sglang_tpu.multimodal_gen.h3_megakernel import op as stack_op
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
 
         _init_parallel()
         for devices, rows, rank, layers in self._CASES:
