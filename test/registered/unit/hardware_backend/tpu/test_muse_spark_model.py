@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import torch
+from parameterized import parameterized
 
 from sglang.srt.configs.model_config import get_hybrid_layer_ids
 from sglang.srt.configs.muse_spark import MuseSparkConfig
@@ -11,7 +12,10 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptQuantConfig,
     TpuModelOptCompatibleFp4Config,
 )
+from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.parallel_groups import rank_size
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.models.muse_spark import (
@@ -89,6 +93,24 @@ class TestMuseSparkExpertQuantConfig(CustomTestCase):
             experts = f"model.layers.{layer}.mlp.experts"
             with self.subTest(experts=experts):
                 self.assertEqual(_uses_quantized_experts(nvfp4, experts), quantized)
+
+    def test_nvfp4_moe_method_reports_runner_backend(self):
+        """FusedMoE reads get_moe_runner_backend() right after create_moe_runner;
+        the TPU NVFP4 method never set the backend it returns (AttributeError)."""
+        from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+        from sglang.srt.layers.quantization import modelopt_quant
+
+        nvfp4 = TpuModelOptCompatibleFp4Config.from_config(
+            {"quant_algo": "NVFP4", "group_size": 16}
+        )
+        method = modelopt_quant.TpuModelOptNvFp4FusedMoEMethod(nvfp4)
+        backend = MoeRunnerBackend.PALLAS_TPU_FUSED_RS
+        with patch.object(
+            modelopt_quant, "get_moe_runner_backend", return_value=backend
+        ):
+            method.create_moe_runner(torch.nn.Module(), MoeRunnerConfig())
+        self.assertIs(method.get_moe_runner_backend(torch.nn.Module()), backend)
 
 
 class TestMuseSparkSlotCombine(CustomTestCase):
@@ -707,6 +729,77 @@ class TestMuseSparkHostFp8ExpertLoad(CustomTestCase):
             )
         )
         self.assertTrue(torch.equal(w13_scale_param.data, torch.stack(ref_s)))
+
+
+class TestMuseSparkCoreApi(CustomTestCase):
+    """Guards the plugin model against core API changes from upstream syncs."""
+
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+
+    def test_attention_partitions_projections_by_attention_tp(self):
+        """Core linear layers take parallel_group, not tp_rank/tp_size; the old
+        kwargs raised TypeError while building the first decoder layer."""
+        import sglang_tpu.models.muse_spark as muse_mod
+
+        publish(
+            ServerArgs(model_path="dummy", device="cpu", tp_size=4, attn_dp_size=2),
+            role="test",
+            ranks=SpawnRanks(world_rank=3),
+        )
+        get_parallel().override_permanently(tp_group=None, attn_tp_group=None)
+        cfg = muse_mod.MuseSparkTextConfig(
+            hidden_size=32,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            num_hidden_layers=1,
+            layer_types=["full_attention"],
+            layer_rope_theta=[0.0],
+        )
+        attn = muse_mod.MuseSparkAttention(cfg, 0, rotary_emb=None, prefix="attn")
+        for proj in (attn.qkv_proj, attn.gate_proj, attn.o_proj):
+            self.assertEqual(rank_size(proj), (1, 2))
+        self.assertEqual(rank_size(attn.qkv_proj, kv=True), (1, 2))
+
+    @parameterized.expand([("defaults_loaded", True), ("external_package", False)])
+    def test_plugin_model_wins_over_core_same_name(self, _, defaults_loaded):
+        """Core also ships MuseSparkForConditionalGeneration; the lazily queued
+        plugin package lost the resolve fast path to it (or raised a duplicate
+        error once the catalog loaded), so TPU built the CUDA-only core model."""
+        from sglang.srt.models import muse_spark_omni as core_omni
+        from sglang.srt.models import registry as registry_module
+        from sglang_tpu import tpu_platform
+        from sglang_tpu.models import muse_spark_omni as tpu_omni
+
+        arch = "MuseSparkForConditionalGeneration"
+        core_catalog = {arch: core_omni.MuseSparkForConditionalGeneration}
+        registry = registry_module._ModelRegistry(
+            models=dict(core_catalog) if defaults_loaded else {},
+            _default_models_loaded=defaults_loaded,
+        )
+        real_import = registry_module.import_model_classes
+
+        def fake_import(package_name, strict=False):
+            if package_name == "sglang.srt.models":
+                return dict(core_catalog)
+            return real_import(package_name, strict=strict)
+
+        with (
+            patch.object(registry_module, "ModelRegistry", registry),
+            patch.object(
+                registry_module, "import_model_classes", side_effect=fake_import
+            ),
+        ):
+            tpu_platform._register_models()
+            model_cls, _ = registry.resolve_model_cls([arch])
+            self.assertIs(model_cls, tpu_omni.MuseSparkForConditionalGeneration)
+            self.assertIn(arch, registry.get_supported_archs())
+            self.assertIs(
+                registry.resolve_model_cls([arch])[0],
+                tpu_omni.MuseSparkForConditionalGeneration,
+            )
 
 
 if __name__ == "__main__":
