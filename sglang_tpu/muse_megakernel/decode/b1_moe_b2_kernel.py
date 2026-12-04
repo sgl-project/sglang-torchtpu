@@ -190,7 +190,7 @@ def _resolve_decode_fp8_bridge_plan(
     if pre_exp_fp8_act_scale is None:
         eff_l1 = (
             _STEP_B3_PRE_EXP_FP8_ACT_SCALE
-            if (l1_supported and (use_3scope or lhs_fp8_direct_gather))
+            if (l1_supported and ((use_3scope and rows > 128) or lhs_fp8_direct_gather))
             else None
         )
     elif float(pre_exp_fp8_act_scale) <= 0.0:
@@ -263,6 +263,7 @@ def _resolve_step_b3_fp8_scales(
         use_3scope=use_3scope,
         has_rpad=False,
         use_3d_x=True,
+        rows=256,
         r_pair=r_pair,
         hidden=2 * _H,
         final_norm_only=final_norm_only,
@@ -2064,7 +2065,7 @@ def _b1_moe_b2_chip_sharded_impl(
                 ffn_pair_buf = next(s3_it)
                 w_qkv_buf = w_qkv_outer if step_b3_hoist_w_pre else next(s3_it)
                 w_gate_buf = w_gate_outer if step_b3_hoist_w_gate else next(s3_it)
-            # use_3scope requires rows > 128 -> r_pair >= 32 != 8, so ag_3d_buf is unused (-2 MiB).
+            # use_3scope requires r_pair >= 16 != 8, so ag_3d_buf is unused (-2 MiB).
             return (
                 next_in_vmem, qkv_vmem_b2, moe_full_b2, mate_tok_b2,
                 my_pair_bf16, recv_pair_bf16, ffn_pair_buf, None,
@@ -2714,7 +2715,10 @@ def _prepare_chip_b1_moe_b2_setup(
         config=config,
     )
     use_3d_x = config.row_mode != "dense"
-    use_3scope = rows > 128
+    # Wave-54 (w70): L61 final_norm_only at B=128 uses 3-scope (when sharded_moe_in=True,
+    # r_pair>=16), freeing ~20 MiB VMEM (cures TP=16 B=128 k256 r4 63.46M > 63.00M OOM,
+    # #11722) and activating pack_smem_d2d2 + Bubble A with 0 extra HBM DMAs (0-ULP).
+    use_3scope = (rows >= 128) if (final_norm_only and sharded_moe_in) else (rows > 128)
     if use_3scope and not sharded_moe_in:
         raise ValueError(
             f"3-scope decode superkernel requires sharded_moe_in=True, got B={rows}, world_size={world_size}"
