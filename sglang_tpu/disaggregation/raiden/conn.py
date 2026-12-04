@@ -350,6 +350,7 @@ class RaidenKVManager(
         # age out rather than leaving with the room, because frames can
         # arrive after the room is cleared.
         self._aborted: Dict[int, float] = {}
+        self._cleared_rooms: Dict[int, float] = {}
         # Receiver plans of rooms the framework dropped while their push was
         # still in flight, by request id. Raiden cannot cancel a push and
         # keeps delivering into the plan, so the plan stays registered until
@@ -553,9 +554,18 @@ class RaidenKVManager(
             self.chunked_transfer = False
             with self._pipeline_init_lock:
                 self._pipeline = pipeline
-                for message in self._pipeline_messages:
-                    pipeline.on_message(message)
+                replayed = list(self._pipeline_messages)
                 self._pipeline_messages.clear()
+            for message in replayed:
+                pipeline.on_message(message)
+                if (
+                    message[0] == MessageTag.PIPELINE_REQ
+                    and self.pp_size > 1
+                    and self.disaggregation_mode == DisaggregationMode.PREFILL
+                ):
+                    self.finish_bootstrap_if_decode_requested(
+                        int(message[1]), allow_create=True
+                    )
             return
         # Full-attention KV moves piece by piece during the prefill. A hybrid
         # model's sliding-window pool holds only the last window, which is
@@ -1266,6 +1276,23 @@ class RaidenKVManager(
         with self._state_lock:
             return room in self._aborted
 
+    def _mark_cleared_locked(self, room: int) -> None:
+        cleared = getattr(self, "_cleared_rooms", None)
+        if cleared is None:
+            return
+        now = time.monotonic()
+        cleared[room] = now
+        horizon = 4 * max(getattr(self, "waiting_timeout", 300.0) or 300.0, 150.0)
+        for r, at in list(cleared.items()):
+            if now - at > horizon:
+                del cleared[r]
+
+    def mark_room_cleared(self, room: int) -> None:
+        """Record that ``room`` is being cleared so a late PIPELINE_REQ cannot
+        resurrect its ``request_status`` entry after ``clear_status``."""
+        with self._state_lock:
+            self._mark_cleared_locked(room)
+
     def _fail_room_locked(
         self, room: int, reason: str, *, preserve_reason: bool = False
     ) -> None:
@@ -1485,9 +1512,12 @@ class RaidenKVManager(
                 and self.pp_size > 1
                 and self.disaggregation_mode == DisaggregationMode.PREFILL
             ):
-                # A stage's bootstrap queue reads the stages' consensus and never
-                # polls its sender (see RaidenKVSender.__init__).
-                self.finish_bootstrap_if_decode_requested(room)
+                # A stage's bootstrap queue reads the stages' consensus from
+                # PPConsensusStore (PP0) and never polls its sender. Publishing
+                # WaitingForInput as soon as PIPELINE_REQ arrives lets PP0 reach
+                # consensus without waiting for recv_reqs to hop through all PP
+                # stages to create RaidenKVSender on PP1..PP(N-1).
+                self.finish_bootstrap_if_decode_requested(room, allow_create=True)
         except Exception as error:
             with self._state_lock:
                 self._mark_aborted_locked(room)
