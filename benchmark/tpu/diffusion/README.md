@@ -21,6 +21,7 @@ and runs Ulysses across the two cores of a chip with a K/V all-gather ring acros
 | `joy_echo.sh` | `jdopensource/JoyAI-Echo` | 8 | Ulysses 8 (unguided, 32 heads) |
 | `ltx23.sh` | `Lightricks/LTX-2.3` | 8 | Ulysses 8 (32 heads) |
 | `ltx25.sh` | `Lightricks/LTX-2.5-Diffusers` | 8 | Ulysses 8 (unguided, 32 heads) |
+| `sana_wm.sh` | `Efficient-Large-Model/SANA-WM_streaming` | 1 | None |
 
 Override `NUM_GPUS`, `PARALLEL_ARGS`, `MODEL_ARGS`, `HOST` (default `127.0.0.1`) or `PORT` from the environment
 (an empty `PARALLEL_ARGS`/`MODEL_ARGS` drops the recipe's flags). Flags in `LIBTPU_INIT_ARGS` are kept; the clock and
@@ -66,6 +67,8 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | LTX-2.5 † | T2V+audio 960x544, 121 frames, 8 steps | 8 | 6.3 s | 0.186 s | 2.7 s | 83.2 GB |
 | LTX-2.5 † | T2V+audio 1280x704, 121 frames, 8 steps | 8 | 9.8 s | 0.248 s | 3.9 s | 84.7 GB |
 | LTX-2.5 † | T2V+audio 1920x1088, 121 frames, 8 steps | 8 | 22.0 s | 0.563 s | 12.0 s | 87.4 GB |
+| SANA-WM_streaming | TI2V 1280x704, 49 frames (2 chunks of 4 steps), chunked refiner | 1 | 6.0 s | — | — | 92.2 GB |
+| SANA-WM_streaming | TI2V 1280x704, 321 frames (13 chunks), camera actions, chunked refiner | 1 | 32.1 s | — | — | 92.2 GB |
 
 Wan-Animate-2 rows use the CI inputs of `wan2_2_animate_2_14b_ref2v` (a 9:16 reference image and a 480x832 driving
 video at 16 fps, clip_len 37); the 64-frame video is that video looped. Each clip is VAE-decoded inside the denoising
@@ -105,6 +108,17 @@ curl -s -X POST http://localhost:30000/v1/videos -H "Content-Type: application/j
   "prompt": "A street musician plays an acoustic guitar on a busy sidewalk at dusk, people walking past under warm city lights",
   "task": "t2va", "conditions": [], "target": {"short_edge": 768, "aspect_ratio": "16:9", "duration_seconds": 5},
   "num_inference_steps": 6, "seed": 42
+}'
+```
+
+SANA-WM (`sana_wm.sh`): `input_reference` is the first frame and `diffusers_kwargs.action` the camera path, which
+also sets the frame count (`"w-48"` walks forward for 48 frames, 49 with the first).
+
+```bash
+curl -s -X POST http://localhost:30000/v1/videos -H "Content-Type: application/json" -d '{
+  "prompt": "A cozy street cafe on a cobblestone lane at dusk, people stroll past the tables",
+  "input_reference": "/path/to/first_frame.png", "size": "1280x704", "num_frames": 49, "fps": 16, "seed": 42,
+  "diffusers_kwargs": {"action": "w-48"}
 }'
 ```
 

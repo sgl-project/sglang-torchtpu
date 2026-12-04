@@ -17,6 +17,7 @@ def install_runtime_patches() -> None:
         noise,
         qwen_image21,
         rope,
+        sana_wm,
         wan_animate_2,
     )
     from sglang_tpu.patches import _register_aten_fallbacks
@@ -34,6 +35,7 @@ def install_runtime_patches() -> None:
     minimax_h3_ulysses_overlap.install()
     qwen_image21.install()
     wan_animate_2.install()
+    sana_wm.install()
 
     from sglang_tpu.multimodal_gen import minimax_h3_text_warmup
 
