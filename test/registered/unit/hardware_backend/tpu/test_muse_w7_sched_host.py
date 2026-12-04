@@ -1482,3 +1482,36 @@ def test_w44_async_decode_transfer_defer_and_burst_result_drain():
         "formed", ("launched", "r1"), ("process", "r0", 1), ("sample", "r1"),
         "formed", ("launched", "r2"), ("process", "r1", 1), ("sample", "r2"),
     ]
+
+
+def test_w45_disagg_decode_update_running_batch_none_guard():
+    """Verify get_next_disagg_decode_batch_to_run preserves running_batch and returns
+    batch_to_run=None when update_running_batch returns None (e.g. kv_full + finishing)."""
+    from sglang.srt.disaggregation import decode as disagg_decode
+
+    rb = SimpleNamespace(
+        is_empty=lambda: False,
+        batch_size=lambda: 2,
+        filter_batch=lambda: None,
+        batch_is_full=True,
+    )
+    sched = SimpleNamespace(
+        get_new_prebuilt_batch=lambda _rb: None,
+        update_running_batch=lambda _rb: None,
+        dp_attn_adapter=SimpleNamespace(maybe_prepare_mlp_sync_batch=lambda ret: ret),
+        scheduler_stage_metrics=None,
+    )
+    plan = disagg_decode.SchedulerDisaggregationDecodeMixin.get_next_disagg_decode_batch_to_run(
+        sched, rb
+    )
+    assert plan.batch_to_run is None
+    assert plan.running_batch is rb
+
+    # Non-None non-empty path still returns the batch cleanly.
+    sched.update_running_batch = lambda b: b
+    with patch.object(disagg_decode, "set_schedule_time_batch"):
+        plan2 = disagg_decode.SchedulerDisaggregationDecodeMixin.get_next_disagg_decode_batch_to_run(
+            sched, rb
+        )
+    assert plan2.batch_to_run is rb
+    assert plan2.running_batch is rb
