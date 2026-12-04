@@ -819,11 +819,18 @@ def _validate_kpool_raw_ring(cfg) -> None:
 
     if not tpu_envs.SGLANG_TPU_DSA_KPOOL_RAW_RING.get():
         return
-    if cfg.disaggregation_mode != "null":
+    # The Raiden pool transfer lands a decode request's open pool in its ring
+    # (pool_spans.last_page_spans); other transfers move pages only.
+    if cfg.disaggregation_mode != "null" and not (
+        cfg.disaggregation_mode == "decode"
+        and cfg.disaggregation_transfer_backend == "raiden"
+        and tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+    ):
         raise ValueError(
             "SGLANG_TPU_DSA_KPOOL_RAW_RING does not support --disaggregation-mode "
-            f"{cfg.disaggregation_mode!r}: a P/D transfer moves pages, and the "
-            "ring's raw rows are not paged."
+            f"{cfg.disaggregation_mode!r} except a decode with "
+            "SGLANG_RAIDEN_PIPELINE_TRANSFER: a P/D transfer moves pages, and "
+            "the ring's raw rows are not paged."
         )
     if cfg.enable_prefill_cp:
         raise ValueError(
