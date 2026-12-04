@@ -87,6 +87,17 @@ H3_STREAM_HOOKS = [
     ),
 ]
 
+# (target, function of minimax_h3/vae_opt.py, hook type): with the fused ViT
+# blocks (SGLANG_TPU_OPT_H3_VAE_FUSED_LINEARS), the room a MiniMax H3 decode
+# stage's peak leaves for held weight splits.
+H3_VAE_HOOKS = [
+    (
+        f"{_H3_DECODING}.MiniMaxH3DecodingStage.forward",
+        "note_stage_room_after",
+        HookType.AROUND,
+    ),
+]
+
 
 def _h3_megakernel(name: str):
     """``minimax_h3.megakernel.hook.<name>``, imported at its first call: only a worker
@@ -127,6 +138,9 @@ def register() -> None:
             HookRegistry.register(target, _h3_megakernel(name), hook_type)
     for target, name, hook_type in H3_STREAM_HOOKS:
         HookRegistry.register(target, _lazy("minimax_h3.stream", name), hook_type)
+    if envs.SGLANG_TPU_OPT_H3_VAE_FUSED_LINEARS.get():
+        for target, name, hook_type in H3_VAE_HOOKS:
+            HookRegistry.register(target, _lazy("minimax_h3.vae_opt", name), hook_type)
 
 
 def require_h3_megakernel_hooks() -> None:
