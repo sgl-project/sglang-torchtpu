@@ -582,7 +582,18 @@ def parse_decode_fast_config(
                 if (
                     "batch8" in toks_cfg
                     or "b8" in toks_cfg
-                    or ((auto_swa_grp or auto_swa_b2b4) and b_tokens >= 32 and (kv_pack_bd4 or kv_pack_dense2))
+                    or (
+                        (auto_swa_grp or auto_swa_b2b4)
+                        and b_tokens >= 32
+                        and (
+                            kv_pack_bd4
+                            or (
+                                kv_pack_dense2
+                                and b_tokens < 512
+                                and not (sliding_window is None and not eff_duo and 5 < pages_per_seq <= 8)
+                            )
+                        )
+                    )
                 )
                 else (
                     4
@@ -639,6 +650,12 @@ def parse_decode_fast_config(
                     and swabatch_group_size >= 4
                 )
                 or (
+                    kv_pack_dense2
+                    and b_tokens is not None
+                    and b_tokens > 256
+                    and swabatch_group_size >= 8
+                )
+                or (
                     not kv_pack_bd4
                     and not kv_pack_dense2
                     and swabatch_group_size >= 4
@@ -672,7 +689,14 @@ def parse_decode_fast_config(
         chunk_sz = max(default_v2_chunk if use_v2 else 256, page_size)
         if batch_full and shared_group == 0 and decode_query_size == 1 and kv_cap_tokens <= 4096:
             loop_kind = "swabatch"
-            if kv_pack_bd4 and swabatch_group_size >= 8:
+            if (kv_pack_bd4 and swabatch_group_size >= 8) or (
+                kv_pack_dense2
+                and b_tokens is not None
+                and (
+                    (b_tokens > 256 and swabatch_group_size >= 8)
+                    or (b_tokens >= 512 and pages_per_seq > 5)
+                )
+            ):
                 num_slots = 3
         elif shared_group > 0 and decode_query_size == 1:
             loop_kind = f"shared{shared_group}"
@@ -788,7 +812,11 @@ def parse_decode_fast_config(
                 if use_bd4_16k
                 else (
                     3
-                    if (use_ring8k or (kv_pack_bd4 and b_tokens is not None and b_tokens > 64))
+                    if (
+                        use_ring8k
+                        or (kv_pack_bd4 and b_tokens is not None and b_tokens > 64)
+                        or (kv_pack_dense2 and b_tokens is not None and b_tokens >= 512)
+                    )
                     else 4
                 )
             )
