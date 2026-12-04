@@ -8505,8 +8505,6 @@ def run_decode_fast_rpa(
             and pages_per_seq <= 1024
             and (run_cfg.loop_kind == "ring4k" or sh_grp > 0)
         )
-        if has_k_summary:
-            in_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))
 
         o_head_rows = 8 if kv_pack_bd4 else q_3d.shape[1]
         o_vmem_shape = (b_tokens, o_head_rows, 128)
@@ -8600,6 +8598,8 @@ def run_decode_fast_rpa(
                 has_k_summary = False
             else:
                 smem_words += quest_smem_words
+        if has_k_summary:
+            in_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))
         scratch_shapes.extend(
             [
                 pltpu.SMEM((smem_words,), jnp.int32),
