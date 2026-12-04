@@ -191,6 +191,10 @@ tpu:
       - 'python/sglang/multimodal_gen/configs/models/encoders/flux_2.py'
       - 'python/sglang/multimodal_gen/runtime/models/encoders/base.py'
       - 'python/sglang/multimodal_gen/test/unit/test_flux2_text_encoder_fold.py'
+      # The SANA-Video DiT the TPU RoPE patch rebinds, and the configs its test checks.
+      - 'python/sglang/multimodal_gen/runtime/models/dits/sana_video.py'
+      - 'python/sglang/multimodal_gen/configs/pipeline_configs/sana_video.py'
+      - 'python/sglang/multimodal_gen/configs/sample/sana_video.py'
       - 'python/pyproject_tpu.toml'
       - 'benchmark/tpu/**'
       - 'docker/tpu.Dockerfile'
