@@ -10387,8 +10387,8 @@ def test_wave48_w64_tp16_3s_nobar_tm128_guard_and_pad_mask():
     ):
         assert "**_plan_valid_tokens_kw(lay, rows)" in inspect.getsource(fn)
     src_3s = inspect.getsource(mkk2._k2_chip_sharded_3scope_kernel)
-    assert "skip_barrier_signal=outer_b2_nobar_tp16" in src_3s
-    assert "skip_barrier_wait=outer_b2_nobar_tp16" in src_3s
+    assert "skip_barrier_signal=outer_b2_nobar" in src_3s
+    assert "skip_barrier_wait=outer_b2_nobar" in src_3s
 
     with mock.patch.object(mkk2, "_HAS_PLAN_VALID_TOKENS", False):
         assert mkk2._plan_valid_tokens_kw({"distribution_ref": jnp.array([149, 0, 0], jnp.int32)}, 256) == {}
@@ -10496,11 +10496,11 @@ def test_wave48_w64_tp16_3s_nobar_tm128_guard_and_pad_mask():
     rm16 = "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch4"
     rm8_512 = "tp8,w8,batchfull,g4k,foldcol,pbf16,batch2"
 
-    # TP=16 BD4 B=256 SWA+SWA: outer_b2_nobar_tp16 active at tm0 (+5 outer, -5 s3), guarded OFF at tm1!
+    # TP=16 BD4 B=256 SWA+SWA: 3-buf outer_b2_nobar active at tm0 (+3 outer, -3 s3), guarded OFF at tm1!
     tp16_tm0 = _aot_w64(16, False, True, 2047, 2047, 8, rm16, False)
     tp16_tm1 = _aot_w64(16, False, True, 2047, 2047, 8, rm16, True)
     assert tp16_tm0[4] == 64 and tp16_tm1[4] == 128
-    assert tp16_tm0[0] == tp16_tm1[0] + 5 and tp16_tm0[1] == tp16_tm1[1] - 5
+    assert tp16_tm0[0] == tp16_tm1[0] + 3 and tp16_tm0[1] == tp16_tm1[1] - 3
 
     # TP=8 512B B=256 SWA+SWA: promote_tp8_b3_hoist active at tm0, guarded OFF at tm1 (0 VMEM OOM)!
     tp8_tm0 = _aot_w64(8, False, False, 2047, 2047, 8, rm8_512, False)
@@ -10970,3 +10970,198 @@ def test_wave50_w66_tp2_wo_d2_sf2048_and_guards():
     )
     assert ok_f16 and (c_ful16.loop_kind, c_ful16.chunk_sz, c_ful16.num_slots, c_ful16.ring_group_size, spg_f16) == ("ring4k", 4096, 4, 4, 32)
     assert ok_s16 and (c_swa16.loop_kind, c_swa16.chunk_sz, c_swa16.num_slots, c_swa16.swabatch_group_size, spg_s16) == ("swabatch", 2048, 3, 4, 20)
+
+
+def test_wave51_w67_3buf_nobar_bd4_g16_and_hbm_gate():
+    """Wave-51 (mk-decode-w67):
+    1. TP=16 BD4 B=128 homogeneous SWA+SWA promotes to swabatch g=16 s=3 (15 MiB unsplit) via
+       allow_b128_swa_g16, while B=128 hetero Full+SWA and B=64 stay g=8 s=4.
+    2. Unified 3-buf outer_b2_nobar hoists 3 remote ICI buffers on TP=16 (-2.5 MiB Scope-3 VMEM)
+       and stays False on TP=8 (perrow-m64 <= 63.0M VMEM safe); TPU7x AOT matrix passes.
+    3. _prepare_decode_collective_bridges HBM gate skips _w9_wo_tp2_w8k packing on B<256 LC pods.
+    """
+    import gc
+    import os
+    from types import SimpleNamespace
+    from unittest import mock
+
+    import jax
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import numpy as np
+    from sglang.srt import runtime_context as rc
+    from sglang_tpu.models import muse_spark as ms
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as mkk2
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+
+    rm16 = "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch4"
+    # 1. Planner & homo_swa_pair gating for TP=16 BD4 B=128 (while B=64 stays g=8 s=4).
+    c64, ob64, spg64, gv64, ok64 = mkb.resolve_step_c_rpa_plan(
+        rm16, sliding_window=2047, pages_per_seq=8, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=64, max_num_seqs=64, allow_large_b=False,
+        world_size=16, k2_fused=True, allow_b128_swa_g16=True,
+    )
+    assert ok64 and ob64 and gv64 and (c64.num_slots, c64.swabatch_group_size, spg64) == (4, 8, 40)
+
+    c128_het, _, spg128_h, _, ok128_h = mkb.resolve_step_c_rpa_plan(
+        rm16, sliding_window=2047, pages_per_seq=8, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=128, max_num_seqs=128, allow_large_b=True,
+        world_size=16, k2_fused=True, allow_b128_swa_g16=False,
+    )
+    c128_hom, _, spg128_s, _, ok128_s = mkb.resolve_step_c_rpa_plan(
+        rm16, sliding_window=2047, pages_per_seq=8, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=128, max_num_seqs=128, allow_large_b=True,
+        world_size=16, k2_fused=True, allow_b128_swa_g16=True,
+    )
+    assert ok128_h and (c128_het.num_slots, c128_het.swabatch_group_size, spg128_h) == (4, 8, 40)
+    assert ok128_s and (c128_hom.num_slots, c128_hom.swabatch_group_size, spg128_s) == (3, 16, 80)
+
+    # 2. _prepare_decode_collective_bridges HBM gate skips _w9_wo_tp2_w8k packing on B<256 LC pods.
+    class _StopProbe(Exception):
+        pass
+
+    def _probe_tp2_wo_flag() -> bool:
+        seen_tp2: list[bool] = []
+
+        def _rec_wo(free_bf16=False, tp2_wo=False):
+            seen_tp2.append(bool(tp2_wo))
+            raise _StopProbe()
+
+        attn = SimpleNamespace(prepare_w7_o_proj_fp8=_rec_wo)
+        dummy_self = SimpleNamespace(
+            start_layer=0,
+            end_layer=1,
+            model=SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)], prefill_kernels=None),
+        )
+        with mock.patch("sglang_tpu.kernels.decode_collective_bridges.SUPPORTED_WORLD_SIZES", ()), \
+             mock.patch("sglang_tpu.kernels.decode_collective_bridges.prewarm_decode_collective_bridge_ops"), \
+             mock.patch("sglang_tpu.kernels.decode_collective_bridges_w8.prewarm_w8_decode_bridge_ops"), \
+             mock.patch("sglang_tpu.fused_rs_sequence_parallel.get_fused_moe_sequence_parallel_plan", return_value=[]), \
+             mock.patch.object(ms, "_env_get", side_effect=lambda nm, d=False: {
+                 "SGLANG_TPU_MUSE_DECODE_CHIP_SHARDED_BRIDGES": True,
+                 "SGLANG_TPU_MUSE_DECODE_STEP_C_SUPERKERNEL": True,
+                 "SGLANG_TPU_MUSE_DECODE_STEP_C_K2": True,
+             }.get(nm, d)), \
+             mock.patch.object(ms.tpu_envs, "SGLANG_TPU_MUSE_DECODE_CHIP_B2_TP2_WPOST", SimpleNamespace(get=lambda: True)):
+            try:
+                ms.MuseSparkForConditionalGeneration._prepare_decode_collective_bridges(dummy_self, 3)
+            except _StopProbe:
+                pass
+        return seen_tp2[0]
+
+    with mock.patch.object(rc, "get_schedule", side_effect=ValueError("not published")):
+        assert _probe_tp2_wo_flag() is True
+    for sched_mrr, tcmb, tcbs, dp, want in (
+        (64, 256, [64, 256], 1, False),
+        (256, 256, [256], 1, True),
+        (256, 256, [256], 2, False),
+        (None, 64, [16, 64], 1, False),
+        (None, 64, [64, 256], 1, True),
+        (None, 256, None, 1, True),
+    ):
+        with mock.patch.object(rc, "get_schedule", return_value=SimpleNamespace(max_running_requests=sched_mrr)), \
+             mock.patch.object(rc, "get_exec", return_value=SimpleNamespace(torch_compile_max_bs=tcmb, tpu_compile_bs=tcbs)), \
+             mock.patch.object(ms, "get_parallel", return_value=SimpleNamespace(attn_dp_size=dp)):
+            assert _probe_tp2_wo_flag() is want, (sched_mrr, tcmb, tcbs, dp, want)
+
+    # 3. TPU7x AOT spy: 3-buf outer_b2_nobar on TP=16, False on TP=8, and B=64/128 g=16 routing.
+    tpu8 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    mesh8 = Mesh(np.array(sorted(tpu8, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    tpu16 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh16 = Mesh(
+        np.array(sorted(tpu16, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))),
+        ("model",),
+    )
+    H, s, orig_pc = 8192, jax.ShapeDtypeStruct, pl.pallas_call
+
+    def _aot_w67(ws, B, d2, bd4, sw_a, pps_a, rm, *, fp8_l2=True):
+        mesh = mesh8 if ws == 8 else mesh16
+        o_in, qkv_c = H // ws, (1280 if ws == 8 else 640)
+        pre_c, post_c, n_loc, nrep = 2048, 4096, 256 // ws, (8 if ws == 8 else 4)
+        phys = 128 if bd4 else (256 if d2 else 512)
+        v_cols = 8 * H + pre_c + 4096 + 4096 + post_c + qkv_c + o_in
+        st_rows = B // (ws // 2)
+        wo_shape = (H, H // 2) if B >= 256 else (o_in, H)
+
+        def _lay():
+            return [
+                s(wo_shape, jnp.float8_e4m3fn), s((H, pre_c), jnp.float8_e4m3fn),
+                s((H, 256), jnp.bfloat16), s((1, 256), jnp.float32),
+                s((n_loc, 4096, 8192), jnp.float4_e2m1fn), s((n_loc, 8, 8192), jnp.bfloat16),
+                s((n_loc, 4096, 4096), jnp.float4_e2m1fn), s((n_loc, 8, 4096), jnp.bfloat16),
+                s((4096, post_c), jnp.float8_e4m3fn), s((H, qkv_c), jnp.float8_e4m3fn),
+                s((H, o_in), jnp.float8_e4m3fn), s((1, v_cols), jnp.float32),
+                s((4096, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            ]
+
+        rep_t = [
+            s((nrep, 4096, 8192), jnp.float4_e2m1fn), s((nrep, 8, 8192), jnp.bfloat16),
+            s((nrep, 4096, 4096), jnp.float4_e2m1fn), s((nrep, 8, 4096), jnp.bfloat16),
+            s((4, ws * nrep), jnp.int32),
+        ]
+        in_s = [
+            s((1,), jnp.int32), s((st_rows, H), jnp.float32), s((B, o_in), jnp.bfloat16),
+            s((B,), jnp.int32), s((B * pps_a,), jnp.int32), s((B + 1,), jnp.int32), s((B + 1,), jnp.int32),
+            s((3,), jnp.int32), *_lay(), *_lay(),
+            s((B, 2, 128), jnp.float32), s((4,), jnp.float32), s((4,), jnp.float32),
+            *rep_t, *rep_t, s((B * 8,), jnp.int32), s((3,), jnp.int32),
+        ]
+        seen = []
+
+        def _spy(fn, *args, **kwargs):
+            if hasattr(fn, "keywords"):
+                kw = fn.keywords
+                if "outer_b2_nobar" in kw:
+                    seen.append(("3s", bool(kw["outer_b2_nobar"]), len(kw["step_b3_scope3_shapes"])))
+                elif "rpa_cfg_a" in kw and "rpa_cfg_b" in kw:
+                    seen.append((
+                        "2s",
+                        (int(kw["rpa_cfg_a"].num_slots), int(kw["rpa_cfg_a"].swabatch_group_size)),
+                        (int(kw["rpa_cfg_b"].num_slots), int(kw["rpa_cfg_b"].swabatch_group_size)),
+                    ))
+            return orig_pc(fn, *args, **kwargs)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "0",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1" if fp8_l2 else "0",
+                **({"SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "perrow",
+                    "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "128"} if fp8_l2 else {}),
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_RETURN_SHARDED": "1",
+                "SGLANG_TPU_KV_PACK_DENSE2": "1" if d2 else "0",
+                "SGLANG_TPU_KV_PACK_BD4": "1" if bd4 else "0",
+                "SGLANG_TPU_RPA_V3_SHARED_HOISTKV": "1",
+            },
+        ), mock.patch.object(pl, "pallas_call", side_effect=_spy), jax.set_mesh(mesh):
+            sh = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh, P())) for x in in_s)
+            hlo = jax.jit(jax.shard_map(
+                lambda *a: mkk2.b1_moe_b2_rpad_k2_chip_sharded_jax(
+                    *a[:8], *a[8:21], *a[21:34],
+                    cos_sin_step=a[34], page_indices_b=a[47], distribution_b=a[48],
+                    rep_w1_a=a[37], rep_s1_a=a[38], rep_w2_a=a[39], rep_s2_a=a[40], replica_meta_a=a[41],
+                    rep_w1_b=a[42], rep_s1_b=a[43], rep_w2_b=a[44], rep_s2_b=a[45], replica_meta_b=a[46],
+                    free_params_a=a[35], free_params_b=a[36], world_size=ws,
+                    has_rope_a=(sw_a is not None), has_rope_b=True,
+                    rpa_sliding_window_a=sw_a, rpa_sliding_window_b=2047,
+                    rpa_mode_str_a=rm, rpa_mode_str_b=rm,
+                    kv_pack_dense2=d2, kv_pack_bd4=bd4, allow_large_b=(B > 64),
+                )[:2],
+                mesh=mesh, in_specs=(P(),) * len(in_s), out_specs=(P(), P()), check_vma=False,
+            )).lower(*sh).compile().as_text()
+        assert f"muse_w20_k2_rpad_b{B}_tp{ws}_" in hlo and "conditional(" not in hlo
+        jax.clear_caches()
+        gc.collect()
+        return seen
+
+    assert _aot_w67(16, 256, False, True, 2047, 8, rm16) == [("3s", True, 4)]
+    assert _aot_w67(16, 256, False, True, None, 32, rm16) == [("3s", True, 4)]
+    assert _aot_w67(8, 256, True, False, 2047, 8, "tp8,w8,noadapt,hoistkv,g4k,foldcol,batch4") == [("3s", False, 7)]
+    assert _aot_w67(16, 128, False, True, 2047, 8, rm16) == [("2s", (3, 16), (3, 16))]
+    assert _aot_w67(16, 128, False, True, None, 8, rm16) == [("2s", (4, 1), (4, 8))]
+    assert _aot_w67(16, 64, False, True, 2047, 8, rm16, fp8_l2=False) == [("2s", (4, 8), (4, 8))]
+    assert _aot_w67(16, 64, False, True, None, 8, rm16, fp8_l2=False) == [("2s", (4, 1), (4, 8))]

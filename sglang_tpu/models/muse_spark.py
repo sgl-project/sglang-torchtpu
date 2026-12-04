@@ -8080,10 +8080,33 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 or eff_b1_moe_b2_super
             )
         )
+        def _has_tp2_wo_decode_batch_budget(min_batch: int = 256) -> bool:
+            from sglang.srt.runtime_context import get_exec, get_schedule
+
+            try:
+                sched = get_schedule()
+                ex = get_exec()
+                par = get_parallel()
+            except Exception:
+                return True
+            attn_dp = max(int(getattr(par, "attn_dp_size", 1) or 1), 1)
+            mrr = getattr(sched, "max_running_requests", None)
+            if mrr is not None:
+                return max(int(mrr) // attn_dp, 1) >= min_batch
+            limits = []
+            tcmb = getattr(ex, "torch_compile_max_bs", None)
+            if tcmb is not None:
+                limits.append(int(tcmb))
+            tcbs = getattr(ex, "tpu_compile_bs", None)
+            if tcbs:
+                limits.extend(int(b) for b in tcbs)
+            return (max(limits) >= min_batch) if limits else True
+
         chip_b1_tp2_wo = bool(
             chip_b2_tp2_wpost
             and _env_get("SGLANG_TPU_MUSE_DECODE_STEP_C_SUPERKERNEL", False)
             and _env_get("SGLANG_TPU_MUSE_DECODE_STEP_C_K2", True)
+            and _has_tp2_wo_decode_batch_budget(256)
         )
         bridge_qkv_epi = bool(_env_get("SGLANG_TPU_MUSE_DECODE_BRIDGE_QKV_EPI", False))
         tp16_qkv_epi = bool(tpu_envs.SGLANG_TPU_MUSE_DECODE_TP16_QKV_EPI.get())

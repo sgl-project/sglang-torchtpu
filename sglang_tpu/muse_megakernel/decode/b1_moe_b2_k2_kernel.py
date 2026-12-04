@@ -252,6 +252,7 @@ def _build_rpad_scope_plan(
     allow_large_b: bool | None,
     replicated: bool,
     short_full_cap: int | None = 0,
+    allow_b128_swa_g16: bool = False,
 ) -> dict:
     """Resolve one layer's Step (c) RPAd plan and Scope-2 VMEM/SMEM shapes."""
     from jax.experimental.pallas import tpu as pltpu
@@ -271,6 +272,7 @@ def _build_rpad_scope_plan(
         allow_large_b=allow_large_b,
         world_size=world_size,
         k2_fused=True,
+        allow_b128_swa_g16=allow_b128_swa_g16,
     )
     if not is_ok:
         raise ValueError(
@@ -1630,6 +1632,7 @@ def _k2_chip_sharded_3scope_kernel(
     b1_core_fn,
     pre_exp_fp8_act_scale: float | None = None,
     next_in_fp8_act_scale: float | None = None,
+    outer_b2_nobar: bool = False,
 ) -> None:
     """Pallas TPU kernel body for chip-sharded 3-scope K=2 Step (c) (``B = 256``)."""
     from jax.experimental import pallas as pl
@@ -1819,16 +1822,9 @@ def _k2_chip_sharded_3scope_kernel(
     else:
         rpad_bkv_sems_max = next(it)
     vecs_vmem = next(it)
-    outer_b2_nobar_tp16 = (
-        (world_size == 16)
-        and (not interpret_mode)
-        and (cfg.tile_m < 128)
-    )
-    outer_b2_next_in = next(it) if outer_b2_nobar_tp16 else None
-    outer_b2_moe_full = next(it) if outer_b2_nobar_tp16 else None
-    outer_b2_mate_tok = next(it) if outer_b2_nobar_tp16 else None
-    outer_b2_recv_pair = next(it) if outer_b2_nobar_tp16 else None
-    outer_b2_ffn_pair = next(it) if outer_b2_nobar_tp16 else None
+    outer_b2_next_in = next(it) if outer_b2_nobar else None
+    outer_b2_mate_tok = next(it) if outer_b2_nobar else None
+    outer_b2_recv_pair = next(it) if outer_b2_nobar else None
     v_shared = _slice_step_c_vecs_f32(
         vecs_vmem,
         pre_cols=pre_pair_cols,
@@ -1844,14 +1840,14 @@ def _k2_chip_sharded_3scope_kernel(
     other_c0 = pl.multiple_of(other_side * half, 128)
 
     def _unpack_b3_s3_base(s3_it):
-        if outer_b2_nobar_tp16:
+        if outer_b2_nobar:
             next_in_vmem = outer_b2_next_in
             qkv_vmem_b2 = next(s3_it)
-            moe_full_b2 = outer_b2_moe_full
+            moe_full_b2 = next(s3_it)
             mate_tok_b2 = outer_b2_mate_tok
             my_pair_bf16 = next(s3_it)
             recv_pair_bf16 = outer_b2_recv_pair
-            ffn_pair_buf = outer_b2_ffn_pair
+            ffn_pair_buf = next(s3_it)
         else:
             next_in_vmem = next(s3_it)
             qkv_vmem_b2 = next(s3_it)
@@ -2311,8 +2307,8 @@ def _k2_chip_sharded_3scope_kernel(
                 v_scale=v_scale,
                 has_rope=has_rope,
                 interpret_mode=interpret_mode,
-                skip_barrier_signal=outer_b2_nobar_tp16,
-                skip_barrier_wait=outer_b2_nobar_tp16,
+                skip_barrier_signal=outer_b2_nobar,
+                skip_barrier_wait=outer_b2_nobar,
                 skip_stream_load=True,
                 skip_stream_store=skip_s_store,
                 prestarted_w_post_dma=True,
@@ -2907,6 +2903,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     sh_grp_a = max_num_seqs // (dist_len_a - 3) if (dist_len_a > 3 and max_num_seqs % (dist_len_a - 3) == 0) else 0
     sh_grp_b = max_num_seqs // (dist_len_b - 3) if (dist_len_b > 3 and max_num_seqs % (dist_len_b - 3) == 0) else 0
 
+    homo_swa_pair = (eff_sw_a is not None) and (eff_sw_b is not None)
     plan_a = _build_rpad_scope_plan(
         world_size=world_size,
         rows=rows,
@@ -2924,6 +2921,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         allow_large_b=allow_large_b,
         replicated=False,
         short_full_cap=short_full_cap,
+        allow_b128_swa_g16=homo_swa_pair,
     )
     plan_b = _build_rpad_scope_plan(
         world_size=world_size,
@@ -2942,6 +2940,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         allow_large_b=allow_large_b,
         replicated=False,
         short_full_cap=short_full_cap,
+        allow_b128_swa_g16=homo_swa_pair,
     )
 
     vmem, hbm, smem, sem = pltpu.VMEM, pltpu.HBM, pltpu.SMEM, pltpu.SemaphoreType.DMA
@@ -3025,26 +3024,28 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         eff_scope1_shapes = ()
         eff_scope2_a = plan_a["scope2_shapes"]
         eff_scope2_b = plan_b["scope2_shapes"]
-        # Wave-64: on TP=16 3-scope (tile_m < 128), move B2's 5 ICI recv buffers into outer_scratch
-        # so Scope 3 skips both B2 barriers (-3.55..-4.82 us/pair, 5/5, 0-ULP) with 0 VMEM OOM.
-        outer_b2_nobar_tp16 = (
+        # Wave-64/67: hoist only the 3 remote-written B2 ICI recv buffers (next_in_vmem,
+        # mate_tok_b2, recv_pair_bf16) into outer_scratch while keeping local moe_full_b2 +
+        # ffn_pair_buf inside Scope 3 (-2.5 MiB Scope-3 VMEM), skipping both B2 barriers
+        # cleanly on TP=16 (Exp5 -0.11..-0.23 us vs 5-buf, 0-ULP; TP=8 perrow-m64 hits 63.15M
+        # +155K OOM with 3-buf so stays False on TP=8).
+        outer_b2_nobar = (
             (world_size == 16)
             and (not st["interpret_mode"])
             and (st["config"].tile_m < 128)
         )
         b3_s3_outer_ici = ()
-        if outer_b2_nobar_tp16:
+        if outer_b2_nobar:
             b3_s3_outer_ici = (
                 eff_b3_scope3_shapes[0],
-                eff_b3_scope3_shapes[2],
                 eff_b3_scope3_shapes[3],
                 eff_b3_scope3_shapes[5],
-                eff_b3_scope3_shapes[6],
             )
             eff_b3_scope3_shapes = (
                 eff_b3_scope3_shapes[1],
+                eff_b3_scope3_shapes[2],
                 eff_b3_scope3_shapes[4],
-                *eff_b3_scope3_shapes[7:],
+                *eff_b3_scope3_shapes[6:],
             )
         outer_scratch = (
             *b3_outer_base,
@@ -3055,6 +3056,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         split_b2_rpad = False
         outer_2s_l2 = False
     else:
+        outer_b2_nobar = False
         split_b2_rpad_a = False
         split_b2_rpad_b = False
         has_shared_lc = (sh_grp_a > 0) or (sh_grp_b > 0)
@@ -3326,6 +3328,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             split_b2_rpad_b=split_b2_rpad_b,
             pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
             next_in_fp8_act_scale=st["next_in_fp8_act_scale"],
+            outer_b2_nobar=outer_b2_nobar,
         )
     else:
         kernel_fn = functools.partial(

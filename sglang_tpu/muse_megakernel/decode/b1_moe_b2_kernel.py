@@ -3593,6 +3593,7 @@ def resolve_step_c_rpa_plan(
     allow_large_b: bool | None = None,
     world_size: int | None = None,
     k2_fused: bool = False,
+    allow_b128_swa_g16: bool = False,
 ):
     """Resolve Step (c) RPAd config, ``one_block_per_seq``, ``bkv_slot_pages``, and ``use_grp_vec``."""
     from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
@@ -4005,17 +4006,18 @@ def resolve_step_c_rpa_plan(
             and ("s3" not in raw_toks)
             and ("s2" not in raw_toks)
         )
-        # Wave-45/47 (w61/w63): on TP=16 BD4 B=256 K=2 SWA layers, promoting to g=16 s=3 (15 MiB
-        # <= wide_grp_limit, unsplit) saves -10.30..-12.53 us/pair on Full+SWA and (paired with
-        # w62 early=False) -9.37 / -4.70 / -4.72 us/pair on SWA+SWA (4/4, 0-ULP across 1k/2k/8k),
-        # while keeping B<=128, non-K2, and explicit opt-outs (nobatch16/batch8/s4/etc.) untouched.
+        # Wave-45/47/51 (w61/w63/w67): on TP=16 BD4 K=2 SWA layers, promoting to g=16 s=3 (15 MiB
+        # <= wide_grp_limit, unsplit) saves -10.30..-12.53 us/pair on B=256 Full+SWA, -4.70..-9.37
+        # us/pair on B=256 SWA+SWA, and -2.64 us (2K) / -0.70 us (64K) on B=128 homogeneous SWA+SWA
+        # via allow_b128_swa_g16 (6/6, 0-ULP); B=64 stays g=8 s=4 (g=16 regresses +0.40..+6.49 us
+        # on live dec-moe-w54) and B=128 hetero Full+SWA stays g=8 s=4 (0 +11.2 us spill loss).
         bd4_b256_swa_g16 = (
             k2_fused
             and kv_pack_bd4
             and (sliding_window is not None)
             and one_block_per_seq
             and (not cfg_rpa.fp8_dots)
-            and eff_b == 256
+            and (eff_b == 256 or (eff_b == 128 and bool(allow_b128_swa_g16)))
             and int(world_size or 0) == 16
             and bool(allow_large_b)
             and cfg_rpa.num_slots >= 3
