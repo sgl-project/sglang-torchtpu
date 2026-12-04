@@ -1132,6 +1132,18 @@ class Req(ReqDllmMixin):
     def get_fill_ids(self) -> array:
         return self.full_untruncated_fill_ids[: self.extend_end]
 
+    def get_extend_input_ids_view(self):
+        """Return a zero-copy view of [prefix_len:extend_end] when possible."""
+        fill = self.full_untruncated_fill_ids
+        if (
+            getattr(self.get_fill_ids, "__func__", None) is Req.get_fill_ids
+            and isinstance(fill, array)
+            and fill.typecode == "q"
+            and fill.itemsize == 8
+        ):
+            return memoryview(fill)[self.prefix_len : self.extend_end]
+        return self.get_fill_ids()[self.prefix_len :]
+
     def refresh_fill_ids(self) -> None:
         """Keep full_untruncated_fill_ids == origin_input_ids + output_ids by
         appending only the new output tokens.
@@ -1149,6 +1161,8 @@ class Req(ReqDllmMixin):
             and 0 <= n_have_output <= len(self.output_ids)
         ):
             self.full_untruncated_fill_ids.extend(self.output_ids[n_have_output:])
+        elif not self.output_ids:
+            self.full_untruncated_fill_ids = self.origin_input_ids
         else:
             self.full_untruncated_fill_ids = self.origin_input_ids + self.output_ids
 
@@ -2450,7 +2464,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         # Init tensors
         reqs = self.reqs
-        input_ids = [r.get_fill_ids()[r.prefix_len :] for r in reqs]
+        input_ids = [r.get_extend_input_ids_view() for r in reqs]
         extend_num_tokens = sum(len(ids) for ids in input_ids)
         if self._uses_deterministic_penalty_tokens():
             for r, ids in zip(reqs, input_ids):

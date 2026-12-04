@@ -1225,3 +1225,57 @@ def test_w41_continuous_decode_burst_full_batch_and_zero_underfill():
         )
         assert sched_f2._next_continuous_decode_batch(rb_f2, is_disagg_decode=True) is rb_f2
         assert len(rb_f2.reqs) == 3
+
+
+def test_w42_refresh_fill_ids_and_zero_slice_extend_flatten():
+    """Verify zero-copy refresh_fill_ids aliasing, un-aliasing on append, and zero-slice extend flatten."""
+    from array import array
+    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.utils.common import flatten_arrays_to_pinned_cpu
+
+    origin = array("q", range(100, 100 + 32768))
+    req = Req.__new__(Req)
+    req.origin_input_ids = origin
+    req.output_ids = array("q")
+    req.full_untruncated_fill_ids = array("q")
+    req.prefix_len = 0
+    req.extend_end = 16384
+
+    # 1. Fresh prefill (empty output_ids) aliases origin without copying 32K ints.
+    req.refresh_fill_ids()
+    assert req.full_untruncated_fill_ids is origin
+
+    # 2. Zero-copy view for prepare_for_extend slices across chunks cleanly.
+    v0 = req.get_extend_input_ids_view()
+    assert isinstance(v0, memoryview)
+    t0 = flatten_arrays_to_pinned_cpu([v0], pin=False)
+    assert t0.dtype == torch.int64 and t0.shape == (16384,)
+    assert t0[0].item() == 100 and t0[-1].item() == 100 + 16383
+
+    req.prefix_len = 16384
+    req.extend_end = 32768
+    v1 = req.get_extend_input_ids_view()
+    assert isinstance(v1, memoryview)
+    t1 = flatten_arrays_to_pinned_cpu([v1], pin=False)
+    assert t1[0].item() == 100 + 16384 and t1[-1].item() == 100 + 32767
+
+    # Empty view fast path
+    req.prefix_len = 32768
+    t_empty = flatten_arrays_to_pinned_cpu([req.get_extend_input_ids_view()], pin=False)
+    assert t_empty.numel() == 0 and t_empty.dtype == torch.int64
+
+    # 3. Once decode appends output_ids, refresh_fill_ids un-aliases without mutating origin!
+    req.output_ids.append(999)
+    req.refresh_fill_ids()
+    assert req.full_untruncated_fill_ids is not origin
+    assert len(origin) == 32768 and origin[-1] == 100 + 32767
+    assert len(req.full_untruncated_fill_ids) == 32769 and req.full_untruncated_fill_ids[-1] == 999
+
+    req.output_ids.append(1000)
+    req.refresh_fill_ids()
+    assert len(req.full_untruncated_fill_ids) == 32770 and req.full_untruncated_fill_ids[-1] == 1000
+
+    # 4. Overridden get_fill_ids safely falls back.
+    req.get_fill_ids = lambda: array("q", [7, 8, 9])
+    req.prefix_len = 1
+    assert list(req.get_extend_input_ids_view()) == [8, 9]
