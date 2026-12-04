@@ -35,6 +35,11 @@ def install_runtime_patches() -> None:
     qwen_image21.install()
     wan_animate_2.install()
 
+    from sglang_tpu.multimodal_gen import minimax_h3_text_warmup
+
+    if minimax_h3_text_warmup.requested():
+        minimax_h3_text_warmup.install()
+
 
 def _wants_ulysses_overlap_flags() -> bool:
     """Whether this worker serves the MiniMax-H3 head-group pipeline: an H3

@@ -47,6 +47,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InsertParams,
@@ -1355,6 +1356,15 @@ class TestJointLRUEviction(unittest.TestCase):
             self._cache(enable_session_radix_cache=True)
         cache, _ = self._cache("lru", enable_session_radix_cache=True)
         self.assertFalse(cache.evicts_by_joint_lru)
+
+    def test_joint_lru_rejects_stale_window_demotion_at_initialization(self):
+        with envs.SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST.override(True):
+            with self.assertRaisesRegex(
+                ValueError, "SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST"
+            ):
+                self._cache()
+            cache, _ = self._cache("lru")
+            self.assertFalse(cache.evicts_by_joint_lru)
 
     def test_joint_lru_rejects_a_tree_core_without_the_joint_walk(self):
         core_cls = type(self._cache("lru")[0].tree_core)
