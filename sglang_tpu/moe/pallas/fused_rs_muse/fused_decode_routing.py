@@ -945,50 +945,52 @@ def _route_vertical_lane_parallel(
         c2, c3 = ct_hi[:64, :], ct_hi[64:, :]
         del ct_lo, ct_hi
 
+        # Order-preserving signed int32 pack: top-24 bits score | low-8 bits (255 - eid)
+        # so 1 jnp.max(axis=0) finds both peak score and lowest-ID tie-break (32 vs 64 reductions).
+        def _pack_ord(c_blk, eid_off):
+            u = lax.bitcast_convert_type(c_blk, jnp.int32)
+            ord_s = jnp.where(u < 0, u ^ jnp.int32(0x7FFFFFFF), u)
+            return (ord_s & jnp.int32(-256)) | (
+                jnp.int32(255) - (e_base + jnp.int32(eid_off))
+            )
+
+        pk0 = _pack_ord(c0, 0)
+        pk1 = _pack_ord(c1, 64)
+        pk2 = _pack_ord(c2, 128)
+        pk3 = _pack_ord(c3, 192)
+        del c0, c1, c2, c3
+        neg_pk = jnp.int32(-2147483648)
+
         slot_bests: list[jax.Array] = []
         for _ in range(topk):
-            p0 = jnp.max(c0, axis=0, keepdims=True)
-            p1 = jnp.max(c1, axis=0, keepdims=True)
-            p2 = jnp.max(c2, axis=0, keepdims=True)
-            p3 = jnp.max(c3, axis=0, keepdims=True)
-            peak = jnp.maximum(jnp.maximum(p0, p1), jnp.maximum(p2, p3))
-
-            b0 = jnp.min(jnp.where(c0 == peak, e_base, num_experts), axis=0, keepdims=True)
-            b1 = jnp.min(jnp.where(c1 == peak, e_base + 64, num_experts), axis=0, keepdims=True)
-            b2 = jnp.min(jnp.where(c2 == peak, e_base + 128, num_experts), axis=0, keepdims=True)
-            b3 = jnp.min(jnp.where(c3 == peak, e_base + 192, num_experts), axis=0, keepdims=True)
-            best = jnp.minimum(jnp.minimum(b0, b1), jnp.minimum(b2, b3))
+            m0 = jnp.max(pk0, axis=0, keepdims=True)
+            m1 = jnp.max(pk1, axis=0, keepdims=True)
+            m2 = jnp.max(pk2, axis=0, keepdims=True)
+            m3 = jnp.max(pk3, axis=0, keepdims=True)
+            pm = jnp.maximum(jnp.maximum(m0, m1), jnp.maximum(m2, m3))
+            best = jnp.int32(255) - (pm & jnp.int32(0xFF))
             slot_bests.append(best)
 
-            c0 = jnp.where(e_base == best, neg_inf, c0)
-            c1 = jnp.where((e_base + 64) == best, neg_inf, c1)
-            c2 = jnp.where((e_base + 128) == best, neg_inf, c2)
-            c3 = jnp.where((e_base + 192) == best, neg_inf, c3)
-        del c0, c1, c2, c3
+            pk0 = jnp.where(e_base == best, neg_pk, pk0)
+            pk1 = jnp.where((e_base + 64) == best, neg_pk, pk1)
+            pk2 = jnp.where((e_base + 128) == best, neg_pk, pk2)
+            pk3 = jnp.where((e_base + 192) == best, neg_pk, pk3)
+        del pk0, pk1, pk2, pk3
 
         s0, s1 = st_lo[:64, :], st_lo[64:, :]
+        s2, s3 = st_hi[:64, :], st_hi[64:, :]
         slot_ws = [
             jnp.sum(
                 jnp.where(e_base == b, s0, 0.0)
-                + jnp.where((e_base + 64) == b, s1, 0.0),
+                + jnp.where((e_base + 64) == b, s1, 0.0)
+                + jnp.where((e_base + 128) == b, s2, 0.0)
+                + jnp.where((e_base + 192) == b, s3, 0.0),
                 axis=0,
                 keepdims=True,
             )
             for b in slot_bests
         ]
-        del st_lo, s0, s1
-        s2, s3 = st_hi[:64, :], st_hi[64:, :]
-        slot_ws = [
-            w
-            + jnp.sum(
-                jnp.where((e_base + 128) == b, s2, 0.0)
-                + jnp.where((e_base + 192) == b, s3, 0.0),
-                axis=0,
-                keepdims=True,
-            )
-            for w, b in zip(slot_ws, slot_bests)
-        ]
-        del st_hi, s2, s3
+        del st_lo, st_hi, s0, s1, s2, s3
 
         keep_flags = _filter_topk_keep_flags(
             slot_ws, route_eps=route_eps, min_p_topk=eff_min_p, topk=topk
