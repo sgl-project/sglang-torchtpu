@@ -57,7 +57,9 @@ def _filter_topk_keep_flags(
     route_eps: float,
     min_p_topk: float | jax.Array,
     topk: int,
+    min_k_topk: int = 1,
 ) -> list[jax.Array]:
+    eff_min_k = max(1, min(topk, int(min_k_topk)))
     w_sum8 = sum(slot_ws) + route_eps
     if isinstance(min_p_topk, jax.Array):
         is_off = min_p_topk <= 0.0
@@ -73,8 +75,8 @@ def _filter_topk_keep_flags(
         cum_p = jnp.zeros_like(w_sum8)
         for s, w_s in enumerate(slot_ws):
             pos = w_s > 0.0
-            if s == 0:
-                keep_flags.append(pos)
+            if s < eff_min_k:
+                keep_flags.append(pos & (jnp.int32(s) < cap_i32))
             else:
                 # Encode scalar cap via float32 threshold (< -1.0 impossible for positive weights).
                 s_mass = jnp.where(jnp.int32(s) < cap_i32, mass_eff, jnp.float32(-1.0))
@@ -88,7 +90,7 @@ def _filter_topk_keep_flags(
     if min_p_topk < 0.5:
         return [
             (w_s > 0.0)
-            if s == 0
+            if s < eff_min_k
             else jnp.logical_and(w_s > 0.0, (w_s / w_sum8) >= min_p_topk)
             for s, w_s in enumerate(slot_ws)
         ]
@@ -103,7 +105,7 @@ def _filter_topk_keep_flags(
     for s, w_s in enumerate(slot_ws):
         keep_s = (
             (w_s > 0.0)
-            if s == 0
+            if s < eff_min_k
             else jnp.logical_and(w_s > 0.0, cum_p < min_p_topk)
         )
         keep_flags.append(keep_s)
@@ -120,6 +122,7 @@ def _select_and_filter_chunk_vpu(
     topk: int,
     route_eps: float,
     min_p_topk: float | jax.Array,
+    min_k_topk: int = 1,
 ) -> tuple[list[jax.Array], list[jax.Array], list[jax.Array]]:
     """Select ``topk`` experts per row on VPU and apply per-token ``min_p_topk`` filter."""
     neg_inf = jnp.float32(-jnp.inf)
@@ -142,7 +145,11 @@ def _select_and_filter_chunk_vpu(
         choice = jnp.where(pick, neg_inf, choice)
 
     keep_flags = _filter_topk_keep_flags(
-        slot_ws, route_eps=route_eps, min_p_topk=min_p_topk, topk=topk
+        slot_ws,
+        route_eps=route_eps,
+        min_p_topk=min_p_topk,
+        topk=topk,
+        min_k_topk=min_k_topk,
     )
     return slot_bests, slot_ws, keep_flags
 
@@ -271,6 +278,7 @@ def route_weights(
     route_eps: float = 1e-15,
     route_scale: float = 1.0,
     min_p_topk: float = 0.0,
+    min_k_topk: int = 1,
     free_max_rows: int = 0,
     free_max_w: float = 0.06,
     free_min_slot: int = 5,
@@ -294,6 +302,7 @@ def route_weights(
             topk=topk,
             route_eps=route_eps,
             min_p_topk=min_p_topk,
+            min_k_topk=min_k_topk,
         )
         if has_free:
             drop_flags = _droppable_flags_for_chunk(
@@ -567,6 +576,7 @@ def route_dense_and_counts_in_kernel(
     route_scale: float = 1.0,
     route_chunk_rows: int = 32,
     min_p_topk: float = 0.0,
+    min_k_topk: int = 1,
     free_max_rows: int = 0,
     free_max_w: float = 0.06,
     free_min_slot: int = 5,
@@ -608,6 +618,7 @@ def route_dense_and_counts_in_kernel(
                     topk=topk,
                     route_eps=route_eps,
                     min_p_topk=min_p_topk,
+                    min_k_topk=min_k_topk,
                 )
                 df = _droppable_flags_for_chunk(
                     sw,
@@ -649,6 +660,7 @@ def route_dense_and_counts_in_kernel(
                 topk=topk,
                 route_eps=route_eps,
                 min_p_topk=min_p_topk,
+                min_k_topk=min_k_topk,
             )
             if free_max_rows > 0:
                 drop_flags = _droppable_flags_for_chunk(
@@ -823,6 +835,7 @@ def _route_vertical_lane_parallel(
     route_eps: float = 1e-15,
     route_scale: float = 1.0,
     min_p_topk: float = 0.0,
+    min_k_topk: int = 1,
     free_max_rows: int = 0,
     free_max_w: float = 0.06,
     free_min_slot: int = 5,
@@ -993,7 +1006,11 @@ def _route_vertical_lane_parallel(
         del st_lo, st_hi, s0, s1, s2, s3
 
         keep_flags = _filter_topk_keep_flags(
-            slot_ws, route_eps=route_eps, min_p_topk=eff_min_p, topk=topk
+            slot_ws,
+            route_eps=route_eps,
+            min_p_topk=eff_min_p,
+            topk=topk,
+            min_k_topk=min_k_topk,
         )
         if col_iota_128 is not None:
             valid_tok = col_iota_128 < (jnp.int32(valid_tokens) - jnp.int32(t0))
@@ -1358,6 +1375,7 @@ def route_topk_and_counts_in_kernel(
     route_scale: float = 1.0,
     route_chunk_rows: int = 32,
     min_p_topk: float = 0.0,
+    min_k_topk: int = 1,
     free_max_rows: int = 0,
     free_max_w: float = 0.06,
     free_min_slot: int = 5,
@@ -1416,6 +1434,7 @@ def route_topk_and_counts_in_kernel(
             route_eps=route_eps,
             route_scale=route_scale,
             min_p_topk=min_p_topk,
+            min_k_topk=min_k_topk,
             free_max_rows=free_max_rows,
             free_max_w=free_max_w,
             free_min_slot=free_min_slot,
@@ -1499,6 +1518,7 @@ def route_topk_and_counts_in_kernel(
                 topk=topk,
                 route_eps=route_eps,
                 min_p_topk=eff_min_p_fb,
+                min_k_topk=min_k_topk,
             )
             if row_iota_fb is not None:
                 v_row = row_iota_fb < (jnp.int32(valid_tokens) - jnp.int32(r0))
@@ -1671,6 +1691,7 @@ def route_topk_and_counts_in_kernel(
                     topk=topk,
                     route_eps=route_eps,
                     min_p_topk=eff_min_p_fb,
+                    min_k_topk=min_k_topk,
                 )
                 if row_iota_fb is not None:
                     v_row = row_iota_fb < (jnp.int32(valid_tokens) - jnp.int32(r0))
@@ -1740,6 +1761,7 @@ def route_topk_and_counts_in_kernel(
                 topk=topk,
                 route_eps=route_eps,
                 min_p_topk=eff_min_p_fb,
+                min_k_topk=min_k_topk,
             )
             if row_iota_fb is not None:
                 v_row = row_iota_fb < (jnp.int32(valid_tokens) - jnp.int32(r0))
