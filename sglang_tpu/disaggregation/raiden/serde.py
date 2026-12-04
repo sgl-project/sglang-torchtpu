@@ -54,6 +54,9 @@ class MessageTag(bytes, enum.Enum):
     # that served it (decode_dram_offload/prefill_dram_victim_pusher.py).
     VICTIM_PUSH = b"RAIDEN_VICTIM_PUSH"  # prefill -> decode: host pages offered
     VICTIM_ACK = b"RAIDEN_VICTIM_ACK"  # decode -> prefill: stored, or declined
+    # prefill -> decode: only the pages after a prefix the decode holds. A
+    # decode from before it drops the unknown tag; the push times out there.
+    VICTIM_TAIL_PUSH = b"RAIDEN_VICTIM_TAIL_PUSH"
 
     # CommonKVReceiver owns this backend-independent positional message.
     ABORT = b"ABORT"  # decode -> prefill: room, decode ip, decode port
@@ -131,6 +134,8 @@ class PrefixReady(WireMessage, omit_defaults=True):
     # full-only models and on a refusal.
     swa_uuid: int = 0
     swa_endpoint: str = ""
+    page_metadata: list[bytes] = msgspec.field(default_factory=list)
+    swa_page_metadata: list[bytes] = msgspec.field(default_factory=list)
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
@@ -143,9 +148,11 @@ class VictimPush(WireMessage, omit_defaults=True):
     the wire: a full-only model's push reads on a decode from before the
     window fields.
 
-    ``tokens`` are the session's first ``len(blocks) * page_size`` token ids
-    and ``blocks`` the host page ids holding their full KV on this rank;
-    ``prefill`` and ``seq`` are the same on every rank of the prefill engine.
+    ``tokens`` are the session's first ``(first_page + len(blocks)) *
+    page_size`` token ids and ``blocks`` the host page ids holding the full KV
+    of all but their first ``first_page`` pages on this rank; ``prefill`` and
+    ``seq`` are the same on every rank of the prefill engine. A push with
+    ``first_page`` is sent as a VictimTailPush only.
     """
 
     TAG: ClassVar[bytes] = MessageTag.VICTIM_PUSH
@@ -163,18 +170,41 @@ class VictimPush(WireMessage, omit_defaults=True):
     swa_address: str = ""
     extra_key: Optional[str] = None
     cache_salt: Optional[str] = None
+    page_metadata: list[bytes] = msgspec.field(default_factory=list)
+    swa_page_metadata: list[bytes] = msgspec.field(default_factory=list)
+    # Pages of ``tokens`` the decode already holds and ``blocks`` leave out.
+    first_page: int = 0
+
+    def __post_init__(self) -> None:
+        require_non_negative(self.first_page, "first_page")
 
 
-class VictimAck(WireMessage):
+class VictimTailPush(VictimPush, omit_defaults=True):
+    """A VictimPush that leaves out a prefix the decode is known to hold
+    (``first_page`` > 0); its own tag keeps it off decodes from before it."""
+
+    TAG: ClassVar[bytes] = MessageTag.VICTIM_TAIL_PUSH
+
+    def __post_init__(self) -> None:
+        if self.first_page < 1:
+            raise ValueError(
+                f"invalid first_page: expected >= 1, got {self.first_page}"
+            )
+
+
+class VictimAck(WireMessage, omit_defaults=True):
     """Whether every decode rank read the pushed pages and inserted the
-    session (``stored``), sent once the push is settled or declined."""
+    session (``stored``), sent once the push is settled or declined.
+    ``prefix_missing``: a tail push was declined because some decode rank no
+    longer holds the prefix it leaves out. Defaults stay off the wire."""
 
     TAG: ClassVar[bytes] = MessageTag.VICTIM_ACK
     seq: int
     stored: bool
+    prefix_missing: bool = False
 
 
-class Blocks(WireMessage):
+class Blocks(WireMessage, omit_defaults=True):
     """Return symmetric-TP KV block locations and auxiliary data."""
 
     TAG: ClassVar[bytes] = MessageTag.BLOCKS
@@ -193,9 +223,18 @@ class Blocks(WireMessage):
     # Optional unified-target speculative draft endpoint and compact SWA page ids.
     draft_endpoint: str = ""
     draft_swa_blocks: list[int] = msgspec.field(default_factory=list)
+    # Optional per-page tags from a registered page tag source (e.g. a KV checker):
+    # one fixed-size record per page of ``blocks``, then per page of
+    # ``swa_blocks``, which start at request page ``swa_page_tags_first``.
+    # omit_defaults leaves them off the wire when empty, so an older decode
+    # still reads a message without tags.
+    page_tags: bytes = b""
+    swa_page_tags: bytes = b""
+    swa_page_tags_first: int = 0
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
+        require_non_negative(self.swa_page_tags_first, "swa_page_tags_first")
 
 
 class Chunk(WireMessage):

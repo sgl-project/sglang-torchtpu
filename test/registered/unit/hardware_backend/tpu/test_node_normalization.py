@@ -44,6 +44,7 @@ class TestNodeNormalization(unittest.TestCase):
                 for original_index, physical_rank in enumerate(permutation):
                     env = ordered_config.environment(order.index(original_index))
                     self.assertEqual(env["NODE_RANK"], str(physical_rank))
+                    self.assertEqual(env["TPU_WORKER_ID"], str(physical_rank))
                     self.assertEqual(env["MASTER_ADDR"], "host-0")
                     self.assertEqual(
                         env["TPU_WORKER_HOSTNAMES"], "host-0,host-1,host-2,host-3"
@@ -270,6 +271,7 @@ class TestAutomaticTopologyLaunch(unittest.TestCase):
                 os.environ,
                 {
                     "TPU_WORKER_HOSTNAMES": "source,destination",
+                    "TPU_WORKER_ID": "0",
                     "TORCH_TPU_TOPOLOGY": "2,2,2,2",
                     "TORCH_TPU_DEVICES_PER_HOST": "8",
                     "TPU_CHIPS_PER_HOST_BOUNDS": "2,2,1",
@@ -289,7 +291,7 @@ class TestAutomaticTopologyLaunch(unittest.TestCase):
         )
 
     def test_automatic_launch_declares_ranks_once_and_dp_ports_follow(self):
-        from sglang.srt.arg_groups.overrides import resolving_view
+        from sglang.srt.arg_groups.model_override_base import resolving_view
         from sglang.srt.server_args import PortArgs
 
         # Attention DP is declared by width now; the deprecated flag alone
@@ -308,6 +310,7 @@ class TestAutomaticTopologyLaunch(unittest.TestCase):
         self.assertEqual(self.server_args.node_rank, 0)
         self.assertEqual(self.server_args.dist_init_addr, "source:29500")
         self.assertEqual(os.environ["NODE_RANK"], "1")
+        self.assertEqual(os.environ["TPU_WORKER_ID"], "1")
         self.assertEqual(os.environ["MASTER_ADDR"], "destination")
         self.assertEqual(self.resolve.call_args.args[0].bootstrap_port, 29501)
         self.resolve.assert_called_once()
@@ -323,7 +326,7 @@ class TestAutomaticTopologyLaunch(unittest.TestCase):
         declare.assert_not_called()
 
     def test_dp_replicas_get_the_hosts_of_their_box(self):
-        from sglang.srt.arg_groups.overrides import resolving_view
+        from sglang.srt.arg_groups.model_override_base import resolving_view
         from sglang.srt.server_args import ServerArgs
 
         server_args = ServerArgs(

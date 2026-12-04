@@ -152,15 +152,30 @@ def test_parent_preserves_ports_and_libtpu_args(monkeypatch, tp_size):
         }
     )
     monkeypatch.setattr(dp_replicas, "compute_single_host_tpu_env", slicebuilder)
-    pick = Mock(side_effect=[12348, 12349])
+    # Free ports can repeat a slicebuilder port (not bound yet) or each other.
+    pick = Mock(side_effect=[12343, 12348, 12340, 12348, 12349])
     monkeypatch.setattr(dp_replicas, "get_free_port", pick)
     dp_replicas.prepare_host_session(8 // tp_size, tp_size)
     dp_replicas.prepare_host_session(8 // tp_size, tp_size)
     slicebuilder.assert_called_once_with(8)
-    assert pick.call_count == 2
+    assert pick.call_count == 5
     assert len(os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"].split(",")) == 8
+    assert os.environ["TORCH_TPU_INTERNAL_HANDSHAKE_PORT"] == "12348"
     assert os.environ["SGLANG_TPU_DP_SESSION_PORT"] == "12349"
     assert os.environ["LIBTPU_INIT_ARGS"] == "--unrelated=false"
+
+
+def test_parent_picks_handshake_port_off_an_inherited_session_port(monkeypatch):
+    monkeypatch.setenv(
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+        ",".join(f"localhost:{port}" for port in range(12340, 12348)),
+    )
+    monkeypatch.delenv("TORCH_TPU_INTERNAL_HANDSHAKE_PORT", raising=False)
+    monkeypatch.setenv("SGLANG_TPU_DP_SESSION_PORT", "12348")
+    monkeypatch.setattr(dp_replicas, "get_free_port", Mock(side_effect=[12348, 12349]))
+    dp_replicas.prepare_host_session(2, 4)
+    assert os.environ["TORCH_TPU_INTERNAL_HANDSHAKE_PORT"] == "12349"
+    assert os.environ["SGLANG_TPU_DP_SESSION_PORT"] == "12348"
 
 
 def test_multi_host_parent_derives_session_port_and_disables_tier2_cache(monkeypatch):
@@ -251,7 +266,10 @@ def test_tp4_ep2_initialization_stays_inside_replica(monkeypatch, rank):
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_rank", lambda: rank)
     monkeypatch.setattr(dist, "get_world_size", lambda: 8)
-    create_group = Mock(side_effect=lambda *args, **kwargs: object())
+    # CPU groups: teardown releases symmetric workspaces by group name.
+    create_group = Mock(
+        side_effect=lambda ranks, **kwargs: SimpleNamespace(group_name=f"cpu{ranks}")
+    )
     destroy_group = Mock()
     monkeypatch.setattr(dist, "new_group", create_group)
     monkeypatch.setattr(dist, "destroy_process_group", destroy_group)

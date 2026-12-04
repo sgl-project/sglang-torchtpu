@@ -4,26 +4,30 @@ tpu-sync's KVCacheManager requires every storage it wraps to hold the same
 number of blocks, because they share one block-id space. A pool family whose
 block count differs from the full-attention pages' therefore fails at startup
 in one engine with them. As the non-pipeline Raiden path does, each worker
-wraps such a family in a second engine instead. The sliding window is the one
-family today: a hybrid pool's sliding-window layers hold far fewer pages than
-its full-attention layers.
+wraps such a family in a second engine instead. There are two families, and a
+worker carries one at most: the sliding window, a hybrid pool's sliding-window
+layers, which hold far fewer pages than its full-attention layers; and
+linear-attention (GDN/KDA) state, one row per request.
 
 Terms used here and at the call sites in pool_transfer.py:
 
-- family (Family; SwaFamily): what the second engine carries, and how its
-  blocks are sized, sliced into spans, placed on the destination and announced.
+- family (Family; SwaFamily, StateFamily): what the second engine carries, and
+  how its blocks are sized, sliced into spans, placed on the destination and
+  announced.
 - link (SideLink): one worker's second engine, with its controller, its work
   unit and the state of its twins.
-- twin: the native transfer ``swa:<req_id>`` that moves the family's blocks
-  (the window pages) of a closing transfer or a stage group between the second
-  engines; early parts carry none and have no twin. A stage registers the twin
+- twin: the native transfer ``swa:<req_id>`` or ``state:<req_id>`` that moves
+  the family's blocks (the window pages, the state row) of a closing transfer
+  or a stage group between the second engines; early parts carry none and have
+  no twin. A stage registers the twin
   together with the transfer's full-attention pages and announces both in one
   READY; decode rank 0 coordinates the twin on threads of its own,
   concurrently with the full-attention transfer.
 - half: either transfer of such a pair, the full-attention one or its twin.
 - book (TwinBook): reports a transfer settled only once both of its halves
   settled natively, and as failed if either failed, so neither side releases
-  pages the other half may still move.
+  pages the other half may still move. A transfer into a decode with a raw
+  ring has a third half, its ring half (pool_ring_engine), paired the same way.
 - declare: a decode rank telling the book whether a transfer it accepted has
   a twin. Rank 0 coordinates for every attention-TP rank, so a half can land
   on another rank before that rank has read the READYs that say whether a
@@ -51,13 +55,19 @@ from typing import Any, Optional
 
 from sglang_tpu.disaggregation.raiden.host_pool import slot_host_bytes
 from sglang_tpu.disaggregation.raiden.pool_spans import (
+    RING_HALF,
     _derived_uuid,
     _new_transfer_state,
+    is_state_pool,
     is_swa_pool,
     parse_req_id,
     part_destination_blocks,
     part_spans,
+    ring_req_id,
+    ring_uuid,
     stage_req_id,
+    state_destination,
+    state_shard_spans,
 )
 
 logger = logging.getLogger(__name__)
@@ -175,9 +185,76 @@ class SwaFamily(Family):
         )
 
 
+class StateFamily(Family):
+    """Linear-attention (GDN/KDA) state: one row per request in every state
+    tensor. An attention-TP rank holds its heads' share of the row, so the
+    twin gathers the producer ranks' shares into the decode's full-width row."""
+
+    name = "state"
+    label = "linear-attention state"
+    cargo = "linear-attention state"
+    twin_prefix = "state:"
+    store_name = "pipeline-state"
+    port_offset = 4
+    count_key = "state"
+    controller_key = "state_controller"
+    unit_key = "state_unit"
+    remedy = "serve the model with the prefill's attention TP on the decode"
+    agreement = "serve the same model on both"
+    no_side_block = "the decode holds no row for the producer's linear-attention state"
+    no_full_page = (
+        "the decode already holds every KV page of the request, and its "
+        "linear-attention state does not move without them; run the decode "
+        "without a prefix cache"
+    )
+
+    @staticmethod
+    def owns(tag: str) -> bool:
+        return is_state_pool(tag)
+
+    @staticmethod
+    def tensors(groups) -> list[Any]:
+        return list(groups.state)
+
+    @staticmethod
+    def max_blocks(manager) -> int:
+        return manager._state_max_blocks
+
+    @staticmethod
+    def sent_blocks(manager, room: int) -> list[int]:
+        return list(manager._prefill.send_state_rows.get(room, []))
+
+    @staticmethod
+    def spans(transfer, link, blocks: list[int], dst_attn_tp: int) -> list[Any]:
+        """Spans of ``blocks``, the request's state row on the producer: this
+        rank's head shard of the full-width row, or a pipeline stage's whole
+        row cut into the consumer's shards, or this rank's head shard of a
+        stage's row cut into the shards of the consumer ranks it covers."""
+        manager = transfer.manager
+        return state_shard_spans(
+            link.pools,
+            blocks,
+            rank=manager.attn_tp_rank,
+            workers=manager.attn_tp_size,
+            dst_attn_tp=dst_attn_tp,
+        )
+
+    @staticmethod
+    def destination(link, blocks: list[int], count: int, only_tags=None) -> dict:
+        """Destination rows of a twin of ``count`` source rows among the
+        decode's state rows ``blocks``."""
+        pools = (
+            [pool for pool in link.pools if pool["tag"] in only_tags]
+            if only_tags is not None
+            else link.pools
+        )
+        return state_destination(pools, blocks[:count])
+
+
 SWA = SwaFamily()
+STATE = StateFamily()
 # Every family a second engine can carry; a worker's pools belong to one at most.
-FAMILIES = (SWA,)
+FAMILIES = (SWA, STATE)
 
 
 def family_of(pools: list[dict]):
@@ -241,23 +318,30 @@ def _may_have_twin(req_id: str) -> bool:
 
 
 class TwinBook:
-    """Pairs each transfer with its twin before either is reported.
+    """Pairs each transfer with its twin, and with its ring half if it has
+    one, before any of them is reported.
 
-    ``half`` is "fa" or the family's name, and ``kind`` the native list the
-    half settled in: "sent", "received" or "failed". A transfer without a twin
-    passes straight through, except that a decode (``hold_undeclared``) holds
-    a closing or stage-group half until expect() says whether a twin follows.
+    ``half`` is "fa", the family's name or "ring" (pool_spans.RING_HALF), and
+    ``kind`` the native list the half settled in: "sent", "received" or
+    "failed". A transfer without a twin or a ring half passes straight
+    through, except that a decode (``hold_undeclared``) holds a closing or
+    stage-group half until expect() says which halves follow.
     """
 
     def __init__(self, *, hold_undeclared: bool):
         self._hold_undeclared = hold_undeclared
-        # req_id -> dict(twin=bool | None, fa=kind | None, side=kind | None)
+        # req_id -> dict(twin=bool | None, ring=bool, fa=kind | None,
+        # side=kind | None, ring_kind=kind | None)
         self._halves: dict[str, dict] = {}
         self._ready: list[tuple[str, str]] = []
 
-    def expect(self, req_id: str, twin: bool) -> None:
+    def expect(self, req_id: str, twin: bool, ring: bool | None = None) -> None:
+        """Whether ``req_id`` has a twin and, unless ``ring`` is None, which
+        leaves that as it is (no ring half), whether it has a ring half."""
         entry = self._entry(req_id)
         entry["twin"] = twin
+        if ring is not None:
+            entry["ring"] = ring
         self._settle(req_id, entry)
 
     def feed(self, req_id: str, half: str, kind: str) -> None:
@@ -266,7 +350,7 @@ class TwinBook:
                 self._ready.append((req_id, kind))
                 return
         entry = self._entry(req_id)
-        half = "fa" if half == "fa" else "side"
+        half = {"fa": "fa", RING_HALF: "ring_kind"}.get(half, "side")
         if entry[half] is None:
             entry[half] = kind
         self._settle(req_id, entry)
@@ -284,15 +368,19 @@ class TwinBook:
             del self._halves[req_id]
 
     def _entry(self, req_id: str) -> dict:
-        return self._halves.setdefault(req_id, dict(twin=None, fa=None, side=None))
+        return self._halves.setdefault(
+            req_id, dict(twin=None, ring=False, fa=None, side=None, ring_kind=None)
+        )
 
     def _settle(self, req_id: str, entry: dict) -> None:
         if entry["twin"] is None or entry["fa"] is None:
             return
         if entry["twin"] and entry["side"] is None:
             return
+        if entry["ring"] and entry["ring_kind"] is None:
+            return
         del self._halves[req_id]
-        failed = entry["fa"] == "failed" or entry["side"] == "failed"
+        failed = "failed" in (entry["fa"], entry["side"], entry["ring_kind"])
         self._ready.append((req_id, "failed" if failed else entry["fa"]))
 
 
@@ -325,6 +413,13 @@ class SideLink:
         # Producer: req ids whose twin is registered and neither completed nor
         # cancelled yet.
         self.registered: set[str] = set()
+        # Producer: req ids whose ring half (pool_ring_engine) is registered,
+        # with the worker's full-attention engine, and neither completed nor
+        # cancelled yet.
+        self.ring_registered: set[str] = set()
+        # Producer: those of them registered with no block
+        # (pool_ring_engine.register), which are not completed.
+        self.ring_empty: set[str] = set()
         # Decode: req ids whose twin settled natively on this rank, landed or
         # failed, until the room is forgotten; a twin can settle here before
         # this rank registers the room or reaches the transfer.
@@ -520,6 +615,17 @@ def register_twin(
     link.book.expect(req_id, True)
 
 
+def settle_half(transfer, req_id: str) -> bool:
+    """Report the full-attention half of ``req_id`` as sent, for a producer
+    with no page in it: its engine reports none. False when the transfer has
+    no twin registered, so nothing is left to settle."""
+    link = transfer.side
+    if link is None or req_id not in link.registered:
+        return False
+    link.book.feed(req_id, "fa", "sent")
+    return True
+
+
 def complete_twin(transfer, req_id: str) -> None:
     """complete_request_blocks for the twin of ``req_id``, if it has one
     registered; the twin counts as registered until the call succeeds."""
@@ -533,12 +639,12 @@ def complete_twin(transfer, req_id: str) -> None:
 
 
 def cancel_unclaimed(transfer, req_id: str, uuid: int, *, registered: bool) -> bool:
-    """cancel_request_blocks_if_unclaimed over a transfer and its twin: True
-    once neither can be claimed any more. Each unclaimed half is cancelled
-    even when the other is claimed; a claimed half settles natively, and the
-    pair then settles as failed."""
+    """cancel_request_blocks_if_unclaimed over a transfer, its twin and its
+    ring half: True once none can be claimed any more. Each unclaimed half is
+    cancelled even when another is claimed; a claimed half settles natively,
+    and the transfer then settles as failed."""
     link = transfer.side
-    twin_claimed = False
+    claimed = False
     if link is not None and req_id in link.registered:
         family = link.family
         if link.client.cancel_request_blocks_if_unclaimed(
@@ -547,13 +653,23 @@ def cancel_unclaimed(transfer, req_id: str, uuid: int, *, registered: bool) -> b
             link.registered.discard(req_id)
             link.book.feed(req_id, family.name, "failed")
         else:
-            twin_claimed = True
+            claimed = True
+    if link is not None and req_id in link.ring_registered:
+        if transfer.client.cancel_request_blocks_if_unclaimed(
+            ring_req_id(req_id), ring_uuid(req_id)
+        ):
+            link.ring_registered.discard(req_id)
+            link.ring_empty.discard(req_id)
+            link.book.feed(req_id, RING_HALF, "failed")
+        elif req_id not in link.ring_empty:
+            # A claimed half settles natively; an empty one has settled.
+            claimed = True
     cancelled = not registered or transfer.client.cancel_request_blocks_if_unclaimed(
         req_id, uuid
     )
-    if cancelled and twin_claimed:
+    if cancelled and claimed:
         link.book.feed(req_id, "fa", "failed")
-    return cancelled and not twin_claimed
+    return cancelled and not claimed
 
 
 # ----- native completion -------------------------------------------------
@@ -644,9 +760,11 @@ def start_twin(
     twin: dict | None,
     metas: list[dict],
     ranks: list[int],
+    ring: bool = False,
 ) -> None:
-    """Declare whether the transfer ``key`` of the room has a twin and start
-    it: rank 0 coordinates it on the link's threads; another attention-TP
+    """Declare whether the transfer ``key`` of the room has a twin, and with
+    ``ring`` a ring half (pool_ring_engine starts that one), and start the
+    twin: rank 0 coordinates it on the link's threads; another attention-TP
     rank waits for its engine to report the landing. ``metas`` are the READY
     metadata of the transfer's stages by rank, ``ranks`` the source transfer
     ranks it names, as for its full-attention transfer."""
@@ -654,7 +772,7 @@ def start_twin(
     if link is None:
         return
     family = link.family
-    link.book.expect(_key_req_id(room, key), twin is not None)
+    link.book.expect(_key_req_id(room, key), twin is not None, ring)
     if twin is None:
         return
     state = request.twins.get(key)
@@ -723,4 +841,7 @@ def forget(transfer, room: int) -> None:
         return
     link.book.forget(room)
     link.registered = {r for r in link.registered if parse_req_id(r)[0] != room}
+    link.ring_registered = {
+        r for r in link.ring_registered if parse_req_id(r)[0] != room
+    }
     link.settled = {r for r in link.settled if parse_req_id(r)[0] != room}

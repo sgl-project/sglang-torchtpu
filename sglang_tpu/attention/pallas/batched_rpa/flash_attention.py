@@ -52,7 +52,8 @@ def flash_attention_qk_softmax(
     # With exp2 the scores carry log2e, so exp2(x) == exp(x / log2e).
     score_scale = cfgs.model.sm_scale * (LOG2E if cfgs.serve.exp2_softmax else 1.0)
     if fold_sm_scale:
-        q = q * jnp.asarray(score_scale, q.dtype)
+        # In f32: with log2e the scale is not representable in q's dtype.
+        q = (q.astype(jnp.float32) * score_scale).astype(q.dtype)
 
     if cfgs.serve.scale_q is not None:
         q = q / cfgs.serve.scale_q
@@ -211,7 +212,12 @@ def _softmax_stats(
     with no key in range then keeps l == 0 instead of weighting masked keys by
     exp(mask_value - mask_value)); the scopes whose rows can be empty set it."""
     exp_fn = jnp.exp2 if cfgs.serve.exp2_softmax else jnp.exp
-    m_curr = jnp.max(qk, axis=-1, keepdims=True)
+    if cfgs.serve.no_max:
+        # A zero max: m is -inf at a q block's first k block (alpha clears l and acc)
+        # and 0 after, so p is exp(s) and no row-max barrier sits between QK and exp.
+        m_curr = jnp.zeros(qk.shape[:-1] + (1,), qk.dtype)
+    else:
+        m_curr = jnp.max(qk, axis=-1, keepdims=True)
 
     alpha_list = []
     m_next_list = []
@@ -225,11 +231,14 @@ def _softmax_stats(
         m_prev = jnp.where(is_last_k[step, b_idx], -jnp.inf, m_next_b)
 
     m_next = jnp.stack(m_next_list, axis=0)
-    m_b = utils.broadcast_minor(m_next, qk.shape)
-    if m_b.dtype != qk.dtype:
-        # f32 carries (ones_v): the scores and p stay in the output dtype.
-        m_b = m_b.astype(qk.dtype)
-    p = exp_fn(qk - m_b)
+    if cfgs.serve.no_max:
+        p = exp_fn(qk)
+    else:
+        m_b = utils.broadcast_minor(m_next, qk.shape)
+        if m_b.dtype != qk.dtype:
+            # f32 carries (ones_v): the scores and p stay in the output dtype.
+            m_b = m_b.astype(qk.dtype)
+        p = exp_fn(qk - m_b)
     if zero_masked:
         p = jnp.where(jnp.stack(masks, axis=0), p, 0)
     if cfgs.serve.ones_v:
@@ -280,7 +289,13 @@ def flash_attention_pv(
     pv = pv.astype(cfgs.serve.dtype_out).reshape(b, k_heads, tq, h_size)
 
     if cfgs.serve.scale_v is not None:
-        pv *= cfgs.serve.scale_v
+        if cfgs.serve.ones_v:
+            # The lanes above the head hold the row sums, which stay unscaled.
+            lane = lax.broadcasted_iota(jnp.int32, pv.shape, pv.ndim - 1)
+            head = lane < cfgs.aligned_kv_head_dim
+            pv = jnp.where(head, pv * cfgs.serve.scale_v, pv)
+        else:
+            pv *= cfgs.serve.scale_v
 
     o_next_list = []
     for b_idx in range(cfgs.block.batch_size):

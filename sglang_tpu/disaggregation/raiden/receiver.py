@@ -150,6 +150,12 @@ class RaidenReceiverMixin:
             self._decode.remote_draft_swa_blocks[room] = list(req.draft_swa_blocks)
             self._decode.remote_state_rows[room] = list(req.state_blocks)
             self._decode.remote_state_endpoint[room] = req.state_endpoint
+            if req.page_tags or req.swa_page_tags:
+                self._decode.page_tags[room] = (
+                    req.page_tags,
+                    req.swa_page_tags,
+                    req.swa_page_tags_first,
+                )
             self._record_announcement_locked(room, str(room))
             aux_index = self._decode.decode_aux_index.get(room)
             # Written under the lock: a room failing concurrently frees its
@@ -251,10 +257,18 @@ class RaidenReceiverMixin:
         *,
         local_state_rows: Sequence[int] = (),
         local_draft_swa_blocks: Sequence[int] = (),
+        raw_ring_page: Optional[int] = None,
+        decode_prefix_len: int = 0,
     ) -> None:
         if self._pipeline is not None:
             self._pipeline.register_decode(
-                room, local_blocks, local_swa_blocks, aux_index, bootstrap_infos
+                room,
+                local_blocks,
+                local_state_rows if self._pipeline.moves_state else local_swa_blocks,
+                aux_index,
+                bootstrap_infos,
+                ring_page=raw_ring_page,
+                prefix_len=decode_prefix_len,
             )
             return
         if len(bootstrap_infos) != 1:
@@ -1615,6 +1629,9 @@ class RaidenReceiverMixin:
 class RaidenKVReceiver(CommonKVReceiver):
     # See RaidenKVSender: a group Failed waits for every rank's transfers.
     group_failure_requires_drain = True
+    # The raw ring page the request's last page lands in, for a decode with a
+    # raw ring (set by raw_ring_hooks._send_kv_metadata).
+    raw_ring_page: Optional[int] = None
 
     def __init__(
         self,
@@ -1627,6 +1644,25 @@ class RaidenKVReceiver(CommonKVReceiver):
         # Bounds the wait before send_metadata, see _check_handshake_timeout.
         self._handshake_start = time.time()
         self._handshake_timeout = envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
+
+    def _register_kv_args(self) -> bool:
+        # Raiden peers exchange KV layouts through their raiden handshake, not
+        # through a per-receiver registration message on the bootstrap socket.
+        return True
+
+    def carries_page_tags(self) -> bool:
+        """Whether this room's prefill answers with BLOCKS, the message that
+        carries page tags: the resharding push (several prefill sources, a
+        decode attention TP smaller than the prefill's) and the pipeline path
+        send none."""
+        return self.kv_mgr._pipeline is None and len(self.bootstrap_infos or ()) == 1
+
+    def page_tags(self) -> tuple[bytes, bytes, int]:
+        """The per-page tags the prefill's BLOCKS carried (full pages', SWA
+        window pages', the window's first page index); empty without a page tag
+        source on the prefill."""
+        with self.kv_mgr._state_lock:
+            return self.kv_mgr._decode.page_tags.get(self.bootstrap_room, (b"", b"", 0))
 
     def send_metadata(
         self,
@@ -1647,6 +1683,8 @@ class RaidenKVReceiver(CommonKVReceiver):
             local_draft_swa_blocks=self.kv_mgr._draft_swa_blocks_from_state_indices(
                 state_indices
             ),
+            raw_ring_page=self.raw_ring_page,
+            decode_prefix_len=decode_prefix_len or 0,
         )
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
         # The waiting timeout counts from here: the request is now known to

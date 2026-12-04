@@ -21,7 +21,7 @@ from datetime import timedelta
 import torch
 import torch.distributed as dist
 
-from sglang.utils import LazyImport
+from sglang._lazy_import import LazyImport
 
 logger = logging.getLogger(__name__)
 _active_session: ReplicaSession | None = None
@@ -82,9 +82,21 @@ def prepare_host_session(
     # --xla_jf_emit_global_barrier_at_start=false, a replica's collective that overlaps
     # another group's collective can halt the SparseCore or return wrong values.
     # Pick these once in the parent; all spawned workers inherit the same ports.
-    for name in ("TORCH_TPU_INTERNAL_HANDSHAKE_PORT", "SGLANG_TPU_DP_SESSION_PORT"):
+    names = ("TORCH_TPU_INTERNAL_HANDSHAKE_PORT", "SGLANG_TPU_DP_SESSION_PORT")
+
+    # Nothing binds the slicebuilder ports yet, so a free port can be one of them.
+    taken = {
+        int(address.rpartition(":")[2])
+        for address in os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"].split(",")
+    }
+    taken |= {int(os.environ[name]) for name in names if name in os.environ}
+    for name in names:
         if name not in os.environ:
-            os.environ[name] = str(get_free_port())
+            port = get_free_port()
+            while port in taken:
+                port = get_free_port()
+            os.environ[name] = str(port)
+            taken.add(port)
 
 
 def validate_dp_replicas(cfg) -> None:

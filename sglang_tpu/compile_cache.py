@@ -38,8 +38,16 @@ logger = logging.getLogger(__name__)
 TPU_KERNEL_CORE_FILES = ("layers/moe/tpu_moe_utils.py",)
 
 # Packages that trace, lower or compile the kernels. torch's own build is
-# already part of the AOTAutograd key.
-_TPU_STACK_DISTRIBUTIONS = ("jax", "jaxlib", "libtpu", "libtpu-nightly", "torch_tpu")
+# already part of the AOTAutograd key. flywheel-tpu holds the kernels of
+# --attention-backend flywheel, outside the hashed sources.
+_TPU_STACK_DISTRIBUTIONS = (
+    "jax",
+    "jaxlib",
+    "libtpu",
+    "libtpu-nightly",
+    "torch_tpu",
+    "flywheel-tpu",
+)
 
 # Flags torch_tpu, libtpu and XLA read when building executables: the set
 # vllm-torchtpu hashes, plus the torch_tpu lowering switches in
@@ -81,6 +89,7 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_KV_CHANNELS",
         # PP chunk scheduling; the token buckets it picks are graph shapes.
         "SGLANG_TPU_PP_CHUNK_SLACK",
+        "SGLANG_TPU_PP_CHUNK_TARGET_MS",
         "SGLANG_TPU_PP_DYNAMIC_CHUNKS",
         # PP buffered hand-off: how many sends a stage queues, on the host.
         "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH",
@@ -98,6 +107,18 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_VIT_PRECOMPILE_SIZES",
         # Host-side radix tree implementation.
         "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND",
+        # The MiniMax-H3 DiT megakernel (multimodal_gen/minimax_h3/megakernel/hook.py):
+        # its op runs eagerly (torch.compile is refused with it), and torch_tpu
+        # keys the op's executable by its program, not by these flags.
+        "SGLANG_TPU_ENABLE_H3_MEGAKERNEL",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE",
     }
 )
 
@@ -216,9 +237,10 @@ def kernel_source_roots(
     if package_root is None:
         package_root = Path(__file__).resolve().parent
     if srt_root is None:
-        import sglang
+        from sglang.srt import environ
 
-        srt_root = Path(sglang.__file__).resolve().parent / "srt"
+        # `sglang` can resolve as a namespace package, which has no __file__.
+        srt_root = Path(environ.__file__).resolve().parent
     return (
         ("sglang_tpu", package_root, (".",)),
         ("sglang/srt", srt_root, TPU_KERNEL_CORE_FILES),

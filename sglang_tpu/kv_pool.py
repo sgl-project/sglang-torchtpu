@@ -29,6 +29,7 @@ import numpy as np
 import torch
 
 from sglang.srt.mem_cache.memory_pool import (
+    BLOCK_MAJOR,
     MHATokenToKVPool,
     MLATokenToKVPool,
     get_tensor_size_bytes,
@@ -319,6 +320,29 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
         # single contiguous row per slot of width ``num_kv_heads_x2 * head_dim``.
         self.row_dim = self.head_num * self.head_dim
         self.same_kv_dim = True
+        self.model_layer_ids = tuple(
+            range(self.start_layer, self.start_layer + self.layer_num)
+        )
+
+    def get_device_pool_infos(self):
+        """Name this pool's KV layers for HiCache host assembly.
+
+        No upstream buffer info describes the fused pages, and the TPU host
+        pool is built from this pool itself (``get_device_pool_kv_host_cls``),
+        so ``buffer_info`` is None rather than the K/V-buffer description
+        ``MHATokenToKVPool`` builds from buffers this pool does not have.
+        """
+        from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+
+        return (
+            DevicePoolInfo(
+                pool_name=PoolName.KV,
+                indices_from_pool=PoolName.KV,
+                layer_ids=self.model_layer_ids,
+                buffer_info=None,
+            ),
+        )
 
     def _synchronize_device(self) -> None:
         device = getattr(self, "device", None)
@@ -345,15 +369,17 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
     # Buffer creation / accessors
     # ------------------------------------------------------------------ #
 
-    def _create_buffers(self):
-        kv_heads_packed = self.num_kv_heads_x2 // self.kv_packing
-        shape = (
+    def _buffer_shape(self) -> tuple[int, ...]:
+        return (
             self.num_blocks,
             self.page_size,
-            kv_heads_packed,
+            self.num_kv_heads_x2 // self.kv_packing,
             self.kv_packing,
             self.padded_head_dim,
         )
+
+    def _create_buffers(self):
+        shape = self._buffer_shape()
         logger.info(
             "Allocating fused TPU KV buffers: layers=%d, shape per layer=%s, dtype=%s",
             self.layer_num,
@@ -631,6 +657,31 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
         return kv_data_ptrs, kv_data_lens, kv_item_lens
 
 
+class TpuFlywheelKVPool(TpuFusedMHATokenToKVPool):
+    """The fused pool with its packing axis merged, for --attention-backend flywheel:
+    [num_blocks, page_size, num_kv_heads_x2, head_dim], flywheel's cache layout.
+
+    Same bytes and K/V interleave as the 5D buffer. At head_dim 256 the 5D
+    buffer's TPU tiling differs from the 4D view the kernels take, so every call
+    would relayout the whole layer buffer; this shape needs none.
+    """
+
+    KV_LAYOUT_NAME = "token-major-flywheel"
+
+    def _buffer_shape(self) -> tuple[int, ...]:
+        return (
+            self.num_blocks,
+            self.page_size,
+            self.num_kv_heads_x2,
+            self.padded_head_dim,
+        )
+
+    def _logical_kv_view(self, layer_id: int) -> torch.Tensor:
+        buf = self.kv_buffer[layer_id - self.start_layer]
+        n_blocks, page_size, kv_heads_x2, hd = buf.shape
+        return buf.view(n_blocks * page_size, kv_heads_x2, hd)
+
+
 class TpuSeqAlongLaneKVPool(TpuFusedMHATokenToKVPool):
     """MHA KV pool in the SEQ_ALONG_LANE layout the batched-RPA kernel reads.
 
@@ -848,6 +899,9 @@ class TpuBlockMajorMHATokenToKVPool(TpuFusedMHATokenToKVPool):
     # raiden moves a bundle row by its dim-0 block id; torch_tpu's host pool
     # reads the pool layer by layer, which the bundle does not offer.
     kv_offload_io_backends: frozenset[str] = frozenset({"raiden"})
+
+    def kv_pool_layout(self) -> str:
+        return BLOCK_MAJOR
 
     def _create_buffers(self):
         kv_heads_packed = self.num_kv_heads_x2 // self.kv_packing
@@ -1117,6 +1171,9 @@ class TpuFusedMLATokenToKVPool(MLATokenToKVPool):
             dtype=torch.uint64,
             device=self.device,
         )
+        self.model_layer_ids = tuple(
+            range(self.start_layer, self.start_layer + self.layer_num)
+        )
         self._finalize_allocation_log(size)
 
     # ------------------------------------------------------------------ #
@@ -1369,6 +1426,16 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         # tokens, and the TPU allocator hands out page IDs starting at 1, so
         # page 0 is never a real page.
         self.num_pages = self.size // self.page_size + 1
+        self.model_layer_ids = tuple(
+            range(self.start_layer, self.start_layer + self.layer_num)
+        )
+        self.index_dcp = self.index_dcp_size()
+        if self.index_dcp > 1 and index_kpool > 1 and not self.raw_ring_pages_cnt:
+            raise ValueError(
+                "Decode context parallelism already replicates indexer, so use "
+                "SGLANG_TPU_DSA_KPOOL_RAW_RING=1"
+            )
+        self.index_num_pages = self.num_pages * self.index_dcp
 
         self._create_buffers()
         self._finalize_allocation_log(size)
@@ -1382,14 +1449,20 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         index_kpool: int,
         raw_ring: bool = False,
         qk_rope_head_dim: int = 64,
+        index_dcp: int = 1,
     ) -> int:
         """Bytes one token takes across all layers' buffers, as allocated.
         A raw ring is sized by request slots, not tokens, so it is not counted."""
         index_bytes = cls.index_key_record_bytes(index_head_dim) // index_kpool
         if index_kpool > 1 and not raw_ring:
             index_bytes += 2 * index_head_dim * torch.bfloat16.itemsize
+        index_bytes *= index_dcp
         layer_bytes = cls.NOPE_BYTES + cls.rope_bytes_per_token(qk_rope_head_dim)
         return len(index_key_layers) * layer_bytes + sum(index_key_layers) * index_bytes
+
+    @classmethod
+    def index_dcp_size(cls) -> int:
+        return 1
 
     @classmethod
     def rope_bytes_per_token(cls, qk_rope_head_dim: int) -> int:
@@ -1430,7 +1503,7 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
             # buffer: P/D transfer and HiCache leave it out.
             rope_shape = (1, 1, self.TOKENS_PER_ROW, self.LANE_BYTES)
         index_key_shape = (
-            self.num_pages,
+            self.index_num_pages,
             rows_per_page // self._index_kpool,
             self.TOKENS_PER_ROW,
             self.index_key_record_bytes(self._index_head_dim),
@@ -1548,13 +1621,20 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         self.index_key_buffer = take(self.index_key_buffer)
         self.kpool_raw_buffer = take(self.kpool_raw_buffer)
 
-    def get_page_buffers(self, layer_id: int) -> list[torch.Tensor]:
+    def get_page_buffers(
+        self, layer_id: int, *, include_raw: bool = True
+    ) -> list[torch.Tensor]:
         """Layer ``layer_id``'s buffers in a fixed order: NoPE, RoPE, then the
         index keys and raw key|gate when it has them. Each leads with
-        ``num_pages``, so a request's page ids address it in all of them."""
+        ``num_pages``, so a request's page ids address it in all of them.
+
+        ``include_raw=False`` leaves the raw key|gate rows out: only the open
+        pool (fewer than ``kpool`` tokens, never past a page) reads them, so a
+        copy of whole cached pages (the host tier) does not need them."""
         i = layer_id - self.start_layer
         rope = (self.rope_buffer[i],) if self.qk_rope_head_dim > 0 else ()
-        optional = (self.index_key_buffer[i], self._paged_raw_buffers()[i])
+        raw = self._paged_raw_buffers()[i] if include_raw else None
+        optional = (self.index_key_buffer[i], raw)
         return [self.nope_buffer[i], *rope] + [
             buf for buf in optional if buf is not None
         ]
@@ -1566,23 +1646,63 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
             return [None] * len(self.kpool_raw_buffer)
         return self.kpool_raw_buffer
 
-    def transfer_page_buffers(self) -> list[tuple[int, torch.Tensor]]:
-        """``(layer_id, buffer)`` for every buffer a P/D transfer moves.
+    def transfer_page_entries(self) -> list[tuple[str, int, torch.Tensor]]:
+        """``(kind, layer_id, buffer)`` for every buffer a P/D transfer moves.
 
-        Grouped by kind: every layer's NoPE, then RoPE, index keys and raw
-        key|gate. A model without RoPE dims (``qk_rope_head_dim == 0``) has only
-        a placeholder RoPE buffer that no op reads, so it stays behind.
+        Grouped by kind: every layer's NoPE (``mla.nope``), then RoPE
+        (``mla.rope``), index keys (``dsa.idx``) and raw key|gate
+        (``dsa.raw``). A model without RoPE dims (``qk_rope_head_dim == 0``) has
+        only a placeholder RoPE buffer that no op reads, so it stays behind.
         """
-        kinds = [self.nope_buffer]
+        kinds = [("mla.nope", self.nope_buffer)]
         if self.qk_rope_head_dim > 0:
-            kinds.append(self.rope_buffer)
-        kinds += [self.index_key_buffer, self._paged_raw_buffers()]
+            kinds.append(("mla.rope", self.rope_buffer))
+        kinds += [
+            ("dsa.idx", self.index_key_buffer),
+            ("dsa.raw", self._paged_raw_buffers()),
+        ]
         return [
-            (self.start_layer + i, buf)
-            for kind in kinds
-            for i, buf in enumerate(kind)
+            (kind, self.start_layer + i, buf)
+            for kind, buffers in kinds
+            for i, buf in enumerate(buffers)
             if buf is not None
         ]
+
+    def transfer_ring_entries(self) -> list[tuple[str, int, torch.Tensor]]:
+        """``(kind, layer_id, ring)`` for each indexer layer's raw ring, which
+        transfer_page_entries leaves out: a P/D pool transfer lands a request's
+        last page of raw rows at its raw_ring_page."""
+        if not self.raw_ring_pages_cnt:
+            return []
+        if not self._raw_ring_slots:
+            raise RuntimeError("the raw ring is moved before attach_raw_ring sized it")
+        return [
+            ("dsa.raw", self.start_layer + i, buf)
+            for i, buf in enumerate(self.kpool_raw_buffer)
+            if buf is not None
+        ]
+
+    def raw_ring_page(self, req_slot: int, token: int) -> int:
+        """The ring page that holds ``token``'s raw row for request slot
+        ``req_slot`` (dsa_kpool_topk._raw_page_slot)."""
+        return (
+            req_slot * self.raw_ring_pages_cnt
+            + token // self.page_size % self.raw_ring_pages_cnt
+        )
+
+    def transfer_page_shards(self, kind: str) -> int:
+        """Ranks that split each page of a transfer_page_entries kind: this
+        rank's buffer holds its 1/shards of every page. Every rank holds whole
+        pages today."""
+        # TODO(#2441): return the decode context parallel (DCP) size for the
+        # kinds a DCP decode splits across its ranks (the latent cache, and the
+        # index keys when the indexer is not replicated). The pool transfer
+        # already fans a page out to the ranks' shares (pool_spans.fanout_spans).
+        return 1
+
+    def transfer_page_buffers(self) -> list[tuple[int, torch.Tensor]]:
+        """``(layer_id, buffer)`` of transfer_page_entries, in its order."""
+        return [(layer, buf) for _, layer, buf in self.transfer_page_entries()]
 
     def get_nope_cache(self, layer_id: int) -> torch.Tensor:
         return self.nope_buffer[layer_id - self.start_layer]
@@ -1655,6 +1775,23 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
 
     def set_mla_kv_buffer(self, *args, **kwargs):
         self._unsupported("set_mla_kv_buffer")
+
+
+class TpuDcpSplitMLATokenToKVPool(TpuSplitMLATokenToKVPool):
+    """TpuSplitMLATokenToKVPool under decode context parallelism.
+
+    The latent buffers hold this rank's page stripe; the index-key buffers are
+    replicated over the DCP group and span the allocator's whole slot space,
+    ``attn_dcp_size`` pages per latent page (attention_pallas_mla_sparse_dcp).
+    Page copies (P/D, host tier) address every buffer by one page id, so they
+    are refused under DCP (tpu_platform._validate_decode_context_parallel).
+    """
+
+    @classmethod
+    def index_dcp_size(cls) -> int:
+        from sglang.srt.runtime_context import get_parallel
+
+        return get_parallel().attn_dcp_size
 
 
 # raiden copies whole pages by their dim-0 block id, so it serves any

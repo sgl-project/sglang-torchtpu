@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import copy
+import dataclasses
+import math
 from abc import abstractmethod
 from collections.abc import Callable
 from typing import NamedTuple
@@ -12,13 +15,23 @@ from torch import nn
 
 from sglang.srt.layers.utils.common import PPMissingLayer
 from sglang.srt.lora.layers import unwrap_lora_layer
+from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.kv_cache_configurator import draft_loc_space_scale
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.models.dflash import DFlashDraftModel
-from sglang.srt.runtime_context import get_disagg
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule, get_spec
 from sglang_tpu.dflash_draft_kv_write import dflash_write_draft_kv
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.compilation.block_compile_policy import (
     TpuBlockSpecDecodeCompilePolicyMixin,
+)
+from sglang_tpu.experimental.speculative.dflash.draft_kv_ring import (
+    DraftKvRing,
+    DraftKvRingFloors,
 )
 from sglang_tpu.experimental.speculative.draft_worker import TpuDraftWorker
 from sglang_tpu.experimental.speculative.spec_ops import sample_tokens
@@ -80,6 +93,97 @@ class TpuBlockDraftWorker(TpuDraftWorker):
 
     block_width: int
     mask_token_id: int
+    # Set by alloc_memory_pool when the draft KV lives in a per-request ring.
+    kv_ring: DraftKvRing | None = None
+    kv_ring_floors: DraftKvRingFloors | None = None
+
+    def alloc_memory_pool(
+        self,
+        memory_pool_config: MemoryPoolConfig | None = None,
+        req_to_token_pool: ReqToTokenPool | None = None,
+        token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator | None = None,
+    ) -> None:
+        if not tpu_envs.SGLANG_TPU_DFLASH_DRAFT_KV_RING.get():
+            super().alloc_memory_pool(
+                memory_pool_config=memory_pool_config,
+                req_to_token_pool=req_to_token_pool,
+                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            )
+            return
+        assert memory_pool_config is not None and req_to_token_pool is not None
+        self.kv_ring = self._create_kv_ring()
+        num_req_rows, width = req_to_token_pool.req_to_token.shape
+        self.kv_ring_floors = DraftKvRingFloors(num_req_rows)
+        # The draft never allocates rows; it only reads its own page table.
+        draft_req_pool = copy.copy(req_to_token_pool)
+        draft_req_pool.req_to_token = self.kv_ring.req_to_token(
+            num_req_rows=num_req_rows, width=width
+        )
+        # The configurator widens a replicated draft's pool under DCP; undo it.
+        loc_scale = draft_loc_space_scale(
+            hf_config=self.model_runner.model_config.hf_config,
+            use_mla_backend=self.model_runner.use_mla_backend,
+            dcp_size=get_parallel().attn_dcp_size,
+        )
+        ring_config = dataclasses.replace(
+            memory_pool_config,
+            max_total_num_tokens=math.ceil(
+                self.kv_ring.num_tokens(num_req_rows) / loc_scale
+            ),
+        )
+        super().alloc_memory_pool(
+            memory_pool_config=ring_config,
+            req_to_token_pool=draft_req_pool,
+            token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+        )
+        if (
+            isinstance(self.model_runner.token_to_kv_pool, SWAKVPool)
+            or self.swa_ring_pool is not None
+        ):
+            # Its page table goes through full_to_swa or its own SWA ring, which
+            # would map the constant ring pages to unrelated SWA slots.
+            raise NotImplementedError(
+                "SGLANG_TPU_DFLASH_DRAFT_KV_RING does not support a hybrid-SWA "
+                "draft KV pool."
+            )
+        assert self.model_runner.token_to_kv_pool.size >= self.kv_ring.num_tokens(
+            num_req_rows
+        ), (self.model_runner.token_to_kv_pool.size, self.kv_ring)
+
+    def init_cuda_graphs(self) -> None:
+        super().init_cuda_graphs()
+        self.restore_kv_ring_table()
+
+    def restore_kv_ring_table(self) -> None:
+        """Rewrite the ring's constant page table after the draft warmups.
+
+        Their dummy batches seed req_to_token rows like an allocator's (the spec
+        compile policy's _seed_dummy_req_to_token points row 1 at page 0), but
+        here the table is the ring map, which no allocator ever rewrites: left
+        dirty, a request in row 1 would draft on page 0 instead of its ring.
+        """
+        if self.kv_ring is None:
+            return
+        table = self.model_runner.req_to_token_pool.req_to_token
+        num_req_rows, width = table.shape
+        table.copy_(self.kv_ring.req_to_token(num_req_rows=num_req_rows, width=width))
+
+    def _create_kv_ring(self) -> DraftKvRing:
+        hf_config = self.model_runner.model_config.hf_config
+        layer_types = hf_config.layer_types
+        window = hf_config.sliding_window
+        if not window or any(t != "sliding_attention" for t in layer_types):
+            raise ValueError(
+                "SGLANG_TPU_DFLASH_DRAFT_KV_RING needs every draft layer to use a "
+                f"sliding window; got layer_types={layer_types}, window={window}."
+            )
+        if get_disagg().disaggregation_mode in ("prefill", "decode"):
+            raise NotImplementedError("The draft KV ring does not ship P/D hidden.")
+        return DraftKvRing.create(
+            window=window,
+            verify_width=get_spec().speculative_num_draft_tokens,
+            page_size=get_schedule().page_size,
+        )
 
     @abstractmethod
     def sample_drafts(
@@ -106,16 +210,36 @@ class TpuBlockDraftWorker(TpuDraftWorker):
     @property
     def full_to_swa(self) -> torch.Tensor | None:
         """Host full-to-SWA slot map when the draft KV lives in the SWA sub-pool, else None."""
-        kv_pool = self.model_runner.token_to_kv_pool
-        if not isinstance(kv_pool, SWAKVPool):
-            return None
+        pool = self.model_runner.token_to_kv_pool
         allocator = self.model_runner.token_to_kv_pool_allocator
+        if self.swa_ring_pool is not None:
+            return None
+        if isinstance(pool, DeepSeekV4TokenToKVPool):
+            # Every DeepSeek-V4 draft stage is an SWA layer.
+            return allocator.full_to_swa_index_mapping
+        if not isinstance(pool, SWAKVPool):
+            return None
         assert isinstance(allocator, SWATokenToKVPoolAllocator), type(allocator)
-        return kv_pool.full_to_swa_index_mapping
+        return pool.full_to_swa_index_mapping
+
+    @property
+    def swa_ring_pool(self):
+        """The DeepSeek-V4.1 draft pool when its SWA KV is a per-request ring, else None."""
+        from sglang_tpu.models.deepseek_v41.memory_pool import DSV41TPUTokenToKVPool
+
+        pool = self.model_runner.token_to_kv_pool
+        if (
+            isinstance(pool, DSV41TPUTokenToKVPool)
+            and pool.swa_req_ring_size is not None
+        ):
+            return pool
+        return None
 
     def precompile_draft(self) -> None:
         self._compile_policy().precompile_draft(
-            self.model_runner.attn_backend, kv_writer=self._write_draft_kv_eager
+            self.model_runner.attn_backend,
+            kv_writer=self._write_draft_kv_eager,
+            block_width=self.block_width,
         )
 
     def write_draft_kv(
@@ -151,9 +275,17 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         cache_loc_2d: torch.Tensor | None = None,
         commit_lens: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        kv_pool = self.model_runner.token_to_kv_pool
+        if isinstance(kv_pool, DeepSeekV4TokenToKVPool):
+            return _write_deepseek_v4_draft_kv(
+                draft_model=self.model_runner.model,
+                pool=kv_pool,
+                target_hidden=target_hidden,
+                positions=positions,
+                swa_loc=swa_commit_records(cache_loc, cache_loc_2d, commit_lens),
+            )
         # The fused rpa_v3 pool forbids set_kv_buffer (write_target_hidden_kv);
         # dense DFlash and DSpark drafts share one K/V layout and Pallas writer.
-        kv_pool = self.model_runner.token_to_kv_pool
         if isinstance(kv_pool, SWAKVPool):
             # Every layer of a hybrid-SWA draft is SWA; callers pass SWA slots.
             kv_pool = kv_pool.swa_kv_pool
@@ -193,6 +325,43 @@ class TpuBlockDraftWorker(TpuDraftWorker):
                 f"{type(compile_policy).__name__}."
             )
         return compile_policy
+
+
+def swa_commit_records(
+    cache_loc: torch.Tensor,
+    cache_loc_2d: torch.Tensor | None,
+    commit_lens: torch.Tensor | None,
+) -> torch.Tensor:
+    """[T] int32 SWA slots of the rows to write; -1 skips a row.
+
+    Extend writes every row; verify commit writes the first commit_lens columns,
+    as core TargetHiddenKvInjector masks them.
+    """
+    if cache_loc_2d is None:
+        return cache_loc.to(torch.int32)
+    assert commit_lens is not None
+    cols = torch.arange(cache_loc_2d.shape[1], device=cache_loc_2d.device)
+    committed = cols.unsqueeze(0) < commit_lens.to(cols.dtype).unsqueeze(-1)
+    records = torch.where(committed, cache_loc_2d, torch.full_like(cache_loc_2d, -1))
+    return records.reshape(-1).to(torch.int32)
+
+
+def _write_deepseek_v4_draft_kv(
+    *,
+    draft_model: nn.Module,
+    pool: DeepSeekV4TokenToKVPool,
+    target_hidden: torch.Tensor,
+    positions: torch.Tensor,
+    swa_loc: torch.Tensor,
+) -> torch.Tensor:
+    """Every stage's context KV through the draft's own writer, as core
+    TargetHiddenKvInjector; returns the last stage's KV free fence tail."""
+    draft_model.write_target_hidden_kv(
+        main_hidden=target_hidden, swa_loc=swa_loc, positions=positions, pool=pool
+    )
+    pages = pool.get_swa_raw_buffer(draft_model.stages[-1].self_attn.layer_id)
+    # A reduction, not a view: the copy thread reads it after later donations.
+    return pages[:1, :1].to(torch.float32).sum(dim=(1, 2))
 
 
 def target_input_embedding(target_model: nn.Module) -> nn.Module | None:

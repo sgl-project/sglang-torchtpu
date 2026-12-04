@@ -51,7 +51,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
 )
-from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.runtime_context import get_disagg, get_schedule
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.network import NetworkAddress
@@ -244,10 +244,14 @@ class RaidenKVManager(
         self.swa_raiden_endpoint: Optional[str] = None
         self._pipeline = None
         # Pipeline stages always transfer by named layer pools; a DP or TP
-        # decode opts in to consume from a pipeline prefill.
+        # decode opts in to consume from a pipeline prefill, and a
+        # tensor-parallel prefill with its decode to transfer that way too.
         self._pipeline_enabled = self.pp_size > 1 or (
-            disaggregation_mode == DisaggregationMode.DECODE
-            and tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+            tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+            and (
+                disaggregation_mode == DisaggregationMode.DECODE
+                or self.attn_tp_size > 1
+            )
         )
         self._pipeline_init_lock = threading.Lock()
         self._pipeline_messages = []
@@ -340,6 +344,7 @@ class RaidenKVManager(
         # age out rather than leaving with the room, because frames can
         # arrive after the room is cleared.
         self._aborted: Dict[int, float] = {}
+        self._cleared_rooms: Dict[int, float] = {}
         # Receiver plans of rooms the framework dropped while their push was
         # still in flight, by request id. Raiden cannot cancel a push and
         # keeps delivering into the plan, so the plan stays registered until
@@ -452,6 +457,27 @@ class RaidenKVManager(
 
     # ----- engine lifecycle -------------------------------------------------
 
+    def _resolve_rank_mapping(self, info) -> None:
+        """The common mapping, except for a decode on the pipeline transfer
+        whose prefill is a pipeline of tensor-parallel stages: it hears every
+        attention-TP rank of every stage, as it hears every stage of a
+        pipeline and every rank of a tensor-parallel prefill. Each rank holds
+        its heads' share of the stage's linear-attention state, and decode
+        rank 0 coordinates one transfer from all of them
+        (RaidenPoolTransfer.register_decode)."""
+        super()._resolve_rank_mapping(info)
+        if (
+            self._pipeline_enabled
+            and self.disaggregation_mode == DisaggregationMode.DECODE
+            and self.pp_size == 1
+            and info.pp_size > 1
+            and info.attn_tp_size > 1
+            and info.attn_cp_size == 1
+        ):
+            # Stage by stage within each rank (_setup_bootstrap_infos); the
+            # transfer orders its sources by the rank they announce.
+            info.target_tp_ranks = list(range(info.attn_tp_size))
+
     def set_kv_caches(self, kv_caches: RaidenKVCacheGroups) -> None:
         """Hand raiden the per-layer device KV tensors and build the engine.
 
@@ -509,11 +535,10 @@ class RaidenKVManager(
                     "(--enable-unified-memory); disable pipeline parallelism and "
                     f"{tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name}."
                 )
-            if self._state_kv_caches:
+            if self._state_kv_caches and not kv_caches.state_shards:
                 raise NotImplementedError(
-                    "Raiden pipeline transfer does not move GDN (linear-attention) "
-                    "state yet; serve hybrid linear-attention models without "
-                    "pipeline parallelism or "
+                    "Raiden pipeline transfer moves GDN (linear-attention) state "
+                    "only; serve other state without pipeline parallelism or "
                     f"{tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name}."
                 )
             from sglang_tpu.disaggregation.raiden.pool_transfer import (
@@ -526,9 +551,18 @@ class RaidenKVManager(
             self.chunked_transfer = False
             with self._pipeline_init_lock:
                 self._pipeline = pipeline
-                for message in self._pipeline_messages:
-                    pipeline.on_message(message)
+                replayed = list(self._pipeline_messages)
                 self._pipeline_messages.clear()
+            for message in replayed:
+                pipeline.on_message(message)
+                if (
+                    message[0] == MessageTag.PIPELINE_REQ
+                    and self.pp_size > 1
+                    and self.disaggregation_mode == DisaggregationMode.PREFILL
+                ):
+                    self.finish_bootstrap_if_decode_requested(
+                        int(message[1]), allow_create=True
+                    )
             return
         # Full-attention KV moves piece by piece during the prefill. A hybrid
         # model's sliding-window pool holds only the last window, which is
@@ -1201,6 +1235,23 @@ class RaidenKVManager(
         with self._state_lock:
             return room in self._aborted
 
+    def _mark_cleared_locked(self, room: int) -> None:
+        cleared = getattr(self, "_cleared_rooms", None)
+        if cleared is None:
+            return
+        now = time.monotonic()
+        cleared[room] = now
+        horizon = 4 * max(getattr(self, "waiting_timeout", 300.0) or 300.0, 150.0)
+        for r, at in list(cleared.items()):
+            if now - at > horizon:
+                del cleared[r]
+
+    def mark_room_cleared(self, room: int) -> None:
+        """Record that ``room`` is being cleared so a late PIPELINE_REQ cannot
+        resurrect its ``request_status`` entry after ``clear_status``."""
+        with self._state_lock:
+            self._mark_cleared_locked(room)
+
     def _fail_room_locked(
         self, room: int, reason: str, *, preserve_reason: bool = False
     ) -> None:
@@ -1405,7 +1456,9 @@ class RaidenKVManager(
         try:
             if not self._pipeline_enabled:
                 raise ValueError(
-                    "Raiden pipeline transfer requires a pipeline-parallel prefill"
+                    "Raiden pipeline transfer requires a pipeline-parallel prefill, "
+                    "or a tensor-parallel one with "
+                    f"{tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name}"
                 )
             with self._pipeline_init_lock:
                 if self._pipeline is None:
@@ -1413,6 +1466,17 @@ class RaidenKVManager(
                     return
                 pipeline = self._pipeline
             pipeline.on_message(msg)
+            if (
+                msg[0] == MessageTag.PIPELINE_REQ
+                and self.pp_size > 1
+                and self.disaggregation_mode == DisaggregationMode.PREFILL
+            ):
+                # A stage's bootstrap queue reads the stages' consensus from
+                # PPConsensusStore (PP0) and never polls its sender. Publishing
+                # WaitingForInput as soon as PIPELINE_REQ arrives lets PP0 reach
+                # consensus without waiting for recv_reqs to hop through all PP
+                # stages to create RaidenKVSender on PP1..PP(N-1).
+                self.finish_bootstrap_if_decode_requested(room, allow_create=True)
         except Exception as error:
             with self._state_lock:
                 self._mark_aborted_locked(room)
@@ -1480,7 +1544,9 @@ class RaidenKVManager(
         self, state_indices: Optional[List]
     ) -> List[int]:
         """The committed state row/pages of the request's state slot."""
-        if self._state_engine is None:
+        if self._state_engine is None and not (
+            self._pipeline is not None and self._pipeline.moves_state
+        ):
             return []
         try:
             index = self.kv_args.state_types.index(self._state_type)
@@ -1690,6 +1756,7 @@ class RaidenKVManager(
                     self._decode.remote_swa_endpoint,
                     self._decode.remote_draft_endpoint,
                     self._decode.remote_state_endpoint,
+                    self._decode.page_tags,
                     self._decode.reshard_meta,
                     self._decode.reshard_sources,
                     self._decode.reshard_swa_sources,
