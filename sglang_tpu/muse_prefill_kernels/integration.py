@@ -1902,8 +1902,12 @@ def _ops(
                 not ulysses_rev_bf16
                 and wo_in.shape == (8192, 8192)
                 and (
-                    (tp_d_ul == 16 and c_k in (512, 1024, 1536, 2048, 3072) and q_loc == 512)
-                    or (tp_d_ul == 8 and c_k in (512, 1024, 1536, 2048, 3072) and q_loc == 1024)
+                    (tp_d_ul == 16 and q_loc == 512)
+                    or (tp_d_ul == 8 and q_loc == 1024)
+                )
+                and (
+                    c_k in (512, 1024, 1536, 2048, 3072)
+                    or (c_k >= 3584 and c_k % 512 == 0)
                 )
             ):
                 q_3d = (
@@ -1915,12 +1919,26 @@ def _ops(
                         quantize_fp8=True,
                     )
                 ).reshape(tp_d_ul, c_k, q_loc)
-                return pallas_ulysses_xor_a2a_gate_wo(
-                    q_3d,
-                    gate_k,
-                    wo_in,
-                    wo_sc,
-                    tp_axis=_AXIS,
+                if c_k <= 3072:
+                    return pallas_ulysses_xor_a2a_gate_wo(
+                        q_3d,
+                        gate_k,
+                        wo_in,
+                        wo_sc,
+                        tp_axis=_AXIS,
+                    )
+                return jnp.concatenate(
+                    [
+                        pallas_ulysses_xor_a2a_gate_wo(
+                            q_3d[:, k0 : min(k0 + 1024, c_k), :],
+                            gate_k[k0 : min(k0 + 1024, c_k)],
+                            wo_in,
+                            wo_sc,
+                            tp_axis=_AXIS,
+                        )
+                        for k0 in range(0, c_k, 1024)
+                    ],
+                    axis=0,
                 )
             use_gate_fuse_wo = (
                 not ulysses_rev_bf16
