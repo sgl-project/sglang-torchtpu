@@ -708,3 +708,166 @@ def test_mixed_chunk_skips_mix_running_indices_record_stream_on_tpu():
         except RuntimeError:
             pass
     assert idx_cuda.record_stream_calls == 1
+
+
+def test_w40_chunked_fast_encode_parity_and_guards():
+    """Verify w40 single-prompt parallel fast encode matches unchunked encode bit-for-bit."""
+    import asyncio
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, pre_tokenizers, processors
+    from tokenizers.normalizers import NFC
+    from transformers import PreTrainedTokenizerFast
+
+    from sglang.srt.managers import tokenizer_manager as tm_mod
+
+    llama3_regex = (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*"
+        r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+"
+        r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+        r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    )
+
+    def _build_fast_tok(
+        *,
+        add_bos: bool = True,
+        add_prefix_space: bool = False,
+        with_normalizer: bool = False,
+        space_added_token: bool = False,
+    ) -> PreTrainedTokenizerFast:
+        from tokenizers.pre_tokenizers import ByteLevel as BL
+
+        vocab = {
+            "<|begin_of_text|>": 0,
+            "<|eot_id|>": 1,
+            "<unk>": 2,
+            "\u0120": 3,
+            "\u010a": 4,
+        }
+        for c in range(32, 127):
+            ch = chr(c)
+            if ch not in vocab:
+                vocab[ch] = len(vocab)
+        merges = []
+        for a, b in [
+            ("t", "h"),
+            ("h", "e"),
+            ("th", "e"),
+            ("\u0120", "t"),
+            ("\u0120t", "he"),
+            ("c", "a"),
+            ("ca", "n"),
+            ("'", "t"),
+            ("1", "2"),
+            ("12", "3"),
+            ("f", "o"),
+            ("o", "x"),
+            ("fo", "x"),
+            ("\u0120", "f"),
+            ("\u0120f", "ox"),
+        ]:
+            merged = a + b
+            if merged not in vocab:
+                vocab[merged] = len(vocab)
+            merges.append((a, b))
+
+        raw_tok = Tokenizer(models.BPE(vocab=vocab, merges=merges, unk_token="<unk>"))
+        if with_normalizer:
+            raw_tok.normalizer = NFC()
+        raw_tok.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Split(Regex(llama3_regex), behavior="isolated", invert=False),
+                BL(add_prefix_space=add_prefix_space, use_regex=False),
+            ]
+        )
+        raw_tok.decoder = decoders.ByteLevel()
+        if add_bos:
+            raw_tok.post_processor = processors.TemplateProcessing(
+                single="<|begin_of_text|>:0 $A:0",
+                pair="<|begin_of_text|>:0 $A:0 <|begin_of_text|>:1 $B:1",
+                special_tokens=[("<|begin_of_text|>", 0)],
+            )
+        raw_tok.add_special_tokens(
+            [
+                AddedToken("<|begin_of_text|>", special=True),
+                AddedToken("<|eot_id|>", special=True),
+            ]
+        )
+        if space_added_token:
+            raw_tok.add_tokens([AddedToken("foo bar", special=False)])
+        return PreTrainedTokenizerFast(tokenizer_object=raw_tok, bos_token="<|begin_of_text|>")
+
+    tok = _build_fast_tok(add_bos=True)
+    tok_no_bos = _build_fast_tok(add_bos=False)
+
+    # Guard rejections
+    assert tm_mod._get_chunk_encode_affixes(
+        _build_fast_tok(add_prefix_space=True),
+        _build_fast_tok(add_prefix_space=True)._tokenizer.encode_batch_fast,
+    ) is None
+    assert tm_mod._get_chunk_encode_affixes(
+        _build_fast_tok(with_normalizer=True),
+        _build_fast_tok(with_normalizer=True)._tokenizer.encode_batch_fast,
+    ) is None
+    assert tm_mod._get_chunk_encode_affixes(
+        _build_fast_tok(space_added_token=True),
+        _build_fast_tok(space_added_token=True)._tokenizer.encode_batch_fast,
+    ) is None
+
+    # Splitter edge cases
+    assert tm_mod._split_text_for_parallel_encode("short text") is None
+    assert tm_mod._split_text_for_parallel_encode("123 456 " * 5000) is None
+    assert tm_mod._split_text_for_parallel_encode("a" * 40000) is None
+
+    sample = (
+        "The quick brown fox can't jump over 12345 lazy dogs in alpha beta! "
+        "<|eot_id|> Next line:\nCamelCaseWord won't break 987654 end.\n"
+    ) * 600
+    chunks = tm_mod._split_text_for_parallel_encode(sample)
+    assert chunks is not None and len(chunks) >= 4
+    assert "".join(chunks) == sample
+
+    # Parity under TOKENIZERS_PARALLELISM=false via async TokenizerManager._tokenize_texts
+    prev_par = os.environ.get("TOKENIZERS_PARALLELISM")
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="test-tok")
+    try:
+        for test_tok, exp_prefix in ((tok, [0]), (tok_no_bos, [])):
+            encode_fast = tm_mod._get_fast_encode_batch_fn(test_tok, [sample])
+            assert encode_fast is not None
+            assert tm_mod._get_chunk_encode_affixes(test_tok, encode_fast) == (
+                exp_prefix,
+                [],
+            )
+
+            mgr = tm_mod.TokenizerManager.__new__(tm_mod.TokenizerManager)
+            mgr.tokenizer = test_tok
+            mgr.async_dynamic_batch_tokenizer = None
+            mgr.model_config = SimpleNamespace(
+                is_embedding_gemma=False, hf_config=None
+            )
+            mgr._detect_input_format = lambda texts, is_ce: tm_mod.InputFormat.SINGLE_STRING
+            mgr._prepare_tokenizer_input = lambda texts, fmt: [texts]
+            mgr._extract_tokenizer_results = lambda ids, tti, fmt, bs: (ids[0], None)
+
+            with patch.object(tm_mod, "_get_tokenize_pool", return_value=pool):
+
+                async def _run_both():
+                    return await asyncio.gather(
+                        mgr._tokenize_texts(sample, False, return_array=True),
+                        mgr._tokenize_texts(sample, False, return_array=False),
+                    )
+
+                (ids_arr, _), (ids_list, _) = asyncio.run(_run_both())
+
+            ref = test_tok.encode(sample, add_special_tokens=True)
+            assert list(ids_arr) == ref
+            assert ids_list == ref
+    finally:
+        pool.shutdown(wait=True)
+        if prev_par is None:
+            os.environ.pop("TOKENIZERS_PARALLELISM", None)
+        else:
+            os.environ["TOKENIZERS_PARALLELISM"] = prev_par
