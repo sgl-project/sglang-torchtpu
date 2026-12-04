@@ -210,6 +210,9 @@ class TestHostPadFieldSelection(CustomTestCase):
             extend_seq_lens_cpu=[3, 2],
             extend_prefix_lens_cpu=[11, 50],
             extend_logprob_start_lens_cpu=[0, 0],
+            # Slots already on the device: none here (see _record_device_slots).
+            req_pool_indices=None,
+            req_pool_indices_cpu=None,
             spec_info=None,
             sampling_info=None,
             mm_inputs=None,
@@ -222,6 +225,8 @@ class TestHostPadFieldSelection(CustomTestCase):
             positions=torch.tensor([13, 51, 7]),
             out_cache_loc=torch.arange(3, dtype=torch.int32),
             seq_lens=torch.tensor([14, 52, 8], dtype=torch.int32),
+            req_pool_indices=None,
+            req_pool_indices_cpu=None,
             spec_info=None,
             sampling_info=None,
             mm_inputs=None,
@@ -542,6 +547,8 @@ class TestHostPadFieldSelection(CustomTestCase):
                         out_cache_loc=torch.empty(
                             size, dtype=torch.int32, device="meta"
                         ),
+                        req_pool_indices=None,
+                        req_pool_indices_cpu=None,
                         mm_inputs=None,
                     )
                     runner = SimpleNamespace(device="meta")

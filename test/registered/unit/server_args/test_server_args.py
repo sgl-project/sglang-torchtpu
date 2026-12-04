@@ -16,6 +16,7 @@ import msgspec
 import msgspec.structs
 
 import sglang.srt.server_args as server_args_module
+from sglang.srt.arg_groups import model_override_base
 from sglang.srt.arg_groups import (
     choices,
     hicache_hook,
@@ -407,6 +408,13 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                         patch(
                             "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
                             return_value=183000,
+                        ),
+                        # A CUDA host is in-tree. On a TPU runner the plugin platform
+                        # would otherwise pick its own attention backend.
+                        patch.object(
+                            model_override_base.current_platform,
+                            "is_out_of_tree",
+                            return_value=False,
                         ),
                     ):
                         args = ServerArgs(
