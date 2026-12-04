@@ -529,7 +529,10 @@ def parse_decode_fast_config(
     no_mask0 = "nomask0" in toks_cfg or gear_4k
     auto_swa_grp = (
         b_tokens is not None
-        and b_tokens >= 32
+        and (
+            b_tokens >= 32
+            or (b_tokens == 16 and (kv_pack_bd4 or kv_pack_dense2))
+        )
         and not u4_flat
         and not fp8_dots
         and (
@@ -630,6 +633,11 @@ def parse_decode_fast_config(
             3
             if (
                 (kv_pack_bd4 and swabatch_group_size >= 8)
+                or (
+                    (kv_pack_bd4 or kv_pack_dense2)
+                    and b_tokens == 16
+                    and swabatch_group_size >= 4
+                )
                 or (
                     not kv_pack_bd4
                     and not kv_pack_dense2
@@ -768,7 +776,7 @@ def parse_decode_fast_config(
             use_d2_lc_8k = (
                 kv_pack_dense2
                 and not explicit_ring4k
-                and b_tokens == 8
+                and b_tokens in (8, 16)
                 and batch_full
                 and "g4k" not in toks_cfg
                 and kv_cap_tokens > 20480
@@ -980,7 +988,7 @@ def parse_decode_fast_config(
     dense2_group = (
         ("d2grp" in toks_cfg)
         or bool(d2_grp_env is not None and d2_grp_env.get())
-        or (b_tokens is not None and b_tokens >= 32 and "nod2grp" not in toks_cfg)
+        or (b_tokens is not None and b_tokens >= 16 and "nod2grp" not in toks_cfg)
     )
     sh_hkv_env = getattr(envs, "SGLANG_TPU_RPA_V3_SHARED_HOISTKV", None)
     eff_shared_group = (
