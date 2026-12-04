@@ -31,7 +31,7 @@ _SPLASH_ATTN_BACKEND_CLS = (
     "sglang_tpu.multimodal_gen.tpu_splash_attn.TpuSplashAttentionBackend"
 )
 _HYBRID_WINDOW_ATTN_H3_BACKEND_CLS = (
-    "sglang_tpu.multimodal_gen.minimax_h3_vdn.TpuHybridWindowAttentionH3Backend"
+    "sglang_tpu.multimodal_gen.minimax_h3.vdn.TpuHybridWindowAttentionH3Backend"
 )
 
 

@@ -299,13 +299,13 @@ class TestWorkerRuntimePatches(CustomTestCase):
         from sglang_tpu import patches
         from sglang_tpu.multimodal_gen import (
             lingbot_video_moe,
-            minimax_h3,
             noise,
             qwen_image21,
             rope,
             wan_animate_2,
             worker,
         )
+        from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
 
         with (
             patch.object(patches, "_register_aten_fallbacks") as aten_fallbacks,

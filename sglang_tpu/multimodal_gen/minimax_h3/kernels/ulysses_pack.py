@@ -2,7 +2,7 @@
 """MiniMax-H3 QK RMSNorm + RoPE written straight into Ulysses exchange buffers.
 
 One Pallas pass over the fused qkv projection ``[rows, 3 * heads * 128]``:
-per head, the arithmetic of ``minimax_h3_qk_norm_rope`` (RMSNorm in float32,
+per head, the arithmetic of ``qk_norm_rope`` (RMSNorm in float32,
 rounded to bf16, then the half-split rotation as a signed-permutation matmul)
 on q and k, and v copied, written destination-major into one buffer per head
 group: group ``g``'s buffer is ``[ranks, lead + 3 * heads_g, rows, 128]``,
@@ -53,7 +53,7 @@ def _kernel(*refs, eps, groups, lead):
     kw = kw_ref[...][:1, :]
 
     def norm_rope(x, w):
-        # minimax_h3_qk_norm_rope._kernel's arithmetic on one head
+        # qk_norm_rope._kernel's arithmetic on one head
         x = x.astype(f32)
         normed = (
             (x * jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + eps) * w)

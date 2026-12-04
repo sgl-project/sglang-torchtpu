@@ -18,7 +18,7 @@ Runtime patch, tracked debt:
   0, then parts: attention output, then q, k, v per head, each part one
   contiguous [rows, 128] run), and the live-length kernel reads q|k|v from
   the received buffer in place. With FUSED_PACK the forward norms and rotates
-  q/k straight into those buffers (minimax_h3_ulysses_pack). When the
+  q/k straight into those buffers (kernels/ulysses_pack.py). When the
   kernel's blocks do not tile each rank's rows (at Ulysses 8, S % 16384 != 0
   with 2048-row blocks) or it pads the sequence to whole blocks, a block
   straddles two source ranks' runs, so the group's
@@ -52,8 +52,8 @@ HEADS_PER_GROUP = 1
 LEAD = 2
 
 # Norm q/k and pack q|k|v into the exchange buffers in one kernel
-# (minimax_h3_ulysses_pack) instead of the QK-norm + RoPE kernel
-# (minimax_h3_qk_norm_rope) plus XLA's strided head gathers.
+# (kernels/ulysses_pack.py) instead of the QK-norm + RoPE kernel
+# (kernels/qk_norm_rope.py) plus XLA's strided head gathers.
 FUSED_PACK = True
 
 # libtpu flags the pipeline needs: without them every all-to-all is
@@ -270,7 +270,7 @@ def _pipelined_core(attention, q, k, v, *, cu_seqlens):
 def _pack_op_counts(h_local: int) -> tuple[int, ...]:
     """Group counts of the pack ops a rank with ``h_local`` heads calls:
     group 0 alone, then the others (see :func:`_fused_attend`)."""
-    from sglang_tpu.multimodal_gen import minimax_h3_ulysses_pack as pack_mod
+    from sglang_tpu.multimodal_gen.minimax_h3.kernels import ulysses_pack as pack_mod
 
     sizes, _ = pack_mod.group_layout(h_local, HEADS_PER_GROUP, LEAD)
     return (1, len(sizes) - 1) if len(sizes) > 1 else (1,)
@@ -285,7 +285,7 @@ def _register_pack_ops(attention) -> None:
         get_ulysses_parallel_world_size,
         model_parallel_is_initialized,
     )
-    from sglang_tpu.multimodal_gen import minimax_h3_ulysses_pack as pack_mod
+    from sglang_tpu.multimodal_gen.minimax_h3.kernels import ulysses_pack as pack_mod
 
     if not model_parallel_is_initialized():
         return
@@ -323,16 +323,18 @@ def _register_pack_ops(attention) -> None:
 def _fused_pack_eligible(attention, x, rope_cache, kwargs) -> bool:
     """Whether the forward can norm + rotate q/k straight into the exchange
     buffers: the attention core would take the pipeline, and the QK-norm +
-    RoPE kernel (minimax_h3_qk_norm_rope) would serve the norm (same
+    RoPE kernel (kernels/qk_norm_rope.py) would serve the norm (same
     arithmetic)."""
     from sglang.multimodal_gen.runtime.distributed.parallel_state import (
         get_ulysses_parallel_world_size,
     )
     from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
-    from sglang_tpu.multimodal_gen import (
-        minimax_h3_qk_norm_rope,
-        minimax_h3_ulysses_pack,
-        tpu_splash_attn,
+    from sglang_tpu.multimodal_gen import tpu_splash_attn
+    from sglang_tpu.multimodal_gen.minimax_h3.kernels import (
+        qk_norm_rope as minimax_h3_qk_norm_rope,
+    )
+    from sglang_tpu.multimodal_gen.minimax_h3.kernels import (
+        ulysses_pack as minimax_h3_ulysses_pack,
     )
 
     if not (
@@ -408,7 +410,7 @@ def _fused_attend(attention, qkv, cos_sin_cache, cu_seqlens):
     from sglang.multimodal_gen.runtime.distributed.parallel_state import (
         get_ulysses_parallel_world_size,
     )
-    from sglang_tpu.multimodal_gen import minimax_h3_ulysses_pack as pack_mod
+    from sglang_tpu.multimodal_gen.minimax_h3.kernels import ulysses_pack as pack_mod
 
     world = get_ulysses_parallel_world_size()
     rows = qkv.shape[0]
