@@ -1279,3 +1279,110 @@ def test_w42_refresh_fill_ids_and_zero_slice_extend_flatten():
     req.get_fill_ids = lambda: array("q", [7, 8, 9])
     req.prefix_len = 1
     assert list(req.get_extend_input_ids_view()) == [8, 9]
+
+
+def test_w43_parallel_chunk_array_encode_and_alloc_skip_prefix_rewrite():
+    """Verify w43 parallel array('q') chunk packing, 16-worker pool cap, and O(1) prefix rewrite skip."""
+    import asyncio
+    from array import array
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import sglang.srt.managers.tokenizer_manager as tm
+    from sglang.srt.mem_cache.allocation import write_cache_indices
+
+    # 1. Worker-thread array('q') chunk encoder produces exact array('q') and fast-extends.
+    class _FakeEnc:
+        def __init__(self, ids):
+            self.ids = ids
+
+    def _fake_encode_fast(texts, add_special_tokens=False):
+        out = []
+        for t in texts:
+            ids = [ord(c) for c in t]
+            if add_special_tokens:
+                ids = [1] + ids + [2]
+            out.append(_FakeEnc(ids))
+        return out
+
+    arr_chunk = tm._encode_raw_chunk_array(_fake_encode_fast, "abc")
+    assert isinstance(arr_chunk, array) and arr_chunk.typecode == "q"
+    assert list(arr_chunk) == [97, 98, 99]
+
+    # 2. _get_tokenize_pool scales up to 16 workers on high-core hosts (e.g., 192 vCPU / 4 tok_workers).
+    prev_pool = tm._TOKENIZE_POOL
+    try:
+        tm._TOKENIZE_POOL = None
+        with (
+            patch.object(tm.os, "cpu_count", return_value=192),
+            patch.object(
+                tm, "get_serving", return_value=SimpleNamespace(tokenizer_worker_num=4)
+            ),
+        ):
+            pool = tm._get_tokenize_pool()
+            assert pool._max_workers == 16
+            pool.shutdown(wait=False)
+    finally:
+        tm._TOKENIZE_POOL = prev_pool
+
+    # 3. End-to-end _tokenize_texts with return_array=True uses _encode_raw_chunk_array bit-exact.
+    text = ("alpha beta gamma delta " * 2000).strip()
+    mgr = tm.TokenizerManager.__new__(tm.TokenizerManager)
+    mgr.model_config = SimpleNamespace(is_embedding_gemma=False)
+    mgr.tokenizer = SimpleNamespace(eos_token_id=2, is_fast=True)
+    mgr.async_dynamic_batch_tokenizer = None
+    with (
+        patch.object(tm, "_get_fast_encode_batch_fn", return_value=_fake_encode_fast),
+        patch.object(tm, "_get_chunk_encode_affixes", return_value=([1], [2])),
+    ):
+        ids_out, tt_out = asyncio.run(
+            mgr._tokenize_texts(text, False, return_array=True)
+        )
+    assert tt_out is None
+    assert isinstance(ids_out, array) and ids_out.typecode == "q"
+    assert list(ids_out) == _fake_encode_fast([text], add_special_tokens=True)[0].ids
+
+    # 4. write_cache_indices skips redundant O(prefix_len) prefix rewrite when skip_prefix_write=True
+    #    or prefix_len == 0, while still writing [prefix_len:seq_len] accurately.
+    writes = []
+
+    class _FakePool:
+        device = "cpu"
+        host_resident = True
+
+        def __init__(self):
+            self.req_to_token = torch.zeros((4, 16), dtype=torch.int32)
+            self.req_to_token[1, :4] = torch.tensor([10, 11, 12, 13], dtype=torch.int32)
+
+        def write(self, indices, values):
+            writes.append((indices, values.clone()))
+            self.req_to_token[indices] = values.to(torch.int32)
+
+    pool_obj = _FakePool()
+    with patch(
+        "sglang.srt.mem_cache.allocation.attention_backends",
+        return_value=("pallas_tpu_rpa_v3", "pallas_tpu_rpa_v3"),
+    ):
+        write_cache_indices(
+            out_cache_loc=torch.tensor([20, 21, 30, 31, 32], dtype=torch.int32),
+            req_pool_indices_tensor=torch.tensor([0, 1], dtype=torch.int64),
+            req_pool_indices_cpu=torch.tensor([0, 1], dtype=torch.int64),
+            prefix_lens_tensor=torch.tensor([0, 4], dtype=torch.int64),
+            prefix_lens_cpu=torch.tensor([0, 4], dtype=torch.int64),
+            seq_lens_tensor=torch.tensor([2, 7], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([2, 7], dtype=torch.int64),
+            extend_lens_tensor=torch.tensor([2, 3], dtype=torch.int64),
+            extend_lens_cpu=torch.tensor([2, 3], dtype=torch.int64),
+            prefix_tensors=[
+                torch.empty((0,), dtype=torch.int64),
+                torch.tensor([13], dtype=torch.int32),  # 1-elem tail only!
+            ],
+            req_to_token_pool=pool_obj,
+            skip_prefix_write=[False, True],
+        )
+
+    assert len(writes) == 2
+    assert writes[0][0] == (0, slice(0, 2))
+    assert writes[1][0] == (1, slice(4, 7))
+    assert pool_obj.req_to_token[0, :2].tolist() == [20, 21]
+    assert pool_obj.req_to_token[1, :7].tolist() == [10, 11, 12, 13, 30, 31, 32]

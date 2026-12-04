@@ -286,7 +286,7 @@ def _get_tokenize_pool() -> ThreadPoolExecutor:
         tok_workers = max(1, int(get_serving().tokenizer_worker_num))
     except Exception:
         tok_workers = 1
-    max_workers = max(2, min(8, (os.cpu_count() or 4) // tok_workers))
+    max_workers = max(2, min(16, (os.cpu_count() or 4) // tok_workers))
     pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="tok-enc")
     _TOKENIZE_POOL = (pid, pool)
     return pool
@@ -340,6 +340,10 @@ def _run_fast_encode_batch_array(
 
 def _encode_raw_chunk(encode_fast, chunk: str) -> List[int]:
     return encode_fast([chunk], add_special_tokens=False)[0].ids
+
+
+def _encode_raw_chunk_array(encode_fast, chunk: str) -> array:
+    return array("q", encode_fast([chunk], add_special_tokens=False)[0].ids)
 
 
 def _compute_chunk_encode_affixes(
@@ -1502,10 +1506,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         if chunks is not None:
                             pool = _get_tokenize_pool()
                             loop = asyncio.get_running_loop()
+                            chunk_fn = (
+                                _encode_raw_chunk_array
+                                if use_arr
+                                else _encode_raw_chunk
+                            )
                             chunk_id_lists = await asyncio.gather(
                                 *(
                                     loop.run_in_executor(
-                                        pool, _encode_raw_chunk, encode_fast, chunk
+                                        pool, chunk_fn, encode_fast, chunk
                                     )
                                     for chunk in chunks
                                 )

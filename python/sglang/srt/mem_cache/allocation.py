@@ -146,6 +146,7 @@ def write_cache_indices(
     extend_lens_cpu: torch.Tensor,
     prefix_tensors: list[torch.Tensor],
     req_to_token_pool: ReqToTokenPool,
+    skip_prefix_write: Optional[list[bool]] = None,
 ):
     # This writer's one caller is `alloc_for_extend`, so the prefill half
     # decides; the fallback below pays several `.item()` syncs per request.
@@ -208,10 +209,13 @@ def write_cache_indices(
             seq_len = seq_lens_cpu[i].item()
             extend_len = extend_lens_cpu[i].item()
 
-            req_to_token_pool.write(
-                (req_idx, slice(0, prefix_len)),
-                prefix_tensors[i],
-            )
+            if prefix_len > 0 and not (
+                skip_prefix_write is not None and skip_prefix_write[i]
+            ):
+                req_to_token_pool.write(
+                    (req_idx, slice(0, prefix_len)),
+                    prefix_tensors[i],
+                )
             req_to_token_pool.write(
                 (req_idx, slice(prefix_len, seq_len)),
                 out_cache_loc[pt : pt + extend_len],
@@ -501,11 +505,28 @@ def alloc_for_extend(
     # free out-of-window swa tokens
     batch.maybe_evict_swa()
 
-    prefix_tensors = [_prefix_kv_indices(batch, r) for r in batch.reqs]
-
     reuse_kv = None
     if batch.is_dllm():
         reuse_kv = [r.kv.holds_kv and bool(r.dllm_incomplete_ids) for r in batch.reqs]
+
+    host_resident = bool(getattr(batch.req_to_token_pool, "host_resident", False))
+    skip_prefix_write = None
+    if host_resident and not (reuse_kv is not None and any(reuse_kv)):
+        skip_prefix_write = [bool(r.kv.holds_kv) for r in batch.reqs]
+        prefix_tensors = []
+        for r, already_written in zip(batch.reqs, skip_prefix_write):
+            if already_written:
+                if r.prefix_len > 0:
+                    row = batch.req_to_token_pool.req_to_token[r.kv.req_pool_idx]
+                    prefix_tensors.append(
+                        row[r.prefix_len - 1 : r.prefix_len].to(torch.int64)
+                    )
+                else:
+                    prefix_tensors.append(_EMPTY_PREFIX)
+            else:
+                prefix_tensors.append(_prefix_kv_indices(batch, r))
+    else:
+        prefix_tensors = [_prefix_kv_indices(batch, r) for r in batch.reqs]
 
     # Create tensors for allocation
     pin_memory = is_pin_memory_available(batch.device)
@@ -515,8 +536,9 @@ def alloc_for_extend(
     extend_lens_cpu = torch.tensor(
         batch.extend_lens, dtype=torch.int64, pin_memory=pin_memory
     )
-    prefix_lens_device = prefix_lens_cpu.to(batch.device, non_blocking=True)
-    extend_lens_device = extend_lens_cpu.to(batch.device, non_blocking=True)
+    lens_device = batch.metadata_device() if host_resident else batch.device
+    prefix_lens_device = prefix_lens_cpu.to(lens_device, non_blocking=True)
+    extend_lens_device = extend_lens_cpu.to(lens_device, non_blocking=True)
 
     storage = kv_storage_of(batch.req_to_token_pool, batch.token_to_kv_pool_allocator)
     # Allocate req slots (raises RuntimeError if the pool is exhausted)
@@ -675,6 +697,7 @@ def alloc_for_extend(
         extend_lens_cpu,
         prefix_tensors,
         batch.req_to_token_pool,
+        skip_prefix_write=skip_prefix_write,
     )
     try:
         batch.req_to_token_pool.alloc_aux_to_lengths(
