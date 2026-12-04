@@ -320,7 +320,10 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   prefix-then-target resumable attention, pair-swap RoPE, prompt tokens padded
   to 256, spmd-safe regional blocks) and `wan_animate_2.py` (Wan-Animate-2's
   flex in-context attention as flash-kernel calls, one compiled graph for every
-  block); worker init also
+  block), `cosmos3.py` (Cosmos3 prompts in
+  512-token buckets with the real key count as device data, RoPE ids built on
+  the host, serial CFG; the server process takes the last for Cosmos3
+  configs); worker init also
   registers srt's ATen fallbacks (`patches._register_aten_fallbacks`, e.g.
   `logaddexp`).
 
