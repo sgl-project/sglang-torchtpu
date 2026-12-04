@@ -283,12 +283,11 @@ def moe_gmm_local_rs_nodedup(
     my_id = group_offset[0] // num_local_experts
 
     # Compiler workaround for the non-SP fused remote-DMA graph: materialize
-    # IDs and weights from logical rank 0 in one BF16 psum and feed both
+    # IDs and weights from logical rank 0 in one psum and feed both
     # slices forward. Altering this dataflow can halt the compiled graph. This
     # should not be interpreted as evidence that routing IDs differ across
     # ranks; the ablations establish a lowering dependency, not its root cause.
-    # Backend selection limits this path to 256 experts, so IDs 0..255 are
-    # represented exactly in BF16.
+    # The psum runs in f32: bf16 only represents expert IDs up to 256 exactly.
     # TODO: Remove this block once the mixed communicating-Pallas core halt is
     # fixed at its root cause:
     # https://github.com/sgl-project/sglang-torchtpu/issues/308
@@ -296,7 +295,7 @@ def moe_gmm_local_rs_nodedup(
     if not sp_enabled:
         route_source = my_id == 0
         routing = jnp.stack(
-            (topk_indices.astype(jnp.bfloat16), topk_weights.astype(jnp.bfloat16)),
+            (topk_indices.astype(jnp.float32), topk_weights.astype(jnp.float32)),
             axis=-1,
         )
         routing = jax.lax.psum(
@@ -415,6 +414,13 @@ def moe_gmm_local_rs_nodedup(
         and not fp8_direct_write
         and not padded_hidden
     )
+    # EP mode: one DMA run per (tile, owner) and a rank-ordered output; the two-level
+    # post-combine maps ranks back to tokens.
+    ep_run_write = (
+        not expert_tp
+        and not fp8_direct_write
+        and tpu_envs.SGLANG_TPU_FUSED_RS_EP_RUN_WRITE.get()
+    )
     out_buf = gmm_v2_fused_rs_nodedup(
         hidden_states_local,
         w1,
@@ -440,6 +446,7 @@ def moe_gmm_local_rs_nodedup(
         top_k=kernel_topk,
         fp8_direct_write=fp8_direct_write,
         expert_tp=expert_tp,
+        ep_run_write=ep_run_write,
         fp4_w4a16=fp4_w4a16,
         twolevel_rs=twolevel_rs,
     )
@@ -456,7 +463,7 @@ def moe_gmm_local_rs_nodedup(
         )
     )
     post_expert_norm_weight = post_expert_norm_weight_input if has_post_norm else None
-    if twolevel_rs:
+    if twolevel_rs or ep_run_write:
         return _twolevel_post_combine(
             out_buf,
             topk_indices,
@@ -702,6 +709,8 @@ def fused_moe_func_rs(
     group_offset_input: jax.Array | None = None,
     fp8_direct_write: bool = False,
     expert_tp: bool = False,
+    w1_global_scale: jax.Array | None = None,
+    w2_global_scale: jax.Array | None = None,
     fp4_w4a16: bool = False,
 ) -> jax.Array:
     """EP MoE with ICI reduce-scatter fused in kernel (gmm_fused_rs).
@@ -762,6 +771,8 @@ def fused_moe_func_rs(
         topk=topk,
         mesh=mesh,
         post_expert_norm_weight=post_expert_norm_weight,
+        w1_global_scale=w1_global_scale,
+        w2_global_scale=w2_global_scale,
         fp8_direct_write=fp8_direct_write,
         expert_tp=expert_tp,
         fp4_w4a16=fp4_w4a16,
