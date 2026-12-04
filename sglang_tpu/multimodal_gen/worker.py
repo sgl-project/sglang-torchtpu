@@ -41,6 +41,15 @@ def install_runtime_patches() -> None:
     if minimax_h3_text_warmup.requested():
         minimax_h3_text_warmup.install()
 
+    from sglang_tpu.envs import envs
+
+    # The kernel's hooks come from the sglang.multimodal_gen.plugins entry
+    # point; a worker that enables it without them refuses to start.
+    if envs.SGLANG_TPU_ENABLE_H3_MEGAKERNEL.get():
+        from sglang_tpu.multimodal_gen import hooks
+
+        hooks.require_h3_megakernel_hooks()
+
 
 def _wants_ulysses_overlap_flags() -> bool:
     """Whether this worker serves the MiniMax-H3 head-group pipeline: an H3
