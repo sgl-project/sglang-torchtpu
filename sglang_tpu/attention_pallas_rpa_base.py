@@ -1959,7 +1959,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 1,  # rpa_cases: DECODE only
             )
             out, lse = cp_lse_ag_out_rs(
-                out_p.float(),
+                out_p,
                 lse_p,
                 group,
                 cp,
@@ -1967,7 +1967,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 scatter_heads=scatter_heads,
             )
             if sinks is not None:
-                out = sink_fold(out, lse, sinks)
+                out = sink_fold(out.float(), lse, sinks)
             return out.to(q.dtype)
 
         is_mixed = forward_batch.forward_mode.is_mixed()
@@ -2028,13 +2028,14 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             0 if is_mixed else 2,  # rpa_cases: DECODE + MIXED / MIXED only
         )
         out_prefix, lse_prefix = cp_lse_ag_out_rs(
-            out_prefix.float(),
+            out_prefix,
             lse_prefix,
             group,
             cp,
             md.dcp_rank,
             scatter_heads=scatter_heads,
         )
+        out_prefix = out_prefix.float()
 
         if scatter_heads:
             out_chunk = own_heads(out_chunk, cp, md.dcp_rank).float()
