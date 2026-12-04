@@ -79,7 +79,7 @@ def _cdiv_dyn(x):
 
 def _topk_body(
     scores_hbm,  # i32[(b or padded_b) * p * slice_len] (fp32 score bits)
-    lengths_hbm,  # i32[padded_b + LANES]; the DCP merge: i32[padded_b * LANES]
+    lengths_hbm,  # i32[padded_b + LANES] (x2 with seq ids); DCP merge: i32[padded_b * LANES]
     out_hbm,  # i32[padded_b * k]
     keys_hbm,  # i32[padded_b * k] | None
     glob_vmem,
@@ -95,6 +95,8 @@ def _topk_body(
     meta_vmem,
     slices_vmem,
     slice_sems,
+    page_vmem,
+    page_sem,
     *,
     b: int,
     n: int,
@@ -104,9 +106,15 @@ def _topk_body(
     num_waves: int,
     write_empty: bool,
     return_scores: bool,
+    meta_stride: int = 0,
+    table_pages: int = 0,
+    page_size: int = 0,
     local_idxs_hbm: Any = None,
+    page_table_hbm: Any = None,
 ):
     dcp_merge = local_idxs_hbm is not None
+    mapped = page_table_hbm is not None
+    page_shift = page_size.bit_length() - 1 if mapped else 0
     num_subcores = 16
     num_sc_cores = 2
     core = lax.axis_index("core")
@@ -248,6 +256,44 @@ def _topk_body(
             cap = slice_len if col_cap is None else col_cap
             i_hi = jnp.clip(row_eff_len - lo, 0, cap)
         walk_chunks = _cdiv_dyn(i_hi)
+
+        if mapped:
+            need_map = (row_eff_len > 0) if p == 1 else ((s == 0) & (row_eff_len > 0))
+            req_pages = jnp.right_shift(row_eff_len + (page_size - 1), page_shift)
+            row_pages = jnp.minimum(
+                pl.multiple_of(_cdiv_dyn(req_pages) * LANES, LANES), table_pages
+            )
+
+            def page_copy():
+                row_seq = vec_at(meta_vmem, meta_stride + row)
+                src = pl.multiple_of(row_seq * table_pages, LANES)
+                return pltpu.make_async_copy(
+                    page_table_hbm.at[pl.ds(src, row_pages)],
+                    page_vmem.at[pl.ds(0, row_pages)],
+                    page_sem.at[0],
+                )
+
+            def map_rowbuf(count):
+                chunks = _cdiv_dyn(count)
+
+                def map_body(c):
+                    slots = rowbuf_vmem[pl.ds(c * LANES, LANES)]
+                    valid = (c * LANES + lane_iota < count) & (slots >= 0)
+                    safe = jnp.maximum(slots, 0)
+                    pg = jnp.minimum(jnp.right_shift(safe, page_shift), row_pages - 1)
+                    phys = plsc.load_gather(page_vmem, [pg], mask=valid)
+                    mapped_slots = jnp.left_shift(phys, page_shift) + jnp.bitwise_and(
+                        safe, jnp.int32(page_size - 1)
+                    )
+                    rowbuf_vmem[pl.ds(c * LANES, LANES)] = jnp.where(
+                        valid & (phys >= 0), mapped_slots, jnp.int32(-1)
+                    )
+
+                plsc.parallel_loop(0, chunks, unroll=4)(map_body)
+
+            @pl.when(need_map)
+            def _():
+                page_copy().start()
 
         zero_hist(NUM_BUCKETS // LANES)
 
@@ -449,6 +495,14 @@ def _topk_body(
         )(emit_ranked)
 
         if p == 1 and out_vmem is None:
+            if mapped:
+                m_s = jnp.where(whole_bucket, m_whole, m_ranked)
+
+                @pl.when(need_map)
+                def _():
+                    page_copy().wait()
+                    map_rowbuf(m_s)
+
             # The wave loop has no pipeline output block: write the row out.
             out_off = pl.multiple_of(row * k, LANES)
             pltpu.sync_copy(rowbuf_vmem.at[pl.ds(0, k)], out_hbm.at[pl.ds(out_off, k)])
@@ -565,7 +619,13 @@ def _topk_body(
 
                     return woff + m_t
 
-                plsc.parallel_loop(1, p, unroll=1, carry=m_s)(gather_peer)
+                total_m = plsc.parallel_loop(1, p, unroll=1, carry=m_s)(gather_peer)
+                if mapped:
+
+                    @pl.when(row_eff_len > 0)
+                    def _():
+                        page_copy().wait()
+                        map_rowbuf(total_m)
 
                 out_off = pl.multiple_of(row * k, LANES)
                 pltpu.sync_copy(
@@ -757,6 +817,9 @@ def _sc_topk_direct(
     row_lengths: jax.Array,  # i32[b]
     *,
     local_idxs: jax.Array | None = None,  # i32[b, k]
+    page_table: jax.Array | None = None,  # i32[num_seqs, pages_per_seq]
+    row_seq_ids: jax.Array | None = None,  # i32[b]
+    page_size: int = 0,
     p: int = 1,
     write_empty: bool = True,
     return_scores: bool = True,
@@ -795,11 +858,37 @@ def _sc_topk_direct(
 
     lengths = jnp.pad(row_lengths.astype(jnp.int32), (0, padded_b - b))
     wave_loop = local_idxs is None
-    if wave_loop:
+    mapped = page_table is not None
+    meta_stride = 0
+    table_pages = 0
+    if mapped:
+        assert wave_loop and row_seq_ids is not None
+        num_seqs, pages_per_seq = page_table.shape
+        needed_pages = max(1, min(pages_per_seq, _cdiv(n, page_size)))
+        table_pages = _align_to(needed_pages, LANES)
+        trimmed_table = page_table[:, :needed_pages].astype(jnp.int32)
+        if table_pages > needed_pages:
+            trimmed_table = jnp.pad(
+                trimmed_table,
+                ((0, 0), (0, table_pages - needed_pages)),
+                constant_values=-1,
+            )
+        meta_stride = _align_to(padded_b, LANES) + LANES
+        seqs = jnp.clip(row_seq_ids.astype(jnp.int32), 0, num_seqs - 1)
+        lengths_in = jnp.concatenate(
+            [
+                jnp.pad(lengths, (0, meta_stride - padded_b)),
+                jnp.pad(seqs, (0, meta_stride - b)),
+            ]
+        )
+        meta_words = 2 * meta_stride
+    elif wave_loop:
         # One flat copy, padded for the 16-lane reads at its end.
         lengths_in = jnp.pad(lengths, (0, LANES))
+        meta_words = padded_b + LANES
     else:
         lengths_in = jnp.pad(lengths[:, None], ((0, 0), (0, LANES - 1))).reshape(-1)
+        meta_words = 0
 
     extra_inputs = ()
     if local_idxs is not None:
@@ -809,6 +898,8 @@ def _sc_topk_direct(
                 local_words, ((0, padded_b - b), (0, 0)), constant_values=-1
             )
         extra_inputs = (local_words.reshape(-1),)
+    elif mapped:
+        extra_inputs = (trimmed_table.reshape(-1),)
 
     mesh = plsc.VectorSubcoreMesh(
         num_cores=sc.num_cores,
@@ -842,11 +933,13 @@ def _sc_topk_direct(
         pltpu.VMEM_SHARED((2 * sc.num_subcores * k,), jnp.int32)
         if (p > 1 and return_scores)
         else None,  # shared_key_vmem
-        pltpu.VMEM((padded_b + LANES,), jnp.int32) if wave_loop else None,  # meta_vmem
+        pltpu.VMEM((meta_words,), jnp.int32) if wave_loop else None,  # meta_vmem
         pltpu.VMEM((_slice_buffer(num_waves, slice_len)[0],), jnp.int32)
         if wave_loop
         else None,  # slices_vmem
         pltpu.SemaphoreType.DMA((2,)) if wave_loop else None,  # slice_sems
+        pltpu.VMEM((table_pages,), jnp.int32) if mapped else None,  # page_vmem
+        pltpu.SemaphoreType.DMA((1,)) if mapped else None,  # page_sem
     )
 
     body_fn = functools.partial(
@@ -859,12 +952,20 @@ def _sc_topk_direct(
         num_waves=num_waves,
         write_empty=write_empty,
         return_scores=return_scores,
+        meta_stride=meta_stride,
+        table_pages=table_pages,
+        page_size=page_size,
     )
     if local_idxs is not None:
         orig_body = body_fn
 
         def body_fn(scores, lengths, idx, *rest):
             return orig_body(scores, lengths, *rest, local_idxs_hbm=idx)
+    elif mapped:
+        orig_body = body_fn
+
+        def body_fn(scores, lengths, table, *rest):
+            return orig_body(scores, lengths, *rest, page_table_hbm=table)
 
     out = pl.kernel(
         body_fn,
@@ -874,7 +975,7 @@ def _sc_topk_direct(
         ),
         scratch_types=scratch_types,
         mesh=mesh,
-        name=f"sc_topk_direct_b{b}_n{n}_k{k}_p{p}",
+        name=f"sc_topk_direct_b{b}_n{n}_k{k}_p{p}{'_phys' if mapped else ''}",
     )(words.reshape(-1), lengths_in, *extra_inputs)
     if scheduling_group_id is not None:
         out = xla_metadata.set_xla_metadata(
@@ -927,6 +1028,7 @@ def _pick_partition(b: int, n: int, k: int) -> int:
         "scheduling_group_id",
         "stage2_scheduling_group_id",
         "return_scores",
+        "page_size",
     ),
 )
 def sparsecore_topk(
@@ -939,6 +1041,9 @@ def sparsecore_topk(
     stage2_scheduling_group_id: int | None = None,
     return_scores: bool = False,
     branch_max_len: jax.Array | None = None,  # i32 scalar
+    page_table: jax.Array | None = None,  # i32[num_seqs, pages_per_seq]
+    row_seq_ids: jax.Array | None = None,  # i32[b]
+    page_size: int = 0,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:  # i32[b, k] or (i32[b, k], i32[b, k])
     """Exact top-k indices per row, ascending, -1 suffix-padded.
 
@@ -951,6 +1056,12 @@ def sparsecore_topk(
     short-row width branch. A caller that selects a slice of a larger batch's
     rows passes the larger batch's longest row, so every row runs the same
     branch (same width, same tie-breaking) as in the unsliced call.
+
+    When ``page_table`` (``i32[num_seqs, pages_per_seq]``), ``row_seq_ids``
+    (``i32[b]``) and ``page_size`` (a power of two) are supplied, each row's
+    selected column indices ``col`` are mapped in-kernel on SparseCore to flat
+    physical cache slots ``page_table[seq, col // page_size] * page_size +
+    col % page_size`` before writing ``out_hbm``.
     """
     del stage2_scheduling_group_id
     if scores.ndim != 2:
@@ -962,6 +1073,26 @@ def sparsecore_topk(
         raise ValueError(f"{n=} must be a multiple of {LANES}")
     if k % LANES != 0 or not 0 < k <= 4096:
         raise ValueError(f"{k=} must be a positive multiple of {LANES}, at most 4096")
+    if page_table is not None:
+        if row_seq_ids is None:
+            raise ValueError("page_table requires row_seq_ids")
+        if (
+            page_table.ndim != 2
+            or page_table.dtype != jnp.int32
+            or page_table.shape[0] == 0
+            or page_table.shape[1] == 0
+        ):
+            raise ValueError(
+                f"page_table must be non-empty int32[num_seqs, pages], got {page_table.shape} {page_table.dtype}"
+            )
+        if row_seq_ids.shape != (b,):
+            raise ValueError(
+                f"row_seq_ids must have shape ({b},), got {row_seq_ids.shape}"
+            )
+        if page_size <= 0 or (page_size & (page_size - 1)) != 0:
+            raise ValueError(
+                f"page_size must be a positive power of two, got {page_size}"
+            )
 
     if row_lengths is None:
         row_lengths = jnp.full((b,), n, jnp.int32)
@@ -969,6 +1100,11 @@ def sparsecore_topk(
         row_lengths = row_lengths.astype(jnp.int32)
 
     p = _pick_partition(b, n, k)
+    map_kwargs = dict(
+        page_table=page_table,
+        row_seq_ids=row_seq_ids,
+        page_size=page_size,
+    )
 
     # A pool sized for long contexts pads every row to n, but rows whose valid
     # prefix fits one slice (all short sequences) need no multi-subcore
@@ -989,6 +1125,7 @@ def sparsecore_topk(
                 write_empty=write_empty_rows,
                 return_scores=return_scores,
                 scheduling_group_id=scheduling_group_id,
+                **map_kwargs,
             )
 
         def _long(_):
@@ -1000,6 +1137,7 @@ def sparsecore_topk(
                 write_empty=write_empty_rows,
                 return_scores=return_scores,
                 scheduling_group_id=scheduling_group_id,
+                **map_kwargs,
             )
 
         max_len = (
@@ -1018,6 +1156,7 @@ def sparsecore_topk(
         write_empty=write_empty_rows,
         return_scores=return_scores,
         scheduling_group_id=scheduling_group_id,
+        **map_kwargs,
     )
 
 

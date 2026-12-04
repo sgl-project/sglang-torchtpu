@@ -202,6 +202,8 @@ def _run(
     row_start=None,
     row_count=0,
     topk=_TOPK,
+    key_store="xla",
+    output_physical_slots=False,
 ):
     rows, cache = dsa_indexer_step(
         jnp.asarray(step.query),
@@ -216,13 +218,15 @@ def _run(
         weight_scale=_WEIGHT_SCALE,
         topk=topk,
         decode_query_size=decode_query_size,
+        key_store=key_store,
         segments=segments,
         row_count=row_count,
+        output_physical_slots=output_physical_slots,
     )
     return np.asarray(rows), np.asarray(cache)
 
 
-def _run_token_split(step, tp, segments="all", topk=_TOPK):
+def _run_token_split(step, tp, segments="all", topk=_TOPK, output_physical_slots=False):
     """The DSA indexer token split on one device: run every rank's
     window (rows [r * R, (r + 1) * R), R = ceil(T / tp) rounded up to 8, as
     the backend does) and concatenate them in rank order, as the backend's
@@ -238,6 +242,7 @@ def _run_token_split(step, tp, segments="all", topk=_TOPK):
             row_start=rank * per_rank,
             row_count=per_rank,
             topk=topk,
+            output_physical_slots=output_physical_slots,
         )
         assert rows.shape == (per_rank, topk), rows.shape
         slices.append(rows)
@@ -246,6 +251,21 @@ def _run_token_split(step, tp, segments="all", topk=_TOPK):
     # Window rows past the batch are -1 (dropped by the backend).
     np.testing.assert_array_equal(gathered[num_tokens:], -1)
     return gathered[:num_tokens], caches
+
+
+def _map_step_rows_to_physical(step, logical_rows):
+    page_table = step.page_indices.reshape(len(step.kv_lens), -1)
+    out = np.full_like(logical_rows, -1)
+    num_active = int(step.distribution[2])
+    for seq in range(num_active):
+        q_s, q_e = int(step.cu_q_lens[seq]), int(step.cu_q_lens[seq + 1])
+        seq_rows = logical_rows[q_s:q_e]
+        valid = seq_rows >= 0
+        safe = np.where(valid, seq_rows, 0)
+        phys_pages = page_table[seq, safe // _PAGE_SIZE]
+        mapped = phys_pages * _PAGE_SIZE + (safe % _PAGE_SIZE)
+        out[q_s:q_e] = np.where(valid, mapped, -1)
+    return out
 
 
 class TestDsaIndexTopk(CustomTestCase):
@@ -523,6 +543,83 @@ class TestDsaIndexTopk(CustomTestCase):
                     reference_scores=False,
                 )
                 self._assert_prefill_split_exact(step, tps=(32, 8))
+
+    def test_physical_slots_match_mapped_logical_selection(self):
+        cases = [
+            (
+                "extend",
+                _build_step(
+                    lens=[(48, 700), (48, 120), (32, 32)],
+                    token_bucket=128,
+                    is_decode=False,
+                ),
+                dict(decode_query_size=1, segments="mixed", key_store="pallas"),
+            ),
+            (
+                "decode",
+                _build_step(
+                    lens=[(1, 900), (1, 37)],
+                    token_bucket=4,
+                    is_decode=True,
+                    padded_rows=2,
+                ),
+                dict(decode_query_size=1, segments="decode", key_store="pallas"),
+            ),
+            (
+                "verify",
+                _build_step(
+                    lens=[(4, 900), (4, 37)],
+                    token_bucket=16,
+                    is_decode=True,
+                    padded_rows=2,
+                    padded_q_len=4,
+                ),
+                dict(decode_query_size=4, segments="decode", key_store="pallas"),
+            ),
+        ]
+        for name, step, kwargs in cases:
+            with self.subTest(name):
+                logical_rows, logical_cache = _run(step, **kwargs)
+                phys_rows, phys_cache = _run(step, output_physical_slots=True, **kwargs)
+                np.testing.assert_array_equal(phys_cache, logical_cache)
+                np.testing.assert_array_equal(
+                    phys_rows, _map_step_rows_to_physical(step, logical_rows)
+                )
+
+    def test_physical_slots_token_split_is_bit_identical(self):
+        mixed_step = msgspec.structs.replace(
+            _build_step(
+                lens=[(1, 900), (1, 37), (1, 500), (1, 300), (124, 2000)],
+                token_bucket=128,
+                is_decode=False,
+                reference_scores=False,
+            ),
+            distribution=np.array([4, 4, 5], np.int32),
+        )
+        long_step = _build_step(
+            lens=[(64, 40000), (64, 300)],
+            token_bucket=128,
+            is_decode=False,
+            reference_scores=False,
+        )
+        for name, step, tp, segments in [
+            ("mixed", mixed_step, 4, "all"),
+            ("long_partitioned", long_step, 2, "mixed"),
+        ]:
+            with self.subTest(name):
+                logical_rows, logical_cache = _run(step, segments=segments)
+                expected_phys = _map_step_rows_to_physical(step, logical_rows)
+                full_phys, full_cache = _run(
+                    step, segments=segments, output_physical_slots=True
+                )
+                split_phys, split_caches = _run_token_split(
+                    step, tp=tp, segments=segments, output_physical_slots=True
+                )
+                np.testing.assert_array_equal(full_cache, logical_cache)
+                np.testing.assert_array_equal(full_phys, expected_phys)
+                np.testing.assert_array_equal(split_phys, expected_phys)
+                for cache in split_caches:
+                    np.testing.assert_array_equal(cache, logical_cache)
 
 
 if __name__ == "__main__":

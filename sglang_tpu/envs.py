@@ -412,6 +412,13 @@ class TpuEnvs:
     # one Pallas kernel (attention/pallas/dsa_key_store.py, same bytes as the
     # XLA path); False keeps the XLA whole-row scatter for every batch.
     SGLANG_TPU_DSA_PALLAS_KEY_STORE = EnvBool(True)
+    # Plain DSA indexer (index kpool 1): emit flat physical KV cache slots
+    # (page * page_size + offset) on SparseCore and skip the TensorCore
+    # page-table lookup in sparse MLA attention; False keeps sequence-local
+    # positions. Automatically disabled when a configured path requires
+    # sequence-local positions (pooled indexer, q-block prefill, DCP, or top-k
+    # capture).
+    SGLANG_TPU_DSA_PHYSICAL_TOPK = EnvBool(True)
     # SparseCore top-k (dsv4/sparsecore_topk.py): when every row's valid prefix fits
     # one slice, run a single pass over the narrowest 4096-wide bucket instead of the
     # partitioned top-k; long-context pools pad rows to the max context. Selects the

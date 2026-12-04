@@ -204,6 +204,7 @@ def dsa_indexer_step(
     segments: str = "all",
     key_store: str = "xla",
     row_count: int = 0,
+    output_physical_slots: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Store this step's index keys, then pick the top-k keys for each query.
 
@@ -231,10 +232,16 @@ def dsa_indexer_step(
     Each row equals the same row of an unsplit call (rows past the batch are
     ``-1``); the caller assembles the slices of the TP ranks.
 
+    ``output_physical_slots`` maps each selected sequence-local position ``pos``
+    on SparseCore to its flat KV cache slot ``page * page_size + pos % page_size``
+    before writing ``topk_indices``, so downstream sparse attention skips its
+    TensorCore page-table lookup.
+
     Returns ``(topk_indices, cache_k)``:
 
     * ``topk_indices``: ``i32[max_num_tokens, topk]``. Each row lists the
-      chosen positions, counted from the start of the token's own sequence.
+      chosen positions, counted from the start of the token's own sequence (or
+      flat cache slots when ``output_physical_slots`` is set).
       The chosen positions come first, in no particular order, and the rest of
       the row is ``-1``. A token with at most ``topk`` keys gets all of them.
     * ``cache_k``: the cache with this step's keys stored.
@@ -275,6 +282,7 @@ def dsa_indexer_step(
         segments=segments,
         enable_early_exit=False,
         kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
+        output_physical_slots=output_physical_slots,
         **(
             dict(row_start=row_start.reshape(()), row_count=row_count)
             if row_count
