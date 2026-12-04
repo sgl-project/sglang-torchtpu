@@ -171,6 +171,109 @@ def _can_use_bridge_qkv_epi(
     return bool(fn is not None and fn(attn_mod.attn, forward_batch))
 
 
+def _parse_duo_layer_ordinals(spec: str, num_full_layers: int) -> set[int]:
+    """Parse Full-layer 0-based ordinals (supports ``+``, ``-``, ``.``, ``:``, and ``a..b`` ranges)."""
+    out: set[int] = set()
+    # Replace ``..`` temporarily with a range sentinel so single ``.`` acts as a separator.
+    marked = spec.replace("..", "\x00")
+    for ch in ("+", "-", ".", ":"):
+        marked = marked.replace(ch, " ")
+    for item in marked.split():
+        if "\x00" in item:
+            lo_s, hi_s = item.split("\x00", 1)
+            if lo_s.isdigit() and hi_s.isdigit():
+                lo, hi = int(lo_s), int(hi_s)
+                if hi < lo:
+                    lo, hi = hi, lo
+                for idx in range(lo, hi + 1):
+                    if num_full_layers <= 0 or 0 <= idx < num_full_layers:
+                        out.add(idx)
+        elif item.isdigit():
+            idx = int(item)
+            if num_full_layers <= 0 or 0 <= idx < num_full_layers:
+                out.add(idx)
+    return out
+
+
+def _resolve_step_c_layer_rpa_mode(
+    raw_mode_str: str,
+    *,
+    is_swa: bool,
+    full_layer_ord: Optional[int],
+    num_full_layers: int,
+) -> str:
+    """Resolve effective per-layer ``rpa_mode_str`` with opt-in DuoAttention layer selection.
+
+    Preserves ``raw_mode_str`` verbatim when no Duo tokens appear. Supports
+    ``dec-rpa-w55`` tokens (``duo2k``, ``duo1k``, ``duos<N>``, ``duow<N>``) plus
+    optional Full-layer selectors (``duokeep=<indices>``, ``duodrop=<indices>``,
+    ``duomid5``, ``duomid7``). SWA layers and kept-dense Full layers strip Duo
+    tokens so they stay unchanged.
+    """
+    raw = str(raw_mode_str).strip()
+    if not raw or "duo" not in raw.lower():
+        return raw
+
+    raw_parts: list[str] = []
+    for comma_seg in raw.split(","):
+        for seg in comma_seg.split("_"):
+            s = seg.strip()
+            if s:
+                raw_parts.append(s)
+
+    base_parts: list[str] = []
+    duo_parts: list[str] = []
+    keep_set: Optional[set[int]] = None
+    drop_set: Optional[set[int]] = None
+    mid_keep_count = 0
+
+    for tok in raw_parts:
+        tl = tok.lower()
+        if tl in ("duomid5", "duonmid5"):
+            mid_keep_count = 5
+            continue
+        if tl in ("duomid7", "duonmid7"):
+            mid_keep_count = 7
+            continue
+        if tl.startswith("duokeep"):
+            spec = tl[len("duokeep") :].lstrip("=:")
+            parsed = _parse_duo_layer_ordinals(spec, num_full_layers)
+            keep_set = parsed if keep_set is None else (keep_set | parsed)
+            continue
+        if tl.startswith("duodrop"):
+            spec = tl[len("duodrop") :].lstrip("=:")
+            parsed = _parse_duo_layer_ordinals(spec, num_full_layers)
+            drop_set = parsed if drop_set is None else (drop_set | parsed)
+            continue
+        if (
+            tl in ("duo2k", "duo1k")
+            or (tl.startswith("duos") and tl[4:].isdigit())
+            or (tl.startswith("duow") and tl[4:].isdigit())
+        ):
+            duo_parts.append(tok)
+            continue
+        base_parts.append(tok)
+
+    if is_swa or not duo_parts:
+        return ",".join(base_parts)
+
+    use_duo = True
+    if full_layer_ord is not None:
+        if keep_set is not None and full_layer_ord in keep_set:
+            use_duo = False
+        if drop_set is not None and full_layer_ord not in drop_set:
+            use_duo = False
+        if mid_keep_count > 0 and num_full_layers > mid_keep_count:
+            mid_lo = (num_full_layers - mid_keep_count) // 2
+            mid_hi = mid_lo + mid_keep_count
+            if mid_lo <= full_layer_ord < mid_hi:
+                use_duo = False
+    elif drop_set is not None:
+        use_duo = False
+
+    return ",".join([*base_parts, *duo_parts] if use_duo else base_parts)
+
+
 def _as_1d_fp8_scale(scale: torch.Tensor) -> torch.Tensor:
     """Materialize FP8 weight scale as a fresh 1D ``(N,) float32`` storage-owned tensor.
 
@@ -709,6 +812,17 @@ class MuseSparkAttention(nn.Module):
         # Shared across layers; NoPE layers (theta 0) skip it.
         self.rotary_emb = rotary_emb if config.layer_rope_theta[layer_idx] > 0 else None
         sliding = config.layer_types[layer_idx] == "sliding_attention"
+        full_layers = [
+            idx
+            for idx, lt in enumerate(config.layer_types)
+            if lt != "sliding_attention"
+        ]
+        self._w9_full_layer_ord: Optional[int] = (
+            full_layers.index(layer_idx)
+            if (not sliding and layer_idx in full_layers)
+            else None
+        )
+        self._w9_num_full_layers: int = len(full_layers)
         self.attn = RadixAttention(
             self.num_heads,
             self.head_dim,
@@ -3853,12 +3967,17 @@ class MuseSparkDecoderLayer(nn.Module):
 
         backend = _resolve_decode_attn_backend(forward_batch)
         md = getattr(backend, "forward_metadata", None) if backend is not None else None
-        rpa_mode_str = str(tpu_envs.SGLANG_TPU_RPA_V3_DECODE_FAST.get()).strip()
         sw = getattr(next_layer_attn.attn, "sliding_window_size", None)
         if sw is not None and sw <= 0:
             sw = None
         elif sw is not None:
             sw = int(sw) + 1
+        rpa_mode_str = _resolve_step_c_layer_rpa_mode(
+            str(tpu_envs.SGLANG_TPU_RPA_V3_DECODE_FAST.get()).strip(),
+            is_swa=(sw is not None),
+            full_layer_ord=getattr(next_layer_attn, "_w9_full_layer_ord", None),
+            num_full_layers=getattr(next_layer_attn, "_w9_num_full_layers", 0),
+        )
         lc_swa_step_c = bool(tpu_envs.SGLANG_TPU_MUSE_MK_STEP_C_LC_SWA.get())
         lc_full_step_c = bool(tpu_envs.SGLANG_TPU_MUSE_MK_STEP_C_LC_FULL.get())
         has_shared_lc = md is not None and (
@@ -4476,12 +4595,17 @@ class MuseSparkDecoderLayer(nn.Module):
 
                 backend = _resolve_decode_attn_backend(forward_batch)
                 md = getattr(backend, "forward_metadata", None) if backend is not None else None
-                rpa_mode_str = str(tpu_envs.SGLANG_TPU_RPA_V3_DECODE_FAST.get()).strip()
                 sw = getattr(next_layer_attn.attn, "sliding_window_size", None)
                 if sw is not None and sw <= 0:
                     sw = None
                 elif sw is not None:
                     sw = int(sw) + 1
+                rpa_mode_str = _resolve_step_c_layer_rpa_mode(
+                    str(tpu_envs.SGLANG_TPU_RPA_V3_DECODE_FAST.get()).strip(),
+                    is_swa=(sw is not None),
+                    full_layer_ord=getattr(next_layer_attn, "_w9_full_layer_ord", None),
+                    num_full_layers=getattr(next_layer_attn, "_w9_num_full_layers", 0),
+                )
                 lc_swa_step_c = bool(tpu_envs.SGLANG_TPU_MUSE_MK_STEP_C_LC_SWA.get())
                 lc_full_step_c = bool(tpu_envs.SGLANG_TPU_MUSE_MK_STEP_C_LC_FULL.get())
                 has_shared_lc = (
@@ -6360,12 +6484,17 @@ class MuseSparkTextModel(nn.Module):
 
         backend = _resolve_decode_attn_backend(forward_batch)
         md = getattr(backend, "forward_metadata", None) if backend is not None else None
-        rpa_mode_str = str(tpu_envs.SGLANG_TPU_RPA_V3_DECODE_FAST.get()).strip()
         sw = getattr(l0_attn.attn, "sliding_window_size", None)
         if sw is not None and sw <= 0:
             sw = None
         elif sw is not None:
             sw = int(sw) + 1
+        rpa_mode_str = _resolve_step_c_layer_rpa_mode(
+            str(tpu_envs.SGLANG_TPU_RPA_V3_DECODE_FAST.get()).strip(),
+            is_swa=(sw is not None),
+            full_layer_ord=getattr(l0_attn, "_w9_full_layer_ord", None),
+            num_full_layers=getattr(l0_attn, "_w9_num_full_layers", 0),
+        )
         lc_swa_step_c = bool(tpu_envs.SGLANG_TPU_MUSE_MK_STEP_C_LC_SWA.get())
         lc_full_step_c = bool(tpu_envs.SGLANG_TPU_MUSE_MK_STEP_C_LC_FULL.get())
         has_shared_lc = md is not None and (
@@ -6786,7 +6915,6 @@ class MuseSparkTextModel(nn.Module):
             ctx_a["dense2"] != ctx_b["dense2"]
             or ctx_a["bd4"] != ctx_b["bd4"]
             or (ctx_a["kv_layer_idx"] is None) != (ctx_b["kv_layer_idx"] is None)
-            or ctx_a["rpa_mode_str"] != ctx_b["rpa_mode_str"]
         ):
             return None
         use_tp2_wo = (
@@ -8341,30 +8469,49 @@ class MuseSparkForConditionalGeneration(nn.Module):
                     step_c_flag = getattr(
                         tpu_envs, "SGLANG_TPU_MUSE_DECODE_STEP_C_SUPERKERNEL", None
                     )
-                    rpa_m = str(tpu_envs.SGLANG_TPU_RPA_V3_DECODE_FAST.get()).strip()
+                    rpa_m_raw = str(tpu_envs.SGLANG_TPU_RPA_V3_DECODE_FAST.get()).strip()
                     bd4_flag = getattr(tpu_envs, "SGLANG_TPU_KV_PACK_BD4", None)
                     step_c_bd4 = bool(warm_tp == 16 and bd4_flag is not None and bd4_flag.get())
+                    rpa_mode_variants: list[str] = []
+                    if rpa_m_raw:
+                        for layer_idx in range(self.start_layer, self.end_layer):
+                            attn_m = self.model.layers[layer_idx].self_attn
+                            sw_raw = getattr(attn_m.attn, "sliding_window_size", None)
+                            rm_lyr = _resolve_step_c_layer_rpa_mode(
+                                rpa_m_raw,
+                                is_swa=(sw_raw is not None and sw_raw > 0),
+                                full_layer_ord=getattr(attn_m, "_w9_full_layer_ord", None),
+                                num_full_layers=getattr(attn_m, "_w9_num_full_layers", 0),
+                            )
+                            if rm_lyr and rm_lyr not in rpa_mode_variants:
+                                rpa_mode_variants.append(rm_lyr)
+                        if not rpa_mode_variants:
+                            rpa_mode_variants.append(rpa_m_raw)
                     step_c_cfgs = (
-                        (
-                            (False, False, rpa_m),
-                            (False, True, rpa_m),
-                            (True, False, rpa_m),
-                            (True, True, rpa_m),
-                            *(
-                                (
-                                    (False, False, rpa_m, True),
-                                    (True, False, rpa_m, True),
-                                )
-                                if step_c_bd4
-                                else ()
-                            ),
+                        tuple(
+                            cfg_row
+                            for rpa_m in rpa_mode_variants
+                            for cfg_row in (
+                                (False, False, rpa_m),
+                                (False, True, rpa_m),
+                                (True, False, rpa_m),
+                                (True, True, rpa_m),
+                                *(
+                                    (
+                                        (False, False, rpa_m, True),
+                                        (True, False, rpa_m, True),
+                                    )
+                                    if step_c_bd4
+                                    else ()
+                                ),
+                            )
                         )
                         if (
                             ((eff_b1_moe_b2_super and all_chip_sh_ready) or all_rep_ready)
                             and eff_bridge_qkv_epi
                             and step_c_flag is not None
                             and bool(step_c_flag.get())
-                            and rpa_m
+                            and rpa_m_raw
                         )
                         else ()
                     )
@@ -8372,6 +8519,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                         tpu_envs, "SGLANG_TPU_MUSE_DECODE_STEP_C_K2", None
                     )
                     step_c_k2_cfgs: list[tuple] = []
+                    hetero_k2_cfgs: list[tuple] = []
                     if (
                         step_c_cfgs
                         and step_c_k2_flag is not None
@@ -8397,6 +8545,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                                         "_w9_step_c_vecs_f32_rep", vc_rep, persistent=False
                                     )
                         seen_k2_pairs: set[tuple] = set()
+                        seen_hetero_k2: set[tuple] = set()
                         for layer_idx in range(self.start_layer, max(self.start_layer, self.end_layer - 2)):
                             lyr_a = self.model.layers[layer_idx]
                             lyr_b = self.model.layers[layer_idx + 1]
@@ -8416,6 +8565,18 @@ class MuseSparkForConditionalGeneration(nn.Module):
                             sw_a = (int(sw_a_raw) + 1) if (sw_a_raw is not None and sw_a_raw > 0) else None
                             sw_b_raw = getattr(na_b.attn, "sliding_window_size", None)
                             sw_b = (int(sw_b_raw) + 1) if (sw_b_raw is not None and sw_b_raw > 0) else None
+                            rm_a = _resolve_step_c_layer_rpa_mode(
+                                rpa_m_raw,
+                                is_swa=(sw_a is not None),
+                                full_layer_ord=getattr(na_a, "_w9_full_layer_ord", None),
+                                num_full_layers=getattr(na_a, "_w9_num_full_layers", 0),
+                            )
+                            rm_b = _resolve_step_c_layer_rpa_mode(
+                                rpa_m_raw,
+                                is_swa=(sw_b is not None),
+                                full_layer_ord=getattr(na_b, "_w9_full_layer_ord", None),
+                                num_full_layers=getattr(na_b, "_w9_num_full_layers", 0),
+                            )
                             ra_flag = na_a.rotary_emb is not None
                             rb_flag = na_b.rotary_emb is not None
                             meta_combos = (
@@ -8425,9 +8586,15 @@ class MuseSparkForConditionalGeneration(nn.Module):
                             )
                             for has_pg_b, has_dist_b in meta_combos:
                                 item = (ra_flag, rb_flag, has_pg_b, has_dist_b, sw_a, sw_b, sc_cfg)
-                                if item not in seen_k2_pairs:
-                                    seen_k2_pairs.add(item)
-                                    step_c_k2_cfgs.append(item)
+                                if rm_a == rm_b:
+                                    if item not in seen_k2_pairs:
+                                        seen_k2_pairs.add(item)
+                                        step_c_k2_cfgs.append(item)
+                                else:
+                                    h_item = (rm_a, rm_b, *item)
+                                    if h_item not in seen_hetero_k2:
+                                        seen_hetero_k2.add(h_item)
+                                        hetero_k2_cfgs.append(h_item)
                     l0_sa = (
                         self.model.layers[self.start_layer].self_attn
                         if self.start_layer < self.end_layer
@@ -8458,6 +8625,57 @@ class MuseSparkForConditionalGeneration(nn.Module):
                         step_c_configs=step_c_cfgs,
                         step_c_k2_configs=step_c_k2_cfgs,
                     )
+                    if hetero_k2_cfgs:
+                        from sglang_tpu.muse_megakernel.decode.b1_moe_ops import (
+                            get_b1_moe_b2_rpad_k2_chip_sharded_op,
+                            get_b1_moe_b2_rpad_k2_replicated_b16_op,
+                        )
+
+                        seen_sc_lidx_pack: set[tuple] = set()
+                        for sc_item in step_c_cfgs:
+                            has_lidx = bool(sc_item[0])
+                            eff_bd4 = len(sc_item) == 4 and bool(sc_item[3])
+                            eff_d2 = bool(sc_item[1]) and not eff_bd4
+                            key_p = (has_lidx, eff_d2, eff_bd4)
+                            if key_p in seen_sc_lidx_pack:
+                                continue
+                            seen_sc_lidx_pack.add(key_p)
+                            for num_rep, has_spec, cost_mode, bf16_rtr in super_cfgs:
+                                for (
+                                    rm_a,
+                                    rm_b,
+                                    ra_flag,
+                                    rb_flag,
+                                    has_pg_b,
+                                    has_dist_b,
+                                    sw_a,
+                                    sw_b,
+                                    sc_cfg,
+                                ) in hetero_k2_cfgs:
+                                    k2_kw = dict(
+                                        bf16_router=bf16_rtr,
+                                        num_replicas=num_rep,
+                                        has_spec_slot=has_spec,
+                                        replica_cost_mode=cost_mode,
+                                        has_rope_a=ra_flag,
+                                        has_rope_b=rb_flag,
+                                        has_page_indices_b=has_pg_b,
+                                        has_distribution_b=has_dist_b,
+                                        has_free_params=has_free_params,
+                                        has_layer_idx=has_lidx,
+                                        kv_pack_dense2=eff_d2,
+                                        kv_pack_bd4=eff_bd4,
+                                        rpa_mode_str_a=rm_a,
+                                        rpa_mode_str_b=rm_b,
+                                        rpa_sliding_window_a=sw_a,
+                                        rpa_sliding_window_b=sw_b,
+                                        scalar_cfg=sc_cfg,
+                                    )
+                                    get_b1_moe_b2_rpad_k2_chip_sharded_op(warm_tp, **k2_kw)
+                                    if all_rep_ready:
+                                        get_b1_moe_b2_rpad_k2_replicated_b16_op(
+                                            warm_tp, **k2_kw
+                                        )
                 else:
                     can_fuse_l0_base = False
                     step_c_k2_cfgs = []

@@ -309,7 +309,11 @@ def _build_rpad_scope_plan(
     state_rows = q_heads * max(sh_grp, rg_grp)
     short_cfg, short_cap = (
         (None, 0)
-        if (replicated or (short_full_cap is not None and short_full_cap <= 0))
+        if (
+            replicated
+            or (short_full_cap is not None and short_full_cap <= 0)
+            or getattr(cfg_rpa, "duo_sink_tokens", 0) > 0
+        )
         else resolve_step_c_short_full_plan(
             rpa_mode_str,
             rpa_cfg=cfg_rpa,
@@ -2121,6 +2125,10 @@ def _k2_chip_sharded_3scope_kernel(
                     pltpu.make_async_copy(lay["w_qkv_hbm"], w_qkv_outer, w_qkv_sem.at[0]).start()
                 if step_b3_hoist_w_gate:
                     pltpu.make_async_copy(lay["w_gate_hbm"], w_gate_outer, w_gate_sem.at[0]).start()
+                # Defer Scope-2 cross-chip barrier wait until right before MoE RS so both
+                # zero_and_pack, local experts, and Scope-3 HBM DMA launches overlap any skew
+                # while keeping wait_entry_barrier=False (preserves pipe_pair_cast).
+                _wait_barrier(world_size)
 
             def _run_b3_scope2(*s2_refs) -> None:
                 o_it_s2 = iter(moe_outer_refs)
@@ -2157,7 +2165,6 @@ def _k2_chip_sharded_3scope_kernel(
                     batch_size=rows,
                     cfg=cfg,
                 )
-                _wait_barrier(world_size)
                 run_muse_sparse_experts_and_rs_from_vmem(
                     me,
                     None,

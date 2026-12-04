@@ -3505,6 +3505,7 @@ def resolve_step_c_short_full_plan(
         eff_cap <= 0
         or (kv_pack_dense2 and pages_per_seq > 32)
         or sliding_window is not None
+        or getattr(rpa_cfg, "duo_sink_tokens", 0) > 0
         or (one_block_per_seq and rpa_cfg.loop_kind != "w7auto")
         or shared_group_size != 0
         or rpa_cfg.loop_kind not in ("ring4k", "w7auto")
@@ -3642,7 +3643,11 @@ def resolve_step_c_rpa_plan(
     one_block_per_seq = (
         False
         if cfg_rpa.loop_kind == "ring4k"
-        else (True if sliding_window is not None else (pages_per_seq <= cfg_rpa.max_ring_pages))
+        else (
+            True
+            if (sliding_window is not None or getattr(cfg_rpa, "duo_sink_tokens", 0) > 0)
+            else (pages_per_seq <= cfg_rpa.max_ring_pages)
+        )
     )
     if eff_b > 64 and kv_pack_dense2 and not allow_large_b:
         return cfg_rpa, one_block_per_seq, cfg_rpa.max_ring_pages, False, False
