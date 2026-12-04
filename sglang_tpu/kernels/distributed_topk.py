@@ -443,6 +443,7 @@ def _xor_candidates(
         cand_ids_ref,
         send_sems,
         recv_sems,
+        loc_sems,
         in_sems,
         in_buf,
         v_buf,
@@ -497,12 +498,12 @@ def _xor_candidates(
             pltpu.make_async_copy(
                 v_buf.at[isl],
                 cand_vals_ref.at[me, pl.ds(t0, _TOKEN_BLOCK), :],
-                recv_sems.at[0],
+                loc_sems.at[sv_idx],
             ).start()
             pltpu.make_async_copy(
                 i_buf.at[isl],
                 cand_ids_ref.at[me, pl.ds(t0, _TOKEN_BLOCK), :],
-                recv_sems.at[1],
+                loc_sems.at[si_idx],
             ).start()
             for d in hop_ds:
                 peer = lax.bitwise_xor(me, jnp.int32(d))
@@ -524,13 +525,21 @@ def _xor_candidates(
                 ).start()
 
         def _wait_sends(isl: int) -> None:
+            sv_idx = 2 * isl
+            si_idx = 2 * isl + 1
+            pltpu.make_async_copy(
+                v_buf.at[isl], v_buf.at[isl], loc_sems.at[sv_idx]
+            ).wait()
+            pltpu.make_async_copy(
+                i_buf.at[isl], i_buf.at[isl], loc_sems.at[si_idx]
+            ).wait()
             if world_size <= 1:
                 return
             sv = pltpu.make_async_copy(
-                v_buf.at[isl], v_buf.at[isl], send_sems.at[2 * isl]
+                v_buf.at[isl], v_buf.at[isl], send_sems.at[sv_idx]
             )
             si = pltpu.make_async_copy(
-                i_buf.at[isl], i_buf.at[isl], send_sems.at[2 * isl + 1]
+                i_buf.at[isl], i_buf.at[isl], send_sems.at[si_idx]
             )
             for _ in range(world_size - 1):
                 sv.wait()
@@ -604,19 +613,20 @@ def _xor_candidates(
 
             lax.fori_loop(0, n_tiles, _single_step, None)
 
-        tv = pltpu.make_async_copy(
-            cand_vals_ref.at[0, pl.ds(0, _TOKEN_BLOCK), :],
-            cand_vals_ref.at[0, pl.ds(0, _TOKEN_BLOCK), :],
-            recv_sems.at[0],
-        )
-        ti_r = pltpu.make_async_copy(
-            cand_ids_ref.at[0, pl.ds(0, _TOKEN_BLOCK), :],
-            cand_ids_ref.at[0, pl.ds(0, _TOKEN_BLOCK), :],
-            recv_sems.at[1],
-        )
-        for _ in range(n_tiles * world_size):
-            tv.wait()
-            ti_r.wait()
+        if world_size > 1:
+            tv = pltpu.make_async_copy(
+                cand_vals_ref.at[0, pl.ds(0, _TOKEN_BLOCK), :],
+                cand_vals_ref.at[0, pl.ds(0, _TOKEN_BLOCK), :],
+                recv_sems.at[0],
+            )
+            ti_r = pltpu.make_async_copy(
+                cand_ids_ref.at[0, pl.ds(0, _TOKEN_BLOCK), :],
+                cand_ids_ref.at[0, pl.ds(0, _TOKEN_BLOCK), :],
+                recv_sems.at[1],
+            )
+            for _ in range(n_tiles * (world_size - 1)):
+                tv.wait()
+                ti_r.wait()
 
     candidate_shape = (world_size, padded_tokens, _DMA_WIDTH)
     vmem_mb = 48 if dbl_bytes > 20 * (1 << 20) else 32
@@ -635,6 +645,7 @@ def _xor_candidates(
         scratch_shapes=[
             pltpu.SemaphoreType.DMA((2 * nsl,)),
             pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2 * nsl,)),
             pltpu.SemaphoreType.DMA((nsl,)),
             pltpu.VMEM((nsl, _TOKEN_BLOCK, aligned_width), local_logits.dtype),
             pltpu.VMEM((nsl, _TOKEN_BLOCK, _DMA_WIDTH), local_logits.dtype),

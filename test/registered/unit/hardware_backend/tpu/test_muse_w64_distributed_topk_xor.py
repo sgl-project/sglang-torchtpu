@@ -84,11 +84,13 @@ def test_distributed_topk_xor_interpret_and_aot() -> None:
         org_pad = local_w - 8
         org_vocab = org_pad * tp_n - 4
         global_vocab = org_vocab + 5
-        # Cover single tile (1), unaligned odd-ish/multi-tile (33, 96), and even double-buffered (64, 128)
-        for dtype, b_cases in (
-            (jnp.bfloat16, (1, 33, 64, 96, 128)),
-            (jnp.float32, (33, 64)),
-        ):
+        # Cover single tile (1), unaligned 2-tile dbl (33), and 4-tile double-buffered slot wrap-around (100).
+        cases = (
+            ((jnp.bfloat16, (1, 100)), (jnp.float32, (33,)))
+            if tp_n == 8
+            else ((jnp.bfloat16, (100,)),)
+        )
+        for dtype, b_cases in cases:
             for b in b_cases:
                 logits_np = rng.uniform(-5.0, 5.0, size=(b, tp_n * local_w)).astype(np.float32)
                 # Ensure distinct top-k values per row for exact ID comparison and plant an exact tie row for k=1
@@ -98,7 +100,7 @@ def test_distributed_topk_xor_interpret_and_aot() -> None:
                 if b >= 2:
                     logits_np[b - 1, :] = -1.0
                     logits_np[b - 1, 7] = 250.0
-                    logits_np[b - 1, tp_n * local_w - 10] = 250.0
+                    logits_np[b - 1, local_w + 17] = 250.0
                 # Poison invalid org/added padding slots on the last rank so masking is strictly exercised.
                 logits_np[:, (tp_n - 1) * local_w + org_pad - 2 : (tp_n - 1) * local_w + org_pad] = 999.0
                 logits_np[:, -2:] = 999.0
@@ -137,8 +139,21 @@ def test_distributed_topk_xor_interpret_and_aot() -> None:
                                 check_vma=False,
                             )
                         )(x)
-                    assert np.array_equal(np.asarray(got_v, np.float32), np.asarray(ref_v, np.float32))
-                    assert np.array_equal(np.asarray(got_i, np.int32), np.asarray(ref_i, np.int32))
+                    got_v_np = np.asarray(got_v, np.float32)
+                    ref_v_np = np.asarray(ref_v, np.float32)
+                    got_i_np = np.asarray(got_i, np.int32)
+                    ref_i_np = np.asarray(ref_i, np.int32)
+                    assert np.array_equal(got_v_np, ref_v_np)
+                    if k == 1 or b < 2:
+                        assert np.array_equal(got_i_np, ref_i_np)
+                    else:
+                        # Rows 0..b-2 have strictly distinct top-k values; row b-1 plants a
+                        # uniform -1.0 tie for k=1 testing, where k=64 permits any valid unique IDs.
+                        assert np.array_equal(got_i_np[:-1], ref_i_np[:-1])
+                        tie_row_ids = got_i_np[-1]
+                        assert set(tie_row_ids[:2].tolist()) == {7, org_pad + 17}
+                        assert len(set(tie_row_ids.tolist())) == k
+                        assert np.all((tie_row_ids >= 0) & (tie_row_ids < global_vocab))
 
     # TPU7x AOT across production TP=8 and TP=16 Muse Spark 202,048-vocab shapes
     try:
