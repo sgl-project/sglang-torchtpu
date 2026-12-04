@@ -454,7 +454,17 @@ class TestWanChunkedDecode(unittest.TestCase):
             stage = DecodingStage(vae)
         latents = torch.randn(1, 4, 6, 2, 3, generator=torch.Generator().manual_seed(7))
         runs = _FrameRuns()
-        with patch.dict(os.environ, {_CHUNK_ENV: "3"}), torch.no_grad():
+        with (
+            patch.dict(os.environ, {_CHUNK_ENV: "3"}),
+            # decode_raw moves the latents to the local device; the tiny VAE is
+            # on the host CPU, also on a TPU host.
+            patch(
+                "sglang.multimodal_gen.runtime.pipelines_core.stages.decoding."
+                "get_local_torch_device",
+                return_value=torch.device("cpu"),
+            ),
+            torch.no_grad(),
+        ):
             video = stage.decode(
                 latents, server_args, vae_dtype=torch.float32, on_frames=runs
             )
