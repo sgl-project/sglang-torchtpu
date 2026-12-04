@@ -549,6 +549,7 @@ class RaidenPoolTransfer:
         )
         if ring_pools:
             pool_ring_engine.check_support(self, ring_pools, family)
+        self.pipeline_pool_count = self._pipeline_pool_count()
         if family is not None:
             pool_side_engine.require_bounded_staging(family)
         # One worker per pipeline stage or attention-TP rank, or per rank of
@@ -711,6 +712,9 @@ class RaidenPoolTransfer:
         self._thread_clients = threading.local()
         # Producer: a room's early parts, and this stage's closing part.
         self.early: dict[int, dict] = {}
+        # Producer: rooms whose last chunk has launched take no more early
+        # parts, so every stage cuts the same parts whenever the decode asks.
+        self.last_launched: set[int] = set()
         self.stage: dict[int, dict] = {}
         self.fence_executor = (
             concurrent.futures.ThreadPoolExecutor(
@@ -779,6 +783,14 @@ class RaidenPoolTransfer:
                 "Raiden pipeline transfer moves from a tensor-parallel prefill "
                 f"only whole pages, but {split[0]} is split across ranks."
             )
+
+    def _pipeline_pool_count(self) -> int:
+        """KV pools across every pipeline stage. A decode reports this count, not
+        its own stage's, so every prefill stage sizes the per-transfer page cap
+        alike when decode stages hold different pools."""
+        if self.manager.pp_size == 1:
+            return len(self.pools)
+        return sum(get_parallel().pp_group.all_gather_object(len(self.pools)))
 
     def _rendezvous(
         self, *, side, ring: bool = False
@@ -1047,6 +1059,7 @@ class RaidenPoolTransfer:
             if (
                 mgr.is_aborted(room)
                 or room in self.sent
+                or room in self.last_launched
                 or room in self.stage
                 or room in self.failed
             ):
@@ -1099,14 +1112,20 @@ class RaidenPoolTransfer:
         copies_per_page = max(1, pool_count * dst_attn_tp)
         return max(1, _TPU_SYNC_MAX_TRANSFER_COPIES // copies_per_page)
 
+    def _over_cap(self, room, full: list[int]) -> bool:
+        """Whether a closing transfer of ``full`` holds more than the
+        per-transfer page cap beyond the pages early parts offered."""
+        cap = self._transfer_page_cap(room)
+        offered = self.early.get(room, {}).get("offered", 0)
+        return bool(cap) and self.stripe is None and len(full) - offered > cap
+
     def _cap_closing(self, room, full: list[int]) -> None:
         """Offer what a closing transfer would hold beyond the per-transfer
         page cap as sequential parts of that many pages. Hold the manager's
         state lock."""
-        cap = self._transfer_page_cap(room)
-        offered = self.early.get(room, {}).get("offered", 0)
-        if not cap or self.stripe is not None or len(full) - offered <= cap:
+        if not self._over_cap(room, full):
             return
+        cap = self._transfer_page_cap(room)
         state = self.early.setdefault(room, dict(offered=0, pending=None, parts=[]))
         # Pages still gathering for an early part move with these parts.
         state["pending"] = None
@@ -1162,15 +1181,19 @@ class RaidenPoolTransfer:
         self._cap_closing(room, full)
         self.sent[room] = self._closing_entry(room, full, side, aux)
 
-    def _close_again(self, room) -> None:
-        """Close the room again once its first consumer names a prefix: a
-        stage may close before the decode's request reaches it. Nothing of the
-        room is registered or announced before that request. Hold the
-        manager's state lock."""
+    def _close_again(self, room, *, skip: int) -> None:
+        """Close the room again once its first consumer names a prefix or the
+        page cap: a stage may close before the decode's request reaches it.
+        Nothing of the room is registered or announced before that request.
+        Hold the manager's state lock."""
         item = self.sent.get(room)
         if item is None:
             return
-        self.early.pop(room, None)
+        if skip:
+            # Parts cut by a cap known at the first close hold prefix pages.
+            # Early parts never meet a prefix, and they stay so every stage
+            # cuts from the same offered pages whenever its request arrives.
+            self.early.pop(room, None)
         self._close(
             room,
             list(self.manager._prefill.send_blocks.get(room, [])),
@@ -1537,10 +1560,19 @@ class RaidenPoolTransfer:
 
     # ----- producer: closing transfer --------------------------------------
 
-    def _closing_entry(self, room, full: list[int], side: list[int], aux: bytes):
+    def _closing_entry(
+        self,
+        room,
+        full: list[int],
+        side: list[int],
+        aux: bytes,
+        *,
+        early: bool = False,
+    ):
         """The room's closing transfer: the pages its early parts left, the
-        second engine's blocks (``side``) and the first-token metadata. Hold
-        the manager's state lock."""
+        second engine's blocks (``side``) and the first-token metadata;
+        ``early`` until the result point of a share closed early. Hold the
+        manager's state lock."""
         state = self.early.get(room)
         start = state["offered"] if state else 0
         if full and start >= len(full):
@@ -1558,7 +1590,17 @@ class RaidenPoolTransfer:
             expires=time.monotonic() + self.manager._timeout_s,
             registered=False,
             replied=set(),
+            early=early,
         )
+
+    def last_chunk_launched(self, room: int) -> None:
+        """The room's last chunk launched on this stage: it takes no more early
+        parts. The last stage closes its share only at the token copy, so this
+        stops its parts where the other stages' close_early does."""
+        mgr = self.manager
+        with self.lock, mgr._state_lock:
+            if room not in mgr._aborted:
+                self.last_launched.add(room)
 
     def close_early(
         self, room: int, full: list[int], side: list[int], aux: bytes = b""
@@ -1574,8 +1616,14 @@ class RaidenPoolTransfer:
             with mgr._state_lock:
                 if room in mgr._aborted or room in self.sent or room in self.failed:
                     return
+                self.last_launched.add(room)
+                full = [int(b) for b in full]
+                if self._over_cap(room, full):
+                    # Parts cut now could be pulled while forwards still write
+                    # them; finalize_send closes the room with the cap instead.
+                    return
                 self.sent[room] = self._closing_entry(
-                    room, [int(b) for b in full], [int(b) for b in side], aux
+                    room, full, [int(b) for b in side], aux, early=True
                 )
             self._reply(room)
 
@@ -1610,6 +1658,7 @@ class RaidenPoolTransfer:
                     # Closed early: check its pages, and give a last-stage share
                     # sent without first-token metadata the result point's.
                     item = self.sent[room]
+                    item["early"] = False
                     if item["full"] != full[item["start"] :] or item["side"] != side:
                         mismatch = (
                             f"the pages registered before the result point "
@@ -1766,7 +1815,7 @@ class RaidenPoolTransfer:
                 attn_tp_rank=mgr.attn_tp_rank,
                 page_shards=self._page_shards(),
                 prefix_len=int(prefix_len),
-                pool_count=len(self.pools),
+                pool_count=self.pipeline_pool_count,
                 **pool_ring_engine.consumer_fields(self),
             )
         ).encode()
@@ -1891,8 +1940,13 @@ class RaidenPoolTransfer:
                     and self.stripe is None
                     and 0 < self._transfer_page_cap(room) < len(item["full"])
                 )
-                if skip or needs_cap:
-                    self._close_again(room)
+                if needs_cap and item["early"]:
+                    # Its pages are known only to the result point, and nothing
+                    # of it is registered before this request (_reply), so
+                    # finalize_send closes the room with the cap instead.
+                    del self.sent[room]
+                elif skip or needs_cap:
+                    self._close_again(room, skip=skip)
         for part in self.early.get(room, {}).get("parts", []):
             self._reply_part(room, part)
         if room in self.stage:
@@ -2593,6 +2647,7 @@ class RaidenPoolTransfer:
     def _forget(self, room):
         self.sent.pop(room, None)
         self.early.pop(room, None)
+        self.last_launched.discard(room)
         self.stage.pop(room, None)
         self.replies.pop(room, None)
         self.release_requests.pop(room, None)
