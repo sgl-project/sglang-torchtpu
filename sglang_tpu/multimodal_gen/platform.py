@@ -161,6 +161,7 @@ class TpuOOTPlatform(TpuPlatform):
         from sglang_tpu.multimodal_gen import wan_animate_2
 
         wan_animate_2.install_config()
+        worker.install_config_patches()
         # The compile warmup layerwise-offloads the DiT, which TPU cannot run.
         if (
             server_args.is_arg_explicitly_set("offload_during_compile")

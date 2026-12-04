@@ -11,6 +11,7 @@ def install_runtime_patches() -> None:
     import torch
 
     from sglang_tpu.multimodal_gen import (
+        hidream_o1_image,
         minimax_h3,
         minimax_h3_qk_norm_rope,
         minimax_h3_ulysses_overlap,
@@ -34,6 +35,7 @@ def install_runtime_patches() -> None:
     minimax_h3_ulysses_overlap.install()
     qwen_image21.install()
     wan_animate_2.install()
+    hidream_o1_image.install()
 
     from sglang_tpu.multimodal_gen import minimax_h3_text_warmup
 
@@ -82,6 +84,13 @@ def apply_libtpu_flags() -> None:
     appended = _override_libtpu_flags(LIBTPU_FLAGS)
     if appended:
         logger.info("diffusion worker appended libtpu flags: %s", " ".join(appended))
+
+
+def install_config_patches() -> None:
+    """Patch pipeline configs; call in the launcher, which validates with them."""
+    from sglang_tpu.multimodal_gen import hidream_o1_image
+
+    hidream_o1_image.install_config()
 
 
 def configure_compile_cache() -> None:
