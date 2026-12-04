@@ -1234,7 +1234,8 @@ def _fp8_lm_head_fused_topk64_kernel(
     b_pad, _ = x_ref.shape
     vp = w8k_hbm.shape[1]
     n_full_tiles = vp // tn
-    has_tail_512 = (vp % tn) == 512
+    tail_cols = vp % tn
+    has_tail = tail_cols > 0
     n_m = b_pad // bm_mxu
     added_width = local_width - org_vocab_padded_count
     n_grp = (128 // bm_mxu) if (use_pack_fold and bm_mxu < 128 and n_m == 1) else 1
@@ -1281,12 +1282,12 @@ def _fp8_lm_head_fused_topk64_kernel(
 
     if n_full_tiles >= 1:
         _start_w(0, jnp.int32(0), tn)
-    elif has_tail_512:
-        _start_w(0, jnp.int32(0), 512)
+    elif has_tail:
+        _start_w(0, jnp.int32(0), tail_cols)
     if n_full_tiles >= 2:
         _start_w(1, jnp.int32(1), tn)
-    elif n_full_tiles == 1 and has_tail_512:
-        _start_w(1, jnp.int32(1), 512)
+    elif n_full_tiles == 1 and has_tail:
+        _start_w(1, jnp.int32(1), tail_cols)
 
     neg_inf_8 = jnp.full((8, 128), -jnp.inf, dtype=jnp.float32)
     max_i32_8 = jnp.full((8, 128), 0x7FFFFFFF, dtype=jnp.int32)
@@ -1335,10 +1336,10 @@ def _fp8_lm_head_fused_topk64_kernel(
             @pl.when(tile_idx + 2 < n_full_tiles)
             def _pf():
                 _start_w(slot, tile_idx + 2, tn)
-            if has_tail_512:
+            if has_tail:
                 @pl.when(tile_idx + 2 == n_full_tiles)
                 def _pf_tail():
-                    _start_w(slot, tile_idx + 2, 512)
+                    _start_w(slot, tile_idx + 2, tail_cols)
 
     def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn) -> None:
         _wait_w(slot, cols_w)
@@ -1363,7 +1364,7 @@ def _fp8_lm_head_fused_topk64_kernel(
             )
             return
 
-        cur_sn = min(1024 if b_pad >= 256 else 512, cols_w)
+        cur_sn = 1024 if (b_pad >= 256 and cols_w % 1024 == 0) else 512
         cur_subs = cols_w // cur_sn
 
         def _run_sub_m(c_sub, im_idx: int, *, do_mask: bool, do_pf_after_dot: bool):
@@ -1444,12 +1445,12 @@ def _fp8_lm_head_fused_topk64_kernel(
     n_pairs = n_full_tiles // 2
     if n_pairs == 1:
         _process_tile(
-            jnp.int32(0), 0, has_next_prefetch=(n_full_tiles > 2 or has_tail_512)
+            jnp.int32(0), 0, has_next_prefetch=(n_full_tiles > 2 or has_tail)
         )
         _process_tile(
             jnp.int32(1),
             1,
-            has_next_prefetch=(n_full_tiles > 3 or (n_full_tiles == 3 and has_tail_512)),
+            has_next_prefetch=(n_full_tiles > 3 or (n_full_tiles == 3 and has_tail)),
         )
     elif n_pairs > 1:
         def _pair_body(p, _):
@@ -1460,13 +1461,13 @@ def _fp8_lm_head_fused_topk64_kernel(
 
         lax.fori_loop(0, n_pairs, _pair_body, jnp.int32(0))
     if n_full_tiles % 2 == 1:
-        _process_tile(jnp.int32(n_full_tiles - 1), 0, has_next_prefetch=has_tail_512)
-    if has_tail_512:
+        _process_tile(jnp.int32(n_full_tiles - 1), 0, has_next_prefetch=has_tail)
+    if has_tail:
         _process_tile(
             jnp.int32(n_full_tiles),
             1 if (n_full_tiles % 2 == 1) else 0,
             has_next_prefetch=False,
-            cols_w=512,
+            cols_w=tail_cols,
         )
 
     # Convert local indices -> global IDs, fold batch lanes (n_grp > 1), enforce exact min-ID col 0!
@@ -1705,7 +1706,9 @@ def fp8_lm_head_fused_topk64_jax(
         raise ValueError(f"Unsupported world_size={world_size}")
     if not 1 <= k <= MAX_DISTRIBUTED_TOP_K:
         raise ValueError(f"Expected 1 <= k <= 64, got {k}")
-    eff_tn = tn if (vp % tn == 0 or (vp >= tn and tn == 1024 and vp % 512 == 0)) else 512
+    eff_tn = _choose_eff_tn_with_tail512(
+        vp, tn, allow_tail512=True, allow_any_tail512_mult=(tn >= 2048)
+    )
     n_hops = 3 if world_size == 8 else 4
     n_recv = n_hops if use_xor_butterfly else world_size
     n_send_sems = (2 * n_hops) if use_xor_butterfly else (2 * (world_size - 1))
@@ -1766,7 +1769,7 @@ def fp8_lm_head_fused_topk64_jax(
             sem((n_hops,)) if use_xor_butterfly else sem,
         ],
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=32 * 1024**2,
+            vmem_limit_bytes=(48 if eff_tn >= 2048 else 32) * 1024**2,
             collective_id=collective_id + (8 if use_xor_butterfly else 0),
             disable_bounds_checks=True,
         ),
@@ -2433,7 +2436,8 @@ def _fp8_lm_head_gumbel_max_kernel(
     b_pad, _ = x_ref.shape
     vp = w8k_hbm.shape[1]
     n_full_tiles = vp // tn
-    has_tail_512 = (vp % tn) == 512
+    tail_cols = vp % tn
+    has_tail_512 = tail_cols == 512
     n_m = b_pad // bm_mxu
     bm_v = min(bm_mxu, 64)
     pack_bm_v = min(bm_mxu, 32)
@@ -2452,7 +2456,13 @@ def _fp8_lm_head_gumbel_max_kernel(
         global_vocab_size=global_vocab_size,
     )
     _wait_w, _prefetch_initial, _prefetch_next = _make_fp8_w_dma(
-        w8k_hbm, w_buf, w_sem, tn=tn, n_full_tiles=n_full_tiles, has_tail_512=has_tail_512
+        w8k_hbm,
+        w_buf,
+        w_sem,
+        tn=tn,
+        n_full_tiles=n_full_tiles,
+        has_tail_512=has_tail_512,
+        tail_cols=tail_cols,
     )
     _prefetch_initial()
 
@@ -2467,8 +2477,8 @@ def _fp8_lm_head_gumbel_max_kernel(
         h_u32 = h_u32 ^ lax.shift_right_logical(h_u32, jnp.uint32(16))
         u = (
             lax.shift_right_logical(h_u32, jnp.uint32(8)).astype(jnp.float32)
-            * jnp.float32(1.0 / 16777216.0)
-            + jnp.float32(0.5 / 16777216.0)
+            * jnp.float32(1.0 / 16777218.0)
+            + jnp.float32(0.5 / 16777218.0)
         )
         return -jnp.log(-jnp.log(u))
 
@@ -2488,7 +2498,7 @@ def _fp8_lm_head_gumbel_max_kernel(
         def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn, state=None):
             _wait_w(slot, cols_w)
             c_tile = pl.multiple_of(tile_idx * tn, tn)
-            cur_sn = min(1024, cols_w)
+            cur_sn = 1024 if (cols_w % 1024 == 0) else 512
             cur_subs = cols_w // cur_sn
 
             def _run_s(st, c_sub, do_mask: bool):
@@ -2537,6 +2547,7 @@ def _fp8_lm_head_gumbel_max_kernel(
             tn=tn,
             process_tile=_process_tile,
             init_state=init_state,
+            tail_cols=tail_cols,
         )
     else:
         neg_inf = jnp.full((bm_v, 128), -jnp.inf, dtype=jnp.float32)
@@ -2558,7 +2569,7 @@ def _fp8_lm_head_gumbel_max_kernel(
         def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn, state=None):
             _wait_w(slot, cols_w)
             c_tile = pl.multiple_of(tile_idx * tn, tn)
-            cur_sn = min(1024, cols_w)
+            cur_sn = 1024 if (cols_w % 1024 == 0) else 512
             cur_subs = cols_w // cur_sn
 
             def _run_sub(c_sub, do_mask: bool):
@@ -2637,6 +2648,7 @@ def _fp8_lm_head_gumbel_max_kernel(
             has_tail_512=has_tail_512,
             tn=tn,
             process_tile=_process_tile,
+            tail_cols=tail_cols,
         )
 
     _argmax_pack_and_ag(
@@ -2678,7 +2690,7 @@ def fp8_lm_head_gumbel_max_jax(
     global_vocab_size: int,
     org_vocab_padded_count: int,
     logit_scale: float = 1.0,
-    tn: int = 1024,
+    tn: int | None = None,
     collective_id: int = _DEFAULT_COLLECTIVE_ID + 4,
 ):
     """Single-kernel fused FP8 LM head + exact on-device Gumbel-max categorical sampling."""
@@ -2696,7 +2708,14 @@ def fp8_lm_head_gumbel_max_jax(
 
     b_pad = _pad_batch_pow2(tokens)
     bm_mxu = 256 if b_pad == 256 else min(b_pad, 128)
-    eff_tn = _choose_eff_tn_with_tail512(vp, tn, allow_tail512=True)
+    raw_tn = (
+        2048
+        if (local_width >= 20480 and 32 < tokens <= 128 and vp >= 2048)
+        else 1024
+    ) if tn is None else tn
+    eff_tn = _choose_eff_tn_with_tail512(
+        vp, raw_tn, allow_tail512=True, allow_any_tail512_mult=(raw_tn >= 2048)
+    )
     use_vreg_carry = (bm_mxu <= 64 and b_pad == bm_mxu)
     pack_rows = (b_pad // 128) * 8 if b_pad >= 128 else 8
     x_in = x.astype(jnp.bfloat16)
