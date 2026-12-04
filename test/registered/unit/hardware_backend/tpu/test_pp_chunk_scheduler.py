@@ -622,27 +622,88 @@ def _install_profiled_models(
 def test_devices_of_a_stage_fit_one_cost_model(monkeypatch):
     """The devices of a multi-device stage must size chunks alike even when
     they time the profile differently; diverging sizes deadlock the stage."""
-    run = _install_profiled_models(monkeypatch, ms=_profile_ms)
-    models, scheduler, policy, env = run.models, run.scheduler, run.policy, run.env
+    models = _install_profiled_models(monkeypatch, ms=_profile_ms).models
     assert all(model == models[0] for model in models)
-    # One rank's bad or differing value fails every rank after the gather,
-    # instead of leaving the others waiting in it.
-    calls = []
-    policy._run_one = lambda **kw: calls.append(kw) or 1.0
-    for knobs, match in (
+
+
+@pytest.mark.parametrize(
+    "knobs, match",
+    [
         ((-1.0, 1.0), "SLACK must be finite and nonnegative"),
         ((math.nan, 1.0), "SLACK must be finite and nonnegative"),
         ((math.inf, 1.0), "SLACK must be finite and nonnegative"),
+        (("fast", 1.0), 'SLACK="fast" is not a number'),
         ((0.1, 0.5), "SPREAD must be finite and at least 1"),
         ((0.1, math.inf), "SPREAD must be finite and at least 1"),
         ((0.1, math.nan), "SPREAD must be finite and at least 1"),
+        ((0.1, "two"), 'SPREAD="two" is not a number'),
         ((0.2, 1.0), "must be the same on every rank"),
         ((0.1, 2.0), "must be the same on every rank"),
-    ):
-        env[3] = (True, *knobs)
-        with pytest.raises(ValueError, match=match):
-            profile_and_install_cost_model(scheduler)
+    ],
+)
+def test_one_ranks_bad_chunk_env_fails_every_rank(monkeypatch, knobs, match):
+    """One rank's bad, unparsable or differing value fails every rank after the
+    gather, instead of leaving the others waiting in it."""
+    run = _install_profiled_models(monkeypatch, ms=_profile_ms)
+    calls = []
+    run.policy._run_one = lambda **kw: calls.append(kw) or 1.0
+    run.env[3] = (True, *knobs)
+    with pytest.raises(ValueError, match=match):
+        profile_and_install_cost_model(run.scheduler)
     assert not calls
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [(None, None), ("", None), ("None", None), ("3", 3.0), ("two", "two")],
+)
+def test_chunk_env_reads_unparsable_values_as_text(monkeypatch, raw, expected):
+    """get() would warn and use the default for an unparsable value; the env
+    check receives the text instead and fails startup on it."""
+    if raw is None:
+        monkeypatch.delenv("SGLANG_TPU_PP_CHUNK_SPREAD", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_TPU_PP_CHUNK_SPREAD", raw)
+    field = envs.SGLANG_TPU_PP_CHUNK_SPREAD
+    expected = field.default if expected is None else expected
+    assert pp_chunk_scheduler._strict_float_env(field) == expected
+
+
+@pytest.mark.parametrize(
+    "name, raw, match",
+    [
+        ("SGLANG_TPU_PP_CHUNK_SLACK", "fast", 'SLACK="fast" is not a number'),
+        ("SGLANG_TPU_PP_CHUNK_SPREAD", "two", 'SPREAD="two" is not a number'),
+    ],
+)
+def test_an_unparsable_chunk_env_fails_startup(monkeypatch, name, raw, match):
+    """The env this rank sends through the gather is read strictly, so an
+    unparsable slack or spread fails startup instead of running the default;
+    the bad rank still enters the gather, so a valid peer is not stranded."""
+    sent = []
+
+    def all_gather_object(out, obj, group):
+        # This rank's step-target view or env, next to a valid peer's.
+        sent.append(obj)
+        peer = (True, 0.1, 2.0) if isinstance(obj[0], bool) else (None, None)
+        out[:] = [obj, peer]
+
+    monkeypatch.delenv("SGLANG_TPU_PP_CHUNK_TARGET_MS", raising=False)
+    monkeypatch.delenv("SGLANG_TPU_PP_CHUNK_SLACK", raising=False)
+    monkeypatch.delenv("SGLANG_TPU_PP_CHUNK_SPREAD", raising=False)
+    monkeypatch.setenv("SGLANG_TPU_PP_DYNAMIC_CHUNKS", "1")
+    monkeypatch.setenv(name, raw)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    monkeypatch.setattr(pp_chunk_scheduler, "pipeline_prefill_is_chunked", lambda: True)
+    runner = MagicMock()
+    scheduler = NS(
+        tp_worker=NS(model_runner=runner),
+        world_group=NS(world_size=2, cpu_group=(0, 1)),
+    )
+    with pytest.raises(ValueError, match=match):
+        profile_and_install_cost_model(scheduler)
+    assert raw in sent[-1]
+    runner.compile_policy._run_one.assert_not_called()
 
 
 def test_agreed_spread_is_installed(monkeypatch):
@@ -761,17 +822,28 @@ def test_a_step_target_set_on_every_rank_reaches_the_fit(monkeypatch, caplog):
         )
 
 
+@pytest.mark.parametrize(
+    "env",
+    [
+        [(True, -1.0, 2.0)] * 2,
+        [(True, 0.1, 2.0), (True, 0.5, 2.0)],
+        [(True, "fast", 2.0)] * 2,
+    ],
+)
+def test_a_step_target_accepts_any_slack(env):
+    """A fixed step target ignores the slack, so a negative, differing or
+    unparsable slack passes and none is returned."""
+    target = [(100.0, None)] * 2
+    assert pp_chunk_scheduler._check_chunk_env(env, target) == (None, 2.0, 100.0)
+
+
 def test_a_step_target_ignores_the_slack(monkeypatch):
-    """A fixed step target ignores the slack, so with a target set a negative
-    slack and a slack the ranks disagree on both pass; the spread is still
-    checked and agreed."""
+    """With a target set the spread is still checked and agreed; without one
+    the slack is checked and agreed as before."""
     target = [(100.0, None)] * 2
     unset = [(None, None)] * 2
-    agreed = pp_chunk_scheduler._check_chunk_env([(True, -1.0, 2.0)] * 2, target)
-    assert agreed == (-1.0, 2.0, 100.0)
-    assert pp_chunk_scheduler._check_chunk_env(
-        [(True, 0.1, 2.0), (True, 0.5, 2.0)], target
-    ) == (0.1, 2.0, 100.0)
+    with pytest.raises(ValueError, match='SPREAD="two" is not a number'):
+        pp_chunk_scheduler._check_chunk_env([(True, 0.1, "two")] * 2, target)
     with pytest.raises(
         ValueError, match="^SGLANG_TPU_PP_CHUNK_SPREAD must be the same"
     ):
@@ -828,9 +900,12 @@ def test_dynamic_chunks_mismatch_fails_every_rank_with_a_step_target(monkeypatch
 
 def test_dynamic_chunks_off_leaves_the_step_target_unchecked(monkeypatch):
     """With dynamic chunks off on every rank nothing reads the step target, so a
-    malformed or rank-local value does not fail startup; with them on it does."""
+    malformed or rank-local value, or an unparsable slack or spread, does not
+    fail startup; with them on it does."""
     bad = [(None, "not a valid float"), (100.0, None)]
     assert pp_chunk_scheduler._check_chunk_env([(False, 0.1, 2.0)] * 2, bad) is None
+    unparsable = [(False, "fast", "two")] * 2
+    assert pp_chunk_scheduler._check_chunk_env(unparsable, [(None, None)] * 2) is None
     with pytest.raises(ValueError, match="TARGET_MS: not a valid float"):
         pp_chunk_scheduler._check_chunk_env([(True, 0.1, 2.0)] * 2, bad)
     differing = [(100.0, None), (None, None)]

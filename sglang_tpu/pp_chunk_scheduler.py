@@ -257,12 +257,26 @@ def _check_target_views(views: list[tuple[float | None, str | None]]) -> float |
     return views[0][0]
 
 
+def _strict_float_env(field: Any) -> float | str:
+    """The env's float, or its raw text when that does not parse, which get()
+    would replace with the default after a warning. Unset, empty and "None"
+    give the default."""
+    raw = os.getenv(field.name)
+    if raw is None or not raw.strip() or raw == str(None):
+        return field._resolve_default()
+    try:
+        return field.parse(raw)
+    except ValueError:
+        return raw
+
+
 def _check_chunk_env(
-    values: list[tuple[bool, float, float]],
+    values: list[tuple[bool, float | str, float | str]],
     target_views: list[tuple[float | None, str | None]],
-) -> tuple[float, float, float | None] | None:
+) -> tuple[float | None, float, float | None] | None:
     """(slack, spread, step target) agreed by every rank, or None with dynamic
-    chunks off, which leaves the target unchecked since nothing reads it."""
+    chunks off, which leaves the target unchecked since nothing reads it. A
+    slack or spread a rank could not parse arrives as its raw text."""
     if len({dynamic for dynamic, _, _ in values}) > 1:
         raise ValueError(
             "SGLANG_TPU_PP_DYNAMIC_CHUNKS must be the same on every rank; ranks "
@@ -274,6 +288,10 @@ def _check_chunk_env(
     # A fixed step target ignores the slack, so only an unset target checks it.
     uses_slack = target_ms is None
     for _, slack, spread in values:
+        if uses_slack and isinstance(slack, str):
+            raise ValueError(f'SGLANG_TPU_PP_CHUNK_SLACK="{slack}" is not a number.')
+        if isinstance(spread, str):
+            raise ValueError(f'SGLANG_TPU_PP_CHUNK_SPREAD="{spread}" is not a number.')
         if uses_slack and not 0 <= slack < math.inf:
             raise ValueError(
                 "SGLANG_TPU_PP_CHUNK_SLACK must be finite and nonnegative."
@@ -293,12 +311,13 @@ def _check_chunk_env(
             f"{names} must be the same on every rank; ranks that size steps "
             "differently deadlock the pipeline."
         )
-    return (*values[0][1:], target_ms)
+    # The slack is None with a target, which ignores it.
+    return (values[0][1] if uses_slack else None, values[0][2], target_ms)
 
 
 def _agreed_chunk_env(
     world_group: Any, target_views: list[tuple[float | None, str | None]]
-) -> tuple[float, float, float | None] | None:
+) -> tuple[float | None, float, float | None] | None:
     # Gathered before profiling and checked on the gathered values, so a rank
     # with a different env fails with its peers instead of leaving them waiting.
     values = [None] * world_group.world_size
@@ -306,8 +325,8 @@ def _agreed_chunk_env(
         values,
         (
             envs.SGLANG_TPU_PP_DYNAMIC_CHUNKS.get(),
-            envs.SGLANG_TPU_PP_CHUNK_SLACK.get(),
-            envs.SGLANG_TPU_PP_CHUNK_SPREAD.get(),
+            _strict_float_env(envs.SGLANG_TPU_PP_CHUNK_SLACK),
+            _strict_float_env(envs.SGLANG_TPU_PP_CHUNK_SPREAD),
         ),
         group=world_group.cpu_group,
     )

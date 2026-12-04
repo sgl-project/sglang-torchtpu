@@ -139,7 +139,7 @@ class StepCostModel:
     def fit(
         cls,
         stage_samples: list[list[tuple[int, int, float]]],
-        slack: float,
+        slack: float | None,
         granularity: int,
         schedule: tuple[int, int, int] | None = None,
         target_ms: float | None = None,
@@ -155,8 +155,8 @@ class StepCostModel:
         speedup that lowers the fitted ladder or slope never shrinks a chunk.
         A fixed target also makes the quarter-step floor count the step's
         tokens (see ``chunk``)."""
-        if target_ms is None and slack < 0:
-            raise ValueError(f"the chunk slack must not be negative: {slack}")
+        if target_ms is None and (slack is None or slack < 0):
+            raise ValueError(f"the chunk slack must be set and nonnegative: {slack}")
         if not stage_samples:
             raise ValueError("no stage reported step timings")
         ladders: list[dict[int, float]] = []

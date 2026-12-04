@@ -122,6 +122,8 @@ def test_fit_slope_ignores_an_offset_on_the_prefix_free_points():
 def test_fit_rejects_negative_slack_empty_input_and_mismatched_ladders():
     with pytest.raises(ValueError, match="slack"):
         StepCostModel.fit([_stage()], -0.1, 4096)
+    with pytest.raises(ValueError, match="slack must be set"):
+        StepCostModel.fit([_stage()], None, 4096)
     for bad in (0.0, -1.0, float("inf"), float("nan")):
         with pytest.raises(ValueError, match="positive number of ms"):
             StepCostModel.fit([_stage()], 0.1, 4096, target_ms=bad)
