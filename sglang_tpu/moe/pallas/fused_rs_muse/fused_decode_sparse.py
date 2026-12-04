@@ -662,24 +662,25 @@ def default_sparse_decode_config(
             route_kw["nc_split512"] = True
         use_fp8_u2 = (
             w4a8_eligible
-            and ((ep == 16) or b128_w4a8)
+            and (ep == 16)
+            and (batch_size < 256)
             and (lhs_fp8_mode_eff in ("statx", "perrow"))
         )
-        ep8_large_fp8_modern = (
+        ep_modern_unroll = (
             w4a8_eligible
-            and (ep == 8)
-            and (batch_size >= 256)
             and (lhs_fp8_mode_eff in ("statx", "perrow"))
+            and (
+                ((ep == 8) and (batch_size >= 128))
+                or ((ep == 16) and (batch_size >= 256))
+            )
         )
         if ((not w4a8_eligible) or use_fp8_u2) and (not unroll_strips):
             use_strip_u2 = True
             if (batch_size >= 256) or (ep == 16) or ((ep == 8) and (batch_size >= 128)):
                 nc1024_small_m_def = True
-        elif ep8_large_fp8_modern:
-            # Silicon-proven on EP=8 B=256 K2 COLD8 & COLD30 (full 30-pair 60-layer step):
-            # combining unroll_strips=True (0-sbr 4-strip unroll on m<=32) + strip_unroll_2x=True
-            # (2x-unroll on m>=64) + nc1024_small_m=True (nc=1024 on m=32,64) wins -54.15..-58.73 us/pair
-            # (-1.748 ms/step, 8/8, 0-ULP, 261.27 MB < 270 MB) without w50's +18..+72 us UNIF regression.
+        elif ep_modern_unroll:
+            # Silicon-proven across EP=8 B=128/256/384 and EP=16 B=256:
+            # unroll_strips=True (4-strip unroll on m<=64) + strip_unroll_2x=True + nc1024_small_m=True.
             if not explicit_w9["unroll_strips"]:
                 route_kw["unroll_strips"] = True
             use_strip_u2 = True
@@ -1032,7 +1033,7 @@ def _fp4_gmm_chunked(
         eff_sb = scale_block if k512_chain else _KC
         n_sb = k_dim // eff_sb
         n_real_sb = k_dim // scale_block
-        sub_nc = min(nc, 512) if nc_split512 else nc
+        sub_nc = min(nc, 512) if (nc_split512 and m_rows > 8) else nc
         n_sub = nc // sub_nc
         can_hoist_s = (
             hoist_scales
@@ -1239,7 +1240,7 @@ def _fp4_dual_gmm_chunked(
         eff_sb = scale_block if k512_chain else _KC
         n_sb = k_dim // eff_sb
         n_real_sb = k_dim // scale_block
-        sub_nc = min(nc, 512) if nc_split512 else nc
+        sub_nc = min(nc, 512) if (nc_split512 and m_rows > 8) else nc
         n_sub = nc // sub_nc
         can_hoist = n_real_sb >= 8 and (n_real_sb % 8 == 0)
         chunks_per_sb = eff_sb // _KC
@@ -2748,15 +2749,11 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     # Unrolling n_strips=4 across m=64 tiles (or extra strips on EP=16 BD4 / EP=8 B=128) bloats IMEM
     # and thrashes TPU7x I-cache; on EP=8 at B>=256 unroll m<=32 (4 strips), while preserving compact
     # (4 if tile_m < 64 else 2) unrolling for EP=8 B<=128 and all EP=16 shapes.
-    use_hoist_x_m16 = is_k256 and (batch_size >= 128)
+    use_hoist_x_m16 = is_k256
     use_hoist_x_m8 = is_k256
 
     def _strip_unroll_limit(m_rows: int) -> int:
-        if not cfg.unroll_strips:
-            return 2
-        if ep == 8 and tile_m >= 64:
-            return 4 if m_rows <= 32 else 2
-        return 4 if tile_m < 64 else 2
+        return 4 if cfg.unroll_strips else 2
 
     def _run_strip_loop(n_strips: int, m_rows: int, step_fn, init_carry, compact: bool = False):
         if compact:
