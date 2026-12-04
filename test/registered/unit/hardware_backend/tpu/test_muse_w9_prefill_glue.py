@@ -7443,3 +7443,60 @@ def test_w55_strag_topk_prune_wiring_and_zero_copy_weight_aliasing() -> None:
         cfgs = _parse("all:0.95@strag:1.5:0.6:0.01:3:6", num_layers=62)
         assert len(cfgs[0]) == 10
         assert cfgs[0][5] == 1.5
+
+
+def test_w56_quest_k_summary_pool_allocation() -> None:
+    """pre-glue-w56: opt-in Quest (num_blocks, 1, 256) fp8 k_summary pool allocation on Full layers."""
+    import torch
+
+    from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
+
+    # 1. Default QUEST_TOP_K=0: zero allocation, get_quest_k_summary -> None.
+    with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "0"}, clear=False):
+        pool_off = TpuFusedMHATokenToKVPool(
+            size=1024,
+            page_size=512,
+            dtype=torch.bfloat16,
+            head_num=2,
+            head_dim=64,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        assert pool_off.quest_k_summary is None
+        assert pool_off.get_quest_k_summary(0) is None
+        base_bytes = sum(pool_off.get_kv_size_bytes())
+
+    # 2. Opt-in QUEST_TOP_K=48: (num_blocks, 1, 256) float8_e4m3fn with +448/-448 sentinel, skipped for SWA.
+    with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "48"}, clear=False):
+        pool_full = TpuFusedMHATokenToKVPool(
+            size=1024,
+            page_size=512,
+            dtype=torch.bfloat16,
+            head_num=2,
+            head_dim=64,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        assert pool_full.quest_k_summary is not None and len(pool_full.quest_k_summary) == 2
+        s0 = pool_full.get_quest_k_summary(0)
+        assert s0 is not None
+        assert s0.shape == (pool_full.num_blocks, 1, 256)
+        assert s0.dtype == torch.float8_e4m3fn
+        assert torch.all(s0[..., :128].float() == 448.0)
+        assert torch.all(s0[..., 128:].float() == -448.0)
+        assert sum(pool_full.get_kv_size_bytes()) == base_bytes + 2 * pool_full.num_blocks * 256
+
+        pool_swa = TpuFusedMHATokenToKVPool(
+            size=1024,
+            page_size=512,
+            dtype=torch.bfloat16,
+            head_num=2,
+            head_dim=64,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+            allocation_label="SWA",
+        )
+        assert pool_swa.quest_k_summary is None
