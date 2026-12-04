@@ -310,8 +310,11 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   length and image rows on device, prefix-then-target resumable attention,
   pair-swap RoPE, prompt tokens padded to 256, spmd-safe regional blocks),
   `wan_animate_2.py` (Wan-Animate-2's flex in-context attention as flash-kernel
-  calls, one compiled graph for every block) and the MiniMax-H3 package
-  `minimax_h3/`:
+  calls, one compiled graph for every block), `lingbot_video_moe.py`
+  (LingBot-Video-MoE: experts on the Pallas fused MoE, a joint sequence in
+  512-token buckets sharded across Ulysses ranks, the requested frame count,
+  serial CFG; the server process takes the last two for LingBot-Video-MoE
+  configs) and the MiniMax-H3 package `minimax_h3/`:
   - `patches.py`: packed sequences padded to a multiple of 512 rows, only the
     50 DiT blocks compiled, the breakable-CUDA-graph break point skipped,
     regionally compiled blocks marked spmd-safe, the embedding built with
