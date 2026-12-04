@@ -3077,7 +3077,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     ) -> torch.Tensor:
         storage = kv_storage_of(self.req_to_token_pool, allocator)
         return alloc_for_decode_prealloc(
-            storage, allocator, tree_cache=self.tree_cache, **kwargs
+            storage,
+            allocator,
+            tree_cache=self.tree_cache,
+            state_types=self.kv_manager.kv_args.state_types,
+            **kwargs,
         )
 
     def _transfer_page_indices(
@@ -3298,6 +3302,27 @@ def _evicted_by_caller(num_tokens: int) -> None:
     `_pre_alloc`, or by admission."""
 
 
+def _peer_state_in_pages(
+    allocator: BaseTokenToKVPoolAllocator,
+    state_types: Optional[Sequence[StateType]],
+) -> bool:
+    """Whether every state entry a PD peer writes on this server
+    (``KVArgs.state_types``; None: not known) is a sliding window kept in
+    pages. An entry of any other type, one added later included, counts as
+    addressed by request row; so does a window the pool keeps per request (a
+    ring, a request window), which travels as ``StateType.SWA`` too."""
+    if state_types is None or any(t != StateType.SWA for t in state_types):
+        return False
+    if not state_types:
+        return True
+    pool = allocator.get_kvcache()
+    return (
+        isinstance(pool, BaseSWAKVPool)
+        and pool.swa_req_ring_size is None
+        and pool.request_window is None
+    )
+
+
 def alloc_for_decode_prealloc(
     storage: KVStorage | StaticKVStorage,
     allocator: BaseTokenToKVPoolAllocator,
@@ -3312,15 +3337,20 @@ def alloc_for_decode_prealloc(
     window_tails: Dict[str, int],
     req_to_token_pool: Optional[ReqToTokenPool] = None,
     tree_cache=None,
+    state_types: Optional[Sequence[StateType]] = None,
 ) -> torch.Tensor:
     """``window_tails`` maps each window pool to its live tail, the only part of
-    the new pages it binds with ``uses_swa_tail``; ``tree_cache`` is the step's."""
+    the new pages it binds with ``uses_swa_tail``; ``tree_cache`` is the step's.
+    ``state_types`` names the state entries a PD peer writes on this server
+    (``KVArgs.state_types``); not given, the indices are uploaded."""
     req.kv.allocate_prealloc(fill_len)
     if allocator.page_size == 1:
         return storage.take_tokens(
             delta_len, make_room=_evicted_by_caller, receive=True
         )
-    device = allocator.device
+    # Host-computing allocators (TPU) read only the CPU lengths and last_loc;
+    # device copies of them would only be read back.
+    device = "cpu" if allocator.extend_indices_on_host else allocator.device
     last_loc = (
         prefix_indices[-1:].to(dtype=torch.int64, device=device)
         if prefix_len > 0
@@ -3340,6 +3370,20 @@ def alloc_for_decode_prealloc(
             swa_tail_len=next(iter(window_tails.values()), fill_len),
             req_to_token_pool=req_to_token_pool,
         )
+    # The indices go to the host request table. Uploaded, they would be read
+    # straight back, and that read waits for the forward queued on the device.
+    # That wait also kept the peer's KV and state from landing before that
+    # forward's last writes. Without it only the KV free fence does, and for
+    # pages only: the hold on the destination send records its event on the
+    # forward stream, which a single-queue backend issues no forward on. So
+    # keep the upload where there is no fence, the model has state slots, or
+    # the peer writes state that is not kept in pages.
+    return_host = (
+        allocator.extend_indices_on_host
+        and allocator.kv_free_fence is not None
+        and allocator.state is None
+        and _peer_state_in_pages(allocator, state_types)
+    )
     kv_loc = storage.take_extend(
         rows=None,
         prefix_lens=async_h2d([total_prefix_len], dtype=torch.int64, device=device),
@@ -3355,6 +3399,7 @@ def alloc_for_decode_prealloc(
         tree_cache=tree_cache,
         # The rows a peer's KV lands in: the receive writes them first.
         receive=True,
+        **({"return_host": True} if return_host else {}),
     )
     if uses_swa_tail and kv_loc is not None:
         for name, tail in window_tails.items():

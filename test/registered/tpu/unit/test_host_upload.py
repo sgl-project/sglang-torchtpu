@@ -17,6 +17,7 @@ import math
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -137,6 +138,162 @@ class TestHostUploadDoesNotWait(CustomTestCase):
         expected = torch.full((8, 4), -1.0, dtype=torch.bfloat16)
         expected[rows] = src.cpu()
         self.assertTrue(torch.equal(dest.cpu(), expected))
+
+    def test_decode_prealloc(self):
+        """Bug regression: a P/D decode server uploaded the page indices of each
+        new request's preallocation and read them straight back into the host
+        request table, so every arrival waited for the decode step still queued
+        on the TPU."""
+        from sglang.srt.disaggregation.base.conn import StateType
+        from sglang.srt.disaggregation.decode import (
+            DecodePreallocQueue,
+            DecodeReqToTokenPool,
+        )
+        from sglang.srt.managers.schedule_batch import ReqKvInfo
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+        from sglang_tpu.kv_free_fence import install_kv_free_fence
+
+        page, prompt, window = 128, 1024, 256
+        allocator = SWATokenToKVPoolAllocator(
+            size=4 * prompt,
+            size_swa=4 * prompt,
+            page_size=page,
+            dtype=torch.bfloat16,
+            device="tpu",
+            # The allocator only registers its mapping with the KV pool.
+            kvcache=Mock(
+                spec=BaseSWAKVPool,
+                full_kv_pool=None,
+                swa_kv_pool=None,
+                swa_req_ring_size=None,
+                request_window=None,
+            ),
+            need_sort=False,
+        )
+        # As on a P/D decode server under overlap: without the KV free fence
+        # the preallocation keeps the upload and the wait of its read-back.
+        install_kv_free_fence(
+            allocator,
+            synchronize_device=_sync,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            copies_draft_tail=False,
+        )
+        table = DecodeReqToTokenPool(
+            size=1,
+            max_context_len=prompt,
+            device="tpu",
+            enable_memory_saver=False,
+            pre_alloc_size=1,
+        )
+        kv_storage_of(table, allocator).bind_window_retention(window, None)
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue.req_to_token_pool = table
+        queue.token_to_kv_pool_allocator = allocator
+        queue.tree_cache = SimpleNamespace(maybe_hand_to_session=lambda req: None)
+        queue.scheduler = SimpleNamespace(enable_hisparse=False)
+        queue._uses_swa_tail_prealloc = lambda: True
+        # The state entries the server registered with its peers: its paged
+        # window and nothing else, so the fence holds every page a peer writes.
+        queue.kv_manager = SimpleNamespace(
+            kv_args=SimpleNamespace(state_types=[StateType.SWA])
+        )
+
+        def call():
+            req = SimpleNamespace(
+                kv=ReqKvInfo(), rid="r", origin_input_ids=[0] * prompt, output_ids=[]
+            )
+            queue._pre_alloc(req)
+            return req
+
+        # The preallocation reads the server's P/D switches.
+        with get_context().override_server_args():
+            req = self._assert_no_wait("decode preallocation", call)
+        # The warm call took pages 1-8, this one the next eight.
+        self.assertEqual(
+            table.req_to_token[req.kv.req_pool_idx, :prompt].tolist(),
+            list(range(9 * page, 17 * page)),
+        )
+
+    def test_prebuilt_batch(self):
+        """Bug regression: a P/D decode server built the batch of newly landed
+        requests with four blocking uploads (their rows, their lengths twice
+        and their last tokens), so every admission waited for the decode step
+        still queued on the TPU."""
+        from sglang.srt.disaggregation import decode_schedule_batch_mixin as mixin
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        tokens = [11, 22, 33]
+        relayed = []
+        relay = SimpleNamespace(stash=lambda rows, payload: relayed.append(payload))
+
+        def call():
+            batch = ScheduleBatch(
+                reqs=[
+                    SimpleNamespace(
+                        kv=SimpleNamespace(req_pool_idx=row),
+                        prefix_len=0,
+                        extend_len=4,
+                        extend_end=4,
+                        origin_input_ids=[0] * 4,
+                        output_ids=[token],
+                        retracted_stain=True,
+                        is_retracted=False,
+                        multimodal_inputs=None,
+                        beam_group=None,
+                        swa_branching_seqlen=None,
+                        grammar=None,
+                        finished=lambda: False,
+                        skip_radix_cache_insert=True,
+                    )
+                    for row, token in enumerate(tokens, start=1)
+                ],
+                device="tpu",
+                spec_algorithm=SpeculativeAlgorithm.NONE,
+                req_to_token_pool=SimpleNamespace(
+                    req_to_token=torch.zeros((4, 8), dtype=torch.int32)
+                ),
+                model_config=SimpleNamespace(
+                    vocab_size=32,
+                    is_generation=True,
+                    is_multimodal=False,
+                    is_encoder_decoder=False,
+                    use_ngram_embedding=False,
+                    use_engram=False,
+                ),
+            )
+            batch.prepare_for_prebuilt()
+            batch.process_prebuilt(relay)
+            return batch
+
+        with (
+            # An overlap speculative batch keeps its rows and lengths on the
+            # device, and a PD decode server's first tokens upload at once.
+            patch.object(ScheduleBatch, "metadata_device", lambda batch: DEV),
+            patch.object(
+                mixin,
+                "current_platform",
+                SimpleNamespace(get_batch_input_device=lambda batch: None),
+            ),
+            # The speculative worker keeps the sampling parameters on the host.
+            patch.object(
+                mixin.SamplingBatchInfo, "from_schedule_batch", return_value=None
+            ),
+        ):
+            batch = self._assert_no_wait("PREBUILT batch", call)
+        for uploaded, dtype, values in (
+            (batch.req_pool_indices, torch.int64, [1, 2, 3]),
+            (batch.seq_lens, torch.int64, [4, 4, 4]),
+            (batch.orig_seq_lens, torch.int32, [4, 4, 4]),
+            (relayed[-1].bonus_tokens, torch.int64, tokens),
+        ):
+            self.assertEqual(uploaded.device.type, DEV.type)
+            self.assertEqual(uploaded.dtype, dtype)
+            self.assertEqual(uploaded.cpu().tolist(), values)
 
     def test_upload_copies_host_bytes_at_call_time(self):
         from sglang_tpu.host_upload import upload
