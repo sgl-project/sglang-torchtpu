@@ -7828,3 +7828,309 @@ def test_w55_scoped_w4a8_subm_and_pipe_topk_first() -> None:
     finally:
         jax.clear_caches()
         gc.collect()
+
+
+def test_w56_prefill_topk_prune_spec_and_aot():
+    """Verify w56 Dynamic-K spec parser, bitmask packing parity, default-off invariant, and AOT lowering."""
+    import gc
+    import os
+    from unittest.mock import patch
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    import pytest
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.pipeline import (
+        _apply_prefill_topk_prune_chunk,
+        _pack_topk_keep_for_ag,
+        fused_moe_full_bridge_and_ffn,
+        parse_prefill_topk_prune_spec,
+    )
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    assert tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE.get() == ""
+
+    ident = (1.0, 0.0, 8.0, 8.0, 1.0)
+    assert parse_prefill_topk_prune_spec("") == [ident] * 62
+    assert parse_prefill_topk_prune_spec("0.82:0:3:8:1") == [
+        (0.82, 0.0, 3.0, 8.0, 1.0)
+    ] * 62
+
+    cfgs_a2 = parse_prefill_topk_prune_spec(
+        "6-20,26,51-55=0.86:0:4:8:1;21-25,27-50=0.78:0:3:8:1"
+    )
+    assert len(cfgs_a2) == 62
+    for idx in (0, 5, 56, 61):
+        assert cfgs_a2[idx] == ident
+    for idx in (6, 20, 26, 51, 55):
+        assert cfgs_a2[idx] == (0.86, 0.0, 4.0, 8.0, 1.0)
+    for idx in (21, 25, 27, 50):
+        assert cfgs_a2[idx] == (0.78, 0.0, 3.0, 8.0, 1.0)
+
+    cfgs_ovr = parse_prefill_topk_prune_spec("all=0.82:0:3:8:1;0-1,61=1.0:0:8:8:1")
+    assert cfgs_ovr[0] == ident and cfgs_ovr[1] == ident and cfgs_ovr[61] == ident
+    assert cfgs_ovr[10] == (0.82, 0.0, 3.0, 8.0, 1.0)
+
+    for bad in (
+        "0=1.2:0:3:8:1",
+        "0=0.8:0:6:4:1",
+        "62=0.8:0:3:8:1",
+        "bad",
+        "0=0.8:0:3:8:2",
+    ):
+        with pytest.raises(ValueError):
+            parse_prefill_topk_prune_spec(bad)
+
+    try:
+        with jax.default_device(jax.devices("cpu")[0]):
+            rng = np.random.default_rng(56)
+            t_loc = 10
+            tk_u8_np = rng.integers(0, 256, size=(t_loc, 8), dtype=np.uint8)
+            raw_w = rng.uniform(0.01, 1.0, size=(t_loc, 8)).astype(np.float32)
+            # Mix descending/ascending slot orders before feeding into pruning.
+            raw_w /= raw_w.sum(axis=-1, keepdims=True)
+            tk_u8 = jnp.asarray(tk_u8_np)
+            tk_w = jnp.asarray(raw_w, dtype=jnp.bfloat16)
+
+            u8_id, w_id, mb_id = _apply_prefill_topk_prune_chunk(
+                tk_u8,
+                tk_w,
+                jnp.asarray(ident, dtype=jnp.float32),
+                topk=8,
+            )
+            assert np.array_equal(np.asarray(u8_id), tk_u8_np)
+            assert np.array_equal(
+                np.asarray(w_id).view(np.uint16), np.asarray(tk_w).view(np.uint16)
+            )
+            assert np.all(np.asarray(mb_id) == 0xFF)
+            packed_id = _pack_topk_keep_for_ag(u8_id, mb_id, t_local=t_loc, topk=8)
+            assert packed_id.shape == (12, 8) and packed_id.dtype == jnp.uint8
+
+            _, w_pruned, mb_pruned = _apply_prefill_topk_prune_chunk(
+                tk_u8,
+                tk_w,
+                jnp.asarray((0.80, 0.0, 2.0, 6.0, 1.0), dtype=jnp.float32),
+                topk=8,
+            )
+            _, w_no_renorm, mb_no_renorm = _apply_prefill_topk_prune_chunk(
+                tk_u8,
+                tk_w,
+                jnp.asarray((0.80, 0.0, 2.0, 6.0, 0.0), dtype=jnp.float32),
+                topk=8,
+            )
+            packed = np.asarray(
+                _pack_topk_keep_for_ag(u8_id, mb_pruned, t_local=t_loc, topk=8)
+            )
+            assert np.array_equal(packed[:t_loc], tk_u8_np)
+            mb_unpack = packed[t_loc:].reshape(-1)[:t_loc]
+            keep_unpack = (mb_unpack[:, None] & (np.uint8(1) << np.arange(8, dtype=np.uint8))[None, :]) != 0
+            assert np.array_equal(mb_unpack, np.asarray(mb_pruned))
+            assert np.array_equal(np.asarray(mb_no_renorm), np.asarray(mb_pruned))
+            k_cnts = keep_unpack.sum(axis=-1)
+            assert np.all((k_cnts >= 2) & (k_cnts <= 6))
+            w_pruned_np = np.asarray(w_pruned, dtype=np.float32)
+            w_no_renorm_np = np.asarray(w_no_renorm, dtype=np.float32)
+            w_orig_np = np.asarray(tk_w, dtype=np.float32)
+            assert np.all(w_pruned_np[~keep_unpack] == 0.0)
+            assert np.all(w_no_renorm_np[~keep_unpack] == 0.0)
+            assert np.allclose(w_pruned_np.sum(axis=-1), w_orig_np.sum(axis=-1), atol=2e-2)
+            assert np.array_equal(
+                np.where(keep_unpack, np.asarray(w_no_renorm).view(np.uint16), 0),
+                np.where(keep_unpack, np.asarray(tk_w).view(np.uint16), 0),
+            )
+
+        from jax.experimental import topologies
+
+        topo = topologies.get_topology_desc(
+            platform="tpu", topology_name="tpu7x=2x2x1"
+        )
+        ep_sz = 8
+        mesh = Mesh(np.array(topo.devices), ("model",))
+        sh_m = NamedSharding(mesh, P("model"))
+        sh_m0 = NamedSharding(mesh, P("model", None))
+        sh_r = NamedSharding(mesh, P())
+        sd = jax.ShapeDtypeStruct
+        t_pipe = 16384
+
+        with (
+            patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+            jax.default_device(jax.devices("cpu")[0]),
+            patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2": "4",
+                    "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_POW2_CHUNKS": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_PACK_BF16_SCALE": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS": "512,512,1024",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": "8",
+                    "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N": "256",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS": "4",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES": "256,4096,4096,4096,4096,2,1",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "-4.0",
+                    "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_D_T64_C16": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ROUTING_NATIVE_PACK": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "1",
+                },
+            ),
+        ):
+            base_in_specs = (
+                P("model", None), P("model", None),
+                P(), P(), P(), P(), P(), P(), P(), P(),
+                P("model"), P("model"), P("model"), P("model"),
+                P(), P("model"),
+                P(), P(), P(), P(), P(), P(),
+            )
+            base_trace_args = (
+                sd((t_pipe, 8192), jnp.bfloat16, sharding=sh_m0),
+                sd((t_pipe, 8192), jnp.float32, sharding=sh_m0),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+                sd((8192, 256), jnp.float32, sharding=sh_r),
+                sd((256,), jnp.float32, sharding=sh_r),
+                sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((4096,), jnp.float32, sharding=sh_r),
+                sd((4096,), jnp.bfloat16, sharding=sh_r),
+                sd((256, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((256, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((256, 1, 8192), jnp.bfloat16, sharding=sh_m),
+                sd((256, 1, 4096), jnp.bfloat16, sharding=sh_m),
+                sd((4096,), jnp.bfloat16, sharding=sh_r),
+                sd((ep_sz,), jnp.int32, sharding=sh_m),
+                sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+            )
+
+            def _lower_pipe(with_vt: bool, with_tkp: bool) -> str:
+                jax.clear_caches()
+                extra_specs = (() if not with_vt else (P(),)) + (
+                    () if not with_tkp else (P(),)
+                )
+                extra_trace = (() if not with_vt else (sd((1,), jnp.int32, sharding=sh_r),)) + (
+                    () if not with_tkp else (sd((5,), jnp.float32, sharding=sh_r),)
+                )
+
+                def _fn(*all_xs):
+                    n_base = 18
+                    ex = all_xs[n_base:]
+                    pfw = all_xs[4]
+                    aa = all_xs[2]
+                    ba = all_xs[3]
+                    return jax.shard_map(
+                        lambda *xs: fused_moe_full_bridge_and_ffn(
+                            *xs[:22],
+                            mesh=mesh,
+                            router_mode="bf16_hilo_pre",
+                            b2_layout="nstream",
+                            b2_two_half=True,
+                            b2_deq0_first=True,
+                            hoist_routing=True,
+                            d_layout="4slab",
+                            d_tok_tile=64,
+                            d_fp8_unpool=True,
+                            in_shard_map=True,
+                            b2_deq0_new_buffer=True,
+                            valid_tokens=xs[22] if with_vt else None,
+                            next_in_gather_rows=512,
+                            next_in_gather_static_fp8=True,
+                            topk_prune_cfg=xs[-1] if with_tkp else None,
+                        ),
+                        mesh=mesh,
+                        in_specs=base_in_specs + extra_specs,
+                        out_specs=(
+                            P("model", None), P("model", None), P("model", None),
+                            P("model", None), P("model", None, None),
+                        ),
+                        check_vma=False,
+                    )(*all_xs[:n_base], pfw, aa, ba, pfw, *ex)
+
+                return (
+                    jax.jit(_fn)
+                    .trace(*base_trace_args, *extra_trace)
+                    .lower()
+                    .as_text("stablehlo")
+                )
+
+            hlo_off = _lower_pipe(with_vt=True, with_tkp=False)
+            assert any(
+                "16384x8xui8" in ln
+                for ln in hlo_off.splitlines()
+                if "all_gather" in ln or "all-gather" in ln
+            )
+            for use_vt in (True, False):
+                hlo_on = _lower_pipe(with_vt=use_vt, with_tkp=True)
+                ag_lines = [
+                    (i, ln)
+                    for i, ln in enumerate(hlo_on.splitlines())
+                    if "all_gather" in ln or "all-gather" in ln
+                ]
+                idx_tkp_ag = [i for i, ln in ag_lines if "18432x8xui8" in ln]
+                idx_last_b2 = [
+                    i for i, ln in ag_lines if "8x32768x128xf8E4M3FN" in ln
+                ]
+                assert idx_tkp_ag, f"use_vt={use_vt} missing 18432x8xui8 AG in {ag_lines}"
+                assert idx_last_b2, f"use_vt={use_vt} missing final B2 AG in {ag_lines}"
+                assert idx_tkp_ag[0] < idx_last_b2[-1]
+
+            jax.clear_caches()
+            hlo_non_sm = (
+                jax.jit(
+                    lambda *all_xs: fused_moe_full_bridge_and_ffn(
+                        *all_xs[:18],
+                        all_xs[4],
+                        all_xs[2],
+                        all_xs[3],
+                        all_xs[4],
+                        mesh=mesh,
+                        router_mode="bf16_hilo_pre",
+                        b2_layout="nstream",
+                        b2_two_half=True,
+                        b2_deq0_first=True,
+                        hoist_routing=True,
+                        d_layout="4slab",
+                        d_tok_tile=64,
+                        d_fp8_unpool=True,
+                        in_shard_map=False,
+                        b2_deq0_new_buffer=True,
+                        valid_tokens=all_xs[18],
+                        topk_prune_cfg=all_xs[19],
+                    )
+                )
+                .trace(
+                    *base_trace_args,
+                    sd((1,), jnp.int32, sharding=sh_r),
+                    sd((5,), jnp.float32, sharding=sh_r),
+                )
+                .lower()
+                .as_text("stablehlo")
+            )
+            assert any(
+                "18432x8xui8" in ln
+                for ln in hlo_non_sm.splitlines()
+                if "all_gather" in ln or "all-gather" in ln
+            )
+    finally:
+        jax.clear_caches()
+        gc.collect()

@@ -1093,6 +1093,7 @@ def _ops(
     carb_tag: str = "",
     ulysses_rev_bf16: bool = False,
     ulysses_async_a2a: bool = True,
+    topk_prune: bool = False,
 ) -> _Ops:
     """Per-rank torch ops: every tensor is this rank's block (P("model") on dim 0)."""
     import jax
@@ -1342,8 +1343,10 @@ def _ops(
 
     def moe_body(*xs, next_in_gather_rows=0):
         # The pipeline's BF16 track (handoff: cosine 1.0 vs its reference).
+        moe_xs = xs[:22]
+        tkp_arg = xs[22] if topk_prune else None
         outs = fused_moe_full_bridge_and_ffn(
-            *xs,
+            *moe_xs,
             mesh=mesh,
             router_mode="bf16_hilo_pre" if router_hilo_pre else "bf16_hilo",
             b2_layout="nstream",
@@ -1359,60 +1362,18 @@ def _ops(
             ep_tp2_mode=ep_tp2_mode,
             causal_chunk_stream=causal_chunk_stream,
             causal_chunk_spec=causal_chunk_spec,
+            topk_prune_cfg=tkp_arg,
         )
         # AG_UNDER_D: (stream, the next layer's gathered A1 part 0, its other rows).
         return (outs[0], outs[4], outs[1]) if next_in_gather_rows else outs[:2]
 
-    moe_sm = shard(moe_body, 22, 2)
+    moe_n_in = 22 + (1 if topk_prune else 0)
+    moe_sm = shard(moe_body, moe_n_in, 2)
 
-    def moe(
-        attn_out_shard: jax.Array,
-        stream_shard: jax.Array,
-        alpha_attn: jax.Array,
-        beta_attn: jax.Array,
-        pre_ffn_norm_w: jax.Array,
-        wrouter: jax.Array,
-        e_score_bias: jax.Array,
-        wpool: jax.Array,
-        wpool_scale: jax.Array,
-        pre_expert_norm_w: jax.Array,
-        w1: jax.Array,
-        w2: jax.Array,
-        w1_scale: jax.Array,
-        w2_scale: jax.Array,
-        post_expert_norm_w: jax.Array,
-        group_offset: jax.Array,
-        wunpool: jax.Array,
-        wunpool_scale: jax.Array,
-        post_ffn_norm_w: jax.Array,
-        alpha_ffn: jax.Array,
-        beta_ffn: jax.Array,
-        next_input_norm_w: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
-        return moe_sm(
-            attn_out_shard,
-            stream_shard,
-            alpha_attn,
-            beta_attn,
-            pre_ffn_norm_w,
-            wrouter,
-            e_score_bias,
-            wpool,
-            wpool_scale,
-            pre_expert_norm_w,
-            w1,
-            w2,
-            w1_scale,
-            w2_scale,
-            post_expert_norm_w,
-            group_offset,
-            wunpool,
-            wunpool_scale,
-            post_ffn_norm_w,
-            alpha_ffn,
-            beta_ffn,
-            next_input_norm_w,
-        )
+    def moe(*args: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return moe_sm(*args)
+
+    fixed_arity(moe, moe_n_in, tuple[jax.Array, jax.Array])
 
     a1_chunks_tag = (
         f"_ch_{a1_chunks.replace('+', 'p').replace(',', '_')}" if a1_chunks else ""
@@ -1535,6 +1496,7 @@ def _ops(
             else ""
         )
         + ("_f8ni" if a1_variant == "v10_sp" and d_opt > 0 else "")
+        + ("_tkp" if topk_prune else "")
     )
     fp8_tiles_tag = tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_FP8_GMM_TILES.get().replace(
         ",", "_"
@@ -1630,6 +1592,7 @@ def _ops(
                 if fp8_layers
                 else None
             ),
+            moe_n_in=moe_n_in,
         )
     ag_chunk_op = None
     a1_chunk_op = None
@@ -2584,8 +2547,8 @@ def _ops(
             1,
         ),
         # pipeline reads env flags while tracing; the name keys the cache.
-        moe=export("moe" + moe_suffix, moe, 22, 2),
-        moe_fp8=export("moe_fp8" + moe_suffix + fp8_extra, moe, 22, 2)
+        moe=export("moe" + moe_suffix, moe, moe_n_in, 2),
+        moe_fp8=export("moe_fp8" + moe_suffix + fp8_extra, moe, moe_n_in, 2)
         if fp8_layers
         else None,
         sum_stream=export("sum_stream", sum_stream, 1, 1)
@@ -2630,6 +2593,7 @@ def _agd_ops(
     a1_name,
     moe_name,
     fp8_moe_name,
+    moe_n_in: int = 22,
 ) -> dict:
     """AG_UNDER_D op pair: A1 taking (gathered part 0, rest rows, ...) and the MoE op emitting it."""
     import jax
@@ -2644,16 +2608,18 @@ def _agd_ops(
     def moe_agd_body(*xs):
         return moe_body(*xs, next_in_gather_rows=first_rows(xs[0].shape[0]))
 
-    moe_sm = shard(moe_agd_body, 22, 3)
+    moe_sm = shard(moe_agd_body, moe_n_in, 3)
 
     def moe_agd(*args: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         return moe_sm(*args)
 
-    fixed_arity(moe_agd, 22, tuple[jax.Array, jax.Array, jax.Array])
+    fixed_arity(moe_agd, moe_n_in, tuple[jax.Array, jax.Array, jax.Array])
     return dict(
         a1_agd=export(a1_name + "_agd", a1_agd, 6, 3),
-        moe_agd=export(moe_name, moe_agd, 22, 3),
-        moe_fp8_agd=export(fp8_moe_name, moe_agd, 22, 3) if fp8_moe_name else None,
+        moe_agd=export(moe_name, moe_agd, moe_n_in, 3),
+        moe_fp8_agd=export(fp8_moe_name, moe_agd, moe_n_in, 3)
+        if fp8_moe_name
+        else None,
     )
 
 
@@ -3120,6 +3086,10 @@ class MusePrefillKernels(torch.nn.Module):
         self.ulysses_rev_bf16 = tpu_envs.SGLANG_TPU_MUSE_KERNEL_ULYSSES_REV_BF16.get()
         self._a3_fp8_mult = float(kernel_a3.STATIC_A3_ACT_MULT)
         self.ulysses_async_a2a = tpu_envs.SGLANG_TPU_MUSE_KERNEL_ULYSSES_ASYNC_A2A.get()
+        self.topk_prune_spec = (
+            tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE.get() or ""
+        ).strip()
+        self.topk_prune_enabled = bool(self.topk_prune_spec)
         self.ops = _ops(
             attn.num_heads,
             attn.num_kv_heads,
@@ -3168,6 +3138,7 @@ class MusePrefillKernels(torch.nn.Module):
             _w8_carb_cache_tag(),
             tpu_envs.SGLANG_TPU_MUSE_KERNEL_ULYSSES_REV_BF16.get(),
             tpu_envs.SGLANG_TPU_MUSE_KERNEL_ULYSSES_ASYNC_A2A.get(),
+            topk_prune=self.topk_prune_enabled,
         )
         self.a3_kdeep_wo = int(
             tpu_envs.SGLANG_TPU_MUSE_KERNEL_A3_KDEEP_WO.get() or 0
@@ -3177,6 +3148,23 @@ class MusePrefillKernels(torch.nn.Module):
         self.nan_trap = tpu_envs.SGLANG_TPU_MUSE_NAN_TRAP.get()
         hidden = decoder.config.hidden_size
         device = decoder.norm.weight.device
+        self._topk_prune_tensors: dict[int, torch.Tensor] = {}
+        self._topk_prune_default_t: Optional[torch.Tensor] = None
+        if self.topk_prune_enabled:
+            from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.pipeline import (
+                parse_prefill_topk_prune_spec,
+            )
+
+            cfgs = parse_prefill_topk_prune_spec(
+                self.topk_prune_spec, num_layers=max(end, 62)
+            )
+            self._topk_prune_default_t = torch.tensor(
+                (1.0, 0.0, 8.0, 8.0, 1.0), dtype=torch.float32, device=device
+            )
+            for l_idx in range(start, end):
+                self._topk_prune_tensors[l_idx] = torch.tensor(
+                    cfgs[l_idx], dtype=torch.float32, device=device
+                )
         if self.ep_tp2_mode:
             e_per_owner = 256 // (tp_size // 2)
             self.register_buffer(
@@ -4163,7 +4151,7 @@ class MusePrefillKernels(torch.nn.Module):
             )
             moe_out_shard, _ = self._moe_op(
                 is_fp8_expert=is_fp8_expert, gather_next=False
-            )(*moe_args_61, *vt_61)
+            )(*moe_args_61, *vt_61, *self._moe_topk_prune_arg(layer_idx))
             if use_l61_spmd:
                 out_l61 = l61_moe_out(moe_out_shard)[:bs]
             else:
@@ -4678,10 +4666,10 @@ class MusePrefillKernels(torch.nn.Module):
         if gather_next:
             stream_shard, gathered, rest = self._moe_op(
                 is_fp8_expert=is_fp8_expert, gather_next=True
-            )(*moe_args, *self._moe_real_tokens_arg())
+            )(*moe_args, *self._moe_real_tokens_arg(), *self._moe_topk_prune_arg(layer_idx))
             return stream_shard, (gathered, rest)
         return self._moe_op(is_fp8_expert=is_fp8_expert, gather_next=False)(
-            *moe_args, *self._moe_real_tokens_arg()
+            *moe_args, *self._moe_real_tokens_arg(), *self._moe_topk_prune_arg(layer_idx)
         )
 
     def _prepare_ulysses_chunks(
@@ -5196,6 +5184,13 @@ class MusePrefillKernels(torch.nn.Module):
             return (self._cur_real_tokens_t,)
         return ()
 
+    def _moe_topk_prune_arg(self, layer_idx: int) -> tuple:
+        if self.topk_prune_enabled:
+            return (
+                self._topk_prune_tensors.get(layer_idx, self._topk_prune_default_t),
+            )
+        return ()
+
     def _init_eplb(self, decoder, attn, device) -> None:
         from sglang_tpu.muse_prefill_kernels.eplb import (
             OnlineEplbController,
@@ -5439,6 +5434,7 @@ class MusePrefillKernels(torch.nn.Module):
             next_in_gather_static_fp8=(self.a1_variant in ("v6", "v10_sp")),
             causal_chunk_stream=self.causal_chunk_stream,
             causal_chunk_spec=self.causal_chunk_spec,
+            topk_prune=self.topk_prune_enabled,
         )
         self.eplb_moe_op = build_moe_op(op_extra_tag=eplb_extra)
         if self.fp8_layers:
