@@ -8176,8 +8176,9 @@ def test_w57_folded_compact_keys_64k_tier_and_hoisted_b2() -> None:
     assert cfg_ep8_32k["out_mid_rows"] == 512
     assert cfg_ep8_32k["r_keep1"] == 32
     assert cfg_ep8_32k["macros_per_blk"] == 4
-    assert cfg_ep8_32k["out32_rows"] == 256
-    assert cfg_ep8_32k["r_keep2"] == 64
+    # pre-gmm-w60: >24576 keys/rank promotes Tier-0 to 512 rows (direct_out32).
+    assert cfg_ep8_32k["out32_rows"] == 512
+    assert cfg_ep8_32k["r_keep2"] == 128
 
     cfg_ep16_32k = _compact_keys_cfg(
         t_global=32768, topk=8, ep_size=16, num_local_experts=16
@@ -8797,6 +8798,190 @@ def test_w59_b2_subn1024_dus_eplb_import_and_pq7() -> None:
             hlo_pq7 = _lower_pipe("7")
             assert "_outfp8_s8" not in hlo_pq6
             assert "_outfp8_s8" in hlo_pq7
+    finally:
+        jax.clear_caches()
+        gc.collect()
+
+
+def test_w60_o32_512_cx_bitonic_and_b2_opt_preset() -> None:
+    """Verify pre-gmm-w60:
+    1. _compact_keys_cfg promotes out32_rows to 512 only when per-rank flat keys exceed
+       24576 (32K EP=8 -> direct_out32, 64K EP=16 -> r_keep2=64), leaving <=24576 unchanged.
+    2. _resolve_b2_pipe_chunks("opt") returns the silicon-tuned schedules, falls back to
+       "auto" elsewhere, and leaves "auto"/"legacy" untouched.
+    3. Compact VREG-fused pallas_bitonic_sort_decode_large_keys stays 0-ULP vs np.sort+decode
+       on adversarial inputs (reverse-sorted, all-equal, all-sentinel, duplicates) under
+       race-detecting Interpret for 64K and 128K.
+    4. TPU7x AOT: compute_block_scatter_routing at 32K EP=8 (2x2x1) and 64K EP=16 (2x2x2)
+       routes the 65536-key Tier-0 o32 into pallas_bitonic_sort_decode_65536.
+    """
+    import contextlib
+    import gc
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline as pl_mod
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.routing_pallas import (
+        _compact_keys_cfg,
+        pallas_bitonic_sort_decode_large_keys,
+    )
+
+    # 1. out32_rows promotion boundary.
+    for t_g, ep, n_le, exp_o32, exp_rk2, exp_direct in (
+        (24576, 8, 32, 256, 64, False),
+        (32768, 8, 32, 512, 128, True),
+        (32768, 16, 16, 256, 64, False),
+        (49152, 16, 16, 256, 32, False),
+        (65536, 16, 16, 512, 64, False),
+    ):
+        cfg = _compact_keys_cfg(
+            t_global=t_g, topk=8, ep_size=ep, num_local_experts=n_le
+        )
+        assert cfg["out32_rows"] == exp_o32, (t_g, ep, cfg)
+        assert cfg["r_keep2"] == exp_rk2, (t_g, ep, cfg)
+        assert cfg["direct_out32"] is exp_direct, (t_g, ep, cfg)
+
+    # 2. "opt" B2 pipeline preset.
+    resolve = pl_mod._resolve_b2_pipe_chunks
+    for t_loc, ep, exp in (
+        (1536, 16, (256, 768, 512)),
+        (2048, 16, (256, 512, 1024, 256)),
+        (3072, 16, (256, 768, 1536, 512)),
+        (4096, 16, (256, 1024, 2048, 768)),
+        (3072, 8, (512, 1024, 1280, 256)),
+        (4096, 8, (512, 1536, 1536, 512)),
+    ):
+        got = resolve("opt", t_loc, ep_size=ep)
+        assert got == exp and sum(got) == t_loc, (t_loc, ep, got)
+        assert resolve(" OPT ", t_loc, ep_size=ep) == exp
+    for t_loc, ep in ((256, 8), (512, 16), (1024, 8), (1536, 8), (2048, 8), (2560, 8)):
+        assert resolve("opt", t_loc, ep_size=ep) == resolve("auto", t_loc, ep_size=ep)
+    assert resolve("auto", 1536, ep_size=16) == (256, 512, 512, 256)
+    assert resolve("auto", 4096, ep_size=8) == (512, 1024, 1024, 1024, 512)
+    assert resolve("legacy", 3072, ep_size=16) == (512, 1024, 1024, 512)
+
+    @contextlib.contextmanager
+    def _cpu_tpu7x():
+        with (
+            patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+            jax.default_device(jax.devices("cpu")[0]),
+        ):
+            yield
+
+    # 3. Adversarial 0-ULP parity under race-detecting Interpret.
+    interp = pltpu.InterpretParams(
+        dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+    )
+    rng = np.random.default_rng(20261260)
+    try:
+        with _cpu_tpu7x():
+            for n_keys, ep_sz, t_loc, n_le, rot_rs, my_id_i in (
+                (65536, 8, 4096, 32, True, 2),
+                (131072, 16, 4096, 16, False, 9),
+            ):
+                tot_tok = ep_sz * t_loc
+                tok_bits = max(1, (tot_tok - 1).bit_length())
+                tok_mask = (1 << tok_bits) - 1
+                sentinel = n_le << tok_bits
+                rand_keys = (
+                    rng.integers(0, n_le, size=n_keys, dtype=np.int32) << tok_bits
+                ) | rng.integers(0, tot_tok, size=n_keys, dtype=np.int32)
+                patterns = {
+                    "reverse": np.sort(rand_keys)[::-1].copy(),
+                    "all_equal": np.full(n_keys, (n_le // 2) << tok_bits | 7, np.int32),
+                    "all_sentinel": np.full(n_keys, sentinel, np.int32),
+                    "dup_half_sentinel": np.where(
+                        np.arange(n_keys) % 2 == 0,
+                        rng.integers(0, 4, size=n_keys, dtype=np.int32) << tok_bits,
+                        sentinel,
+                    ).astype(np.int32),
+                }
+                for name, keys_np in patterns.items():
+                    got = np.asarray(
+                        pallas_bitonic_sort_decode_large_keys(
+                            jnp.asarray(keys_np),
+                            jnp.int32(my_id_i),
+                            num_tokens=tot_tok,
+                            chunk_size=t_loc,
+                            ep_size=ep_sz,
+                            num_local_experts=n_le,
+                            rotate_rs=rot_rs,
+                            interpret=interp,
+                        )
+                    )
+                    sk = np.sort(keys_np)
+                    is_valid = sk < sentinel
+                    raw_tok = sk & tok_mask
+                    if rot_rs:
+                        orig_c = (raw_tok // t_loc + my_id_i + 1) % ep_sz
+                        ref = np.where(
+                            is_valid, orig_c * t_loc + (raw_tok % t_loc), 0
+                        ).astype(np.int32)
+                    else:
+                        ref = np.where(is_valid, raw_tok, 0).astype(np.int32)
+                    np.testing.assert_array_equal(got, ref, err_msg=f"{n_keys}/{name}")
+                jax.clear_caches()
+                gc.collect()
+
+        # 4. TPU7x AOT: Tier-0 o32 (65536 keys) routes into the Pallas large-key sort.
+        try:
+            topo_4c = topologies.get_topology_desc(
+                platform="tpu", topology_name="tpu7x=2x2x1"
+            )
+            topo_8c = topologies.get_topology_desc(
+                platform="tpu", topology_name="tpu7x=2x2x2"
+            )
+        except Exception as exc:
+            pytest.skip(f"tpu7x AOT topology unavailable: {exc}")
+
+        rt_env = {
+            "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+            "SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT": "1",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": "2",
+        }
+        sd = jax.ShapeDtypeStruct
+        with _cpu_tpu7x(), patch.dict(os.environ, rt_env):
+            for topo, ep_sz, tot_tok, n_le in (
+                (topo_4c, 8, 32768, 32),
+                (topo_8c, 16, 65536, 16),
+            ):
+                shd0 = jax.sharding.SingleDeviceSharding(topo.devices[0])
+                hdr_len = 2 + ep_sz + n_le * ep_sz
+                hlo = (
+                    jax.jit(
+                        lambda g, go, me, gs, hdr, tr, _ep=ep_sz, _el=n_le: (
+                            pl_mod.compute_block_scatter_routing(
+                                g,
+                                go,
+                                me,
+                                ep_size=_ep,
+                                num_local_experts=_el,
+                                topk=8,
+                                precomputed_counts=(gs, hdr, tr),
+                            )
+                        )
+                    )
+                    .trace(
+                        sd((tot_tok, 8), jnp.int32, sharding=shd0),
+                        sd((), jnp.int32, sharding=shd0),
+                        sd((), jnp.int32, sharding=shd0),
+                        sd((ep_sz * n_le,), jnp.int32, sharding=shd0),
+                        sd((hdr_len,), jnp.int32, sharding=shd0),
+                        sd((), jnp.int32, sharding=shd0),
+                    )
+                    .lower(lowering_platforms=("tpu",))
+                    .as_text()
+                )
+                assert "pallas_bitonic_sort_decode_65536_rot" in hlo, (ep_sz, tot_tok)
+                jax.clear_caches()
+                gc.collect()
     finally:
         jax.clear_caches()
         gc.collect()

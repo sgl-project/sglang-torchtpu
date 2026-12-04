@@ -30,7 +30,11 @@ def _compact_keys_cfg(
         )
         else 0
     )
-    out32_rows = 128 if (n_flat // ep_size) <= 12288 else 256
+    out32_rows = (
+        128
+        if (n_flat // ep_size) <= 12288
+        else (512 if (n_flat // ep_size) > 24576 else 256)
+    )
     if out32_rows == 128 and (n_macro * 32) <= 128:
         r_keep1 = 32
     r_keep2 = out32_rows // n_stage2_blks
@@ -1800,8 +1804,9 @@ def pallas_compact_local_packed_keys(
 
     Compacts active `(rel_expert << tok_bits) | sort_tok` keys (`rel_expert in [0, num_local_experts)`)
     from `global_topk_ids` (`[T_global, 8]`, `N_flat = T_global * 8`) into power-of-2 buffers:
-      - `out32`: `int32[16384]` (`2^14` when `N_flat // ep_size <= 12288`) or `int32[32768]`
-        (`2^15`, Tier 0 when `tier == 0`),
+      - `out32`: `int32[16384]` (`2^14` when `N_flat // ep_size <= 12288`), `int32[32768]`
+        (`2^15`), or `int32[65536]` (`2^16` when `N_flat // ep_size > 24576`) (Tier 0 when
+        `tier == 0`),
       - `out_mid`: `int32[65536]` (`2^16` for `T_global <= 24576`, else `int32[131072]` = `2^17`,
         Tier 1 when `tier == 1`),
       - `tier`: scalar `int32[]` in `{0, 1, 2}` (`2` triggers exact full-batch `jnp.sort` fallback
@@ -1829,7 +1834,11 @@ def pallas_compact_local_packed_keys(
         )
         else 0
     )
-    out32_rows = 128 if (n_flat // ep_size) <= 12288 else 256
+    out32_rows = (
+        128
+        if (n_flat // ep_size) <= 12288
+        else (512 if (n_flat // ep_size) > 24576 else 256)
+    )
     if out32_rows == 128 and (n_macro * 32) <= 128:
         r_keep1 = 32
     r_keep2 = out32_rows // n_stage2_blks
@@ -2171,7 +2180,6 @@ def pallas_bitonic_sort_decode_large_keys(
     if n not in (65536, 131072):
         raise ValueError(f"Expected 65536 or 131072 compacted keys, got {n}")
     n_blks = n // 16384  # 4 for 64K, 8 for 128K
-    log2_m = n_blks.bit_length() - 1
     x_2d = x_1d.reshape(n // LANE, LANE)
     me_sp = my_id.reshape(-1)[0:1].astype(jnp.int32)
     _, _decode_tile = _make_bitonic_pack_decode_fns(
@@ -2203,23 +2211,62 @@ def pallas_bitonic_sort_decode_large_keys(
 
         lax.fori_loop(0, n_blks // 2, _phase1_pair, 0)
 
+        def _cx(a, c, asc_dir: bool):
+            lo, hi = jnp.minimum(a, c), jnp.maximum(a, c)
+            return (lo, hi) if asc_dir else (hi, lo)
+
         def _cmp_xchg_blocks(b0_idx: int, b1_idx: int, asc_dir: bool):
             r0 = pl.multiple_of(b0_idx * 128, 8)
             r1 = pl.multiple_of(b1_idx * 128, 8)
 
             def _tile_cx(t, _):
                 off = pl.multiple_of(t * 8, 8)
-                a = out_ref[pl.ds(r0 + off, 8), :]
-                c = out_ref[pl.ds(r1 + off, 8), :]
-                if asc_dir:
-                    out_ref[pl.ds(r0 + off, 8), :] = jnp.minimum(a, c)
-                    out_ref[pl.ds(r1 + off, 8), :] = jnp.maximum(a, c)
-                else:
-                    out_ref[pl.ds(r0 + off, 8), :] = jnp.maximum(a, c)
-                    out_ref[pl.ds(r1 + off, 8), :] = jnp.minimum(a, c)
+                lo, hi = _cx(
+                    out_ref[pl.ds(r0 + off, 8), :],
+                    out_ref[pl.ds(r1 + off, 8), :],
+                    asc_dir,
+                )
+                out_ref[pl.ds(r0 + off, 8), :] = lo
+                out_ref[pl.ds(r1 + off, 8), :] = hi
                 return _
 
             lax.fori_loop(0, 16, _tile_cx, 0)
+
+        def _cx_4blks(base_blk: int, asc_dir: bool):
+            """Fused dist-2 then dist-1 compare-exchange over 4 blocks in VREGs."""
+            rb = [pl.multiple_of((base_blk + i) * 128, 8) for i in range(4)]
+
+            def _t4(t, _):
+                off = pl.multiple_of(t * 8, 8)
+                v = [out_ref[pl.ds(rb[i] + off, 8), :] for i in range(4)]
+                v[0], v[2] = _cx(v[0], v[2], asc_dir)
+                v[1], v[3] = _cx(v[1], v[3], asc_dir)
+                v[0], v[1] = _cx(v[0], v[1], asc_dir)
+                v[2], v[3] = _cx(v[2], v[3], asc_dir)
+                for i in range(4):
+                    out_ref[pl.ds(rb[i] + off, 8), :] = v[i]
+                return _
+
+            lax.fori_loop(0, 16, _t4, 0)
+
+        def _cx_8blks_asc():
+            """Fused ascending dist-4/2/1 compare-exchange over 8 blocks in VREGs."""
+            rb = [pl.multiple_of(i * 128, 8) for i in range(8)]
+
+            def _t8(t, _):
+                off = pl.multiple_of(t * 8, 8)
+                v = [out_ref[pl.ds(rb[i] + off, 8), :] for i in range(8)]
+                for i in range(4):
+                    v[i], v[i + 4] = _cx(v[i], v[i + 4], True)
+                for b0 in (0, 1, 4, 5):
+                    v[b0], v[b0 + 2] = _cx(v[b0], v[b0 + 2], True)
+                for b0 in (0, 2, 4, 6):
+                    v[b0], v[b0 + 1] = _cx(v[b0], v[b0 + 1], True)
+                for i in range(8):
+                    out_ref[pl.ds(rb[i] + off, 8), :] = v[i]
+                return _
+
+            lax.fori_loop(0, 16, _t8, 0)
 
         def _merge_blk(b_idx, asc_dir: bool, do_decode: bool):
             rb = pl.multiple_of(b_idx * 128, 8)
@@ -2230,35 +2277,40 @@ def pallas_bitonic_sort_decode_large_keys(
                     _decode_tile(merged[b], me_val) if do_decode else merged[b]
                 )
 
-        for k_blk in range(1, log2_m + 1):
-            is_final = k_blk == log2_m
-            grp = 1 << k_blk
-            for step_blk in range(k_blk - 1, -1, -1):
-                dist = 1 << step_blk
-                for b0 in range(n_blks):
-                    if (b0 & dist) == 0:
-                        b1 = b0 | dist
-                        asc_dir = True if is_final else ((b0 & grp) == 0)
-                        _cmp_xchg_blocks(b0, b1, asc_dir)
-            if is_final:
-                lax.fori_loop(
-                    0, n_blks, lambda m, u: (_merge_blk(m, True, True), u)[1], 0
-                )
-            else:
-                n_pairs_g = n_blks // (2 * grp)
-                for pg in range(n_pairs_g):
-                    base_even = pg * 2 * grp
-                    base_odd = base_even + grp
-                    lax.fori_loop(
-                        0,
-                        grp,
-                        lambda j, u, be=base_even, bo=base_odd: (
-                            _merge_blk(be + j, True, False),
-                            _merge_blk(bo + j, False, False),
-                            u,
-                        )[2],
-                        0,
-                    )
+        # Block-level bitonic stage k=1: alternate-direction pairs, then merge.
+        for p in range(n_blks // 2):
+            _cmp_xchg_blocks(2 * p, 2 * p + 1, (p & 1) == 0)
+        for pg in range(n_blks // 4):
+            lax.fori_loop(
+                0,
+                2,
+                lambda j, u, be=pg * 4: (
+                    _merge_blk(be + j, True, False),
+                    _merge_blk(be + 2 + j, False, False),
+                    u,
+                )[2],
+                0,
+            )
+        if n_blks == 8:
+            # Stage k=2 over two 4-block halves (ascending, descending).
+            _cx_4blks(0, True)
+            _cx_4blks(4, False)
+            lax.fori_loop(
+                0,
+                4,
+                lambda j, u: (
+                    _merge_blk(j, True, False),
+                    _merge_blk(4 + j, False, False),
+                    u,
+                )[2],
+                0,
+            )
+            _cx_8blks_asc()
+        else:
+            _cx_4blks(0, True)
+        lax.fori_loop(
+            0, n_blks, lambda m, u: (_merge_blk(m, True, True), u)[1], 0
+        )
 
     call_kw = dict(
         out_shape=jax.ShapeDtypeStruct((n // LANE, LANE), jnp.int32),

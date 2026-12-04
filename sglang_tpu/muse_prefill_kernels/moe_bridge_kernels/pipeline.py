@@ -515,6 +515,21 @@ def _sort_local_packed_lhs_indices(
             )
 
         def _sort_o32(_):
+            if int(o32.shape[0]) in (65536, 131072):
+                from .routing_pallas import pallas_bitonic_sort_decode_large_keys
+
+                raw_tok = pallas_bitonic_sort_decode_large_keys(
+                    o32,
+                    my_id,
+                    num_tokens=num_tokens,
+                    chunk_size=chunk_size,
+                    ep_size=ep_size,
+                    num_local_experts=num_local_experts,
+                    rotate_rs=rotate_rs,
+                )
+                if raw_tok.shape[0] < n_flat:
+                    return jnp.pad(raw_tok, (0, n_flat - raw_tok.shape[0]))
+                return raw_tok
             if int(o32.shape[0]) not in (16384, 32768):
                 return _decode_sorted(jnp.sort(o32))
             from sglang_tpu.kernels.xor1_bridge_all_gather import (
@@ -1771,6 +1786,17 @@ def _d_with_next_in_gather(
     return new_stream, next_in_rest, gathered
 
 
+# Silicon-tuned B2 pipeline schedules keyed by (t_local, ep_size bucket); 0-ULP vs "auto".
+_B2_PIPE_CHUNKS_OPT: dict[tuple[int, int], tuple[int, ...]] = {
+    (1536, 16): (256, 768, 512),
+    (2048, 16): (256, 512, 1024, 256),
+    (3072, 16): (256, 768, 1536, 512),
+    (4096, 16): (256, 1024, 2048, 768),
+    (3072, 8): (512, 1024, 1280, 256),
+    (4096, 8): (512, 1536, 1536, 512),
+}
+
+
 def _resolve_b2_pipe_chunks(
     spec: str, t_local: int, ep_size: int = 8
 ) -> tuple[int, ...] | None:
@@ -1779,6 +1805,11 @@ def _resolve_b2_pipe_chunks(
     clean_l = clean.lower()
     if not clean or clean_l == "fused":
         return None
+    if clean_l == "opt":
+        tuned = _B2_PIPE_CHUNKS_OPT.get((t_local, 16 if ep_size >= 16 else 8))
+        if tuned is not None:
+            return tuned
+        clean_l = "auto"
     if clean_l in ("auto", "legacy"):
         if t_local == 256:
             return (128, 128)
@@ -1810,7 +1841,7 @@ def _resolve_b2_pipe_chunks(
         parts = [p.strip() for p in sched.split(",") if p.strip()]
         if len(parts) < 2:
             raise ValueError(
-                f"SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS={spec!r} must be 'auto', 'legacy', or >=2 comma-separated ints"
+                f"SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS={spec!r} must be 'auto', 'legacy', 'opt', or >=2 comma-separated ints"
             )
         chunks = tuple(int(p) for p in parts)
         if any(c <= 0 or c % 128 != 0 for c in chunks):
