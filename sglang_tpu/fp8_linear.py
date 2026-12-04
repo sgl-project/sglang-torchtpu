@@ -228,6 +228,93 @@ def prepare_tpu_online_fp8_linear_weights(
     _set_channelwise_fp8_weight(layer, layer.weight.data, dtype)
 
 
+def _as_base_contiguous(tensor: torch.Tensor) -> torch.Tensor:
+    tensor = tensor.contiguous()
+    return tensor.clone() if tensor._base is not None else tensor
+
+
+def _resolve_tpu_per_tensor_weight_scale(
+    weight_scale: torch.Tensor,
+    logical_widths: list[int],
+    out_size: int,
+) -> torch.Tensor:
+    """Resolve serialized per-tensor/per-shard scales into ``(1,)`` or ``(N, 1)`` f32."""
+    if sum(logical_widths) != out_size:
+        raise ValueError(
+            "TPU FP8 linear logical widths must cover the local output "
+            f"dimension, got {logical_widths=} and {out_size=}."
+        )
+    scale_f32 = weight_scale.detach().to(torch.float32).reshape(-1)
+    sentinel = torch.finfo(torch.float32).min * 0.5
+
+    if scale_f32.numel() == 1:
+        if scale_f32.item() <= sentinel:
+            raise ValueError("TPU FP8 linear weight_scale was not loaded.")
+        return scale_f32.clone()
+
+    if scale_f32.numel() == len(logical_widths):
+        scale_cpu = scale_f32.cpu()
+        if scale_cpu[0].item() <= sentinel:
+            raise ValueError("TPU FP8 linear weight_scale was not loaded.")
+        # Fused-in-checkpoint weights load one scalar into slot 0 and leave the
+        # remaining shard slots at the finfo(float32).min sentinel.
+        if (scale_cpu[1:] <= sentinel).all().item():
+            return scale_f32[:1].clone()
+        if (scale_cpu <= sentinel).any().item():
+            raise ValueError("TPU FP8 linear weight_scale has unloaded shard entries.")
+        expanded = torch.cat(
+            [
+                scale_f32[idx].reshape(1, 1).expand(width, 1)
+                for idx, width in enumerate(logical_widths)
+            ],
+            dim=0,
+        )
+        return _as_base_contiguous(expanded)
+
+    if scale_f32.numel() == out_size:
+        if scale_f32.min().item() <= sentinel:
+            raise ValueError("TPU FP8 linear weight_scale has unloaded channel entries.")
+        return _as_base_contiguous(scale_f32.reshape(out_size, 1))
+
+    raise ValueError(
+        "Unsupported TPU FP8 linear weight_scale shape "
+        f"{tuple(weight_scale.shape)} for logical_widths={logical_widths} "
+        f"and out_size={out_size}."
+    )
+
+
+def prepare_tpu_per_tensor_fp8_linear_weights(layer: Module) -> None:
+    """Post-load preparation for serialized per-tensor FP8 dense linear layers on TPU.
+
+    Multi-shard fused projections (e.g. ``qkv_proj``, ``in_proj_qkvz``) expand
+    per-shard checkpoint scales into per-output-channel ``[N, 1]`` scales
+    without requantizing, preserving exact checkpoint FP8 bytes and keeping
+    TP-replicated heads byte-identical across ranks. Unaligned projections
+    (``K % 16 != 0`` or ``N % 16 != 0``, e.g. GDN ``in_proj_ba`` at ``N=8``)
+    are dequantized to dense precision at load time.
+    """
+    weight = layer.weight.data
+    out_size, in_size = weight.shape
+    logical_widths = list(getattr(layer, "logical_widths", None) or [out_size])
+    weight_scale = _resolve_tpu_per_tensor_weight_scale(
+        layer.weight_scale.data, logical_widths, out_size
+    )
+
+    if in_size % 16 != 0 or out_size % 16 != 0:
+        orig_dtype = getattr(layer, "orig_dtype", None) or torch.bfloat16
+        dequant = (weight.to(torch.float32) * weight_scale.reshape(-1, 1)).to(
+            orig_dtype
+        )
+        copy_or_rebind_param(layer, "weight", _as_base_contiguous(dequant.t()))
+        _clear_replaced_param(layer, "weight_scale")
+        _clear_replaced_param(layer, "input_scale")
+        return
+
+    copy_or_rebind_param(layer, "weight", _as_base_contiguous(weight.t()))
+    copy_or_rebind_param(layer, "weight_scale", weight_scale)
+    _clear_replaced_param(layer, "input_scale")
+
+
 def register_tpu_block_fp8_linear() -> None:
     """Register the Pallas block-FP8 matmul custom op before torch.compile tracing."""
     from sglang_tpu.quantized_matmul import register_tpu_block_fp8_matmul_op
@@ -263,14 +350,30 @@ def _quantize_activation_per_row(
 def apply_tpu_fp8_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
-    weight_scale: torch.Tensor,
+    weight_scale: torch.Tensor | None,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply dense FP8 linear on TPU.
 
     ``weight`` follows SGLang's post-load dense-linear layout ``[K, N]``.
-    ``weight_scale`` may be scalar or per-output-channel ``[N]``.
+    ``weight_scale`` may be scalar, per-output-channel ``[N]`` / ``[N, 1]``,
+    or ``None`` when unaligned weights were dequantized at load time.
     """
+    if x.shape[-1] != weight.shape[0]:
+        raise ValueError(
+            f"Input hidden dim {x.shape[-1]} must match weight hidden dim "
+            f"{weight.shape[0]}."
+        )
+    if weight_scale is None:
+        if weight.is_floating_point() and weight.element_size() == 1:
+            raise ValueError(
+                "TPU dense FP8 linear requires weight_scale for FP8 weights."
+            )
+        w = weight if weight.dtype == x.dtype else weight.to(x.dtype)
+        out = torch.matmul(x, w)
+        if bias is not None:
+            out = out + bias
+        return out
 
     if weight_scale.ndim == 2 and weight_scale.shape[1] == 1:
         weight_scale = weight_scale.reshape(-1)
@@ -278,11 +381,6 @@ def apply_tpu_fp8_linear(
         raise NotImplementedError(
             "TPU dense FP8 linear only supports per-tensor or per-output-channel "
             f"weight scales; got {tuple(weight_scale.shape)}."
-        )
-    if x.shape[-1] != weight.shape[0]:
-        raise ValueError(
-            f"Input hidden dim {x.shape[-1]} must match weight hidden dim "
-            f"{weight.shape[0]}."
         )
     if weight.shape[0] % 16 != 0 or weight.shape[1] % 16 != 0:
         raise ValueError(

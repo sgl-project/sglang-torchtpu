@@ -8,7 +8,7 @@ import unittest
 
 import torch
 
-from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
 from sglang.srt.runtime_context import get_context
 from sglang.test.test_utils import CustomTestCase
@@ -156,6 +156,81 @@ class TestTpuFp8Linear(CustomTestCase):
 
         with self.assertRaisesRegex(ValueError, "multiples of 16"):
             apply_tpu_fp8_linear(x, weight, weight_scale)
+
+    def test_serialized_per_tensor_fp8_linear_and_unaligned_ba_compiled(self):
+        device = torch.device("tpu")
+        gen = torch.Generator().manual_seed(11)
+        fp8_max = torch.finfo(torch.float8_e4m3fn).max
+        config = Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="static",
+            weight_block_size=None,
+        )
+        method = Fp8LinearMethod(config)
+
+        for name, logical_widths, shard_scales, expect_fp8 in (
+            ("fused_aligned", [64, 32, 32], [0.005, 0.04, 0.25], True),
+            ("unaligned_ba", [4, 4], [0.015, 0.12], False),
+        ):
+            with self.subTest(case=name):
+                in_size = 128
+                q_shards, ref_shards = [], []
+                for width, scale in zip(logical_widths, shard_scales):
+                    raw = (
+                        torch.randn(width, in_size, generator=gen) * (scale * 120.0)
+                    ).clamp(-scale * fp8_max, scale * fp8_max)
+                    q = (raw / scale).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+                    q_shards.append(q)
+                    ref_shards.append(q.float() * scale)
+                weight_ref = torch.cat(ref_shards, dim=0)
+
+                layer = torch.nn.Module()
+                layer.orig_dtype = torch.bfloat16
+                layer.logical_widths = logical_widths
+                layer.weight = torch.nn.Parameter(
+                    torch.cat(q_shards, dim=0).to(device), requires_grad=False
+                )
+                layer.weight_scale = torch.nn.Parameter(
+                    torch.tensor(shard_scales, dtype=torch.float32, device=device),
+                    requires_grad=False,
+                )
+                layer.input_scale = torch.nn.Parameter(
+                    torch.ones(len(logical_widths), dtype=torch.float32, device=device),
+                    requires_grad=False,
+                )
+                method.process_weights_after_loading(layer)
+
+                if expect_fp8:
+                    self.assertEqual(layer.weight.dtype, torch.float8_e4m3fn)
+                    self.assertEqual(
+                        tuple(layer.weight_scale.shape), (sum(logical_widths), 1)
+                    )
+                else:
+                    self.assertEqual(layer.weight.dtype, torch.bfloat16)
+                    self.assertIsNone(layer.weight_scale)
+                self.assertIsNone(layer.input_scale)
+
+                x = torch.randn(5, in_size, generator=gen, dtype=torch.bfloat16).to(
+                    device
+                )
+                eager_out = method.apply(layer, x)
+                compiled = torch.compile(
+                    lambda inp: method.apply(layer, inp),
+                    backend="tpu",
+                    fullgraph=True,
+                    dynamic=False,
+                )
+                compiled_out = compiled(x)
+                ref = x.cpu().float() @ weight_ref.t()
+                torch.testing.assert_close(compiled_out.cpu(), eager_out.cpu())
+                offset = 0
+                max_rel = 0.08 if expect_fp8 else 0.02
+                for width in logical_widths:
+                    o_shard = eager_out.cpu()[:, offset : offset + width].float()
+                    r_shard = ref[:, offset : offset + width]
+                    rel_err = (o_shard - r_shard).abs().max() / r_shard.abs().max()
+                    self.assertLess(rel_err.item(), max_rel)
+                    offset += width
 
     def test_block_fp8_linear_uses_block_scales_at_runtime(self):
         device = torch.device("tpu")

@@ -969,7 +969,7 @@ class TestNvfp4ModelOptTpuGuard(CustomTestCase):
         )
         mixed_config_cls = platform.get_quantization_config("modelopt_mixed")
         self.assertIs(mixed_config_cls, modelopt_quant.TpuModelOptMixedPrecisionConfig)
-        with self.assertRaisesRegex(NotImplementedError, "not supported on TPU"):
+        with self.assertRaises(ValueError):
             mixed_config_cls.from_config({})
         self.assertIsNone(platform.get_quantization_config("modelopt_fp8"))
         with (

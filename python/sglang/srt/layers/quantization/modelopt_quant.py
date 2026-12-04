@@ -890,6 +890,14 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                     kv_cache_quant_algo = "NVFP4"
                 else:
                     kv_cache_quant_algo = "auto"
+            elif isinstance(kv_cache_scheme, str):
+                scheme_name = kv_cache_scheme.strip().upper()
+                if scheme_name in ("FP8", "FLOAT8"):
+                    kv_cache_quant_algo = "FP8"
+                elif scheme_name in ("FP4", "FLOAT4", "NVFP4"):
+                    kv_cache_quant_algo = "NVFP4"
+                else:
+                    kv_cache_quant_algo = "auto"
             else:
                 kv_cache_quant_algo = config.get("kv_cache_quant_algo")
             exclude_modules = config.get("ignore", config.get("exclude_modules"))
@@ -1148,15 +1156,121 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
 
 
 class TpuModelOptMixedPrecisionConfig(ModelOptMixedPrecisionConfig):
-    """Fail-closed boundary for unsupported TPU ModelOpt mixed checkpoints."""
+    """TPU ModelOpt MIXED_PRECISION config (NVFP4 MoE + FP8 dense + BF16 holdouts)."""
+
+    def __init__(
+        self,
+        *args,
+        fp8_linear_config: Optional[Fp8Config] = None,
+        **kwargs,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.fp8_linear_config = fp8_linear_config or Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="static",
+            weight_block_size=None,
+            packed_modules_mapping=self.packed_modules_mapping,
+            kv_cache_quant_algo=self.kv_cache_quant_algo,
+        )
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> TpuModelOptMixedPrecisionConfig:
-        raise NotImplementedError(
-            "ModelOpt MIXED_PRECISION checkpoints are not supported on TPU. "
-            "TPU packed-FP4 support requires the MoE-only block-128/256/512 "
-            "modelopt_fp4 checkpoint schema."
+        inst = super().from_config(config)
+        section = (
+            config["quantization"]
+            if isinstance(config.get("quantization"), dict)
+            else config
         )
+        nvfp4_entry = next(
+            (
+                info
+                for info in inst.quantized_layers.values()
+                if info.get("quant_algo", "").upper() in ("NVFP4", "W4A16_NVFP4")
+            ),
+            {},
+        )
+        tpu_nvfp4_config = TpuModelOptCompatibleFp4Config(
+            is_checkpoint_nvfp4_serialized=True,
+            kv_cache_quant_algo=inst.kv_cache_quant_algo,
+            group_size=inst.nvfp4_config.group_size,
+            exclude_modules=[],
+            packed_modules_mapping=inst.packed_modules_mapping,
+            global_scale=nvfp4_entry.get(
+                "global_scale", section.get("global_scale", True)
+            ),
+            scale_dtype=nvfp4_entry.get("scale_dtype", section.get("scale_dtype")),
+        )
+        inst.nvfp4_config = tpu_nvfp4_config
+        inst.nvfp4a16_config = tpu_nvfp4_config
+        return inst
+
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> Optional[QuantizeMethodBase]:
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+        from sglang.srt.layers.vocab_parallel_embedding import (
+            ParallelLMHead,
+            VocabParallelEmbedding,
+        )
+
+        quant_algo = self._resolve_quant_algo(prefix)
+
+        if isinstance(layer, (LinearBase, ParallelLMHead)):
+            if is_layer_skipped(
+                prefix, self.exclude_modules, self.packed_modules_mapping or {}
+            ) or self.is_layer_excluded(prefix):
+                return UnquantizedLinearMethod()
+            if quant_algo == "FP8":
+                return Fp8LinearMethod(self.fp8_linear_config)
+            if quant_algo in _BLOCK_FP8_ALGOS:
+                return Fp8LinearMethod(self.fp8_block_config)
+            if quant_algo is None:
+                return UnquantizedLinearMethod()
+            raise NotImplementedError(
+                f"TPU ModelOpt MIXED_PRECISION does not support {quant_algo!r} "
+                f"dense linear layer {prefix!r}."
+            )
+
+        if isinstance(layer, VocabParallelEmbedding):
+            if is_layer_skipped(
+                prefix, self.exclude_modules, self.packed_modules_mapping or {}
+            ) or self.is_layer_excluded(prefix):
+                return None
+            if quant_algo is None:
+                return None
+            raise NotImplementedError(
+                f"TPU ModelOpt MIXED_PRECISION does not support {quant_algo!r} "
+                f"embedding layer {prefix!r}."
+            )
+
+        if self.kv_cache_quant_algo and isinstance(layer, RadixAttention):
+            if self.kv_cache_quant_algo == "FP8":
+                return ModelOptFp8KVCacheMethod(self.fp8_config)
+            if self.kv_cache_quant_algo == "auto":
+                return None
+            raise NotImplementedError(
+                f"TPU ModelOpt MIXED_PRECISION does not support "
+                f"{self.kv_cache_quant_algo!r} KV cache."
+            )
+
+        if isinstance(layer, FusedMoE):
+            if self.is_layer_excluded(prefix):
+                return None
+            if quant_algo in ("NVFP4", "W4A16_NVFP4"):
+                return TpuModelOptNvFp4FusedMoEMethod(
+                    self.nvfp4_config, requant_group_size="auto"
+                )
+            if quant_algo in _BLOCK_FP8_ALGOS:
+                return Fp8MoEMethod(self.fp8_block_config)
+            if quant_algo is None:
+                return None
+            raise NotImplementedError(
+                f"TPU ModelOpt MIXED_PRECISION does not support {quant_algo!r} "
+                f"MoE layer {prefix!r}."
+            )
+
+        return None
 
 
 class ModelOptFp8MoEMethod(FusedMoEMethodBase):
@@ -2547,6 +2661,9 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
     def _uses_global_scale_parameters(self) -> bool:
         return True
 
+    def _uses_global_input_scales(self) -> bool:
+        return True
+
     @property
     def enable_flashinfer_cutlass_moe(self) -> bool:
         from sglang.srt.layers.moe import get_moe_runner_backend
@@ -2787,20 +2904,26 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         # nvfp4_online installs per-token activation scales after loading;
         # per-tensor paths default to 1.0 here.
         input_scale_fill = 1.0 if not is_nvfp4_online else None
+        use_global_input_scales = self._uses_global_input_scales()
+        input_scale_experts = (
+            layer.num_experts if use_global_input_scales else layer.num_local_experts
+        )
         w13_input_scale = _make_per_tensor_scale_parameter(
-            (layer.num_experts, num_shards),
+            (input_scale_experts, num_shards),
             weight_loader=weight_loader,
             fill_value=input_scale_fill,
         )
-        w13_input_scale._sglang_require_global_experts = True
+        if use_global_input_scales:
+            w13_input_scale._sglang_require_global_experts = True
         layer.register_parameter("w13_input_scale", w13_input_scale)
 
         w2_input_scale = _make_per_tensor_scale_parameter(
-            (layer.num_experts,),
+            (input_scale_experts,),
             weight_loader=weight_loader,
             fill_value=input_scale_fill,
         )
-        w2_input_scale._sglang_require_global_experts = True
+        if use_global_input_scales:
+            w2_input_scale._sglang_require_global_experts = True
         layer.register_parameter("w2_input_scale", w2_input_scale)
 
     def _build_mega_moe_weights(self, layer: torch.nn.Module) -> None:
@@ -3527,7 +3650,12 @@ class TpuModelOptNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
 
     SUPPORTED_GROUP_SIZES = (16, 32, 64, 128, 256, 512)
 
-    def __init__(self, quant_config: TpuModelOptCompatibleFp4Config):
+    def __init__(
+        self,
+        quant_config: TpuModelOptCompatibleFp4Config,
+        *,
+        requant_group_size: int | str | None = None,
+    ):
         # Do not run the GPU backend/capability validation in the parent
         # constructor. TPU validates its checkpoint and runner contracts below.
         if quant_config.group_size not in self.SUPPORTED_GROUP_SIZES:
@@ -3573,6 +3701,7 @@ class TpuModelOptNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             else (torch.bfloat16 if quant_config.global_scale else torch.float32)
         )
         self.quant_config = quant_config
+        self._requant_group_size = requant_group_size
         self.enable_flashinfer_trtllm_moe = False
 
     def _weight_scale_dtype(self) -> torch.dtype:
@@ -3583,6 +3712,9 @@ class TpuModelOptNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
 
     def _uses_global_scale_parameters(self) -> bool:
         return self.quant_config.global_scale
+
+    def _uses_global_input_scales(self) -> bool:
+        return False
 
     def create_weights(
         self,
@@ -3664,6 +3796,7 @@ class TpuModelOptNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             group_size=self.quant_config.group_size,
             scale_dtype=self._prepared_scale_dtype,
             use_fused_rs=self.handles_moe_reduction,
+            requant_group_size=self._requant_group_size,
         )
 
     def create_moe_runner(
@@ -3680,6 +3813,7 @@ class TpuModelOptNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                 "TPU NVFP4 MoE supports only --moe-runner-backend auto, "
                 "pallas_tpu, or pallas_tpu_fused_rs"
             )
+        self._moe_runner_backend = moe_runner_backend
         # Compatibility is resolved after model setup in _resolve_fused_rs.
 
     def apply(
