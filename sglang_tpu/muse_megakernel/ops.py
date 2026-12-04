@@ -35,6 +35,7 @@ from sglang_tpu.muse_megakernel.common import trace as mk_trace
 from sglang_tpu.muse_megakernel.common.config import (
     PREFILL_TP,
     ROW_ALIGN,
+    SP_ROW_ALIGN,
     MKConfig,
     PFConfig,
 )
@@ -66,7 +67,7 @@ from sglang_tpu.muse_megakernel.decode.spep.kernel import (
 )
 from sglang_tpu.muse_megakernel.decode.tp import kernel as K
 from sglang_tpu.muse_megakernel.prefill import spep as PF_SP
-from sglang_tpu.muse_megakernel.prefill import tp as PF
+from sglang_tpu.muse_megakernel.prefill import sptp as PF_SPTP
 from sglang_tpu.unified_kv_pool import TpuUnifiedSWAKVPool
 
 logger = logging.getLogger(__name__)
@@ -206,10 +207,6 @@ def _validate_ep_serving(parallel: ParallelContext) -> None:
             "SGLANG_TPU_MUSE_MOE_MODE=ep: extend must run prefill/spep on the decode layout; "
             f"set {', '.join(missing)}"
         )
-    if tpu_envs.SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER.get():
-        raise NotImplementedError(
-            "SGLANG_TPU_MUSE_MOE_MODE=ep: prefill/spep has no SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER"
-        )
 
 
 def _ep_wo(
@@ -260,6 +257,39 @@ def _unpool_weight(weight: torch.Tensor, *, ep: bool) -> torch.Tensor:
     return _k_major(
         tensor_model_parallel_all_gather(weight.detach().contiguous(), dim=0)
     )
+
+
+# prefill/sptp's replicated operands, in place of the TP slices of the same names
+SPTP_WEIGHT_NAMES = ("smalls", "wo", "wpool", "wunpool")
+
+
+def _append_sptp_weights(
+    out: dict[str, list[torch.Tensor]],
+    sm: torch.Tensor,
+    o_proj: torch.Tensor,
+    moe: torch.nn.Module,
+) -> None:
+    """One layer of prefill/sptp's operands: the whole wo [tp * qd, H], pool [H, H_e] and
+    unpool [H_e, H] in fp8, each quantized whole, and a copy of the TP smalls sm with their
+    scales. The decode slices keep their own quantization (wo's K is split over ranks)."""
+    from sglang.srt.distributed import tensor_model_parallel_all_gather
+
+    whole = {
+        "wo": tensor_model_parallel_all_gather(_k_major(o_proj), dim=0),
+        "wpool": _k_major(
+            tensor_model_parallel_all_gather(
+                moe.pre_expert_proj.weight.detach().contiguous(), dim=0
+            )
+        ),
+        "wunpool": _unpool_weight(moe.post_expert_proj.weight, ep=True),
+    }
+    sm = sm.clone()
+    for name, w in whole.items():
+        q, scale = _fp8_channelwise(w)
+        out[name].append(q)
+        sm[SMALL[name + "_s"]] = 0.0
+        sm[SMALL[name + "_s"], : scale.numel()] = scale
+    out["smalls"].append(sm)
 
 
 def w4a16_layers_of(kinds: tuple, qblock: int) -> tuple:
@@ -366,14 +396,12 @@ class MuseMegakernel(torch.nn.Module):
         expert_groups: tuple = (),
         moe_mode: MoeMode,
         prefill: bool = False,
-        prefill_fp8_gather: bool = False,
         w4a16_layers: tuple = (),
     ) -> None:
         super().__init__()
         self.geo = geo
         # extend steps run the prefill program
         self.prefill = prefill
-        self.prefill_fp8_gather = prefill_fp8_gather
         # layers of block-requantized fp4 experts, which the fused-RS MoE runs as W4A16
         self.w4a16_layers = w4a16_layers
         # ep: whole experts per rank in the experts list (the EP megakernel)
@@ -399,6 +427,13 @@ class MuseMegakernel(torch.nn.Module):
         self.prefill_whole_wo = "wo_full" in weights
         if self.prefill_whole_wo:
             self.register_buffer("w_wo_full", weights["wo_full"], persistent=False)
+        # TP: prefill/sptp's replicated wo / pool / unpool and their smalls
+        self.prefill_sptp_weights = "sptp_smalls" in weights
+        if self.prefill_sptp_weights:
+            for name in SPTP_WEIGHT_NAMES:
+                self.register_buffer(
+                    f"w_sptp_{name}", weights[f"sptp_{name}"], persistent=False
+                )
         for i, t in enumerate(experts):
             self.register_buffer(f"expert_{i}", t, persistent=False)
         self.n_expert_refs = len(experts)
@@ -450,7 +485,7 @@ class MuseMegakernel(torch.nn.Module):
                 f"{PREFILL_TP}, got {parallel.tp_size}"
             )
         if prefill:
-            _check_prefill_setup()
+            _check_prefill_setup(SP_ROW_ALIGN if ep else ROW_ALIGN)
         geo = _ModelSpec(model, ep_ranks=parallel.moe_ep_size if ep else 1)
         decoder = model.model
         L, H = geo.n_layers, geo.hidden
@@ -458,6 +493,8 @@ class MuseMegakernel(torch.nn.Module):
         device = decoder.norm.weight.device
         qkvg, wo, wpool, wunpool, wrouter, smalls = [], [], [], [], [], []
         wo_full: list[torch.Tensor] = []  # EP only: the whole wo prefill/spep reads
+        # TP prefill (prefill/sptp) only: replicated wo / pool / unpool and their smalls
+        sptp_w: dict[str, list[torch.Tensor]] = {n: [] for n in SPTP_WEIGHT_NAMES}
         experts, kinds = [], []
         qblock = tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.get()
         if qblock:
@@ -534,6 +571,8 @@ class MuseMegakernel(torch.nn.Module):
                     mats[-1], scale = _fp8_channelwise(mats[-1])
                 sm[S[name + "_s"], : scale.numel()] = scale
             smalls.append(sm)
+            if prefill and not ep:
+                _append_sptp_weights(sptp_w, sm, attn.o_proj.weight, moe)
             kind = _expert_kind(moe.experts)
             kinds.append(kind)
             if ep:
@@ -573,6 +612,8 @@ class MuseMegakernel(torch.nn.Module):
         }
         if wo_full:
             weights["wo_full"] = _stack(wo_full)
+        if prefill and not ep:
+            weights.update({f"sptp_{n}": _stack(ts) for n, ts in sptp_w.items()})
         extra = sum(t.numel() * t.element_size() for t in weights.values())
         logger.info(
             "Muse megakernel prepared: %d layers, experts %s, %.2f GiB of K-major copies per device",
@@ -592,7 +633,6 @@ class MuseMegakernel(torch.nn.Module):
             expert_groups=expert_groups,
             moe_mode=moe_mode,
             prefill=prefill,
-            prefill_fp8_gather=tpu_envs.SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER.get(),
             # under EP no native MoE runs (the experts hold the EP layout)
             w4a16_layers=() if ep else w4a16_layers_of(tuple(kinds), qblock),
         )
@@ -1047,7 +1087,6 @@ class MuseMegakernel(torch.nn.Module):
             global_layers=g.global_layers,
             capture_layers=capture,
             rows=rows,
-            fp8_gather=self.prefill_fp8_gather,
             expert_groups=self.expert_groups,
             w4a16_layers=self.w4a16_layers,
             sp=sp,
@@ -1067,10 +1106,16 @@ class MuseMegakernel(torch.nn.Module):
             return step_rows(num_tokens, self.tp_size, self.moe_mode) <= self.max_rows
         if self.prefill and mode.is_extend():
             # token buckets (tpu_compile_tokens) must tile the prefill kernels
-            if num_tokens % ROW_ALIGN:
+            align = SP_ROW_ALIGN if self.moe_mode == "ep" else ROW_ALIGN
+            if num_tokens % align:
                 raise ValueError(
                     f"{num_tokens}-token extend step: the Muse prefill program needs "
-                    f"multiples of {ROW_ALIGN} tokens (tpu_compile_tokens)"
+                    f"multiples of {align} tokens (tpu_compile_tokens)"
+                )
+            # prefill/sptp runs every sequence through one MIXED pass (no DECODE pass)
+            if self.moe_mode != "ep" and mode.is_mixed():
+                raise NotImplementedError(
+                    f"prefill/sptp runs pure extend batches, got {mode}"
                 )
             return True
         return False
@@ -1162,6 +1207,8 @@ class MuseMegakernel(torch.nn.Module):
         weights = [
             self.w_wo_full
             if n == "wo" and self.prefill_whole_wo
+            else getattr(self, f"w_sptp_{n}")
+            if self.prefill_sptp_weights and n in SPTP_WEIGHT_NAMES
             else getattr(self, f"w_{n}")
             for n in WEIGHT_NAMES
         ]
@@ -1510,7 +1557,7 @@ def _export_program(
     return callable_
 
 
-def _check_prefill_setup() -> None:
+def _check_prefill_setup(align: int) -> None:
     """Refuses at load time what the prefill program would only reject on its first extend
     step (the pool dtype is still checked per step, where the pool is known)."""
     from sglang.srt.runtime_context import get_exec
@@ -1527,11 +1574,11 @@ def _check_prefill_setup() -> None:
             "SGLANG_TPU_MUSE_MK_PREFILL: the prefill program reads SEQ_ALONG_LANE pools "
             "(SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1)"
         )
-    bad = [t for t in get_exec().graph.tpu_compile_tokens or () if t % ROW_ALIGN]
+    bad = [t for t in get_exec().graph.tpu_compile_tokens or () if t % align]
     if bad:
         raise NotImplementedError(
             f"SGLANG_TPU_MUSE_MK_PREFILL: tpu_compile_tokens must be multiples of "
-            f"{ROW_ALIGN}, got {bad}"
+            f"{align}, got {bad}"
         )
 
 
@@ -1580,26 +1627,25 @@ def _build_callable(cfg: MKConfig, tp: int, ep: EPArm | None = None):
 
 
 def _build_prefill_callable(cfg: PFConfig):
-    """The prefill program (prefill.build_forward) over the TP mesh; batched RPA updates the
-    pools in place."""
+    """The prefill program (prefill/spep with EP experts, else prefill/sptp) over the TP mesh;
+    batched RPA updates the pools in place."""
     B = cfg.n_kv_buffers
-    n_experts = PF_SP.n_expert_refs(cfg) if cfg.sp else n_expert_refs(cfg)
-    n_args = PF.N_STEP_ARGS + len(WEIGHT_NAMES) + n_experts + B
+    prog = PF_SP if cfg.sp else PF_SPTP
+    n_args = PF_SPTP.N_STEP_ARGS + len(WEIGHT_NAMES) + prog.n_expert_refs(cfg) + B
     ukv = f"_ukv{B}" if cfg.kv_buf_map else ""
     callable_ = _export_program(
-        (PF_SP.build_forward if cfg.sp else PF.build_forward)(cfg),
+        prog.build_forward(cfg),
         tp=cfg.tp,
         n_args=n_args,
         kv0=n_args - B,
         n_out=2 + B,
-        tag=f"muse_prefill{'_sp' if cfg.sp else ''}_r{cfg.rows}_c{len(cfg.capture_layers)}{ukv}",
+        tag=f"muse_prefill_{'sp' if cfg.sp else 'sptp'}_r{cfg.rows}_c{len(cfg.capture_layers)}{ukv}",
     )
     logger.info(
-        "Muse prefill program built: sp=%s rows=%d capture=%s fp8_gather=%s w4a16_layers=%d",
+        "Muse prefill program built: sp=%s rows=%d capture=%s w4a16_layers=%d",
         cfg.sp,
         cfg.rows,
         cfg.capture_layers,
-        cfg.fp8_gather,
         len(cfg.w4a16_layers),
     )
     return callable_

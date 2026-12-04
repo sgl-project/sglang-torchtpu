@@ -467,23 +467,19 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
 # ---------------------------------------------------------------- prefill program
 # The grid collectives (common.coll.GridColl) route over a 2x2 grid of two-core chips.
 PREFILL_TP = 8
-# Row tiles of the fused kernels; larger ones overflow VMEM.
-ATTN_OUT_TILE = 64
-POST_MOE_TILE = 128
-# post_moe tiles POST_MOE_TILE rows as POST_MOE_TILE / tp rows of each rank's token block.
-ROW_ALIGN = POST_MOE_TILE
-# the SP program has no post_moe tiling: rows split evenly over tp ranks, 2+ rows each
+# prefill/sptp's post-attention kernels tile 128 own rows per rank
+ROW_ALIGN = 128 * PREFILL_TP
+# the SP program has no row tiling: rows split evenly over tp ranks, 2+ rows each
 SP_ROW_ALIGN = 16
 
 
 class PFConfig(MuseGeometry, frozen=True, kw_only=True):
     """Model geometry (per device) and chunk shape of one compiled prefill program."""
 
-    # the expert-input and post-expert-projection all-gathers carry e4m3 blocks, one scale each
-    fp8_gather: bool = False
     # layers whose fp4 experts are block-requantized (SGLANG_TPU_MUSE_MK_QBLOCK): W4A16 MoE
     w4a16_layers: tuple = ()
-    # sequence-parallel prefill (prefill/spep): rows / tp rows per rank, MoE on whole experts (EP)
+    # sequence-parallel prefill with whole experts (prefill/spep, EP); else prefill/sptp (TP
+    # experts)
     sp: bool = False
     # per layer "fp4" / "fp8": the SP program's expert dot kinds
     expert_kinds: tuple = ()
