@@ -6051,6 +6051,50 @@ def pallas_ulysses_local_gate(
     )(x_fp8_shard, w_gate_fp8, w_gate_sc_2d)
 
 
+def build_a1_ulysses_peers(
+    tp_deg: int,
+    tp_axis: str = "model",
+    me_val: jax.Array | None = None,
+) -> jax.Array:
+    """Returns per-core ``int32[tp_deg]`` torus peer schedule ending at self ``me``.
+
+    Can be computed once at prefill entry and passed via ``peers_1d`` into
+    ``pallas_a1_ulysses_qkv_gate_async_a2a`` to avoid per-layer ``pallas_axis_index_1d``
+    launches across all layers.
+    """
+    if me_val is None:
+        me_val = pallas_axis_index_1d(tp_axis)[0] if tp_deg > 1 else jnp.int32(0)
+    else:
+        me_val = jnp.asarray(me_val, dtype=jnp.int32).reshape(())
+    if tp_deg == 16:
+        d0 = (14, 15, 6, 10, 12, 7, 11, 13, 2, 4, 8, 3, 5, 9, 1, 0)
+        d1 = (15, 14, 10, 12, 6, 11, 13, 7, 4, 8, 2, 5, 9, 3, 1, 0)
+        d_sel = jnp.where(
+            (me_val & 1) == 0,
+            jnp.asarray(d0, dtype=jnp.int32),
+            jnp.asarray(d1, dtype=jnp.int32),
+        )
+        return lax.bitwise_xor(me_val, d_sel)
+    if tp_deg == 8:
+        d0 = (6, 7, 2, 4, 3, 5, 1, 0)
+        d1 = (7, 6, 4, 2, 5, 3, 1, 0)
+        d_sel = jnp.where(
+            (me_val & 1) == 0,
+            jnp.asarray(d0, dtype=jnp.int32),
+            jnp.asarray(d1, dtype=jnp.int32),
+        )
+        return lax.bitwise_xor(me_val, d_sel)
+    if tp_deg > 1 and (tp_deg & (tp_deg - 1)) == 0:
+        d_seq = tuple(
+            sorted(range(1, tp_deg), key=lambda x: (-bin(x).count("1"), -x))
+        ) + (0,)
+        return lax.bitwise_xor(me_val, jnp.asarray(d_seq, dtype=jnp.int32))
+    if tp_deg > 1:
+        d_off = tuple(range(1, tp_deg)) + (0,)
+        return lax.rem(me_val + jnp.asarray(d_off, dtype=jnp.int32), tp_deg)
+    return jnp.zeros((1,), dtype=jnp.int32)
+
+
 def pallas_a1_ulysses_qkv_gate_async_a2a(
     x_fp8_shard: jax.Array,
     w_qkv_3d: jax.Array,
@@ -6070,6 +6114,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     rope_mode: str = "interleaved_roll",
     has_rope: bool = True,
     tp_axis: str = "model",
+    peers_1d: jax.Array | None = None,
     max_q_slots: int = 16,
     vmem_limit_mb: int = 62,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -6145,7 +6190,8 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             num_q_slots = min(max_q_slots, tp_deg)
     elif (
         is_fp8_q
-        and c_k == 2048
+        and c_k >= 2048
+        and c_k % 2048 == 0
         and h_kv_local == 1
         and tp_deg == 16
         and k_dim <= 8192
@@ -6161,8 +6207,8 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         and k_dim <= 8192
         and vmem_limit_mb >= 62
     ):
-        t_blk = 1536
-        num_q_slots = min(max_q_slots, 8)
+        t_blk = 3072
+        num_q_slots = min(max_q_slots, 4 if use_rope else 6)
     elif (
         ((is_fp8_q and c_k >= 1024) or c_k >= 2048)
         and c_k % 1024 == 0
@@ -6211,7 +6257,11 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         + wg_buf_lvls * k_dim * q_size
         + 2 * t_blk * q_size * 2
     )
-    max_native_tblk = 1536 if (is_fp8_q and tp_deg == 16) else 1024
+    max_native_tblk = (
+        2048
+        if (is_fp8_q and tp_deg == 16 and num_blk == 1)
+        else (1536 if (is_fp8_q and tp_deg == 16) else 1024)
+    )
     use_native_x = (
         (num_blk >= 2 or (is_fp8_q and num_blk == 1))
         and t_blk <= max_native_tblk
@@ -6273,35 +6323,10 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     # On TPU7x 2x2x2 (TP=16: id=8z+4y+2x+core) and 2x2x1 (TP=8: id=4y+2x+core), core 0
     # and core 1 on each chip drive orthogonal torus axes simultaneously while launching
     # multi-hop pushes first and draining remote pushes behind chipmate + self compute.
-    me_val = pallas_axis_index_1d(tp_axis)[0] if tp_deg > 1 else jnp.int32(0)
-    if tp_deg == 16:
-        d0 = (14, 15, 6, 10, 12, 7, 11, 13, 2, 4, 8, 3, 5, 9, 1, 0)
-        d1 = (15, 14, 10, 12, 6, 11, 13, 7, 4, 8, 2, 5, 9, 3, 1, 0)
-        d_sel = jnp.where(
-            (me_val & 1) == 0,
-            jnp.asarray(d0, dtype=jnp.int32),
-            jnp.asarray(d1, dtype=jnp.int32),
-        )
-        peers_1d = lax.bitwise_xor(me_val, d_sel)
-    elif tp_deg == 8:
-        d0 = (6, 7, 2, 4, 3, 5, 1, 0)
-        d1 = (7, 6, 4, 2, 5, 3, 1, 0)
-        d_sel = jnp.where(
-            (me_val & 1) == 0,
-            jnp.asarray(d0, dtype=jnp.int32),
-            jnp.asarray(d1, dtype=jnp.int32),
-        )
-        peers_1d = lax.bitwise_xor(me_val, d_sel)
-    elif tp_deg > 1 and (tp_deg & (tp_deg - 1)) == 0:
-        d_seq = tuple(
-            sorted(range(1, tp_deg), key=lambda x: (-bin(x).count("1"), -x))
-        ) + (0,)
-        peers_1d = lax.bitwise_xor(me_val, jnp.asarray(d_seq, dtype=jnp.int32))
-    elif tp_deg > 1:
-        d_off = tuple(range(1, tp_deg)) + (0,)
-        peers_1d = lax.rem(me_val + jnp.asarray(d_off, dtype=jnp.int32), tp_deg)
+    if peers_1d is None:
+        peers_1d = build_a1_ulysses_peers(tp_deg, tp_axis=tp_axis)
     else:
-        peers_1d = jnp.zeros((1,), dtype=jnp.int32)
+        assert peers_1d.shape == (tp_deg,) and peers_1d.dtype == jnp.int32
 
     q_eff_scale = (
         QUERY_SCALE * SM_SCALE * k_scale * LOG2E if fold_q_scale else QUERY_SCALE
