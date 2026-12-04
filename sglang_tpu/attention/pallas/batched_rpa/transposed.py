@@ -106,6 +106,15 @@ def refresh_qt(
         qkey_ref[1] = q_idx
 
 
+# skip_pad_q's grouped tile runs its groups in a rolled loop, which costs more per row
+# than the unrolled full tile. Measured on v7x (16 q / 2 KV heads, head_dim 64): it lost
+# whenever a q block had only 2 groups (bq 512) or more than half of its groups were live.
+# Groups per q block for the grouped tile to be compiled at all.
+SKIP_PAD_Q_MIN_GROUPS = 4
+# Most live groups, as a fraction of the block's, for a partial block to take it.
+SKIP_PAD_Q_MAX_LIVE_FRACTION = 0.5
+
+
 def skip_group_tokens(cfgs: configs.RpaConfigs) -> int:
     """Query tokens per partial-block loop iteration: the configured group rounded down
     to whole compute blocks, and to a divisor of the q block (the whole block if none)."""
@@ -114,6 +123,19 @@ def skip_group_tokens(cfgs: configs.RpaConfigs) -> int:
     while n_blocks % per:
         per -= 1
     return per * cfgs.bq_c_sz
+
+
+def skips_pad_q(cfgs: configs.RpaConfigs) -> bool:
+    """Whether skip_pad_q compiles the grouped tile: enough groups per q block."""
+    groups = cfgs.bq_sz // skip_group_tokens(cfgs)
+    return cfgs.serve.skip_pad_q and groups >= SKIP_PAD_Q_MIN_GROUPS
+
+
+def skip_pad_q_max_rows(cfgs: configs.RpaConfigs) -> int:
+    """The most real queries a partial q block may hold to take the grouped tile."""
+    group_tokens = skip_group_tokens(cfgs)
+    groups = cfgs.bq_sz // group_tokens
+    return int(groups * SKIP_PAD_Q_MAX_LIVE_FRACTION) * group_tokens
 
 
 def _kq(k: jax.Array, kv_head: int, cfgs: configs.RpaConfigs) -> jax.Array:
@@ -335,7 +357,7 @@ def store_tile(
     is_last_k = schedule_ref.is_last_k[step, 0] == 1
 
     def normalized(acc, l):
-        if no_max and cfgs.serve.skip_pad_q:
+        if no_max and skips_pad_q(cfgs):
             # Skipped groups keep acc == 0 (l == 0): output 0 there, not NaN.
             # Exact for real rows, whose l >= 2^-64 (a query sees its own key).
             l = jnp.maximum(l, 1e-30)

@@ -162,8 +162,9 @@ class ServingConfigs:
     # Softmax without the running row max: scores must be bounded so exp cannot overflow
     # (QK-normed models). The transposed tile then streams key chunks.
     no_max: bool = False
-    # no_max transposed tiles: a partial q block (a sequence's last) runs only its
-    # skip_pad_q_group-token groups up to the last query; exact.
+    # no_max transposed tiles: a partial q block (a sequence's last) at most half full runs
+    # only its skip_pad_q_group-token groups up to the last query, on q blocks of at least
+    # 4 groups (transposed.SKIP_PAD_Q_*); exact.
     skip_pad_q: bool = False
     skip_pad_q_group: int = 256
     # no_max transposed tile: a masked tile whose first query minus first key is a

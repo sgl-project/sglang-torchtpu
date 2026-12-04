@@ -697,14 +697,14 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
 
 
 @unittest.skipIf(not _has_jax_tpu(), "Requires JAX with a TPU device")
-class TestBatchedRpaTransposedOptIns(unittest.TestCase):
+class _TransposedOptInsCase(unittest.TestCase):
     """The transposed prefill tile's ServingConfigs opt-ins, called on the kernel the
     way a direct caller builds it (the wrapper does not set them): 16 q heads over 2
-    fp8 KV heads, head_dim 64, SEQ_ALONG_LANE, 512:512 blocks.
+    fp8 KV heads, head_dim 64, SEQ_ALONG_LANE, BLOCK:BLOCK blocks.
 
     Sequences: a 512-aligned prefix (diagonal tiles at a static query - key offset,
     multi-row blocks read wholly from the cache), an unaligned one and two ending in a
-    partial q block that leaves whole 256-query groups idle.
+    partial q block.
     """
 
     PAGE_SIZE = 256
@@ -790,20 +790,13 @@ class TestBatchedRpaTransposedOptIns(unittest.TestCase):
         )
         return np.asarray(out.astype(jnp.float32))
 
-    def _run(self, opts, sliding_window, k_scale, v_scale):
-        """(output [tokens, q heads, head_dim] f32, cache as fused [pages, page, 2 KV, D])."""
+    def _configs(self, opts, sliding_window, k_scale, v_scale):
         import dataclasses
 
-        import jax
         import jax.numpy as jnp
         from jax.experimental.pallas import tpu as pltpu
 
-        from sglang_tpu.attention.pallas.batched_rpa import (
-            configs,
-            kernel,
-            schedule,
-            wrapper,
-        )
+        from sglang_tpu.attention.pallas.batched_rpa import configs, wrapper
 
         fp8 = jnp.dtype(jnp.float8_e4m3fn)
         layout = configs.KVLayout.SEQ_ALONG_LANE
@@ -849,6 +842,26 @@ class TestBatchedRpaTransposedOptIns(unittest.TestCase):
             mode=configs.RpaCase.MIXED,
         )
         self.assertTrue(cfgs.use_transposed)
+        return cfgs
+
+    def _run(self, opts, sliding_window, k_scale, v_scale):
+        """(output [tokens, q heads, head_dim] f32, cache as fused [pages, page, 2 KV, D])."""
+        import jax
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.batched_rpa import (
+            configs,
+            kernel,
+            schedule,
+            wrapper,
+        )
+
+        fp8 = jnp.dtype(jnp.float8_e4m3fn)
+        layout = configs.KVLayout.SEQ_ALONG_LANE
+        n = len(self.SEQS)
+        t = self.PADDED_TOKENS
+        cfgs = self._configs(opts, sliding_window, k_scale, v_scale)
+        serve_cfgs = cfgs.serve
 
         kv_lens = np.zeros(n + 1, dtype=np.int32)
         kv_lens[:n] = self.kv_lens
@@ -938,6 +951,8 @@ class TestBatchedRpaTransposedOptIns(unittest.TestCase):
                 if exact:
                     np.testing.assert_array_equal(out, exact_prev)
 
+
+class TestBatchedRpaTransposedOptIns(_TransposedOptInsCase):
     def test_opt_ins_cumulative(self):
         """Each opt-in on top of the previous ones; skip_pad_q, the token-major output
         and guard_new_kv change no output bit."""
@@ -985,6 +1000,31 @@ class TestBatchedRpaTransposedOptIns(unittest.TestCase):
                     dtype_out=jnp.bfloat16,
                     **{opt: True},
                 )
+
+
+class TestBatchedRpaSkipPadQGate(_TransposedOptInsCase):
+    """skip_pad_q on 1024-query blocks (4 groups of 256): the first sequence's last block
+    holds 300 queries (at most half its groups live: the grouped tile), the second's 700
+    (more than half: the full tile). Both must match skip_pad_q off bit for bit."""
+
+    BLOCK = 1024
+    SEQS = ((1024, 1324), (0, 1724))
+    PADDED_TOKENS = 3072
+
+    def test_both_sides_of_the_gate(self):
+        from sglang_tpu.attention.pallas.batched_rpa import transposed
+
+        cfgs = self._configs(self.SKIP_PAD_Q, None, 1.0, 1.0)
+        self.assertTrue(transposed.skips_pad_q(cfgs))
+        self.assertTrue(300 <= transposed.skip_pad_q_max_rows(cfgs) < 700)
+        for sliding_window in (None, self.WINDOW):
+            self._check(
+                (
+                    ("skip_pad_q_off", self.NO_MAX, False),
+                    ("skip_pad_q", self.SKIP_PAD_Q, True),
+                ),
+                sliding_window,
+            )
 
 
 if __name__ == "__main__":
