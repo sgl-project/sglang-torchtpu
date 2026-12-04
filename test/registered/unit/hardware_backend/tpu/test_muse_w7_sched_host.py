@@ -708,3 +708,681 @@ def test_mixed_chunk_skips_mix_running_indices_record_stream_on_tpu():
         except RuntimeError:
             pass
     assert idx_cuda.record_stream_calls == 1
+
+
+def test_w40_chunked_fast_encode_parity_and_guards():
+    """Verify w40 single-prompt parallel fast encode matches unchunked encode bit-for-bit."""
+    import asyncio
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, pre_tokenizers, processors
+    from tokenizers.normalizers import NFC
+    from transformers import PreTrainedTokenizerFast
+
+    from sglang.srt.managers import tokenizer_manager as tm_mod
+
+    llama3_regex = (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*"
+        r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+"
+        r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+        r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    )
+
+    def _build_fast_tok(
+        *,
+        add_bos: bool = True,
+        add_prefix_space: bool = False,
+        with_normalizer: bool = False,
+        space_added_token: bool = False,
+    ) -> PreTrainedTokenizerFast:
+        from tokenizers.pre_tokenizers import ByteLevel as BL
+
+        vocab = {
+            "<|begin_of_text|>": 0,
+            "<|eot_id|>": 1,
+            "<unk>": 2,
+            "\u0120": 3,
+            "\u010a": 4,
+        }
+        for c in range(32, 127):
+            ch = chr(c)
+            if ch not in vocab:
+                vocab[ch] = len(vocab)
+        merges = []
+        for a, b in [
+            ("t", "h"),
+            ("h", "e"),
+            ("th", "e"),
+            ("\u0120", "t"),
+            ("\u0120t", "he"),
+            ("c", "a"),
+            ("ca", "n"),
+            ("'", "t"),
+            ("1", "2"),
+            ("12", "3"),
+            ("f", "o"),
+            ("o", "x"),
+            ("fo", "x"),
+            ("\u0120", "f"),
+            ("\u0120f", "ox"),
+        ]:
+            merged = a + b
+            if merged not in vocab:
+                vocab[merged] = len(vocab)
+            merges.append((a, b))
+
+        raw_tok = Tokenizer(models.BPE(vocab=vocab, merges=merges, unk_token="<unk>"))
+        if with_normalizer:
+            raw_tok.normalizer = NFC()
+        raw_tok.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Split(Regex(llama3_regex), behavior="isolated", invert=False),
+                BL(add_prefix_space=add_prefix_space, use_regex=False),
+            ]
+        )
+        raw_tok.decoder = decoders.ByteLevel()
+        if add_bos:
+            raw_tok.post_processor = processors.TemplateProcessing(
+                single="<|begin_of_text|>:0 $A:0",
+                pair="<|begin_of_text|>:0 $A:0 <|begin_of_text|>:1 $B:1",
+                special_tokens=[("<|begin_of_text|>", 0)],
+            )
+        raw_tok.add_special_tokens(
+            [
+                AddedToken("<|begin_of_text|>", special=True),
+                AddedToken("<|eot_id|>", special=True),
+            ]
+        )
+        if space_added_token:
+            raw_tok.add_tokens([AddedToken("foo bar", special=False)])
+        return PreTrainedTokenizerFast(tokenizer_object=raw_tok, bos_token="<|begin_of_text|>")
+
+    tok = _build_fast_tok(add_bos=True)
+    tok_no_bos = _build_fast_tok(add_bos=False)
+
+    # Guard rejections
+    assert tm_mod._get_chunk_encode_affixes(
+        _build_fast_tok(add_prefix_space=True),
+        _build_fast_tok(add_prefix_space=True)._tokenizer.encode_batch_fast,
+    ) is None
+    assert tm_mod._get_chunk_encode_affixes(
+        _build_fast_tok(with_normalizer=True),
+        _build_fast_tok(with_normalizer=True)._tokenizer.encode_batch_fast,
+    ) is None
+    assert tm_mod._get_chunk_encode_affixes(
+        _build_fast_tok(space_added_token=True),
+        _build_fast_tok(space_added_token=True)._tokenizer.encode_batch_fast,
+    ) is None
+
+    # Splitter edge cases
+    assert tm_mod._split_text_for_parallel_encode("short text") is None
+    assert tm_mod._split_text_for_parallel_encode("123 456 " * 5000) is None
+    assert tm_mod._split_text_for_parallel_encode("a" * 40000) is None
+
+    sample = (
+        "The quick brown fox can't jump over 12345 lazy dogs in alpha beta! "
+        "<|eot_id|> Next line:\nCamelCaseWord won't break 987654 end.\n"
+    ) * 600
+    chunks = tm_mod._split_text_for_parallel_encode(sample)
+    assert chunks is not None and len(chunks) >= 4
+    assert "".join(chunks) == sample
+
+    # Parity under TOKENIZERS_PARALLELISM=false via async TokenizerManager._tokenize_texts
+    prev_par = os.environ.get("TOKENIZERS_PARALLELISM")
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="test-tok")
+    try:
+        for test_tok, exp_prefix in ((tok, [0]), (tok_no_bos, [])):
+            encode_fast = tm_mod._get_fast_encode_batch_fn(test_tok, [sample])
+            assert encode_fast is not None
+            assert tm_mod._get_chunk_encode_affixes(test_tok, encode_fast) == (
+                exp_prefix,
+                [],
+            )
+
+            mgr = tm_mod.TokenizerManager.__new__(tm_mod.TokenizerManager)
+            mgr.tokenizer = test_tok
+            mgr.async_dynamic_batch_tokenizer = None
+            mgr.model_config = SimpleNamespace(
+                is_embedding_gemma=False, hf_config=None
+            )
+            mgr._detect_input_format = lambda texts, is_ce: tm_mod.InputFormat.SINGLE_STRING
+            mgr._prepare_tokenizer_input = lambda texts, fmt: [texts]
+            mgr._extract_tokenizer_results = lambda ids, tti, fmt, bs: (ids[0], None)
+
+            with patch.object(tm_mod, "_get_tokenize_pool", return_value=pool):
+
+                async def _run_both():
+                    return await asyncio.gather(
+                        mgr._tokenize_texts(sample, False, return_array=True),
+                        mgr._tokenize_texts(sample, False, return_array=False),
+                    )
+
+                (ids_arr, _), (ids_list, _) = asyncio.run(_run_both())
+
+            ref = test_tok.encode(sample, add_special_tokens=True)
+            assert list(ids_arr) == ref
+            assert ids_list == ref
+    finally:
+        pool.shutdown(wait=True)
+        if prev_par is None:
+            os.environ.pop("TOKENIZERS_PARALLELISM", None)
+        else:
+            os.environ["TOKENIZERS_PARALLELISM"] = prev_par
+
+
+def test_w41_swa_group_pages_incremental_decode_patch():
+    """Verify CACHE_DECODE_PAGE_TABLE defaults True and patches _swa_group_pages incrementally."""
+    import numpy as np
+    from sglang.srt.layers.attention.base_attn_backend import ForwardMode
+    from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+    from sglang_tpu.attention_pallas_rpa_base import BaseTpuPallasRpaAttnBackend
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.host_metadata_cache import HostMetadataCache
+
+    assert tpu_envs.SGLANG_TPU_RPA_CACHE_DECODE_PAGE_TABLE.get() is True
+
+    bs, page_size, pps = 16, 512, 36  # pps * page_size = 18432 > 16384 for shared_dist
+    pool = ReqToTokenPool(
+        size=bs,
+        max_context_len=pps * page_size,
+        device="tpu",
+        enable_memory_saver=False,
+    )
+    num_full_pages = 256
+    full_to_swa = torch.zeros(num_full_pages * page_size, dtype=torch.int64)
+    for fp in range(1, num_full_pages):
+        sp = (fp * 3 + 5) % num_full_pages
+        full_to_swa[fp * page_size : (fp + 1) * page_size] = torch.arange(
+            sp * page_size, (sp + 1) * page_size
+        )
+
+    swa_group_pages = torch.stack(
+        [
+            torch.arange(num_full_pages, dtype=torch.int32) + 1000,
+            torch.arange(num_full_pages, dtype=torch.int32) + 2000,
+            torch.arange(num_full_pages, dtype=torch.int32) + 3000,
+        ],
+        dim=0,
+    )
+
+    def _make_be():
+        be = object.__new__(BaseTpuPallasRpaAttnBackend)
+        be._dcp = 1
+        be._page_stride = page_size
+        be._host_page_cols = None
+        be._is_hybrid_swa = True
+        be._swa_group_pages = swa_group_pages
+        be._host_metadata_cache = HostMetadataCache()
+        be._distribution_cache = {}
+        be._is_extend_including_draft = lambda mode: mode.is_extend(
+            include_draft_extend_v2=True
+        )
+        be.supports_shared_decode_batch = lambda b: b >= 16
+        be.shared_decode_group_size = lambda b: 16
+        be.token_to_kv_pool = SimpleNamespace(full_to_swa_index_mapping=full_to_swa)
+        return be
+
+    fast_be = _make_be()
+    ref_be = _make_be()
+
+    req_rows = torch.arange(bs, dtype=torch.int32)
+    # Shared 32-page prefix across all 16 sequences
+    for p in range(32):
+        locs = torch.full((bs,), p * page_size, dtype=torch.int32)
+        vals = torch.full((bs,), (p + 1) * page_size, dtype=torch.int32)
+        pool.write((req_rows, locs), vals, bump_page_table=False)
+
+    dist = torch.tensor([bs, bs, bs], dtype=torch.int32)
+
+    def _fb(lens):
+        t = torch.tensor(lens, dtype=torch.int64)
+        return SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            spec_info=None,
+            seq_lens=t,
+            seq_lens_cpu=t,
+            req_pool_indices_cpu=req_rows,
+        )
+
+    dev = torch.device("cpu")
+    lens1 = [32 * page_size + 10] * bs
+    m1 = fast_be._build_metadata_host(
+        _fb(lens1), page_size, dev, bs, pool.req_to_token, pps, dist, bs
+    )
+    assert m1.swa_group_page_indices is not None
+    assert m1.full_decode_distribution is not None
+
+    # Step 2: identical version & rows -> O(1) cache hit
+    lens2 = [32 * page_size + 11] * bs
+    m2 = fast_be._build_metadata_host(
+        _fb(lens2), page_size, dev, bs, pool.req_to_token, pps, dist, bs
+    )
+    assert m2.page_indices is m1.page_indices
+    assert m2.swa_group_page_indices is m1.swa_group_page_indices
+
+    # Step 3: subset of rows (0 and 5) cross a page boundary and _take_group_pages updates _swa_group_pages
+    locs_all = torch.full((bs,), 32 * page_size + 12, dtype=torch.int32)
+    vals_all = torch.zeros((bs,), dtype=torch.int32)
+    new_full_pages = {0: 120, 5: 121}
+    for r, fp in new_full_pages.items():
+        locs_all[r] = 32 * page_size
+        vals_all[r] = fp * page_size
+        sp = int(full_to_swa[fp * page_size].item()) // page_size
+        swa_group_pages[:, sp] = torch.tensor([400 + fp, 500 + fp, 600 + fp], dtype=torch.int32)
+    pool.write((req_rows, locs_all), vals_all, bump_page_table=True, is_decode_step=True)
+
+    lens3 = [32 * page_size + 12] * bs
+    lens3[0] = 33 * page_size + 1
+    lens3[5] = 33 * page_size + 1
+
+    # Verify incremental patch is used (NO full req_to_token.numpy() copy)
+    orig_ascontig = np.ascontiguousarray
+    ascontig_shapes = []
+
+    def _spy_ascontig(arr, *args, **kwargs):
+        ascontig_shapes.append(getattr(arr, "shape", None))
+        return orig_ascontig(arr, *args, **kwargs)
+
+    with patch("numpy.ascontiguousarray", side_effect=_spy_ascontig):
+        m3 = fast_be._build_metadata_host(
+            _fb(lens3), page_size, dev, bs, pool.req_to_token, pps, dist, bs
+        )
+    assert (bs, pps) not in ascontig_shapes
+
+    prev_env = os.environ.get("SGLANG_TPU_RPA_CACHE_DECODE_PAGE_TABLE")
+    os.environ["SGLANG_TPU_RPA_CACHE_DECODE_PAGE_TABLE"] = "0"
+    try:
+        assert tpu_envs.SGLANG_TPU_RPA_CACHE_DECODE_PAGE_TABLE.get() is False
+        m_ref = ref_be._build_metadata_host(
+            _fb(lens3), page_size, dev, bs, pool.req_to_token, pps, dist, bs
+        )
+    finally:
+        if prev_env is None:
+            os.environ.pop("SGLANG_TPU_RPA_CACHE_DECODE_PAGE_TABLE", None)
+        else:
+            os.environ["SGLANG_TPU_RPA_CACHE_DECODE_PAGE_TABLE"] = prev_env
+
+    torch.testing.assert_close(m3.page_indices, m_ref.page_indices)
+    torch.testing.assert_close(m3.swa_page_indices, m_ref.swa_page_indices)
+    torch.testing.assert_close(m3.swa_group_page_indices, m_ref.swa_group_page_indices)
+    torch.testing.assert_close(m3.full_decode_distribution, m_ref.full_decode_distribution)
+
+
+def test_w41_multi_tokenizer_router_raw_passthrough():
+    """Verify MultiTokenizerRouter forwards tagged data frames without msgpack decode+re-encode."""
+    from array import array
+    import zmq
+    import zmq.asyncio
+    from sglang.srt.managers import io_struct, multi_tokenizer_mixin as mtm
+    from sglang.srt.sampling.sampling_params import SamplingParams
+
+    tok_req = io_struct.TokenizedGenerateReqInput(
+        rid="rid-w41",
+        input_text=None,
+        input_ids=array("q", range(4096)),
+        input_embeds=None,
+        mm_inputs=None,
+        token_type_ids=None,
+        sampling_params=SamplingParams(max_new_tokens=1),
+        return_logprob=False,
+        logprob_start_len=-1,
+        top_logprobs_num=0,
+        token_ids_logprob=None,
+        stream=False,
+        http_worker_ipc="inproc://w41-test-worker",
+    )
+    reg_req = io_struct.TokenizerWorkerRegistrationReq(
+        worker_ipc_name="inproc://w41-test-worker"
+    )
+    pause_req = io_struct.PauseGenerationReqInput()
+    cont_req = io_struct.ContinueGenerationReqInput()
+    pw = io_struct.PickleWrapper(data=b"abc")
+
+    assert mtm._extract_msgpack_struct_tag(io_struct.msgpack_encode(tok_req)) == b"TokenizedGenerateReqInput"
+    assert mtm._extract_msgpack_struct_tag(io_struct.msgpack_encode(reg_req)) == b"TokenizerWorkerRegistrationReq"
+    assert mtm._extract_msgpack_struct_tag(io_struct.msgpack_encode(pause_req)) == b"PauseGenerationReqInput"
+    assert mtm._extract_msgpack_struct_tag(io_struct.msgpack_encode(cont_req)) == b"ContinueGenerationReqInput"
+    assert mtm._extract_msgpack_struct_tag(io_struct.msgpack_encode(pw)) == b"PickleWrapper"
+    # Synthetic array16 + str8 frame header
+    long_tag = b"X" * 40
+    arr16_frame = b"\xdc\x00\x02\xd9" + bytes([len(long_tag)]) + long_tag + b"\x00"
+    assert mtm._extract_msgpack_struct_tag(arr16_frame) == long_tag
+    assert mtm._extract_msgpack_struct_tag(b"") is None
+    assert mtm._extract_msgpack_struct_tag(b"\x90") is None
+
+    if io_struct._USE_PICKLE_IPC:
+        return
+
+    async def _run_router():
+        ctx = zmq.asyncio.Context()
+        try:
+            recv_from_worker = ctx.socket(zmq.PULL)
+            recv_from_worker.bind("inproc://w41-r-in")
+            worker_push = ctx.socket(zmq.PUSH)
+            worker_push.connect("inproc://w41-r-in")
+
+            send_to_sched = ctx.socket(zmq.PUSH)
+            send_to_sched.bind("inproc://w41-r-out")
+            sched_pull = ctx.socket(zmq.PULL)
+            sched_pull.connect("inproc://w41-r-out")
+
+            sent_broadcasts = []
+            router = object.__new__(mtm.MultiTokenizerRouter)
+            router.receive_from_worker = recv_from_worker
+            router.send_to_scheduler = send_to_sched
+            router.all_worker_ipcs = set()
+            router.socket_mapping = SimpleNamespace(
+                send_output=lambda ipc, obj: sent_broadcasts.append((ipc, obj))
+            )
+
+            decode_calls = []
+            orig_decode = io_struct.msgpack_decode
+
+            def _spy_decode(data):
+                obj = orig_decode(data)
+                decode_calls.append(type(obj).__name__)
+                return obj
+
+            task = asyncio.create_task(router.router_worker_obj())
+            try:
+                with patch.object(io_struct, "msgpack_decode", side_effect=_spy_decode):
+                    await io_struct.async_sock_send(worker_push, reg_req)
+                    await io_struct.async_sock_send(worker_push, tok_req)
+                    await io_struct.async_sock_send(worker_push, pause_req)
+
+                    raw1 = await asyncio.wait_for(sched_pull.recv(), timeout=2.0)
+                    raw2 = await asyncio.wait_for(sched_pull.recv(), timeout=2.0)
+            finally:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                for s in (recv_from_worker, worker_push, send_to_sched, sched_pull):
+                    s.close(linger=0)
+
+            assert "TokenizedGenerateReqInput" not in decode_calls
+            assert decode_calls == [
+                "TokenizerWorkerRegistrationReq",
+                "PauseGenerationReqInput",
+            ]
+            assert "inproc://w41-test-worker" in router.all_worker_ipcs
+            assert len(sent_broadcasts) == 1
+            assert sent_broadcasts[0][0] == "inproc://w41-test-worker"
+            assert sent_broadcasts[0][1].is_pause is True
+
+            decoded_tok = orig_decode(raw1)
+            assert isinstance(decoded_tok, io_struct.TokenizedGenerateReqInput)
+            assert decoded_tok.rid == "rid-w41"
+            assert list(decoded_tok.input_ids) == list(range(4096))
+            assert isinstance(orig_decode(raw2), io_struct.PauseGenerationReqInput)
+        finally:
+            ctx.term()
+
+    asyncio.run(_run_router())
+
+
+def test_w41_continuous_decode_burst_full_batch_and_zero_underfill():
+    """Verify ST>1 decode bursts run when full (even with waiting/transfer/prealloc queued)
+    and yield immediately when a slot opens with pending requests (zero underfill)."""
+    from sglang.srt.layers.attention.base_attn_backend import ForwardMode
+    from sglang.srt.managers.scheduler import Scheduler
+
+    def _make_req(finishing=False):
+        return SimpleNamespace(
+            beam_group=None,
+            grammar=None,
+            return_sampling_mask=False,
+            to_finish=None,
+            finished=lambda: False,
+            _tpu_piggybacked_prefill=False,
+            inflight_steps=1 if finishing else 0,
+            next_output_finishes_by_length=lambda: finishing,
+        )
+
+    def _make_sched(reqs, *, max_reqs=4, batch_is_full=True, waiting=0, prealloc=0, transfer=0, retracted=0):
+        sched = object.__new__(Scheduler)
+        sched._num_continuous_decode_steps = 4
+        sched.is_generation = True
+        sched.gracefully_exit = False
+        sched.pause_state = SimpleNamespace(paused=False)
+        sched.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+        sched.require_mlp_sync = False
+        sched.dllm_config = None
+        sched.enable_hisparse = False
+        sched.uocr_runtime = None
+        sched.decode_offload_manager = None
+        sched.chunked_reqs = []
+        sched.max_running_requests = max_reqs
+        sched.enable_skip_finishing_decode = True
+        sched.waiting_queue = [object()] * waiting
+        sched.disagg_decode_prealloc_queue = SimpleNamespace(
+            queue=[object()] * prealloc,
+            retracted_queue=[object()] * retracted,
+        )
+        sched.disagg_decode_transfer_queue = SimpleNamespace(queue=[object()] * transfer)
+
+        rb = SimpleNamespace(
+            reqs=list(reqs),
+            batch_is_full=batch_is_full,
+            forward_mode=ForwardMode.DECODE,
+            is_prefill_only=False,
+            has_grammar=False,
+            is_empty=lambda: len(rb.reqs) == 0,
+            sampling_info=None,
+            check_decode_mem=lambda: True,
+            prepare_for_decode=lambda: None,
+        )
+
+        def _filter(reqs_to_exclude=()):
+            excl = set(map(id, reqs_to_exclude))
+            rb.reqs = [r for r in rb.reqs if id(r) not in excl]
+
+        rb.filter_batch = _filter
+        sched.running_batch = rb
+        sched.new_token_ratio_tracker = SimpleNamespace(decay_step=lambda: None)
+        sched.ngram_embedding_manager = SimpleNamespace(
+            prepare_for_forward=lambda b, chunked_req=None: b
+        )
+        return sched, rb
+
+    # 1. Disagg 1P1D full batch (4/4) with prealloc=2, transfer=3, waiting=1: MUST burst!
+    sched, rb = _make_sched([_make_req() for _ in range(4)], prealloc=2, transfer=3, waiting=1)
+    with patch("sglang.srt.managers.scheduler.get_parallel", return_value=SimpleNamespace(pp_size=1)), \
+         patch("sglang.srt.managers.scheduler.get_exec", return_value=SimpleNamespace(mamba=SimpleNamespace(enable_mamba_extra_buffer=False))):
+        assert sched._can_continue_decode_burst(rb, 1, is_disagg_decode=True) is True
+        # Retracted queue ALWAYS breaks burst!
+        sched.disagg_decode_prealloc_queue.retracted_queue = [object()]
+        assert sched._can_continue_decode_burst(rb, 1, is_disagg_decode=True) is False
+        sched.disagg_decode_prealloc_queue.retracted_queue = []
+        # Underfilled batch (3/4) with queued transfer/prealloc/waiting breaks burst!
+        rb.reqs.pop()
+        assert sched._can_continue_decode_burst(rb, 1, is_disagg_decode=True) is False
+
+        # 2. Unified full batch (batch_is_full=True or 4/4) with waiting=2: MUST burst!
+        sched_u, rb_u = _make_sched([_make_req() for _ in range(4)], batch_is_full=True, waiting=2)
+        assert sched_u._can_continue_decode_burst(rb_u, 1, is_disagg_decode=False) is True
+        # Unified with free slot + waiting=2 breaks burst!
+        sched_u2, rb_u2 = _make_sched([_make_req() for _ in range(3)], batch_is_full=False, waiting=2)
+        assert sched_u2._can_continue_decode_burst(rb_u2, 1, is_disagg_decode=False) is False
+
+        # 3. Zero-underfill on finishing req: when 1 of 4 reqs finishes in-flight and waiting>0,
+        # _next_continuous_decode_batch filters it and immediately returns None to refill slot!
+        sched_f, rb_f = _make_sched(
+            [_make_req(), _make_req(), _make_req(), _make_req(finishing=True)],
+            waiting=1,
+        )
+        assert sched_f._next_continuous_decode_batch(rb_f, is_disagg_decode=True) is None
+        assert len(rb_f.reqs) == 3
+
+        # 4. If waiting/prealloc/transfer are all empty when 1 finishes, burst proceeds with remaining 3!
+        sched_f2, rb_f2 = _make_sched(
+            [_make_req(), _make_req(), _make_req(), _make_req(finishing=True)],
+            waiting=0, prealloc=0, transfer=0,
+        )
+        assert sched_f2._next_continuous_decode_batch(rb_f2, is_disagg_decode=True) is rb_f2
+        assert len(rb_f2.reqs) == 3
+
+
+def test_w42_refresh_fill_ids_and_zero_slice_extend_flatten():
+    """Verify zero-copy refresh_fill_ids aliasing, un-aliasing on append, and zero-slice extend flatten."""
+    from array import array
+    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.utils.common import flatten_arrays_to_pinned_cpu
+
+    origin = array("q", range(100, 100 + 32768))
+    req = Req.__new__(Req)
+    req.origin_input_ids = origin
+    req.output_ids = array("q")
+    req.full_untruncated_fill_ids = array("q")
+    req.prefix_len = 0
+    req.extend_end = 16384
+
+    # 1. Fresh prefill (empty output_ids) aliases origin without copying 32K ints.
+    req.refresh_fill_ids()
+    assert req.full_untruncated_fill_ids is origin
+
+    # 2. Zero-copy view for prepare_for_extend slices across chunks cleanly.
+    v0 = req.get_extend_input_ids_view()
+    assert isinstance(v0, memoryview)
+    t0 = flatten_arrays_to_pinned_cpu([v0], pin=False)
+    assert t0.dtype == torch.int64 and t0.shape == (16384,)
+    assert t0[0].item() == 100 and t0[-1].item() == 100 + 16383
+
+    req.prefix_len = 16384
+    req.extend_end = 32768
+    v1 = req.get_extend_input_ids_view()
+    assert isinstance(v1, memoryview)
+    t1 = flatten_arrays_to_pinned_cpu([v1], pin=False)
+    assert t1[0].item() == 100 + 16384 and t1[-1].item() == 100 + 32767
+
+    # Empty view fast path
+    req.prefix_len = 32768
+    t_empty = flatten_arrays_to_pinned_cpu([req.get_extend_input_ids_view()], pin=False)
+    assert t_empty.numel() == 0 and t_empty.dtype == torch.int64
+
+    # 3. Once decode appends output_ids, refresh_fill_ids un-aliases without mutating origin!
+    req.output_ids.append(999)
+    req.refresh_fill_ids()
+    assert req.full_untruncated_fill_ids is not origin
+    assert len(origin) == 32768 and origin[-1] == 100 + 32767
+    assert len(req.full_untruncated_fill_ids) == 32769 and req.full_untruncated_fill_ids[-1] == 999
+
+    req.output_ids.append(1000)
+    req.refresh_fill_ids()
+    assert len(req.full_untruncated_fill_ids) == 32770 and req.full_untruncated_fill_ids[-1] == 1000
+
+    # 4. Overridden get_fill_ids safely falls back.
+    req.get_fill_ids = lambda: array("q", [7, 8, 9])
+    req.prefix_len = 1
+    assert list(req.get_extend_input_ids_view()) == [8, 9]
+
+
+def test_w43_parallel_chunk_array_encode_and_alloc_skip_prefix_rewrite():
+    """Verify w43 parallel array('q') chunk packing, 16-worker pool cap, and O(1) prefix rewrite skip."""
+    import asyncio
+    from array import array
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import sglang.srt.managers.tokenizer_manager as tm
+    from sglang.srt.mem_cache.allocation import write_cache_indices
+
+    # 1. Worker-thread array('q') chunk encoder produces exact array('q') and fast-extends.
+    class _FakeEnc:
+        def __init__(self, ids):
+            self.ids = ids
+
+    def _fake_encode_fast(texts, add_special_tokens=False):
+        out = []
+        for t in texts:
+            ids = [ord(c) for c in t]
+            if add_special_tokens:
+                ids = [1] + ids + [2]
+            out.append(_FakeEnc(ids))
+        return out
+
+    arr_chunk = tm._encode_raw_chunk_array(_fake_encode_fast, "abc")
+    assert isinstance(arr_chunk, array) and arr_chunk.typecode == "q"
+    assert list(arr_chunk) == [97, 98, 99]
+
+    # 2. _get_tokenize_pool scales up to 16 workers on high-core hosts (e.g., 192 vCPU / 4 tok_workers).
+    prev_pool = tm._TOKENIZE_POOL
+    try:
+        tm._TOKENIZE_POOL = None
+        with (
+            patch.object(tm.os, "cpu_count", return_value=192),
+            patch.object(
+                tm, "get_serving", return_value=SimpleNamespace(tokenizer_worker_num=4)
+            ),
+        ):
+            pool = tm._get_tokenize_pool()
+            assert pool._max_workers == 16
+            pool.shutdown(wait=False)
+    finally:
+        tm._TOKENIZE_POOL = prev_pool
+
+    # 3. End-to-end _tokenize_texts with return_array=True uses _encode_raw_chunk_array bit-exact.
+    text = ("alpha beta gamma delta " * 2000).strip()
+    mgr = tm.TokenizerManager.__new__(tm.TokenizerManager)
+    mgr.model_config = SimpleNamespace(is_embedding_gemma=False)
+    mgr.tokenizer = SimpleNamespace(eos_token_id=2, is_fast=True)
+    mgr.async_dynamic_batch_tokenizer = None
+    with (
+        patch.object(tm, "_get_fast_encode_batch_fn", return_value=_fake_encode_fast),
+        patch.object(tm, "_get_chunk_encode_affixes", return_value=([1], [2])),
+    ):
+        ids_out, tt_out = asyncio.run(
+            mgr._tokenize_texts(text, False, return_array=True)
+        )
+    assert tt_out is None
+    assert isinstance(ids_out, array) and ids_out.typecode == "q"
+    assert list(ids_out) == _fake_encode_fast([text], add_special_tokens=True)[0].ids
+
+    # 4. write_cache_indices skips redundant O(prefix_len) prefix rewrite when skip_prefix_write=True
+    #    or prefix_len == 0, while still writing [prefix_len:seq_len] accurately.
+    writes = []
+
+    class _FakePool:
+        device = "cpu"
+        host_resident = True
+
+        def __init__(self):
+            self.req_to_token = torch.zeros((4, 16), dtype=torch.int32)
+            self.req_to_token[1, :4] = torch.tensor([10, 11, 12, 13], dtype=torch.int32)
+
+        def write(self, indices, values):
+            writes.append((indices, values.clone()))
+            self.req_to_token[indices] = values.to(torch.int32)
+
+    pool_obj = _FakePool()
+    with patch(
+        "sglang.srt.mem_cache.allocation.attention_backends",
+        return_value=("pallas_tpu_rpa_v3", "pallas_tpu_rpa_v3"),
+    ):
+        write_cache_indices(
+            out_cache_loc=torch.tensor([20, 21, 30, 31, 32], dtype=torch.int32),
+            req_pool_indices_tensor=torch.tensor([0, 1], dtype=torch.int64),
+            req_pool_indices_cpu=torch.tensor([0, 1], dtype=torch.int64),
+            prefix_lens_tensor=torch.tensor([0, 4], dtype=torch.int64),
+            prefix_lens_cpu=torch.tensor([0, 4], dtype=torch.int64),
+            seq_lens_tensor=torch.tensor([2, 7], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([2, 7], dtype=torch.int64),
+            extend_lens_tensor=torch.tensor([2, 3], dtype=torch.int64),
+            extend_lens_cpu=torch.tensor([2, 3], dtype=torch.int64),
+            prefix_tensors=[
+                torch.empty((0,), dtype=torch.int64),
+                torch.tensor([13], dtype=torch.int32),  # 1-elem tail only!
+            ],
+            req_to_token_pool=pool_obj,
+            skip_prefix_write=[False, True],
+        )
+
+    assert len(writes) == 2
+    assert writes[0][0] == (0, slice(0, 2))
+    assert writes[1][0] == (1, slice(4, 7))
+    assert pool_obj.req_to_token[0, :2].tolist() == [20, 21]
+    assert pool_obj.req_to_token[1, :7].tolist() == [10, 11, 12, 13, 30, 31, 32]

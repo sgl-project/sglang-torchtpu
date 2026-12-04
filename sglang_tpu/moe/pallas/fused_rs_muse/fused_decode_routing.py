@@ -57,7 +57,9 @@ def _filter_topk_keep_flags(
     route_eps: float,
     min_p_topk: float | jax.Array,
     topk: int,
+    min_k_topk: int = 1,
 ) -> list[jax.Array]:
+    eff_min_k = max(1, min(topk, int(min_k_topk)))
     w_sum8 = sum(slot_ws) + route_eps
     if isinstance(min_p_topk, jax.Array):
         is_off = min_p_topk <= 0.0
@@ -73,8 +75,8 @@ def _filter_topk_keep_flags(
         cum_p = jnp.zeros_like(w_sum8)
         for s, w_s in enumerate(slot_ws):
             pos = w_s > 0.0
-            if s == 0:
-                keep_flags.append(pos)
+            if s < eff_min_k:
+                keep_flags.append(pos & (jnp.int32(s) < cap_i32))
             else:
                 # Encode scalar cap via float32 threshold (< -1.0 impossible for positive weights).
                 s_mass = jnp.where(jnp.int32(s) < cap_i32, mass_eff, jnp.float32(-1.0))
@@ -88,7 +90,7 @@ def _filter_topk_keep_flags(
     if min_p_topk < 0.5:
         return [
             (w_s > 0.0)
-            if s == 0
+            if s < eff_min_k
             else jnp.logical_and(w_s > 0.0, (w_s / w_sum8) >= min_p_topk)
             for s, w_s in enumerate(slot_ws)
         ]
@@ -103,7 +105,7 @@ def _filter_topk_keep_flags(
     for s, w_s in enumerate(slot_ws):
         keep_s = (
             (w_s > 0.0)
-            if s == 0
+            if s < eff_min_k
             else jnp.logical_and(w_s > 0.0, cum_p < min_p_topk)
         )
         keep_flags.append(keep_s)
@@ -120,6 +122,7 @@ def _select_and_filter_chunk_vpu(
     topk: int,
     route_eps: float,
     min_p_topk: float | jax.Array,
+    min_k_topk: int = 1,
 ) -> tuple[list[jax.Array], list[jax.Array], list[jax.Array]]:
     """Select ``topk`` experts per row on VPU and apply per-token ``min_p_topk`` filter."""
     neg_inf = jnp.float32(-jnp.inf)
@@ -142,7 +145,11 @@ def _select_and_filter_chunk_vpu(
         choice = jnp.where(pick, neg_inf, choice)
 
     keep_flags = _filter_topk_keep_flags(
-        slot_ws, route_eps=route_eps, min_p_topk=min_p_topk, topk=topk
+        slot_ws,
+        route_eps=route_eps,
+        min_p_topk=min_p_topk,
+        topk=topk,
+        min_k_topk=min_k_topk,
     )
     return slot_bests, slot_ws, keep_flags
 
@@ -271,6 +278,7 @@ def route_weights(
     route_eps: float = 1e-15,
     route_scale: float = 1.0,
     min_p_topk: float = 0.0,
+    min_k_topk: int = 1,
     free_max_rows: int = 0,
     free_max_w: float = 0.06,
     free_min_slot: int = 5,
@@ -294,6 +302,7 @@ def route_weights(
             topk=topk,
             route_eps=route_eps,
             min_p_topk=min_p_topk,
+            min_k_topk=min_k_topk,
         )
         if has_free:
             drop_flags = _droppable_flags_for_chunk(
@@ -567,6 +576,7 @@ def route_dense_and_counts_in_kernel(
     route_scale: float = 1.0,
     route_chunk_rows: int = 32,
     min_p_topk: float = 0.0,
+    min_k_topk: int = 1,
     free_max_rows: int = 0,
     free_max_w: float = 0.06,
     free_min_slot: int = 5,
@@ -608,6 +618,7 @@ def route_dense_and_counts_in_kernel(
                     topk=topk,
                     route_eps=route_eps,
                     min_p_topk=min_p_topk,
+                    min_k_topk=min_k_topk,
                 )
                 df = _droppable_flags_for_chunk(
                     sw,
@@ -649,6 +660,7 @@ def route_dense_and_counts_in_kernel(
                 topk=topk,
                 route_eps=route_eps,
                 min_p_topk=min_p_topk,
+                min_k_topk=min_k_topk,
             )
             if free_max_rows > 0:
                 drop_flags = _droppable_flags_for_chunk(
@@ -823,6 +835,7 @@ def _route_vertical_lane_parallel(
     route_eps: float = 1e-15,
     route_scale: float = 1.0,
     min_p_topk: float = 0.0,
+    min_k_topk: int = 1,
     free_max_rows: int = 0,
     free_max_w: float = 0.06,
     free_min_slot: int = 5,
@@ -925,60 +938,79 @@ def _route_vertical_lane_parallel(
         )
         return jnp.concatenate([lo, hi], axis=1)
 
+    bias_lo_T = jnp.transpose(jnp.broadcast_to(bias_row[:, :128], (128, 128)))
+    bias_hi_T = jnp.transpose(jnp.broadcast_to(bias_row[:, 128:], (128, 128)))
+
     def _score_vertical_chunk(t0: int, chunk_rows: int):
-        ct_lo, ct_hi = _load_256x128(t0, chunk_rows, True)
+        st_lo, st_hi = _load_256x128(t0, chunk_rows, False)
+        if chunk_rows < 128:
+            pad_T = jnp.where(
+                lax.broadcasted_iota(jnp.int32, (128, 128), 1) < chunk_rows,
+                jnp.float32(0.0),
+                neg_inf,
+            )
+            ct_lo = st_lo + bias_lo_T + pad_T
+            ct_hi = st_hi + bias_hi_T + pad_T
+        else:
+            ct_lo = st_lo + bias_lo_T
+            ct_hi = st_hi + bias_hi_T
         c0, c1 = ct_lo[:64, :], ct_lo[64:, :]
         c2, c3 = ct_hi[:64, :], ct_hi[64:, :]
         del ct_lo, ct_hi
 
+        # Order-preserving signed int32 pack: top-24 bits score | low-8 bits (255 - eid)
+        # so 1 jnp.max(axis=0) finds both peak score and lowest-ID tie-break (32 vs 64 reductions).
+        def _pack_ord(c_blk, eid_off):
+            u = lax.bitcast_convert_type(c_blk, jnp.int32)
+            ord_s = jnp.where(u < 0, u ^ jnp.int32(0x7FFFFFFF), u)
+            return (ord_s & jnp.int32(-256)) | (
+                jnp.int32(255) - (e_base + jnp.int32(eid_off))
+            )
+
+        pk0 = _pack_ord(c0, 0)
+        pk1 = _pack_ord(c1, 64)
+        pk2 = _pack_ord(c2, 128)
+        pk3 = _pack_ord(c3, 192)
+        del c0, c1, c2, c3
+        neg_pk = jnp.int32(-2147483648)
+
         slot_bests: list[jax.Array] = []
         for _ in range(topk):
-            p0 = jnp.max(c0, axis=0, keepdims=True)
-            p1 = jnp.max(c1, axis=0, keepdims=True)
-            p2 = jnp.max(c2, axis=0, keepdims=True)
-            p3 = jnp.max(c3, axis=0, keepdims=True)
-            peak = jnp.maximum(jnp.maximum(p0, p1), jnp.maximum(p2, p3))
-
-            b0 = jnp.min(jnp.where(c0 == peak, e_base, num_experts), axis=0, keepdims=True)
-            b1 = jnp.min(jnp.where(c1 == peak, e_base + 64, num_experts), axis=0, keepdims=True)
-            b2 = jnp.min(jnp.where(c2 == peak, e_base + 128, num_experts), axis=0, keepdims=True)
-            b3 = jnp.min(jnp.where(c3 == peak, e_base + 192, num_experts), axis=0, keepdims=True)
-            best = jnp.minimum(jnp.minimum(b0, b1), jnp.minimum(b2, b3))
+            m0 = jnp.max(pk0, axis=0, keepdims=True)
+            m1 = jnp.max(pk1, axis=0, keepdims=True)
+            m2 = jnp.max(pk2, axis=0, keepdims=True)
+            m3 = jnp.max(pk3, axis=0, keepdims=True)
+            pm = jnp.maximum(jnp.maximum(m0, m1), jnp.maximum(m2, m3))
+            best = jnp.int32(255) - (pm & jnp.int32(0xFF))
             slot_bests.append(best)
 
-            c0 = jnp.where(e_base == best, neg_inf, c0)
-            c1 = jnp.where((e_base + 64) == best, neg_inf, c1)
-            c2 = jnp.where((e_base + 128) == best, neg_inf, c2)
-            c3 = jnp.where((e_base + 192) == best, neg_inf, c3)
-        del c0, c1, c2, c3
+            pk0 = jnp.where(e_base == best, neg_pk, pk0)
+            pk1 = jnp.where((e_base + 64) == best, neg_pk, pk1)
+            pk2 = jnp.where((e_base + 128) == best, neg_pk, pk2)
+            pk3 = jnp.where((e_base + 192) == best, neg_pk, pk3)
+        del pk0, pk1, pk2, pk3
 
-        st_lo, st_hi = _load_256x128(t0, chunk_rows, False)
         s0, s1 = st_lo[:64, :], st_lo[64:, :]
+        s2, s3 = st_hi[:64, :], st_hi[64:, :]
         slot_ws = [
             jnp.sum(
                 jnp.where(e_base == b, s0, 0.0)
-                + jnp.where((e_base + 64) == b, s1, 0.0),
+                + jnp.where((e_base + 64) == b, s1, 0.0)
+                + jnp.where((e_base + 128) == b, s2, 0.0)
+                + jnp.where((e_base + 192) == b, s3, 0.0),
                 axis=0,
                 keepdims=True,
             )
             for b in slot_bests
         ]
-        del st_lo, s0, s1
-        s2, s3 = st_hi[:64, :], st_hi[64:, :]
-        slot_ws = [
-            w
-            + jnp.sum(
-                jnp.where((e_base + 128) == b, s2, 0.0)
-                + jnp.where((e_base + 192) == b, s3, 0.0),
-                axis=0,
-                keepdims=True,
-            )
-            for w, b in zip(slot_ws, slot_bests)
-        ]
-        del st_hi, s2, s3
+        del st_lo, st_hi, s0, s1, s2, s3
 
         keep_flags = _filter_topk_keep_flags(
-            slot_ws, route_eps=route_eps, min_p_topk=eff_min_p, topk=topk
+            slot_ws,
+            route_eps=route_eps,
+            min_p_topk=eff_min_p,
+            topk=topk,
+            min_k_topk=min_k_topk,
         )
         if col_iota_128 is not None:
             valid_tok = col_iota_128 < (jnp.int32(valid_tokens) - jnp.int32(t0))
@@ -1053,29 +1085,21 @@ def _route_vertical_lane_parallel(
         del ht0, ht1, ht2, ht3
         return slot_bests, slot_ws, keep_flags, None, None, tot_chunk, None, None
 
-    def _apply_fmask_to_chunk(slot_bests, keep_flags, drop_flags, fm_lo, fm_hi, drop_tail=None, tm_lo=None, tm_hi=None):
+    def _lookup_fmask_1d(b_T, words_16):
+        b_w = b_T >> jnp.int32(4)
+        b_bit = jnp.int32(1) << (b_T & jnp.int32(15))
+        acc_w = words_16[0]
+        for wi in range(1, 16):
+            acc_w = jnp.where(b_w == wi, words_16[wi], acc_w)
+        return (acc_w & b_bit) != 0
+
+    def _apply_fmask_to_chunk(slot_bests, keep_flags, drop_flags, fm_words, _unused_hi, drop_tail=None, tm_words=None, _unused_thi=None):
         eff_min_s = 1 if isinstance(eff_free_ms, jax.Array) else max(1, int(eff_free_ms))
         for s in range(eff_min_s, topk):
             b_T = slot_bests[s]
-            freed_T = jnp.any(
-                ((e_base == b_T) & fm_lo[:64, :])
-                | (((e_base + 64) == b_T) & fm_lo[64:, :])
-                | (((e_base + 128) == b_T) & fm_hi[:64, :])
-                | (((e_base + 192) == b_T) & fm_hi[64:, :]),
-                axis=0,
-                keepdims=True,
-            )
-            drop_s = drop_flags[s] & freed_T
-            if drop_tail is not None and tm_lo is not None and tm_hi is not None:
-                freed_t_T = jnp.any(
-                    ((e_base == b_T) & tm_lo[:64, :])
-                    | (((e_base + 64) == b_T) & tm_lo[64:, :])
-                    | (((e_base + 128) == b_T) & tm_hi[:64, :])
-                    | (((e_base + 192) == b_T) & tm_hi[64:, :]),
-                    axis=0,
-                    keepdims=True,
-                )
-                drop_s = drop_s | (drop_tail[s] & freed_t_T)
+            drop_s = drop_flags[s] & _lookup_fmask_1d(b_T, fm_words)
+            if drop_tail is not None and tm_words is not None:
+                drop_s = drop_s | (drop_tail[s] & _lookup_fmask_1d(b_T, tm_words))
             keep_flags[s] = keep_flags[s] & (~drop_s)
 
     def _pack_vertical_chunk(t0: int, chunk_rows: int, slot_bests, slot_ws, keep_flags):
@@ -1130,21 +1154,30 @@ def _route_vertical_lane_parallel(
         )
         fmask = bmask if tmask is None else (bmask | tmask)
         counts_acc = jnp.where(fmask, jnp.int32(0), tot_all)
-        fm_lo = jnp.transpose(
-            jnp.broadcast_to(bmask[:, :128].astype(jnp.int32), (128, 128))
-        ) != 0
-        fm_hi = jnp.transpose(
-            jnp.broadcast_to(bmask[:, 128:].astype(jnp.int32), (128, 128))
-        ) != 0
+        col_iota = lax.broadcasted_iota(jnp.int32, (1, 128), 1)
+
+        def _pack_16_words(mask_256):
+            # Pack 256-expert boolean free mask into 16 (1, 128) 16-bit int32 bitmask words
+            # so per-token lookups run on (1, 128) vectors with 0 (64, 128) reductions.
+            m_lo = mask_256[:, :128]
+            m_hi = mask_256[:, 128:]
+            words = []
+            for wi in range(16):
+                half_m = m_lo if wi < 8 else m_hi
+                lo_c = (wi % 8) * 16
+                in_win = (col_iota >= lo_c) & (col_iota < lo_c + 16)
+                bits_w = jnp.where(
+                    half_m & in_win, jnp.int32(1) << (col_iota - lo_c), jnp.int32(0)
+                )
+                w_val = jnp.sum(bits_w, axis=1, keepdims=True)
+                words.append(jnp.broadcast_to(w_val, (1, 128)))
+            return tuple(words)
+
+        fm_words = _pack_16_words(bmask)
         if tmask is None:
-            return counts_acc, fm_lo, fm_hi, None, None
-        tm_lo = jnp.transpose(
-            jnp.broadcast_to(tmask[:, :128].astype(jnp.int32), (128, 128))
-        ) != 0
-        tm_hi = jnp.transpose(
-            jnp.broadcast_to(tmask[:, 128:].astype(jnp.int32), (128, 128))
-        ) != 0
-        return counts_acc, fm_lo, fm_hi, tm_lo, tm_hi
+            return counts_acc, fm_words, None, None, None
+        tm_words = _pack_16_words(tmask)
+        return counts_acc, fm_words, None, tm_words, None
 
     if batch_size <= 128:
         s_bests, s_ws, k_flags, d_flags, dt_flags, tot_all, drp_all, drp_tail_all = _score_vertical_chunk(
@@ -1177,17 +1210,21 @@ def _route_vertical_lane_parallel(
         )
         can_cache_vmem = (
             has_free
-            and (not use_tail_cap)
             and ((2 * topk) % 8 == 0)
             and all(c_rows >= 2 * topk for _, c_rows in chunks)
         )
-        def _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags):
+        def _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags, dt_flags=None):
             # Stash packed chunk routing in unused route_pack_vmem[t0:t0+2*topk, :]
             # so Pass 2 avoids re-reading logits/bias or re-running sigmoid/top-k.
             b_rows = [
                 s_bests[s]
                 | (k_flags[s].astype(jnp.int32) << 10)
                 | (d_flags[s].astype(jnp.int32) << 11)
+                | (
+                    (dt_flags[s].astype(jnp.int32) << 12)
+                    if dt_flags is not None
+                    else jnp.int32(0)
+                )
                 for s in range(topk)
             ]
             w_rows = [
@@ -1206,13 +1243,18 @@ def _route_vertical_lane_parallel(
             d_flags = [
                 ((st[s : s + 1, :] >> 11) & jnp.int32(1)) != 0 for s in range(topk)
             ]
+            dt_flags = (
+                [((st[s : s + 1, :] >> 12) & jnp.int32(1)) != 0 for s in range(topk)]
+                if use_tail_cap
+                else None
+            )
             s_ws = [
                 lax.bitcast_convert_type(
                     st[topk + s : topk + s + 1, :], jnp.float32
                 )
                 for s in range(topk)
             ]
-            return s_bests, s_ws, k_flags, d_flags
+            return s_bests, s_ws, k_flags, d_flags, dt_flags
 
         if can_cache_vmem and batch_size % 128 == 0:
             # Emit 1 loop body instead of 4 unrolled _score_vertical_chunk copies so
@@ -1220,23 +1262,38 @@ def _route_vertical_lane_parallel(
             n_chunks = batch_size // 128
 
             def _pass1_loop(ci, carry):
-                tot_acc, drp_acc = carry
+                if use_tail_cap:
+                    tot_acc, drp_acc, dt_acc = carry
+                else:
+                    tot_acc, drp_acc = carry
                 t0 = pl.multiple_of(ci * 128, 128)
-                s_bests, s_ws, k_flags, d_flags, _, tot_c, drp_c, _ = _score_vertical_chunk(
+                s_bests, s_ws, k_flags, d_flags, dt_flags, tot_c, drp_c, drp_tc = _score_vertical_chunk(
                     t0, 128
                 )
-                _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags)
+                _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags, dt_flags)
+                if use_tail_cap:
+                    return tot_acc + tot_c, drp_acc + drp_c, dt_acc + drp_tc
                 return tot_acc + tot_c, drp_acc + drp_c
 
-            tot_all, drp_all = lax.fori_loop(
-                0, n_chunks, _pass1_loop, (tot_all, drp_all)
-            )
-            counts_acc, fm_lo, fm_hi, tm_lo, tm_hi = _compute_free_masks(tot_all, drp_all)
+            if use_tail_cap:
+                tot_all, drp_all, drp_tail_all = lax.fori_loop(
+                    0, n_chunks, _pass1_loop, (tot_all, drp_all, drp_tail_all)
+                )
+                counts_acc, fm_lo, fm_hi, tm_lo, tm_hi = _compute_free_masks(
+                    tot_all, drp_all, drp_tail_all
+                )
+            else:
+                tot_all, drp_all = lax.fori_loop(
+                    0, n_chunks, _pass1_loop, (tot_all, drp_all)
+                )
+                counts_acc, fm_lo, fm_hi, tm_lo, tm_hi = _compute_free_masks(tot_all, drp_all)
 
             def _pass2_loop(ci, _):
                 t0 = pl.multiple_of(ci * 128, 128)
-                s_bests, s_ws, k_flags, d_flags = _load_chunk_from_vmem(t0)
-                _apply_fmask_to_chunk(s_bests, k_flags, d_flags, fm_lo, fm_hi)
+                s_bests, s_ws, k_flags, d_flags, dt_flags = _load_chunk_from_vmem(t0)
+                _apply_fmask_to_chunk(
+                    s_bests, k_flags, d_flags, fm_lo, fm_hi, dt_flags, tm_lo, tm_hi
+                )
                 _pack_vertical_chunk(t0, 128, s_bests, s_ws, k_flags)
                 return _
 
@@ -1252,7 +1309,7 @@ def _route_vertical_lane_parallel(
                     if use_tail_cap:
                         drp_tail_all = drp_tail_all + drp_tc
                     if can_cache_vmem:
-                        _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags)
+                        _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags, dt_flags)
                 else:
                     _pack_vertical_chunk(t0, c_rows, s_bests, s_ws, k_flags)
             if has_free:
@@ -1261,8 +1318,7 @@ def _route_vertical_lane_parallel(
                 )
                 for t0, c_rows in chunks:
                     if can_cache_vmem:
-                        s_bests, s_ws, k_flags, d_flags = _load_chunk_from_vmem(t0)
-                        dt_flags = None
+                        s_bests, s_ws, k_flags, d_flags, dt_flags = _load_chunk_from_vmem(t0)
                     else:
                         s_bests, s_ws, k_flags, d_flags, dt_flags, _, _, _ = _score_vertical_chunk(
                             t0, c_rows
@@ -1319,6 +1375,7 @@ def route_topk_and_counts_in_kernel(
     route_scale: float = 1.0,
     route_chunk_rows: int = 32,
     min_p_topk: float = 0.0,
+    min_k_topk: int = 1,
     free_max_rows: int = 0,
     free_max_w: float = 0.06,
     free_min_slot: int = 5,
@@ -1377,6 +1434,7 @@ def route_topk_and_counts_in_kernel(
             route_eps=route_eps,
             route_scale=route_scale,
             min_p_topk=min_p_topk,
+            min_k_topk=min_k_topk,
             free_max_rows=free_max_rows,
             free_max_w=free_max_w,
             free_min_slot=free_min_slot,
@@ -1460,6 +1518,7 @@ def route_topk_and_counts_in_kernel(
                 topk=topk,
                 route_eps=route_eps,
                 min_p_topk=eff_min_p_fb,
+                min_k_topk=min_k_topk,
             )
             if row_iota_fb is not None:
                 v_row = row_iota_fb < (jnp.int32(valid_tokens) - jnp.int32(r0))
@@ -1632,6 +1691,7 @@ def route_topk_and_counts_in_kernel(
                     topk=topk,
                     route_eps=route_eps,
                     min_p_topk=eff_min_p_fb,
+                    min_k_topk=min_k_topk,
                 )
                 if row_iota_fb is not None:
                     v_row = row_iota_fb < (jnp.int32(valid_tokens) - jnp.int32(r0))
@@ -1701,6 +1761,7 @@ def route_topk_and_counts_in_kernel(
                 topk=topk,
                 route_eps=route_eps,
                 min_p_topk=eff_min_p_fb,
+                min_k_topk=min_k_topk,
             )
             if row_iota_fb is not None:
                 v_row = row_iota_fb < (jnp.int32(valid_tokens) - jnp.int32(r0))

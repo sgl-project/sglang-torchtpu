@@ -186,7 +186,7 @@ class TpuEnvs:
     SGLANG_TPU_FAST_FILTER_FINISHED_BATCH = EnvBool(False)
     # Reuse uploaded RPA decode/verify page_indices and swa_page_indices in O(1)
     # across target and draft forwards while req_to_token version and batch rows hold.
-    SGLANG_TPU_RPA_CACHE_DECODE_PAGE_TABLE = EnvBool(False)
+    SGLANG_TPU_RPA_CACHE_DECODE_PAGE_TABLE = EnvBool(True)
     # Skip unused eager decode orig_seq_lens+1 updates and fuse global top-k
     # sampler ops into fused_eager_ops programs on TPU.
     SGLANG_TPU_DECODE_FAST_HOST = EnvBool(False)
@@ -1161,8 +1161,8 @@ class TpuEnvs:
     # writes unpacked bf16[T, 1024] directly from its epilogue (16 MiB vs 32 MiB), dropping
     # prepare_outputs copy, KV_PACK pair-sum, and A3 attn_ref relayout copy. Exact.
     SGLANG_TPU_RPA_V3_PREFILL_A3_LAYOUT = EnvBool(False)
-    # Unlock mk128 on TP=16 SWA Stationary-Q RPAm instead of vreg_acc (default False).
-    SGLANG_TPU_RPA_V3_TP16_SWA_MK128 = EnvBool(False)
+    # Unlock mk128 on TP=16 SWA Stationary-Q RPAm instead of vreg_acc (default True).
+    SGLANG_TPU_RPA_V3_TP16_SWA_MK128 = EnvBool(True)
     # Opt-in 2-kernel LC Full prefill top-k slice pruning (default 0 = disabled).
     # When > 0 (multiple of 4, < half-slices per bkv block), keeps the top-k
     # 128-key half-slices per prefix bkv block while keeping sink (bkv=0) and
@@ -1534,6 +1534,11 @@ class TpuEnvs:
     # 3 = 2 + mh_outer<=48-VREG zero-spill tiling + 32-row K-half flq LHS quant (0 FP8 VMEM RMW);
     # 8 = 1 + hoist_rhs_scale=True + K-half quantize_3d_lhs_tile_to_fp8 (m_step=256, smaller IMEM).
     SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8 = EnvInt(0)
+    # Wave-15 prefill MoE dynamic-K topk pruning (empty "" = off, 0-ULP).
+    # Syntax: "<spec>" or "default=<spec>;4-57=<spec>;..." where <spec> is
+    # "<cum_mass>:<min_p>:<min_k>[:<max_k>[:<renorm>]]" (e.g.
+    # "default=1.0:0:8:8:1;6-55=0.82:0:3:8:1" or "default=1.0:0:8:8:1;6-55=1.0:0:6:6:1").
+    SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE = EnvStr("")
     # Wave-14 prefill gmm_v2_fused_rs K-chained Scaled-FP8 inside scoped W4A8 strip matmul
     # (0 = off; 512/1024/2048/4096 = fold block-256 NVFP4 scales into FP8 via exact 64*s/s_max
     # on unmodified HBM weights and chain MXU f32 accumulators across K_chain before 1x VPU scale).

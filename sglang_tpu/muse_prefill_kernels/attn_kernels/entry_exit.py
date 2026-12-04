@@ -279,7 +279,7 @@ def pallas_async_all_to_all_entry(
         scratch_shapes=[pltpu.SemaphoreType.DMA((2,))],
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
-            collective_id=21 if tp_deg > 1 else None,
+            collective_id=300 if tp_deg > 1 else None,
         ),
     )(src_3d)
 
@@ -712,7 +712,7 @@ def pallas_entry_fused_a2a_norm(
         ],
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
-            collective_id=22 if tp_deg > 1 else None,
+            collective_id=301 if tp_deg > 1 else None,
             vmem_limit_bytes=32 * (1 << 20),
             disable_bounds_checks=True,
         ),

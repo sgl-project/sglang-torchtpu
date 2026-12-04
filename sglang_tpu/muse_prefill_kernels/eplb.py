@@ -976,6 +976,7 @@ def build_eplb_moe_op(
     next_in_gather_static_fp8: bool = False,
     causal_chunk_stream: bool = False,
     causal_chunk_spec: str = "",
+    topk_prune: bool = False,
 ):
     """Export a dedicated Torch custom op for prefill MoE when EPLB or skip-pad is enabled.
 
@@ -1002,6 +1003,7 @@ def build_eplb_moe_op(
     eplb_sfx = f"_eplb_{eplb_mode}" if eplb_mode else ""
     spad_sfx = "_spad" if skip_pad_tokens else ""
     cal_sfx = "_cal" if eplb_calib else ""
+    tkp_sfx = "_tkp" if topk_prune else ""
     ccs_sfx = (
         "_ccs"
         + (
@@ -1018,12 +1020,13 @@ def build_eplb_moe_op(
         else ""
     )
     ccs_op_sfx = ccs_sfx if (ccs_sfx and ccs_sfx not in op_extra_tag) else ""
-    op_name = f"sglang_tpu_pallas::muse_prefill_moe{glue}{op_extra_tag}{ccs_op_sfx}{eplb_sfx}{spad_sfx}{cal_sfx}_q{h_q_local}_kv{h_kv_local}"
+    op_name = f"sglang_tpu_pallas::muse_prefill_moe{glue}{op_extra_tag}{ccs_op_sfx}{eplb_sfx}{spad_sfx}{cal_sfx}{tkp_sfx}_q{h_q_local}_kv{h_kv_local}"
     has_real_tok_arg = eplb_calib or skip_pad_tokens
 
     def _moe_body(*xs):
-        moe_xs = xs[:22] if has_real_tok_arg else xs
+        moe_xs = xs[:22]
         vt_arg = xs[22] if skip_pad_tokens else None
+        tkp_arg = xs[-1] if topk_prune else None
         rows0 = next_in_gather_rows_fn(xs[0].shape[0]) if next_in_gather_rows_fn else 0
         new_stream, next_attn_in, raw_local_ids, _, *gathered = (
             fused_moe_full_bridge_and_ffn(
@@ -1044,6 +1047,7 @@ def build_eplb_moe_op(
                 next_in_gather_static_fp8=next_in_gather_static_fp8,
                 causal_chunk_stream=causal_chunk_stream,
                 causal_chunk_spec=causal_chunk_spec,
+                topk_prune_cfg=tkp_arg,
             )
         )
         if rows0:
@@ -1054,7 +1058,7 @@ def build_eplb_moe_op(
         my_rank = lax.axis_index(axis_name)
         t_loc = raw_local_ids.shape[0]
         if causal_chunk_stream:
-            from sglang_tpu.moe.pallas.fused_moe_rs_op import get_mesh_shape_product
+            from sglang_tpu.moe.pallas.fused_rs.utils import get_mesh_shape_product
             from sglang_tpu.muse_prefill_kernels.causal_chunk_stream import (
                 chunk_major_global_token_ids_jax,
                 resolve_causal_chunks,
@@ -1081,7 +1085,7 @@ def build_eplb_moe_op(
         global_hist = lax.psum(local_hist, axis_name=axis_name)
         return new_stream, next_attn_in, global_hist
 
-    n_in = 23 if has_real_tok_arg else 22
+    n_in = 22 + (1 if has_real_tok_arg else 0) + (1 if topk_prune else 0)
     n_out = 3 if (eplb_calib or next_in_gather_rows_fn is not None) else 2
     moe_sm = jax.shard_map(
         _moe_body,
@@ -1090,7 +1094,7 @@ def build_eplb_moe_op(
         out_specs=(P(axis_name),) * n_out,
         check_vma=False,
     )
-    if next_in_gather_rows_fn is not None:
+    if next_in_gather_rows_fn is not None or topk_prune:
         import inspect
 
         def moe_agd(*xs):
@@ -1106,14 +1110,14 @@ def build_eplb_moe_op(
                 )
                 for i in range(n_in)
             ],
-            return_annotation=tuple[jax.Array, jax.Array, jax.Array],
+            return_annotation=tuple[(jax.Array,) * n_out],
         )
         return cpu_export_jax_op(
             op_name,
             moe_agd,
             mesh=mesh,
             input_partition_specs=(P(axis_name),) * n_in,
-            output_partition_specs=(P(axis_name),) * 3,
+            output_partition_specs=(P(axis_name),) * n_out,
         )
     if eplb_calib:
 

@@ -12,6 +12,301 @@ from jax.experimental.pallas import tpu as pltpu
 LANE = 128
 
 
+def _compact_keys_cfg(
+    *, t_global: int, topk: int, ep_size: int, num_local_experts: int
+) -> dict:
+    """Resolve static tiling config for compact local packed key extraction."""
+    n_flat = t_global * topk
+    n_macro = n_flat // (LANE * LANE)
+    out_mid_rows = 512 if n_macro <= 16 else 1024
+    r_keep1 = min(64, (out_mid_rows // n_macro) & ~7)
+    assert r_keep1 >= 24 and r_keep1 % 8 == 0
+    n_stage2_blks = out_mid_rows // LANE
+    macros_per_blk = (
+        n_macro // n_stage2_blks
+        if (
+            n_macro % n_stage2_blks == 0
+            and (n_macro // n_stage2_blks) * r_keep1 <= LANE
+        )
+        else 0
+    )
+    out32_rows = 128 if (n_flat // ep_size) <= 12288 else 256
+    if out32_rows == 128 and (n_macro * 32) <= 128:
+        r_keep1 = 32
+    r_keep2 = out32_rows // n_stage2_blks
+    assert r_keep2 % 8 == 0
+    direct_out32 = (n_macro * r_keep1) <= out32_rows
+    use_spiral_s2 = bool(out32_rows == 128 and not direct_out32)
+    tok_bits = max(1, (t_global - 1).bit_length())
+    chunk_size = t_global // ep_size
+    sentinel_py = int(num_local_experts) << tok_bits
+    return {
+        "n_macro": n_macro,
+        "out_mid_rows": out_mid_rows,
+        "r_keep1": r_keep1,
+        "n_stage2_blks": n_stage2_blks,
+        "macros_per_blk": macros_per_blk,
+        "out32_rows": out32_rows,
+        "r_keep2": r_keep2,
+        "direct_out32": direct_out32,
+        "use_spiral_s2": use_spiral_s2,
+        "tok_bits": tok_bits,
+        "chunk_size": chunk_size,
+        "sentinel_py": sentinel_py,
+    }
+
+
+def _emit_compact_keys_kernel_body(
+    *,
+    go,
+    me,
+    g_ref,
+    out32_ref,
+    out_mid_ref,
+    flag_out_ref,
+    cfg: dict,
+    ep_size: int,
+    num_local_experts: int,
+    rotate_rs: bool,
+) -> None:
+    """Compact active local packed keys from `g_ref` into `out32_ref` / `out_mid_ref`."""
+    n_macro = cfg["n_macro"]
+    out_mid_rows = cfg["out_mid_rows"]
+    r_keep1 = cfg["r_keep1"]
+    n_stage2_blks = cfg["n_stage2_blks"]
+    macros_per_blk = cfg["macros_per_blk"]
+    out32_rows = cfg["out32_rows"]
+    r_keep2 = cfg["r_keep2"]
+    direct_out32 = cfg["direct_out32"]
+    use_spiral_s2 = cfg["use_spiral_s2"]
+    tok_bits = cfg["tok_bits"]
+    chunk_size = cfg["chunk_size"]
+    sentinel_py = cfg["sentinel_py"]
+
+    def _compact_axis0(val, sentinel_v, row_128, l_128_fp8):
+        is_act = val < sentinel_v
+        dst_row = jnp.matmul(
+            l_128_fp8,
+            is_act.astype(jnp.float8_e4m3fn),
+            preferred_element_type=jnp.float32,
+        ).astype(jnp.int32)
+        delta_r = jnp.where(is_act, row_128 - dst_row, jnp.int32(0))
+        if sentinel_py < (1 << 24):
+            state = lax.shift_left(delta_r, jnp.int32(24)) | val
+            for sh in (1, 2, 4, 8, 16, 32, 64):
+                r_state = jnp.roll(state, -sh, axis=0)
+                mask_bit = jnp.int32(sh << 24)
+                move = (state & mask_bit) != 0
+                r_move = (r_state & mask_bit) != 0
+                state = jnp.where(r_move, r_state, jnp.where(move, sentinel_v, state))
+            return state & jnp.int32(0xFFFFFF)
+        for sh in (1, 2, 4, 8, 16, 32, 64):
+            r_val = jnp.roll(val, -sh, axis=0)
+            r_delta = jnp.roll(delta_r, -sh, axis=0)
+            move = (delta_r & sh) != 0
+            r_move = (r_delta & sh) != 0
+            val = jnp.where(r_move, r_val, jnp.where(move, sentinel_v, val))
+            if sh < 64:
+                delta_r = jnp.where(
+                    r_move, r_delta, jnp.where(move, jnp.int32(0), delta_r)
+                )
+        return val
+
+    def _compact_128x128(val, sentinel_v, rot_idx, row_128, l_128_fp8):
+        val = _compact_axis0(val.T, sentinel_v, row_128, l_128_fp8).T
+        val = jnp.take_along_axis(val, rot_idx, axis=1)
+        return _compact_axis0(val, sentinel_v, row_128, l_128_fp8)
+
+    def _compact_128x128_spiral(
+        val, sentinel_v, row_128, lane_128, l_128_fp8, u_128_bf16
+    ):
+        vt = val.T
+        is_act_t = vt < sentinel_v
+        dst_t = jnp.matmul(
+            l_128_fp8,
+            is_act_t.astype(jnp.float8_e4m3fn),
+            preferred_element_type=jnp.float32,
+        ).astype(jnp.int32)
+        row_cnt_1 = dst_t[LANE - 1 : LANE, :] + is_act_t[LANE - 1 : LANE, :].astype(
+            jnp.int32
+        )
+        delta_t = jnp.where(is_act_t, row_128 - dst_t, jnp.int32(0))
+        for sh in (1, 2, 4, 8, 16, 32, 64):
+            r_val = jnp.roll(vt, -sh, axis=0)
+            r_delta = jnp.roll(delta_t, -sh, axis=0)
+            move = (delta_t & sh) != 0
+            r_move = (r_delta & sh) != 0
+            vt = jnp.where(r_move, r_val, jnp.where(move, sentinel_v, vt))
+            if sh < 64:
+                delta_t = jnp.where(
+                    r_move, r_delta, jnp.where(move, jnp.int32(0), delta_t)
+                )
+        val = vt.T
+        start_c_8 = jnp.matmul(
+            jnp.broadcast_to(row_cnt_1, (8, LANE)).astype(jnp.bfloat16),
+            u_128_bf16,
+            preferred_element_type=jnp.float32,
+        ).astype(jnp.int32)
+        start_c_col = jnp.broadcast_to(start_c_8[:1, :].T, (LANE, LANE))
+        rot_spiral = (lane_128 - start_c_col) & jnp.int32(127)
+        val = jnp.take_along_axis(val, rot_spiral, axis=1)
+        return _compact_axis0(val, sentinel_v, row_128, l_128_fp8)
+
+    sentinel = jnp.int32(sentinel_py)
+    lane_128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 1)
+    row_128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 0)
+    l_128_fp8 = (row_128 > lane_128).astype(jnp.float8_e4m3fn)
+    u_128_bf16 = (row_128 < lane_128).astype(jnp.bfloat16) if use_spiral_s2 else None
+    rot_amt = (row_128 * jnp.int32(17)) & jnp.int32(127)
+    rot_idx = (lane_128 - rot_amt) & jnp.int32(127)
+    _j_slice = lax.shift_right_logical(row_128, jnp.int32(3))
+    _in_macro_tok = (row_128 & jnp.int32(7)) * jnp.int32(
+        16
+    ) + lax.shift_right_logical(lane_128, jnp.int32(3))
+    _fast_rot = bool(rotate_rs and ep_size in (8, 16) and (16 % ep_size == 0))
+    if _fast_rot:
+        _slices_per_chip = 16 // ep_size
+        _sp_shift = _slices_per_chip.bit_length() - 1
+        _orig_c = lax.shift_right_logical(_j_slice, jnp.int32(_sp_shift))
+        _rot_c = (_orig_c + jnp.int32(ep_size - 1) - me) & jnp.int32(ep_size - 1)
+        _sub_j = _j_slice & jnp.int32(_slices_per_chip - 1)
+        chunk_base_tok = (
+            _rot_c * jnp.int32(chunk_size)
+            + _sub_j * jnp.int32(n_macro * 128)
+            + _in_macro_tok
+        )
+    else:
+        chunk_base_tok = _j_slice * jnp.int32(n_macro * 128) + _in_macro_tok
+
+    if not direct_out32:
+        if macros_per_blk > 0:
+            used_per_blk = macros_per_blk * r_keep1
+            if used_per_blk < LANE:
+                sentinel_pad = jnp.full(
+                    (LANE - used_per_blk, LANE), sentinel, dtype=jnp.int32
+                )
+                for b in range(n_stage2_blks):
+                    out_mid_ref[
+                        pl.ds(b * LANE + used_per_blk, LANE - used_per_blk), :
+                    ] = sentinel_pad
+        else:
+            used_mid_rows = n_macro * r_keep1
+            if used_mid_rows < out_mid_rows:
+                out_mid_ref[
+                    pl.ds(used_mid_rows, out_mid_rows - used_mid_rows), :
+                ] = jnp.full(
+                    (out_mid_rows - used_mid_rows, LANE),
+                    sentinel,
+                    dtype=jnp.int32,
+                )
+
+    def _stage1_body(m, ovf1):
+        ids_blk = jnp.concatenate(
+            [
+                g_ref[pl.ds(pl.multiple_of((j * n_macro + m) * 8, 8), 8), :]
+                for j in range(16)
+            ],
+            axis=0,
+        )
+        rel = ids_blk - go
+        is_loc = (rel >= 0) & (rel < jnp.int32(num_local_experts))
+        if _fast_rot or not rotate_rs:
+            sort_tok = m * jnp.int32(128) + chunk_base_tok
+        else:
+            tok_id = m * jnp.int32(128) + chunk_base_tok
+            chip_r = jnp.mod(
+                lax.div(tok_id, jnp.int32(chunk_size)) + (ep_size - 1) - me,
+                ep_size,
+            )
+            sort_tok = chip_r * jnp.int32(chunk_size) + lax.rem(
+                tok_id, jnp.int32(chunk_size)
+            )
+        packed_blk = jnp.where(
+            is_loc, lax.shift_left(rel, jnp.int32(tok_bits)) | sort_tok, sentinel
+        )
+        packed_rot = jnp.concatenate(
+            [
+                (
+                    packed_blk[pl.ds(j * 8, 8), :]
+                    if (j & 7) == 0
+                    else jnp.roll(packed_blk[pl.ds(j * 8, 8), :], j & 7, axis=1)
+                )
+                for j in range(16)
+            ],
+            axis=0,
+        )
+        comp1 = _compact_axis0(packed_rot, sentinel, row_128, l_128_fp8)
+        ovf1_1d = jnp.any(comp1[r_keep1 : r_keep1 + 8, :] < sentinel)
+
+        def _fallback_2d(_):
+            if use_spiral_s2:
+                c2 = _compact_128x128_spiral(
+                    packed_blk, sentinel, row_128, lane_128, l_128_fp8, u_128_bf16
+                )
+            else:
+                c2 = _compact_128x128(
+                    packed_blk, sentinel, rot_idx, row_128, l_128_fp8
+                )
+            return c2[:r_keep1, :], jnp.any(
+                c2[r_keep1 : r_keep1 + 8, :] < sentinel
+            ).astype(jnp.int32)
+
+        kept_rows, hit_ovf = lax.cond(
+            ovf1_1d,
+            _fallback_2d,
+            lambda _: (comp1[:r_keep1, :], jnp.int32(0)),
+            operand=None,
+        )
+        if direct_out32:
+            w32 = pl.multiple_of(m * r_keep1, 8)
+            out32_ref[pl.ds(w32, r_keep1), :] = kept_rows
+        else:
+            if macros_per_blk > 0:
+                w0 = pl.multiple_of(
+                    lax.div(m, jnp.int32(macros_per_blk)) * jnp.int32(LANE)
+                    + lax.rem(m, jnp.int32(macros_per_blk)) * jnp.int32(r_keep1),
+                    8,
+                )
+            else:
+                w0 = pl.multiple_of(m * r_keep1, 8)
+            out_mid_ref[pl.ds(w0, r_keep1), :] = kept_rows
+        return ovf1 | hit_ovf
+
+    ovf1_any = lax.fori_loop(0, n_macro, _stage1_body, jnp.int32(0))
+    if direct_out32:
+        used_32 = n_macro * r_keep1
+        if used_32 < out32_rows:
+            out32_ref[pl.ds(used_32, out32_rows - used_32), :] = jnp.full(
+                (out32_rows - used_32, LANE), sentinel, dtype=jnp.int32
+            )
+        ovf2_any = jnp.int32(0)
+    else:
+
+        def _stage2_body(b, ovf2):
+            r0 = pl.multiple_of(b * LANE, LANE)
+            blk = out_mid_ref[pl.ds(r0, LANE), :]
+            if use_spiral_s2:
+                comp2 = _compact_128x128_spiral(
+                    blk, sentinel, row_128, lane_128, l_128_fp8, u_128_bf16
+                )
+            else:
+                comp2 = _compact_128x128(blk, sentinel, rot_idx, row_128, l_128_fp8)
+            w0 = pl.multiple_of(b * r_keep2, 8)
+            out32_ref[pl.ds(w0, r_keep2), :] = comp2[:r_keep2, :]
+            hit_ovf2 = jnp.any(
+                comp2[r_keep2 : r_keep2 + 8, :] < sentinel
+            ).astype(jnp.int32)
+            return ovf2 | hit_ovf2
+
+        ovf2_any = lax.fori_loop(0, n_stage2_blks, _stage2_body, jnp.int32(0))
+    tier = jnp.where(
+        ovf1_any != 0,
+        jnp.int32(2),
+        jnp.where(ovf2_any != 0, jnp.int32(1), jnp.int32(0)),
+    )
+    flag_out_ref[:, :] = jnp.broadcast_to(tier, (8, LANE))
+
+
 def pallas_local_inv_perm_and_counts(
     local_topk_ids: jax.Array,
     global_topk_ids: jax.Array,
@@ -24,8 +319,19 @@ def pallas_local_inv_perm_and_counts(
     has_pad_sentinel: bool = False,
     zero_local_start: bool = True,
     native_pack: bool | None = None,
+    emit_compact_keys: bool = False,
+    compact_rotate_rs: bool = False,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+) -> (
+    tuple[jax.Array, jax.Array, jax.Array, jax.Array]
+    | tuple[
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        tuple[jax.Array, jax.Array, jax.Array],
+    ]
+):
     """Single-op Pallas VMEM+MXU kernel replacing local argsorts and 3D count broadcasts.
 
     Computes bit-exact:
@@ -76,18 +382,47 @@ def pallas_local_inv_perm_and_counts(
     gs_strips = (num_experts + LANE - 1) // LANE
     gs_pad_len = gs_strips * LANE
 
+    n_flat = t_global * topk
+    do_ck = bool(
+        emit_compact_keys
+        and topk == 8
+        and n_flat >= 65536
+        and n_flat % (LANE * LANE) == 0
+        and 0 < num_local_experts <= 120
+    )
+    ck_cfg = (
+        _compact_keys_cfg(
+            t_global=t_global,
+            topk=topk,
+            ep_size=ep_size,
+            num_local_experts=num_local_experts,
+        )
+        if do_ck
+        else None
+    )
+
     oh_dtype = jnp.float8_e4m3fn if topk <= 16 else jnp.bfloat16
 
-    def _kernel(
-        go_ref,
-        me_ref,
-        local_pad_ref,
-        global_ref,
-        inv_pad_out_ref,
-        gs_pad_out_ref,
-        hdr_pad_out_ref,
-        oh_vmem_ref,
-    ):
+    def _kernel(*k_refs):
+        (
+            go_ref,
+            me_ref,
+            local_pad_ref,
+            global_ref,
+            inv_pad_out_ref,
+            gs_pad_out_ref,
+            hdr_pad_out_ref,
+        ) = k_refs[:7]
+        if do_ck:
+            assert ck_cfg is not None
+            if ck_cfg["direct_out32"]:
+                o32_out_ref, flag_out_ref, oh_vmem_ref = k_refs[7:10]
+                o_mid_out_ref = None
+            else:
+                o32_out_ref, o_mid_out_ref, flag_out_ref, oh_vmem_ref = k_refs[7:11]
+        else:
+            o32_out_ref = o_mid_out_ref = flag_out_ref = None
+            oh_vmem_ref = k_refs[7]
         go = go_ref[0]
         me = me_ref[0]
         lane_128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 1)
@@ -516,20 +851,46 @@ def pallas_local_inv_perm_and_counts(
         for hs in range(hdr_strips):
             hdr_pad_out_ref[pl.ds(0, 8), pl.ds(hs * LANE, LANE)] = h_strips[hs]
 
+        if do_ck:
+            assert ck_cfg is not None
+            _emit_compact_keys_kernel_body(
+                go=go,
+                me=me,
+                g_ref=global_ref,
+                out32_ref=o32_out_ref,
+                out_mid_ref=o_mid_out_ref,
+                flag_out_ref=flag_out_ref,
+                cfg=ck_cfg,
+                ep_size=ep_size,
+                num_local_experts=num_local_experts,
+                rotate_rs=compact_rotate_rs,
+            )
+
     v_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
     inv_out_rows = (n_tok_blks * 8) if use_native_pack else t_local
-    inv_raw, gs_pad, hdr_pad = pl.pallas_call(
+    base_out_shapes = [
+        jax.ShapeDtypeStruct((inv_out_rows, LANE), jnp.int32),
+        jax.ShapeDtypeStruct((8, gs_pad_len), jnp.int32),
+        jax.ShapeDtypeStruct((8, hdr_pad_len), jnp.int32),
+    ]
+    if do_ck:
+        assert ck_cfg is not None
+        base_out_shapes.append(
+            jax.ShapeDtypeStruct((ck_cfg["out32_rows"], LANE), jnp.int32)
+        )
+        if not ck_cfg["direct_out32"]:
+            base_out_shapes.append(
+                jax.ShapeDtypeStruct((ck_cfg["out_mid_rows"], LANE), jnp.int32)
+            )
+        base_out_shapes.append(jax.ShapeDtypeStruct((8, LANE), jnp.int32))
+    out_res = pl.pallas_call(
         _kernel,
-        out_shape=(
-            jax.ShapeDtypeStruct((inv_out_rows, LANE), jnp.int32),
-            jax.ShapeDtypeStruct((8, gs_pad_len), jnp.int32),
-            jax.ShapeDtypeStruct((8, hdr_pad_len), jnp.int32),
-        ),
+        out_shape=tuple(base_out_shapes),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             grid=(1,),
             in_specs=[v_spec, v_spec],
-            out_specs=[v_spec, v_spec, v_spec],
+            out_specs=[v_spec] * len(base_out_shapes),
             scratch_shapes=[
                 pltpu.VMEM((t_local, b_pad), oh_dtype),
             ],
@@ -545,18 +906,38 @@ def pallas_local_inv_perm_and_counts(
         interpret=interpret,
         name=(
             f"pallas_moe_sortfree_route{'_np' if use_native_pack else ''}"
+            f"{'_ck' if do_ck else ''}"
+            f"{'_rrs' if (do_ck and compact_rotate_rs) else ''}"
             f"_tl{t_local}_el{num_local_experts}_b{b_pad}"
             f"{'_pad' if has_pad_sentinel else ''}"
         ),
     )(go_sp, me_sp, local_in, global_2d)
 
+    inv_raw, gs_pad, hdr_pad = out_res[0], out_res[1], out_res[2]
     inv_perm_c = (
         inv_raw.reshape(t_local, topk) if use_native_pack else inv_raw[:, :topk]
     )
     group_sizes = gs_pad[0, :num_experts]
     group_start_arg = hdr_pad[0, :hdr_len]
     t_recv_val = group_start_arg[1]
-    return inv_perm_c, group_sizes, group_start_arg, t_recv_val
+    if not do_ck:
+        return inv_perm_c, group_sizes, group_start_arg, t_recv_val
+    assert ck_cfg is not None
+    if ck_cfg["direct_out32"]:
+        o32_mat, flag_pad = out_res[3], out_res[4]
+        o_mid_vec = jnp.broadcast_to(
+            jnp.int32(ck_cfg["sentinel_py"]), (ck_cfg["out_mid_rows"] * LANE,)
+        )
+    else:
+        o32_mat, o_mid_mat, flag_pad = out_res[3], out_res[4], out_res[5]
+        o_mid_vec = o_mid_mat.reshape(-1)
+    return (
+        inv_perm_c,
+        group_sizes,
+        group_start_arg,
+        t_recv_val,
+        (o32_mat.reshape(-1), o_mid_vec, flag_pad[0, 0]),
+    )
 
 
 def pallas_global_local_pos(

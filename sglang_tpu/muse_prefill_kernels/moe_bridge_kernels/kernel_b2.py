@@ -1748,6 +1748,7 @@ def pallas_fused_b1_b2_wpool_quant(
     static_fp8_scale: float | None = None,
     ag_axis_name: str | None = None,
     ag_collective_id: int = 14,
+    b2_vecs_prescaled: bool = False,
 ) -> tuple[jax.Array, ...]:
     """Single-launch fused Kernel B1 + VMEM-cached 32 MiB wpool_fp8 B2 + packed-bf16-scale quant.
 
@@ -1856,7 +1857,7 @@ def pallas_fused_b1_b2_wpool_quant(
         if wpool_scale.ndim == 3
         else prepare_b2_static_inputs(wpool_scale, pre_expert_norm_w)
     )
-    if use_static_fp8:
+    if use_static_fp8 and not b2_vecs_prescaled:
         b2_vecs = b2_vecs.at[1].set(
             (b2_vecs[1].astype(jnp.float32) * jnp.float32(static_fp8_val)).astype(
                 b2_vecs.dtype
@@ -1867,7 +1868,7 @@ def pallas_fused_b1_b2_wpool_quant(
     use_dbl_stream = False if use_bm256 else (b2_dbl_enabled and num_steps >= 2)
     if use_bm256 or use_2d_out:
         strip_w = 256
-        sub_n = 2048 if use_bm256 else 256
+        sub_n = 2048 if use_bm256 else 1024
     else:
         strip_w = 256 if use_b12_fast else 2048
         sub_n = 256
@@ -2257,8 +2258,13 @@ def pallas_fused_b1_b2_wpool_quant(
             else:
                 u_bf16 = (acc * w_sc).astype(jnp.bfloat16)
             u_scratch_ref[:, nc0:nc1] = u_bf16
-            u_f32 = u_bf16.astype(jnp.float32)
-            sq_pe_128 = sq_pe_128 + vpu_tree_sum_128(u_f32 * u_f32)
+            if sub_n > 256:
+                for k2 in range(0, sub_n, 256):
+                    u_f32_k = u_bf16[:, k2 : k2 + 256].astype(jnp.float32)
+                    sq_pe_128 = sq_pe_128 + vpu_tree_sum_128(u_f32_k * u_f32_k)
+            else:
+                u_f32 = u_bf16.astype(jnp.float32)
+                sq_pe_128 = sq_pe_128 + vpu_tree_sum_128(u_f32 * u_f32)
 
         inv_rms_pe = jax.lax.rsqrt(
             jnp.sum(sq_pe_128, axis=1, keepdims=True) * jnp.float32(inv_he)
@@ -2420,11 +2426,11 @@ def pallas_fused_b1_b2_wpool_quant(
                 ).wait()
 
         elif use_2d_out:
-            for kh in range(0, he_dim, 256):
-                x_moe_fp8_out_ref[:, kh : kh + 256] = jnp.clip(
-                    u_scratch_ref[:, kh : kh + 256].astype(jnp.float32)
+            for kh in range(0, he_dim, 1024):
+                x_moe_fp8_out_ref[:, kh : kh + 1024] = jnp.clip(
+                    u_scratch_ref[:, kh : kh + 1024].astype(jnp.float32)
                     * inv_rms_pe
-                    * b2_vecs_ref[1:2, kh : kh + 256],
+                    * b2_vecs_ref[1:2, kh : kh + 1024],
                     -448.0,
                     448.0,
                 ).astype(jnp.float8_e4m3fn)

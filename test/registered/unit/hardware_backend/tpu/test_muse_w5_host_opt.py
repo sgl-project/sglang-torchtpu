@@ -74,7 +74,6 @@ def test_w5_flags_default_off():
         "SGLANG_TPU_SPEC_DIRECT_HANDOFF",
         "SGLANG_TPU_DFLASH_FUSE_STEP_OPS",
         "SGLANG_TPU_SPEC_VERIFY_GREEDY_TOPK1",
-        "SGLANG_TPU_RPA_CACHE_DECODE_PAGE_TABLE",
         "SGLANG_TPU_FAST_RESULT_COPY",
         "SGLANG_TPU_FAST_FORWARD_ISOLATION",
         "SGLANG_TPU_FAST_FILTER_FINISHED_BATCH",
@@ -82,6 +81,7 @@ def test_w5_flags_default_off():
     ):
         field = getattr(tpu_envs, name)
         assert field.get() is False, f"{name} must default to False"
+    assert tpu_envs.SGLANG_TPU_RPA_CACHE_DECODE_PAGE_TABLE.get() is True
 
 
 def test_p1_canonical_tensor_fast_matches_reference():

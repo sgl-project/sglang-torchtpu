@@ -1183,11 +1183,11 @@ def pallas_ulysses_xor_a2a_gate_wo(
 ):
     """Fused hop-ordered XOR P2P A2A + sigmoid gate + Wo FP8 matmul in one TPU Pallas call.
 
-    Supports both ``TP=16`` (``2x2x2``, ``c_k <= 3072``) and ``TP=8`` (``2x2x1``, ``c_k <= 3072``),
+    Supports both ``TP=16`` (``2x2x2``, ``c_k <= 8192``) and ``TP=8`` (``2x2x1``, ``c_k <= 8192``),
     overlapping ``(tp_deg - 1)``-peer ``make_async_remote_copy`` All-to-All directly inside
     ``lax.fori_loop`` K-major VMEM accumulation (``sub_n=1024`` when ``n_dim % 1024 == 0``),
     paired-peer ``k_sub=1024`` on ``TP=16 c_k >= 1024`` and ``TP=8``, early next-pass ``W/G``
-    prefetch, and double-buffered ``out_bm in (128, 256)`` to stay <= 63 MiB VMEM and <= 1.2 MiB IMEM.
+    prefetch, and double-buffered ``out_bm in (128, 256)`` to stay <= 63 MiB VMEM and <= 1.0 MiB IMEM.
     """
     import jax
     from jax import lax
@@ -1223,7 +1223,7 @@ def pallas_ulysses_xor_a2a_gate_wo(
             "gate_2d=(c_k, tp_deg*q_local), wo_fp8=(tp_deg*q_local, n_dim); got "
             f"q_3d={q_3d.shape}, gate_2d={gate_2d.shape}, wo_fp8={wo_fp8.shape}"
         )
-    max_ck = 3072
+    max_ck = 8192
     use_tp8_ks1024 = (
         tp_deg == 8 and q_local == 1024 and c_k >= 512 and c_k % 512 == 0 and c_k <= max_ck
     )
@@ -1534,14 +1534,14 @@ def pallas_ulysses_xor_a2a_gate_wo(
                     out_hbm.at[pl.ds(m_off + m0, out_bm), :],
                     out_sems.at[ob_s],
                 ).start()
+            for slot in range(1, tp_deg):
+                peer = lax.bitwise_xor(me, d_smem[slot])
+                pltpu.make_async_copy(
+                    src_hbm.at[pl.ds(peer, 1), pl.ds(m_off, m_chunk), :],
+                    src_hbm.at[pl.ds(peer, 1), pl.ds(m_off, m_chunk), :],
+                    ssems.at[sem_base + slot],
+                ).wait()
             if m_passes > 2:
-                for slot in range(1, tp_deg):
-                    peer = lax.bitwise_xor(me, d_smem[slot])
-                    pltpu.make_async_copy(
-                        src_hbm.at[pl.ds(peer, 1), pl.ds(m_off, m_chunk), :],
-                        src_hbm.at[pl.ds(peer, 1), pl.ds(m_off, m_chunk), :],
-                        ssems.at[sem_base + slot],
-                    ).wait()
 
                 @pl.when(m_p + 2 < m_passes)
                 def _next_a2a():
@@ -1564,17 +1564,6 @@ def pallas_ulysses_xor_a2a_gate_wo(
         else:
             for m_p in range(m_passes):
                 _pass_body(jnp.int32(m_p), None)
-
-        if m_passes <= 2:
-            for m_p in range(m_passes):
-                m_off = m_p * m_chunk
-                for slot in range(1, tp_deg):
-                    peer = lax.bitwise_xor(me, d_smem[slot])
-                    pltpu.make_async_copy(
-                        src_hbm.at[pl.ds(peer, 1), pl.ds(m_off, m_chunk), :],
-                        src_hbm.at[pl.ds(peer, 1), pl.ds(m_off, m_chunk), :],
-                        ssems.at[m_p * tp_deg + slot],
-                    ).wait()
 
     any_spec = pl.BlockSpec(memory_space=getattr(pltpu, "ANY", pltpu.HBM))
     call_kw = dict(

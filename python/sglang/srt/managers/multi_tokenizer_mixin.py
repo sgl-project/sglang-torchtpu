@@ -40,6 +40,7 @@ import zmq
 import zmq.asyncio
 
 from sglang.srt.environ import envs
+from sglang.srt.managers import io_struct
 from sglang.srt.managers.disagg_service import start_disagg_service
 from sglang.srt.managers.io_struct import (
     BaseBatchReq,
@@ -83,6 +84,57 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _cached_output_fields = lru_cache(maxsize=None)(msgspec.structs.fields)
+_ORIGINAL_ASYNC_SOCK_RECV = async_sock_recv
+_ORIGINAL_ASYNC_SOCK_SEND = async_sock_send
+_ROUTER_CONTROL_TAGS = frozenset(
+    {
+        b"TokenizerWorkerRegistrationReq",
+        b"PauseGenerationReqInput",
+        b"ContinueGenerationReqInput",
+        b"PickleWrapper",
+    }
+)
+
+
+def _extract_msgpack_struct_tag(raw: Union[bytes, bytearray, memoryview]) -> Optional[bytes]:
+    """Extract element 0 string tag from an array-like tagged msgspec msgpack frame."""
+    n = len(raw)
+    if n < 2:
+        return None
+    b0 = raw[0]
+    if 0x91 <= b0 <= 0x9F:
+        off = 1
+    elif b0 == 0xDC:
+        if n < 4 or int.from_bytes(raw[1:3], "big") == 0:
+            return None
+        off = 3
+    elif b0 == 0xDD:
+        if n < 6 or int.from_bytes(raw[1:5], "big") == 0:
+            return None
+        off = 5
+    else:
+        return None
+    if off >= n:
+        return None
+    t0 = raw[off]
+    if 0xA0 <= t0 <= 0xBF:
+        slen = t0 & 0x1F
+        soff = off + 1
+    elif t0 == 0xD9:
+        if off + 1 >= n:
+            return None
+        slen = raw[off + 1]
+        soff = off + 2
+    elif t0 == 0xDA:
+        if off + 2 >= n:
+            return None
+        slen = int.from_bytes(raw[off + 1 : off + 3], "big")
+        soff = off + 3
+    else:
+        return None
+    if soff + slen > n:
+        return None
+    return bytes(raw[soff : soff + slen])
 
 
 class SocketMapping:
@@ -476,8 +528,23 @@ class MultiTokenizerRouter:
 
     async def router_worker_obj(self):
         """Forward path: workers → scheduler, with pause/continue broadcast."""
+        use_raw_passthrough = (
+            not io_struct._USE_PICKLE_IPC
+            and async_sock_recv is _ORIGINAL_ASYNC_SOCK_RECV
+            and async_sock_send is _ORIGINAL_ASYNC_SOCK_SEND
+            and isinstance(self.receive_from_worker, zmq.asyncio.Socket)
+            and isinstance(self.send_to_scheduler, zmq.asyncio.Socket)
+        )
         while True:
-            recv_obj = await async_sock_recv(self.receive_from_worker)
+            if use_raw_passthrough:
+                raw = await self.receive_from_worker.recv()
+                tag = _extract_msgpack_struct_tag(raw)
+                if tag is not None and tag not in _ROUTER_CONTROL_TAGS:
+                    await self.send_to_scheduler.send(raw)
+                    continue
+                recv_obj = io_struct.msgpack_decode(raw)
+            else:
+                recv_obj = await async_sock_recv(self.receive_from_worker)
 
             if isinstance(recv_obj, TokenizerWorkerRegistrationReq):
                 if recv_obj.worker_ipc_name not in self.all_worker_ipcs:

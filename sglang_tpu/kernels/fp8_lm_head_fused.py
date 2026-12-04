@@ -86,8 +86,14 @@ def _entry_barrier_wait(world_size: int) -> None:
     pl.semaphore_wait(pltpu.get_barrier_semaphore(), world_size - 1)
 
 
-def _choose_eff_tn_with_tail512(vp: int, tn: int, *, allow_tail512: bool = True) -> int:
-    if vp >= tn and (vp % tn == 0 or (allow_tail512 and vp % tn == 512)):
+def _choose_eff_tn_with_tail512(
+    vp: int, tn: int, *, allow_tail512: bool = True, allow_any_tail512_mult: bool = False
+) -> int:
+    if vp >= tn and (
+        vp % tn == 0
+        or (allow_tail512 and vp % tn == 512)
+        or (allow_any_tail512_mult and vp % 512 == 0)
+    ):
         return tn
     return 512
 
@@ -123,10 +129,22 @@ def _col_valid_mask(c_q, *, org_count, added_count, org_vocab_padded_count: int)
     return (c_q < org_count) | ((add_p >= 0) & (add_p < added_count))
 
 
-def _make_fp8_w_dma(w8k_hbm, w_buf, w_sem, *, tn: int, n_full_tiles: int, has_tail_512: bool):
+def _make_fp8_w_dma(
+    w8k_hbm,
+    w_buf,
+    w_sem,
+    *,
+    tn: int,
+    n_full_tiles: int,
+    has_tail_512: bool,
+    tail_cols: int | None = None,
+):
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
+
+    eff_tail = (512 if has_tail_512 else 0) if tail_cols is None else int(tail_cols)
+    has_tail = eff_tail > 0
 
     def _start_w(slot: int, tile_idx, cols_w: int = tn):
         c0 = pl.multiple_of(tile_idx * tn, tn)
@@ -156,12 +174,12 @@ def _make_fp8_w_dma(w8k_hbm, w_buf, w_sem, *, tn: int, n_full_tiles: int, has_ta
     def _prefetch_initial():
         if n_full_tiles >= 1:
             _start_w(0, jnp.int32(0), tn)
-        elif has_tail_512:
-            _start_w(0, jnp.int32(0), 512)
+        elif has_tail:
+            _start_w(0, jnp.int32(0), eff_tail)
         if n_full_tiles >= 2:
             _start_w(1, jnp.int32(1), tn)
-        elif n_full_tiles == 1 and has_tail_512:
-            _start_w(1, jnp.int32(1), 512)
+        elif n_full_tiles == 1 and has_tail:
+            _start_w(1, jnp.int32(1), eff_tail)
 
     def _prefetch_next(tile_idx, slot: int, has_next_prefetch: bool):
         if has_next_prefetch:
@@ -169,10 +187,10 @@ def _make_fp8_w_dma(w8k_hbm, w_buf, w_sem, *, tn: int, n_full_tiles: int, has_ta
             def _pf():
                 _start_w(slot, tile_idx + 2, tn)
 
-            if has_tail_512:
+            if has_tail:
                 @pl.when(tile_idx + 2 == n_full_tiles)
                 def _pf_tail():
-                    _start_w(slot, tile_idx + 2, 512)
+                    _start_w(slot, tile_idx + 2, eff_tail)
 
     return _wait_w, _prefetch_initial, _prefetch_next
 
@@ -184,24 +202,27 @@ def _run_fp8_tile_schedule(
     tn: int,
     process_tile,
     init_state=None,
+    tail_cols: int | None = None,
 ):
     import jax.numpy as jnp
     from jax import lax
 
+    eff_tail = (512 if has_tail_512 else 0) if tail_cols is None else int(tail_cols)
+    has_tail = eff_tail > 0
     state = init_state
     n_pairs = n_full_tiles // 2
     if n_pairs == 1:
         state = process_tile(
             jnp.int32(0),
             0,
-            has_next_prefetch=(n_full_tiles > 2 or has_tail_512),
+            has_next_prefetch=(n_full_tiles > 2 or has_tail),
             cols_w=tn,
             state=state,
         )
         state = process_tile(
             jnp.int32(1),
             1,
-            has_next_prefetch=(n_full_tiles > 3 or (n_full_tiles == 3 and has_tail_512)),
+            has_next_prefetch=(n_full_tiles > 3 or (n_full_tiles == 3 and has_tail)),
             cols_w=tn,
             state=state,
         )
@@ -219,16 +240,16 @@ def _run_fp8_tile_schedule(
         state = process_tile(
             jnp.int32(n_full_tiles - 1),
             0,
-            has_next_prefetch=has_tail_512,
+            has_next_prefetch=has_tail,
             cols_w=tn,
             state=state,
         )
-    if has_tail_512:
+    if has_tail:
         state = process_tile(
             jnp.int32(n_full_tiles),
             1 if (n_full_tiles % 2 == 1) else 0,
             has_next_prefetch=False,
-            cols_w=512,
+            cols_w=eff_tail,
             state=state,
         )
     return state
@@ -842,9 +863,10 @@ def _fp8_lm_head_argmax_kernel(
     b_pad, _ = x_ref.shape
     vp = w8k_hbm.shape[1]
     n_full_tiles = vp // tn
-    has_tail_512 = (vp % tn) == 512
+    tail_cols = vp % tn
+    has_tail_512 = tail_cols == 512
     n_m = b_pad // bm_mxu
-    bm_v = min(bm_mxu, 64)
+    bm_v = min(bm_mxu, 256)
     pack_bm_v = min(bm_mxu, 32)
     n_v = bm_mxu // bm_v
     added_width = local_width - org_vocab_padded_count
@@ -859,7 +881,13 @@ def _fp8_lm_head_argmax_kernel(
         global_vocab_size=global_vocab_size,
     )
     _wait_w, _prefetch_initial, _prefetch_next = _make_fp8_w_dma(
-        w8k_hbm, w_buf, w_sem, tn=tn, n_full_tiles=n_full_tiles, has_tail_512=has_tail_512
+        w8k_hbm,
+        w_buf,
+        w_sem,
+        tn=tn,
+        n_full_tiles=n_full_tiles,
+        has_tail_512=has_tail_512,
+        tail_cols=tail_cols,
     )
     _prefetch_initial()
 
@@ -874,7 +902,7 @@ def _fp8_lm_head_argmax_kernel(
         def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn, state=None):
             _wait_w(slot, cols_w)
             c_tile = pl.multiple_of(tile_idx * tn, tn)
-            cur_sn = min(1024, cols_w)
+            cur_sn = 1024 if (cols_w % 1024 == 0) else 512
             cur_subs = cols_w // cur_sn
 
             def _run_s(st, c_sub, do_mask: bool):
@@ -921,6 +949,7 @@ def _fp8_lm_head_argmax_kernel(
             tn=tn,
             process_tile=_process_tile,
             init_state=init_state,
+            tail_cols=tail_cols,
         )
     else:
         neg_inf = jnp.full((bm_v, 128), -jnp.inf, dtype=jnp.float32)
@@ -941,7 +970,11 @@ def _fp8_lm_head_argmax_kernel(
         def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn, state=None):
             _wait_w(slot, cols_w)
             c_tile = pl.multiple_of(tile_idx * tn, tn)
-            cur_sn = min(1024, cols_w)
+            cur_sn = (
+                512
+                if (tn >= 2048 and bm_mxu == 128 and b_pad == 128 and cols_w % 512 == 0)
+                else (1024 if cols_w % 1024 == 0 else 512)
+            )
             cur_subs = cols_w // cur_sn
 
             def _run_sub(c_sub, do_mask: bool):
@@ -1013,6 +1046,7 @@ def _fp8_lm_head_argmax_kernel(
             has_tail_512=has_tail_512,
             tn=tn,
             process_tile=_process_tile,
+            tail_cols=tail_cols,
         )
 
     _argmax_pack_and_ag(
@@ -1070,7 +1104,9 @@ def fp8_lm_head_argmax_jax(
 
     b_pad = _pad_batch_pow2(tokens)
     bm_mxu = 256 if b_pad == 256 else min(b_pad, 128)
-    eff_tn = _choose_eff_tn_with_tail512(vp, tn, allow_tail512=True)
+    eff_tn = _choose_eff_tn_with_tail512(
+        vp, tn, allow_tail512=True, allow_any_tail512_mult=(tn >= 2048)
+    )
     use_vreg_carry = (bm_mxu <= 64 and b_pad == bm_mxu)
     pack_rows = (b_pad // 128) * 8 if b_pad >= 128 else 8
     x_in = x.astype(jnp.bfloat16)
@@ -1119,7 +1155,7 @@ def fp8_lm_head_argmax_jax(
             sem,
         ],
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=32 * 1024**2,
+            vmem_limit_bytes=(48 if eff_tn >= 2048 else 32) * 1024**2,
             collective_id=collective_id,
             disable_bounds_checks=True,
         ),
@@ -1198,7 +1234,8 @@ def _fp8_lm_head_fused_topk64_kernel(
     b_pad, _ = x_ref.shape
     vp = w8k_hbm.shape[1]
     n_full_tiles = vp // tn
-    has_tail_512 = (vp % tn) == 512
+    tail_cols = vp % tn
+    has_tail = tail_cols > 0
     n_m = b_pad // bm_mxu
     added_width = local_width - org_vocab_padded_count
     n_grp = (128 // bm_mxu) if (use_pack_fold and bm_mxu < 128 and n_m == 1) else 1
@@ -1245,12 +1282,12 @@ def _fp8_lm_head_fused_topk64_kernel(
 
     if n_full_tiles >= 1:
         _start_w(0, jnp.int32(0), tn)
-    elif has_tail_512:
-        _start_w(0, jnp.int32(0), 512)
+    elif has_tail:
+        _start_w(0, jnp.int32(0), tail_cols)
     if n_full_tiles >= 2:
         _start_w(1, jnp.int32(1), tn)
-    elif n_full_tiles == 1 and has_tail_512:
-        _start_w(1, jnp.int32(1), 512)
+    elif n_full_tiles == 1 and has_tail:
+        _start_w(1, jnp.int32(1), tail_cols)
 
     neg_inf_8 = jnp.full((8, 128), -jnp.inf, dtype=jnp.float32)
     max_i32_8 = jnp.full((8, 128), 0x7FFFFFFF, dtype=jnp.int32)
@@ -1299,10 +1336,10 @@ def _fp8_lm_head_fused_topk64_kernel(
             @pl.when(tile_idx + 2 < n_full_tiles)
             def _pf():
                 _start_w(slot, tile_idx + 2, tn)
-            if has_tail_512:
+            if has_tail:
                 @pl.when(tile_idx + 2 == n_full_tiles)
                 def _pf_tail():
-                    _start_w(slot, tile_idx + 2, 512)
+                    _start_w(slot, tile_idx + 2, tail_cols)
 
     def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn) -> None:
         _wait_w(slot, cols_w)
@@ -1327,7 +1364,7 @@ def _fp8_lm_head_fused_topk64_kernel(
             )
             return
 
-        cur_sn = min(1024 if b_pad >= 256 else 512, cols_w)
+        cur_sn = 1024 if (b_pad >= 256 and cols_w % 1024 == 0) else 512
         cur_subs = cols_w // cur_sn
 
         def _run_sub_m(c_sub, im_idx: int, *, do_mask: bool, do_pf_after_dot: bool):
@@ -1408,12 +1445,12 @@ def _fp8_lm_head_fused_topk64_kernel(
     n_pairs = n_full_tiles // 2
     if n_pairs == 1:
         _process_tile(
-            jnp.int32(0), 0, has_next_prefetch=(n_full_tiles > 2 or has_tail_512)
+            jnp.int32(0), 0, has_next_prefetch=(n_full_tiles > 2 or has_tail)
         )
         _process_tile(
             jnp.int32(1),
             1,
-            has_next_prefetch=(n_full_tiles > 3 or (n_full_tiles == 3 and has_tail_512)),
+            has_next_prefetch=(n_full_tiles > 3 or (n_full_tiles == 3 and has_tail)),
         )
     elif n_pairs > 1:
         def _pair_body(p, _):
@@ -1424,13 +1461,13 @@ def _fp8_lm_head_fused_topk64_kernel(
 
         lax.fori_loop(0, n_pairs, _pair_body, jnp.int32(0))
     if n_full_tiles % 2 == 1:
-        _process_tile(jnp.int32(n_full_tiles - 1), 0, has_next_prefetch=has_tail_512)
-    if has_tail_512:
+        _process_tile(jnp.int32(n_full_tiles - 1), 0, has_next_prefetch=has_tail)
+    if has_tail:
         _process_tile(
             jnp.int32(n_full_tiles),
             1 if (n_full_tiles % 2 == 1) else 0,
             has_next_prefetch=False,
-            cols_w=512,
+            cols_w=tail_cols,
         )
 
     # Convert local indices -> global IDs, fold batch lanes (n_grp > 1), enforce exact min-ID col 0!
@@ -1669,7 +1706,9 @@ def fp8_lm_head_fused_topk64_jax(
         raise ValueError(f"Unsupported world_size={world_size}")
     if not 1 <= k <= MAX_DISTRIBUTED_TOP_K:
         raise ValueError(f"Expected 1 <= k <= 64, got {k}")
-    eff_tn = tn if (vp % tn == 0 or (vp >= tn and tn == 1024 and vp % 512 == 0)) else 512
+    eff_tn = _choose_eff_tn_with_tail512(
+        vp, tn, allow_tail512=True, allow_any_tail512_mult=(tn >= 2048)
+    )
     n_hops = 3 if world_size == 8 else 4
     n_recv = n_hops if use_xor_butterfly else world_size
     n_send_sems = (2 * n_hops) if use_xor_butterfly else (2 * (world_size - 1))
@@ -1730,7 +1769,7 @@ def fp8_lm_head_fused_topk64_jax(
             sem((n_hops,)) if use_xor_butterfly else sem,
         ],
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=32 * 1024**2,
+            vmem_limit_bytes=(48 if eff_tn >= 2048 else 32) * 1024**2,
             collective_id=collective_id + (8 if use_xor_butterfly else 0),
             disable_bounds_checks=True,
         ),
@@ -2397,7 +2436,8 @@ def _fp8_lm_head_gumbel_max_kernel(
     b_pad, _ = x_ref.shape
     vp = w8k_hbm.shape[1]
     n_full_tiles = vp // tn
-    has_tail_512 = (vp % tn) == 512
+    tail_cols = vp % tn
+    has_tail_512 = tail_cols == 512
     n_m = b_pad // bm_mxu
     bm_v = min(bm_mxu, 64)
     pack_bm_v = min(bm_mxu, 32)
@@ -2416,7 +2456,13 @@ def _fp8_lm_head_gumbel_max_kernel(
         global_vocab_size=global_vocab_size,
     )
     _wait_w, _prefetch_initial, _prefetch_next = _make_fp8_w_dma(
-        w8k_hbm, w_buf, w_sem, tn=tn, n_full_tiles=n_full_tiles, has_tail_512=has_tail_512
+        w8k_hbm,
+        w_buf,
+        w_sem,
+        tn=tn,
+        n_full_tiles=n_full_tiles,
+        has_tail_512=has_tail_512,
+        tail_cols=tail_cols,
     )
     _prefetch_initial()
 
@@ -2431,8 +2477,8 @@ def _fp8_lm_head_gumbel_max_kernel(
         h_u32 = h_u32 ^ lax.shift_right_logical(h_u32, jnp.uint32(16))
         u = (
             lax.shift_right_logical(h_u32, jnp.uint32(8)).astype(jnp.float32)
-            * jnp.float32(1.0 / 16777216.0)
-            + jnp.float32(0.5 / 16777216.0)
+            * jnp.float32(1.0 / 16777218.0)
+            + jnp.float32(0.5 / 16777218.0)
         )
         return -jnp.log(-jnp.log(u))
 
@@ -2452,7 +2498,7 @@ def _fp8_lm_head_gumbel_max_kernel(
         def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn, state=None):
             _wait_w(slot, cols_w)
             c_tile = pl.multiple_of(tile_idx * tn, tn)
-            cur_sn = min(1024, cols_w)
+            cur_sn = 1024 if (cols_w % 1024 == 0) else 512
             cur_subs = cols_w // cur_sn
 
             def _run_s(st, c_sub, do_mask: bool):
@@ -2501,6 +2547,7 @@ def _fp8_lm_head_gumbel_max_kernel(
             tn=tn,
             process_tile=_process_tile,
             init_state=init_state,
+            tail_cols=tail_cols,
         )
     else:
         neg_inf = jnp.full((bm_v, 128), -jnp.inf, dtype=jnp.float32)
@@ -2522,7 +2569,7 @@ def _fp8_lm_head_gumbel_max_kernel(
         def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn, state=None):
             _wait_w(slot, cols_w)
             c_tile = pl.multiple_of(tile_idx * tn, tn)
-            cur_sn = min(1024, cols_w)
+            cur_sn = 1024 if (cols_w % 1024 == 0) else 512
             cur_subs = cols_w // cur_sn
 
             def _run_sub(c_sub, do_mask: bool):
@@ -2601,6 +2648,7 @@ def _fp8_lm_head_gumbel_max_kernel(
             has_tail_512=has_tail_512,
             tn=tn,
             process_tile=_process_tile,
+            tail_cols=tail_cols,
         )
 
     _argmax_pack_and_ag(
@@ -2642,7 +2690,7 @@ def fp8_lm_head_gumbel_max_jax(
     global_vocab_size: int,
     org_vocab_padded_count: int,
     logit_scale: float = 1.0,
-    tn: int = 1024,
+    tn: int | None = None,
     collective_id: int = _DEFAULT_COLLECTIVE_ID + 4,
 ):
     """Single-kernel fused FP8 LM head + exact on-device Gumbel-max categorical sampling."""
@@ -2660,7 +2708,14 @@ def fp8_lm_head_gumbel_max_jax(
 
     b_pad = _pad_batch_pow2(tokens)
     bm_mxu = 256 if b_pad == 256 else min(b_pad, 128)
-    eff_tn = _choose_eff_tn_with_tail512(vp, tn, allow_tail512=True)
+    raw_tn = (
+        2048
+        if (local_width >= 20480 and 32 < tokens <= 128 and vp >= 2048)
+        else 1024
+    ) if tn is None else tn
+    eff_tn = _choose_eff_tn_with_tail512(
+        vp, raw_tn, allow_tail512=True, allow_any_tail512_mult=(raw_tn >= 2048)
+    )
     use_vreg_carry = (bm_mxu <= 64 and b_pad == bm_mxu)
     pack_rows = (b_pad // 128) * 8 if b_pad >= 128 else 8
     x_in = x.astype(jnp.bfloat16)
@@ -2718,7 +2773,7 @@ def fp8_lm_head_gumbel_max_jax(
             sem,
         ],
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=32 * 1024**2,
+            vmem_limit_bytes=(48 if eff_tn >= 2048 else 32) * 1024**2,
             collective_id=collective_id,
             disable_bounds_checks=True,
         ),
@@ -2758,6 +2813,15 @@ def fp8_lm_head_distributed_topk_jax(
     """Single-kernel fused FP8 LM head + exact global Top-K (``k==1`` or ``1 < k <= 64``)."""
     if x.shape[0] <= 384:
         if k == 1:
+            eff_argmax_tn = (
+                2048
+                if (
+                    local_width >= 20480
+                    and 32 < x.shape[0] <= 128
+                    and w8k.shape[1] >= 2048
+                )
+                else 1024
+            ) if tn is None else tn
             return fp8_lm_head_argmax_jax(
                 x,
                 w8k,
@@ -2768,7 +2832,7 @@ def fp8_lm_head_distributed_topk_jax(
                 global_vocab_size=global_vocab_size,
                 org_vocab_padded_count=org_vocab_padded_count,
                 logit_scale=logit_scale,
-                tn=1024 if tn is None else tn,
+                tn=eff_argmax_tn,
             )
         # Preserve exact lowest-ID col-0 tie-breaking unless fast_topk is explicitly enabled;
         # Wave-17/19/37 silicon: tn=1024 (+tail512 on TP=16) cuts TP=8 B=1..256 and

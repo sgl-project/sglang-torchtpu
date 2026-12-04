@@ -49,6 +49,9 @@ from sglang_tpu.kernels.decode_collective_bridges_w8 import (
     _signal_barrier,
     _wait_barrier,
 )
+from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_routing import (
+    pack_active_tokens_smem,
+)
 from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_sparse import (
     SparseDecodeConfig,
     build_muse_sparse_scratch_shapes,
@@ -63,6 +66,64 @@ from sglang_tpu.muse_megakernel.decode.b1_moe_kernel import (
     _alias_wo_buf,
     _unpack_muse_sparse_scratch,
 )
+
+def _zero_muse_sparse_buffers_only(
+    plan_res,
+    *,
+    accum_3d,
+    io_3d_buf,
+    accum_2d,
+    batch_size: int,
+    cfg: SparseDecodeConfig,
+) -> None:
+    """Zero MoE accumulators/staging buffers when SMEM bucket packing already ran in B1 D2D2."""
+    from jax import lax
+    from jax.experimental import pallas as pl
+
+    if plan_res.is_dense:
+        for s_col in range(0, _H, 1024):
+            accum_2d[:, pl.ds(s_col, 1024)] = jnp.zeros(
+                (batch_size, 1024), dtype=jnp.float32
+            )
+        return
+
+    tile_m = cfg.tile_m
+    if (cfg.fast_b64_epi_pro and batch_size <= 64) or (
+        cfg.fast_gs and batch_size <= 256
+    ):
+        z_chunk = min(batch_size, 32)
+        z_acc = jnp.zeros((z_chunk, 32, 128), dtype=jnp.float32)
+        for r0 in range(0, batch_size, z_chunk):
+            accum_3d[pl.ds(r0, z_chunk), :, :] = z_acc
+        if cfg.fast_gs:
+            accum_3d[pl.ds(batch_size, 1), :, :] = jnp.zeros(
+                (1, 32, 128), dtype=jnp.float32
+            )
+        z_io_chunk = min(tile_m, 32)
+        z_io = jnp.zeros((z_io_chunk, 32, 128), dtype=jnp.bfloat16)
+        for r0 in range(0, tile_m, z_io_chunk):
+            io_3d_buf[pl.ds(r0, z_io_chunk), :, :] = z_io
+    else:
+        zero_rc = min(batch_size, 8)
+        zeros_acc = jnp.zeros((zero_rc, 32, 128), dtype=jnp.float32)
+
+        def _zero_acc_chunk(ci, _):
+            accum_3d[pl.ds(ci * zero_rc, zero_rc), :, :] = zeros_acc
+            return _
+
+        lax.fori_loop(0, batch_size // zero_rc, _zero_acc_chunk, jnp.int32(0))
+        if cfg.fast_gs:
+            accum_3d[pl.ds(batch_size, 1), :, :] = jnp.zeros(
+                (1, 32, 128), dtype=jnp.float32
+            )
+        zeros_io = jnp.zeros((8, 32, 128), dtype=jnp.bfloat16)
+
+        def _zero_io_chunk(ci, _):
+            io_3d_buf[pl.ds(ci * 8, 8), :, :] = zeros_io
+            return _
+
+        lax.fori_loop(0, tile_m // 8, _zero_io_chunk, jnp.int32(0))
+
 
 # Wave-59 3-scope (B>=256, r_pair>=32) static FP8 bridge scales:
 # - Lever 1 (pre_exp_norm -> packed (B, 8, 128) i32 FP8 ag_exp): 1/16 gives 6.12 sigma headroom
@@ -129,7 +190,7 @@ def _resolve_decode_fp8_bridge_plan(
     if pre_exp_fp8_act_scale is None:
         eff_l1 = (
             _STEP_B3_PRE_EXP_FP8_ACT_SCALE
-            if (l1_supported and (use_3scope or lhs_fp8_direct_gather))
+            if (l1_supported and ((use_3scope and rows > 128) or lhs_fp8_direct_gather))
             else None
         )
     elif float(pre_exp_fp8_act_scale) <= 0.0:
@@ -202,6 +263,7 @@ def _resolve_step_b3_fp8_scales(
         use_3scope=use_3scope,
         has_rpad=False,
         use_3d_x=True,
+        rows=256,
         r_pair=r_pair,
         hidden=2 * _H,
         final_norm_only=final_norm_only,
@@ -300,6 +362,7 @@ def _unpack_scope1_b1_refs(
             r2b_r = r_pair if r_pair == 8 else 8
             r2b_c = half if r_pair == 8 else 128
             rs2_b = w1_rs.at[pl.ds(r1a_r + two_pair + r_pair, r2b_r), pl.ds(0, r2b_c)]
+        reuse_sq_pair = (not interpret_mode) and (r_pair != 8)
         b1_ephem = (
             (
                 rs1_a,
@@ -313,12 +376,12 @@ def _unpack_scope1_b1_refs(
                 b1_s1[1],
                 b1_s1[5],
             )
-            if not interpret_mode
+            if reuse_sq_pair
             else (rs1_a, rs1_b, rs2_a, rs2_b, *b1_s1[1:7])
         )
-        exp_in_s1 = (b1_s1[6] if not interpret_mode else b1_s1[7]) if need_b1_exp_in else None
+        exp_in_s1 = (b1_s1[6] if reuse_sq_pair else b1_s1[7]) if need_b1_exp_in else None
         return w_router_buf, b1_ephem, exp_in_s1
-    if not interpret_mode:
+    if (not interpret_mode) and (r_pair != 8):
         return (
             w_router_buf,
             (*b1_s1[1:9], b1_s1[5], b1_s1[9]),
@@ -684,6 +747,7 @@ def _b1_moe_b2_chip_sharded_impl(
     step_b3_scope3_shapes: tuple = (),
     step_b3_hoist_w_pre: bool = False,
     step_b3_hoist_w_gate: bool = False,
+    alias_b3_s1_in_w1: bool = False,
     use_3scope: bool = False,
     split_b2_rpad: bool = False,
     final_norm_only: bool = False,
@@ -1696,14 +1760,51 @@ def _b1_moe_b2_chip_sharded_impl(
                 if final_norm_only and not interpret_mode:
                     own_half = out_hidden_ref.at[:, pl.ds(0, 4096)]
                     send_half = out_hidden_ref.at[:, pl.ds(4096, 4096)]
+                    if (
+                        (rows > 256)
+                        and (half == 4096)
+                        and (msc_s12["w1_buf"].shape == (2, 512, 4096))
+                        and ((rows + 3 * r_pair <= 1024) if use_xy else (rows + 7 * r_pair <= 1024))
+                    ):
+                        w1_bf = msc_s12["w1_buf"].at[1].bitcast(jnp.bfloat16)
+                        mate_recv = w1_bf.at[pl.ds(0, rows), :]
+                        if use_xy:
+                            rs1_a_s1 = w1_bf.at[pl.ds(rows, 2 * r_pair), pl.ds(0, half // 2)]
+                            rs1_b_s1 = w1_bf.at[pl.ds(rows, 2 * r_pair), pl.ds(half // 2, half // 2)]
+                            rs2_a_s1 = w1_bf.at[pl.ds(rows + 2 * r_pair, r_pair), pl.ds(0, half // 2)]
+                        else:
+                            rs1_a_s1 = w1_bf.at[pl.ds(rows, 4 * r_pair), :]
+                            rs1_b_s1 = w1_bf.at[pl.ds(rows + 4 * r_pair, 2 * r_pair), :]
+                            rs2_a_s1 = w1_bf.at[pl.ds(rows + 6 * r_pair, r_pair), :]
+                    else:
+                        mate_recv = next(s1_it)
+                        rs1_a_s1 = next(s1_it)
+                        rs1_b_s1 = next(s1_it)
+                        rs2_a_s1 = next(s1_it)
+                elif alias_b3_s1_in_w1:
+                    w1_bf = msc_s12["w1_buf"].at[1].bitcast(jnp.bfloat16)
+                    own_half = w1_bf.at[pl.ds(0, rows), :]
+                    send_half = w1_bf.at[pl.ds(rows, rows), :]
                     mate_recv = next(s1_it)
+                    if use_xy:
+                        rs1_a_s1 = w1_bf.at[pl.ds(2 * rows, 2 * r_pair), pl.ds(0, half // 2)]
+                        rs1_b_s1 = w1_bf.at[pl.ds(2 * rows, 2 * r_pair), pl.ds(half // 2, half // 2)]
+                        rs2_a_s1 = next(s1_it)
+                    elif 2 * rows + 6 * r_pair <= 1024:
+                        rs1_a_s1 = w1_bf.at[pl.ds(2 * rows, 4 * r_pair), :]
+                        rs1_b_s1 = w1_bf.at[pl.ds(2 * rows + 4 * r_pair, 2 * r_pair), :]
+                        rs2_a_s1 = next(s1_it)
+                    else:
+                        rs1_a_s1 = next(s1_it)
+                        rs1_b_s1 = next(s1_it)
+                        rs2_a_s1 = next(s1_it)
                 else:
                     own_half = next(s1_it)
                     send_half = next(s1_it)
                     mate_recv = next(s1_it)
-                rs1_a_s1 = next(s1_it)
-                rs1_b_s1 = next(s1_it)
-                rs2_a_s1 = next(s1_it)
+                    rs1_a_s1 = next(s1_it)
+                    rs1_b_s1 = next(s1_it)
+                    rs2_a_s1 = next(s1_it)
                 rs2_b_recv = next(s1_it)
                 my_pair_bf16 = next(s1_it)
                 recv_pair_bf16 = next(s1_it)
@@ -1714,7 +1815,7 @@ def _b1_moe_b2_chip_sharded_impl(
                 router_pair_buf = next(s1_it)
                 pre_my_half = next(s1_it)
                 pre_mate_half = next(s1_it)
-                sq_pair_pre_buf = next(s1_it)
+                sq_pair_pre_buf = sq_pair_pa_buf if (not interpret_mode and r_pair != 8) else next(s1_it)
                 wo_buf = (
                     next(s1_it)
                     if interpret_mode
@@ -1843,7 +1944,18 @@ def _b1_moe_b2_chip_sharded_impl(
                     skip_stream_store=True,
                     early_router_and_log_ag=True,
                     during_ag_exp_ici_fn=_during_ag_exp_ici_b3,
-                    during_ag_exp_d2d2_fn=None,
+                    during_ag_exp_d2d2_fn=(
+                        lambda: (
+                            None
+                            if plan_holder_b3[0].is_dense
+                            else pack_active_tokens_smem(
+                                rows,
+                                msc_s12["r_scratch"],
+                                has_replicas=plan_holder_b3[0].has_replicas,
+                                fast_gs=cfg.fast_gs,
+                            )
+                        )
+                    ),
                     out_expert_3d_ref=msc_s12["x_3d_buf"],
                     **(
                         {"pre_exp_fp8_act_scale": pre_exp_fp8_act_scale}
@@ -1872,6 +1984,7 @@ def _b1_moe_b2_chip_sharded_impl(
                     pltpu.make_async_copy(
                         next_w_gate_hbm, w_gate_outer, sems["w_gate_sem"].at[0]
                     ).start()
+                _wait_barrier(world_size)
 
             def _run_b3_scope2(*s2_refs) -> None:
                 o_it_s2 = iter(moe_outer_refs)
@@ -1899,16 +2012,14 @@ def _b1_moe_b2_chip_sharded_impl(
                     spec_enabled=b3_spec_en,
                 )
                 _signal_barrier(me, world_size)
-                zero_and_pack_muse_sparse_from_vmem(
+                _zero_muse_sparse_buffers_only(
                     plan_s2,
-                    r_scratch=msc_s2["r_scratch"],
                     accum_3d=msc_s2["accum_3d"],
                     io_3d_buf=msc_s2["io_3d_buf"],
                     accum_2d=msc_s2["accum_2d"],
                     batch_size=rows,
                     cfg=cfg,
                 )
-                _wait_barrier(world_size)
                 run_muse_sparse_experts_and_rs_from_vmem(
                     me,
                     None,
@@ -1992,7 +2103,7 @@ def _b1_moe_b2_chip_sharded_impl(
                 ffn_pair_buf = next(s3_it)
                 w_qkv_buf = w_qkv_outer if step_b3_hoist_w_pre else next(s3_it)
                 w_gate_buf = w_gate_outer if step_b3_hoist_w_gate else next(s3_it)
-            # use_3scope requires rows > 128 -> r_pair >= 32 != 8, so ag_3d_buf is unused (-2 MiB).
+            # use_3scope requires r_pair >= 16 != 8, so ag_3d_buf is unused (-2 MiB).
             return (
                 next_in_vmem, qkv_vmem_b2, moe_full_b2, mate_tok_b2,
                 my_pair_bf16, recv_pair_bf16, ffn_pair_buf, None,
@@ -2551,7 +2662,7 @@ def _prepare_chip_b1_moe_b2_setup(
         _, qkv_cols = next_w_qkv_w8k.shape
         _, gate_cols = next_w_gate_w8k.shape
 
-    valid_rows = (32, 64, 128, 256) if world_size == 8 else (64, 128, 256)
+    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384)
     if (
         rows not in valid_rows
         or rows != n_chips * r_pair
@@ -2642,7 +2753,10 @@ def _prepare_chip_b1_moe_b2_setup(
         config=config,
     )
     use_3d_x = config.row_mode != "dense"
-    use_3scope = rows > 128
+    # Wave-54 (w70): L61 final_norm_only at B=128 uses 3-scope (when sharded_moe_in=True,
+    # r_pair>=16), freeing ~20 MiB VMEM (cures TP=16 B=128 k256 r4 63.46M > 63.00M OOM,
+    # #11722) and activating pack_smem_d2d2 + Bubble A with 0 extra HBM DMAs (0-ULP).
+    use_3scope = (rows >= 128) if (final_norm_only and sharded_moe_in) else (rows > 128)
     if use_3scope and not sharded_moe_in:
         raise ValueError(
             f"3-scope decode superkernel requires sharded_moe_in=True, got B={rows}, world_size={world_size}"
@@ -2770,7 +2884,16 @@ def _prepare_chip_b1_moe_b2_setup(
         ),
         *(() if use_pair_rs else [sem((n_chips - 1,)), sem((n_chips - 1,))]),
     ]
-    v_interp_wo = [vmem((2, o_in, half), wo_w8k.dtype)] if interpret_mode else []
+    v_interp_wo = (
+        [
+            vmem(
+                (2, (2 * o_in if (2 * wo_w8k.shape[1] == hidden) else o_in), half),
+                wo_w8k.dtype,
+            )
+        ]
+        if interpret_mode
+        else []
+    )
     v_interp_b2 = (
         (
             [vmem((_H, post_cols), w_post_tp2_w8k.dtype)]
@@ -2841,6 +2964,11 @@ def _prepare_chip_b1_moe_b2_setup(
     step_b3_moe_outer = [
         sp for sp, tier in zip(moe_scratch, step_b3_moe_scope_tier) if tier == 0
     ]
+    # Wave-55 (w71): at B=384 (rows > 256), r_pair*4096 can alias w1_buf[1] ONLY when
+    # w1_buf[0] holds wo (NOT w_pre+wo!). Here TP=16 B=384 uses wo_tp2 (2*512=1024 <= 2048 ->
+    # o_in == 512 < 1024), so w1_buf[0] is (512,4096) u32 = (1024,4096) fp8! And in 3-scope,
+    # own_half/send_half (384,4096)bf16 = 3.0M each fit inside w1_buf[1] (4.0M)!
+    # Keep step_b3_s12_shapes x_3d_buf packed i32 at rows>256 when eff_pre_exp_fp8_scale is active.
     step_b3_s12_shapes = tuple(
         (
             vmem((rows, h_pre // 512, 128), jnp.int32)
@@ -2853,7 +2981,7 @@ def _prepare_chip_b1_moe_b2_setup(
     step_b3_moe_scope2 = tuple(
         sp for sp, tier in zip(moe_scratch, step_b3_moe_scope_tier) if tier == 2
     )
-    step_b3_hoist_w_pre = (not final_norm_only) and (qkv_cols + gate_cols <= pre_pair_cols)
+    step_b3_hoist_w_pre = (not final_norm_only) and (rows <= 256) and (qkv_cols + gate_cols <= pre_pair_cols)
     step_b3_hoist_w_gate = step_b3_hoist_w_pre
     step_b3_w_pre_cols = pre_pair_cols
     v_interp_b3_post = (
@@ -2873,24 +3001,67 @@ def _prepare_chip_b1_moe_b2_setup(
         *outer_sems,
         *v_interp_b3_post,
     ]
+    is_tp2_wo_setup = 2 * wo_w8k.shape[1] == hidden
+    alias_b3_s1_in_w1 = (
+        use_3scope
+        and (rows > 256)
+        and (not interpret_mode)
+        and (not final_norm_only)
+        and (half == 4096)
+        and (2 * rows <= 1024)
+        and (moe_scratch[b3_idx_map["w1_buf"]].shape == (2, 512, 4096))
+        and (not (is_tp2_wo_setup and o_in == 1024))
+    )
+    alias_fnorm_s1_in_w1 = (
+        use_3scope
+        and final_norm_only
+        and (rows > 256)
+        and (not interpret_mode)
+        and (half == 4096)
+        and (moe_scratch[b3_idx_map["w1_buf"]].shape == (2, 512, 4096))
+        and ((rows + 3 * r_pair <= 1024) if use_xy else (rows + 7 * r_pair <= 1024))
+    )
+    # Also free w_router_buf/mate_recv? Better: on TP=16 B=384, pre_exp L1 stays BF16 -> s12 exp_in is 6M.
+    # Instead, hoist only w_router_buf into w1_buf? Wait: s12 vs s1 lifetime: s1 lives INSIDE s12!
+    # In s1, w1_buf[1] is 4.0 MiB (1024, 4096) bf16, and 2*384 = 768 rows = 3.0 MiB!
+    # The remaining 1.0 MiB = (256, 4096) bf16 can ALSO hold pre_my_half & pre_mate_half ((48,4096)x2 = 0.75M)
+    # OR rs1_a/b + rs2_a/b on non-use_xy (world_size==16: 4*48 + 2*48 + 48 = 336 rows? No, 1024-768=256).
+    # What IS 256 rows? pre_my_half (48, 4096) + pre_mate_half (48, 4096) + sq_pair_pa (48, 128) = 96 rows!
+    # Wait: pre_my_half & pre_mate_half are ONLY needed AFTER _own_pa_sq finishes, and own_half/send_half
+    # are ONLY needed until op_c1c finishes... wait pre_my_half shares lifetime with own_half ONLY during
+    # Stage 4 (pre-FFN -> pre_my_half). Still: 768 + 48 + 48 = 864 <= 1024 rows! Totally disjoint!
+    v_w_pre_core = (
+        []
+        if step_b3_hoist_w_pre
+        else [vmem((hidden, pre_pair_cols), w_pre_pair_w8k.dtype)]
+    )
+    reuse_b3_sq = use_3scope and (not interpret_mode) and (r_pair != 8)
     step_b3_scope1_shapes = tuple(
         [
-            *(
-                []
-                if step_b3_hoist_w_pre
-                else [vmem((hidden, pre_pair_cols), w_pre_pair_w8k.dtype)]
-            ),
+            *v_w_pre_core,
             v_w_router_buf,
             *(
-                [vmem((rows, half), jnp.bfloat16)]
-                if (final_norm_only and not interpret_mode)
-                else [
-                    vmem((rows, half), jnp.bfloat16),
-                    vmem((rows, half), jnp.bfloat16),
-                    vmem((rows, half), jnp.bfloat16),
-                ]
+                []
+                if alias_fnorm_s1_in_w1
+                else (
+                    [vmem((rows, half), jnp.bfloat16)]
+                    if ((final_norm_only and not interpret_mode) or alias_b3_s1_in_w1)
+                    else [
+                        vmem((rows, half), jnp.bfloat16),
+                        vmem((rows, half), jnp.bfloat16),
+                        vmem((rows, half), jnp.bfloat16),
+                    ]
+                )
             ),
-            *v_rs_slice_shapes,
+            *(
+                []
+                if alias_fnorm_s1_in_w1
+                else (
+                    v_rs_slice_shapes[2:]
+                    if (alias_b3_s1_in_w1 and (use_xy or (2 * rows + 6 * r_pair <= 1024)))
+                    else v_rs_slice_shapes
+                )
+            ),
             v_rs2_b,
             v_my_pair_bf16,
             v_recv_pair_bf16,
@@ -2901,7 +3072,7 @@ def _prepare_chip_b1_moe_b2_setup(
             v_router_pair,
             v_pre_my,
             v_pre_mate,
-            v_sq_pair_pre,
+            *([] if reuse_b3_sq else [v_sq_pair_pre]),
             *v_interp_wo,
         ]
     )
@@ -2978,6 +3149,7 @@ def _prepare_chip_b1_moe_b2_setup(
     alias_rs_in_w1 = _can_alias_scope1_rs_in_w1(
         moe_scratch[w1_idx].shape, r_pair=r_pair, interpret_mode=interpret_mode
     )
+    reuse_2s_sq_pair = (not interpret_mode) and (r_pair != 8)
     scope1_b1_vmem = [
         v_w_router_buf,
         *([] if alias_rs_in_w1 else [v_rs1_a, v_rs1_b, v_rs2_a, v_rs2_b]),
@@ -2985,7 +3157,7 @@ def _prepare_chip_b1_moe_b2_setup(
         v_router_pair,
         v_pre_my,
         v_pre_mate,
-        *([v_sq_pair_pre] if interpret_mode else []),
+        *([] if reuse_2s_sq_pair else [v_sq_pair_pre]),
         v_logits,
         *v_exp_in,
         *([v_next_in_vmem] if (scoped_2s_l2 and not interpret_mode) else []),
@@ -3093,6 +3265,7 @@ def _prepare_chip_b1_moe_b2_setup(
         step_b3_scope3_shapes=step_b3_scope3_shapes,
         step_b3_hoist_w_pre=step_b3_hoist_w_pre,
         step_b3_hoist_w_gate=step_b3_hoist_w_gate,
+        alias_b3_s1_in_w1=alias_b3_s1_in_w1,
         pre_exp_fp8_act_scale=eff_pre_exp_fp8_scale,
         next_in_fp8_act_scale=eff_next_in_fp8_scale,
         scoped_2s_l2=scoped_2s_l2,
@@ -3248,6 +3421,7 @@ def b1_moe_b2_chip_sharded_jax(
         step_b3_scope3_shapes=st["step_b3_scope3_shapes"],
         step_b3_hoist_w_pre=st["step_b3_hoist_w_pre"],
         step_b3_hoist_w_gate=st["step_b3_hoist_w_gate"],
+        alias_b3_s1_in_w1=st["alias_b3_s1_in_w1"],
         pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
         next_in_fp8_act_scale=st["next_in_fp8_act_scale"],
     )
@@ -3392,6 +3566,7 @@ def b1_moe_fnorm_chip_sharded_jax(
         step_b3_scope3_shapes=st["step_b3_scope3_shapes"],
         step_b3_hoist_w_pre=st["step_b3_hoist_w_pre"],
         step_b3_hoist_w_gate=st["step_b3_hoist_w_gate"],
+        alias_b3_s1_in_w1=st["alias_b3_s1_in_w1"],
         pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
         next_in_fp8_act_scale=st["next_in_fp8_act_scale"],
     )
@@ -3437,7 +3612,7 @@ def _step_c_max_bkv_rows(
     allow_large_b: bool,
     base_rows: int,
 ) -> int:
-    if not kv_pack_bd4 and eff_b in (128, 256) and (not kv_pack_dense2 or allow_large_b):
+    if not kv_pack_bd4 and eff_b in (128, 256, 384) and (not kv_pack_dense2 or allow_large_b):
         return _STEP_C_B128_MAX_BKV_ROWS
     return _STEP_C_LARGE_B_MAX_BKV_ROWS if eff_b > 64 else base_rows
 
@@ -3465,9 +3640,11 @@ def resolve_step_c_short_full_plan(
     branch in-kernel via ``@pl.when`` with zero outer ``lax.cond`` overhead.
     Defaults to ``2048`` tokens for ``BD4`` (``g=8, 4p=32<=slot_pg``),
     ``1024`` tokens for uncompressed ``512B`` (``g=4, 2p=8<=slot_pg``, avoiding
-    ``w_pg=3/4`` IMEM & ``16 MiB`` bkv overhead on ``1/1K``), and ``1024`` tokens
-    for ``D2`` ``1/1K`` (``pages_per_seq <= 4``); disabled for ``D2`` ``8K/LC``
-    (``pages_per_seq > 4``) so ``D2`` Full8K pays zero IMEM overhead.
+    ``w_pg=3/4`` IMEM & ``16 MiB`` bkv overhead on ``1/1K``), ``1024`` tokens for
+    ``D2`` ``1/1K`` (``pages_per_seq <= 4``), and ``2048`` tokens for ``D2`` ``8K/1K``
+    (``5 <= pages_per_seq <= 32``, ``-94.2 / -74.8 us/pair`` ``B=256`` and
+    ``-20.7 / -11.3 us/pair`` ``B=128``, ``7/7``); disabled for ``D2`` LC
+    (``pages_per_seq > 32``) so ``D2`` LC pays zero IMEM overhead.
     """
     import dataclasses
 
@@ -3478,7 +3655,11 @@ def resolve_step_c_short_full_plan(
 
     if kv_pack_bd4:
         kv_pack_dense2 = False
-    eff_cap = (2048 if kv_pack_bd4 else 1024) if cap_tokens is None else int(cap_tokens)
+    eff_cap = (
+        (2048 if (kv_pack_bd4 or (kv_pack_dense2 and pages_per_seq > 4)) else 1024)
+        if cap_tokens is None
+        else int(cap_tokens)
+    )
     page_size = (
         phys_page_rows * 4
         if kv_pack_bd4
@@ -3486,8 +3667,9 @@ def resolve_step_c_short_full_plan(
     )
     if (
         eff_cap <= 0
-        or (kv_pack_dense2 and pages_per_seq > 4)
+        or (kv_pack_dense2 and pages_per_seq > 32)
         or sliding_window is not None
+        or getattr(rpa_cfg, "duo_sink_tokens", 0) > 0
         or (one_block_per_seq and rpa_cfg.loop_kind != "w7auto")
         or shared_group_size != 0
         or rpa_cfg.loop_kind not in ("ring4k", "w7auto")
@@ -3576,6 +3758,7 @@ def resolve_step_c_rpa_plan(
     allow_large_b: bool | None = None,
     world_size: int | None = None,
     k2_fused: bool = False,
+    allow_b128_swa_g16: bool = False,
 ):
     """Resolve Step (c) RPAd config, ``one_block_per_seq``, ``bkv_slot_pages``, and ``use_grp_vec``."""
     from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
@@ -3624,7 +3807,11 @@ def resolve_step_c_rpa_plan(
     one_block_per_seq = (
         False
         if cfg_rpa.loop_kind == "ring4k"
-        else (True if sliding_window is not None else (pages_per_seq <= cfg_rpa.max_ring_pages))
+        else (
+            True
+            if (sliding_window is not None or getattr(cfg_rpa, "duo_sink_tokens", 0) > 0)
+            else (pages_per_seq <= cfg_rpa.max_ring_pages)
+        )
     )
     if eff_b > 64 and kv_pack_dense2 and not allow_large_b:
         return cfg_rpa, one_block_per_seq, cfg_rpa.max_ring_pages, False, False
@@ -3981,24 +4168,25 @@ def resolve_step_c_rpa_plan(
         u512_b256_s4 = (
             (not kv_pack_dense2)
             and (not kv_pack_bd4)
-            and eff_b == 256
+            and eff_b >= 256
             and bool(allow_large_b)
             and int(world_size or 0) >= 16
             and cfg_rpa.num_slots >= 3
             and ("s3" not in raw_toks)
             and ("s2" not in raw_toks)
         )
-        # Wave-45/47 (w61/w63): on TP=16 BD4 B=256 K=2 SWA layers, promoting to g=16 s=3 (15 MiB
-        # <= wide_grp_limit, unsplit) saves -10.30..-12.53 us/pair on Full+SWA and (paired with
-        # w62 early=False) -9.37 / -4.70 / -4.72 us/pair on SWA+SWA (4/4, 0-ULP across 1k/2k/8k),
-        # while keeping B<=128, non-K2, and explicit opt-outs (nobatch16/batch8/s4/etc.) untouched.
+        # Wave-45/47/51 (w61/w63/w67): on TP=16 BD4 K=2 SWA layers, promoting to g=16 s=3 (15 MiB
+        # <= wide_grp_limit, unsplit) saves -10.30..-12.53 us/pair on B=256 Full+SWA, -4.70..-9.37
+        # us/pair on B=256 SWA+SWA, and -2.64 us (2K) / -0.70 us (64K) on B=128 homogeneous SWA+SWA
+        # via allow_b128_swa_g16 (6/6, 0-ULP); B=64 stays g=8 s=4 (g=16 regresses +0.40..+6.49 us
+        # on live dec-moe-w54) and B=128 hetero Full+SWA stays g=8 s=4 (0 +11.2 us spill loss).
         bd4_b256_swa_g16 = (
             k2_fused
             and kv_pack_bd4
             and (sliding_window is not None)
             and one_block_per_seq
             and (not cfg_rpa.fp8_dots)
-            and eff_b == 256
+            and (eff_b == 256 or (eff_b == 128 and bool(allow_b128_swa_g16)))
             and int(world_size or 0) == 16
             and bool(allow_large_b)
             and cfg_rpa.num_slots >= 3
@@ -4131,18 +4319,21 @@ def resolve_step_c_rpa_plan(
         and cfg_rpa.num_slots >= 3
         and not (raw_toks & {"nobatch4", "b1"})
     ):
-        # Wave-42 (w58): silicon-proven (cand_w9_53 2x4 + 2x2) K=2 replicated B=8/16 SWA2047
-        # swabatch_group wins across all 4 topologies (requires rpa_v3_decode_fast >=8 gate;
-        # cleanly falls back to g=1 if unavailable): BD4 B=16 g=8 s=3 (-7.78/-9.53 us iso,
-        # -9.51 us -1.87% alt), BD4 B=8 g=4 s=4 (-3.01/-3.94 us iso, -4.17 us alt, 0-ULP),
-        # D2 B=16/8 g=4 s=3 (7.5M <= 8M unsplit, -8.86/-4.81 us alt, 0-ULP), and 512B B=8
-        # g=2 s=4 (-2.68 us iso, -2.11 us alt; s=3 on !shfp8 LC <=8M); keep 512B B=16 at g=1.
+        # Wave-42/53 (w58/w69): silicon-proven K=2 replicated B=8/16 SWA2047 swabatch_group wins
+        # across all 4 topologies: BD4 B=16 g=4 s=4 beats g=8 s=3 by -11.11 us/pair (-3.91%, 6/6,
+        # 0-ULP, -405 KB IMEM, -2.25 MiB VMEM), BD4 B=8 g=4 s=4 (-4.17 us alt, 0-ULP), D2 B=16
+        # g=4 s=4 beats g=4 s=3 by -0.98 us/pair (6/6, 0-ULP, 10 MiB unsplit; B=8 stays s=3),
+        # and 512B B=8 g=2 s=4 (-2.11 us alt; s=3 on !shfp8 LC <=8M); keep 512B B=16 at g=1.
         if kv_pack_bd4:
-            target_g = (4 if ("nobatch8" in raw_toks) else 8) if eff_b == 16 else 4
-            target_s = 3 if eff_b == 16 else 4
+            target_g = 4
+            target_s = 4
         elif kv_pack_dense2:
             target_g = 1 if ("nod2grp" in raw_toks) else 4
-            target_s = 3
+            target_s = (
+                4
+                if (eff_b == 16 and not (raw_toks & {"shared", "shared8", "shared16", "shared32", "shared64"}))
+                else 3
+            )
         elif eff_b == 8:
             target_g = 2
             target_s = 3 if (("shared8" in raw_toks) and ("shfp8" not in raw_toks)) else 4
@@ -4222,7 +4413,7 @@ def resolve_step_c_rpa_plan(
         )
         d2_b8_b16_lc_c8k = (
             kv_pack_dense2
-            and eff_b in (8, 16)
+            and (eff_b == 8 or (eff_b == 16 and sliding_window is not None))
             and pages_per_seq >= 64
             and not (raw_toks & {"c4096", "c4k", "ring4k"})
         )
@@ -4241,8 +4432,8 @@ def resolve_step_c_rpa_plan(
                 if (bd4_lc_c16k or bd4_8k_s4)
                 else _STEP_C_LARGE_B_RING_GRP_MAX_BKV_ROWS
             )
-        elif kv_pack_dense2 and bool(allow_large_b) and eff_b == 256:
-            # Wave-26 (w42): B=256 D2 runs 3-scope split_b2_rpad (>10 MiB), unlocking c8k s=3 g=4
+        elif kv_pack_dense2 and bool(allow_large_b) and eff_b >= 256:
+            # Wave-26 (w42): B>=256 D2 runs 3-scope split_b2_rpad (>10 MiB), unlocking c8k s=3 g=4
             # (96*512 = 24 MiB bkv: -86.94 us/pair -9.75% = -1.30 ms/step vs s4 g2 c4k).
             rg_limit = 96 * 512
         elif kv_pack_dense2 and bool(allow_large_b) and eff_b == 128:
@@ -4265,7 +4456,7 @@ def resolve_step_c_rpa_plan(
         ring_cands = []
         d2_b256_c8k = (
             kv_pack_dense2
-            and eff_b == 256
+            and eff_b >= 256
             and bool(allow_large_b)
             and pages_per_seq >= 16
             and ("c4096" not in raw_toks)
@@ -4591,8 +4782,8 @@ def b1_moe_b2_rpad_chip_sharded_jax(
     rows = st["rows"]
     r_pair = st["r_pair"]
     hidden = st["hidden"]
-    if rows > 256:
-        raise ValueError(f"Step (c) requires B <= 256 to fit VMEM, got B={rows}")
+    if rows > 384:
+        raise ValueError(f"Step (c) requires B <= 384 to fit VMEM, got B={rows}")
 
     eff_sw = None if (rpa_sliding_window is None or rpa_sliding_window <= 0) else int(rpa_sliding_window)
     kv_cache_flat = kv_cache_fused
@@ -4830,6 +5021,7 @@ def b1_moe_b2_rpad_chip_sharded_jax(
             step_b3_scope3_shapes=st["step_b3_scope3_shapes"],
             step_b3_hoist_w_pre=st["step_b3_hoist_w_pre"],
             step_b3_hoist_w_gate=st["step_b3_hoist_w_gate"],
+            alias_b3_s1_in_w1=st["alias_b3_s1_in_w1"],
             pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
             next_in_fp8_act_scale=st["next_in_fp8_act_scale"],
             scoped_2s_l2=st["scoped_2s_l2"],

@@ -30,6 +30,7 @@ import sys
 import threading
 import time
 import traceback
+import weakref
 from array import array
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -250,6 +251,28 @@ except ImportError:
     _FAST_TOKENIZER_BASE = None
 
 _TOKENIZE_OFFLOAD_MIN_CHARS = 16384
+_CHUNK_ENCODE_MIN_CHARS = 32768
+_CHUNK_ENCODE_TARGET_CHUNKS = 16
+_CHUNK_ENCODE_MIN_CHUNK_CHARS = 8192
+_CHUNK_ENCODE_SEARCH_RADIUS = 512
+_SAFE_CHUNK_SPLIT_REGEXES = frozenset(
+    {
+        (
+            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|"
+            r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        ),
+        (
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*"
+            r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+"
+            r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+            r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        ),
+    }
+)
+_CHUNK_AFFIXES_CACHE: weakref.WeakKeyDictionary[
+    Any, Optional[Tuple[List[int], List[int]]]
+] = weakref.WeakKeyDictionary()
 _TOKENIZE_POOL: Optional[Tuple[int, ThreadPoolExecutor]] = None
 
 
@@ -263,7 +286,7 @@ def _get_tokenize_pool() -> ThreadPoolExecutor:
         tok_workers = max(1, int(get_serving().tokenizer_worker_num))
     except Exception:
         tok_workers = 1
-    max_workers = max(2, min(8, (os.cpu_count() or 4) // tok_workers))
+    max_workers = max(2, min(16, (os.cpu_count() or 4) // tok_workers))
     pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="tok-enc")
     _TOKENIZE_POOL = (pid, pool)
     return pool
@@ -313,6 +336,130 @@ def _run_fast_encode_batch_array(
         array("q", enc.ids)
         for enc in encode_fast(tokenizer_input, add_special_tokens=True)
     ]
+
+
+def _encode_raw_chunk(encode_fast, chunk: str) -> List[int]:
+    return encode_fast([chunk], add_special_tokens=False)[0].ids
+
+
+def _encode_raw_chunk_array(encode_fast, chunk: str) -> array:
+    return array("q", encode_fast([chunk], add_special_tokens=False)[0].ids)
+
+
+def _compute_chunk_encode_affixes(
+    backend: Any, encode_fast
+) -> Optional[Tuple[List[int], List[int]]]:
+    to_str = getattr(backend, "to_str", None)
+    get_added = getattr(backend, "get_added_tokens_decoder", None)
+    if not callable(to_str) or not callable(get_added):
+        return None
+    try:
+        cfg = json.loads(to_str())
+    except Exception:
+        return None
+    if cfg.get("normalizer") is not None:
+        return None
+    pre = cfg.get("pre_tokenizer") or {}
+    subs = pre.get("pretokenizers") if pre.get("type") == "Sequence" else None
+    if not subs or len(subs) != 2:
+        return None
+    split, bl = subs
+    if (
+        split.get("type") != "Split"
+        or split.get("behavior") != "Isolated"
+        or split.get("invert")
+        or (split.get("pattern") or {}).get("Regex") not in _SAFE_CHUNK_SPLIT_REGEXES
+    ):
+        return None
+    if (
+        bl.get("type") != "ByteLevel"
+        or bl.get("add_prefix_space")
+        or bl.get("use_regex")
+    ):
+        return None
+    model = cfg.get("model") or {}
+    if model.get("type") != "BPE" or model.get("dropout") is not None:
+        return None
+    try:
+        added_tokens = get_added().values()
+    except Exception:
+        return None
+    for tok in added_tokens:
+        if tok.lstrip or tok.rstrip or tok.single_word:
+            return None
+        if any(c.isspace() for c in tok.content):
+            return None
+
+    try:
+        raw1 = list(encode_fast(["alpha"], add_special_tokens=False)[0].ids)
+        wrap1 = list(encode_fast(["alpha"], add_special_tokens=True)[0].ids)
+        raw2 = list(encode_fast(["alpha beta"], add_special_tokens=False)[0].ids)
+        wrap2 = list(encode_fast(["alpha beta"], add_special_tokens=True)[0].ids)
+    except Exception:
+        return None
+    if not raw1 or len(wrap1) < len(raw1):
+        return None
+    n1 = len(raw1)
+    match_idx = -1
+    for i in range(len(wrap1) - n1 + 1):
+        if wrap1[i : i + n1] == raw1:
+            match_idx = i
+            break
+    if match_idx < 0:
+        return None
+    prefix = wrap1[:match_idx]
+    suffix = wrap1[match_idx + n1 :]
+    if wrap2 != prefix + raw2 + suffix:
+        return None
+    return prefix, suffix
+
+
+def _get_chunk_encode_affixes(
+    tokenizer: Any, encode_fast
+) -> Optional[Tuple[List[int], List[int]]]:
+    try:
+        return _CHUNK_AFFIXES_CACHE[tokenizer]
+    except KeyError:
+        pass
+    except TypeError:
+        return _compute_chunk_encode_affixes(
+            getattr(tokenizer, "_tokenizer", None), encode_fast
+        )
+    affixes = _compute_chunk_encode_affixes(
+        getattr(tokenizer, "_tokenizer", None), encode_fast
+    )
+    _CHUNK_AFFIXES_CACHE[tokenizer] = affixes
+    return affixes
+
+
+def _split_text_for_parallel_encode(text: str) -> Optional[List[str]]:
+    """Split a long string into <=16 chunks strictly at ASCII `[A-Za-z] [A-Za-z]`."""
+    n = len(text)
+    if n < _CHUNK_ENCODE_MIN_CHARS:
+        return None
+    num_chunks = min(
+        _CHUNK_ENCODE_TARGET_CHUNKS, max(2, n // _CHUNK_ENCODE_MIN_CHUNK_CHARS)
+    )
+    cuts: List[int] = []
+    prev = 0
+    for k in range(1, num_chunks):
+        target = (n * k) // num_chunks
+        lo = max(prev + 1, target - _CHUNK_ENCODE_SEARCH_RADIUS)
+        hi = min(n - 1, target + _CHUNK_ENCODE_SEARCH_RADIUS)
+        while lo < hi:
+            idx = text.find(" ", lo, hi)
+            if idx == -1:
+                break
+            left = text[idx - 1]
+            right = text[idx + 1]
+            if left.isascii() and left.isalpha() and right.isascii() and right.isalpha():
+                cuts.append(idx)
+                prev = idx
+                break
+            lo = idx + 1
+    if not cuts:
+        return None
+    return [text[a:b] for a, b in zip((0, *cuts), (*cuts, n))]
 
 
 _SHM_WRAP_POOL: Optional[ThreadPoolExecutor] = None
@@ -1348,7 +1495,48 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 encode_fn = (
                     _run_fast_encode_batch_array if use_arr else _run_fast_encode_batch
                 )
-                if total_chars >= _TOKENIZE_OFFLOAD_MIN_CHARS:
+                chunked_input_ids = None
+                if (
+                    len(tokenizer_input) == 1
+                    and total_chars >= _CHUNK_ENCODE_MIN_CHARS
+                ):
+                    affixes = _get_chunk_encode_affixes(self.tokenizer, encode_fast)
+                    if affixes is not None:
+                        chunks = _split_text_for_parallel_encode(tokenizer_input[0])
+                        if chunks is not None:
+                            pool = _get_tokenize_pool()
+                            loop = asyncio.get_running_loop()
+                            chunk_fn = (
+                                _encode_raw_chunk_array
+                                if use_arr
+                                else _encode_raw_chunk
+                            )
+                            chunk_id_lists = await asyncio.gather(
+                                *(
+                                    loop.run_in_executor(
+                                        pool, chunk_fn, encode_fast, chunk
+                                    )
+                                    for chunk in chunks
+                                )
+                            )
+                            prefix, suffix = affixes
+                            if use_arr:
+                                combined_arr = array("q", prefix)
+                                for ids in chunk_id_lists:
+                                    combined_arr.extend(ids)
+                                if suffix:
+                                    combined_arr.extend(suffix)
+                                chunked_input_ids = [combined_arr]
+                            else:
+                                combined_list = list(prefix)
+                                for ids in chunk_id_lists:
+                                    combined_list.extend(ids)
+                                if suffix:
+                                    combined_list.extend(suffix)
+                                chunked_input_ids = [combined_list]
+                if chunked_input_ids is not None:
+                    input_ids = chunked_input_ids
+                elif total_chars >= _TOKENIZE_OFFLOAD_MIN_CHARS:
                     input_ids = await asyncio.get_running_loop().run_in_executor(
                         _get_tokenize_pool(),
                         encode_fn,

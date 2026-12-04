@@ -5164,11 +5164,7 @@ class SchedulerDisaggregationDecodeMixin:
             self.invariant_checker.run(CheckPhase.BUSY, batch)
 
             num_continuous_steps = getattr(self, "_num_continuous_decode_steps", 1)
-            if (
-                not prealloc_deferred
-                and isinstance(num_continuous_steps, int)
-                and num_continuous_steps > 1
-            ):
+            if isinstance(num_continuous_steps, int) and num_continuous_steps > 1:
                 from sglang.srt.managers.scheduler import Scheduler
 
                 Scheduler._run_continuous_decode_burst(

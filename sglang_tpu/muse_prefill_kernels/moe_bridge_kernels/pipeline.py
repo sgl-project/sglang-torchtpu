@@ -39,6 +39,8 @@ from .kernel_b2 import (
     dequant_into_half_packed_1way,
     dequant_single_gmm_layout,
     pallas_fused_b1_b2_wpool_quant,
+    prepare_b1_static_inputs,
+    prepare_b2_static_inputs,
     pallas_wpool_prenorm_int8_quant_fp8_nstream,
     pallas_wpool_prenorm_int8_quant_fp8_rowtile,
     pallas_wpool_prenorm_int8_quant_nstream,
@@ -453,6 +455,7 @@ def _sort_local_packed_lhs_indices(
     topk: int,
     rotate_rs: bool,
     compact_mode: int,
+    precomputed_compact_keys: tuple[jax.Array, jax.Array, jax.Array] | None = None,
 ) -> jax.Array:
     """Sort local-expert `(bucket, token)` keys with optional VMEM/chunked compaction."""
     n_flat = topk_indices_flat.shape[0]
@@ -499,14 +502,17 @@ def _sort_local_packed_lhs_indices(
         and n_flat % (128 * 128) == 0
         and 0 < num_local_experts <= 120
     ):
-        o32, o_mid, tier = pallas_compact_local_packed_keys(
-            global_topk_ids,
-            go_val,
-            my_id,
-            num_local_experts=num_local_experts,
-            ep_size=ep_size,
-            rotate_rs=rotate_rs,
-        )
+        if precomputed_compact_keys is not None:
+            o32, o_mid, tier = precomputed_compact_keys
+        else:
+            o32, o_mid, tier = pallas_compact_local_packed_keys(
+                global_topk_ids,
+                go_val,
+                my_id,
+                num_local_experts=num_local_experts,
+                ep_size=ep_size,
+                rotate_rs=rotate_rs,
+            )
 
         def _sort_o32(_):
             if int(o32.shape[0]) not in (16384, 32768):
@@ -616,7 +622,7 @@ def compute_block_scatter_routing(
     topk: int = 8,
     stable_sort: bool = False,
     has_pad_sentinel: bool = False,
-    precomputed_counts: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+    precomputed_counts: tuple | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Compute block-scatter routing metadata (lhs_indices, group_sizes, group_start_arg, local_t_recv)."""
     num_experts = ep_size * num_local_experts
@@ -705,8 +711,11 @@ def compute_block_scatter_routing(
                 topk=topk,
                 rotate_rs=rotate_rs,
                 compact_mode=compact_mode,
+                precomputed_compact_keys=(
+                    precomputed_counts[3] if len(precomputed_counts) >= 4 else None
+                ),
             )
-        return (lhs_indices, *precomputed_counts)
+        return (lhs_indices, *precomputed_counts[:3])
     if (
         (envs.SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL.get() or use_zero_sort_rt)
         and (topk & (topk - 1)) == 0
@@ -1786,19 +1795,240 @@ def _resolve_b2_pipe_chunks(
             mid = (1024,) * (rem // 1024) + ((512,) if (rem % 1024) else ())
             return (512, *mid, 512)
         return None
-    parts = [p.strip() for p in clean.split(",") if p.strip()]
-    if len(parts) < 2:
-        raise ValueError(
-            f"SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS={spec!r} must be 'auto' or >=2 comma-separated ints"
+    clauses = [c.strip() for c in clean.split(";") if c.strip()]
+    matched: tuple[int, ...] | None = None
+    for clause in clauses:
+        target_t: int | None = None
+        sched = clause
+        if ":" in clause:
+            lhs, sched = clause.split(":", 1)
+            target_t = int(lhs.strip())
+            if target_t <= 0 or target_t % 128 != 0:
+                raise ValueError(
+                    f"SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS={spec!r} target_t={target_t} must be a positive multiple of 128"
+                )
+        parts = [p.strip() for p in sched.split(",") if p.strip()]
+        if len(parts) < 2:
+            raise ValueError(
+                f"SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS={spec!r} must be 'auto', 'legacy', or >=2 comma-separated ints"
+            )
+        chunks = tuple(int(p) for p in parts)
+        if any(c <= 0 or c % 128 != 0 for c in chunks):
+            raise ValueError(
+                f"SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS={spec!r} chunks must be positive multiples of 128"
+            )
+        if target_t is not None and sum(chunks) != target_t:
+            raise ValueError(
+                f"SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS={spec!r} clause {clause!r} sum {sum(chunks)} != {target_t}"
+            )
+        if matched is None and sum(chunks) == t_local:
+            matched = chunks
+    return matched
+
+
+_DEFAULT_TOPK_PRUNE_CFG: tuple[float, float, float, float, float] = (
+    1.0,
+    0.0,
+    8.0,
+    8.0,
+    1.0,
+)
+
+
+def parse_prefill_topk_prune_spec(
+    spec: str,
+    num_layers: int = 62,
+) -> list[tuple[float, float, float, float, float]]:
+    """Parse ``SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE`` into per-layer ``f32[5]`` tuples.
+
+    Format: semicolon-separated clauses of ``<layers>=<cum_mass>:<min_p>:<min_k>:<max_k>[:<renorm>]``
+    or a single bare ``<cum_mass>:<min_p>:<min_k>:<max_k>[:<renorm>]`` applied to all layers.
+    """
+    import math
+
+    if num_layers <= 0:
+        raise ValueError(f"num_layers must be positive, got {num_layers}")
+    out: list[tuple[float, float, float, float, float]] = [
+        _DEFAULT_TOPK_PRUNE_CFG
+    ] * num_layers
+    clean = (spec or "").strip()
+    if not clean:
+        return out
+
+    def _parse_cfg(raw_cfg: str) -> tuple[float, float, float, float, float]:
+        fields = [f.strip() for f in raw_cfg.split(":")]
+        if len(fields) not in (4, 5):
+            raise ValueError(
+                f"Invalid PREFILL_TOPK_PRUNE config {raw_cfg!r}: "
+                "expected cum_mass:min_p:min_k:max_k[:renorm]"
+            )
+        cum_mass = float(fields[0])
+        min_p = float(fields[1])
+        min_k_i = int(fields[2])
+        max_k_i = int(fields[3])
+        renorm_val = float(fields[4]) if len(fields) == 5 else 1.0
+        if not (math.isfinite(cum_mass) and 0.0 < cum_mass <= 1.0):
+            raise ValueError(
+                f"PREFILL_TOPK_PRUNE cum_mass={cum_mass!r} must be in (0, 1]"
+            )
+        if not (math.isfinite(min_p) and 0.0 <= min_p <= 1.0):
+            raise ValueError(f"PREFILL_TOPK_PRUNE min_p={min_p!r} must be in [0, 1]")
+        if not (1 <= min_k_i <= max_k_i <= 8):
+            raise ValueError(
+                f"PREFILL_TOPK_PRUNE min_k={min_k_i}, max_k={max_k_i} must satisfy 1 <= min_k <= max_k <= 8"
+            )
+        if renorm_val not in (0.0, 1.0):
+            raise ValueError(
+                f"PREFILL_TOPK_PRUNE renorm={fields[4]!r} must be 0 or 1"
+            )
+        return (cum_mass, min_p, float(min_k_i), float(max_k_i), renorm_val)
+
+    def _parse_layers(raw_sel: str) -> list[int]:
+        sel = raw_sel.strip().lower()
+        if sel in ("all", "*", "default"):
+            return list(range(num_layers))
+        if not sel:
+            raise ValueError(f"Empty layer selector in PREFILL_TOPK_PRUNE={spec!r}")
+        indices: list[int] = []
+        for item in sel.split(","):
+            tok = item.strip()
+            if not tok:
+                raise ValueError(f"Empty item in layer selector {raw_sel!r}")
+            if "-" in tok:
+                bounds = tok.split("-")
+                if len(bounds) != 2:
+                    raise ValueError(f"Invalid layer range {tok!r} in {spec!r}")
+                lo, hi = int(bounds[0]), int(bounds[1])
+                if lo < 0 or hi < lo or hi >= num_layers:
+                    raise ValueError(
+                        f"Layer range {tok!r} out of [0, {num_layers - 1}] in {spec!r}"
+                    )
+                indices.extend(range(lo, hi + 1))
+            else:
+                idx = int(tok)
+                if idx < 0 or idx >= num_layers:
+                    raise ValueError(
+                        f"Layer index {idx} out of [0, {num_layers - 1}] in {spec!r}"
+                    )
+                indices.append(idx)
+        return indices
+
+    clauses = [c.strip() for c in clean.split(";") if c.strip()]
+    if not clauses:
+        return out
+    if len(clauses) == 1 and "=" not in clauses[0]:
+        cfg = _parse_cfg(clauses[0])
+        return [cfg] * num_layers
+    for clause in clauses:
+        if "=" not in clause:
+            raise ValueError(
+                f"PREFILL_TOPK_PRUNE clause {clause!r} in {spec!r} must use <layers>=<cfg>"
+            )
+        sel_str, cfg_str = clause.split("=", 1)
+        cfg = _parse_cfg(cfg_str)
+        for l_idx in _parse_layers(sel_str):
+            out[l_idx] = cfg
+    return out
+
+
+def _apply_prefill_topk_prune_chunk(
+    tk_u8: jax.Array,
+    tk_w: jax.Array,
+    cfg_5: jax.Array,
+    *,
+    topk: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Prune ``[n_tok, topk]`` routing slots using traced ``f32[5]`` dynamic-K thresholds."""
+    if topk > 8:
+        raise ValueError(f"PREFILL_TOPK_PRUNE requires topk <= 8, got {topk}")
+    cum_mass = cfg_5[0]
+    min_p = cfg_5[1]
+    min_k = cfg_5[2]
+    max_k = cfg_5[3]
+    renorm = cfg_5[4]
+
+    w_f32 = tk_w.astype(jnp.float32)
+    slot_iota = jnp.arange(topk, dtype=jnp.int32)
+    idx_bcast = jnp.broadcast_to(slot_iota[None, :], w_f32.shape)
+    neg_w_sorted, order = jax.lax.sort(
+        (-w_f32, idx_bcast), dimension=-1, num_keys=1
+    )
+    w_sorted = -neg_w_sorted
+    total_w = jnp.maximum(jnp.sum(w_sorted, axis=-1, keepdims=True), jnp.float32(1e-20))
+    rel_w = w_sorted / total_w
+    cum_before = jnp.cumsum(rel_w, axis=-1) - rel_w
+    ranks = slot_iota.astype(jnp.float32)[None, :]
+    keep_sorted = (ranks < max_k) & (
+        (ranks < min_k) | ((cum_before < cum_mass) & (rel_w >= min_p))
+    )
+    keep = jnp.any(
+        keep_sorted[:, :, None] & (order[:, :, None] == slot_iota[None, None, :]),
+        axis=1,
+    )
+
+    w_kept = jnp.where(keep, w_f32, jnp.float32(0.0))
+    kept_sum = jnp.sum(w_kept, axis=-1, keepdims=True)
+    all_kept = jnp.all(keep, axis=-1, keepdims=True)
+    scale = total_w / jnp.maximum(kept_sum, jnp.float32(1e-20))
+    w_norm = (w_kept * scale).astype(tk_w.dtype)
+    do_renorm = (~all_kept) & (renorm >= jnp.float32(0.5))
+    tk_w_out = jnp.where(
+        do_renorm, w_norm, jnp.where(all_kept, tk_w, w_kept.astype(tk_w.dtype))
+    )
+
+    bit_weights = (jnp.int32(1) << slot_iota)[None, :]
+    mask_bytes = jnp.sum(
+        jnp.where(keep, bit_weights, jnp.int32(0)), axis=-1, dtype=jnp.int32
+    ).astype(jnp.uint8)
+    return tk_u8, tk_w_out, mask_bytes
+
+
+def _pack_topk_keep_for_ag(
+    tk_u8_all: jax.Array,
+    mask_bytes_all: jax.Array,
+    *,
+    t_local: int,
+    topk: int,
+) -> jax.Array:
+    """Pack ``uint8[t_local]`` keep masks into ``uint8[t_local + ceil(t_local/topk), topk]``."""
+    mask_rows = (t_local + topk - 1) // topk
+    pad_len = mask_rows * topk - t_local
+    mask_u8 = mask_bytes_all.astype(jnp.uint8)
+    mask_flat = (
+        jnp.pad(mask_u8, (0, pad_len), constant_values=jnp.uint8(0))
+        if pad_len > 0
+        else mask_u8
+    )
+    return jnp.concatenate(
+        [tk_u8_all.astype(jnp.uint8), mask_flat.reshape(mask_rows, topk)], axis=0
+    )
+
+
+def _finalize_topk_prune_and_ag(
+    tk_u8_all: jax.Array,
+    tk_w_all: jax.Array,
+    cfg_5: jax.Array | None,
+    *,
+    axis_name: str,
+    t_local: int,
+    topk: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Optionally apply Dynamic-K pruning + bitmask packing before ``all_gather``."""
+    if cfg_5 is None:
+        global_topk_u8 = jax.lax.all_gather(
+            tk_u8_all, axis_name=axis_name, axis=0, tiled=True
         )
-    chunks = tuple(int(p) for p in parts)
-    if any(c <= 0 or c % 128 != 0 for c in chunks):
-        raise ValueError(
-            f"SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS={spec!r} chunks must be positive multiples of 128"
-        )
-    if sum(chunks) != t_local:
-        return None
-    return chunks
+        return tk_u8_all, global_topk_u8, tk_w_all
+    tk_u8_all, tk_w_out, mask_bytes = _apply_prefill_topk_prune_chunk(
+        tk_u8_all, tk_w_all, cfg_5, topk=topk
+    )
+    packed_local = _pack_topk_keep_for_ag(
+        tk_u8_all, mask_bytes, t_local=t_local, topk=topk
+    )
+    global_packed = jax.lax.all_gather(
+        packed_local, axis_name=axis_name, axis=0, tiled=True
+    )
+    return packed_local, global_packed, tk_w_out
 
 
 def _moe_b2_all_gather(arr, *, axis_name: str, allow_auto: bool = True):
@@ -1908,6 +2138,7 @@ def fused_moe_full_bridge_and_ffn(
     ep_tp2_mode: bool = False,
     causal_chunk_stream: bool = False,
     causal_chunk_spec: str = "",
+    topk_prune_cfg: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
     """End-to-end unified shard_map: Kernel B1 + Overlapped B2/AG/Routing + Kernel C + Kernel D.
 
@@ -1953,9 +2184,22 @@ def fused_moe_full_bridge_and_ffn(
         a_ffn,
         b_ffn,
         next_in_w,
-        *extra_vt,
+        *extra_args,
     ):
-        vt_arg = extra_vt[0] if extra_vt else valid_tokens
+        _extra_idx = 0
+        if not in_shard_map and valid_tokens is not None:
+            vt_arg = extra_args[_extra_idx]
+            _extra_idx += 1
+        else:
+            vt_arg = valid_tokens
+        if not in_shard_map and topk_prune_cfg is not None:
+            tkp_cfg = extra_args[_extra_idx]
+        else:
+            tkp_cfg = topk_prune_cfg
+        _has_topk_prune = tkp_cfg is not None
+        if _has_topk_prune and topk > 8:
+            raise ValueError(f"PREFILL_TOPK_PRUNE requires topk <= 8, got {topk}")
+        _has_sentinel = (vt_arg is not None) or _has_topk_prune
         gmm_layout_deq = (
             b2_deq0_new_buffer and envs.SGLANG_TPU_MUSE_KERNEL_GMM_LAYOUT_DEQUANT.get()
         )
@@ -2070,9 +2314,7 @@ def fused_moe_full_bridge_and_ffn(
         pallas_sf_rt = int(
             envs.SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING.get() or 0
         )
-        _pallas_counts_slot: list[tuple[jax.Array, jax.Array, jax.Array] | None] = [
-            None
-        ]
+        _pallas_counts_slot: list[tuple | None] = [None]
 
         def _can_use_pallas_sf(n_loc_eff: int) -> bool:
             return _allow_pallas_sortfree_routing(
@@ -2082,17 +2324,64 @@ def fused_moe_full_bridge_and_ffn(
                 ep_size=ep_size,
                 t_local=t_local,
                 n_loc_eff=n_loc_eff,
-                has_pad_sentinel=vt_arg is not None,
+                has_pad_sentinel=_has_sentinel,
                 eff_hoist_routing=eff_hoist_routing,
                 eff_cm_pipe=eff_cm_pipe,
             )
+
+        def _run_pallas_local_inv_perm(
+            l_ids: jax.Array,
+            g_ids: jax.Array,
+            eff_go_here: jax.Array,
+            eff_n_loc: int,
+            *,
+            total_id_buckets: int,
+            has_pad_sentinel_in: bool,
+        ) -> jax.Array:
+            _rot_ck = bool(
+                int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS.get() or 0) >= 2
+                and (ep_size * t_local) > (4096 // max(1, topk))
+            )
+            _sf_scat = envs.SGLANG_TPU_MUSE_KERNEL_SORTFREE_SCATTER.get()
+            _emit_ck = bool(
+                pallas_sf_rt == 1
+                and int(envs.SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT.get() or 0) == 1
+                and topk == 8
+                and (ep_size * t_local * topk) >= 65536
+                and (ep_size * t_local * topk) % (128 * 128) == 0
+                and not (
+                    _sf_scat == 2
+                    and (ep_size * t_local) % 256 == 0
+                    and not _rot_ck
+                )
+            )
+            _rt_out = pallas_local_inv_perm_and_counts(
+                l_ids,
+                g_ids,
+                eff_go_here,
+                my_id,
+                ep_size=ep_size,
+                num_local_experts=eff_n_loc,
+                total_id_buckets=total_id_buckets,
+                has_pad_sentinel=has_pad_sentinel_in,
+                zero_local_start=True,
+                emit_compact_keys=_emit_ck,
+                compact_rotate_rs=_rot_ck,
+            )
+            if _emit_ck:
+                inv_p_out, _gs_p, _gstart_p, _trecv_p, _ck_t = _rt_out
+                _pallas_counts_slot[0] = (_gs_p, _gstart_p, _trecv_p, _ck_t)
+            else:
+                inv_p_out, _gs_p, _gstart_p, _trecv_p = _rt_out
+                _pallas_counts_slot[0] = (_gs_p, _gstart_p, _trecv_p)
+            return inv_p_out
 
         def _route_ids(u8_local, u8_global, tw_local):
             cm_plan_local = None
             eff_n_loc = num_local_experts + eff_cm_slots_pipe
             eff_go_here = my_id * eff_n_loc if eff_cm_pipe else go_val
             _pallas_counts_slot[0] = None
-            if vt_arg is None:
+            if not _has_sentinel:
                 if eplb_mode and eplb_mode != "off" and num_local_experts > num_base_local:
                     raw_local = u8_local.astype(jnp.int32)
                     raw_global = u8_global.astype(jnp.int32)
@@ -2138,45 +2427,82 @@ def fused_moe_full_bridge_and_ffn(
                         g_ids, my_id * t_local, t_local, axis=0
                     )
                 if _can_use_pallas_sf(eff_n_loc):
-                    inv_p, _gs_p, _gstart_p, _trecv_p = pallas_local_inv_perm_and_counts(
+                    inv_p = _run_pallas_local_inv_perm(
                         l_ids,
                         g_ids,
                         eff_go_here,
-                        my_id,
-                        ep_size=ep_size,
-                        num_local_experts=eff_n_loc,
+                        eff_n_loc,
                         total_id_buckets=ep_size * eff_n_loc,
-                        has_pad_sentinel=False,
-                        zero_local_start=True,
+                        has_pad_sentinel_in=False,
                     )
-                    _pallas_counts_slot[0] = (_gs_p, _gstart_p, _trecv_p)
                 else:
                     inv_p = _compute_local_inv_perm(l_ids, ep_size * eff_n_loc)
                 return raw_local, l_ids, g_ids, inv_p, tw_local, None, cm_plan_local
 
-            vt = vt_arg.reshape(-1)[0].astype(jnp.int32)
-            raw_local = u8_local.astype(jnp.int32)
-            raw_global = u8_global.astype(jnp.int32)
-            if causal_chunk_stream:
-                from sglang_tpu.muse_prefill_kernels.causal_chunk_stream import (
-                    chunk_major_global_token_ids_jax,
-                    resolve_causal_chunks,
-                )
+            if _has_topk_prune:
+                _mask_rows = (t_local + topk - 1) // topk
+                _u8_l_ids = u8_local[:t_local]
+                _l_mb = u8_local[t_local:].reshape(-1)[:t_local]
+                _bits = (jnp.uint8(1) << jnp.arange(topk, dtype=jnp.uint8))[None, :]
+                _l_slot_keep = (_l_mb[:, None] & _bits) != 0
 
-                _ccs_chunks = resolve_causal_chunks(t_local, causal_chunk_spec)
-                _tok_ids_2d = chunk_major_global_token_ids_jax(ep_size, _ccs_chunks)
-                g_active = _tok_ids_2d.reshape(-1, 1) < vt
-                l_active = (
-                    jax.lax.dynamic_slice_in_dim(_tok_ids_2d, my_id, 1, axis=0).reshape(
-                        t_local, 1
+                _u8_g_ranks = u8_global.reshape(ep_size, t_local + _mask_rows, topk)
+                _u8_g_ids = _u8_g_ranks[:, :t_local, :].reshape(ep_size * t_local, topk)
+                _g_mb = (
+                    _u8_g_ranks[:, t_local:, :].reshape(ep_size, -1)[:, :t_local].reshape(-1)
+                )
+                _g_slot_keep = (_g_mb[:, None] & _bits) != 0
+                raw_local = _u8_l_ids.astype(jnp.int32)
+                raw_global = _u8_g_ids.astype(jnp.int32)
+            else:
+                raw_local = u8_local.astype(jnp.int32)
+                raw_global = u8_global.astype(jnp.int32)
+
+            if vt_arg is not None:
+                vt = vt_arg.reshape(-1)[0].astype(jnp.int32)
+                if causal_chunk_stream:
+                    from sglang_tpu.muse_prefill_kernels.causal_chunk_stream import (
+                        chunk_major_global_token_ids_jax,
+                        resolve_causal_chunks,
                     )
-                    < vt
+
+                    _ccs_chunks = resolve_causal_chunks(t_local, causal_chunk_spec)
+                    _tok_ids_2d = chunk_major_global_token_ids_jax(ep_size, _ccs_chunks)
+                    g_tok_active = _tok_ids_2d.reshape(-1, 1) < vt
+                    l_tok_active = (
+                        jax.lax.dynamic_slice_in_dim(
+                            _tok_ids_2d, my_id, 1, axis=0
+                        ).reshape(t_local, 1)
+                        < vt
+                    )
+                else:
+                    g_tok_active = (
+                        jnp.arange(ep_size * t_local, dtype=jnp.int32)[:, None] < vt
+                    )
+                    l_tok_active = (
+                        my_id * t_local + jnp.arange(t_local, dtype=jnp.int32)
+                    )[:, None] < vt
+            else:
+                g_tok_active = None
+                l_tok_active = None
+
+            if _has_topk_prune:
+                g_active = (
+                    (_g_slot_keep & g_tok_active)
+                    if g_tok_active is not None
+                    else _g_slot_keep
+                )
+                l_active = (
+                    (_l_slot_keep & l_tok_active)
+                    if l_tok_active is not None
+                    else _l_slot_keep
+                )
+                raw_local = jnp.where(
+                    l_active, raw_local, jnp.int32(ep_size * num_local_experts)
                 )
             else:
-                g_active = jnp.arange(ep_size * t_local, dtype=jnp.int32)[:, None] < vt
-                l_active = (my_id * t_local + jnp.arange(t_local, dtype=jnp.int32))[
-                    :, None
-                ] < vt
+                g_active = g_tok_active
+                l_active = l_tok_active
             if eplb_mode and eplb_mode != "off" and num_local_experts > num_base_local:
                 sentinel_base = jnp.int32(ep_size * num_base_local)
                 masked_global = jnp.where(g_active, raw_global, sentinel_base)
@@ -2224,18 +2550,14 @@ def fused_moe_full_bridge_and_ffn(
                     g_ids, my_id * t_local, t_local, axis=0
                 )
             if _can_use_pallas_sf(eff_n_loc):
-                inv_p, _gs_p, _gstart_p, _trecv_p = pallas_local_inv_perm_and_counts(
+                inv_p = _run_pallas_local_inv_perm(
                     l_ids,
                     g_ids,
                     eff_go_here,
-                    my_id,
-                    ep_size=ep_size,
-                    num_local_experts=eff_n_loc,
+                    eff_n_loc,
                     total_id_buckets=ep_size * eff_n_loc + 1,
-                    has_pad_sentinel=True,
-                    zero_local_start=True,
+                    has_pad_sentinel_in=True,
                 )
-                _pallas_counts_slot[0] = (_gs_p, _gstart_p, _trecv_p)
             else:
                 inv_p = _compute_local_inv_perm(l_ids, ep_size * eff_n_loc + 1)
             safe_rows = min(1024, t_local * topk)
@@ -2244,7 +2566,9 @@ def fused_moe_full_bridge_and_ffn(
             ).reshape(t_local, topk)
             inv_p = jnp.where(l_active, inv_p, pad_spread)
             tw_masked = jnp.where(l_active, tw_local, jnp.bfloat16(0.0))
-            active_cnt_local = jnp.sum(l_active.astype(jnp.int32)) * topk
+            active_cnt_local = jnp.sum(
+                jnp.broadcast_to(l_active, (t_local, topk)).astype(jnp.int32)
+            )
             return (
                 raw_local,
                 l_ids,
@@ -2337,10 +2661,11 @@ def fused_moe_full_bridge_and_ffn(
             if _static_fp8_lhs_scale > 0.0
             else _pq_lhs_raw
         )
+        _min_pq_m = 8192 if _pq_lhs_mode >= 7 else 16384
         _use_pq_lhs_fp8 = (
             _pq_lhs_mode >= 1
             and not ep_tp2_mode
-            and (ep_size * t_local * topk) >= 16384
+            and (ep_size * t_local * topk) >= _min_pq_m
             and (
                 (
                     jnp.dtype(w1_l.dtype) == jnp.float4_e2m1fn
@@ -2370,7 +2695,7 @@ def fused_moe_full_bridge_and_ffn(
         _b2_direct_fp8_2half = (
             _use_pq_lhs_fp8
             and not _b2_direct_fp8_1pass
-            and _pq_lhs_mode in (5, 6)
+            and _pq_lhs_mode >= 5
         )
         _b2_pow2_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_B2_POW2_CHUNKS", None)
         _use_b2_pow2 = bool(
@@ -2394,7 +2719,7 @@ def fused_moe_full_bridge_and_ffn(
                 active_cnt,
                 cm_plan,
             ) = _route_ids(tk_u8_loc, tk_u8_glob, tk_w_loc)
-            if eff_hoist_routing or vt_arg is not None or eff_cm_pipe:
+            if eff_hoist_routing or _has_sentinel or eff_cm_pipe:
                 lhs_idx, gs, gstart, t_recv = compute_block_scatter_routing(
                     global_tk,
                     eff_go_rt,
@@ -2405,7 +2730,7 @@ def fused_moe_full_bridge_and_ffn(
                     stable_sort=bool(
                         (eplb_mode and eplb_mode != "off") or eff_cm_pipe
                     ),
-                    has_pad_sentinel=(vt_arg is not None),
+                    has_pad_sentinel=_has_sentinel,
                     precomputed_counts=_pallas_counts_slot[0],
                 )
                 if hs_4d_in is None:
@@ -2508,8 +2833,15 @@ def fused_moe_full_bridge_and_ffn(
                     static_fp8_scale=_static_fp8_lhs_scale,
                     ag_axis_name=expert_axis,
                 )
-                global_topk_u8 = jax.lax.all_gather(
-                    local_topk_ids_u8, axis_name=expert_axis, axis=0, tiled=True
+                local_topk_ids_u8, global_topk_u8, local_topk_weights = (
+                    _finalize_topk_prune_and_ag(
+                        local_topk_ids_u8,
+                        local_topk_weights,
+                        tkp_cfg,
+                        axis_name=expert_axis,
+                        t_local=t_local,
+                        topk=topk,
+                    )
                 )
                 local_topk_ids_u8_b, global_topk_u8_b, _ = jax.lax.optimization_barrier(
                     (local_topk_ids_u8, global_topk_u8, hidden_states)
@@ -2529,11 +2861,34 @@ def fused_moe_full_bridge_and_ffn(
                     local_topk_ids_u8_b, global_topk_u8_b, local_topk_weights, None
                 )
             elif _pipe_chunks is not None:
+                _prep_rm = (
+                    "bf16_hilo_pre"
+                    if router_mode == "bf16_hilo_pre"
+                    else router_mode
+                )
+                _b1_vecs_p, _bias_p, _w_hi_p, _ = prepare_b1_static_inputs(
+                    a_attn, b_attn, pffn_w, bias, w_r, router_mode=_prep_rm
+                )
+                _b2_vecs_p = (
+                    wp_sc.swapaxes(0, 1).reshape(8, he_dim)
+                    if wp_sc.ndim == 3
+                    else prepare_b2_static_inputs(wp_sc, pe_w)
+                )
+                _b2_prescaled_p = False
+                if _static_fp8_lhs_scale > 0.0:
+                    _b2_vecs_p = _b2_vecs_p.at[1].set(
+                        (
+                            _b2_vecs_p[1].astype(jnp.float32)
+                            * jnp.float32(_static_fp8_lhs_scale)
+                        ).astype(_b2_vecs_p.dtype)
+                    )
+                    _b2_prescaled_p = True
                 k_grp = he_dim // 128
                 fp8_wp = fused_b1_b2_mode == 4
                 ag_chunks = []
                 tk_u8_list = []
                 tk_w_list = []
+                mb_list = []
                 smid = None
                 prev_i8 = None
                 off = 0
@@ -2548,13 +2903,13 @@ def fused_moe_full_bridge_and_ffn(
                         pallas_fused_b1_b2_wpool_quant(
                             att_in,
                             st_in,
-                            a_attn,
+                            _b1_vecs_p,
                             b_attn,
                             pffn_w,
-                            w_r,
-                            bias,
+                            _w_hi_p,
+                            _bias_p,
                             wp_fp8,
-                            wp_sc,
+                            _b2_vecs_p,
                             pe_w,
                             router_mode=router_mode,
                             fp8_wpool=fp8_wp,
@@ -2564,6 +2919,7 @@ def fused_moe_full_bridge_and_ffn(
                             stream_mid_prev=smid,
                             topk=topk,
                             emit_fp8_gmm=True,
+                            b2_vecs_prescaled=_b2_prescaled_p,
                         )
                     )
                     smid = smid_out
@@ -2581,17 +2937,32 @@ def fused_moe_full_bridge_and_ffn(
                             (i8_c, smid, tk_u8_c, tk_w_c)
                         )
                     prev_i8 = i8_c
-                    ag_c = _moe_b2_all_gather_local(i8_c)
-                    ag_chunks.append((off, ck, ag_c, sc_c))
+                    if tkp_cfg is not None:
+                        tk_u8_c, tk_w_c, mb_c = _apply_prefill_topk_prune_chunk(
+                            tk_u8_c, tk_w_c, tkp_cfg, topk=topk
+                        )
+                        mb_list.append(mb_c)
                     tk_u8_list.append(tk_u8_c)
                     tk_w_list.append(tk_w_c)
+                    if idx == len(_pipe_chunks) - 1:
+                        # Queue tiny global_topk_u8 AllGather ahead of final B2 data AG so
+                        # _finish_stage2_routing overlaps behind ag_last instead of stalling on FIFO.
+                        local_topk_ids_u8 = jnp.concatenate(tk_u8_list, axis=0)
+                        local_topk_weights = jnp.concatenate(tk_w_list, axis=0)
+                        if tkp_cfg is not None:
+                            local_topk_ids_u8 = _pack_topk_keep_for_ag(
+                                local_topk_ids_u8,
+                                jnp.concatenate(mb_list, axis=0),
+                                t_local=t_local,
+                                topk=topk,
+                            )
+                        global_topk_u8 = jax.lax.all_gather(
+                            local_topk_ids_u8, axis_name=expert_axis, axis=0, tiled=True
+                        )
+                    ag_c = _moe_b2_all_gather_local(i8_c)
+                    ag_chunks.append((off, ck, ag_c, sc_c))
                     off += ck
                 stream_shard_mid = smid
-                local_topk_ids_u8 = jnp.concatenate(tk_u8_list, axis=0)
-                local_topk_weights = jnp.concatenate(tk_w_list, axis=0)
-                global_topk_u8 = jax.lax.all_gather(
-                    local_topk_ids_u8, axis_name=expert_axis, axis=0, tiled=True
-                )
                 if ag_chunks[0][3] is not None:
                     sc_local = jnp.empty((t_local,), dtype=ag_chunks[0][3].dtype)
                     for off_c, _, _, sc_v in ag_chunks:
@@ -2603,6 +2974,18 @@ def fused_moe_full_bridge_and_ffn(
                     ).reshape(-1)
                 else:
                     hidden_states_scale = None
+                hs_buf = None
+                if len(ag_chunks) > 1:
+                    hs_buf = jnp.empty(
+                        (ep_size, t_local * k_grp, 128),
+                        dtype=ag_chunks[0][2].dtype,
+                    )
+                    for off_c, ck_c, ag_c, _ in ag_chunks[:-1]:
+                        hs_buf = jax.lax.dynamic_update_slice(
+                            hs_buf,
+                            ag_c.reshape(ep_size, ck_c * k_grp, 128),
+                            (0, off_c * k_grp, 0),
+                        )
                 local_topk_ids_u8_b, global_topk_u8_b, _ = jax.lax.optimization_barrier(
                     (local_topk_ids_u8, global_topk_u8, prev_i8)
                 )
@@ -2625,16 +3008,12 @@ def fused_moe_full_bridge_and_ffn(
                         ep_size * t_local, k_grp, 128
                     )
                 else:
-                    hs_buf = jnp.empty(
-                        (ep_size, t_local * k_grp, 128),
-                        dtype=ag_chunks[0][2].dtype,
+                    off_c, ck_c, ag_c, _ = ag_chunks[-1]
+                    hs_buf = jax.lax.dynamic_update_slice(
+                        hs_buf,
+                        ag_c.reshape(ep_size, ck_c * k_grp, 128),
+                        (0, off_c * k_grp, 0),
                     )
-                    for off_c, ck_c, ag_c, _ in ag_chunks:
-                        hs_buf = jax.lax.dynamic_update_slice(
-                            hs_buf,
-                            ag_c.reshape(ep_size, ck_c * k_grp, 128),
-                            (0, off_c * k_grp, 0),
-                        )
                     hidden_states = hs_buf.reshape(ep_size * t_local, k_grp, 128)
             elif (
                 (fused_b1_b2_mode in (1, 2) and (t_local % 128 == 0))
@@ -2704,8 +3083,15 @@ def fused_moe_full_bridge_and_ffn(
                     (i8_all, local_topk_ids_u8)
                 )
                 ag_i8 = _moe_b2_all_gather_local(i8_all)
-                global_topk_u8 = jax.lax.all_gather(
-                    local_topk_ids_u8, axis_name=expert_axis, axis=0, tiled=True
+                local_topk_ids_u8, global_topk_u8, local_topk_weights = (
+                    _finalize_topk_prune_and_ag(
+                        local_topk_ids_u8,
+                        local_topk_weights,
+                        tkp_cfg,
+                        axis_name=expert_axis,
+                        t_local=t_local,
+                        topk=topk,
+                    )
                 )
                 if _b2_direct_fp8_1pass and sc_local_1d is not None:
                     hidden_states_scale = jax.lax.all_gather(
@@ -2729,7 +3115,7 @@ def fused_moe_full_bridge_and_ffn(
                 ) = _route_ids(
                     local_topk_ids_u8_b, global_topk_u8_b, local_topk_weights
                 )
-                if eff_hoist_routing or vt_arg is not None or eff_cm_pipe:
+                if eff_hoist_routing or _has_sentinel or eff_cm_pipe:
                     lhs_indices, group_sizes, group_start_arg, local_t_recv = (
                         compute_block_scatter_routing(
                             global_topk_ids,
@@ -2741,7 +3127,7 @@ def fused_moe_full_bridge_and_ffn(
                             stable_sort=bool(
                                 (eplb_mode and eplb_mode != "off") or eff_cm_pipe
                             ),
-                            has_pad_sentinel=(vt_arg is not None),
+                            has_pad_sentinel=_has_sentinel,
                             precomputed_counts=_pallas_counts_slot[0],
                         )
                     )
@@ -2903,8 +3289,15 @@ def fused_moe_full_bridge_and_ffn(
                 local_topk_weights = jnp.concatenate([tk_w_0, tk_w_1], axis=0)
                 i8_1 = jax.lax.optimization_barrier(i8_1)
                 ag_i8_1 = _moe_b2_all_gather_local(i8_1)
-                global_topk_u8 = jax.lax.all_gather(
-                    local_topk_ids_u8, axis_name=expert_axis, axis=0, tiled=True
+                local_topk_ids_u8, global_topk_u8, local_topk_weights = (
+                    _finalize_topk_prune_and_ag(
+                        local_topk_ids_u8,
+                        local_topk_weights,
+                        tkp_cfg,
+                        axis_name=expert_axis,
+                        t_local=t_local,
+                        topk=topk,
+                    )
                 )
                 if _b2_direct_fp8_2half and sc_0 is not None:
                     if c0_tok != c1_tok:
@@ -3027,8 +3420,15 @@ def fused_moe_full_bridge_and_ffn(
                     stream_shard_mid = jnp.concatenate([smid_0, smid_1], axis=0)
                     local_topk_ids_u8 = jnp.concatenate([tk_u8_0, tk_u8_1], axis=0)
                     local_topk_weights = jnp.concatenate([tk_w_0, tk_w_1], axis=0)
-                    global_topk_u8 = jax.lax.all_gather(
-                        local_topk_ids_u8, axis_name=expert_axis, axis=0, tiled=True
+                    local_topk_ids_u8, global_topk_u8, local_topk_weights = (
+                        _finalize_topk_prune_and_ag(
+                            local_topk_ids_u8,
+                            local_topk_weights,
+                            tkp_cfg,
+                            axis_name=expert_axis,
+                            t_local=t_local,
+                            topk=topk,
+                        )
                     )
                     if b2_fp8_lhs:
                         r_fp8_1, r_sc_1, _ = jax.lax.optimization_barrier(
@@ -3049,8 +3449,15 @@ def fused_moe_full_bridge_and_ffn(
                         local_topk_ids_u8,
                         local_topk_weights,
                     ) = _call_b1(attn_s, stream_s)
-                    global_topk_u8 = jax.lax.all_gather(
-                        local_topk_ids_u8, axis_name=expert_axis, axis=0, tiled=True
+                    local_topk_ids_u8, global_topk_u8, local_topk_weights = (
+                        _finalize_topk_prune_and_ag(
+                            local_topk_ids_u8,
+                            local_topk_weights,
+                            tkp_cfg,
+                            axis_name=expert_axis,
+                            t_local=t_local,
+                            topk=topk,
+                        )
                     )
                     if b2_fp8_lhs:
                         r_fp8_0, r_sc_0, _ = jax.lax.optimization_barrier(
@@ -3177,7 +3584,7 @@ def fused_moe_full_bridge_and_ffn(
                     ) = _route_ids(
                         local_topk_ids_u8_b, global_topk_u8_b, local_topk_weights
                     )
-                    if eff_hoist_routing or vt_arg is not None or eff_cm_pipe:
+                    if eff_hoist_routing or _has_sentinel or eff_cm_pipe:
                         lhs_indices, group_sizes, group_start_arg, local_t_recv = (
                             compute_block_scatter_routing(
                                 global_topk_ids,
@@ -3189,7 +3596,7 @@ def fused_moe_full_bridge_and_ffn(
                                 stable_sort=bool(
                                     (eplb_mode and eplb_mode != "off") or eff_cm_pipe
                                 ),
-                                has_pad_sentinel=(vt_arg is not None),
+                                has_pad_sentinel=_has_sentinel,
                                 precomputed_counts=_pallas_counts_slot[0],
                             )
                         )
@@ -3282,7 +3689,7 @@ def fused_moe_full_bridge_and_ffn(
                         local_topk_ids_u8, global_topk_u8, local_topk_weights
                     )
 
-                    if eff_hoist_routing or vt_arg is not None or eff_cm_pipe:
+                    if eff_hoist_routing or _has_sentinel or eff_cm_pipe:
                         lhs_indices, group_sizes, group_start_arg, local_t_recv = (
                             compute_block_scatter_routing(
                                 global_topk_ids,
@@ -3294,7 +3701,7 @@ def fused_moe_full_bridge_and_ffn(
                                 stable_sort=bool(
                                     (eplb_mode and eplb_mode != "off") or eff_cm_pipe
                                 ),
-                                has_pad_sentinel=(vt_arg is not None),
+                                has_pad_sentinel=_has_sentinel,
                                 precomputed_counts=_pallas_counts_slot[0],
                             )
                         )
@@ -3353,8 +3760,15 @@ def fused_moe_full_bridge_and_ffn(
                     local_topk_ids_u8,
                     local_topk_weights,
                 ) = _call_b1(attn_s, stream_s)
-                global_topk_u8 = jax.lax.all_gather(
-                    local_topk_ids_u8, axis_name=expert_axis, axis=0, tiled=True
+                local_topk_ids_u8, global_topk_u8, local_topk_weights = (
+                    _finalize_topk_prune_and_ag(
+                        local_topk_ids_u8,
+                        local_topk_weights,
+                        tkp_cfg,
+                        axis_name=expert_axis,
+                        t_local=t_local,
+                        topk=topk,
+                    )
                 )
                 i8_all, sc_1d = _call_b2(
                     router_in_bf16, router_in_fp8, router_in_sc_pad, half_idx=None
@@ -3380,7 +3794,7 @@ def fused_moe_full_bridge_and_ffn(
                     active_cnt_local,
                     pipe_cm_plan,
                 ) = _route_ids(local_topk_ids_u8, global_topk_u8, local_topk_weights)
-                if vt_arg is not None or eff_cm_pipe:
+                if _has_sentinel or eff_cm_pipe:
                     lhs_indices, group_sizes, group_start_arg, local_t_recv = (
                         compute_block_scatter_routing(
                             global_topk_ids,
@@ -3392,7 +3806,7 @@ def fused_moe_full_bridge_and_ffn(
                             stable_sort=bool(
                                 (eplb_mode and eplb_mode != "off") or eff_cm_pipe
                             ),
-                            has_pad_sentinel=(vt_arg is not None),
+                            has_pad_sentinel=_has_sentinel,
                         )
                     )
                     precomputed_routing = (lhs_indices, group_sizes, group_start_arg)
@@ -3536,7 +3950,9 @@ def fused_moe_full_bridge_and_ffn(
                         else 0.0
                     ),
                 )
-                if active_cnt_local is not None and not uses_4slab_scrub:
+                if active_cnt_local is not None and (
+                    (not uses_4slab_scrub) or _has_topk_prune
+                ):
                     safe_rows = min(1024, out_buf_3d.shape[0])
 
                     def _zero_unwritten_head(b):
@@ -3560,7 +3976,8 @@ def fused_moe_full_bridge_and_ffn(
             d_opt_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_D_OPT", None)
             d_opt_val = int(d_opt_env.get()) if d_opt_env is not None else 0
             eff_emit_static_fp8 = d_emit_static_fp8_attn_in or (
-                next_in_gather_static_fp8 and d_opt_val > 0
+                next_in_gather_static_fp8
+                and (d_opt_val > 0 or (causal_chunk_stream and d_layout == "4slab"))
             )
             d_fn = (
                 functools.partial(
@@ -3758,6 +4175,9 @@ def fused_moe_full_bridge_and_ffn(
     if valid_tokens is not None:
         base_in_specs = base_in_specs + (P(),)
         args = args + (valid_tokens,)
+    if topk_prune_cfg is not None:
+        base_in_specs = base_in_specs + (P(),)
+        args = args + (topk_prune_cfg,)
     return jax.shard_map(
         _full_body,
         mesh=mesh,

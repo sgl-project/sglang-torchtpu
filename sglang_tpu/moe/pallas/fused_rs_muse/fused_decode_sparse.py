@@ -105,6 +105,7 @@ class SparseDecodeConfig:
     fast_b64_epi_pro: bool = False  # Wave-7: unrolled prologue/RS + loop-free <=8-row gather/scatter
     hoist_k256_scales: bool = True  # Wave-8: hoist K256 scale strip load outside K-chunk loop
     min_p_topk: float = 0.0  # Wave-8: <0.5 prob floor, 0.5..1.0 cumulative top-8 mass cap
+    min_k_topk: int = 1  # Opt-in minimum kept slots when min_p_topk > 0 (SGLANG_TPU_MUSE_DECODE_MIN_K)
     free_max_rows: int = 0  # Wave-8: batch-coupled free-expert tail pruning max rows
     free_max_w: float = 0.06
     free_min_slot: int = 5
@@ -314,6 +315,16 @@ def _read_lhs_fp8_mode() -> str:
     return mode
 
 
+def _read_decode_min_k() -> int:
+    """Read opt-in ``SGLANG_TPU_MUSE_DECODE_MIN_K`` only when explicitly set (else 1)."""
+    from sglang_tpu.envs import envs
+
+    ev = getattr(envs, "SGLANG_TPU_MUSE_DECODE_MIN_K", None)
+    if ev is not None and ev.is_set():
+        return max(1, min(_TOPK, int(ev.get())))
+    return 1
+
+
 def _read_sparse_env_overrides() -> (
     tuple[bool, bool, int, int, str, bool, bool, bool, float, int, float, int, int, str]
 ):
@@ -498,6 +509,7 @@ def default_sparse_decode_config(
         fast_gs=fast_gs,
         spec_home_slots=spec_home_slots,
         min_p_topk=min_p_eff,
+        min_k_topk=_read_decode_min_k(),
         free_max_rows=free_rows_eff,
         free_max_w=free_max_w_eff,
         free_min_slot=free_min_slot_eff,
@@ -556,8 +568,13 @@ def default_sparse_decode_config(
             **route_kw,
         )
     raw_min_m = _read_lhs_fp8_min_m()
+    lhs_fp8_mode_eff = _read_lhs_fp8_mode()
     if batch_size <= 64:
         is_b16 = batch_size <= 16
+        tile_m_small = 16 if is_b16 else 32
+        min_m_small = 0 if raw_min_m < 0 else raw_min_m
+        # Guard against dead W4A8 VMEM allocation when MIN_M exceeds tile_m (e.g. MIN_M=64 at B=64).
+        b64_w4a8 = w4a8_eligible and (not is_b16) and (min_m_small <= tile_m_small)
         w_m = (
             "w1_2x_w2_1x"
             if (fast_b64 == 2 and not is_b16)
@@ -575,7 +592,7 @@ def default_sparse_decode_config(
         return SparseDecodeConfig(
             row_mode="sparse",
             weight_mode=w_m,
-            tile_m=16 if is_b16 else 32,
+            tile_m=tile_m_small,
             m_buckets=m_bkts,
             loop32_in_tile=False,
             k16_blockdiag_rows=(),
@@ -585,16 +602,30 @@ def default_sparse_decode_config(
             pair_rs=use_pair_rs,
             bridge_ag=use_ep16_bridge_ag or (False if is_b16 else use_br64),
             norm_f32_stage=True,
-            lhs_fp8=w4a8_eligible and not is_b16,
-            lhs_fp8_min_m=(0 if raw_min_m < 0 else raw_min_m),
+            lhs_fp8=b64_w4a8,
+            lhs_fp8_min_m=min_m_small,
+            lhs_fp8_mode=lhs_fp8_mode_eff if b64_w4a8 else "",
             route_chunk_rows=min(batch_size, 16) if is_b16 else (batch_size if fast_b64 >= 1 else 32),
             static_holder_mask=static_mask,
             spec_prime_parts=spec_eff,
             fast_b64_epi_pro=(fast_b64 >= 1),
             **route_kw,
         )
+    b128_modern_fp8 = (
+        (batch_size == 128)
+        and (ep in (8, 16))
+        and (lhs_fp8_mode_eff in ("statx", "perrow"))
+    )
+    w4a8_max_tile_m = (
+        128
+        if (use_verify_tm128 and batch_size >= 256)
+        else (32 if (batch_size == 128 and not b128_modern_fp8) else 64)
+    )
+    # Guard against dead W4A8 (0% FP8 matmuls + wasted lhs_fp8 VMEM / legacy B=128 tile_m=32 shrink)
+    # whenever explicit LHS_FP8_MIN_M exceeds the maximum tile_m bucket.
+    if w4a8_eligible and raw_min_m > w4a8_max_tile_m:
+        w4a8_eligible = False
     use_v_tm128 = (w4a8_eligible or ep == 8) and use_verify_tm128 and batch_size >= 256
-    lhs_fp8_mode_eff = _read_lhs_fp8_mode()
     b128_w4a8 = w4a8_eligible and (batch_size == 128)
     if b128_w4a8 and eff_strip != "adaptive":
         # Shrink tile_m to 32 (fits <63.94 MiB VMEM on Step-B superkernel) and prefer
@@ -624,23 +655,34 @@ def default_sparse_decode_config(
             and ((ep == 16) or b128_w4a8)
             and (lhs_fp8_mode_eff in ("statx", "perrow"))
         )
+        ep8_large_fp8_modern = (
+            w4a8_eligible
+            and (ep == 8)
+            and (batch_size >= 256)
+            and (lhs_fp8_mode_eff in ("statx", "perrow"))
+        )
         if ((not w4a8_eligible) or use_fp8_u2) and (not unroll_strips):
             use_strip_u2 = True
             if (batch_size >= 256) or (ep == 16) or ((ep == 8) and (batch_size >= 128)):
                 nc1024_small_m_def = True
+        elif ep8_large_fp8_modern:
+            # Silicon-proven on EP=8 B=256 K2 COLD8 & COLD30 (full 30-pair 60-layer step):
+            # combining unroll_strips=True (0-sbr 4-strip unroll on m<=32) + strip_unroll_2x=True
+            # (2x-unroll on m>=64) + nc1024_small_m=True (nc=1024 on m=32,64) wins -54.15..-58.73 us/pair
+            # (-1.748 ms/step, 8/8, 0-ULP, 261.27 MB < 270 MB) without w50's +18..+72 us UNIF regression.
+            if not explicit_w9["unroll_strips"]:
+                route_kw["unroll_strips"] = True
+            use_strip_u2 = True
+            nc1024_small_m_def = True
         elif not explicit_w9["unroll_strips"]:
             # Preserve cand_w9_53 compact unroll_strips=True (nc1024_small_m=None, strip_unroll_2x=False)
-            # on legacy W4A8 and EP=8 B=256 statx/perrow inside K2 superkernels (dec-moe-w46/w54).
+            # on legacy non-statx/non-perrow W4A8 inside K2 superkernels (dec-moe-w46/w54).
             route_kw["unroll_strips"] = True
-    b128_ep16_tm64 = (
-        b128_w4a8
-        and (ep == 16)
-        and (lhs_fp8_mode_eff in ("statx", "perrow"))
-    )
+    b128_tm64 = b128_w4a8 and b128_modern_fp8
     tile_m_large = (
         128
         if use_v_tm128
-        else (32 if (b128_w4a8 and not b128_ep16_tm64) else 64)
+        else (32 if (b128_w4a8 and not b128_tm64) else 64)
     )
     m_bkts_large = (
         (
@@ -651,7 +693,7 @@ def default_sparse_decode_config(
         if use_v_tm128
         else (
             (16, 32)
-            if (b128_w4a8 and not b128_ep16_tm64)
+            if (b128_w4a8 and not b128_tm64)
             else (16, 32, 64)
         )
     )
@@ -2242,6 +2284,7 @@ def plan_and_prime_muse_sparse_from_vmem(
             route_scale=1.0,
             route_chunk_rows=cfg.route_chunk_rows,
             min_p_topk=cfg.min_p_topk,
+            min_k_topk=getattr(cfg, "min_k_topk", 1),
             free_max_rows=cfg.free_max_rows,
             free_max_w=cfg.free_max_w,
             free_min_slot=cfg.free_min_slot,
@@ -2279,6 +2322,7 @@ def plan_and_prime_muse_sparse_from_vmem(
             route_scale=1.0,
             route_chunk_rows=cfg.route_chunk_rows,
             min_p_topk=cfg.min_p_topk,
+            min_k_topk=getattr(cfg, "min_k_topk", 1),
             free_max_rows=cfg.free_max_rows,
             free_max_w=cfg.free_max_w,
             free_min_slot=cfg.free_min_slot,
@@ -4571,6 +4615,8 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 else (lambda s: jnp.int32(s))
             )
 
+        use_batched_ssem = use_stagger_rs
+
         p1_ops = []
         for slot in p1_slots:
             c_dyn = _chip_for_slot(slot)
@@ -4580,10 +4626,11 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 rs_send_bf16[pl.ds(r_p, rows_per_rank), :, :] = accum_3d[
                     pl.ds(r_p, rows_per_rank), :, :
                 ].astype(jnp.bfloat16)
+            p1_ssem = rs_pair_ssem.at[0] if use_batched_ssem else rs_pair_ssem.at[slot]
             op_p = pltpu.make_async_remote_copy(
                 rs_src_ref.at[pl.ds(r_p, rows_per_rank), :, :],
                 rs_pair_recv.at[slot],
-                rs_pair_ssem.at[slot],
+                p1_ssem,
                 rs_pair_rsem.at[slot],
                 device_id={ep_axis_name: partner_rs},
                 device_id_type=pl.DeviceIdType.MESH,
@@ -4606,10 +4653,11 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 ] + rs_pair_recv[slot].astype(jnp.float32)
                 rs_chip_send[slot] = pair_f32.astype(rs_chip_send.dtype)
 
+            c_ssem = rs_chip_ssem.at[0] if use_batched_ssem else rs_chip_ssem.at[slot]
             op_c = pltpu.make_async_remote_copy(
                 rs_chip_send.at[slot],
                 rs_chip_recv.at[chip_rs],
-                rs_chip_ssem.at[slot],
+                c_ssem,
                 rs_chip_rsem,
                 device_id={ep_axis_name: target_rank},
                 device_id_type=pl.DeviceIdType.MESH,
@@ -4663,16 +4711,34 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         )
 
         def _finish_rs_sends():
-            for op_p in p1_ops:
-                op_p.wait_send()
-            for slot, op_c in chip_ops:
-                if use_stagger_rs:
-                    op_c.wait_send()
-                else:
+            if use_batched_ssem:
+                pltpu.make_async_remote_copy(
+                    rs_src_ref.at[pl.ds(0, batch_size // 2), :, :],
+                    rs_pair_recv.at[pl.ds(0, num_chips_rs)],
+                    rs_pair_ssem.at[0],
+                    rs_pair_rsem.at[0],
+                    device_id={ep_axis_name: partner_rs},
+                    device_id_type=pl.DeviceIdType.MESH,
+                ).wait_send()
+                pltpu.make_async_remote_copy(
+                    rs_chip_send.at[pl.ds(0, num_chips_rs - 1)],
+                    rs_chip_recv.at[pl.ds(0, num_chips_rs - 1)],
+                    rs_chip_ssem.at[0],
+                    rs_chip_rsem,
+                    device_id={ep_axis_name: partner_rs},
+                    device_id_type=pl.DeviceIdType.MESH,
+                ).wait_send()
+            else:
+                for op_p in p1_ops:
+                    op_p.wait_send()
+                for slot, op_c in chip_ops:
+                    if use_stagger_rs:
+                        op_c.wait_send()
+                    else:
 
-                    @pl.when(slot != chip_rs)
-                    def _wc(_op=op_c):
-                        _op.wait_send()
+                        @pl.when(slot != chip_rs)
+                        def _wc(_op=op_c):
+                            _op.wait_send()
 
     elif rows_per_rank == 0:
         if return_sharded or cfg.pair_rs or cfg.bridge_ag:
@@ -5894,6 +5960,7 @@ class Fp8SparseDecodeConfig:
     spec_skip_replicated: bool = True
     fast_b64_epi_pro: bool = False
     min_p_topk: float = 0.0
+    min_k_topk: int = 1
     free_max_rows: int = 0
     free_max_w: float = 0.06
     free_min_slot: int = 5
@@ -5960,6 +6027,7 @@ def default_fp8_sparse_decode_config(
     )
     route_kw = dict(
         min_p_topk=min_p_eff,
+        min_k_topk=_read_decode_min_k(),
         free_max_rows=free_rows_eff,
         free_max_w=free_max_w_eff,
         free_min_slot=free_min_slot_eff,
@@ -6495,6 +6563,7 @@ def _sparse_fp8_decode_kernel(
             route_scale=1.0,
             route_chunk_rows=cfg.route_chunk_rows,
             min_p_topk=cfg.min_p_topk,
+            min_k_topk=getattr(cfg, "min_k_topk", 1),
             free_max_rows=cfg.free_max_rows,
             free_max_w=cfg.free_max_w,
             free_min_slot=cfg.free_min_slot,
@@ -6532,6 +6601,7 @@ def _sparse_fp8_decode_kernel(
             route_scale=1.0,
             route_chunk_rows=cfg.route_chunk_rows,
             min_p_topk=cfg.min_p_topk,
+            min_k_topk=getattr(cfg, "min_k_topk", 1),
             free_max_rows=cfg.free_max_rows,
             free_max_w=cfg.free_max_w,
             free_min_slot=cfg.free_min_slot,

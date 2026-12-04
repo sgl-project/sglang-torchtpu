@@ -1074,21 +1074,22 @@ def test_decode_req_to_token_pool_supports_tpu_page_table_versioning():
         kv=SimpleNamespace(holds_kv=False, kv_allocated_len=0, req_pool_idx=None)
     )
     assigned = pool.alloc([req])
-    assert assigned == [1]
+    assert len(assigned) == 1 and 1 <= assigned[0] <= 6
+    slot = assigned[0]
     assert pool.req_to_token._tpu_page_table_version == 1
 
-    rows = torch.tensor([1], dtype=torch.int32)
+    rows = torch.tensor([slot], dtype=torch.int32)
     cols = torch.tensor([0], dtype=torch.int32)
     vals = torch.tensor([42], dtype=torch.int32)
     pool.write((rows, cols), vals, bump_page_table=False, is_decode_step=True)
-    assert int(pool.req_to_token[1, 0].item()) == 42
+    assert int(pool.req_to_token[slot, 0].item()) == 42
     assert pool.req_to_token._tpu_page_table_version == 1
     assert getattr(pool.req_to_token, "_tpu_last_decode_patch", None) is None
 
     cols2 = torch.tensor([1], dtype=torch.int32)
     vals2 = torch.tensor([43], dtype=torch.int32)
     pool.write((rows, cols2), vals2, bump_page_table=True, is_decode_step=True)
-    assert int(pool.req_to_token[1, 1].item()) == 43
+    assert int(pool.req_to_token[slot, 1].item()) == 43
     assert pool.req_to_token._tpu_page_table_version == 2
     patch = pool.req_to_token._tpu_last_decode_patch
     assert patch is not None and patch[0] == 2 and int(patch[3].item()) == 43

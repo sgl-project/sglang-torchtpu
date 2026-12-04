@@ -86,13 +86,20 @@ def assert_int64_array(values: array, name: str) -> None:
 
 
 def flatten_arrays_to_pinned_cpu(parts: List[array[int]], pin: bool) -> torch.Tensor:
-    """Flatten array.array('q') buffers into one int64 CPU tensor.
+    """Flatten array.array('q') or int64 memoryview buffers into one int64 CPU tensor.
 
     NumPy memcpy instead of a per-element PyLong-to-int64 walk. Stays on
     (optionally pinned) CPU; H2D is the caller's job.
     """
-    combined = np.concatenate([np.frombuffer(p, dtype=np.int64) for p in parts])
-    cpu_t = torch.from_numpy(combined)
+    if len(parts) == 1 and isinstance(parts[0], (array, memoryview)):
+        part = parts[0]
+        if len(part) == 0:
+            cpu_t = torch.empty(0, dtype=torch.int64)
+        else:
+            cpu_t = torch.from_numpy(np.frombuffer(part, dtype=np.int64).copy())
+    else:
+        combined = np.concatenate([np.frombuffer(p, dtype=np.int64) for p in parts])
+        cpu_t = torch.from_numpy(combined)
     if pin:
         cpu_t = cpu_t.pin_memory()
     return cpu_t

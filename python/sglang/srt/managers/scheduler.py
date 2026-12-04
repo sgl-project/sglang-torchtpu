@@ -2994,6 +2994,26 @@ class Scheduler(
             if isinstance(num_continuous_steps, int) and num_continuous_steps > 1:
                 Scheduler._run_continuous_decode_burst(self, batch)
 
+    def _has_admittable_pending_reqs(
+        self, running_batch: ScheduleBatch, *, is_disagg_decode: bool
+    ) -> bool:
+        """Whether queued requests need outer-loop admission (retraction, free slot, or KV room)."""
+        max_reqs = getattr(self, "max_running_requests", None)
+        has_free_slot = (
+            max_reqs is None or max_reqs <= 0 or len(running_batch.reqs) < max_reqs
+        )
+        if is_disagg_decode:
+            if len(getattr(self.disagg_decode_prealloc_queue, "retracted_queue", ())) > 0:
+                return True
+            return has_free_slot and (
+                len(self.waiting_queue) > 0
+                or len(self.disagg_decode_prealloc_queue.queue) > 0
+                or len(self.disagg_decode_transfer_queue.queue) > 0
+            )
+        return len(self.waiting_queue) > 0 and (
+            not running_batch.batch_is_full and has_free_slot
+        )
+
     def _can_continue_decode_burst(
         self,
         batch: Optional[ScheduleBatch],
@@ -3017,14 +3037,6 @@ class Scheduler(
             or self.uocr_runtime is not None
             or self.decode_offload_manager is not None
             or self.chunked_req is not None
-            or len(self.waiting_queue) > 0
-        ):
-            return False
-        if is_disagg_decode and (
-            len(self.disagg_decode_prealloc_queue.queue) > 0
-            or len(getattr(self.disagg_decode_prealloc_queue, "retracted_queue", ()))
-            > 0
-            or len(self.disagg_decode_transfer_queue.queue) > 0
         ):
             return False
         if (
@@ -3037,6 +3049,12 @@ class Scheduler(
         running_batch = self.running_batch
         if running_batch.is_empty() or running_batch.is_prefill_only:
             return False
+
+        if self._has_admittable_pending_reqs(
+            running_batch, is_disagg_decode=is_disagg_decode
+        ):
+            return False
+
         sampling_info = getattr(running_batch, "sampling_info", None)
         penalizer = (
             getattr(sampling_info, "penalizer_orchestrator", None)
@@ -3056,12 +3074,16 @@ class Scheduler(
         )
 
     def _next_continuous_decode_batch(
-        self, running_batch: ScheduleBatch
+        self, running_batch: ScheduleBatch, *, is_disagg_decode: bool = False
     ) -> Optional[ScheduleBatch]:
         finishing_reqs = self._reqs_finishing_inflight(running_batch)
         if finishing_reqs:
             running_batch.filter_batch(reqs_to_exclude=finishing_reqs)
             running_batch.batch_is_full = False
+            if self._has_admittable_pending_reqs(
+                running_batch, is_disagg_decode=is_disagg_decode
+            ):
+                return None
         if running_batch.is_empty():
             running_batch.batch_is_full = False
             return None
@@ -3089,7 +3111,9 @@ class Scheduler(
         while self._can_continue_decode_burst(
             batch, burst_steps, is_disagg_decode=is_disagg_decode
         ):
-            decode_batch = self._next_continuous_decode_batch(self.running_batch)
+            decode_batch = self._next_continuous_decode_batch(
+                self.running_batch, is_disagg_decode=is_disagg_decode
+            )
             if decode_batch is None:
                 break
             self.increment_scheduler_iterations()

@@ -20,6 +20,13 @@ def test_pre_dcomb_and_entry_module_invariants() -> None:
         src = p.read_text(encoding="utf-8")
         ast.parse(src, filename=str(p))
         assert "os.environ" not in src, f"Raw os.environ forbidden in {rel}"
+        if rel == "attn_kernels/entry_exit.py":
+            # Keep Entry Pallas collective_ids disjoint from fp8_lm_head_fused (11..22),
+            # decode_collective_bridges_w8 (40..115), and kernel_a3 (10..265).
+            assert "collective_id=21 " not in src
+            assert "collective_id=22 " not in src
+            assert "collective_id=300 " in src
+            assert "collective_id=301 " in src
 
 
 def test_kernel_d_wpack_p4_1024_interpret_and_hlo_aot() -> None:
@@ -230,7 +237,7 @@ def test_entry_fused_vmem_interpret_and_aot() -> None:
     # TPU7x AOT compile & HLO verification across TP=8 (2x2x1) & TP=16 (2x2x2)
     try:
         for topo_name, tp_ws, t_list in (
-            ("tpu7x=2x2x1", 8, (8192, 16384, 24576)),
+            ("tpu7x=2x2x1", 8, (2048, 8192, 16384, 24576)),
             ("tpu7x=2x2x2", 16, (8192, 24576, 32768)),
         ):
             topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
