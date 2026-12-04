@@ -15139,7 +15139,7 @@ def ragged_paged_attention(
             and "nobq1024" not in prefill_opts
             and _prefill_topk_slices <= 0
             and page_size == 512
-            and max_num_tokens >= 4096
+            and max_num_tokens >= 1024
             and bq_sz == 512
             and (
                 (
@@ -15152,13 +15152,15 @@ def ragged_paged_attention(
                 or (
                     sliding_window is None
                     and bkv_sz == 4096
+                    and (sq_kv_heads == 1 or max_num_tokens >= 4096)
                     and (pages_per_seq * page_size <= 32768 or sq_kv_heads == 1)
                 )
             )
         ):
             bq_sz = 1024
             if sliding_window == 2048 and (
-                not _kv_pack_dense2 or max_num_tokens >= 8192
+                (not _kv_pack_dense2 and max_num_tokens >= 4096)
+                or max_num_tokens >= 8192
             ):
                 bkv_sz = 4096
 
