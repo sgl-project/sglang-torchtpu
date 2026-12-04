@@ -4558,7 +4558,7 @@ def _stationary_q_v2_process(
                                         17,
                                     )
                             else:
-                                grp_n = 4
+                                grp_n = min(4, bq_sz // 128)
 
                                 @pl.loop(
                                     0,

@@ -11681,6 +11681,161 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                     imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
                     self.assertLessEqual(imem_kb, max_imem, f"{tag}: IMEM {imem_kb:.1f}KB > {max_imem:.1f}KB")
 
+    def test_w57_tp8_d2_swa_grp_n_bound_and_bq256_safety(self):
+        """Verify pre-rpa-w57 bounds grp_n = min(4, bq_sz // 128) in _sw9_512_fast:
+        1) Source contract ensures grp_n never exceeds bq_sz // 128 (preventing
+           bo_x2_ref OOB under disable_bounds_checks=True when bq_sz == 256).
+        2) Eager race-detected NaN-poisoned Interpret 0-ULP parity on TP=8 D2 SWA
+           at processed_q_len >= 2048 across bq_sz=256 (sw_bq512 off), bq_sz=512,
+           and bq_sz=1024 partial tails (< 512 rows) with 0x7F KV poison.
+        3) TPU v7 2x2x1 AOT IMEM check on TP=8 D2 SWA (2048 bq=256/512 & 24576)."""
+        import inspect
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import SingleDeviceSharding
+        import numpy as np
+        from unittest.mock import patch
+
+        from sglang_tpu.attention.pallas import (
+            ragged_paged_attention_v3 as rpa_v3_mod,
+        )
+
+        src = inspect.getsource(rpa_v3_mod._stationary_q_v2_process)
+        self.assertIn("grp_n = min(4, bq_sz // 128)", src)
+        self.assertNotIn("grp_n = 4\n", src)
+
+        swa_tp8 = frozenset((
+            "stationary_q_m0_ring_fuse", "skip_empty_cdma", "mixed_s3", "fp8_qk",
+            "mrb3", "sw_short_fuse", "bf16_pop", "sub8_l", "sw2048_fuse",
+            "sw_short_v2", "mk128", "la2", "unroll_up",
+        ))
+        sm_scale = 0.125
+        exp_scale = float(sm_scale / np.log(2.0))
+        interp = pltpu.InterpretParams(
+            dma_execution_mode="eager",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+
+        # Sequence with processed_q_len=2048 and valid_bq_rows=128 (< 4*128) tail,
+        # plus an aligned seq > 2048 to exercise _sw9_512_fast & bq_sz=256/512/1024.
+        qls = [256, 384]
+        kvls = [2304, 2432]  # processed_q_len = 2048 for both; valid tail 256 / 384
+        t_buf = 640  # % 32 == 0
+        pps = 8
+        rng = np.random.default_rng(5700)
+        q_bf_np = np.asarray(jnp.asarray(rng.standard_normal((t_buf, 1024)) * 0.5, jnp.bfloat16))
+        q_f8_np = np.asarray(
+            jnp.clip(
+                jnp.asarray(q_bf_np, jnp.float32) * np.float32(exp_scale),
+                -448.0,
+                448.0,
+            ).astype(jnp.float8_e4m3fn)
+        )
+        kv_j = jax.lax.bitcast_convert_type(
+            jnp.asarray(
+                np.asarray(
+                    jax.lax.bitcast_convert_type(
+                        jnp.asarray(np.clip(rng.standard_normal((t_buf, 256)) * 0.6, -4.0, 4.0), jnp.float8_e4m3fn),
+                        jnp.uint8,
+                    )
+                )
+            ),
+            jnp.float8_e4m3fn,
+        )
+        # Poison unused KV cache pages with 0x7F (float8_e4m3fn NaN) to catch any OOB read.
+        kvc_u8 = np.full((64, 256, 1, 4, 128), 0x7F, dtype=np.uint8)
+        valid_pages = np.asarray(
+            jax.lax.bitcast_convert_type(
+                jnp.asarray(np.clip(rng.standard_normal((16, 256, 1, 4, 128)) * 0.5, -4.0, 4.0), jnp.float8_e4m3fn),
+                jnp.uint8,
+            )
+        )
+        kvc_u8[:16] = valid_pages
+
+        kl = np.zeros((4,), dtype=np.int32)
+        cq = np.zeros((5,), dtype=np.int32)
+        ckv = np.zeros((5,), dtype=np.int32)
+        for i, (ql, kvl) in enumerate(zip(qls, kvls)):
+            kl[i] = kvl
+            cq[i + 1] = cq[i] + ql
+            ckv[i + 1] = ckv[i] + ((kvl + 511) // 512) * 512
+        for i in range(len(qls), 4):
+            cq[i + 1] = cq[len(qls)]
+            ckv[i + 1] = ckv[len(qls)]
+        pi = jnp.arange(4 * pps, dtype=jnp.int32)
+        dist_j = jnp.asarray([0, 0, len(qls)], dtype=jnp.int32)
+        tot_q = sum(qls)
+
+        def _run_case(mb_t, q_arr):
+            return rpa_v3_mod.ragged_paged_attention(
+                q_arr, kv_j, None,
+                jax.lax.bitcast_convert_type(jnp.asarray(kvc_u8.copy()), jnp.float8_e4m3fn),
+                jnp.asarray(kl), pi, jnp.asarray(cq), jnp.asarray(ckv), dist_j, None, None,
+                sm_scale=sm_scale, sliding_window=2048, k_scale=1.0, v_scale=1.0,
+                m_block_sizes=mb_t, _prefill_opts=swa_tp8, _fused_out_pack=2,
+                _kv_pack_dense2=True, _kv_pack_bd4=False, _prepared_inputs=True,
+                _skip_decode=True, _a3_out_layout=True,
+                _a3_out_norm_eps=1e-5, _a3_out_fp8_mult=32.0, _interpret=interp,
+            )
+
+        o_512, _ = _run_case((512, 2048, 256, 512), jnp.asarray(q_f8_np, jnp.float8_e4m3fn))
+        self.assertEqual(int(jnp.sum(jnp.isnan(o_512[:tot_q].astype(jnp.float32)))), 0)
+        u_512 = np.asarray(jax.lax.bitcast_convert_type(o_512[:tot_q], jnp.uint8))
+
+        for tag, mb_c in (
+            ("bq256_bkv2048", (256, 2048, 256, 512)),
+            ("bq1024_bkv4096", (1024, 4096, 256, 512)),
+        ):
+            with self.subTest(interpret_w57=tag):
+                o_c, _ = _run_case(mb_c, jnp.asarray(q_f8_np, jnp.float8_e4m3fn))
+                self.assertEqual(int(jnp.sum(jnp.isnan(o_c[:tot_q].astype(jnp.float32)))), 0)
+                u_c = np.asarray(jax.lax.bitcast_convert_type(o_c[:tot_q], jnp.uint8))
+                self.assertEqual(int(np.count_nonzero(u_c != u_512)), 0, f"{tag} 0-ULP mismatch")
+
+        try:
+            from jax._src import tpu_info as _tpu_info  # noqa: F401
+        except ImportError:
+            self.skipTest("jax._src.tpu_info not available in lightweight CPU venv")
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        tpu_dev = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices[0]
+        sh = SingleDeviceSharding(tpu_dev)
+        with (
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+        ):
+            for tag, q_tok, mb_a, max_imem in (
+                ("tp8_d2_swa_t2048_bq256",  2048,  (256, 2048, 256, 512), 3266.0),
+                ("tp8_d2_swa_t24576_bq512", 24576, (512, 2048, 256, 512), 2950.0),
+            ):
+                with self.subTest(aot_w57=tag):
+                    avals = (
+                        jax.ShapeDtypeStruct((q_tok, 1024), jnp.float8_e4m3fn, sharding=sh),
+                        jax.ShapeDtypeStruct((q_tok, 256), jnp.float8_e4m3fn, sharding=sh),
+                        jax.ShapeDtypeStruct((1032, 256, 1, 4, 128), jnp.float8_e4m3fn, sharding=sh),
+                        jax.ShapeDtypeStruct((64,), jnp.int32, sharding=sh),
+                        jax.ShapeDtypeStruct((64 * 16,), jnp.int32, sharding=sh),
+                        jax.ShapeDtypeStruct((65,), jnp.int32, sharding=sh),
+                        jax.ShapeDtypeStruct((65,), jnp.int32, sharding=sh),
+                        jax.ShapeDtypeStruct((3,), jnp.int32, sharding=sh),
+                    )
+                    fn = jax.jit(
+                        lambda q, kv, c, kl_i, pi_i, cq_i, ckv_i, d: rpa_v3_mod.ragged_paged_attention(
+                            q, kv, None, c, kl_i, pi_i, cq_i, ckv_i, d, None, None,
+                            sm_scale=sm_scale, sliding_window=2048, k_scale=1.0, v_scale=1.0,
+                            m_block_sizes=mb_a, _prefill_opts=swa_tp8, _fused_out_pack=2,
+                            _prepared_inputs=True, _skip_decode=True, _a3_out_layout=True,
+                            _a3_out_norm_eps=1e-5, _a3_out_fp8_mult=32.0, _kv_pack_dense2=True,
+                        ),
+                        donate_argnums=(2,),
+                    )
+                    comp = fn.trace(*avals).lower(lowering_platforms=("tpu",)).compile()
+                    imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
+                    self.assertLessEqual(imem_kb, max_imem, f"{tag}: IMEM {imem_kb:.1f}KB > {max_imem:.1f}KB")
+
 
 if __name__ == "__main__":
     unittest.main()
