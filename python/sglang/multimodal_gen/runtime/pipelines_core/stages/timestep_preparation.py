@@ -16,6 +16,9 @@ import torch
 
 from sglang.multimodal_gen.configs.utils import optional_positive_finite_float
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
+from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import (
+    FlowUniPCMultistepScheduler,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     get_or_create_request_scheduler,
 )
@@ -128,7 +131,10 @@ class TimestepPreparationStage(PipelineStage):
         # The request's flow shift is set_timesteps' shift, unless the pipeline
         # passes its own above. A scheduler that takes no shift, or ignores it
         # for a resolution-dependent one, refuses it; so does the flow-match
-        # Euler scheduler a rollout request maps the serving one to.
+        # Euler scheduler a rollout request maps the serving one to. UniPC
+        # spaces the steps over the sigma range its constructor derives from
+        # its own shift, so the request gets one built at the request's shift:
+        # the schedule of a server started at that shift.
         flow_shift = optional_positive_finite_float(batch.flow_shift, "flow_shift")
         if flow_shift is not None and "shift" not in extra_set_timesteps_kwargs:
             if "shift" not in inspect.signature(
@@ -142,6 +148,13 @@ class TimestepPreparationStage(PipelineStage):
                     f"({type(scheduler).__name__}) takes no per-request shift"
                 )
             extra_set_timesteps_kwargs["shift"] = flow_shift
+            if (
+                isinstance(scheduler, FlowUniPCMultistepScheduler)
+                and flow_shift != scheduler.config.shift
+            ):
+                scheduler = type(scheduler).from_config(
+                    scheduler.config, shift=flow_shift
+                )
 
         # Handle custom timesteps or sigmas
         if timesteps is not None and sigmas is not None:

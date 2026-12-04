@@ -1,9 +1,9 @@
 """Per-request ``flow_shift`` and ``boundary_ratio`` through the shared interfaces:
 ``SamplingParams`` validates both and the Wan2.2 A14B configs take
-``boundary_ratio`` from a video request, ``TimestepPreparationStage`` passes a
-request's ``flow_shift`` to the scheduler (or refuses it where the scheduler
-takes none), and ``DenoisingStage._handle_boundary_ratio`` moves the expert
-switch."""
+``boundary_ratio`` from a video request, ``TimestepPreparationStage`` gives a
+request's ``flow_shift`` the schedule of a server started at it (or refuses it
+where the scheduler takes none), and ``DenoisingStage._handle_boundary_ratio``
+moves the expert switch."""
 
 import unittest
 from types import SimpleNamespace
@@ -63,19 +63,24 @@ def _stage(scheduler=None, extra=()):
         )
 
 
-def _timesteps(stage, **kwargs):
+def _prepare(stage, **kwargs):
     batch = _request(num_inference_steps=40, **kwargs)
     with patch.object(
         module, "get_local_torch_device", return_value=torch.device("cpu")
     ):
         stage.forward(batch, _ARGS)
-    return batch.timesteps
+    return batch
 
 
-def _unipc_timesteps(shift):
-    scheduler = FlowUniPCMultistepScheduler(shift=_SERVER_SHIFT)
-    scheduler.set_timesteps(40, device="cpu", shift=shift)
-    return scheduler.timesteps
+def _timesteps(stage, **kwargs):
+    return _prepare(stage, **kwargs).timesteps
+
+
+def _server_schedule(shift):
+    """The timesteps and sigmas of a server started at ``shift``."""
+    scheduler = FlowUniPCMultistepScheduler(shift=shift)
+    scheduler.set_timesteps(40, device="cpu")
+    return scheduler.timesteps, scheduler.sigmas
 
 
 class TestWan22RequestOverrides(CustomTestCase):
@@ -128,22 +133,40 @@ class TestWan22RequestOverrides(CustomTestCase):
 
     def test_timesteps_follow_the_request_flow_shift(self):
         stage = _stage()
-        default = _timesteps(stage)
-        self.assertTrue(torch.equal(default, _unipc_timesteps(None)))
-        # A request for 12.0, the server's shift, gets the same schedule bit for bit.
-        self.assertTrue(torch.equal(_timesteps(stage, flow_shift=12.0), default))
-        shifted = _timesteps(stage, flow_shift=5.0)
-        self.assertTrue(torch.equal(shifted, _unipc_timesteps(5.0)))
-        self.assertFalse(torch.equal(shifted, default))
+        default = _prepare(stage)
+        self.assertIs(default.scheduler, stage.scheduler)
+        timesteps, sigmas = _server_schedule(_SERVER_SHIFT)
+        self.assertTrue(torch.equal(default.timesteps, timesteps))
+        self.assertTrue(torch.equal(default.scheduler.sigmas, sigmas))
+        # A request for 12.0, the server's shift, gets the same schedule bit for
+        # bit, from the server's scheduler.
+        batch = _prepare(stage, flow_shift=12.0)
+        self.assertIs(batch.scheduler, stage.scheduler)
+        self.assertTrue(torch.equal(batch.timesteps, timesteps))
+        self.assertTrue(torch.equal(batch.scheduler.sigmas, sigmas))
+        # Another shift gets the schedule of a server started at it, bit for bit.
+        for flow_shift in (5.0, 3.0):
+            with self.subTest(flow_shift=flow_shift):
+                batch = _prepare(stage, flow_shift=flow_shift)
+                timesteps, sigmas = _server_schedule(flow_shift)
+                self.assertTrue(torch.equal(batch.timesteps, timesteps))
+                self.assertTrue(torch.equal(batch.scheduler.sigmas, sigmas))
+                self.assertFalse(torch.equal(batch.timesteps, default.timesteps))
         # The request's shift does not stay with the scheduler.
-        self.assertTrue(torch.equal(_timesteps(stage), default))
+        self.assertTrue(torch.equal(_timesteps(stage), default.timesteps))
+        self.assertEqual(stage.scheduler.config.shift, _SERVER_SHIFT)
         # An int is the same shift as its float.
-        self.assertTrue(torch.equal(_timesteps(stage, flow_shift=5), shifted))
+        self.assertTrue(
+            torch.equal(_timesteps(stage, flow_shift=5), _server_schedule(5.0)[0])
+        )
 
     def test_a_pipeline_shift_argument_takes_precedence(self):
+        # The pipeline's shift goes to the server's scheduler as it is.
         stage = _stage(extra=[lambda batch, server_args: ("shift", 3.0)])
+        scheduler = FlowUniPCMultistepScheduler(shift=_SERVER_SHIFT)
+        scheduler.set_timesteps(40, device="cpu", shift=3.0)
         self.assertTrue(
-            torch.equal(_timesteps(stage, flow_shift=5.0), _unipc_timesteps(3.0))
+            torch.equal(_timesteps(stage, flow_shift=5.0), scheduler.timesteps)
         )
 
     def test_a_scheduler_that_takes_no_shift_refuses_a_request_flow_shift(self):
