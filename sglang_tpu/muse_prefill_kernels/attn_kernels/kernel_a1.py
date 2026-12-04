@@ -6171,8 +6171,20 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             t_blk = 1024
             num_q_slots = min(max_q_slots, 8)
             wg_one_buf = True
-        elif is_fp8_q and c_k == 1024 and tp_deg <= 8 and vmem_limit_mb >= 62:
-            t_blk = 1024
+        elif (
+            is_fp8_q
+            and tp_deg == 8
+            and c_k == 1536
+            and k_dim <= 8192
+            and k_dim % 8 == 0
+            and q_size % 128 == 0
+            and vmem_limit_mb >= 62
+        ):
+            t_blk = 768
+            num_q_slots = min(max_q_slots, 8)
+            wg_one_buf = True
+        elif is_fp8_q and c_k in (512, 1024) and tp_deg <= 8 and vmem_limit_mb >= 62:
+            t_blk = c_k
             num_q_slots = min(max_q_slots, 8)
         elif c_k >= 1024 and c_k % 512 == 0 and vmem_limit_mb >= 62:
             t_blk = 512
@@ -6198,7 +6210,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         and vmem_limit_mb >= 62
     ):
         t_blk = 2048
-        num_q_slots = min(max_q_slots, 8)
+        num_q_slots = min(max_q_slots, 12 if c_k >= 4096 else 8)
     elif (
         is_fp8_q
         and c_k == 3072
@@ -6209,6 +6221,16 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     ):
         t_blk = 3072
         num_q_slots = min(max_q_slots, 4 if use_rope else 6)
+    elif (
+        is_fp8_q
+        and c_k == 1536
+        and h_kv_local == 1
+        and tp_deg == 16
+        and k_dim <= 8192
+        and vmem_limit_mb >= 62
+    ):
+        t_blk = 1536
+        num_q_slots = min(max_q_slots, tp_deg)
     elif (
         ((is_fp8_q and c_k >= 1024) or c_k >= 2048)
         and c_k % 1024 == 0
@@ -6279,12 +6301,12 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     sub_n_tp16_256 = bool(
         is_fp8_q
         and tp_deg == 16
-        and c_k >= 1024
+        and c_k >= 512
         and q_size >= 256
         and q_size % 256 == 0
     )
     sub_n_tp8_512 = bool(
-        wg_one_buf
+        (wg_one_buf or (is_fp8_q and tp_deg == 8 and c_k == 512))
         and q_size >= 512
         and q_size % 512 == 0
     )
@@ -6309,6 +6331,8 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     )
     if inline_gate:
         tm_gate = tm_eff
+    elif sub_n_gate == 512 and t_blk == 512:
+        tm_gate = 512
     elif sub_n_gate > 0:
         tm_gate = 256 if t_blk % 256 == 0 else 128
     elif grid_idx_outer and t_blk % 512 == 0:
