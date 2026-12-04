@@ -1113,12 +1113,9 @@ class MuseMegakernel(torch.nn.Module):
                     f"multiples of {align} tokens (tpu_compile_tokens)"
                 )
             # prefill/sptp runs every sequence through one MIXED pass (no DECODE pass)
-            if self.moe_mode != "ep" and (
-                mode.is_mixed() or forward_batch.mix_verify_width > 1
-            ):
+            if self.moe_mode != "ep" and mode.is_mixed():
                 raise NotImplementedError(
-                    f"prefill/sptp runs pure extend batches, got {mode} "
-                    f"(mix_verify_width {forward_batch.mix_verify_width})"
+                    f"prefill/sptp runs pure extend batches, got {mode}"
                 )
             return True
         return False
