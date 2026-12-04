@@ -53,8 +53,9 @@ def _megakernel(*, prefill=True, tp=8, qblock=0, expert_group=0):
     )
 
 
-def _batch(mode, mix_verify_width=1):
-    return SimpleNamespace(forward_mode=mode, mix_verify_width=mix_verify_width)
+def _batch(mode):
+    # Only fields ForwardBatch has: reading any other field must fail here, not on TPU.
+    return SimpleNamespace(forward_mode=mode)
 
 
 class TestMusePrefillDispatch(CustomTestCase):
@@ -68,9 +69,8 @@ class TestMusePrefillDispatch(CustomTestCase):
 
     def test_sptp_runs_pure_extend_batches(self):
         mk = _megakernel(prefill=True)
-        for batch in (_batch(ForwardMode.MIXED), _batch(ForwardMode.EXTEND, 4)):
-            with self.assertRaises(NotImplementedError):
-                ops.MuseMegakernel.handles(mk, batch, 4096)
+        with self.assertRaises(NotImplementedError):
+            ops.MuseMegakernel.handles(mk, _batch(ForwardMode.MIXED), 4096)
 
     def test_decode_and_verify_keep_the_decode_megakernel_rule(self):
         mk = _megakernel(prefill=True)
