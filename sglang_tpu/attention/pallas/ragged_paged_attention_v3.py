@@ -5769,8 +5769,16 @@ def _stationary_q_v2_process(
                 and sliding_window is None
                 and use_causal_mask
             )
+            # Only blocks strictly before kv_q_gap live in kv_cache before S2 runs;
+            # intra-chunk blocks (bkv_idx >= written_bkv_end) must run dense via bnew_kv_ref.
+            written_bkv_end = jnp.maximum(kv_len - q_len, 0) // bkv_sz
+            max_sparse_bkv_end = jnp.minimum(end_bkv_idx, written_bkv_end)
             tail_bkv_start = (
-                jnp.clip(processed_q_len // bkv_sz, start_bkv_idx, end_bkv_idx)
+                jnp.clip(
+                    jnp.minimum(processed_q_len // bkv_sz, max_sparse_bkv_end),
+                    start_bkv_idx,
+                    end_bkv_idx,
+                )
                 if use_prefix_fast
                 else start_bkv_idx
             )
@@ -5941,7 +5949,7 @@ def _stationary_q_v2_process(
                 tail_g8_active = (
                     jnp.logical_and(
                         tail_bkv_start > start_bkv_idx,
-                        tail_bkv_start < end_bkv_idx,
+                        tail_bkv_start < max_sparse_bkv_end,
                     )
                     if use_tail_g8_sparse
                     else jnp.bool_(False)
@@ -6710,7 +6718,10 @@ def _stationary_q_v2_process(
                                         loc_unm_hi,
                                     )
                                     do_tail_tk = jnp.logical_and(
-                                        bkv_idx > start_bkv_idx,
+                                        jnp.logical_and(
+                                            bkv_idx > start_bkv_idx,
+                                            bkv_idx < written_bkv_end,
+                                        ),
                                         dense_unm_lo >= prefix_topk_slices,
                                     )
 
@@ -7179,6 +7190,7 @@ def _prefix_score_kernel(
             processed_q_len = kv_q_gap + bq_idx * actual_bq_sz
             effective_kv_len = jnp.minimum(kv_len, processed_q_len + actual_bq_sz)
             end_bkv_idx = cdiv(effective_kv_len, bkv_sz)
+            k1_end_bkv = jnp.minimum(end_bkv_idx, kv_q_gap // bkv_sz)
             valid_bq_rows = jnp.clip(q_len - bq_idx * actual_bq_sz, 0, actual_bq_sz)
             valid_qgrps = cdiv(valid_bq_rows, q_grp_sz)
             last_qgrp_start = (
@@ -7198,10 +7210,10 @@ def _prefix_score_kernel(
                         cdiv(jnp.maximum(last_qgrp_start - tail_thresh + 1, 0), bkv_sz),
                     ),
                     0,
-                    end_bkv_idx,
+                    k1_end_bkv,
                 )
                 if tail_thresh > 0
-                else jnp.clip(last_qgrp_start // bkv_sz, 0, end_bkv_idx)
+                else jnp.clip(last_qgrp_start // bkv_sz, 0, k1_end_bkv)
             )
 
             @pl.when((tail_bkv_start > bkv_start_k1) & (valid_qgrps > 0))
