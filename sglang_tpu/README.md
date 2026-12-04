@@ -320,7 +320,9 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   prefix-then-target resumable attention, pair-swap RoPE, prompt tokens padded
   to 256, spmd-safe regional blocks) and `wan_animate_2.py` (Wan-Animate-2's
   flex in-context attention as flash-kernel calls, one compiled graph for every
-  block); worker init also
+  block), `glm_image_ar.py` and
+  `glm_image_dit.py` (GLM-Image's prior tokens on a static KV cache, its glyph
+  rows padded to power-of-two buckets); worker init also
   registers srt's ATen fallbacks (`patches._register_aten_fallbacks`, e.g.
   `logaddexp`).
 
