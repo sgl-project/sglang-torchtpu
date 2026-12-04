@@ -522,6 +522,9 @@ class TpuEnvs:
     # Pipeline-parallel prefill chunking
     SGLANG_TPU_PP_DYNAMIC_CHUNKS = EnvBool(True)
     SGLANG_TPU_PP_CHUNK_SLACK = EnvFloat(0.1)
+    # Divisor multiplier for the per-step prefill share while the pending work is under
+    # one full step per stage; 1 spreads it over one step per stage, 2 over two.
+    SGLANG_TPU_PP_CHUNK_SPREAD = EnvFloat(2.0)
     # A fixed step target in ms, raised to the prefix-free top-bucket step when
     # that is slower; unset sizes it from the top bucket plus the slack. A fixed
     # target also makes the quarter-step chunk floor count the tokens already in
