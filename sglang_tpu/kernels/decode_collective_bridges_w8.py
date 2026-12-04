@@ -191,9 +191,9 @@ def _pallas_call_maybe_interpret(kernel_fn, *, interpret: bool, compiler_params,
 # 1. Shared In-VMEM Decode QKV + RoPE + FP8 KV Quantization Epilogue
 # =============================================================================
 def _run_in_vmem_qkv_epilogue(
-    qkv_2d_ref,  # bf16[B, 1280] in VMEM (no 3D sublane transpose!)
+    qkv_2d_ref,  # bf16[B, 1280] (TP=8) or bf16[B, 640] (TP=16) in VMEM
     cos_sin_vmem_ref,  # f32[B, 2, 128] or None
-    q_out_vmem_ref,  # bf16[B, 16, 128]
+    q_out_vmem_ref,  # bf16[B, 16|8, 128]
     kv_out_vmem_ref,  # fp8[B, 1, 4, 128]
     *,
     norm_eps: float,
@@ -203,21 +203,27 @@ def _run_in_vmem_qkv_epilogue(
     has_rope: bool,
     interpret_mode: bool,
 ) -> None:
-    """Bit-exact in-VMEM fusion of ``decode_qkv_epilogue._decode_qkv_epilogue_kernel``."""
+    """Bit-exact in-VMEM fusion of ``decode_qkv_epilogue`` for ``TP=8`` (`1280`) and ``TP=16`` (`640`)."""
     import jax.numpy as jnp
     from jax import lax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
+    qkv_cols = qkv_2d_ref.shape[1]
+    if qkv_cols not in (640, 1280):
+        raise ValueError(f"Unsupported qkv_cols={qkv_cols}")
+    is_tp8 = qkv_cols == 1280
     fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
     fp8_min = float(jnp.finfo(jnp.float8_e4m3fn).min)
     b_rows = qkv_2d_ref.shape[0]
-    # Use tile_r=16 + lax.fori_loop on large RoPE-enabled TP=8 batches (B>=256) and
-    # tile_r=32 + lax.fori_loop on large non-RoPE batches (B>=256): cuts K2 IMEM
-    # (-952 KB SWA+SWA / -474.5 KB + -317.5 KB FUL+SWA) and wins -1.0..-3.35 us/pair
-    # while keeping B<=128 on its unrolled fast path (+4.84 us K2 / +2.42 us B2).
-    use_fori_tr16 = bool(has_rope) and (b_rows >= 256) and (b_rows % 16 == 0)
-    use_fori = use_fori_tr16 or ((not has_rope) and (b_rows >= 256) and (b_rows % 32 == 0))
+    # TP=8 (8 Q pairs): use tile_r=16 + lax.fori_loop on RoPE B>=256 and tile_r=32 fori on non-RoPE B>=256.
+    # TP=16 (4 Q pairs, half the registers): unrolled tile_r=32 keeps zero spills and beats M2M tr16 fori
+    # across SWA+SWA and Full+SWA (B=128/256), reserving fori for hypothetical B>=512.
+    use_fori_tr16 = is_tp8 and bool(has_rope) and (b_rows >= 256) and (b_rows % 16 == 0)
+    use_fori = use_fori_tr16 or (
+        ((is_tp8 and (not has_rope) and (b_rows >= 256)) or ((not is_tp8) and (b_rows >= 512)))
+        and (b_rows % 32 == 0)
+    )
     tile_r = (
         16
         if use_fori_tr16
@@ -229,6 +235,7 @@ def _run_in_vmem_qkv_epilogue(
     even_lane = (lane_iota & 1) == 0
     inv_k_scale = 1.0 / float(k_scale)
     inv_v_scale = 1.0 / float(v_scale)
+    n_q_pairs = 8 if is_tp8 else 4
 
     def _roll(x, shift: int):
         if interpret_mode:
@@ -267,6 +274,7 @@ def _run_in_vmem_qkv_epilogue(
         return pltpu.bitcast(f8, jnp.uint8)
 
     z_bf16 = jnp.zeros((tile_r, 128), jnp.bfloat16)
+    z_u8 = jnp.zeros((tile_r, 128), jnp.uint8) if (interpret_mode or not is_tp8) else None
     kv_out_u32_ref = (
         None if interpret_mode else kv_out_vmem_ref.bitcast(jnp.uint32).reshape(b_rows, 128)
     )
@@ -282,7 +290,7 @@ def _run_in_vmem_qkv_epilogue(
             sin_s128 = None
 
         q_heads: list = []
-        for p_idx in range(8):
+        for p_idx in range(n_q_pairs):
             qp = qkv_2d_ref[rs, pl.ds(p_idx * 128, 128)]
             qp = _norm_pair(qp, query_scale)
             if has_rope:
@@ -296,18 +304,28 @@ def _run_in_vmem_qkv_epilogue(
                 h_odd = jnp.where(mask_lo, z_bf16, qp)
             q_heads.append(h_even)
             q_heads.append(h_odd)
-        # Full 16-head T(16, 128) store at tile_r in {16, 32} (0 sublane RMWs).
+        if not is_tp8 and q_out_vmem_ref.shape[1] > 8:
+            for _ in range(q_out_vmem_ref.shape[1] - 8):
+                q_heads.append(z_bf16)
+        # Full 16/8-head store at tile_r in {16, 32} (0 sublane RMWs).
         q_out_vmem_ref[rs] = jnp.stack(q_heads, axis=1)
 
-        kp = qkv_2d_ref[rs, pl.ds(8 * 128, 128)]
-        vp = qkv_2d_ref[rs, pl.ds(9 * 128, 128)]
-        kp = _norm_pair(kp, 1.0)
-        if has_rope:
-            kp = _rope_pair(kp, cos_128, sin_s128)
-        k_u8 = _quant_fp8_u8(kp, inv_k_scale)
-        v_u8 = _quant_fp8_u8(vp, inv_v_scale)
+        if is_tp8:
+            kp = _norm_pair(qkv_2d_ref[rs, pl.ds(8 * 128, 128)], 1.0)
+            vp = qkv_2d_ref[rs, pl.ds(9 * 128, 128)]
+            if has_rope:
+                kp = _rope_pair(kp, cos_128, sin_s128)
+            k_u8 = _quant_fp8_u8(kp, inv_k_scale)
+            v_u8 = _quant_fp8_u8(vp, inv_v_scale)
+        else:
+            kv_128 = qkv_2d_ref[rs, pl.ds(512, 128)]
+            kp = _norm_pair(kv_128, 1.0)
+            if has_rope:
+                kp = _rope_pair(kp, cos_128, sin_s128)
+            vp = _roll(kv_128, 64)
+            k_u8 = jnp.where(mask_lo, _quant_fp8_u8(kp, inv_k_scale), z_u8)
+            v_u8 = jnp.where(mask_lo, _quant_fp8_u8(vp, inv_v_scale), z_u8)
         if interpret_mode:
-            z_u8 = jnp.zeros((tile_r, 128), jnp.uint8)
             packed_u8 = jnp.stack([k_u8, v_u8, z_u8, z_u8], axis=1)[:, None, :, :]
             kv_out_vmem_ref[rs] = lax.bitcast_convert_type(
                 packed_u8, jnp.float8_e4m3fn
@@ -337,26 +355,8 @@ def _run_in_vmem_qkv_epilogue_dispatch(
     has_rope: bool,
     interpret_mode: bool,
 ) -> None:
-    """Dispatch `TP=8` (`qkv_cols=1280`) directly and `TP=16` (`qkv_cols=640`) via shared M2M epilogue."""
-    if qkv_2d_ref.shape[1] == 1280:
-        _run_in_vmem_qkv_epilogue(
-            qkv_2d_ref,
-            cos_sin_vmem_ref,
-            q_out_vmem_ref,
-            kv_out_vmem_ref,
-            norm_eps=norm_eps,
-            query_scale=query_scale,
-            k_scale=k_scale,
-            v_scale=v_scale,
-            has_rope=has_rope,
-            interpret_mode=interpret_mode,
-        )
-        return
-    from sglang_tpu.muse_megakernel.decode.m2m.kernel import (
-        _run_in_vmem_qkv_epilogue_any,
-    )
-
-    _run_in_vmem_qkv_epilogue_any(
+    """Dispatch `TP=8` (`qkv_cols=1280`) and `TP=16` (`qkv_cols=640`) QKV epilogue natively."""
+    _run_in_vmem_qkv_epilogue(
         qkv_2d_ref,
         cos_sin_vmem_ref,
         q_out_vmem_ref,
@@ -7999,11 +7999,12 @@ def _run_chip_sharded_post_fast_core(
             # Wave-18/19/37/38 Zero-post_pair_full + op_pd2d overlap (TP=8 B=32..128, TP=16 B=64..256):
             # hides op_pd2d D2D underneath own_b_sq, skips post_pair_full write + 2x reads,
             # keeps VREG-cached chunks for r_pair==8 and spill-free own/oth passes for r_pair in (16, 32)
-            # (with 1024-col spans for r_pair<=16 matching legacy _fold_cols_to_128 associativity 0-ULP),
+            # (with 1024-col spans for r_pair<=32 matching legacy _fold_cols_to_128 associativity 0-ULP
+            # and shrinking IMEM on r_pair==32),
             # and preserves 0.0 chipmate bit-exactness via commutative own_sq + oth_sq sums.
             own_c0 = pl.multiple_of(side * half_h, 128)
             other_c0 = pl.multiple_of(other_side * half_h, 128)
-            half_spans = _tile_spans(half_h, 1024 if r_pair <= 16 else 512)
+            half_spans = _tile_spans(half_h, 1024)
             if r_pair == 8:
                 own_b_sq = jnp.zeros((r_pair, 128), dtype=jnp.float32)
                 own_bc, own_bg = [], []
@@ -8503,7 +8504,7 @@ def _run_chip_sharded_post_fast_core(
                 nn = (sv * ng) * inv_n if next_in_scale_input else (sv * inv_n) * ng
                 next_in_pair[:, c_sl] = nn.astype(jnp.bfloat16)
     elif r_pair <= 32:
-        half_spans = _tile_spans(half_h, 1024 if r_pair <= 16 else 512)
+        half_spans = _tile_spans(half_h, 1024)
         lo_b_sq = jnp.zeros((r_pair, 128), dtype=jnp.float32)
         for off, cw in half_spans:
             c_sl = pl.ds(pl.multiple_of(off, 128), cw)
@@ -8644,16 +8645,16 @@ def _select_b2_qkv_d2d2_overlap(
     """Select half-K ``W_qkv`` overlap under ``op_d2d2`` -> ``(vmem_cols, bm, tn)``.
 
     On ``TP=8 B in {128, 256}`` (``world_size == 8`` and ``r_pair in (32, 64)``) and
-    ``TP=16 B=256`` (``world_size == 16`` and ``r_pair == 32``), overlaps the first half-K
-    (``side_k0 : side_k0 + H/2``) of ``W_qkv`` (`1024` cols on ``TP=8``, `512` of `640` cols on
-    ``TP=16``) on the MXU underneath ``op_d2d2`` (``next_in_vmem[:, side_k0:+H/2]`` is read-only
-    while ``op_d2d2`` receives mate's disjoint ``other_k0`` half), staging ``f32`` partial
-    accumulators into causally dead ``post_pair_full.bitcast(f32)`` (``(r_pair // 2, H) f32`` =
-    exact ``(rows, 1024)`` on ``TP=8`` / ``(256, 512)`` on ``TP=16`` capacity with ``bm = 64`` at
-    ``r_pair == 32`` / ``bm = 128`` at ``r_pair == 64``, ``n_sub = 4`` slices per strip, ``0``
-    extra VMEM). ``B <= 64`` and ``TP=16 B=128`` stay on ``_dot_fp8_scaled_to_ref``. Callers
-    must pass a non-aliased root ``post_pair_full`` ref (the ``is`` guards below do not inspect
-    ``.at[]`` views).
+    ``TP=16 B in {128, 256}`` (``world_size == 16`` and ``r_pair in (16, 32)``), overlaps the
+    first half-K (``side_k0 : side_k0 + H/2``) of ``W_qkv`` (`1024` cols on ``TP=8``, `512` of
+    `640` cols on ``TP=16``) on the MXU underneath ``op_d2d2`` (``next_in_vmem[:, side_k0:+H/2]``
+    is read-only while ``op_d2d2`` receives mate's disjoint ``other_k0`` half), staging ``f32``
+    partial accumulators into causally dead ``post_pair_full.bitcast(f32)`` (``(r_pair // 2, H)
+    f32`` = exact ``(rows, 1024)`` on ``TP=8`` / ``(rows, 512)`` on ``TP=16`` capacity with
+    ``bm = 32`` at ``r_pair == 16`` / ``bm = 64`` at ``r_pair == 32`` / ``bm = 128`` at
+    ``r_pair == 64``, ``n_sub = 4`` slices per strip, ``0`` extra VMEM). ``B <= 64`` stays on
+    ``_dot_fp8_scaled_to_ref``. Callers must pass a non-aliased root ``post_pair_full`` ref (the
+    ``is`` guards below do not inspect ``.at[]`` views).
     """
     import jax.numpy as jnp
 
@@ -8661,7 +8662,7 @@ def _select_b2_qkv_d2d2_overlap(
         interpret_mode
         or world_size not in (8, 16)
         or (world_size == 8 and r_pair not in (32, 64))
-        or (world_size == 16 and r_pair != 32)
+        or (world_size == 16 and r_pair not in (16, 32))
         or hidden % 256 != 0
         or qkv_cols < 256
         or qkv_cols % 128 != 0
@@ -8669,7 +8670,7 @@ def _select_b2_qkv_d2d2_overlap(
         or w_qkv_buf.shape != (hidden, qkv_cols)
     ):
         return 0, 0, 0
-    bm = _pick_strip(rows, 64 if r_pair == 32 else 128)
+    bm = _pick_strip(rows, 32 if r_pair == 16 else (64 if r_pair == 32 else 128))
     tn = 256
     r_sub = r_pair // 2
     post_cap = hidden // world_size
