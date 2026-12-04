@@ -94,6 +94,24 @@ class TestMuseSparkExpertQuantConfig(CustomTestCase):
             with self.subTest(experts=experts):
                 self.assertEqual(_uses_quantized_experts(nvfp4, experts), quantized)
 
+    def test_nvfp4_moe_method_reports_runner_backend(self):
+        """FusedMoE reads get_moe_runner_backend() right after create_moe_runner;
+        the TPU NVFP4 method never set the backend it returns (AttributeError)."""
+        from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+        from sglang.srt.layers.quantization import modelopt_quant
+
+        nvfp4 = TpuModelOptCompatibleFp4Config.from_config(
+            {"quant_algo": "NVFP4", "group_size": 16}
+        )
+        method = modelopt_quant.TpuModelOptNvFp4FusedMoEMethod(nvfp4)
+        backend = MoeRunnerBackend.PALLAS_TPU_FUSED_RS
+        with patch.object(
+            modelopt_quant, "get_moe_runner_backend", return_value=backend
+        ):
+            method.create_moe_runner(torch.nn.Module(), MoeRunnerConfig())
+        self.assertIs(method.get_moe_runner_backend(torch.nn.Module()), backend)
+
 
 class TestMuseSparkSlotCombine(CustomTestCase):
     def test_expert_tp_sums_partial_outputs_before_the_norm(self):
