@@ -925,8 +925,22 @@ def _route_vertical_lane_parallel(
         )
         return jnp.concatenate([lo, hi], axis=1)
 
+    bias_lo_T = jnp.transpose(jnp.broadcast_to(bias_row[:, :128], (128, 128)))
+    bias_hi_T = jnp.transpose(jnp.broadcast_to(bias_row[:, 128:], (128, 128)))
+
     def _score_vertical_chunk(t0: int, chunk_rows: int):
-        ct_lo, ct_hi = _load_256x128(t0, chunk_rows, True)
+        st_lo, st_hi = _load_256x128(t0, chunk_rows, False)
+        if chunk_rows < 128:
+            pad_T = jnp.where(
+                lax.broadcasted_iota(jnp.int32, (128, 128), 1) < chunk_rows,
+                jnp.float32(0.0),
+                neg_inf,
+            )
+            ct_lo = st_lo + bias_lo_T + pad_T
+            ct_hi = st_hi + bias_hi_T + pad_T
+        else:
+            ct_lo = st_lo + bias_lo_T
+            ct_hi = st_hi + bias_hi_T
         c0, c1 = ct_lo[:64, :], ct_lo[64:, :]
         c2, c3 = ct_hi[:64, :], ct_hi[64:, :]
         del ct_lo, ct_hi
@@ -952,7 +966,6 @@ def _route_vertical_lane_parallel(
             c3 = jnp.where((e_base + 192) == best, neg_inf, c3)
         del c0, c1, c2, c3
 
-        st_lo, st_hi = _load_256x128(t0, chunk_rows, False)
         s0, s1 = st_lo[:64, :], st_lo[64:, :]
         slot_ws = [
             jnp.sum(
@@ -1053,29 +1066,21 @@ def _route_vertical_lane_parallel(
         del ht0, ht1, ht2, ht3
         return slot_bests, slot_ws, keep_flags, None, None, tot_chunk, None, None
 
-    def _apply_fmask_to_chunk(slot_bests, keep_flags, drop_flags, fm_lo, fm_hi, drop_tail=None, tm_lo=None, tm_hi=None):
+    def _lookup_fmask_1d(b_T, words_16):
+        b_w = b_T >> jnp.int32(4)
+        b_bit = jnp.int32(1) << (b_T & jnp.int32(15))
+        acc_w = words_16[0]
+        for wi in range(1, 16):
+            acc_w = jnp.where(b_w == wi, words_16[wi], acc_w)
+        return (acc_w & b_bit) != 0
+
+    def _apply_fmask_to_chunk(slot_bests, keep_flags, drop_flags, fm_words, _unused_hi, drop_tail=None, tm_words=None, _unused_thi=None):
         eff_min_s = 1 if isinstance(eff_free_ms, jax.Array) else max(1, int(eff_free_ms))
         for s in range(eff_min_s, topk):
             b_T = slot_bests[s]
-            freed_T = jnp.any(
-                ((e_base == b_T) & fm_lo[:64, :])
-                | (((e_base + 64) == b_T) & fm_lo[64:, :])
-                | (((e_base + 128) == b_T) & fm_hi[:64, :])
-                | (((e_base + 192) == b_T) & fm_hi[64:, :]),
-                axis=0,
-                keepdims=True,
-            )
-            drop_s = drop_flags[s] & freed_T
-            if drop_tail is not None and tm_lo is not None and tm_hi is not None:
-                freed_t_T = jnp.any(
-                    ((e_base == b_T) & tm_lo[:64, :])
-                    | (((e_base + 64) == b_T) & tm_lo[64:, :])
-                    | (((e_base + 128) == b_T) & tm_hi[:64, :])
-                    | (((e_base + 192) == b_T) & tm_hi[64:, :]),
-                    axis=0,
-                    keepdims=True,
-                )
-                drop_s = drop_s | (drop_tail[s] & freed_t_T)
+            drop_s = drop_flags[s] & _lookup_fmask_1d(b_T, fm_words)
+            if drop_tail is not None and tm_words is not None:
+                drop_s = drop_s | (drop_tail[s] & _lookup_fmask_1d(b_T, tm_words))
             keep_flags[s] = keep_flags[s] & (~drop_s)
 
     def _pack_vertical_chunk(t0: int, chunk_rows: int, slot_bests, slot_ws, keep_flags):
@@ -1130,21 +1135,30 @@ def _route_vertical_lane_parallel(
         )
         fmask = bmask if tmask is None else (bmask | tmask)
         counts_acc = jnp.where(fmask, jnp.int32(0), tot_all)
-        fm_lo = jnp.transpose(
-            jnp.broadcast_to(bmask[:, :128].astype(jnp.int32), (128, 128))
-        ) != 0
-        fm_hi = jnp.transpose(
-            jnp.broadcast_to(bmask[:, 128:].astype(jnp.int32), (128, 128))
-        ) != 0
+        col_iota = lax.broadcasted_iota(jnp.int32, (1, 128), 1)
+
+        def _pack_16_words(mask_256):
+            # Pack 256-expert boolean free mask into 16 (1, 128) 16-bit int32 bitmask words
+            # so per-token lookups run on (1, 128) vectors with 0 (64, 128) reductions.
+            m_lo = mask_256[:, :128]
+            m_hi = mask_256[:, 128:]
+            words = []
+            for wi in range(16):
+                half_m = m_lo if wi < 8 else m_hi
+                lo_c = (wi % 8) * 16
+                in_win = (col_iota >= lo_c) & (col_iota < lo_c + 16)
+                bits_w = jnp.where(
+                    half_m & in_win, jnp.int32(1) << (col_iota - lo_c), jnp.int32(0)
+                )
+                w_val = jnp.sum(bits_w, axis=1, keepdims=True)
+                words.append(jnp.broadcast_to(w_val, (1, 128)))
+            return tuple(words)
+
+        fm_words = _pack_16_words(bmask)
         if tmask is None:
-            return counts_acc, fm_lo, fm_hi, None, None
-        tm_lo = jnp.transpose(
-            jnp.broadcast_to(tmask[:, :128].astype(jnp.int32), (128, 128))
-        ) != 0
-        tm_hi = jnp.transpose(
-            jnp.broadcast_to(tmask[:, 128:].astype(jnp.int32), (128, 128))
-        ) != 0
-        return counts_acc, fm_lo, fm_hi, tm_lo, tm_hi
+            return counts_acc, fm_words, None, None, None
+        tm_words = _pack_16_words(tmask)
+        return counts_acc, fm_words, None, tm_words, None
 
     if batch_size <= 128:
         s_bests, s_ws, k_flags, d_flags, dt_flags, tot_all, drp_all, drp_tail_all = _score_vertical_chunk(
@@ -1177,17 +1191,21 @@ def _route_vertical_lane_parallel(
         )
         can_cache_vmem = (
             has_free
-            and (not use_tail_cap)
             and ((2 * topk) % 8 == 0)
             and all(c_rows >= 2 * topk for _, c_rows in chunks)
         )
-        def _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags):
+        def _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags, dt_flags=None):
             # Stash packed chunk routing in unused route_pack_vmem[t0:t0+2*topk, :]
             # so Pass 2 avoids re-reading logits/bias or re-running sigmoid/top-k.
             b_rows = [
                 s_bests[s]
                 | (k_flags[s].astype(jnp.int32) << 10)
                 | (d_flags[s].astype(jnp.int32) << 11)
+                | (
+                    (dt_flags[s].astype(jnp.int32) << 12)
+                    if dt_flags is not None
+                    else jnp.int32(0)
+                )
                 for s in range(topk)
             ]
             w_rows = [
@@ -1206,13 +1224,18 @@ def _route_vertical_lane_parallel(
             d_flags = [
                 ((st[s : s + 1, :] >> 11) & jnp.int32(1)) != 0 for s in range(topk)
             ]
+            dt_flags = (
+                [((st[s : s + 1, :] >> 12) & jnp.int32(1)) != 0 for s in range(topk)]
+                if use_tail_cap
+                else None
+            )
             s_ws = [
                 lax.bitcast_convert_type(
                     st[topk + s : topk + s + 1, :], jnp.float32
                 )
                 for s in range(topk)
             ]
-            return s_bests, s_ws, k_flags, d_flags
+            return s_bests, s_ws, k_flags, d_flags, dt_flags
 
         if can_cache_vmem and batch_size % 128 == 0:
             # Emit 1 loop body instead of 4 unrolled _score_vertical_chunk copies so
@@ -1220,23 +1243,38 @@ def _route_vertical_lane_parallel(
             n_chunks = batch_size // 128
 
             def _pass1_loop(ci, carry):
-                tot_acc, drp_acc = carry
+                if use_tail_cap:
+                    tot_acc, drp_acc, dt_acc = carry
+                else:
+                    tot_acc, drp_acc = carry
                 t0 = pl.multiple_of(ci * 128, 128)
-                s_bests, s_ws, k_flags, d_flags, _, tot_c, drp_c, _ = _score_vertical_chunk(
+                s_bests, s_ws, k_flags, d_flags, dt_flags, tot_c, drp_c, drp_tc = _score_vertical_chunk(
                     t0, 128
                 )
-                _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags)
+                _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags, dt_flags)
+                if use_tail_cap:
+                    return tot_acc + tot_c, drp_acc + drp_c, dt_acc + drp_tc
                 return tot_acc + tot_c, drp_acc + drp_c
 
-            tot_all, drp_all = lax.fori_loop(
-                0, n_chunks, _pass1_loop, (tot_all, drp_all)
-            )
-            counts_acc, fm_lo, fm_hi, tm_lo, tm_hi = _compute_free_masks(tot_all, drp_all)
+            if use_tail_cap:
+                tot_all, drp_all, drp_tail_all = lax.fori_loop(
+                    0, n_chunks, _pass1_loop, (tot_all, drp_all, drp_tail_all)
+                )
+                counts_acc, fm_lo, fm_hi, tm_lo, tm_hi = _compute_free_masks(
+                    tot_all, drp_all, drp_tail_all
+                )
+            else:
+                tot_all, drp_all = lax.fori_loop(
+                    0, n_chunks, _pass1_loop, (tot_all, drp_all)
+                )
+                counts_acc, fm_lo, fm_hi, tm_lo, tm_hi = _compute_free_masks(tot_all, drp_all)
 
             def _pass2_loop(ci, _):
                 t0 = pl.multiple_of(ci * 128, 128)
-                s_bests, s_ws, k_flags, d_flags = _load_chunk_from_vmem(t0)
-                _apply_fmask_to_chunk(s_bests, k_flags, d_flags, fm_lo, fm_hi)
+                s_bests, s_ws, k_flags, d_flags, dt_flags = _load_chunk_from_vmem(t0)
+                _apply_fmask_to_chunk(
+                    s_bests, k_flags, d_flags, fm_lo, fm_hi, dt_flags, tm_lo, tm_hi
+                )
                 _pack_vertical_chunk(t0, 128, s_bests, s_ws, k_flags)
                 return _
 
@@ -1252,7 +1290,7 @@ def _route_vertical_lane_parallel(
                     if use_tail_cap:
                         drp_tail_all = drp_tail_all + drp_tc
                     if can_cache_vmem:
-                        _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags)
+                        _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags, dt_flags)
                 else:
                     _pack_vertical_chunk(t0, c_rows, s_bests, s_ws, k_flags)
             if has_free:
@@ -1261,8 +1299,7 @@ def _route_vertical_lane_parallel(
                 )
                 for t0, c_rows in chunks:
                     if can_cache_vmem:
-                        s_bests, s_ws, k_flags, d_flags = _load_chunk_from_vmem(t0)
-                        dt_flags = None
+                        s_bests, s_ws, k_flags, d_flags, dt_flags = _load_chunk_from_vmem(t0)
                     else:
                         s_bests, s_ws, k_flags, d_flags, dt_flags, _, _, _ = _score_vertical_chunk(
                             t0, c_rows

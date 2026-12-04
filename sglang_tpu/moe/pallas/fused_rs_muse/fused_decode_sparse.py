@@ -4571,6 +4571,8 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 else (lambda s: jnp.int32(s))
             )
 
+        use_batched_ssem = use_stagger_rs
+
         p1_ops = []
         for slot in p1_slots:
             c_dyn = _chip_for_slot(slot)
@@ -4580,10 +4582,11 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 rs_send_bf16[pl.ds(r_p, rows_per_rank), :, :] = accum_3d[
                     pl.ds(r_p, rows_per_rank), :, :
                 ].astype(jnp.bfloat16)
+            p1_ssem = rs_pair_ssem.at[0] if use_batched_ssem else rs_pair_ssem.at[slot]
             op_p = pltpu.make_async_remote_copy(
                 rs_src_ref.at[pl.ds(r_p, rows_per_rank), :, :],
                 rs_pair_recv.at[slot],
-                rs_pair_ssem.at[slot],
+                p1_ssem,
                 rs_pair_rsem.at[slot],
                 device_id={ep_axis_name: partner_rs},
                 device_id_type=pl.DeviceIdType.MESH,
@@ -4606,10 +4609,11 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 ] + rs_pair_recv[slot].astype(jnp.float32)
                 rs_chip_send[slot] = pair_f32.astype(rs_chip_send.dtype)
 
+            c_ssem = rs_chip_ssem.at[0] if use_batched_ssem else rs_chip_ssem.at[slot]
             op_c = pltpu.make_async_remote_copy(
                 rs_chip_send.at[slot],
                 rs_chip_recv.at[chip_rs],
-                rs_chip_ssem.at[slot],
+                c_ssem,
                 rs_chip_rsem,
                 device_id={ep_axis_name: target_rank},
                 device_id_type=pl.DeviceIdType.MESH,
@@ -4663,16 +4667,34 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         )
 
         def _finish_rs_sends():
-            for op_p in p1_ops:
-                op_p.wait_send()
-            for slot, op_c in chip_ops:
-                if use_stagger_rs:
-                    op_c.wait_send()
-                else:
+            if use_batched_ssem:
+                pltpu.make_async_remote_copy(
+                    rs_src_ref.at[pl.ds(0, batch_size // 2), :, :],
+                    rs_pair_recv.at[pl.ds(0, num_chips_rs)],
+                    rs_pair_ssem.at[0],
+                    rs_pair_rsem.at[0],
+                    device_id={ep_axis_name: partner_rs},
+                    device_id_type=pl.DeviceIdType.MESH,
+                ).wait_send()
+                pltpu.make_async_remote_copy(
+                    rs_chip_send.at[pl.ds(0, num_chips_rs - 1)],
+                    rs_chip_recv.at[pl.ds(0, num_chips_rs - 1)],
+                    rs_chip_ssem.at[0],
+                    rs_chip_rsem,
+                    device_id={ep_axis_name: partner_rs},
+                    device_id_type=pl.DeviceIdType.MESH,
+                ).wait_send()
+            else:
+                for op_p in p1_ops:
+                    op_p.wait_send()
+                for slot, op_c in chip_ops:
+                    if use_stagger_rs:
+                        op_c.wait_send()
+                    else:
 
-                    @pl.when(slot != chip_rs)
-                    def _wc(_op=op_c):
-                        _op.wait_send()
+                        @pl.when(slot != chip_rs)
+                        def _wc(_op=op_c):
+                            _op.wait_send()
 
     elif rows_per_rank == 0:
         if return_sharded or cfg.pair_rs or cfg.bridge_ag:
