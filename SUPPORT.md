@@ -51,6 +51,7 @@ The tables below are the short view. The sections that follow give per-row topol
 | Wan2.2-Animate-2-14B, Wan2.2-Animate-2-14B-Distilled (diffusion) | bf16 | 1 host | Experimental |
 | Qwen-Image-2.1 (diffusion) | bf16 | 1 chip, 1 host | Experimental |
 | VDN-H3, JoyAI-Echo, LTX-2.3, LTX-2.5 (diffusion) | bf16 | 1 host | Experimental |
+| FLUX.3 Image Klein (diffusion) | bf16 | 1 chip, 1 host | Experimental |
 
 ### Features
 
@@ -75,7 +76,7 @@ The tables below are the short view. The sections that follow give per-row topol
 | Runtime | torch.compile with the TPU backend, compile bundles, direct tracer, overlap scheduling | Supported |
 | Runtime | Out-of-tree plugin mode, zero-recompile serving check | Experimental |
 | Multimodal | Vision-language models (Qwen3-VL, Qwen3.5-VL, Kimi MoonViT, Gemma 4 vision) | Supported |
-| Generation | Diffusion (Wan2.2, Wan2.2-Animate-2, FLUX.2-klein, Z-Image-Turbo, LTX-2, Pika-H3-Flex, Qwen-Image-2.1, VDN-H3, JoyAI-Echo, LTX-2.3, LTX-2.5) | Experimental |
+| Generation | Diffusion (Wan2.2, Wan2.2-Animate-2, FLUX.2-klein, Z-Image-Turbo, LTX-2, Pika-H3-Flex, Qwen-Image-2.1, VDN-H3, JoyAI-Echo, LTX-2.3, LTX-2.5, FLUX.3 Image Klein) | Experimental |
 | Serving | Prompt and input logprobs | Supported |
 | Serving | Structured output, function calling | Experimental |
 
@@ -122,6 +123,7 @@ All kernels are tuned for TPU7x. The Pallas kernels check for TPU v4 or newer, b
 | JoyAI-Echo (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Distilled, unguided: video and audio in 8 steps, materialized through its model overlay. Each `/v1/videos` request is one shot; `sglang generate` with a prompt list carries the memory bank across shots and compiles once per memory-bank size. Pallas splash attention, torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | LTX-2.3 (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Text- and image-to-video with audio (one-stage `LTX2Pipeline`), materialized through its model overlay. Pallas splash attention, torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | LTX-2.5 (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Text- and image-to-video with audio; distilled and unguided, 8 steps. Pallas splash attention, torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
+| FLUX.3 Image Klein (diffusion) | bf16 | 1 chip; 1 host (Ulysses 8) | **Experimental** | Text to image and image editing with up to 10 references, bounding-box prompts, request batching. Pallas splash attention, compiled DiT blocks and text encoder. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | Llama, Qwen3 dense (other sizes), Qwen3-MoE (other sizes), Kimi-Linear | — | — | **Experimental** | Generic TPU path with no model-specific test. |
 
 ## Features
@@ -201,7 +203,7 @@ All kernels are tuned for TPU7x. The Pallas kernels check for TPU v4 or newer, b
 | Feature | Single-host | Multi-host | Tier | Notes |
 | --- | --- | --- | --- | --- |
 | Vision-language (Qwen3-VL, Qwen3.5-VL, Kimi MoonViT, Gemma 4 vision) | Nightly (Qwen3-VL, Qwen3.5) | Nightly (Qwen3-VL PD) | **Supported** | Compiled vision encoders with shape buckets; host-side embedding scatter by default. |
-| Diffusion (Wan2.2, Wan2.2-Animate-2, FLUX.2-klein, Z-Image-Turbo, LTX-2, Pika-H3-Flex, Qwen-Image-2.1, VDN-H3, JoyAI-Echo, LTX-2.3, LTX-2.5) | Nightly (ext; Wan2.2-TI2V-5B on 1 core, SDPA) | Nightly (ext, collectives) | **Experimental** | Pallas splash attention (`--attention-backend tpu_splash_attn`; the default under `--ring-degree`, SDPA otherwise), torch.compile with the `tpu` backend, Ulysses and K/V all-gather ring sequence parallelism, spatial-parallel Wan VAE decode. Launch scripts and tpu7x numbers: [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
+| Diffusion (Wan2.2, Wan2.2-Animate-2, FLUX.2-klein, Z-Image-Turbo, LTX-2, Pika-H3-Flex, Qwen-Image-2.1, VDN-H3, JoyAI-Echo, LTX-2.3, LTX-2.5, FLUX.3 Image Klein) | Nightly (ext; Wan2.2-TI2V-5B on 1 core, SDPA) | Nightly (ext, collectives) | **Experimental** | Pallas splash attention (`--attention-backend tpu_splash_attn`; the default under `--ring-degree`, SDPA otherwise), torch.compile with the `tpu` backend, Ulysses and K/V all-gather ring sequence parallelism, spatial-parallel Wan VAE decode. Launch scripts and tpu7x numbers: [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | Prompt and input logprobs | CI (0.6B) | — | **Supported** | Env-gated. Not under DP attention or PP. |
 | Structured output / grammar | — | — | **Experimental** | Works through the eager sampler path; excluded from the spec-decode fast path. No TPU test yet. |
 | Function calling | — | — | **Experimental** | Same as structured output. |

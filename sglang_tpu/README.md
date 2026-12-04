@@ -318,9 +318,12 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   H3 pipeline with Ulysses > 1 and no ring), `qwen_image21.py` (Qwen-Image
   2.1 prefix padded to 512 rows with its real length and image rows on device,
   prefix-then-target resumable attention, pair-swap RoPE, prompt tokens padded
-  to 256, spmd-safe regional blocks) and `wan_animate_2.py` (Wan-Animate-2's
+  to 256, spmd-safe regional blocks), `wan_animate_2.py` (Wan-Animate-2's
   flex in-context attention as flash-kernel calls, one compiled graph for every
-  block); worker init also
+  block) and `flux3_image.py` (FLUX.3 Image
+  Klein DiT blocks and Qwen3-VL text-encoder layers as compiled programs on the
+  Pallas kernels, offset-0 Ulysses shards, host-built RoPE tables, float32
+  output head, one-image VAE decode); worker init also
   registers srt's ATen fallbacks (`patches._register_aten_fallbacks`, e.g.
   `logaddexp`).
 
