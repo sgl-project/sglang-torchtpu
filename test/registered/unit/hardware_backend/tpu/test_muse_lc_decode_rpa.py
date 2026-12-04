@@ -11104,6 +11104,77 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             jax.clear_caches()
             gc.collect()
 
+    def test_w61_ring4k_prestart_guard_and_noswanoz_tail_sanitize(self):
+        from jax.experimental.pallas import tpu as pltpu
+        from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
+            parse_decode_fast_config,
+            prepare_and_start_rpad_dmas,
+            run_decode_fast_rpa,
+        )
+
+        # 1. prepare_and_start_rpad_dmas returns None when _uses_ring4k_group is True (prevents bkv_sems race).
+        for bd4_f, d2_f, m_s in (
+            (False, True, "w8,c1024,batchfull,dyn4k,swanoz"),
+            (True, False, "tp16,w8,c1024,batchfull,dyn4k,swanoz"),
+        ):
+            cfg_rg = parse_decode_fast_config(
+                m_s, sliding_window=None, pages_per_seq=32, page_size=512,
+                kv_pack_bd4=bd4_f, kv_pack_dense2=d2_f, b_tokens=16,
+            )
+            self.assertEqual((cfg_rg.loop_kind, cfg_rg.ring_group_size), ("ring4k", 4))
+            res = prepare_and_start_rpad_dmas(
+                kv_lens_ref=jax.ShapeDtypeStruct((16,), jnp.int32),
+                page_indices_ref=jax.ShapeDtypeStruct((16 * 32,), jnp.int32),
+                cu_q_lens_ref=jax.ShapeDtypeStruct((17,), jnp.int32),
+                cu_kv_lens_ref=jax.ShapeDtypeStruct((17,), jnp.int32),
+                distribution_ref=jax.ShapeDtypeStruct((3,), jnp.int32),
+                kv_cache_hbm_ref=jax.ShapeDtypeStruct((512, 128 if bd4_f else 256, 1, 4, 128), jnp.float8_e4m3fn),
+                bkv_vmem_ref=None,
+                bkv_sems=None,
+                sliding_window=None,
+                cfg=cfg_rg,
+                one_block_per_seq=True,
+                decode_query_size=1,
+                kv_pack_dense2=d2_f,
+                kv_pack_bd4=bd4_f,
+                b_tokens=16,
+            )
+            self.assertIsNone(res)
+
+        # 2. Ungrouped noswanoz SWA with mixed long->short kv_lens reusing slots + 0x7F NaN tail pages.
+        ip = pltpu.InterpretParams(dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan")
+        rng = np.random.default_rng(20266101)
+        B, pps = 8, 8
+        q8 = jnp.asarray(rng.standard_normal((B, 16, 128)) * 0.25, jnp.bfloat16)
+        k8 = jnp.asarray(rng.standard_normal((B, 1, 128)) * 0.25, jnp.bfloat16).astype(jnp.float8_e4m3fn)
+        v8 = jnp.asarray(rng.standard_normal((B, 1, 128)) * 0.25, jnp.bfloat16).astype(jnp.float8_e4m3fn)
+        # Long seqs (2048 = 4 pages) followed by short seqs (128 = 1 page) reusing slots [0..3].
+        kvl8 = jnp.asarray([2048, 2048, 2048, 2048, 128, 256, 128, 384], jnp.int32)
+        pi8 = jnp.arange(B * pps, dtype=jnp.int32)
+        cuq8 = jnp.arange(B + 1, dtype=jnp.int32)
+        ckv8 = jnp.arange(B + 1, dtype=jnp.int32) * (pps * 512)
+        dt8 = jnp.asarray([B, B, B], jnp.int32)
+        c8_np = rng.integers(0x28, 0x3D, size=(B * pps + 8, 256, 1, 4, 128), dtype=np.uint8)
+        for s in range(B):
+            end_p = (int(kvl8[s]) + 511) // 512
+            c8_np[s * pps + end_p : (s + 1) * pps] = 0x7F
+        c8 = jax.lax.bitcast_convert_type(jnp.asarray(c8_np), jnp.float8_e4m3fn)
+        m_noswa = "tp8,w8,c4096,shared8,q256,pbf16,batchfull,shfp8,foldcol,nonoz,b1"
+        ref_o, _ = run_decode_fast_rpa(
+            q8, k8, v8, c8, kvl8, pi8, cuq8, ckv8, dt8,
+            sm_scale=128.0 ** -0.5, sliding_window=2047, k_scale=1.0, v_scale=1.0,
+            mode_str="tp8,w8,c4096,shared8,q256,pbf16,batchfull,shfp8,foldcol,swanoz,b1",
+            kv_pack_dense2=True, interpret=ip,
+        )
+        tst_o, _ = run_decode_fast_rpa(
+            q8, k8, v8, c8, kvl8, pi8, cuq8, ckv8, dt8,
+            sm_scale=128.0 ** -0.5, sliding_window=2047, k_scale=1.0, v_scale=1.0,
+            mode_str=m_noswa, kv_pack_dense2=True, interpret=ip,
+        )
+        r_np, t_np = np.asarray(ref_o, np.float32).ravel(), np.asarray(tst_o, np.float32).ravel()
+        self.assertTrue(np.all(np.isfinite(t_np)))
+        self.assertGreater(float(np.dot(r_np, t_np) / (np.linalg.norm(r_np) * np.linalg.norm(t_np) + 1e-12)), 0.99999)
+
 
 if __name__ == "__main__":
     unittest.main()

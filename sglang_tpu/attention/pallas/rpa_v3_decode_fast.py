@@ -2224,6 +2224,16 @@ def prepare_and_start_rpad_dmas(
         return None
     if cfg.loop_kind == "swabatch" and cfg.u4_flat:
         return None
+    if _uses_ring4k_group(
+        cfg,
+        decode_query_size=decode_query_size,
+        kv_pack_dense2=kv_pack_dense2,
+        kv_pack_bd4=kv_pack_bd4,
+        probe=probe,
+        b_tokens=(kv_lens_ref.shape[0] if b_tokens is None else b_tokens),
+        max_num_seqs=kv_lens_ref.shape[0],
+    ):
+        return None
 
     max_num_seqs = kv_lens_ref.shape[0]
     phys_page_rows = kv_cache_hbm_ref.shape[1]
@@ -3432,6 +3442,10 @@ def _run_rpad_vmem_core(
             written_cnt_smem_ref[2 + slot] = jnp.maximum(
                 hwm_b0, jnp.maximum(n_pg, active_pages)
             )
+        else:
+            @pl.when(n_pg < active_pages)
+            def _clean_tail_b0():
+                _zero_pages_u32(slot, n_pg, active_pages)
 
         last_lo = jnp.where(last_p == 0, rel_first, 0)
         last_hi = jnp.clip(rel_end - last_p * page_size, 0, page_size)
