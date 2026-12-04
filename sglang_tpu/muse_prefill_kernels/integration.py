@@ -1015,6 +1015,49 @@ def _build_rope_op(tp_size: int):
     )
 
 
+def _build_rope_own_op(tp_size: int):
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import PartitionSpec as P
+
+    from sglang_tpu.moe.pallas.fused_moe_rs_op import _get_mesh
+    from sglang_tpu.pallas_jax_op import cpu_export_jax_op
+
+    mesh = _get_mesh()
+
+    def _rope_own_body(
+        pos_local: jax.Array, cos_sin_128: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        pos_safe = jnp.clip(pos_local, 0, cos_sin_128.shape[0] - 1)
+        cs_local = cos_sin_128[pos_safe]
+        c64, s64 = cs_local[:, :64], cs_local[:, 64:]
+        return (
+            jnp.concatenate([c64, c64], axis=-1),
+            jnp.concatenate([s64, s64], axis=-1),
+        )
+
+    fn = jax.shard_map(
+        _rope_own_body,
+        mesh=mesh,
+        in_specs=(P(_AXIS), P()),
+        out_specs=(P(_AXIS), P(_AXIS)),
+        check_vma=False,
+    )
+
+    def rope_own(
+        pos_local: jax.Array, cos_sin_128: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        return fn(pos_local, cos_sin_128)
+
+    return cpu_export_jax_op(
+        f"sglang_tpu_pallas::muse_prefill_sharded_rope_own_tp{tp_size}",
+        rope_own,
+        mesh=mesh,
+        input_partition_specs=(P(_AXIS), P()),
+        output_partition_specs=(P(_AXIS), P(_AXIS)),
+    )
+
+
 def _w8_carb_cache_tag() -> str:
     return (
         f"sn{tpu_envs.SGLANG_TPU_MUSE_KERNEL_A1_SUB_N.get()}"
@@ -1669,14 +1712,18 @@ def _ops(
             c_k = attn_in_k.shape[0]
             x_fp8_k = _prep_ul_fp8_slice(attn_in_k)
             if has_rope:
-                # Avoid outer stablehlo.partition_id; TorchTPU GSPMD rejects it in cpu_export_jax_op.
-                me = kernel_a1.pallas_axis_index_1d(_AXIS)[0]
-                cos_own = lax.dynamic_index_in_dim(
-                    cos_k.reshape(tp_d_ul, c_k, 128), me, axis=0, keepdims=False
-                )
-                sin_own = lax.dynamic_index_in_dim(
-                    sin_k.reshape(tp_d_ul, c_k, 128), me, axis=0, keepdims=False
-                )
+                if cos_k.shape[0] == c_k:
+                    cos_own = cos_k
+                    sin_own = sin_k
+                else:
+                    # Avoid outer stablehlo.partition_id; TorchTPU GSPMD rejects it in cpu_export_jax_op.
+                    me = kernel_a1.pallas_axis_index_1d(_AXIS)[0]
+                    cos_own = lax.dynamic_index_in_dim(
+                        cos_k.reshape(tp_d_ul, c_k, 128), me, axis=0, keepdims=False
+                    )
+                    sin_own = lax.dynamic_index_in_dim(
+                        sin_k.reshape(tp_d_ul, c_k, 128), me, axis=0, keepdims=False
+                    )
             else:
                 cos_own = cos_k[:c_k]
                 sin_own = sin_k[:c_k]
@@ -1820,13 +1867,17 @@ def _ops(
             ):
                 x_fp8_k = _prep_ul_fp8_slice(attn_in_k)
                 if has_rope:
-                    me = kernel_a1.pallas_axis_index_1d(_AXIS)[0]
-                    cos_own = lax.dynamic_index_in_dim(
-                        cos_k.reshape(tp_d_ul, c_k, 128), me, axis=0, keepdims=False
-                    )
-                    sin_own = lax.dynamic_index_in_dim(
-                        sin_k.reshape(tp_d_ul, c_k, 128), me, axis=0, keepdims=False
-                    )
+                    if cos_k.shape[0] == c_k:
+                        cos_own = cos_k
+                        sin_own = sin_k
+                    else:
+                        me = kernel_a1.pallas_axis_index_1d(_AXIS)[0]
+                        cos_own = lax.dynamic_index_in_dim(
+                            cos_k.reshape(tp_d_ul, c_k, 128), me, axis=0, keepdims=False
+                        )
+                        sin_own = lax.dynamic_index_in_dim(
+                            sin_k.reshape(tp_d_ul, c_k, 128), me, axis=0, keepdims=False
+                        )
                 else:
                     cos_own = cos_k[:c_k]
                     sin_own = sin_k[:c_k]
@@ -3557,6 +3608,7 @@ class MusePrefillKernels(torch.nn.Module):
                 async_a2a=_env_bool("SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A"),
             )
         self.rope_op = None
+        self.rope_own_op = None
         if self.sharded_rope:
             c64 = decoder.rotary_emb.cos.detach().float().repeat_interleave(2, dim=-1)
             s64 = (
@@ -3569,6 +3621,8 @@ class MusePrefillKernels(torch.nn.Module):
                 persistent=False,
             )
             self.rope_op = _build_rope_op(tp_size)
+            if self.a1_variant == "v10_sp":
+                self.rope_own_op = _build_rope_own_op(tp_size)
         # The last kernel layer's Kernel D also emits a next-layer input nobody reads.
         self.register_buffer(
             "no_next_norm", torch.zeros(hidden, device=device), persistent=False
@@ -3858,6 +3912,10 @@ class MusePrefillKernels(torch.nn.Module):
         sin = sin * self.sin_sign
         return torch.cat([cos, cos], dim=-1), torch.cat([sin, sin], dim=-1)
 
+    def _rope_own_tables(self, pos_own: torch.Tensor):
+        """Local-shard ``[t_shard, 128]`` cos/signed-sin tables with zero all-gather."""
+        return self.rope_own_op(pos_own.to(torch.int32), self.rope_cos_sin_128)
+
     def _prepare_valid_tokens(self, forward_batch, positions: torch.Tensor):
         if not (self._a1_skip or self._a3_skip):
             return None
@@ -3910,24 +3968,50 @@ class MusePrefillKernels(torch.nn.Module):
                 _sanitize_causal_chunk_spec(self.causal_chunk_spec, self.a1_variant),
             )
             if len(chunks) > 1:
-                inv_cm_perm = self._cm_perm_tensor(chunks, stream.device, inverse=True)
+                use_own_rope = self.rope_own_op is not None and not self._a1_skip
                 if stream_shard is None:
                     perm_cm = self._cm_perm_tensor(
                         chunks, stream.device, inverse=False
                     )
                     stream_cm = stream.index_select(0, perm_cm)
                     stream_shard = rank_slice(stream_cm, 0, self.tp_size, self.tp_rank)
-                pos_for_rope = positions.index_select(
-                    0, self._cm_perm_tensor(chunks, positions.device, inverse=False)
-                ) if self.rope_op is not None else positions
-                rope = self._rope_tables(decoder.rotary_emb, pos_for_rope)
-                if self.rope_op is not None:
-                    # Sharded rope returns [T] in chunk-major order; unpermute to contiguous
-                    # [T] so slicing [t0:t1] gives exact causal chunk [tp, c_k, 128].
-                    rope = (
-                        rope[0].index_select(0, inv_cm_perm),
-                        rope[1].index_select(0, inv_cm_perm),
+                inv_cm_perm = self._cm_perm_tensor(
+                    chunks, stream.device, inverse=True
+                )
+                if use_own_rope:
+                    t0_p = 0
+                    pos_parts = []
+                    for c_k in chunks:
+                        p_start = t0_p + self.tp_rank * c_k
+                        pos_parts.append(positions[p_start : p_start + c_k])
+                        t0_p += self.tp_size * c_k
+                    pos_own = (
+                        pos_parts[0]
+                        if len(pos_parts) == 1
+                        else torch.cat(pos_parts, dim=0)
                     )
+                    rope = self._rope_own_tables(pos_own)
+                    chunk_stride = 1
+                else:
+                    pos_for_rope = (
+                        positions.index_select(
+                            0,
+                            self._cm_perm_tensor(
+                                chunks, positions.device, inverse=False
+                            ),
+                        )
+                        if self.rope_op is not None
+                        else positions
+                    )
+                    rope = self._rope_tables(decoder.rotary_emb, pos_for_rope)
+                    if self.rope_op is not None:
+                        # Sharded rope returns [T] in chunk-major order; unpermute to contiguous
+                        # [T] so slicing [t0:t1] gives exact causal chunk [tp, c_k, 128].
+                        rope = (
+                            rope[0].index_select(0, inv_cm_perm),
+                            rope[1].index_select(0, inv_cm_perm),
+                        )
+                    chunk_stride = self.tp_size
                 nope = (
                     (torch.ones_like(rope[0]), torch.zeros_like(rope[1]))
                     if need_dummy_nope
@@ -3937,11 +4021,11 @@ class MusePrefillKernels(torch.nn.Module):
                 nope_chunks = [] if nope is not None else None
                 t_off = 0
                 for c_k in chunks:
-                    c_tok = self.tp_size * c_k
+                    c_tok = chunk_stride * c_k
                     rope_chunks.append(
                         (
-                            rope[0][t_off : t_off + c_tok].contiguous(),
-                            rope[1][t_off : t_off + c_tok].contiguous(),
+                            rope[0][t_off : t_off + c_k * chunk_stride].contiguous(),
+                            rope[1][t_off : t_off + c_k * chunk_stride].contiguous(),
                         )
                     )
                     if nope_chunks is not None:
@@ -3960,7 +4044,11 @@ class MusePrefillKernels(torch.nn.Module):
         if stream_shard is None:
             stream_shard = rank_slice(stream, 0, self.tp_size, self.tp_rank)
         if chunk_metas is None:
-            rope = self._rope_tables(decoder.rotary_emb, positions)
+            if self.rope_own_op is not None and not self._a1_skip:
+                pos_own = rank_slice(positions, 0, self.tp_size, self.tp_rank)
+                rope = self._rope_own_tables(pos_own)
+            else:
+                rope = self._rope_tables(decoder.rotary_emb, positions)
             nope = (
                 (torch.ones_like(rope[0]), torch.zeros_like(rope[1]))
                 if need_dummy_nope
