@@ -301,14 +301,14 @@ def _decode_wan_latents_chunked(
     return torch.cat(outputs, dim=2)
 
 
-def _tiny_wan_decoder(is_residual):
+def _tiny_wan_decoder(is_residual, temperal_upsample=(True, False)):
     return WanDecoder3d(
         dim=8,
         z_dim=4,
-        dim_mult=(1, 2, 2),
+        dim_mult=(1,) + (2,) * len(temperal_upsample),
         num_res_blocks=1,
         attn_scales=(),
-        temperal_upsample=(True, False),
+        temperal_upsample=temperal_upsample,
         out_channels=3,
         is_residual=is_residual,
     ).eval()
@@ -354,18 +354,32 @@ class TestWanChunkedDecode(unittest.TestCase):
         self.assertEqual(decode_chunk_bounds(1, 5), [(0, 1)])
 
     def test_chunked_decode_matches_per_frame_decode(self):
-        """Wan2.1 and Wan2.2 (residual up blocks) decoders: chunks of 2, 4 and 5
-        latent frames decode the per-frame video up to f32 rounding."""
+        """Wan2.1 and Wan2.2 (residual up blocks) decoders, with one temporal
+        upsample and with the two of the Wan VAEs: chunks of 2, 4 and 5 latent
+        frames decode the per-frame video up to f32 rounding (at most 3.2e-6
+        here)."""
         z = torch.randn(1, 4, 6, 10, 6, generator=torch.Generator().manual_seed(3))
-        for is_residual in (False, True):
-            torch.manual_seed(0)
-            decoder = _tiny_wan_decoder(is_residual)
-            with torch.no_grad():
-                expected = _decode_wan_latents_chunked(decoder, z)
-                for chunk_frames in (2, 4, 5):
-                    with self.subTest(is_residual=is_residual, chunk=chunk_frames):
-                        actual = _decode_wan_latents_chunked(decoder, z, chunk_frames)
-                        torch.testing.assert_close(actual, expected)
+        for temperal_upsample in ((True, False), (True, True, False)):
+            for is_residual in (False, True):
+                torch.manual_seed(0)
+                decoder = _tiny_wan_decoder(is_residual, temperal_upsample)
+                with torch.no_grad():
+                    expected = _decode_wan_latents_chunked(decoder, z)
+                    self.assertEqual(
+                        expected.shape[2], 1 + 5 * 2 ** sum(temperal_upsample)
+                    )
+                    for chunk_frames in (2, 4, 5):
+                        with self.subTest(
+                            temperal_upsample=temperal_upsample,
+                            is_residual=is_residual,
+                            chunk=chunk_frames,
+                        ):
+                            actual = _decode_wan_latents_chunked(
+                                decoder, z, chunk_frames
+                            )
+                            torch.testing.assert_close(
+                                actual, expected, rtol=0, atol=1e-5
+                            )
 
     def test_vae_decode_reads_the_chunk_env(self):
         config = WanVAEConfig()

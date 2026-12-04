@@ -26,7 +26,8 @@ and runs Ulysses across the two cores of a chip with a K/V all-gather ring acros
 Override `NUM_GPUS`, `PARALLEL_ARGS`, `MODEL_ARGS`, `HOST` (default `127.0.0.1`) or `PORT` from the environment
 (an empty `PARALLEL_ARGS`/`MODEL_ARGS` drops the recipe's flags). Flags in `LIBTPU_INIT_ARGS` are kept; the clock and
 scoped-VMEM defaults are benchmark settings, added unless it sets them. Extra arguments are passed to the server,
-e.g. `./ltx2.sh --warmup-resolutions 1280x704`.
+e.g. `./ltx2.sh --warmup-resolutions 1280x704`. `SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES=5 ./wan22_a14b.sh` decodes
+the Wan VAE five latent frames per decoder call after the first frame, instead of one.
 
 ## Performance
 
