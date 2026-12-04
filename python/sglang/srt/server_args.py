@@ -66,7 +66,9 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.decoupled_spec_io import DecoupledSpecIpcConfig
 from sglang.srt.utils.network import (
     NetworkAddress,
+    ephemeral_port_low,
     get_free_port_below_ephemeral,
+    is_free_ipv4_port,
     wait_port_available,
 )
 
@@ -899,6 +901,67 @@ def prepare_server_args(argv: list[str]) -> ServerArgs:
 
 ZMQ_TCP_PORT_DELTA = 233
 DP_ATTENTION_HANDSHAKE_PORT_DELTA = 13
+# Default nccl_port = --port + this. Servers sharing a host have distinct --port
+# by construction, so they get distinct rendezvous ports. Within one server it
+# sits above the ZMQ TCP block (--port + 233 .. + 239 + dp ranks), so the two
+# never meet.
+NCCL_PORT_DELTA = 2 * ZMQ_TCP_PORT_DELTA
+
+
+def default_nccl_port(port: int) -> int:
+    """The nccl_port a server at `port` uses when --nccl-port is not given.
+
+    1. port + NCCL_PORT_DELTA, when it is below the kernel ephemeral range
+       (so no outgoing connection can take it before the scheduler binds it)
+       and free;
+    2. else port - NCCL_PORT_DELTA, when it is >= 1024 and free (for --port
+       above the ephemeral range start + 466 this port is itself in the
+       ephemeral range; it is still distinct per --port);
+    3. else a random free port below the ephemeral range.
+
+    Logs one INFO line whenever port + NCCL_PORT_DELTA is not used. The free
+    check is a bind-and-close probe; the scheduler child binds the port later.
+    """
+    above = port + NCCL_PORT_DELTA
+    ephemeral_low = ephemeral_port_low()
+    if above > 65535:
+        above_reason = "above 65535"
+    elif above >= ephemeral_low:
+        above_reason = f"not below the ephemeral range start {ephemeral_low}"
+    elif not is_free_ipv4_port(above):
+        above_reason = "taken"
+    else:
+        return above
+
+    below = port - NCCL_PORT_DELTA
+    if below < 1024:
+        below_reason = "below 1024"
+    elif not is_free_ipv4_port(below):
+        below_reason = "taken"
+    else:
+        logger.info(
+            "Default nccl_port: --port + %d = %d is %s; using --port - %d = %d.",
+            NCCL_PORT_DELTA,
+            above,
+            above_reason,
+            NCCL_PORT_DELTA,
+            below,
+        )
+        return below
+
+    nccl_port = get_free_port_below_ephemeral()
+    logger.info(
+        "Default nccl_port: --port + %d = %d is %s and --port - %d = %d is %s; "
+        "using random port %d (pass --nccl-port to pin it).",
+        NCCL_PORT_DELTA,
+        above,
+        above_reason,
+        NCCL_PORT_DELTA,
+        below,
+        below_reason,
+        nccl_port,
+    )
+    return nccl_port
 
 
 @dataclasses.dataclass
@@ -941,8 +1004,9 @@ class PortArgs:
     ) -> PortArgs:
         cfg = resolving_view(server_args)
         if server_args.nccl_port is None:
-            # The scheduler child binds this later; keep it out of the ephemeral range.
-            nccl_port = get_free_port_below_ephemeral()
+            # Derived from --port, so servers started together on one host never
+            # draw the same port. The scheduler child binds it later.
+            nccl_port = default_nccl_port(server_args.port)
         else:
             nccl_port = server_args.nccl_port
 
