@@ -288,7 +288,7 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   collectives in one program (torch_tpu's `spmd_safe`, with its own cache tag);
   `fusion_barrier` is XLA's optimization barrier; every rank drains its device
   queue at the end of each request.
-- `--attention-backend hybrid_window_attn_h3` for VDN-H3 (`minimax_h3_vdn.py`):
+- `--attention-backend hybrid_window_attn_h3` for VDN-H3 (`minimax_h3/vdn.py`):
   the window softmax as resumed ring-step kernel calls and the Ulysses
   exchanges compiled per DiT block and video size, the Video DeltaNet branch
   between them, one graph per stage (torch_tpu miscompiles it whole);
@@ -305,26 +305,29 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   with CFG-parallel and Ulysses on the two-stage pipeline.
 - Runtime patches applied at worker init (`multimodal_gen/worker.py`), each with
   the debt header: `rope.py` (RoPE without stride-2 lane access), `noise.py`
-  (bfloat16/float16 `torch.randn` on TPU devices drawn in float32 and rounded)
-  and `minimax_h3.py` (MiniMax-H3 packed sequences padded to a multiple of 512
-  rows, only the 50 DiT blocks compiled, the breakable-CUDA-graph break point
-  skipped, regionally compiled blocks marked spmd-safe, the embedding built
-  with shapes that do not move with the prompt length) and
-  `minimax_h3_qk_norm_rope.py` (MiniMax-H3 QK RMSNorm + partial RoPE as one
-  Pallas kernel on eligible TPU calls) and `minimax_h3_ulysses_overlap.py`
-  (MiniMax-H3's two Ulysses all-to-alls per block pipelined per head group
-  behind attention, with QK-norm + RoPE writing the exchange buffers; on when
-  the worker set the async all-to-all libtpu flags, which it does only for an
-  H3 pipeline with Ulysses > 1 and no ring), `qwen_image21.py` (Qwen-Image
-  2.1 prefix padded to 512 rows with its real length and image rows on device,
-  prefix-then-target resumable attention, pair-swap RoPE, prompt tokens padded
-  to 256, spmd-safe regional blocks), `wan_animate_2.py` (Wan-Animate-2's
-  flex in-context attention as flash-kernel calls, one compiled graph for every
-  block) and `wan_vae.py` (the Wan VAE mid-block attention over the whole
-  gathered frame under a spatial-parallel decode; opt-in, a zero-padded last
-  convolution and XLA options for the decode only); worker init also
-  registers srt's ATen fallbacks (`patches._register_aten_fallbacks`, e.g.
-  `logaddexp`).
+  (bfloat16/float16 `torch.randn` on TPU devices drawn in float32 and rounded),
+  `qwen_image21.py` (Qwen-Image 2.1 prefix padded to 512 rows with its real
+  length and image rows on device, prefix-then-target resumable attention,
+  pair-swap RoPE, prompt tokens padded to 256, spmd-safe regional blocks),
+  `wan_animate_2.py` (Wan-Animate-2's flex in-context attention as flash-kernel
+  calls, one compiled graph for every block), `wan_vae.py` (the Wan VAE
+  mid-block attention over the whole gathered frame under a spatial-parallel
+  decode; opt-in, a zero-padded last convolution and XLA options for the
+  decode only) and the MiniMax-H3 package `minimax_h3/`:
+  - `patches.py`: packed sequences padded to a multiple of 512 rows, only the
+    50 DiT blocks compiled, the breakable-CUDA-graph break point skipped,
+    regionally compiled blocks marked spmd-safe, the embedding built with
+    shapes that do not move with the prompt length;
+  - `kernels/qk_norm_rope.py`: QK RMSNorm + partial RoPE as one Pallas kernel
+    on eligible TPU calls;
+  - `ulysses_overlap.py`: the two Ulysses all-to-alls per block pipelined per
+    head group behind attention, with `kernels/ulysses_pack.py` writing
+    QK-norm + RoPE into the exchange buffers; on when the worker set the async
+    all-to-all libtpu flags, which it does only for an H3 pipeline with
+    Ulysses > 1 and no ring.
+
+  Worker init also registers srt's ATen fallbacks
+  (`sglang_tpu.patches._register_aten_fallbacks`, e.g. `logaddexp`).
 
 Gates that take the OOT arm, with the same outcome as the built-in platform:
 
