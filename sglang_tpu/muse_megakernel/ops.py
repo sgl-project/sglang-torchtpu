@@ -23,6 +23,7 @@ from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.runtime_context import ParallelContext
 from sglang_tpu.envs import dev_int
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kv_pool import (
@@ -44,6 +45,11 @@ from sglang_tpu.muse_megakernel.common.consts import (
     SMALL_ROWS,
     UNSHIFTED_MAX,
 )
+from sglang_tpu.muse_megakernel.common.ep_layout import KPERM_BLOCK, kperm
+from sglang_tpu.muse_megakernel.common.ep_weights import (
+    convert_experts_to_ep,
+    ep_expert_refs,
+)
 from sglang_tpu.muse_megakernel.common.expert_requant import requant_tpu_nvfp4_experts
 from sglang_tpu.muse_megakernel.common.moe_mode import MoeMode, resolve_moe_mode
 from sglang_tpu.muse_megakernel.common.plan import (
@@ -53,8 +59,15 @@ from sglang_tpu.muse_megakernel.common.plan import (
     n_expert_refs,
 )
 from sglang_tpu.muse_megakernel.common.scratch import WEIGHT_NAMES, scratch_vmem_bytes
+from sglang_tpu.muse_megakernel.decode.spep.kernel import (
+    EPArm,
+    ep_arm,
+    ep_megakernel_call,
+)
 from sglang_tpu.muse_megakernel.decode.tp import kernel as K
+from sglang_tpu.muse_megakernel.prefill import spep as PF_SP
 from sglang_tpu.muse_megakernel.prefill import tp as PF
+from sglang_tpu.unified_kv_pool import TpuUnifiedSWAKVPool
 
 logger = logging.getLogger(__name__)
 
@@ -109,10 +122,10 @@ def _stack(tensors: list[torch.Tensor]) -> torch.Tensor:
     return torch.stack(tensors, dim=0)
 
 
-class _ModelGeometry:
-    """Static model numbers the kernel needs, read from the loaded model."""
+class _ModelSpec:
+    """The loaded model's shapes and constants the kernels need (per device under TP)."""
 
-    def __init__(self, model) -> None:
+    def __init__(self, model, *, ep_ranks: int = 1) -> None:
         cfg = model.text_config
         decoder = model.model
         layer0 = decoder.layers[0]
@@ -126,8 +139,9 @@ class _ModelGeometry:
         self.n_experts = moe.num_experts
         self.top_k = moe.top_k
         self.expert_hidden = moe.expert_hidden_size
-        # w2 is [E, I_local, H_e] in the fused-RS expert-TP layout (fp4 packs the last dim)
-        self.inter_local = moe.experts.w2_weight.shape[1]
+        # w2 is [E, I_local, H_e] in the fused-RS expert-TP layout (fp4 packs the last dim);
+        # under EP it holds whole experts [E / ep, I, H_e] and the kernels still chunk I / ep
+        self.inter_local = moe.experts.w2_weight.shape[1] // ep_ranks
         self.rms_eps = cfg.rms_norm_eps
         self.post_eps = cfg.post_norm_eps
         self.scale_query_by = attn.query_scale
@@ -163,6 +177,89 @@ def _expert_refs(experts, kind: str) -> list[torch.Tensor]:
         s13 = s13.reshape(s13.shape[0], 1, s13.shape[-1]).expand(-1, 2, -1).contiguous()
         s2 = s2.reshape(s2.shape[0], 1, s2.shape[-1]).expand(-1, 2, -1).contiguous()
     return [experts.w13_weight, s13, experts.w2_weight, s2]
+
+
+def _validate_ep_serving(parallel: ParallelContext) -> None:
+    """The EP layout replaces the experts the native MoE reads, so every forward must run a
+    Muse EP program: decode/spep for decode and verify, prefill/spep for extend."""
+    if not (
+        parallel.moe_ep_size == parallel.tp_size == parallel.attn_tp_size
+        and parallel.moe_tp_size == 1
+    ):
+        raise NotImplementedError(
+            "SGLANG_TPU_MUSE_MOE_MODE=ep: the Muse EP megakernel needs EP across the whole TP "
+            f"group, got ep {parallel.moe_ep_size}, moe_tp {parallel.moe_tp_size}, "
+            f"tp {parallel.tp_size}"
+        )
+    if tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.get() != KPERM_BLOCK:
+        raise NotImplementedError(
+            f"SGLANG_TPU_MUSE_MOE_MODE=ep needs SGLANG_TPU_MUSE_MK_QBLOCK={KPERM_BLOCK}"
+        )
+    required = (
+        tpu_envs.SGLANG_TPU_MUSE_MK_PREFILL,
+        tpu_envs.SGLANG_TPU_MUSE_MK_PREFILL_SP,
+        tpu_envs.SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT,
+    )
+    missing = [env.name for env in required if not env.get()]
+    if missing:
+        raise NotImplementedError(
+            "SGLANG_TPU_MUSE_MOE_MODE=ep: extend must run prefill/spep on the decode layout; "
+            f"set {', '.join(missing)}"
+        )
+    if tpu_envs.SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER.get():
+        raise NotImplementedError(
+            "SGLANG_TPU_MUSE_MOE_MODE=ep: prefill/spep has no SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER"
+        )
+
+
+def _ep_wo(
+    weight: torch.Tensor, *, rank: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Under EP, the whole o_proj (RowParallel, [H, qd] per rank as loaded) as fp8 K-major
+    [tp * qd, H], which prefill/spep reads, this rank's row block of it, which decode reads,
+    and their shared per-output-channel scales [H] (one quantization of the whole matrix)."""
+    from sglang.srt.distributed import tensor_model_parallel_all_gather
+
+    qd = weight.shape[1]
+    mine = _k_major(weight)
+    # K-major first, then the rank blocks stacked along dim 0 (rank order)
+    gathered = tensor_model_parallel_all_gather(mine, dim=0)
+    if not torch.equal(gathered[rank * qd : (rank + 1) * qd], mine):
+        raise RuntimeError(
+            f"Muse EP: rank {rank}'s block of the gathered wo is not its own"
+        )
+    whole, scale = _fp8_channelwise(gathered)
+    return whole, whole[rank * qd : (rank + 1) * qd].contiguous(), scale
+
+
+def _kperm_index(n: int, device: torch.device) -> torch.Tensor:
+    return torch.as_tensor(kperm(n), dtype=torch.int32, device=device)
+
+
+def _pool_weight(weight: torch.Tensor, *, ep: bool) -> torch.Tensor:
+    """K-major pre_expert_proj [H, H_e / tp] (TP) or, under EP, the whole [H, H_e] replicated
+    on every rank with its columns in kperm order (a ColumnParallel shard per rank as loaded)."""
+    if not ep:
+        return _k_major(weight)
+    from sglang.srt.distributed import tensor_model_parallel_all_gather
+
+    whole = _k_major(
+        tensor_model_parallel_all_gather(weight.detach().contiguous(), dim=0)
+    )
+    return whole.index_select(
+        1, _kperm_index(whole.shape[1], whole.device)
+    ).contiguous()
+
+
+def _unpool_weight(weight: torch.Tensor, *, ep: bool) -> torch.Tensor:
+    """K-major post_expert_proj [H_e, H / tp] (TP) or, under EP, the whole [H_e, H]."""
+    if not ep:
+        return _k_major(weight)
+    from sglang.srt.distributed import tensor_model_parallel_all_gather
+
+    return _k_major(
+        tensor_model_parallel_all_gather(weight.detach().contiguous(), dim=0)
+    )
 
 
 def w4a16_layers_of(kinds: tuple, qblock: int) -> tuple:
@@ -258,7 +355,7 @@ class MuseMegakernel(torch.nn.Module):
     def __init__(
         self,
         *,
-        geo: _ModelGeometry,
+        geo: _ModelSpec,
         weights: dict,
         experts: list,
         kinds: tuple,
@@ -298,6 +395,10 @@ class MuseMegakernel(torch.nn.Module):
         # entries alias FusedMoE parameters.
         for name in WEIGHT_NAMES:
             self.register_buffer(f"w_{name}", weights[name], persistent=False)
+        # EP: prefill/spep's o-proj reads the whole wo; decode keeps this rank's row block
+        self.prefill_whole_wo = "wo_full" in weights
+        if self.prefill_whole_wo:
+            self.register_buffer("w_wo_full", weights["wo_full"], persistent=False)
         for i, t in enumerate(experts):
             self.register_buffer(f"expert_{i}", t, persistent=False)
         self.n_expert_refs = len(experts)
@@ -324,17 +425,10 @@ class MuseMegakernel(torch.nn.Module):
                 )
         parallel = get_parallel()
         moe_mode = resolve_moe_mode(parallel.moe_ep_size)
-        if moe_mode == "ep":
-            # the EP layout has no serving weight load
-            raise NotImplementedError(
-                "SGLANG_TPU_MUSE_MOE_MODE=ep: the Muse EP megakernel is not wired for "
-                "serving: it needs replicated pre/post_expert_proj (ColumnParallel under "
-                "EP), experts in the EP layout "
-                "(kperm rows, chunk_cols-interleaved gate/up, which the native fused-RS MoE "
-                "also reads) and, with SGLANG_TPU_MUSE_MK_QBLOCK, "
-                "block-requantized scales shared with them"
-            )
-        if not (
+        ep = moe_mode == "ep"
+        if ep:
+            _validate_ep_serving(parallel)
+        elif not (
             parallel.moe_ep_size == 1
             and parallel.moe_tp_size == parallel.tp_size == parallel.attn_tp_size
         ):
@@ -357,19 +451,24 @@ class MuseMegakernel(torch.nn.Module):
             )
         if prefill:
             _check_prefill_setup()
-        geo = _ModelGeometry(model)
+        geo = _ModelSpec(model, ep_ranks=parallel.moe_ep_size if ep else 1)
         decoder = model.model
         L, H = geo.n_layers, geo.hidden
         Ep = -(-geo.n_experts // LANE) * LANE
         device = decoder.norm.weight.device
         qkvg, wo, wpool, wunpool, wrouter, smalls = [], [], [], [], [], []
+        wo_full: list[torch.Tensor] = []  # EP only: the whole wo prefill/spep reads
         experts, kinds = [], []
         qblock = tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.get()
         if qblock:
             # One copy, before stacking: the native fused-RS MoE (extend, large steps) reads it too.
             for layer in decoder.layers:
                 if _expert_kind(layer.mlp.experts) == "fp4":
-                    requant_tpu_nvfp4_experts(layer.mlp.experts, qblock)
+                    requant_tpu_nvfp4_experts(
+                        layer.mlp.experts,
+                        qblock,
+                        ep_ranks=parallel.moe_ep_size if ep else 0,
+                    )
             torch.accelerator.synchronize()
             logger.info("Muse megakernel: fp4 experts requantized to block %d", qblock)
         for layer in decoder.layers:
@@ -381,9 +480,16 @@ class MuseMegakernel(torch.nn.Module):
                     torch.cat([attn.qkv_proj.weight, attn.gate_proj.weight], dim=0)
                 )
             )
-            wo.append(_k_major(attn.o_proj.weight))
-            wpool.append(_k_major(moe.pre_expert_proj.weight))
-            wunpool.append(_k_major(moe.post_expert_proj.weight))
+            if ep:
+                whole, mine, wo_scale = _ep_wo(
+                    attn.o_proj.weight, rank=parallel.tp_rank
+                )
+                wo_full.append(whole)
+                wo.append(mine)
+            else:
+                wo.append(_k_major(attn.o_proj.weight))
+            wpool.append(_pool_weight(moe.pre_expert_proj.weight, ep=ep))
+            wunpool.append(_unpool_weight(moe.post_expert_proj.weight, ep=ep))
             rw = moe.gate.weight.detach()
             rw = rw if rw.shape == (H, geo.n_experts) else rw.t()
             rpad = torch.zeros(H, Ep, dtype=torch.bfloat16, device=device)
@@ -406,7 +512,11 @@ class MuseMegakernel(torch.nn.Module):
             sm[S["ffn_beta"]] = (
                 layer.post_feedforward_residual_gate.beta.float().reshape(-1)
             )
-            sm[S["pre_expert_w"], : geo.expert_hidden] = moe.pre_expert_norm.gain()
+            pre_expert_w = moe.pre_expert_norm.gain()
+            if ep:
+                # the pooled width in kperm order, as wpool's columns
+                pre_expert_w = pre_expert_w[_kperm_index(geo.expert_hidden, device)]
+            sm[S["pre_expert_w"], : geo.expert_hidden] = pre_expert_w
             sm[S["expert_bias"], :Ep] = NEG
             sm[S["expert_bias"], : geo.n_experts] = moe.e_score_correction_bias.float()
             sm[S["post_expert_w"], : geo.expert_hidden] = moe.post_expert_norm.gain()
@@ -417,12 +527,20 @@ class MuseMegakernel(torch.nn.Module):
                 ("wpool", wpool),
                 ("wunpool", wunpool),
             ):
-                mats[-1], scale = _fp8_channelwise(mats[-1])
+                if ep and name == "wo":
+                    # quantized whole in _ep_wo: the row block shares the whole's scales
+                    scale = wo_scale
+                else:
+                    mats[-1], scale = _fp8_channelwise(mats[-1])
                 sm[S[name + "_s"], : scale.numel()] = scale
             smalls.append(sm)
             kind = _expert_kind(moe.experts)
             kinds.append(kind)
-            experts.extend(_expert_refs(moe.experts, kind))
+            if ep:
+                convert_experts_to_ep(moe.experts, kind, geo.inter_local)
+                experts.extend(ep_expert_refs(moe.experts))
+            else:
+                experts.extend(_expert_refs(moe.experts, kind))
         expert_groups = expert_groups_of(
             tuple(kinds), tpu_envs.SGLANG_TPU_MUSE_MK_EXPERT_GROUP.get()
         )
@@ -453,6 +571,8 @@ class MuseMegakernel(torch.nn.Module):
             "wrouter": _stack(wrouter),
             "wunpool": _stack(wunpool),
         }
+        if wo_full:
+            weights["wo_full"] = _stack(wo_full)
         extra = sum(t.numel() * t.element_size() for t in weights.values())
         logger.info(
             "Muse megakernel prepared: %d layers, experts %s, %.2f GiB of K-major copies per device",
@@ -473,7 +593,8 @@ class MuseMegakernel(torch.nn.Module):
             moe_mode=moe_mode,
             prefill=prefill,
             prefill_fp8_gather=tpu_envs.SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER.get(),
-            w4a16_layers=w4a16_layers_of(tuple(kinds), qblock),
+            # under EP no native MoE runs (the experts hold the EP layout)
+            w4a16_layers=() if ep else w4a16_layers_of(tuple(kinds), qblock),
         )
         torch.accelerator.synchronize()
         _INSTANCE[:] = [mk]
@@ -493,8 +614,12 @@ class MuseMegakernel(torch.nn.Module):
         capture: tuple,
         kv_sal: bool = False,
         kv_sal_fp8: bool = False,
+        unified_kv: bool = False,
     ) -> MKConfig:
         g = self.geo
+        kv_buf_map, swa_group_map = (
+            unified_kv_maps(g.n_layers, g.global_layers) if unified_kv else ((), ())
+        )
         opt = tpu_envs.SGLANG_TPU_MUSE_MK_OPT.get()
         fold_env = tpu_envs.SGLANG_TPU_MUSE_MK_FOLD.get()
         # the EP layout runs the row-tiled program at every size
@@ -523,6 +648,8 @@ class MuseMegakernel(torch.nn.Module):
                 else 3
             )
         cfg = MKConfig(
+            kv_buf_map=kv_buf_map,
+            swa_group_map=swa_group_map,
             hidden=g.hidden,
             head_dim=g.head_dim,
             q_heads=g.q_heads,
@@ -558,7 +685,9 @@ class MuseMegakernel(torch.nn.Module):
             # SAL chunks are one expert w13 slot row of tokens (the ring is a view of those slots)
             chunk_pages=chunk_pages,
             swa_chunk_pages=swa_chunk_pages,
-            swa_window_table=_swa_window_table(kv_sal, n_page_entries),
+            swa_window_table=_swa_window_table(
+                kv_sal, n_page_entries, 1 + (max(swa_group_map) if swa_group_map else 0)
+            ),
             kv_packed=self.kv_packed and not kv_sal,
             kv_sal=kv_sal,
             kv_sal_fp8=kv_sal_fp8,
@@ -845,7 +974,11 @@ class MuseMegakernel(torch.nn.Module):
     def check_kv_pools(self, pool) -> None:
         """Raise unless the KV pools have a layout the kernel reads: bf16 or fp8 SEQ_ALONG_LANE
         pools, or bf16 fused pools with heads packed exactly when the kernel was built for it."""
-        for p in _sub_pools(pool):
+        if isinstance(pool, TpuUnifiedSWAKVPool) and self.moe_mode == "ep":
+            raise NotImplementedError(
+                "the EP Muse megakernel does not read TpuUnifiedSWAKVPool's shared KV buffers"
+            )
+        for p in _layout_pools(pool, self.geo):
             if type(p) is TpuSeqAlongLaneKVPool:
                 if p.store_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
                     raise NotImplementedError(
@@ -868,13 +1001,32 @@ class MuseMegakernel(torch.nn.Module):
                 )
 
     def callable_for(self, cfg: MKConfig):
-        if cfg not in self._ops:
-            self._ops[cfg] = _build_callable(cfg, self.tp_size)
-        return self._ops[cfg]
+        arm = ep_arm(cfg.rows) if self.moe_mode == "ep" else None
+        if (cfg, arm) not in self._ops:
+            self._ops[(cfg, arm)] = _build_callable(cfg, self.tp_size, arm)
+        return self._ops[(cfg, arm)]
 
-    def prefill_config(self, *, rows: int, capture: tuple) -> PFConfig:
+    def prefill_config(
+        self, *, rows: int, capture: tuple, unified_kv: bool = False
+    ) -> PFConfig:
         g = self.geo
+        sp = tpu_envs.SGLANG_TPU_MUSE_MK_PREFILL_SP.get()
+        if sp and self.moe_mode != "ep":
+            raise NotImplementedError(
+                "SGLANG_TPU_MUSE_MK_PREFILL_SP runs the MoE on whole experts (EP): it needs "
+                f"moe_mode ep, got {self.moe_mode}"
+            )
+        if sp and unified_kv:
+            raise NotImplementedError(
+                "the sequence-parallel Muse prefill program does not read "
+                "TpuUnifiedSWAKVPool's shared KV buffers"
+            )
+        kv_buf_map, swa_group_map = (
+            unified_kv_maps(g.n_layers, g.global_layers) if unified_kv else ((), ())
+        )
         return PFConfig(
+            kv_buf_map=kv_buf_map,
+            swa_group_map=swa_group_map,
             hidden=g.hidden,
             head_dim=g.head_dim,
             q_heads=g.q_heads,
@@ -898,6 +1050,9 @@ class MuseMegakernel(torch.nn.Module):
             fp8_gather=self.prefill_fp8_gather,
             expert_groups=self.expert_groups,
             w4a16_layers=self.w4a16_layers,
+            sp=sp,
+            expert_kinds=tuple(self.kinds) if sp else (),
+            sp_ep_layout=sp and tpu_envs.SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT.get(),
         ).validate()
 
     def prefill_callable_for(self, cfg: PFConfig):
@@ -944,9 +1099,7 @@ class MuseMegakernel(torch.nn.Module):
                 embeds=embeds, positions=positions, backend=backend, capture=capture
             )
         page_indices = md.page_indices
-        swa_page_indices = (
-            md.swa_page_indices if md.swa_page_indices is not None else page_indices
-        )
+        swa_page_indices = _swa_tables(md)
         n_req = forward_batch.seq_lens.shape[0]
         T = embeds.shape[0]
         if T % n_req:
@@ -962,7 +1115,7 @@ class MuseMegakernel(torch.nn.Module):
         meta = torch.cat([n_live, self.rank_t], dim=0)
         pool = backend.token_to_kv_pool
         self.check_kv_pools(pool)
-        kv = [pool.get_fused_kv_buffer(i) for i in range(self.geo.n_layers)]
+        kv = self._kv_operands(pool)
         weights = [getattr(self, f"w_{n}") for n in WEIGHT_NAMES]
         experts = [getattr(self, f"expert_{i}") for i in range(self.n_expert_refs)]
         hidden, aux = torch.ops.sglang_tpu_pallas.muse_megakernel(
@@ -994,7 +1147,7 @@ class MuseMegakernel(torch.nn.Module):
             )
         md = backend.forward_metadata
         pool = backend.token_to_kv_pool
-        for p in _sub_pools(pool):
+        for p in _layout_pools(pool, self.geo):
             if (
                 type(p) is not TpuSeqAlongLaneKVPool
                 or p.store_dtype != torch.float8_e4m3fn
@@ -1003,12 +1156,15 @@ class MuseMegakernel(torch.nn.Module):
                     f"the Muse prefill program reads fp8 SEQ_ALONG_LANE pools, got "
                     f"{type(p).__name__} ({p.store_dtype})"
                 )
-        swa_page_indices = (
-            md.swa_page_indices if md.swa_page_indices is not None else md.page_indices
-        )
+        swa_page_indices = _swa_tables(md)
         meta = torch.cat([md.active_num_tokens.reshape(1).to(torch.int32), self.rank_t])
-        kv = [pool.get_fused_kv_buffer(i) for i in range(self.geo.n_layers)]
-        weights = [getattr(self, f"w_{n}") for n in WEIGHT_NAMES]
+        kv = self._kv_operands(pool)
+        weights = [
+            self.w_wo_full
+            if n == "wo" and self.prefill_whole_wo
+            else getattr(self, f"w_{n}")
+            for n in WEIGHT_NAMES
+        ]
         experts = [getattr(self, f"expert_{i}") for i in range(self.n_expert_refs)]
         hidden, aux = torch.ops.sglang_tpu_pallas.muse_prefill(
             meta,
@@ -1025,6 +1181,13 @@ class MuseMegakernel(torch.nn.Module):
             list(capture),
         )
         return hidden, (aux if capture else None)
+
+    def _kv_operands(self, pool) -> list[torch.Tensor]:
+        """The programs' KV operands: one buffer per layer, or TpuUnifiedSWAKVPool's shared
+        buffers (MKConfig / PFConfig kv_buf_map map layers onto them)."""
+        if isinstance(pool, TpuUnifiedSWAKVPool):
+            return list(pool.kv_pool.page_buffers())
+        return [pool.get_fused_kv_buffer(i) for i in range(self.geo.n_layers)]
 
 
 # The op implementation runs outside the traced region and needs the prepared weights'
@@ -1076,6 +1239,7 @@ def _register_op() -> None:
             capture=tuple(capture),
             kv_sal=kv_sal,
             kv_sal_fp8=kv_sal and kv[0].dtype == torch.float8_e4m3fn,
+            unified_kv=len(kv) != mk.geo.n_layers,
         )
         callable_ = mk.callable_for(cfg)
         with tpu_info_for_cpu_export():
@@ -1114,7 +1278,11 @@ def _register_prefill_op() -> None:
         from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
         mk = _INSTANCE[0]
-        cfg = mk.prefill_config(rows=emb.shape[0], capture=tuple(capture))
+        cfg = mk.prefill_config(
+            rows=emb.shape[0],
+            capture=tuple(capture),
+            unified_kv=len(kv) != mk.geo.n_layers,
+        )
         callable_ = mk.prefill_callable_for(cfg)
         with tpu_info_for_cpu_export():
             outs = callable_(
@@ -1160,12 +1328,16 @@ _TILED_VY_MIN_SLOTS = 2
 _TILED_VY_MIN_DEPTH = 3
 
 
-def _swa_window_table(kv_sal: bool, n_page_entries: int) -> bool:
+def _swa_window_table(kv_sal: bool, n_page_entries: int, n_swa_groups: int = 1) -> bool:
     mode = tpu_envs.SGLANG_TPU_MUSE_MK_SWA_WINDOW_TABLE.get()
     if mode not in ("auto", "0", "1"):
         raise ValueError(f"SGLANG_TPU_MUSE_MK_SWA_WINDOW_TABLE={mode!r}: auto, 0 or 1")
     if mode == "auto":
-        return kv_sal and 2 * 4 * n_page_entries > _SMEM_PAGE_TABLES_BUDGET
+        # int32 tables: pages_full plus one pages_swa per SWA page group
+        return (
+            kv_sal
+            and (1 + n_swa_groups) * 4 * n_page_entries > _SMEM_PAGE_TABLES_BUDGET
+        )
     return mode == "1"
 
 
@@ -1219,12 +1391,56 @@ def _default_tiled_pair_y(rows: int) -> int:
     return 1 if rows < 80 else 2
 
 
-def _sub_pools(pool) -> tuple:
-    return (
-        (pool.full_kv_pool, pool.swa_kv_pool)
-        if isinstance(pool, SWAKVPool)
-        else (pool,)
-    )
+def unified_kv_maps(
+    n_layers: int, global_layers: tuple
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """``(kv_buf_map, swa_group_map)`` matching ``TpuUnifiedSWAKVPool``'s layer assignment:
+    global layer i in buffer i, SWA layer j in buffer j % G and page group j // G."""
+    gl = set(global_layers)
+    full_ids = sorted(gl)
+    swa_ids = [i for i in range(n_layers) if i not in gl]
+    if not full_ids:
+        raise ValueError("TpuUnifiedSWAKVPool needs at least one global layer")
+    g = len(full_ids)
+    buf = [0] * n_layers
+    grp = [0] * n_layers
+    for i, layer in enumerate(full_ids):
+        buf[layer] = i
+    for j, layer in enumerate(swa_ids):
+        buf[layer] = j % g
+        grp[layer] = j // g
+    return tuple(buf), tuple(grp)
+
+
+def _layout_pools(pool, geo) -> tuple:
+    """The KV pools whose layout the programs must accept; a unified pool must also assign
+    layers to buffers and SWA groups as unified_kv_maps does."""
+    if isinstance(pool, TpuUnifiedSWAKVPool):
+        want = unified_kv_maps(geo.n_layers, geo.global_layers)
+        got = (
+            tuple(pool._buffer_idx(i) for i in range(geo.n_layers)),
+            tuple(pool.swa_page_group(i) for i in range(geo.n_layers)),
+        )
+        if got != want:
+            raise ValueError(
+                "TpuUnifiedSWAKVPool's layer-to-buffer or SWA-group mapping does not "
+                "match the Muse megakernel geometry"
+            )
+        return (pool.kv_pool,)
+    if isinstance(pool, SWAKVPool):
+        return (pool.full_kv_pool, pool.swa_kv_pool)
+    return (pool,)
+
+
+def _swa_tables(md) -> torch.Tensor:
+    """pages_swa: the SWA page table, or the unified pool's SWA groups' tables back to back."""
+    if md.swa_page_indices is None:
+        return md.page_indices
+    if md.swa_group_page_indices is None:
+        return md.swa_page_indices
+    return torch.cat(
+        [md.swa_page_indices.reshape(1, -1), md.swa_group_page_indices], dim=0
+    ).reshape(-1)
 
 
 def is_sal_pool_shape(shape: tuple, geo) -> bool:
@@ -1319,14 +1535,16 @@ def _check_prefill_setup() -> None:
         )
 
 
-def _build_callable(cfg: MKConfig, tp: int):
-    """The megakernel + KV scatter as one jitted ``shard_map`` program over the TP mesh."""
-    L = cfg.n_layers
+def _build_callable(cfg: MKConfig, tp: int, ep: EPArm | None = None):
+    """The megakernel + KV scatter as one jitted ``shard_map`` program over the TP mesh.
+
+    ep: the EP megakernel's arm (decode/spep), or None for the TP megakernel."""
+    B = cfg.n_kv_buffers
     nw = len(WEIGHT_NAMES)
     ne = n_expert_refs(cfg)
-    n_args = 5 + nw + ne + L
+    n_args = 5 + nw + ne + B
     kv0 = 5 + nw + ne
-    mk = K.megakernel_call(cfg)
+    mk = ep_megakernel_call(cfg, arm=ep) if ep else K.megakernel_call(cfg)
     kvw = K.kv_write_call(cfg)
 
     def body(*xs):
@@ -1335,17 +1553,20 @@ def _build_callable(cfg: MKConfig, tp: int):
         return (hid, aux, *pools)
 
     tag = f"r{cfg.rows}_q{cfg.rows_per_req}_n{cfg.n_req}_c{len(cfg.capture_layers)}_p{cfg.pages_per_seq}"
+    if cfg.kv_buf_map:
+        tag += f"_ukv{B}"
     callable_ = _export_program(
         body,
         tp=tp,
         n_args=n_args,
         kv0=kv0,
-        n_out=2 + L,
-        tag=f"muse_megakernel_{tag}",
+        n_out=2 + B,
+        tag=f"muse_{f'ep_{ep}_' if ep else ''}megakernel_{tag}",
     )
     logger.info(
-        "Muse megakernel built: rows=%d q=%d requests=%d capture=%s pages/seq=%d "
+        "Muse megakernel built: ep=%s rows=%d q=%d requests=%d capture=%s pages/seq=%d "
         "row_tile=%d ring=%d folds=%s",
+        ep,
         cfg.rows,
         cfg.rows_per_req,
         cfg.n_req,
@@ -1361,18 +1582,21 @@ def _build_callable(cfg: MKConfig, tp: int):
 def _build_prefill_callable(cfg: PFConfig):
     """The prefill program (prefill.build_forward) over the TP mesh; batched RPA updates the
     pools in place."""
-    L = cfg.n_layers
-    n_args = PF.N_STEP_ARGS + len(WEIGHT_NAMES) + n_expert_refs(cfg) + L
+    B = cfg.n_kv_buffers
+    n_experts = PF_SP.n_expert_refs(cfg) if cfg.sp else n_expert_refs(cfg)
+    n_args = PF.N_STEP_ARGS + len(WEIGHT_NAMES) + n_experts + B
+    ukv = f"_ukv{B}" if cfg.kv_buf_map else ""
     callable_ = _export_program(
-        PF.build_forward(cfg),
+        (PF_SP.build_forward if cfg.sp else PF.build_forward)(cfg),
         tp=cfg.tp,
         n_args=n_args,
-        kv0=n_args - L,
-        n_out=2 + L,
-        tag=f"muse_prefill_r{cfg.rows}_c{len(cfg.capture_layers)}",
+        kv0=n_args - B,
+        n_out=2 + B,
+        tag=f"muse_prefill{'_sp' if cfg.sp else ''}_r{cfg.rows}_c{len(cfg.capture_layers)}{ukv}",
     )
     logger.info(
-        "Muse prefill program built: rows=%d capture=%s fp8_gather=%s w4a16_layers=%d",
+        "Muse prefill program built: sp=%s rows=%d capture=%s fp8_gather=%s w4a16_layers=%d",
+        cfg.sp,
         cfg.rows,
         cfg.capture_layers,
         cfg.fp8_gather,

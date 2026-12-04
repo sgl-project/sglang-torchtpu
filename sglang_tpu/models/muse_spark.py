@@ -48,18 +48,25 @@ from sglang.srt.layers.quantization.modelopt_quant import ModelOptQuantConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import PPMissingLayer, copy_or_rebind_param
+from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_parallel, process_model_config
-from sglang.srt.utils import add_prefix, make_pp_layers
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.expert_loading import _wait_for
 from sglang_tpu.fp8_moe import _free_replaced_storage
 from sglang_tpu.fp8_moe_fused_rs import apply_fp8_fused_rs, prepare_fp8_fused_rs
+from sglang_tpu.moe.router_topk_tpu import (
+    fits_sigmoid_router_topk,
+    register_router_topk_op,
+    sigmoid_router_topk,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +90,20 @@ _QKV_SHARDS = ((".q_proj.", "q"), (".k_proj.", "k"), (".v_proj.", "v"))
 _FUSED_RS_POST_EXPERT_NORM_EPS = 1e-8
 # Sigmoid router scores are renormalized over the top-k with this epsilon.
 _ROUTE_EPS = 1e-15
+
+
+def _sort_router_topk(
+    logits: torch.Tensor, bias: torch.Tensor, k: int, eps: float, scale: float
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    scores = torch.sigmoid(logits)
+    _, topk_ids = torch.topk(scores + bias, k, dim=-1)
+    # One-hot select, not gather: TPU runs the row gather as a slow serial loop.
+    expert_ids = torch.arange(scores.shape[-1], device=scores.device)
+    topk_scores = torch.where(
+        topk_ids.unsqueeze(-1) == expert_ids, scores.unsqueeze(1), 0.0
+    ).sum(dim=-1)
+    topk_weights = topk_scores / (topk_scores.sum(dim=-1, keepdim=True) + eps) * scale
+    return topk_weights, topk_ids.to(torch.int32)
 
 
 def _param_name(checkpoint_name: str) -> Optional[str]:
@@ -318,8 +339,10 @@ def _uses_quantized_experts(
 ) -> bool:
     """Whether a layer's experts are serialized NVFP4.
 
-    The checkpoint excludes whole layers with dotted substrings such as
-    ``"layers.0."``, which ModelOpt's component-wise matcher does not accept.
+    The exclusions are either module paths (``modules_to_not_convert``, mapped
+    onto this model by ``hf_to_sglang_mapper``) or whole layers as dotted
+    substrings such as ``"layers.0."`` (``exclude_modules``), which ModelOpt's
+    component-wise matcher does not accept.
     """
     if quant_config is None:
         return False
@@ -522,6 +545,9 @@ class MuseSparkMoE(nn.Module):
         self.e_score_correction_bias = nn.Parameter(
             torch.zeros(self.num_experts, dtype=torch.float32), requires_grad=False
         )
+        # Muse builds no TopK, whose __init__ hook registers the op elsewhere;
+        # it must exist before torch.compile traces the model.
+        register_router_topk_op()
         from sglang_tpu.moe.expert_tp import is_fused_moe_rs_expert_tp
 
         # With expert TP, the small decode-sized projection outputs are gathered
@@ -593,23 +619,21 @@ class MuseSparkMoE(nn.Module):
 
     def _route(self, router_input: torch.Tensor) -> StandardTopKOutput:
         router_logits, _ = self.gate(router_input)
-        scores = torch.sigmoid(router_logits.float() * self.router_multiplier)
-        _, topk_ids = torch.topk(
-            scores + self.e_score_correction_bias, self.top_k, dim=-1
+        select = (
+            sigmoid_router_topk
+            if fits_sigmoid_router_topk(router_logits.shape[0])
+            else _sort_router_topk
         )
-        # One-hot select, not gather: TPU runs the row gather as a slow serial loop.
-        expert_ids = torch.arange(scores.shape[-1], device=scores.device)
-        topk_scores = torch.where(
-            topk_ids.unsqueeze(-1) == expert_ids, scores.unsqueeze(1), 0.0
-        ).sum(dim=-1)
-        topk_weights = (
-            topk_scores
-            / (topk_scores.sum(dim=-1, keepdim=True) + self.route_eps)
-            * self.route_scale
+        topk_weights, topk_ids = select(
+            router_logits.float() * self.router_multiplier,
+            self.e_score_correction_bias,
+            self.top_k,
+            eps=self.route_eps,
+            scale=self.route_scale,
         )
         return StandardTopKOutput(
             topk_weights=topk_weights,
-            topk_ids=topk_ids.to(torch.int32),
+            topk_ids=topk_ids,
             router_logits=router_logits,
         )
 
@@ -849,6 +873,10 @@ class MuseSparkTextModel(nn.Module):
 class MuseSparkForConditionalGeneration(nn.Module):
     """Muse Spark served text-only."""
 
+    # Maps the quantization config's checkpoint module paths (modules_to_not_convert)
+    # onto this decoder, which drops the checkpoint's language_model level.
+    hf_to_sglang_mapper = WeightsMapper(orig_to_new_prefix={_TEXT_PREFIX: "model."})
+
     # Parameters a subclass loads itself (perception towers); the checkpoint
     # completeness check here skips them.
     tower_param_prefixes: Tuple[str, ...] = ()
@@ -961,6 +989,13 @@ class MuseSparkForConditionalGeneration(nn.Module):
             )
             return self.logits_processor(
                 input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
+            )
+        if megakernel is not None and megakernel.moe_mode == "ep":
+            # the experts hold the EP megakernel layout, which no native MoE reads
+            raise RuntimeError(
+                f"Muse EP serving: a {forward_batch.forward_mode.name} step of "
+                f"{input_ids.shape[0]} tokens fell outside the EP programs (decode/verify up "
+                "to SGLANG_TPU_MUSE_MK_MAX_ROWS rows, extend through prefill/spep)"
             )
         hidden_states = self.model(
             input_ids,
