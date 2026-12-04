@@ -545,10 +545,25 @@ def _invoke_v3_kernel(
         use_w8_preset = ("w8" in all_prefill_toks) and not use_w9_preset
         use_w7_preset = ("w7" in all_prefill_toks) or use_w8_preset or use_w9_preset
         is_tp16_sq_target = bool(allow_tp16_sq and is_tp16_sq_shape)
+        raw_ptk_for_lc = (
+            int(topk_slices_override)
+            if topk_slices_override is not None
+            else int(envs.SGLANG_TPU_RPA_V3_PREFILL_TOPK_SLICES.get())
+        )
+        is_dense_lc_tp16 = bool(is_tp16_sq_target and raw_ptk_for_lc == 0)
         eff_lc_toks = set(lc_prefill_toks)
         if use_w9_preset and is_lc_full:
             if not (eff_lc_toks & {"bq1024", "bq2048", "bq4096", "bq8192"}):
-                eff_lc_toks.add("bq4096")
+                eff_lc_toks.add(
+                    "bq8192"
+                    if (
+                        is_dense_lc_tp16
+                        and "bkv4096" not in eff_lc_toks
+                        and "bkv32768" not in eff_lc_toks
+                        and "bkv32k" not in eff_lc_toks
+                    )
+                    else "bq4096"
+                )
             tp8_bq8k = (
                 not is_tp16_sq_target
                 and "bq8192" in eff_lc_toks
@@ -573,10 +588,29 @@ def _invoke_v3_kernel(
                 eff_lc_toks.add("prefix_fast")
             if "nostaged_qo" not in eff_lc_toks:
                 eff_lc_toks.add("staged_qo")
+            has_non8k_bkv = bool(
+                eff_lc_toks
+                & {
+                    "bkv4096",
+                    "bkv16384",
+                    "bkv16k",
+                    "bkv32768",
+                    "bkv32k",
+                    "nobkv8192",
+                }
+            )
             if (
-                not is_tp16_sq_target
+                (
+                    not is_tp16_sq_target
+                    or (
+                        is_dense_lc_tp16
+                        and not has_non8k_bkv
+                        and "nostaged_qo" not in eff_lc_toks
+                    )
+                )
                 and "nogqa8" not in eff_lc_toks
                 and "nogqa8" not in raw_all_toks
+                and "full_nogqa8" not in raw_all_toks
             ):
                 eff_lc_toks.add("gqa8")
         if stationary_q_blocks:
