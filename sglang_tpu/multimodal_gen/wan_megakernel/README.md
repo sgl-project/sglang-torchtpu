@@ -64,12 +64,12 @@ keeps phase C's row-tile loop, all four loops included, within one instruction o
 
 Wan2.2-T2V-A14B on tpu7x 2x2x1 (8 cores), 81 frames, CFG 2 × Ulysses 4. Kernel time per
 layer, with cross-attention over 64 text keys (a 38-54 token prompt and an empty negative
-prompt):
+prompt), relative to 832x480:
 
 | Request | Kernel time per layer | Rows a device |
 | --- | --- | --- |
-| 832x480 | 13.50 ms | 8192 (no padding) |
-| 1280x720 | 55.14 ms | 19456 (75600 tokens, 2.9% padding) |
+| 832x480 | 1.00x | 8192 (no padding) |
+| 1280x720 | 4.08x | 19456 (75600 tokens, 2.9% padding) |
 
 Attention is about 58% of a 480p layer and 76% of a 720p layer, and it runs at its MXU
 floor. On real activations, about 98% of attention tiles take the fixed-offset softmax.

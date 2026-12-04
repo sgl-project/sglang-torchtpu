@@ -217,11 +217,11 @@ class Tiling:
         )
 
 
-# Phase B on v7x (Wan2.2-A14B at 1280x720x81, 75600 tokens, ms a layer): the
-# per-score cost is flat from 4096-row to ~10K-row query tiles (4096 / 2048 /
-# 1024 over 20480 rows a device: 60.8; 9728 / 1024 / 512 over 19456 rows: 57.7,
-# the difference being the 5% more rows), larger query tiles cost more (19456 /
-# 512 / 256: 59.0) and so do larger key-tile steps (9728 / 2048 / 512: 58.5).
+# Phase B on v7x (Wan2.2-A14B at 1280x720x81, 75600 tokens, time a layer against
+# 9728 / 1024 / 512 over 19456 rows a device): the per-score cost is flat from
+# 4096-row to ~10K-row query tiles (4096 / 2048 / 1024 over 20480 rows a device:
+# 1.054x, from its 5% more rows), larger query tiles cost more (19456 / 512 /
+# 256: 1.023x) and so do larger key-tile steps (9728 / 2048 / 512: 1.014x).
 MAX_BLOCK_Q = 10240
 MAX_STEP_SCORES = 10240 * 1024  # block_q x block_kv
 

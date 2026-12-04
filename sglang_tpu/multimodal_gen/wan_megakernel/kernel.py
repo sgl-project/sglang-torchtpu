@@ -58,14 +58,14 @@ LOG2E = math.log2(math.e)
 # Softmax without a running max (exact, by bounds). Scores s (log2 units) of a
 # query tile are bounded by |q| max|k| / sqrt(D) (Cauchy-Schwarz on the bf16
 # values the MXU multiplies). V is stored times 2^-17 (phase A; a power of two,
-# so exact) and the output divides by l 2^-17. "fixed": every |s| <= 109 ->
-# p = exp2(s) in [2^-109, 2^109] (no offset to subtract), a sum over 2^15 keys
-# below 2^124 and times |v 2^-17| < 2^3 below 2^127. "rowfix": p = exp2(s -
-# (bound_row - 80)) <= 2^80. Either is exact unless a row's largest weights are
-# lost to underflow (fixed: a real row whose best score is under about -80, its
-# products p v 2^-17 under 2^-126; rowfix: a bound loose by over ~160), which a
-# row sum under 2^-80 flags: then the tile reruns with a running max.
-FIXED_BOUND = 109.0
+# so exact) and the output divides by l 2^-17. "fixed": every |s| <= 109 (124 -
+# log2(keys) over more than 2^15 keys) -> p = exp2(s) in [2^-109, 2^109] (no offset
+# to subtract), a sum over the keys below 2^124 and times |v 2^-17| < 2^3 below
+# 2^127. "rowfix": p = exp2(s - (bound_row - 80)) <= 2^80. Either is exact unless a
+# row's largest weights are lost to underflow (fixed: a real row whose best score is
+# under about -80, its products p v 2^-17 under 2^-126; rowfix: a bound loose by over
+# ~160), which a row sum under 2^-80 flags: then the tile reruns with a running max.
+FIXED_BOUND, FIXED_SUM_LOG2 = 109.0, 124.0
 V_SCALE = 2.0**-17
 ROW_HEADROOM, ROW_FLOOR = 80.0, 2.0**-80
 # Squared norms summed on the MXU from bf16-rounded squares: relative error
@@ -906,7 +906,7 @@ def _kernel(
                     # fixed branch, and rowfix and the rerun sit in one branch it
                     # skips. floor_flag carries the check out of the branch that
                     # made it.
-                    fixed_ok = bound <= FIXED_BOUND
+                    fixed_ok = bound <= min(FIXED_BOUND, FIXED_SUM_LOG2 - math.log2(S))
 
                     @pl.when(fixed_ok)
                     def _fixed():
