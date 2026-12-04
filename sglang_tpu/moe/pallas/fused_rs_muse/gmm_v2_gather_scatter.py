@@ -1146,6 +1146,11 @@ def inner_kernel(
                         hoisted_lq_blocks=_hoisted_lq_blocks,
                         load_lhs_scale_strip_fn=_load_lhs_scale_strip,
                         zero_spill_sub_m=(scoped_w4a8_mode in (2, 3, 4, 5, 6, 7))
+                        or (
+                            scoped_w4a8_mode == 8
+                            and rhs_qbs >= 4096
+                            and fp4_acc_mode != 3
+                        )
                         or (use_eo_strip_fp8 and eo_fp8_mode >= 2),
                         mh_outer=_use_mh_outer,
                         col_size=col_size,
@@ -1572,7 +1577,12 @@ def inner_kernel(
                         has_prequant_lhs=has_prequant_lhs,
                         hoisted_lq_blocks=_hoisted_lq_blocks,
                         load_lhs_scale_strip_fn=_load_lhs_scale_strip,
-                        zero_spill_sub_m=scoped_w4a8_mode in (2, 3, 4, 5, 6, 7),
+                        zero_spill_sub_m=(scoped_w4a8_mode in (2, 3, 4, 5, 6, 7))
+                        or (
+                            scoped_w4a8_mode == 8
+                            and rhs_qbs >= 4096
+                            and fp4_acc_mode != 3
+                        ),
                         mh_outer=scoped_w4a8_mode in (3, 4, 5, 6),
                         hoist_rhs_scale=scoped_w4a8_mode >= 4,
                         skip_lhs_scale_mul=_skip_lhs_sc,

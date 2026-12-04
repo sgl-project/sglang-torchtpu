@@ -2554,17 +2554,20 @@ def fused_moe_full_bridge_and_ffn(
                             (i8_c, smid, tk_u8_c, tk_w_c)
                         )
                     prev_i8 = i8_c
-                    ag_c = _moe_b2_all_gather_local(i8_c)
-                    ag_chunks.append((off, ck, ag_c, sc_c))
                     tk_u8_list.append(tk_u8_c)
                     tk_w_list.append(tk_w_c)
+                    if idx == len(_pipe_chunks) - 1:
+                        # Queue tiny global_topk_u8 AllGather ahead of final B2 data AG so
+                        # _finish_stage2_routing overlaps behind ag_last instead of stalling on FIFO.
+                        local_topk_ids_u8 = jnp.concatenate(tk_u8_list, axis=0)
+                        local_topk_weights = jnp.concatenate(tk_w_list, axis=0)
+                        global_topk_u8 = jax.lax.all_gather(
+                            local_topk_ids_u8, axis_name=expert_axis, axis=0, tiled=True
+                        )
+                    ag_c = _moe_b2_all_gather_local(i8_c)
+                    ag_chunks.append((off, ck, ag_c, sc_c))
                     off += ck
                 stream_shard_mid = smid
-                local_topk_ids_u8 = jnp.concatenate(tk_u8_list, axis=0)
-                local_topk_weights = jnp.concatenate(tk_w_list, axis=0)
-                global_topk_u8 = jax.lax.all_gather(
-                    local_topk_ids_u8, axis_name=expert_axis, axis=0, tiled=True
-                )
                 if ag_chunks[0][3] is not None:
                     sc_local = jnp.empty((t_local,), dtype=ag_chunks[0][3].dtype)
                     for off_c, _, _, sc_v in ag_chunks:

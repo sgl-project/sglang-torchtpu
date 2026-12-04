@@ -7617,3 +7617,214 @@ def test_w54_swar8_bincount_batched_chipmate_and_48k_slots1_clamp() -> None:
         finally:
             jax.clear_caches()
             gc.collect()
+
+def test_w55_scoped_w4a8_subm_and_pipe_topk_first() -> None:
+    """Verify pre-gmm-w55: (1) m_step=128 under SCOPED_W4A8=2 qbs=2048 & SCOPED_W4A8=8 qbs=4096,
+    keeping qbs=512 m_step=256 untouched; (2) _pipe_chunks launches global_topk_u8 ahead of ag_last."""
+    import gc
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.moe.pallas.fused_rs_muse.fused_moe import (
+        moe_gmm_local_rs_nodedup,
+    )
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.pipeline import (
+        fused_moe_full_bridge_and_ffn,
+    )
+
+    try:
+        topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+        ep_sz = 8
+        mesh = Mesh(np.array(topo.devices), ("model",))
+        sh_r = NamedSharding(mesh, P())
+        sh_m = NamedSharding(mesh, P("model"))
+        sh_m0 = NamedSharding(mesh, P("model", None))
+        sd = jax.ShapeDtypeStruct
+
+        def _lower_gmm(qbs: int, scoped_mode: str, fp4_acc: str) -> str:
+            jax.clear_caches()
+            n_sb = 4096 // qbs
+            t_loc = 2048
+            m_tot = t_loc * 8
+            with patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_FLATTEN_BS_META": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": fp4_acc,
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N": "256",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": scoped_mode,
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_W2_FP8_CACHE": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_GATHER_2AHEAD": "6",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS": "4",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": "2",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_INTERLEAVE_RS": "12",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_SPLIT_LOOP_HALVES": "8",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_DUAL_STORE_HALVES": "4",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_W2_LOAD_AHEAD": "2",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_STAGE2_WAIT_ONLY": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_PACK_U16_LHS": "-1",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_WEIGHT_LOOKAHEAD": "2",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES": "256,4096,4096,4096,4096,2,1",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "-4.0",
+                    "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_CHIPMATE_REBALANCE": "0",
+                },
+            ):
+                def _fn(h, w1, w1s, w2, w2s, w1gs, w2gs, go, tw, ti, pnw):
+                    return moe_gmm_local_rs_nodedup(
+                        h, w1, w1s, None, w2, w2s, None, w1gs, w2gs, go, tw, ti, pnw,
+                        activation="silu", topk=8, ep_size=ep_sz, ep_axis_name="model",
+                        has_post_norm=True, sp_enabled=True, block_scatter=True,
+                        return_tiled=True, return_raw_out_buf=True,
+                    )
+
+                specs = [
+                    sd((m_tot, 4096), jnp.bfloat16, sharding=sh_r),
+                    sd((256, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                    sd((256, n_sb, 8192), jnp.bfloat16, sharding=sh_m),
+                    sd((256, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                    sd((256, n_sb, 4096), jnp.bfloat16, sharding=sh_m),
+                    sd((256, 2), jnp.float32, sharding=sh_m),
+                    sd((256,), jnp.float32, sharding=sh_m),
+                    sd((ep_sz,), jnp.int32, sharding=sh_m),
+                    sd((t_loc, 8), jnp.bfloat16, sharding=sh_r),
+                    sd((m_tot, 8), jnp.int32, sharding=sh_r),
+                    sd((4096,), jnp.bfloat16, sharding=sh_r),
+                ]
+                in_sp = (P(), *(P("model"),) * 7, P(), P(), P())
+                return (
+                    jax.jit(
+                        jax.shard_map(
+                            _fn, mesh=mesh, in_specs=in_sp, out_specs=P("model", None), check_vma=False
+                        )
+                    )
+                    .trace(*specs)
+                    .lower()
+                    .as_text("stablehlo")
+                )
+
+        with (
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+            jax.default_device(jax.devices("cpu")[0]),
+        ):
+            hlo_sw2_2048 = _lower_gmm(2048, "2", "1")
+            assert "gmm_v2" in hlo_sw2_2048
+            hlo_sw8_4096_fa1 = _lower_gmm(4096, "8", "1")
+            hlo_sw8_4096_fa3 = _lower_gmm(4096, "8", "3")
+            hlo_sw8_512 = _lower_gmm(512, "8", "1")
+            assert "-sw8" in hlo_sw8_4096_fa1
+            assert "-sw8" in hlo_sw8_4096_fa3
+            assert "-sw8" in hlo_sw8_512
+
+            jax.clear_caches()
+            t_pipe = 16384
+            with patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2": "4",
+                    "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_POW2_CHUNKS": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_PACK_BF16_SCALE": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS": "512,512,1024",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": "8",
+                    "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N": "256",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS": "4",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES": "256,4096,4096,4096,4096,2,1",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "-4.0",
+                    "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_D_T64_C16": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ROUTING_NATIVE_PACK": "1",
+                },
+            ):
+                def _pipe_3c(a, s, aa, ba, pfw, wr, eb, wp, wps, pew, w1, w2, s1, s2, pnw, go, wu, wus, vt):
+                    return jax.shard_map(
+                        lambda *xs: fused_moe_full_bridge_and_ffn(
+                            *xs[:-1],
+                            mesh=mesh,
+                            router_mode="bf16_hilo_pre",
+                            b2_layout="nstream",
+                            b2_two_half=True,
+                            b2_deq0_first=True,
+                            hoist_routing=True,
+                            d_layout="4slab",
+                            d_tok_tile=64,
+                            d_fp8_unpool=True,
+                            in_shard_map=True,
+                            b2_deq0_new_buffer=True,
+                            valid_tokens=xs[-1],
+                            next_in_gather_rows=512,
+                            next_in_gather_static_fp8=True,
+                        ),
+                        mesh=mesh,
+                        in_specs=(
+                            P("model", None), P("model", None),
+                            P(), P(), P(), P(), P(), P(), P(), P(),
+                            P("model"), P("model"), P("model"), P("model"),
+                            P(), P("model"),
+                            P(), P(), P(), P(), P(), P(), P(),
+                        ),
+                        out_specs=(
+                            P("model", None), P("model", None), P("model", None),
+                            P("model", None), P("model", None, None),
+                        ),
+                        check_vma=False,
+                    )(a, s, aa, ba, pfw, wr, eb, wp, wps, pew, w1, w2, s1, s2, pnw, go, wu, wus, pfw, aa, ba, pfw, vt)
+
+                hlo_3c = jax.jit(_pipe_3c).trace(
+                    sd((t_pipe, 8192), jnp.bfloat16, sharding=sh_m0),
+                    sd((t_pipe, 8192), jnp.float32, sharding=sh_m0),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.bfloat16, sharding=sh_r),
+                    sd((8192, 256), jnp.float32, sharding=sh_r),
+                    sd((256,), jnp.float32, sharding=sh_r),
+                    sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                    sd((4096,), jnp.float32, sharding=sh_r),
+                    sd((4096,), jnp.bfloat16, sharding=sh_r),
+                    sd((256, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                    sd((256, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                    sd((256, 1, 8192), jnp.bfloat16, sharding=sh_m),
+                    sd((256, 1, 4096), jnp.bfloat16, sharding=sh_m),
+                    sd((4096,), jnp.bfloat16, sharding=sh_r),
+                    sd((ep_sz,), jnp.int32, sharding=sh_m),
+                    sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((1,), jnp.int32, sharding=sh_r),
+                ).lower().as_text("stablehlo")
+                ag_lines = [
+                    (i, ln)
+                    for i, ln in enumerate(hlo_3c.splitlines())
+                    if "all_gather" in ln or "all-gather" in ln
+                ]
+                idx_topk_ag = [i for i, ln in ag_lines if "16384x8xui8" in ln]
+                idx_last_b2_ag = [
+                    i for i, ln in ag_lines if "8x32768x128xf8E4M3FN" in ln
+                ]
+                assert idx_topk_ag, f"Missing topk all_gather in {ag_lines}"
+                assert idx_last_b2_ag, f"Missing final B2 all_gather in {ag_lines}"
+                assert idx_topk_ag[0] < idx_last_b2_ag[-1]
+    finally:
+        jax.clear_caches()
+        gc.collect()

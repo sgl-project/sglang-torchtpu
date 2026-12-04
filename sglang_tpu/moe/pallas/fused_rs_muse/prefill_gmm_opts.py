@@ -1023,16 +1023,7 @@ def scoped_w4a8_strip_acc(
     scale_is_2d = len(w_scale_ref.shape) == 2
     use_sub_m = zero_spill_sub_m and tile_m >= 256 and (tile_m % 128 == 0)
     eff_mh_outer = mh_outer or (rhs_qbs > 512 and use_sub_m)
-    m_step = (
-        64
-        if (
-            eff_mh_outer
-            and use_sub_m
-            and 512 < rhs_qbs < q_block_size
-            and tile_m % 64 == 0
-        )
-        else (128 if use_sub_m else tile_m)
-    )
+    m_step = 128 if use_sub_m else tile_m
     num_m_halves = tile_m // m_step
     num_r_blocks = tile_k // rhs_qbs
     can_hoist_rs = (
