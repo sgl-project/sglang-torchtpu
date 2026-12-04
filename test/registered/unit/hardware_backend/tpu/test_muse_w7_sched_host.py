@@ -1386,3 +1386,99 @@ def test_w43_parallel_chunk_array_encode_and_alloc_skip_prefix_rewrite():
     assert writes[1][0] == (1, slice(4, 7))
     assert pool_obj.req_to_token[0, :2].tolist() == [20, 21]
     assert pool_obj.req_to_token[1, :7].tolist() == [10, 11, 12, 13, 30, 31, 32]
+
+
+def test_w44_async_decode_transfer_defer_and_burst_result_drain():
+    """Verify TPU 1P1D defers move_transferred behind any non-empty running batch
+    and _run_continuous_decode_burst drains 1 queued result per burst step."""
+    from collections import deque
+    from sglang.srt.disaggregation import decode as disagg_decode
+    from sglang.srt.managers.scheduler import Scheduler
+
+    fn = disagg_decode.SchedulerDisaggregationDecodeMixin._should_defer_decode_transfer
+
+    def _make_disagg_sched(reqs, *, max_reqs=8, waiting=0, transfer=1, beam=False, n=1):
+        sched = SimpleNamespace(
+            disagg_decode_transfer_queue=SimpleNamespace(queue=[object()] * transfer),
+            enable_hisparse=False,
+            enable_priority_scheduling=False,
+            last_batch=None,
+            should_process_last_batch_early=lambda _b: False,
+            grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
+            req_to_token_pool=SimpleNamespace(size=max_reqs),
+            max_running_requests=max_reqs,
+            waiting_queue=[object()] * waiting,
+            running_batch=SimpleNamespace(
+                reqs=list(reqs),
+                beam_tail=(object() if beam else None),
+                is_empty=lambda: len(reqs) == 0,
+            ),
+        )
+        for r in reqs:
+            r.sampling_params = SimpleNamespace(n=n)
+        return sched
+
+    disagg_ok = SimpleNamespace(disaggregation_decode_host_receive_threshold=1)
+    with patch.object(disagg_decode, "get_disagg", return_value=disagg_ok):
+        # 1. TPU + active running batch with free slots (turnover): MUST defer!
+        active_reqs = [SimpleNamespace(finished=lambda: False) for _ in range(5)]
+        sched_active = _make_disagg_sched(active_reqs, max_reqs=8, waiting=0, transfer=2)
+        with patch.object(disagg_decode, "_is_tpu", True):
+            assert fn(sched_active) is True
+        with patch.object(disagg_decode, "_is_tpu", False):
+            assert fn(sched_active) is False
+
+        # 2. TPU + empty running batch or all finished (curr_alive == 0): poll synchronously!
+        with patch.object(disagg_decode, "_is_tpu", True):
+            sched_empty = _make_disagg_sched([], max_reqs=8, waiting=0, transfer=2)
+            assert fn(sched_empty) is False
+            finished_reqs = [SimpleNamespace(finished=lambda: True) for _ in range(3)]
+            sched_fin = _make_disagg_sched(finished_reqs, max_reqs=8, waiting=0, transfer=2)
+            assert fn(sched_fin) is False
+            # Beam / n>1 stay non-deferred for safety.
+            sched_beam = _make_disagg_sched(active_reqs, beam=True)
+            assert fn(sched_beam) is False
+
+    # 3. _run_continuous_decode_burst drains len(result_queue) > 1 per step (no ST lump!).
+    events = []
+    sched_b = object.__new__(Scheduler)
+    sched_b.result_queue = deque([("b0", "r0")])
+    sched_b.kv_free_fence = SimpleNamespace(
+        on_batch_formed=lambda: events.append("formed"),
+        on_forward_launched=lambda r: events.append(("launched", r)),
+    )
+    sched_b.is_generation = True
+    sched_b.last_batch = "b0"
+    sched_b.invariant_checker = SimpleNamespace(run=lambda *a: None)
+    sched_b.increment_scheduler_iterations = lambda: None
+    sched_b._apply_war_barrier = lambda: None
+    sched_b.launch_batch_sample_if_needed = lambda r, b: events.append(("sample", r))
+    sched_b.process_batch_result = lambda b, r: events.append(("process", r, len(sched_b.result_queue)))
+
+    step_idx = [0]
+
+    def _can_cont(_b, burst_steps, **_kw):
+        return burst_steps < 3
+
+    def _next_batch(_rb, **_kw):
+        step_idx[0] += 1
+        tag = f"b{step_idx[0]}"
+        return SimpleNamespace(copy=lambda t=tag: t)
+
+    def _run_batch(b):
+        return f"r{b.copy()[1:]}"
+
+    sched_b._can_continue_decode_burst = _can_cont
+    sched_b._next_continuous_decode_batch = _next_batch
+    sched_b._flush_staging_scatters = lambda: None
+    sched_b.running_batch = SimpleNamespace()
+    sched_b.run_batch = _run_batch
+
+    out_batch = Scheduler._run_continuous_decode_burst(sched_b, "b0", is_disagg_decode=True)
+    assert out_batch.copy() == "b2"
+    # Each burst step left result_queue at len==1 after popping the prior result!
+    assert list(sched_b.result_queue) == [("b2", "r2")]
+    assert events == [
+        "formed", ("launched", "r1"), ("process", "r0", 1), ("sample", "r1"),
+        "formed", ("launched", "r2"), ("process", "r1", 1), ("sample", "r2"),
+    ]

@@ -5547,10 +5547,13 @@ class SchedulerDisaggregationDecodeMixin:
     def _should_defer_decode_transfer(self: Scheduler) -> bool:
         """Return whether moving completed KV transfers can wait until after run_batch.
 
-        When the running batch has no free slots (or waiting_queue already covers
-        every free slot), move_transferred() cannot admit a request into this step's
-        batch, so running Raiden drain + dpoll collective + metadata commit inside
-        the post-launch TPU shadow avoids stalling the next decode step launch.
+        On TPU with an active running batch (``curr_alive > 0``), ``run_batch()``
+        launches a device forward this iteration regardless, so deferring
+        ``_move_transferred_requests()`` (Raiden drain + Gloo all-reduce + commit)
+        into the post-launch ``on_forward_launched`` shadow overlaps transfer
+        completion with TPU execution even during slot turnover. When
+        ``curr_alive == 0`` (empty batch), poll synchronously to avoid an extra
+        idle step. Non-TPU keeps the original saturation/queue-cover rule.
         """
         if (
             not self.disagg_decode_transfer_queue.queue
@@ -5564,6 +5567,7 @@ class SchedulerDisaggregationDecodeMixin:
         batch_cap = min(self.req_to_token_pool.size, self.max_running_requests)
         rb = self.running_batch
         if rb.is_empty():
+            curr_alive = 0
             free_slots = batch_cap
         else:
             if getattr(rb, "beam_tail", None) is not None or any(
@@ -5573,6 +5577,8 @@ class SchedulerDisaggregationDecodeMixin:
                 return False
             curr_alive = sum(1 for r in rb.reqs if not r.finished())
             free_slots = batch_cap - curr_alive
+        if _is_tpu and curr_alive > 0:
+            return True
         return free_slots <= 0 or len(self.waiting_queue) >= free_slots
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)

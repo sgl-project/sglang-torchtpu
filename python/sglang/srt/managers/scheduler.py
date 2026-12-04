@@ -3127,6 +3127,12 @@ class Scheduler(
             self.result_queue.append((decode_batch.copy(), batch_result))
             if self.kv_free_fence is not None:
                 self.kv_free_fence.on_forward_launched(batch_result)
+            # Drain 1 queued result per burst step behind the just-launched TPU
+            # forward (mirrors outer loop keep=1) so ST>1 never accumulates a
+            # multi-step process_batch_result lump at burst exit.
+            while len(self.result_queue) > 1:
+                tmp_batch, tmp_result = self.result_queue.popleft()
+                self.process_batch_result(tmp_batch, tmp_result)
             if self.is_generation:
                 self.launch_batch_sample_if_needed(batch_result, decode_batch)
             self.last_batch = decode_batch
