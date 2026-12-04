@@ -46,7 +46,9 @@ from sglang.srt.observability.metrics_collector import (
     SchedulerMetricsCollector,
 )
 from sglang.srt.observability.scheduler_stage_metrics import (
+    SCHEDULER_STAGE_IDLE,
     SCHEDULER_STAGE_RECV_REQUESTS,
+    SCHEDULER_STAGE_RUN_BATCH,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.device_timer import DeviceTimer, _TimingInterval, device_timer_ctx
@@ -1397,6 +1399,90 @@ class TestSchedulerTimeAccounting(CustomTestCase):
             ),
             0.3,
         )
+
+    def test_leaving_idle_starts_a_new_stage_log_window(self):
+        """The first decode log after an idle gap covers the burst only."""
+        clock = iter(range(0, 10**12, 1_000_000))  # 1 ms per clock read
+        collector = self.reporter.metrics_collector
+        collector.increment_scheduler_iterations = lambda: None
+        recorder = self.reporter.scheduler_stage_metrics
+        with (
+            patch(
+                "sglang.srt.managers.scheduler_components.metrics_reporter.time.monotonic_ns",
+                side_effect=lambda: next(clock),
+            ),
+            patch(
+                "sglang.srt.observability.scheduler_stage_metrics.time.monotonic_ns",
+                side_effect=lambda: next(clock),
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.metrics_reporter.time.process_time_ns",
+                return_value=0,
+            ),
+        ):
+            self.reporter.start_scheduler_time_accounting()
+            for _ in range(3):  # idle iterations (on_idle)
+                self.reporter.increment_scheduler_iterations()
+                with recorder.record(SCHEDULER_STAGE_IDLE):
+                    pass
+                self.reporter.record_scheduler_idle()
+            # A request arrives: the window restarts at this iteration.
+            self.reporter.increment_scheduler_iterations()
+            self.reporter.record_scheduler_active(event_ns=next(clock))
+            self.assertEqual(self.reporter._stage_log_window_iterations, 1)
+            self.assertEqual(recorder.take_idle_entries(), 0)
+            with recorder.record(SCHEDULER_STAGE_RUN_BATCH):
+                pass
+            self.reporter.increment_scheduler_iterations()
+            with recorder.record(SCHEDULER_STAGE_RUN_BATCH):
+                pass
+            fragment = self.reporter.scheduler_stage_log_string()
+
+        self.assertTrue(fragment.startswith("scheduler ms/iter: busy "), fragment)
+        self.assertIn("(2 iters)", fragment)
+        self.assertIn("run_batch", fragment)
+        self.assertNotIn("idle", fragment)
+        # Prometheus still received the idle span.
+        self.assertTrue(
+            any(
+                sample["stage"] == SCHEDULER_STAGE_IDLE for sample in self.stage_seconds
+            )
+        )
+        self.assertEqual(self.reporter._stage_log_window_iterations, 0)
+
+    def test_idle_iterations_inside_a_window_are_reported_apart(self):
+        """A no-batch iteration while requests are queued (no idle transition)
+        stays in the window but out of the busy means."""
+        clock = iter(range(0, 10**12, 1_000_000))
+        self.reporter.metrics_collector.increment_scheduler_iterations = lambda: None
+        recorder = self.reporter.scheduler_stage_metrics
+        with (
+            patch(
+                "sglang.srt.managers.scheduler_components.metrics_reporter.time.monotonic_ns",
+                side_effect=lambda: next(clock),
+            ),
+            patch(
+                "sglang.srt.observability.scheduler_stage_metrics.time.monotonic_ns",
+                side_effect=lambda: next(clock),
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.metrics_reporter.time.process_time_ns",
+                return_value=0,
+            ),
+        ):
+            self.reporter.start_scheduler_time_accounting()
+            self.reporter.record_scheduler_active(event_ns=next(clock))
+            self.reporter.scheduler_stage_log_string()  # open a fresh window
+            for stage in (SCHEDULER_STAGE_RUN_BATCH, SCHEDULER_STAGE_IDLE):
+                self.reporter.increment_scheduler_iterations()
+                with recorder.record(stage):
+                    pass
+            fragment = self.reporter.scheduler_stage_log_string()
+
+        self.assertIn("busy ", fragment)
+        self.assertRegex(fragment, r"^scheduler ms/iter: busy [0-9.]+ \(1 iters\) \| ")
+        self.assertIn(" run_batch ", fragment)
+        self.assertRegex(fragment, r"\| idle [0-9.]+ ms \(1 iters\)$")
 
     def test_counts_idle_wall_time_and_process_cpu_time(self):
         wall_timestamps = [

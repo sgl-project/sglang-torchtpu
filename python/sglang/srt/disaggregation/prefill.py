@@ -1147,7 +1147,7 @@ class SchedulerDisaggregationPrefillMixin:
         )
 
         if copy_done is not None:
-            copy_done.synchronize()
+            self.batch_result_processor.wait_copy_done(result)
         auxiliary_output_starts = (
             self.batch_result_processor.snapshot_auxiliary_output_starts(batch, result)
         )
