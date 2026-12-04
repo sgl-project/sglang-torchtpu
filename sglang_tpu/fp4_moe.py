@@ -9,6 +9,8 @@ use W4A8; blocks 16/32/64/128 use W4A16. The static ``input_scale`` is unused.
 
 from __future__ import annotations
 
+import functools
+
 import torch
 
 from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
@@ -17,6 +19,7 @@ from sglang.srt.layers.quantization.mxfp4_tpu_util import (
     _pad_last_axis,
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
+from sglang_tpu._logging import get_logger
 from sglang_tpu.expert_loading import _wait_for
 from sglang_tpu.fp8_moe import (
     _clear_replaced_param,
@@ -30,7 +33,13 @@ from sglang_tpu.fused_rs_sequence_parallel import (
     prepare_tpu_fused_rs_post_expert_norm,
 )
 from sglang_tpu.moe.ep_rank import mask_tpu_moe_non_local_experts, traced_moe_ep_rank
+from sglang_tpu.moe.nvfp4_requant import (
+    requant_nvfp4_checkpoint_blocks,
+    resolve_nvfp4_requant_block_size,
+)
 from sglang_tpu.moe.pallas.fused_moe_op import fused_moe_call
+
+logger = get_logger(__name__)
 
 # Block-512 matches the original FP8 activation quantization block. Both stock
 # Pallas gmm_v2 and fused-RS additionally support block-256 with W4A8 and blocks
@@ -39,6 +48,7 @@ from sglang_tpu.moe.pallas.fused_moe_op import fused_moe_call
 TPU_NVFP4_GROUP_SIZE = 512
 TPU_NVFP4_SUPPORTED_GROUP_SIZES = (16, 32, 64, 128, 256, TPU_NVFP4_GROUP_SIZE)
 PACKING = 2  # two FP4 codes per uint8 byte
+_REQUANT_CHUNK_TARGET_BYTES = 256 << 20
 
 # Keep a bounded fallback above the largest configured serving bucket. The 8K
 # bucket uses one fused-RS invocation; smaller 1K invocations reload expert
@@ -217,6 +227,152 @@ def can_use_tpu_nvfp4_fused_rs(
     )
 
 
+def _requant_chunk_for_layout(
+    packed: torch.Tensor,
+    scale: torch.Tensor,
+    global_scale: torch.Tensor | None,
+    target_block: int,
+    scale_dtype: torch.dtype,
+    use_fused_rs: bool,
+    pad_gate_up: tuple[int, int] | None,
+    pad_k: tuple[int, int] | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if pad_k is not None:
+        pad_k_packed, pad_k_blocks = pad_k
+        packed = _pad_last_axis(packed, pad_k_packed)
+        scale = _pad_last_axis(scale.float(), pad_k_blocks)
+    c, sb = requant_nvfp4_checkpoint_blocks(
+        packed,
+        scale,
+        target_block,
+        scale_dtype=scale_dtype,
+        global_scale=global_scale,
+    )
+    if pad_gate_up is not None:
+        intermediate, pad_n = pad_gate_up
+        c = _pad_gate_up_halves_axis1(c, intermediate, pad_n)
+        if sb.dtype == torch.float8_e4m3fn:
+            sb = _pad_gate_up_halves_axis1(
+                sb.view(torch.uint8), intermediate, pad_n
+            ).view(torch.float8_e4m3fn)
+        else:
+            sb = _pad_gate_up_halves_axis1(sb, intermediate, pad_n)
+    if use_fused_rs:
+        return _transpose_packed_fp4(c), sb.permute(0, 2, 1).contiguous()
+    return (
+        c.permute(0, 2, 1).contiguous(),
+        sb.unsqueeze(-1).permute(0, 2, 3, 1).contiguous(),
+    )
+
+
+@functools.cache
+def _compiled_requant_chunk():
+    return torch.compile(_requant_chunk_for_layout, fullgraph=True, dynamic=False)
+
+
+@functools.cache
+def _log_requant_once(
+    src_group: int, dst_group: int, scale_dtype: torch.dtype, use_fused_rs: bool
+) -> None:
+    logger.info(
+        "NVFP4 MoE requantizing block-%d -> block-%d (%s scales, %s)",
+        src_group,
+        dst_group,
+        scale_dtype,
+        "fused_rs" if use_fused_rs else "gmm_v2",
+    )
+
+
+def _requant_and_prepare_projection(
+    layer: torch.nn.Module,
+    *,
+    weight_name: str,
+    scale_name: str,
+    global_scale_name: str,
+    target_block: int,
+    scale_dtype: torch.dtype,
+    use_fused_rs: bool,
+    pad_gate_up: tuple[int, int] | None = None,
+    pad_k: tuple[int, int] | None = None,
+) -> None:
+    weight_param = getattr(layer, weight_name)
+    scale_param = getattr(layer, scale_name)
+    w_src = weight_param.data
+    s_src = scale_param.data
+    gs_param = getattr(layer, global_scale_name, None)
+    gs_src = gs_param.data if gs_param is not None else None
+
+    num_experts, out_dim, half_k = w_src.shape
+    k_padded = half_k * PACKING + (pad_k[0] * PACKING if pad_k else 0)
+    per_expert_f32_bytes = max(1, out_dim * k_padded * 4)
+    chunk = max(
+        1, min(num_experts, _REQUANT_CHUNK_TARGET_BYTES // per_expert_f32_bytes)
+    )
+
+    on_tpu = w_src.device.type == "tpu"
+    requant_fn = _compiled_requant_chunk() if on_tpu else _requant_chunk_for_layout
+
+    codes: list[torch.Tensor] = []
+    scales: list[torch.Tensor] = []
+    for e0 in range(0, num_experts, chunk):
+        e1 = min(e0 + chunk, num_experts)
+        w_c = w_src[e0:e1]
+        s_c = s_src[e0:e1]
+        gs_c = gs_src[e0:e1] if gs_src is not None else None
+        if on_tpu:
+            # Clone slices so storage_offset == 0 avoids per-chunk recompilation.
+            w_c = w_c.clone()
+            s_c = s_c.clone()
+            if gs_c is not None:
+                gs_c = gs_c.clone()
+            with torch._dynamo.config.patch(recompile_limit=64):
+                c_c, sb_c = requant_fn(
+                    w_c,
+                    s_c,
+                    gs_c,
+                    target_block,
+                    scale_dtype,
+                    use_fused_rs,
+                    pad_gate_up,
+                    pad_k,
+                )
+        else:
+            c_c, sb_c = requant_fn(
+                w_c,
+                s_c,
+                gs_c,
+                target_block,
+                scale_dtype,
+                use_fused_rs,
+                pad_gate_up,
+                pad_k,
+            )
+        del w_c, s_c, gs_c
+        _wait_for(c_c, sb_c)
+        codes.append(c_c)
+        scales.append(sb_c)
+
+    empty_w = torch.empty(0, dtype=w_src.dtype, device=w_src.device)
+    empty_s = torch.empty(0, dtype=s_src.dtype, device=s_src.device)
+    weight_param.data = empty_w
+    scale_param.data = empty_s
+    _free_replaced_storage(w_src, empty_w)
+    _free_replaced_storage(s_src, empty_s)
+    del w_src, s_src
+
+    w_cat = torch.cat(codes, dim=0) if len(codes) > 1 else codes[0]
+    codes.clear()
+    w_out = _materialize_packed_fp4(w_cat) if use_fused_rs else w_cat
+    del w_cat
+
+    s_out = _own_storage(torch.cat(scales, dim=0) if len(scales) > 1 else scales[0])
+    scales.clear()
+    _wait_for(w_out, s_out)
+    copy_or_rebind_param(layer, weight_name, w_out)
+    copy_or_rebind_param(layer, scale_name, s_out)
+    del w_out, s_out
+
+
 def prepare_tpu_nvfp4_moe_weights(
     layer: torch.nn.Module,
     *,
@@ -224,6 +380,7 @@ def prepare_tpu_nvfp4_moe_weights(
     align_to: int = TPU_NVFP4_GROUP_SIZE,
     scale_dtype: torch.dtype = torch.float32,
     use_fused_rs: bool = False,
+    requant_group_size: int | str | None = None,
 ) -> None:
     """Format NVFP4 MoE weights/scales for the TPU gmm_v2 backend.
 
@@ -233,8 +390,10 @@ def prepare_tpu_nvfp4_moe_weights(
 
     ``group_size`` is the per-block scale granularity along the contracting dim.
     TPU serving folds any checkpoint global scale into each per-block scale.
+    When ``requant_group_size`` resolves to a wider W4A8 block (512 or 256),
+    weights and scales are requantized in expert chunks before layout conversion.
 
-    Layout in (checkpoint) -> out (local gmm_v2), with ``G = group_size``:
+    Layout in (checkpoint) -> out (local gmm_v2), with ``G = effective_group_size``:
       * ``w13_weight``       (E, 2I, H/2) u8  -> (E, H/2, 2*I_pad) u8
       * ``w13_weight_scale`` (E, 2I, H/G) f8  -> (E, H/G, 1, 2*I_pad) scale_dtype
       * ``w2_weight``        (E, H, I/2) u8   -> (E, I_pad/2, H) u8
@@ -254,9 +413,9 @@ def prepare_tpu_nvfp4_moe_weights(
         # non-gated expert would be mis-activated. Reject rather than miscompute.
         raise NotImplementedError("TPU NVFP4 MoE only supports gated (SwiGLU) experts.")
 
-    w13 = layer.w13_weight.data  # (E, 2I, H/2) uint8
-    _E, two_I, _hidden_packed = w13.shape
+    _E, two_I, hidden_packed = layer.w13_weight.shape
     intermediate = two_I // 2
+    hidden = hidden_packed * PACKING
 
     # Pad intermediate to align_to; pad_n must stay a multiple of group_size and
     # PACKING to keep scale blocks and packed bytes whole (enforced below).
@@ -266,6 +425,10 @@ def prepare_tpu_nvfp4_moe_weights(
             f"align_to={align_to} incompatible with group_size={group_size}: "
             f"pad_n={pad_n} must be a multiple of both {group_size} and {PACKING}."
         )
+
+    effective_group_size = resolve_nvfp4_requant_block_size(
+        hidden, intermediate + pad_n, group_size, requant_group_size
+    )
 
     if use_fused_rs:
         from sglang_tpu.moe.pallas.fused_moe_rs_op import (
@@ -280,8 +443,35 @@ def prepare_tpu_nvfp4_moe_weights(
         if tpu_envs.SGLANG_TPU_NVFP4_MOE_FP32_SCALES.get():
             scale_dtype = torch.float32
 
+    if effective_group_size != group_size:
+        _log_requant_once(group_size, effective_group_size, scale_dtype, use_fused_rs)
+        _requant_and_prepare_projection(
+            layer,
+            weight_name="w13_weight",
+            scale_name="w13_weight_scale",
+            global_scale_name="w13_weight_scale_2",
+            target_block=effective_group_size,
+            scale_dtype=scale_dtype,
+            use_fused_rs=use_fused_rs,
+            pad_gate_up=(intermediate, pad_n) if pad_n else None,
+        )
+        _requant_and_prepare_projection(
+            layer,
+            weight_name="w2_weight",
+            scale_name="w2_weight_scale",
+            global_scale_name="w2_weight_scale_2",
+            target_block=effective_group_size,
+            scale_dtype=scale_dtype,
+            use_fused_rs=use_fused_rs,
+            pad_k=(pad_n // PACKING, pad_n // group_size) if pad_n else None,
+        )
+        for name in _UNUSED_NVFP4_MOE_PARAMS:
+            _clear_replaced_param(layer, name)
+        return
+
     # W13: fold global scale, pad gate/up halves, and rebind before touching W2
     # so single-device PP stages do not hold both layers' temporaries at once.
+    w13 = layer.w13_weight.data  # (E, 2I, H/2) uint8
     w13_s = layer.w13_weight_scale.data.float()
     w13_global_scale = getattr(layer, "w13_weight_scale_2", None)
     if w13_global_scale is not None:

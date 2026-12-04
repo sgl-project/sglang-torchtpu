@@ -1263,6 +1263,7 @@ class Fp8LinearMethod(LinearMethodBase):
             from sglang_tpu.fp8_linear import (
                 prepare_tpu_fp8_linear_weights,
                 prepare_tpu_online_fp8_linear_weights,
+                prepare_tpu_per_tensor_fp8_linear_weights,
             )
 
             if self.block_quant:
@@ -1275,6 +1276,8 @@ class Fp8LinearMethod(LinearMethodBase):
             if not self.is_checkpoint_fp8_serialized:
                 prepare_tpu_online_fp8_linear_weights(layer)
                 return
+            prepare_tpu_per_tensor_fp8_linear_weights(layer)
+            return
 
         if self.block_quant:
             self.process_weights_after_loading_block_quant(layer)
