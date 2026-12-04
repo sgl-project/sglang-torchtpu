@@ -383,6 +383,134 @@ class TestSparseMlaWriteThenAttend(CustomTestCase):
     def test_extend_sparse_topk(self):
         self._extend(KVCacheLayout.SPARSECORE, num_selected=24, seed=3)
 
+    def test_fused_and_window_physical_topk_match_logical_bit_for_bit(self):
+        from sglang_tpu.attention.pallas.mla_sparse_fused import (
+            sparse_mla_attention_fused,
+            sparse_mla_prefill_window,
+        )
+
+        step = _build_step(
+            _EXTEND_LENS,
+            page_size=128,
+            num_heads=16,
+            k_scale=0.5,
+            token_bucket=128,
+            seq_bucket=4,
+            is_decode=False,
+            num_selected=64,
+            seed=7,
+        )
+        specs = [
+            SparseMLAKVCacheSpec.create(
+                cache_type,
+                KVCacheLayout.TENSORCORE,
+                step.total_pages,
+                step.page_size,
+                dim,
+            )
+            for cache_type, dim in (
+                (KVCacheType.NOPE, _KV_LORA_RANK),
+                (KVCacheType.ROPE, _ROPE_DIM),
+            )
+        ]
+        nope0, rope0 = _to_layout(
+            nope_rows=step.nope_before,
+            rope_rows=step.rope_before,
+            step=step,
+            layout=KVCacheLayout.TENSORCORE,
+            rope_spec=specs[1],
+        )
+        # Map sequence-local topk to flat physical slots per request.
+        pages_per_seq = len(step.page_indices) // len(step.kv_lens)
+        page_table = step.page_indices.reshape(len(step.kv_lens), pages_per_seq)
+        phys_topk = np.full_like(step.topk, -1)
+        for s in range(int(step.distribution[2])):
+            t0, t1 = int(step.cu_q_lens[s]), int(step.cu_q_lens[s + 1])
+            sub = step.topk[t0:t1]
+            valid = sub >= 0
+            safe = np.maximum(sub, 0)
+            pg = page_table[s, safe // step.page_size]
+            phys_topk[t0:t1] = np.where(
+                valid, pg * step.page_size + (safe % step.page_size), -1
+            )
+
+        ql_nope = jnp.asarray(step.q[:, :, :_KV_LORA_RANK])
+        q_pe = jnp.asarray(step.q[:, :, _KV_LORA_RANK:])
+        common = (
+            jnp.asarray(step.new_nope),
+            jnp.asarray(step.new_rope),
+            jnp.asarray(nope0),
+            jnp.asarray(rope0),
+            jnp.asarray(step.kv_lens),
+            jnp.asarray(step.page_indices),
+            jnp.asarray(step.cu_q_lens),
+            jnp.asarray(step.distribution),
+        )
+        out_log, nope_log, rope_log = jax.block_until_ready(
+            sparse_mla_attention_fused(
+                ql_nope,
+                q_pe,
+                *common,
+                jnp.asarray(step.topk),
+                sm_scale=_SM_SCALE,
+                k_scale=step.k_scale,
+                topk_is_physical=False,
+            )
+        )
+        out_phys, nope_phys, rope_phys = jax.block_until_ready(
+            sparse_mla_attention_fused(
+                ql_nope,
+                q_pe,
+                *common,
+                jnp.asarray(phys_topk),
+                sm_scale=_SM_SCALE,
+                k_scale=step.k_scale,
+                topk_is_physical=True,
+            )
+        )
+        np.testing.assert_array_equal(np.asarray(nope_phys), np.asarray(nope_log))
+        np.testing.assert_array_equal(np.asarray(rope_phys), np.asarray(rope_log))
+        np.testing.assert_array_equal(
+            np.asarray(out_phys[: step.num_tokens]).view(np.uint16),
+            np.asarray(out_log[: step.num_tokens]).view(np.uint16),
+        )
+
+        # Windowed prefill (SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT): test
+        # window [64, 128) crossing request boundaries.
+        w_start, w_len = 64, 64
+        win_cu_q = np.clip(step.cu_q_lens - w_start, 0, w_len).astype(np.int32)
+        w_log, _, _ = jax.block_until_ready(
+            sparse_mla_prefill_window(
+                ql_nope[w_start : w_start + w_len],
+                q_pe[w_start : w_start + w_len],
+                *common[:7],
+                jnp.asarray(win_cu_q),
+                jnp.asarray(step.distribution),
+                jnp.asarray(step.topk[w_start : w_start + w_len]),
+                sm_scale=_SM_SCALE,
+                k_scale=step.k_scale,
+                topk_is_physical=False,
+            )
+        )
+        w_phys, _, _ = jax.block_until_ready(
+            sparse_mla_prefill_window(
+                ql_nope[w_start : w_start + w_len],
+                q_pe[w_start : w_start + w_len],
+                *common[:7],
+                jnp.asarray(win_cu_q),
+                jnp.asarray(step.distribution),
+                jnp.asarray(phys_topk[w_start : w_start + w_len]),
+                sm_scale=_SM_SCALE,
+                k_scale=step.k_scale,
+                topk_is_physical=True,
+            )
+        )
+        live_win = int(win_cu_q[int(step.distribution[2])])
+        np.testing.assert_array_equal(
+            np.asarray(w_phys[:live_win]).view(np.uint16),
+            np.asarray(w_log[:live_win]).view(np.uint16),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

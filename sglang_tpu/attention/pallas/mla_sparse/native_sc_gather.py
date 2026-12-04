@@ -34,14 +34,14 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
-from sglang_tpu.moe.pallas.sparse_core import core_map_helper
-
 NUM_CORES = 2
 NUM_SUBCORES = 16
 NUM_LANES = 16
 ROPE_PACKING = 4
 QUADS_PER_ATOM = 16
 OCCURRENCES_PER_ATOM = QUADS_PER_ATOM * ROPE_PACKING
+PAIRED_QUADS_PER_ATOM = 32  # Two adjacent 64-row atoms paired into one 128-row step.
+PAIRED_OCCURRENCES_PER_ATOM = PAIRED_QUADS_PER_ATOM * ROPE_PACKING
 ROPE_WORDS = 32  # max words per rope token (128B padded view)
 
 
@@ -92,7 +92,12 @@ def _kernel(
     live_hbm_ref: Any = None,
     guard_tail: bool = False,
     rope_words: int = ROPE_WORDS,
+    compact_rope_output: bool = False,
+    rows_per_dma: int = NUM_LANES,
+    quads_per_atom: int = QUADS_PER_ATOM,
 ):
+    occurrences_per_atom = quads_per_atom * ROPE_PACKING
+    streams = occurrences_per_atom // rows_per_dma
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
     live_batches = None
     if live_hbm_ref is not None:
@@ -111,25 +116,30 @@ def _kernel(
     def serve_batch(indices_ref):
         owner_batch = pl.program_id(0)
         logical_batch = owner + owner_batch * num_owners
-        occurrence_base = logical_batch * atoms_per_batch * OCCURRENCES_PER_ATOM
+        occurrence_base = logical_batch * atoms_per_batch * occurrences_per_atom
 
         def values(atom, stream):
-            return indices_ref[0, atom, stream, :]
+            if rows_per_dma == NUM_LANES:
+                return indices_ref[0, atom, stream, :]
+            # Give the indirect DMA a rank-1 VMEM ref, so its offsets can
+            # span more than one SparseCore SIMD register. The outer pipeline
+            # owns this buffer until all DMAs for this batch have drained.
+            return indices_ref.at[0, atom, pl.ds(stream * rows_per_dma, rows_per_dma)]
 
         def destinations(atom, stream):
             return pl.ds(
-                occurrence_base + atom * OCCURRENCES_PER_ATOM + stream * NUM_LANES,
-                NUM_LANES,
+                occurrence_base + atom * occurrences_per_atom + stream * rows_per_dma,
+                rows_per_dma,
             )
 
         def body(*refs):
             atom = pl.program_id(0)
-            nope_inputs = refs[:ROPE_PACKING]
-            rope_inputs = refs[ROPE_PACKING : 2 * ROPE_PACKING]
+            nope_inputs = refs[:streams]
+            rope_inputs = refs[streams : 2 * streams]
             rope_output = refs[-1]
 
             nope_copies = []
-            for stream in range(ROPE_PACKING):
+            for stream in range(streams):
                 copy = pltpu.make_async_copy(
                     nope_inputs[stream],
                     nope_out_hbm_ref.at[destinations(atom, stream), :],
@@ -141,12 +151,11 @@ def _kernel(
                 for copy in nope_copies:
                     copy.wait()
 
-            for row in range(QUADS_PER_ATOM):
+            for row in range(quads_per_atom):
                 data = []
                 for token_slot in range(ROPE_PACKING):
                     logical_rank = row * ROPE_PACKING + token_slot
-                    input_stream = logical_rank // NUM_LANES
-                    input_lane = logical_rank % NUM_LANES
+                    input_stream, input_lane = divmod(logical_rank, rows_per_dma)
                     data.append(
                         rope_inputs[input_stream][
                             pl.ds(input_lane, 1), pl.ds(0, rope_words)
@@ -154,10 +163,18 @@ def _kernel(
                     )
 
                 data = transpose_quad(data)
+                # Pair token groups [0:32] and [32:64] within each 64-row atom
+                # (for paired 128-row steps, rows 0..15 and 16..31 form two
+                # consecutive 8-row compact blocks, preserving exact output order).
+                out_row = ((row // 16) * 8 + row % 8) if compact_rope_output else row
+                out_col = 64 * ((row % 16) // 8) if compact_rope_output else 0
                 for band in range(ROPE_PACKING):
-                    rope_output[pl.ds(row, 1), pl.ds(band * rope_words, rope_words)] = (
-                        data[band]
-                    )
+                    rope_output[
+                        pl.ds(out_row, 1),
+                        pl.ds(out_col + band * rope_words, rope_words),
+                    ] = data[band]
+                if compact_rope_output:
+                    continue
                 # Packed rope fills only the first ROPE_PACKING * rope_words
                 # lanes; zero the rest, which the consumer reads as the
                 # (zero-padded) rope tail, as the padded cache stores it.
@@ -174,21 +191,24 @@ def _kernel(
 
         nope_specs = tuple(
             pl.BlockSpec(
-                (pl.Indirect(NUM_LANES), 128),
+                (pl.Indirect(rows_per_dma), 128),
                 lambda atom, stream=stream: (values(atom, stream), 0),
             )
-            for stream in range(ROPE_PACKING)
+            for stream in range(streams)
         )
         rope_specs = tuple(
             pl.BlockSpec(
-                (pl.Indirect(NUM_LANES), rope_words),
+                (pl.Indirect(rows_per_dma), rope_words),
                 lambda atom, stream=stream: (values(atom, stream), 0),
             )
-            for stream in range(ROPE_PACKING)
+            for stream in range(streams)
         )
         rope_out_spec = pl.BlockSpec(
-            (QUADS_PER_ATOM, 128),
-            lambda atom: (logical_batch * atoms_per_batch + atom, 0),
+            (quads_per_atom // (2 if compact_rope_output else 1), 128),
+            lambda atom: (
+                logical_batch * atoms_per_batch + atom,
+                0,
+            ),
         )
 
         def run_inner():
@@ -199,8 +219,8 @@ def _kernel(
                 out_specs=(rope_out_spec,),
                 no_pipelining=not serve_pipelined,
             )(
-                *([nope_hbm_ref] * ROPE_PACKING),
-                *([rope_hbm_ref] * ROPE_PACKING),
+                *([nope_hbm_ref] * streams),
+                *([rope_hbm_ref] * streams),
                 rope_out_hbm_ref,
             )
 
@@ -211,10 +231,16 @@ def _kernel(
         else:
             run_inner()
 
-    indices_spec = pl.BlockSpec(
-        (1, atoms_per_batch, ROPE_PACKING, NUM_LANES),
-        lambda batch: (owner + batch * num_owners, 0, 0, 0),
-    )
+    if rows_per_dma == NUM_LANES:
+        indices_spec = pl.BlockSpec(
+            (1, atoms_per_batch, quads_per_atom // 4, NUM_LANES),
+            lambda batch: (owner + batch * num_owners, 0, 0, 0),
+        )
+    else:
+        indices_spec = pl.BlockSpec(
+            (1, atoms_per_batch, occurrences_per_atom),
+            lambda batch: (owner + batch * num_owners, 0, 0),
+        )
     if live_batches is None:
         pltpu.emit_pipeline(
             serve_batch,
@@ -224,10 +250,6 @@ def _kernel(
     else:
         # Traced grid length for emit_pipeline on a VectorSubcoreMesh, and
         # pl.when around it for the zero-trip case -- both lower on v7x SC.
-        # No upstream SparseCore test traces an emit_pipeline grid (the
-        # tpu_sparsecore_pallas_test.py grids are static); the nearest
-        # upstream form, tests/pallas/tpu_pallas_pipeline_test.py:2420-2452
-        # @ce57049, is a TensorCore test. This SC form is measured in-repo.
         # Uniform per-owner trip count; no scalar division on SC: the wrapper
         # sends live_batches as a multiple-of-num_owners-rounded pair.
         owner_batches = live_vmem_ref[pl.ds(NUM_LANES, NUM_LANES)][0]
@@ -249,6 +271,9 @@ def _kernel(
         "wait_mode",
         "serve_pipelined",
         "live_multiple",
+        "compact_rope_output",
+        "rows_per_dma",
+        "pair_atoms",
     ),
 )
 def dsa_gather_native_sc(
@@ -262,6 +287,9 @@ def dsa_gather_native_sc(
     serve_pipelined: bool = True,
     num_live_indices: jax.Array | None = None,
     live_multiple: int = 1,
+    compact_rope_output: bool = False,
+    rows_per_dma: int = NUM_LANES,
+    pair_atoms: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Gather explicit native-SC ``uint32`` NOPE and ROPE cache rows.
 
@@ -272,14 +300,24 @@ def dsa_gather_native_sc(
     TensorCore format expected by the shared attention consumer, with any lanes
     past ``4 * rope_words`` zeroed.
 
-    ``num_live_indices`` (traced i32 scalar, optional) gathers only the logical
-    batches covering the first ``num_live_indices`` rows; later rows are left
-    unwritten. ``live_multiple`` is a static promise that ``num_live_indices``
-    is a multiple of it; when that multiple covers whole owner rounds the
-    per-owner tail guard is dropped.
+    ``pair_atoms`` merges two adjacent 64-row atoms into a single 128-row
+    pipeline step while preserving identical compact NOPE and ROPE HBM output
+    layouts, halving loop trip count and allowing 64-row indirect DMAs within
+    the same 176 KiB/TEC scratch footprint.
     """
     if wait_mode not in ("overlap_rope", "before_rope"):
         raise ValueError(f"unknown {wait_mode=}")
+    if rows_per_dma not in (16, 32, 64):
+        raise ValueError("rows_per_dma must be 16, 32, or 64")
+    if pair_atoms and not compact_rope_output:
+        raise ValueError("pair_atoms requires compact_rope_output=True")
+    quads_per_atom = PAIRED_QUADS_PER_ATOM if pair_atoms else QUADS_PER_ATOM
+    occurrences_per_atom = quads_per_atom * ROPE_PACKING
+    if occurrences_per_atom % rows_per_dma != 0:
+        raise ValueError(
+            f"occurrences_per_atom ({occurrences_per_atom}) must be divisible by "
+            f"rows_per_dma ({rows_per_dma})"
+        )
     if nope_cache.dtype != jnp.uint32 or nope_cache.shape[-1] != 128:
         raise ValueError("native-SC NOPE must be explicit uint32[...,128]")
     if rope_cache.dtype != jnp.uint32 or rope_cache.shape[-1] != 128:
@@ -297,6 +335,13 @@ def dsa_gather_native_sc(
             f"NOPE tokens ({num_tokens})"
         )
     rope_words = rope_cache.size // num_tokens
+    if compact_rope_output and (
+        rope_words != 16 or indices.shape[-1] % occurrences_per_atom
+    ):
+        raise ValueError(
+            f"compact RoPE output requires 64-byte RoPE and full "
+            f"{occurrences_per_atom}-occurrence atoms per query"
+        )
     if (
         rope_words <= 0
         or rope_words % NUM_LANES != 0
@@ -315,7 +360,7 @@ def dsa_gather_native_sc(
     num_subcores = sc_info.num_subcores if sc_info is not None else NUM_SUBCORES
     num_owners = num_cores * num_subcores
 
-    max_possible_atoms = out_size // (num_owners * OCCURRENCES_PER_ATOM)
+    max_possible_atoms = out_size // (num_owners * occurrences_per_atom)
     if atoms_per_batch > max_possible_atoms > 0:
         atoms_per_batch = max_possible_atoms
     if atoms_per_batch <= 0:
@@ -324,7 +369,7 @@ def dsa_gather_native_sc(
             f"(out_size={out_size}, num_owners={num_owners})"
         )
 
-    occurrences_per_batch = atoms_per_batch * OCCURRENCES_PER_ATOM
+    occurrences_per_batch = atoms_per_batch * occurrences_per_atom
     owner_batch_size = num_owners * occurrences_per_batch
     if out_size % owner_batch_size != 0:
         raise ValueError(
@@ -334,12 +379,15 @@ def dsa_gather_native_sc(
     num_batches = out_size // occurrences_per_batch
     batches_per_owner = num_batches // num_owners
     live = num_live_indices is not None
-    scratch_types = {"sem_ref": pltpu.SemaphoreType.DMA((ROPE_PACKING,))}
-    operands = [
-        nope_rows_view,
-        rope_rows_view,
-        indices.reshape(num_batches, atoms_per_batch, ROPE_PACKING, NUM_LANES),
-    ]
+    streams = occurrences_per_atom // rows_per_dma
+    index_shape = (
+        (quads_per_atom // 4, NUM_LANES)
+        if rows_per_dma == NUM_LANES
+        else (occurrences_per_atom,)
+    )
+    scratch_types = {"sem_ref": pltpu.SemaphoreType.DMA((streams,))}
+    index_input = indices.reshape(num_batches, atoms_per_batch, *index_shape)
+    operands = [nope_rows_view, rope_rows_view, index_input]
     guard_tail = False
     if live:
         # Live logical batches = cdiv(num_live_indices, occurrences/batch),
@@ -383,6 +431,9 @@ def dsa_gather_native_sc(
         serve_pipelined=serve_pipelined,
         guard_tail=guard_tail,
         rope_words=rope_words,
+        compact_rope_output=compact_rope_output,
+        rows_per_dma=rows_per_dma,
+        quads_per_atom=quads_per_atom,
     )
     if live:
         inner = body
@@ -390,11 +441,18 @@ def dsa_gather_native_sc(
         def body(nope, rope, idx, live_hbm, nope_o, rope_o, **scr):
             return inner(nope, rope, idx, nope_o, rope_o, live_hbm_ref=live_hbm, **scr)
 
-    return core_map_helper.kernel(
+    # Keep pl.kernel directly (as ragged_gather_v2.py does): core_map_helper
+    # pre-allocates lax.empty outputs whose AllocateBuffer calls torch_tpu's
+    # MLIR CSE merges across chunks, causing XLA CopyInsertion to emit 16x
+    # HBM buffer copies.
+    return pl.kernel(
         body,
         out_type=(
             jax.ShapeDtypeStruct((out_size, 128), jnp.uint32),
-            jax.ShapeDtypeStruct((out_size // ROPE_PACKING, 128), jnp.uint32),
+            jax.ShapeDtypeStruct(
+                (out_size // (ROPE_PACKING * (2 if compact_rope_output else 1)), 128),
+                jnp.uint32,
+            ),
         ),
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=False,
@@ -406,5 +464,8 @@ def dsa_gather_native_sc(
         name=(
             f"sc_native_sc_gather_a{atoms_per_batch}_rw{rope_words}_{wait_mode}_"
             f"{'pipe' if serve_pipelined else 'nopipe'}{'_live' if live else ''}"
+            + ("_paired" if pair_atoms else "")
+            + ("_compactrope" if compact_rope_output else "")
+            + (f"_rows{rows_per_dma}" if rows_per_dma != NUM_LANES else "")
         ),
     )(*operands)

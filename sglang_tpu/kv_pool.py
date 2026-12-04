@@ -1449,15 +1449,32 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         index_kpool: int,
         raw_ring: bool = False,
         qk_rope_head_dim: int = 64,
+        page_size: int | None = None,
         index_dcp: int = 1,
     ) -> int:
         """Bytes one token takes across all layers' buffers, as allocated.
-        A raw ring is sized by request slots, not tokens, so it is not counted."""
+        A raw ring is sized by request slots, not tokens, so it is not counted.
+        ``page_size`` picks the layout (``sparsecore_kv_layout``); the SparseCore
+        RoPE bytes per token depend on it."""
         index_bytes = cls.index_key_record_bytes(index_head_dim) // index_kpool
         if index_kpool > 1 and not raw_ring:
             index_bytes += 2 * index_head_dim * torch.bfloat16.itemsize
         index_bytes *= index_dcp
-        layer_bytes = cls.NOPE_BYTES + cls.rope_bytes_per_token(qk_rope_head_dim)
+        if (
+            page_size is None
+            and qk_rope_head_dim > 0
+            and index_kpool == 1
+            and index_dcp == 1
+        ):
+            raise ValueError("page_size is required when sizing plain DSA KV with RoPE")
+        if qk_rope_head_dim > 0 and cls.sparsecore_kv_layout(
+            page_size, index_kpool, index_dcp
+        ):
+            assert page_size is not None
+            nope_spec, rope_spec = cls._sparsecore_specs(1, page_size)
+            layer_bytes = nope_spec.token_bytes + rope_spec.token_bytes
+        else:
+            layer_bytes = cls.NOPE_BYTES + cls.rope_bytes_per_token(qk_rope_head_dim)
         return len(index_key_layers) * layer_bytes + sum(index_key_layers) * index_bytes
 
     @classmethod
@@ -1482,26 +1499,79 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         key_bytes = _cdiv(index_head_dim, lane) * lane
         return _cdiv(key_bytes + key_bytes // lane, lane) * lane
 
+    # SparseCore RoPE packs eight 64-byte tokens into one 512-byte row at page
+    # size 64 (64 vs 128 RoPE B/token); other page sizes do not divide evenly
+    # or fall back to the four-token padded row. Validated at this page size.
+    SPARSECORE_PAGE_SIZE = 64
+
+    @classmethod
+    def sparsecore_kv_layout(
+        cls,
+        page_size: int | None,
+        index_kpool: int,
+        index_dcp: int | None = None,
+    ) -> bool:
+        """Whether NoPE / RoPE use the SparseCore layout.
+
+        On by default (SGLANG_TPU_DSA_SPARSECORE_KV_CACHE) for the configuration
+        it was validated on: GLM-5.2's plain DSA indexer (``index_kpool == 1``)
+        at page size 64 without DCP or attention token split. Any other page
+        size, a pooled indexer, DCP, or SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT
+        keeps the TensorCore layout. The sparse kernels pick their path from the
+        buffer dtype, so this is the only switch.
+        """
+        from sglang_tpu.envs import envs as tpu_envs
+
+        dcp = cls.index_dcp_size() if index_dcp is None else index_dcp
+        return (
+            tpu_envs.SGLANG_TPU_DSA_SPARSECORE_KV_CACHE.get()
+            and page_size == cls.SPARSECORE_PAGE_SIZE
+            and index_kpool == 1
+            and dcp == 1
+            and not tpu_envs.SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT.get()
+        )
+
+    @staticmethod
+    def _sparsecore_specs(num_pages: int, page_size: int):
+        """The SparseCore NoPE / RoPE specs the sparse kernel checks its buffers
+        against; the RoPE packing (tokens per row) depends on page_size."""
+        from sglang_tpu.mla_sparse_kv_spec import KVCacheLayout, split_mla_kv_specs
+
+        return split_mla_kv_specs(num_pages, page_size, KVCacheLayout.SPARSECORE)
+
     def _create_buffers(self):
         rows_per_page = self.page_size // self.TOKENS_PER_ROW
-        nope_shape = (
-            self.num_pages,
-            self.page_size,
-            self.NOPE_BYTES // self.LANE_BYTES,
-            self.LANE_BYTES,
-        )
-        if self.qk_rope_head_dim > 0:
-            rope_shape = (
+        # As bytes_per_token: a model without RoPE dims keeps the TensorCore
+        # layout and its one-row RoPE stand-in.
+        if self.qk_rope_head_dim > 0 and self.sparsecore_kv_layout(
+            self.page_size, self._index_kpool, self.index_dcp
+        ):
+            nope_spec, rope_spec = self._sparsecore_specs(
+                self.num_pages, self.page_size
+            )
+            kv_dtype = nope_spec.torch_dtype
+            nope_shape = nope_spec.shape
+            rope_shape = rope_spec.shape
+        else:
+            kv_dtype = torch.uint8
+            nope_shape = (
                 self.num_pages,
-                rows_per_page,
-                self.TOKENS_PER_ROW,
+                self.page_size,
+                self.NOPE_BYTES // self.LANE_BYTES,
                 self.LANE_BYTES,
             )
-        else:
-            # No RoPE dims: the ops neither write nor read the rope cache
-            # (zero_rope), so one row stands in for it. It is not a page
-            # buffer: P/D transfer and HiCache leave it out.
-            rope_shape = (1, 1, self.TOKENS_PER_ROW, self.LANE_BYTES)
+            if self.qk_rope_head_dim > 0:
+                rope_shape = (
+                    self.num_pages,
+                    rows_per_page,
+                    self.TOKENS_PER_ROW,
+                    self.LANE_BYTES,
+                )
+            else:
+                # No RoPE dims: the ops neither write nor read the rope cache
+                # (zero_rope), so one row stands in for it. It is not a page
+                # buffer: P/D transfer and HiCache leave it out.
+                rope_shape = (1, 1, self.TOKENS_PER_ROW, self.LANE_BYTES)
         index_key_shape = (
             self.index_num_pages,
             rows_per_page // self._index_kpool,
@@ -1509,22 +1579,23 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
             self.index_key_record_bytes(self._index_head_dim),
         )
         logger.info(
-            "Allocating split TPU MLA KV buffers: layers=%d, nope=%s, rope=%s, "
+            "Allocating split TPU MLA KV buffers: layers=%d, %s nope=%s, rope=%s, "
             "index keys=%s on %d layers",
             self.layer_num,
+            kv_dtype,
             nope_shape,
             rope_shape,
             index_key_shape,
             sum(self._index_key_layers),
         )
-        # One whole uint8 tensor per layer and buffer, not views of a shared
+        # One whole tensor per layer and buffer, not views of a shared
         # tensor: an op can only update a whole tensor in place.
         self.nope_buffer = [
-            _zeros_kv_buffer(nope_shape, torch.uint8, self.device)
+            _zeros_kv_buffer(nope_shape, kv_dtype, self.device)
             for _ in range(self.layer_num)
         ]
         self.rope_buffer = [
-            _zeros_kv_buffer(rope_shape, torch.uint8, self.device)
+            _zeros_kv_buffer(rope_shape, kv_dtype, self.device)
             for _ in range(self.layer_num)
         ]
         self.index_key_buffer = [
