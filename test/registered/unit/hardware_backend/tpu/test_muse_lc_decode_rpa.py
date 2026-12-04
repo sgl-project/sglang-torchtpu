@@ -11067,8 +11067,8 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
         for topo, lbl_a, bs_a, qh_a, pps_a, phys_r, d2_a, bd4_a, m_a, use_sp in (
             ("tpu7x:2x2x1", "w60_d2_b16_quest48", 16, 16, 512, 256, True, False, "w8,c1024,batchfull,dyn4k,swanoz,quest48", False),
             ("tpu7x:2x2x2", "w60_bd4_b64_sh64_quest48", 64, 8, 512, 128, False, True, "tp16,w8,c4096,shared64,q256,shsplit,pbf16,batchfull,foldcol,shfp8,quest48", True),
-            # >960 KiB SMEM budget fallback: has_k_summary=False must not leave extra BlockSpec in in_specs.
-            ("tpu7x:2x2x1", "w60_smem_fallback_b256_pps1024", 256, 16, 1024, 256, True, False, "w8,c1024,batchfull,dyn4k,swanoz,quest64", False),
+            # >960 KiB SMEM budget fallback: 608+304=912KiB <=1MiB, +128KiB quest >960KiB -> has_k_summary=False.
+            ("tpu7x:2x2x1", "w60_smem_fallback_b256_pps608", 256, 16, 608, 256, True, False, "w8,c1024,batchfull,dyn4k,swanoz,quest128", False),
         ):
             tpu_devs = topologies.get_topology_desc(topo, platform="tpu").devices
             mesh = Mesh(np.array(tpu_devs[:1]), ("x",))
