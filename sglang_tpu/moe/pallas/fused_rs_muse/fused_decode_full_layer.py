@@ -3024,7 +3024,7 @@ def _validate_experts(ep: int, batch_size: int, w1, s1, w2, s2, rep_args):
     e_local = _E_TOTAL // ep
     w_groups = w1.shape[0]
     if (
-        not (e_local <= w_groups <= e_local + 8)
+        not (e_local <= w_groups <= e_local + 16)
         or w1.shape[1:] != (_H, _N1)
         or w2.shape != (w_groups, _I, _H)
     ):

@@ -290,7 +290,7 @@ def fused_decode_chipmate_from_logits(
     if block not in (16, 256):
         raise ValueError(f"Expected K16 or K256 scales, got inferred block={block}")
     if (
-        not (local <= w_groups <= local + 8)
+        not (local <= w_groups <= local + 16)
         or w1.shape != (w_groups, _H, _N1)
         or w2.shape != (w_groups, _I, _H)
         or w1.dtype != jnp.float4_e2m1fn

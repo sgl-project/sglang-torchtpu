@@ -2433,15 +2433,33 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
         for batch_sz, ep in ((256, 8), (384, 16)):
             lg_np = rng.normal(0.0, 1.8, size=(batch_sz, 256)).astype(np.float32)
             lg_np[-2:, :] = np.nan
+            # dec-moe-w56 _pack_ord masks ord_s & -256 (top 24 float32 bits), so two top-16 scores
+            # sharing the top 24 bits break ties by lowest eid rather than float32 bits 0..7.
+            scores_np = (1.0 / (1.0 + np.exp(-lg_np[:-2]))) + bi_np
+            tie_mask = np.zeros((batch_sz,), dtype=bool)
+            lg_sep = lg_np.copy()
+            for r in range(batch_sz - 2):
+                top = np.argsort(-scores_np[r], kind="stable")[:16]
+                t24 = scores_np[r, top].astype(np.float32).view(np.uint32) >> 8
+                seen: set[int] = set()
+                for idx_r, e_r in enumerate(top):
+                    k24 = int(t24[idx_r])
+                    if k24 in seen:
+                        tie_mask[r] = True
+                        lg_sep[r, e_r] -= 1e-3
+                    seen.add(k24)
             for free_rows in (0, 20):
-                c_ref, p_ref = _run_route_probe(batch_sz, ep, False, free_rows, lg_np, bi_np, rep_np)
-                c_fast, p_fast = _run_route_probe(batch_sz, ep, True, free_rows, lg_np, bi_np, rep_np)
+                _, p_ref = _run_route_probe(batch_sz, ep, False, free_rows, lg_np, bi_np, rep_np)
+                _, p_fast = _run_route_probe(batch_sz, ep, True, free_rows, lg_np, bi_np, rep_np)
+                np.testing.assert_array_equal(p_ref[~tie_mask, :24], p_fast[~tie_mask, :24])
+                c_ref, p_ref_s = _run_route_probe(batch_sz, ep, False, free_rows, lg_sep, bi_np, rep_np)
+                c_fast, p_fast_s = _run_route_probe(batch_sz, ep, True, free_rows, lg_sep, bi_np, rep_np)
                 self.assertTrue(
                     np.array_equal(c_ref, c_fast),
                     f"counts mismatch B={batch_sz}, EP={ep}, free={free_rows}",
                 )
                 self.assertTrue(
-                    np.array_equal(p_ref[:, :24], p_fast[:, :24]),
+                    np.array_equal(p_ref_s[:, :24], p_fast_s[:, :24]),
                     f"route_pack mismatch B={batch_sz}, EP={ep}, free={free_rows}",
                 )
 
@@ -9789,6 +9807,170 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
         with mock.patch.dict(os.environ, stx32_tp8_env, clear=True):
             # EP=8 B=256 nc1024_unr_u2 D2 r=4 K2 VMEM + IMEM check (real E2E D2 TP2_WPOST is 8.71 MiB/p; unflagged AOT < 12.5 MiB).
             self.assertLess(_compile_k2(8, 256, v1_mod.default_sparse_decode_config(256, 8, 512), rm8, False, "tpu7x:2x2x1"), 12800 * 1024)
+
+    def test_w58_cold_w3_stream3_dma_unpack_parity_and_aot(self):
+        """Verify dec-moe-w58: Cold-W3 stream3 384-row DMA + in-GMM unpack is 0-ULP vs NVFP4 on the unpacked slab."""
+        from contextlib import redirect_stderr, redirect_stdout
+        import dataclasses
+        import io
+        from sglang_tpu.moe.pallas.fused_rs_muse import fused_decode_sparse as v1_mod
+
+        try:
+            import jax
+            import jax.numpy as jnp
+            from jax.experimental import pallas as pl
+            from jax.experimental.pallas import tpu as pltpu
+            from jax.experimental.topologies import get_topology_desc
+            from jax.sharding import Mesh, PartitionSpec as P
+        except Exception as exc:
+            self.skipTest(f"JAX/Pallas TPU unavailable: {exc}")
+
+        h, i_dim, n1, sb = 4096, 4096, 8192, 512
+        rng = np.random.default_rng(20261258)
+
+        def _w3_slab(n_cols: int):
+            # Any packed bit pattern is a valid 3-in-4 W3 slab; rows [384, 512) hold garbage that W3 must never read.
+            packed = rng.integers(0, 2**32, size=(384, n_cols), dtype=np.uint32)
+            garbage = np.full((128, n_cols), 0x77777777, dtype=np.uint32)
+            return np.concatenate([packed, garbage], axis=0), unpack_w3_u32_np(packed)
+
+        w1_hot = rng.integers(0, 2**32, size=(512, n1), dtype=np.uint32)
+        w2_hot = rng.integers(0, 2**32, size=(512, h), dtype=np.uint32)
+        w1_w3, w1_ref_full = _w3_slab(n1)
+        w2_w3, w2_ref_full = _w3_slab(h)
+        s1 = jnp.asarray(rng.uniform(0.01, 0.05, size=(2, h // sb, n1)), jnp.bfloat16)
+        s2 = jnp.asarray(rng.uniform(0.01, 0.05, size=(2, i_dim // sb, h)), jnp.bfloat16)
+        w1_cold = jnp.asarray(np.stack([w1_hot, w1_w3]))
+        w2_cold = jnp.asarray(np.stack([w2_hot, w2_w3]))
+        w1_full = jnp.asarray(np.stack([w1_hot, w1_ref_full]))
+        w2_full = jnp.asarray(np.stack([w2_hot, w2_ref_full]))
+        interp_p = pltpu.InterpretParams(
+            dma_execution_mode="eager",
+            detect_races=True,
+            **({"uninitialized_memory": "nan"} if "uninitialized_memory" in pltpu.InterpretParams.__annotations__ else {}),
+        )
+        # (nc, nc_split512, hoist_x_m16) covers the plain, split-512, and hoisted-x weight-load sites.
+        gmm_variants = ((512, False, False), (1024, True, False), (1024, True, True))
+
+        def _run(w1_arr, w2_arr, x_arr, slot: int, use_mask: bool, x_fp8: bool):
+            def _k(mask_ref, x_ref, w1_hbm, s1_hbm, w2_hbm, s2_hbm, out_ref, w1_buf, s1_buf, w2_buf, s2_buf, w1_sem, w2_sem):
+                mask = mask_ref[0] if use_mask else None
+                ops = v1_mod._make_sparse_weight_dma_ops(
+                    w1_hbm, s1_hbm, w2_hbm, s2_hbm, None, None, None, None,
+                    w1_buf, s1_buf, w2_buf, s2_buf, w1_sem, w2_sem,
+                    w_mode="stream3", scale_block=sb, has_replicas=False,
+                )
+                is_w3 = None if mask is None else v1_mod._slot_is_w3(mask, jnp.int32(0), jnp.int32(slot))
+                ops.start_s3_part(0, jnp.int32(0), jnp.int32(slot), is_w3)
+                ops.start_s3_part(1, jnp.int32(0), jnp.int32(slot), is_w3)
+                ops.start_s3_down(jnp.int32(0), jnp.int32(slot), is_w3)
+                ops.wait_s3_part(0, is_w3)
+                ops.wait_s3_part(1, is_w3)
+                ops.wait_s3_down(is_w3)
+                static_w3 = use_mask and slot == 1
+                col = 0
+                for nc, split, hoist in gmm_variants:
+                    for w_ref, s_ref, k_dim, n0 in (
+                        (w1_buf.at[0], s1_buf.at[0], h, 0),
+                        (w1_buf.at[1], s1_buf.at[1], h, i_dim - nc),
+                        (w2_buf, s2_buf, i_dim, h - nc),
+                    ):
+                        out_ref[:, pl.ds(col, nc)] = v1_mod._fp4_gmm_chunked(
+                            x_ref, w_ref, s_ref, 16, k_dim, n0, nc, True, sb,
+                            nc_split512=split, hoist_x_m16=hoist, x_is_fp8=x_fp8, is_w3=static_w3,
+                        )
+                        col += nc
+
+            n_out = 3 * sum(v[0] for v in gmm_variants)
+            buf = io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(buf):
+                out = pl.pallas_call(
+                    _k,
+                    out_shape=jax.ShapeDtypeStruct((16, n_out), jnp.float32),
+                    in_specs=[
+                        pl.BlockSpec(memory_space=pltpu.SMEM),
+                        pl.BlockSpec(memory_space=pltpu.VMEM),
+                        *([pl.BlockSpec(memory_space=pltpu.HBM)] * 4),
+                    ],
+                    out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+                    scratch_shapes=[
+                        pltpu.VMEM((2, h // 8, i_dim), jnp.uint32),
+                        pltpu.VMEM((2, h // sb, i_dim), jnp.bfloat16),
+                        pltpu.VMEM((i_dim // 8, h), jnp.uint32),
+                        pltpu.VMEM((i_dim // sb, h), jnp.bfloat16),
+                        pltpu.SemaphoreType.DMA((2,)),
+                        pltpu.SemaphoreType.DMA((1,)),
+                    ],
+                    interpret=interp_p,
+                )(jnp.asarray([0b10], jnp.int32), x_arr, w1_arr, s1, w2_arr, s2)
+            self.assertNotIn("RACE DETECTED", buf.getvalue())
+            return np.asarray(out)
+
+        x_bf = jnp.asarray(rng.standard_normal((16, h)), jnp.bfloat16)
+        x_f8 = jnp.asarray(rng.standard_normal((32, h)) * 4.0, jnp.float8_e4m3fn)
+        for x_arr, x_fp8 in ((x_bf, False), (x_f8, True)):
+            ref_w3 = _run(w1_full, w2_full, x_arr, 1, False, x_fp8)
+            ref_hot = _run(w1_full, w2_full, x_arr, 0, False, x_fp8)
+            self.assertTrue(np.all(np.isfinite(ref_w3)))
+            # Cold slot: 384-row DMA + rolled-K256 unpack matches NVFP4 on the unpacked slab (1-ULP CPU FMA order).
+            np.testing.assert_allclose(_run(w1_cold, w2_cold, x_arr, 1, True, x_fp8), ref_w3, rtol=1e-5, atol=1e-5)
+            # Hot slot under a non-zero mask still streams full NVFP4 rows.
+            np.testing.assert_array_equal(_run(w1_cold, w2_cold, x_arr, 0, True, x_fp8), ref_hot)
+
+        # TPU7x AOT: EP=8 B=256 statx stream3 lowers with w3_mask; unsupported dense config raises at trace time.
+        tpu_devs = get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+        if len(tpu_devs) < 8:
+            self.skipTest("tpu7x:2x2x1 unavailable")
+        mesh = Mesh(np.array(sorted(tpu_devs, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("SGLANG_TPU_")}
+        stx_env = {
+            **clean_env,
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_HOLDER_MASK": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_SPEC_PRIME": "0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "statx",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "32",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_M": "32",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "0",
+        }
+
+        def _compile(b_val: int, cfg, with_w3: bool, w_groups: int = 32):
+            _s = jax.ShapeDtypeStruct
+            shapes = [
+                _s((1,), jnp.int32), _s((b_val, 256), jnp.float32), _s((1, 256), jnp.float32),
+                _s((b_val, h), jnp.bfloat16),
+                _s((w_groups, h, n1), jnp.float4_e2m1fn), _s((w_groups, h // sb, n1), jnp.bfloat16),
+                _s((w_groups, i_dim, h), jnp.float4_e2m1fn), _s((w_groups, i_dim // sb, h), jnp.bfloat16),
+                _s((1, h), jnp.bfloat16),
+            ]
+            if with_w3:
+                shapes.append(_s((1,), jnp.int32))
+
+            def _call(*a):
+                return v1_mod.fused_decode_sparse_from_logits(
+                    *a[:9], ep=8, return_sharded=True, replica_cost_mode="tiles", config=cfg,
+                    w3_mask=a[9] if with_w3 else None,
+                )
+
+            comp = jax.jit(
+                jax.shard_map(_call, mesh=mesh, in_specs=(P(),) * len(shapes), out_specs=P(), check_vma=False)
+            ).trace(*shapes).lower(lowering_platforms=("tpu",)).compile()
+            self.assertIn("tpu_custom_call", comp.as_text())
+            return comp.memory_analysis().generated_code_size_in_bytes
+
+        with mock.patch.dict(os.environ, stx_env, clear=True):
+            cfg256 = v1_mod.default_sparse_decode_config(256, 8, 512)
+            self.assertEqual((cfg256.weight_mode, cfg256.row_mode), ("stream3", "sparse"))
+            imem_w4 = _compile(256, cfg256, False)
+            imem_w3 = _compile(256, cfg256, True)
+            self.assertGreater(imem_w3, imem_w4)
+            self.assertLess(imem_w3, imem_w4 * 11 // 10)
+            # R_pre=16 EPLB zero-glue slabs (e_local + 16 = 48 for ep=8) must compile cleanly.
+            self.assertEqual(_compile(256, cfg256, False, w_groups=48), imem_w4)
+            with self.assertRaises(ValueError):
+                _compile(256, dataclasses.replace(cfg256, spec_prime_parts=1, spec_home_slots=(3,) * 8), True)
 
 
 if __name__ == "__main__":
