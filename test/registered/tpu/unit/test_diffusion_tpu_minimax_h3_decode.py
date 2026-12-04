@@ -28,6 +28,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
 )
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime import distributed as sgl_distributed
+from sglang.multimodal_gen.runtime.entrypoints import utils as entry_utils
 from sglang.multimodal_gen.runtime.managers import gpu_worker
 from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import (
     MiniMaxH3ImageVAE,
@@ -65,6 +66,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.append(_REPO_ROOT)
 
 from sglang_tpu.multimodal_gen.minimax_h3 import decode as hd  # noqa: E402
+from sglang_tpu.multimodal_gen.minimax_h3 import stream as hs  # noqa: E402
 
 STOCK_DECODE_TEMPORAL = MiniMaxH3VideoVAE.decode_temporal
 
@@ -567,6 +569,44 @@ def _save_like_worker(batch, output_batch):
     )
 
 
+@contextlib.contextmanager
+def _stream_hooks():
+    """The stream's HookRegistry entries, wrapped as AROUND hooks wrap. Yields
+    the streamed saves started."""
+    stage_class = decoding.MiniMaxH3DecodingStage
+    stock_forward = stage_class.forward
+    stock_audio = stage_class._decode_audio
+    stock_path = decoding.streamed_video_output_path
+    stock_save = gpu_worker.save_outputs
+    saves = []
+
+    class CountedSave(hs.StreamedSave):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            saves.append(self)
+
+    def forward(self, batch, server_args):
+        return hs.decode_stage_forward(stock_forward, self, batch, server_args)
+
+    def decode_audio(self, audio_latent, server_args):
+        return hs.keep_stage_audio(stock_audio, self, audio_latent, server_args)
+
+    def path(batch, server_args, batch_size):
+        return hs.stream_from_flat_decode(stock_path, batch, server_args, batch_size)
+
+    def save_outputs(*args, **kwargs):
+        return hs.wait_for_streamed_save(stock_save, *args, **kwargs)
+
+    with (
+        patch.object(stage_class, "forward", forward),
+        patch.object(stage_class, "_decode_audio", decode_audio),
+        patch.object(decoding, "streamed_video_output_path", path),
+        patch.object(gpu_worker, "save_outputs", save_outputs),
+        patch.object(hs, "StreamedSave", CountedSave),
+    ):
+        yield saves
+
+
 class StageCase(CustomTestCase):
     """The H3 decode stage's forward on 4 ranks as threads, stock VAEs vs
     installed ones; rank 0 saves as the worker does."""
@@ -587,7 +627,9 @@ class StageCase(CustomTestCase):
         cls.stock = cls.run_world(False, "stock.mp4")
 
     @classmethod
-    def run_world(cls, install, name, *, batch_overrides=None, latents=None):
+    def run_world(
+        cls, install, name, *, batch_overrides=None, latents=None, stream=False
+    ):
         path = os.path.join(cls.tmp, name)
         world = _World(cls.world)
         stages = []
@@ -606,9 +648,21 @@ class StageCase(CustomTestCase):
             saved = _save_like_worker(batch, output) if rank == 0 else None
             return output, saved
 
-        with world.installed():
+        with (
+            world.installed(),
+            _stream_hooks() if stream else contextlib.nullcontext([]) as saves,
+            patch.object(
+                entry_utils, "_save_video_ffmpeg", wraps=entry_utils._save_video_ffmpeg
+            ) as encode,
+        ):
             outputs, errors = world.run(rank_forward)
-        return SimpleNamespace(path=path, outputs=outputs, errors=errors)
+        return SimpleNamespace(
+            path=path,
+            outputs=outputs,
+            errors=errors,
+            encodes=encode.call_count,
+            streamed=len(saves),
+        )
 
     def assert_same_as_stock(self, run, stock=None):
         stock = stock or self.stock
@@ -658,6 +712,223 @@ class TestInstall(CustomTestCase):
         for module in (image, other):
             self.assertIs(TpuOOTPlatform.optimize_vae(module), module)
             self.assertNotIn("decode_temporal", vars(module))
+
+
+class TestStreamedSave(StageCase):
+    """The output rank's streamed save: it writes the worker's mp4 bytes while
+    the flat schedule decodes, the worker takes the file, nothing else changes."""
+
+    def assert_streamed(self, run, stock=None):
+        self.assert_same_as_stock(run, stock)
+        # One save, started on the output rank; one encode, its own.
+        self.assertEqual(run.streamed, 1)
+        self.assertEqual(run.encodes, 1)
+        self.assertEqual(hs._SAVES, {})
+
+    def test_flat_schedule_streams_the_worker_file(self):
+        self.assert_streamed(self.run_world(True, "flat_stream.mp4", stream=True))
+
+    def test_stock_schedule_saves_after_the_decode(self):
+        run = self.run_world(False, "stock_stream.mp4", stream=True)
+        self.assert_same_as_stock(run)
+        self.assertEqual((run.streamed, run.encodes), (0, 1))
+
+    def test_cropped_canvas_and_padded_clip_stream_the_kept_frames(self):
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
+            MINIMAX_H3_DENOISE_STATE_EXTRA_KEY,
+        )
+
+        torch.manual_seed(10)
+        latents = torch.randn(1, 24, 13, 32, 40)
+        crop = {
+            "extra": {
+                MINIMAX_H3_DENOISE_STATE_EXTRA_KEY: {"latent_h": 30, "latent_w": 36}
+            }
+        }
+        stock = self.run_world(False, "crop.mp4", latents=latents, batch_overrides=crop)
+        run = self.run_world(
+            True, "crop_stream.mp4", latents=latents, batch_overrides=crop, stream=True
+        )
+        self.assert_streamed(run, stock)
+        self.assertEqual(tuple(stock.outputs[0][0].output.shape[-2:]), (480, 576))
+
+    def test_warmup_saves_after_the_decode(self):
+        run = self.run_world(
+            True, "warmup.mp4", batch_overrides={"is_warmup": True}, stream=True
+        )
+        self.assert_same_as_stock(run)
+        self.assertEqual(run.streamed, 0)
+
+    def test_writer_failure_saves_from_the_frames(self):
+        def broken(frames):
+            raise RuntimeError("planted writer failure")
+
+        with patch.object(hs._StreamedFrames, "__iter__", broken):
+            run = self.run_world(True, "writer_fail.mp4", stream=True)
+        self.assert_same_as_stock(run)
+        self.assertEqual(run.streamed, 1)
+        self.assertEqual(hs._SAVES, {})
+
+    def test_failure_after_the_stream_started_leaves_no_file(self):
+        stock_write = klvae.AutoencoderKL._write_frames
+        calls = []
+
+        def write_frames(vae, dec, part, overlap, *, start, count):
+            calls.append(start)
+            if start + count == dec.shape[2]:  # the last frames
+                raise RuntimeError("planted late failure")
+            return stock_write(vae, dec, part, overlap, start=start, count=count)
+
+        with patch.object(klvae.AutoencoderKL, "_write_frames", write_frames):
+            run = self.run_world(True, "late_fail.mp4", stream=True)
+        self.assertGreater(len(calls), 1)
+        self.assertEqual(run.streamed, 1)
+        for rank in range(self.world):
+            self.assertIsInstance(run.errors[rank], RuntimeError, rank)
+        self.assertFalse(os.path.exists(run.path))
+        self.assertEqual(hs._SAVES, {})
+
+    def test_streamed_save_writes_the_worker_bytes(self):
+        torch.manual_seed(8)
+        video = torch.rand(3, 30, 96, 128)
+        audio = torch.rand(2, 40000) * 2 - 1
+        stock_path = os.path.join(self.tmp, "a.mp4")
+        ours_path = os.path.join(self.tmp, "b.mp4")
+        entry_utils.save_outputs(
+            [video],
+            DataType.VIDEO,
+            24,
+            True,
+            lambda idx: stock_path,
+            audio=audio.unsqueeze(0),
+            audio_sample_rate=32000,
+            output_compression=63,
+            x264_preset="ultrafast",
+        )
+        frames = (video * 255).clamp(0, 255).to(torch.uint8).permute(1, 2, 3, 0)
+
+        def save(path):
+            return hs.StreamedSave(
+                path,
+                num_frames=30,
+                fps=24,
+                audio=audio,
+                audio_sample_rate=32000,
+                output_compression=63,
+                x264_preset="ultrafast",
+            )
+
+        streamed = save(ours_path)
+        for start, stop in ((0, 7), (7, 14), (14, 30)):
+            streamed.put(frames[start:stop].contiguous())
+        streamed.end()
+        self.assertTrue(streamed.wait(60))
+        self.assertTrue(filecmp.cmp(stock_path, ours_path, shallow=False))
+        # A discarded save removes what it wrote.
+        aborted = save(os.path.join(self.tmp, "c.mp4"))
+        aborted.put(frames[:7].contiguous())
+        hs._discard(aborted)
+        self.assertFalse(os.path.exists(aborted.path))
+
+
+class TestStreamHooks(CustomTestCase):
+    def test_stream_path_goes_to_the_flat_decode(self):
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        server_args = _server_args()
+        batch = _batch(torch.zeros(1), None, "/tmp/x.mp4")
+
+        def stock(batch, server_args, batch_size):
+            return None if server_args.enable_torch_compile else batch.path
+
+        def path(batch, server_args):
+            request = hs._Request(None, batch, server_args)
+            token = hs._REQUEST.set(request)
+            try:
+                stage_path = hs.stream_from_flat_decode(stock, batch, server_args, 1)
+            finally:
+                hs._REQUEST.reset(token)
+            return stage_path, request.path
+
+        self.assertEqual(path(batch, server_args), (None, "/tmp/x.mp4"))
+        warmup = _batch(torch.zeros(1), None, "/tmp/x.mp4", is_warmup=True)
+        self.assertEqual(path(warmup, server_args), (None, None))
+        # Outside a decode-stage call, and for CUDA frames, the stage streams.
+        self.assertEqual(
+            hs.stream_from_flat_decode(stock, batch, server_args, 1), "/tmp/x.mp4"
+        )
+        cuda = _batch(
+            SimpleNamespace(device=SimpleNamespace(type="cuda")), None, "/tmp/x.mp4"
+        )
+        self.assertEqual(path(cuda, server_args), ("/tmp/x.mp4", None))
+        # --enable-torch-compile streams where the platform compiles no VAE.
+        server_args.enable_torch_compile = True
+        for compiles, streamed in ((False, "/tmp/x.mp4"), (True, None)):
+            with patch.object(
+                current_platform, "supports_vae_torch_compile", return_value=compiles
+            ):
+                self.assertEqual(path(batch, server_args), (None, streamed))
+        self.assertTrue(server_args.enable_torch_compile)
+
+    def test_output_rank_leads_the_first_wave_on_four_or_more_ranks(self):
+        replica = SimpleNamespace(ranks=[4, 5, 6, 7])
+        with patch.object(sgl_distributed, "get_replica_group", lambda: replica):
+            for ranks, output in (([4, 5, 6, 7], 0), ([6, 4], 1), ([0, 1], None)):
+                group = SimpleNamespace(ranks=ranks, world_size=len(ranks))
+                self.assertEqual(hs.output_rank(group), output)
+        four = SimpleNamespace(world_size=4)
+        self.assertEqual(hs.lead_rank(four, 0), 0)
+        self.assertIsNone(hs.lead_rank(four, None))
+        self.assertIsNone(hs.lead_rank(SimpleNamespace(world_size=2), 0))
+
+    def test_lead_waves_are_the_recipe_plans(self):
+        # The serving recipes' first waves at 1344x768x124: 4 ranks with
+        # 4-unit calls (1 + 4 units), 8 ranks with single-unit calls.
+        def plan(world, lead_units):
+            waves = hd.plan_waves(196, 28, world, lead_rank=0, lead_units=lead_units)
+            return [(w.start, w.stop, w.counts) for w in waves]
+
+        self.assertEqual(
+            plan(4, 5),
+            [(0, 26, (5, 7, 7, 7))]
+            + [(lo, lo + 28, (7,) * 4) for lo in range(26, 166, 28)]
+            + [(166, 196, (8, 8, 7, 7))],
+        )
+        self.assertEqual(
+            plan(8, 1),
+            [(0, 29, (1,) + (4,) * 7)]
+            + [(lo, lo + 32, (4,) * 8) for lo in range(29, 157, 32)]
+            + [(157, 196, (5,) * 7 + (4,))],
+        )
+        # The tiny stage's plan: every other rank keeps a clip's share.
+        self.assertEqual(
+            [(w.start, w.stop, w.counts) for w in hd.plan_waves(18, 9, 4, lead_rank=0)],
+            [(0, 10, (1, 3, 3, 3)), (10, 18, (2, 2, 2, 2))],
+        )
+        with self.assertRaises(ValueError):
+            hd.plan_waves(18, 9, 4, lead_rank=4)
+
+    def test_entries_resolve_and_call_the_stream_functions(self):
+        import pkgutil
+
+        from sglang.multimodal_gen.runtime.platforms.plugins import HookRegistry
+        from sglang_tpu.multimodal_gen import hooks
+
+        with (
+            patch.object(HookRegistry, "_hooks", {}),
+            patch.object(HookRegistry, "register") as register,
+        ):
+            hooks.register()
+        targets = [c.args[0] for c in register.call_args_list]
+        self.assertEqual(targets, [t for t, _, _ in hooks.H3_STREAM_HOOKS])
+        for target in targets:
+            pkgutil.resolve_name(target)
+        names = [c.args[1].__name__ for c in register.call_args_list]
+        self.assertEqual(
+            names, [f"minimax_h3.stream.{name}" for _, name, _ in hooks.H3_STREAM_HOOKS]
+        )
+        for _, name, _ in hooks.H3_STREAM_HOOKS:
+            self.assertTrue(callable(getattr(hs, name)), name)
 
 
 if __name__ == "__main__":
