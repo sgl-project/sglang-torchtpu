@@ -110,6 +110,21 @@ class KVLayout(enum.StrEnum):
     SEQ_ALONG_LANE = enum.auto()
 
 
+TOK_TOKENS = 256  # tokens per slice of the token-major store (transposed_out_tok)
+
+# ServingConfigs fields added after the shared kernels shipped: left out of the kernel
+# metadata at their defaults, so existing callers keep byte-identical kernels.
+OPT_IN_SERVE_DEFAULTS = {
+    "no_max": False,
+    "skip_pad_q": False,
+    "skip_pad_q_group": 256,
+    "transposed_q_lo": True,
+    "transposed_tri": False,
+    "transposed_out_tok": False,
+    "guard_new_kv": False,
+}
+
+
 @dataclasses.dataclass(frozen=True)
 class ServingConfigs:
     """Serving config that can change depending on use cases."""
@@ -145,12 +160,32 @@ class ServingConfigs:
     ones_v: bool = False
     # Transposed scores with split fp8 q (see transposed.py), where use_transposed holds.
     transposed: bool = False
+    # Softmax without the running row max: scores must be bounded so exp cannot overflow
+    # (QK-normed models). The transposed tile then streams key chunks.
+    no_max: bool = False
+    # no_max transposed tiles: a partial q block (a sequence's last) runs only its
+    # skip_pad_q_group-token groups up to the last query; exact.
+    skip_pad_q: bool = False
+    skip_pad_q_group: int = 256
+    # Transposed tile: Q^T carries an fp8 lo term (hi + lo ~ bf16 q); False: one fp8 q.
+    transposed_q_lo: bool = True
+    # no_max transposed tile: a masked tile whose first query minus first key is a
+    # multiple of gcd(bq, bkv) scores only its visible 128-key chunks; exact.
+    transposed_tri: bool = False
+    # Transposed tile: the output's KV head 0 slot holds the q block token major,
+    # o[0] = [T, Hkv * G * head_dim] (head h = kv * G + g); slot 1 is left unwritten.
+    transposed_out_tok: bool = False
+    # SEQ_ALONG_LANE: fetch, stitch and write back new KV only in blocks holding new
+    # tokens (multi-row q blocks read wholly from the cache skip it).
+    guard_new_kv: bool = False
 
     def __post_init__(self):
         if self.cache_only and self.attention_scope == AttentionScope.FULL:
             object.__setattr__(self, "attention_scope", AttentionScope.CACHE_ONLY)
         elif self.attention_scope == AttentionScope.CACHE_ONLY and not self.cache_only:
             object.__setattr__(self, "cache_only", True)
+        if (self.skip_pad_q or self.transposed_tri) and not self.no_max:
+            raise ValueError("skip_pad_q and transposed_tri need no_max.")
 
     @property
     def pages_per_seq(self) -> int:
@@ -501,11 +536,19 @@ class RpaConfigs:
         )
 
     @property
+    def tok_scratch_shape(self):
+        # one TOK_TOKENS-token slice of one KV head's transposed output
+        return (
+            TOK_TOKENS * self.aligned_num_q_heads_per_kv_head,
+            self.aligned_kv_head_dim,
+        )
+
+    @property
     def qt_scratch_shape(self):
-        # Q^T as fp8 hi and lo terms stacked along the contraction.
+        # Q^T as fp8 hi and lo terms stacked along the contraction (or hi alone).
         return (
             self.model.num_kv_heads,
-            2 * self.aligned_kv_head_dim,
+            (2 if self.serve.transposed_q_lo else 1) * self.aligned_kv_head_dim,
             self.block.bq_sz * self.aligned_num_q_heads_per_kv_head,
         )
 
@@ -649,6 +692,12 @@ class RpaConfigs:
                 f"Expected {self.block.bkv_sz=} to be a multiple of"
                 f" {self.serve.page_size=} when the kernel reads cached pages."
             )
+
+        if self.serve.no_max and (
+            self.model.has_attention_sink or self.serve.return_lse
+        ):
+            # The sink term and the LSE read the running max.
+            raise ValueError("no_max excludes attention_sink and return_lse.")
 
         num_lanes = pltpu.get_tpu_info().num_lanes
         if self.serve.return_lse and self.aligned_num_q_heads_per_kv_head > num_lanes:

@@ -243,7 +243,9 @@ def rpa_body(
     cfgs: configs.RpaConfigs,
 ):
     if cfgs.use_transposed:
-        qt_scratch_ref, qkey_scratch_ref, lse_stage_ref = rest_scratch_refs
+        qt_scratch_ref, qkey_scratch_ref, *tok_scratch, lse_stage_ref = (
+            rest_scratch_refs
+        )
     else:
         (lse_stage_ref,) = rest_scratch_refs
     step = pl.program_id(0)
@@ -343,7 +345,11 @@ def rpa_body(
     q_p = cfgs.aligned_num_q_heads_per_kv_head // cfgs.serve.packing_q
     q_ref = q_vref.bitcast(jnp.uint32).reshape(-1, cfgs.aligned_q_head_dim)
 
-    def load_q() -> jax.Array:
+    # The transposed tile reads q only when it rebuilds Q^T (once per q block),
+    # one KV head at a time.
+    if cfgs.use_transposed:
+        lazy_q = transposed.LazyQ(q_ref, cfgs.bq_sz * q_p, cfgs.serve.dtype_q)
+    else:
         q_loaded = utils.strided_load(
             q_ref,
             0,
@@ -351,16 +357,12 @@ def rpa_body(
             1,
             dtype=cfgs.serve.dtype_q,
         )
-        return q_loaded.reshape(
+        q = q_loaded.reshape(
             cfgs.batch_size,
             cfgs.model.num_kv_heads,
             cfgs.bq_sz * cfgs.aligned_num_q_heads_per_kv_head,
             cfgs.aligned_q_head_dim,
         )
-
-    # The transposed tile reads q only when it rebuilds Q^T (once per q block).
-    if not cfgs.use_transposed:
-        q = load_q()
         if cfgs.aligned_q_head_dim != cfgs.aligned_kv_head_dim:
             q = q[..., : cfgs.aligned_kv_head_dim]
 
@@ -371,9 +373,31 @@ def rpa_body(
     k_b = []
     v_b = []
 
-    if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
-        stitch_results = []
+    # guard_new_kv: multi-row q blocks stitch only where their block holds new tokens
+    # (a block read wholly from the cache stitches to itself).
+    guard_stitch = (
+        cfgs.serve.guard_new_kv
+        and cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+        and cfgs.bq_sz > 1
+    )
+    if guard_stitch:
         for b_idx in range(cfgs.batch_size):
+
+            @pl.when(bkv_sz_frm_cache_list[b_idx] < cfgs.bkv_sz)
+            def _(b_idx=b_idx):
+                res = stitch_utils.stitch_new_kv_lane(
+                    kv_in_vref,
+                    b_idx,
+                    bkv_sz_frm_cache_list[b_idx],
+                    new_kv_len_start_list[b_idx],
+                    cfgs=cfgs,
+                )
+                stitch_utils.store_new_kv_lane(kv_in_vref, b_idx, res, cfgs=cfgs)
+
+    if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
+        n_unguarded = 0 if guard_stitch else cfgs.batch_size
+        stitch_results = []
+        for b_idx in range(n_unguarded):
             res = stitch_utils.stitch_new_kv_lane(
                 kv_in_vref,
                 b_idx,
@@ -382,7 +406,7 @@ def rpa_body(
                 cfgs=cfgs,
             )
             stitch_results.append(res)
-        for b_idx in range(cfgs.batch_size):
+        for b_idx in range(n_unguarded):
             stitch_utils.store_new_kv_lane(
                 kv_in_vref,
                 b_idx,
@@ -453,7 +477,7 @@ def rpa_body(
 
     if cfgs.use_transposed:
         transposed.refresh_qt(
-            load_q,
+            lazy_q,
             qt_scratch_ref,
             qkey_scratch_ref,
             schedule_ref.s_idx[step, 0],
@@ -473,6 +497,23 @@ def rpa_body(
             processed_kv_len=processed_kv_len[0],
             cfgs=cfgs,
         )
+        if cfgs.serve.skip_pad_q:
+            # A partial q block (a sequence's last) skips its padded compute blocks.
+            s_idx = jnp.maximum(0, schedule_ref.s_idx[step, 0])
+            q_len = cu_q_lens_ref[s_idx + 1] - cu_q_lens_ref[s_idx]
+            q_rows = q_len - schedule_ref.q_idx[step, 0] * cfgs.bq_sz
+            # Only when a whole loop group is skippable: the loop costs more per row.
+            partial_q = q_rows <= cfgs.bq_sz - transposed.skip_group_tokens(cfgs)
+            run_full_q = run_tile
+
+            def run_tile(apply_mask):
+                pl.when(partial_q)(
+                    lambda: run_full_q(apply_mask=apply_mask, q_rows=q_rows)
+                )
+                pl.when(jnp.logical_not(partial_q))(
+                    lambda: run_full_q(apply_mask=apply_mask)
+                )
+
         if not cfgs.serve.skip_full_tile_mask:
             run_tile(apply_mask=True)
         else:
@@ -480,8 +521,38 @@ def rpa_body(
                 step, schedule_ref, processed_q_len, processed_kv_len, cfgs
             )
             pl.when(full_tile)(lambda: run_tile(apply_mask=False))
-            pl.when(jnp.logical_not(full_tile))(lambda: run_tile(apply_mask=True))
-        transposed.store_tile(step, schedule_ref, acc_scratch_ref, o_vref, cfgs=cfgs)
+            masked = jnp.logical_not(full_tile)
+            if cfgs.serve.transposed_tri:
+                # Masked tiles of a whole q block at a static query - key offset.
+                s_tri = jnp.maximum(0, schedule_ref.s_idx[step, 0])
+                q_rows_tri = (
+                    cu_q_lens_ref[s_tri + 1]
+                    - cu_q_lens_ref[s_tri]
+                    - schedule_ref.q_idx[step, 0] * cfgs.bq_sz
+                )
+                tri_ok = jnp.logical_and(
+                    jnp.logical_and(masked, q_rows_tri >= cfgs.bq_sz),
+                    schedule_ref.s_idx[step, 0] != -1,
+                )
+                rel = processed_q_len[0] - processed_kv_len[0]
+                for r in transposed.tri_offsets(cfgs):
+                    hit = jnp.logical_and(tri_ok, rel == r)
+                    pl.when(hit)(
+                        functools.partial(
+                            transposed.tile_tri,
+                            k,
+                            v,
+                            acc_scratch_ref,
+                            qt_scratch_ref,
+                            rel=r,
+                            cfgs=cfgs,
+                        )
+                    )
+                    masked = jnp.logical_and(masked, jnp.logical_not(hit))
+            pl.when(masked)(lambda: run_tile(apply_mask=True))
+        transposed.store_tile(
+            step, schedule_ref, acc_scratch_ref, o_vref, cfgs=cfgs, tok_ref=tok_scratch
+        )
         return
 
     # Step 3: Perform compute, then step 4: write back outputs.
@@ -622,6 +693,10 @@ def _carry_scratch_shapes(cfgs: configs.RpaConfigs):
             pltpu.VMEM(cfgs.acct_scratch_shape, dtype=jnp.float32),  # O^T and l
             pltpu.VMEM(cfgs.qt_scratch_shape, dtype=cfgs.serve.dtype_kv),  # Q^T
             pltpu.SMEM((2,), dtype=jnp.int32),  # (s_idx, q_idx) of the cached Q^T
+        ) + (
+            (pltpu.VMEM(cfgs.tok_scratch_shape, dtype=cfgs.serve.dtype_out),)
+            if cfgs.serve.transposed_out_tok
+            else ()
         )
     # ones_v carries l in acc: a bf16 l stops growing once it exceeds ~256x a
     # tile's row sum.
@@ -732,6 +807,20 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
         name += f"-cp{cfgs.serve.cp_group_size}"
     if cfgs.use_transposed:
         name += "-tr"
+        if cfgs.serve.skip_pad_q:
+            name += "-spq"
+        if cfgs.serve.no_max:
+            name += "-nm"
+        if not cfgs.serve.transposed_q_lo:
+            name += "-q1"
+        if cfgs.serve.transposed_tri:
+            name += "-tri"
+        if cfgs.serve.transposed_out_tok:
+            name += "-otok"
+    elif cfgs.serve.no_max:
+        name += "-nm"
+    if cfgs.serve.guard_new_kv:
+        name += "-gkv"
     return name
 
 
@@ -742,6 +831,13 @@ def get_kernel_metadata(
     ret = {}
     for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
         key = jax.tree_util.keystr(path, simple=True, separator=".")
+        opt_in = key.removeprefix("serve.")
+        if (
+            key.startswith("serve.")
+            and opt_in in configs.OPT_IN_SERVE_DEFAULTS
+            and val == configs.OPT_IN_SERVE_DEFAULTS[opt_in]
+        ):
+            continue  # off keeps the existing callers' kernels unchanged
         if not isinstance(val, str | int | float):
             val = str(val)
         ret[key] = val
