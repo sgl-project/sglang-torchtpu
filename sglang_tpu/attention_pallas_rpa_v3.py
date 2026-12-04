@@ -1206,10 +1206,10 @@ def _parse_prefill_topk_per_layer() -> tuple[int, ...]:
         return ()
     vals = tuple(int(tok.strip()) for tok in raw.split(",") if tok.strip())
     for val in vals:
-        if val > 0 and val % 4 != 0:
+        if val > 0 and val != 2 and val % 4 != 0:
             raise ValueError(
                 "SGLANG_TPU_RPA_V3_PREFILL_TOPK_PER_LAYER positive values must "
-                f"be multiples of 4 (0=dense, <0=-sink_slices); got {vals}"
+                f"be 2 or multiples of 4 (0=dense, <0=-sink_slices); got {vals}"
             )
     return vals
 

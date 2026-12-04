@@ -5770,20 +5770,6 @@ def _stationary_q_v2_process(
                 and sliding_window is None
                 and use_causal_mask
             )
-            tail_bkv_start = (
-                jnp.clip(
-                    processed_q_len // bkv_sz,
-                    start_bkv_idx,
-                    end_bkv_idx,
-                )
-                if use_prefix_fast
-                else start_bkv_idx
-            )
-            use_prefix_topk_inner = (
-                prefix_topk_ref is not None
-                and cu_qgrps_ref is not None
-                and prefix_topk_slices > 0
-            )
             use_static_sink_only = (
                 use_prefix_fast
                 and prefix_topk_slices <= 0
@@ -5797,8 +5783,27 @@ def _stationary_q_v2_process(
                 and (tq_sz == 256)
                 and probe != "nocompute"
             )
+            ssink_tail_off = (
+                prefix_topk_tail_local
+                if (use_static_sink_only and prefix_topk_tail_local > 0)
+                else 0
+            )
+            tail_bkv_start = (
+                jnp.clip(
+                    jnp.maximum(processed_q_len - ssink_tail_off, 0) // bkv_sz,
+                    start_bkv_idx,
+                    end_bkv_idx,
+                )
+                if use_prefix_fast
+                else start_bkv_idx
+            )
+            use_prefix_topk_inner = (
+                prefix_topk_ref is not None
+                and cu_qgrps_ref is not None
+                and prefix_topk_slices > 0
+            )
             n_qgrps_per_bq = actual_bq_sz // prefix_q_grp_sz
-            n_i32_topk = max(prefix_topk_slices // 4, 1)
+            n_i32_topk = cdiv(prefix_topk_slices, 4) if prefix_topk_slices > 0 else 1
             use_tail_g8_sparse = (
                 use_prefix_fast
                 and use_prefix_topk_inner
@@ -5893,7 +5898,7 @@ def _stationary_q_v2_process(
                     pk = prefix_topk_ref[base_off + j4]
                     for sh in (0, 8, 16, 24):
                         inds.append((pk >> sh) & 0xFF)
-                return tuple(inds)
+                return tuple(inds[:prefix_topk_slices])
 
             if use_prefix_fast:
 
@@ -5930,7 +5935,7 @@ def _stationary_q_v2_process(
                             )[None, :, :]
                         return k_flat_s2[pl.ds(b0 * 128, 256)][None, :, :]
 
-                    use_zskip = acc_init is None and sq_kv_heads > 1
+                    use_zskip = acc_init is None and sq_kv_heads > 1 and n_h_s >= 4
                     qk_cur = _kq_dot(_k_pair(0), qt_256)
                     acc_cur = (
                         jnp.zeros((1, 64, 256), jnp.float32)
@@ -6047,7 +6052,7 @@ def _stationary_q_v2_process(
                                         use_k64
                                         and tq_sz == 256
                                         and (prefix_static_sink_slices & 1) == 0
-                                        and prefix_static_sink_slices >= 4
+                                        and prefix_static_sink_slices >= 2
                                     ):
                                         acc_8h, l_8h = _eval_od_256(
                                             kv_h,
@@ -6263,7 +6268,7 @@ def _stationary_q_v2_process(
                                                                 use_k64
                                                                 and tq_sz == 256
                                                                 and (prefix_topk_slices & 1) == 0
-                                                                and prefix_topk_slices >= 4
+                                                                and prefix_topk_slices >= 2
                                                             ):
                                                                 acc_8h, l_8h = _eval_od_256(
                                                                     kv_h,
@@ -6859,17 +6864,19 @@ def _stationary_q_v2_process(
                                         ),
                                         jnp.int32(0),
                                     )
-                                    _run_slice_range(
-                                        q_first,
-                                        s_tail_lo_ss,
-                                        loc_hi,
-                                        s_tail_lo_ss,
-                                        loc_unm_hi,
-                                        global_first_s,
-                                        processed_kv_len,
-                                        effective_kv_len,
-                                        t_sl,
-                                    )
+                                    @pl.when(s_tail_lo_ss < loc_hi)
+                                    def _run_ss_tail():
+                                        _run_slice_range(
+                                            q_first,
+                                            s_tail_lo_ss,
+                                            loc_hi,
+                                            s_tail_lo_ss,
+                                            loc_unm_hi,
+                                            global_first_s,
+                                            processed_kv_len,
+                                            effective_kv_len,
+                                            t_sl,
+                                        )
                                 elif (
                                     use_prefix_topk_inner
                                     and prefix_topk_tail_local > 0
@@ -6923,17 +6930,19 @@ def _stationary_q_v2_process(
                                     s_tail_lo = jnp.where(
                                         do_tail_tk, dense_unm_lo, jnp.int32(0)
                                     )
-                                    _run_slice_range(
-                                        q_first,
-                                        s_tail_lo,
-                                        loc_hi,
-                                        s_tail_lo,
-                                        loc_unm_hi,
-                                        global_first_s,
-                                        processed_kv_len,
-                                        effective_kv_len,
-                                        t_sl,
-                                    )
+                                    @pl.when(s_tail_lo < loc_hi)
+                                    def _run_tk_tail():
+                                        _run_slice_range(
+                                            q_first,
+                                            s_tail_lo,
+                                            loc_hi,
+                                            s_tail_lo,
+                                            loc_unm_hi,
+                                            global_first_s,
+                                            processed_kv_len,
+                                            effective_kv_len,
+                                            t_sl,
+                                        )
                                 else:
                                     _run_slice_range(
                                         q_first,
@@ -8770,12 +8779,13 @@ def _prefix_score_kernel(
                         )
                         min_k = jnp.int32(-2147483648)
                         out_tk = jnp.zeros((8, 128), jnp.int32)
-                        n_tk_w = topk_slices // 4
+                        n_tk_w = cdiv(topk_slices, 4)
+                        n_pack_b = topk_slices if topk_slices < 4 else 4
 
                         def _tk_word_1pass(w_idx, state):
                             ck, co = state
                             word = jnp.zeros((8,), jnp.uint32)
-                            for b_i in range(4):
+                            for b_i in range(n_pack_b):
                                 best = jnp.max(ck, axis=1)
                                 idx = jnp.int32(255) - (best & jnp.int32(0xFF))
                                 ck = jnp.where(
@@ -11739,8 +11749,14 @@ def _ragged_paged_attention_kernel_loop(
                 and sliding_window is None
                 and use_causal_mask
             ):
+                ss_off_bkv = (
+                    prefix_topk_tail_local
+                    if prefix_topk_tail_local > 0
+                    else 0
+                )
                 cur_tail_n = jnp.clip(
-                    (kv_q_gap + bq_idx * actual_bq_sz) // bkv_sz,
+                    jnp.maximum(kv_q_gap + bq_idx * actual_bq_sz - ss_off_bkv, 0)
+                    // bkv_sz,
                     0,
                     num_bkv,
                 )
@@ -14938,7 +14954,7 @@ def ragged_paged_attention(
             and (pages_per_seq * page_size) > bkv_sz
             and _prefill_topk_slices > 0
             and _prefill_topk_slices < num_h_per_bkv
-            and _prefill_topk_slices % 4 == 0
+            and (_prefill_topk_slices == 2 or _prefill_topk_slices % 4 == 0)
             and eff_qs_topk in (1, 2, 4, 8, 16, 32, 64)
             and w_q_topk in (128, 256, 512)
             and probe is None
@@ -15144,16 +15160,24 @@ def ragged_paged_attention(
 
             if topk_in_kernel_eff:
                 prefix_topk_packed = sc_hbm_out[
-                    :, :, :sq_kv_heads, : (_prefill_topk_slices // 4)
+                    :, :, :sq_kv_heads, : cdiv(_prefill_topk_slices, 4)
                 ].reshape(-1)
             else:
                 sc_active = sc_hbm_out[:, :, :sq_kv_heads, :num_h_per_bkv]
                 _, top_idx = lax.top_k(sc_active, _prefill_topk_slices, is_stable=False)
-                top_u8 = top_idx.astype(jnp.uint32).reshape(
+                n_i32_out = cdiv(_prefill_topk_slices, 4)
+                top_u8_raw = top_idx.astype(jnp.uint32)
+                if _prefill_topk_slices % 4 != 0:
+                    pad_c = n_i32_out * 4 - _prefill_topk_slices
+                    top_u8_raw = jnp.pad(
+                        top_u8_raw,
+                        ((0, 0), (0, 0), (0, 0), (0, pad_c)),
+                    )
+                top_u8 = top_u8_raw.reshape(
                     max_q_grps_topk,
                     max_bkv_topk,
                     sq_kv_heads,
-                    _prefill_topk_slices // 4,
+                    n_i32_out,
                     4,
                 )
                 prefix_topk_packed = (
