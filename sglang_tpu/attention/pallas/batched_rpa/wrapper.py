@@ -300,7 +300,8 @@ def _transposed_prefill_block_sizes(
     imem_row_cap = max(bq_sz, (64 * lanes_c) // aligned_num_q_heads)
     max_bq_sz = min(total_q_pow2, 1 << (imem_row_cap.bit_length() - 1))
     # VREGs: V^T [acc rows, bkv] bf16 and the f32 scores [bkv, lanes_c].
-    max_bkv_sz = utils.align_to(4 * mxu_column_size, page)
+    # no_max streams key chunks, so only V^T stays live: 6 MXU widths fit instead of 4.
+    max_bkv_sz = utils.align_to((6 if serve_cfgs.no_max else 4) * mxu_column_size, page)
     if model_cfgs.sliding_window is not None:
         # ~window / 4 tiles waste less masked work outside the band.
         win_q = max(2, model_cfgs.sliding_window // 4)

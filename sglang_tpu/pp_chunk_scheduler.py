@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Optional
@@ -27,6 +28,7 @@ from sglang_tpu.pp_attention_capacity import (
 from sglang_tpu.pp_chunks import (
     StepCostModel,
     chunk_granularity,
+    is_step_target_ms,
     longest_prompt,
     pipeline_prefill_is_chunked,
     profile_points,
@@ -149,17 +151,25 @@ class TpuPipelinePrefillAdder(PrefillAdder):
             self.step_limit,
             self.step_schedule,
         )
-        if cap == 0 and not self.can_run_list and original > 0:
-            cap = min(remaining, self.cost.granularity)
+        # A cap under one page admits nothing once page-aligned below.
+        if (
+            cap < min(remaining, self.page_size)
+            and not self.can_run_list
+            and original > 0
+        ):
+            granule = min(remaining, self.cost.granularity)
             if (
-                self.cost.schedule is not None
-                and self.step_schedule + self.cost.pairs(cap, prefix)
-                > self.cost.schedule[0]
+                self.cost.schedule is None
+                or self.step_schedule + self.cost.pairs(granule, prefix)
+                <= self.cost.schedule[0]
             ):
+                cap = granule
+            elif self.step_schedule == 0:
                 raise ValueError(
                     "The minimum pipeline chunk exceeds the attention schedule capacity; "
                     "reduce --chunked-prefill-size or --context-length."
                 )
+            # Otherwise mixed decode rows hold the capacity; the request waits a step.
         # Admission reserves whole KV pages; the cost model counts query tokens.
         budget = (
             self.ceil_paged_tokens(cap)
@@ -211,9 +221,48 @@ class TpuPipelinePrefillAdder(PrefillAdder):
         return self.budget_state() if len(self.can_run_list) > before else result
 
 
+def _target_views(*, world_group: Any) -> list[tuple[float | None, str | None]]:
+    """Every rank's fixed chunk step target and its parse error, gathered before
+    profiling so that a bad or rank-local value fails every rank instead of
+    stranding peers."""
+    field = envs.SGLANG_TPU_PP_CHUNK_TARGET_MS
+    raw = os.getenv(field.name)
+    target_ms, error = None, None
+    # Parsed here, not with get(), which warns and falls back to the default.
+    # An empty value and "None" (the env API's explicit unset) mean unset.
+    try:
+        unset = raw is None or not raw.strip() or raw == str(None)
+        target_ms = None if unset else field.parse(raw)
+    except ValueError as exc:
+        error = str(exc)
+    if target_ms is not None and not is_step_target_ms(target_ms):
+        error = f"{target_ms} is not a positive number of ms"
+    views = [None] * world_group.world_size
+    torch.distributed.all_gather_object(
+        views, (target_ms, error), group=world_group.cpu_group
+    )
+    return views
+
+
+def _check_target_views(views: list[tuple[float | None, str | None]]) -> float | None:
+    """The agreed step target from every rank's (target, parse error) view."""
+    errors = sorted({error for _, error in views if error is not None})
+    if errors:
+        raise ValueError(f"SGLANG_TPU_PP_CHUNK_TARGET_MS: {'; '.join(errors)}")
+    if len({ms for ms, _ in views}) > 1:
+        raise ValueError(
+            "SGLANG_TPU_PP_CHUNK_TARGET_MS differs across ranks: "
+            f"{sorted({str(ms) for ms, _ in views})}"
+        )
+    return views[0][0]
+
+
 def _check_chunk_env(
     values: list[tuple[bool, float, float]],
-) -> tuple[float, float] | None:
+    target_views: list[tuple[float | None, str | None]],
+) -> tuple[float, float, float | None] | None:
+    """(slack, spread, step target) agreed by every rank, or None with dynamic
+    chunks off, which leaves the target unchecked since nothing reads it."""
     if len({dynamic for dynamic, _, _ in values}) > 1:
         raise ValueError(
             "SGLANG_TPU_PP_DYNAMIC_CHUNKS must be the same on every rank; ranks "
@@ -221,8 +270,11 @@ def _check_chunk_env(
         )
     if not values[0][0]:
         return None
+    target_ms = _check_target_views(target_views)
+    # A fixed step target ignores the slack, so only an unset target checks it.
+    uses_slack = target_ms is None
     for _, slack, spread in values:
-        if not 0 <= slack < math.inf:
+        if uses_slack and not 0 <= slack < math.inf:
             raise ValueError(
                 "SGLANG_TPU_PP_CHUNK_SLACK must be finite and nonnegative."
             )
@@ -230,16 +282,23 @@ def _check_chunk_env(
             raise ValueError(
                 "SGLANG_TPU_PP_CHUNK_SPREAD must be finite and at least 1."
             )
-    if len({(slack, spread) for _, slack, spread in values}) > 1:
-        raise ValueError(
-            "SGLANG_TPU_PP_CHUNK_SLACK and SGLANG_TPU_PP_CHUNK_SPREAD must be "
-            "the same on every rank; ranks that size steps differently deadlock "
-            "the pipeline."
+    checked = {(slack if uses_slack else None, spread) for _, slack, spread in values}
+    if len(checked) > 1:
+        names = (
+            "SGLANG_TPU_PP_CHUNK_SLACK and SGLANG_TPU_PP_CHUNK_SPREAD"
+            if uses_slack
+            else "SGLANG_TPU_PP_CHUNK_SPREAD"
         )
-    return values[0][1:]
+        raise ValueError(
+            f"{names} must be the same on every rank; ranks that size steps "
+            "differently deadlock the pipeline."
+        )
+    return (*values[0][1:], target_ms)
 
 
-def _agreed_chunk_env(world_group: Any) -> tuple[float, float] | None:
+def _agreed_chunk_env(
+    world_group: Any, target_views: list[tuple[float | None, str | None]]
+) -> tuple[float, float, float | None] | None:
     # Gathered before profiling and checked on the gathered values, so a rank
     # with a different env fails with its peers instead of leaving them waiting.
     values = [None] * world_group.world_size
@@ -252,7 +311,7 @@ def _agreed_chunk_env(world_group: Any) -> tuple[float, float] | None:
         ),
         group=world_group.cpu_group,
     )
-    return _check_chunk_env(values)
+    return _check_chunk_env(values, target_views)
 
 
 def profile_and_install_cost_model(scheduler: Scheduler) -> None:
@@ -260,12 +319,15 @@ def profile_and_install_cost_model(scheduler: Scheduler) -> None:
     runner = scheduler.tp_worker.model_runner
     if not pipeline_prefill_is_chunked():
         return
-    agreed = _agreed_chunk_env(scheduler.world_group)
+    # Both gathers run on every rank. The target is checked only with dynamic
+    # chunks on, and before the slack, which a fixed target ignores.
+    target_views = _target_views(world_group=scheduler.world_group)
+    agreed = _agreed_chunk_env(scheduler.world_group, target_views)
     if agreed is None:
         return
     if not get_exec().graph.enable_torch_compile:
         raise ValueError("TPU pipeline dynamic chunks require --enable-torch-compile.")
-    slack, spread = agreed
+    slack, spread, target_ms = agreed
     policy = runner.compile_policy
     granularity = chunk_granularity(
         scheduler.page_size, scheduler.chunked_prefill_size, True
@@ -311,9 +373,10 @@ def profile_and_install_cost_model(scheduler: Scheduler) -> None:
     stage_samples = stage_min_samples([(stage, timed) for stage, timed, _ in reports])
     cost = StepCostModel.fit(
         stage_samples,
-        slack,
-        granularity,
-        min(schedules) if schedules else None,
+        slack=slack,
+        granularity=granularity,
+        schedule=min(schedules) if schedules else None,
+        target_ms=target_ms,
     )
     context_len = runner.model_config.context_len
     if cost.schedule is not None:
@@ -326,6 +389,14 @@ def profile_and_install_cost_model(scheduler: Scheduler) -> None:
                 f"{granularity}-token chunk of prompts up to {longest} tokens; "
                 f"lower --context-length from {context_len} to {longest}."
             )
+    if target_ms is not None and cost.target_ms > target_ms:
+        logger.warning(
+            "SGLANG_TPU_PP_CHUNK_TARGET_MS=%s is below the modeled prefix-free "
+            "top-bucket step (slowest ladder entry plus largest attention slope "
+            "over the stages); the step target is %.1f ms.",
+            target_ms,
+            cost.target_ms,
+        )
     scheduler._tpu_pp_chunk_cost = cost
     scheduler._tpu_pp_chunk_spread = spread
     # Cached prefix tokens of each waiting request, matched once.

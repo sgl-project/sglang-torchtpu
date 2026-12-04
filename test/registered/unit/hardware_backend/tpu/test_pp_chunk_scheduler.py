@@ -3,6 +3,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 import contextlib
+import logging
 import math
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock
@@ -26,6 +27,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.test_utils import published_topology
 from sglang_tpu import pp_chunk_scheduler, pp_profile
+from sglang_tpu.envs import envs
 from sglang_tpu.pp_chunk_scheduler import (
     TpuPipelinePrefillAdder,
     pending_step_limit,
@@ -304,6 +306,40 @@ def test_minimum_progress_never_bypasses_schedule_capacity():
         obj.add_chunked_req(req(32768, 16384))
 
 
+def test_continuation_beside_decode_rows_still_progresses(monkeypatch):
+    """Mixed decode rows can leave a fixed-target step a cap under one KV page;
+    a continuation alone in the step must still be admitted at least a granule."""
+    admitted = []
+
+    def admit(self, request):
+        admitted.append(self.rem_chunk_tokens)
+
+    monkeypatch.setattr(PrefillAdder, "add_chunked_req", admit)
+    model = cost()
+    model.floor_counts_step = True
+    model.attn_ms_per_token_pair = 1.0
+    obj = adder(model)
+    obj.step_tokens = model.buckets[-1] // 4 - 1
+    request = req(32768, prefix=16384)
+    assert 0 < model.chunk(16384, 16384, obj.step_tokens, 0.0, 0.0) < obj.page_size
+    assert obj.add_chunked_req(request) is None
+    assert admitted == [model.granularity]
+
+
+def test_decode_rows_holding_schedule_capacity_defer_a_continuation(monkeypatch):
+    """Mixed decode rows that hold the attention schedule's capacity defer a
+    continuation to a later step instead of failing the minimum-chunk check."""
+    monkeypatch.setattr(PrefillAdder, "add_chunked_req", lambda self, request: None)
+    model = cost()
+    model.schedule = (1024, 256, 256)
+    obj = adder(model)
+    obj.step_tokens = 100
+    obj.step_schedule = model.schedule[0]
+    request = req(32768, prefix=16384)
+    assert obj.add_chunked_req(request) is request
+    assert obj.rem_chunk_tokens == 16384
+
+
 def test_host_prefix_is_included_before_chunk_is_sized():
     obj = adder()
     request = req(32768)
@@ -444,6 +480,7 @@ def test_continuation_does_not_count_loaded_host_prefix_twice(monkeypatch):
 
 def test_profile_requires_resolved_compiler_setting(monkeypatch):
     monkeypatch.setenv("SGLANG_TPU_PP_DYNAMIC_CHUNKS", "1")
+    monkeypatch.delenv("SGLANG_TPU_PP_CHUNK_TARGET_MS", raising=False)
     with get_context().override_server_args(
         device="tpu",
         pp_size=8,
@@ -466,29 +503,72 @@ def test_profile_requires_resolved_compiler_setting(monkeypatch):
             profile_and_install_cost_model(scheduler)
 
 
+def test_a_malformed_step_target_fails_startup(monkeypatch):
+    """The env parser falls back to the default on a non-numeric value, which
+    would silently keep the profiled target."""
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda out, obj, group: out.__setitem__(slice(None), [obj] * len(out)),
+    )
+    group = NS(world_size=2, cpu_group=None)
+    for raw, message in (("100ms", "not a valid float"), ("0", "not a positive")):
+        monkeypatch.setenv("SGLANG_TPU_PP_CHUNK_TARGET_MS", raw)
+        with pytest.raises(ValueError, match=message):
+            pp_chunk_scheduler._check_target_views(
+                pp_chunk_scheduler._target_views(world_group=group)
+            )
+    # The env API's explicit unset and an empty value are not malformed.
+    with envs.SGLANG_TPU_PP_CHUNK_TARGET_MS.override(None):
+        assert (
+            pp_chunk_scheduler._check_target_views(
+                pp_chunk_scheduler._target_views(world_group=group)
+            )
+            is None
+        )
+    for raw in ("", "  "):
+        monkeypatch.setenv("SGLANG_TPU_PP_CHUNK_TARGET_MS", raw)
+        assert (
+            pp_chunk_scheduler._check_target_views(
+                pp_chunk_scheduler._target_views(world_group=group)
+            )
+            is None
+        )
+
+
 def _profile_ms(rank, tokens, prefix):
     # Ranks 0, 1 form stage 0 and ranks 2, 3 stage 1; odd ranks time slower.
     return (1 + rank % 2) * (tokens / 100 + tokens * prefix * 1e-6)
 
 
-def _install_profiled_models(monkeypatch, *, ms, spread=1.0):
+def _install_profiled_models(
+    monkeypatch, *, ms, spread=1.0, slack=0.1, target_views=None, profiles=True
+):
     """Run profile_and_install_cost_model once per rank of a PP2 x TP2 world
-    whose gather returns every rank's precomputed report."""
+    whose gathers return every rank's precomputed report and step-target view;
+    with ``profiles=False`` any profiled forward fails the test."""
     points = [(2048, 0), (2048, 2048), (4096, 0), (4096, 4096)]
-    env = {rank: (True, 0.1, spread) for rank in range(4)}
+    env = {rank: (True, slack, spread) for rank in range(4)}
     reports = [
         (rank // 2, [(t, p, ms(rank, t, p)) for t, p in points], None)
         for rank in range(4)
     ]
+    if target_views is None:
+        monkeypatch.delenv("SGLANG_TPU_PP_CHUNK_TARGET_MS", raising=False)
+        target_views = [(None, None)] * 4
     current = {"rank": 0}
 
     def all_gather_object(out, obj, group):
-        # Each rank sends its env first, then its own stage and the times it measured.
+        # Each rank sends its step-target view, then its env, then its own stage
+        # and the times it measured.
         if isinstance(obj[0], bool):
             out[:] = [env[rank] for rank in group]
-            return
-        assert obj == reports[current["rank"]]
-        out[:] = reports
+        elif len(obj) == 3:
+            assert obj == reports[current["rank"]]
+            out[:] = reports
+        else:
+            assert obj == target_views[current["rank"]]
+            out[:] = target_views
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
     monkeypatch.setattr(pp_chunk_scheduler, "pipeline_prefill_is_chunked", lambda: True)
@@ -502,14 +582,17 @@ def _install_profiled_models(monkeypatch, *, ms, spread=1.0):
     monkeypatch.setattr(
         pp_profile, "profile_cache", lambda policy, max_tokens: contextlib.nullcontext()
     )
+
+    def run_one(rank, num_tokens, profile_prefix, **kw):
+        assert profiles, "profiled before the step target was agreed"
+        return ms(rank, num_tokens, profile_prefix)
+
     models = []
     for rank in range(4):
         current["rank"] = rank
         policy = NS(
             t_bucketer=NS(buckets=[2048, 4096]),
-            _run_one=lambda rank=rank, **kw: ms(
-                rank, kw["num_tokens"], kw["profile_prefix"]
-            ),
+            _run_one=lambda rank=rank, **kw: run_one(rank, **kw),
         )
         runner = NS(compile_policy=policy, model_config=NS(context_len=32768))
         scheduler = NS(
@@ -574,9 +657,14 @@ def test_dynamic_chunks_mismatch_fails_every_rank_before_profiling(monkeypatch, 
     sent = []
 
     def all_gather_object(out, obj, group):
+        if len(obj) == 2:
+            # The step-target view (unset on every rank) is agreed first.
+            out[:] = [obj] * len(out)
+            return
         sent.append(obj[0])
         out[:] = [(flag, *obj[1:]) for flag in flags]
 
+    monkeypatch.delenv("SGLANG_TPU_PP_CHUNK_TARGET_MS", raising=False)
     monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
     monkeypatch.setattr(pp_chunk_scheduler, "pipeline_prefill_is_chunked", lambda: True)
     for rank, flag in enumerate(flags):
@@ -594,6 +682,7 @@ def test_dynamic_chunks_mismatch_fails_every_rank_before_profiling(monkeypatch, 
 
 def test_dynamic_chunks_off_on_every_rank_skips_profiling(monkeypatch):
     monkeypatch.setenv("SGLANG_TPU_PP_DYNAMIC_CHUNKS", "0")
+    monkeypatch.delenv("SGLANG_TPU_PP_CHUNK_TARGET_MS", raising=False)
     gathered = []
 
     def all_gather_object(out, obj, group):
@@ -608,7 +697,8 @@ def test_dynamic_chunks_off_on_every_rank_skips_profiling(monkeypatch):
         world_group=NS(world_size=2, cpu_group=(0, 1)),
     )
     profile_and_install_cost_model(scheduler)
-    assert [dynamic for dynamic, _, _ in gathered] == [False]
+    assert gathered[0] == (None, None)
+    assert [env[0] for env in gathered[1:]] == [False]
     runner.compile_policy._run_one.assert_not_called()
     assert "_tpu_pp_chunk_cost" not in vars(scheduler)
 
@@ -636,6 +726,119 @@ def test_a_slow_stage_still_sets_the_cost(monkeypatch):
 
     models = _install_profiled_models(monkeypatch, ms=slow_stage).models
     assert models[0] == _install_profiled_models(monkeypatch, ms=stage_one).models[0]
+
+
+def test_a_step_target_set_on_every_rank_reaches_the_fit(monkeypatch, caplog):
+    """The agreed step target reaches every rank's stage-min fit; one below the
+    modeled top-bucket step is raised to it with a warning, and a target that
+    the ranks disagree on fails before profiling."""
+    monkeypatch.setenv("SGLANG_TPU_PP_CHUNK_TARGET_MS", "5000")
+    models = _install_profiled_models(
+        monkeypatch, ms=_profile_ms, target_views=[(5000.0, None)] * 4
+    ).models
+    assert all(model.target_ms == 5000.0 for model in models)
+    monkeypatch.setenv("SGLANG_TPU_PP_CHUNK_TARGET_MS", "1")
+    with caplog.at_level(logging.WARNING, logger=pp_chunk_scheduler.logger.name):
+        models = _install_profiled_models(
+            monkeypatch, ms=_profile_ms, target_views=[(1.0, None)] * 4
+        ).models
+    assert all(model == models[0] and model.target_ms > 1.0 for model in models)
+    assert "TARGET_MS=1.0 is below the modeled" in caplog.text
+    with pytest.raises(ValueError, match="TARGET_MS differs"):
+        _install_profiled_models(
+            monkeypatch,
+            ms=_profile_ms,
+            target_views=[(1.0, None), (None, None), (1.0, None), (1.0, None)],
+            profiles=False,
+        )
+    with pytest.raises(ValueError, match="not a positive number of ms"):
+        _install_profiled_models(
+            monkeypatch,
+            ms=_profile_ms,
+            target_views=[(1.0, None), (None, "not a positive number of ms")]
+            + [(1.0, None)] * 2,
+            profiles=False,
+        )
+
+
+def test_a_step_target_ignores_the_slack(monkeypatch):
+    """A fixed step target ignores the slack, so with a target set a negative
+    slack and a slack the ranks disagree on both pass; the spread is still
+    checked and agreed."""
+    target = [(100.0, None)] * 2
+    unset = [(None, None)] * 2
+    agreed = pp_chunk_scheduler._check_chunk_env([(True, -1.0, 2.0)] * 2, target)
+    assert agreed == (-1.0, 2.0, 100.0)
+    assert pp_chunk_scheduler._check_chunk_env(
+        [(True, 0.1, 2.0), (True, 0.5, 2.0)], target
+    ) == (0.1, 2.0, 100.0)
+    with pytest.raises(
+        ValueError, match="^SGLANG_TPU_PP_CHUNK_SPREAD must be the same"
+    ):
+        pp_chunk_scheduler._check_chunk_env(
+            [(True, 0.1, 2.0), (True, 0.1, 1.0)], target
+        )
+    with pytest.raises(ValueError, match="SPREAD must be finite and at least 1"):
+        pp_chunk_scheduler._check_chunk_env([(True, 0.1, 0.5)] * 2, target)
+    # Without a target the slack is checked and agreed as before.
+    with pytest.raises(ValueError, match="SLACK must be finite and nonnegative"):
+        pp_chunk_scheduler._check_chunk_env([(True, -1.0, 2.0)] * 2, unset)
+    with pytest.raises(ValueError, match="SLACK and SGLANG_TPU_PP_CHUNK_SPREAD must"):
+        pp_chunk_scheduler._check_chunk_env([(True, 0.1, 2.0), (True, 0.5, 2.0)], unset)
+
+
+def test_a_step_target_with_a_negative_slack_profiles(monkeypatch):
+    """End to end: with a target agreed on every rank, a negative slack on
+    every rank starts the planner instead of failing."""
+    monkeypatch.setenv("SGLANG_TPU_PP_CHUNK_TARGET_MS", "5000")
+    run = _install_profiled_models(
+        monkeypatch,
+        ms=_profile_ms,
+        target_views=[(5000.0, None)] * 4,
+        slack=-1.0,
+    )
+    assert all(model.target_ms == 5000.0 for model in run.models)
+
+
+def test_dynamic_chunks_mismatch_fails_every_rank_with_a_step_target(monkeypatch):
+    """A target set on every rank does not change the dynamic-chunks check: a
+    rank with dynamic chunks off still fails every rank before profiling."""
+    flags = (True, False)
+
+    def all_gather_object(out, obj, group):
+        if len(obj) == 2:
+            out[:] = [(100.0, None)] * len(out)
+            return
+        out[:] = [(flag, *obj[1:]) for flag in flags]
+
+    monkeypatch.setenv("SGLANG_TPU_PP_CHUNK_TARGET_MS", "100")
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    monkeypatch.setattr(pp_chunk_scheduler, "pipeline_prefill_is_chunked", lambda: True)
+    for flag in flags:
+        monkeypatch.setenv("SGLANG_TPU_PP_DYNAMIC_CHUNKS", str(int(flag)))
+        runner = MagicMock()
+        scheduler = NS(
+            tp_worker=NS(model_runner=runner),
+            world_group=NS(world_size=2, cpu_group=(0, 1)),
+        )
+        with pytest.raises(ValueError, match="DYNAMIC_CHUNKS must be the same"):
+            profile_and_install_cost_model(scheduler)
+        runner.compile_policy._run_one.assert_not_called()
+
+
+def test_dynamic_chunks_off_leaves_the_step_target_unchecked(monkeypatch):
+    """With dynamic chunks off on every rank nothing reads the step target, so a
+    malformed or rank-local value does not fail startup; with them on it does."""
+    bad = [(None, "not a valid float"), (100.0, None)]
+    assert pp_chunk_scheduler._check_chunk_env([(False, 0.1, 2.0)] * 2, bad) is None
+    with pytest.raises(ValueError, match="TARGET_MS: not a valid float"):
+        pp_chunk_scheduler._check_chunk_env([(True, 0.1, 2.0)] * 2, bad)
+    differing = [(100.0, None), (None, None)]
+    assert (
+        pp_chunk_scheduler._check_chunk_env([(False, 0.1, 2.0)] * 2, differing) is None
+    )
+    with pytest.raises(ValueError, match="TARGET_MS differs"):
+        pp_chunk_scheduler._check_chunk_env([(True, 0.1, 2.0)] * 2, differing)
 
 
 if __name__ == "__main__":

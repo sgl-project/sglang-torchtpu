@@ -281,6 +281,7 @@ from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlus
 from sglang.srt.managers.scheduler_components.health_monitor import (
     SchedulerHealthMonitor,
 )
+from sglang.srt.managers.scheduler_components.health_probe import stamp_probe_admission
 from sglang.srt.managers.scheduler_components.idle_sleeper import (
     IdleSleeper,
     RustServerIdleSleeper,
@@ -427,7 +428,7 @@ from sglang.srt.state_capturer.indexer_topk import destroy_global_indexer_captur
 from sglang.srt.state_capturer.routed_experts import destroy_global_experts_capturer
 from sglang.srt.utils import (
     DynamicGradMode,
-    configure_gc_logger,
+    configure_gc_logging,
     configure_logger,
     freeze_gc,
     get_available_gpu_memory,
@@ -1506,6 +1507,9 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self.prefill_decode_interval_below_min_bs = (
+            get_schedule().prefill_decode_interval_below_min_bs
+        )
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1563,15 +1567,22 @@ class Scheduler(
         if self._prefill_decode_interval_remaining == 0:
             return False
 
-        # A small running batch admits prefill every round so it can grow;
-        # the interval only protects decode once the batch is large enough.
+        # A small running batch admits prefill after the below-min-bs rounds
+        # (none by default) so it can grow; the full interval only protects
+        # decode once the batch is large enough.
         # With nothing decoding there is no decode to protect, and waiting only
         # idles the GPU between chunks. DP attention keeps the synchronized
         # cadence because peer ranks may still be decoding.
+        # Arming always sets the full interval, so this counts from the last arm.
+        rounds_deferred = (
+            self.prefill_decode_interval - self._prefill_decode_interval_remaining
+        )
+        small_batch_ready = (
+            running_batch.batch_size() < self.prefill_decode_interval_min_bs
+            and rounds_deferred >= self.prefill_decode_interval_below_min_bs
+        )
         nothing_decodes = running_batch.is_empty() or running_batch.is_prefill_only
-        if running_batch.batch_size() < self.prefill_decode_interval_min_bs or (
-            nothing_decodes and not self.require_mlp_sync
-        ):
+        if small_batch_ready or (nothing_decodes and not self.require_mlp_sync):
             self._prefill_decode_interval_remaining = 0
             return False
 
@@ -1579,8 +1590,8 @@ class Scheduler(
         return True
 
     def _negotiate_prefill_delayer_while_deferring(self) -> None:
-        # A DP peer below prefill_decode_interval_min_bs does not defer and runs
-        # the delayer's all-gather; join it with nothing to prefill.
+        # A DP peer below prefill_decode_interval_min_bs stops deferring sooner and
+        # runs the delayer's all-gather; join it with nothing to prefill.
         if (
             not self.require_mlp_sync
             or self.prefill_decode_interval_min_bs == 0
@@ -1624,6 +1635,7 @@ class Scheduler(
             self.schedule_low_priority_values_first,
             shortest_prefill_aging_factor=get_schedule().shortest_prefill_aging_factor,
             bounded_lpm_enabled=self.dllm_config is None,
+            prefill_chunk_share_min_tokens=get_schedule().prefill_chunk_share_min_tokens,
         )
         self.policy._on_bounded_state_change = lambda active: (
             self.waiting_queue.set_on_leave(
@@ -1695,9 +1707,7 @@ class Scheduler(
             else None
         )
 
-        # Configure GC logger
-        if envs.SGLANG_LOG_GC.get():
-            configure_gc_logger()
+        configure_gc_logging("Scheduler")
 
     def init_disaggregation(self):
         self.mm_receiver = None
@@ -2427,6 +2437,12 @@ class Scheduler(
         if ev is not None and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get():
             self.schedule_stream.wait_event(ev)
         else:
+            self.schedule_stream.wait_stream(self.forward_stream)
+
+    def wait_for_launched_forward(self) -> None:
+        """Order later schedule_stream work after every launched forward, not only
+        after its shared reads; an in_place pause can leave one reading the weights."""
+        if self.enable_overlap or get_parallel().pp_size > 1:
             self.schedule_stream.wait_stream(self.forward_stream)
 
     def increment_scheduler_iterations(self) -> None:
@@ -4179,6 +4195,8 @@ class Scheduler(
             )
             req.time_stats.set_prefill_bootstrap_queue_entry_time()
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
+            if is_health_check_generate_req(req):
+                stamp_probe_admission(req, self.health_monitor.completion_seq)
             self.disagg_decode_prealloc_queue.add(req, is_retracted=is_retracted)
             if not is_retracted:
                 req.time_stats.set_decode_prealloc_queue_entry_time()
@@ -5048,7 +5066,7 @@ class Scheduler(
         resumed_req = self.chunked_req
         if resumed_req is not None:
             resumed_req.init_next_round_input()
-            adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
+            adder.chunked_req_limit = self.policy.continuing_chunk_limit(
                 resumed_req,
                 self.waiting_queue,
                 adder.rem_chunk_tokens or 0,
@@ -5125,6 +5143,14 @@ class Scheduler(
             if adder.can_run_list and (
                 (req.token_indices_to_pool is not None)
                 != (adder.can_run_list[0].token_indices_to_pool is not None)
+            ):
+                if bounded_active:
+                    self.policy.mark_admission_skipped(req)
+                continue
+            # Chunk sharing passes over a request too long for what the continuing
+            # chunk left this pass, instead of ending admission at it.
+            if self.chunked_req is not None and not self.policy.fits_shared_chunk(
+                req, adder.rem_chunk_tokens
             ):
                 if bounded_active:
                     self.policy.mark_admission_skipped(req)
@@ -6206,6 +6232,8 @@ class Scheduler(
         # default stream.
         if self.use_overlap_streams:
             self.copy_stream.wait_stream(self.forward_stream)
+            if batch_result.side_stream_done is not None:
+                self.copy_stream.wait_event(batch_result.side_stream_done)
         with self.copy_stream_ctx:
             if not self.enable_async_d2h_copy:
                 copy_fn()
