@@ -7403,3 +7403,217 @@ def test_w53_ep16_chipmate_slots3_and_global_scale_dynamic_slice() -> None:
         finally:
             jax.clear_caches()
             gc.collect()
+
+
+def test_w54_swar8_bincount_batched_chipmate_and_48k_slots1_clamp() -> None:
+    """Verify w54:
+    1. pallas_swar8_bincount lowers cleanly for 16K..48K on TPU7x AOT, and CPU
+       _jax_bincount_2d_topk preserves pure-JAX fallback.
+    2. Batched _pallas_prefill_chipmate_2slot_route (in-register whole batching)
+       lowers cleanly for whole (EP=16 SLOTS=3) and split (EP=8 SLOTS=2).
+    3. EP=16 >=48K (t_local=3072 > 2048) clamps PREFILL_CHIPMATE_SLOTS to 1 and
+       MODE to 'whole' (E_17- and -cm1, avoiding the 23.4-42.6 MB IMEM cliff).
+    """
+    import gc
+    import os
+    from unittest.mock import patch
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import numpy as np
+
+    from sglang_tpu.moe.pallas.fused_rs_muse.moe_imbalance_planner import (
+        _jax_bincount_2d_topk,
+        pallas_swar8_bincount,
+    )
+    from sglang_tpu.moe.pallas.fused_rs_muse.prefill_gmm_opts import (
+        plan_prefill_chipmate_2slot_jax,
+    )
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.pipeline import (
+        fused_moe_full_bridge_and_ffn,
+    )
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    with jax.default_device(jax.devices("cpu")[0]):
+        rng = np.random.default_rng(7)
+        ti_cpu = jnp.array(rng.integers(0, 256, size=(2048, 8), dtype=np.int32))
+        bc_cpu = np.asarray(_jax_bincount_2d_topk(ti_cpu, 256))
+        assert int(bc_cpu.sum()) == 16384
+
+    base_env = {
+        "SGLANG_TPU_MUSE_KERNEL_FLATTEN_BS_META": "1",
+        "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "3",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N": "256",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": "8",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_W4A8_K_CHAIN": "0",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_W2_FP8_CACHE": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_EXPERT_OUTER_FP8": "0",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU": "1",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS": "4",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": "2",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_INTERLEAVE_RS": "12",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_WEIGHT_LOOKAHEAD": "2",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES": "256,4096,4096,4096,4096,2,1",
+        "SGLANG_TPU_MUSE_KERNEL_COMPACT_FP4_QBLOCK": "2048",
+        "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+        "SGLANG_TPU_MUSE_KERNEL_SORTFREE_SCATTER": "1",
+        "SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "1",
+        "SGLANG_TPU_MUSE_KERNEL_PALLAS_CHIPMATE_ROUTE": "1",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_CHIPMATE_REBALANCE": "1",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_CHIPMATE_SLOTS": "3",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_CHIPMATE_MODE": "split",
+    }
+
+    with (
+        patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        tpu_info_for_cpu_export(),
+        jax.default_device(jax.devices("cpu")[0]),
+    ):
+        try:
+            sd = jax.ShapeDtypeStruct
+            topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+            mesh8 = Mesh(np.array(topo8.devices), ("model",))
+            sh8_r = NamedSharding(mesh8, P())
+            for tok in (16384, 24576, 32768, 49152):
+                hlo_bc = (
+                    jax.jit(
+                        jax.shard_map(
+                            lambda x: pallas_swar8_bincount(x, 256),
+                            mesh=mesh8,
+                            in_specs=P(),
+                            out_specs=P(),
+                            check_vma=False,
+                        )
+                    )
+                    .trace(sd((tok, 8), jnp.int32, sharding=sh8_r))
+                    .lower()
+                    .as_text("stablehlo")
+                )
+                assert f"swar8_bc_safe_r{tok * 8 // 128}" in hlo_bc
+
+            with patch.dict(os.environ, base_env):
+                hlo_r8 = (
+                    jax.jit(
+                        jax.shard_map(
+                            lambda x: plan_prefill_chipmate_2slot_jax(
+                                x, ep_size=8, num_local_experts=32, tile_m=256, mode="split", use_pallas=True
+                            ),
+                            mesh=mesh8,
+                            in_specs=P(),
+                            out_specs=(P(), P()),
+                            check_vma=False,
+                        )
+                    )
+                    .trace(sd((24576, 8), jnp.int32, sharding=sh8_r))
+                    .lower()
+                    .as_text("stablehlo")
+                )
+                assert "pallas_prefill_chipmate_2slot_split_m196608" in hlo_r8
+
+                topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+                ep_sz = 16
+                mesh = Mesh(np.array(topo.devices), ("model",))
+                sh_r = NamedSharding(mesh, P())
+                sh_m = NamedSharding(mesh, P("model"))
+                sh_m0 = NamedSharding(mesh, P("model", None))
+                hlo_r16 = (
+                    jax.jit(
+                        jax.shard_map(
+                            lambda x: plan_prefill_chipmate_2slot_jax(
+                                x, ep_size=16, num_local_experts=16, tile_m=256, mode="whole",
+                                slot_xors=(1, 2, 4), use_pallas=True,
+                            ),
+                            mesh=mesh,
+                            in_specs=P(),
+                            out_specs=(P(), P()),
+                            check_vma=False,
+                        )
+                    )
+                    .trace(sd((32768, 8), jnp.int32, sharding=sh_r))
+                    .lower()
+                    .as_text("stablehlo")
+                )
+                assert "pallas_prefill_chipmate_3slot_whole_m262144" in hlo_r16
+                t_48k = 49152
+                with patch.dict(
+                    os.environ,
+                    {
+                        **base_env,
+                        "SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2": "4",
+                        "SGLANG_TPU_MUSE_KERNEL_B2_PACK_BF16_SCALE": "1",
+                        "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "4096",
+                        "SGLANG_TPU_MUSE_KERNEL_D_T64_C16": "1",
+                        "SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP": "1",
+                    },
+                ):
+                    def _pipe_48k(a, s, aa, ba, pfw, wr, eb, wp, wps, pew, w1, w2, s1, s2, pnw, go, wu, wus, vt):
+                        return jax.shard_map(
+                            lambda *xs: fused_moe_full_bridge_and_ffn(
+                                *xs[:-1],
+                                mesh=mesh,
+                                router_mode="bf16_hilo",
+                                b2_layout="nstream",
+                                b2_two_half=True,
+                                b2_deq0_first=True,
+                                hoist_routing=True,
+                                d_layout="4slab",
+                                d_tok_tile=64,
+                                d_fp8_unpool=True,
+                                in_shard_map=True,
+                                b2_deq0_new_buffer=True,
+                                valid_tokens=xs[-1],
+                                next_in_gather_rows=512,
+                                next_in_gather_static_fp8=True,
+                            ),
+                            mesh=mesh,
+                            in_specs=(
+                                P("model", None), P("model", None),
+                                P(), P(), P(), P(), P(), P(), P(), P(),
+                                P("model"), P("model"), P("model"), P("model"),
+                                P(), P("model"),
+                                P(), P(), P(), P(), P(), P(), P(),
+                            ),
+                            out_specs=(
+                                P("model", None), P("model", None), P("model", None),
+                                P("model", None), P("model", None, None),
+                            ),
+                            check_vma=False,
+                        )(a, s, aa, ba, pfw, wr, eb, wp, wps, pew, w1, w2, s1, s2, pnw, go, wu, wus, pfw, aa, ba, pfw, vt)
+
+                    specs_48k = [
+                        sd((t_48k, 8192), jnp.bfloat16, sharding=sh_m0),
+                        sd((t_48k, 8192), jnp.float32, sharding=sh_m0),
+                        sd((8192,), jnp.float32, sharding=sh_r),
+                        sd((8192,), jnp.float32, sharding=sh_r),
+                        sd((8192,), jnp.bfloat16, sharding=sh_r),
+                        sd((8192, 256), jnp.float32, sharding=sh_r),
+                        sd((256,), jnp.float32, sharding=sh_r),
+                        sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                        sd((4096,), jnp.float32, sharding=sh_r),
+                        sd((4096,), jnp.bfloat16, sharding=sh_r),
+                        sd((256, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                        sd((256, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                        sd((256, 2, 8192), jnp.bfloat16, sharding=sh_m),
+                        sd((256, 2, 4096), jnp.bfloat16, sharding=sh_m),
+                        sd((4096,), jnp.bfloat16, sharding=sh_r),
+                        sd((ep_sz,), jnp.int32, sharding=sh_m),
+                        sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+                        sd((8192,), jnp.float32, sharding=sh_r),
+                        sd((1,), jnp.int32, sharding=sh_r),
+                    ]
+                    hlo_48k = jax.jit(_pipe_48k).trace(*specs_48k).lower().as_text("stablehlo")
+                    assert "E_17-" in hlo_48k
+                    assert "-cm1s3" not in hlo_48k
+                    assert "pallas_prefill_chipmate_whole" in hlo_48k or "cm1" in hlo_48k
+        finally:
+            jax.clear_caches()
+            gc.collect()

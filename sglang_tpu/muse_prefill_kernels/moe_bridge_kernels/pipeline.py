@@ -1979,19 +1979,28 @@ def fused_moe_full_bridge_and_ffn(
             else 0
         )
         eff_cm_slots_pipe = (
-            3
-            if (
-                _req_cm_slots_pipe >= 3
-                and ep_size >= 8
-                and (ep_size & (ep_size - 1)) == 0
-            )
+            1
+            if (eff_cm_pipe and ep_size >= 16 and t_local > 2048)
             else (
-                2
-                if _req_cm_slots_pipe >= 2
-                else (1 if _req_cm_slots_pipe >= 1 else 0)
+                3
+                if (
+                    _req_cm_slots_pipe >= 3
+                    and ep_size >= 8
+                    and (ep_size & (ep_size - 1)) == 0
+                )
+                else (
+                    2
+                    if _req_cm_slots_pipe >= 2
+                    else (1 if _req_cm_slots_pipe >= 1 else 0)
+                )
             )
         )
-        eff_cm_mode_pipe = envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_CHIPMATE_MODE.get()
+        _req_cm_mode_pipe = envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_CHIPMATE_MODE.get()
+        eff_cm_mode_pipe = (
+            "whole"
+            if (eff_cm_pipe and ep_size >= 16 and t_local > 2048)
+            else _req_cm_mode_pipe
+        )
 
         def _query_kernel_tile_m(n_groups_q: int) -> int:
             w1_shape = w1_l.shape[1:] if w1_l.ndim == 4 else w1_l.shape
