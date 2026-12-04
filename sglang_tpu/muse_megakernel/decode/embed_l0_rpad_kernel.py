@@ -1651,11 +1651,11 @@ def embed_l0_rpad_chip_sharded_jax(
     collective_id: int = _W8_CID_BASE + 34,
     interpret: bool | object = False,
 ):
-    """Fused L0 chip-sharded megakernel (`TP=8 B in {32..256}`, `TP=16 B in {64..256}`)."""
+    """Fused L0 chip-sharded megakernel (`TP=8 B in {32..384}`, `TP=16 B in {64..384}`)."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
-    valid_rows = (32, 64, 128, 256) if world_size == 8 else (64, 128, 256)
+    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384)
     st = _prepare_l0_rpad_common(
         input_ids, embed_weight_shard, l0_in_gain,
         l0_w_qkv_w8k, l0_s_qkv, l0_w_gate_w8k, l0_s_gate,

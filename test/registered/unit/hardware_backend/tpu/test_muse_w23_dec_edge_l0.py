@@ -61,6 +61,7 @@ def test_dec_edge_embed_l0_rpad_interpret_extended_shapes():
 
     for B, is_rep, v_shard, cluster_tail in (
         (128, False, 20, False),  # r_pair=32 path + tail_len=4 + empty-hit 16-row groups
+        (384, False, 20, False),  # r_pair=96 B=384 path + tail_len=4 + empty-hit groups
         (8, True, 20, True),      # replicated B=8 + tail_len=4 + sparse-rank any_hit=False
         (16, True, 20, True),     # replicated B=16 + tail_len=4 + sparse-rank any_hit=False
     ):
@@ -229,6 +230,8 @@ def test_dec_edge_embed_l0_rpad_full_b_grid_tpu7x_aot():
                 (128, False, True, False, "w8,s4,c2048,coal,noz,pbf16,batchfull,b4"),
                 (256, False, True, False, "w8,s3,c2048,coal,noz,pbf16,batchfull,b2"),
                 (256, False, False, False, "w8,s2,c2048,coal,noz,pbf16,batchfull,b2"),
+                (384, False, True, False, "w8,s2,c2048,coal,noz,pbf16,batchfull,b2"),
+                (384, False, False, False, "w8,s2,c2048,coal,noz,pbf16,batchfull,b2"),
             ),
         ),
         (
@@ -241,6 +244,8 @@ def test_dec_edge_embed_l0_rpad_full_b_grid_tpu7x_aot():
                 (64, False, True, False, "w8,s4,c2048,coal,noz,pbf16,batchfull,b4"),
                 (128, False, True, False, "w8,s4,c2048,coal,noz,pbf16,batchfull,b4"),
                 (256, False, False, True, "w8,s3,c2048,coal,noz,pbf16,batchfull,b2"),
+                (384, False, False, True, "w8,s2,c2048,coal,noz,pbf16,batchfull,b2"),
+                (384, False, False, False, "w8,s2,c2048,coal,noz,pbf16,batchfull,b2"),
             ),
         ),
     ):
