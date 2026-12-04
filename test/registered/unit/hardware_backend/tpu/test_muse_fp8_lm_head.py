@@ -916,6 +916,108 @@ class TestMuseFp8LmHead(unittest.TestCase):
             if logits[row, order[0]] > logits[row, order[1]] + 1e-6:
                 self.assertEqual(int(got_i_np[row, 0]), int(gid_map[order[0]]))
 
+    def test_w59_argmax_tn2k_sn512_bmv256_parity_and_aot(self):
+        import functools
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        from sglang_tpu.kernels import fp8_lm_head_fused as lmh
+
+        devs = list(jax.devices())
+        if len(devs) < 8:
+            self.skipTest("Requires >=8 JAX CPU devices")
+        tp = 8
+        mesh = Mesh(np.array(devs[:tp]), ("model",))
+        ip_on_wait = pltpu.InterpretParams(
+            dma_execution_mode="on_wait", detect_races=True, uninitialized_memory="nan"
+        )
+        rng = np.random.default_rng(5901)
+        h = 128
+
+        # 1. Bit-exact on_wait parity for tn=2048 with non-512 tail (vp=3584 -> tail=1536) and bm_v=256 (b=256, vp=2560)
+        for b_cur, vp, v_loc in ((64, 3584, 3200), (128, 3584, 3200), (256, 2560, 2200)):
+            org_pad = v_loc - 128
+            added_w = v_loc - org_pad
+            v_org = tp * org_pad - 50
+            v_glob = v_org + tp * added_w - 20
+            x_np = rng.normal(0.0, 0.5, (b_cur, h))
+            w_np = rng.normal(0.0, 0.1, (h, tp * vp))
+            sc_np = np.abs(rng.normal(0.0, 0.2, (1, tp * vp))) + 0.1
+            x_j = jax.device_put(jnp.asarray(x_np, jnp.bfloat16), NamedSharding(mesh, P()))
+            w_f8 = jax.device_put(jnp.asarray(w_np, jnp.float8_e4m3fn), NamedSharding(mesh, P(None, "model")))
+            sc_j = jax.device_put(jnp.asarray(sc_np, jnp.float32), NamedSharding(mesh, P(None, "model")))
+
+            orig_pallas_call = pl.pallas_call
+            try:
+                pl.pallas_call = functools.partial(orig_pallas_call, interpret=ip_on_wait)
+                av, ai = jax.jit(
+                    jax.shard_map(
+                        lambda x_, w_, s_: lmh.fp8_lm_head_argmax_jax(
+                            x_, w_, s_, world_size=tp, local_width=v_loc,
+                            org_vocab_size=v_org, global_vocab_size=v_glob,
+                            org_vocab_padded_count=org_pad, logit_scale=0.5, tn=2048,
+                        ),
+                        mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model")),
+                        out_specs=(P(), P()), check_vma=False,
+                    )
+                )(x_j, w_f8, sc_j)
+            finally:
+                pl.pallas_call = orig_pallas_call
+
+            logits = (np.asarray(x_j.astype(jnp.float32)) @ np.asarray(w_f8.astype(jnp.float32))) * sc_np * 0.5
+            valid_g = np.zeros(tp * vp, dtype=bool)
+            gid_map = np.full(tp * vp, -1, dtype=np.int32)
+            for r in range(tp):
+                oc = max(0, min(org_pad, v_org - r * org_pad))
+                ac = max(0, min(added_w, v_glob - (v_org + r * added_w)))
+                valid_g[r * vp : r * vp + oc] = True
+                gid_map[r * vp : r * vp + oc] = r * org_pad + np.arange(oc, dtype=np.int32)
+                valid_g[r * vp + org_pad : r * vp + org_pad + ac] = True
+                gid_map[r * vp + org_pad : r * vp + org_pad + ac] = v_org + r * added_w + np.arange(ac, dtype=np.int32)
+            logits[:, ~valid_g] = -np.inf
+            ref_pos = np.argmax(logits, axis=1)
+            np.testing.assert_array_equal(np.asarray(ai).reshape(-1), gid_map[ref_pos])
+            np.testing.assert_allclose(np.asarray(av).reshape(-1), logits[np.arange(b_cur), ref_pos], rtol=1e-5, atol=1e-5)
+
+        # 2. Dispatch + TPU7x AOT IMEM verification: TP=8 B=128 picks tn=2048 + cur_sn=512 (<650KB IMEM vs >1MB legacy)
+        SD = jax.ShapeDtypeStruct
+        topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+        mesh8 = Mesh(np.array(topo8.devices).reshape(8), ("model",))
+        seen_tns = []
+        orig_argm = lmh.fp8_lm_head_argmax_jax
+
+        def _spy_argm(*args, **kwargs):
+            seen_tns.append((args[0].shape[0], kwargs.get("world_size"), kwargs.get("tn")))
+            return orig_argm(*args, **kwargs)
+
+        with mock.patch.object(lmh, "fp8_lm_head_argmax_jax", side_effect=_spy_argm):
+            for b_aot in (64, 128, 256, 384):
+                with jax.set_mesh(mesh8):
+                    comp = jax.jit(
+                        jax.shard_map(
+                            lambda x_, w_, s_: lmh.fp8_lm_head_distributed_topk_jax(
+                                x_, w_, s_, world_size=8, local_width=25600,
+                                org_vocab_size=202048, global_vocab_size=202048,
+                                org_vocab_padded_count=25600, k=1, logit_scale=0.5,
+                            ),
+                            mesh=mesh8, in_specs=(P(), P(None, "model"), P(None, "model")),
+                            out_specs=(P(), P()), check_vma=False,
+                        )
+                    ).trace(
+                        SD((b_aot, 8192), jnp.bfloat16, sharding=NamedSharding(mesh8, P())),
+                        SD((8192, 8 * 25600), jnp.float8_e4m3fn, sharding=NamedSharding(mesh8, P(None, "model"))),
+                        SD((1, 8 * 25600), jnp.float32, sharding=NamedSharding(mesh8, P(None, "model"))),
+                    ).lower(lowering_platforms=("tpu",)).compile()
+                imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
+                if b_aot == 128:
+                    self.assertLess(imem, 700_000, f"B=128 cur_sn=512 should halve IMEM, got {imem}")
+                else:
+                    self.assertGreater(imem, 0)
+        self.assertEqual(seen_tns, [(64, 8, 2048), (128, 8, 2048), (256, 8, 1024), (384, 8, 1024)])
+
 
 if __name__ == "__main__":
     unittest.main()

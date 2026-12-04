@@ -8663,8 +8663,8 @@ def _select_b2_qkv_d2d2_overlap(
     if (
         interpret_mode
         or world_size not in (8, 16)
-        or (world_size == 8 and r_pair not in (32, 64))
-        or (world_size == 16 and r_pair not in (16, 32))
+        or (world_size == 8 and r_pair not in (32, 64, 96))
+        or (world_size == 16 and r_pair not in (16, 32, 48))
         or hidden % 256 != 0
         or qkv_cols < 256
         or qkv_cols % 128 != 0
@@ -8672,7 +8672,11 @@ def _select_b2_qkv_d2d2_overlap(
         or w_qkv_buf.shape != (hidden, qkv_cols)
     ):
         return 0, 0, 0
-    bm = _pick_strip(rows, 32 if r_pair == 16 else (64 if r_pair == 32 else 128))
+    bm = (
+        96
+        if r_pair in (48, 96)
+        else _pick_strip(rows, 32 if r_pair == 16 else (64 if r_pair == 32 else 128))
+    )
     tn = 256
     r_sub = r_pair // 2
     post_cap = hidden // world_size
