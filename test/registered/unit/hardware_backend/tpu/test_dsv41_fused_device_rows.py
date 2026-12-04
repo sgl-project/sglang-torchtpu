@@ -9,6 +9,7 @@ register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 import itertools
 import unittest
+from types import SimpleNamespace
 
 import jax.numpy as jnp
 import numpy as np
@@ -16,6 +17,7 @@ import torch
 
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.fused_eager import fused_eager_ops
 from sglang_tpu.models.deepseek_v41 import device_rows
 from sglang_tpu.models.deepseek_v41 import request_window as rw
 
@@ -112,6 +114,79 @@ class TestFusedDeviceRows(CustomTestCase):
                     np.testing.assert_array_equal(
                         np.asarray(g), w.numpy(), err_msg=f"output {i}"
                     )
+
+
+try:
+    import torch_tpu  # noqa: F401
+except ImportError:
+    pass
+_ACCELERATOR = torch.accelerator.current_accelerator()
+
+
+@unittest.skipUnless(
+    _ACCELERATOR is not None and _ACCELERATOR.type == "tpu", "needs a TPU"
+)
+class TestFusedDeviceRowsOnTpu(CustomTestCase):
+    """The exported op registers and runs inside fused_eager_ops, and
+    _device_row_fields unpacks its outputs into the eager path's fields."""
+
+    def test_flag_on_matches_flag_off(self):
+        from sglang_tpu.models.deepseek_v41 import attention_backend
+
+        dev = torch.device("tpu")
+        positions, loc, host_rows, slots, counts, live, first_row, minimum = (
+            t.to(dev) for t in _inputs(torch.Generator().manual_seed(0))
+        )
+        batch = SimpleNamespace(positions=positions, out_cache_loc=loc)
+        rows = dict(
+            host_rows=host_rows,
+            req_pool_indices=slots,
+            counts=counts,
+            live=live,
+            first_row=first_row,
+            swa_minimum=minimum,
+        )
+        index_pages = {
+            r: torch.zeros(B, 8, dtype=torch.int32, device=dev) for r in RATIOS
+        }
+        variants = [
+            (False, False, None, 0),
+            (False, False, None, 16),
+            *itertools.product((True,), (False, True), (None, B), (0,)),
+        ]
+        for window, moves, requests, ring in variants:
+            swa = (
+                None
+                if window or ring
+                else torch.zeros(B, COLUMNS, dtype=torch.int32, device=dev)
+            )
+            tables = SimpleNamespace(swa_pages=swa, index_pages=index_pages)
+            leaves = []
+            for flag in (False, True):
+                with (
+                    tpu_envs.SGLANG_TPU_DSV41_SWA_PAGE_MOVES.override(moves),
+                    tpu_envs.SGLANG_TPU_DSV41_FUSED_DEVICE_ROWS.override(flag),
+                    fused_eager_ops(True) as fused,
+                ):
+                    fields = attention_backend._device_row_fields(
+                        batch,
+                        dev=rows,
+                        tables=tables,
+                        window=window,
+                        columns=COLUMNS if window else 0,
+                        base_page=BASE_PAGE if window else 0,
+                        plan_requests=requests,
+                        ring_columns=ring,
+                    )
+                self.assertTrue(fused)
+                leaves.append(
+                    [t.cpu() for t in attention_backend._metadata_leaves(fields)]
+                )
+            with self.subTest(window=window, moves=moves, requests=requests, ring=ring):
+                self.assertEqual(len(leaves[0]), len(leaves[1]))
+                for i, (want, got) in enumerate(zip(*leaves)):
+                    self.assertEqual(got.dtype, want.dtype, f"leaf {i}")
+                    self.assertTrue(torch.equal(got, want), f"leaf {i}")
 
 
 if __name__ == "__main__":

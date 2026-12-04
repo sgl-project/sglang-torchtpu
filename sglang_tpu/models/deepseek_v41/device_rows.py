@@ -373,7 +373,7 @@ def _build_fused_fields_op(
     )
     tag = (
         f"w{int(window)}m{int(page_moves)}_c{columns}_b{base_page}"
-        f"_q{-1 if requests is None else requests}_g{ring}"
+        f"_q{'all' if requests is None else requests}_g{ring}"
         f"_r{'_'.join(map(str, ratios)) or 'none'}"
     )
     return cpu_export_jax_op(f"sglang_tpu_pallas::dsv41_fused_device_rows_{tag}", fn)
