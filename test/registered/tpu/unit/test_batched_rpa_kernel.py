@@ -719,8 +719,7 @@ class TestBatchedRpaTransposedOptIns(unittest.TestCase):
     TOLERANCE = 0.1
     NO_MAX = {"no_max": True}
     SKIP_PAD_Q = {**NO_MAX, "skip_pad_q": True}
-    ONE_FP8_Q = {**SKIP_PAD_Q, "transposed_q_lo": False}
-    TRI = {**ONE_FP8_Q, "transposed_tri": True}
+    TRI = {**SKIP_PAD_Q, "transposed_tri": True}
     OUT_TOK = {**TRI, "transposed_out_tok": True}
     ALL = {**OUT_TOK, "guard_new_kv": True}
 
@@ -767,23 +766,17 @@ class TestBatchedRpaTransposedOptIns(unittest.TestCase):
     def _interleave(self, k, v):
         return np.stack([k, v], axis=3).reshape(*k.shape[:2], -1, self.HEAD_DIM)
 
-    def _reference(self, sliding_window, k_scale, v_scale, one_fp8_q):
+    def _reference(self, sliding_window, k_scale, v_scale):
         import jax.numpy as jnp
 
-        from sglang_tpu.attention.pallas.batched_rpa import transposed
         from sglang_tpu.attention.pallas.ragged_paged_attention_v3 import (
             ref_ragged_paged_attention,
         )
 
         sm_scale = self.HEAD_DIM**-0.5
-        q = self.q
-        if one_fp8_q:
-            # The tile's lone fp8 Q^T: q * sm_scale * log2(e) * k_scale rounded to e4m3.
-            c = sm_scale * transposed.LOG2E * k_scale
-            q = _round_through(q * c, jnp.float8_e4m3fn) / c
         n = len(self.SEQS)
         out = ref_ragged_paged_attention(
-            jnp.asarray(q[: self.cu_q_lens[-1]], dtype=jnp.float32),
+            jnp.asarray(self.q[: self.cu_q_lens[-1]], dtype=jnp.float32),
             jnp.asarray(self.ref_k, dtype=jnp.float8_e4m3fn),
             jnp.asarray(self.ref_v, dtype=jnp.float8_e4m3fn),
             jnp.asarray(self.kv_lens),
@@ -928,17 +921,12 @@ class TestBatchedRpaTransposedOptIns(unittest.TestCase):
         """Each arm against the reference and its new KV in the cache; an arm marked
         exact must also equal the arm before it bit for bit."""
         expected_cache = self._interleave(self.ref_k, self.ref_v)
-        refs = {}
+        ref = self._reference(sliding_window, k_scale, v_scale)
         prev = None
         for name, opts, exact in arms:
-            one_fp8_q = not opts.get("transposed_q_lo", True)
-            if one_fp8_q not in refs:
-                refs[one_fp8_q] = self._reference(
-                    sliding_window, k_scale, v_scale, one_fp8_q
-                )
             with self.subTest(arm=name, sliding_window=sliding_window):
                 out, cache = self._run(opts, sliding_window, k_scale, v_scale)
-                err = np.abs(out - refs[one_fp8_q])
+                err = np.abs(out - ref)
                 print(
                     f"{self.id()} {name} window={sliding_window} max_diff={err.max():.4f}"
                 )
@@ -957,7 +945,6 @@ class TestBatchedRpaTransposedOptIns(unittest.TestCase):
             ("default", {}, False),
             ("no_max", self.NO_MAX, False),
             ("skip_pad_q", self.SKIP_PAD_Q, True),
-            ("one_fp8_q", self.ONE_FP8_Q, False),
             ("tri", self.TRI, False),
             ("out_tok", self.OUT_TOK, True),
             ("guard_new_kv", self.ALL, True),
@@ -977,7 +964,6 @@ class TestBatchedRpaTransposedOptIns(unittest.TestCase):
                 ("default", {}, False),
                 ("out_tok", {"transposed_out_tok": True}, True),
                 ("guard_new_kv", {"guard_new_kv": True}, True),
-                ("one_fp8_q", {"transposed_q_lo": False}, False),
             ),
             None,
         )

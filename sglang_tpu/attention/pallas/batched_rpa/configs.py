@@ -118,7 +118,6 @@ OPT_IN_SERVE_DEFAULTS = {
     "no_max": False,
     "skip_pad_q": False,
     "skip_pad_q_group": 256,
-    "transposed_q_lo": True,
     "transposed_tri": False,
     "transposed_out_tok": False,
     "guard_new_kv": False,
@@ -167,8 +166,6 @@ class ServingConfigs:
     # skip_pad_q_group-token groups up to the last query; exact.
     skip_pad_q: bool = False
     skip_pad_q_group: int = 256
-    # Transposed tile: Q^T carries an fp8 lo term (hi + lo ~ bf16 q); False: one fp8 q.
-    transposed_q_lo: bool = True
     # no_max transposed tile: a masked tile whose first query minus first key is a
     # multiple of gcd(bq, bkv) scores only its visible 128-key chunks; exact.
     transposed_tri: bool = False
@@ -545,10 +542,10 @@ class RpaConfigs:
 
     @property
     def qt_scratch_shape(self):
-        # Q^T as fp8 hi and lo terms stacked along the contraction (or hi alone).
+        # Q^T as fp8 hi and lo terms stacked along the contraction.
         return (
             self.model.num_kv_heads,
-            (2 if self.serve.transposed_q_lo else 1) * self.aligned_kv_head_dim,
+            2 * self.aligned_kv_head_dim,
             self.block.bq_sz * self.aligned_num_q_heads_per_kv_head,
         )
 

@@ -73,7 +73,7 @@ class LazyQ:
 
 def refresh_qt(
     q: LazyQ,
-    qt_ref: jax.Ref,  # [KV, (2 *) aligned_kv_head_dim, rows]: hi (then lo)
+    qt_ref: jax.Ref,  # [KV, 2 * aligned_kv_head_dim, rows]: hi, then lo
     qkey_ref: jax.Ref,  # SMEM [2]: (s_idx, q_idx) the cached Q^T belongs to
     s_idx: jax.Array,
     q_idx: jax.Array,
@@ -97,14 +97,11 @@ def refresh_qt(
                 qt = (q_all[0, kv_head].astype(jnp.float32) * scale).T[:hd]
             info = jnp.finfo(qt_ref.dtype)
             qt = jnp.clip(qt, float(info.min), float(info.max))
+            # Scores reach ~44 in log2 units: a lone e4m3 q (3 mantissa bits) puts
+            # whole units of error into exp2; lo brings q to ~2^-8.
             hi = qt.astype(qt_ref.dtype)
-            if cfgs.serve.transposed_q_lo:
-                # Scores reach ~44 in log2 units: a lone e4m3 q (3 mantissa bits) puts
-                # whole units of error into exp2; lo brings q to ~2^-8.
-                lo = (qt - hi.astype(jnp.float32)).astype(qt_ref.dtype)
-                qt_ref[kv_head] = jnp.concatenate([hi, lo], axis=0)
-            else:
-                qt_ref[kv_head] = hi
+            lo = (qt - hi.astype(jnp.float32)).astype(qt_ref.dtype)
+            qt_ref[kv_head] = jnp.concatenate([hi, lo], axis=0)
         qkey_ref[0] = s_idx
         qkey_ref[1] = q_idx
 
@@ -120,9 +117,9 @@ def skip_group_tokens(cfgs: configs.RpaConfigs) -> int:
 
 
 def _kq(k: jax.Array, kv_head: int, cfgs: configs.RpaConfigs) -> jax.Array:
-    """[(2 *) hd, bkv] fp8 K of one head, contracted on dim 0 against Q^T (hi, lo)."""
+    """[2 * hd, bkv] fp8 K of one head, contracted on dim 0 against Q^T (hi, lo)."""
     kh = k[0, kv_head]
-    return jnp.concatenate([kh, kh], axis=0) if cfgs.serve.transposed_q_lo else kh
+    return jnp.concatenate([kh, kh], axis=0)
 
 
 def _vt(v: jax.Array, kv_head: int, cfgs: configs.RpaConfigs) -> jax.Array:
@@ -144,7 +141,7 @@ def tile(
     schedule_ref,
     m_ref: jax.Ref,  # [KV, 1, rows] f32, base-2 running max
     acc_ref: jax.Ref,  # [KV, acc_rows, rows] f32: O^T, then l in row aligned_kv_head_dim
-    qt_ref: jax.Ref,  # [KV, (2 *) aligned_kv_head_dim, rows] fp8: hi (then lo)
+    qt_ref: jax.Ref,  # [KV, 2 * aligned_kv_head_dim, rows] fp8: hi, then lo
     *,
     processed_q_len: jax.Array,
     processed_kv_len: jax.Array,
@@ -207,7 +204,7 @@ def tile(
         vt = _vt(v, kv_head, cfgs)
 
         def q_chunk(bq_start, cs, kq=kq, vt=vt, kv_head=kv_head):
-            qt = qt_ref[kv_head, :, cs]  # [(2 *) hd, lanes] fp8
+            qt = qt_ref[kv_head, :, cs]  # [2 * hd, lanes] fp8
             o_t = None
             for c0 in range(0, bkv, kc):
                 s = lax.dot_general(
@@ -282,10 +279,10 @@ def _tile_shifted(
 
     def block(kv_head, kq, vt, bq_start, cs):
         """One compute block: queries [bq_start, bq_start + bq_c_sz) of the q block."""
-        qt = qt_ref[kv_head, :, cs]  # [(2 *) hd, lanes] fp8
+        qt = qt_ref[kv_head, :, cs]  # [2 * hd, lanes] fp8
         s = lax.dot_general(
             kq, qt, (((0,), (0,)), ((), ())), preferred_element_type=jnp.float32
-        )  # [bkv, lanes]: K^T hi (+ K^T lo)
+        )  # [bkv, lanes]: K^T hi + K^T lo
         s = s.astype(jnp.bfloat16)
         if apply_mask:
             # key index kv_iota + processed_kv_len <= query index

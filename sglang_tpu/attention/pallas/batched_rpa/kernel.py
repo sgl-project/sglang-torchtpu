@@ -811,8 +811,6 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
             name += "-spq"
         if cfgs.serve.no_max:
             name += "-nm"
-        if not cfgs.serve.transposed_q_lo:
-            name += "-q1"
         if cfgs.serve.transposed_tri:
             name += "-tri"
         if cfgs.serve.transposed_out_tok:
