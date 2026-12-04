@@ -392,10 +392,7 @@ def _unsupported_reason(kvc) -> Optional[str]:
         else None
     )
     checks = (
-        (
-            kvc.is_draft_worker and shared_spec_validator is None,
-            "is target-only; draft workers use standard KV pools.",
-        ),
+        (kvc.is_draft_worker, "is target-only; draft workers use standard KV pools."),
         (not kvc.is_hybrid_swa, "requires a hybrid SWA model."),
         (kvc.use_mla_backend, "does not support MLA models."),
         (
