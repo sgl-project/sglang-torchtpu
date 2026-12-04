@@ -711,9 +711,9 @@ def parse_decode_fast_config(
             use_d2_lc_8k = (
                 kv_pack_dense2
                 and not explicit_ring4k
-                and b_tokens is not None
-                and 8 <= b_tokens <= 64
-                and (b_tokens >= 16 or (batch_full and "g4k" not in toks_cfg))
+                and b_tokens == 8
+                and batch_full
+                and "g4k" not in toks_cfg
                 and kv_cap_tokens > 20480
                 and "c4096" not in toks_cfg
             )
@@ -1106,7 +1106,21 @@ def parse_decode_fast_config(
         no_tail_san=(
             ("noz" in toks_cfg or "swanoz" in toks_cfg) and ("nonoz" not in toks_cfg)
         ),
-        shared_qsc=("shqsc" in toks_cfg and "noshqsc" not in toks_cfg),
+        shared_qsc=(
+            (
+                "shqsc" in toks_cfg
+                or (
+                    eff_shared_group > 0
+                    and page_size >= 512
+                    and pv_bf16
+                    and fold_col
+                    and fold_128
+                    and not (shared_fp8_qkpv or shared_fp8_pv_only)
+                    and (not kv_pack_bd4 or eff_shared_group < 64)
+                )
+            )
+            and "noshqsc" not in toks_cfg
+        ),
     )
 
 
@@ -1778,7 +1792,7 @@ def _dispatch_swabatch_w_pg(
     """Dispatches active-window page count gears consistently across pre-DMA & compute."""
     gears: list[tuple[int, int]] = []
     seen_pg: set[int] = set()
-    for thresh in (256, 512, 1024, 1536, 2048):
+    for thresh in (256, 512, 1024, 1536, 2048, 3072):
         pg = cdiv(thresh, page_size)
         if pg >= max_ring_pages:
             break
