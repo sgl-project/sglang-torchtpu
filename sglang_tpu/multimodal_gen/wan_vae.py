@@ -8,8 +8,8 @@ Runtime patch, tracked debt:
   float32 attention kernel cannot compile that query block within scoped VMEM
   (CompileTimeScopedVmemOom at 8 TensorCores: queries [5, 1, 768, 384] against
   keys [5, 1, 7168, 384]). On tpu7x the decoder's last convolution (96 -> 3
-  channels) took 19.0 ms a call against 2.1 ms for a 96-channel one at the
-  same size, about a fifth of an 832x480x81 decode; and the relayout copies
+  channels) ran ~9x slower per call than a 96-channel one at the same
+  size, about a fifth of an 832x480x81 decode; and the relayout copies
   XLA places around every convolution are slower on the SparseCores than on
   the TensorCores.
 - How: :func:`install` always replaces the mid-block attention's forward:
@@ -23,8 +23,8 @@ Runtime patch, tracked debt:
   nothing else, with extra XLA options. With
   ``xla_tpu_enable_offloading_copy_to_sparsecore=false`` the relayout copies
   run on the TensorCores instead of the SparseCores: data movement only, so
-  the decode is bitwise the same, and an 832x480x81 decode takes 3.99 -> 3.49 s
-  on one chip, 2.01 -> 1.86 s on two and 1.08 -> 1.04 s on four.
+  the decode is bitwise the same, and an 832x480x81 decode takes 12.5% less
+  time on one chip, 7.5% less on two and 3.7% less on four.
 - Upstream PR or issue: none.
 - Remove when: torch_tpu's float32 attention kernel compiles a rank's query
   block within scoped VMEM (the full-frame attention); XLA runs small-feature

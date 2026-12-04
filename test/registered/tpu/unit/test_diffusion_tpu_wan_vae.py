@@ -38,14 +38,27 @@ from sglang_tpu.envs import envs  # noqa: E402
 from sglang_tpu.multimodal_gen import wan_vae  # noqa: E402
 
 
-def _tiny_vae():
+def _tiny_vae(spatial_parallel=False):
     config = WanVAEConfig()
     arch = config.arch_config
     arch.base_dim, arch.z_dim, arch.dim_mult = 8, 4, (1, 2, 2)
     arch.num_res_blocks, arch.temperal_downsample = 1, (False, True)
     config.load_encoder = False
     torch.manual_seed(0)
-    return wanvae.AutoencoderKLWan(config).eval()
+    if not spatial_parallel:
+        return wanvae.AutoencoderKLWan(config).eval()
+    # The decoder rank 0 of a two-rank spatial-parallel decode builds.
+    from sglang.multimodal_gen.runtime.layers import parallel_conv
+
+    config.parallel_decode_mode = "spatial_shard"
+    with (
+        patch.object(wanvae.dist, "is_initialized", return_value=True),
+        patch.object(wanvae, "get_decode_parallel_world_size", return_value=2),
+        patch.object(wanvae, "get_decode_parallel_rank", return_value=0),
+        patch.object(parallel_conv, "get_decode_parallel_world_size", return_value=2),
+        patch.object(parallel_conv, "get_decode_parallel_rank", return_value=0),
+    ):
+        return wanvae.AutoencoderKLWan(config).eval()
 
 
 def _latents(frames=6):
@@ -216,6 +229,33 @@ class TestPaddedConvOut(_WanVAECase):
         self.assertEqual(int(conv_out._tpu_padded_weight[3:].count_nonzero()), 0)
         self.assertEqual(int(conv_out._tpu_padded_bias[3:].count_nonzero()), 0)
 
+    def test_unsharded_decode_of_a_spatial_parallel_decoder_runs_it_padded(self):
+        # Inside disable_spatial_parallel_decode() (a latent with fewer rows
+        # than ranks, for one) a spatial-parallel decoder's convolutions run
+        # unsharded.
+        from sglang.multimodal_gen.runtime.layers import parallel_conv
+
+        vae = _tiny_vae(spatial_parallel=True)
+        self.assertIsInstance(
+            vae.decoder.conv_out, parallel_conv.SpatialParallelCausalConv3d
+        )
+        z = _latents(frames=2)
+        widths = []
+        conv3d = torch.nn.functional.conv3d
+
+        def recording_conv3d(input, weight, *args, **kwargs):
+            if weight.shape[0] in (3, 128):  # conv_out's; the others are wider
+                widths.append(weight.shape[0])
+            return conv3d(input, weight, *args, **kwargs)
+
+        with parallel_conv.disable_spatial_parallel_decode(), torch.no_grad():
+            expected = vae.decode(z)
+            self._install()
+            with patch.object(wan_vae.F, "conv3d", recording_conv3d):
+                actual = vae.decode(z)
+        self.assertEqual(widths, [128] * z.shape[2])
+        torch.testing.assert_close(actual, expected, rtol=0, atol=1e-5)
+
     def test_padded_weights_follow_the_module_weights(self):
         vae = _tiny_vae()
         z = _latents(frames=3)
@@ -280,21 +320,35 @@ class TestXlaOptions(_WanVAECase):
     def test_options_scope_the_decode_only(self):
         vae = _tiny_vae()
         z = _latents(frames=2)
-        scopes = []
+        scopes, open_scopes, in_scope = [], [], []
 
         @contextlib.contextmanager
         def recording(options):
             scopes.append(dict(options))
-            yield
+            open_scopes.append(options)
+            try:
+                yield
+            finally:
+                open_scopes.pop()
+
+        decoder_forward = vae.decoder.forward
+
+        def forward(x):
+            in_scope.append(bool(open_scopes))
+            return decoder_forward(x)
 
         with envs.SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS.override("x=1"):
             wan_vae.install()
         with (
             patch.object(wan_vae, "_custom_compiler_options", recording),
+            patch.object(vae.decoder, "forward", forward),
             torch.no_grad(),
         ):
             vae.decode(z)
         self.assertEqual(scopes, [{"x": "1"}])
+        # Every decoder call runs inside the scope, which closes with the decode.
+        self.assertEqual(in_scope, [True] * z.shape[2])
+        self.assertEqual(open_scopes, [])
 
 
 if __name__ == "__main__":
