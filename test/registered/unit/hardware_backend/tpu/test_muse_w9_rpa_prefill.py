@@ -382,6 +382,7 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
         for env_key, expected in (
             ("SGLANG_TPU_RPA_V3_PREFILL_W9", False),
             ("SGLANG_TPU_RPA_V3_TP16_STATIONARY_Q", True),
+            ("SGLANG_TPU_RPA_V3_TP16_SWA_MK128", True),
         ):
             with patch.dict(os.environ, {}, clear=False):
                 os.environ.pop(env_key, None)
@@ -569,8 +570,9 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
             self.assertIn("sw_short_v2", tp16_opts)
             self.assertIn("sub8_l", tp16_opts)
             self.assertIn("bf16_pop", tp16_opts)
-            self.assertNotIn("mk128", tp16_opts)
+            self.assertIn("mk128", tp16_opts)
             self.assertIn("tp16_sq", tp16_opts)
+            self.assertEqual(kw["m_block_sizes"][:2], (512, 2048))
             self.assertTrue(kw.get("_a3_out_layout"))
             kw_tp16_full = _call_invoke(q_tp16_prep, k_tp8, None, c_tp16, kl, SimpleNamespace(shape=(64 * 36,)), sw=None, prepared=True, d2=False, a3_out=-2)
             self.assertIn("mk128", kw_tp16_full["_prefill_opts"])
@@ -2096,7 +2098,8 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
         self.assertNotIn("sw_unalign_fuse", _capture_swa("sw_unalign_fuse,nosw_unalign_fuse", qh=8, sw=2048)["_prefill_opts"])
         self.assertNotIn("sw_unalign_fuse", _capture_swa("sw_unalign_fuse,nosw2048_fuse", qh=8, sw=2048)["_prefill_opts"])
         self.assertNotIn("sw_unalign_fuse", _capture_swa("sw_unalign_fuse,nosw_mk128", qh=8, sw=2048)["_prefill_opts"])
-        self.assertNotIn("sw_unalign_fuse", _capture_swa("sw_unalign_fuse", qh=4, sw=2048)["_prefill_opts"])
+        self.assertIn("sw_unalign_fuse", _capture_swa("sw_unalign_fuse", qh=4, sw=2048)["_prefill_opts"])
+        self.assertNotIn("sw_unalign_fuse", _capture_swa("sw_unalign_fuse,nosw_mk128", qh=4, sw=2048)["_prefill_opts"])
         self.assertNotIn("sw_unalign_fuse", _capture_swa("sw_unalign_fuse", qh=8, sw=None)["_prefill_opts"])
 
         rng = np.random.default_rng(1414)
@@ -2266,7 +2269,8 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
         self.assertNotIn("sw_tail_clamp", _capture_swa("sw_tail_clamp,nosw_unalign_fuse", qh=8, sw=2048)["_prefill_opts"])
         self.assertNotIn("sw_tail_clamp", _capture_swa("sw_tail_clamp,nosw2048_fuse", qh=8, sw=2048)["_prefill_opts"])
         self.assertNotIn("sw_tail_clamp", _capture_swa("sw_tail_clamp,nosw_mk128", qh=8, sw=2048)["_prefill_opts"])
-        self.assertNotIn("sw_tail_clamp", _capture_swa("sw_tail_clamp", qh=4, sw=2048)["_prefill_opts"])
+        self.assertIn("sw_tail_clamp", _capture_swa("sw_tail_clamp", qh=4, sw=2048)["_prefill_opts"])
+        self.assertNotIn("sw_tail_clamp", _capture_swa("sw_tail_clamp,nosw_mk128", qh=4, sw=2048)["_prefill_opts"])
         self.assertNotIn("sw_tail_clamp", _capture_swa("sw_tail_clamp", qh=8, sw=None)["_prefill_opts"])
 
         rng = np.random.default_rng(1515)
@@ -2848,14 +2852,14 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                 self.assertIn("ptk32_qs2", exp.mlir_module())
 
     def test_w21_tp16_swa_mk128_routing_interpret_and_aot(self):
-        """Verify Wave 10 w21 opt-in TP=16 SWA mk128 default-OFF, routing, Interpret parity, and AOT."""
+        """Verify TP=16 SWA mk128 default-ON (and =0 kill-switch), routing, Interpret parity, and AOT."""
         from jax import export as jax_export
         from jax.experimental.pallas import tpu as pltpu
         from sglang_tpu.envs import envs
         from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_mod
         from sglang_tpu import attention_pallas_rpa_v3 as rpa_wrap_mod
 
-        self.assertFalse(envs.SGLANG_TPU_RPA_V3_TP16_SWA_MK128.get())
+        self.assertTrue(envs.SGLANG_TPU_RPA_V3_TP16_SWA_MK128.get())
 
         def _capture(q_t, k_t, c_t, kl_t, pi_t, cq_t, ckv_t, dist_t, *, sw, env_over=None):
             captured = {}
@@ -2874,11 +2878,12 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                 "SGLANG_TPU_RPA_V3_TP16_STATIONARY_Q": "1",
                 "SGLANG_TPU_RPA_V3_PREFILL_W7_OPTS": "sw_vreg_acc",
                 "SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "",
-                "SGLANG_TPU_RPA_V3_TP16_SWA_MK128": "0",
             }
             if env_over:
                 env.update(env_over)
             with patch.dict(os.environ, env, clear=False):
+                if not env_over or "SGLANG_TPU_RPA_V3_TP16_SWA_MK128" not in env_over:
+                    os.environ.pop("SGLANG_TPU_RPA_V3_TP16_SWA_MK128", None)
                 rpa_wrap_mod._invoke_v3_kernel(
                     _fake_kernel,
                     queries=q_t,
@@ -2911,15 +2916,15 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
         k_any = SimpleNamespace(ndim=4, shape=(4096, 1, 4, 128), dtype="float8_e4m3fn")
         c_norm = SimpleNamespace(shape=(1024, 512, 1, 4, 128), dtype="float8_e4m3fn")
 
-        # TP=16 SWA mk128 must stay OFF by default and unlock under SGLANG_TPU_RPA_V3_TP16_SWA_MK128=1.
-        c_tp16_off = _capture(q_tp16, k_any, c_norm, kl, pi_short, cq, ckv, dist, sw=2048)
+        # TP=16 SWA mk128 is ON by default and disabled under SGLANG_TPU_RPA_V3_TP16_SWA_MK128=0.
+        c_tp16_off = _capture(
+            q_tp16, k_any, c_norm, kl, pi_short, cq, ckv, dist, sw=2048,
+            env_over={"SGLANG_TPU_RPA_V3_TP16_SWA_MK128": "0"},
+        )
         self.assertIn("vreg_acc", c_tp16_off.get("_prefill_opts", ()))
         self.assertNotIn("mk128", c_tp16_off.get("_prefill_opts", ()))
 
-        c_tp16_on = _capture(
-            q_tp16, k_any, c_norm, kl, pi_short, cq, ckv, dist, sw=2048,
-            env_over={"SGLANG_TPU_RPA_V3_TP16_SWA_MK128": "1"},
-        )
+        c_tp16_on = _capture(q_tp16, k_any, c_norm, kl, pi_short, cq, ckv, dist, sw=2048)
         self.assertIn("mk128", c_tp16_on.get("_prefill_opts", ()))
         self.assertIn("la2", c_tp16_on.get("_prefill_opts", ()))
         self.assertIn("unroll_up", c_tp16_on.get("_prefill_opts", ()))
@@ -11249,6 +11254,208 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                     comp = fn.trace(*avals).lower(lowering_platforms=("tpu",)).compile()
                     imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
                     self.assertLessEqual(imem_kb, 2950.0, f"{tag}: IMEM {imem_kb:.1f}KB > 2950KB")
+
+    def test_w55_tp16_swa_mk128_default_on_and_tp16_full_bq1024_promotion(self):
+        """Verify pre-rpa-w55:
+        1) SGLANG_TPU_RPA_V3_TP16_SWA_MK128 defaults True (with =0 kill-switch) so TP=16
+           SWA promotes 256 -> 512 -> (1024, 4096) in W9=1 across 5D & compact-2D callers.
+        2) Full CAP>32K (pps*512 > 32768) promotes (512, 4096) -> (1024, 4096) ONLY for
+           TP=16 (sq_kv_heads==1), keeping TP=8 (sq_kv_heads==2) CAP>32K safe from IMEM bloat.
+        3) NaN-poisoned Interpret parity on TP=16 BD4 Full CAP>32K & TPU7x AOT IMEM <= 3,266 KB."""
+        import jax
+        from jax import export as jax_export
+        import jax.numpy as jnp
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import SingleDeviceSharding
+        import numpy as np
+        from unittest.mock import patch
+
+        from sglang_tpu import attention_pallas_rpa_v3 as rpa_wrap_mod
+        from sglang_tpu.attention.pallas import (
+            ragged_paged_attention_v3 as rpa_v3_mod,
+        )
+        from sglang_tpu.envs import envs
+
+        self.assertTrue(envs.SGLANG_TPU_RPA_V3_TP16_SWA_MK128.get())
+
+        def _cap_route(q_st, k_st, bd4, *, sw, over=None):
+            captured = {}
+
+            def _fake(*args, **kwargs):
+                captured.update(kwargs)
+                return ("out", "kvc")
+
+            env = {
+                "SGLANG_TPU_RPA_V3_PREFILL_KERNEL_MODE": "m0_ring_fuse",
+                "SGLANG_TPU_RPA_V3_PREFILL_A3_LAYOUT": "1",
+                "SGLANG_TPU_RPA_V3_SKIP_EMPTY_DECODE": "1",
+                "SGLANG_TPU_RPA_V3_PREFILL_W9": "1",
+                "SGLANG_TPU_RPA_V3_PREFILL_W7_OPTS": "",
+                "SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "",
+                "SGLANG_TPU_RPA_V3_STATIONARY_Q_BLOCK_SIZES": "",
+                "SGLANG_TPU_RPA_V3_STATIONARY_Q_BLOCK_SIZES_SW": "",
+                "SGLANG_TPU_KV_PACK_BD4": "1" if bd4 else "0",
+                "SGLANG_TPU_KV_PACK_DENSE2": "0",
+            }
+            if over:
+                env.update(over)
+            with patch.dict(os.environ, env, clear=False):
+                if not over or "SGLANG_TPU_RPA_V3_TP16_SWA_MK128" not in over:
+                    os.environ.pop("SGLANG_TPU_RPA_V3_TP16_SWA_MK128", None)
+                rpa_wrap_mod._invoke_v3_kernel(
+                    _fake,
+                    queries=q_st,
+                    keys=k_st,
+                    values=None,
+                    kv_cache_fused=SimpleNamespace(shape=(64, 128 if bd4 else 512, 1, 4, 128), dtype="float8_e4m3fn"),
+                    kv_lens=SimpleNamespace(shape=(4,)),
+                    page_indices=SimpleNamespace(shape=(4 * 16,)),
+                    cu_q_lens=None,
+                    cu_kv_lens=None,
+                    distribution=None,
+                    attention_sink=None,
+                    sm_scale=0.125,
+                    sliding_window=sw,
+                    soft_cap=None,
+                    k_scale=1.0,
+                    v_scale=1.0,
+                    prepared_inputs=True,
+                    skip_decode=True,
+                    a3_out_layout=-2,
+                    kv_pack_bd4=bd4,
+                )
+            return captured
+
+        q_2d = SimpleNamespace(ndim=2, shape=(16384, 512), dtype="bfloat16")
+        k_2d = SimpleNamespace(ndim=2, shape=(16384, 128), dtype="float8_e4m3fn")
+        kw_def = _cap_route(q_2d, k_2d, True, sw=2048)
+        self.assertEqual(kw_def["m_block_sizes"][:2], (512, 2048))
+        self.assertTrue({"mk128", "la2", "unroll_up"} <= kw_def["_prefill_opts"])
+        kw_off = _cap_route(q_2d, k_2d, True, sw=2048, over={"SGLANG_TPU_RPA_V3_TP16_SWA_MK128": "0"})
+        self.assertEqual(kw_off["m_block_sizes"][:2], (256, 2048))
+        self.assertNotIn("mk128", kw_off["_prefill_opts"])
+
+        # NaN-poisoned Interpret parity for TP=16 BD4 Full CAP>32K (pps=72 -> 36,864 > 32,768).
+        interp = pltpu.InterpretParams(uninitialized_memory="nan")
+        full_tp16 = frozenset((
+            "stationary_q_m0_ring_fuse", "skip_empty_cdma", "fp8_qk", "bf16_pop",
+            "sub8_l", "mk128", "prefix_fast", "la2", "unroll_up", "bkv_full_unroll",
+            "tp16_sq", "mixed_s3",
+        ))
+        rng = np.random.default_rng(5500)
+        qls, kvls = [1200, 1480], [2400, 3100]
+        t_buf, pps_i = 2688, 72  # 72 * 512 = 36,864 > 32,768
+        q_j = jnp.asarray(rng.standard_normal((t_buf, 512)) * 0.5, jnp.bfloat16)
+        kv_j = jax.lax.bitcast_convert_type(
+            jnp.asarray(np.asarray(jax.lax.bitcast_convert_type(
+                jnp.asarray(np.clip(rng.standard_normal((t_buf, 128)) * 0.6, -4.0, 4.0), jnp.float8_e4m3fn),
+                jnp.uint8,
+            ))),
+            jnp.float8_e4m3fn,
+        )
+        kvc_u8 = np.asarray(jax.lax.bitcast_convert_type(
+            jnp.asarray(np.clip(rng.standard_normal((160, 128, 1, 4, 128)) * 0.6, -4.0, 4.0), jnp.float8_e4m3fn),
+            jnp.uint8,
+        ))
+        kl = np.zeros((4,), dtype=np.int32)
+        cq = np.zeros((5,), dtype=np.int32)
+        ckv = np.zeros((5,), dtype=np.int32)
+        for i, (ql, kvl) in enumerate(zip(qls, kvls)):
+            kl[i] = kvl
+            cq[i + 1] = cq[i] + ql
+            ckv[i + 1] = ckv[i] + ((kvl + 511) // 512) * 512
+        for i in range(len(qls), 4):
+            cq[i + 1] = cq[len(qls)]
+            ckv[i + 1] = ckv[len(qls)]
+        pi = jnp.arange(4 * pps_i, dtype=jnp.int32)
+        dist_j = jnp.asarray([0, 0, len(qls)], dtype=jnp.int32)
+        common = dict(
+            sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
+            _fused_out_pack=1, _kv_pack_dense2=False, _kv_pack_bd4=True,
+            _prepared_inputs=True, _skip_decode=True, _a3_out_layout=True,
+            _a3_out_norm_eps=1e-5, _a3_out_fp8_mult=32.0, _interpret=interp,
+        )
+        o_512, k_512 = rpa_v3_mod.ragged_paged_attention(
+            q_j, kv_j, None, jax.lax.bitcast_convert_type(jnp.asarray(kvc_u8.copy()), jnp.float8_e4m3fn),
+            jnp.asarray(kl), pi, jnp.asarray(cq), jnp.asarray(ckv), dist_j, None, None,
+            m_block_sizes=(512, 4096, 256, 512), _prefill_opts=full_tp16 | {"nobq1024"}, **common,
+        )
+        o_1k, k_1k = rpa_v3_mod.ragged_paged_attention(
+            q_j, kv_j, None, jax.lax.bitcast_convert_type(jnp.asarray(kvc_u8.copy()), jnp.float8_e4m3fn),
+            jnp.asarray(kl), pi, jnp.asarray(cq), jnp.asarray(ckv), dist_j, None, None,
+            m_block_sizes=(1024, 4096, 256, 512), _prefill_opts=full_tp16, **common,
+        )
+        tot_q = sum(qls)
+        self.assertEqual(
+            int(np.count_nonzero(
+                np.asarray(jax.lax.bitcast_convert_type(o_512[:tot_q], jnp.uint8))
+                != np.asarray(jax.lax.bitcast_convert_type(o_1k[:tot_q], jnp.uint8))
+            )),
+            0,
+        )
+        self.assertEqual(
+            int(np.count_nonzero(
+                np.asarray(jax.lax.bitcast_convert_type(k_512, jnp.uint8))
+                != np.asarray(jax.lax.bitcast_convert_type(k_1k, jnp.uint8))
+            )),
+            0,
+        )
+
+        # TPU v7 AOT: verify TP=16 Full CAP=256K promotes (512,4096) -> bq_1024_256-bkv_4096_512
+        # with IMEM <= 3266 KB, while TP=8 D2 Full CAP=256K stays bq_512_256-bkv_4096_512.
+        try:
+            from jax._src import tpu_info as _tpu_info  # noqa: F401
+        except ImportError:
+            self.skipTest("jax._src.tpu_info not available in lightweight CPU venv")
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        tpu_dev = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices[0]
+        sh = SingleDeviceSharding(tpu_dev)
+        full_tp8 = (full_tp16 - {"tp16_sq"}) | {"gqa8"}
+        swa_tp16 = frozenset((
+            "stationary_q_m0_ring_fuse", "skip_empty_cdma", "mixed_s3", "fp8_qk",
+            "mrb3", "sw_short_fuse", "bf16_pop", "sub8_l", "sw2048_fuse",
+            "sw_short_v2", "mk128", "la2", "unroll_up", "tp16_sq",
+        ))
+        with (
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+        ):
+            aot_specs = (
+                ("tp16_bd4_full_256k", 1, False, True, 128, 512, None, (512, 4096, 256, 512), full_tp16, "bq_1024_256-bkv_4096_512", 2100.0),
+                ("tp8_d2_full_256k",   2, True,  False, 256, 512, None, (512, 4096, 256, 512), full_tp8,  "bq_512_256-bkv_4096_512",  3450.0),
+                ("tp16_bd4_swa_16k",   1, False, True, 128, 32,  2048, (512, 2048, 256, 512), swa_tp16,  "bq_1024_256-bkv_4096_512", 3266.0),
+                ("tp16_512b_swa_32k",  1, False, False, 512, 64, 2048, (512, 2048, 256, 512), swa_tp16,  "bq_1024_256-bkv_4096_512", 3266.0),
+            )
+            for tag, sq_h, d2_a, bd4_a, phys_pg, pps_a, sw_a, mb_a, opts_a, exp_tag, max_imem in aot_specs:
+                with self.subTest(aot_w55=tag):
+                    avals = (
+                        jax.ShapeDtypeStruct((16384, 512 * sq_h), jnp.bfloat16, sharding=sh),
+                        jax.ShapeDtypeStruct((16384, 128 * sq_h), jnp.float8_e4m3fn, sharding=sh),
+                        jax.ShapeDtypeStruct((4096, phys_pg, 1, 4, 128), jnp.float8_e4m3fn, sharding=sh),
+                        jax.ShapeDtypeStruct((64,), jnp.int32, sharding=sh),
+                        jax.ShapeDtypeStruct((64 * pps_a,), jnp.int32, sharding=sh),
+                        jax.ShapeDtypeStruct((65,), jnp.int32, sharding=sh),
+                        jax.ShapeDtypeStruct((65,), jnp.int32, sharding=sh),
+                        jax.ShapeDtypeStruct((3,), jnp.int32, sharding=sh),
+                    )
+                    fn = jax.jit(
+                        lambda q, kv, c, kl_i, pi_i, cq_i, ckv_i, d: rpa_v3_mod.ragged_paged_attention(
+                            q, kv, None, c, kl_i, pi_i, cq_i, ckv_i, d, None, None,
+                            sm_scale=0.125, sliding_window=sw_a, k_scale=1.0, v_scale=1.0,
+                            m_block_sizes=mb_a, _prefill_opts=opts_a, _fused_out_pack=sq_h,
+                            _prepared_inputs=True, _skip_decode=True, _a3_out_layout=True,
+                            _a3_out_norm_eps=1e-5, _a3_out_fp8_mult=32.0,
+                            _kv_pack_dense2=d2_a, _kv_pack_bd4=bd4_a,
+                        ),
+                        donate_argnums=(2,),
+                    )
+                    exp_a = jax_export.export(fn, platforms=["tpu"])(*avals)
+                    self.assertIn(exp_tag, exp_a.mlir_module())
+                    comp = fn.trace(*avals).lower(lowering_platforms=("tpu",)).compile()
+                    imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
+                    self.assertLessEqual(imem_kb, max_imem, f"{tag}: IMEM {imem_kb:.1f}KB > {max_imem:.1f}KB")
 
 
 if __name__ == "__main__":

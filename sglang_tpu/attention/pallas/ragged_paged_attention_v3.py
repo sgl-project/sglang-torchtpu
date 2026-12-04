@@ -14329,7 +14329,7 @@ def ragged_paged_attention(
                 or (
                     sliding_window is None
                     and bkv_sz == 4096
-                    and pages_per_seq * page_size <= 32768
+                    and (pages_per_seq * page_size <= 32768 or sq_kv_heads == 1)
                 )
             )
         ):
