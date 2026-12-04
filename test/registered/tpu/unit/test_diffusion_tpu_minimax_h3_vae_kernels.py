@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The MiniMax-H3 VAE's Pallas kernels (minimax_h3/kernels/vae_linear.py's
-pieces, vae_attention.py) in Pallas interpret mode on the host CPU, against
-their PyTorch references (minimax_h3_vae_reference) and float64."""
+"""The MiniMax-H3 VAE's Pallas kernels (minimax_h3/kernels/vae_{linear,attention,fused}.py)
+in Pallas interpret mode on the host CPU, against their PyTorch references
+(minimax_h3_vae_reference) and float64."""
 
 import functools
 import os
 import sys
 import unittest
+from unittest.mock import patch
 
 # Host-CPU tests: in the TPU image JAX would otherwise select the TPU.
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
@@ -39,6 +40,7 @@ import minimax_h3_vae_reference as ref  # noqa: E402
 from sglang_tpu.multimodal_gen.minimax_h3.kernels import (  # noqa: E402
     vae_attention as fa,
 )
+from sglang_tpu.multimodal_gen.minimax_h3.kernels import vae_fused as vf  # noqa: E402
 from sglang_tpu.multimodal_gen.minimax_h3.kernels import vae_linear as vl  # noqa: E402
 
 CPU = jax.devices("cpu")[0]
@@ -259,6 +261,173 @@ class TestFlashAttention(CustomTestCase):
         np.testing.assert_array_equal(out, out_nan)
         exact = _exact_attention(q, k, v, 2).numpy()
         self.assertLess(np.abs(out - exact).max(), 2e-3)
+
+
+def _tables(tokens, rows, rot=48, seed=0):
+    """The qkv kernel's [2, rows, 128] tables, two 64-wide heads a row: cos, 1
+    past the rotary lanes; sin with rotate_half's sign (-sin below rot / 2,
+    sin up to rot), 0 past them; rows past the tokens 0."""
+    angles = (
+        torch.randn(tokens, rot // 2, generator=torch.Generator().manual_seed(seed)) * 3
+    )
+    angles = torch.cat([angles] * 2, -1)
+    c, s = torch.cos(angles), torch.sin(angles)
+    pad = 64 - rot
+    c = torch.cat([c, c.new_ones(tokens, pad)], 1)
+    s = torch.cat([-s[:, : rot // 2], s[:, rot // 2 :], s.new_zeros(tokens, pad)], 1)
+    tables = torch.stack([c, s]).repeat(1, 1, 2)
+    return torch.nn.functional.pad(tables, (0, 0, 0, rows - tokens))
+
+
+def _bits(t):
+    return t.half().contiguous().view(torch.int16)
+
+
+def _block_operands(tokens=300, rows=304, batch=2, heads=4, ffn=512, seed=60):
+    """A 256-wide (4 heads of 64) decoder block's fused operands: an f32
+    residual (garbage past the tokens), norm weights, fp16 weights and biases
+    as bits (qkv bias as rows q, k, v, 0...) and NeoX tables."""
+    g = torch.Generator().manual_seed(seed)
+    width = heads * 64
+
+    def randn(*shape):
+        return torch.randn(*shape, generator=g)
+
+    h = torch.cat(
+        [
+            randn(batch, tokens, width) * 3,
+            torch.full((batch, rows - tokens, width), 1e4),
+        ],
+        1,
+    )
+    qkv_bias = (
+        (randn(3 * width) * 0.1)
+        .half()
+        .view(heads, 3, -1)
+        .transpose(0, 1)
+        .reshape(3, -1)
+    )
+    return dict(
+        h=h,
+        norm1=1 + 0.2 * randn(width),
+        norm2=1 + 0.2 * randn(width),
+        w_qkv=_bits(randn(3 * width, width) * 0.05),
+        b_qkv=torch.cat([qkv_bias, qkv_bias.new_zeros(5, width)]).view(torch.int16),
+        w_out=_bits(randn(width, width) * 0.05),
+        b_out=_bits(randn(1, width) * 0.1),
+        w1=_bits(randn(2 * ffn, width) * 0.05),
+        b1=_bits(randn(1, 2 * ffn) * 0.1),
+        w2=_bits(randn(width, ffn) * 0.05),
+        b2=_bits(randn(1, width) * 0.1),
+        scale=0.3 + 0.1 * randn(width),
+        tables=_tables(tokens, rows, seed=seed),
+    )
+
+
+class TestFusedKernels(CustomTestCase):
+    def setUp(self):
+        torch.set_num_threads(4)
+
+    def _close(self, got, want, tol, tokens=300):
+        got, want = got[:, :tokens].double(), want[:, :tokens].double()
+        self.assertTrue(bool(torch.isfinite(got).all()))
+        self.assertLess(float((got - want).norm() / want.norm()), tol)
+
+    def test_held_split_is_the_reference_split(self):
+        everything = _all_fp16()
+        finite = torch.isfinite(everything)
+        bits = everything.view(torch.int16)[finite].reshape(-1, 256)
+        held = _interpret(vf.split_weight, bits)
+        self.assertTrue(torch.equal(held, ref.split_weight(bits)))
+
+    @torch.no_grad()
+    def test_kernels_match_the_reference_arithmetic(self):
+        o = _block_operands()
+        h, tokens = o["h"], 300
+        qkv = (h, o["norm1"], o["w_qkv"], o["b_qkv"], o["tables"])
+        parts = ref.fused_qkv(*qkv, 1e-5, 1e-5, 24)
+        got = _interpret(vf.fused_qkv, *qkv, 1e-5, 1e-5, 24)
+        # Held split weights (split_weight) give the kernels' own results bit
+        # for bit; the split is the reference's.
+        held_qkv, held_w1, held_w2 = (
+            _interpret(vf.split_weight, o[name]) for name in ("w_qkv", "w1", "w2")
+        )
+        self.assertTrue(torch.equal(held_qkv, ref.split_weight(o["w_qkv"])))
+        split_qkv = _interpret(
+            vf.fused_qkv, *qkv[:2], held_qkv, *qkv[3:], 1e-5, 1e-5, 24
+        )
+        self.assertTrue(all(torch.equal(a, b) for a, b in zip(split_qkv, got)))
+        for i in (0, 2, 4):  # q, k, v: f32 summation order and the rsqrt differ
+            self._close(
+                got[i].float() + got[i + 1].float(),
+                parts[i].float() + parts[i + 1].float(),
+                3e-6,
+            )
+
+        attention = _interpret(vf.flash_parts, *parts, tokens)
+        self._close(attention, ref.flash_parts(*parts, seq=tokens), 1e-5)
+        residual = (o["w_out"], o["b_out"], o["scale"], h)
+        out = _interpret(vf.fused_residual, attention, *residual)
+        self._close(out - h, ref.fused_residual(attention, *residual) - h, 1e-5)
+
+        gate = (h, o["norm2"], o["w1"], o["b1"], 1e-5)
+        bits = _interpret(vf.fused_gate, *gate)
+        split_gate = _interpret(vf.fused_gate, h, o["norm2"], held_w1, o["b1"], 1e-5)
+        self.assertTrue(torch.equal(split_gate, bits))
+        want = ref.fused_gate(*gate).view(torch.float16)[:, :tokens].float()
+        diff = (bits.view(torch.float16)[:, :tokens].float() - want).abs()
+        # One fp16 step, plus the f32 summation-order difference near zero
+        # (torch's CPU kernels sum in an order that depends on the vector width).
+        self.assertTrue(bool((diff <= want.abs() * 2.0**-10 + 4e-6).all()))
+        w2 = (o["w2"], o["b2"], o["scale"], h)
+        out = _interpret(vf.fused_residual, bits, *w2)
+        self._close(out - h, ref.fused_residual(bits, *w2) - h, 1e-5)
+        held = _interpret(vf.fused_residual, bits, held_w2, *w2[1:])
+        self.assertTrue(torch.equal(held, out))
+
+    def test_tuned_grids_give_the_default_bits(self):
+        """The grid choices tuned on tpu7x move no output bit: the gate's one
+        row piece against the default four, and qkv without DMA bounds checks
+        (the flash kernel's query blocks: test_query_blocks_move_no_bit)."""
+        keys = iter(jax.random.split(jax.random.PRNGKey(7), 64))
+
+        def normal(*shape, scale=1.0):
+            return scale * jax.random.normal(next(keys), shape, jnp.float32)
+
+        def bits(*shape, scale=0.02):
+            return jax.lax.bitcast_convert_type(
+                normal(*shape, scale=scale).astype(jnp.float16), jnp.int16
+            )
+
+        with jax.default_device(CPU):
+            x, nw = normal(2, 64, 512), 1 + normal(512, scale=0.1)
+            gate = (x, nw, bits(2048, 512), bits(1, 2048), 1e-6)
+            tuned = _host_bits(vf.fused_gate(*gate, interpret=True))
+            with patch.object(vf, "GATE_PIECES", None):
+                default = _host_bits(vf.fused_gate(*gate, interpret=True))
+            self.assertTrue(np.array_equal(tuned[0], default[0]))
+
+            tables = jnp.stack([jnp.cos(normal(64, 128)), jnp.sin(normal(64, 128))])
+            qkv = (x[:1], nw, bits(1536, 512), bits(8, 512), tables, 1e-6, 1e-6, 24)
+            checked = _host_bits(vf.fused_qkv(*qkv, interpret=True))
+            unchecked = _host_bits(
+                vf.fused_qkv(*qkv, bounds_checks=False, interpret=True)
+            )
+            self.assertTrue(
+                all(np.array_equal(a, b) for a, b in zip(checked, unchecked))
+            )
+
+    def test_ops_register_with_their_schemas(self):
+        try:
+            schemas = [str(op._opoverload._schema) for op in vf.ops()]
+        except ImportError:
+            self.skipTest("torch_tpu is not installed")
+        tensors = "(" + ", ".join(["Tensor"] * 6) + ")"
+        self.assertTrue(schemas[0].endswith(f"float q, SymInt half) -> {tensors}"))
+        self.assertTrue(schemas[1].endswith("Tensor scale, Tensor h) -> Tensor"))
+        self.assertTrue(schemas[2].endswith("float eps) -> Tensor"))
+        self.assertTrue(schemas[3].endswith("SymInt seq) -> Tensor"))
+        self.assertTrue(schemas[4].endswith("(Tensor bits) -> Tensor"))
 
 
 if __name__ == "__main__":
