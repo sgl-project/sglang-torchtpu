@@ -219,10 +219,7 @@ def cross_kv(
 
 @torch.no_grad()
 def cross_keys(
-    k2: torch.Tensor,
-    v2: torch.Tensor,
-    counts: tuple[int, ...],
-    nonblocking: bool = False,
+    k2: torch.Tensor, v2: torch.Tensor, counts: tuple[int, ...]
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``kernel.stack``'s ``keys`` (``[1]`` int32) and ``key_weights`` (``[T, 1]``
     f32) for ``k2, v2 [L, heads, T, D]``.
@@ -238,23 +235,19 @@ def cross_keys(
     ``p`` does, so the result differs from the all-rows one only by the f32
     rounding of the sums. Otherwise they share it equally. With ``keys = T``
     every weight is 1. Rows are compared exactly, so this holds for any K/V; it
-    runs on the device (no host sync). ``nonblocking``: the key counts go up
-    through ``sglang_tpu.host_upload.upload``, without waiting for queued device
-    work (on torch_tpu a blocking upload returns only once the queue has
-    drained); the same values either way.
+    runs on the device (no host sync), and the key counts go up through
+    ``sglang_tpu.host_upload.upload``, without waiting for queued device work (on
+    torch_tpu a blocking upload returns only once the queue has drained).
     """
+    from sglang_tpu.host_upload import upload
+
     T = k2.shape[2]
     dev = k2.device
     idx = torch.arange(T, device=dev)
     differs = (k2 != k2[:, :, -1:]).any(dim=-1) | (v2 != v2[:, :, -1:]).any(dim=-1)
     differs = differs.reshape(-1, T).any(dim=0)
     n = torch.where(differs, idx, -1).max() + 1  # the repeated last row's first row
-    if nonblocking:
-        from sglang_tpu.host_upload import upload
-
-        sizes = upload(torch.tensor([c for c in counts if c < T] + [T]), dev)
-    else:
-        sizes = torch.tensor([c for c in counts if c < T] + [T], device=dev)
+    sizes = upload(torch.tensor([c for c in counts if c < T] + [T]), dev)
     keys = torch.where(sizes > n, sizes, T).min()
     m = T - n  # rows the copies stand for
     bit = torch.arange(T.bit_length(), device=dev)

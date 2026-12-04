@@ -1510,32 +1510,25 @@ class TestCrossKeys(CustomTestCase):
         self.assertEqual(int(keys[0]), 512)
         self.assertEqual(w.unique().tolist(), [1.0])
 
-    def test_nonblocking_upload(self):
-        """nonblocking: the counts go up through sglang_tpu.host_upload.upload
-        (torch_tpu copies the host bytes during the call, without waiting for
-        queued work), the same keys and weights; blocking: no upload helper."""
+    def test_counts_upload(self):
+        """The counts go up through sglang_tpu.host_upload.upload (torch_tpu copies
+        the host bytes during the call, without waiting for queued work)."""
         import torch
 
         from sglang_tpu import host_upload
         from sglang_tpu.multimodal_gen.wan_megakernel import pack
 
-        for n in (40, 98, 300):
-            k, v = self.kv(n)
-            uploads = []
+        uploads = []
 
-            def upload(t, device):
-                uploads.append((t.tolist(), t.device.type, torch.device(device).type))
-                return t.to(device)
+        def upload(t, device):
+            uploads.append((t.tolist(), t.device.type, torch.device(device).type))
+            return t.to(device)
 
-            with unittest.mock.patch.object(host_upload, "upload", upload):
-                want = pack.cross_keys(k, v, (64, 128, 256))
-                self.assertEqual(uploads, [])
-                got = pack.cross_keys(k, v, (64, 128, 256), nonblocking=True)
-            with self.subTest(n=n):
-                self.assertEqual(uploads, [([64, 128, 256, 512], "cpu", "cpu")])
-                for a, b in zip(got, want):
-                    self.assertEqual((a.dtype, a.shape), (b.dtype, b.shape))
-                    self.assertTrue(torch.equal(a, b))
+        k, v = self.kv(40)
+        with unittest.mock.patch.object(host_upload, "upload", upload):
+            keys, _ = pack.cross_keys(k, v, (64, 128, 256))
+        self.assertEqual(uploads, [([64, 128, 256, 512], "cpu", "cpu")])
+        self.assertEqual(int(keys[0]), 64)
 
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)
