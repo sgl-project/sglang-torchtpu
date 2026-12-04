@@ -300,9 +300,30 @@ def _unpack_scope1_b1_refs(
             r2b_r = r_pair if r_pair == 8 else 8
             r2b_c = half if r_pair == 8 else 128
             rs2_b = w1_rs.at[pl.ds(r1a_r + two_pair + r_pair, r2b_r), pl.ds(0, r2b_c)]
-        b1_ephem = (rs1_a, rs1_b, rs2_a, rs2_b, *b1_s1[1:7])
-        exp_in_s1 = b1_s1[7] if need_b1_exp_in else None
+        b1_ephem = (
+            (
+                rs1_a,
+                rs1_b,
+                rs2_a,
+                rs2_b,
+                b1_s1[1],
+                b1_s1[2],
+                b1_s1[3],
+                b1_s1[4],
+                b1_s1[1],
+                b1_s1[5],
+            )
+            if not interpret_mode
+            else (rs1_a, rs1_b, rs2_a, rs2_b, *b1_s1[1:7])
+        )
+        exp_in_s1 = (b1_s1[6] if not interpret_mode else b1_s1[7]) if need_b1_exp_in else None
         return w_router_buf, b1_ephem, exp_in_s1
+    if not interpret_mode:
+        return (
+            w_router_buf,
+            (*b1_s1[1:9], b1_s1[5], b1_s1[9]),
+            (b1_s1[10] if need_b1_exp_in else None),
+        )
     return w_router_buf, b1_s1[1:11], (b1_s1[11] if need_b1_exp_in else None)
 
 
@@ -2267,8 +2288,11 @@ def _b1_moe_b2_chip_sharded_impl(
         if ((not sharded_moe_in) and use_3d_x and (interpret_mode or scoped_2s_l2))
         else None
     )
-    b2_scalar_dummy_post = next(it)
-    b2_scalar_dummy_cols = next(it)
+    if (not interpret_mode) and sharded_moe_in and (r_pair != 8):
+        b2_scalar_dummy_post = b2_scalar_dummy_cols = exp_3d_buf
+    else:
+        b2_scalar_dummy_post = next(it)
+        b2_scalar_dummy_cols = next(it)
 
     o_it_init = iter(moe_outer_refs)
     stitched_outer_only = [
@@ -2936,6 +2960,7 @@ def _prepare_chip_b1_moe_b2_setup(
         for idx, (sp, flg) in enumerate(zip(moe_scratch, moe_is_scope1))
         if flg
     ]
+    reuse_2s_b2_dummy = (not interpret_mode) and sharded_moe_in and (r_pair != 8)
     outer_shared_vmem = [
         v_w_pre_pair_buf,
         v_s_buf,
@@ -2948,8 +2973,7 @@ def _prepare_chip_b1_moe_b2_setup(
         v_exp_3d,
         *v_moe_sh,
         *v_moe_rep,
-        v_b2_dummy_post,
-        v_b2_dummy_cols,
+        *([] if reuse_2s_b2_dummy else [v_b2_dummy_post, v_b2_dummy_cols]),
     ]
     alias_rs_in_w1 = _can_alias_scope1_rs_in_w1(
         moe_scratch[w1_idx].shape, r_pair=r_pair, interpret_mode=interpret_mode
@@ -2961,7 +2985,7 @@ def _prepare_chip_b1_moe_b2_setup(
         v_router_pair,
         v_pre_my,
         v_pre_mate,
-        v_sq_pair_pre,
+        *([v_sq_pair_pre] if interpret_mode else []),
         v_logits,
         *v_exp_in,
         *([v_next_in_vmem] if (scoped_2s_l2 and not interpret_mode) else []),
@@ -3439,10 +3463,11 @@ def resolve_step_c_short_full_plan(
     Reuses the exact ``(rpa_cfg.num_slots, bkv_slot_pages, ...)`` VMEM buffer and
     ``bkv_sems`` of the outer ``ring4k``/``w7auto`` Full-Attn plan so short batches
     branch in-kernel via ``@pl.when`` with zero outer ``lax.cond`` overhead.
-    Defaults to ``2048`` tokens for ``BD4`` (``g=8, 4p=32<=slot_pg``) and
+    Defaults to ``2048`` tokens for ``BD4`` (``g=8, 4p=32<=slot_pg``),
     ``1024`` tokens for uncompressed ``512B`` (``g=4, 2p=8<=slot_pg``, avoiding
-    ``w_pg=3/4`` IMEM & ``16 MiB`` bkv overhead on ``1/1K``); disabled for ``D2``
-    (8K/1K & LC only) so ``D2`` Full8K pays zero IMEM overhead.
+    ``w_pg=3/4`` IMEM & ``16 MiB`` bkv overhead on ``1/1K``), and ``1024`` tokens
+    for ``D2`` ``1/1K`` (``pages_per_seq <= 4``); disabled for ``D2`` ``8K/LC``
+    (``pages_per_seq > 4``) so ``D2`` Full8K pays zero IMEM overhead.
     """
     import dataclasses
 
@@ -3461,7 +3486,7 @@ def resolve_step_c_short_full_plan(
     )
     if (
         eff_cap <= 0
-        or kv_pack_dense2
+        or (kv_pack_dense2 and pages_per_seq > 4)
         or sliding_window is not None
         or (one_block_per_seq and rpa_cfg.loop_kind != "w7auto")
         or shared_group_size != 0
@@ -3495,7 +3520,7 @@ def resolve_step_c_short_full_plan(
         page_size=page_size,
         decode_query_size=1,
         shared_group=0,
-        kv_pack_dense2=False,
+        kv_pack_dense2=kv_pack_dense2,
         kv_pack_bd4=kv_pack_bd4,
         b_tokens=b_tokens,
     )
@@ -3509,11 +3534,11 @@ def resolve_step_c_short_full_plan(
         num_slots=rpa_cfg.num_slots,
         max_ring_pages=short_pages,
         chunk_sz=max(short_pages * page_size, page_size),
-        lazy_slot_zero=False,
+        lazy_slot_zero=(rpa_cfg.lazy_slot_zero if kv_pack_dense2 else False),
         coalesce_dma=False,
         hoist_new_kv=False,
         swabatch_group_size=short_grp,
-        dense2_group=False,
+        dense2_group=kv_pack_dense2,
         ring_group_size=1,
         u4_flat=False,
         pv_bf16=rpa_cfg.pv_bf16,
@@ -3525,7 +3550,7 @@ def resolve_step_c_short_full_plan(
         short_cfg,
         one_block_per_seq=True,
         decode_query_size=1,
-        kv_pack_dense2=False,
+        kv_pack_dense2=kv_pack_dense2,
         probe=None,
         b_tokens=b_tokens,
         max_num_seqs=max_num_seqs,
@@ -3551,7 +3576,6 @@ def resolve_step_c_rpa_plan(
     allow_large_b: bool | None = None,
     world_size: int | None = None,
     k2_fused: bool = False,
-    k2_hetero_full_swa: bool = False,
 ):
     """Resolve Step (c) RPAd config, ``one_block_per_seq``, ``bkv_slot_pages``, and ``use_grp_vec``."""
     from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
@@ -3964,13 +3988,12 @@ def resolve_step_c_rpa_plan(
             and ("s3" not in raw_toks)
             and ("s2" not in raw_toks)
         )
-        # Wave-45 (w61): on TP=16 BD4 B=256 heterogeneous Full(ring4k)+SWA K=2 pairs, promoting
-        # the SWA layer to g=16 s=3 (15 MiB <= wide_grp_limit, unsplit) saves -10.30..-12.53
-        # us/pair (-1.41%..-2.21%, 6/6, 0-ULP) across kv_len={1024, 2048, 8704}; keep SWA+SWA
-        # pairs and B<=128 at g=8 s=4 (avoiding +5.1..+6.4 us/pair 2k/8k SWA+SWA regressions).
-        bd4_ful_swa_g16 = (
+        # Wave-45/47 (w61/w63): on TP=16 BD4 B=256 K=2 SWA layers, promoting to g=16 s=3 (15 MiB
+        # <= wide_grp_limit, unsplit) saves -10.30..-12.53 us/pair on Full+SWA and (paired with
+        # w62 early=False) -9.37 / -4.70 / -4.72 us/pair on SWA+SWA (4/4, 0-ULP across 1k/2k/8k),
+        # while keeping B<=128, non-K2, and explicit opt-outs (nobatch16/batch8/s4/etc.) untouched.
+        bd4_b256_swa_g16 = (
             k2_fused
-            and k2_hetero_full_swa
             and kv_pack_bd4
             and (sliding_window is not None)
             and one_block_per_seq
@@ -3985,13 +4008,13 @@ def resolve_step_c_rpa_plan(
                 & {"nobatch16", "nobatch8", "nobatch4", "b1", "b2", "batch8", "b8", "s4", "s2"}
             )
         )
-        if bd4_ful_swa_g16 and cfg_rpa.swabatch_group_size < 16:
+        if bd4_b256_swa_g16 and cfg_rpa.swabatch_group_size < 16:
             cfg_rpa = dataclasses.replace(cfg_rpa, swabatch_group_size=16)
         grp_cands = []
         grp_order = (
             (4, 2)
             if d2_prefer_g4_s4
-            else ((16, 8, 4, 2) if bd4_ful_swa_g16 else (8, 4, 2))
+            else ((16, 8, 4, 2) if bd4_b256_swa_g16 else (8, 4, 2))
         )
         for g in grp_order:
             if g > cfg_rpa.swabatch_group_size:
@@ -4027,7 +4050,7 @@ def resolve_step_c_rpa_plan(
                 slot_opts = (cfg_rpa.num_slots,)
             max_g_slots = (
                 3
-                if (bd4_ful_swa_g16 and g == 16)
+                if (bd4_b256_swa_g16 and g == 16)
                 else (
                     4
                     if ((bd4_swa_s4 and g == 8) or (u512_b256_s4 and g == 4))
@@ -4040,7 +4063,7 @@ def resolve_step_c_rpa_plan(
         for cand_slots, cand_grp in grp_cands:
             max_c_slots = (
                 3
-                if (bd4_ful_swa_g16 and cand_grp == 16)
+                if (bd4_b256_swa_g16 and cand_grp == 16)
                 else (
                     4
                     if ((bd4_swa_s4 and cand_grp == 8) or (u512_b256_s4 and cand_grp == 4))

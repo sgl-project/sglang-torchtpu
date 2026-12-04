@@ -483,6 +483,243 @@ def pallas_embed_rmsnorm_bf16(
     )(embed_shard)
 
 
+def pallas_entry_fused_a2a_norm(
+    src_3d: jax.Array,
+    tp_axis: str = "model",
+    out_dtype=jnp.float32,
+    valid_mask_2d: jax.Array | None = None,
+) -> jax.Array:
+    """Double-buffered VMEM async All-to-All overlapped with FP32 RMSNorm.
+
+    Pushes `[tp_deg, tm, h_col]` tiles into VMEM `rv_buf` in descending XOR hop order,
+    eliminating the `recv_3d` HBM write, `swapaxes` copy, and `bf16 -> f32` cast.
+    When `valid_mask_2d` (`int32[t_shard, 128]`) is supplied, masks out-of-range
+    tokens in registers before casting to avoid an external XLA `where`.
+    """
+    tp_deg, t_shard, h_col = src_3d.shape
+    h_dim = tp_deg * h_col
+    tm = next(t for t in (128, 64, 32, 8) if t <= t_shard and t_shard % t == 0)
+    n_tiles = t_shard // tm
+    hop_ds = tuple(range(tp_deg - 1, 0, -1))
+    inv_h = 1.0 / float(h_dim)
+    has_mask = valid_mask_2d is not None
+    use_fori2 = n_tiles >= 2 and n_tiles % 2 == 0
+
+    def _fused_a2a_norm_kernel(*refs):
+        if has_mask:
+            s3_ref, vm_ref, o_ref, rv_buf, out_buf, sems, ack_sems = refs
+        else:
+            s3_ref, o_ref, rv_buf, out_buf, sems, ack_sems = refs
+        me = lax.axis_index(tp_axis).astype(jnp.int32)
+        if tp_deg > 1:
+            barrier = pltpu.get_barrier_semaphore()
+            for d in range(1, tp_deg):
+                pl.semaphore_signal(barrier, device_id={tp_axis: me ^ jnp.int32(d)})
+            pl.semaphore_wait(barrier, tp_deg - 1)
+        recv0, recv1, sent_s, out_s0, out_s1 = (
+            sems.at[0],
+            sems.at[1],
+            sems.at[2],
+            sems.at[3],
+            sems.at[4],
+        )
+
+        def _start_a2a(t_idx, sl: int):
+            rsem = recv0 if sl == 0 else recv1
+            t0 = t_idx * tm
+            pltpu.make_async_copy(
+                s3_ref.at[pl.ds(me, 1), pl.ds(t0, tm), :],
+                rv_buf.at[sl, pl.ds(me, 1), :, :],
+                rsem,
+            ).start()
+            for d in hop_ds:
+                peer = me ^ jnp.int32(d)
+                pltpu.make_async_remote_copy(
+                    src_ref=s3_ref.at[pl.ds(peer, 1), pl.ds(t0, tm), :],
+                    dst_ref=rv_buf.at[sl, pl.ds(me, 1), :, :],
+                    send_sem=sent_s,
+                    recv_sem=rsem,
+                    device_id={tp_axis: peer},
+                ).start()
+
+        def _wait_a2a(sl: int):
+            rsem = recv0 if sl == 0 else recv1
+            tmpl_r = pltpu.make_async_copy(
+                rv_buf.at[sl, pl.ds(0, 1)], rv_buf.at[sl, pl.ds(0, 1)], rsem
+            )
+            for _ in range(tp_deg):
+                tmpl_r.wait()
+
+        def _norm_tile(sl: int, ti):
+            sq_128 = jnp.zeros((tm, 128), dtype=jnp.float32)
+            if h_col >= 1024:
+                for p in range(tp_deg):
+                    xp = rv_buf[sl, p, :, :].astype(jnp.float32)
+                    for c0 in range(0, h_col, 1024):
+                        xs = xp[:, c0 : c0 + 1024]
+                        sq_128 = sq_128 + jnp.sum(
+                            (xs * xs).reshape(tm, 8, 128), axis=1
+                        )
+            else:
+                p_grp = 1024 // h_col
+                for p0 in range(0, tp_deg, p_grp):
+                    xs = jnp.concatenate(
+                        [rv_buf[sl, p0 + k, :, :].astype(jnp.float32) for k in range(p_grp)],
+                        axis=1,
+                    )
+                    sq_128 = sq_128 + jnp.sum(
+                        (xs * xs).reshape(tm, 8, 128), axis=1
+                    )
+            inv_r = lax.rsqrt(
+                jnp.sum(sq_128, axis=1, keepdims=True) * jnp.float32(inv_h)
+                + jnp.float32(1e-5)
+            )
+            if has_mask:
+                m_col = vm_ref[pl.ds(ti * tm, tm), 0:1]
+                inv_r = jnp.where(m_col != 0, inv_r, jnp.float32(0.0))
+            for p in range(tp_deg):
+                xp = rv_buf[sl, p, :, :].astype(jnp.float32)
+                normed = (xp * inv_r).astype(jnp.bfloat16)
+                out_buf[sl, :, p * h_col : (p + 1) * h_col] = (
+                    normed.astype(jnp.float32)
+                    if out_dtype == jnp.float32
+                    else normed
+                )
+
+        _start_a2a(0, 0)
+        if use_fori2:
+            n_pairs = n_tiles // 2
+
+            def _pair_step(p_idx, _):
+                ti0 = p_idx * 2
+                ti1 = ti0 + 1
+                if tp_deg > 1:
+
+                    @pl.when(p_idx > 0)
+                    def _w_ack1():
+                        pl.semaphore_wait(ack_sems.at[1], tp_deg - 1)
+
+                _start_a2a(ti0 + 1, 1)
+                _wait_a2a(0)
+
+                @pl.when(p_idx > 0)
+                def _w_out0():
+                    pltpu.make_async_copy(
+                        out_buf.at[0], o_ref.at[pl.ds((ti0 - 2) * tm, tm)], out_s0
+                    ).wait()
+
+                _norm_tile(0, ti0)
+                if tp_deg > 1:
+
+                    @pl.when(p_idx + 1 < n_pairs)
+                    def _s_ack0():
+                        for d in hop_ds:
+                            pl.semaphore_signal(
+                                ack_sems.at[0], device_id={tp_axis: me ^ jnp.int32(d)}
+                            )
+
+                pltpu.make_async_copy(
+                    out_buf.at[0], o_ref.at[pl.ds(ti0 * tm, tm)], out_s0
+                ).start()
+
+                @pl.when(p_idx + 1 < n_pairs)
+                def _pf0():
+                    if tp_deg > 1:
+                        pl.semaphore_wait(ack_sems.at[0], tp_deg - 1)
+                    _start_a2a(ti1 + 1, 0)
+
+                _wait_a2a(1)
+
+                @pl.when(p_idx > 0)
+                def _w_out1():
+                    pltpu.make_async_copy(
+                        out_buf.at[1], o_ref.at[pl.ds((ti1 - 2) * tm, tm)], out_s1
+                    ).wait()
+
+                _norm_tile(1, ti1)
+                if tp_deg > 1:
+
+                    @pl.when(p_idx + 1 < n_pairs)
+                    def _s_ack1():
+                        for d in hop_ds:
+                            pl.semaphore_signal(
+                                ack_sems.at[1], device_id={tp_axis: me ^ jnp.int32(d)}
+                            )
+
+                pltpu.make_async_copy(
+                    out_buf.at[1], o_ref.at[pl.ds(ti1 * tm, tm)], out_s1
+                ).start()
+                return None
+
+            lax.fori_loop(0, n_pairs, _pair_step, None)
+        else:
+            for ti in range(n_tiles):
+                sl = ti % 2
+                if ti == 0 and n_tiles > 1:
+                    _start_a2a(1, 1)
+                elif ti + 1 < n_tiles:
+                    if tp_deg > 1:
+                        pl.semaphore_wait(ack_sems.at[1 - sl], tp_deg - 1)
+                    _start_a2a(ti + 1, 1 - sl)
+                _wait_a2a(sl)
+                if ti >= 2:
+                    osl_w = ti % 2
+                    osem_w = out_s0 if osl_w == 0 else out_s1
+                    pltpu.make_async_copy(
+                        out_buf.at[osl_w], o_ref.at[pl.ds((ti - 2) * tm, tm)], osem_w
+                    ).wait()
+                _norm_tile(sl, ti)
+                if ti + 2 < n_tiles and tp_deg > 1:
+                    for d in hop_ds:
+                        pl.semaphore_signal(
+                            ack_sems.at[sl], device_id={tp_axis: me ^ jnp.int32(d)}
+                        )
+                osem = out_s0 if sl == 0 else out_s1
+                pltpu.make_async_copy(
+                    out_buf.at[sl], o_ref.at[pl.ds(ti * tm, tm)], osem
+                ).start()
+        for rem_i in range(max(0, n_tiles - 2), n_tiles):
+            rsl = rem_i % 2
+            osem_w = out_s0 if rsl == 0 else out_s1
+            pltpu.make_async_copy(
+                out_buf.at[rsl], o_ref.at[pl.ds(rem_i * tm, tm)], osem_w
+            ).wait()
+        tmpl_s = pltpu.make_async_copy(
+            s3_ref.at[pl.ds(0, 1), pl.ds(0, tm), :],
+            s3_ref.at[pl.ds(0, 1), pl.ds(0, tm), :],
+            sent_s,
+        )
+        for _ in range(n_tiles * (tp_deg - 1)):
+            tmpl_s.wait()
+
+    in_specs = [pl.BlockSpec(memory_space=pltpu.HBM)]
+    call_args = [src_3d]
+    if has_mask:
+        in_specs.append(pl.BlockSpec((t_shard, 128), lambda *_: (0, 0)))
+        call_args.append(valid_mask_2d)
+
+    return pl.pallas_call(
+        _fused_a2a_norm_kernel,
+        grid=(1,),
+        in_specs=in_specs,
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        out_shape=jax.ShapeDtypeStruct((t_shard, h_dim), out_dtype),
+        scratch_shapes=[
+            pltpu.VMEM((2, tp_deg, tm, h_col), jnp.bfloat16),
+            pltpu.VMEM((2, tm, h_dim), out_dtype),
+            pltpu.SemaphoreType.DMA((5,)),
+            pltpu.SemaphoreType.REGULAR((2,)),
+        ],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            collective_id=22 if tp_deg > 1 else None,
+            vmem_limit_bytes=32 * (1 << 20),
+            disable_bounds_checks=True,
+        ),
+        name=f"pallas_embed_rmsnorm_bf16_a2a_tm{tm}",
+    )(*call_args)
+
+
 def sp_entry_col_a2a(
     input_ids: jax.Array,
     embed_col_shard: jax.Array,
@@ -510,10 +747,35 @@ def sp_entry_col_a2a(
     h_col = embed_col_shard.shape[1]
     valid = (input_ids >= 0) & (input_ids < org_vocab_size)
     safe_ids = jnp.where(valid, input_ids, 0)
-    emb_col = jnp.where(valid[:, None], embed_col_shard[safe_ids], jnp.bfloat16(0.0))
     if use_async_a2a:
         tp_deg = 8192 // h_col
         t_shard = t_total // tp_deg
+        if (
+            tp_deg > 1
+            and t_shard >= 8
+            and t_shard % 8 == 0
+            and h_col % 128 == 0
+        ):
+            from .kernel_a1 import pallas_axis_index_1d
+
+            emb_col = embed_col_shard[safe_ids]
+            me = pallas_axis_index_1d(tp_axis)[0]
+            v_loc = lax.dynamic_slice_in_dim(
+                valid.astype(jnp.int32), me * t_shard, t_shard, axis=0
+            )
+            valid_2d = jnp.broadcast_to(v_loc[:, None], (t_shard, 128))
+            normed = pallas_entry_fused_a2a_norm(
+                emb_col.reshape(tp_deg, t_shard, h_col),
+                tp_axis=tp_axis,
+                out_dtype=jnp.float32 if start_is_zero else jnp.bfloat16,
+                valid_mask_2d=valid_2d,
+            )
+            if start_is_zero:
+                return normed.reshape(t_total, h_col)
+            return lax.all_gather(normed, axis_name=tp_axis, axis=0, tiled=True).astype(
+                jnp.float32
+            )
+        emb_col = jnp.where(valid[:, None], embed_col_shard[safe_ids], jnp.bfloat16(0.0))
         recv_3d = pallas_async_all_to_all_entry(
             emb_col.reshape(tp_deg, t_shard, h_col), tp_axis=tp_axis
         )
@@ -523,6 +785,7 @@ def sp_entry_col_a2a(
         else:
             normed_bf16 = rms_normalize_fp32(embed_shard, eps=1e-5).astype(jnp.bfloat16)
     else:
+        emb_col = jnp.where(valid[:, None], embed_col_shard[safe_ids], jnp.bfloat16(0.0))
         embed_shard = lax.all_to_all(
             emb_col,
             axis_name=tp_axis,

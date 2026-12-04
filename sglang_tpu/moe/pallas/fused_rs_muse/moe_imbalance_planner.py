@@ -2635,9 +2635,103 @@ def build_unified_worklist_smem(
 # =============================================================================
 
 
-def _jax_bincount_2d_topk(ids_2d, num_bins: int):
-    """Exact O(T * num_bins) VPU histogram without contended scatter_add."""
+def pallas_swar8_bincount(ids_2d, num_bins: int = 256):
+    """Zero-(T, num_bins)-intermediate TPU7x Pallas SWAR-8 256-bin histogram.
+
+    Uses 64-row (8-VREG) nibble sub-blocks (max nibble sum 8 <= 15) accumulated
+    into 8-bit bytes per 128-row tile (max 128 <= 255) before unpacking into
+    ``(256, 128)`` int32 VMEM accumulators, avoiding 4-bit/8-bit overflow on any input.
+    """
+    import jax
     import jax.numpy as jnp
+    from jax import lax
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    if num_bins != 256:
+        raise ValueError(f"pallas_swar8_bincount requires num_bins=256, got {num_bins}")
+    ids_i32 = ids_2d.astype(jnp.int32)
+    tot = int(ids_i32.shape[0] * ids_i32.shape[1])
+    if tot < 128 * 128 or tot % (128 * 128) != 0:
+        raise ValueError(
+            f"pallas_swar8_bincount requires total elems >= 16384 and % 16384 == 0, got {tot}"
+        )
+    rows = tot // 128
+    blk = 128
+    n_blk = rows // blk
+    ids_2d_128 = ids_i32.reshape(rows, 128)
+
+    def _ker(ids_ref, out_ref):
+        bi = pl.program_id(0)
+        tile = ids_ref[...]
+        q8 = lax.shift_right_logical(tile, jnp.int32(3))
+        nib = lax.shift_left(
+            jnp.int32(1), lax.shift_left(tile & jnp.int32(7), jnp.int32(2))
+        )
+        lo_rows, hi_rows = [], []
+        for g in range(32):
+            m_g = jnp.where(q8 == jnp.int32(g), nib, jnp.int32(0))
+            b_lo = jnp.zeros((8, 128), dtype=jnp.int32)
+            b_hi = jnp.zeros((8, 128), dtype=jnp.int32)
+            for h0 in (0, 64):
+                v_sum = m_g[pl.ds(h0, 8), :]
+                for r8 in range(h0 + 8, h0 + 64, 8):
+                    v_sum = v_sum + m_g[pl.ds(r8, 8), :]
+                b_lo = b_lo + (v_sum & jnp.int32(0x0F0F0F0F))
+                b_hi = b_hi + (
+                    lax.shift_right_logical(v_sum, jnp.int32(4))
+                    & jnp.int32(0x0F0F0F0F)
+                )
+            lo_rows.append(jnp.sum(b_lo, axis=0, keepdims=True))
+            hi_rows.append(jnp.sum(b_hi, axis=0, keepdims=True))
+        lo_mat = jnp.concatenate(lo_rows, axis=0)
+        hi_mat = jnp.concatenate(hi_rows, axis=0)
+        slabs = []
+        for sh in (0, 8, 16, 24):
+            slabs.append(
+                lax.shift_right_logical(lo_mat, jnp.int32(sh)) & jnp.int32(0xFF)
+            )
+            slabs.append(
+                lax.shift_right_logical(hi_mat, jnp.int32(sh)) & jnp.int32(0xFF)
+            )
+        cur = jnp.concatenate(slabs, axis=0)
+
+        @pl.when(bi == 0)
+        def _zero():
+            out_ref[...] = cur
+
+        @pl.when(bi > 0)
+        def _acc():
+            out_ref[...] = out_ref[...] + cur
+
+    out_256x128 = pl.pallas_call(
+        _ker,
+        grid=(n_blk,),
+        out_shape=jax.ShapeDtypeStruct((256, 128), jnp.int32),
+        in_specs=[pl.BlockSpec((blk, 128), lambda i: (i, 0))],
+        out_specs=pl.BlockSpec((256, 128), lambda i: (0, 0)),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=32 * (1 << 20),
+        ),
+        name=f"swar8_bc_safe_r{rows}",
+    )(ids_2d_128)
+    return jnp.sum(out_256x128, axis=1).reshape(8, 32).T.reshape(256)
+
+
+def _jax_bincount_2d_topk(ids_2d, num_bins: int):
+    """Exact 2D histogram over ``[T, topk]``; dispatches to Pallas SWAR-8 on TPU."""
+    import jax
+    import jax.numpy as jnp
+
+    tot = int(ids_2d.shape[0] * ids_2d.shape[1])
+    if (
+        num_bins == 256
+        and tot >= 128 * 128
+        and tot % (128 * 128) == 0
+        and jax.default_backend() == "tpu"
+    ):
+        return pallas_swar8_bincount(ids_2d, num_bins)
 
     topk = ids_2d.shape[1]
     iota = jnp.arange(num_bins, dtype=jnp.int32)[None, :]

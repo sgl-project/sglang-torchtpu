@@ -623,3 +623,88 @@ def test_get_next_batch_to_run_eager_filters_before_prefill_admission():
             sched.get_next_batch_to_run(rb2, last_batch=None)
             assert seen_running_bs[-1] == 1
             assert rb2.batch_is_full is False
+
+
+def test_mixed_chunk_skips_mix_running_indices_record_stream_on_tpu():
+    """Mixed-chunk resolve_forward_inputs must not call record_stream on TPU tensors."""
+    from sglang.srt.managers import overlap_utils
+
+    class _FakeIdxTensor:
+        def __init__(self, dev_type: str):
+            self.device = SimpleNamespace(type=dev_type)
+            self.record_stream_calls = 0
+
+        def record_stream(self, stream):
+            self.record_stream_calls += 1
+            raise RuntimeError("operator 'aten::record_stream' is not implemented for TPU")
+
+    class _FakeFutureMap:
+        def __init__(self):
+            self.spec_algo = SpeculativeAlgorithm.NONE
+            self.output_tokens_buf = {
+                # Indexed cleanly by FakeIdxTensor via __getitem__ hook below.
+            }
+
+        def takes_deferred_relay(self, batch):
+            return True
+
+    class _FakeTokenBuf:
+        def __getitem__(self, idx):
+            return torch.tensor([101, 102], dtype=torch.int64)
+
+    fm = _FakeFutureMap()
+    fm.output_tokens_buf = _FakeTokenBuf()
+
+    idx_tpu = _FakeIdxTensor("xla")
+    batch = SimpleNamespace(
+        device="tpu",
+        spec_algorithm=SpeculativeAlgorithm.NONE,
+        enable_overlap=True,
+        multimodal_inputs=[],
+        prefill_input_ids_cpu=torch.tensor([1, 2], dtype=torch.int64),
+        mix_running_indices=idx_tpu,
+        input_ids=None,
+    )
+    with (
+        patch.object(overlap_utils, "_is_tpu", True),
+        patch.object(
+            overlap_utils,
+            "_stage_prefill_tokens",
+            return_value=torch.tensor([1, 2], dtype=torch.int64),
+        ),
+    ):
+        overlap_utils.resolve_forward_inputs(batch, fm)
+
+    assert idx_tpu.record_stream_calls == 0
+    assert batch.mix_running_indices is None
+    assert batch.input_ids.tolist() == [1, 2, 101, 102]
+
+    # Non-TPU device tensors still invoke record_stream.
+    idx_cuda = _FakeIdxTensor("cuda")
+    batch_cuda = SimpleNamespace(
+        device="cuda",
+        spec_algorithm=SpeculativeAlgorithm.NONE,
+        enable_overlap=True,
+        multimodal_inputs=[],
+        prefill_input_ids_cpu=torch.tensor([1, 2], dtype=torch.int64),
+        mix_running_indices=idx_cuda,
+        input_ids=None,
+    )
+    with (
+        patch.object(overlap_utils, "_is_tpu", False),
+        patch.object(
+            overlap_utils,
+            "_stage_prefill_tokens",
+            return_value=torch.tensor([1, 2], dtype=torch.int64),
+        ),
+        patch.object(
+            overlap_utils.torch,
+            "get_device_module",
+            return_value=SimpleNamespace(current_stream=lambda: "stream0"),
+        ),
+    ):
+        try:
+            overlap_utils.resolve_forward_inputs(batch_cuda, fm)
+        except RuntimeError:
+            pass
+    assert idx_cuda.record_stream_calls == 1

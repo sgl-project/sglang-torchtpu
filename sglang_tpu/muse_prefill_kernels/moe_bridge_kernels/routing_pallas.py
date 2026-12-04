@@ -1472,6 +1472,17 @@ def pallas_compact_local_packed_keys(
             preferred_element_type=jnp.float32,
         ).astype(jnp.int32)
         delta_r = jnp.where(is_act, row_128 - dst_row, jnp.int32(0))
+        if sentinel_py < (1 << 24):
+            # Pack 7-bit delta_r (0..127) into unused bits 24..30 so all 7 shift stages
+            # move 1 VREG matrix instead of 2 (-50% VALU/rolls, -82% VREG spills).
+            state = lax.shift_left(delta_r, jnp.int32(24)) | val
+            for sh in (1, 2, 4, 8, 16, 32, 64):
+                r_state = jnp.roll(state, -sh, axis=0)
+                mask_bit = jnp.int32(sh << 24)
+                move = (state & mask_bit) != 0
+                r_move = (r_state & mask_bit) != 0
+                state = jnp.where(r_move, r_state, jnp.where(move, sentinel_v, state))
+            return state & jnp.int32(0xFFFFFF)
         for sh in (1, 2, 4, 8, 16, 32, 64):
             r_val = jnp.roll(val, -sh, axis=0)
             r_delta = jnp.roll(delta_r, -sh, axis=0)
@@ -1537,30 +1548,14 @@ def pallas_compact_local_packed_keys(
         sentinel = jnp.int32(sentinel_py)
         go = go_ref[0]
         me = me_ref[0]
-        lane_128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 1)
-        row_128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 0)
-        l_128_fp8 = (row_128 > lane_128).astype(jnp.float8_e4m3fn)
-        u_128_bf16 = (row_128 < lane_128).astype(jnp.bfloat16) if use_spiral_s2 else None
-        rot_amt = (row_128 * jnp.int32(17)) & jnp.int32(127)
-        rot_idx = (lane_128 - rot_amt) & jnp.int32(127)
-        _j_slice = lax.shift_right_logical(row_128, jnp.int32(3))
-        _in_macro_tok = (row_128 & jnp.int32(7)) * jnp.int32(
-            16
-        ) + lax.shift_right_logical(lane_128, jnp.int32(3))
+        row_8 = lax.broadcasted_iota(jnp.int32, (8, LANE), 0)
+        lane_8 = lax.broadcasted_iota(jnp.int32, (8, LANE), 1)
+        in_macro_tok_8 = row_8 * jnp.int32(16) + lax.shift_right_logical(
+            lane_8, jnp.int32(3)
+        )
         _fast_rot = bool(rotate_rs and ep_size in (8, 16) and (16 % ep_size == 0))
-        if _fast_rot:
-            _slices_per_chip = 16 // ep_size
-            _sp_shift = _slices_per_chip.bit_length() - 1
-            _orig_c = lax.shift_right_logical(_j_slice, jnp.int32(_sp_shift))
-            _rot_c = (_orig_c + jnp.int32(ep_size - 1) - me) & jnp.int32(ep_size - 1)
-            _sub_j = _j_slice & jnp.int32(_slices_per_chip - 1)
-            chunk_base_tok = (
-                _rot_c * jnp.int32(chunk_size)
-                + _sub_j * jnp.int32(n_macro * 128)
-                + _in_macro_tok
-            )
-        else:
-            chunk_base_tok = _j_slice * jnp.int32(n_macro * 128) + _in_macro_tok
+        _slices_per_chip = (16 // ep_size) if _fast_rot else 0
+        _sp_shift = _slices_per_chip.bit_length() - 1 if _fast_rot else 0
 
         if not direct_out32:
             if macros_per_blk > 0:
@@ -1586,59 +1581,76 @@ def pallas_compact_local_packed_keys(
                         dtype=jnp.int32,
                     )
 
+        def _build_packed_slices(m, rotate_slots: bool):
+            slices = []
+            for j in range(16):
+                ids_s = g_ref[pl.ds(pl.multiple_of((j * n_macro + m) * 8, 8), 8), :]
+                rel_s = ids_s - go
+                is_loc_s = (rel_s >= 0) & (rel_s < jnp.int32(num_local_experts))
+                if _fast_rot:
+                    _orig_c = j >> _sp_shift
+                    _rot_c = (jnp.int32(_orig_c + ep_size - 1) - me) & jnp.int32(
+                        ep_size - 1
+                    )
+                    _sub_j = j & (_slices_per_chip - 1)
+                    sort_tok_s = (
+                        _rot_c * jnp.int32(chunk_size)
+                        + jnp.int32(_sub_j * n_macro * 128)
+                        + m * jnp.int32(128)
+                        + in_macro_tok_8
+                    )
+                elif not rotate_rs:
+                    sort_tok_s = (
+                        jnp.int32(j * n_macro * 128) + m * jnp.int32(128) + in_macro_tok_8
+                    )
+                else:
+                    tok_id_s = (
+                        jnp.int32(j * n_macro * 128) + m * jnp.int32(128) + in_macro_tok_8
+                    )
+                    chip_r = jnp.mod(
+                        lax.div(tok_id_s, jnp.int32(chunk_size)) + (ep_size - 1) - me,
+                        ep_size,
+                    )
+                    sort_tok_s = chip_r * jnp.int32(chunk_size) + lax.rem(
+                        tok_id_s, jnp.int32(chunk_size)
+                    )
+                p_s = jnp.where(
+                    is_loc_s,
+                    lax.shift_left(rel_s, jnp.int32(tok_bits)) | sort_tok_s,
+                    sentinel,
+                )
+                if rotate_slots and (j & 7) != 0:
+                    p_s = jnp.roll(p_s, j & 7, axis=1)
+                slices.append(p_s)
+            return jnp.concatenate(slices, axis=0)
+
         def _stage1_body(m, ovf1):
             # Sample 16 strided 8-row slices across the global batch so replicated/hot
             # experts cannot cluster inside a single Stage-1 tile or Stage-2 quarter.
-            ids_blk = jnp.concatenate(
-                [
-                    g_ref[pl.ds(pl.multiple_of((j * n_macro + m) * 8, 8), 8), :]
-                    for j in range(16)
-                ],
-                axis=0,
-            )
-            rel = ids_blk - go
-            is_loc = (rel >= 0) & (rel < jnp.int32(num_local_experts))
-            if _fast_rot or not rotate_rs:
-                sort_tok = m * jnp.int32(128) + chunk_base_tok
-            else:
-                tok_id = m * jnp.int32(128) + chunk_base_tok
-                chip_r = jnp.mod(
-                    lax.div(tok_id, jnp.int32(chunk_size)) + (ep_size - 1) - me,
-                    ep_size,
-                )
-                sort_tok = chip_r * jnp.int32(chunk_size) + lax.rem(
-                    tok_id, jnp.int32(chunk_size)
-                )
-            packed_blk = jnp.where(
-                is_loc,
-                lax.shift_left(rel, jnp.int32(tok_bits)) | sort_tok,
-                sentinel,
-            )
-            # Fast Stage-1 path: static 8-row slot rotation + 1D axis-0 compaction skips
-            # 2x 128x128 transposes + axis-1 compaction; exact 2D lax.cond fallback preserves
-            # 100% lossless Tier-1/Tier-2 boundaries under extreme skew.
-            packed_rot = jnp.concatenate(
-                [
-                    (
-                        packed_blk[pl.ds(j * 8, 8), :]
-                        if (j & 7) == 0
-                        else jnp.roll(packed_blk[pl.ds(j * 8, 8), :], j & 7, axis=1)
-                    )
-                    for j in range(16)
-                ],
-                axis=0,
-            )
+            # Fast Stage-1 path builds and rotates 8-row slices incrementally (halving VREG
+            # pressure); exact 2D lax.cond fallback recomputes packed_blk only on overflow.
+            packed_rot = _build_packed_slices(m, rotate_slots=True)
+            row_128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 0)
+            lane_128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 1)
+            l_128_fp8 = (row_128 > lane_128).astype(jnp.float8_e4m3fn)
             comp1 = _compact_axis0(packed_rot, sentinel, row_128, l_128_fp8)
             ovf1_1d = jnp.any(comp1[r_keep1 : r_keep1 + 8, :] < sentinel)
 
             def _fallback_2d(_):
+                packed_blk = _build_packed_slices(m, rotate_slots=False)
+                r128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 0)
+                l128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 1)
+                l_fp8 = (r128 > l128).astype(jnp.float8_e4m3fn)
                 if use_spiral_s2:
+                    u_bf16 = (r128 < l128).astype(jnp.bfloat16)
                     c2 = _compact_128x128_spiral(
-                        packed_blk, sentinel, row_128, lane_128, l_128_fp8, u_128_bf16
+                        packed_blk, sentinel, r128, l128, l_fp8, u_bf16
                     )
                 else:
+                    rot_amt = (r128 * jnp.int32(17)) & jnp.int32(127)
+                    rot_idx = (l128 - rot_amt) & jnp.int32(127)
                     c2 = _compact_128x128(
-                        packed_blk, sentinel, rot_idx, row_128, l_128_fp8
+                        packed_blk, sentinel, rot_idx, r128, l_fp8
                     )
                 return c2[:r_keep1, :], jnp.any(
                     c2[r_keep1 : r_keep1 + 8, :] < sentinel
@@ -1679,11 +1691,17 @@ def pallas_compact_local_packed_keys(
             def _stage2_body(b, ovf2):
                 r0 = pl.multiple_of(b * LANE, LANE)
                 blk = out_mid_ref[pl.ds(r0, LANE), :]
+                row_128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 0)
+                lane_128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 1)
+                l_128_fp8 = (row_128 > lane_128).astype(jnp.float8_e4m3fn)
                 if use_spiral_s2:
+                    u_128_bf16 = (row_128 < lane_128).astype(jnp.bfloat16)
                     comp2 = _compact_128x128_spiral(
                         blk, sentinel, row_128, lane_128, l_128_fp8, u_128_bf16
                     )
                 else:
+                    rot_amt = (row_128 * jnp.int32(17)) & jnp.int32(127)
+                    rot_idx = (lane_128 - rot_amt) & jnp.int32(127)
                     comp2 = _compact_128x128(
                         blk, sentinel, rot_idx, row_128, l_128_fp8
                     )

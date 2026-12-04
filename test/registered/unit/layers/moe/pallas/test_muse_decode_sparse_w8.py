@@ -6339,8 +6339,10 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
         def _ref_pair_rs_and_bag(
             acc_np: np.ndarray, ep: int, return_sharded: bool, rs_wire_bf16: bool
         ) -> np.ndarray:
-            rpr = acc_np.shape[1] // ep
+            b_sz = acc_np.shape[1]
+            rpr = b_sz // ep
             num_chips = ep // 2
+            use_stagger = (b_sz >= 128) or (ep == 16 and b_sz >= 64)
 
             def _wire(arr: jax.Array) -> jax.Array:
                 return arr.astype(jnp.bfloat16) if rs_wire_bf16 else arr
@@ -6353,7 +6355,12 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
                 partner_rs = me ^ 1
                 sl = slice(me * rpr, (me + 1) * rpr)
                 acc_me = acc_j[me, sl]
-                for c in range(num_chips):
+                chip_order = (
+                    [chip_rs] + [(chip_rs + s) % num_chips for s in range(1, num_chips)]
+                    if use_stagger
+                    else range(num_chips)
+                )
+                for c in chip_order:
                     if c == chip_rs:
                         part_c = _wire(acc_j[partner_rs, sl]).astype(jnp.float32)
                     else:
@@ -7187,10 +7194,7 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
                 self.assertEqual(c16.fast_plan, 2)
                 self.assertEqual(c64.fast_plan, 2)
                 self.assertEqual(c64.k256_strip_mode, "wide")
-                if ep_val == 8:
-                    self.assertFalse(c64.unroll_strips or c64.strip_unroll_2x)
-                else:
-                    self.assertTrue(c64.unroll_strips and not c64.strip_unroll_2x)
+                self.assertFalse(c64.unroll_strips or c64.strip_unroll_2x)
                 self.assertEqual(c128.k256_strip_mode, "adaptive")
                 self.assertEqual(c128.fast_plan, 2)
                 self.assertEqual(c256.k256_strip_mode, "adaptive")
@@ -8237,10 +8241,10 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
             c128_8 = v1_mod.default_sparse_decode_config(128, 8, 512)
             c256_16 = v1_mod.default_sparse_decode_config(256, 16, 512)
             c32_16 = v1_mod.default_sparse_decode_config(32, 16, 512)
-            self.assertTrue(c64_16.k512_chain and c64_8.k512_chain and c128_8.k512_chain and c256_16.k512_chain)
-            self.assertFalse(c32_16.k512_chain)
-            self.assertEqual(c64_16.m_buckets, (8, 16, 32))
-            self.assertTrue(c64_16.unroll_strips)
+            self.assertTrue(c256_16.k512_chain)
+            self.assertFalse(c32_16.k512_chain or c64_16.k512_chain or c64_8.k512_chain or c128_8.k512_chain)
+            self.assertEqual(c64_16.m_buckets, (16, 32))
+            self.assertFalse(c64_16.unroll_strips)
             self.assertEqual(c64_8.m_buckets, (16, 32))
             self.assertFalse(c64_8.unroll_strips)
             self.assertIs(c128_8.nc1024_small_m, True)
@@ -8256,7 +8260,7 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
             },
             clear=True,
         ):
-            c_ov = v1_mod.default_sparse_decode_config(64, 16, 512)
+            c_ov = v1_mod.default_sparse_decode_config(256, 16, 512)
             self.assertFalse(c_ov.k512_chain)
             self.assertFalse(c_ov.unroll_strips)
 
@@ -8269,8 +8273,8 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
         with mock.patch.dict(os.environ, statx_env, clear=True):
             cs_8 = v1_mod.default_sparse_decode_config(256, 8, 512)
             cs_16 = v1_mod.default_sparse_decode_config(256, 16, 512)
-            self.assertTrue(cs_8.k512_chain and cs_8.strip_unroll_2x and not cs_8.unroll_strips)
-            self.assertIs(cs_8.nc1024_small_m, True)
+            self.assertTrue(not cs_8.k512_chain and cs_8.unroll_strips and not cs_8.strip_unroll_2x)
+            self.assertIsNone(cs_8.nc1024_small_m)
             self.assertEqual(cs_8.tile_m, 128)
             self.assertEqual(cs_8.lhs_fp8_min_m, 128)
             self.assertTrue(cs_16.k512_chain and cs_16.strip_unroll_2x and not cs_16.unroll_strips)
@@ -8400,6 +8404,663 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
             _compile_k2(8, 128, v1_mod.default_sparse_decode_config(128, 8, 512), rm8, False, "tpu7x:2x2x1")
         with mock.patch.dict(os.environ, statx_env, clear=True):
             _compile_k2(8, 256, v1_mod.default_sparse_decode_config(256, 8, 512), rm8, False, "tpu7x:2x2x1")
+
+    def test_w51_perrow_u2_ep16_statx_3bkt_and_xor_far(self):
+        """Verify dec-moe-w51: perrow strip_unroll_2x+nc1024, EP=16 statx (16, 64, 128), and PAIR_RS xor_far."""
+        import dataclasses
+        import inspect
+        from unittest import mock
+        from sglang_tpu.moe.pallas.fused_rs_muse import fused_decode_sparse as v1_mod
+        from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as b2_k2
+
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("SGLANG_TPU_")}
+        base_fp8 = {
+            **clean_env,
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+        }
+        with mock.patch.dict(os.environ, {**base_fp8, "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "perrow"}, clear=True):
+            p8 = v1_mod.default_sparse_decode_config(256, 8, 512)
+            p16 = v1_mod.default_sparse_decode_config(256, 16, 512)
+            self.assertTrue(p8.unroll_strips and not p8.strip_unroll_2x and not p8.k512_chain)
+            self.assertIsNone(p8.nc1024_small_m)
+            self.assertEqual(p8.tile_m, 128)
+            self.assertEqual(p8.m_buckets, (16, 32, 64, 128))
+            self.assertEqual(p8.lhs_fp8_min_m, 128)
+            self.assertEqual(p8.lhs_fp8_mode, "perrow")
+            self.assertTrue(p16.strip_unroll_2x and not p16.unroll_strips and p16.k512_chain)
+            self.assertIs(p16.nc1024_small_m, True)
+            self.assertEqual(p16.tile_m, 128)
+            self.assertEqual(p16.m_buckets, (16, 64, 128))
+            self.assertEqual(p16.lhs_fp8_min_m, 128)
+            self.assertEqual(p16.lhs_fp8_mode, "perrow")
+
+        with mock.patch.dict(os.environ, {**base_fp8, "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "statx"}, clear=True):
+            s8 = v1_mod.default_sparse_decode_config(256, 8, 512)
+            s16 = v1_mod.default_sparse_decode_config(256, 16, 512)
+            self.assertEqual(s8.m_buckets, (16, 32, 64, 128))
+            self.assertEqual(s16.m_buckets, (16, 64, 128))
+            self.assertTrue(s16.strip_unroll_2x and not s16.unroll_strips)
+            self.assertIs(s16.nc1024_small_m, True)
+
+        with mock.patch.dict(os.environ, base_fp8, clear=True):
+            leg16 = v1_mod.default_sparse_decode_config(256, 16, 512)
+            self.assertTrue(leg16.unroll_strips and not leg16.strip_unroll_2x)
+            self.assertIsNone(leg16.nc1024_small_m)
+
+        src = inspect.getsource(v1_mod.run_muse_sparse_experts_and_rs_from_vmem)
+        self.assertIn("(7, 3, 5, 6, 1, 2, 4)", src)
+
+        try:
+            import jax
+            import jax.numpy as jnp
+            from jax.experimental.topologies import get_topology_desc
+            from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        except Exception as exc:
+            self.skipTest(f"JAX/Pallas TPU unavailable: {exc}")
+
+        def _compile_k2(world_size: int, cfg_k2, rmode: str, kv_bd4: bool, topo: str):
+            devs = get_topology_desc(topo, platform="tpu").devices
+            if len(devs) < world_size:
+                self.skipTest(f"{topo} unavailable")
+            mesh = Mesh(
+                np.array(sorted(devs, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))[:world_size]),
+                ("model",),
+            )
+            b_val = 256
+            e_loc = 256 // world_size
+            o_in = 8192 // world_size
+            qkv_c, gate_c = (640, 256) if world_size == 16 else (1280, 1024)
+            num_rep, num_pg = 2, 32 * b_val
+            vecs_w = sum(w for _, _, w in b2_k2.step_c_vecs_f32_layout(pre_cols=2048, post_cols=4096, qkv_cols=qkv_c, gate_cols=gate_c))
+            _s = jax.ShapeDtypeStruct
+            lay_sh = [
+                _s((o_in, 8192), jnp.float8_e4m3fn), _s((8192, 2048), jnp.float8_e4m3fn),
+                _s((8192, 256), jnp.bfloat16), _s((1, 256), jnp.float32),
+                _s((e_loc, 4096, 8192), jnp.float4_e2m1fn), _s((e_loc, 8, 8192), jnp.bfloat16),
+                _s((e_loc, 4096, 4096), jnp.float4_e2m1fn), _s((e_loc, 8, 4096), jnp.bfloat16),
+                _s((4096, 4096), jnp.float8_e4m3fn),
+                _s((8192, qkv_c), jnp.float8_e4m3fn), _s((8192, gate_c), jnp.float8_e4m3fn),
+                _s((1, vecs_w), jnp.float32),
+                _s((num_rep, 4096, 8192), jnp.float4_e2m1fn), _s((num_rep, 8, 8192), jnp.bfloat16),
+                _s((num_rep, 4096, 4096), jnp.float4_e2m1fn), _s((num_rep, 8, 4096), jnp.bfloat16),
+            ]
+            k2_sh = [
+                _s((1,), jnp.int32), _s((2 * b_val // world_size, 8192), jnp.float32), _s((b_val, o_in), jnp.bfloat16),
+                _s((b_val,), jnp.int32), _s((num_pg,), jnp.int32), _s((b_val + 1,), jnp.int32),
+                _s((b_val + 1,), jnp.int32), _s((3,), jnp.int32),
+                _s((b_val, 2, 128), jnp.float32),
+                _s((num_pg + 4, 128 if kv_bd4 else 512, 1, 4, 128), jnp.float8_e4m3fn),
+                _s((2, 32), jnp.int32), _s((4,), jnp.float32), *lay_sh, *lay_sh,
+            ]
+            cfg_eff = dataclasses.replace(
+                cfg_k2, pair_rs=True, bridge_ag=(world_size == 16) or cfg_k2.bridge_ag
+            )
+            with jax.set_mesh(mesh):
+                sh_a = tuple(_s(x.shape, x.dtype, sharding=NamedSharding(mesh, P())) for x in k2_sh)
+                def _call(*a, _c=cfg_eff):
+                    la, lb = a[12:28], a[28:44]
+                    return b2_k2.b1_moe_b2_rpad_k2_chip_sharded_jax(
+                        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                        *la[:12], a[9], *lb[:12], a[9],
+                        cos_sin_step=a[8], page_indices_b=a[4], distribution_b=a[7],
+                        rep_w1_a=la[12], rep_s1_a=la[13], rep_w2_a=la[14], rep_s2_a=la[15], replica_meta_a=a[10],
+                        rep_w1_b=lb[12], rep_s1_b=lb[13], rep_w2_b=lb[14], rep_s2_b=lb[15], replica_meta_b=a[10],
+                        free_params_a=a[11], free_params_b=a[11], world_size=world_size, replica_cost_mode="tiles",
+                        rpa_sliding_window_a=2048, rpa_k_scale_a=0.1, rpa_v_scale_a=0.1, rpa_mode_str_a=rmode,
+                        rpa_sliding_window_b=None, rpa_k_scale_b=0.1, rpa_v_scale_b=0.1, rpa_mode_str_b=rmode,
+                        kv_pack_bd4=kv_bd4, config=_c,
+                    )[:2]
+                comp = jax.jit(jax.shard_map(_call, mesh=mesh, in_specs=(P(),) * len(sh_a), out_specs=(P(), P()), check_vma=False)).trace(*sh_a).lower(lowering_platforms=("tpu",)).compile()
+                self.assertIn("tpu_custom_call", comp.as_text())
+                return comp.memory_analysis().generated_code_size_in_bytes
+
+        rm16 = "tp16,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4"
+        rm8 = "w8,g4k,foldcol,batch2"
+        with mock.patch.dict(os.environ, {**base_fp8, "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "statx", "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_M": "32"}, clear=True):
+            c_stx16 = v1_mod.default_sparse_decode_config(256, 16, 512)
+            im_3bkt = _compile_k2(16, c_stx16, rm16, True, "tpu7x:2x2x2")
+            im_4bkt = _compile_k2(16, dataclasses.replace(c_stx16, m_buckets=(16, 32, 64, 128)), rm16, True, "tpu7x:2x2x2")
+            self.assertLess(im_3bkt, im_4bkt - 500 * 1024)
+        with mock.patch.dict(os.environ, {**base_fp8, "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "perrow"}, clear=True):
+            _compile_k2(16, v1_mod.default_sparse_decode_config(256, 16, 512), rm16, True, "tpu7x:2x2x2")
+            _compile_k2(8, v1_mod.default_sparse_decode_config(256, 8, 512), rm8, False, "tpu7x:2x2x1")
+
+    def test_w52_pad_mask_and_aot(self):
+        """Verify dec-moe-w52: hoisted valid_tokens pad_mask (Interpret 0-ULP + TPU7x AOT)."""
+        import ast
+        from sglang_tpu.moe.pallas.fused_rs_muse import (
+            fused_decode_routing as rt_mod,
+            fused_decode_sparse as v1_mod,
+        )
+        from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as b2_k2
+
+        for mod in (rt_mod, v1_mod):
+            src = open(mod.__file__).read()
+            tree = ast.parse(src)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                    self.assertFalse(any(a.name == "annotations" for a in node.names))
+
+        try:
+            import jax
+            import jax.numpy as jnp
+            from jax.experimental import pallas as pl
+            from jax.experimental.pallas import tpu as pltpu
+            from jax.experimental.topologies import get_topology_desc
+            from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        except Exception as exc:
+            self.skipTest(f"JAX/Pallas TPU unavailable: {exc}")
+
+        rng = np.random.default_rng(20265201)
+
+        def _run_route(b_sz: int, nv: int | None, free_max: int, r_fast: bool):
+            lg = jnp.asarray(rng.normal(0.0, 1.0, (b_sz, 256)).astype(np.float32))
+            bi = jnp.asarray(rng.normal(0.0, 0.25, (1, 256)).astype(np.float32))
+            if nv is not None and nv < b_sz:
+                lg = lg.at[nv:].set(0.0)
+            nv_arr = None if nv is None else jnp.asarray([nv], jnp.int32)
+            shapes = rt_mod.routing_scratch_shapes(b_sz, 16, topk=8, num_experts=256) + (
+                pltpu.SemaphoreType.DMA,
+            )
+
+            def _kern(*args):
+                if nv_arr is not None:
+                    nv_r, lg_r, bi_r, out_cnt, out_pk, *sc = args
+                    vt = nv_r[0]
+                else:
+                    lg_r, bi_r, out_cnt, out_pk, *sc = args
+                    vt = None
+                rs = rt_mod.RoutingScratch(*sc[: len(rt_mod.RoutingScratch._fields)])
+                sem = sc[-1]
+                rt_mod.route_topk_and_counts_in_kernel(
+                    lg_r,
+                    bi_r,
+                    rs,
+                    sem,
+                    my_owner=jnp.int32(0),
+                    e_per_owner=16,
+                    route_fast=r_fast,
+                    route_chunk_rows=min(b_sz, 32),
+                    min_p_topk=0.84 if free_max > 0 else 0.0,
+                    free_max_rows=free_max,
+                    free_max_w=0.20,
+                    free_min_slot=1,
+                    valid_tokens=vt,
+                )
+                out_cnt[...] = rs.counts_vmem[0:1, :]
+                out_pk[...] = rs.route_pack_vmem[...]
+
+            def _call(l_in, b_in, n_in):
+                return pl.pallas_call(
+                    _kern,
+                    out_shape=(
+                        jax.ShapeDtypeStruct((1, 256), jnp.int32),
+                        jax.ShapeDtypeStruct((b_sz, 128), jnp.int32),
+                    ),
+                    grid_spec=pltpu.PrefetchScalarGridSpec(
+                        num_scalar_prefetch=1 if nv_arr is not None else 0,
+                        grid=(1,),
+                        scratch_shapes=shapes,
+                    ),
+                    interpret=pltpu.InterpretParams(
+                        detect_races=True, uninitialized_memory="nan"
+                    ),
+                )(*(([n_in] if nv_arr is not None else []) + [l_in, b_in]))
+
+            c_o, pk_o = _call(lg, bi, nv_arr)
+            return np.asarray(c_o[0]), np.asarray(pk_o)
+
+        # Deterministic rng reset per pair so unmasked & masked see identical inputs.
+        for b_sz, nv, r_fast in ((64, 40, True), (128, 80, True), (256, 149, True), (256, 149, False)):
+            rng = np.random.default_rng(20265200 + b_sz)
+            c_un, pk_un = _run_route(b_sz, None, 0, r_fast)
+            rng = np.random.default_rng(20265200 + b_sz)
+            c_mk, pk_mk = _run_route(b_sz, nv, 0, r_fast)
+            self.assertEqual(int(c_un.sum()), b_sz * 8)
+            self.assertEqual(int(c_mk.sum()), nv * 8)
+            np.testing.assert_array_equal(pk_mk[:nv], pk_un[:nv])
+            np.testing.assert_array_equal(pk_mk[nv:, :24], 0)
+            # Also verify FREE=ON masks pad rows cleanly without race/NaN.
+            rng = np.random.default_rng(20265200 + b_sz)
+            c_fr, pk_fr = _run_route(b_sz, nv, 10, r_fast)
+            self.assertLessEqual(int(c_fr.sum()), nv * 8)
+            np.testing.assert_array_equal(pk_fr[nv:, :24], 0)
+
+        # TPU7x AOT compile verification (TP=8 B=128 + TP=16 B=256) with valid_tokens wired.
+        for topo, ws, b_val, rmode, bd4 in (
+            ("tpu7x:2x2x1", 8, 128, "w8,g4k,foldcol,batch2", False),
+            ("tpu7x:2x2x2", 16, 256, "tp16,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4", True),
+        ):
+            devs = get_topology_desc(topo, platform="tpu").devices
+            if len(devs) < ws:
+                continue
+            mesh = Mesh(
+                np.array(sorted(devs, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))[:ws]),
+                ("model",),
+            )
+            cfg = v1_mod.default_sparse_decode_config(b_val, ws, 512)
+            _s = jax.ShapeDtypeStruct
+            e_loc = 256 // ws
+            sc = v1_mod.build_muse_sparse_scratch_shapes(
+                ep=ws, batch_size=b_val, scale_block=512,
+                s1_dtype=jnp.bfloat16, s2_dtype=jnp.bfloat16,
+                num_replicas=0, return_sharded=False, config=cfg,
+            )
+            with jax.set_mesh(mesh):
+                in_sh = (
+                    _s((b_val, 256), jnp.float32, sharding=NamedSharding(mesh, P())),
+                    _s((1, 256), jnp.float32, sharding=NamedSharding(mesh, P())),
+                    _s((1, 4096), jnp.bfloat16, sharding=NamedSharding(mesh, P())),
+                    _s((e_loc, 4096 // 8, 8192), jnp.uint32, sharding=NamedSharding(mesh, P())),
+                    _s((e_loc, 8, 8192), jnp.bfloat16, sharding=NamedSharding(mesh, P())),
+                    _s((e_loc, 4096 // 8, 4096), jnp.uint32, sharding=NamedSharding(mesh, P())),
+                    _s((e_loc, 8, 4096), jnp.bfloat16, sharding=NamedSharding(mesh, P())),
+                    _s((1,), jnp.int32, sharding=NamedSharding(mesh, P())),
+                )
+
+                def _aot_k(nv_r, l_r, b_r, n_r, w1_r, s1_r, w2_r, s2_r, out_r, *rest):
+                    r_sc = rt_mod.RoutingScratch(*rest[: len(rt_mod.RoutingScratch._fields)])
+                    idx = len(rt_mod.RoutingScratch._fields)
+                    w1_b, s1_b, w2_b, s2_b, w1_s, w2_s, m_s = rest[idx : idx + 7]
+                    g_b = rest[idx + 12]
+                    ac3 = rest[idx + 13]
+                    v1_mod.plan_and_prime_muse_sparse_from_vmem(
+                        jnp.int32(0), l_r, b_r, n_r, w1_r, s1_r, w2_r, s2_r,
+                        d_scratch=None, r_scratch=r_sc,
+                        w1_buf=w1_b, s1_buf=s1_b, w2_buf=w2_b, s2_buf=s2_b,
+                        w1_sem=w1_s, w2_sem=w2_s, misc_sem=m_s,
+                        gain_f32_buf=g_b, accum_3d=ac3, io_3d_buf=rest[idx + 8],
+                        ep=ws, batch_size=b_val, scale_block=512, num_replicas=0,
+                        replica_cost_mode="tiles", cfg=cfg, zero_and_pack=False,
+                        valid_tokens=nv_r[0],
+                    )
+                    out_r[...] = r_sc.counts_vmem[0:1, :]
+
+                def _run_aot(l_a, b_a, n_a, w1_a, s1_a, w2_a, s2_a, nv_a):
+                    return pl.pallas_call(
+                        _aot_k,
+                        out_shape=_s((1, 256), jnp.int32),
+                        grid_spec=pltpu.PrefetchScalarGridSpec(
+                            num_scalar_prefetch=1,
+                            grid=(1,),
+                            in_specs=[
+                                pl.BlockSpec(memory_space=pltpu.VMEM),
+                                pl.BlockSpec(memory_space=pltpu.VMEM),
+                                pl.BlockSpec(memory_space=pltpu.VMEM),
+                                pl.BlockSpec(memory_space=pltpu.HBM),
+                                pl.BlockSpec(memory_space=pltpu.HBM),
+                                pl.BlockSpec(memory_space=pltpu.HBM),
+                                pl.BlockSpec(memory_space=pltpu.HBM),
+                            ],
+                            out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+                            scratch_shapes=sc,
+                        ),
+                    )(nv_a, l_a, b_a, n_a, w1_a, s1_a, w2_a, s2_a)
+
+                comp = jax.jit(jax.shard_map(_run_aot, mesh=mesh, in_specs=(P(),) * len(in_sh), out_specs=P(), check_vma=False)).trace(*in_sh).lower(lowering_platforms=("tpu",)).compile()
+                self.assertIn("tpu_custom_call", comp.as_text())
+
+
+    def test_w53_ep16_perrow_3bkt_and_b128_w4a8_u2(self):
+        """Verify dec-moe-w53: EP=16 perrow (16, 64, 128), B=128 W4A8 u2+nc1024, and EP=16 B=128 tm64."""
+        import dataclasses
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+        from sglang_tpu.moe.pallas.fused_rs_muse import fused_decode_sparse as v1_mod
+        from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as b2_k2
+
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("SGLANG_TPU_")}
+        base_fp8 = {
+            **clean_env,
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "32",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+        }
+        for mode in ("perrow", "statx"):
+            with mock.patch.dict(os.environ, {**base_fp8, "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": mode}, clear=True):
+                c128_8 = v1_mod.default_sparse_decode_config(128, 8, 512)
+                c128_16 = v1_mod.default_sparse_decode_config(128, 16, 512)
+                c256_8 = v1_mod.default_sparse_decode_config(256, 8, 512)
+                c256_16 = v1_mod.default_sparse_decode_config(256, 16, 512)
+                self.assertTrue(c128_8.strip_unroll_2x and not c128_8.unroll_strips)
+                self.assertFalse(c128_8.k512_chain)
+                self.assertTrue(c128_8.fast_gs)
+                self.assertIs(c128_8.nc1024_small_m, True)
+                self.assertEqual((c128_8.tile_m, c128_8.m_buckets), (32, (16, 32)))
+                self.assertTrue(c128_16.strip_unroll_2x and not c128_16.unroll_strips)
+                self.assertTrue(c128_16.k512_chain and c128_16.fast_gs)
+                self.assertIs(c128_16.nc1024_small_m, True)
+                self.assertEqual((c128_16.tile_m, c128_16.m_buckets), (64, (16, 32, 64)))
+                self.assertTrue(c256_8.unroll_strips and not c256_8.strip_unroll_2x and not c256_8.k512_chain and not c256_8.fast_gs)
+                self.assertIsNone(c256_8.nc1024_small_m)
+                self.assertEqual(c256_8.m_buckets, (16, 32, 64, 128))
+                self.assertTrue(c256_16.k512_chain and c256_16.fast_gs)
+                self.assertEqual(c256_16.m_buckets, (16, 64, 128))
+
+        with mock.patch.dict(os.environ, base_fp8, clear=True):
+            leg128 = v1_mod.default_sparse_decode_config(128, 16, 512)
+            self.assertTrue(leg128.unroll_strips and not leg128.strip_unroll_2x)
+            self.assertIsNone(leg128.nc1024_small_m)
+            self.assertEqual((leg128.tile_m, leg128.m_buckets), (32, (16, 32)))
+
+        try:
+            import jax
+            import jax.numpy as jnp
+            from jax.experimental import pallas as pl
+            from jax.experimental.pallas import tpu as pltpu
+            from jax.experimental.topologies import get_topology_desc
+            from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        except Exception as exc:
+            self.skipTest(f"JAX/Pallas TPU unavailable: {exc}")
+
+        interp_p = pltpu.InterpretParams(
+            dma_execution_mode="on_wait",
+            detect_races=True,
+            **({"uninitialized_memory": "nan"} if "uninitialized_memory" in pltpu.InterpretParams.__annotations__ else {}),
+        )
+        # 2. Race-detected Interpret parity on perrow W4A8 K512 + nc_split512 across m=16, 32, 64.
+        rng = np.random.default_rng(20261253)
+        h_dim, sb = 4096, 512
+        w_u32 = jnp.asarray(rng.integers(0, 0xFFFFFFFF, size=(h_dim // 4, 1024), dtype=np.uint32))
+        s_bf = jnp.asarray(rng.uniform(0.01, 0.05, size=(h_dim // sb, 1024)), jnp.bfloat16)
+        for m_rows in (16, 32, 64):
+            x_3d = jnp.asarray(rng.normal(0.0, 1.0, size=(m_rows, 32, 128)), jnp.bfloat16)
+
+            def _run_gmm(nc_split: bool):
+                def _k(x3_r, w_r, s_r, out_r, fp8_r, sc_r):
+                    v1_mod._prequant_lhs_row(
+                        x3_r, fp8_r, sc_r, m_rows, x_is_3d=True, write_sc=True
+                    )
+                    out_r[...] = v1_mod._fp4_gmm_chunked(
+                        fp8_r, w_r, s_r, m_rows, h_dim, 0, 1024, True, sb,
+                        lhs_sc_ref=sc_r, hoist_scales=True, nc_split512=nc_split,
+                        k512_chain=True, hoist_x_m16=(m_rows <= 16), skip_x_sc=True,
+                    )
+
+                buf = io.StringIO()
+                with redirect_stdout(buf), redirect_stderr(buf):
+                    arr = pl.pallas_call(
+                        _k,
+                        out_shape=jax.ShapeDtypeStruct((m_rows, 1024), jnp.float32),
+                        in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)] * 3,
+                        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+                        scratch_shapes=[
+                            pltpu.VMEM((max(32, m_rows), h_dim), jnp.float8_e4m3fn),
+                            pltpu.VMEM((m_rows, 128), jnp.float32),
+                        ],
+                        interpret=interp_p,
+                    )(x_3d, w_u32, s_bf)
+                self.assertNotIn("RACE DETECTED", buf.getvalue())
+                return np.asarray(arr, np.float32)
+
+            np.testing.assert_allclose(_run_gmm(True), _run_gmm(False), rtol=0, atol=0)
+
+        def _compile_k2(world_size: int, b_val: int, cfg_k2, rmode: str, kv_bd4: bool, topo: str):
+            devs = get_topology_desc(topo, platform="tpu").devices
+            if len(devs) < world_size:
+                self.skipTest(f"{topo} unavailable")
+            mesh = Mesh(
+                np.array(sorted(devs, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))[:world_size]),
+                ("model",),
+            )
+            e_loc = 256 // world_size
+            o_in = 8192 // world_size
+            qkv_c, gate_c = (640, 256) if world_size == 16 else (1280, 1024)
+            num_rep, num_pg = 2, 16 * b_val
+            vecs_w = sum(w for _, _, w in b2_k2.step_c_vecs_f32_layout(pre_cols=2048, post_cols=4096, qkv_cols=qkv_c, gate_cols=gate_c))
+            _s = jax.ShapeDtypeStruct
+            lay_sh = [
+                _s((o_in, 8192), jnp.float8_e4m3fn), _s((8192, 2048), jnp.float8_e4m3fn),
+                _s((8192, 256), jnp.bfloat16), _s((1, 256), jnp.float32),
+                _s((e_loc, 4096, 8192), jnp.float4_e2m1fn), _s((e_loc, 8, 8192), jnp.bfloat16),
+                _s((e_loc, 4096, 4096), jnp.float4_e2m1fn), _s((e_loc, 8, 4096), jnp.bfloat16),
+                _s((4096, 4096), jnp.float8_e4m3fn),
+                _s((8192, qkv_c), jnp.float8_e4m3fn), _s((8192, gate_c), jnp.float8_e4m3fn),
+                _s((1, vecs_w), jnp.float32),
+                _s((num_rep, 4096, 8192), jnp.float4_e2m1fn), _s((num_rep, 8, 8192), jnp.bfloat16),
+                _s((num_rep, 4096, 4096), jnp.float4_e2m1fn), _s((num_rep, 8, 4096), jnp.bfloat16),
+            ]
+            k2_sh = [
+                _s((1,), jnp.int32), _s((2 * b_val // world_size, 8192), jnp.float32), _s((b_val, o_in), jnp.bfloat16),
+                _s((b_val,), jnp.int32), _s((num_pg,), jnp.int32), _s((b_val + 1,), jnp.int32),
+                _s((b_val + 1,), jnp.int32), _s((3,), jnp.int32),
+                _s((b_val, 2, 128), jnp.float32),
+                _s((num_pg + 4, 128 if kv_bd4 else 512, 1, 4, 128), jnp.float8_e4m3fn),
+                _s((2, 32), jnp.int32), _s((4,), jnp.float32), *lay_sh, *lay_sh,
+            ]
+            cfg_eff = dataclasses.replace(
+                cfg_k2, pair_rs=True, bridge_ag=(world_size == 16) or cfg_k2.bridge_ag
+            )
+            with jax.set_mesh(mesh):
+                sh_a = tuple(_s(x.shape, x.dtype, sharding=NamedSharding(mesh, P())) for x in k2_sh)
+                def _call(*a, _c=cfg_eff):
+                    la, lb = a[12:28], a[28:44]
+                    return b2_k2.b1_moe_b2_rpad_k2_chip_sharded_jax(
+                        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                        *la[:12], a[9], *lb[:12], a[9],
+                        cos_sin_step=a[8], page_indices_b=a[4], distribution_b=a[7],
+                        rep_w1_a=la[12], rep_s1_a=la[13], rep_w2_a=la[14], rep_s2_a=la[15], replica_meta_a=a[10],
+                        rep_w1_b=lb[12], rep_s1_b=lb[13], rep_w2_b=lb[14], rep_s2_b=lb[15], replica_meta_b=a[10],
+                        free_params_a=a[11], free_params_b=a[11], world_size=world_size, replica_cost_mode="tiles",
+                        rpa_sliding_window_a=2048, rpa_k_scale_a=0.1, rpa_v_scale_a=0.1, rpa_mode_str_a=rmode,
+                        rpa_sliding_window_b=None, rpa_k_scale_b=0.1, rpa_v_scale_b=0.1, rpa_mode_str_b=rmode,
+                        kv_pack_bd4=kv_bd4, config=_c,
+                    )[:2]
+                comp = jax.jit(jax.shard_map(_call, mesh=mesh, in_specs=(P(),) * len(sh_a), out_specs=(P(), P()), check_vma=False)).trace(*sh_a).lower(lowering_platforms=("tpu",)).compile()
+                self.assertIn("tpu_custom_call", comp.as_text())
+                return comp.memory_analysis().generated_code_size_in_bytes
+
+        rm16 = "tp16,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4"
+        rm8 = "w8,g4k,foldcol,batch2"
+        with mock.patch.dict(os.environ, {**base_fp8, "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "perrow"}, clear=True):
+            _compile_k2(8, 128, v1_mod.default_sparse_decode_config(128, 8, 512), rm8, False, "tpu7x:2x2x1")
+            _compile_k2(16, 128, v1_mod.default_sparse_decode_config(128, 16, 512), rm16, True, "tpu7x:2x2x2")
+            im256_16 = _compile_k2(16, 256, v1_mod.default_sparse_decode_config(256, 16, 512), rm16, True, "tpu7x:2x2x2")
+            self.assertLess(im256_16, 10 * 1024 * 1024)
+
+    def test_w54_p0_ep8_ep16_k512_b64_unroll_and_fast_gs(self):
+        """Verify dec-moe-w54: k512_chain=EP16 B>=128, EP=16 B=64 compact (16,32), EP=8 B=256 W4A8 unroll, and fast_gs rows_per_rank<=16."""
+        import dataclasses
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+        from sglang_tpu.moe.pallas.fused_rs_muse import fused_decode_sparse as v1_mod
+        from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as b2_k2
+
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("SGLANG_TPU_")}
+        base_bf16 = {
+            **clean_env,
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+        }
+        # 1. Exact k512_chain, fast_gs, m_buckets, and unroll_strips policy across EP={8,16} x B={64,128,256}.
+        with mock.patch.dict(os.environ, base_bf16, clear=True):
+            b64_8 = v1_mod.default_sparse_decode_config(64, 8, 512)
+            b64_16 = v1_mod.default_sparse_decode_config(64, 16, 512)
+            b128_8 = v1_mod.default_sparse_decode_config(128, 8, 512)
+            b128_16 = v1_mod.default_sparse_decode_config(128, 16, 512)
+            b256_8 = v1_mod.default_sparse_decode_config(256, 8, 512)
+            b256_16 = v1_mod.default_sparse_decode_config(256, 16, 512)
+            for c_sm in (b64_8, b64_16):
+                self.assertFalse(c_sm.k512_chain or c_sm.fast_gs or c_sm.unroll_strips)
+                self.assertEqual(c_sm.m_buckets, (16, 32))
+            self.assertFalse(b128_8.k512_chain or b256_8.k512_chain)
+            self.assertTrue(b128_8.fast_gs and not b256_8.fast_gs)
+            self.assertTrue(b128_16.k512_chain and b256_16.k512_chain)
+            self.assertTrue(b128_16.fast_gs and b256_16.fast_gs)
+
+        for mode in ("statx", "perrow"):
+            fp8_env = {
+                **base_bf16,
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": mode,
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "32",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_M": "64",
+            }
+            with mock.patch.dict(os.environ, fp8_env, clear=True):
+                p8_128 = v1_mod.default_sparse_decode_config(128, 8, 512)
+                p8_256 = v1_mod.default_sparse_decode_config(256, 8, 512)
+                p16_128 = v1_mod.default_sparse_decode_config(128, 16, 512)
+                p16_256 = v1_mod.default_sparse_decode_config(256, 16, 512)
+                self.assertTrue(p8_128.strip_unroll_2x and not p8_128.unroll_strips and not p8_128.k512_chain and p8_128.fast_gs)
+                self.assertTrue(p8_256.unroll_strips and not p8_256.strip_unroll_2x and not p8_256.k512_chain and not p8_256.fast_gs)
+                self.assertIsNone(p8_256.nc1024_small_m)
+                self.assertTrue(p16_128.strip_unroll_2x and not p16_128.unroll_strips and p16_128.k512_chain and p16_128.fast_gs)
+                self.assertTrue(p16_256.strip_unroll_2x and not p16_256.unroll_strips and p16_256.k512_chain and p16_256.fast_gs)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                **base_bf16,
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_K512_CHAIN": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS": "1",
+            },
+            clear=True,
+        ):
+            ov = v1_mod.default_sparse_decode_config(256, 8, 512)
+            self.assertTrue(ov.k512_chain and ov.fast_gs)
+
+        try:
+            import jax
+            import jax.numpy as jnp
+            from jax.experimental import pallas as pl
+            from jax.experimental.pallas import tpu as pltpu
+            from jax.experimental.topologies import get_topology_desc
+            from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        except Exception as exc:
+            self.skipTest(f"JAX/Pallas TPU unavailable: {exc}")
+
+        interp_p = pltpu.InterpretParams(
+            dma_execution_mode="on_wait",
+            detect_races=True,
+            **({"uninitialized_memory": "nan"} if "uninitialized_memory" in pltpu.InterpretParams.__annotations__ else {}),
+        )
+        # 2. Race-detected Interpret parity for fast_gs pack+gather+scatter at B=128 with replicas.
+        rng = np.random.default_rng(20261254)
+        b_sz = 128
+        x3_np = rng.normal(0.0, 0.25, size=(b_sz, 32, 128)).astype(np.float32)
+        pk_ids_np = rng.permutation(b_sz).astype(np.int32)
+        pk_w_np = rng.uniform(0.1, 0.9, size=(b_sz,)).astype(np.float32)
+
+        def _run_gs(use_fgs: bool):
+            def _k(x3_r, pid_r, pw_r, out_r, io_r, acc_r):
+                acc_r[0:b_sz, :, :] = jnp.zeros((b_sz, 32, 128), jnp.float32)
+                if use_fgs:
+                    acc_r[b_sz : b_sz + 1, :, :] = jnp.zeros((1, 32, 128), jnp.float32)
+                for r0 in range(0, 32, 8):
+                    rows_ = [x3_r[pl.ds(pid_r[r0 + s], 1), :, :] for s in range(8)]
+                    io_r[pl.ds(r0, 8), :, :] = jnp.concatenate(rows_, axis=0)
+                for s in range(8):
+                    valid_s = s < 5
+                    tok = jnp.where(valid_s, pid_r[s], jnp.int32(b_sz) if use_fgs else pid_r[0])
+                    w = jnp.where(valid_s, pw_r[s], jnp.float32(0.0))
+                    acc_r[pl.ds(tok, 1), :, :] = acc_r[pl.ds(tok, 1), :, :] + io_r[s : s + 1, :, :].astype(jnp.float32) * w
+                out_r[...] = acc_r[0:b_sz, :, :]
+
+            buf = io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(buf):
+                arr = pl.pallas_call(
+                    _k,
+                    out_shape=jax.ShapeDtypeStruct((b_sz, 32, 128), jnp.float32),
+                    in_specs=[
+                        pl.BlockSpec(memory_space=pltpu.VMEM),
+                        pl.BlockSpec(memory_space=pltpu.SMEM),
+                        pl.BlockSpec(memory_space=pltpu.SMEM),
+                    ],
+                    out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+                    scratch_shapes=[
+                        pltpu.VMEM((32, 32, 128), jnp.bfloat16),
+                        pltpu.VMEM((b_sz + (1 if use_fgs else 0), 32, 128), jnp.float32),
+                    ],
+                    interpret=interp_p,
+                )(jnp.asarray(x3_np, jnp.bfloat16), jnp.asarray(pk_ids_np), jnp.asarray(pk_w_np))
+            self.assertNotIn("RACE DETECTED", buf.getvalue())
+            return np.asarray(arr, np.float32)
+
+        np.testing.assert_allclose(_run_gs(True), _run_gs(False), rtol=0, atol=0)
+
+        # 3. TPU7x K2 AOT compile + IMEM guard for fixed EP=16 B=64, EP=8 B=256 STATX, and fast_gs B=128/256.
+        def _compile_k2(world_size: int, b_val: int, cfg_k2, rmode: str, kv_bd4: bool, topo: str):
+            devs = get_topology_desc(topo, platform="tpu").devices
+            if len(devs) < world_size:
+                self.skipTest(f"{topo} unavailable")
+            mesh = Mesh(
+                np.array(sorted(devs, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))[:world_size]),
+                ("model",),
+            )
+            e_loc = 256 // world_size
+            o_in = 8192 // world_size
+            qkv_c, gate_c = (640, 256) if world_size == 16 else (1280, 1024)
+            num_rep, num_pg = 2, 16 * b_val
+            vecs_w = sum(w for _, _, w in b2_k2.step_c_vecs_f32_layout(pre_cols=2048, post_cols=4096, qkv_cols=qkv_c, gate_cols=gate_c))
+            _s = jax.ShapeDtypeStruct
+            lay_sh = [
+                _s((o_in, 8192), jnp.float8_e4m3fn), _s((8192, 2048), jnp.float8_e4m3fn),
+                _s((8192, 256), jnp.bfloat16), _s((1, 256), jnp.float32),
+                _s((e_loc, 4096, 8192), jnp.float4_e2m1fn), _s((e_loc, 8, 8192), jnp.bfloat16),
+                _s((e_loc, 4096, 4096), jnp.float4_e2m1fn), _s((e_loc, 8, 4096), jnp.bfloat16),
+                _s((4096, 4096), jnp.float8_e4m3fn),
+                _s((8192, qkv_c), jnp.float8_e4m3fn), _s((8192, gate_c), jnp.float8_e4m3fn),
+                _s((1, vecs_w), jnp.float32),
+                _s((num_rep, 4096, 8192), jnp.float4_e2m1fn), _s((num_rep, 8, 8192), jnp.bfloat16),
+                _s((num_rep, 4096, 4096), jnp.float4_e2m1fn), _s((num_rep, 8, 4096), jnp.bfloat16),
+            ]
+            k2_sh = [
+                _s((1,), jnp.int32), _s((2 * b_val // world_size, 8192), jnp.float32), _s((b_val, o_in), jnp.bfloat16),
+                _s((b_val,), jnp.int32), _s((num_pg,), jnp.int32), _s((b_val + 1,), jnp.int32),
+                _s((b_val + 1,), jnp.int32), _s((3,), jnp.int32),
+                _s((b_val, 2, 128), jnp.float32),
+                _s((num_pg + 4, 128 if kv_bd4 else 512, 1, 4, 128), jnp.float8_e4m3fn),
+                _s((2, 32), jnp.int32), _s((4,), jnp.float32), *lay_sh, *lay_sh,
+            ]
+            cfg_eff = dataclasses.replace(
+                cfg_k2, pair_rs=True, bridge_ag=(world_size == 16) or cfg_k2.bridge_ag
+            )
+            with jax.set_mesh(mesh):
+                sh_a = tuple(_s(x.shape, x.dtype, sharding=NamedSharding(mesh, P())) for x in k2_sh)
+                def _call(*a, _c=cfg_eff):
+                    la, lb = a[12:28], a[28:44]
+                    return b2_k2.b1_moe_b2_rpad_k2_chip_sharded_jax(
+                        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                        *la[:12], a[9], *lb[:12], a[9],
+                        cos_sin_step=a[8], page_indices_b=a[4], distribution_b=a[7],
+                        rep_w1_a=la[12], rep_s1_a=la[13], rep_w2_a=la[14], rep_s2_a=la[15], replica_meta_a=a[10],
+                        rep_w1_b=lb[12], rep_s1_b=lb[13], rep_w2_b=lb[14], rep_s2_b=lb[15], replica_meta_b=a[10],
+                        free_params_a=a[11], free_params_b=a[11], world_size=world_size, replica_cost_mode="tiles",
+                        rpa_sliding_window_a=2048, rpa_k_scale_a=0.1, rpa_v_scale_a=0.1, rpa_mode_str_a=rmode,
+                        rpa_sliding_window_b=None, rpa_k_scale_b=0.1, rpa_v_scale_b=0.1, rpa_mode_str_b=rmode,
+                        kv_pack_bd4=kv_bd4, config=_c,
+                    )[:2]
+                comp = jax.jit(jax.shard_map(_call, mesh=mesh, in_specs=(P(),) * len(sh_a), out_specs=(P(), P()), check_vma=False)).trace(*sh_a).lower(lowering_platforms=("tpu",)).compile()
+                self.assertIn("tpu_custom_call", comp.as_text())
+                return comp.memory_analysis().generated_code_size_in_bytes
+
+        rm16 = "tp16,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4"
+        rm8 = "w8,g4k,foldcol,batch2"
+        with mock.patch.dict(os.environ, base_bf16, clear=True):
+            c64_16 = v1_mod.default_sparse_decode_config(64, 16, 512)
+            im64_16 = _compile_k2(16, 64, c64_16, rm16, True, "tpu7x:2x2x2")
+            im64_w53_b64 = _compile_k2(
+                16,
+                64,
+                dataclasses.replace(c64_16, m_buckets=(8, 16, 32), unroll_strips=True),
+                rm16,
+                True,
+                "tpu7x:2x2x2",
+            )
+            self.assertLess(im64_16, 8 * 1024 * 1024)
+            self.assertLess(im64_16, im64_w53_b64 - 1500 * 1024)
+            _compile_k2(8, 64, v1_mod.default_sparse_decode_config(64, 8, 512), rm8, False, "tpu7x:2x2x1")
+        with mock.patch.dict(os.environ, {**base_bf16, "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1", "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "statx", "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_M": "128"}, clear=True):
+            _compile_k2(8, 256, v1_mod.default_sparse_decode_config(256, 8, 512), rm8, False, "tpu7x:2x2x1")
+        with mock.patch.dict(os.environ, {**base_bf16, "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1", "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "perrow", "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "32"}, clear=True):
+            _compile_k2(8, 128, v1_mod.default_sparse_decode_config(128, 8, 512), rm8, False, "tpu7x:2x2x1")
+            _compile_k2(16, 256, v1_mod.default_sparse_decode_config(256, 16, 512), rm16, True, "tpu7x:2x2x2")
 
 
 if __name__ == "__main__":

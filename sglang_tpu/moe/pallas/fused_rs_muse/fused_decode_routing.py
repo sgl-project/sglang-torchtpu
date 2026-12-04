@@ -830,6 +830,7 @@ def _route_vertical_lane_parallel(
     free_rank_cap: int = 0,
     free_tail_rows: int = 0,
     free_tail_w: float = 0.0,
+    valid_tokens: jax.Array | int | None = None,
 ) -> None:
     """Zero-cross-lane-butterfly, 0.0-ULP bit-exact VPU router for E == 256.
 
@@ -863,6 +864,11 @@ def _route_vertical_lane_parallel(
     bias_row = bias_ref[...].reshape(1, num_experts).astype(jnp.float32)
     neg_inf = jnp.float32(-jnp.inf)
     e_base = lax.broadcasted_iota(jnp.int32, (64, 128), 0)
+    col_iota_128 = (
+        lax.broadcasted_iota(jnp.int32, (1, 128), 1)
+        if valid_tokens is not None
+        else None
+    )
     row16 = lax.broadcasted_iota(jnp.int32, (16, 128), 0)
     first_T = jnp.broadcast_to(first, (1, 128))
     last_excl_T = jnp.broadcast_to(last_excl, (1, 128))
@@ -974,6 +980,9 @@ def _route_vertical_lane_parallel(
         keep_flags = _filter_topk_keep_flags(
             slot_ws, route_eps=route_eps, min_p_topk=eff_min_p, topk=topk
         )
+        if col_iota_128 is not None:
+            valid_tok = col_iota_128 < (jnp.int32(valid_tokens) - jnp.int32(t0))
+            keep_flags = [k & valid_tok for k in keep_flags]
 
         ht0 = jnp.zeros((64, 128), dtype=jnp.bool_)
         ht1 = jnp.zeros((64, 128), dtype=jnp.bool_)
@@ -1319,6 +1328,7 @@ def route_topk_and_counts_in_kernel(
     free_rank_cap: int = 0,
     free_tail_rows: int = 0,
     free_tail_w: float = 0.0,
+    valid_tokens: jax.Array | int | None = None,
 ) -> None:
     """VPU-filtered top-k routing compacting local-candidate hits per token in VREGs.
 
@@ -1374,6 +1384,7 @@ def route_topk_and_counts_in_kernel(
             free_rank_cap=free_rank_cap,
             free_tail_rows=free_tail_rows,
             free_tail_w=free_tail_w,
+            valid_tokens=valid_tokens,
         )
         return
     use_tail_cap = free_rank_cap > 0 and free_tail_rows > 0 and free_tail_w > 0.0
@@ -1418,6 +1429,11 @@ def route_topk_and_counts_in_kernel(
     bias_row = bias_ref[...].reshape(1, num_experts).astype(jnp.float32)
     e_iota = lax.broadcasted_iota(jnp.int32, (rb, num_experts), 1)
     col128 = lax.broadcasted_iota(jnp.int32, (rb, 128), 1)
+    row_iota_fb = (
+        lax.broadcasted_iota(jnp.int32, (rb, 1), 0)
+        if valid_tokens is not None
+        else None
+    )
     counts_init = jnp.zeros((1, num_experts), jnp.int32)
     neg_inf = jnp.float32(-jnp.inf)
 
@@ -1445,6 +1461,9 @@ def route_topk_and_counts_in_kernel(
                 route_eps=route_eps,
                 min_p_topk=eff_min_p_fb,
             )
+            if row_iota_fb is not None:
+                v_row = row_iota_fb < (jnp.int32(valid_tokens) - jnp.int32(r0))
+                kf = [k & v_row for k in kf]
             df = _droppable_flags_for_chunk(
                 sw,
                 kf,
@@ -1614,6 +1633,9 @@ def route_topk_and_counts_in_kernel(
                     route_eps=route_eps,
                     min_p_topk=eff_min_p_fb,
                 )
+                if row_iota_fb is not None:
+                    v_row = row_iota_fb < (jnp.int32(valid_tokens) - jnp.int32(r0))
+                    kf = [k & v_row for k in kf]
                 df = _droppable_flags_for_chunk(
                     sw,
                     kf,
@@ -1680,6 +1702,9 @@ def route_topk_and_counts_in_kernel(
                 route_eps=route_eps,
                 min_p_topk=eff_min_p_fb,
             )
+            if row_iota_fb is not None:
+                v_row = row_iota_fb < (jnp.int32(valid_tokens) - jnp.int32(r0))
+                keep_flags = [k & v_row for k in keep_flags]
             if has_free_fb:
                 drop_flags = _droppable_flags_for_chunk(
                     slot_ws,
@@ -1844,7 +1869,9 @@ def route_topk_and_counts_in_kernel(
                     jnp.where(pick, scores, 0.0), axis=1, keepdims=True
                 )
                 valid = w_slot > 0.0
-                hit = jnp.logical_or(hit, jnp.logical_and(pick, scores > 0.0))
+                if row_iota_fb is not None:
+                    valid = valid & (row_iota_fb < (jnp.int32(valid_tokens) - jnp.int32(r0)))
+                hit = jnp.logical_or(hit, jnp.logical_and(pick, valid & (scores > 0.0)))
                 w_all_8 = jnp.where(col128 == slot, w_slot, w_all_8)
 
                 cand_slot = jnp.where(
@@ -1946,7 +1973,9 @@ def route_topk_and_counts_in_kernel(
                     jnp.where(pick, scores, 0.0), axis=1, keepdims=True
                 )
                 valid = w_slot > 0.0
-                hit = jnp.logical_or(hit, jnp.logical_and(pick, scores > 0.0))
+                if row_iota_fb is not None:
+                    valid = valid & (row_iota_fb < (jnp.int32(valid_tokens) - jnp.int32(r0)))
+                hit = jnp.logical_or(hit, jnp.logical_and(pick, valid & (scores > 0.0)))
                 w_all_8 = jnp.where(col128 == slot, w_slot, w_all_8)
 
                 is_home = jnp.logical_and(

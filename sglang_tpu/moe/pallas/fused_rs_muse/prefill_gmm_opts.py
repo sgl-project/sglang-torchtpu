@@ -2213,14 +2213,18 @@ def _pallas_prefill_chipmate_2slot_route(
         loads_s = next(it)
         tiles_s = next(it)
         used_s = next(it)
-        n_moves_s = next(it)
-        m_src_s = next(it)
-        m_dst_s = next(it)
-        m_lo_s = next(it)
-        m_hi_s = next(it)
+        n_w_s = next(it)
+        w_src_s = next(it)
+        w_dst_s = next(it)
+        n_s_s = next(it)
+        s_src_s = next(it)
+        s_dst_s = next(it)
+        s_lo_s = next(it)
+        s_hi_s = next(it)
         blk_cnt_v = next(it) if chipmate_mode == "split" else None
 
-        n_moves_s[0] = jnp.int32(0)
+        n_w_s[0] = jnp.int32(0)
+        n_s_s[0] = jnp.int32(0)
 
         @pl.loop(0, ep_size)
         def _init_ranks(r):
@@ -2341,12 +2345,23 @@ def _pallas_prefill_chipmate_2slot_route(
                 ):
                     src_vid = _hi * jnp.int32(e_final) + _cs
                     dst_vid = _lo * jnp.int32(e_final) + jnp.int32(e_in + _rnd)
-                    mi = n_moves_s[0]
-                    m_src_s[mi] = src_vid
-                    m_dst_s[mi] = dst_vid
-                    m_lo_s[mi] = _kr
-                    m_hi_s[mi] = jnp.int32(1 << 30)
-                    n_moves_s[0] = mi + jnp.int32(1)
+
+                    @pl.when(_uw)
+                    def _rec_w():
+                        wi = n_w_s[0]
+                        w_src_s[wi] = src_vid
+                        w_dst_s[wi] = dst_vid
+                        n_w_s[0] = wi + jnp.int32(1)
+
+                    @pl.when(~_uw)
+                    def _rec_s():
+                        si = n_s_s[0]
+                        s_src_s[si] = src_vid
+                        s_dst_s[si] = dst_vid
+                        s_lo_s[si] = _kr
+                        s_hi_s[si] = jnp.int32(1 << 30)
+                        n_s_s[0] = si + jnp.int32(1)
+
                     col_b = 3 * _rnd
                     cm_out_ref[_hi, col_b + 0] = _cs
                     cm_out_ref[_lo, col_b + 1] = jnp.int32(1)
@@ -2361,8 +2376,10 @@ def _pallas_prefill_chipmate_2slot_route(
                     )
                     used_s[h_idx] = jnp.int32(1)
 
+        nw = n_w_s[0]
+
         @pl.loop(0, n_blocks // 8)
-        def _map_base(b8):
+        def _map_and_whole(b8):
             r_sl = pl.ds(b8 * 8, 8)
             for c0 in range(0, blk_elems, 128):
                 c_sl = pl.ds(c0, 128)
@@ -2374,82 +2391,79 @@ def _pallas_prefill_chipmate_2slot_route(
                     own = raw // jnp.int32(e_in)
                     sl = raw % jnp.int32(e_in)
                 mapped = own * jnp.int32(e_final) + sl
-                v_out_ref[r_sl, c_sl] = jnp.where(
+                cur = jnp.where(
                     raw >= jnp.int32(num_in_experts),
                     jnp.int32(ep_size * e_final),
                     mapped,
                 )
 
-        @pl.loop(0, n_moves_s[0])
-        def _apply_move(mi):
-            src_vid = m_src_s[mi]
-            dst_vid = m_dst_s[mi]
-            lo_row = m_lo_s[mi]
-            hi_row = m_hi_s[mi]
-            is_whole = (lo_row == 0) & (hi_row >= jnp.int32(1 << 29))
+                def _apply_w(wi, val):
+                    return jnp.where(val == w_src_s[wi], w_dst_s[wi], val)
 
-            @pl.when(is_whole)
-            def _apply_whole():
+                cur = lax.fori_loop(0, nw, _apply_w, cur)
+                v_out_ref[r_sl, c_sl] = cur
+
+        if chipmate_mode == "split":
+            ns = n_s_s[0]
+
+            @pl.loop(0, ns)
+            def _apply_split(si):
+                src_vid = s_src_s[si]
+                dst_vid = s_dst_s[si]
+                lo_row = s_lo_s[si]
+                hi_row = s_hi_s[si]
+
                 @pl.loop(0, n_blocks // 8)
-                def _w_blk(b8):
+                def _c_blk(b8):
                     r_sl = pl.ds(b8 * 8, 8)
+                    acc = jnp.zeros((8, 128), dtype=jnp.int32)
+                    for c0 in range(0, blk_elems, 128):
+                        cur = v_out_ref[r_sl, pl.ds(c0, 128)]
+                        acc = acc + (cur == src_vid).astype(jnp.int32)
+                    rsum = jnp.sum(acc, axis=1, keepdims=True)
+                    blk_cnt_v[r_sl, :] = jnp.broadcast_to(rsum, (8, 128))
+
+                tril_64 = (
+                    lax.broadcasted_iota(jnp.int32, (n_blocks, n_blocks), 0)
+                    >= lax.broadcasted_iota(jnp.int32, (n_blocks, n_blocks), 1)
+                ).astype(jnp.bfloat16)
+                cnt_all = blk_cnt_v[...]
+                lo8 = (cnt_all & jnp.int32(255)).astype(jnp.bfloat16)
+                hi8 = lax.shift_right_logical(cnt_all, jnp.int32(8)).astype(
+                    jnp.bfloat16
+                )
+                cum_lo = jnp.matmul(
+                    tril_64, lo8, preferred_element_type=jnp.float32
+                ).astype(jnp.int32)
+                cum_hi = jnp.matmul(
+                    tril_64, hi8, preferred_element_type=jnp.float32
+                ).astype(jnp.int32)
+                cum_all = lax.shift_left(cum_hi, jnp.int32(8)) + cum_lo
+                mid_all = (cum_all - cnt_all) + lax.shift_right_logical(
+                    cnt_all, jnp.int32(1)
+                )
+                blk_cnt_v[...] = ((mid_all >= lo_row) & (mid_all < hi_row)).astype(
+                    jnp.int32
+                )
+
+                @pl.loop(0, n_blocks // 8)
+                def _s_blk(b8):
+                    r_sl = pl.ds(b8 * 8, 8)
+                    tk = blk_cnt_v[r_sl, :] != 0
                     for c0 in range(0, blk_elems, 128):
                         c_sl = pl.ds(c0, 128)
                         cur = v_out_ref[r_sl, c_sl]
-                        v_out_ref[r_sl, c_sl] = jnp.where(cur == src_vid, dst_vid, cur)
-
-            if chipmate_mode == "split":
-
-                @pl.when(~is_whole)
-                def _apply_split():
-                    @pl.loop(0, n_blocks // 8)
-                    def _c_blk(b8):
-                        r_sl = pl.ds(b8 * 8, 8)
-                        acc = jnp.zeros((8, 128), dtype=jnp.int32)
-                        for c0 in range(0, blk_elems, 128):
-                            cur = v_out_ref[r_sl, pl.ds(c0, 128)]
-                            acc = acc + (cur == src_vid).astype(jnp.int32)
-                        rsum = jnp.sum(acc, axis=1, keepdims=True)
-                        blk_cnt_v[r_sl, :] = jnp.broadcast_to(rsum, (8, 128))
-
-                    tril_64 = (
-                        lax.broadcasted_iota(jnp.int32, (n_blocks, n_blocks), 0)
-                        >= lax.broadcasted_iota(jnp.int32, (n_blocks, n_blocks), 1)
-                    ).astype(jnp.bfloat16)
-                    cnt_all = blk_cnt_v[...]
-                    lo8 = (cnt_all & jnp.int32(255)).astype(jnp.bfloat16)
-                    hi8 = lax.shift_right_logical(cnt_all, jnp.int32(8)).astype(
-                        jnp.bfloat16
-                    )
-                    cum_lo = jnp.matmul(
-                        tril_64, lo8, preferred_element_type=jnp.float32
-                    ).astype(jnp.int32)
-                    cum_hi = jnp.matmul(
-                        tril_64, hi8, preferred_element_type=jnp.float32
-                    ).astype(jnp.int32)
-                    cum_all = lax.shift_left(cum_hi, jnp.int32(8)) + cum_lo
-                    mid_all = (cum_all - cnt_all) + lax.shift_right_logical(
-                        cnt_all, jnp.int32(1)
-                    )
-                    blk_cnt_v[...] = ((mid_all >= lo_row) & (mid_all < hi_row)).astype(
-                        jnp.int32
-                    )
-
-                    @pl.loop(0, n_blocks // 8)
-                    def _s_blk(b8):
-                        r_sl = pl.ds(b8 * 8, 8)
-                        tk = blk_cnt_v[r_sl, :] != 0
-                        for c0 in range(0, blk_elems, 128):
-                            c_sl = pl.ds(c0, 128)
-                            cur = v_out_ref[r_sl, c_sl]
-                            v_out_ref[r_sl, c_sl] = jnp.where(
-                                tk & (cur == src_vid), dst_vid, cur
-                            )
+                        v_out_ref[r_sl, c_sl] = jnp.where(
+                            tk & (cur == src_vid), dst_vid, cur
+                        )
 
     scratch_shapes = [
         pltpu.SMEM((ep_size,), jnp.int32),
         pltpu.SMEM((num_in_experts,), jnp.int32),
         pltpu.SMEM((num_in_experts,), jnp.int32),
+        pltpu.SMEM((1,), jnp.int32),
+        pltpu.SMEM((max_moves,), jnp.int32),
+        pltpu.SMEM((max_moves,), jnp.int32),
         pltpu.SMEM((1,), jnp.int32),
         pltpu.SMEM((max_moves,), jnp.int32),
         pltpu.SMEM((max_moves,), jnp.int32),

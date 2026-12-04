@@ -1363,7 +1363,14 @@ def _run_in_vmem_qkv_epilogue_any(
     fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
     fp8_min = float(jnp.finfo(jnp.float8_e4m3fn).min)
     b_rows = qkv_2d_ref.shape[0]
-    tile_r = 16 if b_rows >= 16 else 8
+    # Unroll tile_r=32/16/8 when non-RoPE or small batch (B<256); reserve tile_r=16
+    # lax.fori_loop for RoPE B>=256 (wins -7.69 us/pair TP=16 B=128 SWA_SWA, -1.41 us/pair FUL_SWA).
+    use_fori_tr16 = bool(has_rope) and (b_rows >= 256) and (b_rows % 16 == 0)
+    tile_r = (
+        16
+        if use_fori_tr16
+        else (32 if (b_rows >= 32 and b_rows % 32 == 0) else (16 if b_rows % 16 == 0 else 8))
+    )
     n_tiles = b_rows // tile_r
     one_trip = (
         jnp.where(distribution_ref[2] >= 0, jnp.int32(1), jnp.int32(0))
@@ -1418,7 +1425,8 @@ def _run_in_vmem_qkv_epilogue_any(
     z_u8 = jnp.zeros((tile_r, 128), jnp.uint8)
 
     def _qkv_tile_step(t_i, _):
-        rs = pl.ds(pl.multiple_of(t_i * tile_r, tile_r), tile_r)
+        b0 = pl.multiple_of(t_i * tile_r, tile_r) if use_fori_tr16 else (t_i * tile_r)
+        rs = pl.ds(b0, tile_r)
         if has_rope:
             cos_128 = cos_sin_vmem_ref[rs, 0, :]
             sin_s128 = cos_sin_vmem_ref[rs, 1, :]
@@ -1475,7 +1483,7 @@ def _run_in_vmem_qkv_epilogue_any(
             kv_out_u32_ref[rs] = kv_u32
         return jnp.int32(0)
 
-    if b_rows <= 64:
+    if not use_fori_tr16:
         for t_i in range(n_tiles):
             _qkv_tile_step(t_i, jnp.int32(0))
         return

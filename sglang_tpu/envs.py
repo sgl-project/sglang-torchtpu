@@ -1168,6 +1168,10 @@ class TpuEnvs:
     # 128-key half-slices per prefix bkv block while keeping sink (bkv=0) and
     # causal tail dense.
     SGLANG_TPU_RPA_V3_PREFILL_TOPK_SLICES = EnvInt(0)
+    # Optional CSV per-Full-attention-layer prefill top-k slice counts (each 0 or
+    # a multiple of 4, e.g. "4,4,4,4,4,16,16,16,16,16,4,4,4,4,4"); empty defers to
+    # SGLANG_TPU_RPA_V3_PREFILL_TOPK_SLICES globally.
+    SGLANG_TPU_RPA_V3_PREFILL_TOPK_PER_LAYER = EnvStr("")
     # Query pooling stride for Stage-1 All-QK scoring (4 = quad, 2 = pair, 1 = full Q).
     SGLANG_TPU_RPA_V3_PREFILL_TOPK_QSTRIDE = EnvInt(2)
     # Use Stage-1 GQA-batched paired-K scorer + in-kernel exact top-k/bitpack (eliminates XLA sort).

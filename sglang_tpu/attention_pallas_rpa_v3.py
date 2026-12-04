@@ -163,6 +163,7 @@ def _invoke_v3_kernel(
     decode_tp16_prepared=False,
     kv_pack_dense2=False,
     kv_pack_bd4=False,
+    topk_slices_override=None,
 ):
     extra = {}
     long_prefill_tiles = False
@@ -639,7 +640,11 @@ def _invoke_v3_kernel(
                 and num_q_tokens >= 512
             ):
                 bkv_sz = 32768
-                if bq_sz > 4096:
+                if bq_sz > 4096 and not (
+                    is_tp16_sq_target
+                    and queries is not None
+                    and "float8_e4m3fn" in str(queries.dtype)
+                ):
                     bq_sz = 4096
             elif (
                 is_lc_full
@@ -836,7 +841,11 @@ def _invoke_v3_kernel(
             and sw2048_fuse_env.get()
         ):
             prefill_opts.add("sw2048_fuse")
-        topk_slices = int(envs.SGLANG_TPU_RPA_V3_PREFILL_TOPK_SLICES.get())
+        topk_slices = (
+            int(topk_slices_override)
+            if topk_slices_override is not None
+            else int(envs.SGLANG_TPU_RPA_V3_PREFILL_TOPK_SLICES.get())
+        )
         topk_qstride = int(envs.SGLANG_TPU_RPA_V3_PREFILL_TOPK_QSTRIDE.get())
         topk_fast_env = getattr(
             envs, "SGLANG_TPU_RPA_V3_PREFILL_TOPK_FAST", None
@@ -913,21 +922,30 @@ def _invoke_v3_kernel(
                 )
                 extra["_prefill_topk_in_kernel"] = True
                 extra["_prefill_topk_gqa_batch"] = (
-                    8 if topk_qstride in (16, 32) else 4
+                    8 if topk_qstride in (16, 32, 64) else 4
                 )
                 base_k_pair = (
                     8
-                    if topk_qstride in (8, 16, 32)
+                    if topk_qstride in (8, 16, 32, 64)
                     else (4 if topk_qstride == 4 else 2)
+                )
+                k_pair_cap = (
+                    16
+                    if (
+                        is_tp16_sq_target
+                        and topk_qstride in (16, 32)
+                        and topk_kpool == 4
+                    )
+                    else 64
                 )
                 extra["_prefill_topk_k_pair"] = (
                     k_pair_val
                     if k_pair_val > 0
-                    else min(64, base_k_pair * topk_kpool)
+                    else min(k_pair_cap, base_k_pair * topk_kpool)
                 )
                 if k1_bq_val > 0:
                     extra["_prefill_topk_k1_bq"] = k1_bq_val
-                elif topk_qstride in (16, 32):
+                elif topk_qstride in (16, 32, 64):
                     extra["_prefill_topk_k1_bq"] = (
                         49152 if is_tp16_sq_target else 24576
                     )
@@ -1145,6 +1163,33 @@ def _skip_decode_spec(spec: RpaKernelSpec) -> RpaKernelSpec:
         op_name=f"{spec.op_name}_skip_decode",
         invoke_kernel=functools.partial(spec.invoke_kernel, skip_decode=True),
     )
+
+
+def _with_topk_slices(spec: RpaKernelSpec, ptk: int) -> RpaKernelSpec:
+    """``spec`` overriding ``_prefill_topk_slices`` for one per-layer setting."""
+    return dataclasses.replace(
+        spec,
+        op_name=f"{spec.op_name}_ptk{int(ptk)}",
+        invoke_kernel=functools.partial(
+            spec.invoke_kernel, topk_slices_override=int(ptk)
+        ),
+    )
+
+
+def _parse_prefill_topk_per_layer() -> tuple[int, ...]:
+    """Parse ``SGLANG_TPU_RPA_V3_PREFILL_TOPK_PER_LAYER`` into validated ints."""
+    raw_env = getattr(envs, "SGLANG_TPU_RPA_V3_PREFILL_TOPK_PER_LAYER", None)
+    raw = raw_env.get().strip() if raw_env is not None else ""
+    if not raw:
+        return ()
+    vals = tuple(int(tok.strip()) for tok in raw.split(",") if tok.strip())
+    for val in vals:
+        if val < 0 or (val > 0 and val % 4 != 0):
+            raise ValueError(
+                "SGLANG_TPU_RPA_V3_PREFILL_TOPK_PER_LAYER values must be 0 or "
+                f"positive multiples of 4; got {vals}"
+            )
+    return vals
 
 
 def _skip_mixed_spec(spec: RpaKernelSpec) -> RpaKernelSpec:
@@ -1387,31 +1432,42 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
             tp16_sq_backend_env is None or tp16_sq_backend_env.get()
         )
         prep_pack = -2 if is_tp16_sq_pool else pack
-        self._prepared_op = (
-            _build_pallas_kernel_op(
-                _wrap_bd4(
-                    _prepared_a3_layout_spec(prep_pack)
-                    if use_rpa_a3_layout
-                    else _prepared_spec(
-                        _fused_out_spec(prep_pack)
-                        if (
-                            (self._fused_out_op is not None or is_tp16_sq_pool)
-                            and not (a3_rpa_out_env is not None and a3_rpa_out_env.get())
-                        )
-                        else RPA_V3_SPEC
-                    )
+        prep_base_spec = _wrap_bd4(
+            _prepared_a3_layout_spec(prep_pack)
+            if use_rpa_a3_layout
+            else _prepared_spec(
+                _fused_out_spec(prep_pack)
+                if (
+                    (self._fused_out_op is not None or is_tp16_sq_pool)
+                    and not (a3_rpa_out_env is not None and a3_rpa_out_env.get())
                 )
+                else RPA_V3_SPEC
             )
-            if (a1_rpa_layout_env is not None and a1_rpa_layout_env.get())
+        )
+        has_prepared = bool(
+            (a1_rpa_layout_env is not None and a1_rpa_layout_env.get())
             and (pack > 1 or is_tp16_sq_pool)
             and self._dcp == 1
-            else None
+        )
+        self._prepared_op = (
+            _build_pallas_kernel_op(prep_base_spec) if has_prepared else None
         )
         self._use_rpa_a3_layout_v2 = bool(
             use_rpa_a3_layout and prefill_mode in _STATIONARY_Q_V2_MODES
         )
         self._allow_compact_2d_tp16 = bool(is_tp16_sq_pool)
+        self._prefill_topk_per_layer = _parse_prefill_topk_per_layer()
+        distinct_ptk = tuple(sorted(set(self._prefill_topk_per_layer)))
+        self._prepared_ops_by_ptk = (
+            {
+                ptk: _build_pallas_kernel_op(_with_topk_slices(prep_base_spec, ptk))
+                for ptk in distinct_ptk
+            }
+            if (has_prepared and distinct_ptk)
+            else {}
+        )
         self._prepared_a3_norm_fp8_ops = {}
+        self._prepared_a3_norm_fp8_ops_by_ptk = {}
         if self._prepared_op is not None and self._use_rpa_a3_layout_v2:
             norm_eps = float(
                 getattr(
@@ -1419,13 +1475,16 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
                 )
             )
             for eps_val in dict.fromkeys((norm_eps, 1e-5)):
-                self._prepared_a3_norm_fp8_ops[(eps_val, 32.0)] = (
-                    _build_pallas_kernel_op(
-                        _wrap_bd4(
-                            _prepared_a3_norm_fp8_spec(prep_pack, eps_val, 32.0)
-                        )
-                    )
+                a3_norm_spec = _wrap_bd4(
+                    _prepared_a3_norm_fp8_spec(prep_pack, eps_val, 32.0)
                 )
+                self._prepared_a3_norm_fp8_ops[(eps_val, 32.0)] = (
+                    _build_pallas_kernel_op(a3_norm_spec)
+                )
+                for ptk in distinct_ptk:
+                    self._prepared_a3_norm_fp8_ops_by_ptk[(ptk, eps_val, 32.0)] = (
+                        _build_pallas_kernel_op(_with_topk_slices(a3_norm_spec, ptk))
+                    )
         # Prewarm custom_op outside torch.compile so Dynamo never traces custom_jax_kernel (#1454).
         try:
             self._write_kv_only_op = (
@@ -1596,6 +1655,18 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
                 return False
         return True
 
+    def _layer_topk_slices(self, layer) -> int | None:
+        """Per-Full-layer ``_prefill_topk_slices`` override when configured."""
+        sched = getattr(self, "_prefill_topk_per_layer", ())
+        if not sched:
+            return None
+        layer_id = getattr(layer, "layer_id", -1)
+        lm = getattr(self.token_to_kv_pool, "layers_mapping", None)
+        if lm is not None and layer_id in lm:
+            fidx, is_sw = lm[layer_id]
+            return None if is_sw or fidx >= len(sched) else sched[fidx]
+        return sched[layer_id] if 0 <= layer_id < len(sched) else None
+
     def forward_prepared(
         self,
         q,
@@ -1618,6 +1689,13 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
         ):
             raise NotImplementedError("prepared RPA inputs need a packed fp8 pool")
         num_tokens = q.shape[0] if q.ndim == 2 else q.shape[1]
+        sliding_window = layer.sliding_window_size
+        if sliding_window is not None and sliding_window <= 0:
+            sliding_window = None
+        elif sliding_window is not None:
+            sliding_window += 1  # RPA counts the current token, SGLang does not.
+        is_swa = sliding_window is not None
+        ptk_ov = None if is_swa else self._layer_topk_slices(layer)
         if a3_out_norm_eps is not None or a3_out_fp8_mult is not None:
             if (
                 a3_out_norm_eps is None
@@ -1630,24 +1708,31 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
                     "fused a3_out_norm_eps/fp8_mult requires stationary_q_v2 "
                     "a3_out_layout with num_tokens % 32 == 0"
                 )
-            op = getattr(self, "_prepared_a3_norm_fp8_ops", {}).get(
-                (float(a3_out_norm_eps), float(a3_out_fp8_mult))
+            norm_key = (float(a3_out_norm_eps), float(a3_out_fp8_mult))
+            op = (
+                getattr(self, "_prepared_a3_norm_fp8_ops_by_ptk", {}).get(
+                    (ptk_ov, *norm_key)
+                )
+                if ptk_ov is not None
+                else None
             )
+            if op is None:
+                op = getattr(self, "_prepared_a3_norm_fp8_ops", {}).get(norm_key)
             if op is None:
                 raise NotImplementedError(
                     f"no prewarmed a3_norm_fp8 op for {(a3_out_norm_eps, a3_out_fp8_mult)}"
                 )
         else:
-            op = self._prepared_op
+            op = (
+                getattr(self, "_prepared_ops_by_ptk", {}).get(ptk_ov)
+                if ptk_ov is not None
+                else None
+            )
+            if op is None:
+                op = self._prepared_op
         kv_cache, kv_layer_idx = _fused_kv_operands(
             self.token_to_kv_pool, layer.layer_id
         )
-        sliding_window = layer.sliding_window_size
-        if sliding_window is not None and sliding_window <= 0:
-            sliding_window = None
-        elif sliding_window is not None:
-            sliding_window += 1  # RPA counts the current token, SGLang does not.
-        is_swa = sliding_window is not None
         if chunk_meta is not None:
             if is_swa and md.swa_page_indices is not None:
                 group = self._swa_layer_groups.get(layer.layer_id, 0)
