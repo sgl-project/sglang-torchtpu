@@ -152,6 +152,79 @@ class TpuEnvs:
     # deployment that compiles its prompt lengths at startup, the per-shard
     # form runs requests faster, and the server takes longer to start.
     SGLANG_TPU_OPT_H3_SHARD_EMBEDDING = EnvBool(False)
+    # MiniMax-H3 (multimodal_gen): every DiT block of a denoise step as one
+    # Pallas megakernel call over the Ulysses group (multimodal_gen/minimax_h3/megakernel/).
+    # Needs TPU, Ulysses over the whole world, ring 1, TP 1 and resident bf16
+    # blocks (no FSDP, DiT offload, LoRA, Cache-DiT, Spectrum, AdaLN cache or
+    # torch.compile); otherwise sglang's blocks run. The kernel takes over the
+    # blocks' projection weights at load.
+    SGLANG_TPU_ENABLE_H3_MEGAKERNEL = EnvBool(False)
+    # H3 megakernel: rows a device the packed sequence pads to when a request
+    # fits them (a multiple of 128). Unset: the kernel's padded_rows rule. With
+    # SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE, 19200 at 2 devices runs
+    # the 4 x 9,600 query and phase tiles with 2 x 19,456's key tiles
+    # (minimax_h3/megakernel/op.py STRUCTURED_TILINGS).
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS = EnvInt(None)
+    # H3 megakernel: shape the kernel's loops from each request's live length
+    # on the host (kernel.stack static_structure): the narrowed last query tile
+    # and cut key tile, and with no query tile of padding the dense walk. One
+    # program serves every live length of a loop structure, at the row counts
+    # it was checked at (minimax_h3/megakernel/op.py STRUCTURED_SHAPES); other row
+    # counts keep the generic walk. Also pads to 19,456 rows a device at 2 devices where
+    # padded_rows gives 18,944 (512-row query tiles) and drops the phase C
+    # down-weight prefetch at 4 devices (VMEM headroom at 9,600 rows). Unset:
+    # a traced live length takes the generic walk.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE = EnvBool(False)
+    # H3 megakernel: from a request's second denoise step on, also run at a
+    # fixed max the heads of the layers the norm weights leave online whose
+    # q/k peaks in that request's previous step clear the fixed-max bound by a
+    # margin of 1.1 (minimax_h3/megakernel/hook.py VOUCH_MARGIN). The op checks each
+    # step's own peaks on device and recomputes a step whose tried heads exceed
+    # the bound with the proven layers only, so every step's result is the
+    # fixed-max softmax inside its bound or the proven-only one. The heads are
+    # kept per request only; a request's first step runs the proven layers.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH = EnvBool(False)
+    # H3 megakernel: each rank keeps the AdaLN projections (adaln_proj) of a
+    # contiguous ceil(blocks / ranks) of the blocks and frees the other blocks'
+    # at load. Each step a rank projects its own blocks' tables exactly as the
+    # replicated path does, and one all-gather over the sequence-parallel
+    # group (every rank) puts all of them in block order: the same tables, bit
+    # for bit, as every rank computes the same AdaLN input (each rank checks
+    # the all-gather on the device at startup). On by default; off keeps every
+    # block's projections on every rank. Every rank must agree (on some ranks
+    # only, the kernel stays off).
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN = EnvBool(True)
+    # H3 megakernel: the static-structure calls (with
+    # SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE) always take the kernel
+    # levers that keep the bits, each at the row counts minimax_h3/megakernel/op.py
+    # LEVER_SHAPES lists (minimax_h3/megakernel/hook.py DEFAULT_LEVERS). The key
+    # grouping goes with the tiling, so it is a choice: at most one of
+    # WIDE_KV: phase B moves and walks the keys two 2,048-key tiles at a time
+    # (4,096-key DMAs and key steps, each run as the same 2,048- and 1,024-key
+    # sub-blocks) at 8 x 4,864, 2 x 19,456 and 2 x 19,200 rows: half the key
+    # steps, the same bits.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV = EnvBool(False)
+    # WIDE_KV_ONLINE: the same for the online softmax only, also at 4 x 9,600
+    # rows.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE = EnvBool(False)
+    # SUM_VOUCH (with SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH): the vouched op
+    # certifies each head it tries at a fixed max by that head's own softmax
+    # row sums, exp2(s - 17) summed over the keys, each real row's in
+    # [2^-60, 2^104] (no weight can overflow; weights that flush to zero move a
+    # row by under 2^-50 of its sum), instead of by its q/k norm peaks, and
+    # tries next the heads whose sums stay 2^8 inside that; phase A then
+    # computes no peaks. Heads the norm bound leaves out can run at a fixed
+    # max: rounding moves with them (a failed step still recomputes with the
+    # proven layers only). Without SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH: a no-op.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH = EnvBool(False)
+    # H3 megakernel tiling of the static-structure calls (with
+    # SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE): Tiling bounds over each
+    # call's own tiling (minimax_h3/megakernel/op.py structured_tiling), name=value
+    # pairs separated by commas, spaces or "+", e.g. "block_q=4864+
+    # block_kv_compute=1024+block_kv_compute_online=512". Fields in op.py
+    # TILING_FIELDS. Bounds that change the key sub-blocks or the query tiles
+    # change rounding; a tiling over VMEM fails at compile. Unset: none.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING = EnvStr(None)
     # Launch-time xprof capture (see profile_auto.py): each stage once, without
     # /start_profile. Keep the step count small: each chip's trace is hundreds
     # of MB.
@@ -634,7 +707,9 @@ class TpuEnvs:
     SGLANG_TPU_MK_SAL_FP8_DOT = EnvInt(0)
     # Profiling only: name the megakernel's in-kernel regions for xprof (needs libtpu
     # --xla_enable_custom_call_region_trace=true and a device tracer level above 1): 1 per
-    # phase; 2 also per chunk / expert, which distorts the timing they show.
+    # phase; 2 also per chunk / expert, which distorts the timing they show. The H3
+    # megakernel (multimodal_gen/minimax_h3/megakernel, kernel.stack trace) takes the same levels: 1
+    # per layer phase and its waits, 2 per row tile and stream, 3 phase C's stream leads.
     SGLANG_TPU_MK_TRACE_REGIONS = EnvInt(0)
     # Megakernel attention: fold a power-of-two attn_scale into the bf16 queries instead of
     # scaling every score (exact).
