@@ -76,9 +76,9 @@ class TpuPlatform(Platform):
     def get_device_name(cls, device_id: int = 0) -> str:
         # Real kind ("TPU v7"); the query reads the host config, no PJRT init.
         try:
-            from torch_tpu._internal.utils import hardware
+            import torch_tpu  # noqa: F401
 
-            return hardware.get_tpu_device_name() or "tpu"
+            return torch.tpu.get_device_properties().name or "tpu"
         except Exception:
             return "tpu"
 
@@ -94,13 +94,11 @@ class TpuPlatform(Platform):
             )
             total = int(total)
         else:
-            # Pre-init query for offload sizing; get_device_properties() would
-            # initialize PJRT.
-            from torch_tpu._internal.utils import hardware
+            # Pre-init query for offload sizing; get_device_properties() reads
+            # the PCI device ID without initializing PJRT.
+            import torch_tpu  # noqa: F401
 
-            total = hardware.get_hbm_bytes_per_device()
-            if total is None:
-                raise RuntimeError("No recognized TPU attached.")
+            total = torch.tpu.get_device_properties().hbm_bytes_per_device
         _total_memory_cache[device_id] = total
         return total
 
