@@ -3896,10 +3896,19 @@ class MuseSparkDecoderLayer(nn.Module):
         if not bool(self.__dict__.get("_w9_b1_moe_b2_superkernel", False)) or not is_dec_step:
             return False
         mlp = self.mlp
+        allow_b384 = _decode_max_tokens() >= 384
         valid_b = (
             (8, 16)
             if replicated
-            else ((32, 64, 128, 256) if tp == 8 else (64, 128, 256))
+            else (
+                (32, 64, 128, 256, 384)
+                if (tp == 8 and allow_b384)
+                else (
+                    (32, 64, 128, 256)
+                    if tp == 8
+                    else ((64, 128, 256, 384) if allow_b384 else (64, 128, 256))
+                )
+            )
         )
         pre_buf_key = "_w7_wpre_w8k" if replicated else "_w8_wpre_pair_w8k"
         if (
@@ -6821,15 +6830,26 @@ class MuseSparkTextModel(nn.Module):
                 _CHIP_B1_SUPPORTS_PRESTARTED_WO,
             )
 
+            allow_b384 = _decode_max_tokens() >= 384 and _CHIP_B1_SUPPORTS_PRESTARTED_WO
             if tp == 8:
                 allowed_chip_b = (
-                    (32, 64, 128, 256)
-                    if _CHIP_B1_SUPPORTS_PRESTARTED_WO
-                    else (32, 64, 256)
+                    (32, 64, 128, 256, 384)
+                    if allow_b384
+                    else (
+                        (32, 64, 128, 256)
+                        if _CHIP_B1_SUPPORTS_PRESTARTED_WO
+                        else (32, 64, 256)
+                    )
                 )
             else:
                 allowed_chip_b = (
-                    (64, 128, 256) if _CHIP_B1_SUPPORTS_PRESTARTED_WO else (64, 256)
+                    (64, 128, 256, 384)
+                    if allow_b384
+                    else (
+                        (64, 128, 256)
+                        if _CHIP_B1_SUPPORTS_PRESTARTED_WO
+                        else (64, 256)
+                    )
                 )
             if n_tok not in allowed_chip_b:
                 return None
@@ -6919,8 +6939,8 @@ class MuseSparkTextModel(nn.Module):
             return None
         use_tp2_wo = (
             (not replicated)
-            and n_tok >= 256
             and tp in (8, 16)
+            and (n_tok >= 256 if tp == 16 else n_tok == 256)
             and ((n_tok // (tp // 2)) % 16 == 0)
             and getattr(lyr_a.self_attn, "_w9_wo_tp2_w8k", None) is not None
             and getattr(lyr_b.self_attn, "_w9_wo_tp2_w8k", None) is not None
@@ -7097,6 +7117,12 @@ class MuseSparkTextModel(nn.Module):
             and (n_tok_in == 8 or (16 <= n_tok_in <= 384 and n_tok_in % 16 == 0))
         )
         br_max_tok = _decode_bridge_max_tokens()
+        explicit_br_cap = int(_env_get("SGLANG_TPU_MUSE_DECODE_BRIDGE_MAX_TOKENS", 0) or 0)
+        chip_br_max_tok = (
+            br_max_tok
+            if explicit_br_cap > 0
+            else max(br_max_tok, _decode_max_tokens())
+        )
         chip_sh_tp = int(self.__dict__.get("_w9_chip_sharded_tp", 8))
         chip_sh_batches = self.__dict__.get("_w9_chip_sharded_batches", ())
         use_chip_sharded_relay = (
@@ -7109,7 +7135,7 @@ class MuseSparkTextModel(nn.Module):
             and is_dec_or_verify
             and isinstance(col_bridges_mode, int)
             and col_bridges_mode == 3
-            and n_tok_in <= br_max_tok
+            and n_tok_in <= chip_br_max_tok
             and n_tok_in in chip_sh_batches
             and (self.end_layer - 1) not in self._capture_slots_by_layer
             and (
@@ -7372,7 +7398,10 @@ class MuseSparkTextModel(nn.Module):
             and col_bridges_mode in (2, 3, 4, 5, 6)
             and forward_batch.forward_mode != ForwardMode.EXTEND
             and kernels is None
-            and 8 <= n_tok_eff <= _decode_bridge_max_tokens()
+            and (
+                use_chip_sharded_relay
+                or 8 <= n_tok_eff <= _decode_bridge_max_tokens()
+            )
             and n_tok_eff % 8 == 0
         )
         carried_qkv_gate: Optional[Tuple[torch.Tensor, torch.Tensor]] = None

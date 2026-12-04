@@ -1644,6 +1644,7 @@ def _k2_chip_sharded_3scope_kernel(
     pre_exp_fp8_act_scale: float | None = None,
     next_in_fp8_act_scale: float | None = None,
     outer_b2_nobar: bool = False,
+    alias_b3_s1_in_w1: bool = False,
     step_b3_scope3_fnorm_shapes: tuple = (),
     final_norm_only_b: bool = False,
     final_eps_b: float = 1e-5,
@@ -1962,12 +1963,30 @@ def _k2_chip_sharded_3scope_kernel(
                     else next(s1_it)
                 )
                 w_router_buf = next(s1_it)
-                own_half = next(s1_it)
-                send_half = next(s1_it)
-                mate_recv = next(s1_it)
-                rs1_a_s1 = next(s1_it)
-                rs1_b_s1 = next(s1_it)
-                rs2_a_s1 = next(s1_it)
+                if alias_b3_s1_in_w1:
+                    w1_bf = msc_s12["w1_buf"].at[1].bitcast(jnp.bfloat16)
+                    own_half = w1_bf.at[pl.ds(0, rows), :]
+                    send_half = w1_bf.at[pl.ds(rows, rows), :]
+                    mate_recv = next(s1_it)
+                    if use_xy:
+                        rs1_a_s1 = w1_bf.at[pl.ds(2 * rows, 2 * r_pair), pl.ds(0, half // 2)]
+                        rs1_b_s1 = w1_bf.at[pl.ds(2 * rows, 2 * r_pair), pl.ds(half // 2, half // 2)]
+                        rs2_a_s1 = next(s1_it)
+                    elif 2 * rows + 6 * r_pair <= 1024:
+                        rs1_a_s1 = w1_bf.at[pl.ds(2 * rows, 4 * r_pair), :]
+                        rs1_b_s1 = w1_bf.at[pl.ds(2 * rows + 4 * r_pair, 2 * r_pair), :]
+                        rs2_a_s1 = next(s1_it)
+                    else:
+                        rs1_a_s1 = next(s1_it)
+                        rs1_b_s1 = next(s1_it)
+                        rs2_a_s1 = next(s1_it)
+                else:
+                    own_half = next(s1_it)
+                    send_half = next(s1_it)
+                    mate_recv = next(s1_it)
+                    rs1_a_s1 = next(s1_it)
+                    rs1_b_s1 = next(s1_it)
+                    rs2_a_s1 = next(s1_it)
                 rs2_b_recv = next(s1_it)
                 my_pair_bf16 = next(s1_it)
                 recv_pair_bf16 = next(s1_it)
@@ -1978,7 +1997,7 @@ def _k2_chip_sharded_3scope_kernel(
                 router_pair_buf = next(s1_it)
                 pre_my_half = next(s1_it)
                 pre_mate_half = next(s1_it)
-                sq_pair_pre_buf = next(s1_it)
+                sq_pair_pre_buf = sq_pair_pa_buf if (not interpret_mode and r_pair != 8) else next(s1_it)
                 use_pre_wo = prestarted_wo and (wo_buf_outer is not None) and (not interpret_mode)
                 wo_buf = (
                     next(s1_it)
@@ -3117,6 +3136,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         # in-ICI bkv overlap -1.84/-7.43/-7.90 us/pair & -16.64/-12.05 us/pair 512B synergy, 0-ULP).
         promote_tp8_b3_hoist = (
             (not st["step_b3_hoist_w_pre"])
+            and (rows <= 256)
             and (not split_b2_rpad_a)
             and (not split_b2_rpad_b)
             and (st["config"].tile_m < 128)
@@ -3157,6 +3177,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         # +155K OOM with 3-buf so stays False on TP=8).
         outer_b2_nobar = (
             (world_size == 16)
+            and (rows <= 256)
             and (not st["interpret_mode"])
             and (st["config"].tile_m < 128)
         )
@@ -3479,6 +3500,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
             next_in_fp8_act_scale=st["next_in_fp8_act_scale"],
             outer_b2_nobar=outer_b2_nobar,
+            alias_b3_s1_in_w1=st["alias_b3_s1_in_w1"],
             step_b3_scope3_fnorm_shapes=fnorm_s3,
             final_norm_only_b=bool(final_norm_only_b),
             final_eps_b=float(final_eps_b),
