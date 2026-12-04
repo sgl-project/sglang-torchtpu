@@ -1694,6 +1694,16 @@ class SchedulerPPMixin:
                 new_seq_lens=batch.seq_lens,
             )
             batch.spec_info = next_draft_input
+        elif batch.spec_algorithm.is_dflash():
+            from sglang.srt.speculative.draft_worker_common import (
+                make_draft_input_v2,
+            )
+
+            next_draft_input = make_draft_input_v2(
+                bonus_tokens=next_token_ids,
+                new_seq_lens=batch.seq_lens,
+            )
+            batch.spec_info = next_draft_input
 
         if self._pp_spec_relay:
             # Gated single-instance PP+spec: the sampled first token roots
@@ -2289,11 +2299,20 @@ class SchedulerPPMixin:
                     "set_run_batch_cpu_start_time",
                     trace_only=True,
                 )
-                if pp_proxy_tensors is not None:
+                if self.use_overlap_streams and pp_proxy_tensors is not None:
                     # Prevent allocator reuse of received tensors while the forward
-                    # stream is still consuming them.
+                    # stream is still consuming them. A single-queue backend
+                    # (Platform.supports_overlap_streams() False) runs the forward
+                    # on the stream that received them, so there is no other
+                    # stream to record, and it may not implement record_stream
+                    # (TPU tensors have none; torch_tpu runs a rank's ops in order).
                     for tensor in pp_proxy_tensors.tensors.values():
-                        if isinstance(tensor, torch.Tensor) and not tensor.is_cpu:
+                        if isinstance(
+                            tensor, torch.Tensor
+                        ) and tensor.device.type not in (
+                            "cpu",
+                            "tpu",
+                        ):
                             tensor.record_stream(self.forward_stream)
                 result = self.run_batch(cur_batch, pp_proxy_tensors)
                 set_time_batch(

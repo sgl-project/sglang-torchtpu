@@ -1,4 +1,4 @@
-"""MiniMax-H3 Ulysses head-group pipeline on TPU (minimax_h3_ulysses_overlap).
+"""MiniMax-H3 Ulysses head-group pipeline on TPU (minimax_h3.ulysses_overlap).
 
 The pipeline is meant to change only the schedule and data movement of the
 attention core, so its kernels are checked bit for bit against the paths they
@@ -23,10 +23,10 @@ from sglang.multimodal_gen.runtime.distributed import parallel_state
 from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as dit
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.multimodal_gen import minimax_h3_qk_norm_rope as qk_rope
-from sglang_tpu.multimodal_gen import minimax_h3_ulysses_overlap as overlap
-from sglang_tpu.multimodal_gen import minimax_h3_ulysses_pack as pack
 from sglang_tpu.multimodal_gen import tpu_splash_attn, worker
+from sglang_tpu.multimodal_gen.minimax_h3 import ulysses_overlap as overlap
+from sglang_tpu.multimodal_gen.minimax_h3.kernels import qk_norm_rope as qk_rope
+from sglang_tpu.multimodal_gen.minimax_h3.kernels import ulysses_pack as pack
 
 register_tpu_ci(est_time=90, suite="stage-a-test-tpu-unit", chips=1)
 

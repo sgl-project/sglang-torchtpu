@@ -19,6 +19,7 @@ layout the sparse kernels read.
 # NOTE: do *not* add ``from __future__ import annotations`` here — see the
 # annotation-introspection note in attention_pallas_rpa_v3.py.
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -33,6 +34,11 @@ from sglang_tpu.attention_pallas_mla import (
     TpuPallasMlaAttnBackend,
     mla_latents_for_store,
 )
+from sglang_tpu.attention_pallas_mla_sparse_dcp import (
+    build_sparse_mla_dcp_op,
+    index_page_indices,
+)
+from sglang_tpu.attention_pallas_rpa_dcp import cp_lse_ag_out_rs, gather_heads
 from sglang_tpu.dsa_indexer_tpu import (
     build_dsa_index_topk_op,
     build_dsa_index_topk_split_op,
@@ -58,6 +64,8 @@ if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
 
+
+logger = logging.getLogger(__name__)
 
 _PALLAS_SPARSE_MLA_OPS = {}
 
@@ -279,6 +287,18 @@ def _has_zero_rope(hf_config) -> bool:
     return rope_dim == 0
 
 
+def _index_kv_lens(backend, forward_batch: ForwardBatch) -> torch.Tensor:
+    if backend._dcp > 1:
+        return backend.forward_metadata.dcp_kv_lens_global
+    return backend._kv_lens(forward_batch)
+
+
+def _index_page_indices(backend) -> torch.Tensor:
+    if backend._dcp > 1:
+        return backend.forward_metadata.dcp_index_page_indices
+    return backend.forward_metadata.page_indices
+
+
 def _kpool_query_bound(metadata, *, num_tokens: int) -> int:
     """Static per-request new-token bound for fused kpool pooling.
 
@@ -332,6 +352,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
 
     # Set by _build_kernel_op under the q-block opt-in.
     _prefill_op = None
+    runs_own_dcp_forward = True
 
     def __init__(
         self, model_runner: "ModelRunner", speculative_step_id: int = 0
@@ -353,6 +374,22 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._index_topk_op = build_dsa_index_topk_op()
         self._init_indexer_token_split()
         self._init_attention_token_split()
+        self._init_dcp()
+
+    def _init_dcp(self) -> None:
+        """Build the DCP attention op; the base class set up the DCP group."""
+        if self._dcp == 1:
+            return
+        if self._prefill_op is not None:
+            # TODO(RFC #2441): Supports SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL with DCP
+            logger.info(
+                "Decode context parallelism: SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_"
+                "PREFILL is ignored"
+            )
+            self._prefill_op = None
+        self._dcp_op = build_sparse_mla_dcp_op(
+            dcp_size=self._dcp, zero_rope=self._zero_rope
+        )
 
     def _init_attention_token_split(self) -> None:
         """Set up SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT (on the indexer split)."""
@@ -378,6 +415,12 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 "(index kpool 1) and an attention-TP group that spans the "
                 "world in rank order."
             )
+        if self._dcp > 1:
+            raise RuntimeError(
+                "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT splits prefill "
+                "attention over the attention-TP ranks, whose KV caches hold "
+                "different stripes under decode context parallelism."
+            )
         from sglang_tpu.oneshot_collectives import get_oneshot_all_to_all_op
 
         get_oneshot_all_to_all_op(world)  # build before torch.compile traces
@@ -385,9 +428,28 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         self._attn_split_world = world
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        if self._dcp > 1 and forward_batch.forward_mode.is_mixed():
+            # The base DCP metadata re-splits a mixed batch's distribution in
+            # the batched RPA kernel's terms, which the MLA kernels read
+            # differently.
+            raise NotImplementedError(
+                "Decode context parallelism with pallas_tpu_mla_sparse does not "
+                "run mixed prefill + decode batches; disable --enable-mixed-chunk."
+            )
         super().init_forward_metadata(forward_batch)
         if self.raw_ring_pages_cnt:
             self.forward_metadata.raw_page_base = self._raw_page_base(forward_batch)
+        if self._dcp > 1:
+            self._rebind_dcp_metadata()
+
+    def _rebind_dcp_metadata(self) -> None:
+        """Build the replicated indexer's page table under DCP."""
+        metadata = self.forward_metadata
+        metadata.dcp_index_page_indices = index_page_indices(
+            metadata.page_indices,
+            num_seqs=metadata.cu_q_lens.shape[0] - 1,
+            dcp=self._dcp,
+        )
 
     def _raw_page_base(self, forward_batch: ForwardBatch) -> torch.Tensor:
         """i32[rows]: each row's first raw-ring page, its request slot times the ring."""
@@ -609,8 +671,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             key.contiguous(),
             head_weights.contiguous(),
             self.token_to_kv_pool.get_index_key_cache(layer_id),
-            self._kv_lens(forward_batch),
-            metadata.page_indices,
+            _index_kv_lens(self, forward_batch),
+            _index_page_indices(self),
             metadata.cu_q_lens,
             metadata.distribution,
             weight_scale,
@@ -653,8 +715,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             key.contiguous(),
             head_weights.contiguous(),
             self.token_to_kv_pool.get_index_key_cache(layer_id),
-            self._kv_lens(forward_batch),
-            metadata.page_indices,
+            _index_kv_lens(self, forward_batch),
+            _index_page_indices(self),
             metadata.cu_q_lens,
             metadata.distribution,
             row_start,
@@ -717,8 +779,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             ape.contiguous(),
             pool.get_kpool_raw_cache(layer_id),
             pool.get_index_key_cache(layer_id),
-            self._kv_lens(forward_batch),
-            metadata.page_indices,
+            _index_kv_lens(self, forward_batch),
+            _index_page_indices(self),
             metadata.cu_q_lens,
             metadata.distribution,
             raw_page_base,
@@ -760,7 +822,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         metadata = self.forward_metadata
         pool = self.token_to_kv_pool
         num_tokens = query.shape[0]
-        kv_lens = self._kv_lens(forward_batch)
+        kv_lens = _index_kv_lens(self, forward_batch)
         rank = _rank_tensor("attn_tp", query.device)
         row_start = (rank * split_rows).to(torch.int32).reshape(1)
         raw_page_base, raw_ring_pages_cnt = self._raw_ring_args()
@@ -773,7 +835,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             pool.get_kpool_raw_cache(layer_id),
             pool.get_index_key_cache(layer_id),
             kv_lens,
-            metadata.page_indices,
+            _index_page_indices(self),
             metadata.cu_q_lens,
             metadata.distribution,
             row_start,
@@ -801,6 +863,67 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._kpool_width,
         )
 
+    def _forward_mla_dcp(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        layer: "RadixAttention",
+        forward_batch: ForwardBatch,
+        q_rope: Optional[torch.Tensor] = None,
+        k_rope: Optional[torch.Tensor] = None,
+        topk_indices: Optional[torch.Tensor] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        md = self.forward_metadata
+        args = self._mla_kernel_args(
+            q=q,
+            k=k,
+            layer=layer,
+            forward_batch=forward_batch,
+            q_rope=q_rope,
+            k_rope=k_rope,
+            kv_lens=md.dcp_kv_lens_global,
+            page_indices=md.page_indices,
+        )
+        ql_nope, q_pe = args[0], args[1]
+        if self._zero_rope:
+            q_nope_all = gather_heads(
+                ql_nope.contiguous(),
+                self._dcp_group,
+                self._dcp,
+                md.dcp_rank,
+            )
+            q_pe_all = q_pe.new_zeros(
+                (q_nope_all.shape[0], q_nope_all.shape[1], q_pe.shape[-1])
+            )
+        else:
+            nope = ql_nope.shape[-1]
+            q_all = gather_heads(
+                torch.cat([ql_nope, q_pe], dim=-1).contiguous(),
+                self._dcp_group,
+                self._dcp,
+                md.dcp_rank,
+            )
+            q_nope_all = q_all[..., :nope].contiguous()
+            q_pe_all = q_all[..., nope:].contiguous()
+        out, lse = self._dcp_op(
+            q_nope_all,
+            q_pe_all,
+            *args[2:],
+            topk_indices.contiguous(),
+            md.dcp_rank,
+        )
+        out, _ = cp_lse_ag_out_rs(
+            out,
+            lse,
+            self._dcp_group,
+            self._dcp,
+            md.dcp_rank,
+        )
+        return out.to(ql_nope.dtype).reshape(
+            q.shape[0], layer.tp_q_head_num * layer.v_head_dim
+        )
+
     def _forward_mla(
         self,
         q: torch.Tensor,
@@ -823,6 +946,17 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             assert layer.qk_head_dim == layer.v_head_dim, (
                 f"layer {layer.layer_id} has rope dims, but the sparse MLA ops "
                 "were built for a model without rope."
+            )
+        if self._dcp > 1:
+            return self._forward_mla_dcp(
+                q,
+                k,
+                layer,
+                forward_batch,
+                q_rope=q_rope,
+                k_rope=k_rope,
+                topk_indices=topk_indices,
+                **kwargs,
             )
         args = self._mla_kernel_args(
             q=q,
