@@ -11,6 +11,8 @@ def install_runtime_patches() -> None:
     import torch
 
     from sglang_tpu.multimodal_gen import (
+        hunyuan_video,
+        hunyuan_video_vae,
         minimax_h3,
         minimax_h3_qk_norm_rope,
         minimax_h3_ulysses_overlap,
@@ -34,6 +36,8 @@ def install_runtime_patches() -> None:
     minimax_h3_ulysses_overlap.install()
     qwen_image21.install()
     wan_animate_2.install()
+    hunyuan_video.install()
+    hunyuan_video_vae.install()
 
     from sglang_tpu.multimodal_gen import minimax_h3_text_warmup
 
