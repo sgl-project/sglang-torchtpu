@@ -14,6 +14,7 @@ def install_runtime_patches() -> None:
         minimax_h3,
         minimax_h3_qk_norm_rope,
         minimax_h3_ulysses_overlap,
+        ministral3,
         noise,
         qwen_image21,
         rope,
@@ -34,6 +35,7 @@ def install_runtime_patches() -> None:
     minimax_h3_ulysses_overlap.install()
     qwen_image21.install()
     wan_animate_2.install()
+    ministral3.install()
 
     from sglang_tpu.multimodal_gen import minimax_h3_text_warmup
 
