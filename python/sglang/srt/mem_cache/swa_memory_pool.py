@@ -314,6 +314,14 @@ class SWAKVPool(BaseSWAKVPool):
         else:
             return self.full_kv_pool.get_fused_kv_buffer(layer_id_pool)
 
+    def get_quest_k_summary(self, layer_id: int):
+        """Return the Quest page-summary buffer for a full-attention layer, or None."""
+        layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]
+        if is_swa_layer:
+            return None
+        fn = getattr(self.full_kv_pool, "get_quest_k_summary", None)
+        return fn(layer_id_pool) if fn is not None else None
+
     def set_swa_loc(self, loc: torch.Tensor):
         self.swa_loc = loc
 

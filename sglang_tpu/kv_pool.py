@@ -1362,12 +1362,6 @@ class TpuFusedMLATokenToKVPool(MLATokenToKVPool):
             _zeros_kv_buffer(shape, self.store_dtype, self.device)
             for _ in range(self.layer_num)
         ]
-        self.quest_k_summary: Optional[list[torch.Tensor]] = None
-        if (
-            tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
-            and getattr(self, "allocation_label", "") not in ("SWA", "Unified")
-        ):
-            self.init_quest_k_summary()
 
     def _clear_buffers(self):
         del self.kv_buffer

@@ -7500,3 +7500,38 @@ def test_w56_quest_k_summary_pool_allocation() -> None:
             allocation_label="SWA",
         )
         assert pool_swa.quest_k_summary is None
+
+
+def test_w57_quest_k_summary_delegators() -> None:
+    """pre-glue-w57: SWAKVPool.get_quest_k_summary and _quest_k_summary_operand 1D/SWA guards."""
+    from types import SimpleNamespace
+    import torch
+
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+    from sglang_tpu.attention_pallas_rpa_base import _quest_k_summary_operand
+
+    fake_buf = torch.empty((2, 1, 256), dtype=torch.float8_e4m3fn)
+    fake_pool = SimpleNamespace(
+        layers_mapping={0: (0, False), 1: (0, True)},
+        full_kv_pool=SimpleNamespace(get_quest_k_summary=lambda idx: fake_buf),
+    )
+    assert SWAKVPool.get_quest_k_summary(fake_pool, 0) is fake_buf
+    assert SWAKVPool.get_quest_k_summary(fake_pool, 1) is None
+
+    pool_wrapper = SimpleNamespace(
+        get_quest_k_summary=lambda lid: SWAKVPool.get_quest_k_summary(fake_pool, lid)
+    )
+    with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "0"}, clear=False):
+        assert _quest_k_summary_operand(pool_wrapper, 0) is None
+    with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "48"}, clear=False):
+        with mock.patch(
+            "sglang.srt.runtime_context.get_disagg",
+            return_value=SimpleNamespace(disaggregation_mode="null"),
+        ):
+            assert _quest_k_summary_operand(pool_wrapper, 0) is fake_buf
+            assert _quest_k_summary_operand(pool_wrapper, 1) is None
+        with mock.patch(
+            "sglang.srt.runtime_context.get_disagg",
+            return_value=SimpleNamespace(disaggregation_mode="decode"),
+        ):
+            assert _quest_k_summary_operand(pool_wrapper, 0) is None
