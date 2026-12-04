@@ -175,12 +175,20 @@ def _slice_step_c_vecs_f32(
     return {nm: vecs_ref.at[:, pl.ds(off, w)] for nm, off, w in layout}
 
 
-def _alias_wo_from_w1_outer(w1_buf, *, o_in: int, half: int):
-    """Alias ``(2, o_in, 4096) fp8`` directly inside outer ``w1_buf[0]`` (0 extra VMEM)."""
+def _alias_wo_from_w1_outer(
+    w1_buf, *, o_in: int, half: int, is_tp2_wo: bool = False
+):
+    """Alias ``wo_buf`` inside outer ``w1_buf`` (``(2, 2*o_in, 4096)`` for ``TP2_WO``, else ``(2, o_in, 4096)``)."""
     from jax.experimental import pallas as pl
 
     if half != 4096 or w1_buf.shape != (2, 512, 4096):
         raise ValueError(f"Expected half=4096 and w1_buf=(2, 512, 4096), got {half}, {w1_buf.shape}")
+    if is_tp2_wo:
+        if o_in == 1024:
+            return w1_buf.bitcast(jnp.float8_e4m3fn).reshape((2, 2048, 4096))
+        if o_in == 512:
+            return w1_buf.at[0].bitcast(jnp.float8_e4m3fn).reshape((2, 1024, 4096))
+        raise ValueError(f"Unsupported o_in={o_in} for outer w1_buf tp2_wo alias")
     base_u32 = w1_buf.at[0]
     if o_in == 1024:
         return base_u32.bitcast(jnp.float8_e4m3fn).reshape((2, 1024, 4096))
@@ -191,6 +199,39 @@ def _alias_wo_from_w1_outer(w1_buf, *, o_in: int, half: int):
             .reshape((2, 512, 4096))
         )
     raise ValueError(f"Unsupported o_in={o_in} for outer w1_buf wo alias")
+
+
+def _start_wo_prestart_dma(
+    wo_hbm,
+    wo_buf_outer,
+    w1_sem,
+    *,
+    own_c0,
+    other_c0,
+    half: int,
+    is_tp2_wo: bool,
+) -> None:
+    """Start async HBM->VMEM ``wo`` prefetch for the upcoming K=2 layer."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    if is_tp2_wo:
+        pltpu.make_async_copy(
+            wo_hbm.at[pl.ds(0, wo_buf_outer.shape[1]), :],
+            wo_buf_outer.at[0],
+            w1_sem.at[0],
+        ).start()
+        return
+    pltpu.make_async_copy(
+        wo_hbm.at[:, pl.ds(other_c0, half)],
+        wo_buf_outer.at[0],
+        w1_sem.at[0],
+    ).start()
+    pltpu.make_async_copy(
+        wo_hbm.at[:, pl.ds(own_c0, half)],
+        wo_buf_outer.at[1],
+        w1_sem.at[1],
+    ).start()
 
 
 def _build_rpad_scope_plan(
@@ -586,6 +627,7 @@ def _k2_chip_sharded_kernel(
     r_pair = stream_chip_hbm.shape[0]
     rows_per_rank = rows // world_size
     half = 4096
+    is_tp2_wo = (2 * lay_a["wo_hbm"].shape[1]) == (2 * half)
     use_xy = world_size == 8 and r_pair >= 16
     use_pair_rs = cfg.pair_rs and (world_size in (8, 16))
     pre_pair_cols = lay_a["w_pre_hbm"].shape[1]
@@ -705,8 +747,12 @@ def _k2_chip_sharded_kernel(
                 qkv_cols=qkv_cols,
                 gate_cols=gate_cols,
             )
-        wo_buf_outer = _alias_wo_from_w1_outer(
-            msc_outer["w1_buf"], o_in=o_in, half=half
+        wo_buf_outer = (
+            _alias_wo_from_w1_outer(
+                msc_outer["w1_buf"], o_in=o_in, half=half, is_tp2_wo=is_tp2_wo
+            )
+            if msc_outer["w1_buf"].shape == (2, 512, 4096)
+            else None
         )
 
     max_slots = max(rpa_cfg_a.num_slots, rpa_cfg_b.num_slots)
@@ -950,8 +996,12 @@ def _k2_chip_sharded_kernel(
                 expert_in_vmem = exp_in_s1
             if interpret_mode:
                 wo_buf = b1_i_s1[0]
-            elif prestarted_wo:
+            elif prestarted_wo and (wo_buf_outer is not None):
                 wo_buf = wo_buf_outer
+            elif is_tp2_wo:
+                wo_buf = _alias_wo_from_w1_outer(
+                    msc["w1_buf"], o_in=o_in, half=half, is_tp2_wo=True
+                )
             else:
                 wo_buf = _alias_wo_buf(
                     msc["w1_buf"], msc["w2_buf"], w_mode=msc["w_mode"], o_in=o_in, half=half
@@ -1220,17 +1270,21 @@ def _k2_chip_sharded_kernel(
             # Overlap Layer B's critical-path wo (4..8 MiB) & packed vecs (~328 KiB) DMAs with Layer A's RPAd!
             if next_lay_vecs_hbm is not None:
                 pltpu.make_async_copy(next_lay_vecs_hbm, vecs_vmem, s_out_sem.at[0]).start()
-            if next_lay_wo_hbm is not None and prestart_wo and (not interpret_mode):
-                pltpu.make_async_copy(
-                    next_lay_wo_hbm.at[:, pl.ds(other_c0, half)],
-                    wo_buf_outer.at[0],
-                    msc_outer["w1_sem"].at[0],
-                ).start()
-                pltpu.make_async_copy(
-                    next_lay_wo_hbm.at[:, pl.ds(own_c0, half)],
-                    wo_buf_outer.at[1],
-                    msc_outer["w1_sem"].at[1],
-                ).start()
+            if (
+                next_lay_wo_hbm is not None
+                and prestart_wo
+                and (wo_buf_outer is not None)
+                and (not interpret_mode)
+            ):
+                _start_wo_prestart_dma(
+                    next_lay_wo_hbm,
+                    wo_buf_outer,
+                    msc_outer["w1_sem"],
+                    own_c0=own_c0,
+                    other_c0=other_c0,
+                    half=half,
+                    is_tp2_wo=is_tp2_wo,
+                )
 
             if rpa_kv_pack_bd4:
                 _q_roll_bd4_inplace(rpad_q_vmem, interpret_mode=interpret_mode)
@@ -1441,16 +1495,15 @@ def _k2_chip_sharded_kernel(
     use_pre_wo_a = bool(prestart_wo_a and (wo_buf_outer is not None) and (not interpret_mode))
     pltpu.make_async_copy(lay_a["vecs_hbm"], vecs_vmem, s_out_sem.at[0]).start()
     if use_pre_wo_a:
-        pltpu.make_async_copy(
-            lay_a["wo_hbm"].at[:, pl.ds(other_c0, half)],
-            wo_buf_outer.at[0],
-            msc_outer["w1_sem"].at[0],
-        ).start()
-        pltpu.make_async_copy(
-            lay_a["wo_hbm"].at[:, pl.ds(own_c0, half)],
-            wo_buf_outer.at[1],
-            msc_outer["w1_sem"].at[1],
-        ).start()
+        _start_wo_prestart_dma(
+            lay_a["wo_hbm"],
+            wo_buf_outer,
+            msc_outer["w1_sem"],
+            own_c0=own_c0,
+            other_c0=other_c0,
+            half=half,
+            is_tp2_wo=is_tp2_wo,
+        )
     pltpu.make_async_copy(lay_a["vecs_hbm"], vecs_vmem, s_out_sem.at[0]).wait()
     _run_layer(
         lay_a,
@@ -1664,6 +1717,7 @@ def _k2_chip_sharded_3scope_kernel(
     r_pair = stream_chip_hbm.shape[0]
     rows_per_rank = rows // world_size
     half = 4096
+    is_tp2_wo = (2 * lay_a["wo_hbm"].shape[1]) == (2 * half)
     use_xy = world_size == 8 and r_pair >= 16
     pre_pair_cols = lay_a["w_pre_hbm"].shape[1]
     qkv_cols = lay_a["w_qkv_hbm"].shape[1]
@@ -1738,7 +1792,9 @@ def _k2_chip_sharded_3scope_kernel(
     else:
         w_post_outer = _alias_w_post_buf(msc_outer["w1_buf"], w_mode=msc_outer["w_mode"])
         wo_buf_outer = (
-            _alias_wo_from_w1_outer(msc_outer["w1_buf"], o_in=o_in, half=half)
+            _alias_wo_from_w1_outer(
+                msc_outer["w1_buf"], o_in=o_in, half=half, is_tp2_wo=is_tp2_wo
+            )
             if msc_outer["w1_buf"].shape == (2, 512, 4096)
             else None
         )
@@ -1908,12 +1964,18 @@ def _k2_chip_sharded_3scope_kernel(
                     else (
                         wo_buf_outer
                         if use_pre_wo
-                        else _alias_wo_buf(
-                            msc_s12["w1_buf"],
-                            msc_s12["w2_buf"],
-                            w_mode=msc_s12["w_mode"],
-                            o_in=o_in,
-                            half=half,
+                        else (
+                            _alias_wo_from_w1_outer(
+                                msc_s12["w1_buf"], o_in=o_in, half=half, is_tp2_wo=True
+                            )
+                            if is_tp2_wo
+                            else _alias_wo_buf(
+                                msc_s12["w1_buf"],
+                                msc_s12["w2_buf"],
+                                w_mode=msc_s12["w_mode"],
+                                o_in=o_in,
+                                half=half,
+                            )
                         )
                     )
                 )
@@ -2286,16 +2348,15 @@ def _k2_chip_sharded_3scope_kernel(
                 and wo_buf_outer is not None
                 and (not interpret_mode)
             ):
-                pltpu.make_async_copy(
-                    next_lay_wo_hbm.at[:, pl.ds(other_c0, half)],
-                    wo_buf_outer.at[0],
-                    msc_outer["w1_sem"].at[0],
-                ).start()
-                pltpu.make_async_copy(
-                    next_lay_wo_hbm.at[:, pl.ds(own_c0, half)],
-                    wo_buf_outer.at[1],
-                    msc_outer["w1_sem"].at[1],
-                ).start()
+                _start_wo_prestart_dma(
+                    next_lay_wo_hbm,
+                    wo_buf_outer,
+                    msc_outer["w1_sem"],
+                    own_c0=own_c0,
+                    other_c0=other_c0,
+                    half=half,
+                    is_tp2_wo=is_tp2_wo,
+                )
 
             if rpa_kv_pack_bd4:
                 _q_roll_bd4_inplace(rpad_q_vmem, interpret_mode=interpret_mode)
@@ -2532,16 +2593,15 @@ def _k2_chip_sharded_3scope_kernel(
     use_pre_wo_a = bool(prestart_wo_a and (wo_buf_outer is not None) and (not interpret_mode))
     pltpu.make_async_copy(lay_a["vecs_hbm"], vecs_vmem, s_out_sem.at[0]).start()
     if use_pre_wo_a:
-        pltpu.make_async_copy(
-            lay_a["wo_hbm"].at[:, pl.ds(other_c0, half)],
-            wo_buf_outer.at[0],
-            msc_outer["w1_sem"].at[0],
-        ).start()
-        pltpu.make_async_copy(
-            lay_a["wo_hbm"].at[:, pl.ds(own_c0, half)],
-            wo_buf_outer.at[1],
-            msc_outer["w1_sem"].at[1],
-        ).start()
+        _start_wo_prestart_dma(
+            lay_a["wo_hbm"],
+            wo_buf_outer,
+            msc_outer["w1_sem"],
+            own_c0=own_c0,
+            other_c0=other_c0,
+            half=half,
+            is_tp2_wo=is_tp2_wo,
+        )
     pltpu.make_async_copy(lay_a["vecs_hbm"], vecs_vmem, s_out_sem.at[0]).wait()
     _run_layer_b3(
         lay_a,
@@ -2818,6 +2878,9 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         next_in_fp8_act_scale=next_in_fp8_act_scale,
         b1_supports_fp8=b1_supports_fp8,
     )
+
+    if 2 * wo_a.shape[1] == st["hidden"] and not b1_supports_wo:
+        raise ValueError("TP2_WO in K=2 requires decode_collective_bridges_w8 with stream16 TP2_WO support")
 
     if rpa_mode_str_a is None:
         from sglang_tpu.envs import envs as tpu_envs

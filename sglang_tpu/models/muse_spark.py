@@ -723,6 +723,7 @@ class MuseSparkAttention(nn.Module):
         self.register_buffer("_qkvg_scale", None, persistent=False)
         self.register_buffer("_o_proj_wk", None, persistent=False)
         self.register_buffer("_o_proj_w8k", None, persistent=False)
+        self.register_buffer("_w9_wo_tp2_w8k", None, persistent=False)
         self.register_buffer("_o_proj_scale", None, persistent=False)
         self._fp8_attn_proj = bool(
             _env_get("SGLANG_TPU_MUSE_DECODE_FP8_ATTN_PROJ", False)
@@ -871,7 +872,9 @@ class MuseSparkAttention(nn.Module):
         return True
 
     @torch.no_grad()
-    def prepare_w7_o_proj_fp8(self, *, free_bf16: bool = False) -> bool:
+    def prepare_w7_o_proj_fp8(
+        self, *, free_bf16: bool = False, tp2_wo: bool = False
+    ) -> bool:
         """Prepare contiguous K-major FP8 ``o_proj`` weight (sharing ``_o_proj_w8k`` if set)."""
         from sglang_tpu.kernels.decode_collective_bridges import (
             quantize_weight_fp8_k_major,
@@ -898,6 +901,25 @@ class MuseSparkAttention(nn.Module):
             if so is not self._o_proj_scale:
                 _wait_for(so)
                 self._o_proj_scale = so
+        if (
+            tp2_wo
+            and self._w9_wo_tp2_w8k is None
+            and self._o_proj_w8k is not None
+            and torch.distributed.is_initialized()
+        ):
+            parallel = get_parallel()
+            tp_size = int(getattr(parallel, "tp_size", 0))
+            hidden = int(self._o_proj_w8k.shape[1])
+            if tp_size in (8, 16) and hidden % 256 == 0:
+                half = hidden // 2
+                side = int(getattr(parallel, "tp_rank", 0)) & 1
+                full_wo = tensor_model_parallel_all_gather(
+                    self._o_proj_w8k.contiguous(), dim=0
+                )
+                wo_tp2 = full_wo[:, side * half : (side + 1) * half].contiguous()
+                _wait_for(wo_tp2)
+                del full_wo
+                self.register_buffer("_w9_wo_tp2_w8k", wo_tp2, persistent=False)
         if free_bf16 and op.weight.shape[0] > 0 and op.weight.device.type != "meta":
             old_o = op.weight.data
             op.weight = nn.Parameter(
@@ -6767,30 +6789,14 @@ class MuseSparkTextModel(nn.Module):
             or ctx_a["rpa_mode_str"] != ctx_b["rpa_mode_str"]
         ):
             return None
-        if (
-            not replicated
-            and n_tok == 128
-            and ctx_a["dense2"]
-            and (not ctx_a["bd4"])
-            and bool(tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8.get())
-            and int(tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH.get()) <= 128
-            and (
-                int(getattr(mlp_a, "_fused_decode_block", 512)) >= 256
-                or int(getattr(mlp_b, "_fused_decode_block", 512)) >= 256
-            )
-        ):
-            # Re-verify with allow_large_b=False (matches single-layer Step (c) L4532-4552).
-            if (
-                lyr_a._resolve_step_c_rpa_context(
-                    next_attn_a, forward_batch, n_tok=n_tok, tp=tp, allow_large_b=False
-                )
-                is None
-                or lyr_b._resolve_step_c_rpa_context(
-                    next_attn_b, forward_batch, n_tok=n_tok, tp=tp, allow_large_b=False
-                )
-                is None
-            ):
-                return None
+        use_tp2_wo = (
+            (not replicated)
+            and n_tok >= 256
+            and tp in (8, 16)
+            and ((n_tok // (tp // 2)) % 16 == 0)
+            and getattr(lyr_a.self_attn, "_w9_wo_tp2_w8k", None) is not None
+            and getattr(lyr_b.self_attn, "_w9_wo_tp2_w8k", None) is not None
+        )
 
         def _lay_tensors(lyr_obj, mlp_obj, next_attn_obj, ctx_obj):
             ex = mlp_obj.experts
@@ -6799,8 +6805,13 @@ class MuseSparkTextModel(nn.Module):
             s1_t = mlp_obj._buffers["_decode_fp4_s1"] if has_sh else ex.w13_weight_scale
             w2_t = mlp_obj._buffers["_decode_fp4_w2"] if has_sh else ex.w2_weight
             s2_t = mlp_obj._buffers["_decode_fp4_s2"] if has_sh else ex.w2_weight_scale
+            wo_t = (
+                lyr_obj.self_attn._w9_wo_tp2_w8k
+                if use_tp2_wo
+                else lyr_obj.self_attn._o_proj_w8k
+            )
             return (
-                lyr_obj.self_attn._o_proj_w8k,
+                wo_t,
                 mlp_obj._buffers[w_pre_key],
                 mlp_obj._buffers["_w7_wrouter_km"],
                 mlp_obj._bias_2d(),
@@ -8069,6 +8080,11 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 or eff_b1_moe_b2_super
             )
         )
+        chip_b1_tp2_wo = bool(
+            chip_b2_tp2_wpost
+            and _env_get("SGLANG_TPU_MUSE_DECODE_STEP_C_SUPERKERNEL", False)
+            and _env_get("SGLANG_TPU_MUSE_DECODE_STEP_C_K2", True)
+        )
         bridge_qkv_epi = bool(_env_get("SGLANG_TPU_MUSE_DECODE_BRIDGE_QKV_EPI", False))
         tp16_qkv_epi = bool(tpu_envs.SGLANG_TPU_MUSE_DECODE_TP16_QKV_EPI.get())
         fuse_final_norm = bool(
@@ -8093,7 +8109,9 @@ class MuseSparkForConditionalGeneration(nn.Module):
             layer = self.model.layers[layer_idx]
             can_free = free_bf16 and (pk is None or (pk.start <= layer_idx < pk.end))
             if do_b1:
-                layer.self_attn.prepare_w7_o_proj_fp8(free_bf16=can_free)
+                layer.self_attn.prepare_w7_o_proj_fp8(
+                    free_bf16=can_free, tp2_wo=chip_b1_tp2_wo
+                )
             if do_qkvg:
                 layer.self_attn.prepare_w7_qkv_gate_fp8(free_bf16=can_free)
             if do_b1 or do_b2:

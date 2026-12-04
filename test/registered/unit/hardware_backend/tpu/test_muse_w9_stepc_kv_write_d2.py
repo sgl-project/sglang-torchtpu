@@ -6953,13 +6953,20 @@ def test_wave31_w47_bd4_sh64_sub1k_d2_b8_b16_lc_and_5d_kv():
         kv_pack_dense2=True, b_tokens=16, max_num_seqs=16, world_size=8,
     )
     assert ok_b16 and gv_b16 and (c_b16.loop_kind, c_b16.num_slots, c_b16.chunk_sz, c_b16.ring_group_size, spg_b16) == (
-        "ring4k", 2, 8192, 4, 64,
+        "ring4k", 4, 4096, 4, 32,
     )
-    c_b16_s3, _, _, _, ok_b16_s3 = mkb.resolve_step_c_rpa_plan(
+    c_b16_swa, _, spg_b16_swa, gv_b16_swa, ok_b16_swa = mkb.resolve_step_c_rpa_plan(
+        rm_d2, sliding_window=2047, pages_per_seq=264, phys_page_rows=256,
+        kv_pack_dense2=True, b_tokens=16, max_num_seqs=16, world_size=8,
+    )
+    assert ok_b16_swa and (not gv_b16_swa) and (
+        c_b16_swa.loop_kind, c_b16_swa.num_slots, c_b16_swa.chunk_sz, c_b16_swa.swabatch_group_size, spg_b16_swa
+    ) == ("swabatch", 4, 2048, 1, 5)
+    c_b16_s3, _, spg_b16_s3, gv_b16_s3, ok_b16_s3 = mkb.resolve_step_c_rpa_plan(
         f"{rm_d2},s3", sliding_window=None, pages_per_seq=264, phys_page_rows=256,
         kv_pack_dense2=True, b_tokens=16, max_num_seqs=16, world_size=8,
     )
-    assert ok_b16_s3 and (c_b16_s3.num_slots, c_b16_s3.chunk_sz, c_b16_s3.ring_group_size) == (3, 8192, 2)
+    assert ok_b16_s3 and gv_b16_s3 and (c_b16_s3.num_slots, c_b16_s3.chunk_sz, c_b16_s3.ring_group_size, spg_b16_s3) == (3, 4096, 4, 32)
     for B_8k in (8, 16):
         c_8k, _, spg_8k, gv_8k, ok_8k = mkb.resolve_step_c_rpa_plan(
             rm_d2, sliding_window=None, pages_per_seq=33, phys_page_rows=256,
@@ -8174,7 +8181,7 @@ def test_wave37_w53_defer_b2_weights_512b_sh16_sh64_d2_b128_aot():
         (64, True,  520, 4, rm_512_fp8,               True,  False),
         (64, True,  520, 4, f"{rm_d2_s3},noprivgrp",  False, False),
         (128, True, 264, 3, rm_std,      True,  False),
-        (128, True,  20, 3, rm_std,      False, False),
+        (128, True,  20, 3, rm_std,      True,  False),
         (16, False, 520, 4, rm_512_fp8,  False, False),
         (16, False, 520, 4, rm_512_bf16, False, False),
         (8,  False, 520, 4, rm_512_bf16, True,  False),
@@ -8320,12 +8327,18 @@ def test_wave38_w54_512b_b128_b256_s4_and_sh16_revert_aot():
                 assert ok16 and (c16.loop_kind, c16.chunk_sz, c16.num_slots, spg16, c16.hoist_new_kv) == (
                     "shared16", 4096, 4, 8, True,
                 )
-    for pps_k, want in ((20, (4096, 4, 4, 32)), (264, (8192, 2, 4, 64))):
+    for pps_k, sw_k, want in (
+        (20, None, ("ring4k", 4096, 4, 4, 1, 32)),
+        (264, None, ("ring4k", 4096, 4, 4, 1, 32)),
+        (264, 2047, ("swabatch", 2048, 3, 1, 2, 10)),
+    ):
         ck, _, spgk, gvk, okk = mkb.resolve_step_c_rpa_plan(
-            rm_std, sliding_window=None, pages_per_seq=pps_k, phys_page_rows=256,
+            rm_std, sliding_window=sw_k, pages_per_seq=pps_k, phys_page_rows=256,
             kv_pack_dense2=True, b_tokens=16, max_num_seqs=16, world_size=8, k2_fused=True,
         )
-        assert okk and gvk and (ck.chunk_sz, ck.num_slots, ck.ring_group_size, spgk) == want
+        assert okk and gvk and (
+            ck.loop_kind, ck.chunk_sz, ck.num_slots, ck.ring_group_size, ck.swabatch_group_size, spgk
+        ) == want
 
     # 3. TPU7x <=63.94 MiB AOT + exact (defer_b2_weights, split_b2_rpad) spy across TP=8 & TP=16.
     tpu8 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
@@ -10520,9 +10533,15 @@ def test_wave48_w64_tp16_3s_nobar_tm128_guard_and_pad_mask():
         allow_large_b=True, k2_fused=True,
     )
     assert ok_8k
-    assert mkb.resolve_step_c_short_full_plan(
+    sc_8k, scap_8k = mkb.resolve_step_c_short_full_plan(
         rm8_d2, rpa_cfg=c_d2_8k, one_block_per_seq=one_8k, bkv_slot_pages=spg_8k,
         sliding_window=None, pages_per_seq=16, phys_page_rows=256,
+        kv_pack_dense2=True, kv_pack_bd4=False, b_tokens=256, max_num_seqs=256,
+    )
+    assert sc_8k is not None and scap_8k == 2048
+    assert mkb.resolve_step_c_short_full_plan(
+        rm8_d2, rpa_cfg=c_d2_8k, one_block_per_seq=one_8k, bkv_slot_pages=spg_8k,
+        sliding_window=None, pages_per_seq=64, phys_page_rows=256,
         kv_pack_dense2=True, kv_pack_bd4=False, b_tokens=256, max_num_seqs=256,
     ) == (None, 0)
     _aot_w64(8, True, False, None, 2047, 4, rm8_d2, False)
@@ -10766,3 +10785,188 @@ def test_wave49_w65_cross_stack_state_rows_and_b128_vmem():
     assert "muse_w9_b1_moe_b2_rpad_b128_tp8_" in hlo1
     jax.clear_caches()
     gc.collect()
+
+
+def test_wave50_w66_tp2_wo_d2_sf2048_and_guards():
+    """Wave-50 (mk-decode-w66):
+    1. Unlock D2 5 <= pages_per_seq <= 32 sf2048 while keeping pps <= 4 on sf1024 and pps > 32 off.
+    2. Guard sq_pair_pa -> sq_pair_pre VMEM reuse at r_pair == 8.
+    3. Wire bridges-w55 TP2_WO stream16 pre1 in K=2 for B >= 256 (TP=8 & TP=16 TPU7x AOT + muse_spark).
+    4. Lift K=2 b128_d2_w4a8 lockout in muse_spark.py.
+    """
+    import gc
+    import inspect
+    import os
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    import torch
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.models import muse_spark as ms
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as mkk2
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+
+    # 1. D2 short_full tiering: pps<=4 -> sf1024, 5<=pps<=32 -> sf2048, pps>32 -> (None, 0).
+    rm8_d2 = "tp8,w8,noadapt,hoistkv,g4k,foldcol,batch4"
+    for pps, exp_cap in ((3, 1024), (4, 1024), (8, 2048), (16, 2048), (32, 2048), (64, 0)):
+        c_d2, one_b, spg, _, ok = mkb.resolve_step_c_rpa_plan(
+            rm8_d2, sliding_window=None, pages_per_seq=pps, phys_page_rows=256,
+            kv_pack_dense2=True, kv_pack_bd4=False, b_tokens=256, max_num_seqs=256,
+            allow_large_b=True, k2_fused=True,
+        )
+        assert ok
+        sc_cfg, scap = mkb.resolve_step_c_short_full_plan(
+            rm8_d2, rpa_cfg=c_d2, one_block_per_seq=one_b, bkv_slot_pages=spg,
+            sliding_window=None, pages_per_seq=pps, phys_page_rows=256,
+            kv_pack_dense2=True, kv_pack_bd4=False, b_tokens=256, max_num_seqs=256,
+        )
+        if exp_cap == 0:
+            assert (sc_cfg, scap) == (None, 0)
+        else:
+            assert sc_cfg is not None and scap == exp_cap and sc_cfg.dense2_group
+
+    # 2. r_pair == 8 sq_pair_pre reuse guard + _alias_wo_from_w1_outer TP2_WO shapes.
+    assert "reuse_2s_sq_pair = (not interpret_mode) and (r_pair != 8)" in inspect.getsource(
+        mkb._prepare_chip_b1_moe_b2_setup
+    )
+    assert "reuse_sq_pair = (not interpret_mode) and (r_pair != 8)" in inspect.getsource(
+        mkb._unpack_scope1_b1_refs
+    )
+
+    class _MockRef:
+        def __init__(self, shape):
+            self.shape = tuple(shape)
+
+        @property
+        def at(self):
+            outer = self
+
+            class _At:
+                def __getitem__(self, idx):
+                    return _MockRef(outer.shape[1:] if isinstance(idx, int) else outer.shape)
+
+            return _At()
+
+        def bitcast(self, dt):
+            return jnp.zeros((*self.shape[:-2], self.shape[-2] * 4, self.shape[-1]), dt)
+
+    assert mkk2._alias_wo_from_w1_outer(
+        _MockRef((2, 512, 4096)), o_in=1024, half=4096, is_tp2_wo=True
+    ).shape == (2, 2048, 4096)
+    assert mkk2._alias_wo_from_w1_outer(
+        _MockRef((2, 512, 4096)), o_in=512, half=4096, is_tp2_wo=True
+    ).shape == (2, 1024, 4096)
+
+    # 3. muse_spark.py TP2_WO weight packing (dim=0 gather + side=tp_rank&1 slice) & K=2 lockout lift.
+    src_k2 = inspect.getsource(ms.MuseSparkTextModel._maybe_forward_step_c_k2)
+    assert "b128_d2_w4a8" not in src_k2 and "allow_large_b=False" not in src_k2
+    assert "use_tp2_wo" in src_k2 and "n_tok >= 256" in src_k2
+    full_wo = torch.empty((8192, 8192), dtype=torch.uint8).random_(0, 60).view(torch.float8_e4m3fn)
+    for rank, col_sl in ((0, slice(0, 4096)), (1, slice(4096, 8192))):
+        attn = mock.MagicMock()
+        attn._w9_wo_tp2_w8k = None
+        attn._o_proj_w8k = full_wo[rank * 1024 : (rank + 1) * 1024, :].contiguous()
+        attn._o_proj_scale = torch.ones((8192,), dtype=torch.float32)
+        attn.o_proj.weight = torch.empty((0, 1024), dtype=torch.bfloat16)
+        attn.register_buffer = lambda nm, val, persistent=False, _a=attn: setattr(_a, nm, val)
+        par = mock.MagicMock(tp_size=8, tp_rank=rank)
+        with mock.patch.object(ms.torch.distributed, "is_initialized", return_value=True), \
+             mock.patch.object(ms, "get_parallel", return_value=par), \
+             mock.patch.object(ms, "tensor_model_parallel_all_gather", return_value=full_wo):
+            assert ms.MuseSparkAttention.prepare_w7_o_proj_fp8(attn, free_bf16=False, tp2_wo=True)
+        assert attn._w9_wo_tp2_w8k.shape == (8192, 4096)
+        assert torch.equal(attn._w9_wo_tp2_w8k, full_wo[:, col_sl])
+
+    # 4. TPU7x AOT compilation for K=2 TP2_WO stream16 on TP=8 (D2 8K sf2048) & TP=16 (BD4).
+    tpu8 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    mesh8 = Mesh(np.array(sorted(tpu8, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    tpu16 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh16 = Mesh(
+        np.array(sorted(tpu16, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))),
+        ("model",),
+    )
+    H, s = 8192, jax.ShapeDtypeStruct
+
+    def _aot_tp2(ws, d2, bd4, sw_a, pps_a, rm):
+        mesh = mesh8 if ws == 8 else mesh16
+        B, o_in, qkv_c = 256, H // ws, (1280 if ws == 8 else 640)
+        pre_c, post_c, n_loc, nrep = 2048, 4096, 256 // ws, (8 if ws == 8 else 4)
+        phys = 128 if bd4 else (256 if d2 else 512)
+        v_cols = 8 * H + pre_c + 4096 + 4096 + post_c + qkv_c + o_in
+        st_rows = B // (ws // 2)
+
+        def _lay():
+            return [
+                s((H, H // 2), jnp.float8_e4m3fn), s((H, pre_c), jnp.float8_e4m3fn),
+                s((H, 256), jnp.bfloat16), s((1, 256), jnp.float32),
+                s((n_loc, 4096, 8192), jnp.float4_e2m1fn), s((n_loc, 8, 8192), jnp.bfloat16),
+                s((n_loc, 4096, 4096), jnp.float4_e2m1fn), s((n_loc, 8, 4096), jnp.bfloat16),
+                s((4096, post_c), jnp.float8_e4m3fn), s((H, qkv_c), jnp.float8_e4m3fn),
+                s((H, o_in), jnp.float8_e4m3fn), s((1, v_cols), jnp.float32),
+                s((2048, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            ]
+
+        rep_t = [
+            s((nrep, 4096, 8192), jnp.float4_e2m1fn), s((nrep, 8, 8192), jnp.bfloat16),
+            s((nrep, 4096, 4096), jnp.float4_e2m1fn), s((nrep, 8, 4096), jnp.bfloat16),
+            s((4, ws * nrep), jnp.int32),
+        ]
+        in_s = [
+            s((1,), jnp.int32), s((st_rows, H), jnp.float32), s((B, o_in), jnp.bfloat16),
+            s((B,), jnp.int32), s((B * pps_a,), jnp.int32), s((B + 1,), jnp.int32), s((B + 1,), jnp.int32),
+            s((3,), jnp.int32), *_lay(), *_lay(),
+            s((B, 2, 128), jnp.float32), s((4,), jnp.float32), s((4,), jnp.float32),
+            *rep_t, *rep_t, s((B * 8,), jnp.int32), s((3,), jnp.int32),
+        ]
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "0",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "0",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_RETURN_SHARDED": "1",
+                "SGLANG_TPU_KV_PACK_DENSE2": "1" if d2 else "0",
+                "SGLANG_TPU_KV_PACK_BD4": "1" if bd4 else "0",
+                "SGLANG_TPU_RPA_V3_SHARED_HOISTKV": "1",
+            },
+        ), jax.set_mesh(mesh):
+            sh = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh, P())) for x in in_s)
+            hlo = jax.jit(jax.shard_map(
+                lambda *a: mkk2.b1_moe_b2_rpad_k2_chip_sharded_jax(
+                    *a[:8], *a[8:21], *a[21:34],
+                    cos_sin_step=a[34], page_indices_b=a[47], distribution_b=a[48],
+                    rep_w1_a=a[37], rep_s1_a=a[38], rep_w2_a=a[39], rep_s2_a=a[40], replica_meta_a=a[41],
+                    rep_w1_b=a[42], rep_s1_b=a[43], rep_w2_b=a[44], rep_s2_b=a[45], replica_meta_b=a[46],
+                    free_params_a=a[35], free_params_b=a[36], world_size=ws,
+                    has_rope_a=(sw_a is not None), has_rope_b=True,
+                    rpa_sliding_window_a=sw_a, rpa_sliding_window_b=2047,
+                    rpa_mode_str_a=rm, rpa_mode_str_b=rm,
+                    kv_pack_dense2=d2, kv_pack_bd4=bd4, allow_large_b=True,
+                )[:2],
+                mesh=mesh, in_specs=(P(),) * len(in_s), out_specs=(P(), P()), check_vma=False,
+            )).lower(*sh).compile().as_text()
+        assert f"muse_w20_k2_rpad_b{B}_tp{ws}_" in hlo and "conditional(" not in hlo
+        jax.clear_caches()
+        gc.collect()
+
+    _aot_tp2(8, True, False, 2047, 8, "tp8,w8,noadapt,hoistkv,g4k,foldcol,batch4")
+    _aot_tp2(8, True, False, None, 16, "tp8,w8,noadapt,hoistkv,g4k,foldcol,batch4")
+    _aot_tp2(16, False, True, 2047, 8, "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch4")
+    _aot_tp2(16, False, True, None, 8, "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch4")
+
+    # 5. B=16 D2 LC: Full uses c4k s=4 g=4 (ring4k), SWA preserves swabatch g=4.
+    c_ful16, _, spg_f16, _, ok_f16 = mkb.resolve_step_c_rpa_plan(
+        rm8_d2, sliding_window=None, pages_per_seq=264, phys_page_rows=256,
+        kv_pack_dense2=True, b_tokens=16, max_num_seqs=16, world_size=8, k2_fused=True,
+    )
+    c_swa16, _, spg_s16, _, ok_s16 = mkb.resolve_step_c_rpa_plan(
+        rm8_d2, sliding_window=2047, pages_per_seq=264, phys_page_rows=256,
+        kv_pack_dense2=True, b_tokens=16, max_num_seqs=16, world_size=8, k2_fused=True,
+    )
+    assert ok_f16 and (c_ful16.loop_kind, c_ful16.chunk_sz, c_ful16.num_slots, c_ful16.ring_group_size, spg_f16) == ("ring4k", 4096, 4, 4, 32)
+    assert ok_s16 and (c_swa16.loop_kind, c_swa16.chunk_sz, c_swa16.num_slots, c_swa16.swabatch_group_size, spg_s16) == ("swabatch", 2048, 3, 4, 20)

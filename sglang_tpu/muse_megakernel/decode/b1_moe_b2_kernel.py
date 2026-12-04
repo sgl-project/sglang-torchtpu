@@ -300,6 +300,7 @@ def _unpack_scope1_b1_refs(
             r2b_r = r_pair if r_pair == 8 else 8
             r2b_c = half if r_pair == 8 else 128
             rs2_b = w1_rs.at[pl.ds(r1a_r + two_pair + r_pair, r2b_r), pl.ds(0, r2b_c)]
+        reuse_sq_pair = (not interpret_mode) and (r_pair != 8)
         b1_ephem = (
             (
                 rs1_a,
@@ -313,12 +314,12 @@ def _unpack_scope1_b1_refs(
                 b1_s1[1],
                 b1_s1[5],
             )
-            if not interpret_mode
+            if reuse_sq_pair
             else (rs1_a, rs1_b, rs2_a, rs2_b, *b1_s1[1:7])
         )
-        exp_in_s1 = (b1_s1[6] if not interpret_mode else b1_s1[7]) if need_b1_exp_in else None
+        exp_in_s1 = (b1_s1[6] if reuse_sq_pair else b1_s1[7]) if need_b1_exp_in else None
         return w_router_buf, b1_ephem, exp_in_s1
-    if not interpret_mode:
+    if (not interpret_mode) and (r_pair != 8):
         return (
             w_router_buf,
             (*b1_s1[1:9], b1_s1[5], b1_s1[9]),
@@ -2770,7 +2771,16 @@ def _prepare_chip_b1_moe_b2_setup(
         ),
         *(() if use_pair_rs else [sem((n_chips - 1,)), sem((n_chips - 1,))]),
     ]
-    v_interp_wo = [vmem((2, o_in, half), wo_w8k.dtype)] if interpret_mode else []
+    v_interp_wo = (
+        [
+            vmem(
+                (2, (2 * o_in if (2 * wo_w8k.shape[1] == hidden) else o_in), half),
+                wo_w8k.dtype,
+            )
+        ]
+        if interpret_mode
+        else []
+    )
     v_interp_b2 = (
         (
             [vmem((_H, post_cols), w_post_tp2_w8k.dtype)]
@@ -2978,6 +2988,7 @@ def _prepare_chip_b1_moe_b2_setup(
     alias_rs_in_w1 = _can_alias_scope1_rs_in_w1(
         moe_scratch[w1_idx].shape, r_pair=r_pair, interpret_mode=interpret_mode
     )
+    reuse_2s_sq_pair = (not interpret_mode) and (r_pair != 8)
     scope1_b1_vmem = [
         v_w_router_buf,
         *([] if alias_rs_in_w1 else [v_rs1_a, v_rs1_b, v_rs2_a, v_rs2_b]),
@@ -2985,7 +2996,7 @@ def _prepare_chip_b1_moe_b2_setup(
         v_router_pair,
         v_pre_my,
         v_pre_mate,
-        *([v_sq_pair_pre] if interpret_mode else []),
+        *([] if reuse_2s_sq_pair else [v_sq_pair_pre]),
         v_logits,
         *v_exp_in,
         *([v_next_in_vmem] if (scoped_2s_l2 and not interpret_mode) else []),
@@ -3465,9 +3476,11 @@ def resolve_step_c_short_full_plan(
     branch in-kernel via ``@pl.when`` with zero outer ``lax.cond`` overhead.
     Defaults to ``2048`` tokens for ``BD4`` (``g=8, 4p=32<=slot_pg``),
     ``1024`` tokens for uncompressed ``512B`` (``g=4, 2p=8<=slot_pg``, avoiding
-    ``w_pg=3/4`` IMEM & ``16 MiB`` bkv overhead on ``1/1K``), and ``1024`` tokens
-    for ``D2`` ``1/1K`` (``pages_per_seq <= 4``); disabled for ``D2`` ``8K/LC``
-    (``pages_per_seq > 4``) so ``D2`` Full8K pays zero IMEM overhead.
+    ``w_pg=3/4`` IMEM & ``16 MiB`` bkv overhead on ``1/1K``), ``1024`` tokens for
+    ``D2`` ``1/1K`` (``pages_per_seq <= 4``), and ``2048`` tokens for ``D2`` ``8K/1K``
+    (``5 <= pages_per_seq <= 32``, ``-94.2 / -74.8 us/pair`` ``B=256`` and
+    ``-20.7 / -11.3 us/pair`` ``B=128``, ``7/7``); disabled for ``D2`` LC
+    (``pages_per_seq > 32``) so ``D2`` LC pays zero IMEM overhead.
     """
     import dataclasses
 
@@ -3478,7 +3491,11 @@ def resolve_step_c_short_full_plan(
 
     if kv_pack_bd4:
         kv_pack_dense2 = False
-    eff_cap = (2048 if kv_pack_bd4 else 1024) if cap_tokens is None else int(cap_tokens)
+    eff_cap = (
+        (2048 if (kv_pack_bd4 or (kv_pack_dense2 and pages_per_seq > 4)) else 1024)
+        if cap_tokens is None
+        else int(cap_tokens)
+    )
     page_size = (
         phys_page_rows * 4
         if kv_pack_bd4
@@ -3486,7 +3503,7 @@ def resolve_step_c_short_full_plan(
     )
     if (
         eff_cap <= 0
-        or (kv_pack_dense2 and pages_per_seq > 4)
+        or (kv_pack_dense2 and pages_per_seq > 32)
         or sliding_window is not None
         or (one_block_per_seq and rpa_cfg.loop_kind != "w7auto")
         or shared_group_size != 0
@@ -4222,7 +4239,7 @@ def resolve_step_c_rpa_plan(
         )
         d2_b8_b16_lc_c8k = (
             kv_pack_dense2
-            and eff_b in (8, 16)
+            and (eff_b == 8 or (eff_b == 16 and sliding_window is not None))
             and pages_per_seq >= 64
             and not (raw_toks & {"c4096", "c4k", "ring4k"})
         )
