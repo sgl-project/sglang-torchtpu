@@ -146,7 +146,7 @@ class TpuEnvs:
     # of MB.
     SGLANG_TPU_ENABLE_PROFILE_AUTO = EnvBool(False)
     SGLANG_TPU_PROFILE_AUTO_STEPS = EnvInt(5)
-    # MiniMax-H3 decode stage (multimodal_gen/minimax_h3_decode.py), each off by
+    # MiniMax-H3 decode stage (multimodal_gen/minimax_h3/decode.py), each off by
     # default. With DECODE_BATCH above 1, BLOCK_COMPILE, FP32_PROJECTIONS or a
     # Pallas ViT option (FLASH_ATTENTION, PALLAS_LINEAR, FUSED_LINEARS,
     # SPLIT_WEIGHTS), each rank logs one status line a decode: decoder-call
@@ -203,7 +203,7 @@ class TpuEnvs:
     # against an fp32 decode.
     SGLANG_TPU_ENABLE_H3_VAE_FP32_PROJECTIONS = EnvBool(False)
     # Run the H3 video VAE's ViT attention, inside a decode with fp16 q/k/v,
-    # as a Pallas flash kernel (multimodal_gen/minimax_h3_vae_attention.py)
+    # as a Pallas flash kernel (multimodal_gen/minimax_h3/kernels/vae_attention.py)
     # instead of torch_tpu's fp16 SDPA, which has no flash path and writes
     # each [32, 1797, 1797] score matrix through HBM (~0.9 ms of the ~2.1 ms a
     # block takes at 1344x768). The scores q.k are the three bf16 MXU products
@@ -218,7 +218,7 @@ class TpuEnvs:
     SGLANG_TPU_OPT_H3_VAE_FLASH_ATTENTION = EnvBool(False)
     # Run the H3 video VAE's ViT block linears (to_qkv, to_out, w1, w2), inside
     # a decode under fp16 autocast, as a Pallas kernel
-    # (multimodal_gen/minimax_h3_vae_linear.py) instead of XLA's fp16 dot. The
+    # (multimodal_gen/minimax_h3/kernels/vae_linear.py) instead of XLA's fp16 dot. The
     # kernel splits the fp16 activations and weights exactly into bf16 hi + lo
     # in VMEM, runs hi*hi + hi*lo + lo*hi on the MXU (XLA's three passes; no
     # extra memory, no packed-fp32 activation stream), adds the bias in
@@ -227,7 +227,7 @@ class TpuEnvs:
     # rounding, so it needs the decoder check against an fp32 decode.
     SGLANG_TPU_OPT_H3_VAE_PALLAS_LINEAR = EnvBool(False)
     # With H3_VAE_PALLAS_LINEAR and H3_VAE_FLASH_ATTENTION, run each H3 ViT
-    # decoder block as five custom calls (multimodal_gen/minimax_h3_vae_fused.py
+    # decoder block as five custom calls (multimodal_gen/minimax_h3/kernels/vae_fused.py
     # and the flash kernel) with its RMSNorms, q/k norm, RoPE, SiLU gating and
     # residual adds inside, in f32 with one fp16 rounding (the stock block has
     # 13). Holds the block weights as int16, which the fp16 weights then view

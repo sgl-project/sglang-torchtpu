@@ -28,9 +28,9 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.multimodal_gen import minimax_h3_vae_attention as attention
-from sglang_tpu.multimodal_gen import minimax_h3_vae_linear as vl
-from sglang_tpu.multimodal_gen.minimax_h3_vae_linear import GRANULE, decode_fp16
+from sglang_tpu.multimodal_gen.minimax_h3.kernels import vae_attention as attention
+from sglang_tpu.multimodal_gen.minimax_h3.kernels import vae_linear as vl
+from sglang_tpu.multimodal_gen.minimax_h3.kernels.vae_linear import GRANULE, decode_fp16
 
 Array = jax.Array
 HEAD = 64

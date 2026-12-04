@@ -74,7 +74,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.append(_REPO_ROOT)
 
 from sglang_tpu.envs import envs as tpu_envs  # noqa: E402
-from sglang_tpu.multimodal_gen import minimax_h3_decode as hd  # noqa: E402
+from sglang_tpu.multimodal_gen.minimax_h3 import decode as hd  # noqa: E402
 
 hd.install()
 
@@ -1752,7 +1752,7 @@ def _interpret_flash(q, k, v):
     import jax.numpy as jnp
     import numpy as np
 
-    from sglang_tpu.multimodal_gen import minimax_h3_vae_attention as fa
+    from sglang_tpu.multimodal_gen.minimax_h3.kernels import vae_attention as fa
 
     batch, tokens, heads, dim = q.shape
     run = jax.jit(lambda *a: fa.flash_attention(*a, interpret=True))
@@ -1843,7 +1843,7 @@ class TestFlashAttention(CustomTestCase):
         import jax.numpy as jnp
         import numpy as np
 
-        from sglang_tpu.multimodal_gen import minimax_h3_vae_attention as fa
+        from sglang_tpu.multimodal_gen.minimax_h3.kernels import vae_attention as fa
 
         q, k, v = _probe_qkv(1, 200, 2, 5)
         parts = [
@@ -1882,7 +1882,7 @@ class TestFlashAttention(CustomTestCase):
             import jax.numpy as jnp
             import numpy as np
 
-            from sglang_tpu.multimodal_gen import minimax_h3_vae_attention as fa
+            from sglang_tpu.multimodal_gen.minimax_h3.kernels import vae_attention as fa
         except ImportError:
             return
         jhi, jlo = fa.split_bf16(jnp.asarray(everything.numpy()))
@@ -2121,7 +2121,7 @@ def _interpret_linear(x, weight, bias):
     import jax.numpy as jnp
     import numpy as np
 
-    from sglang_tpu.multimodal_gen import minimax_h3_vae_linear as vl
+    from sglang_tpu.multimodal_gen.minimax_h3.kernels import vae_linear as vl
 
     run = jax.jit(lambda *a: vl.pallas_linear(*a, interpret=True))
     with jax.default_device(jax.devices("cpu")[0]):
@@ -2190,7 +2190,7 @@ class TestPallasLinear(CustomTestCase):
         import jax.numpy as jnp
         import numpy as np
 
-        from sglang_tpu.multimodal_gen import minimax_h3_vae_linear as vl
+        from sglang_tpu.multimodal_gen.minimax_h3.kernels import vae_linear as vl
 
         everything = _all_fp16()
         bits = jnp.asarray(everything.view(torch.int16).numpy()).astype(jnp.int32)
@@ -2449,7 +2449,7 @@ class TestFusedLinears(CustomTestCase):
             import jax.numpy as jnp
             import numpy as np
 
-            from sglang_tpu.multimodal_gen import minimax_h3_vae_fused as vf
+            from sglang_tpu.multimodal_gen.minimax_h3.kernels import vae_fused as vf
         except ImportError:
             self.skipTest("jax with Pallas TPU is not installed")
         _, block, h, rope = _fused_block()
@@ -2749,7 +2749,7 @@ class TestFusedLinears(CustomTestCase):
 
     def test_ops_register_with_their_schemas(self):
         try:
-            from sglang_tpu.multimodal_gen import minimax_h3_vae_fused as vf
+            from sglang_tpu.multimodal_gen.minimax_h3.kernels import vae_fused as vf
 
             schemas = [str(op._opoverload._schema) for op in vf.ops()]
         except ImportError:
@@ -2771,7 +2771,7 @@ class TestFusedLaunches(CustomTestCase):
         try:
             import jax  # noqa: F401
 
-            from sglang_tpu.multimodal_gen import minimax_h3_vae_fused as vf
+            from sglang_tpu.multimodal_gen.minimax_h3.kernels import vae_fused as vf
         except ImportError:
             self.skipTest("jax with Pallas TPU is not installed")
         self.vf = vf
@@ -3224,7 +3224,7 @@ class TestInstall(CustomTestCase):
         with (
             patch.object(hd, "install") as install,
             patch("sglang_tpu.multimodal_gen.rope.install"),
-            patch("sglang_tpu.multimodal_gen.minimax_h3.install"),
+            patch("sglang_tpu.multimodal_gen.minimax_h3.patches.install"),
             patch("sglang_tpu.patches._register_aten_fallbacks"),
             patch.object(torch, "set_float32_matmul_precision"),
         ):

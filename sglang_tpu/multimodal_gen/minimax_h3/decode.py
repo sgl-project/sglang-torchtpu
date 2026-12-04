@@ -1680,7 +1680,9 @@ def _pallas_linear_forward(self, x):
 def _pallas_linear_op():
     global _linear_op
     if _linear_op is None:
-        from sglang_tpu.multimodal_gen import minimax_h3_vae_linear
+        from sglang_tpu.multimodal_gen.minimax_h3.kernels import (
+            vae_linear as minimax_h3_vae_linear,
+        )
 
         _linear_op = minimax_h3_vae_linear.op()
     return _linear_op
@@ -1837,7 +1839,9 @@ def _flash_attention_op():
     compiled region calls it (which then reads ``_flash_op``)."""
     global _flash_op
     if _flash_op is None:
-        from sglang_tpu.multimodal_gen import minimax_h3_vae_attention
+        from sglang_tpu.multimodal_gen.minimax_h3.kernels import (
+            vae_attention as minimax_h3_vae_attention,
+        )
 
         _flash_op = minimax_h3_vae_attention.op()
     return _flash_op
@@ -1936,7 +1940,9 @@ def _fused_wanted(vae, z, linear: bool, flash: bool) -> bool:
 def _fused_op_table():
     global _fused_ops
     if _fused_ops is None:
-        from sglang_tpu.multimodal_gen import minimax_h3_vae_fused
+        from sglang_tpu.multimodal_gen.minimax_h3.kernels import (
+            vae_fused as minimax_h3_vae_fused,
+        )
 
         _fused_ops = minimax_h3_vae_fused.ops()
     return _fused_ops

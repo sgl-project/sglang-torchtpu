@@ -41,7 +41,7 @@ def install_runtime_patches() -> None:
     if minimax_h3_text_warmup.requested():
         minimax_h3_text_warmup.install()
 
-    from sglang_tpu.multimodal_gen import minimax_h3_decode
+    from sglang_tpu.multimodal_gen.minimax_h3 import decode as minimax_h3_decode
 
     if minimax_h3_decode.requested():
         minimax_h3_decode.install()
