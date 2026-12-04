@@ -72,6 +72,8 @@ class DecodeFastConfig:
     sh_sub_chunk: int = 0
     no_tail_san: bool = False
     shared_qsc: bool = False
+    duo_sink_tokens: int = 0
+    duo_window: int = 0
 
 
 def _uses_swabatch_group(
@@ -249,6 +251,24 @@ def get_shared_group_size(mode_str: str) -> int:
     return 0
 
 
+def _parse_duo_tokens(toks: set[str]) -> tuple[int, int]:
+    """Parses opt-in DuoAttention tokens (``duo2k``, ``duo1k``, ``duos<N>``, ``duow<N>``)."""
+    sink = 0
+    win = 0
+    if "duo2k" in toks:
+        sink, win = 512, 2048
+    elif "duo1k" in toks:
+        sink, win = 512, 1024
+    for tok in toks:
+        if tok.startswith("duos") and tok[4:].isdigit():
+            sink = int(tok[4:])
+        elif tok.startswith("duow") and tok[4:].isdigit():
+            win = int(tok[4:])
+    if sink > 0 and win <= 0:
+        win = 2048
+    return sink, win
+
+
 def _is_w8_enabled(mode_str: str) -> bool:
     from sglang_tpu.envs import envs
 
@@ -257,7 +277,9 @@ def _is_w8_enabled(mode_str: str) -> bool:
         return True
     raw = mode_str.strip().lower() if mode_str else ""
     toks = set(raw.replace(",", "_").replace("-", "_").split("_"))
-    return bool(toks & {"w8", "swafast2", "w7auto2", "hoistkv", "g512"})
+    return bool(toks & {"w8", "swafast2", "w7auto2", "hoistkv", "g512"}) or (
+        _parse_duo_tokens(toks)[0] > 0
+    )
 
 
 def _is_w7_enabled(mode_str: str) -> bool:
@@ -345,6 +367,7 @@ def can_use_decode_fast(
     explicit_multiq = "multiq" in raw_toks
     explicit_verify = "verify" in raw_toks
     shared_grp = get_shared_group_size(raw)
+    has_duo = _parse_duo_tokens(raw_toks)[0] > 0
     verify_env = getattr(envs, "SGLANG_TPU_RPA_V3_DECODE_FAST_VERIFY", None)
     use_verify_fast = (
         explicit_verify
@@ -353,7 +376,7 @@ def can_use_decode_fast(
     )
     max_full_pps = (
         4096
-        if (explicit_ring4k or use_w7 or shared_grp > 0)
+        if (explicit_ring4k or use_w7 or shared_grp > 0 or has_duo)
         else (160 if explicit_dyn else (144 if explicit_streamdyn else 128))
     )
     if (
@@ -450,6 +473,21 @@ def parse_decode_fast_config(
     use_w7 = _is_w7_enabled(raw)
     use_w8 = _is_w8_enabled(raw)
     toks_cfg = set(raw.replace(",", "_").replace("-", "_").split("_"))
+    duo_sink_tokens, duo_window = _parse_duo_tokens(toks_cfg)
+    eff_duo = (
+        duo_sink_tokens > 0
+        and decode_query_size == 1
+        and (sliding_window is None or duo_window < sliding_window)
+    )
+    eff_duo_sw = (
+        (duo_window if sliding_window is None else min(sliding_window, duo_window))
+        if eff_duo
+        else 0
+    )
+    if eff_duo:
+        # DuoAttention retains only [0..duo_sink_tokens) + local tail in swabatch,
+        # bypassing shared-prefix streaming on Full layers.
+        shared_group = 0
     explicit_streamdyn = "streamdyn" in toks_cfg
     explicit_ring8k = "ring8k" in toks_cfg
     explicit_ring4k = "ring4k" in toks_cfg or explicit_ring8k
@@ -461,7 +499,7 @@ def parse_decode_fast_config(
     )
     max_full_pps = (
         4096
-        if (explicit_ring4k or use_w7 or shared_group > 0)
+        if (explicit_ring4k or use_w7 or shared_group > 0 or eff_duo)
         else (160 if explicit_dyn_chunk else (144 if explicit_streamdyn else 128))
     )
     coalesce_dma = False
@@ -498,7 +536,7 @@ def parse_decode_fast_config(
             kv_pack_bd4
             or kv_pack_dense2
             or (
-                sliding_window is not None
+                (sliding_window is not None or eff_duo)
                 and (b_tokens >= 64 or "noadapt" in toks_cfg or "tp16" in toks_cfg)
             )
         )
@@ -567,7 +605,26 @@ def parse_decode_fast_config(
     else:
         default_v2_chunk = 256
     kv_cap_tokens = pages_per_seq * page_size
-    if sliding_window is not None:
+    if eff_duo:
+        duo_sink_pg = cdiv(duo_sink_tokens, page_size)
+        win_pages = duo_sink_pg + cdiv(eff_duo_sw + page_size - 1, page_size)
+        num_slots = (
+            3
+            if (
+                (kv_pack_bd4 and swabatch_group_size >= 8)
+                or (
+                    (kv_pack_dense2 or (not kv_pack_bd4 and swabatch_group_size >= 4))
+                    and b_tokens is not None
+                    and b_tokens >= 128
+                )
+            )
+            else 4
+        )
+        chunk_sz = max(default_v2_chunk if use_v2 else 256, page_size)
+        loop_kind = "swabatch"
+        if "noz" not in toks_cfg and "swanoz" not in toks_cfg:
+            lazy_slot_zero = False
+    elif sliding_window is not None:
         win_pages = cdiv(sliding_window + page_size - 1, page_size)
         num_slots = (
             3
@@ -886,7 +943,7 @@ def parse_decode_fast_config(
             ):
                 if not (
                     tok in ("w7auto", "w7auto2", "streamdyn", "ring4k")
-                    and sliding_window is not None
+                    and (sliding_window is not None or eff_duo)
                     and win_pages <= 32
                 ):
                     if tok == "w7auto2":
@@ -901,9 +958,9 @@ def parse_decode_fast_config(
                     elif loop_kind == "w7auto" and explicit_chunk_sz is None:
                         chunk_sz = 5120 if kv_cap_tokens > 8192 else 4096
 
-    if sliding_window != 2049 and loop_kind in ("clean1p", "stream2h"):
+    if sliding_window != 2049 and not eff_duo and loop_kind in ("clean1p", "stream2h"):
         loop_kind = "streamdyn" if use_v2 else ("stream0b" if win_pages * page_size <= 4096 else "clean2k")
-    if sliding_window is None and pages_per_seq > max_full_pps and loop_kind != "ring4k" and not loop_kind.startswith("shared"):
+    if sliding_window is None and not eff_duo and pages_per_seq > max_full_pps and loop_kind != "ring4k" and not loop_kind.startswith("shared"):
         num_slots = max(2, min(num_slots, 3))
         loop_kind = "clean2k"
 
@@ -926,7 +983,11 @@ def parse_decode_fast_config(
         or (b_tokens is not None and b_tokens >= 32 and "nod2grp" not in toks_cfg)
     )
     sh_hkv_env = getattr(envs, "SGLANG_TPU_RPA_V3_SHARED_HOISTKV", None)
-    eff_shared_group = shared_group if (sliding_window is None and loop_kind.startswith("shared")) else 0
+    eff_shared_group = (
+        shared_group
+        if (sliding_window is None and not eff_duo and loop_kind.startswith("shared"))
+        else 0
+    )
     shared_hoistkv = bool(sh_hkv_env is not None and sh_hkv_env.get()) or (
         (eff_shared_group >= 32 or (eff_shared_group >= 16 and (kv_pack_bd4 or kv_pack_dense2)))
         and batch_full
@@ -1022,7 +1083,7 @@ def parse_decode_fast_config(
     if loop_kind == "shared32" and chunk_sz == 8192 and kv_pack_dense2 and shared_q_tile > 512:
         shared_q_tile = 512
 
-    if sliding_window is not None:
+    if sliding_window is not None or eff_duo:
         if loop_kind in ("stream0b", "swabatch", "swafast", "swafast2", "stream2h", "stream1p", "stream2ld", "clean1p"):
             max_ring_pages = win_pages
         elif loop_kind in ("streamdyn", "w7auto"):
@@ -1121,6 +1182,8 @@ def parse_decode_fast_config(
             )
             and "noshqsc" not in toks_cfg
         ),
+        duo_sink_tokens=(duo_sink_tokens if (eff_duo and loop_kind == "swabatch") else 0),
+        duo_window=(eff_duo_sw if (eff_duo and loop_kind == "swabatch") else 0),
     )
 
 
@@ -1782,14 +1845,66 @@ def _zero_all_bkv_slots_u32(
     )
 
 
+def _duo_seq_layout(
+    kvl,
+    rf_t,
+    re_t,
+    npg_t,
+    act,
+    *,
+    w_pg: int,
+    duo_sink_tokens: int,
+    page_size: int,
+):
+    """Maps a seq into [0..duo_sink_tokens) U [tail] (split) or [0..cache_kv) (unsplit)."""
+    duo_spg = cdiv(duo_sink_tokens, page_size)
+    duo_s_cap = duo_spg * page_size
+    cache_kv = jnp.maximum(kvl - 1, 0)
+    tot_pg = _pow2_cdiv(cache_kv, page_size)
+    use_split = act & (tot_pg > w_pg)
+    sk_lim = jnp.where(use_split, jnp.int32(duo_sink_tokens), jnp.int32(0))
+    rf_eff = jnp.where(act, jnp.where(use_split, duo_s_cap + rf_t, jnp.int32(0)), jnp.int32(0))
+    re_eff = jnp.where(act, jnp.where(use_split, duo_s_cap + re_t, cache_kv), jnp.int32(0))
+    npg = jnp.where(act, jnp.where(use_split, duo_spg + npg_t, tot_pg), jnp.int32(0))
+    return sk_lim, rf_eff, re_eff, use_split, npg
+
+
+def _duo_san_bounds(
+    p_i: int,
+    use_split,
+    rf_eff,
+    re_eff,
+    *,
+    duo_spg: int,
+    duo_sink_tokens: int,
+    page_size: int,
+):
+    """Returns per-slot-page ``(lo, hi)`` valid token bounds for DuoAttention sanitizing."""
+    if p_i < duo_spg:
+        sink_hi = min(duo_sink_tokens - p_i * page_size, page_size)
+        return jnp.int32(0), jnp.where(
+            use_split,
+            jnp.int32(sink_hi),
+            jnp.clip(re_eff - p_i * page_size, 0, page_size),
+        )
+    return (
+        jnp.clip(rf_eff - p_i * page_size, 0, page_size),
+        jnp.clip(re_eff - p_i * page_size, 0, page_size),
+    )
+
+
 def _dispatch_swabatch_w_pg(
     max_re_b,
     *,
     max_ring_pages: int,
     page_size: int,
     run_fn,
+    bypass_gears: bool = False,
 ):
     """Dispatches active-window page count gears consistently across pre-DMA & compute."""
+    if bypass_gears:
+        run_fn(max_ring_pages)
+        return
     gears: list[tuple[int, int]] = []
     seen_pg: set[int] = set()
     for thresh in (256, 512, 1024, 1536, 2048, 3072):
@@ -1823,6 +1938,74 @@ def _dispatch_swabatch_w_pg(
         run_fn(max_ring_pages)
 
 
+def _start_fetch_duo_pages(
+    seq,
+    slot,
+    *,
+    w_pg: int,
+    duo_sink_tokens: int,
+    page_size: int,
+    sliding_window: int | None,
+    kv_cache_hbm_ref,
+    bkv_vmem_ref,
+    bkv_sems,
+    kv_lens_ref,
+    page_indices_ref,
+    cu_q_lens_ref,
+    cu_kv_lens_ref,
+    num_page_indices: int,
+    probe: str | None = None,
+):
+    """Fetches [0..sink) + [local_tail) HBM pages into ``bkv_vmem_ref[slot]``."""
+    if probe == "nodma":
+        return jnp.int32(0)
+    _, act, kvl, rf_t, re_t, npg_t, pb_t = _rpad_seq_info(
+        seq,
+        kv_lens_ref=kv_lens_ref,
+        page_indices_ref=page_indices_ref,
+        cu_q_lens_ref=cu_q_lens_ref,
+        cu_kv_lens_ref=cu_kv_lens_ref,
+        num_page_indices=num_page_indices,
+        page_size=page_size,
+        sliding_window=sliding_window,
+        dq=1,
+        probe=probe,
+    )
+    _, _, _, use_split, npg = _duo_seq_layout(
+        kvl,
+        rf_t,
+        re_t,
+        npg_t,
+        act,
+        w_pg=w_pg,
+        duo_sink_tokens=duo_sink_tokens,
+        page_size=page_size,
+    )
+    pb_home = _pow2_cdiv(cu_kv_lens_ref[seq], page_size)
+    duo_spg = cdiv(duo_sink_tokens, page_size)
+    n_phys_pages = kv_cache_hbm_ref.shape[0]
+    sem = bkv_sems.at[slot]
+    for p_i in range(w_pg):
+        @pl.when(p_i < npg)
+        def _(pi=p_i):
+            pg_raw = (
+                (pb_home + pi)
+                if pi < duo_spg
+                else jnp.where(use_split, pb_t + (pi - duo_spg), pb_home + pi)
+            )
+            pg = jnp.clip(
+                page_indices_ref[jnp.clip(pg_raw, 0, num_page_indices - 1)],
+                0,
+                n_phys_pages - 1,
+            )
+            pltpu.make_async_copy(
+                kv_cache_hbm_ref.at[pl.ds(pg, 1)],
+                bkv_vmem_ref.at[slot, pl.ds(pi, 1)],
+                sem,
+            ).start()
+    return npg
+
+
 def _start_swabatch_group_dmas(
     g_idx,
     slot,
@@ -1840,11 +2023,67 @@ def _start_swabatch_group_dmas(
     num_page_indices: int,
     page_size: int,
     sliding_window: int | None,
+    duo_sink_tokens: int = 0,
 ):
     """Starts fixed-byte (group_sz * w_pg) HBM->VMEM page DMAs for one swabatch group."""
     sem = bkv_sems.at[slot]
     n_phys_pages = kv_cache_hbm_ref.shape[0]
     safe_pg = jnp.clip(page_indices_ref[num_page_indices - 1], 0, n_phys_pages - 1)
+    if duo_sink_tokens > 0:
+        duo_spg = cdiv(duo_sink_tokens, page_size)
+        sub_duo = []
+        for sub in range(group_sz):
+            seq = group_sz * g_idx + sub
+            _, act, kvl, rf_t, re_t, npg_t, pb_t = _rpad_seq_info(
+                seq,
+                kv_lens_ref=kv_lens_ref,
+                page_indices_ref=page_indices_ref,
+                cu_q_lens_ref=cu_q_lens_ref,
+                cu_kv_lens_ref=cu_kv_lens_ref,
+                num_page_indices=num_page_indices,
+                page_size=page_size,
+                sliding_window=sliding_window,
+                dq=1,
+            )
+            act_seq = (seq < n_active) & act
+            _, _, _, use_split, npg = _duo_seq_layout(
+                kvl,
+                rf_t,
+                re_t,
+                npg_t,
+                act_seq,
+                w_pg=w_pg,
+                duo_sink_tokens=duo_sink_tokens,
+                page_size=page_size,
+            )
+            seq_home = _pow2_cdiv(cu_kv_lens_ref[seq], page_size)
+            pb_tail = jnp.where(use_split, pb_t, seq_home)
+            pb_home = jnp.where(act_seq, jnp.clip(seq_home, 0, num_page_indices - 1), jnp.int32(0))
+            pb_tail_s = jnp.where(act_seq, jnp.clip(pb_tail, 0, num_page_indices - 1), jnp.int32(0))
+            pg0 = jnp.clip(page_indices_ref[pb_home], 0, n_phys_pages - 1)
+            safe_pg = jnp.where(act_seq, pg0, safe_pg)
+            sub_duo.append((act_seq, use_split, npg, pb_home, pb_tail_s, pg0))
+        for sub, (act_seq, use_split, npg, pb_home, pb_tail_s, pg0) in enumerate(sub_duo):
+            sub_fallback = jnp.where(act_seq, pg0, safe_pg)
+            for p_i in range(w_pg):
+                pg_idx_raw = (
+                    (pb_home + p_i)
+                    if p_i < duo_spg
+                    else jnp.where(use_split, pb_tail_s + (p_i - duo_spg), pb_home + p_i)
+                )
+                pg_idx = jnp.clip(pg_idx_raw, 0, num_page_indices - 1)
+                pg = jnp.where(
+                    act_seq & (p_i < npg),
+                    jnp.clip(page_indices_ref[pg_idx], 0, n_phys_pages - 1),
+                    sub_fallback,
+                )
+                pltpu.make_async_copy(
+                    kv_cache_hbm_ref.at[pl.ds(pg, 1)],
+                    bkv_vmem_ref.at[slot, pl.ds(sub * w_pg + p_i, 1)],
+                    sem,
+                ).start()
+        return
+
     sub_info = []
     for sub in range(group_sz):
         seq = group_sz * g_idx + sub
@@ -1933,6 +2172,12 @@ def prepare_and_start_rpad_dmas(
     )
     num_page_indices = page_indices_ref.shape[0]
     n_active = jnp.clip(distribution_ref[0], 0, max_num_seqs)
+    duo_sink_tok = cfg.duo_sink_tokens
+    eff_sw = (
+        cfg.duo_window
+        if (duo_sink_tok > 0 and (sliding_window is None or cfg.duo_window < sliding_window))
+        else sliding_window
+    )
 
     def _seq_info(seq):
         return _rpad_seq_info(
@@ -1943,7 +2188,7 @@ def prepare_and_start_rpad_dmas(
             cu_kv_lens_ref=cu_kv_lens_ref,
             num_page_indices=num_page_indices,
             page_size=page_size,
-            sliding_window=sliding_window,
+            sliding_window=eff_sw,
             dq=1,
             probe=probe,
         )
@@ -1966,7 +2211,18 @@ def prepare_and_start_rpad_dmas(
     if cfg.loop_kind == "swabatch":
         def _scan_swa_b(s_i, acc):
             mx_re, mn_pg, all_a = acc
-            _, act_i, _, _, re_i, npg_i, _ = _seq_info(s_i)
+            _, act_i, kvl_i, rf_i, re_i, npg_i, _ = _seq_info(s_i)
+            if duo_sink_tok > 0:
+                _, _, _, _, npg_i = _duo_seq_layout(
+                    kvl_i,
+                    rf_i,
+                    re_i,
+                    npg_i,
+                    act_i,
+                    w_pg=cfg.max_ring_pages,
+                    duo_sink_tokens=duo_sink_tok,
+                    page_size=page_size,
+                )
             return (
                 jnp.where(act_i, jnp.maximum(mx_re, re_i), mx_re),
                 jnp.where(act_i, jnp.minimum(mn_pg, npg_i), mn_pg),
@@ -2021,8 +2277,27 @@ def prepare_and_start_rpad_dmas(
                 for s_init in range(num_ahead_b):
                     @pl.when(s_init < n_active)
                     def _(si=s_init):
-                        _, _, _, _, _, n_pg, pg_base = _seq_info(si)
-                        _start_fetch(pg_base, n_pg, si)
+                        if duo_sink_tok > 0:
+                            _start_fetch_duo_pages(
+                                si,
+                                si,
+                                w_pg=w_pg,
+                                duo_sink_tokens=duo_sink_tok,
+                                page_size=page_size,
+                                sliding_window=eff_sw,
+                                kv_cache_hbm_ref=kv_cache_hbm_ref,
+                                bkv_vmem_ref=bkv_vmem_ref,
+                                bkv_sems=bkv_sems,
+                                kv_lens_ref=kv_lens_ref,
+                                page_indices_ref=page_indices_ref,
+                                cu_q_lens_ref=cu_q_lens_ref,
+                                cu_kv_lens_ref=cu_kv_lens_ref,
+                                num_page_indices=num_page_indices,
+                                probe=probe,
+                            )
+                        else:
+                            _, _, _, _, _, n_pg, pg_base = _seq_info(si)
+                            _start_fetch(pg_base, n_pg, si)
 
             if can_grp_pre:
                 n_grp = (n_active + grp_sz - 1) // grp_sz
@@ -2044,7 +2319,8 @@ def prepare_and_start_rpad_dmas(
                             cu_kv_lens_ref=cu_kv_lens_ref,
                             num_page_indices=num_page_indices,
                             page_size=page_size,
-                            sliding_window=sliding_window,
+                            sliding_window=eff_sw,
+                            duo_sink_tokens=duo_sink_tok,
                         )
             else:
                 _prep_single()
@@ -2054,6 +2330,7 @@ def prepare_and_start_rpad_dmas(
             max_ring_pages=cfg.max_ring_pages,
             page_size=page_size,
             run_fn=_prep_swa,
+            bypass_gears=(duo_sink_tok > 0),
         )
         return (max_re_b, min_pg_b, all_act_b)
 
@@ -2188,6 +2465,12 @@ def _run_rpad_vmem_core(
     q_rows = q_head_rows * dq
     q_out_rows = q_out_head_rows * dq
     n_active = jnp.clip(distribution_ref[0], 0, max_num_seqs)
+    duo_sink_tok = cfg.duo_sink_tokens
+    eff_sw = (
+        cfg.duo_window
+        if (duo_sink_tok > 0 and (sliding_window is None or cfg.duo_window < sliding_window))
+        else sliding_window
+    )
 
     def seq_info(seq):
         return _rpad_seq_info(
@@ -2198,7 +2481,7 @@ def _run_rpad_vmem_core(
             cu_kv_lens_ref=cu_kv_lens_ref,
             num_page_indices=num_page_indices,
             page_size=page_size,
-            sliding_window=sliding_window,
+            sliding_window=eff_sw,
             dq=dq,
             probe=probe,
         )
@@ -3034,6 +3317,7 @@ def _run_rpad_vmem_core(
         allow_fp8_dots: bool = False,
         use_page_reduce: bool = True,
         use_pbf16: bool = False,
+        duo_sk_lim=None,
     ):
         m_prev, l_prev, acc_prev = carry
         half_w = w_k // 2
@@ -3063,7 +3347,10 @@ def _run_rpad_vmem_core(
         if mask_bounds:
             c_e = _bd4_c_even_iota(r0, half_w, q_out_rows, eff_hw=eff_hw)
             c_o = c_e + 1
-            if sliding_window is not None:
+            if duo_sk_lim is not None:
+                cond_e = ((c_e < duo_sk_lim) | ((c_e >= rf_rows) & (c_e < rel_end))) & valid_pad
+                cond_o = ((c_o < duo_sk_lim) | ((c_o >= rf_rows) & (c_o < rel_end))) & valid_pad
+            elif sliding_window is not None:
                 cond_e = (c_e >= rf_rows) & (c_e < rel_end) & valid_pad
                 cond_o = (c_o >= rf_rows) & (c_o < rel_end) & valid_pad
             else:
@@ -3249,6 +3536,8 @@ def _run_rpad_vmem_core(
         n_slot_pages: int,
         *,
         skip_sanitize: bool = False,
+        duo_use_split=None,
+        duo_sk_lim=None,
     ):
         """Boundary-sanitized monolithic streaming QK -> 1-shot softmax -> PV."""
         s_new, _, acc0 = init_new_token_state(q_bf16, q_row)
@@ -3257,7 +3546,22 @@ def _run_rpad_vmem_core(
 
         w_tot = n_slot_pages * page_size
         if not skip_sanitize:
-            sanitize_slot_boundaries(slot, rel_first, rel_end, n_slot_pages)
+            if duo_sk_lim is not None and duo_sink_tok > 0:
+                if not cfg.lazy_slot_zero:
+                    duo_spg_c = cdiv(duo_sink_tok, page_size)
+                    for p_i in range(n_slot_pages):
+                        lo_p, hi_p = _duo_san_bounds(
+                            p_i,
+                            duo_use_split,
+                            rel_first,
+                            rel_end,
+                            duo_spg=duo_spg_c,
+                            duo_sink_tokens=duo_sink_tok,
+                            page_size=page_size,
+                        )
+                        _sanitize_page_u32(slot, p_i, lo_p, hi_p)
+            else:
+                sanitize_slot_boundaries(slot, rel_first, rel_end, n_slot_pages)
         if cfg.fp8_dots:
             q_f32_d = q_bf16.astype(jnp.float32)
             q_mx = jnp.maximum(jnp.max(jnp.abs(q_f32_d)), jnp.float32(1e-6))
@@ -3286,6 +3590,7 @@ def _run_rpad_vmem_core(
                 eff_sc=exp2_sc_eff,
                 allow_fp8_dots=True,
                 use_page_reduce=cfg.page_reduce,
+                duo_sk_lim=duo_sk_lim,
             )
             return finalize_out(st_1p[1], st_1p[2])
 
@@ -3300,7 +3605,10 @@ def _run_rpad_vmem_core(
             h_io = lax.broadcasted_iota(jnp.int32, (q_rows, half_w), 1)
             c_e = 2 * h_io
             c_o = c_e + 1
-            if sliding_window is not None:
+            if duo_sk_lim is not None:
+                s_e = jnp.where((c_e < duo_sk_lim) | ((c_e >= rel_first) & (c_e < rel_end)), s_e, _MASK_LOGIT)
+                s_o = jnp.where((c_o < duo_sk_lim) | ((c_o >= rel_first) & (c_o < rel_end)), s_o, _MASK_LOGIT)
+            elif sliding_window is not None:
                 s_e = jnp.where((c_e >= rel_first) & (c_e < rel_end), s_e, _MASK_LOGIT)
                 s_o = jnp.where((c_o >= rel_first) & (c_o < rel_end), s_o, _MASK_LOGIT)
             else:
@@ -3353,7 +3661,9 @@ def _run_rpad_vmem_core(
             v_early = None
         s_all = jnp.matmul(q_dot, k_all.T, preferred_element_type=jnp.float32)
         k_col = _col_iota(0, w_tot, q_rows)
-        if sliding_window is not None:
+        if duo_sk_lim is not None:
+            valid_s = (k_col < duo_sk_lim) | ((k_col >= rel_first) & (k_col < rel_end))
+        elif sliding_window is not None:
             valid_s = (k_col >= rel_first) & (k_col < rel_end)
         else:
             valid_s = k_col < rel_end
@@ -6288,7 +6598,18 @@ def _run_rpad_vmem_core(
     elif cfg.loop_kind == "swabatch" and one_block_per_seq and dq == 1:
         def _scan_swa_b(s_i, acc):
             mx_re, mn_pg, all_a = acc
-            _, act_i, _, _, re_i, npg_i, _ = seq_info(s_i)
+            _, act_i, kvl_i, rf_i, re_i, npg_i, _ = seq_info(s_i)
+            if duo_sink_tok > 0:
+                _, _, _, _, npg_i = _duo_seq_layout(
+                    kvl_i,
+                    rf_i,
+                    re_i,
+                    npg_i,
+                    act_i,
+                    w_pg=max_ring_pages,
+                    duo_sink_tokens=duo_sink_tok,
+                    page_size=page_size,
+                )
             return (
                 jnp.where(act_i, jnp.maximum(mx_re, re_i), mx_re),
                 jnp.where(act_i, jnp.minimum(mn_pg, npg_i), mn_pg),
@@ -6454,8 +6775,27 @@ def _run_rpad_vmem_core(
 
                         @pl.when(s_init < n_active)
                         def _(si=s_init):
-                            _, _, _, _, _, n_pg, pg_base = seq_info(si)
-                            start_fetch_pages(pg_base, n_pg, si)
+                            if duo_sink_tok > 0:
+                                _start_fetch_duo_pages(
+                                    si,
+                                    si,
+                                    w_pg=w_pg,
+                                    duo_sink_tokens=duo_sink_tok,
+                                    page_size=page_size,
+                                    sliding_window=eff_sw,
+                                    kv_cache_hbm_ref=kv_cache_hbm_ref,
+                                    bkv_vmem_ref=bkv_vmem_ref,
+                                    bkv_sems=bkv_sems,
+                                    kv_lens_ref=kv_lens_ref,
+                                    page_indices_ref=page_indices_ref,
+                                    cu_q_lens_ref=cu_q_lens_ref,
+                                    cu_kv_lens_ref=cu_kv_lens_ref,
+                                    num_page_indices=num_page_indices,
+                                    probe=probe,
+                                )
+                            else:
+                                _, _, _, _, _, n_pg, pg_base = seq_info(si)
+                                start_fetch_pages(pg_base, n_pg, si)
                 if use_hoist_kv and not hoist_done_pre_wpg:
                     precompute_hoisted_new_kv()
 
@@ -6464,17 +6804,56 @@ def _run_rpad_vmem_core(
 
                     @pl.when(fut_seq < n_active)
                     def _():
-                        _, _, _, _, _, n_pg_f, pg_base_f = seq_info(fut_seq)
-                        start_fetch_pages(pg_base_f, n_pg_f, fut_slot)
+                        if duo_sink_tok > 0:
+                            _start_fetch_duo_pages(
+                                fut_seq,
+                                fut_slot,
+                                w_pg=w_pg,
+                                duo_sink_tokens=duo_sink_tok,
+                                page_size=page_size,
+                                sliding_window=eff_sw,
+                                kv_cache_hbm_ref=kv_cache_hbm_ref,
+                                bkv_vmem_ref=bkv_vmem_ref,
+                                bkv_sems=bkv_sems,
+                                kv_lens_ref=kv_lens_ref,
+                                page_indices_ref=page_indices_ref,
+                                cu_q_lens_ref=cu_q_lens_ref,
+                                cu_kv_lens_ref=cu_kv_lens_ref,
+                                num_page_indices=num_page_indices,
+                                probe=probe,
+                            )
+                        else:
+                            _, _, _, _, _, n_pg_f, pg_base_f = seq_info(fut_seq)
+                            start_fetch_pages(pg_base_f, n_pg_f, fut_slot)
 
                     q_r, act, kvl, rf, re, n_pg, _ = seq_info(seq)
+                    if duo_sink_tok > 0:
+                        sk_lim, rf, re, use_split, n_pg = _duo_seq_layout(
+                            kvl,
+                            rf,
+                            re,
+                            n_pg,
+                            act,
+                            w_pg=w_pg,
+                            duo_sink_tokens=duo_sink_tok,
+                            page_size=page_size,
+                        )
+                    else:
+                        sk_lim, use_split = None, None
                     wait_fetch_pages(n_pg, slot)
                     enqueue_kv_write(seq, q_r, act, kvl, slot, re - 1)
 
                     @pl.when(act)
                     def _():
                         o_vmem_ref[q_r] = compute_stream1p(
-                            slot, q_vmem_ref[q_r], q_r, rf, re, w_pg
+                            slot,
+                            q_vmem_ref[q_r],
+                            q_r,
+                            rf,
+                            re,
+                            w_pg,
+                            duo_use_split=use_split,
+                            duo_sk_lim=sk_lim,
                         )
 
                     @pl.when(~act)
@@ -6507,7 +6886,8 @@ def _run_rpad_vmem_core(
                                 cu_kv_lens_ref=cu_kv_lens_ref,
                                 num_page_indices=num_page_indices,
                                 page_size=page_size,
-                                sliding_window=sliding_window,
+                                sliding_window=eff_sw,
+                                duo_sink_tokens=duo_sink_tok,
                             )
                 if not hoist_done_pre_wpg:
                     precompute_hoisted_new_kv()
@@ -6613,20 +6993,36 @@ def _run_rpad_vmem_core(
                             cu_kv_lens_ref=cu_kv_lens_ref,
                             num_page_indices=num_page_indices,
                             page_size=page_size,
-                            sliding_window=sliding_window,
+                            sliding_window=eff_sw,
+                            duo_sink_tokens=duo_sink_tok,
                         )
 
                     dst = bkv_vmem_ref.at[sl, pl.ds(0, grp_sz * w_pg)]
                     pltpu.make_async_copy(dst, dst, bkv_sems.at[sl]).wait()
 
-                    rf_list, re_list, act_list = [], [], []
+                    rf_list, re_list, sk_list, act_list = [], [], [], []
+                    duo_spg_c = cdiv(duo_sink_tok, page_size) if duo_sink_tok > 0 else 0
                     for sub in range(grp_sz):
                         seq = grp_sz * g_i + sub
                         q_r, act_raw, kvl, rf, re_raw, npg_raw, _ = seq_info(seq)
                         act = (seq < n_active) & act_raw
-                        re = jnp.where(act, re_raw, jnp.int32(0))
-                        npg = jnp.where(act, npg_raw, jnp.int32(0))
-                        rf_seq = jnp.where(act, rf, jnp.int32(0))
+                        if duo_sink_tok > 0:
+                            sk_lim, rf_seq, re, use_split, npg = _duo_seq_layout(
+                                kvl,
+                                rf,
+                                re_raw,
+                                npg_raw,
+                                act,
+                                w_pg=w_pg,
+                                duo_sink_tokens=duo_sink_tok,
+                                page_size=page_size,
+                            )
+                            sk_list.append(sk_lim)
+                        else:
+                            re = jnp.where(act, re_raw, jnp.int32(0))
+                            npg = jnp.where(act, npg_raw, jnp.int32(0))
+                            rf_seq = jnp.where(act, rf, jnp.int32(0))
+                            use_split = None
                         rf_list.append(rf_seq)
                         re_list.append(re)
                         act_list.append(act)
@@ -6657,7 +7053,19 @@ def _run_rpad_vmem_core(
                                     ).start()
 
                         if not cfg.lazy_slot_zero:
-                            if fast_u32_san or fast_bd4_san:
+                            if duo_sink_tok > 0:
+                                for p_i in range(w_pg):
+                                    lo_p, hi_p = _duo_san_bounds(
+                                        p_i,
+                                        use_split,
+                                        rf_seq,
+                                        re,
+                                        duo_spg=duo_spg_c,
+                                        duo_sink_tokens=duo_sink_tok,
+                                        page_size=page_size,
+                                    )
+                                    _san_grp_pg(sl, pg_base_sl + p_i, lo_p, hi_p)
+                            elif fast_u32_san or fast_bd4_san:
                                 for p_i in range(w_pg):
                                     lo_p = rf_seq if p_i == 0 else jnp.int32(0)
                                     hi_p = jnp.clip(re - p_i * page_size, 0, page_size)
@@ -6735,7 +7143,18 @@ def _run_rpad_vmem_core(
                             k_sub = jnp.concatenate([k0_g[sub], k1_g[sub]], axis=0)
                             q_sub_bd = _to_bd4_q(q_g[sub])
                             se_s, so_s = _bd4_logits_split(q_sub_bd, k_sub, 1, half_w)
-                            if sliding_window is not None:
+                            if duo_sink_tok > 0:
+                                se_s = jnp.where(
+                                    (col_sub_e < sk_list[sub]) | ((col_sub_e >= rf_list[sub]) & (col_sub_e < re_list[sub])),
+                                    se_s,
+                                    _MASK_LOGIT,
+                                )
+                                so_s = jnp.where(
+                                    (col_sub_o < sk_list[sub]) | ((col_sub_o >= rf_list[sub]) & (col_sub_o < re_list[sub])),
+                                    so_s,
+                                    _MASK_LOGIT,
+                                )
+                            elif sliding_window is not None:
                                 se_s = jnp.where(
                                     (col_sub_e >= rf_list[sub]) & (col_sub_e < re_list[sub]),
                                     se_s,
@@ -6824,7 +7243,18 @@ def _run_rpad_vmem_core(
                                 k_o_g[sub].T,
                                 preferred_element_type=jnp.float32,
                             )
-                            if sliding_window is not None:
+                            if duo_sink_tok > 0:
+                                se_s = jnp.where(
+                                    (col_sub_e < sk_list[sub]) | ((col_sub_e >= rf_list[sub]) & (col_sub_e < re_list[sub])),
+                                    se_s,
+                                    _MASK_LOGIT,
+                                )
+                                so_s = jnp.where(
+                                    (col_sub_o < sk_list[sub]) | ((col_sub_o >= rf_list[sub]) & (col_sub_o < re_list[sub])),
+                                    so_s,
+                                    _MASK_LOGIT,
+                                )
+                            elif sliding_window is not None:
                                 se_s = jnp.where(
                                     (col_sub_e >= rf_list[sub]) & (col_sub_e < re_list[sub]),
                                     se_s,
@@ -6888,7 +7318,13 @@ def _run_rpad_vmem_core(
                             k_all[sub * w_tok : (sub + 1) * w_tok].T,
                             preferred_element_type=jnp.float32,
                         )
-                        if sliding_window is not None:
+                        if duo_sink_tok > 0:
+                            sc_s = jnp.where(
+                                (col_sub < sk_list[sub]) | ((col_sub >= rf_list[sub]) & (col_sub < re_list[sub])),
+                                sc_s,
+                                _MASK_LOGIT,
+                            )
+                        elif sliding_window is not None:
                             sc_s = jnp.where(
                                 (col_sub >= rf_list[sub]) & (col_sub < re_list[sub]),
                                 sc_s,
@@ -6964,6 +7400,7 @@ def _run_rpad_vmem_core(
             max_ring_pages=max_ring_pages,
             page_size=page_size,
             run_fn=_run_swa_fixed_pages,
+            bypass_gears=(duo_sink_tok > 0),
         )
     elif one_block_per_seq:
         num_ahead = num_slots - 1
@@ -7428,7 +7865,11 @@ def run_decode_fast_rpa(
     one_block_per_seq = (
         False
         if cfg.loop_kind == "ring4k"
-        else (True if sliding_window is not None else (pages_per_seq <= cfg.max_ring_pages))
+        else (
+            True
+            if (sliding_window is not None or cfg.duo_sink_tokens > 0)
+            else (pages_per_seq <= cfg.max_ring_pages)
+        )
     )
 
     def _run_cfg(run_cfg: DecodeFastConfig, run_one_block: bool) -> tuple[jax.Array, jax.Array]:
@@ -7517,6 +7958,8 @@ def run_decode_fast_rpa(
             scope_name += "-gate"
         if sliding_window is not None:
             scope_name += f"-sw_{sliding_window}"
+        if run_cfg.duo_sink_tokens > 0:
+            scope_name += f"-duos{run_cfg.duo_sink_tokens}-duow{run_cfg.duo_window}"
         if native_tp16:
             scope_name += "-tp16"
         if use_tp16_q8:
@@ -7756,6 +8199,7 @@ def run_decode_fast_rpa(
     # wrapping it in an outer lax.switch adds ~5.5-6.5 us/occ XLA overhead.
     if (
         use_adaptive_c1024
+        and cfg.duo_sink_tokens == 0
         and not _uses_swabatch_group(
             cfg,
             one_block_per_seq=one_block_per_seq,

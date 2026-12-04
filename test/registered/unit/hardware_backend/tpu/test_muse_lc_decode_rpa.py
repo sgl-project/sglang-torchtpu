@@ -10137,6 +10137,214 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             jax.clear_caches()
             gc.collect()
 
+    def test_w55_duo_attention_rpad_parity_and_aot(self):
+        """Verify dec-rpa-w55: opt-in DuoAttention RPAd sparse parity, 0x7F poison invariance, shared bypass & AOT."""
+        import gc
+        from unittest.mock import patch
+
+        from jax import lax
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, PartitionSpec as P
+        from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
+            parse_decode_fast_config,
+            run_decode_fast_rpa,
+        )
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        # 1. Config routing + shared64 bypass + SWA non-interference + default-OFF checks
+        cfg_sh_duo = parse_decode_fast_config(
+            "tp16,w8,c1024,batchfull,dyn4k,shared64,duo2k",
+            sliding_window=None, pages_per_seq=512, page_size=512,
+            decode_query_size=1, shared_group=64, kv_pack_bd4=True, b_tokens=64,
+        )
+        self.assertEqual((cfg_sh_duo.loop_kind, cfg_sh_duo.num_slots), ("swabatch", 3))
+        self.assertEqual(cfg_sh_duo.shared_group_size, 0)
+        self.assertEqual(cfg_sh_duo.max_ring_pages, 6)
+        self.assertEqual((cfg_sh_duo.duo_sink_tokens, cfg_sh_duo.duo_window), (512, 2048))
+
+        cfg_d2_b256 = parse_decode_fast_config(
+            "w8,c1024,batchfull,dyn4k,duos1024,duow1024",
+            sliding_window=None, pages_per_seq=512, page_size=512,
+            decode_query_size=1, kv_pack_dense2=True, b_tokens=256,
+        )
+        self.assertEqual((cfg_d2_b256.loop_kind, cfg_d2_b256.num_slots, cfg_d2_b256.max_ring_pages), ("swabatch", 3, 5))
+        self.assertEqual((cfg_d2_b256.duo_sink_tokens, cfg_d2_b256.duo_window), (1024, 1024))
+
+        cfg_swa_keep = parse_decode_fast_config(
+            "tp16,w8,c1024,batchfull,dyn4k,duo2k",
+            sliding_window=2048, pages_per_seq=8, page_size=512,
+            decode_query_size=1, kv_pack_bd4=True, b_tokens=64,
+        )
+        self.assertEqual((cfg_swa_keep.duo_sink_tokens, cfg_swa_keep.duo_window), (0, 0))
+
+        rng = np.random.default_rng(20265501)
+        ip = pltpu.InterpretParams(
+            dma_execution_mode="eager",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+
+        def _check_duo_case(*, bd4: bool, bs: int, pps: int, phys_r: int, ps_tok: int, kvl_list: list[int], n_comp: int, mode_str: str):
+            w_tok = 2048
+            sink_tok = 512
+            sink_pg = sink_tok // ps_tok
+            n_pg = bs * pps + 8
+            # Unsigned signed-FP8 pool (magnitude >= ~0.03) + explicit 0x7F NaN poison outside valid sink/tail spans!
+            kv_u8 = rng.integers(0x28, 0x3D, size=(n_pg, phys_r, 1, 4, 128), dtype=np.uint8) | (
+                rng.integers(0, 2, size=(n_pg, phys_r, 1, 4, 128), dtype=np.uint8) << np.uint8(7)
+            )
+            kvl_np = np.array(kvl_list, dtype=np.int32)
+            # Poison unused middle pages [sink_pg .. tail_pg-1] AND pre-window [0..rf_t) of tail_pg!
+            tot_wpg = sink_pg + (w_tok + ps_tok - 1) // ps_tok + 1
+            for s_i, kvl in enumerate(kvl_list):
+                if kvl <= 0:
+                    continue
+                if kvl > tot_wpg * ps_tok:
+                    cache_kv = kvl - 1
+                    first_tail = cache_kv - (w_tok - 1)
+                    tail_pg = first_tail // ps_tok
+                    for p_off in range(sink_pg, tail_pg):
+                        kv_u8[s_i * pps + p_off] = np.uint8(0x7F)
+                    rf_t = first_tail % ps_tok
+                    if rf_t > 0:
+                        pack_k = 4 if bd4 else 2
+                        r_lim = rf_t // pack_k
+                        kv_u8[s_i * pps + tail_pg, :r_lim] = np.uint8(0x7F)
+            cols = 512 if bd4 else 1024
+            q_j = jnp.asarray(rng.standard_normal((1, bs, 8, 2, 128)) * 0.3, jnp.bfloat16)
+            km_j = jnp.asarray(rng.standard_normal((bs, 1, 4, 128)) * 0.3, jnp.float8_e4m3fn)
+            gt_j = jnp.asarray(rng.standard_normal((bs, cols)) * 0.2, jnp.bfloat16)
+            kvc_j = lax.bitcast_convert_type(jnp.asarray(kv_u8, jnp.uint8), jnp.float8_e4m3fn)
+            kl_j = jnp.asarray(kvl_np, jnp.int32)
+            pi_j = jnp.arange(bs * pps, dtype=jnp.int32)
+            cq_j = jnp.arange(bs + 1, dtype=np.int32)
+            ckv_j = jnp.arange(bs + 1, dtype=np.int32) * (pps * ps_tok)
+            dt_j = jnp.asarray([bs - 1, bs, bs], jnp.int32)
+
+            out_d, kv_d = run_decode_fast_rpa(
+                q_j, km_j, None, kvc_j, kl_j, pi_j, cq_j, ckv_j, dt_j,
+                sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                mode_str=mode_str, decode_query_size=1, fused_out_pack=2,
+                prepared_inputs=True, gate=gt_j, out_norm_eps=1e-5,
+                kv_pack_dense2=(not bd4), kv_pack_bd4=bd4, interpret=ip,
+            )
+            o_np = np.asarray(out_d, np.float64)
+            self.assertTrue(np.all(np.isfinite(o_np)), mode_str)
+            self.assertTrue(np.all(o_np[bs - 1 :] == 0), mode_str)
+
+            # Build compacted Full-attention reference for the first n_comp (aligned split + short unsplit) seqs
+            pps_c = tot_wpg + 2
+            kvc_c_u8 = np.zeros((bs * pps_c + 8, phys_r, 1, 4, 128), dtype=np.uint8)
+            kvl_c = np.zeros((bs,), dtype=np.int32)
+            for s_i in range(n_comp):
+                kvl = kvl_list[s_i]
+                if kvl <= tot_wpg * ps_tok:
+                    n_cp = (kvl + ps_tok - 1) // ps_tok
+                    kvc_c_u8[s_i * pps_c : s_i * pps_c + n_cp] = kv_u8[s_i * pps : s_i * pps + n_cp]
+                    kvl_c[s_i] = kvl
+                else:
+                    cache_kv = kvl - 1
+                    tail_pg = (cache_kv - (w_tok - 1)) // ps_tok
+                    n_t = w_tok // ps_tok
+                    kvc_c_u8[s_i * pps_c : s_i * pps_c + sink_pg] = kv_u8[s_i * pps : s_i * pps + sink_pg]
+                    kvc_c_u8[s_i * pps_c + sink_pg : s_i * pps_c + sink_pg + n_t] = kv_u8[s_i * pps + tail_pg : s_i * pps + tail_pg + n_t]
+                    kvl_c[s_i] = sink_tok + w_tok
+            out_r, kv_r = run_decode_fast_rpa(
+                q_j, km_j, None,
+                lax.bitcast_convert_type(jnp.asarray(kvc_c_u8, jnp.uint8), jnp.float8_e4m3fn),
+                jnp.asarray(kvl_c, jnp.int32),
+                jnp.arange(bs * pps_c, dtype=jnp.int32),
+                cq_j,
+                jnp.arange(bs + 1, dtype=np.int32) * (pps_c * ps_tok),
+                jnp.asarray([n_comp, bs, bs], jnp.int32),
+                sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                mode_str=("tp16,w8,c4096,ring4k,b1,swanoz" if bd4 else "w8,c4096,ring4k,b1,swanoz"),
+                decode_query_size=1, fused_out_pack=2, prepared_inputs=True,
+                gate=gt_j, out_norm_eps=1e-5, kv_pack_dense2=(not bd4), kv_pack_bd4=bd4, interpret=ip,
+            )
+            o_d = o_np[:n_comp].ravel()
+            o_ref = np.asarray(out_r, np.float64)[:n_comp].ravel()
+            maxd = float(np.max(np.abs(o_d - o_ref)))
+            cos = float(np.dot(o_d, o_ref) / (np.linalg.norm(o_d) * np.linalg.norm(o_ref) + 1e-12))
+            self.assertLessEqual(maxd, 0.03, (mode_str, maxd))
+            self.assertGreater(cos, 0.9999, (mode_str, cos))
+            kv_du8 = np.asarray(kv_d).view(np.uint8)
+            kv_ru8 = np.asarray(kv_r).view(np.uint8)
+            pack_k = 4 if bd4 else 2
+            for s_i in range(n_comp):
+                pd = kvl_list[s_i] - 1
+                pr = int(kvl_c[s_i]) - 1
+                self.assertTrue(
+                    np.array_equal(
+                        kv_du8[s_i * pps + pd // ps_tok, (pd % ps_tok) // pack_k],
+                        kv_ru8[s_i * pps_c + pr // ps_tok, (pr % ps_tok) // pack_k],
+                    ),
+                    (mode_str, s_i),
+                )
+
+        # Case A: Grouped swabatch (_run_swa_grp_vec, batch4, unsanitized/non-swanoz) on D2 (ps=256 tok)
+        _check_duo_case(
+            bd4=False, bs=8, pps=24, phys_r=128, ps_tok=256,
+            kvl_list=[4608, 3584, 1500, 600, 4917, 3911, 3100, 0], n_comp=4,
+            mode_str="w8,b4,duo2k",
+        )
+        # Case B: Single-seq swabatch fallback (_run_swa_single, b1) on BD4 (ps=512 tok)
+        _check_duo_case(
+            bd4=True, bs=4, pps=12, phys_r=128, ps_tok=512,
+            kvl_list=[4608, 900, 4500, 0], n_comp=2,
+            mode_str="tp16,w8,b1,duo2k",
+        )
+
+        # 3. TPU7x AOT compilation checks (duo2k shared64 bypass + D2 B=256 fit + default-OFF 0-change)
+        s = lambda sh, dt_: jax.ShapeDtypeStruct(sh, dt_)
+        for topo, lbl, bs_a, pps_a, phys_r, sw_a, d2_a, bd4_a, m_a, want_sub in (
+            ("tpu7x:2x2x2", "w55_bd4_sh64_256k_duo2k", 64, 512, 128, None, False, True, "tp16,w8,c1024,batchfull,dyn4k,shared64,duo2k", "RPAd_fast-s3-c1024-swabatch-mp6"),
+            ("tpu7x:2x2x1", "w55_d2_b256_256k_duo2k", 256, 512, 256, None, True, False, "w8,c1024,batchfull,dyn4k,duo2k", "RPAd_fast-s3-c1024-swabatch-mp6"),
+            ("tpu7x:2x2x2", "w55_bd4_b64_default_off", 64, 512, 128, None, False, True, "tp16,w8,c1024,batchfull,dyn4k,swanoz", "RPAd_fast-s3-c16384-ring4k"),
+        ):
+            cols = 512 if bd4_a else 1024
+            tpu_devs = topologies.get_topology_desc(topo, platform="tpu").devices
+            mesh = Mesh(np.array(tpu_devs[:1]), ("x",))
+            abs_in = [
+                s((1, bs_a, 8, 2, 128), jnp.bfloat16),
+                s((bs_a, 1, 4, 128), jnp.float8_e4m3fn),
+                s((bs_a, cols), jnp.bfloat16),
+                s((bs_a * pps_a + 16, phys_r, 1, 4, 128), jnp.float8_e4m3fn),
+                s((bs_a,), jnp.int32),
+                s((bs_a * pps_a,), jnp.int32),
+                s((bs_a + 1,), jnp.int32),
+                s((bs_a + 1,), jnp.int32),
+                s((3,), jnp.int32),
+            ]
+            with (
+                patch("sglang_tpu.attention.pallas.util.get_torch_tpu_device_kind", return_value="TPU v7"),
+                tpu_info_for_cpu_export(),
+            ):
+                def _fn_w55(q_, km_, gt_, c_, kl_, pi_, cq_, ckv_, dt_, m_=m_a, d2_=d2_a, b4_=bd4_a, sw_=sw_a):
+                    return run_decode_fast_rpa(
+                        q_, km_, None, c_, kl_, pi_, cq_, ckv_, dt_,
+                        sm_scale=64.0 ** -0.5, sliding_window=sw_,
+                        k_scale=1.0, v_scale=1.0, mode_str=m_,
+                        decode_query_size=1, fused_out_pack=2, prepared_inputs=True,
+                        gate=gt_, out_norm_eps=1e-5,
+                        kv_pack_dense2=d2_, kv_pack_bd4=b4_,
+                    )
+
+                comp = jax.jit(
+                    jax.shard_map(
+                        _fn_w55,
+                        mesh=mesh,
+                        in_specs=(P(),) * len(abs_in),
+                        out_specs=(P(), P()),
+                        check_vma=False,
+                    )
+                ).lower(*abs_in).compile()
+            self.assertIn(want_sub, comp.as_text(), (lbl, want_sub))
+            del comp
+            jax.clear_caches()
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()
