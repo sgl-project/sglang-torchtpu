@@ -445,12 +445,27 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         from sglang.srt.mem_cache.allocation_sizing import (
             get_req_to_token_extra_context_len,
         )
-        from sglang.srt.runtime_context import get_parallel
+        from sglang.srt.runtime_context import (
+            get_context,
+            get_disagg,
+            get_exec,
+            get_parallel,
+        )
         from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 
+        ctx = get_context()
         server_args = getattr(model_runner, "server_args", None)
         spec_algo = getattr(model_runner, "spec_algorithm", None)
-        disagg_mode = getattr(server_args, "disaggregation_mode", "null") or "null"
+        disagg_mode = (
+            get_disagg().disaggregation_mode
+            if ctx.is_config_namespace_published("disagg")
+            else (getattr(server_args, "disaggregation_mode", "null") or "null")
+        )
+        return_indexer_topk = (
+            bool(get_exec().features.enable_return_indexer_topk)
+            if ctx.is_config_namespace_published("exec")
+            else bool(getattr(server_args, "enable_return_indexer_topk", False))
+        )
         dcp_size = get_parallel().attn_dcp_size
         page_size = model_runner.page_size
         page_stride = page_size * max(1, dcp_size)
@@ -468,8 +483,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             pages_per_seq=pages_per_seq,
             qblock_prefill=tpu_envs.SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL.get(),
             return_indexer_topk=(
-                bool(getattr(server_args, "enable_return_indexer_topk", False))
-                or get_global_indexer_capturer() is not None
+                return_indexer_topk or get_global_indexer_capturer() is not None
             ),
             disagg_speculative=(
                 disagg_mode != "null"

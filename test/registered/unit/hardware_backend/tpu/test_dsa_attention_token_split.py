@@ -331,20 +331,27 @@ def _phys_runner(
     return SimpleNamespace(
         model_config=SimpleNamespace(hf_config=hf_config, context_len=context_len),
         page_size=page_size,
-        server_args=SimpleNamespace(
-            enable_return_indexer_topk=return_topk,
-            disaggregation_mode=disagg_mode,
-        ),
+        server_args=None,
+        _disagg_mode=disagg_mode,
+        _return_topk=return_topk,
         spec_algorithm=_SpecAlgo(none=not spec_enabled),
     )
 
 
 class TestPhysicalTopkGate(CustomTestCase):
     def _resolve(self, runner=None, *, dcp_size: int = 1, extra_ctx: int = 4):
+        from sglang.srt.runtime_context import get_context
+
         runner = _phys_runner() if runner is None else runner
         backend = TpuPallasSparseMlaAttnBackend.__new__(TpuPallasSparseMlaAttnBackend)
         backend._kpool = runner.model_config.hf_config.index_kpool
         with (
+            get_context().override_server_args(
+                model_path="dummy",
+                page_size=max(1, runner.page_size),
+                disaggregation_mode=runner._disagg_mode,
+                enable_return_indexer_topk=runner._return_topk,
+            ),
             mock.patch(
                 "sglang.srt.runtime_context.get_parallel",
                 return_value=SimpleNamespace(attn_dcp_size=dcp_size),
@@ -446,6 +453,9 @@ class TestDistinctPhysicalOpRegistration(CustomTestCase):
     def test_logical_and_physical_ops_register_under_distinct_names(self):
         if torch._C._get_privateuse1_backend_name() == "privateuseone":
             torch.utils.rename_privateuse1_backend("tpu")
+            fake_tpu_dev = types.ModuleType("torch.tpu")
+            fake_tpu_dev.is_available = lambda: False
+            torch._register_device_module("tpu", fake_tpu_dev)
         fake_jax = types.ModuleType("jax")
         fake_jax.Array = torch.Tensor
         fake_pallas_mod = types.ModuleType("torch_tpu._internal.pallas")

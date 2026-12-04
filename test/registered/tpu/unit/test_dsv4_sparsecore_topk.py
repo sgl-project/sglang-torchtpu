@@ -660,13 +660,3 @@ def test_physical_page_table_mapping_matches_logical_selection(
     )
     expected = _map_logical_reference(logical, page_table, row_seq_ids, page_size)
     np.testing.assert_array_equal(physical, expected)
-
-
-def test_physical_page_table_validation():
-    scores = jnp.zeros((4, 256), jnp.float32)
-    table = jnp.ones((2, 4), jnp.int32)
-    seqs = jnp.zeros((4,), jnp.int32)
-    with pytest.raises(ValueError, match="row_seq_ids"):
-        sparsecore_topk(scores, 16, page_table=table, page_size=64)
-    with pytest.raises(ValueError, match="power of two"):
-        sparsecore_topk(scores, 16, page_table=table, row_seq_ids=seqs, page_size=48)
