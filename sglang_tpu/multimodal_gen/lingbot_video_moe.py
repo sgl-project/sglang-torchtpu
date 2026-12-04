@@ -284,7 +284,9 @@ def sampling_post_init(self) -> None:
 def deployment_config(self):
     """``get_model_deployment_config`` without CFG parallelism."""
     return dataclasses.replace(
-        _STOCK_DEPLOYMENT_CONFIG(self), supports_cfg_parallel=False
+        _STOCK_DEPLOYMENT_CONFIG(self),
+        auto_enable_cfg_parallel=False,
+        supports_cfg_parallel=False,
     )
 
 
@@ -334,7 +336,7 @@ def encode_inputs(self, inputs, device, dtype):
 
 def install_server_patches() -> None:
     LingBotVideoMoESamplingParams.__post_init__ = sampling_post_init
-    # ServerArgs then rejects --cfg-parallel-size > 1 and the auto-CFG layout.
+    # ServerArgs then rejects --cfg-parallel-size > 1 and never picks CFG itself.
     LingBotVideoMoEPipelineConfig.get_model_deployment_config = deployment_config
 
 

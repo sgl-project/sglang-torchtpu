@@ -427,6 +427,38 @@ class TestLingBotVideoMoEServerArgs(CustomTestCase):
                 else:
                     validate(args)
 
+    def test_a_launch_without_parallel_flags_runs_ulysses_on_every_core(self):
+        server_args = server_args_module.ServerArgs
+        args = SimpleNamespace(
+            pipeline_config=LingBotVideoMoEPipelineConfig(),
+            num_gpus=8,
+            tp_size=None,
+            dp_size=1,
+            sp_degree=None,
+            ulysses_degree=None,
+            ring_degree=None,
+            kv_gather_degree=None,
+            enable_cfg_parallel=None,
+            cfg_parallel_degree=None,
+            hsdp_shard_dim=None,
+            performance_mode="auto",
+            offload_during_compile=False,
+            is_arg_explicitly_set=lambda _: False,
+            # Its defaults guide (scale 6 with a negative prompt).
+            _model_default_uses_cfg=lambda: True,
+        )
+        args._dit_num_attention_heads = functools.partial(
+            server_args._dit_num_attention_heads, args
+        )
+        with contextlib.ExitStack() as stack:
+            for owner, name in _PATCHED:
+                stack.enter_context(patch.object(owner, name, getattr(owner, name)))
+            TpuOOTPlatform().apply_server_args_defaults(args)
+            server_args._adjust_parallelism(args)
+            server_args._validate_cfg_parallel(args)
+        layout = (args.enable_cfg_parallel, args.sp_degree, args.ulysses_degree)
+        self.assertEqual(layout, (False, 8, 8))
+
 
 class _Encoding(dict):
     def to(self, _device):
