@@ -55,7 +55,10 @@ from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_sparse import (
     zero_and_pack_muse_sparse_from_vmem,
 )
 from sglang_tpu.muse_megakernel.decode.b1_moe_b2_b16_kernel import (
+    _pad_rep_b16_inputs_to_8,
+    _pad_rep_rpad_meta_to_8,
     _prepare_rep_b16_setup,
+    _run_rep_fnorm_epilogue,
 )
 from sglang_tpu.muse_megakernel.decode.b1_moe_b2_kernel import (
     _alias_b2_weights,
@@ -547,6 +550,10 @@ def _k2_chip_sharded_kernel(
     scoped_2s_l2: bool = False,
     b2_next_in_shape: tuple = (),
     outer_2s_l2: bool = False,
+    scope2_fnorm_shapes: tuple = (),
+    final_norm_only_b: bool = False,
+    final_eps_b: float = 1e-5,
+    final_scale_input_b: bool = False,
 ) -> None:
     """Pallas TPU kernel body for chip-sharded 2-scope K=2 Step (c)."""
     from jax.experimental import pallas as pl
@@ -629,10 +636,18 @@ def _k2_chip_sharded_kernel(
     lay_b = _unpack_layer(rep_meta_b, spec_slot_b, fp_b, page_indices_b, dist_b)
 
     # 4. Output refs
-    out_stream_chip_hbm = next(it)
-    out_gated_ref = next(it)
-    out_kv_merged_a = next(it)
-    out_kv_merged_b = next(it)
+    if final_norm_only_b:
+        out_hidden_ref = next(it)
+        out_stream_chip_hbm = out_hidden_ref
+        out_kv_merged_a = next(it)
+        out_gated_ref = None
+        out_kv_merged_b = None
+    else:
+        out_hidden_ref = None
+        out_stream_chip_hbm = next(it)
+        out_gated_ref = next(it)
+        out_kv_merged_a = next(it)
+        out_kv_merged_b = next(it)
 
     # 5. Outer scratches (matches 2-scope Step (c) + mid_gated_buf)
     use_3d_x = cfg.row_mode != "dense"
@@ -779,6 +794,8 @@ def _k2_chip_sharded_kernel(
     rpad_gate_outer = next(it) if split_b2_rpad else None
     if outer_2s_l2:
         next_in_vmem = next(it)
+    if final_norm_only_b:
+        out_gated_ref = next(it)
     scoped_b2_ni = scoped_2s_l2 and (not outer_2s_l2)
     v_shared = _slice_step_c_vecs_f32(
         vecs_vmem,
@@ -838,6 +855,7 @@ def _k2_chip_sharded_kernel(
         prestarted_wo: bool,
         next_lay_wo_hbm=None,
         next_lay_vecs_hbm=None,
+        is_fnorm: bool = False,
     ) -> None:
         v = v_shared
         bkv_sems = (
@@ -1164,7 +1182,7 @@ def _k2_chip_sharded_kernel(
 
             def _on_experts_done() -> None:
                 pltpu.make_async_copy(lay["w_post_hbm"], w_post_outer, w_post_sem.at[0]).start()
-                if not defer_b2_weights:
+                if (not defer_b2_weights) and (not is_fnorm):
                     pltpu.make_async_copy(lay["w_qkv_hbm"], w_qkv_s1, w_qkv_sem.at[0]).start()
                     pltpu.make_async_copy(lay["w_gate_hbm"], w_gate_s1, w_gate_sem.at[0]).start()
 
@@ -1253,6 +1271,84 @@ def _k2_chip_sharded_kernel(
                     )
 
         pl.run_scoped(_scope1, *step_c_scope1_shapes)
+
+        if is_fnorm:
+            def _scope2_fnorm(*fn_refs) -> None:
+                (out_hidden_vmem,) = fn_refs
+                _signal_barrier(me, world_size)
+                _run_chip_sharded_post_fast_core(
+                    moe_dst_vmem,
+                    w_post_outer,
+                    v["s_post"],
+                    s_buf,
+                    v["post_ff_gain"],
+                    v["pf_alpha"],
+                    v["pf_beta"],
+                    v["next_in_gain"],
+                    ffn_pair_buf,
+                    mate_tok_slice,
+                    moe_full_slice,
+                    b2_scalar_dummy_post,
+                    my_pair_bf16,
+                    recv_pair_bf16,
+                    ffn_pair_buf,
+                    b2_scalar_dummy_cols,
+                    w_post_sem,
+                    s_in_sem,
+                    c1a_send,
+                    c1a_recv,
+                    ag_log_send,
+                    ag_log_recv,
+                    pre_send,
+                    pre_recv,
+                    ag_exp_send,
+                    ag_exp_recv,
+                    me=me,
+                    world_size=world_size,
+                    sharded_moe_in=sharded_moe_in,
+                    post_ff_eps=post_ff_eps,
+                    post_ff_scale_input=post_ff_scale_input,
+                    next_in_eps=final_eps_b,
+                    next_in_scale_input=final_scale_input_b,
+                    round_stream_bf16_for_norm=True,
+                    on_stream_updated_fn=None,
+                    tok_d2d2_send=ag_exp_d2d_send,
+                    tok_d2d2_recv=ag_exp_d2d_recv,
+                    out_next_full_ref=(out_hidden_vmem if r_pair >= 16 else None),
+                    skip_barrier_wait=False,
+                    skip_stream_load=True,
+                )
+                eff_l61_s, eff_l61_r = ag_log_send, ag_log_recv
+                if (
+                    world_size == 8
+                    and r_pair >= 32
+                    and ag_exp_send is not ag_log_send
+                    and ag_exp_recv is not ag_log_recv
+                    and min(int(ag_log_send.shape[0]), int(ag_log_recv.shape[0])) < 5
+                    and int(ag_exp_send.shape[0]) >= 2
+                    and int(ag_exp_recv.shape[0]) >= 2
+                ):
+                    eff_l61_s = _CombinedSemSeq([ag_log_send.at[0], ag_log_send.at[1], ag_log_send.at[2], ag_exp_send.at[0], ag_exp_send.at[1]])
+                    eff_l61_r = _CombinedSemSeq([ag_log_recv.at[0], ag_log_recv.at[1], ag_log_recv.at[2], ag_exp_recv.at[0], ag_exp_recv.at[1]])
+                _ag_chip_sharded_half_col_xor1(
+                    ffn_pair_buf if r_pair == 8 else None,
+                    out_hidden_vmem,
+                    eff_l61_s,
+                    eff_l61_r,
+                    c1c_send,
+                    c1c_recv,
+                    me=me,
+                    world_size=world_size,
+                    ag_3d_buf=(exp_3d_buf if r_pair == 8 else None),
+                    r_pair_in=r_pair,
+                    copy_local_from_pair=(r_pair == 8),
+                )
+                _cp_h = pltpu.make_async_copy(out_hidden_vmem, out_hidden_ref, s_out_sem.at[0])
+                _cp_h.start()
+                _cp_h.wait()
+
+            pl.run_scoped(_scope2_fnorm, *scope2_fnorm_shapes)
+            return
 
         short_meta_smem = (
             written_cnt_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
@@ -1561,12 +1657,13 @@ def _k2_chip_sharded_kernel(
         rpa_grp_vec=rpa_grp_vec_b,
         rpa_short_cfg=rpa_short_cfg_b,
         rpa_short_cap=rpa_short_cap_b,
-        scope2_shapes=step_c_scope2_shapes_b,
+        scope2_shapes=(() if final_norm_only_b else step_c_scope2_shapes_b),
         skip_s_load=True,
-        skip_s_store=False,
+        skip_s_store=final_norm_only_b,
         prestarted_wo=(prestart_wo and (wo_buf_outer is not None) and (not interpret_mode)),
         next_lay_wo_hbm=None,
         next_lay_vecs_hbm=None,
+        is_fnorm=final_norm_only_b,
     )
 
 
@@ -3027,7 +3124,11 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         rpa_mode_str_b = rpa_mode_str_a
 
     eff_sw_a = None if (rpa_sliding_window_a is None or rpa_sliding_window_a <= 0) else int(rpa_sliding_window_a)
-    eff_sw_b = None if (rpa_sliding_window_b is None or rpa_sliding_window_b <= 0) else int(rpa_sliding_window_b)
+    eff_sw_b = (
+        None
+        if (final_norm_only_b or rpa_sliding_window_b is None or rpa_sliding_window_b <= 0)
+        else int(rpa_sliding_window_b)
+    )
     pg_b_in = page_indices_a if page_indices_b is None else page_indices_b
     kv_flat_a, eff_pg_a = _flatten_kv_cache_and_pages(kv_cache_a, page_indices_a, layer_idx_a)
     kv_flat_b, eff_pg_b = _flatten_kv_cache_and_pages(kv_cache_b, pg_b_in, layer_idx_b)
@@ -3507,10 +3608,14 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             final_scale_input_b=bool(final_scale_input_b),
         )
     else:
+        fnorm_2s = (vmem((rows, st["hidden"]), jnp.bfloat16),) if final_norm_only_b else ()
         if final_norm_only_b:
-            raise ValueError(
-                f"K=2 Step (c) final_norm_only_b requires 3-scope (rows > 128), got rows={rows}"
+            out_shape = (
+                jax.ShapeDtypeStruct((rows, st["hidden"]), jnp.bfloat16),
+                kv_out_shape,
             )
+            out_specs = (h_sp, v_sp)
+            outer_scratch = (*outer_scratch, vmem((rows, o_in), jnp.bfloat16))
         kernel_fn = functools.partial(
             _k2_chip_sharded_kernel,
             **common_kw,
@@ -3528,6 +3633,10 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             scoped_2s_l2=scoped_2s_l2,
             b2_next_in_shape=b2_ni_shape,
             outer_2s_l2=outer_2s_l2,
+            scope2_fnorm_shapes=fnorm_2s,
+            final_norm_only_b=bool(final_norm_only_b),
+            final_eps_b=float(final_eps_b),
+            final_scale_input_b=bool(final_scale_input_b),
         )
 
     return pl.pallas_call(
@@ -3616,6 +3725,9 @@ def _k2_replicated_b16_kernel(
     split_b2_rpad: bool = False,
     defer_b2_weights: bool = False,
     b2_weight_shapes: tuple = (),
+    final_norm_only_b: bool = False,
+    final_eps_b: float = 1e-5,
+    final_scale_input_b: bool = False,
 ) -> None:
     """Pallas TPU kernel body for replicated ``B=8/16`` K=2 Step (c)."""
     from jax.experimental import pallas as pl
@@ -3698,10 +3810,18 @@ def _k2_replicated_b16_kernel(
     lay_a = _unpack_layer(rep_meta_a, spec_slot_a, fp_a, page_indices_a, dist_a)
     lay_b = _unpack_layer(rep_meta_b, spec_slot_b, fp_b, page_indices_b, dist_b)
 
-    out_stream_hbm = next(it)
-    out_gated_ref = next(it)
-    out_kv_merged_a = next(it)
-    out_kv_merged_b = next(it)
+    if final_norm_only_b:
+        out_hidden_ref = next(it)
+        out_stream_hbm = out_hidden_ref
+        out_kv_merged_a = next(it)
+        out_gated_ref = None
+        out_kv_merged_b = None
+    else:
+        out_hidden_ref = None
+        out_stream_hbm = next(it)
+        out_gated_ref = next(it)
+        out_kv_merged_a = next(it)
+        out_kv_merged_b = next(it)
 
     use_3d_x = cfg.row_mode != "dense"
     n_chips = world_size // 2
@@ -3754,11 +3874,12 @@ def _k2_replicated_b16_kernel(
     dummy_f32 = next(it)
 
     # Unpack replicated semaphores (exact match to b1_moe_b2_b16_kernel._unpack_rep_sems)
+    use_hr_rep = rows >= 32 and rows % 32 == 0
     b1_sems = next(it)
     w_pre_sem = b1_sems.at[0:1]
     w_router_sem = b1_sems.at[1:2]
     s_in_sem = b1_sems.at[2:3]
-    s_out_sem = b1_sems.at[3:4]
+    s_out_sem = b1_sems.at[3:5] if use_hr_rep else b1_sems.at[3:4]
     w_post_sem = w_pre_sem
     w_qkv_sem = w_router_sem
     w_gate_sem = s_in_sem
@@ -3801,6 +3922,8 @@ def _k2_replicated_b16_kernel(
     vecs_vmem = next(it)
     rpad_q_outer = next(it) if split_b2_rpad else None
     rpad_gate_outer = next(it) if split_b2_rpad else None
+    if final_norm_only_b:
+        out_gated_ref = next(it)
     v_shared = _slice_step_c_vecs_f32(
         vecs_vmem,
         pre_cols=pre_cols,
@@ -3840,6 +3963,7 @@ def _k2_replicated_b16_kernel(
         next_lay_wo_hbm=None,
         next_lay_wpre_hbm=None,
         next_lay_vecs_hbm=None,
+        is_fnorm: bool = False,
     ) -> None:
         v = v_shared
         bkv_sems = (
@@ -4100,7 +4224,7 @@ def _k2_replicated_b16_kernel(
 
             def _on_experts_done() -> None:
                 pltpu.make_async_copy(lay["w_post_hbm"], w_post_outer, w_post_sem.at[0]).start()
-                if not defer_b2_weights:
+                if (not defer_b2_weights) and (not is_fnorm):
                     pltpu.make_async_copy(lay["w_qkv_hbm"], w_qkv_s1, w_qkv_sem.at[0]).start()
                     pltpu.make_async_copy(lay["w_gate_hbm"], w_gate_s1, w_gate_sem.at[0]).start()
 
@@ -4168,6 +4292,39 @@ def _k2_replicated_b16_kernel(
                 )
 
         pl.run_scoped(_scope1, *step_c_scope1_shapes)
+
+        if is_fnorm:
+            _run_rep_fnorm_epilogue(
+                moe_out_vmem=own_half,
+                w_post_buf=w_post_outer,
+                s_post_ref=v["s_post"],
+                s_buf=s_buf,
+                post_ff_gain_ref=v["post_ff_gain"],
+                pf_alpha_ref=v["pf_alpha"],
+                pf_beta_ref=v["pf_beta"],
+                final_gain_ref=v["next_in_gain"],
+                out_hidden_ref=out_hidden_ref,
+                post_shard=post_shard,
+                half_a=half_a,
+                half_b=half_b,
+                w_post_sem=w_post_sem,
+                b2_ag1_s=b2_ag1_s,
+                ag1_r=ag1_r,
+                b2_ag2_s=b2_ag2_s,
+                b2_ag2_r=b2_ag2_r,
+                b2_ag3_s=b2_ag3_s,
+                ag3_r=ag3_r,
+                me=me,
+                world_size=world_size,
+                rows=rows,
+                post_cols=post_cols,
+                hidden=2 * half,
+                post_ff_eps=post_ff_eps,
+                post_ff_scale_input=post_ff_scale_input,
+                final_eps=final_eps_b,
+                final_scale_input=final_scale_input_b,
+            )
+            return
 
         has_init_sv_lay = bool(getattr(rpa_cfg, "hoist_new_kv", False) or rpa_grp_vec)
 
@@ -4251,7 +4408,15 @@ def _k2_replicated_b16_kernel(
             if next_lay_vecs_hbm is not None:
                 pltpu.make_async_copy(next_lay_vecs_hbm, vecs_vmem, s_out_sem.at[0]).wait()
             if not skip_s_store:
-                _dma_wait(out_stream_hbm, s_out_sem.at[0])
+                if use_hr_rep:
+                    half_r = rows // 2
+                    parity = me & jnp.int32(1)
+                    my_r0 = pl.multiple_of(parity * half_r, 16)
+                    mate_r0 = pl.multiple_of((jnp.int32(1) - parity) * half_r, 16)
+                    _dma_wait(out_stream_hbm.at[pl.ds(my_r0, half_r), :], s_out_sem.at[0])
+                    _dma_wait(out_stream_hbm.at[pl.ds(mate_r0, half_r), :], s_out_sem.at[1])
+                else:
+                    _dma_wait(out_stream_hbm, s_out_sem.at[0])
 
         if defer_b2_weights:
             def _scope2_rep_defer(*s2_shared) -> None:
@@ -4440,14 +4605,15 @@ def _k2_replicated_b16_kernel(
         rpa_cfg=rpa_cfg_b,
         rpa_one_blk=rpa_one_blk_b,
         rpa_grp_vec=rpa_grp_vec_b,
-        scope2_shapes=step_c_scope2_shapes_b,
+        scope2_shapes=(() if final_norm_only_b else step_c_scope2_shapes_b),
         skip_s_load=True,
-        skip_s_store=False,
+        skip_s_store=final_norm_only_b,
         prestarted_wo=(prestart_wo and (wo_buf_outer is not None) and (not interpret_mode)),
         prestarted_wpre=(prestart_wpre and (not interpret_mode)),
         next_lay_wo_hbm=None,
         next_lay_wpre_hbm=None,
         next_lay_vecs_hbm=None,
+        is_fnorm=final_norm_only_b,
     )
 
 
@@ -4550,8 +4716,11 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
     prestart_wo: bool = True,
     prestart_wpre: bool = False,
     defer_b2_weights: bool | None = None,
+    final_norm_only_b: bool = False,
+    final_eps_b: float = 1e-5,
+    final_scale_input_b: bool = False,
 ):
-    """Fused K=2 replicated ``B=8/16`` Step (c) superkernel."""
+    """Fused K=2 replicated ``B=1..16`` (and ``TP=16 B=32``) Step (c) superkernel."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
@@ -4559,6 +4728,18 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
         if world_size != 16:
             raise ValueError(f"K=2 replicated kv_pack_bd4 requires world_size=16, got {world_size}")
         kv_pack_dense2 = False
+    orig_rows = int(gated_attn.shape[0])
+    if orig_rows in (1, 2, 4):
+        stream, gated_attn, cos_sin_step = _pad_rep_b16_inputs_to_8(
+            stream, gated_attn, cos_sin_step
+        )
+        orig_max_seqs = int(kv_lens.shape[0])
+        kv_lens, page_indices_a, cu_q_lens, cu_kv_lens = _pad_rep_rpad_meta_to_8(
+            kv_lens, page_indices_a, cu_q_lens, cu_kv_lens
+        )
+        if page_indices_b is not None and orig_max_seqs < 8:
+            pps_b_in = int(page_indices_b.shape[0]) // max(1, orig_max_seqs)
+            page_indices_b = jnp.pad(page_indices_b, (0, (8 - orig_max_seqs) * pps_b_in))
     rows, o_in = gated_attn.shape
     pre_cols = int(w_pre_a.shape[1])
     post_cols = int(w_post_a.shape[1])
@@ -4605,6 +4786,7 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
         replica_meta_a=replica_meta_a,
         replica_meta_b=replica_meta_b,
     )
+    eff_has_rope_b = bool(has_rope_b and not final_norm_only_b)
     v_slices_a = {nm: v_a_2d[0, off : off + w] for nm, off, w in layout}
     st = _prepare_rep_b16_setup(
         rank,
@@ -4635,7 +4817,7 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
         v_slices_a["next_s_qkv"],
         w_gate_a,
         v_slices_a["next_s_gate"],
-        cos_sin_step if (has_rope_a or has_rope_b) else None,
+        cos_sin_step if (has_rope_a or eff_has_rope_b) else None,
         rep_w1_a,
         rep_s1_a,
         rep_w2_a,
@@ -4656,7 +4838,11 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
         rpa_mode_str_b = rpa_mode_str_a
 
     eff_sw_a = None if (rpa_sliding_window_a is None or rpa_sliding_window_a <= 0) else int(rpa_sliding_window_a)
-    eff_sw_b = None if (rpa_sliding_window_b is None or rpa_sliding_window_b <= 0) else int(rpa_sliding_window_b)
+    eff_sw_b = (
+        None
+        if (final_norm_only_b or rpa_sliding_window_b is None or rpa_sliding_window_b <= 0)
+        else int(rpa_sliding_window_b)
+    )
     pg_b_in = page_indices_a if page_indices_b is None else page_indices_b
     kv_flat_a, eff_pg_a = _flatten_kv_cache_and_pages(kv_cache_a, page_indices_a, layer_idx_a)
     kv_flat_b, eff_pg_b = _flatten_kv_cache_and_pages(kv_cache_b, pg_b_in, layer_idx_b)
@@ -4690,22 +4876,26 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
         allow_large_b=False,
         replicated=True,
     )
-    plan_b = _build_rpad_scope_plan(
-        world_size=world_size,
-        rows=rows,
-        qkv_cols=qkv_cols,
-        max_num_seqs=max_num_seqs,
-        pages_per_seq=pps_b,
-        phys_page_rows=phys_b,
-        kv_dtype=kv_flat_b.dtype,
-        sliding_window=eff_sw_b,
-        rpa_mode_str=rpa_mode_str_b,
-        kv_pack_dense2=kv_pack_dense2,
-        kv_pack_bd4=kv_pack_bd4,
-        shared_group_size=sh_grp_b,
-        has_shared_prefix=(dist_len_b > 3),
-        allow_large_b=False,
-        replicated=True,
+    plan_b = (
+        plan_a
+        if final_norm_only_b
+        else _build_rpad_scope_plan(
+            world_size=world_size,
+            rows=rows,
+            qkv_cols=qkv_cols,
+            max_num_seqs=max_num_seqs,
+            pages_per_seq=pps_b,
+            phys_page_rows=phys_b,
+            kv_dtype=kv_flat_b.dtype,
+            sliding_window=eff_sw_b,
+            rpa_mode_str=rpa_mode_str_b,
+            kv_pack_dense2=kv_pack_dense2,
+            kv_pack_bd4=kv_pack_bd4,
+            shared_group_size=sh_grp_b,
+            has_shared_prefix=(dist_len_b > 3),
+            allow_large_b=False,
+            replicated=True,
+        )
     )
 
     vmem, hbm, smem, sem = pltpu.VMEM, pltpu.HBM, pltpu.SMEM, pltpu.SemaphoreType.DMA
@@ -4835,7 +5025,7 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
     if has_hetero_b_meta:
         scalar_args.append(eff_dist_b)
 
-    use_cs = bool(has_rope_a or has_rope_b)
+    use_cs = bool(has_rope_a or eff_has_rope_b)
     if use_cs and cos_sin_step is None:
         raise ValueError("K=2 requires cos_sin_step when has_rope_a or has_rope_b is True")
     cs_in = (
@@ -4866,17 +5056,28 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
         *lay_b_args,
     )
     kv_out_shape = jax.ShapeDtypeStruct((rows, 1, 4, 128), jnp.float8_e4m3fn)
-    out_shape = (
-        jax.ShapeDtypeStruct(stream.shape, jnp.float32),
-        jax.ShapeDtypeStruct((rows, o_in), jnp.bfloat16),
-        kv_out_shape,
-        kv_out_shape,
-    )
-    out_specs = (h_sp, v_sp, v_sp, v_sp)
+    if final_norm_only_b:
+        out_shape = (
+            jax.ShapeDtypeStruct((rows, st["hidden"]), jnp.bfloat16),
+            kv_out_shape,
+        )
+        out_specs = (v_sp, v_sp)
+        outer_scratch = (*outer_scratch, vmem((rows, o_in), jnp.bfloat16))
+    else:
+        out_shape = (
+            jax.ShapeDtypeStruct(stream.shape, jnp.float32),
+            jax.ShapeDtypeStruct((rows, o_in), jnp.bfloat16),
+            kv_out_shape,
+            kv_out_shape,
+        )
+        out_specs = (h_sp, v_sp, v_sp, v_sp)
     pack_tag = "_bd4" if kv_pack_bd4 else ("_d2" if kv_pack_dense2 else "")
-    pair_tag = f"{'swa' if eff_sw_a else 'full'}_{'swa' if eff_sw_b else 'full'}"
+    pair_tag = (
+        f"{'swa' if eff_sw_a else 'full'}_"
+        f"{'fnorm' if final_norm_only_b else ('swa' if eff_sw_b else 'full')}"
+    )
 
-    return pl.pallas_call(
+    res = pl.pallas_call(
         functools.partial(
             _k2_replicated_b16_kernel,
             world_size=world_size,
@@ -4890,7 +5091,7 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
             has_free_params=has_fp,
             has_hetero_b_meta=has_hetero_b_meta,
             has_rope_a=bool(has_rope_a),
-            has_rope_b=bool(has_rope_b),
+            has_rope_b=eff_has_rope_b,
             pa_eps=float(pa_eps),
             pre_ff_eps=float(pre_ff_eps),
             pre_ff_scale_input=bool(pre_ff_scale_input),
@@ -4939,6 +5140,9 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
             split_b2_rpad=split_b2_rpad,
             defer_b2_weights=eff_defer_b2,
             b2_weight_shapes=b2_weight_shapes,
+            final_norm_only_b=bool(final_norm_only_b),
+            final_eps_b=float(final_eps_b),
+            final_scale_input_b=bool(final_scale_input_b),
         ),
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -4960,3 +5164,6 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
             f"{'_dfp' if has_fp else ''}{pack_tag}_{pair_tag}"
         ),
     )(*call_args)
+    if orig_rows in (1, 2, 4):
+        return tuple(arr[:orig_rows] for arr in res)
+    return res

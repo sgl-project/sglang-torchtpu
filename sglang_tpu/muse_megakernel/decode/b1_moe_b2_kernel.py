@@ -4361,7 +4361,7 @@ def resolve_step_c_rpa_plan(
                 num_slots=target_s,
                 swabatch_group_size=target_g,
                 dense2_group=(cfg_rpa.dense2_group or kv_pack_dense2),
-                lazy_slot_zero=False,
+                lazy_slot_zero=cfg_rpa.lazy_slot_zero,
                 coalesce_dma=False,
                 hoist_new_kv=False,
                 fold_col=(cfg_rpa.fold_col or (not no_fold)),

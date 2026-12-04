@@ -1007,7 +1007,30 @@ class MuseSparkAttention(nn.Module):
             quantize_weight_fp8_k_major,
         )
 
+        def _quantize_with_scale(
+            wk_t: torch.Tensor, scale_1d: torch.Tensor
+        ) -> torch.Tensor:
+            n_cols = int(wk_t.shape[1])
+            parts = [
+                (wk_t[:, c0 : c0 + 2048].float() / scale_1d[c0 : c0 + 2048])
+                .clamp(-448.0, 448.0)
+                .to(torch.float8_e4m3fn)
+                for c0 in range(0, n_cols, 2048)
+            ]
+            return (
+                parts[0].contiguous()
+                if len(parts) == 1
+                else torch.cat(parts, dim=1).contiguous()
+            )
+
         op = self.o_proj
+        can_dist_tp2 = bool(
+            tp2_wo
+            and self._w9_wo_tp2_w8k is None
+            and torch.distributed.is_initialized()
+        )
+        tp_size = int(getattr(get_parallel(), "tp_size", 0)) if can_dist_tp2 else 0
+        use_global_tp2_scale = can_dist_tp2 and tp_size in (8, 16)
         if self._o_proj_w8k is None:
             if (
                 op.bias is not None
@@ -1018,8 +1041,31 @@ class MuseSparkAttention(nn.Module):
                 or op.weight.shape[1] % 128 != 0
             ):
                 return False
-            wo, so = quantize_weight_fp8_k_major(op.weight)
-            so = _as_1d_fp8_scale(so)
+            if use_global_tp2_scale:
+                wk = op.weight.detach().t().contiguous()
+                n_cols = int(op.weight.shape[0])
+                s_parts = [
+                    (wk[:, c0 : c0 + 2048].float().abs().amax(dim=0) / 448.0).clamp_min(
+                        1e-12
+                    )
+                    for c0 in range(0, n_cols, 2048)
+                ]
+                so_local = (
+                    s_parts[0].contiguous()
+                    if len(s_parts) == 1
+                    else torch.cat(s_parts, dim=0).contiguous()
+                )
+                so = (
+                    tensor_model_parallel_all_gather(
+                        so_local.reshape(1, -1).contiguous(), dim=0
+                    )
+                    .amax(dim=0)
+                    .contiguous()
+                )
+                wo = _quantize_with_scale(wk, so)
+            else:
+                wo, so = quantize_weight_fp8_k_major(op.weight)
+                so = _as_1d_fp8_scale(so)
             _wait_for(wo, so)
             self._o_proj_w8k = wo
             self._o_proj_scale = so
@@ -1028,18 +1074,52 @@ class MuseSparkAttention(nn.Module):
             if so is not self._o_proj_scale:
                 _wait_for(so)
                 self._o_proj_scale = so
+            if use_global_tp2_scale and int(self._o_proj_w8k.shape[1]) % 256 == 0:
+                so_global = (
+                    tensor_model_parallel_all_gather(
+                        so.reshape(1, -1).contiguous(), dim=0
+                    )
+                    .amax(dim=0)
+                    .contiguous()
+                )
+                if not torch.equal(so, so_global):
+                    if (
+                        op.weight.ndim == 2
+                        and op.weight.shape[0] > 0
+                        and op.weight.dtype == torch.bfloat16
+                        and op.weight.device.type != "meta"
+                    ):
+                        wo_new = _quantize_with_scale(
+                            op.weight.detach().t().contiguous(), so_global
+                        )
+                    else:
+                        n_cols = int(self._o_proj_w8k.shape[1])
+                        ratio = so / so_global
+                        r_parts = [
+                            (
+                                self._o_proj_w8k[:, c0 : c0 + 2048].float()
+                                * ratio[c0 : c0 + 2048]
+                            )
+                            .clamp(-448.0, 448.0)
+                            .to(torch.float8_e4m3fn)
+                            for c0 in range(0, n_cols, 2048)
+                        ]
+                        wo_new = (
+                            r_parts[0].contiguous()
+                            if len(r_parts) == 1
+                            else torch.cat(r_parts, dim=1).contiguous()
+                        )
+                    _wait_for(wo_new, so_global)
+                    self._o_proj_w8k = wo_new
+                    self._o_proj_scale = so_global
         if (
-            tp2_wo
-            and self._w9_wo_tp2_w8k is None
+            can_dist_tp2
             and self._o_proj_w8k is not None
-            and torch.distributed.is_initialized()
         ):
-            parallel = get_parallel()
-            tp_size = int(getattr(parallel, "tp_size", 0))
             hidden = int(self._o_proj_w8k.shape[1])
             if tp_size in (8, 16) and hidden % 256 == 0:
                 half = hidden // 2
-                side = int(getattr(parallel, "tp_rank", 0)) & 1
+                side = int(getattr(get_parallel(), "tp_rank", 0)) & 1
                 full_wo = tensor_model_parallel_all_gather(
                     self._o_proj_w8k.contiguous(), dim=0
                 )
@@ -3952,13 +4032,20 @@ class MuseSparkDecoderLayer(nn.Module):
             if (sharded_stream and explicit_br <= 0)
             else _decode_bridge_max_tokens()
         )
+        valid_small_rep = (
+            not sharded_stream
+            and n_tok in (1, 2, 4)
+            and is_dec_step
+            and n_tok <= br_cap
+        )
         if (
             not isinstance(mode, int)
             or mode <= 0
             or forward_batch.forward_mode == ForwardMode.EXTEND
-            or n_tok < 8
-            or n_tok > br_cap
-            or n_tok % 8 != 0
+            or (
+                not valid_small_rep
+                and (n_tok < 8 or n_tok > br_cap or n_tok % 8 != 0)
+            )
         ):
             return 0, 0
         op = getattr(self.self_attn, "o_proj", None)
@@ -3973,6 +4060,13 @@ class MuseSparkDecoderLayer(nn.Module):
             or getattr(op, "use_decode_attn_tp", False)
             or int(self.mlp.tp_size) != tp
             or int(os.environ.get("WORLD_SIZE", str(tp))) != tp
+        ):
+            return 0, 0
+        if valid_small_rep and (
+            mode not in (2, 3, 5)
+            or not self._can_run_b1_moe_superkernel(
+                n_tok, tp=tp, is_dec_step=is_dec_step, replicated=True
+            )
         ):
             return 0, 0
         from sglang.srt.runtime_context import get_forward
@@ -3991,7 +4085,17 @@ class MuseSparkDecoderLayer(nn.Module):
             # Hardware-verified: full 10-op Bridge 1b (Dual-Tree XY Butterfly AR on TP=8,
             # XOR=1 on TP=16) wins across B=8..128 on TP=8 and B=8..64 on TP=16.
             if mode in (5, 6):
-                b1_kind = 1
+                b1_kind = (
+                    2
+                    if (
+                        mode == 5
+                        and not sharded_stream
+                        and self._can_run_b1_moe_superkernel(
+                            n_tok, tp=tp, is_dec_step=is_dec_step, replicated=True
+                        )
+                    )
+                    else 1
+                )
             elif sharded_stream or tp == 8 or n_tok <= 64 or br_cap > 128:
                 b1_kind = 2
 
@@ -4027,8 +4131,9 @@ class MuseSparkDecoderLayer(nn.Module):
             return False
         mlp = self.mlp
         allow_b384 = _decode_max_tokens() >= 384
+        batch_check = 8 if (replicated and n_tok in (1, 2, 4)) else n_tok
         valid_b = (
-            (8, 16)
+            ((1, 2, 4, 8, 16, 32) if tp == 16 else (1, 2, 4, 8, 16))
             if replicated
             else (
                 (32, 64, 128, 256, 384)
@@ -4045,7 +4150,7 @@ class MuseSparkDecoderLayer(nn.Module):
             n_tok not in valid_b
             or mlp.__dict__.get("_fused_decode_mode", "") != "sparse"
             or mlp.__dict__.get("_fused_decode_op") is None
-            or n_tok not in mlp.__dict__.get("_fused_decode_batches", ())
+            or batch_check not in mlp.__dict__.get("_fused_decode_batches", ())
             or pre_buf_key not in mlp._buffers
             or "_w7_wrouter_km" not in mlp._buffers
         ):
@@ -4331,9 +4436,10 @@ class MuseSparkDecoderLayer(nn.Module):
         ) and bool(self.__dict__.get("_w8_bridge_qkv_epi", False))
         if not tp_epi_enabled:
             return None
+        eff_tok = 8 if n_tok in (1, 2, 4) else n_tok
         if not is_final_norm:
             use_qkv_epi = _can_use_bridge_qkv_epi(
-                n_tok,
+                eff_tok,
                 next_layer_attn,
                 cos_sin_step,
                 forward_batch,
@@ -4392,7 +4498,7 @@ class MuseSparkDecoderLayer(nn.Module):
             else ()
         )
         spec_tail = (mlp._fused_decode_spec_slot,) if has_spec else ()
-        fp_buf = mlp._free_params_for_batch(n_tok)
+        fp_buf = mlp._free_params_for_batch(eff_tok)
         fp_tail = (fp_buf,) if fp_buf is not None else ()
         if is_final_norm:
             op_f16 = get_b1_moe_fnorm_replicated_b16_op(
@@ -4460,7 +4566,7 @@ class MuseSparkDecoderLayer(nn.Module):
             and (capture_mode is None or not capture_mode.is_full())
         ):
             step_c_ctx = self._resolve_step_c_rpa_context(
-                next_layer_attn, forward_batch, n_tok=n_tok, tp=tp
+                next_layer_attn, forward_batch, n_tok=eff_tok, tp=tp
             )
             if step_c_ctx is not None:
                 kv_layer_idx = step_c_ctx["kv_layer_idx"]
@@ -5273,7 +5379,7 @@ class MuseSparkDecoderLayer(nn.Module):
             ):
                 if precomputed_attn_input is not None:
                     attn_input = precomputed_attn_input
-                elif self._decode_norm_layout > 0:
+                elif self._decode_norm_layout > 0 and n_tok >= 8:
                     from sglang_tpu.moe.pallas.fused_rs_muse.decode_norm_router import (
                         get_muse_decode_rmsnorm_op,
                     )
@@ -5327,7 +5433,7 @@ class MuseSparkDecoderLayer(nn.Module):
                             return sk_out
                     elif (
                         not tok_sharded_stream
-                        and n_tok in (8, 16)
+                        and (n_tok in (1, 2, 4, 8, 16) or (tp == 16 and n_tok == 32))
                         and (b2_kind == 3 or (b2_kind == 1 and final_layernorm is not None))
                     ):
                         sk16_out = self._try_b1_moe_replicated_b16_superkernel(
@@ -6927,8 +7033,6 @@ class MuseSparkTextModel(nn.Module):
         step_c_flag = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_STEP_C_SUPERKERNEL", None)
         is_fnorm_b = (
             layer_idx + 2 == self.end_layer
-            and (not replicated)
-            and n_tok >= 256
             and self.pp_group.is_last_rank
         )
         if (
@@ -6948,7 +7052,7 @@ class MuseSparkTextModel(nn.Module):
         if capture_mode is not None and capture_mode.is_full():
             return None
         if replicated:
-            if not bool(self.__dict__.get("_w20_step_c_k2_rep_b16_ready", False)) or n_tok not in (8, 16):
+            if not bool(self.__dict__.get("_w20_step_c_k2_rep_b16_ready", False)) or n_tok not in (1, 2, 4, 8, 16, 32):
                 return None
         else:
             if not bool(self.__dict__.get("_w20_step_c_k2_chip_ready", False)):
@@ -6967,6 +7071,9 @@ class MuseSparkTextModel(nn.Module):
         tp = _layer_tp_size(lyr_a.self_attn.o_proj)
         if tp not in (8, 16) or _layer_tp_size(lyr_b.self_attn.o_proj) != tp:
             return None
+        if replicated and n_tok == 32 and tp != 16:
+            return None
+        eff_tok = 8 if (replicated and n_tok in (1, 2, 4)) else n_tok
         if not replicated:
             from sglang_tpu.muse_megakernel.decode.b1_moe_b2_k2_kernel import (
                 _CHIP_B1_SUPPORTS_PRESTARTED_WO,
@@ -7034,10 +7141,10 @@ class MuseSparkTextModel(nn.Module):
         if (has_rope_a or has_rope_b) and cos_sin_step is None:
             return None
         if not (
-            _can_use_bridge_qkv_epi(n_tok, next_attn_a, cos_sin_step, forward_batch, max_tok=384)
+            _can_use_bridge_qkv_epi(eff_tok, next_attn_a, cos_sin_step, forward_batch, max_tok=384)
             and (
                 is_fnorm_b
-                or _can_use_bridge_qkv_epi(n_tok, next_attn_b, cos_sin_step, forward_batch, max_tok=384)
+                or _can_use_bridge_qkv_epi(eff_tok, next_attn_b, cos_sin_step, forward_batch, max_tok=384)
             )
         ):
             return None
@@ -7062,8 +7169,8 @@ class MuseSparkTextModel(nn.Module):
         cost_mode = str(mlp_a.__dict__.get("_fused_decode_replica_cost_mode", "tiles"))
         blk_a = int(getattr(mlp_a, "_fused_decode_block", 512))
         blk_b = int(getattr(mlp_b, "_fused_decode_block", 512))
-        fp_a = mlp_a._free_params_for_batch(n_tok)
-        fp_b = mlp_b._free_params_for_batch(n_tok)
+        fp_a = mlp_a._free_params_for_batch(eff_tok)
+        fp_b = mlp_b._free_params_for_batch(eff_tok)
         if (
             (w_rtr_b.dtype == torch.bfloat16) != bf16_router
             or int(mlp_b.__dict__.get("_fused_decode_num_replicas", 0)) != num_rep
@@ -7075,13 +7182,13 @@ class MuseSparkTextModel(nn.Module):
             return None
 
         ctx_a = lyr_a._resolve_step_c_rpa_context(
-            next_attn_a, forward_batch, n_tok=n_tok, tp=tp
+            next_attn_a, forward_batch, n_tok=eff_tok, tp=tp
         )
         ctx_b = (
             ctx_a
             if is_fnorm_b
             else lyr_b._resolve_step_c_rpa_context(
-                next_attn_b, forward_batch, n_tok=n_tok, tp=tp
+                next_attn_b, forward_batch, n_tok=eff_tok, tp=tp
             )
         )
         if ctx_a is None or ctx_b is None:
@@ -7305,7 +7412,7 @@ class MuseSparkTextModel(nn.Module):
             and not prefill_handles_in
             and is_dec_or_verify
             and isinstance(col_bridges_mode, int)
-            and col_bridges_mode == 3
+            and col_bridges_mode in (3, 5)
             and n_tok_in <= chip_br_max_tok
             and n_tok_in in chip_sh_batches
             and (self.end_layer - 1) not in self._capture_slots_by_layer
@@ -7325,7 +7432,7 @@ class MuseSparkTextModel(nn.Module):
             and not prefill_handles_in
             and is_dec_or_verify
             and isinstance(col_bridges_mode, int)
-            and col_bridges_mode == 3
+            and col_bridges_mode in (3, 5)
             and n_tok_in <= br_max_tok
             and n_tok_in in tok_sh_batches
             and (self.end_layer - 1) not in self._capture_slots_by_layer
@@ -7468,7 +7575,7 @@ class MuseSparkTextModel(nn.Module):
                 stream = rank_slice(
                     full_stream, 0, 8, get_parallel().tp_rank
                 ).contiguous()
-            elif can_pallas_embed:
+            elif can_pallas_embed and n_tok_in >= 8 and n_tok_in % 8 == 0:
                 fused_l0_rep = (
                     self._maybe_forward_embed_l0_rpad(
                         input_ids=input_ids,
@@ -7482,8 +7589,8 @@ class MuseSparkTextModel(nn.Module):
                     )
                     if (
                         isinstance(col_bridges_mode, int)
-                        and col_bridges_mode == 3
-                        and n_tok_in <= br_max_tok
+                        and col_bridges_mode in (3, 5)
+                        and n_tok_in <= min(16, br_max_tok)
                     )
                     else None
                 )
@@ -7564,16 +7671,30 @@ class MuseSparkTextModel(nn.Module):
             and 8 <= n_tok_eff <= _decode_max_tokens()
             and n_tok_eff % 8 == 0
         )
+        rep_small_b_ok = (
+            (not use_chip_sharded_relay)
+            and (not use_tok_sharded_relay)
+            and n_tok_eff in (1, 2, 4)
+            and isinstance(col_bridges_mode, int)
+            and col_bridges_mode in (2, 3, 5)
+            and is_dec_or_verify
+            and bool(self.__dict__.get("_w20_step_c_k2_rep_b16_ready", False))
+        )
         use_w7_relay = (
             isinstance(col_bridges_mode, int)
             and col_bridges_mode in (2, 3, 4, 5, 6)
             and forward_batch.forward_mode != ForwardMode.EXTEND
             and kernels is None
             and (
-                use_chip_sharded_relay
-                or 8 <= n_tok_eff <= _decode_bridge_max_tokens()
+                rep_small_b_ok
+                or (
+                    (
+                        use_chip_sharded_relay
+                        or 8 <= n_tok_eff <= _decode_bridge_max_tokens()
+                    )
+                    and n_tok_eff % 8 == 0
+                )
             )
-            and n_tok_eff % 8 == 0
         )
         carried_qkv_gate: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         carried_prepared_qkvg: Optional[
@@ -7683,8 +7804,6 @@ class MuseSparkTextModel(nn.Module):
                         layer_idx + 2 < self.end_layer
                         or (
                             layer_idx + 2 == self.end_layer
-                            and use_chip_sharded_relay
-                            and n_tok_in >= 256
                             and self.pp_group.is_last_rank
                         )
                     )
@@ -8536,7 +8655,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
             _env_get("SGLANG_TPU_MUSE_DECODE_BRIDGE1_FUSE_TOPK", False)
         )
         eff_superkernel_base = (
-            mode == 3
+            mode in (3, 5)
             and b1_moe_b2_super
             and not m2m_enabled
             and not fuse_b1_tk
@@ -8594,9 +8713,9 @@ class MuseSparkForConditionalGeneration(nn.Module):
         do_qkvg = mode in (2, 3, 5)
         pk = self.model.prefill_kernels
         tp_seen = 0
-        all_tok_sh_ready = mode == 3 and tok_sharded and not sp_moe_active
-        all_chip_sh_ready = mode == 3 and chip_sharded and not sp_moe_active
-        all_rep_ready = mode == 3 and not sp_moe_active
+        all_tok_sh_ready = mode in (3, 5) and tok_sharded and not sp_moe_active
+        all_chip_sh_ready = mode in (3, 5) and chip_sharded and not sp_moe_active
+        all_rep_ready = mode in (3, 5) and not sp_moe_active
         for layer_idx in range(self.start_layer, self.end_layer):
             layer = self.model.layers[layer_idx]
             can_free = free_bf16 and (pk is None or (pk.start <= layer_idx < pk.end))
@@ -8723,9 +8842,13 @@ class MuseSparkForConditionalGeneration(nn.Module):
         # Require r_pair >= 16 on standard chip-sharded bridges (B=64 TP=16 uses W7+W8 unless
         # Step (b) [b1+MoE+b2] superkernel is enabled, which fuses B=64 TP=16 end-to-end!).
         chip_sh_batches = (
-            (64, 128, 256, 384)
-            if (warm_tp == 8 or (warm_tp == 16 and eff_b1_moe_b2_super))
-            else ((128, 256, 384) if warm_tp == 16 else ())
+            (32, 64, 128, 256, 384)
+            if (warm_tp == 8 and eff_b1_moe_b2_super)
+            else (
+                (64, 128, 256, 384)
+                if (warm_tp == 8 or (warm_tp == 16 and eff_b1_moe_b2_super))
+                else ((128, 256, 384) if warm_tp == 16 else ())
+            )
         )
         eff_bridge_qkv_epi = bridge_qkv_epi and (warm_tp == 8 or tp16_qkv_epi)
         prewarm_ok = warm_tp in SUPPORTED_WORLD_SIZES and dist_ok
@@ -8888,20 +9011,30 @@ class MuseSparkForConditionalGeneration(nn.Module):
                         if (
                             self.pp_group.is_last_rank
                             and self.end_layer > self.start_layer
-                            and eff_b1_moe_b2_super
-                            and all_chip_sh_ready
                         ):
                             lyr_last = self.model.layers[self.end_layer - 1]
-                            vc_last = self.model._pack_step_c_vecs_f32_torch(
-                                lyr_last,
-                                self.model.norm,
-                                lyr_last.self_attn,
-                                replicated=False,
-                            )
-                            if vc_last is not None:
-                                lyr_last.register_buffer(
-                                    "_w9_step_c_vecs_f32_chip", vc_last, persistent=False
+                            if eff_b1_moe_b2_super and all_chip_sh_ready:
+                                vc_last = self.model._pack_step_c_vecs_f32_torch(
+                                    lyr_last,
+                                    self.model.norm,
+                                    lyr_last.self_attn,
+                                    replicated=False,
                                 )
+                                if vc_last is not None:
+                                    lyr_last.register_buffer(
+                                        "_w9_step_c_vecs_f32_chip", vc_last, persistent=False
+                                    )
+                            if all_rep_ready:
+                                vc_last_rep = self.model._pack_step_c_vecs_f32_torch(
+                                    lyr_last,
+                                    self.model.norm,
+                                    lyr_last.self_attn,
+                                    replicated=True,
+                                )
+                                if vc_last_rep is not None:
+                                    lyr_last.register_buffer(
+                                        "_w9_step_c_vecs_f32_rep", vc_last_rep, persistent=False
+                                    )
                         seen_k2_pairs: set[tuple] = set()
                         seen_hetero_k2: set[tuple] = set()
                         fnorm_k2_cfg = None
@@ -8957,8 +9090,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                         if (
                             self.pp_group.is_last_rank
                             and self.end_layer - self.start_layer >= 2
-                            and eff_b1_moe_b2_super
-                            and all_chip_sh_ready
+                            and ((eff_b1_moe_b2_super and all_chip_sh_ready) or all_rep_ready)
                         ):
                             lyr_a = self.model.layers[self.end_layer - 2]
                             lyr_b = self.model.layers[self.end_layer - 1]
@@ -9037,8 +9169,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                             for num_rep, has_spec, cost_mode, bf16_rtr in super_cfgs:
                                 if fnorm_k2_cfg is not None:
                                     rm_fn, ra_fn, sw_fn, sc_fn, feps_fn, fsc_fn = fnorm_k2_cfg
-                                    get_b1_moe_b2_rpad_k2_chip_sharded_op(
-                                        warm_tp,
+                                    fnorm_kw = dict(
                                         bf16_router=bf16_rtr,
                                         num_replicas=num_rep,
                                         has_spec_slot=has_spec,
@@ -9060,6 +9191,14 @@ class MuseSparkForConditionalGeneration(nn.Module):
                                         final_eps_b=feps_fn,
                                         final_scale_input_b=fsc_fn,
                                     )
+                                    if eff_b1_moe_b2_super and all_chip_sh_ready:
+                                        get_b1_moe_b2_rpad_k2_chip_sharded_op(
+                                            warm_tp, **fnorm_kw
+                                        )
+                                    if all_rep_ready:
+                                        get_b1_moe_b2_rpad_k2_replicated_b16_op(
+                                            warm_tp, **fnorm_kw
+                                        )
                                 for (
                                     rm_a,
                                     rm_b,

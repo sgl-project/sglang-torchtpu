@@ -1150,8 +1150,11 @@ def get_b1_moe_b2_rpad_k2_replicated_b16_op(
     rpa_sliding_window_a: int | None = None,
     rpa_sliding_window_b: int | None = None,
     scalar_cfg: tuple = _K2_DEFAULT_SCALARS,
+    final_norm_only_b: bool = False,
+    final_eps_b: float = 1e-5,
+    final_scale_input_b: bool = False,
 ) -> Callable:
-    """Return cached TorchTPU custom op for K=2 replicated ``B=8/16`` Step (c) superkernel."""
+    """Return cached TorchTPU custom op for K=2 replicated ``B=1..16`` (and ``TP=16 B=32``) Step (c) superkernel."""
     return _get_b1_moe_b2_rpad_k2_op(
         world_size,
         cache=_B1_MOE_B2_K2_B16_RPAD_OPS,
@@ -1174,6 +1177,9 @@ def get_b1_moe_b2_rpad_k2_replicated_b16_op(
         rpa_sliding_window_a=rpa_sliding_window_a,
         rpa_sliding_window_b=rpa_sliding_window_b,
         scalar_cfg=scalar_cfg,
+        final_norm_only_b=final_norm_only_b,
+        final_eps_b=final_eps_b,
+        final_scale_input_b=final_scale_input_b,
     )
 
 

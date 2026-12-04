@@ -61,6 +61,154 @@ from sglang_tpu.muse_megakernel.decode.b1_moe_kernel import (
 )
 
 
+def _pad_rep_b16_inputs_to_8(
+    stream: jax.Array,
+    gated_attn: jax.Array,
+    cos_sin_step: jax.Array | None,
+) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+    """Pad ``B in (1, 2, 4)`` token-leading inputs up to ``8`` rows for TPU Pallas VMEM tiling."""
+    rows = int(gated_attn.shape[0])
+    pad_r = 8 - rows
+    st_p = jnp.pad(stream, ((0, pad_r), (0, 0)))
+    ga_p = jnp.pad(gated_attn, ((0, pad_r), (0, 0)))
+    if cos_sin_step is not None and int(cos_sin_step.shape[0]) < 8:
+        cs_pad = 8 - int(cos_sin_step.shape[0])
+        cs_p = jnp.pad(cos_sin_step, ((0, cs_pad), (0, 0), (0, 0)))
+    else:
+        cs_p = cos_sin_step
+    return st_p, ga_p, cs_p
+
+
+def _pad_rep_rpad_meta_to_8(
+    kv_lens: jax.Array,
+    page_indices: jax.Array,
+    cu_q_lens: jax.Array,
+    cu_kv_lens: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Pad sequence-table RPAd metadata with ``max_num_seqs < 8`` up to ``8`` sequences."""
+    max_num_seqs = int(kv_lens.shape[0])
+    if max_num_seqs >= 8:
+        return kv_lens, page_indices, cu_q_lens, cu_kv_lens
+    pad_s = 8 - max_num_seqs
+    pps = int(page_indices.shape[0]) // max(1, max_num_seqs)
+    return (
+        jnp.pad(kv_lens, (0, pad_s)),
+        jnp.pad(page_indices, (0, pad_s * pps)),
+        jnp.pad(cu_q_lens, (0, pad_s), mode="edge"),
+        jnp.pad(cu_kv_lens, (0, pad_s), mode="edge"),
+    )
+
+
+def _run_rep_fnorm_epilogue(
+    *,
+    moe_out_vmem,
+    w_post_buf,
+    s_post_ref,
+    s_buf,
+    post_ff_gain_ref,
+    pf_alpha_ref,
+    pf_beta_ref,
+    final_gain_ref,
+    out_hidden_ref,
+    post_shard,
+    half_a,
+    half_b,
+    w_post_sem,
+    b2_ag1_s,
+    ag1_r,
+    b2_ag2_s,
+    b2_ag2_r,
+    b2_ag3_s,
+    ag3_r,
+    me,
+    world_size: int,
+    rows: int,
+    post_cols: int,
+    hidden: int,
+    post_ff_eps: float,
+    post_ff_scale_input: bool,
+    final_eps: float,
+    final_scale_input: bool,
+) -> None:
+    """Shared replicated L61 post-FFN residual + final RMSNorm epilogue into ``out_hidden_ref``."""
+    from jax import lax
+    from jax.experimental import pallas as pl
+
+    _dma_wait(w_post_buf, w_post_sem.at[0])
+    _dot_fp8_scaled_to_ref(
+        moe_out_vmem, w_post_buf, s_post_ref, 0, post_shard, 0,
+        rows=rows, n_cols=post_cols,
+    )
+
+    def _epi_final(src_buf, r_base, n_r):
+        bm = _pick_strip(n_r, 32)
+
+        def _strip(r_loc):
+            rs_l = pl.ds(r_loc, bm)
+            rs_g = pl.ds(pl.multiple_of(r_base + r_loc, 8), bm)
+
+            def _bvar(c_sl, acc):
+                bc = src_buf[rs_l, c_sl].astype(jnp.float32)
+                if post_ff_scale_input:
+                    bc = bc * post_ff_gain_ref[0:1, c_sl]
+                sq = bc * bc
+                return acc + (sq[:, 0:128] + sq[:, 128:256])
+
+            b_sq = _reduce_col_blocks(
+                hidden, _bvar, jnp.zeros((bm, 128), dtype=jnp.float32)
+            )
+            inv_b = lax.rsqrt(
+                jnp.sum(b_sq, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
+                + jnp.float32(post_ff_eps)
+            )
+
+            def _res_fvar(c_sl, acc):
+                bc = src_buf[rs_l, c_sl].astype(jnp.float32)
+                bg = post_ff_gain_ref[0:1, c_sl]
+                b_n = (bc * bg) * inv_b if post_ff_scale_input else (bc * inv_b) * bg
+                ns = (
+                    pf_alpha_ref[0:1, c_sl] * s_buf[rs_g, c_sl]
+                    + pf_beta_ref[0:1, c_sl] * b_n
+                )
+                ns_bf = ns.astype(jnp.bfloat16)
+                s_buf[rs_g, c_sl] = ns_bf.astype(jnp.float32)
+                nv = s_buf[rs_g, c_sl]
+                if final_scale_input:
+                    nv = nv * final_gain_ref[0:1, c_sl]
+                sq = nv * nv
+                return acc + (sq[:, 0:128] + sq[:, 128:256])
+
+            f_sq = _reduce_col_blocks(
+                hidden, _res_fvar, jnp.zeros((bm, 128), dtype=jnp.float32)
+            )
+            inv_f = lax.rsqrt(
+                jnp.sum(f_sq, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
+                + jnp.float32(final_eps)
+            )
+
+            def _fout(c_sl):
+                sv = s_buf[rs_g, c_sl]
+                fg = final_gain_ref[0:1, c_sl]
+                fn = (sv * fg) * inv_f if final_scale_input else (sv * inv_f) * fg
+                out_hidden_ref[rs_g, c_sl] = fn.astype(out_hidden_ref.dtype)
+
+            _fori_col_blocks(hidden, _fout)
+
+        _fori_strips(n_r, bm, _strip)
+
+    _gather_shard_xor1(
+        post_shard, half_a, half_b,
+        b2_ag1_s, ag1_r,
+        b2_ag2_s, b2_ag2_r,
+        b2_ag3_s, ag3_r,
+        me=me, world_size=world_size,
+        use_halfrow=(rows >= 32 and rows % 32 == 0),
+        during_ici_fn=None,
+        my_half_epilogue_fn=_epi_final,
+        mate_half_epilogue_fn=_epi_final,
+    )
+
+
 def _b1_moe_b2_replicated_b16_impl(
     all_refs,
     *,
@@ -230,11 +378,12 @@ def _b1_moe_b2_replicated_b16_impl(
     )
 
     def _unpack_rep_sems(cur_it, msc: dict) -> dict:
+        use_hr = rows >= 32 and rows % 32 == 0
         b1_sems = next(cur_it)
         w_pre_sem = b1_sems.at[0:1]
         w_router_sem = b1_sems.at[1:2]
         s_in_sem = b1_sems.at[2:3]
-        s_out_sem = b1_sems.at[3:4]
+        s_out_sem = b1_sems.at[3:5] if use_hr else b1_sems.at[3:4]
         w_post_sem = w_pre_sem
         w_qkv_sem = w_router_sem
         w_gate_sem = s_in_sem
@@ -501,77 +650,35 @@ def _b1_moe_b2_replicated_b16_impl(
         rpad_cache_write_sem=None,
     ) -> None:
         if final_norm_only:
-            _dma_wait(w_post_buf, sems["w_post_sem"].at[0])
-            _dot_fp8_scaled_to_ref(
-                moe_out_vmem, w_post_buf, s_post_ref, 0, post_shard, 0,
-                rows=rows, n_cols=post_cols,
-            )
-
-            def _epi_final(src_buf, r_base, n_r):
-                bm = _pick_strip(n_r, 32)
-
-                def _strip(r_loc):
-                    rs_l = pl.ds(r_loc, bm)
-                    rs_g = pl.ds(pl.multiple_of(r_base + r_loc, 8), bm)
-
-                    def _bvar(c_sl, acc):
-                        bc = src_buf[rs_l, c_sl].astype(jnp.float32)
-                        if post_ff_scale_input:
-                            bc = bc * post_ff_gain_ref[0:1, c_sl]
-                        sq = bc * bc
-                        return acc + (sq[:, 0:128] + sq[:, 128:256])
-
-                    b_sq = _reduce_col_blocks(
-                        hidden, _bvar, jnp.zeros((bm, 128), dtype=jnp.float32)
-                    )
-                    inv_b = lax.rsqrt(
-                        jnp.sum(b_sq, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
-                        + jnp.float32(post_ff_eps)
-                    )
-
-                    def _res_fvar(c_sl, acc):
-                        bc = src_buf[rs_l, c_sl].astype(jnp.float32)
-                        bg = post_ff_gain_ref[0:1, c_sl]
-                        b_n = (bc * bg) * inv_b if post_ff_scale_input else (bc * inv_b) * bg
-                        ns = (
-                            pf_alpha_ref[0:1, c_sl] * s_buf[rs_g, c_sl]
-                            + pf_beta_ref[0:1, c_sl] * b_n
-                        )
-                        ns_bf = ns.astype(jnp.bfloat16)
-                        s_buf[rs_g, c_sl] = ns_bf.astype(jnp.float32)
-                        nv = s_buf[rs_g, c_sl]
-                        if next_in_scale_input:
-                            nv = nv * next_in_gain_ref[0:1, c_sl]
-                        sq = nv * nv
-                        return acc + (sq[:, 0:128] + sq[:, 128:256])
-
-                    f_sq = _reduce_col_blocks(
-                        hidden, _res_fvar, jnp.zeros((bm, 128), dtype=jnp.float32)
-                    )
-                    inv_f = lax.rsqrt(
-                        jnp.sum(f_sq, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
-                        + jnp.float32(next_in_eps)
-                    )
-
-                    def _fout(c_sl):
-                        sv = s_buf[rs_g, c_sl]
-                        fg = next_in_gain_ref[0:1, c_sl]
-                        fn = (sv * fg) * inv_f if next_in_scale_input else (sv * inv_f) * fg
-                        out_hidden_ref[rs_g, c_sl] = fn.astype(out_hidden_ref.dtype)
-
-                    _fori_col_blocks(hidden, _fout)
-
-                _fori_strips(n_r, bm, _strip)
-
-            _gather_shard_xor1(
-                post_shard, half_a, half_b,
-                sems["b2_ag1_s"], sems["ag1_r"],
-                sems["b2_ag2_s"], sems["b2_ag2_r"],
-                sems["b2_ag3_s"], sems["ag3_r"],
-                me=me, world_size=world_size, use_halfrow=False,
-                during_ici_fn=None,
-                my_half_epilogue_fn=_epi_final,
-                mate_half_epilogue_fn=_epi_final,
+            _run_rep_fnorm_epilogue(
+                moe_out_vmem=moe_out_vmem,
+                w_post_buf=w_post_buf,
+                s_post_ref=s_post_ref,
+                s_buf=s_buf,
+                post_ff_gain_ref=post_ff_gain_ref,
+                pf_alpha_ref=pf_alpha_ref,
+                pf_beta_ref=pf_beta_ref,
+                final_gain_ref=next_in_gain_ref,
+                out_hidden_ref=out_hidden_ref,
+                post_shard=post_shard,
+                half_a=half_a,
+                half_b=half_b,
+                w_post_sem=sems["w_post_sem"],
+                b2_ag1_s=sems["b2_ag1_s"],
+                ag1_r=sems["ag1_r"],
+                b2_ag2_s=sems["b2_ag2_s"],
+                b2_ag2_r=sems["b2_ag2_r"],
+                b2_ag3_s=sems["b2_ag3_s"],
+                ag3_r=sems["ag3_r"],
+                me=me,
+                world_size=world_size,
+                rows=rows,
+                post_cols=post_cols,
+                hidden=hidden,
+                post_ff_eps=post_ff_eps,
+                post_ff_scale_input=post_ff_scale_input,
+                final_eps=next_in_eps,
+                final_scale_input=next_in_scale_input,
             )
             return
 
@@ -754,7 +861,15 @@ def _b1_moe_b2_replicated_b16_impl(
                 skip_kv_write=rpa_skip_kv_write,
                 kv_pack_bd4=rpa_kv_pack_bd4,
             )
-            _dma_wait(out_stream_hbm, sems["s_out_sem"].at[0])
+            if rows >= 32 and rows % 32 == 0:
+                half_r = rows // 2
+                parity = me & jnp.int32(1)
+                my_r0 = pl.multiple_of(parity * half_r, 16)
+                mate_r0 = pl.multiple_of((jnp.int32(1) - parity) * half_r, 16)
+                _dma_wait(out_stream_hbm.at[pl.ds(my_r0, half_r), :], sems["s_out_sem"].at[0])
+                _dma_wait(out_stream_hbm.at[pl.ds(mate_r0, half_r), :], sems["s_out_sem"].at[1])
+            else:
+                _dma_wait(out_stream_hbm, sems["s_out_sem"].at[0])
 
     if not has_rpad:
         msc = _unpack_muse_sparse_scratch(
@@ -1112,7 +1227,7 @@ def _prepare_rep_b16_setup(
         _, gate_cols = next_w_gate_w8k.shape
     expected_chunk = hidden // world_size
     if (
-        rows not in (8, 16)
+        (rows not in (8, 16) and not (world_size == 16 and rows == 32))
         or s_rows != rows
         or hidden != 8192
         or world_size * pre_cols != _H
@@ -1122,7 +1237,7 @@ def _prepare_rep_b16_setup(
         or o_in != expected_chunk
     ):
         raise ValueError(
-            f"Unsupported replicated B=8/16 shapes world_size={world_size}, stream={stream.shape}, "
+            f"Unsupported replicated B=8/16 (or TP=16 B=32) shapes world_size={world_size}, stream={stream.shape}, "
             f"gated={gated_attn.shape}, w_pre={w_pre_w8k.shape}, w_post={w_post_w8k.shape}"
         )
 
@@ -1228,13 +1343,14 @@ def _prepare_rep_b16_setup(
     v_logits_vmem = vmem((rows, n_exp), jnp.float32)
     v_router_vmem_list = [] if is_r16 else [vmem((rows, hidden), jnp.float32)]
     v_post_shard = vmem((rows, post_cols), jnp.bfloat16)
-    v_half_a = vmem((rows, hidden), jnp.bfloat16)
-    v_half_b = vmem((8, 128), jnp.bfloat16)
+    use_halfrow_rep = rows >= 32 and rows % 32 == 0
+    v_half_a = vmem((rows // 2 if use_halfrow_rep else rows, hidden), jnp.bfloat16)
+    v_half_b = vmem((rows // 2, hidden) if use_halfrow_rep else (8, 128), jnp.bfloat16)
     v_dummy_bf16 = vmem((8, 128), jnp.bfloat16)
     v_dummy_f32 = vmem((8, 128), jnp.float32)
     v_expert_in_list = [] if use_3d_x else [vmem((rows, _H), jnp.bfloat16)]
     rep_sems = [
-        sem((4,)),  # b1_sems [w_pre/post, w_router/qkv, s_in/gate, s_out]
+        sem((5 if use_halfrow_rep else 4,)),  # b1_sems [w_pre/post, w_router/qkv, s_in/gate, s_out(0..1)]
         *(
             [
                 sem((1,)), sem((1,)),
@@ -1485,6 +1601,10 @@ def b1_moe_fnorm_replicated_b16_jax(
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
+    orig_rows = int(gated_attn.shape[0])
+    if orig_rows in (1, 2, 4):
+        stream, gated_attn, _ = _pad_rep_b16_inputs_to_8(stream, gated_attn, None)
+
     st = _prepare_rep_b16_setup(
         rank, stream, gated_attn, wo_w8k, wo_scale, pa_alpha, pa_beta,
         pre_ff_gain, w_pre_w8k, w_pre_scale, w_router_km, pre_exp_gain,
@@ -1528,7 +1648,7 @@ def b1_moe_fnorm_replicated_b16_jax(
         has_free_params_arg=st["has_free_params_arg"],
         interpret_mode=st["interpret_mode"],
     )
-    return pl.pallas_call(
+    out = pl.pallas_call(
         kernel_fn,
         out_shape=jax.ShapeDtypeStruct((rows, hidden), jnp.bfloat16),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1550,6 +1670,7 @@ def b1_moe_fnorm_replicated_b16_jax(
             f"{'_dfp' if st['has_free_params_arg'] else ''}"
         ),
     )(*call_args)
+    return out[:orig_rows] if orig_rows in (1, 2, 4) else out
 
 
 def b1_moe_b2_replicated_b16_jax(
@@ -1615,6 +1736,12 @@ def b1_moe_b2_replicated_b16_jax(
     """Fused replicated ``B=8/16`` Step (b) superkernel: ``attn_{L} -> MoE_{L} -> attn_{L+1}``."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
+
+    orig_rows = int(gated_attn.shape[0])
+    if orig_rows in (1, 2, 4):
+        stream, gated_attn, cos_sin_step = _pad_rep_b16_inputs_to_8(
+            stream, gated_attn, cos_sin_step
+        )
 
     st = _prepare_rep_b16_setup(
         rank, stream, gated_attn, wo_w8k, wo_scale, pa_alpha, pa_beta,
@@ -1693,7 +1820,10 @@ def b1_moe_b2_replicated_b16_jax(
             f"_{'rope' if st['has_rope'] else 'nope'}"
         ),
     )(*call_args)
-    return st_out, q_3d.reshape(1, rows, 8, 2, 128), kv_m, gate
+    q_5d = q_3d.reshape(1, rows, 8, 2, 128)
+    if orig_rows in (1, 2, 4):
+        return st_out[:orig_rows], q_5d[:, :orig_rows], kv_m[:orig_rows], gate[:orig_rows]
+    return st_out, q_5d, kv_m, gate
 
 
 def b1_moe_b2_rpad_replicated_b16_jax(
@@ -1785,6 +1915,15 @@ def b1_moe_b2_rpad_replicated_b16_jax(
                 f"Replicated Step (c) kv_pack_bd4 requires world_size=16, got {world_size}"
             )
         kv_pack_dense2 = False
+
+    orig_rows = int(gated_attn.shape[0])
+    if orig_rows in (1, 2, 4):
+        stream, gated_attn, cos_sin_step = _pad_rep_b16_inputs_to_8(
+            stream, gated_attn, cos_sin_step
+        )
+        kv_lens, page_indices, cu_q_lens, cu_kv_lens = _pad_rep_rpad_meta_to_8(
+            kv_lens, page_indices, cu_q_lens, cu_kv_lens
+        )
 
     st = _prepare_rep_b16_setup(
         rank, stream, gated_attn, wo_w8k, wo_scale, pa_alpha, pa_beta,
@@ -2044,4 +2183,7 @@ def b1_moe_b2_rpad_replicated_b16_jax(
     st_out, next_gated, kv_out = _invoke_step_c(
         cfg_rpa, one_block_per_seq, bkv_slot_pages, use_grp_vec
     )
-    return st_out, next_gated, (kv_out if skip_kv_write else kv_out.reshape(kv_cache_fused.shape))
+    kv_ret = kv_out if skip_kv_write else kv_out.reshape(kv_cache_fused.shape)
+    if orig_rows in (1, 2, 4):
+        return st_out[:orig_rows], next_gated[:orig_rows], (kv_ret[:orig_rows] if skip_kv_write else kv_ret)
+    return st_out, next_gated, kv_ret
