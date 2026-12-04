@@ -3560,7 +3560,8 @@ def fused_moe_full_bridge_and_ffn(
             d_opt_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_D_OPT", None)
             d_opt_val = int(d_opt_env.get()) if d_opt_env is not None else 0
             eff_emit_static_fp8 = d_emit_static_fp8_attn_in or (
-                next_in_gather_static_fp8 and d_opt_val > 0
+                next_in_gather_static_fp8
+                and (d_opt_val > 0 or (causal_chunk_stream and d_layout == "4slab"))
             )
             d_fn = (
                 functools.partial(
