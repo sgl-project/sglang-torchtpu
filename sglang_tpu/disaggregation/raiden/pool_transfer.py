@@ -37,6 +37,7 @@ from sglang_tpu.disaggregation.raiden.pool_spans import (
     _kv_rank,
     _new_transfer_state,
     group_ranks,
+    head_runs,
     is_last_page_pool,
     is_replicated_pool,
     is_state_pool,
@@ -48,6 +49,8 @@ from sglang_tpu.disaggregation.raiden.pool_spans import (
     part_uuid,
     pool_kind,
     ring_req_id,
+    pool_kv_heads,
+    splits_head_packs,
     stage_group,
     stage_req_id,
     stage_uuid,
@@ -523,6 +526,10 @@ class RaidenPoolTransfer:
     stage_tp: int = 1
     full_rank: int | None = None
     full_workers: int = 0
+    # (rank, attention TP) on a tensor-parallel producer of per-head KV: its
+    # ranks each hold their heads' share of every page, and each sends its
+    # heads to the consumer ranks that hold them (pool_spans.head_runs).
+    head_shard: tuple[int, int] | None = None
     draft_kv_heads: int | None = None
     draft_swa_kv_heads: int | None = None
 
@@ -567,11 +574,7 @@ class RaidenPoolTransfer:
         # on a tensor-parallel decode, plans every transfer for all ranks.
         self.rank = manager.pp_rank * manager.attn_tp_size + manager.attn_tp_rank
         self.workers = manager.pp_size * manager.attn_tp_size
-        if self.producer and manager.attn_tp_size > 1:
-            if manager.pp_size > 1:
-                self.stage_tp = manager.attn_tp_size
-            else:
-                self.stripe = (self.rank, self.workers)
+        self._split_among_ranks()
         self.client_type = ReshardClient
         self._init_overlap_state()
         self.executor = concurrent.futures.ThreadPoolExecutor(
@@ -699,7 +702,7 @@ class RaidenPoolTransfer:
                 "closing transfer, which stage groups replace; unset "
                 "SGLANG_RAIDEN_PIPELINE_STAGE_PARTS"
             )
-        if self.stripe is not None and (
+        if (self.stripe is not None or self.head_shard is not None) and (
             self.early_parts or self.stage_parts or self.early_close
         ):
             raise ValueError(
@@ -771,12 +774,56 @@ class RaidenPoolTransfer:
                 "Raiden pipeline transfer requires tpu-sync PP pool-resharding support"
             )
 
+    def _split_among_ranks(self) -> None:
+        """How a producer's attention-TP ranks split a transfer: a pipeline
+        stage's rank 0 sends its pages (stage_tp), or every rank sends its
+        heads of every per-head page (head_shard), or the ranks stripe pages
+        they all hold whole (stripe)."""
+        manager = self.manager
+        if not self.producer or manager.attn_tp_size == 1:
+            return
+        if manager.pp_size > 1:
+            self.stage_tp = manager.attn_tp_size
+        elif self._pools_are_per_head():
+            self.head_shard = (manager.attn_tp_rank, manager.attn_tp_size)
+            self._check_head_packs()
+        else:
+            self.stripe = (self.rank, self.workers)
+
+    def _check_head_packs(self) -> None:
+        """Refuse at startup a per-head pool whose rank holds part of an fp8
+        pack, which no transfer from this prefill could move."""
+        tp = self.head_shard[1]
+        for pool, tensor in zip(self.pools, self.tensors):
+            heads = pool_kv_heads(
+                pool["tag"],
+                tensor,
+                self._total_kv_heads(),
+                draft_total_kv_heads=self.draft_kv_heads,
+                draft_swa_total_kv_heads=self.draft_swa_kv_heads,
+                src_tp=tp,
+            )
+            if splits_head_packs(tensor, heads, tp):
+                raise NotImplementedError(
+                    f"Raiden pipeline transfer moves whole 32-bit packs of KV, but "
+                    f"{pool['tag']} packs two of its {heads} kv-heads into each "
+                    f"word and each of {tp} attention-TP ranks holds one; use a "
+                    "bf16 KV cache (--kv-cache-dtype bfloat16) on both engines"
+                )
+
+    def _pools_are_per_head(self) -> bool:
+        """Whether this worker's KV pools are per-head KV, of which each
+        attention-TP rank holds its heads' share, rather than pages every rank
+        holds whole (is_replicated_pool)."""
+        return not any(is_replicated_pool(pool["tag"]) for pool in self.pools)
+
     def _check_pools(self, family) -> None:
         """Reject pools a tensor-parallel producer cannot move, be it the
         whole prefill or one pipeline stage of it. It holds its heads' share
         of per-head KV and of linear-attention state, and the whole of every
-        other page. A tensor-parallel consumer takes either from a pipeline
-        stage of one rank; the producer refuses what it cannot slice."""
+        other page. Its ranks either all send their heads of every per-head
+        page, or split the whole pages between them, so one producer cannot
+        hold both kinds."""
         manager = self.manager
         if manager.attn_tp_size == 1 or not self.producer:
             return
@@ -794,12 +841,33 @@ class RaidenPoolTransfer:
         per_head = [
             pool["tag"] for pool in self.pools if not is_replicated_pool(pool["tag"])
         ]
-        if per_head:
+        if per_head and manager.pp_size > 1:
+            raise NotImplementedError(
+                "Raiden pipeline transfer moves from a pipeline stage of "
+                f"{manager.attn_tp_size} attention-TP ranks only KV pages every "
+                f"rank holds whole, but {per_head[0]} is per-head KV; run the "
+                "prefill with --tp-size 1"
+            )
+        if per_head and family is not None and family is not pool_side_engine.STATE:
+            raise NotImplementedError(
+                "Raiden pipeline transfer moves a tensor-parallel prefill's "
+                f"per-head KV without a second engine for {family.cargo}; "
+                "disable hybrid SWA memory on the prefill"
+            )
+        bundles = [tag for tag in per_head if "+" in tag]
+        if bundles:
+            raise NotImplementedError(
+                "Raiden pipeline transfer slices a tensor-parallel prefill's "
+                f"per-head KV by layer, but {bundles[0]} is a block-major bundle; "
+                "unset SGLANG_TPU_USE_BLOCK_MAJOR_KV on the prefill"
+            )
+        if per_head and len(per_head) != len(self.pools):
+            whole = next(p["tag"] for p in self.pools if is_replicated_pool(p["tag"]))
             raise NotImplementedError(
                 "Raiden pipeline transfer moves from a tensor-parallel prefill "
-                "only KV pages every attention-TP rank holds whole, but "
-                f"{per_head[0]} is per-head KV; unset "
-                f"{envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name} on the prefill."
+                "either per-head KV or KV pages every attention-TP rank holds "
+                f"whole, not both: {per_head[0]} is per-head and {whole} is whole; "
+                f"unset {envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name} on the prefill."
             )
         split = [pool["tag"] for pool in self.pools if pool.get("shards", 1) > 1]
         if split:
@@ -1323,8 +1391,9 @@ class RaidenPoolTransfer:
                     with_swa=with_side,
                     stripe=self.stripe,
                     page_shards=self._dst_page_shards(room),
+                    src_shard=self.head_shard,
                 )
-                if not self._owns_pages(full):
+                if not self._owns_pages(full, room):
                     # A share without a page registers nothing: the controller
                     # then plans no transfer from this worker.
                     full, spans = [], []
@@ -1380,14 +1449,46 @@ class RaidenPoolTransfer:
         attention-TP rank 0, of ranks that all hold them."""
         return self.stage_tp == 1 or self.manager.attn_tp_rank == 0
 
-    def _owns_pages(self, full: list[int]) -> bool:
+    def _owns_pages(self, full: list[int], room) -> bool:
         """Whether this worker moves any of a transfer's pages ``full``: a
         stage without full-attention pools owns none, a tensor-parallel
         producer's rank owns none of a transfer shorter than its rank, and of a
-        pipeline stage's ranks the first owns them all."""
+        pipeline stage's ranks the first owns them all. A rank holding its
+        heads' share moves its heads of every page unless the room's consumer
+        is dealt none of them (head_runs)."""
         if not self.pools or not self._stage_sends_pages:
             return False
+        if self.head_shard is not None:
+            return bool(full) and self._sends_heads(room)
         return self.stripe is None or len(full) > self.stripe[0]
+
+    def _sends_heads(self, room) -> bool:
+        """Whether some consumer rank of ``room`` is dealt a head of this
+        rank, in any of its pools' head counts."""
+        if not self.replies.get(room):
+            return False
+        rank, tp = self.head_shard
+        dst_attn_tp = self._dst_attn_tp(room)
+        return any(
+            head_runs(
+                src_tp=tp, src_rank=rank, dst_tp=dst_attn_tp, total_kv_heads=heads
+            )
+            for heads in self._pool_head_counts()
+        )
+
+    def _pool_head_counts(self) -> set[int]:
+        """The kv-head counts that shard this worker's per-head pools."""
+        return {
+            pool_kv_heads(
+                pool["tag"],
+                tensor,
+                self._total_kv_heads(),
+                draft_total_kv_heads=self.draft_kv_heads,
+                draft_swa_total_kv_heads=self.draft_swa_kv_heads,
+                src_tp=self.head_shard[1],
+            )
+            for pool, tensor in zip(self.pools, self.tensors)
+        }
 
     def _worker_fields(self) -> dict:
         """This worker among its engine's: its transfer rank and their count
@@ -1448,7 +1549,7 @@ class RaidenPoolTransfer:
             ):
                 return
             part["registered"] = True
-            if not self._owns_pages(part["full"]):
+            if not self._owns_pages(part["full"], room):
                 # No engine reports a part this worker has no page of, and its
                 # empty registration is left to the controller (_poll_producer).
                 part["done"] = True
@@ -1550,7 +1651,7 @@ class RaidenPoolTransfer:
             ):
                 return
             entry["registered"] = True
-            if not self._owns_pages(full):
+            if not self._owns_pages(full, room):
                 if not pool_side_engine.settle_half(self, req_id):
                     entry["done"] = True
         payload = self._source_metadata(
@@ -1781,7 +1882,7 @@ class RaidenPoolTransfer:
                 self.retired.add(room)
                 return
             item["registered"] = True
-            if not self._owns_pages(item["full"]):
+            if not self._owns_pages(item["full"], room):
                 # No engine reports a transfer this worker has no page of.
                 if not pool_side_engine.settle_half(self, str(room)):
                     self.done_send.add(room)
@@ -2583,7 +2684,7 @@ class RaidenPoolTransfer:
             if room in self.sent:
                 # An empty registration is left to the controller: completing
                 # it could come before the decode claims the transfer.
-                if self._owns_pages(self.sent[room]["full"]):
+                if self._owns_pages(self.sent[room]["full"], room):
                     self.client.complete_request_blocks(str(room), room, self.unit)
                 pool_side_engine.complete_twin(self, str(room))
                 pool_ring_engine.complete(self, str(room))
