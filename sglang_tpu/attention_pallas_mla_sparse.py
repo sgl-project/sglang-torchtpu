@@ -19,6 +19,7 @@ layout the sparse kernels read.
 # NOTE: do *not* add ``from __future__ import annotations`` here — see the
 # annotation-introspection note in attention_pallas_rpa_v3.py.
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -31,7 +32,13 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang_tpu.attention_pallas_mla import (
     TpuPallasMlaAttnBackend,
+    mla_latents_for_store,
 )
+from sglang_tpu.attention_pallas_mla_sparse_dcp import (
+    build_sparse_mla_dcp_op,
+    index_page_indices,
+)
+from sglang_tpu.attention_pallas_rpa_dcp import cp_lse_ag_out_rs, gather_heads
 from sglang_tpu.dsa_indexer_tpu import (
     build_dsa_index_topk_op,
     build_dsa_index_topk_split_op,
@@ -40,6 +47,11 @@ from sglang_tpu.dsa_indexer_tpu import (
     build_dsa_kpool_topk_split_op,
     indexer_forward,
     kpool_indexer_forward,
+)
+from sglang_tpu.dsa_layer_kv_store_op import (
+    call_op,
+    plain_store_op_name,
+    pooled_store_op_name,
 )
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.pallas_export import (
@@ -51,6 +63,9 @@ if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
+
+
+logger = logging.getLogger(__name__)
 
 _PALLAS_SPARSE_MLA_OPS = {}
 
@@ -68,6 +83,7 @@ def _build_pallas_sparse_mla_kernel_op(
     qblock_kpool: int = 0,
     gather_chunk_tokens: Optional[int] = None,
     zero_rope: bool = False,
+    window: bool = False,
 ):
     """Register the sparse MLA step as a torch custom op, once per process.
 
@@ -79,8 +95,12 @@ def _build_pallas_sparse_mla_kernel_op(
 
     ``zero_rope`` neither writes nor reads the rope cache, for a model whose
     rope lane is identically zero (see ``sparse_mla_attention_fused``).
+
+    ``window`` (SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT) builds
+    ``sparse_mla_prefill_window`` instead: the queries and rows are one window
+    of the batch, and the ``cu_kv_lens`` slot carries the window's cu_q_lens.
     """
-    key = (qblock_kpool, gather_chunk_tokens, zero_rope)
+    key = (qblock_kpool, gather_chunk_tokens, zero_rope, window)
     if key in _PALLAS_SPARSE_MLA_OPS:
         return _PALLAS_SPARSE_MLA_OPS[key]
 
@@ -90,9 +110,12 @@ def _build_pallas_sparse_mla_kernel_op(
     from sglang_tpu.attention.pallas.mla_sparse_fused import (
         sparse_mla_attention_fused,
         sparse_mla_prefill_fused_tokens,
+        sparse_mla_prefill_window,
     )
 
     op_name = "sglang_tpu_pallas::sparse_mla_attention_fused"
+    if window:
+        op_name = "sglang_tpu_pallas::sparse_mla_prefill_window"
     chunk_kwargs = {}
     if gather_chunk_tokens is not None:
         # The chunk size changes the op body; naming it keeps cached graphs apart.
@@ -130,6 +153,23 @@ def _build_pallas_sparse_mla_kernel_op(
         v_scale: Optional[float],
         topk_indices: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        if window:
+            return sparse_mla_prefill_window(
+                ql_nope,
+                q_pe,
+                new_kv_c,
+                new_k_pe,
+                cache_nope,
+                cache_rope,
+                kv_lens,
+                page_indices,
+                cu_q_lens,
+                cu_kv_lens,
+                distribution,
+                topk_indices,
+                sm_scale=sm_scale,
+                k_scale=k_scale,
+            )
         if qblock_kpool == 1:
             return sparse_mla_prefill_fused_tokens(
                 ql_nope,
@@ -247,6 +287,18 @@ def _has_zero_rope(hf_config) -> bool:
     return rope_dim == 0
 
 
+def _index_kv_lens(backend, forward_batch: ForwardBatch) -> torch.Tensor:
+    if backend._dcp > 1:
+        return backend.forward_metadata.dcp_kv_lens_global
+    return backend._kv_lens(forward_batch)
+
+
+def _index_page_indices(backend) -> torch.Tensor:
+    if backend._dcp > 1:
+        return backend.forward_metadata.dcp_index_page_indices
+    return backend.forward_metadata.page_indices
+
+
 def _kpool_query_bound(metadata, *, num_tokens: int) -> int:
     """Static per-request new-token bound for fused kpool pooling.
 
@@ -288,11 +340,19 @@ def _assemble_split_rows(
     return (buf - 1).reshape(world * local_rows.shape[0], local_rows.shape[1])
 
 
+def _split_pool(pool):
+    """The TPU split MLA pool behind a hybrid linear-attention model's pool."""
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+
+    return pool.full_kv_pool if isinstance(pool, HybridLinearKVPool) else pool
+
+
 class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
     """``pallas_tpu_mla`` with sparse attention: it runs the DSA indexer too."""
 
     # Set by _build_kernel_op under the q-block opt-in.
     _prefill_op = None
+    runs_own_dcp_forward = True
 
     def __init__(
         self, model_runner: "ModelRunner", speculative_step_id: int = 0
@@ -303,12 +363,116 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         self._zero_rope = _has_zero_rope(hf_config)
         super().__init__(model_runner, speculative_step_id)
         self._topk = get_dsa_index_topk(hf_config)
+        self.raw_ring_pages_cnt = 0
         if self._kpool > 1:
             self._kpool_width = topk_row_width(hf_config)
             self._index_topk_op = build_dsa_kpool_topk_op()
+            pool = _split_pool(self.token_to_kv_pool)
+            self.raw_ring_pages_cnt = pool.raw_ring_pages_cnt
+            pool.attach_raw_ring(self.req_to_token_pool.req_to_token.shape[0])
         else:
             self._index_topk_op = build_dsa_index_topk_op()
         self._init_indexer_token_split()
+        self._init_attention_token_split()
+        self._init_dcp()
+
+    def _init_dcp(self) -> None:
+        """Build the DCP attention op; the base class set up the DCP group."""
+        if self._dcp == 1:
+            return
+        if self._prefill_op is not None:
+            # TODO(RFC #2441): Supports SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL with DCP
+            logger.info(
+                "Decode context parallelism: SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_"
+                "PREFILL is ignored"
+            )
+            self._prefill_op = None
+        self._dcp_op = build_sparse_mla_dcp_op(
+            dcp_size=self._dcp, zero_rope=self._zero_rope
+        )
+
+    def _init_attention_token_split(self) -> None:
+        """Set up SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT (on the indexer split)."""
+        self._attn_split_world = 0
+        if not tpu_envs.SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT.get():
+            return
+        import torch.distributed as dist
+
+        from sglang.srt.runtime_context import get_parallel
+
+        # The all-to-all addresses peers by mesh position, which is the global
+        # rank (get_pallas_mesh is rank-aligned): the attention-TP group must be
+        # the whole world, in order. The pooled indexer has no local rows.
+        world = dist.get_world_size()
+        if (
+            self._kpool > 1
+            or self._idx_split_group is None
+            or self._idx_split_size != world
+            or get_parallel().attn_tp_rank != dist.get_rank()
+        ):
+            raise RuntimeError(
+                "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT needs plain DSA "
+                "(index kpool 1) and an attention-TP group that spans the "
+                "world in rank order."
+            )
+        if self._dcp > 1:
+            raise RuntimeError(
+                "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT splits prefill "
+                "attention over the attention-TP ranks, whose KV caches hold "
+                "different stripes under decode context parallelism."
+            )
+        from sglang_tpu.oneshot_collectives import get_oneshot_all_to_all_op
+
+        get_oneshot_all_to_all_op(world)  # build before torch.compile traces
+        self._window_op = _build_pallas_sparse_mla_kernel_op(window=True)
+        self._attn_split_world = world
+
+    def init_forward_metadata(self, forward_batch: ForwardBatch):
+        if self._dcp > 1 and forward_batch.forward_mode.is_mixed():
+            # The base DCP metadata re-splits a mixed batch's distribution in
+            # the batched RPA kernel's terms, which the MLA kernels read
+            # differently.
+            raise NotImplementedError(
+                "Decode context parallelism with pallas_tpu_mla_sparse does not "
+                "run mixed prefill + decode batches; disable --enable-mixed-chunk."
+            )
+        super().init_forward_metadata(forward_batch)
+        if self.raw_ring_pages_cnt:
+            self.forward_metadata.raw_page_base = self._raw_page_base(forward_batch)
+        if self._dcp > 1:
+            self._rebind_dcp_metadata()
+
+    def _rebind_dcp_metadata(self) -> None:
+        """Build the replicated indexer's page table under DCP."""
+        metadata = self.forward_metadata
+        metadata.dcp_index_page_indices = index_page_indices(
+            metadata.page_indices,
+            num_seqs=metadata.cu_q_lens.shape[0] - 1,
+            dcp=self._dcp,
+        )
+
+    def _raw_page_base(self, forward_batch: ForwardBatch) -> torch.Tensor:
+        """i32[rows]: each row's first raw-ring page, its request slot times the ring."""
+        from sglang_tpu.cp_forward import get_tpu_cp_layout
+
+        if get_tpu_cp_layout(forward_batch) is not None:
+            raise NotImplementedError(
+                "The pooled indexer's raw ring addresses one row per request; "
+                "prefill context parallelism runs two pseudo-rows per request."
+            )
+        rows = forward_batch.req_pool_indices_cpu
+        if rows is None:
+            rows = forward_batch.req_pool_indices
+        base = rows.to(torch.int32) * self.raw_ring_pages_cnt
+        return base.to(forward_batch.seq_lens.device, non_blocking=True)
+
+    def _raw_ring_args(self) -> tuple[torch.Tensor, int]:
+        """(raw_page_base, raw_ring_pages_cnt) for the pooled indexer ops. Without a
+        ring the op ignores the base, so kv_lens stands in as an i32[rows] input."""
+        metadata = self.forward_metadata
+        if self.raw_ring_pages_cnt:
+            return metadata.raw_page_base, self.raw_ring_pages_cnt
+        return metadata.kv_lens, 0
 
     def _init_indexer_token_split(self) -> None:
         """Set up the DSA indexer token split (always on with attn-TP > 1)."""
@@ -369,6 +533,50 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         if rows < _TOKEN_SPLIT_MIN_ROWS_PER_RANK:
             return 0
         return rows
+
+    def _attention_split_rows(
+        self, forward_batch: ForwardBatch, num_tokens: int
+    ) -> int:
+        """Rows per rank for the attention token split, or 0 to attend unsplit.
+
+        Static per trace, like _indexer_split_rows: prefill batches the
+        indexer splits and the per-query kernel would attend. Batches the
+        query-blocked kernel takes keep it.
+        """
+        # getattr: tests build the backend without __init__.
+        if not getattr(self, "_attn_split_world", 0):
+            return 0
+        if not forward_batch.forward_mode.is_extend_without_speculative():
+            return 0
+        # Rows that leave the layer must be the whole batch's: MTP top-k sharing
+        # (IndexTopKShareState publishes them) and the indexer top-k capturer.
+        from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
+
+        spec_info = getattr(forward_batch, "spec_info", None)
+        if (
+            getattr(forward_batch, "reuse_dsa_topk_indices", False)
+            or getattr(spec_info, "dsa_seed_topk_capture", None) is not None
+            or get_global_indexer_capturer() is not None
+        ):
+            return 0
+        rows = self._indexer_split_rows(forward_batch, num_tokens)
+        if not rows or self._prefill_takes_qblock(num_tokens):
+            return 0
+        return rows
+
+    def _prefill_takes_qblock(self, num_tokens: int) -> bool:
+        """Whether this prefill batch goes through the query-blocked kernel."""
+        if self._prefill_op is None:
+            return False
+        from sglang_tpu.attention.pallas.mla_sparse_fused import (
+            qblock_tokens_supported,
+        )
+
+        metadata = self.forward_metadata
+        pages_per_seq = metadata.page_indices.shape[0] // (
+            metadata.cu_q_lens.shape[0] - 1
+        )
+        return qblock_tokens_supported(num_tokens, pages_per_seq, self.page_size)
 
     def _build_kernel_op(self):
         # The base class constructor calls this to set self._op. The q-block
@@ -437,7 +645,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
     ) -> torch.Tensor:
         """Run one layer's indexer: store its index keys, return its top-k rows.
 
-        Returns ``i32[num_tokens, index_topk]``. Each row lists the chosen key
+        Returns ``i32[num_tokens, index_topk]``, or only this rank's window of
+        rows under the attention token split. Each row lists the chosen key
         positions, counted from the start of the token's own sequence. The
         chosen positions come first and the rest of the row is ``-1``.
         """
@@ -462,8 +671,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             key.contiguous(),
             head_weights.contiguous(),
             self.token_to_kv_pool.get_index_key_cache(layer_id),
-            self._kv_lens(forward_batch),
-            metadata.page_indices,
+            _index_kv_lens(self, forward_batch),
+            _index_page_indices(self),
             metadata.cu_q_lens,
             metadata.distribution,
             weight_scale,
@@ -490,8 +699,10 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         Every rank stores the index keys of all tokens (each keeps the full
         index-key cache) and selects the rows of its own token slice
         ``[rank * split_rows, (rank + 1) * split_rows)``; ``_assemble_split_rows``
-        puts the slices of the attention-TP group together. The rank enters as
-        a device tensor, so all ranks run one compiled program.
+        puts the slices of the attention-TP group together. Under the attention
+        token split, each rank attends its own slice and gets ``i32[split_rows,
+        topk]`` back instead. The rank enters as a device tensor, so all ranks
+        run one compiled program.
         """
         from sglang.srt.layers.dp_attention import _rank_tensor
 
@@ -504,8 +715,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             key.contiguous(),
             head_weights.contiguous(),
             self.token_to_kv_pool.get_index_key_cache(layer_id),
-            self._kv_lens(forward_batch),
-            metadata.page_indices,
+            _index_kv_lens(self, forward_batch),
+            _index_page_indices(self),
             metadata.cu_q_lens,
             metadata.distribution,
             row_start,
@@ -516,6 +727,10 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             key_store,
             split_rows,
         )  # i32[split_rows, topk]
+        if self._attention_split_rows(forward_batch, num_tokens):
+            # The attention token split attends this rank's window with these
+            # rows; no other rank needs them.
+            return local_rows
         rows = _assemble_split_rows(
             local_rows, rank, self._idx_split_size, self._idx_split_group.all_reduce
         )
@@ -555,6 +770,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 kpool=kpool,
                 split_rows=split_rows,
             )
+        raw_page_base, raw_ring_pages_cnt = self._raw_ring_args()
         return self._index_topk_op(
             query.contiguous(),
             key.contiguous(),
@@ -563,16 +779,18 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             ape.contiguous(),
             pool.get_kpool_raw_cache(layer_id),
             pool.get_index_key_cache(layer_id),
-            self._kv_lens(forward_batch),
-            metadata.page_indices,
+            _index_kv_lens(self, forward_batch),
+            _index_page_indices(self),
             metadata.cu_q_lens,
             metadata.distribution,
+            raw_page_base,
             weight_scale,
             self._topk,
             kpool,
             self._kpool_width,
             metadata.decode_query_size,
             _kpool_query_bound(metadata, num_tokens=query.shape[0]),
+            raw_ring_pages_cnt,
         )
 
     def _index_topk_kpool_token_split(
@@ -604,9 +822,10 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         metadata = self.forward_metadata
         pool = self.token_to_kv_pool
         num_tokens = query.shape[0]
-        kv_lens = self._kv_lens(forward_batch)
+        kv_lens = _index_kv_lens(self, forward_batch)
         rank = _rank_tensor("attn_tp", query.device)
         row_start = (rank * split_rows).to(torch.int32).reshape(1)
+        raw_page_base, raw_ring_pages_cnt = self._raw_ring_args()
         local_picked = self._index_topk_split_op(
             query.contiguous(),
             key.contiguous(),
@@ -616,15 +835,17 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             pool.get_kpool_raw_cache(layer_id),
             pool.get_index_key_cache(layer_id),
             kv_lens,
-            metadata.page_indices,
+            _index_page_indices(self),
             metadata.cu_q_lens,
             metadata.distribution,
             row_start,
+            raw_page_base,
             weight_scale,
             self._topk,
             kpool,
             _kpool_query_bound(metadata, num_tokens=num_tokens),
             split_rows,
+            raw_ring_pages_cnt,
         )  # i32[split_rows, topk // kpool]
         picked = _assemble_split_rows(
             local_picked, rank, self._idx_split_size, self._idx_split_group.all_reduce
@@ -640,6 +861,67 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._topk,
             kpool,
             self._kpool_width,
+        )
+
+    def _forward_mla_dcp(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        layer: "RadixAttention",
+        forward_batch: ForwardBatch,
+        q_rope: Optional[torch.Tensor] = None,
+        k_rope: Optional[torch.Tensor] = None,
+        topk_indices: Optional[torch.Tensor] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        md = self.forward_metadata
+        args = self._mla_kernel_args(
+            q=q,
+            k=k,
+            layer=layer,
+            forward_batch=forward_batch,
+            q_rope=q_rope,
+            k_rope=k_rope,
+            kv_lens=md.dcp_kv_lens_global,
+            page_indices=md.page_indices,
+        )
+        ql_nope, q_pe = args[0], args[1]
+        if self._zero_rope:
+            q_nope_all = gather_heads(
+                ql_nope.contiguous(),
+                self._dcp_group,
+                self._dcp,
+                md.dcp_rank,
+            )
+            q_pe_all = q_pe.new_zeros(
+                (q_nope_all.shape[0], q_nope_all.shape[1], q_pe.shape[-1])
+            )
+        else:
+            nope = ql_nope.shape[-1]
+            q_all = gather_heads(
+                torch.cat([ql_nope, q_pe], dim=-1).contiguous(),
+                self._dcp_group,
+                self._dcp,
+                md.dcp_rank,
+            )
+            q_nope_all = q_all[..., :nope].contiguous()
+            q_pe_all = q_all[..., nope:].contiguous()
+        out, lse = self._dcp_op(
+            q_nope_all,
+            q_pe_all,
+            *args[2:],
+            topk_indices.contiguous(),
+            md.dcp_rank,
+        )
+        out, _ = cp_lse_ag_out_rs(
+            out,
+            lse,
+            self._dcp_group,
+            self._dcp,
+            md.dcp_rank,
+        )
+        return out.to(ql_nope.dtype).reshape(
+            q.shape[0], layer.tp_q_head_num * layer.v_head_dim
         )
 
     def _forward_mla(
@@ -665,6 +947,17 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 f"layer {layer.layer_id} has rope dims, but the sparse MLA ops "
                 "were built for a model without rope."
             )
+        if self._dcp > 1:
+            return self._forward_mla_dcp(
+                q,
+                k,
+                layer,
+                forward_batch,
+                q_rope=q_rope,
+                k_rope=k_rope,
+                topk_indices=topk_indices,
+                **kwargs,
+            )
         args = self._mla_kernel_args(
             q=q,
             k=k,
@@ -673,7 +966,10 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             q_rope=q_rope,
             k_rope=k_rope,
         )
-        if (
+        split_rows = self._attention_split_rows(forward_batch, q.shape[0])
+        if split_rows:
+            out = self._forward_mla_token_split(args, topk_indices, split_rows)
+        elif (
             self._prefill_op is not None
             and forward_batch.forward_mode.is_extend_without_speculative()
         ):
@@ -695,8 +991,147 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         # TODO(sglang-torchtpu#1072): avoid this reshape, as in pallas_tpu_mla.
         return out.reshape(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
 
+    def _forward_mla_token_split(
+        self, args: tuple, topk_indices: torch.Tensor, rows: int
+    ) -> torch.Tensor:
+        """Prefill attention with SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT.
+
+        Each rank holds its heads' queries for all T tokens and the indexer
+        rows of its window ``[rank * rows, (rank + 1) * rows)``. An all-to-all
+        gives each rank its window's queries for every head; the window op
+        stores the step's latents (every token, on every rank) and attends the
+        window; a second all-to-all returns each rank's heads for every token.
+        Returns ``[T, heads, 512]``, as the per-query op does.
+        """
+        from sglang.srt.layers.dp_attention import _rank_tensor
+        from sglang_tpu.oneshot_collectives import oneshot_all_to_all
+
+        ql_nope, q_pe, cu_q_lens = args[0], args[1], args[8]
+        num_tokens, heads, nope = ql_nope.shape
+        world = self._attn_split_world
+        # Send block j = window j's tokens: [world, rows * heads * (512 + 64)].
+        q = torch.cat([ql_nope, q_pe], dim=-1)
+        if world * rows != num_tokens:
+            q = torch.nn.functional.pad(q, (0, 0, 0, 0, 0, world * rows - num_tokens))
+        q = oneshot_all_to_all(q.reshape(world, -1), world_size=world)
+        # Received block i = rank i's heads: [rows, world * heads, 512 + 64].
+        q = q.view(world, rows, heads, -1).transpose(0, 1)
+        q = q.reshape(rows, world * heads, -1)
+        # The window's own cu_q_lens: each request's tokens inside the window.
+        rank = _rank_tensor("attn_tp", q.device)
+        window_cu_q_lens = (cu_q_lens - rank * rows).clamp(0, rows).to(torch.int32)
+        out = self._window_op(
+            q[..., :nope].contiguous(),
+            q[..., nope:].contiguous(),
+            *args[2:9],
+            window_cu_q_lens,  # in the cu_kv_lens slot
+            *args[10:],
+            topk_indices.contiguous(),
+        )  # [rows, world * heads, 512]
+        # Send block i = this window for rank i's heads; receive every window.
+        out = out.view(rows, world, heads, nope).transpose(0, 1)
+        out = oneshot_all_to_all(out.reshape(world, -1), world_size=world)
+        return out.view(world * rows, heads, nope)[:num_tokens]
+
     def _kv_cache_buffers(self, layer_id: int) -> tuple:
         # This backend's pool has two buffers per layer where the fused pool
         # has one. The op takes them in this order.
         pool = self.token_to_kv_pool
         return (pool.get_nope_cache(layer_id), pool.get_rope_cache(layer_id))
+
+    def store_layer_kv(
+        self,
+        *,
+        forward_batch: ForwardBatch,
+        layer: "RadixAttention",
+        index_layer_id: int,
+        k: torch.Tensor,  # [num_tokens, 1, kv_lora_rank], as _forward_mla's k
+        k_rope: torch.Tensor,  # [num_tokens, 1, rope_dim], as _forward_mla's k_rope
+        index_keys: torch.Tensor,  # [num_tokens, index_head_dim], as index_topk's key
+        key_store: str,
+    ) -> None:
+        """Plain DSA: store one layer's latents and index keys, without
+        attending or scoring.
+
+        The caches end up as ``_forward_mla`` and ``index_topk`` leave them
+        for the same inputs: every token of the batch is stored, on every
+        attention-TP rank, as under the token splits.
+        """
+        if self._kpool > 1:
+            raise NotImplementedError(
+                "the pooled indexer stores through store_layer_kv_pooled"
+            )
+        new_kv_c, new_k_pe = self._latents_for_store(layer=layer, k=k, k_rope=k_rope)
+        metadata = self.forward_metadata
+        call_op(
+            plain_store_op_name(key_store, write_rope=not self._zero_rope),
+            new_kv_c,
+            new_k_pe,
+            index_keys.contiguous(),
+            *self._kv_cache_buffers(layer.layer_id),
+            self.token_to_kv_pool.get_index_key_cache(index_layer_id),
+            self._kv_lens(forward_batch),
+            metadata.page_indices,
+            metadata.cu_q_lens,
+            metadata.distribution,
+        )
+
+    def store_layer_kv_pooled(
+        self,
+        *,
+        forward_batch: ForwardBatch,
+        layer: "RadixAttention",
+        index_layer_id: int,
+        k: torch.Tensor,  # [num_tokens, 1, kv_lora_rank], as _forward_mla's k
+        k_rope: torch.Tensor,  # [num_tokens, 1, rope_dim], as _forward_mla's k_rope
+        keys: torch.Tensor,  # [num_tokens, index_head_dim], as index_topk_kpool's key
+        gates: torch.Tensor,  # [num_tokens, index_head_dim], as its gate
+        ape: torch.Tensor,  # [kpool, index_head_dim], f32, as its ape
+    ) -> None:
+        """Pooled indexer: store one layer's latents and raw key | gate
+        records and close the step's pools, without attending or scoring.
+
+        The caches end up as ``_forward_mla`` and ``index_topk_kpool`` leave
+        them for the same inputs, on every attention-TP rank.
+        """
+        if self._kpool == 1:
+            raise NotImplementedError("plain DSA stores through store_layer_kv")
+        new_kv_c, new_k_pe = self._latents_for_store(layer=layer, k=k, k_rope=k_rope)
+        metadata = self.forward_metadata
+        pool = self.token_to_kv_pool
+        raw_page_base, raw_ring_pages_cnt = self._raw_ring_args()
+        call_op(
+            pooled_store_op_name(
+                self._kpool,
+                _kpool_query_bound(metadata, num_tokens=keys.shape[0]),
+                raw_ring_pages_cnt,
+                write_rope=not self._zero_rope,
+            ),
+            new_kv_c,
+            new_k_pe,
+            keys.contiguous(),
+            gates.contiguous(),
+            ape.contiguous(),
+            *self._kv_cache_buffers(layer.layer_id),
+            pool.get_kpool_raw_cache(index_layer_id),
+            pool.get_index_key_cache(index_layer_id),
+            self._kv_lens(forward_batch),
+            metadata.page_indices,
+            metadata.cu_q_lens,
+            metadata.distribution,
+            raw_page_base,
+        )
+
+    def _latents_for_store(
+        self, *, layer: "RadixAttention", k: torch.Tensor, k_rope: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._zero_rope:
+            # As in _forward_mla: the zero-rope store is exact only without rope.
+            assert layer.qk_head_dim == layer.v_head_dim, (
+                f"layer {layer.layer_id} has rope dims, but the store ops were "
+                "built for a model without rope."
+            )
+        new_kv_c, new_k_pe, _, _ = mla_latents_for_store(
+            k=k, k_rope=k_rope, layer=layer, quant_dtype=self.kv_cache_quant_dtype
+        )
+        return new_kv_c, new_k_pe

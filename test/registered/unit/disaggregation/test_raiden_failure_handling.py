@@ -13,9 +13,14 @@ import zmq
 
 from sglang.srt.disaggregation.base.conn import KVPoll, KVTransferMetric
 from sglang.srt.disaggregation.common.conn import CommonKVManager, KVTransferError
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
-from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.environ import envs
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+    move,
+)
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -24,7 +29,7 @@ from sglang_tpu.disaggregation.raiden.conn import (
     RaidenKVReceiver,
     RaidenKVSender,
 )
-from sglang_tpu.disaggregation.raiden.pipeline import PipelineTransfer
+from sglang_tpu.disaggregation.raiden.pool_transfer import RaidenPoolTransfer
 from sglang_tpu.disaggregation.raiden.serde import (
     MessageTag,
     PullReq,
@@ -78,6 +83,7 @@ def _prefill_manager():
     mgr.failure_records = {}
     mgr.failure_lock = threading.Lock()
     mgr._state_lock = threading.Lock()
+    mgr._drain_lock = threading.Lock()
     mgr._status_lock = threading.Lock()
     mgr._announce_lock = threading.Lock()
     mgr._completed_send = set()
@@ -100,6 +106,10 @@ def _prefill_manager():
     mgr._superseded_sender_reads = set()
     mgr._timeout_s = 120.0
     mgr._reshard_pushes_pending = {}
+    mgr._staging_outstanding = {}
+    mgr._deferred_ack_targets = {}
+    mgr._deferred_ack_poisoned_rooms = set()
+    mgr.defer_decode_allocation = False
     mgr.attn_tp_rank = 0
     mgr._send_multipart_locked = Mock()
     mgr._message_handlers = {
@@ -122,6 +132,7 @@ def _decode_manager():
     mgr.failure_records = {}
     mgr.failure_lock = threading.Lock()
     mgr._state_lock = threading.Lock()
+    mgr._drain_lock = threading.Lock()
     mgr._status_lock = threading.Lock()
     mgr._aborted = {}
     mgr._failed = set()
@@ -365,6 +376,7 @@ def _decode_manager_stub(**overrides):
         failure_lock=threading.Lock(),
         waiting_timeout=300,
         _state_lock=threading.Lock(),
+        _drain_lock=threading.Lock(),
         _aborted={},
         _prefill=None,
         _failed=set(),
@@ -433,6 +445,7 @@ class TestReceiverFailurePaths(unittest.TestCase):
         mgr.failure_records = {}
         mgr.failure_lock = threading.Lock()
         mgr._state_lock = threading.Lock()
+        mgr._drain_lock = threading.Lock()
         mgr._status_lock = threading.Lock()
         mgr._aborted = {}
         mgr._failed = set()
@@ -563,6 +576,7 @@ class TestSenderBootstrapTimeout(unittest.TestCase):
             bootstrap_timeout=bootstrap_timeout,
             waiting_timeout=300,
             _state_lock=threading.Lock(),
+            _drain_lock=threading.Lock(),
             _aborted={},
             _prefill=PrefillState(
                 announce_pages=1,
@@ -639,8 +653,8 @@ def _gate_sender(mgr, room):
 
 
 def _producer_pipeline(mgr):
-    """A prefill-side PipelineTransfer that records requests but never replies."""
-    pipe = PipelineTransfer.__new__(PipelineTransfer)
+    """A prefill-side RaidenPoolTransfer that records requests but never replies."""
+    pipe = RaidenPoolTransfer.__new__(RaidenPoolTransfer)
     pipe.manager = mgr
     pipe.producer = True
     pipe.lock = threading.RLock()
@@ -695,6 +709,33 @@ class TestSenderBootstrapGate(unittest.TestCase):
         )
         self.assertEqual(sender.poll(), KVPoll.WaitingForInput)
 
+    def test_pipeline_stage_ends_bootstrapping_without_a_poll(self):
+        """A pipeline stage's bootstrap queue reads the stages' consensus and
+        never polls the sender, so the decode's request, before or after the
+        request reaches the stage, must end Bootstrapping on the stage."""
+        frames = [
+            MessageTag.PIPELINE_REQ,
+            str(ROOM).encode(),
+            b"tcp://10.0.0.2:31000",
+            b'{"attn_tp_size": 8, "attn_tp_rank": 0}',
+        ]
+        for request_first in (False, True):
+            with self.subTest(request_first=request_first):
+                mgr = _gate_manager()
+                mgr.pp_size, mgr.pp_rank = 2, 1
+                mgr._pipeline_enabled = True
+                mgr._pipeline_init_lock = threading.Lock()
+                mgr._pipeline = _producer_pipeline(mgr)
+                if request_first:
+                    mgr._dispatch(frames)
+                    self.assertNotIn(ROOM, mgr.request_status)
+                    _gate_sender(mgr, ROOM)
+                else:
+                    _gate_sender(mgr, ROOM)
+                    self.assertEqual(mgr.request_status[ROOM], KVPoll.Bootstrapping)
+                    mgr._dispatch(frames)
+                self.assertEqual(mgr.request_status[ROOM], KVPoll.WaitingForInput)
+
     def test_tombstoned_room_is_not_admitted_on_a_late_request(self):
         sender, mgr = self._sender()
         with mgr._state_lock:
@@ -722,6 +763,7 @@ class TestBootstrapQueueAdmission(unittest.TestCase):
             kv=SimpleNamespace(cache_protected_len=0),
             pending_bootstrap=True,
             time_stats=Mock(),
+            owner_list=None,
         )
 
     def _queue(self, reqs):
@@ -736,7 +778,8 @@ class TestBootstrapQueueAdmission(unittest.TestCase):
             token_to_kv_pool_allocator=SimpleNamespace(page_size=32),
         )
         queue.ensure_metadata_buffer = Mock(return_value=True)
-        queue.queue = list(reqs)
+        queue.queue = IndexedReqList(ListKind.PD_BOOTSTRAP)
+        move(reqs, queue.queue)
         return queue
 
     def _pop(self, queue):
@@ -756,7 +799,7 @@ class TestBootstrapQueueAdmission(unittest.TestCase):
                 ),
             ),
         ):
-            return queue.pop_bootstrapped()
+            return queue.move_bootstrapped(IndexedReqList(ListKind.WAITING))
 
     def test_only_the_decode_requested_request_is_released(self):
         mgr = _gate_manager()
@@ -768,13 +811,13 @@ class TestBootstrapQueueAdmission(unittest.TestCase):
 
         mgr._dispatch(PullReq(OTHER_ROOM, "10.0.0.2", 5555, 2).to_frames())
         self.assertEqual(self._pop(queue), [second])
-        self.assertEqual(queue.queue, [first])
+        self.assertEqual(list(queue.queue), [first])
         self.assertTrue(first.pending_bootstrap)
         self.assertFalse(second.pending_bootstrap)
 
         mgr._dispatch(PullReq(ROOM, "10.0.0.2", 5555, 2).to_frames())
         self.assertEqual(self._pop(queue), [first])
-        self.assertEqual(queue.queue, [])
+        self.assertEqual(list(queue.queue), [])
         self.assertFalse(first.pending_bootstrap)
 
 
@@ -2022,6 +2065,7 @@ class TestNodeFailureSkipsClearedRooms(unittest.TestCase):
         mgr.connection_lock = threading.Lock()
         mgr.connection_pool = {}
         mgr.prefill_info_table = {}
+        mgr.heartbeat_failures = {}
         mgr.addr_to_rooms_tracker = {"10.0.0.1:8998": {ROOM, OTHER_ROOM}}
         mgr.request_status = {ROOM: KVPoll.Transferring}
         mgr.failure_records = {}
@@ -2052,6 +2096,7 @@ class TestNodeFailureEvictsSockets(unittest.TestCase):
         mgr = RaidenKVManager.__new__(RaidenKVManager)
         mgr.attn_tp_rank = 0
         mgr._state_lock = threading.Lock()
+        mgr._drain_lock = threading.Lock()
         mgr._status_lock = threading.Lock()
         mgr.connection_lock = threading.Lock()
         mgr.connection_pool = {
@@ -2094,6 +2139,7 @@ class TestNodeFailureEvictsSockets(unittest.TestCase):
         mgr = RaidenKVManager.__new__(RaidenKVManager)
         mgr.attn_tp_rank = 0
         mgr._state_lock = threading.Lock()
+        mgr._drain_lock = threading.Lock()
         mgr._status_lock = threading.Lock()
         mgr.connection_lock = threading.Lock()
         mgr.connection_pool = {}

@@ -12,6 +12,7 @@ from sglang.srt.managers.schedule_batch import Modality, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_disagg, get_server_args
 from sglang.srt.utils import flatten_nested_list
+from sglang_tpu.host_upload import upload
 from sglang_tpu.mm_embedding import (
     MultimodalEmbedding,
     PaddedEmbedding,
@@ -73,12 +74,15 @@ def _scatter_mm_rows(
     *,
     merge_rows: Callable = merge_mm_rows,
 ) -> None:
+    # The indices and mask are host-built and this runs right after the
+    # encoder launch: a blocking upload would hold the host until the encoder
+    # finished, and the TPU would then idle while the host caught up.
     dest.copy_(
         merge_rows(
             dest,
             src.to(device=dest.device, dtype=dest.dtype),
-            indices.to(dest.device),
-            mask.to(dest.device),
+            upload(indices, dest.device),
+            upload(mask, dest.device),
         )
     )
 
@@ -171,8 +175,9 @@ def _place_mm_rows(
 
     Args:
         masks: Per-modality host bool masks of shape [rows, 1]; None to skip.
-        embeddings: Per-modality host embeddings, row-aligned in order to their
-            mask's set positions; None to skip.
+        embeddings: Per-modality embeddings, row-aligned in order to their
+            mask's set positions; None to skip. Rows on the device are copied
+            to the host first.
         rows: Padded token count of the batch.
         hidden: Width of the destination.
         dtype: Destination dtype.
@@ -191,6 +196,9 @@ def _place_mm_rows(
             continue
         if isinstance(embedding, PaddedEmbedding):
             embedding = embedding.to_host()
+        elif embedding.device.type != "cpu":
+            # Encoders may keep their output on the device; the buffer is host memory.
+            embedding = embedding.cpu()
         indices = mask.reshape(-1).nonzero(as_tuple=True)[0]
         if indices.numel() != embedding.shape[0]:
             raise ValueError(
@@ -317,8 +325,10 @@ def _embed_mm_inputs(
             embedder = getattr(multimodal_model, f"get_{modality_id}_feature", None)
         if len(items) != 0:
             assert embedder is not None, f"no embedding method found for {modality}"
-            pad_values = [item.pad_value for item in items]
-            placeholder_tensor = torch.as_tensor(pad_values, device="cpu")
+            pad_values = [value for item in items for value in item.padding_values()]
+            placeholder_tensor = torch.as_tensor(
+                pad_values, dtype=torch.int64, device="cpu"
+            )
             # calculate per request items length offset
             items_size = [0]
             items_offsets = []

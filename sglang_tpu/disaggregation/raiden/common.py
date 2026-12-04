@@ -14,10 +14,17 @@ from typing import Any, Callable, List, Optional, Sequence
 import torch
 
 from sglang.srt.disaggregation.base.conn import StateType
-from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, KVCache
+from sglang.srt.mem_cache.memory_pool import (
+    BLOCK_MAJOR,
+    HybridLinearKVPool,
+    KVCache,
+)
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.utils.network import NetworkAddress
-from sglang_tpu.disaggregation.raiden.pp_common import _BLOCK_MAJOR_KV_RANK
+from sglang_tpu.disaggregation.raiden.pool_spans import (
+    _BLOCK_MAJOR_KV_RANK,
+    StateShard,
+)
 from sglang_tpu.disaggregation.raiden.serde import (
     BLOCK_MAJOR_KV_LAYOUT,
     PER_LAYER_KV_LAYOUT,
@@ -32,12 +39,11 @@ from sglang_tpu.dsv4.dsv4_memory_pool import (
     TPUDeepSeekV4SWAKVPool,
 )
 from sglang_tpu.kv_pool import (
-    TpuBlockMajorMHATokenToKVPool,
     TpuSeqAlongLaneKVPool,
     TpuSplitMLATokenToKVPool,
 )
 from sglang_tpu.mamba_pool import TpuMambaPool
-from sglang_tpu.unified_kv_pool import TpuUnifiedSWAKVPool
+from sglang_tpu.unified_kv_pool import TpuUnifiedSWAKVPool, _DraftSwaSidecar
 
 # One logger for the whole package, deliberately keeping the name of the module
 # this code used to live in: emitted record names and the existing test
@@ -50,12 +56,14 @@ logger = logging.getLogger("sglang_tpu.disaggregation.raiden.conn")
 # pieces of this size keep the overlap while costing a few reads per request.
 CHUNK_ANNOUNCE_TOKENS = 8192
 
-# Ports each rank reserves: control+data for the full, SWA and GDN state engines.
-PORTS_PER_RANK = 6
+# Ports each rank reserves: control+data for full, SWA, state, unified draft, and raw ring.
+PORTS_PER_RANK = 10
 SWA_PORT_OFFSET = 2
 STATE_PORT_OFFSET = 4
+DRAFT_PORT_OFFSET = 6
+RING_PORT_OFFSET = 8
 
-# Base of the per-rank control ports (`base + 6*local_rank`). Not 30000: that
+# Base of the per-rank control ports (`base + 10*local_rank`). Not 30000: that
 # puts rank 0 on the default HTTP serving port, and the engine wins the bind --
 # uvicorn then dies with EADDRINUSE and takes the server down before any
 # transfer is attempted.
@@ -83,6 +91,17 @@ class RaidenKVCacheGroups:
     # One global layer ID per tensor; a block-major bundle is named by its first.
     full_layer_ids: List[int] = field(default_factory=list)
     swa_layer_ids: List[int] = field(default_factory=list)
+    # Pool kind per full tensor when they are not all per-head attention KV:
+    # "" for per-head KV, else what a split sparse-MLA pool names its buffer
+    # (TpuSplitMLATokenToKVPool.transfer_page_entries).
+    full_kinds: List[str] = field(default_factory=list)
+    # Ranks that split each page of a full tensor (split sparse-MLA pool,
+    # TpuSplitMLATokenToKVPool.transfer_page_shards); empty when none does.
+    full_shards: List[int] = field(default_factory=list)
+    # Ring pages per request slot of each full tensor kept in a per-request
+    # ring (TpuSplitMLATokenToKVPool.transfer_ring_entries), else 0; empty
+    # when none is.
+    full_ring: List[int] = field(default_factory=list)
     # Trailing tensors of full / swa that belong to a separate draft pool.
     num_draft_full: int = 0
     num_draft_swa: int = 0
@@ -96,6 +115,8 @@ class RaidenKVCacheGroups:
     state: List[torch.Tensor] = field(default_factory=list)
     state_type: StateType = StateType.MAMBA
     state_max_blocks: int = 1
+    # How each GDN/Mamba state tensor is head-sharded over attention TP.
+    state_shards: List[StateShard] = field(default_factory=list)
     # Maps a request's mamba slot to the state row a transfer moves.
     committed_state_row: Optional[Callable[[int], int]] = None
     # Optional host-side metadata pack/unpack hooks accompanying state_blocks.
@@ -103,6 +124,10 @@ class RaidenKVCacheGroups:
     write_state_meta: Optional[Callable[[Sequence[int], bytes], None]] = None
     # Shared-buffer Full+SWA pool: SWA rides on the single full engine via companion pages.
     unified_swa_pool: Optional[TpuUnifiedSWAKVPool] = None
+    # Separate homogeneous draft KV tensor group when the target uses TpuUnifiedSWAKVPool.
+    draft: List[torch.Tensor] = field(default_factory=list)
+    draft_is_swa: bool = False
+    draft_swa_sidecar: Optional[_DraftSwaSidecar] = None
     # True when any KV pool uses the 5D token-minor SEQ_ALONG_LANE layout.
     seq_along_lane: bool = False
 
@@ -139,25 +164,40 @@ def kv_layout_of(tensors: Sequence[torch.Tensor]) -> str:
     return PER_LAYER_KV_LAYOUT
 
 
+def _is_block_major(pool) -> bool:
+    # Duck-typed test doubles, which are not KVCaches, are layer-major.
+    return isinstance(pool, KVCache) and pool.kv_pool_layout() == BLOCK_MAJOR
+
+
 def _block_major_groups(pool: KVCache) -> Optional[RaidenKVCacheGroups]:
     """One bundle per page namespace for a block-major pool, else None.
 
     The bundle row holds every layer of a page, so it is registered whole; its
-    strided per-layer ``kv_buffer`` views are never registered.
+    strided per-layer ``kv_buffer`` views are never registered. An SWA pool is
+    block-major when both its sub-pools are; one block-major sub-pool next to a
+    layer-major one is refused.
     """
-    if isinstance(pool, TpuBlockMajorMHATokenToKVPool):
-        groups = RaidenKVCacheGroups(
-            full=pool.page_buffers(), swa=[], full_layer_ids=[pool.start_layer]
+    if isinstance(pool, SWAKVPool) and _is_block_major(
+        pool.full_kv_pool
+    ) != _is_block_major(pool.swa_kv_pool):
+        raise ValueError(
+            "an SWA pool's full and SWA sub-pools must both be block-major or "
+            "both layer-major"
         )
-    elif isinstance(pool, SWAKVPool) and isinstance(
-        pool.full_kv_pool, TpuBlockMajorMHATokenToKVPool
-    ):
+    if _is_block_major(pool):
+        has_layers = pool.layer_num > 0
+        groups = RaidenKVCacheGroups(
+            full=pool.page_buffers() if has_layers else [],
+            swa=[],
+            full_layer_ids=[pool.start_layer] if has_layers else [],
+        )
+    elif isinstance(pool, SWAKVPool) and _is_block_major(pool.full_kv_pool):
         mapping = pool.layers_mapping
         full_ids = sorted(layer for layer, (_, swa) in mapping.items() if not swa)
         swa_ids = sorted(layer for layer, (_, swa) in mapping.items() if swa)
         groups = RaidenKVCacheGroups(
-            full=pool.full_kv_pool.page_buffers(),
-            swa=pool.swa_kv_pool.page_buffers(),
+            full=pool.full_kv_pool.page_buffers() if full_ids else [],
+            swa=pool.swa_kv_pool.page_buffers() if swa_ids else [],
             full_layer_ids=full_ids[:1],
             swa_layer_ids=swa_ids[:1],
         )
@@ -227,10 +267,11 @@ def get_raiden_kv_caches(
         is_hybrid = isinstance(current_pool, HybridLinearKVPool)
         split_pool = current_pool.full_kv_pool if is_hybrid else current_pool
         if isinstance(split_pool, TpuSplitMLATokenToKVPool):
-            entries = split_pool.transfer_page_buffers()
-            split_buffers = [buf for _, buf in entries]
+            paged = split_pool.transfer_page_entries()
+            entries = paged + split_pool.transfer_ring_entries()
+            split_buffers = [buf for _, _, buf in entries]
             _assert_root_buffers("split MLA KV", split_buffers)
-            split_ids = [layer for layer, _ in entries]
+            split_ids = [layer for _, layer, _ in entries]
             if is_hybrid:
                 # The hybrid pool's split pool is dense over its full layers.
                 mapping = current_pool.full_attention_layer_id_mapping
@@ -241,6 +282,14 @@ def get_raiden_kv_caches(
                 swa=[],
                 full_layer_ids=split_ids,
                 swa_layer_ids=[],
+                full_kinds=[kind for kind, _, _ in entries],
+                full_shards=[
+                    split_pool.transfer_page_shards(kind) for kind, _, _ in entries
+                ],
+                full_ring=[
+                    0 if index < len(paged) else split_pool.raw_ring_pages_cnt
+                    for index in range(len(entries))
+                ],
             )
 
         layers_mapping = getattr(current_pool, "layers_mapping", None)
@@ -298,17 +347,40 @@ def get_raiden_kv_caches(
     groups = group_one(pool)
     full, swa = list(groups.full), list(groups.swa)
     full_ids, swa_ids = list(groups.full_layer_ids), list(groups.swa_layer_ids)
+    full_kinds = list(groups.full_kinds) or [""] * len(full)
+    full_shards = list(groups.full_shards) or [1] * len(full)
+    full_ring = list(groups.full_ring) or [0] * len(full)
     seq_along_lane = _is_seq_along_lane_pool(pool)
     num_draft_full = num_draft_swa = num_hidden_full = 0
     draft_kv_head_num: Optional[int] = None
     draft_swa_kv_head_num: Optional[int] = None
+    draft: List[torch.Tensor] = []
+    draft_is_swa = False
+    draft_swa_sidecar: Optional[_DraftSwaSidecar] = None
     if draft_pool is not None and draft_pool is not pool:
         draft_groups = group_one(draft_pool)
-        num_draft_full, num_draft_swa = len(draft_groups.full), len(draft_groups.swa)
-        full.extend(draft_groups.full)
-        swa.extend(draft_groups.swa)
-        full_ids.extend(draft_groups.full_layer_ids)
-        swa_ids.extend(draft_groups.swa_layer_ids)
+        if groups.unified_swa_pool is not None:
+            if draft_groups.full and draft_groups.swa:
+                raise RuntimeError(
+                    "Raiden does not support mixed full/SWA draft KV pools on "
+                    "TpuUnifiedSWAKVPool."
+                )
+            draft_is_swa = bool(draft_groups.swa)
+            draft = list(draft_groups.swa if draft_is_swa else draft_groups.full)
+            draft_swa_sidecar = groups.unified_swa_pool.draft_swa_sidecar
+            _assert_root_buffers("unified draft KV", draft)
+        else:
+            num_draft_full, num_draft_swa = (
+                len(draft_groups.full),
+                len(draft_groups.swa),
+            )
+            full.extend(draft_groups.full)
+            swa.extend(draft_groups.swa)
+            full_ids.extend(draft_groups.full_layer_ids)
+            swa_ids.extend(draft_groups.swa_layer_ids)
+            full_kinds.extend(draft_groups.full_kinds or [""] * num_draft_full)
+            full_shards.extend(draft_groups.full_shards or [1] * num_draft_full)
+            full_ring.extend(draft_groups.full_ring or [0] * num_draft_full)
         full_draft_pool = getattr(draft_pool, "full_kv_pool", draft_pool)
         swa_draft_pool = getattr(draft_pool, "swa_kv_pool", draft_pool)
         draft_kv_head_num = getattr(full_draft_pool, "head_num", None)
@@ -318,11 +390,15 @@ def get_raiden_kv_caches(
     if hidden_pool is not None:
         full.append(hidden_pool.buffer)
         full_ids.append(0)
+        full_kinds.append("")
+        full_shards.append(1)
+        full_ring.append(0)
         num_hidden_full = 1
 
     state: List[torch.Tensor] = []
     state_type = StateType.MAMBA
     state_max_blocks = 1
+    state_shards: List[StateShard] = []
     committed_state_row = None
     read_state_meta = None
     write_state_meta = None
@@ -342,8 +418,29 @@ def get_raiden_kv_caches(
     ):
         state = pool.mamba_pool.get_state()
         committed_state_row = pool.mamba_pool.committed_row
+        # In get_state order: both walk the conv kinds, then the recurrent state.
+        state_shards = [
+            StateShard(
+                kind="conv" if name == "conv" else "ssm",
+                layer_id=int(layer_id),
+                axis=axis,
+                groups=groups,
+            )
+            for (name, _, axis, layer_id), groups in zip(
+                pool.mamba_pool._iter_transfer_state_entries(),
+                pool.mamba_pool.get_state_conv_shard_groups(),
+                strict=True,
+            )
+        ]
 
-    for name, group in (("full KV", full), ("SWA KV", swa), ("GDN state", state)):
+    # A raw ring's blocks are ring pages by request slot (full_ring).
+    paged_full = [buf for buf, ring in zip(full, full_ring, strict=True) if not ring]
+    for name, group in (
+        ("full KV", paged_full),
+        ("SWA KV", swa),
+        ("GDN state", state),
+        ("unified draft KV", draft),
+    ):
         block_counts = {int(buf.shape[0]) for buf in group}
         if len(block_counts) > 1:
             raise RuntimeError(
@@ -355,6 +452,9 @@ def get_raiden_kv_caches(
         swa=swa,
         full_layer_ids=full_ids,
         swa_layer_ids=swa_ids,
+        full_kinds=full_kinds if any(full_kinds) else [],
+        full_shards=full_shards if any(n > 1 for n in full_shards) else [],
+        full_ring=full_ring if any(full_ring) else [],
         num_draft_full=num_draft_full,
         num_draft_swa=num_draft_swa,
         draft_kv_head_num=draft_kv_head_num,
@@ -363,9 +463,13 @@ def get_raiden_kv_caches(
         state=state,
         state_type=state_type,
         state_max_blocks=state_max_blocks,
+        state_shards=state_shards,
         committed_state_row=committed_state_row,
         read_state_meta=read_state_meta,
         write_state_meta=write_state_meta,
         unified_swa_pool=groups.unified_swa_pool,
+        draft=draft,
+        draft_is_swa=draft_is_swa,
+        draft_swa_sidecar=draft_swa_sidecar,
         seq_along_lane=seq_along_lane,
     )

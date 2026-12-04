@@ -17,13 +17,13 @@ _FUSED_RS_ROUTED_ROW_ALIGNMENT = 16
 _FUSED_RS_MAX_SAFE_ROUTED_ROWS = 262144
 
 
-def fused_moe_rs_expert_tp_max_tokens(topk: int, tp_size: int) -> int:
+def fused_moe_rs_expert_tp_max_tokens(topk: int) -> int:
     """Largest power-of-two token count one expert-TP call can route.
 
-    Expert TP routes every (token, slot) to all ``tp_size`` expert slices, so a
-    call carries ``tokens * topk * tp_size`` kernel rows.
+    Expert TP routes every (token, slot) to all TP expert slices, but each device's
+    kernel indexes only its own ``tokens * topk`` rows.
     """
-    max_tokens = (_FUSED_RS_MAX_SAFE_ROUTED_ROWS - 1) // (topk * tp_size)
+    max_tokens = (_FUSED_RS_MAX_SAFE_ROUTED_ROWS - 1) // topk
     return 1 << (max_tokens.bit_length() - 1)
 
 
@@ -65,6 +65,20 @@ def pad_moe_tokens(hidden_states, topk_weights, topk_ids, *, padded_tokens: int)
 _ONESHOT_ALL_GATHER_MAX_SHARD_BYTES = 256 * 1024
 
 
+def _set_rank_buffer(layer: torch.nn.Module, name: str, value: int) -> None:
+    # A reload refills the buffer in place: direct_compile keeps the first object,
+    # and WeightChecker._reset_tensors randomizes buffers between loads.
+    buffer = layer._buffers.get(name)
+    if buffer is None:
+        layer.register_buffer(
+            name,
+            torch.tensor([value], dtype=torch.int32, device=layer.w13_weight.device),
+            persistent=False,
+        )
+    else:
+        buffer.fill_(value)
+
+
 def prepare_fused_moe_rs(layer: torch.nn.Module) -> None:
     """Prepare logical expert ownership before Dynamo captures the MoE layer."""
     from sglang.srt.runtime_context import get_parallel
@@ -77,12 +91,9 @@ def prepare_fused_moe_rs(layer: torch.nn.Module) -> None:
     # The kernel derives its rank from this offset. Expert TP addresses rank r's
     # slices as virtual experts [r * E_local, (r + 1) * E_local).
     rank = parallel.moe_tp_rank if expert_tp else parallel.moe_ep_rank
-    group_offset = torch.tensor(
-        [rank * layer.num_local_experts],
-        dtype=torch.int32,
-        device=layer.w13_weight.device,
+    _set_rank_buffer(
+        layer, "_tpu_fused_rs_group_offset", rank * layer.num_local_experts
     )
-    layer.register_buffer("_tpu_fused_rs_group_offset", group_offset, persistent=False)
 
     # Expert TP gathers each decode step's small output shard with the one-shot
     # Pallas all-gather; larger shards still take XLA's (fused_moe_rs_gather).
@@ -93,13 +104,7 @@ def prepare_fused_moe_rs(layer: torch.nn.Module) -> None:
 
         # The one-shot all-gather writes its shard at this TP rank's slot; the
         # rank must be a graph input, not a tensor built while tracing.
-        layer.register_buffer(
-            "_tpu_oneshot_rank",
-            torch.tensor(
-                [parallel.tp_rank], dtype=torch.int32, device=layer.w13_weight.device
-            ),
-            persistent=False,
-        )
+        _set_rank_buffer(layer, "_tpu_oneshot_rank", parallel.tp_rank)
         get_oneshot_all_gather_op(parallel.tp_size)
     _build_fused_moe_rs_op()
 
@@ -140,6 +145,7 @@ def _build_fused_moe_rs_op():
         has_post_expert_norm: bool,
         fp8_direct_write: bool,
         expert_tp: bool,
+        fp4_w4a16: bool,
     ) -> jax.Array:
         num_tokens = hidden_states.shape[0]
         ep_size = mesh.shape["model"]
@@ -173,6 +179,7 @@ def _build_fused_moe_rs_op():
             ),
             fp8_direct_write=fp8_direct_write,
             expert_tp=expert_tp,
+            fp4_w4a16=fp4_w4a16,
         )
         if not has_post_expert_norm:
             result = result + post_expert_norm_weight[0].astype(result.dtype) * 0
@@ -185,7 +192,7 @@ def _build_fused_moe_rs_op():
         _FUSED_MOE_RS_OP_NAME,
         _wrapped,
         mesh=mesh,
-        input_partition_specs=(P(),) * 9 + (None,) * 5,
+        input_partition_specs=(P(),) * 9 + (None,) * 6,
         output_partition_specs=(P(),),
     )
 
@@ -204,6 +211,7 @@ def _build_fused_moe_rs_op():
         has_post_expert_norm: bool,
         fp8_direct_write: bool,
         expert_tp: bool,
+        fp4_w4a16: bool,
     ) -> torch.Tensor:
         ep_size = mesh.shape["model"]
         padded_tokens = fused_moe_rs_padded_tokens(
@@ -233,6 +241,7 @@ def fused_moe_rs_call(
     has_post_expert_norm: bool,
     fp8_direct_write: bool,
     expert_tp: bool = False,
+    fp4_w4a16: bool = False,
 ) -> torch.Tensor:
     return _build_fused_moe_rs_op()(
         hidden_states,
@@ -249,6 +258,7 @@ def fused_moe_rs_call(
         has_post_expert_norm,
         fp8_direct_write,
         expert_tp,
+        fp4_w4a16,
     )
 
 
@@ -271,11 +281,13 @@ def fused_moe_rs_gather(
     keep_token_shard: bool = False,
     expert_tp: bool = False,
     oneshot_rank: torch.Tensor | None = None,
+    fp4_w4a16: bool = False,
 ) -> torch.Tensor:
+    """fp4_w4a16: block-256 fp4 experts take bf16 rows instead of fp8-quantized ones."""
     import torch.distributed as dist
 
     if expert_tp:
-        max_tokens = fused_moe_rs_expert_tp_max_tokens(topk, world_size)
+        max_tokens = fused_moe_rs_expert_tp_max_tokens(topk)
         if hidden_states.shape[0] > max_tokens:
             if keep_token_shard:
                 raise NotImplementedError(
@@ -301,6 +313,7 @@ def fused_moe_rs_gather(
                         world_size=world_size,
                         expert_tp=True,
                         oneshot_rank=oneshot_rank,
+                        fp4_w4a16=fp4_w4a16,
                     )[: min(max_tokens, hidden_states.shape[0] - start)]
                     for start in range(0, hidden_states.shape[0], max_tokens)
                 ]
@@ -351,6 +364,7 @@ def fused_moe_rs_gather(
         has_post_expert_norm=has_post_expert_norm,
         fp8_direct_write=fp8_direct_write,
         expert_tp=expert_tp,
+        fp4_w4a16=fp4_w4a16,
     )
     if token_shard.ndim != 2 or token_shard.shape != (
         padded_shard_rows,

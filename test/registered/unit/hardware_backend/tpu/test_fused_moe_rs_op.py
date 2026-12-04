@@ -47,6 +47,7 @@ class TestFusedMoeRsOp(CustomTestCase):
             False,
             False,
             False,
+            False,
         )
 
         def placeholder(aval, mesh=None, partition_spec=None):
@@ -196,6 +197,42 @@ class TestFusedMoeRsOp(CustomTestCase):
             layer._tpu_fused_rs_group_offset, torch.tensor([768], dtype=torch.int32)
         )
 
+    def test_reload_refills_rank_buffers_in_place(self):
+        """A weight reload must restore the rank buffers WeightChecker randomized,
+        without replacing the objects direct_compile already captured."""
+        layer = torch.nn.Module()
+        layer.num_local_experts = 256
+        layer.w13_weight = torch.empty(1)
+        parallel = Mock(
+            moe_ep_size=1,
+            moe_ep_rank=0,
+            moe_tp_size=8,
+            moe_tp_rank=3,
+            tp_size=8,
+            tp_rank=3,
+        )
+
+        with (
+            patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+            patch(
+                "sglang.srt.layers.moe.get_moe_runner_backend",
+                return_value=MoeRunnerBackend.PALLAS_TPU_FUSED_RS,
+            ),
+            patch.object(fused_moe_rs_op, "_build_fused_moe_rs_op"),
+            patch("sglang_tpu.oneshot_collectives.get_oneshot_all_gather_op"),
+        ):
+            fused_moe_rs_op.prepare_fused_moe_rs(layer)
+            group_offset = layer._tpu_fused_rs_group_offset
+            oneshot_rank = layer._tpu_oneshot_rank
+            group_offset.fill_(-12345)
+            oneshot_rank.fill_(-12345)
+            fused_moe_rs_op.prepare_fused_moe_rs(layer)
+
+        self.assertIs(layer._tpu_fused_rs_group_offset, group_offset)
+        self.assertIs(layer._tpu_oneshot_rank, oneshot_rank)
+        torch.testing.assert_close(group_offset, torch.tensor([768], dtype=torch.int32))
+        torch.testing.assert_close(oneshot_rank, torch.tensor([3], dtype=torch.int32))
+
     def test_expert_tp_routing_matches_virtual_expert_sort(self):
         import jax.numpy as jnp
         import numpy as np
@@ -231,7 +268,7 @@ class TestFusedMoeRsOp(CustomTestCase):
                 np.testing.assert_array_equal(np.asarray(a), np.asarray(e))
 
     def test_expert_tp_gather_chunks_under_the_routed_row_limit(self):
-        self.assertEqual(fused_moe_rs_op.fused_moe_rs_expert_tp_max_tokens(8, 8), 2048)
+        self.assertEqual(fused_moe_rs_op.fused_moe_rs_expert_tp_max_tokens(8), 16384)
         calls = []
 
         def fake_call(**kwargs):
@@ -247,7 +284,7 @@ class TestFusedMoeRsOp(CustomTestCase):
             return base + torch.arange(shard.shape[0] * 8, dtype=torch.float32)[:, None]
 
         tp_group = Mock(world_size=8, all_gather=Mock(side_effect=fake_all_gather))
-        tokens = 5001
+        tokens = 40001
         hidden = torch.arange(tokens, dtype=torch.float32)[:, None]
         with (
             patch(
@@ -274,7 +311,7 @@ class TestFusedMoeRsOp(CustomTestCase):
                 expert_tp=True,
             )
 
-        self.assertEqual(calls, [2048, 2048, 905])
+        self.assertEqual(calls, [16384, 16384, 7233])
         torch.testing.assert_close(
             output, torch.arange(tokens, dtype=torch.float32)[:, None]
         )

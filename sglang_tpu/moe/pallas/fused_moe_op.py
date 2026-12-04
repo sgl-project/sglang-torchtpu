@@ -52,7 +52,7 @@ mxfp4 path. ``"swiglu_oai"`` is supported for GPT-OSS, and
 
 import logging
 import math
-from typing import TYPE_CHECKING, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import torch
 from torch_tpu._internal.pallas import jax_op
@@ -419,6 +419,7 @@ class _DenseRoute(NamedTuple):
     sorted_weights: "jax.Array"  # f32[n]: routing weight of each sorted row
     group_sizes: "jax.Array"  # i32[num_local_experts]
     num_owned: "jax.Array"  # i32[]: owned rows, a prefix of the sorted order
+    sorted_pos: "jax.Array"  # i32[n]: sorted row of each slot (inverse permute)
 
 
 def _dense_rank_route(
@@ -462,7 +463,9 @@ def _dense_rank_route(
         axis=0, dtype=jnp.int32
     )
     num_owned = jnp.sum(owned, dtype=jnp.int32)
-    return _DenseRoute(sorted_token_ids, sorted_weights, group_sizes, num_owned)
+    return _DenseRoute(
+        sorted_token_ids, sorted_weights, group_sizes, num_owned, sorted_pos
+    )
 
 
 def _dense_route_combine(
@@ -487,6 +490,201 @@ def _dense_route_combine(
         gmm2_out.astype(jnp.float32),
         (((0,), (0,)), ((), ())),
         preferred_element_type=jnp.float32,
+    )
+
+
+# Rows per block of the counting sort's rank contraction: the triangular matmul
+# is B x B, so this trades that against the number of blocks.
+_COUNTING_SORT_BLOCK = 512
+
+
+def _counting_sort_positions(
+    sort_keys: "jax.Array", num_buckets: int
+) -> tuple[Optional["jax.Array"], Optional["jax.Array"]]:
+    """Stable counting sort: each row's position in the sorted order, and the
+    row count of every key (the last key's count also includes block padding).
+
+    The keys take only ``num_buckets`` values, so the rank within a bucket
+    comes from a triangular matmul on each one-hot block (MXU work instead of a
+    comparison sort), and the bucket totals fall out of the same contraction.
+    Prefix sums are triangular matmuls too, not VPU ``reduce-window`` scans.
+    Returns ``(None, None)`` for more buckets than one block.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    m = sort_keys.shape[0]
+    block = min(_COUNTING_SORT_BLOCK, m)
+    if num_buckets > block:
+        # XLA returned a non-permutation here under jit (vllm-torchtpu,
+        # jaxlib 0.10.2 + libtpu 0.0.44.1); lift once a newer libtpu is verified.
+        return None, None
+    pad = -m % block
+    if pad:
+        # The sentinel bucket sorts after every real one, so padding into it
+        # leaves the real bucket bases untouched.
+        sort_keys = jnp.pad(sort_keys, (0, pad), constant_values=num_buckets - 1)
+    onehot = jax.nn.one_hot(
+        sort_keys.reshape(-1, block), num_buckets, dtype=jnp.bfloat16
+    )
+    # The histogram rides along as one more row of the rank contraction. Exact:
+    # 0/1 summands, at most `block` of them, accumulated in f32.
+    lower = jnp.concatenate(
+        [
+            jnp.ones((1, block), jnp.bfloat16),
+            jnp.tril(jnp.ones((block, block), jnp.bfloat16), -1),
+        ],
+        axis=0,
+    )
+    both = jnp.einsum("ij,bje->bie", lower, onehot, preferred_element_type=jnp.float32)
+    hist = both[:, 0, :]
+    rank = both[:, 1:, :]
+    num_blocks = hist.shape[0]
+    counts = hist[0] if num_blocks == 1 else hist.sum(axis=0)
+    upper_buckets = jnp.triu(jnp.ones((num_buckets, num_buckets), jnp.bfloat16), 1)
+    base = jnp.einsum(
+        "e,ef->f",
+        counts,
+        upper_buckets,
+        precision=jax.lax.Precision.HIGHEST,
+        preferred_element_type=jnp.float32,
+    )[None, :]
+    if num_blocks > _COUNTING_SORT_BLOCK:
+        # vllm-torchtpu's cutoff for the block-prefix matmul; not re-measured here.
+        base = base + (jnp.cumsum(hist, axis=0) - hist)
+    elif num_blocks > 1:
+        lower_blocks = jnp.tril(jnp.ones((num_blocks, num_blocks), jnp.bfloat16), -1)
+        base = base + jnp.einsum(
+            "ab,be->ae",
+            lower_blocks,
+            hist,
+            precision=jax.lax.Precision.HIGHEST,
+            preferred_element_type=jnp.float32,
+        )
+    pos = ((base[:, None, :] + rank) * onehot).sum(axis=2)
+    return pos.reshape(-1)[:m].astype(jnp.int32), counts.astype(jnp.int32)
+
+
+class _EpCountingRoute(NamedTuple):
+    sorted_token_ids: "jax.Array"  # i32[n]: owner token of each sorted row
+    sorted_pos: "jax.Array"  # i32[n]: sorted row of each slot (inverse permute)
+    group_sizes: "jax.Array"  # i32[num_local_experts]
+    num_owned: "jax.Array"  # i32[]: owned rows, a prefix of the sorted order
+
+
+def _ep_counting_route(
+    topk_ids_flat: "jax.Array",
+    *,
+    topk: int,
+    num_experts: int,
+    expert_group_offset: int,
+) -> Optional[_EpCountingRoute]:
+    """Expert-major routing over this EP rank's local expert ids, owned rows first.
+
+    The large-batch analogue of ``_dense_rank_route``: ids outside this rank's
+    window map to one sentinel bucket past the last local expert, so the owned
+    rows form the prefix ``[0, num_owned)``. The counting sort gives each
+    slot's sorted row and the local ``group_sizes``; one packed single-operand
+    sort of ``(key, slot)`` gives the row order. Both order by (key, slot), so
+    they agree row for row. None when the counting sort or the packing declines.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    n = topk_ids_flat.shape[0]
+    flat_bits = max(1, (n - 1).bit_length())
+    if num_experts.bit_length() + flat_bits >= 31:
+        return None
+    local_ids = topk_ids_flat - expert_group_offset
+    owned = (local_ids >= 0) & (local_ids < num_experts)
+    keys = jnp.where(owned, local_ids, num_experts).astype(jnp.int32)
+    sorted_pos, counts = _counting_sort_positions(keys, num_buckets=num_experts + 1)
+    if sorted_pos is None:
+        return None
+    slot = jnp.arange(n, dtype=jnp.int32)
+    packed = jax.lax.sort(jnp.left_shift(keys, flat_bits) | slot, is_stable=False)
+    sorted_slot = jnp.bitwise_and(packed, (1 << flat_bits) - 1)
+    group_sizes = counts[:num_experts]
+    return _EpCountingRoute(
+        sorted_token_ids=(sorted_slot // topk).astype(jnp.int32),
+        sorted_pos=sorted_pos,
+        group_sizes=group_sizes,
+        num_owned=jnp.sum(group_sizes, dtype=jnp.int32),
+    )
+
+
+# Effective TPU7x throughput (GB/s = bytes/ns) and extra launch overhead (us)
+# from per-stage benchmarks across H in {2048, 4096, 7168}. Using TPU7x rates
+# is conservative on slower-HBM SparseCore generations (v5p).
+_RG2_EFF_GBPS = 1400.0  # ragged_gather_v2 (bf16, 4*H B/row, VPU-bound)
+_RG_DATA_EFF_GBPS = 2650.0  # row_gather on fp8 data (2*H B/row, pure DMA)
+_RG_SCALE_EFF_GBPS = 1500.0  # row_gather on f32 scales (1024 B/row)
+_PREQUANT_EFF_GBPS = 1350.0  # prequantize_lhs_fp8 (3*H B/token)
+_PREQUANT_LAUNCH_OVERHEAD_US = 10.6
+_PREQUANT_MIN_GAIN_US = 3.0
+
+
+def _prequant_dispatch_beneficial(
+    num_tokens: int, owned_rows: float, hidden_size: int
+) -> bool:
+    """Cost model for prequantize_lhs_fp8 + 2 row_gathers vs ragged_gather_v2."""
+    rg2_us = (4 * hidden_size * owned_rows) / (_RG2_EFF_GBPS * 1e3)
+    rg_data_us = (2 * hidden_size * owned_rows) / (_RG_DATA_EFF_GBPS * 1e3)
+    rg_scale_us = (1024 * owned_rows) / (_RG_SCALE_EFF_GBPS * 1e3)
+    prequant_us = (3 * hidden_size * num_tokens) / (_PREQUANT_EFF_GBPS * 1e3)
+    gain_us = rg2_us - (prequant_us + rg_data_us + rg_scale_us)
+    return gain_us > _PREQUANT_LAUNCH_OVERHEAD_US + _PREQUANT_MIN_GAIN_US
+
+
+def _prequant_dispatch_ok(
+    hidden_states: "jax.Array",
+    w1: "jax.Array",
+    w1_scale: Optional["jax.Array"],
+    w1_bias: Optional["jax.Array"],
+    w1_channel_scale: Optional["jax.Array"],
+    *,
+    num_rows: int,
+    num_lhs_groups: int,
+    tile_info: Any,
+    fuse_act: Optional[str],
+    out_dtype: Any,
+) -> bool:
+    """Whether GMM1 can take a ``prequantize_lhs_fp8`` lhs.
+
+    Args:
+        hidden_states: Token activations ``[m, k]``.
+        w1: First-layer expert weights ``[g, k, 2*n]``.
+        w1_scale: Optional weight scales (must be full, non-compact).
+        w1_bias: Optional weight bias (unsupported by prequant path).
+        w1_channel_scale: Optional channel scale (unsupported by prequant path).
+        num_rows: Total routed rows passed to GMM1 (``m * topk``).
+        num_lhs_groups: Number of expert groups in ``group_sizes``.
+        tile_info: Resolved GMM1 ``TileSizes`` or tiling callable.
+        fuse_act: Fused activation name for GMM1, or None.
+        out_dtype: Preferred output dtype for GMM1.
+    """
+    import jax.numpy as jnp
+
+    from sglang_tpu.moe.pallas.gmm_v2 import prequant_supported
+
+    if (
+        w1_scale is None
+        or w1_bias is not None
+        or w1_channel_scale is not None
+        or w1.dtype != jnp.float8_e4m3fn
+        or hidden_states.dtype != jnp.bfloat16
+        or w1.shape[1] != hidden_states.shape[1]
+        or w1_scale.shape[-1] != w1.shape[-1]
+    ):
+        return False
+    return prequant_supported(
+        num_rows,
+        w1,
+        w1_scale,
+        num_lhs_groups,
+        tile_info=tile_info,
+        fuse_act=fuse_act,
+        out_dtype=out_dtype,
     )
 
 
@@ -582,6 +780,48 @@ def _fused_moe_jax(
                 hidden_size=hidden_size,
             ).astype(out_dtype)
 
+    # 2..N tokens with combine (speculative verify) on the same packed MXFP4
+    # experts: the few-token variant streams each distinct local hit expert once
+    # for every row; the decode MoE is bound by the experts' weights, not rows.
+    # Off by default (0); read it before importing the kernel module.
+    few_token_max = tpu_envs.SGLANG_TPU_FEW_TOKEN_MOE_MAX_TOKENS.get()
+    if 1 < m <= few_token_max and not no_combine:
+        from sglang_tpu.moe.pallas import single_token_moe
+
+        if (
+            m <= single_token_moe.FEW_TOKENS_MAX
+            and single_token_moe.validated(
+                hidden_size,
+                w1.shape[2] // 2,
+                global_num_experts or num_experts,
+                topk,
+                activation_name,
+            )
+            and single_token_moe.eligible(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                w1_bias,
+                w2_bias,
+                w1_channel_scale,
+                w2_channel_scale,
+            )
+        ):
+            return single_token_moe.few_token_moe(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                topk_ids,
+                topk_weights,
+                offset=(expert_group_offset if global_num_experts > num_experts else 0),
+                act=_fuse_act_name(activation_name),
+                hidden_size=hidden_size,
+            ).astype(out_dtype)
+
     # uint8 rhs = packed FP4 (2 float4 codes/byte along K); gmm_v2 unpacks to
     # float4_e2m1fn in-kernel when told packed_fp4=True (real K = shape[1] * 2).
     # Block size (32 MXFP4, 512 NVFP4) is data-driven from the scale.
@@ -616,6 +856,41 @@ def _fused_moe_jax(
         )
         rhs_quant_dtype = jnp.int4
         maybe_quantize_lhs = use_vmem_fp8
+
+    # Two or more tokens: distinct experts streamed once through a VMEM ring, where
+    # that kernel covers the call and its cost model beats gmm_v2; None otherwise.
+    # Guard the import with the cheap eligibility checks so unquantized/EP calls
+    # (including CPU-only unit tests without torch_tpu) do not import moe_ring.
+    if (
+        m != 1
+        and not no_combine
+        and global_num_experts <= num_experts
+        and not w_quant_bits
+        and w1_scale is not None
+        and w2_scale is not None
+        and w1_bias is None
+        and w2_bias is None
+        and activation_name.startswith("silu_and_mul_clamp:")
+    ):
+        from sglang_tpu.moe.pallas.moe_ring import maybe_moe_ring
+
+        out = maybe_moe_ring(
+            hidden_states,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            w1_scale,
+            w2_scale,
+            w1_bias,
+            w2_bias,
+            activation_name=activation_name,
+            no_combine=no_combine,
+            use_group_offset=global_num_experts > num_experts,
+            w_quant_bits=w_quant_bits,
+        )
+        if out is not None:
+            return out
 
     if tpu_envs.SGLANG_TPU_ENABLE_STREAMING_MOE_KERNEL.get():
         from sglang_tpu.moe.pallas.moe_stream import maybe_moe_stream
@@ -694,6 +969,23 @@ def _fused_moe_jax(
     single_token = use_dense_permute and use_dense_unpermute and m_orig == 1
 
     row_start = row_end = None
+    # EP batches off the dense permute (every batch when the threshold is 0)
+    # with the SparseCore gather and combine: route on local expert ids, so only
+    # the owned rows are gathered and one packed sort replaces the two argsorts.
+    ep_route = None
+    if (
+        not use_dense_permute
+        and use_sc_gather
+        and use_group_offset
+        and not no_combine
+        and tpu_envs.SGLANG_TPU_FUSED_MOE_EP_COUNTING_ROUTE.get()
+    ):
+        ep_route = _ep_counting_route(
+            topk_ids_flat,
+            topk=topk,
+            num_experts=num_experts,
+            expert_group_offset=expert_group_offset,
+        )
     if single_token:
         from sglang_tpu.moe.pallas.route_meta import single_token_route_meta
 
@@ -706,6 +998,8 @@ def _fused_moe_jax(
             offset=expert_group_offset if use_group_offset else 0,
             num_experts=num_experts,
         )
+    elif ep_route is not None:
+        sorted_token_ids = ep_route.sorted_token_ids
     else:
         # argsort is stable enough on TPU for our usage; the gmm kernel
         # only cares about contiguous expert runs.
@@ -722,8 +1016,89 @@ def _fused_moe_jax(
                 topk_ids_flat, expert_group_offset, num_experts
             )
 
+    # GMM1: gate/up projection. For per-column/per-tensor scales (and MXFP4), the
+    # gated activation is fused in-kernel: ``fuse_act`` makes gmm_v2 split the
+    # [.., 2*n] accumulator and write only [.., n] = act(gate) * up, avoiding a
+    # full materialize of the 2*n tensor to HBM plus a separate activation pass.
+    # Compact block-FP8 scales need different scale offsets for the gate and up
+    # halves, so run an unfused GMM1 and apply the activation in JAX for
+    # correctness.
+    compact_block_scales = w1_scale is not None and w1_scale.shape[-1] != w1.shape[-1]
+    # W4A16 runs GMM1 unfused: the fused gate/up split mis-applies multi-block
+    # rhs scales, so the activation is applied in JAX below.
+    # Packed FP4 keeps the clamped SiLU in JAX: fusing it is not measured there.
+    unfused_gmm1 = (
+        compact_block_scales
+        or bool(w_quant_bits)
+        or (w1_packed and activation_name.startswith("silu_and_mul_clamp:"))
+    )
+    gmm1_fuse_act = None if unfused_gmm1 else _fuse_act_name(activation_name)
+
+    gmm1_tile_info = None
+    if compact_block_scales:
+        gmm1_tile_info = TileSizes(
+            tile_m=min(128, m * topk),
+            tile_k=int(w1.shape[1]),
+            tile_n=min(896, int(w1.shape[2])),
+        )
+
+    def _build_gmm1_tiling(lhs_like):
+        return _dividing_tile_k(
+            _vmem_safe_packed_tile_n(
+                gmm1_tile_info
+                or (
+                    calculate_tiling
+                    if w1_packed
+                    else _tuned_or_calculated(lhs_like, w1, w1_scale, num_experts)
+                )
+            )
+        )
+
+    expected_owned_rows = (
+        m * topk * num_experts / global_num_experts
+        if ep_route is not None
+        else m * topk
+    )
+    gmm1_tiling = None
+    x_scale_sorted = None
+    prequant_dispatch = False
+    if (
+        use_sc_gather
+        and not use_dense_permute
+        and not single_token
+        and maybe_quantize_lhs
+        and w1_scale is not None
+        and not w_quant_bits
+        and not w1_packed
+        and (not use_group_offset or ep_route is not None)
+        and _prequant_dispatch_beneficial(m, expected_owned_rows, hidden_size)
+    ):
+        gmm1_tiling = _build_gmm1_tiling(
+            jax.ShapeDtypeStruct((m * topk, hidden_size), hidden_states.dtype)
+        )
+        prequant_dispatch = _prequant_dispatch_ok(
+            hidden_states,
+            w1,
+            w1_scale,
+            w1_bias,
+            w1_channel_scale,
+            num_rows=m * topk,
+            num_lhs_groups=num_experts,
+            tile_info=gmm1_tiling,
+            fuse_act=gmm1_fuse_act,
+            out_dtype=out_dtype,
+        )
+
     if single_token:
         x_sorted = jnp.broadcast_to(hidden_states[:1], (m * topk, hidden_size))
+    elif prequant_dispatch:
+        from sglang_tpu.moe.pallas.gmm_v2 import prequantize_lhs_fp8
+        from sglang_tpu.moe.pallas.sparse_core.row_gather import row_gather
+
+        gather_end = ep_route.num_owned.reshape(1) if ep_route is not None else None
+        x_q, x_q_scale = prequantize_lhs_fp8(hidden_states)
+        x_sorted = row_gather(x_q, sorted_token_ids, gather_end=gather_end)
+        x_scale_sorted = row_gather(x_q_scale, sorted_token_ids, gather_end=gather_end)
     elif use_dense_permute:
         permute_matrix = jax.nn.one_hot(sorted_token_ids, m, dtype=hidden_states.dtype)
         x_sorted = jax.lax.dot_general(
@@ -739,7 +1114,11 @@ def _fused_moe_jax(
 
         n_sorted = sorted_token_ids.shape[0]
         gather_start = jnp.array([0], dtype=jnp.int32)
-        gather_end = jnp.array([n_sorted], dtype=jnp.int32)
+        if ep_route is not None:
+            # Owned rows only: gmm_v2 reads no other row, the combine masks them.
+            gather_end = ep_route.num_owned.reshape(1)
+        else:
+            gather_end = jnp.array([n_sorted], dtype=jnp.int32)
         x_sorted = ragged_gather_v2(
             hidden_states,
             sorted_token_ids,
@@ -762,11 +1141,15 @@ def _fused_moe_jax(
 
     # Multi-token dense decode: route on local expert ids with a sort-free rank
     # permute. The routing above is then unused, and XLA drops it as dead code.
-    # A single token keeps the path above.
+    # A single token keeps the path above. A batch whose routed rows reach the
+    # dense-unpermute threshold (bs 64 x top-8 = 512 at threshold 512) keeps
+    # the SparseCore combine, fed by the rank route's slot positions, instead
+    # of two argsorts and a global-expert histogram.
+    rank_route_sparse_combine = bool(use_sc_gather and not no_combine)
     dense_route = None
     if (
         use_dense_permute
-        and use_dense_unpermute
+        and (use_dense_unpermute or rank_route_sparse_combine)
         and m_orig > 1
         and m * topk <= _RANK_PERMUTE_MAX_ROWS
     ):
@@ -782,44 +1165,9 @@ def _fused_moe_jax(
             (((1,), (0,)), ((), ())),
             preferred_element_type=hidden_states.dtype,
         )
-    # GMM1: gate/up projection. For per-column/per-tensor scales (and MXFP4), the
-    # gated activation is fused in-kernel: ``fuse_act`` makes gmm_v2 split the
-    # [.., 2*n] accumulator and write only [.., n] = act(gate) * up, avoiding a
-    # full materialize of the 2*n tensor to HBM plus a separate activation pass.
-    # Compact block-FP8 scales need different scale offsets for the gate and up
-    # halves, so run an unfused GMM1 and apply the activation in JAX for
-    # correctness.
-    compact_block_scales = w1_scale is not None and w1_scale.shape[-1] != w1.shape[-1]
-    # W4A16 runs GMM1 unfused: the fused gate/up split mis-applies multi-block
-    # rhs scales, so the activation is applied in JAX below.
-    clamp_limit = (
-        float(activation_name.split(":", 1)[1])
-        if activation_name.startswith("silu_and_mul_clamp:")
-        else None
-    )
-    unfused_gmm1 = compact_block_scales or bool(w_quant_bits) or clamp_limit is not None
-    gmm1_fuse_act = None if unfused_gmm1 else _fuse_act_name(activation_name)
-
-    gmm1_tile_info = None
-    if compact_block_scales:
-        gmm1_tile_info = TileSizes(
-            tile_m=min(128, int(x_sorted.shape[0])),
-            tile_k=int(w1.shape[1]),
-            tile_n=min(896, int(w1.shape[2])),
-        )
 
     # Weights arrive lane-aligned from the loader (bf16: pad activations to
     # match; quantized: unpadded-at-load dims are unsupported)
-    gmm1_tiling = _dividing_tile_k(
-        _vmem_safe_packed_tile_n(
-            gmm1_tile_info
-            or (
-                calculate_tiling
-                if w1_packed
-                else _tuned_or_calculated(x_sorted, w1, w1_scale, num_experts)
-            )
-        )
-    )
     if w1_scale is None:
         assert w1.shape[1] % 128 == 0, (
             f"gmm_v2 w1 K={w1.shape[1]} is not lane-aligned; pad the weight K "
@@ -867,7 +1215,13 @@ def _fused_moe_jax(
     if dense_route is not None:
         # Local groups only; the combine masks the rows past the owned prefix.
         group_sizes, group_offset, zero_init = dense_route.group_sizes, None, False
+    elif ep_route is not None:
+        # Local groups over the owned prefix, which is all the gather wrote;
+        # the SparseCore combine masks the rest (zero_init is already False).
+        group_sizes, group_offset = ep_route.group_sizes, None
 
+    if gmm1_tiling is None:
+        gmm1_tiling = _build_gmm1_tiling(x_sorted)
     gmm1_out = gmm_v2(
         lhs=x_sorted,
         rhs=w1,
@@ -886,13 +1240,9 @@ def _fused_moe_jax(
         maybe_quantize_lhs=maybe_quantize_lhs,
         rhs_quant_dtype=rhs_quant_dtype,
         dequantize_rhs=dequantize_int4_in_vmem,
+        lhs_scale=x_scale_sorted,
     )
-    if clamp_limit is not None:
-        gate, up = jnp.split(gmm1_out, 2, axis=-1)
-        gate = jnp.minimum(gate, clamp_limit)
-        up = jnp.clip(up, -clamp_limit, clamp_limit)
-        gmm1_out = (jax.nn.silu(gate.astype(jnp.float32)) * up).astype(out_dtype)
-    elif unfused_gmm1:
+    if unfused_gmm1:
         gmm1_out = apply_act_fn(
             gmm1_out, int(gmm1_out.shape[-1] // 2), _fuse_act_name(activation_name)
         )
@@ -960,8 +1310,20 @@ def _fused_moe_jax(
         )
         return combined[:m_orig].astype(out_dtype)
 
-    # TODO (Qinghan): check performance against scatter
-    unsort_idx = jnp.argsort(argsort_idx)
+    if ep_route is not None:
+        # The counting sort's positions are the inverse permutation.
+        unsort_idx = ep_route.sorted_pos
+        owned_rows_mask = unsort_idx < ep_route.num_owned
+    elif dense_route is not None:
+        # Rank route with the SparseCore combine (no_combine and the
+        # TensorCore gather never get here): a slot's rank is its sorted row,
+        # and only the owned prefix was written.
+        unsort_idx = dense_route.sorted_pos
+        owned_rows_mask = unsort_idx < dense_route.num_owned
+    else:
+        # TODO (Qinghan): check performance against scatter
+        unsort_idx = jnp.argsort(argsort_idx)
+        owned_rows_mask = None
     if use_sc_gather:
         if not no_combine:
             # Fused gather + weighted top-k sum.
@@ -977,7 +1339,11 @@ def _fused_moe_jax(
                     gmm2_out,
                     unsort_idx.astype(jnp.int32),
                     topk_weights.reshape(-1),
-                    _valid_rows_mask(row_start, row_end, unsort_idx),
+                    (
+                        owned_rows_mask
+                        if owned_rows_mask is not None
+                        else _valid_rows_mask(row_start, row_end, unsort_idx)
+                    ),
                     topk,
                 )
             else:
