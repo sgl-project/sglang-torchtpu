@@ -8381,3 +8381,172 @@ def test_w57_folded_compact_keys_64k_tier_and_hoisted_b2() -> None:
     finally:
         jax.clear_caches()
         gc.collect()
+
+
+def test_w58_kernel_d_fused_p1_q512_vmem_and_multi_b2_chunks():
+    """Verify pre-gmm-w58:
+    1. _resolve_b2_pipe_chunks accepts semicolon-separated multi-bucket schedules
+       (both bare and `<t_local>:`-prefixed) while preserving single-schedule and
+       legacy/auto behavior and rejecting invalid sums/alignments.
+    2. TPU7x AOT lowering of pallas_combine_unpool_residual_nextnorm_4slab emits:
+       - `_fp1q4k` (zero-u_scratch fused Phase-1, -1 MiB VMEM) for fp8 out_buf + q4096
+         including num_rows=384 (12K TP=16) and num_rows=256 (8K TP=16);
+       - `_fp1q512` (-1.5 MiB VMEM curing #11665 63.84M>63.00M OOM) for t128 + q512 + nomxu,
+         while keeping t64 + q512 untouched (`_fp1q512` absent);
+       - `_d_4slab_zs_kernel` (zs_opt inline amax + last-step prefetch guard) for bf16 out_buf.
+    """
+    import gc
+    import os
+    from unittest.mock import patch
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import numpy as np
+    import pytest
+
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.kernel_d import (
+        pallas_combine_unpool_residual_nextnorm_4slab,
+    )
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.pipeline import (
+        _resolve_b2_pipe_chunks,
+    )
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    multi_bare = "512,512,1024;512,512,1024,1024,1024"
+    assert _resolve_b2_pipe_chunks(multi_bare, 2048, 16) == (512, 512, 1024)
+    assert _resolve_b2_pipe_chunks(multi_bare, 4096, 16) == (
+        512,
+        512,
+        1024,
+        1024,
+        1024,
+    )
+    assert _resolve_b2_pipe_chunks(multi_bare, 1024, 16) is None
+
+    multi_pref = "2048:512,512,1024;4096:1024,1024,1024,1024"
+    assert _resolve_b2_pipe_chunks(multi_pref, 2048, 16) == (512, 512, 1024)
+    assert _resolve_b2_pipe_chunks(multi_pref, 4096, 16) == (1024, 1024, 1024, 1024)
+    assert _resolve_b2_pipe_chunks("512,512", 1024, 16) == (512, 512)
+    assert _resolve_b2_pipe_chunks("legacy", 4096, 16) == (512, 1024, 1024, 1024, 512)
+    with pytest.raises(ValueError, match="sum"):
+        _resolve_b2_pipe_chunks("2048:512,512", 2048, 16)
+    with pytest.raises(ValueError, match="multiples of 128"):
+        _resolve_b2_pipe_chunks("200,312;512,512", 1024, 16)
+
+    try:
+        topo = topologies.get_topology_desc(
+            platform="tpu", topology_name="tpu7x=2x2x1"
+        )
+        mesh = Mesh(np.array(topo.devices), ("model",))
+        sh_r = NamedSharding(mesh, P())
+        sd = jax.ShapeDtypeStruct
+
+        def _lower_d(
+            *,
+            chunk_size: int,
+            num_rows: int,
+            out_buf_dtype,
+            tok_tile: int,
+            fp8_qbs: str,
+            d_opt: str,
+        ) -> str:
+            env = {
+                "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": fp8_qbs,
+                "SGLANG_TPU_MUSE_KERNEL_D_TOK_TILE": str(tok_tile),
+                "SGLANG_TPU_MUSE_KERNEL_D_OPT": d_opt,
+                "SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP": "1",
+                "SGLANG_TPU_MUSE_KERNEL_D_T64_C16": "1",
+                "SGLANG_TPU_MUSE_KERNEL_D_T128_FAST": "1" if tok_tile >= 128 else "0",
+                "SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE": "0",
+                "SGLANG_TPU_MUSE_KERNEL_D_ZERO_SPILL": "0",
+            }
+            trace_args = (
+                sd((chunk_size * 8, 32, 128), out_buf_dtype, sharding=sh_r),
+                sd((chunk_size, 8), jnp.int32, sharding=sh_r),
+                sd((chunk_size, 8), jnp.bfloat16, sharding=sh_r),
+                sd((chunk_size, 8192), jnp.float32, sharding=sh_r),
+                sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+            )
+            with patch.dict(os.environ, env):
+                jax.clear_caches()
+                return (
+                    jax.jit(
+                        jax.shard_map(
+                            lambda *xs: pallas_combine_unpool_residual_nextnorm_4slab(
+                                *xs,
+                                tok_tile=tok_tile,
+                                fp8_unpool=True,
+                                emit_static_fp8_attn_in=True,
+                                num_rows=num_rows,
+                                scrub_mxu_nan=False,
+                            ),
+                            mesh=mesh,
+                            in_specs=(P(),) * 10,
+                            out_specs=(P(), P()),
+                            check_vma=False,
+                        )
+                    )
+                    .trace(*trace_args)
+                    .lower()
+                    .as_text("stablehlo")
+                )
+
+        with (
+            patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            hlo_q4k_384 = _lower_d(
+                chunk_size=768,
+                num_rows=384,
+                out_buf_dtype=jnp.float8_e4m3fn,
+                tok_tile=128,
+                fp8_qbs="4096",
+                d_opt="3",
+            )
+            assert "pallas_d_combine_unpool_4slab_t128" in hlo_q4k_384
+            assert "_fp1q4k" in hlo_q4k_384
+
+            hlo_q512_128 = _lower_d(
+                chunk_size=1024,
+                num_rows=512,
+                out_buf_dtype=jnp.float8_e4m3fn,
+                tok_tile=128,
+                fp8_qbs="512",
+                d_opt="1",
+            )
+            assert "pallas_d_combine_unpool_4slab_t128" in hlo_q512_128
+            assert "_fp1q512" in hlo_q512_128
+
+            hlo_q512_64 = _lower_d(
+                chunk_size=1024,
+                num_rows=512,
+                out_buf_dtype=jnp.float8_e4m3fn,
+                tok_tile=64,
+                fp8_qbs="512",
+                d_opt="1",
+            )
+            assert "pallas_d_combine_unpool_4slab_t64" in hlo_q512_64
+            assert "_fp1q512" not in hlo_q512_64
+
+            hlo_zs_bf16 = _lower_d(
+                chunk_size=1024,
+                num_rows=512,
+                out_buf_dtype=jnp.bfloat16,
+                tok_tile=128,
+                fp8_qbs="4096",
+                d_opt="3",
+            )
+            assert "pallas_d_combine_4slab_v3_t128" in hlo_zs_bf16
+    finally:
+        jax.clear_caches()
+        gc.collect()

@@ -1777,19 +1777,35 @@ def _resolve_b2_pipe_chunks(
             mid = (1024,) * (rem // 1024) + ((512,) if (rem % 1024) else ())
             return (512, *mid, 512)
         return None
-    parts = [p.strip() for p in clean.split(",") if p.strip()]
-    if len(parts) < 2:
-        raise ValueError(
-            f"SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS={spec!r} must be 'auto' or >=2 comma-separated ints"
-        )
-    chunks = tuple(int(p) for p in parts)
-    if any(c <= 0 or c % 128 != 0 for c in chunks):
-        raise ValueError(
-            f"SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS={spec!r} chunks must be positive multiples of 128"
-        )
-    if sum(chunks) != t_local:
-        return None
-    return chunks
+    clauses = [c.strip() for c in clean.split(";") if c.strip()]
+    matched: tuple[int, ...] | None = None
+    for clause in clauses:
+        target_t: int | None = None
+        sched = clause
+        if ":" in clause:
+            lhs, sched = clause.split(":", 1)
+            target_t = int(lhs.strip())
+            if target_t <= 0 or target_t % 128 != 0:
+                raise ValueError(
+                    f"SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS={spec!r} target_t={target_t} must be a positive multiple of 128"
+                )
+        parts = [p.strip() for p in sched.split(",") if p.strip()]
+        if len(parts) < 2:
+            raise ValueError(
+                f"SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS={spec!r} must be 'auto', 'legacy', or >=2 comma-separated ints"
+            )
+        chunks = tuple(int(p) for p in parts)
+        if any(c <= 0 or c % 128 != 0 for c in chunks):
+            raise ValueError(
+                f"SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS={spec!r} chunks must be positive multiples of 128"
+            )
+        if target_t is not None and sum(chunks) != target_t:
+            raise ValueError(
+                f"SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS={spec!r} clause {clause!r} sum {sum(chunks)} != {target_t}"
+            )
+        if matched is None and sum(chunks) == t_local:
+            matched = chunks
+    return matched
 
 
 _DEFAULT_TOPK_PRUNE_CFG: tuple[float, float, float, float, float] = (
