@@ -52,7 +52,8 @@ class _RecordingOps:
         self.gathers = []  # (layer id, keep_gathered)
         self.reads = {}  # layer id -> gather it attended
 
-    def attention(self, q, *_, main, keep_gathered):
+    def attention(self, q, *_, main, keep_gathered, **__):
+        # **__ takes the tiling and other options the backend passes through.
         self.gathers.append((q, keep_gathered))
         return (q, ("kv", q)) if keep_gathered else q
 

@@ -2,9 +2,9 @@
 applied through HookRegistry, and the aggregation they register with
 attn_residual, with a stand-in for the JAX kernel module."""
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_tpu_ci(est_time=30, suite="stage-a-test-tpu-unit", chips=1)
 
 import contextlib
 import inspect

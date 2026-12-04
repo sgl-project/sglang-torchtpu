@@ -16,6 +16,7 @@ import msgspec
 import msgspec.structs
 
 import sglang.srt.server_args as server_args_module
+from sglang.srt.arg_groups import model_override_base
 from sglang.srt.arg_groups import (
     choices,
     hicache_hook,
@@ -133,7 +134,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.server_args import PortArgs, ServerArgs, prepare_server_args
 from sglang.srt.utils.server_args_config_parser import ConfigArgumentMerger
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_tpu_ci
 from sglang.test.test_utils import (
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST_QWEN,
     CustomTestCase,
@@ -141,7 +142,7 @@ from sglang.test.test_utils import (
 )
 from sglang_tpu import tpu_platform
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_tpu_ci(est_time=12, suite="stage-a-test-tpu-unit", chips=1)
 register_cpu_ci(est_time=11, suite="stage-b-test-cpu-intel")
 
 # Mock get_device() so all tests run on CPU-only CI runners
@@ -407,6 +408,13 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                         patch(
                             "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
                             return_value=183000,
+                        ),
+                        # A CUDA host is in-tree. On a TPU runner the plugin platform
+                        # would otherwise pick its own attention backend.
+                        patch.object(
+                            model_override_base.current_platform,
+                            "is_out_of_tree",
+                            return_value=False,
                         ),
                     ):
                         args = ServerArgs(

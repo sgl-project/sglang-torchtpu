@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import msgspec.structs
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
@@ -21,7 +21,7 @@ from sglang.srt.managers.dp_prefix_router import PrefixAwareSelector
 from sglang.srt.managers.load_snapshot import LoadSnapshot
 from sglang_tpu.dp_prompt_backlog import PromptBacklogRouter, backlog_routing_enabled
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_tpu_ci(est_time=8, suite="stage-a-test-tpu-unit", chips=1)
 
 B = 16  # block tokens in these tests
 

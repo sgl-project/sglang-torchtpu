@@ -20,7 +20,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.compilation import host_input_mirror
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
 from sglang_tpu.experimental.speculative.host_verify_rows import host_verify_rows
@@ -38,7 +38,7 @@ from sglang_tpu.models.deepseek_v41.request_window import (
     WINDOW_TOKENS,
 )
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_tpu_ci(est_time=15, suite="stage-a-test-tpu-unit", chips=1)
 
 MAX_CONTEXT = 1 << 17
 SLOTS = 8

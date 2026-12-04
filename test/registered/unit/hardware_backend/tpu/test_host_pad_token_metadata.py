@@ -12,7 +12,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu import patches
 from sglang_tpu.compilation import compiled_forward_shim as shim
@@ -26,7 +26,7 @@ from sglang_tpu.compilation.decoder_compile_policy import (
 from sglang_tpu.hooks.host_padding import extend_metadata_device
 from sglang_tpu.host_padding import _can_stage_forward_metadata
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
 
 
 class TestPaddedSamplingCompileGuards(CustomTestCase):
@@ -210,6 +210,9 @@ class TestHostPadFieldSelection(CustomTestCase):
             extend_seq_lens_cpu=[3, 2],
             extend_prefix_lens_cpu=[11, 50],
             extend_logprob_start_lens_cpu=[0, 0],
+            # Slots already on the device: none here (see _record_device_slots).
+            req_pool_indices=None,
+            req_pool_indices_cpu=None,
             spec_info=None,
             sampling_info=None,
             mm_inputs=None,
@@ -222,6 +225,8 @@ class TestHostPadFieldSelection(CustomTestCase):
             positions=torch.tensor([13, 51, 7]),
             out_cache_loc=torch.arange(3, dtype=torch.int32),
             seq_lens=torch.tensor([14, 52, 8], dtype=torch.int32),
+            req_pool_indices=None,
+            req_pool_indices_cpu=None,
             spec_info=None,
             sampling_info=None,
             mm_inputs=None,
@@ -542,6 +547,8 @@ class TestHostPadFieldSelection(CustomTestCase):
                         out_cache_loc=torch.empty(
                             size, dtype=torch.int32, device="meta"
                         ),
+                        req_pool_indices=None,
+                        req_pool_indices_cpu=None,
                         mm_inputs=None,
                     )
                     runner = SimpleNamespace(device="meta")

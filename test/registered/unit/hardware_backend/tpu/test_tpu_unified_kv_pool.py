@@ -44,7 +44,7 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.plugins.hook_registry import HookRegistry
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.server_args import ServerArgs
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.tree_slots import tree_slots_of
 from sglang_tpu import hooks, tpu_dma_hicache
 from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
@@ -71,7 +71,7 @@ from sglang_tpu.unified_kv_pool import (
     unified_kv_pool_requested,
 )
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
 
 
 class TestTpuUnifiedSWAKVPoolStorage(unittest.TestCase):

@@ -4,9 +4,9 @@ the sublane axis of the (tile_n, rotary_dim) cos/sin block, so it must be a mult
 of 8 (regression: 24 requests x 5 draft tokens = 120 tokens tiled as 60 and Mosaic
 rejected `rope`: "Slice sizes along tiled dimensions must be aligned to tiles")."""
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
 
 import unittest
 

@@ -8,9 +8,9 @@ import os
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
-from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
+from sglang.test.ci.ci_register import register_tpu_ci  # noqa: E402
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
 
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402

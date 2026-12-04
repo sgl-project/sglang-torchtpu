@@ -21,9 +21,9 @@ how many rows share the call; the TPU kernels' row independence is the TPU
 correctness run's business.
 """
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=480, suite="base-a-test-cpu")
+register_tpu_ci(est_time=480, suite="stage-a-test-tpu-unit", chips=1)
 
 import contextlib
 import functools

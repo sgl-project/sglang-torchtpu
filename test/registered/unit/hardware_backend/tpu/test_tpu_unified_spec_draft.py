@@ -18,7 +18,7 @@ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm as SA
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.tree_slots import tree_slots_of
 from sglang_tpu import unified_kv_pool as ukp
 from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
@@ -31,7 +31,7 @@ from sglang_tpu.hooks import draft_kv_pool as dkp_hooks
 from sglang_tpu.kv_free_fence import install_kv_free_fence
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool, TpuSeqAlongLaneKVPool
 
-register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_tpu_ci(est_time=4, suite="stage-a-test-tpu-unit", chips=1)
 
 
 def _mc(

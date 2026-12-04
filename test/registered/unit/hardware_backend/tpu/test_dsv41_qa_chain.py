@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.dsv4.rope import cos_sin_rows
 from sglang_tpu.models.deepseek_v41.kernels.qa_chain import (
     qa_chain,
@@ -15,7 +15,7 @@ from sglang_tpu.models.deepseek_v41.kernels.qa_chain import (
     supports,
 )
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
 
 K, Q_RANK, KV_DIM, ROPE = 5120, 1280, 512, 64
 EPS = 1e-20

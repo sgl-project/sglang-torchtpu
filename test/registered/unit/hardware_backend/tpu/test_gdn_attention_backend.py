@@ -22,9 +22,9 @@ we instantiate a thin subclass that skips both — ``_get_distribution`` only
 touches ``self._distribution_cache``.
 """
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_tpu_ci(est_time=20, suite="stage-a-test-tpu-unit", chips=1)
 
 import importlib.util
 import unittest

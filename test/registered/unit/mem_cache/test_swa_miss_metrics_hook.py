@@ -13,7 +13,7 @@ from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixPara
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.session.streaming_session import _VirtualNode
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.kits.unified_radix_cache import fixtures as radix_fixture
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
 from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
@@ -21,7 +21,7 @@ from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.hooks import HOOKS, swa_miss_metrics
 from sglang_tpu.hooks.swa_miss_metrics import SwaPrefixMatch, swa_miss_range
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
 
 
 class _Req:

@@ -14,7 +14,7 @@ from sglang.srt.sampling import penaltylib
 from sglang.srt.sampling.penaltylib import repetition_penalty
 from sglang.srt.sampling.penaltylib.frequency_penalty import BatchedFrequencyPenalizer
 from sglang.srt.sampling.penaltylib.orchestrator import BatchedPenalizerOrchestrator
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.hooks import padded_logits_sampling as hooks
 from sglang_tpu.patches import _unwrap_dynamic_compile_fns
@@ -23,7 +23,7 @@ from sglang_tpu.sampling.padded_logits import (
     padded_greedy_sample,
 )
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_tpu_ci(est_time=3, suite="stage-a-test-tpu-unit", chips=1)
 
 VOCAB_SIZE = 32
 
