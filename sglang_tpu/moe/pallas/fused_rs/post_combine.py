@@ -31,15 +31,14 @@ _TOKENS_PER_BLOCK = 16
 
 
 def _combine_kernel(x_ref, gain_ref, w_ref, o_ref, *, tokens, topk, ep, eps):
-    rows = tokens * topk
-    hidden = x_ref.shape[1] * x_ref.shape[2]
-    x = x_ref[...].reshape(rows, ep, *x_ref.shape[1:])
-    acc = x[:, 0].astype(jnp.float32)
-    for e in range(1, ep):
-        acc = acc + x[:, e].astype(jnp.float32)
-    y = acc.astype(x_ref.dtype).astype(jnp.float32) * gain_ref[...][None]
-    sum_sq = jnp.sum(jnp.sum(y * y, axis=1), axis=-1, keepdims=True)
-    z = (y * jax.lax.rsqrt(sum_sq / hidden + eps)[:, :, None]).astype(x_ref.dtype)
+    x = x_ref[...].reshape(tokens * topk, ep, *x_ref.shape[1:])
+    z = _normed_rows(
+        block=lambda e: x[:, e],
+        blocks=ep,
+        gain=gain_ref,
+        eps=eps,
+        dtype=x_ref.dtype,
+    )
     z = z.astype(jnp.float32).reshape(tokens, topk, *x_ref.shape[1:])
     w = w_ref[...].astype(jnp.float32)
     out = None
@@ -95,12 +94,14 @@ def fused_post_combine(
 
 
 def _normed_rows(*, block, blocks, gain, eps, dtype):
-    """[rb, H1, H2] in dtype: sum of block(0..blocks-1), then the post-expert RMS norm."""
+    """[rb, H1, H2] in dtype: sum of block(0..blocks-1), then the post-expert RMS norm.
+
+    gain: [H1, H2], or its ref to load it after the block sum."""
     acc = block(0).astype(jnp.float32)
     for e in range(1, blocks):
         acc = acc + block(e).astype(jnp.float32)
     hidden = acc.shape[1] * acc.shape[2]
-    y = acc.astype(dtype).astype(jnp.float32) * gain[None]
+    y = acc.astype(dtype).astype(jnp.float32) * gain[...][None]
     sum_sq = jnp.sum(jnp.sum(y * y, axis=1), axis=-1, keepdims=True)
     return (y * jax.lax.rsqrt(sum_sq / hidden + eps)[:, :, None]).astype(dtype)
 
