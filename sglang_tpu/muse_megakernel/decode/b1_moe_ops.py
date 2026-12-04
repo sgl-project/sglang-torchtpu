@@ -52,6 +52,7 @@ _STEP_C_KV_WRITE_OPS: dict[tuple[bool, bool], Callable] = {}
 _STEP_C_KV_WRITE_MULTI_6D_OPS: dict[tuple[bool, bool], Callable] = {}
 _STEP_C_KV_WRITE_MULTI_5D_OPS: dict[tuple[int, bool, bool], Callable] = {}
 _STEP_C_KV_WRITE_MULTI_5D_LIST_OPS: dict[tuple[int, bool, bool], Callable] = {}
+_STEP_C_QUEST_K_SUMMARY_OPS: dict[tuple[int, int, bool], Callable] = {}
 # Per-arg 5D multi-write ops fit 2 * n + 5 <= 64 PyTorch args (n <= 29); the Tensor[] list
 # variant passes all new-KV rows as one arg (n + 6 <= 64), bounded by the kernel's 48-layer chunk.
 _STEP_C_KV_MULTI_5D_MAX_LAYERS = 29
@@ -1648,6 +1649,151 @@ def get_step_c_kv_write_multi_5d_list_op(
     return op
 
 
+def get_step_c_quest_k_summary_op(
+    num_layers: int,
+    page_size: int,
+    kv_pack_bd4: bool = False,
+) -> Callable:
+    """Return cached Step (c) Quest ``k_summary`` updater op for ``num_layers`` Full layers.
+
+    New-KV rows travel read-only as one ``Tensor[]`` arg; every summary is its own mutated
+    parameter (TorchTPU writes back only per-parameter aliases, never list elements).
+    """
+    if not 1 <= num_layers <= _STEP_C_KV_MULTI_5D_LIST_MAX_LAYERS:
+        raise ValueError(
+            f"Expected 1 <= num_layers <= {_STEP_C_KV_MULTI_5D_LIST_MAX_LAYERS}, got {num_layers}"
+        )
+    key = (int(num_layers), int(page_size), bool(kv_pack_bd4))
+    op = _STEP_C_QUEST_K_SUMMARY_OPS.get(key)
+    if op is not None:
+        return op
+
+    with _B1_MOE_LOCK:
+        op = _STEP_C_QUEST_K_SUMMARY_OPS.get(key)
+        if op is None:
+            import jax
+            from torch_tpu._internal import pallas as _torch_pallas
+
+            from sglang_tpu.muse_megakernel.decode.quest_k_summary_kernel import (
+                update_quest_k_summary_multi_layer_jax,
+            )
+            from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+            op_name = (
+                f"sglang_tpu_pallas::muse_w9_step_c_quest_k_summary_l{num_layers}"
+                f"_p{page_size}{'_bd4' if kv_pack_bd4 else ''}"
+            )
+            sum_names = tuple(f"s{i}" for i in range(num_layers))
+            meta_names = ("kv_lens", "page_indices", "cu_q_lens", "cu_kv_lens", "distribution")
+            tensor_names = sum_names + meta_names
+
+            def _wrapped(kv_new_layers, *sums_and_meta):
+                return update_quest_k_summary_multi_layer_jax(
+                    tuple(kv_new_layers),
+                    sums_and_meta[:num_layers],
+                    *sums_and_meta[num_layers:],
+                    page_size=int(page_size),
+                    kv_pack_bd4=bool(kv_pack_bd4),
+                )
+
+            ret_ann = tuple[(jax.Array,) * num_layers]  # type: ignore[valid-type]
+            _wrapped.__name__ = f"jax_quest_k_summary_l{num_layers}"
+            _wrapped.__signature__ = inspect.Signature(
+                parameters=[
+                    inspect.Parameter(
+                        "kv_new_layers",
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        annotation=tuple[jax.Array, ...],
+                    )
+                ]
+                + [
+                    inspect.Parameter(nm, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=jax.Array)
+                    for nm in tensor_names
+                ],
+                return_annotation=ret_ann,
+            )
+            _wrapped.__annotations__ = {
+                "kv_new_layers": tuple[jax.Array, ...],
+                **{nm: jax.Array for nm in tensor_names},
+                "return": ret_ann,
+            }
+
+            # Parameter 0 is the read-only Tensor[] list; summaries are parameters 1..num_layers.
+            jax_kernel = _torch_pallas.custom_jax_kernel(
+                _wrapped,
+                name=f"jax_{op_name}",
+                static_argnums=(),
+                donate_argnums=tuple(range(1, 1 + num_layers)),
+                input_output_aliases={1 + i: i for i in range(num_layers)},
+                warn_deprecated=False,
+            )
+
+            try:
+                torch._C._dispatch_key_for_device("tpu")
+                dev_types = ["tpu"]
+            except RuntimeError:
+                dev_types = None
+
+            def _op_impl(kv_new_layers, *args) -> None:
+                with tpu_info_for_cpu_export():
+                    jax_kernel(list(kv_new_layers), *args)
+
+            _op_impl.__name__ = f"step_c_quest_k_summary_l{num_layers}_op"
+            _op_impl.__signature__ = inspect.Signature(
+                parameters=[
+                    inspect.Parameter(
+                        "kv_new_layers",
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        annotation=Sequence[torch.Tensor],
+                    )
+                ]
+                + [
+                    inspect.Parameter(nm, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=torch.Tensor)
+                    for nm in tensor_names
+                ],
+                return_annotation=None,
+            )
+            _op_impl.__annotations__ = {
+                "kv_new_layers": Sequence[torch.Tensor],
+                **{nm: torch.Tensor for nm in tensor_names},
+                "return": None,
+            }
+
+            quest_op = torch.library.custom_op(
+                op_name,
+                mutates_args=sum_names,
+                device_types=dev_types,
+            )(_op_impl)
+
+            @quest_op.register_fake
+            def _(*args, **kwargs) -> None:
+                return None
+
+            _STEP_C_QUEST_K_SUMMARY_OPS[key] = quest_op
+            op = quest_op
+    return op
+
+
+def _flush_quest_k_summaries(grp: list) -> None:
+    """Issue one Quest ``k_summary`` update for the group's entries carrying ``e[12]``."""
+    entries = [e for e in grp if len(e) >= 13 and e[12] is not None]
+    if not entries:
+        return
+    kv_cache0, kv_lens, page_indices, cu_q_lens, cu_kv_lens, distribution = entries[0][:6]
+    dense2, bd4 = bool(entries[0][8]), bool(entries[0][9])
+    pack = 4 if bd4 else (2 if dense2 else 1)
+    page_size = int(kv_cache0.shape[-4]) * pack
+    get_step_c_quest_k_summary_op(len(entries), page_size, kv_pack_bd4=bd4)(
+        [e[7] for e in entries],
+        *(e[12] for e in entries),
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        cu_kv_lens,
+        distribution,
+    )
+
+
 def _step_c_kv_list_enabled() -> bool:
     """Whether Step (c) 5D flush may use the ``Tensor[]`` list writer for 30..48-layer runs."""
     from sglang_tpu.envs import envs as tpu_envs
@@ -1679,6 +1825,8 @@ def flush_pending_step_c_kv_writes(pending_writes: list) -> None:
         groups.setdefault(key, []).append(entry)
 
     for grp in groups.values():
+        # Quest summaries read only the new-KV rows, so they can go ahead of the KV writes.
+        _flush_quest_k_summaries(grp)
         (
             kv_cache0,
             kv_lens,

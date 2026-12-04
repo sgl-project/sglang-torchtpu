@@ -1,0 +1,264 @@
+"""Unit tests for dec-edge-w19 decode-side Quest k_summary updater (Step (c) Full layers)."""
+
+import numpy as np
+import pytest
+
+
+def _fp8_np():
+    import ml_dtypes
+
+    return ml_dtypes.float8_e4m3fn
+
+
+def _reference_update(kv_list, sums, kvl, pg, ckv, n_seqs, page_size, bd4):
+    """Numpy model: reset to [k, k] on a page's first token, else [max, min] merge."""
+    f8 = _fp8_np()
+    out = [s.copy() for s in sums]
+    n_pages = sums[0].shape[0]
+    t_tokens = kv_list[0].shape[0]
+    for s in range(min(n_seqs, t_tokens, kvl.shape[0])):
+        kv_len = int(kvl[s])
+        if kv_len <= 0:
+            continue
+        pos = kv_len - 1
+        base = -(-int(ckv[s]) // page_size)
+        page = int(pg[min(max(base + pos // page_size, 0), pg.shape[0] - 1)])
+        page = min(max(page, 0), n_pages - 1)
+        for li, kv in enumerate(kv_list):
+            k = kv[s, 0, 0, :].astype(np.float32)
+            if bd4:
+                k[64:] = k[:64]
+            if pos % page_size == 0:
+                row = np.concatenate([k, k])
+            else:
+                old = out[li][page, 0, :].astype(np.float32)
+                row = np.concatenate([np.maximum(old[:128], k), np.minimum(old[128:], k)])
+            out[li][page, 0, :] = row.astype(f8)
+    return out
+
+
+@pytest.mark.parametrize("fmt", ["d2", "bd4", "512b"])
+def test_w67_quest_k_summary_interpret_parity(fmt):
+    """Race-detected interpret parity vs numpy across reset/merge/idle rows and all layers."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.muse_megakernel.decode.quest_k_summary_kernel import (
+        update_quest_k_summary_multi_layer_jax,
+    )
+
+    f8 = _fp8_np()
+    bd4 = fmt == "bd4"
+    page_size = 512
+    rng = np.random.default_rng({"d2": 1, "bd4": 2, "512b": 3}[fmt])
+    for t_tokens, n_layers in ((16, 3), (64, 2)):
+        max_seqs = t_tokens
+        pps = 4
+        n_pages = max_seqs * pps + 8
+        n_seqs = t_tokens - 3  # trailing rows idle
+        ctx = rng.integers(1, pps * page_size, size=(max_seqs,))
+        ctx[0] = 1  # first token of page 0 -> reset
+        ctx[1] = page_size + 1  # first token of page 1 -> reset
+        ctx[2] = page_size  # last token of page 0 -> merge
+        ctx[3] = 0  # inactive
+        kvl = ctx.astype(np.int32)
+        pg = rng.permutation(n_pages)[: max_seqs * pps].astype(np.int32)
+        ckv = (np.arange(max_seqs + 1) * pps * page_size).astype(np.int32)
+        cq = np.arange(max_seqs + 1, dtype=np.int32)
+        dist = np.asarray([n_seqs, n_seqs, n_seqs], dtype=np.int32)
+
+        kv_list = [
+            (rng.standard_normal((t_tokens, 1, 4, 128)) * 2.0).astype(f8) for _ in range(n_layers)
+        ]
+        sums = [
+            (rng.standard_normal((n_pages, 1, 256)) * 2.0).astype(f8) for _ in range(n_layers)
+        ]
+        # Reset rows must ignore stale contents, including NaN garbage on recycled pages.
+        for s in (0, 1):
+            page = pg[(ckv[s] // page_size) + (kvl[s] - 1) // page_size]
+            for sm in sums:
+                sm[page] = np.asarray(np.nan, dtype=np.float32).astype(f8)
+
+        want = _reference_update(kv_list, sums, kvl, pg, ckv, n_seqs, page_size, bd4)
+        ip = pltpu.InterpretParams(
+            dma_execution_mode="on_wait", detect_races=True, uninitialized_memory="nan"
+        )
+        got = update_quest_k_summary_multi_layer_jax(
+            tuple(jnp.asarray(k) for k in kv_list),
+            tuple(jnp.asarray(s) for s in sums),
+            jnp.asarray(kvl), jnp.asarray(pg), jnp.asarray(cq), jnp.asarray(ckv),
+            jnp.asarray(dist),
+            page_size=page_size, kv_pack_bd4=bd4, interpret=ip,
+        )
+        jax.block_until_ready(got)
+        assert len(got) == n_layers
+        for li in range(n_layers):
+            assert np.array_equal(
+                np.asarray(got[li]).view(np.uint8), want[li].view(np.uint8)
+            ), f"{fmt} T={t_tokens} layer {li} mismatch"
+
+
+def test_w67_quest_k_summary_flush_routing_and_op_schema():
+    """Flush issues one summary op per group with e[12]; absent e[12] is byte-identical."""
+    from unittest import mock
+
+    import torch
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from sglang_tpu.muse_megakernel.decode import b1_moe_ops
+
+    kvl = torch.zeros((32,), dtype=torch.int32)
+    pg = torch.zeros((64,), dtype=torch.int32)
+    cq = torch.arange(33, dtype=torch.int32)
+    ckv = torch.arange(33, dtype=torch.int32) * 1024
+    dist = torch.tensor([32, 32, 32], dtype=torch.int32)
+
+    def _entries(n_layers, with_sum, dense2, bd4, phys_rows):
+        return [
+            (
+                torch.zeros((8, phys_rows, 1, 4, 128), dtype=torch.float8_e4m3fn),
+                kvl, pg, cq, ckv, dist, None,
+                torch.zeros((32, 1, 4, 128), dtype=torch.float8_e4m3fn),
+                dense2, bd4, ("full", dense2, bd4), 200 + i,
+            )
+            + ((torch.zeros((40, 1, 256), dtype=torch.float8_e4m3fn),) if with_sum else ())
+            for i in range(n_layers)
+        ]
+
+    def _flush(pending):
+        seen: list = []
+        with (
+            mock.patch.object(
+                b1_moe_ops,
+                "get_step_c_quest_k_summary_op",
+                side_effect=lambda n, ps, **kw: (
+                    lambda kv_list, *a: seen.append((n, ps, kw, kv_list, a))
+                ),
+            ),
+            mock.patch.object(
+                b1_moe_ops,
+                "get_step_c_kv_write_multi_5d_op",
+                side_effect=lambda k, **_kw: lambda *_a: None,
+            ),
+        ):
+            b1_moe_ops.flush_pending_step_c_kv_writes(pending)
+        return seen
+
+    assert _flush(_entries(16, False, True, False, 256)) == []
+    for dense2, bd4, phys_rows, page_size in (
+        (True, False, 256, 512),
+        (False, True, 128, 512),
+        (False, False, 512, 512),
+    ):
+        pending = _entries(16, True, dense2, bd4, phys_rows)
+        seen = _flush(pending)
+        assert len(seen) == 1
+        n, ps, kw, kv_list, rest = seen[0]
+        assert (n, ps, kw) == (16, page_size, {"kv_pack_bd4": bd4})
+        assert all(x is p[7] for x, p in zip(kv_list, pending))
+        assert all(x is p[12] for x, p in zip(rest[:16], pending))
+        assert rest[16:] == (kvl, pg, cq, ckv, dist)
+
+    with pytest.raises(ValueError, match="1 <= num_layers <= 48"):
+        b1_moe_ops.get_step_c_quest_k_summary_op(0, 512)
+
+    fake_calls: list[tuple] = []
+    with (
+        mock.patch.dict(b1_moe_ops._STEP_C_QUEST_K_SUMMARY_OPS, {}, clear=True),
+        mock.patch(
+            "torch_tpu._internal.pallas.custom_jax_kernel",
+            side_effect=lambda fn, **kw: (
+                fake_calls.append((kw["donate_argnums"], kw["input_output_aliases"])) or fn
+            ),
+        ),
+    ):
+        op16 = b1_moe_ops.get_step_c_quest_k_summary_op(16, 512, kv_pack_bd4=True)
+        assert b1_moe_ops.get_step_c_quest_k_summary_op(16, 512, kv_pack_bd4=True) is op16
+        assert fake_calls == [(tuple(range(1, 17)), {1 + i: i for i in range(16)})]
+        schema = op16._opoverload._schema
+        assert "quest_k_summary_l16_p512_bd4" in str(schema.name)
+        assert len(schema.arguments) == 22  # Tensor[] + 16 summaries + 5 meta
+        assert str(schema.arguments[0].type) == "List[Tensor]"
+        assert [a.alias_info.is_write if a.alias_info else False for a in schema.arguments] == (
+            [False] + [True] * 16 + [False] * 5
+        )
+        with FakeTensorMode():
+            kvs = [torch.empty((16, 1, 4, 128), dtype=torch.float8_e4m3fn) for _ in range(16)]
+            ss = [torch.empty((40, 1, 256), dtype=torch.float8_e4m3fn) for _ in range(16)]
+            meta = (
+                torch.empty((16,), dtype=torch.int32),
+                torch.empty((32,), dtype=torch.int32),
+                torch.empty((17,), dtype=torch.int32),
+                torch.empty((17,), dtype=torch.int32),
+                torch.empty((3,), dtype=torch.int32),
+            )
+            assert op16(kvs, *ss, *meta) is None
+
+
+def test_w67_quest_k_summary_tpu7x_aot_single_aliased_call():
+    """TPU7x AOT: 16 Full layers lower to one aliased kernel with no k_summary copies."""
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    from sglang_tpu.muse_megakernel.decode.quest_k_summary_kernel import (
+        update_quest_k_summary_multi_layer_jax,
+    )
+
+    n_layers = 16
+    n_pages = 65536
+    for bd4 in (False, True):
+        topo = "tpu7x:2x2x2" if bd4 else "tpu7x:2x2x1"
+        tpu_devs = topologies.get_topology_desc(topo, platform="tpu").devices
+        mesh = Mesh(np.array(tpu_devs[:1]), ("x",))
+        s = lambda sh, dt: jax.ShapeDtypeStruct(sh, dt)
+        for t_tokens in (16, 64, 256):
+            pps = 512
+            abs_args = (
+                tuple(s((t_tokens, 1, 4, 128), jnp.float8_e4m3fn) for _ in range(n_layers)),
+                tuple(s((n_pages, 1, 256), jnp.float8_e4m3fn) for _ in range(n_layers)),
+                s((t_tokens,), jnp.int32),
+                s((t_tokens * pps,), jnp.int32),
+                s((t_tokens + 1,), jnp.int32),
+                s((t_tokens + 1,), jnp.int32),
+                s((3,), jnp.int32),
+            )
+            with mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7):
+                compiled = jax.jit(
+                    jax.shard_map(
+                        lambda kvs, ss, kl, p, q, ck, d: update_quest_k_summary_multi_layer_jax(
+                            kvs, ss, kl, p, q, ck, d, page_size=512, kv_pack_bd4=bd4
+                        ),
+                        mesh=mesh,
+                        in_specs=(
+                            tuple(P() for _ in range(n_layers)),
+                            tuple(P() for _ in range(n_layers)),
+                            P(), P(), P(), P(), P(),
+                        ),
+                        out_specs=tuple(P() for _ in range(n_layers)),
+                        check_vma=False,
+                    ),
+                    donate_argnums=(1,),
+                ).lower(*abs_args).compile()
+            hlo = compiled.as_text()
+            for out_i in range(n_layers):
+                assert f"{{{out_i}}}: ({n_layers + out_i}, {{}}, may-alias)" in hlo
+            calls = [
+                ln for ln in hlo.splitlines()
+                if "custom-call(" in ln and "StepC_quest_k_summary" in ln
+            ]
+            assert len(calls) == 1, f"T={t_tokens} bd4={bd4}: {len(calls)} kernels"
+            bad = [
+                ln for ln in hlo.splitlines()
+                if f"f8e4m3fn[{n_pages},1,256]" in ln
+                and any(
+                    op in ln.split("backend_config=")[0]
+                    for op in ("= copy(", "= dynamic-update-slice(", "= concatenate(")
+                )
+            ]
+            assert not bad, f"Unexpected k_summary copies: {bad}"
