@@ -7820,7 +7820,7 @@ def test_w55_scoped_w4a8_subm_and_pipe_topk_first() -> None:
                 ]
                 idx_topk_ag = [i for i, ln in ag_lines if "16384x8xui8" in ln]
                 idx_last_b2_ag = [
-                    i for i, ln in ag_lines if "8x32768x128xf8E4M3FN" in ln
+                    i for i, ln in ag_lines if "8192x32x128xf8E4M3FN" in ln
                 ]
                 assert idx_topk_ag, f"Missing topk all_gather in {ag_lines}"
                 assert idx_last_b2_ag, f"Missing final B2 all_gather in {ag_lines}"
@@ -8088,7 +8088,7 @@ def test_w56_prefill_topk_prune_spec_and_aot():
                 ]
                 idx_tkp_ag = [i for i, ln in ag_lines if "18432x8xui8" in ln]
                 idx_last_b2 = [
-                    i for i, ln in ag_lines if "8x32768x128xf8E4M3FN" in ln
+                    i for i, ln in ag_lines if "8192x32x128xf8E4M3FN" in ln
                 ]
                 assert idx_tkp_ag, f"use_vt={use_vt} missing 18432x8xui8 AG in {ag_lines}"
                 assert idx_last_b2, f"use_vt={use_vt} missing final B2 AG in {ag_lines}"
@@ -8797,6 +8797,232 @@ def test_w59_b2_subn1024_dus_eplb_import_and_pq7() -> None:
             hlo_pq7 = _lower_pipe("7")
             assert "_outfp8_s8" not in hlo_pq6
             assert "_outfp8_s8" in hlo_pq7
+    finally:
+        jax.clear_caches()
+        gc.collect()
+
+
+def test_w61_strag_topk_prune_parity_and_aot() -> None:
+    """Verify pre-gmm-w61: EP-straggler-aware PREFILL_TOPK_PRUNE spec parser, selective
+    overloaded-EP pruning (non-straggler ranks remain unpruned), and TPU7x AOT lowering."""
+    import gc
+    import os
+    from unittest.mock import patch
+
+    import jax
+    from jax.experimental import topologies
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+    import numpy as np
+    import pytest
+
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.pipeline import (
+        _apply_prefill_topk_prune_strag,
+        _pack_topk_keep_for_ag,
+        fused_moe_full_bridge_and_ffn,
+        parse_prefill_topk_prune_strag_spec,
+    )
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    ident_10 = (1.0, 0.0, 8.0, 8.0, 1.0, 0.0, 1.0, 0.0, 8.0, 8.0)
+    assert parse_prefill_topk_prune_strag_spec("") == [ident_10] * 62
+    cfgs = parse_prefill_topk_prune_strag_spec(
+        "6-55=1.0:0:8:8:1@strag:1.15:0.80:0.06:4:8;56=0.86:0:4:8:1"
+    )
+    assert cfgs[0] == ident_10
+    assert cfgs[6] == (1.0, 0.0, 8.0, 8.0, 1.0, 1.15, 0.80, 0.06, 4.0, 8.0)
+    assert cfgs[55] == (1.0, 0.0, 8.0, 8.0, 1.0, 1.15, 0.80, 0.06, 4.0, 8.0)
+    assert cfgs[56] == (0.86, 0.0, 4.0, 8.0, 1.0, 0.0, 1.0, 0.0, 8.0, 8.0)
+
+    for bad in (
+        "0=1.0:0:8:8:1@strag:1.15:0.8:0.06:4",
+        "0=1.0:0:8:8:1@strag:0.0:0.8:0.06:4:8",
+        "0=1.0:0:8:8:1@strag:1.15:1.2:0.06:4:8",
+        "0=1.0:0:8:8:1@strag:1.15:0.8:0.06:6:4",
+    ):
+        with pytest.raises(ValueError):
+            parse_prefill_topk_prune_strag_spec(bad)
+
+    try:
+        topo = topologies.get_topology_desc(
+            platform="tpu", topology_name="tpu7x=2x2x1"
+        )
+        ep_sz = 8
+        mesh = Mesh(np.array(topo.devices), ("model",))
+        sh_m = NamedSharding(mesh, P("model"))
+        sh_m0 = NamedSharding(mesh, P("model", None))
+        sh_r = NamedSharding(mesh, P())
+        sd = jax.ShapeDtypeStruct
+
+        with jax.default_device(jax.devices("cpu")[0]):
+            # Construct global routing where EP rank 0 is heavily overloaded (experts 0..7)
+            # while EP ranks 4..7 have low load. Slots 4..7 have small weights (<0.05).
+            t_loc = 16
+            tk_u8_np = np.zeros((ep_sz * t_loc, 8), dtype=np.uint8)
+            tk_w_np = np.zeros((ep_sz * t_loc, 8), dtype=np.float32)
+            for r in range(ep_sz):
+                for t in range(t_loc):
+                    row = r * t_loc + t
+                    # Even rows: all 8 slots on rank 0 (512 total = 4.0x mean -> overloaded).
+                    # Odd rows: top-4 on ranks 1..4 (64 each) & bottom-4 on ranks 5..7 (~85 each < 1.15x mean -> cold).
+                    if t % 2 == 0:
+                        tk_u8_np[row, :4] = np.arange(4, dtype=np.uint8)
+                        tk_u8_np[row, 4:] = np.arange(4, 8, dtype=np.uint8)
+                    else:
+                        r_hi = 1 + ((row // 2) % 4)
+                        r_lo = 5 + ((row // 2) % 3)
+                        tk_u8_np[row, :4] = r_hi * 32 + np.arange(4, dtype=np.uint8)
+                        tk_u8_np[row, 4:] = r_lo * 32 + np.arange(4, dtype=np.uint8)
+                    tk_w_np[row, :4] = 0.23
+                    tk_w_np[row, 4:] = 0.02
+
+            cfg10 = jnp.asarray(
+                (1.0, 0.0, 8.0, 8.0, 1.0, 1.15, 0.80, 0.06, 4.0, 8.0),
+                dtype=jnp.float32,
+            )
+
+            def _run_strag(u8_in, w_in, c10):
+                u8_out, w_out, mb = _apply_prefill_topk_prune_strag(
+                    u8_in,
+                    w_in,
+                    c10,
+                    topk=8,
+                    ep_size=ep_sz,
+                    num_local_experts=32,
+                    axis_name="model",
+                )
+                return u8_out, w_out, mb
+
+            u8_res, w_res, mb_res = jax.vmap(
+                _run_strag, in_axes=(0, 0, None), axis_name="model"
+            )(
+                jnp.asarray(tk_u8_np.reshape(ep_sz, t_loc, 8)),
+                jnp.asarray(tk_w_np.reshape(ep_sz, t_loc, 8), dtype=jnp.bfloat16),
+                cfg10,
+            )
+            mb_np = np.asarray(mb_res).reshape(-1)
+            w_res_np = np.asarray(w_res, dtype=np.float32).reshape(-1, 8)
+            # Even tokens have bottom-4 on overloaded rank 0 -> pruned (mask 0x0F).
+            assert np.all(mb_np[0::2] == 0x0F)
+            # Odd tokens have bottom-4 on cold rank 5 -> kept (mask 0xFF).
+            assert np.all(mb_np[1::2] == 0xFF)
+            assert np.allclose(w_res_np.sum(axis=-1), 1.0, atol=2e-2)
+
+        t_pipe = 16384
+        with (
+            patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+            jax.default_device(jax.devices("cpu")[0]),
+            patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2": "4",
+                    "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_POW2_CHUNKS": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_PACK_BF16_SCALE": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS": "512,512,1024",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": "8",
+                    "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N": "256",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS": "4",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES": "256,4096,4096,4096,4096,2,1",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "-4.0",
+                    "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_D_T64_C16": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ROUTING_NATIVE_PACK": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "1",
+                },
+            ),
+        ):
+            in_sp = (
+                P("model", None), P("model", None),
+                P(), P(), P(), P(), P(), P(), P(), P(),
+                P("model"), P("model"), P("model"), P("model"),
+                P(), P("model"),
+                P(), P(), P(), P(), P(), P(), P(),
+            )
+            trace_args = (
+                sd((t_pipe, 8192), jnp.bfloat16, sharding=sh_m0),
+                sd((t_pipe, 8192), jnp.float32, sharding=sh_m0),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+                sd((8192, 256), jnp.float32, sharding=sh_r),
+                sd((256,), jnp.float32, sharding=sh_r),
+                sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((4096,), jnp.float32, sharding=sh_r),
+                sd((4096,), jnp.bfloat16, sharding=sh_r),
+                sd((256, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((256, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((256, 1, 8192), jnp.bfloat16, sharding=sh_m),
+                sd((256, 1, 4096), jnp.bfloat16, sharding=sh_m),
+                sd((4096,), jnp.bfloat16, sharding=sh_r),
+                sd((ep_sz,), jnp.int32, sharding=sh_m),
+                sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((10,), jnp.float32, sharding=sh_r),
+            )
+            hlo_strag = (
+                jax.jit(
+                    lambda *all_xs: jax.shard_map(
+                        lambda *xs: fused_moe_full_bridge_and_ffn(
+                            *xs[:22],
+                            mesh=mesh,
+                            router_mode="bf16_hilo_pre",
+                            b2_layout="nstream",
+                            b2_two_half=True,
+                            b2_deq0_first=True,
+                            hoist_routing=True,
+                            d_layout="4slab",
+                            d_tok_tile=64,
+                            d_fp8_unpool=True,
+                            in_shard_map=True,
+                            b2_deq0_new_buffer=True,
+                            next_in_gather_rows=512,
+                            next_in_gather_static_fp8=True,
+                            topk_prune_cfg=xs[22],
+                        ),
+                        mesh=mesh,
+                        in_specs=in_sp,
+                        out_specs=(
+                            P("model", None), P("model", None), P("model", None),
+                            P("model", None), P("model", None, None),
+                        ),
+                        check_vma=False,
+                    )(
+                        *all_xs[:18],
+                        all_xs[4],
+                        all_xs[2],
+                        all_xs[3],
+                        all_xs[4],
+                        all_xs[18],
+                    )
+                )
+                .trace(*trace_args)
+                .lower()
+                .as_text("stablehlo")
+            )
+            ag_lines = [
+                ln for ln in hlo_strag.splitlines()
+                if "all_gather" in ln or "all-gather" in ln
+            ]
+            assert any("18432x8xui8" in ln for ln in ag_lines)
+            assert any("8192x32x128xf8E4M3FN" in ln for ln in ag_lines)
     finally:
         jax.clear_caches()
         gc.collect()

@@ -1931,12 +1931,83 @@ def parse_prefill_topk_prune_spec(
     return out
 
 
+def parse_prefill_topk_prune_strag_spec(
+    spec: str,
+    num_layers: int = 62,
+) -> list[tuple[float, float, float, float, float, float, float, float, float, float]]:
+    """Parse ``PREFILL_TOPK_PRUNE`` with optional ``@strag:<ep_thresh>:<cum>:<min_p>:<min_k>:<max_k>``.
+
+    Returns per-layer 10-tuples ``(cum, min_p, min_k, max_k, renorm, ep_thresh, s_cum, s_min_p, s_min_k, s_max_k)``.
+    When ``@strag:...`` is omitted on a clause, ``ep_thresh=0.0`` disables straggler tightening.
+    """
+    import math
+
+    clean = (spec or "").strip()
+    base_only_clauses: list[str] = []
+    strag_by_clause: list[tuple[float, float, float, float, float]] = []
+    for clause in [c.strip() for c in clean.split(";") if c.strip()]:
+        if "@strag:" in clause:
+            base_part, strag_part = clause.split("@strag:", 1)
+            fields = [f.strip() for f in strag_part.split(":")]
+            if len(fields) != 5:
+                raise ValueError(
+                    f"Invalid @strag config {strag_part!r}: expected ep_thresh:cum_mass:min_p:min_k:max_k"
+                )
+            ep_th = float(fields[0])
+            s_cum = float(fields[1])
+            s_min_p = float(fields[2])
+            s_min_k = int(fields[3])
+            s_max_k = int(fields[4])
+            if not (math.isfinite(ep_th) and ep_th > 0.0):
+                raise ValueError(f"@strag ep_thresh={ep_th!r} must be > 0")
+            if not (math.isfinite(s_cum) and 0.0 < s_cum <= 1.0):
+                raise ValueError(f"@strag cum_mass={s_cum!r} must be in (0, 1]")
+            if not (math.isfinite(s_min_p) and 0.0 <= s_min_p <= 1.0):
+                raise ValueError(f"@strag min_p={s_min_p!r} must be in [0, 1]")
+            if not (1 <= s_min_k <= s_max_k <= 8):
+                raise ValueError(
+                    f"@strag min_k={s_min_k}, max_k={s_max_k} must satisfy 1 <= min_k <= max_k <= 8"
+                )
+            base_only_clauses.append(base_part.strip())
+            strag_by_clause.append(
+                (ep_th, s_cum, s_min_p, float(s_min_k), float(s_max_k))
+            )
+        else:
+            base_only_clauses.append(clause)
+            strag_by_clause.append((0.0, 1.0, 0.0, 8.0, 8.0))
+
+    base_cfgs = parse_prefill_topk_prune_spec(";".join(base_only_clauses), num_layers=num_layers)
+    out = [(*b, 0.0, 1.0, 0.0, 8.0, 8.0) for b in base_cfgs]
+    if not base_only_clauses:
+        return out
+    if len(base_only_clauses) == 1 and "=" not in base_only_clauses[0]:
+        return [(*base_cfgs[0], *strag_by_clause[0])] * num_layers
+    for clause, s_cfg in zip(base_only_clauses, strag_by_clause):
+        sel_str, _ = clause.split("=", 1)
+        for item in sel_str.strip().lower().split(","):
+            tok = item.strip()
+            if tok in ("all", "*", "default"):
+                for l_idx in range(num_layers):
+                    out[l_idx] = (*base_cfgs[l_idx], *s_cfg)
+            elif "-" in tok:
+                lo, hi = (int(x) for x in tok.split("-", 1))
+                for l_idx in range(lo, hi + 1):
+                    out[l_idx] = (*base_cfgs[l_idx], *s_cfg)
+            else:
+                l_idx = int(tok)
+                out[l_idx] = (*base_cfgs[l_idx], *s_cfg)
+    return out
+
+
 def _apply_prefill_topk_prune_chunk(
     tk_u8: jax.Array,
     tk_w: jax.Array,
     cfg_5: jax.Array,
     *,
     topk: int,
+    overloaded_ep: jax.Array | None = None,
+    strag_cfg_4: jax.Array | None = None,
+    num_local_experts: int = 0,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Prune ``[n_tok, topk]`` routing slots using traced ``f32[5]`` dynamic-K thresholds."""
     if topk > 8:
@@ -1958,8 +2029,18 @@ def _apply_prefill_topk_prune_chunk(
     rel_w = w_sorted / total_w
     cum_before = jnp.cumsum(rel_w, axis=-1) - rel_w
     ranks = slot_iota.astype(jnp.float32)[None, :]
-    keep_sorted = (ranks < max_k) & (
-        (ranks < min_k) | ((cum_before < cum_mass) & (rel_w >= min_p))
+    if overloaded_ep is not None and strag_cfg_4 is not None:
+        ep_ids = tk_u8.astype(jnp.int32) // num_local_experts
+        ep_sorted = jnp.take_along_axis(ep_ids, order, axis=-1)
+        is_strag = overloaded_ep[ep_sorted]
+        eff_cum = jnp.where(is_strag, strag_cfg_4[0], cum_mass)
+        eff_min_p = jnp.where(is_strag, strag_cfg_4[1], min_p)
+        eff_min_k = jnp.where(is_strag, strag_cfg_4[2], min_k)
+        eff_max_k = jnp.where(is_strag, strag_cfg_4[3], max_k)
+    else:
+        eff_cum, eff_min_p, eff_min_k, eff_max_k = cum_mass, min_p, min_k, max_k
+    keep_sorted = (ranks < eff_max_k) & (
+        (ranks < eff_min_k) | ((cum_before < eff_cum) & (rel_w >= eff_min_p))
     )
     keep = jnp.any(
         keep_sorted[:, :, None] & (order[:, :, None] == slot_iota[None, None, :]),
@@ -1981,6 +2062,38 @@ def _apply_prefill_topk_prune_chunk(
         jnp.where(keep, bit_weights, jnp.int32(0)), axis=-1, dtype=jnp.int32
     ).astype(jnp.uint8)
     return tk_u8, tk_w_out, mask_bytes
+
+
+def _apply_prefill_topk_prune_strag(
+    tk_u8_all: jax.Array,
+    tk_w_all: jax.Array,
+    cfg_10: jax.Array,
+    *,
+    topk: int,
+    ep_size: int,
+    num_local_experts: int,
+    axis_name: str,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Apply EP-straggler-aware Dynamic-K pruning using global EP load via ``lax.psum``."""
+    ep_thresh = cfg_10[5]
+    ep_ids = tk_u8_all.astype(jnp.int32) // num_local_experts
+    loc_ep = jnp.sum(
+        jax.nn.one_hot(ep_ids, ep_size, dtype=jnp.int32), axis=(0, 1)
+    )
+    glb_ep = jax.lax.psum(loc_ep, axis_name=axis_name)
+    mean_ep = jnp.mean(glb_ep.astype(jnp.float32))
+    overloaded_ep = (ep_thresh > jnp.float32(0.0)) & (
+        glb_ep.astype(jnp.float32) > (ep_thresh * mean_ep)
+    )
+    return _apply_prefill_topk_prune_chunk(
+        tk_u8_all,
+        tk_w_all,
+        cfg_10[:5],
+        topk=topk,
+        overloaded_ep=overloaded_ep,
+        strag_cfg_4=cfg_10[6:10],
+        num_local_experts=num_local_experts,
+    )
 
 
 def _pack_topk_keep_for_ag(
@@ -2012,6 +2125,7 @@ def _finalize_topk_prune_and_ag(
     axis_name: str,
     t_local: int,
     topk: int,
+    num_experts: int = 256,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Optionally apply Dynamic-K pruning + bitmask packing before ``all_gather``."""
     if cfg_5 is None:
@@ -2019,9 +2133,21 @@ def _finalize_topk_prune_and_ag(
             tk_u8_all, axis_name=axis_name, axis=0, tiled=True
         )
         return tk_u8_all, global_topk_u8, tk_w_all
-    tk_u8_all, tk_w_out, mask_bytes = _apply_prefill_topk_prune_chunk(
-        tk_u8_all, tk_w_all, cfg_5, topk=topk
-    )
+    if int(cfg_5.shape[0]) == 10:
+        ep_sz = int(jax.lax.axis_size(axis_name))
+        tk_u8_all, tk_w_out, mask_bytes = _apply_prefill_topk_prune_strag(
+            tk_u8_all,
+            tk_w_all,
+            cfg_5,
+            topk=topk,
+            ep_size=ep_sz,
+            num_local_experts=num_experts // ep_sz,
+            axis_name=axis_name,
+        )
+    else:
+        tk_u8_all, tk_w_out, mask_bytes = _apply_prefill_topk_prune_chunk(
+            tk_u8_all, tk_w_all, cfg_5, topk=topk
+        )
     packed_local = _pack_topk_keep_for_ag(
         tk_u8_all, mask_bytes, t_local=t_local, topk=topk
     )
@@ -2937,7 +3063,7 @@ def fused_moe_full_bridge_and_ffn(
                             (i8_c, smid, tk_u8_c, tk_w_c)
                         )
                     prev_i8 = i8_c
-                    if tkp_cfg is not None:
+                    if tkp_cfg is not None and int(tkp_cfg.shape[0]) != 10:
                         tk_u8_c, tk_w_c, mb_c = _apply_prefill_topk_prune_chunk(
                             tk_u8_c, tk_w_c, tkp_cfg, topk=topk
                         )
@@ -2950,9 +3076,25 @@ def fused_moe_full_bridge_and_ffn(
                         local_topk_ids_u8 = jnp.concatenate(tk_u8_list, axis=0)
                         local_topk_weights = jnp.concatenate(tk_w_list, axis=0)
                         if tkp_cfg is not None:
+                            if int(tkp_cfg.shape[0]) == 10:
+                                (
+                                    local_topk_ids_u8,
+                                    local_topk_weights,
+                                    mb_all,
+                                ) = _apply_prefill_topk_prune_strag(
+                                    local_topk_ids_u8,
+                                    local_topk_weights,
+                                    tkp_cfg,
+                                    topk=topk,
+                                    ep_size=ep_size,
+                                    num_local_experts=num_local_experts,
+                                    axis_name=expert_axis,
+                                )
+                            else:
+                                mb_all = jnp.concatenate(mb_list, axis=0)
                             local_topk_ids_u8 = _pack_topk_keep_for_ag(
                                 local_topk_ids_u8,
-                                jnp.concatenate(mb_list, axis=0),
+                                mb_all,
                                 t_local=t_local,
                                 topk=topk,
                             )
