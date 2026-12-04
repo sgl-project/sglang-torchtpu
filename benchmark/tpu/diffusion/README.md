@@ -15,6 +15,7 @@ and runs Ulysses across the two cores of a chip with a K/V all-gather ring acros
 | `wan22_a14b.sh` | `Wan-AI/Wan2.2-T2V-A14B-Diffusers`, `Wan-AI/Wan2.2-I2V-A14B-Diffusers` | 8 | CFG 2 x Ulysses 2 x ring 2 |
 | `ltx2.sh` | `Lightricks/LTX-2` | 8 | Ulysses 8 (32 heads) |
 | `pika_h3_flex.sh` | `Pika-Labs/Pika-H3-Flex` | 8 | Ulysses 8, LoRA adapters unmerged |
+| `sana.sh` | `Efficient-Large-Model/SANA1.5_4.8B_1024px_diffusers` | 1 | One core (the DiT has no sequence parallelism) |
 | `wan_animate_2.sh` | `Wan-AI/Wan2.2-Animate-2-14B-Diffusers`, `Wan-AI/Wan2.2-Animate-2-14B-Distilled-Diffusers` | 8 | Ulysses 8 (base: CFG branches serial) |
 | `qwen_image21.sh` | `Qwen/Qwen-Image-2.1` | 1 or 8 | Ulysses = cores (32 heads) |
 | `vdn_h3.sh` | `OpenVDN/vdn-minimax-h3` | 8 | Ulysses 8 (`hybrid_window_attn_h3`) |
@@ -48,6 +49,7 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | Pika-H3-Flex | T2VA 1344x768, 5 s, 6 steps | 8 | 11.2 s | 1.14 s | 3.2 s | 83.4 GiB |
 | Pika-H3-Flex | FL2VA 1344x768 (first frame), 5 s, 6 steps | 8 | 12.0 s | 1.29 s | 3.2 s | 84.1 GiB |
 | Pika-H3-Flex | Ref2VA 1344x768 (2 images, video with audio), 5 s, 6 steps | 8 | 57.5 s | 5.65 s | 3.2 s | 93.0 GiB |
+| SANA 1.5 4.8B | T2I 1024x1024, 20 steps, CFG 4.5 | 1 | 1.3 s | 0.051 s | 0.22 s | 40.0 GB |
 | Wan2.2-Animate-2-14B | 576x1024 budget, 24 driving frames (one clip), 40 steps | 8 | 23.6 s | 0.524 s | in loop | 43.0 GB |
 | Wan2.2-Animate-2-14B | 640x800 budget, 64 driving frames (two clips), 40 steps | 8 | 55.9 s | | in loop | 42.9 GB |
 | Wan2.2-Animate-2-14B | 720x1280 budget, 24 driving frames (one clip), 40 steps | 8 | 49.3 s | | in loop | 46.0 GB |
