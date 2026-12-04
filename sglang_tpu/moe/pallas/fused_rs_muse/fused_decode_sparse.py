@@ -429,7 +429,12 @@ def default_sparse_decode_config(
     if fast_b64 == 4:
         if not explicit_w9["nc_split512"]:
             nc_split512 = True
-        if (not explicit_w9["k512_chain"]) and (scale_block == 512) and (batch_size >= 64):
+        if (
+            (not explicit_w9["k512_chain"])
+            and (scale_block == 512)
+            and (ep == 16)
+            and (batch_size >= 128)
+        ):
             k512_chain = True
         if not explicit_w9["route_fast"]:
             route_fast = True
@@ -469,7 +474,11 @@ def default_sparse_decode_config(
     )
     tw_eff = raw_tw if (rc_eff > 0 and tr_eff > 0) else 0.0
     fast_gs = _read_fast_gs_knob(
-        default=(scale_block >= 256 and batch_size >= 32 and fast_b64 != 4)
+        default=(
+            scale_block >= 256
+            and batch_size >= 32
+            and ((fast_b64 != 4) or (batch_size >= 128 and (batch_size // ep) <= 16))
+        )
     )
     use_verify_lhs_fp8, use_verify_tm128 = _read_verify_w4a8_knobs()
     lhs_fp8_min_b = _read_lhs_fp8_min_batch()
@@ -554,24 +563,15 @@ def default_sparse_decode_config(
             if (fast_b64 == 2 and not is_b16)
             else ("stream3_k2" if (contig_parts and scale_block <= 256) else "stream3")
         )
-        is_ep16_b64_fast = (
-            (batch_size == 64)
-            and (ep == 16)
-            and (fast_b64 == 4)
-            and (scale_block >= 256)
-            and (not w4a8_eligible)
-        )
         m_bkts = (
             ((8,) if batch_size <= 8 else (8, 16))
             if is_b16
             else (
                 (8, 16, 32)
                 if fast_b64 in (1, 2)
-                else ((8, 32) if decode_m8 else ((8, 16, 32) if is_ep16_b64_fast else (16, 32)))
+                else ((8, 32) if decode_m8 else (16, 32))
             )
         )
-        if is_ep16_b64_fast and (not explicit_w9["unroll_strips"]):
-            route_kw["unroll_strips"] = True
         return SparseDecodeConfig(
             row_mode="sparse",
             weight_mode=w_m,
@@ -621,6 +621,7 @@ def default_sparse_decode_config(
             route_kw["nc_split512"] = True
         use_fp8_u2 = (
             w4a8_eligible
+            and ((ep == 16) or b128_w4a8)
             and (lhs_fp8_mode_eff in ("statx", "perrow"))
         )
         if ((not w4a8_eligible) or use_fp8_u2) and (not unroll_strips):
@@ -629,7 +630,7 @@ def default_sparse_decode_config(
                 nc1024_small_m_def = True
         elif not explicit_w9["unroll_strips"]:
             # Preserve cand_w9_53 compact unroll_strips=True (nc1024_small_m=None, strip_unroll_2x=False)
-            # on legacy non-statx/non-perrow W4A8 B>=128 inside K2 superkernels (dec-moe-w46).
+            # on legacy W4A8 and EP=8 B=256 statx/perrow inside K2 superkernels (dec-moe-w46/w54).
             route_kw["unroll_strips"] = True
     b128_ep16_tm64 = (
         b128_w4a8
