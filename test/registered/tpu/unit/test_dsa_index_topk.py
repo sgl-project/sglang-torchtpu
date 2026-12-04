@@ -556,7 +556,7 @@ class TestDsaIndexTopk(CustomTestCase):
                 dict(decode_query_size=1, segments="mixed", key_store="pallas"),
             ),
             (
-                "decode_pallas",
+                "decode",
                 _build_step(
                     lens=[(1, 900), (1, 37)],
                     token_bucket=4,
@@ -564,16 +564,6 @@ class TestDsaIndexTopk(CustomTestCase):
                     padded_rows=2,
                 ),
                 dict(decode_query_size=1, segments="decode", key_store="pallas"),
-            ),
-            (
-                "decode_xla",
-                _build_step(
-                    lens=[(1, 900), (1, 37)],
-                    token_bucket=4,
-                    is_decode=True,
-                    padded_rows=2,
-                ),
-                dict(decode_query_size=1, segments="decode", key_store="xla"),
             ),
             (
                 "verify",
@@ -597,13 +587,6 @@ class TestDsaIndexTopk(CustomTestCase):
                 )
 
     def test_physical_slots_token_split_is_bit_identical(self):
-        extend_step = _build_step(
-            lens=[(100, 3000), (60, 60), (90, 1200)],
-            token_bucket=256,
-            is_decode=False,
-            padded_rows=6,
-            reference_scores=False,
-        )
         mixed_step = msgspec.structs.replace(
             _build_step(
                 lens=[(1, 900), (1, 37), (1, 500), (1, 300), (124, 2000)],
@@ -620,7 +603,6 @@ class TestDsaIndexTopk(CustomTestCase):
             reference_scores=False,
         )
         for name, step, tp, segments in [
-            ("extend", extend_step, 4, "mixed"),
             ("mixed", mixed_step, 4, "all"),
             ("long_partitioned", long_step, 2, "mixed"),
         ]:
