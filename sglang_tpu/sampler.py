@@ -612,9 +612,9 @@ class TpuSampler(Sampler):
         # As in SpecTpSync, deferred in-place broadcasts can return corrupted
         # tokens or hang. Materialize this collective without changing the
         # surrounding sampling mode, tensor dtype, or caller-owned storage.
-        from torch_tpu._internal import execution_mode
+        import torch_tpu  # noqa: F401
 
-        with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_NEVER):
+        with torch.tpu.set_eager_mode(torch.tpu.EagerMode.DEFER_NEVER):
             tp_group.broadcast(batch_next_token_ids, src=0)
 
     def _sample_from_probs(

@@ -70,10 +70,11 @@ def _configure_eager_mode() -> None:
     # steps, so per-step recompiles are cheap and overlap execution. DEFER_AND_FUSE
     # instead fuses a variable-size batch of pending ops into one graph per
     # materialization.
-    from torch_tpu._internal import execution_mode
+    import torch
+    import torch_tpu  # noqa: F401
 
     mode_name = envs.SGLANG_TPU_EAGER_MODE.get()
-    execution_mode.eager_mode = getattr(execution_mode.EagerMode, mode_name)
+    torch.tpu.eager_mode = getattr(torch.tpu.EagerMode, mode_name)
     logger.info("TorchTPU eager mode set to %s.", mode_name)
 
 

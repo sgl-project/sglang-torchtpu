@@ -76,7 +76,7 @@ class TestExponentialRaceSampler(unittest.TestCase):
 
 class TestTokenSynchronizationContract(unittest.TestCase):
     def test_grammar_broadcast_preserves_input_alias_and_dtype(self):
-        from torch_tpu._internal import execution_mode
+        import torch_tpu  # noqa: F401
 
         for dtype in (torch.int32, torch.int64):
             with self.subTest(dtype=dtype):
@@ -86,7 +86,7 @@ class TestTokenSynchronizationContract(unittest.TestCase):
                 def receive(wire, src):
                     self.assertEqual(wire.dtype, dtype)
                     self.assertEqual(
-                        execution_mode.eager_mode, execution_mode.EagerMode.DEFER_NEVER
+                        torch.tpu.eager_mode, torch.tpu.EagerMode.DEFER_NEVER
                     )
                     self.assertEqual(src, 0)
                     wire.copy_(torch.tensor([7, 8, 9, 10], dtype=torch.int32))
@@ -101,15 +101,13 @@ class TestTokenSynchronizationContract(unittest.TestCase):
                         "sglang_tpu.sampler.is_dp_attention_enabled", return_value=False
                     ),
                 ):
-                    with execution_mode.set_eager_mode(
-                        execution_mode.EagerMode.DEFER_AND_FUSE
-                    ):
+                    with torch.tpu.set_eager_mode(torch.tpu.EagerMode.DEFER_AND_FUSE):
                         TpuSampler._sync_token_ids_across_tp(
                             None, tokens, SimpleNamespace(grammars=[object()])
                         )
                         self.assertEqual(
-                            execution_mode.eager_mode,
-                            execution_mode.EagerMode.DEFER_AND_FUSE,
+                            torch.tpu.eager_mode,
+                            torch.tpu.EagerMode.DEFER_AND_FUSE,
                         )
                 group.broadcast.assert_called_once()
                 self.assertIs(alias, tokens)
