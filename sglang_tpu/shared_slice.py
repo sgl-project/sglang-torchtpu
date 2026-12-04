@@ -62,7 +62,7 @@ def enter_slice_env(shared: SharedSlice) -> JobRank:
 
 
 class SharedSliceReceiver(WeightUpdateReceiver):
-    """Receives each update bucket from the trainer rank paired with this TP rank."""
+    """Receives each update bucket from one trainer rank: the one the trainer posted for this slice rank."""
 
     def __init__(
         self,
