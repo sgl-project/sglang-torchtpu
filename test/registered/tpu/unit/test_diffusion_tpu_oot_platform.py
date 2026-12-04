@@ -298,6 +298,7 @@ class TestWorkerRuntimePatches(CustomTestCase):
         # torch_tpu has no kernel for (test_aten_fallbacks_tpu checks the kernel).
         from sglang_tpu import patches
         from sglang_tpu.multimodal_gen import (
+            helios,
             minimax_h3,
             noise,
             qwen_image21,
@@ -313,6 +314,7 @@ class TestWorkerRuntimePatches(CustomTestCase):
             patch.object(noise, "install") as noise_install,
             patch.object(qwen_image21, "install") as qwen_image21_install,
             patch.object(wan_animate_2, "install") as wan_animate_2_install,
+            patch.object(helios, "install") as helios_install,
         ):
             worker.install_runtime_patches()
         aten_fallbacks.assert_called_once_with()
@@ -321,6 +323,7 @@ class TestWorkerRuntimePatches(CustomTestCase):
         noise_install.assert_called_once_with()
         qwen_image21_install.assert_called_once_with()
         wan_animate_2_install.assert_called_once_with()
+        helios_install.assert_called_once_with()
 
 
 if __name__ == "__main__":
