@@ -170,7 +170,8 @@ def _block(device, dtype, w):
     with set_default_torch_dtype(dtype), torch.device(device):
         block = dit.HunYuanSparseMoeBlock(_moe_config(), layer_id=0)
     _load(block, w)
-    dit.HunyuanImage3ForCausalMM.post_load_weights(_Holder(block))
+    with patch.object(dit, "current_platform", TpuOOTPlatform()):
+        dit.HunyuanImage3ForCausalMM.post_load_weights(_Holder(block))
     return block
 
 
@@ -391,7 +392,7 @@ class TestSequenceBuckets(CustomTestCase):
 
 
 class TestPostLoad(CustomTestCase):
-    def test_post_load_runs_every_fused_moe_quant_method(self):
+    def test_post_load_runs_every_fused_moe_quant_method_on_tpu_only(self):
         class FakeMoE(nn.Module):
             def __init__(self):
                 super().__init__()
@@ -401,8 +402,15 @@ class TestPostLoad(CustomTestCase):
 
         calls = []
         holder = nn.ModuleList([FakeMoE(), nn.Linear(2, 2), FakeMoE()])
+        other = SimpleNamespace(is_tpu=lambda: False)
         with patch.object(dit, "FusedMoE", FakeMoE):
-            dit.HunyuanImage3ForCausalMM.post_load_weights(holder)
+            # Other platforms keep the experts as loaded (no NPU cast, no
+            # ROCm shuffle).
+            with patch.object(dit, "current_platform", other):
+                dit.HunyuanImage3ForCausalMM.post_load_weights(holder)
+            self.assertEqual(calls, [])
+            with patch.object(dit, "current_platform", TpuOOTPlatform()):
+                dit.HunyuanImage3ForCausalMM.post_load_weights(holder)
         self.assertEqual(calls, [holder[0], holder[2]])
 
 
