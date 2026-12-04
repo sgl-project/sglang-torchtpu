@@ -51,6 +51,7 @@ The tables below are the short view. The sections that follow give per-row topol
 | Wan2.2-Animate-2-14B, Wan2.2-Animate-2-14B-Distilled (diffusion) | bf16 | 1 host | Experimental |
 | Qwen-Image-2.1 (diffusion) | bf16 | 1 chip, 1 host | Experimental |
 | VDN-H3, JoyAI-Echo, LTX-2.3, LTX-2.5 (diffusion) | bf16 | 1 host | Experimental |
+| MOVA-720p (diffusion) | bf16 | 1 host | Experimental |
 
 ### Features
 
@@ -122,6 +123,7 @@ All kernels are tuned for TPU7x. The Pallas kernels check for TPU v4 or newer, b
 | JoyAI-Echo (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Distilled, unguided: video and audio in 8 steps, materialized through its model overlay. Each `/v1/videos` request is one shot; `sglang generate` with a prompt list carries the memory bank across shots and compiles once per memory-bank size. Pallas splash attention, torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | LTX-2.3 (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Text- and image-to-video with audio (one-stage `LTX2Pipeline`), materialized through its model overlay. Pallas splash attention, torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | LTX-2.5 (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Text- and image-to-video with audio; distilled and unguided, 8 steps. Pallas splash attention, torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
+| MOVA-720p (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Image to video with audio. Pallas splash attention, per-block torch.compile, float32 RoPE tables. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | Llama, Qwen3 dense (other sizes), Qwen3-MoE (other sizes), Kimi-Linear | — | — | **Experimental** | Generic TPU path with no model-specific test. |
 
 ## Features

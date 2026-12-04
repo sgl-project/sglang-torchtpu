@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import math
 
 import torch
 import torch.nn as nn
@@ -28,6 +29,7 @@ from sglang.multimodal_gen.runtime.distributed.communication_op import (
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
     get_classifier_free_guidance_rank,
+    get_sp_world_size,
 )
 from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
     SpShard,
@@ -81,6 +83,7 @@ from sglang.multimodal_gen.runtime.utils.precision import (
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
 from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.utils.torch_compile import (
+    compile_matching_submodules,
     resolve_torch_compile_kwargs,
 )
 
@@ -212,6 +215,13 @@ class MOVADenoisingStage(PipelineStage):
             return StageParallelismType.CFG_PARALLEL
         return StageParallelismType.REPLICATED
 
+    def cfg_parallel_local_batch_fields(
+        self, batch: Req, server_args: ServerArgs
+    ) -> tuple[str, ...]:
+        # Every rank's timestep stage configures its own scheduler, whose pair
+        # postprocess is a local closure that does not pickle for the broadcast.
+        return ("scheduler",)
+
     def _predict(
         self,
         visual_dit,
@@ -287,7 +297,9 @@ class MOVADenoisingStage(PipelineStage):
             logger.info("Compiling %s with mode: %s", module.__class__.__name__, mode)
 
         # TODO(triple-mu): support customized fullgraph and dynamic in the future
-        module.compile(**compile_kwargs)
+        # The denoising loop calls the DiT blocks directly, past the module's
+        # own forward: compile the blocks themselves.
+        compile_matching_submodules(module, compile_kwargs=compile_kwargs)
 
     def _maybe_compile_dits(self, server_args: ServerArgs):
         if self._torch_compiled or not server_args.enable_torch_compile:
@@ -318,6 +330,13 @@ class MOVADenoisingStage(PipelineStage):
         result.add_check(
             "num_inference_steps", batch.num_inference_steps, V.positive_int
         )
+        # Under SP the video-to-audio bridge keys stay sharded, so every rank
+        # needs an equal share of the video tokens.
+        result.add_check(
+            "video_tokens",
+            self._video_token_count(batch.latents),
+            V.divisible(get_sp_world_size()),
+        )
         result.add_check("guidance_scale", batch.guidance_scale, V.non_negative_float)
         result.add_check(
             "guidance_rescale", batch.guidance_rescale, V.non_negative_float
@@ -328,6 +347,11 @@ class MOVADenoisingStage(PipelineStage):
             V.bool_value,
         )
         return result
+
+    def _video_token_count(self, latents: torch.Tensor) -> int:
+        return math.prod(
+            n // p for n, p in zip(latents.shape[-3:], self.video_dit.patch_size)
+        )
 
     def verify_output(self, batch: Req, server_args: ServerArgs) -> VerificationResult:
         """Verify denoising stage outputs."""
@@ -662,8 +686,16 @@ class MOVADenoisingStage(PipelineStage):
     def _shard_sequence_for_sp(
         self, x: torch.Tensor, dim: int = 1
     ) -> tuple[torch.Tensor, SpShard]:
-        """Tail-padded even shard along the sequence dim (sp_shard.shard_seq)."""
-        return shard_seq(x, dim=dim)
+        """Tail-padded even shard along the sequence dim (sp_shard.shard_seq).
+
+        Under SP the shard is a fresh tensor: a view starts at a rank-dependent
+        storage offset, which some compiled backends key executables on, so
+        every rank compiles the same block program.
+        """
+        x, shard = shard_seq(x, dim=dim)
+        if shard.sp_size > 1:
+            x = x.clone(memory_format=torch.contiguous_format)
+        return x, shard
 
     def _gather_sequence_from_sp(
         self, x: torch.Tensor, shard: SpShard, dim: int = 1
@@ -679,8 +711,16 @@ class MOVADenoisingStage(PipelineStage):
         video_fps: float,
         dtype: torch.dtype,
         device: torch.device,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-        """SP-sharded RoPE tables: (visual, audio) self-attention, (visual, audio) bridge.
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        """SP-sharded RoPE tables: (visual, audio) self-attention, (visual, audio) bridge,
+        and under SP the whole audio sequence's bridge table (the audio-to-video
+        keys, see forward_dual_tower_dit).
 
         They depend only on the request's shape and fps, so they are built once and
         reused by every step: per forward, the self-attention tables were uploaded
@@ -750,7 +790,10 @@ class MOVADenoisingStage(PipelineStage):
                     for rope_cos_sin in visual_bridge_freqs
                 ]
             )
+        replicated_audio_bridge_freqs = None
         if audio_bridge_freqs is not None:
+            if get_sp_world_size() > 1:
+                replicated_audio_bridge_freqs = rope_cos_sin_cache(audio_bridge_freqs)
             audio_bridge_freqs = rope_cos_sin_cache(
                 [
                     self._shard_sequence_for_sp(rope_cos_sin, dim=1)[0]
@@ -763,6 +806,7 @@ class MOVADenoisingStage(PipelineStage):
             audio_freqs,
             visual_bridge_freqs,
             audio_bridge_freqs,
+            replicated_audio_bridge_freqs,
         )
         return self._rope_freqs_cache
 
@@ -840,10 +884,14 @@ class MOVADenoisingStage(PipelineStage):
         # Patchify audio latents
         audio_x, (f,) = self.audio_dit.patchify(audio_x, None)
 
-        visual_freqs, audio_freqs, visual_bridge_freqs, audio_bridge_freqs = (
-            self._rope_freqs(
-                visual_dit, grid_size, f, video_fps, visual_x.dtype, visual_x.device
-            )
+        (
+            visual_freqs,
+            audio_freqs,
+            visual_bridge_freqs,
+            audio_bridge_freqs,
+            replicated_audio_bridge_freqs,
+        ) = self._rope_freqs(
+            visual_dit, grid_size, f, video_fps, visual_x.dtype, visual_x.device
         )
 
         # Shard sequences for SP
@@ -871,6 +919,8 @@ class MOVADenoisingStage(PipelineStage):
             visual_bridge_freqs=visual_bridge_freqs,
             audio_bridge_freqs=audio_bridge_freqs,
             grid_size=grid_size,
+            full_audio_seq_len=f,
+            replicated_audio_bridge_freqs=replicated_audio_bridge_freqs,
             visual_attn_meta=visual_attn_meta,
             audio_attn_meta=audio_attn_meta,
         )
@@ -901,6 +951,8 @@ class MOVADenoisingStage(PipelineStage):
         visual_bridge_freqs: torch.Tensor | None,
         audio_bridge_freqs: torch.Tensor | None,
         grid_size: tuple[int, int, int],
+        full_audio_seq_len: int | None = None,
+        replicated_audio_bridge_freqs: torch.Tensor | None = None,
         condition_scale: float | None = 1.0,
         a2v_condition_scale: float | None = None,
         v2a_condition_scale: float | None = None,
@@ -920,9 +972,18 @@ class MOVADenoisingStage(PipelineStage):
         Args:
             visual_bridge_freqs: bridge RoPE cos_sin_cache of the visual sequence
             audio_bridge_freqs: bridge RoPE cos_sin_cache of the audio sequence
+            full_audio_seq_len: audio sequence length before SP sharding
+            replicated_audio_bridge_freqs: under SP, the bridge RoPE
+                cos_sin_cache of the whole audio sequence
         """
         min_layers = min(len(visual_dit.blocks), len(self.audio_dit.blocks))
         visual_layers = len(visual_dit.blocks)
+        # Under SP the bridge's cross-attention gathers its keys over the
+        # ranks' shards, tail padding included. The audio is short: the
+        # audio-to-video conditioners take the real audio rows of every rank
+        # and attend them without SP. The video keys of video-to-audio stay
+        # sharded (verify_input checks that they split evenly).
+        replicate_audio = get_sp_world_size() > 1
 
         for layer_idx in range(min_layers):
             visual_block = visual_dit.blocks[layer_idx]
@@ -932,6 +993,9 @@ class MOVADenoisingStage(PipelineStage):
             # Bridge operations (PerFrameAttentionPooling, RoPE) expect full sequences
             # When SP is enabled, we need to gather before bridge and shard after
             if self.dual_tower_bridge.should_interact(layer_idx, "a2v"):
+                replicated_audio = (
+                    gather_seq(audio_x, full_audio_seq_len) if replicate_audio else None
+                )
                 visual_x, audio_x = self.dual_tower_bridge(
                     layer_idx,
                     visual_x,
@@ -942,6 +1006,8 @@ class MOVADenoisingStage(PipelineStage):
                     v2a_condition_scale=v2a_condition_scale,
                     condition_scale=condition_scale,
                     video_grid_size=grid_size,
+                    replicated_audio=replicated_audio,
+                    replicated_audio_freqs=replicated_audio_bridge_freqs,
                 )
 
             # Self-attention and FFN in DiT blocks
