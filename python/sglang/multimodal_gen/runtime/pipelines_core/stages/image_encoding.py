@@ -193,9 +193,10 @@ class ImageEncodingStage(PipelineStage):
     def _text_encoder_position_ids(self, inputs, server_args, device):
         """The pipeline's text encoder positions from the processor's host
         tensors (before ``BatchFeature.to`` moves them in place), or None."""
-        position_ids = server_args.pipeline_config.get_text_encoder_position_ids(
-            inputs, 0, self.text_encoder
+        hook = getattr(
+            server_args.pipeline_config, "get_text_encoder_position_ids", None
         )
+        position_ids = None if hook is None else hook(inputs, 0, self.text_encoder)
         return None if position_ids is None else position_ids.to(device)
 
     @staticmethod
