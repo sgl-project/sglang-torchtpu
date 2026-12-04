@@ -186,7 +186,7 @@ class TpuEnvs:
     SGLANG_TPU_FAST_FILTER_FINISHED_BATCH = EnvBool(False)
     # Reuse uploaded RPA decode/verify page_indices and swa_page_indices in O(1)
     # across target and draft forwards while req_to_token version and batch rows hold.
-    SGLANG_TPU_RPA_CACHE_DECODE_PAGE_TABLE = EnvBool(False)
+    SGLANG_TPU_RPA_CACHE_DECODE_PAGE_TABLE = EnvBool(True)
     # Skip unused eager decode orig_seq_lens+1 updates and fuse global top-k
     # sampler ops into fused_eager_ops programs on TPU.
     SGLANG_TPU_DECODE_FAST_HOST = EnvBool(False)

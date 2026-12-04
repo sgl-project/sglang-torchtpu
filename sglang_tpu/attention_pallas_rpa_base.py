@@ -1461,6 +1461,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                         swa_group_page_indices,
                         page_indices_np,
                         swa_pages_np,
+                        _swa_group_pages_np,
                         mismatch_cache,
                         shared_dist_cache,
                     ) = prev_payload
@@ -1486,11 +1487,17 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                         decode_query_size=decode_query_size,
                         segments=segments,
                     )
+                prev_swa_group_pages_np = prev_payload[5]
+                can_patch_swa_group = prev_payload[2] is None or (
+                    prev_swa_group_pages_np is not None
+                    and isinstance(self._swa_group_pages, torch.Tensor)
+                    and self._swa_group_pages.device.type == "cpu"
+                )
                 if (
                     same_rows
                     and prev_meta[0] + 1 == page_table_ver
                     and prev_meta[1:] == cache_meta[1:]
-                    and prev_payload[2] is None
+                    and can_patch_swa_group
                 ):
                     patch = getattr(req_to_token, "_tpu_last_decode_patch", None)
                     if (
@@ -1521,6 +1528,8 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                             )
                             swa_page_indices = None
                             swa_pages_np = None
+                            swa_group_page_indices = None
+                            swa_group_pages_np = None
                             if self._is_hybrid_swa:
                                 _, new_swa_np = _translate_full_pages_to_swa(new_pgs_t)
                                 swa_pages_np = prev_payload[4].copy()
@@ -1535,6 +1544,23 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                                     own_cpu=True,
                                     skip_equal=True,
                                 )
+                                if prev_swa_group_pages_np is not None:
+                                    flat_idx = (
+                                        row_idx_np.astype(np.intp, copy=False)
+                                        * pages_per_seq
+                                        + cols_np.astype(np.intp, copy=False)
+                                    )
+                                    swa_group_pages_np = prev_swa_group_pages_np.copy()
+                                    swa_group_pages_np[:, flat_idx] = (
+                                        self._swa_group_pages.numpy()[:, new_swa_np]
+                                    )
+                                    swa_group_page_indices = self._value_metadata_fast(
+                                        name="swa_group_page_indices",
+                                        value=torch.from_numpy(swa_group_pages_np),
+                                        device=device,
+                                        own_cpu=True,
+                                        skip_equal=True,
+                                    )
                             mismatch_cache = {}
                             shared_dist_cache = {}
                             full_distribution = (
@@ -1550,9 +1576,10 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                                 (
                                     page_indices_dev,
                                     swa_page_indices,
-                                    None,
+                                    swa_group_page_indices,
                                     page_indices_np,
                                     swa_pages_np,
+                                    swa_group_pages_np,
                                     mismatch_cache,
                                     shared_dist_cache,
                                 ),
@@ -1566,7 +1593,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                                 full_decode_distribution=full_distribution,
                                 active_num_tokens=active_num_tokens,
                                 swa_page_indices=swa_page_indices,
-                                swa_group_page_indices=None,
+                                swa_group_page_indices=swa_group_page_indices,
                                 dcp_kv_lens_global=dcp_kv_lens_global,
                                 dcp_cp_rank=dcp_cp_rank,
                                 decode_query_size=decode_query_size,
@@ -1614,6 +1641,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         swa_page_indices: torch.Tensor | None = None
         swa_group_page_indices: torch.Tensor | None = None
         swa_pages_np = None
+        swa_group_pages_np = None
         if self._is_hybrid_swa:
             swa_pages, swa_pages_np = _translate_full_pages_to_swa(
                 page_indices, page_indices_np.reshape(-1)
@@ -1630,11 +1658,10 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                     isinstance(self._swa_group_pages, torch.Tensor)
                     and self._swa_group_pages.device.type == "cpu"
                 ):
-                    swa_group_val = torch.from_numpy(
-                        np.ascontiguousarray(
-                            self._swa_group_pages.numpy()[:, swa_pages_np]
-                        )
+                    swa_group_pages_np = np.ascontiguousarray(
+                        self._swa_group_pages.numpy()[:, swa_pages_np]
                     )
+                    swa_group_val = torch.from_numpy(swa_group_pages_np)
                 else:
                     swa_group_val = self._swa_group_pages[
                         :, swa_pages.to(torch.int64)
@@ -1673,6 +1700,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                     swa_group_page_indices,
                     page_indices_np,
                     swa_pages_np,
+                    swa_group_pages_np,
                     mismatch_cache,
                     shared_dist_cache,
                 ),
