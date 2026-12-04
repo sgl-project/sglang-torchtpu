@@ -1106,7 +1106,11 @@ def _initialize(groups, *, bounded_staging=True, real_budget=False):
             r.pipe = pl.RaidenPoolTransfer(manager, groups)
         except Exception as error:
             r.error = error
-    for pipe in (r.pipe, getattr(r.pipe, "side", None)):
+    for pipe in (
+        r.pipe,
+        getattr(r.pipe, "side", None),
+        getattr(r.pipe, "ring", None),
+    ):
         if pipe is not None and pipe.executor is not None:
             pipe.executor.shutdown(wait=False)
     return r
@@ -1168,6 +1172,94 @@ def test_hybrid_worker_builds_a_window_engine_beside_the_full_one():
     assert fa_call[3:] == (4 * slot_host_bytes(groups.swa, 3), 0)
     # A twin's window pages are admitted with its full-attention transfer.
     assert (pipe.admission.capacity, pipe.admission.swa_capacity) == (6 * 64, 4 * 3)
+
+
+class RawBuffer(Buffer):
+    """A page or ring tensor without a kv-head axis."""
+
+    def __init__(self, blocks):
+        self.shape = (blocks, 64, 128)
+
+
+def ring_groups(swa=1, ring=True):
+    """A split pool's latent pages and its raw rows, with ``ring`` in a ring
+    of 12 slots of 2 pages and else by page, with ``swa`` window layers."""
+    return SimpleNamespace(
+        full=[RawBuffer(5121), RawBuffer(24 if ring else 5121)],
+        swa=[Buffer(1297)] * swa,
+        full_layer_ids=[3, 3],
+        swa_layer_ids=list(range(swa)),
+        full_kinds=["mla.nope", "dsa.raw"],
+        full_shards=[1, 1],
+        full_ring=[0, 2 if ring else 0],
+        num_draft_full=0,
+        num_hidden_full=0,
+        num_draft_swa=0,
+    )
+
+
+def test_a_decode_with_a_raw_ring_builds_a_ring_engine():
+    """Pages of 5121 blocks, a ring of 24 and a window of 1297: three engines,
+    each over one block count. The ring engine has its own private store and
+    servers and the rank's ring port, stages one block per transfer, and its
+    unit carries the fingerprint of the full-attention unit, which covers the
+    ring's page layout as the producer's does."""
+    groups = ring_groups()
+    r = _initialize(groups)
+    assert r.error is None
+    full, ring, window = r.engines
+    assert [b.shape[0] for b in full["kv_caches"]] == [5121]
+    assert [b.shape[0] for b in ring["kv_caches"]] == [24]
+    assert [b.shape[0] for b in window["kv_caches"]] == [1297]
+    ports = [engine["local_control_port"] for engine in (full, ring, window)]
+    assert ports == [31000, 31008, 31002]
+    assert (full["private"], ring["private"], window["private"]) == (None, "1", "1")
+    assert r.stores == [
+        ("pipeline", None),
+        ("pipeline-swa", "1"),
+        ("pipeline-ring", "1"),
+    ]
+    assert ps._PRIVATE_WORKER_ENV not in os.environ
+    # One ring page per transfer with a twin.
+    assert (ring["max_blocks"], ring["num_slots"]) == (1, window["num_slots"])
+    controllers = {engine["raiden_controller_address"] for engine in r.engines}
+    assert len(controllers) == 3
+    pipe = r.pipe
+    assert [(p["tag"], p["storage_index"]) for p in pipe.pools] == [("mla.nope.l3", 0)]
+    assert [(p["tag"], p["storage_index"]) for p in pipe.ring.pools] == [
+        ("dsa.raw.l3", 0)
+    ]
+    assert pipe.tensors == groups.full[:1] and pipe.ring.tensors == groups.full[1:]
+    pipe.engine.register_pools.assert_called_once_with(
+        pipe.pools, staging_leases=6, staging_blocks_per_pool=[64]
+    )
+    pipe.ring.engine.register_pools.assert_called_once_with(
+        pipe.ring.pools, staging_leases=4, staging_blocks_per_pool=[1]
+    )
+    (fa_addr, fa_unit), (ring_addr, ring_unit), (swa_addr, swa_unit) = r.units
+    assert len({fa_addr, ring_addr, swa_addr}) == 3
+    assert ring_addr == pipe.ring.controller == ring_unit["unit"].job_replica_id
+    assert ring_unit["pool_manifest"] == pipe.ring.pools
+    assert ring_unit["transfer_rank"] == fa_unit["transfer_rank"] == 0
+    # As a producer stage's unit, which holds the raw rows by page.
+    stage = _initialize(ring_groups(ring=False))
+    assert stage.error is None, stage.error
+    assert (
+        ring_unit["layout_fingerprint"]
+        == fa_unit["layout_fingerprint"]
+        == stage.units[0][1]["layout_fingerprint"]
+    )
+    # The ring's staging comes out of the rank's budget with the window's.
+    _, fa_call = r.slot_calls
+    assert fa_call[3] == 4 * (
+        slot_host_bytes(groups.swa, 3) + slot_host_bytes(groups.full[1:], 1)
+    )
+
+
+def test_a_raw_ring_needs_a_second_engine():
+    r = _initialize(ring_groups(swa=0))
+    assert isinstance(r.error, NotImplementedError)
+    assert "no second engine" in str(r.error) and not r.engines
 
 
 @pytest.mark.parametrize("budget_mib, slots", [(128, (7, 7)), (143.75, (8, 7))])

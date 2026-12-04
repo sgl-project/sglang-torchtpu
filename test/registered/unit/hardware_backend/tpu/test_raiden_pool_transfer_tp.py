@@ -131,6 +131,17 @@ def unit_key(unit):
     return (unit.job_replica_id, unit.data_replica_idx)
 
 
+def check_source_ranks(src_units):
+    """As tpu-sync's controller: a transfer's sources are transfer ranks
+    0..n-1, and a worker's transfer rank is its unit's replica index."""
+    ranks = sorted(unit.data_replica_idx for unit in src_units)
+    if ranks != list(range(len(ranks))):
+        raise RuntimeError(
+            "Remote Controller Server execution failed: Source transfer_rank "
+            f"values must be contiguous from zero (got {ranks})"
+        )
+
+
 class Store:
     """The reshard stores of one engine on both roles: the registrations, and
     every coordinated transfer executed byte for byte as its spans say. A
@@ -167,6 +178,7 @@ class Store:
 
     def coordinate(self, **kw):
         req_id = kw["req_id"]
+        check_source_ranks(kw["src_units"])
         registered = self.registered.get(req_id, {})
         if any(unit_key(unit) not in registered for unit in kw["src_units"]):
             raise RuntimeError(f"Missing producer block registration for {req_id}")

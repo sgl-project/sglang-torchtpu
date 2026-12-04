@@ -154,7 +154,12 @@ def state_shard_spans(
     Either the producer's ``workers`` attention-TP ranks each hold their heads'
     share of a row and an attention-TP 1 destination row holds every head, or a
     producer holding the whole row (one pipeline stage, ``workers`` 1) feeds a
-    ``dst_attn_tp``-wide consumer whose ranks each hold their heads' share.
+    ``dst_attn_tp``-wide consumer whose ranks each hold their heads' share. A
+    producer of ``workers`` ranks (a pipeline stage of several attention-TP
+    ranks) also feeds a consumer whose attention TP is a multiple of
+    ``workers``: rank ``rank`` holds the heads of the consumer's ranks
+    ``[rank * ratio, (rank + 1) * ratio)``, ``ratio = dst_attn_tp // workers``,
+    and cuts its share into theirs.
     Each pool's ``shard`` (pool_transfer.state_pools) gives the row geometry,
     and compute_mamba_state_slice_blocks, which the other transfer backends
     follow too, says where each share of each sub-block goes: one span per
@@ -162,12 +167,27 @@ def state_shard_spans(
     sharded axis (the taps of a conv row). The spans are page-indexed: offsets
     inside the one destination row.
     """
+    dst_ranks = range(dst_attn_tp)
     if workers > 1 and dst_attn_tp > 1:
-        raise ValueError(
-            "Raiden pipeline transfer moves linear-attention state from a "
-            "tensor-parallel producer to an attention-TP 1 consumer only; got "
-            f"attention TP {dst_attn_tp}"
-        )
+        if dst_attn_tp % workers:
+            raise ValueError(
+                "Raiden pipeline transfer moves linear-attention state from a "
+                "tensor-parallel producer to an attention-TP 1 consumer only, or "
+                "to one whose attention TP is a multiple of the producer's; got "
+                f"attention TP {dst_attn_tp} from {workers}"
+            )
+        # This rank's heads are those of ``ratio`` consecutive consumer ranks.
+        ratio = dst_attn_tp // workers
+        dst_ranks = range(rank * ratio, (rank + 1) * ratio)
+        for pool in pools:
+            shard = pool["shard"]
+            extents = shard["groups"] or [shard["full_dim"]]
+            if any(extent % dst_attn_tp for extent in extents):
+                raise ValueError(
+                    f"Raiden pipeline transfer: the state row of {pool['tag']} "
+                    f"(sub-blocks of {extents} units) does not shard evenly "
+                    f"over attention TP {dst_attn_tp}"
+                )
     result = []
     for pool in pools:
         shard = pool["shard"]
@@ -180,7 +200,7 @@ def state_shard_spans(
             )
         dst_dim = dim * workers // dst_attn_tp
         spans = []
-        for dst_rank in range(dst_attn_tp):
+        for dst_rank in dst_ranks:
             blocks = compute_mamba_state_slice_blocks(
                 src_dim=dim,
                 dst_dim=dst_dim,
@@ -480,6 +500,22 @@ def stage_uuid(room: int, group: int) -> int:
     return _derived_uuid(stage_req_id(room, group))
 
 
+# The last page of the last-page pools, for a decode that keeps it in a ring
+# (pool_ring_engine), is a native transfer of its own next to the closing
+# transfer or stage group it belongs to: "ring:<req_id>", that transfer's ring
+# half in a TwinBook.
+RING_PREFIX = "ring:"
+RING_HALF = "ring"
+
+
+def ring_req_id(req_id: str) -> str:
+    return RING_PREFIX + req_id
+
+
+def ring_uuid(req_id: str) -> int:
+    return _derived_uuid(ring_req_id(req_id))
+
+
 def parse_req_id(rid: str) -> tuple[int, Any]:
     """(room, key) of a native transfer id: None for the closing transfer, an
     int for an early part, ("s", group) for a stage group."""
@@ -571,13 +607,13 @@ def part_destination_blocks(
     source_swa_count: int | None,
     only_tags: set[str] | None = None,
     last_page: bool = False,
-    ring_page: int | None = None,
 ) -> dict:
     """Destination pages of one transfer: full-attention pages [start, start +
     count) and, when source_swa_count is given, the window; only_tags limits
     it to the layers of one stage group. A last-page pool takes one page, and
-    only with ``last_page`` (a closing transfer): the last of those pages, or
-    ``ring_page`` when it is kept in a ring (its ``ring_pages``)."""
+    only with ``last_page`` (a closing transfer): the last of those pages. A
+    decode that keeps it in a ring instead has it in another engine
+    (pool_ring_engine.destination)."""
     tags, blocks, counts, skips = [], [], [], []
     for pool in pools:
         if only_tags is not None and pool["tag"] not in only_tags:
@@ -586,9 +622,7 @@ def part_destination_blocks(
             local = list(full)[start : start + count]
             if last_page and local:
                 tags.append(pool["tag"])
-                blocks.append(
-                    int(ring_page) if pool.get("ring_pages") else int(local[-1])
-                )
+                blocks.append(int(local[-1]))
                 counts.append(1)
                 skips.append(0)
             continue
@@ -614,7 +648,7 @@ def part_destination_blocks(
 
 
 def _new_transfer_state() -> dict:
-    """Decode-side state of one early part, stage group or window twin;
+    """Decode-side state of one early part, stage group, twin or ring half;
     armed_until is when a push of it can no longer land on this rank."""
     return dict(
         sources={},
