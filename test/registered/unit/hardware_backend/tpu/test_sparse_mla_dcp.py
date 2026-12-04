@@ -21,6 +21,7 @@ from sglang.srt.layers.dcp.layout import remap_dcp_sparse_indices
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.attention_pallas_mla_sparse import TpuPallasSparseMlaAttnBackend
 from sglang_tpu.attention_pallas_mla_sparse_dcp import index_page_indices
+from sglang_tpu.envs import envs as tpu_envs
 
 PAGE = 4  # tokens per page; the stripe unit
 
@@ -172,7 +173,9 @@ class TestForwardSparseMlaDcp(CustomTestCase):
             )
             return out.view(tokens, heads, dim)
 
-        for rank, got in enumerate(group.run(rank_main)):
+        with tpu_envs.SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE.override("fp32"):
+            results = group.run(rank_main)
+        for rank, got in enumerate(results):
             with self.subTest(rank=rank):
                 torch.testing.assert_close(
                     got.float(),
@@ -234,7 +237,9 @@ class TestForwardSparseMlaDcp(CustomTestCase):
             )
             return out.view(tokens, heads, dim)
 
-        for rank, got in enumerate(group.run(rank_main)):
+        with tpu_envs.SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE.override("fp32"):
+            results = group.run(rank_main)
+        for rank, got in enumerate(results):
             with self.subTest(rank=rank):
                 torch.testing.assert_close(
                     got.float(),

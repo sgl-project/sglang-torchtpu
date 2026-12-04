@@ -610,7 +610,7 @@ class TestHooks(CustomTestCase):
             with contextlib.ExitStack() as stack:
                 stack.enter_context(patch.object(patches, "_register_aten_fallbacks"))
                 stack.enter_context(patch.object(torch, "set_float32_matmul_precision"))
-                for name in ("rope", "minimax_h3", "wan_vae"):
+                for name in ("rope", "minimax_h3.patches", "wan_vae"):
                     try:
                         module = importlib.import_module(
                             f"sglang_tpu.multimodal_gen.{name}"
