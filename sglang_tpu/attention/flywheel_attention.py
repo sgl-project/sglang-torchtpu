@@ -17,8 +17,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flywheel_tpu import flash_attn_func, flash_attn_with_kvcache
-from flywheel_tpu.pallas.block_sizes import FWD_BLOCKS, NUM_LANES
-from flywheel_tpu.pallas.kv_cache_write import write_kv_cache_pages
+from flywheel_tpu.core.tpu import NUM_LANES
+from flywheel_tpu.softmax_attention.config import FWD_BLOCKS
+from flywheel_tpu.softmax_attention.page import write_kv_cache_pages
 from jax import lax
 
 
