@@ -646,10 +646,9 @@ def _hooked(run_full_loop=None, run_image_loop=None):
     """The hooks as the plugin entry point registers them and the HookRegistry
     applies them, every target, the registry and the padding restored after;
     ``run_full_loop`` and ``run_image_loop`` stand in for the stage's video
-    and image denoise loops. The decode's stream hooks stay out."""
+    and image denoise loops."""
     with contextlib.ExitStack() as stack:
         stack.enter_context(_hook_targets_restored())
-        stack.enter_context(patch.object(hooks, "H3_STREAM_HOOKS", []))
         for name, loop in (
             ("_run_full_loop", run_full_loop),
             ("_run_image_loop", run_image_loop),
@@ -1429,11 +1428,10 @@ class TestMegakernelHook(CustomTestCase):
             self.assertEqual(hook._host_available(), 1 << 40)
 
     def test_plugin_registers_the_hooks_when_enabled(self):
-        # The sglang.multimodal_gen.plugins entry point registers only the
-        # decode's stream hooks without the option. With it, registering and
-        # applying the hooks (every target resolves) imports no megakernel
-        # module: a hook does, when it first runs. AFTER post_load_weights the
-        # hook decides.
+        # The sglang.multimodal_gen.plugins entry point registers nothing
+        # without the option. With it, registering and applying the hooks
+        # (every target resolves) imports no megakernel module: a hook does,
+        # when it first runs. AFTER post_load_weights the hook decides.
         import tomllib
 
         with open(os.path.join(_REPO_ROOT, "pyproject.toml"), "rb") as f:
@@ -1447,9 +1445,7 @@ class TestMegakernelHook(CustomTestCase):
             tpu_envs.SGLANG_TPU_ENABLE_H3_MEGAKERNEL.override(False),
         ):
             hooks.register()
-            self.assertEqual(
-                set(HookRegistry._hooks), {t for t, _, _ in hooks.H3_STREAM_HOOKS}
-            )
+            self.assertEqual(dict(HookRegistry._hooks), {})
         megakernel = ("sglang_tpu.multimodal_gen.minimax_h3.megakernel", hook.__name__)
         with patch.dict(sys.modules, dict.fromkeys(megakernel)), _hooked():
             pass
@@ -1498,7 +1494,6 @@ class TestMegakernelHook(CustomTestCase):
             with (
                 _hook_targets_restored(),
                 patch.object(hooks, "H3_MEGAKERNEL_HOOKS", targets),
-                patch.object(hooks, "H3_STREAM_HOOKS", []),
                 patch.object(plugins, "entry_points", lambda group: found[group]),
                 patch.object(
                     plugins, "get_selected_platform_dist", return_value="sglang-tpu"
