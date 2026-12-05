@@ -395,7 +395,12 @@ def scratch_shapes(spec, layout, cfg: KernelConfig):
         # When CH_EXPERTS & ring & 2*moesh==kvl, kvb (5.5 MiB, DSA-only) aliases r8a (MoE-only).
         pltpu.VMEM(
             (8, 128)
-            if (CH_EXPERTS and cfg.ring and 2 * moesh == kvl and S * (H // 2) >= nh * (qk + vd))
+            if (
+                CH_EXPERTS
+                and cfg.ring
+                and 2 * moesh == kvl
+                and S * (H // 2) >= nh * (qk + vd)
+            )
             else (nh * (qk + vd), kvl),
             BF16,
         ),
@@ -416,10 +421,22 @@ def scratch_shapes(spec, layout, cfg: KernelConfig):
         pltpu.VMEM((8 if cfg.embed_2d else 1, H // layout.tp), BF16),
         pltpu.VMEM((1, proj_scale_cols(spec, tp)), F32),
         # Exact-size blockwise scale buffers (unused under CH_EXPERTS; reclaiming 5.76 MiB VMEM).
-        pltpu.VMEM((1, 128) if CH_EXPERTS else (max(1, 2 * moesh // 128), H // 128), F32),
+        pltpu.VMEM(
+            (1, 128) if CH_EXPERTS else (max(1, 2 * moesh // 128), H // 128), F32
+        ),
         pltpu.VMEM((1, 128) if CH_EXPERTS else (H // 128, max(1, moesh // 128)), F32),
-        pltpu.VMEM((1, 1, 128) if CH_EXPERTS else (spec.n_routed_experts, 2 * moesh // 128, H // 128), F32),
-        pltpu.VMEM((1, 1, 128) if CH_EXPERTS else (spec.n_routed_experts, H // 128, max(1, moesh // 128)), F32),
+        pltpu.VMEM(
+            (1, 1, 128)
+            if CH_EXPERTS
+            else (spec.n_routed_experts, 2 * moesh // 128, H // 128),
+            F32,
+        ),
+        pltpu.VMEM(
+            (1, 1, 128)
+            if CH_EXPERTS
+            else (spec.n_routed_experts, H // 128, max(1, moesh // 128)),
+            F32,
+        ),
         # Per-row values the per-request loops index by request: [n_req, rows padded to a
         # tile, cols], so the only dynamic index is the tile-aligned leading one.
         pltpu.VMEM((B, 16, kvl), BF16),
@@ -692,8 +709,17 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
         stq = arena.at[pl.ds(0, 2 * hkda * dh)].reshape(2, hkda, dh, dh)
         st = arena.at[pl.ds(2 * hkda * dh, hkda * dh)].reshape(hkda, dh, dh)
         fgb = arena.at[pl.ds(3 * hkda * dh, qsh)].bitcast(BF16)
-        if CH_EXPERTS and cfg.ring and 2 * moesh == kvl and cfg.slots * (H // 2) >= nh * (qk + vd):
-            kvb = r8a.reshape(cfg.slots * H, 2 * moesh).bitcast(BF16).at[pl.ds(0, nh * (qk + vd)), :]
+        if (
+            CH_EXPERTS
+            and cfg.ring
+            and 2 * moesh == kvl
+            and cfg.slots * (H // 2) >= nh * (qk + vd)
+        ):
+            kvb = (
+                r8a.reshape(cfg.slots * H, 2 * moesh)
+                .bitcast(BF16)
+                .at[pl.ds(0, nh * (qk + vd)), :]
+            )
         if cfg.context_parallel:
             for i in range(cp_pads(cfg)):
                 cpctr[i] = jnp.int32(0)  # SMEM scratch starts undefined
@@ -880,7 +906,9 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                 if out is None:
                     return jnp.concatenate(parts, axis=1)
                 for j, part in enumerate(parts):
-                    out[:, pl.ds((s_ * k + j) * KM_TILE, KM_TILE)] = part.astype(out.dtype)
+                    out[:, pl.ds((s_ * k + j) * KM_TILE, KM_TILE)] = part.astype(
+                        out.dtype
+                    )
                 return None
 
             parts = _stream(n, mk, use, warmed, KM_PF)
@@ -1339,6 +1367,7 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
 
             def rec_fetch(b, t, slot):
                 if IS > 1:
+
                     def issue(d):
                         def one(i, c):
                             pg = page(b, t * TPG_REC + i)
@@ -1348,7 +1377,9 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                                 sgrp.at[6 + slot],
                             ).start()
                             return c
+
                         jax.lax.fori_loop(0, TPG_REC, one, 0)
+
                     PL.dispatch(d_i, n_dsa, issue)
                 else:
                     for i in range(TPG):
@@ -1360,7 +1391,9 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                                 PL.record_page(p_rec[d], pg, RPP, rec_bytes),
                                 rkw.at[
                                     slot,
-                                    pl.ds(i * (RPP // PL.WORD_BYTES), RPP // PL.WORD_BYTES),
+                                    pl.ds(
+                                        i * (RPP // PL.WORD_BYTES), RPP // PL.WORD_BYTES
+                                    ),
                                 ],
                                 sgrp.at[6 + slot],
                             ).start(),
@@ -1737,9 +1770,7 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                         pk = PL.unpack_records(rkw[slot], idh)
                         pid_lane = pcol + t * PT
                     for i in range(NFP):
-                        pk = jnp.where(
-                            (pid_lane == fp0 + i) & (i < fresh), keys[i], pk
-                        )
+                        pk = jnp.where((pid_lane == fp0 + i) & (i < fresh), keys[i], pk)
                     if Q > 1:
                         sc = K.indexer_scores(iq_cat, hw_blk, pk, idh**-0.5)
                     else:

@@ -173,7 +173,9 @@ class GlmFlashMegakernel:
                 f"tp rank {rank} holds latent share {full.mla_role}; the kernel "
                 "reads share = mesh position = tp rank"
             )
-        self.index_shards = getattr(full, "_index_shards", getattr(self._pool, "index_shards", 1))
+        self.index_shards = getattr(
+            full, "_index_shards", getattr(self._pool, "index_shards", 1)
+        )
         if self.index_shards not in (1, self.mla_shards):
             raise ValueError(
                 f"GLM-Flash megakernel: index_shards must be 1 or mla_shards ({self.mla_shards}), "
@@ -316,7 +318,9 @@ class GlmFlashMegakernel:
                 run = R.make_decode(spec, layout, small_map, small_f32_map, mesh, cfg)
             pspec = [s for n in R.POOL_ORDER for s in run.pspec[n]]
 
-            def step(tok, pos, meta, tab, srow, ckrow, ks, init, role_arr, *rest, run=run):
+            def step(
+                tok, pos, meta, tab, srow, ckrow, ks, init, role_arr, *rest, run=run
+            ):
                 ws = dict(zip(R.PACKED_ORDER, rest[:nw]))
                 pools, i = {}, nw
                 for n in R.POOL_ORDER:
