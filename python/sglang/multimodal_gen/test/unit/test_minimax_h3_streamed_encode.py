@@ -13,6 +13,7 @@ from unittest import mock
 import torch
 
 from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.entrypoints import utils as entry_utils
 from sglang.multimodal_gen.runtime.entrypoints.utils import (
     CudaVideoEncoder,
     HostVideoEncoder,
@@ -227,17 +228,24 @@ class TestHostStreamedEncode(CustomTestCase):
         )
 
     @staticmethod
-    def _open(path: Path, video: torch.Tensor, **settings) -> HostVideoEncoder:
-        return HostVideoEncoder.open(
-            str(path),
-            device=video.device,
-            height=video.shape[2],
-            width=video.shape[3],
-            fps=FPS,
-            num_frames=video.shape[1],
-            max_queued_frames=8,
-            **settings,
-        )
+    def _open(
+        path: Path, video: torch.Tensor, copy_frames=None, **settings
+    ) -> HostVideoEncoder:
+        """``copy_frames``: the frames of each host copy, else the default's."""
+        copy_bytes = entry_utils._HOST_VIDEO_COPY_BYTES
+        if copy_frames is not None:
+            copy_bytes = copy_frames * 3 * video.shape[2] * video.shape[3]
+        with mock.patch.object(entry_utils, "_HOST_VIDEO_COPY_BYTES", copy_bytes):
+            return HostVideoEncoder.open(
+                str(path),
+                device=video.device,
+                height=video.shape[2],
+                width=video.shape[3],
+                fps=FPS,
+                num_frames=video.shape[1],
+                max_queued_frames=8,
+                **settings,
+            )
 
     def test_writes_in_pieces_match_the_worker_save(self):
         audio = torch.sin(torch.arange(2 * 2 * SAMPLE_RATE) / 7).reshape(2, -1)
@@ -250,17 +258,40 @@ class TestHostStreamedEncode(CustomTestCase):
         # 70x90 is not a macroblock multiple, so it also covers the scale filter
         for height, width, settings in ((64, 96, {}), (70, 90, with_audio)):
             video = self._video(height, width)
-            with (
-                self.subTest(size=(height, width)),
-                tempfile.TemporaryDirectory() as tmp,
-            ):
-                saved, streamed = Path(tmp, "saved.mp4"), Path(tmp, "streamed.mp4")
-                self._save(saved, video, **settings)
-                encoder = self._open(streamed, video, **settings)
-                for start, end in ((0, 1), (1, 6), (6, 25), (25, 30)):
-                    encoder.write(video[:, start:end])
+            # host copies of 6, 19 and 5 frames, or one of all 30
+            for copy_frames in (4, None):
+                with (
+                    self.subTest(size=(height, width), copy_frames=copy_frames),
+                    tempfile.TemporaryDirectory() as tmp,
+                ):
+                    saved = Path(tmp, "saved.mp4")
+                    streamed = Path(tmp, "streamed.mp4")
+                    self._save(saved, video, **settings)
+                    encoder = self._open(streamed, video, copy_frames, **settings)
+                    for start, end in ((0, 1), (1, 6), (6, 25), (25, 30)):
+                        encoder.write(video[:, start:end])
+                    encoder.close()
+                    self.assertEqual(saved.read_bytes(), streamed.read_bytes())
+
+    def test_frames_reach_the_host_in_batches(self):
+        # every host copy waits on the device, so the writer takes whole batches
+        video = self._video(64, 96)
+        with tempfile.TemporaryDirectory() as tmp:
+            saved, streamed = Path(tmp, "saved.mp4"), Path(tmp, "streamed.mp4")
+            self._save(saved, video)
+            encoder = self._open(streamed, video, copy_frames=10)
+            batches, put = [], encoder._queue.put
+
+            def record(batch):
+                batches.append(None if batch is None else len(batch))
+                put(batch)
+
+            with mock.patch.object(encoder._queue, "put", record):
+                for start in range(0, 30, 3):
+                    encoder.write(video[:, start : start + 3])
                 encoder.close()
-                self.assertEqual(saved.read_bytes(), streamed.read_bytes())
+            self.assertEqual(batches, [12, 12, 6, None])
+            self.assertEqual(saved.read_bytes(), streamed.read_bytes())
 
     def test_a_failed_or_aborted_encode_leaves_no_file(self):
         video = self._video(64, 96)
@@ -268,15 +299,19 @@ class TestHostStreamedEncode(CustomTestCase):
             tempfile.TemporaryDirectory() as tmp,
             mock.patch.object(tempfile, "tempdir", tmp),
         ):
-            failed = self._open(Path(tmp, "failed.mp4"), video)
-            failed.write(video[:, :10])
-            failed.write(video[:, 10:, :32])  # another frame size: the save raises
-            with self.assertRaises(RuntimeError):
-                failed.close()
+            # another frame size: the save raises, or the batch of both does
+            for copy_frames in (1, None):
+                failed = self._open(Path(tmp, "failed.mp4"), video, copy_frames)
+                failed.write(video[:, :10])
+                failed.write(video[:, 10:, :32])
+                with self.assertRaises(RuntimeError):
+                    failed.close()
+                self.assertFalse(failed._thread.is_alive())
             path = Path(tmp, "aborted.mp4")
             aborted = self._open(
                 path,
                 video,
+                copy_frames=1,
                 audio=torch.zeros(2, SAMPLE_RATE),
                 audio_sample_rate=SAMPLE_RATE,
             )

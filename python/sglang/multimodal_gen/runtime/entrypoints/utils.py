@@ -44,6 +44,10 @@ logger = init_logger(__name__)
 _MAX_CACHED_CUDA_VIDEO_BUFFER_BYTES = 1024 * 1024 * 1024
 _MAX_CUDA_VIDEO_CONVERSION_CHUNK_BYTES = 128 * 1024 * 1024
 _MAX_PARALLEL_CUDA_VIDEO_SAVES = 2
+# HostVideoEncoder copies converted frames to the host in batches of at least
+# this many bytes (16 frames at 1344x768): on TPU every copy holds up the
+# decode, so a few large copies beat many small ones.
+_HOST_VIDEO_COPY_BYTES = 48 * 1024 * 1024
 _cuda_video_buffer_cache_lock = threading.Lock()
 _cached_cuda_video_buffer: "_CudaMemfdVideoBuffer | None" = None
 
@@ -643,7 +647,8 @@ class HostVideoEncoder:
     The MP4 is the one the save writes for such frames: ``write`` queues the
     save's uint8 conversion on the frames' device, and a writer thread muxes the
     audio as ``_try_save_video_with_audio`` does and runs ``_save_video_ffmpeg``
-    on the queued chunks, each copied to the host.
+    on the queued batches of ``_HOST_VIDEO_COPY_BYTES``, each copied to the
+    host at once.
     """
 
     @classmethod
@@ -672,10 +677,12 @@ class HostVideoEncoder:
         chunk_frames = _conversion_chunk_frames(
             max(1, num_frames), height, width, element_size
         )
+        copy_frames = max(1, _HOST_VIDEO_COPY_BYTES // (3 * height * width))
         return cls(
             save_file_path,
             chunk_frames=chunk_frames,
-            queued_chunks=max(1, -(-max_queued_frames // chunk_frames)),
+            copy_frames=copy_frames,
+            queued_batches=max(1, max_queued_frames // copy_frames),
             save_args=(fps, num_frames, quality, x264_preset, audio, audio_sample_rate),
         )
 
@@ -684,12 +691,16 @@ class HostVideoEncoder:
         save_file_path: str,
         *,
         chunk_frames: int,
-        queued_chunks: int,
+        copy_frames: int,
+        queued_batches: int,
         save_args: tuple,
     ):
         self.save_file_path = save_file_path
         self._chunk_frames = chunk_frames
-        self._queue: queue.Queue = queue.Queue(maxsize=queued_chunks)
+        self._copy_frames = copy_frames
+        self._batch: list[torch.Tensor] = []  # converted, not queued yet
+        self._batch_frames = 0
+        self._queue: queue.Queue = queue.Queue(maxsize=queued_batches)
         self._error: BaseException | None = None
         self._ended = False  # the writer took the end of the frames
         self._aborted = False
@@ -712,12 +723,26 @@ class HostVideoEncoder:
             # _sample_to_uint8_frames' conversion, queued on the frames' device
             chunk = frames[:, start : start + self._chunk_frames] * 255
             chunk = chunk.clamp(0, 255).to(torch.uint8).permute(1, 2, 3, 0)
-            self._queue.put(chunk.contiguous())
+            self._batch.append(chunk.contiguous())
+            self._batch_frames += int(chunk.shape[0])
+            if self._batch_frames >= self._copy_frames:
+                self._queue_batch()
+
+    def _queue_batch(self) -> None:
+        """Hand the converted frames to the writer as one host copy."""
+        batch, self._batch, self._batch_frames = self._batch, [], 0
+        if batch:
+            self._queue.put(batch[0] if len(batch) == 1 else torch.cat(batch))
 
     def close(self) -> None:
         """Finish the MP4; on failure clean up as ``abort`` does and raise."""
         if self._finished:
             return
+        try:
+            self._queue_batch()
+        except BaseException:
+            self.abort()
+            raise
         self._stop()
         if self._error is not None:
             _remove_quietly(self.save_file_path)
@@ -733,17 +758,18 @@ class HostVideoEncoder:
 
     def _stop(self) -> None:
         self._finished = True
+        self._batch = []  # an abort drops the frames not queued yet
         # never blocks for good: the writer reads the queue up to its end
         self._queue.put(None)
         self._thread.join()
 
     def _frames(self):
-        """The queued frames, each chunk copied to the host."""
-        while (chunk := self._queue.get()) is not None and not self._aborted:
-            frames = chunk.cpu().numpy()
-            del chunk
+        """The queued frames, each batch copied to the host."""
+        while (batch := self._queue.get()) is not None and not self._aborted:
+            frames = batch.cpu().numpy()
+            del batch
             yield from frames
-        self._ended = chunk is None
+        self._ended = batch is None
         if self._aborted:
             raise RuntimeError("video encode aborted")
 
