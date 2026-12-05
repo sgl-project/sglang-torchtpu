@@ -78,10 +78,10 @@ def fused_rs_smem_rows(size_m: int, ep_size: int, expert_tp: bool) -> int:
     if ep_size >= 8 and pq_lhs_on and u16_env < 0 and size_m >= 65_536:
         skew_mult = 6 if ep_size >= 16 else 4
         target = (size_m // ep_size) * skew_mult
-        if ep_size >= 16 and size_m <= 393_216:
-            # Cap EP>=16 c48k (avg 24,576 rows/rank -> 4.0x skew headroom, matching
-            # TP=8) at 98,304 int32 rows (384 KB + ~79 KB secondary_idx_ref <= 472 KB)
-            # so TPU7x keeps primary_idx_ref in on-chip SMEM (131,072 spills at EP=16).
+        if ep_size >= 16 and size_m <= 524_288:
+            # Cap EP>=16 c48k/c64k (avg 24.6K/32.8K rows/rank -> 4.0x/3.0x unpruned,
+            # ~4.3x strag80 headroom) at 98,304 int32 rows (384 KB + ~79 KB secondary_idx_ref)
+            # so TPU7x keeps primary_idx_ref in on-chip SMEM without -u16w- (+455 KB IMEM cliff).
             target = min(target, 98_304)
         aligned = (
             (target + _LOCAL_ROWS_ALIGN - 1) // _LOCAL_ROWS_ALIGN

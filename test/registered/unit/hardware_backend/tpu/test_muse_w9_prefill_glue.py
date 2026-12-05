@@ -2107,7 +2107,8 @@ def test_b2_pipe_chunks_resolver_0ulp_parity_and_aot():
     assert pipeline._resolve_b2_pipe_chunks("auto", 1536, ep_size=16) == (256, 512, 512, 256)
     assert pipeline._resolve_b2_pipe_chunks("auto", 1024) == (512, 512)
     assert pipeline._resolve_b2_pipe_chunks("auto", 2560) == (512, 1024, 512, 512)
-    assert pipeline._resolve_b2_pipe_chunks("auto", 4096) == (512, 1024, 1024, 1024, 512)
+    assert pipeline._resolve_b2_pipe_chunks("auto", 4096) == (512, 1536, 1536, 512)
+    assert pipeline._resolve_b2_pipe_chunks("legacy", 4096) == (512, 1024, 1024, 1024, 512)
     assert pipeline._resolve_b2_pipe_chunks("auto", 512) is None
     assert pipeline._resolve_b2_pipe_chunks("auto", 512, ep_size=16) == (256, 256)
     assert pipeline._resolve_b2_pipe_chunks("auto", 256) == (128, 128)
