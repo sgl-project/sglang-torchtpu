@@ -22,8 +22,8 @@ one kept per padded row count.
 
 Every stage runs the same micro-batches in the same order, so a count of
 transfers kept by each process numbers them alike on every stage: the
-self-test is transfer 1 and each forward takes the next number, which is the
-tag it travels with. All tensors of a transfer go in one send and one
+self-test takes the first numbers (probe_rows) and each forward the next one,
+which is the tag it travels with. All tensors of a transfer go in one send and one
 receive call. An iteration without a forward transfers nothing.
 
 A receive names the exact shape it takes: the padded token count of the
@@ -72,6 +72,8 @@ import torch
 
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.layers.aux_hidden_states import AUX_HIDDEN_STATES_PROXY_KEY
+from sglang_tpu import pp_wire
+from sglang_tpu.envs import envs as tpu_envs
 
 logger = logging.getLogger(__name__)
 
@@ -229,6 +231,7 @@ class PPBufferedHandoff:
         depth: int = 2,
         rows_of: Callable[[Any], int] | None = None,
         transport: Transport | None = None,
+        wire_tiles: bool = False,
     ) -> None:
         if size < 2:
             raise ValueError("the buffered hand-off needs at least two stages")
@@ -260,8 +263,19 @@ class PPBufferedHandoff:
         self.depth = int(depth)
         # The padded token count of a batch's forward (pp_scheduler).
         self.rows_of = rows_of
+        # The model hands the activation on, and takes it, in the tile-ordered
+        # wire form at the row counts pp_wire assigns an order (pp_wire.py).
+        if wire_tiles and (
+            self.hidden % pp_wire.WIRE_WIDTH or self.hidden == pp_wire.WIRE_WIDTH
+        ):
+            # At width 128 the tiled and plain shapes coincide.
+            raise ValueError(
+                f"the tile-ordered wire needs a hidden size that is a multiple of "
+                f"{pp_wire.WIRE_WIDTH} above it, got {self.hidden}"
+            )
+        self.wire_tiles = bool(wire_tiles)
         self._transport = transport or Transport()
-        # Transfers numbered alike on every stage: 1 is the self-test.
+        # Transfers numbered alike on every stage: the self-test takes the first.
         self.transfers = 0
         self.forwards = 0
         self.sent = 0
@@ -380,6 +394,26 @@ class PPBufferedHandoff:
         if tuple(x.shape) == (rows, width):
             return x
         return x.reshape(rows, width) * self._one(x.dtype)
+
+    def _tiles(self, rows: int) -> str | None:
+        """The tile order of the activation at ``rows`` padded rows, or None."""
+        return pp_wire.wire_tiles_order(rows, self.hidden) if self.wire_tiles else None
+
+    def _logical_rows(self, activation: torch.Tensor) -> int:
+        """The padded row count of an outgoing activation, which the model hands
+        on in its tile-ordered wire form at the row counts that have an order."""
+        rows = activation.numel() // self.hidden
+        want = (
+            pp_wire.wire_tiles_shape(rows, self.hidden)
+            if self._tiles(rows) is not None
+            else (rows, self.hidden)
+        )
+        if tuple(activation.shape) != want:
+            raise RuntimeError(
+                f"buffered hand-off stage {self.rank}: an activation of shape "
+                f"{tuple(activation.shape)} where the {rows}-row wire takes {want}"
+            )
+        return rows
 
     def _post(
         self, transfer: int, rows: int, *, threaded: bool = False
@@ -522,15 +556,21 @@ class PPBufferedHandoff:
             received = landing.result()
             for x in received:
                 self._transport.wait_landed(x)
-            return self.unpack(
-                tuple(
-                    self._from_wire(x, rows, width)
-                    for x, width in zip(received, self.widths)
-                ),
-                rows,
-            )
+            return self.unpack(self._for_forward(received, rows), rows)
 
         return wait
+
+    def _for_forward(
+        self, received: tuple[torch.Tensor, ...], rows: int
+    ) -> tuple[torch.Tensor, ...]:
+        """Received tensors as the forward takes them: a tile-ordered activation
+        as it landed (the forward decodes it in-graph), the rest back in
+        [rows, width]."""
+        tiles = self._tiles(rows)
+        return tuple(
+            x if index == 0 and tiles is not None else self._from_wire(x, rows, width)
+            for index, (x, width) in enumerate(zip(received, self.widths))
+        )
 
     def receive(self, rows: int) -> dict[str, torch.Tensor] | None:
         """post_receive and wait for it: the incoming activations of a forward
@@ -606,6 +646,12 @@ class PPBufferedHandoff:
             )
         total = tensors[HIDDEN_STATES]
         if tensors.get(RESIDUAL) is not None:
+            if tuple(total.shape) != tuple(tensors[RESIDUAL].shape):
+                raise ValueError(
+                    "the buffered hand-off takes a residual only next to plain "
+                    f"[rows, hidden] states, got {tuple(total.shape)} and "
+                    f"{tuple(tensors[RESIDUAL].shape)}"
+                )
             total = total + tensors[RESIDUAL]
         if total.dtype != self.dtype:
             raise ValueError(
@@ -655,9 +701,9 @@ class PPBufferedHandoff:
                 "produced nothing to hand on"
             )
         outgoing = self.merge(tensors)
-        rows = int(outgoing[0].shape[0])
+        rows = self._logical_rows(outgoing[0])
         self._check_rows(self._current, rows)
-        if any(int(x.shape[0]) != rows for x in outgoing):
+        if any(int(x.shape[0]) != rows for x in outgoing[1:]):
             raise RuntimeError(
                 f"buffered hand-off stage {self.rank}: forward {self._current} hands "
                 f"on tensors of different row counts {[tuple(x.shape) for x in outgoing]}"
@@ -783,7 +829,16 @@ class PPBufferedHandoff:
             if rows > self.max_rows:
                 continue
             programs: list[torch.Tensor] = []
-            if self.rank != self.last:
+            # A tile-ordered activation needs no eager program on either side.
+            tiled = self._tiles(rows) is not None
+            if self.rank != self.last and tiled:
+                # The model hands the activation on already summed and encoded.
+                if self.num_aux:
+                    aux = torch.zeros(
+                        (rows, self.widths[1]), dtype=self.aux_dtype, device=self.device
+                    )
+                    programs.append(self._to_wire(aux))
+            elif self.rank != self.last:
                 zeros = {
                     key: torch.zeros(
                         (rows, self.hidden), dtype=self.dtype, device=self.device
@@ -796,7 +851,9 @@ class PPBufferedHandoff:
                     )
                 programs.extend(self._to_wire(x) for x in self.merge(zeros))
             if self.rank > 0:
-                for width, dtype in zip(self.widths, self.dtypes):
+                for index, (width, dtype) in enumerate(zip(self.widths, self.dtypes)):
+                    if index == 0 and tiled:
+                        continue
                     wire = self._transport.landing_buffer(
                         self._wire_shape(rows, width), dtype, self.device
                     )
@@ -806,51 +863,89 @@ class PPBufferedHandoff:
     def _probe_pattern(
         self, global_rank: int, rows: int, width: int, dtype: torch.dtype
     ) -> torch.Tensor:
-        """What the self-test sends from ``global_rank``: values in [1, 2) in
-        steps of 1/128, which bfloat16 holds exactly at any rank, varying
-        along both axes so a transposed or padded layout does not compare
-        equal. The rank shifts the phase, so senders whose global ranks differ
-        by less than 128 send different patterns."""
-        r = torch.arange(rows, dtype=torch.float32).unsqueeze(1)
-        c = torch.arange(width, dtype=torch.float32).unsqueeze(0)
-        pattern = 1 + torch.remainder(3 * r + c + 7 * global_rank, 128) / 128
-        return pattern.to(dtype)
+        """What the self-test sends from ``global_rank``: seeded random values the
+        dtype holds exactly (steps of 2**-23 in float32, 1/128 in narrower
+        dtypes, in [1, 2)), so a transposed, padded or tile-swapped layout does
+        not compare equal; the seed depends on the rank."""
+        steps = (1 << 23) if dtype.itemsize >= 4 else 128
+        generator = torch.Generator().manual_seed(0x5EED + global_rank)
+        k = torch.randint(
+            0, steps, (rows, width), generator=generator, dtype=torch.int32
+        )
+        return (1 + k.float() / steps).to(dtype)
+
+    def probe_rows(self) -> tuple[int, ...]:
+        """The row counts the self-test sends at: a real bucket size, plus row
+        counts at which every order of SGLANG_TPU_PP_WIRE_TILES occurs, so each
+        crosses the wire once. Every stage derives the same list."""
+        rows = {min(512, self.max_rows)}
+        if self.wire_tiles:
+            rows.update(pp_wire.probe_row_counts(self.max_rows))
+        return tuple(sorted(rows))
+
+    def _probe_send(self, rows: int, width: int, dtype: torch.dtype, tiles: str | None):
+        # Made on the device by a program, as a forward's output is.
+        pattern = self._probe_pattern(self.global_rank, rows, width, dtype).to(
+            self.device
+        ) * self._one(dtype)
+        if tiles is not None:
+            return pp_wire.to_wire_tiles(pattern, tiles) * self._one(dtype)
+        return self._to_wire(pattern)
+
+    def _probe_check(
+        self,
+        x: torch.Tensor,
+        rows: int,
+        width: int,
+        dtype: torch.dtype,
+        tiles: str | None,
+    ) -> bool:
+        self._transport.wait_landed(x)
+        want = self._probe_pattern(self.prev, rows, width, dtype)
+        if tiles is not None:
+            got = pp_wire.from_wire_tiles(x.cpu(), rows=rows, width=width, order=tiles)
+        else:
+            got = self._from_wire(x, rows, width).cpu()
+        return bool(torch.equal(got, want))
 
     def probe(self) -> bool:
         """One transfer of every carried tensor from each device to its column
-        in the next stage, at a real bucket size and a pattern that varies by
-        row and column; True when all of what arrived is what the previous
-        stage's device of this column sent (stage 0 receives nothing)."""
+        in the next stage at each of probe_rows(), with a pattern that varies by
+        row, column and 128-wide tile, and the activation in its tile order where
+        it has one; True when all of what arrived is what the previous stage's
+        device of this column sent (stage 0 receives nothing)."""
         assert self.transfers == 0
-        self.transfers = 1
-        rows = min(512, self.max_rows)
-        received: tuple[torch.Tensor, ...] = ()
+        ok = True
         try:
-            # Every stage posts before it sends, and a send waits only for the
-            # next stage's post, so the chain completes from the last stage.
-            if self.prev is not None:
-                received = self._post(self.transfers, rows)
-            if self.next is not None:
-                # Made on the device by a program, as a forward's output is.
-                sent = tuple(
-                    self._to_wire(
-                        self._probe_pattern(self.global_rank, rows, width, dtype).to(
-                            self.device
+            for rows in self.probe_rows():
+                self.transfers += 1
+                tiles = self._tiles(rows)
+                received: tuple[torch.Tensor, ...] = ()
+                # Every stage posts before it sends, and a send waits only for the
+                # next stage's post, so the chain completes from the last stage.
+                if self.prev is not None:
+                    received = self._post(self.transfers, rows)
+                if self.next is not None:
+                    sent = tuple(
+                        self._probe_send(
+                            rows, width, dtype, tiles if index == 0 else None
                         )
-                        * self._one(dtype)
+                        for index, (width, dtype) in enumerate(
+                            zip(self.widths, self.dtypes)
+                        )
                     )
-                    for width, dtype in zip(self.widths, self.dtypes)
-                )
-                self._transport.materialize(sent)
-                self._transport.send_list(
-                    list(sent), dst=self.next, tag=self._tag(self.transfers)
-                ).wait()
-            ok = True
-            for x, width, dtype in zip(received, self.widths, self.dtypes):
-                self._transport.wait_landed(x)
-                want = self._probe_pattern(self.prev, rows, width, dtype)
-                got = self._from_wire(x, rows, width).cpu()
-                ok = ok and bool(torch.equal(got, want))
+                    self._transport.materialize(sent)
+                    self._transport.send_list(
+                        list(sent), dst=self.next, tag=self._tag(self.transfers)
+                    ).wait()
+                for index, (x, width, dtype) in enumerate(
+                    zip(received, self.widths, self.dtypes)
+                ):
+                    # Every receive is checked, since the check also waits for it to land.
+                    landed_ok = self._probe_check(
+                        x, rows, width, dtype, tiles if index == 0 else None
+                    )
+                    ok = ok and landed_ok
         except Exception as exc:
             raise RuntimeError(
                 f"buffered hand-off stage {self.rank}: the hand-off self-test failed. "
@@ -871,10 +966,28 @@ def build_pp_buffered_handoff(
     device: torch.device,
     depth: int,
     rows_of: Callable[[Any], int],
+    wire_tiles: bool = False,
+    wire_tiles_error: str | None = None,
 ) -> PPBufferedHandoff:
     """Create the stage's buffered hand-off on the device and verify the routing."""
     rank = pp_group.rank_in_group
     size = pp_group.world_size
+    # The probe's transfers and every bucket's tile order follow the wire table,
+    # so every rank must hold the same one, and no rank may have refused it,
+    # before any rank raises or posts a receive.
+    table = tpu_envs.SGLANG_TPU_PP_WIRE_TILES.get() if wire_tiles else ""
+    states: list = [None] * world_group.world_size
+    torch.distributed.all_gather_object(
+        states,
+        (tpu_envs.SGLANG_TPU_PP_WIRE_TILES.get(), table, wire_tiles_error),
+        group=world_group.cpu_group,
+    )
+    if len({state[:2] for state in states}) != 1 or any(state[2] for state in states):
+        raise RuntimeError(
+            f"buffered hand-off stage {rank}: ranks disagree on or refuse the "
+            f"tile-ordered wire (SGLANG_TPU_PP_WIRE_TILES, active table, error by "
+            f"rank: {states})"
+        )
     handoff = PPBufferedHandoff(
         rank=rank,
         size=size,
@@ -887,6 +1000,7 @@ def build_pp_buffered_handoff(
         max_rows=max_rows,
         depth=depth,
         rows_of=rows_of,
+        wire_tiles=wire_tiles,
     )
     ok = handoff.probe()
     verdicts: list = [None] * world_group.world_size
@@ -899,7 +1013,7 @@ def build_pp_buffered_handoff(
         )
     logger.info(
         "buffered hand-off stage %d/%d: point-to-point hand-off from %s to %s, "
-        "depth %d, carries widths %s in %s, up to %d rows",
+        "depth %d, carries widths %s in %s, up to %d rows, wire tiles %s",
         rank,
         size,
         handoff.prev,
@@ -908,5 +1022,6 @@ def build_pp_buffered_handoff(
         handoff.widths,
         handoff.dtypes,
         max_rows,
+        tpu_envs.SGLANG_TPU_PP_WIRE_TILES.get() if wire_tiles else "off",
     )
     return handoff

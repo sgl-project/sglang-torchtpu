@@ -56,6 +56,31 @@ def _check_aux_capture_relay(model: nn.Module) -> None:
         )
 
 
+def _wire_tiles_status(model: Any, hidden: int) -> tuple[bool, str | None]:
+    """Whether the activation travels tile-ordered (SGLANG_TPU_PP_WIRE_TILES names
+    an order and the model encodes and decodes it in its forward,
+    ``pp_wire_tiles``), or why this rank refuses the table. The buffered hand-off
+    raises a refusal on every rank together (build_pp_buffered_handoff)."""
+    from sglang_tpu import pp_wire
+
+    try:
+        if not pp_wire.wire_tiles_configured():
+            return False, None
+    except ValueError as exc:
+        return False, str(exc)
+    if not getattr(model, "pp_wire_tiles", False):
+        return False, (
+            f"SGLANG_TPU_PP_WIRE_TILES is set but {type(model).__name__} does not "
+            "hand on its activation in the tile-ordered wire (pp_wire_tiles)"
+        )
+    if hidden % pp_wire.WIRE_WIDTH or hidden == pp_wire.WIRE_WIDTH:
+        return False, (
+            f"the tile-ordered wire needs a hidden size that is a multiple of "
+            f"{pp_wire.WIRE_WIDTH} above it, got {hidden}"
+        )
+    return True, None
+
+
 def _check_buffered_supported(scheduler: Scheduler) -> None:
     """Raise for configurations whose forwards pad to a shape a stage cannot
     derive from its own batch, which the buffered hand-off's receives must know first."""
@@ -96,6 +121,7 @@ def build_scheduler_pp_wave(scheduler: Scheduler) -> PPWave | PPBufferedHandoff:
     num_aux = num_relayed_aux_slots(aux_config, model_runner.model)
     dtype = getattr(model_runner.model, "pp_transfer_dtype", model_runner.dtype)
     hidden = pp_transfer_hidden_size(model_runner.model_config)
+    wire_tiles, wire_tiles_error = _wire_tiles_status(model_runner.model, hidden)
     if tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get():
         _check_buffered_supported(scheduler)
         wave = build_pp_buffered_handoff(
@@ -109,10 +135,16 @@ def build_scheduler_pp_wave(scheduler: Scheduler) -> PPWave | PPBufferedHandoff:
             device=torch.device(model_runner.device),
             depth=tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.get(),
             rows_of=lambda batch: pp_forward_rows(scheduler, batch),
+            wire_tiles=wire_tiles,
+            wire_tiles_error=wire_tiles_error,
         )
         assert policy.t_bucketer is not None and policy.b_bucketer is not None
         wave.check_hbm(_zero_residual_rows(policy.t_bucketer, policy.b_bucketer))
     else:
+        if wire_tiles or wire_tiles_error:
+            raise ValueError(
+                "SGLANG_TPU_PP_WIRE_TILES needs SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF"
+            )
         wave = build_pp_wave(
             pp_group=scheduler.pp_group,
             stage_group=scheduler.tp_group,
