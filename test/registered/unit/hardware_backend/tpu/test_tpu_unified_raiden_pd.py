@@ -557,6 +557,17 @@ class TestUnifiedRaidenPD(RaidenRendezvousTestCase):
             self.assertEqual(dec._pulling.quest_pages(), 0)
             self.assertTrue(dec._side_reads_done(room, dec._completed_recv))
 
+        # #13345 §2: PP>1 RaidenPoolTransfer rejects Quest k_summary instead of dropping it silently.
+        import dataclasses
+
+        pp_mgr = self._prefill()
+        pp_mgr._pipeline_enabled = True
+        pp_groups = dataclasses.replace(
+            get_raiden_kv_caches(p_pool), unified_swa_pool=None
+        )
+        with self.assertRaisesRegex(NotImplementedError, "Quest k_summary"):
+            pp_mgr.set_kv_caches(pp_groups)
+
 
 if __name__ == "__main__":
     unittest.main()

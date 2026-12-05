@@ -526,6 +526,13 @@ class RaidenKVManager(
                     "pipeline parallelism or "
                     f"{tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name}."
                 )
+            if self._quest_kv_caches:
+                raise NotImplementedError(
+                    "Raiden pipeline transfer does not move Quest k_summary caches "
+                    "yet; disable pipeline parallelism / "
+                    f"{tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name} or set "
+                    f"{tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.name}=0."
+                )
             from sglang_tpu.disaggregation.raiden.pool_transfer import (
                 RaidenPoolTransfer,
             )
