@@ -8866,7 +8866,10 @@ class MuseSparkForConditionalGeneration(nn.Module):
             and hasattr(pk, "tp_rank")
             and torch.distributed.is_initialized()
         ):
-            h_dim_pk = int(self.config.hidden_size)
+            _text_cfg_pk = getattr(self, "text_config", None) or getattr(
+                self.config, "text_config", self.config
+            )
+            h_dim_pk = int(_text_cfg_pk.hidden_size)
             side_pk = int(pk.tp_rank) & 1
             for layer_idx in range(
                 max(self.start_layer, int(pk.start)),
@@ -8945,7 +8948,10 @@ class MuseSparkForConditionalGeneration(nn.Module):
                         pk.tp_size, k_local, pk_w.wo.shape[1]
                     )[pk.tp_rank]
                     layer.self_attn._o_proj_scale = _as_1d_fp8_scale(pk_w.wo_scale)
-                h_dim = int(self.config.hidden_size)
+                _text_cfg = getattr(self, "text_config", None) or getattr(
+                    self.config, "text_config", self.config
+                )
+                h_dim = int(_text_cfg.hidden_size)
                 if (
                     router_bf16
                     and pk_w.wrouter.dtype == torch.bfloat16

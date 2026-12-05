@@ -28,7 +28,9 @@ from sglang_tpu.attention_pallas_rpa_base import (
     RpaKernelSpec,
     _build_pallas_kernel_op,
     _fused_kv_operands,
+    _get_pallas_kernel_ksum_op,
     _pool_kv_pack_heads,
+    _quest_k_summary_operand,
     _unpack_out_heads,
     _zero_inactive_rpa_rows,
 )
@@ -1832,26 +1834,57 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
             page_indices = self._layer_page_indices(layer.layer_id, is_swa_layer=is_swa)
             kv_lens = self._kv_lens(forward_batch)
             decode_query_size = md.decode_query_size
-        out = op(
-            q,
-            kv,
-            kv,  # unused (values)
-            kv_cache,
-            kv_lens,
-            page_indices,
-            md.cu_q_lens,
-            md.cu_kv_lens,
-            md.distribution,
-            None,
-            float(layer.scaling),
-            sliding_window,
-            layer.logit_cap if layer.logit_cap else None,
-            1.0,
-            1.0,
-            decode_query_size,
-            use_causal_mask=True,
-            layer_idx=kv_layer_idx,
+        k_summary = (
+            None
+            if is_swa or kv_layer_idx is not None
+            else _quest_k_summary_operand(self.token_to_kv_pool, layer.layer_id)
         )
+        ksum_op = (
+            _get_pallas_kernel_ksum_op(op) if k_summary is not None else None
+        )
+        if ksum_op is not None:
+            out = ksum_op(
+                q,
+                kv,
+                kv,  # unused (values)
+                kv_cache,
+                kv_lens,
+                page_indices,
+                md.cu_q_lens,
+                md.cu_kv_lens,
+                md.distribution,
+                None,
+                float(layer.scaling),
+                sliding_window,
+                layer.logit_cap if layer.logit_cap else None,
+                1.0,
+                1.0,
+                decode_query_size,
+                use_causal_mask=True,
+                layer_idx=kv_layer_idx,
+                k_summary=k_summary,
+            )
+        else:
+            out = op(
+                q,
+                kv,
+                kv,  # unused (values)
+                kv_cache,
+                kv_lens,
+                page_indices,
+                md.cu_q_lens,
+                md.cu_kv_lens,
+                md.distribution,
+                None,
+                float(layer.scaling),
+                sliding_window,
+                layer.logit_cap if layer.logit_cap else None,
+                1.0,
+                1.0,
+                decode_query_size,
+                use_causal_mask=True,
+                layer_idx=kv_layer_idx,
+            )
         if out.ndim == 2 and out.shape == (
             num_tokens,
             layer.tp_q_head_num * layer.qk_head_dim,
