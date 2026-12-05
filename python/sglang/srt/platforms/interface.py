@@ -533,6 +533,10 @@ class SRTPlatform(DeviceMixin):
         so SWA segment frees require host indices."""
         return False
 
+    def swa_pool_page_multiple(self) -> int:
+        """The page count a window pool sized from a request cap rounds up to."""
+        return 1
+
     # ------------------------------------------------------------------
     # Initialization
     # ------------------------------------------------------------------

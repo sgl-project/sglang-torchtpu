@@ -32,7 +32,7 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_available_tokens,
     get_cp_sharded_padded_chunk_tokens,
 )
-from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
+from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring, window_page_size_of
 from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
 from sglang.srt.mem_cache.capacity import reclaim_for_load_back
 from sglang.srt.mem_cache.kv.alloc.demand import (
@@ -323,6 +323,12 @@ class SWAPrefillBudget(PrefillBudget):
         self.all_swa = all_swa
         self.req_ring = is_swa_req_ring(self.allocator)
         self.additive_chunk = True
+        # The window pool's alignment width: its own page, scaled like page_size.
+        self.window_page_size = (
+            self.page_size
+            // self.allocator.page_size
+            * window_page_size_of(self.allocator)
+        )
 
     def _window_evictable(self) -> int:
         """Evictable tokens of the static pools' one window."""
@@ -363,7 +369,7 @@ class SWAPrefillBudget(PrefillBudget):
             extend_input_len,
             max_new_tokens,
             sliding_window_size=self.tree_cache.sliding_window_size,
-            page_size=self.page_size,
+            page_size=self.window_page_size,
             allocation_limit=chunk_limit,
             host_hit_length=_single_window_hit(window_host_hit_lengths),
             additive_chunk=self.additive_chunk,
@@ -403,7 +409,7 @@ class SWAPrefillBudget(PrefillBudget):
         # still appear evictable until its result commits. A continuation must
         # therefore reserve the full window plus allocator page slack, even
         # when the request has fewer than one window of decode tokens left.
-        headroom = self.tree_cache.sliding_window_size + self.page_size
+        headroom = self.tree_cache.sliding_window_size + self.window_page_size
         cap = int(self.remaining_window_tokens) - headroom
         return max(0, cap // self.page_size * self.page_size)
 
