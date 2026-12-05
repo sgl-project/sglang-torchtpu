@@ -65,7 +65,9 @@ def install(vae) -> None:
         state = FlatDecodeState(
             self,
             plan,
-            plan_waves(len(plan.units), plan.tiles_per_clip, world),
+            plan_waves(
+                len(plan.units), plan.tiles_per_clip, world, _output_rank(group)
+            ),
             rank,
             lambda tensor: group.all_gather(tensor, separate_tensors=True),
             batch=decode_batch_units(self),
@@ -91,6 +93,16 @@ def install(vae) -> None:
     vae.decode_temporal = types.MethodType(decode_temporal, vae)
     vae._run_tile_tasks = types.MethodType(_run_tile_tasks, vae)
     vae._all_gather_tiled_results = types.MethodType(_all_gather_tiled_results, vae)
+
+
+def _output_rank(group) -> int | None:
+    """The rank of ``group`` that writes the MP4: the replica's rank 0."""
+    from sglang.multimodal_gen.runtime import distributed
+
+    if not distributed.model_parallel_is_initialized():
+        return None
+    owner = distributed.get_replica_group().ranks[0]
+    return group.ranks.index(owner) if owner in group.ranks else None
 
 
 @dataclasses.dataclass
@@ -188,10 +200,16 @@ class Wave:
         ]
 
 
-def plan_waves(num_units: int, tiles_per_clip: int, world: int) -> list[Wave]:
+def plan_waves(
+    num_units: int, tiles_per_clip: int, world: int, out_rank: int | None = None
+) -> list[Wave]:
     """The gather waves of a flat decode: ``world * ceil(tiles_per_clip /
     world)`` units each (about a clip), dealt in turn over every rank; a tail
-    shorter than one unit a rank joins the wave before it."""
+    shorter than one unit a rank joins the wave before it.
+
+    ``out_rank`` also writes the MP4. It hands one unit of each wave before
+    the last (wave 0 last) to the last wave's free slots while there are any
+    and every clip still completes in its wave, so no wave gets wider."""
     if world < 2 or num_units < world:
         raise ValueError(f"{num_units} units cannot be dealt over {world} ranks")
     step = world * math.ceil(tiles_per_clip / world)
@@ -200,11 +218,38 @@ def plan_waves(num_units: int, tiles_per_clip: int, world: int) -> list[Wave]:
     if len(regular) > 1 and regular[-1][1] - regular[-1][0] < world:
         tail = regular.pop()
         regular[-1] = (regular[-1][0], tail[1])
-    waves = []
-    for lo, hi in regular:
-        size = hi - lo
-        counts = tuple(size // world + int(r < size % world) for r in range(world))
-        waves.append(Wave(lo, hi, counts))
+    sizes = [hi - lo for lo, hi in regular]
+    waves = _waves(sizes, world)
+    if out_rank is None or len(waves) < 2:
+        return waves
+    free = max(waves[-1].counts) * world - sizes[-1]
+    order = [*range(1, len(waves) - 1), 0]
+    lighter = [i for i in order if waves[i].counts[out_rank] > 1][:free]
+    sizes[-1] += len(lighter)
+    for i in lighter:
+        sizes[i] -= 1
+    shed = _waves(sizes, world, out_rank, lighter)
+    clip_ends = range(tiles_per_clip - 1, num_units, tiles_per_clip)
+
+    def completing(plan):
+        return [
+            next(i for i, w in enumerate(plan) if end < w.stop) for end in clip_ends
+        ]
+
+    return shed if completing(shed) == completing(waves) else waves
+
+
+def _waves(sizes, world, out_rank=None, lighter=()) -> list[Wave]:
+    """Waves of ``sizes`` dealt evenly, ``out_rank`` one unit short in ``lighter``."""
+    waves, start = [], 0
+    for i, size in enumerate(sizes):
+        if i in lighter:
+            counts = [(size + 1) // world] * world
+            counts[out_rank] -= 1
+        else:
+            counts = [size // world + int(r < size % world) for r in range(world)]
+        waves.append(Wave(start, start + size, tuple(counts)))
+        start += size
     return waves
 
 
