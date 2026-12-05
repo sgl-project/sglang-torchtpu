@@ -2603,14 +2603,11 @@ def _run_rpad_vmem_core(
             dst = bkv_vmem_ref.at[slot, pl.ds(0, n_pages)]
             pltpu.make_async_copy(dst, dst, bkv_sems.at[slot]).wait()
 
-    def _quest_score_to_row(seq_pg_base, valid_pgs, q_row_start, n_seqs_q, max_n_seqs_q: int, sublane_idx: int):
-        """DMAs k_summary for valid_pgs, scores Q_pn @ K_mm.T with std_norm, and writes row max into sublane_idx."""
+    def _quest_start_kmm_dma(slot, seq_pg_base, valid_pgs):
+        """Starts async HBM->VMEM DMA of k_summary for valid_pgs into quest_kmm_vmem_ref[slot]."""
         if not has_quest:
             return
-        q_buf_pg = quest_kmm_vmem_ref.shape[0]
-        n_sub_q = quest_kmm_vmem_ref.shape[1]
         n_phys_kmm = k_summary_hbm_ref.shape[0]
-
         if interpret_mode:
             @pl.loop(0, valid_pgs)
             def _kmm_start(pi):
@@ -2621,8 +2618,8 @@ def _run_rpad_vmem_core(
                 )
                 pltpu.make_async_copy(
                     k_summary_hbm_ref.at[pl.ds(pg, 1)],
-                    quest_kmm_vmem_ref.at[pl.ds(pi, 1)],
-                    quest_dma_sem.at[0],
+                    quest_kmm_vmem_ref.at[slot, pl.ds(pi, 1)],
+                    quest_dma_sem.at[slot],
                 ).start()
         else:
             def _cond_kmm(i):
@@ -2635,26 +2632,85 @@ def _run_rpad_vmem_core(
                     n_phys_kmm - 1,
                 )
 
-                def _ext_kmm(run):
-                    nxt_idx = jnp.clip(seq_pg_base + i + run, 0, num_page_indices - 1)
-                    return (
-                        (i + run < valid_pgs)
-                        & (pg0 + run < n_phys_kmm)
-                        & (page_indices_ref[nxt_idx] == pg0 + run)
+                base_i = jnp.minimum(seq_pg_base + i, num_page_indices - 1)
+                max_run = jnp.minimum(
+                    jnp.minimum(valid_pgs - i, n_phys_kmm - pg0),
+                    num_page_indices - base_i,
+                )
+
+                def _cond_blk(r):
+                    return lax.cond(
+                        r + 32 <= max_run,
+                        lambda r_: (
+                            (page_indices_ref[base_i + r_] == pg0 + r_)
+                            & (page_indices_ref[base_i + r_ + 1] == pg0 + r_ + 1)
+                            & (page_indices_ref[base_i + r_ + 2] == pg0 + r_ + 2)
+                            & (page_indices_ref[base_i + r_ + 3] == pg0 + r_ + 3)
+                            & (page_indices_ref[base_i + r_ + 4] == pg0 + r_ + 4)
+                            & (page_indices_ref[base_i + r_ + 5] == pg0 + r_ + 5)
+                            & (page_indices_ref[base_i + r_ + 6] == pg0 + r_ + 6)
+                            & (page_indices_ref[base_i + r_ + 7] == pg0 + r_ + 7)
+                            & (page_indices_ref[base_i + r_ + 8] == pg0 + r_ + 8)
+                            & (page_indices_ref[base_i + r_ + 9] == pg0 + r_ + 9)
+                            & (page_indices_ref[base_i + r_ + 10] == pg0 + r_ + 10)
+                            & (page_indices_ref[base_i + r_ + 11] == pg0 + r_ + 11)
+                            & (page_indices_ref[base_i + r_ + 12] == pg0 + r_ + 12)
+                            & (page_indices_ref[base_i + r_ + 13] == pg0 + r_ + 13)
+                            & (page_indices_ref[base_i + r_ + 14] == pg0 + r_ + 14)
+                            & (page_indices_ref[base_i + r_ + 15] == pg0 + r_ + 15)
+                            & (page_indices_ref[base_i + r_ + 16] == pg0 + r_ + 16)
+                            & (page_indices_ref[base_i + r_ + 17] == pg0 + r_ + 17)
+                            & (page_indices_ref[base_i + r_ + 18] == pg0 + r_ + 18)
+                            & (page_indices_ref[base_i + r_ + 19] == pg0 + r_ + 19)
+                            & (page_indices_ref[base_i + r_ + 20] == pg0 + r_ + 20)
+                            & (page_indices_ref[base_i + r_ + 21] == pg0 + r_ + 21)
+                            & (page_indices_ref[base_i + r_ + 22] == pg0 + r_ + 22)
+                            & (page_indices_ref[base_i + r_ + 23] == pg0 + r_ + 23)
+                            & (page_indices_ref[base_i + r_ + 24] == pg0 + r_ + 24)
+                            & (page_indices_ref[base_i + r_ + 25] == pg0 + r_ + 25)
+                            & (page_indices_ref[base_i + r_ + 26] == pg0 + r_ + 26)
+                            & (page_indices_ref[base_i + r_ + 27] == pg0 + r_ + 27)
+                            & (page_indices_ref[base_i + r_ + 28] == pg0 + r_ + 28)
+                            & (page_indices_ref[base_i + r_ + 29] == pg0 + r_ + 29)
+                            & (page_indices_ref[base_i + r_ + 30] == pg0 + r_ + 30)
+                            & (page_indices_ref[base_i + r_ + 31] == pg0 + r_ + 31)
+                        ),
+                        lambda r_: jnp.bool_(False),
+                        r,
                     )
 
-                run = lax.while_loop(_ext_kmm, lambda r: r + jnp.int32(1), jnp.int32(1))
+                run = lax.while_loop(_cond_blk, lambda r: r + jnp.int32(32), jnp.int32(1))
+
+                def _ext_kmm(r):
+                    return lax.cond(
+                        r < max_run,
+                        lambda r_: page_indices_ref[base_i + r_] == pg0 + r_,
+                        lambda r_: jnp.bool_(False),
+                        r,
+                    )
+
+                run = lax.while_loop(_ext_kmm, lambda r: r + jnp.int32(1), run)
                 pltpu.make_async_copy(
                     k_summary_hbm_ref.at[pl.ds(pg0, run)],
-                    quest_kmm_vmem_ref.at[pl.ds(i, run)],
-                    quest_dma_sem.at[0],
+                    quest_kmm_vmem_ref.at[slot, pl.ds(i, run)],
+                    quest_dma_sem.at[slot],
                 ).start()
                 return i + run
 
             lax.while_loop(_cond_kmm, _body_kmm, jnp.int32(0))
 
-        dst_kmm = quest_kmm_vmem_ref.at[pl.ds(0, valid_pgs)]
-        pltpu.make_async_copy(dst_kmm, dst_kmm, quest_dma_sem.at[0]).wait()
+    def _quest_score_kmm_slot(
+        slot, valid_pgs, q_row_start, n_seqs_q, max_n_seqs_q: int, sublane_idx: int,
+        *, write_vmem: bool = True,
+    ):
+        """Waits on quest_dma_sem[slot], scores Q_pn @ K_mm.T with std_norm, and optionally writes sublane_idx."""
+        if not has_quest:
+            return None
+        q_buf_pg = quest_kmm_vmem_ref.shape[1]
+        n_sub_q = quest_kmm_vmem_ref.shape[2]
+
+        dst_kmm = quest_kmm_vmem_ref.at[slot, pl.ds(0, valid_pgs)]
+        pltpu.make_async_copy(dst_kmm, dst_kmm, quest_dma_sem.at[slot]).wait()
 
         inv_v = jnp.float32(1.0) / jnp.maximum(valid_pgs.astype(jnp.float32), jnp.float32(1.0))
         chunk_seqs = 1 if max_n_seqs_q <= 1 else max(1, min(max_n_seqs_q, 128 // q_head_rows))
@@ -2670,7 +2726,7 @@ def _run_rpad_vmem_core(
             q_pn = jnp.concatenate([jnp.maximum(q_blk, 0.0), jnp.minimum(q_blk, 0.0)], axis=1)
             sc = None
             for si in range(n_sub_q):
-                k_c = quest_kmm_vmem_ref[:, si, :]
+                k_c = quest_kmm_vmem_ref[slot, :, si, :]
                 sc_si = jnp.matmul(q_pn, k_c.T, preferred_element_type=jnp.float32)
                 sc = sc_si if sc is None else jnp.maximum(sc, sc_si)
             p_col = lax.broadcasted_iota(jnp.int32, sc.shape, 1) < valid_pgs
@@ -2699,16 +2755,30 @@ def _run_rpad_vmem_core(
                 )
             row_acc = lax.fori_loop(0, n_q_chunks, _q_chk_body, row_acc)
 
-        r_mask = lax.broadcasted_iota(jnp.int32, (8, q_buf_pg), 0) == sublane_idx
-        quest_sc_vmem_ref[:, :] = jnp.where(
-            r_mask, jnp.broadcast_to(row_acc, (8, q_buf_pg)), quest_sc_vmem_ref[:, :]
+        if write_vmem:
+            r_mask = lax.broadcasted_iota(jnp.int32, (8, q_buf_pg), 0) == sublane_idx
+            quest_sc_vmem_ref[:, :] = jnp.where(
+                r_mask, jnp.broadcast_to(row_acc, (8, q_buf_pg)), quest_sc_vmem_ref[:, :]
+            )
+        return row_acc
+
+    def _quest_score_to_row(
+        seq_pg_base, valid_pgs, q_row_start, n_seqs_q, max_n_seqs_q: int, sublane_idx: int,
+        *, write_vmem: bool = True,
+    ):
+        """DMAs k_summary for valid_pgs, scores Q_pn @ K_mm.T with std_norm, and writes row max into sublane_idx."""
+        if not has_quest:
+            return None
+        _quest_start_kmm_dma(0, seq_pg_base, valid_pgs)
+        return _quest_score_kmm_slot(
+            0, valid_pgs, q_row_start, n_seqs_q, max_n_seqs_q, sublane_idx, write_vmem=write_vmem
         )
 
-    def _quest_bisect_and_pack(valid_pgs_8):
+    def _quest_bisect_and_pack(valid_pgs_8, raw_sc=None):
         """Runs 10-step parallel VPU bisection across 8 sublanes and packs 32-bit selection masks into quest_words_vmem_ref."""
         if not has_quest:
             return
-        q_buf_pg = quest_kmm_vmem_ref.shape[0]
+        q_buf_pg = quest_kmm_vmem_ref.shape[1]
         top_k = cfg.quest_top_k
         n_sink_q = min(2, top_k)
         n_tail_q = min(4, max(top_k - n_sink_q, 0))
@@ -2716,7 +2786,8 @@ def _run_rpad_vmem_core(
 
         lanes = lax.broadcasted_iota(jnp.int32, (8, q_buf_pg), 1)
         valid_mid = (lanes >= n_sink_q) & (lanes < (valid_pgs_8 - n_tail_q))
-        raw_sc = quest_sc_vmem_ref[:, :]
+        if raw_sc is None:
+            raw_sc = quest_sc_vmem_ref[:, :]
         mid_sc = jnp.where(valid_mid, raw_sc, jnp.float32(-1e9))
         hi0 = jnp.max(mid_sc, axis=1, keepdims=True)
         lo0 = jnp.min(jnp.where(valid_mid, raw_sc, jnp.float32(1e9)), axis=1, keepdims=True)
@@ -2802,7 +2873,7 @@ def _run_rpad_vmem_core(
         """Extracts sink + bisect-packed middle + tail physical page IDs for sublane_idx into SMEM."""
         if not has_quest:
             return
-        q_buf_pg = quest_kmm_vmem_ref.shape[0]
+        q_buf_pg = quest_kmm_vmem_ref.shape[1]
         n_words = q_buf_pg // 32
         top_k = cfg.quest_top_k
         n_sink_q = min(2, top_k)
@@ -2830,7 +2901,7 @@ def _run_rpad_vmem_core(
         """Selects top-K physical pages for a single sequence or shared group via bisection + bit-pack."""
         if not has_quest:
             return
-        q_buf_pg = quest_kmm_vmem_ref.shape[0]
+        q_buf_pg = quest_kmm_vmem_ref.shape[1]
         quest_sc_vmem_ref[:, :] = jnp.full((8, q_buf_pg), jnp.float32(-1e9), dtype=jnp.float32)
         _quest_score_to_row(seq_pg_base, valid_pgs, q_row_start, n_seqs_q, max_n_seqs_q, 0)
         _quest_bisect_and_pack(jnp.broadcast_to(valid_pgs, (8, q_buf_pg)))
@@ -5153,30 +5224,55 @@ def _run_rpad_vmem_core(
         if use_quest_rg:
             @pl.loop(0, cdiv(n_seqs, 8))
             def _quest_rg_prep8(bi):
-                q_buf_pg = quest_kmm_vmem_ref.shape[0]
-                quest_sc_vmem_ref[:, :] = jnp.full((8, q_buf_pg), jnp.float32(-1e9), dtype=jnp.float32)
+                q_buf_pg = quest_kmm_vmem_ref.shape[1]
+                _, act0, _, _, _, tpg0, pb0 = seq_info(base_seq + bi * 8)
+                need0 = (bi * 8 < n_seqs) & act0 & (tpg0 > cfg.quest_top_k)
 
-                def _score_sub_body(s_sub, vpg_acc):
+                @pl.when(need0)
+                def _start_s0():
+                    _quest_start_kmm_dma(0, pb0, tpg0)
+
+                def _score_sub_body(s_sub, st):
+                    sc_acc, vpg_acc = st
                     idx_s = bi * 8 + s_sub
                     seq = base_seq + idx_s
                     q_r, act_raw, _, _, _, tpg_raw, pb = seq_info(seq)
                     need_q = (idx_s < n_seqs) & act_raw & (tpg_raw > cfg.quest_top_k)
+                    cur_slot = s_sub & 1
 
-                    @pl.when(need_q)
-                    def _run_q_score():
-                        _quest_score_to_row(pb, tpg_raw, q_r, 1, 1, s_sub)
+                    @pl.when(s_sub + 1 < 8)
+                    def _prefetch_nxt():
+                        nxt_idx = idx_s + 1
+                        _, act_n, _, _, _, tpg_n, pb_n = seq_info(base_seq + nxt_idx)
+                        need_n = (nxt_idx < n_seqs) & act_n & (tpg_n > cfg.quest_top_k)
 
+                        @pl.when(need_n)
+                        def _start_sn():
+                            _quest_start_kmm_dma(cur_slot ^ 1, pb_n, tpg_n)
+
+                    row_s = lax.cond(
+                        need_q,
+                        lambda _: _quest_score_kmm_slot(cur_slot, tpg_raw, q_r, 1, 1, s_sub, write_vmem=False),
+                        lambda _: jnp.full((1, q_buf_pg), jnp.float32(-1e9), dtype=jnp.float32),
+                        None,
+                    )
                     r_iota_8 = lax.broadcasted_iota(jnp.int32, (8, q_buf_pg), 0)
-                    return jnp.where(
-                        r_iota_8 == s_sub,
-                        jnp.where(need_q, tpg_raw, jnp.int32(0)),
-                        vpg_acc,
+                    r_m = r_iota_8 == s_sub
+                    return (
+                        jnp.where(r_m, jnp.broadcast_to(row_s, (8, q_buf_pg)), sc_acc),
+                        jnp.where(r_m, jnp.where(need_q, tpg_raw, jnp.int32(0)), vpg_acc),
                     )
 
-                vpg_8 = lax.fori_loop(
-                    0, 8, _score_sub_body, jnp.full((8, q_buf_pg), jnp.int32(0), dtype=jnp.int32)
+                sc_8, vpg_8 = lax.fori_loop(
+                    0,
+                    8,
+                    _score_sub_body,
+                    (
+                        jnp.full((8, q_buf_pg), jnp.float32(-1e9), dtype=jnp.float32),
+                        jnp.full((8, q_buf_pg), jnp.int32(0), dtype=jnp.int32),
+                    ),
                 )
-                _quest_bisect_and_pack(vpg_8)
+                _quest_bisect_and_pack(vpg_8, raw_sc=sc_8)
 
                 n_words = q_buf_pg // 32
                 top_k = cfg.quest_top_k
@@ -8623,12 +8719,13 @@ def run_decode_fast_rpa(
         )
         if has_k_summary:
             quest_buf_pg = align_to(pages_per_seq, 128)
+            n_kmm_slots = 1 if sh_grp > 0 else 2
             scratch_shapes.extend(
                 [
-                    pltpu.VMEM((quest_buf_pg, k_sum_in.shape[1], 256), k_sum_in.dtype),
+                    pltpu.VMEM((n_kmm_slots, quest_buf_pg, k_sum_in.shape[1], 256), k_sum_in.dtype),
                     pltpu.VMEM((8, quest_buf_pg), jnp.float32),
                     pltpu.VMEM((8, 128), jnp.int32),
-                    pltpu.SemaphoreType.DMA((1,)),
+                    pltpu.SemaphoreType.DMA((n_kmm_slots,)),
                 ]
             )
 
