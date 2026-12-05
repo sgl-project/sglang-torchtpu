@@ -74,6 +74,38 @@ class TestFlywheelServerArgs(CustomTestCase):
 
         self.assertIs(_mha_kv_pool_cls("flywheel"), TpuFlywheelKVPool)
 
+    def test_mla_model_check(self):
+        # flywheel's MLA kernels fix the latent at 512 + 64 and the query heads
+        # per rank; DSA models need the sparse kernels.
+        from unittest import mock
+
+        from sglang_tpu.attention_flywheel_mla import check_flywheel_mla_model
+
+        def problems(*, arch="DeepseekV2ForCausalLM", rank=512, rope=64, heads=16):
+            model_config = types.SimpleNamespace(
+                hf_config={"architectures": [arch], "index_topk": 2048},
+                kv_lora_rank=rank,
+                qk_rope_head_dim=rope,
+                get_num_attention_heads=lambda tp: heads // tp,
+            )
+            runner = types.SimpleNamespace(model_config=model_config)
+            parallel = types.SimpleNamespace(attn_tp_size=2)
+            with mock.patch(
+                "sglang.srt.runtime_context.get_parallel", return_value=parallel
+            ):
+                return check_flywheel_mla_model(runner)
+
+        self.assertEqual(problems(), [])
+        self.assertEqual(problems(rope=0), [])  # NoPE: a zero placeholder rope
+        for overrides, message in (
+            ({"arch": "DeepseekV32ForCausalLM"}, "sparse"),
+            ({"rank": 256}, "kv_lora_rank 256"),
+            ({"rope": 32}, "qk_rope_head_dim 32"),
+            ({"heads": 8}, "4 query heads per rank"),
+        ):
+            with self.subTest(overrides=overrides):
+                self.assertTrue(any(message in p for p in problems(**overrides)))
+
     def test_startup_imports_no_flywheel_tpu(self):
         # The launcher validates server args, and CPU hosts import the plugin,
         # without flywheel_tpu or JAX; only constructing the backend loads them.
