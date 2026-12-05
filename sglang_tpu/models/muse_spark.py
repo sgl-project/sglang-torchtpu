@@ -8301,9 +8301,9 @@ class MuseSparkTextModel(nn.Module):
                 and can_prune_exit
                 and layer_idx == self.end_layer - 1
                 and exit_last_index is not None
-                and exit_last_index.shape[0] <= 128
+                and exit_last_index.shape[0] <= 256
                 and stream.ndim == 2
-                and stream.shape[0] > 128
+                and stream.shape[0] > (128 if exit_last_index.shape[0] <= 128 else 256)
             ):
                 pruned_stream = self._maybe_forward_l61_pruned(
                     self.layers[layer_idx],
@@ -8561,8 +8561,7 @@ class MuseSparkTextModel(nn.Module):
         qkv_w = getattr(attn.qkv_proj, "weight", None)
         gate_w = getattr(attn.gate_proj, "weight", None)
         if (
-            attn.num_heads != 16
-            or attn.num_kv_heads != 2
+            (attn.num_heads, attn.num_kv_heads) not in ((16, 2), (8, 1))
             or attn.head_dim != 64
             or attn.attn.k_scale_float not in (None, 1.0)
             or attn.attn.v_scale_float not in (None, 1.0)
@@ -8600,9 +8599,10 @@ class MuseSparkTextModel(nn.Module):
 
         t_total = stream.shape[0]
         bs = exit_last_index.shape[0]
+        pad_bs = 128 if bs <= 128 else 256
         mlp_batches = getattr(layer.mlp, "_fused_decode_batches", ())
         bs_pad_mlp = next(
-            (b for b in (16, 32, 64, 128) if b >= bs and b in mlp_batches), None
+            (b for b in (16, 32, 64, 128, 256) if b >= bs and b in mlp_batches), None
         )
         if getattr(layer.mlp, "_fused_decode_op", None) is None or bs_pad_mlp is None:
             return None
@@ -8633,13 +8633,15 @@ class MuseSparkTextModel(nn.Module):
         ext_lens = forward_batch.extend_seq_lens
         active = ext_lens > 0
         eff_idx = torch.where(active, exit_last_index, 0).clamp(0, t_total - 1)
-        idx_128 = torch.nn.functional.pad(eff_idx.long(), (0, 128 - bs))
-        q_128 = q.index_select(0, idx_128).view(128, attn.num_heads, attn.head_dim)
+        idx_128 = torch.nn.functional.pad(eff_idx.long(), (0, pad_bs - bs))
+        q_128 = q.index_select(0, idx_128).view(pad_bs, attn.num_heads, attn.head_dim)
         k_128 = k_fp8.index_select(0, idx_128)
         v_128 = v_fp8.index_select(0, idx_128)
         q_packed, _, _ = _pack_qkv_heads(q_128, k_128, v_128, attn.num_kv_heads)
+        if attn.num_kv_heads == 1:
+            q_packed = torch.nn.functional.pad(q_packed, (0, attn.head_dim))
         q_packed = q_packed.reshape(
-            1, 128, attn.num_heads // 2, 2, attn.num_kv_heads * attn.head_dim
+            1, pad_bs, attn.num_heads // 2, 2, 128
         )
         kv_128 = kv_packed.index_select(0, idx_128)
         gate_128 = gate.index_select(0, idx_128)
@@ -8661,6 +8663,7 @@ class MuseSparkTextModel(nn.Module):
             swa_page_indices=md.swa_page_indices,
             swa_group_page_indices=md.swa_group_page_indices,
             distribution=dist_pruned,
+            decode_pruned=True,
         )
         out_128 = be.forward_prepared(
             q_packed, kv_128, attn.attn, forward_batch, chunk_meta=pruned_meta
@@ -8669,8 +8672,8 @@ class MuseSparkTextModel(nn.Module):
         gated = torch.sigmoid(gate_128) * attn_out
         attn_proj = attn._forward_o_proj(gated, forward_batch)
         valid_mask_128 = (
-            (torch.arange(128, device=attn_proj.device) < bs)
-            & torch.nn.functional.pad(active, (0, 128 - bs))
+            (torch.arange(pad_bs, device=attn_proj.device) < bs)
+            & torch.nn.functional.pad(active, (0, pad_bs - bs))
         ).unsqueeze(1)
         attn_proj = torch.where(valid_mask_128, attn_proj, 0)
         residual_128 = layer.post_attention_residual_gate(

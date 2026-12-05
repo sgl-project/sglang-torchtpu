@@ -169,6 +169,7 @@ def _invoke_v3_kernel(
     kv_pack_bd4=False,
     topk_slices_override=None,
     k_summary=None,
+    l61_decode_fast=False,
 ):
     extra = {}
     long_prefill_tiles = False
@@ -274,8 +275,15 @@ def _invoke_v3_kernel(
             or bool(df_raw_toks & {"multiq", "verify"})
         )
     )
-    if allow_df_dq and (df_raw or need_fused_post):
-        df_val = df_raw or "w7"
+    if l61_decode_fast or (allow_df_dq and (df_raw or need_fused_post)):
+        if l61_decode_fast and not df_raw:
+            df_val = (
+                "tp16,w8,ring4k,c4096,pbf16,noadapt"
+                if (use_bd4 or is_tp16_q)
+                else "w8,ring4k,c4096,pbf16,noadapt"
+            )
+        else:
+            df_val = df_raw or "w7"
         w7_dec_env = getattr(envs, "SGLANG_TPU_RPA_V3_DECODE_FAST_W7", None)
         if (
             w7_dec_env is not None
@@ -307,10 +315,20 @@ def _invoke_v3_kernel(
             quest_top_k = (
                 int(quest_top_k_env.get()) if quest_top_k_env is not None else 0
             )
+            quest_subpage = None
+            if l61_decode_fast and quest_top_k <= 0:
+                pq_env = getattr(envs, "SGLANG_TPU_RPA_V3_PREFILL_TOPK_QUEST", None)
+                gk_env = getattr(envs, "SGLANG_TPU_RPA_V3_PREFILL_TOPK_GLOBAL_K", None)
+                if pq_env is not None and pq_env.get() and gk_env is not None:
+                    quest_top_k = int(gk_env.get())
+                    quest_subpage = (
+                        getattr(k_summary, "ndim", 0) == 3 and k_summary.shape[1] == 4
+                    )
             df_val = _with_quest_rpa_mode(
                 df_val,
                 is_swa=(sliding_window is not None),
                 quest_top_k=quest_top_k,
+                quest_subpage=quest_subpage,
             )
         extra["_decode_fast"] = df_val
     probe_env = getattr(envs, "SGLANG_TPU_RPA_V3_DECODE_PROBE", None)
@@ -1514,6 +1532,37 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
         else:
             self._decode_prepared_op = None
             self._decode_prepared_gated_op = None
+        l61_prune_env = getattr(envs, "SGLANG_TPU_MUSE_L61_PRUNE", None)
+        if (
+            self._dcp == 1
+            and (pack > 1 or is_tp16_sq_pool)
+            and l61_prune_env is not None
+            and l61_prune_env.get()
+        ):
+            l61_pack = -2 if is_tp16_sq_pool else pack
+            l61_base = (
+                _fused_out_spec(l61_pack)
+                if (
+                    self._fused_out_op is not None
+                    or want_decode_fused_out
+                    or is_tp16_sq_pool
+                )
+                else RPA_V3_SPEC
+            )
+            if is_tp16_sq_pool:
+                l61_base = _tp16_prepared_spec(l61_base)
+            l61_spec = _wrap_bd4(_prepared_spec(_skip_mixed_spec(l61_base)))
+            l61_spec = dataclasses.replace(
+                l61_spec,
+                op_name=f"{l61_spec.op_name}_l61",
+                invoke_kernel=functools.partial(
+                    l61_spec.invoke_kernel, l61_decode_fast=True
+                ),
+                out_head_pack=2,
+            )
+            self._l61_decode_op = _build_pallas_kernel_op(l61_spec)
+        else:
+            self._l61_decode_op = None
         a1_rpa_layout_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_A1_RPA_LAYOUT", None)
         a3_rpa_out_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_A3_RPA_OUT", None)
         rpa_a3_layout_env = getattr(envs, "SGLANG_TPU_RPA_V3_PREFILL_A3_LAYOUT", None)
@@ -1916,25 +1965,58 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
             page_indices = self._layer_page_indices(layer.layer_id, is_swa_layer=is_swa)
             kv_lens = self._kv_lens(forward_batch)
             decode_query_size = md.decode_query_size
-        k_summary = (
-            None
-            if is_swa or kv_layer_idx is not None
-            else _quest_k_summary_operand(self.token_to_kv_pool, layer.layer_id)
+        l61_op = getattr(self, "_l61_decode_op", None)
+        bd4 = bool(getattr(self, "_kv_pack_bd4", False))
+        dense2 = (not bd4) and bool(getattr(self, "_kv_pack_dense2", False))
+        phys_rows = (
+            kv_cache.shape[2] if kv_layer_idx is not None else kv_cache.shape[1]
         )
-        ksum_op = (
-            _get_pallas_kernel_ksum_op(op) if k_summary is not None else None
+        logical_page_size = phys_rows * (4 if bd4 else (2 if dense2 else 1))
+        pages_per_seq = page_indices.shape[0] // max(int(kv_lens.shape[0]), 1)
+        use_l61_decode = (
+            bool(getattr(chunk_meta, "decode_pruned", False))
+            and not is_swa
+            and a3_out_norm_eps is None
+            and a3_out_fp8_mult is None
+            and l61_op is not None
+            and q.ndim == 5
+            and q.shape[-1] == 128
+            and int(kv_lens.shape[0]) >= 8
+            and pages_per_seq * logical_page_size > 32768
+        )
+        if use_l61_decode:
+            b_dec = int(kv_lens.shape[0])
+            q_in = q[:, :b_dec] if b_dec < num_tokens else q
+            kv_in = kv[:b_dec] if b_dec < num_tokens else kv
+            dist_in = torch.stack(
+                (md.distribution[2], md.distribution[2], md.distribution[2])
+            )
+            eff_op = l61_op
+            num_out_tokens = q_in.shape[1]
+        else:
+            q_in = q
+            kv_in = kv
+            dist_in = md.distribution
+            eff_op = op
+            num_out_tokens = num_tokens
+        ksum_op, k_summary = _quest_ksum_op_and_operand(
+            eff_op,
+            self.token_to_kv_pool,
+            layer.layer_id,
+            is_swa_layer=is_swa,
+            kv_layer_idx=kv_layer_idx,
         )
         if ksum_op is not None:
             out = ksum_op(
-                q,
-                kv,
-                kv,  # unused (values)
+                q_in,
+                kv_in,
+                kv_in,  # unused (values)
                 kv_cache,
                 kv_lens,
                 page_indices,
                 md.cu_q_lens,
                 md.cu_kv_lens,
-                md.distribution,
+                dist_in,
                 None,
                 float(layer.scaling),
                 sliding_window,
@@ -1947,16 +2029,16 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
                 k_summary=k_summary,
             )
         else:
-            out = op(
-                q,
-                kv,
-                kv,  # unused (values)
+            out = eff_op(
+                q_in,
+                kv_in,
+                kv_in,  # unused (values)
                 kv_cache,
                 kv_lens,
                 page_indices,
                 md.cu_q_lens,
                 md.cu_kv_lens,
-                md.distribution,
+                dist_in,
                 None,
                 float(layer.scaling),
                 sliding_window,
@@ -1968,16 +2050,20 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
                 layer_idx=kv_layer_idx,
             )
         if out.ndim == 2 and out.shape == (
-            num_tokens,
+            num_out_tokens,
             layer.tp_q_head_num * layer.qk_head_dim,
         ):
-            return out
-        out = out.reshape(num_tokens, layer.tp_q_head_num, -1)
-        if out.shape[-1] != layer.qk_head_dim:
-            out = _unpack_out_heads(
-                out, out.shape[-1] // layer.qk_head_dim, layer.qk_head_dim
-            )
-        return out.reshape(num_tokens, layer.tp_q_head_num * layer.qk_head_dim)
+            res = out
+        else:
+            out = out.reshape(num_out_tokens, layer.tp_q_head_num, -1)
+            if out.shape[-1] != layer.qk_head_dim:
+                out = _unpack_out_heads(
+                    out, out.shape[-1] // layer.qk_head_dim, layer.qk_head_dim
+                )
+            res = out.reshape(num_out_tokens, layer.tp_q_head_num * layer.qk_head_dim)
+        if num_out_tokens < num_tokens:
+            res = torch.nn.functional.pad(res, (0, 0, 0, num_tokens - num_out_tokens))
+        return res
 
     def can_forward_decode_prepared(self, layer, forward_batch) -> bool:
         """True when decode (or opted-in verify) can consume D4's prepared Q and merged FP8 KV."""

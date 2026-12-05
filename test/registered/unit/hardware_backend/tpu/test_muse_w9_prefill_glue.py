@@ -3514,7 +3514,7 @@ def test_w16_l61_moe_spmd_entry_exit_and_pruned_layer_routing():
     )
     ext = torch.ones(bs, dtype=torch.int32) * 8
     exit_idx = torch.arange(bs, dtype=torch.int32)
-    with patch(
+    with mock.patch(
         "sglang_tpu.muse_prefill_kernels.integration.get_attn_backend",
         return_value=be,
     ):
@@ -3542,7 +3542,7 @@ def test_w16_l61_moe_spmd_entry_exit_and_pruned_layer_routing():
     pk.causal_chunk_spec = "256,512"
     pk.tp_rank = 1
     seen.update({"in": [], "moe": [], "out": [], "sum": 0})
-    with patch(
+    with mock.patch(
         "sglang_tpu.muse_prefill_kernels.integration.get_attn_backend",
         return_value=be,
     ):
@@ -8494,3 +8494,482 @@ def test_w63_standalone_decode_quest_wiring() -> None:
     ]
     assert len(rpa_calls) >= 2
     assert all(any(kw.arg == "k_summary" for kw in c.keywords) for c in rpa_calls)
+
+
+def test_w64_l61_pruned_rpad_routing_and_dynamo() -> None:
+    """pre-glue-w64: L61 pruned >32K routes via RPAd (+Quest when k_summary present), fullgraph=True."""
+    import dataclasses
+    from types import SimpleNamespace
+    import torch
+    from torch_tpu._internal import pallas as _torch_pallas
+
+    from sglang_tpu.attention_pallas_rpa_base import (
+        RpaKernelSpec,
+        _OP_CACHE,
+        _OP_TO_KSUM_OP,
+        _OP_TO_SPEC,
+        _build_pallas_kernel_op,
+    )
+    from sglang_tpu.attention_pallas_rpa_v3 import (
+        TpuPallasRpaV3AttnBackend,
+        _invoke_v3_kernel,
+    )
+    from sglang_tpu.muse_prefill_kernels.causal_chunk_stream import ChunkRpaMetaTorch
+
+    from sglang_tpu.envs import envs as _tpu_envs
+
+    assert bool(_tpu_envs.SGLANG_TPU_MUSE_L61_PRUNE.get()) is False
+    assert bool(_tpu_envs.SGLANG_TPU_RPA_V3_PREFILL_TOPK_QUEST.get()) is False
+
+    # 1. ChunkRpaMetaTorch.decode_pruned defaults False and both L61 callers set True.
+    meta_def = ChunkRpaMetaTorch(
+        kv_lens=None,
+        cu_q_lens=None,
+        cu_kv_lens=None,
+        page_indices=None,
+        swa_page_indices=None,
+        swa_group_page_indices=None,
+        distribution=None,
+    )
+    assert meta_def.decode_pruned is False
+
+    # 2. _invoke_v3_kernel(l61_decode_fast=True) sets RPAd mode + questsub<GK> under PREFILL_TOPK_QUEST=1
+    #    while leaving non-L61 decode untouched when DECODE_QUEST_TOP_K=0.
+    q_tp16 = SimpleNamespace(shape=(1, 64, 4, 2, 128), dtype="bfloat16")
+    q_tp8 = SimpleNamespace(shape=(1, 64, 8, 2, 128), dtype="bfloat16")
+    kvc_dummy = SimpleNamespace(shape=(16, 512, 1, 4, 128), dtype="float8_e4m3fn")
+    arr_dummy = SimpleNamespace(shape=(64,), dtype="int32")
+    ks_n4 = SimpleNamespace(shape=(16, 4, 256), ndim=3, dtype="float8_e4m3fn")
+
+    def _run_l61_invoke(*, q_obj, df: str, dec_k: str, pre_q: str, pre_gk: str, ksum, l61: bool):
+        jax_rpa = mock.MagicMock(return_value=("o", "kv"))
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_RPA_V3_DECODE_FAST": df,
+                "SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": dec_k,
+                "SGLANG_TPU_RPA_V3_PREFILL_TOPK_QUEST": pre_q,
+                "SGLANG_TPU_RPA_V3_PREFILL_TOPK_GLOBAL_K": pre_gk,
+                "SGLANG_TPU_KV_PACK_BD4": "1" if q_obj is q_tp16 else "0",
+            },
+            clear=False,
+        ):
+            _invoke_v3_kernel(
+                jax_rpa,
+                queries=q_obj,
+                keys=kvc_dummy,
+                values=None,
+                kv_cache_fused=kvc_dummy,
+                kv_lens=arr_dummy,
+                page_indices=SimpleNamespace(shape=(8192,), dtype="int32"),
+                cu_q_lens=SimpleNamespace(shape=(65,), dtype="int32"),
+                cu_kv_lens=SimpleNamespace(shape=(65,), dtype="int32"),
+                distribution=SimpleNamespace(shape=(3,), dtype="int32"),
+                attention_sink=None,
+                sm_scale=0.125,
+                sliding_window=None,
+                soft_cap=None,
+                k_scale=1.0,
+                v_scale=1.0,
+                skip_mixed=True,
+                prepared_inputs=True,
+                kv_pack_bd4=(q_obj is q_tp16),
+                kv_pack_dense2=(q_obj is q_tp8),
+                k_summary=ksum,
+                l61_decode_fast=l61,
+            )
+        return jax_rpa.call_args.kwargs["_decode_fast"]
+
+    assert _run_l61_invoke(q_obj=q_tp16, df="", dec_k="0", pre_q="0", pre_gk="32", ksum=None, l61=True) == "tp16,w8,ring4k,c4096,pbf16,noadapt"
+    assert _run_l61_invoke(q_obj=q_tp8, df="", dec_k="0", pre_q="0", pre_gk="32", ksum=None, l61=True) == "w8,ring4k,c4096,pbf16,noadapt"
+    assert _run_l61_invoke(q_obj=q_tp16, df="tp16,w8,c4096,shared64,noadapt", dec_k="0", pre_q="1", pre_gk="32", ksum=ks_n4, l61=True) == "tp16,w8,c4096,shared64,noadapt,questsub32"
+    assert _run_l61_invoke(q_obj=q_tp16, df="tp16,w8,c4096,shared64,noadapt", dec_k="0", pre_q="1", pre_gk="32", ksum=ks_n4, l61=False) == "tp16,w8,c4096,shared64,noadapt"
+    assert _run_l61_invoke(q_obj=q_tp8, df="w8,c1024", dec_k="48", pre_q="0", pre_gk="0", ksum=ks_n4, l61=True) == "w8,c1024,quest48"
+
+    # 3. forward_prepared routes >32K decode_pruned=True to _l61_decode_op (sliced b_dec=64 -> padded 128,
+    #    [n_act, n_act, n_act] distribution) under torch.compile(fullgraph=True), while <=32K or SWA or
+    #    decode_pruned=False stays on _prepared_op.
+    orig_custom_op = torch.library.custom_op
+    calls: list[tuple[str, int, int, int, int]] = []
+
+    def _cpu_custom_op(name, *, mutates_args, device_types=None, **kw):
+        return orig_custom_op(name, mutates_args=mutates_args, device_types="cpu", **kw)
+
+    def _stub_cjk(fn, **kw):
+        is_ks = kw["name"].endswith("_ksum")
+
+        def _exec(*args):
+            q_a, kv_a, dist_a = args[0], args[3], args[8]
+            calls.append((kw["name"], int(q_a.shape[1]), int(dist_a[0]), int(dist_a[2]), int(is_ks)))
+            out_t = torch.ones((q_a.shape[1], 8, 64), dtype=torch.bfloat16).reshape(q_a.shape[1], 512)
+            return (out_t, kv_a, args[-1]) if is_ks else (out_t, kv_a)
+
+        return _exec
+
+    prep_spec = RpaKernelSpec(
+        op_name="sglang::test_w64_prep",
+        import_kernel=lambda: object(),
+        invoke_kernel=lambda fn, **kw: (kw["queries"], kw["kv_cache_fused"]),
+        prepared_inputs=True,
+        keep_values_when_prepared=False,
+        supports_attention_sink=False,
+        uses_cu_kv_lens=True,
+        out_head_pack=2,
+    )
+    l61_spec = dataclasses.replace(
+        prep_spec,
+        op_name="sglang::test_w64_prep_l61",
+    )
+    try:
+        with (
+            mock.patch.dict(os.environ, {"SGLANG_TPU_RPA_V3_PREFILL_TOPK_QUEST": "1"}, clear=False),
+            mock.patch.object(torch.library, "custom_op", side_effect=_cpu_custom_op),
+            mock.patch.object(_torch_pallas, "custom_jax_kernel", side_effect=_stub_cjk),
+        ):
+            prep_op = _build_pallas_kernel_op(prep_spec)
+            l61_op = _build_pallas_kernel_op(l61_spec)
+            kv_buf = torch.zeros((4, 512, 1, 4, 128), dtype=torch.float8_e4m3fn)
+            ks_buf = torch.zeros((4, 4, 256), dtype=torch.float8_e4m3fn)
+            md_base = SimpleNamespace(
+                cu_q_lens=torch.zeros((65,), dtype=torch.int32),
+                cu_kv_lens=torch.zeros((65,), dtype=torch.int32),
+                kv_lens=torch.full((64,), 65536, dtype=torch.int32),
+                page_indices=torch.zeros((8192,), dtype=torch.int32),  # 128 pps * 2048 = 256K > 32K
+                swa_page_indices=torch.zeros((256,), dtype=torch.int32),
+                swa_group_page_indices=None,
+                distribution=torch.tensor([0, 0, 16], dtype=torch.int32),
+                decode_query_size=1,
+            )
+            meta_l61_lc = ChunkRpaMetaTorch(
+                kv_lens=md_base.kv_lens,
+                cu_q_lens=md_base.cu_q_lens,
+                cu_kv_lens=md_base.cu_kv_lens,
+                page_indices=md_base.page_indices,
+                swa_page_indices=md_base.swa_page_indices,
+                swa_group_page_indices=None,
+                distribution=md_base.distribution,
+                decode_pruned=True,
+            )
+            meta_non_l61 = ChunkRpaMetaTorch(**{**meta_l61_lc._asdict(), "decode_pruned": False})
+            meta_short = ChunkRpaMetaTorch(
+                **{**meta_l61_lc._asdict(), "page_indices": torch.zeros((512,), dtype=torch.int32)}  # 8 pps * 2048 = 16K <= 32K
+            )
+            fb = SimpleNamespace()
+            layer_full = SimpleNamespace(
+                layer_id=61,
+                sliding_window_size=None,
+                logit_cap=0.0,
+                scaling=0.125,
+                tp_q_head_num=8,
+                tp_k_head_num=1,
+                qk_head_dim=64,
+                k_scale_float=None,
+                v_scale_float=None,
+            )
+            layer_swa = SimpleNamespace(**{**vars(layer_full), "layer_id": 60, "sliding_window_size": 2048})
+            be = SimpleNamespace(
+                token_to_kv_pool=SimpleNamespace(
+                    get_fused_kv_buffer=lambda _lid: kv_buf,
+                    get_quest_k_summary=lambda _lid: ks_buf,
+                ),
+                forward_metadata=md_base,
+                kv_cache_quant_dtype=torch.float8_e4m3fn,
+                _dcp=1,
+                _kv_pack_bd4=True,
+                _kv_pack_dense2=False,
+                _prepared_op=prep_op,
+                _l61_decode_op=l61_op,
+                _swa_layer_groups={},
+                _layer_topk_slices=lambda _l: None,
+                _layer_page_indices=lambda _lid, is_swa_layer=False: md_base.page_indices,
+                _kv_lens=lambda _fb: md_base.kv_lens,
+            )
+
+            @torch.compile(fullgraph=True, backend="eager")
+            def _compiled_l61(q_in, kv_in):
+                o_lc = TpuPallasRpaV3AttnBackend.forward_prepared(be, q_in, kv_in, layer_full, fb, chunk_meta=meta_l61_lc)
+                o_non = TpuPallasRpaV3AttnBackend.forward_prepared(be, q_in, kv_in, layer_full, fb, chunk_meta=meta_non_l61)
+                o_sh = TpuPallasRpaV3AttnBackend.forward_prepared(be, q_in, kv_in, layer_full, fb, chunk_meta=meta_short)
+                o_sw = TpuPallasRpaV3AttnBackend.forward_prepared(be, q_in, kv_in, layer_swa, fb, chunk_meta=meta_l61_lc)
+                return o_lc, o_non, o_sh, o_sw
+
+            q_128 = torch.zeros((1, 128, 4, 2, 128), dtype=torch.bfloat16)
+            kv_128 = torch.zeros((128, 1, 4, 128), dtype=torch.float8_e4m3fn)
+            with mock.patch.object(
+                _torch_pallas,
+                "custom_jax_kernel",
+                side_effect=AssertionError("lazy custom_jax_kernel inside Dynamo!"),
+            ):
+                o_lc, o_non, o_sh, o_sw = _compiled_l61(q_128, kv_128)
+            assert tuple(o_lc.shape) == (128, 512)
+            assert torch.all(o_lc[:64] == 1.0) and torch.all(o_lc[64:] == 0.0)
+            assert tuple(o_non.shape) == (128, 512)
+            assert tuple(o_sh.shape) == (128, 512)
+            assert tuple(o_sw.shape) == (128, 512)
+            assert calls == [
+                ("jax_sglang::test_w64_prep_l61_ksum", 64, 16, 16, 1),
+                ("jax_sglang::test_w64_prep_ksum", 128, 0, 16, 1),
+                ("jax_sglang::test_w64_prep_ksum", 128, 0, 16, 1),
+                ("jax_sglang::test_w64_prep", 128, 0, 16, 0),
+            ]
+            # 4. Flag-off check: _l61_decode_op=None (L61_PRUNE=0 default) routes identically to _prepared_op.
+            calls.clear()
+            be._l61_decode_op = None
+            o_off_lc = TpuPallasRpaV3AttnBackend.forward_prepared(
+                be, q_128, kv_128, layer_full, fb, chunk_meta=meta_l61_lc
+            )
+            o_off_non = TpuPallasRpaV3AttnBackend.forward_prepared(
+                be, q_128, kv_128, layer_full, fb, chunk_meta=meta_non_l61
+            )
+            assert torch.equal(o_off_lc, o_non) and torch.equal(o_off_non, o_non)
+            assert calls == [
+                ("jax_sglang::test_w64_prep_ksum", 128, 0, 16, 1),
+                ("jax_sglang::test_w64_prep_ksum", 128, 0, 16, 1),
+            ]
+    finally:
+        for base_name in (prep_spec.op_name, l61_spec.op_name):
+            for k in (base_name, f"{base_name}_ksum"):
+                op_obj = _OP_CACHE.pop(k, None)
+                if op_obj is not None:
+                    _OP_TO_SPEC.pop(op_obj, None)
+                    _OP_TO_KSUM_OP.pop(op_obj, None)
+
+
+def test_w64_l61_pruned_bs256_and_tp16_fallback() -> None:
+    """pre-glue-w64 Part B: _layer_l61_pruned & _maybe_forward_l61_pruned support bs<=256 and TP=16 (8,1)."""
+    from types import SimpleNamespace
+    import torch
+
+    from sglang_tpu.models.muse_spark import (
+        MuseSparkAttention,
+        MuseSparkDecoderLayer,
+        MuseSparkTextModel,
+    )
+    from sglang_tpu.muse_prefill_kernels.integration import MusePrefillKernels
+
+    # 1. MusePrefillKernels._layer_l61_pruned at bs=200 (pad_bs=256) keeps t_shard_moe=128
+    #    via l61_moe_in (256->128) + l61_moe_out_256 (128->256), plus non-SPMD fallback.
+    pk = MusePrefillKernels.__new__(MusePrefillKernels)
+    torch.nn.Module.__init__(pk)
+    pk.tp_size = 16
+    pk.tp_rank = 0
+    pk._a1_skip = False
+    pk.tp16_owner_a1 = False
+    pk.a1_rpa_layout = True
+    pk.a1_variant = "v6"
+    pk.causal_chunk_stream = True
+    pk.causal_chunk_spec = "le1536:1;256,512"
+    pk.ep_tp2_mode = False
+    pk.eplb_moe_op = None
+    pk._cur_real_tokens_t = None
+    pk._cm_perm_cache = {}
+    pk.no_next_norm = torch.empty(0)
+    pk._moe_topk_prune_arg = lambda _layer_idx: ()
+
+    bs = 200
+    hidden = 8
+    seen: dict[str, object] = {"in": [], "moe": [], "out256": [], "sum": 0, "prep_shapes": []}
+
+    def _fake_a1(attn_in, wqkvg, wqkvg_sc, c, s):
+        t = attn_in.shape[0]
+        return (
+            torch.zeros((1, t, 4, 2, 128), dtype=torch.bfloat16),
+            torch.zeros((t, 512), dtype=torch.bfloat16),
+            torch.zeros((t, 1, 4, 128), dtype=torch.float8_e4m3fn),
+        )
+
+    def _fake_sum(rows):
+        seen["sum"] += 1
+        return torch.ones((rows.shape[0], hidden), dtype=torch.float32) * 3.0
+
+    def _fake_l61_in(a256, r256):
+        seen["in"].append((tuple(a256.shape), tuple(r256.shape)))
+        return a256[:128], r256[:128]
+
+    def _fake_moe(a_sh, r_sh, *args):
+        seen["moe"].append((tuple(a_sh.shape), tuple(r_sh.shape)))
+        return (torch.arange(128, dtype=torch.float32)[:, None].expand(128, hidden) + 5.0), None
+
+    def _fake_l61_out256(m_sh):
+        seen["out256"].append(tuple(m_sh.shape))
+        return torch.arange(256, dtype=torch.float32)[:, None].expand(256, hidden) + 5.0
+
+    pk.ops = SimpleNamespace(
+        a1=_fake_a1,
+        sum_stream=_fake_sum,
+        moe=_fake_moe,
+        moe_fp8=None,
+        l61_moe_in=_fake_l61_in,
+        l61_moe_out=lambda m: m,
+        l61_moe_out_256=_fake_l61_out256,
+    )
+    be = SimpleNamespace(
+        forward_metadata=SimpleNamespace(
+            kv_lens=torch.ones(bs, dtype=torch.int32),
+            cu_kv_lens=torch.zeros(bs + 1, dtype=torch.int32),
+            page_indices=torch.zeros(bs, dtype=torch.int32),
+            swa_page_indices=None,
+            swa_group_page_indices=None,
+        ),
+        write_kv_only=lambda kv, lyr, fb, chunk_meta=None: None,
+        forward_prepared=lambda q, kv, lyr, fb, chunk_meta=None: (
+            seen["prep_shapes"].append((tuple(q.shape), tuple(kv.shape), chunk_meta.decode_pruned)),
+            torch.zeros((256, 512), dtype=torch.bfloat16),
+        )[1],
+    )
+    layer = SimpleNamespace(
+        self_attn=SimpleNamespace(
+            attn="mock",
+            num_heads=8,
+            _per_head_normalize=lambda x: x[:, :512],
+            _forward_o_proj=lambda x, fb: torch.ones((x.shape[0], hidden), dtype=torch.bfloat16),
+        ),
+        mlp=SimpleNamespace(
+            e_score_correction_bias=torch.empty(0),
+            pre_expert_norm=SimpleNamespace(weight=torch.empty(0)),
+            post_expert_norm=SimpleNamespace(weight=torch.empty(0)),
+            experts=SimpleNamespace(
+                w13_weight=torch.empty(0, dtype=torch.bfloat16),
+                w2_weight=torch.empty(0, dtype=torch.bfloat16),
+                w13_weight_scale=torch.empty(0),
+                w2_weight_scale=torch.empty(0),
+                _tpu_fused_rs_group_offset=torch.empty(0),
+            ),
+        ),
+        post_attention_residual_gate=SimpleNamespace(alpha=torch.empty(0), beta=torch.empty(0)),
+        pre_feedforward_layernorm=SimpleNamespace(weight=torch.empty(0)),
+        post_feedforward_layernorm=SimpleNamespace(weight=torch.empty(0)),
+        post_feedforward_residual_gate=SimpleNamespace(alpha=torch.empty(0), beta=torch.empty(0)),
+    )
+    weights = SimpleNamespace(
+        wqkvg=torch.empty(0),
+        wqkvg_scale=torch.empty(0),
+        wrouter=torch.empty(0),
+        wpool=torch.empty(0),
+        wpool_scale=torch.empty(0),
+        wunpool=torch.empty(0),
+        wunpool_scale=torch.empty(0),
+    )
+    ext = torch.ones(bs, dtype=torch.int32) * 8
+    exit_idx = torch.arange(bs, dtype=torch.int32)
+    with mock.patch(
+        "sglang_tpu.muse_prefill_kernels.integration.get_attn_backend",
+        return_value=be,
+    ):
+        out = pk._layer_l61_pruned(
+            layer=layer,
+            weights=weights,
+            rope=(torch.zeros((4096, 128)), torch.zeros((4096, 128))),
+            stream_shard=torch.zeros((256, hidden)),
+            attn_in=torch.zeros((256, hidden), dtype=torch.bfloat16),
+            forward_batch=SimpleNamespace(extend_seq_lens=ext),
+            exit_last_index=exit_idx,
+            t_shard=256,
+            t_total=4096,
+        )
+    assert seen["in"] == [((256, hidden), (256, hidden))]
+    assert seen["moe"] == [((128, hidden), (128, hidden))]
+    assert seen["out256"] == [(128, hidden)]
+    assert seen["prep_shapes"] == [((1, 256, 4, 2, 128), (256, 1, 4, 128), True)]
+    assert tuple(out.shape) == (bs, hidden)
+    assert out[0, 0].item() == 5.0 and out[-1, 0].item() == 5.0 + bs - 1
+
+    # Non-SPMD fallback (chunks_128=(64, 64)) pads (256, H) to t_total_moe=2048 and outputs (bs, H).
+    pk.causal_chunk_spec = "256,512"
+    pk.tp_rank = 1
+    seen.update({"in": [], "moe": [], "out256": [], "sum": 0})
+    with mock.patch(
+        "sglang_tpu.muse_prefill_kernels.integration.get_attn_backend",
+        return_value=be,
+    ):
+        out_fb = pk._layer_l61_pruned(
+            layer=layer,
+            weights=weights,
+            rope=(torch.zeros((4096, 128)), torch.zeros((4096, 128))),
+            stream_shard=torch.zeros((256, hidden)),
+            attn_in=torch.zeros((256, hidden), dtype=torch.bfloat16),
+            forward_batch=SimpleNamespace(extend_seq_lens=ext),
+            exit_last_index=exit_idx,
+            t_shard=256,
+            t_total=4096,
+        )
+    assert seen["in"] == [] and seen["out256"] == []
+    assert seen["moe"] == [((128, hidden), (128, hidden))]
+    assert seen["sum"] == 2
+    assert tuple(out_fb.shape) == (bs, hidden)
+
+    # 2. MuseSparkModel._maybe_forward_l61_pruned accepts TP=16 (8, 1) and bs=200 (pad_bs=256).
+    fb_shapes: list[tuple[tuple[int, ...], tuple[int, ...], bool]] = []
+    fake_be = SimpleNamespace(
+        _prepared_op=object(),
+        kv_cache_quant_dtype=torch.float8_e4m3fn,
+        _dcp=1,
+        token_to_kv_pool=object(),
+        forward_metadata=SimpleNamespace(
+            kv_lens=torch.ones(bs, dtype=torch.int32),
+            cu_kv_lens=torch.zeros(bs + 1, dtype=torch.int32),
+            page_indices=torch.zeros(bs, dtype=torch.int32),
+            swa_page_indices=None,
+            swa_group_page_indices=None,
+            cp_write_segments=None,
+        ),
+        write_kv_only=lambda kv, lyr, fb: None,
+        forward_prepared=lambda q_in, kv_in, lyr, fb, chunk_meta=None: (
+            fb_shapes.append((tuple(q_in.shape), tuple(kv_in.shape), chunk_meta.decode_pruned)),
+            torch.zeros((q_in.shape[1], 512), dtype=torch.bfloat16),
+        )[1],
+    )
+    kv_cache_dummy = torch.zeros((4, 512, 1, 4, 128), dtype=torch.float8_e4m3fn)
+    attn_ms = MuseSparkAttention.__new__(MuseSparkAttention)
+    torch.nn.Module.__init__(attn_ms)
+    attn_ms.num_heads = 8
+    attn_ms.num_kv_heads = 1
+    attn_ms.head_dim = 64
+    attn_ms.q_size = 512
+    attn_ms.kv_size = 64
+    attn_ms.query_scale = 1.0
+    attn_ms.rotary_emb = None
+    attn_ms._qkvg_weight = None
+    attn_ms.qkv_proj = lambda x: (torch.zeros((x.shape[0], 640), dtype=torch.bfloat16), None)
+    attn_ms.gate_proj = lambda x: (torch.zeros((x.shape[0], 512), dtype=torch.bfloat16), None)
+    attn_ms.attn = SimpleNamespace(layer_id=61, k_scale_float=None, v_scale_float=None)
+    attn_ms._per_head_normalize = lambda x: x
+    attn_ms._forward_o_proj = lambda x, fb: torch.zeros((x.shape[0], hidden), dtype=torch.bfloat16)
+
+    layer_ms = MuseSparkDecoderLayer.__new__(MuseSparkDecoderLayer)
+    torch.nn.Module.__init__(layer_ms)
+    layer_ms.self_attn = attn_ms
+    layer_ms.input_layernorm = lambda x: x
+    layer_ms.post_attention_layernorm = lambda x: x
+    layer_ms.post_attention_residual_gate = lambda r, a: r + a
+    layer_ms.pre_feedforward_layernorm = lambda x: x
+    layer_ms.post_feedforward_layernorm = lambda x: x
+    layer_ms.post_feedforward_residual_gate = lambda r, f: r + f
+    layer_ms.mlp = mock.MagicMock(
+        side_effect=lambda x, *_a, **_kw: x,
+        _fused_decode_batches=(16, 32, 64, 128, 256),
+        _fused_decode_op=object(),
+    )
+    ms_model = object.__new__(MuseSparkTextModel)
+    with (
+        mock.patch("sglang.srt.model_executor.forward_context.get_attn_backend", return_value=fake_be),
+        mock.patch("sglang_tpu.attention_pallas_rpa_base._fused_kv_operands", return_value=(kv_cache_dummy, None)),
+        mock.patch(
+            "sglang_tpu.attention_pallas_rpa_base._quantize_kv_to_fp8",
+            side_effect=lambda t, *_a: t.to(torch.float8_e4m3fn),
+        ),
+        mock.patch(
+            "sglang_tpu.cp_forward.fused_kv_rows",
+            side_effect=lambda k, v, _kvc: torch.zeros((k.shape[0], 1, 4, 128), dtype=torch.uint8),
+        ),
+    ):
+        res_ms = ms_model._maybe_forward_l61_pruned(
+            layer_ms,
+            torch.arange(512, dtype=torch.int32),
+            torch.zeros((512, hidden), dtype=torch.bfloat16),
+            SimpleNamespace(extend_seq_lens=ext),
+            exit_idx,
+        )
+    assert res_ms is not None and tuple(res_ms.shape) == (bs, hidden)
+    assert fb_shapes == [((1, 256, 4, 2, 128), (256, 1, 4, 128), True)]
+    assert tuple(layer_ms.mlp.call_args.args[0].shape) == (256, hidden)
