@@ -5455,25 +5455,26 @@ def _run_rpad_vmem_core(
         use_quest_rg = has_quest and init_from_hoist and shared_pgs == 0
 
         if use_quest_rg:
+            use_kmm_dbl = quest_kmm_vmem_ref.shape[0] >= 2
+
             @pl.loop(0, cdiv(n_seqs, 8))
             def _quest_rg_prep8(bi):
                 q_buf_pg = quest_kmm_vmem_ref.shape[1]
                 q_buf_items = q_buf_pg * q_sub_mult
-                _, act0, _, _, _, tpg0, pb0 = seq_info(base_seq + bi * 8)
-                need0 = (bi * 8 < n_seqs) & act0 & (tpg0 > cfg.quest_top_k)
+                if use_kmm_dbl:
+                    _, act0, _, _, _, tpg0, pb0 = seq_info(base_seq + bi * 8)
+                    need0 = (bi * 8 < n_seqs) & act0 & (tpg0 > cfg.quest_top_k)
 
-                @pl.when(need0)
-                def _start_s0():
-                    _quest_start_kmm_dma(0, pb0, tpg0)
+                    @pl.when(need0)
+                    def _start_s0():
+                        _quest_start_kmm_dma(0, pb0, tpg0)
 
-                if use_quest_sub:
-                    # Write scored rows into quest_sc_vmem_ref in 512-col chunks and carry only
-                    # (8, 128) vpg_8 across the 8-seq loop to avoid 64-VREG spills at q_buf_items=2048.
-                    def _score_sub_vmem(s_sub, vpg_acc):
-                        idx_s = bi * 8 + s_sub
-                        seq = base_seq + idx_s
-                        q_r, act_raw, _, _, _, tpg_raw, pb = seq_info(seq)
-                        need_q = (idx_s < n_seqs) & act_raw & (tpg_raw > cfg.quest_top_k)
+                def _score_slot_sub(s_sub):
+                    idx_s = bi * 8 + s_sub
+                    seq = base_seq + idx_s
+                    q_r, act_raw, _, _, _, tpg_raw, pb = seq_info(seq)
+                    need_q = (idx_s < n_seqs) & act_raw & (tpg_raw > cfg.quest_top_k)
+                    if use_kmm_dbl:
                         cur_slot = s_sub & 1
 
                         @pl.when(s_sub + 1 < 8)
@@ -5486,12 +5487,26 @@ def _run_rpad_vmem_core(
                             def _start_sn():
                                 _quest_start_kmm_dma(cur_slot ^ 1, pb_n, tpg_n)
 
-                        row_s = lax.cond(
-                            need_q,
-                            lambda _: _quest_score_kmm_slot(cur_slot, tpg_raw, q_r, 1, 1, s_sub, write_vmem=False),
-                            lambda _: jnp.full((1, q_buf_items), jnp.float32(-1e9), dtype=jnp.float32),
-                            None,
-                        )
+                        def _run_score(_):
+                            return _quest_score_kmm_slot(cur_slot, tpg_raw, q_r, 1, 1, s_sub, write_vmem=False)
+                    else:
+                        def _run_score(_):
+                            _quest_start_kmm_dma(0, pb, tpg_raw)
+                            return _quest_score_kmm_slot(0, tpg_raw, q_r, 1, 1, s_sub, write_vmem=False)
+
+                    row_s = lax.cond(
+                        need_q,
+                        _run_score,
+                        lambda _: jnp.full((1, q_buf_items), jnp.float32(-1e9), dtype=jnp.float32),
+                        None,
+                    )
+                    return need_q, tpg_raw, row_s
+
+                if use_quest_sub:
+                    # Write scored rows into quest_sc_vmem_ref in 512-col chunks and carry only
+                    # (8, 128) vpg_8 across the 8-seq loop to avoid 64-VREG spills at q_buf_items=2048.
+                    def _score_sub_vmem(s_sub, vpg_acc):
+                        need_q, tpg_raw, row_s = _score_slot_sub(s_sub)
                         for ch0 in range(0, q_buf_items, 512):
                             ch_w = min(512, q_buf_items - ch0)
                             r_m = lax.broadcasted_iota(jnp.int32, (8, ch_w), 0) == s_sub
@@ -5510,28 +5525,7 @@ def _run_rpad_vmem_core(
                 else:
                     def _score_sub_body(s_sub, st):
                         sc_acc, vpg_acc = st
-                        idx_s = bi * 8 + s_sub
-                        seq = base_seq + idx_s
-                        q_r, act_raw, _, _, _, tpg_raw, pb = seq_info(seq)
-                        need_q = (idx_s < n_seqs) & act_raw & (tpg_raw > cfg.quest_top_k)
-                        cur_slot = s_sub & 1
-
-                        @pl.when(s_sub + 1 < 8)
-                        def _prefetch_nxt():
-                            nxt_idx = idx_s + 1
-                            _, act_n, _, _, _, tpg_n, pb_n = seq_info(base_seq + nxt_idx)
-                            need_n = (nxt_idx < n_seqs) & act_n & (tpg_n > cfg.quest_top_k)
-
-                            @pl.when(need_n)
-                            def _start_sn():
-                                _quest_start_kmm_dma(cur_slot ^ 1, pb_n, tpg_n)
-
-                        row_s = lax.cond(
-                            need_q,
-                            lambda _: _quest_score_kmm_slot(cur_slot, tpg_raw, q_r, 1, 1, s_sub, write_vmem=False),
-                            lambda _: jnp.full((1, q_buf_items), jnp.float32(-1e9), dtype=jnp.float32),
-                            None,
-                        )
+                        need_q, tpg_raw, row_s = _score_slot_sub(s_sub)
                         r_iota_8 = lax.broadcasted_iota(jnp.int32, (8, q_buf_items), 0)
                         r_m = r_iota_8 == s_sub
                         return (
@@ -9101,6 +9095,9 @@ def run_decode_fast_rpa(
         )
         if has_k_summary:
             quest_buf_pg = align_to(pages_per_seq, 128)
+            # Standalone RPAd keeps 2 slots on ring4k (fits 32 MiB VMEM and avoids +12.6 us/L
+            # serialized k_summary DMA stall), while _run_rpad_vmem_core supports 1 slot when
+            # fused megakernels (K2/K=60) pass a single-slot quest_kmm_vmem_ref.
             n_kmm_slots = 1 if sh_grp > 0 else 2
             q_words_rows = 128 if use_quest_sub_cfg else 8
             scratch_shapes.extend(

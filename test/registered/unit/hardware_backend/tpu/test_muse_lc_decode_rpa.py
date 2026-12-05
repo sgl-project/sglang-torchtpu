@@ -11599,6 +11599,164 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             jax.clear_caches()
             gc.collect()
 
+    def test_w65_quest_single_slot_kmm_and_ring4k(self):
+        import gc
+        import inspect
+        from unittest.mock import patch
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, PartitionSpec as P
+        from sglang_tpu.attention.pallas import rpa_v3_decode_fast as rpa_mod
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        self.assertIn(
+            "quest_kmm_vmem_ref.shape[0]",
+            inspect.getsource(rpa_mod._run_rpad_vmem_core),
+        )
+
+        # 1. Race-checked Interpret parity between n_sub=4 single-slot KMM vs n_sub=1 and K2 B=64
+        # single-slot quest48/questsub8 on ring4k (D2 & BD4).
+        ip = pltpu.InterpretParams(
+            dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+        )
+        rng = np.random.default_rng(20266501)
+        bs, pps = 8, 32
+        n_pg = bs * pps + 8
+        k_raw = rng.standard_normal((n_pg, 512, 128)).astype(np.float32) * 0.15
+        v_raw = rng.standard_normal((n_pg, 512, 128)).astype(np.float32) * 0.15
+        q_dir = np.ones((128,), dtype=np.float32) * 0.6
+        v_sig = np.linspace(-1.0, 1.0, 128, dtype=np.float32)
+        for s in range(bs):
+            k_raw[s * pps + 12, (s % 4) * 128 : ((s % 4) + 1) * 128, :] = 2.0 * q_dir
+            v_raw[s * pps + 12, (s % 4) * 128 : ((s % 4) + 1) * 128, :] = 3.0 * v_sig
+        k_f8 = jnp.asarray(k_raw, jnp.bfloat16).astype(jnp.float8_e4m3fn)
+        v_f8 = jnp.asarray(v_raw, jnp.bfloat16).astype(jnp.float8_e4m3fn)
+        kf = np.asarray(k_f8.astype(jnp.float32))
+        k_sub = kf.reshape(n_pg, 4, 128, 128)
+        k_max, k_min = k_sub.max(axis=2), k_sub.min(axis=2)
+        kd = k_f8.reshape(n_pg, 256, 2, 128)
+        vd = v_f8.reshape(n_pg, 256, 2, 128)
+        c_d2 = jnp.stack([kd[:, :, 0, :], vd[:, :, 0, :], kd[:, :, 1, :], vd[:, :, 1, :]], axis=2)[:, :, None, :, :]
+        kmm4_d2 = jnp.asarray(np.concatenate([k_max, k_min], axis=-1), jnp.bfloat16).astype(jnp.float8_e4m3fn)
+        kb = k_f8[:, :, :64].reshape(n_pg, 128, 4, 64)
+        vb = v_f8[:, :, :64].reshape(n_pg, 128, 4, 64)
+        c_bd4 = jnp.zeros((n_pg, 128, 1, 4, 128), jnp.float8_e4m3fn)
+        c_bd4 = c_bd4.at[:, :, 0, 0, :64].set(kb[:, :, 0, :]).at[:, :, 0, 0, 64:].set(kb[:, :, 1, :])
+        c_bd4 = c_bd4.at[:, :, 0, 1, :64].set(vb[:, :, 0, :]).at[:, :, 0, 1, 64:].set(vb[:, :, 1, :])
+        c_bd4 = c_bd4.at[:, :, 0, 2, :64].set(kb[:, :, 2, :]).at[:, :, 0, 2, 64:].set(kb[:, :, 3, :])
+        c_bd4 = c_bd4.at[:, :, 0, 3, :64].set(vb[:, :, 2, :]).at[:, :, 0, 3, 64:].set(vb[:, :, 3, :])
+        kmm4_bd4 = jnp.asarray(
+            np.concatenate([k_max[:, :, :64], k_max[:, :, :64], k_min[:, :, :64], k_min[:, :, :64]], axis=-1),
+            jnp.bfloat16,
+        ).astype(jnp.float8_e4m3fn)
+
+        k_n = jnp.zeros((bs, 1, 128), jnp.float8_e4m3fn)
+        v_n = jnp.zeros((bs, 1, 128), jnp.float8_e4m3fn)
+        kvl = jnp.asarray(
+            [pps * 512 - 125, pps * 512 - 3, 6 * 512 - 17, pps * 512 - 1,
+             pps * 512 - 511, pps * 512 - 2, pps * 512 - 10, 4 * 512 - 5],
+            jnp.int32,
+        )
+        pi = jnp.arange(bs * pps, dtype=jnp.int32)
+        cuq = jnp.arange(bs + 1, dtype=jnp.int32)
+        cukv = jnp.arange(bs + 1, dtype=jnp.int32) * (pps * 512)
+        dist = jnp.asarray([bs, bs, bs], jnp.int32)
+        from jax.experimental import pallas as _pl
+
+        _orig_pallas_call = _pl.pallas_call
+
+        def _force_one_slot_pallas_call(f, *args, **kwargs):
+            gs = kwargs.get("grid_spec")
+            if gs is not None and getattr(gs, "scratch_shapes", None) is not None:
+                new_sc = tuple(
+                    pltpu.VMEM((1,) + tuple(sc.shape[1:]), sc.dtype)
+                    if (getattr(sc, "shape", None) is not None and len(sc.shape) == 4 and sc.shape[0] == 2 and sc.shape[2:] == (4, 256))
+                    else sc
+                    for sc in gs.scratch_shapes
+                )
+                kwargs["grid_spec"] = pltpu.PrefetchScalarGridSpec(
+                    num_scalar_prefetch=gs.num_scalar_prefetch,
+                    in_specs=gs.in_specs,
+                    out_specs=gs.out_specs,
+                    grid=gs.grid,
+                    scratch_shapes=new_sc,
+                )
+            return _orig_pallas_call(f, *args, **kwargs)
+
+        for tag, c_a, kmm_a, d2_f, bd4_f, ms_base in (
+            ("rg_d2", c_d2, kmm4_d2, True, False, "w8,c1024,batchfull,dyn4k,swanoz"),
+            ("rg_bd4", c_bd4, kmm4_bd4, False, True, "tp16,w8,c1024,batchfull,dyn4k,swanoz"),
+        ):
+            q = jnp.broadcast_to(jnp.asarray(q_dir, jnp.bfloat16)[None, None, :], (bs, 8 if bd4_f else 16, 128))
+            o_d, kv_d = rpa_mod.run_decode_fast_rpa(
+                q, k_n, v_n, c_a, kvl, pi, cuq, cukv, dist,
+                sm_scale=128.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                mode_str=ms_base, kv_pack_dense2=d2_f, kv_pack_bd4=bd4_f, interpret=ip,
+            )
+
+            for suf, check_cos in ((",quest12", True), (",questsub8", True), (",quest8", False)):
+                o_2s, kv_2s = rpa_mod.run_decode_fast_rpa(
+                    q, k_n, v_n, c_a, kvl, pi, cuq, cukv, dist,
+                    sm_scale=128.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                    mode_str=ms_base + suf, kv_pack_dense2=d2_f, kv_pack_bd4=bd4_f,
+                    k_summary=kmm_a, interpret=ip,
+                )
+                with patch.object(rpa_mod.pl, "pallas_call", side_effect=_force_one_slot_pallas_call):
+                    o_1s, kv_1s = rpa_mod.run_decode_fast_rpa(
+                        q, k_n, v_n, c_a, kvl, pi, cuq, cukv, dist,
+                        sm_scale=128.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                        mode_str=ms_base + suf, kv_pack_dense2=d2_f, kv_pack_bd4=bd4_f,
+                        k_summary=kmm_a, interpret=ip,
+                    )
+                od, o2, o1 = np.asarray(o_d, np.float32).ravel(), np.asarray(o_2s, np.float32).ravel(), np.asarray(o_1s, np.float32).ravel()
+                self.assertTrue(np.all(np.isfinite(o1)), f"{tag}{suf}")
+                if check_cos:
+                    self.assertGreater(float(np.dot(od, o1) / (np.linalg.norm(od) * np.linalg.norm(o1) + 1e-12)), 0.999, f"{tag}{suf}")
+                self.assertEqual(float(np.max(np.abs(o2 - o1))), 0.0, f"{tag}{suf}_1s_vs_2s")
+                self.assertEqual(
+                    int(np.sum(np.asarray(kv_d.view(jnp.uint8)) != np.asarray(kv_1s.view(jnp.uint8)))),
+                    0,
+                    f"{tag}{suf}",
+                )
+
+        # 2. TPU7x AOT compile for B=64 pps=512 single-slot (1, 512, 4, 256) ring4k (D2 & BD4).
+        tpu_devs = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+        mesh = Mesh(np.array(tpu_devs[:1]), ("x",))
+        for lbl_a, d2_f, bd4_f, q_shp, c_shp, ms_a in (
+            ("d2_b64_rg_q48_n4_1s", True, False, (64, 16, 128), (64 * 512 + 16, 256, 1, 4, 128), "w8,c1024,batchfull,dyn4k,swanoz,quest48"),
+            ("d2_b64_rg_qsub24_1s", True, False, (64, 16, 128), (64 * 512 + 16, 256, 1, 4, 128), "w8,c1024,batchfull,dyn4k,swanoz,questsub24"),
+            ("bd4_b64_rg_q48_n4_1s", False, True, (64, 8, 128), (64 * 512 + 16, 128, 1, 4, 128), "tp16,w8,c1024,batchfull,dyn4k,swanoz,quest48"),
+        ):
+            abs_in = [
+                jax.ShapeDtypeStruct(q_shp, jnp.bfloat16),
+                jax.ShapeDtypeStruct((64, 1, 128), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((64, 1, 128), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct(c_shp, jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((64,), jnp.int32),
+                jax.ShapeDtypeStruct((64 * 512,), jnp.int32),
+                jax.ShapeDtypeStruct((65,), jnp.int32),
+                jax.ShapeDtypeStruct((65,), jnp.int32),
+                jax.ShapeDtypeStruct((3,), jnp.int32),
+                jax.ShapeDtypeStruct((c_shp[0], 4, 256), jnp.float8_e4m3fn),
+            ]
+            with (
+                patch("sglang_tpu.attention.pallas.util.get_torch_tpu_device_kind", return_value="TPU v7"),
+                patch.object(rpa_mod.pl, "pallas_call", side_effect=_force_one_slot_pallas_call),
+                tpu_info_for_cpu_export(),
+            ):
+                def _fn_w65(*a, _ms=ms_a, _d2=d2_f, _bd4=bd4_f):
+                    return rpa_mod.run_decode_fast_rpa(
+                        *a[:9], sm_scale=128.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                        mode_str=_ms, kv_pack_dense2=_d2, kv_pack_bd4=_bd4, k_summary=a[9],
+                    )
+                comp = jax.jit(
+                    jax.shard_map(_fn_w65, mesh=mesh, in_specs=(P(),) * len(abs_in), out_specs=(P(), P()), check_vma=False)
+                ).lower(*abs_in).compile()
+            self.assertIn("RPAd_fast-", comp.as_text(), lbl_a)
+            del comp
+            jax.clear_caches()
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()
