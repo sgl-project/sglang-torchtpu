@@ -307,6 +307,7 @@ class TestHostStreamedEncode(CustomTestCase):
                 with self.assertRaises(RuntimeError):
                     failed.close()
                 self.assertFalse(failed._thread.is_alive())
+                self.assertEqual(os.listdir(tmp), [])
             path = Path(tmp, "aborted.mp4")
             aborted = self._open(
                 path,
