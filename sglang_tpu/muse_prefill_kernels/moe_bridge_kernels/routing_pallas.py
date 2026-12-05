@@ -1235,14 +1235,17 @@ def pallas_qblock_remap_virtual_ids(
             x_raw = ids_ref[pl.ds(r_st, n_r), :].astype(jnp.int32)
             n_g = n_r // 8
             mb_g = mb_ref[pl.ds(lax.shift_right_logical(r_st, jnp.int32(3)), n_g), :]
-            parts = []
-            for gi in range(n_g):
-                mb_b = jnp.broadcast_to(mb_g[pl.ds(gi, 1), :], (8, LANE))
-                mb_exp = jnp.take_along_axis(mb_b, _mb_idx8, axis=1)
-                tok_i = (r_st + jnp.int32(gi * 8)) * jnp.int32(16) + _mb_idx8
-                act_i = ((mb_exp & _slot_bit8) != jnp.int32(0)) & (tok_i < vt_s)
-                parts.append(jnp.where(act_i, x_raw[pl.ds(gi * 8, 8), :], _sent_base))
-            return jnp.concatenate(parts, axis=0)
+            mb_b = jnp.broadcast_to(mb_g[:, None, :], (n_g, 8, LANE)).reshape(n_r, LANE)
+            idx_full = jnp.broadcast_to(_mb_idx8[None, :, :], (n_g, 8, LANE)).reshape(n_r, LANE)
+            mb_exp = jnp.take_along_axis(mb_b, idx_full, axis=1)
+            tok_i = (
+                r_st + lax.broadcasted_iota(jnp.int32, (n_r, LANE), 0)
+            ) * jnp.int32(16) + lax.shift_right_logical(
+                lax.broadcasted_iota(jnp.int32, (n_r, LANE), 1), jnp.int32(3)
+            )
+            bit_full = jnp.broadcast_to(_slot_bit8[None, :, :], (n_g, 8, LANE)).reshape(n_r, LANE)
+            act_i = ((mb_exp & bit_full) != jnp.int32(0)) & (tok_i < vt_s)
+            return jnp.where(act_i, x_raw, _sent_base)
         lane_8 = lax.broadcasted_iota(jnp.int32, (8, LANE), 1)
         row_8 = lax.broadcasted_iota(jnp.int32, (8, LANE), 0)
         lane_128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 1)

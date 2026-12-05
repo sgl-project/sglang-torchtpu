@@ -9688,3 +9688,74 @@ def test_w66_cap98_and_stage12_glue_opts():
     finally:
         jax.clear_caches()
         gc.collect()
+
+
+def test_w67_qblock_vec_load_x():
+    """Verify vectorized 2D _load_x in pallas_qblock_remap_virtual_ids across LUT/fallback shapes & AOT."""
+    import gc
+    import os
+    from unittest.mock import patch
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import numpy as np
+    from sglang_tpu.muse_prefill_kernels.eplb import remap_zeroglue_virtual_ids
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import routing_pallas as rp
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    rng = np.random.default_rng(2026120567)
+    interp = pltpu.InterpretParams(
+        dma_execution_mode="on_wait", detect_races=True, uninitialized_memory="nan"
+    )
+    try:
+        # Test both ep_sz=8 (n_r=128) and ep_sz=16 (t_glb=16384 -> rows_per_blk=64, blks_per_macro=4 LUT)
+        for ep_sz, n_base, t_glb, my_idx in [(8, 32, 8192, 2), (16, 16, 16384, 5)]:
+            n_loc = n_base + 4
+            u8_g = rng.integers(0, 256, (t_glb, 8), dtype=np.uint8)
+            mb_g = rng.integers(1, 256, (t_glb,), dtype=np.uint8)
+            vt_g = jnp.array([t_glb - 211], dtype=jnp.int32)
+            bits = (np.uint8(1) << np.arange(8, dtype=np.uint8))[None, :]
+            act_g = ((mb_g[:, None] & bits) != 0) & (np.arange(t_glb)[:, None] < (t_glb - 211))
+            ref_in = jnp.asarray(np.where(act_g, u8_g.astype(np.int32), ep_sz * n_base))
+            my_id = jnp.int32(my_idx)
+            with patch.dict(os.environ, {"SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "0"}):
+                ref_g, ref_l = remap_zeroglue_virtual_ids(
+                    ref_in, my_id, ep_size=ep_sz, num_local_experts=n_loc,
+                    num_base_local=n_base, mode="q_block", quantum=256 if ep_sz == 16 else 128,
+                )
+            got_g, got_l = rp.pallas_qblock_remap_virtual_ids(
+                jnp.asarray(u8_g), my_id, ep_size=ep_sz, num_local_experts=n_loc,
+                num_base_local=n_base, topk=8, quantum=256 if ep_sz == 16 else 128,
+                interpret=interp, global_mask_bytes=jnp.asarray(mb_g), valid_tokens=vt_g,
+            )
+            assert np.array_equal(np.asarray(got_g), np.asarray(ref_g))
+            assert np.array_equal(np.asarray(got_l), np.asarray(ref_l))
+
+        # TPU7x 2x2x2 AOT IMEM check for 64K_ep16 q_block_u8m
+        with tpu_info_for_cpu_export():
+            topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+            mesh = Mesh(topo.devices, ("model",))
+            sh_r = NamedSharding(mesh, P())
+            sh_m = NamedSharding(mesh, P("model"))
+            sd = jax.ShapeDtypeStruct
+            comp = jax.jit(
+                lambda u, m, mb, vt: jax.shard_map(
+                    lambda u_, m_, mb_, vt_: rp.pallas_qblock_remap_virtual_ids(
+                        u_, m_[0], ep_size=16, num_local_experts=20, num_base_local=16,
+                        topk=8, quantum=256, global_mask_bytes=mb_, valid_tokens=vt_,
+                    ),
+                    mesh=mesh, in_specs=(P(), P("model"), P(), P()), out_specs=(P(), P("model")),
+                    check_vma=False,
+                )(u, m, mb, vt)
+            ).lower(
+                sd((65536, 8), jnp.uint8, sharding=sh_r),
+                sd((16,), jnp.int32, sharding=sh_m),
+                sd((65536,), jnp.uint8, sharding=sh_r),
+                sd((1,), jnp.int32, sharding=sh_r),
+            ).compile()
+            assert comp.memory_analysis().generated_code_size_in_bytes <= 1_100_000
+    finally:
+        jax.clear_caches()
+        gc.collect()
