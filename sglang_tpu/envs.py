@@ -638,8 +638,6 @@ class TpuEnvs:
     SGLANG_TPU_EP_BD_MAX = EnvInt(None)
     # Rows from which EP all-gathers relay through the partner core (gather.PAIR_AG_MIN_ROWS).
     SGLANG_TPU_EP_GATHER_PAIR_MIN_ROWS = EnvInt(None)
-    # EP megakernel without Pallas bounds checks.
-    SGLANG_TPU_EP_NO_BOUNDS = EnvBool(False)
     # Timing only (wrong results): comma-separated EP phases every rank skips (ep_mk/layer.py).
     SGLANG_TPU_EP_DEV_SKIP = EnvStr("")
     # EP in-kernel xprof regions: 1 per phase, 2 per expert chunk / arm too.
