@@ -470,10 +470,15 @@ class PPAuxWave(PPWave):
         return super().probe_blocks(got) + [got[AUX_HIDDEN_STATES_PROXY_KEY]]
 
 
-def pp_transfer_hidden_size(model_config: Any) -> int:
-    """Width of the activations a pipeline stage hands on: every mHC stream
+def pp_transfer_hidden_size(model_config: Any, model: Any = None) -> int:
+    """Width of the activations a pipeline stage hands on: the model's
+    ``pp_transfer_hidden_size`` when it hands on a stream wider than the hidden
+    size (as ``pp_transfer_dtype`` names its dtype); else every mHC stream
     (``ModelConfig.hc_hidden_size``) for a model that runs mHC, which only its
-    last layer contracts, else the hidden size."""
+    last layer contracts; else the hidden size."""
+    width = getattr(model, "pp_transfer_hidden_size", None)
+    if width is not None:
+        return int(width)
     return int(
         getattr(model_config, "hc_hidden_size", None) or model_config.hidden_size
     )
