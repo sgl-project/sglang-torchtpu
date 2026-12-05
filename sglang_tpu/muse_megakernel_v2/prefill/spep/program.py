@@ -215,8 +215,6 @@ def build_ep_moe(c: PFConfig, axis: str = "model"):
                 tile_info=TileSizes(*expert_tiles),
             )
 
-        if s13.ndim == 3:  # [E, K / block, N] -> gmm_v2's [E, K / block, 1, N]
-            s13, s2 = s13[:, :, None, :], s2[:, :, None, :]
         if not c.sp_ep_layout:
             # silu(gate) * up in the w13 kernel's epilogue
             return gmm(gmm(x, w13, s13, fuse_act="silu"), w2, s2)
@@ -232,15 +230,13 @@ def build_ep_moe(c: PFConfig, axis: str = "model"):
         scale xs) to its expert's rank and back by streamed remote-DMA all-to-alls (common/a2a.py):
         chunk j's expert FFN runs while chunk j + 1 arrives and chunk j - 1 returns."""
         flat = ids.reshape(P)
-        # by global expert: rank, then local expert
-        order = jnp.argsort(flat, stable=True)
-        sorted_ids = flat[order]
-        pln = a2a.plan(ag(_counts(sorted_ids, G)[None], axis), me, tp, El, n_chunks)
-        rows = a2a.padded_rows(pln, sorted_ids)
         me1 = me.reshape(1)
-        # padded send row -> own row; padding rows read row 0 and are never read back
-        src = (order // K)[jnp.zeros((Pp,), jnp.int32).at[rows].set(jnp.arange(P))]
-        send = a2a.pack_rows(xe8, xs)[src]
+        # each pair's padded send row and each padded row's own row, without a sort
+        cnt = _counts(flat, G)
+        pln = a2a.plan(ag(cnt[None], axis), me, tp, El, n_chunks)
+        start = pln.send_shift + jnp.cumsum(cnt) - cnt  # padded row of e's first pair
+        pair_row, src = a2a.pair_rows(flat, start, Pp, K)
+        send = a2a.pack_rows_kernel(xe8, xs)[src]
         recv, *dsems = xchg.dispatch_send(pln.dispatch, me1, send)
         back, csems, ccnts, ys = None, [], [], []
         for j in range(n_chunks):
@@ -274,7 +270,7 @@ def build_ep_moe(c: PFConfig, axis: str = "model"):
             ccnts += list(pln.combine_counts[j])
             ys.append(y)
         back = xchg.wait(back, jnp.stack(ccnts), csems, *ys)
-        y_own = back[rows[jnp.argsort(order)]]
+        y_own = back[pair_row]
         return y_own.reshape(Ts, K, He)
 
     def combine(y, tw, sm):
