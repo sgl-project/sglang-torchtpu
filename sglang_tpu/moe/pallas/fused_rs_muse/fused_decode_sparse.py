@@ -735,7 +735,15 @@ def default_sparse_decode_config(
         )
     )
     lhs_fp8_min_m_eff = (
-        (128 if (w4a8_eligible and tile_m_large >= 128) else 0)
+        (
+            128
+            if (w4a8_eligible and tile_m_large >= 128)
+            else (
+                32
+                if (w4a8_eligible and lhs_fp8_mode_eff in ("statx", "perrow"))
+                else 0
+            )
+        )
         if raw_min_m < 0
         else raw_min_m
     )
@@ -4904,7 +4912,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     pipe_pair_cast = (
         use_stagger_rs
         and cfg.rs_wire_bf16
-        and (batch_size >= 128)
+        and ((batch_size >= 128) or (ep == 16 and batch_size >= 64))
         and (not wait_entry_barrier)
     )
     if not pipe_pair_cast:
@@ -4947,13 +4955,41 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         if pipe_pair_cast:
             rs_src_ref = rs_send_bf16
 
-        use_xor_far = use_stagger_rs and (num_chips_rs == 8)
-        if use_xor_far:
-            # Schedule farthest 3D-torus chip XOR hops first so long-link sends overlap early.
-            hop_seq = (7, 3, 5, 6, 1, 2, 4)
-            p1_slots = list(hop_seq) + [0]
-            chip_slots = list(hop_seq)
-            _chip_for_slot = lambda s: jnp.bitwise_xor(chip_rs, jnp.int32(s))
+        use_ortho_xor = use_stagger_rs and (num_chips_rs in (4, 8))
+        if use_ortho_xor:
+            # Core-orthogonal 3D-torus chip XOR schedules (0 extra VMEM/semaphores):
+            # - TP=16 stag7: Core 0 starts 3-hop (^7) while Core 1 starts 1-hop (^4),
+            #   avoiding dual-core link bursts; Phase 1 uses partner's schedule so
+            #   rs_pair_recv[slot] matches Phase 2's expected chunk.
+            # - TP=8 tier: splits X (^1) vs Y (^2) between Core 0 and Core 1 after 2-hop (^3).
+            if num_chips_rs == 8:
+                hop_even = (7, 3, 5, 6, 4, 2, 1)
+                hop_odd = (4, 7, 2, 1, 3, 5, 6)
+            else:
+                hop_even = (3, 1, 2)
+                hop_odd = (3, 2, 1)
+            p1_slots = list(range(1, num_chips_rs)) + [0]
+            chip_slots = list(range(1, num_chips_rs))
+
+            def _chip_for_p1(slot: int):
+                if slot == 0:
+                    return chip_rs
+                k_hop = slot - 1
+                s_p1 = jnp.where(
+                    core_rs == 0,
+                    jnp.int32(hop_odd[k_hop]),
+                    jnp.int32(hop_even[k_hop]),
+                )
+                return jnp.bitwise_xor(chip_rs, s_p1)
+
+            def _chip_for_p2(slot: int):
+                k_hop = slot - 1
+                s_p2 = jnp.where(
+                    core_rs == 0,
+                    jnp.int32(hop_even[k_hop]),
+                    jnp.int32(hop_odd[k_hop]),
+                )
+                return jnp.bitwise_xor(chip_rs, s_p2)
         else:
             p1_slots = (
                 list(range(1, num_chips_rs)) + [0]
@@ -4961,17 +4997,18 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 else range(num_chips_rs)
             )
             chip_slots = range(1 if use_stagger_rs else 0, num_chips_rs)
-            _chip_for_slot = (
+            _chip_for_p1 = (
                 (lambda s: (chip_rs + jnp.int32(s)) % jnp.int32(num_chips_rs))
                 if use_stagger_rs
                 else (lambda s: jnp.int32(s))
             )
+            _chip_for_p2 = _chip_for_p1
 
         use_batched_ssem = use_stagger_rs
 
         p1_ops = []
         for slot in p1_slots:
-            c_dyn = _chip_for_slot(slot)
+            c_dyn = _chip_for_p1(slot)
             dest_for_partner = jnp.int32(2) * c_dyn + (jnp.int32(1) - core_rs)
             r_p = dest_for_partner * rows_per_rank
             if pipe_pair_cast:
@@ -4995,7 +5032,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             pltpu.make_async_copy(
                 rs_pair_recv.at[slot], rs_pair_recv.at[slot], rs_pair_rsem.at[slot]
             ).wait()
-            c_dyn = _chip_for_slot(slot)
+            c_dyn = _chip_for_p2(slot)
             target_rank = jnp.int32(2) * c_dyn + core_rs
 
             def _prep_chip_send(slot=slot, target_rank=target_rank):
@@ -5257,14 +5294,22 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         )
         mate_op.start()
 
+        if use_stagger_bag:
+            bag_hop_even = (7, 3, 5, 6, 4, 2, 1)
+            bag_hop_odd = (4, 7, 2, 1, 3, 5, 6)
         bag_slots = range(1 if use_stagger_bag else 0, num_chips)
         s1_ops = []
         for slot in bag_slots:
-            c_dyn = (
-                (my_chip + jnp.int32(slot)) % jnp.int32(num_chips)
-                if use_stagger_bag
-                else jnp.int32(slot)
-            )
+            if use_stagger_bag:
+                k_bag = slot - 1
+                s_bag = jnp.where(
+                    my_par == 0,
+                    jnp.int32(bag_hop_even[k_bag]),
+                    jnp.int32(bag_hop_odd[k_bag]),
+                )
+                c_dyn = jnp.bitwise_xor(my_chip, s_bag)
+            else:
+                c_dyn = jnp.int32(slot)
             dest = jnp.int32(2) * c_dyn + my_par
             sem_idx = slot if use_stagger_bag else (1 + slot)
             op = pltpu.make_async_remote_copy(

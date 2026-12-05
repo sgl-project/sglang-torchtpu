@@ -2107,7 +2107,8 @@ def test_b2_pipe_chunks_resolver_0ulp_parity_and_aot():
     assert pipeline._resolve_b2_pipe_chunks("auto", 1536, ep_size=16) == (256, 512, 512, 256)
     assert pipeline._resolve_b2_pipe_chunks("auto", 1024) == (512, 512)
     assert pipeline._resolve_b2_pipe_chunks("auto", 2560) == (512, 1024, 512, 512)
-    assert pipeline._resolve_b2_pipe_chunks("auto", 4096) == (512, 1024, 1024, 1024, 512)
+    assert pipeline._resolve_b2_pipe_chunks("auto", 4096) == (512, 1536, 1536, 512)
+    assert pipeline._resolve_b2_pipe_chunks("legacy", 4096) == (512, 1024, 1024, 1024, 512)
     assert pipeline._resolve_b2_pipe_chunks("auto", 512) is None
     assert pipeline._resolve_b2_pipe_chunks("auto", 512, ep_size=16) == (256, 256)
     assert pipeline._resolve_b2_pipe_chunks("auto", 256) == (128, 128)
@@ -8232,3 +8233,264 @@ def test_w62_quest_nsub_and_subpage_wiring() -> None:
     ):
         # Safely stays page-level quest<K> when NSUB != 4.
         assert _with_quest_rpa_mode("w8,c1024", is_swa=False, quest_top_k=24) == "w8,c1024,quest24"
+
+
+def test_w63_standalone_decode_quest_wiring() -> None:
+    """pre-glue-w63: DECODE_B8=True default + standalone Quest decode wiring & 3-tuple forwarding."""
+    from types import SimpleNamespace
+    import torch
+    from torch_tpu._internal import pallas as _torch_pallas
+
+    from sglang_tpu.attention_pallas_rpa_base import (
+        RpaKernelSpec,
+        _OP_CACHE,
+        _OP_TO_KSUM_OP,
+        _OP_TO_SPEC,
+        _build_pallas_kernel_op,
+    )
+    from sglang_tpu.attention_pallas_rpa_v3 import (
+        TpuPallasRpaV3AttnBackend,
+        _invoke_v3_kernel,
+    )
+    from sglang_tpu.envs import envs as tpu_envs
+
+    # 1. Default-ON DECODE_B8 (with =0 opt-out).
+    with mock.patch.dict(
+        os.environ,
+        {k: v for k, v in os.environ.items() if k != "SGLANG_TPU_MUSE_KERNEL_DECODE_B8"},
+        clear=True,
+    ):
+        assert tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_B8.get() is True
+    with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_KERNEL_DECODE_B8": "0"}, clear=False):
+        assert tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_B8.get() is False
+
+    # 2. _invoke_v3_kernel appends quest<K> / questsub<K> iff k_summary is present on Full layers.
+    dummy_t = SimpleNamespace(shape=(1, 8, 64), dtype="bfloat16")
+    dummy_kvc = SimpleNamespace(shape=(16, 128, 1, 4, 128), dtype="float8_e4m3fn")
+    dummy_arr = SimpleNamespace(shape=(8,), dtype="int32")
+
+    def _call_invoke(*, df: str, top_k: str, nsub: str, subpage: str, sw: int | None, ksum):
+        jax_rpa = mock.MagicMock(return_value=("o", "kv"))
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_RPA_V3_DECODE_FAST": df,
+                "SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": top_k,
+                "SGLANG_TPU_MUSE_DECODE_QUEST_NSUB": nsub,
+                "SGLANG_TPU_MUSE_DECODE_QUEST_SUBPAGE": subpage,
+            },
+            clear=False,
+        ):
+            _invoke_v3_kernel(
+                jax_rpa,
+                queries=dummy_t,
+                keys=dummy_t,
+                values=dummy_t,
+                kv_cache_fused=dummy_kvc,
+                kv_lens=dummy_arr,
+                page_indices=dummy_arr,
+                cu_q_lens=dummy_arr,
+                cu_kv_lens=dummy_arr,
+                distribution=SimpleNamespace(shape=(3,), dtype="int32"),
+                attention_sink=None,
+                sm_scale=0.125,
+                sliding_window=sw,
+                soft_cap=None,
+                k_scale=None,
+                v_scale=None,
+                skip_mixed=True,
+                k_summary=ksum,
+            )
+        return jax_rpa.call_args.kwargs["_decode_fast"]
+
+    fake_ksum = SimpleNamespace(shape=(16, 1, 256), dtype="float8_e4m3fn")
+    assert _call_invoke(df="w8,c1024", top_k="48", nsub="1", subpage="0", sw=None, ksum=fake_ksum) == "w8,c1024,quest48"
+    assert _call_invoke(df="w8,c1024", top_k="24", nsub="4", subpage="1", sw=None, ksum=fake_ksum) == "w8,c1024,questsub24"
+    assert _call_invoke(df="w8,c1024,noquest", top_k="48", nsub="4", subpage="1", sw=None, ksum=fake_ksum) == "w8,c1024,noquest"
+    assert _call_invoke(df="w8,c1024,qsub16", top_k="48", nsub="4", subpage="1", sw=None, ksum=fake_ksum) == "w8,c1024,qsub16"
+    assert _call_invoke(df="w8,c1024", top_k="48", nsub="4", subpage="1", sw=2048, ksum=fake_ksum) == "w8,c1024"
+    assert _call_invoke(df="w8,c1024", top_k="48", nsub="1", subpage="0", sw=None, ksum=None) == "w8,c1024"
+    assert _call_invoke(df="w8,c1024", top_k="0", nsub="1", subpage="0", sw=None, ksum=fake_ksum) == "w8,c1024"
+
+    # 3. forward_decode_prepared + forward_decode_prepared_gated dispatch _ksum ops under fullgraph=True.
+    orig_custom_op = torch.library.custom_op
+    ksum_invokes: list[tuple[str, bool]] = []
+
+    def _cpu_custom_op(name, *, mutates_args, device_types=None, **kw):
+        return orig_custom_op(name, mutates_args=mutates_args, device_types="cpu", **kw)
+
+    def _stub_cjk(fn, **kw):
+        is_ks = kw["name"].endswith("_ksum")
+
+        def _exec(*args):
+            ksum_invokes.append((kw["name"], is_ks))
+            q_arg = args[0]
+            kv_arg = args[3]
+            is_gated = "gated" in kw["name"]
+            out_shape = (q_arg.shape[1], 1024) if is_gated else (q_arg.shape[1], 16, 128)
+            out_t = torch.zeros(out_shape, dtype=torch.bfloat16)
+            return (out_t, kv_arg, args[-1]) if is_ks else (out_t, kv_arg)
+
+        return _exec
+
+    prep_spec = RpaKernelSpec(
+        op_name="sglang::test_w63_decode_prepared",
+        import_kernel=lambda: object(),
+        invoke_kernel=lambda fn, **kw: (kw["queries"], kw["kv_cache_fused"]),
+        prepared_inputs=True,
+        keep_values_when_prepared=False,
+        supports_attention_sink=False,
+        uses_cu_kv_lens=True,
+    )
+    gated_spec = RpaKernelSpec(
+        op_name="sglang::test_w63_decode_prepared_gated",
+        import_kernel=lambda: object(),
+        invoke_kernel=lambda fn, **kw: (kw["queries"], kw["kv_cache_fused"]),
+        prepared_inputs=True,
+        keep_values_when_prepared=True,
+        supports_attention_sink=False,
+        uses_cu_kv_lens=True,
+    )
+    try:
+        with (
+            mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "48"}, clear=False),
+            mock.patch.object(torch.library, "custom_op", side_effect=_cpu_custom_op),
+            mock.patch.object(_torch_pallas, "custom_jax_kernel", side_effect=_stub_cjk),
+        ):
+            prep_op = _build_pallas_kernel_op(prep_spec)
+            gated_op = _build_pallas_kernel_op(gated_spec)
+            kv_buf = torch.zeros((2, 16, 1, 4, 128), dtype=torch.float8_e4m3fn)
+            ks_buf = torch.zeros((2, 1, 256), dtype=torch.float8_e4m3fn)
+            md = SimpleNamespace(
+                cu_q_lens=torch.zeros((2,), dtype=torch.int32),
+                cu_kv_lens=torch.zeros((2,), dtype=torch.int32),
+                distribution=torch.zeros((3,), dtype=torch.int32),
+                page_indices=torch.zeros((2,), dtype=torch.int32),
+                kv_lens=torch.zeros((1,), dtype=torch.int32),
+                decode_query_size=1,
+                cp_write_segments=None,
+                active_num_tokens=4,
+            )
+            fb = SimpleNamespace(forward_mode=SimpleNamespace(is_decode=lambda: True, is_target_verify=lambda: False))
+            layer_full = SimpleNamespace(
+                layer_id=0,
+                sliding_window_size=None,
+                logit_cap=0.0,
+                scaling=0.125,
+                tp_q_head_num=16,
+                tp_k_head_num=2,
+                qk_head_dim=64,
+                v_head_dim=64,
+                k_scale_float=1.0,
+                v_scale_float=1.0,
+            )
+            layer_swa = SimpleNamespace(**{**vars(layer_full), "layer_id": 1, "sliding_window_size": 2048})
+            be = SimpleNamespace(
+                token_to_kv_pool=SimpleNamespace(
+                    get_fused_kv_buffer=lambda _lid: kv_buf,
+                    get_quest_k_summary=lambda lid: ks_buf if lid == 0 else None,
+                ),
+                forward_metadata=md,
+                kv_cache_quant_dtype=torch.float8_e4m3fn,
+                _dcp=1,
+                _decode_prepared_op=prep_op,
+                _decode_prepared_gated_op=gated_op,
+                _layer_page_indices=lambda _lid, is_swa_layer=False: md.page_indices,
+                _layer_distribution=lambda is_swa_layer=False: md.distribution,
+                _kv_lens=lambda _fb: md.kv_lens,
+                can_forward_decode_prepared=lambda _l, _f: True,
+                _call_decode_prepared_op=lambda *a, **kw: TpuPallasRpaV3AttnBackend._call_decode_prepared_op(be, *a, **kw),
+            )
+
+            @torch.compile(fullgraph=True, backend="eager")
+            def _compiled_dec_prepared(q_in, kv_in, gate_in):
+                o1 = TpuPallasRpaV3AttnBackend.forward_decode_prepared(be, q_in, kv_in, layer_full, fb)
+                o2 = TpuPallasRpaV3AttnBackend.forward_decode_prepared_gated(be, q_in, kv_in, gate_in, layer_full, fb)
+                o3 = TpuPallasRpaV3AttnBackend.forward_decode_prepared_gated(be, q_in, kv_in, gate_in, layer_swa, fb)
+                return o1, o2, o3
+
+            q_in = torch.zeros((1, 4, 8, 2, 128), dtype=torch.bfloat16)
+            kv_in = torch.zeros((4, 1, 4, 128), dtype=torch.float8_e4m3fn)
+            gate_in = torch.zeros((4, 1024), dtype=torch.bfloat16)
+            with mock.patch.object(
+                _torch_pallas,
+                "custom_jax_kernel",
+                side_effect=AssertionError("lazy custom_jax_kernel inside Dynamo!"),
+            ):
+                o1, o2, o3 = _compiled_dec_prepared(q_in, kv_in, gate_in)
+            assert tuple(o1.shape) == (4, 1024)
+            assert tuple(o2.shape) == (4, 1024)
+            assert tuple(o3.shape) == (4, 1024)
+            # Full layer calls _ksum ops for both prepared and gated; SWA calls non-ksum op.
+            assert ksum_invokes == [
+                ("jax_sglang::test_w63_decode_prepared_ksum", True),
+                ("jax_sglang::test_w63_decode_prepared_gated_ksum", True),
+                ("jax_sglang::test_w63_decode_prepared_gated", False),
+            ]
+    finally:
+        for base_name in (prep_spec.op_name, gated_spec.op_name):
+            for k in (base_name, f"{base_name}_ksum"):
+                op_obj = _OP_CACHE.pop(k, None)
+                if op_obj is not None:
+                    _OP_TO_SPEC.pop(op_obj, None)
+                    _OP_TO_KSUM_OP.pop(op_obj, None)
+
+    # 4. ragged_paged_attention_v3 L15291 and L16676 forward k_summary & preserve 3-tuple contract.
+    import jax
+    import jax.numpy as jnp
+    from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3
+    from sglang_tpu.attention.pallas import rpa_v3_decode_fast as df_mod
+
+    with jax.default_device(jax.devices("cpu")[0]):
+        q_j = jnp.zeros((8, 16, 64), dtype=jnp.bfloat16)
+        k_j = jnp.zeros((8, 2, 64), dtype=jnp.bfloat16)
+        v_j = jnp.zeros((8, 2, 64), dtype=jnp.bfloat16)
+        kvc_j = jnp.zeros((16, 128, 1, 4, 128), dtype=jnp.float8_e4m3fn)
+        ks_j = jnp.ones((16, 1, 256), dtype=jnp.bfloat16).astype(jnp.float8_e4m3fn)
+        kvl_j = jnp.ones((8,), dtype=jnp.int32)
+        pg_j = jnp.arange(16, dtype=jnp.int32)
+        cql_j = jnp.arange(9, dtype=jnp.int32)
+        ckl_j = jnp.arange(9, dtype=jnp.int32)
+        dist_j = jnp.array([8, 8, 8], dtype=jnp.int32)
+        stub_df = mock.MagicMock(return_value=(q_j, kvc_j))
+        with (
+            mock.patch.object(df_mod, "can_use_decode_fast", return_value=True),
+            mock.patch.object(df_mod, "run_decode_fast_rpa", stub_df),
+        ):
+            res_ks = rpa_v3.ragged_paged_attention(
+                q_j, k_j, v_j, kvc_j, kvl_j, pg_j, cql_j, ckl_j, dist_j, None,
+                _decode_fast="w8,c1024,quest48",
+                _skip_mixed=True,
+                chunk_prefill_size=None,
+                k_summary=ks_j,
+            )
+            assert len(res_ks) == 3
+            assert res_ks[2].shape == ks_j.shape
+            assert res_ks[2].dtype == ks_j.dtype
+            assert stub_df.call_args.kwargs["k_summary"] is not None
+
+            stub_df.reset_mock()
+            res_noks = rpa_v3.ragged_paged_attention(
+                q_j, k_j, v_j, kvc_j, kvl_j, pg_j, cql_j, ckl_j, dist_j, None,
+                _decode_fast="w8,c1024",
+                _skip_mixed=True,
+                chunk_prefill_size=None,
+                k_summary=None,
+            )
+            assert len(res_noks) == 2
+            assert stub_df.call_args.kwargs["k_summary"] is None
+
+    # Every run_decode_fast_rpa call site in ragged_paged_attention_v3.py forwards k_summary.
+    import ast
+    from pathlib import Path
+
+    rpa_src = Path(rpa_v3.__file__).read_text(encoding="utf-8")
+    rpa_calls = [
+        node
+        for node in ast.walk(ast.parse(rpa_src))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "run_decode_fast_rpa"
+    ]
+    assert len(rpa_calls) >= 2
+    assert all(any(kw.arg == "k_summary" for kw in c.keywords) for c in rpa_calls)

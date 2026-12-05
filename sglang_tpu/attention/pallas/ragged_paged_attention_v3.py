@@ -320,6 +320,128 @@ _STATIONARY_Q_V2_OPTS = frozenset(
 )
 
 
+def _u32_low_bytes_mask(keep_rows_u32):
+    """Per-u32-row bitmask keeping the first ``keep_rows_u32`` FP8 rows (0..32)."""
+    iota8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+    keep_b = jnp.clip(keep_rows_u32 - iota8 * 4, 0, 4).astype(jnp.uint32)
+    sh = (keep_b * jnp.uint32(8)) & jnp.uint32(31)
+    m_mid = (jnp.uint32(1) << sh) - jnp.uint32(1)
+    return jnp.where(
+        keep_b >= jnp.uint32(4),
+        jnp.uint32(0xFFFFFFFF),
+        jnp.where(keep_b == jnp.uint32(0), jnp.uint32(0), m_mid),
+    )
+
+
+def _prep_u32_left_params(shift_fp8):
+    """Precompute hoisted ``uint32`` VPERM + byte-shift operands for left shift ``1..31``."""
+    q4 = shift_fp8 >> 2
+    r4 = (shift_fp8 & 3).astype(jnp.uint32)
+    sh_r = r4 * jnp.uint32(8)
+    sh_l = (jnp.uint32(32) - sh_r) & jnp.uint32(31)
+    m_nz = jnp.where(r4 != 0, jnp.uint32(0xFFFFFFFF), jnp.uint32(0))
+    iota8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+    idx0 = (iota8 + q4) & 7
+    lt0 = (iota8 + q4) < 8
+    is_last = iota8 == 7
+    return (idx0, lt0, is_last, sh_r, sh_l, m_nz)
+
+
+def _shift_left_u32_chunk_p(
+    vmem_u32_ref, base_u32_row, n_v_static, c_sl, params
+):
+    """0-ULP unrolled in-place left shift of ``n_v_static * 32`` contiguous FP8 rows."""
+    idx0, lt0, is_last, sh_r, sh_l, m_nz = params
+    r_prev = jnp.take_along_axis(
+        vmem_u32_ref[pl.ds(pl.multiple_of(base_u32_row, 8), 8), c_sl],
+        idx0,
+        axis=0,
+    )
+    r_cur = jnp.take_along_axis(
+        vmem_u32_ref[pl.ds(pl.multiple_of(base_u32_row + 8, 8), 8), c_sl],
+        idx0,
+        axis=0,
+    )
+    w_cur = jnp.where(lt0, r_prev, r_cur)
+    r7_cur = pltpu.roll(w_cur, shift=7, axis=0)
+    r_prev = r_cur
+    for b in range(n_v_static - 1):
+        r_nxt = jnp.take_along_axis(
+            vmem_u32_ref[
+                pl.ds(pl.multiple_of(base_u32_row + (b + 2) * 8, 8), 8), c_sl
+            ],
+            idx0,
+            axis=0,
+        )
+        w_nxt = jnp.where(lt0, r_prev, r_nxt)
+        r7_nxt = pltpu.roll(w_nxt, shift=7, axis=0)
+        w1 = jnp.where(is_last, r7_nxt, r7_cur)
+        vmem_u32_ref[
+            pl.ds(pl.multiple_of(base_u32_row + b * 8, 8), 8), c_sl
+        ] = (w_cur >> sh_r) | ((w1 & m_nz) << sh_l)
+        w_cur = w_nxt
+        r7_cur = r7_nxt
+        r_prev = r_nxt
+    w1_last = jnp.where(is_last, pltpu.roll(r_prev, shift=7, axis=0), r7_cur)
+    vmem_u32_ref[
+        pl.ds(pl.multiple_of(base_u32_row + (n_v_static - 1) * 8, 8), 8), c_sl
+    ] = (w_cur >> sh_r) | ((w1_last & m_nz) << sh_l)
+
+
+def _prep_u32_right_params(shift_fp8):
+    """Precompute hoisted ``uint32`` VPERM + byte-shift operands for right shift ``1..31``."""
+    lsh = 32 - shift_fp8
+    z8 = jnp.zeros((8, 128), jnp.uint32)
+    cmask = _u32_low_bytes_mask(shift_fp8)
+    return (*_prep_u32_left_params(lsh), z8, cmask)
+
+
+def _shift_right_u32_chunk_p(
+    vmem_u32_ref,
+    base_u32_row,
+    n_v_static,
+    c_sl,
+    carry_u32,
+    rparams,
+    valid_rows=None,
+):
+    """0-ULP unrolled in-place right shift of ``n_v_static * 32`` FP8 rows; returns new carry."""
+    idx0, lt0, is_last, sh_r, sh_l, m_nz, z8, cmask = rparams
+
+    def _comb(r_lo, r_hi, r7_hi):
+        w0 = jnp.where(lt0, r_lo, r_hi)
+        w1 = jnp.where(is_last, r7_hi, pltpu.roll(w0, shift=7, axis=0))
+        return (w0 >> sh_r) | ((w1 & m_nz) << sh_l)
+
+    v_top = vmem_u32_ref[
+        pl.ds(pl.multiple_of(base_u32_row + (n_v_static - 1) * 8, 8), 8), c_sl
+    ]
+    if valid_rows is not None:
+        v_top = v_top & _u32_low_bytes_mask(
+            jnp.clip(valid_rows - (n_v_static - 1) * 32, 0, 32)
+        )
+    r_hi = jnp.take_along_axis(v_top, idx0, axis=0)
+    new_carry = _comb(r_hi, z8, z8)
+    for b in range(n_v_static - 1, 0, -1):
+        vb = vmem_u32_ref[
+            pl.ds(pl.multiple_of(base_u32_row + (b - 1) * 8, 8), 8), c_sl
+        ]
+        if valid_rows is not None:
+            vb = vb & _u32_low_bytes_mask(
+                jnp.clip(valid_rows - (b - 1) * 32, 0, 32)
+            )
+        r_lo = jnp.take_along_axis(vb, idx0, axis=0)
+        vmem_u32_ref[
+            pl.ds(pl.multiple_of(base_u32_row + b * 8, 8), 8), c_sl
+        ] = _comb(r_lo, r_hi, pltpu.roll(r_hi, shift=7, axis=0))
+        r_hi = r_lo
+    sh0 = _comb(z8, r_hi, pltpu.roll(r_hi, shift=7, axis=0))
+    vmem_u32_ref[pl.ds(pl.multiple_of(base_u32_row, 8), 8), c_sl] = (
+        carry_u32 & cmask
+    ) | (sh0 & ~cmask)
+    return new_carry
+
+
 def _stationary_q_v2_process(
     *,
     seq_idx,
@@ -385,6 +507,7 @@ def _stationary_q_v2_process(
     prefix_max_bkv: int = 16,
     prefix_topk_tail_local: int = 0,
     prefix_topk_global_k: int = 0,
+    prefix_topk_contig_128: bool = False,
     ring_mirror_s: int = 0,
     a3_out_norm_eps: float | None = None,
     a3_out_fp8_mult: float | None = None,
@@ -3537,69 +3660,127 @@ def _stationary_q_v2_process(
                 zero_b_ep = o_out_dtype(0.0)
                 lt_lead16_ep = row16_ep < lead_ep
 
-                for s in range(sq_pairs):
-                    h0 = 2 * s
-                    h1 = 2 * s + 1
-                    c_sl = slice(s * 128, (s + 1) * 128)
+                if use_a3_out_fp8 and not interpret:
+                    for s in range(sq_pairs):
+                        h0 = 2 * s
+                        h1 = 2 * s + 1
+                        c_sl = slice(s * 128, (s + 1) * 128)
+                        for tq_idx in range(bq_sz // tq_sz):
+                            tq_start = tq_idx * tq_sz
+                            t_sl = pl.ds(tq_start, tq_sz)
+                            v_h = jnp.clip(valid_ep - tq_start, 0, tq_sz)
+                            bo_x2_ref[bo_sem_idx, t_sl, c_sl] = jnp.where(
+                                row256_ep < v_h,
+                                _pair_col_bf16(
+                                    acc_ref[h0, :, t_sl],
+                                    acc_ref[h1, :, t_sl],
+                                    l_ref[h0, :, t_sl],
+                                    l_ref[h1, :, t_sl],
+                                ),
+                                zero_b_ep,
+                            )
 
                     @pl.when(lead_ep == 0)
-                    def _store_aligned_v2(h0=h0, h1=h1, c_sl=c_sl):
-                        for tq_idx in range(bq_sz // tq_sz):
-                            tq_start = tq_idx * tq_sz
-                            t_sl = pl.ds(tq_start, tq_sz)
-                            v_h = jnp.clip(valid_ep - tq_start, 0, tq_sz)
-                            b_h = jnp.where(
-                                row256_ep < v_h,
-                                _pair_col_bf16(
-                                    acc_ref[h0, :, t_sl],
-                                    acc_ref[h1, :, t_sl],
-                                    l_ref[h0, :, t_sl],
-                                    l_ref[h1, :, t_sl],
-                                ),
-                                zero_b_ep,
-                            )
-                            bo_x2_ref[bo_sem_idx, t_sl, c_sl] = b_h
-                        bo_x2_ref[bo_sem_idx, pl.ds(bq_sz, a3_row_align), c_sl] = (
-                            zero16_ep
-                        )
+                    def _store_aligned_v2_u32():
+                        bo_x2_ref[
+                            bo_sem_idx, pl.ds(bq_sz, a3_row_align), :
+                        ] = jnp.zeros_like(bo_carry_ref)
 
                     @pl.when(lead_ep > 0)
-                    def _store_shifted_v2(h0=h0, h1=h1, c_sl=c_sl):
-                        carry_c = bo_carry_ref[:, c_sl]
-                        for tq_idx in range(bq_sz // tq_sz):
-                            tq_start = tq_idx * tq_sz
-                            t_sl = pl.ds(tq_start, tq_sz)
-                            v_h = jnp.clip(valid_ep - tq_start, 0, tq_sz)
-                            b_h = jnp.where(
-                                row256_ep < v_h,
-                                _pair_col_bf16(
-                                    acc_ref[h0, :, t_sl],
-                                    acc_ref[h1, :, t_sl],
-                                    l_ref[h0, :, t_sl],
-                                    l_ref[h1, :, t_sl],
-                                ),
-                                zero_b_ep,
+                    def _store_shifted_v2_u32():
+                        bo_u32_ep = bo_x2_ref.at[bo_sem_idx].bitcast(jnp.uint32)
+                        carry_u32_ep = bo_carry_ref.bitcast(jnp.uint32)
+                        orp_ep = _prep_u32_right_params(lead_ep)
+
+                        @pl.loop(0, sq_pairs, unroll=False)
+                        def _sh_ep_pair_u32(s_ep):
+                            c_sl_ep = pl.ds(
+                                pl.multiple_of(s_ep * 128, 128), 128
                             )
-                            v_roll = jnp.concatenate([b_h, zero16_ep], axis=0)
-                            for sh in a3_roll_shifts:
-                                r_v = (
-                                    jnp.roll(v_roll, shift=sh, axis=0)
-                                    if interpret
-                                    else pltpu.roll(v_roll, shift=sh, axis=0)
+                            carry_c = carry_u32_ep[:, c_sl_ep]
+                            for h_i in range(bq_sz // 256):
+                                carry_c = _shift_right_u32_chunk_p(
+                                    bo_u32_ep,
+                                    h_i * 64,
+                                    8,
+                                    c_sl_ep,
+                                    carry_c,
+                                    orp_ep,
                                 )
-                                v_roll = jnp.where(
-                                    (lead_ep & sh) != 0, r_v, v_roll
+                            bo_u32_ep[pl.ds(bq_sz // 4, 8), c_sl_ep] = carry_c
+                else:
+                    for s in range(sq_pairs):
+                        h0 = 2 * s
+                        h1 = 2 * s + 1
+                        c_sl = slice(s * 128, (s + 1) * 128)
+
+                        @pl.when(lead_ep == 0)
+                        def _store_aligned_v2(h0=h0, h1=h1, c_sl=c_sl):
+                            for tq_idx in range(bq_sz // tq_sz):
+                                tq_start = tq_idx * tq_sz
+                                t_sl = pl.ds(tq_start, tq_sz)
+                                v_h = jnp.clip(valid_ep - tq_start, 0, tq_sz)
+                                b_h = jnp.where(
+                                    row256_ep < v_h,
+                                    _pair_col_bf16(
+                                        acc_ref[h0, :, t_sl],
+                                        acc_ref[h1, :, t_sl],
+                                        l_ref[h0, :, t_sl],
+                                        l_ref[h1, :, t_sl],
+                                    ),
+                                    zero_b_ep,
                                 )
-                            top16 = jnp.where(
-                                lt_lead16_ep, carry_c, v_roll[:a3_row_align]
-                            )
-                            bo_x2_ref[bo_sem_idx, t_sl, c_sl] = jnp.concatenate(
-                                [top16, v_roll[a3_row_align:256]], axis=0
-                            )
-                            carry_c = v_roll[256 : 256 + a3_row_align]
-                        bo_x2_ref[bo_sem_idx, pl.ds(bq_sz, a3_row_align), c_sl] = (
-                            carry_c
-                        )
+                                bo_x2_ref[bo_sem_idx, t_sl, c_sl] = b_h
+                            bo_x2_ref[
+                                bo_sem_idx, pl.ds(bq_sz, a3_row_align), c_sl
+                            ] = zero16_ep
+
+                        @pl.when(lead_ep > 0)
+                        def _store_shifted_v2(h0=h0, h1=h1, c_sl=c_sl):
+                            carry_c = bo_carry_ref[:, c_sl]
+                            for tq_idx in range(bq_sz // tq_sz):
+                                tq_start = tq_idx * tq_sz
+                                t_sl = pl.ds(tq_start, tq_sz)
+                                v_h = jnp.clip(valid_ep - tq_start, 0, tq_sz)
+                                b_h = jnp.where(
+                                    row256_ep < v_h,
+                                    _pair_col_bf16(
+                                        acc_ref[h0, :, t_sl],
+                                        acc_ref[h1, :, t_sl],
+                                        l_ref[h0, :, t_sl],
+                                        l_ref[h1, :, t_sl],
+                                    ),
+                                    zero_b_ep,
+                                )
+                                v_roll = jnp.concatenate(
+                                    [b_h, zero16_ep], axis=0
+                                )
+                                for sh in a3_roll_shifts:
+                                    r_v = (
+                                        jnp.roll(v_roll, shift=sh, axis=0)
+                                        if interpret
+                                        else pltpu.roll(
+                                            v_roll, shift=sh, axis=0
+                                        )
+                                    )
+                                    v_roll = jnp.where(
+                                        (lead_ep & sh) != 0, r_v, v_roll
+                                    )
+                                top16 = jnp.where(
+                                    lt_lead16_ep,
+                                    carry_c,
+                                    v_roll[:a3_row_align],
+                                )
+                                bo_x2_ref[bo_sem_idx, t_sl, c_sl] = (
+                                    jnp.concatenate(
+                                        [top16, v_roll[a3_row_align:256]],
+                                        axis=0,
+                                    )
+                                )
+                                carry_c = v_roll[256 : 256 + a3_row_align]
+                            bo_x2_ref[
+                                bo_sem_idx, pl.ds(bq_sz, a3_row_align), c_sl
+                            ] = carry_c
 
                 bo_carry_ref[...] = bo_x2_ref[
                     bo_sem_idx,
@@ -3685,27 +3866,54 @@ def _stationary_q_v2_process(
 
                     @pl.when(lead_f > 0)
                     def _shift_and_merge_carry_f():
-                        lt_lead16 = row16_f < lead_f
+                        if use_a3_out_fp8 and not interpret:
+                            bo_u32 = bo_x2_ref.at[bo_sem_idx].bitcast(
+                                jnp.uint32
+                            )
+                            carry_u32_ref = bo_carry_ref.bitcast(jnp.uint32)
+                            orp = _prep_u32_right_params(lead_f)
 
-                        @pl.loop(0, sq_pairs, unroll=False)
-                        def _sh_f_pair(s_f):
-                            c_sl_f = pl.ds(pl.multiple_of(s_f * 128, 128), 128)
-                            carry_c = bo_carry_ref[:, c_sl_f]
-                            for h_i in range(bq_sz // 256):
-                                r_h = pl.ds(h_i * 256, 256)
-                                sh_h = _roll_bf16_272(
-                                    bo_x2_ref[bo_sem_idx, r_h, c_sl_f]
+                            @pl.loop(0, sq_pairs, unroll=False)
+                            def _sh_f_pair_u32(s_f):
+                                c_sl_f = pl.ds(
+                                    pl.multiple_of(s_f * 128, 128), 128
                                 )
-                                top16 = jnp.where(
-                                    lt_lead16, carry_c, sh_h[:a3_row_align]
-                                )
-                                bo_x2_ref[bo_sem_idx, r_h, c_sl_f] = (
-                                    jnp.concatenate(
-                                        [top16, sh_h[a3_row_align:256]], axis=0
+                                carry_c = carry_u32_ref[:, c_sl_f]
+                                for h_i in range(bq_sz // 256):
+                                    carry_c = _shift_right_u32_chunk_p(
+                                        bo_u32,
+                                        h_i * 64,
+                                        8,
+                                        c_sl_f,
+                                        carry_c,
+                                        orp,
                                     )
+                                carry_u32_ref[:, c_sl_f] = carry_c
+                        else:
+                            lt_lead16 = row16_f < lead_f
+
+                            @pl.loop(0, sq_pairs, unroll=False)
+                            def _sh_f_pair(s_f):
+                                c_sl_f = pl.ds(
+                                    pl.multiple_of(s_f * 128, 128), 128
                                 )
-                                carry_c = sh_h[256 : 256 + a3_row_align]
-                            bo_carry_ref[:, c_sl_f] = carry_c
+                                carry_c = bo_carry_ref[:, c_sl_f]
+                                for h_i in range(bq_sz // 256):
+                                    r_h = pl.ds(h_i * 256, 256)
+                                    sh_h = _roll_bf16_272(
+                                        bo_x2_ref[bo_sem_idx, r_h, c_sl_f]
+                                    )
+                                    top16 = jnp.where(
+                                        lt_lead16, carry_c, sh_h[:a3_row_align]
+                                    )
+                                    bo_x2_ref[bo_sem_idx, r_h, c_sl_f] = (
+                                        jnp.concatenate(
+                                            [top16, sh_h[a3_row_align:256]],
+                                            axis=0,
+                                        )
+                                    )
+                                    carry_c = sh_h[256 : 256 + a3_row_align]
+                                bo_carry_ref[:, c_sl_f] = carry_c
 
                     start_send_bo_a3(aligned_g0_f, full_rows_f, bo_sem_idx)
                     return
@@ -3736,28 +3944,48 @@ def _stationary_q_v2_process(
 
                     @pl.when(lead_f > 0)
                     def _t_sh():
-                        carry_c = bo_carry_ref[:, c_sl_t]
-                        for h_i in range(bq_sz // 256):
-                            r_h = pl.ds(h_i * 256, 256)
-                            v_h = jnp.clip(valid_rows - h_i * 256, 0, 256)
-                            b_h = jnp.where(
-                                row256_t < v_h,
-                                bo_x2_ref[bo_sem_idx, r_h, c_sl_t],
-                                zero_b_t,
+                        if use_a3_out_fp8 and not interpret:
+                            bo_u32_t = bo_x2_ref.at[bo_sem_idx].bitcast(
+                                jnp.uint32
                             )
-                            sh_h = _roll_bf16_272(b_h)
-                            top16 = jnp.where(
-                                lt_lead16_t, carry_c, sh_h[:a3_row_align]
-                            )
-                            bo_x2_ref[bo_sem_idx, r_h, c_sl_t] = (
-                                jnp.concatenate(
-                                    [top16, sh_h[a3_row_align:256]], axis=0
+                            carry_u32_t = bo_carry_ref.bitcast(jnp.uint32)
+                            orp_t = _prep_u32_right_params(lead_f)
+                            carry_c = carry_u32_t[:, c_sl_t]
+                            for h_i in range(bq_sz // 256):
+                                v_h = jnp.clip(valid_rows - h_i * 256, 0, 256)
+                                carry_c = _shift_right_u32_chunk_p(
+                                    bo_u32_t,
+                                    h_i * 64,
+                                    8,
+                                    c_sl_t,
+                                    carry_c,
+                                    orp_t,
+                                    valid_rows=v_h,
                                 )
-                            )
-                            carry_c = sh_h[256 : 256 + a3_row_align]
-                        bo_x2_ref[
-                            bo_sem_idx, pl.ds(bq_sz, a3_row_align), c_sl_t
-                        ] = carry_c
+                            bo_u32_t[pl.ds(bq_sz // 4, 8), c_sl_t] = carry_c
+                        else:
+                            carry_c = bo_carry_ref[:, c_sl_t]
+                            for h_i in range(bq_sz // 256):
+                                r_h = pl.ds(h_i * 256, 256)
+                                v_h = jnp.clip(valid_rows - h_i * 256, 0, 256)
+                                b_h = jnp.where(
+                                    row256_t < v_h,
+                                    bo_x2_ref[bo_sem_idx, r_h, c_sl_t],
+                                    zero_b_t,
+                                )
+                                sh_h = _roll_bf16_272(b_h)
+                                top16 = jnp.where(
+                                    lt_lead16_t, carry_c, sh_h[:a3_row_align]
+                                )
+                                bo_x2_ref[bo_sem_idx, r_h, c_sl_t] = (
+                                    jnp.concatenate(
+                                        [top16, sh_h[a3_row_align:256]], axis=0
+                                    )
+                                )
+                                carry_c = sh_h[256 : 256 + a3_row_align]
+                            bo_x2_ref[
+                                bo_sem_idx, pl.ds(bq_sz, a3_row_align), c_sl_t
+                            ] = carry_c
 
                 bo_carry_ref[...] = bo_x2_ref[
                     bo_sem_idx,
@@ -4562,6 +4790,60 @@ def _stationary_q_v2_process(
                                         sw17_specs,
                                         17,
                                     )
+                            elif not kv_pack_dense2:
+                                grp_n = min(2, bq_sz // 128)
+
+                                @pl.when(is_sw9_all_w)
+                                def _sw9_tp8_full():
+                                    @pl.loop(
+                                        0,
+                                        bq_sz // (grp_n * 128),
+                                        unroll=False,
+                                    )
+                                    def _sw9_tq(tq_g):
+                                        for sub_i in range(grp_n):
+                                            tq_i = grp_n * tq_g + sub_i
+                                            tq_off = tq_i * 128
+                                            h_lo_i = h_lo_9_0 + tq_i
+                                            r_sl_i = pl.ds(
+                                                pl.multiple_of(tq_off, 128), 128
+                                            )
+                                            q_u32_sub = _bq_view_ref(
+                                                bq_sem_idx, r_sl_i, 128
+                                            )
+                                            _emit_sw512_g2_strip(
+                                                q_u32_sub,
+                                                tq_off if interpret else 0,
+                                                r_sl_i,
+                                                h_lo_i,
+                                                sw17_specs,
+                                                17,
+                                            )
+
+                                @pl.when(is_sw9_tail_wide_w)
+                                def _sw9_tp8_tail_128():
+                                    @pl.loop(
+                                        0,
+                                        cdiv(valid_bq_rows, 128),
+                                        unroll=False,
+                                    )
+                                    def _sw9_t_lp8(tq_i):
+                                        tq_off = tq_i * 128
+                                        h_lo_i = h_lo_9_0 + tq_i
+                                        r_sl_i = pl.ds(
+                                            pl.multiple_of(tq_off, 128), 128
+                                        )
+                                        q_u32_sub = _bq_view_ref(
+                                            bq_sem_idx, r_sl_i, 128
+                                        )
+                                        _emit_sw512_g2_strip(
+                                            q_u32_sub,
+                                            tq_off if interpret else 0,
+                                            r_sl_i,
+                                            h_lo_i,
+                                            sw17_specs,
+                                            17,
+                                        )
                             else:
                                 grp_n = min(4, bq_sz // 128)
 
@@ -5856,6 +6138,97 @@ def _stationary_q_v2_process(
                 )
 
                 def _unpack_one_h(kv_h_i, dst_h, src_h, pair_slot_override=None):
+                    if prefix_topk_contig_128 and pair_slot_override is not None:
+                        s_loc = pair_slot_override
+                        if kv_pack_dense2:
+                            u32_c = _bkv_slice_u32(
+                                kv_u32_all_od, cur_sem_idx, s_loc * 64, 64
+                            )
+                            kv_u32 = jnp.concatenate(
+                                [
+                                    u32_c & jnp.uint32(0xFFFF),
+                                    u32_c >> jnp.uint32(16),
+                                ],
+                                axis=0,
+                            )
+                        elif kv_pack_bd4:
+                            u32_c = _bkv_slice_u32(
+                                kv_u32_all_od, cur_sem_idx, s_loc * 32, 32
+                            )
+                            ev_u32 = jnp.concatenate(
+                                [
+                                    u32_c & jnp.uint32(0xFFFF),
+                                    u32_c >> jnp.uint32(16),
+                                ],
+                                axis=0,
+                            )
+                            k_u8 = ev_u32.astype(jnp.uint8)
+                            k_f = (
+                                lax.bitcast_convert_type(k_u8, kv_dtype)
+                                if interpret
+                                else pltpu.bitcast(k_u8, kv_dtype)
+                            )
+                            k_c = jnp.concatenate(
+                                [k_f[:, :64], k_f[:, 64:]], axis=0
+                            )
+                            k_sub_ref[0, dst_h] = (
+                                k_c if use_fp8_kv else k_c.astype(jnp.bfloat16)
+                            )
+                            v_u8 = (ev_u32 >> jnp.uint32(8)).astype(jnp.uint8)
+                            v_raw = (
+                                lax.bitcast_convert_type(v_u8, kv_dtype)
+                                if interpret
+                                else pltpu.bitcast(v_u8, kv_dtype)
+                            )
+                            v_in = (
+                                v_raw
+                                if (not interpret and kv_dtype == jnp.float8_e4m3fn)
+                                else v_raw.astype(jnp.bfloat16)
+                            )
+                            vt_128 = jnp.swapaxes(v_in, 0, 1)
+                            vt_c = jnp.concatenate(
+                                [vt_128[:64, :], vt_128[64:, :]], axis=1
+                            )
+                            vt_sub_ref[0, dst_h] = (
+                                vt_c
+                                if (
+                                    use_vt_fp8
+                                    and not interpret
+                                    and kv_dtype == jnp.float8_e4m3fn
+                                )
+                                else (
+                                    vt_c.astype(kv_dtype)
+                                    if use_vt_fp8
+                                    else vt_c.astype(jnp.bfloat16)
+                                )
+                            )
+                            return
+                        else:
+                            kv_u32 = _bkv_slice_u32(
+                                kv_u32_all_od, cur_sem_idx, src_h * 128, 128
+                            )
+                        col_sl = slice(0, 64) if kv_h_i == 0 else slice(64, 128)
+                        ku = kv_u32[:, col_sl]
+                        k_u8_d = ku.astype(jnp.uint8)
+                        k_f_d = (
+                            lax.bitcast_convert_type(k_u8_d, kv_dtype)
+                            if interpret
+                            else pltpu.bitcast(k_u8_d, kv_dtype)
+                        )
+                        k_sub_ref[kv_h_i, dst_h] = (
+                            k_f_d if use_fp8_kv else k_f_d.astype(jnp.bfloat16)
+                        )
+                        v_u8_d = (ku >> jnp.uint32(8)).astype(jnp.uint8)
+                        v_f_d = (
+                            lax.bitcast_convert_type(v_u8_d, kv_dtype)
+                            if interpret
+                            else pltpu.bitcast(v_u8_d, kv_dtype)
+                        )
+                        vt_d = jnp.swapaxes(v_f_d, 0, 1)
+                        vt_sub_ref[kv_h_i, dst_h] = (
+                            vt_d if use_vt_fp8 else vt_d.astype(jnp.bfloat16)
+                        )
+                        return
                     if kv_pack_dense2:
                         s_loc = (
                             pair_slot_override
@@ -9427,6 +9800,338 @@ def _prefix_score_kernel(
                     )
 
 
+def _prefix_quest_score_kernel(
+    kv_lens_ref,
+    page_indices_ref,
+    cu_q_lens_ref,
+    cu_kv_lens_ref,
+    cu_qgrps_ref,
+    distribution_ref,
+    q_hbm_ref,
+    k_sum_hbm_ref,
+    sc_out_hbm_ref,
+    q_stage_vmem,
+    q_f8_vmem,
+    kmm_vmem,
+    sc_vmem,
+    sems,
+    *,
+    bkv_sz: int,
+    q_grp_sz: int,
+    qstride: int,
+    case: RpaCase,
+    kv_pack_dense2: bool = False,
+    kv_pack_bd4: bool = False,
+    interpret: bool = False,
+    topk_tail_local: int = 0,
+):
+    """Fast Quest k_summary Stage-1 prefix scorer (replaces full-KV K1 sweep)."""
+    start_seq_idx, end_seq_idx = case.get_range(distribution_ref)
+    num_page_indices = page_indices_ref.shape[0]
+    n_phys_kmm = k_sum_hbm_ref.shape[0]
+    n_sub_q = k_sum_hbm_ref.shape[1]
+    q_buf_pg = kmm_vmem.shape[0]
+    sq_kv_heads = q_f8_vmem.shape[0] // 4
+    sq_pairs = 4 * sq_kv_heads
+    w_q = q_grp_sz // qstride
+    st_rows = 16 * qstride
+    out_r_st = 16
+    bkv_p = bkv_sz // 512
+    out_w = n_sub_q * q_buf_pg
+    q_al = 32 if q_hbm_ref.dtype == jnp.float8_e4m3fn else 16
+    q_shifts = (1, 2, 4, 8, 16) if q_al == 32 else (1, 2, 4, 8)
+    q_blk_rows = st_rows + q_al
+
+    def _async_copy(src, dst, sem, wait: bool):
+        cp = pltpu.make_async_copy(src, dst, sem)
+        if wait:
+            cp.wait()
+        else:
+            cp.start()
+
+    def _start_kmm_dma(seq_pg_base, valid_pgs):
+        if interpret:
+            @pl.loop(0, valid_pgs)
+            def _kmm_i(pi):
+                pg = jnp.clip(
+                    page_indices_ref[
+                        jnp.minimum(seq_pg_base + pi, num_page_indices - 1)
+                    ],
+                    0,
+                    n_phys_kmm - 1,
+                )
+                _async_copy(
+                    k_sum_hbm_ref.at[pl.ds(pg, 1)],
+                    kmm_vmem.at[pl.ds(pi, 1)],
+                    sems.at[0],
+                    wait=False,
+                )
+            return
+
+        def _cond(i):
+            return i < valid_pgs
+
+        def _body(i):
+            base_i = jnp.minimum(seq_pg_base + i, num_page_indices - 1)
+            pg0 = jnp.clip(page_indices_ref[base_i], 0, n_phys_kmm - 1)
+            max_run = jnp.minimum(
+                jnp.minimum(valid_pgs - i, n_phys_kmm - pg0),
+                num_page_indices - base_i,
+            )
+
+            def _ext(r):
+                return (r < max_run) & (
+                    page_indices_ref[jnp.minimum(base_i + r, num_page_indices - 1)]
+                    == pg0 + r
+                )
+
+            def _step(r):
+                can32 = lax.cond(
+                    r + 32 <= max_run,
+                    lambda r_: page_indices_ref[base_i + r_ + 31] == pg0 + r_ + 31,
+                    lambda r_: jnp.bool_(False),
+                    r,
+                )
+                return jnp.where(can32, r + jnp.int32(32), r + jnp.int32(1))
+
+            run = lax.while_loop(_ext, _step, jnp.int32(1))
+            _async_copy(
+                k_sum_hbm_ref.at[pl.ds(pg0, run)],
+                kmm_vmem.at[pl.ds(i, run)],
+                sems.at[0],
+                wait=False,
+            )
+            return i + run
+
+        lax.while_loop(_cond, _body, jnp.int32(0))
+
+    zero_64 = jnp.zeros((64, 8 * w_q), jnp.float8_e4m3fn)
+    pool_mat = jnp.where(
+        lax.broadcasted_iota(jnp.int32, (out_r_st, st_rows), 1) // qstride
+        == lax.broadcasted_iota(jnp.int32, (out_r_st, st_rows), 0),
+        jnp.bfloat16(1.0 / float(qstride)),
+        jnp.bfloat16(0.0),
+    )
+    r_st_io = lax.broadcasted_iota(jnp.int32, (st_rows, 128), 0)
+    pg_iota_8 = lax.broadcasted_iota(jnp.int32, (8, q_buf_pg), 1)
+    c_iota = lax.broadcasted_iota(jnp.int32, (q_buf_pg, w_q), 1)
+    kv_h_iota = lax.broadcasted_iota(jnp.int32, (8, out_w), 0)
+
+    def _to_f8(arr_f32):
+        return jnp.clip(arr_f32, -448.0, 448.0).astype(jnp.float8_e4m3fn)
+
+    @pl.loop(start_seq_idx, end_seq_idx, unroll=False)
+    def _seq_loop(seq_idx):
+        q_start = cu_q_lens_ref[seq_idx]
+        q_end = cu_q_lens_ref[seq_idx + 1]
+        q_len = q_end - q_start
+        kv_len = kv_lens_ref[seq_idx]
+        kv_q_gap = jnp.maximum(kv_len - q_len, 0)
+        n_qgrps = cu_qgrps_ref[seq_idx + 1] - cu_qgrps_ref[seq_idx]
+        last_qg_off = jnp.maximum(n_qgrps - 1, 0) * q_grp_sz
+        max_tail_bkv = (
+            jnp.maximum(kv_q_gap + last_qg_off - topk_tail_local, 0) // bkv_sz
+        )
+        max_wr_bkv = jnp.minimum(kv_q_gap // bkv_sz, max_tail_bkv)
+        max_wr_pgs = jnp.minimum(max_wr_bkv * bkv_p, q_buf_pg)
+
+        @pl.when((max_wr_pgs > 0) & (n_qgrps > 0))
+        def _seq_active():
+            start_kv_page_idx = cu_kv_lens_ref[seq_idx] // 512
+            _start_kmm_dma(start_kv_page_idx, max_wr_pgs)
+
+            @pl.loop(0, n_qgrps, unroll=False)
+            def _qg_loop(g_i):
+                tail_bkv_g = (
+                    jnp.maximum(kv_q_gap + g_i * q_grp_sz - topk_tail_local, 0)
+                    // bkv_sz
+                )
+                wr_lim_g = jnp.minimum(kv_q_gap // bkv_sz, tail_bkv_g)
+                wr_pgs_g = jnp.minimum(wr_lim_g * bkv_p, q_buf_pg)
+
+                @pl.when(wr_pgs_g > 0)
+                def _qg_active():
+                    gq_start = q_start + g_i * q_grp_sz
+                    gq_sz = jnp.minimum(q_grp_sz, q_end - gq_start)
+                    n_st = cdiv(gq_sz, st_rows)
+
+                    @pl.loop(0, n_st, unroll=False)
+                    def _q_st(st):
+                        st_q0 = gq_start + st * st_rows
+                        st_sz = jnp.minimum(st_rows, gq_sz - st * st_rows)
+                        al_st = pl.multiple_of((st_q0 // q_al) * q_al, q_al)
+                        al_en = pl.multiple_of(
+                            jnp.minimum(
+                                cdiv(st_q0 + st_sz, q_al) * q_al,
+                                q_hbm_ref.shape[0],
+                            ),
+                            q_al,
+                        )
+                        al_sz = pl.multiple_of(al_en - al_st, q_al)
+                        _async_copy(
+                            q_hbm_ref.at[pl.ds(al_st, al_sz)],
+                            q_stage_vmem.at[pl.ds(0, al_sz)],
+                            sems.at[1],
+                            wait=False,
+                        )
+                        _async_copy(
+                            q_stage_vmem.at[pl.ds(0, al_sz)],
+                            q_stage_vmem.at[pl.ds(0, al_sz)],
+                            sems.at[1],
+                            wait=True,
+                        )
+                        lead_q = st_q0 - al_st
+                        t_ok = (st * st_rows + r_st_io) < gq_sz
+                        r_dst = pl.multiple_of(st * out_r_st, 16)
+                        for sp in range(sq_pairs):
+                            blk = q_stage_vmem[
+                                pl.ds(0, q_blk_rows), pl.ds(sp * 128, 128)
+                            ]
+                            for sh in q_shifts:
+                                r_blk = (
+                                    jnp.roll(blk, shift=-sh, axis=0)
+                                    if interpret
+                                    else pltpu.roll(
+                                        blk, shift=q_blk_rows - sh, axis=0
+                                    )
+                                )
+                                blk = jnp.where((lead_q & sh) != 0, r_blk, blk)
+                            q_sp = jnp.where(
+                                t_ok,
+                                blk[:st_rows].astype(jnp.bfloat16),
+                                jnp.bfloat16(0.0),
+                            )
+                            q_m = lax.dot(
+                                pool_mat,
+                                q_sp,
+                                preferred_element_type=jnp.float32,
+                            ).astype(jnp.bfloat16)
+                            q_f8_vmem[sp, pl.ds(r_dst, out_r_st), :] = q_m
+
+                    @pl.when(g_i == 0)
+                    def _wait_kmm():
+                        if interpret:
+                            @pl.loop(0, max_wr_pgs)
+                            def _wk_i(pi):
+                                d_i = kmm_vmem.at[pl.ds(pi, 1)]
+                                _async_copy(d_i, d_i, sems.at[0], wait=True)
+                        else:
+                            dst_k = kmm_vmem.at[pl.ds(0, max_wr_pgs)]
+                            _async_copy(dst_k, dst_k, sems.at[0], wait=True)
+
+                    v_cols = cdiv(gq_sz, qstride)
+                    c_ok_128 = c_iota < v_cols
+                    pg_ok_8 = pg_iota_8 < wr_pgs_g
+                    sl_ok = (
+                        pg_ok_8
+                        if n_sub_q == 1
+                        else jnp.concatenate([pg_ok_8] * n_sub_q, axis=1)
+                    )
+                    valid_sl = wr_pgs_g * n_sub_q
+                    inv_v = jnp.float32(1.0) / jnp.maximum(
+                        valid_sl.astype(jnp.float32), jnp.float32(1.0)
+                    )
+                    flat_q_grp = cu_qgrps_ref[seq_idx] + g_i
+                    acc_sc = jnp.zeros((8, out_w), jnp.float32)
+
+                    for kv_h in range(sq_kv_heads):
+                        qh_list = []
+                        for sp_off in range(4):
+                            q_pair_t = jnp.swapaxes(
+                                q_f8_vmem[kv_h * 4 + sp_off, :, :], 0, 1
+                            )
+                            qh_list.append(q_pair_t[:64, :])
+                            qh_list.append(q_pair_t[64:, :])
+                        q_64_8w = jnp.concatenate(qh_list, axis=1).astype(
+                            jnp.float32
+                        )
+                        amax = jnp.max(jnp.abs(q_64_8w))
+                        q_inv = jnp.where(
+                            amax == 0.0,
+                            jnp.float32(0.0),
+                            jnp.float32(448.0)
+                            / jnp.maximum(amax, jnp.float32(1e-12)),
+                        )
+                        q_scaled = q_64_8w * q_inv
+                        q_pos_64 = _to_f8(jnp.maximum(q_scaled, jnp.float32(0.0)))
+                        q_neg_64 = _to_f8(jnp.minimum(q_scaled, jnp.float32(0.0)))
+                        if kv_h == 0:
+                            q_pos_128 = jnp.concatenate(
+                                [q_pos_64, zero_64], axis=0
+                            )
+                            q_neg_128 = jnp.concatenate(
+                                [q_neg_64, zero_64], axis=0
+                            )
+                        else:
+                            q_pos_128 = jnp.concatenate(
+                                [zero_64, q_pos_64], axis=0
+                            )
+                            q_neg_128 = jnp.concatenate(
+                                [zero_64, q_neg_64], axis=0
+                            )
+
+                        sc_subs = []
+                        for si in range(n_sub_q):
+                            k_max_128 = kmm_vmem[:, si, :128]
+                            k_min_128 = kmm_vmem[:, si, 128:256]
+                            sc_tot = lax.dot(
+                                k_max_128,
+                                q_pos_128,
+                                preferred_element_type=jnp.float32,
+                            ) + lax.dot(
+                                k_min_128,
+                                q_neg_128,
+                                preferred_element_type=jnp.float32,
+                            )
+                            row_vecs = [
+                                jnp.max(
+                                    jnp.where(
+                                        c_ok_128,
+                                        sc_tot[:, pl.ds(qh * w_q, w_q)],
+                                        jnp.float32(-1e30),
+                                    ),
+                                    axis=1,
+                                )
+                                for qh in range(8)
+                            ]
+                            sc_subs.append(jnp.stack(row_vecs, axis=0))
+                        sc_cat = (
+                            sc_subs[0]
+                            if n_sub_q == 1
+                            else jnp.concatenate(sc_subs, axis=1)
+                        )
+                        sc_m = jnp.where(sl_ok, sc_cat, jnp.float32(0.0))
+                        mean_8 = jnp.sum(sc_m, axis=1, keepdims=True) * inv_v
+                        rel_8 = jnp.where(
+                            sl_ok, sc_m - mean_8, jnp.float32(0.0)
+                        )
+                        var_8 = (
+                            jnp.sum(rel_8 * rel_8, axis=1, keepdims=True)
+                            * inv_v
+                        )
+                        rel_8 = rel_8 * lax.rsqrt(var_8 + jnp.float32(1e-6))
+                        sc_final = jnp.max(
+                            jnp.where(sl_ok, rel_8, jnp.float32(-1e30)),
+                            axis=0,
+                            keepdims=True,
+                        )
+                        acc_sc = jnp.where(kv_h_iota == kv_h, sc_final, acc_sc)
+
+                    sc_vmem[...] = acc_sc
+                    _async_copy(
+                        sc_vmem,
+                        sc_out_hbm_ref.at[flat_q_grp],
+                        sems.at[2],
+                        wait=False,
+                    )
+                    _async_copy(
+                        sc_vmem,
+                        sc_out_hbm_ref.at[flat_q_grp],
+                        sems.at[2],
+                        wait=True,
+                    )
+
+
 def _ragged_paged_attention_kernel(*args, **kwargs):
     # distribution_ref is at index 5 (after kv_lens, page_indices, cu_q_lens,
     # cu_kv_lens, cu_seq_mask_lens).
@@ -9583,6 +10288,7 @@ def _ragged_paged_attention_kernel_loop(
     prefix_max_bkv: int = 16,
     prefix_topk_tail_local: int = 0,
     prefix_topk_global_k: int = 0,
+    prefix_topk_contig_128: bool = False,
     ring_mirror_s: int = 0,
     causal: bool = True,
     sm_scale: float,
@@ -9681,12 +10387,26 @@ def _ragged_paged_attention_kernel_loop(
     sb_sq_kv_h = k_sub_ref.shape[0] if k_sub_ref is not None else 1
     sb_pair_rows = 64 if kv_pack_bd4 else 128
     sb_phys_r = bkv_sz // (4 if kv_pack_bd4 else 2)
+    eff_sb_k = (
+        prefix_topk_global_k
+        if prefix_topk_global_k > 0
+        else prefix_topk_slices
+    )
+    eff_sb_rows = (
+        (sb_pair_rows // 2)
+        if (prefix_topk_global_k > 0 and prefix_topk_contig_128)
+        else sb_pair_rows
+    )
     sb_max_fit = (
         min(
-            sb_phys_r // (sb_sq_kv_h * prefix_topk_slices * sb_pair_rows),
-            (bkv_sz // 128) // prefix_topk_slices,
+            sb_phys_r // (sb_sq_kv_h * eff_sb_k * eff_sb_rows),
+            (bkv_sz // 128) // eff_sb_k,
         )
-        if (prefix_topk_slices > 0 and (kv_pack_dense2 or kv_pack_bd4))
+        if (
+            prefix_topk_slices > 0
+            and eff_sb_k > 0
+            and (kv_pack_dense2 or kv_pack_bd4)
+        )
         else 0
     )
     _sb_use_mk128 = k_sub_ref is not None and k_sub_ref.shape[2] == 128
@@ -10077,64 +10797,109 @@ def _ragged_paged_attention_kernel_loop(
                 def _sh_left_kv2d():
                     sh_l = -net_shift
                     n_w = cdiv(dst_rem32 + cur_sz, 128)
+                    if kv_dtype == jnp.float8_e4m3fn and not interpret:
+                        bnew_u32 = bnew_kv_ref.at[bkv_sem_idx].bitcast(
+                            jnp.uint32
+                        )
+                        kvp = _prep_u32_left_params(sh_l)
 
-                    @pl.loop(0, n_w, unroll=False)
-                    def _w_l(k_w):
-                        base_r = pl.multiple_of(dst_q32 + k_w * 128, 32)
-                        for c_i in range(n_cols_128):
-                            c_sl = pl.ds(c_i * 128, 128)
-                            blk = bnew_kv_ref[
-                                bkv_sem_idx, pl.ds(base_r, 160), c_sl
-                            ]
-                            for sh in (1, 2, 4, 8, 16):
-                                r_b = (
-                                    jnp.roll(blk, shift=-sh, axis=0)
-                                    if interpret
-                                    else pltpu.roll(
-                                        blk, shift=160 - sh, axis=0
-                                    )
+                        @pl.loop(0, n_w, unroll=False)
+                        def _w_l_u32(k_w):
+                            base_u32 = pl.multiple_of(dst_q32 // 4 + k_w * 32, 8)
+                            for c_i in range(n_cols_128):
+                                _shift_left_u32_chunk_p(
+                                    bnew_u32,
+                                    base_u32,
+                                    4,
+                                    pl.ds(c_i * 128, 128),
+                                    kvp,
                                 )
-                                blk = jnp.where((sh_l & sh) != 0, r_b, blk)
-                            bnew_kv_ref[
-                                bkv_sem_idx, pl.ds(base_r, 128), c_sl
-                            ] = blk[:128]
+                    else:
+
+                        @pl.loop(0, n_w, unroll=False)
+                        def _w_l(k_w):
+                            base_r = pl.multiple_of(dst_q32 + k_w * 128, 32)
+                            for c_i in range(n_cols_128):
+                                c_sl = pl.ds(c_i * 128, 128)
+                                blk = bnew_kv_ref[
+                                    bkv_sem_idx, pl.ds(base_r, 160), c_sl
+                                ]
+                                for sh in (1, 2, 4, 8, 16):
+                                    r_b = (
+                                        jnp.roll(blk, shift=-sh, axis=0)
+                                        if interpret
+                                        else pltpu.roll(
+                                            blk, shift=160 - sh, axis=0
+                                        )
+                                    )
+                                    blk = jnp.where((sh_l & sh) != 0, r_b, blk)
+                                bnew_kv_ref[
+                                    bkv_sem_idx, pl.ds(base_r, 128), c_sl
+                                ] = blk[:128]
 
                 @pl.when(net_shift > 0)
                 def _sh_right_kv2d():
                     sh_r = net_shift
                     n_w = cdiv(dst_rem32 + cur_sz, 128)
-                    z32 = jnp.zeros((32, 128), kv_dtype)
-
-                    @pl.loop(0, n_w, unroll=False)
-                    def _w_r(k_rev):
-                        k_w = n_w - 1 - k_rev
-                        base_r = pl.multiple_of(dst_q32 + k_w * 128, 32)
+                    if kv_dtype == jnp.float8_e4m3fn and not interpret:
+                        bnew_u32 = bnew_kv_ref.at[bkv_sem_idx].bitcast(
+                            jnp.uint32
+                        )
+                        kvrp = _prep_u32_right_params(sh_r)
+                        base0_u32 = dst_q32 // 4
+                        z8_kv = jnp.zeros((8, 128), jnp.uint32)
                         for c_i in range(n_cols_128):
                             c_sl = pl.ds(c_i * 128, 128)
-                            cur = bnew_kv_ref[
-                                bkv_sem_idx, pl.ds(base_r, 128), c_sl
-                            ]
-                            prev_r = pl.multiple_of(
-                                jnp.maximum(base_r - 32, 0), 32
-                            )
-                            prev32 = jnp.where(
-                                k_w > 0,
-                                bnew_kv_ref[
-                                    bkv_sem_idx, pl.ds(prev_r, 32), c_sl
-                                ],
-                                z32,
-                            )
-                            blk = jnp.concatenate([prev32, cur], axis=0)
-                            for sh in (1, 2, 4, 8, 16):
-                                r_b = (
-                                    jnp.roll(blk, shift=sh, axis=0)
-                                    if interpret
-                                    else pltpu.roll(blk, shift=sh, axis=0)
+
+                            def _wr_body(k_w, carry_kv_i, c_sl=c_sl):
+                                base_u32 = pl.multiple_of(
+                                    base0_u32 + k_w * 32, 8
                                 )
-                                blk = jnp.where((sh_r & sh) != 0, r_b, blk)
-                            bnew_kv_ref[
-                                bkv_sem_idx, pl.ds(base_r, 128), c_sl
-                            ] = blk[32:160]
+                                return _shift_right_u32_chunk_p(
+                                    bnew_u32,
+                                    base_u32,
+                                    4,
+                                    c_sl,
+                                    carry_kv_i,
+                                    kvrp,
+                                )
+
+                            _ = lax.fori_loop(
+                                0, n_w, _wr_body, z8_kv, unroll=False
+                            )
+                    else:
+                        z32 = jnp.zeros((32, 128), kv_dtype)
+
+                        @pl.loop(0, n_w, unroll=False)
+                        def _w_r(k_rev):
+                            k_w = n_w - 1 - k_rev
+                            base_r = pl.multiple_of(dst_q32 + k_w * 128, 32)
+                            for c_i in range(n_cols_128):
+                                c_sl = pl.ds(c_i * 128, 128)
+                                cur = bnew_kv_ref[
+                                    bkv_sem_idx, pl.ds(base_r, 128), c_sl
+                                ]
+                                prev_r = pl.multiple_of(
+                                    jnp.maximum(base_r - 32, 0), 32
+                                )
+                                prev32 = jnp.where(
+                                    k_w > 0,
+                                    bnew_kv_ref[
+                                        bkv_sem_idx, pl.ds(prev_r, 32), c_sl
+                                    ],
+                                    z32,
+                                )
+                                blk = jnp.concatenate([prev32, cur], axis=0)
+                                for sh in (1, 2, 4, 8, 16):
+                                    r_b = (
+                                        jnp.roll(blk, shift=sh, axis=0)
+                                        if interpret
+                                        else pltpu.roll(blk, shift=sh, axis=0)
+                                    )
+                                    blk = jnp.where((sh_r & sh) != 0, r_b, blk)
+                                bnew_kv_ref[
+                                    bkv_sem_idx, pl.ds(base_r, 128), c_sl
+                                ] = blk[32:160]
 
             def _pack_2d_chunk(cur_tok_start, cur_sz):
                 if debug_mode:
@@ -10767,6 +11532,11 @@ def _ragged_paged_attention_kernel_loop(
                 qgrp_id_od = cu_qgrps_ref[seq_idx] + bq_idx
                 if use_glob_od_en_k:
                     n_glob_w_od = (prefix_topk_global_k + 1) // 2
+                    sb_dma_rows_od = (
+                        sb_pair_rows // 2
+                        if prefix_topk_contig_128
+                        else sb_pair_rows
+                    )
                     for kv_h_od in range(sb_sq_kv_h):
                         base_off_od = (
                             qgrp_id_od * prefix_max_bkv * sb_sq_kv_h
@@ -10786,7 +11556,11 @@ def _ragged_paged_attention_kernel_loop(
                                         start_kv_page_idx + bi_od * bkv_p
                                     )
                                     p_in_bkv_od = h_v_od // h_per_pg_od
-                                    s_in_pg_od = (h_v_od >> 1) % pairs_per_pg_od
+                                    s_in_pg_od = (
+                                        (h_v_od % h_per_pg_od)
+                                        if prefix_topk_contig_128
+                                        else ((h_v_od >> 1) % pairs_per_pg_od)
+                                    )
                                     page_idx_od = jnp.minimum(
                                         pg_off_bi + p_in_bkv_od,
                                         num_page_indices - 1,
@@ -10795,28 +11569,28 @@ def _ragged_paged_attention_kernel_loop(
                                     dst_r_od = (
                                         kv_h_od * prefix_topk_global_k
                                         + k_i_od
-                                    ) * sb_pair_rows
+                                    ) * sb_dma_rows_od
                                     src_od = (
                                         kv_cache_hbm_ref.at[
                                             phys_p_od,
                                             pl.ds(
-                                                s_in_pg_od * sb_pair_rows,
-                                                sb_pair_rows,
+                                                s_in_pg_od * sb_dma_rows_od,
+                                                sb_dma_rows_od,
                                             ),
                                         ]
                                         if interpret
                                         else cache_hbm_ref.at[
                                             pl.ds(
                                                 phys_p_od * phys_page_size
-                                                + s_in_pg_od * sb_pair_rows,
-                                                sb_pair_rows,
+                                                + s_in_pg_od * sb_dma_rows_od,
+                                                sb_dma_rows_od,
                                             )
                                         ]
                                     )
                                     _async_copy(
                                         src_od,
                                         vmem_ref.at[
-                                            pl.ds(dst_r_od, sb_pair_rows)
+                                            pl.ds(dst_r_od, sb_dma_rows_od)
                                         ],
                                         sem,
                                         wait=False,
@@ -10950,10 +11724,15 @@ def _ragged_paged_attention_kernel_loop(
                         @pl.when(is_any_sb_od_2d)
                         def _wait_sb_od_dmas_2d():
                             if use_glob_od_en_k:
+                                sb_wait_rows_od = (
+                                    sb_pair_rows // 2
+                                    if prefix_topk_contig_128
+                                    else sb_pair_rows
+                                )
                                 tot_sb_r = (
                                     sb_sq_kv_h
                                     * prefix_topk_global_k
-                                    * sb_pair_rows
+                                    * sb_wait_rows_od
                                 )
                             else:
                                 k_w_od = lax.select(
@@ -12166,20 +12945,31 @@ def _ragged_paged_attention_kernel_loop(
             win_r = 256 + bq_row_align
             shifts = (1, 2, 4, 8, 16) if bq_row_align == 32 else (1, 2, 4, 8)
 
-            @pl.loop(0, sq_p, unroll=False)
-            def _sh_q_s(s_i):
-                c_sl = pl.ds(pl.multiple_of(s_i * 128, 128), 128)
-                for h_i in range(n_chunks_q):
-                    r_base = h_i * 256
-                    blk = vmem_slot_ref[pl.ds(r_base, win_r), c_sl]
-                    for sh in shifts:
-                        r_blk = (
-                            jnp.roll(blk, shift=-sh, axis=0)
-                            if interpret
-                            else pltpu.roll(blk, shift=win_r - sh, axis=0)
-                        )
-                        blk = jnp.where((lead_q & sh) != 0, r_blk, blk)
-                    vmem_slot_ref[pl.ds(r_base, 256), c_sl] = blk[:256]
+            if bq_row_align == 32 and not interpret:
+                vmem_u32 = vmem_slot_ref.bitcast(jnp.uint32)
+                qp = _prep_u32_left_params(lead_q)
+
+                @pl.loop(0, sq_p, unroll=False)
+                def _sh_q_s_u32(s_i):
+                    c_sl = pl.ds(pl.multiple_of(s_i * 128, 128), 128)
+                    for h_i in range(n_chunks_q):
+                        _shift_left_u32_chunk_p(vmem_u32, h_i * 64, 8, c_sl, qp)
+            else:
+
+                @pl.loop(0, sq_p, unroll=False)
+                def _sh_q_s(s_i):
+                    c_sl = pl.ds(pl.multiple_of(s_i * 128, 128), 128)
+                    for h_i in range(n_chunks_q):
+                        r_base = h_i * 256
+                        blk = vmem_slot_ref[pl.ds(r_base, win_r), c_sl]
+                        for sh in shifts:
+                            r_blk = (
+                                jnp.roll(blk, shift=-sh, axis=0)
+                                if interpret
+                                else pltpu.roll(blk, shift=win_r - sh, axis=0)
+                            )
+                            blk = jnp.where((lead_q & sh) != 0, r_blk, blk)
+                        vmem_slot_ref[pl.ds(r_base, 256), c_sl] = blk[:256]
 
     def _fetch_bq(seq_idx, bq_idx, bq_sem_idx, *, wait=False):
         sem = sems.at[1, bq_sem_idx]
@@ -12897,6 +13687,7 @@ def _ragged_paged_attention_kernel_loop(
                 sb_allow_4=sb_allow_4,
                 sb_allow_2=sb_allow_2,
                 prefix_topk_global_k=prefix_topk_global_k,
+                prefix_topk_contig_128=prefix_topk_contig_128,
             )
             return
 
@@ -15008,6 +15799,7 @@ def get_vmem_limit():
         "_prefill_topk_tail_local",
         "_prefill_topk_kpool",
         "_prefill_topk_global_k",
+        "_prefill_topk_quest",
     ),
     donate_argnames=("queries", "keys", "values", "kv_cache_fused"),
 )
@@ -15109,6 +15901,7 @@ def ragged_paged_attention(
     _prefill_topk_tail_local: int = 0,
     _prefill_topk_kpool: int = 1,
     _prefill_topk_global_k: int = 0,
+    _prefill_topk_quest: bool = False,
     k_summary: jax.Array | None = None,
 ):
     """Ragged paged attention with fused KV cache.
@@ -15288,7 +16081,7 @@ def ragged_paged_attention(
         ):
             shared_pages = None
         if _use_decode_fast and _skip_mixed and chunk_prefill_size is None:
-            return run_decode_fast_rpa(
+            o_dec_fast, kv_dec_fast = run_decode_fast_rpa(
                 queries,
                 keys,
                 values,
@@ -15315,7 +16108,11 @@ def ragged_paged_attention(
                 kv_pack_dense2=_kv_pack_dense2,
                 kv_pack_bd4=_kv_pack_bd4,
                 force_native_tp16=_decode_tp16_prepared,
+                k_summary=k_summary,
             )
+            if k_summary is not None:
+                return o_dec_fast, kv_dec_fast, k_summary
+            return o_dec_fast, kv_dec_fast
 
     if _prepared_inputs:
         q, kv = queries, keys
@@ -16074,6 +16871,7 @@ def ragged_paged_attention(
         prefix_static_sink_slices_eff = 0
         prefix_topk_tail_local_eff = 0
         prefix_topk_global_k_eff = 0
+        prefix_topk_contig_128_eff = False
         if (
             not use_prefix_topk
             and use_stationary_q_v2
@@ -16146,22 +16944,29 @@ def ragged_paged_attention(
             eff_bq_k1 = bq_sz_k1 if static_q_len is None else min(bq_sz_k1, static_q_len)
             k1_n_qgrps_per_bq = max(1, eff_bq_k1 // q_grp_sz_topk)
             topk_in_kernel_eff = bool(_prefill_topk_in_kernel)
+            n_sub_q = k_summary_cur.shape[1] if has_k_sum else 0
+            quest_k1_eligible = bool(
+                _prefill_topk_quest
+                and has_k_sum
+                and n_sub_q in (1, 4)
+                and eff_qs_topk in (1, 2, 4, 8, 16, 32, 64)
+                and w_q_topk >= 16
+                and (w_q_topk % 16) == 0
+                and (bkv_sz % 512) == 0
+            )
+            allowed_glob_ks = (
+                (2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48)
+                if quest_k1_eligible
+                else (2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32)
+            )
+            row_per_glob_k = (
+                (32 if _kv_pack_bd4 else 64)
+                if quest_k1_eligible
+                else (64 if _kv_pack_bd4 else 128)
+            )
             use_global_topk_en = bool(
                 topk_in_kernel_eff
-                and _prefill_topk_global_k in (
-                    2,
-                    4,
-                    6,
-                    8,
-                    10,
-                    12,
-                    14,
-                    16,
-                    20,
-                    24,
-                    28,
-                    32,
-                )
+                and _prefill_topk_global_k in allowed_glob_ks
                 and is_compact_2d_qkv
                 and (page_size % 256 == 0)
                 and use_mk128_v2
@@ -16179,168 +16984,97 @@ def ragged_paged_attention(
                 and q_grp_sz_topk == bq_sz
                 and (static_q_len is None or static_q_len >= bq_sz)
                 and _prefill_topk_global_k <= num_h_per_bkv
-                and (
-                    _prefill_topk_global_k
-                    * sq_kv_heads
-                    * (64 if _kv_pack_bd4 else 128)
-                )
+                and (_prefill_topk_global_k * sq_kv_heads * row_per_glob_k)
                 <= (bkv_sz // (4 if _kv_pack_bd4 else 2))
             )
+            use_quest_k1_en = bool(use_global_topk_en and quest_k1_eligible)
             topk_global_k_val = (
                 int(_prefill_topk_global_k) if use_global_topk_en else 0
             )
             topk_global_cand_k1 = (
                 cdiv(topk_global_k_val, 4) * 4 if topk_global_k_val > 0 else 0
             )
-            sc_out_dtype_k1 = jnp.int32 if topk_in_kernel_eff else jnp.float32
-            k1_q_stage_rows = (
-                128 * eff_qs_topk
-                if eff_qs_topk in (4, 8, 16, 32, 64)
-                else 256
-            )
-            q_k1_bf16_n = (
-                1 if eff_qs_topk in (4, 8, 16, 32, 64) else k1_n_qgrps_per_bq
-            )
-            bnew_k_step_k1 = min(bkv_sz, 1024)
-            bnew_k_scratch_k1 = (
-                pltpu.VMEM((2, bnew_k_step_k1 + 64, 128), kv_cache.dtype)
-                if is_compact_2d_qkv
-                else pltpu.VMEM((2, bnew_k_step_k1, *kv.shape[1:]), kv.dtype)
-            )
-            k_mix_scratch_k1 = pltpu.VMEM((256, 128), kv_cache.dtype)
-            k1_scratches = [
-                (
-                    pltpu.VMEM(
-                        (
-                            2,
-                            4 * sq_kv_heads,
-                            k1_q_stage_rows
-                            + (32 if q.dtype == jnp.float8_e4m3fn else 16),
-                            128,
-                        ),
-                        q.dtype,
-                    )
-                    if is_compact_2d_qkv
-                    else pltpu.VMEM((2, 1, k1_q_stage_rows, *q.shape[2:]), q.dtype)
-                ),
-                pltpu.VMEM(
-                    (2, bkv_phys_rows, bkv_stride, *kv_cache.shape[3:]),
-                    kv_cache.dtype,
-                ),
-                pltpu.SemaphoreType.DMA((4, 2)),
-                pltpu.VMEM(
-                    (sq_kv_heads, num_h_per_bkv, n_k_per_h_k1, 64),
-                    kv_cache.dtype,
-                ),
-                pltpu.VMEM(
-                    (q_k1_bf16_n, sq_q_heads, 64, w_q_topk), jnp.bfloat16
-                ),
-                pltpu.VMEM(
-                    (k1_n_qgrps_per_bq, sq_q_heads, 64, w_q_topk), kv_cache.dtype
-                ),
-                pltpu.VMEM((k1_n_qgrps_per_bq, sq_kv_heads, 8, 128), jnp.float32),
-                pltpu.VMEM((16, 8, w_red_topk), jnp.bfloat16),
-                pltpu.VMEM((2, k1_n_qgrps_per_bq, 8, 128), sc_out_dtype_k1),
-                bnew_k_scratch_k1,
-                k_mix_scratch_k1,
-            ]
-            k1_kernel = pl.pallas_call(
-                functools.partial(
-                    _prefix_score_kernel,
-                    bkv_sz=bkv_sz,
-                    bq_sz=bq_sz_k1,
-                    q_grp_sz=q_grp_sz_topk,
-                    qstride=eff_qs_topk,
-                    exp_scale=k1_exp_scale,
-                    case=case,
-                    static_q_len=static_q_len,
-                    kv_pack_dense2=_kv_pack_dense2,
-                    kv_pack_bd4=_kv_pack_bd4,
-                    interpret=bool(_interpret),
-                    topk_slices=_prefill_topk_slices,
-                    topk_in_kernel=topk_in_kernel_eff,
-                    topk_gqa_batch=_prefill_topk_gqa_batch,
-                    topk_k_pair=_prefill_topk_k_pair,
-                    topk_sink_slices=topk_sink_slices_eff,
-                    topk_tail_local=topk_tail_local_eff,
-                    topk_kpool=topk_kpool_eff,
-                    stage2_bq_sz=eff_bq_topk,
-                    topk_global_cand=topk_global_cand_k1,
-                ),
-                grid_spec=pltpu.PrefetchScalarGridSpec(
-                    num_scalar_prefetch=6,
-                    in_specs=[
-                        pl.BlockSpec(memory_space=pltpu.HBM),
-                        pl.BlockSpec(memory_space=pltpu.HBM),
-                        pl.BlockSpec(memory_space=pltpu.HBM),
-                    ],
-                    out_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
-                    grid=(1,),
-                    scratch_shapes=k1_scratches,
-                ),
-                compiler_params=pltpu.CompilerParams(
-                    dimension_semantics=("arbitrary",),
-                    vmem_limit_bytes=vmem_limit_bytes,
-                    disable_bounds_checks=True,
-                    **(_semaphore_kwargs(disable_semaphore_checks)),
-                ),
-                out_shape=(
-                    [
-                        pltpu.HBM(
-                            shape=(max_q_grps_topk, max_bkv_topk, 8, 128),
-                            dtype=sc_out_dtype_k1,
-                        )
-                    ]
-                    if tpu_version >= 7
-                    else [
-                        jax.ShapeDtypeStruct(
-                            shape=(max_q_grps_topk, max_bkv_topk, 8, 128),
-                            dtype=sc_out_dtype_k1,
-                        )
-                    ]
-                ),
-                interpret=_interpret,
-                name=f"{scope_name}-ptk_score",
-            )
             k1_sp = (kv_lens, page_indices, cu_q_lens, cu_kv_lens, cu_qgrps, distribution)
-            if tpu_version >= 7:
-                (sc_hbm_out,) = k1_kernel(
-                    *k1_sp,
-                    pltpu.with_memory_space_constraint(q, pltpu.HBM),
-                    pltpu.with_memory_space_constraint(kv, pltpu.HBM),
-                    pltpu.with_memory_space_constraint(kv_cache, pltpu.HBM),
+            if use_quest_k1_en:
+                bkv_p_q = bkv_sz // 512
+                q_buf_pg_q = cdiv(max_bkv_topk * bkv_p_q, 128) * 128
+                q_al_q = 32 if q.dtype == jnp.float8_e4m3fn else 16
+                k1_quest_scratches = [
+                    pltpu.VMEM((16 * eff_qs_topk + q_al_q, q.shape[1]), q.dtype),
+                    pltpu.VMEM((4 * sq_kv_heads, w_q_topk, 128), jnp.bfloat16),
+                    pltpu.VMEM((q_buf_pg_q, n_sub_q, 256), jnp.float8_e4m3fn),
+                    pltpu.VMEM((8, n_sub_q * q_buf_pg_q), jnp.float32),
+                    pltpu.SemaphoreType.DMA((4,)),
+                ]
+                k1_quest_kernel = pl.pallas_call(
+                    functools.partial(
+                        _prefix_quest_score_kernel,
+                        bkv_sz=bkv_sz,
+                        q_grp_sz=q_grp_sz_topk,
+                        qstride=eff_qs_topk,
+                        case=case,
+                        kv_pack_dense2=_kv_pack_dense2,
+                        kv_pack_bd4=_kv_pack_bd4,
+                        interpret=bool(_interpret),
+                        topk_tail_local=topk_tail_local_eff,
+                    ),
+                    grid_spec=pltpu.PrefetchScalarGridSpec(
+                        num_scalar_prefetch=6,
+                        in_specs=[
+                            pl.BlockSpec(memory_space=pltpu.HBM),
+                            pl.BlockSpec(memory_space=pltpu.HBM),
+                        ],
+                        out_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+                        grid=(1,),
+                        scratch_shapes=k1_quest_scratches,
+                    ),
+                    compiler_params=pltpu.CompilerParams(
+                        dimension_semantics=("arbitrary",),
+                        vmem_limit_bytes=vmem_limit_bytes,
+                        disable_bounds_checks=True,
+                        **(_semaphore_kwargs(disable_semaphore_checks)),
+                    ),
+                    out_shape=(
+                        [
+                            pltpu.HBM(
+                                shape=(max_q_grps_topk, 8, n_sub_q * q_buf_pg_q),
+                                dtype=jnp.float32,
+                            )
+                        ]
+                        if tpu_version >= 7
+                        else [
+                            jax.ShapeDtypeStruct(
+                                shape=(max_q_grps_topk, 8, n_sub_q * q_buf_pg_q),
+                                dtype=jnp.float32,
+                            )
+                        ]
+                    ),
+                    interpret=_interpret,
+                    name=f"{scope_name}-ptk_quest_n{n_sub_q}",
                 )
-            else:
-                (sc_hbm_out,) = k1_kernel(*k1_sp, q, kv, kv_cache)
+                if tpu_version >= 7:
+                    (sc_q_out,) = k1_quest_kernel(
+                        *k1_sp,
+                        pltpu.with_memory_space_constraint(q, pltpu.HBM),
+                        pltpu.with_memory_space_constraint(k_summary_cur, pltpu.HBM),
+                    )
+                else:
+                    (sc_q_out,) = k1_quest_kernel(*k1_sp, q, k_summary_cur)
 
-            if topk_in_kernel_eff and topk_global_k_val > 0:
-                _loc_n_w = cdiv(_prefill_topk_slices, 4)
                 _glob_k = topk_global_k_val
                 _glob_w = (_glob_k + 1) // 2
-                _n_i32_out = max(_loc_n_w, _glob_w)
-                _loc_words = sc_hbm_out[:, :, :sq_kv_heads, :_loc_n_w]
-                if _n_i32_out > _loc_n_w:
-                    _loc_words = jnp.pad(
-                        _loc_words,
-                        ((0, 0), (0, 0), (0, 0), (0, _n_i32_out - _loc_n_w)),
-                    )
-                _cand_w = cdiv(_glob_k, 4)
-                _cw_u32 = sc_hbm_out[:, :, :sq_kv_heads, :_cand_w].astype(
-                    jnp.uint32
+                _n_i32_out = max(cdiv(_prefill_topk_slices, 4), _glob_w)
+                _n_valid_pgs = max_bkv_topk * bkv_p_q
+                _sc_bkv = jnp.transpose(
+                    sc_q_out[:, :sq_kv_heads, :]
+                    .reshape(max_q_grps_topk, sq_kv_heads, n_sub_q, q_buf_pg_q)[
+                        ..., :_n_valid_pgs
+                    ]
+                    .reshape(
+                        max_q_grps_topk, sq_kv_heads, n_sub_q, max_bkv_topk, bkv_p_q
+                    ),
+                    (0, 1, 3, 4, 2),
                 )
-                _cand_sl = jnp.stack(
-                    [
-                        (
-                            (_cw_u32 >> jnp.uint32(8 * bi))
-                            & jnp.uint32(0xFF)
-                        ).astype(jnp.int32)
-                        for bi in range(4)
-                    ],
-                    axis=-1,
-                ).reshape(
-                    max_q_grps_topk, max_bkv_topk, sq_kv_heads, _cand_w * 4
-                )[..., :_glob_k]
-                _cand_sc = sc_hbm_out[:, :, :sq_kv_heads, 8 : 8 + _glob_k]
                 _seq_of_g = jnp.sum(
                     jnp.arange(max_q_grps_topk, dtype=jnp.int32)[:, None]
                     >= cu_qgrps[1:][None, :],
@@ -16361,28 +17095,55 @@ def ragged_paged_attention(
                     // bkv_sz
                 )
                 _wr_lim_g = jnp.minimum(_kv_q_gap_g // bkv_sz, _tail_bkv_g)
-                _bkv_grid = jnp.broadcast_to(
+                _bkv_ok_q = (
                     jnp.arange(max_bkv_topk, dtype=jnp.int32)[
-                        None, :, None, None
-                    ],
-                    (max_q_grps_topk, max_bkv_topk, sq_kv_heads, _glob_k),
+                        None, None, :, None, None
+                    ]
+                    < _wr_lim_g[:, None, None, None, None]
                 )
-                _cand_sc_m = jnp.where(
-                    _bkv_grid < _wr_lim_g[:, None, None, None],
-                    _cand_sc,
-                    jnp.int32(-2147483648),
-                )
-                _flat_sc = jnp.transpose(_cand_sc_m, (0, 2, 1, 3)).reshape(
-                    max_q_grps_topk, sq_kv_heads, max_bkv_topk * _glob_k
-                )
-                _flat_sl = jnp.transpose(_cand_sl, (0, 2, 1, 3)).reshape(
-                    max_q_grps_topk, sq_kv_heads, max_bkv_topk * _glob_k
-                )
-                _, _g_pos = lax.top_k(_flat_sc, _glob_k, is_stable=False)
-                _g_sl = jnp.take_along_axis(
-                    _flat_sl, _g_pos, axis=-1
-                ).astype(jnp.uint32)
-                _g_bkv = (_g_pos // _glob_k).astype(jnp.uint32)
+                _sc_bkv_m = jnp.where(_bkv_ok_q, _sc_bkv, jnp.float32(-1e30))
+                if n_sub_q == 4:
+                    _sc_flat = _sc_bkv_m.reshape(
+                        max_q_grps_topk, sq_kv_heads, _n_valid_pgs * 4
+                    )
+                    _n_pin = min(topk_sink_slices_eff, _glob_k, bkv_p_q * 4)
+                    if _n_pin > 0:
+                        _pin_m = (
+                            jnp.arange(_n_valid_pgs * 4, dtype=jnp.int32)[
+                                None, None, :
+                            ]
+                            < _n_pin
+                        ) & (_wr_lim_g[:, None, None] >= 1)
+                        _sc_flat = jnp.where(_pin_m, jnp.float32(1e30), _sc_flat)
+                    _, _g_pos = lax.top_k(_sc_flat, _glob_k, is_stable=False)
+                else:
+                    _sc_pg = _sc_bkv_m.reshape(
+                        max_q_grps_topk, sq_kv_heads, _n_valid_pgs
+                    )
+                    _n_top_pg = cdiv(_glob_k, 4)
+                    _n_pin_pg = min(
+                        cdiv(topk_sink_slices_eff, 4), _n_top_pg, bkv_p_q
+                    )
+                    if _n_pin_pg > 0:
+                        _pin_pg_m = (
+                            jnp.arange(_n_valid_pgs, dtype=jnp.int32)[
+                                None, None, :
+                            ]
+                            < _n_pin_pg
+                        ) & (_wr_lim_g[:, None, None] >= 1)
+                        _sc_pg = jnp.where(
+                            _pin_pg_m, jnp.float32(1e30), _sc_pg
+                        )
+                    _, _pg_pos = lax.top_k(_sc_pg, _n_top_pg, is_stable=False)
+                    _g_pos = (
+                        _pg_pos[..., None] * jnp.int32(4)
+                        + jnp.arange(4, dtype=jnp.int32)
+                    ).reshape(max_q_grps_topk, sq_kv_heads, _n_top_pg * 4)[
+                        ..., :_glob_k
+                    ]
+                _h_per_bkv_q = bkv_p_q * 4
+                _g_bkv = (_g_pos // _h_per_bkv_q).astype(jnp.uint32)
+                _g_sl = (_g_pos % _h_per_bkv_q).astype(jnp.uint32)
                 _g_u16 = (_g_bkv | (_g_sl << jnp.uint32(8))).reshape(
                     max_q_grps_topk, sq_kv_heads, _glob_w, 2
                 )
@@ -16393,45 +17154,256 @@ def ragged_paged_attention(
                     _g_i32 = jnp.pad(
                         _g_i32, ((0, 0), (0, 0), (0, _n_i32_out - _glob_w))
                     )
-                _bkv0_new = jnp.where(
-                    (_wr_lim_g >= 1)[:, None, None],
-                    _g_i32,
-                    _loc_words[:, 0, :, :],
-                )
-                _loc_words = _loc_words.at[:, 0, :, :].set(_bkv0_new)
-                prefix_topk_packed = _loc_words.reshape(-1)
-            elif topk_in_kernel_eff:
-                prefix_topk_packed = sc_hbm_out[
-                    :, :, :sq_kv_heads, : cdiv(_prefill_topk_slices, 4)
-                ].reshape(-1)
-            else:
-                sc_active = sc_hbm_out[:, :, :sq_kv_heads, :num_h_per_bkv]
-                _, top_idx = lax.top_k(sc_active, _prefill_topk_slices, is_stable=False)
-                n_i32_out = cdiv(_prefill_topk_slices, 4)
-                top_u8_raw = top_idx.astype(jnp.uint32)
-                if _prefill_topk_slices % 4 != 0:
-                    pad_c = n_i32_out * 4 - _prefill_topk_slices
-                    top_u8_raw = jnp.pad(
-                        top_u8_raw,
-                        ((0, 0), (0, 0), (0, 0), (0, pad_c)),
-                    )
-                top_u8 = top_u8_raw.reshape(
-                    max_q_grps_topk,
-                    max_bkv_topk,
-                    sq_kv_heads,
-                    n_i32_out,
-                    4,
-                )
                 prefix_topk_packed = (
-                    (
-                        top_u8[..., 0]
-                        | (top_u8[..., 1] << jnp.uint32(8))
-                        | (top_u8[..., 2] << jnp.uint32(16))
-                        | (top_u8[..., 3] << jnp.uint32(24))
+                    jnp.zeros(
+                        (max_q_grps_topk, max_bkv_topk, sq_kv_heads, _n_i32_out),
+                        dtype=jnp.int32,
                     )
-                    .astype(jnp.int32)
+                    .at[:, 0, :, :]
+                    .set(_g_i32)
                     .reshape(-1)
                 )
+                prefix_topk_contig_128_eff = True
+            else:
+                sc_out_dtype_k1 = jnp.int32 if topk_in_kernel_eff else jnp.float32
+                k1_q_stage_rows = (
+                    128 * eff_qs_topk
+                    if eff_qs_topk in (4, 8, 16, 32, 64)
+                    else 256
+                )
+                q_k1_bf16_n = (
+                    1 if eff_qs_topk in (4, 8, 16, 32, 64) else k1_n_qgrps_per_bq
+                )
+                bnew_k_step_k1 = min(bkv_sz, 1024)
+                bnew_k_scratch_k1 = (
+                    pltpu.VMEM((2, bnew_k_step_k1 + 64, 128), kv_cache.dtype)
+                    if is_compact_2d_qkv
+                    else pltpu.VMEM((2, bnew_k_step_k1, *kv.shape[1:]), kv.dtype)
+                )
+                k_mix_scratch_k1 = pltpu.VMEM((256, 128), kv_cache.dtype)
+                k1_scratches = [
+                    (
+                        pltpu.VMEM(
+                            (
+                                2,
+                                4 * sq_kv_heads,
+                                k1_q_stage_rows
+                                + (32 if q.dtype == jnp.float8_e4m3fn else 16),
+                                128,
+                            ),
+                            q.dtype,
+                        )
+                        if is_compact_2d_qkv
+                        else pltpu.VMEM((2, 1, k1_q_stage_rows, *q.shape[2:]), q.dtype)
+                    ),
+                    pltpu.VMEM(
+                        (2, bkv_phys_rows, bkv_stride, *kv_cache.shape[3:]),
+                        kv_cache.dtype,
+                    ),
+                    pltpu.SemaphoreType.DMA((4, 2)),
+                    pltpu.VMEM(
+                        (sq_kv_heads, num_h_per_bkv, n_k_per_h_k1, 64),
+                        kv_cache.dtype,
+                    ),
+                    pltpu.VMEM(
+                        (q_k1_bf16_n, sq_q_heads, 64, w_q_topk), jnp.bfloat16
+                    ),
+                    pltpu.VMEM(
+                        (k1_n_qgrps_per_bq, sq_q_heads, 64, w_q_topk), kv_cache.dtype
+                    ),
+                    pltpu.VMEM((k1_n_qgrps_per_bq, sq_kv_heads, 8, 128), jnp.float32),
+                    pltpu.VMEM((16, 8, w_red_topk), jnp.bfloat16),
+                    pltpu.VMEM((2, k1_n_qgrps_per_bq, 8, 128), sc_out_dtype_k1),
+                    bnew_k_scratch_k1,
+                    k_mix_scratch_k1,
+                ]
+                k1_kernel = pl.pallas_call(
+                    functools.partial(
+                        _prefix_score_kernel,
+                        bkv_sz=bkv_sz,
+                        bq_sz=bq_sz_k1,
+                        q_grp_sz=q_grp_sz_topk,
+                        qstride=eff_qs_topk,
+                        exp_scale=k1_exp_scale,
+                        case=case,
+                        static_q_len=static_q_len,
+                        kv_pack_dense2=_kv_pack_dense2,
+                        kv_pack_bd4=_kv_pack_bd4,
+                        interpret=bool(_interpret),
+                        topk_slices=_prefill_topk_slices,
+                        topk_in_kernel=topk_in_kernel_eff,
+                        topk_gqa_batch=_prefill_topk_gqa_batch,
+                        topk_k_pair=_prefill_topk_k_pair,
+                        topk_sink_slices=topk_sink_slices_eff,
+                        topk_tail_local=topk_tail_local_eff,
+                        topk_kpool=topk_kpool_eff,
+                        stage2_bq_sz=eff_bq_topk,
+                        topk_global_cand=topk_global_cand_k1,
+                    ),
+                    grid_spec=pltpu.PrefetchScalarGridSpec(
+                        num_scalar_prefetch=6,
+                        in_specs=[
+                            pl.BlockSpec(memory_space=pltpu.HBM),
+                            pl.BlockSpec(memory_space=pltpu.HBM),
+                            pl.BlockSpec(memory_space=pltpu.HBM),
+                        ],
+                        out_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+                        grid=(1,),
+                        scratch_shapes=k1_scratches,
+                    ),
+                    compiler_params=pltpu.CompilerParams(
+                        dimension_semantics=("arbitrary",),
+                        vmem_limit_bytes=vmem_limit_bytes,
+                        disable_bounds_checks=True,
+                        **(_semaphore_kwargs(disable_semaphore_checks)),
+                    ),
+                    out_shape=(
+                        [
+                            pltpu.HBM(
+                                shape=(max_q_grps_topk, max_bkv_topk, 8, 128),
+                                dtype=sc_out_dtype_k1,
+                            )
+                        ]
+                        if tpu_version >= 7
+                        else [
+                            jax.ShapeDtypeStruct(
+                                shape=(max_q_grps_topk, max_bkv_topk, 8, 128),
+                                dtype=sc_out_dtype_k1,
+                            )
+                        ]
+                    ),
+                    interpret=_interpret,
+                    name=f"{scope_name}-ptk_score",
+                )
+                if tpu_version >= 7:
+                    (sc_hbm_out,) = k1_kernel(
+                        *k1_sp,
+                        pltpu.with_memory_space_constraint(q, pltpu.HBM),
+                        pltpu.with_memory_space_constraint(kv, pltpu.HBM),
+                        pltpu.with_memory_space_constraint(kv_cache, pltpu.HBM),
+                    )
+                else:
+                    (sc_hbm_out,) = k1_kernel(*k1_sp, q, kv, kv_cache)
+
+                if topk_in_kernel_eff and topk_global_k_val > 0:
+                    _loc_n_w = cdiv(_prefill_topk_slices, 4)
+                    _glob_k = topk_global_k_val
+                    _glob_w = (_glob_k + 1) // 2
+                    _n_i32_out = max(_loc_n_w, _glob_w)
+                    _loc_words = sc_hbm_out[:, :, :sq_kv_heads, :_loc_n_w]
+                    if _n_i32_out > _loc_n_w:
+                        _loc_words = jnp.pad(
+                            _loc_words,
+                            ((0, 0), (0, 0), (0, 0), (0, _n_i32_out - _loc_n_w)),
+                        )
+                    _cand_w = cdiv(_glob_k, 4)
+                    _cw_u32 = sc_hbm_out[:, :, :sq_kv_heads, :_cand_w].astype(
+                        jnp.uint32
+                    )
+                    _cand_sl = jnp.stack(
+                        [
+                            (
+                                (_cw_u32 >> jnp.uint32(8 * bi))
+                                & jnp.uint32(0xFF)
+                            ).astype(jnp.int32)
+                            for bi in range(4)
+                        ],
+                        axis=-1,
+                    ).reshape(
+                        max_q_grps_topk, max_bkv_topk, sq_kv_heads, _cand_w * 4
+                    )[..., :_glob_k]
+                    _cand_sc = sc_hbm_out[:, :, :sq_kv_heads, 8 : 8 + _glob_k]
+                    _seq_of_g = jnp.sum(
+                        jnp.arange(max_q_grps_topk, dtype=jnp.int32)[:, None]
+                        >= cu_qgrps[1:][None, :],
+                        axis=1,
+                    )
+                    _bq_of_g = (
+                        jnp.arange(max_q_grps_topk, dtype=jnp.int32)
+                        - cu_qgrps[_seq_of_g]
+                    )
+                    _kv_q_gap_g = jnp.maximum(kv_lens - q_lens_topk, 0)[_seq_of_g]
+                    _tail_bkv_g = (
+                        jnp.maximum(
+                            _kv_q_gap_g
+                            + _bq_of_g * q_grp_sz_topk
+                            - topk_tail_local_eff,
+                            0,
+                        )
+                        // bkv_sz
+                    )
+                    _wr_lim_g = jnp.minimum(_kv_q_gap_g // bkv_sz, _tail_bkv_g)
+                    _bkv_grid = jnp.broadcast_to(
+                        jnp.arange(max_bkv_topk, dtype=jnp.int32)[
+                            None, :, None, None
+                        ],
+                        (max_q_grps_topk, max_bkv_topk, sq_kv_heads, _glob_k),
+                    )
+                    _cand_sc_m = jnp.where(
+                        _bkv_grid < _wr_lim_g[:, None, None, None],
+                        _cand_sc,
+                        jnp.int32(-2147483648),
+                    )
+                    _flat_sc = jnp.transpose(_cand_sc_m, (0, 2, 1, 3)).reshape(
+                        max_q_grps_topk, sq_kv_heads, max_bkv_topk * _glob_k
+                    )
+                    _flat_sl = jnp.transpose(_cand_sl, (0, 2, 1, 3)).reshape(
+                        max_q_grps_topk, sq_kv_heads, max_bkv_topk * _glob_k
+                    )
+                    _, _g_pos = lax.top_k(_flat_sc, _glob_k, is_stable=False)
+                    _g_sl = jnp.take_along_axis(
+                        _flat_sl, _g_pos, axis=-1
+                    ).astype(jnp.uint32)
+                    _g_bkv = (_g_pos // _glob_k).astype(jnp.uint32)
+                    _g_u16 = (_g_bkv | (_g_sl << jnp.uint32(8))).reshape(
+                        max_q_grps_topk, sq_kv_heads, _glob_w, 2
+                    )
+                    _g_i32 = (
+                        _g_u16[..., 0] | (_g_u16[..., 1] << jnp.uint32(16))
+                    ).astype(jnp.int32)
+                    if _n_i32_out > _glob_w:
+                        _g_i32 = jnp.pad(
+                            _g_i32, ((0, 0), (0, 0), (0, _n_i32_out - _glob_w))
+                        )
+                    _bkv0_new = jnp.where(
+                        (_wr_lim_g >= 1)[:, None, None],
+                        _g_i32,
+                        _loc_words[:, 0, :, :],
+                    )
+                    _loc_words = _loc_words.at[:, 0, :, :].set(_bkv0_new)
+                    prefix_topk_packed = _loc_words.reshape(-1)
+                elif topk_in_kernel_eff:
+                    prefix_topk_packed = sc_hbm_out[
+                        :, :, :sq_kv_heads, : cdiv(_prefill_topk_slices, 4)
+                    ].reshape(-1)
+                else:
+                    sc_active = sc_hbm_out[:, :, :sq_kv_heads, :num_h_per_bkv]
+                    _, top_idx = lax.top_k(sc_active, _prefill_topk_slices, is_stable=False)
+                    n_i32_out = cdiv(_prefill_topk_slices, 4)
+                    top_u8_raw = top_idx.astype(jnp.uint32)
+                    if _prefill_topk_slices % 4 != 0:
+                        pad_c = n_i32_out * 4 - _prefill_topk_slices
+                        top_u8_raw = jnp.pad(
+                            top_u8_raw,
+                            ((0, 0), (0, 0), (0, 0), (0, pad_c)),
+                        )
+                    top_u8 = top_u8_raw.reshape(
+                        max_q_grps_topk,
+                        max_bkv_topk,
+                        sq_kv_heads,
+                        n_i32_out,
+                        4,
+                    )
+                    prefix_topk_packed = (
+                        (
+                            top_u8[..., 0]
+                            | (top_u8[..., 1] << jnp.uint32(8))
+                            | (top_u8[..., 2] << jnp.uint32(16))
+                            | (top_u8[..., 3] << jnp.uint32(24))
+                        )
+                        .astype(jnp.int32)
+                        .reshape(-1)
+                    )
             scalar_prefetches = scalar_prefetches + (cu_qgrps, prefix_topk_packed)
             extra_sp_count = 2
             prefix_topk_slices_eff = _prefill_topk_slices
@@ -16441,10 +17413,14 @@ def ragged_paged_attention(
             scope_name += (
                 f"-ptk{_prefill_topk_slices}_qs{eff_qs_topk}"
                 + (
-                    f"_ik_g{_prefill_topk_gqa_batch}_kp{_prefill_topk_k_pair}"
-                    + (f"_k1b{bq_sz_k1}" if _prefill_topk_k1_bq > 0 else "")
-                    if topk_in_kernel_eff
-                    else ""
+                    f"_quest_n{n_sub_q}"
+                    if use_quest_k1_en
+                    else (
+                        f"_ik_g{_prefill_topk_gqa_batch}_kp{_prefill_topk_k_pair}"
+                        + (f"_k1b{bq_sz_k1}" if _prefill_topk_k1_bq > 0 else "")
+                        if topk_in_kernel_eff
+                        else ""
+                    )
                 )
                 + (
                     f"_sk{topk_sink_slices_eff}"
@@ -16539,6 +17515,7 @@ def ragged_paged_attention(
                 prefix_max_bkv=max_bkv_topk,
                 prefix_topk_tail_local=prefix_topk_tail_local_eff,
                 prefix_topk_global_k=prefix_topk_global_k_eff,
+                prefix_topk_contig_128=prefix_topk_contig_128_eff,
                 ring_mirror_s=ring_mirror_s_v2,
                 a3_out_norm_eps=_a3_out_norm_eps if use_a3_out else None,
                 a3_out_fp8_mult=(
@@ -16696,6 +17673,7 @@ def ragged_paged_attention(
                 probe=_decode_probe,
                 kv_pack_dense2=_kv_pack_dense2,
                 kv_pack_bd4=_kv_pack_bd4,
+                k_summary=k_summary,
             )
             o_dec_5d = o_dec_3d.reshape(1, *q.shape[1:])
             if _skip_mixed and chunk_prefill_size is None:

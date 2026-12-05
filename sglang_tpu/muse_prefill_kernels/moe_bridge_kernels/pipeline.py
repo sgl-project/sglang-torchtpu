@@ -1790,6 +1790,8 @@ def _resolve_b2_pipe_chunks(
             return (256, 512, 512, 256) if ep_size >= 16 else (512, 512, 512)
         if t_local == 2048:
             return (512, 512, 512, 512) if ep_size <= 8 else (512, 1024, 512)
+        if t_local == 4096 and clean_l == "auto":
+            return (512, 1536, 1536, 512)
         if t_local >= 2560 and t_local % 512 == 0:
             rem = t_local - 1024
             mid = (1024,) * (rem // 1024) + ((512,) if (rem % 1024) else ())
@@ -2100,10 +2102,13 @@ def _apply_prefill_topk_prune_chunk(
     keep_sorted = (ranks < eff_max_k) & (
         (ranks < eff_min_k) | ((cum_before < eff_cum) & (rel_w >= eff_min_p))
     )
-    keep = jnp.any(
-        keep_sorted[:, :, None] & (order[:, :, None] == slot_iota[None, None, :]),
-        axis=1,
+    bit_weights = (jnp.int32(1) << slot_iota)[None, :]
+    mask_i32 = jnp.sum(
+        jnp.where(keep_sorted, jax.lax.shift_left(jnp.int32(1), order), jnp.int32(0)),
+        axis=-1,
+        dtype=jnp.int32,
     )
+    keep = (mask_i32[:, None] & bit_weights) != jnp.int32(0)
 
     w_kept = jnp.where(keep, w_f32, jnp.float32(0.0))
     kept_sum = jnp.sum(w_kept, axis=-1, keepdims=True)
@@ -2114,11 +2119,7 @@ def _apply_prefill_topk_prune_chunk(
     tk_w_out = jnp.where(
         do_renorm, w_norm, jnp.where(all_kept, tk_w, w_kept.astype(tk_w.dtype))
     )
-
-    bit_weights = (jnp.int32(1) << slot_iota)[None, :]
-    mask_bytes = jnp.sum(
-        jnp.where(keep, bit_weights, jnp.int32(0)), axis=-1, dtype=jnp.int32
-    ).astype(jnp.uint8)
+    mask_bytes = mask_i32.astype(jnp.uint8)
     return tk_u8, tk_w_out, mask_bytes
 
 
@@ -2246,10 +2247,13 @@ def _apply_prefill_topk_prune_strag(
     keep_sorted = (ranks < eff_max_k) & (
         (ranks < eff_min_k) | ((cum_before < eff_cum) & (rel_w >= eff_min_p))
     )
-    keep = jnp.any(
-        keep_sorted[:, :, None] & (order[:, :, None] == slot_iota[None, None, :]),
-        axis=1,
+    bit_weights = (jnp.int32(1) << slot_iota)[None, :]
+    mask_i32 = jnp.sum(
+        jnp.where(keep_sorted, jax.lax.shift_left(jnp.int32(1), order), jnp.int32(0)),
+        axis=-1,
+        dtype=jnp.int32,
     )
+    keep = (mask_i32[:, None] & bit_weights) != jnp.int32(0)
     w_kept = jnp.where(keep, w_f32, jnp.float32(0.0))
     kept_sum = jnp.sum(w_kept, axis=-1, keepdims=True)
     all_kept = jnp.all(keep, axis=-1, keepdims=True)
@@ -2259,10 +2263,7 @@ def _apply_prefill_topk_prune_strag(
     tk_w_out = jnp.where(
         do_renorm, w_norm, jnp.where(all_kept, tk_w_all, w_kept.astype(tk_w_all.dtype))
     )
-    bit_weights = (jnp.int32(1) << slot_iota)[None, :]
-    mask_bytes = jnp.sum(
-        jnp.where(keep, bit_weights, jnp.int32(0)), axis=-1, dtype=jnp.int32
-    ).astype(jnp.uint8)
+    mask_bytes = mask_i32.astype(jnp.uint8)
     return tk_u8_all, tk_w_out, mask_bytes
 
 
@@ -2273,10 +2274,14 @@ def _pack_topk_keep_for_ag(
     t_local: int,
     topk: int,
 ) -> jax.Array:
-    """Pack ``uint8[t_local]`` keep masks into ``uint8[t_local + ceil(t_local/topk), topk]``."""
+    """Pack ``uint8[t_local, topk]`` + ``uint8[t_local]`` lane-128 aligned when possible."""
+    mask_u8 = mask_bytes_all.astype(jnp.uint8)
+    if topk == 8 and (t_local % 128 == 0):
+        ids_128 = tk_u8_all.astype(jnp.uint8).reshape((t_local * 8) // 128, 128)
+        mb_128 = mask_u8.reshape(t_local // 128, 128)
+        return jnp.concatenate([ids_128, mb_128], axis=0)
     mask_rows = (t_local + topk - 1) // topk
     pad_len = mask_rows * topk - t_local
-    mask_u8 = mask_bytes_all.astype(jnp.uint8)
     mask_flat = (
         jnp.pad(mask_u8, (0, pad_len), constant_values=jnp.uint8(0))
         if pad_len > 0
@@ -2746,21 +2751,36 @@ def fused_moe_full_bridge_and_ffn(
                     inv_p = _compute_local_inv_perm(l_ids, ep_size * eff_n_loc)
                 return raw_local, l_ids, g_ids, inv_p, tw_local, None, cm_plan_local
 
+            _u8_g_ids_raw = None
+            _g_mb_raw = None
             if _has_topk_prune:
-                _mask_rows = (t_local + topk - 1) // topk
-                _u8_l_ids = u8_local[:t_local]
-                _l_mb = u8_local[t_local:].reshape(-1)[:t_local]
                 _bits = (jnp.uint8(1) << jnp.arange(topk, dtype=jnp.uint8))[None, :]
-                _l_slot_keep = (_l_mb[:, None] & _bits) != 0
-
-                _u8_g_ranks = u8_global.reshape(ep_size, t_local + _mask_rows, topk)
-                _u8_g_ids = _u8_g_ranks[:, :t_local, :].reshape(ep_size * t_local, topk)
-                _g_mb = (
-                    _u8_g_ranks[:, t_local:, :].reshape(ep_size, -1)[:, :t_local].reshape(-1)
-                )
-                _g_slot_keep = (_g_mb[:, None] & _bits) != 0
-                raw_local = _u8_l_ids.astype(jnp.int32)
-                raw_global = _u8_g_ids.astype(jnp.int32)
+                if topk == 8 and (t_local % 128 == 0) and u8_local.shape[-1] == 128:
+                    _id_r128 = (t_local * 8) // 128
+                    _mb_r128 = t_local // 128
+                    _u8_l_ids = u8_local[:_id_r128].reshape(t_local, topk)
+                    _l_mb = u8_local[_id_r128:].reshape(t_local)
+                    _l_slot_keep = (_l_mb[:, None] & _bits) != 0
+                    _u8_g_ranks = u8_global.reshape(ep_size, _id_r128 + _mb_r128, 128)
+                    _u8_g_ids_raw = _u8_g_ranks[:, :_id_r128, :].reshape(
+                        ep_size * t_local, topk
+                    )
+                    _g_mb_raw = _u8_g_ranks[:, _id_r128:, :].reshape(ep_size * t_local)
+                    raw_local = _u8_l_ids.astype(jnp.int32)
+                    raw_global = None
+                else:
+                    _mask_rows = (t_local + topk - 1) // topk
+                    _u8_l_ids = u8_local[:t_local]
+                    _l_mb = u8_local[t_local:].reshape(-1)[:t_local]
+                    _l_slot_keep = (_l_mb[:, None] & _bits) != 0
+                    _u8_g_ranks = u8_global.reshape(ep_size, t_local + _mask_rows, topk)
+                    _u8_g_ids = _u8_g_ranks[:, :t_local, :].reshape(ep_size * t_local, topk)
+                    _g_mb_raw = (
+                        _u8_g_ranks[:, t_local:, :].reshape(ep_size, -1)[:, :t_local].reshape(-1)
+                    )
+                    _g_slot_keep = (_g_mb_raw[:, None] & _bits) != 0
+                    raw_local = _u8_l_ids.astype(jnp.int32)
+                    raw_global = _u8_g_ids.astype(jnp.int32)
             else:
                 raw_local = u8_local.astype(jnp.int32)
                 raw_global = u8_global.astype(jnp.int32)
@@ -2794,11 +2814,6 @@ def fused_moe_full_bridge_and_ffn(
                 l_tok_active = None
 
             if _has_topk_prune:
-                g_active = (
-                    (_g_slot_keep & g_tok_active)
-                    if g_tok_active is not None
-                    else _g_slot_keep
-                )
                 l_active = (
                     (_l_slot_keep & l_tok_active)
                     if l_tok_active is not None
@@ -2808,17 +2823,59 @@ def fused_moe_full_bridge_and_ffn(
                     l_active, raw_local, jnp.int32(ep_size * num_local_experts)
                 )
             else:
-                g_active = g_tok_active
                 l_active = l_tok_active
-            if eplb_mode and eplb_mode != "off" and num_local_experts > num_base_local:
-                sentinel_base = jnp.int32(ep_size * num_base_local)
-                masked_global = jnp.where(g_active, raw_global, sentinel_base)
-                masked_local = jnp.where(l_active, raw_local, sentinel_base)
-                g_ids, l_ids = _maybe_remap_eplb(masked_global, masked_local)
+            _use_fused_u8_qb = bool(
+                _has_topk_prune
+                and _u8_g_ids_raw is not None
+                and not causal_chunk_stream
+                and eplb_mode in ("q_block", "zg_q_block", "zg_qblock")
+                and num_local_experts > num_base_local
+                and int(envs.SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING.get() or 0) >= 1
+                and ep_size in (8, 16)
+                and num_base_local in (16, 32)
+                and 1 <= (num_local_experts - num_base_local) <= 16
+                and (ep_size * t_local * topk) >= 32768
+                and (ep_size * t_local * topk) % (64 * 512) == 0
+                and ((t_local * topk) // 128) % 8 == 0
+            )
+            if _use_fused_u8_qb:
+                from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.routing_pallas import (
+                    pallas_qblock_remap_virtual_ids,
+                )
+
+                g_ids, l_ids = pallas_qblock_remap_virtual_ids(
+                    _u8_g_ids_raw,
+                    my_id,
+                    ep_size=ep_size,
+                    num_local_experts=num_local_experts,
+                    num_base_local=num_base_local,
+                    topk=topk,
+                    quantum=_query_kernel_tile_m(num_local_experts + eff_cm_slots_pipe),
+                    global_mask_bytes=_g_mb_raw,
+                    valid_tokens=vt_arg,
+                )
             else:
-                sentinel = jnp.int32(ep_size * num_local_experts)
-                g_ids = jnp.where(g_active, raw_global, sentinel)
-                l_ids = jnp.where(l_active, raw_local, sentinel)
+                if raw_global is None:
+                    raw_global = _u8_g_ids_raw.astype(jnp.int32)
+                    _g_slot_keep = (_g_mb_raw[:, None] & _bits) != 0
+                g_active = (
+                    (
+                        (_g_slot_keep & g_tok_active)
+                        if g_tok_active is not None
+                        else _g_slot_keep
+                    )
+                    if _has_topk_prune
+                    else g_tok_active
+                )
+                if eplb_mode and eplb_mode != "off" and num_local_experts > num_base_local:
+                    sentinel_base = jnp.int32(ep_size * num_base_local)
+                    masked_global = jnp.where(g_active, raw_global, sentinel_base)
+                    masked_local = jnp.where(l_active, raw_local, sentinel_base)
+                    g_ids, l_ids = _maybe_remap_eplb(masked_global, masked_local)
+                else:
+                    sentinel = jnp.int32(ep_size * num_local_experts)
+                    g_ids = jnp.where(g_active, raw_global, sentinel)
+                    l_ids = jnp.where(l_active, raw_local, sentinel)
             if eff_cm_pipe:
                 if eff_cm_slots_pipe >= 2:
                     from sglang_tpu.moe.pallas.fused_rs_muse.prefill_gmm_opts import (
@@ -2874,8 +2931,11 @@ def fused_moe_full_bridge_and_ffn(
                 jnp.int32(min(1024, t_local * topk)),
                 jnp.maximum(active_cnt_local, jnp.int32(1)),
             )
+            safe_mask = jax.lax.shift_left(
+                jnp.int32(1), jnp.int32(31) - jax.lax.clz(safe_rows)
+            ) - jnp.int32(1)
             pad_spread = (
-                jnp.arange(t_local * topk, dtype=jnp.int32) % safe_rows
+                jnp.arange(t_local * topk, dtype=jnp.int32) & safe_mask
             ).reshape(t_local, topk)
             inv_p = jnp.where(l_active, inv_p, pad_spread)
             tw_masked = jnp.where(l_active, tw_local, jnp.bfloat16(0.0))

@@ -411,7 +411,7 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec, *, with_k_summary: bool = False
         if (
             not with_k_summary
             and cached not in _OP_TO_KSUM_OP
-            and envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
+            and _quest_k_summary_enabled()
         ):
             _OP_TO_KSUM_OP[cached] = _build_pallas_kernel_op(
                 spec, with_k_summary=True
@@ -742,7 +742,7 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec, *, with_k_summary: bool = False
     _OP_CACHE[op_name] = custom_op
     if not with_k_summary:
         _OP_TO_SPEC[custom_op] = spec
-        if envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0:
+        if _quest_k_summary_enabled():
             _OP_TO_KSUM_OP[custom_op] = _build_pallas_kernel_op(
                 spec, with_k_summary=True
             )
@@ -782,14 +782,71 @@ def _fused_kv_operands(pool, layer_id: int) -> tuple[torch.Tensor, torch.Tensor 
     return pool.get_fused_kv_buffer(layer_id), None
 
 
+def _quest_k_summary_enabled() -> bool:
+    """Return True when Quest page-summary tracking is enabled for decode or prefill."""
+    return (
+        envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
+        or envs.SGLANG_TPU_RPA_V3_PREFILL_TOPK_QUEST.get()
+    )
+
+
 def _quest_k_summary_operand(pool, layer_id: int) -> torch.Tensor | None:
     """Return the Quest page-summary buffer for ``layer_id`` when enabled (None on SWA)."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    if tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() <= 0:
+    if not _quest_k_summary_enabled():
         return None
     fn = getattr(pool, "get_quest_k_summary", None)
     return fn(layer_id) if fn is not None else None
+
+
+def _quest_ksum_op_and_operand(
+    op,
+    pool,
+    layer_id: int,
+    *,
+    is_swa_layer: bool,
+    kv_layer_idx: torch.Tensor | None,
+    use_causal_mask: bool = True,
+):
+    """Return ``(ksum_op_or_none, k_summary_or_none)`` for eligible full-attention layers."""
+    k_summary = (
+        None
+        if (is_swa_layer or kv_layer_idx is not None or not use_causal_mask)
+        else _quest_k_summary_operand(pool, layer_id)
+    )
+    ksum_op = _get_pallas_kernel_ksum_op(op) if k_summary is not None else None
+    return ksum_op, k_summary
+
+
+def _with_quest_rpa_mode(
+    rpa_mode_str: str,
+    *,
+    is_swa: bool,
+    quest_top_k: int,
+    quest_subpage: bool | None = None,
+) -> str:
+    """Append ``quest<K>`` or ``questsub<K>`` for Full layers when active and not overridden."""
+    raw = str(rpa_mode_str).strip()
+    if is_swa or quest_top_k < 8 or not raw:
+        return raw
+    toks = {t for seg in raw.lower().split(",") for t in seg.split("_") if t}
+    if "noquest" in toks or any(
+        t in ("quest", "questsub", "qsub")
+        or (t.startswith("questsub") and t[8:].isdigit())
+        or (t.startswith("qsub") and t[4:].isdigit())
+        or (t.startswith("quest") and t[5:].isdigit())
+        for t in toks
+    ):
+        return raw
+    if quest_subpage is None:
+        sub_env = getattr(envs, "SGLANG_TPU_MUSE_DECODE_QUEST_SUBPAGE", None)
+        nsub_env = getattr(envs, "SGLANG_TPU_MUSE_DECODE_QUEST_NSUB", None)
+        use_sub = bool(sub_env is not None and sub_env.get()) and (
+            int(nsub_env.get()) == 4 if nsub_env is not None else False
+        )
+    else:
+        use_sub = bool(quest_subpage)
+    prefix = "questsub" if use_sub else "quest"
+    return f"{raw},{prefix}{int(quest_top_k)}"
 
 
 class BaseTpuPallasRpaAttnBackend(AttentionBackend):
@@ -2412,13 +2469,13 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 layer.tp_q_head_num,
             )
         else:
-            k_summary = (
-                None
-                if (is_swa_layer or kv_layer_idx is not None or not use_causal_mask)
-                else _quest_k_summary_operand(self.token_to_kv_pool, layer.layer_id)
-            )
-            ksum_op = (
-                _get_pallas_kernel_ksum_op(op) if k_summary is not None else None
+            ksum_op, k_summary = _quest_ksum_op_and_operand(
+                op,
+                self.token_to_kv_pool,
+                layer.layer_id,
+                is_swa_layer=is_swa_layer,
+                kv_layer_idx=kv_layer_idx,
+                use_causal_mask=use_causal_mask,
             )
             if ksum_op is not None:
                 out = ksum_op(

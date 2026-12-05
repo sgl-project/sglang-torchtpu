@@ -8086,11 +8086,11 @@ def test_w56_prefill_topk_prune_spec_and_aot():
                     for i, ln in enumerate(hlo_on.splitlines())
                     if "all_gather" in ln or "all-gather" in ln
                 ]
-                idx_tkp_ag = [i for i, ln in ag_lines if "18432x8xui8" in ln]
+                idx_tkp_ag = [i for i, ln in ag_lines if "1152x128xui8" in ln]
                 idx_last_b2 = [
                     i for i, ln in ag_lines if "8192x32x128xf8E4M3FN" in ln
                 ]
-                assert idx_tkp_ag, f"use_vt={use_vt} missing 18432x8xui8 AG in {ag_lines}"
+                assert idx_tkp_ag, f"use_vt={use_vt} missing 1152x128xui8 AG in {ag_lines}"
                 assert idx_last_b2, f"use_vt={use_vt} missing final B2 AG in {ag_lines}"
                 assert idx_tkp_ag[0] < idx_last_b2[-1]
 
@@ -8127,7 +8127,7 @@ def test_w56_prefill_topk_prune_spec_and_aot():
                 .as_text("stablehlo")
             )
             assert any(
-                "18432x8xui8" in ln
+                "1152x128xui8" in ln
                 for ln in hlo_non_sm.splitlines()
                 if "all_gather" in ln or "all-gather" in ln
             )
@@ -9021,7 +9021,7 @@ def test_w61_strag_topk_prune_parity_and_aot() -> None:
                 ln for ln in hlo_strag.splitlines()
                 if "all_gather" in ln or "all-gather" in ln
             ]
-            assert any("18432x8xui8" in ln for ln in ag_lines)
+            assert any("1152x128xui8" in ln for ln in ag_lines)
             assert any("8192x32x128xf8E4M3FN" in ln for ln in ag_lines)
     finally:
         jax.clear_caches()
@@ -9554,6 +9554,208 @@ def test_w65_snap_tile_boundary_and_nogather():
         assert "stablehlo.case" not in hlo
         assert "stablehlo.if" not in hlo
         assert hlo.count("stablehlo.sort") == 1
+    finally:
+        jax.clear_caches()
+        gc.collect()
+
+
+def test_w66_cap98_and_stage12_glue_opts():
+    """Verify pre-gmm-w66: 64K_ep16 smem_rows cap (no -u16w- IMEM cliff), auto 512,1536,1536,512,
+    2D keep bitmask parity, clz pad_spread bounds, and race-checked fused uint8/mb/vt qblock remap."""
+    import gc
+    import os
+    from unittest.mock import patch
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import numpy as np
+    from sglang_tpu.moe.pallas.fused_rs_muse import gmm_fused_rs_nodedup as gfr
+    from sglang_tpu.muse_prefill_kernels.eplb import remap_zeroglue_virtual_ids
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import (
+        pipeline as pl,
+        routing_pallas as rp,
+    )
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    # 1. auto B2_PIPE_CHUNKS schedule vs preserved legacy schedule
+    assert pl._resolve_b2_pipe_chunks("auto", 4096, 16) == (512, 1536, 1536, 512)
+    assert pl._resolve_b2_pipe_chunks("auto", 4096, 8) == (512, 1536, 1536, 512)
+    assert pl._resolve_b2_pipe_chunks("legacy", 4096, 16) == (512, 1024, 1024, 1024, 512)
+
+    # 2. Lane-128 aligned _pack_topk_keep_for_ag vs small non-128 fallback
+    rng = np.random.default_rng(2026120566)
+    u8_128 = jnp.asarray(rng.integers(0, 256, (128, 8), dtype=np.uint8))
+    mb_128 = jnp.asarray(rng.integers(1, 256, (128,), dtype=np.uint8))
+    pk_128 = pl._pack_topk_keep_for_ag(u8_128, mb_128, t_local=128, topk=8)
+    assert pk_128.shape == (9, 128) and pk_128.dtype == jnp.uint8
+    assert np.array_equal(np.asarray(pk_128[:8]).reshape(128, 8), np.asarray(u8_128))
+    assert np.array_equal(np.asarray(pk_128[8]).reshape(128), np.asarray(mb_128))
+
+    # 3. clz power-of-2 bitmask pad_spread bounds (exact match to % 1024 when >= 1024)
+    iota_32k = jnp.arange(32768, dtype=jnp.int32)
+    for act in (0, 1, 2, 5, 16, 1023, 1024, 32768):
+        safe_r = jnp.minimum(jnp.int32(1024), jnp.maximum(jnp.int32(act), jnp.int32(1)))
+        smask = jax.lax.shift_left(jnp.int32(1), jnp.int32(31) - jax.lax.clz(safe_r)) - jnp.int32(1)
+        ps = np.asarray(iota_32k & smask)
+        assert int(ps.min()) >= 0 and int(ps.max()) < max(act, 1)
+        if act >= 1024:
+            assert np.array_equal(ps, np.arange(32768, dtype=np.int32) % 1024)
+
+    # 4. Race-checked Interpret 0-ULP parity of fused uint8 + mask_bytes + valid_tokens qblock remap
+    #    on both _fused_u8_mask=True (t_global=8192 -> rows_per_blk=32) and small fallback (t_global=4096).
+    interp = pltpu.InterpretParams(
+        dma_execution_mode="on_wait", detect_races=True, uninitialized_memory="nan"
+    )
+    try:
+        for t_glb in (8192, 4096):
+            ep_sz = 8
+            n_base = 32
+            n_loc = 36
+            u8_g = rng.integers(0, 256, (t_glb, 8), dtype=np.uint8)
+            mb_g = rng.integers(1, 256, (t_glb,), dtype=np.uint8)
+            vt_g = jnp.array([t_glb - 137], dtype=jnp.int32)
+            bits = (np.uint8(1) << np.arange(8, dtype=np.uint8))[None, :]
+            act_g = ((mb_g[:, None] & bits) != 0) & (np.arange(t_glb)[:, None] < (t_glb - 137))
+            ref_in = jnp.asarray(np.where(act_g, u8_g.astype(np.int32), ep_sz * n_base))
+            my_id = jnp.int32(3)
+            with patch.dict(os.environ, {"SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "0"}):
+                ref_g, ref_l = remap_zeroglue_virtual_ids(
+                    ref_in, my_id, ep_size=ep_sz, num_local_experts=n_loc,
+                    num_base_local=n_base, mode="q_block", quantum=128,
+                )
+            got_g, got_l = rp.pallas_qblock_remap_virtual_ids(
+                jnp.asarray(u8_g), my_id, ep_size=ep_sz, num_local_experts=n_loc,
+                num_base_local=n_base, topk=8, quantum=128, interpret=interp,
+                global_mask_bytes=jnp.asarray(mb_g), valid_tokens=vt_g,
+            )
+            assert np.array_equal(np.asarray(got_g), np.asarray(ref_g))
+            assert np.array_equal(np.asarray(got_l), np.asarray(ref_l))
+
+        # 5. 64K_ep16 smem_rows cap (98,304) eliminates -u16w- IMEM cliff on TPU7x 2x2x2 AOT
+        env_aot = dict(
+            SGLANG_TPU_MUSE_KERNEL_FLATTEN_BS_META="1", SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS="4096",
+            SGLANG_TPU_MUSE_KERNEL_COMPACT_FP4_QBLOCK="512", SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8="8",
+            SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE="3", SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N="256",
+            SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT="1", SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW="3",
+            SGLANG_TPU_MUSE_KERNEL_GMM_W2_FP8_CACHE="0", SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU="1",
+            SGLANG_TPU_MUSE_KERNEL_GMM_GATHER_2AHEAD="6", SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS="4",
+            SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS="2", SGLANG_TPU_MUSE_KERNEL_GMM_INTERLEAVE_RS="12",
+            SGLANG_TPU_MUSE_KERNEL_GMM_SPLIT_LOOP_HALVES="8", SGLANG_TPU_MUSE_KERNEL_GMM_DUAL_STORE_HALVES="4",
+            SGLANG_TPU_MUSE_KERNEL_GMM_W2_LOAD_AHEAD="2", SGLANG_TPU_MUSE_KERNEL_GMM_STAGE2_WAIT_ONLY="1",
+            SGLANG_TPU_MUSE_KERNEL_GMM_PACK_U16_LHS="-1", SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS="8.0",
+            SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8="6", SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS="4.0",
+            SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS="6.0", SGLANG_TPU_MUSE_KERNEL_GMM_WEIGHT_LOOKAHEAD="2",
+            SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES="256,4096,4096,4096,4096,2,1",
+            SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL="1", SGLANG_TPU_MUSE_KERNEL_SORTFREE_SCATTER="0",
+            SGLANG_TPU_MUSE_KERNEL_GMM_SMEM_WINDOW_ROWS="0",
+        )
+        with patch.dict(os.environ, env_aot), tpu_info_for_cpu_export():
+            assert gfr.fused_rs_smem_rows(524_288, 16, False) == 98_304
+            topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+            mesh = Mesh(topo.devices, ("model",))
+            sh_r = NamedSharding(mesh, P())
+            sh_m = NamedSharding(mesh, P("model"))
+            sd = jax.ShapeDtypeStruct
+            comp = jax.jit(
+                lambda hs, w1, w2, s1, s2, li, gs, go, gst: jax.shard_map(
+                    lambda h, a1, a2, b1, b2, l_i, g_s, g_o, g_st: gfr.gmm_v2_fused_rs(
+                        h, a1, a2, g_s, l_i, l_i,
+                        w1_scale=b1, w2_scale=b2, group_offset=g_o, group_start=g_st,
+                        output_size=4096 * 8, topk_indices=l_i, ep_size=16,
+                        ep_axis_name="model", max_num_gm=256, top_k=8,
+                        block_scatter=True, static_fp8_lhs_scale=8.0,
+                    ),
+                    mesh=mesh,
+                    in_specs=(P(), P("model"), P("model"), P("model"), P("model"), P(), P(), P("model"), P()),
+                    out_specs=P("model"),
+                    check_vma=False,
+                )(hs, w1, w2, s1, s2, li, gs, go, gst)
+            ).lower(
+                sd((65536, 32, 128), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((320, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((320, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((320, 8, 8192), jnp.bfloat16, sharding=sh_m),
+                sd((320, 8, 4096), jnp.bfloat16, sharding=sh_m),
+                sd((524288,), jnp.int32, sharding=sh_r),
+                sd((320,), jnp.int32, sharding=sh_r),
+                sd((16,), jnp.int32, sharding=sh_m),
+                sd((2 + 16 + 20 * 16,), jnp.int32, sharding=sh_r),
+            ).compile()
+            assert "u16w" not in comp.as_text()
+            assert comp.memory_analysis().generated_code_size_in_bytes <= 3_650_000
+    finally:
+        jax.clear_caches()
+        gc.collect()
+
+
+def test_w67_qblock_vec_load_x():
+    """Verify vectorized 2D _load_x in pallas_qblock_remap_virtual_ids across LUT/fallback shapes & AOT."""
+    import gc
+    import os
+    from unittest.mock import patch
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import numpy as np
+    from sglang_tpu.muse_prefill_kernels.eplb import remap_zeroglue_virtual_ids
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import routing_pallas as rp
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    rng = np.random.default_rng(2026120567)
+    interp = pltpu.InterpretParams(
+        dma_execution_mode="on_wait", detect_races=True, uninitialized_memory="nan"
+    )
+    try:
+        # Test both ep_sz=8 (n_r=128) and ep_sz=16 (t_glb=16384 -> rows_per_blk=64, blks_per_macro=4 LUT)
+        for ep_sz, n_base, t_glb, my_idx in [(8, 32, 8192, 2), (16, 16, 16384, 5)]:
+            n_loc = n_base + 4
+            u8_g = rng.integers(0, 256, (t_glb, 8), dtype=np.uint8)
+            mb_g = rng.integers(1, 256, (t_glb,), dtype=np.uint8)
+            vt_g = jnp.array([t_glb - 211], dtype=jnp.int32)
+            bits = (np.uint8(1) << np.arange(8, dtype=np.uint8))[None, :]
+            act_g = ((mb_g[:, None] & bits) != 0) & (np.arange(t_glb)[:, None] < (t_glb - 211))
+            ref_in = jnp.asarray(np.where(act_g, u8_g.astype(np.int32), ep_sz * n_base))
+            my_id = jnp.int32(my_idx)
+            with patch.dict(os.environ, {"SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "0"}):
+                ref_g, ref_l = remap_zeroglue_virtual_ids(
+                    ref_in, my_id, ep_size=ep_sz, num_local_experts=n_loc,
+                    num_base_local=n_base, mode="q_block", quantum=256 if ep_sz == 16 else 128,
+                )
+            got_g, got_l = rp.pallas_qblock_remap_virtual_ids(
+                jnp.asarray(u8_g), my_id, ep_size=ep_sz, num_local_experts=n_loc,
+                num_base_local=n_base, topk=8, quantum=256 if ep_sz == 16 else 128,
+                interpret=interp, global_mask_bytes=jnp.asarray(mb_g), valid_tokens=vt_g,
+            )
+            assert np.array_equal(np.asarray(got_g), np.asarray(ref_g))
+            assert np.array_equal(np.asarray(got_l), np.asarray(ref_l))
+
+        # TPU7x 2x2x2 AOT IMEM check for 64K_ep16 q_block_u8m
+        with tpu_info_for_cpu_export():
+            topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+            mesh = Mesh(topo.devices, ("model",))
+            sh_r = NamedSharding(mesh, P())
+            sh_m = NamedSharding(mesh, P("model"))
+            sd = jax.ShapeDtypeStruct
+            comp = jax.jit(
+                lambda u, m, mb, vt: jax.shard_map(
+                    lambda u_, m_, mb_, vt_: rp.pallas_qblock_remap_virtual_ids(
+                        u_, m_[0], ep_size=16, num_local_experts=20, num_base_local=16,
+                        topk=8, quantum=256, global_mask_bytes=mb_, valid_tokens=vt_,
+                    ),
+                    mesh=mesh, in_specs=(P(), P("model"), P(), P()), out_specs=(P(), P("model")),
+                    check_vma=False,
+                )(u, m, mb, vt)
+            ).lower(
+                sd((65536, 8), jnp.uint8, sharding=sh_r),
+                sd((16,), jnp.int32, sharding=sh_m),
+                sd((65536,), jnp.uint8, sharding=sh_r),
+                sd((1,), jnp.int32, sharding=sh_r),
+            ).compile()
+            assert comp.memory_analysis().generated_code_size_in_bytes <= 1_100_000
     finally:
         jax.clear_caches()
         gc.collect()

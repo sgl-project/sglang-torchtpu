@@ -1119,6 +1119,8 @@ def pallas_qblock_remap_virtual_ids(
     topk: int = 8,
     quantum: int = 128,
     interpret: bool = False,
+    global_mask_bytes: jax.Array | None = None,
+    valid_tokens: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Single-op Pallas VMEM+MXU kernel for `q_block` Zero-Glue EPLB virtual-ID remapping.
 
@@ -1164,18 +1166,86 @@ def pallas_qblock_remap_virtual_ids(
     row_shift = (rows_per_blk.bit_length() - 1) if use_macro_vec else 0
     blk_mask = (blks_per_macro - 1) if use_macro_vec else 0
 
-    ids_2d = global_topk_ids.astype(jnp.int32).reshape(total_rows, LANE)
-    meta_sp = jnp.asarray([my_id.reshape(-1)[0].astype(jnp.int32)], dtype=jnp.int32)
     _fast_macro = bool(use_macro_vec and blks_per_macro <= 8 and rows_per_blk >= 16)
     _use_vmem_lut = bool(_fast_macro and not use_two_halves and blks_per_macro in (4, 8))
+    _fused_u8_mask = bool(
+        _fast_macro
+        and topk == 8
+        and global_topk_ids.dtype == jnp.uint8
+        and (total_rows % LANE == 0)
+        and (rows_per_blk % 32 == 0)
+        and (global_mask_bytes is not None or valid_tokens is not None)
+    )
+    if _fused_u8_mask:
+        ids_2d = global_topk_ids.reshape(total_rows, LANE)
+        mb_2d = (
+            global_mask_bytes.reshape(total_rows // 8, LANE).astype(jnp.int32)
+            if global_mask_bytes is not None
+            else jnp.full((total_rows // 8, LANE), 255, dtype=jnp.int32)
+        )
+        vt_val = (
+            valid_tokens.reshape(-1)[0].astype(jnp.int32)
+            if valid_tokens is not None
+            else jnp.int32(t_global)
+        )
+        meta_sp = jnp.stack([my_id.reshape(-1)[0].astype(jnp.int32), vt_val])
+    else:
+        ids_i32 = global_topk_ids.astype(jnp.int32)
+        if global_mask_bytes is not None or valid_tokens is not None:
+            _act = jnp.ones((t_global, topk), dtype=jnp.bool_)
+            if global_mask_bytes is not None:
+                _bits = (jnp.uint8(1) << jnp.arange(topk, dtype=jnp.uint8))[None, :]
+                _act = _act & ((global_mask_bytes.reshape(t_global, 1).astype(jnp.uint8) & _bits) != 0)
+            if valid_tokens is not None:
+                _vt_s = valid_tokens.reshape(-1)[0].astype(jnp.int32)
+                _act = _act & (jnp.arange(t_global, dtype=jnp.int32)[:, None] < _vt_s)
+            ids_i32 = jnp.where(_act, ids_i32, jnp.int32(ep_size * num_base_local))
+        ids_2d = ids_i32.reshape(total_rows, LANE)
+        mb_2d = None
+        meta_sp = jnp.asarray([my_id.reshape(-1)[0].astype(jnp.int32)], dtype=jnp.int32)
 
     def _qblock_kernel(*refs):
-        if _use_vmem_lut:
-            meta_ref, ids_ref, v_global_out_ref, v_local_out_ref, vk_lut_ref = refs
+        if _fused_u8_mask:
+            if _use_vmem_lut:
+                meta_ref, ids_ref, mb_ref, v_global_out_ref, v_local_out_ref, vk_lut_ref = refs
+            else:
+                meta_ref, ids_ref, mb_ref, v_global_out_ref, v_local_out_ref = refs
+                vk_lut_ref = None
+            vt_s = meta_ref[1]
         else:
-            meta_ref, ids_ref, v_global_out_ref, v_local_out_ref = refs
-            vk_lut_ref = None
+            mb_ref = None
+            vt_s = jnp.int32(t_global)
+            if _use_vmem_lut:
+                meta_ref, ids_ref, v_global_out_ref, v_local_out_ref, vk_lut_ref = refs
+            else:
+                meta_ref, ids_ref, v_global_out_ref, v_local_out_ref = refs
+                vk_lut_ref = None
         me = meta_ref[0]
+        _sent_base = jnp.int32(ep_size * num_base_local)
+        _mb_idx8 = lax.broadcasted_iota(jnp.int32, (8, LANE), 0) * jnp.int32(16) + lax.shift_right_logical(
+            lax.broadcasted_iota(jnp.int32, (8, LANE), 1), jnp.int32(3)
+        )
+        _slot_bit8 = lax.shift_left(
+            jnp.int32(1), lax.broadcasted_iota(jnp.int32, (8, LANE), 1) & jnp.int32(7)
+        )
+
+        def _load_x(r_st, n_r: int):
+            if not _fused_u8_mask:
+                return ids_ref[pl.ds(r_st, n_r), :]
+            x_raw = ids_ref[pl.ds(r_st, n_r), :].astype(jnp.int32)
+            n_g = n_r // 8
+            mb_g = mb_ref[pl.ds(lax.shift_right_logical(r_st, jnp.int32(3)), n_g), :]
+            mb_b = jnp.broadcast_to(mb_g[:, None, :], (n_g, 8, LANE)).reshape(n_r, LANE)
+            idx_full = jnp.broadcast_to(_mb_idx8[None, :, :], (n_g, 8, LANE)).reshape(n_r, LANE)
+            mb_exp = jnp.take_along_axis(mb_b, idx_full, axis=1)
+            tok_i = (
+                r_st + lax.broadcasted_iota(jnp.int32, (n_r, LANE), 0)
+            ) * jnp.int32(16) + lax.shift_right_logical(
+                lax.broadcasted_iota(jnp.int32, (n_r, LANE), 1), jnp.int32(3)
+            )
+            bit_full = jnp.broadcast_to(_slot_bit8[None, :, :], (n_g, 8, LANE)).reshape(n_r, LANE)
+            act_i = ((mb_exp & bit_full) != jnp.int32(0)) & (tok_i < vt_s)
+            return jnp.where(act_i, x_raw, _sent_base)
         lane_8 = lax.broadcasted_iota(jnp.int32, (8, LANE), 1)
         row_8 = lax.broadcasted_iota(jnp.int32, (8, LANE), 0)
         lane_128 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 1)
@@ -1213,7 +1283,7 @@ def pallas_qblock_remap_virtual_ids(
             def _pass1_fast(m, carry):
                 own_acc = carry[0]
                 r0 = pl.multiple_of(m * LANE, LANE)
-                x = ids_ref[pl.ds(r0, LANE), :]
+                x = _load_x(r0, LANE)
                 own = lax.shift_right_logical(x, jnp.int32(base_shift))
                 is_nr = (x >= jnp.int32(num_replicas)) & (own < jnp.int32(ep_size))
                 # SWAR-8 owner-rank histogram (1 group on EP=8, 2 groups on EP=16; 8x fewer
@@ -1574,7 +1644,7 @@ def pallas_qblock_remap_virtual_ids(
 
             def _pass2_fast(m, dummy):
                 r0 = pl.multiple_of(m * LANE, LANE)
-                x = ids_ref[pl.ds(r0, LANE), :]
+                x = _load_x(r0, LANE)
                 v = lax.shift_right_logical(x, jnp.int32(base_shift)) * jnp.int32(
                     num_local_experts
                 ) + (x & jnp.int32(base_mask))
@@ -1642,7 +1712,7 @@ def pallas_qblock_remap_virtual_ids(
                 for sb in range(blks_per_macro):
                     _bi = blk_base + jnp.int32(sb)
                     _rs = pl.multiple_of(r0 + sb * rows_per_blk, 8)
-                    x_s = ids_ref[pl.ds(_rs, rows_per_blk), :]
+                    x_s = _load_x(_rs, rows_per_blk)
                     v_s = lax.shift_right_logical(
                         x_s, jnp.int32(base_shift)
                     ) * jnp.int32(num_local_experts) + (
@@ -1769,7 +1839,7 @@ def pallas_qblock_remap_virtual_ids(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(1,),
-            in_specs=[v_spec],
+            in_specs=([v_spec, v_spec] if _fused_u8_mask else [v_spec]),
             out_specs=[v_spec, v_spec],
             scratch_shapes=(
                 [pltpu.VMEM((LANE, LANE), jnp.int32)] if _use_vmem_lut else []
@@ -1780,8 +1850,8 @@ def pallas_qblock_remap_virtual_ids(
             vmem_limit_bytes=vmem_limit_bytes,
         ),
         interpret=interpret,
-        name=f"pallas_qblock_eplb_remap_tg{t_global}_ep{ep_size}_el{num_local_experts}_nb{n_blocks}_q{q_eff}",
-    )(meta_sp, ids_2d)
+        name=f"pallas_qblock_eplb_remap_tg{t_global}_ep{ep_size}_el{num_local_experts}_nb{n_blocks}_q{q_eff}{'_u8m' if _fused_u8_mask else ''}",
+    )(*((meta_sp, ids_2d, mb_2d) if _fused_u8_mask else (meta_sp, ids_2d)))
 
     return v_glob_2d.reshape(global_topk_ids.shape), v_loc_2d.reshape(t_local, topk)
 
