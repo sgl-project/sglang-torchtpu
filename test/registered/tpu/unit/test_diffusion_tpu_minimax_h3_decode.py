@@ -9,6 +9,7 @@ import contextlib
 import copy
 import filecmp
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -253,15 +254,18 @@ class _Group:
         }
 
 
-def _flat_decode(vae, z, world, *, autocast_dtype=None):
-    """Every rank's output of run_flat_decode, ranks as threads."""
-    plan = hd.plan_units(vae, z, world)
-    assert plan is not None
-    waves = hd.plan_waves(len(plan.units), plan.tiles_per_clip, world)
+def _installed_decode(vae, z, world, *, on_frames=None, autocast_dtype=None, flat=True):
+    """Every rank's output and VAE of an installed VAE's decode_temporal (the
+    platform path), ranks as threads; ``on_frames(rank, vae)`` gives a rank's
+    callback."""
+    assert (hd.plan_units(vae, z, world) is not None) == flat
     copies = [copy.deepcopy(vae) for _ in range(world)]
+    for copy_ in copies:
+        hd.install(copy_)
     world_ = _World(world)
 
     def rank_decode(rank):
+        callback = on_frames and on_frames(rank, copies[rank])
         with (
             torch.no_grad(),
             torch.autocast(
@@ -270,35 +274,6 @@ def _flat_decode(vae, z, world, *, autocast_dtype=None):
                 enabled=bool(autocast_dtype),
             ),
         ):
-            return hd.run_flat_decode(
-                copies[rank],
-                z,
-                plan,
-                waves,
-                STOCK_DECODE_TEMPORAL,
-                rank,
-                lambda t: world_.group.all_gather(t, separate_tensors=True),
-            )
-
-    outputs, errors = world_.run(rank_decode)
-    for error in errors:
-        if error is not None:
-            raise error
-    return outputs
-
-
-def _installed_decode(vae, z, world, *, on_frames=None):
-    """Every rank's output of an installed VAE's decode_temporal (the platform
-    path), with each rank's on_frames callback output when given."""
-    copies = [copy.deepcopy(vae) for _ in range(world)]
-    for copy_ in copies:
-        hd.install(copy_)
-    frames: list = [[] for _ in range(world)]
-    world_ = _World(world)
-
-    def rank_decode(rank):
-        callback = frames[rank].append if on_frames else None
-        with torch.no_grad():
             return copies[rank].decode_temporal(z, on_frames=callback)
 
     with world_.installed():
@@ -306,7 +281,7 @@ def _installed_decode(vae, z, world, *, on_frames=None):
     for error in errors:
         if error is not None:
             raise error
-    return outputs, frames, copies
+    return outputs, copies
 
 
 class TestPlanWaves(CustomTestCase):
@@ -393,7 +368,7 @@ class TestFlatDecode(CustomTestCase):
             z = torch.randn(shape)
             reference = self._reference(z)
             for world in worlds:
-                for rank, output in enumerate(_flat_decode(self.vae, z, world)):
+                for rank, output in enumerate(_installed_decode(self.vae, z, world)[0]):
                     self.assertTrue(
                         torch.equal(output, reference),
                         f"{shape} world={world} rank={rank}",
@@ -418,7 +393,9 @@ class TestFlatDecode(CustomTestCase):
                 os.environ, {"MINIMAX_H3_VAE_DECODER_STREAM_TEMPORAL_CAT": stream}
             ):
                 reference = self._reference(z, torch.bfloat16)
-                outputs = _flat_decode(self.vae, z, 5, autocast_dtype=torch.bfloat16)
+                outputs, _ = _installed_decode(
+                    self.vae, z, 5, autocast_dtype=torch.bfloat16
+                )
             self.assertEqual(reference.shape[2], 124)
             for rank, output in enumerate(outputs):
                 self.assertTrue(torch.equal(output, reference), (stream, rank))
@@ -426,9 +403,11 @@ class TestFlatDecode(CustomTestCase):
     def test_installed_decode_keeps_on_frames(self):
         torch.manual_seed(5)
         z = torch.randn(1, 24, 13, 16, 40)
-        stock_frames = []
+        stock_frames, frames = [], [[] for _ in range(3)]
         reference = self._reference(z, on_frames=stock_frames.append)
-        outputs, frames, copies = _installed_decode(self.vae, z, 3, on_frames=True)
+        outputs, copies = _installed_decode(
+            self.vae, z, 3, on_frames=lambda rank, _: frames[rank].append
+        )
         for rank in range(3):
             self.assertTrue(torch.equal(outputs[rank], reference), rank)
             # The stock streaming decode hands over every frame once, in order.
@@ -437,8 +416,25 @@ class TestFlatDecode(CustomTestCase):
             )
             self.assertTrue(torch.equal(torch.cat(frames[rank], dim=2), reference))
             # The instance answers its tiles only during its own decode.
-            self.assertNotIn("_run_tile_tasks", vars(copies[rank]))
-            self.assertNotIn("_all_gather_tiled_results", vars(copies[rank]))
+            self.assertIsNone(copies[rank]._tpu_flat_state)
+
+    def test_more_ranks_than_a_clip_has_tiles(self):
+        # 2 clips x 2x3 tiles on 8 ranks: the stock tiled decode asks each rank
+        # for all of a clip's tiles and skips its gather. The flat state must
+        # still drop each clip's tiles before the clip's frames go out.
+        torch.manual_seed(8)
+        z = torch.randn(1, 24, 12, 20, 40)
+        held = []
+
+        def watch(rank, vae):
+            return lambda frames: held.append(vae._tpu_flat_state.tiles)
+
+        outputs, _ = _installed_decode(self.vae, z, 8, on_frames=watch)
+        reference = self._reference(z)
+        for rank, output in enumerate(outputs):
+            self.assertTrue(torch.equal(output, reference), rank)
+        self.assertTrue(held)
+        self.assertTrue(all(t is None for t in held), "the state kept a clip's tiles")
 
     def test_stock_path_where_the_flat_schedule_does_not_apply(self):
         z = torch.randn(1, 24, 12, 16, 40)
@@ -452,14 +448,22 @@ class TestFlatDecode(CustomTestCase):
                 self.assertIsNone(hd.plan_units(self.vae, z, 2), caps)
         with patch.object(self.vae, "parallel_tiling", False):
             self.assertIsNone(hd.plan_units(self.vae, z, 2))
-        # An installed VAE alone (no process group) runs the stock decode.
+        # Installed VAEs run the stock decode, their tile methods passing through
+        # to the stock ones: alone (no process group), and on 2 ranks where the
+        # plan does not apply (an isolated last frame).
         vae = copy.deepcopy(self.vae)
         hd.install(vae)
-        with (
-            patch.object(hd, "run_flat_decode", side_effect=AssertionError("flat")),
-            torch.no_grad(),
+        with patch.object(hd, "FlatDecodeState", side_effect=AssertionError("flat")):
+            with torch.no_grad():
+                outputs = [vae.decode_temporal(z)]
+            reference = self._reference(z)
+            with patch.object(self.vae, "isolated_last_frame", True):
+                outputs += _installed_decode(self.vae, z, 2, flat=False)[0]
+                isolated = self._reference(z)
+        for output, expected in zip(
+            outputs, (reference, isolated, isolated), strict=True
         ):
-            self.assertTrue(torch.equal(vae.decode_temporal(z), self._reference(z)))
+            self.assertTrue(torch.equal(output, expected))
 
     def test_tiles_that_differ_from_the_plan_raise(self):
         torch.manual_seed(6)
@@ -471,7 +475,7 @@ class TestFlatDecode(CustomTestCase):
 
         with patch.object(hd, "_tile_inputs", shifted):
             with self.assertRaisesRegex(RuntimeError, "differ from the planned"):
-                _flat_decode(self.vae, z, 2)
+                _installed_decode(self.vae, z, 2)
 
         def short(vae, z_):  # a plan without the clips' overlap tokens
             return [c[:, :, :-1] for c in hd_clip_inputs(vae, z_)]
@@ -479,7 +483,7 @@ class TestFlatDecode(CustomTestCase):
         hd_clip_inputs = hd._clip_inputs
         with patch.object(hd, "_clip_inputs", short):
             with self.assertRaisesRegex(RuntimeError, "the plan has"):
-                _flat_decode(self.vae, z, 2)
+                _installed_decode(self.vae, z, 2)
 
 
 class _Batch(SimpleNamespace):
@@ -587,6 +591,10 @@ class StageCase(CustomTestCase):
         cls.stock = cls.run_world(False, "stock.mp4")
 
     @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    @classmethod
     def run_world(cls, install, name, *, batch_overrides=None, latents=None):
         path = os.path.join(cls.tmp, name)
         world = _World(cls.world)
@@ -651,7 +659,7 @@ class TestInstall(CustomTestCase):
 
         vae = _tiny_video_vae()
         self.assertIs(TpuOOTPlatform.optimize_vae(vae), vae)
-        self.assertIs(vars(vae)["decode_temporal"].__func__, hd.flat_decode_temporal)
+        self.assertIsNone(vars(vae)["_tpu_flat_state"])
         image = _tiny_video_vae()
         image.__class__ = MiniMaxH3ImageVAE
         other = torch.nn.Linear(2, 2)
