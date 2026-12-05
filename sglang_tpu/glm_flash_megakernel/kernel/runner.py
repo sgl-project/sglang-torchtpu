@@ -196,7 +196,7 @@ def make_decode(spec, layout, small_map, small_f32_map, mesh, cfg: D.KernelConfi
         )
         logits, _, hidden, nkv, nraw, npk, recur, conv = out
         # Vocab shards gathered here: one program instead of a separate collective launch.
-        logits = jax.lax.all_gather(logits, D.AXIS, axis=1, tiled=True)
+        logits = jax.lax.all_gather(logits.astype(jnp.bfloat16), D.AXIS, axis=1, tiled=True)
         # fp8 bytes as the nope pool holds them: kv / k_scale per layer.
         nkv8 = (nkv.astype(jnp.float32) / k_scales[:, None, None]).astype(
             jnp.float8_e4m3fn
