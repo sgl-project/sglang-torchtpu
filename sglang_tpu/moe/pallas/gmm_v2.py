@@ -168,7 +168,7 @@ class WeightsRef:
 
     def get_scale(self, b_id: int, scale_block_n: int = 1):
         # Quantization subchannel scale per quant block
-        s = self.scale[..., b_id, :, :]
+        s = _scale_row(self.scale, b_id)
         if scale_block_n != 1:
             s = jnp.repeat(s, scale_block_n, axis=-1)
         return s
@@ -176,6 +176,14 @@ class WeightsRef:
     def get_bias(self):
         b = self.bias[...]
         return b
+
+
+def _scale_row(ref, b_id: int):
+    """[1, tile] scale of quant block b_id from a [nqb, 1, tile] or a [nqb, tile] (3-D rhs
+    scale) block."""
+    if len(ref.shape) == 2:
+        return ref[b_id : b_id + 1, :]
+    return ref[..., b_id, :, :]
 
 
 @jax.tree_util.register_dataclass
@@ -210,8 +218,8 @@ class FusedWeightsRef:
 
     def get_scale(self, b_id: int, scale_block_n: int = 1):
         # Quantization subchannel scale per quant block
-        s = self.gate.scale[..., b_id, :, :]
-        s_up = self.up.scale[..., b_id, :, :]
+        s = _scale_row(self.gate.scale, b_id)
+        s_up = _scale_row(self.up.scale, b_id)
         if scale_block_n != 1:
             s = jnp.repeat(s, scale_block_n, axis=-1)
             s_up = jnp.repeat(s_up, scale_block_n, axis=-1)
@@ -302,6 +310,8 @@ class InputConfigs:
     num_quant_blocks: int = 1
     scale_size_n: int = 0
     scale_block_n: int = 1
+    # rhs scale given as [G, num_blocks, N] (no unit dim): no relayout copy before the call
+    scale3d: bool = False
     # dtype of the per-block scale tensor (fp32/bf16/fp8); drives the scale's
     # share of the cost-model byte estimate. None when the rhs is unscaled.
     scale_dtype: jnp.dtype | None = None
@@ -383,6 +393,12 @@ class IndexMaps:
         b_tile_id = b_id // self.cfgs.num_quant_blocks_per_tile_k
         return (group_id, b_tile_id, 0, offset + n_id)
 
+    def rhs_scale3_index_map(self, n_id, gm_id, k_id, *, offset: int = 0):
+        group_id, b_tile_id, _, n = self.rhs_scale_index_map(
+            n_id, gm_id, k_id, offset=offset
+        )
+        return (group_id, b_tile_id, n)
+
     def out_index_map(self, n_id: jax.Array, gm_id: jax.Array, _: jax.Array):
         is_last_gm = gm_id == (pl.num_programs(1) - 1)
         m_start = self.metadata_ref.gm_id_to_m_offset[gm_id]
@@ -425,15 +441,21 @@ def create_rhs_spec(index_map: IndexMaps, cfgs: GmmConfigs) -> RhsRef:
             scale_tile_n = 128
         else:
             scale_tile_n = pl.cdiv(cfgs.tiles.tile_n, cfgs.rhs_cfgs.scale_block_n)
-        rhs_scale_spec = pl.BlockSpec(
-            (
-                None,
-                cfgs.num_quant_blocks_per_tile_k,
-                1,
-                scale_tile_n,
-            ),
-            index_map.rhs_scale_index_map,
-        )
+        if cfgs.rhs_cfgs.scale3d:
+            rhs_scale_spec = pl.BlockSpec(
+                (None, cfgs.num_quant_blocks_per_tile_k, scale_tile_n),
+                index_map.rhs_scale3_index_map,
+            )
+        else:
+            rhs_scale_spec = pl.BlockSpec(
+                (
+                    None,
+                    cfgs.num_quant_blocks_per_tile_k,
+                    1,
+                    scale_tile_n,
+                ),
+                index_map.rhs_scale_index_map,
+            )
 
     rhs_block_spec = WeightsRef(
         weight=rhs_weight_spec,
@@ -1345,8 +1367,11 @@ def validate_inputs(
         assert rhs_bias.shape == (size_group, 1, size_n)
     if rhs_scale is not None:
         num_quant_blocks = rhs_scale.shape[1]
-        assert rhs_scale.shape[:3] == (size_group, num_quant_blocks, 1)
-        assert size_n % rhs_scale.shape[3] == 0
+        if rhs_scale.ndim == 3:  # [G, num_blocks, N]
+            assert rhs_scale.shape[0] == size_group
+        else:
+            assert rhs_scale.shape[:3] == (size_group, num_quant_blocks, 1)
+        assert size_n % rhs_scale.shape[-1] == 0
         assert size_k % num_quant_blocks == 0
 
     assert group_offset.shape == (1,)
@@ -1471,12 +1496,12 @@ def make_gmm_configs(
         elif rhs_quant_dtype is None:
             rhs_quant_dtype = rhs.dtype
         num_blocks = rhs_scale.shape[1]
-        scale_size_n = rhs_scale.shape[3]
+        scale_size_n = rhs_scale.shape[-1]
         block_size = dims.size_k // num_blocks
-        if rhs_scale.shape[3] != rhs.shape[2] and rhs_scale.shape[3] % 128 == 0:
+        if rhs_scale.shape[-1] != rhs.shape[2] and rhs_scale.shape[-1] % 128 == 0:
             scale_block_n = 128
         else:
-            scale_block_n = rhs.shape[2] // rhs_scale.shape[3]
+            scale_block_n = rhs.shape[2] // rhs_scale.shape[-1]
         if fuse_act is not None:
             assert dims.size_n % scale_block_n == 0, (
                 f"fused activation requires the gate/up boundary "
@@ -1521,6 +1546,7 @@ def make_gmm_configs(
         num_quant_blocks=num_blocks,
         scale_size_n=scale_size_n,
         scale_block_n=scale_block_n,
+        scale3d=has_scale and rhs_scale.ndim == 3,
         scale_dtype=rhs_scale.dtype if has_scale else None,
         dequantize_in_vmem=dequantize_rhs,
         requantize_in_vmem=requantize_rhs,
@@ -1718,7 +1744,7 @@ def gmm_v2(
     lhs: jax.Array,  # [size_m, size_k]
     rhs: jax.Array,  # [size_group, size_k, size_n]
     group_sizes: jax.Array,  # int32[size_lhs_group]
-    rhs_scale: jax.Array | None = None,  # [size_group, num_blocks, 1, out_size]
+    rhs_scale: jax.Array | None = None,  # [size_group, num_blocks, (1,) out_size]
     rhs_bias: jax.Array | None = None,  # [size_group, 1, out_size]
     group_offset: jax.Array | None = None,  # int32[1]
     *,
