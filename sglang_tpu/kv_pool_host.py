@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import functools
 import logging
-import sys
 import math
 import sys
 import threading
@@ -417,6 +416,11 @@ class TpuDMAHostKVPool(HostKVCache):
         # MLA flat-layout row width; the engine copies the device pages as they
         # are, so the width comes from page_major_tensors.
         override_kv_cache_dim: Optional[int] = None,
+        # True when --hicache-size (fixed GB budget) is active across PP ranks.
+        # A PP stage with 0 full-attention layers gets host_size=0 and
+        # size_per_token=0 while other stages have host_size > 0; this flag
+        # ensures the empty stage still joins the sync_fixed_hicache_size
+        # collective (contributing sys.maxsize) instead of deadlocking PP.
         sync_fixed_size: bool = False,
     ):
         del override_kv_cache_dim

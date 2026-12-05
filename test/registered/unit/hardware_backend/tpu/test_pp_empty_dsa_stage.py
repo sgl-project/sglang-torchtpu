@@ -50,7 +50,9 @@ def _load(name, file):
     return module
 
 
-pp_tp = _load("raiden_pool_transfer_pp_tp_empty_dsa", "test_raiden_pool_transfer_pp_tp.py")
+pp_tp = _load(
+    "raiden_pool_transfer_pp_tp_empty_dsa", "test_raiden_pool_transfer_pp_tp.py"
+)
 harness = pp_tp.harness
 tp_test = pp_tp.tp_test
 blocks_of = tp_test.blocks_of
@@ -117,7 +119,9 @@ def test_tpu_dma_host_kv_pool_sizes_and_syncs_on_empty_dsa_stage():
     # Ratio-based sizing (host_size=0, sync_fixed_size=False)
     with (
         patch.dict(sys.modules, {"tpu_sync.api.torch.kv_cache_manager": fake_tpu_sync}),
-        patch("sglang_tpu.kv_pool_host.host_memory_preflight", return_value=(0, 10**12)),
+        patch(
+            "sglang_tpu.kv_pool_host.host_memory_preflight", return_value=(0, 10**12)
+        ),
     ):
         host_pool = TpuDMAHostKVPool(
             pool,
@@ -143,7 +147,9 @@ def test_tpu_dma_host_kv_pool_sizes_and_syncs_on_empty_dsa_stage():
 
     with (
         patch.dict(sys.modules, {"tpu_sync.api.torch.kv_cache_manager": fake_tpu_sync}),
-        patch("sglang_tpu.kv_pool_host.host_memory_preflight", return_value=(0, 10**12)),
+        patch(
+            "sglang_tpu.kv_pool_host.host_memory_preflight", return_value=(0, 10**12)
+        ),
         patch("sglang_tpu.kv_pool_host.sync_fixed_hicache_size", side_effect=fake_sync),
     ):
         synced_pool = TpuDMAHostKVPool(
@@ -251,7 +257,9 @@ def _make_empty_dsa_world(*, split: bool, ring: bool):
                 data_replica_idx=replica,
             )
 
-        t.unit_fields = fields(t.rank if t.full_rank is None else t.full_rank, t.controller)
+        t.unit_fields = fields(
+            t.rank if t.full_rank is None else t.full_rank, t.controller
+        )
         t.unit = SimpleNamespace(**t.unit_fields)
         t.client = w.client_type(t.controller)
         ranks = [t.rank] if producer else range(tp)
@@ -277,7 +285,9 @@ def _make_empty_dsa_world(*, split: bool, ring: bool):
         t.side = link
 
         if t.engine is not None:
-            w.kv.add(t.unit, dict(zip((p["tag"] for p in t.pools), t.tensors)), t.engine)
+            w.kv.add(
+                t.unit, dict(zip((p["tag"] for p in t.pools), t.tensors)), t.engine
+            )
         if ring_pools:
             rlink = pr.RingLink(
                 pools=ring_pools,
@@ -314,7 +324,9 @@ def _make_empty_dsa_world(*, split: bool, ring: bool):
     return w
 
 
-@pytest.mark.parametrize("split", [False, pytest.param(True, marks=pp_tp.needs_split_cache)])
+@pytest.mark.parametrize(
+    "split", [False, pytest.param(True, marks=pp_tp.needs_split_cache)]
+)
 @pytest.mark.parametrize("ring", [False, True])
 def test_pp_with_empty_dsa_stages_transfers_exact_bytes(split, ring):
     w = _make_empty_dsa_world(split=split, ring=ring)
@@ -369,7 +381,10 @@ def test_pp_with_empty_dsa_stages_transfers_exact_bytes(split, ring):
                 d_idx = dec.side.tags.index(tag)
                 d_tensor = dec.side.tensors[d_idx]
                 expected = pp_tp.shard_of(s_tensor[2], shard, rank, 4)
-                assert torch.equal(d_tensor[3].contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)), f"state mismatch {tag} rank {rank}"
+                assert torch.equal(
+                    d_tensor[3].contiguous().view(torch.uint8),
+                    expected.contiguous().view(torch.uint8),
+                ), f"state mismatch {tag} rank {rank}"
             # DSA full-attention pages from stages 1 and 3
             for pool_spec, s_tensor in zip(stage.pools, stage.tensors):
                 tag = pool_spec["tag"]
@@ -393,9 +408,9 @@ def test_pp_with_empty_dsa_stages_transfers_exact_bytes(split, ring):
                         if d_shards > 1:
                             part = src_blk.shape[0] // d_shards
                             src_blk = src_blk[rank * part : (rank + 1) * part]
-                        assert torch.equal(
-                            blocks_of(d_tensor)[dp], src_blk
-                        ), f"kv mismatch {tag} rank {rank}"
+                        assert torch.equal(blocks_of(d_tensor)[dp], src_blk), (
+                            f"kv mismatch {tag} rank {rank}"
+                        )
 
 
 def test_empty_dsa_stage_abort_cancels_state_twin_only():
@@ -455,7 +470,9 @@ def test_rendezvous_assigns_dense_full_ranks_across_pp_stages():
             _control_port=31000,
         )
         with (
-            patch.dict(sys.modules, {"tpu_sync.api.torch.reshard_store": fake_store_mod}),
+            patch.dict(
+                sys.modules, {"tpu_sync.api.torch.reshard_store": fake_store_mod}
+            ),
             patch(
                 "sglang_tpu.disaggregation.raiden.pool_transfer.get_parallel",
                 return_value=fake_parallel,
