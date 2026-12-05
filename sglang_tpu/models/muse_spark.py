@@ -6675,10 +6675,19 @@ class MuseSparkTextModel(nn.Module):
             and not bool(_env_get("SGLANG_TPU_MUSE_MK_M2M", False))
         ):
             return None
+        allow_b384 = _decode_max_tokens() >= 384
         valid_b = (
             (8, 16)
             if replicated
-            else ((32, 64, 128, 256) if tp == 8 else (64, 128, 256))
+            else (
+                (32, 64, 128, 256, 384)
+                if (tp == 8 and allow_b384)
+                else (
+                    (64, 128, 256, 384)
+                    if allow_b384
+                    else ((32, 64, 128, 256) if tp == 8 else (64, 128, 256))
+                )
+            )
         )
         if n_tok not in valid_b:
             return None

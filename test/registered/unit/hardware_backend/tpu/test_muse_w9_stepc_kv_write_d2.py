@@ -12244,23 +12244,37 @@ def test_wave55_w71_b384_aot_race_and_dispatch(capsys):
             assert ms_mod.MuseSparkDecoderLayer._can_run_b1_moe_superkernel(
                 lyr, 384, tp=tp, is_dec_step=True, replicated=False,
             ) is False
-    # L0 embed_l0_rpad stays <=256 even when DECODE_B384=1 (falls back cleanly to pallas embed)
-    stub_txt = SimpleNamespace(_w18_fuse_l0_rpad_ready=True)
+    # L0 embed_l0_rpad stays <=256 when DECODE_B384=0 and unlocks B=384 when DECODE_B384=1
+    stub_txt = SimpleNamespace(
+        _w18_fuse_l0_rpad_ready=True,
+        embed_tokens=SimpleNamespace(weight=torch.empty((1,), dtype=torch.bfloat16)),
+    )
     fb_dec = SimpleNamespace(forward_mode=SimpleNamespace(is_decode=lambda: True))
-    with mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_B384, "get", return_value=True), \
-         mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_FUSE_L0, "get", return_value=True), \
-         mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_SUPERKERNEL, "get", return_value=True):
-        assert ms_mod.MuseSparkTextModel._maybe_forward_embed_l0_rpad(
-            stub_txt,
-            input_ids=torch.zeros((384,), dtype=torch.int32),
-            positions=torch.zeros((384,), dtype=torch.int32),
-            forward_batch=fb_dec,
-            cos_sin_step=None,
-            n_tok=384,
-            tp=16,
-            replicated=False,
-            pending_step_c_kv_writes=[],
-        ) is None
+    for b384, expect_reach_embed in ((False, False), (True, True)):
+        seen_embed = []
+
+        class _EmbWrap:
+            @property
+            def weight(self):
+                seen_embed.append(True)
+                return torch.empty((1,), dtype=torch.bfloat16)
+
+        stub_txt.embed_tokens = _EmbWrap()
+        with mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_B384, "get", return_value=b384), \
+             mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_FUSE_L0, "get", return_value=True), \
+             mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_SUPERKERNEL, "get", return_value=True):
+            assert ms_mod.MuseSparkTextModel._maybe_forward_embed_l0_rpad(
+                stub_txt,
+                input_ids=torch.zeros((384,), dtype=torch.int32),
+                positions=torch.zeros((384,), dtype=torch.int32),
+                forward_batch=fb_dec,
+                cos_sin_step=None,
+                n_tok=384,
+                tp=16,
+                replicated=False,
+                pending_step_c_kv_writes=[],
+            ) is None
+        assert bool(seen_embed) is expect_reach_embed
 
 
 def test_wave56_w72_k2_fnorm_ops_and_br_cap():
