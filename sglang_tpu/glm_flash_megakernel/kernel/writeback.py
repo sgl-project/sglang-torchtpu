@@ -7,6 +7,8 @@ cannot address, and the KDA temporal checkpoints are too big for an HBM->HBM DMA
 (~33 GB/s on v7x); `runner` scatters those with XLA, as serving's kpool step does.
 The conv checkpoints (36 KB per row) go here: an XLA scatter on the [slots, K-1, 1,
 dim] pool squeezes the unit dim and relayouts the whole pool three times per layer.
+Staging conv through double-buffered VMEM avoids the slow HBM->HBM DMA path (~33 GB/s)
+and uses the full HBM<->VMEM DMA bandwidth (~1.6 TB/s).
 """
 
 from __future__ import annotations
@@ -33,11 +35,14 @@ def row_write_call(spec, cfg):
     def kernel(meta_ref, pos_ref, tab_ref, ckrow_ref, nkv, conv, *rest):
         nope = rest[n_dsa + n_kda : 2 * n_dsa + n_kda]
         cpool = rest[2 * n_dsa + n_kda : 2 * (n_dsa + n_kda)]
-        sems, csems = rest[2 * (n_dsa + n_kda)], rest[2 * (n_dsa + n_kda) + 1]
+        sems = rest[2 * (n_dsa + n_kda)]
+        csem_in = rest[2 * (n_dsa + n_kda) + 1]
+        csem_out = rest[2 * (n_dsa + n_kda) + 2]
+        cbuf = rest[2 * (n_dsa + n_kda) + 3]
         n_live = meta_ref[0]
         # In the kernel, as decode's `me`: an XLA partition-id is refused by SPMD export.
         role = jax.lax.axis_index(AXIS) if MS > 1 else 0
-        issued = []
+        nope_issued = []
         for b in range(B):
             live = b < n_live
             p = pos_ref[b]
@@ -55,15 +60,46 @@ def row_write_call(spec, cfg):
                         nkv.at[d, r], nope[d].at[page, off], sems.at[d]
                     )
                     pl.when(mine)(cp.start)
-                    issued.append((mine, cp))
-                row = ckrow_ref[r]
-                for k in range(n_kda):
-                    cp = pltpu.make_async_copy(
-                        conv.at[k, r], cpool[k].at[row], csems.at[k]
+                    nope_issued.append((mine, cp))
+
+        # Stage conv checkpoints through double-buffered VMEM (HBM->VMEM->HBM) to
+        # bypass the ~33 GB/s HBM->HBM DMA path on v7x.
+        if n_kda > 0:
+            ckrows = [ckrow_ref[r] for r in range(R)]
+            lives = [b < n_live for b in range(B)]
+            cin = [None, None]
+            issued_out = [[], []]
+
+            cin[0] = pltpu.make_async_copy(conv.at[0], cbuf.at[0], csem_in.at[0])
+            cin[0].start()
+            for k in range(n_kda):
+                s = k % 2
+                cin[s].wait()
+                if k + 1 < n_kda:
+                    ns = (k + 1) % 2
+                    for live, cp in issued_out[ns]:
+                        pl.when(live)(cp.wait)
+                    issued_out[ns] = []
+                    cin[ns] = pltpu.make_async_copy(
+                        conv.at[k + 1], cbuf.at[ns], csem_in.at[ns]
                     )
-                    pl.when(live)(cp.start)
-                    issued.append((live, cp))
-        for live, cp in issued:
+                    cin[ns].start()
+                out_s = []
+                for b in range(B):
+                    live = lives[b]
+                    for qi in range(Q):
+                        r = b * Q + qi
+                        cp = pltpu.make_async_copy(
+                            cbuf.at[s, r], cpool[k].at[ckrows[r]], csem_out.at[s]
+                        )
+                        pl.when(live)(cp.start)
+                        out_s.append((live, cp))
+                issued_out[s] = out_s
+            for s in (0, 1):
+                for live, cp in issued_out[s]:
+                    pl.when(live)(cp.wait)
+
+        for live, cp in nope_issued:
             pl.when(live)(cp.wait)
 
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
@@ -79,7 +115,9 @@ def row_write_call(spec, cfg):
             out_specs=(anyspace,) * len(pools),
             scratch_shapes=[
                 pltpu.SemaphoreType.DMA((n_dsa,)),
-                pltpu.SemaphoreType.DMA((n_kda,)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.VMEM((2,) + conv.shape[1:], conv.dtype),
             ],
             input_output_aliases={n_in + i: i for i in range(len(pools))},
             name=f"glm_flash_mk_write_r{R}",
