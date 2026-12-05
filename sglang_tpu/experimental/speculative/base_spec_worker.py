@@ -683,6 +683,13 @@ class TpuSpecWorker(BaseSpecWorker):
                         device=self.device,
                     )
                     warmup_compiled_op(accept_real_draft_step, logits, *tail)
+                if tpu_envs.SGLANG_TPU_GLM_FLASH_MEGAKERNEL.get():
+                    logits_bf16 = torch.zeros(
+                        (pbs * width, vocab_size),
+                        dtype=torch.bfloat16,
+                        device=self.device,
+                    )
+                    warmup_compiled_op(accept_real_draft_step, logits_bf16, *tail)
 
     def _warmup_accept(self, padded_bs: int, width: int) -> AcceptResult:
         """finalize_accept outputs at padded_bs, the inputs eager consumers see while serving."""

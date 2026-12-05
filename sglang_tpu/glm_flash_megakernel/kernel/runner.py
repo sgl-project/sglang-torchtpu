@@ -107,7 +107,7 @@ def weight_spec(name: str) -> P:
     return P(*parts)
 
 
-def _scatter_index_rows(spec, cfg, meta, pos, tab, nraw, nrec, raw, rec):
+def _scatter_index_rows(spec, cfg, meta, pos, tab, nraw, nrec, raw, rec, role=0):
     """Write the step's raw index rows and the records of the pools it closes with
     XLA scatters (sub-tile slices a DMA cannot address); dropped rows get page -1."""
     R, Q, B = cfg.rows, cfg.n_query, cfg.n_req
@@ -130,6 +130,10 @@ def _scatter_index_rows(spec, cfg, meta, pos, tab, nraw, nrec, raw, rec):
     raw_out = [
         raw[d].at[tpage, tok % ps].set(nraw[d], mode="drop") for d in range(len(raw))
     ]
+    if cfg.index_shards > 1:
+        rpp_own = (ps // kp) // cfg.index_shards
+        rpage = jnp.where((ri // rpp_own) == role, rpage, -1)
+        ri = ri % rpp_own
     rec_out = [
         rec[d].at[rpage, ri // 4, ri % 4].set(nrec[d], mode="drop")
         for d in range(len(rec))
@@ -161,7 +165,7 @@ def make_decode(spec, layout, small_map, small_f32_map, mesh, cfg: D.KernelConfi
         * (n_w + n_pool + len(EXPERT_LISTS) * n_moe)
     )
     out_shape = (
-        jax.ShapeDtypeStruct((R, layout.vocab_padded // tp), jnp.float32),
+        jax.ShapeDtypeStruct((R, layout.vocab_padded // tp), jnp.bfloat16),
         jax.ShapeDtypeStruct((R * spec.hc_mult, H), jnp.bfloat16),
         jax.ShapeDtypeStruct((R, H), jnp.bfloat16),
         jax.ShapeDtypeStruct((n_dsa, R, spec.kv_lora_rank), jnp.bfloat16),
@@ -183,7 +187,19 @@ def make_decode(spec, layout, small_map, small_f32_map, mesh, cfg: D.KernelConfi
         name=f"glm_flash_mk_r{R}_q{Q}",
     )
 
-    def body(tok, pos, meta, tab, srow, ckrow, k_scales, init_streams, warrays, pools):
+    def body(
+        tok,
+        pos,
+        meta,
+        tab,
+        srow,
+        ckrow,
+        k_scales,
+        init_streams,
+        warrays,
+        pools,
+        role_arr,
+    ):
         ws = [warrays[n] for n in PACKED_ORDER]
         ps = [p for n in POOL_ORDER for p in pools[n]]
         experts = [w for n in EXPERT_LISTS for w in warrays[n]]
@@ -204,7 +220,16 @@ def make_decode(spec, layout, small_map, small_f32_map, mesh, cfg: D.KernelConfi
         npk = npk.reshape(n_dsa, R, spec.index_head_dim)
         nrec = jnp.stack([PL.pool_records(npk[d], rec_bytes) for d in range(n_dsa)])
         raw_out, rec_out = _scatter_index_rows(
-            spec, cfg, meta, pos, tab, nraw, nrec, pools["raw"], pools["records"]
+            spec,
+            cfg,
+            meta,
+            pos,
+            tab,
+            nraw,
+            nrec,
+            pools["raw"],
+            pools["records"],
+            role=role_arr[0],
         )
         written = write_rows(
             meta, pos, tab, ckrow, nkv8, conv, *pools["nope"], *pools["conv"]
@@ -238,7 +263,19 @@ def make_decode(spec, layout, small_map, small_f32_map, mesh, cfg: D.KernelConfi
     shard = jax.shard_map(
         body,
         mesh=mesh,
-        in_specs=(P(), P(), P(), P(), P(), P(), P(), P(None, None), wspec, pspec),
+        in_specs=(
+            P(),
+            P(),
+            P(),
+            P(),
+            P(),
+            P(),
+            P(),
+            P(None, None),
+            wspec,
+            pspec,
+            P(D.AXIS),
+        ),
         out_specs=(P(None, None), P(None, None), pspec),
         check_vma=False,
     )
