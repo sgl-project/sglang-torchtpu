@@ -3,16 +3,11 @@ one server config per client concurrency.
 
     python3 -m benchmark.tpu.launch_server \\
         --config recipe/configs/glm_5_3_flash/experimental/agentx_1m.py --concurrency 16
-    AGENTX_CONC=16 python3 -m benchmark.tpu.launch_server \\
-        --config recipe/configs/glm_5_3_flash/experimental/agentx_1m.py
+
+(AGENTX_CONC=16 without --concurrency builds the same config.)
 
 Then `agentx profile --concurrency 16 --public-dataset semianalysis_cc_traces_weka_062126
 --benchmark-duration 3600 ...` against port 30000.
-
-Every point starts from mtp.py and applies its _POINTS row: running requests, decode
-buckets, KDA state slots, host-tier ratio, prefill/decode interval and scattered prefill
-input, plus the NextN draft length. The rows come from the 2026-12-04 AgentX sweep on
-main-6c467ebcfd (no megakernel, tp8, c1-c32, 1 h windows). Retune them in place.
 
 MTP acceptance is simulated at InferenceX's golden accept length for the draft length
 (glm-5.3-flash__mtp__native__default-default.yaml, thinking_on), so draft lengths compare
@@ -29,9 +24,9 @@ from benchmark.tpu.recipe.configs.glm_5_3_flash.mtp import CONFIG as MTP_CONFIG
 
 CONTEXT_LENGTH = int(os.environ.get("AGENTX_CTX", 1048576))
 PAGE_SIZE = 128
-CHUNK = 4096
-# EP1 matched or beat EP8 at c2-c32 in the 2026-12-04 sweep.
+CHUNK_SIZE = 4096
 EP_SIZE = int(os.environ.get("AGENTX_EP", 1))
+# Concurrencies up to this threshold run with the decode megakernel, the rest without.
 MK_MAX_CONC = int(os.environ.get("AGENTX_MK_MAX_CONC", 0))
 # With context-parallel DSA (#2139) the kernel covers the whole 1M context.
 MEGAKERNEL_MAX_LEN = int(os.environ.get("AGENTX_MK_MAX_LEN", CONTEXT_LENGTH))
@@ -40,11 +35,9 @@ MEGAKERNEL_MAX_LEN = int(os.environ.get("AGENTX_MK_MAX_LEN", CONTEXT_LENGTH))
 GOLDEN_AL = {1: 1.86, 2: 2.52, 3: 3.00, 4: 3.35, 5: 3.60, 6: 3.79, 7: 3.93, 8: 3.99}
 
 
-# Per point, by the largest client concurrency it serves (the last row also serves
-# beyond): running requests, KDA state slots, host-tier ratio, prefill/decode interval,
-# scattered prefill input, and the NextN draft length at EP1 / EP8 (2026-11-24 sweep).
-# KDA slots cost ~17.8 MB per rank each: 1400 at c16 leaves a 3.18M-token KV pool
-# against 4.65M with 800 at c32.
+# Tuned best knobs per point, keyed by the largest client concurrency the row serves
+# (the last row also serves beyond): running requests, KDA state slots, host-tier ratio,
+# prefill/decode interval, scattered prefill input, and the NextN draft length at EP1 / EP8.
 #        conc: (mr, slots, ratio, pdi, scattered, nextn_ep1, nextn_ep8)
 _POINTS = {
     1: (2, 74, 2.0, 16, False, 7, 7),
@@ -86,8 +79,8 @@ def get_config(concurrency):
             "max_running_requests": mr,
             "torch_compile_max_bs": mr,
             "tpu_compile_bs": _decode_buckets(mr),
-            "chunked_prefill_size": CHUNK,
-            "max_prefill_tokens": CHUNK,
+            "chunked_prefill_size": CHUNK_SIZE,
+            "max_prefill_tokens": CHUNK_SIZE,
             "tpu_compile_tokens": [1024, 2048, 3072, 4096],
             "tpu_compile_tracer": "direct",  # trace graphs from the module, not through Dynamo
             # SPMD compile (one rank compiles, the rest receive) needs identical prefill
@@ -102,7 +95,7 @@ def get_config(concurrency):
             "hicache_write_policy": "write_through",
             "hicache_ratio": ratio,
             # A state at every prefill chunk: the next turn of a session diverges at the
-            # previous prompt end, where level 2 keeps none (b/589019909).
+            # previous prompt end, where level 2 keeps none.
             "hybrid_cache_checkpoints_level": 3,
             # Session-aware host KV eviction on the replay's correlation ID (#2369 / #2371).
             "enable_session_radix_cache": True,
