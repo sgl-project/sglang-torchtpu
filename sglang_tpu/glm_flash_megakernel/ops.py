@@ -230,7 +230,7 @@ class GlmFlashMegakernel:
                 km_tile=km_tile,
                 slots=3 if (big or mid) else 4,
                 prefetch=1 if (big or mid) else 2,
-                km_slots=2 if big else 3 if mid else 4,
+                km_slots=2 if (big or (mid and n_query >= 8)) else 3 if mid else 4,
                 km_issue=1 if (big or mid) else 2,
                 unroll_periods=big,
                 single_slab=big or mid,
