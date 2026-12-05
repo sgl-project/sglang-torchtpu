@@ -69,6 +69,26 @@ def _quest_k_summary_n_sub(n_sub: Optional[int] = None) -> int:
     return val
 
 
+def _quest_k_summary_enabled_for_pool(pool) -> bool:
+    """Return True when decode or prefill Quest requires a layer-wise ``k_summary``."""
+    return (
+        tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
+        or tpu_envs.SGLANG_TPU_RPA_V3_PREFILL_TOPK_QUEST.get()
+    ) and getattr(pool, "allocation_label", "") not in ("SWA", "Unified")
+
+
+def _effective_quest_k_summary_n_sub() -> int:
+    """Resolve ``k_summary`` sub-pages, promoting default 1->4 for prefill Quest."""
+    raw_nsub = int(tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_NSUB.get())
+    if (
+        tpu_envs.SGLANG_TPU_RPA_V3_PREFILL_TOPK_QUEST.get()
+        and tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() <= 0
+        and raw_nsub == 1
+    ):
+        return 4
+    return _quest_k_summary_n_sub(raw_nsub)
+
+
 def _zeros_kv_buffer(shape, dtype: torch.dtype, device) -> torch.Tensor:
     """Preallocate one layer's KV buffer as a genuine ``dtype`` base tensor.
 
@@ -513,11 +533,8 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
             for _ in range(self.layer_num)
         ]
         self.quest_k_summary: Optional[list[torch.Tensor]] = None
-        if (
-            tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
-            and getattr(self, "allocation_label", "") not in ("SWA", "Unified")
-        ):
-            self.init_quest_k_summary(n_sub=_quest_k_summary_n_sub())
+        if _quest_k_summary_enabled_for_pool(self):
+            self.init_quest_k_summary(n_sub=_effective_quest_k_summary_n_sub())
 
         # Mirrors used by the rest of SGLang. These are recomputed lazily; the
         # fused buffer is the source of truth.
@@ -929,11 +946,8 @@ class TpuSeqAlongLaneKVPool(TpuFusedMHATokenToKVPool):
             for _ in range(self.layer_num)
         ]
         self.quest_k_summary: Optional[list[torch.Tensor]] = None
-        if (
-            tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
-            and getattr(self, "allocation_label", "") not in ("SWA", "Unified")
-        ):
-            self.init_quest_k_summary(n_sub=_quest_k_summary_n_sub())
+        if _quest_k_summary_enabled_for_pool(self):
+            self.init_quest_k_summary(n_sub=_effective_quest_k_summary_n_sub())
         self.data_ptrs = torch.tensor(
             [x.data_ptr() for x in self.kv_buffer],
             dtype=torch.uint64,
@@ -1356,11 +1370,8 @@ class TpuLayerMajorMHATokenToKVPool(TpuFusedMHATokenToKVPool):
         self.quest_k_summary: Optional[list[torch.Tensor]] = None
         self.quest_k_summary_flat: Optional[torch.Tensor] = None
         self.quest_k_summary_bundle: Optional[torch.Tensor] = None
-        if (
-            tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
-            and getattr(self, "allocation_label", "") not in ("SWA", "Unified")
-        ):
-            self.init_quest_k_summary(n_sub=_quest_k_summary_n_sub())
+        if _quest_k_summary_enabled_for_pool(self):
+            self.init_quest_k_summary(n_sub=_effective_quest_k_summary_n_sub())
         self.data_ptrs = torch.tensor(
             [x.data_ptr() for x in self.kv_buffer],
             dtype=torch.uint64,
