@@ -75,6 +75,7 @@ class DecodeFastConfig:
     duo_sink_tokens: int = 0
     duo_window: int = 0
     quest_top_k: int = 0
+    quest_subpage: bool = False
 
 
 def _uses_swabatch_group(
@@ -1167,10 +1168,27 @@ def parse_decode_fast_config(
         and "noprivgrp" not in toks_cfg
     )
     quest_top_k = 0
+    quest_subpage = False
     if "noquest" not in toks_cfg:
         if "quest" in toks_cfg:
             quest_top_k = 64
+        if "questsub" in toks_cfg or "qsub" in toks_cfg:
+            quest_subpage = True
+            if quest_top_k == 0:
+                quest_top_k = 24
         for tok in toks_cfg:
+            if tok.startswith("questsub") and tok[8:].isdigit():
+                q_val = int(tok[8:])
+                if q_val >= 8:
+                    quest_top_k = q_val
+                    quest_subpage = True
+                break
+            if tok.startswith("qsub") and tok[4:].isdigit():
+                q_val = int(tok[4:])
+                if q_val >= 8:
+                    quest_top_k = q_val
+                    quest_subpage = True
+                break
             if tok.startswith("quest") and tok[5:].isdigit():
                 q_val = int(tok[5:])
                 if q_val >= 8:
@@ -1232,6 +1250,7 @@ def parse_decode_fast_config(
         duo_sink_tokens=(duo_sink_tokens if (eff_duo and loop_kind == "swabatch") else 0),
         duo_window=(eff_duo_sw if (eff_duo and loop_kind == "swabatch") else 0),
         quest_top_k=(quest_top_k if sliding_window is None else 0),
+        quest_subpage=(quest_subpage if sliding_window is None else False),
     )
 
 
@@ -1743,6 +1762,7 @@ def _start_fetch_bkv_pages(
     quest_smem_ref=None,
     quest_smem_base=0,
     use_quest_smem: bool | jax.Array = False,
+    use_quest_sub: bool = False,
 ):
     if probe == "nodma":
         return
@@ -1767,6 +1787,55 @@ def _start_fetch_bkv_pages(
             return i + run
 
         lax.while_loop(_cond_dma, _body_dma, jnp.int32(0))
+
+    if use_quest_sub and quest_smem_ref is not None:
+        sub_rows = kv_cache_hbm_ref.shape[1] // 4
+        n_phys_kv = kv_cache_hbm_ref.shape[0]
+
+        def _dma_sub_page(i, _):
+            def _do_sub(_):
+                for s_i in range(4):
+                    q_idx = jnp.clip(
+                        jnp.where(
+                            use_quest_smem,
+                            quest_smem_base + i * 4 + s_i,
+                            (-seq_pg_base - 1) + i * 4 + s_i,
+                        ),
+                        0,
+                        quest_smem_ref.shape[0] - 1,
+                    )
+                    packed_id = quest_smem_ref[q_idx]
+                    src_pg = jnp.clip(
+                        lax.shift_right_logical(packed_id, jnp.int32(2)),
+                        0,
+                        n_phys_kv - 1,
+                    )
+                    src_sub = packed_id & jnp.int32(3)
+                    src_row = src_sub * sub_rows
+                    pltpu.make_async_copy(
+                        kv_cache_hbm_ref.at[src_pg, pl.ds(src_row, sub_rows)],
+                        bkv_vmem_ref.at[slot, i, pl.ds(s_i * sub_rows, sub_rows)],
+                        bkv_sems.at[slot],
+                    ).start()
+
+            def _do_full(_):
+                pg_idx = jnp.clip(seq_pg_base + i, 0, num_page_indices - 1)
+                pg = page_indices_ref[pg_idx]
+                pltpu.make_async_copy(
+                    kv_cache_hbm_ref.at[pl.ds(pg, 1)],
+                    bkv_vmem_ref.at[slot, pl.ds(i, 1)],
+                    bkv_sems.at[slot],
+                ).start()
+
+            lax.cond(
+                jnp.asarray(use_quest_smem, dtype=jnp.bool_) | (seq_pg_base < 0),
+                _do_sub,
+                _do_full,
+                None,
+            )
+
+        lax.fori_loop(0, n_pages, _dma_sub_page, None)
+        return
 
     def _dma_page(i, _):
         if quest_smem_ref is not None:
@@ -2555,6 +2624,15 @@ def _run_rpad_vmem_core(
         and sliding_window is None
         and probe is None
     )
+    use_quest_sub = (
+        has_quest
+        and cfg.quest_subpage
+        and (k_summary_hbm_ref.shape[1] == 4)
+        and (kv_pack_bd4 or kv_pack_dense2)
+        and (quest_kmm_vmem_ref.shape[1] * 4 <= 4096)
+        and (quest_sc_vmem_ref.shape[1] >= quest_kmm_vmem_ref.shape[1] * 4)
+    )
+    q_sub_mult = 4 if use_quest_sub else 1
     duo_sink_tok = cfg.duo_sink_tokens
     eff_sw = (
         cfg.duo_window
@@ -2590,8 +2668,9 @@ def _run_rpad_vmem_core(
             interpret_mode=interpret_mode,
             probe=probe,
             quest_smem_ref=(written_cnt_smem_ref if has_quest else None),
-            quest_smem_base=(quest_smem_base + quest_off if has_quest else 0),
+            quest_smem_base=(quest_smem_base + quest_off * q_sub_mult if has_quest else 0),
             use_quest_smem=use_quest_smem,
+            use_quest_sub=use_quest_sub,
         )
 
     def wait_fetch_pages(n_pages, slot):
@@ -2706,34 +2785,77 @@ def _run_rpad_vmem_core(
             return None
         q_buf_pg = quest_kmm_vmem_ref.shape[1]
         n_sub_q = quest_kmm_vmem_ref.shape[2]
+        q_buf_items = q_buf_pg * q_sub_mult
 
         dst_kmm = quest_kmm_vmem_ref.at[slot, pl.ds(0, valid_pgs)]
         pltpu.make_async_copy(dst_kmm, dst_kmm, quest_dma_sem.at[slot]).wait()
 
-        inv_v = jnp.float32(1.0) / jnp.maximum(valid_pgs.astype(jnp.float32), jnp.float32(1.0))
-        chunk_seqs = 1 if max_n_seqs_q <= 1 else max(1, min(max_n_seqs_q, 128 // q_head_rows))
+        # For n_sub_q > 1, unwritten sub-pages on partial tail page valid_pgs - 1 hold
+        # +/-448.0 sentinels (or stale evicted sub-pages) that would collapse std_norm.
+        # Page valid_pgs - 1 is always forced into the tail and excluded from valid_mid.
+        stat_pgs = jnp.maximum(valid_pgs - 1, jnp.int32(1)) if n_sub_q > 1 else valid_pgs
+        inv_v = jnp.float32(1.0) / jnp.maximum(
+            (stat_pgs * q_sub_mult).astype(jnp.float32), jnp.float32(1.0)
+        )
+        # In BD4 mode, q_vmem_ref duplicates [q8, 0] in rows 0..7 and [0, q8] in rows 8..15;
+        # scoring only rows 0..7 halves BD4 Quest MXU work and works with both mirrored and
+        # unmirrored BD4 k_summary.
+        q_sub_rows = 8 if kv_pack_bd4 else q_head_rows
+        chunk_seqs = 1 if max_n_seqs_q <= 1 else max(1, min(max_n_seqs_q, 128 // q_sub_rows))
         n_q_chunks = 1 if max_n_seqs_q <= 1 else cdiv(max_n_seqs_q, chunk_seqs)
-        row_acc = jnp.full((1, q_buf_pg), jnp.float32(-1e9), dtype=jnp.float32)
+        row_acc = jnp.full((1, q_buf_items), jnp.float32(-1e9), dtype=jnp.float32)
+        k_flat_n = (
+            jnp.concatenate(
+                [quest_kmm_vmem_ref[slot, :, si, :] for si in range(n_sub_q)],
+                axis=0,
+            )
+            if n_sub_q > 1
+            else None
+        )
+        p_col_sub1 = (
+            jnp.tile(
+                lax.broadcasted_iota(jnp.int32, (1, q_buf_pg), 1) < stat_pgs,
+                (1, 4),
+            )
+            if use_quest_sub
+            else None
+        )
 
         def _score_q_chunk(s_off, n_valid_s, acc_in):
-            q_blk = (
-                q_vmem_ref[q_row_start + s_off]
-                if chunk_seqs == 1
-                else q_vmem_ref[pl.ds(q_row_start + s_off, chunk_seqs), :, :].reshape(chunk_seqs * q_head_rows, 128)
-            )
+            if kv_pack_bd4:
+                q_blk = (
+                    q_vmem_ref[q_row_start + s_off, pl.ds(0, 8), :]
+                    if chunk_seqs == 1
+                    else q_vmem_ref[pl.ds(q_row_start + s_off, chunk_seqs), pl.ds(0, 8), :].reshape(chunk_seqs * 8, 128)
+                )
+            else:
+                q_blk = (
+                    q_vmem_ref[q_row_start + s_off]
+                    if chunk_seqs == 1
+                    else q_vmem_ref[pl.ds(q_row_start + s_off, chunk_seqs), :, :].reshape(chunk_seqs * q_head_rows, 128)
+                )
             q_pn = jnp.concatenate([jnp.maximum(q_blk, 0.0), jnp.minimum(q_blk, 0.0)], axis=1)
-            sc = None
-            for si in range(n_sub_q):
-                k_c = quest_kmm_vmem_ref[slot, :, si, :]
-                sc_si = jnp.matmul(q_pn, k_c.T, preferred_element_type=jnp.float32)
-                sc = sc_si if sc is None else jnp.maximum(sc, sc_si)
-            p_col = lax.broadcasted_iota(jnp.int32, sc.shape, 1) < valid_pgs
+            if n_sub_q == 1:
+                k_c = quest_kmm_vmem_ref[slot, :, 0, :]
+                sc = jnp.matmul(q_pn, k_c.T, preferred_element_type=jnp.float32)
+            else:
+                sc_flat = jnp.matmul(q_pn, k_flat_n.T, preferred_element_type=jnp.float32)
+                if use_quest_sub:
+                    sc = sc_flat
+                else:
+                    sc = jnp.max(
+                        sc_flat.reshape(sc_flat.shape[0], n_sub_q, q_buf_pg), axis=1
+                    )
+            if use_quest_sub:
+                p_col = jnp.broadcast_to(p_col_sub1, sc.shape)
+            else:
+                p_col = lax.broadcasted_iota(jnp.int32, sc.shape, 1) < stat_pgs
             sc_m = jnp.where(p_col, sc, jnp.float32(0.0))
             row_mean = jnp.sum(sc_m, axis=1, keepdims=True) * inv_v
             rel = jnp.where(p_col, sc_m - row_mean, jnp.float32(0.0))
             row_var = jnp.sum(rel * rel, axis=1, keepdims=True) * inv_v
             if chunk_seqs > 1:
-                row_act = lax.broadcasted_iota(jnp.int32, sc.shape, 0) < (n_valid_s * q_head_rows)
+                row_act = lax.broadcasted_iota(jnp.int32, sc.shape, 0) < (n_valid_s * q_sub_rows)
                 rel = jnp.where(row_act & p_col, rel * lax.rsqrt(row_var + jnp.float32(1e-6)), jnp.float32(-1e9))
             else:
                 rel = jnp.where(p_col, rel * lax.rsqrt(row_var + jnp.float32(1e-6)), jnp.float32(-1e9))
@@ -2754,9 +2876,9 @@ def _run_rpad_vmem_core(
             row_acc = lax.fori_loop(0, n_q_chunks, _q_chk_body, row_acc)
 
         if write_vmem:
-            r_mask = lax.broadcasted_iota(jnp.int32, (8, q_buf_pg), 0) == sublane_idx
-            quest_sc_vmem_ref[:, :] = jnp.where(
-                r_mask, jnp.broadcast_to(row_acc, (8, q_buf_pg)), quest_sc_vmem_ref[:, :]
+            r_mask = lax.broadcasted_iota(jnp.int32, (8, q_buf_items), 0) == sublane_idx
+            quest_sc_vmem_ref[:, pl.ds(0, q_buf_items)] = jnp.where(
+                r_mask, jnp.broadcast_to(row_acc, (8, q_buf_items)), quest_sc_vmem_ref[:, pl.ds(0, q_buf_items)]
             )
         return row_acc
 
@@ -2772,38 +2894,40 @@ def _run_rpad_vmem_core(
             0, valid_pgs, q_row_start, n_seqs_q, max_n_seqs_q, sublane_idx, write_vmem=write_vmem
         )
 
-    def _quest_bisect_and_pack(valid_pgs_8, raw_sc=None):
-        """Runs 10-step parallel VPU bisection across 8 sublanes and packs 32-bit selection masks into quest_words_vmem_ref."""
-        if not has_quest:
-            return
-        q_buf_pg = quest_kmm_vmem_ref.shape[1]
-        top_k = cfg.quest_top_k
-        n_sink_q = min(2, top_k)
-        n_tail_q = min(4, max(top_k - n_sink_q, 0))
-        target_k = top_k - n_sink_q - n_tail_q
+    def _quest_pack_mask_stride32(mask_8):
+        """Packs (8, q_buf_items) bool mask into (8, 128) using 1 roll per 128-item tile.
 
-        lanes = lax.broadcasted_iota(jnp.int32, (8, q_buf_pg), 1)
-        valid_mid = (lanes >= n_sink_q) & (lanes < (valid_pgs_8 - n_tail_q))
-        if raw_sc is None:
-            raw_sc = quest_sc_vmem_ref[:, :]
-        mid_sc = jnp.where(valid_mid, raw_sc, jnp.float32(-1e9))
-        hi0 = jnp.max(mid_sc, axis=1, keepdims=True)
-        lo0 = jnp.min(jnp.where(valid_mid, raw_sc, jnp.float32(1e9)), axis=1, keepdims=True)
+        Tile t_i (0..n_128_tiles-1, <=32) places its 4 32-bit words at lanes:
+          32+t_i (items +0..31), 64+t_i (+32..63), 96+t_i (+64..95), t_i (+96..127).
+        """
+        q_buf_items = mask_8.shape[1]
+        lanes = lax.broadcasted_iota(jnp.int32, (8, q_buf_items), 1)
+        w = jnp.left_shift(mask_8.astype(jnp.int32), lanes & jnp.int32(31))
+        for sh in (16, 8, 4, 2, 1):
+            w = w | _roll_lanes_fast(w, sh, interpret_mode=interpret_mode)
+        w_m = jnp.where((lanes & jnp.int32(31)) == 31, w, jnp.int32(0))
+        acc128 = jnp.zeros((8, 128), dtype=jnp.int32)
+        n_128_tiles = q_buf_items // 128
+        for t_i in range(n_128_tiles):
+            tile = w_m[:, pl.ds(t_i * 128, 128)]
+            acc128 = acc128 | _roll_lanes_fast(tile, (t_i + 1) % 128, interpret_mode=interpret_mode)
+        return acc128
 
-        def _bis(_, st):
-            lo, hi = st
-            mid = jnp.float32(0.5) * (lo + hi)
-            cnt = jnp.sum((mid_sc >= mid).astype(jnp.int32), axis=1, keepdims=True)
-            return (jnp.where(cnt >= target_k, mid, lo), jnp.where(cnt >= target_k, hi, mid))
+    def _quest_words_t_ref():
+        """Returns (128, 128) int32 VMEM ref for roll-free dynamic row reads."""
+        return quest_words_vmem_ref
 
-        lo_fin, _ = lax.fori_loop(0, 10, _bis, (lo0, hi0))
-        w = jnp.left_shift((mid_sc >= lo_fin).astype(jnp.int32), lanes & jnp.int32(31))
+    def _quest_pack_mask_to_words(mask_8):
+        """Packs an (8, q_buf_items) boolean mask into 32-bit words in quest_words_vmem_ref."""
+        q_buf_items = mask_8.shape[1]
+        lanes = lax.broadcasted_iota(jnp.int32, (8, q_buf_items), 1)
+        w = jnp.left_shift(mask_8.astype(jnp.int32), lanes & jnp.int32(31))
         for sh in (16, 8, 4, 2, 1):
             w = w | _roll_lanes_fast(w, sh, interpret_mode=interpret_mode)
         w_m = jnp.where((lanes & jnp.int32(31)) == 31, w, jnp.int32(0))
         acc128 = jnp.zeros((8, 128), dtype=jnp.int32)
         c_lanes = lax.broadcasted_iota(jnp.int32, (8, 128), 1)
-        n_128_tiles = q_buf_pg // 128
+        n_128_tiles = q_buf_items // 128
         for t_i in range(n_128_tiles):
             tile = w_m[:, pl.ds(t_i * 128, 128)]
             for j_w, src_c in enumerate((31, 63, 95, 127)):
@@ -2815,95 +2939,206 @@ def _run_rpad_vmem_core(
                 acc128 = acc128 | one_w
         quest_words_vmem_ref[:, :] = acc128
 
-    def _quest_init_sink_cursor(seq_pg_base, out_smem_off):
-        """Writes sink page IDs and initializes the middle cursor in tail slot [top_k - 1]."""
+    def _quest_bisect_and_pack(valid_pgs_8, raw_sc=None, *, two_pass: bool = False):
+        """Runs parallel VPU bisection across 8 sublanes and packs 32-bit selection masks."""
+        if not has_quest:
+            return None
+        q_buf_pg = quest_kmm_vmem_ref.shape[1]
+        q_buf_items = q_buf_pg * q_sub_mult
         top_k = cfg.quest_top_k
-        n_sink_q = min(2, top_k)
-        n_tail_q = min(4, max(top_k - n_sink_q, 0))
-        target_k = top_k - n_sink_q - n_tail_q
-        smem_dst = quest_smem_base + out_smem_off
-        for si_k in range(n_sink_q):
-            written_cnt_smem_ref[smem_dst + si_k] = page_indices_ref[
-                jnp.clip(seq_pg_base + si_k, 0, num_page_indices - 1)
-            ]
-        if target_k > 0:
-            # Reuse tail slot [top_k - 1] as temp position cursor before writing tail pages.
-            written_cnt_smem_ref[smem_dst + top_k - 1] = n_sink_q
+        n_sink_pg = min(1 if use_quest_sub else 2, top_k)
+        n_tail_pg = min(2 if use_quest_sub else 4, max(top_k - n_sink_pg, 0))
+        target_k = (top_k - n_sink_pg - n_tail_pg) * q_sub_mult
 
-    def _quest_scan_word(wv, base_p, seq_pg_base, out_smem_off):
-        """Extracts set bits from a 32-page word into SMEM up to target_k middle pages."""
+        lanes = lax.broadcasted_iota(jnp.int32, (8, q_buf_items), 1)
+        vpg_b = valid_pgs_8[:, :1] if valid_pgs_8.shape[1] != q_buf_items else valid_pgs_8
+        if use_quest_sub:
+            p_in_buf = jnp.tile(lax.broadcasted_iota(jnp.int32, (8, q_buf_pg), 1), (1, 4))
+            valid_mid = (p_in_buf >= n_sink_pg) & (p_in_buf < (vpg_b - n_tail_pg))
+        else:
+            valid_mid = (lanes >= n_sink_pg) & (lanes < (vpg_b - n_tail_pg))
+        if raw_sc is None:
+            raw_sc = quest_sc_vmem_ref[:, pl.ds(0, q_buf_items)]
+        mid_sc = jnp.where(valid_mid, raw_sc, jnp.float32(-1e9))
+        hi0 = jnp.max(mid_sc, axis=1, keepdims=True)
+        lo0 = jnp.min(jnp.where(valid_mid, raw_sc, jnp.float32(1e9)), axis=1, keepdims=True)
+
+        def _bis(_, st):
+            lo, hi = st
+            mid = jnp.float32(0.5) * (lo + hi)
+            cnt = jnp.sum((mid_sc >= mid).astype(jnp.int32), axis=1, keepdims=True)
+            return (jnp.where(cnt >= target_k, mid, lo), jnp.where(cnt >= target_k, hi, mid))
+
+        n_bis = 12 if two_pass else 10
+        lo_fin, hi_fin = lax.fori_loop(0, n_bis, _bis, (lo0, hi0))
+        if two_pass and (quest_words_vmem_ref.shape[0] >= 128):
+            # Pack both strict (> hi_fin) and tie ([lo_fin, hi_fin]) masks into a single
+            # (128, 128) transposed VMEM table (cols 0..7 = strict, cols 8..15 = tie) so
+            # extraction reads dynamic rows with 0 VMEM rolls and 0 VMEM->SALU RAW stalls.
+            strict_acc = _quest_pack_mask_stride32(mid_sc > hi_fin)
+            tie_acc = _quest_pack_mask_stride32((mid_sc >= lo_fin) & (mid_sc <= hi_fin))
+            both_t = jnp.concatenate([strict_acc, tie_acc], axis=0).T  # (128, 16)
+            _quest_words_t_ref()[:, :] = jnp.pad(both_t, ((0, 0), (0, 112)))
+            return True
+        if two_pass:
+            _quest_pack_mask_to_words(mid_sc > hi_fin)
+            return (mid_sc >= lo_fin) & (mid_sc <= hi_fin)
+        _quest_pack_mask_to_words(mid_sc >= lo_fin)
+        return None
+
+    def _quest_init_sink_cursor(seq_pg_base, out_smem_off):
+        """Writes sink page (or sub-page) IDs and initializes the middle cursor in tail slot [top_k_items - 1]."""
         top_k = cfg.quest_top_k
-        n_sink_q = min(2, top_k)
-        n_tail_q = min(4, max(top_k - n_sink_q, 0))
-        target_k = top_k - n_sink_q - n_tail_q
+        n_sink_pg = min(1 if use_quest_sub else 2, top_k)
+        n_tail_pg = min(2 if use_quest_sub else 4, max(top_k - n_sink_pg, 0))
+        top_k_items = top_k * q_sub_mult
+        n_sink_items = n_sink_pg * q_sub_mult
+        target_k = (top_k - n_sink_pg - n_tail_pg) * q_sub_mult
+        smem_dst = quest_smem_base + out_smem_off
+        for si_k in range(n_sink_pg):
+            pg_id = page_indices_ref[jnp.clip(seq_pg_base + si_k, 0, num_page_indices - 1)]
+            if use_quest_sub:
+                for ss in range(4):
+                    written_cnt_smem_ref[smem_dst + si_k * 4 + ss] = (pg_id << 2) | jnp.int32(ss)
+            else:
+                written_cnt_smem_ref[smem_dst + si_k] = pg_id
+        if target_k > 0:
+            # Reuse tail slot [top_k_items - 1] as temp position cursor before writing tail pages.
+            written_cnt_smem_ref[smem_dst + top_k_items - 1] = n_sink_items
+
+    def _quest_scan_word(wv, base_p, seq_pg_base, out_smem_off, *, sub_i=0):
+        """Extracts set bits from a 32-item word into SMEM up to target_k middle items."""
+        top_k = cfg.quest_top_k
+        n_sink_pg = min(1 if use_quest_sub else 2, top_k)
+        n_tail_pg = min(2 if use_quest_sub else 4, max(top_k - n_sink_pg, 0))
+        top_k_items = top_k * q_sub_mult
+        n_sink_items = n_sink_pg * q_sub_mult
+        target_k = (top_k - n_sink_pg - n_tail_pg) * q_sub_mult
         if target_k <= 0:
             return
         smem_dst = quest_smem_base + out_smem_off
-        pos_slot = smem_dst + top_k - 1
+        pos_slot = smem_dst + top_k_items - 1
 
         def _cond(st):
-            return (st[0] != 0) & (st[1] < (n_sink_q + target_k))
+            return (st[0] != 0) & (st[1] < (n_sink_items + target_k))
 
         def _body(st):
             m, pos = st
             bit = m & (-m)
             tz = jnp.int32(31) - lax.clz(bit)
-            written_cnt_smem_ref[smem_dst + pos] = page_indices_ref[
+            pg_id = page_indices_ref[
                 jnp.clip(seq_pg_base + base_p + tz, 0, num_page_indices - 1)
             ]
+            written_cnt_smem_ref[smem_dst + pos] = (
+                ((pg_id << 2) | jnp.int32(sub_i)) if use_quest_sub else pg_id
+            )
             return (m ^ bit, pos + 1)
 
         _, np_pos = lax.while_loop(_cond, _body, (wv, written_cnt_smem_ref[pos_slot]))
         written_cnt_smem_ref[pos_slot] = np_pos
 
     def _quest_write_tail(seq_pg_base, valid_pgs, out_smem_off):
-        """Writes tail page IDs into the final Quest SMEM slots."""
+        """Writes tail page (or sub-page) IDs into the final Quest SMEM slots."""
         top_k = cfg.quest_top_k
-        n_sink_q = min(2, top_k)
-        n_tail_q = min(4, max(top_k - n_sink_q, 0))
+        n_sink_pg = min(1 if use_quest_sub else 2, top_k)
+        n_tail_pg = min(2 if use_quest_sub else 4, max(top_k - n_sink_pg, 0))
+        top_k_items = top_k * q_sub_mult
+        n_tail_items = n_tail_pg * q_sub_mult
         smem_dst = quest_smem_base + out_smem_off
-        for ti_k in range(n_tail_q):
-            written_cnt_smem_ref[smem_dst + top_k - n_tail_q + ti_k] = page_indices_ref[
-                jnp.clip(seq_pg_base + valid_pgs - n_tail_q + ti_k, 0, num_page_indices - 1)
+        for ti_k in range(n_tail_pg):
+            pg_id = page_indices_ref[
+                jnp.clip(seq_pg_base + valid_pgs - n_tail_pg + ti_k, 0, num_page_indices - 1)
             ]
+            if use_quest_sub:
+                for ss in range(4):
+                    written_cnt_smem_ref[smem_dst + top_k_items - n_tail_items + ti_k * 4 + ss] = (
+                        (pg_id << 2) | jnp.int32(ss)
+                    )
+            else:
+                written_cnt_smem_ref[smem_dst + top_k - n_tail_pg + ti_k] = pg_id
 
-    def _quest_extract_row(sublane_idx: int, seq_pg_base, valid_pgs, out_smem_off):
-        """Extracts sink + bisect-packed middle + tail physical page IDs for sublane_idx into SMEM."""
+    def _quest_extract_row(sublane_idx: int, seq_pg_base, valid_pgs, out_smem_off, *, tie_mask=None):
+        """Extracts sink + bisect-packed middle + tail physical page/sub-page IDs for sublane_idx into SMEM."""
         if not has_quest:
             return
         q_buf_pg = quest_kmm_vmem_ref.shape[1]
-        n_words = q_buf_pg // 32
+        words_per_sub = q_buf_pg // 32
+        n_words = words_per_sub * q_sub_mult
+        tiles_per_sub = q_buf_pg // 128
+        n_128_tiles = tiles_per_sub * q_sub_mult
         top_k = cfg.quest_top_k
-        n_sink_q = min(2, top_k)
-        n_tail_q = min(4, max(top_k - n_sink_q, 0))
-        target_k = top_k - n_sink_q - n_tail_q
+        n_sink_pg = min(1 if use_quest_sub else 2, top_k)
+        n_tail_pg = min(2 if use_quest_sub else 4, max(top_k - n_sink_pg, 0))
+        top_k_items = top_k * q_sub_mult
+        n_sink_items = n_sink_pg * q_sub_mult
+        target_k = (top_k - n_sink_pg - n_tail_pg) * q_sub_mult
         _quest_init_sink_cursor(seq_pg_base, out_smem_off)
-        if target_k > 0:
+
+        def _scan_t_pass(col_idx: int):
+            wt = _quest_words_t_ref()
+
+            @pl.loop(0, n_128_tiles)
+            def _tile_lp(t_i):
+                w0 = wt[32 + t_i, col_idx]
+                w1 = wt[64 + t_i, col_idx]
+                w2 = wt[96 + t_i, col_idx]
+                w3 = wt[t_i, col_idx]
+
+                @pl.when((w0 | w1 | w2 | w3) != 0)
+                def _scan_4():
+                    sub_i = (t_i // tiles_per_sub) if use_quest_sub else jnp.int32(0)
+                    tile_p0 = ((t_i % tiles_per_sub) if use_quest_sub else t_i) * 128
+                    for wk, off_p in ((w0, 0), (w1, 32), (w2, 64), (w3, 96)):
+                        @pl.when(wk != 0)
+                        def _sw(_wk=wk, _op=off_p):
+                            _quest_scan_word(_wk, tile_p0 + _op, seq_pg_base, out_smem_off, sub_i=sub_i)
+
+        def _scan_packed_words():
             @pl.loop(0, n_words)
             def _word_lp(wi):
                 # Static lane 0 avoids Mosaic dynamic minor-axis tpu.vector_load errors.
                 wv = quest_words_vmem_ref[sublane_idx, 0]
-                base_p = wi * 32
+                sub_i = (wi // words_per_sub) if use_quest_sub else jnp.int32(0)
+                base_p = ((wi % words_per_sub) if use_quest_sub else wi) * 32
 
                 @pl.when(wv != 0)
                 def _scan_w():
-                    _quest_scan_word(wv, base_p, seq_pg_base, out_smem_off)
+                    _quest_scan_word(wv, base_p, seq_pg_base, out_smem_off, sub_i=sub_i)
 
                 quest_words_vmem_ref[:, :] = _roll_lanes_fast(
                     quest_words_vmem_ref[:, :], 127, interpret_mode=interpret_mode
                 )
 
+        if target_k > 0:
+            if tie_mask is True:
+                _scan_t_pass(sublane_idx)
+                pos_slot = quest_smem_base + out_smem_off + top_k_items - 1
+
+                @pl.when(written_cnt_smem_ref[pos_slot] < (n_sink_items + target_k))
+                def _run_tie_pass():
+                    _scan_t_pass(8 + sublane_idx)
+            else:
+                _scan_packed_words()
+                if tie_mask is not None:
+                    _quest_pack_mask_to_words(tie_mask)
+                    _scan_packed_words()
+
         _quest_write_tail(seq_pg_base, valid_pgs, out_smem_off)
 
     def _quest_select_pages(seq_pg_base, valid_pgs, q_row_start, n_seqs_q, max_n_seqs_q: int, out_smem_off):
-        """Selects top-K physical pages for a single sequence or shared group via bisection + bit-pack."""
+        """Selects top-K physical pages (or 4*top-K 128-tok sub-pages) via bisection + bit-pack."""
         if not has_quest:
             return
-        q_buf_pg = quest_kmm_vmem_ref.shape[1]
-        quest_sc_vmem_ref[:, :] = jnp.full((8, q_buf_pg), jnp.float32(-1e9), dtype=jnp.float32)
-        _quest_score_to_row(seq_pg_base, valid_pgs, q_row_start, n_seqs_q, max_n_seqs_q, 0)
-        _quest_bisect_and_pack(jnp.broadcast_to(valid_pgs, (8, q_buf_pg)))
-        _quest_extract_row(0, seq_pg_base, valid_pgs, out_smem_off)
+        q_buf_items = quest_kmm_vmem_ref.shape[1] * q_sub_mult
+        row_0 = _quest_score_to_row(
+            seq_pg_base, valid_pgs, q_row_start, n_seqs_q, max_n_seqs_q, 0, write_vmem=False
+        )
+        tie_m = _quest_bisect_and_pack(
+            jnp.broadcast_to(valid_pgs, (8, q_buf_items)),
+            raw_sc=jnp.broadcast_to(row_0, (8, q_buf_items)),
+            two_pass=use_quest_sub,
+        )
+        _quest_extract_row(0, seq_pg_base, valid_pgs, out_smem_off, tie_mask=tie_m)
 
     def _store_kv_write_pair(w_idx, dst_pg, pair_r, packed_1x128):
         if interpret_mode:
@@ -5223,6 +5458,7 @@ def _run_rpad_vmem_core(
             @pl.loop(0, cdiv(n_seqs, 8))
             def _quest_rg_prep8(bi):
                 q_buf_pg = quest_kmm_vmem_ref.shape[1]
+                q_buf_items = q_buf_pg * q_sub_mult
                 _, act0, _, _, _, tpg0, pb0 = seq_info(base_seq + bi * 8)
                 need0 = (bi * 8 < n_seqs) & act0 & (tpg0 > cfg.quest_top_k)
 
@@ -5230,91 +5466,173 @@ def _run_rpad_vmem_core(
                 def _start_s0():
                     _quest_start_kmm_dma(0, pb0, tpg0)
 
-                def _score_sub_body(s_sub, st):
-                    sc_acc, vpg_acc = st
-                    idx_s = bi * 8 + s_sub
-                    seq = base_seq + idx_s
-                    q_r, act_raw, _, _, _, tpg_raw, pb = seq_info(seq)
-                    need_q = (idx_s < n_seqs) & act_raw & (tpg_raw > cfg.quest_top_k)
-                    cur_slot = s_sub & 1
+                if use_quest_sub:
+                    # Write scored rows into quest_sc_vmem_ref in 512-col chunks and carry only
+                    # (8, 128) vpg_8 across the 8-seq loop to avoid 64-VREG spills at q_buf_items=2048.
+                    def _score_sub_vmem(s_sub, vpg_acc):
+                        idx_s = bi * 8 + s_sub
+                        seq = base_seq + idx_s
+                        q_r, act_raw, _, _, _, tpg_raw, pb = seq_info(seq)
+                        need_q = (idx_s < n_seqs) & act_raw & (tpg_raw > cfg.quest_top_k)
+                        cur_slot = s_sub & 1
 
-                    @pl.when(s_sub + 1 < 8)
-                    def _prefetch_nxt():
-                        nxt_idx = idx_s + 1
-                        _, act_n, _, _, _, tpg_n, pb_n = seq_info(base_seq + nxt_idx)
-                        need_n = (nxt_idx < n_seqs) & act_n & (tpg_n > cfg.quest_top_k)
+                        @pl.when(s_sub + 1 < 8)
+                        def _prefetch_nxt():
+                            nxt_idx = idx_s + 1
+                            _, act_n, _, _, _, tpg_n, pb_n = seq_info(base_seq + nxt_idx)
+                            need_n = (nxt_idx < n_seqs) & act_n & (tpg_n > cfg.quest_top_k)
 
-                        @pl.when(need_n)
-                        def _start_sn():
-                            _quest_start_kmm_dma(cur_slot ^ 1, pb_n, tpg_n)
+                            @pl.when(need_n)
+                            def _start_sn():
+                                _quest_start_kmm_dma(cur_slot ^ 1, pb_n, tpg_n)
 
-                    row_s = lax.cond(
-                        need_q,
-                        lambda _: _quest_score_kmm_slot(cur_slot, tpg_raw, q_r, 1, 1, s_sub, write_vmem=False),
-                        lambda _: jnp.full((1, q_buf_pg), jnp.float32(-1e9), dtype=jnp.float32),
-                        None,
+                        row_s = lax.cond(
+                            need_q,
+                            lambda _: _quest_score_kmm_slot(cur_slot, tpg_raw, q_r, 1, 1, s_sub, write_vmem=False),
+                            lambda _: jnp.full((1, q_buf_items), jnp.float32(-1e9), dtype=jnp.float32),
+                            None,
+                        )
+                        for ch0 in range(0, q_buf_items, 512):
+                            ch_w = min(512, q_buf_items - ch0)
+                            r_m = lax.broadcasted_iota(jnp.int32, (8, ch_w), 0) == s_sub
+                            quest_sc_vmem_ref[:, pl.ds(ch0, ch_w)] = jnp.where(
+                                r_m,
+                                jnp.broadcast_to(row_s[:, pl.ds(ch0, ch_w)], (8, ch_w)),
+                                quest_sc_vmem_ref[:, pl.ds(ch0, ch_w)],
+                            )
+                        r_v = lax.broadcasted_iota(jnp.int32, (8, 128), 0) == s_sub
+                        return jnp.where(r_v, jnp.where(need_q, tpg_raw, jnp.int32(0)), vpg_acc)
+
+                    vpg_8 = lax.fori_loop(
+                        0, 8, _score_sub_vmem, jnp.zeros((8, 128), dtype=jnp.int32)
                     )
-                    r_iota_8 = lax.broadcasted_iota(jnp.int32, (8, q_buf_pg), 0)
-                    r_m = r_iota_8 == s_sub
-                    return (
-                        jnp.where(r_m, jnp.broadcast_to(row_s, (8, q_buf_pg)), sc_acc),
-                        jnp.where(r_m, jnp.where(need_q, tpg_raw, jnp.int32(0)), vpg_acc),
+                    tie_m = _quest_bisect_and_pack(vpg_8, raw_sc=None, two_pass=True)
+                else:
+                    def _score_sub_body(s_sub, st):
+                        sc_acc, vpg_acc = st
+                        idx_s = bi * 8 + s_sub
+                        seq = base_seq + idx_s
+                        q_r, act_raw, _, _, _, tpg_raw, pb = seq_info(seq)
+                        need_q = (idx_s < n_seqs) & act_raw & (tpg_raw > cfg.quest_top_k)
+                        cur_slot = s_sub & 1
+
+                        @pl.when(s_sub + 1 < 8)
+                        def _prefetch_nxt():
+                            nxt_idx = idx_s + 1
+                            _, act_n, _, _, _, tpg_n, pb_n = seq_info(base_seq + nxt_idx)
+                            need_n = (nxt_idx < n_seqs) & act_n & (tpg_n > cfg.quest_top_k)
+
+                            @pl.when(need_n)
+                            def _start_sn():
+                                _quest_start_kmm_dma(cur_slot ^ 1, pb_n, tpg_n)
+
+                        row_s = lax.cond(
+                            need_q,
+                            lambda _: _quest_score_kmm_slot(cur_slot, tpg_raw, q_r, 1, 1, s_sub, write_vmem=False),
+                            lambda _: jnp.full((1, q_buf_items), jnp.float32(-1e9), dtype=jnp.float32),
+                            None,
+                        )
+                        r_iota_8 = lax.broadcasted_iota(jnp.int32, (8, q_buf_items), 0)
+                        r_m = r_iota_8 == s_sub
+                        return (
+                            jnp.where(r_m, jnp.broadcast_to(row_s, (8, q_buf_items)), sc_acc),
+                            jnp.where(r_m, jnp.where(need_q, tpg_raw, jnp.int32(0)), vpg_acc),
+                        )
+
+                    sc_8, vpg_8 = lax.fori_loop(
+                        0,
+                        8,
+                        _score_sub_body,
+                        (
+                            jnp.full((8, q_buf_items), jnp.float32(-1e9), dtype=jnp.float32),
+                            jnp.full((8, q_buf_items), jnp.int32(0), dtype=jnp.int32),
+                        ),
                     )
+                    tie_m = _quest_bisect_and_pack(vpg_8, raw_sc=sc_8, two_pass=False)
 
-                sc_8, vpg_8 = lax.fori_loop(
-                    0,
-                    8,
-                    _score_sub_body,
-                    (
-                        jnp.full((8, q_buf_pg), jnp.float32(-1e9), dtype=jnp.float32),
-                        jnp.full((8, q_buf_pg), jnp.int32(0), dtype=jnp.int32),
-                    ),
-                )
-                _quest_bisect_and_pack(vpg_8, raw_sc=sc_8)
-
-                n_words = q_buf_pg // 32
+                words_per_sub = q_buf_pg // 32
+                n_words = words_per_sub * q_sub_mult
+                tiles_per_sub = q_buf_pg // 128
+                n_128_tiles = tiles_per_sub * q_sub_mult
                 top_k = cfg.quest_top_k
-                n_sink_q = min(2, top_k)
-                n_tail_q = min(4, max(top_k - n_sink_q, 0))
-                target_k = top_k - n_sink_q - n_tail_q
+                n_sink_pg = min(1 if use_quest_sub else 2, top_k)
+                n_tail_pg = min(2 if use_quest_sub else 4, max(top_k - n_sink_pg, 0))
+                top_k_items = top_k * q_sub_mult
+                n_sink_items = n_sink_pg * q_sub_mult
+                target_k = (top_k - n_sink_pg - n_tail_pg) * q_sub_mult
 
-                @pl.loop(0, 8)
-                def _init_ext_sub_lp(s_sub):
+                # Hoist seq_info for the 8 sub-sequences once instead of recomputing inside the word loop.
+                sub_meta = []
+                for s_sub in range(8):
                     idx_s = bi * 8 + s_sub
                     seq = base_seq + idx_s
                     _, act_raw, _, _, _, tpg_raw, pb = seq_info(seq)
+                    active_q = (idx_s < n_seqs) & act_raw & (tpg_raw > top_k)
+                    out_off = seq * top_k_items
+                    sub_meta.append((s_sub, active_q, tpg_raw, pb, out_off))
 
-                    @pl.when((idx_s < n_seqs) & act_raw & (tpg_raw > top_k))
-                    def _run_q_init():
-                        _quest_init_sink_cursor(pb, seq * top_k)
+                    @pl.when(active_q)
+                    def _run_q_init(_pb=pb, _oo=out_off):
+                        _quest_init_sink_cursor(_pb, _oo)
 
-                if target_k > 0:
+                def _scan_rg_t_pass(col_base: int):
+                    wt = _quest_words_t_ref()
+
+                    @pl.loop(0, n_128_tiles)
+                    def _tile_lp(t_i):
+                        sub_i = (t_i // tiles_per_sub) if use_quest_sub else jnp.int32(0)
+                        tile_p0 = ((t_i % tiles_per_sub) if use_quest_sub else t_i) * 128
+                        for s_sub, active_q, _, pb, out_off in sub_meta:
+                            c_i = col_base + s_sub
+                            w0 = wt[32 + t_i, c_i]
+                            w1 = wt[64 + t_i, c_i]
+                            w2 = wt[96 + t_i, c_i]
+                            w3 = wt[t_i, c_i]
+
+                            @pl.when(((w0 | w1 | w2 | w3) != 0) & active_q)
+                            def _scan_4(_w0=w0, _w1=w1, _w2=w2, _w3=w3, _pb=pb, _oo=out_off):
+                                for wk, off_p in ((_w0, 0), (_w1, 32), (_w2, 64), (_w3, 96)):
+                                    @pl.when(wk != 0)
+                                    def _sw(_wk=wk, _op=off_p):
+                                        _quest_scan_word(_wk, tile_p0 + _op, _pb, _oo, sub_i=sub_i)
+
+                def _scan_rg_words():
                     @pl.loop(0, n_words)
                     def _word_lp(wi):
-                        base_p = wi * 32
-                        for s_sub in range(8):
+                        sub_i = (wi // words_per_sub) if use_quest_sub else jnp.int32(0)
+                        base_p = ((wi % words_per_sub) if use_quest_sub else wi) * 32
+                        for s_sub, active_q, _, pb, out_off in sub_meta:
                             wv = quest_words_vmem_ref[s_sub, 0]
-                            idx_s = bi * 8 + s_sub
-                            seq = base_seq + idx_s
-                            _, act_raw, _, _, _, tpg_raw, pb = seq_info(seq)
 
-                            @pl.when((wv != 0) & (idx_s < n_seqs) & act_raw & (tpg_raw > top_k))
-                            def _scan_w():
-                                _quest_scan_word(wv, base_p, pb, seq * top_k)
+                            @pl.when((wv != 0) & active_q)
+                            def _scan_w(_wv=wv, _pb=pb, _oo=out_off):
+                                _quest_scan_word(_wv, base_p, _pb, _oo, sub_i=sub_i)
 
                         quest_words_vmem_ref[:, :] = _roll_lanes_fast(
                             quest_words_vmem_ref[:, :], 127, interpret_mode=interpret_mode
                         )
 
-                @pl.loop(0, 8)
-                def _tail_ext_sub_lp(s_sub):
-                    idx_s = bi * 8 + s_sub
-                    seq = base_seq + idx_s
-                    _, act_raw, _, _, _, tpg_raw, pb = seq_info(seq)
+                if target_k > 0:
+                    if tie_m is True:
+                        _scan_rg_t_pass(0)
+                        need_tie = jnp.bool_(False)
+                        for _, active_q, _, _, out_off in sub_meta:
+                            ps = quest_smem_base + out_off + top_k_items - 1
+                            need_tie = need_tie | (active_q & (written_cnt_smem_ref[ps] < (n_sink_items + target_k)))
 
-                    @pl.when((idx_s < n_seqs) & act_raw & (tpg_raw > top_k))
-                    def _run_q_tail():
-                        _quest_write_tail(pb, tpg_raw, seq * top_k)
+                        @pl.when(need_tie)
+                        def _run_rg_tie():
+                            _scan_rg_t_pass(8)
+                    else:
+                        _scan_rg_words()
+                        if tie_m is not None:
+                            _quest_pack_mask_to_words(tie_m)
+                            _scan_rg_words()
+
+                for _, active_q, tpg_raw, pb, out_off in sub_meta:
+                    @pl.when(active_q)
+                    def _run_q_tail(_pb=pb, _tpg=tpg_raw, _oo=out_off):
+                        _quest_write_tail(_pb, _tpg, _oo)
 
         def _rg_eff_pg_tok(tpg_raw, re_raw):
             if not init_from_hoist:
@@ -5407,13 +5725,20 @@ def _run_rpad_vmem_core(
                         jnp.clip(pb + shared_pgs + b_idx * blk_pg, 0, num_page_indices - 1),
                         jnp.int32(0),
                     )
-                    q_act = use_quest_rg and (tpg_raw > cfg.quest_top_k)
-                    q_off_base = quest_smem_base + seq * cfg.quest_top_k + b_idx * blk_pg
+                    q_off_base = quest_smem_base + (seq * cfg.quest_top_k + b_idx * blk_pg) * q_sub_mult
                     if use_quest_rg:
+                        q_raw0 = written_cnt_smem_ref[
+                            jnp.clip(q_off_base, 0, written_cnt_smem_ref.shape[0] - 1)
+                        ]
+                        q_pg0 = (
+                            lax.shift_right_logical(q_raw0, jnp.int32(2))
+                            if use_quest_sub
+                            else q_raw0
+                        )
                         pg0 = jnp.clip(
                             jnp.where(
                                 tpg_raw > cfg.quest_top_k,
-                                written_cnt_smem_ref[jnp.clip(q_off_base, 0, written_cnt_smem_ref.shape[0] - 1)],
+                                q_pg0,
                                 page_indices_ref[pb_blk],
                             ),
                             0,
@@ -5423,28 +5748,71 @@ def _run_rpad_vmem_core(
                         pg0 = jnp.clip(page_indices_ref[pb_blk], 0, n_phys_pages - 1)
                     safe_pg = jnp.where(cur_pg > 0, pg0, safe_pg)
                     sub_info.append((cur_pg, pb_blk, pg0, tpg_raw, q_off_base))
-                for sub, (cur_pg, pb_blk, pg0, tpg_raw_s, q_off_base_s) in enumerate(sub_info):
-                    sub_fallback = jnp.where(cur_pg > 0, pg0, safe_pg)
-                    for p_i in range(w_pg):
-                        pg_idx = jnp.clip(pb_blk + p_i, 0, num_page_indices - 1)
-                        if use_quest_rg:
-                            raw_pg = jnp.where(
-                                tpg_raw_s > cfg.quest_top_k,
-                                written_cnt_smem_ref[jnp.clip(q_off_base_s + p_i, 0, written_cnt_smem_ref.shape[0] - 1)],
-                                page_indices_ref[pg_idx],
+                if use_quest_rg and use_quest_sub:
+                    sub_rows = kv_cache_hbm_ref.shape[1] // 4
+                    for sub, (cur_pg, pb_blk, pg0, tpg_raw_s, q_off_base_s) in enumerate(sub_info):
+                        sub_fallback = jnp.where(cur_pg > 0, pg0, safe_pg)
+
+                        @pl.loop(0, w_pg)
+                        def _dma_rg_qsub(p_i):
+                            def _do_sub(_):
+                                for s_i in range(4):
+                                    packed_id = written_cnt_smem_ref[
+                                        jnp.clip(
+                                            q_off_base_s + p_i * 4 + s_i,
+                                            0,
+                                            written_cnt_smem_ref.shape[0] - 1,
+                                        )
+                                    ]
+                                    src_pg = jnp.clip(
+                                        lax.shift_right_logical(packed_id, jnp.int32(2)),
+                                        0,
+                                        n_phys_pages - 1,
+                                    )
+                                    src_sub = packed_id & jnp.int32(3)
+                                    pltpu.make_async_copy(
+                                        kv_cache_hbm_ref.at[src_pg, pl.ds(src_sub * sub_rows, sub_rows)],
+                                        bkv_vmem_ref.at[slot, sub * w_pg + p_i, pl.ds(s_i * sub_rows, sub_rows)],
+                                        sem,
+                                    ).start()
+
+                            def _do_full(_):
+                                pg_idx = jnp.clip(pb_blk + p_i, 0, num_page_indices - 1)
+                                pg = jnp.where(
+                                    p_i < cur_pg,
+                                    jnp.clip(page_indices_ref[pg_idx], 0, n_phys_pages - 1),
+                                    sub_fallback,
+                                )
+                                pltpu.make_async_copy(
+                                    kv_cache_hbm_ref.at[pl.ds(pg, 1)],
+                                    bkv_vmem_ref.at[slot, pl.ds(sub * w_pg + p_i, 1)],
+                                    sem,
+                                ).start()
+
+                            lax.cond((tpg_raw_s > cfg.quest_top_k) & (p_i < cur_pg), _do_sub, _do_full, None)
+                else:
+                    for sub, (cur_pg, pb_blk, pg0, tpg_raw_s, q_off_base_s) in enumerate(sub_info):
+                        sub_fallback = jnp.where(cur_pg > 0, pg0, safe_pg)
+                        for p_i in range(w_pg):
+                            pg_idx = jnp.clip(pb_blk + p_i, 0, num_page_indices - 1)
+                            if use_quest_rg:
+                                raw_pg = jnp.where(
+                                    tpg_raw_s > cfg.quest_top_k,
+                                    written_cnt_smem_ref[jnp.clip(q_off_base_s + p_i, 0, written_cnt_smem_ref.shape[0] - 1)],
+                                    page_indices_ref[pg_idx],
+                                )
+                            else:
+                                raw_pg = page_indices_ref[pg_idx]
+                            pg = jnp.where(
+                                p_i < cur_pg,
+                                jnp.clip(raw_pg, 0, n_phys_pages - 1),
+                                sub_fallback,
                             )
-                        else:
-                            raw_pg = page_indices_ref[pg_idx]
-                        pg = jnp.where(
-                            p_i < cur_pg,
-                            jnp.clip(raw_pg, 0, n_phys_pages - 1),
-                            sub_fallback,
-                        )
-                        pltpu.make_async_copy(
-                            kv_cache_hbm_ref.at[pl.ds(pg, 1)],
-                            bkv_vmem_ref.at[slot, pl.ds(sub * w_pg + p_i, 1)],
-                            sem,
-                        ).start()
+                            pltpu.make_async_copy(
+                                kv_cache_hbm_ref.at[pl.ds(pg, 1)],
+                                bkv_vmem_ref.at[slot, pl.ds(sub * w_pg + p_i, 1)],
+                                sem,
+                            ).start()
 
             if short_pg > 0 and mid_pg > 0:
                 is_s = (fl_val & jnp.int32(1 << 2)) != 0
@@ -6948,7 +7316,7 @@ def _run_rpad_vmem_core(
                     if has_quest:
                         @pl.when(total_pgs > cfg.quest_top_k)
                         def _run_q_s():
-                            _quest_select_pages(seq_pg_base, total_pgs, q_r, 1, 1, seq * cfg.quest_top_k)
+                            _quest_select_pages(seq_pg_base, total_pgs, q_r, 1, 1, seq * cfg.quest_top_k * q_sub_mult)
                         q_act = total_pgs > cfg.quest_top_k
                         eff_pgs = jnp.where(q_act, jnp.int32(cfg.quest_top_k), total_pgs)
                         eff_rel_end = jnp.where(
@@ -6980,7 +7348,7 @@ def _run_rpad_vmem_core(
                         written_cnt_smem_ref[off_m + 1] = (
                             jnp.where(
                                 q_act,
-                                -(1 + quest_smem_base + seq * cfg.quest_top_k + b_i * max_ring_pages),
+                                -(1 + quest_smem_base + (seq * cfg.quest_top_k + b_i * max_ring_pages) * q_sub_mult),
                                 seq_pg_base + b_i * max_ring_pages,
                             )
                             if has_quest
@@ -8693,14 +9061,35 @@ def run_decode_fast_rpa(
             + max(4 * max(max_num_seqs * max_blks_4k, 0), sh_smem_words)
         )
         quest_smem_base = smem_words
+        use_quest_sub_cfg = (
+            has_k_summary
+            and run_cfg.quest_subpage
+            and (k_sum_in.shape[1] == 4)
+            and (kv_pack_bd4 or kv_pack_dense2)
+            and (align_to(pages_per_seq, 128) * 4 <= 4096)
+        )
+        q_smem_mult = 4 if use_quest_sub_cfg else 1
         if has_k_summary:
-            quest_smem_words = (
+            base_q_smem = (
                 run_cfg.quest_top_k if sh_grp > 0 else max_num_seqs * run_cfg.quest_top_k
             )
+            quest_smem_words = base_q_smem * q_smem_mult
             if (max_num_seqs * pages_per_seq + smem_words + quest_smem_words) * 4 > 960 * 1024:
-                has_k_summary = False
+                if (
+                    use_quest_sub_cfg
+                    and (max_num_seqs * pages_per_seq + smem_words + base_q_smem) * 4 <= 960 * 1024
+                ):
+                    use_quest_sub_cfg = False
+                    q_smem_mult = 1
+                    smem_words += base_q_smem
+                else:
+                    has_k_summary = False
+                    use_quest_sub_cfg = False
+                    q_smem_mult = 1
             else:
                 smem_words += quest_smem_words
+        if use_quest_sub_cfg:
+            scope_name += f"-qsub{run_cfg.quest_top_k}"
         if has_k_summary:
             in_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))
         scratch_shapes.extend(
@@ -8713,11 +9102,12 @@ def run_decode_fast_rpa(
         if has_k_summary:
             quest_buf_pg = align_to(pages_per_seq, 128)
             n_kmm_slots = 1 if sh_grp > 0 else 2
+            q_words_rows = 128 if use_quest_sub_cfg else 8
             scratch_shapes.extend(
                 [
                     pltpu.VMEM((n_kmm_slots, quest_buf_pg, k_sum_in.shape[1], 256), k_sum_in.dtype),
-                    pltpu.VMEM((8, quest_buf_pg), jnp.float32),
-                    pltpu.VMEM((8, 128), jnp.int32),
+                    pltpu.VMEM((8, quest_buf_pg * q_smem_mult), jnp.float32),
+                    pltpu.VMEM((q_words_rows, 128), jnp.int32),
                     pltpu.SemaphoreType.DMA((n_kmm_slots,)),
                 ]
             )
