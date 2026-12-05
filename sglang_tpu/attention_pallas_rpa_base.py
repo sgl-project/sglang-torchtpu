@@ -316,6 +316,7 @@ class RpaKernelSpec:
 # torch custom ops are process-global; cache one per op_name so repeated backend
 # construction (e.g. one backend per draft step) reuses the registered op.
 _OP_CACHE: dict = {}
+_OP_TO_SPEC: dict = {}
 
 
 def _import_dcp_helpers():
@@ -386,7 +387,7 @@ def _resolve_decode_query_size(
     return get_spec().speculative_num_draft_tokens or 1
 
 
-def _build_pallas_kernel_op(spec: RpaKernelSpec):
+def _build_pallas_kernel_op(spec: RpaKernelSpec, *, with_k_summary: bool = False):
     """Lazily register ``spec``'s ragged_paged_attention kernel as a torch custom op.
 
     One custom op is registered per ``spec.op_name`` (cached in ``_OP_CACHE``);
@@ -399,8 +400,12 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
     With ``layer_idx``, ``kv_cache_fused`` is a bundle
     ``[num_blocks, layer_num, page_size, ...]``, zero-copy reshaped to flat
     layout preserving arg 3 donation, with padded page 0 in block 0.
+
+    When ``with_k_summary`` is True, registers ``f"{spec.op_name}_ksum"``
+    accepting an optional donated ``k_summary`` tensor at arg 19.
     """
-    cached = _OP_CACHE.get(spec.op_name)
+    op_name = f"{spec.op_name}_ksum" if with_k_summary else spec.op_name
+    cached = _OP_CACHE.get(op_name)
     if cached is not None:
         return cached
 
@@ -408,9 +413,8 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
     from torch_tpu._internal import pallas as _torch_pallas
 
     _jax_rpa = spec.import_kernel()
-    op_name = spec.op_name
 
-    def _wrapped(
+    def _invoke_spec_kernel(
         queries: jax.Array,
         keys: jax.Array,
         values: jax.Array | None,
@@ -430,7 +434,8 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
         prefill_kv_tile_hint: jax.Array | None = None,
         use_causal_mask: bool = True,
         layer_idx: jax.Array | None = None,
-    ) -> tuple[jax.Array, jax.Array]:
+        k_summary: jax.Array | None = None,
+    ):
         if not spec.supports_attention_sink and attention_sink is not None:
             raise NotImplementedError(f"{op_name} does not support attention sinks")
         kv_cache_flat = kv_cache_fused
@@ -440,16 +445,13 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
                 (num_blocks * layer_num,) + kv_cache_fused.shape[2:]
             )
             page_indices = page_indices * layer_num + layer_idx
-        # For fp8 KV cache: K/V are quantized to fp8 before this call, so the
-        # kernel dequantizes on read by multiplying the attention scores /
-        # output by these per-tensor scales. ``q_scale`` is left unset so
-        # queries stay bf16 — only K/V are quantized, matching the GPU backends.
         hint_options = (
             {}
             if prefill_kv_tile_hint is None
             else {"prefill_kv_tile_hint": prefill_kv_tile_hint}
         )
-        output, updated = spec.invoke_kernel(
+        extra_kwargs = {"k_summary": k_summary} if with_k_summary else {}
+        return spec.invoke_kernel(
             _jax_rpa,
             queries=queries,
             keys=keys,
@@ -469,63 +471,154 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
             decode_query_size=decode_query_size,
             use_causal_mask=use_causal_mask,
             **hint_options,
+            **extra_kwargs,
         )
-        return output, updated.reshape(kv_cache_fused.shape)
 
-    jax_kernel = _torch_pallas.custom_jax_kernel(
-        _wrapped,
-        name=f"jax_{op_name}",
-        # Static (non-traced) args by _wrapped position: 10=sm_scale,
-        # 11=sliding_window, 12=soft_cap, 13=k_scale, 14=v_scale,
-        # 15=decode_query_size, 17=use_causal_mask. 16=prefill_kv_tile_hint and
-        # 18=layer_idx are traced; a traced layer_idx lets every layer share one
-        # program.
-        static_argnums=(10, 11, 12, 13, 14, 15, 17),
-        donate_argnums=(3,),
-        input_output_aliases={3: 1},
-        warn_deprecated=False,
-    )
+    if with_k_summary:
 
-    @torch.library.custom_op(
-        op_name,
-        mutates_args=("kv_cache_fused",),
-        device_types=["tpu"],
-    )
-    def custom_op(
-        queries: torch.Tensor,
-        keys: torch.Tensor,
-        values: torch.Tensor,
-        kv_cache_fused: torch.Tensor,
-        kv_lens: torch.Tensor,
-        page_indices: torch.Tensor,
-        cu_q_lens: torch.Tensor,
-        cu_kv_lens: torch.Tensor,
-        distribution: torch.Tensor,
-        attention_sink: torch.Tensor | None = None,
-        sm_scale: float = 1.0,
-        sliding_window: int | None = None,
-        soft_cap: float | None = None,
-        k_scale: float | None = None,
-        v_scale: float | None = None,
-        decode_query_size: int = 1,
-        prefill_kv_tile_hint: torch.Tensor | None = None,
-        use_causal_mask: bool = True,
-        layer_idx: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        with tpu_info_for_cpu_export():
-            output, _updated_kv = jax_kernel(
+        def _wrapped_ksum(
+            queries: jax.Array,
+            keys: jax.Array,
+            values: jax.Array | None,
+            kv_cache_fused: jax.Array,
+            kv_lens: jax.Array,
+            page_indices: jax.Array,
+            cu_q_lens: jax.Array,
+            cu_kv_lens: jax.Array | None,
+            distribution: jax.Array,
+            attention_sink: jax.Array | None = None,
+            sm_scale: float = 1.0,
+            sliding_window: int | None = None,
+            soft_cap: float | None = None,
+            k_scale: float | None = None,
+            v_scale: float | None = None,
+            decode_query_size: int = 1,
+            prefill_kv_tile_hint: jax.Array | None = None,
+            use_causal_mask: bool = True,
+            layer_idx: jax.Array | None = None,
+            k_summary: jax.Array | None = None,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            output, updated, updated_k_summary = _invoke_spec_kernel(
                 queries,
                 keys,
-                (
-                    None
-                    if (spec.prepared_inputs and not spec.keep_values_when_prepared)
-                    else values
-                ),
+                values,
                 kv_cache_fused,
                 kv_lens,
                 page_indices,
                 cu_q_lens,
-                cu_kv_lens if spec.uses_cu_kv_lens else None,
+                cu_kv_lens,
+                distribution,
+                attention_sink,
+                sm_scale,
+                sliding_window,
+                soft_cap,
+                k_scale,
+                v_scale,
+                decode_query_size,
+                prefill_kv_tile_hint,
+                use_causal_mask,
+                layer_idx,
+                k_summary,
+            )
+            return output, updated.reshape(kv_cache_fused.shape), updated_k_summary
+
+        jax_kernel = _torch_pallas.custom_jax_kernel(
+            _wrapped_ksum,
+            name=f"jax_{op_name}",
+            static_argnums=(10, 11, 12, 13, 14, 15, 17),
+            donate_argnums=(3, 19),
+            input_output_aliases={3: 1, 19: 2},
+            warn_deprecated=False,
+        )
+
+        @torch.library.custom_op(
+            op_name,
+            mutates_args=("kv_cache_fused", "k_summary"),
+            device_types=["tpu"],
+        )
+        def custom_op(
+            queries: torch.Tensor,
+            keys: torch.Tensor,
+            values: torch.Tensor,
+            kv_cache_fused: torch.Tensor,
+            kv_lens: torch.Tensor,
+            page_indices: torch.Tensor,
+            cu_q_lens: torch.Tensor,
+            cu_kv_lens: torch.Tensor,
+            distribution: torch.Tensor,
+            attention_sink: torch.Tensor | None = None,
+            sm_scale: float = 1.0,
+            sliding_window: int | None = None,
+            soft_cap: float | None = None,
+            k_scale: float | None = None,
+            v_scale: float | None = None,
+            decode_query_size: int = 1,
+            prefill_kv_tile_hint: torch.Tensor | None = None,
+            use_causal_mask: bool = True,
+            layer_idx: torch.Tensor | None = None,
+            k_summary: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            with tpu_info_for_cpu_export():
+                output, _updated_kv, _updated_k_summary = jax_kernel(
+                    queries,
+                    keys,
+                    (
+                        None
+                        if (spec.prepared_inputs and not spec.keep_values_when_prepared)
+                        else values
+                    ),
+                    kv_cache_fused,
+                    kv_lens,
+                    page_indices,
+                    cu_q_lens,
+                    cu_kv_lens if spec.uses_cu_kv_lens else None,
+                    distribution,
+                    attention_sink,
+                    sm_scale,
+                    sliding_window,
+                    soft_cap,
+                    k_scale,
+                    v_scale,
+                    decode_query_size,
+                    prefill_kv_tile_hint,
+                    use_causal_mask,
+                    layer_idx,
+                    k_summary,
+                )
+            return output
+
+    else:
+
+        def _wrapped(
+            queries: jax.Array,
+            keys: jax.Array,
+            values: jax.Array | None,
+            kv_cache_fused: jax.Array,
+            kv_lens: jax.Array,
+            page_indices: jax.Array,
+            cu_q_lens: jax.Array,
+            cu_kv_lens: jax.Array | None,
+            distribution: jax.Array,
+            attention_sink: jax.Array | None = None,
+            sm_scale: float = 1.0,
+            sliding_window: int | None = None,
+            soft_cap: float | None = None,
+            k_scale: float | None = None,
+            v_scale: float | None = None,
+            decode_query_size: int = 1,
+            prefill_kv_tile_hint: jax.Array | None = None,
+            use_causal_mask: bool = True,
+            layer_idx: jax.Array | None = None,
+        ) -> tuple[jax.Array, jax.Array]:
+            output, updated = _invoke_spec_kernel(
+                queries,
+                keys,
+                values,
+                kv_cache_fused,
+                kv_lens,
+                page_indices,
+                cu_q_lens,
+                cu_kv_lens,
                 distribution,
                 attention_sink,
                 sm_scale,
@@ -538,7 +631,75 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
                 use_causal_mask,
                 layer_idx,
             )
-        return output
+            return output, updated.reshape(kv_cache_fused.shape)
+
+        jax_kernel = _torch_pallas.custom_jax_kernel(
+            _wrapped,
+            name=f"jax_{op_name}",
+            # Static (non-traced) args by _wrapped position: 10=sm_scale,
+            # 11=sliding_window, 12=soft_cap, 13=k_scale, 14=v_scale,
+            # 15=decode_query_size, 17=use_causal_mask. 16=prefill_kv_tile_hint and
+            # 18=layer_idx are traced; a traced layer_idx lets every layer share one
+            # program.
+            static_argnums=(10, 11, 12, 13, 14, 15, 17),
+            donate_argnums=(3,),
+            input_output_aliases={3: 1},
+            warn_deprecated=False,
+        )
+
+        @torch.library.custom_op(
+            op_name,
+            mutates_args=("kv_cache_fused",),
+            device_types=["tpu"],
+        )
+        def custom_op(
+            queries: torch.Tensor,
+            keys: torch.Tensor,
+            values: torch.Tensor,
+            kv_cache_fused: torch.Tensor,
+            kv_lens: torch.Tensor,
+            page_indices: torch.Tensor,
+            cu_q_lens: torch.Tensor,
+            cu_kv_lens: torch.Tensor,
+            distribution: torch.Tensor,
+            attention_sink: torch.Tensor | None = None,
+            sm_scale: float = 1.0,
+            sliding_window: int | None = None,
+            soft_cap: float | None = None,
+            k_scale: float | None = None,
+            v_scale: float | None = None,
+            decode_query_size: int = 1,
+            prefill_kv_tile_hint: torch.Tensor | None = None,
+            use_causal_mask: bool = True,
+            layer_idx: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            with tpu_info_for_cpu_export():
+                output, _updated_kv = jax_kernel(
+                    queries,
+                    keys,
+                    (
+                        None
+                        if (spec.prepared_inputs and not spec.keep_values_when_prepared)
+                        else values
+                    ),
+                    kv_cache_fused,
+                    kv_lens,
+                    page_indices,
+                    cu_q_lens,
+                    cu_kv_lens if spec.uses_cu_kv_lens else None,
+                    distribution,
+                    attention_sink,
+                    sm_scale,
+                    sliding_window,
+                    soft_cap,
+                    k_scale,
+                    v_scale,
+                    decode_query_size,
+                    prefill_kv_tile_hint,
+                    use_causal_mask,
+                    layer_idx,
+                )
+            return output
 
     def _fake_impl(
         queries: torch.Tensor,
@@ -570,7 +731,17 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
     custom_op.register_fake(_fake_impl)
 
     _OP_CACHE[op_name] = custom_op
+    if not with_k_summary:
+        _OP_TO_SPEC[custom_op] = spec
     return custom_op
+
+
+def _get_pallas_kernel_ksum_op(op):
+    """Return the donated ``k_summary`` custom-op variant for ``op``, if registered."""
+    spec = _OP_TO_SPEC.get(op)
+    if spec is None:
+        return None
+    return _build_pallas_kernel_op(spec, with_k_summary=True)
 
 
 def _fused_kv_operands(pool, layer_id: int) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -2223,26 +2394,57 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 layer.tp_q_head_num,
             )
         else:
-            out = op(
-                q,
-                k,
-                v,
-                kv_cache,
-                kv_lens,
-                page_indices,
-                self.forward_metadata.cu_q_lens,
-                self.forward_metadata.cu_kv_lens,
-                self._layer_distribution(is_swa_layer=is_swa_layer),
-                sinks,
-                float(layer.scaling),
-                sliding_window,
-                soft_cap,
-                k_scale,
-                v_scale,
-                self.forward_metadata.decode_query_size,
-                use_causal_mask=use_causal_mask,
-                layer_idx=kv_layer_idx,
+            k_summary = (
+                None
+                if (is_swa_layer or kv_layer_idx is not None or not use_causal_mask)
+                else _quest_k_summary_operand(self.token_to_kv_pool, layer.layer_id)
             )
+            ksum_op = (
+                _get_pallas_kernel_ksum_op(op) if k_summary is not None else None
+            )
+            if ksum_op is not None:
+                out = ksum_op(
+                    q,
+                    k,
+                    v,
+                    kv_cache,
+                    kv_lens,
+                    page_indices,
+                    self.forward_metadata.cu_q_lens,
+                    self.forward_metadata.cu_kv_lens,
+                    self._layer_distribution(is_swa_layer=is_swa_layer),
+                    sinks,
+                    float(layer.scaling),
+                    sliding_window,
+                    soft_cap,
+                    k_scale,
+                    v_scale,
+                    self.forward_metadata.decode_query_size,
+                    use_causal_mask=use_causal_mask,
+                    layer_idx=kv_layer_idx,
+                    k_summary=k_summary,
+                )
+            else:
+                out = op(
+                    q,
+                    k,
+                    v,
+                    kv_cache,
+                    kv_lens,
+                    page_indices,
+                    self.forward_metadata.cu_q_lens,
+                    self.forward_metadata.cu_kv_lens,
+                    self._layer_distribution(is_swa_layer=is_swa_layer),
+                    sinks,
+                    float(layer.scaling),
+                    sliding_window,
+                    soft_cap,
+                    k_scale,
+                    v_scale,
+                    self.forward_metadata.decode_query_size,
+                    use_causal_mask=use_causal_mask,
+                    layer_idx=kv_layer_idx,
+                )
 
         capture_mode = getattr(forward_batch, "capture_hidden_mode", None)
         # FULL capture retains padded rows for later EAGLE steps.

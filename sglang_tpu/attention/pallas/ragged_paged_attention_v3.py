@@ -16784,12 +16784,18 @@ def write_kv_only_rpa_v3(
     interpret: bool = False,
     kv_pack_dense2: bool = False,
     kv_pack_bd4: bool = False,
-) -> jax.Array:
+    k_summary: jax.Array | None = None,
+    k_summary_mirror_64: bool = False,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Write ``kv_new`` rows into ``kv_cache_fused`` along RPA v3 page tables without attention.
 
     ``kv_new`` has shape ``[T, kv_heads_packed, kv_packing, head_dim]`` (matching
     ``kv_cache_fused.shape[2:]`` and dtype). Used by L61 last-layer pruning to persist all ``T``
     tokens of K/V while running attention/MoE only on ``last_token_indices``.
+
+    When ``k_summary`` is provided (``[num_blocks, n_sub, 256] float8_e4m3fn`` with
+    ``n_sub in (1, 4, 8)``), resets or RMW-merges Quest ``[k_max, k_min]`` summaries for
+    every written page and returns ``(updated_kv_cache, updated_k_summary)``.
     """
     if kv_new.shape[1:] != kv_cache_fused.shape[2:]:
         raise ValueError(
@@ -16807,10 +16813,156 @@ def write_kv_only_rpa_v3(
         if kv_pack_bd4
         else (phys_page_size * 2 if kv_pack_dense2 else phys_page_size)
     )
+    has_k_sum = k_summary is not None
+    n_sub = 0
+    if has_k_sum:
+        if k_summary.ndim != 3 or k_summary.dtype != jnp.float8_e4m3fn:
+            raise ValueError(
+                f"k_summary must be 3D float8_e4m3fn, got {k_summary.shape} {k_summary.dtype}"
+            )
+        if k_summary.shape[0] != kv_cache_fused.shape[0] or k_summary.shape[2] != 256:
+            raise ValueError(
+                f"k_summary shape {k_summary.shape} incompatible with kv_cache {kv_cache_fused.shape}"
+            )
+        if k_summary.shape[1] not in (1, 4, 8) or page_size % k_summary.shape[1] != 0:
+            raise ValueError(
+                f"k_summary n_sub={k_summary.shape[1]} must be in (1, 4, 8) and divide page_size={page_size}"
+            )
+        if kv_new.shape[1] != 1:
+            raise ValueError(
+                f"k_summary requires kv_heads_packed == 1, got {kv_new.shape}"
+            )
+        n_sub = int(k_summary.shape[1])
+    ks_mirror_64 = bool(kv_pack_bd4 or k_summary_mirror_64)
     num_page_indices = page_indices.shape[0]
     flat_cache = kv_cache_fused.reshape(
         (kv_cache_fused.shape[0] * phys_page_size, *kv_cache_fused.shape[2:])
     )
+
+    def _ks_wait_prev(slot, k_sum_out_ref, ks_vmem, ks_out_sem, ks_pg_smem, ks_has_smem):
+        @pl.when(ks_has_smem[slot] > 0)
+        def _wait_ks():
+            prev_pg = ks_pg_smem[slot]
+            pltpu.make_async_copy(
+                src_ref=ks_vmem.at[pl.ds(slot, 1)],
+                dst_ref=k_sum_out_ref.at[pl.ds(prev_pg, 1)],
+                sem=ks_out_sem.at[slot],
+            ).wait()
+            ks_has_smem[slot] = 0
+
+    def _ks_start_rmw_read(slot, pg, off_lo, k_sum_in_ref, ks_vmem, ks_in_sem):
+        @pl.when(off_lo > 0)
+        def _read_ks():
+            pltpu.make_async_copy(
+                src_ref=k_sum_in_ref.at[pl.ds(pg, 1)],
+                dst_ref=ks_vmem.at[pl.ds(slot, 1)],
+                sem=ks_in_sem.at[slot],
+            ).start()
+
+    def _ks_update_and_start_write(
+        slot, pg, off_lo, off_hi, buf_vmem, k_sum_in_ref, k_sum_out_ref,
+        ks_vmem, ks_in_sem, ks_out_sem, ks_pg_smem, ks_has_smem,
+    ):
+        @pl.when(off_lo > 0)
+        def _wait_ks_in():
+            pltpu.make_async_copy(
+                src_ref=k_sum_in_ref.at[pl.ds(pg, 1)],
+                dst_ref=ks_vmem.at[pl.ds(slot, 1)],
+                sem=ks_in_sem.at[slot],
+            ).wait()
+
+        sub_toks = page_size // n_sub
+        chunk_rows = min(sub_toks, 16)
+        n_chunks = sub_toks // chunk_rows
+        width = 64 if ks_mirror_64 else 128
+        neg = jnp.bfloat16(-448.0)
+        pos = jnp.bfloat16(448.0)
+
+        def _sub_minmax(si):
+            t0_s = si * sub_toks
+            init_hi = jnp.full((1, width), neg, jnp.bfloat16)
+            init_lo = jnp.full((1, width), pos, jnp.bfloat16)
+
+            def _chunk(ci, carry):
+                c_hi, c_lo = carry
+                row0 = t0_s + ci * chunk_rows
+                blk = buf_vmem[slot, pl.ds(row0, chunk_rows), 0, 0, :]
+                ka = (blk[:, :64] if ks_mirror_64 else blk).astype(jnp.bfloat16)
+                t_vec = row0 + lax.broadcasted_iota(jnp.int32, (chunk_rows, width), 0)
+                ok = jnp.logical_and(t_vec >= off_lo, t_vec < off_hi)
+                kmax_c = jnp.where(ok, ka, neg)
+                kmin_c = jnp.where(ok, ka, pos)
+                return (
+                    jnp.maximum(c_hi, jnp.max(kmax_c, axis=0, keepdims=True)),
+                    jnp.minimum(c_lo, jnp.min(kmin_c, axis=0, keepdims=True)),
+                )
+
+            m_hi, m_lo = lax.fori_loop(
+                0, n_chunks, _chunk, (init_hi, init_lo), unroll=False
+            )
+            if ks_mirror_64:
+                return (
+                    jnp.concatenate([m_hi, m_hi], axis=1),
+                    jnp.concatenate([m_lo, m_lo], axis=1),
+                )
+            return m_hi, m_lo
+
+        sub_mm = [_sub_minmax(si) for si in range(n_sub)]
+
+        @pl.when(off_lo == 0)
+        def _ks_reset():
+            rows_f8 = []
+            for si in range(n_sub):
+                t0_s = si * sub_toks
+                nmax, nmin = sub_mm[si]
+                has_any = off_hi > t0_s
+                omax = jnp.where(has_any, nmax, jnp.bfloat16(448.0))
+                omin = jnp.where(has_any, nmin, jnp.bfloat16(-448.0))
+                rows_f8.append(
+                    jnp.concatenate([omax, omin], axis=1).astype(jnp.float8_e4m3fn)
+                )
+            ks_vmem[slot] = rows_f8[0] if n_sub == 1 else jnp.concatenate(rows_f8, axis=0)
+
+        @pl.when(off_lo > 0)
+        def _ks_merge():
+            old_blk = ks_vmem[slot].astype(jnp.bfloat16)
+            rows_f8 = []
+            for si in range(n_sub):
+                t0_s = si * sub_toks
+                t1_s = t0_s + sub_toks
+                nmax, nmin = sub_mm[si]
+                omax_old = old_blk[si : si + 1, :128]
+                omin_old = old_blk[si : si + 1, 128:]
+                omax = jnp.where(
+                    off_lo >= t1_s,
+                    omax_old,
+                    jnp.where(
+                        off_lo > t0_s,
+                        jnp.maximum(omax_old, nmax),
+                        jnp.where(off_hi > t0_s, nmax, jnp.bfloat16(448.0)),
+                    ),
+                )
+                omin = jnp.where(
+                    off_lo >= t1_s,
+                    omin_old,
+                    jnp.where(
+                        off_lo > t0_s,
+                        jnp.minimum(omin_old, nmin),
+                        jnp.where(off_hi > t0_s, nmin, jnp.bfloat16(-448.0)),
+                    ),
+                )
+                rows_f8.append(
+                    jnp.concatenate([omax, omin], axis=1).astype(jnp.float8_e4m3fn)
+                )
+            ks_vmem[slot] = rows_f8[0] if n_sub == 1 else jnp.concatenate(rows_f8, axis=0)
+
+        pltpu.make_async_copy(
+            src_ref=ks_vmem.at[pl.ds(slot, 1)],
+            dst_ref=k_sum_out_ref.at[pl.ds(pg, 1)],
+            sem=ks_out_sem.at[slot],
+        ).start()
+        ks_pg_smem[slot] = pg
+        ks_has_smem[slot] = 1
 
     if kv_pack_dense2 or kv_pack_bd4:
         pack_toks = 4 if kv_pack_bd4 else 2
@@ -16819,25 +16971,47 @@ def write_kv_only_rpa_v3(
                 f"kv_pack_dense2/bd4 requires kv_new trailing shape (1, 4, 128) fp8, got {kv_new.shape[1:]} {kv_new.dtype}"
             )
 
-        def _kv_write_packed_kernel(
-            kv_lens_ref,
-            page_indices_ref,
-            cu_q_lens_ref,
-            cu_kv_lens_ref,
-            distribution_ref,
-            kv_new_ref,
-            cache_in_ref,
-            cache_out_ref,
-            buf_vmem,
-            pack_vmem,
-            in_sems,
-            cin_sems,
-            out_sems,
-            slot_src_smem,
-            slot_sz_smem,
-            slot_dst_smem,
-            step_smem,
-        ):
+        def _kv_write_packed_kernel(*args):
+            (
+                kv_lens_ref,
+                page_indices_ref,
+                cu_q_lens_ref,
+                cu_kv_lens_ref,
+                distribution_ref,
+                kv_new_ref,
+                cache_in_ref,
+            ) = args[:7]
+            idx = 7
+            k_sum_in_ref = None
+            if has_k_sum:
+                k_sum_in_ref = args[idx]
+                idx += 1
+            cache_out_ref = args[idx]
+            idx += 1
+            k_sum_out_ref = None
+            if has_k_sum:
+                k_sum_out_ref = args[idx]
+                idx += 1
+            (
+                buf_vmem,
+                pack_vmem,
+                in_sems,
+                cin_sems,
+                out_sems,
+                slot_src_smem,
+                slot_sz_smem,
+                slot_dst_smem,
+                step_smem,
+            ) = args[idx : idx + 9]
+            idx += 9
+            ks_vmem = ks_in_sem = ks_out_sem = ks_pg_smem = ks_has_smem = None
+            if has_k_sum:
+                ks_vmem, ks_in_sem, ks_out_sem, ks_pg_smem, ks_has_smem = args[idx : idx + 5]
+                ks_pg_smem[0] = 0
+                ks_pg_smem[1] = 0
+                ks_has_smem[0] = 0
+                ks_has_smem[1] = 0
+
             slot_src_smem[0] = 0
             slot_src_smem[1] = 0
             slot_sz_smem[0] = 0
@@ -16878,6 +17052,11 @@ def write_kv_only_rpa_v3(
                             ).wait()
                             slot_sz_smem[slot] = 0
 
+                        if has_k_sum:
+                            _ks_wait_prev(
+                                slot, k_sum_out_ref, ks_vmem, ks_out_sem, ks_pg_smem, ks_has_smem
+                            )
+
                         tok_lo = jnp.maximum(kv_start, p * page_size)
                         tok_hi = jnp.minimum(kv_len, (p + 1) * page_size)
                         n_tok = tok_hi - tok_lo
@@ -16914,6 +17093,11 @@ def write_kv_only_rpa_v3(
                                 sem=cin_sems.at[slot],
                             ).start()
 
+                        if has_k_sum:
+                            _ks_start_rmw_read(
+                                slot, pg, off_lo, k_sum_in_ref, ks_vmem, ks_in_sem
+                            )
+
                         in_cp = pltpu.make_async_copy(
                             src_ref=kv_new_ref.at[pl.ds(src_row, n_tok)],
                             dst_ref=buf_vmem.at[slot, pl.ds(off_lo, n_tok)],
@@ -16921,6 +17105,13 @@ def write_kv_only_rpa_v3(
                         )
                         in_cp.start()
                         in_cp.wait()
+
+                        if has_k_sum:
+                            _ks_update_and_start_write(
+                                slot, pg, off_lo, off_hi, buf_vmem,
+                                k_sum_in_ref, k_sum_out_ref,
+                                ks_vmem, ks_in_sem, ks_out_sem, ks_pg_smem, ks_has_smem,
+                            )
 
                         @pl.when(need_cin)
                         def _wait_cin():
@@ -17128,35 +17319,65 @@ def write_kv_only_rpa_v3(
                         sem=out_sems.at[s],
                     ).wait()
 
+                if has_k_sum:
+                    _ks_wait_prev(
+                        s, k_sum_out_ref, ks_vmem, ks_out_sem, ks_pg_smem, ks_has_smem
+                    )
+
         tpu_version = 0 if interpret else get_tpu_version()
-        out_shape = (
+        cache_out_shape = (
             pltpu.HBM(shape=flat_cache.shape, dtype=flat_cache.dtype)
             if tpu_version >= 7
             else jax.ShapeDtypeStruct(shape=flat_cache.shape, dtype=flat_cache.dtype)
         )
+        in_specs_d2 = [
+            pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+            pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+        ]
+        out_specs_d2: object = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
+        out_shape_d2: object = cache_out_shape
+        scratches_d2 = [
+            pltpu.VMEM((2, page_size, *kv_new.shape[1:]), kv_new.dtype),
+            pltpu.VMEM((2, phys_page_size, *kv_new.shape[1:]), kv_new.dtype),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SMEM((2,), jnp.int32),
+            pltpu.SMEM((2,), jnp.int32),
+            pltpu.SMEM((2,), jnp.int32),
+            pltpu.SMEM((1,), jnp.int32),
+        ]
+        aliases_d2 = {6: 0}
+        if has_k_sum:
+            in_specs_d2.append(pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM))
+            out_specs_d2 = [
+                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+            ]
+            ks_out_shape = (
+                pltpu.HBM(shape=k_summary.shape, dtype=k_summary.dtype)
+                if tpu_version >= 7
+                else jax.ShapeDtypeStruct(shape=k_summary.shape, dtype=k_summary.dtype)
+            )
+            out_shape_d2 = (cache_out_shape, ks_out_shape)
+            scratches_d2.extend([
+                pltpu.VMEM((2, n_sub, 256), jnp.float8_e4m3fn),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SMEM((2,), jnp.int32),
+                pltpu.SMEM((2,), jnp.int32),
+            ])
+            aliases_d2[7] = 1
         pallas_kwargs_d2 = {
             "grid_spec": pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=5,
-                in_specs=[
-                    pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
-                    pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
-                ],
-                out_specs=pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+                in_specs=in_specs_d2,
+                out_specs=out_specs_d2,
                 grid=(1,),
-                scratch_shapes=[
-                    pltpu.VMEM((2, page_size, *kv_new.shape[1:]), kv_new.dtype),
-                    pltpu.VMEM((2, phys_page_size, *kv_new.shape[1:]), kv_new.dtype),
-                    pltpu.SemaphoreType.DMA((2,)),
-                    pltpu.SemaphoreType.DMA((2,)),
-                    pltpu.SemaphoreType.DMA((2,)),
-                    pltpu.SMEM((2,), jnp.int32),
-                    pltpu.SMEM((2,), jnp.int32),
-                    pltpu.SMEM((2,), jnp.int32),
-                    pltpu.SMEM((1,), jnp.int32),
-                ],
+                scratch_shapes=scratches_d2,
             ),
-            "out_shape": out_shape,
-            "input_output_aliases": {6: 0},
+            "out_shape": out_shape_d2,
+            "input_output_aliases": aliases_d2,
             "name": f"RPA_write_kv_only_{'bd4' if kv_pack_bd4 else 'd2'}-p_{page_size}",
         }
         if interpret:
@@ -17171,7 +17392,7 @@ def write_kv_only_rpa_v3(
 
         kernel_d2 = pl.pallas_call(_kv_write_packed_kernel, **pallas_kwargs_d2)
         if tpu_version >= 7:
-            updated_d2 = kernel_d2(
+            call_args = [
                 kv_lens,
                 page_indices,
                 cu_q_lens,
@@ -17179,9 +17400,11 @@ def write_kv_only_rpa_v3(
                 distribution,
                 pltpu.with_memory_space_constraint(kv_new, pltpu.HBM),
                 pltpu.with_memory_space_constraint(flat_cache, pltpu.HBM),
-            )
+            ]
+            if has_k_sum:
+                call_args.append(pltpu.with_memory_space_constraint(k_summary, pltpu.HBM))
         else:
-            updated_d2 = kernel_d2(
+            call_args = [
                 kv_lens,
                 page_indices,
                 cu_q_lens,
@@ -17189,26 +17412,58 @@ def write_kv_only_rpa_v3(
                 distribution,
                 kv_new,
                 flat_cache,
-            )
-        return updated_d2.reshape(kv_cache_fused.shape)
+            ]
+            if has_k_sum:
+                call_args.append(k_summary)
+        res_d2 = kernel_d2(*call_args)
+        if has_k_sum:
+            updated_d2, updated_ks_d2 = res_d2
+            return updated_d2.reshape(kv_cache_fused.shape), updated_ks_d2
+        return res_d2.reshape(kv_cache_fused.shape)
 
-    def _kv_write_kernel(
-        kv_lens_ref,
-        page_indices_ref,
-        cu_q_lens_ref,
-        cu_kv_lens_ref,
-        distribution_ref,
-        kv_new_ref,
-        cache_in_ref,
-        cache_out_ref,
-        buf_vmem,
-        in_sems,
-        out_sems,
-        slot_sz_smem,
-        slot_dst_smem,
-        step_smem,
-    ):
+    def _kv_write_kernel(*args):
+        (
+            kv_lens_ref,
+            page_indices_ref,
+            cu_q_lens_ref,
+            cu_kv_lens_ref,
+            distribution_ref,
+            kv_new_ref,
+            cache_in_ref,
+        ) = args[:7]
         del cache_in_ref
+        idx = 7
+        k_sum_in_ref = None
+        if has_k_sum:
+            k_sum_in_ref = args[idx]
+            idx += 1
+        cache_out_ref = args[idx]
+        idx += 1
+        k_sum_out_ref = None
+        if has_k_sum:
+            k_sum_out_ref = args[idx]
+            idx += 1
+        buf_vmem, in_sems, out_sems, slot_sz_smem, slot_dst_smem, step_smem = args[
+            idx : idx + 6
+        ]
+        idx += 6
+        slot_off_smem = ks_vmem = ks_in_sem = ks_out_sem = ks_pg_smem = ks_has_smem = None
+        if has_k_sum:
+            (
+                slot_off_smem,
+                ks_vmem,
+                ks_in_sem,
+                ks_out_sem,
+                ks_pg_smem,
+                ks_has_smem,
+            ) = args[idx : idx + 6]
+            slot_off_smem[0] = 0
+            slot_off_smem[1] = 0
+            ks_pg_smem[0] = 0
+            ks_pg_smem[1] = 0
+            ks_has_smem[0] = 0
+            ks_has_smem[1] = 0
+
         slot_sz_smem[0] = 0
         slot_sz_smem[1] = 0
         step_smem[0] = 0
@@ -17238,35 +17493,60 @@ def write_kv_only_rpa_v3(
                     @pl.when(prev_n > 0)
                     def _wait_prev():
                         prev_dst = slot_dst_smem[slot]
+                        prev_off = slot_off_smem[slot] if has_k_sum else 0
                         pltpu.make_async_copy(
-                            src_ref=buf_vmem.at[slot, pl.ds(0, prev_n)],
+                            src_ref=buf_vmem.at[slot, pl.ds(prev_off, prev_n)],
                             dst_ref=cache_out_ref.at[pl.ds(prev_dst, prev_n)],
                             sem=out_sems.at[slot],
                         ).wait()
+                        slot_sz_smem[slot] = 0
+
+                    if has_k_sum:
+                        _ks_wait_prev(
+                            slot, k_sum_out_ref, ks_vmem, ks_out_sem, ks_pg_smem, ks_has_smem
+                        )
 
                     tok_lo = jnp.maximum(kv_start, p * page_size)
                     tok_hi = jnp.minimum(kv_len, (p + 1) * page_size)
                     n = tok_hi - tok_lo
+                    off_lo = tok_lo - p * page_size
+                    off_hi = tok_hi - p * page_size
                     src_row = q_start + (tok_lo - kv_start)
                     pg = page_indices_ref[
                         jnp.minimum(seq_pg_base + p, num_page_indices - 1)
                     ]
-                    dst_row = pg * page_size + (tok_lo - p * page_size)
+                    dst_row = pg * page_size + off_lo
+                    buf_off = off_lo if has_k_sum else 0
+
+                    if has_k_sum:
+                        _ks_start_rmw_read(
+                            slot, pg, off_lo, k_sum_in_ref, ks_vmem, ks_in_sem
+                        )
 
                     in_cp = pltpu.make_async_copy(
                         src_ref=kv_new_ref.at[pl.ds(src_row, n)],
-                        dst_ref=buf_vmem.at[slot, pl.ds(0, n)],
+                        dst_ref=buf_vmem.at[slot, pl.ds(buf_off, n)],
                         sem=in_sems.at[slot],
                     )
                     in_cp.start()
                     in_cp.wait()
+
+                    if has_k_sum:
+                        _ks_update_and_start_write(
+                            slot, pg, off_lo, off_hi, buf_vmem,
+                            k_sum_in_ref, k_sum_out_ref,
+                            ks_vmem, ks_in_sem, ks_out_sem, ks_pg_smem, ks_has_smem,
+                        )
+
                     pltpu.make_async_copy(
-                        src_ref=buf_vmem.at[slot, pl.ds(0, n)],
+                        src_ref=buf_vmem.at[slot, pl.ds(buf_off, n)],
                         dst_ref=cache_out_ref.at[pl.ds(dst_row, n)],
                         sem=out_sems.at[slot],
                     ).start()
                     slot_sz_smem[slot] = n
                     slot_dst_smem[slot] = dst_row
+                    if has_k_sum:
+                        slot_off_smem[slot] = off_lo
 
         for s in (0, 1):
             rem_n = slot_sz_smem[s]
@@ -17274,38 +17554,70 @@ def write_kv_only_rpa_v3(
             @pl.when(rem_n > 0)
             def _drain(s=s, rem_n=rem_n):
                 rem_dst = slot_dst_smem[s]
+                rem_off = slot_off_smem[s] if has_k_sum else 0
                 pltpu.make_async_copy(
-                    src_ref=buf_vmem.at[s, pl.ds(0, rem_n)],
+                    src_ref=buf_vmem.at[s, pl.ds(rem_off, rem_n)],
                     dst_ref=cache_out_ref.at[pl.ds(rem_dst, rem_n)],
                     sem=out_sems.at[s],
                 ).wait()
 
+            if has_k_sum:
+                _ks_wait_prev(
+                    s, k_sum_out_ref, ks_vmem, ks_out_sem, ks_pg_smem, ks_has_smem
+                )
+
     tpu_version = 0 if interpret else get_tpu_version()
-    out_shape = (
+    cache_out_shape = (
         pltpu.HBM(shape=flat_cache.shape, dtype=flat_cache.dtype)
         if tpu_version >= 7
         else jax.ShapeDtypeStruct(shape=flat_cache.shape, dtype=flat_cache.dtype)
     )
+    in_specs_512 = [
+        pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+        pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+    ]
+    out_specs_512: object = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
+    out_shape_512: object = cache_out_shape
+    scratches_512 = [
+        pltpu.VMEM((2, page_size, *kv_new.shape[1:]), kv_new.dtype),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SMEM((2,), jnp.int32),
+        pltpu.SMEM((2,), jnp.int32),
+        pltpu.SMEM((1,), jnp.int32),
+    ]
+    aliases_512 = {6: 0}
+    if has_k_sum:
+        in_specs_512.append(pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM))
+        out_specs_512 = [
+            pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+            pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+        ]
+        ks_out_shape = (
+            pltpu.HBM(shape=k_summary.shape, dtype=k_summary.dtype)
+            if tpu_version >= 7
+            else jax.ShapeDtypeStruct(shape=k_summary.shape, dtype=k_summary.dtype)
+        )
+        out_shape_512 = (cache_out_shape, ks_out_shape)
+        scratches_512.extend([
+            pltpu.SMEM((2,), jnp.int32),
+            pltpu.VMEM((2, n_sub, 256), jnp.float8_e4m3fn),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SMEM((2,), jnp.int32),
+            pltpu.SMEM((2,), jnp.int32),
+        ])
+        aliases_512[7] = 1
     pallas_kwargs = {
         "grid_spec": pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=5,
-            in_specs=[
-                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
-                pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
-            ],
-            out_specs=pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+            in_specs=in_specs_512,
+            out_specs=out_specs_512,
             grid=(1,),
-            scratch_shapes=[
-                pltpu.VMEM((2, page_size, *kv_new.shape[1:]), kv_new.dtype),
-                pltpu.SemaphoreType.DMA((2,)),
-                pltpu.SemaphoreType.DMA((2,)),
-                pltpu.SMEM((2,), jnp.int32),
-                pltpu.SMEM((2,), jnp.int32),
-                pltpu.SMEM((1,), jnp.int32),
-            ],
+            scratch_shapes=scratches_512,
         ),
-        "out_shape": out_shape,
-        "input_output_aliases": {6: 0},
+        "out_shape": out_shape_512,
+        "input_output_aliases": aliases_512,
         "name": f"RPA_write_kv_only-p_{page_size}",
     }
     if interpret:
@@ -17320,7 +17632,7 @@ def write_kv_only_rpa_v3(
 
     kernel = pl.pallas_call(_kv_write_kernel, **pallas_kwargs)
     if tpu_version >= 7:
-        updated = kernel(
+        call_args = [
             kv_lens,
             page_indices,
             cu_q_lens,
@@ -17328,9 +17640,11 @@ def write_kv_only_rpa_v3(
             distribution,
             pltpu.with_memory_space_constraint(kv_new, pltpu.HBM),
             pltpu.with_memory_space_constraint(flat_cache, pltpu.HBM),
-        )
+        ]
+        if has_k_sum:
+            call_args.append(pltpu.with_memory_space_constraint(k_summary, pltpu.HBM))
     else:
-        updated = kernel(
+        call_args = [
             kv_lens,
             page_indices,
             cu_q_lens,
@@ -17338,5 +17652,11 @@ def write_kv_only_rpa_v3(
             distribution,
             kv_new,
             flat_cache,
-        )
-    return updated.reshape(kv_cache_fused.shape)
+        ]
+        if has_k_sum:
+            call_args.append(k_summary)
+    res = kernel(*call_args)
+    if has_k_sum:
+        updated, updated_ks = res
+        return updated.reshape(kv_cache_fused.shape), updated_ks
+    return res.reshape(kv_cache_fused.shape)

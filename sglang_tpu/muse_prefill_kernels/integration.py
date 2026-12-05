@@ -4626,7 +4626,9 @@ class MusePrefillKernels(torch.nn.Module):
         """Runs packed-KV RPA v3 and returns raw ``bf16[T, Hq, 128]`` before ``_unpack_out_heads``."""
         from sglang_tpu.attention_pallas_rpa_base import (
             _fused_kv_operands,
+            _get_pallas_kernel_ksum_op,
             _pack_qkv_heads,
+            _quest_k_summary_operand,
         )
 
         be = get_attn_backend()
@@ -4691,6 +4693,36 @@ class MusePrefillKernels(torch.nn.Module):
             q_in, k_in, v_in = _pack_qkv_heads(
                 q_3d, k_3d, v_3d, attn_layer.tp_k_head_num
             )
+        k_summary = (
+            None
+            if is_swa or kv_layer_idx is not None
+            else _quest_k_summary_operand(be.token_to_kv_pool, attn_layer.layer_id)
+        )
+        ksum_op = (
+            _get_pallas_kernel_ksum_op(op) if k_summary is not None else None
+        )
+        if ksum_op is not None:
+            return ksum_op(
+                q_in,
+                k_in,
+                v_in,
+                kv_cache,
+                kv_lens,
+                page_indices,
+                md.cu_q_lens,
+                md.cu_kv_lens,
+                md.distribution,
+                None,
+                float(attn_layer.scaling),
+                sliding_window,
+                attn_layer.logit_cap if attn_layer.logit_cap else None,
+                1.0,
+                1.0,
+                decode_query_size,
+                use_causal_mask=True,
+                layer_idx=kv_layer_idx,
+                k_summary=k_summary,
+            )
         return op(
             q_in,
             k_in,
@@ -4716,7 +4748,11 @@ class MusePrefillKernels(torch.nn.Module):
         self, q, kv, attn_layer, forward_batch, chunk_meta=None
     ):
         """Runs unpacked scale-1 FP8-KV RPA v3 on ``q [T, Hq*d]`` and ``kv [T, 2*Hkv*d]``."""
-        from sglang_tpu.attention_pallas_rpa_base import _fused_kv_operands
+        from sglang_tpu.attention_pallas_rpa_base import (
+            _fused_kv_operands,
+            _get_pallas_kernel_ksum_op,
+            _quest_k_summary_operand,
+        )
 
         be = get_attn_backend()
         md = chunk_meta if chunk_meta is not None else be.forward_metadata
@@ -4775,26 +4811,57 @@ class MusePrefillKernels(torch.nn.Module):
             .view(num_tokens, attn_layer.tp_v_head_num, attn_layer.v_head_dim)
         )
         op = be._kernel_op(forward_batch, True)
-        out = op(
-            q_3d,
-            k_3d,
-            v_3d,
-            kv_cache,
-            kv_lens,
-            page_indices,
-            md.cu_q_lens,
-            md.cu_kv_lens,
-            md.distribution,
-            None,
-            float(attn_layer.scaling),
-            sliding_window,
-            attn_layer.logit_cap if attn_layer.logit_cap else None,
-            1.0,
-            1.0,
-            decode_query_size,
-            use_causal_mask=True,
-            layer_idx=kv_layer_idx,
+        k_summary = (
+            None
+            if is_swa or kv_layer_idx is not None
+            else _quest_k_summary_operand(be.token_to_kv_pool, attn_layer.layer_id)
         )
+        ksum_op = (
+            _get_pallas_kernel_ksum_op(op) if k_summary is not None else None
+        )
+        if ksum_op is not None:
+            out = ksum_op(
+                q_3d,
+                k_3d,
+                v_3d,
+                kv_cache,
+                kv_lens,
+                page_indices,
+                md.cu_q_lens,
+                md.cu_kv_lens,
+                md.distribution,
+                None,
+                float(attn_layer.scaling),
+                sliding_window,
+                attn_layer.logit_cap if attn_layer.logit_cap else None,
+                1.0,
+                1.0,
+                decode_query_size,
+                use_causal_mask=True,
+                layer_idx=kv_layer_idx,
+                k_summary=k_summary,
+            )
+        else:
+            out = op(
+                q_3d,
+                k_3d,
+                v_3d,
+                kv_cache,
+                kv_lens,
+                page_indices,
+                md.cu_q_lens,
+                md.cu_kv_lens,
+                md.distribution,
+                None,
+                float(attn_layer.scaling),
+                sliding_window,
+                attn_layer.logit_cap if attn_layer.logit_cap else None,
+                1.0,
+                1.0,
+                decode_query_size,
+                use_causal_mask=True,
+                layer_idx=kv_layer_idx,
+            )
         out = out.reshape(num_tokens, attn_layer.tp_q_head_num, -1)
         out = out[..., : attn_layer.v_head_dim]
         return out.reshape(num_tokens, attn_layer.tp_q_head_num * attn_layer.v_head_dim)

@@ -7532,3 +7532,338 @@ def test_w57_quest_k_summary_delegators() -> None:
         ):
             assert _quest_k_summary_operand(pool_wrapper, 0) is fake_buf
             assert _quest_k_summary_operand(pool_wrapper, 1) is None
+
+
+def test_w59_prefill_rpa_k_summary_wiring_and_donation() -> None:
+    """pre-glue-w59: _build_pallas_kernel_op ksum variant + 4 prefill RPA call sites."""
+    from types import SimpleNamespace
+    import torch
+    import torch_tpu  # noqa: F401
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch_tpu._internal import pallas as _torch_pallas
+
+    from sglang_tpu.attention_pallas_rpa_base import (
+        BaseTpuPallasRpaAttnBackend,
+        RpaKernelSpec,
+        _build_pallas_kernel_op,
+        _get_pallas_kernel_ksum_op,
+    )
+    from sglang_tpu.attention_pallas_rpa_v3 import TpuPallasRpaV3AttnBackend
+    from sglang_tpu.muse_prefill_kernels.integration import MusePrefillKernels
+
+    seen_calls = []
+    jax_kernel_kwargs = []
+    custom_op_calls = []
+    fake_impls = []
+
+    def _fake_invoke(fn, **kwargs):
+        seen_calls.append(kwargs)
+        out = kwargs["queries"]
+        kv = kwargs["kv_cache_fused"]
+        if "k_summary" in kwargs:
+            return out, kv, kwargs["k_summary"]
+        return out, kv
+
+    spec = RpaKernelSpec(
+        op_name="sglang::test_w59_synthetic_rpa",
+        import_kernel=lambda: object(),
+        invoke_kernel=_fake_invoke,
+        supports_attention_sink=False,
+        uses_cu_kv_lens=True,
+    )
+
+    orig_cjk = _torch_pallas.custom_jax_kernel
+
+    def _recording_cjk(fn, **kwargs):
+        jax_kernel_kwargs.append((fn, kwargs))
+        return orig_cjk(fn, **kwargs)
+
+    def _fake_custom_op(name, **kwargs):
+        custom_op_calls.append((name, kwargs))
+
+        def _dec(fn):
+            fn.register_fake = lambda ff: fake_impls.append(ff)
+            return fn
+
+        return _dec
+
+    with (
+        mock.patch.object(_torch_pallas, "custom_jax_kernel", side_effect=_recording_cjk),
+        mock.patch.object(torch.library, "custom_op", side_effect=_fake_custom_op),
+    ):
+        base_op = _build_pallas_kernel_op(spec)
+        ksum_op = _get_pallas_kernel_ksum_op(base_op)
+        assert ksum_op is not None
+        assert _get_pallas_kernel_ksum_op(base_op) is ksum_op
+
+    assert len(jax_kernel_kwargs) == 2
+    base_fn, base_meta = jax_kernel_kwargs[0]
+    ksum_fn, ksum_meta = jax_kernel_kwargs[1]
+    assert base_meta["donate_argnums"] == (3,)
+    assert base_meta["input_output_aliases"] == {3: 1}
+    assert ksum_meta["donate_argnums"] == (3, 19)
+    assert ksum_meta["input_output_aliases"] == {3: 1, 19: 2}
+    assert base_meta["static_argnums"] == ksum_meta["static_argnums"]
+    assert custom_op_calls[0][0] == "sglang::test_w59_synthetic_rpa"
+    assert custom_op_calls[0][1]["mutates_args"] == ("kv_cache_fused",)
+    assert custom_op_calls[1][0] == "sglang::test_w59_synthetic_rpa_ksum"
+    assert custom_op_calls[1][1]["mutates_args"] == ("kv_cache_fused", "k_summary")
+
+    q_dummy = torch.zeros((4, 2, 128), dtype=torch.bfloat16)
+    kv_dummy = torch.zeros((2, 16, 1, 1, 256), dtype=torch.float8_e4m3fn)
+    ksum_dummy = torch.zeros((2, 1, 256), dtype=torch.float8_e4m3fn)
+    res_base = base_fn(
+        q_dummy, q_dummy, q_dummy, kv_dummy,
+        torch.zeros((1,), dtype=torch.int32),
+        torch.zeros((2,), dtype=torch.int32),
+        torch.zeros((2,), dtype=torch.int32),
+        torch.zeros((2,), dtype=torch.int32),
+        torch.zeros((3,), dtype=torch.int32),
+    )
+    assert len(res_base) == 2
+    assert "k_summary" not in seen_calls[-1]
+
+    res_ksum = ksum_fn(
+        q_dummy, q_dummy, q_dummy, kv_dummy,
+        torch.zeros((1,), dtype=torch.int32),
+        torch.zeros((2,), dtype=torch.int32),
+        torch.zeros((2,), dtype=torch.int32),
+        torch.zeros((2,), dtype=torch.int32),
+        torch.zeros((3,), dtype=torch.int32),
+        k_summary=ksum_dummy,
+    )
+    assert len(res_ksum) == 3
+    assert seen_calls[-1]["k_summary"] is ksum_dummy
+
+    with FakeTensorMode():
+        fq = torch.empty((4, 2, 128), dtype=torch.bfloat16)
+        fk = torch.empty((4, 2, 128), dtype=torch.bfloat16)
+        fv = torch.empty((4, 2, 128), dtype=torch.bfloat16)
+        fkv = torch.empty((2, 16, 1, 1, 256), dtype=torch.float8_e4m3fn)
+        fks = torch.empty((2, 1, 256), dtype=torch.float8_e4m3fn)
+        fi = torch.empty((2,), dtype=torch.int32)
+        fdist = torch.empty((3,), dtype=torch.int32)
+        fout = fake_impls[1](
+            fq, fk, fv, fkv, fi[:1], fi, fi, fi, fdist,
+            None, 1.0, None, None, 1.0, 1.0, 1, use_causal_mask=True, layer_idx=None, k_summary=fks,
+        )
+        assert tuple(fout.shape) == (4, 2, 128)
+
+    # Verify all 4 prefill RPA dispatch paths switch cleanly between base_op and ksum_op.
+    base_calls = []
+    ksum_calls = []
+
+    def _base_stub(*args, **kwargs):
+        base_calls.append(kwargs)
+        return args[0]
+
+    def _ksum_stub(*args, **kwargs):
+        ksum_calls.append(kwargs)
+        return args[0]
+
+    fake_ksum = torch.empty((2, 1, 256), dtype=torch.float8_e4m3fn)
+    fake_kv_pool = SimpleNamespace(
+        get_fused_kv_buffer=lambda _lid: kv_dummy,
+        get_quest_k_summary=lambda lid: fake_ksum if lid == 0 else None,
+        head_num=2,
+    )
+    md = SimpleNamespace(
+        cu_q_lens=torch.zeros((2,), dtype=torch.int32),
+        cu_kv_lens=torch.zeros((2,), dtype=torch.int32),
+        distribution=torch.zeros((3,), dtype=torch.int32),
+        page_indices=torch.zeros((2,), dtype=torch.int32),
+        swa_page_indices=None,
+        swa_group_page_indices=None,
+        kv_lens=torch.zeros((1,), dtype=torch.int32),
+        decode_query_size=1,
+        cp_write_segments=None,
+        cp_write_num_segments=None,
+    )
+    fb = SimpleNamespace(forward_mode=SimpleNamespace(is_extend=lambda: True))
+    layer_full = SimpleNamespace(
+        layer_id=0,
+        sliding_window_size=None,
+        logit_cap=0.0,
+        scaling=0.125,
+        is_cross_attention=False,
+        attn_type=None,
+        tp_q_head_num=2,
+        tp_k_head_num=1,
+        tp_v_head_num=1,
+        qk_head_dim=128,
+        v_head_dim=128,
+        k_scale_float=1.0,
+        v_scale_float=1.0,
+    )
+    layer_swa = SimpleNamespace(**{**layer_full.__dict__, "layer_id": 1, "sliding_window_size": 128})
+
+    be = SimpleNamespace(
+        token_to_kv_pool=fake_kv_pool,
+        forward_metadata=md,
+        kv_cache_quant_dtype=torch.float8_e4m3fn,
+        _dcp=1,
+        _prepared_op=_base_stub,
+        _op=_base_stub,
+        _swa_layer_groups={},
+        _layer_topk_slices=lambda _l: None,
+        _layer_page_indices=lambda _lid, is_swa_layer=False: md.page_indices,
+        _kv_lens=lambda _fb: md.kv_lens,
+        _layer_distribution=lambda is_swa_layer=False: md.distribution,
+        _kernel_op=lambda _fb, _causal: _base_stub,
+    )
+
+    q_2d = torch.zeros((4, 256), dtype=torch.bfloat16)
+    kv_2d = torch.zeros((4, 256), dtype=torch.float8_e4m3fn)
+    k_2d = torch.zeros((4, 128), dtype=torch.bfloat16)
+    v_2d = torch.zeros((4, 128), dtype=torch.bfloat16)
+    mpk = SimpleNamespace(a1_rpa_layout=True, kv_size=128)
+
+    with (
+        mock.patch(
+            "sglang_tpu.muse_prefill_kernels.integration.get_attn_backend",
+            return_value=be,
+        ),
+        mock.patch(
+            "sglang_tpu.attention_pallas_rpa_base._get_pallas_kernel_ksum_op",
+            return_value=_ksum_stub,
+        ),
+        mock.patch(
+            "sglang_tpu.attention_pallas_rpa_v3._get_pallas_kernel_ksum_op",
+            return_value=_ksum_stub,
+        ),
+        mock.patch(
+            "sglang_tpu.attention_pallas_rpa_base._pool_kv_pack_heads",
+            return_value=1,
+        ),
+        mock.patch(
+            "sglang_tpu.attention_pallas_rpa_base._quantize_kv_to_fp8",
+            side_effect=lambda x, *_a: x.to(torch.float8_e4m3fn),
+        ),
+    ):
+        # 1) QUEST_TOP_K == 0: all 4 paths use base_stub.
+        with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "0"}, clear=False):
+            TpuPallasRpaV3AttnBackend.forward_prepared(be, q_2d, kv_2d, layer_full, fb)
+            MusePrefillKernels._forward_rpa_raw_packed(mpk, q_2d, kv_2d, layer_full, fb)
+            MusePrefillKernels._forward_rpa_unpacked_fp8(mpk, q_2d, kv_2d, layer_full, fb)
+            BaseTpuPallasRpaAttnBackend._forward(
+                be, q_2d, k_2d, v_2d, layer_full, fb, sinks=None,
+            )
+            assert len(base_calls) == 4 and len(ksum_calls) == 0
+
+        # 2) QUEST_TOP_K > 0: Full layer uses ksum_stub; SWA uses base_stub.
+        base_calls.clear()
+        with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "48"}, clear=False):
+            TpuPallasRpaV3AttnBackend.forward_prepared(be, q_2d, kv_2d, layer_full, fb)
+            MusePrefillKernels._forward_rpa_raw_packed(mpk, q_2d, kv_2d, layer_full, fb)
+            MusePrefillKernels._forward_rpa_unpacked_fp8(mpk, q_2d, kv_2d, layer_full, fb)
+            BaseTpuPallasRpaAttnBackend._forward(
+                be, q_2d, k_2d, v_2d, layer_full, fb, sinks=None,
+            )
+            assert len(ksum_calls) == 4
+            assert all(c["k_summary"] is fake_ksum for c in ksum_calls)
+
+            TpuPallasRpaV3AttnBackend.forward_prepared(be, q_2d, kv_2d, layer_swa, fb)
+            MusePrefillKernels._forward_rpa_raw_packed(mpk, q_2d, kv_2d, layer_swa, fb)
+            MusePrefillKernels._forward_rpa_unpacked_fp8(mpk, q_2d, kv_2d, layer_swa, fb)
+            assert len(base_calls) == 3
+            assert all("k_summary" not in c for c in base_calls)
+
+
+def test_w59_prepare_decode_collective_bridges_uses_text_config() -> None:
+    """pre-glue-w59: _prepare_decode_collective_bridges uses text_config.hidden_size (L8869/L8948)."""
+    from types import SimpleNamespace
+    import torch
+
+    from sglang_tpu.models.muse_spark import MuseSparkForConditionalGeneration
+
+    h_dim = 128
+    wo = torch.empty((8 * 16, h_dim), dtype=torch.float8_e4m3fn)
+    wo_sc = torch.ones((16,), dtype=torch.float32)
+    wrouter = torch.randn((2 * h_dim, 4), dtype=torch.bfloat16)
+    wpool = torch.empty((h_dim, h_dim // 2), dtype=torch.float8_e4m3fn)
+    wpool_sc = torch.ones((h_dim // 2,), dtype=torch.float32)
+
+    attn_calls = []
+    moe_calls = []
+    attn_mod = SimpleNamespace(
+        _o_proj_w8k=None,
+        _o_proj_scale=None,
+        prepare_w7_o_proj_fp8=lambda **kw: attn_calls.append(kw),
+        prepare_w7_qkv_gate_fp8=lambda **kw: None,
+    )
+    mlp_mod = SimpleNamespace(
+        tp_size=8,
+        _buffers={},
+        register_buffer=lambda name, t: mlp_mod._buffers.__setitem__(name, t),
+        prepare_w7_moe_bridges=lambda **kw: moe_calls.append(kw),
+    )
+    pk_w = SimpleNamespace(
+        wo=wo,
+        wo_scale=wo_sc,
+        wrouter=wrouter,
+        wpool=wpool,
+        wpool_scale=wpool_sc,
+    )
+    pk = SimpleNamespace(
+        start=0,
+        end=1,
+        tp_size=8,
+        tp_rank=0,
+        a1_variant="v10_sp",
+        ep_tp2_mode=False,
+        weights=[pk_w],
+    )
+    # config intentionally has NO hidden_size attribute (matching MuseSparkConfig).
+    cfg = SimpleNamespace(out_hidden_size=h_dim)
+    text_cfg = SimpleNamespace(hidden_size=h_dim)
+    fake_self = SimpleNamespace(
+        config=cfg,
+        text_config=text_cfg,
+        start_layer=0,
+        end_layer=1,
+        model=SimpleNamespace(
+            prefill_kernels=pk,
+            embed_tokens=None,
+            layers=[SimpleNamespace(self_attn=attn_mod, mlp=mlp_mod)],
+        ),
+    )
+
+    with (
+        mock.patch("torch.distributed.is_initialized", return_value=True),
+        mock.patch("torch.distributed.get_world_size", return_value=8),
+        mock.patch("torch.distributed.get_rank", return_value=0),
+        mock.patch(
+            "sglang_tpu.models.muse_spark.get_parallel",
+            return_value=SimpleNamespace(tp_size=8, tp_rank=0),
+        ),
+        mock.patch(
+            "sglang_tpu.kernels.decode_collective_bridges.prewarm_decode_collective_bridge_ops"
+        ),
+        mock.patch(
+            "sglang_tpu.kernels.decode_collective_bridges_w8.prewarm_w8_decode_bridge_ops"
+        ),
+        mock.patch(
+            "sglang_tpu.fused_rs_sequence_parallel.get_fused_moe_sequence_parallel_plan",
+            return_value=[],
+        ),
+        mock.patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_MUSE_DECODE_B1_MOE_B2_SUPER": "1",
+                "SGLANG_TPU_MUSE_DECODE_CHIP_SHARDED_BRIDGES": "1",
+                "SGLANG_TPU_MUSE_DECODE_TOKEN_SHARDED_BRIDGES": "0",
+                "SGLANG_TPU_MUSE_DECODE_BRIDGE_ROUTER_BF16": "1",
+                "SGLANG_TPU_MUSE_DECODE_BRIDGE_FREE_BF16": "0",
+                "SGLANG_TPU_MUSE_MK_M2M": "0",
+            },
+            clear=False,
+        ),
+    ):
+        MuseSparkForConditionalGeneration._prepare_decode_collective_bridges(
+            fake_self, mode=5
+        )
+    assert attn_mod._o_proj_w8k is not None
+    assert len(attn_calls) == 1
+    assert len(moe_calls) == 1
+    assert moe_calls[0]["pk_wrouter_km"] is not None
+    assert moe_calls[0]["pk_wrouter_km"].shape == (h_dim, 4)

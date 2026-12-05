@@ -7163,9 +7163,11 @@ class MuseSparkTextModel(nn.Module):
         """Run fused K=2 two-layer Step (c) superkernel for ``(layer_idx, layer_idx + 1)`` when eligible."""
         k2_flag = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_STEP_C_K2", None)
         step_c_flag = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_STEP_C_SUPERKERNEL", None)
+        fuse_l61_flag = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_FUSE_L61", None)
         is_fnorm_b = (
             layer_idx + 2 == self.end_layer
             and self.pp_group.is_last_rank
+            and (fuse_l61_flag is not None and bool(fuse_l61_flag.get()))
         )
         if (
             k2_flag is None
@@ -8866,7 +8868,10 @@ class MuseSparkForConditionalGeneration(nn.Module):
             and hasattr(pk, "tp_rank")
             and torch.distributed.is_initialized()
         ):
-            h_dim_pk = int(self.config.hidden_size)
+            _text_cfg_pk = getattr(self, "text_config", None) or getattr(
+                self.config, "text_config", self.config
+            )
+            h_dim_pk = int(_text_cfg_pk.hidden_size)
             side_pk = int(pk.tp_rank) & 1
             for layer_idx in range(
                 max(self.start_layer, int(pk.start)),
@@ -8945,7 +8950,10 @@ class MuseSparkForConditionalGeneration(nn.Module):
                         pk.tp_size, k_local, pk_w.wo.shape[1]
                     )[pk.tp_rank]
                     layer.self_attn._o_proj_scale = _as_1d_fp8_scale(pk_w.wo_scale)
-                h_dim = int(self.config.hidden_size)
+                _text_cfg = getattr(self, "text_config", None) or getattr(
+                    self.config, "text_config", self.config
+                )
+                h_dim = int(_text_cfg.hidden_size)
                 if (
                     router_bf16
                     and pk_w.wrouter.dtype == torch.bfloat16
@@ -9179,14 +9187,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                     bd4_flag = getattr(tpu_envs, "SGLANG_TPU_KV_PACK_BD4", None)
                     step_c_bd4 = bool(warm_tp == 16 and bd4_flag is not None and bd4_flag.get())
                     q_top_k_pw = _quest_step_c_top_k()
-                    is_1d_pw = False
-                    try:
-                        from sglang.srt.runtime_context import get_disagg
-
-                        is_1d_pw = get_disagg().disaggregation_mode == "decode"
-                    except Exception:
-                        pass
-                    quest_pw_ok = q_top_k_pw >= 8 and (not is_1d_pw)
+                    quest_pw_ok = q_top_k_pw >= 8
                     rpa_mode_variants: list[str] = []
                     if rpa_m_raw:
                         for layer_idx in range(self.start_layer, self.end_layer):
@@ -9265,6 +9266,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                     )
                     step_c_k2_cfgs: list[tuple] = []
                     hetero_k2_cfgs: list[tuple] = []
+                    fnorm_k2_cfg = None
                     if (
                         step_c_cfgs
                         and step_c_k2_flag is not None
@@ -9318,7 +9320,6 @@ class MuseSparkForConditionalGeneration(nn.Module):
                                     )
                         seen_k2_pairs: set[tuple] = set()
                         seen_hetero_k2: set[tuple] = set()
-                        fnorm_k2_cfg = None
                         for layer_idx in range(self.start_layer, max(self.start_layer, self.end_layer - 2)):
                             lyr_a = self.model.layers[layer_idx]
                             lyr_b = self.model.layers[layer_idx + 1]
@@ -9383,9 +9384,12 @@ class MuseSparkForConditionalGeneration(nn.Module):
                                         if hq_item not in seen_hetero_k2:
                                             seen_hetero_k2.add(hq_item)
                                             hetero_k2_cfgs.append(hq_item)
+                        fuse_l61_pw = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_FUSE_L61", None)
                         if (
                             self.pp_group.is_last_rank
                             and self.end_layer - self.start_layer >= 2
+                            and fuse_l61_pw is not None
+                            and bool(fuse_l61_pw.get())
                             and ((eff_b1_moe_b2_super and all_chip_sh_ready) or all_rep_ready)
                         ):
                             lyr_a = self.model.layers[self.end_layer - 2]

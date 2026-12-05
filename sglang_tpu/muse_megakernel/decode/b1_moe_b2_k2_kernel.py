@@ -1292,7 +1292,7 @@ def _k2_chip_sharded_kernel(
                     else {}
                 ),
             )
-            if split_b2_rpad:
+            if split_b2_rpad and (not is_fnorm):
                 if scoped_2s_l2:
                     pl.run_scoped(
                         lambda ni_s1: _run_b2_call(
@@ -1572,7 +1572,7 @@ def _k2_chip_sharded_kernel(
             pl.run_scoped(_scope2_defer, *scope2_shapes[:3])
         else:
             def _scope2(*s2_refs) -> None:
-                if split_b2_rpad:
+                if split_b2_rpad and (not is_fnorm):
                     s2_it = iter(s2_refs)
                     rpad_q_vmem = rpad_q_outer
                     rpad_gate_vmem = rpad_gate_outer
@@ -1634,7 +1634,7 @@ def _k2_chip_sharded_kernel(
                         )
                     )
 
-                if split_b2_rpad:
+                if split_b2_rpad and (not is_fnorm):
                     _start_bkv()
                 else:
                     _run_b2_call(
@@ -4472,7 +4472,7 @@ def _k2_replicated_b16_kernel(
                 write_output_ref=True,
                 on_experts_done_fn=_on_experts_done,
             )
-            if split_b2_rpad:
+            if split_b2_rpad and (not is_fnorm):
                 _run_rep_b2_call(
                     rpad_q_outer,
                     rpad_gate_outer,
@@ -4694,7 +4694,7 @@ def _k2_replicated_b16_kernel(
         else:
             def _scope2(*s2_refs) -> None:
                 s2_it = iter(s2_refs)
-                if split_b2_rpad:
+                if split_b2_rpad and (not is_fnorm):
                     qkv_vmem_slice = None
                     rpad_q_vmem = rpad_q_outer
                     rpad_gate_vmem = rpad_gate_outer
@@ -4750,7 +4750,7 @@ def _k2_replicated_b16_kernel(
                         )
                     )
 
-                if split_b2_rpad:
+                if split_b2_rpad and (not is_fnorm):
                     _after_qkv_epi()
                 else:
                     _run_rep_b2_call(
