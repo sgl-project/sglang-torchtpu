@@ -108,13 +108,12 @@ class TestInstall(_Case):
         self.assertIsNone(vo.fast_path_of(vae))
 
     def test_platform_installs_the_schedule_and_the_fast_path(self):
-        from sglang_tpu.multimodal_gen.minimax_h3 import decode as hd
         from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
 
         vae = dec._tiny_video_vae()
         with tpu_envs.SGLANG_TPU_ENABLE_H3_VAE_FP32_PROJECTIONS.override(True):
             TpuOOTPlatform.optimize_vae(vae)
-        self.assertIs(vars(vae)["decode_temporal"].__func__, hd.flat_decode_temporal)
+        self.assertIsNone(vars(vae)["_tpu_flat_state"])  # minimax_h3/decode.py
         self.assertIs(vars(vae)["decode"].__func__, vo.routed_decode)
 
 
@@ -411,7 +410,7 @@ class TestStageHook(_Case):
             ):
                 hooks.register()
             targets = [c.args[0] for c in register.call_args_list]
-            self.assertEqual(len(targets), len(hooks.H3_STREAM_HOOKS) + extra)
+            self.assertEqual(len(targets), extra)
         self.assertTrue(targets[-1].endswith("MiniMaxH3DecodingStage.forward"))
 
 

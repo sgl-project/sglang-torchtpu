@@ -15,6 +15,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import CYAN, RESET, init_logger
 
@@ -38,7 +39,11 @@ def can_encode_while_decoding(
         and not batch.enable_upscaling
         and batch_size == 1
         and not (batch.extra or {}).get("dynamic_batch_output_paths")
-        and not server_args.enable_torch_compile
+        # a compiled VAE decode takes no frame callback
+        and not (
+            server_args.enable_torch_compile
+            and current_platform.supports_vae_torch_compile()
+        )
         and type(server_args.pipeline_config).post_decoding
         is PipelineConfig.post_decoding
     )
@@ -100,11 +105,15 @@ class EncodeWhileDecoding:
             self._fail()
 
     def _open(self, frames: torch.Tensor):
-        from sglang.multimodal_gen.runtime.entrypoints.utils import CudaVideoEncoder
+        from sglang.multimodal_gen.runtime.entrypoints.utils import (
+            CudaVideoEncoder,
+            HostVideoEncoder,
+        )
 
         height, width = int(frames.shape[-2]), int(frames.shape[-1])
         os.makedirs(os.path.dirname(self.save_file_path) or ".", exist_ok=True)
-        return CudaVideoEncoder.open(
+        cuda = frames.device.type == "cuda"
+        return (CudaVideoEncoder if cuda else HostVideoEncoder).open(
             self.save_file_path,
             device=frames.device,
             height=height,
