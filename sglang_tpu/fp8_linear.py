@@ -8,9 +8,9 @@ from typing import Callable, NamedTuple, Optional
 
 import torch
 from torch.nn import Module
-from torch.nn.parameter import Parameter
 
 from sglang.srt.distributed.utils import get_group_rank_size
+from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.runtime_context import get_parallel
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.fp8_moe import _clear_replaced_param, _get_tpu_fp8_runtime
@@ -177,8 +177,8 @@ def _set_channelwise_fp8_weight(
         max=dtype_max,
     ).to(dtype)
 
-    layer.weight = Parameter(qweight.t().contiguous(), requires_grad=False)
-    layer.weight_scale = Parameter(weight_scale, requires_grad=False)
+    copy_or_rebind_param(layer, "weight", qweight.t().contiguous())
+    copy_or_rebind_param(layer, "weight_scale", weight_scale)
     layer.input_scale = None
 
 
