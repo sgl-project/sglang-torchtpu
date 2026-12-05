@@ -3143,21 +3143,31 @@ def fused_moe_full_bridge_and_ffn(
         )
         _pipe_chunks_spec = _pipe_chunks_raw.lower()
         _use_fused_b2_ag = bool(
-            _use_static_fp8_lhs
-            and fused_b1_b2_mode in (3, 4)
+            fused_b1_b2_mode in (3, 4)
             and not _b2_direct_fp8_1pass
             and (t_local % 128 == 0)
             and (
-                _pipe_chunks_spec == "fused"
-                or (
-                    ep_size == 16
+                (
+                    _use_static_fp8_lhs
                     and (
-                        _pipe_chunks_spec == "auto"
+                        _pipe_chunks_spec == "fused"
                         or (
-                            not _pipe_chunks_spec
-                            and envs.SGLANG_TPU_MUSE_KERNEL_XOR1_AG_MOE.get() >= 2
+                            ep_size == 16
+                            and (
+                                _pipe_chunks_spec == "auto"
+                                or (
+                                    not _pipe_chunks_spec
+                                    and envs.SGLANG_TPU_MUSE_KERNEL_XOR1_AG_MOE.get()
+                                    >= 2
+                                )
+                            )
                         )
                     )
+                )
+                or (
+                    _use_pq_lhs_fp8
+                    and _pq_lhs_mode >= 5
+                    and _pipe_chunks_spec == "fused"
                 )
             )
             and len(resolve_b2_ag_wave_schedule(t_local // 128, ep_size)) > 0
@@ -3180,7 +3190,7 @@ def fused_moe_full_bridge_and_ffn(
                 fp8_wp = fused_b1_b2_mode == 4
                 (
                     hidden_states,
-                    _,
+                    sc_local_1d,
                     stream_shard_mid,
                     local_topk_ids_u8,
                     local_topk_weights,
@@ -3200,7 +3210,9 @@ def fused_moe_full_bridge_and_ffn(
                     half_idx=None,
                     topk=topk,
                     emit_fp8_gmm=True,
-                    static_fp8_scale=_static_fp8_lhs_scale,
+                    static_fp8_scale=(
+                        _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
+                    ),
                     ag_axis_name=expert_axis,
                 )
                 local_topk_ids_u8, global_topk_u8, local_topk_weights = (
@@ -3214,6 +3226,10 @@ def fused_moe_full_bridge_and_ffn(
                         eplb_replicas=_eplb_rep_prune,
                     )
                 )
+                if sc_local_1d is not None:
+                    hidden_states_scale = jax.lax.all_gather(
+                        sc_local_1d, axis_name=expert_axis, axis=0, tiled=True
+                    ).reshape(-1)
                 local_topk_ids_u8_b, global_topk_u8_b, _ = jax.lax.optimization_barrier(
                     (local_topk_ids_u8, global_topk_u8, hidden_states)
                 )
@@ -3362,18 +3378,6 @@ def fused_moe_full_bridge_and_ffn(
                     ).reshape(-1)
                 else:
                     hidden_states_scale = None
-                hs_buf = None
-                if len(ag_chunks) > 1:
-                    hs_buf = jnp.empty(
-                        (ep_size, t_local * k_grp, 128),
-                        dtype=ag_chunks[0][2].dtype,
-                    )
-                    for off_c, ck_c, ag_c, _ in ag_chunks[:-1]:
-                        hs_buf = jax.lax.dynamic_update_slice(
-                            hs_buf,
-                            ag_c.reshape(ep_size, ck_c * k_grp, 128),
-                            (0, off_c * k_grp, 0),
-                        )
                 local_topk_ids_u8_b, global_topk_u8_b, _ = jax.lax.optimization_barrier(
                     (local_topk_ids_u8, global_topk_u8, prev_i8)
                 )
@@ -3396,12 +3400,16 @@ def fused_moe_full_bridge_and_ffn(
                         ep_size * t_local, k_grp, 128
                     )
                 else:
-                    off_c, ck_c, ag_c, _ = ag_chunks[-1]
-                    hs_buf = jax.lax.dynamic_update_slice(
-                        hs_buf,
-                        ag_c.reshape(ep_size, ck_c * k_grp, 128),
-                        (0, off_c * k_grp, 0),
+                    hs_buf = jnp.empty(
+                        (ep_size, t_local * k_grp, 128),
+                        dtype=ag_chunks[0][2].dtype,
                     )
+                    for off_c, ck_c, ag_c, _ in ag_chunks:
+                        hs_buf = jax.lax.dynamic_update_slice(
+                            hs_buf,
+                            ag_c.reshape(ep_size, ck_c * k_grp, 128),
+                            (0, off_c * k_grp, 0),
+                        )
                     hidden_states = hs_buf.reshape(ep_size * t_local, k_grp, 128)
             elif (
                 (fused_b1_b2_mode in (1, 2) and (t_local % 128 == 0))

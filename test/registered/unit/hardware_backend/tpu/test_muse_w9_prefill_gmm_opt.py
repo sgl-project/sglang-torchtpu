@@ -8605,7 +8605,8 @@ def test_w59_b2_subn1024_dus_eplb_import_and_pq7() -> None:
     assert "8192 if _pq_lhs_mode_fm >= 7 else 16384" in fm_src
     pl_src = inspect.getsource(pl_mod.fused_moe_full_bridge_and_ffn)
     assert "_min_pq_m = 8192 if _pq_lhs_mode >= 7 else 16384" in pl_src
-    assert "for off_c, ck_c, ag_c, _ in ag_chunks[:-1]:" in pl_src
+    assert "for off_c, ck_c, ag_c, _ in ag_chunks:" in pl_src
+    assert pl_src.index("_finish_stage2_routing(") < pl_src.index("hs_buf = jnp.empty(")
     b2_src = inspect.getsource(b2_mod.pallas_fused_b1_b2_wpool_quant)
     assert "sub_n = 2048 if use_bm256 else 1024" in b2_src
     assert "for k2 in range(0, sub_n, 256):" in b2_src
@@ -8797,6 +8798,220 @@ def test_w59_b2_subn1024_dus_eplb_import_and_pq7() -> None:
             hlo_pq7 = _lower_pipe("7")
             assert "_outfp8_s8" not in hlo_pq6
             assert "_outfp8_s8" in hlo_pq7
+    finally:
+        jax.clear_caches()
+        gc.collect()
+
+
+def test_w68_dus_after_routing_and_in_kernel_ag_dynamic_fp8() -> None:
+    """Verify pre-gmm-w68: (1) all DUS(ag_chunks) follow _finish_stage2_routing, and
+    (2) pallas_fused_b1_b2_wpool_quant + pipeline support in-kernel XOR1_AG under
+    dynamic per-row FP8 scales (GMM_PREQUANT_LHS_FP8=5, static_fp8_scale=0.0)."""
+    import gc
+    import inspect
+    import os
+    from unittest.mock import patch
+
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import (
+        kernel_b2 as b2_mod,
+        pipeline as pl_mod,
+    )
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    pl_src = inspect.getsource(pl_mod.fused_moe_full_bridge_and_ffn)
+    assert "for off_c, ck_c, ag_c, _ in ag_chunks[:-1]:" not in pl_src
+    assert pl_src.index("_finish_stage2_routing(") < pl_src.index("hs_buf = jnp.empty(")
+
+    try:
+        topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+        mesh = Mesh(np.array(topo.devices), ("model",))
+        ep_sz = len(topo.devices)
+        sh_r = NamedSharding(mesh, P())
+        sh_m0 = NamedSharding(mesh, P("model", None))
+        sd = jax.ShapeDtypeStruct
+
+        with (
+            patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            t_loc = 1024  # 8 steps -> ag_waves=(3,2,2,1)
+            b2_args = (
+                sd((ep_sz * t_loc, 8192), jnp.bfloat16, sharding=sh_m0),
+                sd((ep_sz * t_loc, 8192), jnp.float32, sharding=sh_m0),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+                sd((8192, 256), jnp.bfloat16, sharding=sh_r),
+                sd((256,), jnp.float32, sharding=sh_r),
+                sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((4096,), jnp.float32, sharding=sh_r),
+                sd((4096,), jnp.bfloat16, sharding=sh_r),
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM": "1",
+                },
+            ):
+                jax.clear_caches()
+                hlo_dyn = (
+                    jax.jit(
+                        jax.shard_map(
+                            lambda *xs: b2_mod.pallas_fused_b1_b2_wpool_quant(
+                                *xs,
+                                router_mode="bf16_hilo_pre",
+                                fp8_wpool=True,
+                                emit_fp8_gmm=True,
+                                static_fp8_scale=0.0,
+                                ag_axis_name="model",
+                            )[:2],
+                            mesh=mesh,
+                            in_specs=(P("model", None), P("model", None)) + (P(),) * 8,
+                            out_specs=(P(), P("model")),
+                            check_vma=False,
+                        )
+                    )
+                    .trace(*b2_args)
+                    .lower()
+                    .as_text("stablehlo")
+                )
+            assert "_outfp8_ag16_nw4" in hlo_dyn
+
+            # Full pipeline AOT lowering for fused mode under GMM_PREQUANT_LHS_FP8=5
+            pipe_env = {
+                "SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2": "4",
+                "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST": "1",
+                "SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM": "1",
+                "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS": "fused",
+                "SGLANG_TPU_MUSE_KERNEL_XOR1_AG_MOE": "2",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "5",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "0.0",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": "8",
+                "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "3",
+                "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+                "SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS": "4096",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU": "1",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_GATHER_2AHEAD": "6",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS": "4",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": "2",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_INTERLEAVE_RS": "12",
+                "SGLANG_TPU_MUSE_KERNEL_D_OPT": "3",
+                "SGLANG_TPU_MUSE_KERNEL_D_TOK_TILE": "128",
+                "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "4096",
+                "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+                "SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "1",
+                "SGLANG_TPU_MUSE_KERNEL_ROUTING_NATIVE_PACK": "1",
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_CHIPMATE_REBALANCE": "0",
+            }
+            sh_m = NamedSharding(mesh, P("model"))
+            pipe_args = (
+                sd((ep_sz * t_loc, 8192), jnp.bfloat16, sharding=sh_m0),
+                sd((ep_sz * t_loc, 8192), jnp.float32, sharding=sh_m0),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+                sd((8192, 256), jnp.bfloat16, sharding=sh_r),
+                sd((256,), jnp.float32, sharding=sh_r),
+                sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((4096,), jnp.float32, sharding=sh_r),
+                sd((4096,), jnp.bfloat16, sharding=sh_r),
+                sd((256, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((256, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((256, 8, 8192), jnp.bfloat16, sharding=sh_m),
+                sd((256, 8, 4096), jnp.bfloat16, sharding=sh_m),
+                sd((4096,), jnp.bfloat16, sharding=sh_r),
+                sd((ep_sz,), jnp.int32, sharding=sh_m),
+                sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+            )
+            in_sp = (
+                P("model", None),
+                P("model", None),
+                *((P(),) * 8),
+                *((P("model"),) * 4),
+                P(),
+                P("model"),
+                *((P(),) * 6),
+            )
+            with patch.dict(os.environ, pipe_env):
+                jax.clear_caches()
+                hlo_pipe = (
+                    jax.jit(
+                        jax.shard_map(
+                            lambda *xs: pl_mod.fused_moe_full_bridge_and_ffn(
+                                *xs,
+                                mesh=mesh,
+                                router_mode="bf16_hilo_pre",
+                                b2_layout="nstream",
+                                b2_two_half=True,
+                                b2_deq0_first=True,
+                                hoist_routing=True,
+                                d_layout="4slab",
+                                d_tok_tile=128,
+                                d_fp8_unpool=True,
+                                in_shard_map=True,
+                                b2_deq0_new_buffer=True,
+                            ),
+                            mesh=mesh,
+                            in_specs=in_sp,
+                            out_specs=(P("model", None),) * 4,
+                            check_vma=False,
+                        )
+                    )
+                    .trace(*pipe_args)
+                    .lower()
+                    .as_text("stablehlo")
+                )
+            assert "_outfp8_ag16_nw4" in hlo_pipe
+
+            # Dynamic mode-5 with B2_PIPE_CHUNKS=auto on EP=16 must stay on pipe chunks.
+            auto_env = dict(pipe_env, SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS="auto")
+            with patch.dict(os.environ, auto_env):
+                jax.clear_caches()
+                hlo_auto = (
+                    jax.jit(
+                        jax.shard_map(
+                            lambda *xs: pl_mod.fused_moe_full_bridge_and_ffn(
+                                *xs,
+                                mesh=mesh,
+                                router_mode="bf16_hilo_pre",
+                                b2_layout="nstream",
+                                b2_two_half=True,
+                                b2_deq0_first=True,
+                                hoist_routing=True,
+                                d_layout="4slab",
+                                d_tok_tile=128,
+                                d_fp8_unpool=True,
+                                in_shard_map=True,
+                                b2_deq0_new_buffer=True,
+                            ),
+                            mesh=mesh,
+                            in_specs=in_sp,
+                            out_specs=(P("model", None),) * 4,
+                            check_vma=False,
+                        )
+                    )
+                    .trace(*pipe_args)
+                    .lower()
+                    .as_text("stablehlo")
+                )
+            assert "_outfp8_ag16_nw4" not in hlo_auto
     finally:
         jax.clear_caches()
         gc.collect()
