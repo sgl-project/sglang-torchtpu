@@ -343,6 +343,29 @@ class TestPlanWaves(CustomTestCase):
                 wave.units_of(1), list(range(wave.start + 1, wave.stop, 2))
             )
 
+    def test_the_output_rank_takes_the_free_slots(self):
+        # 1344x768x124 on 8 ranks: the last wave's 4 free slots take a unit of
+        # waves 1-4 from the output rank (25 -> 21 units); 4 and 2 ranks have
+        # no free slot. No wave gets wider and every clip completes in its wave.
+        def completing(waves, tiles):
+            ends = range(tiles - 1, waves[-1].stop, tiles)
+            return [next(i for i, w in enumerate(waves) if e < w.stop) for e in ends]
+
+        for num_units, tiles, world in ((196, 28, 8), (196, 28, 4), (18, 9, 4)):
+            base = hd.plan_waves(num_units, tiles, world)
+            for out_rank in (0, world - 1):
+                waves = hd.plan_waves(num_units, tiles, world, out_rank)
+                self._check_cover(waves, num_units, world)
+                widths = [max(w.counts) for w in waves]
+                self.assertEqual(widths, [max(w.counts) for w in base])
+                self.assertEqual(completing(waves, tiles), completing(base, tiles))
+        waves = hd.plan_waves(196, 28, 8, 3)
+        self.assertEqual([w.stop - w.start for w in waves], [32, 31, 31, 31, 31, 40])
+        self.assertEqual([w.counts[3] for w in waves], [4, 3, 3, 3, 3, 5])
+        self.assertEqual(hd.plan_waves(196, 28, 4, 0), hd.plan_waves(196, 28, 4))
+        # Waves 1 and 2 giving up a unit would move clip 3's end to wave 3.
+        self.assertEqual(hd.plan_waves(30, 6, 4, 0), hd.plan_waves(30, 6, 4))
+
     def test_rejects_what_cannot_be_dealt(self):
         with self.assertRaises(ValueError):
             hd.plan_waves(10, 3, 1)
@@ -579,6 +602,11 @@ def _encoded_frames():
         yield written
 
 
+def _copy_each_chunk():
+    """A host copy per converted chunk: the writer runs during the decode."""
+    return patch.object(entry_utils, "_HOST_VIDEO_COPY_BYTES", 1)
+
+
 def _save_like_worker(batch, output_batch):
     """GPUWorker._save_output_paths: nothing to save once the stage wrote the
     file, else the worker's save_outputs."""
@@ -678,12 +706,20 @@ class TestDecodeStage(StageCase):
         )
 
     def test_flat_schedule_is_identical(self):
-        with _encoded_frames() as written:
+        out_ranks, plan_waves = [], hd.plan_waves
+
+        def record(*args):
+            out_ranks.append(args[3])
+            return plan_waves(*args)
+
+        with _encoded_frames() as written, patch.object(hd, "plan_waves", record):
             run = self.run_world(True, "flat.mp4")
         self.assert_streamed(run)
         # The encoder took the frames the worker saves, each once, in order.
         stock_frames = self.stock.outputs[0][0].output[0]
         self.assertTrue(torch.equal(torch.cat(written, dim=1), stock_frames))
+        # Every rank planned the waves with rank 0 as the MP4's writer.
+        self.assertEqual(out_ranks, [0] * self.world)
 
     def test_padded_last_clip_and_cropped_canvas_are_identical(self):
         torch.manual_seed(10)
@@ -709,7 +745,10 @@ class TestDecodeStage(StageCase):
             yield next(frames(encoder))
             raise OSError("planted writer failure")
 
-        with patch.object(entry_utils.HostVideoEncoder, "_frames", fail_after_a_frame):
+        with (
+            patch.object(entry_utils.HostVideoEncoder, "_frames", fail_after_a_frame),
+            _copy_each_chunk(),
+        ):
             run = self.run_world(True, "writer_fail.mp4")
         # Rank 0 finished the frames after the decode and the worker saved them.
         self.assertIsNotNone(run.outputs[0][0].output)
@@ -726,6 +765,7 @@ class TestDecodeStage(StageCase):
         with (
             patch.object(klvae.AutoencoderKL, "_write_frames", fail_at_the_end),
             _encoded_frames() as written,
+            _copy_each_chunk(),
         ):
             run = self.run_world(True, "late_fail.mp4")
         self.assertTrue(written)  # the encode had started
