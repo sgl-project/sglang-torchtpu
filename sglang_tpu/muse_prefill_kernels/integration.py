@@ -97,6 +97,7 @@ class _Ops(NamedTuple):
     # Wave-16 rank-symmetric L61-pruned MoE entry/exit (prevents per-rank XLA DCE when chunks_128=(128,)).
     l61_moe_in: object = None
     l61_moe_out: object = None
+    l61_moe_out_256: object = None
     # Wave-65 pre-short-w18 NoPE fast-path Ulysses ops (has_rope=False on rotary_emb is None layers).
     a1_ulysses_qkv_chunk_nope: object = None
     a1_ulysses_qkv_chunk_fp8_nope: object = None
@@ -1313,18 +1314,28 @@ def _ops(
 
     l61_moe_in_op = None
     l61_moe_out_op = None
+    l61_moe_out_256_op = None
     if l61_prune:
         import jax.numpy as jnp
         from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1
 
         def _l61_moe_in_body(
-            attn_128: jax.Array, res_128: jax.Array
+            attn_in: jax.Array, res_in: jax.Array
         ) -> tuple[jax.Array, jax.Array]:
             me = kernel_a1.pallas_axis_index_1d(_AXIS)[0]
+            if attn_in.shape[0] == 256:
+                r0_a, r1_a = attn_in[:128], attn_in[128:256]
+                r0_r, r1_r = res_in[:128], res_in[128:256]
+                zeros_a = jnp.zeros_like(r0_a)
+                zeros_r = jnp.zeros_like(r0_r)
+                return (
+                    jnp.where(me == 0, r0_a, jnp.where(me == 1, r1_a, zeros_a)),
+                    jnp.where(me == 0, r0_r, jnp.where(me == 1, r1_r, zeros_r)),
+                )
             is_r0 = me == 0
             return (
-                jnp.where(is_r0, attn_128, jnp.zeros_like(attn_128)),
-                jnp.where(is_r0, res_128, jnp.zeros_like(res_128)),
+                jnp.where(is_r0, attn_in, jnp.zeros_like(attn_in)),
+                jnp.where(is_r0, res_in, jnp.zeros_like(res_in)),
             )
 
         l61_moe_in_sm = shard(_l61_moe_in_body, 2, 2)
@@ -1346,8 +1357,21 @@ def _ops(
         def l61_moe_out(moe_out_shard: jax.Array) -> jax.Array:
             return l61_moe_out_sm(moe_out_shard)
 
+        def _l61_moe_out_256_body(moe_out_shard: jax.Array) -> jax.Array:
+            me = kernel_a1.pallas_axis_index_1d(_AXIS)[0]
+            zeros = jnp.zeros_like(moe_out_shard)
+            part0 = jnp.where(me == 0, moe_out_shard, zeros)
+            part1 = jnp.where(me == 1, moe_out_shard, zeros)
+            return lax.psum(jnp.concatenate([part0, part1], axis=0), _AXIS)
+
+        l61_moe_out_256_sm = shard(_l61_moe_out_256_body, 1, 1)
+
+        def l61_moe_out_256(moe_out_shard: jax.Array) -> jax.Array:
+            return l61_moe_out_256_sm(moe_out_shard)
+
         l61_moe_in_op = export("l61_moe_in", l61_moe_in, 2, 2)
         l61_moe_out_op = export("l61_moe_out", l61_moe_out, 1, 1)
+        l61_moe_out_256_op = export("l61_moe_out_256", l61_moe_out_256, 1, 1)
 
     a1_body = _a1_body(
         h_q_local,
@@ -2946,6 +2970,7 @@ def _ops(
         a1_ulysses_full_2d_fp8=a1_ulysses_full_2d_fp8_op,
         l61_moe_in=l61_moe_in_op,
         l61_moe_out=l61_moe_out_op,
+        l61_moe_out_256=l61_moe_out_256_op,
         a1_ulysses_qkv_chunk_nope=a1_ulysses_qkv_chunk_nope_op,
         a1_ulysses_qkv_chunk_fp8_nope=a1_ulysses_qkv_chunk_fp8_nope_op,
         a1_ulysses_full_nope=a1_ulysses_full_nope_op,
@@ -4082,6 +4107,8 @@ class MusePrefillKernels(torch.nn.Module):
         use_agd_out = (
             self.a1_ag_under_d or (chunk_metas is not None)
         ) and self.a1_variant != "v10_sp"
+        l61_bs = exit_last_index.shape[0] if exit_last_index is not None else 0
+        l61_pad_bs = 128 if l61_bs <= 128 else 256
         use_l61_prune = (
             getattr(self, "l61_prune", False)
             and exit_last_index is not None
@@ -4089,8 +4116,9 @@ class MusePrefillKernels(torch.nn.Module):
             and self.a1_rpa_layout
             and not self.debug_compare
             and not self.eplb_calib_active
-            and t_total > 128
-            and exit_last_index.shape[0] <= 128
+            and l61_bs <= 256
+            and (l61_bs <= 128 or self.tp_size >= 2)
+            and t_total > l61_pad_bs
             and hasattr(get_attn_backend(), "write_kv_only")
         )
         for offset, weights in enumerate(self.weights):
@@ -4297,10 +4325,11 @@ class MusePrefillKernels(torch.nn.Module):
         a1_extra = (valid_tokens,) if self._a1_skip else ()
         q_size = attn.num_heads * 64
         bs = exit_last_index.shape[0]
+        pad_bs = 128 if bs <= 128 else 256
         ext_lens = forward_batch.extend_seq_lens
         active = ext_lens > 0
         eff_idx = torch.where(active, exit_last_index, 0).clamp(0, t_total - 1)
-        idx_128 = torch.nn.functional.pad(eff_idx.long(), (0, 128 - bs))
+        idx_128 = torch.nn.functional.pad(eff_idx.long(), (0, pad_bs - bs))
         q_tok_dim = 1 if self.a1_rpa_layout else 0
         if self.a1_variant == "v10_sp":
             q_pruned, gate_pruned, kv_pruned = self._l61_pruned_ulysses_v10_attn_inputs(
@@ -4322,6 +4351,7 @@ class MusePrefillKernels(torch.nn.Module):
                 inv_cm_perm=inv_cm_perm,
                 trap_ctx=trap_ctx,
                 layer_idx=layer_idx,
+                pad_bs=pad_bs,
             )
         elif chunk_metas is not None and chunks is not None and rope_chunks is not None:
             if isinstance(attn_in, tuple):
@@ -4460,7 +4490,7 @@ class MusePrefillKernels(torch.nn.Module):
             0.0,
         )
         residual_bs = self.ops.sum_stream(local_rows)
-        residual_128 = torch.nn.functional.pad(residual_bs, (0, 0, 0, 128 - bs))
+        residual_128 = torch.nn.functional.pad(residual_bs, (0, 0, 0, pad_bs - bs))
 
         md = be.forward_metadata
         zero_i32 = md.kv_lens.new_zeros((1,), dtype=torch.int32)
@@ -4478,6 +4508,7 @@ class MusePrefillKernels(torch.nn.Module):
             swa_page_indices=md.swa_page_indices,
             swa_group_page_indices=md.swa_group_page_indices,
             distribution=dist_pruned,
+            decode_pruned=True,
         )
         out_128 = be.forward_prepared(
             q_pruned, kv_pruned, attn.attn, forward_batch, chunk_meta=pruned_meta
@@ -4487,8 +4518,8 @@ class MusePrefillKernels(torch.nn.Module):
         attn_proj = attn._forward_o_proj(gated, forward_batch)
         if trap_ctx is not None:
             l61_mask = (
-                torch.arange(128, device=out_128.device) < bs
-            ) & torch.nn.functional.pad(active, (0, 128 - bs))
+                torch.arange(pad_bs, device=out_128.device) < bs
+            ) & torch.nn.functional.pad(active, (0, pad_bs - bs))
             l61_orig = idx_128.to(torch.int32)
             _record_nan_trap(trap_ctx, layer_idx, 2, ((out_128, 0),), l61_mask, l61_orig)
             _record_nan_trap(trap_ctx, layer_idx, 3, ((attn_proj, 0),), l61_mask, l61_orig)
@@ -4504,8 +4535,8 @@ class MusePrefillKernels(torch.nn.Module):
             is_fp8_expert = experts.w13_weight.dtype == torch.float8_e4m3fn
             t_shard_moe = 128
             valid_mask_128 = (
-                (torch.arange(128, device=attn_proj.device) < bs)
-                & torch.nn.functional.pad(active, (0, 128 - bs))
+                (torch.arange(pad_bs, device=attn_proj.device) < bs)
+                & torch.nn.functional.pad(active, (0, pad_bs - bs))
             ).unsqueeze(1)
             attn_128 = torch.where(valid_mask_128, attn_proj, 0)
             chunks_128 = (
@@ -4515,9 +4546,11 @@ class MusePrefillKernels(torch.nn.Module):
             )
             l61_moe_in = getattr(self.ops, "l61_moe_in", None)
             l61_moe_out = getattr(self.ops, "l61_moe_out", None)
+            l61_moe_out_256 = getattr(self.ops, "l61_moe_out_256", None)
+            out_l61_op = l61_moe_out if pad_bs == 128 else l61_moe_out_256
             use_l61_spmd = (
                 l61_moe_in is not None
-                and l61_moe_out is not None
+                and out_l61_op is not None
                 and len(chunks_128) == 1
             )
             inv_128 = None
@@ -4526,10 +4559,10 @@ class MusePrefillKernels(torch.nn.Module):
             else:
                 t_total_moe = t_shard_moe * self.tp_size
                 attn_pad = torch.nn.functional.pad(
-                    attn_128, (0, 0, 0, t_total_moe - 128)
+                    attn_128, (0, 0, 0, t_total_moe - pad_bs)
                 )
                 res_pad = torch.nn.functional.pad(
-                    residual_128, (0, 0, 0, t_total_moe - 128)
+                    residual_128, (0, 0, 0, t_total_moe - pad_bs)
                 )
                 if len(chunks_128) > 1:
                     perm_128 = self._cm_perm_tensor(
@@ -4588,7 +4621,7 @@ class MusePrefillKernels(torch.nn.Module):
                 is_fp8_expert=is_fp8_expert, gather_next=False
             )(*moe_args_61, *vt_61, *self._moe_topk_prune_arg(layer_idx))
             if use_l61_spmd:
-                out_l61 = l61_moe_out(moe_out_shard)[:bs]
+                out_l61 = out_l61_op(moe_out_shard)[:bs]
             else:
                 out_idx = torch.arange(bs, device=moe_out_shard.device)
                 if inv_128 is not None:
@@ -5542,6 +5575,7 @@ class MusePrefillKernels(torch.nn.Module):
         inv_cm_perm,
         trap_ctx=None,
         layer_idx: int = -1,
+        pad_bs: int = 128,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Writes KV & gathers pruned L61 `(q_pruned, gate_pruned, kv_pruned)` for `v10_sp`."""
         (
@@ -5669,7 +5703,7 @@ class MusePrefillKernels(torch.nn.Module):
         gate_bs_full = self.ops.sum_stream(local_gate_rows)
         gate_pruned = torch.nn.functional.pad(
             gate_bs_full[:, self.tp_rank * q_size : (self.tp_rank + 1) * q_size],
-            (0, 0, 0, 128 - bs),
+            (0, 0, 0, pad_bs - bs),
         )
         return q_pruned, gate_pruned, kv_pruned
 
