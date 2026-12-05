@@ -579,6 +579,11 @@ def _encoded_frames():
         yield written
 
 
+def _copy_each_chunk():
+    """A host copy per converted chunk: the writer runs during the decode."""
+    return patch.object(entry_utils, "_HOST_VIDEO_COPY_BYTES", 1)
+
+
 def _save_like_worker(batch, output_batch):
     """GPUWorker._save_output_paths: nothing to save once the stage wrote the
     file, else the worker's save_outputs."""
@@ -709,7 +714,10 @@ class TestDecodeStage(StageCase):
             yield next(frames(encoder))
             raise OSError("planted writer failure")
 
-        with patch.object(entry_utils.HostVideoEncoder, "_frames", fail_after_a_frame):
+        with (
+            patch.object(entry_utils.HostVideoEncoder, "_frames", fail_after_a_frame),
+            _copy_each_chunk(),
+        ):
             run = self.run_world(True, "writer_fail.mp4")
         # Rank 0 finished the frames after the decode and the worker saved them.
         self.assertIsNotNone(run.outputs[0][0].output)
@@ -726,6 +734,7 @@ class TestDecodeStage(StageCase):
         with (
             patch.object(klvae.AutoencoderKL, "_write_frames", fail_at_the_end),
             _encoded_frames() as written,
+            _copy_each_chunk(),
         ):
             run = self.run_world(True, "late_fail.mp4")
         self.assertTrue(written)  # the encode had started
