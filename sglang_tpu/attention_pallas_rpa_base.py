@@ -355,6 +355,25 @@ def _import_dcp_helpers():
     return get_dcp_lens
 
 
+def _check_draft_pool_unsharded(model_runner: "ModelRunner", dcp: int) -> None:
+    """A draft backend runs without DCP only over an unsharded draft pool: the
+    configurator widens it by the full DCP size exactly when the draft does not
+    execute DCP itself (draft_loc_space_scale)."""
+    from sglang.srt.mem_cache.kv_cache_configurator import draft_loc_space_scale
+
+    scale = draft_loc_space_scale(
+        hf_config=model_runner.model_config.hf_config,
+        use_mla_backend=model_runner.use_mla_backend,
+        dcp_size=dcp,
+    )
+    if scale != dcp:
+        raise ValueError(
+            "The TPU attention backends run a speculative draft without decode "
+            f"context parallelism, but this draft's KV pool is sharded over "
+            f"{dcp // scale} DCP ranks."
+        )
+
+
 def _check_dcp_kv_heads(*, layer: "RadixAttention", pool_kv_heads: int) -> None:
     """Refuse a layer whose K/V heads do not fit decode context parallelism.
 
@@ -617,6 +636,11 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
     # subclass that overrides forward_decode / forward_extend.
     runs_own_dcp_forward: ClassVar[bool] = False
 
+    # True for a subclass whose DCP forward runs TARGET_VERIFY batches on the
+    # metadata built here (global lengths counting the verify rows); the base
+    # DCP metadata refuses verify for every other backend.
+    runs_dcp_target_verify: ClassVar[bool] = False
+
     # The torch custom op exposes KV updates as an in-place mutation, so syncing
     # model outputs during TPU precompile is enough to execute the graph.
     requires_kv_sync_after_compile = False
@@ -656,10 +680,20 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         parallel = get_parallel()
         pcp_ring = current_platform.pcp_ring_enabled()
         self._dcp = parallel.attn_dcp_size
+        if self._dcp > 1 and model_runner.is_draft_worker:
+            _check_draft_pool_unsharded(model_runner, self._dcp)
+            # The draft does not join the DCP group: its pool is unsharded and
+            # spans the allocator's widened locs (KVCacheConfigurator
+            # loc_space_scale), paged at page_size on TPU
+            # (dcp_draft_pool_uses_token_pages).
+            self._dcp = 1
         # Distinct query-head blocks across the stripe group (1 or its size).
-        self._dcp_rank, self._dcp_group, self._dcp_head_blocks = dcp_stripe_group(
-            parallel, pcp_ring=pcp_ring
-        )
+        if self._dcp > 1:
+            self._dcp_rank, self._dcp_group, self._dcp_head_blocks = dcp_stripe_group(
+                parallel, pcp_ring=pcp_ring
+            )
+        else:
+            self._dcp_rank, self._dcp_group, self._dcp_head_blocks = 0, None, 1
         self._page_stride = self.page_size * self._dcp
         self._dcp_rank_tensor: torch.Tensor | None = None
         self._dcp_op = None
@@ -1167,16 +1201,15 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         Under DCP ``kv_lens`` becomes this rank's shard of each sequence and the
         page table is read at the widened logical page stride.
         """
-        if self._dcp > 1 and forward_batch.forward_mode not in (
-            ForwardMode.DECODE,
-            ForwardMode.EXTEND,
-            ForwardMode.MIXED,
-        ):
+        dcp_modes = (ForwardMode.DECODE, ForwardMode.EXTEND, ForwardMode.MIXED)
+        if self.runs_dcp_target_verify:
+            dcp_modes += (ForwardMode.TARGET_VERIFY,)
+        if self._dcp > 1 and forward_batch.forward_mode not in dcp_modes:
             raise ValueError(
                 "Decode context parallelism supports plain decode, extend and "
-                f"mixed batches only; got {forward_batch.forward_mode.name}. "
-                "Speculative decoding and split prefill are not "
-                "supported on the TPU DCP path."
+                "mixed batches (and target verify on the sparse MLA backend) "
+                f"only; got {forward_batch.forward_mode.name}. Split prefill is "
+                "not supported on the TPU DCP path."
             )
 
         kv_len_bump = 0
@@ -1230,6 +1263,9 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         seq_lens_host: torch.Tensor | None = None
         ext_host: torch.Tensor | None = None
         if self._dcp > 1:
+            # Device lengths of a verify batch (committed + verify rows), as the
+            # unsharded path uses them; kv_lens is rebound to the stripe below.
+            verify_kv_lens = kv_lens
             # The kernel derives the global query position of a local key from
             # the unsharded lengths, so it needs them alongside the shard.
             # seq_lens_cpu holds the live rows only; the bucket's padding rows
@@ -1238,6 +1274,10 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 list(seq_lens_cpu) if isinstance(seq_lens_cpu, list) else seq_lens_cpu,
                 dtype=torch.int64,
             )[:bs]
+            if forward_batch.forward_mode.is_target_verify():
+                # seq_lens excludes the verify rows; the global length counts
+                # them, as kv_lens does without DCP.
+                seq_lens_host = seq_lens_host + kv_len_bump
             live = seq_lens_host.numel()
             ext_host = (
                 torch.tensor(query_lens[:live], dtype=torch.int64)
@@ -1284,7 +1324,16 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 return out.to(device, non_blocking=True)
 
             kv_lens = _padded(self._dcp_lens(target_host))
-            dcp_kv_lens_global = _padded(target_global)
+            if forward_batch.forward_mode.is_target_verify():
+                # A verify batch's host seq_lens are a bound, not the committed
+                # lengths: they already count the verify rows and, under overlap
+                # scheduling, may run ahead by host_len_slack. Writes and causal
+                # extents need the exact lengths, so take the device ones.
+                dcp_kv_lens_global = torch.where(
+                    forward_batch.seq_lens > 0, verify_kv_lens, 0
+                ).to(torch.int32)
+            else:
+                dcp_kv_lens_global = _padded(target_global)
             dcp_rank = self._dcp_rank_tensor
 
         req_pool_indices = forward_batch.req_pool_indices_cpu
