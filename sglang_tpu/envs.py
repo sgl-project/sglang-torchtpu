@@ -605,6 +605,10 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_DECODE_D1_LARGE_BATCH_FREE = EnvBool(False)
     # Opt-in load-aware rank-capped FREE tail shedding ("<cap>:<tail_rows>:<tail_w>", e.g. "11:2:0.32").
     SGLANG_TPU_MUSE_DECODE_FREE_RANK_CAP = EnvStr("")
+    # Opt-in bucket-boundary Tile-Snap pruning ("<snap_rows>:<max_w>:<min_slot>:<max_drop>:<strag_ratio>",
+    # e.g. "6:0.16:5:8:1.05"; "" = off). Snaps boundary experts (17.. -> 16, 33.. -> 32, 65.. -> 64)
+    # on straggler ranks down a bucket while leaving non-boundary experts 100% untouched.
+    SGLANG_TPU_MUSE_DECODE_TILE_SNAP = EnvStr("")
     SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128 = EnvBool(False)
     # Minimum batch size where SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8 activates W4A8
     # (default 256 preserves decode B<=128 BF16; set 64 or 128 to opt into W4A8 decode).
@@ -616,6 +620,10 @@ class TpuEnvs:
     # "" = K256 per-block; "perrow" = 1 scale/row on x + 0-sc_h with exact eff_eps RMSNorm;
     # "statx" = static 4.0/448 x scale (or x_3d_fp8_scale) + 0-sc_h with exact eff_eps.
     SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE = EnvStr("")
+    # Opt-in 0-extra-VMEM static-FP8 GMM2 activation scale S_g2 when LHS_FP8=1 (e.g. 4.0 or 2.0;
+    # 0.0 = off). Direct-writes static FP8 into act_2d_buf.bitcast(fp8), skipping _prequant_lhs_row
+    # and applying exact eff_eps = 1e-8 * S_g2^2 in post_expert_norm.
+    SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_FP8_GMM2_SCALE = EnvFloat(0.0)
     # Muse Wave-7B: allow DECODE_REPLICA_SLOTS > 0 alongside PREFILL_EPLB_STATS_PATH when
     # PrefillEplbManager._refresh_decode_replicas keeps _fused_decode_rep_* synchronized.
     SGLANG_TPU_MUSE_KERNEL_DECODE_SYNC_PREFILL_EPLB = EnvBool(False)

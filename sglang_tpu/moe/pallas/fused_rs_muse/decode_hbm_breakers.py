@@ -269,6 +269,53 @@ def scale_free_rank_cap_for_batch(
     return min(e_per_owner, max(rank_cap, scaled_cap)), scaled_rows
 
 
+def parse_tile_snap_spec(
+    spec: str | None = None,
+) -> tuple[int, float, int, int, float]:
+    """Parse ``SGLANG_TPU_MUSE_DECODE_TILE_SNAP`` -> ``(snap_rows, max_w, min_slot, max_drop, strag_ratio)``.
+
+    Format:
+      - ``""`` / ``"0"`` / ``"off"`` -> ``(0, 0.0, 5, 0, 0.0)`` (disabled)
+      - ``"<rows>[:<max_w>[:<min_slot>[:<max_drop>[:<strag_ratio>]]]]"``
+        Defaults: ``max_w=0.16``, ``min_slot=5``, ``max_drop=rows+2``, ``strag_ratio=1.05``.
+        Pass ``strag_ratio=0`` for global (non-straggler-gated) bucket snapping.
+    """
+    raw = (
+        str(_env_raw("SGLANG_TPU_MUSE_DECODE_TILE_SNAP", ""))
+        if spec is None
+        else str(spec)
+    ).strip().lower()
+    if not raw or raw in ("0", "false", "no", "off", "none"):
+        return 0, 0.0, 5, 0, 0.0
+    parts = [p.strip() for p in raw.split(":")]
+    snap_rows = max(0, int(parts[0])) if parts[0] else 0
+    if snap_rows <= 0:
+        return 0, 0.0, 5, 0, 0.0
+    max_w = float(parts[1]) if (len(parts) >= 2 and parts[1]) else 0.16
+    min_slot = max(1, min(7, int(parts[2]))) if (len(parts) >= 3 and parts[2]) else 5
+    max_drop = (
+        max(snap_rows, int(parts[3]))
+        if (len(parts) >= 4 and parts[3])
+        else (snap_rows + 2)
+    )
+    strag_ratio = (
+        max(0.0, float(parts[4])) if (len(parts) >= 5 and parts[4]) else 1.05
+    )
+    return snap_rows, max(0.0, max_w), min_slot, max_drop, strag_ratio
+
+
+def scale_tile_snap_for_batch(
+    snap_rows: int,
+    max_drop: int,
+    batch_size: int,
+) -> tuple[int, int]:
+    """Gate bucket-boundary Tile-Snap cleanly off below ``B=64``."""
+    if snap_rows <= 0 or batch_size < 64:
+        return 0, 0
+    eff_md = max(int(snap_rows), int(max_drop)) if max_drop > 0 else (int(snap_rows) + 2)
+    return int(snap_rows), eff_md
+
+
 def scale_free_expert_for_batch(
     free_rows: int,
     free_min_slot: int,

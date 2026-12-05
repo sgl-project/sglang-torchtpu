@@ -10169,6 +10169,244 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
         np.testing.assert_array_equal(np.asarray(gd), np.asarray(gs))
         np.testing.assert_array_equal(np.asarray(ud), np.asarray(us))
 
+    def test_w61_tile_snap_and_static_fp8_gmm2(self):
+        """Verify dec-moe-w61: Tile-Snap routing parity (CPU Interpret) & 0-VMEM static-FP8 GMM2."""
+        import dataclasses
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, PartitionSpec as P
+        from sglang_tpu.moe.pallas.fused_rs_muse import (
+            decode_hbm_breakers as dhb,
+            fused_decode_routing as fdr,
+            fused_decode_sparse as v1_mod,
+        )
+
+        # 1. Spec parsing & batch gating.
+        self.assertEqual(dhb.parse_tile_snap_spec(""), (0, 0.0, 5, 0, 0.0))
+        self.assertEqual(dhb.parse_tile_snap_spec("off"), (0, 0.0, 5, 0, 0.0))
+        self.assertEqual(dhb.parse_tile_snap_spec("6"), (6, 0.16, 5, 8, 1.05))
+        self.assertEqual(
+            dhb.parse_tile_snap_spec("6:0.16:5:8:1.05"), (6, 0.16, 5, 8, 1.05)
+        )
+        self.assertEqual(dhb.parse_tile_snap_spec("4:0.14:5:6:0"), (4, 0.14, 5, 6, 0.0))
+        self.assertEqual(dhb.scale_tile_snap_for_batch(6, 8, 32), (0, 0))
+        self.assertEqual(dhb.scale_tile_snap_for_batch(6, 8, 64), (6, 8))
+        self.assertEqual(dhb.scale_tile_snap_for_batch(6, 8, 256), (6, 8))
+
+        # 2. Default-off invariance + opt-in TpuEnvs propagation.
+        base_env = {"SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4"}
+        with mock.patch.dict(os.environ, base_env, clear=True):
+            c0 = v1_mod.default_sparse_decode_config(256, 8, 512)
+            self.assertEqual(c0.tile_snap_rows, 0)
+            self.assertEqual(c0.tile_snap_w, 0.0)
+            self.assertEqual(c0.gmm2_stat_fp8_scale, 0.0)
+        w61_env = {
+            **base_env,
+            "SGLANG_TPU_MUSE_DECODE_TILE_SNAP": "6:0.16:5:8:1.05",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "statx",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_FP8_GMM2_SCALE": "4.0",
+        }
+        with mock.patch.dict(os.environ, w61_env, clear=True):
+            c_on = v1_mod.default_sparse_decode_config(256, 8, 512)
+            self.assertEqual(c_on.tile_snap_rows, 6)
+            self.assertAlmostEqual(c_on.tile_snap_w, 0.16)
+            self.assertEqual(c_on.tile_snap_min_slot, 5)
+            self.assertEqual(c_on.tile_snap_max_drop, 8)
+            self.assertAlmostEqual(c_on.tile_snap_strag_ratio, 1.05)
+            self.assertAlmostEqual(c_on.gmm2_stat_fp8_scale, 4.0)
+            # Disabled below B=64 for Tile-Snap and when LHS_FP8=0 for gmm2_stat_fp8_scale.
+            c_b32 = v1_mod.default_sparse_decode_config(32, 8, 512)
+            self.assertEqual(c_b32.tile_snap_rows, 0)
+            self.assertEqual(c_b32.gmm2_stat_fp8_scale, 0.0)
+
+        # 3. Exact 0-ULP Tile-Snap routing parity: route_weights vs Pallas fast & fallback (CPU Interpret).
+        rng = np.random.default_rng(6101)
+        b_tok, e_tot, ep = 256, 256, 8
+        e_loc = e_tot // ep
+        # Construct skewed logits/bias with boundary experts at 17..22 and 33..38.
+        bias_np = np.linspace(-0.8, 0.8, e_tot, dtype=np.float32)
+        logits_np = rng.normal(0.0, 1.1, size=(b_tok, e_tot)).astype(np.float32)
+        logits_j = jnp.asarray(logits_np, jnp.bfloat16)
+        bias_j = jnp.asarray(bias_np.reshape(1, e_tot), jnp.float32)
+        w_base = np.asarray(fdr.route_weights(logits_j, bias_j, num_owners=ep))
+        c_base = (w_base > 0).sum(axis=0)
+
+        for strag_ratio in (0.0, 1.05):
+            w_ref = np.asarray(
+                fdr.route_weights(
+                    logits_j,
+                    bias_j,
+                    num_owners=ep,
+                    tile_snap_rows=6,
+                    tile_snap_w=0.18,
+                    tile_snap_min_slot=5,
+                    tile_snap_max_drop=10,
+                    tile_snap_strag_ratio=strag_ratio,
+                    tile_snap_tile_m=64,
+                )
+            )
+            c_ref = (w_ref > 0).sum(axis=0).astype(np.int32)
+            # Verify snapping fired and preserved >= min_slot active experts per token.
+            self.assertGreater(int((c_ref < c_base).sum()), 0)
+            self.assertGreaterEqual(int((w_ref > 0).sum(axis=1).min()), 5)
+            if strag_ratio > 0.0:
+                # Non-straggler owners (below mean tile units) must have zero snapped experts.
+                def _tunits(cnt):
+                    pos = cnt > 0
+                    ft = np.where(pos, (cnt - 1) // 64, 0)
+                    st = np.where(pos, cnt - ft * 64, 0)
+                    return ft * 4 + np.where(st == 0, 0, np.where(st <= 16, 1, np.where(st <= 32, 2, 4)))
+
+                owner_u = _tunits(c_base).reshape(ep, e_loc).sum(axis=1)
+                low_owners = np.where(owner_u <= strag_ratio * owner_u.mean())[0]
+                for ow in low_owners:
+                    sl = slice(ow * e_loc, (ow + 1) * e_loc)
+                    np.testing.assert_array_equal(c_ref[sl], c_base[sl])
+
+            for rfast in (True, False):
+                def _run_rtr(owner_idx, _rf=rfast, _sr=strag_ratio):
+                    scratch_shapes = list(fdr.routing_scratch_shapes(b_tok, e_tot)) + [
+                        pltpu.SemaphoreType.DMA((1,))
+                    ]
+
+                    def _kern(lg_r, bi_r, me_r, out_cnt, out_pk, *sc_refs):
+                        sc = fdr.RoutingScratch(*sc_refs[:-1])
+                        dma_sem = sc_refs[-1]
+                        fdr.route_topk_and_counts_in_kernel(
+                            lg_r,
+                            bi_r,
+                            sc,
+                            dma_sem.at[0],
+                            my_owner=me_r[0],
+                            e_per_owner=e_loc,
+                            replica_tile_m=64,
+                            route_fast=_rf,
+                            tile_snap_rows=6,
+                            tile_snap_w=0.18,
+                            tile_snap_min_slot=5,
+                            tile_snap_max_drop=10,
+                            tile_snap_strag_ratio=_sr,
+                        )
+                        out_cnt[0, :] = sc.counts_vmem[0, :]
+                        out_pk[...] = sc.route_pack_vmem[...]
+
+                    return pl.pallas_call(
+                        _kern,
+                        out_shape=(
+                            jax.ShapeDtypeStruct((1, e_tot), jnp.int32),
+                            jax.ShapeDtypeStruct((b_tok, 128), jnp.int32),
+                        ),
+                        grid_spec=pltpu.PrefetchScalarGridSpec(
+                            num_scalar_prefetch=0,
+                            grid=(1,),
+                            in_specs=[
+                                pl.BlockSpec(memory_space=pltpu.VMEM),
+                                pl.BlockSpec(memory_space=pltpu.VMEM),
+                                pl.BlockSpec(memory_space=pltpu.SMEM),
+                            ],
+                            out_specs=(
+                                pl.BlockSpec(memory_space=pltpu.VMEM),
+                                pl.BlockSpec(memory_space=pltpu.VMEM),
+                            ),
+                            scratch_shapes=tuple(scratch_shapes),
+                        ),
+                        interpret=pltpu.InterpretParams(
+                            detect_races=True, uninitialized_memory="nan"
+                        ),
+                    )(logits_j, bias_j, jnp.array([owner_idx], jnp.int32))
+
+                cnt_k, pk_k = _run_rtr(ep - 1)
+                np.testing.assert_array_equal(np.asarray(cnt_k[0]), c_ref)
+                # Verify packed per-token local weights match route_weights bit-closely.
+                pk_np = np.asarray(pk_k)
+                ow = ep - 1
+                for t in range(b_tok):
+                    lc = int(pk_np[t, 0])
+                    ref_local = w_ref[t, ow * e_loc : (ow + 1) * e_loc]
+                    self.assertEqual(lc, int((ref_local > 0).sum()))
+                    for j in range(lc):
+                        slot = int(pk_np[t, 1 + j])
+                        w_val = float(
+                            np.frombuffer(
+                                np.int32(pk_np[t, 16 + j]).tobytes(), dtype=np.float32
+                            )[0]
+                        )
+                        self.assertAlmostEqual(w_val, float(ref_local[slot]), places=5)
+
+        # 4. TPU7x AOT lowering check for 0-extra-VMEM static-FP8 GMM2 (S_g2=4.0)
+        #    and straggler Bucket-Boundary Tile-Snap in both stream3 and half_n.
+        from jax.experimental.topologies import get_topology_desc
+
+        tpu_devs = get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+        if len(tpu_devs) < 8:
+            self.skipTest("tpu7x:2x2x1 unavailable")
+        mesh = Mesh(
+            np.array(
+                sorted(
+                    tpu_devs,
+                    key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip),
+                )
+            ),
+            ("model",),
+        )
+        cfg_base = v1_mod.default_sparse_decode_config(256, 8, 512)
+        _s = jax.ShapeDtypeStruct
+        for tag, sb_v, wm, sg2, tsr in (
+            ("s3_sg2_ts", 512, "stream3", 4.0, 6),
+            ("hn_sg2", 512, "half_n", 4.0, 0),
+            ("s3k2_sg2", 256, "stream3_k2", 4.0, 0),
+        ):
+            cfg = dataclasses.replace(
+                cfg_base,
+                weight_mode=wm,
+                k512_chain=(sb_v == 512),
+                lhs_fp8=True,
+                lhs_fp8_mode="statx",
+                lhs_fp8_min_m=0,
+                gmm2_stat_fp8_scale=sg2,
+                tile_snap_rows=tsr,
+                tile_snap_w=0.16 if tsr else 0.0,
+                tile_snap_min_slot=5,
+                tile_snap_max_drop=8 if tsr else 0,
+                tile_snap_strag_ratio=1.05 if tsr else 0.0,
+            )
+            nqb_v = 4096 // sb_v
+            shapes = [
+                _s((1,), jnp.int32),
+                _s((256, 256), jnp.float32),
+                _s((1, 256), jnp.float32),
+                _s((256, 4096), jnp.bfloat16),
+                _s((32, 4096, 8192), jnp.float4_e2m1fn),
+                _s((32, nqb_v, 8192), jnp.bfloat16),
+                _s((32, 4096, 4096), jnp.float4_e2m1fn),
+                _s((32, nqb_v, 4096), jnp.bfloat16),
+                _s((1, 4096), jnp.bfloat16),
+            ]
+
+            def _call(*a, _c=cfg):
+                return v1_mod.fused_decode_sparse_from_logits(
+                    *a, ep=8, return_sharded=True, replica_cost_mode="tiles", config=_c,
+                )
+
+            comp = (
+                jax.jit(
+                    jax.shard_map(
+                        _call,
+                        mesh=mesh,
+                        in_specs=(P(),) * len(shapes),
+                        out_specs=P(),
+                        check_vma=False,
+                    )
+                )
+                .trace(*shapes)
+                .lower(lowering_platforms=("tpu",))
+                .compile()
+            )
+            self.assertIn("tpu_custom_call", comp.as_text(), f"failed AOT for {tag}")
+
 
 if __name__ == "__main__":
     unittest.main()
