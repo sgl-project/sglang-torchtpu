@@ -320,6 +320,128 @@ _STATIONARY_Q_V2_OPTS = frozenset(
 )
 
 
+def _u32_low_bytes_mask(keep_rows_u32):
+    """Per-u32-row bitmask keeping the first ``keep_rows_u32`` FP8 rows (0..32)."""
+    iota8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+    keep_b = jnp.clip(keep_rows_u32 - iota8 * 4, 0, 4).astype(jnp.uint32)
+    sh = (keep_b * jnp.uint32(8)) & jnp.uint32(31)
+    m_mid = (jnp.uint32(1) << sh) - jnp.uint32(1)
+    return jnp.where(
+        keep_b >= jnp.uint32(4),
+        jnp.uint32(0xFFFFFFFF),
+        jnp.where(keep_b == jnp.uint32(0), jnp.uint32(0), m_mid),
+    )
+
+
+def _prep_u32_left_params(shift_fp8):
+    """Precompute hoisted ``uint32`` VPERM + byte-shift operands for left shift ``1..31``."""
+    q4 = shift_fp8 >> 2
+    r4 = (shift_fp8 & 3).astype(jnp.uint32)
+    sh_r = r4 * jnp.uint32(8)
+    sh_l = (jnp.uint32(32) - sh_r) & jnp.uint32(31)
+    m_nz = jnp.where(r4 != 0, jnp.uint32(0xFFFFFFFF), jnp.uint32(0))
+    iota8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+    idx0 = (iota8 + q4) & 7
+    lt0 = (iota8 + q4) < 8
+    is_last = iota8 == 7
+    return (idx0, lt0, is_last, sh_r, sh_l, m_nz)
+
+
+def _shift_left_u32_chunk_p(
+    vmem_u32_ref, base_u32_row, n_v_static, c_sl, params
+):
+    """0-ULP unrolled in-place left shift of ``n_v_static * 32`` contiguous FP8 rows."""
+    idx0, lt0, is_last, sh_r, sh_l, m_nz = params
+    r_prev = jnp.take_along_axis(
+        vmem_u32_ref[pl.ds(pl.multiple_of(base_u32_row, 8), 8), c_sl],
+        idx0,
+        axis=0,
+    )
+    r_cur = jnp.take_along_axis(
+        vmem_u32_ref[pl.ds(pl.multiple_of(base_u32_row + 8, 8), 8), c_sl],
+        idx0,
+        axis=0,
+    )
+    w_cur = jnp.where(lt0, r_prev, r_cur)
+    r7_cur = pltpu.roll(w_cur, shift=7, axis=0)
+    r_prev = r_cur
+    for b in range(n_v_static - 1):
+        r_nxt = jnp.take_along_axis(
+            vmem_u32_ref[
+                pl.ds(pl.multiple_of(base_u32_row + (b + 2) * 8, 8), 8), c_sl
+            ],
+            idx0,
+            axis=0,
+        )
+        w_nxt = jnp.where(lt0, r_prev, r_nxt)
+        r7_nxt = pltpu.roll(w_nxt, shift=7, axis=0)
+        w1 = jnp.where(is_last, r7_nxt, r7_cur)
+        vmem_u32_ref[
+            pl.ds(pl.multiple_of(base_u32_row + b * 8, 8), 8), c_sl
+        ] = (w_cur >> sh_r) | ((w1 & m_nz) << sh_l)
+        w_cur = w_nxt
+        r7_cur = r7_nxt
+        r_prev = r_nxt
+    w1_last = jnp.where(is_last, pltpu.roll(r_prev, shift=7, axis=0), r7_cur)
+    vmem_u32_ref[
+        pl.ds(pl.multiple_of(base_u32_row + (n_v_static - 1) * 8, 8), 8), c_sl
+    ] = (w_cur >> sh_r) | ((w1_last & m_nz) << sh_l)
+
+
+def _prep_u32_right_params(shift_fp8):
+    """Precompute hoisted ``uint32`` VPERM + byte-shift operands for right shift ``1..31``."""
+    lsh = 32 - shift_fp8
+    z8 = jnp.zeros((8, 128), jnp.uint32)
+    cmask = _u32_low_bytes_mask(shift_fp8)
+    return (*_prep_u32_left_params(lsh), z8, cmask)
+
+
+def _shift_right_u32_chunk_p(
+    vmem_u32_ref,
+    base_u32_row,
+    n_v_static,
+    c_sl,
+    carry_u32,
+    rparams,
+    valid_rows=None,
+):
+    """0-ULP unrolled in-place right shift of ``n_v_static * 32`` FP8 rows; returns new carry."""
+    idx0, lt0, is_last, sh_r, sh_l, m_nz, z8, cmask = rparams
+
+    def _comb(r_lo, r_hi, r7_hi):
+        w0 = jnp.where(lt0, r_lo, r_hi)
+        w1 = jnp.where(is_last, r7_hi, pltpu.roll(w0, shift=7, axis=0))
+        return (w0 >> sh_r) | ((w1 & m_nz) << sh_l)
+
+    v_top = vmem_u32_ref[
+        pl.ds(pl.multiple_of(base_u32_row + (n_v_static - 1) * 8, 8), 8), c_sl
+    ]
+    if valid_rows is not None:
+        v_top = v_top & _u32_low_bytes_mask(
+            jnp.clip(valid_rows - (n_v_static - 1) * 32, 0, 32)
+        )
+    r_hi = jnp.take_along_axis(v_top, idx0, axis=0)
+    new_carry = _comb(r_hi, z8, z8)
+    for b in range(n_v_static - 1, 0, -1):
+        vb = vmem_u32_ref[
+            pl.ds(pl.multiple_of(base_u32_row + (b - 1) * 8, 8), 8), c_sl
+        ]
+        if valid_rows is not None:
+            vb = vb & _u32_low_bytes_mask(
+                jnp.clip(valid_rows - (b - 1) * 32, 0, 32)
+            )
+        r_lo = jnp.take_along_axis(vb, idx0, axis=0)
+        vmem_u32_ref[
+            pl.ds(pl.multiple_of(base_u32_row + b * 8, 8), 8), c_sl
+        ] = _comb(r_lo, r_hi, pltpu.roll(r_hi, shift=7, axis=0))
+        r_hi = r_lo
+    sh0 = _comb(z8, r_hi, pltpu.roll(r_hi, shift=7, axis=0))
+    vmem_u32_ref[pl.ds(pl.multiple_of(base_u32_row, 8), 8), c_sl] = (
+        carry_u32 & cmask
+    ) | (sh0 & ~cmask)
+    return new_carry
+
+
 def _stationary_q_v2_process(
     *,
     seq_idx,
@@ -3537,69 +3659,127 @@ def _stationary_q_v2_process(
                 zero_b_ep = o_out_dtype(0.0)
                 lt_lead16_ep = row16_ep < lead_ep
 
-                for s in range(sq_pairs):
-                    h0 = 2 * s
-                    h1 = 2 * s + 1
-                    c_sl = slice(s * 128, (s + 1) * 128)
+                if use_a3_out_fp8 and not interpret:
+                    for s in range(sq_pairs):
+                        h0 = 2 * s
+                        h1 = 2 * s + 1
+                        c_sl = slice(s * 128, (s + 1) * 128)
+                        for tq_idx in range(bq_sz // tq_sz):
+                            tq_start = tq_idx * tq_sz
+                            t_sl = pl.ds(tq_start, tq_sz)
+                            v_h = jnp.clip(valid_ep - tq_start, 0, tq_sz)
+                            bo_x2_ref[bo_sem_idx, t_sl, c_sl] = jnp.where(
+                                row256_ep < v_h,
+                                _pair_col_bf16(
+                                    acc_ref[h0, :, t_sl],
+                                    acc_ref[h1, :, t_sl],
+                                    l_ref[h0, :, t_sl],
+                                    l_ref[h1, :, t_sl],
+                                ),
+                                zero_b_ep,
+                            )
 
                     @pl.when(lead_ep == 0)
-                    def _store_aligned_v2(h0=h0, h1=h1, c_sl=c_sl):
-                        for tq_idx in range(bq_sz // tq_sz):
-                            tq_start = tq_idx * tq_sz
-                            t_sl = pl.ds(tq_start, tq_sz)
-                            v_h = jnp.clip(valid_ep - tq_start, 0, tq_sz)
-                            b_h = jnp.where(
-                                row256_ep < v_h,
-                                _pair_col_bf16(
-                                    acc_ref[h0, :, t_sl],
-                                    acc_ref[h1, :, t_sl],
-                                    l_ref[h0, :, t_sl],
-                                    l_ref[h1, :, t_sl],
-                                ),
-                                zero_b_ep,
-                            )
-                            bo_x2_ref[bo_sem_idx, t_sl, c_sl] = b_h
-                        bo_x2_ref[bo_sem_idx, pl.ds(bq_sz, a3_row_align), c_sl] = (
-                            zero16_ep
-                        )
+                    def _store_aligned_v2_u32():
+                        bo_x2_ref[
+                            bo_sem_idx, pl.ds(bq_sz, a3_row_align), :
+                        ] = jnp.zeros_like(bo_carry_ref)
 
                     @pl.when(lead_ep > 0)
-                    def _store_shifted_v2(h0=h0, h1=h1, c_sl=c_sl):
-                        carry_c = bo_carry_ref[:, c_sl]
-                        for tq_idx in range(bq_sz // tq_sz):
-                            tq_start = tq_idx * tq_sz
-                            t_sl = pl.ds(tq_start, tq_sz)
-                            v_h = jnp.clip(valid_ep - tq_start, 0, tq_sz)
-                            b_h = jnp.where(
-                                row256_ep < v_h,
-                                _pair_col_bf16(
-                                    acc_ref[h0, :, t_sl],
-                                    acc_ref[h1, :, t_sl],
-                                    l_ref[h0, :, t_sl],
-                                    l_ref[h1, :, t_sl],
-                                ),
-                                zero_b_ep,
+                    def _store_shifted_v2_u32():
+                        bo_u32_ep = bo_x2_ref.at[bo_sem_idx].bitcast(jnp.uint32)
+                        carry_u32_ep = bo_carry_ref.bitcast(jnp.uint32)
+                        orp_ep = _prep_u32_right_params(lead_ep)
+
+                        @pl.loop(0, sq_pairs, unroll=False)
+                        def _sh_ep_pair_u32(s_ep):
+                            c_sl_ep = pl.ds(
+                                pl.multiple_of(s_ep * 128, 128), 128
                             )
-                            v_roll = jnp.concatenate([b_h, zero16_ep], axis=0)
-                            for sh in a3_roll_shifts:
-                                r_v = (
-                                    jnp.roll(v_roll, shift=sh, axis=0)
-                                    if interpret
-                                    else pltpu.roll(v_roll, shift=sh, axis=0)
+                            carry_c = carry_u32_ep[:, c_sl_ep]
+                            for h_i in range(bq_sz // 256):
+                                carry_c = _shift_right_u32_chunk_p(
+                                    bo_u32_ep,
+                                    h_i * 64,
+                                    8,
+                                    c_sl_ep,
+                                    carry_c,
+                                    orp_ep,
                                 )
-                                v_roll = jnp.where(
-                                    (lead_ep & sh) != 0, r_v, v_roll
+                            bo_u32_ep[pl.ds(bq_sz // 4, 8), c_sl_ep] = carry_c
+                else:
+                    for s in range(sq_pairs):
+                        h0 = 2 * s
+                        h1 = 2 * s + 1
+                        c_sl = slice(s * 128, (s + 1) * 128)
+
+                        @pl.when(lead_ep == 0)
+                        def _store_aligned_v2(h0=h0, h1=h1, c_sl=c_sl):
+                            for tq_idx in range(bq_sz // tq_sz):
+                                tq_start = tq_idx * tq_sz
+                                t_sl = pl.ds(tq_start, tq_sz)
+                                v_h = jnp.clip(valid_ep - tq_start, 0, tq_sz)
+                                b_h = jnp.where(
+                                    row256_ep < v_h,
+                                    _pair_col_bf16(
+                                        acc_ref[h0, :, t_sl],
+                                        acc_ref[h1, :, t_sl],
+                                        l_ref[h0, :, t_sl],
+                                        l_ref[h1, :, t_sl],
+                                    ),
+                                    zero_b_ep,
                                 )
-                            top16 = jnp.where(
-                                lt_lead16_ep, carry_c, v_roll[:a3_row_align]
-                            )
-                            bo_x2_ref[bo_sem_idx, t_sl, c_sl] = jnp.concatenate(
-                                [top16, v_roll[a3_row_align:256]], axis=0
-                            )
-                            carry_c = v_roll[256 : 256 + a3_row_align]
-                        bo_x2_ref[bo_sem_idx, pl.ds(bq_sz, a3_row_align), c_sl] = (
-                            carry_c
-                        )
+                                bo_x2_ref[bo_sem_idx, t_sl, c_sl] = b_h
+                            bo_x2_ref[
+                                bo_sem_idx, pl.ds(bq_sz, a3_row_align), c_sl
+                            ] = zero16_ep
+
+                        @pl.when(lead_ep > 0)
+                        def _store_shifted_v2(h0=h0, h1=h1, c_sl=c_sl):
+                            carry_c = bo_carry_ref[:, c_sl]
+                            for tq_idx in range(bq_sz // tq_sz):
+                                tq_start = tq_idx * tq_sz
+                                t_sl = pl.ds(tq_start, tq_sz)
+                                v_h = jnp.clip(valid_ep - tq_start, 0, tq_sz)
+                                b_h = jnp.where(
+                                    row256_ep < v_h,
+                                    _pair_col_bf16(
+                                        acc_ref[h0, :, t_sl],
+                                        acc_ref[h1, :, t_sl],
+                                        l_ref[h0, :, t_sl],
+                                        l_ref[h1, :, t_sl],
+                                    ),
+                                    zero_b_ep,
+                                )
+                                v_roll = jnp.concatenate(
+                                    [b_h, zero16_ep], axis=0
+                                )
+                                for sh in a3_roll_shifts:
+                                    r_v = (
+                                        jnp.roll(v_roll, shift=sh, axis=0)
+                                        if interpret
+                                        else pltpu.roll(
+                                            v_roll, shift=sh, axis=0
+                                        )
+                                    )
+                                    v_roll = jnp.where(
+                                        (lead_ep & sh) != 0, r_v, v_roll
+                                    )
+                                top16 = jnp.where(
+                                    lt_lead16_ep,
+                                    carry_c,
+                                    v_roll[:a3_row_align],
+                                )
+                                bo_x2_ref[bo_sem_idx, t_sl, c_sl] = (
+                                    jnp.concatenate(
+                                        [top16, v_roll[a3_row_align:256]],
+                                        axis=0,
+                                    )
+                                )
+                                carry_c = v_roll[256 : 256 + a3_row_align]
+                            bo_x2_ref[
+                                bo_sem_idx, pl.ds(bq_sz, a3_row_align), c_sl
+                            ] = carry_c
 
                 bo_carry_ref[...] = bo_x2_ref[
                     bo_sem_idx,
@@ -3685,27 +3865,54 @@ def _stationary_q_v2_process(
 
                     @pl.when(lead_f > 0)
                     def _shift_and_merge_carry_f():
-                        lt_lead16 = row16_f < lead_f
+                        if use_a3_out_fp8 and not interpret:
+                            bo_u32 = bo_x2_ref.at[bo_sem_idx].bitcast(
+                                jnp.uint32
+                            )
+                            carry_u32_ref = bo_carry_ref.bitcast(jnp.uint32)
+                            orp = _prep_u32_right_params(lead_f)
 
-                        @pl.loop(0, sq_pairs, unroll=False)
-                        def _sh_f_pair(s_f):
-                            c_sl_f = pl.ds(pl.multiple_of(s_f * 128, 128), 128)
-                            carry_c = bo_carry_ref[:, c_sl_f]
-                            for h_i in range(bq_sz // 256):
-                                r_h = pl.ds(h_i * 256, 256)
-                                sh_h = _roll_bf16_272(
-                                    bo_x2_ref[bo_sem_idx, r_h, c_sl_f]
+                            @pl.loop(0, sq_pairs, unroll=False)
+                            def _sh_f_pair_u32(s_f):
+                                c_sl_f = pl.ds(
+                                    pl.multiple_of(s_f * 128, 128), 128
                                 )
-                                top16 = jnp.where(
-                                    lt_lead16, carry_c, sh_h[:a3_row_align]
-                                )
-                                bo_x2_ref[bo_sem_idx, r_h, c_sl_f] = (
-                                    jnp.concatenate(
-                                        [top16, sh_h[a3_row_align:256]], axis=0
+                                carry_c = carry_u32_ref[:, c_sl_f]
+                                for h_i in range(bq_sz // 256):
+                                    carry_c = _shift_right_u32_chunk_p(
+                                        bo_u32,
+                                        h_i * 64,
+                                        8,
+                                        c_sl_f,
+                                        carry_c,
+                                        orp,
                                     )
+                                carry_u32_ref[:, c_sl_f] = carry_c
+                        else:
+                            lt_lead16 = row16_f < lead_f
+
+                            @pl.loop(0, sq_pairs, unroll=False)
+                            def _sh_f_pair(s_f):
+                                c_sl_f = pl.ds(
+                                    pl.multiple_of(s_f * 128, 128), 128
                                 )
-                                carry_c = sh_h[256 : 256 + a3_row_align]
-                            bo_carry_ref[:, c_sl_f] = carry_c
+                                carry_c = bo_carry_ref[:, c_sl_f]
+                                for h_i in range(bq_sz // 256):
+                                    r_h = pl.ds(h_i * 256, 256)
+                                    sh_h = _roll_bf16_272(
+                                        bo_x2_ref[bo_sem_idx, r_h, c_sl_f]
+                                    )
+                                    top16 = jnp.where(
+                                        lt_lead16, carry_c, sh_h[:a3_row_align]
+                                    )
+                                    bo_x2_ref[bo_sem_idx, r_h, c_sl_f] = (
+                                        jnp.concatenate(
+                                            [top16, sh_h[a3_row_align:256]],
+                                            axis=0,
+                                        )
+                                    )
+                                    carry_c = sh_h[256 : 256 + a3_row_align]
+                                bo_carry_ref[:, c_sl_f] = carry_c
 
                     start_send_bo_a3(aligned_g0_f, full_rows_f, bo_sem_idx)
                     return
@@ -3736,28 +3943,48 @@ def _stationary_q_v2_process(
 
                     @pl.when(lead_f > 0)
                     def _t_sh():
-                        carry_c = bo_carry_ref[:, c_sl_t]
-                        for h_i in range(bq_sz // 256):
-                            r_h = pl.ds(h_i * 256, 256)
-                            v_h = jnp.clip(valid_rows - h_i * 256, 0, 256)
-                            b_h = jnp.where(
-                                row256_t < v_h,
-                                bo_x2_ref[bo_sem_idx, r_h, c_sl_t],
-                                zero_b_t,
+                        if use_a3_out_fp8 and not interpret:
+                            bo_u32_t = bo_x2_ref.at[bo_sem_idx].bitcast(
+                                jnp.uint32
                             )
-                            sh_h = _roll_bf16_272(b_h)
-                            top16 = jnp.where(
-                                lt_lead16_t, carry_c, sh_h[:a3_row_align]
-                            )
-                            bo_x2_ref[bo_sem_idx, r_h, c_sl_t] = (
-                                jnp.concatenate(
-                                    [top16, sh_h[a3_row_align:256]], axis=0
+                            carry_u32_t = bo_carry_ref.bitcast(jnp.uint32)
+                            orp_t = _prep_u32_right_params(lead_f)
+                            carry_c = carry_u32_t[:, c_sl_t]
+                            for h_i in range(bq_sz // 256):
+                                v_h = jnp.clip(valid_rows - h_i * 256, 0, 256)
+                                carry_c = _shift_right_u32_chunk_p(
+                                    bo_u32_t,
+                                    h_i * 64,
+                                    8,
+                                    c_sl_t,
+                                    carry_c,
+                                    orp_t,
+                                    valid_rows=v_h,
                                 )
-                            )
-                            carry_c = sh_h[256 : 256 + a3_row_align]
-                        bo_x2_ref[
-                            bo_sem_idx, pl.ds(bq_sz, a3_row_align), c_sl_t
-                        ] = carry_c
+                            bo_u32_t[pl.ds(bq_sz // 4, 8), c_sl_t] = carry_c
+                        else:
+                            carry_c = bo_carry_ref[:, c_sl_t]
+                            for h_i in range(bq_sz // 256):
+                                r_h = pl.ds(h_i * 256, 256)
+                                v_h = jnp.clip(valid_rows - h_i * 256, 0, 256)
+                                b_h = jnp.where(
+                                    row256_t < v_h,
+                                    bo_x2_ref[bo_sem_idx, r_h, c_sl_t],
+                                    zero_b_t,
+                                )
+                                sh_h = _roll_bf16_272(b_h)
+                                top16 = jnp.where(
+                                    lt_lead16_t, carry_c, sh_h[:a3_row_align]
+                                )
+                                bo_x2_ref[bo_sem_idx, r_h, c_sl_t] = (
+                                    jnp.concatenate(
+                                        [top16, sh_h[a3_row_align:256]], axis=0
+                                    )
+                                )
+                                carry_c = sh_h[256 : 256 + a3_row_align]
+                            bo_x2_ref[
+                                bo_sem_idx, pl.ds(bq_sz, a3_row_align), c_sl_t
+                            ] = carry_c
 
                 bo_carry_ref[...] = bo_x2_ref[
                     bo_sem_idx,
@@ -4562,6 +4789,60 @@ def _stationary_q_v2_process(
                                         sw17_specs,
                                         17,
                                     )
+                            elif not kv_pack_dense2:
+                                grp_n = min(2, bq_sz // 128)
+
+                                @pl.when(is_sw9_all_w)
+                                def _sw9_tp8_full():
+                                    @pl.loop(
+                                        0,
+                                        bq_sz // (grp_n * 128),
+                                        unroll=False,
+                                    )
+                                    def _sw9_tq(tq_g):
+                                        for sub_i in range(grp_n):
+                                            tq_i = grp_n * tq_g + sub_i
+                                            tq_off = tq_i * 128
+                                            h_lo_i = h_lo_9_0 + tq_i
+                                            r_sl_i = pl.ds(
+                                                pl.multiple_of(tq_off, 128), 128
+                                            )
+                                            q_u32_sub = _bq_view_ref(
+                                                bq_sem_idx, r_sl_i, 128
+                                            )
+                                            _emit_sw512_g2_strip(
+                                                q_u32_sub,
+                                                tq_off if interpret else 0,
+                                                r_sl_i,
+                                                h_lo_i,
+                                                sw17_specs,
+                                                17,
+                                            )
+
+                                @pl.when(is_sw9_tail_wide_w)
+                                def _sw9_tp8_tail_128():
+                                    @pl.loop(
+                                        0,
+                                        cdiv(valid_bq_rows, 128),
+                                        unroll=False,
+                                    )
+                                    def _sw9_t_lp8(tq_i):
+                                        tq_off = tq_i * 128
+                                        h_lo_i = h_lo_9_0 + tq_i
+                                        r_sl_i = pl.ds(
+                                            pl.multiple_of(tq_off, 128), 128
+                                        )
+                                        q_u32_sub = _bq_view_ref(
+                                            bq_sem_idx, r_sl_i, 128
+                                        )
+                                        _emit_sw512_g2_strip(
+                                            q_u32_sub,
+                                            tq_off if interpret else 0,
+                                            r_sl_i,
+                                            h_lo_i,
+                                            sw17_specs,
+                                            17,
+                                        )
                             else:
                                 grp_n = min(4, bq_sz // 128)
 
@@ -10077,64 +10358,109 @@ def _ragged_paged_attention_kernel_loop(
                 def _sh_left_kv2d():
                     sh_l = -net_shift
                     n_w = cdiv(dst_rem32 + cur_sz, 128)
+                    if kv_dtype == jnp.float8_e4m3fn and not interpret:
+                        bnew_u32 = bnew_kv_ref.at[bkv_sem_idx].bitcast(
+                            jnp.uint32
+                        )
+                        kvp = _prep_u32_left_params(sh_l)
 
-                    @pl.loop(0, n_w, unroll=False)
-                    def _w_l(k_w):
-                        base_r = pl.multiple_of(dst_q32 + k_w * 128, 32)
-                        for c_i in range(n_cols_128):
-                            c_sl = pl.ds(c_i * 128, 128)
-                            blk = bnew_kv_ref[
-                                bkv_sem_idx, pl.ds(base_r, 160), c_sl
-                            ]
-                            for sh in (1, 2, 4, 8, 16):
-                                r_b = (
-                                    jnp.roll(blk, shift=-sh, axis=0)
-                                    if interpret
-                                    else pltpu.roll(
-                                        blk, shift=160 - sh, axis=0
-                                    )
+                        @pl.loop(0, n_w, unroll=False)
+                        def _w_l_u32(k_w):
+                            base_u32 = pl.multiple_of(dst_q32 // 4 + k_w * 32, 8)
+                            for c_i in range(n_cols_128):
+                                _shift_left_u32_chunk_p(
+                                    bnew_u32,
+                                    base_u32,
+                                    4,
+                                    pl.ds(c_i * 128, 128),
+                                    kvp,
                                 )
-                                blk = jnp.where((sh_l & sh) != 0, r_b, blk)
-                            bnew_kv_ref[
-                                bkv_sem_idx, pl.ds(base_r, 128), c_sl
-                            ] = blk[:128]
+                    else:
+
+                        @pl.loop(0, n_w, unroll=False)
+                        def _w_l(k_w):
+                            base_r = pl.multiple_of(dst_q32 + k_w * 128, 32)
+                            for c_i in range(n_cols_128):
+                                c_sl = pl.ds(c_i * 128, 128)
+                                blk = bnew_kv_ref[
+                                    bkv_sem_idx, pl.ds(base_r, 160), c_sl
+                                ]
+                                for sh in (1, 2, 4, 8, 16):
+                                    r_b = (
+                                        jnp.roll(blk, shift=-sh, axis=0)
+                                        if interpret
+                                        else pltpu.roll(
+                                            blk, shift=160 - sh, axis=0
+                                        )
+                                    )
+                                    blk = jnp.where((sh_l & sh) != 0, r_b, blk)
+                                bnew_kv_ref[
+                                    bkv_sem_idx, pl.ds(base_r, 128), c_sl
+                                ] = blk[:128]
 
                 @pl.when(net_shift > 0)
                 def _sh_right_kv2d():
                     sh_r = net_shift
                     n_w = cdiv(dst_rem32 + cur_sz, 128)
-                    z32 = jnp.zeros((32, 128), kv_dtype)
-
-                    @pl.loop(0, n_w, unroll=False)
-                    def _w_r(k_rev):
-                        k_w = n_w - 1 - k_rev
-                        base_r = pl.multiple_of(dst_q32 + k_w * 128, 32)
+                    if kv_dtype == jnp.float8_e4m3fn and not interpret:
+                        bnew_u32 = bnew_kv_ref.at[bkv_sem_idx].bitcast(
+                            jnp.uint32
+                        )
+                        kvrp = _prep_u32_right_params(sh_r)
+                        base0_u32 = dst_q32 // 4
+                        z8_kv = jnp.zeros((8, 128), jnp.uint32)
                         for c_i in range(n_cols_128):
                             c_sl = pl.ds(c_i * 128, 128)
-                            cur = bnew_kv_ref[
-                                bkv_sem_idx, pl.ds(base_r, 128), c_sl
-                            ]
-                            prev_r = pl.multiple_of(
-                                jnp.maximum(base_r - 32, 0), 32
-                            )
-                            prev32 = jnp.where(
-                                k_w > 0,
-                                bnew_kv_ref[
-                                    bkv_sem_idx, pl.ds(prev_r, 32), c_sl
-                                ],
-                                z32,
-                            )
-                            blk = jnp.concatenate([prev32, cur], axis=0)
-                            for sh in (1, 2, 4, 8, 16):
-                                r_b = (
-                                    jnp.roll(blk, shift=sh, axis=0)
-                                    if interpret
-                                    else pltpu.roll(blk, shift=sh, axis=0)
+
+                            def _wr_body(k_w, carry_kv_i, c_sl=c_sl):
+                                base_u32 = pl.multiple_of(
+                                    base0_u32 + k_w * 32, 8
                                 )
-                                blk = jnp.where((sh_r & sh) != 0, r_b, blk)
-                            bnew_kv_ref[
-                                bkv_sem_idx, pl.ds(base_r, 128), c_sl
-                            ] = blk[32:160]
+                                return _shift_right_u32_chunk_p(
+                                    bnew_u32,
+                                    base_u32,
+                                    4,
+                                    c_sl,
+                                    carry_kv_i,
+                                    kvrp,
+                                )
+
+                            _ = lax.fori_loop(
+                                0, n_w, _wr_body, z8_kv, unroll=False
+                            )
+                    else:
+                        z32 = jnp.zeros((32, 128), kv_dtype)
+
+                        @pl.loop(0, n_w, unroll=False)
+                        def _w_r(k_rev):
+                            k_w = n_w - 1 - k_rev
+                            base_r = pl.multiple_of(dst_q32 + k_w * 128, 32)
+                            for c_i in range(n_cols_128):
+                                c_sl = pl.ds(c_i * 128, 128)
+                                cur = bnew_kv_ref[
+                                    bkv_sem_idx, pl.ds(base_r, 128), c_sl
+                                ]
+                                prev_r = pl.multiple_of(
+                                    jnp.maximum(base_r - 32, 0), 32
+                                )
+                                prev32 = jnp.where(
+                                    k_w > 0,
+                                    bnew_kv_ref[
+                                        bkv_sem_idx, pl.ds(prev_r, 32), c_sl
+                                    ],
+                                    z32,
+                                )
+                                blk = jnp.concatenate([prev32, cur], axis=0)
+                                for sh in (1, 2, 4, 8, 16):
+                                    r_b = (
+                                        jnp.roll(blk, shift=sh, axis=0)
+                                        if interpret
+                                        else pltpu.roll(blk, shift=sh, axis=0)
+                                    )
+                                    blk = jnp.where((sh_r & sh) != 0, r_b, blk)
+                                bnew_kv_ref[
+                                    bkv_sem_idx, pl.ds(base_r, 128), c_sl
+                                ] = blk[32:160]
 
             def _pack_2d_chunk(cur_tok_start, cur_sz):
                 if debug_mode:
@@ -12166,20 +12492,31 @@ def _ragged_paged_attention_kernel_loop(
             win_r = 256 + bq_row_align
             shifts = (1, 2, 4, 8, 16) if bq_row_align == 32 else (1, 2, 4, 8)
 
-            @pl.loop(0, sq_p, unroll=False)
-            def _sh_q_s(s_i):
-                c_sl = pl.ds(pl.multiple_of(s_i * 128, 128), 128)
-                for h_i in range(n_chunks_q):
-                    r_base = h_i * 256
-                    blk = vmem_slot_ref[pl.ds(r_base, win_r), c_sl]
-                    for sh in shifts:
-                        r_blk = (
-                            jnp.roll(blk, shift=-sh, axis=0)
-                            if interpret
-                            else pltpu.roll(blk, shift=win_r - sh, axis=0)
-                        )
-                        blk = jnp.where((lead_q & sh) != 0, r_blk, blk)
-                    vmem_slot_ref[pl.ds(r_base, 256), c_sl] = blk[:256]
+            if bq_row_align == 32 and not interpret:
+                vmem_u32 = vmem_slot_ref.bitcast(jnp.uint32)
+                qp = _prep_u32_left_params(lead_q)
+
+                @pl.loop(0, sq_p, unroll=False)
+                def _sh_q_s_u32(s_i):
+                    c_sl = pl.ds(pl.multiple_of(s_i * 128, 128), 128)
+                    for h_i in range(n_chunks_q):
+                        _shift_left_u32_chunk_p(vmem_u32, h_i * 64, 8, c_sl, qp)
+            else:
+
+                @pl.loop(0, sq_p, unroll=False)
+                def _sh_q_s(s_i):
+                    c_sl = pl.ds(pl.multiple_of(s_i * 128, 128), 128)
+                    for h_i in range(n_chunks_q):
+                        r_base = h_i * 256
+                        blk = vmem_slot_ref[pl.ds(r_base, win_r), c_sl]
+                        for sh in shifts:
+                            r_blk = (
+                                jnp.roll(blk, shift=-sh, axis=0)
+                                if interpret
+                                else pltpu.roll(blk, shift=win_r - sh, axis=0)
+                            )
+                            blk = jnp.where((lead_q & sh) != 0, r_blk, blk)
+                        vmem_slot_ref[pl.ds(r_base, 256), c_sl] = blk[:256]
 
     def _fetch_bq(seq_idx, bq_idx, bq_sem_idx, *, wait=False):
         sem = sems.at[1, bq_sem_idx]

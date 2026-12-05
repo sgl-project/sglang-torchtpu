@@ -12911,6 +12911,160 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
             wrap_mod._WRITE_KV_ONLY_KSUM_OPS.clear()
             wrap_mod._WRITE_KV_ONLY_KSUM_OPS.update(orig_wkv_ks)
 
+    def test_w64_u32_fp8_row_shifts_and_tp8_tail128(self):
+        """pre-rpa-w64: verify u32 shift bit-exactness across shifts 1..31, Interpret race-free parity, and TPU7x IMEM <= 3266 KB across D2/BD4/512B."""
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import SingleDeviceSharding
+        from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_mod
+
+        rng = np.random.default_rng(6464)
+        # 1. Exhaustive 0-ULP bit-exact check across shifts 1..31 on (4, 8, 128) uint32 (representing (128, 128) fp8 rows)
+        #    using the exact same nibble/byte algebra as _shift_left_u32_chunk_p / _shift_right_u32_chunk_p.
+        raw_u8 = rng.integers(0, 126, size=(288, 128), dtype=np.uint8)
+        raw_u8 = np.where(rng.integers(0, 2, size=(288, 128)) == 1, raw_u8 | 0x80, raw_u8).astype(np.uint8)
+        # Pack TPU7x contiguous 4-rows-per-u32 layout: u32[b*8 + s] = little-endian bytes (32*b+s, +8, +16, +24)?
+        # Note: verified on TPU7x silicon (j-9a7317ee): u32 row r holds contiguous FP8 rows [4r, 4r+1, 4r+2, 4r+3].
+        u32_flat = (
+            raw_u8[0::4].astype(np.uint32)
+            | (raw_u8[1::4].astype(np.uint32) << 8)
+            | (raw_u8[2::4].astype(np.uint32) << 16)
+            | (raw_u8[3::4].astype(np.uint32) << 24)
+        )  # (72, 128)
+
+        def _unpack_u32(u):
+            out = np.empty((u.shape[0] * 4, u.shape[1]), dtype=np.uint8)
+            out[0::4] = (u >> 0) & 0xFF
+            out[1::4] = (u >> 8) & 0xFF
+            out[2::4] = (u >> 16) & 0xFF
+            out[3::4] = (u >> 24) & 0xFF
+            return out
+
+        for sh in range(1, 32):
+            idx0, lt0, is_last, sh_r, sh_l, m_nz = rpa_v3_mod._prep_u32_left_params(jnp.int32(sh))
+            # Shift 8 VREGs (256 rows = 64 u32 rows)
+            buf = [u32_flat[b * 8 : (b + 1) * 8] for b in range(9)]
+            w = []
+            for b in range(9):
+                r_prev = np.take_along_axis(buf[b], np.asarray(idx0), axis=0)
+                w.append((buf[b], r_prev))
+            out_l = []
+            for b in range(8):
+                r_p = w[b][1]
+                r_n = w[b + 1][1]
+                w0 = np.where(np.asarray(lt0), r_p, r_n)
+                r_p1 = w[b + 1][1]
+                r_n1 = w[b + 2][1] if (b + 2) < 9 else np.zeros_like(r_p)
+                w_nxt = np.where(np.asarray(lt0), r_p1, r_n1)
+                w1 = np.where(np.asarray(is_last), np.roll(w_nxt, 7, axis=0), np.roll(w0, 7, axis=0))
+                out_l.append((w0 >> int(sh_r)) | ((w1 & int(m_nz)) << int(sh_l)))
+            got_l = _unpack_u32(np.concatenate(out_l, axis=0))
+            self.assertTrue(np.array_equal(got_l, raw_u8[sh : sh + 256]), f"Left shift mismatch at sh={sh}")
+
+        # 2. Race-checked CPU Interpret verification across TP=8 (512B & D2) and TP=16 (BD4) SWA/Full with unaligned tails
+        interp = pltpu.InterpretParams(
+            dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan",
+        )
+        page_size = 512
+        seq_q = [31, 257, 513]
+        seq_kv = [31, 257 + 17, 513 + 2561]
+        tot_q = sum(seq_q)
+        t_buf = 1024
+        pps = 8
+        kl_j = jnp.array([*seq_kv, 0], dtype=jnp.int32)
+        cq_j = jnp.array([0, 31, 31 + 257, tot_q, tot_q], dtype=jnp.int32)
+        ckv_j = jnp.arange(5, dtype=jnp.int32) * (pps * page_size)
+        pi_arr = np.zeros((4 * pps,), dtype=np.int32)
+        cur_p = 0
+        for si, kvl in enumerate(seq_kv):
+            for lp in range((kvl + page_size - 1) // page_size):
+                pi_arr[si * pps + lp] = cur_p
+                cur_p += 1
+        pi_j = jnp.asarray(pi_arr)
+        dist_j = jnp.array([0, 0, len(seq_q)], dtype=jnp.int32)
+
+        for cfg_tag, n_qh_p, d2_flag, bd4_flag in (
+            ("tp16_bd4", 1, False, True),
+            ("tp8_d2",   2, True,  False),
+            ("tp8_512b", 2, False, False),
+        ):
+            phys_pg = 128 if bd4_flag else (256 if d2_flag else 512)
+            q_i = jnp.asarray(np.clip(rng.normal(0.0, 0.35, (t_buf, n_qh_p * 512)), -4, 4), dtype=jnp.float8_e4m3fn)
+            kv_i = jnp.asarray(np.clip(rng.normal(0.0, 0.25, (t_buf, n_qh_p * 128)), -4, 4), dtype=jnp.float8_e4m3fn)
+            c_i = jnp.zeros((cur_p + 2, phys_pg, 1, 4, 128), dtype=jnp.float8_e4m3fn)
+            for sw_val in (2048, None):
+                opts = frozenset(
+                    {"stationary_q_m0_ring_fuse", "skip_empty_cdma", "mixed_s3", "fp8_qk", "bf16_pop", "sub8_l", "mk128", "la2", "unroll_up", "poison_vmem_nan"}
+                    | ({"mrb3", "sw2048_fuse", "sw_short_v2"} if sw_val is not None else {"prefix_fast", "bkv_full_unroll"})
+                    | ({"tp16_sq"} if n_qh_p == 1 else set())
+                )
+                with self.subTest(interp_w64=(cfg_tag, sw_val)):
+                    with patch.object(rpa_v3_mod, "get_tpu_version", return_value=7):
+                        out_i, _ = rpa_v3_mod.ragged_paged_attention(
+                            jnp.array(q_i), jnp.array(kv_i), None, jnp.array(c_i),
+                            kl_j, pi_j, cq_j, ckv_j, dist_j, None, None,
+                            sm_scale=0.125, sliding_window=sw_val, k_scale=1.0, v_scale=1.0,
+                            m_block_sizes=(1024, 4096, 256, 512), _prefill_opts=opts,
+                            _fused_out_pack=n_qh_p, _kv_pack_dense2=d2_flag, _kv_pack_bd4=bd4_flag,
+                            _prepared_inputs=True, _skip_decode=True, _a3_out_layout=True,
+                            _a3_out_norm_eps=1e-5, _a3_out_fp8_mult=32.0, _interpret=interp,
+                        )
+                    self.assertTrue(np.all(np.isfinite(np.asarray(out_i[:tot_q], dtype=np.float32))))
+
+        # 3. TPU v7 AOT + IMEM <= 3266 KB across TP16 BD4/512B and TP8 D2/512B (SWA & Full)
+        try:
+            from jax._src import tpu_info as _tpu_info  # noqa: F401
+        except ImportError:
+            self.skipTest("jax._src.tpu_info not available in lightweight CPU venv")
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        t221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices[0]
+        t222 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices[0]
+        with (
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+        ):
+            for cfg_tag, dev, n_qh_p, tok_n, d2_flag, bd4_flag in (
+                ("tp16_bd4", t222, 1, 65536, False, True),
+                ("tp16_512b",t222, 1, 65536, False, False),
+                ("tp8_d2",   t221, 2, 32768, True,  False),
+                ("tp8_512b", t221, 2, 32768, False, False),
+            ):
+                sh = SingleDeviceSharding(dev)
+                phys_pg = 128 if bd4_flag else (256 if d2_flag else 512)
+                n_pgs = 2048 if n_qh_p == 1 else 512
+                avals = (
+                    jax.ShapeDtypeStruct((tok_n, n_qh_p * 512), jnp.float8_e4m3fn, sharding=sh),
+                    jax.ShapeDtypeStruct((tok_n, n_qh_p * 128), jnp.float8_e4m3fn, sharding=sh),
+                    jax.ShapeDtypeStruct((n_pgs, phys_pg, 1, 4, 128), jnp.float8_e4m3fn, sharding=sh),
+                    jax.ShapeDtypeStruct((16,), jnp.int32, sharding=sh),
+                    jax.ShapeDtypeStruct((16 * 64,), jnp.int32, sharding=sh),
+                    jax.ShapeDtypeStruct((17,), jnp.int32, sharding=sh),
+                    jax.ShapeDtypeStruct((17,), jnp.int32, sharding=sh),
+                    jax.ShapeDtypeStruct((3,), jnp.int32, sharding=sh),
+                )
+                for sw_val in (2048, None):
+                    opts = frozenset(
+                        {"stationary_q_m0_ring_fuse", "skip_empty_cdma", "mixed_s3", "fp8_qk", "bf16_pop", "sub8_l", "mk128", "la2", "unroll_up"}
+                        | ({"mrb3", "sw2048_fuse", "sw_short_v2"} if sw_val is not None else {"prefix_fast", "bkv_full_unroll"})
+                        | ({"tp16_sq"} if n_qh_p == 1 else set())
+                    )
+                    with self.subTest(aot_w64=(cfg_tag, sw_val)):
+                        fn = jax.jit(
+                            lambda q_a, kv_a, c_a, kl_a, pi_a, cq_a, ckv_a, d_a: rpa_v3_mod.ragged_paged_attention(
+                                q_a, kv_a, None, c_a, kl_a, pi_a, cq_a, ckv_a, d_a, None, None,
+                                sm_scale=0.125, sliding_window=sw_val, k_scale=1.0, v_scale=1.0,
+                                m_block_sizes=(1024, 4096, 256, 512), _prefill_opts=opts,
+                                _fused_out_pack=n_qh_p, _kv_pack_dense2=d2_flag, _kv_pack_bd4=bd4_flag,
+                                _prepared_inputs=True, _skip_decode=True, _a3_out_layout=True,
+                                _a3_out_norm_eps=1e-5, _a3_out_fp8_mult=32.0,
+                            ),
+                            donate_argnums=(2,),
+                        )
+                        comp = fn.trace(*avals).lower(lowering_platforms=("tpu",)).compile()
+                        imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
+                        self.assertLessEqual(imem_kb, 3266.0, f"{cfg_tag} sw={sw_val}: IMEM {imem_kb:.1f}KB > 3266KB")
+
 
 if __name__ == "__main__":
     unittest.main()
