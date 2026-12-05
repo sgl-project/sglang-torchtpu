@@ -22,6 +22,7 @@ and runs Ulysses across the two cores of a chip with a K/V all-gather ring acros
 | `joy_echo.sh` | `jdopensource/JoyAI-Echo` | 8 | Ulysses 8 (unguided, 32 heads) |
 | `ltx23.sh` | `Lightricks/LTX-2.3` | 8 | Ulysses 8 (32 heads) |
 | `ltx25.sh` | `Lightricks/LTX-2.5-Diffusers` | 8 | Ulysses 8 (unguided, 32 heads) |
+| `longlive2.sh` | `Rabinovich/LongLive-2.0-5B-Diffusers` | 1 | none |
 
 Override `NUM_GPUS`, `PARALLEL_ARGS`, `MODEL_ARGS`, `HOST` (default `127.0.0.1`) or `PORT` from the environment
 (an empty `PARALLEL_ARGS`/`MODEL_ARGS` drops the recipe's flags). Flags in `LIBTPU_INIT_ARGS` are kept; the clock and
@@ -70,6 +71,8 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | LTX-2.5 † | T2V+audio 960x544, 121 frames, 8 steps | 8 | 6.3 s | 0.186 s | 2.7 s | 83.2 GB |
 | LTX-2.5 † | T2V+audio 1280x704, 121 frames, 8 steps | 8 | 9.8 s | 0.248 s | 3.9 s | 84.7 GB |
 | LTX-2.5 † | T2V+audio 1920x1088, 121 frames, 8 steps | 8 | 22.0 s | 0.563 s | 12.0 s | 87.4 GB |
+| LongLive-2.0-5B | T2V 1280x704, 61 frames, 4 steps per chunk | 1 | 6.0 s | — | 2.3 s | 96.9 GB |
+| LongLive-2.0-5B | T2V 1280x704, 221 frames, 4 steps per chunk | 1 | 19.0 s | — | 7.6 s | 96.9 GB |
 
 Wan-Animate-2 rows use the CI inputs of `wan2_2_animate_2_14b_ref2v` (a 9:16 reference image and a 480x832 driving
 video at 16 fps, clip_len 37); the 64-frame video is that video looped. Each clip is VAE-decoded inside the denoising
@@ -89,7 +92,7 @@ curl -s -X POST http://localhost:30000/v1/images/generations -H "Content-Type: a
 ```
 
 `/v1/videos` queues a job and returns its `id`; poll `GET /v1/videos/{id}` until `status` is `completed`, then
-download `GET /v1/videos/{id}/content`. Image-to-video requests (Wan2.2-I2V-A14B) add
+download `GET /v1/videos/{id}/content`. Image-to-video requests (Wan2.2-I2V-A14B, LongLive-2.0-5B) add
 `"input_reference": "<path or URL>"`.
 
 LTX-2 (`ltx2.sh`):
