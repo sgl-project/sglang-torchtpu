@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import sys
 import math
 import sys
 import threading
@@ -416,6 +417,7 @@ class TpuDMAHostKVPool(HostKVCache):
         # MLA flat-layout row width; the engine copies the device pages as they
         # are, so the width comes from page_major_tensors.
         override_kv_cache_dim: Optional[int] = None,
+        sync_fixed_size: bool = False,
     ):
         del override_kv_cache_dim
         # Packed MTP draft pools share the target's page ids, so one engine
@@ -433,6 +435,7 @@ class TpuDMAHostKVPool(HostKVCache):
             pin_memory=pin_memory,
             device=device,
             pool_label=pool_label,
+            sync_fixed_size=sync_fixed_size,
         )
 
     def _init_pages(
@@ -445,6 +448,7 @@ class TpuDMAHostKVPool(HostKVCache):
         pin_memory: bool,
         device: str,
         pool_label: str,
+        sync_fixed_size: bool = False,
     ) -> None:
         # The engine owns the host storage, so skip the base allocator setup
         # but retain its sizing and host-memory admission check.
@@ -456,10 +460,16 @@ class TpuDMAHostKVPool(HostKVCache):
         self.device = device
 
         self.size_per_token = self.get_size_per_token()
-        if host_size > 0:
-            self.size = sync_fixed_hicache_size(
-                int(host_size * 1e9 // self.size_per_token), host_size
+        if host_size > 0 or sync_fixed_size:
+            local_tokens = (
+                int(host_size * 1e9 // self.size_per_token)
+                if self.size_per_token > 0 and host_size > 0
+                else sys.maxsize
             )
+            synced = sync_fixed_hicache_size(local_tokens, max(host_size, 1))
+            if synced == sys.maxsize:
+                synced = int(round(device_pool.size * host_to_device_ratio))
+            self.size = synced
         else:
             self.size = int(round(device_pool.size * host_to_device_ratio))
         # Align the pool up to a whole number of pages.
@@ -682,6 +692,7 @@ class TpuDMAMambaPoolHost(TpuDMAHostKVPool):
         *,
         allocator_type: str = "default",
         layout: str = TPU_DMA_LAYOUT,
+        sync_fixed_size: bool = False,
     ):
         del allocator_type, layout
         self.num_mamba_layers = device_pool.num_mamba_layers
@@ -694,6 +705,7 @@ class TpuDMAMambaPoolHost(TpuDMAHostKVPool):
             pin_memory=False,
             device="cpu",
             pool_label="mamba",
+            sync_fixed_size=sync_fixed_size,
         )
 
 
