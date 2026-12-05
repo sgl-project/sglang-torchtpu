@@ -2686,15 +2686,18 @@ def fused_moe_full_bridge_and_ffn(
                 )
             else:
                 inv_p = _compute_local_inv_perm(l_ids, ep_size * eff_n_loc + 1)
-            safe_rows = min(1024, t_local * topk)
+            active_cnt_local = jnp.sum(
+                jnp.broadcast_to(l_active, (t_local, topk)).astype(jnp.int32)
+            )
+            safe_rows = jnp.minimum(
+                jnp.int32(min(1024, t_local * topk)),
+                jnp.maximum(active_cnt_local, jnp.int32(1)),
+            )
             pad_spread = (
                 jnp.arange(t_local * topk, dtype=jnp.int32) % safe_rows
             ).reshape(t_local, topk)
             inv_p = jnp.where(l_active, inv_p, pad_spread)
             tw_masked = jnp.where(l_active, tw_local, jnp.bfloat16(0.0))
-            active_cnt_local = jnp.sum(
-                jnp.broadcast_to(l_active, (t_local, topk)).astype(jnp.int32)
-            )
             return (
                 raw_local,
                 l_ids,

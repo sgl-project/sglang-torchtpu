@@ -655,6 +655,8 @@ class TpuUnifiedSWAKVPool(BaseSWAKVPool):
 
         self.full_to_swa_index_mapping: Optional[torch.Tensor] = None
         self._draft_swa_sidecar: Optional[_DraftSwaSidecar] = None
+        if tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0:
+            self.kv_pool.init_quest_k_summary(num_layers=full.num_layers, n_sub=1)
         k_size, v_size = self.get_kv_size_bytes()
         self.mem_usage = (k_size + v_size) / GB
         logger.info(
@@ -676,6 +678,12 @@ class TpuUnifiedSWAKVPool(BaseSWAKVPool):
 
     def get_fused_kv_buffer(self, layer_id: int) -> torch.Tensor:
         return self.kv_pool.get_fused_kv_buffer(self._buffer_idx(layer_id))
+
+    def get_quest_k_summary(self, layer_id: int) -> Optional[torch.Tensor]:
+        idx, is_swa = self.layers_mapping[layer_id]
+        if is_swa:
+            return None
+        return self.kv_pool.get_quest_k_summary(idx)
 
     def get_key_buffer(self, layer_id: int) -> torch.Tensor:
         return self.kv_pool.get_key_buffer(self._buffer_idx(layer_id))

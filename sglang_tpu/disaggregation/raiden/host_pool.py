@@ -38,6 +38,7 @@ class StagingAdmission:
         swa_capacity: Optional[int] = None,
         state_capacity: Optional[int] = None,
         draft_capacity: Optional[int] = None,
+        quest_capacity: Optional[int] = None,
     ):
         self.capacity = max(1, int(capacity))
         self.swa_capacity = None if swa_capacity is None else max(1, int(swa_capacity))
@@ -47,12 +48,16 @@ class StagingAdmission:
         self.draft_capacity = (
             None if draft_capacity is None else max(1, int(draft_capacity))
         )
-        self._in_flight: Dict[Any, Tuple[int, int, int, int]] = {}
+        self.quest_capacity = (
+            None if quest_capacity is None else max(1, int(quest_capacity))
+        )
+        self._in_flight: Dict[Any, Tuple[int, int, int, int, int]] = {}
         self._waiting: Optional[Any] = None
         self._total_pages: int = 0
         self._total_swa_pages: int = 0
         self._total_state_pages: int = 0
         self._total_draft_pages: int = 0
+        self._total_quest_pages: int = 0
 
     def __len__(self) -> int:
         return len(self._in_flight)
@@ -77,6 +82,9 @@ class StagingAdmission:
     def draft_pages(self) -> int:
         return self._total_draft_pages
 
+    def quest_pages(self) -> int:
+        return self._total_quest_pages
+
     def admit(
         self,
         key: Any,
@@ -84,27 +92,31 @@ class StagingAdmission:
         swa_pages: int = 0,
         state_pages: int = 0,
         draft_pages: int = 0,
+        quest_pages: int = 0,
     ) -> bool:
         """Reserves ``pages`` of the pool (``swa_pages`` of the sliding-window
-        pool, ``state_pages`` of the GDN state pool, plus any draft pool) for
-        ``key``. False means try again later."""
+        pool, ``state_pages`` of the GDN state pool, plus any draft/quest pool)
+        for ``key``. False means try again later."""
         if key in self._in_flight:
             return True
         pages = int(pages)
         swa_pages = int(swa_pages)
         state_pages = int(state_pages)
         draft_pages = int(draft_pages)
+        quest_pages = int(quest_pages)
         if (
             pages > self.capacity
             or _exceeds(swa_pages, self.swa_capacity)
             or _exceeds(state_pages, self.state_capacity)
             or _exceeds(draft_pages, self.draft_capacity)
+            or _exceeds(quest_pages, self.quest_capacity)
         ):
             raise ValueError(
                 f"read {key!r} needs {pages} pages, {swa_pages} sliding-window "
-                f"pages, {state_pages} state rows and {draft_pages} draft pages, "
-                f"more than the pool holds ({self.capacity}, {self.swa_capacity}, "
-                f"{self.state_capacity} and {self.draft_capacity})"
+                f"pages, {state_pages} state rows, {draft_pages} draft pages and "
+                f"{quest_pages} quest pages, more than the pool holds "
+                f"({self.capacity}, {self.swa_capacity}, {self.state_capacity}, "
+                f"{self.draft_capacity} and {self.quest_capacity})"
             )
         if self._waiting is not None and self._waiting != key:
             return False
@@ -119,25 +131,37 @@ class StagingAdmission:
                 draft_pages > 0
                 and self._total_draft_pages + draft_pages > self.draft_capacity
             )
+            or (
+                quest_pages > 0
+                and self._total_quest_pages + quest_pages > self.quest_capacity
+            )
         ):
             self._waiting = key
             return False
         self._waiting = None
-        self._in_flight[key] = (pages, swa_pages, state_pages, draft_pages)
+        self._in_flight[key] = (
+            pages,
+            swa_pages,
+            state_pages,
+            draft_pages,
+            quest_pages,
+        )
         self._total_pages += pages
         self._total_swa_pages += swa_pages
         self._total_state_pages += state_pages
         self._total_draft_pages += draft_pages
+        self._total_quest_pages += quest_pages
         return True
 
     def release(self, key: Any) -> None:
         removed = self._in_flight.pop(key, None)
         if removed is not None:
-            pages, swa_pages, state_pages, draft_pages = removed
+            pages, swa_pages, state_pages, draft_pages, quest_pages = removed
             self._total_pages -= pages
             self._total_swa_pages -= swa_pages
             self._total_state_pages -= state_pages
             self._total_draft_pages -= draft_pages
+            self._total_quest_pages -= quest_pages
 
     def forget(self, key: Any) -> None:
         """Gives up ``key``'s place in line: its read will not ask again."""

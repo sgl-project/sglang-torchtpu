@@ -164,6 +164,7 @@ def _invoke_v3_kernel(
     kv_pack_dense2=False,
     kv_pack_bd4=False,
     topk_slices_override=None,
+    k_summary=None,
 ):
     extra = {}
     long_prefill_tiles = False
@@ -1075,6 +1076,8 @@ def _invoke_v3_kernel(
         extra["_decode_gate_in_values"] = True
     if decode_tp16_prepared:
         extra["_decode_tp16_prepared"] = True
+    if k_summary is not None:
+        extra["k_summary"] = k_summary
     run = functools.partial(
         jax_rpa,
         queries,
@@ -1126,19 +1129,19 @@ def _invoke_v3_kernel(
         res = run()
     if pad_short_tp16_sq:
         if is_mock_stub:
-            if isinstance(res, tuple) and len(res) == 2 and hasattr(res[0], "__getitem__"):
-                out_final, updated_kv = res
+            if isinstance(res, tuple) and len(res) in (2, 3) and hasattr(res[0], "__getitem__"):
+                out_final = res[0]
                 out_final = (
                     out_final[:, :orig_num_q_tokens]
                     if out_final.ndim == 5
                     else out_final[:orig_num_q_tokens]
                 )
-                return out_final, updated_kv
+                return (out_final, *res[1:])
             return res
-        assert isinstance(res, tuple) and len(res) == 2, (
-            f"Expected (out, updated_kv) 2-tuple from jax_rpa, got {type(res)}"
+        assert isinstance(res, tuple) and len(res) in (2, 3), (
+            f"Expected 2- or 3-tuple from jax_rpa, got {type(res)}"
         )
-        out_final, updated_kv = res
+        out_final = res[0]
         out_final = (
             out_final[:, :orig_num_q_tokens]
             if out_final.ndim == 5
@@ -1146,7 +1149,7 @@ def _invoke_v3_kernel(
         )
         tok_ax = 1 if out_final.ndim == 5 else 0
         assert out_final.shape[tok_ax] == orig_num_q_tokens
-        return out_final, updated_kv
+        return (out_final, *res[1:])
     return res
 
 

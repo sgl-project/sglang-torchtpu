@@ -593,6 +593,16 @@ def _fused_kv_operands(pool, layer_id: int) -> tuple[torch.Tensor, torch.Tensor 
     return pool.get_fused_kv_buffer(layer_id), None
 
 
+def _quest_k_summary_operand(pool, layer_id: int) -> torch.Tensor | None:
+    """Return the Quest page-summary buffer for ``layer_id`` when enabled (None on SWA)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() <= 0:
+        return None
+    fn = getattr(pool, "get_quest_k_summary", None)
+    return fn(layer_id) if fn is not None else None
+
+
 class BaseTpuPallasRpaAttnBackend(AttentionBackend):
     """Shared SGLang attention backend for the Pallas ragged-paged-attention kernels.
 

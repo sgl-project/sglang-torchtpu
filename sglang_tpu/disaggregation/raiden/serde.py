@@ -197,6 +197,8 @@ class Blocks(WireMessage, omit_defaults=True):
     # Optional unified-target speculative draft endpoint and compact SWA page ids.
     draft_endpoint: str = ""
     draft_swa_blocks: list[int] = msgspec.field(default_factory=list)
+    # Optional Quest k_summary endpoint for full-attention pages.
+    quest_endpoint: str = ""
     # Optional per-page tags from a registered page tag source (e.g. a KV checker):
     # one fixed-size record per page of ``blocks``, then per page of
     # ``swa_blocks``, which start at request page ``swa_page_tags_first``.

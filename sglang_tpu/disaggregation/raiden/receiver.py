@@ -163,6 +163,7 @@ class RaidenReceiverMixin:
             self._decode.remote_swa_endpoint[room] = swa_endpoint
             self._decode.remote_draft_endpoint[room] = req.draft_endpoint
             self._decode.remote_draft_swa_blocks[room] = list(req.draft_swa_blocks)
+            self._decode.remote_quest_endpoint[room] = req.quest_endpoint
             self._decode.remote_state_rows[room] = list(req.state_blocks)
             self._decode.remote_state_endpoint[room] = req.state_endpoint
             if req.page_tags or req.swa_page_tags:
@@ -200,11 +201,15 @@ class RaidenReceiverMixin:
                     if self._draft_is_swa
                     else self._decode.local_blocks.get(room)
                 )
+                has_quest_closing = self._quest_engine is not None and bool(
+                    self._decode.local_blocks.get(room)
+                )
                 holds_nothing = (
                     room in self._decode.local_blocks
                     and not self._decode.local_blocks[room]
                     and not has_unified_swa
                     and not has_draft_closing
+                    and not has_quest_closing
                 )
                 spans = self._decode.announced_spans.get(room, [])
                 total = len(remote_blocks)
@@ -231,7 +236,9 @@ class RaidenReceiverMixin:
                         self._completed_recv.add(self._swa_req_id(room))
                     if self._draft_engine is not None:
                         self._completed_recv.add(self._draft_req_id(room))
-                elif missing or has_unified_swa or has_draft_closing:
+                    if self._quest_engine is not None:
+                        self._completed_recv.add(self._quest_req_id(room))
+                elif missing or has_unified_swa or has_draft_closing or has_quest_closing:
                     self._decode.chunk_queue.setdefault(room, []).append(
                         (
                             str(room),  # Request ID; the integer below is the UUID.
@@ -296,6 +303,13 @@ class RaidenReceiverMixin:
                     f"over TpuUnifiedSWAKVPool yet (got {len(bootstrap_infos)} "
                     "prefill sources for one decode rank); use equal attention TP "
                     "on prefill and decode."
+                )
+            if self._quest_engine is not None:
+                raise NotImplementedError(
+                    "Raiden push resharding does not support Quest k_summary yet "
+                    f"(got {len(bootstrap_infos)} prefill sources for one decode rank); "
+                    "use equal attention TP on prefill and decode or set "
+                    "SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K=0."
                 )
             # Asymmetric attention TP (decode attn TP < prefill attn TP): one
             # decode rank is fed by several prefill ranks, each pushing its
@@ -399,6 +413,11 @@ class RaidenReceiverMixin:
             return None
         return self._draft_req_id(int(key))
 
+    def _paired_quest_read(self, key: str) -> Optional[str]:
+        if self._quest_engine is None or "#" in key:
+            return None
+        return self._quest_req_id(int(key))
+
     def _paired_reads(self, key: str) -> List[str]:
         return [
             rid
@@ -406,6 +425,7 @@ class RaidenReceiverMixin:
                 self._paired_swa_read(key),
                 self._paired_state_read(key),
                 self._paired_draft_read(key),
+                self._paired_quest_read(key),
             )
             if rid is not None
         ]
@@ -427,6 +447,7 @@ class RaidenReceiverMixin:
             self._swa_engine is None
             and self._state_engine is None
             and self._draft_engine is None
+            and self._quest_engine is None
         ):
             return True
         room = int(key)
@@ -440,6 +461,10 @@ class RaidenReceiverMixin:
                 return False
         if self._draft_engine is not None:
             rid = self._draft_req_id(room)
+            if rid not in completed and rid not in failed:
+                return False
+        if self._quest_engine is not None:
+            rid = self._quest_req_id(room)
             if rid not in completed and rid not in failed:
                 return False
         return True
@@ -666,7 +691,10 @@ class RaidenReceiverMixin:
                     local_slice.extend(local_swa)
                 if (
                     closing
-                    and self._draft_engine is not None
+                    and (
+                        self._draft_engine is not None
+                        or self._quest_engine is not None
+                    )
                     and not local_slice
                     and local
                     and self._decode.remote_blocks.get(room)
@@ -690,9 +718,13 @@ class RaidenReceiverMixin:
                 swa_cost = 0
                 state_cost = 0
                 draft_cost = 0
+                quest_cost = 0
                 remote_draft: List[int] = []
                 local_draft: List[int] = []
                 draft_endpoint = ""
+                remote_quest: List[int] = []
+                local_quest: List[int] = []
+                quest_endpoint = ""
                 # The closing read also carries the sliding-window pages, draft
                 # KV pages, and GDN state row, each on the engine that stages them.
                 if closing and self._swa_engine is not None:
@@ -746,6 +778,25 @@ class RaidenReceiverMixin:
                         draft_cost = self._staging_cost(
                             draft_pages, self._draft_engine_max_blocks
                         )
+                if closing and self._quest_engine is not None:
+                    remote_quest, local_quest = self._pair_blocks(
+                        list(self._decode.remote_blocks.get(room, [])),
+                        list(local),
+                    )
+                    quest_endpoint = self._decode.remote_quest_endpoint.get(room, "")
+                    quest_pages = len(set(local_quest))
+                    if quest_pages > self._quest_engine_max_blocks:
+                        oversized = (
+                            quest_pages,
+                            self._quest_engine_max_blocks,
+                            "Quest k_summary",
+                            "SGLANG_RAIDEN_MAX_BLOCKS",
+                        )
+                        break
+                    if local_quest:
+                        quest_cost = self._staging_cost(
+                            quest_pages, self._quest_engine_max_blocks
+                        )
                 if closing and self._state_engine is not None:
                     remote_state, local_state, state_endpoint = self._state_read_locked(
                         room
@@ -759,10 +810,13 @@ class RaidenReceiverMixin:
                     swa_cost,
                     state_pages=state_cost,
                     draft_pages=draft_cost,
+                    quest_pages=quest_cost,
                 ):
                     return started
                 if closing and self._draft_engine is not None and not local_draft:
                     self._completed_recv.add(self._draft_req_id(room))
+                if closing and self._quest_engine is not None and not local_quest:
+                    self._completed_recv.add(self._quest_req_id(room))
                 # Status moves with the admission, under the same lock an
                 # abort takes: a Transferring write can never follow the
                 # abort's Failed.
@@ -779,6 +833,11 @@ class RaidenReceiverMixin:
                 if closing and self._draft_engine is not None and local_draft
                 else None
             )
+            quest_rid = (
+                self._quest_req_id(room)
+                if closing and self._quest_engine is not None and local_quest
+                else None
+            )
             state_rid = (
                 self._state_req_id(room)
                 if closing and self._state_engine is not None
@@ -792,7 +851,7 @@ class RaidenReceiverMixin:
                 endpoint=endpoint,
                 remote=remote_slice,
                 local=local_slice,
-                unissued=_present_ids(swa_rid, draft_rid, state_rid),
+                unissued=_present_ids(swa_rid, draft_rid, quest_rid, state_rid),
             ):
                 return False
             if swa_rid is not None and not self._start_read_or_fail(
@@ -803,7 +862,7 @@ class RaidenReceiverMixin:
                 endpoint=swa_endpoint,
                 remote=remote_swa,
                 local=local_swa,
-                unissued=_present_ids(draft_rid, state_rid),
+                unissued=_present_ids(draft_rid, quest_rid, state_rid),
             ):
                 return False
             if draft_rid is not None and not self._start_read_or_fail(
@@ -814,6 +873,17 @@ class RaidenReceiverMixin:
                 endpoint=draft_endpoint,
                 remote=remote_draft,
                 local=local_draft,
+                unissued=_present_ids(quest_rid, state_rid),
+            ):
+                return False
+            if quest_rid is not None and not self._start_read_or_fail(
+                room=room,
+                engine=self._quest_engine,
+                req_id=quest_rid,
+                uuid=room,
+                endpoint=quest_endpoint,
+                remote=remote_quest,
+                local=local_quest,
                 unissued=_present_ids(state_rid),
             ):
                 return False
@@ -859,6 +929,7 @@ class RaidenReceiverMixin:
             remote_swa = list(self._decode.remote_swa_blocks.get(room, []))
             swa_endpoint = self._decode.remote_swa_endpoint.get(room, "")
             draft_endpoint = self._decode.remote_draft_endpoint.get(room, "")
+            quest_endpoint = self._decode.remote_quest_endpoint.get(room, "")
             local_dswa_orig = list(self._decode.local_draft_swa_blocks.get(room, []))
             remote_dswa_orig = list(self._decode.remote_draft_swa_blocks.get(room, []))
         # start_read needs equal-length, position-paired remote/local. Reconcile
@@ -879,11 +950,16 @@ class RaidenReceiverMixin:
             if self._draft_engine is not None
             else ([], [])
         )
+        remote_quest, local_quest = (
+            self._pair_blocks(remote_full_orig, local_full_orig)
+            if self._quest_engine is not None
+            else ([], [])
+        )
         if self._unified_swa_pool is not None:
             remote_swa, local_swa = self._pair_blocks(remote_swa, local_swa)
             remote = remote + remote_swa
             local = local + local_swa
-        if not local and not local_draft:
+        if not local and not local_draft and not local_quest:
             # Full prefix hit: all pages reside in local radix cache.
             # Mark reception complete for all KV engines upon receiving BLOCKS metadata.
             with self._state_lock:
@@ -894,6 +970,8 @@ class RaidenReceiverMixin:
                     self._completed_recv.add(self._swa_req_id(room))
                 if self._draft_engine is not None:
                     self._completed_recv.add(self._draft_req_id(room))
+                if self._quest_engine is not None:
+                    self._completed_recv.add(self._quest_req_id(room))
             if self._state_engine is not None:
                 # GDN state cannot be rebuilt from cached KV.
                 return self._start_state_only_pull(room)
@@ -942,6 +1020,22 @@ class RaidenReceiverMixin:
                 draft_cost = self._staging_cost(
                     draft_pages, self._draft_engine_max_blocks
                 )
+        quest_cost = 0
+        if self._quest_engine is not None:
+            quest_pages = len(set(local_quest))
+            if quest_pages > self._quest_engine_max_blocks:
+                self._reject_oversized_pull(
+                    room,
+                    quest_pages,
+                    self._quest_engine_max_blocks,
+                    "Quest k_summary",
+                    "SGLANG_RAIDEN_MAX_BLOCKS",
+                )
+                return False
+            if local_quest:
+                quest_cost = self._staging_cost(
+                    quest_pages, self._quest_engine_max_blocks
+                )
         state_cost = 0
         with self._state_lock:
             if str(room) in self._pulling:
@@ -961,10 +1055,13 @@ class RaidenReceiverMixin:
                 swa_cost,
                 state_pages=state_cost,
                 draft_pages=draft_cost,
+                quest_pages=quest_cost,
             ):
                 return False
             if self._draft_engine is not None and not local_draft:
                 self._completed_recv.add(self._draft_req_id(room))
+            if self._quest_engine is not None and not local_quest:
+                self._completed_recv.add(self._quest_req_id(room))
             # Status moves with the admission, under the same lock an abort
             # takes: a Transferring write can never follow the abort's Failed.
             self.update_status(room, KVPoll.Transferring)
@@ -972,6 +1069,11 @@ class RaidenReceiverMixin:
         draft_rid = (
             self._draft_req_id(room)
             if self._draft_engine is not None and local_draft
+            else None
+        )
+        quest_rid = (
+            self._quest_req_id(room)
+            if self._quest_engine is not None and local_quest
             else None
         )
         state_rid = self._state_req_id(room) if self._state_engine is not None else None
@@ -983,7 +1085,7 @@ class RaidenReceiverMixin:
             endpoint=endpoint,
             remote=remote,
             local=local,
-            unissued=_present_ids(swa_rid, draft_rid, state_rid),
+            unissued=_present_ids(swa_rid, draft_rid, quest_rid, state_rid),
         ):
             return False
         if swa_rid is not None and not self._start_read_or_fail(
@@ -994,7 +1096,7 @@ class RaidenReceiverMixin:
             endpoint=swa_endpoint,
             remote=remote_swa,
             local=local_swa,
-            unissued=_present_ids(draft_rid, state_rid),
+            unissued=_present_ids(draft_rid, quest_rid, state_rid),
         ):
             return False
         if draft_rid is not None and not self._start_read_or_fail(
@@ -1005,6 +1107,17 @@ class RaidenReceiverMixin:
             endpoint=draft_endpoint,
             remote=remote_draft,
             local=local_draft,
+            unissued=_present_ids(quest_rid, state_rid),
+        ):
+            return False
+        if quest_rid is not None and not self._start_read_or_fail(
+            room=room,
+            engine=self._quest_engine,
+            req_id=quest_rid,
+            uuid=room,
+            endpoint=quest_endpoint,
+            remote=remote_quest,
+            local=local_quest,
             unissued=_present_ids(state_rid),
         ):
             return False

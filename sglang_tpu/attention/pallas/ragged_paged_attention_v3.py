@@ -9431,9 +9431,15 @@ def _ragged_paged_attention_kernel(*args, **kwargs):
     # distribution_ref is at index 5 (after kv_lens, page_indices, cu_q_lens,
     # cu_kv_lens, cu_seq_mask_lens).
     extra_sp_count = kwargs.pop("extra_sp_count", 0)
+    has_k_summary = kwargs.pop("has_k_summary", False)
     cu_qgrps_ref = args[9] if extra_sp_count == 2 else None
     prefix_topk_ref = args[10] if extra_sp_count == 2 else None
     loop_args = args[:9] + args[9 + extra_sp_count :]
+    if has_k_summary:
+        k_summary_hbm_ref = loop_args[18]
+        loop_args = loop_args[:15] + loop_args[16:18] + loop_args[19:]
+    else:
+        k_summary_hbm_ref = None
 
     distribution_ref = loop_args[5]
     start_seq_idx, end_seq_idx = kwargs["case"].get_range(distribution_ref)
@@ -9445,6 +9451,7 @@ def _ragged_paged_attention_kernel(*args, **kwargs):
             *loop_args,
             cu_qgrps_ref=cu_qgrps_ref,
             prefix_topk_ref=prefix_topk_ref,
+            k_summary_hbm_ref=k_summary_hbm_ref,
             **kwargs,
         )
 
@@ -9563,9 +9570,12 @@ def _ragged_paged_attention_kernel_loop(
     bo_carry_ref=None,  # [16, 1024] bf16 when a3_out_layout is active
     q_sc_ref=None,  # [16, 8, bq_sz] f32 per-Q-token scale when fp8_qk is active
     bnew_kv_ref=None,  # [num_slots, bkv_sz, 1, 4, 128] fp8 staging when kv_pack_dense2 is active
+    k_sum_vmem_ref=None,  # [num_slots, bkv_p + 1, n_sub, 256] fp8 staging when k_summary is active
     *,
     cu_qgrps_ref=None,
     prefix_topk_ref=None,
+    k_summary_hbm_ref=None,
+    k_summary_mirror_64: bool = False,
     prefix_topk_slices: int = 0,
     prefix_topk_sink_slices: int = 0,
     prefix_static_sink_slices: int = 0,
@@ -11814,6 +11824,194 @@ def _ragged_paged_attention_kernel_loop(
                 )
         return kv_len_start + bkv_sz_frm_cache, bkv_sz_frm_new
 
+    def _update_k_summary(seq_idx, bkv_sem_idx, offset, update_sz, *, wait=False):
+        if k_summary_hbm_ref is None or k_sum_vmem_ref is None:
+            return
+        vmem_ref = bkv_x2_ref.at[bkv_sem_idx, :, :num_kv_heads_x2_per_kv_packing]
+        base = kv_base(seq_idx)
+        bkv_id = (offset - base) // bkv_sz
+        kv_p_start = offset // page_size
+        kv_p_end = cdiv(offset + update_sz, page_size)
+        n_pgs = kv_p_end - kv_p_start
+        ignore = offset % page_size
+        p_ignore = kv_p_start - base // page_size - bkv_id * bkv_p
+        start_kv_page_idx = cdiv(cu_kv_lens_ref[seq_idx], page_size)
+        page_indices_offset = start_kv_page_idx + kv_p_start
+        sem_ks = sems.at[6, bkv_sem_idx]
+        sem_rmw = sems.at[7, bkv_sem_idx]
+        n_sub = k_summary_hbm_ref.shape[1]
+        sub_toks = page_size // n_sub
+
+        if wait:
+            if interpret:
+                def _wait_ks_i(i, _):
+                    pg = page_indices_ref[page_indices_offset + i]
+                    d_i = k_summary_hbm_ref.at[pl.ds(pg, 1)]
+                    _async_copy(src=d_i, dst=d_i, sem=sem_ks, wait=True)
+                    return 0
+                lax.fori_loop(0, n_pgs, _wait_ks_i, 0, unroll=False)
+            else:
+                dst_ks = k_summary_hbm_ref.at[pl.ds(0, n_pgs)]
+                _async_copy(src=dst_ks, dst=dst_ks, sem=sem_ks, wait=True)
+            return
+
+        @pl.when(ignore > 0)
+        def _read_partial_k_sum():
+            pg0 = page_indices_ref[page_indices_offset]
+            src0 = k_summary_hbm_ref.at[pl.ds(pg0, 1)]
+            dst0 = k_sum_vmem_ref.at[bkv_sem_idx, pl.ds(bkv_p, 1)]
+            _async_copy(src0, dst0, sem_rmw, wait=False)
+            _async_copy(src=dst0, dst=dst0, sem=sem_rmw, wait=True)
+
+        def _sub_minmax(p_buf, ign, end_t, si):
+            t0_s = si * sub_toks
+            neg = jnp.bfloat16(-448.0)
+            pos = jnp.bfloat16(448.0)
+            pack_toks = 4 if kv_pack_bd4 else (2 if kv_pack_dense2 else 1)
+            sub_rows = sub_toks // pack_toks
+            width = 64 if (kv_pack_bd4 or k_summary_mirror_64) else 128
+            row0 = p_buf * phys_page_size + si * sub_rows
+            chunk_rows = min(sub_rows, 16)
+            n_chunks = sub_rows // chunk_rows
+            init_hi = jnp.full((1, width), neg, jnp.bfloat16)
+            init_lo = jnp.full((1, width), pos, jnp.bfloat16)
+
+            def _chunk(ci, carry):
+                c_hi, c_lo = carry
+                blk = vmem_ref[
+                    pl.ds(row0 + ci * chunk_rows, chunk_rows), 0, :, :
+                ]
+                if kv_pack_bd4:
+                    u0 = blk[:, 0, :]
+                    u2 = blk[:, 2, :]
+                    r_vec = (
+                        t0_s
+                        + ci * (chunk_rows * 4)
+                        + 4 * lax.broadcasted_iota(jnp.int32, (chunk_rows, 64), 0)
+                    )
+                    kmax_c = jnp.full((chunk_rows, 64), neg, jnp.bfloat16)
+                    kmin_c = jnp.full((chunk_rows, 64), pos, jnp.bfloat16)
+                    for lane, k_sl in (
+                        (0, u0[:, :64]),
+                        (1, u0[:, 64:]),
+                        (2, u2[:, :64]),
+                        (3, u2[:, 64:]),
+                    ):
+                        kb = k_sl.astype(jnp.bfloat16)
+                        tl = r_vec + lane
+                        ok = jnp.logical_and(tl >= ign, tl < end_t)
+                        kmax_c = jnp.maximum(kmax_c, jnp.where(ok, kb, neg))
+                        kmin_c = jnp.minimum(kmin_c, jnp.where(ok, kb, pos))
+                elif kv_pack_dense2:
+                    ke = blk[:, 0, :].astype(jnp.bfloat16)
+                    ko = blk[:, 2, :].astype(jnp.bfloat16)
+                    r_vec = (
+                        t0_s
+                        + ci * (chunk_rows * 2)
+                        + 2 * lax.broadcasted_iota(jnp.int32, (chunk_rows, 128), 0)
+                    )
+                    oke = jnp.logical_and(r_vec >= ign, r_vec < end_t)
+                    oko = jnp.logical_and(r_vec + 1 >= ign, r_vec + 1 < end_t)
+                    kmax_c = jnp.maximum(
+                        jnp.where(oke, ke, neg), jnp.where(oko, ko, neg)
+                    )
+                    kmin_c = jnp.minimum(
+                        jnp.where(oke, ke, pos), jnp.where(oko, ko, pos)
+                    )
+                else:
+                    ka = (
+                        blk[:, 0, :64] if k_summary_mirror_64 else blk[:, 0, :]
+                    ).astype(jnp.bfloat16)
+                    t_vec = (
+                        t0_s
+                        + ci * chunk_rows
+                        + lax.broadcasted_iota(jnp.int32, (chunk_rows, width), 0)
+                    )
+                    ok = jnp.logical_and(t_vec >= ign, t_vec < end_t)
+                    kmax_c = jnp.where(ok, ka, neg)
+                    kmin_c = jnp.where(ok, ka, pos)
+                return (
+                    jnp.maximum(c_hi, jnp.max(kmax_c, axis=0, keepdims=True)),
+                    jnp.minimum(c_lo, jnp.min(kmin_c, axis=0, keepdims=True)),
+                )
+
+            m_hi, m_lo = lax.fori_loop(
+                0, n_chunks, _chunk, (init_hi, init_lo), unroll=False
+            )
+            if kv_pack_bd4 or k_summary_mirror_64:
+                return (
+                    jnp.concatenate([m_hi, m_hi], axis=1),
+                    jnp.concatenate([m_lo, m_lo], axis=1),
+                )
+            return m_hi, m_lo
+
+        def _ks_body(i, states):
+            rem_sz, ign = states
+            sz = jnp.minimum(page_size - ign, rem_sz)
+            end_t = ign + sz
+            pg = page_indices_ref[page_indices_offset + i]
+            p_buf = p_ignore + i
+            sub_mm = [_sub_minmax(p_buf, ign, end_t, si) for si in range(n_sub)]
+
+            @pl.when(ign == 0)
+            def _ks_reset():
+                rows_f8 = []
+                for si in range(n_sub):
+                    t0_s = si * sub_toks
+                    nmax, nmin = sub_mm[si]
+                    has_any = end_t > t0_s
+                    omax = jnp.where(has_any, nmax, jnp.bfloat16(448.0))
+                    omin = jnp.where(has_any, nmin, jnp.bfloat16(-448.0))
+                    rows_f8.append(
+                        jnp.concatenate([omax, omin], axis=1).astype(jnp.float8_e4m3fn)
+                    )
+                out_blk = rows_f8[0] if n_sub == 1 else jnp.concatenate(rows_f8, axis=0)
+                k_sum_vmem_ref[bkv_sem_idx, i] = out_blk
+
+            @pl.when(ign > 0)
+            def _ks_merge():
+                old_blk = k_sum_vmem_ref[bkv_sem_idx, bkv_p].astype(jnp.bfloat16)
+                rows_f8 = []
+                for si in range(n_sub):
+                    t0_s = si * sub_toks
+                    t1_s = t0_s + sub_toks
+                    nmax, nmin = sub_mm[si]
+                    omax_old = old_blk[si : si + 1, :128]
+                    omin_old = old_blk[si : si + 1, 128:]
+                    omax = jnp.where(
+                        ign >= t1_s,
+                        omax_old,
+                        jnp.where(
+                            ign > t0_s,
+                            jnp.maximum(omax_old, nmax),
+                            jnp.where(end_t > t0_s, nmax, jnp.bfloat16(448.0)),
+                        ),
+                    )
+                    omin = jnp.where(
+                        ign >= t1_s,
+                        omin_old,
+                        jnp.where(
+                            ign > t0_s,
+                            jnp.minimum(omin_old, nmin),
+                            jnp.where(end_t > t0_s, nmin, jnp.bfloat16(-448.0)),
+                        ),
+                    )
+                    rows_f8.append(
+                        jnp.concatenate([omax, omin], axis=1).astype(jnp.float8_e4m3fn)
+                    )
+                out_blk = rows_f8[0] if n_sub == 1 else jnp.concatenate(rows_f8, axis=0)
+                k_sum_vmem_ref[bkv_sem_idx, i] = out_blk
+
+            _async_copy(
+                k_sum_vmem_ref.at[bkv_sem_idx, pl.ds(i, 1)],
+                k_summary_hbm_ref.at[pl.ds(pg, 1)],
+                sem_ks,
+                wait=False,
+            )
+            return rem_sz - sz, 0
+
+        lax.fori_loop(0, n_pgs, _ks_body, (update_sz, ignore), unroll=False)
+
     def _update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz, *, wait=False):
         sem = sems.at[3, bkv_sem_idx]
         vmem_ref = bkv_x2_ref.at[bkv_sem_idx, :, :num_kv_heads_x2_per_kv_packing]
@@ -11897,6 +12095,7 @@ def _ragged_paged_attention_kernel_loop(
                         sem=sem,
                         wait=True,
                     )
+            _update_k_summary(seq_idx, bkv_sem_idx, offset, update_sz, wait=wait)
             return
 
         def loop_body(i, states):
@@ -11951,6 +12150,7 @@ def _ragged_paged_attention_kernel_loop(
                     sem=sem,
                     wait=True,
                 )
+        _update_k_summary(seq_idx, bkv_sem_idx, offset, update_sz, wait=wait)
 
     bq_row_align = (
         32
@@ -14909,6 +15109,7 @@ def ragged_paged_attention(
     _prefill_topk_tail_local: int = 0,
     _prefill_topk_kpool: int = 1,
     _prefill_topk_global_k: int = 0,
+    k_summary: jax.Array | None = None,
 ):
     """Ragged paged attention with fused KV cache.
 
@@ -15173,12 +15374,36 @@ def ragged_paged_attention(
     use_custom_mask = custom_mask is not None
     if use_custom_mask and use_causal_mask:
         raise ValueError("custom_mask requires causal=0.")
+    if k_summary is not None:
+        if sliding_window is not None:
+            raise ValueError(
+                "k_summary is only supported on Full attention (sliding_window=None)."
+            )
+        if k_summary.ndim != 3 or k_summary.dtype != jnp.float8_e4m3fn:
+            raise ValueError(
+                f"k_summary must be 3D float8_e4m3fn, got shape={k_summary.shape} dtype={k_summary.dtype}."
+            )
+        if (
+            k_summary.shape[0] != kv_cache_fused_processed.shape[0]
+            or k_summary.shape[1] not in (1, 4, 8)
+            or k_summary.shape[2] != 256
+            or page_size % k_summary.shape[1] != 0
+        ):
+            raise ValueError(
+                f"k_summary shape mismatch: got {k_summary.shape}, expected "
+                f"({kv_cache_fused_processed.shape[0]}, n_sub in (1,4,8), 256) with page_size={page_size}."
+            )
+        if num_kv_heads_x2_per_kv_packing != 1:
+            raise ValueError(
+                f"k_summary requires num_kv_heads_x2_per_kv_packing == 1, got {num_kv_heads_x2_per_kv_packing}."
+            )
     tpu_version = 0 if _interpret else get_tpu_version()
 
     def run_rpa_kernel(
         q,
         kv_cache,
         *,
+        k_summary_cur=None,
         bq_sz,
         bkv_sz,
         bq_csz,
@@ -15186,6 +15411,7 @@ def ragged_paged_attention(
         static_q_len=None,
         case: RpaCase = RpaCase.MIXED,
     ):
+        has_k_sum = k_summary_cur is not None
         in_specs = [
             pl.BlockSpec(memory_space=pltpu.HBM),  # q
             pl.BlockSpec(memory_space=pltpu.HBM),  # kv
@@ -15201,11 +15427,21 @@ def ragged_paged_attention(
                 if attention_sink is not None
                 else None
             ),  # attention_sink
+            *(
+                [pl.BlockSpec(memory_space=pltpu.HBM)]
+                if has_k_sum
+                else []
+            ),  # k_summary
         ]
 
         out_specs = [
             pl.BlockSpec(memory_space=pltpu.HBM),
             pl.BlockSpec(memory_space=pltpu.HBM),
+            *(
+                [pl.BlockSpec(memory_space=pltpu.HBM)]
+                if has_k_sum
+                else []
+            ),
         ]
 
         bkv_stride = num_kv_heads_x2_per_kv_packing
@@ -15639,13 +15875,30 @@ def ragged_paged_attention(
                     kv_cache.dtype,
                 )
             )
+        if has_k_sum:
+            if len(extra_scratches) < 8:
+                extra_scratches = list(extra_scratches) + [None] * (
+                    8 - len(extra_scratches)
+                )
+            extra_scratches.append(
+                pltpu.VMEM(
+                    (
+                        num_slots,
+                        max(1, bkv_sz // page_size) + 1,
+                        k_summary_cur.shape[1],
+                        256,
+                    ),
+                    jnp.float8_e4m3fn,
+                )
+            )
 
+        n_sem_rows = 8 if has_k_sum else (6 if need_bnew_kv else 5)
         scratch_shapes = [
             bkvmask_double_buf,
             bkv_double_buf,
             bq_double_buf,
             bo_double_buf,
-            pltpu.SemaphoreType.DMA((6 if need_bnew_kv else 5, num_slots)),
+            pltpu.SemaphoreType.DMA((n_sem_rows, num_slots)),
             l_scratch,
             m_scratch,
             acc_scratch,
@@ -16219,6 +16472,14 @@ def ragged_paged_attention(
                 kvc_arg_idx: 1,  # kv_cache -> updated_kv_cache
             }
         )
+        if has_k_sum:
+            ksum_arg_idx = (
+                q_arg_idx
+                + 4
+                + (1 if custom_mask is not None else 0)
+                + (1 if attention_sink is not None else 0)
+            )
+            out_aliases[ksum_arg_idx] = 2
         valid_lane_dim = (
             head_dim // (-_fused_out_pack)
             if (_prepared_inputs and _fused_out_pack < 0)
@@ -16256,6 +16517,8 @@ def ragged_paged_attention(
                 interpret=bool(_interpret),
                 valid_lane_dim=valid_lane_dim,
                 extra_sp_count=extra_sp_count,
+                has_k_summary=has_k_sum,
+                k_summary_mirror_64=(actual_num_kv_heads * actual_head_dim) == 64,
                 prefix_topk_slices=prefix_topk_slices_eff,
                 prefix_topk_sink_slices=prefix_topk_sink_slices_eff,
                 prefix_static_sink_slices=prefix_static_sink_slices_eff,
@@ -16287,11 +16550,21 @@ def ragged_paged_attention(
                 [
                     pltpu.HBM(shape=o_out_shape, dtype=o_out_dtype),
                     pltpu.HBM(shape=kv_cache.shape, dtype=kv_cache.dtype),
+                    *(
+                        [pltpu.HBM(shape=k_summary_cur.shape, dtype=k_summary_cur.dtype)]
+                        if has_k_sum
+                        else []
+                    ),
                 ]
                 if tpu_version >= 7
                 else [
                     jax.ShapeDtypeStruct(shape=o_out_shape, dtype=o_out_dtype),
                     jax.ShapeDtypeStruct(shape=kv_cache.shape, dtype=kv_cache.dtype),
+                    *(
+                        [jax.ShapeDtypeStruct(shape=k_summary_cur.shape, dtype=k_summary_cur.dtype)]
+                        if has_k_sum
+                        else []
+                    ),
                 ]
             ),
             input_output_aliases=out_aliases,
@@ -16304,7 +16577,12 @@ def ragged_paged_attention(
         if tpu_version >= 7:
 
             @jax.jit
-            def run(scalar_prefetches, q, kv, kv_cache):
+            def run(scalar_prefetches, q, kv, kv_cache, k_sum):
+                extra_ks = (
+                    (pltpu.with_memory_space_constraint(k_sum, pltpu.HBM),)
+                    if has_k_sum
+                    else ()
+                )
                 return kernel(
                     *scalar_prefetches,
                     pltpu.with_memory_space_constraint(q, pltpu.HBM),
@@ -16317,11 +16595,13 @@ def ragged_paged_attention(
                     ),
                     zero_mask,
                     attention_sink,
+                    *extra_ks,
                 )
 
         else:
 
-            def run(scalar_prefetches, q, kv, kv_cache):
+            def run(scalar_prefetches, q, kv, kv_cache, k_sum):
+                extra_ks = (k_sum,) if has_k_sum else ()
                 return kernel(
                     *scalar_prefetches,
                     q,
@@ -16330,9 +16610,10 @@ def ragged_paged_attention(
                     custom_mask,
                     zero_mask,
                     attention_sink,
+                    *extra_ks,
                 )
 
-        return run(scalar_prefetches, q, kv, kv_cache)
+        return run(scalar_prefetches, q, kv, kv_cache, k_summary_cur)
 
     def _prepare_block_sizes(block_sizes, case):
         if block_sizes is None:
@@ -16423,22 +16704,32 @@ def ragged_paged_attention(
 
     if chunk_prefill_size is not None:
         # Prefill-only
-        q, kv_cache_fused_processed = run_rpa_kernel(
+        res_p = run_rpa_kernel(
             q,
             kv_cache_fused_processed,
+            k_summary_cur=k_summary,
             **_prepare_block_sizes(p_block_sizes, RpaCase.PREFILL),
             static_q_len=chunk_prefill_size,
             case=RpaCase.PREFILL,
         )
+        if k_summary is not None:
+            q, kv_cache_fused_processed, k_summary = res_p
+        else:
+            q, kv_cache_fused_processed = res_p
     # Mixed
     if not _skip_mixed:
-        q, kv_cache_fused_processed = run_rpa_kernel(
+        res_m = run_rpa_kernel(
             q,
             kv_cache_fused_processed,
+            k_summary_cur=k_summary,
             **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
             static_q_len=None,
             case=RpaCase.MIXED,
         )
+        if k_summary is not None:
+            q, kv_cache_fused_processed, k_summary = res_m
+        else:
+            q, kv_cache_fused_processed = res_m
 
     out_final = (
         q
@@ -16473,12 +16764,12 @@ def ragged_paged_attention(
     if _decode_gate_in_values and values is not None and out_final.ndim == 2:
         sig_g = jax.nn.sigmoid(values.astype(jnp.float32)).astype(out_final.dtype)
         out_final = sig_g * out_final
-    return (
-        out_final,
-        prepare_updated_kv_cache_fused(
-            kv_cache_fused_processed, actual_num_kv_heads, actual_head_dim
-        ),
+    updated_kvc = prepare_updated_kv_cache_fused(
+        kv_cache_fused_processed, actual_num_kv_heads, actual_head_dim
     )
+    if k_summary is not None:
+        return out_final, updated_kvc, k_summary
+    return out_final, updated_kvc
 
 
 def write_kv_only_rpa_v3(

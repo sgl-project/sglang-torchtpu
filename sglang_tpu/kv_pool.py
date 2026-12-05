@@ -498,6 +498,12 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
             _zeros_kv_buffer(shape, self.store_dtype, self.device)
             for _ in range(self.layer_num)
         ]
+        self.quest_k_summary: Optional[list[torch.Tensor]] = None
+        if (
+            tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
+            and getattr(self, "allocation_label", "") not in ("SWA", "Unified")
+        ):
+            self.init_quest_k_summary()
 
         # Mirrors used by the rest of SGLang. These are recomputed lazily; the
         # fused buffer is the source of truth.
@@ -511,13 +517,51 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
             device=self.device,
         )
 
+    def init_quest_k_summary(
+        self, num_layers: Optional[int] = None, n_sub: int = 1
+    ) -> list[torch.Tensor]:
+        """Allocate ``(num_blocks, n_sub, 256) float8_e4m3fn`` Quest summaries.
+
+        Initializes ``[:128] = +448.0`` (``k_max``) and ``[128:] = -448.0`` (``k_min``)
+        so uninitialized pages remain NaN-free (float8_e4m3fn has no ``inf``).
+        """
+        n_layers = self.layer_num if num_layers is None else int(num_layers)
+        if self.quest_k_summary is not None:
+            return self.quest_k_summary
+        bufs: list[torch.Tensor] = []
+        for _ in range(n_layers):
+            t = torch.empty(
+                (self.num_blocks, n_sub, 256),
+                dtype=torch.float8_e4m3fn,
+                device=self.device,
+            )
+            t[..., :128] = 448.0
+            t[..., 128:] = -448.0
+            bufs.append(t)
+        self.quest_k_summary = bufs
+        return bufs
+
+    def get_quest_k_summary(self, layer_id: int) -> Optional[torch.Tensor]:
+        if self.quest_k_summary is None:
+            return None
+        idx = layer_id - self.start_layer
+        if idx < 0 or idx >= len(self.quest_k_summary):
+            return None
+        return self.quest_k_summary[idx]
+
     def _clear_buffers(self):
         del self.kv_buffer
+        if self.quest_k_summary is not None:
+            del self.quest_k_summary
+            self.quest_k_summary = None
 
     def get_kv_size_bytes(self):
         size_bytes = 0
         for buf in self.kv_buffer:
             size_bytes += get_tensor_size_bytes(buf)
+        if self.quest_k_summary is not None:
+            for buf in self.quest_k_summary:
+                size_bytes += get_tensor_size_bytes(buf)
         # Report as a (k_size, v_size) tuple for compatibility with the
         # base-class accounting; the buffers are fused so we split evenly.
         return size_bytes // 2, size_bytes // 2
@@ -868,6 +912,12 @@ class TpuSeqAlongLaneKVPool(TpuFusedMHATokenToKVPool):
             _zeros_kv_buffer(shape, self.store_dtype, self.device)
             for _ in range(self.layer_num)
         ]
+        self.quest_k_summary: Optional[list[torch.Tensor]] = None
+        if (
+            tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
+            and getattr(self, "allocation_label", "") not in ("SWA", "Unified")
+        ):
+            self.init_quest_k_summary()
         self.data_ptrs = torch.tensor(
             [x.data_ptr() for x in self.kv_buffer],
             dtype=torch.uint64,

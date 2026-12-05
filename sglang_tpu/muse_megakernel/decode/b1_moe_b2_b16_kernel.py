@@ -257,6 +257,8 @@ def _b1_moe_b2_replicated_b16_impl(
     step_c_scope1_shapes: tuple = (),
     step_c_scope2_shapes: tuple = (),
     final_norm_only: bool = False,
+    rpa_has_quest: bool = False,
+    rpa_quest_smem_base: int = 0,
 ) -> None:
     """Shared Pallas kernel body for replicated ``B=8/16`` Step (b), Step (c), and L61."""
     from jax import lax
@@ -325,6 +327,7 @@ def _b1_moe_b2_replicated_b16_impl(
         next_w_qkv_hbm = next_s_qkv_ref = None
         next_w_gate_hbm = next_s_gate_ref = cos_sin_ref = None
     kv_cache_hbm_ref = next(it) if has_rpad else None
+    k_summary_hbm_ref = next(it) if (has_rpad and rpa_has_quest) else None
 
     # Outputs.
     if final_norm_only:
@@ -645,9 +648,11 @@ def _b1_moe_b2_replicated_b16_impl(
         dummy_bf16,
         sems: dict,
         rpad_refs: tuple | None,
+        quest_refs: tuple | None = None,
         written_cnt_smem_ref=None,
         rpad_bkv_sems=None,
         rpad_cache_write_sem=None,
+        quest_dma_sem=None,
     ) -> None:
         if final_norm_only:
             _run_rep_fnorm_epilogue(
@@ -860,6 +865,24 @@ def _b1_moe_b2_replicated_b16_impl(
                 use_grp_vec=rpa_use_grp_vec,
                 skip_kv_write=rpa_skip_kv_write,
                 kv_pack_bd4=rpa_kv_pack_bd4,
+                **(
+                    dict(
+                        k_summary_hbm_ref=k_summary_hbm_ref,
+                        quest_kmm_vmem_ref=quest_refs[0],
+                        quest_sc_vmem_ref=quest_refs[1],
+                        quest_words_vmem_ref=quest_refs[2],
+                        quest_dma_sem=quest_dma_sem,
+                        quest_smem_base=rpa_quest_smem_base,
+                    )
+                    if (
+                        rpa_has_quest
+                        and k_summary_hbm_ref is not None
+                        and quest_refs is not None
+                        and quest_refs[0] is not None
+                        and quest_dma_sem is not None
+                    )
+                    else {}
+                ),
             )
             if rows >= 32 and rows % 32 == 0:
                 half_r = rows // 2
@@ -1013,16 +1036,30 @@ def _b1_moe_b2_replicated_b16_impl(
     sems = _unpack_rep_sems(it, msc_outer)
     written_cnt_smem_ref = next(it)
     if world_size == 16:
-        # fan_send_sem has 16 entries; Bridge 2b uses 0..8, leaving 9..13 free for RPAd.
+        # fan_send_sem has 16 entries; Bridge 2b uses 0..8, leaving 9..15 free for RPAd + Quest.
         rpad_bkv_sems = msc_outer["fan_send_sem"].at[pl.ds(9, rpa_cfg.num_slots)]
         rpad_cache_write_sem = (
             None
             if rpa_skip_kv_write
-            else msc_outer["fan_send_sem"].at[pl.ds(13, 1)]
+            else msc_outer["fan_send_sem"].at[pl.ds(9 + rpa_cfg.num_slots, 1)]
         )
+        if rpa_has_quest:
+            from sglang_tpu.muse_megakernel.decode.b1_moe_b2_kernel import _quest_n_kmm_slots
+
+            q_sem_slots = _quest_n_kmm_slots(rpa_cfg)
+            q_sem_off = 9 + rpa_cfg.num_slots + (0 if rpa_skip_kv_write else 1)
+            fan_ssem = msc_outer["fan_send_sem"]
+            quest_dma_sem = (
+                fan_ssem.at[pl.ds(q_sem_off, q_sem_slots)]
+                if (q_sem_off + q_sem_slots) <= int(fan_ssem.shape[0])
+                else next(it)
+            )
+        else:
+            quest_dma_sem = None
     else:
         rpad_bkv_sems = next(it)
         rpad_cache_write_sem = None if rpa_skip_kv_write else next(it)
+        quest_dma_sem = next(it) if rpa_has_quest else None
 
     def _run_scope1(*s1_refs) -> None:
         moe_s1 = list(s1_refs[:step_c_n_moe_scope1])
@@ -1112,6 +1149,11 @@ def _b1_moe_b2_replicated_b16_impl(
             if (getattr(rpa_cfg, "hoist_new_kv", False) or rpa_use_grp_vec)
             else None
         )
+        quest_refs_s2 = (
+            (next(s2_it), next(s2_it), next(s2_it))
+            if rpa_has_quest
+            else (None, None, None)
+        )
         _run_stage5_6_rep_b2_rpad(
             moe_out_vmem=own_half,
             w_post_buf=w_post_outer,
@@ -1135,9 +1177,11 @@ def _b1_moe_b2_replicated_b16_impl(
                 kv_write_vmem_ref,
                 init_sv_vmem_ref,
             ),
+            quest_refs=quest_refs_s2,
             written_cnt_smem_ref=written_cnt_smem_ref,
             rpad_bkv_sems=rpad_bkv_sems,
             rpad_cache_write_sem=rpad_cache_write_sem,
+            quest_dma_sem=quest_dma_sem,
         )
 
     pl.run_scoped(_run_scope2, *step_c_scope2_shapes)
@@ -1900,12 +1944,15 @@ def b1_moe_b2_rpad_replicated_b16_jax(
     collective_id: int = _W8_CID_BASE + 26,
     interpret: bool = False,
     skip_kv_write: bool = False,
+    k_summary: jax.Array | None = None,
 ):
     """Fused replicated ``B=8/16`` Step (c) superkernel: ``[rep_b1 + muse_sparse + rep_b2 + RPAd]``."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
     from sglang_tpu.attention.pallas.rpa_v3_decode_fast import align_to, cdiv
     from sglang_tpu.muse_megakernel.decode.b1_moe_b2_kernel import (
+        _need_outer_quest_sem,
+        _resolve_quest_rpad_plan,
         resolve_step_c_rpa_plan,
     )
 
@@ -2062,6 +2109,17 @@ def b1_moe_b2_rpad_replicated_b16_jax(
             + run_cfg.num_slots
             + max(4 * max(max_num_seqs * max_blks_4k, 0), sh_smem_words)
         )
+        q_plan = _resolve_quest_rpad_plan(
+            k_summary,
+            rpa_cfg=run_cfg,
+            sliding_window=eff_sw,
+            pages_per_seq=pages_per_seq,
+            max_num_seqs=max_num_seqs,
+            smem_words=smem_words,
+        )
+        has_quest = q_plan["has_quest"]
+        quest_smem_base = q_plan["quest_smem_base"]
+        smem_words = q_plan["smem_words"]
         rg_grp = (
             run_cfg.ring_group_size
             if (run_grp_vec and run_cfg.loop_kind == "ring4k")
@@ -2093,6 +2151,7 @@ def b1_moe_b2_rpad_replicated_b16_jax(
                 if (run_cfg.hoist_new_kv or run_grp_vec)
                 else ()
             ),
+            *q_plan["quest_vmem_shapes"],
         )
         outer_rpad_meta = [
             smem((smem_words,), jnp.int32),
@@ -2105,7 +2164,29 @@ def b1_moe_b2_rpad_replicated_b16_jax(
                 if world_size == 8
                 else []
             ),
+            *(
+                ([sem((q_plan["n_kmm_slots"],))])
+                if _need_outer_quest_sem(
+                    world_size=world_size,
+                    rpa_num_slots=run_cfg.num_slots,
+                    rpa_skip_kv_write=skip_kv_write,
+                    has_quest=has_quest,
+                    quest_sem_slots=q_plan["n_kmm_slots"],
+                    max_aliased_sems=16,
+                    base_off=9,
+                )
+                else []
+            ),
         ]
+        eff_in_specs = in_specs + ((h_sp,) if has_quest else ())
+        k_sum_arg = (
+            (
+                q_plan["k_sum_in"]
+                if interpret_mode
+                else pltpu.with_memory_space_constraint(q_plan["k_sum_in"], hbm)
+            ),
+        ) if has_quest else ()
+        eff_call_args = (*call_args, *k_sum_arg)
         kernel_fn = functools.partial(
             _b1_moe_b2_rpad_replicated_b16_kernel,
             world_size=world_size,
@@ -2150,6 +2231,8 @@ def b1_moe_b2_rpad_replicated_b16_jax(
             step_c_n_b1_scope1=st["step_c_n_b1_scope1"],
             step_c_scope1_shapes=st["step_c_scope1_shapes"],
             step_c_scope2_shapes=scope2_vmem,
+            rpa_has_quest=has_quest,
+            rpa_quest_smem_base=quest_smem_base,
         )
         return pl.pallas_call(
             kernel_fn,
@@ -2157,7 +2240,7 @@ def b1_moe_b2_rpad_replicated_b16_jax(
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=len(scalar_args),
                 grid=(1,),
-                in_specs=in_specs,
+                in_specs=eff_in_specs,
                 out_specs=out_specs,
                 scratch_shapes=st["step_c_outer_scratch"] + outer_rpad_meta,
             ),
@@ -2175,7 +2258,7 @@ def b1_moe_b2_rpad_replicated_b16_jax(
                 f"{pack_tag}"
                 f"_{'rope' if st['has_rope'] else 'nope'}"
             ),
-        )(*call_args)
+        )(*eff_call_args)
 
     # Adaptive 1K (lax.cond) is disabled: wrapping the 16 Full-Attn Step (c)
     # calls in HLO conditionals shatters XLA code deduplication across the 45

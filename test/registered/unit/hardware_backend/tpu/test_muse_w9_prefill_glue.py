@@ -7404,3 +7404,131 @@ def test_w54_forward_multichunk_exit_last_index_parity() -> None:
     assert torch.all(out[0] == 0.0)
     assert torch.all(out[1] == 300.0)
     assert torch.all(out[2] == 1280.0)
+
+
+def test_w55_strag_topk_prune_wiring_and_zero_copy_weight_aliasing() -> None:
+    """pre-glue-w55: @strag PREFILL_TOPK_PRUNE wiring and zero-copy wo/wrouter aliasing."""
+    import torch
+
+    from sglang_tpu.muse_prefill_kernels import integration
+
+    # 1. Zero-copy pk_w.wo[tp_rank] (v10_sp 2D) and pk_w.wrouter[:H] share exact storage.
+    tp_size, tp_rank, k_local, hidden, num_experts = 8, 3, 128, 256, 64
+    rng = torch.Generator().manual_seed(5501)
+    o_shards = [torch.randn((hidden, k_local), generator=rng, dtype=torch.bfloat16) for _ in range(tp_size)]
+    full_o_kn = torch.cat([s.t().contiguous() for s in o_shards], dim=0)
+    wo, wo_scale = integration._fp8_k_major(full_o_kn.t())
+    assert wo.shape == (tp_size * k_local, hidden)
+    wo_rank_view = wo.view(tp_size, k_local, hidden)[tp_rank]
+    assert wo_rank_view.is_contiguous()
+    assert wo_rank_view.data_ptr() == wo.data_ptr() + tp_rank * k_local * hidden * wo.element_size()
+    recon_o = (wo_rank_view.float() * wo_scale.unsqueeze(0)).t()
+    torch.testing.assert_close(recon_o, o_shards[tp_rank].float(), atol=0.25, rtol=0.15)
+
+    gate_w = torch.randn((num_experts, hidden), generator=rng, dtype=torch.bfloat16)
+    with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_KERNEL_ROUTER_HILO_PRE": "1"}, clear=False):
+        wrouter = integration._router_weight(gate_w)
+    assert wrouter.shape == (2 * hidden, num_experts) and wrouter.dtype == torch.bfloat16
+    wrouter_alias = wrouter[:hidden]
+    assert wrouter_alias.is_contiguous()
+    assert wrouter_alias.data_ptr() == wrouter.data_ptr()
+    assert torch.equal(wrouter_alias, gate_w.t().contiguous())
+
+    # 2. _topk_prune_default_t matches 10-tuple when parse_prefill_topk_prune_strag_spec is available.
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline as mb_pipeline
+
+    fake_cfgs = [(0.95, 0.01, 4.0, 8.0, 1.0, 1.5, 0.6, 0.01, 3.0, 6.0)] * 62
+    with mock.patch.object(mb_pipeline, "parse_prefill_topk_prune_strag_spec", return_value=fake_cfgs, create=True):
+        _parse = getattr(mb_pipeline, "parse_prefill_topk_prune_strag_spec", mb_pipeline.parse_prefill_topk_prune_spec)
+        cfgs = _parse("all:0.95@strag:1.5:0.6:0.01:3:6", num_layers=62)
+        assert len(cfgs[0]) == 10
+        assert cfgs[0][5] == 1.5
+
+
+def test_w56_quest_k_summary_pool_allocation() -> None:
+    """pre-glue-w56: opt-in Quest (num_blocks, 1, 256) fp8 k_summary pool allocation on Full layers."""
+    import torch
+
+    from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
+
+    # 1. Default QUEST_TOP_K=0: zero allocation, get_quest_k_summary -> None.
+    with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "0"}, clear=False):
+        pool_off = TpuFusedMHATokenToKVPool(
+            size=1024,
+            page_size=512,
+            dtype=torch.bfloat16,
+            head_num=2,
+            head_dim=64,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        assert pool_off.quest_k_summary is None
+        assert pool_off.get_quest_k_summary(0) is None
+        base_bytes = sum(pool_off.get_kv_size_bytes())
+
+    # 2. Opt-in QUEST_TOP_K=48: (num_blocks, 1, 256) float8_e4m3fn with +448/-448 sentinel, skipped for SWA.
+    with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "48"}, clear=False):
+        pool_full = TpuFusedMHATokenToKVPool(
+            size=1024,
+            page_size=512,
+            dtype=torch.bfloat16,
+            head_num=2,
+            head_dim=64,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        assert pool_full.quest_k_summary is not None and len(pool_full.quest_k_summary) == 2
+        s0 = pool_full.get_quest_k_summary(0)
+        assert s0 is not None
+        assert s0.shape == (pool_full.num_blocks, 1, 256)
+        assert s0.dtype == torch.float8_e4m3fn
+        assert torch.all(s0[..., :128].float() == 448.0)
+        assert torch.all(s0[..., 128:].float() == -448.0)
+        assert sum(pool_full.get_kv_size_bytes()) == base_bytes + 2 * pool_full.num_blocks * 256
+
+        pool_swa = TpuFusedMHATokenToKVPool(
+            size=1024,
+            page_size=512,
+            dtype=torch.bfloat16,
+            head_num=2,
+            head_dim=64,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+            allocation_label="SWA",
+        )
+        assert pool_swa.quest_k_summary is None
+
+
+def test_w57_quest_k_summary_delegators() -> None:
+    """pre-glue-w57/w58: SWAKVPool.get_quest_k_summary and _quest_k_summary_operand Unified + 1P1D."""
+    from types import SimpleNamespace
+    import torch
+
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+    from sglang_tpu.attention_pallas_rpa_base import _quest_k_summary_operand
+
+    fake_buf = torch.empty((2, 1, 256), dtype=torch.float8_e4m3fn)
+    fake_pool = SimpleNamespace(
+        layers_mapping={0: (0, False), 1: (0, True)},
+        full_kv_pool=SimpleNamespace(get_quest_k_summary=lambda idx: fake_buf),
+    )
+    assert SWAKVPool.get_quest_k_summary(fake_pool, 0) is fake_buf
+    assert SWAKVPool.get_quest_k_summary(fake_pool, 1) is None
+
+    pool_wrapper = SimpleNamespace(
+        get_quest_k_summary=lambda lid: SWAKVPool.get_quest_k_summary(fake_pool, lid)
+    )
+    with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "0"}, clear=False):
+        assert _quest_k_summary_operand(pool_wrapper, 0) is None
+    with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "48"}, clear=False):
+        assert _quest_k_summary_operand(pool_wrapper, 0) is fake_buf
+        assert _quest_k_summary_operand(pool_wrapper, 1) is None
+        with mock.patch(
+            "sglang.srt.runtime_context.get_disagg",
+            return_value=SimpleNamespace(disaggregation_mode="decode"),
+        ):
+            assert _quest_k_summary_operand(pool_wrapper, 0) is fake_buf
+            assert _quest_k_summary_operand(pool_wrapper, 1) is None

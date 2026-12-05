@@ -623,6 +623,9 @@ class TpuEnvs:
     # (64 seqs x dq=6 DFlash d=6 verify & draft) across MuseSparkMoE fuse-all decode,
     # decode_norm_router, decode_qkv_epilogue, bridge_all_reduce, and DFlash FP8 draft.
     SGLANG_TPU_MUSE_DECODE_B384 = EnvBool(False)
+    # Muse decode Quest page-summary KV selection: top-K Full-layer pages per seq
+    # (0 = off, zero k_summary HBM allocation).
+    SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K = EnvInt(0)
     # Muse decode D6: row-tiled Pallas VMEM RMSNorm + gated-residual epilogue for decode (<= 256):
     # 0 = off; 1 = Pallas RMSNorm (canonical 2D layout); 2 = fused post-attn + pre-ffn and
     # post-ffn norm+residual; 3 = 2 + cross-layer next input_layernorm fused into post-ffn;
