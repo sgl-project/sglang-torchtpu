@@ -29,6 +29,7 @@ from sglang_tpu.attention_pallas_rpa_base import (
     _build_pallas_kernel_op,
     _fused_kv_operands,
     _pool_kv_pack_heads,
+    _quest_k_summary_operand,
     _unpack_out_heads,
     _zero_inactive_rpa_rows,
 )
@@ -1572,8 +1573,30 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
                 if self._dcp == 1
                 else None
             )
+            self._write_kv_only_ksum_mirror_64 = bool(
+                self._kv_pack_bd4
+                or (
+                    getattr(self, "num_kv_heads", 0) == 1
+                    and getattr(self, "head_dim", 0) == 64
+                )
+            )
+            self._write_kv_only_ksum_op = (
+                _get_write_kv_only_op(
+                    self._kv_pack_dense2,
+                    self._kv_pack_bd4,
+                    with_k_summary=True,
+                    k_summary_mirror_64=self._write_kv_only_ksum_mirror_64,
+                )
+                if (
+                    self._dcp == 1
+                    and envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
+                )
+                else None
+            )
         except ImportError:
             self._write_kv_only_op = None
+            self._write_kv_only_ksum_mirror_64 = False
+            self._write_kv_only_ksum_op = None
         if prefill_mode in _STATIONARY_Q_MODES or self._skip_decode_op is not None:
             sq_blk = getattr(envs, "SGLANG_TPU_RPA_V3_STATIONARY_Q_BLOCK_SIZES", None)
             sq_blk_sw = getattr(
@@ -1672,6 +1695,44 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
             kv_lens = self._kv_lens(forward_batch)
         bd4 = bool(getattr(self, "_kv_pack_bd4", False))
         dense2 = (not bd4) and bool(getattr(self, "_kv_pack_dense2", False))
+        k_summary = (
+            None
+            if is_swa
+            else _quest_k_summary_operand(self.token_to_kv_pool, layer.layer_id)
+        )
+        if k_summary is not None:
+            ks_mirror_64 = bool(
+                bd4 or (layer.tp_k_head_num * layer.qk_head_dim == 64)
+            )
+            ks_op = getattr(self, "_write_kv_only_ksum_op", None)
+            if (
+                ks_op is None
+                or ks_mirror_64
+                != bool(getattr(self, "_write_kv_only_ksum_mirror_64", False))
+            ):
+                cached_ks = _WRITE_KV_ONLY_KSUM_OPS.get((dense2, bd4, ks_mirror_64))
+                ks_op = (
+                    cached_ks
+                    if cached_ks is not None
+                    else _get_write_kv_only_op(
+                        dense2,
+                        bd4,
+                        with_k_summary=True,
+                        k_summary_mirror_64=ks_mirror_64,
+                    )
+                )
+            ks_op(
+                kv,
+                kv_cache,
+                kv_lens,
+                page_indices,
+                md.cu_q_lens,
+                md.cu_kv_lens,
+                md.distribution,
+                kv_layer_idx,
+                k_summary,
+            )
+            return
         op = getattr(self, "_write_kv_only_op", None)
         if op is None:
             cached = _WRITE_KV_ONLY_OPS.get((dense2, bd4))
@@ -2008,15 +2069,28 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
 
 
 _WRITE_KV_ONLY_OPS: dict[tuple[bool, bool], object] = {}
+_WRITE_KV_ONLY_KSUM_OPS: dict[tuple[bool, bool, bool], object] = {}
 
 
-def _get_write_kv_only_op(kv_pack_dense2: bool = False, kv_pack_bd4: bool = False):
+def _get_write_kv_only_op(
+    kv_pack_dense2: bool = False,
+    kv_pack_bd4: bool = False,
+    with_k_summary: bool = False,
+    k_summary_mirror_64: bool = False,
+):
     if kv_pack_bd4:
         kv_pack_dense2 = False
-    key = (bool(kv_pack_dense2), bool(kv_pack_bd4))
-    cached = _WRITE_KV_ONLY_OPS.get(key)
-    if cached is not None:
-        return cached
+    ks_mirror_64 = bool(kv_pack_bd4 or k_summary_mirror_64)
+    if with_k_summary:
+        key_ks = (bool(kv_pack_dense2), bool(kv_pack_bd4), ks_mirror_64)
+        cached = _WRITE_KV_ONLY_KSUM_OPS.get(key_ks)
+        if cached is not None:
+            return cached
+    else:
+        key = (bool(kv_pack_dense2), bool(kv_pack_bd4))
+        cached = _WRITE_KV_ONLY_OPS.get(key)
+        if cached is not None:
+            return cached
 
     import jax
     from torch_tpu._internal import pallas as _torch_pallas
@@ -2026,7 +2100,7 @@ def _get_write_kv_only_op(kv_pack_dense2: bool = False, kv_pack_bd4: bool = Fals
     )
     from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
-    op_name = (
+    base_op_name = (
         "sglang_tpu_pallas::rpa_v3_write_kv_only_bd4"
         if kv_pack_bd4
         else (
@@ -2035,6 +2109,102 @@ def _get_write_kv_only_op(kv_pack_dense2: bool = False, kv_pack_bd4: bool = Fals
             else "sglang_tpu_pallas::rpa_v3_write_kv_only"
         )
     )
+    op_name = (
+        f"{base_op_name}_ksum{'_m64' if (ks_mirror_64 and not kv_pack_bd4) else ''}"
+        if with_k_summary
+        else base_op_name
+    )
+
+    def _custom_op_device_types():
+        try:
+            torch._C._dispatch_key_for_device("tpu")
+            return ["tpu"]
+        except RuntimeError:
+            return None
+
+    if with_k_summary:
+        def _wrapped_ksum(
+            kv_new: jax.Array,
+            kv_cache_fused: jax.Array,
+            kv_lens: jax.Array,
+            page_indices: jax.Array,
+            cu_q_lens: jax.Array,
+            cu_kv_lens: jax.Array,
+            distribution: jax.Array,
+            layer_idx: jax.Array | None = None,
+            k_summary: jax.Array | None = None,
+        ) -> tuple[jax.Array, jax.Array]:
+            kv_cache_flat = kv_cache_fused
+            k_summary_flat = k_summary
+            if layer_idx is not None:
+                num_blocks, layer_num = kv_cache_fused.shape[:2]
+                kv_cache_flat = kv_cache_fused.reshape(
+                    (num_blocks * layer_num,) + kv_cache_fused.shape[2:]
+                )
+                page_indices = page_indices * layer_num + layer_idx
+                if k_summary is not None and k_summary.ndim == 4:
+                    k_summary_flat = k_summary.reshape(
+                        (k_summary.shape[0] * k_summary.shape[1],) + k_summary.shape[2:]
+                    )
+            updated_kv, updated_ks = write_kv_only_rpa_v3(
+                kv_new,
+                kv_cache_flat,
+                kv_lens,
+                page_indices,
+                cu_q_lens,
+                cu_kv_lens,
+                distribution,
+                kv_pack_dense2=kv_pack_dense2,
+                kv_pack_bd4=kv_pack_bd4,
+                k_summary=k_summary_flat,
+                k_summary_mirror_64=ks_mirror_64,
+            )
+            return updated_kv.reshape(kv_cache_fused.shape), updated_ks.reshape(k_summary.shape)
+
+        jax_kernel_ks = _torch_pallas.custom_jax_kernel(
+            _wrapped_ksum,
+            name=f"jax_{op_name}",
+            static_argnums=(),
+            donate_argnums=(1, 8),
+            input_output_aliases={1: 0, 8: 1},
+            warn_deprecated=False,
+        )
+
+        @torch.library.custom_op(
+            op_name,
+            mutates_args=("kv_cache_fused", "k_summary"),
+            device_types=_custom_op_device_types(),
+        )
+        def write_kv_only_ksum_op(
+            kv_new: torch.Tensor,
+            kv_cache_fused: torch.Tensor,
+            kv_lens: torch.Tensor,
+            page_indices: torch.Tensor,
+            cu_q_lens: torch.Tensor,
+            cu_kv_lens: torch.Tensor,
+            distribution: torch.Tensor,
+            layer_idx: torch.Tensor | None = None,
+            k_summary: torch.Tensor | None = None,
+        ) -> None:
+            with tpu_info_for_cpu_export():
+                jax_kernel_ks(
+                    kv_new,
+                    kv_cache_fused,
+                    kv_lens,
+                    page_indices,
+                    cu_q_lens,
+                    cu_kv_lens,
+                    distribution,
+                    layer_idx,
+                    k_summary,
+                )
+
+        @write_kv_only_ksum_op.register_fake
+        def _(*args, **kwargs) -> None:
+            return None
+
+        _WRITE_KV_ONLY_KSUM_OPS[key_ks] = write_kv_only_ksum_op
+        return write_kv_only_ksum_op
 
     def _wrapped(
         kv_new: jax.Array,
@@ -2074,13 +2244,6 @@ def _get_write_kv_only_op(kv_pack_dense2: bool = False, kv_pack_bd4: bool = Fals
         input_output_aliases={1: 0},
         warn_deprecated=False,
     )
-
-    def _custom_op_device_types():
-        try:
-            torch._C._dispatch_key_for_device("tpu")
-            return ["tpu"]
-        except RuntimeError:
-            return None
 
     @torch.library.custom_op(
         op_name,
