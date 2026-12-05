@@ -1672,7 +1672,7 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         """``(kind, layer_id, ring)`` for each indexer layer's raw ring, which
         transfer_page_entries leaves out: a P/D pool transfer lands a request's
         last page of raw rows at its raw_ring_page."""
-        if not self.raw_ring_pages_cnt:
+        if not self.raw_ring_pages_cnt or not any(self._index_key_layers):
             return []
         if not self._raw_ring_slots:
             raise RuntimeError("the raw ring is moved before attach_raw_ring sized it")
