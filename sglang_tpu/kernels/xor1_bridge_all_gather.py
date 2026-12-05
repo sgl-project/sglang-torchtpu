@@ -37,6 +37,7 @@ def _xor1_xy_torus_ag_kernel(
     *,
     axis_name: str,
     half_rows: int,
+    dst_row_offset: int = 0,
 ) -> None:
     """Dual-port 1-hop XY-torus + XOR=1 intra-chip D2D bridge for world_size=8."""
     for ph in emit_xor1_ag_phases(
@@ -51,6 +52,7 @@ def _xor1_xy_torus_ag_kernel(
         tp_size=8,
         kind="xy",
         part_rows=(half_rows, half_rows),
+        dst_row_offset=dst_row_offset,
     ):
         ph()
 
@@ -106,6 +108,7 @@ def emit_xor1_ag_phases(
     tp_size: int,
     kind: str,
     part_rows: tuple[int, ...],
+    dst_row_offset: int = 0,
 ):
     """Return zero-arg phase callables so standalone or fused Pallas kernels share one schedule.
 
@@ -116,6 +119,14 @@ def emit_xor1_ag_phases(
     from jax import lax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
+
+    x_rows = int(x_hbm.shape[1])
+    full_buf = dst_row_offset == 0 and int(out_hbm.shape[1]) == x_rows
+
+    def _out_full(rank_idx):
+        if full_buf:
+            return out_hbm.at[pl.ds(rank_idx, 1)]
+        return out_hbm.at[pl.ds(rank_idx, 1), pl.ds(dst_row_offset, x_rows), :]
 
     def _me_and_mate():
         me = lax.axis_index(axis_name).astype(jnp.int32)
@@ -132,14 +143,15 @@ def emit_xor1_ag_phases(
                 device_id_type=pl.DeviceIdType.MESH,
             )
         pl.semaphore_wait(b, tp_size - 1)
+        dst_me = _out_full(me)
         pltpu.make_async_copy(
             src_ref=x_hbm,
-            dst_ref=out_hbm.at[pl.ds(me, 1)],
+            dst_ref=dst_me,
             sem=local_sem.at[0],
         ).start()
         pltpu.make_async_remote_copy(
             src_ref=x_hbm,
-            dst_ref=out_hbm.at[pl.ds(me, 1)],
+            dst_ref=dst_me,
             send_sem=d2d_send_sems.at[0],
             recv_sem=d2d_recv_sems.at[0],
             device_id={axis_name: mate},
@@ -147,14 +159,15 @@ def emit_xor1_ag_phases(
         ).start()
 
     def _wait_self_and_own(me, mate):
+        dst_me = _out_full(me)
         pltpu.make_async_copy(
             src_ref=x_hbm,
-            dst_ref=out_hbm.at[pl.ds(me, 1)],
+            dst_ref=dst_me,
             sem=local_sem.at[0],
         ).wait()
         c_own = pltpu.make_async_remote_copy(
             src_ref=x_hbm,
-            dst_ref=out_hbm.at[pl.ds(me, 1)],
+            dst_ref=dst_me,
             send_sem=d2d_send_sems.at[0],
             recv_sem=d2d_recv_sems.at[0],
             device_id={axis_name: mate},
@@ -163,26 +176,32 @@ def emit_xor1_ag_phases(
         c_own.wait_send()
         c_own.wait_recv()
 
-    def _slice_inter(sem_idx: int, me, owner_rank, h_sl, dst_peer):
+    def _slice_inter(sem_idx: int, me, owner_rank, p_span: tuple[int, int], dst_peer):
+        p_off, p_len = p_span
+        src_sl = pl.ds(p_off, p_len)
+        dst_sl = src_sl if full_buf else pl.ds(dst_row_offset + p_off, p_len)
         src = (
-            x_hbm.at[:, h_sl, :]
+            x_hbm.at[:, src_sl, :]
             if owner_rank is None
-            else out_hbm.at[pl.ds(owner_rank, 1), h_sl, :]
+            else out_hbm.at[pl.ds(owner_rank, 1), dst_sl, :]
         )
         dst_slot = me if owner_rank is None else owner_rank
         return pltpu.make_async_remote_copy(
             src_ref=src,
-            dst_ref=out_hbm.at[pl.ds(dst_slot, 1), h_sl, :],
+            dst_ref=out_hbm.at[pl.ds(dst_slot, 1), dst_sl, :],
             send_sem=inter_send_sems.at[sem_idx],
             recv_sem=inter_recv_sems.at[sem_idx],
             device_id={axis_name: dst_peer},
             device_id_type=pl.DeviceIdType.MESH,
         )
 
-    def _slice_d2d(sem_idx: int, mate, owner_rank, h_sl):
+    def _slice_d2d(sem_idx: int, mate, owner_rank, p_span: tuple[int, int]):
+        p_off, p_len = p_span
+        dst_sl = pl.ds(p_off, p_len) if full_buf else pl.ds(dst_row_offset + p_off, p_len)
+        ref = out_hbm.at[pl.ds(owner_rank, 1), dst_sl, :]
         return pltpu.make_async_remote_copy(
-            src_ref=out_hbm.at[pl.ds(owner_rank, 1), h_sl, :],
-            dst_ref=out_hbm.at[pl.ds(owner_rank, 1), h_sl, :],
+            src_ref=ref,
+            dst_ref=ref,
             send_sem=d2d_send_sems.at[sem_idx],
             recv_sem=d2d_recv_sems.at[sem_idx],
             device_id={axis_name: mate},
@@ -191,7 +210,7 @@ def emit_xor1_ag_phases(
 
     if kind == "xy":
         h = part_rows[0]
-        h0, h1 = pl.ds(0, h), pl.ds(h, h)
+        h0, h1 = (0, h), (h, h)
 
         def _xy_peers():
             me, mate = _me_and_mate()
@@ -266,7 +285,7 @@ def emit_xor1_ag_phases(
 
     if kind == "xyz":
         r0, r1, r2 = part_rows
-        parts = (pl.ds(0, r0), pl.ds(r0, r1), pl.ds(r0 + r1, r2))
+        parts = ((0, r0), (r0, r1), (r0 + r1, r2))
         pipe_xyz = int(inter_send_sems.shape[0]) >= 21
 
         def _xyz_peers():
@@ -432,6 +451,7 @@ def emit_xor1_ag_phases(
 
     def _flat_inter(me):
         inter = []
+        dst_me = _out_full(me)
         for k in range(num_inter):
             if use_xor_masks:
                 dst_peer = lax.bitwise_xor(me, jnp.int32((k + 1) * 2))
@@ -441,7 +461,7 @@ def emit_xor1_ag_phases(
             inter.append(
                 pltpu.make_async_remote_copy(
                     src_ref=x_hbm,
-                    dst_ref=out_hbm.at[pl.ds(me, 1)],
+                    dst_ref=dst_me,
                     send_sem=inter_send_sems.at[k],
                     recv_sem=inter_recv_sems.at[k],
                     device_id={axis_name: dst_peer},
@@ -458,10 +478,11 @@ def emit_xor1_ag_phases(
             else:
                 step = (k + 1) * 2
                 src_peer = lax.rem(me + tp_size - step, tp_size)
+            peer_ref = _out_full(src_peer)
             d2d.append(
                 pltpu.make_async_remote_copy(
-                    src_ref=out_hbm.at[pl.ds(src_peer, 1)],
-                    dst_ref=out_hbm.at[pl.ds(src_peer, 1)],
+                    src_ref=peer_ref,
+                    dst_ref=peer_ref,
                     send_sem=d2d_send_sems.at[k + 1],
                     recv_sem=d2d_recv_sems.at[k + 1],
                     device_id={axis_name: mate},
@@ -508,6 +529,7 @@ def _xor1_xyz_torus_ag_kernel(
     r0: int,
     r1: int,
     r2: int,
+    dst_row_offset: int = 0,
 ) -> None:
     """Tri-port 1-hop XYZ-torus + XOR=1 intra-chip D2D bridge for world_size=16 (2x2x2)."""
     for ph in emit_xor1_ag_phases(
@@ -522,6 +544,7 @@ def _xor1_xyz_torus_ag_kernel(
         tp_size=16,
         kind="xyz",
         part_rows=(r0, r1, r2),
+        dst_row_offset=dst_row_offset,
     ):
         ph()
 
@@ -538,6 +561,7 @@ def _xor1_bridge_ag_kernel(
     axis_name: str,
     world_size: int,
     pipelined: bool,
+    dst_row_offset: int = 0,
 ) -> None:
     import jax.numpy as jnp
     from jax import lax
@@ -548,6 +572,13 @@ def _xor1_bridge_ag_kernel(
     mate = lax.bitwise_xor(me, jnp.int32(1))
     num_chips = world_size // 2
     num_inter = num_chips - 1
+    x_rows = int(x_hbm.shape[1])
+    full_buf = dst_row_offset == 0 and int(out_hbm.shape[1]) == x_rows
+
+    def _out_slot(rank_idx):
+        if full_buf:
+            return out_hbm.at[pl.ds(rank_idx, 1)]
+        return out_hbm.at[pl.ds(rank_idx, 1), pl.ds(dst_row_offset, x_rows), :]
 
     barrier = pltpu.get_barrier_semaphore()
     for offset in range(1, world_size):
@@ -559,16 +590,17 @@ def _xor1_bridge_ag_kernel(
         )
     pl.semaphore_wait(barrier, world_size - 1)
 
+    dst_me = _out_slot(me)
     c_self = pltpu.make_async_copy(
         src_ref=x_hbm,
-        dst_ref=out_hbm.at[pl.ds(me, 1)],
+        dst_ref=dst_me,
         sem=local_sem.at[0],
     )
     c_self.start()
 
     c_d2d_own = pltpu.make_async_remote_copy(
         src_ref=x_hbm,
-        dst_ref=out_hbm.at[pl.ds(me, 1)],
+        dst_ref=dst_me,
         send_sem=d2d_send_sems.at[0],
         recv_sem=d2d_recv_sems.at[0],
         device_id={axis_name: mate},
@@ -591,7 +623,7 @@ def _xor1_bridge_ag_kernel(
         src_peers.append(src_peer)
         cp = pltpu.make_async_remote_copy(
             src_ref=x_hbm,
-            dst_ref=out_hbm.at[pl.ds(me, 1)],
+            dst_ref=dst_me,
             send_sem=inter_send_sems.at[k],
             recv_sem=inter_recv_sems.at[k],
             device_id={axis_name: dst_peer},
@@ -604,10 +636,10 @@ def _xor1_bridge_ag_kernel(
     if pipelined:
         for k in range(num_inter):
             c_inter[k].wait_recv()
-            sp = src_peers[k]
+            sp_ref = _out_slot(src_peers[k])
             cf = pltpu.make_async_remote_copy(
-                src_ref=out_hbm.at[pl.ds(sp, 1)],
-                dst_ref=out_hbm.at[pl.ds(sp, 1)],
+                src_ref=sp_ref,
+                dst_ref=sp_ref,
                 send_sem=d2d_send_sems.at[k + 1],
                 recv_sem=d2d_recv_sems.at[k + 1],
                 device_id={axis_name: mate},
@@ -619,10 +651,10 @@ def _xor1_bridge_ag_kernel(
         for k in range(num_inter):
             c_inter[k].wait_recv()
         for k in range(num_inter):
-            sp = src_peers[k]
+            sp_ref = _out_slot(src_peers[k])
             cf = pltpu.make_async_remote_copy(
-                src_ref=out_hbm.at[pl.ds(sp, 1)],
-                dst_ref=out_hbm.at[pl.ds(sp, 1)],
+                src_ref=sp_ref,
+                dst_ref=sp_ref,
                 send_sem=d2d_send_sems.at[k + 1],
                 recv_sem=d2d_recv_sems.at[k + 1],
                 device_id={axis_name: mate},
@@ -641,6 +673,15 @@ def _xor1_bridge_ag_kernel(
         cf.wait_recv()
 
 
+def _wrap_aliased_ag_kernel(inner_kernel):
+    """Adapt a 7-ref AG kernel to accept ``(x_hbm, _dst_in_hbm, out_hbm, *sems)``."""
+
+    def _wrapped(x_hbm, _dst_in_hbm, out_hbm, *sems):
+        return inner_kernel(x_hbm, out_hbm, *sems)
+
+    return _wrapped
+
+
 def xor1_bridge_all_gather(
     x,
     axis_name: str = "model",
@@ -650,8 +691,15 @@ def xor1_bridge_all_gather(
     pipelined: bool = True,
     xy_torus: bool | None = None,
     collective_id: int = 13,
+    dst_hbm=None,
+    dst_row_offset: int = 0,
 ):
-    """2-stage XOR=1 chipmate-bridge All-Gather matching ``lax.all_gather`` semantics."""
+    """2-stage XOR=1 chipmate-bridge All-Gather matching ``lax.all_gather`` semantics.
+
+    When ``dst_hbm`` is provided (``tiled=False``), remote DMAs write directly into
+    ``dst_hbm[:, dst_row_offset:dst_row_offset + x.shape[0], ...]`` via ``input_output_aliases``
+    with zero VMEM scratch and zero intermediate ``dynamic_update_slice`` HBM copies.
+    """
     import jax
     import jax.numpy as jnp
     from jax import lax
@@ -662,8 +710,39 @@ def xor1_bridge_all_gather(
 
     tp_size = int(lax.axis_size(axis_name))
 
+    if dst_hbm is not None:
+        if tiled:
+            raise ValueError("xor1_bridge_all_gather with dst_hbm requires tiled=False")
+        if axis != 0 or x.ndim < 2:
+            raise ValueError(
+                f"xor1_bridge_all_gather with dst_hbm requires axis=0 and x.ndim>=2, got axis={axis}, shape={x.shape}"
+            )
+        rows = int(x.shape[0])
+        if (
+            dst_hbm.dtype != x.dtype
+            or dst_hbm.ndim != x.ndim + 1
+            or int(dst_hbm.shape[0]) != tp_size
+            or tuple(map(int, dst_hbm.shape[2:])) != tuple(map(int, x.shape[1:]))
+        ):
+            raise ValueError(
+                f"dst_hbm mismatch: expected ({tp_size}, >= {rows}, {x.shape[1:]}) {x.dtype}, "
+                f"got {dst_hbm.shape} {dst_hbm.dtype}"
+            )
+        tot_rows = int(dst_hbm.shape[1])
+        row_off = int(dst_row_offset)
+        if row_off < 0 or row_off + rows > tot_rows:
+            raise ValueError(
+                f"dst_row_offset={row_off} + rows={rows} out of bounds for dst_hbm.shape[1]={tot_rows}"
+            )
+    else:
+        row_off = 0
+        tot_rows = 0
+
     if axis != 0 or tp_size < 4 or (tp_size % 2) != 0 or x.ndim < 2:
-        return lax.all_gather(x, axis_name, axis=axis, tiled=tiled)
+        ag = lax.all_gather(x, axis_name, axis=axis, tiled=tiled)
+        if dst_hbm is not None:
+            return lax.dynamic_update_slice(dst_hbm, ag, (0, row_off, *((0,) * (x.ndim - 1))))
+        return ag
 
     orig_shape = x.shape
     rows = int(orig_shape[0])
@@ -673,29 +752,40 @@ def xor1_bridge_all_gather(
 
     item_bytes = jax.dtypes.itemsize_bits(x.dtype) // 8
     min_row_align = xor1_ag_min_row_align(item_bytes)
-    if rows % min_row_align != 0 or cols % 128 != 0:
-        return lax.all_gather(x, axis_name, axis=axis, tiled=tiled)
+    if rows % min_row_align != 0 or cols % 128 != 0 or (row_off % min_row_align) != 0:
+        ag = lax.all_gather(x, axis_name, axis=axis, tiled=tiled)
+        if dst_hbm is not None:
+            return lax.dynamic_update_slice(dst_hbm, ag, (0, row_off, *((0,) * (x.ndim - 1))))
+        return ag
 
     if xy_torus is None:
         # Enable dual-port 1-hop XY-torus automatically when XOR1_BRIDGE_AG >= 3 or by default on >=128-row TP=8 shards
         xy_torus = envs.SGLANG_TPU_MUSE_KERNEL_XOR1_BRIDGE_AG.get() >= 3
 
     x_3d = x.reshape(1, rows, cols)
+    hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+    use_dst_alias = dst_hbm is not None
+    call_inputs = (x_3d, dst_hbm.reshape(tp_size, tot_rows, cols)) if use_dst_alias else (x_3d,)
+    in_specs = (hbm_spec, hbm_spec) if use_dst_alias else (hbm_spec,)
+    out_3d_shape = (tp_size, tot_rows if use_dst_alias else rows, cols)
+    call_extra = {"input_output_aliases": {1: 0}} if use_dst_alias else {}
+    zc_sfx = f"_zc{row_off}" if use_dst_alias else ""
 
     if xy_torus and tp_size == 8 and (rows // 2) >= min_row_align and (rows % (2 * min_row_align) == 0):
         kernel = functools.partial(
             _xor1_xy_torus_ag_kernel,
             axis_name=axis_name,
             half_rows=rows // 2,
+            dst_row_offset=row_off,
         )
         out_3d = pl.pallas_call(
-            kernel,
-            out_shape=jax.ShapeDtypeStruct((tp_size, rows, cols), x.dtype),
+            _wrap_aliased_ag_kernel(kernel) if use_dst_alias else kernel,
+            out_shape=jax.ShapeDtypeStruct(out_3d_shape, x.dtype),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=0,
                 grid=(1,),
-                in_specs=(pl.BlockSpec(memory_space=pltpu.HBM),),
-                out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+                in_specs=in_specs,
+                out_specs=hbm_spec,
                 scratch_shapes=(
                     pltpu.SemaphoreType.DMA((1,)),
                     pltpu.SemaphoreType.DMA((6,)),
@@ -708,8 +798,9 @@ def xor1_bridge_all_gather(
                 collective_id=collective_id,
                 disable_bounds_checks=True,
             ),
-            name=f"xor1_xytorus_ag_tp{tp_size}_{rows}x{cols}_{jnp.dtype(x.dtype).name}",
-        )(x_3d)
+            name=f"xor1_xytorus_ag_tp{tp_size}_{rows}x{cols}_{jnp.dtype(x.dtype).name}{zc_sfx}",
+            **call_extra,
+        )(*call_inputs)
     elif xy_torus and tp_size == 16 and rows >= 3 * min_row_align:
         r0, r1, r2 = _xyz_row_splits(rows, min_row_align)
         kernel = functools.partial(
@@ -718,15 +809,16 @@ def xor1_bridge_all_gather(
             r0=r0,
             r1=r1,
             r2=r2,
+            dst_row_offset=row_off,
         )
         out_3d = pl.pallas_call(
-            kernel,
-            out_shape=jax.ShapeDtypeStruct((tp_size, rows, cols), x.dtype),
+            _wrap_aliased_ag_kernel(kernel) if use_dst_alias else kernel,
+            out_shape=jax.ShapeDtypeStruct(out_3d_shape, x.dtype),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=0,
                 grid=(1,),
-                in_specs=(pl.BlockSpec(memory_space=pltpu.HBM),),
-                out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+                in_specs=in_specs,
+                out_specs=hbm_spec,
                 scratch_shapes=(
                     pltpu.SemaphoreType.DMA((1,)),
                     pltpu.SemaphoreType.DMA((21,)),
@@ -739,8 +831,9 @@ def xor1_bridge_all_gather(
                 collective_id=collective_id,
                 disable_bounds_checks=True,
             ),
-            name=f"xor1_xyztorus_ag_tp{tp_size}_{rows}x{cols}_{jnp.dtype(x.dtype).name}",
-        )(x_3d)
+            name=f"xor1_xyztorus_ag_tp{tp_size}_{rows}x{cols}_{jnp.dtype(x.dtype).name}{zc_sfx}",
+            **call_extra,
+        )(*call_inputs)
     else:
         num_chips = tp_size // 2
         num_inter = num_chips - 1
@@ -749,15 +842,16 @@ def xor1_bridge_all_gather(
             axis_name=axis_name,
             world_size=tp_size,
             pipelined=pipelined,
+            dst_row_offset=row_off,
         )
         out_3d = pl.pallas_call(
-            kernel,
-            out_shape=jax.ShapeDtypeStruct((tp_size, rows, cols), x.dtype),
+            _wrap_aliased_ag_kernel(kernel) if use_dst_alias else kernel,
+            out_shape=jax.ShapeDtypeStruct(out_3d_shape, x.dtype),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=0,
                 grid=(1,),
-                in_specs=(pl.BlockSpec(memory_space=pltpu.HBM),),
-                out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+                in_specs=in_specs,
+                out_specs=hbm_spec,
                 scratch_shapes=(
                     pltpu.SemaphoreType.DMA((1,)),
                     pltpu.SemaphoreType.DMA((num_inter,)),
@@ -770,9 +864,12 @@ def xor1_bridge_all_gather(
                 collective_id=collective_id,
                 disable_bounds_checks=True,
             ),
-            name=f"xor1_bridge_ag_tp{tp_size}_{'pipe' if pipelined else '2ph'}_{rows}x{cols}_{jnp.dtype(x.dtype).name}",
-        )(x_3d)
+            name=f"xor1_bridge_ag_tp{tp_size}_{'pipe' if pipelined else '2ph'}_{rows}x{cols}_{jnp.dtype(x.dtype).name}{zc_sfx}",
+            **call_extra,
+        )(*call_inputs)
 
+    if use_dst_alias:
+        return out_3d.reshape(dst_hbm.shape)
     if tiled:
         return out_3d.reshape(tp_size * rows, *orig_shape[1:])
     return out_3d.reshape(tp_size, *orig_shape)

@@ -4365,7 +4365,7 @@ def fused_decode_sparse_v2_from_logits(
     w_groups = w2.shape[0]
     is_part_major = w1.shape == (2 * w_groups, _H, _I)
     if (
-        not (e_local <= w_groups <= e_local + 8)
+        not (e_local <= w_groups <= e_local + 16)
         or (w1.shape != (w_groups, _H, _N1) and not is_part_major)
         or w2.shape != (w_groups, _I, _H)
     ):
@@ -5545,7 +5545,7 @@ def fused_decode_sparse_fp8_from_logits(
     if w1.dtype != jnp.float8_e4m3fn or w2.dtype != jnp.float8_e4m3fn:
         raise ValueError(f"Expected float8_e4m3fn weights, got {w1.dtype}, {w2.dtype}")
     if (
-        not (e_local <= w_groups <= e_local + 8)
+        not (e_local <= w_groups <= e_local + 16)
         or w1.shape != (w_groups, _H, _N1)
         or w2.shape != (w_groups, _I, _H)
     ):

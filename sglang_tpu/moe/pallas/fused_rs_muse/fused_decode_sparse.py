@@ -63,6 +63,16 @@ _I = 4096
 _N1 = 8192
 _E_TOTAL = 256
 _TOPK = 8
+# Cold-W3 slabs keep 3-in-4 packed rows [0, 3K/32) of the [K/8, N] uint32 view.
+_W3_ROWS = (_H // _FP4_PACK) * 3 // 4
+_W3_LO1_MASK = 0x11111111
+
+
+def _slot_is_w3(w3_mask, src_kind, slot):
+    """True iff exec entry ``(src_kind, slot)`` is a Cold-W3 home slot of ``w3_mask``."""
+    return (src_kind == 0) & (
+        (lax.shift_right_logical(w3_mask, slot) & jnp.int32(1)) != 0
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -652,24 +662,25 @@ def default_sparse_decode_config(
             route_kw["nc_split512"] = True
         use_fp8_u2 = (
             w4a8_eligible
-            and ((ep == 16) or b128_w4a8)
+            and (ep == 16)
+            and (batch_size < 256)
             and (lhs_fp8_mode_eff in ("statx", "perrow"))
         )
-        ep8_large_fp8_modern = (
+        ep_modern_unroll = (
             w4a8_eligible
-            and (ep == 8)
-            and (batch_size >= 256)
             and (lhs_fp8_mode_eff in ("statx", "perrow"))
+            and (
+                ((ep == 8) and (batch_size >= 128))
+                or ((ep == 16) and (batch_size >= 256))
+            )
         )
         if ((not w4a8_eligible) or use_fp8_u2) and (not unroll_strips):
             use_strip_u2 = True
             if (batch_size >= 256) or (ep == 16) or ((ep == 8) and (batch_size >= 128)):
                 nc1024_small_m_def = True
-        elif ep8_large_fp8_modern:
-            # Silicon-proven on EP=8 B=256 K2 COLD8 & COLD30 (full 30-pair 60-layer step):
-            # combining unroll_strips=True (0-sbr 4-strip unroll on m<=32) + strip_unroll_2x=True
-            # (2x-unroll on m>=64) + nc1024_small_m=True (nc=1024 on m=32,64) wins -54.15..-58.73 us/pair
-            # (-1.748 ms/step, 8/8, 0-ULP, 261.27 MB < 270 MB) without w50's +18..+72 us UNIF regression.
+        elif ep_modern_unroll:
+            # Silicon-proven across EP=8 B=128/256/384 and EP=16 B=256:
+            # unroll_strips=True (4-strip unroll on m<=64) + strip_unroll_2x=True + nc1024_small_m=True.
             if not explicit_w9["unroll_strips"]:
                 route_kw["unroll_strips"] = True
             use_strip_u2 = True
@@ -933,17 +944,96 @@ def _fp4_gmm_chunked(
     hoist_x_m16: bool = False,
     skip_x_sc: bool = False,
     x_is_fp8: bool = False,
+    is_w3: bool = False,
 ) -> jax.Array:
-    """Compute ``x[0:m_rows, k_offset:k_offset+k_dim] @ w[:, n0:n0+nc]`` in FP32 over K256 chunks."""
+    """Compute ``x[0:m_rows, k_offset:k_offset+k_dim] @ w[:, n0:n0+nc]`` in FP32 over K256 chunks.
+
+    ``is_w3=True`` reads ``w_ref`` as a Cold-W3 3-in-4 packed slab (K256 only).
+    """
+
     gpc = _KC // _FP4_GROUP
     read_m = 16 if m_rows == 8 else m_rows
     use_w4a8 = block256 and ((lhs_sc_ref is not None) or x_is_fp8)
     apply_x_sc = block256 and (lhs_sc_ref is not None) and (not skip_x_sc)
+    if is_w3 and block256:
+        # Roll K256 chunks for Cold-W3 so extra W3 branches add ~240 KB/K2 IMEM.
+        n_real_sb = k_dim // scale_block
+        chunks_per_sb = scale_block // _KC
+        sub_nc = min(nc, 512)
+        n_sub = nc // sub_nc
+        x_read_m_s = max(32, read_m) if use_w4a8 else read_m
+        b_off_s = k_offset // _KC
+        accs_w3 = []
+        for si in range(n_sub):
+            col0 = n0 + si * sub_nc
+            s_sub = s_ref[pl.ds(0, n_real_sb), pl.ds(col0, sub_nc)]
+            acc0 = (
+                init_acc[:, si * sub_nc : (si + 1) * sub_nc]
+                if init_acc is not None
+                else jnp.zeros((m_rows, sub_nc), dtype=jnp.float32)
+            )
+
+            def _dot_k256(k_idx):
+                c0 = pl.multiple_of(k_idx * _KC, 128)
+                r24 = pl.multiple_of(k_idx * 24, 8)
+                x = x_2d_ref[pl.ds(0, x_read_m_s), pl.ds(k_offset + c0, _KC)]
+                if x_read_m_s != m_rows:
+                    x = x[:m_rows, :]
+                p0 = w_ref[pl.ds(r24, 8), pl.ds(col0, sub_nc)]
+                p1 = w_ref[pl.ds(r24 + 8, 8), pl.ds(col0, sub_nc)]
+                p2 = w_ref[pl.ds(r24 + 16, 8), pl.ds(col0, sub_nc)]
+                lo1 = jnp.uint32(_W3_LO1_MASK)
+                a3 = (
+                    ((p0 & lo1) << jnp.uint32(1))
+                    | ((p1 & lo1) << jnp.uint32(2))
+                    | ((p2 & lo1) << jnp.uint32(3))
+                    | lo1
+                )
+                w_fp8 = pltpu.bitcast(
+                    jnp.concatenate([p0 | lo1, p1 | lo1, p2 | lo1, a3], axis=0),
+                    jnp.float4_e2m1fn,
+                ).astype(jnp.float8_e4m3fn)
+                part = jnp.dot(x, w_fp8, preferred_element_type=jnp.float32)
+                if apply_x_sc:
+                    x_sc = lhs_sc_ref[
+                        pl.ds(0, read_m),
+                        pl.ds(pl.multiple_of((b_off_s + k_idx) * 128, 128), 128),
+                    ]
+                    if m_rows == 8:
+                        x_sc = x_sc[:8, :]
+                    part = part * x_sc[:, 0:1]
+                return part
+
+            def _sel_s(sb_id):
+                s_row = s_sub[0:1, :]
+                for r in range(1, n_real_sb):
+                    s_row = jnp.where(sb_id == r, s_sub[r : r + 1, :], s_row)
+                return s_row.astype(jnp.float32)
+
+            if k512_chain:
+
+                def _sb_step(sb_id, acc_carry):
+                    blk_acc = None
+                    for ci in range(chunks_per_sb):
+                        part = _dot_k256(sb_id * chunks_per_sb + ci)
+                        blk_acc = part if blk_acc is None else blk_acc + part
+                    return acc_carry + blk_acc * _sel_s(sb_id)
+
+                accs_w3.append(lax.fori_loop(0, n_real_sb, _sb_step, acc0))
+            else:
+
+                def _k_step(k_idx, acc_carry):
+                    return acc_carry + _dot_k256(k_idx) * _sel_s(
+                        k_idx // chunks_per_sb
+                    )
+
+                accs_w3.append(lax.fori_loop(0, k_dim // _KC, _k_step, acc0))
+        return accs_w3[0] if n_sub == 1 else jnp.concatenate(accs_w3, axis=1)
     if block256 and (nc_split512 or k512_chain):
         eff_sb = scale_block if k512_chain else _KC
         n_sb = k_dim // eff_sb
         n_real_sb = k_dim // scale_block
-        sub_nc = min(nc, 512) if nc_split512 else nc
+        sub_nc = min(nc, 512) if (nc_split512 and m_rows > 8) else nc
         n_sub = nc // sub_nc
         can_hoist_s = (
             hoist_scales
@@ -1150,7 +1240,7 @@ def _fp4_dual_gmm_chunked(
         eff_sb = scale_block if k512_chain else _KC
         n_sb = k_dim // eff_sb
         n_real_sb = k_dim // scale_block
-        sub_nc = min(nc, 512) if nc_split512 else nc
+        sub_nc = min(nc, 512) if (nc_split512 and m_rows > 8) else nc
         n_sub = nc // sub_nc
         can_hoist = n_real_sb >= 8 and (n_real_sb % 8 == 0)
         chunks_per_sb = eff_sb // _KC
@@ -1546,6 +1636,7 @@ class MuseSparsePlanResult:
     exec_src_smem: object
     exec_slot_smem: object
     dma_ops: _WeightDmaOps
+    w3_mask: jax.Array | None = None
 
 
 def _make_sparse_weight_dma_ops(
@@ -1610,8 +1701,55 @@ def _make_sparse_weight_dma_ops(
             pltpu.make_async_copy(w_src.at[slot], w2_buf, w2_sem.at[0]).start()
             pltpu.make_async_copy(s_src.at[slot], s2_buf, w2_sem.at[0]).start()
 
-        def start_s3_part(part_id: int, src_kind, slot):
+        def _issue_proj_w3(part_id: int, slot):
+            col = part_id * _I
+            pltpu.make_async_copy(
+                w1_u32.at[slot, pl.ds(0, _W3_ROWS), pl.ds(col, _I)],
+                w1_buf.at[part_id, pl.ds(0, _W3_ROWS), :],
+                w1_sem.at[part_id],
+            ).start()
+            pltpu.make_async_copy(
+                s1_ref.at[slot, :, pl.ds(col, _I)],
+                s1_buf.at[part_id],
+                w1_sem.at[part_id],
+            ).start()
+
+        def _issue_down_w3(slot):
+            pltpu.make_async_copy(
+                w2_u32.at[slot, pl.ds(0, _W3_ROWS), :],
+                w2_buf.at[pl.ds(0, _W3_ROWS), :],
+                w2_sem.at[0],
+            ).start()
+            pltpu.make_async_copy(s2_ref.at[slot], s2_buf, w2_sem.at[0]).start()
+
+        def _start_typed(src_kind, is_w3, issue_home, issue_rep, issue_w3):
+            # Cold-W3 slots are home-only, so replicas always stream full NVFP4.
+            home_w4 = (~is_w3) & (src_kind == 0) if has_replicas else ~is_w3
+
+            @pl.when(home_w4)
+            def _h():
+                issue_home()
+
+            @pl.when(is_w3)
+            def _w3():
+                issue_w3()
+
             if has_replicas:
+
+                @pl.when(src_kind == 1)
+                def _r():
+                    issue_rep()
+
+        def start_s3_part(part_id: int, src_kind, slot, is_w3=None):
+            if is_w3 is not None:
+                _start_typed(
+                    src_kind,
+                    is_w3,
+                    lambda: _issue_proj(w1_u32, s1_ref, part_id, slot),
+                    lambda: _issue_proj(rep_w1_u32, rep_s1_ref, part_id, slot),
+                    lambda: _issue_proj_w3(part_id, slot),
+                )
+            elif has_replicas:
 
                 @pl.when(src_kind == 0)
                 def _h():
@@ -1624,8 +1762,16 @@ def _make_sparse_weight_dma_ops(
             else:
                 _issue_proj(w1_u32, s1_ref, part_id, slot)
 
-        def start_s3_down(src_kind, slot):
-            if has_replicas:
+        def start_s3_down(src_kind, slot, is_w3=None):
+            if is_w3 is not None:
+                _start_typed(
+                    src_kind,
+                    is_w3,
+                    lambda: _issue_down(w2_u32, s2_ref, slot),
+                    lambda: _issue_down(rep_w2_u32, rep_s2_ref, slot),
+                    lambda: _issue_down_w3(slot),
+                )
+            elif has_replicas:
 
                 @pl.when(src_kind == 0)
                 def _h():
@@ -1638,16 +1784,35 @@ def _make_sparse_weight_dma_ops(
             else:
                 _issue_down(w2_u32, s2_ref, slot)
 
-        def wait_s3_part(part_id: int):
-            pltpu.make_async_copy(
-                w1_buf.at[part_id], w1_buf.at[part_id], w1_sem.at[part_id]
-            ).wait()
+        def _wait_w_rows(w_view_full, w_view_w3, sem, is_w3):
+            # DMA waits must match the byte count issued: 384 rows for W3, 512 for NVFP4.
+            if is_w3 is None:
+                pltpu.make_async_copy(w_view_full, w_view_full, sem).wait()
+                return
+
+            @pl.when(~is_w3)
+            def _w4():
+                pltpu.make_async_copy(w_view_full, w_view_full, sem).wait()
+
+            @pl.when(is_w3)
+            def _w3():
+                pltpu.make_async_copy(w_view_w3, w_view_w3, sem).wait()
+
+        def wait_s3_part(part_id: int, is_w3=None):
+            _wait_w_rows(
+                w1_buf.at[part_id],
+                w1_buf.at[part_id, pl.ds(0, _W3_ROWS), :],
+                w1_sem.at[part_id],
+                is_w3,
+            )
             pltpu.make_async_copy(
                 s1_buf.at[part_id], s1_buf.at[part_id], w1_sem.at[part_id]
             ).wait()
 
-        def wait_s3_down():
-            pltpu.make_async_copy(w2_buf, w2_buf, w2_sem.at[0]).wait()
+        def wait_s3_down(is_w3=None):
+            _wait_w_rows(
+                w2_buf, w2_buf.at[pl.ds(0, _W3_ROWS), :], w2_sem.at[0], is_w3
+            )
             pltpu.make_async_copy(s2_buf, s2_buf, w2_sem.at[0]).wait()
 
     elif w_mode in ("w1_2x_w2_2x", "w1_2x_w2_1x"):
@@ -1851,6 +2016,7 @@ def _make_sparse_weight_dma_ops(
         spec_parts: int,
         spec_slot,
         spec_enabled,
+        w3_mask=None,
     ):
         if do_spec and w_mode in ("stream3", "stream3_k2") and spec_parts == 1:
             spec_hit = (
@@ -1945,9 +2111,10 @@ def _make_sparse_weight_dma_ops(
                 s0 = exec_src_smem[0]
                 sl0 = exec_slot_smem[0]
                 if w_mode in ("stream3", "stream3_k2"):
-                    start_s3_part(0, s0, sl0)
-                    start_s3_part(1, s0, sl0)
-                    start_s3_down(s0, sl0)
+                    w3_0 = None if w3_mask is None else _slot_is_w3(w3_mask, s0, sl0)
+                    start_s3_part(0, s0, sl0, w3_0)
+                    start_s3_part(1, s0, sl0, w3_0)
+                    start_s3_down(s0, sl0, w3_0)
                 elif w_mode == "w1_2x_w2_1x":
                     start_w1_slot(0, s0, sl0)
                     start_w2_1x(s0, sl0)
@@ -1978,9 +2145,10 @@ def _make_sparse_weight_dma_ops(
                 s0 = exec_src_smem[0]
                 sl0 = exec_slot_smem[0]
                 if w_mode in ("stream3", "stream3_k2"):
-                    start_s3_part(0, s0, sl0)
-                    start_s3_part(1, s0, sl0)
-                    start_s3_down(s0, sl0)
+                    w3_0 = None if w3_mask is None else _slot_is_w3(w3_mask, s0, sl0)
+                    start_s3_part(0, s0, sl0, w3_0)
+                    start_s3_part(1, s0, sl0, w3_0)
+                    start_s3_down(s0, sl0, w3_0)
                 elif w_mode == "w1_2x_w2_2x":
                     start_w1_slot(0, s0, sl0)
                     start_w2_slot(0, s0, sl0)
@@ -2180,12 +2348,16 @@ def plan_and_prime_muse_sparse_from_vmem(
     x_3d_buf=None,
     free_params_ref=None,
     valid_tokens: jax.Array | int | None = None,
+    w3_mask: jax.Array | None = None,
 ) -> MuseSparsePlanResult | None:
     """Phase 1 of VMEM-resident Muse sparse decode: route, plan, prime Expert-0, & optional zero/pack.
 
     Everything here depends only on ``logits_ref`` (not ``x_in_ref``), so fused
     ``[chip_b1 + MoE]`` superkernels can invoke this inside ``ag_exp``'s ICI wait
     and call ``zero_and_pack_muse_sparse_from_vmem`` inside its D2D2 wait.
+
+    ``w3_mask`` (traced int32 scalar, bit ``le`` = local home slot ``le``) enables
+    Cold-W3 slabs packed in place by ``quantize_cold_slots_inplace_torch``.
     """
     has_replicas = num_replicas > 0
     is_k256 = scale_block >= 256
@@ -2227,6 +2399,19 @@ def plan_and_prime_muse_sparse_from_vmem(
         and (w_mode in ("stream3", "stream3_k2", "half_n", "w1_2x_w2_1x", "w1_2x_w2_2x"))
         and (stop_stage not in ("route", "plan", "pack"))
     )
+    if w3_mask is not None and not (
+        (w_mode == "stream3")
+        and is_k256
+        and (not is_dense)
+        and (not do_spec)
+        and (not cfg.loop32_in_tile)
+        and e_local <= 32
+    ):
+        raise ValueError(
+            "Cold-W3 w3_mask requires sparse K256 stream3 without spec prime or loop32 "
+            f"(got row_mode={cfg.row_mode}, w_mode={w_mode}, scale_block={scale_block}, "
+            f"spec_prime_parts={spec_parts}, loop32_in_tile={cfg.loop32_in_tile}, ep={ep})"
+        )
     if do_spec:
         if cfg.spec_home_slots:
             pref_slot = sum(
@@ -2427,6 +2612,7 @@ def plan_and_prime_muse_sparse_from_vmem(
             spec_parts=spec_parts,
             spec_slot=spec_slot,
             spec_enabled=spec_enabled,
+            w3_mask=w3_mask,
         )
 
     plan_res = MuseSparsePlanResult(
@@ -2444,6 +2630,7 @@ def plan_and_prime_muse_sparse_from_vmem(
         exec_src_smem=exec_src_smem,
         exec_slot_smem=exec_slot_smem,
         dma_ops=dma_ops,
+        w3_mask=w3_mask,
     )
     if zero_and_pack:
         zero_and_pack_muse_sparse_from_vmem(
@@ -2548,6 +2735,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     exec_eid_smem = plan_res.exec_eid_smem
     exec_src_smem = plan_res.exec_src_smem
     exec_slot_smem = plan_res.exec_slot_smem
+    w3_mask = plan_res.w3_mask
     tile_m = cfg.tile_m
     rows_per_rank = batch_size // ep
     is_b1_moe_b2 = x_is_3d or (on_experts_done_fn is not None)
@@ -2561,17 +2749,16 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     # Unrolling n_strips=4 across m=64 tiles (or extra strips on EP=16 BD4 / EP=8 B=128) bloats IMEM
     # and thrashes TPU7x I-cache; on EP=8 at B>=256 unroll m<=32 (4 strips), while preserving compact
     # (4 if tile_m < 64 else 2) unrolling for EP=8 B<=128 and all EP=16 shapes.
-    use_hoist_x_m16 = is_k256 and (batch_size >= 128)
+    use_hoist_x_m16 = is_k256
     use_hoist_x_m8 = is_k256
 
     def _strip_unroll_limit(m_rows: int) -> int:
-        if not cfg.unroll_strips:
-            return 2
-        if ep == 8 and tile_m >= 64:
-            return 4 if m_rows <= 32 else 2
-        return 4 if tile_m < 64 else 2
+        return 4 if cfg.unroll_strips else 2
 
-    def _run_strip_loop(n_strips: int, m_rows: int, step_fn, init_carry):
+    def _run_strip_loop(n_strips: int, m_rows: int, step_fn, init_carry, compact: bool = False):
+        if compact:
+            # Rolled strip loop keeps the extra Cold-W3 GMM variants small in IMEM.
+            return lax.fori_loop(0, n_strips, step_fn, init_carry)
         max_unr = _strip_unroll_limit(m_rows)
         if n_strips <= max_unr:
             carry = init_carry
@@ -2621,6 +2808,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         is_up: bool,
         act_buf=None,
         use_fp8_lhs: bool | None = None,
+        is_w3: bool = False,
     ):
         """Used by stream3: run full gate (is_up=False) or full up (is_up=True)."""
         eff_fp8 = use_lhs_fp8 if use_fp8_lhs is None else use_fp8_lhs
@@ -2637,15 +2825,19 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         )
         act_dst = act_2d_buf if act_buf is None else act_buf
         nc = (
-            _pick_k256_nc(
-                m_rows,
-                width,
-                cfg.k256_strip_mode,
-                nc_split512=cfg.nc_split512,
-                allow_nc1024_m64=allow_nc1024_m64,
+            min(512, width)
+            if (is_w3 and is_k256)
+            else (
+                _pick_k256_nc(
+                    m_rows,
+                    width,
+                    cfg.k256_strip_mode,
+                    nc_split512=cfg.nc_split512,
+                    allow_nc1024_m64=allow_nc1024_m64,
+                )
+                if is_k256
+                else min(cfg.k16_strip_nc, width)
             )
-            if is_k256
-            else min(cfg.k16_strip_nc, width)
         )
         write_m = 16 if m_rows == 8 else m_rows
         lhs_eff = lhs_fp8_buf if eff_fp8 else x_src_ref
@@ -2672,6 +2864,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 hoist_x_m16=(use_hoist_x_m8 if m_rows == 8 else use_hoist_x_m16),
                 skip_x_sc=is_perrow,
                 x_is_fp8=eff_fp8,
+                is_w3=is_w3,
             )
             if row_sc_x is not None:
                 res = res * row_sc_x
@@ -2690,7 +2883,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 )
             return carry
 
-        _run_strip_loop(width // nc, m_rows, _strip, 0)
+        _run_strip_loop(width // nc, m_rows, _strip, 0, compact=is_w3)
 
     @jax.named_scope("gmm1_k2")
     def _run_k2_proj_half(
@@ -2963,20 +3156,25 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         act_buf=None,
         use_fp8_lhs: bool | None = None,
         return_eff_eps: bool = False,
+        is_w3: bool = False,
     ):
         eff_fp8 = use_lhs_fp8 if use_fp8_lhs is None else use_fp8_lhs
         is_perrow2 = eff_fp8 and is_k256 and (lhs_fp8_mode in ("perrow", "statx"))
         act_src = act_2d_buf if act_buf is None else act_buf
         nc = (
-            _pick_k256_nc(
-                m_rows,
-                width,
-                cfg.k256_strip_mode,
-                nc_split512=cfg.nc_split512,
-                allow_nc1024_m64=allow_nc1024_m64,
+            min(512, width)
+            if (is_w3 and is_k256)
+            else (
+                _pick_k256_nc(
+                    m_rows,
+                    width,
+                    cfg.k256_strip_mode,
+                    nc_split512=cfg.nc_split512,
+                    allow_nc1024_m64=allow_nc1024_m64,
+                )
+                if is_k256
+                else min(cfg.k16_strip_nc, width)
             )
-            if is_k256
-            else min(cfg.k16_strip_nc, width)
         )
         write_m = m_rows if cfg.norm_f32_stage else (16 if m_rows == 8 else m_rows)
         act_eff = lhs_fp8_buf if eff_fp8 else act_src
@@ -3027,6 +3225,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 hoist_x_m16=(use_hoist_x_m8 if m_rows == 8 else use_hoist_x_m16),
                 skip_x_sc=is_perrow2,
                 x_is_fp8=eff_fp8,
+                is_w3=is_w3,
             ).astype(jnp.bfloat16)
             g_col = gain_f32_buf[0:1, col_out]
             if cfg.norm_f32_stage:
@@ -3042,7 +3241,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 )
             return sq_acc
 
-        out_sq = _run_strip_loop(width // nc, m_rows, _strip, sq_sum)
+        out_sq = _run_strip_loop(width // nc, m_rows, _strip, sq_sum, compact=is_w3)
         return (out_sq, eff_eps) if return_eff_eps else out_sq
 
     # =========================================================================
@@ -4100,52 +4299,79 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             eff_eps_std = jnp.float32(1e-8)
 
             if w_mode in ("stream3", "stream3_k2"):
+                cur_w3 = (
+                    None
+                    if w3_mask is None
+                    else _slot_is_w3(
+                        w3_mask, exec_src_smem[k_exp], exec_slot_smem[k_exp]
+                    )
+                )
+                next_w3 = (
+                    None
+                    if w3_mask is None
+                    else _slot_is_w3(w3_mask, next_src, next_slot)
+                )
+
+                def _w4_or_w3(fn):
+                    # Cold-W3 slots run a separately traced unpack variant of each GMM.
+                    if cur_w3 is None:
+                        return fn(False)
+                    return lax.cond(cur_w3, lambda: fn(True), lambda: fn(False))
 
                 @pl.when(is_first_tile)
                 def _s3_wait_g():
-                    wait_s3_part(0)
+                    wait_s3_part(0, cur_w3)
 
                 if w_mode == "stream3_k2":
                     _run_k2_proj_half(
                         lhs_2d_buf, w1_buf.at[0], s1_buf.at[0], 0, m_rows, use_fp8_lhs=tile_fp8
                     )
                 else:
-                    _run_proj_only_slice(
-                        lhs_2d_buf, w1_buf.at[0], s1_buf.at[0], _I, m_rows, False, use_fp8_lhs=tile_fp8
+                    _w4_or_w3(
+                        lambda w3: _run_proj_only_slice(
+                            lhs_2d_buf, w1_buf.at[0], s1_buf.at[0], _I, m_rows, False,
+                            use_fp8_lhs=tile_fp8, is_w3=w3,
+                        )
                     )
 
                 @pl.when(do_pf_next)
                 def _s3_pf_g():
-                    start_s3_part(0, next_src, next_slot)
+                    start_s3_part(0, next_src, next_slot, next_w3)
 
                 @pl.when(is_first_tile)
                 def _s3_wait_u():
-                    wait_s3_part(1)
+                    wait_s3_part(1, cur_w3)
 
                 if w_mode == "stream3_k2":
                     _run_k2_proj_half(
                         lhs_2d_buf, w1_buf.at[1], s1_buf.at[1], 1, m_rows, use_fp8_lhs=tile_fp8
                     )
                 else:
-                    _run_proj_only_slice(
-                        lhs_2d_buf, w1_buf.at[1], s1_buf.at[1], _I, m_rows, True, use_fp8_lhs=tile_fp8
+                    _w4_or_w3(
+                        lambda w3: _run_proj_only_slice(
+                            lhs_2d_buf, w1_buf.at[1], s1_buf.at[1], _I, m_rows, True,
+                            use_fp8_lhs=tile_fp8, is_w3=w3,
+                        )
                     )
 
                 @pl.when(do_pf_next)
                 def _s3_pf_u():
-                    start_s3_part(1, next_src, next_slot)
+                    start_s3_part(1, next_src, next_slot, next_w3)
 
                 @pl.when(is_first_tile)
                 def _s3_wait_d():
-                    wait_s3_down()
+                    wait_s3_down(cur_w3)
 
-                sq_sum, eff_eps_std = _run_gmm2_slice(
-                    w2_buf, s2_buf, 0, _H, m_rows, sq_sum, use_fp8_lhs=tile_fp8, return_eff_eps=True
+                sq_sum, eff_eps_std = _w4_or_w3(
+                    lambda w3: _run_gmm2_slice(
+                        w2_buf, s2_buf, 0, _H, m_rows, sq_sum, use_fp8_lhs=tile_fp8,
+                        return_eff_eps=True, is_w3=w3,
+                    )
                 )
 
                 @pl.when(do_pf_next)
                 def _s3_pf_d():
-                    start_s3_down(next_src, next_slot)
+                    start_s3_down(next_src, next_slot, next_w3)
 
             elif w_mode == "w1_2x_w2_2x":
                 b_idx = k_exp % 2
@@ -5138,6 +5364,7 @@ def _run_muse_sparse_from_vmem_core(
     on_experts_done_fn=None,
     stop_stage: str = "",
     early_exit_fn=None,
+    w3_mask: jax.Array | None = None,
 ) -> None:
     """Execute complete VMEM-resident Muse sparse decode (Phase 1 plan/prime + Phase 2 experts/RS)."""
     plan_res = plan_and_prime_muse_sparse_from_vmem(
@@ -5185,6 +5412,7 @@ def _run_muse_sparse_from_vmem_core(
         x_in_ref=None if x_is_3d else x_in_ref,
         x_3d_buf=None if x_is_3d else x_3d_buf,
         free_params_ref=free_params_ref,
+        w3_mask=w3_mask,
     )
     if plan_res is None:
         return
@@ -5258,6 +5486,7 @@ def _sparse_decode_kernel(
     cfg: SparseDecodeConfig,
     has_spec_slot_arg: bool = False,
     has_free_params_arg: bool = False,
+    has_w3_mask_arg: bool = False,
 ):
     has_replicas = num_replicas > 0
     is_k256 = scale_block >= 256
@@ -5276,6 +5505,7 @@ def _sparse_decode_kernel(
     replica_meta_ref = next(it) if has_replicas else None
     spec_slot_ref = next(it) if has_spec_slot_arg else None
     free_params_ref = next(it) if has_free_params_arg else None
+    w3_mask_ref = next(it) if has_w3_mask_arg else None
     logits_ref = next(it)
     bias_ref = next(it)
     x_in_ref = next(it)
@@ -5476,6 +5706,7 @@ def _sparse_decode_kernel(
         on_experts_done_fn=None,
         stop_stage=cfg.debug_stop_after,
         early_exit_fn=_early_exit_finish,
+        w3_mask=None if w3_mask_ref is None else w3_mask_ref[0],
     )
 
 
@@ -5730,8 +5961,13 @@ def fused_decode_sparse_from_logits(
     replica_cost_mode: str = "active",
     ep_axis_name: str = "model",
     config: SparseDecodeConfig | None = None,
+    w3_mask: jax.Array | None = None,
 ) -> jax.Array:
-    """Sparse / Dense-Lowtok Fuse-All Decode MoE from pre-scaled FP32 router logits."""
+    """Sparse / Dense-Lowtok Fuse-All Decode MoE from pre-scaled FP32 router logits.
+
+    ``w3_mask`` (int32 scalar) marks Cold-W3 local home slots packed in place by
+    ``quantize_cold_slots_inplace_torch`` (bit ``le`` = local slot ``le``).
+    """
     if ep not in (8, 16):
         raise ValueError(f"Sparse fused decode supports ep in (8, 16), got {ep}")
     batch_size = x.shape[0]
@@ -5749,10 +5985,10 @@ def fused_decode_sparse_from_logits(
         )
     e_local = _E_TOTAL // ep
     w_groups = int(w1.shape[0])
-    # Allow prefill zero-glue EPLB slabs `[e_local + R_pre, ...]` (`0 <= R_pre <= 8`)
+    # Allow prefill zero-glue EPLB slabs `[e_local + R_pre, ...]` (`0 <= R_pre <= 16`)
     # directly with zero HBM slice/copy: decode only indexes base slots `[0, e_local)`.
     if (
-        not (e_local <= w_groups <= e_local + 8)
+        not (e_local <= w_groups <= e_local + 16)
         or w1.shape != (w_groups, _H, _N1)
         or w2.shape != (w_groups, _I, _H)
     ):
@@ -5862,6 +6098,9 @@ def fused_decode_sparse_from_logits(
         scalar_args.append(spec_slot_arg)
     if has_free_params_arg:
         scalar_args.append(free_params_arg)
+    has_w3_mask_arg = w3_mask is not None
+    if has_w3_mask_arg:
+        scalar_args.append(jnp.asarray(w3_mask, jnp.int32).reshape(1))
     num_scalar_prefetch = len(scalar_args)
 
     if has_replicas:
@@ -5900,6 +6139,7 @@ def fused_decode_sparse_from_logits(
         cfg=config,
         has_spec_slot_arg=has_spec_slot_arg,
         has_free_params_arg=has_free_params_arg,
+        has_w3_mask_arg=has_w3_mask_arg,
     )
     rep_tag = f"_r{num_replicas}" if has_replicas else ""
     out_tag = "_sh" if return_sharded else "_rep"
@@ -8079,10 +8319,10 @@ def fused_decode_sparse_fp8_from_logits(
         )
     e_local = _E_TOTAL // ep
     w_groups = int(w1.shape[0])
-    # Allow prefill zero-glue EPLB slabs `[e_local + R_pre, ...]` (`0 <= R_pre <= 8`)
+    # Allow prefill zero-glue EPLB slabs `[e_local + R_pre, ...]` (`0 <= R_pre <= 16`)
     # directly with zero HBM slice/copy: decode only indexes base slots `[0, e_local)`.
     if (
-        not (e_local <= w_groups <= e_local + 8)
+        not (e_local <= w_groups <= e_local + 16)
         or w1.shape != (w_groups, _H, _N1)
         or w2.shape != (w_groups, _I, _H)
     ):

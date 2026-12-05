@@ -11845,7 +11845,7 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
            - TP=8 D2 SWA t=4096 promotes to bq_1024_256-bkv_2048_512 (IMEM <= 2,950 KB)
            - TP=8 512B SWA t=4096 & TP=8/16 Full t=4096 promote to bq_1024_256-bkv_4096_512
            - TP=16 BD4 SWA t=4096 stays bq_512_256-bkv_2048_512
-           - TP=8 D2 SWA t=2048 stays bq_512_256-bkv_2048_512 & t=8192 stays bq_1024_256-bkv_4096_512."""
+           - TP=8 D2 SWA t=512 stays bq_512_256-bkv_2048_512 & t=8192 stays bq_1024_256-bkv_4096_512."""
         import jax
         from jax import export as jax_export
         import jax.numpy as jnp
@@ -11968,11 +11968,181 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                 ("tp8_d2_full_4k",   t221, 2, True,  False, 256, None, (512, 4096, 256, 512), full_tp8, 4096, 16, "bq_1024_256-bkv_4096_512", 3266.0),
                 ("tp16_bd4_full_4k", t222, 1, False, True,  128, None, (512, 4096, 256, 512), full_tp16,4096, 16, "bq_1024_256-bkv_4096_512", 3100.0),
                 ("tp16_bd4_swa_4k",  t222, 1, False, True,  128, 2048, (512, 2048, 256, 512), swa_tp16, 4096, 16, "bq_512_256-bkv_2048_512",  2500.0),
-                ("tp8_d2_swa_2k",    t221, 2, True,  False, 256, 2048, (512, 2048, 256, 512), swa_tp8,  2048, 16, "bq_512_256-bkv_2048_512",  3800.0),
+                ("tp8_d2_swa_512",   t221, 2, True,  False, 256, 2048, (512, 2048, 256, 512), swa_tp8,   512, 16, "bq_512_256-bkv_2048_512",  3800.0),
                 ("tp8_d2_swa_8k",    t221, 2, True,  False, 256, 2048, (512, 2048, 256, 512), swa_tp8,  8192, 16, "bq_1024_256-bkv_4096_512", 3050.0),
             )
             for tag, dev, sq_h, d2_a, bd4_a, phys_pg, sw_a, mb_a, opts_a, q_tok, pps_a, exp_tag, max_imem in aot_specs:
                 with self.subTest(aot_w58=tag):
+                    sh = SingleDeviceSharding(dev)
+                    avals = (
+                        jax.ShapeDtypeStruct((q_tok, 512 * sq_h), jnp.float8_e4m3fn, sharding=sh),
+                        jax.ShapeDtypeStruct((q_tok, 128 * sq_h), jnp.float8_e4m3fn, sharding=sh),
+                        jax.ShapeDtypeStruct((1024, phys_pg, 1, 4, 128), jnp.float8_e4m3fn, sharding=sh),
+                        jax.ShapeDtypeStruct((64,), jnp.int32, sharding=sh),
+                        jax.ShapeDtypeStruct((64 * pps_a,), jnp.int32, sharding=sh),
+                        jax.ShapeDtypeStruct((65,), jnp.int32, sharding=sh),
+                        jax.ShapeDtypeStruct((65,), jnp.int32, sharding=sh),
+                        jax.ShapeDtypeStruct((3,), jnp.int32, sharding=sh),
+                    )
+                    fn = jax.jit(
+                        lambda q, kv, c, kl_i, pi_i, cq_i, ckv_i, d: rpa_v3_mod.ragged_paged_attention(
+                            q, kv, None, c, kl_i, pi_i, cq_i, ckv_i, d, None, None,
+                            sm_scale=0.125, sliding_window=sw_a, k_scale=1.0, v_scale=1.0,
+                            m_block_sizes=mb_a, _prefill_opts=opts_a, _fused_out_pack=sq_h,
+                            _prepared_inputs=True, _skip_decode=True, _a3_out_layout=True,
+                            _a3_out_norm_eps=1e-5, _a3_out_fp8_mult=32.0,
+                            _kv_pack_dense2=d2_a, _kv_pack_bd4=bd4_a,
+                        ),
+                        donate_argnums=(2,),
+                    )
+                    exp_a = jax_export.export(fn, platforms=["tpu"])(*avals)
+                    self.assertIn(exp_tag, exp_a.mlir_module())
+                    comp = fn.trace(*avals).lower(lowering_platforms=("tpu",)).compile()
+                    imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
+                    self.assertLessEqual(imem_kb, max_imem, f"{tag}: IMEM {imem_kb:.1f}KB > {max_imem:.1f}KB")
+
+    def test_w59_1k_2k_bq1024_promotion_and_guardrails(self):
+        """Verify pre-rpa-w59 1K/2K bq_sz=1024 promotion:
+        1) Eager race-detected NaN-poisoned Interpret 0-ULP parity on ragged unaligned
+           sequences (<=1024 tokens) for TP=8 D2 SWA (1024, 2048), TP=8 512B SWA (1024, 2048),
+           and TP=16 BD4 Full (1024, 4096) with 0x7F KV cache poison.
+        2) TPU v7 AOT tag & IMEM verification across 1K/2K chunks ensuring:
+           - TP=8 D2 & 512B SWA t=1024/2048 promote to bq_1024_256-bkv_2048_512 (D2 IMEM <= 2,950 KB)
+           - TP=16 BD4 Full t=1024/2048 promote to bq_1024_256-bkv_4096_512 (IMEM <= 3,100 KB)
+           - TP=16 BD4 SWA t=2048 stays bq_512_256-bkv_2048_512
+           - TP=8 D2 Full t=2048 stays bq_512_256-bkv_4096_512."""
+        import jax
+        from jax import export as jax_export
+        import jax.numpy as jnp
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import SingleDeviceSharding
+        import numpy as np
+        from unittest.mock import patch
+
+        from sglang_tpu.attention.pallas import (
+            ragged_paged_attention_v3 as rpa_v3_mod,
+        )
+
+        swa_tp8 = frozenset((
+            "stationary_q_m0_ring_fuse", "skip_empty_cdma", "mixed_s3", "fp8_qk",
+            "mrb3", "sw_short_fuse", "bf16_pop", "sub8_l", "sw2048_fuse",
+            "sw_short_v2", "mk128", "la2", "unroll_up",
+        ))
+        swa_tp16 = swa_tp8 | {"tp16_sq"}
+        full_tp8 = frozenset((
+            "stationary_q_m0_ring_fuse", "skip_empty_cdma", "mixed_s3", "fp8_qk",
+            "bf16_pop", "sub8_l", "mk128", "prefix_fast", "la2", "unroll_up",
+            "bkv_full_unroll",
+        ))
+        full_tp16 = full_tp8 | {"tp16_sq"}
+        interp = pltpu.InterpretParams(
+            dma_execution_mode="eager",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+
+        qls = [129, 871]
+        kvls = [129, 2400]
+        t_buf = 1024
+        pps = 8
+        for idx, (tag, sq_h, d2, bd4, sw, opts, mb_ref, mb_new) in enumerate((
+            ("tp8_d2_swa_1k_1024_2048",   2, True,  False, 2048, swa_tp8,  (512, 2048, 256, 512), (1024, 2048, 256, 512)),
+            ("tp8_512b_swa_1k_1024_2048", 2, False, False, 2048, swa_tp8,  (512, 2048, 256, 512), (1024, 2048, 256, 512)),
+            ("tp16_bd4_full_1k_1024_4k",  1, False, True,  None, full_tp16,(512, 4096, 256, 512), (1024, 4096, 256, 512)),
+        )):
+            with self.subTest(interpret_w59=tag):
+                rng = np.random.default_rng(5900 + idx)
+                phys_pg = 128 if bd4 else (256 if d2 else 512)
+                q_u8 = np.asarray(
+                    jax.lax.bitcast_convert_type(
+                        jnp.asarray(np.clip(rng.standard_normal((t_buf, 512 * sq_h)) * 0.5, -4.0, 4.0), jnp.float8_e4m3fn),
+                        jnp.uint8,
+                    )
+                )
+                kv_j = jax.lax.bitcast_convert_type(
+                    jnp.asarray(np.clip(rng.standard_normal((t_buf, 128 * sq_h)) * 0.6, -4.0, 4.0), jnp.float8_e4m3fn),
+                    jnp.float8_e4m3fn,
+                )
+                kvc_u8 = np.full((64, phys_pg, 1, 4, 128), 0x7F, dtype=np.uint8)
+                kvc_u8[:16] = np.asarray(
+                    jax.lax.bitcast_convert_type(
+                        jnp.asarray(np.clip(rng.standard_normal((16, phys_pg, 1, 4, 128)) * 0.5, -4.0, 4.0), jnp.float8_e4m3fn),
+                        jnp.uint8,
+                    )
+                )
+                kl = np.zeros((4,), dtype=np.int32)
+                cq = np.zeros((5,), dtype=np.int32)
+                ckv = np.zeros((5,), dtype=np.int32)
+                for i, (ql, kvl) in enumerate(zip(qls, kvls)):
+                    kl[i] = kvl
+                    cq[i + 1] = cq[i] + ql
+                    ckv[i + 1] = ckv[i] + ((kvl + 511) // 512) * 512
+                cq[3] = cq[2]
+                cq[4] = cq[2]
+                ckv[3] = ckv[2]
+                ckv[4] = ckv[2]
+                pi = jnp.arange(4 * pps, dtype=jnp.int32)
+                dist_j = jnp.asarray([0, 0, len(qls)], dtype=jnp.int32)
+                common = dict(
+                    sm_scale=0.125, sliding_window=sw, k_scale=1.0, v_scale=1.0,
+                    _fused_out_pack=sq_h, _kv_pack_dense2=d2, _kv_pack_bd4=bd4,
+                    _prepared_inputs=True, _skip_decode=True, _a3_out_layout=True,
+                    _a3_out_norm_eps=1e-5, _a3_out_fp8_mult=32.0, _interpret=interp,
+                )
+                o_ref, k_ref = rpa_v3_mod.ragged_paged_attention(
+                    jax.lax.bitcast_convert_type(jnp.asarray(q_u8.copy()), jnp.float8_e4m3fn),
+                    kv_j, None,
+                    jax.lax.bitcast_convert_type(jnp.asarray(kvc_u8.copy()), jnp.float8_e4m3fn),
+                    jnp.asarray(kl), pi, jnp.asarray(cq), jnp.asarray(ckv), dist_j, None, None,
+                    m_block_sizes=mb_ref, _prefill_opts=opts | {"nobq1024"}, **common,
+                )
+                o_new, k_new = rpa_v3_mod.ragged_paged_attention(
+                    jax.lax.bitcast_convert_type(jnp.asarray(q_u8.copy()), jnp.float8_e4m3fn),
+                    kv_j, None,
+                    jax.lax.bitcast_convert_type(jnp.asarray(kvc_u8.copy()), jnp.float8_e4m3fn),
+                    jnp.asarray(kl), pi, jnp.asarray(cq), jnp.asarray(ckv), dist_j, None, None,
+                    m_block_sizes=mb_new, _prefill_opts=opts, **common,
+                )
+                tot_q = sum(qls)
+                self.assertEqual(int(jnp.sum(jnp.isnan(o_new[:tot_q].astype(jnp.float32)))), 0)
+                u_r = np.asarray(jax.lax.bitcast_convert_type(o_ref[:tot_q], jnp.uint8))
+                u_n = np.asarray(jax.lax.bitcast_convert_type(o_new[:tot_q], jnp.uint8))
+                self.assertEqual(int(np.count_nonzero(u_r != u_n)), 0, f"{tag}: output not 0-ULP")
+                self.assertEqual(
+                    int(np.count_nonzero(
+                        np.asarray(jax.lax.bitcast_convert_type(k_ref, jnp.uint8))
+                        != np.asarray(jax.lax.bitcast_convert_type(k_new, jnp.uint8))
+                    )),
+                    0,
+                    f"{tag}: KV cache mismatch",
+                )
+
+        try:
+            from jax._src import tpu_info as _tpu_info  # noqa: F401
+        except ImportError:
+            self.skipTest("jax._src.tpu_info not available in lightweight CPU venv")
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        t221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices[0]
+        t222 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices[0]
+        with (
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+        ):
+            aot_specs = (
+                ("tp8_d2_swa_1k",     t221, 2, True,  False, 256, 2048, (512, 2048, 256, 512), swa_tp8,  1024,  16, "bq_1024_256-bkv_2048_512", 2950.0),
+                ("tp8_d2_swa_1k_256k",t221, 2, True,  False, 256, 2048, (512, 2048, 256, 512), swa_tp8,  1024, 512, "bq_1024_256-bkv_2048_512", 2950.0),
+                ("tp8_d2_swa_2k",     t221, 2, True,  False, 256, 2048, (512, 2048, 256, 512), swa_tp8,  2048,  16, "bq_1024_256-bkv_2048_512", 2950.0),
+                ("tp8_512b_swa_1k",   t221, 2, False, False, 512, 2048, (512, 2048, 256, 512), swa_tp8,  1024,  16, "bq_1024_256-bkv_2048_512", 3200.0),
+                ("tp8_512b_swa_2k",   t221, 2, False, False, 512, 2048, (512, 2048, 256, 512), swa_tp8,  2048,  16, "bq_1024_256-bkv_2048_512", 3200.0),
+                ("tp16_bd4_full_1k",  t222, 1, False, True,  128, None, (512, 4096, 256, 512), full_tp16,1024,  16, "bq_1024_256-bkv_4096_512", 3100.0),
+                ("tp16_bd4_full_2k",  t222, 1, False, True,  128, None, (512, 4096, 256, 512), full_tp16,2048,  16, "bq_1024_256-bkv_4096_512", 3100.0),
+                ("tp16_bd4_swa_2k",   t222, 1, False, True,  128, 2048, (512, 2048, 256, 512), swa_tp16, 2048,  16, "bq_512_256-bkv_2048_512",  2500.0),
+                ("tp8_d2_full_2k",    t221, 2, True,  False, 256, None, (512, 4096, 256, 512), full_tp8, 2048,  16, "bq_512_256-bkv_4096_512",  3200.0),
+            )
+            for tag, dev, sq_h, d2_a, bd4_a, phys_pg, sw_a, mb_a, opts_a, q_tok, pps_a, exp_tag, max_imem in aot_specs:
+                with self.subTest(aot_w59=tag):
                     sh = SingleDeviceSharding(dev)
                     avals = (
                         jax.ShapeDtypeStruct((q_tok, 512 * sq_h), jnp.float8_e4m3fn, sharding=sh),

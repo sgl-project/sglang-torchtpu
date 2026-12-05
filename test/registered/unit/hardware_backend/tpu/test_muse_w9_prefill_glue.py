@@ -7151,3 +7151,256 @@ def test_w53_v10sp_ck8192_4slab_fp8ni_and_nope_wiring():
                 np.asarray(jax.lax.bitcast_convert_type(g_nope, jnp.uint16)),
             )
             integration._ops.cache_clear()
+
+
+def test_w54_v10sp_own_rope_shard_parity_and_hlo() -> None:
+    """pre-glue-w54: v10_sp own-shard RoPE eliminates all_gather + inv_cm_perm + dynamic_index_in_dim bit-for-bit."""
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import entry_exit
+    from sglang_tpu.muse_prefill_kernels.causal_chunk_stream import from_chunk_major_perm, to_chunk_major_perm
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    cpu_devs = jax.devices("cpu")
+    assert len(cpu_devs) >= 8
+    mesh_8 = Mesh(np.array(cpu_devs[:8]), ("model",))
+    rng = np.random.default_rng(5400)
+
+    # 1. Chunk-major own-shard positions match sharded_rope_gather_128 + inv_cm_perm bit-for-bit with 0 all_gather.
+    tp = 8
+    chunks = (384, 640)
+    t_shard = sum(chunks)
+    t_tot = tp * t_shard
+    max_pos = 2048
+    positions = rng.integers(0, max_pos, size=(t_tot,), dtype=np.int32)
+    cs_table = rng.normal(0.0, 1.0, size=(max_pos, 128)).astype(np.float32)
+
+    perm_cm = to_chunk_major_perm(tp, chunks)
+    inv_cm = from_chunk_major_perm(tp, chunks)
+    pos_cm_sh = jax.device_put(jnp.asarray(positions[perm_cm]), NamedSharding(mesh_8, P("model")))
+    cs_sh = jax.device_put(jnp.asarray(cs_table), NamedSharding(mesh_8, P()))
+
+    with jax.set_mesh(mesh_8):
+        ref_cos, ref_sin = jax.jit(
+            jax.shard_map(
+                lambda p, t: entry_exit.sharded_rope_gather_128(
+                    p, t, tp_axis="model", tp_size=tp, pos_pre_sliced=True
+                ),
+                mesh=mesh_8,
+                in_specs=(P("model"), P()),
+                out_specs=(P("model"), P("model")),
+                check_vma=False,
+            )
+        )(pos_cm_sh, cs_sh)
+    ref_cos_np = np.asarray(ref_cos)[inv_cm]
+    ref_sin_np = np.asarray(ref_sin)[inv_cm]
+
+    pos_own_parts = []
+    for r in range(tp):
+        t0_p = 0
+        for c_k in chunks:
+            pos_own_parts.append(positions[t0_p + r * c_k : t0_p + (r + 1) * c_k])
+            t0_p += tp * c_k
+    pos_own_all = np.concatenate(pos_own_parts, axis=0)
+    pos_own_sh = jax.device_put(jnp.asarray(pos_own_all), NamedSharding(mesh_8, P("model")))
+
+    with (
+        jax.set_mesh(mesh_8),
+        mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh_8),
+        mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        tpu_info_for_cpu_export(),
+    ):
+        rope_own_op = integration._build_rope_own_op(tp)
+        own_jit = jax.jit(rope_own_op._init_fn.jit_fn)
+        got_cos, got_sin = own_jit(pos_own_sh, cs_sh)
+        hlo_own = own_jit.lower(pos_own_sh, cs_sh).as_text("stablehlo")
+    assert "all_gather" not in hlo_own and "all-gather" not in hlo_own
+    got_cos_np = np.asarray(got_cos)
+    got_sin_np = np.asarray(got_sin)
+
+    t0_p = 0
+    s_off = 0
+    for c_k in chunks:
+        for r in range(tp):
+            ref_c = ref_cos_np[t0_p + r * c_k : t0_p + (r + 1) * c_k]
+            ref_s = ref_sin_np[t0_p + r * c_k : t0_p + (r + 1) * c_k]
+            got_c = got_cos_np[r * t_shard + s_off : r * t_shard + s_off + c_k]
+            got_s = got_sin_np[r * t_shard + s_off : r * t_shard + s_off + c_k]
+            np.testing.assert_array_equal(got_c.view(np.uint32), ref_c.view(np.uint32))
+            np.testing.assert_array_equal(got_s.view(np.uint32), ref_s.view(np.uint32))
+        t0_p += tp * c_k
+        s_off += c_k
+
+    # 2. v10_sp a1_ulysses_full accepts own-shard [c_k, 128] RoPE and matches [tp*c_k, 128] bit-for-bit.
+    c_k = 128
+    ip = pltpu.InterpretParams(detect_races=True, uninitialized_memory="nan")
+    orig_pc = pl.pallas_call
+
+    def _pallas_wrap(fn, *args, **kwargs):
+        return orig_pc(fn, *args, interpret=ip, **kwargs)
+
+    x_sh = jax.device_put(
+        jnp.asarray(rng.normal(0.0, 0.5, (tp * c_k, 8192)), jnp.bfloat16),
+        NamedSharding(mesh_8, P("model", None)),
+    )
+    wq_sh = jax.device_put(
+        jnp.asarray(rng.normal(0.0, 0.5, (tp * tp, 8192, 1280)), jnp.float8_e4m3fn),
+        NamedSharding(mesh_8, P("model", None, None)),
+    )
+    wqs_sh = jax.device_put(
+        jnp.asarray(rng.uniform(0.5, 1.5, (tp * tp, 1, 1280)), jnp.float32),
+        NamedSharding(mesh_8, P("model", None, None)),
+    )
+    wg_sh = jax.device_put(
+        jnp.asarray(rng.normal(0.0, 0.5, (tp * 8192, 8192)), jnp.float8_e4m3fn),
+        NamedSharding(mesh_8, P("model", None)),
+    )
+    wgs_sh = jax.device_put(
+        jnp.asarray(rng.uniform(0.5, 1.5, (tp, 8192)), jnp.float32),
+        NamedSharding(mesh_8, P("model", None)),
+    )
+    cos_full_np = np.concatenate([got_cos_np[r * t_shard : r * t_shard + c_k] for r in range(tp)], axis=0)
+    sin_full_np = np.concatenate([got_sin_np[r * t_shard : r * t_shard + c_k] for r in range(tp)], axis=0)
+    cos_full_sh = jax.device_put(jnp.asarray(np.tile(cos_full_np, (tp, 1))), NamedSharding(mesh_8, P("model")))
+    sin_full_sh = jax.device_put(jnp.asarray(np.tile(sin_full_np, (tp, 1))), NamedSharding(mesh_8, P("model")))
+    cos_own_sh = jax.device_put(jnp.asarray(cos_full_np), NamedSharding(mesh_8, P("model")))
+    sin_own_sh = jax.device_put(jnp.asarray(sin_full_np), NamedSharding(mesh_8, P("model")))
+
+    with jax.set_mesh(mesh_8):
+        integration._ops.cache_clear()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_A1_SKIP": "0",
+                    "SGLANG_TPU_MUSE_KERNEL_A3_SKIP": "0",
+                },
+            ),
+            mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh_8),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+            tpu_info_for_cpu_export(),
+            mock.patch("jax.experimental.pallas.pallas_call", side_effect=_pallas_wrap),
+        ):
+            ops_i = integration._ops(
+                16, 2, "v10_sp", "v16", True, 1e-5, a1_rpa_layout=True, causal_chunk_stream=True
+            )
+            q_ref, kv_ref, g_ref = jax.block_until_ready(
+                jax.jit(ops_i.a1_ulysses_full_2d_fp8._init_fn.jit_fn)(
+                    x_sh, wq_sh, wqs_sh, wg_sh, wgs_sh, cos_full_sh, sin_full_sh
+                )
+            )
+            q_own, kv_own, g_own = jax.block_until_ready(
+                jax.jit(ops_i.a1_ulysses_full_2d_fp8._init_fn.jit_fn)(
+                    x_sh, wq_sh, wqs_sh, wg_sh, wgs_sh, cos_own_sh, sin_own_sh
+                )
+            )
+            for a_t, b_t in ((q_ref, q_own), (kv_ref, kv_own)):
+                np.testing.assert_array_equal(
+                    np.asarray(jax.lax.bitcast_convert_type(a_t, jnp.uint8)),
+                    np.asarray(jax.lax.bitcast_convert_type(b_t, jnp.uint8)),
+                )
+            np.testing.assert_array_equal(
+                np.asarray(jax.lax.bitcast_convert_type(g_ref, jnp.uint16)),
+                np.asarray(jax.lax.bitcast_convert_type(g_own, jnp.uint16)),
+            )
+            integration._ops.cache_clear()
+
+
+def test_w54_forward_multichunk_exit_last_index_parity() -> None:
+    """pre-glue-w54: multi-chunk v10_sp forward keeps inv_cm_perm for exit_last_index while routing pos_own."""
+    from types import SimpleNamespace
+    import torch
+
+    from sglang_tpu.muse_prefill_kernels import causal_chunk_stream, integration
+
+    k = integration.MusePrefillKernels.__new__(integration.MusePrefillKernels)
+    k.tp_size = 8
+    k.tp_rank = 2
+    k.start = 0
+    k.end = 0
+    k.a1_variant = "v10_sp"
+    k.a1_ag_under_d = False
+    k.a1_rpa_layout = True
+    k.l61_prune = False
+    k.causal_chunk_stream = True
+    k.causal_chunk_spec = "128,128"
+    k.no_next_norm = torch.empty((4,), dtype=torch.float32)
+    k.rope_own_op = object()
+    k.rope_op = None
+    k._a1_skip = False
+    k._a3_skip = False
+    k._has_nope = False
+    k.debug_compare = False
+    k.eplb_calib_active = False
+    k._chunk_perm_cache = {}
+    k._cur_real_tokens_t = None
+    k.weights = []
+    k.ops = SimpleNamespace(
+        sum_stream=lambda x: x,
+        gather_fp8_stream=None,
+        a1_ulysses_full_nope=object(),
+    )
+
+    seen_pos_own: list[torch.Tensor] = []
+
+    def _fake_rope_own(pos_own: torch.Tensor):
+        seen_pos_own.append(pos_own.clone())
+        z = torch.zeros((pos_own.shape[0], 128), dtype=torch.float32)
+        return z, z
+
+    k._rope_own_tables = _fake_rope_own
+    k._prepare_valid_tokens = lambda fb, pos: None
+    k._prepare_eplb_calib_tokens = lambda fb, s: None
+    k._init_nan_trap = lambda **kw: None
+
+    chunks = (128, 128)
+    t_total = k.tp_size * sum(chunks)  # 2048
+    stream = torch.arange(t_total, dtype=torch.float32)[:, None].expand(t_total, 4).clone()
+    positions = torch.arange(t_total, dtype=torch.int32)
+    # Token 300 is in chunk 0 on rank 2 (2*128=256 <= 300 < 384); 130 (rank 1) & 1280 (chunk 1, rank 2)
+    exit_last_index = torch.tensor([130, 300, 1280], dtype=torch.int32)
+    decoder = SimpleNamespace(
+        rotary_emb=None,
+        _capture_slots_by_layer={},
+        layers=[SimpleNamespace(input_layernorm=lambda x: x)],
+    )
+    fwd_batch = SimpleNamespace(extend_seq_lens=None)
+
+    with (
+        mock.patch.object(
+            causal_chunk_stream,
+            "build_chunk_rpa_metas_torch",
+            return_value=[(0, 0), (1, 0)],
+        ),
+        mock.patch.object(
+            integration,
+            "get_attn_backend",
+            return_value=SimpleNamespace(forward_metadata=SimpleNamespace()),
+        ),
+    ):
+        out = k.forward(
+            decoder=decoder,
+            positions=positions,
+            stream=stream,
+            forward_batch=fwd_batch,
+            exit_last_index=exit_last_index,
+        )
+    assert len(seen_pos_own) == 1
+    expected_pos_own = torch.cat(
+        [positions[2 * 128 : 3 * 128], positions[1024 + 2 * 128 : 1024 + 3 * 128]],
+        dim=0,
+    )
+    assert torch.equal(seen_pos_own[0], expected_pos_own)
+    # Rank 2 owns [256..383] (chunk 0) and [1280..1407] (chunk 1), so 300 & 1280 are in_range, 130 is 0.
+    assert torch.all(out[0] == 0.0)
+    assert torch.all(out[1] == 300.0)
+    assert torch.all(out[2] == 1280.0)
