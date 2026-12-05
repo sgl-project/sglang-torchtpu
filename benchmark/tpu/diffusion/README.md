@@ -5,7 +5,11 @@ All recipes use the Pallas splash attention backend, torch.compile with the `tpu
 text encoder, the highest TPU clock and a 65536 KiB scoped-VMEM limit for XLA fusions (`LIBTPU_INIT_ARGS`), the full
 64 MiB of per-core VMEM on tpu7x (3% faster denoise on Z-Image-Turbo than without it); see `launch.sh`. The Wan2.2
 recipe compiles per transformer block (`--regional-compile`), which keeps each block's collectives inside its program,
-and runs Ulysses across the two cores of a chip with a K/V all-gather ring across chips.
+and runs Ulysses across the two cores of a chip with a K/V all-gather ring across chips. With
+`SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS=128` the Wan VAE's last convolution runs at 128 output channels (zero-padded
+weights, the 3 real channels kept), and with
+`SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS=xla_tpu_enable_offloading_copy_to_sparsecore=false` the decode's relayout copies
+run on the TensorCores.
 
 | Recipe | Model | Cores | Parallelism |
 | :--- | :--- | :---: | :--- |

@@ -16,6 +16,7 @@ def install_runtime_patches() -> None:
         qwen_image21,
         rope,
         wan_animate_2,
+        wan_vae,
     )
     from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
     from sglang_tpu.multimodal_gen.minimax_h3 import (
@@ -40,6 +41,9 @@ def install_runtime_patches() -> None:
     qwen_image21.install()
     wan_animate_2.install()
     qwen_image.install()
+    # Wan VAE decode (wan_vae.py): full-frame mid-block attention; opt-in
+    # conv_out padding and decode-scoped XLA options.
+    wan_vae.install()
 
     from sglang_tpu.multimodal_gen.minimax_h3 import (
         text_warmup as minimax_h3_text_warmup,

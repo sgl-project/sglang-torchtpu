@@ -312,8 +312,10 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   `wan_animate_2.py` (Wan-Animate-2's flex in-context attention as flash-kernel
   calls, one compiled graph for every block), `qwen_image.py` (Qwen-Image
   prompt rows padded to 512 with real key counts on device, host-built RoPE,
-  prompt tokens padded to 256, spmd-safe blocks, serial CFG) and the MiniMax-H3
-  package `minimax_h3/`:
+  prompt tokens padded to 256, spmd-safe blocks, serial CFG), `wan_vae.py`
+  (the Wan VAE mid-block attention over the whole gathered frame under a
+  spatial-parallel decode; opt-in, a zero-padded last convolution and XLA
+  options for the decode only) and the MiniMax-H3 package `minimax_h3/`:
   - `patches.py`: packed sequences padded to a multiple of 512 rows, only the
     50 DiT blocks compiled, the breakable-CUDA-graph break point skipped,
     regionally compiled blocks marked spmd-safe, the embedding built with
