@@ -665,19 +665,16 @@ def _fitting_units(vae, latent: torch.Tensor, planned: int) -> int:
     return int(min(fits, planned))
 
 
-def unit_calls(vae, latents, cap: int, *, first_alone: bool = False):
+def unit_calls(vae, latents, cap: int):
     """Decode ``latents`` (one unit each, ``[1, C, T, h, w]``) in calls of up
     to ``cap`` units; yield ``(index of the call's first unit, [n, ...]
     output)``. Calls are near-equal splits of the units left
     (:func:`call_sizes`), each capped by the free device memory
     (:func:`_fitting_units`); a one-unit call is the stock ``vae.decode``. A
     call of several units that raises is redone unit by unit, and later calls
-    take one unit. ``first_alone`` decodes the first unit by itself."""
+    take one unit."""
     index = 0
     count = len(latents)
-    if first_alone and count:
-        yield 0, vae.decode(latents[0])
-        index = 1
     while index < count:
         cap = 1 if _batch_failed else cap
         size = _fitting_units(vae, latents[index], call_sizes(count - index, cap)[0])

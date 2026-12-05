@@ -6,26 +6,28 @@ Runtime patch, tracked debt:
   and gathers them clip by clip. At 1344x768x124 a clip has 28 tiles, so on 8
   ranks every clip splits 4/3 and the busiest rank decodes 28 of the 196
   (clip, tile) units where 24.5 is the even share.
-- How: :func:`install` (``TpuOOTPlatform.optimize_vae``) binds the loaded video
-  VAE's ``decode_temporal``. Every unit of the decode is dealt over the decode
-  group in one list (:func:`plan_waves`) and the outputs are gathered in waves
-  of about a clip. The stock ``decode_temporal`` then runs as it is, with the
-  instance's ``_run_tile_tasks`` and ``_all_gather_tiled_results`` answering
-  each clip from the gathered units: slicing, assembly, blending and
+- How: :func:`install` (``TpuOOTPlatform.optimize_vae``) wraps the loaded video
+  VAE's ``decode_temporal``, ``_run_tile_tasks`` and
+  ``_all_gather_tiled_results``. Every unit of the decode is dealt over the
+  decode group in one list (:func:`plan_waves`) and the outputs are gathered in
+  waves of about a clip. The stock ``decode_temporal`` then runs as it is; while
+  the call's :class:`FlatDecodeState` is set on the VAE, the two tile methods
+  answer each clip from the gathered units: slicing, assembly, blending and
   ``on_frames`` are the stock code, and every tile it slices is checked against
   the unit decoded for it, value for value. Each unit is one ``vae.decode``
   call, as in the stock tiled decode, so the frames are bit-identical; with
   SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH, on requests whose quality tier allows
   the VAE fast path (minimax_h3/vae_opt.py), a rank decodes its units of a wave in
   calls of several units, which moves rounding.
-- Upstream PR or issue: none.
-- Remove when: the H3 VAE's tiled decode schedules its units across clips.
+- Upstream PR or issue: https://github.com/sgl-project/sglang/issues/55529
+  (a tile decode schedule hook in the H3 video VAE).
+- Remove when: the H3 VAE's tiled decode schedules its units across clips or
+  takes a pluggable schedule (the issue above).
 """
 
 from __future__ import annotations
 
 import dataclasses
-import functools
 import math
 import types
 from collections.abc import Callable, Sequence
@@ -34,8 +36,61 @@ import torch
 
 
 def install(vae) -> None:
-    """Bind the flat unit schedule to a loaded MiniMax-H3 video VAE."""
-    vae.decode_temporal = types.MethodType(flat_decode_temporal, vae)
+    """Wrap a loaded MiniMax-H3 video VAE's decode in the flat unit schedule.
+
+    The bound originals are captured once. ``vae._tpu_flat_state`` is the
+    running flat decode, None outside one: the two tile methods answer from it
+    while it is set and call the originals otherwise.
+    """
+    stock_decode = vae.decode_temporal
+    stock_run_tiles = vae._run_tile_tasks
+    stock_gather = vae._all_gather_tiled_results
+    vae._tpu_flat_state = None
+
+    def decode_temporal(self, z, on_frames=None):
+        from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae import (
+            get_tile_parallel_state,
+        )
+
+        rank, world = get_tile_parallel_state()
+        plan = plan_units(self, z, world)
+        if plan is None:
+            return stock_decode(z, on_frames=on_frames)
+        from sglang.multimodal_gen.runtime.distributed import (
+            get_decode_parallel_group_coordinator,
+        )
+        from sglang_tpu.multimodal_gen.minimax_h3.vae_opt import decode_batch_units
+
+        group = get_decode_parallel_group_coordinator()
+        state = FlatDecodeState(
+            self,
+            plan,
+            plan_waves(len(plan.units), plan.tiles_per_clip, world),
+            rank,
+            lambda tensor: group.all_gather(tensor, separate_tensors=True),
+            batch=decode_batch_units(self),
+        )
+        self._tpu_flat_state = state
+        try:
+            output = stock_decode(z, on_frames=on_frames)
+        finally:
+            self._tpu_flat_state = None
+        state.finish()
+        return output
+
+    def _run_tile_tasks(self, tiles, tile_indices, *args, **kwargs):
+        if self._tpu_flat_state is None:
+            return stock_run_tiles(tiles, tile_indices, *args, **kwargs)
+        return self._tpu_flat_state.next_clip_tiles(tiles, tile_indices)
+
+    def _all_gather_tiled_results(self, *args, **kwargs):
+        if self._tpu_flat_state is None:
+            return stock_gather(*args, **kwargs)
+        return self._tpu_flat_state.pop_gathered_tiles()
+
+    vae.decode_temporal = types.MethodType(decode_temporal, vae)
+    vae._run_tile_tasks = types.MethodType(_run_tile_tasks, vae)
+    vae._all_gather_tiled_results = types.MethodType(_all_gather_tiled_results, vae)
 
 
 @dataclasses.dataclass
@@ -133,53 +188,23 @@ class Wave:
         ]
 
 
-def _deal(num: int, ranks: Sequence[int], world: int) -> tuple[int, ...]:
-    """``num`` units dealt in turn over ``ranks``: each rank's count."""
-    counts = [0] * world
-    for k, rank in enumerate(ranks):
-        counts[rank] = num // len(ranks) + int(k < num % len(ranks))
-    return tuple(counts)
-
-
-def plan_waves(
-    num_units: int,
-    tiles_per_clip: int,
-    world: int,
-    *,
-    lead_rank: int | None = None,
-    lead_units: int = 1,
-) -> list[Wave]:
+def plan_waves(num_units: int, tiles_per_clip: int, world: int) -> list[Wave]:
     """The gather waves of a flat decode: ``world * ceil(tiles_per_clip /
     world)`` units each (about a clip), dealt in turn over every rank; a tail
-    shorter than one unit a rank joins the wave before it. With a
-    ``lead_rank``, the first wave gives it ``lead_units`` units (at least one,
-    at most a clip's share) and every other rank a clip's share: the rank that
-    streams the mp4 starts its save after its first unit (minimax_h3/stream.py)."""
+    shorter than one unit a rank joins the wave before it."""
     if world < 2 or num_units < world:
         raise ValueError(f"{num_units} units cannot be dealt over {world} ranks")
-    per_rank = math.ceil(tiles_per_clip / world)
-    waves = []
-    start = 0
-    if lead_rank is not None:
-        if not 0 <= lead_rank < world:
-            raise ValueError(f"lead rank {lead_rank} outside {world} ranks")
-        lead = min(max(int(lead_units), 1), per_rank)
-        size = min(num_units, (world - 1) * per_rank + lead)
-        # Every other rank keeps at least one unit of the wave.
-        lead = max(1, min(lead, size - (world - 1)))
-        others = [rank for rank in range(world) if rank != lead_rank]
-        counts = list(_deal(size - lead, others, world))
-        counts[lead_rank] = lead
-        waves.append(Wave(0, size, tuple(counts)))
-        start = size
-    step = world * per_rank
-    bounds = list(range(start, num_units, step)) + [num_units]
+    step = world * math.ceil(tiles_per_clip / world)
+    bounds = list(range(0, num_units, step)) + [num_units]
     regular = list(zip(bounds[:-1], bounds[1:]))
     if len(regular) > 1 and regular[-1][1] - regular[-1][0] < world:
         tail = regular.pop()
         regular[-1] = (regular[-1][0], tail[1])
+    waves = []
     for lo, hi in regular:
-        waves.append(Wave(lo, hi, _deal(hi - lo, range(world), world)))
+        size = hi - lo
+        counts = tuple(size // world + int(r < size % world) for r in range(world))
+        waves.append(Wave(lo, hi, counts))
     return waves
 
 
@@ -189,55 +214,71 @@ def _bits(t: torch.Tensor) -> torch.Tensor:
     return t.view(dtype[t.element_size()])
 
 
-def run_flat_decode(
-    vae,
-    z: torch.Tensor,
-    plan: UnitPlan,
-    waves: Sequence[Wave],
-    decode_temporal: Callable[[object, torch.Tensor], torch.Tensor],
-    rank: int,
-    all_gather: Callable[[torch.Tensor], Sequence[torch.Tensor]],
-    *,
-    batch: int = 1,
-    after_first_unit: Callable[[], None] | None = None,
-) -> torch.Tensor:
-    """Decode this rank's units wave by wave and run the stock decode on them.
+@dataclasses.dataclass
+class FlatDecodeState:
+    """One flat decode_temporal call on this rank: the wave cursor and the
+    gathered units the stock tiled decode takes each clip's tiles from.
 
-    ``decode_temporal`` (the stock one) runs with ``_run_tile_tasks`` and
-    ``_all_gather_tiled_results`` of this VAE answering each clip's tiles from
-    the gathered units, so the tiled decode's slicing, assembly and blend are
-    the stock ones. Each unit runs alone through ``vae.decode`` as in the stock
-    tiled decode, and every rank's outputs come from equal-shape all-gathers,
-    so the result is bit-identical to the stock path; a larger ``batch``
-    decodes a rank's units of a wave in calls of up to that many
-    (minimax_h3/vae_opt.py unit_calls), which moves only rounding. The tiles the
-    stock code slices must equal the decoded units: shapes are checked at
-    once, values on the device and read once after the decode.
-    ``after_first_unit`` runs once, after this rank's first unit (or call) of
-    the first wave.
+    Each unit runs alone through ``vae.decode`` as in the stock tiled decode,
+    and every rank's outputs come from equal-shape all-gathers, so the result
+    is bit-identical to the stock path; a larger ``batch`` decodes a rank's
+    units of a wave in calls of up to that many (minimax_h3/vae_opt.py
+    unit_calls), which moves only rounding. The tiles the stock code slices
+    must equal the decoded units: shapes are checked at once, values on the
+    device and read once after the decode (:meth:`finish`).
     """
-    results: dict[int, torch.Tensor] = {}
-    template: list[torch.Tensor] = []
-    mismatches: list[torch.Tensor] = []
-    state: dict = {"wave": 0, "clip": 0, "tiles": None}
-    count = plan.tiles_per_clip
-    # Batched decode: (shape, dtype, device) of one unit's output, to pad a
-    # wave in which this rank has no unit.
-    unit_meta: list[tuple] = []
 
-    def decode_wave_batched(index: int, wave: Wave, mine: list[int], hook):
+    vae: object
+    plan: UnitPlan
+    waves: Sequence[Wave]
+    rank: int
+    all_gather: Callable[[torch.Tensor], Sequence[torch.Tensor]]
+    batch: int = 1  # units a decoder call takes (vae_opt.decode_batch_units)
+    results: dict[int, torch.Tensor] = dataclasses.field(default_factory=dict)
+    mismatches: list[torch.Tensor] = dataclasses.field(default_factory=list)
+    template: torch.Tensor | None = None
+    unit_meta: tuple | None = None  # a batched unit's (shape, dtype, device)
+    wave: int = 0  # the next wave to decode
+    clip: int = 0  # the next clip the stock tiled decode asks for
+    tiles: list[torch.Tensor] | None = None  # that clip's tiles until its gather
+
+    def _decode_wave(self, index: int, wave: Wave) -> None:
+        width = max(wave.counts)
+        if self.batch > 1:
+            self._gather(wave, self._decode_batched(index, wave, width))
+            return
+        local = [self.vae.decode(self.plan.units[u]) for u in wave.units_of(self.rank)]
+        if local:
+            self.template = local[0]
+        if self.template is None:
+            raise RuntimeError(
+                f"MiniMax H3 flat decode: rank {self.rank} has no unit to pad "
+                f"wave {index}"
+            )
+        if len(local) == width:
+            stacked = torch.stack(local, dim=0)
+        else:
+            stacked = self.template.new_empty((width, *self.template.shape))
+            if local:
+                torch.stack(local, dim=0, out=stacked[: len(local)])
+            stacked[len(local) :].zero_()
+        del local
+        self._gather(wave, stacked)
+
+    def _gather(self, wave: Wave, stacked: torch.Tensor) -> None:
+        for src, tensors in enumerate(self.all_gather(stacked)):
+            for k, unit in enumerate(wave.units_of(src)):
+                self.results[unit] = tensors[k]
+
+    def _decode_batched(self, index: int, wave: Wave, width: int) -> torch.Tensor:
+        """This rank's units of the wave in calls of up to ``batch`` units
+        (vae_opt.unit_calls), stacked [width, 1, ...] for the gather."""
         from sglang_tpu.multimodal_gen.minimax_h3.vae_opt import unit_calls
 
-        width = max(wave.counts)
-        # A lighter first wave (the output rank's, plan_waves) decodes its
-        # first unit alone: the stream starts after it.
-        alone = index == 0 and wave.counts[rank] < width
-        latents = [plan.units[unit] for unit in mine]
+        mine = wave.units_of(self.rank)
         stacked = None
-        for start, out in unit_calls(vae, latents, batch, first_alone=alone):
-            if hook is not None:
-                hook()
-                hook = None
+        latents = [self.plan.units[u] for u in mine]
+        for start, out in unit_calls(self.vae, latents, self.batch):
             if stacked is None and out.shape[0] == width:
                 # One call holds the rank's whole wave: gather its output as is.
                 stacked = out.unsqueeze(1)
@@ -245,164 +286,65 @@ def run_flat_decode(
             if stacked is None:
                 stacked = out.new_empty((width, 1, *out.shape[1:]))
             stacked[start : start + out.shape[0]].copy_(out.unsqueeze(1))
-        if hook is not None:
-            hook()
         if stacked is None:
-            if not unit_meta:
+            if self.unit_meta is None:
                 raise RuntimeError(
-                    f"MiniMax H3 flat decode: rank {rank} has no unit to pad wave {index}"
+                    f"MiniMax H3 flat decode: rank {self.rank} has no unit to pad "
+                    f"wave {index}"
                 )
-            shape, dtype, device = unit_meta[0]
+            shape, dtype, device = self.unit_meta
             return torch.zeros((width, *shape), dtype=dtype, device=device)
-        unit_meta[:] = [(tuple(stacked.shape[1:]), stacked.dtype, stacked.device)]
+        self.unit_meta = (tuple(stacked.shape[1:]), stacked.dtype, stacked.device)
         if len(mine) < width:
             stacked[len(mine) :].zero_()
         return stacked
 
-    def decode_wave(index: int, wave: Wave) -> None:
-        owners = wave.owners()
-        mine = [wave.start + i for i, owner in enumerate(owners) if owner == rank]
-        width = max(wave.counts)
-        hook = after_first_unit if index == 0 else None
-        if batch > 1:
-            stacked = decode_wave_batched(index, wave, mine, hook)
-            gathered = all_gather(stacked)
-            del stacked
-        else:
-            local = []
-            for unit in mine:
-                local.append(vae.decode(plan.units[unit]))
-                if hook is not None:
-                    hook()
-                    hook = None
-            if hook is not None:
-                hook()
-            if local:
-                template[:] = local[:1]
-            if not template:
-                raise RuntimeError(
-                    f"MiniMax H3 flat decode: rank {rank} has no unit to pad wave {index}"
-                )
-            if len(local) == width:
-                stacked = torch.stack(local, dim=0)
-            else:
-                stacked = template[0].new_empty((width, *template[0].shape))
-                if local:
-                    torch.stack(local, dim=0, out=stacked[: len(local)])
-                stacked[len(local) :].zero_()
-            del local
-            gathered = all_gather(stacked)
-        for src, tensors in enumerate(gathered):
-            src_units = [
-                wave.start + i for i, owner in enumerate(owners) if owner == src
-            ]
-            for k, unit in enumerate(src_units):
-                results[unit] = tensors[k]
-
-    def gather_through(stop: int) -> None:
-        while state["wave"] < len(waves) and waves[state["wave"]].start < stop:
-            index = state["wave"]
-            state["wave"] += 1
-            decode_wave(index, waves[index])
-
-    def run_tile_tasks(tiles, tile_indices, forward_fn, cls_agg=None, *, tile_batch=1):
-        clip = state["clip"]
-        start = clip * count
+    def next_clip_tiles(self, tiles, tile_indices) -> list[torch.Tensor]:
+        """The stock tiled decode's ``_run_tile_tasks``: the next clip's decoded
+        tiles at ``tile_indices``."""
+        plan, count = self.plan, self.plan.tiles_per_clip
+        start = self.clip * count
         planned = plan.units[start : start + count]
         if (
-            clip >= plan.num_clips
+            self.clip >= plan.num_clips
             or len(tiles) != count
             or any(t.shape != u.shape for t, u in zip(tiles, planned))
         ):
             raise RuntimeError(
-                f"MiniMax H3 flat decode: clip {clip} has {len(tiles)} tiles of "
+                f"MiniMax H3 flat decode: clip {self.clip} has {len(tiles)} tiles of "
                 f"{tuple(tiles[0].shape) if tiles else ()}; the plan has "
                 f"{plan.num_clips} clips of {count} tiles of "
                 f"{tuple(plan.units[0].shape)}"
             )
         # A read here would stall the host on the device at every clip.
-        mismatches.append(
+        self.mismatches.append(
             torch.ne(_bits(torch.stack(list(tiles))), _bits(torch.stack(planned))).any()
         )
-        gather_through(start + count)
-        state["tiles"] = [results.pop(start + i) for i in range(count)]
-        state["clip"] += 1
-        return [state["tiles"][i] for i in tile_indices]
+        waves = self.waves
+        while self.wave < len(waves) and waves[self.wave].start < start + count:
+            self.wave += 1
+            self._decode_wave(self.wave - 1, waves[self.wave - 1])
+        decoded = [self.results.pop(start + i) for i in range(count)]
+        self.clip += 1
+        # Kept only for the stock gather: with more ranks than tiles the stock
+        # tiled decode asks for every tile here and does not gather.
+        self.tiles = None if len(tile_indices) == count else decoded
+        return [decoded[i] for i in tile_indices]
 
-    def all_gather_tiled_results(tasks, num_tiles):
-        tiles, state["tiles"] = state["tiles"], None
+    def pop_gathered_tiles(self) -> list[torch.Tensor] | None:
+        """The stock tiled decode's ``_all_gather_tiled_results``: the clip's
+        decoded tiles, in tile order."""
+        tiles, self.tiles = self.tiles, None
         return tiles
 
-    names = ("_run_tile_tasks", "_all_gather_tiled_results")
-    saved = {name: vars(vae).get(name) for name in names}
-    vars(vae)["_run_tile_tasks"] = run_tile_tasks
-    vars(vae)["_all_gather_tiled_results"] = all_gather_tiled_results
-    try:
-        output = decode_temporal(vae, z)
-    finally:
-        for name, previous in saved.items():
-            if previous is None:
-                vars(vae).pop(name, None)
-            else:
-                vars(vae)[name] = previous
-    if state["clip"] != plan.num_clips or results:
-        raise RuntimeError(
-            f"MiniMax H3 flat decode ran {state['clip']} of {plan.num_clips} clips"
-        )
-    if bool(torch.stack(mismatches).any()):
-        raise RuntimeError(
-            "MiniMax H3 flat decode: the tiles the stock tiled decode sliced "
-            "differ from the planned units"
-        )
-    return output
-
-
-def flat_decode_temporal(vae, z, on_frames=None):
-    """``decode_temporal`` of an installed VAE: the flat schedule where it
-    applies (:func:`plan_units`), the stock decode otherwise."""
-    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae import (
-        get_tile_parallel_state,
-    )
-
-    rank, world = get_tile_parallel_state()
-    plan = plan_units(vae, z, world)
-    if plan is None:
-        return type(vae).decode_temporal(vae, z, on_frames=on_frames)
-    from sglang.multimodal_gen.runtime.distributed import (
-        get_decode_parallel_group_coordinator,
-    )
-    from sglang_tpu.multimodal_gen.minimax_h3 import stream as minimax_h3_stream
-    from sglang_tpu.multimodal_gen.minimax_h3.vae_opt import decode_batch_units
-
-    group = get_decode_parallel_group_coordinator()
-    batch = decode_batch_units(vae)
-    output_rank = minimax_h3_stream.output_rank(group)
-    writer = None
-    if output_rank == rank and on_frames is None:
-        # The output rank streams the mp4 from the frames decode_temporal finishes.
-        writer = minimax_h3_stream.clip_writer(vae)
-    waves = plan_waves(
-        len(plan.units),
-        plan.tiles_per_clip,
-        world,
-        lead_rank=minimax_h3_stream.lead_rank(group, output_rank),
-        # The output rank's first unit alone, then one call.
-        lead_units=1 + batch if batch > 1 else 1,
-    )
-    output = run_flat_decode(
-        vae,
-        z,
-        plan,
-        waves,
-        functools.partial(
-            type(vae).decode_temporal,
-            on_frames=on_frames if writer is None else writer,
-        ),
-        rank,
-        lambda tensor: group.all_gather(tensor, separate_tensors=True),
-        after_first_unit=writer.start if writer is not None else None,
-        batch=batch,
-    )
-    if writer is not None:
-        writer.finish()
-    return output
+    def finish(self) -> None:
+        """Check the decode once the stock ``decode_temporal`` has returned."""
+        if self.clip != self.plan.num_clips or self.results:
+            raise RuntimeError(
+                f"MiniMax H3 flat decode ran {self.clip} of {self.plan.num_clips} clips"
+            )
+        if bool(torch.stack(self.mismatches).any()):
+            raise RuntimeError(
+                "MiniMax H3 flat decode: the tiles the stock tiled decode sliced "
+                "differ from the planned units"
+            )

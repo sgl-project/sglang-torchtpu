@@ -110,13 +110,12 @@ class TestInstall(_Case):
         self.assertIsNone(vo.fast_path_of(vae))
 
     def test_platform_installs_the_schedule_and_the_fast_path(self):
-        from sglang_tpu.multimodal_gen.minimax_h3 import decode as hd
         from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
 
         vae = dec._tiny_video_vae()
         with tpu_envs.SGLANG_TPU_ENABLE_H3_VAE_FP32_PROJECTIONS.override(True):
             TpuOOTPlatform.optimize_vae(vae)
-        self.assertIs(vars(vae)["decode_temporal"].__func__, hd.flat_decode_temporal)
+        self.assertIsNone(vars(vae)["_tpu_flat_state"])  # minimax_h3/decode.py
         self.assertIs(vars(vae)["decode"].__func__, vo.routed_decode)
 
 
@@ -413,7 +412,7 @@ class TestStageHook(_Case):
             ):
                 hooks.register()
             targets = [c.args[0] for c in register.call_args_list]
-            self.assertEqual(len(targets), len(hooks.H3_STREAM_HOOKS) + extra)
+            self.assertEqual(len(targets), extra)
         self.assertTrue(targets[-1].endswith("MiniMaxH3DecodingStage.forward"))
 
 
@@ -608,13 +607,13 @@ class TestUnitCalls(_BatchCase):
                 self.assertLessEqual(max(sizes), cap)
                 self.assertLessEqual(max(sizes) - min(sizes), 1)
 
-    def _calls(self, count, cap, fail_batched=False, first_alone=False):
+    def _calls(self, count, cap, fail_batched=False):
         vae = dec._tiny_video_vae()
         torch.manual_seed(11)
         latents = [torch.randn(1, 24, 7, 16, 16) for _ in range(count)]
         log = _CallLog(fail_batched)
         with log.patch(), torch.no_grad():
-            calls = list(vo.unit_calls(vae, latents, cap, first_alone=first_alone))
+            calls = list(vo.unit_calls(vae, latents, cap))
         starts = [start for start, _ in calls]
         lengths = [int(out.shape[0]) for _, out in calls]
         self.assertEqual(starts, [sum(lengths[:i]) for i in range(len(starts))])
@@ -625,7 +624,6 @@ class TestUnitCalls(_BatchCase):
     def test_units_decode_in_order_in_capped_calls(self):
         self.assertEqual(self._calls(14, 4), [4, 4, 3, 3])
         self.assertEqual(self._calls(3, 1), [1, 1, 1])
-        self.assertEqual(self._calls(5, 4, first_alone=True), [1, 4])
 
     def test_free_memory_caps_a_call(self):
         vae = dec._tiny_video_vae()
@@ -702,79 +700,14 @@ class TestBatchedFlatDecode(_BatchCase):
             log = _CallLog()
             with log.patch(), torch.no_grad():
                 reference = dec.STOCK_DECODE_TEMPORAL(vae, z)
-                del log.sizes[:]
-                plan = hd.plan_units(vae, z, world)
-                waves = hd.plan_waves(len(plan.units), plan.tiles_per_clip, world)
-                copies = [copy.deepcopy(vae) for _ in range(world)]
-                world_ = dec._World(world)
-                outputs, errors = world_.run(
-                    lambda rank: hd.run_flat_decode(
-                        copies[rank],
-                        z,
-                        plan,
-                        waves,
-                        dec.STOCK_DECODE_TEMPORAL,
-                        rank,
-                        lambda t: world_.group.all_gather(t, separate_tensors=True),
-                        batch=3,
-                    )
-                )
-            for error in errors:
-                if error is not None:
-                    raise error
+            del log.sizes[:]
+            with log.patch(), patch.object(vo, "decode_batch_units", return_value=3):
+                outputs, _ = dec._installed_decode(vae, z, world)
             for rank, output in enumerate(outputs):
                 self.assertTrue(torch.equal(output, reference), (shape, world, rank))
             self.assertLessEqual(max(log.sizes), 3, shape)
             self.assertGreater(max(log.sizes), 1, shape)
-            self.assertEqual(sum(log.sizes), len(plan.units))
-
-    def test_lighter_first_wave_decodes_its_first_unit_alone(self):
-        from sglang_tpu.multimodal_gen.minimax_h3 import decode as hd
-
-        vae = dec._tiny_video_vae()
-        torch.manual_seed(14)
-        z = torch.randn(1, 24, 12, 32, 40)  # 2 clips x 3x3 tiles
-        with _CallLog().patch(), torch.no_grad():
-            reference = dec.STOCK_DECODE_TEMPORAL(vae, z)
-        plan = hd.plan_units(vae, z, 4)
-        waves = hd.plan_waves(18, 9, 4, lead_rank=0, lead_units=2)
-        self.assertEqual(waves[0].counts, (2, 3, 3, 3))
-        copies = [copy.deepcopy(vae) for _ in range(4)]
-        world_ = dec._World(4)
-        sizes = {rank: [] for rank in range(4)}
-        started = []
-
-        def decode(vae, z):
-            sizes[world_.rank].append(int(z.shape[0]))
-            return _stub_decode(vae, z)
-
-        def rank_decode(rank):
-            return hd.run_flat_decode(
-                copies[rank],
-                z,
-                plan,
-                waves,
-                dec.STOCK_DECODE_TEMPORAL,
-                rank,
-                lambda t: world_.group.all_gather(t, separate_tensors=True),
-                batch=3,
-                after_first_unit=(
-                    (lambda: started.append(len(sizes[0]))) if rank == 0 else None
-                ),
-            )
-
-        with patch.object(MiniMaxH3VideoVAE, "decode", decode), torch.no_grad():
-            outputs, errors = world_.run(rank_decode)
-        for error in errors:
-            if error is not None:
-                raise error
-        for output in outputs:
-            self.assertTrue(torch.equal(output, reference))
-        # The lead rank's first unit alone, then the save starts; the other
-        # ranks decode their first wave in one call.
-        self.assertEqual(sizes[0][:2], [1, 1])
-        self.assertEqual([sizes[rank][0] for rank in (1, 2, 3)], [3, 3, 3])
-        self.assertEqual(started, [1])
+            self.assertEqual(sum(log.sizes), len(hd.plan_units(vae, z, world).units))
 
     def test_installed_decode_batches_only_gated_requests(self):
         from sglang_tpu.multimodal_gen.minimax_h3 import decode as hd
