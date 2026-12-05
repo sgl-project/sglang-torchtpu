@@ -453,7 +453,7 @@ def default_sparse_decode_config(
         if (
             (not explicit_w9["k512_chain"])
             and (scale_block == 512)
-            and (ep == 16)
+            and (ep in (8, 16))
             and (batch_size >= 128)
         ):
             k512_chain = True
@@ -679,10 +679,8 @@ def default_sparse_decode_config(
             if (batch_size >= 256) or (ep == 16) or ((ep == 8) and (batch_size >= 128)):
                 nc1024_small_m_def = True
         elif ep_modern_unroll:
-            # Silicon-proven across EP=8 B=128/256/384 and EP=16 B=256:
-            # unroll_strips=True (4-strip unroll on m<=64) + strip_unroll_2x=True + nc1024_small_m=True.
-            if not explicit_w9["unroll_strips"]:
-                route_kw["unroll_strips"] = True
+            # Keep unroll_strips=False by default on 30-pair K2 to avoid +74% (+148 MB) IMEM/I-cache
+            # thrash (#13273/#13278); still enable strip_unroll_2x=True + nc1024_small_m=True.
             use_strip_u2 = True
             nc1024_small_m_def = True
         elif not explicit_w9["unroll_strips"]:
@@ -1232,10 +1230,12 @@ def _fp4_dual_gmm_chunked(
     k16_dequant_mode: str = "repeat",
     nc_split512: bool = False,
     k512_chain: bool = False,
+    x_is_fp8: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Interleaved gate + up K256 matmul reading ``x`` once per K256 chunk."""
     gpc = _KC // _FP4_GROUP
     read_m = 16 if m_rows == 8 else m_rows
+    x_read_m = max(32, read_m) if x_is_fp8 else read_m
     if block256 and (nc_split512 or k512_chain):
         eff_sb = scale_block if k512_chain else _KC
         n_sb = k_dim // eff_sb
@@ -1259,9 +1259,9 @@ def _fp4_dual_gmm_chunked(
                 bu = None
                 for ci in range(chunks_per_sb):
                     c0 = c_base + ci * _KC
-                    x = x_2d_ref[pl.ds(0, read_m), pl.ds(c0, _KC)]
-                    if m_rows == 8:
-                        x = x[:8, :]
+                    x = x_2d_ref[pl.ds(0, x_read_m), pl.ds(c0, _KC)]
+                    if x_read_m != m_rows:
+                        x = x[:m_rows, :]
                     wg_fp8 = pltpu.bitcast(
                         w_ref[
                             pl.ds(c0 // _FP4_PACK, _KC // _FP4_PACK),
@@ -1303,9 +1303,9 @@ def _fp4_dual_gmm_chunked(
     acc_g = None
     acc_u = None
     for c0 in range(0, k_dim, _KC):
-        x = x_2d_ref[pl.ds(0, read_m), pl.ds(c0, _KC)]
-        if m_rows == 8:
-            x = x[:8, :]
+        x = x_2d_ref[pl.ds(0, x_read_m), pl.ds(c0, _KC)]
+        if x_read_m != m_rows:
+            x = x[:m_rows, :]
         wg = pltpu.bitcast(
             w_ref[pl.ds(c0 // _FP4_PACK, _KC // _FP4_PACK), pl.ds(n0_g, nc)],
             jnp.float4_e2m1fn,
@@ -3054,7 +3054,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         dual_fits_vregs = (m_rows * nc) // 1024 <= 16
         use_dual = (
             is_k256
-            and (not eff_fp8)
+            and ((not eff_fp8) or is_perrow)
             and dual_fits_vregs
             and (
                 cfg.k256_dual_mode == "dual"
@@ -3071,7 +3071,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             col_out = pl.ds(col_offset + n0, nc)
             if use_dual:
                 g, u = _fp4_dual_gmm_chunked(
-                    x_src_ref,
+                    lhs_eff,
                     w_ref,
                     s_ref,
                     m_rows,
@@ -3084,7 +3084,11 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     k16_dequant_mode=cfg.k16_dequant_mode,
                     nc_split512=cfg.nc_split512,
                     k512_chain=cfg.k512_chain,
+                    x_is_fp8=eff_fp8,
                 )
+                if row_sc_x is not None:
+                    g = g * row_sc_x
+                    u = u * row_sc_x
                 h = (
                     jax.nn.silu(g).astype(jnp.bfloat16).astype(jnp.float32) * u
                 ).astype(jnp.bfloat16)

@@ -9030,6 +9030,7 @@ def test_w61_strag_topk_prune_parity_and_aot() -> None:
 
 def test_w62_pad_spread_bounded_by_active_cnt():
     """Verify pad_spread stays < max(active_cnt_local, 1) when active_cnt_local < 1024."""
+    import gc
     from pathlib import Path
     import jax
     import jax.numpy as jnp
@@ -9145,6 +9146,187 @@ def test_w62_pad_spread_bounded_by_active_cnt():
             .as_text("stablehlo")
         )
         assert "stablehlo.remainder" in hlo
+    finally:
+        jax.clear_caches()
+        gc.collect()
+
+
+def test_w63_strag_eplb_base_local_experts():
+    """Verify _pipe_chunks @strag: uses num_base_local (32) rather than EPLB w1_l.shape[0] (36)."""
+    import gc
+    from unittest.mock import patch
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline as pl
+
+    # 1. Numerical check: logical rank-7 experts [224..255] overloaded on EP=8.
+    #    With num_base_local=32, experts 252..255 map to rank 7 (overloaded -> pruned).
+    #    With EPLB num_local_experts=36, 224..251 map to rank 6 and 252..255 to rank 7
+    #    (underloaded -> NOT pruned).
+    ep_sz = 8
+    t_loc = 32
+    topk = 8
+    ids_np = np.zeros((ep_sz, t_loc, topk), dtype=np.uint8)
+    w_np = np.zeros((ep_sz, t_loc, topk), dtype=np.float32)
+    for r in range(ep_sz):
+        for t in range(t_loc):
+            if t % 2 == 0:
+                # Slots 0..5 on [224..229], slots 6..7 on [252, 253] (all logical rank 7).
+                # Under 32: rank 7 gets 1024 (4.0x mean > 1.5x) -> bottom-4 pruned (0x0F).
+                # Under 36: 224..229 -> rank 6 (768, overloaded -> slots 4..5 pruned),
+                #           252..253 -> rank 7 (256 = 1.0x mean -> slots 6..7 kept: 0xCF).
+                ids_np[r, t] = [224, 225, 226, 227, 228, 229, 252, 253]
+                w_np[r, t] = [0.40, 0.25, 0.15, 0.10, 0.03, 0.03, 0.02, 0.02]
+            else:
+                cold_r = (r + t) % 7  # ranks 0..6
+                base_e = cold_r * 32
+                ids_np[r, t] = [base_e + k for k in range(8)]
+                w_np[r, t] = [0.40, 0.25, 0.15, 0.10, 0.03, 0.03, 0.02, 0.02]
+    cfg_10 = jnp.array(
+        [1.0, 0.0, 8.0, 8.0, 1.0, 1.5, 0.80, 0.05, 4.0, 4.0], dtype=jnp.float32
+    )
+    fn_32 = jax.vmap(
+        lambda u8, w: pl._apply_prefill_topk_prune_strag(
+            u8, w, cfg_10, topk=topk, ep_size=ep_sz, num_local_experts=32, axis_name="ep"
+        ),
+        axis_name="ep",
+    )
+    fn_36 = jax.vmap(
+        lambda u8, w: pl._apply_prefill_topk_prune_strag(
+            u8, w, cfg_10, topk=topk, ep_size=ep_sz, num_local_experts=36, axis_name="ep"
+        ),
+        axis_name="ep",
+    )
+    _, _, mb_32 = fn_32(jnp.asarray(ids_np), jnp.asarray(w_np))
+    _, _, mb_36 = fn_36(jnp.asarray(ids_np), jnp.asarray(w_np))
+    # With 32, even rows' bottom-4 slots (228,229,252,253) belong to overloaded rank 7 -> pruned (0x0F).
+    assert np.all(np.asarray(mb_32)[:, ::2] == 0x0F)
+    # With buggy 36, experts 252,253 map to underloaded rank 7 -> slots 6,7 kept (0xCF != 0x0F).
+    assert np.all(np.asarray(mb_36)[:, ::2] == 0xCF)
+
+    # 2. Trace _pipe_chunks path with EPLB-sized w1 (288 = 8 * 36) and bias (256 = 8 * 32).
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, PartitionSpec as P
+    from sglang_tpu.pallas_jax_op import tpu_info_for_cpu_export
+
+    topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+    devs = np.asarray(topo.devices).reshape(8)
+    mesh = Mesh(devs, ("model",))
+    t_pipe = 1024 * ep_sz
+    sh_r = jax.sharding.NamedSharding(mesh, P())
+    sh_m = jax.sharding.NamedSharding(mesh, P("model"))
+    sh_m0 = jax.sharding.NamedSharding(mesh, P("model", None))
+    sd = jax.ShapeDtypeStruct
+    in_sp = (
+        P("model", None), P("model", None),
+        P(), P(), P(), P(), P(), P(), P(), P(),
+        P("model"), P("model"), P("model"), P("model"), P(), P("model"),
+        P(), P(), P(), P(), P(), P(), P(),
+    )
+    trace_args = (
+        sd((t_pipe, 8192), jnp.bfloat16, sharding=sh_m0),
+        sd((t_pipe, 8192), jnp.float32, sharding=sh_m0),
+        sd((8192,), jnp.float32, sharding=sh_r),
+        sd((8192,), jnp.float32, sharding=sh_r),
+        sd((8192,), jnp.bfloat16, sharding=sh_r),
+        sd((8192, 256), jnp.float32, sharding=sh_r),
+        sd((256,), jnp.float32, sharding=sh_r),
+        sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+        sd((4096,), jnp.float32, sharding=sh_r),
+        sd((4096,), jnp.bfloat16, sharding=sh_r),
+        sd((288, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+        sd((288, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+        sd((288, 1, 8192), jnp.bfloat16, sharding=sh_m),
+        sd((288, 1, 4096), jnp.bfloat16, sharding=sh_m),
+        sd((4096,), jnp.bfloat16, sharding=sh_r),
+        sd((ep_sz,), jnp.int32, sharding=sh_m),
+        sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+        sd((8192,), jnp.float32, sharding=sh_r),
+        sd((10,), jnp.float32, sharding=sh_r),
+    )
+    seen_nloc: list[int] = []
+    orig_strag = pl._apply_prefill_topk_prune_strag
+
+    def _spy_strag(*args, **kwargs):
+        seen_nloc.append(int(kwargs["num_local_experts"]))
+        return orig_strag(*args, **kwargs)
+
+    try:
+        with (
+            patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+            jax.default_device(jax.devices("cpu")[0]),
+            patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2": "4",
+                    "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_POW2_CHUNKS": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_PACK_BF16_SCALE": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS": "512,512",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": "8",
+                    "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N": "256",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS": "4",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES": "256,4096,4096,4096,4096,2,1",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "-4.0",
+                    "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "4096",
+                    "SGLANG_TPU_MUSE_KERNEL_D_T64_C16": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ROUTING_NATIVE_PACK": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "1",
+                },
+            ),
+            patch.object(pl, "_apply_prefill_topk_prune_strag", side_effect=_spy_strag),
+        ):
+            jax.jit(
+                lambda *all_xs: jax.shard_map(
+                    lambda *xs: pl.fused_moe_full_bridge_and_ffn(
+                        *xs[:22],
+                        mesh=mesh,
+                        router_mode="bf16_hilo_pre",
+                        b2_layout="nstream",
+                        b2_two_half=True,
+                        b2_deq0_first=True,
+                        hoist_routing=True,
+                        d_layout="4slab",
+                        d_tok_tile=64,
+                        d_fp8_unpool=True,
+                        in_shard_map=True,
+                        b2_deq0_new_buffer=True,
+                        topk_prune_cfg=xs[22],
+                    ),
+                    mesh=mesh,
+                    in_specs=in_sp,
+                    out_specs=(
+                        P("model", None), P("model", None), P("model", None),
+                        P("model", None),
+                    ),
+                    check_vma=False,
+                )(
+                    *all_xs[:18],
+                    all_xs[4],
+                    all_xs[2],
+                    all_xs[3],
+                    all_xs[4],
+                    all_xs[18],
+                )
+            ).trace(*trace_args).lower()
+        assert seen_nloc == [32], f"Expected num_base_local=32, got {seen_nloc}"
     finally:
         jax.clear_caches()
         gc.collect()

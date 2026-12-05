@@ -1632,6 +1632,10 @@ class TpuEnvs:
     # (pairs consecutive eligible Step (c) layers in one pallas_call with VMEM carry +
     # Layer-B wo DMA prestart overlapped under Layer-A RPAd). Requires STEP_C_SUPERKERNEL.
     SGLANG_TPU_MUSE_DECODE_STEP_C_K2 = EnvBool(True)
+    # Wave-69 opt-in fused K=N Muse Spark decoder loop via @pl.loop(0, K) superkernel.
+    SGLANG_TPU_MUSE_DECODE_STEP_C_KN = EnvBool(False)
+    # Opt-in layer-major 6D KV bundle (layer_num, num_blocks, ...) with zero-copy per-layer views.
+    SGLANG_TPU_USE_LAYER_MAJOR_KV = EnvBool(False)
     # Wave-8 fuse decode QKV RMSNorm + RoPE + KV FP8 quant epilogue directly into Bridge 2b & L0.
     SGLANG_TPU_MUSE_DECODE_BRIDGE_QKV_EPI = EnvBool(False)
     # Wave-9 unlock fused in-VMEM QKV/RoPE/FP8-KV epilogue on TP=16 (qkv_cols=640, 8Q/1KV) across

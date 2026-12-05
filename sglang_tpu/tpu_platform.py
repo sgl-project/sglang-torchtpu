@@ -138,6 +138,66 @@ def _uses_block_major_kv() -> bool:
     return tpu_envs.SGLANG_TPU_USE_BLOCK_MAJOR_KV.get()
 
 
+def _uses_layer_major_kv() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_USE_BLOCK_MAJOR_KV.get():
+        return False
+    return bool(
+        tpu_envs.SGLANG_TPU_USE_LAYER_MAJOR_KV.get()
+        or tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_KN.get()
+    )
+
+
+def _check_layer_major_supported(server_args) -> None:
+    """Reject unsupported configurations for layer-major KV bundling (Raiden/1P1D/etc.)."""
+    from sglang.srt.arg_groups.overrides import (
+        attention_backends_of,
+        model_config_of,
+        resolving_view,
+    )
+    from sglang.srt.configs.hybrid_arch import mambaish_config
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_USE_BLOCK_MAJOR_KV.get():
+        raise ValueError(
+            "SGLANG_TPU_USE_LAYER_MAJOR_KV / SGLANG_TPU_MUSE_DECODE_STEP_C_KN "
+            "cannot be combined with SGLANG_TPU_USE_BLOCK_MAJOR_KV."
+        )
+    cfg = resolving_view(server_args)
+    if cfg.disaggregation_mode != "null":
+        raise ValueError(
+            "SGLANG_TPU_USE_LAYER_MAJOR_KV / SGLANG_TPU_MUSE_DECODE_STEP_C_KN "
+            f"is gated off on P/D disaggregation (disaggregation_mode={cfg.disaggregation_mode!r})."
+        )
+    for backend in (cfg.attention_backend, *attention_backends_of(cfg)):
+        if backend != "pallas_tpu_rpa_v3":
+            raise ValueError(
+                "SGLANG_TPU_USE_LAYER_MAJOR_KV / SGLANG_TPU_MUSE_DECODE_STEP_C_KN "
+                f"requires the pallas_tpu_rpa_v3 attention backend; got {backend!r}."
+            )
+    if cfg.speculative_algorithm is not None:
+        raise ValueError(
+            "SGLANG_TPU_USE_LAYER_MAJOR_KV / SGLANG_TPU_MUSE_DECODE_STEP_C_KN "
+            f"does not support speculative decoding; got {cfg.speculative_algorithm!r}."
+        )
+    if cfg.enable_hierarchical_cache:
+        raise ValueError(
+            "SGLANG_TPU_USE_LAYER_MAJOR_KV / SGLANG_TPU_MUSE_DECODE_STEP_C_KN "
+            "does not support --enable-hierarchical-cache."
+        )
+    if cfg.enable_unified_memory:
+        raise ValueError(
+            "SGLANG_TPU_USE_LAYER_MAJOR_KV / SGLANG_TPU_MUSE_DECODE_STEP_C_KN "
+            "does not support --enable-unified-memory."
+        )
+    if mambaish_config(model_config_of(server_args)) is not None:
+        raise ValueError(
+            "SGLANG_TPU_USE_LAYER_MAJOR_KV / SGLANG_TPU_MUSE_DECODE_STEP_C_KN "
+            "does not support hybrid linear-attention models."
+        )
+
+
 def _check_block_major_supported(server_args) -> None:
     """Refuses configurations whose consumers read the KV pool layer by layer."""
     from sglang.srt.arg_groups.overrides import (
@@ -388,6 +448,11 @@ def _mha_kv_pool_cls(backend: str | None) -> type:
 
     # RPA v3 and batched use the fused 5D KV layout; pallas_tpu_flash and
     # torch_native read the generic MHA pool.
+    if backend == "pallas_tpu_rpa_v3" and _uses_layer_major_kv():
+        from sglang_tpu.kv_pool import TpuLayerMajorMHATokenToKVPool
+
+        return TpuLayerMajorMHATokenToKVPool
+
     if backend in ("pallas_tpu_rpa_v3", "pallas_tpu_rpa_batched"):
         from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
 
@@ -1296,6 +1361,8 @@ class TpuSRTPlatform(SRTPlatform):
             _pin_req_to_token_on_host("--attention-backend flywheel")
         if _uses_block_major_kv():
             _check_block_major_supported(server_args)
+        elif _uses_layer_major_kv():
+            _check_layer_major_supported(server_args)
         _resolve_unified_kv_pool(server_args)
 
     # ------------------------------------------------------------------

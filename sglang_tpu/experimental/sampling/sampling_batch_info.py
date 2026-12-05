@@ -35,6 +35,9 @@ def _pad_host_rows(
 class HostPaddedSamplingInfo(SamplingBatchInfo):
     host_pad_bs: Callable[[int], int] | None = None
     real_batch_size: int = 0
+    _device_cache: tuple[tuple, tuple[int, ...], str, dict[str, torch.Tensor]] | None = (
+        dataclasses.field(default=None, init=False, repr=False, compare=False)
+    )
 
     @classmethod
     def parameter_device(cls, batch):
@@ -84,6 +87,7 @@ class HostPaddedSamplingInfo(SamplingBatchInfo):
             fill = _PARAM_FILLS[name]
             setattr(self, name, _pad_host_rows(value, padded_bs, fill, pin))
         self.real_batch_size = batch_size
+        self._device_cache = None
 
     def host_params_at(self, rows: int) -> dict[str, torch.Tensor]:
         """Host sampling params with exactly the selected bucket's rows."""
@@ -103,9 +107,24 @@ class HostPaddedSamplingInfo(SamplingBatchInfo):
 
     def on_device(self) -> SamplingBatchInfo:
         """This info with the sampling param tensors on self.device; HOST_PADDED keeps its bucket rows."""
+        host_tensors = tuple(getattr(self, name) for name in _PARAM_FILLS)
+        host_versions = tuple(
+            getattr(t, "_version", -1) if t is not None else -1 for t in host_tensors
+        )
+        dev_key = str(self.device)
+        cached = self._device_cache
+        if cached is not None:
+            cached_host, cached_versions, cached_dev, cached_moved = cached
+            if (
+                cached_dev == dev_key
+                and cached_versions == host_versions
+                and all(a is b for a, b in zip(cached_host, host_tensors))
+            ):
+                return dataclasses.replace(self, **cached_moved)
         moved = {
             name: value.to(self.device, non_blocking=True)
-            for name in _PARAM_FILLS
-            if (value := getattr(self, name)) is not None
+            for name, value in zip(_PARAM_FILLS, host_tensors)
+            if value is not None
         }
+        self._device_cache = (host_tensors, host_versions, dev_key, moved)
         return dataclasses.replace(self, **moved)

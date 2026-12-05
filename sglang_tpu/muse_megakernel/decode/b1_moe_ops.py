@@ -24,6 +24,9 @@ from sglang_tpu.muse_megakernel.decode.b1_moe_b2_k2_kernel import (
     b1_moe_b2_rpad_k2_chip_sharded_jax,
     b1_moe_b2_rpad_k2_replicated_b16_jax,
 )
+from sglang_tpu.muse_megakernel.decode.b1_moe_b2_kn_kernel import (
+    b1_moe_b2_rpad_kn_chip_sharded_jax,
+)
 from sglang_tpu.muse_megakernel.decode.b1_moe_b2_kernel import (
     b1_moe_b2_chip_sharded_jax,
     b1_moe_b2_rpad_chip_sharded_jax,
@@ -44,6 +47,7 @@ _B1_MOE_B2_B16_RPAD_OPS: dict[tuple, Callable] = {}
 _B1_MOE_B2_RPAD_OPS: dict[tuple, Callable] = {}
 _B1_MOE_B2_K2_RPAD_OPS: dict[tuple, Callable] = {}
 _B1_MOE_B2_K2_B16_RPAD_OPS: dict[tuple, Callable] = {}
+_B1_MOE_B2_KN_RPAD_OPS: dict[tuple, Callable] = {}
 _B1_MOE_FNORM_OPS: dict[tuple, Callable] = {}
 _B1_MOE_FNORM_B16_OPS: dict[tuple, Callable] = {}
 _EMBED_L0_RPAD_OPS: dict[tuple, Callable] = {}
@@ -1229,6 +1233,262 @@ def get_b1_moe_b2_rpad_k2_replicated_b16_op(
     )
 
 
+_KN_BASE_TENSOR_NAMES = (
+    "rank",
+    "stream_chip",
+    "gated_attn",
+    "layer_meta_i32",
+    "kv_lens",
+    "page_indices_swa",
+    "page_indices_full",
+    "cu_q_lens",
+    "cu_kv_lens",
+    "distribution_swa",
+    "distribution_full",
+    "wo_stack",
+    "w_pre_stack",
+    "w_rtr_stack",
+    "w1_stack",
+    "s1_stack",
+    "w2_stack",
+    "s2_stack",
+    "w_post_stack",
+    "w_qkv_stack",
+    "w_gate_stack",
+    "vecs_stack",
+    "kv_swa_bundle",
+    "kv_full_bundle",
+)
+
+_KN_REP_TENSOR_NAMES = (
+    "rep_w1_stack",
+    "rep_s1_stack",
+    "rep_w2_stack",
+    "rep_s2_stack",
+    "replica_meta_stack",
+)
+
+_KN_STATIC_SPECS: tuple[tuple[str, type], ...] = (
+    ("k_scale", float),
+    ("v_scale", float),
+)
+
+
+def get_b1_moe_b2_rpad_kn_chip_sharded_op(
+    world_size: int,
+    *,
+    bf16_router: bool = True,
+    num_replicas: int = 0,
+    has_spec_slot: bool = False,
+    replica_cost_mode: str = "tiles",
+    swa_has_rope: bool | None = True,
+    ful_has_rope: bool | None = False,
+    has_free_params: bool = False,
+    has_k_summary: bool = False,
+    kv_pack_dense2: bool = False,
+    kv_pack_bd4: bool = False,
+    allow_large_b: bool | None = None,
+    rpa_mode_str_swa: str = "",
+    rpa_mode_str_ful: str = "",
+    rpa_sliding_window_swa: int | None = 2047,
+    scalar_cfg: tuple = _K2_DEFAULT_SCALARS,
+) -> Callable:
+    """Return cached TorchTPU custom op for fused ``@pl.loop(0, K)`` Step (c) superkernel (<= 35 args)."""
+    if world_size not in SUPPORTED_WORLD_SIZES:
+        raise ValueError(
+            f"muse_w75_kn_rpad supports world_size in {SUPPORTED_WORLD_SIZES}, got {world_size}"
+        )
+    if kv_pack_bd4:
+        kv_pack_dense2 = False
+    eff_sw_swa = (
+        int(rpa_sliding_window_swa)
+        if (rpa_sliding_window_swa is not None and int(rpa_sliding_window_swa) > 0)
+        else -1
+    )
+    eff_rmode_swa = str(rpa_mode_str_swa)
+    eff_rmode_ful = str(rpa_mode_str_ful) if rpa_mode_str_ful else eff_rmode_swa
+    eff_swa_rope = None if swa_has_rope is None else bool(swa_has_rope)
+    eff_ful_rope = None if ful_has_rope is None else bool(ful_has_rope)
+    has_rope_any = bool(
+        (eff_swa_rope is None or eff_swa_rope)
+        or (eff_ful_rope is None or eff_ful_rope)
+    )
+    eff_allow_large_b = None if allow_large_b is None else bool(allow_large_b)
+    if len(scalar_cfg) != len(_K2_DEFAULT_SCALARS):
+        raise ValueError(
+            f"scalar_cfg must have {len(_K2_DEFAULT_SCALARS)} entries, got {len(scalar_cfg)}"
+        )
+    sc_norm = (
+        float(scalar_cfg[0]),
+        float(scalar_cfg[1]),
+        bool(scalar_cfg[2]),
+        float(scalar_cfg[3]),
+        float(scalar_cfg[4]),
+        bool(scalar_cfg[5]),
+        float(scalar_cfg[6]),
+        bool(scalar_cfg[7]),
+        float(scalar_cfg[8]),
+        bool(scalar_cfg[9]),
+        float(scalar_cfg[10]),
+        float(scalar_cfg[11]),
+        float(scalar_cfg[12]),
+        float(scalar_cfg[13]),
+        float(scalar_cfg[14]),
+        float(scalar_cfg[15]),
+    )
+    key = (
+        int(world_size),
+        bool(bf16_router),
+        int(num_replicas),
+        bool(has_spec_slot),
+        str(replica_cost_mode),
+        eff_swa_rope,
+        eff_ful_rope,
+        bool(has_free_params),
+        bool(has_k_summary),
+        bool(kv_pack_dense2),
+        bool(kv_pack_bd4),
+        eff_allow_large_b,
+        eff_rmode_swa,
+        eff_rmode_ful,
+        eff_sw_swa,
+        sc_norm,
+    )
+    op = _B1_MOE_B2_KN_RPAD_OPS.get(key)
+    if op is not None:
+        return op
+
+    with _B1_MOE_LOCK:
+        op = _B1_MOE_B2_KN_RPAD_OPS.get(key)
+        if op is None:
+            has_rep = int(num_replicas) > 0
+            tensor_names = (
+                _KN_BASE_TENSOR_NAMES
+                + (("cos_sin_step",) if has_rope_any else ())
+                + (_KN_REP_TENSOR_NAMES if has_rep else ())
+                + (("spec_home_slot_stack",) if has_spec_slot else ())
+                + (("free_params_stack",) if has_free_params else ())
+                + (("k_summary_full",) if has_k_summary else ())
+            )
+            if len(tensor_names) + len(_KN_STATIC_SPECS) > 37:
+                raise ValueError(
+                    f"muse_w75_kn_rpad schema exceeds 37-arg limit: "
+                    f"{len(tensor_names)} tensors + {len(_KN_STATIC_SPECS)} scalars"
+                )
+            (
+                pa_eps,
+                pre_ff_eps,
+                pre_ff_sc,
+                rmul,
+                pre_exp_eps,
+                pre_exp_sc,
+                post_ff_eps,
+                post_ff_sc,
+                next_in_eps,
+                next_in_sc,
+                qkv_eps,
+                q_sc,
+                rpa_sm_swa,
+                rpa_norm_swa,
+                rpa_sm_ful,
+                rpa_norm_ful,
+            ) = sc_norm
+            n_t = len(tensor_names)
+            n_base = len(_KN_BASE_TENSOR_NAMES)
+
+            def _local_step_c_kn(*args):
+                t_args = args[:n_t]
+                k_sc, v_sc = args[n_t : n_t + 2]
+                pos = n_base
+                cs_arg = None
+                if has_rope_any:
+                    cs_arg = t_args[pos]
+                    pos += 1
+                rep_args = (None, None, None, None, None)
+                if has_rep:
+                    rep_args = t_args[pos : pos + 5]
+                    pos += 5
+                spec_arg = None
+                if has_spec_slot:
+                    spec_arg = t_args[pos]
+                    pos += 1
+                fp_arg = None
+                if has_free_params:
+                    fp_arg = t_args[pos]
+                    pos += 1
+                ksum_arg = t_args[pos] if has_k_summary else None
+                return b1_moe_b2_rpad_kn_chip_sharded_jax(
+                    *t_args[:n_base],
+                    cos_sin_step=cs_arg,
+                    rep_w1_stack=rep_args[0],
+                    rep_s1_stack=rep_args[1],
+                    rep_w2_stack=rep_args[2],
+                    rep_s2_stack=rep_args[3],
+                    replica_meta_stack=rep_args[4],
+                    spec_home_slot_stack=spec_arg,
+                    free_params_stack=fp_arg,
+                    k_summary_full=ksum_arg,
+                    world_size=world_size,
+                    pa_eps=pa_eps,
+                    pre_ff_eps=pre_ff_eps,
+                    pre_ff_scale_input=pre_ff_sc,
+                    router_multiplier=rmul,
+                    pre_exp_eps=pre_exp_eps,
+                    pre_exp_scale_input=pre_exp_sc,
+                    post_ff_eps=post_ff_eps,
+                    post_ff_scale_input=post_ff_sc,
+                    next_in_eps=next_in_eps,
+                    next_in_scale_input=next_in_sc,
+                    qkv_norm_eps=qkv_eps,
+                    query_scale=q_sc,
+                    has_rope_any=has_rope_any,
+                    swa_has_rope=eff_swa_rope,
+                    ful_has_rope=eff_ful_rope,
+                    k_scale=float(k_sc),
+                    v_scale=float(v_sc),
+                    rpa_sm_scale_swa=rpa_sm_swa,
+                    rpa_sliding_window_swa=(eff_sw_swa if eff_sw_swa > 0 else None),
+                    rpa_out_norm_eps_swa=rpa_norm_swa,
+                    rpa_mode_str_swa=(eff_rmode_swa if eff_rmode_swa else None),
+                    rpa_sm_scale_ful=rpa_sm_ful,
+                    rpa_out_norm_eps_ful=rpa_norm_ful,
+                    rpa_mode_str_ful=(eff_rmode_ful if eff_rmode_ful else None),
+                    kv_pack_dense2=bool(kv_pack_dense2),
+                    kv_pack_bd4=bool(kv_pack_bd4),
+                    replica_cost_mode=str(replica_cost_mode),
+                    allow_large_b=eff_allow_large_b,
+                )
+
+            rtag = "r16" if bf16_router else "r32"
+            stag = "_sp" if has_spec_slot else ""
+            ftag = "_dfp" if has_free_params else ""
+            qtag = "_q" if has_k_summary else ""
+            d2tag = "_bd4" if kv_pack_bd4 else ("_d2" if kv_pack_dense2 else "")
+            lbtag = "_lb" if eff_allow_large_b else ("_sb" if eff_allow_large_b is False else "")
+            rpatag = (
+                f"_r{int(eff_swa_rope) if eff_swa_rope is not None else 'd'}"
+                f"{int(eff_ful_rope) if eff_ful_rope is not None else 'd'}"
+            )
+            swtag = f"_{f'sw{eff_sw_swa}' if eff_sw_swa > 0 else 'full'}"
+            cfg_sig = hashlib.sha1(
+                repr((eff_rmode_swa, eff_rmode_ful, sc_norm)).encode("utf-8")
+            ).hexdigest()[:8]
+            op_name = (
+                f"sglang_tpu_pallas::muse_w75_kn_rpad_tp{world_size}_{rtag}_rep{num_replicas}"
+                f"_{replica_cost_mode}{stag}{ftag}{qtag}{d2tag}{lbtag}{rpatag}{swtag}_{cfg_sig}"
+            )
+            op = _export_superkernel_op(
+                op_name,
+                world_size,
+                tensor_names,
+                _KN_STATIC_SPECS,
+                3,
+                _local_step_c_kn,
+            )
+            _B1_MOE_B2_KN_RPAD_OPS[key] = op
+    return op
+
+
 def get_step_c_kv_write_op(
     kv_pack_dense2: bool = False,
     kv_pack_bd4: bool = False,
@@ -1693,6 +1953,10 @@ def get_step_c_kv_write_multi_5d_list_op(
             _STEP_C_KV_WRITE_MULTI_5D_LIST_OPS[key] = step_c_kv_write_multi_5d_list_op
             op = step_c_kv_write_multi_5d_list_op
     return op
+
+
+_STEP_C_QUEST_K_SUMMARY_PREWARM_PAGE_SIZES = (64, 128, 256, 512, 1024)
+_STEP_C_QUEST_K_SUMMARY_PREWARM_MAX_LAYERS = 17
 
 
 def get_step_c_quest_k_summary_op(
@@ -2320,7 +2584,6 @@ def _get_embed_l0_rpad_op(
                 if has_layer_idx:
                     lidx_arg = t_args[pos]
                     pos += 1
-                ksum_arg = t_args[pos] if has_k_summary else None
                 (
                     embed_eps,
                     l0_eps,
@@ -2437,18 +2700,21 @@ def prewarm_b1_moe_superkernel_ops(
     include_fuse_l0: bool = False,
     step_c_configs: Iterable[tuple] = (),
     step_c_k2_configs: Iterable[tuple] = (),
+    step_c_kn_configs: Iterable[tuple] = (),
 ) -> None:
-    """Eagerly register Step (a), Step (b), L61, B=16, Step (c), and K=2 custom ops outside ``torch.compile``."""
+    """Eagerly register Step (a), Step (b), L61, B=16, Step (c), K=2, and K=N custom ops outside ``torch.compile``."""
     if world_size not in SUPPORTED_WORLD_SIZES:
         return
     cfgs = list(layer_configs)
     step_c_list = list(step_c_configs)
     step_c_k2_list = list(step_c_k2_configs)
+    step_c_kn_list = list(step_c_kn_configs)
     seen_b2: set[tuple] = set()
     seen_b1: set[tuple] = set()
     seen_b16: set[tuple] = set()
     seen_stepc: set[tuple] = set()
     seen_stepc_k2: set[tuple] = set()
+    seen_stepc_kn: set[tuple] = set()
     for num_replicas, has_spec_slot, cost_mode, bf16_router in cfgs:
         b1_key = (
             int(num_replicas),
@@ -2575,6 +2841,14 @@ def prewarm_b1_moe_superkernel_ops(
                             rpa_mode_str=rpa_m,
                         )
                     get_step_c_kv_write_op(kv_pack_dense2=eff_d2, kv_pack_bd4=eff_bd4)
+                    if eff_hq:
+                        for _qps in _STEP_C_QUEST_K_SUMMARY_PREWARM_PAGE_SIZES:
+                            for _nq in range(
+                                1, _STEP_C_QUEST_K_SUMMARY_PREWARM_MAX_LAYERS + 1
+                            ):
+                                get_step_c_quest_k_summary_op(
+                                    _nq, _qps, kv_pack_bd4=eff_bd4
+                                )
                     if has_lidx:
                         get_step_c_kv_write_multi_6d_op(
                             kv_pack_dense2=eff_d2, kv_pack_bd4=eff_bd4
@@ -2680,6 +2954,56 @@ def prewarm_b1_moe_superkernel_ops(
                                 rpa_sliding_window_b=sw_b,
                                 scalar_cfg=sc_cfg,
                             )
+        if step_c_kn_list and bridge_qkv_epi:
+            fp_kn_variants = (False, True) if has_free_params else (False,)
+            for (
+                rm_swa,
+                rm_ful,
+                ra_kn,
+                rf_kn,
+                sw_swa,
+                has_q_kn,
+                d2_kn,
+                bd4_kn,
+                lb_kn,
+                sc_kn,
+            ) in step_c_kn_list:
+                for fp_kn in fp_kn_variants:
+                    kn_key = (
+                        *b1_key,
+                        str(rm_swa),
+                        str(rm_ful),
+                        ra_kn,
+                        rf_kn,
+                        sw_swa,
+                        bool(fp_kn),
+                        bool(has_q_kn),
+                        bool(d2_kn),
+                        bool(bd4_kn),
+                        lb_kn,
+                        sc_kn,
+                    )
+                    if kn_key in seen_stepc_kn:
+                        continue
+                    seen_stepc_kn.add(kn_key)
+                    get_b1_moe_b2_rpad_kn_chip_sharded_op(
+                        world_size,
+                        bf16_router=bf16_router,
+                        num_replicas=num_replicas,
+                        has_spec_slot=has_spec_slot,
+                        replica_cost_mode=cost_mode,
+                        swa_has_rope=ra_kn,
+                        ful_has_rope=rf_kn,
+                        has_free_params=fp_kn,
+                        has_k_summary=bool(has_q_kn),
+                        kv_pack_dense2=bool(d2_kn),
+                        kv_pack_bd4=bool(bd4_kn),
+                        allow_large_b=lb_kn,
+                        rpa_mode_str_swa=str(rm_swa),
+                        rpa_mode_str_ful=str(rm_ful),
+                        rpa_sliding_window_swa=sw_swa,
+                        scalar_cfg=sc_kn,
+                    )
     if include_fuse_l0 and step_c_list and bridge_qkv_epi:
         seen_l0: set[tuple] = set()
         for sc_item in step_c_list:

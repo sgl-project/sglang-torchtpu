@@ -7407,42 +7407,182 @@ def test_w54_forward_multichunk_exit_last_index_parity() -> None:
 
 
 def test_w55_strag_topk_prune_wiring_and_zero_copy_weight_aliasing() -> None:
-    """pre-glue-w55: @strag PREFILL_TOPK_PRUNE wiring and zero-copy wo/wrouter aliasing."""
+    """pre-glue-w55/w61: @strag PREFILL_TOPK_PRUNE wiring + standalone PJRT storage invariants."""
+    import pathlib
+    from types import SimpleNamespace
     import torch
 
-    from sglang_tpu.muse_prefill_kernels import integration
-
-    # 1. Zero-copy pk_w.wo[tp_rank] (v10_sp 2D) and pk_w.wrouter[:H] share exact storage.
-    tp_size, tp_rank, k_local, hidden, num_experts = 8, 3, 128, 256, 64
-    rng = torch.Generator().manual_seed(5501)
-    o_shards = [torch.randn((hidden, k_local), generator=rng, dtype=torch.bfloat16) for _ in range(tp_size)]
-    full_o_kn = torch.cat([s.t().contiguous() for s in o_shards], dim=0)
-    wo, wo_scale = integration._fp8_k_major(full_o_kn.t())
-    assert wo.shape == (tp_size * k_local, hidden)
-    wo_rank_view = wo.view(tp_size, k_local, hidden)[tp_rank]
-    assert wo_rank_view.is_contiguous()
-    assert wo_rank_view.data_ptr() == wo.data_ptr() + tp_rank * k_local * hidden * wo.element_size()
-    recon_o = (wo_rank_view.float() * wo_scale.unsqueeze(0)).t()
-    torch.testing.assert_close(recon_o, o_shards[tp_rank].float(), atol=0.25, rtol=0.15)
-
-    gate_w = torch.randn((num_experts, hidden), generator=rng, dtype=torch.bfloat16)
-    with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_KERNEL_ROUTER_HILO_PRE": "1"}, clear=False):
-        wrouter = integration._router_weight(gate_w)
-    assert wrouter.shape == (2 * hidden, num_experts) and wrouter.dtype == torch.bfloat16
-    wrouter_alias = wrouter[:hidden]
-    assert wrouter_alias.is_contiguous()
-    assert wrouter_alias.data_ptr() == wrouter.data_ptr()
-    assert torch.equal(wrouter_alias, gate_w.t().contiguous())
-
-    # 2. _topk_prune_default_t matches 10-tuple when parse_prefill_topk_prune_strag_spec is available.
+    from sglang_tpu.models.muse_spark import (
+        MuseSparkAttention,
+        MuseSparkForConditionalGeneration,
+        MuseSparkMoE,
+        _pair_weight_slice,
+    )
     from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline as mb_pipeline
 
+    def _assert_standalone(t: torch.Tensor, name: str, rank: int) -> None:
+        assert t._base is None, f"rank={rank} {name} has non-None _base"
+        assert t.is_contiguous(), f"rank={rank} {name} is not contiguous"
+        assert t.storage_offset() == 0, f"rank={rank} {name} storage_offset={t.storage_offset()}"
+        assert (
+            t.untyped_storage().nbytes() == t.numel() * t.element_size()
+        ), f"rank={rank} {name} storage nbytes mismatch"
+
+    # 1. _topk_prune_default_t matches 10-tuple when parse_prefill_topk_prune_strag_spec is available.
     fake_cfgs = [(0.95, 0.01, 4.0, 8.0, 1.0, 1.5, 0.6, 0.01, 3.0, 6.0)] * 62
     with mock.patch.object(mb_pipeline, "parse_prefill_topk_prune_strag_spec", return_value=fake_cfgs, create=True):
         _parse = getattr(mb_pipeline, "parse_prefill_topk_prune_strag_spec", mb_pipeline.parse_prefill_topk_prune_spec)
         cfgs = _parse("all:0.95@strag:1.5:0.6:0.01:3:6", num_layers=62)
         assert len(cfgs[0]) == 10
         assert cfgs[0][5] == 1.5
+
+    # 2. All Decode bridge weights & aliased wpool/wunpool scale slices must be standalone
+    #    buffers (_base is None, storage_offset == 0, exact storage nbytes) on ALL ranks 0..7.
+    h_dim = 512
+    k_loc = 128
+    n_exp = 256
+    tp_size = 8
+    rng = torch.Generator().manual_seed(6101)
+    wo_full = torch.empty((tp_size * k_loc, h_dim), dtype=torch.float8_e4m3fn)
+    wo_sc = torch.ones((h_dim,), dtype=torch.float32)
+    wrouter_full = torch.randn((2 * h_dim, n_exp), generator=rng, dtype=torch.bfloat16)
+    wpool_full = torch.empty((h_dim, h_dim // 2), dtype=torch.float8_e4m3fn)
+    wpool_sc = torch.arange(1, h_dim // 2 + 1, dtype=torch.float32)
+    wunpool_full = torch.empty((h_dim // 2, h_dim), dtype=torch.float8_e4m3fn)
+    wunpool_sc = torch.arange(1, h_dim + 1, dtype=torch.float32)
+
+    o_proj_w = torch.randn((h_dim, k_loc), generator=rng, dtype=torch.bfloat16)
+    pre_exp_w = torch.randn((h_dim // 2, h_dim), generator=rng, dtype=torch.bfloat16)
+    post_exp_w = torch.randn((h_dim, h_dim // 2), generator=rng, dtype=torch.bfloat16)
+    gate_w = torch.randn((n_exp, h_dim), generator=rng, dtype=torch.bfloat16)
+
+    def _fake_q_kmajor(w: torch.Tensor):
+        w8 = torch.empty((w.shape[1], w.shape[0]), dtype=torch.float8_e4m3fn)
+        sc = torch.ones((1, w.shape[0]), dtype=torch.float32)
+        return w8, sc
+
+    for rank in range(tp_size):
+        attn_mod = object.__new__(MuseSparkAttention)
+        torch.nn.Module.__init__(attn_mod)
+        attn_mod._o_proj_w8k = None
+        attn_mod._o_proj_scale = None
+        attn_mod._w9_wo_tp2_w8k = None
+        attn_mod._w9_wo_tp2_scale = None
+        attn_mod.o_proj = SimpleNamespace(bias=None, weight=torch.nn.Parameter(o_proj_w.clone(), requires_grad=False), tp_size=tp_size)
+        attn_mod.prepare_w7_qkv_gate_fp8 = lambda **kw: False
+
+        mlp_mod = object.__new__(MuseSparkMoE)
+        torch.nn.Module.__init__(mlp_mod)
+        mlp_mod.tp_size = tp_size
+        mlp_mod._fused_decode_op = None
+        mlp_mod._fused_decode_sharded_op = None
+        mlp_mod.pre_expert_proj = SimpleNamespace(bias=None, weight=torch.nn.Parameter(pre_exp_w.clone(), requires_grad=False))
+        mlp_mod.post_expert_proj = SimpleNamespace(bias=None, weight=torch.nn.Parameter(post_exp_w.clone(), requires_grad=False))
+        mlp_mod.gate = SimpleNamespace(bias=None, weight=torch.nn.Parameter(gate_w.clone(), requires_grad=False))
+
+        pk_w = SimpleNamespace(
+            wo=wo_full,
+            wo_scale=wo_sc,
+            wrouter=wrouter_full,
+            wpool=wpool_full,
+            wpool_scale=wpool_sc,
+            wunpool=wunpool_full,
+            wunpool_scale=wunpool_sc,
+        )
+        pk = SimpleNamespace(
+            start=0,
+            end=1,
+            tp_size=tp_size,
+            tp_rank=rank,
+            a1_variant="v10_sp",
+            ep_tp2_mode=False,
+            weights=[pk_w],
+        )
+        fake_self = SimpleNamespace(
+            config=SimpleNamespace(out_hidden_size=h_dim),
+            text_config=SimpleNamespace(hidden_size=h_dim),
+            start_layer=0,
+            end_layer=1,
+            model=SimpleNamespace(
+                prefill_kernels=pk,
+                embed_tokens=None,
+                layers=[SimpleNamespace(self_attn=attn_mod, mlp=mlp_mod)],
+            ),
+        )
+        with (
+            mock.patch("torch.distributed.is_initialized", return_value=True),
+            mock.patch("torch.distributed.get_world_size", return_value=tp_size),
+            mock.patch("torch.distributed.get_rank", return_value=rank),
+            mock.patch(
+                "sglang_tpu.models.muse_spark.get_parallel",
+                return_value=SimpleNamespace(tp_size=tp_size, tp_rank=rank),
+            ),
+            mock.patch(
+                "sglang_tpu.kernels.decode_collective_bridges.quantize_weight_fp8_k_major",
+                side_effect=_fake_q_kmajor,
+            ),
+            mock.patch(
+                "sglang_tpu.kernels.decode_collective_bridges.prewarm_decode_collective_bridge_ops"
+            ),
+            mock.patch(
+                "sglang_tpu.kernels.decode_collective_bridges_w8.prewarm_w8_decode_bridge_ops"
+            ),
+            mock.patch(
+                "sglang_tpu.fused_rs_sequence_parallel.get_fused_moe_sequence_parallel_plan",
+                return_value=[],
+            ),
+            mock.patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_DECODE_B1_MOE_B2_SUPERKERNEL": "1",
+                    "SGLANG_TPU_MUSE_DECODE_CHIP_SHARDED_BRIDGES": "1",
+                    "SGLANG_TPU_MUSE_DECODE_CHIP_B2_TP2_WPOST": "1",
+                    "SGLANG_TPU_MUSE_DECODE_TOKEN_SHARDED_BRIDGES": "0",
+                    "SGLANG_TPU_MUSE_DECODE_BRIDGE_ROUTER_BF16": "1",
+                    "SGLANG_TPU_MUSE_DECODE_BRIDGE_FREE_BF16": "0",
+                    "SGLANG_TPU_MUSE_DECODE_STEP_C_SUPERKERNEL": "0",
+                    "SGLANG_TPU_MUSE_MK_M2M": "0",
+                },
+                clear=False,
+            ),
+        ):
+            MuseSparkForConditionalGeneration._prepare_decode_collective_bridges(
+                fake_self, mode=5
+            )
+            # Check standalone PJRT buffer invariants on every registered Decode weight & scale.
+            _assert_standalone(attn_mod._o_proj_w8k, "_o_proj_w8k", rank)
+            _assert_standalone(attn_mod._o_proj_scale, "_o_proj_scale", rank)
+            _assert_standalone(mlp_mod._buffers["_w7_wrouter_km"], "_w7_wrouter_km", rank)
+            _assert_standalone(mlp_mod._buffers["_w8_wpre_pair_w8k"], "_w8_wpre_pair_w8k", rank)
+            _assert_standalone(mlp_mod._buffers["_w8_spre_pair"], "_w8_spre_pair", rank)
+            _assert_standalone(mlp_mod._buffers["_w9_wpost_pair_w8k"], "_w9_wpost_pair_w8k", rank)
+            _assert_standalone(mlp_mod._buffers["_w9_spost_pair"], "_w9_spost_pair", rank)
+
+            side = rank & 1
+            assert torch.equal(
+                mlp_mod._buffers["_w8_spre_pair"],
+                wpool_sc[side * (h_dim // 4) : (side + 1) * (h_dim // 4)],
+            )
+            assert torch.equal(
+                mlp_mod._buffers["_w9_spost_pair"],
+                wunpool_sc[side * (h_dim // 2) : (side + 1) * (h_dim // 2)],
+            )
+            # 3. Step (a) L61 fallback slices full-width aliased wpool to match _w8_spre_pair cols.
+            step_a_wpre = _pair_weight_slice(
+                mlp_mod._buffers["_w8_wpre_pair_w8k"],
+                expected_pair_cols=int(mlp_mod._buffers["_w8_spre_pair"].shape[0]),
+            )
+            assert step_a_wpre.shape == (h_dim, h_dim // 4)
+            _assert_standalone(step_a_wpre, "step_a_wpre", rank)
+
+    # Verify muse_spark.py Step (a) L5349 uses _pair_weight_slice (matching L5369/L5600/L5631).
+    ms_src = (
+        pathlib.Path(__file__).resolve().parents[5]
+        / "sglang_tpu"
+        / "models"
+        / "muse_spark.py"
+    ).read_text()
+    assert ms_src.count('mlp._buffers["_w8_wpre_pair_w8k"],\n                    expected_pair_cols=int(mlp._buffers["_w8_spre_pair"].shape[0]),') >= 1
 
 
 def test_w56_quest_k_summary_pool_allocation() -> None:
@@ -7794,7 +7934,7 @@ def test_w59_prepare_decode_collective_bridges_uses_text_config() -> None:
     mlp_mod = SimpleNamespace(
         tp_size=8,
         _buffers={},
-        register_buffer=lambda name, t: mlp_mod._buffers.__setitem__(name, t),
+        register_buffer=lambda name, t, **_kw: mlp_mod._buffers.__setitem__(name, t),
         prepare_w7_moe_bridges=lambda **kw: moe_calls.append(kw),
     )
     pk_w = SimpleNamespace(
@@ -7849,7 +7989,7 @@ def test_w59_prepare_decode_collective_bridges_uses_text_config() -> None:
         mock.patch.dict(
             os.environ,
             {
-                "SGLANG_TPU_MUSE_DECODE_B1_MOE_B2_SUPER": "1",
+                "SGLANG_TPU_MUSE_DECODE_B1_MOE_B2_SUPERKERNEL": "1",
                 "SGLANG_TPU_MUSE_DECODE_CHIP_SHARDED_BRIDGES": "1",
                 "SGLANG_TPU_MUSE_DECODE_TOKEN_SHARDED_BRIDGES": "0",
                 "SGLANG_TPU_MUSE_DECODE_BRIDGE_ROUTER_BF16": "1",
@@ -7862,8 +8002,154 @@ def test_w59_prepare_decode_collective_bridges_uses_text_config() -> None:
         MuseSparkForConditionalGeneration._prepare_decode_collective_bridges(
             fake_self, mode=5
         )
-    assert attn_mod._o_proj_w8k is not None
+    assert attn_mod._o_proj_w8k is None
     assert len(attn_calls) == 1
     assert len(moe_calls) == 1
-    assert moe_calls[0]["pk_wrouter_km"] is not None
-    assert moe_calls[0]["pk_wrouter_km"].shape == (h_dim, 4)
+    assert "pk_wrouter_km" not in moe_calls[0]
+    assert "_w8_wpre_pair_w8k" in mlp_mod._buffers
+    assert mlp_mod._buffers["_w8_spre_pair"]._base is None
+    assert mlp_mod._buffers["_w8_spre_pair"].storage_offset() == 0
+
+
+def test_w60_quest_k_summary_dynamo_fullgraph() -> None:
+    """pre-glue-w60: eager ksum pre-registration + torch.compile(fullgraph=True) tracing."""
+    from types import SimpleNamespace
+    import torch
+    from torch_tpu._internal import pallas as _torch_pallas
+
+    from sglang_tpu.attention_pallas_rpa_base import (
+        RpaKernelSpec,
+        _OP_CACHE,
+        _OP_TO_KSUM_OP,
+        _OP_TO_SPEC,
+        _build_pallas_kernel_op,
+        _get_pallas_kernel_ksum_op,
+    )
+    from sglang_tpu.attention_pallas_rpa_v3 import TpuPallasRpaV3AttnBackend
+
+    orig_custom_op = torch.library.custom_op
+    cjk_calls = []
+
+    def _cpu_custom_op(name, *, mutates_args, device_types=None, **kw):
+        return orig_custom_op(name, mutates_args=mutates_args, device_types="cpu", **kw)
+
+    def _stub_cjk(fn, **kw):
+        cjk_calls.append(kw["name"])
+        return lambda q, *a: (q.clone(), a[2], a[-1]) if kw["name"].endswith("_ksum") else (q.clone(), a[2])
+
+    spec = RpaKernelSpec(
+        op_name="sglang::test_w60_dynamo_rpa",
+        import_kernel=lambda: object(),
+        invoke_kernel=lambda fn, **kw: (kw["queries"], kw["kv_cache_fused"], kw["k_summary"])
+        if "k_summary" in kw
+        else (kw["queries"], kw["kv_cache_fused"]),
+        supports_attention_sink=False,
+        uses_cu_kv_lens=True,
+    )
+
+    try:
+        with (
+            mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "48"}, clear=False),
+            mock.patch.object(torch.library, "custom_op", side_effect=_cpu_custom_op),
+            mock.patch.object(_torch_pallas, "custom_jax_kernel", side_effect=_stub_cjk),
+        ):
+            base_op = _build_pallas_kernel_op(spec)
+            assert base_op in _OP_TO_KSUM_OP
+            assert len(cjk_calls) == 2
+
+            ksum_op = _get_pallas_kernel_ksum_op(base_op)
+            assert ksum_op is _OP_TO_KSUM_OP[base_op]
+
+            # Real CPU write_kv_only_ksum op to verify fullgraph=True on L61 write_kv_only too.
+            @orig_custom_op(
+                "sglang::test_w60_write_kv_only_ksum",
+                mutates_args=("kv_cache", "k_summary"),
+                device_types="cpu",
+                schema=(
+                    "(Tensor kv, Tensor(a!) kv_cache, Tensor kv_lens, "
+                    "Tensor page_indices, Tensor cu_q_lens, Tensor cu_kv_lens, "
+                    "Tensor distribution, Tensor? layer_idx, "
+                    "Tensor(b!) k_summary) -> ()"
+                ),
+            )
+            def _wkv_ksum_op(
+                kv,
+                kv_cache,
+                kv_lens,
+                page_indices,
+                cu_q_lens,
+                cu_kv_lens,
+                distribution,
+                layer_idx,
+                k_summary,
+            ):
+                return None
+
+            @_wkv_ksum_op.register_fake
+            def _wkv_ksum_fake(*args, **kwargs) -> None:
+                return None
+
+            kv_buf = torch.zeros((2, 16, 1, 1, 256), dtype=torch.float8_e4m3fn)
+            ks_buf = torch.zeros((2, 1, 256), dtype=torch.float8_e4m3fn)
+            fake_pool = SimpleNamespace(
+                get_fused_kv_buffer=lambda _lid: kv_buf,
+                get_quest_k_summary=lambda _lid: ks_buf,
+            )
+            md = SimpleNamespace(
+                cu_q_lens=torch.zeros((2,), dtype=torch.int32),
+                cu_kv_lens=torch.zeros((2,), dtype=torch.int32),
+                distribution=torch.zeros((3,), dtype=torch.int32),
+                page_indices=torch.zeros((2,), dtype=torch.int32),
+                swa_page_indices=None,
+                swa_group_page_indices=None,
+                kv_lens=torch.zeros((1,), dtype=torch.int32),
+                decode_query_size=1,
+                cp_write_segments=None,
+            )
+            fb = SimpleNamespace()
+            layer_full = SimpleNamespace(
+                layer_id=0,
+                sliding_window_size=None,
+                logit_cap=0.0,
+                scaling=0.125,
+                tp_q_head_num=2,
+                tp_k_head_num=1,
+                qk_head_dim=128,
+                k_scale_float=1.0,
+                v_scale_float=1.0,
+            )
+            be = SimpleNamespace(
+                token_to_kv_pool=fake_pool,
+                forward_metadata=md,
+                kv_cache_quant_dtype=torch.float8_e4m3fn,
+                _dcp=1,
+                _prepared_op=base_op,
+                _write_kv_only_ksum_op=_wkv_ksum_op,
+                _swa_layer_groups={},
+                _layer_topk_slices=lambda _l: None,
+                _layer_page_indices=lambda _lid, is_swa_layer=False: md.page_indices,
+                _kv_lens=lambda _fb: md.kv_lens,
+            )
+
+            @torch.compile(fullgraph=True, backend="eager")
+            def _compiled_prefill_and_wkv(q, kv):
+                out = TpuPallasRpaV3AttnBackend.forward_prepared(be, q, kv, layer_full, fb)
+                TpuPallasRpaV3AttnBackend.write_kv_only(be, kv, layer_full, fb)
+                return out
+
+            q_in = torch.zeros((4, 256), dtype=torch.bfloat16)
+            kv_in = torch.zeros((4, 256), dtype=torch.float8_e4m3fn)
+            # No new custom_jax_kernel calls may occur during torch.compile tracing!
+            with mock.patch.object(
+                _torch_pallas,
+                "custom_jax_kernel",
+                side_effect=AssertionError("lazy custom_jax_kernel inside Dynamo!"),
+            ):
+                out = _compiled_prefill_and_wkv(q_in, kv_in)
+            assert tuple(out.shape) == (4, 256)
+    finally:
+        for k in (spec.op_name, f"{spec.op_name}_ksum"):
+            op_obj = _OP_CACHE.pop(k, None)
+            if op_obj is not None:
+                _OP_TO_SPEC.pop(op_obj, None)
+                _OP_TO_KSUM_OP.pop(op_obj, None)

@@ -317,6 +317,7 @@ class RpaKernelSpec:
 # construction (e.g. one backend per draft step) reuses the registered op.
 _OP_CACHE: dict = {}
 _OP_TO_SPEC: dict = {}
+_OP_TO_KSUM_OP: dict = {}
 
 
 def _import_dcp_helpers():
@@ -407,6 +408,14 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec, *, with_k_summary: bool = False
     op_name = f"{spec.op_name}_ksum" if with_k_summary else spec.op_name
     cached = _OP_CACHE.get(op_name)
     if cached is not None:
+        if (
+            not with_k_summary
+            and cached not in _OP_TO_KSUM_OP
+            and envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
+        ):
+            _OP_TO_KSUM_OP[cached] = _build_pallas_kernel_op(
+                spec, with_k_summary=True
+            )
         return cached
 
     import jax
@@ -733,15 +742,24 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec, *, with_k_summary: bool = False
     _OP_CACHE[op_name] = custom_op
     if not with_k_summary:
         _OP_TO_SPEC[custom_op] = spec
+        if envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0:
+            _OP_TO_KSUM_OP[custom_op] = _build_pallas_kernel_op(
+                spec, with_k_summary=True
+            )
     return custom_op
 
 
 def _get_pallas_kernel_ksum_op(op):
     """Return the donated ``k_summary`` custom-op variant for ``op``, if registered."""
+    cached = _OP_TO_KSUM_OP.get(op)
+    if cached is not None:
+        return cached
     spec = _OP_TO_SPEC.get(op)
     if spec is None:
         return None
-    return _build_pallas_kernel_op(spec, with_k_summary=True)
+    ksum_op = _build_pallas_kernel_op(spec, with_k_summary=True)
+    _OP_TO_KSUM_OP[op] = ksum_op
+    return ksum_op
 
 
 def _fused_kv_operands(pool, layer_id: int) -> tuple[torch.Tensor, torch.Tensor | None]:
