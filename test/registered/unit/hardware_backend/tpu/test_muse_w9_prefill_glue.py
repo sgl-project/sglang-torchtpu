@@ -7867,3 +7867,147 @@ def test_w59_prepare_decode_collective_bridges_uses_text_config() -> None:
     assert len(moe_calls) == 1
     assert moe_calls[0]["pk_wrouter_km"] is not None
     assert moe_calls[0]["pk_wrouter_km"].shape == (h_dim, 4)
+
+
+def test_w60_quest_k_summary_dynamo_fullgraph() -> None:
+    """pre-glue-w60: eager ksum pre-registration + torch.compile(fullgraph=True) tracing."""
+    from types import SimpleNamespace
+    import torch
+    from torch_tpu._internal import pallas as _torch_pallas
+
+    from sglang_tpu.attention_pallas_rpa_base import (
+        RpaKernelSpec,
+        _OP_CACHE,
+        _OP_TO_KSUM_OP,
+        _OP_TO_SPEC,
+        _build_pallas_kernel_op,
+        _get_pallas_kernel_ksum_op,
+    )
+    from sglang_tpu.attention_pallas_rpa_v3 import TpuPallasRpaV3AttnBackend
+
+    orig_custom_op = torch.library.custom_op
+    cjk_calls = []
+
+    def _cpu_custom_op(name, *, mutates_args, device_types=None, **kw):
+        return orig_custom_op(name, mutates_args=mutates_args, device_types="cpu", **kw)
+
+    def _stub_cjk(fn, **kw):
+        cjk_calls.append(kw["name"])
+        return lambda q, *a: (q.clone(), a[2], a[-1]) if kw["name"].endswith("_ksum") else (q.clone(), a[2])
+
+    spec = RpaKernelSpec(
+        op_name="sglang::test_w60_dynamo_rpa",
+        import_kernel=lambda: object(),
+        invoke_kernel=lambda fn, **kw: (kw["queries"], kw["kv_cache_fused"], kw["k_summary"])
+        if "k_summary" in kw
+        else (kw["queries"], kw["kv_cache_fused"]),
+        supports_attention_sink=False,
+        uses_cu_kv_lens=True,
+    )
+
+    try:
+        with (
+            mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "48"}, clear=False),
+            mock.patch.object(torch.library, "custom_op", side_effect=_cpu_custom_op),
+            mock.patch.object(_torch_pallas, "custom_jax_kernel", side_effect=_stub_cjk),
+        ):
+            base_op = _build_pallas_kernel_op(spec)
+            assert base_op in _OP_TO_KSUM_OP
+            assert len(cjk_calls) == 2
+
+            ksum_op = _get_pallas_kernel_ksum_op(base_op)
+            assert ksum_op is _OP_TO_KSUM_OP[base_op]
+
+            # Real CPU write_kv_only_ksum op to verify fullgraph=True on L61 write_kv_only too.
+            @orig_custom_op(
+                "sglang::test_w60_write_kv_only_ksum",
+                mutates_args=("kv_cache", "k_summary"),
+                device_types="cpu",
+                schema=(
+                    "(Tensor kv, Tensor(a!) kv_cache, Tensor kv_lens, "
+                    "Tensor page_indices, Tensor cu_q_lens, Tensor cu_kv_lens, "
+                    "Tensor distribution, Tensor? layer_idx, "
+                    "Tensor(b!) k_summary) -> ()"
+                ),
+            )
+            def _wkv_ksum_op(
+                kv,
+                kv_cache,
+                kv_lens,
+                page_indices,
+                cu_q_lens,
+                cu_kv_lens,
+                distribution,
+                layer_idx,
+                k_summary,
+            ):
+                return None
+
+            @_wkv_ksum_op.register_fake
+            def _wkv_ksum_fake(*args, **kwargs) -> None:
+                return None
+
+            kv_buf = torch.zeros((2, 16, 1, 1, 256), dtype=torch.float8_e4m3fn)
+            ks_buf = torch.zeros((2, 1, 256), dtype=torch.float8_e4m3fn)
+            fake_pool = SimpleNamespace(
+                get_fused_kv_buffer=lambda _lid: kv_buf,
+                get_quest_k_summary=lambda _lid: ks_buf,
+            )
+            md = SimpleNamespace(
+                cu_q_lens=torch.zeros((2,), dtype=torch.int32),
+                cu_kv_lens=torch.zeros((2,), dtype=torch.int32),
+                distribution=torch.zeros((3,), dtype=torch.int32),
+                page_indices=torch.zeros((2,), dtype=torch.int32),
+                swa_page_indices=None,
+                swa_group_page_indices=None,
+                kv_lens=torch.zeros((1,), dtype=torch.int32),
+                decode_query_size=1,
+                cp_write_segments=None,
+            )
+            fb = SimpleNamespace()
+            layer_full = SimpleNamespace(
+                layer_id=0,
+                sliding_window_size=None,
+                logit_cap=0.0,
+                scaling=0.125,
+                tp_q_head_num=2,
+                tp_k_head_num=1,
+                qk_head_dim=128,
+                k_scale_float=1.0,
+                v_scale_float=1.0,
+            )
+            be = SimpleNamespace(
+                token_to_kv_pool=fake_pool,
+                forward_metadata=md,
+                kv_cache_quant_dtype=torch.float8_e4m3fn,
+                _dcp=1,
+                _prepared_op=base_op,
+                _write_kv_only_ksum_op=_wkv_ksum_op,
+                _swa_layer_groups={},
+                _layer_topk_slices=lambda _l: None,
+                _layer_page_indices=lambda _lid, is_swa_layer=False: md.page_indices,
+                _kv_lens=lambda _fb: md.kv_lens,
+            )
+
+            @torch.compile(fullgraph=True, backend="eager")
+            def _compiled_prefill_and_wkv(q, kv):
+                out = TpuPallasRpaV3AttnBackend.forward_prepared(be, q, kv, layer_full, fb)
+                TpuPallasRpaV3AttnBackend.write_kv_only(be, kv, layer_full, fb)
+                return out
+
+            q_in = torch.zeros((4, 256), dtype=torch.bfloat16)
+            kv_in = torch.zeros((4, 256), dtype=torch.float8_e4m3fn)
+            # No new custom_jax_kernel calls may occur during torch.compile tracing!
+            with mock.patch.object(
+                _torch_pallas,
+                "custom_jax_kernel",
+                side_effect=AssertionError("lazy custom_jax_kernel inside Dynamo!"),
+            ):
+                out = _compiled_prefill_and_wkv(q_in, kv_in)
+            assert tuple(out.shape) == (4, 256)
+    finally:
+        for k in (spec.op_name, f"{spec.op_name}_ksum"):
+            op_obj = _OP_CACHE.pop(k, None)
+            if op_obj is not None:
+                _OP_TO_SPEC.pop(op_obj, None)
+                _OP_TO_KSUM_OP.pop(op_obj, None)
