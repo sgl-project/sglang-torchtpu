@@ -392,7 +392,13 @@ def scratch_shapes(spec, layout, cfg: KernelConfig):
             F32,
         ),
         pltpu.VMEM((R, H // layout.tp), F32),
-        pltpu.VMEM((nh * (qk + vd), kvl), BF16),
+        # When CH_EXPERTS & ring & 2*moesh==kvl, kvb (5.5 MiB, DSA-only) aliases r8a (MoE-only).
+        pltpu.VMEM(
+            (8, 128)
+            if (CH_EXPERTS and cfg.ring and 2 * moesh == kvl and S * (H // 2) >= nh * (qk + vd))
+            else (nh * (qk + vd), kvl),
+            BF16,
+        ),
         pltpu.VMEM((1, qsh), F32),
         pltpu.VMEM((1, 3 * qsh + H), F32),
         pltpu.VMEM((spec.linear_conv_kernel_dim, 1, 3 * qsh), BF16),
@@ -686,6 +692,8 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
         stq = arena.at[pl.ds(0, 2 * hkda * dh)].reshape(2, hkda, dh, dh)
         st = arena.at[pl.ds(2 * hkda * dh, hkda * dh)].reshape(hkda, dh, dh)
         fgb = arena.at[pl.ds(3 * hkda * dh, qsh)].bitcast(BF16)
+        if CH_EXPERTS and cfg.ring and 2 * moesh == kvl and cfg.slots * (H // 2) >= nh * (qk + vd):
+            kvb = r8a.reshape(cfg.slots * H, 2 * moesh).bitcast(BF16).at[pl.ds(0, nh * (qk + vd)), :]
         if cfg.context_parallel:
             for i in range(cp_pads(cfg)):
                 cpctr[i] = jnp.int32(0)  # SMEM scratch starts undefined
