@@ -57,6 +57,49 @@ def ep_expert_refs(experts: torch.nn.Module) -> list[torch.Tensor]:
     ]
 
 
+def add_expert_replicas(
+    experts: torch.nn.Module,
+    kind: str,
+    held: tuple[int, ...],
+    *,
+    rank: int,
+    layer_has_replicas: bool,
+) -> None:
+    """Append this rank's replica slots to converted (and placed) EP experts: slot j holds
+    expert slot held[j] (another rank's, gathered from every rank's EP weights), or own slot 0
+    where held[j] is -1 (unused; the gather arm never routes there). Every rank joins the
+    gather when any rank of the layer holds a replica (layer_has_replicas)."""
+    from sglang.srt.distributed import tensor_model_parallel_all_gather
+
+    if not _is_ep_layout(experts):
+        raise NotImplementedError("experts not converted to the EP layout")
+    el = experts.w13_weight.data.shape[0]
+    for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+        mine = getattr(experts, name).data
+        # fp4 code pairs travel as u8 (the copy back into an fp4 buffer is a fresh leaf)
+        raw = mine.view(torch.uint8) if mine.dtype == torch.float4_e2m1fn_x2 else mine
+        if layer_has_replicas:
+            every = tensor_model_parallel_all_gather(raw.contiguous(), dim=0)
+            if not torch.equal(every[rank * el : (rank + 1) * el], raw):
+                raise RuntimeError(
+                    f"Muse EP replicas: rank {rank}'s gathered {name} block"
+                )
+            src = torch.as_tensor(
+                [e if e >= 0 else rank * el for e in held],
+                dtype=torch.int32,
+                device=raw.device,
+            )
+            extra = every.index_select(0, src)
+            del every
+        else:
+            extra = raw[:1].expand(len(held), *raw.shape[1:])
+        new = torch.cat([raw, extra])
+        if name in ("w13_weight", "w2_weight") and kind == "fp4":
+            new = _materialize_packed_fp4(new)
+        _wait_for(new)
+        copy_or_rebind_param(experts, name, new)
+
+
 # ===== Helpers =====
 
 

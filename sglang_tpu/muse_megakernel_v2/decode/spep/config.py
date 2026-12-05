@@ -59,6 +59,8 @@ class EPPlan(NamedTuple):
     recv_rows: int  # the receive buffer: every row's slots could land on one rank
     max_items: int
     nslot: int  # weight-chunk ring slots (the TP expert ring's)
+    # gather arm: replica expert slots after the rank's own (common/ep_replicas.py)
+    replica_slots: int = 0
 
     @property
     def n_chunks(self) -> int:
@@ -66,6 +68,11 @@ class EPPlan(NamedTuple):
 
     def slots(self, kind: str) -> int:
         return self.nslot if kind == "fp4" else self.nslot // 2
+
+
+def ep_slots(c: MKConfig) -> int:
+    """Whole experts per rank in the EP weights: its own, then its replicas."""
+    return c.n_experts // c.tp + c.ep_replica_slots
 
 
 def ep_mk_config(c: MKConfig) -> MKConfig:
@@ -169,8 +176,9 @@ def gather_plan(c: MKConfig, item_rows: int = 32) -> EPPlan:
         rows_own_padded=c.rows,
         send_rows=0,
         recv_rows=0,
-        max_items=el + -(-c.rows * c.top_k // item_rows),
+        max_items=el + c.ep_replica_slots + -(-c.rows * c.top_k // item_rows),
         nslot=c.expert_depth + 1,
+        replica_slots=c.ep_replica_slots,
     )
 
 
@@ -179,7 +187,7 @@ def ep_expert_shapes(
 ) -> tuple[tuple[tuple[int, ...], object], ...]:
     """(shape, dtype) of one layer's (w13, w13_scale, w2, w2_scale) for this rank's whole
     experts: the TP slab layout with E / tp experts of the whole intermediate."""
-    el, he, i = c.n_experts // c.tp, c.expert_hidden, c.inter_local * c.tp
+    el, he, i = ep_slots(c), c.expert_hidden, c.inter_local * c.tp
     if kind == "fp4":
         g = scale_group(kind)
         return (
