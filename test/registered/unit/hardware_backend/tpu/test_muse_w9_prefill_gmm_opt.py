@@ -9026,3 +9026,125 @@ def test_w61_strag_topk_prune_parity_and_aot() -> None:
     finally:
         jax.clear_caches()
         gc.collect()
+
+
+def test_w62_pad_spread_bounded_by_active_cnt():
+    """Verify pad_spread stays < max(active_cnt_local, 1) when active_cnt_local < 1024."""
+    from pathlib import Path
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline as pl
+
+    src = Path(pl.__file__).read_text()
+    assert "jnp.maximum(active_cnt_local, jnp.int32(1))" in src
+
+    t_local, topk = 256, 8
+    for active_cnt in (300, 0):
+        l_active = (jnp.arange(t_local * topk) < active_cnt).reshape(t_local, topk)
+        active_cnt_local = jnp.sum(
+            jnp.broadcast_to(l_active, (t_local, topk)).astype(jnp.int32)
+        )
+        safe_rows = jnp.minimum(
+            jnp.int32(min(1024, t_local * topk)),
+            jnp.maximum(active_cnt_local, jnp.int32(1)),
+        )
+        pad_spread = (
+            jnp.arange(t_local * topk, dtype=jnp.int32) % safe_rows
+        ).reshape(t_local, topk)
+        inv_p = jnp.where(l_active, jnp.zeros((t_local, topk), dtype=jnp.int32), pad_spread)
+        arr = np.asarray(inv_p)
+        bound = max(active_cnt, 1)
+        assert np.all(arr >= 0) and np.all(arr < bound), (active_cnt, arr.min(), arr.max())
+        if active_cnt == 0:
+            assert np.all(arr == 0)
+
+    # Also verify AOT lowering of the updated _finalize_topk_prune_and_ag path.
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, PartitionSpec as P
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.pipeline import (
+        fused_moe_full_bridge_and_ffn,
+    )
+
+    try:
+        topo = topologies.get_topology_desc(platform="tpu", topology_name="v7x-2x4")
+    except Exception:
+        return
+    devs = np.asarray(topo.devices).reshape(16)
+    mesh = Mesh(devs, ("model",))
+    ep_sz = 16
+    t_pipe = 256 * ep_sz
+    sh_r = jax.sharding.NamedSharding(mesh, P())
+    sh_m = jax.sharding.NamedSharding(mesh, P("model"))
+    sh_m0 = jax.sharding.NamedSharding(mesh, P("model", None))
+    sd = jax.ShapeDtypeStruct
+    in_sp = (
+        P("model", None), P("model", None),
+        P(), P(), P(), P(), P(), P(), P(), P(),
+        P("model"), P("model"), P("model"), P("model"), P(), P("model"),
+        P(), P(), P(), P(), P(), P(), P(),
+    )
+    trace_args = (
+        sd((t_pipe, 8192), jnp.bfloat16, sharding=sh_m0),
+        sd((t_pipe, 8192), jnp.float32, sharding=sh_m0),
+        sd((8192,), jnp.float32, sharding=sh_r),
+        sd((8192,), jnp.float32, sharding=sh_r),
+        sd((8192,), jnp.bfloat16, sharding=sh_r),
+        sd((8192, 256), jnp.float32, sharding=sh_r),
+        sd((256,), jnp.float32, sharding=sh_r),
+        sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+        sd((4096,), jnp.float32, sharding=sh_r),
+        sd((4096,), jnp.bfloat16, sharding=sh_r),
+        sd((256, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+        sd((256, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+        sd((256, 1, 8192), jnp.bfloat16, sharding=sh_m),
+        sd((256, 1, 4096), jnp.bfloat16, sharding=sh_m),
+        sd((4096,), jnp.bfloat16, sharding=sh_r),
+        sd((ep_sz,), jnp.int32, sharding=sh_m),
+        sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+        sd((8192,), jnp.float32, sharding=sh_r),
+        sd((10,), jnp.float32, sharding=sh_r),
+    )
+    try:
+        hlo = (
+            jax.jit(
+                lambda *all_xs: jax.shard_map(
+                    lambda *xs: fused_moe_full_bridge_and_ffn(
+                        *xs[:22],
+                        mesh=mesh,
+                        router_mode="bf16_hilo_pre",
+                        b2_layout="nstream",
+                        b2_two_half=True,
+                        b2_deq0_first=True,
+                        hoist_routing=True,
+                        d_layout="4slab",
+                        d_tok_tile=64,
+                        d_fp8_unpool=True,
+                        in_shard_map=True,
+                        b2_deq0_new_buffer=True,
+                        topk_prune_cfg=xs[22],
+                    ),
+                    mesh=mesh,
+                    in_specs=in_sp,
+                    out_specs=(
+                        P("model", None), P("model", None), P("model", None),
+                        P("model", None), P("model", None, None),
+                    ),
+                    check_vma=False,
+                )(
+                    *all_xs[:18],
+                    all_xs[4],
+                    all_xs[2],
+                    all_xs[3],
+                    all_xs[4],
+                    all_xs[18],
+                )
+            )
+            .trace(*trace_args)
+            .lower()
+            .as_text("stablehlo")
+        )
+        assert "stablehlo.remainder" in hlo
+    finally:
+        jax.clear_caches()
+        gc.collect()
