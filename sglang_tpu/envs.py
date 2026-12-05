@@ -626,6 +626,11 @@ class TpuEnvs:
     # Muse decode Quest page-summary KV selection: top-K Full-layer pages per seq
     # (0 = off, zero k_summary HBM allocation).
     SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K = EnvInt(0)
+    # Muse decode Quest sub-page granularity per page in k_summary: (num_blocks, n_sub, 256).
+    # Valid values: 1 (default page-level), 4 (128-tok sub-pages), or 8.
+    SGLANG_TPU_MUSE_DECODE_QUEST_NSUB = EnvInt(1)
+    # Muse decode Quest true 128-tok sub-page 4-to-1 packing (emits questsub<K> when NSUB == 4).
+    SGLANG_TPU_MUSE_DECODE_QUEST_SUBPAGE = EnvBool(False)
     # Muse decode D6: row-tiled Pallas VMEM RMSNorm + gated-residual epilogue for decode (<= 256):
     # 0 = off; 1 = Pallas RMSNorm (canonical 2D layout); 2 = fused post-attn + pre-ffn and
     # post-ffn norm+residual; 3 = 2 + cross-layer next input_layernorm fused into post-ffn;

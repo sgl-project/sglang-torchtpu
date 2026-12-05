@@ -324,9 +324,13 @@ def _quest_step_c_top_k() -> int:
 
 
 def _with_quest_rpa_mode(
-    rpa_mode_str: str, *, is_swa: bool, quest_top_k: int
+    rpa_mode_str: str,
+    *,
+    is_swa: bool,
+    quest_top_k: int,
+    quest_subpage: Optional[bool] = None,
 ) -> str:
-    """Append ``quest<K>`` token for Full layers when active and not explicitly overridden."""
+    """Append ``quest<K>`` or ``questsub<K>`` for Full layers when active and not overridden."""
     raw = str(rpa_mode_str).strip()
     if is_swa or quest_top_k < 8 or not raw:
         return raw
@@ -336,9 +340,24 @@ def _with_quest_rpa_mode(
         for t in seg.split("_")
         if t
     }
-    if "noquest" in toks or any(t == "quest" or (t.startswith("quest") and t[5:].isdigit()) for t in toks):
+    if "noquest" in toks or any(
+        t in ("quest", "questsub", "qsub")
+        or (t.startswith("questsub") and t[8:].isdigit())
+        or (t.startswith("qsub") and t[4:].isdigit())
+        or (t.startswith("quest") and t[5:].isdigit())
+        for t in toks
+    ):
         return raw
-    return f"{raw},quest{int(quest_top_k)}"
+    if quest_subpage is None:
+        sub_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_QUEST_SUBPAGE", None)
+        nsub_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_QUEST_NSUB", None)
+        use_sub = bool(sub_env is not None and sub_env.get()) and (
+            int(nsub_env.get()) == 4 if nsub_env is not None else False
+        )
+    else:
+        use_sub = bool(quest_subpage)
+    prefix = "questsub" if use_sub else "quest"
+    return f"{raw},{prefix}{int(quest_top_k)}"
 
 
 def _pair_weight_slice(w: torch.Tensor, *, expected_pair_cols: int) -> torch.Tensor:
