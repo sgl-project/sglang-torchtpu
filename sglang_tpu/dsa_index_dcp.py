@@ -28,7 +28,7 @@ from typing import NamedTuple
 
 import torch
 
-from sglang_tpu.attention_pallas_rpa_dcp import _all_reduce_gather
+from sglang_tpu.dcp_gathered_prefill import assemble_dense_pages
 from sglang_tpu.pallas_export import argnums, tpu_info_for_cpu_export
 
 __all__ = [
@@ -123,15 +123,10 @@ def assemble_dense_index_cache(
     pages in its own slot and zeros elsewhere, so the int32 sum is exact. No
     Pallas remote copy: under torch_tpu each rank compiles its own program,
     and a remote copy into an XLA-allocated buffer lands at the sender's
-    address of it.
+    address of it. (The gathered prefill's assembly, ``assemble_dense_pages``,
+    can use a VMEM-staged DMA all-gather instead.)
     """
-    words = pages.contiguous().view(torch.int32)
-    gathered = _all_reduce_gather(words, group, dcp, dcp_rank, dim=1)
-    return (
-        gathered.reshape(pages.shape[0] * dcp, *words.shape[1:])
-        .view(pages.dtype)
-        .contiguous()
-    )
+    return assemble_dense_pages(pages, group, dcp, dcp_rank)
 
 
 def build_dsa_index_topk_dcp_op(dcp_size: int, interleave_size: int):

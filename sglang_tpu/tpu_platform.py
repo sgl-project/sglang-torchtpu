@@ -1168,6 +1168,28 @@ def _validate_sparse_mla_decode_context_parallel(cfg) -> None:
             f"--decode-context-parallel-size > 1, got {cfg.kv_cache_dtype!r}."
         )
     _validate_dcp_sharded_index(cfg)
+    _validate_dcp_gathered_prefill(cfg)
+
+
+def _validate_dcp_gathered_prefill(cfg) -> None:
+    """SGLANG_TPU_DCP_GATHERED_PREFILL runs the plain DSA prefill over an
+    unsharded copy of the history (dcp_gathered_prefill); refuse what it does
+    not implement before the weight load."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DCP_GATHERED_PREFILL.get():
+        if tpu_envs.SGLANG_TPU_DCP_PREFILL_ALL_GATHER.get():
+            raise ValueError(
+                "SGLANG_TPU_DCP_PREFILL_ALL_GATHER gathers the prefill history "
+                "of SGLANG_TPU_DCP_GATHERED_PREFILL and needs it set to 1."
+            )
+        return
+    kpool = _dsa_index_kpool(cfg)
+    if kpool > 1:
+        raise ValueError(
+            "SGLANG_TPU_DCP_GATHERED_PREFILL supports the plain DSA indexer "
+            f"only, not the pooled indexer (index_kpool={kpool})."
+        )
 
 
 def _validate_dcp_sharded_index(cfg) -> None:

@@ -386,6 +386,22 @@ class TpuEnvs:
     # gathering every rank's candidate indices. Each rank then gets the winners
     # it owns, not the whole top-k. Batches above 1024 rows keep the gather.
     SGLANG_TPU_DCP_TOPK_THRESHOLD_MERGE = EnvBool(False)
+    # pallas_tpu_mla_sparse under decode context parallelism: an extend
+    # (prefill) forward stores its owned latents, gathers the batch's history
+    # latents from the DCP group into an unsharded per-layer copy and runs the
+    # unsharded sparse MLA op with this rank's own heads, instead of gathering
+    # the group's queries and merging its partial outputs every layer. Decode
+    # and target verify keep the sharded path. Off keeps #2350's prefill.
+    SGLANG_TPU_DCP_GATHERED_PREFILL = EnvBool(False)
+    # With SGLANG_TPU_DCP_GATHERED_PREFILL: prefill token buckets below this
+    # keep the sharded path, whose cost grows with the chunk instead of with
+    # the whole page table the gather reads. 0 gathers every extend bucket.
+    SGLANG_TPU_DCP_GATHERED_PREFILL_MIN_TOKENS = EnvInt(0)
+    # With SGLANG_TPU_DCP_GATHERED_PREFILL: gather the history pages (latents,
+    # and the index keys under SGLANG_TPU_DCP_SHARDED_INDEX) with the DCP-group
+    # DMA all-gather (kernels/dcp_group_all_gather.py, staged through VMEM)
+    # instead of the zero-padded all-reduce, which moves dcp times the bytes.
+    SGLANG_TPU_DCP_PREFILL_ALL_GATHER = EnvBool(False)
     # Multiplier applied to max_running_requests * sliding_window when sizing the
     # compact SWA draft KV pool on TpuUnifiedSWAKVPool under hierarchical cache.
     SGLANG_TPU_SPEC_DRAFT_SWA_WINDOW_MULTIPLIER = EnvFloat(4.0)

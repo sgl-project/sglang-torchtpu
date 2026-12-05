@@ -12,6 +12,14 @@ put together by the group's all-reduce hold every rank's index keys at the
 dense page table's pages, and the decode merge of every rank's shard top-k is
 the unsharded top-k on every rank. The ops on hardware:
 test/registered/tpu/unit/test_dsa_dcp_sharded_index.py.
+
+With SGLANG_TPU_DCP_GATHERED_PREFILL (dcp_gathered_prefill): an extend reads
+its stripes' pages of the whole stripe table back, the group's pages put
+together (page-major by the all-reduce, rank-major by the DMA all-gather) hold
+every position's latents from its owner at the dense page table's pages, and
+the unsharded op runs with this rank's own heads; decode and verify keep the
+sharded path. The ops on hardware:
+test/registered/tpu/unit/test_sparse_mla_dcp_gathered_prefill.py.
 """
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -29,6 +37,8 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.attention_pallas_mla_sparse import TpuPallasSparseMlaAttnBackend
 from sglang_tpu.attention_pallas_mla_sparse_dcp import index_page_indices
+from sglang_tpu.attention_pallas_rpa_dcp import _all_reduce_gather
+from sglang_tpu.dcp_gathered_prefill import assemble_dense_pages, dense_page_indices
 from sglang_tpu.dsa_index_dcp import (
     assemble_dense_index_cache,
     dcp_verify_rows,
@@ -616,6 +626,210 @@ class TestShardedIndexDecodeMerge(CustomTestCase):
                     got = rows[t][rows[t] >= 0].tolist()
                     self.assertEqual(len(got), len(want))
                     self.assertEqual(set(got), want)
+
+
+def _rank_major_all_gather(group, world):
+    """Stand-in for the DCP-group DMA all-gather op: ``x`` [rows, 128] of every
+    rank as [world, rows, 128] by DCP rank (the threaded all-reduce moves it)."""
+
+    def op(x, rank):
+        return _all_reduce_gather(x.unsqueeze(0), group, world, rank, dim=0)
+
+    return op
+
+
+class TestGatheredPrefillDenseTable(CustomTestCase):
+    """dense_page_indices addresses rank r's run of row ``row``'s widened page
+    w at the row's unsharded page w * dcp + r, in both assemblies."""
+
+    def test_both_layouts_address_every_rank_run(self):
+        world, num_seqs, pps, rows = 4, 3, 5, 2  # rows of [*, 128] per page
+        group = _SumGroup(world)
+        g = torch.Generator().manual_seed(3)
+        pages = [
+            torch.randint(
+                0, 256, (num_seqs * pps, rows, 128), dtype=torch.uint8, generator=g
+            )
+            for _ in range(world)
+        ]
+        for rank_major in (False, True):
+            with self.subTest(rank_major=rank_major):
+                op = _rank_major_all_gather(group, world) if rank_major else None
+                dense = group.run(
+                    lambda r: assemble_dense_pages(
+                        pages[r],
+                        group,
+                        world,
+                        torch.tensor([r], dtype=torch.int32),
+                        all_gather_op=op,
+                    )
+                )
+                table = dense_page_indices(
+                    num_seqs=num_seqs,
+                    pages_per_seq=pps,
+                    dcp=world,
+                    rank_major=rank_major,
+                    device="cpu",
+                ).view(num_seqs, pps * world)
+                if not rank_major:
+                    torch.testing.assert_close(
+                        table.reshape(-1),
+                        dense_index_page_indices(
+                            num_seqs=num_seqs,
+                            pages_per_seq=pps,
+                            dcp=world,
+                            device="cpu",
+                        ),
+                    )
+                for got in dense:
+                    self.assertEqual(got.shape, (num_seqs * pps * world, rows, 128))
+                    for row in range(num_seqs):
+                        for w in range(pps):
+                            for r in range(world):
+                                torch.testing.assert_close(
+                                    got[int(table[row, w * world + r])],
+                                    pages[r][row * pps + w],
+                                )
+
+
+class TestGatheredPrefillForward(CustomTestCase):
+    """_forward_mla_dcp_gathered on every rank of a threaded group: the store
+    gathers the whole stripe table, and the unsharded op gets this rank's own
+    queries, global lengths, and dense latents holding every position of
+    every row from its owner at the dense page table's pages."""
+
+    world = 4
+    pages_per_seq = 4
+    shard_pages = 16
+    nope_bytes = 16  # per token: whole int32 words, whole 128-byte rows per stripe
+    rope_bytes = 8
+
+    def _run(self, *, all_gather: bool):
+        world, pps = self.world, self.pages_per_seq
+        g = torch.Generator().manual_seed(4)
+        # A long row, one shorter than one widened page, a padding row.
+        lens = [PAGE * world * 2 + 3, PAGE - 1, 0]
+        num_seqs = len(lens)
+        ids = torch.randperm(self.shard_pages - 1, generator=g)[:4] + 1
+        stripe = torch.zeros(num_seqs, pps, dtype=torch.int32)
+        stripe[0, :3] = ids[:3]
+        stripe[1, :1] = ids[3:4]
+        stripe = stripe.reshape(-1)
+
+        def shard(nbytes):
+            return [
+                torch.randint(
+                    0,
+                    256,
+                    (self.shard_pages, PAGE, nbytes),
+                    dtype=torch.uint8,
+                    generator=g,
+                )  # fmt: skip
+                for _ in range(world)
+            ]
+
+        nope, rope = shard(self.nope_bytes), shard(self.rope_bytes)
+        group = _SumGroup(world)
+        lens_t = torch.tensor(lens, dtype=torch.int32)
+        cu_q_lens = torch.tensor([0, 5, 6, 6], dtype=torch.int32)
+        tokens, heads = 8, 2
+        topk = torch.full((tokens, 3), -1, dtype=torch.int32)
+
+        def rank_main(rank):
+            seen = {}
+
+            def store_gather(kv_c, k_pe, c_nope, c_rope, kv_lens, pages, cu, dist,
+                             rank_t, ids):  # fmt: skip
+                # The store is the kernel's (test_sparse_mla_dcp_gathered_
+                # prefill.py); the gather reads the whole stripe table back.
+                assert pages is stripe and ids is stripe
+                assert kv_lens is lens_t and int(rank_t) == rank
+                return c_nope[ids.long()], c_rope[ids.long()]
+
+            def unsharded_op(ql, qpe, kv_c, k_pe, c_nope, c_rope, kv_lens, pages,
+                             cu, cu_kv, dist, sm_scale, k_scale, v_scale, rows):  # fmt: skip
+                seen.update(ql=ql, nope=c_nope, rope=c_rope, kv_lens=kv_lens,
+                            pages=pages, rows=rows)  # fmt: skip
+                return torch.zeros(ql.shape)
+
+            md = SimpleNamespace(dcp_rank=torch.tensor([rank], dtype=torch.int32))
+            backend = SimpleNamespace(
+                forward_metadata=md,
+                _dcp=world,
+                _dcp_group=group,
+                _kv_store_gather_op=store_gather,
+                _op=unsharded_op,
+                _dcp_all_gather_op=(
+                    _rank_major_all_gather(group, world) if all_gather else None
+                ),
+            )
+            backend._dcp_rank_input = lambda: (
+                TpuPallasSparseMlaAttnBackend._dcp_rank_input(backend)
+            )
+            ql = torch.full((tokens, heads, 4), float(rank))
+            args = (
+                ql, torch.zeros(tokens, heads, 2), torch.zeros(tokens, 4),
+                torch.zeros(tokens, 2), nope[rank], rope[rank], lens_t, stripe,
+                cu_q_lens,
+                torch.zeros(4, dtype=torch.int32),
+                torch.tensor([0, 0, 2], dtype=torch.int32), 0.5, 1.0, 1.0,
+            )  # fmt: skip
+            TpuPallasSparseMlaAttnBackend._forward_mla_dcp_gathered(backend, args, topk)
+            return seen
+
+        results = group.run(rank_main)
+        table = dense_page_indices(
+            num_seqs=num_seqs,
+            pages_per_seq=pps,
+            dcp=world,
+            rank_major=all_gather,
+            device="cpu",
+        ).view(num_seqs, -1)
+        stripe = stripe.view(num_seqs, pps)
+        for rank, seen in enumerate(results):
+            with self.subTest(rank=rank):
+                # Own heads only: no query gather.
+                torch.testing.assert_close(
+                    seen["ql"], torch.full((tokens, heads, 4), float(rank))
+                )
+                self.assertIs(seen["kv_lens"], lens_t)
+                torch.testing.assert_close(seen["pages"], table.reshape(-1))
+                self.assertEqual(seen["nope"].shape[0], num_seqs * pps * world)
+                for seq, n in enumerate(lens):
+                    for pos in range(n):
+                        widened, offset = divmod(pos, PAGE * world)
+                        owner, slot = divmod(offset, PAGE)
+                        page = int(stripe[seq, widened])
+                        dense_page = int(table[seq, pos // PAGE])
+                        for got, want in ((seen["nope"], nope), (seen["rope"], rope)):
+                            torch.testing.assert_close(
+                                got[dense_page, pos % PAGE], want[owner][page, slot]
+                            )
+
+    def test_all_reduce_assembly(self):
+        self._run(all_gather=False)
+
+    def test_all_gather_assembly(self):
+        self._run(all_gather=True)
+
+    def test_only_extend_gathers(self):
+        """Static per graph: extend buckets at or above the minimum gather;
+        decode, target verify and smaller buckets keep the sharded path."""
+        backend = SimpleNamespace(
+            _dcp_gathered_prefill=True, _dcp_gathered_min_tokens=64
+        )
+
+        def gathers(mode, tokens):
+            return TpuPallasSparseMlaAttnBackend._dcp_gathers_prefill(
+                backend, SimpleNamespace(forward_mode=mode), tokens
+            )
+
+        self.assertTrue(gathers(ForwardMode.EXTEND, 64))
+        self.assertFalse(gathers(ForwardMode.EXTEND, 32))
+        self.assertFalse(gathers(ForwardMode.DECODE, 64))
+        self.assertFalse(gathers(ForwardMode.TARGET_VERIFY, 64))
+        backend._dcp_gathered_prefill = False
+        self.assertFalse(gathers(ForwardMode.EXTEND, 64))
 
 
 if __name__ == "__main__":
