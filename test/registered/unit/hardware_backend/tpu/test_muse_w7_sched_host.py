@@ -1515,3 +1515,55 @@ def test_w45_disagg_decode_update_running_batch_none_guard():
         )
     assert plan2.batch_to_run is rb
     assert plan2.running_batch is rb
+
+
+def test_w47_host_padded_sampling_info_on_device_cache():
+    """Verify HostPaddedSamplingInfo.on_device() caches uploaded tensors while
+    host tensor identities hold and invalidates on _store_host_params()."""
+    from sglang_tpu.experimental.sampling.sampling_batch_info import (
+        HostPaddedSamplingInfo,
+    )
+
+    to_calls = [0]
+
+    class _CountingTensor(torch.Tensor):
+        def to(self, *args, **kwargs):
+            to_calls[0] += 1
+            return super().to(*args, **kwargs)
+
+    info = HostPaddedSamplingInfo(
+        temperatures=_CountingTensor(torch.ones((4, 1), dtype=torch.float32)),
+        top_ps=_CountingTensor(torch.ones((4,), dtype=torch.float32)),
+        top_ks=_CountingTensor(torch.ones((4,), dtype=torch.int32)),
+        min_ps=_CountingTensor(torch.zeros((4,), dtype=torch.float32)),
+        sampling_seed=_CountingTensor(torch.zeros((4,), dtype=torch.int64)),
+        is_all_greedy=True,
+        is_any_greedy=True,
+        need_top_p_sampling=False,
+        need_top_k_sampling=False,
+        need_min_p_sampling=False,
+        vocab_size=32000,
+        device="cpu",
+        host_pad_bs=lambda n: 4,
+        real_batch_size=2,
+    )
+    out1 = info.on_device()
+    assert to_calls[0] == 5
+    out2 = info.on_device()
+    assert to_calls[0] == 5
+    assert out2.temperatures is out1.temperatures
+
+    # In-place mutation of a host tensor invalidates cache via _version.
+    info.temperatures.fill_(0.5)
+    out2b = info.on_device()
+    assert to_calls[0] == 10
+    assert torch.allclose(out2b.temperatures, torch.full((4, 1), 0.5))
+
+    # Rebinding host params via _store_host_params invalidates cache.
+    info._store_host_params(
+        {"temperatures": torch.full((2, 1), 0.7, dtype=torch.float32)}, 2
+    )
+    assert info._device_cache is None
+    out3 = info.on_device()
+    assert torch.allclose(out3.temperatures[:2], torch.full((2, 1), 0.7))
+    assert out3.temperatures is not out1.temperatures
